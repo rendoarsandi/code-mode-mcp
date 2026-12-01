@@ -263,3 +263,32 @@ func TestShellCallQuotaGuardrail(t *testing.T) {
 		t.Fatalf("expected shell quota guardrail error, got: %+v", res)
 	}
 }
+
+func TestSyntaxErrorHintAndNodeTestFailMatch(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Goja SyntaxError includes ES6 synchronous hint
+	resSyn := runCodeExec(ExecRequest{
+		Cwd:  dir,
+		Code: `await foo();`,
+	})
+	if resSyn.Error == "" || !strings.Contains(resSyn.Error, "[hint: Goja runs synchronous ES6") {
+		t.Fatalf("expected Goja ES6 syntax hint, got: %q", resSyn.Error)
+	}
+
+	// 2. sh.check matches Node TAP / ERR_ASSERTION failure markers and records in ledger
+	resChk := runCodeExec(ExecRequest{
+		Cwd:  dir,
+		Code: `var r = sh.check("printf 'ok 1 - good\\nnot ok 2 - broken\\nERR_ASSERTION: expected 1\\n'; exit 1"); r;`,
+	})
+	if resChk.Error != "" {
+		t.Fatalf("unexpected error: %s", resChk.Error)
+	}
+	m := resChk.Result.(map[string]any)
+	if m["ok"] != false || m["matchCount"] != 2 {
+		t.Fatalf("expected 2 matched failure lines, got: %+v", m)
+	}
+	if len(resChk.FailedChecks) != 1 || !strings.Contains(resChk.FailedChecks[0], "not ok 2 - broken") {
+		t.Fatalf("expected ledger to capture TAP failure line, got: %+v", resChk.FailedChecks)
+	}
+}

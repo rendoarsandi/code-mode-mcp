@@ -38,7 +38,7 @@ type rpcResponse struct {
 const apiReference = `Code Mode MCP — JavaScript Host API (runs in sandboxed Goja JS VM):
 
 Tools:
-  code_read  -> STRICTLY READ-ONLY (fs.glob/stat/read/readLines/symbols/readFn/readFnAt/grep/grepFn/findSymbol/callers,
+  code_read  -> STRICTLY READ-ONLY (fs.glob/stat/read/readLines/readSmart/symbols/readFn/readFnAt/grep/grepFn/findSymbol/callers,
                 git.status/diff/log/show, zip.list/read/grep). Safe to auto-approve; zero write or shell blast radius.
   code_exec  -> Full read/write/shell with cross-file atomic staging (commits to disk only if
                 the script completes without error, or before sh.run / explicit fs.commit()).
@@ -55,6 +55,7 @@ fs (workspace-jailed to cwd):
   fs.stat(path)                          -> { exists, path, isDir, size, lines? }
   fs.read(path, startLine?, endLine?)    -> string (1-indexed inclusive line slice)
   fs.readLines(path, startLine?, end?)   -> string (1-indexed numbered lines "  12: ...")
+  fs.readSmart(pathOrArr, opts?)         -> auto-read small files in full (numbered) & auto-outline large files within inline budget (opts: { maxLines?, maxBytes?, headLines?, tailLines?, symbols?, optional? })
   fs.symbols(path)                       -> [{ name, kind, receiver?, signature?, line, endLine }]
                                             Go AST for .go; .method ... .end method for .smali; JS/TS/Py/Rust declarations
   fs.readFn(path, symbolOrArr, maxLines?)-> { found, file, symbol, receiver?, signature?, startLine, endLine, text, matches?, suggestions? }
@@ -118,19 +119,19 @@ Sessions & Guardrails:
   - Set allowShell: false for pure read/edit sandboxing with zero shell execution.
   - Timeout defaults to 15000ms for code_read / 90000ms for code_exec (max 300000ms); stdout defaults to 9000 bytes (hard max 9600) in plain text so outputs always stay inline without MCP spillover.`
 
-const serverInstructions = "Each tool call is a full model round-trip — batch multi-file discovery into 1-2 scripts rather than calling 1 file per turn. Use code_read for strictly read-only multi-file discovery, audits, symbols/readFn/readFnAt/grepFn/findSymbol/callers (including .smali and batch readFn), git.{status,diff,log,show}, and zip.{list,read,grep}. Use code_exec for atomic edits (fs.{edit,editLines,write,revert}, pass diffMode:'stat' or 'none' to save tokens and use fs.editLines for 20+ line blocks), single-turn edit+verify loops (staged edits auto-commit before sh.check/sh.run), and builds/tests via sh.{$,run,check,parallel,checkAll,spawn,wait,kill,tmpFile}. Pass sessionId to keep VM state across turns. Keep stdout concise (default 9000-byte / max 9600-byte plain-text cap to stay inline without spillover, with head+tail preservation and outputId pagination); use native read_file for 1-3 known small/medium files (<500 lines)."
+const serverInstructions = "Each tool call is a full model round-trip — batch discovery and reads into 1-3 scripts rather than calling 1 file per turn. Use code_read as the default for ALL code reading (small, medium, or large files), multi-file discovery, audits, fs.readSmart(pathOrArr) (returns full numbered small files and auto-outlines large files within inline budget), fs.{glob,stat,read,readLines,symbols,readFn,readFnAt,grep,grepFn,findSymbol,callers} (including .smali and batch readFn), git.{status,diff,log,show}, and zip.{list,read,grep}. Use parallel native edit_file/write_file for normal edits (1-9 files), and use code_exec for builds/tests via sh.{$,run,check,parallel,checkAll,spawn,wait,kill,tmpFile} (always print every sh.check .ok/.code) or atomic 10+ file bulk refactors (diffMode:'stat' or 'none'). Pass sessionId to keep VM state across turns. Keep stdout concise (default 9000-byte / max 9600-byte plain-text cap to stay inline without spillover, with head+tail preservation and outputId pagination)."
 
 func toolsList() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "code_read",
-			"description": "Execute a STRICTLY READ-ONLY sandboxed JavaScript script (Goja VM) for fast parallel multi-file glob, grep, grepFn, findSymbol, callers, stat, read, readLines, symbols, readFn (single or batch array; supports .smali), readFnAt, git.{status,diff,log,show}, and zip.{list,read,grep}. No file writes and no shell execution — safe to auto-approve.",
+			"description": "Execute a STRICTLY READ-ONLY sandboxed JavaScript script (Goja VM) for reading small/large files (fs.readSmart, fs.read, fs.readLines), parallel multi-file glob, grep, grepFn, findSymbol, callers, stat, symbols, readFn (single or batch array; supports .smali), readFnAt, git.{status,diff,log,show}, and zip.{list,read,grep}. No file writes and no shell execution — safe to auto-approve.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"code": map[string]any{
 						"type":        "string",
-						"description": "Read-only JavaScript source (omit when reading a cached chunk via outputId). Batch multi-file discovery into 1-2 scripts instead of 1 file per turn. Globals: print, log, preview, console.{log,debug,tail,buffer,dropped,clear}, out.{used,limit,remaining,truncated}, fs.{glob,stat,read,readLines,symbols,readFn,readFnAt,grep,grepFn,findSymbol,callers}, git.{status,diff,log,show}, zip.{list,read,grep}.",
+						"description": "Read-only JavaScript source (omit when reading a cached chunk via outputId). Batch multi-file discovery and reads into 1-2 scripts instead of 1 file per turn. Globals: print, log, preview, console.{log,debug,tail,buffer,dropped,clear}, out.{used,limit,remaining,truncated}, fs.{glob,stat,read,readLines,readSmart,symbols,readFn,readFnAt,grep,grepFn,findSymbol,callers}, git.{status,diff,log,show}, zip.{list,read,grep}.",
 					},
 					"cwd": map[string]any{
 						"type":        "string",
@@ -171,7 +172,7 @@ func toolsList() []map[string]any {
 				"properties": map[string]any{
 					"code": map[string]any{
 						"type":        "string",
-						"description": "JavaScript source to execute. Globals: print, log, preview, console.{log,debug,tail,buffer,dropped,clear}, out.*, fs.{glob,stat,read,readLines,symbols,readFn,readFnAt,grep,grepFn,findSymbol,callers,edit,editLines,write,commit,revert}, git.*, zip.*, $, sh.{$,quote,tmpFile,tmpDir,run,check,parallel,checkAll,spawn,jobs,wait,kill}. Cross-file edits are staged atomically; failed sh.check/checkAll calls are always surfaced.",
+						"description": "JavaScript source to execute. Globals: print, log, preview, console.{log,debug,tail,buffer,dropped,clear}, out.*, fs.{glob,stat,read,readLines,readSmart,symbols,readFn,readFnAt,grep,grepFn,findSymbol,callers,edit,editLines,write,commit,revert}, git.*, zip.*, $, sh.{$,quote,tmpFile,tmpDir,run,check,parallel,checkAll,spawn,jobs,wait,kill}. Cross-file edits are staged atomically; failed sh.check/checkAll calls are always surfaced.",
 					},
 					"cwd": map[string]any{
 						"type":        "string",
@@ -255,10 +256,10 @@ func formatExecResult(res ExecResult) string {
 			fmt.Fprintf(&b, "[truncated: showed %d/%d bytes (%d dropped) | outputId=%s nextOffset=%d — call code_read({ outputId: %q, outputOffset: %d }) to continue]\n",
 				shown, res.TotalBytes, dropped, res.OutputId, res.NextOffset, res.OutputId, res.NextOffset)
 		} else if res.OutputId != "" {
-			fmt.Fprintf(&b, "[truncated: showed %d/%d bytes (%d dropped) | outputId=%s — call code_read({ outputId: %q, outputOffset: %d }) to read more, or use fs.symbols/fs.readFn/fs.readFnAt / native read_file]\n",
+			fmt.Fprintf(&b, "[truncated: showed %d/%d bytes (%d dropped) | outputId=%s — call code_read({ outputId: %q, outputOffset: %d }) to read more, or use fs.readSmart / fs.symbols / fs.readFn / fs.readLines(path, start, end)]\n",
 				shown, res.TotalBytes, dropped, res.OutputId, res.OutputId, res.NextOffset)
 		} else {
-			fmt.Fprintf(&b, "[truncated: showed %d/%d bytes (%d dropped) — narrow output, use fs.symbols/fs.readFn/fs.readFnAt, or native read_file for large verbatim reads]\n",
+			fmt.Fprintf(&b, "[truncated: showed %d/%d bytes (%d dropped) — narrow output, or use fs.readSmart / fs.symbols / fs.readFn / fs.readLines(path, start, end)]\n",
 				shown, res.TotalBytes, dropped)
 		}
 	}

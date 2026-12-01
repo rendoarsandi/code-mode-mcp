@@ -3,6 +3,7 @@ package main
 import (
 	"archive/zip"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -378,5 +379,130 @@ func TestTopLevelReturnAndInlineOutputCap(t *testing.T) {
 	}
 	if len(resCap.Stdout) > maxOutByteLimit+200 {
 		t.Fatalf("expected stdout bounded near %d bytes, got %d", maxOutByteLimit, len(resCap.Stdout))
+	}
+}
+
+func TestReadSmart(t *testing.T) {
+	dir := t.TempDir()
+
+	smallGo := "package demo\n\nfunc Hello() string {\n\treturn \"world\"\n}\n"
+	smallA := "alpha line 1\nalpha line 2\n"
+	smallB := "beta line 1\nbeta line 2\n"
+	if err := os.WriteFile(filepath.Join(dir, "small.go"), []byte(smallGo), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte(smallA), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "b.txt"), []byte(smallB), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var largeGo strings.Builder
+	largeGo.WriteString("package big\n\n")
+	for i := 1; i <= 30; i++ {
+		fmt.Fprintf(&largeGo, "func Fn%02d(x int) int {\n", i)
+		for j := 0; j < 8; j++ {
+			fmt.Fprintf(&largeGo, "\tx += %d\n", j+i)
+		}
+		largeGo.WriteString("\treturn x\n}\n\n")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "large.go"), []byte(largeGo.String()), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var largeTxt strings.Builder
+	for i := 1; i <= 300; i++ {
+		fmt.Fprintf(&largeTxt, "{\"line\": %d, \"value\": \"item-%03d\"}\n", i, i)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "large.json"), []byte(largeTxt.String()), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Single small .go file returns full numbered lines without [outline]
+	r1 := runCodeExec(ExecRequest{
+		Cwd:      dir,
+		ReadOnly: true,
+		Code:     `fs.readSmart("small.go")`,
+	})
+	if r1.Error != "" {
+		t.Fatalf("r1 error: %s", r1.Error)
+	}
+	s1, _ := r1.Result.(string)
+	if !strings.Contains(s1, "=== small.go (") || strings.Contains(s1, "[outline") || !strings.Contains(s1, "   3: func Hello() string {") {
+		t.Fatalf("expected full numbered output for small.go, got:\n%s", s1)
+	}
+
+	// 2. Batch array of 3 small files returns all 3 in full in a single call
+	r2 := runCodeExec(ExecRequest{
+		Cwd:      dir,
+		ReadOnly: true,
+		Code:     `fs.readSmart(["small.go", "a.txt", "b.txt"])`,
+	})
+	if r2.Error != "" {
+		t.Fatalf("r2 error: %s", r2.Error)
+	}
+	s2, _ := r2.Result.(string)
+	for _, want := range []string{"=== small.go (", "=== a.txt (", "=== b.txt (", "alpha line 2", "beta line 2"} {
+		if !strings.Contains(s2, want) {
+			t.Fatalf("expected %q in batch readSmart output, got:\n%s", want, s2)
+		}
+	}
+
+	// 3. Large .go file switches to [outline] mode with symbols + head and obeys maxBytes
+	r3 := runCodeExec(ExecRequest{
+		Cwd:      dir,
+		ReadOnly: true,
+		Code:     `fs.readSmart("large.go", { maxBytes: 2200 })`,
+	})
+	if r3.Error != "" {
+		t.Fatalf("r3 error: %s", r3.Error)
+	}
+	s3, _ := r3.Result.(string)
+	if !strings.Contains(s3, "[outline") || !strings.Contains(s3, "symbols (") || !strings.Contains(s3, "Fn01") || !strings.Contains(s3, "--- head (") {
+		t.Fatalf("expected outline with symbols and head for large.go, got:\n%s", s3)
+	}
+	if len(s3) > 2200 {
+		t.Fatalf("expected large.go outline bounded by maxBytes=2200, got %d bytes", len(s3))
+	}
+
+	// 4. Large symbol-less text/JSON file switches to [outline] with head + tail
+	r4 := runCodeExec(ExecRequest{
+		Cwd:      dir,
+		ReadOnly: true,
+		Code:     `fs.readSmart("large.json", { maxBytes: 2200 })`,
+	})
+	if r4.Error != "" {
+		t.Fatalf("r4 error: %s", r4.Error)
+	}
+	s4, _ := r4.Result.(string)
+	if !strings.Contains(s4, "[outline") || !strings.Contains(s4, "--- head (") || !strings.Contains(s4, "--- tail (") {
+		t.Fatalf("expected outline with head and tail for large.json, got:\n%s", s4)
+	}
+	if len(s4) > 2200 {
+		t.Fatalf("expected large.json outline bounded by maxBytes=2200, got %d bytes", len(s4))
+	}
+
+	// 5. Missing file errors by default, and emits [not found] with optional: true
+	r5 := runCodeExec(ExecRequest{
+		Cwd:      dir,
+		ReadOnly: true,
+		Code:     `fs.readSmart("does_not_exist.go")`,
+	})
+	if r5.Error == "" {
+		t.Fatalf("expected error for missing file without optional:true")
+	}
+
+	r6 := runCodeExec(ExecRequest{
+		Cwd:      dir,
+		ReadOnly: true,
+		Code:     `fs.readSmart(["small.go", "does_not_exist.go"], { optional: true })`,
+	})
+	if r6.Error != "" {
+		t.Fatalf("r6 unexpected error: %s", r6.Error)
+	}
+	s6, _ := r6.Result.(string)
+	if !strings.Contains(s6, "=== does_not_exist.go [not found] ===") || !strings.Contains(s6, "=== small.go (") {
+		t.Fatalf("expected optional missing entry and small.go content, got:\n%s", s6)
 	}
 }

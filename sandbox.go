@@ -46,7 +46,7 @@ var defaultSkipDirs = map[string]bool{
 	".cache":       true,
 }
 
-var defaultCheckFailRe = regexp.MustCompile(`(?i)(FAIL|ERROR|ERR!|Exception|AssertionError|ReferenceError|TypeError|SyntaxError|panic:|--- FAIL|✗|✘|✖)`)
+var defaultCheckFailRe = regexp.MustCompile(`(?i)(FAIL|ERROR|ERR!|ERR_ASSERTION|Exception|AssertionError|ReferenceError|TypeError|SyntaxError|panic:|fatal:|--- FAIL|not ok|✗|✘|✖)`)
 
 type ExecRequest struct {
 	Code         string `json:"code"`
@@ -1412,6 +1412,106 @@ func runCodeExec(req ExecRequest) ExecResult {
 				return vm.ToValue("")
 			}
 			return vm.ToValue(formatNumberedLines(lines[startLine-1:endLine], startLine))
+		},
+		"readSmart": func(call goja.FunctionCall) goja.Value {
+			const sig = "fs.readSmart(pathOrPaths, opts?)"
+			if len(call.Arguments) < 1 || call.Arguments[0] == nil || goja.IsUndefined(call.Arguments[0]) || goja.IsNull(call.Arguments[0]) {
+				panic(vm.NewTypeError(sig + " requires path or string[]"))
+			}
+			var paths []string
+			arg0 := call.Arguments[0]
+			if obj, ok := arg0.(*goja.Object); ok && obj.ClassName() == "Array" {
+				n := int(obj.Get("length").ToInteger())
+				for i := 0; i < n; i++ {
+					item := obj.Get(fmt.Sprintf("%d", i))
+					if item != nil && !goja.IsUndefined(item) && !goja.IsNull(item) {
+						if s := strings.TrimSpace(item.String()); s != "" {
+							paths = append(paths, s)
+						}
+					}
+				}
+				if len(paths) == 0 {
+					return vm.ToValue("")
+				}
+			} else {
+				p := strings.TrimSpace(arg0.String())
+				if p == "" {
+					panic(vm.NewTypeError(sig + " path cannot be empty"))
+				}
+				paths = []string{p}
+			}
+
+			defaultBytes := 8200
+			if sb.out != nil && sb.out.limit > 0 {
+				upper := sb.out.limit - 200
+				if upper < 1000 {
+					upper = sb.out.limit
+				}
+				avail := sb.out.limit - sb.out.TotalBytes() - 400
+				if avail < 1000 {
+					avail = 1000
+				}
+				if avail > upper {
+					avail = upper
+				}
+				defaultBytes = avail
+			}
+			opts := readSmartOptions{
+				MaxLines:  250,
+				MaxBytes:  defaultBytes,
+				HeadLines: 30,
+				TailLines: 15,
+				Symbols:   true,
+				Optional:  false,
+			}
+			if len(call.Arguments) >= 2 && call.Arguments[1] != nil && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
+				if optObj := call.Arguments[1].ToObject(vm); optObj != nil {
+					if v := optObj.Get("maxLines"); v != nil && !goja.IsUndefined(v) && !goja.IsNull(v) {
+						if n := int(v.ToInteger()); n > 0 {
+							opts.MaxLines = n
+						}
+					}
+					if v := optObj.Get("maxBytes"); v != nil && !goja.IsUndefined(v) && !goja.IsNull(v) {
+						if n := int(v.ToInteger()); n > 0 {
+							opts.MaxBytes = n
+						}
+					}
+					if v := optObj.Get("headLines"); v != nil && !goja.IsUndefined(v) && !goja.IsNull(v) {
+						if n := int(v.ToInteger()); n > 0 {
+							opts.HeadLines = n
+						}
+					}
+					if v := optObj.Get("tailLines"); v != nil && !goja.IsUndefined(v) && !goja.IsNull(v) {
+						if n := int(v.ToInteger()); n > 0 {
+							opts.TailLines = n
+						}
+					}
+					if v := optObj.Get("symbols"); v != nil && !goja.IsUndefined(v) && !goja.IsNull(v) {
+						opts.Symbols = v.ToBoolean()
+					}
+					if v := optObj.Get("optional"); v != nil && !goja.IsUndefined(v) && !goja.IsNull(v) {
+						opts.Optional = v.ToBoolean()
+					}
+				}
+			}
+
+			entries := make([]readSmartEntry, 0, len(paths))
+			for _, p := range paths {
+				abs, rel, err := sb.resolvePath(p)
+				if err != nil {
+					panic(vm.NewGoError(err))
+				}
+				data, err := sb.readFileBytes(abs)
+				if err != nil {
+					if errors.Is(err, os.ErrNotExist) && opts.Optional {
+						entries = append(entries, readSmartEntry{Rel: rel, Missing: true})
+						continue
+					}
+					panic(vm.NewGoError(err))
+				}
+				entries = append(entries, readSmartEntry{Rel: rel, Data: data})
+			}
+			return vm.ToValue(formatReadSmart(entries, opts))
 		},
 		"symbols": func(call goja.FunctionCall) goja.Value {
 			if len(call.Arguments) < 1 {
@@ -2955,6 +3055,10 @@ func runCodeExec(req ExecRequest) ExecResult {
 
 	if runErr != nil {
 		rolledBack := sb.atomic && !sb.dryRun && len(sb.stagedOrder) > 0
+		errText := runErr.Error()
+		if strings.Contains(errText, "SyntaxError") {
+			errText += "\n[hint: Goja runs synchronous ES6 — avoid async/await, import/export, and check backtick/template escaping]"
+		}
 		res := ExecResult{
 			Stdout:       stdout,
 			Truncated:    truncated,
@@ -2968,7 +3072,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			RunningJobs:  runningJobs,
 			SessionId:    sessionID,
 			DurationMs:   time.Since(start).Milliseconds(),
-			Error:        runErr.Error(),
+			Error:        errText,
 			maxOut:       maxOut,
 		}
 		if len(sb.committedOnDisk) > 0 {
