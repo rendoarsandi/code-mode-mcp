@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -76,9 +77,10 @@ type ExecResult struct {
 	DryRun       bool         `json:"dryRun,omitempty"`
 	RolledBack   bool         `json:"rolledBack,omitempty"`
 	EditedFiles  []string     `json:"editedFiles,omitempty"`
-	Diffs        []string     `json:"diffs,omitempty"`
-	FailedChecks []string     `json:"failedChecks,omitempty"`
-	RunningJobs  []JobSummary `json:"runningJobs,omitempty"`
+	Diffs                []string     `json:"diffs,omitempty"`
+	FailedChecks         []string     `json:"failedChecks,omitempty"`
+	CompletedBeforeError []string     `json:"completedBeforeError,omitempty"`
+	RunningJobs          []JobSummary `json:"runningJobs,omitempty"`
 	SessionId    string       `json:"sessionId,omitempty"`
 	DurationMs   int64        `json:"durationMs"`
 	Error        string       `json:"error,omitempty"`
@@ -1413,6 +1415,27 @@ func runCodeExec(req ExecRequest) ExecResult {
 			}
 			return vm.ToValue(formatNumberedLines(lines[startLine-1:endLine], startLine))
 		},
+		"json": func(call goja.FunctionCall) goja.Value {
+			if len(call.Arguments) < 1 || call.Arguments[0] == nil || goja.IsUndefined(call.Arguments[0]) || goja.IsNull(call.Arguments[0]) {
+				panic(vm.NewTypeError("fs.json(path) requires path"))
+			}
+			abs, rel, err := sb.resolvePath(call.Arguments[0].String())
+			if err != nil {
+				panic(vm.NewGoError(err))
+			}
+			data, err := sb.readFileBytes(abs)
+			if err != nil {
+				panic(vm.NewGoError(err))
+			}
+			var parsed any
+			if err := json.Unmarshal(data, &parsed); err != nil {
+				panic(vm.NewGoError(fmt.Errorf("fs.json: invalid JSON in %s: %w", rel, err)))
+			}
+			if parsed == nil {
+				return goja.Null()
+			}
+			return vm.ToValue(parsed)
+		},
 		"readSmart": func(call goja.FunctionCall) goja.Value {
 			const sig = "fs.readSmart(pathOrPaths, opts?)"
 			if len(call.Arguments) < 1 || call.Arguments[0] == nil || goja.IsUndefined(call.Arguments[0]) || goja.IsNull(call.Arguments[0]) {
@@ -1973,6 +1996,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 
 			type editOpts struct {
 				optional        bool
+				soft            bool
 				replaceAll      bool
 				wholeWord       bool
 				expectCount     int
@@ -1990,6 +2014,9 @@ func runCodeExec(req ExecRequest) ExecResult {
 				}
 				if ov := obj.Get("optional"); ov != nil && !goja.IsUndefined(ov) {
 					out.optional = ov.ToBoolean()
+				}
+				if sv := obj.Get("soft"); sv != nil && !goja.IsUndefined(sv) {
+					out.soft = sv.ToBoolean()
 				}
 				if rv := obj.Get("replaceAll"); rv != nil && !goja.IsUndefined(rv) {
 					out.replaceAll = rv.ToBoolean()
@@ -2104,25 +2131,47 @@ func runCodeExec(req ExecRequest) ExecResult {
 				return "fs.edit: "
 			}
 
+			failEdit := func(soft bool, occ int, msg string) goja.Value {
+				if soft {
+					out := map[string]any{
+						"ok":          false,
+						"changed":     false,
+						"occurrences": occ,
+						"file":        rel,
+						"dryRun":      sb.dryRun,
+						"error":       msg,
+					}
+					if isMulti {
+						out["editsApplied"] = 0
+					}
+					return vm.ToValue(out)
+				}
+				panic(vm.NewGoError(errors.New(msg)))
+			}
+
 			for idx, sp := range specs {
 				spans := findLiteralMatches(curText, sp.target, sp.opts.wholeWord)
 				count := len(spans)
 				prev := previewTarget(sp.target)
 				if sp.opts.expectCount > 0 && count != sp.opts.expectCount {
-					panic(vm.NewGoError(fmt.Errorf("%starget %q expected %d occurrences in %s, found %d", errPrefix(idx), prev, sp.opts.expectCount, rel, count)))
+					hint := ""
+					if count == 0 {
+						hint = findClosestLineHint(curText, sp.target)
+					}
+					return failEdit(sp.opts.soft, count, fmt.Sprintf("%starget %q expected %d occurrences in %s, found %d%s", errPrefix(idx), prev, sp.opts.expectCount, rel, count, hint))
 				}
 				if count == 0 {
 					if sp.opts.optional {
 						continue
 					}
 					hint := findClosestLineHint(curText, sp.target)
-					panic(vm.NewGoError(fmt.Errorf("%starget %q not found in %s%s (pass { optional: true } to ignore)", errPrefix(idx), prev, rel, hint)))
+					return failEdit(sp.opts.soft, 0, fmt.Sprintf("%starget %q not found in %s%s (pass { optional: true } to ignore)", errPrefix(idx), prev, rel, hint))
 				}
 				if sp.opts.maxReplacements > 0 && count > sp.opts.maxReplacements {
-					panic(vm.NewGoError(fmt.Errorf("%starget %q matched %d times in %s, exceeds maxReplacements=%d", errPrefix(idx), prev, count, rel, sp.opts.maxReplacements)))
+					return failEdit(sp.opts.soft, count, fmt.Sprintf("%starget %q matched %d times in %s, exceeds maxReplacements=%d", errPrefix(idx), prev, count, rel, sp.opts.maxReplacements))
 				}
 				if count > 1 && !sp.opts.replaceAll && sp.opts.expectCount == 0 {
-					panic(vm.NewGoError(fmt.Errorf("%starget %q matched %d times in %s (pass { replaceAll: true } or add surrounding context)", errPrefix(idx), prev, count, rel)))
+					return failEdit(sp.opts.soft, count, fmt.Sprintf("%starget %q matched %d times in %s (pass { replaceAll: true } or add surrounding context)", errPrefix(idx), prev, count, rel))
 				}
 				if sp.opts.replaceAll || sp.opts.expectCount > 0 {
 					curText = applySpanReplacements(curText, spans, sp.replacement)
@@ -2135,7 +2184,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			}
 
 			if curText == oldText {
-				out := map[string]any{"changed": false, "occurrences": 0, "file": rel, "dryRun": sb.dryRun}
+				out := map[string]any{"ok": true, "changed": false, "occurrences": 0, "file": rel, "dryRun": sb.dryRun}
 				if isMulti {
 					out["editsApplied"] = 0
 				}
@@ -2145,8 +2194,9 @@ func runCodeExec(req ExecRequest) ExecResult {
 			if err := sb.stageWrite(abs, rel, []byte(curText)); err != nil {
 				panic(vm.NewGoError(err))
 			}
+			sb.ledger.recordStep(fmt.Sprintf("fs.edit(%q)", rel))
 			diff := sb.formatDiff(rel, oldText, curText)
-			out := map[string]any{"changed": true, "occurrences": totalOcc, "file": rel, "dryRun": sb.dryRun}
+			out := map[string]any{"ok": true, "changed": true, "occurrences": totalOcc, "file": rel, "dryRun": sb.dryRun}
 			if isMulti {
 				out["editsApplied"] = editsApplied
 			}
@@ -2172,6 +2222,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 
 			expectStart := ""
 			expectEnd := ""
+			soft := false
 			if len(call.Arguments) >= 5 && !goja.IsUndefined(call.Arguments[4]) && !goja.IsNull(call.Arguments[4]) {
 				if obj := call.Arguments[4].ToObject(vm); obj != nil {
 					if ev := obj.Get("expectStart"); ev != nil && !goja.IsUndefined(ev) && !goja.IsNull(ev) {
@@ -2180,7 +2231,23 @@ func runCodeExec(req ExecRequest) ExecResult {
 					if ev := obj.Get("expectEnd"); ev != nil && !goja.IsUndefined(ev) && !goja.IsNull(ev) {
 						expectEnd = ev.String()
 					}
+					if sv := obj.Get("soft"); sv != nil && !goja.IsUndefined(sv) {
+						soft = sv.ToBoolean()
+					}
 				}
+			}
+
+			failEditLines := func(msg string) goja.Value {
+				if soft {
+					return vm.ToValue(map[string]any{
+						"ok":      false,
+						"changed": false,
+						"file":    rel,
+						"dryRun":  sb.dryRun,
+						"error":   msg,
+					})
+				}
+				panic(vm.NewGoError(errors.New(msg)))
 			}
 
 			data, err := sb.readFileBytes(abs)
@@ -2190,13 +2257,13 @@ func runCodeExec(req ExecRequest) ExecResult {
 			oldText := string(data)
 			lines := strings.Split(oldText, "\n")
 			if startLine < 1 || endLine < startLine || endLine > len(lines) {
-				panic(vm.NewGoError(fmt.Errorf("fs.editLines: invalid line range %d..%d for %s (%d lines)", startLine, endLine, rel, len(lines))))
+				return failEditLines(fmt.Sprintf("fs.editLines: invalid line range %d..%d for %s (%d lines)", startLine, endLine, rel, len(lines)))
 			}
 			if expectStart != "" && !strings.Contains(lines[startLine-1], expectStart) {
-				panic(vm.NewGoError(fmt.Errorf("fs.editLines: line %d in %s does not contain expectStart %q (got %q)", startLine, rel, expectStart, strings.TrimSpace(lines[startLine-1]))))
+				return failEditLines(fmt.Sprintf("fs.editLines: line %d in %s does not contain expectStart %q (got %q)", startLine, rel, expectStart, strings.TrimSpace(lines[startLine-1])))
 			}
 			if expectEnd != "" && !strings.Contains(lines[endLine-1], expectEnd) {
-				panic(vm.NewGoError(fmt.Errorf("fs.editLines: line %d in %s does not contain expectEnd %q (got %q)", endLine, rel, expectEnd, strings.TrimSpace(lines[endLine-1]))))
+				return failEditLines(fmt.Sprintf("fs.editLines: line %d in %s does not contain expectEnd %q (got %q)", endLine, rel, expectEnd, strings.TrimSpace(lines[endLine-1])))
 			}
 
 			var repLines []string
@@ -2210,13 +2277,14 @@ func runCodeExec(req ExecRequest) ExecResult {
 			newText := strings.Join(newLines, "\n")
 
 			if newText == oldText {
-				return vm.ToValue(map[string]any{"changed": false, "file": rel, "dryRun": sb.dryRun})
+				return vm.ToValue(map[string]any{"ok": true, "changed": false, "file": rel, "dryRun": sb.dryRun})
 			}
 			if err := sb.stageWrite(abs, rel, []byte(newText)); err != nil {
 				panic(vm.NewGoError(err))
 			}
+			sb.ledger.recordStep(fmt.Sprintf("fs.editLines(%q)", rel))
 			diff := sb.formatDiff(rel, oldText, newText)
-			out := map[string]any{"changed": true, "file": rel, "startLine": startLine, "endLine": endLine, "dryRun": sb.dryRun}
+			out := map[string]any{"ok": true, "changed": true, "file": rel, "startLine": startLine, "endLine": endLine, "dryRun": sb.dryRun}
 			if diff != "" {
 				out["diff"] = diff
 			}
@@ -2237,6 +2305,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			if err := sb.stageWrite(abs, rel, []byte(content)); err != nil {
 				panic(vm.NewGoError(err))
 			}
+			sb.ledger.recordStep(fmt.Sprintf("fs.write(%q)", rel))
 			return vm.ToValue(map[string]any{"written": !sb.dryRun, "dryRun": sb.dryRun, "file": rel, "bytes": len(content)})
 		},
 		"commit": func(call goja.FunctionCall) goja.Value {
@@ -2247,6 +2316,9 @@ func runCodeExec(req ExecRequest) ExecResult {
 			if err := sb.commitStaged(); err != nil {
 				panic(vm.NewGoError(err))
 			}
+			if count > 0 {
+				sb.ledger.recordStep(fmt.Sprintf("fs.commit(%d)", count))
+			}
 			return vm.ToValue(map[string]any{"committed": count, "dryRun": sb.dryRun})
 		},
 		"revert": func(call goja.FunctionCall) goja.Value {
@@ -2256,6 +2328,9 @@ func runCodeExec(req ExecRequest) ExecResult {
 			count, err := sb.revertAll()
 			if err != nil {
 				panic(vm.NewGoError(err))
+			}
+			if count > 0 {
+				sb.ledger.recordStep(fmt.Sprintf("fs.revert(%d)", count))
 			}
 			return vm.ToValue(map[string]any{"reverted": count, "dryRun": sb.dryRun})
 		},
@@ -2588,6 +2663,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 					if autoPrint {
 						sb.out.WriteString(fmt.Sprintf("[detached job #%d] %s\n", job.id, cmdStr))
 					}
+					sb.ledger.recordStep(fmt.Sprintf("sh.run(%q -> detached #%d)", shortStepArg(cmdStr, 40), job.id))
 					return vm.ToValue(map[string]any{
 						"detached":  true,
 						"running":   true,
@@ -2627,6 +2703,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 						sb.out.WriteString(fmt.Sprintf("[exit code %d]\n", code))
 					}
 				}
+				sb.ledger.recordStep(fmt.Sprintf("sh.run(%q)", shortStepArg(cmdStr, 40)))
 				return makeShellResultObject(vm, code, stdout, stderr, timedOut, time.Since(t0).Milliseconds())
 			}
 
@@ -2662,6 +2739,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 					sb.out.WriteString(fmt.Sprintf("[exit code %d]\n", code))
 				}
 			}
+			sb.ledger.recordStep(fmt.Sprintf("sh.run(%q)", shortStepArg(cmdStr, 40)))
 			return makeShellResultObject(vm, code, stdout, stderr, timedOut, time.Since(t0).Milliseconds())
 		}
 
@@ -2807,6 +2885,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 						panic(vm.NewGoError(err))
 					}
 					if detached {
+						sb.ledger.recordStep(fmt.Sprintf("sh.check(%q -> detached #%d)", shortStepArg(cmdStr, 40), job.id))
 						return vm.ToValue(map[string]any{
 							"ok":         false,
 							"detached":   true,
@@ -2829,8 +2908,9 @@ func runCodeExec(req ExecRequest) ExecResult {
 				}
 				chk := distillCheckOutput(code, stdout, stderr, timedOut, filterRe, maxMatches, tailLines, contextLines)
 				if !chk.OK {
-					sb.ledger.recordFailedCheck(cmdStr, chk.Code, chk.TimedOut, chk.failureSummary())
+					sb.ledger.recordFailedCheck(cmdStr, chk.Code, chk.TimedOut, chk.failureSummary(), chk.OutputId)
 				}
+				sb.ledger.recordStep(fmt.Sprintf("sh.check(%q)", shortStepArg(cmdStr, 40)))
 				return vm.ToValue(chk.toMap(time.Since(t0).Milliseconds(), ""))
 			},
 			"parallel": func(call goja.FunctionCall) goja.Value {
@@ -2878,6 +2958,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 					panic(vm.NewGoError(err))
 				}
 				rawResults := runParallelCommands(sb.ctx, sb.root, cmds, stdinStr)
+				sb.ledger.recordStep(fmt.Sprintf("sh.parallel(%d cmds)", len(cmds)))
 				outArr := make([]goja.Value, len(rawResults))
 				for i, r := range rawResults {
 					outStr, errStr := r.stdout, r.stderr
@@ -2959,10 +3040,11 @@ func runCodeExec(req ExecRequest) ExecResult {
 						passedCount++
 					} else {
 						failedCount++
-						sb.ledger.recordFailedCheck(r.cmd, chk.Code, chk.TimedOut, chk.failureSummary())
+						sb.ledger.recordFailedCheck(r.cmd, chk.Code, chk.TimedOut, chk.failureSummary(), chk.OutputId)
 					}
 					results[i] = chk.toMap(r.durationMs, r.cmd)
 				}
+				sb.ledger.recordStep(fmt.Sprintf("sh.checkAll(%d cmds)", len(cmds)))
 				return vm.ToValue(map[string]any{
 					"ok":          failedCount == 0,
 					"total":       len(results),
@@ -2997,6 +3079,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 				if err != nil {
 					panic(vm.NewGoError(err))
 				}
+				sb.ledger.recordStep(fmt.Sprintf("sh.spawn(%q)", shortStepArg(cmdStr, 40)))
 				return vm.ToValue(map[string]any{
 					"jobId":   job.id,
 					"running": true,
@@ -3055,25 +3138,27 @@ func runCodeExec(req ExecRequest) ExecResult {
 
 	if runErr != nil {
 		rolledBack := sb.atomic && !sb.dryRun && len(sb.stagedOrder) > 0
+		completedBeforeError := sb.ledger.snapshotSteps()
 		errText := runErr.Error()
 		if strings.Contains(errText, "SyntaxError") {
 			errText += "\n[hint: Goja runs synchronous ES6 — avoid async/await, import/export, and check backtick/template escaping]"
 		}
 		res := ExecResult{
-			Stdout:       stdout,
-			Truncated:    truncated,
-			TotalBytes:   totalBytes,
-			ShownBytes:   shownBytes,
-			OutputId:     outputId,
-			NextOffset:   nextOffset,
-			DryRun:       sb.dryRun,
-			RolledBack:   rolledBack,
-			FailedChecks: failedChecks,
-			RunningJobs:  runningJobs,
-			SessionId:    sessionID,
-			DurationMs:   time.Since(start).Milliseconds(),
-			Error:        errText,
-			maxOut:       maxOut,
+			Stdout:               stdout,
+			Truncated:            truncated,
+			TotalBytes:           totalBytes,
+			ShownBytes:           shownBytes,
+			OutputId:             outputId,
+			NextOffset:           nextOffset,
+			DryRun:               sb.dryRun,
+			RolledBack:           rolledBack,
+			FailedChecks:         failedChecks,
+			CompletedBeforeError: completedBeforeError,
+			RunningJobs:          runningJobs,
+			SessionId:            sessionID,
+			DurationMs:           time.Since(start).Milliseconds(),
+			Error:                errText,
+			maxOut:               maxOut,
 		}
 		if len(sb.committedOnDisk) > 0 {
 			edited, diffs := sb.computeNetDiffs(true)
@@ -3085,19 +3170,20 @@ func runCodeExec(req ExecRequest) ExecResult {
 
 	if commitErr := sb.commitStaged(); commitErr != nil {
 		return ExecResult{
-			Stdout:       stdout,
-			Truncated:    truncated,
-			TotalBytes:   totalBytes,
-			ShownBytes:   shownBytes,
-			OutputId:     outputId,
-			NextOffset:   nextOffset,
-			DryRun:       sb.dryRun,
-			FailedChecks: failedChecks,
-			RunningJobs:  runningJobs,
-			SessionId:    sessionID,
-			DurationMs:   time.Since(start).Milliseconds(),
-			Error:        "atomic commit failed: " + commitErr.Error(),
-			maxOut:       maxOut,
+			Stdout:               stdout,
+			Truncated:            truncated,
+			TotalBytes:           totalBytes,
+			ShownBytes:           shownBytes,
+			OutputId:             outputId,
+			NextOffset:           nextOffset,
+			DryRun:               sb.dryRun,
+			FailedChecks:         failedChecks,
+			CompletedBeforeError: sb.ledger.snapshotSteps(),
+			RunningJobs:          runningJobs,
+			SessionId:            sessionID,
+			DurationMs:           time.Since(start).Milliseconds(),
+			Error:                "atomic commit failed: " + commitErr.Error(),
+			maxOut:               maxOut,
 		}
 	}
 

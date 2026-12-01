@@ -30,14 +30,16 @@ type failedCheckEntry struct {
 	Code     int
 	TimedOut bool
 	Summary  string
+	OutputId string
 }
 
-// execLedger tracks per-invocation shell/read quotas and any failed sh.check / sh.checkAll checks.
+// execLedger tracks per-invocation shell/read quotas, completed mutating/shell steps, and any failed sh.check / sh.checkAll checks.
 type execLedger struct {
-	mu            sync.Mutex
-	shellCalls    int
-	fileReadBytes int64
-	failedChecks  []failedCheckEntry
+	mu             sync.Mutex
+	shellCalls     int
+	fileReadBytes  int64
+	failedChecks   []failedCheckEntry
+	completedSteps []string
 }
 
 func newExecLedger() *execLedger {
@@ -67,7 +69,39 @@ func (l *execLedger) recordReadBytes(n int64) error {
 	return nil
 }
 
-func (l *execLedger) recordFailedCheck(cmd string, code int, timedOut bool, summary string) {
+func (l *execLedger) recordStep(step string) {
+	if l == nil || step == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.completedSteps = append(l.completedSteps, step)
+}
+
+func (l *execLedger) snapshotSteps() []string {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.completedSteps) == 0 {
+		return nil
+	}
+	out := make([]string, len(l.completedSteps))
+	copy(out, l.completedSteps)
+	return out
+}
+
+func shortStepArg(s string, maxLen int) string {
+	clean := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", " "), "\n", " "))
+	r := []rune(clean)
+	if len(r) > maxLen {
+		return string(r[:maxLen]) + "..."
+	}
+	return clean
+}
+
+func (l *execLedger) recordFailedCheck(cmd string, code int, timedOut bool, summary, outputId string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.failedChecks = append(l.failedChecks, failedCheckEntry{
@@ -75,6 +109,7 @@ func (l *execLedger) recordFailedCheck(cmd string, code int, timedOut bool, summ
 		Code:     code,
 		TimedOut: timedOut,
 		Summary:  summary,
+		OutputId: outputId,
 	})
 }
 
@@ -97,6 +132,9 @@ func (l *execLedger) formatFailedChecks() []string {
 		} else {
 			status = fmt.Sprintf("exit %d", fc.Code)
 		}
+		if fc.OutputId != "" {
+			status += ", outputId=" + fc.OutputId
+		}
 		line := fmt.Sprintf("`%s` (%s)", cmdShort, status)
 		if fc.Summary != "" {
 			line += ": " + fc.Summary
@@ -117,6 +155,8 @@ type checkResult struct {
 	MatchCount int
 	Matches    []string
 	Tail       []string
+	OutputId   string
+	Bytes      int
 }
 
 func (c checkResult) toMap(durationMs int64, cmdStr string) map[string]any {
@@ -129,6 +169,10 @@ func (c checkResult) toMap(durationMs int64, cmdStr string) map[string]any {
 		"matches":    c.Matches,
 		"tail":       c.Tail,
 		"durationMs": durationMs,
+	}
+	if c.OutputId != "" {
+		m["outputId"] = c.OutputId
+		m["bytes"] = c.Bytes
 	}
 	if cmdStr != "" {
 		m["cmd"] = cmdStr
@@ -196,14 +240,25 @@ func distillCheckOutput(code int, stdout, stderr string, timedOut bool, filterRe
 		}
 		tail = nonEmpty[startTail:]
 	}
+	ok := code == 0 && !timedOut
+	outId := ""
+	if len(combined) > 0 && (!ok || len(combined) > 2048) {
+		toCache := combined
+		if len(toCache) > maxCacheBytes {
+			toCache = trimUTF8Prefix(toCache, maxCacheBytes)
+		}
+		outId = globalOutputCache.put(toCache)
+	}
 	return checkResult{
-		OK:         code == 0 && !timedOut,
+		OK:         ok,
 		Code:       code,
 		TimedOut:   timedOut,
 		TotalLines: len(allLines),
 		MatchCount: matchCount,
 		Matches:    matches,
 		Tail:       tail,
+		OutputId:   outId,
+		Bytes:      len(combined),
 	}
 }
 

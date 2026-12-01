@@ -292,3 +292,298 @@ func TestSyntaxErrorHintAndNodeTestFailMatch(t *testing.T) {
 		t.Fatalf("expected ledger to capture TAP failure line, got: %+v", resChk.FailedChecks)
 	}
 }
+
+func asInt(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	default:
+		return 0, false
+	}
+}
+
+func TestSoftEditAndEditLines(t *testing.T) {
+	dir := t.TempDir()
+	aPath := filepath.Join(dir, "a.txt")
+	bPath := filepath.Join(dir, "b.txt")
+	cPath := filepath.Join(dir, "c.txt")
+	if err := os.WriteFile(aPath, []byte("alpha\nfunc calculateTotalScore(x int) int {\n\treturn x * 2\n}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bPath, []byte("const value = 1;\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cPath, []byte("dup\ndup\nline3\nline4\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. fs.edit { soft: true } on miss returns { ok: false, error } with closest-match hint and does not abort later edit
+	r := runCodeExec(ExecRequest{
+		Cwd: dir,
+		Code: `
+			var miss = fs.edit("a.txt", "func calculateTotalScor(x int) int {", "func f() {}", { soft: true });
+			var next = fs.edit("b.txt", "const value = 1;", "const value = 2;");
+			var ambig = fs.edit("c.txt", "dup", "x", { soft: true });
+			var expFail = fs.edit("c.txt", "dup", "x", { soft: true, expectCount: 3 });
+			var maxFail = fs.edit("c.txt", "dup", "x", { soft: true, replaceAll: true, maxReplacements: 1 });
+			var multiFail = fs.edit("c.txt", [
+				{ target: "line3", replacement: "LINE3" },
+				{ target: "NO_SUCH_LINE", replacement: "X" }
+			], { soft: true });
+			({ miss: miss, next: next, ambig: ambig, expFail: expFail, maxFail: maxFail, multiFail: multiFail });
+		`,
+	})
+	if r.Error != "" {
+		t.Fatalf("soft fs.edit should not throw, got error: %s", r.Error)
+	}
+	res := r.Result.(map[string]any)
+	miss := res["miss"].(map[string]any)
+	if miss["ok"] != false || miss["changed"] != false || miss["file"] != "a.txt" {
+		t.Fatalf("unexpected miss result: %+v", miss)
+	}
+	if errStr, _ := miss["error"].(string); !strings.Contains(errStr, "closest match at line 2") {
+		t.Fatalf("expected closest-match line hint in soft error, got: %q", errStr)
+	}
+	next := res["next"].(map[string]any)
+	if next["ok"] != true || next["changed"] != true {
+		t.Fatalf("expected subsequent edit to succeed with ok:true, got: %+v", next)
+	}
+	ambig := res["ambig"].(map[string]any)
+	if occ, ok := asInt(ambig["occurrences"]); !ok || ambig["ok"] != false || ambig["changed"] != false || occ != 2 {
+		t.Fatalf("expected ambiguity soft failure with occurrences=2, got: %+v", ambig)
+	}
+	expFail := res["expFail"].(map[string]any)
+	if occ, ok := asInt(expFail["occurrences"]); !ok || expFail["ok"] != false || occ != 2 {
+		t.Fatalf("expected expectCount soft failure, got: %+v", expFail)
+	}
+	maxFail := res["maxFail"].(map[string]any)
+	if occ, ok := asInt(maxFail["occurrences"]); !ok || maxFail["ok"] != false || occ != 2 {
+		t.Fatalf("expected maxReplacements soft failure, got: %+v", maxFail)
+	}
+	multiFail := res["multiFail"].(map[string]any)
+	if ea, ok := asInt(multiFail["editsApplied"]); !ok || multiFail["ok"] != false || multiFail["changed"] != false || ea != 0 {
+		t.Fatalf("expected multi-edit soft failure to apply 0 edits, got: %+v", multiFail)
+	}
+	// Verify a.txt and c.txt remained untouched, while b.txt was updated
+	if rawA, _ := os.ReadFile(aPath); !strings.Contains(string(rawA), "calculateTotalScore") {
+		t.Fatalf("a.txt should be untouched: %s", string(rawA))
+	}
+	if rawB, _ := os.ReadFile(bPath); string(rawB) != "const value = 2;\n" {
+		t.Fatalf("b.txt should be updated, got: %q", string(rawB))
+	}
+	if rawC, _ := os.ReadFile(cPath); !strings.Contains(string(rawC), "line3") {
+		t.Fatalf("c.txt should be untouched after multi-edit soft failure: %s", string(rawC))
+	}
+
+	// 2. fs.editLines { soft: true } on out-of-range and expectStart/expectEnd mismatch
+	rLines := runCodeExec(ExecRequest{
+		Cwd: dir,
+		Code: `
+			var oor = fs.editLines("c.txt", 1, 99, "nope", { soft: true });
+			var badStart = fs.editLines("c.txt", 1, 2, "nope", { soft: true, expectStart: "NOPE" });
+			var badEnd = fs.editLines("c.txt", 1, 3, "nope", { soft: true, expectEnd: "NOPE" });
+			var okEdit = fs.editLines("c.txt", 3, 3, "LINE3", { expectStart: "line3" });
+			({ oor: oor, badStart: badStart, badEnd: badEnd, okEdit: okEdit });
+		`,
+	})
+	if rLines.Error != "" {
+		t.Fatalf("soft fs.editLines should not throw, got error: %s", rLines.Error)
+	}
+	rl := rLines.Result.(map[string]any)
+	for _, k := range []string{"oor", "badStart", "badEnd"} {
+		m := rl[k].(map[string]any)
+		if m["ok"] != false || m["changed"] != false || m["file"] != "c.txt" || m["error"] == "" {
+			t.Fatalf("expected soft failure for %s, got: %+v", k, m)
+		}
+	}
+	okEdit := rl["okEdit"].(map[string]any)
+	if okEdit["ok"] != true || okEdit["changed"] != true {
+		t.Fatalf("expected valid editLines ok=true, got: %+v", okEdit)
+	}
+	if rawC, _ := os.ReadFile(cPath); !strings.Contains(string(rawC), "LINE3") {
+		t.Fatalf("expected c.txt line 3 to be updated, got: %s", string(rawC))
+	}
+}
+
+func TestCheckOutputIdCachingAndLedger(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Failing sh.check caches raw output under outputId and surfaces it in FailedChecks
+	rFail := runCodeExec(ExecRequest{
+		Cwd:  dir,
+		Code: `sh.check("printf 'line1\\nFAIL: assertion x\\nline3_detail\\n'; exit 3");`,
+	})
+	if rFail.Error != "" {
+		t.Fatalf("unexpected error: %s", rFail.Error)
+	}
+	mFail := rFail.Result.(map[string]any)
+	outID, _ := mFail["outputId"].(string)
+	if outID == "" {
+		t.Fatalf("expected non-empty outputId on failed sh.check, got: %+v", mFail)
+	}
+	if bytesVal, ok := mFail["bytes"].(int); !ok || bytesVal <= 0 {
+		if b64, ok64 := mFail["bytes"].(int64); !ok64 || b64 <= 0 {
+			t.Fatalf("expected positive bytes on failed sh.check, got: %+v", mFail)
+		}
+	}
+	if len(rFail.FailedChecks) != 1 || !strings.Contains(rFail.FailedChecks[0], "outputId="+outID) {
+		t.Fatalf("expected FailedChecks to include outputId=%s, got: %+v", outID, rFail.FailedChecks)
+	}
+
+	// Follow-up code_read({ outputId }) retrieves full raw output
+	rRead := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		OutputId: outID,
+	})
+	if rRead.Error != "" {
+		t.Fatalf("code_read({ outputId }) error: %s", rRead.Error)
+	}
+	if !strings.Contains(rRead.Stdout, "line1") || !strings.Contains(rRead.Stdout, "FAIL: assertion x") || !strings.Contains(rRead.Stdout, "line3_detail") {
+		t.Fatalf("expected cached output to contain full raw text, got: %q", rRead.Stdout)
+	}
+
+	// 2. Passing sh.check: small output omits outputId, >2048B output caches outputId
+	rPass := runCodeExec(ExecRequest{
+		Cwd: dir,
+		Code: `
+			var small = sh.check("echo ok");
+			var big = sh.check("python3 -c \"print('x'*2500)\" 2>/dev/null || printf '%02500d\\n' 0");
+			({ small: small, big: big });
+		`,
+	})
+	if rPass.Error != "" {
+		t.Fatalf("passing sh.check error: %s", rPass.Error)
+	}
+	mp := rPass.Result.(map[string]any)
+	small := mp["small"].(map[string]any)
+	if _, exists := small["outputId"]; exists {
+		t.Fatalf("expected small passing sh.check to omit outputId, got: %+v", small)
+	}
+	big := mp["big"].(map[string]any)
+	bigID, _ := big["outputId"].(string)
+	if bigID == "" {
+		t.Fatalf("expected >2048B passing sh.check to cache outputId, got: %+v", big)
+	}
+	rReadBig := runCodeExec(ExecRequest{ReadOnly: true, OutputId: bigID})
+	if rReadBig.Error != "" || len(rReadBig.Stdout) <= 2048 {
+		t.Fatalf("expected >2048B cached output from passing check, err=%q len=%d", rReadBig.Error, len(rReadBig.Stdout))
+	}
+
+	// 3. sh.checkAll failure also caches outputId and records it in FailedChecks
+	rCA := runCodeExec(ExecRequest{
+		Cwd:  dir,
+		Code: `sh.checkAll(["true", "echo FAIL: suite2 >&2; exit 4"]);`,
+	})
+	if rCA.Error != "" {
+		t.Fatalf("sh.checkAll error: %s", rCA.Error)
+	}
+	caMap := rCA.Result.(map[string]any)
+	var caFail map[string]any
+	switch rs := caMap["results"].(type) {
+	case []map[string]any:
+		caFail = rs[1]
+	case []any:
+		caFail = rs[1].(map[string]any)
+	default:
+		t.Fatalf("unexpected checkAll results type %T", caMap["results"])
+	}
+	caID, _ := caFail["outputId"].(string)
+	if caID == "" || len(rCA.FailedChecks) != 1 || !strings.Contains(rCA.FailedChecks[0], "outputId="+caID) {
+		t.Fatalf("expected checkAll failure outputId in result & ledger, fail=%+v ledger=%+v", caFail, rCA.FailedChecks)
+	}
+}
+
+func TestPartialProgressCompletedBeforeError(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.js"), []byte("const a = 1;\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "missing.js"), []byte("const m = 1;\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	atomicFalse := false
+	res := runCodeExec(ExecRequest{
+		Cwd:    dir,
+		Atomic: &atomicFalse,
+		Code: `
+			fs.edit("a.js", "const a = 1;", "const a = 2;");
+			fs.write("b.js", "const b = 3;\n");
+			sh.run("echo step3");
+			fs.edit("missing.js", "DOES_NOT_EXIST", "nope");
+		`,
+	})
+	if res.Error == "" {
+		t.Fatalf("expected error on missing target")
+	}
+	wantSteps := []string{`fs.edit("a.js")`, `fs.write("b.js")`, `sh.run("echo step3")`}
+	if len(res.CompletedBeforeError) != len(wantSteps) {
+		t.Fatalf("expected %d CompletedBeforeError steps, got %d: %+v", len(wantSteps), len(res.CompletedBeforeError), res.CompletedBeforeError)
+	}
+	for i, w := range wantSteps {
+		if res.CompletedBeforeError[i] != w {
+			t.Fatalf("step %d: expected %q, got %q", i, w, res.CompletedBeforeError[i])
+		}
+	}
+	rendered := formatExecResult(res)
+	if !strings.Contains(rendered, `[completed before error: fs.edit("a.js"), fs.write("b.js"), sh.run("echo step3")]`) {
+		t.Fatalf("expected formatted result to render completed-before-error line, got:\n%s", rendered)
+	}
+
+	// Also verify atomic: true after sh.run auto-commit populates CompletedBeforeError
+	resAuto := runCodeExec(ExecRequest{
+		Cwd: dir,
+		Code: `
+			fs.edit("a.js", "const a = 2;", "const a = 3;");
+			sh.run("echo committed");
+			throw new Error("boom");
+		`,
+	})
+	if resAuto.Error == "" || len(resAuto.CompletedBeforeError) != 2 {
+		t.Fatalf("expected error + 2 completed steps after sh.run auto-commit, got err=%q steps=%+v", resAuto.Error, resAuto.CompletedBeforeError)
+	}
+	if !strings.Contains(formatExecResult(resAuto), `[completed before error: fs.edit("a.js"), sh.run("echo committed")]`) {
+		t.Fatalf("expected completed-before-error summary for atomic+sh.run, got:\n%s", formatExecResult(resAuto))
+	}
+}
+
+func TestFsJsonReadAndError(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "cfg.json"), []byte(`{"name":"demo","count":3,"items":["x","y"],"nilVal":null}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bad.json"), []byte(`{"broken": `), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "null.json"), []byte(`null`), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Works in strictly read-only code_read and code_exec
+	for _, ro := range []bool{true, false} {
+		r := runCodeExec(ExecRequest{
+			Cwd:      dir,
+			ReadOnly: ro,
+			Code:     `var c = fs.json("cfg.json"); var n = fs.json("null.json"); ({ name: c.name, count: c.count, second: c.items[1], isNull: c.nilVal === null, topNull: n === null });`,
+		})
+		if r.Error != "" {
+			t.Fatalf("fs.json (readOnly=%v) error: %s", ro, r.Error)
+		}
+		m := r.Result.(map[string]any)
+		if m["name"] != "demo" || m["second"] != "y" || m["isNull"] != true || m["topNull"] != true {
+			t.Fatalf("unexpected fs.json parsed result (readOnly=%v): %+v", ro, m)
+		}
+	}
+
+	// 2. Invalid JSON throws clear parse error including file path
+	rBad := runCodeExec(ExecRequest{
+		Cwd:      dir,
+		ReadOnly: true,
+		Code:     `fs.json("bad.json");`,
+	})
+	if rBad.Error == "" || !strings.Contains(rBad.Error, "bad.json") || !strings.Contains(rBad.Error, "invalid JSON") {
+		t.Fatalf("expected invalid JSON error mentioning bad.json, got: %q", rBad.Error)
+	}
+}

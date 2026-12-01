@@ -38,7 +38,7 @@ type rpcResponse struct {
 const apiReference = `Code Mode MCP — JavaScript Host API (runs in sandboxed Goja JS VM):
 
 Tools:
-  code_read  -> STRICTLY READ-ONLY (fs.glob/stat/read/readLines/readSmart/symbols/readFn/readFnAt/grep/grepFn/findSymbol/callers,
+  code_read  -> STRICTLY READ-ONLY (fs.glob/stat/read/readLines/json/readSmart/symbols/readFn/readFnAt/grep/grepFn/findSymbol/callers,
                 git.status/diff/log/show, zip.list/read/grep). Safe to auto-approve; zero write or shell blast radius.
   code_exec  -> Full read/write/shell with cross-file atomic staging (commits to disk only if
                 the script completes without error, or before sh.run / explicit fs.commit()).
@@ -55,6 +55,7 @@ fs (workspace-jailed to cwd):
   fs.stat(path)                          -> { exists, path, isDir, size, lines? }
   fs.read(path, startLine?, endLine?)    -> string (1-indexed inclusive line slice)
   fs.readLines(path, startLine?, end?)   -> string (1-indexed numbered lines "  12: ...")
+  fs.json(path)                          -> parsed JSON value (throws clear parse error with path on invalid JSON)
   fs.readSmart(pathOrArr, opts?)         -> auto-read small files in full (numbered) & auto-outline large files within inline budget (opts: { maxLines?, maxBytes?, headLines?, tailLines?, symbols?, optional? })
   fs.symbols(path)                       -> [{ name, kind, receiver?, signature?, line, endLine }]
                                             Go AST for .go; .method ... .end method for .smali; JS/TS/Py/Rust declarations
@@ -72,12 +73,14 @@ fs (workspace-jailed to cwd):
   fs.callers(symbol, globOrOpts?, opts?) -> [{ file, caller, receiver?, startLine, endLine, hitLines, snippets, text? }]
                                             Whole-word caller lookup across files, skipping definitions & comments, grouped by enclosing function
   fs.edit(path, target, replacement, opts?)
-                                         -> { changed, occurrences, file, dryRun, diff? }
-                                            opts: { optional?, replaceAll?, wholeWord?, expectCount?, maxReplacements? }
+                                         -> { ok, changed, occurrences, file, dryRun, diff?, error? }
+                                            opts: { optional?, soft?, replaceAll?, wholeWord?, expectCount?, maxReplacements? }
+                                            (soft: true returns { ok: false, changed: false, error } with line hint instead of throwing)
   fs.edit(path, [{ target, replacement, ... }], opts?)
-                                         -> atomic multi-edit
+                                         -> atomic multi-edit (supports { soft: true })
   fs.editLines(path, startLine, endLine, replacement, opts?)
-                                         -> replace 1-indexed inclusive line range (opts: { expectStart?, expectEnd? })
+                                         -> replace 1-indexed inclusive line range -> { ok, changed, file, dryRun, diff?, error? }
+                                            opts: { expectStart?, expectEnd?, soft? }
   fs.write(path, content)                -> { written, dryRun, file, bytes }
   fs.commit()                            -> flush staged atomic edits to disk immediately (auto-called on clean exit & before sh.run)
   fs.revert()                            -> restore all files touched in this script back to their pre-script disk state
@@ -102,11 +105,12 @@ sh (code_exec only, when allowShell !== false; global $ also bound as sh.$):
   sh.tmpDir()                            -> string (returns the auto-cleaned temp dir path for this invocation)
   sh.run(command, opts?)                 -> { ok, code, stdout, stderr, timedOut, durationMs, output, text(), lines(), json() }
                                             opts: { stdin?, head?, tail?, grep?, print?, detachAfterMs? }
-  sh.check(command, optsOrFilterRegex?)  -> { ok, code, timedOut, totalLines, matchCount, matches, tail, durationMs }
+  sh.check(command, optsOrFilterRegex?)  -> { ok, code, timedOut, totalLines, matchCount, matches, tail, durationMs, outputId?, bytes? }
                                             opts: { stdin?, filter?, maxMatches?, tailLines?, contextLines? (default 3), detachAfterMs? }
                                             Failed checks are tracked in the invocation ledger and surfaced even if later lines pass.
+                                            Raw output is cached as outputId on failure or >2048B (inspect via code_read({ outputId })).
   sh.parallel(cmds, opts?)               -> run shell commands concurrently (up to 8 workers), returning results in order
-  sh.checkAll(cmds, opts?)               -> run checks concurrently -> { ok, total, passedCount, failedCount, results }
+  sh.checkAll(cmds, opts?)               -> run checks concurrently -> { ok, total, passedCount, failedCount, results } (each result caches outputId on failure or >2048B)
   sh.spawn(cmd, opts?) / sh.jobs() / sh.wait(jobId, waitMs?) / sh.kill(jobId) -> background shell job management
 
 Sessions & Guardrails:
@@ -119,19 +123,19 @@ Sessions & Guardrails:
   - Set allowShell: false for pure read/edit sandboxing with zero shell execution.
   - Timeout defaults to 15000ms for code_read / 90000ms for code_exec (max 300000ms); stdout defaults to 9000 bytes (hard max 9600) in plain text so outputs always stay inline without MCP spillover.`
 
-const serverInstructions = "Each tool call is a full model round-trip — batch discovery and reads into 1-3 scripts rather than calling 1 file per turn. Use code_read as the default for ALL code reading (small, medium, or large files), multi-file discovery, audits, fs.readSmart(pathOrArr) (returns full numbered small files and auto-outlines large files within inline budget), fs.{glob,stat,read,readLines,symbols,readFn,readFnAt,grep,grepFn,findSymbol,callers} (including .smali and batch readFn), git.{status,diff,log,show}, and zip.{list,read,grep}. Use parallel native edit_file/write_file for normal edits (1-9 files), and use code_exec for builds/tests via sh.{$,run,check,parallel,checkAll,spawn,wait,kill,tmpFile} (always print every sh.check .ok/.code) or atomic 10+ file bulk refactors (diffMode:'stat' or 'none'). Pass sessionId to keep VM state across turns. Keep stdout concise (default 9000-byte / max 9600-byte plain-text cap to stay inline without spillover, with head+tail preservation and outputId pagination)."
+const serverInstructions = "Each tool call is a full model round-trip — batch discovery and reads into 1-3 scripts rather than calling 1 file per turn. Use code_read as the default for ALL code reading (small, medium, or large files), multi-file discovery, audits, fs.readSmart(pathOrArr) (returns full numbered small files and auto-outlines large files within inline budget), fs.{glob,stat,read,readLines,json,symbols,readFn,readFnAt,grep,grepFn,findSymbol,callers} (including .smali and batch readFn), git.{status,diff,log,show}, and zip.{list,read,grep}. Use parallel native edit_file/write_file for normal edits (1-9 files), and use code_exec for builds/tests via sh.{$,run,check,parallel,checkAll,spawn,wait,kill,tmpFile} (always print every sh.check .ok/.code) or atomic 10+ file bulk refactors (diffMode:'stat' or 'none'). Pass sessionId to keep VM state across turns. Keep stdout concise (default 9000-byte / max 9600-byte plain-text cap to stay inline without spillover, with head+tail preservation and outputId pagination)."
 
 func toolsList() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "code_read",
-			"description": "Execute a STRICTLY READ-ONLY sandboxed JavaScript script (Goja VM) for reading small/large files (fs.readSmart, fs.read, fs.readLines), parallel multi-file glob, grep, grepFn, findSymbol, callers, stat, symbols, readFn (single or batch array; supports .smali), readFnAt, git.{status,diff,log,show}, and zip.{list,read,grep}. No file writes and no shell execution — safe to auto-approve.",
+			"description": "Execute a STRICTLY READ-ONLY sandboxed JavaScript script (Goja VM) for reading small/large files (fs.readSmart, fs.read, fs.readLines, fs.json), parallel multi-file glob, grep, grepFn, findSymbol, callers, stat, symbols, readFn (single or batch array; supports .smali), readFnAt, git.{status,diff,log,show}, and zip.{list,read,grep}. No file writes and no shell execution — safe to auto-approve.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"code": map[string]any{
 						"type":        "string",
-						"description": "Read-only JavaScript source (omit when reading a cached chunk via outputId). Batch multi-file discovery and reads into 1-2 scripts instead of 1 file per turn. Globals: print, log, preview, console.{log,debug,tail,buffer,dropped,clear}, out.{used,limit,remaining,truncated}, fs.{glob,stat,read,readLines,readSmart,symbols,readFn,readFnAt,grep,grepFn,findSymbol,callers}, git.{status,diff,log,show}, zip.{list,read,grep}.",
+						"description": "Read-only JavaScript source (omit when reading a cached chunk via outputId). Batch multi-file discovery and reads into 1-2 scripts instead of 1 file per turn. Globals: print, log, preview, console.{log,debug,tail,buffer,dropped,clear}, out.{used,limit,remaining,truncated}, fs.{glob,stat,read,readLines,json,readSmart,symbols,readFn,readFnAt,grep,grepFn,findSymbol,callers}, git.{status,diff,log,show}, zip.{list,read,grep}.",
 					},
 					"cwd": map[string]any{
 						"type":        "string",
@@ -166,13 +170,13 @@ func toolsList() []map[string]any {
 		},
 		{
 			"name":        "code_exec",
-			"description": "Execute a sandboxed JavaScript script in a Go-hosted JS VM (Goja) to batch multi-file reads, symbol/caller discovery, atomic cross-file edits (fs.edit with closest-match hints and wholeWord/expectCount/maxReplacements, fs.editLines, fs.write, fs.revert, net-per-file diffs & dryRun), git/zip inspection, and shell orchestration ($, sh.quote, sh.tmpFile, sh.run/check with detachAfterMs, sh.parallel/checkAll, sh.spawn/jobs/wait/kill) in one tool call.",
+			"description": "Execute a sandboxed JavaScript script in a Go-hosted JS VM (Goja) to batch multi-file reads, symbol/caller discovery, atomic cross-file edits (fs.edit with closest-match hints, { soft: true }, and wholeWord/expectCount/maxReplacements, fs.editLines, fs.write, fs.revert, net-per-file diffs & dryRun), git/zip inspection, and shell orchestration ($, sh.quote, sh.tmpFile, sh.run/check with detachAfterMs & outputId caching, sh.parallel/checkAll, sh.spawn/jobs/wait/kill) in one tool call.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"code": map[string]any{
 						"type":        "string",
-						"description": "JavaScript source to execute. Globals: print, log, preview, console.{log,debug,tail,buffer,dropped,clear}, out.*, fs.{glob,stat,read,readLines,readSmart,symbols,readFn,readFnAt,grep,grepFn,findSymbol,callers,edit,editLines,write,commit,revert}, git.*, zip.*, $, sh.{$,quote,tmpFile,tmpDir,run,check,parallel,checkAll,spawn,jobs,wait,kill}. Cross-file edits are staged atomically; failed sh.check/checkAll calls are always surfaced.",
+						"description": "JavaScript source to execute. Globals: print, log, preview, console.{log,debug,tail,buffer,dropped,clear}, out.*, fs.{glob,stat,read,readLines,json,readSmart,symbols,readFn,readFnAt,grep,grepFn,findSymbol,callers,edit,editLines,write,commit,revert}, git.*, zip.*, $, sh.{$,quote,tmpFile,tmpDir,run,check,parallel,checkAll,spawn,jobs,wait,kill}. Cross-file edits are staged atomically; failed sh.check/checkAll calls are always surfaced.",
 					},
 					"cwd": map[string]any{
 						"type":        "string",
@@ -319,6 +323,17 @@ func formatExecResult(res ExecResult) string {
 		fmt.Fprintf(&b, "[running jobs: %s]\n", strings.Join(parts, ", "))
 	}
 	if res.Error != "" {
+		if len(res.CompletedBeforeError) > 0 {
+			steps := res.CompletedBeforeError
+			const maxShown = 8
+			var summary string
+			if len(steps) > maxShown {
+				summary = strings.Join(steps[:maxShown], ", ") + fmt.Sprintf(" (+%d more)", len(steps)-maxShown)
+			} else {
+				summary = strings.Join(steps, ", ")
+			}
+			fmt.Fprintf(&b, "[completed before error: %s]\n", summary)
+		}
 		b.WriteString("--- error ---\n")
 		b.WriteString(strings.TrimRight(res.Error, "\n"))
 		b.WriteByte('\n')
