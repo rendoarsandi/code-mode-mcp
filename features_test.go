@@ -483,26 +483,47 @@ func TestReadSmart(t *testing.T) {
 		t.Fatalf("expected large.json outline bounded by maxBytes=2200, got %d bytes", len(s4))
 	}
 
-	// 5. Missing file errors by default, and emits [not found] with optional: true
+	// 5. Missing single file errors by default; batch array soft-fails missing entries by default
 	r5 := runCodeExec(ExecRequest{
 		Cwd:      dir,
 		ReadOnly: true,
 		Code:     `fs.readSmart("does_not_exist.go")`,
 	})
 	if r5.Error == "" {
-		t.Fatalf("expected error for missing file without optional:true")
+		t.Fatalf("expected error for single missing file without optional:true")
+	}
+
+	r5Opt := runCodeExec(ExecRequest{
+		Cwd:      dir,
+		ReadOnly: true,
+		Code:     `fs.readSmart("does_not_exist.go", { optional: true })`,
+	})
+	if r5Opt.Error != "" {
+		t.Fatalf("r5Opt unexpected error: %s", r5Opt.Error)
+	}
+	if s5Opt, _ := r5Opt.Result.(string); !strings.Contains(s5Opt, "=== does_not_exist.go [not found] ===") {
+		t.Fatalf("expected [not found] for single file with optional:true, got:\n%s", s5Opt)
 	}
 
 	r6 := runCodeExec(ExecRequest{
 		Cwd:      dir,
 		ReadOnly: true,
-		Code:     `fs.readSmart(["small.go", "does_not_exist.go"], { optional: true })`,
+		Code:     `fs.readSmart(["small.go", "does_not_exist.go"])`,
 	})
 	if r6.Error != "" {
 		t.Fatalf("r6 unexpected error: %s", r6.Error)
 	}
 	s6, _ := r6.Result.(string)
 	if !strings.Contains(s6, "=== does_not_exist.go [not found] ===") || !strings.Contains(s6, "=== small.go (") {
-		t.Fatalf("expected optional missing entry and small.go content, got:\n%s", s6)
+		t.Fatalf("expected default soft-fail missing entry and small.go content, got:\n%s", s6)
+	}
+
+	r7 := runCodeExec(ExecRequest{
+		Cwd:      dir,
+		ReadOnly: true,
+		Code:     `fs.readSmart(["small.go", "does_not_exist.go"], { optional: false })`,
+	})
+	if r7.Error == "" {
+		t.Fatalf("expected error for array with explicit optional:false on missing file")
 	}
 }

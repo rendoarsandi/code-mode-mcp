@@ -52,6 +52,7 @@ var defaultCheckFailRe = regexp.MustCompile(`(?i)(FAIL|ERROR|ERR!|ERR_ASSERTION|
 type ExecRequest struct {
 	Code         string `json:"code"`
 	Cwd          string `json:"cwd"`
+	FallbackCwd  string `json:"-"`
 	DryRun       bool   `json:"dryRun"`
 	ReadOnly     bool   `json:"readOnly"`
 	Atomic       *bool  `json:"atomic"`
@@ -85,6 +86,7 @@ type ExecResult struct {
 	DurationMs   int64        `json:"durationMs"`
 	Error        string       `json:"error,omitempty"`
 	maxOut       int
+	resolvedCwd  string
 }
 
 type outputCache struct {
@@ -1133,7 +1135,24 @@ func runCodeExec(req ExecRequest) ExecResult {
 		return ExecResult{Error: "code is required (or pass outputId to read a cached chunk)", DurationMs: 0, maxOut: maxOut}
 	}
 
-	root := req.Cwd
+	var sess *vmSession
+	sessionID := strings.TrimSpace(req.SessionId)
+	if sessionID != "" {
+		sess = globalSessionPool.acquire(sessionID, req.ReadOnly, req.ResetSession)
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+	}
+
+	root := strings.TrimSpace(req.Cwd)
+	if root == "" && sess != nil && sess.cwd != "" {
+		root = sess.cwd
+	}
+	if root == "" {
+		root = strings.TrimSpace(req.FallbackCwd)
+	}
+	if root == "" {
+		root = strings.TrimSpace(os.Getenv("CODE_MODE_CWD"))
+	}
 	if root == "" {
 		if wd, err := os.Getwd(); err == nil {
 			root = wd
@@ -1172,11 +1191,8 @@ func runCodeExec(req ExecRequest) ExecResult {
 
 	var vm *goja.Runtime
 	var scratch *scratchConsole
-	sessionID := strings.TrimSpace(req.SessionId)
-	if sessionID != "" {
-		sess := globalSessionPool.acquire(sessionID, req.ReadOnly, req.ResetSession)
-		sess.mu.Lock()
-		defer sess.mu.Unlock()
+	if sess != nil {
+		sess.cwd = absRoot
 		sess.lastUsed = time.Now()
 		sess.evalCount++
 		vm = sess.vm
@@ -1442,8 +1458,10 @@ func runCodeExec(req ExecRequest) ExecResult {
 				panic(vm.NewTypeError(sig + " requires path or string[]"))
 			}
 			var paths []string
+			isArray := false
 			arg0 := call.Arguments[0]
 			if obj, ok := arg0.(*goja.Object); ok && obj.ClassName() == "Array" {
+				isArray = true
 				n := int(obj.Get("length").ToInteger())
 				for i := 0; i < n; i++ {
 					item := obj.Get(fmt.Sprintf("%d", i))
@@ -1485,7 +1503,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 				HeadLines: 30,
 				TailLines: 15,
 				Symbols:   true,
-				Optional:  false,
+				Optional:  isArray,
 			}
 			if len(call.Arguments) >= 2 && call.Arguments[1] != nil && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
 				if optObj := call.Arguments[1].ToObject(vm); optObj != nil {
@@ -3159,6 +3177,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			DurationMs:           time.Since(start).Milliseconds(),
 			Error:                errText,
 			maxOut:               maxOut,
+			resolvedCwd:          absRoot,
 		}
 		if len(sb.committedOnDisk) > 0 {
 			edited, diffs := sb.computeNetDiffs(true)
@@ -3184,6 +3203,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			DurationMs:           time.Since(start).Milliseconds(),
 			Error:                "atomic commit failed: " + commitErr.Error(),
 			maxOut:               maxOut,
+			resolvedCwd:          absRoot,
 		}
 	}
 
@@ -3203,6 +3223,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 		SessionId:    sessionID,
 		DurationMs:   time.Since(start).Milliseconds(),
 		maxOut:       maxOut,
+		resolvedCwd:  absRoot,
 	}
 	if val != nil && !goja.IsUndefined(val) && !goja.IsNull(val) {
 		res.Result = val.Export()

@@ -12,7 +12,7 @@ Instead of making dozens of sequential tool calls (`read_file`, `grep`, `edit_fi
   - `out.limit()` / `out.used()` / `out.remaining()` / `out.truncated()` (budget-aware scripting)
   - `fs.glob(pattern?, optsOrMaxFiles?)` (supports `**`, `{a,b}`, `{ maxFiles, ignore }`, and `.truncated` flag)
   - `fs.stat(path)`
-  - `fs.read(path, startLine?, endLine?)` / `fs.readLines(path, startLine?, endLine?)` / `fs.json(path)` / `fs.readSmart(pathOrArr, opts?)` (auto-reads small files in full numbered lines & auto-outlines large files within inline budget)
+  - `fs.read(path, startLine?, endLine?)` / `fs.readLines(path, startLine?, endLine?)` / `fs.json(path)` / `fs.readSmart(pathOrArr, opts?)` (auto-reads small files in full numbered lines & auto-outlines large files within inline budget; `optional` defaults to `true` for path arrays so missing files emit `[not found]` instead of aborting)
   - `fs.symbols(path)` (real `go/parser` AST for `.go` including receivers/types/consts/vars; `.method ... .end method` blocks with signatures for `.smali`; JS/TS exported consts/classes/functions/methods, Python, and Rust)
   - `fs.readFn(path, symbolOrArray, maxLines?)` (extracts full function/method/class/type body with 1-based line numbers, ±2 context lines, Go receiver-qualified names like `"(*Client).Start"`, `.smali` overload signatures like `"a(I)V"` / `"<init>"`, batch symbol arrays like `["foo", "bar"]` parsed in one pass, duplicate-definition `matches`, and closest-symbol `suggestions` on miss)
   - `fs.readFnAt(path, line, maxLines?)` (extracts innermost enclosing function/method/class around a 1-based line with ±15-line fallback on top-level lines)
@@ -50,6 +50,7 @@ go build -o bin/code-mode-mcp .
   }
 }
 ```
+> **Sticky `cwd`:** `cwd` is remembered per `sessionId` and across MCP calls after the first use, or you can pre-configure a default workspace root via `-cwd /path/to/repo` in `"args"` or `CODE_MODE_CWD`.
 
 ## Quick Start & Agent Rules Setup
 
@@ -67,14 +68,14 @@ Paste this prompt into your AI coding assistant right after cloning:
 Add this block to `~/.gemini/GEMINI.md` (Antigravity), `~/.claude/CLAUDE.md`, or your editor's rules file:
 
 ````markdown
-- **Code Mode (`code-mode` MCP) — MCP-First Read/Test + Native Edit Policy:**
-  - **Use `code_read({ code, cwd?, maxOutputBytes?, timeoutMs?, outputId?, outputOffset? })`** as the default for **ALL code reading** (small, medium, and large files), multi-file search/grep/caller tracing, and read-only git/archive inspection:
-    - Use `fs.readSmart(pathOrArr)` to read 1–N small/unknown-size files in full (auto-outlining large files within the inline budget), and `fs.{glob,stat,read,readLines,symbols,findSymbol,callers,readFn,readFnAt,grep,grepFn}`, `out.*`, `git.{status,diff,log,show}`, `zip.{list,read,grep}`.
+- **Code Mode (`code-mode` MCP) — Hybrid Threshold Policy:**
+  - **Native `read_file` / `run_command` for quick 1-off lookups:** use native `read_file` for 1–2 known files, binary/media files (images, PDFs, audio, video), MCP tool schema files, or when `code-mode` MCP is unavailable; use native `run_command` for single tiny commands (<20 lines output).
+  - **Use `code_read({ code, cwd?, maxOutputBytes?, timeoutMs?, outputId?, outputOffset? })`** for **3+ files, repo discovery/audits, cross-file `grep`/`grepFn`/`findSymbol`/`callers`, large files (`fs.readSmart`/`fs.symbols`/`fs.readFn`), read-only `git.*`, and `zip.*`**:
+    - `fs.readSmart(pathOrArr)` reads small files in full and auto-outlines large files within the inline budget (soft-failing missing entries with `[not found]` by default on arrays). `cwd` is sticky per `sessionId` and across calls after the first use.
     - **Batch discovery into 1–3 `code_read` scripts** — never issue sequential 1-file-per-turn `code_read` calls.
   - **Use parallel native `edit_file` / `write_file`** by default for **normal edits (1–9 files)** — preserves native diffs, avoids JS template-literal escaping friction, and emits fewer output tokens.
   - **Use `code_exec({ code, cwd?, dryRun?, atomic?, diffMode?, allowShell?, maxOutputBytes?, timeoutMs? })`** by default for **builds, linters, and test suites** (`sh.{check,checkAll,parallel,$,run,tmpFile}`) and for **10+ file mechanical bulk refactors** or `dryRun: true` previews (`fs.{edit,editLines,write}` with `diffMode: "stat"` or `"none"`).
     - **Always store and print every `sh.check()` result (`ok`, `code`)** — never run bare sequential `sh.check(...); sh.check(...);`, because `code_exec` only returns the last expression and silently masks earlier failures.
-  - **Native `read_file` / `run_command` fallbacks:** reserve native `read_file` only for binary/media files (images, PDFs, audio, video), MCP tool schema files, or when `code-mode` MCP is unavailable; reserve native `run_command` only for single tiny commands (<20 lines output).
 ````
 
 ### Why This Split Works

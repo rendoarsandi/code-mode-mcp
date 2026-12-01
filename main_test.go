@@ -412,6 +412,7 @@ func TestCrossFileAtomicRollbackAndCommit(t *testing.T) {
 }
 
 func TestCodeReadToolAndEditLines(t *testing.T) {
+	t.Cleanup(func() { setServerDefaultCwd("") })
 	tmp := t.TempDir()
 	fp := filepath.Join(tmp, "tpl.js")
 	_ = os.WriteFile(fp, []byte("const title = 'hi';\nconst msg = `hello ${name}\\nworld`;\nconst end = true;\n"), 0644)
@@ -564,6 +565,7 @@ function helper(a, b) {
 	}
 
 	// 6. MCP stdio response uses plain text without \u003c / \u003e / \u0026 escaping & includes initialize instructions
+	t.Cleanup(func() { setServerDefaultCwd("") })
 	input := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"code_read","arguments":{"cwd":` + mustJSON(tmp) + `,"code":"print('if (a < b && c > d) {}');"}}}`,
@@ -1013,6 +1015,57 @@ export const helper = () => 42;
 	c0Matches := marshalCompactNoEscape(resChk.Result.(map[string]any)["c0"].(map[string]any)["matches"])
 	if strings.Contains(c0Matches, "demo_test.go:42") {
 		t.Fatalf("expected contextLines:0 to omit following lines, got: %s", c0Matches)
+	}
+}
+
+func TestMCPStickyDefaultCwd(t *testing.T) {
+	setServerDefaultCwd("")
+	t.Cleanup(func() { setServerDefaultCwd("") })
+
+	dir1 := t.TempDir()
+	dir2 := t.TempDir()
+	dirEnv := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir1, "where.txt"), []byte("from-dir1"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir2, "where.txt"), []byte("from-dir2"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirEnv, "where.txt"), []byte("from-env"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. CODE_MODE_CWD acts as fallback when neither serverDefaultCwd nor request cwd is set
+	t.Setenv("CODE_MODE_CWD", dirEnv)
+	envInput := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_read","arguments":{"code":"fs.read('where.txt')"}}}` + "\n"
+	var envOut bytes.Buffer
+	if err := serveStdio(strings.NewReader(envInput), &envOut); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(envOut.String(), "from-env") || strings.Contains(envOut.String(), `"isError":true`) {
+		t.Fatalf("expected CODE_MODE_CWD fallback to read from-env, got: %s", envOut.String())
+	}
+
+	// 2. Explicit cwd on code_read becomes server-level sticky default for subsequent calls omitting cwd
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"code_read","arguments":{"cwd":` + mustJSON(dir1) + `,"code":"fs.read('where.txt')"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"code_exec","arguments":{"code":"fs.read('where.txt')"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"code_exec","arguments":{"cwd":` + mustJSON(dir2) + `,"code":"fs.read('where.txt')"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"code_read","arguments":{"code":"fs.read('where.txt')"}}}`,
+	}, "\n") + "\n"
+	var out bytes.Buffer
+	if err := serveStdio(strings.NewReader(input), &out); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("expected 4 responses, got %d: %s", len(lines), out.String())
+	}
+	if !strings.Contains(lines[0], "from-dir1") || !strings.Contains(lines[1], "from-dir1") {
+		t.Fatalf("expected sticky dir1 across code_read -> code_exec, got:\n%s\n%s", lines[0], lines[1])
+	}
+	if !strings.Contains(lines[2], "from-dir2") || !strings.Contains(lines[3], "from-dir2") {
+		t.Fatalf("expected updated sticky dir2 across code_exec -> code_read, got:\n%s\n%s", lines[2], lines[3])
 	}
 }
 

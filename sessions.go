@@ -95,6 +95,7 @@ type vmSession struct {
 	key       string
 	id        string
 	readOnly  bool
+	cwd       string
 	vm        *goja.Runtime
 	scratch   *scratchConsole
 	lastUsed  time.Time
@@ -154,6 +155,7 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 		if reset {
 			// Wait until any in-flight call finishes before resetting, or let caller lock and reset.
 			existing.mu.Lock()
+			existing.cwd = ""
 			existing.vm = newConfiguredVM()
 			existing.scratch = newScratchConsole(defaultScratchMaxLines)
 			existing.evalCount = 0

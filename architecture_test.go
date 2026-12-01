@@ -587,3 +587,68 @@ func TestFsJsonReadAndError(t *testing.T) {
 		t.Fatalf("expected invalid JSON error mentioning bad.json, got: %q", rBad.Error)
 	}
 }
+
+func TestStickySessionCwdAndReset(t *testing.T) {
+	dir1 := t.TempDir()
+	dir2 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir1, "marker.txt"), []byte("one"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir2, "marker.txt"), []byte("two"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	sid := "sticky-cwd-" + t.Name()
+
+	// 1. First call sets session cwd to dir1
+	r1 := runCodeExec(ExecRequest{
+		Cwd:       dir1,
+		ReadOnly:  true,
+		SessionId: sid,
+		Code:      `fs.read("marker.txt")`,
+	})
+	if r1.Error != "" || r1.Result != "one" {
+		t.Fatalf("r1 failed: err=%q res=%v", r1.Error, r1.Result)
+	}
+
+	// 2. Omitting cwd in the same session reuses dir1
+	r2 := runCodeExec(ExecRequest{
+		ReadOnly:  true,
+		SessionId: sid,
+		Code:      `fs.read("marker.txt")`,
+	})
+	if r2.Error != "" || r2.Result != "one" {
+		t.Fatalf("r2 failed to reuse session cwd: err=%q res=%v", r2.Error, r2.Result)
+	}
+
+	// 3. Explicit new cwd updates session sticky cwd to dir2
+	r3 := runCodeExec(ExecRequest{
+		Cwd:       dir2,
+		ReadOnly:  true,
+		SessionId: sid,
+		Code:      `fs.read("marker.txt")`,
+	})
+	if r3.Error != "" || r3.Result != "two" {
+		t.Fatalf("r3 failed to switch session cwd: err=%q res=%v", r3.Error, r3.Result)
+	}
+
+	r4 := runCodeExec(ExecRequest{
+		ReadOnly:  true,
+		SessionId: sid,
+		Code:      `fs.read("marker.txt")`,
+	})
+	if r4.Error != "" || r4.Result != "two" {
+		t.Fatalf("r4 failed to retain updated session cwd: err=%q res=%v", r4.Error, r4.Result)
+	}
+
+	// 4. ResetSession clears session cwd (falls back to FallbackCwd / process cwd)
+	r5 := runCodeExec(ExecRequest{
+		FallbackCwd:  dir1,
+		ReadOnly:     true,
+		SessionId:    sid,
+		ResetSession: true,
+		Code:         `fs.read("marker.txt")`,
+	})
+	if r5.Error != "" || r5.Result != "one" {
+		t.Fatalf("r5 failed after ResetSession: err=%q res=%v", r5.Error, r5.Result)
+	}
+}

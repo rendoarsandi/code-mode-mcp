@@ -4,10 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 )
 
 const (
@@ -56,7 +59,7 @@ fs (workspace-jailed to cwd):
   fs.read(path, startLine?, endLine?)    -> string (1-indexed inclusive line slice)
   fs.readLines(path, startLine?, end?)   -> string (1-indexed numbered lines "  12: ...")
   fs.json(path)                          -> parsed JSON value (throws clear parse error with path on invalid JSON)
-  fs.readSmart(pathOrArr, opts?)         -> auto-read small files in full (numbered) & auto-outline large files within inline budget (opts: { maxLines?, maxBytes?, headLines?, tailLines?, symbols?, optional? })
+  fs.readSmart(pathOrArr, opts?)         -> auto-read small files in full (numbered) & auto-outline large files within inline budget (opts: { maxLines?, maxBytes?, headLines?, tailLines?, symbols?, optional? }; optional defaults to true for arrays, false for single strings)
   fs.symbols(path)                       -> [{ name, kind, receiver?, signature?, line, endLine }]
                                             Go AST for .go; .method ... .end method for .smali; JS/TS/Py/Rust declarations
   fs.readFn(path, symbolOrArr, maxLines?)-> { found, file, symbol, receiver?, signature?, startLine, endLine, text, matches?, suggestions? }
@@ -115,6 +118,7 @@ sh (code_exec only, when allowShell !== false; global $ also bound as sh.$):
 
 Sessions & Guardrails:
   - Pass sessionId (optional) to reuse a persistent Goja VM & scratch console across turns (isolated per read-only vs read-write). Pass resetSession: true to clear.
+  - Sticky cwd: once cwd is passed (or configured via -cwd / CODE_MODE_CWD), subsequent calls in the same session or server process inherit it automatically when cwd is omitted.
   - Per-invocation guardrails: max 40 shell calls, 64 MiB file reads, 8 concurrent background jobs.
   - Cross-file edits are ATOMIC by default (atomic: true): if file #2 throws, file #1 is rolled back and disk stays untouched.
   - Truncated outputs preserve head+tail and return an outputId; pass { outputId, outputOffset } to code_read to page through the dropped bytes without re-running the script.
@@ -123,7 +127,7 @@ Sessions & Guardrails:
   - Set allowShell: false for pure read/edit sandboxing with zero shell execution.
   - Timeout defaults to 15000ms for code_read / 90000ms for code_exec (max 300000ms); stdout defaults to 9000 bytes (hard max 9600) in plain text so outputs always stay inline without MCP spillover.`
 
-const serverInstructions = "Each tool call is a full model round-trip — batch discovery and reads into 1-3 scripts rather than calling 1 file per turn. Use code_read as the default for ALL code reading (small, medium, or large files), multi-file discovery, audits, fs.readSmart(pathOrArr) (returns full numbered small files and auto-outlines large files within inline budget), fs.{glob,stat,read,readLines,json,symbols,readFn,readFnAt,grep,grepFn,findSymbol,callers} (including .smali and batch readFn), git.{status,diff,log,show}, and zip.{list,read,grep}. Use parallel native edit_file/write_file for normal edits (1-9 files), and use code_exec for builds/tests via sh.{$,run,check,parallel,checkAll,spawn,wait,kill,tmpFile} (always print every sh.check .ok/.code) or atomic 10+ file bulk refactors (diffMode:'stat' or 'none'). Pass sessionId to keep VM state across turns. Keep stdout concise (default 9000-byte / max 9600-byte plain-text cap to stay inline without spillover, with head+tail preservation and outputId pagination)."
+const serverInstructions = "Use native read_file for 1-2 quick known-file lookups and native run_command for single tiny commands (<20 lines). Use code_read for 3+ files, repo discovery/audits, cross-file grep/grepFn/findSymbol/callers, large files (fs.readSmart/fs.symbols/fs.readFn), read-only git.*, and zip.*; batch discovery into 1-3 scripts and note fs.readSmart([...]) defaults optional:true on arrays. Use parallel native edit_file/write_file for 1-9 file edits; use code_exec for builds/linters/tests (sh.check/checkAll/parallel, printing every sh.check .ok/.code) and 10+ file bulk refactors (dryRun:true, diffMode:'stat'|'none'). cwd is sticky per session and across calls after first use (or via -cwd / CODE_MODE_CWD). Keep stdout concise (default 9000B / max 9600B)."
 
 func toolsList() []map[string]any {
 	return []map[string]any{
@@ -139,7 +143,7 @@ func toolsList() []map[string]any {
 					},
 					"cwd": map[string]any{
 						"type":        "string",
-						"description": "Workspace root directory (paths are jailed inside this directory). Defaults to server working directory.",
+						"description": "Workspace root directory (paths are jailed inside this directory). Optional after the first call — defaults to session cwd, last used cwd, CODE_MODE_CWD / -cwd, or server working directory.",
 					},
 					"sessionId": map[string]any{
 						"type":        "string",
@@ -180,7 +184,7 @@ func toolsList() []map[string]any {
 					},
 					"cwd": map[string]any{
 						"type":        "string",
-						"description": "Workspace root directory (paths are jailed inside this directory). Defaults to server working directory.",
+						"description": "Workspace root directory (paths are jailed inside this directory). Optional after the first call — defaults to session cwd, last used cwd, CODE_MODE_CWD / -cwd, or server working directory.",
 					},
 					"sessionId": map[string]any{
 						"type":        "string",
@@ -357,6 +361,23 @@ func formatExecResult(res ExecResult) string {
 	return b.String()
 }
 
+var (
+	serverDefaultCwdMu sync.RWMutex
+	serverDefaultCwd   string
+)
+
+func getServerDefaultCwd() string {
+	serverDefaultCwdMu.RLock()
+	defer serverDefaultCwdMu.RUnlock()
+	return serverDefaultCwd
+}
+
+func setServerDefaultCwd(dir string) {
+	serverDefaultCwdMu.Lock()
+	serverDefaultCwd = dir
+	serverDefaultCwdMu.Unlock()
+}
+
 func handleRPC(req rpcRequest) *rpcResponse {
 	switch req.Method {
 	case "initialize":
@@ -413,7 +434,11 @@ func handleRPC(req rpcRequest) *rpcResponse {
 			execReq.ReadOnly = true
 			execReq.DryRun = false
 			execReq.AllowShell = &allowFalse
+			execReq.FallbackCwd = getServerDefaultCwd()
 			execRes := runCodeExec(execReq)
+			if strings.TrimSpace(execReq.Cwd) != "" && execRes.resolvedCwd != "" {
+				setServerDefaultCwd(execRes.resolvedCwd)
+			}
 			isErr := execRes.Error != ""
 			return &rpcResponse{
 				JSONRPC: "2.0",
@@ -430,7 +455,11 @@ func handleRPC(req rpcRequest) *rpcResponse {
 					return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "invalid arguments: " + err.Error()}}
 				}
 			}
+			execReq.FallbackCwd = getServerDefaultCwd()
 			execRes := runCodeExec(execReq)
+			if strings.TrimSpace(execReq.Cwd) != "" && execRes.resolvedCwd != "" {
+				setServerDefaultCwd(execRes.resolvedCwd)
+			}
 			isErr := execRes.Error != ""
 			return &rpcResponse{
 				JSONRPC: "2.0",
@@ -478,6 +507,20 @@ func serveStdio(r io.Reader, w io.Writer) error {
 }
 
 func main() {
+	cwdFlag := flag.String("cwd", "", "default workspace root directory")
+	flag.Parse()
+	if flagCwd := strings.TrimSpace(*cwdFlag); flagCwd != "" {
+		abs, err := filepath.Abs(flagCwd)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "code-mode-mcp invalid -cwd: %v\n", err)
+			os.Exit(1)
+		}
+		if st, err := os.Stat(abs); err != nil || !st.IsDir() {
+			fmt.Fprintf(os.Stderr, "code-mode-mcp -cwd does not exist or is not a directory: %s\n", abs)
+			os.Exit(1)
+		}
+		setServerDefaultCwd(abs)
+	}
 	if err := serveStdio(os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintf(os.Stderr, "code-mode-mcp fatal: %v\n", err)
 		os.Exit(1)
