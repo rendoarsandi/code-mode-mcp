@@ -16,6 +16,7 @@ type readFnResult struct {
 	File        string   `json:"file"`
 	Symbol      string   `json:"symbol"`
 	Receiver    string   `json:"receiver,omitempty"`
+	Signature   string   `json:"signature,omitempty"`
 	StartLine   int      `json:"startLine,omitempty"`
 	EndLine     int      `json:"endLine,omitempty"`
 	Truncated   bool     `json:"truncated,omitempty"`
@@ -25,11 +26,12 @@ type readFnResult struct {
 }
 
 type symbolInfo struct {
-	Name     string `json:"name"`
-	Kind     string `json:"kind"`
-	Receiver string `json:"receiver,omitempty"`
-	Line     int    `json:"line"`
-	EndLine  int    `json:"endLine"`
+	Name      string `json:"name"`
+	Kind      string `json:"kind"`
+	Receiver  string `json:"receiver,omitempty"`
+	Signature string `json:"signature,omitempty"`
+	Line      int    `json:"line"`
+	EndLine   int    `json:"endLine"`
 }
 
 type symbolSpec struct {
@@ -492,8 +494,8 @@ func buildFnResult(rel, symbol string, lines []string, defIdx, endIdx, maxLines 
 	if maxLines <= 0 {
 		maxLines = 200
 	}
-	if maxLines > 500 {
-		maxLines = 500
+	if maxLines > 1000 {
+		maxLines = 1000
 	}
 	// Include 2 lines of surrounding context above and below so adjacent declarations/TDZ are visible.
 	startIdx := defIdx - 2
@@ -639,8 +641,57 @@ func extractGoSymbolsAST(rel, src string) ([]symbolInfo, bool) {
 	return out, true
 }
 
+func extractSmaliSymbols(lines []string) []symbolInfo {
+	var out []symbolInfo
+	for i := 0; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if !strings.HasPrefix(trimmed, ".method ") && !strings.HasPrefix(trimmed, ".method\t") {
+			continue
+		}
+		decl := trimmed
+		if hash := strings.IndexByte(decl, '#'); hash >= 0 {
+			decl = strings.TrimSpace(decl[:hash])
+		}
+		fields := strings.Fields(decl)
+		if len(fields) < 2 {
+			continue
+		}
+		tok := fields[len(fields)-1]
+		name := tok
+		sig := ""
+		if paren := strings.IndexByte(tok, '('); paren > 0 {
+			name = tok[:paren]
+			sig = tok[paren:]
+		}
+		endIdx := len(lines) - 1
+		for j := i + 1; j < len(lines); j++ {
+			t := strings.TrimSpace(lines[j])
+			if t == ".end method" || strings.HasPrefix(t, ".end method ") || strings.HasPrefix(t, ".end method\t") || strings.HasPrefix(t, ".end method#") {
+				endIdx = j
+				break
+			}
+			if strings.HasPrefix(t, ".method ") || strings.HasPrefix(t, ".method\t") {
+				endIdx = j - 1
+				break
+			}
+		}
+		out = append(out, symbolInfo{
+			Name:      name,
+			Kind:      "method",
+			Signature: sig,
+			Line:      i + 1,
+			EndLine:   endIdx + 1,
+		})
+		i = endIdx
+	}
+	return out
+}
+
 func matchesSymbolQuery(sym symbolInfo, query string) bool {
 	if sym.Name == query {
+		return true
+	}
+	if sym.Signature != "" && sym.Name+sym.Signature == query {
 		return true
 	}
 	if sym.Receiver == "" {
@@ -662,12 +713,16 @@ func extractSymbols(rel, text string) []symbolInfo {
 }
 
 func extractSymbolsFromLines(rel string, lines []string) []symbolInfo {
-	if strings.EqualFold(filepath.Ext(rel), ".go") {
+	ext := strings.ToLower(filepath.Ext(rel))
+	if ext == ".go" {
 		if syms, ok := extractGoSymbolsAST(rel, strings.Join(lines, "\n")); ok {
 			return syms
 		}
 	}
-	isPy := strings.EqualFold(filepath.Ext(rel), ".py")
+	if ext == ".smali" {
+		return extractSmaliSymbols(lines)
+	}
+	isPy := ext == ".py"
 	st := newBraceScanState(rel)
 	var out []symbolInfo
 	for i, line := range lines {
@@ -744,6 +799,7 @@ func extractFunctionAtWithSymbols(rel string, lines []string, syms []symbolInfo,
 		best := syms[bestIdx]
 		res := buildFnResult(rel, best.Name, lines, best.Line-1, best.EndLine-1, maxLines, nil)
 		res.Receiver = best.Receiver
+		res.Signature = best.Signature
 		return res
 	}
 
@@ -765,13 +821,8 @@ func extractFunctionAtWithSymbols(rel string, lines []string, syms []symbolInfo,
 	}
 }
 
-// extractFunction locates a function/method/class definition by symbol name and returns
-// its full body with 1-based line numbers so callers never miss surrounding lines.
-// If multiple symbols share the name, Matches lists all 1-based definition line numbers.
-func extractFunction(rel, text, symbol string, maxLines int) readFnResult {
-	lines := strings.Split(text, "\n")
-	syms := extractSymbolsFromLines(rel, lines)
-
+// extractFunctionWithSymbols locates a symbol definition using pre-parsed lines and symbols.
+func extractFunctionWithSymbols(rel string, lines []string, syms []symbolInfo, symbol string, maxLines int) readFnResult {
 	var matchedSyms []symbolInfo
 	var matchLines []int
 	for _, sym := range syms {
@@ -802,5 +853,31 @@ func extractFunction(rel, text, symbol string, maxLines int) readFnResult {
 
 	res := buildFnResult(rel, chosen.Name, lines, chosen.Line-1, chosen.EndLine-1, maxLines, matchLines)
 	res.Receiver = chosen.Receiver
+	res.Signature = chosen.Signature
 	return res
+}
+
+// extractFunction locates a function/method/class definition by symbol name and returns
+// its full body with 1-based line numbers so callers never miss surrounding lines.
+// If multiple symbols share the name, Matches lists all 1-based definition line numbers.
+func extractFunction(rel, text, symbol string, maxLines int) readFnResult {
+	lines := strings.Split(text, "\n")
+	syms := extractSymbolsFromLines(rel, lines)
+	return extractFunctionWithSymbols(rel, lines, syms, symbol, maxLines)
+}
+
+// extractFunctionsBatch resolves an ordered list of symbol names in a single parse pass.
+func extractFunctionsBatch(rel, text string, symbols []string, maxLines int) []readFnResult {
+	lines := strings.Split(text, "\n")
+	syms := extractSymbolsFromLines(rel, lines)
+	out := make([]readFnResult, len(symbols))
+	for i, sym := range symbols {
+		trimmed := strings.TrimSpace(sym)
+		if trimmed == "" {
+			out[i] = readFnResult{Found: false, File: rel, Symbol: ""}
+			continue
+		}
+		out[i] = extractFunctionWithSymbols(rel, lines, syms, trimmed, maxLines)
+	}
+	return out
 }

@@ -1,0 +1,382 @@
+package main
+
+import (
+	"archive/zip"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func runGitHelper(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Tester",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Tester",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+	}
+}
+
+func TestGitLogAndShowInReadOnlyMode(t *testing.T) {
+	tmp := t.TempDir()
+	runGitHelper(t, tmp, "init")
+	if err := os.WriteFile(filepath.Join(tmp, "a.txt"), []byte("line1\nline2\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitHelper(t, tmp, "add", "a.txt")
+	runGitHelper(t, tmp, "commit", "-m", "Initial commit")
+
+	if err := os.WriteFile(filepath.Join(tmp, "a.txt"), []byte("line1\nline2-mod\nline3\nline4\nline5\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitHelper(t, tmp, "add", "a.txt")
+	runGitHelper(t, tmp, "commit", "-m", "Second commit adding lines")
+
+	// 1. git.log default/oneline, stat, patch in strictly read-only mode
+	res := runCodeExec(ExecRequest{
+		Cwd:      tmp,
+		ReadOnly: true,
+		Code: `
+			var l1 = git.log({ n: 2 });
+			var lStat = git.log({ n: 1, stat: true });
+			var lPatch = git.log({ n: 1, patch: true });
+			var sHead = git.show("HEAD", { stat: true });
+			var sLim = git.show("HEAD", { maxLines: 4 });
+			({ l1: l1, lStat: lStat, lPatch: lPatch, sHead: sHead, sLim: sLim });
+		`,
+	})
+	if res.Error != "" {
+		t.Fatalf("git.log/show failed: %s", res.Error)
+	}
+	b, _ := json.Marshal(res.Result)
+	s := string(b)
+	if !strings.Contains(s, "Second commit adding lines") || !strings.Contains(s, "Initial commit") {
+		t.Fatalf("expected both commits in git.log, got: %s", s)
+	}
+	if !strings.Contains(s, "a.txt |") || !strings.Contains(s, "+line2-mod") {
+		t.Fatalf("expected stat and patch details, got: %s", s)
+	}
+	if !strings.Contains(s, "truncated: showed 4/") {
+		t.Fatalf("expected git.show maxLines truncation, got: %s", s)
+	}
+
+	// 2. Reject flag injection in git.show and git.log rev
+	resBad := runCodeExec(ExecRequest{
+		Cwd:      tmp,
+		ReadOnly: true,
+		Code:     `git.show("--output=pwn.txt")`,
+	})
+	if resBad.Error == "" || !strings.Contains(resBad.Error, "cannot start with '-'") {
+		t.Fatalf("expected flag injection rejection in git.show, got: %+v", resBad)
+	}
+	if _, err := os.Stat(filepath.Join(tmp, "pwn.txt")); err == nil {
+		t.Fatalf("pwn.txt should never be created")
+	}
+
+	resBadLog := runCodeExec(ExecRequest{
+		Cwd:      tmp,
+		ReadOnly: true,
+		Code:     `git.log({ rev: "--output=pwn.txt" })`,
+	})
+	if resBadLog.Error == "" || !strings.Contains(resBadLog.Error, "cannot start with '-'") {
+		t.Fatalf("expected flag injection rejection in git.log, got: %+v", resBadLog)
+	}
+}
+
+func TestShTmpFileStdinAndOutputFiltering(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. sh.tmpFile writes inside $TMPDIR and auto-cleans after code_exec returns
+	res := runCodeExec(ExecRequest{
+		Cwd: tmp,
+		Code: `
+			var f = sh.tmpFile("sub/hello.txt", "alpha\nbeta\ngamma\ndelta\nepsilon\n");
+			var r = sh.run('cat "' + f + '"', { head: 2, tail: 1, print: true });
+			({ path: f, dir: sh.tmpDir(), code: r.code, stdout: r.stdout });
+		`,
+	})
+	if res.Error != "" {
+		t.Fatalf("sh.tmpFile/run failed: %s", res.Error)
+	}
+	m, ok := res.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map result, got %#v", res.Result)
+	}
+	tmpFilePath, _ := m["path"].(string)
+	tmpDirPath, _ := m["dir"].(string)
+	if tmpFilePath == "" || tmpDirPath == "" {
+		t.Fatalf("expected non-empty tmpFile and tmpDir, got %#v", m)
+	}
+	if _, err := os.Stat(tmpDirPath); !os.IsNotExist(err) {
+		t.Fatalf("expected tmpDir %s to be auto-cleaned after execution", tmpDirPath)
+	}
+	if !strings.Contains(res.Stdout, "alpha") || !strings.Contains(res.Stdout, "lines omitted") || !strings.Contains(res.Stdout, "epsilon") {
+		t.Fatalf("expected head+tail filtered auto-printed output, got: %q", res.Stdout)
+	}
+
+	// 2. sh.run stdin + grep filtering + stderr preservation on non-zero exit
+	res2 := runCodeExec(ExecRequest{
+		Cwd: tmp,
+		Code: `
+			var r1 = sh.run("cat", {
+				stdin: "ok one\nERR bad\nok two\nERR worse\n",
+				grep: /ERR/,
+				head: 1
+			});
+			var r2 = sh.run("echo 'fatal boom' >&2; exit 2", { grep: /NOMATCH/, print: true });
+			({ r1: r1, r2: r2 });
+		`,
+	})
+	if res2.Error != "" {
+		t.Fatalf("sh.run stdin/grep failed: %s", res2.Error)
+	}
+	b2, _ := json.Marshal(res2.Result)
+	s2 := string(b2)
+	if !strings.Contains(s2, "ERR bad") || strings.Contains(s2, "ok one") || !strings.Contains(s2, "1 more lines omitted") {
+		t.Fatalf("unexpected grep+head output: %s", s2)
+	}
+	if !strings.Contains(res2.Stdout, "[stderr]") || !strings.Contains(res2.Stdout, "fatal boom") || !strings.Contains(res2.Stdout, "[exit code 2]") {
+		t.Fatalf("expected stderr & exit code preserved on non-zero exit, got stdout: %q", res2.Stdout)
+	}
+
+	// 3. sh.tmpFile blocks path traversal and respects allowShell=false
+	resEsc := runCodeExec(ExecRequest{
+		Cwd:  tmp,
+		Code: `sh.tmpFile("../escape.txt", "bad")`,
+	})
+	if resEsc.Error == "" || !strings.Contains(resEsc.Error, "escapes temp directory") {
+		t.Fatalf("expected temp dir escape error, got: %+v", resEsc)
+	}
+
+	allowFalse := false
+	resNoSh := runCodeExec(ExecRequest{
+		Cwd:        tmp,
+		AllowShell: &allowFalse,
+		Code:       `sh.tmpFile("a.txt", "x")`,
+	})
+	if resNoSh.Error == "" || !strings.Contains(resNoSh.Error, "disabled") {
+		t.Fatalf("expected sh.tmpFile disabled with allowShell=false, got: %+v", resNoSh)
+	}
+}
+
+func TestSmaliSupportAndBatchReadFn(t *testing.T) {
+	tmp := t.TempDir()
+	smaliSrc := strings.Join([]string{
+		`.class public final Lcom/example/Billing;`,
+		`.super Ljava/lang/Object;`,
+		``,
+		`.field private flag:Z`,
+		``,
+		`.method public constructor <init>(Landroid/content/Context;)V`,
+		`    .registers 2`,
+		`    invoke-direct {p0}, Ljava/lang/Object;-><init>()V`,
+		`    return-void`,
+		`.end method`,
+		``,
+		`.method public a(I)V`,
+		`    .locals 1`,
+		`    const/4 v0, 0x1`,
+		`    return-void`,
+		`.end method`,
+		``,
+		`.method public a(Ljava/lang/String;)Z`,
+		`    .locals 1`,
+		`    const-string v0, "PREMIUM_OK"`,
+		`    const/4 v0, 0x1`,
+		`    return v0`,
+		`.end method`,
+		``,
+		`.method public isPremium()Z`,
+		`    .locals 1`,
+		`    invoke-virtual {p0, p1}, Lcom/example/Billing;->a(Ljava/lang/String;)Z`,
+		`    move-result v0`,
+		`    return v0`,
+		`.end method`,
+	}, "\n")
+	if err := os.WriteFile(filepath.Join(tmp, "Billing.smali"), []byte(smaliSrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	res := runCodeExec(ExecRequest{
+		Cwd:      tmp,
+		ReadOnly: true,
+		Code: `
+			var syms = fs.symbols("Billing.smali");
+			var batch = fs.readFn("Billing.smali", ["<init>", "a(Ljava/lang/String;)Z", "isPremium", "nonExistent"]);
+			var gf = fs.grepFn(/PREMIUM_OK/, "**/*.smali");
+			var found = fs.findSymbol("isPremium", "**/*.smali");
+			({
+				isBatchArray: Array.isArray(batch),
+				syms: syms,
+				batch: batch,
+				gf: gf,
+				found: found
+			});
+		`,
+	})
+	if res.Error != "" {
+		t.Fatalf("smali test failed: %s", res.Error)
+	}
+	s := marshalCompactNoEscape(res.Result)
+
+	// Verify 4 methods extracted with signatures
+	if !strings.Contains(s, `"isBatchArray":true`) {
+		t.Fatalf("expected batch fs.readFn to return a JS Array, got: %s", s)
+	}
+	if !strings.Contains(s, `"name":"<init>"`) || !strings.Contains(s, `"signature":"(Ljava/lang/String;)Z"`) {
+		t.Fatalf("expected smali symbols with signatures, got: %s", s)
+	}
+
+	var parsed struct {
+		Batch []readFnResult `json:"batch"`
+		GF    []struct {
+			Symbol    string `json:"symbol"`
+			Signature string `json:"signature"`
+		} `json:"gf"`
+	}
+	if err := json.Unmarshal([]byte(s), &parsed); err != nil {
+		t.Fatalf("unmarshal smali result failed: %v", err)
+	}
+	if len(parsed.Batch) != 4 {
+		t.Fatalf("expected 4 batch results, got %d", len(parsed.Batch))
+	}
+	if !parsed.Batch[0].Found || parsed.Batch[0].Symbol != "<init>" {
+		t.Fatalf("expected <init> found: %+v", parsed.Batch[0])
+	}
+	if !parsed.Batch[1].Found || !strings.Contains(parsed.Batch[1].Text, "PREMIUM_OK") {
+		t.Fatalf("expected exact smali overload a(Ljava/lang/String;)Z, got: %+v", parsed.Batch[1])
+	}
+	if !parsed.Batch[2].Found || parsed.Batch[2].Symbol != "isPremium" {
+		t.Fatalf("expected isPremium found: %+v", parsed.Batch[2])
+	}
+	if parsed.Batch[3].Found || len(parsed.Batch[3].Suggestions) == 0 {
+		t.Fatalf("expected nonExistent found=false with suggestions, got: %+v", parsed.Batch[3])
+	}
+	if len(parsed.GF) != 1 || parsed.GF[0].Symbol != "a" || parsed.GF[0].Signature != "(Ljava/lang/String;)Z" {
+		t.Fatalf("unexpected grepFn smali result: %+v", parsed.GF)
+	}
+}
+
+func TestZipHelperInReadOnlyMode(t *testing.T) {
+	tmp := t.TempDir()
+	zipPath := filepath.Join(tmp, "sample.apk")
+
+	f, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	addEntry := func(name string, data []byte) {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	addEntry("META-INF/MANIFEST.MF", []byte("Manifest-Version: 1.0\nMain-Class: com.example.App\nCreated-By: test\n"))
+	addEntry("res/values/strings.xml", []byte("<resources>\n  <string name=\"app_name\">DemoApp</string>\n  <string name=\"api_url\">https://api.example.com</string>\n</resources>\n"))
+	addEntry("classes.dex", []byte{'d', 'e', 'x', '\n', '0', '3', '5', 0x00, 0x01, 0x02})
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	res := runCodeExec(ExecRequest{
+		Cwd:      tmp,
+		ReadOnly: true,
+		Code: `
+			var all = zip.list("sample.apk");
+			var xmlOnly = zip.list("sample.apk", "**/*.xml");
+			var mfLine2 = zip.read("sample.apk", "META-INF/MANIFEST.MF", 2, 2);
+			var dexHex = zip.read("sample.apk", "classes.dex", { encoding: "hex" });
+			var hits = zip.grep("sample.apk", /DemoApp|Main-Class/);
+			({
+				allLen: all.length,
+				totalEntries: all.totalEntries,
+				xmlOnly: xmlOnly,
+				mfLine2: mfLine2,
+				dexHex: dexHex,
+				hits: hits,
+				skippedBin: hits.skippedBinaryEntries
+			});
+		`,
+	})
+	if res.Error != "" {
+		t.Fatalf("zip helper failed: %s", res.Error)
+	}
+	b, _ := json.Marshal(res.Result)
+	s := string(b)
+	if !strings.Contains(s, `"allLen":3`) || !strings.Contains(s, `"totalEntries":3`) {
+		t.Fatalf("unexpected zip.list result: %s", s)
+	}
+	if !strings.Contains(s, `"mfLine2":"Main-Class: com.example.App"`) {
+		t.Fatalf("unexpected zip.read line slice: %s", s)
+	}
+	if !strings.Contains(s, `"dexHex":"6465780a303335000102"`) {
+		t.Fatalf("unexpected zip.read hex: %s", s)
+	}
+	if !strings.Contains(s, `"entry":"res/values/strings.xml"`) || !strings.Contains(s, `"skippedBin":1`) {
+		t.Fatalf("unexpected zip.grep result: %s", s)
+	}
+
+	// Workspace jail check
+	resEsc := runCodeExec(ExecRequest{
+		Cwd:      tmp,
+		ReadOnly: true,
+		Code:     `zip.list("../outside.zip")`,
+	})
+	if resEsc.Error == "" || !strings.Contains(resEsc.Error, "escapes workspace root") {
+		t.Fatalf("expected zip workspace jail error, got: %+v", resEsc)
+	}
+}
+
+func TestTopLevelReturnAndInlineOutputCap(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Top-level return should succeed via IIFE fallback without SyntaxError
+	res := runCodeExec(ExecRequest{
+		Code:     "var x = 21; if (x > 10) return x * 2; print('unreachable');",
+		Cwd:      dir,
+		ReadOnly: true,
+	})
+	if res.Error != "" {
+		t.Fatalf("expected top-level return to succeed, got error: %s", res.Error)
+	}
+	b, _ := json.Marshal(res.Result)
+	if string(b) != "42" {
+		t.Fatalf("expected result 42, got %s", string(b))
+	}
+	if res.Stdout != "" {
+		t.Fatalf("expected unreachable print not to run, got stdout %q", res.Stdout)
+	}
+
+	// 2. Requesting maxOutputBytes above maxOutByteLimit (9600) is clamped to prevent MCP spillover
+	resCap := runCodeExec(ExecRequest{
+		Code:       "print('A'.repeat(20000));",
+		Cwd:        dir,
+		ReadOnly:   true,
+		MaxOutByte: 65536,
+	})
+	if resCap.Error != "" {
+		t.Fatalf("unexpected error: %s", resCap.Error)
+	}
+	if !resCap.Truncated {
+		t.Fatalf("expected output to be truncated at inline cap")
+	}
+	if len(resCap.Stdout) > maxOutByteLimit+200 {
+		t.Fatalf("expected stdout bounded near %d bytes, got %d", maxOutByteLimit, len(resCap.Stdout))
+	}
+}

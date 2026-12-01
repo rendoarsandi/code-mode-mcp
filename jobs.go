@@ -1,0 +1,745 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os/exec"
+	"regexp"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/dop251/goja"
+)
+
+const (
+	maxShellCallsPerExec = 40
+	maxReadBytesPerExec  = 64 << 20 // 64 MiB per invocation
+	maxConcurrentJobs    = 8
+	maxRetainedJobs      = 32
+	maxJobOutputBytes    = 2 << 20 // 2 MiB per job stream
+	maxParallelWorkers   = 8
+)
+
+type failedCheckEntry struct {
+	Command  string
+	Code     int
+	TimedOut bool
+	Summary  string
+}
+
+// execLedger tracks per-invocation shell/read quotas and any failed sh.check / sh.checkAll checks.
+type execLedger struct {
+	mu            sync.Mutex
+	shellCalls    int
+	fileReadBytes int64
+	failedChecks  []failedCheckEntry
+}
+
+func newExecLedger() *execLedger {
+	return &execLedger{}
+}
+
+func (l *execLedger) checkShellQuota(n int) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.shellCalls+n > maxShellCallsPerExec {
+		return fmt.Errorf("shell call quota exceeded (%d + %d > %d max per invocation)", l.shellCalls, n, maxShellCallsPerExec)
+	}
+	l.shellCalls += n
+	return nil
+}
+
+func (l *execLedger) recordReadBytes(n int64) error {
+	if n <= 0 {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.fileReadBytes+n > maxReadBytesPerExec {
+		return fmt.Errorf("file read byte quota exceeded (%d MiB max per invocation)", maxReadBytesPerExec/(1024*1024))
+	}
+	l.fileReadBytes += n
+	return nil
+}
+
+func (l *execLedger) recordFailedCheck(cmd string, code int, timedOut bool, summary string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.failedChecks = append(l.failedChecks, failedCheckEntry{
+		Command:  cmd,
+		Code:     code,
+		TimedOut: timedOut,
+		Summary:  summary,
+	})
+}
+
+func (l *execLedger) formatFailedChecks() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.failedChecks) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(l.failedChecks))
+	seen := make(map[string]bool, len(l.failedChecks))
+	for _, fc := range l.failedChecks {
+		cmdShort := strings.TrimSpace(strings.ReplaceAll(fc.Command, "\n", " "))
+		if len(cmdShort) > 80 {
+			cmdShort = cmdShort[:80] + "..."
+		}
+		var status string
+		if fc.TimedOut {
+			status = "timed out"
+		} else {
+			status = fmt.Sprintf("exit %d", fc.Code)
+		}
+		line := fmt.Sprintf("`%s` (%s)", cmdShort, status)
+		if fc.Summary != "" {
+			line += ": " + fc.Summary
+		}
+		if !seen[line] {
+			seen[line] = true
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+type checkResult struct {
+	OK         bool
+	Code       int
+	TimedOut   bool
+	TotalLines int
+	MatchCount int
+	Matches    []string
+	Tail       []string
+}
+
+func (c checkResult) toMap(durationMs int64, cmdStr string) map[string]any {
+	m := map[string]any{
+		"ok":         c.OK,
+		"code":       c.Code,
+		"timedOut":   c.TimedOut,
+		"totalLines": c.TotalLines,
+		"matchCount": c.MatchCount,
+		"matches":    c.Matches,
+		"tail":       c.Tail,
+		"durationMs": durationMs,
+	}
+	if cmdStr != "" {
+		m["cmd"] = cmdStr
+	}
+	return m
+}
+
+func (c checkResult) failureSummary() string {
+	var msg string
+	if len(c.Matches) > 0 {
+		msg = strings.TrimSpace(c.Matches[0])
+	} else if len(c.Tail) > 0 {
+		msg = strings.TrimSpace(c.Tail[len(c.Tail)-1])
+	}
+	if len(msg) > 140 {
+		msg = msg[:140] + "..."
+	}
+	return msg
+}
+
+func distillCheckOutput(code int, stdout, stderr string, timedOut bool, filterRe *regexp.Regexp, maxMatches, tailLines, contextLines int) checkResult {
+	combined := stdout
+	if stderr != "" {
+		if combined != "" && !strings.HasSuffix(combined, "\n") {
+			combined += "\n"
+		}
+		combined += stderr
+	}
+	allLines := strings.Split(strings.TrimRight(combined, "\n"), "\n")
+	if len(allLines) == 1 && allLines[0] == "" {
+		allLines = nil
+	}
+	matches := make([]string, 0, 16)
+	matchCount := 0
+	captured := make(map[int]bool)
+	nonEmpty := make([]string, 0, len(allLines))
+	for idx, l := range allLines {
+		if strings.TrimSpace(l) != "" {
+			nonEmpty = append(nonEmpty, l)
+		}
+		if filterRe.MatchString(l) {
+			matchCount++
+			if len(matches) < maxMatches && !captured[idx] {
+				matches = append(matches, l)
+				captured[idx] = true
+			}
+			added := 0
+			for j := idx + 1; j < len(allLines) && added < contextLines && len(matches) < maxMatches; j++ {
+				if strings.TrimSpace(allLines[j]) == "" {
+					continue
+				}
+				if !captured[j] {
+					matches = append(matches, allLines[j])
+					captured[j] = true
+					added++
+				}
+			}
+		}
+	}
+	var tail []string
+	if tailLines > 0 && len(nonEmpty) > 0 {
+		startTail := len(nonEmpty) - tailLines
+		if startTail < 0 {
+			startTail = 0
+		}
+		tail = nonEmpty[startTail:]
+	}
+	return checkResult{
+		OK:         code == 0 && !timedOut,
+		Code:       code,
+		TimedOut:   timedOut,
+		TotalLines: len(allLines),
+		MatchCount: matchCount,
+		Matches:    matches,
+		Tail:       tail,
+	}
+}
+
+func shQuoteString(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
+
+func shQuoteJSValue(vm *goja.Runtime, v goja.Value) string {
+	if v == nil || goja.IsUndefined(v) {
+		return "''"
+	}
+	if goja.IsNull(v) {
+		return "''"
+	}
+	if obj, ok := v.(*goja.Object); ok {
+		if obj.ClassName() == "Array" {
+			n := int(obj.Get("length").ToInteger())
+			parts := make([]string, 0, n)
+			for i := 0; i < n; i++ {
+				elem := obj.Get(fmt.Sprintf("%d", i))
+				parts = append(parts, shQuoteJSValue(vm, elem))
+			}
+			return strings.Join(parts, " ")
+		}
+		if rawVal := obj.Get("raw"); rawVal != nil && !goja.IsUndefined(rawVal) && !goja.IsNull(rawVal) {
+			return rawVal.String()
+		}
+	}
+	return shQuoteString(v.String())
+}
+
+func buildShellTemplateCommand(vm *goja.Runtime, call goja.FunctionCall) string {
+	if len(call.Arguments) == 0 {
+		panic(vm.NewTypeError("sh.$(command) or sh.$`...` requires a command"))
+	}
+	arg0 := call.Arguments[0]
+	if arr, ok := arg0.(*goja.Object); ok && arr.ClassName() == "Array" {
+		n := int(arr.Get("length").ToInteger())
+		var b strings.Builder
+		for i := 0; i < n; i++ {
+			b.WriteString(arr.Get(fmt.Sprintf("%d", i)).String())
+			if i+1 < len(call.Arguments) {
+				b.WriteString(shQuoteJSValue(vm, call.Arguments[i+1]))
+			}
+		}
+		return b.String()
+	}
+	return arg0.String()
+}
+
+func combineStdoutStderr(stdout, stderr string) string {
+	if stderr == "" {
+		return stdout
+	}
+	if stdout == "" {
+		return "[stderr]\n" + stderr
+	}
+	if !strings.HasSuffix(stdout, "\n") {
+		return stdout + "\n[stderr]\n" + stderr
+	}
+	return stdout + "[stderr]\n" + stderr
+}
+
+func makeShellResultObject(vm *goja.Runtime, code int, stdout, stderr string, timedOut bool, durationMs int64) goja.Value {
+	combined := combineStdoutStderr(stdout, stderr)
+	obj := vm.NewObject()
+	_ = obj.Set("ok", code == 0 && !timedOut)
+	_ = obj.Set("code", code)
+	_ = obj.Set("stdout", stdout)
+	_ = obj.Set("stderr", stderr)
+	_ = obj.Set("timedOut", timedOut)
+	_ = obj.Set("durationMs", durationMs)
+	_ = obj.Set("output", combined)
+
+	// Attach helper methods on the prototype so Export() / json.Marshal sees only clean data fields.
+	proto := vm.NewObject()
+	_ = proto.Set("text", func(call goja.FunctionCall) goja.Value {
+		if thisObj, ok := call.This.(*goja.Object); ok {
+			if sv := thisObj.Get("stdout"); sv != nil && !goja.IsUndefined(sv) {
+				return sv
+			}
+		}
+		return vm.ToValue(stdout)
+	})
+	_ = proto.Set("lines", func(call goja.FunctionCall) goja.Value {
+		s := stdout
+		if thisObj, ok := call.This.(*goja.Object); ok {
+			if sv := thisObj.Get("stdout"); sv != nil && !goja.IsUndefined(sv) {
+				s = sv.String()
+			}
+		}
+		trimmed := strings.TrimRight(s, "\r\n")
+		if trimmed == "" {
+			return vm.ToValue([]string{})
+		}
+		return vm.ToValue(strings.Split(strings.ReplaceAll(trimmed, "\r\n", "\n"), "\n"))
+	})
+	_ = proto.Set("json", func(call goja.FunctionCall) goja.Value {
+		s := stdout
+		if thisObj, ok := call.This.(*goja.Object); ok {
+			if sv := thisObj.Get("stdout"); sv != nil && !goja.IsUndefined(sv) {
+				s = sv.String()
+			}
+		}
+		var parsed any
+		if err := json.Unmarshal([]byte(s), &parsed); err != nil {
+			panic(vm.NewGoError(fmt.Errorf("shell result .json() parse error: %w", err)))
+		}
+		return vm.ToValue(parsed)
+	})
+	_ = obj.SetPrototype(proto)
+	return obj
+}
+
+func runShellCmdRaw(ctx context.Context, cwd, cmdStr, stdinStr string) (code int, stdout, stderr string, timedOut bool) {
+	cmd := exec.CommandContext(ctx, "sh", "-c", cmdStr)
+	cmd.Dir = cwd
+	if stdinStr != "" {
+		cmd.Stdin = strings.NewReader(stdinStr)
+	}
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	runErr := cmd.Run()
+	code = 0
+	if runErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) {
+			code = exitErr.ExitCode()
+		} else {
+			code = -1
+		}
+	}
+	return code, outBuf.String(), errBuf.String(), errors.Is(ctx.Err(), context.DeadlineExceeded)
+}
+
+type parallelCmdResult struct {
+	cmd        string
+	code       int
+	stdout     string
+	stderr     string
+	timedOut   bool
+	durationMs int64
+}
+
+func runParallelCommands(ctx context.Context, cwd string, cmds []string, stdinStr string) []parallelCmdResult {
+	results := make([]parallelCmdResult, len(cmds))
+	workers := maxParallelWorkers
+	if len(cmds) < workers {
+		workers = len(cmds)
+	}
+	if workers < 1 {
+		return results
+	}
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	for i, cmdStr := range cmds {
+		wg.Add(1)
+		go func(idx int, c string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			t0 := time.Now()
+			code, out, errOut, timedOut := runShellCmdRaw(ctx, cwd, c, stdinStr)
+			results[idx] = parallelCmdResult{
+				cmd:        c,
+				code:       code,
+				stdout:     out,
+				stderr:     errOut,
+				timedOut:   timedOut,
+				durationMs: time.Since(t0).Milliseconds(),
+			}
+		}(i, cmdStr)
+	}
+	wg.Wait()
+	return results
+}
+
+// JobSummary is a JSON-serializable snapshot of a background shell job.
+type JobSummary struct {
+	ID        int    `json:"id"`
+	Cmd       string `json:"cmd"`
+	Running   bool   `json:"running"`
+	Code      int    `json:"code"`
+	ElapsedMs int64  `json:"elapsedMs"`
+	Bytes     int    `json:"bytes"`
+	Tail      string `json:"tail,omitempty"`
+}
+
+type cappedSyncBuffer struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	maxSize int
+	total   int
+}
+
+func (b *cappedSyncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.total += len(p)
+	if b.buf.Len() < b.maxSize {
+		remain := b.maxSize - b.buf.Len()
+		if len(p) <= remain {
+			b.buf.Write(p)
+		} else {
+			b.buf.Write(p[:remain])
+		}
+	}
+	return len(p), nil
+}
+
+func (b *cappedSyncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *cappedSyncBuffer) Total() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.total
+}
+
+type bgJob struct {
+	id        int
+	cmd       string
+	cwd       string
+	startedAt time.Time
+	doneAt    time.Time
+	done      chan struct{}
+	cmdProc   *exec.Cmd
+	cancel    context.CancelFunc
+	stdout    *cappedSyncBuffer
+	stderr    *cappedSyncBuffer
+
+	mu      sync.Mutex
+	running bool
+	code    int
+	killed  bool
+}
+
+func (j *bgJob) summary(includeTail bool) JobSummary {
+	j.mu.Lock()
+	running := j.running
+	code := j.code
+	doneAt := j.doneAt
+	j.mu.Unlock()
+
+	elapsed := time.Since(j.startedAt).Milliseconds()
+	if !running && !doneAt.IsZero() {
+		elapsed = doneAt.Sub(j.startedAt).Milliseconds()
+	}
+	cmdShort := strings.TrimSpace(strings.ReplaceAll(j.cmd, "\n", " "))
+	if len(cmdShort) > 80 {
+		cmdShort = cmdShort[:80] + "..."
+	}
+	outStr := j.stdout.String()
+	totalBytes := j.stdout.Total() + j.stderr.Total()
+	tailStr := ""
+	if includeTail {
+		combined := combineStdoutStderr(outStr, j.stderr.String())
+		lines := strings.Split(strings.TrimRight(combined, "\n"), "\n")
+		if len(lines) > 8 {
+			lines = lines[len(lines)-8:]
+		}
+		tailStr = strings.TrimSpace(strings.Join(lines, "\n"))
+		if len(tailStr) > 300 {
+			tailStr = tailStr[len(tailStr)-300:]
+		}
+	}
+	return JobSummary{
+		ID:        j.id,
+		Cmd:       cmdShort,
+		Running:   running,
+		Code:      code,
+		ElapsedMs: elapsed,
+		Bytes:     totalBytes,
+		Tail:      tailStr,
+	}
+}
+
+type jobManager struct {
+	mu   sync.Mutex
+	seq  int
+	jobs map[int]*bgJob
+}
+
+var globalJobs = newJobManager()
+
+func newJobManager() *jobManager {
+	return &jobManager{
+		jobs: make(map[int]*bgJob),
+	}
+}
+
+func (m *jobManager) runningCountLocked() int {
+	cnt := 0
+	for _, j := range m.jobs {
+		j.mu.Lock()
+		r := j.running
+		j.mu.Unlock()
+		if r {
+			cnt++
+		}
+	}
+	return cnt
+}
+
+func (m *jobManager) pruneFinishedLocked() {
+	for len(m.jobs) >= maxRetainedJobs {
+		var oldestID int
+		var oldestTime time.Time
+		for id, j := range m.jobs {
+			j.mu.Lock()
+			r := j.running
+			t := j.doneAt
+			j.mu.Unlock()
+			if r {
+				continue
+			}
+			if oldestID == 0 || t.Before(oldestTime) {
+				oldestID = id
+				oldestTime = t
+			}
+		}
+		if oldestID == 0 {
+			break
+		}
+		delete(m.jobs, oldestID)
+	}
+}
+
+func (m *jobManager) Spawn(cwd, command, stdinStr string) (*bgJob, error) {
+	m.mu.Lock()
+	if m.runningCountLocked() >= maxConcurrentJobs {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("background job cap reached (%d running — wait or kill existing jobs via sh.jobs()/sh.kill(id))", maxConcurrentJobs)
+	}
+	m.pruneFinishedLocked()
+	m.seq++
+	id := m.seq
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(ctx, "sh", "-c", command)
+	cmd.Dir = cwd
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if stdinStr != "" {
+		cmd.Stdin = strings.NewReader(stdinStr)
+	}
+	outBuf := &cappedSyncBuffer{maxSize: maxJobOutputBytes}
+	errBuf := &cappedSyncBuffer{maxSize: maxJobOutputBytes}
+	cmd.Stdout = outBuf
+	cmd.Stderr = errBuf
+
+	if err := cmd.Start(); err != nil {
+		cancel()
+		m.mu.Unlock()
+		return nil, fmt.Errorf("failed to start job: %w", err)
+	}
+
+	job := &bgJob{
+		id:        id,
+		cmd:       command,
+		cwd:       cwd,
+		startedAt: time.Now(),
+		done:      make(chan struct{}),
+		cmdProc:   cmd,
+		cancel:    cancel,
+		stdout:    outBuf,
+		stderr:    errBuf,
+		running:   true,
+	}
+	m.jobs[id] = job
+	m.mu.Unlock()
+
+	go func() {
+		err := cmd.Wait()
+		code := 0
+		if err != nil {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				code = exitErr.ExitCode()
+			} else {
+				code = -1
+			}
+		}
+		job.mu.Lock()
+		job.code = code
+		job.running = false
+		job.doneAt = time.Now()
+		job.mu.Unlock()
+		cancel()
+		close(job.done)
+	}()
+
+	return job, nil
+}
+
+func (m *jobManager) List() []JobSummary {
+	m.mu.Lock()
+	jobs := make([]*bgJob, 0, len(m.jobs))
+	for _, j := range m.jobs {
+		jobs = append(jobs, j)
+	}
+	m.mu.Unlock()
+
+	out := make([]JobSummary, 0, len(jobs))
+	for _, j := range jobs {
+		out = append(out, j.summary(true))
+	}
+	// Sort by ascending ID for deterministic output
+	for i := 1; i < len(out); i++ {
+		for k := i; k > 0 && out[k].ID < out[k-1].ID; k-- {
+			out[k], out[k-1] = out[k-1], out[k]
+		}
+	}
+	return out
+}
+
+func (m *jobManager) RunningSummaries() []JobSummary {
+	all := m.List()
+	var running []JobSummary
+	for _, s := range all {
+		if s.Running {
+			running = append(running, s)
+		}
+	}
+	return running
+}
+
+func (m *jobManager) Wait(ctx context.Context, id int, waitMs int) (map[string]any, error) {
+	m.mu.Lock()
+	job, ok := m.jobs[id]
+	m.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("unknown job id %d", id)
+	}
+	if waitMs < 0 {
+		waitMs = 0
+	}
+	if waitMs == 0 {
+		waitMs = 5000
+	}
+	if waitMs > maxTimeoutMs {
+		waitMs = maxTimeoutMs
+	}
+
+	timer := time.NewTimer(time.Duration(waitMs) * time.Millisecond)
+	defer timer.Stop()
+
+	select {
+	case <-job.done:
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+
+	sum := job.summary(false)
+	outStr := job.stdout.String()
+	errStr := job.stderr.String()
+	return map[string]any{
+		"jobId":     sum.ID,
+		"done":      !sum.Running,
+		"running":   sum.Running,
+		"ok":        !sum.Running && sum.Code == 0,
+		"code":      sum.Code,
+		"elapsedMs": sum.ElapsedMs,
+		"stdout":    outStr,
+		"stderr":    errStr,
+		"output":    combineStdoutStderr(outStr, errStr),
+	}, nil
+}
+
+func (m *jobManager) Kill(id int) (map[string]any, error) {
+	m.mu.Lock()
+	job, ok := m.jobs[id]
+	m.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("unknown job id %d", id)
+	}
+	job.mu.Lock()
+	wasRunning := job.running
+	job.killed = true
+	proc := job.cmdProc.Process
+	job.mu.Unlock()
+
+	if wasRunning && proc != nil {
+		if err := syscall.Kill(-proc.Pid, syscall.SIGKILL); err != nil {
+			_ = proc.Kill()
+		}
+		job.cancel()
+		select {
+		case <-job.done:
+		case <-time.After(1500 * time.Millisecond):
+		}
+	}
+	sum := job.summary(false)
+	return map[string]any{
+		"jobId":      sum.ID,
+		"killed":     true,
+		"wasRunning": wasRunning,
+		"running":    sum.Running,
+		"code":       sum.Code,
+	}, nil
+}
+
+func (m *jobManager) Remove(id int) {
+	m.mu.Lock()
+	delete(m.jobs, id)
+	m.mu.Unlock()
+}
+
+// RunWithDetach runs command and detaches into globalJobs if still running after detachAfterMs.
+func (m *jobManager) RunWithDetach(ctx context.Context, cwd, command, stdinStr string, detachAfterMs int) (detached bool, job *bgJob, code int, stdout, stderr string, timedOut bool, err error) {
+	job, err = m.Spawn(cwd, command, stdinStr)
+	if err != nil {
+		return false, nil, -1, "", "", false, err
+	}
+	timer := time.NewTimer(time.Duration(detachAfterMs) * time.Millisecond)
+	defer timer.Stop()
+
+	select {
+	case <-job.done:
+		job.mu.Lock()
+		c := job.code
+		job.mu.Unlock()
+		outStr := job.stdout.String()
+		errStr := job.stderr.String()
+		m.Remove(job.id)
+		return false, nil, c, outStr, errStr, false, nil
+	case <-timer.C:
+		return true, job, 0, job.stdout.String(), job.stderr.String(), false, nil
+	case <-ctx.Done():
+		_, _ = m.Kill(job.id)
+		outStr := job.stdout.String()
+		errStr := job.stderr.String()
+		m.Remove(job.id)
+		return false, nil, -1, outStr, errStr, errors.Is(ctx.Err(), context.DeadlineExceeded), nil
+	}
+}
