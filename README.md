@@ -80,3 +80,52 @@ Add this block to `~/.gemini/GEMINI.md` (Antigravity), `~/.claude/CLAUDE.md`, or
 
 ### Why This Split Works
 Controlled A/B benchmarks showed that **`code_read` (`fs.readSmart` + AST/symbol slicing)** cuts prompt tokens by **~40–50%** and avoids context bloat, while **parallel native `edit_file` / `write_file`** for 1–9 file edits generates **fewer output tokens** (the priciest token type) and avoids JS string/backtick escaping errors, with `code_exec` handling **builds, tests, and 10+ file atomic refactors**.
+
+## Benchmarks (Offline & Zero-API Live A/B via MCP)
+
+`code-mode-mcp` includes a pure-Go benchmark suite (`bench/` + `cmd/bench`) with **zero external dependencies**:
+
+```bash
+go build -o bin/code-mode-mcp .
+go build -o bin/code-mode-bench ./cmd/bench
+```
+
+### 1. Deterministic Offline Benchmark (Accuracy + Token Payload)
+Measures ground-truth precision/recall/F1 across `fs.symbols` (Go AST, TS, Python, Rust, Smali), `fs.readFn`, `fs.readFnAt`, `fs.findSymbol`, `fs.callers`, `fs.grepFn`, and `fs.edit` atomic rollback, plus native-vs-code-mode payload and multi-turn prompt token savings:
+
+```bash
+./bin/code-mode-bench offline
+./bin/code-mode-bench offline -json bench-offline.json
+```
+
+### 2. Live A/B Benchmark via MCP (No LLM API Keys Needed)
+Instead of calling an external LLM API, run `code-mode-bench mcp` as an MCP server so your active AI coding assistant (Antigravity, Claude Code, Cursor, etc.) **is** the live model under test:
+
+```json
+{
+  "mcpServers": {
+    "code-mode-bench": {
+      "command": "/data/data/com.termux/files/home/code-mode-mcp/bin/code-mode-bench",
+      "args": ["mcp", "-results", "/data/data/com.termux/files/home/code-mode-mcp/.bench-results.json"]
+    }
+  }
+}
+```
+
+**Exposed MCP tools:**
+- `bench_offline` — Run the deterministic offline accuracy + token suite.
+- `bench_list_tasks` — List graded A/B tasks (`audit-callers`, `bugfix-large-file`, `bulk-refactor-12`, `multi-lang-trace`) and arms (`native`, `hybrid`, `codemode`).
+- `bench_start` — Create an isolated temp fixture repo for `(taskId, arm)` and return `runId` + task prompt.
+- `bench_native` — Instrumented native baseline tools (`read_file`, `glob`, `grep`, `edit_file`, `write_file`, `run_command`); blocked in `codemode` arm.
+- `bench_code_read` / `bench_code_exec` — Instrumented proxies to the real `code-mode-mcp` binary jailed to `runId`'s workspace; blocked in `native` arm.
+- `bench_submit` — Run automated ground-truth / `go test ./...` grading, persist telemetry (calls, errors/retries, arg/payload/cumulative tokens, latency), and clean up.
+- `bench_report` — Render a side-by-side Markdown or JSON A/B comparison across all submitted runs.
+
+> **Fairness tip:** To prevent cross-arm memory contamination, run Arm A (`native`) and Arm B (`hybrid`) in separate fresh subagents, then call `bench_report` from the coordinator.
+
+### 3. Headless CLI Live Runner (Optional)
+Also supports deterministic offline dry-runs (`-provider mock`) or direct HTTP API runs (`openai`, `anthropic`, `gemini`):
+
+```bash
+./bin/code-mode-bench live -provider mock -arms native,hybrid
+```
