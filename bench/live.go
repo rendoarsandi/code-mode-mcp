@@ -298,7 +298,7 @@ func buildArmTools(arm string, mcpClient *MCPClient) ([]ToolDef, error) {
 func stripCwdArg(args map[string]any) map[string]any {
 	fwdArgs := make(map[string]any, len(args))
 	for k, v := range args {
-		if k == "cwd" {
+		if strings.EqualFold(k, "cwd") {
 			continue // always jail to isolated run workspace
 		}
 		fwdArgs[k] = v
@@ -317,7 +317,7 @@ func stripCwdFromSchema(schema map[string]any) map[string]any {
 	if props, ok := schema["properties"].(map[string]any); ok {
 		newProps := make(map[string]any, len(props))
 		for k, v := range props {
-			if k == "cwd" {
+			if strings.EqualFold(k, "cwd") {
 				continue
 			}
 			newProps[k] = v
@@ -327,7 +327,7 @@ func stripCwdFromSchema(schema map[string]any) map[string]any {
 	if req, ok := schema["required"].([]any); ok {
 		newReq := make([]any, 0, len(req))
 		for _, r := range req {
-			if s, ok := r.(string); ok && s == "cwd" {
+			if s, ok := r.(string); ok && strings.EqualFold(s, "cwd") {
 				continue
 			}
 			newReq = append(newReq, r)
