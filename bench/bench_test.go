@@ -279,3 +279,161 @@ func TestLiveRunnerStripsCwdFromSchemaAndArgs(t *testing.T) {
 		t.Fatalf("expected stripped cwd call to execute in fixture repo (canary=false,gomod=true), got: %s", client.seenToolOut)
 	}
 }
+
+func TestStripCwdArgCaseInsensitive(t *testing.T) {
+	// nil and empty maps should not panic
+	if got := stripCwdArg(nil); len(got) != 0 {
+		t.Fatalf("expected empty map for nil input, got: %+v", got)
+	}
+	if got := stripCwdArg(map[string]any{}); len(got) != 0 {
+		t.Fatalf("expected empty map for empty input, got: %+v", got)
+	}
+
+	// Single case variants and legitimate args preserved
+	for _, key := range []string{"cwd", "CWD", "Cwd", "cWd", "cwD"} {
+		orig := map[string]any{
+			key:          "/tmp/outside",
+			"code":       "print(1)",
+			"dryRun":     true,
+			"diffMode":   "unified",
+			"allowShell": false,
+			"sessionId":  "sess-1",
+			"timeoutMs":  5000,
+		}
+		got := stripCwdArg(orig)
+		if _, has := got[key]; has {
+			t.Fatalf("expected stripCwdArg to remove %q, got: %+v", key, got)
+		}
+		if orig[key] != "/tmp/outside" {
+			t.Fatalf("expected stripCwdArg not to mutate original map for key %q", key)
+		}
+		for _, keep := range []string{"code", "dryRun", "diffMode", "allowShell", "sessionId", "timeoutMs"} {
+			if got[keep] != orig[keep] {
+				t.Fatalf("expected legitimate arg %q to be preserved (want %v, got %v)", keep, orig[keep], got[keep])
+			}
+		}
+	}
+
+	// Duplicate keys differing only in case
+	dup := map[string]any{
+		"cwd":  "/tmp/a",
+		"CWD":  "/tmp/b",
+		"Cwd":  "/tmp/c",
+		"code": "print(2)",
+	}
+	gotDup := stripCwdArg(dup)
+	if len(gotDup) != 1 || gotDup["code"] != "print(2)" {
+		t.Fatalf("expected all case variants of cwd to be stripped, got: %+v", gotDup)
+	}
+}
+
+func TestStripCwdFromSchemaCaseInsensitive(t *testing.T) {
+	if got := stripCwdFromSchema(nil); got != nil {
+		t.Fatalf("expected nil schema to return nil, got: %+v", got)
+	}
+	schema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"cwd":  map[string]any{"type": "string"},
+			"CWD":  map[string]any{"type": "string"},
+			"Cwd":  map[string]any{"type": "string"},
+			"code": map[string]any{"type": "string"},
+		},
+		"required": []any{"code", "cwd", "CWD", "Cwd"},
+	}
+	got := stripCwdFromSchema(schema)
+	props := got["properties"].(map[string]any)
+	if len(props) != 1 {
+		t.Fatalf("expected only 'code' property to remain, got: %+v", props)
+	}
+	if _, ok := props["code"]; !ok {
+		t.Fatalf("expected 'code' property to remain, got: %+v", props)
+	}
+	req := got["required"].([]any)
+	if len(req) != 1 || req[0] != "code" {
+		t.Fatalf("expected only 'code' in required, got: %+v", req)
+	}
+}
+
+func TestMCPBenchServerStripsCaseVariantCwd(t *testing.T) {
+	bin := testServerBinary(t)
+	resultsFile := filepath.Join(t.TempDir(), "results.json")
+	srv := NewMCPBenchServer(bin, resultsFile)
+	defer srv.Close()
+
+	toolCall := func(name string, args map[string]any) (string, bool) {
+		t.Helper()
+		pb, _ := json.Marshal(map[string]any{"name": name, "arguments": args})
+		req := benchRPCReq{JSONRPC: "2.0", ID: json.RawMessage(`1`), Method: "tools/call", Params: pb}
+		resp := srv.HandleRPC(req)
+		if resp == nil || resp.Error != nil {
+			t.Fatalf("rpc error for %s: %+v", name, resp)
+		}
+		m := resp.Result.(map[string]any)
+		isErr, _ := m["isError"].(bool)
+		content := m["content"].([]map[string]any)
+		return content[0]["text"].(string), isErr
+	}
+
+	startTxt, isErr := toolCall("bench_start", map[string]any{"taskId": "audit-callers", "arm": "codemode", "label": "cwd-case-test"})
+	if isErr {
+		t.Fatalf("bench_start failed: %s", startTxt)
+	}
+	var start struct {
+		RunID string `json:"runId"`
+	}
+	if err := json.Unmarshal([]byte(startTxt), &start); err != nil {
+		t.Fatalf("decode bench_start: %v", err)
+	}
+
+	probeCode := `var f = fs.glob(); print("GOMOD=" + (f.indexOf("go.mod") !== -1) + " COUNT=" + f.length);`
+
+	// Baseline call without cwd
+	baseOut, baseErr := toolCall("bench_code_read", map[string]any{
+		"runId": start.RunID,
+		"code":  probeCode,
+	})
+	if baseErr || !strings.Contains(baseOut, "GOMOD=true") {
+		t.Fatalf("baseline bench_code_read failed: err=%v out=%s", baseErr, baseOut)
+	}
+
+	// Attempt to redirect cwd via uppercase/mixed-case keys on bench_code_read
+	upperOut, upperErr := toolCall("bench_code_read", map[string]any{
+		"runId": start.RunID,
+		"RUNID": "ignored-extra-runid",
+		"CWD":   "internal/orders",
+		"cwd":   "internal/orders",
+		"code":  probeCode,
+	})
+	if upperErr || upperOut != baseOut {
+		t.Fatalf("bench_code_read with CWD should match baseline %q, got err=%v out=%q", baseOut, upperErr, upperOut)
+	}
+
+	// Verify working directory did not persist on subsequent bench_code_read call
+	afterReadOut, afterReadErr := toolCall("bench_code_read", map[string]any{
+		"runId": start.RunID,
+		"code":  probeCode,
+	})
+	if afterReadErr || afterReadOut != baseOut {
+		t.Fatalf("subsequent bench_code_read should match baseline %q, got err=%v out=%q", baseOut, afterReadErr, afterReadOut)
+	}
+
+	// Attempt to redirect cwd via mixed-case key on bench_code_exec
+	execOut, execErr := toolCall("bench_code_exec", map[string]any{
+		"runId": start.RunID,
+		"Cwd":   "internal/orders",
+		"code":  probeCode,
+	})
+	if execErr || execOut != baseOut {
+		t.Fatalf("bench_code_exec with Cwd should match baseline %q, got err=%v out=%q", baseOut, execErr, execOut)
+	}
+
+	// Verify working directory did not persist on subsequent bench_code_exec call
+	afterExecOut, afterExecErr := toolCall("bench_code_exec", map[string]any{
+		"runId": start.RunID,
+		"code":  probeCode,
+	})
+	if afterExecErr || afterExecOut != baseOut {
+		t.Fatalf("subsequent bench_code_exec should match baseline %q, got err=%v out=%q", baseOut, afterExecErr, afterExecOut)
+	}
+}

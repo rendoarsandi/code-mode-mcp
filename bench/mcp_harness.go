@@ -464,9 +464,9 @@ func (s *MCPBenchServer) handleToolCall(name string, args map[string]any) map[st
 		if name == "bench_code_exec" {
 			mcpTool = "code_exec"
 		}
-		fwdArgs := map[string]any{}
+		fwdArgs := make(map[string]any, len(args))
 		for k, v := range args {
-			if k == "runId" || k == "cwd" {
+			if strings.EqualFold(k, "runId") || strings.EqualFold(k, "cwd") {
 				continue // always jail to isolated run workspace!
 			}
 			fwdArgs[k] = v
