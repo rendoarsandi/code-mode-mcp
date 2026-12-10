@@ -373,9 +373,27 @@ func (s *sandbox) recordOriginal(abs, rel string) {
 	s.absByRel[rel] = abs
 }
 
+func (s *sandbox) writeContainedFile(abs string, data []byte) error {
+	resolvedAbs, _, err := s.resolvePath(abs)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(resolvedAbs), 0755); err != nil {
+		return err
+	}
+	resolvedAbs, _, err = s.resolvePath(resolvedAbs)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(resolvedAbs, data, 0644)
+}
+
 func (s *sandbox) stageWrite(abs, rel string, data []byte) error {
 	if s.readOnly {
 		return errors.New("write operations are disabled in read-only mode (code_read)")
+	}
+	if _, _, err := s.resolvePath(abs); err != nil {
+		return err
 	}
 	s.recordOriginal(abs, rel)
 	if s.dryRun || s.atomic {
@@ -387,10 +405,7 @@ func (s *sandbox) stageWrite(abs, rel string, data []byte) error {
 		s.staged[abs] = cp
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(abs), 0755); err != nil {
-		return err
-	}
-	if err := os.WriteFile(abs, data, 0644); err != nil {
+	if err := s.writeContainedFile(abs, data); err != nil {
 		return err
 	}
 	s.committedOnDisk[abs] = true
@@ -403,10 +418,7 @@ func (s *sandbox) commitStaged() error {
 	}
 	for _, abs := range s.stagedOrder {
 		data := s.staged[abs]
-		if err := os.MkdirAll(filepath.Dir(abs), 0755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(abs, data, 0644); err != nil {
+		if err := s.writeContainedFile(abs, data); err != nil {
 			return err
 		}
 		s.committedOnDisk[abs] = true
@@ -522,6 +534,79 @@ func (s *sandbox) formatDiff(rel, oldText, newText string) string {
 	}
 }
 
+const maxSymlinkHops = 40
+
+// resolveCanonicalPath walks up target component by component until
+// filepath.EvalSymlinks succeeds on an existing ancestor directory, then
+// reattaches the non-existent suffix segments. Dangling symlinks are followed
+// via os.Readlink (bounded by maxSymlinkHops) so their resolved target is
+// validated rather than treated as a plain non-existent path. Non-ErrNotExist
+// errors (e.g., symlink loops or permission errors) fail closed.
+func resolveCanonicalPath(target string) (string, error) {
+	cur := filepath.Clean(target)
+	var suffixRev []string
+	hops := 0
+
+	joinWithSuffix := func(base string) string {
+		if len(suffixRev) == 0 {
+			return filepath.Clean(base)
+		}
+		parts := make([]string, 0, 1+len(suffixRev))
+		parts = append(parts, base)
+		for i := len(suffixRev) - 1; i >= 0; i-- {
+			parts = append(parts, suffixRev[i])
+		}
+		return filepath.Clean(filepath.Join(parts...))
+	}
+
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			return joinWithSuffix(resolved), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+
+		fi, lerr := os.Lstat(cur)
+		if lerr == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				linkTarget, rerr := os.Readlink(cur)
+				if rerr != nil {
+					return "", rerr
+				}
+				if !filepath.IsAbs(linkTarget) {
+					parentReal, perr := filepath.EvalSymlinks(filepath.Dir(cur))
+					if perr != nil {
+						return "", perr
+					}
+					linkTarget = filepath.Join(parentReal, linkTarget)
+				}
+				hops++
+				if hops > maxSymlinkHops {
+					return "", fmt.Errorf("too many levels of symbolic links resolving %q", target)
+				}
+				cur = joinWithSuffix(linkTarget)
+				suffixRev = suffixRev[:0]
+				continue
+			}
+			// cur exists and is not a symlink, yet EvalSymlinks returned ErrNotExist.
+			// Fail closed rather than assuming safety.
+			return "", err
+		}
+		if !errors.Is(lerr, os.ErrNotExist) {
+			return "", lerr
+		}
+
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", err
+		}
+		suffixRev = append(suffixRev, filepath.Base(cur))
+		cur = parent
+	}
+}
+
 func (s *sandbox) resolvePath(rel string) (string, string, error) {
 	if rel == "" {
 		rel = "."
@@ -532,16 +617,14 @@ func (s *sandbox) resolvePath(rel string) (string, string, error) {
 	} else {
 		target = filepath.Clean(filepath.Join(s.root, rel))
 	}
-	// Resolve symlinks on root and nearest existing parent to prevent symlink escape
+	// Resolve symlinks on root and fail closed if root cannot be resolved.
 	realRoot, err := filepath.EvalSymlinks(s.root)
 	if err != nil {
-		realRoot = s.root
+		return "", "", fmt.Errorf("failed to resolve workspace root %q: %w", s.root, err)
 	}
-	checkPath := target
-	if resolved, err := filepath.EvalSymlinks(target); err == nil {
-		checkPath = resolved
-	} else if resolvedParent, err := filepath.EvalSymlinks(filepath.Dir(target)); err == nil {
-		checkPath = filepath.Join(resolvedParent, filepath.Base(target))
+	checkPath, err := resolveCanonicalPath(target)
+	if err != nil {
+		return "", "", fmt.Errorf("failed to resolve path %q: %w", rel, err)
 	}
 
 	relOut, err := filepath.Rel(realRoot, checkPath)
