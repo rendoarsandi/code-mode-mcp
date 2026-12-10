@@ -449,8 +449,9 @@ func (s *sandbox) isBareGitMetadataWrite(abs string) bool {
 				hasSlash = true
 			}
 
-			isSensitiveTarget := (!hasSlash && (strings.EqualFold(first, "config") || strings.EqualFold(first, "HEAD"))) ||
-				strings.EqualFold(first, "hooks")
+			isSensitiveTarget := (!hasSlash && (strings.EqualFold(first, "config") || strings.EqualFold(first, "config.worktree") || strings.EqualFold(first, "commondir") || strings.EqualFold(first, "HEAD"))) ||
+				strings.EqualFold(first, "hooks") ||
+				(hasSlash && strings.EqualFold(first, "info"))
 			isLayoutTarget := hasSlash && (strings.EqualFold(first, "objects") || strings.EqualFold(first, "refs"))
 
 			if isSensitiveTarget || isLayoutTarget {
@@ -1933,14 +1934,18 @@ func parseSearchCallOpts(vm *goja.Runtime, ctx context.Context, args []goja.Valu
 	}
 	applyObj := func(obj *goja.Object) {
 		if gv := obj.Get("glob"); gv != nil && !goja.IsUndefined(gv) && !goja.IsNull(gv) {
-			if s, ok := gv.Export().(string); ok && s != "" {
-				res.globPat = s
-				res.hasGlobArg = true
+			if _, isObj := gv.(*goja.Object); !isObj {
+				if s, ok := gv.Export().(string); ok && s != "" {
+					res.globPat = s
+					res.hasGlobArg = true
+				}
 			}
 		} else if pv := obj.Get("pattern"); pv != nil && !goja.IsUndefined(pv) && !goja.IsNull(pv) {
-			if s, ok := pv.Export().(string); ok && s != "" {
-				res.globPat = s
-				res.hasGlobArg = true
+			if _, isObj := pv.(*goja.Object); !isObj {
+				if s, ok := pv.Export().(string); ok && s != "" {
+					res.globPat = s
+					res.hasGlobArg = true
+				}
 			}
 		}
 		for _, k := range maxKeys {

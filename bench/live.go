@@ -1,14 +1,10 @@
 package bench
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math"
-	"net/http"
-	"os"
 	"sort"
 	"strings"
 	"time"
@@ -51,8 +47,7 @@ type LLMResponse struct {
 	Usage     LLMUsage
 }
 
-// LLMClient abstracts any chat-with-tools LLM provider (mock, OpenAI-compatible,
-// Anthropic, Gemini).
+// LLMClient abstracts a chat-with-tools LLM provider (deterministic mock runner).
 type LLMClient interface {
 	Chat(ctx context.Context, messages []LLMMessage, tools []ToolDef) (LLMResponse, error)
 }
@@ -60,38 +55,39 @@ type LLMClient interface {
 // LiveRunRecord captures all accuracy and token telemetry for one (task, arm) run.
 // Shared between the headless CLI live runner and the zero-API-key MCP harness.
 type LiveRunRecord struct {
-	RunID                 string      `json:"runId"`
-	Source                string      `json:"source"` // "mcp" or "cli"
-	Label                 string      `json:"label,omitempty"`
-	Model                 string      `json:"model,omitempty"`
-	TaskID                string      `json:"taskId"`
-	TaskTitle             string      `json:"taskTitle"`
-	Arm                   string      `json:"arm"` // "native", "hybrid", "codemode"
-	StartedAt             string      `json:"startedAt"`
-	CompletedAt           string      `json:"completedAt"`
-	DurationMs            int64       `json:"durationMs"`
-	Turns                 int         `json:"turns"`
-	ToolCalls             int         `json:"toolCalls"`
-	ToolErrors            int         `json:"toolErrors"`
-	NativeToolCalls       int         `json:"nativeToolCalls"`
-	CodeModeToolCalls     int         `json:"codeModeToolCalls"`
-	ArgEstTokens          int         `json:"argEstTokens"`          // Estimated tokens in tool-call arguments (output proxy)
-	ResultEstTokens       int         `json:"resultEstTokens"`       // Estimated tokens in tool outputs (context payload)
-	CumulativeEstTokens   int         `json:"cumulativeEstTokens"`   // Estimated cumulative multi-turn prompt tokens
-	ExactInputTokens      int         `json:"exactInputTokens"`      // Exact API/host-reported input tokens (0 if unavailable)
-	ExactCachedTokens     int         `json:"exactCachedTokens"`     // Exact API/host-reported cached input tokens
-	ExactOutputTokens     int         `json:"exactOutputTokens"`     // Exact API/host-reported output tokens
-	Grade                 GradeResult `json:"grade"`
-	FinalAnswerPreview    string      `json:"finalAnswerPreview,omitempty"`
+	RunID               string      `json:"runId"`
+	Source              string      `json:"source"` // "mcp" or "cli"
+	Label               string      `json:"label,omitempty"`
+	Model               string      `json:"model,omitempty"`
+	TaskID              string      `json:"taskId"`
+	TaskTitle           string      `json:"taskTitle"`
+	Arm                 string      `json:"arm"` // "native", "hybrid", "codemode"
+	StartedAt           string      `json:"startedAt"`
+	CompletedAt         string      `json:"completedAt"`
+	DurationMs          int64       `json:"durationMs"`
+	Turns               int         `json:"turns"`
+	ToolCalls           int         `json:"toolCalls"`
+	ToolErrors          int         `json:"toolErrors"`
+	NativeToolCalls     int         `json:"nativeToolCalls"`
+	CodeModeToolCalls   int         `json:"codeModeToolCalls"`
+	ArgEstTokens        int         `json:"argEstTokens"`        // Estimated tokens in tool-call arguments (output proxy)
+	ResultEstTokens     int         `json:"resultEstTokens"`     // Estimated tokens in tool outputs (context payload)
+	CumulativeEstTokens int         `json:"cumulativeEstTokens"` // Estimated cumulative multi-turn prompt tokens
+	ExactInputTokens    int         `json:"exactInputTokens"`    // Exact API/host-reported input tokens (0 if unavailable)
+	ExactCachedTokens   int         `json:"exactCachedTokens"`   // Exact API/host-reported cached input tokens
+	ExactOutputTokens   int         `json:"exactOutputTokens"`   // Exact API/host-reported output tokens
+	Grade               GradeResult `json:"grade"`
+	FinalAnswerPreview  string      `json:"finalAnswerPreview,omitempty"`
 }
 
 // LiveConfig configures a headless CLI live A/B benchmark run.
+// Direct LLM API-key providers are disabled; use the zero-API-key MCP benchmark
+// server (cmd/bench mcp) for real model evaluations, or Provider="mock" for
+// deterministic offline dry-runs.
 type LiveConfig struct {
 	ServerBin string
-	Provider  string // "mock", "openai", "anthropic", "gemini"
+	Provider  string // "mock" (only deterministic mock provider is enabled)
 	Model     string
-	BaseURL   string
-	APIKey    string
 	Label     string
 	Arms      []string
 	TaskIDs   []string
@@ -338,50 +334,11 @@ func stripCwdFromSchema(schema map[string]any) map[string]any {
 }
 
 func buildLLMClient(cfg LiveConfig, taskID, arm string) (LLMClient, error) {
-	switch strings.ToLower(cfg.Provider) {
+	switch strings.ToLower(strings.TrimSpace(cfg.Provider)) {
 	case "", "mock":
 		return &mockAgentClient{taskID: taskID, arm: arm}, nil
-	case "openai":
-		key := cfg.APIKey
-		if key == "" {
-			key = os.Getenv("OPENAI_API_KEY")
-		}
-		base := cfg.BaseURL
-		if base == "" {
-			base = "https://api.openai.com/v1"
-		}
-		if cfg.Model == "" {
-			return nil, fmt.Errorf("-model is required for openai provider")
-		}
-		return &openAIClient{baseURL: strings.TrimRight(base, "/"), apiKey: key, model: cfg.Model}, nil
-	case "anthropic":
-		key := cfg.APIKey
-		if key == "" {
-			key = os.Getenv("ANTHROPIC_API_KEY")
-		}
-		base := cfg.BaseURL
-		if base == "" {
-			base = "https://api.anthropic.com/v1"
-		}
-		if cfg.Model == "" {
-			return nil, fmt.Errorf("-model is required for anthropic provider")
-		}
-		return &anthropicClient{baseURL: strings.TrimRight(base, "/"), apiKey: key, model: cfg.Model}, nil
-	case "gemini":
-		key := cfg.APIKey
-		if key == "" {
-			key = os.Getenv("GEMINI_API_KEY")
-		}
-		base := cfg.BaseURL
-		if base == "" {
-			base = "https://generativelanguage.googleapis.com/v1beta"
-		}
-		if cfg.Model == "" {
-			return nil, fmt.Errorf("-model is required for gemini provider")
-		}
-		return &geminiClient{baseURL: strings.TrimRight(base, "/"), apiKey: key, model: cfg.Model}, nil
 	default:
-		return nil, fmt.Errorf("unsupported provider %q (use mock, openai, anthropic, or gemini)", cfg.Provider)
+		return nil, fmt.Errorf("provider %q is disabled: direct LLM API-key configuration is disabled (use the zero-API-key MCP benchmark server via 'cmd/bench mcp' or -provider mock)", cfg.Provider)
 	}
 }
 
@@ -569,339 +526,6 @@ print(JSON.stringify({ files: files.length, ok: r.ok, code: r.code }));`,
 	}
 	resp.Usage = LLMUsage{InputTokens: inTok, OutputTokens: outTok}
 	return resp, nil
-}
-
-// --- OPTIONAL HTTP PROVIDERS (OpenAI-compatible, Anthropic, Gemini) ---
-
-type openAIClient struct {
-	baseURL string
-	apiKey  string
-	model   string
-}
-
-func (c *openAIClient) Chat(ctx context.Context, msgs []LLMMessage, tools []ToolDef) (LLMResponse, error) {
-	var oaiMsgs []map[string]any
-	for _, m := range msgs {
-		item := map[string]any{"role": m.Role}
-		if m.Content != "" {
-			item["content"] = m.Content
-		}
-		if m.Role == "tool" {
-			item["tool_call_id"] = m.ToolCallID
-		}
-		if len(m.ToolCalls) > 0 {
-			var tcs []map[string]any
-			for _, tc := range m.ToolCalls {
-				argsB, _ := json.Marshal(tc.Args)
-				tcs = append(tcs, map[string]any{
-					"id":   tc.ID,
-					"type": "function",
-					"function": map[string]any{
-						"name":      tc.Name,
-						"arguments": string(argsB),
-					},
-				})
-			}
-			item["tool_calls"] = tcs
-		}
-		oaiMsgs = append(oaiMsgs, item)
-	}
-	var oaiTools []map[string]any
-	for _, t := range tools {
-		oaiTools = append(oaiTools, map[string]any{
-			"type": "function",
-			"function": map[string]any{
-				"name":        t.Name,
-				"description": t.Description,
-				"parameters":  t.Parameters,
-			},
-		})
-	}
-	payload := map[string]any{
-		"model":       c.model,
-		"messages":    oaiMsgs,
-		"tools":       oaiTools,
-		"temperature": 0,
-	}
-	body, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/chat/completions", bytes.NewReader(body))
-	if err != nil {
-		return LLMResponse{}, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if c.apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+c.apiKey)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return LLMResponse{}, err
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 400 {
-		return LLMResponse{}, fmt.Errorf("openai http %d: %s", resp.StatusCode, string(raw))
-	}
-	var parsed struct {
-		Choices []struct {
-			Message struct {
-				Content   string `json:"content"`
-				ToolCalls []struct {
-					ID       string `json:"id"`
-					Function struct {
-						Name      string `json:"name"`
-						Arguments string `json:"arguments"`
-					} `json:"function"`
-				} `json:"tool_calls"`
-			} `json:"message"`
-		} `json:"choices"`
-		Usage struct {
-			PromptTokens        int `json:"prompt_tokens"`
-			CompletionTokens    int `json:"completion_tokens"`
-			PromptTokensDetails struct {
-				CachedTokens int `json:"cached_tokens"`
-			} `json:"prompt_tokens_details"`
-		} `json:"usage"`
-	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return LLMResponse{}, err
-	}
-	if len(parsed.Choices) == 0 {
-		return LLMResponse{}, fmt.Errorf("empty openai choices")
-	}
-	msg := parsed.Choices[0].Message
-	out := LLMResponse{
-		Content: msg.Content,
-		Usage: LLMUsage{
-			InputTokens:  parsed.Usage.PromptTokens,
-			CachedTokens: parsed.Usage.PromptTokensDetails.CachedTokens,
-			OutputTokens: parsed.Usage.CompletionTokens,
-		},
-	}
-	for _, tc := range msg.ToolCalls {
-		args := map[string]any{}
-		_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
-		out.ToolCalls = append(out.ToolCalls, ToolCall{ID: tc.ID, Name: tc.Function.Name, Args: args})
-	}
-	return out, nil
-}
-
-type anthropicClient struct {
-	baseURL string
-	apiKey  string
-	model   string
-}
-
-func (c *anthropicClient) Chat(ctx context.Context, msgs []LLMMessage, tools []ToolDef) (LLMResponse, error) {
-	var systemText string
-	var antMsgs []map[string]any
-	for _, m := range msgs {
-		switch m.Role {
-		case "system":
-			systemText = m.Content
-		case "user":
-			antMsgs = append(antMsgs, map[string]any{"role": "user", "content": m.Content})
-		case "assistant":
-			var blocks []map[string]any
-			if m.Content != "" {
-				blocks = append(blocks, map[string]any{"type": "text", "text": m.Content})
-			}
-			for _, tc := range m.ToolCalls {
-				blocks = append(blocks, map[string]any{"type": "tool_use", "id": tc.ID, "name": tc.Name, "input": tc.Args})
-			}
-			antMsgs = append(antMsgs, map[string]any{"role": "assistant", "content": blocks})
-		case "tool":
-			block := map[string]any{"type": "tool_result", "tool_use_id": m.ToolCallID, "content": m.Content}
-			if len(antMsgs) > 0 && antMsgs[len(antMsgs)-1]["role"] == "user" {
-				if arr, ok := antMsgs[len(antMsgs)-1]["content"].([]map[string]any); ok {
-					antMsgs[len(antMsgs)-1]["content"] = append(arr, block)
-					continue
-				}
-			}
-			antMsgs = append(antMsgs, map[string]any{"role": "user", "content": []map[string]any{block}})
-		}
-	}
-	var antTools []map[string]any
-	for _, t := range tools {
-		antTools = append(antTools, map[string]any{
-			"name":         t.Name,
-			"description":  t.Description,
-			"input_schema": t.Parameters,
-		})
-	}
-	payload := map[string]any{
-		"model":       c.model,
-		"max_tokens":  4096,
-		"temperature": 0,
-		"system":      systemText,
-		"messages":    antMsgs,
-		"tools":       antTools,
-	}
-	body, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/messages", bytes.NewReader(body))
-	if err != nil {
-		return LLMResponse{}, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("x-api-key", c.apiKey)
-	req.Header.Set("anthropic-version", "2023-06-01")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return LLMResponse{}, err
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 400 {
-		return LLMResponse{}, fmt.Errorf("anthropic http %d: %s", resp.StatusCode, string(raw))
-	}
-	var parsed struct {
-		Content []struct {
-			Type  string         `json:"type"`
-			Text  string         `json:"text"`
-			ID    string         `json:"id"`
-			Name  string         `json:"name"`
-			Input map[string]any `json:"input"`
-		} `json:"content"`
-		Usage struct {
-			InputTokens          int `json:"input_tokens"`
-			CacheReadInputTokens int `json:"cache_read_input_tokens"`
-			OutputTokens         int `json:"output_tokens"`
-		} `json:"usage"`
-	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return LLMResponse{}, err
-	}
-	out := LLMResponse{
-		Usage: LLMUsage{
-			InputTokens:  parsed.Usage.InputTokens + parsed.Usage.CacheReadInputTokens,
-			CachedTokens: parsed.Usage.CacheReadInputTokens,
-			OutputTokens: parsed.Usage.OutputTokens,
-		},
-	}
-	var texts []string
-	for _, b := range parsed.Content {
-		switch b.Type {
-		case "text":
-			texts = append(texts, b.Text)
-		case "tool_use":
-			out.ToolCalls = append(out.ToolCalls, ToolCall{ID: b.ID, Name: b.Name, Args: b.Input})
-		}
-	}
-	out.Content = strings.Join(texts, "\n")
-	return out, nil
-}
-
-type geminiClient struct {
-	baseURL string
-	apiKey  string
-	model   string
-}
-
-func (c *geminiClient) Chat(ctx context.Context, msgs []LLMMessage, tools []ToolDef) (LLMResponse, error) {
-	var sysText string
-	var contents []map[string]any
-	for _, m := range msgs {
-		switch m.Role {
-		case "system":
-			sysText = m.Content
-		case "user":
-			contents = append(contents, map[string]any{"role": "user", "parts": []map[string]any{{"text": m.Content}}})
-		case "assistant":
-			var parts []map[string]any
-			if m.Content != "" {
-				parts = append(parts, map[string]any{"text": m.Content})
-			}
-			for _, tc := range m.ToolCalls {
-				parts = append(parts, map[string]any{"functionCall": map[string]any{"name": tc.Name, "args": tc.Args}})
-			}
-			contents = append(contents, map[string]any{"role": "model", "parts": parts})
-		case "tool":
-			part := map[string]any{
-				"functionResponse": map[string]any{
-					"name":     m.ToolName,
-					"response": map[string]any{"result": m.Content},
-				},
-			}
-			contents = append(contents, map[string]any{"role": "user", "parts": []map[string]any{part}})
-		}
-	}
-	var decls []map[string]any
-	for _, t := range tools {
-		decls = append(decls, map[string]any{
-			"name":        t.Name,
-			"description": t.Description,
-			"parameters":  t.Parameters,
-		})
-	}
-	payload := map[string]any{
-		"contents":         contents,
-		"tools":            []map[string]any{{"functionDeclarations": decls}},
-		"generationConfig": map[string]any{"temperature": 0},
-	}
-	if sysText != "" {
-		payload["systemInstruction"] = map[string]any{"parts": []map[string]any{{"text": sysText}}}
-	}
-	body, _ := json.Marshal(payload)
-	url := fmt.Sprintf("%s/models/%s:generateContent?key=%s", c.baseURL, c.model, c.apiKey)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return LLMResponse{}, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return LLMResponse{}, err
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 400 {
-		return LLMResponse{}, fmt.Errorf("gemini http %d: %s", resp.StatusCode, string(raw))
-	}
-	var parsed struct {
-		Candidates []struct {
-			Content struct {
-				Parts []struct {
-					Text         string `json:"text"`
-					FunctionCall *struct {
-						Name string         `json:"name"`
-						Args map[string]any `json:"args"`
-					} `json:"functionCall"`
-				} `json:"parts"`
-			} `json:"content"`
-		} `json:"candidates"`
-		UsageMetadata struct {
-			PromptTokenCount        int `json:"promptTokenCount"`
-			CachedContentTokenCount int `json:"cachedContentTokenCount"`
-			CandidatesTokenCount    int `json:"candidatesTokenCount"`
-		} `json:"usageMetadata"`
-	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return LLMResponse{}, err
-	}
-	if len(parsed.Candidates) == 0 {
-		return LLMResponse{}, fmt.Errorf("empty gemini candidates")
-	}
-	out := LLMResponse{
-		Usage: LLMUsage{
-			InputTokens:  parsed.UsageMetadata.PromptTokenCount,
-			CachedTokens: parsed.UsageMetadata.CachedContentTokenCount,
-			OutputTokens: parsed.UsageMetadata.CandidatesTokenCount,
-		},
-	}
-	var texts []string
-	for idx, p := range parsed.Candidates[0].Content.Parts {
-		if p.Text != "" {
-			texts = append(texts, p.Text)
-		}
-		if p.FunctionCall != nil {
-			out.ToolCalls = append(out.ToolCalls, ToolCall{
-				ID:   fmt.Sprintf("gem_tc_%d", idx),
-				Name: p.FunctionCall.Name,
-				Args: p.FunctionCall.Args,
-			})
-		}
-	}
-	out.Content = strings.Join(texts, "\n")
-	return out, nil
 }
 
 // FormatLiveABMarkdown produces a side-by-side comparison report across arms.

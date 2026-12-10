@@ -701,3 +701,19 @@ func TestMCPBenchServerServeStdioLineLimit(t *testing.T) {
 		t.Fatalf("expected JSON-RPC parse error (-32700) in output, got: %s", out.String())
 	}
 }
+
+func TestDirectAPIProvidersDisabled(t *testing.T) {
+	for _, provider := range []string{"openai", "anthropic", "gemini", "OpenAI", "GEMINI"} {
+		_, err := buildLLMClient(LiveConfig{Provider: provider, Model: "test-model"}, "t1", "native")
+		if err == nil {
+			t.Fatalf("expected provider %q to be disabled", provider)
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), "disabled") {
+			t.Fatalf("expected disabled error for provider %q, got: %v", provider, err)
+		}
+	}
+	client, err := buildLLMClient(LiveConfig{Provider: "mock"}, "t1", "native")
+	if err != nil || client == nil {
+		t.Fatalf("expected mock provider to remain enabled, got client=%v err=%v", client, err)
+	}
+}

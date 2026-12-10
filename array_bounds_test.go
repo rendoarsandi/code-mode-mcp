@@ -332,4 +332,24 @@ func TestCodeExecBoundedArraysAndRecursion(t *testing.T) {
 			t.Fatalf("result = %#v, want %q", res.Result, "hi")
 		}
 	})
+
+	t.Run("fs.grep ignores cyclic object in glob/pattern option without stack overflow", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Code: `
+				const cyc = {}; cyc.self = cyc;
+				const h1 = fs.grep("hello", { glob: cyc, maxHits: 5 });
+				const h2 = fs.grep("hello", { pattern: cyc, maxHits: 5 });
+				return Array.isArray(h1) && Array.isArray(h2);
+			`,
+			Cwd:       dir,
+			ReadOnly:  true,
+			TimeoutMs: 3000,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		if res.Result != true {
+			t.Fatalf("result = %#v, want true", res.Result)
+		}
+	})
 }

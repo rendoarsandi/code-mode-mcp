@@ -797,3 +797,24 @@ func TestBareRepoConfigScanningAndRemoteOverrides(t *testing.T) {
 		t.Fatalf("expected gitSafeEnv to set GIT_NO_LAZY_FETCH=1")
 	}
 }
+
+func TestBareGitMetadataWriteBlocksWorktreeConfigAndCommondir(t *testing.T) {
+	bare := t.TempDir()
+	cmd := exec.Command("git", "init", "--bare")
+	cmd.Dir = bare
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare failed: %v\n%s", err, string(out))
+	}
+
+	allowFalse := false
+	for _, target := range []string{"config.worktree", "commondir", "info/attributes"} {
+		res := runCodeExec(ExecRequest{
+			Cwd:        bare,
+			AllowShell: &allowFalse,
+			Code:       fmt.Sprintf(`fs.write(%q, "injected\n")`, target),
+		})
+		if res.Error == "" || !strings.Contains(res.Error, "allowShell=false") {
+			t.Fatalf("expected bare repo write to %q to be blocked with allowShell=false, got err=%q", target, res.Error)
+		}
+	}
+}

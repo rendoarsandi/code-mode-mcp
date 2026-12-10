@@ -40,7 +40,7 @@ func printUsage() {
 Subcommands:
   offline   Run deterministic offline tool-accuracy & native-vs-code-mode token benchmarks.
   mcp       Start the Live A/B Benchmark MCP Server (stdio JSON-RPC) — zero LLM API keys needed!
-  live      Run the headless CLI live A/B runner (supports -provider mock|openai|anthropic|gemini).
+  live      Run the headless CLI live A/B dry-run runner (supports -provider mock; API-key providers disabled).
 
 Examples:
   go run ./cmd/bench offline
@@ -124,10 +124,8 @@ func runMCPCLI(args []string) {
 func runLiveCLI(args []string) {
 	fs := flag.NewFlagSet("live", flag.ExitOnError)
 	serverBin := fs.String("server", "", "Path to prebuilt code-mode-mcp binary (auto-built if empty)")
-	provider := fs.String("provider", "mock", "LLM provider: mock, openai, anthropic, gemini")
-	model := fs.String("model", "mock-deterministic", "Model ID (required for non-mock providers)")
-	baseURL := fs.String("base-url", "", "Optional custom API base URL")
-	apiKey := fs.String("api-key", "", "Optional API key (defaults to provider env var)")
+	provider := fs.String("provider", "mock", "LLM provider: mock (direct API-key providers are disabled; use 'mcp' subcommand)")
+	model := fs.String("model", "mock-deterministic", "Model label for report metadata")
 	armsCSV := fs.String("arms", "native,hybrid", "Comma-separated arms: native,hybrid,codemode")
 	tasksCSV := fs.String("tasks", "", "Optional comma-separated task IDs (default: all)")
 	label := fs.String("label", "", "Optional experiment label")
@@ -161,8 +159,6 @@ func runLiveCLI(args []string) {
 		ServerBin: bin,
 		Provider:  *provider,
 		Model:     *model,
-		BaseURL:   *baseURL,
-		APIKey:    *apiKey,
 		Label:     *label,
 		Arms:      arms,
 		TaskIDs:   taskIDs,
