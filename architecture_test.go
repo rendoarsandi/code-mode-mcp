@@ -652,3 +652,79 @@ func TestStickySessionCwdAndReset(t *testing.T) {
 		t.Fatalf("r5 failed after ResetSession: err=%q res=%v", r5.Error, r5.Result)
 	}
 }
+
+func TestShellOptionAndStreamHelpers(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. sh.run non-detached completion filtering, stderr preservation, autoPrint, and strict TypeError
+	resRun := runCodeExec(ExecRequest{
+		Cwd: dir,
+		Code: `
+			var ok = sh.run("cat", { stdin: "a\nERR 1\nb\nERR 2\n", grep: /ERR/, head: 1, detachAfterMs: 2000, print: true });
+			var fail = sh.run("echo 'boom err' >&2; exit 3", { grep: /NOMATCH/, detachAfterMs: 2000, print: true });
+			({ okStdout: ok.stdout, failCode: fail.code, failStderr: fail.stderr });
+		`,
+	})
+	if resRun.Error != "" {
+		t.Fatalf("sh.run non-detached failed: %s", resRun.Error)
+	}
+	mRun := resRun.Result.(map[string]any)
+	if !strings.Contains(mRun["okStdout"].(string), "ERR 1") || strings.Contains(mRun["okStdout"].(string), "ERR 2") {
+		t.Fatalf("unexpected non-detached filtered stdout: %+v", mRun)
+	}
+	if !strings.Contains(mRun["failStderr"].(string), "boom err") || !strings.Contains(resRun.Stdout, "[exit code 3]") {
+		t.Fatalf("expected stderr preservation on non-detached non-zero exit, got res=%+v stdout=%q", mRun, resRun.Stdout)
+	}
+	resTypeErr := runCodeExec(ExecRequest{
+		Cwd:  dir,
+		Code: `sh.run("echo hi", /not-opts/)`,
+	})
+	if resTypeErr.Error == "" || !strings.Contains(resTypeErr.Error, "second argument must be an options object") {
+		t.Fatalf("expected TypeError for non-object sh.run opts, got: %+v", resTypeErr)
+	}
+
+	// 2. sh.check & sh.checkAll option object + RegExp argument parsing
+	resCheck := runCodeExec(ExecRequest{
+		Cwd: dir,
+		Code: `
+			var cObj = sh.check("cat; exit 1", { stdin: "ok\nCUSTOM_ERR 1\nCUSTOM_ERR 2\n", filter: /CUSTOM_ERR/, maxMatches: 1, tailLines: 1, contextLines: 0, detachAfterMs: 2000 });
+			var cRe = sh.check("echo 'MY_BAD_LINE'; exit 1", /MY_BAD/);
+			var caObj = sh.checkAll(["cat; exit 1"], { stdin: "x\nALL_ERR\n", filter: /ALL_ERR/, maxMatches: 5, tailLines: 1, contextLines: 0 });
+			var caRe = sh.checkAll(["echo 'RE_HIT'; exit 1"], /RE_HIT/);
+			({ cObjLen: cObj.matches.length, cObjTotal: cObj.matchCount, cReMatches: cRe.matchCount, caObjMatches: caObj.results[0].matchCount, caReMatches: caRe.results[0].matchCount });
+		`,
+	})
+	if resCheck.Error != "" {
+		t.Fatalf("sh.check/checkAll options failed: %s", resCheck.Error)
+	}
+	mChk := resCheck.Result.(map[string]any)
+	if mChk["cObjLen"] != int64(1) || mChk["cObjTotal"] != int64(2) || mChk["cReMatches"] != int64(1) || mChk["caObjMatches"] != int64(1) || mChk["caReMatches"] != int64(1) {
+		t.Fatalf("unexpected check/checkAll match counts: %#v", mChk)
+	}
+
+	// 3. sh.parallel options (stdin, grep, head, print header), lenient non-object opts, and stderr filtering
+	resPar := runCodeExec(ExecRequest{
+		Cwd: dir,
+		Code: `
+			var p1 = sh.parallel(["cat", "echo 'only stderr' >&2; exit 2"], { stdin: "ok\nHIT 1\nHIT 2\n", grep: /HIT/, head: 1, print: true });
+			var p2 = sh.parallel(["echo lenient"], "ignored-non-object");
+			({ p1Out: p1[0].stdout, p1Err: p1[1].stderr, p2Out: p2[0].stdout.trim() });
+		`,
+	})
+	if resPar.Error != "" {
+		t.Fatalf("sh.parallel options failed: %s", resPar.Error)
+	}
+	mPar := resPar.Result.(map[string]any)
+	if !strings.Contains(mPar["p1Out"].(string), "HIT 1") || strings.Contains(mPar["p1Out"].(string), "HIT 2") {
+		t.Fatalf("unexpected sh.parallel filtered stdout: %+v", mPar)
+	}
+	if mPar["p1Err"].(string) != "" {
+		t.Fatalf("expected sh.parallel stderr to remain filtered (empty on grep miss), got: %q", mPar["p1Err"])
+	}
+	if mPar["p2Out"].(string) != "lenient" {
+		t.Fatalf("expected lenient sh.parallel handling of non-object opts, got: %+v", mPar)
+	}
+	if !strings.Contains(resPar.Stdout, "[0: cat -> code=0]\n") {
+		t.Fatalf("expected sh.parallel autoPrint header format, got: %q", resPar.Stdout)
+	}
+}
