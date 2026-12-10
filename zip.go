@@ -84,24 +84,19 @@ func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 			var ignore []string
 			if len(call.Arguments) >= 2 && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
 				arg1 := call.Arguments[1]
-				switch exp := arg1.Export().(type) {
-				case string:
-					if exp != "" {
-						globPat = exp
-					}
-				case int64, float64, int:
-					if n := int(arg1.ToInteger()); n > 0 {
-						maxEntries = n
-					}
-				default:
-					if obj, ok := arg1.(*goja.Object); ok && obj.ClassName() != "RegExp" {
+				if obj, ok := arg1.(*goja.Object); ok {
+					if obj.ClassName() != "RegExp" {
 						if gv := obj.Get("glob"); gv != nil && !goja.IsUndefined(gv) && !goja.IsNull(gv) {
-							if s, ok := gv.Export().(string); ok && s != "" {
-								globPat = s
+							if _, isObj := gv.(*goja.Object); !isObj {
+								if s, ok := gv.Export().(string); ok && s != "" {
+									globPat = s
+								}
 							}
 						} else if pv := obj.Get("pattern"); pv != nil && !goja.IsUndefined(pv) && !goja.IsNull(pv) {
-							if s, ok := pv.Export().(string); ok && s != "" {
-								globPat = s
+							if _, isObj := pv.(*goja.Object); !isObj {
+								if s, ok := pv.Export().(string); ok && s != "" {
+									globPat = s
+								}
 							}
 						}
 						if mv := obj.Get("maxEntries"); mv != nil && !goja.IsUndefined(mv) && !goja.IsNull(mv) {
@@ -114,9 +109,22 @@ func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 							}
 						}
 						if ig := obj.Get("ignore"); ig != nil && !goja.IsUndefined(ig) && !goja.IsNull(ig) {
-							ignore = extractStringSlice(vm, ig)
+							ignore = extractStringSlice(vm, sb.ctx, ig, "zip.list")
 						}
 					} else {
+						panic(vm.NewTypeError(sig + ": second argument must be a glob string, options object, or maxEntries"))
+					}
+				} else {
+					switch exp := arg1.Export().(type) {
+					case string:
+						if exp != "" {
+							globPat = exp
+						}
+					case int64, float64, int:
+						if n := int(arg1.ToInteger()); n > 0 {
+							maxEntries = n
+						}
+					default:
 						panic(vm.NewTypeError(sig + ": second argument must be a glob string, options object, or maxEntries"))
 					}
 				}
@@ -281,7 +289,7 @@ func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 			_, re := parseRegexArg(vm, call.Arguments[1], sig)
 
 			// Shift arguments by 1 so parseSearchCallOpts parses globOrOpts and optsOrMaxHits cleanly.
-			opts := parseSearchCallOpts(vm, call.Arguments[1:], sig, 200, "maxHits", "max")
+			opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments[1:], sig, 200, "maxHits", "max")
 			includeBinary := false
 			for _, argIdx := range []int{2, 3} {
 				if len(call.Arguments) > argIdx && !goja.IsUndefined(call.Arguments[argIdx]) && !goja.IsNull(call.Arguments[argIdx]) {
