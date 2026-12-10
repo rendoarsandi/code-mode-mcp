@@ -386,13 +386,126 @@ func isGitMetadataPath(rel string) bool {
 	return false
 }
 
+func (s *sandbox) isBareGitMetadataWrite(abs string) bool {
+	if abs == "" {
+		return false
+	}
+	target := filepath.Clean(abs)
+
+	// Collect all staged/committed paths once if needed.
+	hasStagedOrCommitted := func(dir string) (head, cfg, objects, refs, hooks bool) {
+		prefix := dir
+		if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+			prefix += string(filepath.Separator)
+		}
+		checkPath := func(p string) {
+			cp := filepath.Clean(p)
+			if !strings.HasPrefix(cp, prefix) {
+				return
+			}
+			relSlash := filepath.ToSlash(cp[len(prefix):])
+			if relSlash == "" {
+				return
+			}
+			first := relSlash
+			hasSlash := false
+			if idx := strings.IndexByte(relSlash, '/'); idx >= 0 {
+				first = relSlash[:idx]
+				hasSlash = true
+			}
+			switch {
+			case !hasSlash && strings.EqualFold(first, "HEAD"):
+				head = true
+			case !hasSlash && strings.EqualFold(first, "config"):
+				cfg = true
+			case hasSlash && strings.EqualFold(first, "objects"):
+				objects = true
+			case hasSlash && strings.EqualFold(first, "refs"):
+				refs = true
+			case strings.EqualFold(first, "hooks"):
+				hooks = true
+			}
+		}
+		for p := range s.staged {
+			checkPath(p)
+		}
+		for p := range s.committedOnDisk {
+			checkPath(p)
+		}
+		return
+	}
+
+	dir := filepath.Dir(target)
+	for {
+		rel, err := filepath.Rel(dir, target)
+		if err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+			relSlash := filepath.ToSlash(rel)
+			first := relSlash
+			hasSlash := false
+			if idx := strings.IndexByte(relSlash, '/'); idx >= 0 {
+				first = relSlash[:idx]
+				hasSlash = true
+			}
+
+			isSensitiveTarget := (!hasSlash && (strings.EqualFold(first, "config") || strings.EqualFold(first, "HEAD"))) ||
+				strings.EqualFold(first, "hooks")
+			isLayoutTarget := hasSlash && (strings.EqualFold(first, "objects") || strings.EqualFold(first, "refs"))
+
+			if isSensitiveTarget || isLayoutTarget {
+				stHead, stCfg, stObjects, stRefs, stHooks := hasStagedOrCommitted(dir)
+
+				hasHead := stHead || (!hasSlash && strings.EqualFold(first, "HEAD"))
+				if !hasHead {
+					if info, err := os.Stat(filepath.Join(dir, "HEAD")); err == nil && !info.IsDir() {
+						hasHead = true
+					}
+				}
+				hasCfg := stCfg || (!hasSlash && strings.EqualFold(first, "config"))
+				if !hasCfg {
+					if info, err := os.Stat(filepath.Join(dir, "config")); err == nil && !info.IsDir() {
+						hasCfg = true
+					}
+				}
+				hasObjects := stObjects || (hasSlash && strings.EqualFold(first, "objects"))
+				if !hasObjects {
+					if info, err := os.Stat(filepath.Join(dir, "objects")); err == nil && info.IsDir() {
+						hasObjects = true
+					}
+				}
+				hasRefs := stRefs || (hasSlash && strings.EqualFold(first, "refs"))
+				if !hasRefs {
+					if info, err := os.Stat(filepath.Join(dir, "refs")); err == nil && info.IsDir() {
+						hasRefs = true
+					}
+				}
+
+				isBareLayout := hasHead && hasObjects && (hasRefs || hasCfg)
+				if isBareLayout {
+					if isSensitiveTarget {
+						return true
+					}
+					if isLayoutTarget && (stHead || stCfg || stHooks) {
+						return true
+					}
+				}
+			}
+		}
+
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return false
+		}
+		dir = parent
+	}
+}
+
 func (s *sandbox) checkWriteAllowed(abs, rel string) error {
 	if s.readOnly {
 		return errors.New("write operations are disabled in read-only mode (code_read)")
 	}
-	if !s.allowShell && (isGitMetadataPath(rel) || isGitMetadataPath(abs)) {
+	if !s.allowShell && (isGitMetadataPath(rel) || isGitMetadataPath(abs) || s.isBareGitMetadataWrite(abs)) {
 		display := rel
-		if !isGitMetadataPath(rel) && abs != "" {
+		if display == "" || (!isGitMetadataPath(rel) && isGitMetadataPath(abs) && abs != "") {
 			display = abs
 		}
 		return fmt.Errorf("writing to %q is blocked when shell execution is disabled (allowShell=false)", display)
@@ -448,6 +561,17 @@ func (s *sandbox) stageWrite(abs, rel string, data []byte) error {
 func (s *sandbox) commitStaged() error {
 	if s.dryRun || len(s.stagedOrder) == 0 {
 		return nil
+	}
+	// Pre-flight validate all staged paths before writing anything to disk
+	// so atomic commits cannot partially materialize a bare Git repository.
+	for _, abs := range s.stagedOrder {
+		resolvedAbs, resolvedRel, err := s.resolvePath(abs)
+		if err != nil {
+			return err
+		}
+		if err := s.checkWriteAllowed(resolvedAbs, resolvedRel); err != nil {
+			return err
+		}
 	}
 	for _, abs := range s.stagedOrder {
 		data := s.staged[abs]
@@ -894,9 +1018,10 @@ func gitSafeEnv(overrides []gitConfigOverride) []string {
 		"GIT_EXEC_PATH":                    true,
 		"GIT_TEMPLATE_DIR":                 true,
 		"GIT_FSMONITOR_TEST":               true,
+		"GIT_NO_LAZY_FETCH":                true,
 	}
 	env := os.Environ()
-	out := make([]string, 0, len(env)+5+len(overrides)*2)
+	out := make([]string, 0, len(env)+6+len(overrides)*2)
 	for _, kv := range env {
 		key := kv
 		if eq := strings.IndexByte(kv, '='); eq >= 0 {
@@ -913,6 +1038,7 @@ func gitSafeEnv(overrides []gitConfigOverride) []string {
 		"GIT_CONFIG_GLOBAL="+os.DevNull,
 		"GIT_ATTR_NOSYSTEM=1",
 		"GIT_TERMINAL_PROMPT=0",
+		"GIT_NO_LAZY_FETCH=1",
 	)
 	if len(overrides) > 0 {
 		out = append(out, "GIT_CONFIG_COUNT="+strconv.Itoa(len(overrides)))
@@ -925,6 +1051,39 @@ func gitSafeEnv(overrides []gitConfigOverride) []string {
 		}
 	}
 	return out
+}
+
+func isBareGitDir(dir string) bool {
+	headInfo, err := os.Stat(filepath.Join(dir, "HEAD"))
+	if err != nil || headInfo.IsDir() {
+		return false
+	}
+	cfgInfo, err := os.Stat(filepath.Join(dir, "config"))
+	if err != nil || cfgInfo.IsDir() {
+		return false
+	}
+	objInfo, err := os.Stat(filepath.Join(dir, "objects"))
+	if err != nil || !objInfo.IsDir() {
+		return false
+	}
+	return true
+}
+
+func gitDirConfigPaths(gitDir string) []string {
+	var paths []string
+	paths = append(paths, filepath.Join(gitDir, "config"))
+	if commondirBytes, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
+		commonRel := strings.TrimSpace(string(commondirBytes))
+		if commonRel != "" {
+			commonDir := commonRel
+			if !filepath.IsAbs(commonDir) {
+				commonDir = filepath.Join(gitDir, commonDir)
+			}
+			paths = append(paths, filepath.Join(filepath.Clean(commonDir), "config"))
+		}
+	}
+	paths = append(paths, filepath.Join(gitDir, "config.worktree"))
+	return paths
 }
 
 func findGitConfigPaths(startDir string) []string {
@@ -951,21 +1110,11 @@ func findGitConfigPaths(startDir string) []string {
 				}
 			}
 			if gitDir != "" {
-				var paths []string
-				paths = append(paths, filepath.Join(gitDir, "config"))
-				if commondirBytes, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
-					commonRel := strings.TrimSpace(string(commondirBytes))
-					if commonRel != "" {
-						commonDir := commonRel
-						if !filepath.IsAbs(commonDir) {
-							commonDir = filepath.Join(gitDir, commonDir)
-						}
-						paths = append(paths, filepath.Join(filepath.Clean(commonDir), "config"))
-					}
-				}
-				paths = append(paths, filepath.Join(gitDir, "config.worktree"))
-				return paths
+				return gitDirConfigPaths(gitDir)
 			}
+		}
+		if isBareGitDir(dir) {
+			return gitDirConfigPaths(dir)
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
@@ -1055,8 +1204,16 @@ func parseGitConfigKeyValue(line string) (key, val string, ok bool) {
 	}
 	eq := strings.IndexByte(line, '=')
 	if eq < 0 {
-		// Boolean shorthand key without '=' (not a command value)
-		return "", "", false
+		// Boolean shorthand key without '=' (implies true in Git config)
+		rawKey := line
+		if idx := strings.IndexAny(rawKey, "#;"); idx >= 0 {
+			rawKey = rawKey[:idx]
+		}
+		key = strings.ToLower(strings.TrimSpace(rawKey))
+		if key == "" || strings.ContainsAny(key, " \t") {
+			return "", "", false
+		}
+		return key, "true", true
 	}
 	key = strings.ToLower(strings.TrimSpace(line[:eq]))
 	if key == "" {
@@ -1176,6 +1333,17 @@ func collectDangerousGitConfigOverrides(startDir string) []gitConfigOverride {
 				if subsection != "" && k == "program" {
 					addOverride("gpg."+subsection+".program", "false")
 				}
+			case "remote":
+				if subsection != "" {
+					switch k {
+					case "uploadpack", "receivepack":
+						addOverride("remote."+subsection+"."+k, "false")
+					case "proxy":
+						addOverride("remote."+subsection+".proxy", "")
+					case "promisor":
+						addOverride("remote."+subsection+".promisor", "false")
+					}
+				}
 			case "include", "includeif":
 				if k == "path" && v != "" {
 					incPath := v
@@ -1224,6 +1392,7 @@ func (s *sandbox) runGit(args ...string) (string, error) {
 	safeArgs := []string{
 		"--no-pager",
 		"--no-optional-locks",
+		"--no-lazy-fetch",
 		"-c", "core.fsmonitor=false",
 		"-c", "core.untrackedCache=false",
 		"-c", "core.hooksPath=" + os.DevNull,
@@ -1235,7 +1404,10 @@ func (s *sandbox) runGit(args ...string) (string, error) {
 		"-c", "diff.submodule=short",
 		"-c", "status.submoduleSummary=false",
 		"-c", "credential.helper=",
+		"-c", "protocol.allow=never",
+		"-c", "protocol.file.allow=never",
 		"-c", "protocol.ext.allow=never",
+		"-c", "uploadpack.packObjectsHook=",
 		"-c", "core.attributesFile=" + os.DevNull,
 		"-c", "log.showSignature=false",
 		"-c", "gpg.program=false",

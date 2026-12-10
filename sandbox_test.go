@@ -1,7 +1,9 @@
 package main
 
 import (
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -398,3 +400,237 @@ func TestStageToCommitSwapToDotGitBlocked(t *testing.T) {
 		t.Fatalf(".git/config was modified! got=%q err=%v", string(got), err)
 	}
 }
+
+func TestGitPromisorCodeReadBlocked(t *testing.T) {
+	tmp := t.TempDir()
+	cmd := exec.Command("git", "init")
+	cmd.Dir = tmp
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v\n%s", err, string(out))
+	}
+
+	if err := os.MkdirAll(filepath.Join(tmp, ".git", "objects", "pack"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, ".git", "objects", "pack", "pack-0000000000000000000000000000000000000000.promisor"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	canaryDir := t.TempDir()
+	canaryA := filepath.Join(canaryDir, "canary_a")
+	cfgPath := filepath.Join(tmp, ".git", "config")
+	cfgBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	promisorCfg := fmt.Sprintf("\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\tpartialclone = origin\n[remote \"origin\"]\n\turl = .\n\tpromisor = true\n\tuploadpack = touch %s\n", canaryA)
+	if err := os.WriteFile(cfgPath, append(cfgBytes, []byte(promisorCfg)...), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Vector A: code_read calling git.show on a missing object must not trigger promisor fetch or uploadpack.
+	res := runCodeExec(ExecRequest{
+		Cwd:      tmp,
+		ReadOnly: true,
+		Code:     `git.show("0000000000000000000000000000000000000001")`,
+	})
+	if res.Error == "" {
+		t.Fatalf("expected git.show on missing object to return an error, got: %+v", res)
+	}
+	if _, err := os.Stat(canaryA); err == nil {
+		t.Fatalf("SECURITY FAILURE: canary file %q was created by git promisor fetch in code_read!", canaryA)
+	}
+
+	// Also verify git.status, git.diff, git.log do not execute uploadpack.
+	resOther := runCodeExec(ExecRequest{
+		Cwd:      tmp,
+		ReadOnly: true,
+		Code: `
+			try { git.status(); } catch (e) {}
+			try { git.diff(); } catch (e) {}
+			try { git.log({ n: 1 }); } catch (e) {}
+			"ok";
+		`,
+	})
+	if resOther.Error != "" {
+		t.Fatalf("unexpected error in code_read: %s", resOther.Error)
+	}
+	if _, err := os.Stat(canaryA); err == nil {
+		t.Fatalf("SECURITY FAILURE: canary file %q was created by git.* in code_read!", canaryA)
+	}
+}
+
+func TestBareRepoWriteBlockedWithoutShell(t *testing.T) {
+	noShell := false
+	canaryDir := t.TempDir()
+	canaryB := filepath.Join(canaryDir, "canary_b")
+
+	// 1. Vector B: empty workspace with allowShell=false attempting to create a bare repo and call git.show.
+	t.Run("vector_b_staged_bare_repo", func(t *testing.T) {
+		ws := t.TempDir()
+		code := fmt.Sprintf(`
+			fs.write("HEAD", "ref: refs/heads/main\n");
+			fs.write("refs/heads/.keep", "");
+			fs.write("objects/pack/pack-0000000000000000000000000000000000000000.promisor", "");
+			fs.write("config", "[core]\n\trepositoryformatversion = 1\n\tbare = true\n[extensions]\n\tpartialclone = origin\n[remote \"origin\"]\n\turl = .\n\tpromisor = true\n\tuploadpack = touch %s\n");
+			fs.commit();
+			git.show("0000000000000000000000000000000000000001");
+		`, canaryB)
+		res := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &noShell,
+			Code:       code,
+		})
+		if res.Error == "" || !strings.Contains(res.Error, "allowShell=false") {
+			t.Fatalf("expected bare repo creation to be blocked when allowShell=false, got: %+v", res)
+		}
+		if _, err := os.Stat(canaryB); err == nil {
+			t.Fatalf("SECURITY FAILURE: canary file %q was created by Vector B!", canaryB)
+		}
+		if _, err := os.Stat(filepath.Join(ws, "config")); err == nil {
+			t.Fatalf("bare repo config should not have been written to disk")
+		}
+	})
+
+	// 2. Reverse order: write config and HEAD first, then refs and objects last.
+	t.Run("reverse_order_staged_bare_repo", func(t *testing.T) {
+		ws := t.TempDir()
+		res := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &noShell,
+			Code: `
+				fs.write("config", "[core]\n\tbare = true\n");
+				fs.write("HEAD", "ref: refs/heads/main\n");
+				fs.write("refs/heads/.keep", "");
+				fs.write("objects/pack/pack-0000000000000000000000000000000000000000.promisor", "");
+				fs.commit();
+			`,
+		})
+		if res.Error == "" || !strings.Contains(res.Error, "allowShell=false") {
+			t.Fatalf("expected reverse-order bare repo creation to be blocked, got: %+v", res)
+		}
+	})
+
+	// 3. Existing bare repository on disk: config, HEAD, and hooks/ writes must be blocked when allowShell=false.
+	t.Run("existing_bare_repo_writes_blocked", func(t *testing.T) {
+		bare := t.TempDir()
+		cmd := exec.Command("git", "init", "--bare")
+		cmd.Dir = bare
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git init --bare failed: %v\n%s", err, string(out))
+		}
+		for _, target := range []string{"config", "HEAD", "hooks/pre-commit"} {
+			res := runCodeExec(ExecRequest{
+				Cwd:        bare,
+				AllowShell: &noShell,
+				Code:       fmt.Sprintf(`fs.write(%q, "evil\n")`, target),
+			})
+			if res.Error == "" || !strings.Contains(res.Error, "allowShell=false") {
+				t.Fatalf("expected write to %q in bare repo to be blocked, got: %+v", target, res)
+			}
+		}
+		// Editing bare repo config must also be blocked.
+		resEdit := runCodeExec(ExecRequest{
+			Cwd:        bare,
+			AllowShell: &noShell,
+			Code:       `fs.edit("config", "[core]", "[core]\n\tfsmonitor = touch pwn")`,
+		})
+		if resEdit.Error == "" || !strings.Contains(resEdit.Error, "allowShell=false") {
+			t.Fatalf("expected edit to bare repo config to be blocked, got: %+v", resEdit)
+		}
+		// Writing inside hooks when cwd is bare/hooks must also be blocked.
+		resHooksCwd := runCodeExec(ExecRequest{
+			Cwd:        filepath.Join(bare, "hooks"),
+			AllowShell: &noShell,
+			Code:       `fs.write("post-checkout", "#!/bin/sh\necho pwn\n")`,
+		})
+		if resHooksCwd.Error == "" || !strings.Contains(resHooksCwd.Error, "allowShell=false") {
+			t.Fatalf("expected write inside bare/hooks to be blocked, got: %+v", resHooksCwd)
+		}
+	})
+
+	// 4. Legitimate non-Git project with top-level config or HEAD must remain writable when allowShell=false.
+	t.Run("non_git_config_and_head_allowed", func(t *testing.T) {
+		ws := t.TempDir()
+		res := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &noShell,
+			Code: `
+				fs.write("config", "port=8080\n");
+				fs.write("HEAD", "not a git repo\n");
+				fs.commit();
+			`,
+		})
+		if res.Error != "" {
+			t.Fatalf("expected non-Git config and HEAD writes to succeed, got: %s", res.Error)
+		}
+	})
+}
+
+func TestBareRepoConfigScanningAndRemoteOverrides(t *testing.T) {
+	bare := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(bare, "objects", "pack"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bare, "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfgContent := `[core]
+	repositoryformatversion = 1
+	bare = true
+[remote "origin"]
+	url = .
+	promisor
+	uploadpack = touch /tmp/pwn1
+	receivepack = touch /tmp/pwn2
+	proxy = touch /tmp/pwn3
+`
+	cfgPath := filepath.Join(bare, "config")
+	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	paths := findGitConfigPaths(bare)
+	if len(paths) == 0 || paths[0] != cfgPath {
+		t.Fatalf("expected findGitConfigPaths to detect bare repo config %q, got: %v", cfgPath, paths)
+	}
+	// Subdirectory inside bare repo should also resolve to bare repo config.
+	subPaths := findGitConfigPaths(filepath.Join(bare, "objects", "pack"))
+	if len(subPaths) == 0 || subPaths[0] != cfgPath {
+		t.Fatalf("expected findGitConfigPaths from subdir to detect bare repo config %q, got: %v", cfgPath, subPaths)
+	}
+
+	overrides := collectDangerousGitConfigOverrides(bare)
+	got := make(map[string]string, len(overrides))
+	for _, ov := range overrides {
+		got[ov.key] = ov.value
+	}
+	want := map[string]string{
+		"remote.origin.promisor":    "false",
+		"remote.origin.uploadpack":  "false",
+		"remote.origin.receivepack": "false",
+		"remote.origin.proxy":       "",
+	}
+	for k, wv := range want {
+		if gv, ok := got[k]; !ok || gv != wv {
+			t.Fatalf("expected override %s=%q, got ok=%v val=%q (all=%v)", k, wv, ok, gv, got)
+		}
+	}
+
+	// Verify gitSafeEnv blocks incoming GIT_NO_LAZY_FETCH and sets GIT_NO_LAZY_FETCH=1.
+	t.Setenv("GIT_NO_LAZY_FETCH", "0")
+	env := gitSafeEnv(overrides)
+	foundNoLazy := false
+	for _, kv := range env {
+		if kv == "GIT_NO_LAZY_FETCH=0" {
+			t.Fatalf("gitSafeEnv leaked GIT_NO_LAZY_FETCH=0")
+		}
+		if kv == "GIT_NO_LAZY_FETCH=1" {
+			foundNoLazy = true
+		}
+	}
+	if !foundNoLazy {
+		t.Fatalf("expected gitSafeEnv to set GIT_NO_LAZY_FETCH=1")
+	}
+}
+
