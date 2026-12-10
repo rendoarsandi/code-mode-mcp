@@ -1,0 +1,229 @@
+package bench
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestNativeWorkspaceSymlinkEscapeBlocked(t *testing.T) {
+	outsideDir := t.TempDir()
+	wsDir := t.TempDir()
+
+	canaryContent := "EXTERNAL_SECRET_CANARY\n"
+	canaryPath := filepath.Join(outsideDir, "canary.txt")
+	if err := os.WriteFile(canaryPath, []byte(canaryContent), 0o644); err != nil {
+		t.Fatalf("write canary: %v", err)
+	}
+
+	outsideSubDir := filepath.Join(outsideDir, "extdir")
+	if err := os.MkdirAll(outsideSubDir, 0o755); err != nil {
+		t.Fatalf("mkdir outsideSubDir: %v", err)
+	}
+	outsideNestedPath := filepath.Join(outsideSubDir, "nested.txt")
+	if err := os.WriteFile(outsideNestedPath, []byte(canaryContent), 0o644); err != nil {
+		t.Fatalf("write nested canary: %v", err)
+	}
+
+	// Normal file inside workspace.
+	if err := os.WriteFile(filepath.Join(wsDir, "inside.txt"), []byte("INSIDE_CONTENT\n"), 0o644); err != nil {
+		t.Fatalf("write inside.txt: %v", err)
+	}
+
+	// Symlinks pointing outside workspace.
+	if err := os.Symlink(canaryPath, filepath.Join(wsDir, "extlink")); err != nil {
+		t.Fatalf("symlink extlink: %v", err)
+	}
+	if err := os.Symlink(outsideSubDir, filepath.Join(wsDir, "extdirlink")); err != nil {
+		t.Fatalf("symlink extdirlink: %v", err)
+	}
+	// Dangling symlink pointing outside workspace.
+	danglingTarget := filepath.Join(outsideDir, "dangling_created.txt")
+	if err := os.Symlink(danglingTarget, filepath.Join(wsDir, "dangling_extlink")); err != nil {
+		t.Fatalf("symlink dangling_extlink: %v", err)
+	}
+
+	ws, err := NewNativeWorkspace(wsDir)
+	if err != nil {
+		t.Fatalf("NewNativeWorkspace: %v", err)
+	}
+
+	assertEscape := func(t *testing.T, op string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s: expected escape error, got nil", op)
+		}
+		if !strings.Contains(err.Error(), "escapes workspace root") {
+			t.Fatalf("%s: expected 'escapes workspace root' error, got %v", op, err)
+		}
+	}
+
+	// 1. Direct file symlink pointing outside root.
+	_, err = ws.ReadFile("extlink", 0, 0)
+	assertEscape(t, "ReadFile(extlink)", err)
+
+	_, err = ws.WriteFile("extlink", "OVERWRITTEN\n")
+	assertEscape(t, "WriteFile(extlink)", err)
+
+	_, err = ws.EditFile("extlink", "EXTERNAL_SECRET_CANARY", "HACKED", false)
+	assertEscape(t, "EditFile(extlink)", err)
+
+	// 2. Dangling symlink pointing outside root.
+	_, err = ws.WriteFile("dangling_extlink", "CREATED_OUTSIDE\n")
+	assertEscape(t, "WriteFile(dangling_extlink)", err)
+	if _, statErr := os.Stat(danglingTarget); !os.IsNotExist(statErr) {
+		t.Fatalf("dangling symlink target should not have been created: statErr=%v", statErr)
+	}
+
+	// 3. Nested paths under symlinked directory pointing outside root.
+	_, err = ws.ReadFile("extdirlink/nested.txt", 0, 0)
+	assertEscape(t, "ReadFile(extdirlink/nested.txt)", err)
+
+	_, err = ws.EditFile("extdirlink/nested.txt", "EXTERNAL_SECRET_CANARY", "HACKED", false)
+	assertEscape(t, "EditFile(extdirlink/nested.txt)", err)
+
+	_, err = ws.WriteFile("extdirlink/newsub/pwned.txt", "PWNED\n")
+	assertEscape(t, "WriteFile(extdirlink/newsub/pwned.txt)", err)
+	if _, statErr := os.Stat(filepath.Join(outsideSubDir, "newsub")); !os.IsNotExist(statErr) {
+		t.Fatalf("nested dir under external symlink should not have been created: statErr=%v", statErr)
+	}
+
+	// 4. Glob omits external symlinks.
+	globOut, err := ws.Glob("**/*")
+	if err != nil {
+		t.Fatalf("Glob failed: %v", err)
+	}
+	if strings.Contains(globOut, "extlink") || strings.Contains(globOut, "extdirlink") || strings.Contains(globOut, "dangling_extlink") {
+		t.Fatalf("Glob exposed external symlink entries:\n%s", globOut)
+	}
+	if !strings.Contains(globOut, "inside.txt") {
+		t.Fatalf("Glob missing inside.txt:\n%s", globOut)
+	}
+
+	// 5. Grep does not read external symlink targets.
+	grepOut, err := ws.Grep("EXTERNAL_SECRET_CANARY", "", 50)
+	if err != nil {
+		t.Fatalf("Grep failed: %v", err)
+	}
+	if grepOut != "(no matches)" {
+		t.Fatalf("Grep leaked external symlink content:\n%s", grepOut)
+	}
+
+	// Verify canary files remained completely unchanged.
+	gotCanary, err := os.ReadFile(canaryPath)
+	if err != nil || string(gotCanary) != canaryContent {
+		t.Fatalf("canary file modified or unreadable: err=%v content=%q", err, string(gotCanary))
+	}
+	gotNested, err := os.ReadFile(outsideNestedPath)
+	if err != nil || string(gotNested) != canaryContent {
+		t.Fatalf("nested canary file modified or unreadable: err=%v content=%q", err, string(gotNested))
+	}
+}
+
+func TestNativeWorkspaceValidSymlinksAndDotDotFilenames(t *testing.T) {
+	baseDir := t.TempDir()
+	realWS := filepath.Join(baseDir, "real-ws")
+	if err := os.MkdirAll(filepath.Join(realWS, "sub"), 0o755); err != nil {
+		t.Fatalf("mkdir realWS: %v", err)
+	}
+
+	// Access workspace through a symlinked root (simulates /tmp -> /private/tmp).
+	symRoot := filepath.Join(baseDir, "sym-ws")
+	if err := os.Symlink(realWS, symRoot); err != nil {
+		t.Fatalf("symlink symRoot: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(realWS, "sub", "target.txt"), []byte("HELLO_INTERNAL\n"), 0o644); err != nil {
+		t.Fatalf("write target.txt: %v", err)
+	}
+	// Internal file symlink.
+	if err := os.Symlink(filepath.Join("sub", "target.txt"), filepath.Join(realWS, "inlink.txt")); err != nil {
+		t.Fatalf("symlink inlink.txt: %v", err)
+	}
+	// Internal directory symlink.
+	if err := os.Symlink("sub", filepath.Join(realWS, "indirlink")); err != nil {
+		t.Fatalf("symlink indirlink: %v", err)
+	}
+
+	ws, err := NewNativeWorkspace(symRoot)
+	if err != nil {
+		t.Fatalf("NewNativeWorkspace: %v", err)
+	}
+
+	// Reading via internal file symlink and internal directory symlink should succeed.
+	out, err := ws.ReadFile("inlink.txt", 0, 0)
+	if err != nil || !strings.Contains(out, "HELLO_INTERNAL") {
+		t.Fatalf("ReadFile(inlink.txt) failed: err=%v out=%q", err, out)
+	}
+	out, err = ws.ReadFile("indirlink/target.txt", 0, 0)
+	if err != nil || !strings.Contains(out, "HELLO_INTERNAL") {
+		t.Fatalf("ReadFile(indirlink/target.txt) failed: err=%v out=%q", err, out)
+	}
+
+	// Editing via internal symlink should succeed.
+	if _, err := ws.EditFile("inlink.txt", "HELLO_INTERNAL", "EDITED_INTERNAL", false); err != nil {
+		t.Fatalf("EditFile(inlink.txt) failed: %v", err)
+	}
+
+	// Writing a new nested file under an internal symlinked directory should succeed.
+	if _, err := ws.WriteFile("indirlink/newdir/created.txt", "NEW_INTERNAL\n"); err != nil {
+		t.Fatalf("WriteFile(indirlink/newdir/created.txt) failed: %v", err)
+	}
+
+	// Legitimate filename starting with ".." inside workspace should be allowed.
+	if _, err := ws.WriteFile("..env.local", "DOTDOT_ALLOWED=1\n"); err != nil {
+		t.Fatalf("WriteFile(..env.local) failed: %v", err)
+	}
+	out, err = ws.ReadFile("..env.local", 0, 0)
+	if err != nil || !strings.Contains(out, "DOTDOT_ALLOWED=1") {
+		t.Fatalf("ReadFile(..env.local) failed: err=%v out=%q", err, out)
+	}
+
+	// Glob should include in-workspace symlink and ..env.local.
+	globOut, err := ws.Glob("**/*")
+	if err != nil {
+		t.Fatalf("Glob failed: %v", err)
+	}
+	if !strings.Contains(globOut, "inlink.txt") || !strings.Contains(globOut, "..env.local") {
+		t.Fatalf("Glob missing expected valid entries:\n%s", globOut)
+	}
+
+	// Grep should find edited content via internal symlink.
+	grepOut, err := ws.Grep("EDITED_INTERNAL", "inlink.txt", 10)
+	if err != nil || !strings.Contains(grepOut, "EDITED_INTERNAL") {
+		t.Fatalf("Grep(inlink.txt) failed: err=%v out=%q", err, grepOut)
+	}
+
+	// Lexical traversal escaping root must still be rejected.
+	if _, err := ws.ReadFile("../outside.txt", 0, 0); err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+		t.Fatalf("expected escape error for ../outside.txt, got %v", err)
+	}
+}
+
+func TestNativeWorkspaceDirectStructWithSymlinkedRoot(t *testing.T) {
+	baseDir := t.TempDir()
+	realWS := filepath.Join(baseDir, "real-ws")
+	if err := os.MkdirAll(realWS, 0o755); err != nil {
+		t.Fatalf("mkdir realWS: %v", err)
+	}
+	symRoot := filepath.Join(baseDir, "sym-ws")
+	if err := os.Symlink(realWS, symRoot); err != nil {
+		t.Fatalf("symlink symRoot: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(realWS, "ok.txt"), []byte("OK\n"), 0o644); err != nil {
+		t.Fatalf("write ok.txt: %v", err)
+	}
+
+	// Construct NativeWorkspace directly without NewNativeWorkspace to verify
+	// resolve() and Glob() canonicalize w.Root themselves.
+	ws := &NativeWorkspace{Root: symRoot}
+	out, err := ws.ReadFile("ok.txt", 0, 0)
+	if err != nil || !strings.Contains(out, "OK") {
+		t.Fatalf("ReadFile with direct symlinked Root failed: err=%v out=%q", err, out)
+	}
+	globOut, err := ws.Glob("*")
+	if err != nil || !strings.Contains(globOut, "ok.txt") {
+		t.Fatalf("Glob with direct symlinked Root failed: err=%v out=%q", err, globOut)
+	}
+}
