@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -14,6 +13,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"code-mode-mcp/internal/safepath"
 )
 
 // NativeWorkspace executes standard single-purpose agent tools (read_file, grep,
@@ -48,74 +49,6 @@ func (w *NativeWorkspace) realRoot() (string, error) {
 	return realRoot, nil
 }
 
-// resolvePathWithSymlinks resolves symlinks on target. If target does not yet
-// exist, it walks up filepath.Dir until an existing ancestor (or dangling
-// symlink) is found, canonicalizes the parent before joining relative symlink
-// targets, and re-appends the remaining suffix. Non-ErrNotExist errors fail closed.
-func resolvePathWithSymlinks(target string) (string, error) {
-	const maxSymlinkHops = 40
-	cur := filepath.Clean(target)
-	var suffixRev []string
-	hops := 0
-
-	joinWithSuffix := func(base string) string {
-		if len(suffixRev) == 0 {
-			return filepath.Clean(base)
-		}
-		parts := make([]string, 0, 1+len(suffixRev))
-		parts = append(parts, base)
-		for i := len(suffixRev) - 1; i >= 0; i-- {
-			parts = append(parts, suffixRev[i])
-		}
-		return filepath.Clean(filepath.Join(parts...))
-	}
-
-	for {
-		resolved, err := filepath.EvalSymlinks(cur)
-		if err == nil {
-			return joinWithSuffix(resolved), nil
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return "", err
-		}
-
-		fi, lerr := os.Lstat(cur)
-		if lerr == nil {
-			if fi.Mode()&os.ModeSymlink != 0 {
-				link, rerr := os.Readlink(cur)
-				if rerr != nil {
-					return "", rerr
-				}
-				if !filepath.IsAbs(link) {
-					parentReal, perr := filepath.EvalSymlinks(filepath.Dir(cur))
-					if perr != nil {
-						return "", perr
-					}
-					link = filepath.Join(parentReal, link)
-				}
-				hops++
-				if hops > maxSymlinkHops {
-					return "", fmt.Errorf("too many symlink hops resolving %q", target)
-				}
-				cur = joinWithSuffix(link)
-				suffixRev = suffixRev[:0]
-				continue
-			}
-			return "", err
-		}
-		if !errors.Is(lerr, os.ErrNotExist) {
-			return "", lerr
-		}
-
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", fmt.Errorf("cannot resolve path %q", target)
-		}
-		suffixRev = append(suffixRev, filepath.Base(cur))
-		cur = parent
-	}
-}
-
 func (w *NativeWorkspace) resolve(rel string) (string, error) {
 	realRoot, err := w.realRoot()
 	if err != nil {
@@ -130,7 +63,7 @@ func (w *NativeWorkspace) resolve(rel string) (string, error) {
 	} else {
 		candidate = filepath.Clean(filepath.Join(realRoot, rel))
 	}
-	resolvedTarget, err := resolvePathWithSymlinks(candidate)
+	resolvedTarget, err := safepath.ResolveCanonicalPath(candidate)
 	if err != nil {
 		return "", fmt.Errorf("path %q escapes workspace root", rel)
 	}
