@@ -814,8 +814,37 @@ func (s *sandbox) resolvePath(rel string) (string, string, error) {
 // compiledGlob is a reusable glob matcher compiled once from a pattern.
 // It supports "**" recursive segments and "{a,b,c}" brace alternation.
 type compiledGlob struct {
-	matchAll bool
-	re       *regexp.Regexp
+	matchAll     bool
+	re           *regexp.Regexp
+	literal      string
+	staticPrefix string
+}
+
+func analyzeGlobPrefix(pattern string) (literal, staticPrefix string) {
+	if pattern == "" {
+		return "", ""
+	}
+	segs := strings.Split(pattern, "/")
+	if !strings.ContainsAny(pattern, "*?{}") {
+		for _, seg := range segs {
+			if seg == "" || seg == "." || seg == ".." {
+				return "", ""
+			}
+		}
+		if len(segs) > 1 {
+			return pattern, strings.Join(segs[:len(segs)-1], "/")
+		}
+		return pattern, ""
+	}
+	var prefixSegs []string
+	for i := 0; i < len(segs)-1; i++ {
+		seg := segs[i]
+		if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, "*?{}") {
+			break
+		}
+		prefixSegs = append(prefixSegs, seg)
+	}
+	return "", strings.Join(prefixSegs, "/")
 }
 
 func compileGlob(pattern string) compiledGlob {
@@ -823,6 +852,7 @@ func compileGlob(pattern string) compiledGlob {
 	if pattern == "" || pattern == "*" || pattern == "**" || pattern == "**/*" {
 		return compiledGlob{matchAll: true}
 	}
+	literal, staticPrefix := analyzeGlobPrefix(pattern)
 	var re strings.Builder
 	re.WriteString("^")
 	braceDepth := 0
@@ -875,7 +905,11 @@ func compileGlob(pattern string) compiledGlob {
 	if err != nil {
 		return compiledGlob{}
 	}
-	return compiledGlob{re: compiled}
+	return compiledGlob{
+		re:           compiled,
+		literal:      literal,
+		staticPrefix: staticPrefix,
+	}
 }
 
 func (g compiledGlob) match(relPath string) bool {
@@ -889,10 +923,36 @@ func (g compiledGlob) match(relPath string) bool {
 	return g.re.MatchString(relPath)
 }
 
-// compiledGlobSet matches a path against a pre-compiled list of non-empty glob patterns.
+// compiledGlobSet matches a path against a pre-compiled list of non-empty glob patterns,
+// and tracks directory-level prune matchers for patterns matching all descendants of a directory.
 type compiledGlobSet struct {
-	matchAll bool
-	matchers []*regexp.Regexp
+	matchAll    bool
+	matchers    []*regexp.Regexp
+	dirMatchAll bool
+	dirMatchers []*regexp.Regexp
+}
+
+func extractDirPrunePattern(normPattern string) string {
+	dirPat := normPattern
+	stripped := false
+	for {
+		if strings.HasSuffix(dirPat, "/**/*") {
+			dirPat = strings.TrimSuffix(dirPat, "/**/*")
+			stripped = true
+		} else if strings.HasSuffix(dirPat, "/**") {
+			dirPat = strings.TrimSuffix(dirPat, "/**")
+			stripped = true
+		} else {
+			break
+		}
+	}
+	if !stripped || dirPat == "" {
+		return ""
+	}
+	if strings.Count(dirPat, "{") != strings.Count(dirPat, "}") {
+		return ""
+	}
+	return dirPat
 }
 
 func compileGlobSet(patterns []string) compiledGlobSet {
@@ -907,6 +967,15 @@ func compileGlobSet(patterns []string) compiledGlobSet {
 		}
 		if g.re != nil {
 			set.matchers = append(set.matchers, g.re)
+		}
+		norm := filepath.ToSlash(strings.TrimPrefix(p, "./"))
+		if dirPat := extractDirPrunePattern(norm); dirPat != "" {
+			dg := compileGlob(dirPat)
+			if dg.matchAll {
+				set.dirMatchAll = true
+			} else if dg.re != nil {
+				set.dirMatchers = append(set.dirMatchers, dg.re)
+			}
 		}
 	}
 	return set
@@ -928,6 +997,29 @@ func (s compiledGlobSet) match(relPath string) bool {
 	return false
 }
 
+func (s compiledGlobSet) hasDirPruning() bool {
+	return s.matchAll || s.dirMatchAll || len(s.dirMatchers) > 0
+}
+
+func (s compiledGlobSet) shouldSkipDir(relDir string) bool {
+	if s.matchAll {
+		return true
+	}
+	relDir = filepath.ToSlash(strings.TrimPrefix(relDir, "./"))
+	if relDir == "" || relDir == "." {
+		return false
+	}
+	if s.dirMatchAll {
+		return true
+	}
+	for _, re := range s.dirMatchers {
+		if re.MatchString(relDir) {
+			return true
+		}
+	}
+	return false
+}
+
 // matchGlob supports globbing with "**" recursive segments and "{a,b,c}" brace alternation.
 func matchGlob(pattern, relPath string) bool {
 	return compileGlob(pattern).match(relPath)
@@ -937,55 +1029,178 @@ func matchesAnyGlob(patterns []string, relPath string) bool {
 	return compileGlobSet(patterns).match(relPath)
 }
 
-func (s *sandbox) walkFiles(pattern string, maxFiles int, ignore []string) ([]string, bool, error) {
+type walkedFile struct {
+	rel      string
+	abs      string
+	verified bool
+}
+
+func relFromRoot(realRoot, p string) string {
+	if p == realRoot {
+		return ""
+	}
+	if strings.HasPrefix(p, realRoot) {
+		rest := p[len(realRoot):]
+		if len(rest) > 0 && rest[0] == filepath.Separator {
+			return filepath.ToSlash(rest[1:])
+		}
+		if len(realRoot) > 0 && realRoot[len(realRoot)-1] == filepath.Separator {
+			return filepath.ToSlash(rest)
+		}
+	}
+	rel, err := filepath.Rel(realRoot, p)
+	if err != nil {
+		return ""
+	}
+	return filepath.ToSlash(rel)
+}
+
+func (s *sandbox) walkEntries(pattern string, maxFiles int, ignore []string) ([]walkedFile, bool, error) {
 	if maxFiles <= 0 {
 		maxFiles = 2000
 	}
+	if s.ctx != nil && s.ctx.Err() != nil {
+		return nil, false, s.ctx.Err()
+	}
 	includeGlob := compileGlob(pattern)
 	ignoreGlobs := compileGlobSet(ignore)
-	var out []string
+	if ignoreGlobs.matchAll {
+		return nil, false, nil
+	}
+
+	realRoot := s.realRoot
+	if realRoot == "" {
+		var err error
+		realRoot, err = filepath.EvalSymlinks(s.root)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, false, nil
+			}
+			return nil, false, fmt.Errorf("failed to resolve workspace root %q: %w", s.root, err)
+		}
+	}
+	realRoot = filepath.Clean(realRoot)
+
+	// Fast path for literal file paths: avoid filepath.WalkDir completely.
+	if includeGlob.literal != "" {
+		lit := includeGlob.literal
+		if ignoreGlobs.match(lit) {
+			return nil, false, nil
+		}
+		segs := strings.Split(lit, "/")
+		cur := realRoot
+		for _, seg := range segs[:len(segs)-1] {
+			if defaultSkipDirs[seg] {
+				return nil, false, nil
+			}
+			cur = filepath.Join(cur, seg)
+			fi, err := os.Lstat(cur)
+			if err != nil || !fi.IsDir() || fi.Mode()&fs.ModeSymlink != 0 {
+				return nil, false, nil
+			}
+		}
+		abs, _, err := s.resolvePath(lit)
+		if err != nil {
+			return nil, false, nil
+		}
+		info, err := os.Stat(abs)
+		if err != nil || info.IsDir() {
+			return nil, false, nil
+		}
+		return []walkedFile{{rel: lit, abs: abs, verified: true}}, false, nil
+	}
+
+	// Narrow WalkDir root when pattern has a static directory prefix.
+	walkRoot := realRoot
+	if includeGlob.staticPrefix != "" {
+		segs := strings.Split(includeGlob.staticPrefix, "/")
+		cur := realRoot
+		var relPrefix strings.Builder
+		for i, seg := range segs {
+			if defaultSkipDirs[seg] {
+				return nil, false, nil
+			}
+			if i > 0 {
+				relPrefix.WriteByte('/')
+			}
+			relPrefix.WriteString(seg)
+			if ignoreGlobs.hasDirPruning() && ignoreGlobs.shouldSkipDir(relPrefix.String()) {
+				return nil, false, nil
+			}
+			cur = filepath.Join(cur, seg)
+			fi, err := os.Lstat(cur)
+			if err != nil || !fi.IsDir() || fi.Mode()&fs.ModeSymlink != 0 {
+				return nil, false, nil
+			}
+		}
+		walkRoot = cur
+	}
+
+	hasDirPrune := ignoreGlobs.hasDirPruning()
+	var out []walkedFile
 	truncated := false
-	err := filepath.WalkDir(s.root, func(p string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(walkRoot, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
-		if s.ctx.Err() != nil {
+		if s.ctx != nil && s.ctx.Err() != nil {
 			return s.ctx.Err()
 		}
 		if d.IsDir() {
-			name := d.Name()
-			if p != s.root && defaultSkipDirs[name] {
+			if p == walkRoot {
+				return nil
+			}
+			if defaultSkipDirs[d.Name()] {
 				return filepath.SkipDir
+			}
+			if hasDirPrune {
+				relDir := relFromRoot(realRoot, p)
+				if ignoreGlobs.shouldSkipDir(relDir) {
+					return filepath.SkipDir
+				}
 			}
 			return nil
 		}
-		rel, err := filepath.Rel(s.root, p)
-		if err != nil {
+		relSlash := relFromRoot(realRoot, p)
+		if relSlash == "" {
 			return nil
 		}
-		relSlash := filepath.ToSlash(rel)
 		if ignoreGlobs.match(relSlash) {
 			return nil
 		}
 		if includeGlob.match(relSlash) {
+			abs := p
 			if d.Type()&fs.ModeSymlink != 0 {
-				abs, _, err := s.resolvePath(relSlash)
+				resolvedAbs, _, err := s.resolvePath(relSlash)
 				if err != nil {
 					return nil
 				}
-				info, err := os.Stat(abs)
+				info, err := os.Stat(resolvedAbs)
 				if err != nil || info.IsDir() {
 					return nil
 				}
+				abs = resolvedAbs
 			}
 			if len(out) >= maxFiles {
 				truncated = true
 				return filepath.SkipAll
 			}
-			out = append(out, relSlash)
+			out = append(out, walkedFile{rel: relSlash, abs: abs, verified: true})
 		}
 		return nil
 	})
+	return out, truncated, err
+}
+
+func (s *sandbox) walkFiles(pattern string, maxFiles int, ignore []string) ([]string, bool, error) {
+	entries, truncated, err := s.walkEntries(pattern, maxFiles, ignore)
+	if len(entries) == 0 {
+		return nil, truncated, err
+	}
+	out := make([]string, len(entries))
+	for i, e := range entries {
+		out[i] = e.rel
+	}
 	return out, truncated, err
 }
 
@@ -2005,7 +2220,18 @@ func parseSearchCallOpts(vm *goja.Runtime, ctx context.Context, args []goja.Valu
 }
 
 func (sb *sandbox) scanFilesParallel(files []string, maxCount int, fn func(idx int, rel string, data []byte) int) int {
-	n := len(files)
+	if len(files) == 0 {
+		return 0
+	}
+	entries := make([]walkedFile, len(files))
+	for i, rel := range files {
+		entries[i] = walkedFile{rel: rel}
+	}
+	return sb.scanEntriesParallel(entries, maxCount, fn)
+}
+
+func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn func(idx int, rel string, data []byte) int) int {
+	n := len(entries)
 	if n == 0 {
 		return 0
 	}
@@ -2015,13 +2241,17 @@ func (sb *sandbox) scanFilesParallel(files []string, maxCount int, fn func(idx i
 	}
 	var skippedLarge atomic.Int64
 	process := func(idx int) int {
-		if sb.ctx.Err() != nil {
+		if sb.ctx != nil && sb.ctx.Err() != nil {
 			return 0
 		}
-		rel := files[idx]
-		abs, _, err := sb.resolvePath(rel)
-		if err != nil {
-			return 0
+		entry := entries[idx]
+		abs := entry.abs
+		if !entry.verified || abs == "" {
+			var err error
+			abs, _, err = sb.resolvePath(entry.rel)
+			if err != nil {
+				return 0
+			}
 		}
 		info, err := os.Lstat(abs)
 		if err != nil || info.IsDir() || info.Mode()&fs.ModeSymlink != 0 {
@@ -2035,7 +2265,7 @@ func (sb *sandbox) scanFilesParallel(files []string, maxCount int, fn func(idx i
 		if err != nil || bytes.IndexByte(data, 0) != -1 {
 			return 0
 		}
-		return fn(idx, rel, data)
+		return fn(idx, entry.rel, data)
 	}
 
 	if n <= 4 {
@@ -2871,12 +3101,12 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			rawPattern, re := parseRegexArg(vm, call.Arguments[0], sig)
 			opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 200, "maxHits", "max")
 
-			files, _, err := sb.walkFiles(opts.globPat, 2000, opts.ignore)
+			entries, _, err := sb.walkEntries(opts.globPat, 2000, opts.ignore)
 			if err != nil {
 				panic(vm.NewGoError(err))
 			}
 			// Catch swapped (filePath, regex) arguments instead of silently returning [].
-			if opts.hasGlobArg && len(files) == 0 {
+			if opts.hasGlobArg && len(entries) == 0 {
 				if abs0, _, rerr := sb.resolvePath(rawPattern); rerr == nil {
 					if _, serr := os.Stat(abs0); serr == nil {
 						panic(vm.NewTypeError(fmt.Sprintf("fs.grep: globPattern %q matched 0 files, while first arg %q is an existing path — arguments look swapped; signature is %s", opts.globPat, rawPattern, sig)))
@@ -2888,8 +3118,8 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				Line int    `json:"line"`
 				Text string `json:"text"`
 			}
-			perFile := make([][]hit, len(files))
-			skippedLarge := sb.scanFilesParallel(files, opts.maxCount, func(idx int, rel string, data []byte) int {
+			perFile := make([][]hit, len(entries))
+			skippedLarge := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
 				var local []hit
 				lineIdx := 0
 				rem := data
@@ -2952,11 +3182,11 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				opts.maxCount = 30
 			}
 
-			files, _, err := sb.walkFiles(opts.globPat, 2000, opts.ignore)
+			entries, _, err := sb.walkEntries(opts.globPat, 2000, opts.ignore)
 			if err != nil {
 				panic(vm.NewGoError(err))
 			}
-			if opts.hasGlobArg && len(files) == 0 {
+			if opts.hasGlobArg && len(entries) == 0 {
 				if abs0, _, rerr := sb.resolvePath(rawPattern); rerr == nil {
 					if _, serr := os.Stat(abs0); serr == nil {
 						panic(vm.NewTypeError(fmt.Sprintf("fs.grepFn: globPattern %q matched 0 files, while first arg %q is an existing path — arguments look swapped; signature is %s", opts.globPat, rawPattern, sig)))
@@ -2976,8 +3206,8 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				Truncated bool   `json:"truncated,omitempty"`
 				Text      string `json:"text"`
 			}
-			perFile := make([][]*grepFnEntry, len(files))
-			sb.scanFilesParallel(files, opts.maxCount, func(idx int, rel string, data []byte) int {
+			perFile := make([][]*grepFnEntry, len(entries))
+			sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
 				var lines []string
 				var syms []symbolInfo
 				var local []*grepFnEntry
@@ -3067,7 +3297,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				opts.maxCount = 100
 			}
 
-			files, _, err := sb.walkFiles(opts.globPat, 2000, opts.ignore)
+			entries, _, err := sb.walkEntries(opts.globPat, 2000, opts.ignore)
 			if err != nil {
 				panic(vm.NewGoError(err))
 			}
@@ -3083,8 +3313,8 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				Truncated bool   `json:"truncated,omitempty"`
 				Text      string `json:"text,omitempty"`
 			}
-			perFile := make([][]symHit, len(files))
-			sb.scanFilesParallel(files, opts.maxCount, func(idx int, rel string, data []byte) int {
+			perFile := make([][]symHit, len(entries))
+			sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
 				if !bytes.Contains(data, baseBytes) {
 					return 0
 				}
@@ -3152,7 +3382,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				opts.maxCount = 100
 			}
 
-			files, _, err := sb.walkFiles(opts.globPat, 2000, opts.ignore)
+			entries, _, err := sb.walkEntries(opts.globPat, 2000, opts.ignore)
 			if err != nil {
 				panic(vm.NewGoError(err))
 			}
@@ -3167,8 +3397,8 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				Snippets  []string `json:"snippets"`
 				Text      string   `json:"text,omitempty"`
 			}
-			perFile := make([][]*callerEntry, len(files))
-			sb.scanFilesParallel(files, opts.maxCount, func(idx int, rel string, data []byte) int {
+			perFile := make([][]*callerEntry, len(entries))
+			sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
 				if !bytes.Contains(data, baseBytes) {
 					return 0
 				}
