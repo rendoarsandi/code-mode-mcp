@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -726,5 +727,119 @@ func TestShellOptionAndStreamHelpers(t *testing.T) {
 	}
 	if !strings.Contains(resPar.Stdout, "[0: cat -> code=0]\n") {
 		t.Fatalf("expected sh.parallel autoPrint header format, got: %q", resPar.Stdout)
+	}
+}
+
+func TestShellCommitStagedOrderingAndGuards(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Option parsing failure in sh.run must not commit staged writes
+	resRunOptErr := runCodeExec(ExecRequest{
+		Cwd: dir,
+		Code: `
+			fs.write("staged_run_opt_err.txt", "should not commit");
+			sh.run("echo hi", /not-opts/);
+		`,
+	})
+	if !strings.Contains(resRunOptErr.Error, "second argument must be an options object") {
+		t.Fatalf("expected sh.run option TypeError, got: %+v", resRunOptErr)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "staged_run_opt_err.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected staged_run_opt_err.txt not to be committed on option error, stat err=%v", err)
+	}
+	if len(resRunOptErr.EditedFiles) != 0 {
+		t.Fatalf("expected no committed EditedFiles on sh.run option error, got: %v", resRunOptErr.EditedFiles)
+	}
+
+	// 2. Option parsing failure in sh.check must not commit staged writes
+	resCheckOptErr := runCodeExec(ExecRequest{
+		Cwd: dir,
+		Code: `
+			fs.write("staged_check_opt_err.txt", "should not commit");
+			sh.check("echo hi", { filter: "[" });
+		`,
+	})
+	if resCheckOptErr.Error == "" {
+		t.Fatalf("expected sh.check invalid filter error, got none")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "staged_check_opt_err.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected staged_check_opt_err.txt not to be committed on option error, stat err=%v", err)
+	}
+	if len(resCheckOptErr.EditedFiles) != 0 {
+		t.Fatalf("expected no committed EditedFiles on sh.check option error, got: %v", resCheckOptErr.EditedFiles)
+	}
+
+	// 3. Quota exhaustion in sh.run and sh.check (with detachAfterMs > 0) must not commit staged writes
+	for _, tc := range []struct {
+		name     string
+		filename string
+		callCode string
+	}{
+		{"sh.run_quota", "staged_run_quota.txt", `sh.run("echo hi", { detachAfterMs: 1000 });`},
+		{"sh.check_quota", "staged_check_quota.txt", `sh.check("echo hi", { detachAfterMs: 1000 });`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := runCodeExec(ExecRequest{
+				Cwd: dir,
+				Code: fmt.Sprintf(`
+					var cmds = [];
+					for (var i = 0; i < %d; i++) cmds.push("true");
+					sh.parallel(cmds);
+					fs.write(%q, "should not commit on quota");
+					%s
+				`, maxShellCallsPerExec, tc.filename, tc.callCode),
+			})
+			if !strings.Contains(res.Error, "shell call quota exceeded") {
+				t.Fatalf("expected shell call quota exceeded error, got: %+v", res)
+			}
+			if _, err := os.Stat(filepath.Join(dir, tc.filename)); !os.IsNotExist(err) {
+				t.Fatalf("expected %s not to be committed on quota error, stat err=%v", tc.filename, err)
+			}
+			if len(res.EditedFiles) != 0 {
+				t.Fatalf("expected no committed EditedFiles on quota error, got: %v", res.EditedFiles)
+			}
+		})
+	}
+
+	// 4. allowShell=false enforces exact error messages for all 11 guarded sh.* methods while keeping sh.quote unguarded
+	allowFalse := false
+	resGuard := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		AllowShell: &allowFalse,
+		Code: `
+			var errs = {};
+			var calls = {
+				"sh.$": function() { return sh.$(["echo hi"]); },
+				"sh.tmpDir": function() { return sh.tmpDir(); },
+				"sh.tmpFile": function() { return sh.tmpFile("a.txt", "x"); },
+				"sh.run": function() { return sh.run("echo hi"); },
+				"sh.check": function() { return sh.check("echo hi"); },
+				"sh.parallel": function() { return sh.parallel(["echo hi"]); },
+				"sh.checkAll": function() { return sh.checkAll(["echo hi"]); },
+				"sh.spawn": function() { return sh.spawn("echo hi"); },
+				"sh.jobs": function() { return sh.jobs(); },
+				"sh.wait": function() { return sh.wait(1); },
+				"sh.kill": function() { return sh.kill(1); }
+			};
+			for (var k in calls) {
+				try { calls[k](); errs[k] = "NO_ERROR"; } catch (e) { errs[k] = String(e); }
+			}
+			({ errs: errs, quoted: sh.quote("hello world") });
+		`,
+	})
+	if resGuard.Error != "" {
+		t.Fatalf("unexpected error in allowShell=false guard test: %s", resGuard.Error)
+	}
+	mGuard := resGuard.Result.(map[string]any)
+	if mGuard["quoted"] != "'hello world'" {
+		t.Fatalf("expected sh.quote to remain unguarded, got: %v", mGuard["quoted"])
+	}
+	errsMap := mGuard["errs"].(map[string]any)
+	for _, name := range []string{"sh.$", "sh.tmpDir", "sh.tmpFile", "sh.run", "sh.check", "sh.parallel", "sh.checkAll", "sh.spawn", "sh.jobs", "sh.wait", "sh.kill"} {
+		want := name + " is disabled (allowShell=false)"
+		got, _ := errsMap[name].(string)
+		if !strings.Contains(got, want) {
+			t.Errorf("for %s: expected error containing %q, got %q", name, want, got)
+		}
 	}
 }
