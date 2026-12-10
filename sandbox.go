@@ -551,12 +551,17 @@ func (s *sandbox) resolvePath(rel string) (string, string, error) {
 	return checkPath, filepath.ToSlash(relOut), nil
 }
 
-// matchGlob supports globbing with "**" recursive segments and "{a,b,c}" brace alternation.
-func matchGlob(pattern, relPath string) bool {
+// compiledGlob is a reusable glob matcher compiled once from a pattern.
+// It supports "**" recursive segments and "{a,b,c}" brace alternation.
+type compiledGlob struct {
+	matchAll bool
+	re       *regexp.Regexp
+}
+
+func compileGlob(pattern string) compiledGlob {
 	pattern = filepath.ToSlash(strings.TrimPrefix(pattern, "./"))
-	relPath = filepath.ToSlash(strings.TrimPrefix(relPath, "./"))
 	if pattern == "" || pattern == "*" || pattern == "**" || pattern == "**/*" {
-		return true
+		return compiledGlob{matchAll: true}
 	}
 	var re strings.Builder
 	re.WriteString("^")
@@ -606,23 +611,78 @@ func matchGlob(pattern, relPath string) bool {
 		braceDepth--
 	}
 	re.WriteString("$")
-	matched, err := regexp.MatchString(re.String(), relPath)
-	return err == nil && matched
+	compiled, err := regexp.Compile(re.String())
+	if err != nil {
+		return compiledGlob{}
+	}
+	return compiledGlob{re: compiled}
 }
 
-func matchesAnyGlob(patterns []string, relPath string) bool {
+func (g compiledGlob) match(relPath string) bool {
+	if g.matchAll {
+		return true
+	}
+	if g.re == nil {
+		return false
+	}
+	relPath = filepath.ToSlash(strings.TrimPrefix(relPath, "./"))
+	return g.re.MatchString(relPath)
+}
+
+// compiledGlobSet matches a path against a pre-compiled list of non-empty glob patterns.
+type compiledGlobSet struct {
+	matchAll bool
+	matchers []compiledGlob
+}
+
+func compileGlobSet(patterns []string) compiledGlobSet {
+	var set compiledGlobSet
 	for _, p := range patterns {
-		if p != "" && matchGlob(p, relPath) {
+		if p == "" {
+			continue
+		}
+		g := compileGlob(p)
+		if g.matchAll {
+			return compiledGlobSet{matchAll: true}
+		}
+		if g.re != nil {
+			set.matchers = append(set.matchers, g)
+		}
+	}
+	return set
+}
+
+func (s compiledGlobSet) match(relPath string) bool {
+	if s.matchAll {
+		return true
+	}
+	if len(s.matchers) == 0 {
+		return false
+	}
+	relPath = filepath.ToSlash(strings.TrimPrefix(relPath, "./"))
+	for _, g := range s.matchers {
+		if g.re.MatchString(relPath) {
 			return true
 		}
 	}
 	return false
 }
 
+// matchGlob supports globbing with "**" recursive segments and "{a,b,c}" brace alternation.
+func matchGlob(pattern, relPath string) bool {
+	return compileGlob(pattern).match(relPath)
+}
+
+func matchesAnyGlob(patterns []string, relPath string) bool {
+	return compileGlobSet(patterns).match(relPath)
+}
+
 func (s *sandbox) walkFiles(pattern string, maxFiles int, ignore []string) ([]string, bool, error) {
 	if maxFiles <= 0 {
 		maxFiles = 2000
 	}
+	includeGlob := compileGlob(pattern)
+	ignoreGlobs := compileGlobSet(ignore)
 	var out []string
 	truncated := false
 	err := filepath.WalkDir(s.root, func(p string, d fs.DirEntry, err error) error {
@@ -644,10 +704,10 @@ func (s *sandbox) walkFiles(pattern string, maxFiles int, ignore []string) ([]st
 			return nil
 		}
 		relSlash := filepath.ToSlash(rel)
-		if len(ignore) > 0 && matchesAnyGlob(ignore, relSlash) {
+		if ignoreGlobs.match(relSlash) {
 			return nil
 		}
-		if matchGlob(pattern, relSlash) {
+		if includeGlob.match(relSlash) {
 			if len(out) >= maxFiles {
 				truncated = true
 				return filepath.SkipAll
