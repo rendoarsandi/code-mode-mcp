@@ -632,7 +632,7 @@ func (g compiledGlob) match(relPath string) bool {
 // compiledGlobSet matches a path against a pre-compiled list of non-empty glob patterns.
 type compiledGlobSet struct {
 	matchAll bool
-	matchers []compiledGlob
+	matchers []*regexp.Regexp
 }
 
 func compileGlobSet(patterns []string) compiledGlobSet {
@@ -646,7 +646,7 @@ func compileGlobSet(patterns []string) compiledGlobSet {
 			return compiledGlobSet{matchAll: true}
 		}
 		if g.re != nil {
-			set.matchers = append(set.matchers, g)
+			set.matchers = append(set.matchers, g.re)
 		}
 	}
 	return set
@@ -660,8 +660,8 @@ func (s compiledGlobSet) match(relPath string) bool {
 		return false
 	}
 	relPath = filepath.ToSlash(strings.TrimPrefix(relPath, "./"))
-	for _, g := range s.matchers {
-		if g.re.MatchString(relPath) {
+	for _, re := range s.matchers {
+		if re.MatchString(relPath) {
 			return true
 		}
 	}
@@ -1257,8 +1257,28 @@ func (sb *sandbox) scanFilesParallel(files []string, maxCount int, fn func(idx i
 		workers = n
 	}
 
+	if target == 0 {
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					i := int(next.Add(1) - 1)
+					if i >= n || sb.ctx.Err() != nil {
+						return
+					}
+					process(i)
+				}
+			}()
+		}
+		wg.Wait()
+		return int(skippedLarge.Load())
+	}
+
 	waveSize := workers
-	maxWaveSize := workers * 4
+	maxWaveSize := min(workers*32, n)
 	counts := make([]int, maxWaveSize)
 	total := 0
 
@@ -1295,7 +1315,7 @@ func (sb *sandbox) scanFilesParallel(files []string, maxCount int, fn func(idx i
 		for j := 0; j < waveLen; j++ {
 			total += counts[j]
 		}
-		if target > 0 && total >= target {
+		if total >= target {
 			break
 		}
 

@@ -192,7 +192,7 @@ func build3000FileTree(tb testing.TB) (string, []string, int) {
 		case d < 3:
 			dirRel = filepath.Join("vendor", fmt.Sprintf("pkg%02d", d))
 		case d < 6:
-			dirRel = filepath.Join("web", "dist", fmt.Sprintf("chunk%02d", d))
+			dirRel = filepath.Join("web", "generated", fmt.Sprintf("chunk%02d", d))
 		default:
 			dirRel = filepath.Join("src", fmt.Sprintf("mod%02d", d))
 		}
@@ -230,7 +230,7 @@ func TestWalkFiles_3000Files_3Ignores_NoPerFileRecompile(t *testing.T) {
 	root, paths, expectedMatches := build3000FileTree(t)
 	sb := &sandbox{ctx: context.Background(), root: root}
 	pattern := "**/*.{go,ts,js}"
-	ignores := []string{"vendor/**", "**/*.gen.go", "**/dist/**"}
+	ignores := []string{"vendor/**", "**/*.gen.go", "**/generated/**"}
 
 	files, truncated, err := sb.walkFiles(pattern, 5000, ignores)
 	if err != nil {
@@ -285,7 +285,7 @@ func BenchmarkWalkFiles_3000Files_3Ignores(b *testing.B) {
 	root, _, expectedMatches := build3000FileTree(b)
 	sb := &sandbox{ctx: context.Background(), root: root}
 	pattern := "**/*.{go,ts,js}"
-	ignores := []string{"vendor/**", "**/*.gen.go", "**/dist/**"}
+	ignores := []string{"vendor/**", "**/*.gen.go", "**/generated/**"}
 
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -303,7 +303,7 @@ func BenchmarkWalkFiles_3000Files_3Ignores(b *testing.B) {
 func BenchmarkCompiledGlob_3000Paths_3Ignores(b *testing.B) {
 	_, paths, expectedMatches := build3000FileTree(b)
 	pattern := "**/*.{go,ts,js}"
-	ignores := []string{"vendor/**", "**/*.gen.go", "**/dist/**"}
+	ignores := []string{"vendor/**", "**/*.gen.go", "**/generated/**"}
 
 	b.ReportAllocs()
 	b.ResetTimer()

@@ -315,6 +315,22 @@ func TestWaveScannerCutoffStopsEarly(t *testing.T) {
 	if sb.ledger.fileReadBytes <= 0 || sb.ledger.fileReadBytes > 1<<20 {
 		t.Fatalf("expected read bytes < 1 MiB for early cutoff, got %d bytes", sb.ledger.fileReadBytes)
 	}
+
+	// Verify unlimited scan (maxCount == 0) visits every file.
+	var visitedAll atomic.Int64
+	sbAll := &sandbox{
+		root:   root,
+		ctx:    context.Background(),
+		staged: make(map[string][]byte),
+		ledger: newExecLedger(),
+	}
+	sbAll.scanFilesParallel(files, 0, func(idx int, rel string, data []byte) int {
+		visitedAll.Add(1)
+		return 1
+	})
+	if got := visitedAll.Load(); got != int64(len(files)) {
+		t.Fatalf("expected unlimited scan to visit all %d files, visited %d", len(files), got)
+	}
 }
 
 func TestWaveScannerPerFileEarlyBreak(t *testing.T) {
