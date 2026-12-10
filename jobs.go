@@ -13,6 +13,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/dop251/goja"
 )
@@ -24,6 +26,8 @@ const (
 	maxRetainedJobs      = 32
 	maxJobOutputBytes    = 2 << 20 // 2 MiB per job stream
 	maxParallelWorkers   = 8
+	jobTailMaxLines      = 8
+	jobTailMaxBytes      = 300
 )
 
 type failedCheckEntry struct {
@@ -508,6 +512,141 @@ func (b *cappedSyncBuffer) Total() int {
 	return b.total
 }
 
+type tailSnippet struct {
+	data           string
+	lines          int
+	empty          bool
+	trimmedToEmpty bool
+	truncatedNonWS bool
+}
+
+func tailLinesSlice(data []byte, maxLines int) ([]byte, int) {
+	if maxLines <= 0 {
+		return nil, 0
+	}
+	newlines := 0
+	for i := len(data) - 1; i >= 0; i-- {
+		if data[i] == '\n' {
+			newlines++
+			if newlines == maxLines {
+				return data[i+1:], maxLines
+			}
+		}
+	}
+	return data, newlines + 1
+}
+
+func boundTailSuffix(data []byte, maxBytes int) (string, bool) {
+	if len(data) <= maxBytes {
+		return string(data), false
+	}
+	cut := len(data) - maxBytes
+	// Align cut backward to a UTF-8 rune start (at most 3 bytes for valid UTF-8).
+	minCut := cut - 3
+	if minCut < 0 {
+		minCut = 0
+	}
+	for cut > minCut && !utf8.RuneStart(data[cut]) {
+		cut--
+	}
+	// If data[cut:] starts with a non-whitespace rune, TrimLeftFunc will stop at
+	// data[cut] regardless of data[:cut], and len(data[cut:]) >= maxBytes.
+	if r, _ := utf8.DecodeRune(data[cut:]); !unicode.IsSpace(r) {
+		return string(data[cut:]), false
+	}
+	hasNonWS := false
+	for i := cut; i > 0; {
+		r, size := utf8.DecodeLastRune(data[:i])
+		if !unicode.IsSpace(r) {
+			hasNonWS = true
+			break
+		}
+		i -= size
+	}
+	return string(data[cut:]), hasNonWS
+}
+
+func finalizeTail(s string, truncatedNonWS bool, maxBytes int) string {
+	if truncatedNonWS {
+		s = strings.TrimRightFunc(s, unicode.IsSpace)
+	} else {
+		s = strings.TrimSpace(s)
+	}
+	if len(s) > maxBytes {
+		s = s[len(s)-maxBytes:]
+	}
+	return s
+}
+
+func (b *cappedSyncBuffer) tail(maxLines, maxBytes int, trimTrailingNewlines, trimTrailingSpace, stripOneTrailingNewline bool) tailSnippet {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	raw := b.buf.Bytes()
+	if len(raw) == 0 {
+		return tailSnippet{empty: true}
+	}
+
+	d := raw
+	if trimTrailingNewlines {
+		d = bytes.TrimRight(d, "\n")
+		if len(d) == 0 {
+			return tailSnippet{empty: false, trimmedToEmpty: true}
+		}
+	} else if stripOneTrailingNewline && d[len(d)-1] == '\n' {
+		d = d[:len(d)-1]
+	}
+
+	slice, lineCount := tailLinesSlice(d, maxLines)
+	if trimTrailingSpace {
+		slice = bytes.TrimRightFunc(slice, unicode.IsSpace)
+	}
+	suffix, truncatedNonWS := boundTailSuffix(slice, maxBytes)
+	return tailSnippet{
+		data:           suffix,
+		lines:          lineCount,
+		empty:          false,
+		truncatedNonWS: truncatedNonWS,
+	}
+}
+
+func buildJobTail(stdout, stderr *cappedSyncBuffer) string {
+	errTail := stderr.tail(jobTailMaxLines, jobTailMaxBytes, true, true, false)
+	if errTail.empty {
+		outTail := stdout.tail(jobTailMaxLines, jobTailMaxBytes, true, true, false)
+		if outTail.empty {
+			return ""
+		}
+		return finalizeTail(outTail.data, outTail.truncatedNonWS, jobTailMaxBytes)
+	}
+
+	if errTail.lines >= jobTailMaxLines {
+		return finalizeTail(errTail.data, errTail.truncatedNonWS, jobTailMaxBytes)
+	}
+
+	if len(errTail.data) >= jobTailMaxBytes {
+		return errTail.data[len(errTail.data)-jobTailMaxBytes:]
+	}
+
+	remLines := jobTailMaxLines - 1 - errTail.lines
+	var b strings.Builder
+	truncatedNonWS := false
+	if remLines > 0 {
+		outTail := stdout.tail(remLines, jobTailMaxBytes, false, false, true)
+		if !outTail.empty {
+			truncatedNonWS = outTail.truncatedNonWS
+			b.WriteString(outTail.data)
+			b.WriteByte('\n')
+		}
+	}
+	b.WriteString("[stderr]")
+	if !errTail.trimmedToEmpty {
+		b.WriteByte('\n')
+		b.WriteString(errTail.data)
+	}
+	return finalizeTail(b.String(), truncatedNonWS, jobTailMaxBytes)
+}
+
 type bgJob struct {
 	id        int
 	cmd       string
@@ -541,19 +680,10 @@ func (j *bgJob) summary(includeTail bool) JobSummary {
 	if len(cmdShort) > 80 {
 		cmdShort = cmdShort[:80] + "..."
 	}
-	outStr := j.stdout.String()
 	totalBytes := j.stdout.Total() + j.stderr.Total()
 	tailStr := ""
 	if includeTail {
-		combined := combineStdoutStderr(outStr, j.stderr.String())
-		lines := strings.Split(strings.TrimRight(combined, "\n"), "\n")
-		if len(lines) > 8 {
-			lines = lines[len(lines)-8:]
-		}
-		tailStr = strings.TrimSpace(strings.Join(lines, "\n"))
-		if len(tailStr) > 300 {
-			tailStr = tailStr[len(tailStr)-300:]
-		}
+		tailStr = buildJobTail(j.stdout, j.stderr)
 	}
 	return JobSummary{
 		ID:        j.id,
@@ -705,11 +835,35 @@ func (m *jobManager) List() []JobSummary {
 }
 
 func (m *jobManager) RunningSummaries() []JobSummary {
-	all := m.List()
-	var running []JobSummary
-	for _, s := range all {
-		if s.Running {
-			running = append(running, s)
+	m.mu.Lock()
+	var jobs []*bgJob
+	for _, j := range m.jobs {
+		j.mu.Lock()
+		r := j.running
+		j.mu.Unlock()
+		if r {
+			jobs = append(jobs, j)
+		}
+	}
+	m.mu.Unlock()
+
+	if len(jobs) == 0 {
+		return nil
+	}
+
+	running := make([]JobSummary, 0, len(jobs))
+	for _, j := range jobs {
+		sum := j.summary(false)
+		if sum.Running {
+			running = append(running, sum)
+		}
+	}
+	if len(running) == 0 {
+		return nil
+	}
+	for i := 1; i < len(running); i++ {
+		for k := i; k > 0 && running[k].ID < running[k-1].ID; k-- {
+			running[k], running[k-1] = running[k-1], running[k]
 		}
 	}
 	return running
