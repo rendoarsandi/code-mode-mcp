@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -266,7 +267,12 @@ func shQuoteString(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }
 
-func shQuoteJSValue(vm *goja.Runtime, v goja.Value) string {
+func shQuoteJSValue(vm *goja.Runtime, ctx context.Context, v goja.Value) string {
+	totalElems := 0
+	return shQuoteJSValueBounded(vm, ctx, v, 0, nil, &totalElems)
+}
+
+func shQuoteJSValueBounded(vm *goja.Runtime, ctx context.Context, v goja.Value, depth int, visited map[*goja.Object]bool, totalElems *int) string {
 	if v == nil || goja.IsUndefined(v) {
 		return "''"
 	}
@@ -275,11 +281,28 @@ func shQuoteJSValue(vm *goja.Runtime, v goja.Value) string {
 	}
 	if obj, ok := v.(*goja.Object); ok {
 		if obj.ClassName() == "Array" {
-			n := int(obj.Get("length").ToInteger())
-			parts := make([]string, 0, n)
+			if visited != nil && visited[obj] {
+				panic(vm.NewTypeError("sh.quote: cyclic array reference detected"))
+			}
+			if depth >= maxSHQuoteDepth {
+				panic(vm.NewTypeError(fmt.Sprintf("sh.quote: array nesting depth exceeds maximum of %d", maxSHQuoteDepth)))
+			}
+			n := jsArrayLength(vm, obj, maxJSArrayLen, "sh.quote")
+			if visited == nil {
+				visited = make(map[*goja.Object]bool, 4)
+			}
+			visited[obj] = true
+			defer delete(visited, obj)
+
+			parts := make([]string, 0, boundedSliceCap(n))
 			for i := 0; i < n; i++ {
-				elem := obj.Get(fmt.Sprintf("%d", i))
-				parts = append(parts, shQuoteJSValue(vm, elem))
+				*totalElems++
+				if *totalElems > maxJSArrayLen {
+					panic(vm.NewTypeError(fmt.Sprintf("sh.quote: total array elements exceed maximum of %d", maxJSArrayLen)))
+				}
+				checkJSLoopCtx(vm, ctx, *totalElems)
+				elem := obj.Get(strconv.Itoa(i))
+				parts = append(parts, shQuoteJSValueBounded(vm, ctx, elem, depth+1, visited, totalElems))
 			}
 			return strings.Join(parts, " ")
 		}
@@ -290,18 +313,21 @@ func shQuoteJSValue(vm *goja.Runtime, v goja.Value) string {
 	return shQuoteString(v.String())
 }
 
-func buildShellTemplateCommand(vm *goja.Runtime, call goja.FunctionCall) string {
+func buildShellTemplateCommand(vm *goja.Runtime, ctx context.Context, call goja.FunctionCall) string {
 	if len(call.Arguments) == 0 {
 		panic(vm.NewTypeError("sh.$(command) or sh.$`...` requires a command"))
 	}
 	arg0 := call.Arguments[0]
 	if arr, ok := arg0.(*goja.Object); ok && arr.ClassName() == "Array" {
-		n := int(arr.Get("length").ToInteger())
+		n := jsArrayLength(vm, arr, maxJSArrayLen, "sh.$")
 		var b strings.Builder
 		for i := 0; i < n; i++ {
-			b.WriteString(arr.Get(fmt.Sprintf("%d", i)).String())
+			checkJSLoopCtx(vm, ctx, i)
+			if part := arr.Get(strconv.Itoa(i)); part != nil && !goja.IsUndefined(part) && !goja.IsNull(part) {
+				b.WriteString(part.String())
+			}
 			if i+1 < len(call.Arguments) {
-				b.WriteString(shQuoteJSValue(vm, call.Arguments[i+1]))
+				b.WriteString(shQuoteJSValue(vm, ctx, call.Arguments[i+1]))
 			}
 		}
 		return b.String()

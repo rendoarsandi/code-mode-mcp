@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -56,16 +57,16 @@ type ExecRequest struct {
 	FallbackCwd    string `json:"-"`
 	ConfiguredRoot string `json:"-"`
 	DryRun         bool   `json:"dryRun"`
-	ReadOnly     bool   `json:"readOnly"`
-	Atomic       *bool  `json:"atomic"`
-	DiffMode     string `json:"diffMode"`
-	AllowShell   *bool  `json:"allowShell"`
-	TimeoutMs    int    `json:"timeoutMs"`
-	MaxOutByte   int    `json:"maxOutputBytes"`
-	OutputId     string `json:"outputId"`
-	OutputOffset int    `json:"outputOffset"`
-	SessionId    string `json:"sessionId"`
-	ResetSession bool   `json:"resetSession"`
+	ReadOnly       bool   `json:"readOnly"`
+	Atomic         *bool  `json:"atomic"`
+	DiffMode       string `json:"diffMode"`
+	AllowShell     *bool  `json:"allowShell"`
+	TimeoutMs      int    `json:"timeoutMs"`
+	MaxOutByte     int    `json:"maxOutputBytes"`
+	OutputId       string `json:"outputId"`
+	OutputOffset   int    `json:"outputOffset"`
+	SessionId      string `json:"sessionId"`
+	ResetSession   bool   `json:"resetSession"`
 }
 
 type ExecResult struct {
@@ -1486,20 +1487,63 @@ func formatJSVal(v goja.Value) string {
 	}
 }
 
-func extractStringSlice(vm *goja.Runtime, v goja.Value) []string {
+const (
+	maxJSArrayLen     = 10000
+	maxJSArrayInitCap = 64
+	maxSHQuoteDepth   = 16
+)
+
+func jsArrayLength(vm *goja.Runtime, obj *goja.Object, maxLen int, fnSig string) int {
+	lenVal := obj.Get("length")
+	if lenVal == nil || goja.IsUndefined(lenVal) || goja.IsNull(lenVal) {
+		panic(vm.NewTypeError(fmt.Sprintf("%s: invalid array length", fnSig)))
+	}
+	f := lenVal.ToFloat()
+	if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || math.Trunc(f) != f {
+		panic(vm.NewTypeError(fmt.Sprintf("%s: invalid array length %v", fnSig, f)))
+	}
+	if f > float64(maxLen) {
+		panic(vm.NewTypeError(fmt.Sprintf("%s: array length %.0f exceeds maximum of %d", fnSig, f, maxLen)))
+	}
+	return int(f)
+}
+
+func boundedSliceCap(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	if n > maxJSArrayInitCap {
+		return maxJSArrayInitCap
+	}
+	return n
+}
+
+func checkJSLoopCtx(vm *goja.Runtime, ctx context.Context, i int) {
+	if ctx != nil && i&255 == 0 {
+		if err := ctx.Err(); err != nil {
+			panic(vm.NewGoError(err))
+		}
+	}
+}
+
+func extractStringSlice(vm *goja.Runtime, ctx context.Context, v goja.Value, fnSig string) []string {
 	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
 		return nil
 	}
-	if obj, ok := v.(*goja.Object); ok && obj.ClassName() == "Array" {
-		n := int(obj.Get("length").ToInteger())
-		out := make([]string, 0, n)
-		for i := 0; i < n; i++ {
-			item := obj.Get(fmt.Sprintf("%d", i))
-			if item != nil && !goja.IsUndefined(item) && !goja.IsNull(item) {
-				out = append(out, item.String())
+	if obj, ok := v.(*goja.Object); ok {
+		if obj.ClassName() == "Array" {
+			n := jsArrayLength(vm, obj, maxJSArrayLen, fnSig)
+			out := make([]string, 0, boundedSliceCap(n))
+			for i := 0; i < n; i++ {
+				checkJSLoopCtx(vm, ctx, i)
+				item := obj.Get(strconv.Itoa(i))
+				if item != nil && !goja.IsUndefined(item) && !goja.IsNull(item) {
+					out = append(out, item.String())
+				}
 			}
+			return out
 		}
-		return out
+		return nil
 	}
 	if s, ok := v.Export().(string); ok && s != "" {
 		return []string{s}
@@ -1663,7 +1707,7 @@ type searchCallOpts struct {
 	ignore      []string
 }
 
-func parseSearchCallOpts(vm *goja.Runtime, args []goja.Value, sig string, defaultMax int, maxKeys ...string) searchCallOpts {
+func parseSearchCallOpts(vm *goja.Runtime, ctx context.Context, args []goja.Value, sig string, defaultMax int, maxKeys ...string) searchCallOpts {
 	res := searchCallOpts{
 		globPat:  "**/*",
 		maxCount: defaultMax,
@@ -1698,26 +1742,30 @@ func parseSearchCallOpts(vm *goja.Runtime, args []goja.Value, sig string, defaul
 			res.includeText = it.ToBoolean()
 		}
 		if ig := obj.Get("ignore"); ig != nil && !goja.IsUndefined(ig) && !goja.IsNull(ig) {
-			res.ignore = extractStringSlice(vm, ig)
+			res.ignore = extractStringSlice(vm, ctx, ig, sig)
 		}
 	}
 
 	if len(args) >= 2 && !goja.IsUndefined(args[1]) && !goja.IsNull(args[1]) {
 		arg1 := args[1]
-		switch exp := arg1.Export().(type) {
-		case string:
-			if exp != "" {
-				res.globPat = exp
-				res.hasGlobArg = true
-			}
-		case int64, float64, int:
-			if n := int(arg1.ToInteger()); n > 0 {
-				res.maxCount = n
-			}
-		default:
-			if obj, ok := arg1.(*goja.Object); ok && obj.ClassName() != "RegExp" {
+		if obj, ok := arg1.(*goja.Object); ok {
+			if obj.ClassName() != "RegExp" {
 				applyObj(obj)
 			} else {
+				panic(vm.NewTypeError(sig + ": second argument must be a glob string, options object, or max count"))
+			}
+		} else {
+			switch exp := arg1.Export().(type) {
+			case string:
+				if exp != "" {
+					res.globPat = exp
+					res.hasGlobArg = true
+				}
+			case int64, float64, int:
+				if n := int(arg1.ToInteger()); n > 0 {
+					res.maxCount = n
+				}
+			default:
 				panic(vm.NewTypeError(sig + ": second argument must be a glob string, options object, or max count"))
 			}
 		}
@@ -2248,7 +2296,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 							maxFiles = n
 						}
 					}
-					ignore = extractStringSlice(vm, obj.Get("ignore"))
+					ignore = extractStringSlice(vm, sb.ctx, obj.Get("ignore"), "fs.glob")
 				} else if n := int(arg1.ToInteger()); n > 0 {
 					maxFiles = n
 				}
@@ -2397,9 +2445,11 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			arg0 := call.Arguments[0]
 			if obj, ok := arg0.(*goja.Object); ok && obj.ClassName() == "Array" {
 				isArray = true
-				n := int(obj.Get("length").ToInteger())
+				n := jsArrayLength(vm, obj, maxJSArrayLen, sig)
+				paths = make([]string, 0, boundedSliceCap(n))
 				for i := 0; i < n; i++ {
-					item := obj.Get(fmt.Sprintf("%d", i))
+					checkJSLoopCtx(vm, sb.ctx, i)
+					item := obj.Get(strconv.Itoa(i))
 					if item != nil && !goja.IsUndefined(item) && !goja.IsNull(item) {
 						if s := strings.TrimSpace(item.String()); s != "" {
 							paths = append(paths, s)
@@ -2543,12 +2593,15 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			arg1 := call.Arguments[1]
 			if arg1 != nil && !goja.IsUndefined(arg1) && !goja.IsNull(arg1) {
 				if obj, ok := arg1.(*goja.Object); ok && obj.ClassName() == "Array" {
-					n := int(obj.Get("length").ToInteger())
-					names := make([]string, n)
+					n := jsArrayLength(vm, obj, maxJSArrayLen, "fs.readFn")
+					names := make([]string, 0, boundedSliceCap(n))
 					for i := 0; i < n; i++ {
-						item := obj.Get(fmt.Sprintf("%d", i))
+						checkJSLoopCtx(vm, sb.ctx, i)
+						item := obj.Get(strconv.Itoa(i))
 						if item != nil && !goja.IsUndefined(item) && !goja.IsNull(item) {
-							names[i] = item.String()
+							names = append(names, item.String())
+						} else {
+							names = append(names, "")
 						}
 					}
 					return toJSArrayWithProps(vm, extractFunctionsBatch(rel, string(data), names, maxLines), nil)
@@ -2592,7 +2645,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				panic(vm.NewTypeError(sig + " requires a string or RegExp as argument 1"))
 			}
 			rawPattern, re := parseRegexArg(vm, call.Arguments[0], sig)
-			opts := parseSearchCallOpts(vm, call.Arguments, sig, 200, "maxHits", "max")
+			opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 200, "maxHits", "max")
 
 			files, _, err := sb.walkFiles(opts.globPat, 2000, opts.ignore)
 			if err != nil {
@@ -2670,7 +2723,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				panic(vm.NewTypeError(sig + " requires a string or RegExp as argument 1"))
 			}
 			rawPattern, re := parseRegexArg(vm, call.Arguments[0], sig)
-			opts := parseSearchCallOpts(vm, call.Arguments, sig, 8, "maxFns", "max")
+			opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 8, "maxFns", "max")
 			if opts.maxCount > 30 {
 				opts.maxCount = 30
 			}
@@ -2785,7 +2838,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			}
 			baseName := extractBaseSymbolName(query)
 			baseBytes := []byte(baseName)
-			opts := parseSearchCallOpts(vm, call.Arguments, sig, 20, "maxResults", "max")
+			opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 20, "maxResults", "max")
 			if opts.maxCount > 100 {
 				opts.maxCount = 100
 			}
@@ -2870,7 +2923,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			}
 			baseBytes := []byte(baseName)
 			wordRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(baseName) + `\b`)
-			opts := parseSearchCallOpts(vm, call.Arguments, sig, 30, "maxCallers", "max")
+			opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 30, "maxCallers", "max")
 			if opts.maxCount > 100 {
 				opts.maxCount = 100
 			}
@@ -3056,13 +3109,14 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 						topOpts = call.Arguments[2]
 					}
 					def := parseOpts(topOpts, editOpts{})
-					n := int(obj.Get("length").ToInteger())
+					n := jsArrayLength(vm, obj, maxJSArrayLen, "fs.edit")
 					if n == 0 {
 						panic(vm.NewTypeError("fs.edit multi-edit array cannot be empty"))
 					}
-					specs = make([]editSpec, 0, n)
+					specs = make([]editSpec, 0, boundedSliceCap(n))
 					for i := 0; i < n; i++ {
-						itemVal := obj.Get(fmt.Sprintf("%d", i))
+						checkJSLoopCtx(vm, sb.ctx, i)
+						itemVal := obj.Get(strconv.Itoa(i))
 						if itemVal == nil || goja.IsUndefined(itemVal) || goja.IsNull(itemVal) {
 							panic(vm.NewTypeError(fmt.Sprintf("fs.edit edit[%d] must be an object", i)))
 						}
@@ -3391,9 +3445,9 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 						}
 					}
 					if pv := obj.Get("path"); pv != nil && !goja.IsUndefined(pv) && !goja.IsNull(pv) {
-						paths = extractStringSlice(vm, pv)
+						paths = extractStringSlice(vm, sb.ctx, pv, "git.diff")
 					} else if pv := obj.Get("paths"); pv != nil && !goja.IsUndefined(pv) && !goja.IsNull(pv) {
-						paths = extractStringSlice(vm, pv)
+						paths = extractStringSlice(vm, sb.ctx, pv, "git.diff")
 					}
 				} else {
 					statOnly = arg0.ToBoolean()
@@ -3438,13 +3492,8 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 
 			if len(call.Arguments) > 0 && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
 				arg0 := call.Arguments[0]
-				switch arg0.Export().(type) {
-				case int64, float64, int:
-					if v := int(arg0.ToInteger()); v > 0 {
-						n = v
-					}
-				default:
-					if obj, ok := arg0.(*goja.Object); ok && obj.ClassName() != "RegExp" {
+				if obj, ok := arg0.(*goja.Object); ok {
+					if obj.ClassName() != "RegExp" {
 						if nv := obj.Get("n"); nv != nil && !goja.IsUndefined(nv) && !goja.IsNull(nv) {
 							if v := int(nv.ToInteger()); v > 0 {
 								n = v
@@ -3480,11 +3529,20 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 							}
 						}
 						if pv := obj.Get("path"); pv != nil && !goja.IsUndefined(pv) && !goja.IsNull(pv) {
-							paths = extractStringSlice(vm, pv)
+							paths = extractStringSlice(vm, sb.ctx, pv, "git.log")
 						} else if pv := obj.Get("paths"); pv != nil && !goja.IsUndefined(pv) && !goja.IsNull(pv) {
-							paths = extractStringSlice(vm, pv)
+							paths = extractStringSlice(vm, sb.ctx, pv, "git.log")
 						}
 					} else {
+						panic(vm.NewTypeError("git.log(optsOrN?) expects an options object or positive integer"))
+					}
+				} else {
+					switch arg0.Export().(type) {
+					case int64, float64, int:
+						if v := int(arg0.ToInteger()); v > 0 {
+							n = v
+						}
+					default:
 						panic(vm.NewTypeError("git.log(optsOrN?) expects an options object or positive integer"))
 					}
 				}
@@ -3580,9 +3638,9 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 						}
 					}
 					if pv := obj.Get("path"); pv != nil && !goja.IsUndefined(pv) && !goja.IsNull(pv) {
-						paths = extractStringSlice(vm, pv)
+						paths = extractStringSlice(vm, sb.ctx, pv, "git.show")
 					} else if pv := obj.Get("paths"); pv != nil && !goja.IsUndefined(pv) && !goja.IsNull(pv) {
-						paths = extractStringSlice(vm, pv)
+						paths = extractStringSlice(vm, sb.ctx, pv, "git.show")
 					}
 				}
 			}
@@ -3693,7 +3751,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			if !sb.allowShell {
 				panic(vm.NewGoError(errors.New("sh.$ is disabled (allowShell=false)")))
 			}
-			cmdStr := buildShellTemplateCommand(vm, call)
+			cmdStr := buildShellTemplateCommand(vm, sb.ctx, call)
 			return runShellWithOpts(sb, cmdStr, nil)
 		}
 		if allowShell {
@@ -3705,11 +3763,11 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 		_ = vm.Set("sh", map[string]any{
 			"$": dollarFn,
 			"quote": func(call goja.FunctionCall) goja.Value {
-				_ = getSB()
+				sb := getSB()
 				if len(call.Arguments) == 0 {
 					return vm.ToValue("''")
 				}
-				return vm.ToValue(shQuoteJSValue(vm, call.Arguments[0]))
+				return vm.ToValue(shQuoteJSValue(vm, sb.ctx, call.Arguments[0]))
 			},
 			"tmpDir": func(call goja.FunctionCall) goja.Value {
 				sb := getSB()
@@ -3853,7 +3911,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				if len(call.Arguments) < 1 {
 					panic(vm.NewTypeError("sh.parallel(commands, opts?) requires an array of commands"))
 				}
-				cmds := extractStringSlice(vm, call.Arguments[0])
+				cmds := extractStringSlice(vm, sb.ctx, call.Arguments[0], "sh.parallel")
 				if len(cmds) == 0 {
 					return vm.ToValue([]any{})
 				}
@@ -3897,7 +3955,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				if len(call.Arguments) < 1 {
 					panic(vm.NewTypeError("sh.checkAll(commands, opts?) requires an array of commands"))
 				}
-				cmds := extractStringSlice(vm, call.Arguments[0])
+				cmds := extractStringSlice(vm, sb.ctx, call.Arguments[0], "sh.checkAll")
 				if len(cmds) == 0 {
 					return vm.ToValue(map[string]any{"ok": true, "total": 0, "passedCount": 0, "failedCount": 0, "results": []any{}})
 				}
