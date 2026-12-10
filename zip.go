@@ -66,9 +66,10 @@ func findZipEntry(zr *zip.ReadCloser, entry string) *zip.File {
 	return nil
 }
 
-func (sb *sandbox) buildZipAPI(vm *goja.Runtime) map[string]any {
+func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 	return map[string]any{
 		"list": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			const sig = "zip.list(path, globOrOpts?)"
 			if len(call.Arguments) < 1 {
 				panic(vm.NewTypeError(sig + " requires archive path"))
@@ -162,6 +163,7 @@ func (sb *sandbox) buildZipAPI(vm *goja.Runtime) map[string]any {
 			})
 		},
 		"read": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			const sig = "zip.read(path, entry, startLineOrOpts?, endLine?)"
 			if len(call.Arguments) < 2 {
 				panic(vm.NewTypeError(sig + " requires archive path and entry name"))
@@ -267,6 +269,7 @@ func (sb *sandbox) buildZipAPI(vm *goja.Runtime) map[string]any {
 			return vm.ToValue(strings.Join(lines[startLine-1:endLine], "\n"))
 		},
 		"grep": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			const sig = "zip.grep(path, pattern, globOrOpts?, optsOrMaxHits?)"
 			if len(call.Arguments) < 2 {
 				panic(vm.NewTypeError(sig + " requires archive path and regex/string pattern"))
