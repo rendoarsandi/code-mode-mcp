@@ -1422,6 +1422,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 
 	var vm *goja.Runtime
 	var scratch *scratchConsole
+	var holder *sandboxHolder
 	if sess != nil {
 		sess.cwd = absRoot
 		sess.lastUsed = time.Now()
@@ -1429,9 +1430,14 @@ func runCodeExec(req ExecRequest) ExecResult {
 		vm = sess.vm
 		vm.ClearInterrupt()
 		scratch = sess.scratch
+		if sess.holder == nil {
+			sess.holder = &sandboxHolder{}
+		}
+		holder = sess.holder
 	} else {
 		vm = newConfiguredVM()
 		scratch = newScratchConsole(defaultScratchMaxLines)
+		holder = &sandboxHolder{}
 	}
 
 	sb := &sandbox{
@@ -1458,8 +1464,106 @@ func runCodeExec(req ExecRequest) ExecResult {
 	})
 	defer timer.Stop()
 
+	holder.set(sb)
+	defer holder.set(nil)
+	bindHostAPIs(vm, func() *sandbox { return holder.require(vm) }, sb.readOnly, sb.allowShell)
+
+	val, runErr := vm.RunString(req.Code)
+	if runErr != nil && strings.Contains(runErr.Error(), "Illegal return statement") {
+		val, runErr = vm.RunString("(function(){\n" + req.Code + "\n})()")
+	}
+	stdout, truncated, totalBytes, shownBytes, nextOffset, fullText := sb.out.Render()
+	outputId := ""
+	if truncated && fullText != "" {
+		outputId = globalOutputCache.put(fullText)
+	}
+	failedChecks := sb.ledger.formatFailedChecks()
+	var runningJobs []JobSummary
+	if !sb.readOnly && sb.allowShell {
+		runningJobs = globalJobs.RunningSummaries()
+	}
+
+	if runErr != nil {
+		rolledBack := sb.atomic && !sb.dryRun && len(sb.stagedOrder) > 0
+		completedBeforeError := sb.ledger.snapshotSteps()
+		errText := runErr.Error()
+		if strings.Contains(errText, "SyntaxError") {
+			errText += "\n[hint: Goja runs synchronous ES6 — avoid async/await, import/export, and check backtick/template escaping]"
+		}
+		res := ExecResult{
+			Stdout:               stdout,
+			Truncated:            truncated,
+			TotalBytes:           totalBytes,
+			ShownBytes:           shownBytes,
+			OutputId:             outputId,
+			NextOffset:           nextOffset,
+			DryRun:               sb.dryRun,
+			RolledBack:           rolledBack,
+			FailedChecks:         failedChecks,
+			CompletedBeforeError: completedBeforeError,
+			RunningJobs:          runningJobs,
+			SessionId:            sessionID,
+			DurationMs:           time.Since(start).Milliseconds(),
+			Error:                errText,
+			maxOut:               maxOut,
+			resolvedCwd:          absRoot,
+		}
+		if len(sb.committedOnDisk) > 0 {
+			edited, diffs := sb.computeNetDiffs(true)
+			res.EditedFiles = edited
+			res.Diffs = diffs
+		}
+		return res
+	}
+
+	if commitErr := sb.commitStaged(); commitErr != nil {
+		return ExecResult{
+			Stdout:               stdout,
+			Truncated:            truncated,
+			TotalBytes:           totalBytes,
+			ShownBytes:           shownBytes,
+			OutputId:             outputId,
+			NextOffset:           nextOffset,
+			DryRun:               sb.dryRun,
+			FailedChecks:         failedChecks,
+			CompletedBeforeError: sb.ledger.snapshotSteps(),
+			RunningJobs:          runningJobs,
+			SessionId:            sessionID,
+			DurationMs:           time.Since(start).Milliseconds(),
+			Error:                "atomic commit failed: " + commitErr.Error(),
+			maxOut:               maxOut,
+			resolvedCwd:          absRoot,
+		}
+	}
+
+	edited, diffs := sb.computeNetDiffs(false)
+	res := ExecResult{
+		Stdout:       stdout,
+		Truncated:    truncated,
+		TotalBytes:   totalBytes,
+		ShownBytes:   shownBytes,
+		OutputId:     outputId,
+		NextOffset:   nextOffset,
+		DryRun:       sb.dryRun,
+		EditedFiles:  edited,
+		Diffs:        diffs,
+		FailedChecks: failedChecks,
+		RunningJobs:  runningJobs,
+		SessionId:    sessionID,
+		DurationMs:   time.Since(start).Milliseconds(),
+		maxOut:       maxOut,
+		resolvedCwd:  absRoot,
+	}
+	if val != nil && !goja.IsUndefined(val) && !goja.IsNull(val) {
+		res.Result = val.Export()
+	}
+	return res
+}
+
+func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowShell bool) {
 	// print / log / preview / console (with scratch ring buffer) / out budget helper
 	printFn := func(call goja.FunctionCall) goja.Value {
+		sb := getSB()
 		parts := make([]string, len(call.Arguments))
 		for i, a := range call.Arguments {
 			parts[i] = formatJSVal(a)
@@ -1470,6 +1574,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 		return goja.Undefined()
 	}
 	debugFn := func(call goja.FunctionCall) goja.Value {
+		sb := getSB()
 		parts := make([]string, len(call.Arguments))
 		for i, a := range call.Arguments {
 			parts[i] = formatJSVal(a)
@@ -1480,6 +1585,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 	_ = vm.Set("print", printFn)
 	_ = vm.Set("log", printFn)
 	_ = vm.Set("preview", func(call goja.FunctionCall) goja.Value {
+		_ = getSB()
 		if len(call.Arguments) == 0 {
 			return vm.ToValue("")
 		}
@@ -1496,6 +1602,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 		"error": printFn,
 		"debug": debugFn,
 		"tail": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			n := 20
 			if len(call.Arguments) >= 1 && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
 				n = int(call.Arguments[0].ToInteger())
@@ -1503,24 +1610,30 @@ func runCodeExec(req ExecRequest) ExecResult {
 			return vm.ToValue(sb.scratch.Tail(n))
 		},
 		"buffer": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			return vm.ToValue(sb.scratch.Buffer())
 		},
 		"dropped": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			return vm.ToValue(sb.scratch.Dropped())
 		},
 		"clear": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			sb.scratch.Clear()
 			return goja.Undefined()
 		},
 	})
 	_ = vm.Set("out", map[string]any{
 		"limit": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			return vm.ToValue(sb.out.limit)
 		},
 		"used": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			return vm.ToValue(sb.out.TotalBytes())
 		},
 		"remaining": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			rem := sb.out.limit - sb.out.TotalBytes()
 			if rem < 0 {
 				rem = 0
@@ -1528,6 +1641,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			return vm.ToValue(rem)
 		},
 		"truncated": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			return vm.ToValue(sb.out.TotalBytes() > sb.out.limit)
 		},
 	})
@@ -1535,6 +1649,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 	// fs API
 	fsObj := map[string]any{
 		"glob": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			pat := "**/*"
 			if len(call.Arguments) > 0 && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
 				pat = call.Arguments[0].String()
@@ -1561,6 +1676,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			return toJSArrayWithProps(vm, files, map[string]any{"truncated": truncated})
 		},
 		"stat": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			if len(call.Arguments) < 1 {
 				panic(vm.NewTypeError("fs.stat(path) requires path"))
 			}
@@ -1595,6 +1711,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			return vm.ToValue(res)
 		},
 		"read": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			if len(call.Arguments) < 1 {
 				panic(vm.NewTypeError("fs.read(path, startLine?, endLine?) requires path"))
 			}
@@ -1631,6 +1748,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			return vm.ToValue(strings.Join(lines[startLine-1:endLine], "\n"))
 		},
 		"readLines": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			if len(call.Arguments) < 1 {
 				panic(vm.NewTypeError("fs.readLines(path, startLine?, endLine?) requires path"))
 			}
@@ -1663,6 +1781,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			return vm.ToValue(formatNumberedLines(lines[startLine-1:endLine], startLine))
 		},
 		"json": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			if len(call.Arguments) < 1 || call.Arguments[0] == nil || goja.IsUndefined(call.Arguments[0]) || goja.IsNull(call.Arguments[0]) {
 				panic(vm.NewTypeError("fs.json(path) requires path"))
 			}
@@ -1684,6 +1803,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			return vm.ToValue(parsed)
 		},
 		"readSmart": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			const sig = "fs.readSmart(pathOrPaths, opts?)"
 			if len(call.Arguments) < 1 || call.Arguments[0] == nil || goja.IsUndefined(call.Arguments[0]) || goja.IsNull(call.Arguments[0]) {
 				panic(vm.NewTypeError(sig + " requires path or string[]"))
@@ -1786,6 +1906,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			return vm.ToValue(formatReadSmart(entries, opts))
 		},
 		"symbols": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			if len(call.Arguments) < 1 {
 				panic(vm.NewTypeError("fs.symbols(path) requires path"))
 			}
@@ -1817,6 +1938,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			return vm.ToValue(out)
 		},
 		"readFn": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			if len(call.Arguments) < 2 {
 				panic(vm.NewTypeError("fs.readFn(path, symbolOrArray, maxLines?) requires path and symbol(s)"))
 			}
@@ -1855,6 +1977,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			return vm.ToValue(extractFunction(rel, string(data), symbol, maxLines))
 		},
 		"readFnAt": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			if len(call.Arguments) < 2 {
 				panic(vm.NewTypeError("fs.readFnAt(path, line, maxLines?) requires path and 1-based line number"))
 			}
@@ -1879,6 +2002,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			return vm.ToValue(extractFunctionAt(rel, string(data), lineNum, maxLines))
 		},
 		"grep": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			const sig = "fs.grep(regex, globOrOpts?, optsOrMaxHits?)"
 			if len(call.Arguments) < 1 {
 				panic(vm.NewTypeError(sig + " requires a string or RegExp as argument 1"))
@@ -1956,6 +2080,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			return toJSArrayWithProps(vm, hits, props)
 		},
 		"grepFn": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			const sig = "fs.grepFn(regex, globOrOpts?, optsOrMaxFns?)"
 			if len(call.Arguments) < 1 {
 				panic(vm.NewTypeError(sig + " requires a string or RegExp as argument 1"))
@@ -2065,6 +2190,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			return toJSArrayWithProps(vm, results, map[string]any{"truncated": truncated})
 		},
 		"findSymbol": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			const sig = "fs.findSymbol(name, globOrOpts?, opts?)"
 			if len(call.Arguments) < 1 {
 				panic(vm.NewTypeError(sig + " requires a symbol name as argument 1"))
@@ -2148,6 +2274,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			return toJSArrayWithProps(vm, results, map[string]any{"truncated": truncated})
 		},
 		"callers": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			const sig = "fs.callers(symbol, globOrOpts?, opts?)"
 			if len(call.Arguments) < 1 {
 				panic(vm.NewTypeError(sig + " requires a symbol name as argument 1"))
@@ -2269,6 +2396,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			return toJSArrayWithProps(vm, results, map[string]any{"truncated": truncated})
 		},
 		"edit": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			if sb.readOnly {
 				panic(vm.NewGoError(errors.New("fs.edit is disabled in read-only mode (code_read)")))
 			}
@@ -2492,6 +2620,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			return vm.ToValue(out)
 		},
 		"editLines": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			if sb.readOnly {
 				panic(vm.NewGoError(errors.New("fs.editLines is disabled in read-only mode (code_read)")))
 			}
@@ -2577,6 +2706,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			return vm.ToValue(out)
 		},
 		"write": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			if sb.readOnly {
 				panic(vm.NewGoError(errors.New("fs.write is disabled in read-only mode (code_read)")))
 			}
@@ -2595,6 +2725,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			return vm.ToValue(map[string]any{"written": !sb.dryRun, "dryRun": sb.dryRun, "file": rel, "bytes": len(content)})
 		},
 		"commit": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			if sb.readOnly {
 				panic(vm.NewGoError(errors.New("fs.commit is disabled in read-only mode (code_read)")))
 			}
@@ -2608,6 +2739,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			return vm.ToValue(map[string]any{"committed": count, "dryRun": sb.dryRun})
 		},
 		"revert": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			if sb.readOnly {
 				panic(vm.NewGoError(errors.New("fs.revert is disabled in read-only mode (code_read)")))
 			}
@@ -2621,7 +2753,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			return vm.ToValue(map[string]any{"reverted": count, "dryRun": sb.dryRun})
 		},
 	}
-	if sb.readOnly {
+	if readOnly {
 		delete(fsObj, "edit")
 		delete(fsObj, "editLines")
 		delete(fsObj, "write")
@@ -2631,11 +2763,12 @@ func runCodeExec(req ExecRequest) ExecResult {
 	_ = vm.Set("fs", fsObj)
 
 	// zip API (strictly read-only, available in both code_read and code_exec)
-	_ = vm.Set("zip", sb.buildZipAPI(vm))
+	_ = vm.Set("zip", buildZipAPI(vm, getSB))
 
 	// git API (strictly read-only, available in both code_read and code_exec)
 	_ = vm.Set("git", map[string]any{
 		"status": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			out, err := sb.runGit("status", "--short")
 			if err != nil {
 				panic(vm.NewGoError(err))
@@ -2643,6 +2776,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			return vm.ToValue(strings.TrimSpace(out))
 		},
 		"diff": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			statOnly := false
 			staged := false
 			maxLines := 0
@@ -2696,6 +2830,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			return vm.ToValue(limitOutputLines(strings.TrimSpace(out), maxLines))
 		},
 		"log": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			n := 10
 			stat := false
 			patch := false
@@ -2814,6 +2949,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			return vm.ToValue(limitOutputLines(strings.TrimSpace(out), maxLines))
 		},
 		"show": func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
 			rev := "HEAD"
 			stat := false
 			patchSet := false
@@ -2892,11 +3028,11 @@ func runCodeExec(req ExecRequest) ExecResult {
 	})
 
 	// sh API (omitted entirely in read-only code_read mode)
-	if sb.readOnly {
+	if readOnly {
 		_ = vm.Set("sh", goja.Undefined())
 		_ = vm.Set("$", goja.Undefined())
 	} else {
-		runShellWithOpts := func(cmdStr string, optsVal goja.Value) goja.Value {
+		runShellWithOpts := func(sb *sandbox, cmdStr string, optsVal goja.Value) goja.Value {
 			if err := sb.ledger.checkShellQuota(1); err != nil {
 				panic(vm.NewGoError(err))
 			}
@@ -2957,13 +3093,17 @@ func runCodeExec(req ExecRequest) ExecResult {
 		}
 
 		dollarFn := func(call goja.FunctionCall) goja.Value {
+			sb := getSB()
+			if sb.readOnly {
+				panic(vm.NewGoError(errors.New("sh.$ is disabled in read-only mode (code_read)")))
+			}
 			if !sb.allowShell {
 				panic(vm.NewGoError(errors.New("sh.$ is disabled (allowShell=false)")))
 			}
 			cmdStr := buildShellTemplateCommand(vm, call)
-			return runShellWithOpts(cmdStr, nil)
+			return runShellWithOpts(sb, cmdStr, nil)
 		}
-		if sb.allowShell {
+		if allowShell {
 			_ = vm.Set("$", dollarFn)
 		} else {
 			_ = vm.Set("$", goja.Undefined())
@@ -2972,12 +3112,17 @@ func runCodeExec(req ExecRequest) ExecResult {
 		_ = vm.Set("sh", map[string]any{
 			"$": dollarFn,
 			"quote": func(call goja.FunctionCall) goja.Value {
+				_ = getSB()
 				if len(call.Arguments) == 0 {
 					return vm.ToValue("''")
 				}
 				return vm.ToValue(shQuoteJSValue(vm, call.Arguments[0]))
 			},
 			"tmpDir": func(call goja.FunctionCall) goja.Value {
+				sb := getSB()
+				if sb.readOnly {
+					panic(vm.NewGoError(errors.New("sh.tmpDir is disabled in read-only mode (code_read)")))
+				}
 				if !sb.allowShell {
 					panic(vm.NewGoError(errors.New("sh.tmpDir is disabled (allowShell=false)")))
 				}
@@ -2988,6 +3133,10 @@ func runCodeExec(req ExecRequest) ExecResult {
 				return vm.ToValue(dir)
 			},
 			"tmpFile": func(call goja.FunctionCall) goja.Value {
+				sb := getSB()
+				if sb.readOnly {
+					panic(vm.NewGoError(errors.New("sh.tmpFile is disabled in read-only mode (code_read)")))
+				}
 				if !sb.allowShell {
 					panic(vm.NewGoError(errors.New("sh.tmpFile is disabled (allowShell=false)")))
 				}
@@ -3020,6 +3169,10 @@ func runCodeExec(req ExecRequest) ExecResult {
 				return vm.ToValue(target)
 			},
 			"run": func(call goja.FunctionCall) goja.Value {
+				sb := getSB()
+				if sb.readOnly {
+					panic(vm.NewGoError(errors.New("sh.run is disabled in read-only mode (code_read)")))
+				}
 				if !sb.allowShell {
 					panic(vm.NewGoError(errors.New("sh.run is disabled (allowShell=false)")))
 				}
@@ -3030,9 +3183,13 @@ func runCodeExec(req ExecRequest) ExecResult {
 				if len(call.Arguments) >= 2 {
 					optsVal = call.Arguments[1]
 				}
-				return runShellWithOpts(call.Arguments[0].String(), optsVal)
+				return runShellWithOpts(sb, call.Arguments[0].String(), optsVal)
 			},
 			"check": func(call goja.FunctionCall) goja.Value {
+				sb := getSB()
+				if sb.readOnly {
+					panic(vm.NewGoError(errors.New("sh.check is disabled in read-only mode (code_read)")))
+				}
 				if !sb.allowShell {
 					panic(vm.NewGoError(errors.New("sh.check is disabled (allowShell=false)")))
 				}
@@ -3093,6 +3250,10 @@ func runCodeExec(req ExecRequest) ExecResult {
 				return vm.ToValue(chk.toMap(time.Since(t0).Milliseconds(), ""))
 			},
 			"parallel": func(call goja.FunctionCall) goja.Value {
+				sb := getSB()
+				if sb.readOnly {
+					panic(vm.NewGoError(errors.New("sh.parallel is disabled in read-only mode (code_read)")))
+				}
 				if !sb.allowShell {
 					panic(vm.NewGoError(errors.New("sh.parallel is disabled (allowShell=false)")))
 				}
@@ -3133,6 +3294,10 @@ func runCodeExec(req ExecRequest) ExecResult {
 				return vm.ToValue(outArr)
 			},
 			"checkAll": func(call goja.FunctionCall) goja.Value {
+				sb := getSB()
+				if sb.readOnly {
+					panic(vm.NewGoError(errors.New("sh.checkAll is disabled in read-only mode (code_read)")))
+				}
 				if !sb.allowShell {
 					panic(vm.NewGoError(errors.New("sh.checkAll is disabled (allowShell=false)")))
 				}
@@ -3177,6 +3342,10 @@ func runCodeExec(req ExecRequest) ExecResult {
 				})
 			},
 			"spawn": func(call goja.FunctionCall) goja.Value {
+				sb := getSB()
+				if sb.readOnly {
+					panic(vm.NewGoError(errors.New("sh.spawn is disabled in read-only mode (code_read)")))
+				}
 				if !sb.allowShell {
 					panic(vm.NewGoError(errors.New("sh.spawn is disabled (allowShell=false)")))
 				}
@@ -3210,9 +3379,17 @@ func runCodeExec(req ExecRequest) ExecResult {
 				})
 			},
 			"jobs": func(call goja.FunctionCall) goja.Value {
+				sb := getSB()
+				if sb.readOnly {
+					panic(vm.NewGoError(errors.New("sh.jobs is disabled in read-only mode (code_read)")))
+				}
 				return vm.ToValue(globalJobs.List())
 			},
 			"wait": func(call goja.FunctionCall) goja.Value {
+				sb := getSB()
+				if sb.readOnly {
+					panic(vm.NewGoError(errors.New("sh.wait is disabled in read-only mode (code_read)")))
+				}
 				if len(call.Arguments) < 1 {
 					panic(vm.NewTypeError("sh.wait(jobId, waitMs?) requires jobId"))
 				}
@@ -3228,6 +3405,10 @@ func runCodeExec(req ExecRequest) ExecResult {
 				return vm.ToValue(res)
 			},
 			"kill": func(call goja.FunctionCall) goja.Value {
+				sb := getSB()
+				if sb.readOnly {
+					panic(vm.NewGoError(errors.New("sh.kill is disabled in read-only mode (code_read)")))
+				}
 				if !sb.allowShell {
 					panic(vm.NewGoError(errors.New("sh.kill is disabled (allowShell=false)")))
 				}
@@ -3243,95 +3424,4 @@ func runCodeExec(req ExecRequest) ExecResult {
 			},
 		})
 	}
-
-	val, runErr := vm.RunString(req.Code)
-	if runErr != nil && strings.Contains(runErr.Error(), "Illegal return statement") {
-		val, runErr = vm.RunString("(function(){\n" + req.Code + "\n})()")
-	}
-	stdout, truncated, totalBytes, shownBytes, nextOffset, fullText := sb.out.Render()
-	outputId := ""
-	if truncated && fullText != "" {
-		outputId = globalOutputCache.put(fullText)
-	}
-	failedChecks := sb.ledger.formatFailedChecks()
-	var runningJobs []JobSummary
-	if !sb.readOnly && sb.allowShell {
-		runningJobs = globalJobs.RunningSummaries()
-	}
-
-	if runErr != nil {
-		rolledBack := sb.atomic && !sb.dryRun && len(sb.stagedOrder) > 0
-		completedBeforeError := sb.ledger.snapshotSteps()
-		errText := runErr.Error()
-		if strings.Contains(errText, "SyntaxError") {
-			errText += "\n[hint: Goja runs synchronous ES6 — avoid async/await, import/export, and check backtick/template escaping]"
-		}
-		res := ExecResult{
-			Stdout:               stdout,
-			Truncated:            truncated,
-			TotalBytes:           totalBytes,
-			ShownBytes:           shownBytes,
-			OutputId:             outputId,
-			NextOffset:           nextOffset,
-			DryRun:               sb.dryRun,
-			RolledBack:           rolledBack,
-			FailedChecks:         failedChecks,
-			CompletedBeforeError: completedBeforeError,
-			RunningJobs:          runningJobs,
-			SessionId:            sessionID,
-			DurationMs:           time.Since(start).Milliseconds(),
-			Error:                errText,
-			maxOut:               maxOut,
-			resolvedCwd:          absRoot,
-		}
-		if len(sb.committedOnDisk) > 0 {
-			edited, diffs := sb.computeNetDiffs(true)
-			res.EditedFiles = edited
-			res.Diffs = diffs
-		}
-		return res
-	}
-
-	if commitErr := sb.commitStaged(); commitErr != nil {
-		return ExecResult{
-			Stdout:               stdout,
-			Truncated:            truncated,
-			TotalBytes:           totalBytes,
-			ShownBytes:           shownBytes,
-			OutputId:             outputId,
-			NextOffset:           nextOffset,
-			DryRun:               sb.dryRun,
-			FailedChecks:         failedChecks,
-			CompletedBeforeError: sb.ledger.snapshotSteps(),
-			RunningJobs:          runningJobs,
-			SessionId:            sessionID,
-			DurationMs:           time.Since(start).Milliseconds(),
-			Error:                "atomic commit failed: " + commitErr.Error(),
-			maxOut:               maxOut,
-			resolvedCwd:          absRoot,
-		}
-	}
-
-	edited, diffs := sb.computeNetDiffs(false)
-	res := ExecResult{
-		Stdout:       stdout,
-		Truncated:    truncated,
-		TotalBytes:   totalBytes,
-		ShownBytes:   shownBytes,
-		OutputId:     outputId,
-		NextOffset:   nextOffset,
-		DryRun:       sb.dryRun,
-		EditedFiles:  edited,
-		Diffs:        diffs,
-		FailedChecks: failedChecks,
-		RunningJobs:  runningJobs,
-		SessionId:    sessionID,
-		DurationMs:   time.Since(start).Milliseconds(),
-		maxOut:       maxOut,
-		resolvedCwd:  absRoot,
-	}
-	if val != nil && !goja.IsUndefined(val) && !goja.IsNull(val) {
-		res.Result = val.Export()
-	}
-	return res
 }

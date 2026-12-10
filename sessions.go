@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -89,6 +90,26 @@ func (c *scratchConsole) Clear() {
 	c.dropped = 0
 }
 
+// sandboxHolder holds the currently active per-invocation sandbox for a Goja VM.
+// All host API closures dereference the active sandbox through this holder on every call
+// so closures saved across turns always enforce the current turn's policy and workspace root.
+type sandboxHolder struct {
+	active *sandbox
+}
+
+func (h *sandboxHolder) set(sb *sandbox) {
+	if h != nil {
+		h.active = sb
+	}
+}
+
+func (h *sandboxHolder) require(vm *goja.Runtime) *sandbox {
+	if h == nil || h.active == nil {
+		panic(vm.NewGoError(errors.New("host API called outside an active sandbox invocation")))
+	}
+	return h.active
+}
+
 // vmSession holds a persistent Goja runtime and its scratch console for stateful multi-turn calls.
 type vmSession struct {
 	mu        sync.Mutex
@@ -98,6 +119,7 @@ type vmSession struct {
 	cwd       string
 	vm        *goja.Runtime
 	scratch   *scratchConsole
+	holder    *sandboxHolder
 	lastUsed  time.Time
 	evalCount int
 }
@@ -158,6 +180,10 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 			existing.cwd = ""
 			existing.vm = newConfiguredVM()
 			existing.scratch = newScratchConsole(defaultScratchMaxLines)
+			if existing.holder != nil {
+				existing.holder.set(nil)
+			}
+			existing.holder = &sandboxHolder{}
 			existing.evalCount = 0
 			existing.mu.Unlock()
 		}
@@ -190,6 +216,7 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 		readOnly: readOnly,
 		vm:       newConfiguredVM(),
 		scratch:  newScratchConsole(defaultScratchMaxLines),
+		holder:   &sandboxHolder{},
 		lastUsed: now,
 	}
 	p.sessions[key] = sess
