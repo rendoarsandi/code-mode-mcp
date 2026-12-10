@@ -791,6 +791,16 @@ func (s *sandbox) walkFiles(pattern string, maxFiles int, ignore []string) ([]st
 			return nil
 		}
 		if includeGlob.match(relSlash) {
+			if d.Type()&fs.ModeSymlink != 0 {
+				abs, _, err := s.resolvePath(relSlash)
+				if err != nil {
+					return nil
+				}
+				info, err := os.Stat(abs)
+				if err != nil || info.IsDir() {
+					return nil
+				}
+			}
 			if len(out) >= maxFiles {
 				truncated = true
 				return filepath.SkipAll
@@ -1302,9 +1312,12 @@ func (sb *sandbox) scanFilesParallel(files []string, maxCount int, fn func(idx i
 			return 0
 		}
 		rel := files[idx]
-		abs := filepath.Join(sb.root, filepath.FromSlash(rel))
-		info, err := os.Stat(abs)
-		if err != nil || info.IsDir() {
+		abs, _, err := sb.resolvePath(rel)
+		if err != nil {
+			return 0
+		}
+		info, err := os.Lstat(abs)
+		if err != nil || info.IsDir() || info.Mode()&fs.ModeSymlink != 0 {
 			return 0
 		}
 		if info.Size() > 2*1024*1024 {
