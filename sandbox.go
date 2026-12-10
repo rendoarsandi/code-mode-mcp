@@ -373,9 +373,29 @@ func (s *sandbox) recordOriginal(abs, rel string) {
 	s.absByRel[rel] = abs
 }
 
-func (s *sandbox) stageWrite(abs, rel string, data []byte) error {
+func isGitMetadataPath(rel string) bool {
+	cleaned := strings.TrimPrefix(filepath.ToSlash(rel), "./")
+	for _, seg := range strings.Split(cleaned, "/") {
+		if strings.EqualFold(seg, ".git") {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *sandbox) checkWriteAllowed(rel string) error {
 	if s.readOnly {
 		return errors.New("write operations are disabled in read-only mode (code_read)")
+	}
+	if !s.allowShell && isGitMetadataPath(rel) {
+		return fmt.Errorf("writing to %q is blocked when shell execution is disabled (allowShell=false)", rel)
+	}
+	return nil
+}
+
+func (s *sandbox) stageWrite(abs, rel string, data []byte) error {
+	if err := s.checkWriteAllowed(rel); err != nil {
+		return err
 	}
 	s.recordOriginal(abs, rel)
 	if s.dryRun || s.atomic {
@@ -719,9 +739,320 @@ func (s *sandbox) walkFiles(pattern string, maxFiles int, ignore []string) ([]st
 	return out, truncated, err
 }
 
+func gitSafeEnv() []string {
+	blockedExact := map[string]bool{
+		"GIT_CONFIG_NOSYSTEM":   true,
+		"GIT_CONFIG_GLOBAL":     true,
+		"GIT_CONFIG_PARAMETERS": true,
+		"GIT_CONFIG_COUNT":      true,
+		"GIT_ATTR_NOSYSTEM":     true,
+		"GIT_TERMINAL_PROMPT":   true,
+		"GIT_EXTERNAL_DIFF":     true,
+		"GIT_PAGER":             true,
+		"GIT_EDITOR":            true,
+		"GIT_SEQUENCE_EDITOR":   true,
+		"GIT_SSH":               true,
+		"GIT_SSH_COMMAND":       true,
+		"GIT_ASKPASS":           true,
+		"SSH_ASKPASS":           true,
+	}
+	env := os.Environ()
+	out := make([]string, 0, len(env)+4)
+	for _, kv := range env {
+		key := kv
+		if eq := strings.IndexByte(kv, '='); eq >= 0 {
+			key = kv[:eq]
+		}
+		upper := strings.ToUpper(key)
+		if blockedExact[upper] || strings.HasPrefix(upper, "GIT_CONFIG_KEY_") || strings.HasPrefix(upper, "GIT_CONFIG_VALUE_") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL="+os.DevNull,
+		"GIT_ATTR_NOSYSTEM=1",
+		"GIT_TERMINAL_PROMPT=0",
+	)
+	return out
+}
+
+func findGitConfigPaths(startDir string) []string {
+	dir := filepath.Clean(startDir)
+	for {
+		dotGit := filepath.Join(dir, ".git")
+		info, err := os.Stat(dotGit)
+		if err == nil {
+			gitDir := ""
+			if info.IsDir() {
+				gitDir = dotGit
+			} else if info.Mode().IsRegular() {
+				if data, err := os.ReadFile(dotGit); err == nil {
+					line := strings.TrimSpace(string(data))
+					if strings.HasPrefix(strings.ToLower(line), "gitdir:") {
+						target := strings.TrimSpace(line[len("gitdir:"):])
+						if target != "" {
+							if !filepath.IsAbs(target) {
+								target = filepath.Join(dir, target)
+							}
+							gitDir = filepath.Clean(target)
+						}
+					}
+				}
+			}
+			if gitDir != "" {
+				var paths []string
+				paths = append(paths, filepath.Join(gitDir, "config"))
+				if commondirBytes, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
+					commonRel := strings.TrimSpace(string(commondirBytes))
+					if commonRel != "" {
+						commonDir := commonRel
+						if !filepath.IsAbs(commonDir) {
+							commonDir = filepath.Join(gitDir, commonDir)
+						}
+						paths = append(paths, filepath.Join(filepath.Clean(commonDir), "config"))
+					}
+				}
+				paths = append(paths, filepath.Join(gitDir, "config.worktree"))
+				return paths
+			}
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return nil
+		}
+		dir = parent
+	}
+}
+
+func parseGitConfigHeader(line string) (section, subsection, rest string, ok bool) {
+	if !strings.HasPrefix(line, "[") {
+		return "", "", "", false
+	}
+	inQuote := false
+	escaped := false
+	closeIdx := -1
+	for i := 1; i < len(line); i++ {
+		c := line[i]
+		if inQuote {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inQuote = false
+			}
+			continue
+		}
+		if c == '"' {
+			inQuote = true
+			continue
+		}
+		if c == ']' {
+			closeIdx = i
+			break
+		}
+	}
+	if closeIdx < 0 {
+		return "", "", "", false
+	}
+	inner := strings.TrimSpace(line[1:closeIdx])
+	rest = strings.TrimSpace(line[closeIdx+1:])
+	if inner == "" {
+		return "", "", "", false
+	}
+	if qStart := strings.IndexByte(inner, '"'); qStart >= 0 {
+		section = strings.ToLower(strings.TrimSpace(inner[:qStart]))
+		subPart := inner[qStart+1:]
+		var sb strings.Builder
+		esc := false
+		for i := 0; i < len(subPart); i++ {
+			c := subPart[i]
+			if esc {
+				sb.WriteByte(c)
+				esc = false
+				continue
+			}
+			if c == '\\' {
+				esc = true
+				continue
+			}
+			if c == '"' {
+				break
+			}
+			sb.WriteByte(c)
+		}
+		subsection = sb.String()
+		return section, subsection, rest, section != ""
+	}
+	if dot := strings.IndexByte(inner, '.'); dot >= 0 {
+		section = strings.ToLower(strings.TrimSpace(inner[:dot]))
+		subsection = strings.ToLower(strings.TrimSpace(inner[dot+1:]))
+		return section, subsection, rest, section != ""
+	}
+	section = strings.ToLower(inner)
+	return section, "", rest, section != ""
+}
+
+func parseGitConfigKeyValue(line string) (key, val string, ok bool) {
+	line = strings.TrimSpace(line)
+	if line == "" || line[0] == '#' || line[0] == ';' {
+		return "", "", false
+	}
+	eq := strings.IndexByte(line, '=')
+	if eq < 0 {
+		// Boolean shorthand key without '=' (not a command value)
+		return "", "", false
+	}
+	key = strings.ToLower(strings.TrimSpace(line[:eq]))
+	if key == "" {
+		return "", "", false
+	}
+	rawVal := strings.TrimSpace(line[eq+1:])
+	var sb strings.Builder
+	inQuote := false
+	escaped := false
+	for i := 0; i < len(rawVal); i++ {
+		c := rawVal[i]
+		if escaped {
+			sb.WriteByte(c)
+			escaped = false
+			continue
+		}
+		if c == '\\' {
+			escaped = true
+			continue
+		}
+		if c == '"' {
+			inQuote = !inQuote
+			continue
+		}
+		if !inQuote && (c == '#' || c == ';') {
+			break
+		}
+		sb.WriteByte(c)
+	}
+	return key, strings.TrimSpace(sb.String()), true
+}
+
+func collectDangerousGitConfigOverrides(startDir string) []string {
+	cfgPaths := findGitConfigPaths(startDir)
+	if len(cfgPaths) == 0 {
+		return nil
+	}
+
+	visited := make(map[string]bool)
+	seenOverride := make(map[string]bool)
+	var overrides []string
+
+	addOverride := func(kv string) {
+		if strings.ContainsAny(kv, "\x00\n\r") {
+			return
+		}
+		if !seenOverride[kv] {
+			seenOverride[kv] = true
+			overrides = append(overrides, "-c", kv)
+		}
+	}
+
+	var scan func(cfgPath string, depth int)
+	scan = func(cfgPath string, depth int) {
+		if depth > 8 {
+			return
+		}
+		absCfg := filepath.Clean(cfgPath)
+		if visited[absCfg] {
+			return
+		}
+		visited[absCfg] = true
+
+		data, err := os.ReadFile(absCfg)
+		if err != nil {
+			return
+		}
+
+		section := ""
+		subsection := ""
+		handleKV := func(k, v string) {
+			switch section {
+			case "filter":
+				if subsection != "" && (k == "clean" || k == "smudge" || k == "process") {
+					addOverride("filter." + subsection + "." + k + "=")
+					addOverride("filter." + subsection + ".required=false")
+				}
+			case "diff":
+				if subsection != "" && (k == "command" || k == "textconv") {
+					addOverride("diff." + subsection + "." + k + "=")
+				}
+			case "include", "includeif":
+				if k == "path" && v != "" {
+					incPath := v
+					if !filepath.IsAbs(incPath) {
+						incPath = filepath.Join(filepath.Dir(absCfg), incPath)
+					}
+					scan(incPath, depth+1)
+				}
+			}
+		}
+
+		for _, rawLine := range strings.Split(string(data), "\n") {
+			line := strings.TrimSpace(rawLine)
+			if line == "" || line[0] == '#' || line[0] == ';' {
+				continue
+			}
+			if line[0] == '[' {
+				if sec, sub, rest, ok := parseGitConfigHeader(line); ok {
+					section = sec
+					subsection = sub
+					if rest != "" {
+						if k, v, ok := parseGitConfigKeyValue(rest); ok {
+							handleKV(k, v)
+						}
+					}
+					continue
+				}
+			}
+			if k, v, ok := parseGitConfigKeyValue(line); ok {
+				handleKV(k, v)
+			}
+		}
+	}
+
+	for _, p := range cfgPaths {
+		scan(p, 0)
+	}
+	return overrides
+}
+
 func (s *sandbox) runGit(args ...string) (string, error) {
-	cmd := exec.CommandContext(s.ctx, "git", args...)
+	safeArgs := []string{
+		"--no-optional-locks",
+		"-c", "core.fsmonitor=false",
+		"-c", "core.untrackedCache=false",
+		"-c", "core.hooksPath=" + os.DevNull,
+		"-c", "core.pager=cat",
+		"-c", "core.editor=false",
+		"-c", "core.sshCommand=false",
+		"-c", "diff.external=",
+		"-c", "credential.helper=",
+		"-c", "protocol.ext.allow=never",
+		"-c", "core.attributesFile=" + os.DevNull,
+	}
+	if dynOverrides := collectDangerousGitConfigOverrides(s.root); len(dynOverrides) > 0 {
+		safeArgs = append(safeArgs, dynOverrides...)
+	}
+	fullArgs := make([]string, 0, len(safeArgs)+len(args))
+	fullArgs = append(fullArgs, safeArgs...)
+	fullArgs = append(fullArgs, args...)
+
+	cmd := exec.CommandContext(s.ctx, "git", fullArgs...)
 	cmd.Dir = s.root
+	cmd.Env = gitSafeEnv()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -2279,6 +2610,9 @@ func runCodeExec(req ExecRequest) ExecResult {
 			if err != nil {
 				panic(vm.NewGoError(err))
 			}
+			if err := sb.checkWriteAllowed(rel); err != nil {
+				panic(vm.NewGoError(err))
+			}
 
 			type editOpts struct {
 				optional        bool
@@ -2502,6 +2836,9 @@ func runCodeExec(req ExecRequest) ExecResult {
 			if err != nil {
 				panic(vm.NewGoError(err))
 			}
+			if err := sb.checkWriteAllowed(rel); err != nil {
+				panic(vm.NewGoError(err))
+			}
 			startLine := int(call.Arguments[1].ToInteger())
 			endLine := int(call.Arguments[2].ToInteger())
 			replacement := call.Arguments[3].String()
@@ -2585,6 +2922,9 @@ func runCodeExec(req ExecRequest) ExecResult {
 			}
 			abs, rel, err := sb.resolvePath(call.Arguments[0].String())
 			if err != nil {
+				panic(vm.NewGoError(err))
+			}
+			if err := sb.checkWriteAllowed(rel); err != nil {
 				panic(vm.NewGoError(err))
 			}
 			content := call.Arguments[1].String()
