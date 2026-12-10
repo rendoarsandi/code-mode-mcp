@@ -67,26 +67,26 @@ type ExecRequest struct {
 }
 
 type ExecResult struct {
-	Stdout       string       `json:"stdout"`
-	Truncated    bool         `json:"truncated,omitempty"`
-	TotalBytes   int          `json:"totalBytes,omitempty"`
-	ShownBytes   int          `json:"shownBytes,omitempty"`
-	OutputId     string       `json:"outputId,omitempty"`
-	OutputOffset int          `json:"outputOffset,omitempty"`
-	NextOffset   int          `json:"nextOffset,omitempty"`
-	Result       any          `json:"result,omitempty"`
-	DryRun       bool         `json:"dryRun,omitempty"`
-	RolledBack   bool         `json:"rolledBack,omitempty"`
-	EditedFiles  []string     `json:"editedFiles,omitempty"`
+	Stdout               string       `json:"stdout"`
+	Truncated            bool         `json:"truncated,omitempty"`
+	TotalBytes           int          `json:"totalBytes,omitempty"`
+	ShownBytes           int          `json:"shownBytes,omitempty"`
+	OutputId             string       `json:"outputId,omitempty"`
+	OutputOffset         int          `json:"outputOffset,omitempty"`
+	NextOffset           int          `json:"nextOffset,omitempty"`
+	Result               any          `json:"result,omitempty"`
+	DryRun               bool         `json:"dryRun,omitempty"`
+	RolledBack           bool         `json:"rolledBack,omitempty"`
+	EditedFiles          []string     `json:"editedFiles,omitempty"`
 	Diffs                []string     `json:"diffs,omitempty"`
 	FailedChecks         []string     `json:"failedChecks,omitempty"`
 	CompletedBeforeError []string     `json:"completedBeforeError,omitempty"`
 	RunningJobs          []JobSummary `json:"runningJobs,omitempty"`
-	SessionId    string       `json:"sessionId,omitempty"`
-	DurationMs   int64        `json:"durationMs"`
-	Error        string       `json:"error,omitempty"`
-	maxOut       int
-	resolvedCwd  string
+	SessionId            string       `json:"sessionId,omitempty"`
+	DurationMs           int64        `json:"durationMs"`
+	Error                string       `json:"error,omitempty"`
+	maxOut               int
+	resolvedCwd          string
 }
 
 type outputCache struct {
@@ -805,29 +805,138 @@ func filterShellOutput(raw string, grepRe *regexp.Regexp, head, tail int) (strin
 	return out, matchedCount
 }
 
+type shellRunOpts struct {
+	stdin         string
+	head          int
+	tail          int
+	detachAfterMs int
+	grepRe        *regexp.Regexp
+	autoPrint     bool
+}
+
+func parseShellRunOpts(vm *goja.Runtime, optsVal goja.Value, label string, allowDetach, strictObject bool) shellRunOpts {
+	var opts shellRunOpts
+	if optsVal == nil || goja.IsUndefined(optsVal) || goja.IsNull(optsVal) {
+		return opts
+	}
+	obj, ok := optsVal.(*goja.Object)
+	if !ok || obj.ClassName() == "RegExp" {
+		if strictObject {
+			panic(vm.NewTypeError(fmt.Sprintf("%s(command, opts?): second argument must be an options object", label)))
+		}
+		return opts
+	}
+	if sv := obj.Get("stdin"); sv != nil && !goja.IsUndefined(sv) && !goja.IsNull(sv) {
+		opts.stdin = sv.String()
+	}
+	if hv := obj.Get("head"); hv != nil && !goja.IsUndefined(hv) && !goja.IsNull(hv) {
+		if n := int(hv.ToInteger()); n > 0 {
+			opts.head = n
+		}
+	}
+	if tv := obj.Get("tail"); tv != nil && !goja.IsUndefined(tv) && !goja.IsNull(tv) {
+		if n := int(tv.ToInteger()); n > 0 {
+			opts.tail = n
+		}
+	}
+	if allowDetach {
+		if dv := obj.Get("detachAfterMs"); dv != nil && !goja.IsUndefined(dv) && !goja.IsNull(dv) {
+			if n := int(dv.ToInteger()); n > 0 {
+				opts.detachAfterMs = n
+			}
+		}
+	}
+	if gv := obj.Get("grep"); gv != nil && !goja.IsUndefined(gv) && !goja.IsNull(gv) {
+		_, opts.grepRe = parseRegexArg(vm, gv, label+" grep")
+	}
+	if pv := obj.Get("print"); pv != nil && !goja.IsUndefined(pv) && !goja.IsNull(pv) {
+		opts.autoPrint = pv.ToBoolean()
+	}
+	return opts
+}
+
+func filterShellStreams(stdout, stderr string, code int, opts shellRunOpts, preserveStderrOnError bool) (string, string) {
+	if opts.grepRe == nil && opts.head <= 0 && opts.tail <= 0 {
+		return stdout, stderr
+	}
+	stdout, _ = filterShellOutput(stdout, opts.grepRe, opts.head, opts.tail)
+	if stderr != "" {
+		filtErr, matchedErr := filterShellOutput(stderr, opts.grepRe, opts.head, opts.tail)
+		if preserveStderrOnError && opts.grepRe != nil && code != 0 && matchedErr == 0 {
+			// Preserve bounded stderr on non-zero exit so errors aren't hidden by a stdout grep filter.
+			errTail := opts.tail
+			errHead := opts.head
+			if errHead == 0 && errTail == 0 {
+				errTail = 30
+			}
+			stderr, _ = filterShellOutput(stderr, nil, errHead, errTail)
+		} else {
+			stderr = filtErr
+		}
+	}
+	return stdout, stderr
+}
+
+type shellCheckOpts struct {
+	filterRe      *regexp.Regexp
+	maxMatches    int
+	tailLines     int
+	contextLines  int
+	stdin         string
+	detachAfterMs int
+}
+
+func parseShellCheckOpts(vm *goja.Runtime, optsVal goja.Value, label string, allowDetach bool) shellCheckOpts {
+	opts := shellCheckOpts{
+		filterRe:     defaultCheckFailRe,
+		maxMatches:   50,
+		tailLines:    15,
+		contextLines: 3,
+	}
+	if optsVal == nil || goja.IsUndefined(optsVal) || goja.IsNull(optsVal) {
+		return opts
+	}
+	if obj, ok := optsVal.(*goja.Object); ok && obj.ClassName() != "RegExp" {
+		if fv := obj.Get("filter"); fv != nil && !goja.IsUndefined(fv) && !goja.IsNull(fv) {
+			_, opts.filterRe = parseRegexArg(vm, fv, label+" filter")
+		}
+		if mv := obj.Get("maxMatches"); mv != nil && !goja.IsUndefined(mv) && !goja.IsNull(mv) {
+			if n := int(mv.ToInteger()); n > 0 {
+				opts.maxMatches = n
+			}
+		}
+		if tv := obj.Get("tailLines"); tv != nil && !goja.IsUndefined(tv) && !goja.IsNull(tv) {
+			if n := int(tv.ToInteger()); n >= 0 {
+				opts.tailLines = n
+			}
+		}
+		if cv := obj.Get("contextLines"); cv != nil && !goja.IsUndefined(cv) && !goja.IsNull(cv) {
+			if n := int(cv.ToInteger()); n >= 0 {
+				opts.contextLines = n
+			}
+		}
+		if sv := obj.Get("stdin"); sv != nil && !goja.IsUndefined(sv) && !goja.IsNull(sv) {
+			opts.stdin = sv.String()
+		}
+		if allowDetach {
+			if dv := obj.Get("detachAfterMs"); dv != nil && !goja.IsUndefined(dv) && !goja.IsNull(dv) {
+				if n := int(dv.ToInteger()); n > 0 {
+					opts.detachAfterMs = n
+				}
+			}
+		}
+	} else {
+		_, opts.filterRe = parseRegexArg(vm, optsVal, label+" filter")
+	}
+	return opts
+}
+
 func (s *sandbox) runShellCommand(cmdStr, stdinStr string) (code int, stdout string, stderr string, timedOut bool, err error) {
 	if err := s.commitStaged(); err != nil {
 		return -1, "", "", false, err
 	}
-	cmd := exec.CommandContext(s.ctx, "sh", "-c", cmdStr)
-	cmd.Dir = s.root
-	if stdinStr != "" {
-		cmd.Stdin = strings.NewReader(stdinStr)
-	}
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
-	runErr := cmd.Run()
-	code = 0
-	if runErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(runErr, &exitErr) {
-			code = exitErr.ExitCode()
-		} else {
-			code = -1
-		}
-	}
-	return code, outBuf.String(), errBuf.String(), errors.Is(s.ctx.Err(), context.DeadlineExceeded), nil
+	code, stdout, stderr, timedOut = runShellCmdRaw(s.ctx, s.root, cmdStr, stdinStr)
+	return code, stdout, stderr, timedOut, nil
 }
 
 func formatJSVal(v goja.Value) string {
@@ -2692,53 +2801,24 @@ func runCodeExec(req ExecRequest) ExecResult {
 			if err := sb.ledger.checkShellQuota(1); err != nil {
 				panic(vm.NewGoError(err))
 			}
-			stdinStr := ""
-			head := 0
-			tail := 0
-			detachAfterMs := 0
-			var grepRe *regexp.Regexp
-			autoPrint := false
-			if optsVal != nil && !goja.IsUndefined(optsVal) && !goja.IsNull(optsVal) {
-				if obj, ok := optsVal.(*goja.Object); ok && obj.ClassName() != "RegExp" {
-					if sv := obj.Get("stdin"); sv != nil && !goja.IsUndefined(sv) && !goja.IsNull(sv) {
-						stdinStr = sv.String()
-					}
-					if hv := obj.Get("head"); hv != nil && !goja.IsUndefined(hv) && !goja.IsNull(hv) {
-						if n := int(hv.ToInteger()); n > 0 {
-							head = n
-						}
-					}
-					if tv := obj.Get("tail"); tv != nil && !goja.IsUndefined(tv) && !goja.IsNull(tv) {
-						if n := int(tv.ToInteger()); n > 0 {
-							tail = n
-						}
-					}
-					if dv := obj.Get("detachAfterMs"); dv != nil && !goja.IsUndefined(dv) && !goja.IsNull(dv) {
-						if n := int(dv.ToInteger()); n > 0 {
-							detachAfterMs = n
-						}
-					}
-					if gv := obj.Get("grep"); gv != nil && !goja.IsUndefined(gv) && !goja.IsNull(gv) {
-						_, grepRe = parseRegexArg(vm, gv, "sh.run grep")
-					}
-					if pv := obj.Get("print"); pv != nil && !goja.IsUndefined(pv) && !goja.IsNull(pv) {
-						autoPrint = pv.ToBoolean()
-					}
-				} else {
-					panic(vm.NewTypeError("sh.run(command, opts?): second argument must be an options object"))
-				}
-			}
+			opts := parseShellRunOpts(vm, optsVal, "sh.run", true, true)
 			t0 := time.Now()
-			if detachAfterMs > 0 {
+			var code int
+			var stdout, stderr string
+			var timedOut bool
+			if opts.detachAfterMs > 0 {
 				if err := sb.commitStaged(); err != nil {
 					panic(vm.NewGoError(err))
 				}
-				detached, job, code, stdout, stderr, timedOut, err := globalJobs.RunWithDetach(sb.ctx, sb.root, cmdStr, stdinStr, detachAfterMs)
+				var detached bool
+				var job *bgJob
+				var err error
+				detached, job, code, stdout, stderr, timedOut, err = globalJobs.RunWithDetach(sb.ctx, sb.root, cmdStr, opts.stdin, opts.detachAfterMs)
 				if err != nil {
 					panic(vm.NewGoError(err))
 				}
 				if detached {
-					if autoPrint {
+					if opts.autoPrint {
 						sb.out.WriteString(fmt.Sprintf("[detached job #%d] %s\n", job.id, cmdStr))
 					}
 					sb.ledger.recordStep(fmt.Sprintf("sh.run(%q -> detached #%d)", shortStepArg(cmdStr, 40), job.id))
@@ -2754,59 +2834,15 @@ func runCodeExec(req ExecRequest) ExecResult {
 						"elapsedMs": time.Since(t0).Milliseconds(),
 					})
 				}
-				if grepRe != nil || head > 0 || tail > 0 {
-					stdout, _ = filterShellOutput(stdout, grepRe, head, tail)
-					if stderr != "" {
-						filtErr, matchedErr := filterShellOutput(stderr, grepRe, head, tail)
-						if grepRe != nil && code != 0 && matchedErr == 0 {
-							errTail := tail
-							errHead := head
-							if errHead == 0 && errTail == 0 {
-								errTail = 30
-							}
-							stderr, _ = filterShellOutput(stderr, nil, errHead, errTail)
-						} else {
-							stderr = filtErr
-						}
-					}
-				}
-				if autoPrint {
-					if stdout != "" {
-						sb.out.WriteString(strings.TrimRight(stdout, "\n") + "\n")
-					}
-					if stderr != "" {
-						sb.out.WriteString("[stderr]\n" + strings.TrimRight(stderr, "\n") + "\n")
-					}
-					if code != 0 {
-						sb.out.WriteString(fmt.Sprintf("[exit code %d]\n", code))
-					}
-				}
-				sb.ledger.recordStep(fmt.Sprintf("sh.run(%q)", shortStepArg(cmdStr, 40)))
-				return makeShellResultObject(vm, code, stdout, stderr, timedOut, time.Since(t0).Milliseconds())
-			}
-
-			code, stdout, stderr, timedOut, err := sb.runShellCommand(cmdStr, stdinStr)
-			if err != nil {
-				panic(vm.NewGoError(err))
-			}
-			if grepRe != nil || head > 0 || tail > 0 {
-				stdout, _ = filterShellOutput(stdout, grepRe, head, tail)
-				if stderr != "" {
-					filtErr, matchedErr := filterShellOutput(stderr, grepRe, head, tail)
-					if grepRe != nil && code != 0 && matchedErr == 0 {
-						// Preserve bounded stderr on non-zero exit so errors aren't hidden by a stdout grep filter.
-						errTail := tail
-						errHead := head
-						if errHead == 0 && errTail == 0 {
-							errTail = 30
-						}
-						stderr, _ = filterShellOutput(stderr, nil, errHead, errTail)
-					} else {
-						stderr = filtErr
-					}
+			} else {
+				var err error
+				code, stdout, stderr, timedOut, err = sb.runShellCommand(cmdStr, opts.stdin)
+				if err != nil {
+					panic(vm.NewGoError(err))
 				}
 			}
-			if autoPrint {
+			stdout, stderr = filterShellStreams(stdout, stderr, code, opts, true)
+			if opts.autoPrint {
 				if stdout != "" {
 					sb.out.WriteString(strings.TrimRight(stdout, "\n") + "\n")
 				}
@@ -2907,58 +2943,24 @@ func runCodeExec(req ExecRequest) ExecResult {
 				if err := sb.ledger.checkShellQuota(1); err != nil {
 					panic(vm.NewGoError(err))
 				}
-				filterRe := defaultCheckFailRe
-				maxMatches := 50
-				tailLines := 15
-				contextLines := 3
-				stdinStr := ""
-				detachAfterMs := 0
-				if len(call.Arguments) >= 2 && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
-					arg1 := call.Arguments[1]
-					if obj, ok := arg1.(*goja.Object); ok && obj.ClassName() != "RegExp" {
-						if fv := obj.Get("filter"); fv != nil && !goja.IsUndefined(fv) && !goja.IsNull(fv) {
-							_, filterRe = parseRegexArg(vm, fv, "sh.check filter")
-						}
-						if mv := obj.Get("maxMatches"); mv != nil && !goja.IsUndefined(mv) && !goja.IsNull(mv) {
-							if n := int(mv.ToInteger()); n > 0 {
-								maxMatches = n
-							}
-						}
-						if tv := obj.Get("tailLines"); tv != nil && !goja.IsUndefined(tv) && !goja.IsNull(tv) {
-							if n := int(tv.ToInteger()); n >= 0 {
-								tailLines = n
-							}
-						}
-						if cv := obj.Get("contextLines"); cv != nil && !goja.IsUndefined(cv) && !goja.IsNull(cv) {
-							if n := int(cv.ToInteger()); n >= 0 {
-								contextLines = n
-							}
-						}
-						if sv := obj.Get("stdin"); sv != nil && !goja.IsUndefined(sv) && !goja.IsNull(sv) {
-							stdinStr = sv.String()
-						}
-						if dv := obj.Get("detachAfterMs"); dv != nil && !goja.IsUndefined(dv) && !goja.IsNull(dv) {
-							if n := int(dv.ToInteger()); n > 0 {
-								detachAfterMs = n
-							}
-						}
-					} else {
-						_, filterRe = parseRegexArg(vm, arg1, "sh.check filter")
-					}
+				var optsVal goja.Value
+				if len(call.Arguments) >= 2 {
+					optsVal = call.Arguments[1]
 				}
+				opts := parseShellCheckOpts(vm, optsVal, "sh.check", true)
 				cmdStr := call.Arguments[0].String()
 				t0 := time.Now()
 				var code int
 				var stdout, stderr string
 				var timedOut bool
-				if detachAfterMs > 0 {
+				if opts.detachAfterMs > 0 {
 					if err := sb.commitStaged(); err != nil {
 						panic(vm.NewGoError(err))
 					}
 					var detached bool
 					var job *bgJob
 					var err error
-					detached, job, code, stdout, stderr, timedOut, err = globalJobs.RunWithDetach(sb.ctx, sb.root, cmdStr, stdinStr, detachAfterMs)
+					detached, job, code, stdout, stderr, timedOut, err = globalJobs.RunWithDetach(sb.ctx, sb.root, cmdStr, opts.stdin, opts.detachAfterMs)
 					if err != nil {
 						panic(vm.NewGoError(err))
 					}
@@ -2979,12 +2981,12 @@ func runCodeExec(req ExecRequest) ExecResult {
 					}
 				} else {
 					var err error
-					code, stdout, stderr, timedOut, err = sb.runShellCommand(cmdStr, stdinStr)
+					code, stdout, stderr, timedOut, err = sb.runShellCommand(cmdStr, opts.stdin)
 					if err != nil {
 						panic(vm.NewGoError(err))
 					}
 				}
-				chk := distillCheckOutput(code, stdout, stderr, timedOut, filterRe, maxMatches, tailLines, contextLines)
+				chk := distillCheckOutput(code, stdout, stderr, timedOut, opts.filterRe, opts.maxMatches, opts.tailLines, opts.contextLines)
 				if !chk.OK {
 					sb.ledger.recordFailedCheck(cmdStr, chk.Code, chk.TimedOut, chk.failureSummary(), chk.OutputId)
 				}
@@ -3005,48 +3007,20 @@ func runCodeExec(req ExecRequest) ExecResult {
 				if err := sb.ledger.checkShellQuota(len(cmds)); err != nil {
 					panic(vm.NewGoError(err))
 				}
-				stdinStr := ""
-				head, tail := 0, 0
-				var grepRe *regexp.Regexp
-				autoPrint := false
-				if len(call.Arguments) >= 2 && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
-					if obj, ok := call.Arguments[1].(*goja.Object); ok && obj.ClassName() != "RegExp" {
-						if sv := obj.Get("stdin"); sv != nil && !goja.IsUndefined(sv) && !goja.IsNull(sv) {
-							stdinStr = sv.String()
-						}
-						if hv := obj.Get("head"); hv != nil && !goja.IsUndefined(hv) && !goja.IsNull(hv) {
-							if n := int(hv.ToInteger()); n > 0 {
-								head = n
-							}
-						}
-						if tv := obj.Get("tail"); tv != nil && !goja.IsUndefined(tv) && !goja.IsNull(tv) {
-							if n := int(tv.ToInteger()); n > 0 {
-								tail = n
-							}
-						}
-						if gv := obj.Get("grep"); gv != nil && !goja.IsUndefined(gv) && !goja.IsNull(gv) {
-							_, grepRe = parseRegexArg(vm, gv, "sh.parallel grep")
-						}
-						if pv := obj.Get("print"); pv != nil && !goja.IsUndefined(pv) && !goja.IsNull(pv) {
-							autoPrint = pv.ToBoolean()
-						}
-					}
+				var optsVal goja.Value
+				if len(call.Arguments) >= 2 {
+					optsVal = call.Arguments[1]
 				}
+				opts := parseShellRunOpts(vm, optsVal, "sh.parallel", false, false)
 				if err := sb.commitStaged(); err != nil {
 					panic(vm.NewGoError(err))
 				}
-				rawResults := runParallelCommands(sb.ctx, sb.root, cmds, stdinStr)
+				rawResults := runParallelCommands(sb.ctx, sb.root, cmds, opts.stdin)
 				sb.ledger.recordStep(fmt.Sprintf("sh.parallel(%d cmds)", len(cmds)))
 				outArr := make([]goja.Value, len(rawResults))
 				for i, r := range rawResults {
-					outStr, errStr := r.stdout, r.stderr
-					if grepRe != nil || head > 0 || tail > 0 {
-						outStr, _ = filterShellOutput(outStr, grepRe, head, tail)
-						if errStr != "" {
-							errStr, _ = filterShellOutput(errStr, grepRe, head, tail)
-						}
-					}
-					if autoPrint {
+					outStr, errStr := filterShellStreams(r.stdout, r.stderr, r.code, opts, false)
+					if opts.autoPrint {
 						sb.out.WriteString(fmt.Sprintf("[%d: %s -> code=%d]\n", i, r.cmd, r.code))
 						if outStr != "" {
 							sb.out.WriteString(strings.TrimRight(outStr, "\n") + "\n")
@@ -3073,47 +3047,19 @@ func runCodeExec(req ExecRequest) ExecResult {
 				if err := sb.ledger.checkShellQuota(len(cmds)); err != nil {
 					panic(vm.NewGoError(err))
 				}
-				filterRe := defaultCheckFailRe
-				maxMatches := 50
-				tailLines := 15
-				contextLines := 3
-				stdinStr := ""
-				if len(call.Arguments) >= 2 && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
-					arg1 := call.Arguments[1]
-					if obj, ok := arg1.(*goja.Object); ok && obj.ClassName() != "RegExp" {
-						if fv := obj.Get("filter"); fv != nil && !goja.IsUndefined(fv) && !goja.IsNull(fv) {
-							_, filterRe = parseRegexArg(vm, fv, "sh.checkAll filter")
-						}
-						if mv := obj.Get("maxMatches"); mv != nil && !goja.IsUndefined(mv) && !goja.IsNull(mv) {
-							if n := int(mv.ToInteger()); n > 0 {
-								maxMatches = n
-							}
-						}
-						if tv := obj.Get("tailLines"); tv != nil && !goja.IsUndefined(tv) && !goja.IsNull(tv) {
-							if n := int(tv.ToInteger()); n >= 0 {
-								tailLines = n
-							}
-						}
-						if cv := obj.Get("contextLines"); cv != nil && !goja.IsUndefined(cv) && !goja.IsNull(cv) {
-							if n := int(cv.ToInteger()); n >= 0 {
-								contextLines = n
-							}
-						}
-						if sv := obj.Get("stdin"); sv != nil && !goja.IsUndefined(sv) && !goja.IsNull(sv) {
-							stdinStr = sv.String()
-						}
-					} else {
-						_, filterRe = parseRegexArg(vm, arg1, "sh.checkAll filter")
-					}
+				var optsVal goja.Value
+				if len(call.Arguments) >= 2 {
+					optsVal = call.Arguments[1]
 				}
+				opts := parseShellCheckOpts(vm, optsVal, "sh.checkAll", false)
 				if err := sb.commitStaged(); err != nil {
 					panic(vm.NewGoError(err))
 				}
-				rawResults := runParallelCommands(sb.ctx, sb.root, cmds, stdinStr)
+				rawResults := runParallelCommands(sb.ctx, sb.root, cmds, opts.stdin)
 				results := make([]map[string]any, len(rawResults))
 				passedCount, failedCount := 0, 0
 				for i, r := range rawResults {
-					chk := distillCheckOutput(r.code, r.stdout, r.stderr, r.timedOut, filterRe, maxMatches, tailLines, contextLines)
+					chk := distillCheckOutput(r.code, r.stdout, r.stderr, r.timedOut, opts.filterRe, opts.maxMatches, opts.tailLines, opts.contextLines)
 					if chk.OK {
 						passedCount++
 					} else {
