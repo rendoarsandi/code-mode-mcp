@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -277,5 +280,114 @@ func TestLiveRunnerStripsCwdFromSchemaAndArgs(t *testing.T) {
 	}
 	if !strings.Contains(client.seenToolOut, "canary=false,gomod=true") {
 		t.Fatalf("expected stripped cwd call to execute in fixture repo (canary=false,gomod=true), got: %s", client.seenToolOut)
+	}
+}
+
+func TestGeminiClientSendsAPIKeyHeader(t *testing.T) {
+	t.Run("sets header and omits query parameter", func(t *testing.T) {
+		const apiKey = "TEST_GEMINI_SECRET_KEY_1234"
+		var gotHeader string
+		var gotPath string
+		var gotRawQuery string
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotHeader = r.Header.Get("x-goog-api-key")
+			gotPath = r.URL.Path
+			gotRawQuery = r.URL.RawQuery
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}`))
+		}))
+		defer srv.Close()
+
+		client := &geminiClient{
+			baseURL: srv.URL,
+			apiKey:  apiKey,
+			model:   "gemini-test",
+		}
+		resp, err := client.Chat(context.Background(), []LLMMessage{{Role: "user", Content: "hi"}}, nil)
+		if err != nil {
+			t.Fatalf("Chat failed: %v", err)
+		}
+		if resp.Content != "ok" {
+			t.Fatalf("expected content 'ok', got %q", resp.Content)
+		}
+		if gotHeader != apiKey {
+			t.Fatalf("expected x-goog-api-key header %q, got %q", apiKey, gotHeader)
+		}
+		if gotPath != "/models/gemini-test:generateContent" {
+			t.Fatalf("expected path /models/gemini-test:generateContent, got %q", gotPath)
+		}
+		if gotRawQuery != "" {
+			t.Fatalf("expected empty query string (no ?key=), got %q", gotRawQuery)
+		}
+	})
+
+	t.Run("omits header when api key is empty", func(t *testing.T) {
+		var hasHeader bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, hasHeader = r.Header["X-Goog-Api-Key"]
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}`))
+		}))
+		defer srv.Close()
+
+		client := &geminiClient{
+			baseURL: srv.URL,
+			apiKey:  "",
+			model:   "gemini-test",
+		}
+		if _, err := client.Chat(context.Background(), []LLMMessage{{Role: "user", Content: "hi"}}, nil); err != nil {
+			t.Fatalf("Chat failed: %v", err)
+		}
+		if hasHeader {
+			t.Fatalf("expected x-goog-api-key header to be omitted when apiKey is empty")
+		}
+	})
+}
+
+func TestGeminiClientTransportErrorRedactsAPIKey(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	const apiKey = "INERT_GEMINI_API_KEY_MARKER_7391"
+	const querySecret = "CUSTOM_QUERY_SECRET_9876"
+
+	cases := []struct {
+		name    string
+		baseURL string
+	}{
+		{
+			name:    "plain base URL",
+			baseURL: "http://" + addr,
+		},
+		{
+			name:    "base URL with query secrets",
+			baseURL: "http://" + addr + "?key=" + apiKey + "&token=" + querySecret,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &geminiClient{
+				baseURL: tc.baseURL,
+				apiKey:  apiKey,
+				model:   "gemini-test",
+			}
+			_, err := client.Chat(context.Background(), []LLMMessage{{Role: "user", Content: "hi"}}, nil)
+			if err == nil {
+				t.Fatalf("expected transport error against closed listener")
+			}
+			msg := err.Error()
+			if strings.Contains(msg, apiKey) {
+				t.Fatalf("transport error leaked apiKey: %s", msg)
+			}
+			if strings.Contains(msg, querySecret) {
+				t.Fatalf("transport error leaked query secret: %s", msg)
+			}
+		})
 	}
 }

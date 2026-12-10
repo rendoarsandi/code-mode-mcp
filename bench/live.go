@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -60,29 +62,29 @@ type LLMClient interface {
 // LiveRunRecord captures all accuracy and token telemetry for one (task, arm) run.
 // Shared between the headless CLI live runner and the zero-API-key MCP harness.
 type LiveRunRecord struct {
-	RunID                 string      `json:"runId"`
-	Source                string      `json:"source"` // "mcp" or "cli"
-	Label                 string      `json:"label,omitempty"`
-	Model                 string      `json:"model,omitempty"`
-	TaskID                string      `json:"taskId"`
-	TaskTitle             string      `json:"taskTitle"`
-	Arm                   string      `json:"arm"` // "native", "hybrid", "codemode"
-	StartedAt             string      `json:"startedAt"`
-	CompletedAt           string      `json:"completedAt"`
-	DurationMs            int64       `json:"durationMs"`
-	Turns                 int         `json:"turns"`
-	ToolCalls             int         `json:"toolCalls"`
-	ToolErrors            int         `json:"toolErrors"`
-	NativeToolCalls       int         `json:"nativeToolCalls"`
-	CodeModeToolCalls     int         `json:"codeModeToolCalls"`
-	ArgEstTokens          int         `json:"argEstTokens"`          // Estimated tokens in tool-call arguments (output proxy)
-	ResultEstTokens       int         `json:"resultEstTokens"`       // Estimated tokens in tool outputs (context payload)
-	CumulativeEstTokens   int         `json:"cumulativeEstTokens"`   // Estimated cumulative multi-turn prompt tokens
-	ExactInputTokens      int         `json:"exactInputTokens"`      // Exact API/host-reported input tokens (0 if unavailable)
-	ExactCachedTokens     int         `json:"exactCachedTokens"`     // Exact API/host-reported cached input tokens
-	ExactOutputTokens     int         `json:"exactOutputTokens"`     // Exact API/host-reported output tokens
-	Grade                 GradeResult `json:"grade"`
-	FinalAnswerPreview    string      `json:"finalAnswerPreview,omitempty"`
+	RunID               string      `json:"runId"`
+	Source              string      `json:"source"` // "mcp" or "cli"
+	Label               string      `json:"label,omitempty"`
+	Model               string      `json:"model,omitempty"`
+	TaskID              string      `json:"taskId"`
+	TaskTitle           string      `json:"taskTitle"`
+	Arm                 string      `json:"arm"` // "native", "hybrid", "codemode"
+	StartedAt           string      `json:"startedAt"`
+	CompletedAt         string      `json:"completedAt"`
+	DurationMs          int64       `json:"durationMs"`
+	Turns               int         `json:"turns"`
+	ToolCalls           int         `json:"toolCalls"`
+	ToolErrors          int         `json:"toolErrors"`
+	NativeToolCalls     int         `json:"nativeToolCalls"`
+	CodeModeToolCalls   int         `json:"codeModeToolCalls"`
+	ArgEstTokens        int         `json:"argEstTokens"`        // Estimated tokens in tool-call arguments (output proxy)
+	ResultEstTokens     int         `json:"resultEstTokens"`     // Estimated tokens in tool outputs (context payload)
+	CumulativeEstTokens int         `json:"cumulativeEstTokens"` // Estimated cumulative multi-turn prompt tokens
+	ExactInputTokens    int         `json:"exactInputTokens"`    // Exact API/host-reported input tokens (0 if unavailable)
+	ExactCachedTokens   int         `json:"exactCachedTokens"`   // Exact API/host-reported cached input tokens
+	ExactOutputTokens   int         `json:"exactOutputTokens"`   // Exact API/host-reported output tokens
+	Grade               GradeResult `json:"grade"`
+	FinalAnswerPreview  string      `json:"finalAnswerPreview,omitempty"`
 }
 
 // LiveConfig configures a headless CLI live A/B benchmark run.
@@ -796,6 +798,39 @@ type geminiClient struct {
 	model   string
 }
 
+func sanitizeTransportError(err error, apiKey string) error {
+	if err == nil {
+		return nil
+	}
+	var uerr *url.Error
+	if errors.As(err, &uerr) {
+		sanitizedURL := uerr.URL
+		if parsed, parseErr := url.Parse(sanitizedURL); parseErr == nil {
+			parsed.RawQuery = ""
+			parsed.User = nil
+			sanitizedURL = parsed.String()
+		} else if idx := strings.IndexByte(sanitizedURL, '?'); idx >= 0 {
+			sanitizedURL = sanitizedURL[:idx]
+		}
+		if apiKey != "" {
+			sanitizedURL = strings.ReplaceAll(sanitizedURL, apiKey, "[REDACTED]")
+		}
+		cleaned := &url.Error{
+			Op:  uerr.Op,
+			URL: sanitizedURL,
+			Err: uerr.Err,
+		}
+		if apiKey != "" && strings.Contains(cleaned.Error(), apiKey) {
+			return fmt.Errorf("%s", strings.ReplaceAll(cleaned.Error(), apiKey, "[REDACTED]"))
+		}
+		return cleaned
+	}
+	if apiKey != "" && strings.Contains(err.Error(), apiKey) {
+		return fmt.Errorf("%s", strings.ReplaceAll(err.Error(), apiKey, "[REDACTED]"))
+	}
+	return err
+}
+
 func (c *geminiClient) Chat(ctx context.Context, msgs []LLMMessage, tools []ToolDef) (LLMResponse, error) {
 	var sysText string
 	var contents []map[string]any
@@ -841,15 +876,18 @@ func (c *geminiClient) Chat(ctx context.Context, msgs []LLMMessage, tools []Tool
 		payload["systemInstruction"] = map[string]any{"parts": []map[string]any{{"text": sysText}}}
 	}
 	body, _ := json.Marshal(payload)
-	url := fmt.Sprintf("%s/models/%s:generateContent?key=%s", c.baseURL, c.model, c.apiKey)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	reqURL := fmt.Sprintf("%s/models/%s:generateContent", c.baseURL, c.model)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(body))
 	if err != nil {
-		return LLMResponse{}, err
+		return LLMResponse{}, sanitizeTransportError(err, c.apiKey)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if c.apiKey != "" {
+		req.Header.Set("x-goog-api-key", c.apiKey)
+	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return LLMResponse{}, err
+		return LLMResponse{}, sanitizeTransportError(err, c.apiKey)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
