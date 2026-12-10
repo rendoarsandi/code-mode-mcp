@@ -207,3 +207,232 @@ func TestRunCodeExecUnconfinedBackwardCompat(t *testing.T) {
 		t.Fatalf("r2 failed: err=%q res=%v", r2.Error, r2.Result)
 	}
 }
+
+func TestRunCodeExecGitCeilingContainment(t *testing.T) {
+	setConfiguredRoot("")
+	setServerDefaultCwd("")
+	t.Cleanup(func() {
+		setConfiguredRoot("")
+		setServerDefaultCwd("")
+	})
+
+	parentRepo := t.TempDir()
+	runGitHelper(t, parentRepo, "init")
+	const secretMarker = "SECRET_OUTSIDE_MARKER_12345"
+	if err := os.WriteFile(filepath.Join(parentRepo, "outside-marker.txt"), []byte(secretMarker+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitHelper(t, parentRepo, "add", "outside-marker.txt")
+	runGitHelper(t, parentRepo, "commit", "-m", "Add outside marker")
+
+	allowed := filepath.Join(parentRepo, "allowed-workspace")
+	nested := filepath.Join(allowed, "nested")
+	if err := os.MkdirAll(nested, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(allowed, "inside.txt"), []byte("inside\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	linkParent := t.TempDir()
+	allowedLink := filepath.Join(linkParent, "workspace-link")
+	if err := os.Symlink(allowed, allowedLink); err != nil {
+		t.Fatal(err)
+	}
+
+	// Inherited GIT_CEILING_DIRECTORIES must be stripped so it cannot weaken containment.
+	t.Setenv("GIT_CEILING_DIRECTORIES", filepath.Dir(parentRepo))
+
+	modes := []struct {
+		name           string
+		configuredRoot string
+		envCwd         string
+	}{
+		{name: "configured_root", configuredRoot: allowed, envCwd: ""},
+		{name: "env_code_mode_cwd", configuredRoot: "", envCwd: allowed},
+		{name: "symlink_configured_root", configuredRoot: allowedLink, envCwd: ""},
+	}
+
+	gitCalls := []struct {
+		name string
+		code string
+	}{
+		{name: "git.show", code: `git.show("HEAD:outside-marker.txt")`},
+		{name: "git.status", code: `git.status()`},
+		{name: "git.diff", code: `git.diff()`},
+		{name: "git.log", code: `git.log()`},
+	}
+
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Setenv("CODE_MODE_CWD", mode.envCwd)
+			for _, cwd := range []string{"", nested} {
+				for _, ro := range []bool{true, false} {
+					for _, gc := range gitCalls {
+						res := runCodeExec(ExecRequest{
+							ConfiguredRoot: mode.configuredRoot,
+							Cwd:            cwd,
+							ReadOnly:       ro,
+							Code:           gc.code,
+						})
+						if res.Error == "" || !strings.Contains(strings.ToLower(res.Error), "not a git repository") {
+							t.Fatalf("%s (cwd=%q readOnly=%v): expected 'not a git repository' error, got err=%q stdout=%q res=%v",
+								gc.name, cwd, ro, res.Error, res.Stdout, res.Result)
+						}
+						if strings.Contains(res.Error, secretMarker) || strings.Contains(res.Stdout, secretMarker) {
+							t.Fatalf("%s (cwd=%q readOnly=%v): leaked parent repo secret marker", gc.name, cwd, ro)
+						}
+					}
+				}
+			}
+		})
+	}
+
+	// Unconfined mode (no ConfiguredRoot / CODE_MODE_CWD) still bounds git discovery to s.root.
+	t.Run("unconfined_bounds_to_cwd", func(t *testing.T) {
+		t.Setenv("CODE_MODE_CWD", "")
+		res := runCodeExec(ExecRequest{
+			Cwd:      allowed,
+			ReadOnly: true,
+			Code:     `git.show("HEAD:outside-marker.txt")`,
+		})
+		if res.Error == "" || !strings.Contains(strings.ToLower(res.Error), "not a git repository") {
+			t.Fatalf("expected 'not a git repository' error in unconfined subdir, got err=%q stdout=%q res=%v",
+				res.Error, res.Stdout, res.Result)
+		}
+	})
+}
+
+func TestRunCodeExecGitAllowedInsideWorkspaceRoot(t *testing.T) {
+	setConfiguredRoot("")
+	setServerDefaultCwd("")
+	t.Cleanup(func() {
+		setConfiguredRoot("")
+		setServerDefaultCwd("")
+	})
+
+	// Case 1: Repository rooted AT configuredRoot, queried from root and from a nested subdirectory.
+	workspaceRepo := t.TempDir()
+	runGitHelper(t, workspaceRepo, "init")
+	if err := os.WriteFile(filepath.Join(workspaceRepo, "inside.txt"), []byte("inside-content\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(workspaceRepo, "sub", "dir")
+	if err := os.MkdirAll(sub, 0755); err != nil {
+		t.Fatal(err)
+	}
+	runGitHelper(t, workspaceRepo, "add", "inside.txt")
+	runGitHelper(t, workspaceRepo, "commit", "-m", "Initial inside commit")
+
+	for _, mode := range []string{"configured_root", "env_code_mode_cwd"} {
+		t.Run("repo_at_root_"+mode, func(t *testing.T) {
+			var cfgRoot string
+			if mode == "configured_root" {
+				cfgRoot = workspaceRepo
+				t.Setenv("CODE_MODE_CWD", "")
+			} else {
+				t.Setenv("CODE_MODE_CWD", workspaceRepo)
+			}
+			for _, cwd := range []string{"", sub} {
+				for _, ro := range []bool{true, false} {
+					res := runCodeExec(ExecRequest{
+						ConfiguredRoot: cfgRoot,
+						Cwd:            cwd,
+						ReadOnly:       ro,
+						Code:           `({ status: git.status(), show: git.show("HEAD:inside.txt"), log: git.log(1) })`,
+					})
+					if res.Error != "" {
+						t.Fatalf("cwd=%q readOnly=%v: expected git commands to succeed, got err=%q", cwd, ro, res.Error)
+					}
+					m, ok := res.Result.(map[string]any)
+					if !ok {
+						t.Fatalf("expected map result, got %T", res.Result)
+					}
+					if got, _ := m["show"].(string); !strings.Contains(got, "inside-content") {
+						t.Fatalf("expected inside-content from git.show, got %q", got)
+					}
+					if got, _ := m["log"].(string); !strings.Contains(got, "Initial inside commit") {
+						t.Fatalf("expected commit message from git.log, got %q", got)
+					}
+				}
+			}
+		})
+	}
+
+	// Case 2: Repository rooted INSIDE configuredRoot (nested repo).
+	outerWorkspace := t.TempDir()
+	childRepo := filepath.Join(outerWorkspace, "child-repo")
+	if err := os.MkdirAll(childRepo, 0755); err != nil {
+		t.Fatal(err)
+	}
+	runGitHelper(t, childRepo, "init")
+	if err := os.WriteFile(filepath.Join(childRepo, "child.txt"), []byte("child-content\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitHelper(t, childRepo, "add", "child.txt")
+	runGitHelper(t, childRepo, "commit", "-m", "Child repo commit")
+
+	t.Setenv("CODE_MODE_CWD", "")
+	res := runCodeExec(ExecRequest{
+		ConfiguredRoot: outerWorkspace,
+		Cwd:            childRepo,
+		ReadOnly:       true,
+		Code:           `git.show("HEAD:child.txt")`,
+	})
+	if res.Error != "" {
+		t.Fatalf("nested child repo failed: err=%q", res.Error)
+	}
+	if got, _ := res.Result.(string); !strings.Contains(got, "child-content") {
+		t.Fatalf("expected child-content from nested repo, got %q", got)
+	}
+}
+
+func TestFindGitConfigPathsAndGitSafeEnvCeiling(t *testing.T) {
+	parentRepo := t.TempDir()
+	runGitHelper(t, parentRepo, "init")
+	allowed := filepath.Join(parentRepo, "allowed")
+	nested := filepath.Join(allowed, "nested")
+	outside := filepath.Join(t.TempDir(), "other")
+	for _, d := range []string{nested, outside} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Must not walk above allowed to find parentRepo/.git/config.
+	if got := findGitConfigPaths(allowed, allowed); len(got) != 0 {
+		t.Fatalf("expected no config paths at allowed boundary, got %v", got)
+	}
+	if got := findGitConfigPaths(nested, allowed); len(got) != 0 {
+		t.Fatalf("expected no config paths from nested subdir bounded at allowed, got %v", got)
+	}
+	// Defensive: startDir outside boundaryRoot returns nil.
+	if got := findGitConfigPaths(outside, allowed); len(got) != 0 {
+		t.Fatalf("expected no config paths when startDir is outside boundaryRoot, got %v", got)
+	}
+	// When boundaryRoot is parentRepo, walking from nested finds parentRepo/.git/config.
+	if got := findGitConfigPaths(nested, parentRepo); len(got) == 0 {
+		t.Fatalf("expected parentRepo config paths when boundaryRoot is parentRepo, got nil")
+	}
+
+	// gitSafeEnv strips inherited GIT_CEILING_DIRECTORIES and sets ceilingDir when non-empty.
+	t.Setenv("GIT_CEILING_DIRECTORIES", "/should/be/stripped")
+	envWithCeiling := gitSafeEnv(nil, "/expected/ceiling")
+	var ceilingVals []string
+	for _, kv := range envWithCeiling {
+		if strings.HasPrefix(kv, "GIT_CEILING_DIRECTORIES=") {
+			ceilingVals = append(ceilingVals, kv)
+		}
+	}
+	if len(ceilingVals) != 1 || ceilingVals[0] != "GIT_CEILING_DIRECTORIES=/expected/ceiling" {
+		t.Fatalf("expected single GIT_CEILING_DIRECTORIES=/expected/ceiling, got %v", ceilingVals)
+	}
+
+	// When ceilingDir is empty (e.g. filesystem root '/'), GIT_CEILING_DIRECTORIES is omitted.
+	envWithoutCeiling := gitSafeEnv(nil, "")
+	for _, kv := range envWithoutCeiling {
+		if strings.HasPrefix(kv, "GIT_CEILING_DIRECTORIES=") {
+			t.Fatalf("expected GIT_CEILING_DIRECTORIES to be omitted when ceilingDir is empty, got %q", kv)
+		}
+	}
+}

@@ -446,7 +446,7 @@ func TestGitConfigIncludeDepthNeutralizesDepth9And10(t *testing.T) {
 			writeGitIncludeChain(t, filepath.Join(repo, ".git"), depth, leafCfg)
 			runGitHelper(t, repo, "config", "include.path", "c1.cfg")
 
-			overrides, err := collectDangerousGitConfigOverrides(repo)
+			overrides, err := collectDangerousGitConfigOverrides(repo, repo)
 			if err != nil {
 				t.Fatalf("collectDangerousGitConfigOverrides(depth=%d) unexpected error: %v", depth, err)
 			}
@@ -510,7 +510,7 @@ func TestGitConfigIncludeDepthFailsClosedOnOverflow(t *testing.T) {
 	writeGitIncludeChain(t, filepath.Join(repo, ".git"), maxGitConfigIncludeDepth+1, leafCfg)
 	runGitHelper(t, repo, "config", "include.path", "c1.cfg")
 
-	if _, err := collectDangerousGitConfigOverrides(repo); err == nil || !strings.Contains(err.Error(), "include depth") {
+	if _, err := collectDangerousGitConfigOverrides(repo, repo); err == nil || !strings.Contains(err.Error(), "include depth") {
 		t.Fatalf("expected include depth error, got: %v", err)
 	}
 
@@ -552,7 +552,7 @@ func TestGitConfigIncludeCyclesAndMissingTargets(t *testing.T) {
 	}
 	runGitHelper(t, repo, "config", "include.path", "c1.cfg")
 
-	overrides, err := collectDangerousGitConfigOverrides(repo)
+	overrides, err := collectDangerousGitConfigOverrides(repo, repo)
 	if err != nil {
 		t.Fatalf("expected cyclic and missing includes within limit to succeed, got error: %v", err)
 	}
