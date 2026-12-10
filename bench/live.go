@@ -223,7 +223,8 @@ func runSingleLiveTask(ctx context.Context, cfg LiveConfig, client LLMClient, ta
 					out = "error: code-mode tools are disabled in this arm"
 					isErr = true
 				} else {
-					res, callErr := mcpClient.CallTool(tc.Name, tc.Args)
+					fwdArgs := stripCwdArg(tc.Args)
+					res, callErr := mcpClient.CallTool(tc.Name, fwdArgs)
 					if callErr != nil {
 						out = "error: " + callErr.Error()
 						isErr = true
@@ -287,10 +288,53 @@ func buildArmTools(arm string, mcpClient *MCPClient) ([]ToolDef, error) {
 			if name == "code_api" {
 				continue // skip optional helper doc tool from default schema overhead
 			}
+			schema = stripCwdFromSchema(schema)
 			tools = append(tools, ToolDef{Name: name, Description: desc, Parameters: schema})
 		}
 	}
 	return tools, nil
+}
+
+func stripCwdArg(args map[string]any) map[string]any {
+	fwdArgs := make(map[string]any, len(args))
+	for k, v := range args {
+		if k == "cwd" {
+			continue // always jail to isolated run workspace
+		}
+		fwdArgs[k] = v
+	}
+	return fwdArgs
+}
+
+func stripCwdFromSchema(schema map[string]any) map[string]any {
+	if schema == nil {
+		return nil
+	}
+	out := make(map[string]any, len(schema))
+	for k, v := range schema {
+		out[k] = v
+	}
+	if props, ok := schema["properties"].(map[string]any); ok {
+		newProps := make(map[string]any, len(props))
+		for k, v := range props {
+			if k == "cwd" {
+				continue
+			}
+			newProps[k] = v
+		}
+		out["properties"] = newProps
+	}
+	if req, ok := schema["required"].([]any); ok {
+		newReq := make([]any, 0, len(req))
+		for _, r := range req {
+			if s, ok := r.(string); ok && s == "cwd" {
+				continue
+			}
+			newReq = append(newReq, r)
+		}
+		out["required"] = newReq
+	}
+	return out
 }
 
 func buildLLMClient(cfg LiveConfig, taskID, arm string) (LLMClient, error) {

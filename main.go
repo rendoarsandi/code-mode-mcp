@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 )
@@ -362,8 +361,10 @@ func formatExecResult(res ExecResult) string {
 }
 
 var (
-	serverDefaultCwdMu sync.RWMutex
-	serverDefaultCwd   string
+	serverDefaultCwdMu   sync.RWMutex
+	serverDefaultCwd     string
+	serverReadDefaultCwd string
+	serverConfiguredRoot string
 )
 
 func getServerDefaultCwd() string {
@@ -375,6 +376,36 @@ func getServerDefaultCwd() string {
 func setServerDefaultCwd(dir string) {
 	serverDefaultCwdMu.Lock()
 	serverDefaultCwd = dir
+	if dir == "" {
+		serverReadDefaultCwd = ""
+	}
+	serverDefaultCwdMu.Unlock()
+}
+
+func getServerReadDefaultCwd() string {
+	serverDefaultCwdMu.RLock()
+	defer serverDefaultCwdMu.RUnlock()
+	if serverReadDefaultCwd != "" {
+		return serverReadDefaultCwd
+	}
+	return serverDefaultCwd
+}
+
+func setServerReadDefaultCwd(dir string) {
+	serverDefaultCwdMu.Lock()
+	serverReadDefaultCwd = dir
+	serverDefaultCwdMu.Unlock()
+}
+
+func getConfiguredRoot() string {
+	serverDefaultCwdMu.RLock()
+	defer serverDefaultCwdMu.RUnlock()
+	return serverConfiguredRoot
+}
+
+func setConfiguredRoot(dir string) {
+	serverDefaultCwdMu.Lock()
+	serverConfiguredRoot = dir
 	serverDefaultCwdMu.Unlock()
 }
 
@@ -434,10 +465,11 @@ func handleRPC(req rpcRequest) *rpcResponse {
 			execReq.ReadOnly = true
 			execReq.DryRun = false
 			execReq.AllowShell = &allowFalse
-			execReq.FallbackCwd = getServerDefaultCwd()
+			execReq.ConfiguredRoot = getConfiguredRoot()
+			execReq.FallbackCwd = getServerReadDefaultCwd()
 			execRes := runCodeExec(execReq)
 			if strings.TrimSpace(execReq.Cwd) != "" && execRes.resolvedCwd != "" {
-				setServerDefaultCwd(execRes.resolvedCwd)
+				setServerReadDefaultCwd(execRes.resolvedCwd)
 			}
 			isErr := execRes.Error != ""
 			return &rpcResponse{
@@ -455,6 +487,7 @@ func handleRPC(req rpcRequest) *rpcResponse {
 					return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "invalid arguments: " + err.Error()}}
 				}
 			}
+			execReq.ConfiguredRoot = getConfiguredRoot()
 			execReq.FallbackCwd = getServerDefaultCwd()
 			execRes := runCodeExec(execReq)
 			if strings.TrimSpace(execReq.Cwd) != "" && execRes.resolvedCwd != "" {
@@ -509,17 +542,20 @@ func serveStdio(r io.Reader, w io.Writer) error {
 func main() {
 	cwdFlag := flag.String("cwd", "", "default workspace root directory")
 	flag.Parse()
-	if flagCwd := strings.TrimSpace(*cwdFlag); flagCwd != "" {
-		abs, err := filepath.Abs(flagCwd)
+	configuredCwd := strings.TrimSpace(*cwdFlag)
+	cwdSource := "-cwd"
+	if configuredCwd == "" {
+		configuredCwd = strings.TrimSpace(os.Getenv("CODE_MODE_CWD"))
+		cwdSource = "CODE_MODE_CWD"
+	}
+	if configuredCwd != "" {
+		resolved, err := resolveCanonicalDir(configuredCwd)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "code-mode-mcp invalid -cwd: %v\n", err)
+			fmt.Fprintf(os.Stderr, "code-mode-mcp invalid %s: %v\n", cwdSource, err)
 			os.Exit(1)
 		}
-		if st, err := os.Stat(abs); err != nil || !st.IsDir() {
-			fmt.Fprintf(os.Stderr, "code-mode-mcp -cwd does not exist or is not a directory: %s\n", abs)
-			os.Exit(1)
-		}
-		setServerDefaultCwd(abs)
+		setConfiguredRoot(resolved)
+		setServerDefaultCwd(resolved)
 	}
 	if err := serveStdio(os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintf(os.Stderr, "code-mode-mcp fatal: %v\n", err)

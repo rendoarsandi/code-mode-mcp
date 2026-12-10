@@ -1019,12 +1019,20 @@ export const helper = () => 42;
 }
 
 func TestMCPStickyDefaultCwd(t *testing.T) {
+	setConfiguredRoot("")
 	setServerDefaultCwd("")
-	t.Cleanup(func() { setServerDefaultCwd("") })
+	t.Cleanup(func() {
+		setConfiguredRoot("")
+		setServerDefaultCwd("")
+	})
 
 	dir1 := t.TempDir()
 	dir2 := t.TempDir()
 	dirEnv := t.TempDir()
+	subDir := filepath.Join(dirEnv, "sub")
+	if err := os.MkdirAll(subDir, 0755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(dir1, "where.txt"), []byte("from-dir1"), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -1034,38 +1042,133 @@ func TestMCPStickyDefaultCwd(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dirEnv, "where.txt"), []byte("from-env"), 0644); err != nil {
 		t.Fatal(err)
 	}
-
-	// 1. CODE_MODE_CWD acts as fallback when neither serverDefaultCwd nor request cwd is set
-	t.Setenv("CODE_MODE_CWD", dirEnv)
-	envInput := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_read","arguments":{"code":"fs.read('where.txt')"}}}` + "\n"
-	var envOut bytes.Buffer
-	if err := serveStdio(strings.NewReader(envInput), &envOut); err != nil {
+	if err := os.WriteFile(filepath.Join(subDir, "where.txt"), []byte("from-sub"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(envOut.String(), "from-env") || strings.Contains(envOut.String(), `"isError":true`) {
-		t.Fatalf("expected CODE_MODE_CWD fallback to read from-env, got: %s", envOut.String())
+	escapeLink := filepath.Join(dirEnv, "escape-link")
+	if err := os.Symlink(dir1, escapeLink); err != nil {
+		t.Fatal(err)
 	}
 
-	// 2. Explicit cwd on code_read becomes server-level sticky default for subsequent calls omitting cwd
+	// 1. CODE_MODE_CWD acts as both default and enforced workspace boundary
+	t.Run("enforced_code_mode_cwd", func(t *testing.T) {
+		setConfiguredRoot("")
+		setServerDefaultCwd("")
+		t.Setenv("CODE_MODE_CWD", dirEnv)
+
+		traversal := filepath.Join(dirEnv, "..", filepath.Base(dir1))
+		input := strings.Join([]string{
+			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_read","arguments":{"code":"fs.read('where.txt')"}}}`,
+			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"code_read","arguments":{"cwd":` + mustJSON(dir1) + `,"code":"fs.read('where.txt')"}}}`,
+			`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"code_exec","arguments":{"cwd":` + mustJSON(traversal) + `,"code":"fs.read('where.txt')"}}}`,
+			`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"code_read","arguments":{"cwd":` + mustJSON(escapeLink) + `,"code":"fs.read('where.txt')"}}}`,
+			`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"code_read","arguments":{"cwd":` + mustJSON(subDir) + `,"code":"fs.read('where.txt')"}}}`,
+			`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"code_exec","arguments":{"code":"fs.read('where.txt')"}}}`,
+		}, "\n") + "\n"
+		var out bytes.Buffer
+		if err := serveStdio(strings.NewReader(input), &out); err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+		if len(lines) != 6 {
+			t.Fatalf("expected 6 responses, got %d: %s", len(lines), out.String())
+		}
+		if !strings.Contains(lines[0], "from-env") || strings.Contains(lines[0], `"isError":true`) {
+			t.Fatalf("expected CODE_MODE_CWD fallback to read from-env, got: %s", lines[0])
+		}
+		for i, label := range []string{"external dir", "traversal", "symlink escape"} {
+			line := lines[i+1]
+			if !strings.Contains(line, `"isError":true`) || !strings.Contains(line, "escapes configured workspace root") || strings.Contains(line, "from-dir1") {
+				t.Fatalf("expected %s to be rejected without leaking content, got: %s", label, line)
+			}
+		}
+		if !strings.Contains(lines[4], "from-sub") || strings.Contains(lines[4], `"isError":true`) {
+			t.Fatalf("expected subdirectory inside CODE_MODE_CWD to succeed, got: %s", lines[4])
+		}
+		if !strings.Contains(lines[5], "from-env") || strings.Contains(lines[5], `"isError":true`) {
+			t.Fatalf("expected code_read subdirectory cwd NOT to mutate code_exec default cwd, got: %s", lines[5])
+		}
+	})
+
+	// 2. Unconfined mode: code_read sticky cwd is isolated from code_exec default cwd
+	t.Run("unconfined_read_isolated_from_exec", func(t *testing.T) {
+		setConfiguredRoot("")
+		setServerDefaultCwd("")
+		t.Setenv("CODE_MODE_CWD", "")
+
+		input := strings.Join([]string{
+			`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"code_exec","arguments":{"cwd":` + mustJSON(dir2) + `,"code":"fs.read('where.txt')"}}}`,
+			`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"code_read","arguments":{"cwd":` + mustJSON(dir1) + `,"code":"fs.read('where.txt')"}}}`,
+			`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"code_exec","arguments":{"code":"fs.read('where.txt')"}}}`,
+			`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"code_read","arguments":{"code":"fs.read('where.txt')"}}}`,
+		}, "\n") + "\n"
+		var out bytes.Buffer
+		if err := serveStdio(strings.NewReader(input), &out); err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+		if len(lines) != 4 {
+			t.Fatalf("expected 4 responses, got %d: %s", len(lines), out.String())
+		}
+		if !strings.Contains(lines[0], "from-dir2") || !strings.Contains(lines[1], "from-dir1") {
+			t.Fatalf("expected dir2 for code_exec and dir1 for code_read, got:\n%s\n%s", lines[0], lines[1])
+		}
+		if !strings.Contains(lines[2], "from-dir2") {
+			t.Fatalf("expected code_exec omitting cwd to remain on dir2 (not poisoned by code_read), got: %s", lines[2])
+		}
+		if !strings.Contains(lines[3], "from-dir1") {
+			t.Fatalf("expected code_read omitting cwd to retain its own sticky dir1, got: %s", lines[3])
+		}
+	})
+}
+
+func TestMCPConfiguredRootContainment(t *testing.T) {
+	parent := t.TempDir()
+	allowedDir := filepath.Join(parent, "allowed")
+	outsideDir := filepath.Join(parent, "outside")
+	if err := os.MkdirAll(allowedDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outsideDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(allowedDir, "marker.txt"), []byte("allowed"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideDir, "canary.txt"), []byte("TOP_SECRET_CANARY"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	resolvedAllowed, err := resolveCanonicalDir(allowedDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setConfiguredRoot(resolvedAllowed)
+	setServerDefaultCwd(resolvedAllowed)
+	t.Cleanup(func() {
+		setConfiguredRoot("")
+		setServerDefaultCwd("")
+	})
+
 	input := strings.Join([]string{
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"code_read","arguments":{"cwd":` + mustJSON(dir1) + `,"code":"fs.read('where.txt')"}}}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"code_exec","arguments":{"code":"fs.read('where.txt')"}}}`,
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"code_exec","arguments":{"cwd":` + mustJSON(dir2) + `,"code":"fs.read('where.txt')"}}}`,
-		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"code_read","arguments":{"code":"fs.read('where.txt')"}}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","clientInfo":{"name":"verifier","version":"1.0"},"capabilities":{}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"code_read","arguments":{"cwd":` + mustJSON(outsideDir) + `,"code":"print(fs.read('canary.txt').trim())"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"code_exec","arguments":{"code":"print('outside=' + fs.stat('canary.txt').exists + ',allowed=' + fs.stat('marker.txt').exists)"}}}`,
 	}, "\n") + "\n"
+
 	var out bytes.Buffer
 	if err := serveStdio(strings.NewReader(input), &out); err != nil {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 4 {
-		t.Fatalf("expected 4 responses, got %d: %s", len(lines), out.String())
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 responses, got %d: %s", len(lines), out.String())
 	}
-	if !strings.Contains(lines[0], "from-dir1") || !strings.Contains(lines[1], "from-dir1") {
-		t.Fatalf("expected sticky dir1 across code_read -> code_exec, got:\n%s\n%s", lines[0], lines[1])
+	if !strings.Contains(lines[1], `"isError":true`) || strings.Contains(lines[1], "TOP_SECRET_CANARY") {
+		t.Fatalf("expected code_read against outsideDir to fail without canary text, got: %s", lines[1])
 	}
-	if !strings.Contains(lines[2], "from-dir2") || !strings.Contains(lines[3], "from-dir2") {
-		t.Fatalf("expected updated sticky dir2 across code_exec -> code_read, got:\n%s\n%s", lines[2], lines[3])
+	if strings.Contains(lines[2], `"isError":true`) || !strings.Contains(lines[2], "outside=false,allowed=true") {
+		t.Fatalf("expected code_exec to stay in allowedDir and print outside=false,allowed=true, got: %s", lines[2])
 	}
 }
 
