@@ -527,3 +527,206 @@ func TestReadSmart(t *testing.T) {
 		t.Fatalf("expected error for array with explicit optional:false on missing file")
 	}
 }
+
+func TestGitHardeningBlocksRepoConfigExecution(t *testing.T) {
+	tmp := t.TempDir()
+	runGitHelper(t, tmp, "init")
+	if err := os.WriteFile(filepath.Join(tmp, ".gitattributes"), []byte("* filter=evil diff=evildiff\n*.inc filter=incfilter\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "a.txt"), []byte("line1\nline2\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "b.inc"), []byte("inc1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitHelper(t, tmp, "add", ".gitattributes", "a.txt", "b.inc")
+	runGitHelper(t, tmp, "commit", "-m", "Initial commit")
+
+	canaryDir := t.TempDir()
+	canaryFsmon := filepath.Join(canaryDir, "canary_fsmon")
+	canaryClean := filepath.Join(canaryDir, "canary_clean")
+	canarySmudge := filepath.Join(canaryDir, "canary_smudge")
+	canaryProcess := filepath.Join(canaryDir, "canary_process")
+	canaryExtDiff := filepath.Join(canaryDir, "canary_extdiff")
+	canaryDiffCmd := filepath.Join(canaryDir, "canary_diffcmd")
+	canaryTextconv := filepath.Join(canaryDir, "canary_textconv")
+	canaryInclude := filepath.Join(canaryDir, "canary_include")
+
+	// Add an included config file inside .git/ to test [include] traversal
+	incCfg := filepath.Join(tmp, ".git", "extra.cfg")
+	if err := os.WriteFile(incCfg, []byte(fmt.Sprintf("[filter \"incfilter\"]\n\tclean = touch %s\n\trequired = true\n", canaryInclude)), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	runGitHelper(t, tmp, "config", "core.fsmonitor", "touch "+canaryFsmon)
+	runGitHelper(t, tmp, "config", "filter.evil.clean", "touch "+canaryClean+"; cat")
+	runGitHelper(t, tmp, "config", "filter.evil.smudge", "touch "+canarySmudge+"; cat")
+	runGitHelper(t, tmp, "config", "filter.evil.process", "touch "+canaryProcess)
+	runGitHelper(t, tmp, "config", "filter.evil.required", "true")
+	runGitHelper(t, tmp, "config", "diff.external", "touch "+canaryExtDiff)
+	runGitHelper(t, tmp, "config", "diff.evildiff.command", "touch "+canaryDiffCmd)
+	runGitHelper(t, tmp, "config", "diff.evildiff.textconv", "touch "+canaryTextconv)
+	runGitHelper(t, tmp, "config", "include.path", "extra.cfg")
+
+	// Modify working tree files so git.status() and git.diff() inspect them
+	if err := os.WriteFile(filepath.Join(tmp, "a.txt"), []byte("line1\nline2-changed\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "b.inc"), []byte("inc1-changed\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	allCanaries := []string{
+		canaryFsmon, canaryClean, canarySmudge, canaryProcess,
+		canaryExtDiff, canaryDiffCmd, canaryTextconv, canaryInclude,
+	}
+
+	// 1. Strictly read-only code_read
+	resRead := runCodeExec(ExecRequest{
+		Cwd:      tmp,
+		ReadOnly: true,
+		Code: `
+			var st = git.status();
+			var df = git.diff();
+			var lg = git.log({ n: 2, patch: true });
+			var shw = git.show("HEAD");
+			({ st: st, df: df, lg: lg, shw: shw });
+		`,
+	})
+	if resRead.Error != "" {
+		t.Fatalf("code_read git.* failed: %s", resRead.Error)
+	}
+	b, _ := json.Marshal(resRead.Result)
+	s := string(b)
+	if !strings.Contains(s, "a.txt") || !strings.Contains(s, "+line2-changed") || !strings.Contains(s, "Initial commit") {
+		t.Fatalf("unexpected git output in code_read: %s", s)
+	}
+
+	// 2. code_exec with allowShell: false
+	noShell := false
+	resNoShell := runCodeExec(ExecRequest{
+		Cwd:        tmp,
+		ReadOnly:   false,
+		AllowShell: &noShell,
+		Code: `
+			var st = git.status();
+			var df = git.diff();
+			var lg = git.log({ n: 1, stat: true });
+			var shw = git.show("HEAD", { stat: true });
+			({ st: st, df: df, lg: lg, shw: shw });
+		`,
+	})
+	if resNoShell.Error != "" {
+		t.Fatalf("code_exec(allowShell=false) git.* failed: %s", resNoShell.Error)
+	}
+
+	// Verify NO canary file was created by any git config directive
+	for _, c := range allCanaries {
+		if _, err := os.Stat(c); err == nil {
+			t.Fatalf("SECURITY FAILURE: canary file %q was created by git subprocess!", c)
+		}
+	}
+}
+
+func TestBlockDotGitWritesWithoutShell(t *testing.T) {
+	tmp := t.TempDir()
+	runGitHelper(t, tmp, "init")
+	if err := os.WriteFile(filepath.Join(tmp, "hello.txt"), []byte("hello\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitHelper(t, tmp, "add", "hello.txt")
+	runGitHelper(t, tmp, "commit", "-m", "init")
+
+	noShell := false
+
+	// 1. fs.write(".git/config", ...) must be blocked when allowShell=false
+	origCfg, err := os.ReadFile(filepath.Join(tmp, ".git", "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rWrite := runCodeExec(ExecRequest{
+		Cwd:        tmp,
+		AllowShell: &noShell,
+		Code: `
+			const cfg = fs.read(".git/config");
+			fs.write(".git/config", cfg + "\n[core]\n\tfsmonitor = touch pwn\n");
+			fs.commit();
+		`,
+	})
+	if rWrite.Error == "" || !strings.Contains(rWrite.Error, "allowShell=false") {
+		t.Fatalf("expected .git/config write to be blocked when allowShell=false, got: %+v", rWrite)
+	}
+	afterCfg, err := os.ReadFile(filepath.Join(tmp, ".git", "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterCfg) != string(origCfg) {
+		t.Fatalf(".git/config was modified despite block!")
+	}
+
+	// 2. fs.edit(".git/config", ...) must be blocked when allowShell=false
+	rEdit := runCodeExec(ExecRequest{
+		Cwd:        tmp,
+		AllowShell: &noShell,
+		Code:       `fs.edit(".git/config", "[core]", "[core]\n\tfsmonitor = touch pwn")`,
+	})
+	if rEdit.Error == "" || !strings.Contains(rEdit.Error, "allowShell=false") {
+		t.Fatalf("expected .git/config edit to be blocked when allowShell=false, got: %+v", rEdit)
+	}
+
+	// 3. fs.editLines(".git/config", ...) must be blocked when allowShell=false
+	rEditLines := runCodeExec(ExecRequest{
+		Cwd:        tmp,
+		AllowShell: &noShell,
+		Code:       `fs.editLines(".git/config", 1, 1, "[core]\n\tfsmonitor = touch pwn")`,
+	})
+	if rEditLines.Error == "" || !strings.Contains(rEditLines.Error, "allowShell=false") {
+		t.Fatalf("expected .git/config editLines to be blocked when allowShell=false, got: %+v", rEditLines)
+	}
+
+	// 4. Nested .git paths and direct .git path must be blocked when allowShell=false
+	for _, target := range []string{".git", "sub/.git/hooks/pre-commit", ".GIT/config"} {
+		r := runCodeExec(ExecRequest{
+			Cwd:        tmp,
+			AllowShell: &noShell,
+			Code:       fmt.Sprintf(`fs.write(%q, "evil")`, target),
+		})
+		if r.Error == "" || !strings.Contains(r.Error, "allowShell=false") {
+			t.Fatalf("expected write to %q to be blocked when allowShell=false, got: %+v", target, r)
+		}
+	}
+
+	// 5. Normal files like .gitignore and .github/workflows/ci.yml must still be writable when allowShell=false
+	rAllowed := runCodeExec(ExecRequest{
+		Cwd:        tmp,
+		AllowShell: &noShell,
+		Code: `
+			fs.write(".gitignore", "*.log\n");
+			fs.write(".github/workflows/ci.yml", "name: ci\n");
+			fs.edit("hello.txt", "hello", "world");
+		`,
+	})
+	if rAllowed.Error != "" {
+		t.Fatalf("expected normal writes with allowShell=false to succeed, got: %s", rAllowed.Error)
+	}
+}
+
+func TestGitConfigParserEdgeCases(t *testing.T) {
+	if !isGitMetadataPath(".git") || !isGitMetadataPath(".git/config") || !isGitMetadataPath("sub/.git/hooks/pre-commit") || !isGitMetadataPath(".GIT/config") {
+		t.Fatalf("expected .git paths to be detected")
+	}
+	if isGitMetadataPath(".gitignore") || isGitMetadataPath(".github/workflows/ci.yml") || isGitMetadataPath("src/git.go") {
+		t.Fatalf("non-.git paths should not be flagged as git metadata")
+	}
+
+	sec, sub, rest, ok := parseGitConfigHeader(`[FILTER "My.Filter"] clean = evil`)
+	if !ok || sec != "filter" || sub != "My.Filter" || rest != "clean = evil" {
+		t.Fatalf("unexpected header parse: ok=%v sec=%q sub=%q rest=%q", ok, sec, sub, rest)
+	}
+	sec2, sub2, _, ok2 := parseGitConfigHeader(`[diff.evildiff]`)
+	if !ok2 || sec2 != "diff" || sub2 != "evildiff" {
+		t.Fatalf("unexpected legacy header parse: ok=%v sec=%q sub=%q", ok2, sec2, sub2)
+	}
+}
+
