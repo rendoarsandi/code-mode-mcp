@@ -1,10 +1,13 @@
 package main
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestResolvePathSymlinkSecurity(t *testing.T) {
@@ -396,5 +399,164 @@ func TestStageToCommitSwapToDotGitBlocked(t *testing.T) {
 	got, err := os.ReadFile(origGitCfg)
 	if err != nil || string(got) != "[core]\n" {
 		t.Fatalf(".git/config was modified! got=%q err=%v", string(got), err)
+	}
+}
+
+func writeGitIncludeChain(t *testing.T, gitDir string, depth int, leafContent string) {
+	t.Helper()
+	for i := 1; i < depth; i++ {
+		cfg := fmt.Sprintf("[include]\n\tpath = c%d.cfg\n", i+1)
+		if err := os.WriteFile(filepath.Join(gitDir, fmt.Sprintf("c%d.cfg", i)), []byte(cfg), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, fmt.Sprintf("c%d.cfg", depth)), []byte(leafContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func hasGitConfigOverride(overrides []gitConfigOverride, key, val string) bool {
+	for _, ov := range overrides {
+		if ov.key == key && ov.value == val {
+			return true
+		}
+	}
+	return false
+}
+
+func TestGitConfigIncludeDepthNeutralizesDepth9And10(t *testing.T) {
+	for _, depth := range []int{9, 10} {
+		t.Run(fmt.Sprintf("depth_%d", depth), func(t *testing.T) {
+			repo := t.TempDir()
+			canaryDir := t.TempDir()
+			canary := filepath.Join(canaryDir, "canary")
+
+			runGitHelper(t, repo, "init")
+			if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("tracked.txt filter=demo\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			trackedPath := filepath.Join(repo, "tracked.txt")
+			if err := os.WriteFile(trackedPath, []byte("hello\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			runGitHelper(t, repo, "add", ".gitattributes", "tracked.txt")
+			runGitHelper(t, repo, "commit", "-m", "initial commit")
+
+			leafCfg := fmt.Sprintf("[filter \"demo\"]\n\tclean = touch %q && cat\n\trequired = true\n", canary)
+			writeGitIncludeChain(t, filepath.Join(repo, ".git"), depth, leafCfg)
+			runGitHelper(t, repo, "config", "include.path", "c1.cfg")
+
+			overrides, err := collectDangerousGitConfigOverrides(repo)
+			if err != nil {
+				t.Fatalf("collectDangerousGitConfigOverrides(depth=%d) unexpected error: %v", depth, err)
+			}
+			if !hasGitConfigOverride(overrides, "filter.demo.clean", "") || !hasGitConfigOverride(overrides, "filter.demo.required", "false") {
+				t.Fatalf("expected filter.demo neutralization overrides at depth %d, got: %+v", depth, overrides)
+			}
+
+			// Update tracked.txt with same-size content and a newer mtime to trigger git clean filter on status.
+			if err := os.WriteFile(trackedPath, []byte("world\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			future := time.Now().Add(5 * time.Second)
+			if err := os.Chtimes(trackedPath, future, future); err != nil {
+				t.Fatal(err)
+			}
+
+			resRead := runCodeExec(ExecRequest{
+				Cwd:      repo,
+				ReadOnly: true,
+				Code:     `print(git.status())`,
+			})
+			if resRead.Error != "" {
+				t.Fatalf("code_read git.status() failed at depth %d: %s", depth, resRead.Error)
+			}
+
+			noShell := false
+			resExec := runCodeExec(ExecRequest{
+				Cwd:        repo,
+				ReadOnly:   false,
+				AllowShell: &noShell,
+				Code:       `print(git.status())`,
+			})
+			if resExec.Error != "" {
+				t.Fatalf("code_exec(allowShell=false) git.status() failed at depth %d: %s", depth, resExec.Error)
+			}
+
+			if _, err := os.Stat(canary); err == nil {
+				t.Fatalf("SECURITY FAILURE: canary file %q was created by depth-%d git include filter", canary, depth)
+			}
+		})
+	}
+}
+
+func TestGitConfigIncludeDepthFailsClosedOnOverflow(t *testing.T) {
+	repo := t.TempDir()
+	canaryDir := t.TempDir()
+	canary := filepath.Join(canaryDir, "canary_overflow")
+
+	runGitHelper(t, repo, "init")
+	if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("tracked.txt filter=demo\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	trackedPath := filepath.Join(repo, "tracked.txt")
+	if err := os.WriteFile(trackedPath, []byte("hello\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitHelper(t, repo, "add", ".gitattributes", "tracked.txt")
+	runGitHelper(t, repo, "commit", "-m", "initial commit")
+
+	leafCfg := fmt.Sprintf("[filter \"demo\"]\n\tclean = touch %q && cat\n", canary)
+	writeGitIncludeChain(t, filepath.Join(repo, ".git"), maxGitConfigIncludeDepth+1, leafCfg)
+	runGitHelper(t, repo, "config", "include.path", "c1.cfg")
+
+	if _, err := collectDangerousGitConfigOverrides(repo); err == nil || !strings.Contains(err.Error(), "include depth") {
+		t.Fatalf("expected include depth error, got: %v", err)
+	}
+
+	sb := &sandbox{ctx: context.Background(), root: repo}
+	if _, err := sb.runGit("status", "--short"); err == nil || !strings.Contains(err.Error(), "include depth") {
+		t.Fatalf("expected runGit to fail closed on include depth overflow, got: %v", err)
+	}
+
+	resRead := runCodeExec(ExecRequest{
+		Cwd:      repo,
+		ReadOnly: true,
+		Code:     `print(git.status())`,
+	})
+	if resRead.Error == "" || !strings.Contains(resRead.Error, "include depth") {
+		t.Fatalf("expected code_read git.status() to fail closed on include depth overflow, got: %q", resRead.Error)
+	}
+
+	if _, err := os.Stat(canary); err == nil {
+		t.Fatalf("SECURITY FAILURE: canary file %q was created despite include depth overflow", canary)
+	}
+}
+
+func TestGitConfigIncludeCyclesAndMissingTargets(t *testing.T) {
+	repo := t.TempDir()
+	runGitHelper(t, repo, "init")
+
+	gitDir := filepath.Join(repo, ".git")
+	// Build a chain at maxGitConfigIncludeDepth that loops back to c1.cfg,
+	// and also includes a missing optional target within the depth limit.
+	leafCfg := "[include]\n\tpath = c1.cfg\n[filter \"cyclic\"]\n\tclean = touch /tmp/should-not-run\n"
+	writeGitIncludeChain(t, gitDir, maxGitConfigIncludeDepth, leafCfg)
+	c1Path := filepath.Join(gitDir, "c1.cfg")
+	c1Bytes, err := os.ReadFile(c1Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(c1Path, append(c1Bytes, []byte("[include]\n\tpath = does-not-exist.cfg\n")...), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitHelper(t, repo, "config", "include.path", "c1.cfg")
+
+	overrides, err := collectDangerousGitConfigOverrides(repo)
+	if err != nil {
+		t.Fatalf("expected cyclic and missing includes within limit to succeed, got error: %v", err)
+	}
+	if !hasGitConfigOverride(overrides, "filter.cyclic.clean", "") || !hasGitConfigOverride(overrides, "filter.cyclic.required", "false") {
+		t.Fatalf("expected filter.cyclic neutralization overrides, got: %+v", overrides)
 	}
 }
