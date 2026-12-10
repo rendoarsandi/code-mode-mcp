@@ -255,10 +255,7 @@ func formatExecResult(res ExecResult) string {
 		if shown <= 0 {
 			shown = len(res.Stdout)
 		}
-		dropped := res.TotalBytes - shown
-		if dropped < 0 {
-			dropped = 0
-		}
+		dropped := max(res.TotalBytes-shown, 0)
 		if res.OutputId != "" && res.NextOffset > 0 {
 			fmt.Fprintf(&b, "[truncated: showed %d/%d bytes (%d dropped) | outputId=%s nextOffset=%d — call code_read({ outputId: %q, outputOffset: %d }) to continue]\n",
 				shown, res.TotalBytes, dropped, res.OutputId, res.NextOffset, res.OutputId, res.NextOffset)

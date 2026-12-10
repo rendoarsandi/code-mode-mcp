@@ -186,7 +186,7 @@ func build3000FileTree(tb testing.TB) (string, []string, int) {
 	paths := make([]string, 0, dirs*filesPerDir)
 	expectedMatches := 0
 
-	for d := 0; d < dirs; d++ {
+	for d := range dirs {
 		var dirRel string
 		switch {
 		case d < 3:
@@ -200,7 +200,7 @@ func build3000FileTree(tb testing.TB) (string, []string, int) {
 		if err := os.MkdirAll(absDir, 0755); err != nil {
 			tb.Fatal(err)
 		}
-		for i := 0; i < filesPerDir; i++ {
+		for i := range filesPerDir {
 			var name string
 			switch i % 4 {
 			case 0:

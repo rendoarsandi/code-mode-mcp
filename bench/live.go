@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"sort"
 	"strings"
@@ -307,9 +308,7 @@ func stripCwdFromSchema(schema map[string]any) map[string]any {
 		return nil
 	}
 	out := make(map[string]any, len(schema))
-	for k, v := range schema {
-		out[k] = v
-	}
+	maps.Copy(out, schema)
 	if props, ok := schema["properties"].(map[string]any); ok {
 		newProps := make(map[string]any, len(props))
 		for k, v := range props {

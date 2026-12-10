@@ -64,10 +64,7 @@ func (c *scratchConsole) Tail(n int) string {
 	if len(c.lines) == 0 {
 		return ""
 	}
-	start := len(c.lines) - n
-	if start < 0 {
-		start = 0
-	}
+	start := max(len(c.lines)-n, 0)
 	return strings.Join(c.lines[start:], "\n")
 }
 
@@ -307,10 +304,7 @@ func findClosestLineHint(content string, target string) string {
 		}
 		candLower := strings.ToLower(candCmp)
 		candLen := utf8.RuneCountInString(candLower)
-		maxLen := wantLen
-		if candLen > maxLen {
-			maxLen = candLen
-		}
+		maxLen := max(wantLen, candLen)
 		if maxLen == 0 {
 			continue
 		}

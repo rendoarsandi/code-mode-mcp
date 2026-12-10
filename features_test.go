@@ -402,7 +402,7 @@ func TestReadSmart(t *testing.T) {
 	largeGo.WriteString("package big\n\n")
 	for i := 1; i <= 30; i++ {
 		fmt.Fprintf(&largeGo, "func Fn%02d(x int) int {\n", i)
-		for j := 0; j < 8; j++ {
+		for j := range 8 {
 			fmt.Fprintf(&largeGo, "\tx += %d\n", j+i)
 		}
 		largeGo.WriteString("\treturn x\n}\n\n")
@@ -582,17 +582,17 @@ func TestGitHardeningBlocksRepoConfigExecution(t *testing.T) {
 
 	// Add an included config file inside .git/ to test [include] traversal
 	incCfg := filepath.Join(tmp, ".git", "extra.cfg")
-	if err := os.WriteFile(incCfg, []byte(fmt.Sprintf("[filter \"incfilter\"]\n\tclean = touch %s\n\trequired = true\n", canaryInclude)), 0644); err != nil {
+	if err := os.WriteFile(incCfg, fmt.Appendf(nil, "[filter \"incfilter\"]\n\tclean = touch %s\n\trequired = true\n", canaryInclude), 0644); err != nil {
 		t.Fatal(err)
 	}
 	// Add a second included config referenced via backslash line continuation
 	contCfg := filepath.Join(tmp, ".git", "extra_cont.cfg")
-	if err := os.WriteFile(contCfg, []byte(fmt.Sprintf("[filter \"contfilter\"]\n\tclean = touch %s\n\trequired = true\n", canaryContInclude)), 0644); err != nil {
+	if err := os.WriteFile(contCfg, fmt.Appendf(nil, "[filter \"contfilter\"]\n\tclean = touch %s\n\trequired = true\n", canaryContInclude), 0644); err != nil {
 		t.Fatal(err)
 	}
 	// Create a fake gpg wrapper script that would create canaryGPG if executed
 	gpgScript := filepath.Join(canaryDir, "fake-gpg.sh")
-	if err := os.WriteFile(gpgScript, []byte(fmt.Sprintf("#!/bin/sh\ntouch %s\n", canaryGPG)), 0755); err != nil {
+	if err := os.WriteFile(gpgScript, fmt.Appendf(nil, "#!/bin/sh\ntouch %s\n", canaryGPG), 0755); err != nil {
 		t.Fatal(err)
 	}
 
