@@ -1,13 +1,17 @@
 package bench
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func testServerBinary(t *testing.T) string {
@@ -277,5 +281,265 @@ func TestLiveRunnerStripsCwdFromSchemaAndArgs(t *testing.T) {
 	}
 	if !strings.Contains(client.seenToolOut, "canary=false,gomod=true") {
 		t.Fatalf("expected stripped cwd call to execute in fixture repo (canary=false,gomod=true), got: %s", client.seenToolOut)
+	}
+}
+
+func callBenchTool(t *testing.T, srv *MCPBenchServer, name string, args map[string]any) (string, bool) {
+	t.Helper()
+	pb, _ := json.Marshal(map[string]any{"name": name, "arguments": args})
+	resp := srv.HandleRPC(benchRPCReq{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`1`),
+		Method:  "tools/call",
+		Params:  pb,
+	})
+	if resp == nil {
+		t.Fatalf("expected response for %s", name)
+	}
+	if resp.Error != nil {
+		t.Fatalf("unexpected RPC error for %s: %+v", name, resp.Error)
+	}
+	m, ok := resp.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected tool result shape: %T", resp.Result)
+	}
+	isErr, _ := m["isError"].(bool)
+	content := m["content"].([]map[string]any)
+	return content[0]["text"].(string), isErr
+}
+
+func TestMCPBenchServerActiveRunCap(t *testing.T) {
+	bin := testServerBinary(t)
+	srv := NewMCPBenchServer(bin, "")
+	defer srv.Close()
+
+	var startedIDs []string
+	for i := 0; i < maxActiveBenchRuns; i++ {
+		txt, isErr := callBenchTool(t, srv, "bench_start", map[string]any{
+			"taskId": "audit-callers",
+			"arm":    "codemode",
+		})
+		if isErr {
+			t.Fatalf("bench_start #%d failed unexpectedly: %s", i+1, txt)
+		}
+		var out struct {
+			RunID string `json:"runId"`
+		}
+		if err := json.Unmarshal([]byte(txt), &out); err != nil || out.RunID == "" {
+			t.Fatalf("decode bench_start #%d: err=%v txt=%s", i+1, err, txt)
+		}
+		startedIDs = append(startedIDs, out.RunID)
+	}
+
+	// Calls beyond maxActiveBenchRuns must fail with isError=true and not leak runs.
+	for i := 0; i < 4; i++ {
+		txt, isErr := callBenchTool(t, srv, "bench_start", map[string]any{
+			"taskId": "audit-callers",
+			"arm":    "codemode",
+		})
+		if !isErr {
+			t.Fatalf("expected bench_start past cap (#%d) to return isError=true, got: %s", i+1, txt)
+		}
+		if !strings.Contains(txt, "limit reached") {
+			t.Fatalf("expected cap error message, got: %s", txt)
+		}
+	}
+
+	srv.mu.Lock()
+	activeCount := len(srv.activeRuns)
+	pendingCount := srv.pendingRuns
+	srv.mu.Unlock()
+	if activeCount != maxActiveBenchRuns || pendingCount != 0 {
+		t.Fatalf("expected %d active and 0 pending runs, got active=%d pending=%d", maxActiveBenchRuns, activeCount, pendingCount)
+	}
+
+	// Submitting one run frees a slot for a new run.
+	subTxt, subErr := callBenchTool(t, srv, "bench_submit", map[string]any{
+		"runId":  startedIDs[0],
+		"answer": "done",
+	})
+	if subErr {
+		t.Fatalf("bench_submit failed: %s", subTxt)
+	}
+
+	txt, isErr := callBenchTool(t, srv, "bench_start", map[string]any{
+		"taskId": "audit-callers",
+		"arm":    "native",
+	})
+	if isErr {
+		t.Fatalf("expected bench_start to succeed after freeing a slot, got: %s", txt)
+	}
+
+	// Concurrent bench_start calls must not exceed the configured cap.
+	concSrv := NewMCPBenchServer(bin, "")
+	concSrv.maxActiveRuns = 3
+	defer concSrv.Close()
+
+	const workers = 10
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	succeeded := 0
+	rejected := 0
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, errFlag := callBenchTool(t, concSrv, "bench_start", map[string]any{
+				"taskId": "audit-callers",
+				"arm":    "native",
+			})
+			mu.Lock()
+			if errFlag {
+				rejected++
+			} else {
+				succeeded++
+			}
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+
+	if succeeded != 3 || rejected != workers-3 {
+		t.Fatalf("expected 3 succeeded and %d rejected concurrent starts, got succeeded=%d rejected=%d", workers-3, succeeded, rejected)
+	}
+	concSrv.mu.Lock()
+	cActive, cPending := len(concSrv.activeRuns), concSrv.pendingRuns
+	concSrv.mu.Unlock()
+	if cActive != 3 || cPending != 0 {
+		t.Fatalf("expected 3 active and 0 pending runs after concurrent starts, got active=%d pending=%d", cActive, cPending)
+	}
+}
+
+func TestMCPBenchServerIdleRunExpiration(t *testing.T) {
+	bin := testServerBinary(t)
+	srv := NewMCPBenchServer(bin, "")
+	defer srv.Close()
+
+	current := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	srv.now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return current
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		current = current.Add(d)
+		clockMu.Unlock()
+	}
+	srv.maxActiveRuns = 2
+	srv.idleTTL = 30 * time.Minute
+
+	startRun := func(arm string) (string, string) {
+		t.Helper()
+		txt, isErr := callBenchTool(t, srv, "bench_start", map[string]any{
+			"taskId": "audit-callers",
+			"arm":    arm,
+		})
+		if isErr {
+			t.Fatalf("bench_start(%s) failed: %s", arm, txt)
+		}
+		var out struct {
+			RunID string `json:"runId"`
+		}
+		if err := json.Unmarshal([]byte(txt), &out); err != nil {
+			t.Fatalf("decode bench_start: %v", err)
+		}
+		srv.mu.Lock()
+		dir := srv.activeRuns[out.RunID].GroundTruth.RootDir
+		srv.mu.Unlock()
+		return out.RunID, dir
+	}
+
+	run1ID, run1Dir := startRun("codemode")
+	run2ID, run2Dir := startRun("native")
+
+	if _, err := os.Stat(run1Dir); err != nil {
+		t.Fatalf("expected run1 fixture dir to exist: %v", err)
+	}
+	if _, err := os.Stat(run2Dir); err != nil {
+		t.Fatalf("expected run2 fixture dir to exist: %v", err)
+	}
+
+	// Advance 20m and touch run1 via bench_code_read so its lastCallAt refreshes.
+	advance(20 * time.Minute)
+	readTxt, readErr := callBenchTool(t, srv, "bench_code_read", map[string]any{
+		"runId": run1ID,
+		"code":  `print("alive")`,
+	})
+	if readErr || !strings.Contains(readTxt, "alive") {
+		t.Fatalf("bench_code_read failed: err=%v txt=%s", readErr, readTxt)
+	}
+
+	// Advance another 15m (total 35m): run2 is expired (>=30m idle), run1 is still active (15m idle).
+	advance(15 * time.Minute)
+	run3ID, run3Dir := startRun("hybrid")
+	if run3ID == "" {
+		t.Fatalf("expected run3 to start after reaping idle run2")
+	}
+
+	if _, err := os.Stat(run2Dir); !os.IsNotExist(err) {
+		t.Fatalf("expected expired run2 fixture dir %s to be cleaned up, stat err=%v", run2Dir, err)
+	}
+	if _, err := os.Stat(run1Dir); err != nil {
+		t.Fatalf("expected active run1 fixture dir %s to remain, stat err=%v", run1Dir, err)
+	}
+	if expiredTxt, expiredErr := callBenchTool(t, srv, "bench_native", map[string]any{
+		"runId": run2ID,
+		"tool":  "glob",
+		"args":  map[string]any{"pattern": "*.go"},
+	}); !expiredErr || !strings.Contains(expiredTxt, "unknown") {
+		t.Fatalf("expected reaped run2ID to be rejected, got err=%v txt=%s", expiredErr, expiredTxt)
+	}
+
+	// Refresh run3 via bench_code_exec and bench_native.
+	advance(20 * time.Minute)
+	execTxt, execErr := callBenchTool(t, srv, "bench_code_exec", map[string]any{
+		"runId":  run3ID,
+		"code":   `print("exec-alive")`,
+		"dryRun": true,
+	})
+	if execErr || !strings.Contains(execTxt, "exec-alive") {
+		t.Fatalf("bench_code_exec failed: err=%v txt=%s", execErr, execTxt)
+	}
+	natTxt, natErr := callBenchTool(t, srv, "bench_native", map[string]any{
+		"runId": run3ID,
+		"tool":  "glob",
+		"args":  map[string]any{"pattern": "*.go"},
+	})
+	if natErr {
+		t.Fatalf("bench_native failed: %s", natTxt)
+	}
+
+	// At this point run1 has been idle for 35m (>=30m TTL) while run3 was just active.
+	run4ID, _ := startRun("native")
+	if run4ID == "" {
+		t.Fatalf("expected run4 to start after reaping idle run1")
+	}
+	if _, err := os.Stat(run1Dir); !os.IsNotExist(err) {
+		t.Fatalf("expected expired run1 fixture dir %s to be cleaned up, stat err=%v", run1Dir, err)
+	}
+	if _, err := os.Stat(run3Dir); err != nil {
+		t.Fatalf("expected active run3 fixture dir %s to remain, stat err=%v", run3Dir, err)
+	}
+}
+
+func TestMCPBenchServerServeStdioLineLimit(t *testing.T) {
+	srv := NewMCPBenchServer("", "")
+	defer srv.Close()
+
+	prefix := `{"jsonrpc":"2.0","id":999,"method":"ping","params":{}}`
+	oversized := strings.Repeat(" ", 5*1024*1024-len(prefix)) + prefix + "\n"
+
+	var out bytes.Buffer
+	err := srv.ServeStdio(strings.NewReader(oversized), &out)
+	if !errors.Is(err, bufio.ErrTooLong) {
+		t.Fatalf("expected ServeStdio to return bufio.ErrTooLong for >4 MiB line, got: %v", err)
+	}
+	if strings.Contains(out.String(), `"id":999`) {
+		t.Fatalf("oversized ping request should not have been executed, output: %s", out.String())
+	}
+	if !strings.Contains(out.String(), `-32700`) {
+		t.Fatalf("expected JSON-RPC parse error (-32700) in output, got: %s", out.String())
 	}
 }

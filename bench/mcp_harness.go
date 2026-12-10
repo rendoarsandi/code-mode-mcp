@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,9 +16,12 @@ import (
 )
 
 const (
-	benchMCPName    = "code-mode-bench"
-	benchMCPVersion = "1.0.0"
-	benchMCPProto   = "2024-11-05"
+	benchMCPName         = "code-mode-bench"
+	benchMCPVersion      = "1.0.0"
+	benchMCPProto        = "2024-11-05"
+	maxActiveBenchRuns   = 8
+	benchRunIdleTTL      = 30 * time.Minute
+	maxBenchRPCLineBytes = 4 * 1024 * 1024
 )
 
 type activeRun struct {
@@ -42,8 +46,7 @@ type activeRun struct {
 	CodeModeToolCalls int
 }
 
-func (r *activeRun) appendExchangeLocked(ex ToolExchange) {
-	now := time.Now()
+func (r *activeRun) appendExchangeLocked(ex ToolExchange, now time.Time) {
 	// Coalesce burst parallel tool calls arriving within 300ms into the same LLM turn
 	// so parallel native tool batches are accounted fairly against single code_read calls.
 	if len(r.Exchanges) > 0 && !r.lastCallAt.IsZero() && now.Sub(r.lastCallAt) <= 300*time.Millisecond {
@@ -55,6 +58,28 @@ func (r *activeRun) appendExchangeLocked(ex ToolExchange) {
 	r.lastCallAt = now
 }
 
+func (r *activeRun) lastActivityAt() time.Time {
+	r.mu.Lock()
+	last := r.lastCallAt
+	r.mu.Unlock()
+	if last.IsZero() {
+		return r.StartedAt
+	}
+	return last
+}
+
+func cleanupRun(run *activeRun) {
+	if run == nil {
+		return
+	}
+	if run.MCPClient != nil {
+		_ = run.MCPClient.Close()
+	}
+	if run.Cleanup != nil {
+		run.Cleanup()
+	}
+}
+
 // MCPBenchServer exposes live A/B benchmarking and offline accuracy/token
 // benchmarking as an MCP server (stdio JSON-RPC 2.0), allowing any MCP-enabled
 // AI coding assistant (Antigravity, Claude Code, Cursor, etc.) to run real live
@@ -63,10 +88,15 @@ type MCPBenchServer struct {
 	ServerBin   string
 	ResultsPath string
 
-	mu         sync.Mutex
-	activeRuns map[string]*activeRun
-	results    []LiveRunRecord
-	seq        atomic.Int64
+	maxActiveRuns int
+	idleTTL       time.Duration
+	now           func() time.Time
+
+	mu          sync.Mutex
+	activeRuns  map[string]*activeRun
+	pendingRuns int
+	results     []LiveRunRecord
+	seq         atomic.Int64
 }
 
 // NewMCPBenchServer creates a new live A/B benchmark MCP server.
@@ -96,18 +126,78 @@ func (s *MCPBenchServer) saveResultsLocked() {
 	}
 }
 
+func (s *MCPBenchServer) maxActiveRunsLimit() int {
+	if s.maxActiveRuns > 0 {
+		return s.maxActiveRuns
+	}
+	return maxActiveBenchRuns
+}
+
+func (s *MCPBenchServer) idleTTLDuration() time.Duration {
+	if s.idleTTL > 0 {
+		return s.idleTTL
+	}
+	return benchRunIdleTTL
+}
+
+func (s *MCPBenchServer) nowTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+func (s *MCPBenchServer) pruneExpiredRunsLocked(now time.Time) []*activeRun {
+	ttl := s.idleTTLDuration()
+	var expired []*activeRun
+	for id, run := range s.activeRuns {
+		if now.Sub(run.lastActivityAt()) >= ttl {
+			expired = append(expired, run)
+			delete(s.activeRuns, id)
+		}
+	}
+	return expired
+}
+
+func (s *MCPBenchServer) reserveRunSlot() (bool, int) {
+	limit := s.maxActiveRunsLimit()
+	now := s.nowTime()
+
+	s.mu.Lock()
+	expired := s.pruneExpiredRunsLocked(now)
+	reserved := false
+	if len(s.activeRuns)+s.pendingRuns < limit {
+		s.pendingRuns++
+		reserved = true
+	}
+	s.mu.Unlock()
+
+	for _, run := range expired {
+		cleanupRun(run)
+	}
+	return reserved, limit
+}
+
+func (s *MCPBenchServer) releaseRunSlot() {
+	s.mu.Lock()
+	if s.pendingRuns > 0 {
+		s.pendingRuns--
+	}
+	s.mu.Unlock()
+}
+
 // Close cleans up any unsubmitted temporary workspaces & MCP subprocesses.
 func (s *MCPBenchServer) Close() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	runs := make([]*activeRun, 0, len(s.activeRuns))
 	for id, run := range s.activeRuns {
-		if run.MCPClient != nil {
-			_ = run.MCPClient.Close()
-		}
-		if run.Cleanup != nil {
-			run.Cleanup()
-		}
+		runs = append(runs, run)
 		delete(s.activeRuns, id)
+	}
+	s.mu.Unlock()
+
+	for _, run := range runs {
+		cleanupRun(run)
 	}
 }
 
@@ -364,6 +454,17 @@ func (s *MCPBenchServer) handleToolCall(name string, args map[string]any) map[st
 		if arm != "native" && arm != "hybrid" && arm != "codemode" {
 			return textResult(fmt.Sprintf("invalid arm %q (must be native, hybrid, or codemode)", arm), true)
 		}
+		reserved, limit := s.reserveRunSlot()
+		if !reserved {
+			return textResult(fmt.Sprintf("active benchmark run limit reached (%d); submit or wait for idle runs to expire before starting a new run", limit), true)
+		}
+		committed := false
+		defer func() {
+			if !committed {
+				s.releaseRunSlot()
+			}
+		}()
+
 		gt, cleanup, err := CreateFixtureRepo(task.WithTaxBug)
 		if err != nil {
 			return textResult("failed to create fixture workspace: "+err.Error(), true)
@@ -390,7 +491,7 @@ func (s *MCPBenchServer) handleToolCall(name string, args map[string]any) map[st
 			Model:         strArg("model"),
 			Task:          task,
 			Arm:           arm,
-			StartedAt:     time.Now(),
+			StartedAt:     s.nowTime(),
 			BasePromptTok: EstimateTokens(policy) + EstimateTokens(task.Prompt) + 600,
 			GroundTruth:   gt,
 			NativeWS:      nativeWS,
@@ -399,6 +500,10 @@ func (s *MCPBenchServer) handleToolCall(name string, args map[string]any) map[st
 		}
 		s.mu.Lock()
 		s.activeRuns[id] = run
+		if s.pendingRuns > 0 {
+			s.pendingRuns--
+		}
+		committed = true
 		s.mu.Unlock()
 
 		allowed := []string{"bench_native", "bench_submit"}
@@ -427,7 +532,7 @@ func (s *MCPBenchServer) handleToolCall(name string, args map[string]any) map[st
 			return textResult(errText, true)
 		}
 		if run.Arm == "codemode" {
-			run.recordError("bench_native", args, "native tools are blocked in codemode arm")
+			run.recordError("bench_native", args, "native tools are blocked in codemode arm", s.nowTime())
 			return textResult("arm violation: bench_native is blocked in 'codemode' arm (use bench_code_read / bench_code_exec)", true)
 		}
 		toolName := strArg("tool")
@@ -447,7 +552,7 @@ func (s *MCPBenchServer) handleToolCall(name string, args map[string]any) map[st
 			ToolName: toolName,
 			ArgsJSON: string(argsB),
 			Output:   out,
-		})
+		}, s.nowTime())
 		run.mu.Unlock()
 		return textResult(out, isErr)
 
@@ -457,7 +562,7 @@ func (s *MCPBenchServer) handleToolCall(name string, args map[string]any) map[st
 			return textResult(errText, true)
 		}
 		if run.Arm == "native" || run.MCPClient == nil {
-			run.recordError(name, args, "code-mode tools are blocked in native arm")
+			run.recordError(name, args, "code-mode tools are blocked in native arm", s.nowTime())
 			return textResult("arm violation: "+name+" is blocked in 'native' arm (use bench_native)", true)
 		}
 		mcpTool := "code_read"
@@ -489,7 +594,7 @@ func (s *MCPBenchServer) handleToolCall(name string, args map[string]any) map[st
 			ToolName: mcpTool,
 			ArgsJSON: string(argsB),
 			Output:   out,
-		})
+		}, s.nowTime())
 		run.mu.Unlock()
 		return textResult(out, isErr)
 
@@ -504,14 +609,7 @@ func (s *MCPBenchServer) handleToolCall(name string, args map[string]any) map[st
 		if !ok {
 			return textResult(fmt.Sprintf("unknown or already-submitted runId %q", runID), true)
 		}
-		defer func() {
-			if run.MCPClient != nil {
-				_ = run.MCPClient.Close()
-			}
-			if run.Cleanup != nil {
-				run.Cleanup()
-			}
-		}()
+		defer cleanupRun(run)
 
 		answer := strArg("answer")
 		grade := run.Task.Grade(run.NativeWS, run.GroundTruth, answer)
@@ -589,12 +687,13 @@ func (s *MCPBenchServer) getRun(id string) (*activeRun, string) {
 	return run, ""
 }
 
-func (r *activeRun) recordError(tool string, args map[string]any, msg string) {
+func (r *activeRun) recordError(tool string, args map[string]any, msg string, now time.Time) {
 	b, _ := json.Marshal(args)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.ToolCalls++
 	r.ToolErrors++
+	r.lastCallAt = now
 	r.Exchanges = append(r.Exchanges, []ToolExchange{{
 		ToolName: tool,
 		ArgsJSON: string(b),
@@ -605,22 +704,11 @@ func (r *activeRun) recordError(tool string, args map[string]any, msg string) {
 // ServeStdio runs the benchmark MCP server over stdio newline-delimited JSON-RPC.
 func (s *MCPBenchServer) ServeStdio(r io.Reader, w io.Writer) error {
 	defer s.Close()
-	reader := bufio.NewReaderSize(r, 512*1024)
-	for {
-		line, err := reader.ReadBytes('\n')
-		if err != nil {
-			if err == io.EOF && len(bytes.TrimSpace(line)) == 0 {
-				return nil
-			}
-			if err != io.EOF {
-				return err
-			}
-		}
-		trimmed := bytes.TrimSpace(line)
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 64*1024), maxBenchRPCLineBytes)
+	for scanner.Scan() {
+		trimmed := bytes.TrimSpace(scanner.Bytes())
 		if len(trimmed) == 0 {
-			if err == io.EOF {
-				return nil
-			}
 			continue
 		}
 		var req benchRPCReq
@@ -628,9 +716,6 @@ func (s *MCPBenchServer) ServeStdio(r io.Reader, w io.Writer) error {
 			resp := benchRPCResp{JSONRPC: "2.0", Error: &benchRPCErr{Code: -32700, Message: "parse error: " + decErr.Error()}}
 			out, _ := json.Marshal(resp)
 			_, _ = w.Write(append(out, '\n'))
-			if err == io.EOF {
-				return nil
-			}
 			continue
 		}
 		if resp := s.HandleRPC(req); resp != nil {
@@ -639,8 +724,17 @@ func (s *MCPBenchServer) ServeStdio(r io.Reader, w io.Writer) error {
 				return wErr
 			}
 		}
-		if err == io.EOF {
-			return nil
-		}
 	}
+	if err := scanner.Err(); err != nil {
+		if errors.Is(err, bufio.ErrTooLong) {
+			resp := benchRPCResp{
+				JSONRPC: "2.0",
+				Error:   &benchRPCErr{Code: -32700, Message: fmt.Sprintf("parse error: request line exceeds maximum size of %d bytes", maxBenchRPCLineBytes)},
+			}
+			out, _ := json.Marshal(resp)
+			_, _ = w.Write(append(out, '\n'))
+		}
+		return err
+	}
+	return nil
 }
