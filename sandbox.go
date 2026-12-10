@@ -56,16 +56,16 @@ type ExecRequest struct {
 	FallbackCwd    string `json:"-"`
 	ConfiguredRoot string `json:"-"`
 	DryRun         bool   `json:"dryRun"`
-	ReadOnly     bool   `json:"readOnly"`
-	Atomic       *bool  `json:"atomic"`
-	DiffMode     string `json:"diffMode"`
-	AllowShell   *bool  `json:"allowShell"`
-	TimeoutMs    int    `json:"timeoutMs"`
-	MaxOutByte   int    `json:"maxOutputBytes"`
-	OutputId     string `json:"outputId"`
-	OutputOffset int    `json:"outputOffset"`
-	SessionId    string `json:"sessionId"`
-	ResetSession bool   `json:"resetSession"`
+	ReadOnly       bool   `json:"readOnly"`
+	Atomic         *bool  `json:"atomic"`
+	DiffMode       string `json:"diffMode"`
+	AllowShell     *bool  `json:"allowShell"`
+	TimeoutMs      int    `json:"timeoutMs"`
+	MaxOutByte     int    `json:"maxOutputBytes"`
+	OutputId       string `json:"outputId"`
+	OutputOffset   int    `json:"outputOffset"`
+	SessionId      string `json:"sessionId"`
+	ResetSession   bool   `json:"resetSession"`
 }
 
 type ExecResult struct {
@@ -3976,12 +3976,18 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				if sb.readOnly {
 					panic(vm.NewGoError(errors.New("sh.jobs is disabled in read-only mode (code_read)")))
 				}
+				if !sb.allowShell {
+					panic(vm.NewGoError(errors.New("sh.jobs is disabled (allowShell=false)")))
+				}
 				return vm.ToValue(globalJobs.List())
 			},
 			"wait": func(call goja.FunctionCall) goja.Value {
 				sb := getSB()
 				if sb.readOnly {
 					panic(vm.NewGoError(errors.New("sh.wait is disabled in read-only mode (code_read)")))
+				}
+				if !sb.allowShell {
+					panic(vm.NewGoError(errors.New("sh.wait is disabled (allowShell=false)")))
 				}
 				if len(call.Arguments) < 1 {
 					panic(vm.NewTypeError("sh.wait(jobId, waitMs?) requires jobId"))

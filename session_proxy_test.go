@@ -75,6 +75,8 @@ func TestStaleShellClosuresRespectAllowShellFalse(t *testing.T) {
 			globalThis._savedCheckAll = sh.checkAll;
 			globalThis._savedTmpFile = sh.tmpFile;
 			globalThis._savedTmpDir = sh.tmpDir;
+			globalThis._savedJobs = sh.jobs;
+			globalThis._savedWait = sh.wait;
 			globalThis._savedKill = sh.kill;
 			globalThis._savedDollar = $;
 			globalThis._savedPrint = print;
@@ -104,6 +106,8 @@ func TestStaleShellClosuresRespectAllowShellFalse(t *testing.T) {
 				["checkAll", function() { return globalThis._savedCheckAll(["printf SHELL_CANARY_OK > " + canary]); }],
 				["tmpFile",  function() { return globalThis._savedTmpFile("x.txt", "data"); }],
 				["tmpDir",   function() { return globalThis._savedTmpDir(); }],
+				["jobs",     function() { return globalThis._savedJobs(); }],
+				["wait",     function() { return globalThis._savedWait(999999, 100); }],
 				["kill",     function() { return globalThis._savedKill(999999); }],
 				["$",        function() { return globalThis._savedDollar(["printf SHELL_CANARY_OK > " + canary]); }],
 			];
@@ -135,7 +139,7 @@ func TestStaleShellClosuresRespectAllowShellFalse(t *testing.T) {
 	if resMap["_jsState"] != "persisted-ok" {
 		t.Fatalf("expected JS state persistence, got %v", resMap["_jsState"])
 	}
-	for _, name := range []string{"spawn", "run", "check", "parallel", "checkAll", "tmpFile", "tmpDir", "kill", "$"} {
+	for _, name := range []string{"spawn", "run", "check", "parallel", "checkAll", "tmpFile", "tmpDir", "jobs", "wait", "kill", "$"} {
 		got, _ := resMap[name].(string)
 		if !strings.Contains(got, "allowShell=false") {
 			t.Errorf("saved sh.%s did not enforce allowShell=false: got %q", name, got)
@@ -143,6 +147,83 @@ func TestStaleShellClosuresRespectAllowShellFalse(t *testing.T) {
 	}
 	if _, err := os.Stat(canaryPath); !os.IsNotExist(err) {
 		t.Fatalf("shell canary file %s must not exist", canaryPath)
+	}
+}
+
+func TestAllowShellFalseBlocksShJobsAndShWait(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	allowTrue := true
+	allowFalse := false
+	const marker = "marker-job-output-9f2a"
+
+	// Invocation 1: spawn a background shell job in dirA with allowShell=true.
+	r1 := runCodeExec(ExecRequest{
+		Cwd:        dirA,
+		AllowShell: &allowTrue,
+		Code:       `sh.spawn("echo ` + marker + `");`,
+	})
+	if r1.Error != "" {
+		t.Fatalf("spawn invocation failed: %s", r1.Error)
+	}
+	spawnRes, ok := r1.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected spawn result type: %T (%v)", r1.Result, r1.Result)
+	}
+	var jobID int64
+	switch v := spawnRes["jobId"].(type) {
+	case int:
+		jobID = int64(v)
+	case int64:
+		jobID = v
+	default:
+		t.Fatalf("unexpected jobId type: %T (%v)", spawnRes["jobId"], spawnRes["jobId"])
+	}
+	jobIDStr := strconv.FormatInt(jobID, 10)
+
+	// Wait for the spawned job to finish cleanly via allowShell=true after the test assertions.
+	t.Cleanup(func() {
+		_ = runCodeExec(ExecRequest{
+			Cwd:        dirA,
+			AllowShell: &allowTrue,
+			Code:       `sh.wait(` + jobIDStr + `, 2000);`,
+		})
+	})
+
+	// Invocation 2: allowShell=false in dirB must block both sh.jobs() and sh.wait().
+	r2 := runCodeExec(ExecRequest{
+		Cwd:        dirB,
+		AllowShell: &allowFalse,
+		Code: `
+			var out = {};
+			try { out.jobs = sh.jobs(); } catch (e) { out.jobsErr = String(e); }
+			try { out.wait = sh.wait(` + jobIDStr + `, 2000); } catch (e) { out.waitErr = String(e); }
+			out;
+		`,
+	})
+	if r2.Error != "" {
+		t.Fatalf("allowShell=false invocation failed: %s", r2.Error)
+	}
+	resMap, ok := r2.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected result type: %T (%v)", r2.Result, r2.Result)
+	}
+	jobsErr, _ := resMap["jobsErr"].(string)
+	if !strings.Contains(jobsErr, "allowShell=false") {
+		t.Errorf("expected sh.jobs() error to contain allowShell=false, got %q (jobs=%v)", jobsErr, resMap["jobs"])
+	}
+	waitErr, _ := resMap["waitErr"].(string)
+	if !strings.Contains(waitErr, "allowShell=false") {
+		t.Errorf("expected sh.wait() error to contain allowShell=false, got %q (wait=%v)", waitErr, resMap["wait"])
+	}
+	if _, leaked := resMap["jobs"]; leaked {
+		t.Errorf("expected sh.jobs() not to return a value when allowShell=false, got %v", resMap["jobs"])
+	}
+	if _, leaked := resMap["wait"]; leaked {
+		t.Errorf("expected sh.wait() not to return a value when allowShell=false, got %v", resMap["wait"])
+	}
+	if strings.Contains(r2.Stdout, marker) {
+		t.Errorf("unexpected job output marker leaked into stdout: %q", r2.Stdout)
 	}
 }
 
