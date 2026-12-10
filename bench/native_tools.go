@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -28,10 +29,11 @@ func NewNativeWorkspace(root string) (*NativeWorkspace, error) {
 	if err != nil {
 		return nil, err
 	}
-	if realRoot, err := filepath.EvalSymlinks(abs); err == nil {
-		abs = realRoot
+	realRoot, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return nil, err
 	}
-	return &NativeWorkspace{Root: abs}, nil
+	return &NativeWorkspace{Root: realRoot}, nil
 }
 
 func (w *NativeWorkspace) realRoot() (string, error) {
@@ -39,60 +41,79 @@ func (w *NativeWorkspace) realRoot() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if realRoot, err := filepath.EvalSymlinks(abs); err == nil {
-		return realRoot, nil
+	realRoot, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", err
 	}
-	return abs, nil
+	return realRoot, nil
 }
 
 // resolvePathWithSymlinks resolves symlinks on target. If target does not yet
 // exist, it walks up filepath.Dir until an existing ancestor (or dangling
-// symlink) is found, resolves symlinks on it, and re-appends the remaining
-// suffix.
+// symlink) is found, canonicalizes the parent before joining relative symlink
+// targets, and re-appends the remaining suffix. Non-ErrNotExist errors fail closed.
 func resolvePathWithSymlinks(target string) (string, error) {
 	const maxSymlinkHops = 40
 	cur := filepath.Clean(target)
-	for hops := 0; hops < maxSymlinkHops; hops++ {
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-			return resolved, nil
+	var suffixRev []string
+	hops := 0
+
+	joinWithSuffix := func(base string) string {
+		if len(suffixRev) == 0 {
+			return filepath.Clean(base)
 		}
-		var suffix []string
-		probe := cur
-		foundSymlink := false
-		for {
-			if resolved, err := filepath.EvalSymlinks(probe); err == nil {
-				for i := len(suffix) - 1; i >= 0; i-- {
-					resolved = filepath.Join(resolved, suffix[i])
-				}
-				return filepath.Clean(resolved), nil
-			}
-			if fi, err := os.Lstat(probe); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-				link, err := os.Readlink(probe)
-				if err != nil {
-					return "", err
+		parts := make([]string, 0, 1+len(suffixRev))
+		parts = append(parts, base)
+		for i := len(suffixRev) - 1; i >= 0; i-- {
+			parts = append(parts, suffixRev[i])
+		}
+		return filepath.Clean(filepath.Join(parts...))
+	}
+
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			return joinWithSuffix(resolved), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+
+		fi, lerr := os.Lstat(cur)
+		if lerr == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				link, rerr := os.Readlink(cur)
+				if rerr != nil {
+					return "", rerr
 				}
 				if !filepath.IsAbs(link) {
-					link = filepath.Join(filepath.Dir(probe), link)
+					parentReal, perr := filepath.EvalSymlinks(filepath.Dir(cur))
+					if perr != nil {
+						return "", perr
+					}
+					link = filepath.Join(parentReal, link)
 				}
-				for i := len(suffix) - 1; i >= 0; i-- {
-					link = filepath.Join(link, suffix[i])
+				hops++
+				if hops > maxSymlinkHops {
+					return "", fmt.Errorf("too many symlink hops resolving %q", target)
 				}
-				cur = filepath.Clean(link)
-				foundSymlink = true
-				break
+				cur = joinWithSuffix(link)
+				suffixRev = suffixRev[:0]
+				continue
 			}
-			parent := filepath.Dir(probe)
-			if parent == probe {
-				return "", fmt.Errorf("cannot resolve path %q", target)
-			}
-			suffix = append(suffix, filepath.Base(probe))
-			probe = parent
+			return "", err
 		}
-		if !foundSymlink {
-			break
+		if !errors.Is(lerr, os.ErrNotExist) {
+			return "", lerr
 		}
+
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", fmt.Errorf("cannot resolve path %q", target)
+		}
+		suffixRev = append(suffixRev, filepath.Base(cur))
+		cur = parent
 	}
-	return "", fmt.Errorf("too many symlink hops resolving %q", target)
 }
 
 func (w *NativeWorkspace) resolve(rel string) (string, error) {
@@ -179,7 +200,12 @@ func (w *NativeWorkspace) Glob(pattern string) (string, error) {
 			return nil
 		}
 		if d.Type()&os.ModeSymlink != 0 {
-			if _, err := w.resolve(rel); err != nil {
+			resolved, err := w.resolve(rel)
+			if err != nil {
+				return nil
+			}
+			info, err := os.Stat(resolved)
+			if err != nil || info.IsDir() {
 				return nil
 			}
 		}

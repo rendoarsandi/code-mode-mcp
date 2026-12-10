@@ -117,7 +117,7 @@ sh (code_exec only, when allowShell !== false; global $ also bound as sh.$):
 
 Sessions & Guardrails:
   - Pass sessionId (optional) to reuse a persistent Goja VM & scratch console across turns (isolated per read-only vs read-write). Pass resetSession: true to clear.
-  - Sticky cwd: once cwd is passed (or configured via -cwd / CODE_MODE_CWD), subsequent calls in the same session or server process inherit it automatically when cwd is omitted.
+  - Sticky cwd: once cwd is passed (or configured via -cwd / CODE_MODE_CWD), subsequent calls in the same session or server process inherit it automatically when cwd is omitted (code_read sticky cwd is isolated from code_exec). When -cwd or CODE_MODE_CWD is set, all calls are confined to that workspace root.
   - Per-invocation guardrails: max 40 shell calls, 64 MiB file reads, 8 concurrent background jobs.
   - Cross-file edits are ATOMIC by default (atomic: true): if file #2 throws, file #1 is rolled back and disk stays untouched.
   - Truncated outputs preserve head+tail and return an outputId; pass { outputId, outputOffset } to code_read to page through the dropped bytes without re-running the script.
@@ -142,7 +142,7 @@ func toolsList() []map[string]any {
 					},
 					"cwd": map[string]any{
 						"type":        "string",
-						"description": "Workspace root directory (paths are jailed inside this directory). Optional after the first call — defaults to session cwd, last used cwd, CODE_MODE_CWD / -cwd, or server working directory.",
+						"description": "Workspace root directory (paths are jailed inside this directory, and confined to -cwd / CODE_MODE_CWD when configured). Optional after the first call — defaults to session cwd, last used code_read cwd, CODE_MODE_CWD / -cwd, or server working directory.",
 					},
 					"sessionId": map[string]any{
 						"type":        "string",
@@ -183,7 +183,7 @@ func toolsList() []map[string]any {
 					},
 					"cwd": map[string]any{
 						"type":        "string",
-						"description": "Workspace root directory (paths are jailed inside this directory). Optional after the first call — defaults to session cwd, last used cwd, CODE_MODE_CWD / -cwd, or server working directory.",
+						"description": "Workspace root directory (paths are jailed inside this directory, and confined to -cwd / CODE_MODE_CWD when configured). Optional after the first call — defaults to session cwd, last used code_exec cwd, CODE_MODE_CWD / -cwd, or server working directory.",
 					},
 					"sessionId": map[string]any{
 						"type":        "string",
@@ -540,7 +540,7 @@ func serveStdio(r io.Reader, w io.Writer) error {
 }
 
 func main() {
-	cwdFlag := flag.String("cwd", "", "default workspace root directory")
+	cwdFlag := flag.String("cwd", "", "workspace root directory (enforces containment when set)")
 	flag.Parse()
 	configuredCwd := strings.TrimSpace(*cwdFlag)
 	cwdSource := "-cwd"

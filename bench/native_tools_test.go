@@ -180,13 +180,56 @@ func TestNativeWorkspaceValidSymlinksAndDotDotFilenames(t *testing.T) {
 		t.Fatalf("ReadFile(..env.local) failed: err=%v out=%q", err, out)
 	}
 
-	// Glob should include in-workspace symlink and ..env.local.
+	// Glob should include in-workspace file symlink and ..env.local,
+	// and omit in-workspace directory symlinks and dangling internal symlinks.
+	if err := os.Symlink(filepath.Join("sub", "does_not_exist.txt"), filepath.Join(realWS, "dangling_internal.txt")); err != nil {
+		t.Fatalf("symlink dangling_internal.txt: %v", err)
+	}
 	globOut, err := ws.Glob("**/*")
 	if err != nil {
 		t.Fatalf("Glob failed: %v", err)
 	}
 	if !strings.Contains(globOut, "inlink.txt") || !strings.Contains(globOut, "..env.local") {
 		t.Fatalf("Glob missing expected valid entries:\n%s", globOut)
+	}
+	for _, line := range strings.Split(globOut, "\n") {
+		if line == "indirlink" || line == "dangling_internal.txt" {
+			t.Fatalf("Glob should omit directory/dangling symlink %q:\n%s", line, globOut)
+		}
+	}
+
+	// Relative dangling symlink inside a symlinked directory pointing outside root must be rejected.
+	outsideDir := filepath.Join(baseDir, "outside-rel")
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatalf("mkdir outsideDir: %v", err)
+	}
+	deepDir := filepath.Join(realWS, "a", "b")
+	if err := os.MkdirAll(deepDir, 0o755); err != nil {
+		t.Fatalf("mkdir deepDir: %v", err)
+	}
+	// ws/a/b/rootlink -> ../.. (points to realWS)
+	if err := os.Symlink(filepath.Join("..", ".."), filepath.Join(deepDir, "rootlink")); err != nil {
+		t.Fatalf("symlink rootlink: %v", err)
+	}
+	// ws/dangling_rel_escape -> ../outside-rel/pwned.txt (escapes realWS)
+	if err := os.Symlink(filepath.Join("..", "outside-rel", "pwned.txt"), filepath.Join(realWS, "dangling_rel_escape")); err != nil {
+		t.Fatalf("symlink dangling_rel_escape: %v", err)
+	}
+	if _, err := ws.WriteFile("a/b/rootlink/dangling_rel_escape", "PWNED"); err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+		t.Fatalf("expected escape error for relative dangling symlink through symlinked dir, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(outsideDir, "pwned.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("escaped file should not exist: statErr=%v", statErr)
+	}
+
+	// Non-existent root must fail closed.
+	missingRoot := filepath.Join(baseDir, "missing-ws")
+	if _, err := NewNativeWorkspace(missingRoot); err == nil {
+		t.Fatalf("expected NewNativeWorkspace to fail on missing root")
+	}
+	badWS := &NativeWorkspace{Root: missingRoot}
+	if _, err := badWS.ReadFile("ok.txt", 0, 0); err == nil {
+		t.Fatalf("expected ReadFile on missing root to fail closed")
 	}
 
 	// Grep should find edited content via internal symlink.

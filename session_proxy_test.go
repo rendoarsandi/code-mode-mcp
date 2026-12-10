@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -94,7 +95,7 @@ func TestStaleShellClosuresRespectAllowShellFalse(t *testing.T) {
 		AllowShell: &allowFalse,
 		Code: `
 			globalThis._savedPrint("turn2-stdout-marker");
-			var canary = ` + "`" + canaryPath + "`" + `;
+			var canary = ` + strconv.Quote(canaryPath) + `;
 			var checks = [
 				["spawn",    function() { return globalThis._savedSpawn("printf SHELL_CANARY_OK > " + canary); }],
 				["run",      function() { return globalThis._savedRun("printf SHELL_CANARY_OK > " + canary); }],
@@ -287,7 +288,7 @@ func TestStaleReadGitZipClosuresRespectCwdJail(t *testing.T) {
 			}
 			var escapeErr = "";
 			try {
-				globalThis._savedRead("../" + ` + "`" + filepath.Base(dirA) + "`" + ` + "/marker_a.txt");
+				globalThis._savedRead("../" + ` + strconv.Quote(filepath.Base(dirA)) + ` + "/marker_a.txt");
 			} catch (e) {
 				escapeErr = String(e);
 			}

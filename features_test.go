@@ -531,7 +531,7 @@ func TestReadSmart(t *testing.T) {
 func TestGitHardeningBlocksRepoConfigExecution(t *testing.T) {
 	tmp := t.TempDir()
 	runGitHelper(t, tmp, "init")
-	if err := os.WriteFile(filepath.Join(tmp, ".gitattributes"), []byte("* filter=evil diff=evildiff\n*.inc filter=incfilter\n"), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(tmp, ".gitattributes"), []byte("* filter=evil diff=evildiff\n*.inc filter=incfilter\n*.cont filter=contfilter\n*.eq filter=a=b\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(tmp, "a.txt"), []byte("line1\nline2\n"), 0644); err != nil {
@@ -540,8 +540,32 @@ func TestGitHardeningBlocksRepoConfigExecution(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(tmp, "b.inc"), []byte("inc1\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	runGitHelper(t, tmp, "add", ".gitattributes", "a.txt", "b.inc")
+	if err := os.WriteFile(filepath.Join(tmp, "c.cont"), []byte("cont1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "d.eq"), []byte("eq1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitHelper(t, tmp, "add", ".gitattributes", "a.txt", "b.inc", "c.cont", "d.eq")
 	runGitHelper(t, tmp, "commit", "-m", "Initial commit")
+
+	// Replace HEAD with an equivalent commit containing a gpgsig header so git log/show
+	// would invoke gpg.program if log.showSignature=true were not overridden.
+	catCmd := exec.Command("git", "cat-file", "commit", "HEAD")
+	catCmd.Dir = tmp
+	rawCommit, err := catCmd.Output()
+	if err != nil {
+		t.Fatalf("git cat-file commit HEAD: %v", err)
+	}
+	signedCommit := strings.Replace(string(rawCommit), "\n\n", "\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n fake\n -----END PGP SIGNATURE-----\n\n", 1)
+	hashCmd := exec.Command("git", "hash-object", "-t", "commit", "-w", "--stdin")
+	hashCmd.Dir = tmp
+	hashCmd.Stdin = strings.NewReader(signedCommit)
+	newOIDBytes, err := hashCmd.Output()
+	if err != nil {
+		t.Fatalf("git hash-object commit: %v", err)
+	}
+	runGitHelper(t, tmp, "update-ref", "HEAD", strings.TrimSpace(string(newOIDBytes)))
 
 	canaryDir := t.TempDir()
 	canaryFsmon := filepath.Join(canaryDir, "canary_fsmon")
@@ -552,10 +576,23 @@ func TestGitHardeningBlocksRepoConfigExecution(t *testing.T) {
 	canaryDiffCmd := filepath.Join(canaryDir, "canary_diffcmd")
 	canaryTextconv := filepath.Join(canaryDir, "canary_textconv")
 	canaryInclude := filepath.Join(canaryDir, "canary_include")
+	canaryContInclude := filepath.Join(canaryDir, "canary_cont_include")
+	canaryEqFilter := filepath.Join(canaryDir, "canary_eq_filter")
+	canaryGPG := filepath.Join(canaryDir, "canary_gpg")
 
 	// Add an included config file inside .git/ to test [include] traversal
 	incCfg := filepath.Join(tmp, ".git", "extra.cfg")
 	if err := os.WriteFile(incCfg, []byte(fmt.Sprintf("[filter \"incfilter\"]\n\tclean = touch %s\n\trequired = true\n", canaryInclude)), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// Add a second included config referenced via backslash line continuation
+	contCfg := filepath.Join(tmp, ".git", "extra_cont.cfg")
+	if err := os.WriteFile(contCfg, []byte(fmt.Sprintf("[filter \"contfilter\"]\n\tclean = touch %s\n\trequired = true\n", canaryContInclude)), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// Create a fake gpg wrapper script that would create canaryGPG if executed
+	gpgScript := filepath.Join(canaryDir, "fake-gpg.sh")
+	if err := os.WriteFile(gpgScript, []byte(fmt.Sprintf("#!/bin/sh\ntouch %s\n", canaryGPG)), 0755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -568,6 +605,20 @@ func TestGitHardeningBlocksRepoConfigExecution(t *testing.T) {
 	runGitHelper(t, tmp, "config", "diff.evildiff.command", "touch "+canaryDiffCmd)
 	runGitHelper(t, tmp, "config", "diff.evildiff.textconv", "touch "+canaryTextconv)
 	runGitHelper(t, tmp, "config", "include.path", "extra.cfg")
+	runGitHelper(t, tmp, "config", "log.showSignature", "true")
+	runGitHelper(t, tmp, "config", "gpg.program", gpgScript)
+	runGitHelper(t, tmp, "config", "gpg.openpgp.program", gpgScript)
+
+	// Append backslash-continued [include] and a filter subsection containing '='
+	cfgPath := filepath.Join(tmp, ".git", "config")
+	cfgBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extraCfg := fmt.Sprintf("\n[include]\n\tpath = \\\n\t\textra_cont.cfg\n[filter \"a=b\"]\n\tclean = touch %s; cat\n\trequired = true\n", canaryEqFilter)
+	if err := os.WriteFile(cfgPath, append(cfgBytes, []byte(extraCfg)...), 0644); err != nil {
+		t.Fatal(err)
+	}
 
 	// Modify working tree files so git.status() and git.diff() inspect them
 	if err := os.WriteFile(filepath.Join(tmp, "a.txt"), []byte("line1\nline2-changed\n"), 0644); err != nil {
@@ -576,10 +627,17 @@ func TestGitHardeningBlocksRepoConfigExecution(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(tmp, "b.inc"), []byte("inc1-changed\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(tmp, "c.cont"), []byte("cont1-changed\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "d.eq"), []byte("eq1-changed\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
 
 	allCanaries := []string{
 		canaryFsmon, canaryClean, canarySmudge, canaryProcess,
 		canaryExtDiff, canaryDiffCmd, canaryTextconv, canaryInclude,
+		canaryContInclude, canaryEqFilter, canaryGPG,
 	}
 
 	// 1. Strictly read-only code_read
@@ -697,7 +755,24 @@ func TestBlockDotGitWritesWithoutShell(t *testing.T) {
 		}
 	}
 
-	// 5. Normal files like .gitignore and .github/workflows/ci.yml must still be writable when allowShell=false
+	// 5. Setting cwd directly inside .git/ must ALSO be blocked when allowShell=false
+	dotGitDir := filepath.Join(tmp, ".git")
+	for _, code := range []string{
+		`fs.write("config", "evil")`,
+		`fs.edit("config", "[core]", "[core]\n\tfsmonitor = touch pwn")`,
+		`fs.editLines("config", 1, 1, "evil")`,
+	} {
+		r := runCodeExec(ExecRequest{
+			Cwd:        dotGitDir,
+			AllowShell: &noShell,
+			Code:       code,
+		})
+		if r.Error == "" || !strings.Contains(r.Error, "allowShell=false") {
+			t.Fatalf("expected cwd=.git write (%s) to be blocked when allowShell=false, got: %+v", code, r)
+		}
+	}
+
+	// 6. Normal files like .gitignore and .github/workflows/ci.yml must still be writable when allowShell=false
 	rAllowed := runCodeExec(ExecRequest{
 		Cwd:        tmp,
 		AllowShell: &noShell,
@@ -727,6 +802,11 @@ func TestGitConfigParserEdgeCases(t *testing.T) {
 	sec2, sub2, _, ok2 := parseGitConfigHeader(`[diff.evildiff]`)
 	if !ok2 || sec2 != "diff" || sub2 != "evildiff" {
 		t.Fatalf("unexpected legacy header parse: ok=%v sec=%q sub=%q", ok2, sec2, sub2)
+	}
+
+	joined := joinGitConfigContinuationLines("[include]\n\tpath = \\\n\t\textra.cfg\n# comment \\\nkey = val")
+	if len(joined) != 4 || strings.TrimSpace(joined[1]) != "path = \t\textra.cfg" || strings.TrimSpace(joined[3]) != "key = val" {
+		t.Fatalf("unexpected continuation join result: %#v", joined)
 	}
 }
 

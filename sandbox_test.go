@@ -293,3 +293,108 @@ func TestCodeExecBlocksMultilevelSymlinkEscapeAndAllowsNestedWrites(t *testing.T
 		t.Fatalf("unexpected inlink written file: got=%q err=%v", string(gotIn), err)
 	}
 }
+
+func TestRevertAllReverifiesContainment(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	outside := filepath.Join(base, "outside")
+	if err := os.MkdirAll(filepath.Join(workspace, "dir"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outside, 0755); err != nil {
+		t.Fatal(err)
+	}
+	outsideTarget := filepath.Join(outside, "target.txt")
+	if err := os.WriteFile(outsideTarget, []byte("OUTSIDE_ORIG"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	wsFile := filepath.Join(workspace, "dir", "target.txt")
+	if err := os.WriteFile(wsFile, []byte("WS_ORIG"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	sb := &sandbox{
+		root:            workspace,
+		atomic:          false,
+		allowShell:      false,
+		originals:       make(map[string]origFileSnap),
+		absByRel:        make(map[string]string),
+		committedOnDisk: make(map[string]bool),
+		staged:          make(map[string][]byte),
+	}
+
+	abs, rel, err := sb.resolvePath("dir/target.txt")
+	if err != nil {
+		t.Fatalf("resolvePath failed: %v", err)
+	}
+	if err := sb.stageWrite(abs, rel, []byte("WS_UPDATED")); err != nil {
+		t.Fatalf("stageWrite failed: %v", err)
+	}
+
+	// Swap workspace/dir with a symlink to outside before revertAll runs.
+	if err := os.RemoveAll(filepath.Join(workspace, "dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(workspace, "dir")); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = sb.revertAll()
+	if err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+		t.Fatalf("expected revertAll to reject swapped symlink escape, got: %v", err)
+	}
+	got, err := os.ReadFile(outsideTarget)
+	if err != nil || string(got) != "OUTSIDE_ORIG" {
+		t.Fatalf("outside file was modified by revertAll! got=%q err=%v", string(got), err)
+	}
+}
+
+func TestStageToCommitSwapToDotGitBlocked(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(filepath.Join(workspace, ".git"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(workspace, "dir"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	origGitCfg := filepath.Join(workspace, ".git", "config")
+	if err := os.WriteFile(origGitCfg, []byte("[core]\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	sb := &sandbox{
+		root:            workspace,
+		atomic:          true,
+		allowShell:      false,
+		originals:       make(map[string]origFileSnap),
+		absByRel:        make(map[string]string),
+		committedOnDisk: make(map[string]bool),
+		staged:          make(map[string][]byte),
+	}
+
+	abs, rel, err := sb.resolvePath("dir/config")
+	if err != nil {
+		t.Fatalf("resolvePath failed: %v", err)
+	}
+	if err := sb.stageWrite(abs, rel, []byte("[core]\n\tfsmonitor = evil\n")); err != nil {
+		t.Fatalf("stageWrite failed: %v", err)
+	}
+
+	// Swap workspace/dir with a symlink to workspace/.git before commitStaged.
+	if err := os.RemoveAll(filepath.Join(workspace, "dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(workspace, ".git"), filepath.Join(workspace, "dir")); err != nil {
+		t.Fatal(err)
+	}
+
+	err = sb.commitStaged()
+	if err == nil || !strings.Contains(err.Error(), "allowShell=false") {
+		t.Fatalf("expected commitStaged to reject symlink swap into .git/, got: %v", err)
+	}
+	got, err := os.ReadFile(origGitCfg)
+	if err != nil || string(got) != "[core]\n" {
+		t.Fatalf(".git/config was modified! got=%q err=%v", string(got), err)
+	}
+}

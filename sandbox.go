@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -272,6 +273,7 @@ type origFileSnap struct {
 
 type sandbox struct {
 	root            string
+	realRoot        string
 	dryRun          bool
 	readOnly        bool
 	atomic          bool
@@ -384,12 +386,16 @@ func isGitMetadataPath(rel string) bool {
 	return false
 }
 
-func (s *sandbox) checkWriteAllowed(rel string) error {
+func (s *sandbox) checkWriteAllowed(abs, rel string) error {
 	if s.readOnly {
 		return errors.New("write operations are disabled in read-only mode (code_read)")
 	}
-	if !s.allowShell && isGitMetadataPath(rel) {
-		return fmt.Errorf("writing to %q is blocked when shell execution is disabled (allowShell=false)", rel)
+	if !s.allowShell && (isGitMetadataPath(rel) || isGitMetadataPath(abs)) {
+		display := rel
+		if !isGitMetadataPath(rel) && abs != "" {
+			display = abs
+		}
+		return fmt.Errorf("writing to %q is blocked when shell execution is disabled (allowShell=false)", display)
 	}
 	return nil
 }
@@ -399,7 +405,7 @@ func (s *sandbox) writeContainedFile(abs string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := s.checkWriteAllowed(resolvedRel); err != nil {
+	if err := s.checkWriteAllowed(resolvedAbs, resolvedRel); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(resolvedAbs), 0755); err != nil {
@@ -409,14 +415,14 @@ func (s *sandbox) writeContainedFile(abs string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := s.checkWriteAllowed(resolvedRel); err != nil {
+	if err := s.checkWriteAllowed(resolvedAbs, resolvedRel); err != nil {
 		return err
 	}
 	return os.WriteFile(resolvedAbs, data, 0644)
 }
 
 func (s *sandbox) stageWrite(abs, rel string, data []byte) error {
-	if err := s.checkWriteAllowed(rel); err != nil {
+	if err := s.checkWriteAllowed(abs, rel); err != nil {
 		return err
 	}
 	if _, _, err := s.resolvePath(abs); err != nil {
@@ -466,11 +472,24 @@ func (s *sandbox) revertAll() (int, error) {
 			}
 			orig := s.originals[abs]
 			if orig.existed {
-				if err := os.WriteFile(abs, orig.data, 0644); err != nil && firstErr == nil {
+				if err := s.writeContainedFile(abs, orig.data); err != nil && firstErr == nil {
 					firstErr = err
 				}
 			} else {
-				if err := os.Remove(abs); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
+				resolvedAbs, resolvedRel, rerr := s.resolvePath(abs)
+				if rerr != nil {
+					if firstErr == nil {
+						firstErr = rerr
+					}
+					continue
+				}
+				if cerr := s.checkWriteAllowed(resolvedAbs, resolvedRel); cerr != nil {
+					if firstErr == nil {
+						firstErr = cerr
+					}
+					continue
+				}
+				if err := os.Remove(resolvedAbs); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
 					firstErr = err
 				}
 			}
@@ -644,10 +663,14 @@ func (s *sandbox) resolvePath(rel string) (string, string, error) {
 	} else {
 		target = filepath.Clean(filepath.Join(s.root, rel))
 	}
-	// Resolve symlinks on root and fail closed if root cannot be resolved.
-	realRoot, err := filepath.EvalSymlinks(s.root)
-	if err != nil {
-		return "", "", fmt.Errorf("failed to resolve workspace root %q: %w", s.root, err)
+	// Resolve symlinks on root (using cached realRoot when already canonicalized) and fail closed.
+	realRoot := s.realRoot
+	if realRoot == "" {
+		var err error
+		realRoot, err = filepath.EvalSymlinks(s.root)
+		if err != nil {
+			return "", "", fmt.Errorf("failed to resolve workspace root %q: %w", s.root, err)
+		}
 	}
 	checkPath, err := resolveCanonicalPath(target)
 	if err != nil {
@@ -839,25 +862,41 @@ func (s *sandbox) walkFiles(pattern string, maxFiles int, ignore []string) ([]st
 	return out, truncated, err
 }
 
-func gitSafeEnv() []string {
+type gitConfigOverride struct {
+	key   string
+	value string
+}
+
+func gitSafeEnv(overrides []gitConfigOverride) []string {
 	blockedExact := map[string]bool{
-		"GIT_CONFIG_NOSYSTEM":   true,
-		"GIT_CONFIG_GLOBAL":     true,
-		"GIT_CONFIG_PARAMETERS": true,
-		"GIT_CONFIG_COUNT":      true,
-		"GIT_ATTR_NOSYSTEM":     true,
-		"GIT_TERMINAL_PROMPT":   true,
-		"GIT_EXTERNAL_DIFF":     true,
-		"GIT_PAGER":             true,
-		"GIT_EDITOR":            true,
-		"GIT_SEQUENCE_EDITOR":   true,
-		"GIT_SSH":               true,
-		"GIT_SSH_COMMAND":       true,
-		"GIT_ASKPASS":           true,
-		"SSH_ASKPASS":           true,
+		"GIT_CONFIG_NOSYSTEM":              true,
+		"GIT_CONFIG_GLOBAL":                true,
+		"GIT_CONFIG_PARAMETERS":            true,
+		"GIT_CONFIG_COUNT":                 true,
+		"GIT_CONFIG":                       true,
+		"GIT_ATTR_NOSYSTEM":                true,
+		"GIT_ATTR_NOGLOBAL":                true,
+		"GIT_TERMINAL_PROMPT":              true,
+		"GIT_EXTERNAL_DIFF":                true,
+		"GIT_PAGER":                        true,
+		"GIT_EDITOR":                       true,
+		"GIT_SEQUENCE_EDITOR":              true,
+		"GIT_SSH":                          true,
+		"GIT_SSH_COMMAND":                  true,
+		"GIT_ASKPASS":                      true,
+		"SSH_ASKPASS":                      true,
+		"GIT_DIR":                          true,
+		"GIT_WORK_TREE":                    true,
+		"GIT_COMMON_DIR":                   true,
+		"GIT_INDEX_FILE":                   true,
+		"GIT_OBJECT_DIRECTORY":             true,
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES": true,
+		"GIT_EXEC_PATH":                    true,
+		"GIT_TEMPLATE_DIR":                 true,
+		"GIT_FSMONITOR_TEST":               true,
 	}
 	env := os.Environ()
-	out := make([]string, 0, len(env)+4)
+	out := make([]string, 0, len(env)+5+len(overrides)*2)
 	for _, kv := range env {
 		key := kv
 		if eq := strings.IndexByte(kv, '='); eq >= 0 {
@@ -875,6 +914,16 @@ func gitSafeEnv() []string {
 		"GIT_ATTR_NOSYSTEM=1",
 		"GIT_TERMINAL_PROMPT=0",
 	)
+	if len(overrides) > 0 {
+		out = append(out, "GIT_CONFIG_COUNT="+strconv.Itoa(len(overrides)))
+		for i, ov := range overrides {
+			idx := strconv.Itoa(i)
+			out = append(out,
+				"GIT_CONFIG_KEY_"+idx+"="+ov.key,
+				"GIT_CONFIG_VALUE_"+idx+"="+ov.value,
+			)
+		}
+	}
 	return out
 }
 
@@ -1040,7 +1089,40 @@ func parseGitConfigKeyValue(line string) (key, val string, ok bool) {
 	return key, strings.TrimSpace(sb.String()), true
 }
 
-func collectDangerousGitConfigOverrides(startDir string) []string {
+func joinGitConfigContinuationLines(content string) []string {
+	rawLines := strings.Split(content, "\n")
+	out := make([]string, 0, len(rawLines))
+	var acc strings.Builder
+	continuing := false
+	for _, raw := range rawLines {
+		line := strings.TrimSuffix(raw, "\r")
+		if continuing {
+			acc.WriteString(line)
+			line = acc.String()
+			acc.Reset()
+			continuing = false
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" && trimmed[0] != '#' && trimmed[0] != ';' {
+			bs := 0
+			for i := len(line) - 1; i >= 0 && line[i] == '\\'; i-- {
+				bs++
+			}
+			if bs%2 == 1 {
+				acc.WriteString(line[:len(line)-1])
+				continuing = true
+				continue
+			}
+		}
+		out = append(out, line)
+	}
+	if continuing {
+		out = append(out, acc.String())
+	}
+	return out
+}
+
+func collectDangerousGitConfigOverrides(startDir string) []gitConfigOverride {
 	cfgPaths := findGitConfigPaths(startDir)
 	if len(cfgPaths) == 0 {
 		return nil
@@ -1048,15 +1130,16 @@ func collectDangerousGitConfigOverrides(startDir string) []string {
 
 	visited := make(map[string]bool)
 	seenOverride := make(map[string]bool)
-	var overrides []string
+	var overrides []gitConfigOverride
 
-	addOverride := func(kv string) {
-		if strings.ContainsAny(kv, "\x00\n\r") {
+	addOverride := func(key, val string) {
+		if strings.ContainsAny(key, "\x00\n\r") || strings.ContainsAny(val, "\x00\n\r") {
 			return
 		}
-		if !seenOverride[kv] {
-			seenOverride[kv] = true
-			overrides = append(overrides, "-c", kv)
+		dedupKey := key + "\x00" + val
+		if !seenOverride[dedupKey] {
+			seenOverride[dedupKey] = true
+			overrides = append(overrides, gitConfigOverride{key: key, value: val})
 		}
 	}
 
@@ -1082,17 +1165,25 @@ func collectDangerousGitConfigOverrides(startDir string) []string {
 			switch section {
 			case "filter":
 				if subsection != "" && (k == "clean" || k == "smudge" || k == "process") {
-					addOverride("filter." + subsection + "." + k + "=")
-					addOverride("filter." + subsection + ".required=false")
+					addOverride("filter."+subsection+"."+k, "")
+					addOverride("filter."+subsection+".required", "false")
 				}
 			case "diff":
 				if subsection != "" && (k == "command" || k == "textconv") {
-					addOverride("diff." + subsection + "." + k + "=")
+					addOverride("diff."+subsection+"."+k, "")
+				}
+			case "gpg":
+				if subsection != "" && k == "program" {
+					addOverride("gpg."+subsection+".program", "false")
 				}
 			case "include", "includeif":
 				if k == "path" && v != "" {
 					incPath := v
-					if !filepath.IsAbs(incPath) {
+					if strings.HasPrefix(incPath, "~/") {
+						if home, err := os.UserHomeDir(); err == nil && home != "" {
+							incPath = filepath.Join(home, incPath[2:])
+						}
+					} else if !filepath.IsAbs(incPath) {
 						incPath = filepath.Join(filepath.Dir(absCfg), incPath)
 					}
 					scan(incPath, depth+1)
@@ -1100,7 +1191,7 @@ func collectDangerousGitConfigOverrides(startDir string) []string {
 			}
 		}
 
-		for _, rawLine := range strings.Split(string(data), "\n") {
+		for _, rawLine := range joinGitConfigContinuationLines(string(data)) {
 			line := strings.TrimSpace(rawLine)
 			if line == "" || line[0] == '#' || line[0] == ';' {
 				continue
@@ -1131,6 +1222,7 @@ func collectDangerousGitConfigOverrides(startDir string) []string {
 
 func (s *sandbox) runGit(args ...string) (string, error) {
 	safeArgs := []string{
+		"--no-pager",
 		"--no-optional-locks",
 		"-c", "core.fsmonitor=false",
 		"-c", "core.untrackedCache=false",
@@ -1138,21 +1230,27 @@ func (s *sandbox) runGit(args ...string) (string, error) {
 		"-c", "core.pager=cat",
 		"-c", "core.editor=false",
 		"-c", "core.sshCommand=false",
+		"-c", "core.alternateRefsCommand=false",
 		"-c", "diff.external=",
+		"-c", "diff.submodule=short",
+		"-c", "status.submoduleSummary=false",
 		"-c", "credential.helper=",
 		"-c", "protocol.ext.allow=never",
 		"-c", "core.attributesFile=" + os.DevNull,
+		"-c", "log.showSignature=false",
+		"-c", "gpg.program=false",
+		"-c", "gpg.openpgp.program=false",
+		"-c", "gpg.x509.program=false",
+		"-c", "gpg.ssh.program=false",
 	}
-	if dynOverrides := collectDangerousGitConfigOverrides(s.root); len(dynOverrides) > 0 {
-		safeArgs = append(safeArgs, dynOverrides...)
-	}
+	dynOverrides := collectDangerousGitConfigOverrides(s.root)
 	fullArgs := make([]string, 0, len(safeArgs)+len(args))
 	fullArgs = append(fullArgs, safeArgs...)
 	fullArgs = append(fullArgs, args...)
 
 	cmd := exec.CommandContext(s.ctx, "git", fullArgs...)
 	cmd.Dir = s.root
-	cmd.Env = gitSafeEnv()
+	cmd.Env = gitSafeEnv(dynOverrides)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -1869,6 +1967,9 @@ func runCodeExec(req ExecRequest) ExecResult {
 			root = wd
 		}
 	}
+	if root != "" && !filepath.IsAbs(root) && configuredRoot != "" {
+		root = filepath.Join(configuredRoot, root)
+	}
 	absRoot, err := resolveCanonicalDir(root)
 	if err != nil {
 		return ExecResult{Error: fmt.Sprintf("invalid cwd: %v", err), maxOut: maxOut}
@@ -1924,6 +2025,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 
 	sb := &sandbox{
 		root:            absRoot,
+		realRoot:        absRoot,
 		dryRun:          req.DryRun,
 		readOnly:        req.ReadOnly,
 		atomic:          atomic,
@@ -2889,7 +2991,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			if err != nil {
 				panic(vm.NewGoError(err))
 			}
-			if err := sb.checkWriteAllowed(rel); err != nil {
+			if err := sb.checkWriteAllowed(abs, rel); err != nil {
 				panic(vm.NewGoError(err))
 			}
 
@@ -3116,7 +3218,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			if err != nil {
 				panic(vm.NewGoError(err))
 			}
-			if err := sb.checkWriteAllowed(rel); err != nil {
+			if err := sb.checkWriteAllowed(abs, rel); err != nil {
 				panic(vm.NewGoError(err))
 			}
 			startLine := int(call.Arguments[1].ToInteger())
@@ -3205,7 +3307,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			if err != nil {
 				panic(vm.NewGoError(err))
 			}
-			if err := sb.checkWriteAllowed(rel); err != nil {
+			if err := sb.checkWriteAllowed(abs, rel); err != nil {
 				panic(vm.NewGoError(err))
 			}
 			content := call.Arguments[1].String()
