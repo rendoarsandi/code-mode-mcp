@@ -205,3 +205,77 @@ func TestMCPBenchServerLiveABFlow(t *testing.T) {
 		t.Fatalf("unexpected stdio output: %s", out.String())
 	}
 }
+
+type cwdInjectingLLMClient struct {
+	outsideDir  string
+	seenTools   []ToolDef
+	seenToolOut string
+	turn        int
+}
+
+func (c *cwdInjectingLLMClient) Chat(ctx context.Context, messages []LLMMessage, tools []ToolDef) (LLMResponse, error) {
+	c.seenTools = tools
+	if c.turn == 0 {
+		c.turn++
+		return LLMResponse{
+			ToolCalls: []ToolCall{{
+				ID:   "tc-1",
+				Name: "code_read",
+				Args: map[string]any{
+					"cwd":  c.outsideDir,
+					"code": `print("canary=" + fs.stat("canary.txt").exists + ",gomod=" + fs.stat("go.mod").exists)`,
+				},
+			}},
+		}, nil
+	}
+	for _, m := range messages {
+		if m.Role == "tool" {
+			c.seenToolOut = m.Content
+		}
+	}
+	return LLMResponse{Content: "done"}, nil
+}
+
+func TestLiveRunnerStripsCwdFromSchemaAndArgs(t *testing.T) {
+	bin := testServerBinary(t)
+	outsideDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outsideDir, "canary.txt"), []byte("SECRET_CANARY"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify stripCwdArg does not mutate input map and removes cwd
+	orig := map[string]any{"cwd": outsideDir, "code": "print(1)"}
+	stripped := stripCwdArg(orig)
+	if _, has := stripped["cwd"]; has {
+		t.Fatalf("expected stripCwdArg to remove cwd, got: %+v", stripped)
+	}
+	if orig["cwd"] != outsideDir {
+		t.Fatalf("expected stripCwdArg not to mutate original args map")
+	}
+
+	// Verify end-to-end in runSingleLiveTask: buildArmTools omits cwd and CallTool strips cwd
+	client := &cwdInjectingLLMClient{outsideDir: outsideDir}
+	tasks := DefaultTasks()
+	_, err := runSingleLiveTask(context.Background(), LiveConfig{
+		ServerBin: bin,
+		Model:     "test-cwd-strip",
+		MaxTurns:  3,
+	}, client, tasks[0], "codemode")
+	if err != nil {
+		t.Fatalf("runSingleLiveTask failed: %v", err)
+	}
+
+	if len(client.seenTools) == 0 {
+		t.Fatalf("expected codemode tools to be exposed to LLM client")
+	}
+	for _, td := range client.seenTools {
+		if props, ok := td.Parameters["properties"].(map[string]any); ok {
+			if _, hasCwd := props["cwd"]; hasCwd {
+				t.Fatalf("expected buildArmTools to strip cwd from %s schema, got properties: %+v", td.Name, props)
+			}
+		}
+	}
+	if !strings.Contains(client.seenToolOut, "canary=false,gomod=true") {
+		t.Fatalf("expected stripped cwd call to execute in fixture repo (canary=false,gomod=true), got: %s", client.seenToolOut)
+	}
+}

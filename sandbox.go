@@ -50,10 +50,11 @@ var defaultSkipDirs = map[string]bool{
 var defaultCheckFailRe = regexp.MustCompile(`(?i)(FAIL|ERROR|ERR!|ERR_ASSERTION|Exception|AssertionError|ReferenceError|TypeError|SyntaxError|panic:|fatal:|--- FAIL|not ok|✗|✘|✖)`)
 
 type ExecRequest struct {
-	Code         string `json:"code"`
-	Cwd          string `json:"cwd"`
-	FallbackCwd  string `json:"-"`
-	DryRun       bool   `json:"dryRun"`
+	Code           string `json:"code"`
+	Cwd            string `json:"cwd"`
+	FallbackCwd    string `json:"-"`
+	ConfiguredRoot string `json:"-"`
+	DryRun         bool   `json:"dryRun"`
 	ReadOnly     bool   `json:"readOnly"`
 	Atomic       *bool  `json:"atomic"`
 	DiffMode     string `json:"diffMode"`
@@ -1443,6 +1444,47 @@ func extractBaseSymbolName(query string) string {
 	return strings.TrimSpace(s)
 }
 
+func resolveCanonicalDir(dir string) (string, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	st, err := os.Stat(abs)
+	if err != nil || !st.IsDir() {
+		return "", fmt.Errorf("does not exist or is not a directory: %s", abs)
+	}
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Clean(real), nil
+}
+
+func isWithinRoot(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	return true
+}
+
+func resolveActiveConfiguredRoot(req ExecRequest) (string, error) {
+	raw := strings.TrimSpace(req.ConfiguredRoot)
+	if raw == "" {
+		raw = strings.TrimSpace(getConfiguredRoot())
+	}
+	if raw == "" {
+		raw = strings.TrimSpace(os.Getenv("CODE_MODE_CWD"))
+	}
+	if raw == "" {
+		return "", nil
+	}
+	return resolveCanonicalDir(raw)
+}
+
 func runCodeExec(req ExecRequest) ExecResult {
 	start := time.Now()
 	maxOut := req.MaxOutByte
@@ -1470,6 +1512,11 @@ func runCodeExec(req ExecRequest) ExecResult {
 		defer sess.mu.Unlock()
 	}
 
+	configuredRoot, err := resolveActiveConfiguredRoot(req)
+	if err != nil {
+		return ExecResult{Error: fmt.Sprintf("invalid configured workspace root: %v", err), maxOut: maxOut}
+	}
+
 	root := strings.TrimSpace(req.Cwd)
 	if root == "" && sess != nil && sess.cwd != "" {
 		root = sess.cwd
@@ -1477,20 +1524,20 @@ func runCodeExec(req ExecRequest) ExecResult {
 	if root == "" {
 		root = strings.TrimSpace(req.FallbackCwd)
 	}
-	if root == "" {
-		root = strings.TrimSpace(os.Getenv("CODE_MODE_CWD"))
+	if root == "" && configuredRoot != "" {
+		root = configuredRoot
 	}
 	if root == "" {
 		if wd, err := os.Getwd(); err == nil {
 			root = wd
 		}
 	}
-	absRoot, err := filepath.Abs(root)
+	absRoot, err := resolveCanonicalDir(root)
 	if err != nil {
 		return ExecResult{Error: fmt.Sprintf("invalid cwd: %v", err), maxOut: maxOut}
 	}
-	if st, err := os.Stat(absRoot); err != nil || !st.IsDir() {
-		return ExecResult{Error: fmt.Sprintf("cwd does not exist or is not a directory: %s", absRoot), maxOut: maxOut}
+	if configuredRoot != "" && !isWithinRoot(configuredRoot, absRoot) {
+		return ExecResult{Error: fmt.Sprintf("cwd %q escapes configured workspace root %q", root, configuredRoot), maxOut: maxOut}
 	}
 
 	timeoutMs := req.TimeoutMs
@@ -1520,7 +1567,9 @@ func runCodeExec(req ExecRequest) ExecResult {
 	var scratch *scratchConsole
 	var holder *sandboxHolder
 	if sess != nil {
-		sess.cwd = absRoot
+		if configuredRoot == "" || isWithinRoot(configuredRoot, absRoot) {
+			sess.cwd = absRoot
+		}
 		sess.lastUsed = time.Now()
 		sess.evalCount++
 		vm = sess.vm
