@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -715,5 +716,57 @@ func TestDirectAPIProvidersDisabled(t *testing.T) {
 	client, err := buildLLMClient(LiveConfig{Provider: "mock"}, "t1", "native")
 	if err != nil || client == nil {
 		t.Fatalf("expected mock provider to remain enabled, got client=%v err=%v", client, err)
+	}
+}
+
+func TestCreateFixtureRepoModuleWorkers(t *testing.T) {
+	gt, cleanup, err := CreateFixtureRepo(false)
+	if err != nil {
+		t.Fatalf("CreateFixtureRepo failed: %v", err)
+	}
+	defer cleanup()
+
+	expected := []struct {
+		mod   string
+		title string
+	}{
+		{"auth", "Auth"},
+		{"cache", "Cache"},
+		{"catalog", "Catalog"},
+		{"dispatch", "Dispatch"},
+		{"inventory", "Inventory"},
+		{"metrics", "Metrics"},
+		{"notify", "Notify"},
+		{"pricing", "Pricing"},
+		{"shipping", "Shipping"},
+		{"webhook", "Webhook"},
+	}
+
+	for idx, tc := range expected {
+		rel := filepath.Join("internal", "modules", tc.mod+".go")
+		data, err := os.ReadFile(filepath.Join(gt.RootDir, rel))
+		if err != nil {
+			t.Fatalf("read generated module %s: %v", rel, err)
+		}
+		src := string(data)
+
+		wantSnippets := []string{
+			"type " + tc.title + "Worker struct {",
+			"func New" + tc.title + "Worker(cfg config.LegacyConfig) *" + tc.title + "Worker {",
+			fmt.Sprintf("return &%sWorker{ID: %d, Cfg: cfg}", tc.title, idx+1),
+			"func (w *" + tc.title + "Worker) Summary() string {",
+			`return fmt.Sprintf("` + tc.mod + `:env=%s:retries=%d", w.Cfg.Env, w.Cfg.MaxRetries)`,
+		}
+		if tc.mod == "webhook" {
+			wantSnippets = append(wantSnippets,
+				`"benchapp/internal/billing"`,
+				"func HandleManualCapture(orderID string, cents int64) (string, error) {",
+			)
+		}
+		for _, want := range wantSnippets {
+			if !strings.Contains(src, want) {
+				t.Errorf("%s missing expected snippet %q\ngot:\n%s", rel, want, src)
+			}
+		}
 	}
 }
