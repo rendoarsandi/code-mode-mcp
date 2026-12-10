@@ -130,6 +130,8 @@ func (sb *sandbox) buildZipAPI(vm *goja.Runtime) map[string]any {
 			}
 			defer zr.Close()
 
+			includeGlob := compileGlob(globPat)
+			ignoreGlobs := compileGlobSet(ignore)
 			entries := make([]zipEntryInfo, 0, min(len(zr.File), maxEntries))
 			truncated := false
 			for _, f := range zr.File {
@@ -137,10 +139,10 @@ func (sb *sandbox) buildZipAPI(vm *goja.Runtime) map[string]any {
 					panic(vm.NewGoError(sb.ctx.Err()))
 				}
 				name := filepath.ToSlash(f.Name)
-				if len(ignore) > 0 && matchesAnyGlob(ignore, name) {
+				if ignoreGlobs.match(name) {
 					continue
 				}
-				if !matchGlob(globPat, name) {
+				if !includeGlob.match(name) {
 					continue
 				}
 				if len(entries) >= maxEntries {
@@ -294,6 +296,8 @@ func (sb *sandbox) buildZipAPI(vm *goja.Runtime) map[string]any {
 			}
 			defer zr.Close()
 
+			includeGlob := compileGlob(opts.globPat)
+			ignoreGlobs := compileGlobSet(opts.ignore)
 			hits := make([]zipGrepHit, 0, 32)
 			truncated := false
 			skippedLarge := 0
@@ -307,10 +311,10 @@ func (sb *sandbox) buildZipAPI(vm *goja.Runtime) map[string]any {
 					continue
 				}
 				name := filepath.ToSlash(f.Name)
-				if len(opts.ignore) > 0 && matchesAnyGlob(opts.ignore, name) {
+				if ignoreGlobs.match(name) {
 					continue
 				}
-				if !matchGlob(opts.globPat, name) {
+				if !includeGlob.match(name) {
 					continue
 				}
 				if f.UncompressedSize64 > uint64(defaultZipMaxReadBytes) {
