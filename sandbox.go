@@ -56,16 +56,16 @@ type ExecRequest struct {
 	FallbackCwd    string `json:"-"`
 	ConfiguredRoot string `json:"-"`
 	DryRun         bool   `json:"dryRun"`
-	ReadOnly     bool   `json:"readOnly"`
-	Atomic       *bool  `json:"atomic"`
-	DiffMode     string `json:"diffMode"`
-	AllowShell   *bool  `json:"allowShell"`
-	TimeoutMs    int    `json:"timeoutMs"`
-	MaxOutByte   int    `json:"maxOutputBytes"`
-	OutputId     string `json:"outputId"`
-	OutputOffset int    `json:"outputOffset"`
-	SessionId    string `json:"sessionId"`
-	ResetSession bool   `json:"resetSession"`
+	ReadOnly       bool   `json:"readOnly"`
+	Atomic         *bool  `json:"atomic"`
+	DiffMode       string `json:"diffMode"`
+	AllowShell     *bool  `json:"allowShell"`
+	TimeoutMs      int    `json:"timeoutMs"`
+	MaxOutByte     int    `json:"maxOutputBytes"`
+	OutputId       string `json:"outputId"`
+	OutputOffset   int    `json:"outputOffset"`
+	SessionId      string `json:"sessionId"`
+	ResetSession   bool   `json:"resetSession"`
 }
 
 type ExecResult struct {
@@ -274,6 +274,7 @@ type origFileSnap struct {
 type sandbox struct {
 	root            string
 	realRoot        string
+	configuredRoot  string
 	dryRun          bool
 	readOnly        bool
 	atomic          bool
@@ -867,7 +868,7 @@ type gitConfigOverride struct {
 	value string
 }
 
-func gitSafeEnv(overrides []gitConfigOverride) []string {
+func gitSafeEnv(overrides []gitConfigOverride, ceilingDir string) []string {
 	blockedExact := map[string]bool{
 		"GIT_CONFIG_NOSYSTEM":              true,
 		"GIT_CONFIG_GLOBAL":                true,
@@ -891,12 +892,13 @@ func gitSafeEnv(overrides []gitConfigOverride) []string {
 		"GIT_INDEX_FILE":                   true,
 		"GIT_OBJECT_DIRECTORY":             true,
 		"GIT_ALTERNATE_OBJECT_DIRECTORIES": true,
+		"GIT_CEILING_DIRECTORIES":          true,
 		"GIT_EXEC_PATH":                    true,
 		"GIT_TEMPLATE_DIR":                 true,
 		"GIT_FSMONITOR_TEST":               true,
 	}
 	env := os.Environ()
-	out := make([]string, 0, len(env)+5+len(overrides)*2)
+	out := make([]string, 0, len(env)+6+len(overrides)*2)
 	for _, kv := range env {
 		key := kv
 		if eq := strings.IndexByte(kv, '='); eq >= 0 {
@@ -914,6 +916,9 @@ func gitSafeEnv(overrides []gitConfigOverride) []string {
 		"GIT_ATTR_NOSYSTEM=1",
 		"GIT_TERMINAL_PROMPT=0",
 	)
+	if ceilingDir != "" {
+		out = append(out, "GIT_CEILING_DIRECTORIES="+ceilingDir)
+	}
 	if len(overrides) > 0 {
 		out = append(out, "GIT_CONFIG_COUNT="+strconv.Itoa(len(overrides)))
 		for i, ov := range overrides {
@@ -927,9 +932,16 @@ func gitSafeEnv(overrides []gitConfigOverride) []string {
 	return out
 }
 
-func findGitConfigPaths(startDir string) []string {
+func findGitConfigPaths(startDir, boundaryRoot string) []string {
 	dir := filepath.Clean(startDir)
+	boundary := ""
+	if boundaryRoot != "" {
+		boundary = filepath.Clean(boundaryRoot)
+	}
 	for {
+		if boundary != "" && !isWithinRoot(boundary, dir) {
+			return nil
+		}
 		dotGit := filepath.Join(dir, ".git")
 		info, err := os.Stat(dotGit)
 		if err == nil {
@@ -966,6 +978,9 @@ func findGitConfigPaths(startDir string) []string {
 				paths = append(paths, filepath.Join(gitDir, "config.worktree"))
 				return paths
 			}
+		}
+		if boundary != "" && dir == boundary {
+			return nil
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
@@ -1122,8 +1137,8 @@ func joinGitConfigContinuationLines(content string) []string {
 	return out
 }
 
-func collectDangerousGitConfigOverrides(startDir string) []gitConfigOverride {
-	cfgPaths := findGitConfigPaths(startDir)
+func collectDangerousGitConfigOverrides(startDir, boundaryRoot string) []gitConfigOverride {
+	cfgPaths := findGitConfigPaths(startDir, boundaryRoot)
 	if len(cfgPaths) == 0 {
 		return nil
 	}
@@ -1220,6 +1235,13 @@ func collectDangerousGitConfigOverrides(startDir string) []gitConfigOverride {
 	return overrides
 }
 
+func (s *sandbox) gitBoundaryRoot() string {
+	if s.configuredRoot != "" {
+		return s.configuredRoot
+	}
+	return s.root
+}
+
 func (s *sandbox) runGit(args ...string) (string, error) {
 	safeArgs := []string{
 		"--no-pager",
@@ -1243,14 +1265,21 @@ func (s *sandbox) runGit(args ...string) (string, error) {
 		"-c", "gpg.x509.program=false",
 		"-c", "gpg.ssh.program=false",
 	}
-	dynOverrides := collectDangerousGitConfigOverrides(s.root)
+	boundaryRoot := s.gitBoundaryRoot()
+	ceilingDir := ""
+	if boundaryRoot != "" {
+		if parent := filepath.Dir(boundaryRoot); parent != boundaryRoot {
+			ceilingDir = parent
+		}
+	}
+	dynOverrides := collectDangerousGitConfigOverrides(s.root, boundaryRoot)
 	fullArgs := make([]string, 0, len(safeArgs)+len(args))
 	fullArgs = append(fullArgs, safeArgs...)
 	fullArgs = append(fullArgs, args...)
 
 	cmd := exec.CommandContext(s.ctx, "git", fullArgs...)
 	cmd.Dir = s.root
-	cmd.Env = gitSafeEnv(dynOverrides)
+	cmd.Env = gitSafeEnv(dynOverrides, ceilingDir)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -2026,6 +2055,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 	sb := &sandbox{
 		root:            absRoot,
 		realRoot:        absRoot,
+		configuredRoot:  configuredRoot,
 		dryRun:          req.DryRun,
 		readOnly:        req.ReadOnly,
 		atomic:          atomic,
