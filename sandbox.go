@@ -1122,10 +1122,14 @@ func joinGitConfigContinuationLines(content string) []string {
 	return out
 }
 
-func collectDangerousGitConfigOverrides(startDir string) []gitConfigOverride {
+// maxGitConfigIncludeDepth is strictly greater than Git's MAX_INCLUDE_DEPTH (10)
+// so that all include chains Git can follow are scanned, while deeper chains fail closed.
+const maxGitConfigIncludeDepth = 16
+
+func collectDangerousGitConfigOverrides(startDir string) ([]gitConfigOverride, error) {
 	cfgPaths := findGitConfigPaths(startDir)
 	if len(cfgPaths) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	visited := make(map[string]bool)
@@ -1143,25 +1147,25 @@ func collectDangerousGitConfigOverrides(startDir string) []gitConfigOverride {
 		}
 	}
 
-	var scan func(cfgPath string, depth int)
-	scan = func(cfgPath string, depth int) {
-		if depth > 8 {
-			return
-		}
+	var scan func(cfgPath string, depth int) error
+	scan = func(cfgPath string, depth int) error {
 		absCfg := filepath.Clean(cfgPath)
 		if visited[absCfg] {
-			return
+			return nil
+		}
+		if depth > maxGitConfigIncludeDepth {
+			return fmt.Errorf("git config include depth exceeds limit (%d) at %s", maxGitConfigIncludeDepth, absCfg)
 		}
 		visited[absCfg] = true
 
 		data, err := os.ReadFile(absCfg)
 		if err != nil {
-			return
+			return nil
 		}
 
 		section := ""
 		subsection := ""
-		handleKV := func(k, v string) {
+		handleKV := func(k, v string) error {
 			switch section {
 			case "filter":
 				if subsection != "" && (k == "clean" || k == "smudge" || k == "process") {
@@ -1186,9 +1190,12 @@ func collectDangerousGitConfigOverrides(startDir string) []gitConfigOverride {
 					} else if !filepath.IsAbs(incPath) {
 						incPath = filepath.Join(filepath.Dir(absCfg), incPath)
 					}
-					scan(incPath, depth+1)
+					if err := scan(incPath, depth+1); err != nil {
+						return err
+					}
 				}
 			}
+			return nil
 		}
 
 		for _, rawLine := range joinGitConfigContinuationLines(string(data)) {
@@ -1202,22 +1209,29 @@ func collectDangerousGitConfigOverrides(startDir string) []gitConfigOverride {
 					subsection = sub
 					if rest != "" {
 						if k, v, ok := parseGitConfigKeyValue(rest); ok {
-							handleKV(k, v)
+							if err := handleKV(k, v); err != nil {
+								return err
+							}
 						}
 					}
 					continue
 				}
 			}
 			if k, v, ok := parseGitConfigKeyValue(line); ok {
-				handleKV(k, v)
+				if err := handleKV(k, v); err != nil {
+					return err
+				}
 			}
 		}
+		return nil
 	}
 
 	for _, p := range cfgPaths {
-		scan(p, 0)
+		if err := scan(p, 0); err != nil {
+			return nil, err
+		}
 	}
-	return overrides
+	return overrides, nil
 }
 
 func (s *sandbox) runGit(args ...string) (string, error) {
@@ -1243,7 +1257,10 @@ func (s *sandbox) runGit(args ...string) (string, error) {
 		"-c", "gpg.x509.program=false",
 		"-c", "gpg.ssh.program=false",
 	}
-	dynOverrides := collectDangerousGitConfigOverrides(s.root)
+	dynOverrides, err := collectDangerousGitConfigOverrides(s.root)
+	if err != nil {
+		return "", err
+	}
 	fullArgs := make([]string, 0, len(safeArgs)+len(args))
 	fullArgs = append(fullArgs, safeArgs...)
 	fullArgs = append(fullArgs, args...)
@@ -1254,7 +1271,7 @@ func (s *sandbox) runGit(args ...string) (string, error) {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err := cmd.Run()
+	err = cmd.Run()
 	if err != nil {
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
