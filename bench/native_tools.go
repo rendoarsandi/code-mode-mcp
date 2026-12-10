@@ -28,24 +28,96 @@ func NewNativeWorkspace(root string) (*NativeWorkspace, error) {
 	if err != nil {
 		return nil, err
 	}
+	if realRoot, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = realRoot
+	}
 	return &NativeWorkspace{Root: abs}, nil
 }
 
+func (w *NativeWorkspace) realRoot() (string, error) {
+	abs, err := filepath.Abs(w.Root)
+	if err != nil {
+		return "", err
+	}
+	if realRoot, err := filepath.EvalSymlinks(abs); err == nil {
+		return realRoot, nil
+	}
+	return abs, nil
+}
+
+// resolvePathWithSymlinks resolves symlinks on target. If target does not yet
+// exist, it walks up filepath.Dir until an existing ancestor (or dangling
+// symlink) is found, resolves symlinks on it, and re-appends the remaining
+// suffix.
+func resolvePathWithSymlinks(target string) (string, error) {
+	const maxSymlinkHops = 40
+	cur := filepath.Clean(target)
+	for hops := 0; hops < maxSymlinkHops; hops++ {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			return resolved, nil
+		}
+		var suffix []string
+		probe := cur
+		foundSymlink := false
+		for {
+			if resolved, err := filepath.EvalSymlinks(probe); err == nil {
+				for i := len(suffix) - 1; i >= 0; i-- {
+					resolved = filepath.Join(resolved, suffix[i])
+				}
+				return filepath.Clean(resolved), nil
+			}
+			if fi, err := os.Lstat(probe); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+				link, err := os.Readlink(probe)
+				if err != nil {
+					return "", err
+				}
+				if !filepath.IsAbs(link) {
+					link = filepath.Join(filepath.Dir(probe), link)
+				}
+				for i := len(suffix) - 1; i >= 0; i-- {
+					link = filepath.Join(link, suffix[i])
+				}
+				cur = filepath.Clean(link)
+				foundSymlink = true
+				break
+			}
+			parent := filepath.Dir(probe)
+			if parent == probe {
+				return "", fmt.Errorf("cannot resolve path %q", target)
+			}
+			suffix = append(suffix, filepath.Base(probe))
+			probe = parent
+		}
+		if !foundSymlink {
+			break
+		}
+	}
+	return "", fmt.Errorf("too many symlink hops resolving %q", target)
+}
+
 func (w *NativeWorkspace) resolve(rel string) (string, error) {
+	realRoot, err := w.realRoot()
+	if err != nil {
+		return "", fmt.Errorf("path %q escapes workspace root", rel)
+	}
 	if rel == "" {
-		return w.Root, nil
+		return realRoot, nil
 	}
 	var candidate string
 	if filepath.IsAbs(rel) {
 		candidate = filepath.Clean(rel)
 	} else {
-		candidate = filepath.Clean(filepath.Join(w.Root, rel))
+		candidate = filepath.Clean(filepath.Join(realRoot, rel))
 	}
-	relToRoot, err := filepath.Rel(w.Root, candidate)
-	if err != nil || strings.HasPrefix(relToRoot, "..") {
+	resolvedTarget, err := resolvePathWithSymlinks(candidate)
+	if err != nil {
 		return "", fmt.Errorf("path %q escapes workspace root", rel)
 	}
-	return candidate, nil
+	relToRoot, err := filepath.Rel(realRoot, resolvedTarget)
+	if err != nil || relToRoot == ".." || strings.HasPrefix(relToRoot, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("path %q escapes workspace root", rel)
+	}
+	return resolvedTarget, nil
 }
 
 // ReadFile mimics standard agent read_file output (1-based numbered lines,
@@ -86,8 +158,12 @@ func (w *NativeWorkspace) ReadFile(rel string, startLine, endLine int) (string, 
 
 // Glob lists workspace files matching an optional suffix/substring or glob pattern.
 func (w *NativeWorkspace) Glob(pattern string) (string, error) {
+	realRoot, err := w.realRoot()
+	if err != nil {
+		return "", err
+	}
 	var files []string
-	err := filepath.WalkDir(w.Root, func(path string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(realRoot, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
@@ -98,9 +174,14 @@ func (w *NativeWorkspace) Glob(pattern string) (string, error) {
 			}
 			return nil
 		}
-		rel, err := filepath.Rel(w.Root, path)
+		rel, err := filepath.Rel(realRoot, path)
 		if err != nil {
 			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			if _, err := w.resolve(rel); err != nil {
+				return nil
+			}
 		}
 		rel = filepath.ToSlash(rel)
 		if pattern == "" || pattern == "*" || pattern == "**/*" || matchSimpleGlob(pattern, rel) {
