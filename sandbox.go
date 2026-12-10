@@ -1035,36 +1035,44 @@ func parseSearchCallOpts(vm *goja.Runtime, args []goja.Value, sig string, defaul
 	return res
 }
 
-func (sb *sandbox) scanFilesParallel(files []string, fn func(idx int, rel string, data []byte)) int {
+func (sb *sandbox) scanFilesParallel(files []string, maxCount int, fn func(idx int, rel string, data []byte) int) int {
 	n := len(files)
 	if n == 0 {
 		return 0
 	}
+	target := 0
+	if maxCount > 0 {
+		target = maxCount + 1
+	}
 	var skippedLarge atomic.Int64
-	process := func(idx int) {
+	process := func(idx int) int {
 		if sb.ctx.Err() != nil {
-			return
+			return 0
 		}
 		rel := files[idx]
 		abs := filepath.Join(sb.root, filepath.FromSlash(rel))
 		info, err := os.Stat(abs)
 		if err != nil || info.IsDir() {
-			return
+			return 0
 		}
 		if info.Size() > 2*1024*1024 {
 			skippedLarge.Add(1)
-			return
+			return 0
 		}
 		data, err := sb.readFileBytes(abs)
 		if err != nil || bytes.IndexByte(data, 0) != -1 {
-			return
+			return 0
 		}
-		fn(idx, rel, data)
+		return fn(idx, rel, data)
 	}
 
 	if n <= 4 {
+		total := 0
 		for i := 0; i < n; i++ {
-			process(i)
+			total += process(i)
+			if target > 0 && total >= target {
+				break
+			}
 		}
 		return int(skippedLarge.Load())
 	}
@@ -1080,22 +1088,56 @@ func (sb *sandbox) scanFilesParallel(files []string, fn func(idx int, rel string
 		workers = n
 	}
 
-	var next atomic.Int64
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for w := 0; w < workers; w++ {
-		go func() {
-			defer wg.Done()
-			for {
-				i := int(next.Add(1) - 1)
-				if i >= n || sb.ctx.Err() != nil {
-					return
+	waveSize := workers
+	maxWaveSize := workers * 4
+	counts := make([]int, maxWaveSize)
+	total := 0
+
+	for start := 0; start < n && sb.ctx.Err() == nil; {
+		end := start + waveSize
+		if end > n {
+			end = n
+		}
+		waveLen := end - start
+		clear(counts[:waveLen])
+
+		waveWorkers := workers
+		if waveWorkers > waveLen {
+			waveWorkers = waveLen
+		}
+
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(waveWorkers)
+		for w := 0; w < waveWorkers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					offset := int(next.Add(1) - 1)
+					if offset >= waveLen || sb.ctx.Err() != nil {
+						return
+					}
+					counts[offset] = process(start + offset)
 				}
-				process(i)
+			}()
+		}
+		wg.Wait()
+
+		for j := 0; j < waveLen; j++ {
+			total += counts[j]
+		}
+		if target > 0 && total >= target {
+			break
+		}
+
+		start = end
+		if waveSize < maxWaveSize {
+			waveSize *= 2
+			if waveSize > maxWaveSize {
+				waveSize = maxWaveSize
 			}
-		}()
+		}
 	}
-	wg.Wait()
 	return int(skippedLarge.Load())
 }
 
@@ -1673,22 +1715,36 @@ func runCodeExec(req ExecRequest) ExecResult {
 				Text string `json:"text"`
 			}
 			perFile := make([][]hit, len(files))
-			skippedLarge := sb.scanFilesParallel(files, func(idx int, rel string, data []byte) {
-				lines := strings.Split(string(data), "\n")
+			skippedLarge := sb.scanFilesParallel(files, opts.maxCount, func(idx int, rel string, data []byte) int {
 				var local []hit
-				for li, line := range lines {
-					if re.MatchString(line) {
-						trimmed := strings.TrimSpace(line)
+				lineIdx := 0
+				rem := data
+				for {
+					nl := bytes.IndexByte(rem, '\n')
+					var lineBytes []byte
+					if nl >= 0 {
+						lineBytes = rem[:nl]
+					} else {
+						lineBytes = rem
+					}
+					if re.Match(lineBytes) {
+						trimmed := strings.TrimSpace(string(lineBytes))
 						if len(trimmed) > 200 {
 							trimmed = trimmed[:200] + "..."
 						}
-						local = append(local, hit{File: rel, Line: li + 1, Text: trimmed})
+						local = append(local, hit{File: rel, Line: lineIdx + 1, Text: trimmed})
 						if len(local) >= opts.maxCount+1 {
 							break
 						}
 					}
+					if nl < 0 {
+						break
+					}
+					rem = rem[nl+1:]
+					lineIdx++
 				}
 				perFile[idx] = local
+				return len(local)
 			})
 			hits := make([]hit, 0, 32)
 			truncated := false
@@ -1746,46 +1802,61 @@ func runCodeExec(req ExecRequest) ExecResult {
 				Text      string `json:"text"`
 			}
 			perFile := make([][]*grepFnEntry, len(files))
-			sb.scanFilesParallel(files, func(idx int, rel string, data []byte) {
-				lines := strings.Split(string(data), "\n")
+			sb.scanFilesParallel(files, opts.maxCount, func(idx int, rel string, data []byte) int {
+				var lines []string
 				var syms []symbolInfo
-				symsParsed := false
-				local := make([]*grepFnEntry, 0, 4)
-				seen := make(map[string]*grepFnEntry)
-				for li, line := range lines {
-					if !re.MatchString(line) {
-						continue
+				var local []*grepFnEntry
+				var seen map[string]*grepFnEntry
+				lineIdx := 0
+				rem := data
+				for {
+					nl := bytes.IndexByte(rem, '\n')
+					var lineBytes []byte
+					if nl >= 0 {
+						lineBytes = rem[:nl]
+					} else {
+						lineBytes = rem
 					}
-					if !symsParsed {
-						syms = extractSymbolsFromLines(rel, lines)
-						symsParsed = true
+					if re.Match(lineBytes) {
+						if lines == nil {
+							lines = strings.Split(string(data), "\n")
+							syms = extractSymbolsFromLines(rel, lines)
+							local = make([]*grepFnEntry, 0, 4)
+							seen = make(map[string]*grepFnEntry)
+						}
+						lineNum := lineIdx + 1
+						fn := extractFunctionAtWithSymbols(rel, lines, syms, lineNum, opts.maxLines)
+						key := fmt.Sprintf("%s:%d:%d", rel, fn.StartLine, fn.EndLine)
+						if existing, ok := seen[key]; ok {
+							existing.HitLines = append(existing.HitLines, lineNum)
+						} else {
+							if len(local) >= opts.maxCount+1 {
+								break
+							}
+							entry := &grepFnEntry{
+								Found:     fn.Found,
+								File:      fn.File,
+								Symbol:    fn.Symbol,
+								Receiver:  fn.Receiver,
+								Signature: fn.Signature,
+								StartLine: fn.StartLine,
+								EndLine:   fn.EndLine,
+								HitLines:  []int{lineNum},
+								Truncated: fn.Truncated,
+								Text:      fn.Text,
+							}
+							seen[key] = entry
+							local = append(local, entry)
+						}
 					}
-					lineNum := li + 1
-					fn := extractFunctionAtWithSymbols(rel, lines, syms, lineNum, opts.maxLines)
-					key := fmt.Sprintf("%s:%d:%d", rel, fn.StartLine, fn.EndLine)
-					if existing, ok := seen[key]; ok {
-						existing.HitLines = append(existing.HitLines, lineNum)
-						continue
-					}
-					if len(local) >= opts.maxCount+1 {
+					if nl < 0 {
 						break
 					}
-					entry := &grepFnEntry{
-						Found:     fn.Found,
-						File:      fn.File,
-						Symbol:    fn.Symbol,
-						Receiver:  fn.Receiver,
-						Signature: fn.Signature,
-						StartLine: fn.StartLine,
-						EndLine:   fn.EndLine,
-						HitLines:  []int{lineNum},
-						Truncated: fn.Truncated,
-						Text:      fn.Text,
-					}
-					seen[key] = entry
-					local = append(local, entry)
+					rem = rem[nl+1:]
+					lineIdx++
 				}
 				perFile[idx] = local
+				return len(local)
 			})
 
 			results := make([]*grepFnEntry, 0, opts.maxCount)
@@ -1837,9 +1908,9 @@ func runCodeExec(req ExecRequest) ExecResult {
 				Text      string `json:"text,omitempty"`
 			}
 			perFile := make([][]symHit, len(files))
-			sb.scanFilesParallel(files, func(idx int, rel string, data []byte) {
+			sb.scanFilesParallel(files, opts.maxCount, func(idx int, rel string, data []byte) int {
 				if !bytes.Contains(data, baseBytes) {
-					return
+					return 0
 				}
 				lines := strings.Split(string(data), "\n")
 				syms := extractSymbolsFromLines(rel, lines)
@@ -1863,8 +1934,12 @@ func runCodeExec(req ExecRequest) ExecResult {
 						h.Truncated = fn.Truncated
 					}
 					local = append(local, h)
+					if len(local) >= opts.maxCount+1 {
+						break
+					}
 				}
 				perFile[idx] = local
+				return len(local)
 			})
 
 			results := make([]symHit, 0, opts.maxCount)
@@ -1916,9 +1991,9 @@ func runCodeExec(req ExecRequest) ExecResult {
 				Text      string   `json:"text,omitempty"`
 			}
 			perFile := make([][]*callerEntry, len(files))
-			sb.scanFilesParallel(files, func(idx int, rel string, data []byte) {
+			sb.scanFilesParallel(files, opts.maxCount, func(idx int, rel string, data []byte) int {
 				if !bytes.Contains(data, baseBytes) {
-					return
+					return 0
 				}
 				lines := strings.Split(string(data), "\n")
 				var syms []symbolInfo
@@ -1966,6 +2041,9 @@ func runCodeExec(req ExecRequest) ExecResult {
 						}
 						continue
 					}
+					if len(local) >= opts.maxCount+1 {
+						break
+					}
 					entry := &callerEntry{
 						File:      rel,
 						Caller:    callerName,
@@ -1982,6 +2060,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 					local = append(local, entry)
 				}
 				perFile[idx] = local
+				return len(local)
 			})
 
 			results := make([]*callerEntry, 0, opts.maxCount)
