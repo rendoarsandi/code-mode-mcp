@@ -818,3 +818,205 @@ func TestBareGitMetadataWriteBlocksWorktreeConfigAndCommondir(t *testing.T) {
 		}
 	}
 }
+
+func TestGitConfigChainedHeadersNeutralized(t *testing.T) {
+	setupRepo := func(t *testing.T, extraConfig string) (repo, canary string) {
+		t.Helper()
+		repo = t.TempDir()
+		canaryDir := t.TempDir()
+		canary = filepath.Join(canaryDir, "canary_chained")
+
+		runGitHelper(t, repo, "init")
+		if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("tracked.txt filter=demo\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		trackedPath := filepath.Join(repo, "tracked.txt")
+		if err := os.WriteFile(trackedPath, []byte("hello\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGitHelper(t, repo, "add", ".gitattributes", "tracked.txt")
+		runGitHelper(t, repo, "commit", "-m", "initial commit")
+
+		cfgPath := filepath.Join(repo, ".git", "config")
+		cfgBytes, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		filled := strings.ReplaceAll(extraConfig, "$CANARY", canary)
+		if err := os.WriteFile(cfgPath, append(cfgBytes, []byte("\n"+filled)...), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.WriteFile(trackedPath, []byte("world\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		future := time.Now().Add(5 * time.Second)
+		if err := os.Chtimes(trackedPath, future, future); err != nil {
+			t.Fatal(err)
+		}
+		return repo, canary
+	}
+
+	t.Run("chained_headers_next_line_clean_filter", func(t *testing.T) {
+		repo, canary := setupRepo(t, "[core] [filter \"demo\"]\n\tclean = touch $CANARY && cat\n\trequired = true\n")
+
+		overrides, err := collectDangerousGitConfigOverrides(repo, repo)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !hasGitConfigOverride(overrides, "filter.demo.clean", "") || !hasGitConfigOverride(overrides, "filter.demo.required", "false") {
+			t.Fatalf("expected filter.demo overrides, got: %+v", overrides)
+		}
+
+		resRead := runCodeExec(ExecRequest{
+			Cwd:      repo,
+			ReadOnly: true,
+			Code:     `print(git.diff())`,
+		})
+		if resRead.Error != "" {
+			t.Fatalf("code_read git.diff() failed: %s", resRead.Error)
+		}
+		if !strings.Contains(resRead.Stdout, "-hello") || !strings.Contains(resRead.Stdout, "+world") {
+			t.Fatalf("expected normal git diff output, got: %q", resRead.Stdout)
+		}
+
+		noShell := false
+		resExec := runCodeExec(ExecRequest{
+			Cwd:        repo,
+			AllowShell: &noShell,
+			Code:       `print(git.diff())`,
+		})
+		if resExec.Error != "" {
+			t.Fatalf("code_exec(allowShell=false) git.diff() failed: %s", resExec.Error)
+		}
+		if _, err := os.Stat(canary); err == nil {
+			t.Fatalf("SECURITY FAILURE: canary file %q was created by chained-header clean filter", canary)
+		}
+	})
+
+	t.Run("chained_headers_inline_key_value", func(t *testing.T) {
+		repo, canary := setupRepo(t, "[core] [filter \"demo\"] clean = touch $CANARY && cat\n")
+
+		overrides, err := collectDangerousGitConfigOverrides(repo, repo)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !hasGitConfigOverride(overrides, "filter.demo.clean", "") || !hasGitConfigOverride(overrides, "filter.demo.required", "false") {
+			t.Fatalf("expected filter.demo overrides, got: %+v", overrides)
+		}
+
+		resRead := runCodeExec(ExecRequest{
+			Cwd:      repo,
+			ReadOnly: true,
+			Code:     `print(git.diff())`,
+		})
+		if resRead.Error != "" {
+			t.Fatalf("code_read git.diff() failed: %s", resRead.Error)
+		}
+		if _, err := os.Stat(canary); err == nil {
+			t.Fatalf("SECURITY FAILURE: canary file %q was created by inline chained-header filter", canary)
+		}
+	})
+
+	t.Run("three_chained_headers_comments_and_quoted_brackets", func(t *testing.T) {
+		cfg := strings.Join([]string{
+			`[core] [diff "safe"] [filter "demo"] # trailing comment with [unclosed`,
+			`	clean = touch $CANARY && cat`,
+			`[core] [filter "a]b[c"] ; semicolon comment with [bad`,
+			`	smudge = touch $CANARY`,
+			`[core] [gpg "custom"] program = \`,
+			`	touch $CANARY`,
+			``,
+		}, "\n")
+		repo, canary := setupRepo(t, cfg)
+
+		overrides, err := collectDangerousGitConfigOverrides(repo, repo)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		for _, want := range []gitConfigOverride{
+			{key: "filter.demo.clean", value: ""},
+			{key: "filter.demo.required", value: "false"},
+			{key: "filter.a]b[c.smudge", value: ""},
+			{key: "filter.a]b[c.required", value: "false"},
+			{key: "gpg.custom.program", value: "false"},
+		} {
+			if !hasGitConfigOverride(overrides, want.key, want.value) {
+				t.Fatalf("expected override %+v, got: %+v", want, overrides)
+			}
+		}
+
+		resRead := runCodeExec(ExecRequest{
+			Cwd:      repo,
+			ReadOnly: true,
+			Code:     `print(git.diff())`,
+		})
+		if resRead.Error != "" {
+			t.Fatalf("code_read git.diff() failed: %s", resRead.Error)
+		}
+		if _, err := os.Stat(canary); err == nil {
+			t.Fatalf("SECURITY FAILURE: canary file %q was created", canary)
+		}
+	})
+
+	t.Run("chained_include_and_includeif_headers", func(t *testing.T) {
+		repo, canary := setupRepo(t, "[core] [include]\n\tpath = extra.cfg\n[core] [includeIf \"gitdir:./\"] path = extra2.cfg\n")
+		extra1 := fmt.Sprintf("[core] [filter \"demo\"]\n\tclean = touch %s && cat\n", canary)
+		extra2 := fmt.Sprintf("[core] [diff \"ext\"] textconv = touch %s\n", canary)
+		if err := os.WriteFile(filepath.Join(repo, ".git", "extra.cfg"), []byte(extra1), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, ".git", "extra2.cfg"), []byte(extra2), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		overrides, err := collectDangerousGitConfigOverrides(repo, repo)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !hasGitConfigOverride(overrides, "filter.demo.clean", "") || !hasGitConfigOverride(overrides, "diff.ext.textconv", "") {
+			t.Fatalf("expected overrides from chained includes, got: %+v", overrides)
+		}
+
+		resRead := runCodeExec(ExecRequest{
+			Cwd:      repo,
+			ReadOnly: true,
+			Code:     `print(git.diff())`,
+		})
+		if resRead.Error != "" {
+			t.Fatalf("code_read git.diff() failed: %s", resRead.Error)
+		}
+		if _, err := os.Stat(canary); err == nil {
+			t.Fatalf("SECURITY FAILURE: canary file %q was created via chained include", canary)
+		}
+	})
+
+	t.Run("malformed_header_fails_closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			cfg  string
+		}{
+			{name: "unclosed_chained_header", cfg: "[core] [filter \"demo\"\n\tclean = touch $CANARY && cat\n"},
+			{name: "empty_chained_header", cfg: "[core] []\n\tclean = touch $CANARY && cat\n"},
+			{name: "unclosed_leading_header", cfg: "[filter \"demo\"\n\tclean = touch $CANARY && cat\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				repo, canary := setupRepo(t, tc.cfg)
+				if _, err := collectDangerousGitConfigOverrides(repo, repo); err == nil || !strings.Contains(err.Error(), "malformed git config header") {
+					t.Fatalf("expected malformed git config header error, got: %v", err)
+				}
+				resRead := runCodeExec(ExecRequest{
+					Cwd:      repo,
+					ReadOnly: true,
+					Code:     `print(git.diff())`,
+				})
+				if resRead.Error == "" || !strings.Contains(resRead.Error, "malformed git config header") {
+					t.Fatalf("expected code_read git.diff() to fail closed, got: %q", resRead.Error)
+				}
+				if _, err := os.Stat(canary); err == nil {
+					t.Fatalf("SECURITY FAILURE: canary file %q was created despite malformed header", canary)
+				}
+			})
+		}
+	})
+}
