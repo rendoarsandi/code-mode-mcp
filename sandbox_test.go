@@ -672,7 +672,7 @@ func TestBareRepoWriteBlockedWithoutShell(t *testing.T) {
 		}
 	})
 
-	// 3. Existing bare repository on disk: config, HEAD, and hooks/ writes must be blocked when allowShell=false.
+	// 3. Existing bare repository on disk: config, HEAD, hooks/, objects/, and refs/ writes must be blocked when allowShell=false.
 	t.Run("existing_bare_repo_writes_blocked", func(t *testing.T) {
 		bare := t.TempDir()
 		cmd := exec.Command("git", "init", "--bare")
@@ -680,7 +680,7 @@ func TestBareRepoWriteBlockedWithoutShell(t *testing.T) {
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("git init --bare failed: %v\n%s", err, string(out))
 		}
-		for _, target := range []string{"config", "HEAD", "hooks/pre-commit"} {
+		for _, target := range []string{"config", "HEAD", "hooks/pre-commit", "objects/pack/pack-0000000000000000000000000000000000000000.promisor", "refs/heads/pwn"} {
 			res := runCodeExec(ExecRequest{
 				Cwd:        bare,
 				AllowShell: &noShell,
@@ -724,6 +724,80 @@ func TestBareRepoWriteBlockedWithoutShell(t *testing.T) {
 		})
 		if res.Error != "" {
 			t.Fatalf("expected non-Git config and HEAD writes to succeed, got: %s", res.Error)
+		}
+	})
+
+	// 5. Multi-turn: HEAD + config in call 1, followed by objects/* and refs/* in call 2.
+	t.Run("multi_turn_head_config_then_objects_refs", func(t *testing.T) {
+		ws := t.TempDir()
+		res1 := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &noShell,
+			Code: `
+				fs.write("HEAD", "ref: refs/heads/main\n");
+				fs.write("config", "[core]\n\trepositoryformatversion = 0\n\tbare = true\n");
+			`,
+		})
+		if res1.Error != "" {
+			t.Fatalf("expected initial non-bare HEAD and config writes to succeed, got: %s", res1.Error)
+		}
+
+		res2 := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &noShell,
+			Code: `
+				fs.write("objects/marker", "inert");
+				fs.write("refs/heads/marker", "inert");
+			`,
+		})
+		if res2.Error == "" || !strings.Contains(res2.Error, "allowShell=false") {
+			t.Fatalf("expected second-turn objects/refs write to be blocked when allowShell=false, got: %+v", res2)
+		}
+		if _, err := os.Stat(filepath.Join(ws, "objects", "marker")); err == nil {
+			t.Fatalf("objects/marker should not have been written to disk")
+		}
+		if _, err := os.Stat(filepath.Join(ws, "refs", "heads", "marker")); err == nil {
+			t.Fatalf("refs/heads/marker should not have been written to disk")
+		}
+	})
+
+	// 6. Multi-turn: HEAD + objects/* in call 1, followed by refs/* or config in call 2.
+	t.Run("multi_turn_head_objects_then_refs_or_config", func(t *testing.T) {
+		ws := t.TempDir()
+		res1 := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &noShell,
+			Code: `
+				fs.write("HEAD", "ref: refs/heads/main\n");
+				fs.write("objects/marker", "inert");
+			`,
+		})
+		if res1.Error != "" {
+			t.Fatalf("expected initial HEAD and objects write to succeed, got: %s", res1.Error)
+		}
+
+		resRefs := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &noShell,
+			Code:       `fs.write("refs/heads/marker", "inert");`,
+		})
+		if resRefs.Error == "" || !strings.Contains(resRefs.Error, "allowShell=false") {
+			t.Fatalf("expected second-turn refs write to be blocked when allowShell=false, got: %+v", resRefs)
+		}
+		if _, err := os.Stat(filepath.Join(ws, "refs", "heads", "marker")); err == nil {
+			t.Fatalf("refs/heads/marker should not have been written to disk")
+		}
+
+		resCfg := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &noShell,
+			Code:       `fs.write("config", "[core]\n\tbare = true\n");`,
+		})
+		if resCfg.Error == "" || !strings.Contains(resCfg.Error, "allowShell=false") {
+			t.Fatalf("expected second-turn config write to be blocked when allowShell=false, got: %+v", resCfg)
+		}
+		if _, err := os.Stat(filepath.Join(ws, "config")); err == nil {
+			t.Fatalf("config should not have been written to disk")
 		}
 	})
 }

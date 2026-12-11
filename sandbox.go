@@ -385,7 +385,7 @@ func (s *sandbox) isBareGitMetadataWrite(abs string) bool {
 	target := filepath.Clean(abs)
 
 	// Collect all staged/committed paths once if needed.
-	hasStagedOrCommitted := func(dir string) (head, cfg, objects, refs, hooks bool) {
+	hasStagedOrCommitted := func(dir string) (head, cfg, objects, refs bool) {
 		prefix := dir
 		if !strings.HasSuffix(prefix, string(filepath.Separator)) {
 			prefix += string(filepath.Separator)
@@ -414,8 +414,6 @@ func (s *sandbox) isBareGitMetadataWrite(abs string) bool {
 				objects = true
 			case hasSlash && strings.EqualFold(first, "refs"):
 				refs = true
-			case strings.EqualFold(first, "hooks"):
-				hooks = true
 			}
 		}
 		for p := range s.staged {
@@ -445,7 +443,7 @@ func (s *sandbox) isBareGitMetadataWrite(abs string) bool {
 			isLayoutTarget := hasSlash && (strings.EqualFold(first, "objects") || strings.EqualFold(first, "refs"))
 
 			if isSensitiveTarget || isLayoutTarget {
-				stHead, stCfg, stObjects, stRefs, stHooks := hasStagedOrCommitted(dir)
+				stHead, stCfg, stObjects, stRefs := hasStagedOrCommitted(dir)
 
 				hasHead := stHead || (!hasSlash && strings.EqualFold(first, "HEAD"))
 				if !hasHead {
@@ -474,12 +472,7 @@ func (s *sandbox) isBareGitMetadataWrite(abs string) bool {
 
 				isBareLayout := hasHead && hasObjects && (hasRefs || hasCfg)
 				if isBareLayout {
-					if isSensitiveTarget {
-						return true
-					}
-					if isLayoutTarget && (stHead || stCfg || stHooks) {
-						return true
-					}
+					return true
 				}
 			}
 		}
