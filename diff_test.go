@@ -1,0 +1,792 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// referenceMyersLineDiff is the original full-slice-cloning Myers implementation,
+// kept in tests to verify byte-for-byte output equivalence.
+func referenceMyersLineDiff(a, b []string) []diffOp {
+	prefix := 0
+	for prefix < len(a) && prefix < len(b) && a[prefix] == b[prefix] {
+		prefix++
+	}
+	aEnd, bEnd := len(a), len(b)
+	for aEnd > prefix && bEnd > prefix && a[aEnd-1] == b[bEnd-1] {
+		aEnd--
+		bEnd--
+	}
+
+	midA := a[prefix:aEnd]
+	midB := b[prefix:bEnd]
+	n, m := len(midA), len(midB)
+
+	ops := make([]diffOp, 0, len(a)+len(b))
+	for i := 0; i < prefix; i++ {
+		ops = append(ops, diffOp{opEqual, a[i]})
+	}
+
+	if n == 0 && m == 0 {
+		for i := aEnd; i < len(a); i++ {
+			ops = append(ops, diffOp{opEqual, a[i]})
+		}
+		return ops
+	}
+	if n == 0 {
+		for _, l := range midB {
+			ops = append(ops, diffOp{opInsert, l})
+		}
+		for i := aEnd; i < len(a); i++ {
+			ops = append(ops, diffOp{opEqual, a[i]})
+		}
+		return ops
+	}
+	if m == 0 {
+		for _, l := range midA {
+			ops = append(ops, diffOp{opDelete, l})
+		}
+		for i := aEnd; i < len(a); i++ {
+			ops = append(ops, diffOp{opEqual, a[i]})
+		}
+		return ops
+	}
+
+	maxD := n + m
+	const hardCapD = 1500
+	if maxD > hardCapD {
+		maxD = hardCapD
+	}
+	offset := maxD
+	v := make([]int, 2*maxD+1)
+	trace := make([][]int, 0, 64)
+
+	foundD := -1
+	for d := 0; d <= maxD; d++ {
+		snap := make([]int, len(v))
+		copy(snap, v)
+		trace = append(trace, snap)
+		for k := -d; k <= d; k += 2 {
+			var x int
+			if k == -d || (k != d && v[offset+k-1] < v[offset+k+1]) {
+				x = v[offset+k+1]
+			} else {
+				x = v[offset+k-1] + 1
+			}
+			y := x - k
+			for x < n && y < m && midA[x] == midB[y] {
+				x++
+				y++
+			}
+			v[offset+k] = x
+			if x >= n && y >= m {
+				foundD = d
+				break
+			}
+		}
+		if foundD >= 0 {
+			break
+		}
+	}
+
+	if foundD < 0 {
+		for _, l := range midA {
+			ops = append(ops, diffOp{opDelete, l})
+		}
+		for _, l := range midB {
+			ops = append(ops, diffOp{opInsert, l})
+		}
+	} else {
+		midOps := make([]diffOp, 0, n+m)
+		x, y := n, m
+		for d := foundD; d > 0; d-- {
+			prevV := trace[d]
+			k := x - y
+			var prevK int
+			if k == -d || (k != d && prevV[offset+k-1] < prevV[offset+k+1]) {
+				prevK = k + 1
+			} else {
+				prevK = k - 1
+			}
+			prevX := prevV[offset+prevK]
+			prevY := prevX - prevK
+			for x > prevX && y > prevY {
+				x--
+				y--
+				midOps = append(midOps, diffOp{opEqual, midA[x]})
+			}
+			if x == prevX {
+				y--
+				midOps = append(midOps, diffOp{opInsert, midB[y]})
+			} else {
+				x--
+				midOps = append(midOps, diffOp{opDelete, midA[x]})
+			}
+		}
+		for x > 0 && y > 0 {
+			x--
+			y--
+			midOps = append(midOps, diffOp{opEqual, midA[x]})
+		}
+		for i := len(midOps) - 1; i >= 0; i-- {
+			ops = append(ops, midOps[i])
+		}
+	}
+
+	for i := aEnd; i < len(a); i++ {
+		ops = append(ops, diffOp{opEqual, a[i]})
+	}
+	return ops
+}
+
+func referenceDiffStats(oldText, newText string) (added, removed int) {
+	if oldText == newText {
+		return 0, 0
+	}
+	for _, op := range referenceMyersLineDiff(strings.Split(oldText, "\n"), strings.Split(newText, "\n")) {
+		switch op.kind {
+		case opInsert:
+			added++
+		case opDelete:
+			removed++
+		}
+	}
+	return added, removed
+}
+
+func referenceFormatDiff(mode string, diffBytes *int, rel, oldText, newText string) string {
+	switch mode {
+	case "none":
+		return ""
+	case "stat":
+		a, r := referenceDiffStats(oldText, newText)
+		return formatDiffStat(rel, a, r)
+	case "compact":
+		if oldText == newText {
+			return ""
+		}
+		return formatSimpleDiffFromOps(rel, referenceMyersLineDiff(strings.Split(oldText, "\n"), strings.Split(newText, "\n")), 20)
+	case "full":
+		if oldText == newText {
+			return ""
+		}
+		return formatSimpleDiffFromOps(rel, referenceMyersLineDiff(strings.Split(oldText, "\n"), strings.Split(newText, "\n")), 60)
+	default:
+		added, removed := referenceDiffStats(oldText, newText)
+		if added+removed <= 25 && *diffBytes < 2600 {
+			var d string
+			if oldText != newText {
+				d = formatSimpleDiffFromOps(rel, referenceMyersLineDiff(strings.Split(oldText, "\n"), strings.Split(newText, "\n")), 20)
+			}
+			if *diffBytes+len(d) <= 3200 {
+				*diffBytes += len(d)
+				return d
+			}
+		}
+		st := formatDiffStat(rel, added, removed)
+		*diffBytes += len(st)
+		return st
+	}
+}
+
+func makeNumberedLines(n int, prefix string) []string {
+	lines := make([]string, n)
+	for i := range n {
+		lines[i] = fmt.Sprintf("%s line %04d: payload", prefix, i+1)
+	}
+	return lines
+}
+
+func makeRewritePair(n int) (string, string) {
+	oldLines := makeNumberedLines(n, "old")
+	newLines := makeNumberedLines(n, "new")
+	return strings.Join(oldLines, "\n"), strings.Join(newLines, "\n")
+}
+
+func makeSmallFarApartPair(n int) (string, string) {
+	oldLines := makeNumberedLines(n, "same")
+	newLines := append([]string(nil), oldLines...)
+	newLines[5] = "changed top line"
+	newLines[n-6] = "changed bottom line"
+	return strings.Join(oldLines, "\n"), strings.Join(newLines, "\n")
+}
+
+func makeMediumEditPair(n, modifiedLines int) (string, string) {
+	oldLines := makeNumberedLines(n, "same")
+	newLines := append([]string(nil), oldLines...)
+	step := max(n/modifiedLines, 1)
+	count := 0
+	for i := 0; i < n && count < modifiedLines; i += step {
+		newLines[i] = fmt.Sprintf("modified line %04d", i+1)
+		count++
+	}
+	return strings.Join(oldLines, "\n"), strings.Join(newLines, "\n")
+}
+
+func TestMyersCompactTraceMatchesReference(t *testing.T) {
+	smallOld, smallNew := makeSmallFarApartPair(200)
+	medOld, medNew := makeMediumEditPair(400, 100) // D = 200
+	capHitOld, capHitNew := makeRewritePair(1600)  // D > 1500
+
+	// Exact hardCapD = 1500 boundary: 750 replaced lines => D = 1500 (still exact Myers).
+	exactCapOld := makeNumberedLines(800, "base")
+	exactCapNew := append([]string(nil), exactCapOld...)
+	for i := 0; i < 750; i++ {
+		exactCapNew[i] = fmt.Sprintf("rep %04d", i)
+	}
+
+	// Just over hardCapD: 751 replaced lines => D = 1502 > 1500 (hits fallback).
+	overCapOld := makeNumberedLines(800, "base")
+	overCapNew := append([]string(nil), overCapOld...)
+	for i := 0; i < 751; i++ {
+		overCapNew[i] = fmt.Sprintf("rep %04d", i)
+	}
+
+	// Asymmetric insert/delete with common prefix and suffix.
+	asymOld := strings.Join([]string{"p1", "p2", "a", "b", "c", "d", "e", "s1", "s2"}, "\n")
+	asymNew := strings.Join([]string{"p1", "p2", "b", "x", "y", "d", "z", "w", "s1", "s2"}, "\n")
+
+	// Pure insert and pure delete in middle.
+	insOld := strings.Join([]string{"head", "tail"}, "\n")
+	insNew := strings.Join([]string{"head", "m1", "m2", "m3", "tail"}, "\n")
+
+	cases := []struct {
+		name    string
+		oldText string
+		newText string
+	}{
+		{"identical_empty", "", ""},
+		{"identical_nonempty", "a\nb\nc", "a\nb\nc"},
+		{"empty_to_nonempty", "", "a\nb\nc"},
+		{"nonempty_to_empty", "a\nb\nc", ""},
+		{"single_char_change", "hello", "world"},
+		{"pure_insert_middle", insOld, insNew},
+		{"pure_delete_middle", insNew, insOld},
+		{"asymmetric_hunks", asymOld, asymNew},
+		{"small_far_apart", smallOld, smallNew},
+		{"medium_d200", medOld, medNew},
+		{"exact_hardCapD_1500", strings.Join(exactCapOld, "\n"), strings.Join(exactCapNew, "\n")},
+		{"over_hardCapD_1502", strings.Join(overCapOld, "\n"), strings.Join(overCapNew, "\n")},
+		{"large_rewrite_1600", capHitOld, capHitNew},
+	}
+
+	modes := []string{"none", "stat", "compact", "full", "auto"}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := strings.Split(tc.oldText, "\n")
+			b := strings.Split(tc.newText, "\n")
+
+			refOps := referenceMyersLineDiff(a, b)
+			gotOps := myersLineDiff(a, b)
+			if len(gotOps) != len(refOps) {
+				t.Fatalf("ops length mismatch: got %d, want %d", len(gotOps), len(refOps))
+			}
+			for i := range refOps {
+				if gotOps[i] != refOps[i] {
+					t.Fatalf("op[%d] mismatch: got %+v, want %+v", i, gotOps[i], refOps[i])
+				}
+			}
+
+			refAdded, refRemoved := referenceDiffStats(tc.oldText, tc.newText)
+			gotAdded, gotRemoved := diffStats(tc.oldText, tc.newText)
+			if gotAdded != refAdded || gotRemoved != refRemoved {
+				t.Fatalf("diffStats mismatch: got (+%d/-%d), want (+%d/-%d)", gotAdded, gotRemoved, refAdded, refRemoved)
+			}
+
+			// Verify maxTraceD = 25 returns exact counts and sets hasOps iff total edits <= 25 (and non-empty).
+			res25 := myersLineDiffWithLimit(a, b, 25)
+			if res25.added != refAdded || res25.removed != refRemoved {
+				t.Fatalf("maxTraceD=25 counts mismatch: got (+%d/-%d), want (+%d/-%d)", res25.added, res25.removed, refAdded, refRemoved)
+			}
+			if tc.oldText != tc.newText && refAdded+refRemoved <= 25 && !res25.hasOps {
+				t.Fatalf("expected hasOps=true for total edits=%d <= 25", refAdded+refRemoved)
+			}
+			if refAdded+refRemoved > 25 && res25.hasOps {
+				t.Fatalf("expected hasOps=false for total edits=%d > 25", refAdded+refRemoved)
+			}
+
+			for _, mode := range modes {
+				sb := &sandbox{diffMode: mode}
+				refBytes := 0
+				got := sb.formatDiff("file.txt", tc.oldText, tc.newText)
+				want := referenceFormatDiff(mode, &refBytes, "file.txt", tc.oldText, tc.newText)
+				if got != want {
+					t.Fatalf("mode=%s output mismatch:\ngot:\n%s\nwant:\n%s", mode, got, want)
+				}
+				if sb.diffBytes != refBytes {
+					t.Fatalf("mode=%s diffBytes mismatch: got %d, want %d", mode, sb.diffBytes, refBytes)
+				}
+			}
+		})
+	}
+}
+
+func TestHardCapDFallbackCountsAndOutput(t *testing.T) {
+	// Construct a rewrite with common prefix (5 lines), 900 deleted midA lines,
+	// 1100 inserted midB lines (all distinct so D > 1500), and common suffix (5 lines).
+	prefix := makeNumberedLines(5, "prefix")
+	midA := makeNumberedLines(900, "oldmid")
+	midB := makeNumberedLines(1100, "newmid")
+	suffix := makeNumberedLines(5, "suffix")
+
+	a := append(append(append([]string(nil), prefix...), midA...), suffix...)
+	b := append(append(append([]string(nil), prefix...), midB...), suffix...)
+	oldText := strings.Join(a, "\n")
+	newText := strings.Join(b, "\n")
+
+	added, removed := diffStats(oldText, newText)
+	if added != len(midB) || removed != len(midA) {
+		t.Fatalf("fallback counts mismatch: got (+%d/-%d), want (+%d/-%d)", added, removed, len(midB), len(midA))
+	}
+
+	// Verify myersLineDiff fallback emits prefix equal, all midA deletes, all midB inserts, suffix equal.
+	ops := myersLineDiff(a, b)
+	wantLen := len(prefix) + len(midA) + len(midB) + len(suffix)
+	if len(ops) != wantLen {
+		t.Fatalf("fallback ops len: got %d, want %d", len(ops), wantLen)
+	}
+	idx := 0
+	for _, l := range prefix {
+		if ops[idx].kind != opEqual || ops[idx].line != l {
+			t.Fatalf("prefix op[%d] = %+v, want equal %q", idx, ops[idx], l)
+		}
+		idx++
+	}
+	for _, l := range midA {
+		if ops[idx].kind != opDelete || ops[idx].line != l {
+			t.Fatalf("midA op[%d] = %+v, want delete %q", idx, ops[idx], l)
+		}
+		idx++
+	}
+	for _, l := range midB {
+		if ops[idx].kind != opInsert || ops[idx].line != l {
+			t.Fatalf("midB op[%d] = %+v, want insert %q", idx, ops[idx], l)
+		}
+		idx++
+	}
+	for _, l := range suffix {
+		if ops[idx].kind != opEqual || ops[idx].line != l {
+			t.Fatalf("suffix op[%d] = %+v, want equal %q", idx, ops[idx], l)
+		}
+		idx++
+	}
+
+	// Verify compact/full modes match reference output exactly on fallback.
+	for _, mode := range []string{"compact", "full", "stat", "auto"} {
+		sb := &sandbox{diffMode: mode}
+		refBytes := 0
+		got := sb.formatDiff("big.txt", oldText, newText)
+		want := referenceFormatDiff(mode, &refBytes, "big.txt", oldText, newText)
+		if got != want {
+			t.Fatalf("fallback mode=%s mismatch:\ngot:\n%s\nwant:\n%s", mode, got, want)
+		}
+	}
+}
+
+func TestAutoDiffBudgetBoundaries(t *testing.T) {
+	// 1. Line-count boundary: 25 changed lines (compact) vs 26 changed lines (stat).
+	base := makeNumberedLines(60, "line")
+	plus25 := append([]string(nil), base...)
+	for i := range 25 {
+		plus25 = append(plus25, fmt.Sprintf("added %d", i))
+	}
+	plus26 := append(append([]string(nil), plus25...), "added 25")
+
+	sb25 := &sandbox{diffMode: "auto"}
+	d25 := sb25.formatDiff("a.txt", strings.Join(base, "\n"), strings.Join(plus25, "\n"))
+	if !strings.HasPrefix(d25, "--- a/a.txt\n") {
+		t.Fatalf("expected compact diff at 25 changed lines, got: %q", d25)
+	}
+
+	sb26 := &sandbox{diffMode: "auto"}
+	d26 := sb26.formatDiff("a.txt", strings.Join(base, "\n"), strings.Join(plus26, "\n"))
+	if d26 != "a.txt (+26/-0 lines)" {
+		t.Fatalf("expected stat diff at 26 changed lines, got: %q", d26)
+	}
+
+	// 2. Pre-check byte budget boundary: diffBytes=2599 (compact) vs diffBytes=2600 (stat).
+	oldSmall := "alpha\nbeta\ngamma"
+	newSmall := "alpha\nBETA\ngamma"
+	compactSample := makeSimpleDiff("b.txt", oldSmall, newSmall, 20)
+
+	sb2599 := &sandbox{diffMode: "auto", diffBytes: 2599}
+	d2599 := sb2599.formatDiff("b.txt", oldSmall, newSmall)
+	if d2599 != compactSample {
+		t.Fatalf("expected compact diff at diffBytes=2599, got: %q", d2599)
+	}
+	if sb2599.diffBytes != 2599+len(compactSample) {
+		t.Fatalf("expected diffBytes=%d, got %d", 2599+len(compactSample), sb2599.diffBytes)
+	}
+
+	sb2600 := &sandbox{diffMode: "auto", diffBytes: 2600}
+	d2600 := sb2600.formatDiff("b.txt", oldSmall, newSmall)
+	if d2600 != "b.txt (+1/-1 lines)" {
+		t.Fatalf("expected stat diff at diffBytes=2600, got: %q", d2600)
+	}
+
+	// 3. Total byte budget boundary: diffBytes+len(d) == 3200 (compact) vs 3201 (stat).
+	// Make a single changed line whose compact diff is > 700 bytes so we can test around 3200
+	// while keeping starting diffBytes < 2600.
+	longOld := "prefix\n" + strings.Repeat("a", 400) + "\nsuffix"
+	longNew := "prefix\n" + strings.Repeat("b", 400) + "\nsuffix"
+	longCompact := makeSimpleDiff("c.txt", longOld, longNew, 20)
+	startExact := 3200 - len(longCompact)
+	if startExact >= 2600 || startExact < 0 {
+		t.Fatalf("unexpected compact diff len %d for boundary test", len(longCompact))
+	}
+
+	sbExact := &sandbox{diffMode: "auto", diffBytes: startExact}
+	dExact := sbExact.formatDiff("c.txt", longOld, longNew)
+	if dExact != longCompact || sbExact.diffBytes != 3200 {
+		t.Fatalf("expected compact diff at exact 3200 boundary, got len=%d diffBytes=%d", len(dExact), sbExact.diffBytes)
+	}
+
+	sbOver := &sandbox{diffMode: "auto", diffBytes: startExact + 1}
+	dOver := sbOver.formatDiff("c.txt", longOld, longNew)
+	wantStat := "c.txt (+1/-1 lines)"
+	if dOver != wantStat || sbOver.diffBytes != startExact+1+len(wantStat) {
+		t.Fatalf("expected stat diff at 3201 boundary, got %q diffBytes=%d", dOver, sbOver.diffBytes)
+	}
+}
+
+func TestNetDiffCacheHitInvalidationAndBudgetReset(t *testing.T) {
+	// 1. Single edit via fs.edit and fs.editLines populates cache and matches reference across modes.
+	for _, mode := range []string{"none", "stat", "compact", "full", "auto"} {
+		t.Run("single_edit_"+mode, func(t *testing.T) {
+			dir := t.TempDir()
+			p1 := filepath.Join(dir, "one.txt")
+			p2 := filepath.Join(dir, "two.txt")
+			orig1 := "l1\nl2\nl3\nl4\nl5\n"
+			orig2 := "a1\na2\na3\na4\na5\n"
+			if err := os.WriteFile(p1, []byte(orig1), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p2, []byte(orig2), 0644); err != nil {
+				t.Fatal(err)
+			}
+
+			res := runCodeExec(ExecRequest{
+				Cwd:      dir,
+				DiffMode: mode,
+				Code: `
+					fs.edit("one.txt", "l3", "L3_EDITED");
+					fs.editLines("two.txt", 2, 2, "A2_EDITED");
+				`,
+			})
+			if res.Error != "" {
+				t.Fatalf("runCodeExec error: %s", res.Error)
+			}
+
+			refBytes := 0
+			var wantDiffs []string
+			if d := referenceFormatDiff(mode, &refBytes, "one.txt", orig1, "l1\nl2\nL3_EDITED\nl4\nl5\n"); d != "" {
+				wantDiffs = append(wantDiffs, d)
+			}
+			if d := referenceFormatDiff(mode, &refBytes, "two.txt", orig2, "a1\nA2_EDITED\na3\na4\na5\n"); d != "" {
+				wantDiffs = append(wantDiffs, d)
+			}
+			if len(res.Diffs) != len(wantDiffs) {
+				t.Fatalf("mode=%s diffs len: got %d, want %d (%#v vs %#v)", mode, len(res.Diffs), len(wantDiffs), res.Diffs, wantDiffs)
+			}
+			for i := range wantDiffs {
+				if res.Diffs[i] != wantDiffs[i] {
+					t.Fatalf("mode=%s diff[%d] mismatch:\ngot:\n%s\nwant:\n%s", mode, i, res.Diffs[i], wantDiffs[i])
+				}
+			}
+		})
+	}
+
+	// 2. Multi-edit on the same file must invalidate cache and compute true net diff against original.
+	t.Run("multi_edit_same_file", func(t *testing.T) {
+		dir := t.TempDir()
+		orig := "line1\nline2\nline3\nline4\n"
+		if err := os.WriteFile(filepath.Join(dir, "multi.txt"), []byte(orig), 0644); err != nil {
+			t.Fatal(err)
+		}
+		res := runCodeExec(ExecRequest{
+			Cwd:      dir,
+			DiffMode: "auto",
+			Code: `
+				fs.edit("multi.txt", "line2", "LINE2_V1");
+				fs.edit("multi.txt", "LINE2_V1", "LINE2_V2");
+				fs.editLines("multi.txt", 4, 4, "LINE4_FINAL");
+			`,
+		})
+		if res.Error != "" {
+			t.Fatalf("runCodeExec error: %s", res.Error)
+		}
+		final := "line1\nLINE2_V2\nline3\nLINE4_FINAL\n"
+		want := makeSimpleDiff("multi.txt", orig, final, 20)
+		if len(res.Diffs) != 1 || res.Diffs[0] != want {
+			t.Fatalf("multi-edit net diff mismatch:\ngot:\n%#v\nwant:\n%s", res.Diffs, want)
+		}
+	})
+
+	// 3. External shell modification after non-atomic fs.edit must miss cache on bytes.Equal.
+	t.Run("external_shell_write_invalidates_cache", func(t *testing.T) {
+		dir := t.TempDir()
+		orig := "alpha\nbeta\ngamma\n"
+		if err := os.WriteFile(filepath.Join(dir, "ext.txt"), []byte(orig), 0644); err != nil {
+			t.Fatal(err)
+		}
+		atomicFalse := false
+		allowShellTrue := true
+		res := runCodeExec(ExecRequest{
+			Cwd:        dir,
+			DiffMode:   "auto",
+			Atomic:     &atomicFalse,
+			AllowShell: &allowShellTrue,
+			Code: `
+				fs.edit("ext.txt", "beta", "BETA_FROM_EDIT");
+				sh.run("printf 'alpha\\nBETA_FROM_SHELL\\ngamma\\n' > ext.txt");
+			`,
+		})
+		if res.Error != "" {
+			t.Fatalf("runCodeExec error: %s", res.Error)
+		}
+		final := "alpha\nBETA_FROM_SHELL\ngamma\n"
+		want := makeSimpleDiff("ext.txt", orig, final, 20)
+		if len(res.Diffs) != 1 || res.Diffs[0] != want {
+			t.Fatalf("shell-modified net diff mismatch:\ngot:\n%#v\nwant:\n%s", res.Diffs, want)
+		}
+	})
+
+	// 4. fs.edit produced stat because diffBytes >= 2600, then computeNetDiffs resets diffBytes=0
+	// and must compute the compact diff when added+removed <= 25.
+	t.Run("budget_reset_upgrades_stat_to_compact", func(t *testing.T) {
+		dir := t.TempDir()
+		abs := filepath.Join(dir, "small.txt")
+		orig := "one\ntwo\nthree\n"
+		updated := "one\nTWO\nthree\n"
+		if err := os.WriteFile(abs, []byte(orig), 0644); err != nil {
+			t.Fatal(err)
+		}
+		sb := &sandbox{
+			root:            dir,
+			realRoot:        dir,
+			diffMode:        "auto",
+			diffBytes:       2600, // already at budget ceiling during fs.edit
+			originals:       make(map[string]origFileSnap),
+			absByRel:        make(map[string]string),
+			committedOnDisk: make(map[string]bool),
+			staged:          make(map[string][]byte),
+			netDiffCache:    make(map[string]cachedNetDiff),
+		}
+		if err := sb.stageWrite(abs, "small.txt", []byte(updated)); err != nil {
+			t.Fatal(err)
+		}
+		editDiff := sb.formatDiffForEdit(abs, "small.txt", []byte(orig), orig, []byte(updated), updated)
+		if editDiff != "small.txt (+1/-1 lines)" {
+			t.Fatalf("expected stat diff during fs.edit at diffBytes=2600, got %q", editDiff)
+		}
+		// Cache should hold counts only (hasCompact == false).
+		entry, ok := sb.netDiffCache[abs]
+		if !ok || !entry.hasCounts || entry.hasCompact {
+			t.Fatalf("unexpected cache entry: %+v (ok=%v)", entry, ok)
+		}
+
+		// computeNetDiffs resets diffBytes=0, so it must emit the compact diff.
+		_, diffs := sb.computeNetDiffs(false)
+		wantCompact := makeSimpleDiff("small.txt", orig, updated, 20)
+		if len(diffs) != 1 || diffs[0] != wantCompact {
+			t.Fatalf("expected computeNetDiffs to upgrade stat to compact:\ngot:\n%#v\nwant:\n%s", diffs, wantCompact)
+		}
+	})
+
+	// 5. revertAll resets netDiffCache.
+	t.Run("revertAll_clears_cache", func(t *testing.T) {
+		dir := t.TempDir()
+		abs := filepath.Join(dir, "rev.txt")
+		if err := os.WriteFile(abs, []byte("a\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		sb := &sandbox{
+			root:            dir,
+			realRoot:        dir,
+			diffMode:        "auto",
+			originals:       make(map[string]origFileSnap),
+			absByRel:        make(map[string]string),
+			committedOnDisk: make(map[string]bool),
+			staged:          make(map[string][]byte),
+			netDiffCache:    make(map[string]cachedNetDiff),
+		}
+		if err := sb.stageWrite(abs, "rev.txt", []byte("b\n")); err != nil {
+			t.Fatal(err)
+		}
+		sb.formatDiffForEdit(abs, "rev.txt", []byte("a\n"), "a\n", []byte("b\n"), "b\n")
+		if len(sb.netDiffCache) != 1 {
+			t.Fatalf("expected 1 cached entry, got %d", len(sb.netDiffCache))
+		}
+		if _, err := sb.revertAll(); err != nil {
+			t.Fatal(err)
+		}
+		if len(sb.netDiffCache) != 0 {
+			t.Fatalf("expected netDiffCache empty after revertAll, got %d", len(sb.netDiffCache))
+		}
+	})
+
+	// 6. 20-file diff cap preserved in computeNetDiffs.
+	t.Run("twenty_file_cap", func(t *testing.T) {
+		dir := t.TempDir()
+		var js strings.Builder
+		for i := range 22 {
+			name := fmt.Sprintf("f%02d.txt", i)
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("old\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			fmt.Fprintf(&js, "fs.edit(%q, 'old', 'new');\n", name)
+		}
+		res := runCodeExec(ExecRequest{
+			Cwd:      dir,
+			DiffMode: "stat",
+			Code:     js.String(),
+		})
+		if res.Error != "" {
+			t.Fatalf("runCodeExec error: %s", res.Error)
+		}
+		if len(res.EditedFiles) != 22 {
+			t.Fatalf("expected 22 edited files, got %d", len(res.EditedFiles))
+		}
+		if len(res.Diffs) != 21 || res.Diffs[20] != "... (+2 more edited files omitted from diffs)" {
+			t.Fatalf("expected 20 diffs + omitted summary, got len=%d last=%q", len(res.Diffs), res.Diffs[len(res.Diffs)-1])
+		}
+	})
+}
+
+func TestFormatDiffAutoLargeRewriteAllocs(t *testing.T) {
+	oldText, newText := makeRewritePair(2000)
+
+	allocs := testing.AllocsPerRun(5, func() {
+		sb := &sandbox{diffMode: "auto"}
+		out := sb.formatDiff("rewrite.txt", oldText, newText)
+		if out != "rewrite.txt (+2000/-2000 lines)" {
+			t.Fatalf("unexpected output: %q", out)
+		}
+	})
+	// Before optimization, cap-hitting formatDiff("auto") allocated >3,000 objects (~70.96 MiB).
+	// With compact triangular trace (maxTraceD=25) and single-pass auto, it should allocate ~15 objects.
+	const maxAllowedAllocs = 50
+	if allocs > maxAllowedAllocs {
+		t.Fatalf("formatDiff(auto) on 2000-line rewrite allocated %.0f times/op (limit %d); trace cloning or redundant Myers pass regressed", allocs, maxAllowedAllocs)
+	}
+}
+
+func BenchmarkMyers_SmallEditFarApart_2000Lines(b *testing.B) {
+	oldText, newText := makeSmallFarApartPair(2000)
+	a := strings.Split(oldText, "\n")
+	c := strings.Split(newText, "\n")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		ops := myersLineDiff(a, c)
+		if len(ops) == 0 {
+			b.Fatal("empty ops")
+		}
+	}
+}
+
+func BenchmarkMyers_MediumEdit_D200_2000Lines(b *testing.B) {
+	oldText, newText := makeMediumEditPair(2000, 100)
+	a := strings.Split(oldText, "\n")
+	c := strings.Split(newText, "\n")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		ops := myersLineDiff(a, c)
+		if len(ops) == 0 {
+			b.Fatal("empty ops")
+		}
+	}
+}
+
+func BenchmarkMyers_LargeRewrite_HitCapD1500(b *testing.B) {
+	oldText, newText := makeRewritePair(2000)
+	a := strings.Split(oldText, "\n")
+	c := strings.Split(newText, "\n")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		ops := myersLineDiff(a, c)
+		if len(ops) == 0 {
+			b.Fatal("empty ops")
+		}
+	}
+}
+
+func BenchmarkFormatDiff_Auto_SmallEdit(b *testing.B) {
+	oldText, newText := makeSmallFarApartPair(2000)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		sb := &sandbox{diffMode: "auto"}
+		if d := sb.formatDiff("app.go", oldText, newText); d == "" {
+			b.Fatal("empty diff")
+		}
+	}
+}
+
+func BenchmarkFormatDiff_Auto_BudgetOverflow(b *testing.B) {
+	// Small edit (D <= 25) whose compact diff pushes diffBytes over 3200,
+	// previously triggering diffStats + makeSimpleDiff + makeDiffStat (3 Myers runs).
+	oldLines := makeNumberedLines(2000, "same")
+	newLines := append([]string(nil), oldLines...)
+	newLines[10] = strings.Repeat("X", 800)
+	oldText := strings.Join(oldLines, "\n")
+	newText := strings.Join(newLines, "\n")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		sb := &sandbox{diffMode: "auto", diffBytes: 2500}
+		if d := sb.formatDiff("app.go", oldText, newText); d == "" {
+			b.Fatal("empty diff")
+		}
+	}
+}
+
+func BenchmarkFormatDiff_Auto_LargeRewrite(b *testing.B) {
+	oldText, newText := makeRewritePair(2000)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		sb := &sandbox{diffMode: "auto"}
+		if d := sb.formatDiff("app.go", oldText, newText); d == "" {
+			b.Fatal("empty diff")
+		}
+	}
+}
+
+func BenchmarkRunCodeExec_FsEdit_LargeRewrite(b *testing.B) {
+	oldText, newText := makeRewritePair(2000)
+	dir := b.TempDir()
+	target := filepath.Join(dir, "big.txt")
+	if err := os.WriteFile(target, []byte(oldText), 0644); err != nil {
+		b.Fatal(err)
+	}
+	// Stage replacement in a sibling file so JS code stays small and does not dominate parsing.
+	repFile := filepath.Join(dir, "replacement.txt")
+	if err := os.WriteFile(repFile, []byte(newText), 0644); err != nil {
+		b.Fatal(err)
+	}
+	code := `
+		const oldText = fs.read("big.txt");
+		const newText = fs.read("replacement.txt");
+		fs.edit("big.txt", oldText, newText);
+	`
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		res := runCodeExec(ExecRequest{
+			Cwd:      dir,
+			DryRun:   true,
+			DiffMode: "auto",
+			Code:     code,
+		})
+		if res.Error != "" {
+			b.Fatalf("runCodeExec error: %s", res.Error)
+		}
+	}
+}

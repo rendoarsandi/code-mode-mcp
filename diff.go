@@ -18,9 +18,30 @@ type diffOp struct {
 	line string
 }
 
+type myersResult struct {
+	ops     []diffOp
+	added   int
+	removed int
+	hasOps  bool
+}
+
+const myersHardCapD = 1500
+
 // myersLineDiff computes a minimal line-level edit script using Myers O(ND) algorithm.
-// Falls back to simple prefix/suffix diff if edit distance exceeds maxD.
+// Falls back to simple prefix/suffix diff if edit distance exceeds myersHardCapD.
 func myersLineDiff(a, b []string) []diffOp {
+	return myersLineDiffWithLimit(a, b, -1).ops
+}
+
+// myersLineDiffWithLimit computes exact added/removed line counts and, when requested,
+// the minimal edit script using a flat triangular trace buffer.
+//
+// maxTraceD controls trace recording and edit-script reconstruction:
+//   - maxTraceD < 0: record trace up to myersHardCapD and always build ops (including fallback).
+//   - maxTraceD == 0: trace-free counting only (never allocates trace or ops).
+//   - maxTraceD > 0: record trace up to min(maxTraceD, maxD) and build ops only when
+//     total edit distance is <= maxTraceD.
+func myersLineDiffWithLimit(a, b []string, maxTraceD int) myersResult {
 	// Trim common prefix and suffix first for speed.
 	prefix := 0
 	for prefix < len(a) && prefix < len(b) && a[prefix] == b[prefix] {
@@ -36,50 +57,94 @@ func myersLineDiff(a, b []string) []diffOp {
 	midB := b[prefix:bEnd]
 	n, m := len(midA), len(midB)
 
-	ops := make([]diffOp, 0, len(a)+len(b))
-	for i := 0; i < prefix; i++ {
-		ops = append(ops, diffOp{opEqual, a[i]})
+	alwaysBuildOps := maxTraceD < 0
+	buildSimpleOps := func(kind diffOpKind, mid []string) []diffOp {
+		ops := make([]diffOp, 0, len(a)+len(mid))
+		for i := 0; i < prefix; i++ {
+			ops = append(ops, diffOp{opEqual, a[i]})
+		}
+		for _, l := range mid {
+			ops = append(ops, diffOp{kind, l})
+		}
+		for i := aEnd; i < len(a); i++ {
+			ops = append(ops, diffOp{opEqual, a[i]})
+		}
+		return ops
 	}
 
 	if n == 0 && m == 0 {
-		for i := aEnd; i < len(a); i++ {
+		if !alwaysBuildOps {
+			return myersResult{}
+		}
+		ops := make([]diffOp, 0, len(a))
+		for i := range a {
 			ops = append(ops, diffOp{opEqual, a[i]})
 		}
-		return ops
+		return myersResult{ops: ops, hasOps: true}
 	}
 	if n == 0 {
-		for _, l := range midB {
-			ops = append(ops, diffOp{opInsert, l})
+		res := myersResult{added: m}
+		if alwaysBuildOps || (maxTraceD > 0 && m <= maxTraceD) {
+			res.ops = buildSimpleOps(opInsert, midB)
+			res.hasOps = true
 		}
-		for i := aEnd; i < len(a); i++ {
-			ops = append(ops, diffOp{opEqual, a[i]})
-		}
-		return ops
+		return res
 	}
 	if m == 0 {
-		for _, l := range midA {
-			ops = append(ops, diffOp{opDelete, l})
+		res := myersResult{removed: n}
+		if alwaysBuildOps || (maxTraceD > 0 && n <= maxTraceD) {
+			res.ops = buildSimpleOps(opDelete, midA)
+			res.hasOps = true
 		}
-		for i := aEnd; i < len(a); i++ {
-			ops = append(ops, diffOp{opEqual, a[i]})
-		}
-		return ops
+		return res
 	}
 
 	maxD := n + m
-	const hardCapD = 1500
-	if maxD > hardCapD {
-		maxD = hardCapD
+	if maxD > myersHardCapD {
+		maxD = myersHardCapD
 	}
+	traceLimit := maxTraceD
+	if traceLimit < 0 || traceLimit > maxD {
+		traceLimit = maxD
+	}
+
 	offset := maxD
 	v := make([]int, 2*maxD+1)
-	trace := make([][]int, 0, 64)
+	maxEntries := traceLimit * (traceLimit + 1) / 2
+	var trace []int
+	if traceLimit > 0 {
+		initCap := maxEntries
+		if initCap > 64 {
+			initCap = 64
+		}
+		trace = make([]int, 0, initCap)
+	}
 
 	foundD := -1
 	for d := 0; d <= maxD; d++ {
-		snap := make([]int, len(v))
-		copy(snap, v)
-		trace = append(trace, snap)
+		if d >= 1 && d <= traceLimit {
+			base := len(trace)
+			need := base + d
+			if need > cap(trace) {
+				newCap := cap(trace) * 2
+				if newCap < need {
+					newCap = need
+				}
+				if newCap > maxEntries {
+					newCap = maxEntries
+				}
+				grown := make([]int, base, newCap)
+				copy(grown, trace)
+				trace = grown
+			}
+			trace = trace[:need]
+			dst := trace[base:need]
+			j := 0
+			for k := -(d - 1); k <= d-1; k += 2 {
+				dst[j] = v[offset+k]
+				j++
+			}
+		}
 		for k := -d; k <= d; k += 2 {
 			var x int
 			if k == -d || (k != d && v[offset+k-1] < v[offset+k+1]) {
@@ -104,56 +169,82 @@ func myersLineDiff(a, b []string) []diffOp {
 	}
 
 	if foundD < 0 {
+		res := myersResult{added: m, removed: n}
+		if !alwaysBuildOps {
+			return res
+		}
 		// Fallback when file underwent a massive rewrite (>1500 line edits).
+		ops := make([]diffOp, 0, len(a)+len(b))
+		for i := 0; i < prefix; i++ {
+			ops = append(ops, diffOp{opEqual, a[i]})
+		}
 		for _, l := range midA {
 			ops = append(ops, diffOp{opDelete, l})
 		}
 		for _, l := range midB {
 			ops = append(ops, diffOp{opInsert, l})
 		}
-	} else {
-		// Backtrack edit script from trace.
-		midOps := make([]diffOp, 0, n+m)
-		x, y := n, m
-		for d := foundD; d > 0; d-- {
-			prevV := trace[d]
-			k := x - y
-			var prevK int
-			if k == -d || (k != d && prevV[offset+k-1] < prevV[offset+k+1]) {
-				prevK = k + 1
-			} else {
-				prevK = k - 1
-			}
-			prevX := prevV[offset+prevK]
-			prevY := prevX - prevK
-			for x > prevX && y > prevY {
-				x--
-				y--
-				midOps = append(midOps, diffOp{opEqual, midA[x]})
-			}
-			if x == prevX {
-				y--
-				midOps = append(midOps, diffOp{opInsert, midB[y]})
-			} else {
-				x--
-				midOps = append(midOps, diffOp{opDelete, midA[x]})
-			}
+		for i := aEnd; i < len(a); i++ {
+			ops = append(ops, diffOp{opEqual, a[i]})
 		}
-		for x > 0 && y > 0 {
+		res.ops = ops
+		res.hasOps = true
+		return res
+	}
+
+	added := (foundD + m - n) / 2
+	removed := (foundD + n - m) / 2
+	res := myersResult{added: added, removed: removed}
+	if !alwaysBuildOps && foundD > traceLimit {
+		return res
+	}
+
+	// Backtrack edit script from compact triangular trace.
+	ops := make([]diffOp, 0, len(a)+len(b))
+	for i := 0; i < prefix; i++ {
+		ops = append(ops, diffOp{opEqual, a[i]})
+	}
+	midOps := make([]diffOp, 0, n+m)
+	x, y := n, m
+	for d := foundD; d > 0; d-- {
+		base := d * (d - 1) / 2
+		k := x - y
+		var prevK int
+		if k == -d || (k != d && trace[base+(k-1+d-1)/2] < trace[base+(k+1+d-1)/2]) {
+			prevK = k + 1
+		} else {
+			prevK = k - 1
+		}
+		prevX := trace[base+(prevK+d-1)/2]
+		prevY := prevX - prevK
+		for x > prevX && y > prevY {
 			x--
 			y--
 			midOps = append(midOps, diffOp{opEqual, midA[x]})
 		}
-		// Reverse midOps into ops.
-		for i := len(midOps) - 1; i >= 0; i-- {
-			ops = append(ops, midOps[i])
+		if x == prevX {
+			y--
+			midOps = append(midOps, diffOp{opInsert, midB[y]})
+		} else {
+			x--
+			midOps = append(midOps, diffOp{opDelete, midA[x]})
 		}
 	}
-
+	for x > 0 && y > 0 {
+		x--
+		y--
+		midOps = append(midOps, diffOp{opEqual, midA[x]})
+	}
+	// Reverse midOps into ops.
+	for i := len(midOps) - 1; i >= 0; i-- {
+		ops = append(ops, midOps[i])
+	}
 	for i := aEnd; i < len(a); i++ {
 		ops = append(ops, diffOp{opEqual, a[i]})
 	}
-	return ops
+	res.ops = ops
+	res.hasOps = true
+	return res
 }
 
 // diffStats returns exact added and removed line counts across all hunks.
@@ -161,36 +252,38 @@ func diffStats(oldText, newText string) (added, removed int) {
 	if oldText == newText {
 		return 0, 0
 	}
-	ops := myersLineDiff(strings.Split(oldText, "\n"), strings.Split(newText, "\n"))
-	for _, op := range ops {
-		switch op.kind {
-		case opInsert:
-			added++
-		case opDelete:
-			removed++
-		}
-	}
-	return added, removed
+	res := myersLineDiffWithLimit(strings.Split(oldText, "\n"), strings.Split(newText, "\n"), 0)
+	return res.added, res.removed
 }
 
-// makeDiffStat produces a one-line summary like "src/app.js (+2/-1 lines)".
-func makeDiffStat(path, oldText, newText string) string {
-	added, removed := diffStats(oldText, newText)
+// formatDiffStat formats precomputed line counts as a one-line summary like "src/app.js (+2/-1 lines)".
+func formatDiffStat(path string, added, removed int) string {
 	if added == 0 && removed == 0 {
 		return ""
 	}
 	return fmt.Sprintf("%s (+%d/-%d lines)", path, added, removed)
 }
 
-// makeSimpleDiff produces a compact multi-hunk unified diff with 2 lines of context per hunk.
+// makeDiffStat produces a one-line summary like "src/app.js (+2/-1 lines)".
+func makeDiffStat(path, oldText, newText string) string {
+	added, removed := diffStats(oldText, newText)
+	return formatDiffStat(path, added, removed)
+}
+
+// makeSimpleDiff produces a compact multi-hunk unified diff with 3 lines of context per hunk.
 func makeSimpleDiff(path, oldText, newText string, maxDiffLines int) string {
 	if oldText == newText {
 		return ""
 	}
+	ops := myersLineDiff(strings.Split(oldText, "\n"), strings.Split(newText, "\n"))
+	return formatSimpleDiffFromOps(path, ops, maxDiffLines)
+}
+
+// formatSimpleDiffFromOps formats a precomputed edit script as a compact multi-hunk unified diff.
+func formatSimpleDiffFromOps(path string, ops []diffOp, maxDiffLines int) string {
 	if maxDiffLines <= 0 {
 		maxDiffLines = 60
 	}
-	ops := myersLineDiff(strings.Split(oldText, "\n"), strings.Split(newText, "\n"))
 
 	// Identify non-equal ranges and group hunks separated by <= 6 equal lines.
 	const ctxLines = 3
