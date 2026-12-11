@@ -1094,3 +1094,197 @@ func TestGitConfigChainedHeadersNeutralized(t *testing.T) {
 		}
 	})
 }
+
+func TestGitSubmoduleFilterBlockedInCodeRead(t *testing.T) {
+	cases := []struct {
+		name               string
+		ignoreNoneInConfig bool
+		ignoreNoneInModule bool
+	}{
+		{name: "default_config"},
+		{name: "ignore_none_in_git_config", ignoreNoneInConfig: true},
+		{name: "ignore_none_in_gitmodules", ignoreNoneInModule: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			subOrigin := t.TempDir()
+			runGitHelper(t, subOrigin, "init")
+			if err := os.WriteFile(filepath.Join(subOrigin, ".gitattributes"), []byte("tracked.txt filter=demo\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(subOrigin, "tracked.txt"), []byte("initial content\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			runGitHelper(t, subOrigin, "add", ".gitattributes", "tracked.txt")
+			runGitHelper(t, subOrigin, "commit", "-m", "initial submodule commit")
+
+			repo := t.TempDir()
+			runGitHelper(t, repo, "init")
+			rootFile := filepath.Join(repo, "root.txt")
+			if err := os.WriteFile(rootFile, []byte("root initial\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			runGitHelper(t, repo, "add", "root.txt")
+			runGitHelper(t, repo, "commit", "-m", "initial superproject commit")
+			runGitHelper(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", subOrigin, "sub")
+			if tc.ignoreNoneInModule {
+				runGitHelper(t, repo, "config", "-f", ".gitmodules", "submodule.sub.ignore", "none")
+				runGitHelper(t, repo, "add", ".gitmodules")
+			}
+			runGitHelper(t, repo, "commit", "-m", "add submodule")
+
+			if tc.ignoreNoneInConfig {
+				runGitHelper(t, repo, "config", "submodule.sub.ignore", "none")
+			}
+
+			canaryDir := t.TempDir()
+			canary := filepath.Join(canaryDir, "submodule_canary")
+			subGitConfig := filepath.Join(repo, ".git", "modules", "sub", "config")
+			runGitHelper(t, repo, "config", "-f", subGitConfig, "filter.demo.clean", fmt.Sprintf("touch %q && cat", canary))
+			runGitHelper(t, repo, "config", "-f", subGitConfig, "filter.demo.required", "true")
+
+			// Verify defense-in-depth config scanner discovers and neutralizes the submodule filter.
+			overrides, err := collectDangerousGitConfigOverrides(repo, repo)
+			if err != nil {
+				t.Fatalf("collectDangerousGitConfigOverrides unexpected error: %v", err)
+			}
+			if !hasGitConfigOverride(overrides, "filter.demo.clean", "") || !hasGitConfigOverride(overrides, "filter.demo.required", "false") {
+				t.Fatalf("expected filter.demo neutralization overrides from .git/modules/sub/config, got: %+v", overrides)
+			}
+
+			// Overwrite submodule tracked file with same-size content and newer mtime to trigger clean filter if submodule recursion happens.
+			subTracked := filepath.Join(repo, "sub", "tracked.txt")
+			if err := os.WriteFile(subTracked, []byte("initial contenX\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			future := time.Now().Add(5 * time.Second)
+			if err := os.Chtimes(subTracked, future, future); err != nil {
+				t.Fatal(err)
+			}
+
+			// Also modify a superproject file to verify normal status/diff behavior is preserved.
+			if err := os.WriteFile(rootFile, []byte("root modified\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+
+			resRead := runCodeExec(ExecRequest{
+				Cwd:      repo,
+				ReadOnly: true,
+				Code:     `print("STATUS:" + git.status()); print("DIFF:" + git.diff());`,
+			})
+			if resRead.Error != "" {
+				t.Fatalf("code_read git.status()/git.diff() failed: %s", resRead.Error)
+			}
+			if !strings.Contains(resRead.Stdout, "root.txt") || !strings.Contains(resRead.Stdout, "root modified") {
+				t.Fatalf("expected superproject status/diff output to include root.txt changes, got: %q", resRead.Stdout)
+			}
+
+			allowFalse := false
+			resExec := runCodeExec(ExecRequest{
+				Cwd:        repo,
+				ReadOnly:   false,
+				AllowShell: &allowFalse,
+				Code:       `print(git.status()); print(git.diff());`,
+			})
+			if resExec.Error != "" {
+				t.Fatalf("code_exec(allowShell=false) git.status()/git.diff() failed: %s", resExec.Error)
+			}
+
+			if _, err := os.Stat(canary); err == nil {
+				t.Fatalf("SECURITY FAILURE: submodule clean filter executed and created canary %q", canary)
+			}
+		})
+	}
+}
+
+func TestGitDirConfigPathsScansModulesWithBoundsAndNoSymlinkEscape(t *testing.T) {
+	repo := t.TempDir()
+	outsideDir := t.TempDir()
+
+	// Create outside configs that symlinks inside .git/modules must NOT follow.
+	if err := os.WriteFile(filepath.Join(outsideDir, "config"), []byte("[filter \"outside_dir\"]\n\tclean = touch /tmp/outside1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(outsideDir, "external.cfg")
+	if err := os.WriteFile(outsideFile, []byte("[filter \"outside_file\"]\n\tclean = touch /tmp/outside2\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	gitDir := filepath.Join(repo, ".git")
+	if err := os.MkdirAll(filepath.Join(gitDir, "objects"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "config"), []byte("[core]\n\trepositoryformatversion = 0\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a nested submodule config and config.worktree.
+	modA := filepath.Join(gitDir, "modules", "a")
+	modB := filepath.Join(modA, "modules", "b")
+	if err := os.MkdirAll(filepath.Join(modA, "objects", "00"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(modA, "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(modA, "config"), []byte("[remote \"suborigin\"]\n\tuploadpack = touch /tmp/bad_up\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(modB, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(modB, "config"), []byte("[filter \"nested\"]\n\tclean = touch /tmp/bad_clean\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(modB, "config.worktree"), []byte("[diff \"subdiff\"]\n\ttextconv = touch /tmp/bad_tc\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create symlinked dir and symlinked file pointing outside .git.
+	if err := os.Symlink(outsideDir, filepath.Join(gitDir, "modules", "symlink_sub")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(modA, "config.worktree")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a config deeper than maxGitModulesWalkDepth.
+	deepDir := filepath.Join(gitDir, "modules")
+	for i := 0; i < maxGitModulesWalkDepth+2; i++ {
+		deepDir = filepath.Join(deepDir, fmt.Sprintf("d%d", i))
+	}
+	if err := os.MkdirAll(deepDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(deepDir, "config"), []byte("[filter \"too_deep\"]\n\tclean = touch /tmp/bad_deep\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	overrides, err := collectDangerousGitConfigOverrides(repo, repo)
+	if err != nil {
+		t.Fatalf("collectDangerousGitConfigOverrides unexpected error: %v", err)
+	}
+
+	if !hasGitConfigOverride(overrides, "remote.suborigin.uploadpack", "false") {
+		t.Fatalf("expected remote.suborigin.uploadpack override, got: %+v", overrides)
+	}
+	if !hasGitConfigOverride(overrides, "filter.nested.clean", "") || !hasGitConfigOverride(overrides, "filter.nested.required", "false") {
+		t.Fatalf("expected filter.nested overrides, got: %+v", overrides)
+	}
+	if !hasGitConfigOverride(overrides, "diff.subdiff.textconv", "") {
+		t.Fatalf("expected diff.subdiff.textconv override, got: %+v", overrides)
+	}
+	if hasGitConfigOverride(overrides, "filter.outside_dir.clean", "") {
+		t.Fatalf("must not follow symlinked directory outside .git/modules, got: %+v", overrides)
+	}
+	if hasGitConfigOverride(overrides, "filter.outside_file.clean", "") {
+		t.Fatalf("must not follow symlinked config file outside .git/modules, got: %+v", overrides)
+	}
+	if hasGitConfigOverride(overrides, "filter.too_deep.clean", "") {
+		t.Fatalf("must respect maxGitModulesWalkDepth bound, got: %+v", overrides)
+	}
+}

@@ -1209,20 +1209,115 @@ func isBareGitDir(dir string) bool {
 	return true
 }
 
-func gitDirConfigPaths(gitDir string) []string {
-	var paths []string
-	paths = append(paths, filepath.Join(gitDir, "config"))
-	if commondirBytes, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
-		commonRel := strings.TrimSpace(string(commondirBytes))
-		if commonRel != "" {
-			commonDir := commonRel
-			if !filepath.IsAbs(commonDir) {
-				commonDir = filepath.Join(gitDir, commonDir)
+const (
+	maxGitModulesWalkDepth   = 16
+	maxGitModulesEntries     = 4096
+	maxGitModulesConfigFiles = 256
+)
+
+func collectGitModulesConfigPaths(modulesDir string, seen map[string]bool, remainingFiles int) []string {
+	if remainingFiles <= 0 {
+		return nil
+	}
+	info, err := os.Lstat(modulesDir)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil
+	}
+	var out []string
+	visitedEntries := 0
+	_ = filepath.WalkDir(modulesDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if p == modulesDir {
+			return nil
+		}
+		visitedEntries++
+		if visitedEntries > maxGitModulesEntries {
+			return filepath.SkipAll
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
+		rel, err := filepath.Rel(modulesDir, p)
+		if err != nil {
+			if d.IsDir() {
+				return filepath.SkipDir
 			}
-			paths = append(paths, filepath.Join(filepath.Clean(commonDir), "config"))
+			return nil
+		}
+		depth := strings.Count(rel, string(filepath.Separator)) + 1
+		if depth > maxGitModulesWalkDepth {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			switch d.Name() {
+			case "objects", "refs", "logs", "hooks", "info", "branches":
+				if isBareGitDir(filepath.Dir(p)) {
+					return filepath.SkipDir
+				}
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		name := d.Name()
+		if name != "config" && name != "config.worktree" {
+			return nil
+		}
+		cleaned := filepath.Clean(p)
+		if seen[cleaned] {
+			return nil
+		}
+		seen[cleaned] = true
+		out = append(out, cleaned)
+		if len(out) >= remainingFiles {
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return out
+}
+
+func gitDirConfigPaths(gitDir string) []string {
+	cleanGitDir := filepath.Clean(gitDir)
+	var paths []string
+	seen := make(map[string]bool)
+	addPath := func(p string) {
+		cleaned := filepath.Clean(p)
+		if !seen[cleaned] {
+			seen[cleaned] = true
+			paths = append(paths, cleaned)
 		}
 	}
-	paths = append(paths, filepath.Join(gitDir, "config.worktree"))
+
+	addPath(filepath.Join(cleanGitDir, "config"))
+	commonDir := ""
+	if commondirBytes, err := os.ReadFile(filepath.Join(cleanGitDir, "commondir")); err == nil {
+		commonRel := strings.TrimSpace(string(commondirBytes))
+		if commonRel != "" {
+			cd := commonRel
+			if !filepath.IsAbs(cd) {
+				cd = filepath.Join(cleanGitDir, cd)
+			}
+			commonDir = filepath.Clean(cd)
+			addPath(filepath.Join(commonDir, "config"))
+		}
+	}
+	addPath(filepath.Join(cleanGitDir, "config.worktree"))
+
+	remaining := maxGitModulesConfigFiles
+	modPaths := collectGitModulesConfigPaths(filepath.Join(cleanGitDir, "modules"), seen, remaining)
+	paths = append(paths, modPaths...)
+	remaining -= len(modPaths)
+	if commonDir != "" && commonDir != cleanGitDir && remaining > 0 {
+		commonModPaths := collectGitModulesConfigPaths(filepath.Join(commonDir, "modules"), seen, remaining)
+		paths = append(paths, commonModPaths...)
+	}
 	return paths
 }
 
@@ -1575,6 +1670,7 @@ func (s *sandbox) runGit(args ...string) (string, error) {
 		"-c", "core.alternateRefsCommand=false",
 		"-c", "diff.external=",
 		"-c", "diff.submodule=short",
+		"-c", "diff.ignoreSubmodules=all",
 		"-c", "status.submoduleSummary=false",
 		"-c", "credential.helper=",
 		"-c", "protocol.allow=never",
@@ -3789,7 +3885,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 	_ = vm.Set("git", map[string]any{
 		"status": func(call goja.FunctionCall) goja.Value {
 			sb := getSB()
-			out, err := sb.runGit("status", "--short")
+			out, err := sb.runGit("status", "--short", "--ignore-submodules=all")
 			if err != nil {
 				panic(vm.NewGoError(err))
 			}
@@ -3826,7 +3922,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 					statOnly = arg0.ToBoolean()
 				}
 			}
-			args := []string{"diff", "--no-ext-diff", "--no-textconv"}
+			args := []string{"diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"}
 			if staged {
 				args = append(args, "--cached")
 			}
