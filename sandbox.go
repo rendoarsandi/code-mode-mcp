@@ -1832,6 +1832,17 @@ func (s *sandbox) runShellCommand(cmdStr, stdinStr string) (code int, stdout str
 	return code, stdout, stderr, timedOut, nil
 }
 
+func (s *sandbox) execShellWithDetach(cmdStr, stdinStr string, detachAfterMs int) (detached bool, job *bgJob, code int, stdout string, stderr string, timedOut bool, err error) {
+	if detachAfterMs > 0 {
+		if err := s.commitStaged(); err != nil {
+			return false, nil, -1, "", "", false, err
+		}
+		return globalJobs.RunWithDetach(s.ctx, s.root, cmdStr, stdinStr, detachAfterMs)
+	}
+	code, stdout, stderr, timedOut, err = s.runShellCommand(cmdStr, stdinStr)
+	return false, nil, code, stdout, stderr, timedOut, err
+}
+
 func formatJSVal(v goja.Value) string {
 	if v == nil || goja.IsUndefined(v) {
 		return "undefined"
@@ -4066,49 +4077,43 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 		_ = vm.Set("sh", goja.Undefined())
 		_ = vm.Set("$", goja.Undefined())
 	} else {
+		requireShellAccess := func(method string) *sandbox {
+			sb := getSB()
+			if sb.readOnly {
+				panic(vm.NewGoError(errors.New(method + " is disabled in read-only mode (code_read)")))
+			}
+			if !sb.allowShell {
+				panic(vm.NewGoError(errors.New(method + " is disabled (allowShell=false)")))
+			}
+			return sb
+		}
+
 		runShellWithOpts := func(sb *sandbox, cmdStr string, optsVal goja.Value) goja.Value {
 			if err := sb.ledger.checkShellQuota(1); err != nil {
 				panic(vm.NewGoError(err))
 			}
 			opts := parseShellRunOpts(vm, optsVal, "sh.run", true, true)
 			t0 := time.Now()
-			var code int
-			var stdout, stderr string
-			var timedOut bool
-			if opts.detachAfterMs > 0 {
-				if err := sb.commitStaged(); err != nil {
-					panic(vm.NewGoError(err))
+			detached, job, code, stdout, stderr, timedOut, err := sb.execShellWithDetach(cmdStr, opts.stdin, opts.detachAfterMs)
+			if err != nil {
+				panic(vm.NewGoError(err))
+			}
+			if detached {
+				if opts.autoPrint {
+					sb.out.WriteString(fmt.Sprintf("[detached job #%d] %s\n", job.id, cmdStr))
 				}
-				var detached bool
-				var job *bgJob
-				var err error
-				detached, job, code, stdout, stderr, timedOut, err = globalJobs.RunWithDetach(sb.ctx, sb.root, cmdStr, opts.stdin, opts.detachAfterMs)
-				if err != nil {
-					panic(vm.NewGoError(err))
-				}
-				if detached {
-					if opts.autoPrint {
-						sb.out.WriteString(fmt.Sprintf("[detached job #%d] %s\n", job.id, cmdStr))
-					}
-					sb.ledger.recordStep(fmt.Sprintf("sh.run(%q -> detached #%d)", shortStepArg(cmdStr, 40), job.id))
-					return vm.ToValue(map[string]any{
-						"detached":  true,
-						"running":   true,
-						"ok":        false,
-						"jobId":     job.id,
-						"code":      0,
-						"stdout":    stdout,
-						"stderr":    stderr,
-						"timedOut":  false,
-						"elapsedMs": time.Since(t0).Milliseconds(),
-					})
-				}
-			} else {
-				var err error
-				code, stdout, stderr, timedOut, err = sb.runShellCommand(cmdStr, opts.stdin)
-				if err != nil {
-					panic(vm.NewGoError(err))
-				}
+				sb.ledger.recordStep(fmt.Sprintf("sh.run(%q -> detached #%d)", shortStepArg(cmdStr, 40), job.id))
+				return vm.ToValue(map[string]any{
+					"detached":  true,
+					"running":   true,
+					"ok":        false,
+					"jobId":     job.id,
+					"code":      0,
+					"stdout":    stdout,
+					"stderr":    stderr,
+					"timedOut":  false,
+					"elapsedMs": time.Since(t0).Milliseconds(),
+				})
 			}
 			stdout, stderr = filterShellStreams(stdout, stderr, code, opts, true)
 			if opts.autoPrint {
@@ -4127,13 +4132,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 		}
 
 		dollarFn := func(call goja.FunctionCall) goja.Value {
-			sb := getSB()
-			if sb.readOnly {
-				panic(vm.NewGoError(errors.New("sh.$ is disabled in read-only mode (code_read)")))
-			}
-			if !sb.allowShell {
-				panic(vm.NewGoError(errors.New("sh.$ is disabled (allowShell=false)")))
-			}
+			sb := requireShellAccess("sh.$")
 			cmdStr := buildShellTemplateCommand(vm, sb.ctx, call)
 			return runShellWithOpts(sb, cmdStr, nil)
 		}
@@ -4153,13 +4152,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				return vm.ToValue(shQuoteJSValue(vm, sb.ctx, call.Arguments[0]))
 			},
 			"tmpDir": func(call goja.FunctionCall) goja.Value {
-				sb := getSB()
-				if sb.readOnly {
-					panic(vm.NewGoError(errors.New("sh.tmpDir is disabled in read-only mode (code_read)")))
-				}
-				if !sb.allowShell {
-					panic(vm.NewGoError(errors.New("sh.tmpDir is disabled (allowShell=false)")))
-				}
+				sb := requireShellAccess("sh.tmpDir")
 				dir, err := sb.ensureTmpDir()
 				if err != nil {
 					panic(vm.NewGoError(err))
@@ -4167,13 +4160,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				return vm.ToValue(dir)
 			},
 			"tmpFile": func(call goja.FunctionCall) goja.Value {
-				sb := getSB()
-				if sb.readOnly {
-					panic(vm.NewGoError(errors.New("sh.tmpFile is disabled in read-only mode (code_read)")))
-				}
-				if !sb.allowShell {
-					panic(vm.NewGoError(errors.New("sh.tmpFile is disabled (allowShell=false)")))
-				}
+				sb := requireShellAccess("sh.tmpFile")
 				if len(call.Arguments) < 2 {
 					panic(vm.NewTypeError("sh.tmpFile(name, content) requires name and content"))
 				}
@@ -4203,13 +4190,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				return vm.ToValue(target)
 			},
 			"run": func(call goja.FunctionCall) goja.Value {
-				sb := getSB()
-				if sb.readOnly {
-					panic(vm.NewGoError(errors.New("sh.run is disabled in read-only mode (code_read)")))
-				}
-				if !sb.allowShell {
-					panic(vm.NewGoError(errors.New("sh.run is disabled (allowShell=false)")))
-				}
+				sb := requireShellAccess("sh.run")
 				if len(call.Arguments) < 1 {
 					panic(vm.NewTypeError("sh.run(command, opts?) requires command"))
 				}
@@ -4220,13 +4201,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				return runShellWithOpts(sb, call.Arguments[0].String(), optsVal)
 			},
 			"check": func(call goja.FunctionCall) goja.Value {
-				sb := getSB()
-				if sb.readOnly {
-					panic(vm.NewGoError(errors.New("sh.check is disabled in read-only mode (code_read)")))
-				}
-				if !sb.allowShell {
-					panic(vm.NewGoError(errors.New("sh.check is disabled (allowShell=false)")))
-				}
+				sb := requireShellAccess("sh.check")
 				if len(call.Arguments) < 1 {
 					panic(vm.NewTypeError("sh.check(command, optsOrFilterRegex?) requires command"))
 				}
@@ -4240,41 +4215,24 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				opts := parseShellCheckOpts(vm, optsVal, "sh.check", true)
 				cmdStr := call.Arguments[0].String()
 				t0 := time.Now()
-				var code int
-				var stdout, stderr string
-				var timedOut bool
-				if opts.detachAfterMs > 0 {
-					if err := sb.commitStaged(); err != nil {
-						panic(vm.NewGoError(err))
-					}
-					var detached bool
-					var job *bgJob
-					var err error
-					detached, job, code, stdout, stderr, timedOut, err = globalJobs.RunWithDetach(sb.ctx, sb.root, cmdStr, opts.stdin, opts.detachAfterMs)
-					if err != nil {
-						panic(vm.NewGoError(err))
-					}
-					if detached {
-						sb.ledger.recordStep(fmt.Sprintf("sh.check(%q -> detached #%d)", shortStepArg(cmdStr, 40), job.id))
-						return vm.ToValue(map[string]any{
-							"ok":         false,
-							"detached":   true,
-							"running":    true,
-							"jobId":      job.id,
-							"code":       0,
-							"timedOut":   false,
-							"totalLines": 0,
-							"matchCount": 0,
-							"matches":    []string{},
-							"tail":       []string{},
-						})
-					}
-				} else {
-					var err error
-					code, stdout, stderr, timedOut, err = sb.runShellCommand(cmdStr, opts.stdin)
-					if err != nil {
-						panic(vm.NewGoError(err))
-					}
+				detached, job, code, stdout, stderr, timedOut, err := sb.execShellWithDetach(cmdStr, opts.stdin, opts.detachAfterMs)
+				if err != nil {
+					panic(vm.NewGoError(err))
+				}
+				if detached {
+					sb.ledger.recordStep(fmt.Sprintf("sh.check(%q -> detached #%d)", shortStepArg(cmdStr, 40), job.id))
+					return vm.ToValue(map[string]any{
+						"ok":         false,
+						"detached":   true,
+						"running":    true,
+						"jobId":      job.id,
+						"code":       0,
+						"timedOut":   false,
+						"totalLines": 0,
+						"matchCount": 0,
+						"matches":    []string{},
+						"tail":       []string{},
+					})
 				}
 				chk := distillCheckOutput(code, stdout, stderr, timedOut, opts.filterRe, opts.maxMatches, opts.tailLines, opts.contextLines)
 				if !chk.OK {
@@ -4284,13 +4242,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				return vm.ToValue(chk.toMap(time.Since(t0).Milliseconds(), ""))
 			},
 			"parallel": func(call goja.FunctionCall) goja.Value {
-				sb := getSB()
-				if sb.readOnly {
-					panic(vm.NewGoError(errors.New("sh.parallel is disabled in read-only mode (code_read)")))
-				}
-				if !sb.allowShell {
-					panic(vm.NewGoError(errors.New("sh.parallel is disabled (allowShell=false)")))
-				}
+				sb := requireShellAccess("sh.parallel")
 				if len(call.Arguments) < 1 {
 					panic(vm.NewTypeError("sh.parallel(commands, opts?) requires an array of commands"))
 				}
@@ -4328,13 +4280,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				return vm.ToValue(outArr)
 			},
 			"checkAll": func(call goja.FunctionCall) goja.Value {
-				sb := getSB()
-				if sb.readOnly {
-					panic(vm.NewGoError(errors.New("sh.checkAll is disabled in read-only mode (code_read)")))
-				}
-				if !sb.allowShell {
-					panic(vm.NewGoError(errors.New("sh.checkAll is disabled (allowShell=false)")))
-				}
+				sb := requireShellAccess("sh.checkAll")
 				if len(call.Arguments) < 1 {
 					panic(vm.NewTypeError("sh.checkAll(commands, opts?) requires an array of commands"))
 				}
@@ -4376,13 +4322,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				})
 			},
 			"spawn": func(call goja.FunctionCall) goja.Value {
-				sb := getSB()
-				if sb.readOnly {
-					panic(vm.NewGoError(errors.New("sh.spawn is disabled in read-only mode (code_read)")))
-				}
-				if !sb.allowShell {
-					panic(vm.NewGoError(errors.New("sh.spawn is disabled (allowShell=false)")))
-				}
+				sb := requireShellAccess("sh.spawn")
 				if len(call.Arguments) < 1 {
 					panic(vm.NewTypeError("sh.spawn(command, opts?) requires command"))
 				}
@@ -4413,23 +4353,11 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				})
 			},
 			"jobs": func(call goja.FunctionCall) goja.Value {
-				sb := getSB()
-				if sb.readOnly {
-					panic(vm.NewGoError(errors.New("sh.jobs is disabled in read-only mode (code_read)")))
-				}
-				if !sb.allowShell {
-					panic(vm.NewGoError(errors.New("sh.jobs is disabled (allowShell=false)")))
-				}
+				_ = requireShellAccess("sh.jobs")
 				return vm.ToValue(globalJobs.List())
 			},
 			"wait": func(call goja.FunctionCall) goja.Value {
-				sb := getSB()
-				if sb.readOnly {
-					panic(vm.NewGoError(errors.New("sh.wait is disabled in read-only mode (code_read)")))
-				}
-				if !sb.allowShell {
-					panic(vm.NewGoError(errors.New("sh.wait is disabled (allowShell=false)")))
-				}
+				sb := requireShellAccess("sh.wait")
 				if len(call.Arguments) < 1 {
 					panic(vm.NewTypeError("sh.wait(jobId, waitMs?) requires jobId"))
 				}
@@ -4445,13 +4373,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				return vm.ToValue(res)
 			},
 			"kill": func(call goja.FunctionCall) goja.Value {
-				sb := getSB()
-				if sb.readOnly {
-					panic(vm.NewGoError(errors.New("sh.kill is disabled in read-only mode (code_read)")))
-				}
-				if !sb.allowShell {
-					panic(vm.NewGoError(errors.New("sh.kill is disabled (allowShell=false)")))
-				}
+				_ = requireShellAccess("sh.kill")
 				if len(call.Arguments) < 1 {
 					panic(vm.NewTypeError("sh.kill(jobId) requires jobId"))
 				}
