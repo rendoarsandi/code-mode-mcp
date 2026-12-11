@@ -2207,6 +2207,98 @@ func toJSArrayWithProps[T any](vm *goja.Runtime, items []T, props map[string]any
 	return arr
 }
 
+func flattenSearchResults[T any](perFile [][]T, maxCount int) ([]T, bool) {
+	results := make([]T, 0, boundedSliceCap(maxCount))
+	for _, batch := range perFile {
+		for _, item := range batch {
+			if len(results) >= maxCount {
+				return results, true
+			}
+			results = append(results, item)
+		}
+	}
+	return results, false
+}
+
+// checkSwappedGrepArgs catches swapped (filePath, regex) arguments instead of silently returning [].
+func checkSwappedGrepArgs(vm *goja.Runtime, sb *sandbox, opts searchCallOpts, entries []walkedFile, rawPattern, fnName, sig string) {
+	if opts.hasGlobArg && len(entries) == 0 {
+		if abs0, _, rerr := sb.resolvePath(rawPattern); rerr == nil {
+			if _, serr := os.Stat(abs0); serr == nil {
+				panic(vm.NewTypeError(fmt.Sprintf("%s: globPattern %q matched 0 files, while first arg %q is an existing path — arguments look swapped; signature is %s", fnName, opts.globPat, rawPattern, sig)))
+			}
+		}
+	}
+}
+
+func extractGitPathsOpt(vm *goja.Runtime, ctx context.Context, obj *goja.Object, fnName string) []string {
+	if pv := obj.Get("path"); pv != nil && !goja.IsUndefined(pv) && !goja.IsNull(pv) {
+		return extractStringSlice(vm, ctx, pv, fnName)
+	}
+	if pv := obj.Get("paths"); pv != nil && !goja.IsUndefined(pv) && !goja.IsNull(pv) {
+		return extractStringSlice(vm, ctx, pv, fnName)
+	}
+	return nil
+}
+
+func runGitWithPaths(vm *goja.Runtime, sb *sandbox, args []string, paths []string, maxLines int) goja.Value {
+	if len(paths) > 0 {
+		args = append(args, "--")
+		for _, p := range paths {
+			_, rel, err := sb.resolvePath(p)
+			if err != nil {
+				panic(vm.NewGoError(err))
+			}
+			args = append(args, rel)
+		}
+	}
+	out, err := sb.runGit(args...)
+	if err != nil {
+		panic(vm.NewGoError(err))
+	}
+	return vm.ToValue(limitOutputLines(strings.TrimSpace(out), maxLines))
+}
+
+func readFileRange(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall, sig string, numbered bool) goja.Value {
+	if len(call.Arguments) < 1 {
+		panic(vm.NewTypeError(sig + " requires path"))
+	}
+	abs, _, err := sb.resolvePath(call.Arguments[0].String())
+	if err != nil {
+		panic(vm.NewGoError(err))
+	}
+	data, err := sb.readFileBytes(abs)
+	if err != nil {
+		panic(vm.NewGoError(err))
+	}
+	text := string(data)
+	if !numbered && (len(call.Arguments) == 1 || (goja.IsUndefined(call.Arguments[1]) && (len(call.Arguments) < 3 || goja.IsUndefined(call.Arguments[2])))) {
+		return vm.ToValue(text)
+	}
+	lines := strings.Split(text, "\n")
+	startLine := 1
+	if len(call.Arguments) >= 2 && !goja.IsUndefined(call.Arguments[1]) {
+		startLine = int(call.Arguments[1].ToInteger())
+	}
+	endLine := len(lines)
+	if len(call.Arguments) >= 3 && !goja.IsUndefined(call.Arguments[2]) {
+		endLine = int(call.Arguments[2].ToInteger())
+	}
+	if startLine < 1 {
+		startLine = 1
+	}
+	if endLine > len(lines) {
+		endLine = len(lines)
+	}
+	if startLine > endLine {
+		return vm.ToValue("")
+	}
+	if numbered {
+		return vm.ToValue(formatNumberedLines(lines[startLine-1:endLine], startLine))
+	}
+	return vm.ToValue(strings.Join(lines[startLine-1:endLine], "\n"))
+}
+
 func isIdentRune(r rune) bool {
 	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '$'
 }
@@ -2946,74 +3038,10 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			return vm.ToValue(res)
 		},
 		"read": func(call goja.FunctionCall) goja.Value {
-			sb := getSB()
-			if len(call.Arguments) < 1 {
-				panic(vm.NewTypeError("fs.read(path, startLine?, endLine?) requires path"))
-			}
-			abs, _, err := sb.resolvePath(call.Arguments[0].String())
-			if err != nil {
-				panic(vm.NewGoError(err))
-			}
-			data, err := sb.readFileBytes(abs)
-			if err != nil {
-				panic(vm.NewGoError(err))
-			}
-			text := string(data)
-			if len(call.Arguments) == 1 || (goja.IsUndefined(call.Arguments[1]) && (len(call.Arguments) < 3 || goja.IsUndefined(call.Arguments[2]))) {
-				return vm.ToValue(text)
-			}
-			lines := strings.Split(text, "\n")
-			startLine := 1
-			if len(call.Arguments) >= 2 && !goja.IsUndefined(call.Arguments[1]) {
-				startLine = int(call.Arguments[1].ToInteger())
-			}
-			endLine := len(lines)
-			if len(call.Arguments) >= 3 && !goja.IsUndefined(call.Arguments[2]) {
-				endLine = int(call.Arguments[2].ToInteger())
-			}
-			if startLine < 1 {
-				startLine = 1
-			}
-			if endLine > len(lines) {
-				endLine = len(lines)
-			}
-			if startLine > endLine {
-				return vm.ToValue("")
-			}
-			return vm.ToValue(strings.Join(lines[startLine-1:endLine], "\n"))
+			return readFileRange(vm, getSB(), call, "fs.read(path, startLine?, endLine?)", false)
 		},
 		"readLines": func(call goja.FunctionCall) goja.Value {
-			sb := getSB()
-			if len(call.Arguments) < 1 {
-				panic(vm.NewTypeError("fs.readLines(path, startLine?, endLine?) requires path"))
-			}
-			abs, _, err := sb.resolvePath(call.Arguments[0].String())
-			if err != nil {
-				panic(vm.NewGoError(err))
-			}
-			data, err := sb.readFileBytes(abs)
-			if err != nil {
-				panic(vm.NewGoError(err))
-			}
-			lines := strings.Split(string(data), "\n")
-			startLine := 1
-			if len(call.Arguments) >= 2 && !goja.IsUndefined(call.Arguments[1]) {
-				startLine = int(call.Arguments[1].ToInteger())
-			}
-			endLine := len(lines)
-			if len(call.Arguments) >= 3 && !goja.IsUndefined(call.Arguments[2]) {
-				endLine = int(call.Arguments[2].ToInteger())
-			}
-			if startLine < 1 {
-				startLine = 1
-			}
-			if endLine > len(lines) {
-				endLine = len(lines)
-			}
-			if startLine > endLine {
-				return vm.ToValue("")
-			}
-			return vm.ToValue(formatNumberedLines(lines[startLine-1:endLine], startLine))
+			return readFileRange(vm, getSB(), call, "fs.readLines(path, startLine?, endLine?)", true)
 		},
 		"json": func(call goja.FunctionCall) goja.Value {
 			sb := getSB()
@@ -3248,14 +3276,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			if err != nil {
 				panic(vm.NewGoError(err))
 			}
-			// Catch swapped (filePath, regex) arguments instead of silently returning [].
-			if opts.hasGlobArg && len(entries) == 0 {
-				if abs0, _, rerr := sb.resolvePath(rawPattern); rerr == nil {
-					if _, serr := os.Stat(abs0); serr == nil {
-						panic(vm.NewTypeError(fmt.Sprintf("fs.grep: globPattern %q matched 0 files, while first arg %q is an existing path — arguments look swapped; signature is %s", opts.globPat, rawPattern, sig)))
-					}
-				}
-			}
+			checkSwappedGrepArgs(vm, sb, opts, entries, rawPattern, "fs.grep", sig)
 			type hit struct {
 				File string `json:"file"`
 				Line int    `json:"line"`
@@ -3293,20 +3314,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				perFile[idx] = local
 				return len(local)
 			})
-			hits := make([]hit, 0, 32)
-			truncated := false
-			for _, fh := range perFile {
-				for _, h := range fh {
-					if len(hits) >= opts.maxCount {
-						truncated = true
-						break
-					}
-					hits = append(hits, h)
-				}
-				if truncated {
-					break
-				}
-			}
+			hits, truncated := flattenSearchResults(perFile, opts.maxCount)
 			props := map[string]any{"truncated": truncated}
 			if skippedLarge > 0 {
 				props["skippedLargeFiles"] = skippedLarge
@@ -3329,13 +3337,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			if err != nil {
 				panic(vm.NewGoError(err))
 			}
-			if opts.hasGlobArg && len(entries) == 0 {
-				if abs0, _, rerr := sb.resolvePath(rawPattern); rerr == nil {
-					if _, serr := os.Stat(abs0); serr == nil {
-						panic(vm.NewTypeError(fmt.Sprintf("fs.grepFn: globPattern %q matched 0 files, while first arg %q is an existing path — arguments look swapped; signature is %s", opts.globPat, rawPattern, sig)))
-					}
-				}
-			}
+			checkSwappedGrepArgs(vm, sb, opts, entries, rawPattern, "fs.grepFn", sig)
 
 			type grepFnEntry struct {
 				Found     bool   `json:"found"`
@@ -3408,20 +3410,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				return len(local)
 			})
 
-			results := make([]*grepFnEntry, 0, opts.maxCount)
-			truncated := false
-			for _, fe := range perFile {
-				for _, entry := range fe {
-					if len(results) >= opts.maxCount {
-						truncated = true
-						break
-					}
-					results = append(results, entry)
-				}
-				if truncated {
-					break
-				}
-			}
+			results, truncated := flattenSearchResults(perFile, opts.maxCount)
 			return toJSArrayWithProps(vm, results, map[string]any{"truncated": truncated})
 		},
 		"findSymbol": func(call goja.FunctionCall) goja.Value {
@@ -3496,20 +3485,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				return len(local)
 			})
 
-			results := make([]symHit, 0, opts.maxCount)
-			truncated := false
-			for _, fh := range perFile {
-				for _, h := range fh {
-					if len(results) >= opts.maxCount {
-						truncated = true
-						break
-					}
-					results = append(results, h)
-				}
-				if truncated {
-					break
-				}
-			}
+			results, truncated := flattenSearchResults(perFile, opts.maxCount)
 			return toJSArrayWithProps(vm, results, map[string]any{"truncated": truncated})
 		},
 		"callers": func(call goja.FunctionCall) goja.Value {
@@ -3619,20 +3595,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				return len(local)
 			})
 
-			results := make([]*callerEntry, 0, opts.maxCount)
-			truncated := false
-			for _, fe := range perFile {
-				for _, entry := range fe {
-					if len(results) >= opts.maxCount {
-						truncated = true
-						break
-					}
-					results = append(results, entry)
-				}
-				if truncated {
-					break
-				}
-			}
+			results, truncated := flattenSearchResults(perFile, opts.maxCount)
 			return toJSArrayWithProps(vm, results, map[string]any{"truncated": truncated})
 		},
 		"edit": func(call goja.FunctionCall) goja.Value {
@@ -4049,11 +4012,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 							maxLines = n
 						}
 					}
-					if pv := obj.Get("path"); pv != nil && !goja.IsUndefined(pv) && !goja.IsNull(pv) {
-						paths = extractStringSlice(vm, sb.ctx, pv, "git.diff")
-					} else if pv := obj.Get("paths"); pv != nil && !goja.IsUndefined(pv) && !goja.IsNull(pv) {
-						paths = extractStringSlice(vm, sb.ctx, pv, "git.diff")
-					}
+					paths = extractGitPathsOpt(vm, sb.ctx, obj, "git.diff")
 				} else {
 					statOnly = arg0.ToBoolean()
 				}
@@ -4065,21 +4024,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			if statOnly {
 				args = append(args, "--stat")
 			}
-			if len(paths) > 0 {
-				args = append(args, "--")
-				for _, p := range paths {
-					_, rel, err := sb.resolvePath(p)
-					if err != nil {
-						panic(vm.NewGoError(err))
-					}
-					args = append(args, rel)
-				}
-			}
-			out, err := sb.runGit(args...)
-			if err != nil {
-				panic(vm.NewGoError(err))
-			}
-			return vm.ToValue(limitOutputLines(strings.TrimSpace(out), maxLines))
+			return runGitWithPaths(vm, sb, args, paths, maxLines)
 		},
 		"log": func(call goja.FunctionCall) goja.Value {
 			sb := getSB()
@@ -4133,11 +4078,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 								maxLines = v
 							}
 						}
-						if pv := obj.Get("path"); pv != nil && !goja.IsUndefined(pv) && !goja.IsNull(pv) {
-							paths = extractStringSlice(vm, sb.ctx, pv, "git.log")
-						} else if pv := obj.Get("paths"); pv != nil && !goja.IsUndefined(pv) && !goja.IsNull(pv) {
-							paths = extractStringSlice(vm, sb.ctx, pv, "git.log")
-						}
+						paths = extractGitPathsOpt(vm, sb.ctx, obj, "git.log")
 					} else {
 						panic(vm.NewTypeError("git.log(optsOrN?) expects an options object or positive integer"))
 					}
@@ -4187,22 +4128,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				}
 				args = append(args, rev)
 			}
-			if len(paths) > 0 {
-				args = append(args, "--")
-				for _, p := range paths {
-					_, rel, err := sb.resolvePath(p)
-					if err != nil {
-						panic(vm.NewGoError(err))
-					}
-					args = append(args, rel)
-				}
-			}
-
-			out, err := sb.runGit(args...)
-			if err != nil {
-				panic(vm.NewGoError(err))
-			}
-			return vm.ToValue(limitOutputLines(strings.TrimSpace(out), maxLines))
+			return runGitWithPaths(vm, sb, args, paths, maxLines)
 		},
 		"show": func(call goja.FunctionCall) goja.Value {
 			sb := getSB()
@@ -4242,11 +4168,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 							maxLines = v
 						}
 					}
-					if pv := obj.Get("path"); pv != nil && !goja.IsUndefined(pv) && !goja.IsNull(pv) {
-						paths = extractStringSlice(vm, sb.ctx, pv, "git.show")
-					} else if pv := obj.Get("paths"); pv != nil && !goja.IsUndefined(pv) && !goja.IsNull(pv) {
-						paths = extractStringSlice(vm, sb.ctx, pv, "git.show")
-					}
+					paths = extractGitPathsOpt(vm, sb.ctx, obj, "git.show")
 				}
 			}
 
@@ -4264,22 +4186,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				args = append(args, "--no-patch")
 			}
 			args = append(args, rev)
-			if len(paths) > 0 {
-				args = append(args, "--")
-				for _, p := range paths {
-					_, rel, err := sb.resolvePath(p)
-					if err != nil {
-						panic(vm.NewGoError(err))
-					}
-					args = append(args, rel)
-				}
-			}
-
-			out, err := sb.runGit(args...)
-			if err != nil {
-				panic(vm.NewGoError(err))
-			}
-			return vm.ToValue(limitOutputLines(strings.TrimSpace(out), maxLines))
+			return runGitWithPaths(vm, sb, args, paths, maxLines)
 		},
 	})
 
