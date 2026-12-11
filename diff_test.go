@@ -681,7 +681,7 @@ func BenchmarkMyers_SmallEditFarApart_2000Lines(b *testing.B) {
 	c := strings.Split(newText, "\n")
 	b.ReportAllocs()
 	b.ResetTimer()
-	for b.Loop() {
+	for range b.N {
 		ops := myersLineDiff(a, c)
 		if len(ops) == 0 {
 			b.Fatal("empty ops")
@@ -695,7 +695,7 @@ func BenchmarkMyers_MediumEdit_D200_2000Lines(b *testing.B) {
 	c := strings.Split(newText, "\n")
 	b.ReportAllocs()
 	b.ResetTimer()
-	for b.Loop() {
+	for range b.N {
 		ops := myersLineDiff(a, c)
 		if len(ops) == 0 {
 			b.Fatal("empty ops")
@@ -709,7 +709,7 @@ func BenchmarkMyers_LargeRewrite_HitCapD1500(b *testing.B) {
 	c := strings.Split(newText, "\n")
 	b.ReportAllocs()
 	b.ResetTimer()
-	for b.Loop() {
+	for range b.N {
 		ops := myersLineDiff(a, c)
 		if len(ops) == 0 {
 			b.Fatal("empty ops")
@@ -721,7 +721,7 @@ func BenchmarkFormatDiff_Auto_SmallEdit(b *testing.B) {
 	oldText, newText := makeSmallFarApartPair(2000)
 	b.ReportAllocs()
 	b.ResetTimer()
-	for b.Loop() {
+	for range b.N {
 		sb := &sandbox{diffMode: "auto"}
 		if d := sb.formatDiff("app.go", oldText, newText); d == "" {
 			b.Fatal("empty diff")
@@ -739,7 +739,7 @@ func BenchmarkFormatDiff_Auto_BudgetOverflow(b *testing.B) {
 	newText := strings.Join(newLines, "\n")
 	b.ReportAllocs()
 	b.ResetTimer()
-	for b.Loop() {
+	for range b.N {
 		sb := &sandbox{diffMode: "auto", diffBytes: 2500}
 		if d := sb.formatDiff("app.go", oldText, newText); d == "" {
 			b.Fatal("empty diff")
@@ -751,7 +751,7 @@ func BenchmarkFormatDiff_Auto_LargeRewrite(b *testing.B) {
 	oldText, newText := makeRewritePair(2000)
 	b.ReportAllocs()
 	b.ResetTimer()
-	for b.Loop() {
+	for range b.N {
 		sb := &sandbox{diffMode: "auto"}
 		if d := sb.formatDiff("app.go", oldText, newText); d == "" {
 			b.Fatal("empty diff")
@@ -778,7 +778,7 @@ func BenchmarkRunCodeExec_FsEdit_LargeRewrite(b *testing.B) {
 	`
 	b.ReportAllocs()
 	b.ResetTimer()
-	for b.Loop() {
+	for range b.N {
 		res := runCodeExec(ExecRequest{
 			Cwd:      dir,
 			DryRun:   true,
