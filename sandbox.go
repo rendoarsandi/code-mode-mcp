@@ -269,6 +269,18 @@ type origFileSnap struct {
 	data    []byte
 }
 
+type cachedNetDiff struct {
+	rel         string
+	postBytes   []byte
+	added       int
+	removed     int
+	hasCounts   bool
+	compactDiff string
+	hasCompact  bool
+	fullDiff    string
+	hasFull     bool
+}
+
 type sandbox struct {
 	root            string
 	realRoot        string
@@ -287,6 +299,7 @@ type sandbox struct {
 	committedOnDisk map[string]bool
 	staged          map[string][]byte
 	stagedOrder     []string
+	netDiffCache    map[string]cachedNetDiff
 	tmpDir          string
 	ctx             context.Context
 	ledger          *execLedger
@@ -535,6 +548,7 @@ func (s *sandbox) stageWrite(abs, rel string, data []byte) error {
 		return err
 	}
 	s.recordOriginal(abs, rel)
+	delete(s.netDiffCache, abs)
 	if s.dryRun || s.atomic {
 		if _, exists := s.staged[abs]; !exists {
 			s.stagedOrder = append(s.stagedOrder, abs)
@@ -618,6 +632,7 @@ func (s *sandbox) revertAll() (int, error) {
 	s.originalOrder = nil
 	s.absByRel = make(map[string]string)
 	s.committedOnDisk = make(map[string]bool)
+	s.netDiffCache = make(map[string]cachedNetDiff)
 	s.diffBytes = 0
 	return reverted, firstErr
 }
@@ -647,7 +662,7 @@ func (s *sandbox) computeNetDiffs(committedOnly bool) (edited []string, diffs []
 		}
 		edited = append(edited, rel)
 		if len(diffs) < 20 {
-			if d := s.formatDiff(rel, string(orig.data), string(curBytes)); d != "" {
+			if d := s.formatNetDiff(abs, rel, orig.data, curBytes); d != "" {
 				diffs = append(diffs, d)
 			}
 		} else {
@@ -683,18 +698,161 @@ func (s *sandbox) formatDiff(rel, oldText, newText string) string {
 	case "full":
 		return makeSimpleDiff(rel, oldText, newText, 60)
 	default: // "auto": compact ±3-line diff for small edits while within inline budget, else stat
-		added, removed := diffStats(oldText, newText)
-		if added+removed <= 25 && s.diffBytes < 2600 {
-			d := makeSimpleDiff(rel, oldText, newText, 20)
+		if oldText == newText {
+			return ""
+		}
+		maxTraceD := 25
+		if s.diffBytes >= 2600 {
+			maxTraceD = 0
+		}
+		res := myersLineDiffWithLimit(strings.Split(oldText, "\n"), strings.Split(newText, "\n"), maxTraceD)
+		if res.added+res.removed <= 25 && s.diffBytes < 2600 && res.hasOps {
+			d := formatSimpleDiffFromOps(rel, res.ops, 20)
 			if s.diffBytes+len(d) <= 3200 {
 				s.diffBytes += len(d)
 				return d
 			}
 		}
-		st := makeDiffStat(rel, oldText, newText)
+		st := formatDiffStat(rel, res.added, res.removed)
 		s.diffBytes += len(st)
 		return st
 	}
+}
+
+func (s *sandbox) putNetDiffCache(abs string, entry cachedNetDiff) {
+	if s.netDiffCache == nil {
+		s.netDiffCache = make(map[string]cachedNetDiff)
+	}
+	s.netDiffCache[abs] = entry
+}
+
+// formatDiffForEdit formats a diff for fs.edit / fs.editLines and caches the result
+// for computeNetDiffs when the pre-edit bytes match the recorded original file.
+func (s *sandbox) formatDiffForEdit(abs, rel string, oldBytes []byte, oldText string, newBytes []byte, newText string) string {
+	orig, hasOrig := s.originals[abs]
+	canCache := hasOrig && bytes.Equal(oldBytes, orig.data)
+
+	switch s.diffMode {
+	case "none":
+		return ""
+	case "stat":
+		added, removed := diffStats(oldText, newText)
+		if canCache {
+			s.putNetDiffCache(abs, cachedNetDiff{
+				rel:       rel,
+				postBytes: newBytes,
+				added:     added,
+				removed:   removed,
+				hasCounts: true,
+			})
+		}
+		return formatDiffStat(rel, added, removed)
+	case "compact":
+		d := makeSimpleDiff(rel, oldText, newText, 20)
+		if canCache {
+			s.putNetDiffCache(abs, cachedNetDiff{
+				rel:         rel,
+				postBytes:   newBytes,
+				compactDiff: d,
+				hasCompact:  true,
+			})
+		}
+		return d
+	case "full":
+		d := makeSimpleDiff(rel, oldText, newText, 60)
+		if canCache {
+			s.putNetDiffCache(abs, cachedNetDiff{
+				rel:       rel,
+				postBytes: newBytes,
+				fullDiff:  d,
+				hasFull:   true,
+			})
+		}
+		return d
+	default: // "auto"
+		if oldText == newText {
+			return ""
+		}
+		maxTraceD := 25
+		if s.diffBytes >= 2600 {
+			maxTraceD = 0
+		}
+		res := myersLineDiffWithLimit(strings.Split(oldText, "\n"), strings.Split(newText, "\n"), maxTraceD)
+		entry := cachedNetDiff{
+			rel:       rel,
+			postBytes: newBytes,
+			added:     res.added,
+			removed:   res.removed,
+			hasCounts: true,
+		}
+		if res.added+res.removed <= 25 && s.diffBytes < 2600 && res.hasOps {
+			d := formatSimpleDiffFromOps(rel, res.ops, 20)
+			entry.compactDiff = d
+			entry.hasCompact = true
+			if canCache {
+				s.putNetDiffCache(abs, entry)
+			}
+			if s.diffBytes+len(d) <= 3200 {
+				s.diffBytes += len(d)
+				return d
+			}
+			st := formatDiffStat(rel, res.added, res.removed)
+			s.diffBytes += len(st)
+			return st
+		}
+		if canCache {
+			s.putNetDiffCache(abs, entry)
+		}
+		st := formatDiffStat(rel, res.added, res.removed)
+		s.diffBytes += len(st)
+		return st
+	}
+}
+
+// formatNetDiff returns the net diff for computeNetDiffs, reusing netDiffCache when
+// post-edit content matches and the cached representation satisfies current budget rules.
+func (s *sandbox) formatNetDiff(abs, rel string, origBytes, curBytes []byte) string {
+	if s.diffMode == "none" {
+		return ""
+	}
+	if entry, ok := s.netDiffCache[abs]; ok && entry.rel == rel && bytes.Equal(entry.postBytes, curBytes) {
+		switch s.diffMode {
+		case "stat":
+			if entry.hasCounts {
+				return formatDiffStat(rel, entry.added, entry.removed)
+			}
+		case "compact":
+			if entry.hasCompact {
+				return entry.compactDiff
+			}
+		case "full":
+			if entry.hasFull {
+				return entry.fullDiff
+			}
+		default: // "auto"
+			if entry.hasCounts {
+				if entry.added+entry.removed <= 25 && s.diffBytes < 2600 {
+					if entry.hasCompact {
+						d := entry.compactDiff
+						if s.diffBytes+len(d) <= 3200 {
+							s.diffBytes += len(d)
+							return d
+						}
+						st := formatDiffStat(rel, entry.added, entry.removed)
+						s.diffBytes += len(st)
+						return st
+					}
+					// Cached entry only has counts (e.g. fs.edit ran with diffBytes >= 2600),
+					// while computeNetDiffs has budget for a compact diff; recompute below.
+				} else {
+					st := formatDiffStat(rel, entry.added, entry.removed)
+					s.diffBytes += len(st)
+					return st
+				}
+			}
+		}
+	}
+	return s.formatDiff(rel, string(origBytes), string(curBytes))
 }
 
 func (s *sandbox) resolvePath(rel string) (string, string, error) {
@@ -2469,6 +2627,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 		absByRel:        make(map[string]string),
 		committedOnDisk: make(map[string]bool),
 		staged:          make(map[string][]byte),
+		netDiffCache:    make(map[string]cachedNetDiff),
 		ctx:             ctx,
 		ledger:          newExecLedger(),
 		scratch:         scratch,
@@ -3624,11 +3783,12 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				return vm.ToValue(out)
 			}
 
-			if err := sb.stageWrite(abs, rel, []byte(curText)); err != nil {
+			newBytes := []byte(curText)
+			if err := sb.stageWrite(abs, rel, newBytes); err != nil {
 				panic(vm.NewGoError(err))
 			}
 			sb.ledger.recordStep(fmt.Sprintf("fs.edit(%q)", rel))
-			diff := sb.formatDiff(rel, oldText, curText)
+			diff := sb.formatDiffForEdit(abs, rel, data, oldText, newBytes, curText)
 			out := map[string]any{"ok": true, "changed": true, "occurrences": totalOcc, "file": rel, "dryRun": sb.dryRun}
 			if isMulti {
 				out["editsApplied"] = editsApplied
@@ -3716,11 +3876,12 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			if newText == oldText {
 				return vm.ToValue(map[string]any{"ok": true, "changed": false, "file": rel, "dryRun": sb.dryRun})
 			}
-			if err := sb.stageWrite(abs, rel, []byte(newText)); err != nil {
+			newBytes := []byte(newText)
+			if err := sb.stageWrite(abs, rel, newBytes); err != nil {
 				panic(vm.NewGoError(err))
 			}
 			sb.ledger.recordStep(fmt.Sprintf("fs.editLines(%q)", rel))
-			diff := sb.formatDiff(rel, oldText, newText)
+			diff := sb.formatDiffForEdit(abs, rel, data, oldText, newBytes, newText)
 			out := map[string]any{"ok": true, "changed": true, "file": rel, "startLine": startLine, "endLine": endLine, "dryRun": sb.dryRun}
 			if diff != "" {
 				out["diff"] = diff
