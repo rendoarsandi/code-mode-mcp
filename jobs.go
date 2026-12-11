@@ -433,10 +433,7 @@ type parallelCmdResult struct {
 
 func runParallelCommands(ctx context.Context, cwd string, cmds []string, stdinStr string) []parallelCmdResult {
 	results := make([]parallelCmdResult, len(cmds))
-	workers := maxParallelWorkers
-	if len(cmds) < workers {
-		workers = len(cmds)
-	}
+	workers := min(len(cmds), maxParallelWorkers)
 	if workers < 1 {
 		return results
 	}
@@ -539,10 +536,7 @@ func boundTailSuffix(data []byte, maxBytes int) (string, bool) {
 	}
 	cut := len(data) - maxBytes
 	// Align cut backward to a UTF-8 rune start (at most 3 bytes for valid UTF-8).
-	minCut := cut - 3
-	if minCut < 0 {
-		minCut = 0
-	}
+	minCut := max(cut-3, 0)
 	for cut > minCut && !utf8.RuneStart(data[cut]) {
 		cut--
 	}

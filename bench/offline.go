@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 )
@@ -724,7 +724,7 @@ func benchTokBulkRefactor12(serverBin string) TokenScenarioMetric {
 	}
 	// Native edits in 3 batches of ~5 files (after reading or direct replaceAll).
 	sortedFiles := append([]string(nil), gtNat.LegacyConfigFiles...)
-	sort.Strings(sortedFiles)
+	slices.Sort(sortedFiles)
 	for i := 0; i < len(sortedFiles); i += 5 {
 		var batch []ToolExchange
 		for j := i; j < i+5 && j < len(sortedFiles); j++ {

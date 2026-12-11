@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 )
@@ -570,7 +570,7 @@ func FormatLiveABMarkdown(records []LiveRunRecord) string {
 		agg.ExactOut += r.ExactOutputTokens
 		agg.DurationMs += r.DurationMs
 	}
-	sort.Strings(arms)
+	slices.Sort(arms)
 
 	b.WriteString("## Aggregate Summary by Arm\n\n")
 	b.WriteString("| Arm | Accuracy (Pass/Total) | Tool Calls | Tool Errors | Arg Est. Tok | Payload Est. Tok | Cumulative Prompt Est. Tok | Exact API In/Out Tok | Total Time |\n")

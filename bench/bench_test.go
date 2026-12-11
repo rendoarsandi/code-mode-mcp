@@ -479,7 +479,7 @@ func TestMCPBenchServerActiveRunCap(t *testing.T) {
 	defer srv.Close()
 
 	var startedIDs []string
-	for i := 0; i < maxActiveBenchRuns; i++ {
+	for i := range maxActiveBenchRuns {
 		txt, isErr := callBenchTool(t, srv, "bench_start", map[string]any{
 			"taskId": "audit-callers",
 			"arm":    "codemode",
@@ -497,7 +497,7 @@ func TestMCPBenchServerActiveRunCap(t *testing.T) {
 	}
 
 	// Calls beyond maxActiveBenchRuns must fail with isError=true and not leak runs.
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		txt, isErr := callBenchTool(t, srv, "bench_start", map[string]any{
 			"taskId": "audit-callers",
 			"arm":    "codemode",
@@ -545,7 +545,7 @@ func TestMCPBenchServerActiveRunCap(t *testing.T) {
 	var mu sync.Mutex
 	succeeded := 0
 	rejected := 0
-	for i := 0; i < workers; i++ {
+	for range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

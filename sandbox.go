@@ -235,10 +235,7 @@ func (b *boundedBuffer) Render() (stdout string, truncated bool, totalBytes int,
 	}
 
 	// Head + tail preservation so trailing summaries/errors are never silently lost.
-	tailBudget := max(b.limit/5, 200)
-	if tailBudget > 1500 {
-		tailBudget = 1500
-	}
+	tailBudget := min(max(b.limit/5, 200), 1500)
 	const markerReserve = 56
 	headBudget := b.limit - tailBudget - markerReserve
 	if headBudget < 200 {
@@ -399,12 +396,7 @@ func (s *sandbox) isBareGitMetadataWrite(abs string) bool {
 			if relSlash == "" {
 				return
 			}
-			first := relSlash
-			hasSlash := false
-			if idx := strings.IndexByte(relSlash, '/'); idx >= 0 {
-				first = relSlash[:idx]
-				hasSlash = true
-			}
+			first, _, hasSlash := strings.Cut(relSlash, "/")
 			switch {
 			case !hasSlash && strings.EqualFold(first, "HEAD"):
 				head = true
@@ -432,12 +424,7 @@ func (s *sandbox) isBareGitMetadataWrite(abs string) bool {
 		rel, err := filepath.Rel(dir, target)
 		if err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
 			relSlash := filepath.ToSlash(rel)
-			first := relSlash
-			hasSlash := false
-			if idx := strings.IndexByte(relSlash, '/'); idx >= 0 {
-				first = relSlash[:idx]
-				hasSlash = true
-			}
+			first, _, hasSlash := strings.Cut(relSlash, "/")
 
 			isSensitiveTarget := (!hasSlash && (strings.EqualFold(first, "config") || strings.EqualFold(first, "config.worktree") || strings.EqualFold(first, "commondir") || strings.EqualFold(first, "HEAD"))) ||
 				strings.EqualFold(first, "hooks") ||
@@ -853,11 +840,11 @@ func extractDirPrunePattern(normPattern string) string {
 	dirPat := normPattern
 	stripped := false
 	for {
-		if strings.HasSuffix(dirPat, "/**/*") {
-			dirPat = strings.TrimSuffix(dirPat, "/**/*")
+		if before, ok := strings.CutSuffix(dirPat, "/**/*"); ok {
+			dirPat = before
 			stripped = true
-		} else if strings.HasSuffix(dirPat, "/**") {
-			dirPat = strings.TrimSuffix(dirPat, "/**")
+		} else if before, ok := strings.CutSuffix(dirPat, "/**"); ok {
+			dirPat = before
 			stripped = true
 		} else {
 			break
@@ -2031,10 +2018,7 @@ func serveCachedOutput(req ExecRequest, maxOut int, start time.Time) ExecResult 
 			maxOut:     maxOut,
 		}
 	}
-	offset := max(req.OutputOffset, 0)
-	if offset > len(full) {
-		offset = len(full)
-	}
+	offset := min(max(req.OutputOffset, 0), len(full))
 	for offset < len(full) && !utf8.RuneStart(full[offset]) {
 		offset++
 	}
@@ -2212,13 +2196,7 @@ func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn fu
 		return int(skippedLarge.Load())
 	}
 
-	workers := max(runtime.NumCPU(), 2)
-	if workers > 8 {
-		workers = 8
-	}
-	if workers > n {
-		workers = n
-	}
+	workers := min(max(runtime.NumCPU(), 2), 8, n)
 
 	if target == 0 {
 		var next atomic.Int64
@@ -2246,17 +2224,11 @@ func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn fu
 	total := 0
 
 	for start := 0; start < n && sb.ctx.Err() == nil; {
-		end := start + waveSize
-		if end > n {
-			end = n
-		}
+		end := min(start+waveSize, n)
 		waveLen := end - start
 		clear(counts[:waveLen])
 
-		waveWorkers := workers
-		if waveWorkers > waveLen {
-			waveWorkers = waveLen
-		}
+		waveWorkers := min(workers, waveLen)
 
 		var next atomic.Int64
 		var wg sync.WaitGroup
@@ -2854,10 +2826,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				if upper < 1000 {
 					upper = sb.out.limit
 				}
-				avail := max(sb.out.limit-sb.out.TotalBytes()-400, 1000)
-				if avail > upper {
-					avail = upper
-				}
+				avail := min(max(sb.out.limit-sb.out.TotalBytes()-400, 1000), upper)
 				defaultBytes = avail
 			}
 			opts := readSmartOptions{

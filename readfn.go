@@ -1,13 +1,14 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -91,14 +92,7 @@ func levenshtein(a, b string) int {
 			del := prev[j] + 1
 			ins := curr[j-1] + 1
 			sub := prev[j-1] + cost
-			m := del
-			if ins < m {
-				m = ins
-			}
-			if sub < m {
-				m = sub
-			}
-			curr[j] = m
+			curr[j] = min(del, ins, sub)
 		}
 		prev, curr = curr, prev
 	}
@@ -140,11 +134,11 @@ func suggestFromSymbols(syms []symbolInfo, target string, maxSuggestions int) []
 		s -= shared * 4
 		ranked = append(ranked, scored{name: name, score: s})
 	}
-	sort.Slice(ranked, func(i, j int) bool {
-		if ranked[i].score != ranked[j].score {
-			return ranked[i].score < ranked[j].score
+	slices.SortFunc(ranked, func(a, b scored) int {
+		if c := cmp.Compare(a.score, b.score); c != 0 {
+			return c
 		}
-		return ranked[i].name < ranked[j].name
+		return cmp.Compare(a.name, b.name)
 	})
 	if len(ranked) > maxSuggestions {
 		ranked = ranked[:maxSuggestions]
@@ -409,10 +403,7 @@ func leadingIndent(s string) int {
 func looksLikeMultilineMethod(rel string, lines []string, startIdx int) bool {
 	st := newBraceScanState(rel)
 	parenDepth := 0
-	maxLook := startIdx + 15
-	if maxLook > len(lines) {
-		maxLook = len(lines)
-	}
+	maxLook := min(startIdx+15, len(lines))
 	for i := startIdx; i < maxLook; i++ {
 		opened, _, pDelta := st.scanLine(lines[i])
 		parenDepth += pDelta
@@ -620,11 +611,11 @@ func extractGoSymbolsAST(rel, src string) ([]symbolInfo, bool) {
 			}
 		}
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].Line != out[j].Line {
-			return out[i].Line < out[j].Line
+	slices.SortStableFunc(out, func(a, b symbolInfo) int {
+		if c := cmp.Compare(a.Line, b.Line); c != 0 {
+			return c
 		}
-		return out[i].EndLine < out[j].EndLine
+		return cmp.Compare(a.EndLine, b.EndLine)
 	})
 	return out, true
 }
@@ -928,20 +919,14 @@ func formatReadSmartOutline(rel string, lines []string, byteSize, share int, opt
 			written++
 		}
 		if opts.HeadLines > 0 && share-b.Len() >= 120 {
-			headEnd := opts.HeadLines
-			if headEnd > len(lines) {
-				headEnd = len(lines)
-			}
+			headEnd := min(opts.HeadLines, len(lines))
 			fmt.Fprintf(&b, "--- head (1..%d) ---\n", headEnd)
 			appendBoundedNumberedLines(&b, lines, 0, headEnd, share)
 		}
 		return b.String()
 	}
 
-	headEnd := opts.HeadLines
-	if headEnd > len(lines) {
-		headEnd = len(lines)
-	}
+	headEnd := min(opts.HeadLines, len(lines))
 	hasTail := opts.TailLines > 0 && len(lines) > headEnd
 	headLimit := share
 	if hasTail && share > b.Len() {
