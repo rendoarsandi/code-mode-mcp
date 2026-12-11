@@ -418,3 +418,294 @@ func BenchmarkScanner_FindSymbol_ZeroMatch(b *testing.B) {
 	root := makeLargeGoRepo(b, 1000)
 	benchSearchCode(b, root, `fs.findSymbol("NoSuchSymbolXYZ", "**/*.go");`)
 }
+
+func makeMultiHitGoRepo(tb testing.TB, numFiles, hitsPerFn int) string {
+	tb.Helper()
+	root := tb.TempDir()
+	pkgDir := filepath.Join(root, "pkg")
+	if err := os.MkdirAll(pkgDir, 0755); err != nil {
+		tb.Fatal(err)
+	}
+
+	var body strings.Builder
+	for h := range hitsPerFn {
+		fmt.Fprintf(&body, "\tv += TargetCall(x + %d) // MATCH_NEEDLE_%02d\n", h, h)
+	}
+	for p := range 120 {
+		fmt.Fprintf(&body, "\t// padding line %03d inside function body\n", p)
+	}
+	fnBody := body.String()
+
+	for i := range numFiles {
+		content := fmt.Sprintf(`package pkg
+
+func TargetCall(v int) int { return v + 1 }
+
+func MultiCallerA_%04d(x int) int {
+	v := 0
+%s	return v
+}
+
+func MultiCallerB_%04d(x int) int {
+	v := 0
+%s	return v
+}
+`, i, fnBody, i, fnBody)
+		p := filepath.Join(pkgDir, fmt.Sprintf("m%04d.go", i))
+		if err := os.WriteFile(p, []byte(content), 0644); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	return root
+}
+
+func TestExtractFunctionAtMetaEquivalenceAndGuards(t *testing.T) {
+	lines := []string{
+		"package demo",
+		"",
+		"type Svc struct{}",
+		"",
+		"func (s *Svc) Run(x int) int {",
+		"\ta := x + 1",
+		"\tb := a + 2",
+		"\treturn b",
+		"}",
+		"",
+		"var topVal = 42",
+	}
+	syms := extractSymbolsFromLines("demo.go", lines)
+
+	for _, tc := range []struct {
+		name     string
+		lineNum  int
+		maxLines int
+	}{
+		{name: "method_default_maxLines", lineNum: 6, maxLines: 0},
+		{name: "method_truncated", lineNum: 6, maxLines: 4},
+		{name: "method_clamped_high", lineNum: 7, maxLines: 5000},
+		{name: "top_level", lineNum: 11, maxLines: 200},
+		{name: "out_of_range_low", lineNum: 0, maxLines: 200},
+		{name: "out_of_range_high", lineNum: 99, maxLines: 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := extractFunctionAtMetaWithSymbols("demo.go", lines, syms, tc.lineNum, tc.maxLines)
+			if meta.Text != "" {
+				t.Fatalf("expected empty Text from metadata helper, got %q", meta.Text)
+			}
+			full := extractFunctionAtWithSymbols("demo.go", lines, syms, tc.lineNum, tc.maxLines)
+			metaWithText := meta
+			metaWithText.Text = formatFnResultText(lines, meta.StartLine, meta.EndLine)
+			if metaWithText.Found != full.Found ||
+				metaWithText.File != full.File ||
+				metaWithText.Symbol != full.Symbol ||
+				metaWithText.Receiver != full.Receiver ||
+				metaWithText.Signature != full.Signature ||
+				metaWithText.StartLine != full.StartLine ||
+				metaWithText.EndLine != full.EndLine ||
+				metaWithText.Truncated != full.Truncated ||
+				metaWithText.Text != full.Text {
+				t.Fatalf("mismatch between meta+format and full:\nmeta: %+v\nfull: %+v", metaWithText, full)
+			}
+		})
+	}
+
+	// Guard checks for formatFnResultText on invalid/out-of-range bounds.
+	if got := formatFnResultText(lines, 0, 5); got != "" {
+		t.Fatalf("expected empty for startLine=0, got %q", got)
+	}
+	if got := formatFnResultText(lines, 5, 3); got != "" {
+		t.Fatalf("expected empty for endLine<startLine, got %q", got)
+	}
+	if got := formatFnResultText(lines, len(lines)+1, len(lines)+5); got != "" {
+		t.Fatalf("expected empty for startLine>len(lines), got %q", got)
+	}
+	if got := formatFnResultText(lines, 10, 50); got != formatNumberedLines(lines[9:], 10) {
+		t.Fatalf("expected endLine clamped to len(lines), got %q", got)
+	}
+}
+
+func TestDeferredFormattingEquivalenceCallersAndGrepFn(t *testing.T) {
+	root := t.TempDir()
+	topSrc := "const initVal = 1;\nTarget(initVal); // TOP_HIT_1\n"
+	if err := os.WriteFile(filepath.Join(root, "a_top.js"), []byte(topSrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var b strings.Builder
+	b.WriteString("package demo\n\n")
+	b.WriteString("type Worker struct{}\n\n")
+	b.WriteString("func Target(v int) int { return v }\n\n")
+	b.WriteString("func (w *Worker) MultiHit(x int) int {\n")
+	b.WriteString("\ta := Target(x) // FN_HIT\n")
+	b.WriteString("\tb := Target(a) // FN_HIT\n")
+	b.WriteString("\tc := Target(b) // FN_HIT\n")
+	b.WriteString("\td := Target(c) // FN_HIT\n")
+	for i := range 20 {
+		fmt.Fprintf(&b, "\t// filler line %02d\n", i)
+	}
+	b.WriteString("\treturn d\n")
+	b.WriteString("}\n\n")
+	b.WriteString("func SecondCaller(x int) int {\n")
+	b.WriteString("\treturn Target(x) // FN_HIT\n")
+	b.WriteString("}\n\n")
+	b.WriteString("func ThirdCaller(x int) int {\n")
+	b.WriteString("\treturn Target(x) // FN_HIT\n")
+	b.WriteString("}\n")
+
+	src := b.String()
+	if err := os.WriteFile(filepath.Join(root, "b_demo.go"), []byte(src), 0644); err != nil {
+		t.Fatal(err)
+	}
+	topLines := strings.Split(topSrc, "\n")
+	topSyms := extractSymbolsFromLines("a_top.js", topLines)
+	lines := strings.Split(src, "\n")
+	syms := extractSymbolsFromLines("b_demo.go", lines)
+
+	// Reference expectations computed via extractFunctionAtWithSymbols.
+	topRef := extractFunctionAtWithSymbols("a_top.js", topLines, topSyms, 2, 200)
+	if topRef.Found {
+		t.Fatalf("expected top-level reference to have Found=false, got %+v", topRef)
+	}
+	multiRefFull := extractFunctionAtWithSymbols("b_demo.go", lines, syms, 8, 200)
+	multiRefTrunc := extractFunctionAtWithSymbols("b_demo.go", lines, syms, 8, 6)
+	secondRef := extractFunctionAtWithSymbols("b_demo.go", lines, syms, 35, 200)
+
+	res := runCodeExec(ExecRequest{
+		Cwd: root,
+		Code: `
+			var callersDefault = fs.callers("Target", "**/*");
+			var callersWithText = fs.callers("Target", "**/*", { includeText: true });
+			var callersLimited = fs.callers("Target", "**/*", { includeText: true, maxCallers: 2, maxLines: 6 });
+			var grepAll = fs.grepFn("TOP_HIT_1|FN_HIT", "**/*");
+			var grepLimited = fs.grepFn("TOP_HIT_1|FN_HIT", "**/*", { maxFns: 2, maxLines: 6 });
+			({
+				callersDefault: callersDefault,
+				callersDefaultTrunc: callersDefault.truncated,
+				callersWithText: callersWithText,
+				callersLimited: callersLimited,
+				callersLimitedTrunc: callersLimited.truncated,
+				grepAll: grepAll,
+				grepAllTrunc: grepAll.truncated,
+				grepLimited: grepLimited,
+				grepLimitedTrunc: grepLimited.truncated
+			});
+		`,
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected error: %s", res.Error)
+	}
+
+	raw, err := json.Marshal(res.Result)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type callerOut struct {
+		File      string   `json:"file"`
+		Caller    string   `json:"caller"`
+		Receiver  string   `json:"receiver"`
+		StartLine int      `json:"startLine"`
+		EndLine   int      `json:"endLine"`
+		HitLines  []int    `json:"hitLines"`
+		Snippets  []string `json:"snippets"`
+		Text      string   `json:"text"`
+	}
+	type grepFnOut struct {
+		Found     bool   `json:"found"`
+		File      string `json:"file"`
+		Symbol    string `json:"symbol"`
+		Receiver  string `json:"receiver"`
+		Signature string `json:"signature"`
+		StartLine int    `json:"startLine"`
+		EndLine   int    `json:"endLine"`
+		HitLines  []int  `json:"hitLines"`
+		Truncated bool   `json:"truncated"`
+		Text      string `json:"text"`
+	}
+	var got struct {
+		CallersDefault      []callerOut `json:"callersDefault"`
+		CallersDefaultTrunc bool        `json:"callersDefaultTrunc"`
+		CallersWithText     []callerOut `json:"callersWithText"`
+		CallersLimited      []callerOut `json:"callersLimited"`
+		CallersLimitedTrunc bool        `json:"callersLimitedTrunc"`
+		GrepAll             []grepFnOut `json:"grepAll"`
+		GrepAllTrunc        bool        `json:"grepAllTrunc"`
+		GrepLimited         []grepFnOut `json:"grepLimited"`
+		GrepLimitedTrunc    bool        `json:"grepLimitedTrunc"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify callers with includeText=false (default).
+	if len(got.CallersDefault) != 4 || got.CallersDefaultTrunc {
+		t.Fatalf("callersDefault: got len=%d trunc=%v, want len=4 trunc=false", len(got.CallersDefault), got.CallersDefaultTrunc)
+	}
+	for i, c := range got.CallersDefault {
+		if c.Text != "" {
+			t.Fatalf("callersDefault[%d]: expected empty text when includeText is false, got %q", i, c.Text)
+		}
+	}
+	if got.CallersDefault[0].Caller != "<top-level>" || got.CallersDefault[0].StartLine != topRef.StartLine || got.CallersDefault[0].EndLine != topRef.EndLine {
+		t.Fatalf("callersDefault[0] top-level mismatch: got %+v, ref %+v", got.CallersDefault[0], topRef)
+	}
+	if got.CallersDefault[1].Caller != "MultiHit" || got.CallersDefault[1].Receiver != "*Worker" || len(got.CallersDefault[1].HitLines) != 4 || len(got.CallersDefault[1].Snippets) != 3 {
+		t.Fatalf("callersDefault[1] multi-hit mismatch: got %+v", got.CallersDefault[1])
+	}
+
+	// Verify callers with includeText=true matches reference text exactly.
+	if len(got.CallersWithText) != 4 {
+		t.Fatalf("callersWithText: got %d, want 4", len(got.CallersWithText))
+	}
+	if got.CallersWithText[0].Text != topRef.Text {
+		t.Fatalf("callersWithText[0] top-level text mismatch:\ngot:\n%s\nwant:\n%s", got.CallersWithText[0].Text, topRef.Text)
+	}
+	if got.CallersWithText[1].Text != multiRefFull.Text {
+		t.Fatalf("callersWithText[1] MultiHit text mismatch:\ngot:\n%s\nwant:\n%s", got.CallersWithText[1].Text, multiRefFull.Text)
+	}
+	if got.CallersWithText[2].Text != secondRef.Text {
+		t.Fatalf("callersWithText[2] SecondCaller text mismatch:\ngot:\n%s\nwant:\n%s", got.CallersWithText[2].Text, secondRef.Text)
+	}
+
+	// Verify callers with maxCallers=2 and maxLines=6 truncation.
+	if len(got.CallersLimited) != 2 || !got.CallersLimitedTrunc {
+		t.Fatalf("callersLimited: got len=%d trunc=%v, want len=2 trunc=true", len(got.CallersLimited), got.CallersLimitedTrunc)
+	}
+	if got.CallersLimited[1].StartLine != multiRefTrunc.StartLine || got.CallersLimited[1].EndLine != multiRefTrunc.EndLine || got.CallersLimited[1].Text != multiRefTrunc.Text {
+		t.Fatalf("callersLimited[1] truncated mismatch:\ngot:  %+v\nwant: %+v", got.CallersLimited[1], multiRefTrunc)
+	}
+
+	// Verify grepFn across top-level + multi-hit + multiple functions.
+	if len(got.GrepAll) != 4 || got.GrepAllTrunc {
+		t.Fatalf("grepAll: got len=%d trunc=%v, want len=4 trunc=false", len(got.GrepAll), got.GrepAllTrunc)
+	}
+	if got.GrepAll[0].Found || got.GrepAll[0].StartLine != topRef.StartLine || got.GrepAll[0].EndLine != topRef.EndLine || got.GrepAll[0].Text != topRef.Text {
+		t.Fatalf("grepAll[0] top-level mismatch:\ngot:  %+v\nwant: %+v", got.GrepAll[0], topRef)
+	}
+	if !got.GrepAll[1].Found || got.GrepAll[1].Symbol != "MultiHit" || got.GrepAll[1].Receiver != "*Worker" || len(got.GrepAll[1].HitLines) != 4 || got.GrepAll[1].Text != multiRefFull.Text {
+		t.Fatalf("grepAll[1] MultiHit mismatch:\ngot:  %+v\nwant: %+v", got.GrepAll[1], multiRefFull)
+	}
+
+	// Verify grepFn with maxFns=2 and maxLines=6 truncation.
+	if len(got.GrepLimited) != 2 || !got.GrepLimitedTrunc {
+		t.Fatalf("grepLimited: got len=%d trunc=%v, want len=2 trunc=true", len(got.GrepLimited), got.GrepLimitedTrunc)
+	}
+	if !got.GrepLimited[1].Truncated || got.GrepLimited[1].StartLine != multiRefTrunc.StartLine || got.GrepLimited[1].EndLine != multiRefTrunc.EndLine || got.GrepLimited[1].Text != multiRefTrunc.Text {
+		t.Fatalf("grepLimited[1] truncated mismatch:\ngot:  %+v\nwant: %+v", got.GrepLimited[1], multiRefTrunc)
+	}
+}
+
+func BenchmarkScanner_Callers_MultiHit_Default(b *testing.B) {
+	root := makeMultiHitGoRepo(b, 60, 20)
+	benchSearchCode(b, root, `fs.callers("TargetCall", "**/*.go", { maxCallers: 30 });`)
+}
+
+func BenchmarkScanner_Callers_MultiHit_IncludeText(b *testing.B) {
+	root := makeMultiHitGoRepo(b, 60, 20)
+	benchSearchCode(b, root, `fs.callers("TargetCall", "**/*.go", { maxCallers: 30, includeText: true });`)
+}
+
+func BenchmarkScanner_GrepFn_MultiHit(b *testing.B) {
+	root := makeMultiHitGoRepo(b, 60, 20)
+	benchSearchCode(b, root, `fs.grepFn("MATCH_NEEDLE_", "**/*.go", { maxFns: 20 });`)
+}
