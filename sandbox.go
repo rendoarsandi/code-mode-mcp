@@ -1517,25 +1517,27 @@ func collectDangerousGitConfigOverrides(startDir, boundaryRoot string) ([]gitCon
 		}
 
 		for _, rawLine := range joinGitConfigContinuationLines(string(data)) {
-			line := strings.TrimSpace(rawLine)
-			if line == "" || line[0] == '#' || line[0] == ';' {
+			rest := strings.TrimSpace(rawLine)
+			if rest == "" || rest[0] == '#' || rest[0] == ';' {
 				continue
 			}
-			if line[0] == '[' {
-				if sec, sub, rest, ok := parseGitConfigHeader(line); ok {
-					section = sec
-					subsection = sub
-					if rest != "" {
-						if k, v, ok := parseGitConfigKeyValue(rest); ok {
-							if err := handleKV(k, v); err != nil {
-								return err
-							}
-						}
-					}
-					continue
+			for rest != "" && rest[0] == '[' {
+				sec, sub, nextRest, ok := parseGitConfigHeader(rest)
+				if !ok {
+					return fmt.Errorf("malformed git config header in %s", absCfg)
+				}
+				section = sec
+				subsection = sub
+				rest = strings.TrimSpace(nextRest)
+				if rest == "" || rest[0] == '#' || rest[0] == ';' {
+					rest = ""
+					break
 				}
 			}
-			if k, v, ok := parseGitConfigKeyValue(line); ok {
+			if rest == "" {
+				continue
+			}
+			if k, v, ok := parseGitConfigKeyValue(rest); ok {
 				if err := handleKV(k, v); err != nil {
 					return err
 				}

@@ -804,9 +804,44 @@ func TestGitConfigParserEdgeCases(t *testing.T) {
 		t.Fatalf("unexpected legacy header parse: ok=%v sec=%q sub=%q", ok2, sec2, sub2)
 	}
 
+	// Chained headers on a single line should step cleanly through parseGitConfigHeader.
+	sec3, sub3, rest3, ok3 := parseGitConfigHeader(`[core] [filter "demo"] clean = evil`)
+	if !ok3 || sec3 != "core" || sub3 != "" || rest3 != `[filter "demo"] clean = evil` {
+		t.Fatalf("unexpected first chained header parse: ok=%v sec=%q sub=%q rest=%q", ok3, sec3, sub3, rest3)
+	}
+	sec4, sub4, rest4, ok4 := parseGitConfigHeader(rest3)
+	if !ok4 || sec4 != "filter" || sub4 != "demo" || rest4 != "clean = evil" {
+		t.Fatalf("unexpected second chained header parse: ok=%v sec=%q sub=%q rest=%q", ok4, sec4, sub4, rest4)
+	}
+	if _, _, _, okBad := parseGitConfigHeader(`[filter "unclosed`); okBad {
+		t.Fatalf("expected unclosed git config header to fail parsing")
+	}
+
+	// End-to-end override collection for chained headers with inline KV and chained include.
+	repo := t.TempDir()
+	runGitHelper(t, repo, "init")
+	if err := os.WriteFile(filepath.Join(repo, ".git", "inc.cfg"), []byte("[core] [diff \"d1\"] [filter \"f1\"] clean = evil\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(repo, ".git", "config")
+	cfgBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extra := "\n[core] [include] path = inc.cfg\n[core] [filter \"f2\"] clean = evil2\n"
+	if err := os.WriteFile(cfgPath, append(cfgBytes, []byte(extra)...), 0644); err != nil {
+		t.Fatal(err)
+	}
+	overrides, err := collectDangerousGitConfigOverrides(repo, repo)
+	if err != nil {
+		t.Fatalf("collectDangerousGitConfigOverrides failed: %v", err)
+	}
+	if !hasGitConfigOverride(overrides, "filter.f1.clean", "") || !hasGitConfigOverride(overrides, "filter.f2.clean", "") {
+		t.Fatalf("expected overrides for chained headers f1 and f2, got: %+v", overrides)
+	}
+
 	joined := joinGitConfigContinuationLines("[include]\n\tpath = \\\n\t\textra.cfg\n# comment \\\nkey = val")
 	if len(joined) != 4 || strings.TrimSpace(joined[1]) != "path = \t\textra.cfg" || strings.TrimSpace(joined[3]) != "key = val" {
 		t.Fatalf("unexpected continuation join result: %#v", joined)
 	}
 }
-
