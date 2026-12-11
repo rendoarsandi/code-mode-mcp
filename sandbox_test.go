@@ -818,3 +818,260 @@ func TestBareGitMetadataWriteBlocksWorktreeConfigAndCommondir(t *testing.T) {
 		}
 	}
 }
+
+func TestFlattenSearchResultsBoundaryCases(t *testing.T) {
+	t.Run("nil and empty return non-nil empty slice", func(t *testing.T) {
+		got, truncated := flattenSearchResults[string](nil, 10)
+		if got == nil || len(got) != 0 || truncated {
+			t.Fatalf("nil input: got=%#v truncated=%v, want non-nil empty slice and false", got, truncated)
+		}
+		got, truncated = flattenSearchResults([][]string{{}, nil, {}}, 10)
+		if got == nil || len(got) != 0 || truncated {
+			t.Fatalf("empty batches: got=%#v truncated=%v, want non-nil empty slice and false", got, truncated)
+		}
+	})
+
+	t.Run("under exact and over maxCount", func(t *testing.T) {
+		perFile := [][]int{{1, 2}, {}, {3, 4}}
+
+		got, truncated := flattenSearchResults(perFile, 5)
+		if truncated || len(got) != 4 || got[0] != 1 || got[3] != 4 {
+			t.Fatalf("under limit: got=%v truncated=%v", got, truncated)
+		}
+
+		got, truncated = flattenSearchResults(perFile, 4)
+		if truncated || len(got) != 4 || got[0] != 1 || got[3] != 4 {
+			t.Fatalf("exact limit: got=%v truncated=%v, want [1 2 3 4] false", got, truncated)
+		}
+
+		got, truncated = flattenSearchResults(perFile, 3)
+		if !truncated || len(got) != 3 || got[0] != 1 || got[1] != 2 || got[2] != 3 {
+			t.Fatalf("over limit: got=%v truncated=%v, want [1 2 3] true", got, truncated)
+		}
+	})
+
+	t.Run("zero and negative maxCount", func(t *testing.T) {
+		got, truncated := flattenSearchResults([][]int{{}}, 0)
+		if got == nil || len(got) != 0 || truncated {
+			t.Fatalf("maxCount=0 empty: got=%#v truncated=%v, want [] false", got, truncated)
+		}
+
+		got, truncated = flattenSearchResults([][]int{{1}}, 0)
+		if got == nil || len(got) != 0 || !truncated {
+			t.Fatalf("maxCount=0 non-empty: got=%#v truncated=%v, want [] true", got, truncated)
+		}
+
+		got, truncated = flattenSearchResults([][]int{{1}}, -5)
+		if got == nil || len(got) != 0 || !truncated {
+			t.Fatalf("maxCount=-5 non-empty: got=%#v truncated=%v, want [] true", got, truncated)
+		}
+	})
+}
+
+func TestGrepFnSwappedArgsError(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "sample.go"), []byte("package sample\n\nfunc targetFn() {}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	res := runCodeExec(ExecRequest{
+		Cwd:      ws,
+		ReadOnly: true,
+		Code:     `fs.grepFn("sample.go", "targetFn")`,
+	})
+	if res.Error == "" {
+		t.Fatalf("expected TypeError for swapped fs.grepFn args, got nil error")
+	}
+	wantSubstr := `fs.grepFn: globPattern "targetFn" matched 0 files, while first arg "sample.go" is an existing path — arguments look swapped; signature is fs.grepFn(regex, globOrOpts?, optsOrMaxFns?)`
+	if !strings.Contains(res.Error, wantSubstr) {
+		t.Fatalf("expected error containing %q, got %q", wantSubstr, res.Error)
+	}
+}
+
+func TestGitPathAndPathsResolution(t *testing.T) {
+	ws := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = ws
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Tester",
+			"GIT_AUTHOR_EMAIL=tester@example.com",
+			"GIT_COMMITTER_NAME=Tester",
+			"GIT_COMMITTER_EMAIL=tester@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+
+	runGit("init")
+	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("alpha-v1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "b.txt"), []byte("beta-v1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "a.txt", "b.txt")
+	runGit("commit", "-m", "commit-initial")
+
+	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("alpha-v2\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "a.txt")
+	runGit("commit", "-m", "commit-a-only")
+
+	// Uncommitted edits to both files for git.diff filtering.
+	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("alpha-v3\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "b.txt"), []byte("beta-v2\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("git.diff filters by path and paths", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: true,
+			Code:     `({ single: git.diff({ path: "a.txt" }), multi: git.diff({ paths: ["b.txt"] }) })`,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		m, ok := res.Result.(map[string]any)
+		if !ok {
+			t.Fatalf("expected map result, got %T", res.Result)
+		}
+		single, _ := m["single"].(string)
+		multi, _ := m["multi"].(string)
+		if !strings.Contains(single, "alpha-v3") || strings.Contains(single, "beta-v2") {
+			t.Fatalf("git.diff path filter mismatch: %q", single)
+		}
+		if !strings.Contains(multi, "beta-v2") || strings.Contains(multi, "alpha-v3") {
+			t.Fatalf("git.diff paths filter mismatch: %q", multi)
+		}
+	})
+
+	t.Run("git.log filters by path and validates ref before path resolution", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: true,
+			Code:     `git.log({ paths: ["b.txt"] })`,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		out, _ := res.Result.(string)
+		if !strings.Contains(out, "commit-initial") || strings.Contains(out, "commit-a-only") {
+			t.Fatalf("git.log paths filter mismatch: %q", out)
+		}
+
+		// Invalid rev must fail validateGitRef before resolvePath rejects "../outside".
+		badRef := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: true,
+			Code:     `git.log({ rev: "--bad-flag", path: "../outside" })`,
+		})
+		if badRef.Error == "" || strings.Contains(badRef.Error, "escapes workspace root") {
+			t.Fatalf("expected validateGitRef error before path resolution, got: %q", badRef.Error)
+		}
+	})
+
+	t.Run("git.show filters by path and rejects escaping path", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: true,
+			Code:     `git.show("HEAD", { path: "a.txt" })`,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		out, _ := res.Result.(string)
+		if !strings.Contains(out, "alpha-v2") {
+			t.Fatalf("git.show path filter mismatch: %q", out)
+		}
+
+		escaped := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: true,
+			Code:     `git.show("HEAD", { paths: ["../outside"] })`,
+		})
+		if escaped.Error == "" || !strings.Contains(escaped.Error, "escapes workspace root") {
+			t.Fatalf("expected workspace escape error for git.show paths, got: %q", escaped.Error)
+		}
+
+		badRef := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: true,
+			Code:     `git.show("--bad-flag", { path: "../outside" })`,
+		})
+		if badRef.Error == "" || strings.Contains(badRef.Error, "escapes workspace root") {
+			t.Fatalf("expected validateGitRef error before path resolution in git.show, got: %q", badRef.Error)
+		}
+	})
+}
+
+func TestReadAndReadLinesClampingEdgeCases(t *testing.T) {
+	ws := t.TempDir()
+	content := "line1\nline2\nline3"
+	if err := os.WriteFile(filepath.Join(ws, "notes.txt"), []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	res := runCodeExec(ExecRequest{
+		Cwd:      ws,
+		ReadOnly: true,
+		Code: `({
+			fullRead: fs.read("notes.txt"),
+			undefRead: fs.read("notes.txt", undefined, undefined),
+			clampedRead: fs.read("notes.txt", -10, 999),
+			invertedRead: fs.read("notes.txt", 3, 2),
+			pastEndRead: fs.read("notes.txt", 10, 20),
+			onlyEndRead: fs.read("notes.txt", undefined, 2),
+			fullNumbered: fs.readLines("notes.txt"),
+			clampedNumbered: fs.readLines("notes.txt", 0, 2),
+			invertedNumbered: fs.readLines("notes.txt", 4, 2),
+			sliceNumbered: fs.readLines("notes.txt", 2, 10),
+		})`,
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected error: %s", res.Error)
+	}
+	got, ok := res.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map result, got %T", res.Result)
+	}
+
+	checks := map[string]string{
+		"fullRead":         "line1\nline2\nline3",
+		"undefRead":        "line1\nline2\nline3",
+		"clampedRead":      "line1\nline2\nline3",
+		"invertedRead":     "",
+		"pastEndRead":      "",
+		"onlyEndRead":      "line1\nline2",
+		"fullNumbered":     "   1: line1\n   2: line2\n   3: line3",
+		"clampedNumbered":  "   1: line1\n   2: line2",
+		"invertedNumbered": "",
+		"sliceNumbered":    "   2: line2\n   3: line3",
+	}
+	for k, want := range checks {
+		val, _ := got[k].(string)
+		if val != want {
+			t.Errorf("%s: got %q, want %q", k, val, want)
+		}
+	}
+
+	// Verify exact missing-path TypeError messages for both handlers.
+	for _, tc := range []struct {
+		code string
+		want string
+	}{
+		{`fs.read()`, "fs.read(path, startLine?, endLine?) requires path"},
+		{`fs.readLines()`, "fs.readLines(path, startLine?, endLine?) requires path"},
+	} {
+		errRes := runCodeExec(ExecRequest{Cwd: ws, ReadOnly: true, Code: tc.code})
+		if errRes.Error == "" || !strings.Contains(errRes.Error, tc.want) {
+			t.Errorf("%s: expected error containing %q, got %q", tc.code, tc.want, errRes.Error)
+		}
+	}
+}
