@@ -3148,8 +3148,9 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 					}
 					if re.Match(lineBytes) {
 						if lines == nil {
-							lines = strings.Split(string(data), "\n")
-							syms = extractSymbolsFromLines(rel, lines)
+							text := string(data)
+							lines = strings.Split(text, "\n")
+							syms = extractSymbolsWithText(rel, text, lines)
 							local = make([]*grepFnEntry, 0, 4)
 							seen = make(map[string]*grepFnEntry)
 						}
@@ -3242,8 +3243,9 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				if !bytes.Contains(data, baseBytes) {
 					return 0
 				}
-				lines := strings.Split(string(data), "\n")
-				syms := extractSymbolsFromLines(rel, lines)
+				text := string(data)
+				syms := extractSymbols(rel, text)
+				var lines []string
 				var local []symHit
 				for _, sym := range syms {
 					if !matchesSymbolQuery(sym, query) {
@@ -3259,6 +3261,9 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 						EndLine:   sym.EndLine,
 					}
 					if opts.includeText {
+						if lines == nil {
+							lines = strings.Split(text, "\n")
+						}
 						fn := buildFnResult(rel, sym.Name, lines, sym.Line-1, sym.EndLine-1, opts.maxLines, nil)
 						h.Text = fn.Text
 						h.Truncated = fn.Truncated
@@ -3326,7 +3331,8 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				if !bytes.Contains(data, baseBytes) {
 					return 0
 				}
-				lines := strings.Split(string(data), "\n")
+				text := string(data)
+				lines := strings.Split(text, "\n")
 				var syms []symbolInfo
 				var defLines map[int]bool
 				symsParsed := false
@@ -3342,7 +3348,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 						continue
 					}
 					if !symsParsed {
-						syms = extractSymbolsFromLines(rel, lines)
+						syms = extractSymbolsWithText(rel, text, lines)
 						defLines = make(map[int]bool)
 						for _, s := range syms {
 							if s.Name == baseName {

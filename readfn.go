@@ -208,7 +208,8 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 	inRegex, inRegexClass := false, false
 	escaped := false
 	var lastSigByte byte
-	var lastWord strings.Builder
+	wordStart, wordEnd := 0, 0
+	inWord := false
 
 	for i := 0; i < len(line); i++ {
 		c := line[i]
@@ -243,7 +244,8 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 			if c == '/' {
 				inRegex = false
 				lastSigByte = '/'
-				lastWord.Reset()
+				wordStart, wordEnd = 0, 0
+				inWord = false
 			}
 			continue
 		}
@@ -258,7 +260,8 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 			} else if c == '\'' {
 				inSingle = false
 				lastSigByte = '\''
-				lastWord.Reset()
+				wordStart, wordEnd = 0, 0
+				inWord = false
 			}
 			continue
 		}
@@ -273,7 +276,8 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 			} else if c == '"' {
 				inDouble = false
 				lastSigByte = '"'
-				lastWord.Reset()
+				wordStart, wordEnd = 0, 0
+				inWord = false
 			}
 			continue
 		}
@@ -284,7 +288,8 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 				if c == '`' {
 					st.inBacktick = false
 					lastSigByte = '`'
-					lastWord.Reset()
+					wordStart, wordEnd = 0, 0
+					inWord = false
 				}
 				continue
 			}
@@ -299,7 +304,8 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 			if c == '`' {
 				st.inBacktick = false
 				lastSigByte = '`'
-				lastWord.Reset()
+				wordStart, wordEnd = 0, 0
+				inWord = false
 				continue
 			}
 			if st.isJS && c == '$' && i+1 < len(line) && line[i+1] == '{' {
@@ -307,7 +313,8 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 				st.inBacktick = false
 				st.tplExprDepths = append(st.tplExprDepths, 1)
 				lastSigByte = '{'
-				lastWord.Reset()
+				wordStart, wordEnd = 0, 0
+				inWord = false
 				i++
 				continue
 			}
@@ -325,7 +332,7 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 			continue
 		}
 		// JS regex literal heuristic
-		if st.isJS && c == '/' && (isRegexLeadChar(lastSigByte) || isRegexLeadWord(lastWord.String())) {
+		if st.isJS && c == '/' && (isRegexLeadChar(lastSigByte) || (wordEnd > wordStart && isRegexLeadWord(line[wordStart:wordEnd]))) {
 			inRegex = true
 			inRegexClass = false
 			escaped = false
@@ -345,11 +352,13 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 		case '(':
 			parenDelta++
 			lastSigByte = c
-			lastWord.Reset()
+			wordStart, wordEnd = 0, 0
+			inWord = false
 		case ')':
 			parenDelta--
 			lastSigByte = c
-			lastWord.Reset()
+			wordStart, wordEnd = 0, 0
+			inWord = false
 		case '{':
 			if len(st.tplExprDepths) > 0 {
 				st.tplExprDepths[len(st.tplExprDepths)-1]++
@@ -358,7 +367,8 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 				delta++
 			}
 			lastSigByte = c
-			lastWord.Reset()
+			wordStart, wordEnd = 0, 0
+			inWord = false
 		case '}':
 			if len(st.tplExprDepths) > 0 {
 				top := len(st.tplExprDepths) - 1
@@ -371,19 +381,23 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 				delta--
 			}
 			lastSigByte = c
-			lastWord.Reset()
+			wordStart, wordEnd = 0, 0
+			inWord = false
 		default:
 			if c == ' ' || c == '\t' || c == '\r' {
-				// preserve lastSigByte/lastWord across spaces
+				// preserve lastSigByte and last word span across spaces
+				inWord = false
 			} else if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' {
-				if lastSigByte != 'W' {
-					lastWord.Reset()
+				if !inWord {
+					wordStart = i
+					inWord = true
 				}
-				lastWord.WriteByte(c)
+				wordEnd = i + 1
 				lastSigByte = 'W'
 			} else {
 				lastSigByte = c
-				lastWord.Reset()
+				wordStart, wordEnd = 0, 0
+				inWord = false
 			}
 		}
 	}
@@ -404,20 +418,26 @@ func leadingIndent(s string) int {
 	return n
 }
 
-// looksLikeMultilineMethod peeks ahead from a line matching `name(` to verify that the
-// matching `)` is followed by `{` (optionally with a `: ReturnType` annotation) rather than `;`/`,`/`.`.
-func looksLikeMultilineMethod(rel string, lines []string, startIdx int) bool {
-	st := newBraceScanState(rel)
+type lineScan struct {
+	atCode     bool
+	opened     int
+	delta      int
+	parenDelta int
+}
+
+// looksLikeMultilineMethod peeks ahead from a line matching `name(` using pre-scanned
+// line deltas to verify that the matching `)` is followed by `{` (optionally with a
+// `: ReturnType` annotation) rather than `;`/`,`/`.`.
+func looksLikeMultilineMethod(lines []string, scans []lineScan, startIdx int) bool {
 	parenDepth := 0
 	maxLook := startIdx + 15
 	if maxLook > len(lines) {
 		maxLook = len(lines)
 	}
 	for i := startIdx; i < maxLook; i++ {
-		opened, _, pDelta := st.scanLine(lines[i])
-		parenDepth += pDelta
+		parenDepth += scans[i].parenDelta
 		if parenDepth <= 0 {
-			if opened > 0 {
+			if scans[i].opened > 0 {
 				return true
 			}
 			// Check the text after the final `)` on this line, or `{` on the immediate next line.
@@ -434,60 +454,241 @@ func looksLikeMultilineMethod(rel string, lines []string, startIdx int) bool {
 	return false
 }
 
-func findBlockEnd(rel string, lines []string, defIdx int, isPy bool) int {
-	endIdx := defIdx
-	if isPy {
-		baseIndent := leadingIndent(lines[defIdx])
-		for i := defIdx + 1; i < len(lines); i++ {
-			trimmed := strings.TrimSpace(lines[i])
-			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-				endIdx = i
-				continue
-			}
-			if leadingIndent(lines[i]) <= baseIndent {
-				break
-			}
-			endIdx = i
+func isASCIIWhitespace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v'
+}
+
+func isIdentStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+}
+
+func isIdentPart(c byte) bool {
+	return isIdentStart(c) || (c >= '0' && c <= '9')
+}
+
+func firstNonWSByte(s string) byte {
+	for i := 0; i < len(s); i++ {
+		if !isASCIIWhitespace(s[i]) {
+			return s[i]
 		}
-		for endIdx > defIdx && strings.TrimSpace(lines[endIdx]) == "" {
-			endIdx--
-		}
-		return endIdx
+	}
+	return 0
+}
+
+func hasArrowOrFnAfterEq(rest string) bool {
+	eq := strings.IndexByte(rest, '=')
+	if eq < 0 {
+		return false
+	}
+	after := rest[eq+1:]
+	return strings.IndexByte(after, '(') >= 0 || strings.Contains(after, "=>") || strings.Contains(after, "function")
+}
+
+func isMethodModifier(tok string) bool {
+	switch tok {
+	case "public", "private", "protected", "static", "readonly", "override", "abstract", "async", "get", "set":
+		return true
+	}
+	return false
+}
+
+// matchSymbolLine pre-filters line by leading token and file extension before evaluating
+// any regex in symbolExtractors or multilineMethodStart, preserving exact match priority.
+func matchSymbolLine(line, ext string, isPy bool) (name, kind string, isMultiline, ok bool) {
+	i := 0
+	for i < len(line) && isASCIIWhitespace(line[i]) {
+		i++
+	}
+	if i >= len(line) || !isIdentStart(line[i]) {
+		return "", "", false, false
+	}
+	s := line[i:]
+	k := 1
+	for k < len(s) && isIdentPart(s[k]) {
+		k++
+	}
+	tok := s[:k]
+	rest := s[k:]
+
+	if ignoredControlKeywords[tok] && tok != "func" && tok != "function" {
+		return "", "", false, false
 	}
 
-	st := newBraceScanState(rel)
-	depth := 0
-	parenDepth := 0
-	seenBrace := false
-	for i := defIdx; i < len(lines); i++ {
-		opened, delta, pDelta := st.scanLine(lines[i])
-		parenDepth += pDelta
-		if opened > 0 {
-			seenBrace = true
-		}
-		depth += delta
-		endIdx = i
-		if seenBrace && depth <= 0 {
-			break
-		}
-		if !seenBrace {
-			// Single-expression arrow function or one-liner ending on defIdx (e.g. `const f = x => x + 1;`).
-			if i == defIdx && parenDepth <= 0 {
-				trimmed := strings.TrimSpace(lines[i])
-				if strings.HasSuffix(trimmed, ";") {
-					return defIdx
+	if isPy {
+		switch tok {
+		case "def", "async":
+			if m := symbolExtractors[3].re.FindStringSubmatch(line); len(m) == 2 {
+				if !ignoredControlKeywords[m[1]] {
+					return m[1], symbolExtractors[3].kind, false, true
 				}
 			}
-			// If parentheses closed and we still haven't seen `{` after 2 more lines (or 15 lines total), stop cleanly.
-			if i >= defIdx+15 || (i > defIdx && parenDepth <= 0 && i >= defIdx+2) {
-				trimmed := strings.TrimSpace(lines[i])
-				if !strings.HasSuffix(trimmed, "{") && !strings.HasSuffix(trimmed, "=>") && !strings.HasSuffix(trimmed, ":") {
-					return defIdx
+		case "class":
+			if m := symbolExtractors[4].re.FindStringSubmatch(line); len(m) == 2 {
+				if !ignoredControlKeywords[m[1]] {
+					return m[1], symbolExtractors[4].kind, false, true
+				}
+			}
+		}
+		return "", "", false, false
+	}
+
+	isJS := ext == ".js" || ext == ".mjs" || ext == ".cjs" || ext == ".ts" || ext == ".tsx" || ext == ".jsx"
+	isGo := ext == ".go"
+	isRS := ext == ".rs"
+
+	// Helper: returns (name, kind, handled, ok) where handled=true means an extractor matched
+	// (even if rejected by ignoredControlKeywords) so we must stop without trying later rules.
+	trySpec := func(idx int) (string, string, bool, bool) {
+		if m := symbolExtractors[idx].re.FindStringSubmatch(line); len(m) == 2 {
+			if !ignoredControlKeywords[m[1]] {
+				return m[1], symbolExtractors[idx].kind, true, true
+			}
+			return "", "", true, false
+		}
+		return "", "", false, false
+	}
+
+	switch tok {
+	case "export":
+		if !isGo && !isRS {
+			if strings.Contains(rest, "function") {
+				if n, kd, handled, matched := trySpec(0); handled {
+					return n, kd, false, matched
+				}
+			}
+			if hasArrowOrFnAfterEq(rest) {
+				if n, kd, handled, matched := trySpec(1); handled {
+					return n, kd, false, matched
+				}
+			}
+			if strings.Contains(rest, "class") {
+				if n, kd, handled, matched := trySpec(4); handled {
+					return n, kd, false, matched
+				}
+			}
+			if strings.Contains(rest, "interface") {
+				if n, kd, handled, matched := trySpec(6); handled {
+					return n, kd, false, matched
+				}
+			}
+			if strings.IndexByte(rest, '=') >= 0 {
+				if n, kd, handled, matched := trySpec(8); handled {
+					return n, kd, false, matched
+				}
+			}
+		}
+	case "default":
+		if !isGo && !isRS {
+			if strings.Contains(rest, "function") {
+				if n, kd, handled, matched := trySpec(0); handled {
+					return n, kd, false, matched
+				}
+			}
+			if strings.Contains(rest, "class") {
+				if n, kd, handled, matched := trySpec(4); handled {
+					return n, kd, false, matched
+				}
+			}
+		}
+	case "async":
+		if !isGo && !isRS && strings.Contains(rest, "function") {
+			if n, kd, handled, matched := trySpec(0); handled {
+				return n, kd, false, matched
+			}
+		}
+		if !isJS && !isGo && !isRS && strings.Contains(rest, "def") {
+			if n, kd, handled, matched := trySpec(3); handled {
+				return n, kd, false, matched
+			}
+		}
+		if (isRS || (!isJS && !isGo)) && strings.Contains(rest, "fn") {
+			if n, kd, handled, matched := trySpec(7); handled {
+				return n, kd, false, matched
+			}
+		}
+	case "function":
+		if !isGo && !isRS {
+			if n, kd, handled, matched := trySpec(0); handled {
+				return n, kd, false, matched
+			}
+		}
+		return "", "", false, false
+	case "const", "let", "var":
+		if !isGo && !isRS && hasArrowOrFnAfterEq(rest) {
+			if n, kd, handled, matched := trySpec(1); handled {
+				return n, kd, false, matched
+			}
+		}
+	case "func":
+		if !isJS && !isRS {
+			if n, kd, handled, matched := trySpec(2); handled {
+				return n, kd, false, matched
+			}
+		}
+		return "", "", false, false
+	case "def":
+		if !isJS && !isGo && !isRS {
+			if n, kd, handled, matched := trySpec(3); handled {
+				return n, kd, false, matched
+			}
+		}
+	case "class":
+		if !isGo && !isRS {
+			if n, kd, handled, matched := trySpec(4); handled {
+				return n, kd, false, matched
+			}
+		}
+	case "abstract":
+		if !isGo && !isRS && strings.Contains(rest, "class") {
+			if n, kd, handled, matched := trySpec(4); handled {
+				return n, kd, false, matched
+			}
+		}
+	case "type":
+		if !isJS && !isRS && (strings.Contains(rest, "struct") || strings.Contains(rest, "interface")) {
+			if n, kd, handled, matched := trySpec(5); handled {
+				return n, kd, false, matched
+			}
+		}
+	case "interface":
+		if !isGo && !isRS {
+			if n, kd, handled, matched := trySpec(6); handled {
+				return n, kd, false, matched
+			}
+		}
+	case "pub", "unsafe", "fn":
+		if (isRS || (!isJS && !isGo)) && (tok == "fn" || strings.Contains(rest, "fn")) {
+			if n, kd, handled, matched := trySpec(7); handled {
+				return n, kd, false, matched
+			}
+		}
+	}
+
+	// Method / object-literal method / multiline method fallbacks.
+	nextByte := firstNonWSByte(rest)
+	mod := isMethodModifier(tok)
+	if mod || nextByte == '(' || nextByte == '<' {
+		if strings.IndexByte(rest, '(') >= 0 && strings.IndexByte(rest, '{') >= 0 {
+			if n, kd, handled, matched := trySpec(9); handled {
+				return n, kd, false, matched
+			}
+		}
+	}
+	if nextByte == ':' && (strings.Contains(rest, "=>") || strings.Contains(rest, "function")) {
+		if n, kd, handled, matched := trySpec(10); handled {
+			return n, kd, false, matched
+		}
+	}
+	if mod || nextByte == '(' || nextByte == '<' {
+		if lp := strings.LastIndexByte(rest, '('); lp >= 0 && strings.IndexByte(rest[lp+1:], ')') < 0 {
+			if m := multilineMethodStart.FindStringSubmatch(line); len(m) == 2 {
+				if !ignoredControlKeywords[m[1]] {
+					return m[1], "method", true, true
 				}
 			}
 		}
 	}
-	return endIdx
+	return "", "", false, false
 }
 
 func buildFnResult(rel, symbol string, lines []string, defIdx, endIdx, maxLines int, matches []int) readFnResult {
@@ -696,8 +897,223 @@ func matchesSymbolQuery(sym symbolInfo, query string) bool {
 }
 
 func extractSymbols(rel, text string) []symbolInfo {
+	if strings.EqualFold(filepath.Ext(rel), ".go") {
+		if syms, ok := extractGoSymbolsAST(rel, text); ok {
+			return syms
+		}
+	}
 	lines := strings.Split(text, "\n")
 	return extractSymbolsFromLines(rel, lines)
+}
+
+func extractSymbolsWithText(rel, text string, lines []string) []symbolInfo {
+	if strings.EqualFold(filepath.Ext(rel), ".go") {
+		if syms, ok := extractGoSymbolsAST(rel, text); ok {
+			return syms
+		}
+	}
+	return extractSymbolsFromLines(rel, lines)
+}
+
+func extractPythonSymbols(lines []string) []symbolInfo {
+	type pyOpenSym struct {
+		symIdx     int
+		defIdx     int
+		baseIndent int
+	}
+	var out []symbolInfo
+	var stack []pyOpenSym
+	lastNonBlank := -1
+
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "#") {
+			lastNonBlank = i
+			continue
+		}
+		indent := leadingIndent(line)
+		for len(stack) > 0 && indent <= stack[len(stack)-1].baseIndent {
+			top := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			endIdx := lastNonBlank
+			if endIdx < top.defIdx {
+				endIdx = top.defIdx
+			}
+			out[top.symIdx].EndLine = endIdx + 1
+		}
+		lastNonBlank = i
+
+		if name, kind, _, ok := matchSymbolLine(line, ".py", true); ok {
+			symIdx := len(out)
+			out = append(out, symbolInfo{
+				Name:    name,
+				Kind:    kind,
+				Line:    i + 1,
+				EndLine: i + 1,
+			})
+			stack = append(stack, pyOpenSym{
+				symIdx:     symIdx,
+				defIdx:     i,
+				baseIndent: indent,
+			})
+		}
+	}
+
+	for len(stack) > 0 {
+		top := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		endIdx := lastNonBlank
+		if endIdx < top.defIdx {
+			endIdx = top.defIdx
+		}
+		out[top.symIdx].EndLine = endIdx + 1
+	}
+	return out
+}
+
+func extractBraceSymbols(rel, ext string, lines []string) []symbolInfo {
+	if len(lines) == 0 {
+		return nil
+	}
+	// Single lexical pass recording code-level status and per-line brace/paren deltas.
+	scans := make([]lineScan, len(lines))
+	st := newBraceScanState(rel)
+	for i, line := range lines {
+		atCode := st.atCodeLevel()
+		opened, delta, pDelta := st.scanLine(line)
+		scans[i] = lineScan{
+			atCode:     atCode,
+			opened:     opened,
+			delta:      delta,
+			parenDelta: pDelta,
+		}
+	}
+
+	type openBraceSym struct {
+		symIdx    int
+		baseBrace int
+	}
+	type pendingBraceSym struct {
+		symIdx    int
+		defIdx    int
+		baseBrace int
+		baseParen int
+	}
+
+	var out []symbolInfo
+	var braceStack []openBraceSym
+	var pending []pendingBraceSym
+
+	pushBrace := func(item openBraceSym) {
+		braceStack = append(braceStack, item)
+		// Maintain monotonic non-decreasing baseBrace (almost always O(1) at top).
+		for j := len(braceStack) - 1; j > 0 && braceStack[j].baseBrace < braceStack[j-1].baseBrace; j-- {
+			braceStack[j], braceStack[j-1] = braceStack[j-1], braceStack[j]
+		}
+	}
+
+	cumBrace := 0
+	cumParen := 0
+
+	for i, line := range lines {
+		sc := scans[i]
+		prevBrace := cumBrace
+		prevParen := cumParen
+		cumBrace += sc.delta
+		cumParen += sc.parenDelta
+
+		// 1. Resolve open brace-delimited blocks whose brace depth returned to <= baseBrace.
+		for len(braceStack) > 0 && cumBrace <= braceStack[len(braceStack)-1].baseBrace {
+			top := braceStack[len(braceStack)-1]
+			braceStack = braceStack[:len(braceStack)-1]
+			out[top.symIdx].EndLine = i + 1
+		}
+
+		// 2. Advance pending symbols waiting for their opening `{` or fallback termination.
+		if len(pending) > 0 {
+			trimmed := ""
+			trimmedComputed := false
+			w := 0
+			for _, p := range pending {
+				if sc.opened > 0 {
+					if cumBrace <= p.baseBrace {
+						out[p.symIdx].EndLine = i + 1
+					} else {
+						pushBrace(openBraceSym{symIdx: p.symIdx, baseBrace: p.baseBrace})
+					}
+					continue
+				}
+				if i >= p.defIdx+15 || (i > p.defIdx && (cumParen-p.baseParen) <= 0 && i >= p.defIdx+2) {
+					if !trimmedComputed {
+						trimmed = strings.TrimSpace(line)
+						trimmedComputed = true
+					}
+					if !strings.HasSuffix(trimmed, "{") && !strings.HasSuffix(trimmed, "=>") && !strings.HasSuffix(trimmed, ":") {
+						out[p.symIdx].EndLine = p.defIdx + 1
+						continue
+					}
+				}
+				pending[w] = p
+				w++
+			}
+			pending = pending[:w]
+		}
+
+		if !sc.atCode {
+			continue
+		}
+
+		// 3. Match new symbol declarations on this line.
+		name, kind, isMultiline, ok := matchSymbolLine(line, ext, false)
+		if !ok {
+			continue
+		}
+		if isMultiline && !looksLikeMultilineMethod(lines, scans, i) {
+			continue
+		}
+
+		symIdx := len(out)
+		out = append(out, symbolInfo{
+			Name:    name,
+			Kind:    kind,
+			Line:    i + 1,
+			EndLine: i + 1,
+		})
+
+		if sc.opened > 0 {
+			if cumBrace <= prevBrace {
+				out[symIdx].EndLine = i + 1
+			} else {
+				pushBrace(openBraceSym{symIdx: symIdx, baseBrace: prevBrace})
+			}
+		} else {
+			// Single-expression arrow function or one-liner ending on defIdx (e.g. `const f = x => x + 1;`).
+			if (cumParen-prevParen) <= 0 && strings.HasSuffix(strings.TrimSpace(line), ";") {
+				out[symIdx].EndLine = i + 1
+			} else {
+				pending = append(pending, pendingBraceSym{
+					symIdx:    symIdx,
+					defIdx:    i,
+					baseBrace: prevBrace,
+					baseParen: prevParen,
+				})
+			}
+		}
+	}
+
+	// Any symbol still open at EOF ends on the last line of the file.
+	eofLine := len(lines)
+	for _, open := range braceStack {
+		out[open.symIdx].EndLine = eofLine
+	}
+	for _, p := range pending {
+		out[p.symIdx].EndLine = eofLine
+	}
+
+	return out
 }
 
 func extractSymbolsFromLines(rel string, lines []string) []symbolInfo {
@@ -710,51 +1126,10 @@ func extractSymbolsFromLines(rel string, lines []string) []symbolInfo {
 	if ext == ".smali" {
 		return extractSmaliSymbols(lines)
 	}
-	isPy := ext == ".py"
-	st := newBraceScanState(rel)
-	var out []symbolInfo
-	for i, line := range lines {
-		atCode := st.atCodeLevel()
-		if !isPy {
-			st.scanLine(line)
-		}
-		if !atCode {
-			continue
-		}
-
-		matched := false
-		for _, spec := range symbolExtractors {
-			if m := spec.re.FindStringSubmatch(line); len(m) == 2 {
-				name := m[1]
-				if !ignoredControlKeywords[name] {
-					endIdx := findBlockEnd(rel, lines, i, isPy)
-					out = append(out, symbolInfo{
-						Name:    name,
-						Kind:    spec.kind,
-						Line:    i + 1,
-						EndLine: endIdx + 1,
-					})
-				}
-				matched = true
-				break
-			}
-		}
-		if !matched && !isPy {
-			if m := multilineMethodStart.FindStringSubmatch(line); len(m) == 2 {
-				name := m[1]
-				if !ignoredControlKeywords[name] && looksLikeMultilineMethod(rel, lines, i) {
-					endIdx := findBlockEnd(rel, lines, i, isPy)
-					out = append(out, symbolInfo{
-						Name:    name,
-						Kind:    "method",
-						Line:    i + 1,
-						EndLine: endIdx + 1,
-					})
-				}
-			}
-		}
+	if ext == ".py" {
+		return extractPythonSymbols(lines)
 	}
-	return out
+	return extractBraceSymbols(rel, ext, lines)
 }
 
 // extractFunctionAt finds the innermost enclosing function/method/class containing 1-based lineNum.
@@ -764,7 +1139,7 @@ func extractFunctionAt(rel, text string, lineNum, maxLines int) readFnResult {
 	if lineNum < 1 || lineNum > len(lines) {
 		return readFnResult{Found: false, File: rel}
 	}
-	syms := extractSymbolsFromLines(rel, lines)
+	syms := extractSymbolsWithText(rel, text, lines)
 	return extractFunctionAtWithSymbols(rel, lines, syms, lineNum, maxLines)
 }
 
@@ -847,14 +1222,14 @@ func extractFunctionWithSymbols(rel string, lines []string, syms []symbolInfo, s
 // If multiple symbols share the name, Matches lists all 1-based definition line numbers.
 func extractFunction(rel, text, symbol string, maxLines int) readFnResult {
 	lines := strings.Split(text, "\n")
-	syms := extractSymbolsFromLines(rel, lines)
+	syms := extractSymbolsWithText(rel, text, lines)
 	return extractFunctionWithSymbols(rel, lines, syms, symbol, maxLines)
 }
 
 // extractFunctionsBatch resolves an ordered list of symbol names in a single parse pass.
 func extractFunctionsBatch(rel, text string, symbols []string, maxLines int) []readFnResult {
 	lines := strings.Split(text, "\n")
-	syms := extractSymbolsFromLines(rel, lines)
+	syms := extractSymbolsWithText(rel, text, lines)
 	out := make([]readFnResult, len(symbols))
 	for i, sym := range symbols {
 		trimmed := strings.TrimSpace(sym)
@@ -898,13 +1273,13 @@ func appendBoundedNumberedLines(b *strings.Builder, lines []string, startIdx, en
 	}
 }
 
-func formatReadSmartOutline(rel string, lines []string, byteSize, share int, opts readSmartOptions) string {
+func formatReadSmartOutline(rel, text string, lines []string, byteSize, share int, opts readSmartOptions) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "=== %s (%d lines, %d bytes) [outline — use fs.readFn/fs.readLines] ===\n", rel, len(lines), byteSize)
 
 	var syms []symbolInfo
 	if opts.Symbols {
-		syms = extractSymbolsFromLines(rel, lines)
+		syms = extractSymbolsWithText(rel, text, lines)
 	}
 
 	if len(syms) > 0 {
@@ -982,6 +1357,7 @@ func formatReadSmart(entries []readSmartEntry, opts readSmartOptions) string {
 
 	type prepared struct {
 		entry      readSmartEntry
+		text       string
 		lines      []string
 		fullHeader string
 		fullBody   string
@@ -998,7 +1374,8 @@ func formatReadSmart(entries []readSmartEntry, opts readSmartOptions) string {
 			totalFullBytes += len(hdr)
 			continue
 		}
-		lines := strings.Split(string(e.Data), "\n")
+		text := string(e.Data)
+		lines := strings.Split(text, "\n")
 		hdr := fmt.Sprintf("=== %s (%d lines, %d bytes) ===\n", e.Rel, len(lines), len(e.Data))
 		body := formatNumberedLines(lines, 1)
 		small := len(lines) <= opts.MaxLines
@@ -1007,6 +1384,7 @@ func formatReadSmart(entries []readSmartEntry, opts readSmartOptions) string {
 		}
 		prep[i] = prepared{
 			entry:      e,
+			text:       text,
 			lines:      lines,
 			fullHeader: hdr,
 			fullBody:   body,
@@ -1057,7 +1435,7 @@ func formatReadSmart(entries []readSmartEntry, opts readSmartOptions) string {
 			continue
 		}
 
-		sec := formatReadSmartOutline(p.entry.Rel, p.lines, len(p.entry.Data), share, opts)
+		sec := formatReadSmartOutline(p.entry.Rel, p.text, p.lines, len(p.entry.Data), share, opts)
 		b.WriteString(sec)
 		if !strings.HasSuffix(sec, "\n") {
 			b.WriteByte('\n')
