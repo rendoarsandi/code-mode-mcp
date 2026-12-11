@@ -498,10 +498,7 @@ func buildFnResult(rel, symbol string, lines []string, defIdx, endIdx, maxLines 
 		maxLines = 1000
 	}
 	// Include 2 lines of surrounding context above and below so adjacent declarations/TDZ are visible.
-	startIdx := defIdx - 2
-	if startIdx < 0 {
-		startIdx = 0
-	}
+	startIdx := max(defIdx-2, 0)
 	ctxEndIdx := endIdx + 2
 	if ctxEndIdx >= len(lines) {
 		ctxEndIdx = len(lines) - 1
@@ -571,10 +568,7 @@ func extractGoSymbolsAST(rel, src string) ([]symbolInfo, bool) {
 				recv = formatGoReceiverType(d.Recv.List[0].Type)
 			}
 			startLine := fset.Position(d.Pos()).Line
-			endLine := fset.Position(d.End()).Line
-			if endLine < startLine {
-				endLine = startLine
-			}
+			endLine := max(fset.Position(d.End()).Line, startLine)
 			out = append(out, symbolInfo{
 				Name:     d.Name.Name,
 				Kind:     kind,
@@ -591,10 +585,7 @@ func extractGoSymbolsAST(rel, src string) ([]symbolInfo, bool) {
 						continue
 					}
 					startLine := fset.Position(ts.Pos()).Line
-					endLine := fset.Position(ts.End()).Line
-					if endLine < startLine {
-						endLine = startLine
-					}
+					endLine := max(fset.Position(ts.End()).Line, startLine)
 					out = append(out, symbolInfo{
 						Name:    ts.Name.Name,
 						Kind:    "type",
@@ -613,10 +604,7 @@ func extractGoSymbolsAST(rel, src string) ([]symbolInfo, bool) {
 						continue
 					}
 					startLine := fset.Position(vs.Pos()).Line
-					endLine := fset.Position(vs.End()).Line
-					if endLine < startLine {
-						endLine = startLine
-					}
+					endLine := max(fset.Position(vs.End()).Line, startLine)
 					for _, id := range vs.Names {
 						if id == nil || id.Name == "_" {
 							continue
@@ -804,10 +792,7 @@ func extractFunctionAtWithSymbols(rel string, lines []string, syms []symbolInfo,
 	}
 
 	// Fallback for top-level code: return ±15 numbered lines around lineNum with Found: false.
-	startIdx := lineNum - 1 - 15
-	if startIdx < 0 {
-		startIdx = 0
-	}
+	startIdx := max(lineNum-1-15, 0)
 	endIdx := lineNum - 1 + 15
 	if endIdx >= len(lines) {
 		endIdx = len(lines) - 1
@@ -967,10 +952,7 @@ func formatReadSmartOutline(rel string, lines []string, byteSize, share int, opt
 		appendBoundedNumberedLines(&b, lines, 0, headEnd, headLimit)
 	}
 	if hasTail && share-b.Len() >= 80 {
-		tailStart := len(lines) - opts.TailLines
-		if tailStart < headEnd {
-			tailStart = headEnd
-		}
+		tailStart := max(len(lines)-opts.TailLines, headEnd)
 		if tailStart < len(lines) {
 			fmt.Fprintf(&b, "--- tail (%d..%d) ---\n", tailStart+1, len(lines))
 			appendBoundedNumberedLines(&b, lines, tailStart, len(lines), share)

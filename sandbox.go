@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -234,10 +235,7 @@ func (b *boundedBuffer) Render() (stdout string, truncated bool, totalBytes int,
 	}
 
 	// Head + tail preservation so trailing summaries/errors are never silently lost.
-	tailBudget := b.limit / 5
-	if tailBudget < 200 {
-		tailBudget = 200
-	}
+	tailBudget := max(b.limit/5, 200)
 	if tailBudget > 1500 {
 		tailBudget = 1500
 	}
@@ -259,10 +257,7 @@ func (b *boundedBuffer) Render() (stdout string, truncated bool, totalBytes int,
 		return headOnly, true, totalBytes, len(headOnly), len(headOnly), fullStr
 	}
 
-	omitted := totalBytes - len(head) - len(tail)
-	if omitted < 0 {
-		omitted = 0
-	}
+	omitted := max(totalBytes-len(head)-len(tail), 0)
 	headTrim := strings.TrimRight(head, "\n")
 	tailTrim := strings.TrimLeft(tail, "\n")
 	combined := fmt.Sprintf("%s\n... [%d bytes omitted] ...\n%s", headTrim, omitted, tailTrim)
@@ -313,14 +308,7 @@ func (s *sandbox) ensureTmpDir() (string, error) {
 	}
 	const termuxTmp = "/data/data/com.termux/files/usr/tmp"
 	if st, err := os.Stat(termuxTmp); err == nil && st.IsDir() {
-		found := false
-		for _, c := range candidates {
-			if c == termuxTmp {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !slices.Contains(candidates, termuxTmp) {
 			candidates = append(candidates, termuxTmp)
 		}
 	}
@@ -1171,10 +1159,7 @@ func gitSafeEnv(overrides []gitConfigOverride, ceilingDir string) []string {
 	env := os.Environ()
 	out := make([]string, 0, len(env)+6+len(overrides)*2)
 	for _, kv := range env {
-		key := kv
-		if eq := strings.IndexByte(kv, '='); eq >= 0 {
-			key = kv[:eq]
-		}
+		key, _, _ := strings.Cut(kv, "=")
 		upper := strings.ToUpper(key)
 		if blockedExact[upper] || strings.HasPrefix(upper, "GIT_CONFIG_KEY_") || strings.HasPrefix(upper, "GIT_CONFIG_VALUE_") {
 			continue
@@ -1325,9 +1310,9 @@ func parseGitConfigHeader(line string) (section, subsection, rest string, ok boo
 	if inner == "" {
 		return "", "", "", false
 	}
-	if qStart := strings.IndexByte(inner, '"'); qStart >= 0 {
-		section = strings.ToLower(strings.TrimSpace(inner[:qStart]))
-		subPart := inner[qStart+1:]
+	if before, after, ok := strings.Cut(inner, `"`); ok {
+		section = strings.ToLower(strings.TrimSpace(before))
+		subPart := after
 		var sb strings.Builder
 		esc := false
 		for i := 0; i < len(subPart); i++ {
@@ -1349,9 +1334,9 @@ func parseGitConfigHeader(line string) (section, subsection, rest string, ok boo
 		subsection = sb.String()
 		return section, subsection, rest, section != ""
 	}
-	if dot := strings.IndexByte(inner, '.'); dot >= 0 {
-		section = strings.ToLower(strings.TrimSpace(inner[:dot]))
-		subsection = strings.ToLower(strings.TrimSpace(inner[dot+1:]))
+	if before, after, ok := strings.Cut(inner, "."); ok {
+		section = strings.ToLower(strings.TrimSpace(before))
+		subsection = strings.ToLower(strings.TrimSpace(after))
 		return section, subsection, rest, section != ""
 	}
 	section = strings.ToLower(inner)
@@ -1363,8 +1348,8 @@ func parseGitConfigKeyValue(line string) (key, val string, ok bool) {
 	if line == "" || line[0] == '#' || line[0] == ';' {
 		return "", "", false
 	}
-	eq := strings.IndexByte(line, '=')
-	if eq < 0 {
+	before, after, ok := strings.Cut(line, "=")
+	if !ok {
 		// Boolean shorthand key without '=' (implies true in Git config)
 		rawKey := line
 		if idx := strings.IndexAny(rawKey, "#;"); idx >= 0 {
@@ -1376,11 +1361,11 @@ func parseGitConfigKeyValue(line string) (key, val string, ok bool) {
 		}
 		return key, "true", true
 	}
-	key = strings.ToLower(strings.TrimSpace(line[:eq]))
+	key = strings.ToLower(strings.TrimSpace(before))
 	if key == "" {
 		return "", "", false
 	}
-	rawVal := strings.TrimSpace(line[eq+1:])
+	rawVal := strings.TrimSpace(after)
 	var sb strings.Builder
 	inQuote := false
 	escaped := false
@@ -1908,7 +1893,7 @@ func extractStringSlice(vm *goja.Runtime, ctx context.Context, v goja.Value, fnS
 		if obj.ClassName() == "Array" {
 			n := jsArrayLength(vm, obj, maxJSArrayLen, fnSig)
 			out := make([]string, 0, boundedSliceCap(n))
-			for i := 0; i < n; i++ {
+			for i := range n {
 				checkJSLoopCtx(vm, ctx, i)
 				item := obj.Get(strconv.Itoa(i))
 				if item != nil && !goja.IsUndefined(item) && !goja.IsNull(item) {
@@ -2035,10 +2020,7 @@ func serveCachedOutput(req ExecRequest, maxOut int, start time.Time) ExecResult 
 			maxOut:     maxOut,
 		}
 	}
-	offset := req.OutputOffset
-	if offset < 0 {
-		offset = 0
-	}
+	offset := max(req.OutputOffset, 0)
 	if offset > len(full) {
 		offset = len(full)
 	}
@@ -2210,7 +2192,7 @@ func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn fu
 
 	if n <= 4 {
 		total := 0
-		for i := 0; i < n; i++ {
+		for i := range n {
 			total += process(i)
 			if target > 0 && total >= target {
 				break
@@ -2219,10 +2201,7 @@ func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn fu
 		return int(skippedLarge.Load())
 	}
 
-	workers := runtime.NumCPU()
-	if workers < 2 {
-		workers = 2
-	}
+	workers := max(runtime.NumCPU(), 2)
 	if workers > 8 {
 		workers = 8
 	}
@@ -2234,7 +2213,7 @@ func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn fu
 		var next atomic.Int64
 		var wg sync.WaitGroup
 		wg.Add(workers)
-		for w := 0; w < workers; w++ {
+		for range workers {
 			go func() {
 				defer wg.Done()
 				for {
@@ -2271,7 +2250,7 @@ func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn fu
 		var next atomic.Int64
 		var wg sync.WaitGroup
 		wg.Add(waveWorkers)
-		for w := 0; w < waveWorkers; w++ {
+		for range waveWorkers {
 			go func() {
 				defer wg.Done()
 				for {
@@ -2285,7 +2264,7 @@ func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn fu
 		}
 		wg.Wait()
 
-		for j := 0; j < waveLen; j++ {
+		for j := range waveLen {
 			total += counts[j]
 		}
 		if total >= target {
@@ -2660,10 +2639,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 		},
 		"remaining": func(call goja.FunctionCall) goja.Value {
 			sb := getSB()
-			rem := sb.out.limit - sb.out.TotalBytes()
-			if rem < 0 {
-				rem = 0
-			}
+			rem := max(sb.out.limit-sb.out.TotalBytes(), 0)
 			return vm.ToValue(rem)
 		},
 		"truncated": func(call goja.FunctionCall) goja.Value {
@@ -2841,7 +2817,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				isArray = true
 				n := jsArrayLength(vm, obj, maxJSArrayLen, sig)
 				paths = make([]string, 0, boundedSliceCap(n))
-				for i := 0; i < n; i++ {
+				for i := range n {
 					checkJSLoopCtx(vm, sb.ctx, i)
 					item := obj.Get(strconv.Itoa(i))
 					if item != nil && !goja.IsUndefined(item) && !goja.IsNull(item) {
@@ -2867,10 +2843,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				if upper < 1000 {
 					upper = sb.out.limit
 				}
-				avail := sb.out.limit - sb.out.TotalBytes() - 400
-				if avail < 1000 {
-					avail = 1000
-				}
+				avail := max(sb.out.limit-sb.out.TotalBytes()-400, 1000)
 				if avail > upper {
 					avail = upper
 				}
@@ -2989,7 +2962,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				if obj, ok := arg1.(*goja.Object); ok && obj.ClassName() == "Array" {
 					n := jsArrayLength(vm, obj, maxJSArrayLen, "fs.readFn")
 					names := make([]string, 0, boundedSliceCap(n))
-					for i := 0; i < n; i++ {
+					for i := range n {
 						checkJSLoopCtx(vm, sb.ctx, i)
 						item := obj.Get(strconv.Itoa(i))
 						if item != nil && !goja.IsUndefined(item) && !goja.IsNull(item) {
@@ -3508,7 +3481,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 						panic(vm.NewTypeError("fs.edit multi-edit array cannot be empty"))
 					}
 					specs = make([]editSpec, 0, boundedSliceCap(n))
-					for i := 0; i < n; i++ {
+					for i := range n {
 						checkJSLoopCtx(vm, sb.ctx, i)
 						itemVal := obj.Get(strconv.Itoa(i))
 						if itemVal == nil || goja.IsUndefined(itemVal) || goja.IsNull(itemVal) {

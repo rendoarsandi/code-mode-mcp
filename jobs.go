@@ -239,10 +239,7 @@ func distillCheckOutput(code int, stdout, stderr string, timedOut bool, filterRe
 	}
 	var tail []string
 	if tailLines > 0 && len(nonEmpty) > 0 {
-		startTail := len(nonEmpty) - tailLines
-		if startTail < 0 {
-			startTail = 0
-		}
+		startTail := max(len(nonEmpty)-tailLines, 0)
 		tail = nonEmpty[startTail:]
 	}
 	ok := code == 0 && !timedOut
@@ -299,7 +296,7 @@ func shQuoteJSValueBounded(vm *goja.Runtime, ctx context.Context, v goja.Value, 
 			defer delete(visited, obj)
 
 			parts := make([]string, 0, boundedSliceCap(n))
-			for i := 0; i < n; i++ {
+			for i := range n {
 				*totalElems++
 				if *totalElems > maxJSArrayLen {
 					panic(vm.NewTypeError(fmt.Sprintf("sh.quote: total array elements exceed maximum of %d", maxJSArrayLen)))
@@ -325,7 +322,7 @@ func buildShellTemplateCommand(vm *goja.Runtime, ctx context.Context, call goja.
 	if arr, ok := arg0.(*goja.Object); ok && arr.ClassName() == "Array" {
 		n := jsArrayLength(vm, arr, maxJSArrayLen, "sh.$")
 		var b strings.Builder
-		for i := 0; i < n; i++ {
+		for i := range n {
 			checkJSLoopCtx(vm, ctx, i)
 			if part := arr.Get(strconv.Itoa(i)); part != nil && !goja.IsUndefined(part) && !goja.IsNull(part) {
 				b.WriteString(part.String())

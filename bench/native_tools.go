@@ -157,8 +157,7 @@ func (w *NativeWorkspace) Glob(pattern string) (string, error) {
 
 func matchSimpleGlob(pattern, rel string) bool {
 	pattern = filepath.ToSlash(pattern)
-	if strings.HasPrefix(pattern, "**/") {
-		sub := strings.TrimPrefix(pattern, "**/")
+	if sub, ok := strings.CutPrefix(pattern, "**/"); ok {
 		if ok, _ := filepath.Match(sub, filepath.Base(rel)); ok {
 			return true
 		}

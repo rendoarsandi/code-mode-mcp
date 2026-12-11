@@ -21,12 +21,12 @@ func makeLargeGoRepo(tb testing.TB, numFiles int) string {
 		tb.Fatal(err)
 	}
 	var pad strings.Builder
-	for i := 0; i < 160; i++ {
+	for i := range 160 {
 		fmt.Fprintf(&pad, "\t// padding comment line %03d to simulate realistic source file size in benchmark\n", i)
 	}
 	padding := pad.String()
 
-	for i := 0; i < numFiles; i++ {
+	for i := range numFiles {
 		content := fmt.Sprintf(`package pkg
 
 func HandleRequest_%04d(x int) int {
@@ -337,7 +337,7 @@ func TestWaveScannerPerFileEarlyBreak(t *testing.T) {
 	root := t.TempDir()
 	var b strings.Builder
 	b.WriteString("package single\n\nfunc Target() {}\n\n")
-	for i := 0; i < 40; i++ {
+	for i := range 40 {
 		fmt.Fprintf(&b, "func Caller_%02d() {\n\tTarget()\n}\n\n", i)
 	}
 	if err := os.WriteFile(filepath.Join(root, "many.go"), []byte(b.String()), 0644); err != nil {

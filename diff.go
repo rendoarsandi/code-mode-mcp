@@ -200,10 +200,7 @@ func makeSimpleDiff(path, oldText, newText string, maxDiffLines int) string {
 		if op.kind == opEqual {
 			continue
 		}
-		s := i - ctxLines
-		if s < 0 {
-			s = 0
-		}
+		s := max(i-ctxLines, 0)
 		e := i + ctxLines + 1
 		if e > len(ops) {
 			e = len(ops)
