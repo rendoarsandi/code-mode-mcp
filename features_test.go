@@ -940,7 +940,7 @@ func eagerFormatReadSmartReference(entries []readSmartEntry, opts readSmartOptio
 			continue
 		}
 
-		sec := formatReadSmartOutline(p.entry.Rel, p.lines, len(p.entry.Data), share, opts)
+		sec := formatReadSmartOutline(p.entry.Rel, string(p.entry.Data), p.lines, len(p.entry.Data), share, opts)
 		b.WriteString(sec)
 		if !strings.HasSuffix(sec, "\n") {
 			b.WriteByte('\n')
