@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 // FixtureGroundTruth captures the exact expected answers for the generated
@@ -356,6 +357,11 @@ func HandleManualCapture(orderID string, cents int64) (string, error) {
 		if mod == "webhook" {
 			importBilling = "\n\t\"benchapp/internal/billing\""
 		}
+		modTitle := ""
+		if len(mod) > 0 {
+			_, size := utf8.DecodeRuneInString(mod)
+			modTitle = strings.ToUpper(mod[:size]) + mod[size:]
+		}
 		content := fmt.Sprintf(`package modules
 
 import (%s
@@ -375,7 +381,7 @@ func New%sWorker(cfg config.LegacyConfig) *%sWorker {
 func (w *%sWorker) Summary() string {
 	return fmt.Sprintf("%s:env=%%s:retries=%%d", w.Cfg.Env, w.Cfg.MaxRetries)
 }
-%s`, importBilling, strings.Title(mod), strings.Title(mod), strings.Title(mod), strings.Title(mod), idx+1, strings.Title(mod), mod, extraCall)
+%s`, importBilling, modTitle, modTitle, modTitle, modTitle, idx+1, modTitle, mod, extraCall)
 
 		if err := write(rel, content); err != nil {
 			cleanup()
