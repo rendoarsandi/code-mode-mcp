@@ -90,6 +90,83 @@ func TestCompiledGlobZeroValueSafe(t *testing.T) {
 	}
 }
 
+func TestCompiledGlobPrefixAndLiteralAnalysis(t *testing.T) {
+	cases := []struct {
+		pattern    string
+		wantLit    string
+		wantPrefix string
+	}{
+		{"", "", ""},
+		{"*", "", ""},
+		{"**", "", ""},
+		{"**/*", "", ""},
+		{"handler.go", "handler.go", ""},
+		{"./handler.go", "handler.go", ""},
+		{"pkg/auth/handler.go", "pkg/auth/handler.go", "pkg/auth"},
+		{"./pkg/auth/handler.go", "pkg/auth/handler.go", "pkg/auth"},
+		{"pkg/auth/**/*.go", "", "pkg/auth"},
+		{"./pkg/auth/**/*.go", "", "pkg/auth"},
+		{"pkg/auth/*.go", "", "pkg/auth"},
+		{"pkg/auth/foo*.go", "", "pkg/auth"},
+		{"pkg/auth/**", "", "pkg/auth"},
+		{"pkg/{a,b}/*.go", "", "pkg"},
+		{"pkg/a?b/*.go", "", "pkg"},
+		{"**/*.go", "", ""},
+		{"*.go", "", ""},
+		{"pkg/../handler.go", "", ""},
+		{"pkg/./handler.go", "", ""},
+		{"pkg/auth/", "", ""},
+		{"/etc/passwd", "", ""},
+		{"pkg/a}b/c.go", "", "pkg"},
+		{"data/a,b.csv", "data/a,b.csv", "data"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.pattern, func(t *testing.T) {
+			g := compileGlob(tc.pattern)
+			if g.literal != tc.wantLit || g.staticPrefix != tc.wantPrefix {
+				t.Errorf("compileGlob(%q) = (literal=%q, staticPrefix=%q), want (literal=%q, staticPrefix=%q)",
+					tc.pattern, g.literal, g.staticPrefix, tc.wantLit, tc.wantPrefix)
+			}
+		})
+	}
+}
+
+func TestCompiledGlobSetDirPruning(t *testing.T) {
+	cases := []struct {
+		name     string
+		patterns []string
+		dir      string
+		wantSkip bool
+	}{
+		{"vendor subtree pruned", []string{"vendor/**"}, "vendor", true},
+		{"vendor sibling not pruned", []string{"vendor/**"}, "vendor2", false},
+		{"nested generated pruned at root", []string{"**/generated/**"}, "generated", true},
+		{"nested generated pruned deep", []string{"**/generated/**"}, "web/generated", true},
+		{"nested generated sibling not pruned", []string{"**/generated/**"}, "web/generated2", false},
+		{"slash star recursive pruned", []string{"a/b/**/*"}, "a/b", true},
+		{"slash star parent not pruned", []string{"a/b/**/*"}, "a", false},
+		{"dot-slash prefix pruned", []string{"./vendor/**"}, "vendor", true},
+		{"brace dir prune", []string{"src/{gen,dist}/**"}, "src/gen", true},
+		{"brace dir prune non-match", []string{"src/{gen,dist}/**"}, "src/app", false},
+		{"file-level ignore never prunes dirs", []string{"**/*.gen.go"}, "pkg/api", false},
+		{"single-star ignore never prunes dirs", []string{"vendor/*"}, "vendor", false},
+		{"leading slash double star does not prune all", []string{"/**"}, "pkg", false},
+		{"match-all prunes any dir", []string{"**/*"}, "pkg", true},
+		{"empty set never prunes", nil, "pkg", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			set := compileGlobSet(tc.patterns)
+			got := set.shouldSkipDir(tc.dir)
+			if got != tc.wantSkip {
+				t.Errorf("compileGlobSet(%v).shouldSkipDir(%q) = %v, want %v", tc.patterns, tc.dir, got, tc.wantSkip)
+			}
+		})
+	}
+}
+
 func TestCompiledGlobSetParity(t *testing.T) {
 	cases := []struct {
 		name     string

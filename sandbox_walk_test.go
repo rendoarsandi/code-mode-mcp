@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -258,4 +259,411 @@ func TestScanFilesParallel_EnforcesContainmentDirectly(t *testing.T) {
 	if strings.Join(scanned, ",") != strings.Join(want, ",") {
 		t.Fatalf("scanFilesParallel scanned %v, want %v", scanned, want)
 	}
+}
+
+func TestWalkEntries_LiteralAndScopedPrefixAndSkipDirs(t *testing.T) {
+	wsDir, _ := setupSymlinkContainmentFixture(t)
+
+	// Add pkg/auth, node_modules, vendor, and generated subtrees.
+	extraFiles := []string{
+		"pkg/auth/handler.go",
+		"pkg/auth/token.go",
+		"pkg/auth/sub/jwt.go",
+		"pkg/other/service.go",
+		"node_modules/dep/index.js",
+		"vendor/lib/a.go",
+		"web/generated/gen.go",
+		"pkg/api.gen.go",
+	}
+	for _, rel := range extraFiles {
+		full := filepath.Join(wsDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("package x\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	realRoot, err := filepath.EvalSymlinks(wsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb := &sandbox{ctx: context.Background(), root: wsDir, realRoot: realRoot}
+
+	// 1. Literal-path lookup: regular file, in-workspace symlink, external symlink, dangling symlink, dir, symlinked-dir ancestor, defaultSkipDirs ancestor, ignored literal.
+	t.Run("literal_regular_file", func(t *testing.T) {
+		entries, trunc, err := sb.walkEntries("pkg/auth/handler.go", 100, nil)
+		if err != nil || trunc {
+			t.Fatalf("unexpected err=%v trunc=%v", err, trunc)
+		}
+		if len(entries) != 1 || entries[0].rel != "pkg/auth/handler.go" || !entries[0].verified {
+			t.Fatalf("got %+v, want single verified pkg/auth/handler.go", entries)
+		}
+		wantAbs := filepath.Join(realRoot, "pkg", "auth", "handler.go")
+		if entries[0].abs != wantAbs {
+			t.Fatalf("abs = %q, want %q", entries[0].abs, wantAbs)
+		}
+	})
+
+	t.Run("literal_in_workspace_symlink", func(t *testing.T) {
+		entries, _, err := sb.walkEntries("inlink.go", 100, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 || entries[0].rel != "inlink.go" || !entries[0].verified {
+			t.Fatalf("got %+v, want single verified inlink.go", entries)
+		}
+		wantAbs := filepath.Join(realRoot, "workspace.go")
+		if entries[0].abs != wantAbs {
+			t.Fatalf("inlink.go resolved abs = %q, want %q", entries[0].abs, wantAbs)
+		}
+	})
+
+	for _, tc := range []struct {
+		name    string
+		pattern string
+		ignore  []string
+	}{
+		{"literal_external_symlink", "extlink.go", nil},
+		{"literal_dangling_ext", "dangling_ext.go", nil},
+		{"literal_dangling_int", "dangling_int.go", nil},
+		{"literal_directory", "pkg/auth", nil},
+		{"literal_symlinked_dir_ancestor", "dirlink/sub.go", nil},
+		{"literal_ext_symlinked_dir_ancestor", "extdirlink/canary.go", nil},
+		{"literal_default_skip_dir_ancestor", "node_modules/dep/index.js", nil},
+		{"literal_ignored", "vendor/lib/a.go", []string{"vendor/**"}},
+		{"literal_missing", "pkg/auth/missing.go", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files, _, err := sb.walkFiles(tc.pattern, 100, tc.ignore)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(files) != 0 {
+				t.Fatalf("walkFiles(%q, ignore=%v) = %v, want empty", tc.pattern, tc.ignore, files)
+			}
+		})
+	}
+
+	// 2. Static-prefix traversal
+	t.Run("static_prefix_traversal", func(t *testing.T) {
+		files, _, err := sb.walkFiles("pkg/auth/**/*.go", 100, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"pkg/auth/handler.go", "pkg/auth/sub/jwt.go", "pkg/auth/token.go"}
+		if strings.Join(files, ",") != strings.Join(want, ",") {
+			t.Fatalf("got %v, want %v", files, want)
+		}
+	})
+
+	// 3. Symlinked-prefix rejection & defaultSkipDirs prefix rejection & ignored prefix rejection
+	for _, tc := range []struct {
+		name    string
+		pattern string
+		ignore  []string
+	}{
+		{"symlinked_prefix_internal", "dirlink/**/*.go", nil},
+		{"symlinked_prefix_external", "extdirlink/**/*.go", nil},
+		{"default_skip_dir_prefix", "node_modules/**/*.js", nil},
+		{"ignored_dir_prefix", "vendor/lib/**/*.go", []string{"vendor/**"}},
+		{"missing_prefix", "doesnotexist/**/*.go", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files, _, err := sb.walkFiles(tc.pattern, 100, tc.ignore)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(files) != 0 {
+				t.Fatalf("walkFiles(%q, ignore=%v) = %v, want empty", tc.pattern, tc.ignore, files)
+			}
+		})
+	}
+
+	// 4. Directory-level ignore pruning preserves file-level ignore behavior
+	t.Run("dir_ignore_pruning", func(t *testing.T) {
+		files, _, err := sb.walkFiles("**/*.go", 100, []string{"vendor/**", "**/generated/**", "**/*.gen.go"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range files {
+			if strings.HasPrefix(f, "vendor/") || strings.Contains(f, "/generated/") || strings.HasSuffix(f, ".gen.go") {
+				t.Fatalf("ignored file leaked into result: %q (all=%v)", f, files)
+			}
+		}
+		wantPresent := map[string]bool{
+			"pkg/auth/handler.go": false,
+			"pkg/other/service.go": false,
+			"workspace.go": false,
+			"inlink.go": false,
+		}
+		for _, f := range files {
+			if _, ok := wantPresent[f]; ok {
+				wantPresent[f] = true
+			}
+		}
+		for k, seen := range wantPresent {
+			if !seen {
+				t.Fatalf("expected %q in result, got %v", k, files)
+			}
+		}
+	})
+}
+
+func TestScanEntriesParallel_ContainmentParity(t *testing.T) {
+	wsDir, outsideDir := setupSymlinkContainmentFixture(t)
+	realRoot, err := filepath.EvalSymlinks(wsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb := &sandbox{ctx: context.Background(), root: wsDir, realRoot: realRoot}
+
+	// Walk-verified entries should scan only regular workspace files and valid in-workspace file symlinks.
+	walked, _, err := sb.walkEntries("**/*.go", 100, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var scannedWalked []string
+	sb.scanEntriesParallel(walked, 0, func(idx int, rel string, data []byte) int {
+		if strings.Contains(string(data), "CANARY_SYMLINK_ESCAPE_MARKER_94821") {
+			t.Errorf("scanEntriesParallel leaked external canary via %q", rel)
+		}
+		mu.Lock()
+		scannedWalked = append(scannedWalked, rel)
+		mu.Unlock()
+		return 1
+	})
+	sort.Strings(scannedWalked)
+	wantWalked := []string{"inlink.go", "sub/sub.go", "workspace.go"}
+	if strings.Join(scannedWalked, ",") != strings.Join(wantWalked, ",") {
+		t.Fatalf("scanEntriesParallel(walked) = %v, want %v", scannedWalked, wantWalked)
+	}
+
+	// Unverified entries (verified: false) must enforce resolvePath containment, and
+	// even verified entries pointing to a symlink or directory must be rejected by os.Lstat.
+	mixed := []walkedFile{
+		{rel: "extlink.go", verified: false},
+		{rel: "../outside/canary.go", verified: false},
+		{rel: "dangling_ext.go", verified: false},
+		{rel: "extlink.go", abs: filepath.Join(realRoot, "extlink.go"), verified: true}, // symlink rejected by Lstat
+		{rel: "dirlink", abs: filepath.Join(realRoot, "dirlink"), verified: true},       // symlink rejected by Lstat
+		{rel: "sub", abs: filepath.Join(realRoot, "sub"), verified: true},               // dir rejected by Lstat
+		{rel: "workspace.go", abs: filepath.Join(realRoot, "workspace.go"), verified: true},
+		{rel: "inlink.go", abs: filepath.Join(realRoot, "workspace.go"), verified: true},
+		{rel: "outside_unverified", abs: filepath.Join(outsideDir, "canary.go"), verified: false},
+	}
+	var scannedMixed []string
+	sb.scanEntriesParallel(mixed, 0, func(idx int, rel string, data []byte) int {
+		if strings.Contains(string(data), "CANARY_SYMLINK_ESCAPE_MARKER_94821") {
+			t.Errorf("scanEntriesParallel(mixed) leaked external canary via %q", rel)
+		}
+		mu.Lock()
+		scannedMixed = append(scannedMixed, rel)
+		mu.Unlock()
+		return 1
+	})
+	sort.Strings(scannedMixed)
+	wantMixed := []string{"inlink.go", "workspace.go"}
+	if strings.Join(scannedMixed, ",") != strings.Join(wantMixed, ",") {
+		t.Fatalf("scanEntriesParallel(mixed) = %v, want %v", scannedMixed, wantMixed)
+	}
+}
+
+func build2000FileScopedTree(tb testing.TB) string {
+	tb.Helper()
+	root := tb.TempDir()
+	// 1,500 files under vendor/ (15 dirs x 100 files)
+	for d := 0; d < 15; d++ {
+		dir := filepath.Join(root, "vendor", fmt.Sprintf("dep%02d", d))
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			tb.Fatal(err)
+		}
+		for i := 0; i < 100; i++ {
+			p := filepath.Join(dir, fmt.Sprintf("v_%03d.go", i))
+			if err := os.WriteFile(p, []byte("package dep\n"), 0644); err != nil {
+				tb.Fatal(err)
+			}
+		}
+	}
+	// 480 files under pkg/other/ (12 dirs x 40 files)
+	for d := 0; d < 12; d++ {
+		dir := filepath.Join(root, "pkg", "other", fmt.Sprintf("mod%02d", d))
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			tb.Fatal(err)
+		}
+		for i := 0; i < 40; i++ {
+			p := filepath.Join(dir, fmt.Sprintf("m_%03d.go", i))
+			if err := os.WriteFile(p, []byte("package other\n"), 0644); err != nil {
+				tb.Fatal(err)
+			}
+		}
+	}
+	// 20 files under pkg/auth/ (including pkg/auth/handler.go)
+	authDir := filepath.Join(root, "pkg", "auth")
+	if err := os.MkdirAll(authDir, 0755); err != nil {
+		tb.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(authDir, "handler.go"), []byte("package auth\nfunc AuthToken() {}\n"), 0644); err != nil {
+		tb.Fatal(err)
+	}
+	for i := 1; i < 20; i++ {
+		p := filepath.Join(authDir, fmt.Sprintf("auth_%02d.go", i))
+		if err := os.WriteFile(p, []byte("package auth\n"), 0644); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	return root
+}
+
+func build500DeepFiles(tb testing.TB) string {
+	tb.Helper()
+	root := tb.TempDir()
+	content := []byte("package deep\n\nfunc Work() int { return 42 }\n")
+	for d := 0; d < 10; d++ {
+		dir := filepath.Join(root, "a", "b", "c", "d", fmt.Sprintf("e%02d", d))
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			tb.Fatal(err)
+		}
+		for i := 0; i < 50; i++ {
+			p := filepath.Join(dir, fmt.Sprintf("f_%03d.go", i))
+			if err := os.WriteFile(p, content, 0644); err != nil {
+				tb.Fatal(err)
+			}
+		}
+	}
+	return root
+}
+
+func TestWalkFiles_2000Files_ScopedAndPrunedAllocations(t *testing.T) {
+	root := build2000FileScopedTree(t)
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb := &sandbox{ctx: context.Background(), root: root, realRoot: realRoot}
+
+	fullAllocs := testing.AllocsPerRun(2, func() {
+		files, _, err := sb.walkFiles("**/*.go", 5000, nil)
+		if err != nil || len(files) != 2000 {
+			t.Fatalf("full walk: len=%d err=%v", len(files), err)
+		}
+	})
+	litAllocs := testing.AllocsPerRun(5, func() {
+		files, _, err := sb.walkFiles("pkg/auth/handler.go", 5000, nil)
+		if err != nil || len(files) != 1 {
+			t.Fatalf("literal walk: len=%d err=%v", len(files), err)
+		}
+	})
+	prefixAllocs := testing.AllocsPerRun(5, func() {
+		files, _, err := sb.walkFiles("pkg/auth/**/*.go", 5000, nil)
+		if err != nil || len(files) != 20 {
+			t.Fatalf("prefix walk: len=%d err=%v", len(files), err)
+		}
+	})
+	prunedAllocs := testing.AllocsPerRun(2, func() {
+		files, _, err := sb.walkFiles("**/*.go", 5000, []string{"vendor/**"})
+		if err != nil || len(files) != 500 {
+			t.Fatalf("pruned walk: len=%d err=%v", len(files), err)
+		}
+	})
+
+	if litAllocs*50 > fullAllocs {
+		t.Fatalf("literal walk allocated %.0f vs full walk %.0f (expected >=50x fewer allocs)", litAllocs, fullAllocs)
+	}
+	if prefixAllocs*20 > fullAllocs {
+		t.Fatalf("static-prefix walk allocated %.0f vs full walk %.0f (expected >=20x fewer allocs)", prefixAllocs, fullAllocs)
+	}
+	if prunedAllocs*2 > fullAllocs {
+		t.Fatalf("pruned vendor/** walk allocated %.0f vs full walk %.0f (expected >=2x fewer allocs)", prunedAllocs, fullAllocs)
+	}
+}
+
+func BenchmarkWalkFilesWaterfall(b *testing.B) {
+	root2000 := build2000FileScopedTree(b)
+	realRoot2000, err := filepath.EvalSymlinks(root2000)
+	if err != nil {
+		b.Fatal(err)
+	}
+	sb2000 := &sandbox{ctx: context.Background(), root: root2000, realRoot: realRoot2000}
+
+	b.Run("FullRoot_2000Files", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			files, _, err := sb2000.walkFiles("**/*.go", 5000, nil)
+			if err != nil || len(files) != 2000 {
+				b.Fatalf("len=%d err=%v", len(files), err)
+			}
+		}
+	})
+
+	b.Run("LiteralPath_2000Files", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			files, _, err := sb2000.walkFiles("pkg/auth/handler.go", 5000, nil)
+			if err != nil || len(files) != 1 {
+				b.Fatalf("len=%d err=%v", len(files), err)
+			}
+		}
+	})
+
+	b.Run("StaticPrefix_2000Files", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			files, _, err := sb2000.walkFiles("pkg/auth/**/*.go", 5000, nil)
+			if err != nil || len(files) != 20 {
+				b.Fatalf("len=%d err=%v", len(files), err)
+			}
+		}
+	})
+
+	b.Run("IgnoredVendor_2000Files", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			files, _, err := sb2000.walkFiles("**/*.go", 5000, []string{"vendor/**"})
+			if err != nil || len(files) != 500 {
+				b.Fatalf("len=%d err=%v", len(files), err)
+			}
+		}
+	})
+
+	root500 := build500DeepFiles(b)
+	realRoot500, err := filepath.EvalSymlinks(root500)
+	if err != nil {
+		b.Fatal(err)
+	}
+	sb500 := &sandbox{ctx: context.Background(), root: root500, realRoot: realRoot500}
+	entries500, _, err := sb500.walkEntries("**/*.go", 5000, nil)
+	if err != nil || len(entries500) != 500 {
+		b.Fatalf("walkEntries 500 deep: len=%d err=%v", len(entries500), err)
+	}
+	files500 := make([]string, len(entries500))
+	for i, e := range entries500 {
+		files500[i] = e.rel
+	}
+
+	b.Run("ScanFilesParallel_500Deep", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			sb500.scanFilesParallel(files500, 0, func(idx int, rel string, data []byte) int {
+				return len(data)
+			})
+		}
+	})
+
+	b.Run("ScanEntriesParallel_500Deep", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			sb500.scanEntriesParallel(entries500, 0, func(idx int, rel string, data []byte) int {
+				return len(data)
+			})
+		}
+	})
 }
