@@ -490,7 +490,7 @@ func findBlockEnd(rel string, lines []string, defIdx int, isPy bool) int {
 	return endIdx
 }
 
-func buildFnResult(rel, symbol string, lines []string, defIdx, endIdx, maxLines int, matches []int) readFnResult {
+func buildFnResultMeta(rel, symbol string, totalLines, defIdx, endIdx, maxLines int, matches []int) readFnResult {
 	if maxLines <= 0 {
 		maxLines = 200
 	}
@@ -500,8 +500,8 @@ func buildFnResult(rel, symbol string, lines []string, defIdx, endIdx, maxLines 
 	// Include 2 lines of surrounding context above and below so adjacent declarations/TDZ are visible.
 	startIdx := max(defIdx-2, 0)
 	ctxEndIdx := endIdx + 2
-	if ctxEndIdx >= len(lines) {
-		ctxEndIdx = len(lines) - 1
+	if ctxEndIdx >= totalLines {
+		ctxEndIdx = totalLines - 1
 	}
 
 	truncated := false
@@ -517,11 +517,26 @@ func buildFnResult(rel, symbol string, lines []string, defIdx, endIdx, maxLines 
 		StartLine: startIdx + 1,
 		EndLine:   ctxEndIdx + 1,
 		Truncated: truncated,
-		Text:      formatNumberedLines(lines[startIdx:ctxEndIdx+1], startIdx+1),
 	}
 	if len(matches) > 1 {
 		res.Matches = matches
 	}
+	return res
+}
+
+func formatFnResultText(lines []string, startLine, endLine int) string {
+	if startLine < 1 || endLine < startLine || startLine > len(lines) {
+		return ""
+	}
+	if endLine > len(lines) {
+		endLine = len(lines)
+	}
+	return formatNumberedLines(lines[startLine-1:endLine], startLine)
+}
+
+func buildFnResult(rel, symbol string, lines []string, defIdx, endIdx, maxLines int, matches []int) readFnResult {
+	res := buildFnResultMeta(rel, symbol, len(lines), defIdx, endIdx, maxLines, matches)
+	res.Text = formatFnResultText(lines, res.StartLine, res.EndLine)
 	return res
 }
 
@@ -768,7 +783,7 @@ func extractFunctionAt(rel, text string, lineNum, maxLines int) readFnResult {
 	return extractFunctionAtWithSymbols(rel, lines, syms, lineNum, maxLines)
 }
 
-func extractFunctionAtWithSymbols(rel string, lines []string, syms []symbolInfo, lineNum, maxLines int) readFnResult {
+func extractFunctionAtMetaWithSymbols(rel string, lines []string, syms []symbolInfo, lineNum, maxLines int) readFnResult {
 	if lineNum < 1 || lineNum > len(lines) {
 		return readFnResult{Found: false, File: rel}
 	}
@@ -785,13 +800,13 @@ func extractFunctionAtWithSymbols(rel string, lines []string, syms []symbolInfo,
 	}
 	if bestIdx >= 0 {
 		best := syms[bestIdx]
-		res := buildFnResult(rel, best.Name, lines, best.Line-1, best.EndLine-1, maxLines, nil)
+		res := buildFnResultMeta(rel, best.Name, len(lines), best.Line-1, best.EndLine-1, maxLines, nil)
 		res.Receiver = best.Receiver
 		res.Signature = best.Signature
 		return res
 	}
 
-	// Fallback for top-level code: return ±15 numbered lines around lineNum with Found: false.
+	// Fallback for top-level code: compute ±15 line window around lineNum with Found: false.
 	startIdx := max(lineNum-1-15, 0)
 	endIdx := lineNum - 1 + 15
 	if endIdx >= len(lines) {
@@ -802,8 +817,13 @@ func extractFunctionAtWithSymbols(rel string, lines []string, syms []symbolInfo,
 		File:      rel,
 		StartLine: startIdx + 1,
 		EndLine:   endIdx + 1,
-		Text:      formatNumberedLines(lines[startIdx:endIdx+1], startIdx+1),
 	}
+}
+
+func extractFunctionAtWithSymbols(rel string, lines []string, syms []symbolInfo, lineNum, maxLines int) readFnResult {
+	res := extractFunctionAtMetaWithSymbols(rel, lines, syms, lineNum, maxLines)
+	res.Text = formatFnResultText(lines, res.StartLine, res.EndLine)
+	return res
 }
 
 // extractFunctionWithSymbols locates a symbol definition using pre-parsed lines and symbols.

@@ -3154,7 +3154,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 							seen = make(map[string]*grepFnEntry)
 						}
 						lineNum := lineIdx + 1
-						fn := extractFunctionAtWithSymbols(rel, lines, syms, lineNum, opts.maxLines)
+						fn := extractFunctionAtMetaWithSymbols(rel, lines, syms, lineNum, opts.maxLines)
 						key := fmt.Sprintf("%s:%d:%d", rel, fn.StartLine, fn.EndLine)
 						if existing, ok := seen[key]; ok {
 							existing.HitLines = append(existing.HitLines, lineNum)
@@ -3172,7 +3172,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 								EndLine:   fn.EndLine,
 								HitLines:  []int{lineNum},
 								Truncated: fn.Truncated,
-								Text:      fn.Text,
+								Text:      formatFnResultText(lines, fn.StartLine, fn.EndLine),
 							}
 							seen[key] = entry
 							local = append(local, entry)
@@ -3355,7 +3355,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 					if defLines[lineNum] {
 						continue
 					}
-					fn := extractFunctionAtWithSymbols(rel, lines, syms, lineNum, opts.maxLines)
+					fn := extractFunctionAtMetaWithSymbols(rel, lines, syms, lineNum, opts.maxLines)
 					callerName := fn.Symbol
 					if !fn.Found || callerName == "" {
 						callerName = "<top-level>"
@@ -3385,7 +3385,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 						Snippets:  []string{snip},
 					}
 					if opts.includeText {
-						entry.Text = fn.Text
+						entry.Text = formatFnResultText(lines, fn.StartLine, fn.EndLine)
 					}
 					seen[key] = entry
 					local = append(local, entry)
