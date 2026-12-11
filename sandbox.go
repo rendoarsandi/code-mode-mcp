@@ -1016,12 +1016,23 @@ func (s *sandbox) walkEntries(pattern string, maxFiles int, ignore []string) ([]
 				return nil, false, nil
 			}
 		}
-		abs, _, err := s.resolvePath(lit)
+		cur = filepath.Join(cur, segs[len(segs)-1])
+		fi, err := os.Lstat(cur)
 		if err != nil {
 			return nil, false, nil
 		}
-		info, err := os.Stat(abs)
-		if err != nil || info.IsDir() {
+		abs := cur
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			resolvedAbs, _, err := s.resolvePath(lit)
+			if err != nil {
+				return nil, false, nil
+			}
+			info, err := os.Stat(resolvedAbs)
+			if err != nil || info.IsDir() {
+				return nil, false, nil
+			}
+			abs = resolvedAbs
+		} else if fi.IsDir() {
 			return nil, false, nil
 		}
 		return []walkedFile{{rel: lit, abs: abs, verified: true}}, false, nil

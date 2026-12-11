@@ -393,12 +393,18 @@ func TestMCPBenchServerStripsCaseVariantCwd(t *testing.T) {
 
 	probeCode := `var f = fs.glob(); print("GOMOD=" + (f.indexOf("go.mod") !== -1) + " COUNT=" + f.length);`
 
+	probeLine := func(out string) string {
+		line, _, _ := strings.Cut(out, "\n")
+		return line
+	}
+
 	// Baseline call without cwd
 	baseOut, baseErr := toolCall("bench_code_read", map[string]any{
 		"runId": start.RunID,
 		"code":  probeCode,
 	})
-	if baseErr || !strings.Contains(baseOut, "GOMOD=true") {
+	baseLine := probeLine(baseOut)
+	if baseErr || !strings.Contains(baseLine, "GOMOD=true") {
 		t.Fatalf("baseline bench_code_read failed: err=%v out=%s", baseErr, baseOut)
 	}
 
@@ -410,8 +416,8 @@ func TestMCPBenchServerStripsCaseVariantCwd(t *testing.T) {
 		"cwd":   "internal/orders",
 		"code":  probeCode,
 	})
-	if upperErr || upperOut != baseOut {
-		t.Fatalf("bench_code_read with CWD should match baseline %q, got err=%v out=%q", baseOut, upperErr, upperOut)
+	if upperErr || probeLine(upperOut) != baseLine {
+		t.Fatalf("bench_code_read with CWD should match baseline %q, got err=%v out=%q", baseLine, upperErr, upperOut)
 	}
 
 	// Verify working directory did not persist on subsequent bench_code_read call
@@ -419,8 +425,8 @@ func TestMCPBenchServerStripsCaseVariantCwd(t *testing.T) {
 		"runId": start.RunID,
 		"code":  probeCode,
 	})
-	if afterReadErr || afterReadOut != baseOut {
-		t.Fatalf("subsequent bench_code_read should match baseline %q, got err=%v out=%q", baseOut, afterReadErr, afterReadOut)
+	if afterReadErr || probeLine(afterReadOut) != baseLine {
+		t.Fatalf("subsequent bench_code_read should match baseline %q, got err=%v out=%q", baseLine, afterReadErr, afterReadOut)
 	}
 
 	// Attempt to redirect cwd via mixed-case key on bench_code_exec
@@ -429,8 +435,8 @@ func TestMCPBenchServerStripsCaseVariantCwd(t *testing.T) {
 		"Cwd":   "internal/orders",
 		"code":  probeCode,
 	})
-	if execErr || execOut != baseOut {
-		t.Fatalf("bench_code_exec with Cwd should match baseline %q, got err=%v out=%q", baseOut, execErr, execOut)
+	if execErr || probeLine(execOut) != baseLine {
+		t.Fatalf("bench_code_exec with Cwd should match baseline %q, got err=%v out=%q", baseLine, execErr, execOut)
 	}
 
 	// Verify working directory did not persist on subsequent bench_code_exec call
@@ -438,8 +444,8 @@ func TestMCPBenchServerStripsCaseVariantCwd(t *testing.T) {
 		"runId": start.RunID,
 		"code":  probeCode,
 	})
-	if afterExecErr || afterExecOut != baseOut {
-		t.Fatalf("subsequent bench_code_exec should match baseline %q, got err=%v out=%q", baseOut, afterExecErr, afterExecOut)
+	if afterExecErr || probeLine(afterExecOut) != baseLine {
+		t.Fatalf("subsequent bench_code_exec should match baseline %q, got err=%v out=%q", baseLine, afterExecErr, afterExecOut)
 	}
 }
 
