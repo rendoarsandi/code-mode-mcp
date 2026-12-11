@@ -135,12 +135,12 @@ func TestBuildJobTailEquivalence(t *testing.T) {
 	genStream := func() string {
 		n := rng.Intn(18)
 		var b strings.Builder
-		for i := 0; i < n; i++ {
+		for range n {
 			b.WriteString(tokens[rng.Intn(len(tokens))])
 		}
 		return b.String()
 	}
-	for i := 0; i < 500; i++ {
+	for i := range 500 {
 		outStr := genStream()
 		errStr := genStream()
 		got := buildJobTail(makeCappedBuf(outStr), makeCappedBuf(errStr))
@@ -209,7 +209,7 @@ func TestJobManagerRunningSummaries(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for i := 0; i < 200; i++ {
+		for range 200 {
 			for _, s := range m.RunningSummaries() {
 				if !s.Running {
 					t.Errorf("RunningSummaries returned non-running job: %+v", s)

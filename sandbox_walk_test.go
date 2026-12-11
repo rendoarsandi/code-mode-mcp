@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -167,7 +167,7 @@ func TestSandboxSymlinkContainment_SearchHelpers(t *testing.T) {
 			}
 
 			// Verify fs.glob returns only regular workspace files and valid in-workspace file symlinks
-			sort.Strings(got.AllFiles)
+			slices.Sort(got.AllFiles)
 			wantFiles := []string{"inlink.go", "sub/sub.go", "workspace.go"}
 			if strings.Join(got.AllFiles, ",") != strings.Join(wantFiles, ",") {
 				t.Fatalf("fs.glob('**/*') = %v, want %v", got.AllFiles, wantFiles)
@@ -254,7 +254,7 @@ func TestScanFilesParallel_EnforcesContainmentDirectly(t *testing.T) {
 		return 1
 	})
 
-	sort.Strings(scanned)
+	slices.Sort(scanned)
 	want := []string{"inlink.go", "workspace.go"}
 	if strings.Join(scanned, ",") != strings.Join(want, ",") {
 		t.Fatalf("scanFilesParallel scanned %v, want %v", scanned, want)
@@ -393,10 +393,10 @@ func TestWalkEntries_LiteralAndScopedPrefixAndSkipDirs(t *testing.T) {
 			}
 		}
 		wantPresent := map[string]bool{
-			"pkg/auth/handler.go": false,
+			"pkg/auth/handler.go":  false,
 			"pkg/other/service.go": false,
-			"workspace.go": false,
-			"inlink.go": false,
+			"workspace.go":         false,
+			"inlink.go":            false,
 		}
 		for _, f := range files {
 			if _, ok := wantPresent[f]; ok {
@@ -435,7 +435,7 @@ func TestScanEntriesParallel_ContainmentParity(t *testing.T) {
 		mu.Unlock()
 		return 1
 	})
-	sort.Strings(scannedWalked)
+	slices.Sort(scannedWalked)
 	wantWalked := []string{"inlink.go", "sub/sub.go", "workspace.go"}
 	if strings.Join(scannedWalked, ",") != strings.Join(wantWalked, ",") {
 		t.Fatalf("scanEntriesParallel(walked) = %v, want %v", scannedWalked, wantWalked)
@@ -464,7 +464,7 @@ func TestScanEntriesParallel_ContainmentParity(t *testing.T) {
 		mu.Unlock()
 		return 1
 	})
-	sort.Strings(scannedMixed)
+	slices.Sort(scannedMixed)
 	wantMixed := []string{"inlink.go", "workspace.go"}
 	if strings.Join(scannedMixed, ",") != strings.Join(wantMixed, ",") {
 		t.Fatalf("scanEntriesParallel(mixed) = %v, want %v", scannedMixed, wantMixed)
@@ -475,12 +475,12 @@ func build2000FileScopedTree(tb testing.TB) string {
 	tb.Helper()
 	root := tb.TempDir()
 	// 1,500 files under vendor/ (15 dirs x 100 files)
-	for d := 0; d < 15; d++ {
+	for d := range 15 {
 		dir := filepath.Join(root, "vendor", fmt.Sprintf("dep%02d", d))
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			tb.Fatal(err)
 		}
-		for i := 0; i < 100; i++ {
+		for i := range 100 {
 			p := filepath.Join(dir, fmt.Sprintf("v_%03d.go", i))
 			if err := os.WriteFile(p, []byte("package dep\n"), 0644); err != nil {
 				tb.Fatal(err)
@@ -488,12 +488,12 @@ func build2000FileScopedTree(tb testing.TB) string {
 		}
 	}
 	// 480 files under pkg/other/ (12 dirs x 40 files)
-	for d := 0; d < 12; d++ {
+	for d := range 12 {
 		dir := filepath.Join(root, "pkg", "other", fmt.Sprintf("mod%02d", d))
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			tb.Fatal(err)
 		}
-		for i := 0; i < 40; i++ {
+		for i := range 40 {
 			p := filepath.Join(dir, fmt.Sprintf("m_%03d.go", i))
 			if err := os.WriteFile(p, []byte("package other\n"), 0644); err != nil {
 				tb.Fatal(err)
@@ -521,12 +521,12 @@ func build500DeepFiles(tb testing.TB) string {
 	tb.Helper()
 	root := tb.TempDir()
 	content := []byte("package deep\n\nfunc Work() int { return 42 }\n")
-	for d := 0; d < 10; d++ {
+	for d := range 10 {
 		dir := filepath.Join(root, "a", "b", "c", "d", fmt.Sprintf("e%02d", d))
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			tb.Fatal(err)
 		}
-		for i := 0; i < 50; i++ {
+		for i := range 50 {
 			p := filepath.Join(dir, fmt.Sprintf("f_%03d.go", i))
 			if err := os.WriteFile(p, content, 0644); err != nil {
 				tb.Fatal(err)

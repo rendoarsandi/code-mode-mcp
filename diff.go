@@ -294,10 +294,7 @@ func formatSimpleDiffFromOps(path string, ops []diffOp, maxDiffLines int) string
 			continue
 		}
 		s := max(i-ctxLines, 0)
-		e := i + ctxLines + 1
-		if e > len(ops) {
-			e = len(ops)
-		}
+		e := min(i+ctxLines+1, len(ops))
 		if len(hunks) > 0 && s <= hunks[len(hunks)-1].end {
 			if e > hunks[len(hunks)-1].end {
 				hunks[len(hunks)-1].end = e
