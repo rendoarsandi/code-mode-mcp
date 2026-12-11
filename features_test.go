@@ -810,3 +810,302 @@ func TestGitConfigParserEdgeCases(t *testing.T) {
 	}
 }
 
+func eagerFormatReadSmartReference(entries []readSmartEntry, opts readSmartOptions) string {
+	if opts.MaxLines <= 0 {
+		opts.MaxLines = 250
+	}
+	if opts.MaxBytes <= 0 {
+		opts.MaxBytes = 8200
+	}
+	if opts.HeadLines <= 0 {
+		opts.HeadLines = 30
+	}
+	if opts.TailLines <= 0 {
+		opts.TailLines = 15
+	}
+	if len(entries) == 0 {
+		return ""
+	}
+
+	type prepared struct {
+		entry      readSmartEntry
+		lines      []string
+		fullHeader string
+		fullBody   string
+		isSmall    bool
+	}
+
+	prep := make([]prepared, len(entries))
+	allSmall := true
+	totalFullBytes := 0
+	for i, e := range entries {
+		if e.Missing {
+			hdr := fmt.Sprintf("=== %s [not found] ===\n", e.Rel)
+			prep[i] = prepared{entry: e, fullHeader: hdr, isSmall: true}
+			totalFullBytes += len(hdr)
+			continue
+		}
+		lines := strings.Split(string(e.Data), "\n")
+		hdr := fmt.Sprintf("=== %s (%d lines, %d bytes) ===\n", e.Rel, len(lines), len(e.Data))
+		body := formatNumberedLines(lines, 1)
+		small := len(lines) <= opts.MaxLines
+		if !small {
+			allSmall = false
+		}
+		prep[i] = prepared{
+			entry:      e,
+			lines:      lines,
+			fullHeader: hdr,
+			fullBody:   body,
+			isSmall:    small,
+		}
+		totalFullBytes += len(hdr) + len(body) + 1
+	}
+
+	if allSmall && totalFullBytes <= opts.MaxBytes {
+		var b strings.Builder
+		for _, p := range prep {
+			b.WriteString(p.fullHeader)
+			if !p.entry.Missing {
+				b.WriteString(p.fullBody)
+				b.WriteByte('\n')
+			}
+		}
+		return strings.TrimRight(b.String(), "\n")
+	}
+
+	var b strings.Builder
+	remaining := opts.MaxBytes
+	for i, p := range prep {
+		if p.entry.Missing {
+			b.WriteString(p.fullHeader)
+			remaining -= len(p.fullHeader)
+			continue
+		}
+		filesLeft := len(prep) - i
+		share := remaining / filesLeft
+		if len(prep) == 1 {
+			share = remaining
+		} else if share < 400 && remaining >= 400 {
+			share = 400
+		}
+		if share > remaining {
+			share = remaining
+		}
+		if share < 0 {
+			share = 0
+		}
+
+		if p.isSmall && len(p.fullHeader)+len(p.fullBody)+1 <= share {
+			b.WriteString(p.fullHeader)
+			b.WriteString(p.fullBody)
+			b.WriteByte('\n')
+			remaining -= len(p.fullHeader) + len(p.fullBody) + 1
+			continue
+		}
+
+		sec := formatReadSmartOutline(p.entry.Rel, p.lines, len(p.entry.Data), share, opts)
+		b.WriteString(sec)
+		if !strings.HasSuffix(sec, "\n") {
+			b.WriteByte('\n')
+		}
+		remaining -= len(sec)
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func makeSyntheticLinesData(lineCount int, prefix string, trailingNewline bool) []byte {
+	var b strings.Builder
+	for i := 1; i <= lineCount; i++ {
+		if i > 1 {
+			b.WriteByte('\n')
+		}
+		fmt.Fprintf(&b, "%s line %d payload", prefix, i)
+	}
+	if trailingNewline {
+		b.WriteByte('\n')
+	}
+	return []byte(b.String())
+}
+
+func makeSyntheticGoData(fnCount int) []byte {
+	var b strings.Builder
+	b.WriteString("package sample\n\n")
+	for i := 1; i <= fnCount; i++ {
+		fmt.Fprintf(&b, "func Fn%03d(x int) int {\n\tv := x + %d\n\treturn v * 2\n}\n\n", i, i)
+	}
+	return []byte(b.String())
+}
+
+func TestNumberedLinesByteLenEquivalence(t *testing.T) {
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{name: "empty", data: []byte("")},
+		{name: "single_newline", data: []byte("\n")},
+		{name: "single_line_no_nl", data: []byte("hello world")},
+		{name: "single_line_trailing_nl", data: []byte("hello world\n")},
+		{name: "crlf_lines", data: []byte("one\r\ntwo\r\nthree\r\n")},
+		{name: "9999_lines", data: makeSyntheticLinesData(9999, "l", false)},
+		{name: "10000_lines", data: makeSyntheticLinesData(10000, "l", false)},
+		{name: "10005_lines_trailing_nl", data: makeSyntheticLinesData(10005, "l", true)},
+		{name: "100001_lines", data: makeSyntheticLinesData(100001, "x", false)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := strings.Split(string(tc.data), "\n")
+			want := len(formatNumberedLines(lines, 1))
+			got := numberedLinesByteLen(len(tc.data), len(lines))
+			if got != want {
+				t.Fatalf("numberedLinesByteLen(%d, %d) = %d, want %d", len(tc.data), len(lines), got, want)
+			}
+		})
+	}
+
+	if got := numberedLinesByteLen(0, 0); got != 0 {
+		t.Fatalf("numberedLinesByteLen(0, 0) = %d, want 0", got)
+	}
+	if got := formatNumberedLines(nil, 1); got != "" {
+		t.Fatalf("formatNumberedLines(nil, 1) = %q, want empty string", got)
+	}
+
+	// Verify startLine > 1 crossing the 10,000 boundary formats identically.
+	sliceLines := []string{"a", "b", "c", "d", "e"}
+	gotSlice := formatNumberedLines(sliceLines, 9998)
+	wantSlice := "9998: a\n9999: b\n10000: c\n10001: d\n10002: e"
+	if gotSlice != wantSlice {
+		t.Fatalf("formatNumberedLines crossing 10000:\ngot:\n%s\nwant:\n%s", gotSlice, wantSlice)
+	}
+}
+
+func TestFormatReadSmartDeferredNumberingEquivalence(t *testing.T) {
+	smallGo := makeSyntheticGoData(3)
+	largeLog5k := makeSyntheticLinesData(5000, "2026-01-01 INFO request", true)
+	largeLog10k := makeSyntheticLinesData(10005, "row", false)
+	largeGo := makeSyntheticGoData(120)
+
+	// Compute exact full byte count for 10,005-line file to test exact budget boundary.
+	lines10k := strings.Split(string(largeLog10k), "\n")
+	hdr10k := fmt.Sprintf("=== tenk.log (%d lines, %d bytes) ===\n", len(lines10k), len(largeLog10k))
+	exact10kBytes := len(hdr10k) + numberedLinesByteLen(len(largeLog10k), len(lines10k)) + 1
+
+	cases := []struct {
+		name    string
+		entries []readSmartEntry
+		opts    readSmartOptions
+	}{
+		{
+			name: "small_file",
+			entries: []readSmartEntry{
+				{Rel: "small.go", Data: smallGo},
+			},
+			opts: readSmartOptions{},
+		},
+		{
+			name: "empty_and_trailing_newline",
+			entries: []readSmartEntry{
+				{Rel: "empty.txt", Data: []byte("")},
+				{Rel: "nl.txt", Data: []byte("\n")},
+				{Rel: "trail.txt", Data: []byte("alpha\nbeta\n")},
+			},
+			opts: readSmartOptions{},
+		},
+		{
+			name: "large_5000_line_file",
+			entries: []readSmartEntry{
+				{Rel: "app.log", Data: largeLog5k},
+			},
+			opts: readSmartOptions{},
+		},
+		{
+			name: "mixed_batch_with_missing",
+			entries: []readSmartEntry{
+				{Rel: "small.go", Data: smallGo},
+				{Rel: "missing.go", Missing: true},
+				{Rel: "large.go", Data: largeGo},
+				{Rel: "app.log", Data: largeLog5k},
+				{Rel: "also_missing.txt", Missing: true},
+			},
+			opts: readSmartOptions{MaxBytes: 6000},
+		},
+		{
+			name: "over_budget_small_batch",
+			entries: []readSmartEntry{
+				{Rel: "tiny.txt", Data: []byte("one\ntwo\n")},
+				{Rel: "med1.txt", Data: makeSyntheticLinesData(80, "medium-file-one", true)},
+				{Rel: "med2.txt", Data: makeSyntheticLinesData(80, "medium-file-two", true)},
+				{Rel: "med3.txt", Data: makeSyntheticLinesData(80, "medium-file-three", true)},
+			},
+			opts: readSmartOptions{MaxLines: 250, MaxBytes: 3000},
+		},
+		{
+			name: "over_10000_lines_outlined",
+			entries: []readSmartEntry{
+				{Rel: "tenk.log", Data: largeLog10k},
+			},
+			opts: readSmartOptions{},
+		},
+		{
+			name: "over_10000_lines_exact_budget_fit",
+			entries: []readSmartEntry{
+				{Rel: "tenk.log", Data: largeLog10k},
+			},
+			opts: readSmartOptions{MaxLines: 10010, MaxBytes: exact10kBytes},
+		},
+		{
+			name: "over_10000_lines_one_byte_over_budget",
+			entries: []readSmartEntry{
+				{Rel: "tenk.log", Data: largeLog10k},
+			},
+			opts: readSmartOptions{MaxLines: 10010, MaxBytes: exact10kBytes - 1},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := formatReadSmart(tc.entries, tc.opts)
+			want := eagerFormatReadSmartReference(tc.entries, tc.opts)
+			if got != want {
+				t.Fatalf("formatReadSmart mismatch for %s (got %d bytes, want %d bytes)", tc.name, len(got), len(want))
+			}
+		})
+	}
+}
+
+func BenchmarkFormatReadSmart(b *testing.B) {
+	largeLog5k := []readSmartEntry{
+		{Rel: "server.log", Data: makeSyntheticLinesData(5000, "2026-01-01T00:00:00Z INFO handler completed", true)},
+	}
+
+	mixedBatch := make([]readSmartEntry, 0, 10)
+	for i := 0; i < 5; i++ {
+		mixedBatch = append(mixedBatch, readSmartEntry{
+			Rel:  fmt.Sprintf("pkg/small_%d.go", i),
+			Data: makeSyntheticGoData(6),
+		})
+	}
+	for i := 0; i < 5; i++ {
+		mixedBatch = append(mixedBatch, readSmartEntry{
+			Rel:  fmt.Sprintf("pkg/large_%d.go", i),
+			Data: makeSyntheticGoData(150),
+		})
+	}
+
+	opts := readSmartOptions{MaxLines: 250, MaxBytes: 8200}
+
+	b.Run("LargeSingleFile5000Lines", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_ = formatReadSmart(largeLog5k, opts)
+		}
+	})
+
+	b.Run("MixedBatch10GoFiles", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_ = formatReadSmart(mixedBatch, opts)
+		}
+	})
+}

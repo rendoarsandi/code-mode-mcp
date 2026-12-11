@@ -156,8 +156,46 @@ func suggestFromSymbols(syms []symbolInfo, target string, maxSuggestions int) []
 	return out
 }
 
+// numberedPrefixExtraBytes returns the total extra width beyond 4 digits for
+// "%4d" line numbers in [startLine, startLine+lineCount-1].
+func numberedPrefixExtraBytes(startLine, lineCount int) int {
+	if lineCount <= 0 {
+		return 0
+	}
+	endLine := startLine + lineCount - 1
+	extra := 0
+	for threshold := 10000; threshold <= endLine; threshold *= 10 {
+		first := startLine
+		if first < threshold {
+			first = threshold
+		}
+		extra += endLine - first + 1
+		if threshold > endLine/10 {
+			break
+		}
+	}
+	return extra
+}
+
+// numberedLinesByteLen returns the exact byte length of formatNumberedLines(lines, 1)
+// where lines = strings.Split(string(data), "\n"), dataLen = len(data), and lineCount = len(lines).
+func numberedLinesByteLen(dataLen, lineCount int) int {
+	if lineCount <= 0 {
+		return 0
+	}
+	return dataLen + lineCount*6 + numberedPrefixExtraBytes(1, lineCount)
+}
+
 func formatNumberedLines(lines []string, startLine int) string {
+	if len(lines) == 0 {
+		return ""
+	}
+	total := len(lines)*7 + numberedPrefixExtraBytes(startLine, len(lines))
+	for _, l := range lines {
+		total += len(l)
+	}
 	var b strings.Builder
+	b.Grow(total)
 	for i, l := range lines {
 		fmt.Fprintf(&b, "%4d: %s\n", startLine+i, l)
 	}
@@ -981,11 +1019,11 @@ func formatReadSmart(entries []readSmartEntry, opts readSmartOptions) string {
 	}
 
 	type prepared struct {
-		entry      readSmartEntry
-		lines      []string
-		fullHeader string
-		fullBody   string
-		isSmall    bool
+		entry       readSmartEntry
+		lines       []string
+		fullHeader  string
+		fullBodyLen int
+		isSmall     bool
 	}
 
 	prep := make([]prepared, len(entries))
@@ -1000,27 +1038,28 @@ func formatReadSmart(entries []readSmartEntry, opts readSmartOptions) string {
 		}
 		lines := strings.Split(string(e.Data), "\n")
 		hdr := fmt.Sprintf("=== %s (%d lines, %d bytes) ===\n", e.Rel, len(lines), len(e.Data))
-		body := formatNumberedLines(lines, 1)
+		bodyLen := numberedLinesByteLen(len(e.Data), len(lines))
 		small := len(lines) <= opts.MaxLines
 		if !small {
 			allSmall = false
 		}
 		prep[i] = prepared{
-			entry:      e,
-			lines:      lines,
-			fullHeader: hdr,
-			fullBody:   body,
-			isSmall:    small,
+			entry:       e,
+			lines:       lines,
+			fullHeader:  hdr,
+			fullBodyLen: bodyLen,
+			isSmall:     small,
 		}
-		totalFullBytes += len(hdr) + len(body) + 1
+		totalFullBytes += len(hdr) + bodyLen + 1
 	}
 
 	if allSmall && totalFullBytes <= opts.MaxBytes {
 		var b strings.Builder
+		b.Grow(totalFullBytes)
 		for _, p := range prep {
 			b.WriteString(p.fullHeader)
 			if !p.entry.Missing {
-				b.WriteString(p.fullBody)
+				b.WriteString(formatNumberedLines(p.lines, 1))
 				b.WriteByte('\n')
 			}
 		}
@@ -1049,11 +1088,11 @@ func formatReadSmart(entries []readSmartEntry, opts readSmartOptions) string {
 			share = 0
 		}
 
-		if p.isSmall && len(p.fullHeader)+len(p.fullBody)+1 <= share {
+		if p.isSmall && len(p.fullHeader)+p.fullBodyLen+1 <= share {
 			b.WriteString(p.fullHeader)
-			b.WriteString(p.fullBody)
+			b.WriteString(formatNumberedLines(p.lines, 1))
 			b.WriteByte('\n')
-			remaining -= len(p.fullHeader) + len(p.fullBody) + 1
+			remaining -= len(p.fullHeader) + p.fullBodyLen + 1
 			continue
 		}
 
