@@ -74,6 +74,19 @@ func (l *execLedger) recordReadBytes(n int64) error {
 	return nil
 }
 
+func (l *execLedger) remainingReadBytes() int64 {
+	if l == nil {
+		return maxReadBytesPerExec
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	rem := int64(maxReadBytesPerExec) - l.fileReadBytes
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
 func (l *execLedger) recordStep(step string) {
 	if l == nil || step == "" {
 		return
