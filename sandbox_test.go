@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -447,7 +449,7 @@ func TestGitConfigIncludeDepthNeutralizesDepth9And10(t *testing.T) {
 			writeGitIncludeChain(t, filepath.Join(repo, ".git"), depth, leafCfg)
 			runGitHelper(t, repo, "config", "include.path", "c1.cfg")
 
-			overrides, err := collectDangerousGitConfigOverrides(repo, repo)
+			overrides, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo)
 			if err != nil {
 				t.Fatalf("collectDangerousGitConfigOverrides(depth=%d) unexpected error: %v", depth, err)
 			}
@@ -511,7 +513,7 @@ func TestGitConfigIncludeDepthFailsClosedOnOverflow(t *testing.T) {
 	writeGitIncludeChain(t, filepath.Join(repo, ".git"), maxGitConfigIncludeDepth+1, leafCfg)
 	runGitHelper(t, repo, "config", "include.path", "c1.cfg")
 
-	if _, err := collectDangerousGitConfigOverrides(repo, repo); err == nil || !strings.Contains(err.Error(), "include depth") {
+	if _, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo); err == nil || !strings.Contains(err.Error(), "include depth") {
 		t.Fatalf("expected include depth error, got: %v", err)
 	}
 
@@ -553,7 +555,7 @@ func TestGitConfigIncludeCyclesAndMissingTargets(t *testing.T) {
 	}
 	runGitHelper(t, repo, "config", "include.path", "c1.cfg")
 
-	overrides, err := collectDangerousGitConfigOverrides(repo, repo)
+	overrides, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo)
 	if err != nil {
 		t.Fatalf("expected cyclic and missing includes within limit to succeed, got error: %v", err)
 	}
@@ -835,7 +837,7 @@ func TestBareRepoConfigScanningAndRemoteOverrides(t *testing.T) {
 		t.Fatalf("expected findGitConfigPaths from subdir to detect bare repo config %q, got: %v", cfgPath, subPaths)
 	}
 
-	overrides, err := collectDangerousGitConfigOverrides(bare, bare)
+	overrides, err := collectDangerousGitConfigOverrides(context.Background(), bare, bare)
 	if err != nil {
 		t.Fatalf("collectDangerousGitConfigOverrides(bare) unexpected error: %v", err)
 	}
@@ -934,7 +936,7 @@ func TestGitConfigChainedHeadersNeutralized(t *testing.T) {
 	t.Run("chained_headers_next_line_clean_filter", func(t *testing.T) {
 		repo, canary := setupRepo(t, "[core] [filter \"demo\"]\n\tclean = touch $CANARY && cat\n\trequired = true\n")
 
-		overrides, err := collectDangerousGitConfigOverrides(repo, repo)
+		overrides, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -971,7 +973,7 @@ func TestGitConfigChainedHeadersNeutralized(t *testing.T) {
 	t.Run("chained_headers_inline_key_value", func(t *testing.T) {
 		repo, canary := setupRepo(t, "[core] [filter \"demo\"] clean = touch $CANARY && cat\n")
 
-		overrides, err := collectDangerousGitConfigOverrides(repo, repo)
+		overrides, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1004,7 +1006,7 @@ func TestGitConfigChainedHeadersNeutralized(t *testing.T) {
 		}, "\n")
 		repo, canary := setupRepo(t, cfg)
 
-		overrides, err := collectDangerousGitConfigOverrides(repo, repo)
+		overrides, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1044,7 +1046,7 @@ func TestGitConfigChainedHeadersNeutralized(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		overrides, err := collectDangerousGitConfigOverrides(repo, repo)
+		overrides, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1076,7 +1078,7 @@ func TestGitConfigChainedHeadersNeutralized(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				repo, canary := setupRepo(t, tc.cfg)
-				if _, err := collectDangerousGitConfigOverrides(repo, repo); err == nil || !strings.Contains(err.Error(), "malformed git config header") {
+				if _, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo); err == nil || !strings.Contains(err.Error(), "malformed git config header") {
 					t.Fatalf("expected malformed git config header error, got: %v", err)
 				}
 				resRead := runCodeExec(ExecRequest{
@@ -1145,7 +1147,7 @@ func TestGitSubmoduleFilterBlockedInCodeRead(t *testing.T) {
 			runGitHelper(t, repo, "config", "-f", subGitConfig, "filter.demo.required", "true")
 
 			// Verify defense-in-depth config scanner discovers and neutralizes the submodule filter.
-			overrides, err := collectDangerousGitConfigOverrides(repo, repo)
+			overrides, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo)
 			if err != nil {
 				t.Fatalf("collectDangerousGitConfigOverrides unexpected error: %v", err)
 			}
@@ -1264,7 +1266,7 @@ func TestGitDirConfigPathsScansModulesWithBoundsAndNoSymlinkEscape(t *testing.T)
 		t.Fatal(err)
 	}
 
-	overrides, err := collectDangerousGitConfigOverrides(repo, repo)
+	overrides, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo)
 	if err != nil {
 		t.Fatalf("collectDangerousGitConfigOverrides unexpected error: %v", err)
 	}
@@ -1544,4 +1546,219 @@ func TestReadAndReadLinesClampingEdgeCases(t *testing.T) {
 			t.Errorf("%s: expected error containing %q, got %q", tc.code, tc.want, errRes.Error)
 		}
 	}
+}
+
+func TestGitConfigBoundedRegularFileReadsFailClosed(t *testing.T) {
+	initRepo := func(t *testing.T) string {
+		t.Helper()
+		repo := t.TempDir()
+		runGitHelper(t, repo, "init")
+		return repo
+	}
+
+	appendInclude := func(t *testing.T, repo, target string) {
+		t.Helper()
+		cfgPath := filepath.Join(repo, ".git", "config")
+		cur, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		extra := fmt.Sprintf("\n[include]\n\tpath = %s\n", target)
+		if err := os.WriteFile(cfgPath, append(cur, []byte(extra)...), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("include_fifo_in_workspace_fails_fast", func(t *testing.T) {
+		repo := initRepo(t)
+		fifoPath := filepath.Join(repo, ".git", "inert-fifo")
+		if err := syscall.Mkfifo(fifoPath, 0600); err != nil {
+			t.Fatalf("mkfifo failed: %v", err)
+		}
+		appendInclude(t, repo, "inert-fifo")
+
+		start := time.Now()
+		res := runCodeExec(ExecRequest{
+			Cwd:            repo,
+			ConfiguredRoot: repo,
+			ReadOnly:       true,
+			TimeoutMs:      500,
+			Code:           `print(git.status())`,
+		})
+		elapsed := time.Since(start)
+		if res.Error == "" || !strings.Contains(res.Error, "not a regular file") {
+			t.Fatalf("expected non-regular file error, got: %q", res.Error)
+		}
+		if elapsed >= 500*time.Millisecond {
+			t.Fatalf("expected fast fail-closed on FIFO, took %v", elapsed)
+		}
+
+		// Also verify boundaryRoot == "" still rejects FIFOs without hanging.
+		if _, err := collectDangerousGitConfigOverrides(context.Background(), repo, ""); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("expected non-regular file error with empty boundaryRoot, got: %v", err)
+		}
+	})
+
+	t.Run("include_out_of_workspace_path_fails_closed", func(t *testing.T) {
+		repo := initRepo(t)
+		outsideDir := t.TempDir()
+		outsideCfg := filepath.Join(outsideDir, "outside.cfg")
+		if err := os.WriteFile(outsideCfg, []byte("[core]\n\tbare = false\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		appendInclude(t, repo, outsideCfg)
+
+		res := runCodeExec(ExecRequest{
+			Cwd:            repo,
+			ConfiguredRoot: repo,
+			ReadOnly:       true,
+			TimeoutMs:      500,
+			Code:           `print(git.status())`,
+		})
+		if res.Error == "" || !strings.Contains(res.Error, "escapes workspace root") {
+			t.Fatalf("expected workspace escape error, got: %q", res.Error)
+		}
+	})
+
+	t.Run("include_symlink_escaping_workspace_fails_closed", func(t *testing.T) {
+		repo := initRepo(t)
+		outsideDir := t.TempDir()
+		outsideCfg := filepath.Join(outsideDir, "secret.cfg")
+		if err := os.WriteFile(outsideCfg, []byte("[core]\n\tbare = false\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		linkPath := filepath.Join(repo, ".git", "escape-link.cfg")
+		if err := os.Symlink(outsideCfg, linkPath); err != nil {
+			t.Fatal(err)
+		}
+		appendInclude(t, repo, "escape-link.cfg")
+
+		res := runCodeExec(ExecRequest{
+			Cwd:            repo,
+			ConfiguredRoot: repo,
+			ReadOnly:       true,
+			TimeoutMs:      500,
+			Code:           `print(git.status())`,
+		})
+		if res.Error == "" || !strings.Contains(res.Error, "escapes workspace root") {
+			t.Fatalf("expected workspace escape error for symlink, got: %q", res.Error)
+		}
+	})
+
+	t.Run("include_dev_zero_fails_closed_even_without_boundary", func(t *testing.T) {
+		if _, err := os.Stat("/dev/zero"); err != nil {
+			t.Skip("/dev/zero not available")
+		}
+		repo := initRepo(t)
+		appendInclude(t, repo, "/dev/zero")
+
+		start := time.Now()
+		if _, err := collectDangerousGitConfigOverrides(context.Background(), repo, ""); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("expected non-regular file error for /dev/zero with empty boundaryRoot, got: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+			t.Fatalf("expected fast fail-closed on /dev/zero, took %v", elapsed)
+		}
+	})
+
+	t.Run("include_oversized_single_file_fails_closed", func(t *testing.T) {
+		repo := initRepo(t)
+		bigCfg := filepath.Join(repo, ".git", "big.cfg")
+		payload := make([]byte, maxGitConfigFileBytes+1)
+		for i := range payload {
+			payload[i] = '#'
+		}
+		if err := os.WriteFile(bigCfg, payload, 0644); err != nil {
+			t.Fatal(err)
+		}
+		appendInclude(t, repo, "big.cfg")
+
+		res := runCodeExec(ExecRequest{
+			Cwd:            repo,
+			ConfiguredRoot: repo,
+			ReadOnly:       true,
+			TimeoutMs:      500,
+			Code:           `print(git.status())`,
+		})
+		if res.Error == "" || !strings.Contains(res.Error, "exceeds size limit") {
+			t.Fatalf("expected per-file size limit error, got: %q", res.Error)
+		}
+	})
+
+	t.Run("include_oversized_total_budget_fails_closed", func(t *testing.T) {
+		repo := initRepo(t)
+		chunkSize := maxGitConfigFileBytes - 1024
+		payload := make([]byte, chunkSize)
+		for i := range payload {
+			payload[i] = '#'
+		}
+		// 5 files * ~255 KiB > 1 MiB total budget.
+		for i := 0; i < 5; i++ {
+			name := fmt.Sprintf("part%d.cfg", i)
+			if err := os.WriteFile(filepath.Join(repo, ".git", name), payload, 0644); err != nil {
+				t.Fatal(err)
+			}
+			appendInclude(t, repo, name)
+		}
+
+		if _, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo); err == nil || !strings.Contains(err.Error(), "total size exceeds limit") {
+			t.Fatalf("expected total size limit error, got: %v", err)
+		}
+	})
+
+	t.Run("cancelled_context_fails_closed", func(t *testing.T) {
+		repo := initRepo(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		if _, err := collectDangerousGitConfigOverrides(ctx, repo, repo); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled error, got: %v", err)
+		}
+	})
+
+	t.Run("commondir_fifo_fails_closed", func(t *testing.T) {
+		repo := initRepo(t)
+		commondirPath := filepath.Join(repo, ".git", "commondir")
+		if err := syscall.Mkfifo(commondirPath, 0600); err != nil {
+			t.Fatalf("mkfifo failed: %v", err)
+		}
+
+		start := time.Now()
+		res := runCodeExec(ExecRequest{
+			Cwd:            repo,
+			ConfiguredRoot: repo,
+			ReadOnly:       true,
+			TimeoutMs:      500,
+			Code:           `print(git.status())`,
+		})
+		if res.Error == "" || !strings.Contains(res.Error, "not a regular file") {
+			t.Fatalf("expected non-regular file error on commondir FIFO, got: %q", res.Error)
+		}
+		if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+			t.Fatalf("expected fast fail-closed on commondir FIFO, took %v", elapsed)
+		}
+	})
+
+	t.Run("dotgit_pointer_fifo_fails_closed", func(t *testing.T) {
+		ws := t.TempDir()
+		dotGit := filepath.Join(ws, ".git")
+		if err := syscall.Mkfifo(dotGit, 0600); err != nil {
+			t.Fatalf("mkfifo failed: %v", err)
+		}
+
+		start := time.Now()
+		res := runCodeExec(ExecRequest{
+			Cwd:            ws,
+			ConfiguredRoot: ws,
+			ReadOnly:       true,
+			TimeoutMs:      500,
+			Code:           `print(git.status())`,
+		})
+		if res.Error == "" || !strings.Contains(res.Error, "not a regular file") {
+			t.Fatalf("expected non-regular file error on .git FIFO, got: %q", res.Error)
+		}
+		if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+			t.Fatalf("expected fast fail-closed on .git FIFO, took %v", elapsed)
+		}
+	})
 }
