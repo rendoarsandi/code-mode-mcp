@@ -289,8 +289,9 @@ func TestComputeNetDiffsBoundedRead(t *testing.T) {
 		t.Fatalf("stageWrite failed: %v", err)
 	}
 
-	// Simulate the committed file on disk growing past 64 MiB before computeNetDiffs runs.
+	// Simulate a shell command growing the committed file on disk past 64 MiB before computeNetDiffs runs.
 	createSparseFile(t, target, 80<<20)
+	sb.invalidateCommittedData()
 
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)

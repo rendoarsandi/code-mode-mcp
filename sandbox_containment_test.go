@@ -573,7 +573,7 @@ func TestRunCodeExecGitCoreWorktreeContainment(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(wsDir, ".git"), []byte(gitFileContent), 0644); err != nil {
 			t.Fatal(err)
 		}
-		assertRejected(t, wsDir, "resolves outside workspace root")
+		assertRejected(t, wsDir, "escapes workspace root")
 	})
 
 	t.Run("untrusted_dotgit_symlink_pointing_outside_workspace", func(t *testing.T) {
@@ -595,7 +595,7 @@ func TestRunCodeExecGitCoreWorktreeContainment(t *testing.T) {
 		if err := os.Symlink(filepath.Join(outsideRepo, ".git"), filepath.Join(wsDir, ".git")); err != nil {
 			t.Fatal(err)
 		}
-		assertRejected(t, wsDir, "resolves outside workspace root")
+		assertRejected(t, wsDir, "escapes workspace root")
 	})
 
 	t.Run("valid_in_workspace_core_worktree_allowed", func(t *testing.T) {
