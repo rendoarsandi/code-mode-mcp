@@ -3,12 +3,17 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"io"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/dop251/goja"
 )
@@ -33,6 +38,218 @@ type zipGrepHit struct {
 	Text  string `json:"text"`
 }
 
+type zipEntryOutcome uint8
+
+const (
+	zipEntryScanned zipEntryOutcome = iota
+	zipEntrySkippedLarge
+	zipEntrySkippedBinary
+)
+
+type zipGrepCandidate struct {
+	file                *zip.File
+	name                string
+	headerSkippedBefore int
+}
+
+func zipCtxErr(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Err()
+}
+
+func grepZipArchive(
+	ctx context.Context,
+	zr *zip.ReadCloser,
+	re *regexp.Regexp,
+	includeGlob compiledGlob,
+	ignoreGlobs compiledGlobSet,
+	maxCount int,
+	includeBinary bool,
+) ([]zipGrepHit, bool, int, int, error) {
+	pendingHeaderSkipped := 0
+	candidates := make([]zipGrepCandidate, 0, len(zr.File))
+	for _, f := range zr.File {
+		if err := zipCtxErr(ctx); err != nil {
+			return nil, false, 0, 0, err
+		}
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		name := filepath.ToSlash(f.Name)
+		if ignoreGlobs.match(name) {
+			continue
+		}
+		if !includeGlob.match(name) {
+			continue
+		}
+		if f.UncompressedSize64 > uint64(defaultZipMaxReadBytes) {
+			pendingHeaderSkipped++
+			continue
+		}
+		candidates = append(candidates, zipGrepCandidate{
+			file:                f,
+			name:                name,
+			headerSkippedBefore: pendingHeaderSkipped,
+		})
+		pendingHeaderSkipped = 0
+	}
+	trailingHeaderSkipped := pendingHeaderSkipped
+
+	n := len(candidates)
+	if n == 0 {
+		return []zipGrepHit{}, false, trailingHeaderSkipped, 0, nil
+	}
+
+	target := 0
+	if maxCount > 0 {
+		target = maxCount + 1
+	}
+
+	perEntry := make([][]zipGrepHit, n)
+	outcomes := make([]zipEntryOutcome, n)
+
+	process := func(idx int) int {
+		if zipCtxErr(ctx) != nil {
+			return 0
+		}
+		cand := candidates[idx]
+		data, exceeded, err := readZipFileLimited(cand.file, defaultZipMaxReadBytes)
+		if err != nil {
+			return 0
+		}
+		if exceeded {
+			outcomes[idx] = zipEntrySkippedLarge
+			return 0
+		}
+		if !includeBinary && bytes.IndexByte(data, 0) != -1 {
+			outcomes[idx] = zipEntrySkippedBinary
+			return 0
+		}
+
+		var local []zipGrepHit
+		lineIdx := 0
+		rem := data
+		for {
+			nl := bytes.IndexByte(rem, '\n')
+			var lineBytes []byte
+			if nl >= 0 {
+				lineBytes = rem[:nl]
+			} else {
+				lineBytes = rem
+			}
+			if re.Match(lineBytes) {
+				trimmed := strings.TrimSpace(string(lineBytes))
+				if len(trimmed) > 200 {
+					trimmed = trimmed[:200] + "..."
+				}
+				local = append(local, zipGrepHit{
+					Entry: cand.name,
+					Line:  lineIdx + 1,
+					Text:  trimmed,
+				})
+				if target > 0 && len(local) >= target {
+					break
+				}
+			}
+			if nl < 0 {
+				break
+			}
+			rem = rem[nl+1:]
+			lineIdx++
+		}
+		perEntry[idx] = local
+		return len(local)
+	}
+
+	if n <= 4 {
+		total := 0
+		for i := range n {
+			if zipCtxErr(ctx) != nil {
+				break
+			}
+			total += process(i)
+			if target > 0 && total >= target {
+				break
+			}
+		}
+	} else {
+		workers := min(max(runtime.NumCPU(), 2), 8, n)
+		waveSize := workers
+		maxWaveSize := min(workers*32, n)
+		counts := make([]int, maxWaveSize)
+		total := 0
+
+		for start := 0; start < n && zipCtxErr(ctx) == nil; {
+			end := min(start+waveSize, n)
+			waveLen := end - start
+			clear(counts[:waveLen])
+
+			waveWorkers := min(workers, waveLen)
+
+			var next atomic.Int64
+			var wg sync.WaitGroup
+			wg.Add(waveWorkers)
+			for range waveWorkers {
+				go func() {
+					defer wg.Done()
+					for {
+						offset := int(next.Add(1) - 1)
+						if offset >= waveLen || zipCtxErr(ctx) != nil {
+							return
+						}
+						counts[offset] = process(start + offset)
+					}
+				}()
+			}
+			wg.Wait()
+
+			for j := range waveLen {
+				total += counts[j]
+			}
+			if target > 0 && total >= target {
+				break
+			}
+
+			start = end
+			if waveSize < maxWaveSize {
+				waveSize *= 2
+				if waveSize > maxWaveSize {
+					waveSize = maxWaveSize
+				}
+			}
+		}
+	}
+
+	if err := zipCtxErr(ctx); err != nil {
+		return nil, false, 0, 0, err
+	}
+
+	hits, truncated := flattenSearchResults(perEntry, maxCount)
+	skippedLarge := 0
+	skippedBinary := 0
+	seenHits := 0
+	for i, cand := range candidates {
+		skippedLarge += cand.headerSkippedBefore
+		switch outcomes[i] {
+		case zipEntrySkippedLarge:
+			skippedLarge++
+		case zipEntrySkippedBinary:
+			skippedBinary++
+		}
+		if truncated && seenHits+len(perEntry[i]) > maxCount {
+			break
+		}
+		seenHits += len(perEntry[i])
+	}
+	if !truncated {
+		skippedLarge += trailingHeaderSkipped
+	}
+
+	return hits, truncated, skippedLarge, skippedBinary, nil
+}
+
 func readZipFileLimited(f *zip.File, maxBytes int) ([]byte, bool, error) {
 	rc, err := f.Open()
 	if err != nil {
@@ -40,10 +257,17 @@ func readZipFileLimited(f *zip.File, maxBytes int) ([]byte, bool, error) {
 	}
 	defer rc.Close()
 
-	data, err := io.ReadAll(io.LimitReader(rc, int64(maxBytes)+1))
-	if err != nil {
+	limit := int64(maxBytes) + 1
+	var buf bytes.Buffer
+	if f.UncompressedSize64 > 0 && maxBytes > 0 {
+		const maxHint = 64 * 1024
+		hint := min(f.UncompressedSize64, uint64(maxBytes), uint64(maxHint)) + bytes.MinRead
+		buf.Grow(int(hint))
+	}
+	if _, err := buf.ReadFrom(io.LimitReader(rc, limit)); err != nil {
 		return nil, false, err
 	}
+	data := buf.Bytes()
 	if len(data) > maxBytes {
 		return nil, true, nil
 	}
@@ -309,62 +533,9 @@ func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 
 			includeGlob := compileGlob(opts.globPat)
 			ignoreGlobs := compileGlobSet(opts.ignore)
-			hits := make([]zipGrepHit, 0, 32)
-			truncated := false
-			skippedLarge := 0
-			skippedBinary := 0
-
-			for _, f := range zr.File {
-				if sb.ctx.Err() != nil {
-					panic(vm.NewGoError(sb.ctx.Err()))
-				}
-				if f.FileInfo().IsDir() {
-					continue
-				}
-				name := filepath.ToSlash(f.Name)
-				if ignoreGlobs.match(name) {
-					continue
-				}
-				if !includeGlob.match(name) {
-					continue
-				}
-				if f.UncompressedSize64 > uint64(defaultZipMaxReadBytes) {
-					skippedLarge++
-					continue
-				}
-				data, exceeded, err := readZipFileLimited(f, defaultZipMaxReadBytes)
-				if err != nil {
-					continue
-				}
-				if exceeded {
-					skippedLarge++
-					continue
-				}
-				if !includeBinary && bytes.IndexByte(data, 0) != -1 {
-					skippedBinary++
-					continue
-				}
-				lines := strings.Split(string(data), "\n")
-				for li, line := range lines {
-					if re.MatchString(line) {
-						if len(hits) >= opts.maxCount {
-							truncated = true
-							break
-						}
-						trimmed := strings.TrimSpace(line)
-						if len(trimmed) > 200 {
-							trimmed = trimmed[:200] + "..."
-						}
-						hits = append(hits, zipGrepHit{
-							Entry: name,
-							Line:  li + 1,
-							Text:  trimmed,
-						})
-					}
-				}
-				if truncated {
-					break
-				}
+			hits, truncated, skippedLarge, skippedBinary, err := grepZipArchive(sb.ctx, zr, re, includeGlob, ignoreGlobs, opts.maxCount, includeBinary)
+			if err != nil {
+				panic(vm.NewGoError(err))
 			}
 
 			props := map[string]any{"truncated": truncated}
