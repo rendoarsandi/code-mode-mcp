@@ -294,6 +294,7 @@ type sandbox struct {
 	originalOrder   []string
 	absByRel        map[string]string
 	committedOnDisk map[string]bool
+	committedData   map[string][]byte
 	staged          map[string][]byte
 	stagedOrder     []string
 	netDiffCache    map[string]cachedNetDiff
@@ -499,6 +500,10 @@ func (s *sandbox) checkWriteAllowed(abs, rel string) error {
 	return nil
 }
 
+func (s *sandbox) invalidateCommittedData() {
+	s.committedData = nil
+}
+
 func (s *sandbox) writeContainedFile(abs string, data []byte) error {
 	resolvedAbs, resolvedRel, err := s.resolvePath(abs)
 	if err != nil {
@@ -520,6 +525,25 @@ func (s *sandbox) writeContainedFile(abs string, data []byte) error {
 	return os.WriteFile(resolvedAbs, data, 0644)
 }
 
+func (s *sandbox) writeResolvedFile(resolvedAbs string, data []byte) error {
+	err := os.WriteFile(resolvedAbs, data, 0644)
+	if err == nil || !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(resolvedAbs), 0755); err != nil {
+		return err
+	}
+	var resolvedRel string
+	resolvedAbs, resolvedRel, err = s.resolvePath(resolvedAbs)
+	if err != nil {
+		return err
+	}
+	if err := s.checkWriteAllowed(resolvedAbs, resolvedRel); err != nil {
+		return err
+	}
+	return os.WriteFile(resolvedAbs, data, 0644)
+}
+
 func (s *sandbox) stageWrite(abs, rel string, data []byte) error {
 	if err := s.checkWriteAllowed(abs, rel); err != nil {
 		return err
@@ -527,21 +551,42 @@ func (s *sandbox) stageWrite(abs, rel string, data []byte) error {
 	if _, _, err := s.resolvePath(abs); err != nil {
 		return err
 	}
-	s.recordOriginal(abs, rel)
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	return s.stageWriteResolved(abs, rel, cp, nil, false)
+}
+
+// stageWriteResolved stages or writes a file whose path was already resolved and
+// checked for write permission in the current synchronous host call.
+// When hasOrig is true, origData is stored directly as the original snapshot if
+// abs has not been recorded yet, avoiding a redundant disk read and copy.
+// Callers must pass a fresh, unmutated data slice.
+func (s *sandbox) stageWriteResolved(abs, rel string, data []byte, origData []byte, hasOrig bool) error {
+	if hasOrig {
+		if _, exists := s.originals[abs]; !exists {
+			s.originals[abs] = origFileSnap{existed: true, data: origData}
+			s.originalOrder = append(s.originalOrder, rel)
+			s.absByRel[rel] = abs
+		}
+	} else {
+		s.recordOriginal(abs, rel)
+	}
 	delete(s.netDiffCache, abs)
 	if s.dryRun || s.atomic {
 		if _, exists := s.staged[abs]; !exists {
 			s.stagedOrder = append(s.stagedOrder, abs)
 		}
-		cp := make([]byte, len(data))
-		copy(cp, data)
-		s.staged[abs] = cp
+		s.staged[abs] = data
 		return nil
 	}
 	if err := s.writeContainedFile(abs, data); err != nil {
 		return err
 	}
 	s.committedOnDisk[abs] = true
+	if s.committedData == nil {
+		s.committedData = make(map[string][]byte)
+	}
+	s.committedData[abs] = data
 	return nil
 }
 
@@ -549,6 +594,13 @@ func (s *sandbox) commitStaged() error {
 	if s.dryRun || len(s.stagedOrder) == 0 {
 		return nil
 	}
+	type stagedCommit struct {
+		origAbs     string
+		resolvedAbs string
+		resolvedRel string
+		data        []byte
+	}
+	entries := make([]stagedCommit, 0, len(s.stagedOrder))
 	// Pre-flight validate all staged paths before writing anything to disk
 	// so atomic commits cannot partially materialize a bare Git repository.
 	for _, abs := range s.stagedOrder {
@@ -559,13 +611,22 @@ func (s *sandbox) commitStaged() error {
 		if err := s.checkWriteAllowed(resolvedAbs, resolvedRel); err != nil {
 			return err
 		}
+		entries = append(entries, stagedCommit{
+			origAbs:     abs,
+			resolvedAbs: resolvedAbs,
+			resolvedRel: resolvedRel,
+			data:        s.staged[abs],
+		})
 	}
-	for _, abs := range s.stagedOrder {
-		data := s.staged[abs]
-		if err := s.writeContainedFile(abs, data); err != nil {
+	if s.committedData == nil {
+		s.committedData = make(map[string][]byte, len(entries))
+	}
+	for _, entry := range entries {
+		if err := s.writeResolvedFile(entry.resolvedAbs, entry.data); err != nil {
 			return err
 		}
-		s.committedOnDisk[abs] = true
+		s.committedOnDisk[entry.origAbs] = true
+		s.committedData[entry.origAbs] = entry.data
 	}
 	s.staged = make(map[string][]byte)
 	s.stagedOrder = nil
@@ -612,6 +673,7 @@ func (s *sandbox) revertAll() (int, error) {
 	s.originalOrder = nil
 	s.absByRel = make(map[string]string)
 	s.committedOnDisk = make(map[string]bool)
+	s.invalidateCommittedData()
 	s.netDiffCache = make(map[string]cachedNetDiff)
 	s.diffBytes = 0
 	return reverted, firstErr
@@ -631,9 +693,13 @@ func (s *sandbox) computeNetDiffs(committedOnly bool) (edited []string, diffs []
 		if !committedOnly {
 			if stData, ok := s.staged[abs]; ok {
 				curBytes = stData
+			} else if cmData, ok := s.committedData[abs]; ok {
+				curBytes = cmData
 			} else {
 				curBytes, _ = os.ReadFile(abs)
 			}
+		} else if cmData, ok := s.committedData[abs]; ok {
+			curBytes = cmData
 		} else {
 			curBytes, _ = os.ReadFile(abs)
 		}
@@ -2060,6 +2126,7 @@ func (s *sandbox) runShellCommand(cmdStr, stdinStr string) (code int, stdout str
 	if err := s.commitStaged(); err != nil {
 		return -1, "", "", false, err
 	}
+	s.invalidateCommittedData()
 	code, stdout, stderr, timedOut = runShellCmdRaw(s.ctx, s.root, cmdStr, stdinStr)
 	return code, stdout, stderr, timedOut, nil
 }
@@ -2069,6 +2136,7 @@ func (s *sandbox) execShellWithDetach(cmdStr, stdinStr string, detachAfterMs int
 		if err := s.commitStaged(); err != nil {
 			return false, nil, -1, "", "", false, err
 		}
+		s.invalidateCommittedData()
 		return globalJobs.RunWithDetach(s.ctx, s.root, cmdStr, stdinStr, detachAfterMs)
 	}
 	code, stdout, stderr, timedOut, err = s.runShellCommand(cmdStr, stdinStr)
@@ -2781,6 +2849,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 		originals:       make(map[string]origFileSnap),
 		absByRel:        make(map[string]string),
 		committedOnDisk: make(map[string]bool),
+		committedData:   make(map[string][]byte),
 		staged:          make(map[string][]byte),
 		netDiffCache:    make(map[string]cachedNetDiff),
 		ctx:             ctx,
@@ -3813,7 +3882,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			}
 
 			newBytes := []byte(curText)
-			if err := sb.stageWrite(abs, rel, newBytes); err != nil {
+			if err := sb.stageWriteResolved(abs, rel, newBytes, data, true); err != nil {
 				panic(vm.NewGoError(err))
 			}
 			sb.ledger.recordStep(fmt.Sprintf("fs.edit(%q)", rel))
@@ -3906,7 +3975,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				return vm.ToValue(map[string]any{"ok": true, "changed": false, "file": rel, "dryRun": sb.dryRun})
 			}
 			newBytes := []byte(newText)
-			if err := sb.stageWrite(abs, rel, newBytes); err != nil {
+			if err := sb.stageWriteResolved(abs, rel, newBytes, data, true); err != nil {
 				panic(vm.NewGoError(err))
 			}
 			sb.ledger.recordStep(fmt.Sprintf("fs.editLines(%q)", rel))
@@ -3933,7 +4002,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				panic(vm.NewGoError(err))
 			}
 			content := call.Arguments[1].String()
-			if err := sb.stageWrite(abs, rel, []byte(content)); err != nil {
+			if err := sb.stageWriteResolved(abs, rel, []byte(content), nil, false); err != nil {
 				panic(vm.NewGoError(err))
 			}
 			sb.ledger.recordStep(fmt.Sprintf("fs.write(%q)", rel))
@@ -4379,6 +4448,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				if err := sb.commitStaged(); err != nil {
 					panic(vm.NewGoError(err))
 				}
+				sb.invalidateCommittedData()
 				rawResults := runParallelCommands(sb.ctx, sb.root, cmds, opts.stdin)
 				sb.ledger.recordStep(fmt.Sprintf("sh.parallel(%d cmds)", len(cmds)))
 				outArr := make([]goja.Value, len(rawResults))
@@ -4417,6 +4487,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				if err := sb.commitStaged(); err != nil {
 					panic(vm.NewGoError(err))
 				}
+				sb.invalidateCommittedData()
 				rawResults := runParallelCommands(sb.ctx, sb.root, cmds, opts.stdin)
 				results := make([]map[string]any, len(rawResults))
 				passedCount, failedCount := 0, 0
@@ -4458,6 +4529,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				if err := sb.commitStaged(); err != nil {
 					panic(vm.NewGoError(err))
 				}
+				sb.invalidateCommittedData()
 				cmdStr := call.Arguments[0].String()
 				job, err := globalJobs.Spawn(sb.root, cmdStr, stdinStr)
 				if err != nil {

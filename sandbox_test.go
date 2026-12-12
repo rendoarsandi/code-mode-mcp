@@ -1545,3 +1545,205 @@ func TestReadAndReadLinesClampingEdgeCases(t *testing.T) {
 		}
 	}
 }
+
+func TestFsEditFollowedByShellRunReportsPostShellNetDiff(t *testing.T) {
+	cases := []struct {
+		name string
+		code string
+	}{
+		{
+			name: "sh.run",
+			code: `
+				fs.edit("target.txt", "beta", "BETA_EDIT");
+				const r = sh.run("printf 'alpha\\nSHELL_MOD\\ngamma\\n' > target.txt");
+				if (r.code !== 0) throw new Error("sh.run failed: " + r.stderr);
+			`,
+		},
+		{
+			name: "sh.parallel",
+			code: `
+				fs.edit("target.txt", "beta", "BETA_EDIT");
+				const r = sh.parallel(["printf 'alpha\\nSHELL_MOD\\ngamma\\n' > target.txt"]);
+				if (r[0].code !== 0) throw new Error("sh.parallel failed: " + r[0].stderr);
+			`,
+		},
+		{
+			name: "sh.checkAll",
+			code: `
+				fs.edit("target.txt", "beta", "BETA_EDIT");
+				const r = sh.checkAll(["printf 'alpha\\nSHELL_MOD\\ngamma\\n' > target.txt"]);
+				if (!r.ok) throw new Error("sh.checkAll failed");
+			`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := t.TempDir()
+			if err := os.WriteFile(filepath.Join(ws, "target.txt"), []byte("alpha\nbeta\ngamma\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			allowShell := true
+			res := runCodeExec(ExecRequest{
+				Cwd:        ws,
+				AllowShell: &allowShell,
+				DiffMode:   "full",
+				Code:       tc.code,
+			})
+			if res.Error != "" {
+				t.Fatalf("unexpected error: %s", res.Error)
+			}
+			if len(res.EditedFiles) != 1 || res.EditedFiles[0] != "target.txt" {
+				t.Fatalf("unexpected EditedFiles: %#v", res.EditedFiles)
+			}
+			if len(res.Diffs) != 1 {
+				t.Fatalf("expected 1 diff, got %d: %#v", len(res.Diffs), res.Diffs)
+			}
+			if !strings.Contains(res.Diffs[0], "+SHELL_MOD") || !strings.Contains(res.Diffs[0], "-beta") {
+				t.Fatalf("expected post-shell net diff with +SHELL_MOD and -beta, got:\n%s", res.Diffs[0])
+			}
+			if strings.Contains(res.Diffs[0], "BETA_EDIT") {
+				t.Fatalf("diff should reflect post-shell disk bytes, not stale pre-shell edit:\n%s", res.Diffs[0])
+			}
+		})
+	}
+}
+
+func TestFsEditSameFileTwiceInAtomicRun(t *testing.T) {
+	ws := t.TempDir()
+	orig := "line1\nline2\nline3\n"
+	target := filepath.Join(ws, "repeat.txt")
+	if err := os.WriteFile(target, []byte(orig), 0644); err != nil {
+		t.Fatal(err)
+	}
+	allowShell := false
+	res := runCodeExec(ExecRequest{
+		Cwd:        ws,
+		AllowShell: &allowShell,
+		DiffMode:   "full",
+		Code: `
+			const e1 = fs.edit("repeat.txt", "line1", "LINE1");
+			const e2 = fs.edit("repeat.txt", "line3", "LINE3");
+			({ e1Changed: e1.changed, e2Changed: e2.changed });
+		`,
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected error: %s", res.Error)
+	}
+	gotDisk, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotDisk) != "LINE1\nline2\nLINE3\n" {
+		t.Fatalf("unexpected disk content: %q", string(gotDisk))
+	}
+	if len(res.EditedFiles) != 1 || res.EditedFiles[0] != "repeat.txt" {
+		t.Fatalf("unexpected EditedFiles: %#v", res.EditedFiles)
+	}
+	if len(res.Diffs) != 1 {
+		t.Fatalf("expected 1 net diff, got %d: %#v", len(res.Diffs), res.Diffs)
+	}
+	diff := res.Diffs[0]
+	for _, want := range []string{"-line1", "+LINE1", "-line3", "+LINE3"} {
+		if !strings.Contains(diff, want) {
+			t.Fatalf("expected net diff to contain %q, got:\n%s", want, diff)
+		}
+	}
+}
+
+func setupBulk50KBWorkspace(tb testing.TB, count int) (string, []string) {
+	tb.Helper()
+	ws := tb.TempDir()
+	dir := filepath.Join(ws, "a", "b", "c", "d")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		tb.Fatal(err)
+	}
+	// ~50 KB file with a marker on line 2.
+	line := strings.Repeat("x", 99) + "\n"
+	body := "header\nMARKER_A\n" + strings.Repeat(line, 500)
+	rels := make([]string, count)
+	for i := range count {
+		rel := fmt.Sprintf("a/b/c/d/file_%02d.txt", i)
+		rels[i] = rel
+		if err := os.WriteFile(filepath.Join(ws, filepath.FromSlash(rel)), []byte(body), 0644); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	return ws, rels
+}
+
+func benchmarkCodeExecFsEditBulk(b *testing.B, count int) {
+	ws, rels := setupBulk50KBWorkspace(b, count)
+	allowShell := false
+	buildCode := func(from, to string) string {
+		var sb strings.Builder
+		for _, rel := range rels {
+			fmt.Fprintf(&sb, "fs.edit(%q, %q, %q);\n", rel, from, to)
+		}
+		return sb.String()
+	}
+	codeAtoB := buildCode("MARKER_A", "MARKER_B")
+	codeBtoA := buildCode("MARKER_B", "MARKER_A")
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		code := codeAtoB
+		if i%2 == 1 {
+			code = codeBtoA
+		}
+		res := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &allowShell,
+			Code:       code,
+		})
+		if res.Error != "" {
+			b.Fatalf("runCodeExec failed: %s", res.Error)
+		}
+		if len(res.EditedFiles) != count {
+			b.Fatalf("expected %d edited files, got %d", count, len(res.EditedFiles))
+		}
+	}
+}
+
+func BenchmarkCodeExecFsEdit_10x50KB(b *testing.B) {
+	benchmarkCodeExecFsEditBulk(b, 10)
+}
+
+func BenchmarkCodeExecFsEdit_50x50KB(b *testing.B) {
+	benchmarkCodeExecFsEditBulk(b, 50)
+}
+
+func BenchmarkCodeExecFsEditLines_10x50KB(b *testing.B) {
+	ws, rels := setupBulk50KBWorkspace(b, 10)
+	allowShell := false
+	buildCode := func(rep string) string {
+		var sb strings.Builder
+		for _, rel := range rels {
+			fmt.Fprintf(&sb, "fs.editLines(%q, 2, 2, %q);\n", rel, rep)
+		}
+		return sb.String()
+	}
+	codeA := buildCode("MARKER_B")
+	codeB := buildCode("MARKER_A")
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		code := codeA
+		if i%2 == 1 {
+			code = codeB
+		}
+		res := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &allowShell,
+			Code:       code,
+		})
+		if res.Error != "" {
+			b.Fatalf("runCodeExec failed: %s", res.Error)
+		}
+		if len(res.EditedFiles) != 10 {
+			b.Fatalf("expected 10 edited files, got %d", len(res.EditedFiles))
+		}
+	}
+}
