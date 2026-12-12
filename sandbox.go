@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"math"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -1358,7 +1360,111 @@ const (
 	maxGitModulesWalkDepth   = 16
 	maxGitModulesEntries     = 4096
 	maxGitModulesConfigFiles = 256
+	maxGitConfigFileBytes    = 256 * 1024
+	maxGitConfigTotalBytes   = 1024 * 1024
 )
+
+func canonicalizeGitBoundary(boundaryRoot string) (string, error) {
+	if boundaryRoot == "" {
+		return "", nil
+	}
+	resolved, err := safepath.ResolveCanonicalPath(boundaryRoot)
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve git boundary root %q: %w", boundaryRoot, err)
+	}
+	return resolved, nil
+}
+
+// readBoundedGitConfigFile safely reads a git config or metadata file without
+// blocking on FIFOs, escaping canonicalBoundary, or exceeding per-file or
+// shared total byte limits. Missing files within canonicalBoundary return
+// os.ErrNotExist so callers can ignore optional targets like include.path.
+func readBoundedGitConfigFile(ctx context.Context, path, canonicalBoundary string, maxFileBytes int64, remainingTotal *int64) ([]byte, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	resolved, err := safepath.ResolveCanonicalPath(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve git config path %q: %w", path, err)
+	}
+	if canonicalBoundary != "" && !isWithinRoot(canonicalBoundary, resolved) {
+		return nil, fmt.Errorf("git config path %q escapes workspace root %q", path, canonicalBoundary)
+	}
+
+	linfo, err := os.Lstat(resolved)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("failed to stat git config path %q: %w", path, err)
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("git config path %q is not a regular file", path)
+	}
+	if maxFileBytes > 0 && linfo.Size() > maxFileBytes {
+		return nil, fmt.Errorf("git config file %q exceeds size limit (%d bytes)", path, maxFileBytes)
+	}
+
+	f, err := os.OpenFile(resolved, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("failed to open git config path %q: %w", path, err)
+	}
+	defer f.Close()
+
+	finfo, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("failed to stat open git config file %q: %w", path, err)
+	}
+	if !finfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("git config path %q is not a regular file", path)
+	}
+
+	limit := maxFileBytes
+	if remainingTotal != nil {
+		if *remainingTotal <= 0 {
+			return nil, fmt.Errorf("git config total size exceeds limit (%d bytes) at %q", maxGitConfigTotalBytes, path)
+		}
+		if limit <= 0 || *remainingTotal < limit {
+			limit = *remainingTotal
+		}
+	}
+
+	lr := io.LimitReader(f, limit+1)
+	var buf bytes.Buffer
+	chunk := make([]byte, 32*1024)
+	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		n, rerr := lr.Read(chunk)
+		if n > 0 {
+			buf.Write(chunk[:n])
+			if limit > 0 && int64(buf.Len()) > limit {
+				if remainingTotal != nil && int64(buf.Len()) > *remainingTotal {
+					return nil, fmt.Errorf("git config total size exceeds limit (%d bytes) at %q", maxGitConfigTotalBytes, path)
+				}
+				return nil, fmt.Errorf("git config file %q exceeds size limit (%d bytes)", path, maxFileBytes)
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return nil, fmt.Errorf("failed to read git config path %q: %w", path, rerr)
+		}
+	}
+	if remainingTotal != nil {
+		*remainingTotal -= int64(buf.Len())
+	}
+	return buf.Bytes(), nil
+}
 
 func collectGitModulesConfigPaths(modulesDir string, seen map[string]bool, remainingFiles int) []string {
 	if remainingFiles <= 0 {
@@ -1428,8 +1534,23 @@ func collectGitModulesConfigPaths(modulesDir string, seen map[string]bool, remai
 	return out
 }
 
-func gitDirConfigPaths(gitDir string) []string {
+func gitDirConfigPathsContext(ctx context.Context, gitDir, canonicalBoundary string, remainingTotal *int64) ([]string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	cleanGitDir := filepath.Clean(gitDir)
+	if canonicalBoundary != "" {
+		resolvedGitDir, err := safepath.ResolveCanonicalPath(cleanGitDir)
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve git directory %q: %w", gitDir, err)
+		}
+		if !isWithinRoot(canonicalBoundary, resolvedGitDir) {
+			return nil, fmt.Errorf("git directory %q escapes workspace root %q", gitDir, canonicalBoundary)
+		}
+		cleanGitDir = resolvedGitDir
+	}
 	var paths []string
 	seen := make(map[string]bool)
 	addPath := func(p string) {
@@ -1442,7 +1563,12 @@ func gitDirConfigPaths(gitDir string) []string {
 
 	addPath(filepath.Join(cleanGitDir, "config"))
 	commonDir := ""
-	if commondirBytes, err := os.ReadFile(filepath.Join(cleanGitDir, "commondir")); err == nil {
+	commondirBytes, err := readBoundedGitConfigFile(ctx, filepath.Join(cleanGitDir, "commondir"), canonicalBoundary, maxGitConfigFileBytes, remainingTotal)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	} else {
 		commonRel := strings.TrimSpace(string(commondirBytes))
 		if commonRel != "" {
 			cd := commonRel
@@ -1450,6 +1576,16 @@ func gitDirConfigPaths(gitDir string) []string {
 				cd = filepath.Join(cleanGitDir, cd)
 			}
 			commonDir = filepath.Clean(cd)
+			if canonicalBoundary != "" {
+				resolvedCommon, cerr := safepath.ResolveCanonicalPath(commonDir)
+				if cerr != nil {
+					return nil, fmt.Errorf("failed to resolve git commondir %q: %w", commonDir, cerr)
+				}
+				if !isWithinRoot(canonicalBoundary, resolvedCommon) {
+					return nil, fmt.Errorf("git commondir %q escapes workspace root %q", commonDir, canonicalBoundary)
+				}
+				commonDir = resolvedCommon
+			}
 			addPath(filepath.Join(commonDir, "config"))
 		}
 	}
@@ -1463,18 +1599,39 @@ func gitDirConfigPaths(gitDir string) []string {
 		commonModPaths := collectGitModulesConfigPaths(filepath.Join(commonDir, "modules"), seen, remaining)
 		paths = append(paths, commonModPaths...)
 	}
-	return paths
+	return paths, nil
 }
 
 func findGitConfigPaths(startDir, boundaryRoot string) []string {
+	paths, err := findGitConfigPathsContext(context.Background(), startDir, boundaryRoot, nil)
+	if err != nil {
+		return nil
+	}
+	return paths
+}
+
+func findGitConfigPathsContext(ctx context.Context, startDir, boundaryRoot string, remainingTotal *int64) ([]string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	boundary, err := canonicalizeGitBoundary(boundaryRoot)
+	if err != nil {
+		return nil, err
+	}
 	dir := filepath.Clean(startDir)
-	boundary := ""
-	if boundaryRoot != "" {
-		boundary = filepath.Clean(boundaryRoot)
+	if resolvedStart, rerr := safepath.ResolveCanonicalPath(startDir); rerr == nil {
+		dir = resolvedStart
 	}
 	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		if boundary != "" && !isWithinRoot(boundary, dir) {
-			return nil
+			return nil, nil
 		}
 		dotGit := filepath.Join(dir, ".git")
 		info, err := os.Stat(dotGit)
@@ -1482,8 +1639,13 @@ func findGitConfigPaths(startDir, boundaryRoot string) []string {
 			gitDir := ""
 			if info.IsDir() {
 				gitDir = dotGit
-			} else if info.Mode().IsRegular() {
-				if data, err := os.ReadFile(dotGit); err == nil {
+			} else {
+				data, rerr := readBoundedGitConfigFile(ctx, dotGit, boundary, maxGitConfigFileBytes, remainingTotal)
+				if rerr != nil {
+					if !errors.Is(rerr, os.ErrNotExist) {
+						return nil, rerr
+					}
+				} else {
 					line := strings.TrimSpace(string(data))
 					if strings.HasPrefix(strings.ToLower(line), "gitdir:") {
 						target := strings.TrimSpace(line[len("gitdir:"):])
@@ -1497,18 +1659,20 @@ func findGitConfigPaths(startDir, boundaryRoot string) []string {
 				}
 			}
 			if gitDir != "" {
-				return gitDirConfigPaths(gitDir)
+				return gitDirConfigPathsContext(ctx, gitDir, boundary, remainingTotal)
 			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("failed to stat %q: %w", dotGit, err)
 		}
 		if isBareGitDir(dir) {
-			return gitDirConfigPaths(dir)
+			return gitDirConfigPathsContext(ctx, dir, boundary, remainingTotal)
 		}
 		if boundary != "" && dir == boundary {
-			return nil
+			return nil, nil
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return nil
+			return nil, nil
 		}
 		dir = parent
 	}
@@ -1673,8 +1837,21 @@ func joinGitConfigContinuationLines(content string) []string {
 // so that all include chains Git can follow are scanned, while deeper chains fail closed.
 const maxGitConfigIncludeDepth = 16
 
-func collectDangerousGitConfigOverrides(startDir, boundaryRoot string) ([]gitConfigOverride, error) {
-	cfgPaths := findGitConfigPaths(startDir, boundaryRoot)
+func collectDangerousGitConfigOverrides(ctx context.Context, startDir, boundaryRoot string) ([]gitConfigOverride, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	canonicalBoundary, err := canonicalizeGitBoundary(boundaryRoot)
+	if err != nil {
+		return nil, err
+	}
+	remainingTotal := int64(maxGitConfigTotalBytes)
+	cfgPaths, err := findGitConfigPathsContext(ctx, startDir, canonicalBoundary, &remainingTotal)
+	if err != nil {
+		return nil, err
+	}
 	if len(cfgPaths) == 0 {
 		return nil, nil
 	}
@@ -1696,6 +1873,11 @@ func collectDangerousGitConfigOverrides(startDir, boundaryRoot string) ([]gitCon
 
 	var scan func(cfgPath string, depth int) error
 	scan = func(cfgPath string, depth int) error {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		absCfg := filepath.Clean(cfgPath)
 		if visited[absCfg] {
 			return nil
@@ -1705,9 +1887,12 @@ func collectDangerousGitConfigOverrides(startDir, boundaryRoot string) ([]gitCon
 		}
 		visited[absCfg] = true
 
-		data, err := os.ReadFile(absCfg)
+		data, err := readBoundedGitConfigFile(ctx, absCfg, canonicalBoundary, maxGitConfigFileBytes, &remainingTotal)
 		if err != nil {
-			return nil
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
 		}
 
 		section := ""
@@ -1836,7 +2021,7 @@ func (s *sandbox) runGit(args ...string) (string, error) {
 			ceilingDir = parent
 		}
 	}
-	dynOverrides, err := collectDangerousGitConfigOverrides(s.root, boundaryRoot)
+	dynOverrides, err := collectDangerousGitConfigOverrides(s.ctx, s.root, boundaryRoot)
 	if err != nil {
 		return "", err
 	}
