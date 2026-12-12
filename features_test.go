@@ -3,6 +3,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -1057,7 +1058,7 @@ func TestGitConfigParserEdgeCases(t *testing.T) {
 	if err := os.WriteFile(cfgPath, append(cfgBytes, []byte(extra)...), 0644); err != nil {
 		t.Fatal(err)
 	}
-	overrides, err := collectDangerousGitConfigOverrides(repo, repo)
+	overrides, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo)
 	if err != nil {
 		t.Fatalf("collectDangerousGitConfigOverrides failed: %v", err)
 	}
