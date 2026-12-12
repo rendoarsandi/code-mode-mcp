@@ -675,6 +675,123 @@ func TestFormatDiffAutoLargeRewriteAllocs(t *testing.T) {
 	}
 }
 
+func TestFormatDiffAndFormatDiffForEditParity(t *testing.T) {
+	modes := []string{"none", "stat", "compact", "full", "auto"}
+
+	longOld := "prefix\n" + strings.Repeat("a", 400) + "\nsuffix\n"
+	longNew := "prefix\n" + strings.Repeat("b", 400) + "\nsuffix\n"
+
+	largeBase := makeNumberedLines(40, "line")
+	largeEdited := append([]string(nil), largeBase...)
+	for i := range 30 {
+		largeEdited = append(largeEdited, fmt.Sprintf("extra %d", i))
+	}
+
+	cases := []struct {
+		name           string
+		oldText        string
+		newText        string
+		startDiffBytes int
+		expectCache    bool // for auto mode with canCache=true
+		expectCompact  bool // for auto mode with canCache=true
+	}{
+		{
+			name:        "identical",
+			oldText:     "alpha\nbeta\ngamma\n",
+			newText:     "alpha\nbeta\ngamma\n",
+			expectCache: false,
+		},
+		{
+			name:          "small_edit_within_budget",
+			oldText:       "alpha\nbeta\ngamma\n",
+			newText:       "alpha\nBETA\ngamma\n",
+			expectCache:   true,
+			expectCompact: true,
+		},
+		{
+			name:           "small_edit_exceeds_3200_budget",
+			oldText:        longOld,
+			newText:        longNew,
+			startDiffBytes: 2500,
+			expectCache:    true,
+			expectCompact:  true,
+		},
+		{
+			name:           "at_2600_budget_ceiling",
+			oldText:        "alpha\nbeta\ngamma\n",
+			newText:        "alpha\nBETA\ngamma\n",
+			startDiffBytes: 2600,
+			expectCache:    true,
+			expectCompact:  false,
+		},
+		{
+			name:          "large_edit_over_25_lines",
+			oldText:       strings.Join(largeBase, "\n"),
+			newText:       strings.Join(largeEdited, "\n"),
+			expectCache:   true,
+			expectCompact: false,
+		},
+	}
+
+	for _, tc := range cases {
+		for _, mode := range modes {
+			t.Run(tc.name+"_"+mode, func(t *testing.T) {
+				const abs = "/tmp/parity.txt"
+				const rel = "parity.txt"
+				oldBytes := []byte(tc.oldText)
+				newBytes := []byte(tc.newText)
+
+				sbPlain := &sandbox{
+					diffMode:  mode,
+					diffBytes: tc.startDiffBytes,
+				}
+				gotPlain := sbPlain.formatDiff(rel, tc.oldText, tc.newText)
+
+				sbUncached := &sandbox{
+					diffMode:  mode,
+					diffBytes: tc.startDiffBytes,
+				}
+				gotUncached := sbUncached.formatDiffForEdit(abs, rel, oldBytes, tc.oldText, newBytes, tc.newText)
+
+				sbCached := &sandbox{
+					diffMode:  mode,
+					diffBytes: tc.startDiffBytes,
+					originals: map[string]origFileSnap{
+						abs: {existed: true, data: append([]byte(nil), oldBytes...)},
+					},
+				}
+				gotCached := sbCached.formatDiffForEdit(abs, rel, oldBytes, tc.oldText, newBytes, tc.newText)
+
+				if gotUncached != gotPlain {
+					t.Fatalf("mode=%s uncached output mismatch:\ngot:\n%q\nwant:\n%q", mode, gotUncached, gotPlain)
+				}
+				if gotCached != gotPlain {
+					t.Fatalf("mode=%s cached output mismatch:\ngot:\n%q\nwant:\n%q", mode, gotCached, gotPlain)
+				}
+				if sbUncached.diffBytes != sbPlain.diffBytes {
+					t.Fatalf("mode=%s uncached diffBytes mismatch: got %d, want %d", mode, sbUncached.diffBytes, sbPlain.diffBytes)
+				}
+				if sbCached.diffBytes != sbPlain.diffBytes {
+					t.Fatalf("mode=%s cached diffBytes mismatch: got %d, want %d", mode, sbCached.diffBytes, sbPlain.diffBytes)
+				}
+				if len(sbUncached.netDiffCache) != 0 {
+					t.Fatalf("mode=%s expected no cache entry when originals missing, got %d", mode, len(sbUncached.netDiffCache))
+				}
+
+				if mode == "auto" {
+					entry, ok := sbCached.netDiffCache[abs]
+					if ok != tc.expectCache {
+						t.Fatalf("mode=auto cache presence mismatch: got ok=%v, want %v", ok, tc.expectCache)
+					}
+					if ok && entry.hasCompact != tc.expectCompact {
+						t.Fatalf("mode=auto cache hasCompact mismatch: got %v, want %v", entry.hasCompact, tc.expectCompact)
+					}
+				}
+			})
+		}
+	}
+}
+
 func BenchmarkMyers_SmallEditFarApart_2000Lines(b *testing.B) {
 	oldText, newText := makeSmallFarApartPair(2000)
 	a := strings.Split(oldText, "\n")
