@@ -24,7 +24,8 @@ const (
 	maxReadBytesPerExec  = 64 << 20 // 64 MiB per invocation
 	maxConcurrentJobs    = 8
 	maxRetainedJobs      = 32
-	maxJobOutputBytes    = 2 << 20 // 2 MiB per job stream
+	maxJobOutputBytes    = 2 << 20  // 2 MiB per job stream
+	maxGitStderrBytes    = 64 << 10 // 64 KiB for git stderr messages
 	maxParallelWorkers   = 8
 	jobTailMaxLines      = 8
 	jobTailMaxBytes      = 300
@@ -406,9 +407,10 @@ func runShellCmdRaw(ctx context.Context, cwd, cmdStr, stdinStr string) (code int
 	if stdinStr != "" {
 		cmd.Stdin = strings.NewReader(stdinStr)
 	}
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
+	outBuf := &cappedSyncBuffer{maxSize: maxJobOutputBytes}
+	errBuf := &cappedSyncBuffer{maxSize: maxJobOutputBytes}
+	cmd.Stdout = outBuf
+	cmd.Stderr = errBuf
 	runErr := cmd.Run()
 	code = 0
 	if runErr != nil {
@@ -504,6 +506,162 @@ func (b *cappedSyncBuffer) Total() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.total
+}
+
+var errStreamLinesExceeded = errors.New("stream line limit exceeded")
+
+func isStreamWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f'
+}
+
+// quotaBoundedWriter enforces a per-stream byte cap, charges execLedger.recordReadBytes
+// on each write, and optionally stops reading once maxLines lines have been buffered.
+// When a limit is exceeded, cancel is invoked immediately so the subprocess terminates.
+type quotaBoundedWriter struct {
+	mu       sync.Mutex
+	buf      bytes.Buffer
+	maxBytes int64
+	maxLines int
+	ledger   *execLedger
+	cancel   context.CancelFunc
+
+	written       int64
+	started       bool
+	newlines      int
+	quotaErr      error
+	linesExceeded bool
+}
+
+func (w *quotaBoundedWriter) chargeLocked(n int64) error {
+	if n <= 0 {
+		return nil
+	}
+	checkMaxBytesFirst := w.ledger == nil || (w.maxBytes > 0 && w.maxBytes < maxReadBytesPerExec)
+	if checkMaxBytesFirst && w.maxBytes > 0 && w.written+n > w.maxBytes {
+		w.quotaErr = formatByteLimitError(w.maxBytes)
+		if w.cancel != nil {
+			w.cancel()
+		}
+		return w.quotaErr
+	}
+	if w.ledger != nil {
+		if err := w.ledger.recordReadBytes(n); err != nil {
+			w.quotaErr = err
+			if w.cancel != nil {
+				w.cancel()
+			}
+			return w.quotaErr
+		}
+	}
+	if !checkMaxBytesFirst && w.maxBytes > 0 && w.written+n > w.maxBytes {
+		w.quotaErr = formatByteLimitError(w.maxBytes)
+		if w.cancel != nil {
+			w.cancel()
+		}
+		return w.quotaErr
+	}
+	w.written += n
+	return nil
+}
+
+func formatByteLimitError(maxBytes int64) error {
+	if maxBytes >= 1024*1024 && maxBytes%(1024*1024) == 0 {
+		return fmt.Errorf("output byte limit exceeded (%d MiB max)", maxBytes/(1024*1024))
+	}
+	return fmt.Errorf("output byte limit exceeded (%d bytes max)", maxBytes)
+}
+
+func (w *quotaBoundedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.quotaErr != nil {
+		return 0, w.quotaErr
+	}
+	if w.linesExceeded {
+		return 0, errStreamLinesExceeded
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+
+	if w.maxLines <= 0 {
+		if err := w.chargeLocked(int64(len(p))); err != nil {
+			return 0, err
+		}
+		w.buf.Write(p)
+		return len(p), nil
+	}
+
+	rem := p
+	if !w.started {
+		skip := 0
+		for skip < len(rem) && isStreamWhitespace(rem[skip]) {
+			skip++
+		}
+		if skip > 0 {
+			if err := w.chargeLocked(int64(skip)); err != nil {
+				return 0, err
+			}
+			rem = rem[skip:]
+		}
+		if len(rem) == 0 {
+			return len(p), nil
+		}
+		w.started = true
+	}
+
+	for len(rem) > 0 {
+		if w.newlines < w.maxLines {
+			idx := bytes.IndexByte(rem, '\n')
+			if idx < 0 {
+				if err := w.chargeLocked(int64(len(rem))); err != nil {
+					return 0, err
+				}
+				w.buf.Write(rem)
+				return len(p), nil
+			}
+			seg := rem[:idx+1]
+			if err := w.chargeLocked(int64(len(seg))); err != nil {
+				return 0, err
+			}
+			w.buf.Write(seg)
+			w.newlines++
+			rem = rem[idx+1:]
+			continue
+		}
+
+		// We already buffered maxLines complete lines; check if any non-whitespace
+		// content follows (meaning there are strictly more than maxLines lines).
+		for i := 0; i < len(rem); i++ {
+			if !isStreamWhitespace(rem[i]) {
+				w.linesExceeded = true
+				if w.cancel != nil {
+					w.cancel()
+				}
+				return 0, errStreamLinesExceeded
+			}
+		}
+		// Trailing whitespace only: charge against quota without buffering.
+		if err := w.chargeLocked(int64(len(rem))); err != nil {
+			return 0, err
+		}
+		return len(p), nil
+	}
+
+	return len(p), nil
+}
+
+func (w *quotaBoundedWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func (w *quotaBoundedWriter) status() (quotaErr error, linesExceeded bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.quotaErr, w.linesExceeded
 }
 
 type tailSnippet struct {

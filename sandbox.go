@@ -1802,6 +1802,11 @@ func (s *sandbox) gitBoundaryRoot() string {
 }
 
 func (s *sandbox) runGit(args ...string) (string, error) {
+	out, _, err := s.runGitWithLimit(0, args...)
+	return out, err
+}
+
+func (s *sandbox) runGitWithLimit(maxLines int, args ...string) (string, bool, error) {
 	safeArgs := []string{
 		"--no-pager",
 		"--no-optional-locks",
@@ -1838,27 +1843,50 @@ func (s *sandbox) runGit(args ...string) (string, error) {
 	}
 	dynOverrides, err := collectDangerousGitConfigOverrides(s.root, boundaryRoot)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	fullArgs := make([]string, 0, len(safeArgs)+len(args))
 	fullArgs = append(fullArgs, safeArgs...)
 	fullArgs = append(fullArgs, args...)
 
-	cmd := exec.CommandContext(s.ctx, "git", fullArgs...)
+	parentCtx := s.ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	gitCtx, cancel := context.WithCancel(parentCtx)
+	defer cancel()
+
+	cmd := exec.CommandContext(gitCtx, "git", fullArgs...)
 	cmd.Dir = s.root
 	cmd.Env = gitSafeEnv(dynOverrides, ceilingDir)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.WaitDelay = 2 * time.Second
+	stdout := &quotaBoundedWriter{
+		maxBytes: maxReadBytesPerExec,
+		maxLines: maxLines,
+		ledger:   s.ledger,
+		cancel:   cancel,
+	}
+	stderr := &cappedSyncBuffer{maxSize: maxGitStderrBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	err = cmd.Run()
+	quotaErr, linesExceeded := stdout.status()
+	if quotaErr != nil {
+		return "", false, quotaErr
+	}
+	if linesExceeded && parentCtx.Err() == nil {
+		return stdout.String(), true, nil
+	}
 	if err != nil {
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
 			msg = err.Error()
+		} else if stderr.Total() > maxGitStderrBytes {
+			msg += fmt.Sprintf(" ... [stderr truncated: showed %d/%d bytes]", maxGitStderrBytes, stderr.Total())
 		}
-		return stdout.String(), errors.New(msg)
+		return stdout.String(), false, errors.New(msg)
 	}
-	return stdout.String(), nil
+	return stdout.String(), false, nil
 }
 
 func validateGitRef(ref, fnName string) error {
@@ -2252,9 +2280,12 @@ func runGitWithPaths(vm *goja.Runtime, sb *sandbox, args []string, paths []strin
 			args = append(args, rel)
 		}
 	}
-	out, err := sb.runGit(args...)
+	out, truncated, err := sb.runGitWithLimit(maxLines, args...)
 	if err != nil {
 		panic(vm.NewGoError(err))
+	}
+	if truncated {
+		return vm.ToValue(strings.TrimSuffix(out, "\n") + fmt.Sprintf("\n... [truncated: showed %d/%d+ lines]", maxLines, maxLines+1))
 	}
 	return vm.ToValue(limitOutputLines(strings.TrimSpace(out), maxLines))
 }
