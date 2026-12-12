@@ -2,6 +2,8 @@ package main
 
 import (
 	"archive/zip"
+	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -341,6 +343,229 @@ func TestZipHelperInReadOnlyMode(t *testing.T) {
 	})
 	if resEsc.Error == "" || !strings.Contains(resEsc.Error, "escapes workspace root") {
 		t.Fatalf("expected zip workspace jail error, got: %+v", resEsc)
+	}
+}
+
+func TestZipReadAndGrepQuotaEnforcement(t *testing.T) {
+	tmp := t.TempDir()
+	zipPath := filepath.Join(tmp, "quota_test.zip")
+
+	f, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	payload := bytes.Repeat([]byte("a"), 4*1024*1024)
+	for i := 0; i < 25; i++ {
+		w, err := zw.CreateHeader(&zip.FileHeader{
+			Name:   fmt.Sprintf("entry_%02d.txt", i),
+			Method: zip.Deflate,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("zip.grep exceeds 64 MiB quota in ReadOnly", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:      tmp,
+			ReadOnly: true,
+			Code:     `zip.grep("quota_test.zip", "NO_MATCH_MARKER_XYZ")`,
+		})
+		if res.Error == "" || !strings.Contains(res.Error, "file read byte quota exceeded") {
+			t.Fatalf("expected file read byte quota exceeded error, got: %+v", res)
+		}
+	})
+
+	t.Run("zip.grep exceeds 64 MiB quota in ReadWrite", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:      tmp,
+			ReadOnly: false,
+			Code:     `zip.grep("quota_test.zip", "NO_MATCH_MARKER_XYZ")`,
+		})
+		if res.Error == "" || !strings.Contains(res.Error, "file read byte quota exceeded") {
+			t.Fatalf("expected file read byte quota exceeded error, got: %+v", res)
+		}
+	})
+
+	t.Run("repeated zip.read exceeds 64 MiB quota", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:      tmp,
+			ReadOnly: true,
+			Code:     `for (var i = 0; i < 20; i++) { zip.read("quota_test.zip", "entry_00.txt"); }`,
+		})
+		if res.Error == "" || !strings.Contains(res.Error, "file read byte quota exceeded") {
+			t.Fatalf("expected file read byte quota exceeded error, got: %+v", res)
+		}
+	})
+
+	t.Run("under quota zip.read and zip.grep succeed", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:      tmp,
+			ReadOnly: true,
+			Code: `
+				var s = zip.read("quota_test.zip", "entry_00.txt");
+				var hits = zip.grep("quota_test.zip", "NO_MATCH", "entry_00.txt");
+				({ len: s.length, hits: hits.length, truncated: hits.truncated });
+			`,
+		})
+		if res.Error != "" {
+			t.Fatalf("expected under-quota zip operations to succeed, got: %s", res.Error)
+		}
+		b, _ := json.Marshal(res.Result)
+		got := string(b)
+		if !strings.Contains(got, `"len":4194304`) || !strings.Contains(got, `"hits":0`) || !strings.Contains(got, `"truncated":false`) {
+			t.Fatalf("unexpected under-quota result: %s", got)
+		}
+	})
+}
+
+func TestZipForgedUncompressedSizeChargesQuota(t *testing.T) {
+	tmp := t.TempDir()
+	zipPath := filepath.Join(tmp, "forged.zip")
+
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	// Slightly larger than defaultZipMaxReadBytes (4 MiB) so readZipFileLimited hits exceeded=true.
+	payload := bytes.Repeat([]byte("a"), defaultZipMaxReadBytes+1024)
+	for i := 0; i < 18; i++ {
+		w, err := zw.CreateHeader(&zip.FileHeader{
+			Name:   fmt.Sprintf("forged_%02d.txt", i),
+			Method: zip.Deflate,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	raw := buf.Bytes()
+	// Patch uncompressed size in every Central Directory header (PK\x01\x02, offset +24) to
+	// defaultZipMaxReadBytes (smaller than the actual decompressed payload) so it bypasses the
+	// header pre-check and decompresses ~4 MiB per entry before hitting the size mismatch.
+	forgedSize := uint32(defaultZipMaxReadBytes)
+	cdSig := []byte{0x50, 0x4b, 0x01, 0x02}
+	patched := 0
+	for off := 0; off+28 <= len(raw); {
+		idx := bytes.Index(raw[off:], cdSig)
+		if idx < 0 {
+			break
+		}
+		pos := off + idx
+		binary.LittleEndian.PutUint32(raw[pos+24:pos+28], forgedSize)
+		patched++
+		off = pos + 4
+	}
+	if patched != 18 {
+		t.Fatalf("expected to patch 18 central directory headers, patched %d", patched)
+	}
+	if err := os.WriteFile(zipPath, raw, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify the archive reports the forged UncompressedSize64.
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(zr.File) != 18 || zr.File[0].UncompressedSize64 != uint64(forgedSize) {
+		zr.Close()
+		t.Fatalf("expected forged UncompressedSize64=%d, got len=%d size=%d", forgedSize, len(zr.File), zr.File[0].UncompressedSize64)
+	}
+	zr.Close()
+
+	t.Run("zip.grep charges exceeded forged entries", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:      tmp,
+			ReadOnly: true,
+			Code:     `zip.grep("forged.zip", "NO_MATCH")`,
+		})
+		if res.Error == "" || !strings.Contains(res.Error, "file read byte quota exceeded") {
+			t.Fatalf("expected file read byte quota exceeded on forged zip.grep, got: %+v", res)
+		}
+	})
+
+	t.Run("repeated zip.read charges exceeded forged entry", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:      tmp,
+			ReadOnly: true,
+			Code: `
+				for (var i = 0; i < 20; i++) {
+					try {
+						zip.read("forged.zip", "forged_00.txt");
+					} catch (e) {
+						if (String(e).indexOf("file read byte quota exceeded") !== -1) {
+							throw e;
+						}
+					}
+				}
+			`,
+		})
+		if res.Error == "" || !strings.Contains(res.Error, "file read byte quota exceeded") {
+			t.Fatalf("expected file read byte quota exceeded on forged zip.read, got: %+v", res)
+		}
+	})
+}
+
+func TestZipGrepEntryScanCap(t *testing.T) {
+	tmp := t.TempDir()
+	zipPath := filepath.Join(tmp, "many_entries.zip")
+
+	f, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	total := maxZipMaxEntries + 25
+	for i := 0; i < total; i++ {
+		w, err := zw.Create(fmt.Sprintf("entry_%04d.txt", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		content := "plain line\n"
+		if i == total-1 {
+			content = "LATE_MATCH\n"
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	res := runCodeExec(ExecRequest{
+		Cwd:      tmp,
+		ReadOnly: true,
+		Code: `
+			var hits = zip.grep("many_entries.zip", "LATE_MATCH");
+			({ count: hits.length, truncated: hits.truncated });
+		`,
+	})
+	if res.Error != "" {
+		t.Fatalf("zip.grep over many entries failed: %s", res.Error)
+	}
+	b, _ := json.Marshal(res.Result)
+	got := string(b)
+	if !strings.Contains(got, `"count":0`) || !strings.Contains(got, `"truncated":true`) {
+		t.Fatalf("expected count=0 and truncated=true at scan cap, got: %s", got)
 	}
 }
 
