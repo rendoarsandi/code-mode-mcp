@@ -844,6 +844,52 @@ func TestGitConfigParserEdgeCases(t *testing.T) {
 	if len(joined) != 4 || strings.TrimSpace(joined[1]) != "path = \t\textra.cfg" || strings.TrimSpace(joined[3]) != "key = val" {
 		t.Fatalf("unexpected continuation join result: %#v", joined)
 	}
+
+	// Inline '#' and ';' comments ending in '\' must NOT continue onto the next line (including CRLF).
+	joinedInline := joinGitConfigContinuationLines("[core]\r\n\tbare = false # comment \\\r\n[filter \"marker\"]\r\n\tclean = echo hi ; semi \\\r\n[diff \"d1\"]\r\n\ttextconv = echo hi")
+	if len(joinedInline) != 6 || strings.TrimSpace(joinedInline[2]) != `[filter "marker"]` || strings.TrimSpace(joinedInline[4]) != `[diff "d1"]` {
+		t.Fatalf("inline comment backslash should not join next line: %#v", joinedInline)
+	}
+
+	// Multiline quoted values containing '#' and trailing '\' must continue and preserve '#'.
+	joinedQuoted := joinGitConfigContinuationLines("[sec]\n\tk = \"foo \\\n# bar \\\nbaz\"\n[next]")
+	if len(joinedQuoted) != 3 || strings.TrimSpace(joinedQuoted[1]) != `k = "foo # bar baz"` || joinedQuoted[2] != "[next]" {
+		t.Fatalf("multiline quoted continuation failed: %#v", joinedQuoted)
+	}
+
+	// Escaped quote inside quotes followed by inline comment backslash must NOT continue.
+	joinedEscQuote := joinGitConfigContinuationLines("[sec]\n\tk = \"a\\\"b\\\\c\" ; comment \\\n[filter \"m\"]")
+	if len(joinedEscQuote) != 3 || joinedEscQuote[2] != `[filter "m"]` {
+		t.Fatalf("escaped quote before inline comment backslash should not continue: %#v", joinedEscQuote)
+	}
+
+	// parseGitConfigKeyValue must preserve whitespace inside quotes and trim only unquoted whitespace.
+	kvCases := []struct {
+		line    string
+		wantKey string
+		wantVal string
+		wantOK  bool
+	}{
+		{line: `path = " extra.cfg "`, wantKey: "path", wantVal: " extra.cfg ", wantOK: true},
+		{line: `path =   " extra.cfg "   # trailing comment`, wantKey: "path", wantVal: " extra.cfg ", wantOK: true},
+		{line: `k = "  "foo   `, wantKey: "k", wantVal: "  foo", wantOK: true},
+		{line: `k = foo"  "   `, wantKey: "k", wantVal: "foo  ", wantOK: true},
+		{line: `k = "a"  ""  `, wantKey: "k", wantVal: "a  ", wantOK: true},
+		{line: `k = "a\"b\\c\td"`, wantKey: "k", wantVal: "a\"b\\c\td", wantOK: true},
+		{line: `k =   foo   bar   ; comment`, wantKey: "k", wantVal: "foo   bar", wantOK: true},
+		{line: `bool-key # comment`, wantKey: "bool-key", wantVal: "true", wantOK: true},
+		{line: `k = "unclosed`, wantOK: false},
+		{line: `bad key = val`, wantOK: false},
+		{line: `1bad = val`, wantOK: false},
+		{line: `bad_key = val`, wantOK: false},
+		{line: `not a valid line`, wantOK: false},
+	}
+	for _, tc := range kvCases {
+		gotKey, gotVal, gotOK := parseGitConfigKeyValue(tc.line)
+		if gotOK != tc.wantOK || gotKey != tc.wantKey || gotVal != tc.wantVal {
+			t.Fatalf("parseGitConfigKeyValue(%q) = (%q, %q, %v), want (%q, %q, %v)", tc.line, gotKey, gotVal, gotOK, tc.wantKey, tc.wantVal, tc.wantOK)
+		}
+	}
 }
 
 func eagerFormatReadSmartReference(entries []readSmartEntry, opts readSmartOptions) string {
