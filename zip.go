@@ -33,21 +33,25 @@ type zipGrepHit struct {
 	Text  string `json:"text"`
 }
 
-func readZipFileLimited(f *zip.File, maxBytes int) ([]byte, bool, error) {
+func readZipFileLimited(f *zip.File, maxBytes int) ([]byte, int64, bool, error) {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
 	rc, err := f.Open()
 	if err != nil {
-		return nil, false, err
+		return nil, 0, false, err
 	}
 	defer rc.Close()
 
 	data, err := io.ReadAll(io.LimitReader(rc, int64(maxBytes)+1))
+	bytesRead := int64(len(data))
 	if err != nil {
-		return nil, false, err
+		return nil, bytesRead, false, err
 	}
 	if len(data) > maxBytes {
-		return nil, true, nil
+		return nil, bytesRead, true, nil
 	}
-	return data, false, nil
+	return data, bytesRead, false, nil
 }
 
 func findZipEntry(zr *zip.ReadCloser, entry string) *zip.File {
@@ -245,7 +249,19 @@ func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 				panic(vm.NewGoError(fmt.Errorf("zip.read: entry %q in %s is %d bytes, exceeds limit %d (pass { maxBytes } up to %d)", entryName, rel, target.UncompressedSize64, maxBytes, maxZipReadBytesLimit)))
 			}
 
-			data, exceeded, err := readZipFileLimited(target, maxBytes)
+			readLimit := maxBytes
+			if sb.ledger != nil {
+				if rem := sb.ledger.remainingReadBytes(); rem < int64(readLimit) {
+					readLimit = int(rem)
+				}
+			}
+
+			data, bytesRead, exceeded, err := readZipFileLimited(target, readLimit)
+			if sb.ledger != nil && bytesRead > 0 {
+				if qErr := sb.ledger.recordReadBytes(bytesRead); qErr != nil {
+					panic(vm.NewGoError(qErr))
+				}
+			}
 			if err != nil {
 				panic(vm.NewGoError(fmt.Errorf("zip.read: failed to read %q from %s: %w", entryName, rel, err)))
 			}
@@ -314,10 +330,16 @@ func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 			skippedLarge := 0
 			skippedBinary := 0
 
+			inspectedEntries := 0
 			for _, f := range zr.File {
 				if sb.ctx.Err() != nil {
 					panic(vm.NewGoError(sb.ctx.Err()))
 				}
+				if inspectedEntries >= maxZipMaxEntries {
+					truncated = true
+					break
+				}
+				inspectedEntries++
 				if f.FileInfo().IsDir() {
 					continue
 				}
@@ -332,7 +354,18 @@ func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 					skippedLarge++
 					continue
 				}
-				data, exceeded, err := readZipFileLimited(f, defaultZipMaxReadBytes)
+				readLimit := defaultZipMaxReadBytes
+				if sb.ledger != nil {
+					if rem := sb.ledger.remainingReadBytes(); rem < int64(readLimit) {
+						readLimit = int(rem)
+					}
+				}
+				data, bytesRead, exceeded, err := readZipFileLimited(f, readLimit)
+				if sb.ledger != nil && bytesRead > 0 {
+					if qErr := sb.ledger.recordReadBytes(bytesRead); qErr != nil {
+						panic(vm.NewGoError(qErr))
+					}
+				}
 				if err != nil {
 					continue
 				}
