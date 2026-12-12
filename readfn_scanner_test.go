@@ -71,10 +71,7 @@ func legacyExtractSymbolsFromLines(rel string, lines []string) []symbolInfo {
 func legacyLooksLikeMultilineMethod(rel string, lines []string, startIdx int) bool {
 	st := newBraceScanState(rel)
 	parenDepth := 0
-	maxLook := startIdx + 15
-	if maxLook > len(lines) {
-		maxLook = len(lines)
-	}
+	maxLook := min(startIdx+15, len(lines))
 	for i := startIdx; i < maxLook; i++ {
 		opened, _, pDelta := st.scanLine(lines[i])
 		parenDepth += pDelta
@@ -419,7 +416,7 @@ func buildTSClassSource(methodCount int) string {
 	b.WriteString("export const DEFAULT_TIMEOUT = 15000;\n\n")
 	b.WriteString("export class DataService {\n")
 	b.WriteString("  private readonly logger: Logger;\n\n")
-	for i := 0; i < methodCount; i++ {
+	for i := range methodCount {
 		fmt.Fprintf(&b, "  // Process batch item %d\n", i)
 		fmt.Fprintf(&b, "  public async handleItem%d(\n", i)
 		fmt.Fprintf(&b, "    id: string,\n")
@@ -447,10 +444,10 @@ func buildTSClassSource(methodCount int) string {
 func buildNestedTSSource(depth int) string {
 	var b strings.Builder
 	b.WriteString("export function root() {\n")
-	for i := 0; i < depth; i++ {
+	for i := range depth {
 		fmt.Fprintf(&b, "  const fn%d = () => {\n", i)
 	}
-	for i := 0; i < depth; i++ {
+	for range depth {
 		b.WriteString("  };\n")
 	}
 	b.WriteString("}")
@@ -463,7 +460,7 @@ func buildPyClassSource(methodCount int) string {
 	b.WriteString("# Auto-generated Python service fixture\n")
 	b.WriteString("import asyncio\n\n")
 	b.WriteString("class DataProcessor:\n")
-	for i := 0; i < methodCount; i++ {
+	for i := range methodCount {
 		fmt.Fprintf(&b, "    # Handle step %d\n", i)
 		fmt.Fprintf(&b, "    async def process_step_%d(self, items):\n", i)
 		fmt.Fprintf(&b, "        total = 0\n")
