@@ -1545,3 +1545,278 @@ func TestReadAndReadLinesClampingEdgeCases(t *testing.T) {
 		}
 	}
 }
+
+func TestGitMetadataContainmentBlocksEscapes(t *testing.T) {
+	setConfiguredRoot("")
+	setServerDefaultCwd("")
+	t.Cleanup(func() {
+		setConfiguredRoot("")
+		setServerDefaultCwd("")
+	})
+	t.Setenv("CODE_MODE_CWD", "")
+
+	base := t.TempDir()
+	outsideRepo := filepath.Join(base, "outside-repo")
+	if err := os.MkdirAll(outsideRepo, 0755); err != nil {
+		t.Fatal(err)
+	}
+	const canary = "OUTSIDE_REPO_CANARY_847291"
+	runGitHelper(t, outsideRepo, "init")
+	if err := os.WriteFile(filepath.Join(outsideRepo, "canary.txt"), []byte(canary+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitHelper(t, outsideRepo, "add", "canary.txt")
+	runGitHelper(t, outsideRepo, "commit", "-m", "Add outside canary "+canary)
+
+	outsideHead, err := os.ReadFile(filepath.Join(outsideRepo, ".git", "HEAD"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeWS := func(name string) string {
+		ws := filepath.Join(base, name)
+		if err := os.MkdirAll(ws, 0755); err != nil {
+			t.Fatal(err)
+		}
+		return ws
+	}
+
+	// WS1: .git file with relative gitdir: pointing outside configuredRoot
+	wsGitdirRel := makeWS("ws-gitdir-rel")
+	if err := os.WriteFile(filepath.Join(wsGitdirRel, ".git"), []byte("gitdir: ../outside-repo/.git\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// WS1b: .git file with absolute gitdir: pointing outside configuredRoot
+	wsGitdirAbs := makeWS("ws-gitdir-abs")
+	if err := os.WriteFile(filepath.Join(wsGitdirAbs, ".git"), []byte("gitdir: "+filepath.Join(outsideRepo, ".git")+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// WS2: .git symlink pointing outside configuredRoot
+	wsSymlink := makeWS("ws-symlink")
+	if err := os.Symlink("../outside-repo/.git", filepath.Join(wsSymlink, ".git")); err != nil {
+		t.Fatal(err)
+	}
+
+	// WS3: .git directory with commondir pointing outside configuredRoot (relative)
+	wsCommonRel := makeWS("ws-commondir-rel")
+	if err := os.MkdirAll(filepath.Join(wsCommonRel, ".git"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsCommonRel, ".git", "HEAD"), outsideHead, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsCommonRel, ".git", "commondir"), []byte("../../outside-repo/.git\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// WS3b: .git directory with commondir pointing outside configuredRoot (absolute)
+	wsCommonAbs := makeWS("ws-commondir-abs")
+	if err := os.MkdirAll(filepath.Join(wsCommonAbs, ".git"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsCommonAbs, ".git", "HEAD"), outsideHead, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsCommonAbs, ".git", "commondir"), []byte(filepath.Join(outsideRepo, ".git")+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// WS4: Chained gitdir: indirection escaping configuredRoot
+	wsChained := makeWS("ws-chained-gitdir")
+	if err := os.MkdirAll(filepath.Join(wsChained, "sub"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsChained, ".git"), []byte("gitdir: sub/ptr\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsChained, "sub", "ptr"), []byte("gitdir: ../../outside-repo/.git\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// WS5: Symlinked parent directory along gitdir: target path
+	wsSymlinkParent := makeWS("ws-symlink-parent")
+	if err := os.Symlink("../outside-repo", filepath.Join(wsSymlinkParent, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsSymlinkParent, ".git"), []byte("gitdir: link/.git\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// WS6: objects/info/alternates pointing outside configuredRoot
+	wsAlternates := makeWS("ws-alternates")
+	runGitHelper(t, wsAlternates, "init")
+	if err := os.MkdirAll(filepath.Join(wsAlternates, ".git", "objects", "info"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsAlternates, ".git", "objects", "info", "alternates"), []byte(filepath.Join(outsideRepo, ".git", "objects")+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// WS7: Bare-like repo with commondir pointing outside configuredRoot
+	wsBareCommon := makeWS("ws-bare-commondir")
+	if err := os.WriteFile(filepath.Join(wsBareCommon, "HEAD"), outsideHead, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsBareCommon, "commondir"), []byte("../outside-repo/.git\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		ws   string
+	}{
+		{name: "gitdir_relative", ws: wsGitdirRel},
+		{name: "gitdir_absolute", ws: wsGitdirAbs},
+		{name: "dotgit_symlink", ws: wsSymlink},
+		{name: "commondir_relative", ws: wsCommonRel},
+		{name: "commondir_absolute", ws: wsCommonAbs},
+		{name: "chained_gitdir", ws: wsChained},
+		{name: "symlinked_parent_gitdir", ws: wsSymlinkParent},
+		{name: "objects_alternates", ws: wsAlternates},
+		{name: "bare_commondir", ws: wsBareCommon},
+	}
+
+	gitCalls := []struct {
+		name string
+		code string
+	}{
+		{name: "git.show", code: `git.show("HEAD:canary.txt")`},
+		{name: "git.log", code: `git.log()`},
+		{name: "git.diff", code: `git.diff()`},
+		{name: "git.status", code: `git.status()`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Direct helper checks
+			if got := findGitConfigPaths(tc.ws, tc.ws); len(got) != 0 {
+				t.Fatalf("expected findGitConfigPaths to return nil on escaped metadata, got %v", got)
+			}
+			if _, err := collectDangerousGitConfigOverrides(tc.ws, tc.ws); err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+				t.Fatalf("expected collectDangerousGitConfigOverrides containment error, got: %v", err)
+			}
+
+			for _, ro := range []bool{true, false} {
+				for _, gc := range gitCalls {
+					res := runCodeExec(ExecRequest{
+						ConfiguredRoot: tc.ws,
+						ReadOnly:       ro,
+						Code:           gc.code,
+					})
+					if res.Error == "" || !strings.Contains(res.Error, "escapes workspace root") {
+						t.Fatalf("%s (readOnly=%v): expected containment error, got err=%q stdout=%q res=%v",
+							gc.name, ro, res.Error, res.Stdout, res.Result)
+					}
+					if strings.Contains(res.Error, canary) || strings.Contains(res.Stdout, canary) || strings.Contains(fmt.Sprint(res.Result), canary) {
+						t.Fatalf("%s (readOnly=%v): leaked outside repo canary", gc.name, ro)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestGitMetadataContainmentAllowsValidWorkspaces(t *testing.T) {
+	setConfiguredRoot("")
+	setServerDefaultCwd("")
+	t.Cleanup(func() {
+		setConfiguredRoot("")
+		setServerDefaultCwd("")
+	})
+	t.Setenv("CODE_MODE_CWD", "")
+
+	t.Run("linked_worktree_inside_workspace", func(t *testing.T) {
+		ws := t.TempDir()
+		mainRepo := filepath.Join(ws, "main")
+		if err := os.MkdirAll(mainRepo, 0755); err != nil {
+			t.Fatal(err)
+		}
+		runGitHelper(t, mainRepo, "init")
+		if err := os.WriteFile(filepath.Join(mainRepo, "hello.txt"), []byte("worktree-inside-ok\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGitHelper(t, mainRepo, "add", "hello.txt")
+		runGitHelper(t, mainRepo, "commit", "-m", "Initial worktree commit")
+
+		wtDir := filepath.Join(ws, "wt-feature")
+		runGitHelper(t, mainRepo, "worktree", "add", "-b", "feature", wtDir)
+
+		for _, ro := range []bool{true, false} {
+			res := runCodeExec(ExecRequest{
+				ConfiguredRoot: ws,
+				Cwd:            wtDir,
+				ReadOnly:       ro,
+				Code:           `({ status: git.status(), show: git.show("HEAD:hello.txt"), log: git.log(1), diff: git.diff() })`,
+			})
+			if res.Error != "" {
+				t.Fatalf("linked worktree (readOnly=%v) failed: %s", ro, res.Error)
+			}
+			m, ok := res.Result.(map[string]any)
+			if !ok {
+				t.Fatalf("expected map result, got %T", res.Result)
+			}
+			if got, _ := m["show"].(string); !strings.Contains(got, "worktree-inside-ok") {
+				t.Fatalf("expected worktree-inside-ok from git.show, got %q", got)
+			}
+			if got, _ := m["log"].(string); !strings.Contains(got, "Initial worktree commit") {
+				t.Fatalf("expected commit message from git.log, got %q", got)
+			}
+		}
+
+		// Config scanning should find both worktree and common configs inside ws.
+		cfgPaths := findGitConfigPaths(wtDir, ws)
+		if len(cfgPaths) == 0 {
+			t.Fatalf("expected findGitConfigPaths to return config paths for in-workspace worktree")
+		}
+	})
+
+	t.Run("bare_repo_with_commondir_inside_workspace", func(t *testing.T) {
+		ws := t.TempDir()
+		mainBare := filepath.Join(ws, "main.git")
+		runGitHelper(t, ws, "init", "--bare", mainBare)
+
+		linkedBare := filepath.Join(ws, "linked-bare")
+		if err := os.MkdirAll(linkedBare, 0755); err != nil {
+			t.Fatal(err)
+		}
+		headBytes, err := os.ReadFile(filepath.Join(mainBare, "HEAD"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(linkedBare, "HEAD"), headBytes, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(linkedBare, "commondir"), []byte("../main.git\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		dirs, err := resolveContainedGitDirs(linkedBare, ws)
+		if err != nil {
+			t.Fatalf("expected in-workspace bare repo with commondir to succeed, got: %v", err)
+		}
+		if dirs.gitDir == "" || dirs.commonDir == "" {
+			t.Fatalf("expected non-empty gitDir and commonDir, got: %+v", dirs)
+		}
+	})
+
+	t.Run("empty_boundary_root_no_panic", func(t *testing.T) {
+		ws := t.TempDir()
+		runGitHelper(t, ws, "init")
+		dirs, err := resolveContainedGitDirs(ws, "")
+		if err != nil {
+			t.Fatalf("resolveContainedGitDirs with empty boundaryRoot returned error: %v", err)
+		}
+		if dirs.gitDir == "" {
+			t.Fatalf("expected gitDir to be resolved with empty boundaryRoot")
+		}
+		if paths := findGitConfigPaths(ws, ""); len(paths) == 0 {
+			t.Fatalf("expected findGitConfigPaths to return paths with empty boundaryRoot")
+		}
+		if dirs2, err := resolveContainedGitDirs("", ""); err != nil || dirs2.gitDir != "" {
+			t.Fatalf("expected empty result for empty startDir, got %+v, err=%v", dirs2, err)
+		}
+	})
+}
+
