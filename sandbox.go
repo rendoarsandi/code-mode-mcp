@@ -388,7 +388,105 @@ func isGitMetadataPath(rel string) bool {
 	return false
 }
 
+func readRegularFileNoSymlink(path string) ([]byte, bool) {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	return data, true
+}
+
+func dirHasGitCommonEntriesOnDisk(dir string) bool {
+	if info, err := os.Stat(filepath.Join(dir, "objects")); err == nil && info.IsDir() {
+		return true
+	}
+	if info, err := os.Stat(filepath.Join(dir, "refs")); err == nil && info.IsDir() {
+		return true
+	}
+	if info, err := os.Stat(filepath.Join(dir, "config")); err == nil && !info.IsDir() {
+		return true
+	}
+	return false
+}
+
+func resolveGitCommonDirFromBytes(dir string, raw []byte, hasStagedEntries func(commonDir string) bool) (string, bool) {
+	commonRel := strings.TrimSpace(string(raw))
+	if commonRel == "" || strings.ContainsAny(commonRel, "\x00\n\r") {
+		return "", false
+	}
+	cleanDir := filepath.Clean(dir)
+	var commonDir string
+	if filepath.IsAbs(commonRel) {
+		commonDir = filepath.Clean(commonRel)
+	} else {
+		// Reject symlinks along relative segments navigated from cleanDir.
+		cur := cleanDir
+		for _, seg := range strings.Split(filepath.ToSlash(commonRel), "/") {
+			if seg == "" || seg == "." {
+				continue
+			}
+			if seg == ".." {
+				cur = filepath.Dir(cur)
+				continue
+			}
+			cur = filepath.Join(cur, seg)
+			if info, err := os.Lstat(cur); err == nil && info.Mode()&os.ModeSymlink != 0 {
+				return "", false
+			}
+		}
+		commonDir = filepath.Clean(filepath.Join(cleanDir, commonRel))
+	}
+	if commonDir == "" {
+		return "", false
+	}
+
+	info, err := os.Lstat(commonDir)
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return "", false
+		}
+		if dirHasGitCommonEntriesOnDisk(commonDir) || (hasStagedEntries != nil && hasStagedEntries(commonDir)) {
+			return commonDir, true
+		}
+		return "", false
+	}
+	if errors.Is(err, os.ErrNotExist) && hasStagedEntries != nil && hasStagedEntries(commonDir) {
+		return commonDir, true
+	}
+	return "", false
+}
+
+func resolveGitCommonDir(dir string) (string, bool) {
+	raw, ok := readRegularFileNoSymlink(filepath.Join(filepath.Clean(dir), "commondir"))
+	if !ok {
+		return "", false
+	}
+	return resolveGitCommonDirFromBytes(dir, raw, nil)
+}
+
+func classifyGitMetadataTarget(baseDir, target string) (isSensitive, isLayout bool, first string, hasSlash bool) {
+	rel, err := filepath.Rel(baseDir, target)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return false, false, "", false
+	}
+	relSlash := filepath.ToSlash(rel)
+	first, _, hasSlash = strings.Cut(relSlash, "/")
+	isSensitive = (!hasSlash && (strings.EqualFold(first, "config") || strings.EqualFold(first, "config.worktree") || strings.EqualFold(first, "commondir") || strings.EqualFold(first, "HEAD"))) ||
+		strings.EqualFold(first, "hooks") ||
+		(hasSlash && strings.EqualFold(first, "info"))
+	isLayout = hasSlash && (strings.EqualFold(first, "objects") || strings.EqualFold(first, "refs"))
+	return isSensitive, isLayout, first, hasSlash
+}
+
 func (s *sandbox) isBareGitMetadataWrite(abs string) bool {
+	return s.isBareGitMetadataWriteWithData(abs, nil)
+}
+
+func (s *sandbox) isBareGitMetadataWriteWithData(abs string, pendingData []byte) bool {
 	if abs == "" {
 		return false
 	}
@@ -396,7 +494,7 @@ func (s *sandbox) isBareGitMetadataWrite(abs string) bool {
 
 	// Collect all staged/committed paths once if needed.
 	hasStagedOrCommitted := func(dir string) (head, cfg, objects, refs bool) {
-		prefix := dir
+		prefix := filepath.Clean(dir)
 		if !strings.HasSuffix(prefix, string(filepath.Separator)) {
 			prefix += string(filepath.Separator)
 		}
@@ -430,49 +528,194 @@ func (s *sandbox) isBareGitMetadataWrite(abs string) bool {
 		return
 	}
 
-	dir := filepath.Dir(target)
-	for {
-		rel, err := filepath.Rel(dir, target)
-		if err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
-			relSlash := filepath.ToSlash(rel)
-			first, _, hasSlash := strings.Cut(relSlash, "/")
+	hasStagedCommonEntries := func(commonDir string) bool {
+		_, stCfg, stObjects, stRefs := hasStagedOrCommitted(commonDir)
+		if stCfg || stObjects || stRefs {
+			return true
+		}
+		_, _, first, hasSlash := classifyGitMetadataTarget(commonDir, target)
+		if (!hasSlash && strings.EqualFold(first, "config")) ||
+			(hasSlash && (strings.EqualFold(first, "objects") || strings.EqualFold(first, "refs"))) {
+			return true
+		}
+		return false
+	}
 
-			isSensitiveTarget := (!hasSlash && (strings.EqualFold(first, "config") || strings.EqualFold(first, "config.worktree") || strings.EqualFold(first, "commondir") || strings.EqualFold(first, "HEAD"))) ||
-				strings.EqualFold(first, "hooks") ||
-				(hasSlash && strings.EqualFold(first, "info"))
-			isLayoutTarget := hasSlash && (strings.EqualFold(first, "objects") || strings.EqualFold(first, "refs"))
+	resolveCommonDirsFor := func(gitDir string) []string {
+		cleanGitDir := filepath.Clean(gitDir)
+		var out []string
+		add := func(cd string) {
+			if cd == "" || slices.Contains(out, cd) {
+				return
+			}
+			out = append(out, cd)
+		}
 
-			if isSensitiveTarget || isLayoutTarget {
-				stHead, stCfg, stObjects, stRefs := hasStagedOrCommitted(dir)
-
-				hasHead := stHead || (!hasSlash && strings.EqualFold(first, "HEAD"))
-				if !hasHead {
-					if info, err := os.Stat(filepath.Join(dir, "HEAD")); err == nil && !info.IsDir() {
-						hasHead = true
-					}
+		// Prefer staged commondir content if present; otherwise read from disk
+		// (which also covers committedOnDisk writes).
+		foundStaged := false
+		for p, data := range s.staged {
+			cp := filepath.Clean(p)
+			if filepath.Dir(cp) == cleanGitDir && strings.EqualFold(filepath.Base(cp), "commondir") {
+				foundStaged = true
+				if cd, ok := resolveGitCommonDirFromBytes(cleanGitDir, data, hasStagedCommonEntries); ok {
+					add(cd)
 				}
-				hasCfg := stCfg || (!hasSlash && strings.EqualFold(first, "config"))
+			}
+		}
+		if !foundStaged {
+			if raw, ok := readRegularFileNoSymlink(filepath.Join(cleanGitDir, "commondir")); ok {
+				if cd, ok := resolveGitCommonDirFromBytes(cleanGitDir, raw, hasStagedCommonEntries); ok {
+					add(cd)
+				}
+			}
+		}
+
+		// Also evaluate pending write content when writing commondir itself so
+		// non-atomic writes completing a bare layout are blocked before hitting disk.
+		if pendingData != nil && filepath.Dir(target) == cleanGitDir && strings.EqualFold(filepath.Base(target), "commondir") {
+			if cd, ok := resolveGitCommonDirFromBytes(cleanGitDir, pendingData, hasStagedCommonEntries); ok {
+				add(cd)
+			}
+		}
+		return out
+	}
+
+	isBareLayout := func(gitDir, commonDir string) bool {
+		stHead, stCfg, stObjects, stRefs := hasStagedOrCommitted(gitDir)
+		_, _, firstGit, hasSlashGit := classifyGitMetadataTarget(gitDir, target)
+
+		hasHead := stHead || (!hasSlashGit && strings.EqualFold(firstGit, "HEAD"))
+		if !hasHead {
+			if info, err := os.Stat(filepath.Join(gitDir, "HEAD")); err == nil && !info.IsDir() {
+				hasHead = true
+			}
+		}
+		if !hasHead {
+			return false
+		}
+
+		hasCfg := stCfg || (!hasSlashGit && strings.EqualFold(firstGit, "config"))
+		if !hasCfg {
+			if info, err := os.Stat(filepath.Join(gitDir, "config")); err == nil && !info.IsDir() {
+				hasCfg = true
+			}
+		}
+		hasObjects := stObjects || (hasSlashGit && strings.EqualFold(firstGit, "objects"))
+		if !hasObjects {
+			if info, err := os.Stat(filepath.Join(gitDir, "objects")); err == nil && info.IsDir() {
+				hasObjects = true
+			}
+		}
+		hasRefs := stRefs || (hasSlashGit && strings.EqualFold(firstGit, "refs"))
+		if !hasRefs {
+			if info, err := os.Stat(filepath.Join(gitDir, "refs")); err == nil && info.IsDir() {
+				hasRefs = true
+			}
+		}
+
+		if commonDir != "" && commonDir != filepath.Clean(gitDir) {
+			_, cstCfg, cstObjects, cstRefs := hasStagedOrCommitted(commonDir)
+			_, _, firstCommon, hasSlashCommon := classifyGitMetadataTarget(commonDir, target)
+
+			if !hasCfg {
+				hasCfg = cstCfg || (!hasSlashCommon && strings.EqualFold(firstCommon, "config"))
 				if !hasCfg {
-					if info, err := os.Stat(filepath.Join(dir, "config")); err == nil && !info.IsDir() {
+					if info, err := os.Stat(filepath.Join(commonDir, "config")); err == nil && !info.IsDir() {
 						hasCfg = true
 					}
 				}
-				hasObjects := stObjects || (hasSlash && strings.EqualFold(first, "objects"))
+			}
+			if !hasObjects {
+				hasObjects = cstObjects || (hasSlashCommon && strings.EqualFold(firstCommon, "objects"))
 				if !hasObjects {
-					if info, err := os.Stat(filepath.Join(dir, "objects")); err == nil && info.IsDir() {
+					if info, err := os.Stat(filepath.Join(commonDir, "objects")); err == nil && info.IsDir() {
 						hasObjects = true
 					}
 				}
-				hasRefs := stRefs || (hasSlash && strings.EqualFold(first, "refs"))
+			}
+			if !hasRefs {
+				hasRefs = cstRefs || (hasSlashCommon && strings.EqualFold(firstCommon, "refs"))
 				if !hasRefs {
-					if info, err := os.Stat(filepath.Join(dir, "refs")); err == nil && info.IsDir() {
+					if info, err := os.Stat(filepath.Join(commonDir, "refs")); err == nil && info.IsDir() {
 						hasRefs = true
 					}
 				}
+			}
+		}
 
-				isBareLayout := hasHead && hasObjects && (hasRefs || hasCfg)
-				if isBareLayout {
+		return hasHead && hasObjects && (hasRefs || hasCfg)
+	}
+
+	boundaryRoot := s.gitBoundaryRoot()
+	dir := filepath.Dir(target)
+	for {
+		isSens, isLay, _, _ := classifyGitMetadataTarget(dir, target)
+		commonDirs := resolveCommonDirsFor(dir)
+
+		// 1. Target is a direct sensitive/layout path under dir.
+		if isSens || isLay {
+			if isBareLayout(dir, "") {
+				return true
+			}
+			for _, cd := range commonDirs {
+				if isBareLayout(dir, cd) {
 					return true
+				}
+			}
+		}
+
+		// 2. Ancestor dir has a commondir whose resolved target contains target.
+		for _, cd := range commonDirs {
+			cSens, cLay, _, _ := classifyGitMetadataTarget(cd, target)
+			if (cSens || cLay) && isBareLayout(dir, cd) {
+				return true
+			}
+		}
+
+		// 3. Target is a sensitive/layout path inside dir acting as a commondir
+		// referenced by a staged/committed or sibling gitDir (e.g. ../common).
+		if isSens || isLay {
+			cleanDir := filepath.Clean(dir)
+			checkCandidateGitDir := func(candGitDir string) bool {
+				for _, cd := range resolveCommonDirsFor(candGitDir) {
+					if cd == cleanDir && isBareLayout(candGitDir, cleanDir) {
+						return true
+					}
+				}
+				return false
+			}
+			for p := range s.staged {
+				cp := filepath.Clean(p)
+				if strings.EqualFold(filepath.Base(cp), "commondir") && checkCandidateGitDir(filepath.Dir(cp)) {
+					return true
+				}
+			}
+			for p := range s.committedOnDisk {
+				cp := filepath.Clean(p)
+				if strings.EqualFold(filepath.Base(cp), "commondir") && checkCandidateGitDir(filepath.Dir(cp)) {
+					return true
+				}
+			}
+			parentDir := filepath.Dir(cleanDir)
+			if parentDir != cleanDir && (boundaryRoot == "" || isWithinRoot(boundaryRoot, parentDir)) {
+				if entries, err := os.ReadDir(parentDir); err == nil {
+					const maxSiblingScan = 256
+					for i, entry := range entries {
+						if i >= maxSiblingScan {
+							break
+						}
+						if !entry.IsDir() || entry.Type()&fs.ModeSymlink != 0 {
+							continue
+						}
+						sib := filepath.Join(parentDir, entry.Name())
+						if sib == cleanDir {
+							continue
+						}
+						if checkCandidateGitDir(sib) {
+							return true
+						}
+					}
 				}
 			}
 		}
@@ -486,10 +729,14 @@ func (s *sandbox) isBareGitMetadataWrite(abs string) bool {
 }
 
 func (s *sandbox) checkWriteAllowed(abs, rel string) error {
+	return s.checkWriteAllowedData(abs, rel, nil)
+}
+
+func (s *sandbox) checkWriteAllowedData(abs, rel string, pendingData []byte) error {
 	if s.readOnly {
 		return errors.New("write operations are disabled in read-only mode (code_read)")
 	}
-	if !s.allowShell && (isGitMetadataPath(rel) || isGitMetadataPath(abs) || s.isBareGitMetadataWrite(abs)) {
+	if !s.allowShell && (isGitMetadataPath(rel) || isGitMetadataPath(abs) || s.isBareGitMetadataWriteWithData(abs, pendingData)) {
 		display := rel
 		if display == "" || (!isGitMetadataPath(rel) && isGitMetadataPath(abs) && abs != "") {
 			display = abs
@@ -504,7 +751,7 @@ func (s *sandbox) writeContainedFile(abs string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := s.checkWriteAllowed(resolvedAbs, resolvedRel); err != nil {
+	if err := s.checkWriteAllowedData(resolvedAbs, resolvedRel, data); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(resolvedAbs), 0755); err != nil {
@@ -514,14 +761,14 @@ func (s *sandbox) writeContainedFile(abs string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := s.checkWriteAllowed(resolvedAbs, resolvedRel); err != nil {
+	if err := s.checkWriteAllowedData(resolvedAbs, resolvedRel, data); err != nil {
 		return err
 	}
 	return os.WriteFile(resolvedAbs, data, 0644)
 }
 
 func (s *sandbox) stageWrite(abs, rel string, data []byte) error {
-	if err := s.checkWriteAllowed(abs, rel); err != nil {
+	if err := s.checkWriteAllowedData(abs, rel, data); err != nil {
 		return err
 	}
 	if _, _, err := s.resolvePath(abs); err != nil {
@@ -1343,15 +1590,15 @@ func isBareGitDir(dir string) bool {
 	if err != nil || headInfo.IsDir() {
 		return false
 	}
-	cfgInfo, err := os.Stat(filepath.Join(dir, "config"))
-	if err != nil || cfgInfo.IsDir() {
-		return false
+	if objInfo, err := os.Stat(filepath.Join(dir, "objects")); err == nil && objInfo.IsDir() {
+		return true
 	}
-	objInfo, err := os.Stat(filepath.Join(dir, "objects"))
-	if err != nil || !objInfo.IsDir() {
-		return false
+	if commonDir, ok := resolveGitCommonDir(dir); ok {
+		if objInfo, err := os.Stat(filepath.Join(commonDir, "objects")); err == nil && objInfo.IsDir() {
+			return true
+		}
 	}
-	return true
+	return false
 }
 
 const (
@@ -1442,16 +1689,9 @@ func gitDirConfigPaths(gitDir string) []string {
 
 	addPath(filepath.Join(cleanGitDir, "config"))
 	commonDir := ""
-	if commondirBytes, err := os.ReadFile(filepath.Join(cleanGitDir, "commondir")); err == nil {
-		commonRel := strings.TrimSpace(string(commondirBytes))
-		if commonRel != "" {
-			cd := commonRel
-			if !filepath.IsAbs(cd) {
-				cd = filepath.Join(cleanGitDir, cd)
-			}
-			commonDir = filepath.Clean(cd)
-			addPath(filepath.Join(commonDir, "config"))
-		}
+	if cd, ok := resolveGitCommonDir(cleanGitDir); ok {
+		commonDir = cd
+		addPath(filepath.Join(commonDir, "config"))
 	}
 	addPath(filepath.Join(cleanGitDir, "config.worktree"))
 

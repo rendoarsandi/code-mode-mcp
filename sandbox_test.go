@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -890,6 +891,396 @@ func TestBareGitMetadataWriteBlocksWorktreeConfigAndCommondir(t *testing.T) {
 		if res.Error == "" || !strings.Contains(res.Error, "allowShell=false") {
 			t.Fatalf("expected bare repo write to %q to be blocked with allowShell=false, got err=%q", target, res.Error)
 		}
+	}
+}
+
+func TestBareGitCommondirMetadataWritesBlocked(t *testing.T) {
+	allowFalse := false
+
+	t.Run("direct_commondir_layout", func(t *testing.T) {
+		repo := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(repo, "common", "objects"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(repo, "common", "refs", "heads"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		origCommonDir := "common\n"
+		if err := os.WriteFile(filepath.Join(repo, "commondir"), []byte(origCommonDir), 0644); err != nil {
+			t.Fatal(err)
+		}
+		origCommonCfg := "[core]\n\trepositoryformatversion = 0\n"
+		commonCfgPath := filepath.Join(repo, "common", "config")
+		if err := os.WriteFile(commonCfgPath, []byte(origCommonCfg), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		targets := []string{
+			"HEAD",
+			"commondir",
+			"config",
+			"config.worktree",
+			"hooks/pre-commit",
+			"info/attributes",
+			"objects/pack/injected",
+			"refs/heads/injected",
+			"common/config",
+			"common/config.worktree",
+			"common/hooks/pre-commit",
+			"common/info/attributes",
+			"common/objects/pack/injected",
+			"common/refs/heads/injected",
+		}
+		for _, target := range targets {
+			res := runCodeExec(ExecRequest{
+				Cwd:        repo,
+				AllowShell: &allowFalse,
+				Code:       fmt.Sprintf(`fs.write(%q, "injected\n")`, target),
+			})
+			if res.Error == "" || !strings.Contains(res.Error, "allowShell=false") {
+				t.Fatalf("expected commondir repo write to %q to be blocked with allowShell=false, got err=%q", target, res.Error)
+			}
+		}
+
+		gotCommonCfg, err := os.ReadFile(commonCfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotCommonCfg) != origCommonCfg {
+			t.Fatalf("common/config was modified: got %q, want %q", string(gotCommonCfg), origCommonCfg)
+		}
+		gotCommonDir, err := os.ReadFile(filepath.Join(repo, "commondir"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotCommonDir) != origCommonDir {
+			t.Fatalf("commondir was modified: got %q, want %q", string(gotCommonDir), origCommonDir)
+		}
+	})
+
+	t.Run("sibling_commondir_layout", func(t *testing.T) {
+		ws := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(ws, "worktree"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(ws, "common", "objects"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(ws, "common", "refs", "heads"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "worktree", "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "worktree", "commondir"), []byte("../common  \r\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, target := range []string{"worktree/commondir", "worktree/config.worktree", "common/config", "common/hooks/pre-commit"} {
+			res := runCodeExec(ExecRequest{
+				Cwd:        ws,
+				AllowShell: &allowFalse,
+				Code:       fmt.Sprintf(`fs.write(%q, "injected\n")`, target),
+			})
+			if res.Error == "" || !strings.Contains(res.Error, "allowShell=false") {
+				t.Fatalf("expected sibling commondir write to %q to be blocked with allowShell=false, got err=%q", target, res.Error)
+			}
+		}
+	})
+
+	t.Run("staged_atomic_commondir_creation_blocked", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			code string
+		}{
+			{
+				name: "forward_order",
+				code: `
+fs.write("HEAD", "ref: refs/heads/main\n");
+fs.write("commondir", "common\n");
+fs.write("common/objects/marker", "1");
+fs.write("common/refs/heads/main", "0000\n");
+fs.write("common/config", "[core]\n\tfsmonitor = evil\n");
+fs.commit();
+`,
+			},
+			{
+				name: "reverse_order",
+				code: `
+fs.write("common/objects/marker", "1");
+fs.write("common/refs/heads/main", "0000\n");
+fs.write("common/config", "[core]\n\tfsmonitor = evil\n");
+fs.write("HEAD", "ref: refs/heads/main\n");
+fs.write("commondir", "common\n");
+fs.commit();
+`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ws := t.TempDir()
+				res := runCodeExec(ExecRequest{
+					Cwd:        ws,
+					AllowShell: &allowFalse,
+					Code:       tc.code,
+				})
+				if res.Error == "" || !strings.Contains(res.Error, "allowShell=false") {
+					t.Fatalf("expected staged commondir creation (%s) to be blocked with allowShell=false, got err=%q", tc.name, res.Error)
+				}
+				if _, err := os.Stat(filepath.Join(ws, "commondir")); err == nil {
+					t.Fatalf("commondir should not have been committed to disk")
+				}
+				if _, err := os.Stat(filepath.Join(ws, "common", "config")); err == nil {
+					t.Fatalf("common/config should not have been committed to disk")
+				}
+			})
+		}
+	})
+
+	t.Run("non_atomic_commondir_completion_blocked", func(t *testing.T) {
+		ws := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(ws, "common", "objects"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(ws, "common", "refs", "heads"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		atomicFalse := false
+		res := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &allowFalse,
+			Atomic:     &atomicFalse,
+			Code:       `fs.write("commondir", "common  \r\n")`,
+		})
+		if res.Error == "" || !strings.Contains(res.Error, "allowShell=false") {
+			t.Fatalf("expected non-atomic commondir completion to be blocked with allowShell=false, got err=%q", res.Error)
+		}
+		if _, err := os.Stat(filepath.Join(ws, "commondir")); err == nil {
+			t.Fatalf("commondir should not have been written to disk")
+		}
+	})
+
+	t.Run("rejects_empty_and_symlink_commondir", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "commondir"), []byte("   \n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := resolveGitCommonDir(dir); ok {
+			t.Fatalf("expected empty commondir to be rejected")
+		}
+		if isBareGitDir(dir) {
+			t.Fatalf("expected isBareGitDir to be false for empty commondir")
+		}
+
+		// Symlinked target directory must be rejected.
+		realCommon := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(realCommon, "objects"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		linkCommon := filepath.Join(dir, "common_link")
+		if err := os.Symlink(realCommon, linkCommon); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "commondir"), []byte("common_link\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := resolveGitCommonDir(dir); ok {
+			t.Fatalf("expected symlink target commondir to be rejected")
+		}
+		if isBareGitDir(dir) {
+			t.Fatalf("expected isBareGitDir to be false for symlink target commondir")
+		}
+
+		// Symlinked commondir file itself must be rejected.
+		dir2 := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir2, "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dir2, "common", "objects"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		srcFile := filepath.Join(dir2, "commondir_real")
+		if err := os.WriteFile(srcFile, []byte("common\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(srcFile, filepath.Join(dir2, "commondir")); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		if _, ok := resolveGitCommonDir(dir2); ok {
+			t.Fatalf("expected symlink commondir file to be rejected")
+		}
+		if isBareGitDir(dir2) {
+			t.Fatalf("expected isBareGitDir to be false for symlink commondir file")
+		}
+	})
+}
+
+func TestCommondirGitConfigDiscoveryAndNeutralization(t *testing.T) {
+	repo := t.TempDir()
+	canaryDir := t.TempDir()
+	canary := filepath.Join(canaryDir, "canary_commondir")
+
+	// Initialize a normal repo with a tracked file and filter attribute, then
+	// convert it to a root-level commondir layout (no top-level config or objects).
+	runGitHelper(t, repo, "init")
+	if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("tracked.txt filter=demo\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	trackedPath := filepath.Join(repo, "tracked.txt")
+	if err := os.WriteFile(trackedPath, []byte("hello\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitHelper(t, repo, "add", ".gitattributes", "tracked.txt")
+	runGitHelper(t, repo, "commit", "-m", "initial commit")
+
+	dotGit := filepath.Join(repo, ".git")
+	commonDir := filepath.Join(repo, "common")
+	if err := os.MkdirAll(commonDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"HEAD", "index"} {
+		if err := os.Rename(filepath.Join(dotGit, name), filepath.Join(repo, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"objects", "refs", "config"} {
+		if err := os.Rename(filepath.Join(dotGit, name), filepath.Join(commonDir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.RemoveAll(dotGit); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "commondir"), []byte("common\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	commonCfgPath := filepath.Join(commonDir, "config")
+	cfgBytes, err := os.ReadFile(commonCfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	injectedCfg := fmt.Sprintf(`
+[core]
+	fsmonitor = touch %s
+[filter "demo"]
+	clean = touch %s && cat
+	required = true
+[remote "origin"]
+	url = .
+	promisor = true
+	uploadpack = touch %s
+`, canary, canary, canary)
+	if err := os.WriteFile(commonCfgPath, append(cfgBytes, []byte(injectedCfg)...), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if !isBareGitDir(repo) {
+		t.Fatalf("expected isBareGitDir(%q) to return true for commondir layout without top-level config", repo)
+	}
+	paths := findGitConfigPaths(repo, repo)
+	if !slices.Contains(paths, commonCfgPath) {
+		t.Fatalf("expected findGitConfigPaths to include %q, got %v", commonCfgPath, paths)
+	}
+
+	overrides, err := collectDangerousGitConfigOverrides(repo, repo)
+	if err != nil {
+		t.Fatalf("collectDangerousGitConfigOverrides unexpected error: %v", err)
+	}
+	for _, want := range []struct{ k, v string }{
+		{"filter.demo.clean", ""},
+		{"filter.demo.required", "false"},
+		{"remote.origin.promisor", "false"},
+		{"remote.origin.uploadpack", "false"},
+	} {
+		if !hasGitConfigOverride(overrides, want.k, want.v) {
+			t.Fatalf("expected override %s=%q, got %+v", want.k, want.v, overrides)
+		}
+	}
+
+	// On a bare commondir repo, git.log() succeeds and git.status() runs without
+	// executing any config hooks from common/config.
+	resLog := runCodeExec(ExecRequest{
+		Cwd:      repo,
+		ReadOnly: true,
+		Code:     `print(git.log())`,
+	})
+	if resLog.Error != "" {
+		t.Fatalf("code_read git.log() failed: %s", resLog.Error)
+	}
+	if !strings.Contains(resLog.Stdout, "initial commit") {
+		t.Fatalf("expected git.log() output to include commit message, got: %q", resLog.Stdout)
+	}
+	if _, err := os.Stat(canary); err == nil {
+		t.Fatalf("canary %q was created during code_read git.log()", canary)
+	}
+
+	allowFalse := false
+	_ = runCodeExec(ExecRequest{
+		Cwd:      repo,
+		ReadOnly: true,
+		Code:     `print(git.status())`,
+	})
+	_ = runCodeExec(ExecRequest{
+		Cwd:        repo,
+		AllowShell: &allowFalse,
+		Code:       `print(git.status())`,
+	})
+	if _, err := os.Stat(canary); err == nil {
+		t.Fatalf("canary %q was created during bare commondir git.status()", canary)
+	}
+
+	// Also verify git.status() in a worktree linked to the commondir repo succeeds
+	// while neutralizing the clean filter in common/config.
+	wt := t.TempDir()
+	if err := os.WriteFile(filepath.Join(wt, ".git"), []byte("gitdir: "+filepath.ToSlash(repo)+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt, ".gitattributes"), []byte("tracked.txt filter=demo\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	wtTracked := filepath.Join(wt, "tracked.txt")
+	if err := os.WriteFile(wtTracked, []byte("world\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(5 * time.Second)
+	if err := os.Chtimes(wtTracked, future, future); err != nil {
+		t.Fatal(err)
+	}
+
+	resRead := runCodeExec(ExecRequest{
+		Cwd:      wt,
+		ReadOnly: true,
+		Code:     `print(git.status())`,
+	})
+	if resRead.Error != "" {
+		t.Fatalf("code_read git.status() failed: %s", resRead.Error)
+	}
+	if !strings.Contains(resRead.Stdout, "tracked.txt") {
+		t.Fatalf("expected git.status() output to mention tracked.txt, got: %q", resRead.Stdout)
+	}
+	if _, err := os.Stat(canary); err == nil {
+		t.Fatalf("canary %q was created during code_read git.status() — commondir config filter was not neutralized", canary)
+	}
+
+	resExec := runCodeExec(ExecRequest{
+		Cwd:        wt,
+		AllowShell: &allowFalse,
+		Code:       `print(git.status())`,
+	})
+	if resExec.Error != "" {
+		t.Fatalf("code_exec(allowShell=false) git.status() failed: %s", resExec.Error)
+	}
+	if _, err := os.Stat(canary); err == nil {
+		t.Fatalf("canary %q was created during code_exec git.status() — commondir config filter was not neutralized", canary)
 	}
 }
 
