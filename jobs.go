@@ -91,7 +91,7 @@ func (l *execLedger) checkReadBudget(n int64) error {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.fileReadBytes+n > maxReadBytesPerExec {
+	if n > maxReadBytesPerExec-l.fileReadBytes {
 		return readQuotaExceededError()
 	}
 	return nil
@@ -680,7 +680,7 @@ func (w *quotaBoundedWriter) Write(p []byte) (int, error) {
 				if w.cancel != nil {
 					w.cancel()
 				}
-				return 0, errStreamLinesExceeded
+				return len(p) - len(rem), errStreamLinesExceeded
 			}
 		}
 		// Trailing whitespace only: charge against quota without buffering.
