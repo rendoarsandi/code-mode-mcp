@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"math"
 	"os"
@@ -349,33 +350,78 @@ func (s *sandbox) cleanupTmpDir() {
 	}
 }
 
+func (s *sandbox) readDiskFileBounded(abs string) ([]byte, error) {
+	f, err := os.Open(abs)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("read %s: is a directory", abs)
+	}
+
+	remaining := int64(maxReadBytesPerExec)
+	if s.ledger != nil {
+		remaining = s.ledger.remainingReadBytes()
+	}
+	if info.Mode().IsRegular() && info.Size() > remaining {
+		return nil, readQuotaExceededError()
+	}
+
+	var buf bytes.Buffer
+	if info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= remaining {
+		buf.Grow(int(info.Size()) + 1)
+	}
+	_, readErr := io.Copy(&buf, io.LimitReader(f, remaining+1))
+	data := buf.Bytes()
+
+	if s.ledger != nil {
+		if qErr := s.ledger.recordReadBytes(int64(len(data))); qErr != nil {
+			return nil, qErr
+		}
+	} else if int64(len(data)) > remaining {
+		return nil, readQuotaExceededError()
+	}
+
+	if readErr != nil {
+		return nil, readErr
+	}
+	if int64(len(data)) > remaining {
+		return nil, readQuotaExceededError()
+	}
+	if data == nil {
+		data = []byte{}
+	}
+	return data, nil
+}
+
 func (s *sandbox) readFileBytes(abs string) ([]byte, error) {
 	if data, ok := s.staged[abs]; ok {
 		return data, nil
 	}
-	data, err := os.ReadFile(abs)
-	if err == nil && s.ledger != nil {
-		if qErr := s.ledger.recordReadBytes(int64(len(data))); qErr != nil {
-			return nil, qErr
-		}
-	}
-	return data, err
+	return s.readDiskFileBounded(abs)
 }
 
-func (s *sandbox) recordOriginal(abs, rel string) {
+func (s *sandbox) recordOriginal(abs, rel string) error {
 	if _, exists := s.originals[abs]; exists {
-		return
+		return nil
 	}
-	data, err := os.ReadFile(abs)
+	data, err := s.readDiskFileBounded(abs)
 	if err == nil {
-		cp := make([]byte, len(data))
-		copy(cp, data)
-		s.originals[abs] = origFileSnap{existed: true, data: cp}
-	} else {
+		s.originals[abs] = origFileSnap{existed: true, data: data}
+	} else if errors.Is(err, os.ErrNotExist) {
 		s.originals[abs] = origFileSnap{existed: false}
+	} else {
+		return err
 	}
 	s.originalOrder = append(s.originalOrder, rel)
 	s.absByRel[rel] = abs
+	return nil
 }
 
 func isGitMetadataPath(rel string) bool {
@@ -521,13 +567,25 @@ func (s *sandbox) writeContainedFile(abs string, data []byte) error {
 }
 
 func (s *sandbox) stageWrite(abs, rel string, data []byte) error {
+	return s.stageWriteWithOriginal(abs, rel, data, nil, false)
+}
+
+func (s *sandbox) stageWriteWithOriginal(abs, rel string, data []byte, origData []byte, hasOrigData bool) error {
 	if err := s.checkWriteAllowed(abs, rel); err != nil {
 		return err
 	}
 	if _, _, err := s.resolvePath(abs); err != nil {
 		return err
 	}
-	s.recordOriginal(abs, rel)
+	if _, exists := s.originals[abs]; !exists {
+		if hasOrigData {
+			s.originals[abs] = origFileSnap{existed: true, data: origData}
+			s.originalOrder = append(s.originalOrder, rel)
+			s.absByRel[rel] = abs
+		} else if err := s.recordOriginal(abs, rel); err != nil {
+			return err
+		}
+	}
 	delete(s.netDiffCache, abs)
 	if s.dryRun || s.atomic {
 		if _, exists := s.staged[abs]; !exists {
@@ -628,14 +686,26 @@ func (s *sandbox) computeNetDiffs(committedOnly bool) (edited []string, diffs []
 		}
 		orig := s.originals[abs]
 		var curBytes []byte
+		var readErr error
 		if !committedOnly {
 			if stData, ok := s.staged[abs]; ok {
 				curBytes = stData
 			} else {
-				curBytes, _ = os.ReadFile(abs)
+				curBytes, readErr = s.readDiskFileBounded(abs)
 			}
 		} else {
-			curBytes, _ = os.ReadFile(abs)
+			curBytes, readErr = s.readDiskFileBounded(abs)
+		}
+		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+			edited = append(edited, rel)
+			if s.diffMode != "none" {
+				if len(diffs) < 20 {
+					diffs = append(diffs, fmt.Sprintf("--- %s (diff skipped: %v)", rel, readErr))
+				} else {
+					omittedFiles++
+				}
+			}
+			continue
 		}
 		if orig.existed && bytes.Equal(orig.data, curBytes) {
 			continue
@@ -3727,6 +3797,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				specs = []editSpec{{target: target, replacement: replacement, opts: parseOpts(optsVal, editOpts{})}}
 			}
 
+			_, wasStaged := sb.staged[abs]
 			data, err := sb.readFileBytes(abs)
 			if err != nil {
 				panic(vm.NewGoError(err))
@@ -3813,7 +3884,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			}
 
 			newBytes := []byte(curText)
-			if err := sb.stageWrite(abs, rel, newBytes); err != nil {
+			if err := sb.stageWriteWithOriginal(abs, rel, newBytes, data, !wasStaged); err != nil {
 				panic(vm.NewGoError(err))
 			}
 			sb.ledger.recordStep(fmt.Sprintf("fs.edit(%q)", rel))
@@ -3876,6 +3947,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				panic(vm.NewGoError(errors.New(msg)))
 			}
 
+			_, wasStaged := sb.staged[abs]
 			data, err := sb.readFileBytes(abs)
 			if err != nil {
 				panic(vm.NewGoError(err))
@@ -3906,7 +3978,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				return vm.ToValue(map[string]any{"ok": true, "changed": false, "file": rel, "dryRun": sb.dryRun})
 			}
 			newBytes := []byte(newText)
-			if err := sb.stageWrite(abs, rel, newBytes); err != nil {
+			if err := sb.stageWriteWithOriginal(abs, rel, newBytes, data, !wasStaged); err != nil {
 				panic(vm.NewGoError(err))
 			}
 			sb.ledger.recordStep(fmt.Sprintf("fs.editLines(%q)", rel))

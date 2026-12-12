@@ -61,16 +61,57 @@ func (l *execLedger) checkShellQuota(n int) error {
 	return nil
 }
 
-func (l *execLedger) recordReadBytes(n int64) error {
+func readQuotaExceededError() error {
+	return fmt.Errorf("file read byte quota exceeded (%d MiB max per invocation)", maxReadBytesPerExec/(1024*1024))
+}
+
+func (l *execLedger) remainingReadBytes() int64 {
+	if l == nil {
+		return maxReadBytesPerExec
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	rem := maxReadBytesPerExec - l.fileReadBytes
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+func (l *execLedger) checkReadBudget(n int64) error {
 	if n <= 0 {
+		return nil
+	}
+	if l == nil {
+		if n > maxReadBytesPerExec {
+			return readQuotaExceededError()
+		}
 		return nil
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.fileReadBytes+n > maxReadBytesPerExec {
-		return fmt.Errorf("file read byte quota exceeded (%d MiB max per invocation)", maxReadBytesPerExec/(1024*1024))
+		return readQuotaExceededError()
 	}
+	return nil
+}
+
+func (l *execLedger) recordReadBytes(n int64) error {
+	if n <= 0 {
+		return nil
+	}
+	if l == nil {
+		if n > maxReadBytesPerExec {
+			return readQuotaExceededError()
+		}
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	l.fileReadBytes += n
+	if l.fileReadBytes > maxReadBytesPerExec {
+		return readQuotaExceededError()
+	}
 	return nil
 }
 
