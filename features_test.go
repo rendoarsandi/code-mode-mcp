@@ -1116,13 +1116,13 @@ func BenchmarkFormatReadSmart(b *testing.B) {
 	}
 
 	mixedBatch := make([]readSmartEntry, 0, 10)
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		mixedBatch = append(mixedBatch, readSmartEntry{
 			Rel:  fmt.Sprintf("pkg/small_%d.go", i),
 			Data: makeSyntheticGoData(6),
 		})
 	}
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		mixedBatch = append(mixedBatch, readSmartEntry{
 			Rel:  fmt.Sprintf("pkg/large_%d.go", i),
 			Data: makeSyntheticGoData(150),

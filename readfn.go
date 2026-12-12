@@ -159,10 +159,7 @@ func numberedPrefixExtraBytes(startLine, lineCount int) int {
 	endLine := startLine + lineCount - 1
 	extra := 0
 	for threshold := 10000; threshold <= endLine; threshold *= 10 {
-		first := startLine
-		if first < threshold {
-			first = threshold
-		}
+		first := max(startLine, threshold)
 		extra += endLine - first + 1
 		if threshold > endLine/10 {
 			break
@@ -505,11 +502,10 @@ func firstNonWSByte(s string) byte {
 }
 
 func hasArrowOrFnAfterEq(rest string) bool {
-	eq := strings.IndexByte(rest, '=')
-	if eq < 0 {
+	_, after, ok := strings.Cut(rest, "=")
+	if !ok {
 		return false
 	}
-	after := rest[eq+1:]
 	return strings.IndexByte(after, '(') >= 0 || strings.Contains(after, "=>") || strings.Contains(after, "function")
 }
 
@@ -982,10 +978,7 @@ func extractPythonSymbols(lines []string) []symbolInfo {
 		for len(stack) > 0 && indent <= stack[len(stack)-1].baseIndent {
 			top := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
-			endIdx := lastNonBlank
-			if endIdx < top.defIdx {
-				endIdx = top.defIdx
-			}
+			endIdx := max(lastNonBlank, top.defIdx)
 			out[top.symIdx].EndLine = endIdx + 1
 		}
 		lastNonBlank = i
@@ -1009,10 +1002,7 @@ func extractPythonSymbols(lines []string) []symbolInfo {
 	for len(stack) > 0 {
 		top := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		endIdx := lastNonBlank
-		if endIdx < top.defIdx {
-			endIdx = top.defIdx
-		}
+		endIdx := max(lastNonBlank, top.defIdx)
 		out[top.symIdx].EndLine = endIdx + 1
 	}
 	return out

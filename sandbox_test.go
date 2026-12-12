@@ -1254,7 +1254,7 @@ func TestGitDirConfigPathsScansModulesWithBoundsAndNoSymlinkEscape(t *testing.T)
 
 	// Create a config deeper than maxGitModulesWalkDepth.
 	deepDir := filepath.Join(gitDir, "modules")
-	for i := 0; i < maxGitModulesWalkDepth+2; i++ {
+	for i := range maxGitModulesWalkDepth + 2 {
 		deepDir = filepath.Join(deepDir, fmt.Sprintf("d%d", i))
 	}
 	if err := os.MkdirAll(deepDir, 0755); err != nil {

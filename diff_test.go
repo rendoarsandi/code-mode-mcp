@@ -234,14 +234,14 @@ func TestMyersCompactTraceMatchesReference(t *testing.T) {
 	// Exact hardCapD = 1500 boundary: 750 replaced lines => D = 1500 (still exact Myers).
 	exactCapOld := makeNumberedLines(800, "base")
 	exactCapNew := append([]string(nil), exactCapOld...)
-	for i := 0; i < 750; i++ {
+	for i := range 750 {
 		exactCapNew[i] = fmt.Sprintf("rep %04d", i)
 	}
 
 	// Just over hardCapD: 751 replaced lines => D = 1502 > 1500 (hits fallback).
 	overCapOld := makeNumberedLines(800, "base")
 	overCapNew := append([]string(nil), overCapOld...)
-	for i := 0; i < 751; i++ {
+	for i := range 751 {
 		overCapNew[i] = fmt.Sprintf("rep %04d", i)
 	}
 

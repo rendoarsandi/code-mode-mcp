@@ -99,10 +99,7 @@ func myersLineDiffWithLimit(a, b []string, maxTraceD int) myersResult {
 		return res
 	}
 
-	maxD := n + m
-	if maxD > myersHardCapD {
-		maxD = myersHardCapD
-	}
+	maxD := min(n+m, myersHardCapD)
 	traceLimit := maxTraceD
 	if traceLimit < 0 || traceLimit > maxD {
 		traceLimit = maxD
@@ -113,10 +110,7 @@ func myersLineDiffWithLimit(a, b []string, maxTraceD int) myersResult {
 	maxEntries := traceLimit * (traceLimit + 1) / 2
 	var trace []int
 	if traceLimit > 0 {
-		initCap := maxEntries
-		if initCap > 64 {
-			initCap = 64
-		}
+		initCap := min(maxEntries, 64)
 		trace = make([]int, 0, initCap)
 	}
 
@@ -126,13 +120,7 @@ func myersLineDiffWithLimit(a, b []string, maxTraceD int) myersResult {
 			base := len(trace)
 			need := base + d
 			if need > cap(trace) {
-				newCap := cap(trace) * 2
-				if newCap < need {
-					newCap = need
-				}
-				if newCap > maxEntries {
-					newCap = maxEntries
-				}
+				newCap := min(max(cap(trace)*2, need), maxEntries)
 				grown := make([]int, base, newCap)
 				copy(grown, trace)
 				trace = grown
