@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -1544,4 +1545,225 @@ func TestReadAndReadLinesClampingEdgeCases(t *testing.T) {
 			t.Errorf("%s: expected error containing %q, got %q", tc.code, tc.want, errRes.Error)
 		}
 	}
+}
+
+func TestRunGitBoundedOutputAndEarlyMaxLines(t *testing.T) {
+	ws := t.TempDir()
+	runGitHelper(t, ws, "init")
+
+	// Create a highly compressible >64 MiB file (70 MiB of repeated lines),
+	// commit it, and remove it from the working tree so it only lives in .git/objects.
+	largePath := filepath.Join(ws, "large.txt")
+	f, err := os.Create(largePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := []byte(strings.Repeat("a", 63) + "\n") // 64 bytes per line
+	chunk := make([]byte, 0, 1<<20)
+	for len(chunk) < 1<<20 {
+		chunk = append(chunk, line...)
+	}
+	const largeSizeMiB = 70
+	for i := 0; i < largeSizeMiB; i++ {
+		if _, err := f.Write(chunk); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	runGitHelper(t, ws, "add", "large.txt")
+	runGitHelper(t, ws, "commit", "-m", "commit large compressible blob")
+	if err := os.Remove(largePath); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("git.show exceeding maxReadBytesPerExec fails with read quota error", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: true,
+			Code:     `const s = git.show("HEAD:large.txt"); print("LEN=" + s.length);`,
+		})
+		if res.Error == "" {
+			t.Fatalf("expected read quota error for 70 MiB blob, got stdout=%q result=%#v", res.Stdout, res.Result)
+		}
+		if !strings.Contains(res.Error, "file read byte quota exceeded") {
+			t.Fatalf("expected 'file read byte quota exceeded' error, got: %q", res.Error)
+		}
+		if strings.Contains(res.Stdout, "LEN=") {
+			t.Fatalf("expected git.show to abort before printing LEN, got stdout=%q", res.Stdout)
+		}
+	})
+
+	t.Run("git.show with maxLines=1 stops early without hitting read quota", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: true,
+			Code:     `git.show("HEAD:large.txt", { maxLines: 1 })`,
+		})
+		if res.Error != "" {
+			t.Fatalf("expected git.show with maxLines=1 to succeed, got error: %s", res.Error)
+		}
+		out, ok := res.Result.(string)
+		if !ok {
+			t.Fatalf("expected string result, got %T", res.Result)
+		}
+		wantPrefix := strings.Repeat("a", 63) + "\n... [truncated: showed 1/"
+		if !strings.HasPrefix(out, wantPrefix) {
+			t.Fatalf("unexpected git.show maxLines=1 output: %q", out)
+		}
+	})
+
+	t.Run("git.status inherits bounded runner and works normally", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: true,
+			Code:     `git.status()`,
+		})
+		if res.Error != "" {
+			t.Fatalf("git.status failed: %s", res.Error)
+		}
+		out, _ := res.Result.(string)
+		if !strings.Contains(out, "D large.txt") {
+			t.Fatalf("expected deleted large.txt in git.status, got: %q", out)
+		}
+	})
+
+	t.Run("large git stderr is capped while keeping error readable", func(t *testing.T) {
+		fakeBin := t.TempDir()
+		fakeGit := filepath.Join(fakeBin, "git")
+		script := "#!/bin/sh\n" +
+			"printf 'fatal: readable stderr header\\n' >&2\n" +
+			"awk 'BEGIN { s = sprintf(\"%01023d\", 0); for (i = 0; i < 100; i++) print s > \"/dev/stderr\" }'\n" +
+			"exit 128\n"
+		if err := os.WriteFile(fakeGit, []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		sb := &sandbox{ctx: context.Background(), root: ws, ledger: newExecLedger()}
+		_, err := sb.runGit("status", "--short")
+		if err == nil {
+			t.Fatalf("expected fake git to fail")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "fatal: readable stderr header") {
+			t.Fatalf("expected readable stderr header, got prefix: %q", msg[:min(len(msg), 200)])
+		}
+		if !strings.Contains(msg, "stderr truncated") {
+			t.Fatalf("expected stderr truncation notice for >%d-byte stderr, got len=%d", maxGitStderrBytes, len(msg))
+		}
+		if len(msg) > maxGitStderrBytes+256 {
+			t.Fatalf("expected capped stderr message length <= %d, got %d", maxGitStderrBytes+256, len(msg))
+		}
+	})
+}
+
+func TestRunShellCmdRawBoundedOutput(t *testing.T) {
+	ws := t.TempDir()
+	// Emit ~3 MiB (> maxJobOutputBytes = 2 MiB) to both stdout and stderr via synchronous sh.run.
+	cmd := `awk 'BEGIN { s = sprintf("%01023d", 0); for (i = 0; i < 3200; i++) { print s; print s > "/dev/stderr" } }'`
+
+	t.Run("runShellCmdRaw caps stdout and stderr at maxJobOutputBytes", func(t *testing.T) {
+		code, stdout, stderr, timedOut := runShellCmdRaw(context.Background(), ws, cmd, "")
+		if timedOut {
+			t.Fatalf("unexpected timeout")
+		}
+		if code != 0 {
+			t.Fatalf("expected exit code 0, got %d", code)
+		}
+		if len(stdout) != maxJobOutputBytes {
+			t.Fatalf("expected stdout capped at %d bytes, got %d", maxJobOutputBytes, len(stdout))
+		}
+		if len(stderr) != maxJobOutputBytes {
+			t.Fatalf("expected stderr capped at %d bytes, got %d", maxJobOutputBytes, len(stderr))
+		}
+	})
+
+	t.Run("sh.run caps large synchronous output and preserves exit code", func(t *testing.T) {
+		allowShell := true
+		res := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &allowShell,
+			Code: fmt.Sprintf(`
+				const r = sh.run(%q);
+				({ code: r.code, outLen: r.stdout.length, errLen: r.stderr.length });
+			`, cmd),
+		})
+		if res.Error != "" {
+			t.Fatalf("sh.run failed: %s", res.Error)
+		}
+		m, ok := res.Result.(map[string]any)
+		if !ok {
+			t.Fatalf("expected map result, got %#v", res.Result)
+		}
+		if m["code"] != int64(0) {
+			t.Fatalf("expected exit code 0, got %#v", m["code"])
+		}
+		if m["outLen"] != int64(maxJobOutputBytes) {
+			t.Fatalf("expected outLen=%d, got %#v", maxJobOutputBytes, m["outLen"])
+		}
+		if m["errLen"] != int64(maxJobOutputBytes) {
+			t.Fatalf("expected errLen=%d, got %#v", maxJobOutputBytes, m["errLen"])
+		}
+	})
+}
+
+func TestQuotaBoundedWriterEdgeCases(t *testing.T) {
+	t.Run("exact maxLines with trailing blank lines does not trigger truncation", func(t *testing.T) {
+		canceled := false
+		w := &quotaBoundedWriter{
+			maxBytes: 1024,
+			maxLines: 2,
+			cancel:   func() { canceled = true },
+		}
+		if _, err := w.Write([]byte("line1\nline2\n\n")); err != nil {
+			t.Fatalf("unexpected write error: %v", err)
+		}
+		qErr, linesExceeded := w.status()
+		if qErr != nil || linesExceeded || canceled {
+			t.Fatalf("expected no truncation/cancel, got qErr=%v linesExceeded=%v canceled=%v", qErr, linesExceeded, canceled)
+		}
+		if got := strings.TrimSpace(w.String()); got != "line1\nline2" {
+			t.Fatalf("unexpected content: %q", got)
+		}
+	})
+
+	t.Run("leading whitespace skipped and blank inner line preserved when maxLines exceeded", func(t *testing.T) {
+		canceled := false
+		w := &quotaBoundedWriter{
+			maxBytes: 1024,
+			maxLines: 2,
+			cancel:   func() { canceled = true },
+		}
+		_, err := w.Write([]byte("\n\nline1\n\nline3\n"))
+		if !errors.Is(err, errStreamLinesExceeded) {
+			t.Fatalf("expected errStreamLinesExceeded, got %v", err)
+		}
+		qErr, linesExceeded := w.status()
+		if qErr != nil || !linesExceeded || !canceled {
+			t.Fatalf("expected linesExceeded+canceled, got qErr=%v linesExceeded=%v canceled=%v", qErr, linesExceeded, canceled)
+		}
+		if got := strings.TrimSuffix(w.String(), "\n"); got != "line1\n" {
+			t.Fatalf("unexpected buffered content: %q", got)
+		}
+	})
+
+	t.Run("single line exceeding byte cap cancels and returns quota error", func(t *testing.T) {
+		canceled := false
+		w := &quotaBoundedWriter{
+			maxBytes: 32,
+			maxLines: 1,
+			cancel:   func() { canceled = true },
+		}
+		_, err := w.Write([]byte(strings.Repeat("z", 64)))
+		if err == nil || !strings.Contains(err.Error(), "output byte limit exceeded") {
+			t.Fatalf("expected output byte limit error, got %v", err)
+		}
+		if !canceled {
+			t.Fatalf("expected cancel to be called on byte limit overflow")
+		}
+	})
 }
