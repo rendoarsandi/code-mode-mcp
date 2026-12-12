@@ -1587,6 +1587,24 @@ func parseGitConfigHeader(line string) (section, subsection, rest string, ok boo
 	return section, "", rest, section != ""
 }
 
+func isValidGitConfigKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		isAlpha := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isAlpha {
+			return false
+		}
+		if !isAlpha && !isDigit && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
 func parseGitConfigKeyValue(line string) (key, val string, ok bool) {
 	line = strings.TrimSpace(line)
 	if line == "" || line[0] == '#' || line[0] == ';' {
@@ -1600,23 +1618,37 @@ func parseGitConfigKeyValue(line string) (key, val string, ok bool) {
 			rawKey = rawKey[:idx]
 		}
 		key = strings.ToLower(strings.TrimSpace(rawKey))
-		if key == "" || strings.ContainsAny(key, " \t") {
+		if !isValidGitConfigKey(key) {
 			return "", "", false
 		}
 		return key, "true", true
 	}
 	key = strings.ToLower(strings.TrimSpace(before))
-	if key == "" {
+	if !isValidGitConfigKey(key) {
 		return "", "", false
 	}
-	rawVal := strings.TrimSpace(after)
+	rawVal := strings.TrimLeft(after, " \t")
 	var sb strings.Builder
+	var pendingSpace strings.Builder
 	inQuote := false
 	escaped := false
 	for i := 0; i < len(rawVal); i++ {
 		c := rawVal[i]
 		if escaped {
-			sb.WriteByte(c)
+			if pendingSpace.Len() > 0 {
+				sb.WriteString(pendingSpace.String())
+				pendingSpace.Reset()
+			}
+			switch c {
+			case 'n':
+				sb.WriteByte('\n')
+			case 't':
+				sb.WriteByte('\t')
+			case 'b':
+				sb.WriteByte('\b')
+			default:
+				sb.WriteByte(c)
+			}
 			escaped = false
 			continue
 		}
@@ -1625,15 +1657,32 @@ func parseGitConfigKeyValue(line string) (key, val string, ok bool) {
 			continue
 		}
 		if c == '"' {
+			if !inQuote && pendingSpace.Len() > 0 {
+				sb.WriteString(pendingSpace.String())
+				pendingSpace.Reset()
+			}
 			inQuote = !inQuote
 			continue
 		}
-		if !inQuote && (c == '#' || c == ';') {
-			break
+		if !inQuote {
+			if c == '#' || c == ';' {
+				break
+			}
+			if c == ' ' || c == '\t' {
+				pendingSpace.WriteByte(c)
+				continue
+			}
+		}
+		if pendingSpace.Len() > 0 {
+			sb.WriteString(pendingSpace.String())
+			pendingSpace.Reset()
 		}
 		sb.WriteByte(c)
 	}
-	return key, strings.TrimSpace(sb.String()), true
+	if inQuote || escaped {
+		return "", "", false
+	}
+	return key, sb.String(), true
 }
 
 func joinGitConfigContinuationLines(content string) []string {
@@ -1641,27 +1690,44 @@ func joinGitConfigContinuationLines(content string) []string {
 	out := make([]string, 0, len(rawLines))
 	var acc strings.Builder
 	continuing := false
+	inQuote := false
 	for _, raw := range rawLines {
 		line := strings.TrimSuffix(raw, "\r")
-		if continuing {
-			acc.WriteString(line)
-			line = acc.String()
-			acc.Reset()
-			continuing = false
-		}
-		trimmed := strings.TrimSpace(line)
-		if trimmed != "" && trimmed[0] != '#' && trimmed[0] != ';' {
-			bs := 0
-			for i := len(line) - 1; i >= 0 && line[i] == '\\'; i-- {
-				bs++
-			}
-			if bs%2 == 1 {
-				acc.WriteString(line[:len(line)-1])
-				continuing = true
+		escaped := false
+		commented := false
+		for i := 0; i < len(line); i++ {
+			c := line[i]
+			if escaped {
+				escaped = false
 				continue
 			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inQuote = !inQuote
+				continue
+			}
+			if !inQuote && (c == '#' || c == ';') {
+				commented = true
+				break
+			}
 		}
-		out = append(out, line)
+		if !commented && escaped {
+			acc.WriteString(line[:len(line)-1])
+			continuing = true
+			continue
+		}
+		if continuing {
+			acc.WriteString(line)
+			out = append(out, acc.String())
+			acc.Reset()
+			continuing = false
+		} else {
+			out = append(out, line)
+		}
+		inQuote = false
 	}
 	if continuing {
 		out = append(out, acc.String())
@@ -1756,7 +1822,8 @@ func collectDangerousGitConfigOverrides(startDir, boundaryRoot string) ([]gitCon
 			return nil
 		}
 
-		for _, rawLine := range joinGitConfigContinuationLines(string(data)) {
+		content := strings.TrimPrefix(string(data), "\xef\xbb\xbf")
+		for _, rawLine := range joinGitConfigContinuationLines(content) {
 			rest := strings.TrimSpace(rawLine)
 			if rest == "" || rest[0] == '#' || rest[0] == ';' {
 				continue
@@ -1777,10 +1844,12 @@ func collectDangerousGitConfigOverrides(startDir, boundaryRoot string) ([]gitCon
 			if rest == "" {
 				continue
 			}
-			if k, v, ok := parseGitConfigKeyValue(rest); ok {
-				if err := handleKV(k, v); err != nil {
-					return err
-				}
+			k, v, ok := parseGitConfigKeyValue(rest)
+			if !ok {
+				return fmt.Errorf("malformed git config entry in %s", absCfg)
+			}
+			if err := handleKV(k, v); err != nil {
+				return err
 			}
 		}
 		return nil
