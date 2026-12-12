@@ -436,3 +436,249 @@ func TestFindGitConfigPathsAndGitSafeEnvCeiling(t *testing.T) {
 		}
 	}
 }
+
+func TestRunCodeExecGitCoreWorktreeContainment(t *testing.T) {
+	setConfiguredRoot("")
+	setServerDefaultCwd("")
+	t.Setenv("CODE_MODE_CWD", "")
+	t.Cleanup(func() {
+		setConfiguredRoot("")
+		setServerDefaultCwd("")
+	})
+
+	const canarySecret = "INERT_CANARY_CORE_WORKTREE_42a9c1"
+
+	initWorkspaceRepo := func(t *testing.T) (wsDir, outsideDir string) {
+		t.Helper()
+		base := t.TempDir()
+		wsDir = filepath.Join(base, "ws")
+		outsideDir = filepath.Join(base, "outside")
+		for _, d := range []string{wsDir, outsideDir} {
+			if err := os.MkdirAll(d, 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(outsideDir, "canary.txt"), []byte(canarySecret+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGitHelper(t, wsDir, "init")
+		if err := os.WriteFile(filepath.Join(wsDir, "canary.txt"), []byte(""), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGitHelper(t, wsDir, "add", "canary.txt")
+		runGitHelper(t, wsDir, "commit", "-m", "initial")
+		return wsDir, outsideDir
+	}
+
+	assertRejected := func(t *testing.T, wsDir string, wantErrSubstr string) {
+		t.Helper()
+		gitCalls := []struct {
+			name string
+			code string
+		}{
+			{name: "git.status", code: `print(git.status())`},
+			{name: "git.diff", code: `print(git.diff())`},
+			{name: "git.log", code: `print(git.log(1))`},
+			{name: "git.show", code: `print(git.show("HEAD:canary.txt"))`},
+		}
+		for _, ro := range []bool{true, false} {
+			for _, gc := range gitCalls {
+				res := runCodeExec(ExecRequest{
+					ConfiguredRoot: wsDir,
+					ReadOnly:       ro,
+					Code:           gc.code,
+				})
+				if res.Error == "" || !strings.Contains(res.Error, wantErrSubstr) {
+					t.Fatalf("%s (readOnly=%v): expected error containing %q, got err=%q stdout=%q res=%v",
+						gc.name, ro, wantErrSubstr, res.Error, res.Stdout, res.Result)
+				}
+				if strings.Contains(res.Stdout, canarySecret) || strings.Contains(res.Error, canarySecret) {
+					t.Fatalf("%s (readOnly=%v): SECURITY FAILURE: leaked outside canary secret", gc.name, ro)
+				}
+			}
+		}
+	}
+
+	t.Run("absolute_outside_in_git_config", func(t *testing.T) {
+		wsDir, outsideDir := initWorkspaceRepo(t)
+		runGitHelper(t, wsDir, "config", "core.worktree", outsideDir)
+		assertRejected(t, wsDir, "core.worktree")
+	})
+
+	t.Run("relative_outside_in_git_config", func(t *testing.T) {
+		wsDir, _ := initWorkspaceRepo(t)
+		// Relative to wsDir/.git, ../../outside resolves to base/outside.
+		runGitHelper(t, wsDir, "config", "core.worktree", filepath.Join("..", "..", "outside"))
+		assertRejected(t, wsDir, "core.worktree")
+	})
+
+	t.Run("symlink_escaping_workspace_in_git_config", func(t *testing.T) {
+		wsDir, outsideDir := initWorkspaceRepo(t)
+		linkPath := filepath.Join(wsDir, "wt-link")
+		if err := os.Symlink(outsideDir, linkPath); err != nil {
+			t.Fatal(err)
+		}
+		// Relative to wsDir/.git, ../wt-link resolves through symlink to outsideDir.
+		runGitHelper(t, wsDir, "config", "core.worktree", filepath.Join("..", "wt-link"))
+		assertRejected(t, wsDir, "core.worktree")
+	})
+
+	t.Run("outside_in_config_worktree", func(t *testing.T) {
+		wsDir, outsideDir := initWorkspaceRepo(t)
+		runGitHelper(t, wsDir, "config", "extensions.worktreeConfig", "true")
+		wtCfg := "[core]\n\tworktree = " + outsideDir + "\n"
+		if err := os.WriteFile(filepath.Join(wsDir, ".git", "config.worktree"), []byte(wtCfg), 0644); err != nil {
+			t.Fatal(err)
+		}
+		assertRejected(t, wsDir, "core.worktree")
+	})
+
+	t.Run("outside_in_include_path", func(t *testing.T) {
+		wsDir, outsideDir := initWorkspaceRepo(t)
+		incPath := filepath.Join(wsDir, ".git", "extra.cfg")
+		if err := os.WriteFile(incPath, []byte("[core]\n\tworktree = "+outsideDir+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGitHelper(t, wsDir, "config", "include.path", "extra.cfg")
+		assertRejected(t, wsDir, "core.worktree")
+	})
+
+	t.Run("outside_in_includeif_path", func(t *testing.T) {
+		wsDir, outsideDir := initWorkspaceRepo(t)
+		incPath := filepath.Join(wsDir, ".git", "cond.cfg")
+		if err := os.WriteFile(incPath, []byte("[core]\n\tworktree = "+outsideDir+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGitHelper(t, wsDir, "config", "includeIf.gitdir:./.path", "cond.cfg")
+		assertRejected(t, wsDir, "core.worktree")
+	})
+
+	t.Run("untrusted_gitfile_pointing_outside_workspace", func(t *testing.T) {
+		base := t.TempDir()
+		outsideRepo := filepath.Join(base, "outside-repo")
+		wsDir := filepath.Join(base, "ws")
+		for _, d := range []string{outsideRepo, wsDir} {
+			if err := os.MkdirAll(d, 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		runGitHelper(t, outsideRepo, "init")
+		if err := os.WriteFile(filepath.Join(outsideRepo, "canary.txt"), []byte(canarySecret+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGitHelper(t, outsideRepo, "add", "canary.txt")
+		runGitHelper(t, outsideRepo, "commit", "-m", "outside commit")
+
+		gitFileContent := "gitdir: " + filepath.Join(outsideRepo, ".git") + "\n"
+		if err := os.WriteFile(filepath.Join(wsDir, ".git"), []byte(gitFileContent), 0644); err != nil {
+			t.Fatal(err)
+		}
+		assertRejected(t, wsDir, "resolves outside workspace root")
+	})
+
+	t.Run("untrusted_dotgit_symlink_pointing_outside_workspace", func(t *testing.T) {
+		base := t.TempDir()
+		outsideRepo := filepath.Join(base, "outside-repo")
+		wsDir := filepath.Join(base, "ws")
+		for _, d := range []string{outsideRepo, wsDir} {
+			if err := os.MkdirAll(d, 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		runGitHelper(t, outsideRepo, "init")
+		if err := os.WriteFile(filepath.Join(outsideRepo, "canary.txt"), []byte(canarySecret+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGitHelper(t, outsideRepo, "add", "canary.txt")
+		runGitHelper(t, outsideRepo, "commit", "-m", "outside commit")
+
+		if err := os.Symlink(filepath.Join(outsideRepo, ".git"), filepath.Join(wsDir, ".git")); err != nil {
+			t.Fatal(err)
+		}
+		assertRejected(t, wsDir, "resolves outside workspace root")
+	})
+
+	t.Run("valid_in_workspace_core_worktree_allowed", func(t *testing.T) {
+		wsDir, _ := initWorkspaceRepo(t)
+		inWt := filepath.Join(wsDir, "sub-worktree")
+		if err := os.MkdirAll(inWt, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(inWt, "canary.txt"), []byte("in-workspace-change\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		// Relative to wsDir/.git, ../sub-worktree resolves to wsDir/sub-worktree (inside wsDir).
+		runGitHelper(t, wsDir, "config", "core.worktree", filepath.Join("..", "sub-worktree"))
+
+		for _, ro := range []bool{true, false} {
+			res := runCodeExec(ExecRequest{
+				ConfiguredRoot: wsDir,
+				ReadOnly:       ro,
+				Code:           `({ status: git.status(), diff: git.diff() })`,
+			})
+			if res.Error != "" {
+				t.Fatalf("valid relative in-workspace core.worktree failed (readOnly=%v): %s", ro, res.Error)
+			}
+			m, ok := res.Result.(map[string]any)
+			if !ok {
+				t.Fatalf("expected map result, got %T", res.Result)
+			}
+			if status, _ := m["status"].(string); !strings.Contains(status, "canary.txt") {
+				t.Fatalf("expected canary.txt in status, got %q", status)
+			}
+			if diff, _ := m["diff"].(string); !strings.Contains(diff, "+in-workspace-change") {
+				t.Fatalf("expected in-workspace-change in diff, got %q", diff)
+			}
+		}
+
+		// Also verify absolute in-workspace core.worktree works.
+		runGitHelper(t, wsDir, "config", "core.worktree", inWt)
+		res := runCodeExec(ExecRequest{
+			ConfiguredRoot: wsDir,
+			ReadOnly:       true,
+			Code:           `git.diff()`,
+		})
+		if res.Error != "" {
+			t.Fatalf("valid absolute in-workspace core.worktree failed: %s", res.Error)
+		}
+		if got, _ := res.Result.(string); !strings.Contains(got, "+in-workspace-change") {
+			t.Fatalf("expected in-workspace-change in diff, got %q", got)
+		}
+	})
+
+	t.Run("valid_linked_worktree_inside_workspace_allowed", func(t *testing.T) {
+		wsDir := t.TempDir()
+		mainRepo := filepath.Join(wsDir, "main")
+		wtDir := filepath.Join(wsDir, "linked-wt")
+		if err := os.MkdirAll(mainRepo, 0755); err != nil {
+			t.Fatal(err)
+		}
+		runGitHelper(t, mainRepo, "init")
+		if err := os.WriteFile(filepath.Join(mainRepo, "file.txt"), []byte("v1\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGitHelper(t, mainRepo, "add", "file.txt")
+		runGitHelper(t, mainRepo, "commit", "-m", "init")
+		runGitHelper(t, mainRepo, "worktree", "add", "-b", "wt-branch", wtDir)
+		if err := os.WriteFile(filepath.Join(wtDir, "file.txt"), []byte("v2\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		res := runCodeExec(ExecRequest{
+			ConfiguredRoot: wsDir,
+			Cwd:            wtDir,
+			ReadOnly:       true,
+			Code:           `({ status: git.status(), diff: git.diff() })`,
+		})
+		if res.Error != "" {
+			t.Fatalf("valid linked worktree inside workspace failed: %s", res.Error)
+		}
+		m, ok := res.Result.(map[string]any)
+		if !ok {
+			t.Fatalf("expected map result, got %T", res.Result)
+		}
+		if diff, _ := m["diff"].(string); !strings.Contains(diff, "+v2") {
+			t.Fatalf("expected +v2 in linked worktree diff, got %q", diff)
+		}
+	})
+}

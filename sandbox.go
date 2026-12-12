@@ -1793,6 +1793,45 @@ func validateAlternatesContainment(ctx context.Context, objectsDir, boundary str
 	return nil
 }
 
+type gitConfigSource struct {
+	path   string
+	gitDir string
+}
+
+func validateGitCoreWorktree(rawVal, gitDir, boundaryRoot string) error {
+	val := strings.TrimSpace(rawVal)
+	if val == "" {
+		return fmt.Errorf("git core.worktree must not be empty")
+	}
+	target := val
+	if target == "~" || strings.HasPrefix(target, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return fmt.Errorf("git core.worktree %q cannot resolve home directory", rawVal)
+		}
+		if target == "~" {
+			target = home
+		} else {
+			target = filepath.Join(home, target[2:])
+		}
+	} else if strings.HasPrefix(target, "~") {
+		return fmt.Errorf("git core.worktree %q uses unsupported tilde user expansion", rawVal)
+	} else if !filepath.IsAbs(target) {
+		if gitDir == "" {
+			return fmt.Errorf("git core.worktree %q cannot be resolved without a git directory", rawVal)
+		}
+		target = filepath.Join(gitDir, target)
+	}
+	resolved, err := resolveCanonicalDir(target)
+	if err != nil {
+		return fmt.Errorf("git core.worktree %q cannot be resolved: %w", rawVal, err)
+	}
+	if boundaryRoot != "" && !isWithinRoot(boundaryRoot, resolved) {
+		return fmt.Errorf("git core.worktree %q escapes workspace root", rawVal)
+	}
+	return nil
+}
+
 func validateGitObjectsContainment(ctx context.Context, dir, boundary string, remainingTotal *int64, visited map[string]bool) error {
 	if boundary == "" || dir == "" {
 		return nil
@@ -1917,37 +1956,41 @@ func resolveContainedGitDirs(ctx context.Context, startDir, boundaryRoot string,
 	}, nil
 }
 
-func gitDirConfigPaths(gitDir, commonDir string) []string {
+func gitDirConfigSources(gitDir, commonDir string) []gitConfigSource {
 	cleanGitDir := filepath.Clean(gitDir)
 	cleanCommonDir := ""
 	if commonDir != "" {
 		cleanCommonDir = filepath.Clean(commonDir)
 	}
-	var paths []string
+	var sources []gitConfigSource
 	seen := make(map[string]bool)
-	addPath := func(p string) {
+	addSource := func(p, owningGitDir string) {
 		cleaned := filepath.Clean(p)
 		if !seen[cleaned] {
 			seen[cleaned] = true
-			paths = append(paths, cleaned)
+			sources = append(sources, gitConfigSource{path: cleaned, gitDir: owningGitDir})
 		}
 	}
 
-	addPath(filepath.Join(cleanGitDir, "config"))
+	addSource(filepath.Join(cleanGitDir, "config"), cleanGitDir)
 	if cleanCommonDir != "" {
-		addPath(filepath.Join(cleanCommonDir, "config"))
+		addSource(filepath.Join(cleanCommonDir, "config"), cleanGitDir)
 	}
-	addPath(filepath.Join(cleanGitDir, "config.worktree"))
+	addSource(filepath.Join(cleanGitDir, "config.worktree"), cleanGitDir)
 
 	remaining := maxGitModulesConfigFiles
 	modPaths := collectGitModulesConfigPaths(filepath.Join(cleanGitDir, "modules"), seen, remaining)
-	paths = append(paths, modPaths...)
+	for _, mp := range modPaths {
+		sources = append(sources, gitConfigSource{path: mp, gitDir: filepath.Dir(mp)})
+	}
 	remaining -= len(modPaths)
 	if cleanCommonDir != "" && cleanCommonDir != cleanGitDir && remaining > 0 {
 		commonModPaths := collectGitModulesConfigPaths(filepath.Join(cleanCommonDir, "modules"), seen, remaining)
-		paths = append(paths, commonModPaths...)
+		for _, mp := range commonModPaths {
+			sources = append(sources, gitConfigSource{path: mp, gitDir: filepath.Dir(mp)})
+		}
 	}
-	return paths
+	return sources
 }
 
 func findGitConfigPaths(startDir, boundaryRoot string) []string {
@@ -1955,7 +1998,12 @@ func findGitConfigPaths(startDir, boundaryRoot string) []string {
 	if err != nil || dirs.gitDir == "" {
 		return nil
 	}
-	return gitDirConfigPaths(dirs.gitDir, dirs.commonDir)
+	sources := gitDirConfigSources(dirs.gitDir, dirs.commonDir)
+	paths := make([]string, len(sources))
+	for i, src := range sources {
+		paths[i] = src.path
+	}
+	return paths
 }
 
 func parseGitConfigHeader(line string) (section, subsection, rest string, ok bool) {
@@ -2201,11 +2249,11 @@ func collectDangerousGitConfigOverrides(ctx context.Context, startDir, boundaryR
 	if dirs.gitDir == "" {
 		return nil, nil
 	}
-	return scanDangerousGitConfigPaths(ctx, gitDirConfigPaths(dirs.gitDir, dirs.commonDir), canonicalBoundary, &remainingTotal)
+	return scanDangerousGitConfigSources(ctx, gitDirConfigSources(dirs.gitDir, dirs.commonDir), canonicalBoundary, &remainingTotal)
 }
 
-func scanDangerousGitConfigPaths(ctx context.Context, cfgPaths []string, canonicalBoundary string, remainingTotal *int64) ([]gitConfigOverride, error) {
-	if len(cfgPaths) == 0 {
+func scanDangerousGitConfigSources(ctx context.Context, cfgSources []gitConfigSource, canonicalBoundary string, remainingTotal *int64) ([]gitConfigOverride, error) {
+	if len(cfgSources) == 0 {
 		return nil, nil
 	}
 
@@ -2224,21 +2272,22 @@ func scanDangerousGitConfigPaths(ctx context.Context, cfgPaths []string, canonic
 		}
 	}
 
-	var scan func(cfgPath string, depth int) error
-	scan = func(cfgPath string, depth int) error {
+	var scan func(cfgPath, cfgGitDir string, depth int) error
+	scan = func(cfgPath, cfgGitDir string, depth int) error {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 		}
 		absCfg := filepath.Clean(cfgPath)
-		if visited[absCfg] {
+		visitKey := absCfg + "\x00" + cfgGitDir
+		if visited[visitKey] {
 			return nil
 		}
 		if depth > maxGitConfigIncludeDepth {
 			return fmt.Errorf("git config include depth exceeds limit (%d) at %s", maxGitConfigIncludeDepth, absCfg)
 		}
-		visited[absCfg] = true
+		visited[visitKey] = true
 
 		data, err := readBoundedGitConfigFile(ctx, absCfg, canonicalBoundary, maxGitConfigFileBytes, remainingTotal)
 		if err != nil {
@@ -2252,6 +2301,12 @@ func scanDangerousGitConfigPaths(ctx context.Context, cfgPaths []string, canonic
 		subsection := ""
 		handleKV := func(k, v string) error {
 			switch section {
+			case "core":
+				if subsection == "" && k == "worktree" {
+					if err := validateGitCoreWorktree(v, cfgGitDir, canonicalBoundary); err != nil {
+						return err
+					}
+				}
 			case "filter":
 				if subsection != "" && (k == "clean" || k == "smudge" || k == "process") {
 					addOverride("filter."+subsection+"."+k, "")
@@ -2286,7 +2341,7 @@ func scanDangerousGitConfigPaths(ctx context.Context, cfgPaths []string, canonic
 					} else if !filepath.IsAbs(incPath) {
 						incPath = filepath.Join(filepath.Dir(absCfg), incPath)
 					}
-					if err := scan(incPath, depth+1); err != nil {
+					if err := scan(incPath, cfgGitDir, depth+1); err != nil {
 						return err
 					}
 				}
@@ -2327,8 +2382,8 @@ func scanDangerousGitConfigPaths(ctx context.Context, cfgPaths []string, canonic
 		return nil
 	}
 
-	for _, p := range cfgPaths {
-		if err := scan(p, 0); err != nil {
+	for _, src := range cfgSources {
+		if err := scan(src.path, src.gitDir, 0); err != nil {
 			return nil, err
 		}
 	}
