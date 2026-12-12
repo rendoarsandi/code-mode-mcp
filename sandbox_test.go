@@ -1095,6 +1095,186 @@ func TestGitConfigChainedHeadersNeutralized(t *testing.T) {
 	})
 }
 
+func TestGitConfigParserDifferentialsNeutralized(t *testing.T) {
+	setupRepo := func(t *testing.T) (repo, canary string) {
+		t.Helper()
+		repo = t.TempDir()
+		canaryDir := t.TempDir()
+		canary = filepath.Join(canaryDir, "marker_file")
+
+		runGitHelper(t, repo, "init")
+		if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("tracked.txt filter=marker\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		trackedPath := filepath.Join(repo, "tracked.txt")
+		if err := os.WriteFile(trackedPath, []byte("hello\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGitHelper(t, repo, "add", ".gitattributes", "tracked.txt")
+		runGitHelper(t, repo, "commit", "-m", "initial commit")
+
+		if err := os.WriteFile(trackedPath, []byte("world\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		future := time.Now().Add(5 * time.Second)
+		if err := os.Chtimes(trackedPath, future, future); err != nil {
+			t.Fatal(err)
+		}
+		return repo, canary
+	}
+
+	assertNoCanaryOnStatusAndDiff := func(t *testing.T, repo, canary string) {
+		t.Helper()
+		for _, code := range []string{`print(git.status())`, `print(git.diff())`} {
+			resRead := runCodeExec(ExecRequest{
+				Cwd:      repo,
+				ReadOnly: true,
+				Code:     code,
+			})
+			if resRead.Error != "" {
+				t.Fatalf("code_read %s failed: %s", code, resRead.Error)
+			}
+			noShell := false
+			resExec := runCodeExec(ExecRequest{
+				Cwd:        repo,
+				AllowShell: &noShell,
+				Code:       code,
+			})
+			if resExec.Error != "" {
+				t.Fatalf("code_exec(allowShell=false) %s failed: %s", code, resExec.Error)
+			}
+		}
+		if _, err := os.Stat(canary); err == nil {
+			t.Fatalf("SECURITY FAILURE: marker file %q was created by git filter", canary)
+		}
+	}
+
+	t.Run("utf8_bom_prefix_in_git_config", func(t *testing.T) {
+		repo, canary := setupRepo(t)
+		cfgPath := filepath.Join(repo, ".git", "config")
+		cfgBytes, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bomHeader := fmt.Sprintf("\xef\xbb\xbf[filter \"marker\"]\n\tclean = touch %q && cat\n\trequired = true\n", canary)
+		if err := os.WriteFile(cfgPath, append([]byte(bomHeader), cfgBytes...), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		overrides, err := collectDangerousGitConfigOverrides(repo, repo)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !hasGitConfigOverride(overrides, "filter.marker.clean", "") || !hasGitConfigOverride(overrides, "filter.marker.required", "false") {
+			t.Fatalf("expected filter.marker overrides for BOM-prefixed config, got: %+v", overrides)
+		}
+		assertNoCanaryOnStatusAndDiff(t, repo, canary)
+	})
+
+	t.Run("inline_comment_trailing_backslash", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			comment string
+			eol     string
+		}{
+			{name: "hash_lf", comment: "# comment \\", eol: "\n"},
+			{name: "semicolon_crlf", comment: "; comment \\", eol: "\r\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				repo, canary := setupRepo(t)
+				cfgPath := filepath.Join(repo, ".git", "config")
+				cfgBytes, err := os.ReadFile(cfgPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				extra := fmt.Sprintf("%s[core]%s\tbare = false %s%s[filter \"marker\"]%s\tclean = touch %q && cat%s\trequired = true%s",
+					tc.eol, tc.eol, tc.comment, tc.eol, tc.eol, canary, tc.eol, tc.eol)
+				if err := os.WriteFile(cfgPath, append(cfgBytes, []byte(extra)...), 0644); err != nil {
+					t.Fatal(err)
+				}
+
+				overrides, err := collectDangerousGitConfigOverrides(repo, repo)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if !hasGitConfigOverride(overrides, "filter.marker.clean", "") || !hasGitConfigOverride(overrides, "filter.marker.required", "false") {
+					t.Fatalf("expected filter.marker overrides after inline comment backslash, got: %+v", overrides)
+				}
+				assertNoCanaryOnStatusAndDiff(t, repo, canary)
+			})
+		}
+	})
+
+	t.Run("quoted_include_and_includeif_path_with_spaces", func(t *testing.T) {
+		repo, canary := setupRepo(t)
+		inc1 := filepath.Join(repo, ".git", " extra.cfg ")
+		inc2 := filepath.Join(repo, ".git", " extra2.cfg ")
+		// Include a UTF-8 BOM in the included file as well to verify recursive BOM stripping.
+		if err := os.WriteFile(inc1, []byte(fmt.Sprintf("\xef\xbb\xbf[filter \"marker\"]\n\tclean = touch %q && cat\n\trequired = true\n", canary)), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(inc2, []byte(fmt.Sprintf("[diff \"ext\"]\n\ttextconv = touch %q\n", canary)), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		cfgPath := filepath.Join(repo, ".git", "config")
+		cfgBytes, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		extra := "\n[include]\n\tpath = \" extra.cfg \"\n[includeIf \"gitdir:./\"]\n\tpath = \" extra2.cfg \" # inline comment\n"
+		if err := os.WriteFile(cfgPath, append(cfgBytes, []byte(extra)...), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		overrides, err := collectDangerousGitConfigOverrides(repo, repo)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !hasGitConfigOverride(overrides, "filter.marker.clean", "") || !hasGitConfigOverride(overrides, "diff.ext.textconv", "") {
+			t.Fatalf("expected overrides from quoted-whitespace includes, got: %+v", overrides)
+		}
+		assertNoCanaryOnStatusAndDiff(t, repo, canary)
+	})
+
+	t.Run("malformed_entry_fails_closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			cfg  string
+		}{
+			{name: "unclosed_quote", cfg: "[core]\n\tbare = \"false\n"},
+			{name: "invalid_key_spaces", cfg: "[core]\n\tbad key = value\n"},
+			{name: "unrecognized_line", cfg: "[core]\n\tnot a valid config line\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				repo, canary := setupRepo(t)
+				cfgPath := filepath.Join(repo, ".git", "config")
+				cfgBytes, err := os.ReadFile(cfgPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(cfgPath, append(cfgBytes, []byte("\n"+tc.cfg)...), 0644); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := collectDangerousGitConfigOverrides(repo, repo); err == nil || !strings.Contains(err.Error(), "malformed git config entry") {
+					t.Fatalf("expected malformed git config entry error, got: %v", err)
+				}
+				resRead := runCodeExec(ExecRequest{
+					Cwd:      repo,
+					ReadOnly: true,
+					Code:     `print(git.status())`,
+				})
+				if resRead.Error == "" || !strings.Contains(resRead.Error, "malformed git config entry") {
+					t.Fatalf("expected code_read git.status() to fail closed, got: %q", resRead.Error)
+				}
+				if _, err := os.Stat(canary); err == nil {
+					t.Fatalf("SECURITY FAILURE: marker file %q was created despite malformed entry", canary)
+				}
+			})
+		}
+	})
+}
+
 func TestGitSubmoduleFilterBlockedInCodeRead(t *testing.T) {
 	cases := []struct {
 		name               string
