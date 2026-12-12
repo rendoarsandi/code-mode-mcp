@@ -1428,8 +1428,275 @@ func collectGitModulesConfigPaths(modulesDir string, seen map[string]bool, remai
 	return out
 }
 
-func gitDirConfigPaths(gitDir string) []string {
+type containedGitDirs struct {
+	gitDir    string
+	commonDir string
+}
+
+const (
+	maxGitDirHops         = 16
+	maxGitAlternatesDepth = 8
+)
+
+func firstTrimmedLine(data []byte) string {
+	s := string(data)
+	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+		s = s[:idx]
+	}
+	return strings.TrimSpace(strings.TrimSuffix(s, "\r"))
+}
+
+func isBareGitDirWithCommonDir(dir string) bool {
+	headInfo, err := os.Stat(filepath.Join(dir, "HEAD"))
+	if err != nil || headInfo.IsDir() {
+		return false
+	}
+	cdInfo, err := os.Stat(filepath.Join(dir, "commondir"))
+	if err != nil || cdInfo.IsDir() {
+		return false
+	}
+	return true
+}
+
+func resolveContainedGitDirPath(dotGit, boundary string) (string, error) {
+	cur := dotGit
+	for hops := 0; hops <= maxGitDirHops; hops++ {
+		resolved, err := safepath.ResolveCanonicalPath(cur)
+		if err != nil {
+			return "", fmt.Errorf("failed to resolve git directory %q: %w", cur, err)
+		}
+		if boundary != "" && !isWithinRoot(boundary, resolved) {
+			return "", fmt.Errorf("git directory %q escapes workspace root %q", resolved, boundary)
+		}
+
+		info, err := os.Stat(resolved)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return "", nil
+			}
+			return "", fmt.Errorf("failed to stat git directory %q: %w", resolved, err)
+		}
+		if info.IsDir() {
+			return resolved, nil
+		}
+		if !info.Mode().IsRegular() {
+			return "", nil
+		}
+
+		data, err := os.ReadFile(resolved)
+		if err != nil {
+			return "", fmt.Errorf("failed to read gitfile %q: %w", resolved, err)
+		}
+		line := firstTrimmedLine(data)
+		if !strings.HasPrefix(strings.ToLower(line), "gitdir:") {
+			return "", nil
+		}
+		target := strings.TrimSpace(line[len("gitdir:"):])
+		if target == "" {
+			return "", nil
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(cur), target)
+		}
+		cur = filepath.Clean(target)
+	}
+	return "", fmt.Errorf("gitdir indirection depth exceeds limit (%d) at %q", maxGitDirHops, dotGit)
+}
+
+func validateAlternatesContainment(objectsDir, boundary string, visited map[string]bool, depth int) error {
+	if boundary == "" {
+		return nil
+	}
+	cleanObjects := filepath.Clean(objectsDir)
+	if visited[cleanObjects] {
+		return nil
+	}
+	if depth > maxGitAlternatesDepth {
+		return fmt.Errorf("git alternates depth exceeds limit (%d) at %q", maxGitAlternatesDepth, cleanObjects)
+	}
+	visited[cleanObjects] = true
+
+	altFile := filepath.Join(cleanObjects, "info", "alternates")
+	if _, err := os.Lstat(altFile); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("failed to stat git alternates file %q: %w", altFile, err)
+	}
+	resolvedAltFile, err := safepath.ResolveCanonicalPath(altFile)
+	if err != nil {
+		return fmt.Errorf("failed to resolve git alternates file %q: %w", altFile, err)
+	}
+	if !isWithinRoot(boundary, resolvedAltFile) {
+		return fmt.Errorf("git alternates file %q escapes workspace root %q", resolvedAltFile, boundary)
+	}
+
+	data, err := os.ReadFile(resolvedAltFile)
+	if err != nil {
+		return fmt.Errorf("failed to read git alternates file %q: %w", resolvedAltFile, err)
+	}
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		target := line
+		if strings.HasPrefix(target, "\"") {
+			unquoted, uerr := strconv.Unquote(target)
+			if uerr != nil {
+				return fmt.Errorf("invalid quoted path in git alternates file %q: %w", resolvedAltFile, uerr)
+			}
+			target = unquoted
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(cleanObjects, target)
+		}
+		resolvedTarget, rerr := safepath.ResolveCanonicalPath(target)
+		if rerr != nil {
+			return fmt.Errorf("failed to resolve git alternate object directory %q: %w", target, rerr)
+		}
+		if !isWithinRoot(boundary, resolvedTarget) {
+			return fmt.Errorf("git alternate object directory %q escapes workspace root %q", resolvedTarget, boundary)
+		}
+		if err := validateAlternatesContainment(resolvedTarget, boundary, visited, depth+1); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateGitObjectsContainment(dir, boundary string, visited map[string]bool) error {
+	if boundary == "" || dir == "" {
+		return nil
+	}
+	objectsPath := filepath.Join(dir, "objects")
+	if _, err := os.Lstat(objectsPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("failed to stat git objects directory %q: %w", objectsPath, err)
+	}
+	resolvedObjects, err := safepath.ResolveCanonicalPath(objectsPath)
+	if err != nil {
+		return fmt.Errorf("failed to resolve git objects directory %q: %w", objectsPath, err)
+	}
+	if !isWithinRoot(boundary, resolvedObjects) {
+		return fmt.Errorf("git objects directory %q escapes workspace root %q", resolvedObjects, boundary)
+	}
+	return validateAlternatesContainment(resolvedObjects, boundary, visited, 0)
+}
+
+func resolveContainedGitDirs(startDir, boundaryRoot string) (containedGitDirs, error) {
+	if strings.TrimSpace(startDir) == "" {
+		return containedGitDirs{}, nil
+	}
+
+	boundary := ""
+	if strings.TrimSpace(boundaryRoot) != "" {
+		resolvedBoundary, err := safepath.ResolveCanonicalPath(boundaryRoot)
+		if err != nil {
+			return containedGitDirs{}, fmt.Errorf("failed to resolve git boundary root %q: %w", boundaryRoot, err)
+		}
+		boundary = resolvedBoundary
+	}
+
+	dir, err := safepath.ResolveCanonicalPath(startDir)
+	if err != nil {
+		return containedGitDirs{}, fmt.Errorf("failed to resolve git start directory %q: %w", startDir, err)
+	}
+
+	gitDir := ""
+	for {
+		if boundary != "" && !isWithinRoot(boundary, dir) {
+			return containedGitDirs{}, nil
+		}
+
+		dotGit := filepath.Join(dir, ".git")
+		if _, lerr := os.Lstat(dotGit); lerr == nil {
+			resolved, rerr := resolveContainedGitDirPath(dotGit, boundary)
+			if rerr != nil {
+				return containedGitDirs{}, rerr
+			}
+			if resolved != "" {
+				gitDir = resolved
+				break
+			}
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			return containedGitDirs{}, fmt.Errorf("failed to stat %q: %w", dotGit, lerr)
+		}
+
+		if isBareGitDir(dir) || isBareGitDirWithCommonDir(dir) {
+			gitDir = dir
+			break
+		}
+		if boundary != "" && dir == boundary {
+			return containedGitDirs{}, nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return containedGitDirs{}, nil
+		}
+		dir = parent
+	}
+
+	if gitDir == "" {
+		return containedGitDirs{}, nil
+	}
+
+	commonDir := ""
+	commondirPath := filepath.Join(gitDir, "commondir")
+	if _, lerr := os.Lstat(commondirPath); lerr == nil {
+		resolvedCommonFile, rerr := safepath.ResolveCanonicalPath(commondirPath)
+		if rerr != nil {
+			return containedGitDirs{}, fmt.Errorf("failed to resolve git commondir file %q: %w", commondirPath, rerr)
+		}
+		if boundary != "" && !isWithinRoot(boundary, resolvedCommonFile) {
+			return containedGitDirs{}, fmt.Errorf("git commondir file %q escapes workspace root %q", resolvedCommonFile, boundary)
+		}
+		commondirBytes, rerr := os.ReadFile(resolvedCommonFile)
+		if rerr != nil {
+			return containedGitDirs{}, fmt.Errorf("failed to read git commondir file %q: %w", resolvedCommonFile, rerr)
+		}
+		commonTarget := firstTrimmedLine(commondirBytes)
+		if commonTarget != "" {
+			if !filepath.IsAbs(commonTarget) {
+				commonTarget = filepath.Join(gitDir, commonTarget)
+			}
+			resolvedCommon, rerr := safepath.ResolveCanonicalPath(commonTarget)
+			if rerr != nil {
+				return containedGitDirs{}, fmt.Errorf("failed to resolve git commondir target %q: %w", commonTarget, rerr)
+			}
+			if boundary != "" && !isWithinRoot(boundary, resolvedCommon) {
+				return containedGitDirs{}, fmt.Errorf("git commondir %q escapes workspace root %q", resolvedCommon, boundary)
+			}
+			commonDir = resolvedCommon
+		}
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return containedGitDirs{}, fmt.Errorf("failed to stat git commondir file %q: %w", commondirPath, lerr)
+	}
+
+	visitedAlternates := make(map[string]bool)
+	if err := validateGitObjectsContainment(gitDir, boundary, visitedAlternates); err != nil {
+		return containedGitDirs{}, err
+	}
+	if commonDir != "" && commonDir != gitDir {
+		if err := validateGitObjectsContainment(commonDir, boundary, visitedAlternates); err != nil {
+			return containedGitDirs{}, err
+		}
+	}
+
+	return containedGitDirs{
+		gitDir:    gitDir,
+		commonDir: commonDir,
+	}, nil
+}
+
+func gitDirConfigPaths(gitDir, commonDir string) []string {
 	cleanGitDir := filepath.Clean(gitDir)
+	cleanCommonDir := ""
+	if commonDir != "" {
+		cleanCommonDir = filepath.Clean(commonDir)
+	}
 	var paths []string
 	seen := make(map[string]bool)
 	addPath := func(p string) {
@@ -1441,17 +1708,8 @@ func gitDirConfigPaths(gitDir string) []string {
 	}
 
 	addPath(filepath.Join(cleanGitDir, "config"))
-	commonDir := ""
-	if commondirBytes, err := os.ReadFile(filepath.Join(cleanGitDir, "commondir")); err == nil {
-		commonRel := strings.TrimSpace(string(commondirBytes))
-		if commonRel != "" {
-			cd := commonRel
-			if !filepath.IsAbs(cd) {
-				cd = filepath.Join(cleanGitDir, cd)
-			}
-			commonDir = filepath.Clean(cd)
-			addPath(filepath.Join(commonDir, "config"))
-		}
+	if cleanCommonDir != "" {
+		addPath(filepath.Join(cleanCommonDir, "config"))
 	}
 	addPath(filepath.Join(cleanGitDir, "config.worktree"))
 
@@ -1459,59 +1717,19 @@ func gitDirConfigPaths(gitDir string) []string {
 	modPaths := collectGitModulesConfigPaths(filepath.Join(cleanGitDir, "modules"), seen, remaining)
 	paths = append(paths, modPaths...)
 	remaining -= len(modPaths)
-	if commonDir != "" && commonDir != cleanGitDir && remaining > 0 {
-		commonModPaths := collectGitModulesConfigPaths(filepath.Join(commonDir, "modules"), seen, remaining)
+	if cleanCommonDir != "" && cleanCommonDir != cleanGitDir && remaining > 0 {
+		commonModPaths := collectGitModulesConfigPaths(filepath.Join(cleanCommonDir, "modules"), seen, remaining)
 		paths = append(paths, commonModPaths...)
 	}
 	return paths
 }
 
 func findGitConfigPaths(startDir, boundaryRoot string) []string {
-	dir := filepath.Clean(startDir)
-	boundary := ""
-	if boundaryRoot != "" {
-		boundary = filepath.Clean(boundaryRoot)
+	dirs, err := resolveContainedGitDirs(startDir, boundaryRoot)
+	if err != nil || dirs.gitDir == "" {
+		return nil
 	}
-	for {
-		if boundary != "" && !isWithinRoot(boundary, dir) {
-			return nil
-		}
-		dotGit := filepath.Join(dir, ".git")
-		info, err := os.Stat(dotGit)
-		if err == nil {
-			gitDir := ""
-			if info.IsDir() {
-				gitDir = dotGit
-			} else if info.Mode().IsRegular() {
-				if data, err := os.ReadFile(dotGit); err == nil {
-					line := strings.TrimSpace(string(data))
-					if strings.HasPrefix(strings.ToLower(line), "gitdir:") {
-						target := strings.TrimSpace(line[len("gitdir:"):])
-						if target != "" {
-							if !filepath.IsAbs(target) {
-								target = filepath.Join(dir, target)
-							}
-							gitDir = filepath.Clean(target)
-						}
-					}
-				}
-			}
-			if gitDir != "" {
-				return gitDirConfigPaths(gitDir)
-			}
-		}
-		if isBareGitDir(dir) {
-			return gitDirConfigPaths(dir)
-		}
-		if boundary != "" && dir == boundary {
-			return nil
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return nil
-		}
-		dir = parent
-	}
+	return gitDirConfigPaths(dirs.gitDir, dirs.commonDir)
 }
 
 func parseGitConfigHeader(line string) (section, subsection, rest string, ok bool) {
@@ -1674,7 +1892,17 @@ func joinGitConfigContinuationLines(content string) []string {
 const maxGitConfigIncludeDepth = 16
 
 func collectDangerousGitConfigOverrides(startDir, boundaryRoot string) ([]gitConfigOverride, error) {
-	cfgPaths := findGitConfigPaths(startDir, boundaryRoot)
+	dirs, err := resolveContainedGitDirs(startDir, boundaryRoot)
+	if err != nil {
+		return nil, err
+	}
+	if dirs.gitDir == "" {
+		return nil, nil
+	}
+	return scanDangerousGitConfigPaths(gitDirConfigPaths(dirs.gitDir, dirs.commonDir))
+}
+
+func scanDangerousGitConfigPaths(cfgPaths []string) ([]gitConfigOverride, error) {
 	if len(cfgPaths) == 0 {
 		return nil, nil
 	}
@@ -1836,9 +2064,16 @@ func (s *sandbox) runGit(args ...string) (string, error) {
 			ceilingDir = parent
 		}
 	}
-	dynOverrides, err := collectDangerousGitConfigOverrides(s.root, boundaryRoot)
+	gitDirs, err := resolveContainedGitDirs(s.root, boundaryRoot)
 	if err != nil {
 		return "", err
+	}
+	var dynOverrides []gitConfigOverride
+	if gitDirs.gitDir != "" {
+		dynOverrides, err = scanDangerousGitConfigPaths(gitDirConfigPaths(gitDirs.gitDir, gitDirs.commonDir))
+		if err != nil {
+			return "", err
+		}
 	}
 	fullArgs := make([]string, 0, len(safeArgs)+len(args))
 	fullArgs = append(fullArgs, safeArgs...)
