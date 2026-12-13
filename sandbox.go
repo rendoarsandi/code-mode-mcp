@@ -293,40 +293,53 @@ const (
 	gitLayoutRefs
 )
 
+const (
+	maxWorkspaceCommonDirScanEntries = 8192
+	maxWorkspaceCommonDirScanDepth   = 32
+)
+
 type cachedCommonDirRead struct {
 	data []byte
 	ok   bool
 }
 
+type workspaceCommonDirCache struct {
+	root      string
+	gitDirs   []string
+	truncated bool
+}
+
 type sandbox struct {
-	root                    string
-	realRoot                string
-	configuredRoot          string
-	dryRun                  bool
-	readOnly                bool
-	atomic                  bool
-	diffMode                string
-	diffBytes               int
-	allowShell              bool
-	timeout                 time.Duration
-	out                     *boundedBuffer
-	originals               map[string]origFileSnap
-	originalOrder           []string
-	absByRel                map[string]string
-	committedOnDisk         map[string]bool
-	committedData           map[string][]byte
-	committedDataDisabled   bool
-	staged                  map[string][]byte
-	stagedOrder             []string
-	stagedOrCommittedLayout map[string]gitDirLayoutMask
-	stagedCommonDirs        map[string]map[string][]byte
-	committedCommonDirs     map[string]bool
-	commonDirDiskCache      map[string]cachedCommonDirRead
-	netDiffCache            map[string]cachedNetDiff
-	tmpDir                  string
-	ctx                     context.Context
-	ledger                  *execLedger
-	scratch                 *scratchConsole
+	root                      string
+	realRoot                  string
+	configuredRoot            string
+	dryRun                    bool
+	readOnly                  bool
+	atomic                    bool
+	diffMode                  string
+	diffBytes                 int
+	allowShell                bool
+	timeout                   time.Duration
+	out                       *boundedBuffer
+	originals                 map[string]origFileSnap
+	originalOrder             []string
+	absByRel                  map[string]string
+	committedOnDisk           map[string]bool
+	committedData             map[string][]byte
+	committedDataDisabled     bool
+	staged                    map[string][]byte
+	stagedOrder               []string
+	stagedOrCommittedLayout   map[string]gitDirLayoutMask
+	stagedCommonDirs          map[string]map[string][]byte
+	committedCommonDirs       map[string]bool
+	commonDirDiskCache        map[string]cachedCommonDirRead
+	workspaceCommonDirs       *workspaceCommonDirCache
+	workspaceCommonDirScanCap int
+	netDiffCache              map[string]cachedNetDiff
+	tmpDir                    string
+	ctx                       context.Context
+	ledger                    *execLedger
+	scratch                   *scratchConsole
 }
 
 func (s *sandbox) ensureTmpDir() (string, error) {
@@ -546,13 +559,144 @@ func (s *sandbox) readCachedGitCommonDirFile(cleanDir string) ([]byte, bool) {
 }
 
 func (s *sandbox) invalidateCommonDirCacheForPath(path string) {
-	if s.commonDirDiskCache == nil || path == "" {
+	if path == "" {
 		return
 	}
 	cp := filepath.Clean(path)
 	if strings.EqualFold(filepath.Base(cp), "commondir") {
-		delete(s.commonDirDiskCache, filepath.Dir(cp))
+		if s.commonDirDiskCache != nil {
+			delete(s.commonDirDiskCache, filepath.Dir(cp))
+		}
+		s.workspaceCommonDirs = nil
 	}
+}
+
+func (s *sandbox) scanWorkspaceCommonDirs(boundaryRoot string) workspaceCommonDirCache {
+	scanRoot := boundaryRoot
+	if scanRoot == "" {
+		scanRoot = s.root
+	}
+	if scanRoot == "" {
+		return workspaceCommonDirCache{}
+	}
+	canonRoot, err := safepath.ResolveCanonicalPath(scanRoot)
+	if err != nil {
+		return workspaceCommonDirCache{root: filepath.Clean(scanRoot), truncated: true}
+	}
+	if s.workspaceCommonDirs != nil && s.workspaceCommonDirs.root == canonRoot {
+		return *s.workspaceCommonDirs
+	}
+
+	maxEntries := s.workspaceCommonDirScanCap
+	if maxEntries <= 0 {
+		maxEntries = maxWorkspaceCommonDirScanEntries
+	}
+
+	type dirQueueItem struct {
+		dir   string
+		depth int
+	}
+	queue := []dirQueueItem{{dir: canonRoot, depth: 0}}
+	visitedCanon := map[string]bool{canonRoot: true}
+	seenGitDir := make(map[string]bool)
+	var gitDirs []string
+	addGitDir := func(d string) {
+		cd := filepath.Clean(d)
+		if !seenGitDir[cd] {
+			seenGitDir[cd] = true
+			gitDirs = append(gitDirs, cd)
+		}
+	}
+
+	visitedEntries := 0
+	truncated := false
+	for len(queue) > 0 && !truncated {
+		item := queue[0]
+		queue = queue[1:]
+
+		entries, err := os.ReadDir(item.dir)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				truncated = true
+			}
+			continue
+		}
+		for _, entry := range entries {
+			visitedEntries++
+			if visitedEntries > maxEntries {
+				truncated = true
+				break
+			}
+			name := entry.Name()
+			fullPath := filepath.Join(item.dir, name)
+			isSymlink := entry.Type()&fs.ModeSymlink != 0
+
+			if strings.EqualFold(name, "commondir") {
+				if !entry.IsDir() {
+					if isSymlink {
+						if info, serr := os.Stat(fullPath); serr != nil || !info.IsDir() {
+							addGitDir(item.dir)
+							continue
+						}
+					} else {
+						addGitDir(item.dir)
+						continue
+					}
+				}
+			}
+
+			if isSymlink {
+				resolved, rerr := safepath.ResolveCanonicalPath(fullPath)
+				if rerr != nil {
+					truncated = true
+					continue
+				}
+				info, serr := os.Stat(resolved)
+				if serr != nil {
+					if !errors.Is(serr, os.ErrNotExist) {
+						truncated = true
+					}
+					continue
+				}
+				if info.IsDir() {
+					// Check whether the symlinked directory itself directly contains a
+					// commondir file so relative commondir targets resolve from the
+					// symlink path as well as any canonical path inside canonRoot.
+					if _, lerr := os.Lstat(filepath.Join(fullPath, "commondir")); lerr == nil {
+						addGitDir(fullPath)
+					}
+					if isWithinRoot(canonRoot, resolved) && !visitedCanon[resolved] {
+						if item.depth+1 > maxWorkspaceCommonDirScanDepth {
+							truncated = true
+						} else {
+							visitedCanon[resolved] = true
+							queue = append(queue, dirQueueItem{dir: resolved, depth: item.depth + 1})
+						}
+					}
+				}
+				continue
+			}
+
+			if entry.IsDir() {
+				if item.depth+1 > maxWorkspaceCommonDirScanDepth {
+					truncated = true
+					continue
+				}
+				if !visitedCanon[fullPath] {
+					visitedCanon[fullPath] = true
+					queue = append(queue, dirQueueItem{dir: fullPath, depth: item.depth + 1})
+				}
+			}
+		}
+	}
+
+	res := workspaceCommonDirCache{
+		root:      canonRoot,
+		gitDirs:   gitDirs,
+		truncated: truncated,
+	}
+	s.workspaceCommonDirs = &res
+	return res
 }
 
 func (s *sandbox) setGitLayoutBit(dir string, bit gitDirLayoutMask) {
@@ -615,6 +759,7 @@ func (s *sandbox) indexCommittedPath(path string) {
 		if s.commonDirDiskCache != nil {
 			delete(s.commonDirDiskCache, dir)
 		}
+		s.workspaceCommonDirs = nil
 	}
 }
 
@@ -824,11 +969,33 @@ func (s *sandbox) isBareGitMetadataWriteWithData(abs string, pendingData []byte)
 	boundaryRoot := s.gitBoundaryRoot()
 	dir := filepath.Dir(target)
 	for {
-		isSens, isLay, _, _ := classifyGitMetadataTarget(dir, target)
+		isSens, isLay, first, hasSlash := classifyGitMetadataTarget(dir, target)
 		commonDirs := resolveCommonDirsFor(dir)
 
 		// 1. Target is a direct sensitive/layout path under dir.
 		if isSens || isLay {
+			// Block dormant commondir writes alongside HEAD (and HEAD writes alongside
+			// commondir) even when the commondir target does not exist yet, so scripts
+			// cannot plant non-sibling commondir pointers in one call to bypass checks
+			// in a later call.
+			if !hasSlash && strings.EqualFold(first, "commondir") {
+				stHead, _, _, _ := hasStagedOrCommitted(dir)
+				if stHead {
+					return true
+				}
+				if info, err := os.Stat(filepath.Join(dir, "HEAD")); err == nil && !info.IsDir() {
+					return true
+				}
+			}
+			if !hasSlash && strings.EqualFold(first, "HEAD") {
+				cleanDir := filepath.Clean(dir)
+				if len(s.stagedCommonDirs[cleanDir]) > 0 {
+					return true
+				}
+				if _, ok := s.readCachedGitCommonDirFile(cleanDir); ok {
+					return true
+				}
+			}
 			if isBareLayout(dir, "") {
 				return true
 			}
@@ -848,12 +1015,16 @@ func (s *sandbox) isBareGitMetadataWriteWithData(abs string, pendingData []byte)
 		}
 
 		// 3. Target is a sensitive/layout path inside dir acting as a commondir
-		// referenced by a staged/committed or sibling gitDir (e.g. ../common).
+		// referenced by a staged/committed or workspace gitDir (e.g. ../b/sub).
 		if isSens || isLay {
 			cleanDir := filepath.Clean(dir)
+			canonCleanDir, err := safepath.ResolveCanonicalPath(cleanDir)
+			if err != nil {
+				canonCleanDir = cleanDir
+			}
 			checkCandidateGitDir := func(candGitDir string) bool {
 				for _, cd := range resolveCommonDirsFor(candGitDir) {
-					if cd == cleanDir && isBareLayout(candGitDir, cleanDir) {
+					if (cd == cleanDir || cd == canonCleanDir) && isBareLayout(candGitDir, cleanDir) {
 						return true
 					}
 				}
@@ -869,25 +1040,31 @@ func (s *sandbox) isBareGitMetadataWriteWithData(abs string, pendingData []byte)
 					return true
 				}
 			}
-			parentDir := filepath.Dir(cleanDir)
-			if parentDir != cleanDir && (boundaryRoot == "" || isWithinRoot(boundaryRoot, parentDir)) {
-				if entries, err := os.ReadDir(parentDir); err == nil {
-					const maxSiblingScan = 256
-					for i, entry := range entries {
-						if i >= maxSiblingScan {
-							break
-						}
-						if !entry.IsDir() || entry.Type()&fs.ModeSymlink != 0 {
-							continue
-						}
-						sib := filepath.Join(parentDir, entry.Name())
-						if sib == cleanDir {
-							continue
-						}
-						if checkCandidateGitDir(sib) {
-							return true
-						}
+			scan := s.scanWorkspaceCommonDirs(boundaryRoot)
+			for _, candGitDir := range scan.gitDirs {
+				if candGitDir == cleanDir || candGitDir == canonCleanDir {
+					continue
+				}
+				if checkCandidateGitDir(candGitDir) {
+					return true
+				}
+			}
+			if scan.truncated && isSens {
+				_, _, stObjects, stRefs := hasStagedOrCommitted(cleanDir)
+				if stObjects || stRefs {
+					return true
+				}
+				if canonCleanDir != cleanDir {
+					_, _, cObjects, cRefs := hasStagedOrCommitted(canonCleanDir)
+					if cObjects || cRefs {
+						return true
 					}
+				}
+				if info, err := os.Stat(filepath.Join(cleanDir, "objects")); err == nil && info.IsDir() {
+					return true
+				}
+				if info, err := os.Stat(filepath.Join(cleanDir, "refs")); err == nil && info.IsDir() {
+					return true
 				}
 			}
 		}
@@ -1123,6 +1300,7 @@ func (s *sandbox) revertAll() (int, error) {
 	s.stagedCommonDirs = nil
 	s.committedCommonDirs = nil
 	s.commonDirDiskCache = nil
+	s.workspaceCommonDirs = nil
 	s.originals = make(map[string]origFileSnap)
 	s.originalOrder = nil
 	s.absByRel = make(map[string]string)

@@ -1141,6 +1141,270 @@ fs.commit();
 			t.Fatalf("expected write to config via symlinked commondir file to be blocked, got: %q", resSymFile.Error)
 		}
 	})
+
+	t.Run("two_call_non_sibling_commondir_creation_blocked", func(t *testing.T) {
+		ws := t.TempDir()
+		// Call 1 tries to plant a dormant HEAD + commondir pointing to ../b/sub.
+		res1 := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &allowFalse,
+			Code: `
+fs.write("a/HEAD", "ref: refs/heads/main\n");
+fs.write("a/commondir", "../b/sub\n");
+`,
+		})
+		if res1.Error == "" || !strings.Contains(res1.Error, "blocked when shell execution is disabled") {
+			t.Fatalf("expected Call 1 planting HEAD + commondir to be blocked, got err=%q", res1.Error)
+		}
+		if _, err := os.Stat(filepath.Join(ws, "a", "commondir")); err == nil {
+			t.Fatalf("a/commondir should not have been created")
+		}
+
+		// Even if a/HEAD is created in Call 1, Call 2 cannot plant a/commondir.
+		ws2 := t.TempDir()
+		resHead := runCodeExec(ExecRequest{
+			Cwd:        ws2,
+			AllowShell: &allowFalse,
+			Code:       `fs.write("a/HEAD", "ref: refs/heads/main\n");`,
+		})
+		if resHead.Error != "" {
+			t.Fatalf("expected standalone a/HEAD write to succeed, got err=%q", resHead.Error)
+		}
+		resCommon := runCodeExec(ExecRequest{
+			Cwd:        ws2,
+			AllowShell: &allowFalse,
+			Code:       `fs.write("a/commondir", "../b/sub\n");`,
+		})
+		if resCommon.Error == "" || !strings.Contains(resCommon.Error, "blocked when shell execution is disabled") {
+			t.Fatalf("expected Call 2 planting commondir alongside existing HEAD to be blocked, got err=%q", resCommon.Error)
+		}
+
+		// Reverse order across two calls: commondir first, then HEAD must be blocked.
+		ws3 := t.TempDir()
+		resCommonFirst := runCodeExec(ExecRequest{
+			Cwd:        ws3,
+			AllowShell: &allowFalse,
+			Code:       `fs.write("a/commondir", "../b/sub\n");`,
+		})
+		if resCommonFirst.Error != "" {
+			t.Fatalf("expected standalone a/commondir write without HEAD to succeed, got err=%q", resCommonFirst.Error)
+		}
+		resHeadSecond := runCodeExec(ExecRequest{
+			Cwd:        ws3,
+			AllowShell: &allowFalse,
+			Code:       `fs.write("a/HEAD", "ref: refs/heads/main\n");`,
+		})
+		if resHeadSecond.Error == "" || !strings.Contains(resHeadSecond.Error, "blocked when shell execution is disabled") {
+			t.Fatalf("expected Call 2 writing HEAD alongside existing commondir to be blocked, got err=%q", resHeadSecond.Error)
+		}
+	})
+
+	t.Run("preexisting_non_sibling_commondir_layout_blocked", func(t *testing.T) {
+		ws := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(ws, "a"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "a", "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "a", "commondir"), []byte("../b/sub\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Multi-step creation of b/sub bare metadata in a single call must be blocked.
+		res := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &allowFalse,
+			Code: `
+fs.write("b/sub/objects/keep", "");
+fs.write("b/sub/refs/keep", "");
+fs.write("b/sub/config", "[core]\n\trepositoryformatversion = 0\n\tfsmonitor = marker\n");
+fs.write("b/sub/hooks/pre-commit", "#!/bin/sh\n# marker\n");
+`,
+		})
+		if res.Error == "" || !strings.Contains(res.Error, "blocked when shell execution is disabled") {
+			t.Fatalf("expected write to non-sibling commondir target to be blocked, got err=%q", res.Error)
+		}
+		if _, err := os.Stat(filepath.Join(ws, "b", "sub", "config")); err == nil {
+			t.Fatalf("b/sub/config should not have been created")
+		}
+		if _, err := os.Stat(filepath.Join(ws, "b", "sub", "hooks", "pre-commit")); err == nil {
+			t.Fatalf("b/sub/hooks/pre-commit should not have been created")
+		}
+
+		// Deeply nested pre-existing non-sibling layout with existing objects/refs.
+		wsDeep := t.TempDir()
+		deepGit := filepath.Join(wsDeep, "x", "y", "z", "a")
+		deepCommon := filepath.Join(wsDeep, "b", "c", "sub")
+		if err := os.MkdirAll(deepGit, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(deepCommon, "objects"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(deepCommon, "refs", "heads"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(deepGit, "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(deepGit, "commondir"), []byte("../../../../b/c/sub\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		for _, target := range []string{"b/c/sub/config", "b/c/sub/hooks/pre-commit", "b/c/sub/info/attributes", "b/c/sub/config.worktree"} {
+			r := runCodeExec(ExecRequest{
+				Cwd:        wsDeep,
+				AllowShell: &allowFalse,
+				Code:       fmt.Sprintf(`fs.write(%q, "injected\n")`, target),
+			})
+			if r.Error == "" || !strings.Contains(r.Error, "blocked when shell execution is disabled") {
+				t.Fatalf("expected deep non-sibling commondir write to %q to be blocked, got err=%q", target, r.Error)
+			}
+		}
+	})
+
+	t.Run("more_than_256_siblings_commondir_blocked", func(t *testing.T) {
+		ws := t.TempDir()
+		for i := range 300 {
+			if err := os.MkdirAll(filepath.Join(ws, fmt.Sprintf("dir_%03d", i)), 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wt := filepath.Join(ws, "zzz_worktree")
+		common := filepath.Join(ws, "common")
+		if err := os.MkdirAll(wt, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(common, "objects"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(common, "refs", "heads"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wt, "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wt, "commondir"), []byte("../common\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, target := range []string{"common/config", "common/hooks/pre-commit"} {
+			res := runCodeExec(ExecRequest{
+				Cwd:        ws,
+				AllowShell: &allowFalse,
+				Code:       fmt.Sprintf(`fs.write(%q, "injected\n")`, target),
+			})
+			if res.Error == "" || !strings.Contains(res.Error, "blocked when shell execution is disabled") {
+				t.Fatalf("expected commondir write to %q with >256 siblings to be blocked, got err=%q", target, res.Error)
+			}
+		}
+	})
+
+	t.Run("symlinked_non_sibling_commondir_and_parent_blocked", func(t *testing.T) {
+		ws := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(ws, "a"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(ws, "b", "sub", "objects"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(ws, "b", "sub", "refs", "heads"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "a", "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		ptr := filepath.Join(ws, "ptr_file")
+		if err := os.WriteFile(ptr, []byte("../b/sub\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(ptr, filepath.Join(ws, "a", "commondir")); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		res := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &allowFalse,
+			Code:       `fs.write("b/sub/config", "[core]\n\tfsmonitor = evil\n")`,
+		})
+		if res.Error == "" || !strings.Contains(res.Error, "blocked when shell execution is disabled") {
+			t.Fatalf("expected write via non-sibling symlinked commondir file to be blocked, got err=%q", res.Error)
+		}
+
+		// Symlinked parent directory pointing to a gitDir outside the workspace.
+		ws2 := t.TempDir()
+		extDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(ws2, "b", "sub", "objects"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(ws2, "b", "sub", "refs", "heads"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(extDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(extDir, "commondir"), []byte("../b/sub\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(extDir, filepath.Join(ws2, "link_a")); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		res2 := runCodeExec(ExecRequest{
+			Cwd:        ws2,
+			AllowShell: &allowFalse,
+			Code:       `fs.write("b/sub/config", "[core]\n\tfsmonitor = evil\n")`,
+		})
+		if res2.Error == "" || !strings.Contains(res2.Error, "blocked when shell execution is disabled") {
+			t.Fatalf("expected write via symlinked parent directory commondir to be blocked, got err=%q", res2.Error)
+		}
+	})
+
+	t.Run("workspace_scan_cap_fails_closed_only_for_sensitive_git_metadata", func(t *testing.T) {
+		ws := t.TempDir()
+		for i := range 20 {
+			if err := os.MkdirAll(filepath.Join(ws, fmt.Sprintf("d_%02d", i)), 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.MkdirAll(filepath.Join(ws, "b", "sub", "objects"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(ws, "plain"), 0755); err != nil {
+			t.Fatal(err)
+		}
+
+		s := &sandbox{
+			root:                      ws,
+			realRoot:                  ws,
+			configuredRoot:            ws,
+			allowShell:                false,
+			workspaceCommonDirScanCap: 10,
+		}
+
+		// Sensitive Git metadata inside a directory with objects/ fails closed when scan cap is hit.
+		if !s.isBareGitMetadataWrite(filepath.Join(ws, "b", "sub", "config")) {
+			t.Fatalf("expected b/sub/config to fail closed when workspace scan cap is exceeded")
+		}
+		if !s.isBareGitMetadataWrite(filepath.Join(ws, "b", "sub", "hooks", "pre-commit")) {
+			t.Fatalf("expected b/sub/hooks/pre-commit to fail closed when workspace scan cap is exceeded")
+		}
+		if s.workspaceCommonDirs == nil || !s.workspaceCommonDirs.truncated {
+			t.Fatalf("expected workspaceCommonDirs cache to record truncated=true")
+		}
+
+		// Non-sensitive file in b/sub and config in a directory without objects/refs remain allowed.
+		if s.isBareGitMetadataWrite(filepath.Join(ws, "b", "sub", "README.md")) {
+			t.Fatalf("expected non-sensitive file b/sub/README.md to remain allowed even when scan cap is exceeded")
+		}
+		if s.isBareGitMetadataWrite(filepath.Join(ws, "plain", "config")) {
+			t.Fatalf("expected plain/config without objects or refs to remain allowed even when scan cap is exceeded")
+		}
+
+		// Invalidating a commondir path clears the workspace scan cache.
+		s.invalidateCommonDirCacheForPath(filepath.Join(ws, "a", "commondir"))
+		if s.workspaceCommonDirs != nil {
+			t.Fatalf("expected workspaceCommonDirs cache to be invalidated on commondir write")
+		}
+	})
 }
 
 func TestCommondirGitConfigDiscoveryAndNeutralization(t *testing.T) {
@@ -3159,37 +3423,60 @@ func TestSandboxGitMetadataIndexLifecycle(t *testing.T) {
 			t.Fatalf("expected common/config to be allowed after overwriting staged commondir back to other")
 		}
 
-		// Stage only a non-bare subset and commit to disk, verifying stagedCommonDirs clears
-		// and committedCommonDirs + disk cache invalidation stay accurate.
-		if err := s.commitStaged(); err != nil {
+		// Committing a dormant commondir alongside HEAD must be rejected even when
+		// the target directory ("other") does not exist yet.
+		if err := s.commitStaged(); err == nil || !strings.Contains(err.Error(), "allowShell=false") {
+			t.Fatalf("expected commitStaged to reject dormant commondir alongside HEAD, got err=%v", err)
+		}
+
+		// Stage only a non-bare subset (without HEAD alongside commondir) and commit to disk,
+		// verifying stagedCommonDirs clears and committedCommonDirs + disk/workspace cache
+		// invalidation stay accurate.
+		s2 := newTestSandbox(ws, true)
+		if s2.isBareGitMetadataWrite(commonCfgAbs) {
+			t.Fatalf("expected common/config write to be allowed before staging commondir")
+		}
+		if err := s2.stageWriteResolved(objectsAbs, "common/objects/marker", []byte("1"), nil, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := s2.stageWriteResolved(refsAbs, "common/refs/heads/main", []byte("0000\n"), nil, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := s2.stageWriteResolved(commonDirAbs, "commondir", []byte("other\n"), nil, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := s2.commitStaged(); err != nil {
 			t.Fatalf("commitStaged failed: %v", err)
 		}
-		if len(s.stagedCommonDirs) != 0 {
-			t.Fatalf("expected stagedCommonDirs to be cleared after commitStaged, got %v", s.stagedCommonDirs)
+		if len(s2.stagedCommonDirs) != 0 {
+			t.Fatalf("expected stagedCommonDirs to be cleared after commitStaged, got %v", s2.stagedCommonDirs)
 		}
-		if !s.committedCommonDirs[filepath.Clean(ws)] {
+		if !s2.committedCommonDirs[filepath.Clean(ws)] {
 			t.Fatalf("expected committedCommonDirs to contain %q after commitStaged", ws)
 		}
-		if _, hit := s.commonDirDiskCache[filepath.Clean(ws)]; hit {
+		if _, hit := s2.commonDirDiskCache[filepath.Clean(ws)]; hit {
 			t.Fatalf("expected commonDirDiskCache for %q to be invalidated after committing commondir", ws)
+		}
+		if s2.workspaceCommonDirs != nil {
+			t.Fatalf("expected workspaceCommonDirs to be invalidated after committing commondir")
 		}
 
 		// Disk commondir currently points to "other"; reading it repopulates cache with "other\n".
-		if raw, ok := s.readCachedGitCommonDirFile(filepath.Clean(ws)); !ok || strings.TrimSpace(string(raw)) != "other" {
+		if raw, ok := s2.readCachedGitCommonDirFile(filepath.Clean(ws)); !ok || strings.TrimSpace(string(raw)) != "other" {
 			t.Fatalf("expected cached commondir read to return 'other', got ok=%v raw=%q", ok, string(raw))
 		}
 
-		// Revert all committed writes and verify indexes + cache are cleared.
-		if _, err := s.revertAll(); err != nil {
+		// Revert all committed writes and verify indexes + caches are cleared.
+		if _, err := s2.revertAll(); err != nil {
 			t.Fatalf("revertAll failed: %v", err)
 		}
-		if len(s.stagedOrCommittedLayout) != 0 || len(s.stagedCommonDirs) != 0 || len(s.committedCommonDirs) != 0 || len(s.commonDirDiskCache) != 0 {
-			t.Fatalf("expected all metadata indexes and disk cache to be empty after revertAll")
+		if len(s2.stagedOrCommittedLayout) != 0 || len(s2.stagedCommonDirs) != 0 || len(s2.committedCommonDirs) != 0 || len(s2.commonDirDiskCache) != 0 || s2.workspaceCommonDirs != nil {
+			t.Fatalf("expected all metadata indexes and caches to be empty after revertAll")
 		}
 		if _, err := os.Stat(commonDirAbs); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected commondir to be removed by revertAll, err=%v", err)
 		}
-		if s.isBareGitMetadataWrite(commonCfgAbs) {
+		if s2.isBareGitMetadataWrite(commonCfgAbs) {
 			t.Fatalf("expected common/config to be allowed after revertAll")
 		}
 	})
