@@ -644,6 +644,9 @@ func TestRunCodeExecGitCoreWorktreeContainment(t *testing.T) {
 				wsDir, _ := initWorkspaceRepo(t)
 				runGitHelper(t, wsDir, "config", tc.key, tc.val)
 				t.Setenv("HOME", "")
+				if home, err := os.UserHomeDir(); err == nil && home != "" {
+					t.Skipf("os.UserHomeDir() resolved to %q even with empty HOME on this platform", home)
+				}
 				assertRejected(t, wsDir, "cannot resolve home directory")
 			})
 		}
