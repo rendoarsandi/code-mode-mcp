@@ -14,7 +14,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -3708,87 +3707,10 @@ func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn fu
 		return fn(idx, entry.rel, data)
 	}
 
-	if n <= 4 {
-		var scratch []byte
-		total := 0
-		for i := range n {
-			total += process(i, &scratch)
-			if target > 0 && total >= target {
-				break
-			}
-		}
-		return int(skippedLarge.Load())
-	}
-
-	workers := min(max(runtime.NumCPU(), 2), 8, n)
-
-	if target == 0 {
-		var next atomic.Int64
-		var wg sync.WaitGroup
-		wg.Add(workers)
-		for range workers {
-			go func() {
-				defer wg.Done()
-				var scratch []byte
-				for {
-					i := int(next.Add(1) - 1)
-					if i >= n || (sb.ctx != nil && sb.ctx.Err() != nil) {
-						return
-					}
-					process(i, &scratch)
-				}
-			}()
-		}
-		wg.Wait()
-		return int(skippedLarge.Load())
-	}
-
-	waveSize := workers
-	maxWaveSize := min(workers*32, n)
-	counts := make([]int, maxWaveSize)
-	scratches := make([][]byte, workers)
-	total := 0
-
-	for start := 0; start < n && (sb.ctx == nil || sb.ctx.Err() == nil); {
-		end := min(start+waveSize, n)
-		waveLen := end - start
-		clear(counts[:waveLen])
-
-		waveWorkers := min(workers, waveLen)
-
-		var next atomic.Int64
-		var wg sync.WaitGroup
-		wg.Add(waveWorkers)
-		for w := range waveWorkers {
-			go func(w int) {
-				defer wg.Done()
-				scratch := &scratches[w]
-				for {
-					offset := int(next.Add(1) - 1)
-					if offset >= waveLen || (sb.ctx != nil && sb.ctx.Err() != nil) {
-						return
-					}
-					counts[offset] = process(start+offset, scratch)
-				}
-			}(w)
-		}
-		wg.Wait()
-
-		for j := range waveLen {
-			total += counts[j]
-		}
-		if total >= target {
-			break
-		}
-
-		start = end
-		if waveSize < maxWaveSize {
-			waveSize *= 2
-			if waveSize > maxWaveSize {
-				waveSize = maxWaveSize
-			}
-		}
-	}
+	var scratches [maxWaveWorkers][]byte
+	runParallelWaves(sb.ctx, n, target, func(w, idx int) int {
+		return process(idx, &scratches[w])
+	})
 	return int(skippedLarge.Load())
 }
 
