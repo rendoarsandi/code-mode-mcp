@@ -285,31 +285,49 @@ type cachedNetDiff struct {
 	hasFull     bool
 }
 
+type gitDirLayoutMask uint8
+
+const (
+	gitLayoutHead gitDirLayoutMask = 1 << iota
+	gitLayoutConfig
+	gitLayoutObjects
+	gitLayoutRefs
+)
+
+type cachedCommonDirRead struct {
+	data []byte
+	ok   bool
+}
+
 type sandbox struct {
-	root                  string
-	realRoot              string
-	configuredRoot        string
-	dryRun                bool
-	readOnly              bool
-	atomic                bool
-	diffMode              string
-	diffBytes             int
-	allowShell            bool
-	timeout               time.Duration
-	out                   *boundedBuffer
-	originals             map[string]origFileSnap
-	originalOrder         []string
-	absByRel              map[string]string
-	committedOnDisk       map[string]bool
-	committedData         map[string][]byte
-	committedDataDisabled bool
-	staged                map[string][]byte
-	stagedOrder           []string
-	netDiffCache          map[string]cachedNetDiff
-	tmpDir                string
-	ctx                   context.Context
-	ledger                *execLedger
-	scratch               *scratchConsole
+	root                    string
+	realRoot                string
+	configuredRoot          string
+	dryRun                  bool
+	readOnly                bool
+	atomic                  bool
+	diffMode                string
+	diffBytes               int
+	allowShell              bool
+	timeout                 time.Duration
+	out                     *boundedBuffer
+	originals               map[string]origFileSnap
+	originalOrder           []string
+	absByRel                map[string]string
+	committedOnDisk         map[string]bool
+	committedData           map[string][]byte
+	committedDataDisabled   bool
+	staged                  map[string][]byte
+	stagedOrder             []string
+	stagedOrCommittedLayout map[string]gitDirLayoutMask
+	stagedCommonDirs        map[string]map[string][]byte
+	committedCommonDirs     map[string]bool
+	commonDirDiskCache      map[string]cachedCommonDirRead
+	netDiffCache            map[string]cachedNetDiff
+	tmpDir                  string
+	ctx                     context.Context
+	ledger                  *execLedger
+	scratch                 *scratchConsole
 }
 
 func (s *sandbox) ensureTmpDir() (string, error) {
@@ -504,11 +522,101 @@ func isGitMetadataPath(rel string) bool {
 }
 
 func readBoundedGitCommonDirFile(path string) ([]byte, bool) {
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return nil, false
+	}
 	data, err := readBoundedGitConfigFile(context.Background(), path, "", maxGitConfigFileBytes, nil)
 	if err != nil {
 		return nil, false
 	}
 	return data, true
+}
+
+func (s *sandbox) readCachedGitCommonDirFile(cleanDir string) ([]byte, bool) {
+	if s.commonDirDiskCache != nil {
+		if cached, hit := s.commonDirDiskCache[cleanDir]; hit {
+			return cached.data, cached.ok
+		}
+	}
+	data, ok := readBoundedGitCommonDirFile(filepath.Join(cleanDir, "commondir"))
+	if s.commonDirDiskCache == nil {
+		s.commonDirDiskCache = make(map[string]cachedCommonDirRead)
+	}
+	s.commonDirDiskCache[cleanDir] = cachedCommonDirRead{data: data, ok: ok}
+	return data, ok
+}
+
+func (s *sandbox) invalidateCommonDirCacheForPath(path string) {
+	if s.commonDirDiskCache == nil || path == "" {
+		return
+	}
+	cp := filepath.Clean(path)
+	if strings.EqualFold(filepath.Base(cp), "commondir") {
+		delete(s.commonDirDiskCache, filepath.Dir(cp))
+	}
+}
+
+func (s *sandbox) setGitLayoutBit(dir string, bit gitDirLayoutMask) {
+	if s.stagedOrCommittedLayout == nil {
+		s.stagedOrCommittedLayout = make(map[string]gitDirLayoutMask)
+	}
+	s.stagedOrCommittedLayout[dir] |= bit
+}
+
+func (s *sandbox) indexGitLayoutPathClean(cp string) {
+	parent := filepath.Dir(cp)
+	base := filepath.Base(cp)
+	switch {
+	case strings.EqualFold(base, "HEAD"):
+		s.setGitLayoutBit(parent, gitLayoutHead)
+	case strings.EqualFold(base, "config"):
+		s.setGitLayoutBit(parent, gitLayoutConfig)
+	}
+	for cur := parent; ; {
+		pDir := filepath.Dir(cur)
+		if pDir == cur {
+			break
+		}
+		seg := filepath.Base(cur)
+		if strings.EqualFold(seg, "objects") {
+			s.setGitLayoutBit(pDir, gitLayoutObjects)
+		} else if strings.EqualFold(seg, "refs") {
+			s.setGitLayoutBit(pDir, gitLayoutRefs)
+		}
+		cur = pDir
+	}
+}
+
+func (s *sandbox) indexStagedPath(path string, data []byte, isNew bool) {
+	cp := filepath.Clean(path)
+	if isNew {
+		s.indexGitLayoutPathClean(cp)
+	}
+	if strings.EqualFold(filepath.Base(cp), "commondir") {
+		dir := filepath.Dir(cp)
+		if s.stagedCommonDirs == nil {
+			s.stagedCommonDirs = make(map[string]map[string][]byte)
+		}
+		if s.stagedCommonDirs[dir] == nil {
+			s.stagedCommonDirs[dir] = make(map[string][]byte)
+		}
+		s.stagedCommonDirs[dir][cp] = data
+	}
+}
+
+func (s *sandbox) indexCommittedPath(path string) {
+	cp := filepath.Clean(path)
+	s.indexGitLayoutPathClean(cp)
+	if strings.EqualFold(filepath.Base(cp), "commondir") {
+		dir := filepath.Dir(cp)
+		if s.committedCommonDirs == nil {
+			s.committedCommonDirs = make(map[string]bool)
+		}
+		s.committedCommonDirs[dir] = true
+		if s.commonDirDiskCache != nil {
+			delete(s.commonDirDiskCache, dir)
+		}
+	}
 }
 
 func dirHasGitCommonEntriesOnDisk(dir string) bool {
@@ -593,40 +701,12 @@ func (s *sandbox) isBareGitMetadataWriteWithData(abs string, pendingData []byte)
 	}
 	target := filepath.Clean(abs)
 
-	// Collect all staged/committed paths once if needed.
 	hasStagedOrCommitted := func(dir string) (head, cfg, objects, refs bool) {
-		prefix := filepath.Clean(dir)
-		if !strings.HasSuffix(prefix, string(filepath.Separator)) {
-			prefix += string(filepath.Separator)
-		}
-		checkPath := func(p string) {
-			cp := filepath.Clean(p)
-			if !strings.HasPrefix(cp, prefix) {
-				return
-			}
-			relSlash := filepath.ToSlash(cp[len(prefix):])
-			if relSlash == "" {
-				return
-			}
-			first, _, hasSlash := strings.Cut(relSlash, "/")
-			switch {
-			case !hasSlash && strings.EqualFold(first, "HEAD"):
-				head = true
-			case !hasSlash && strings.EqualFold(first, "config"):
-				cfg = true
-			case hasSlash && strings.EqualFold(first, "objects"):
-				objects = true
-			case hasSlash && strings.EqualFold(first, "refs"):
-				refs = true
-			}
-		}
-		for p := range s.staged {
-			checkPath(p)
-		}
-		for p := range s.committedOnDisk {
-			checkPath(p)
-		}
-		return
+		mask := s.stagedOrCommittedLayout[filepath.Clean(dir)]
+		return mask&gitLayoutHead != 0,
+			mask&gitLayoutConfig != 0,
+			mask&gitLayoutObjects != 0,
+			mask&gitLayoutRefs != 0
 	}
 
 	hasStagedCommonEntries := func(commonDir string) bool {
@@ -654,21 +734,15 @@ func (s *sandbox) isBareGitMetadataWriteWithData(abs string, pendingData []byte)
 
 		// Prefer staged commondir content if present; otherwise read from disk
 		// (which also covers committedOnDisk writes).
-		foundStaged := false
-		for p, data := range s.staged {
-			cp := filepath.Clean(p)
-			if filepath.Dir(cp) == cleanGitDir && strings.EqualFold(filepath.Base(cp), "commondir") {
-				foundStaged = true
+		if stagedEntries := s.stagedCommonDirs[cleanGitDir]; len(stagedEntries) > 0 {
+			for _, data := range stagedEntries {
 				if cd, ok := resolveGitCommonDirFromBytes(cleanGitDir, data, hasStagedCommonEntries); ok {
 					add(cd)
 				}
 			}
-		}
-		if !foundStaged {
-			if raw, ok := readBoundedGitCommonDirFile(filepath.Join(cleanGitDir, "commondir")); ok {
-				if cd, ok := resolveGitCommonDirFromBytes(cleanGitDir, raw, hasStagedCommonEntries); ok {
-					add(cd)
-				}
+		} else if raw, ok := s.readCachedGitCommonDirFile(cleanGitDir); ok {
+			if cd, ok := resolveGitCommonDirFromBytes(cleanGitDir, raw, hasStagedCommonEntries); ok {
+				add(cd)
 			}
 		}
 
@@ -786,15 +860,13 @@ func (s *sandbox) isBareGitMetadataWriteWithData(abs string, pendingData []byte)
 				}
 				return false
 			}
-			for p := range s.staged {
-				cp := filepath.Clean(p)
-				if strings.EqualFold(filepath.Base(cp), "commondir") && checkCandidateGitDir(filepath.Dir(cp)) {
+			for candGitDir := range s.stagedCommonDirs {
+				if checkCandidateGitDir(candGitDir) {
 					return true
 				}
 			}
-			for p := range s.committedOnDisk {
-				cp := filepath.Clean(p)
-				if strings.EqualFold(filepath.Base(cp), "commondir") && checkCandidateGitDir(filepath.Dir(cp)) {
+			for candGitDir := range s.committedCommonDirs {
+				if checkCandidateGitDir(candGitDir) {
 					return true
 				}
 			}
@@ -874,12 +946,20 @@ func (s *sandbox) writeContainedFile(abs string, data []byte) error {
 	if err := s.checkWriteAllowedData(resolvedAbs, resolvedRel, data); err != nil {
 		return err
 	}
-	return os.WriteFile(resolvedAbs, data, 0644)
+	if err := os.WriteFile(resolvedAbs, data, 0644); err != nil {
+		return err
+	}
+	s.invalidateCommonDirCacheForPath(resolvedAbs)
+	return nil
 }
 
 func (s *sandbox) writeResolvedFile(resolvedAbs string, data []byte) error {
 	err := os.WriteFile(resolvedAbs, data, 0644)
-	if err == nil || !errors.Is(err, os.ErrNotExist) {
+	if err == nil {
+		s.invalidateCommonDirCacheForPath(resolvedAbs)
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(resolvedAbs), 0755); err != nil {
@@ -893,7 +973,11 @@ func (s *sandbox) writeResolvedFile(resolvedAbs string, data []byte) error {
 	if err := s.checkWriteAllowedData(resolvedAbs, resolvedRel, data); err != nil {
 		return err
 	}
-	return os.WriteFile(resolvedAbs, data, 0644)
+	if err := os.WriteFile(resolvedAbs, data, 0644); err != nil {
+		return err
+	}
+	s.invalidateCommonDirCacheForPath(resolvedAbs)
+	return nil
 }
 
 func (s *sandbox) stageWrite(abs, rel string, data []byte) error {
@@ -929,16 +1013,19 @@ func (s *sandbox) stageWriteResolved(abs, rel string, data []byte, origData []by
 	}
 	delete(s.netDiffCache, abs)
 	if s.dryRun || s.atomic {
-		if _, exists := s.staged[abs]; !exists {
+		_, exists := s.staged[abs]
+		if !exists {
 			s.stagedOrder = append(s.stagedOrder, abs)
 		}
 		s.staged[abs] = data
+		s.indexStagedPath(abs, data, !exists)
 		return nil
 	}
 	if err := s.writeContainedFile(abs, data); err != nil {
 		return err
 	}
 	s.committedOnDisk[abs] = true
+	s.indexCommittedPath(abs)
 	if !s.committedDataDisabled {
 		if s.committedData == nil {
 			s.committedData = make(map[string][]byte)
@@ -984,12 +1071,14 @@ func (s *sandbox) commitStaged() error {
 			return err
 		}
 		s.committedOnDisk[entry.origAbs] = true
+		s.indexCommittedPath(entry.origAbs)
 		if !s.committedDataDisabled {
 			s.committedData[entry.origAbs] = entry.data
 		}
 	}
 	s.staged = make(map[string][]byte)
 	s.stagedOrder = nil
+	s.stagedCommonDirs = nil
 	return nil
 }
 
@@ -1023,12 +1112,18 @@ func (s *sandbox) revertAll() (int, error) {
 				}
 				if err := os.Remove(resolvedAbs); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
 					firstErr = err
+				} else {
+					s.invalidateCommonDirCacheForPath(resolvedAbs)
 				}
 			}
 		}
 	}
 	s.staged = make(map[string][]byte)
 	s.stagedOrder = nil
+	s.stagedOrCommittedLayout = nil
+	s.stagedCommonDirs = nil
+	s.committedCommonDirs = nil
+	s.commonDirDiskCache = nil
 	s.originals = make(map[string]origFileSnap)
 	s.originalOrder = nil
 	s.absByRel = make(map[string]string)

@@ -2794,7 +2794,6 @@ func TestGitConfigBoundedRegularFileReadsFailClosed(t *testing.T) {
 	})
 }
 
-
 func TestGitMetadataContainmentBlocksEscapes(t *testing.T) {
 	setConfiguredRoot("")
 	setServerDefaultCwd("")
@@ -3085,3 +3084,297 @@ func TestGitMetadataContainmentAllowsValidWorkspaces(t *testing.T) {
 	})
 }
 
+func TestSandboxGitMetadataIndexLifecycle(t *testing.T) {
+	newTestSandbox := func(root string, atomic bool) *sandbox {
+		return &sandbox{
+			root:            root,
+			realRoot:        root,
+			configuredRoot:  root,
+			atomic:          atomic,
+			allowShell:      false,
+			originals:       make(map[string]origFileSnap),
+			absByRel:        make(map[string]string),
+			committedOnDisk: make(map[string]bool),
+			committedData:   make(map[string][]byte),
+			staged:          make(map[string][]byte),
+			netDiffCache:    make(map[string]cachedNetDiff),
+		}
+	}
+
+	t.Run("stage_overwrite_commit_and_revert", func(t *testing.T) {
+		ws := t.TempDir()
+		s := newTestSandbox(ws, true)
+
+		headAbs := filepath.Join(ws, "HEAD")
+		commonDirAbs := filepath.Join(ws, "commondir")
+		objectsAbs := filepath.Join(ws, "common", "objects", "marker")
+		refsAbs := filepath.Join(ws, "common", "refs", "heads", "main")
+		commonCfgAbs := filepath.Join(ws, "common", "config")
+
+		// Warm disk cache with negative lookup before any files exist.
+		if s.isBareGitMetadataWrite(commonCfgAbs) {
+			t.Fatalf("expected common/config write to be allowed before staging bare layout")
+		}
+		if cached, hit := s.commonDirDiskCache[filepath.Clean(ws)]; !hit || cached.ok {
+			t.Fatalf("expected negative disk cache entry for %q, got hit=%v cached=%+v", ws, hit, cached)
+		}
+
+		// Stage layout files without pointing commondir to common yet.
+		if err := s.stageWriteResolved(headAbs, "HEAD", []byte("ref: refs/heads/main\n"), nil, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.stageWriteResolved(objectsAbs, "common/objects/marker", []byte("1"), nil, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.stageWriteResolved(refsAbs, "common/refs/heads/main", []byte("0000\n"), nil, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.stageWriteResolved(commonDirAbs, "commondir", []byte("nonexistent\n"), nil, false); err != nil {
+			t.Fatal(err)
+		}
+
+		if mask := s.stagedOrCommittedLayout[filepath.Clean(ws)]; mask&gitLayoutHead == 0 {
+			t.Fatalf("expected HEAD bit set in layout index for %q, got %04b", ws, mask)
+		}
+		if mask := s.stagedOrCommittedLayout[filepath.Clean(filepath.Join(ws, "common"))]; mask&(gitLayoutObjects|gitLayoutRefs) != (gitLayoutObjects | gitLayoutRefs) {
+			t.Fatalf("expected objects+refs bits set for common dir, got %04b", mask)
+		}
+		if s.isBareGitMetadataWrite(commonCfgAbs) {
+			t.Fatalf("expected common/config to be allowed while staged commondir points elsewhere")
+		}
+
+		// Overwrite staged commondir so it now points to common.
+		if err := s.stageWriteResolved(commonDirAbs, "commondir", []byte("common\n"), nil, false); err != nil {
+			t.Fatal(err)
+		}
+		if !s.isBareGitMetadataWrite(commonCfgAbs) {
+			t.Fatalf("expected common/config to be blocked after overwriting staged commondir to point to common")
+		}
+
+		// Overwrite staged commondir back to a non-git dir, then commit.
+		if err := s.stageWriteResolved(commonDirAbs, "commondir", []byte("other\n"), nil, false); err != nil {
+			t.Fatal(err)
+		}
+		if s.isBareGitMetadataWrite(commonCfgAbs) {
+			t.Fatalf("expected common/config to be allowed after overwriting staged commondir back to other")
+		}
+
+		// Stage only a non-bare subset and commit to disk, verifying stagedCommonDirs clears
+		// and committedCommonDirs + disk cache invalidation stay accurate.
+		if err := s.commitStaged(); err != nil {
+			t.Fatalf("commitStaged failed: %v", err)
+		}
+		if len(s.stagedCommonDirs) != 0 {
+			t.Fatalf("expected stagedCommonDirs to be cleared after commitStaged, got %v", s.stagedCommonDirs)
+		}
+		if !s.committedCommonDirs[filepath.Clean(ws)] {
+			t.Fatalf("expected committedCommonDirs to contain %q after commitStaged", ws)
+		}
+		if _, hit := s.commonDirDiskCache[filepath.Clean(ws)]; hit {
+			t.Fatalf("expected commonDirDiskCache for %q to be invalidated after committing commondir", ws)
+		}
+
+		// Disk commondir currently points to "other"; reading it repopulates cache with "other\n".
+		if raw, ok := s.readCachedGitCommonDirFile(filepath.Clean(ws)); !ok || strings.TrimSpace(string(raw)) != "other" {
+			t.Fatalf("expected cached commondir read to return 'other', got ok=%v raw=%q", ok, string(raw))
+		}
+
+		// Revert all committed writes and verify indexes + cache are cleared.
+		if _, err := s.revertAll(); err != nil {
+			t.Fatalf("revertAll failed: %v", err)
+		}
+		if len(s.stagedOrCommittedLayout) != 0 || len(s.stagedCommonDirs) != 0 || len(s.committedCommonDirs) != 0 || len(s.commonDirDiskCache) != 0 {
+			t.Fatalf("expected all metadata indexes and disk cache to be empty after revertAll")
+		}
+		if _, err := os.Stat(commonDirAbs); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected commondir to be removed by revertAll, err=%v", err)
+		}
+		if s.isBareGitMetadataWrite(commonCfgAbs) {
+			t.Fatalf("expected common/config to be allowed after revertAll")
+		}
+	})
+
+	t.Run("non_atomic_write_updates_committed_index_and_invalidates_cache", func(t *testing.T) {
+		ws := t.TempDir()
+		s := newTestSandbox(ws, false)
+
+		if err := os.MkdirAll(filepath.Join(ws, "common", "objects"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(ws, "common", "refs", "heads"), 0755); err != nil {
+			t.Fatal(err)
+		}
+
+		// Prime negative disk cache for ws.
+		commonCfgAbs := filepath.Join(ws, "common", "config")
+		if s.isBareGitMetadataWrite(commonCfgAbs) {
+			t.Fatalf("expected common/config write allowed before commondir/HEAD exist")
+		}
+		if cached, hit := s.commonDirDiskCache[filepath.Clean(ws)]; !hit || cached.ok {
+			t.Fatalf("expected negative disk cache entry for %q", ws)
+		}
+
+		// Non-atomic write of commondir (HEAD does not exist yet, so allowed).
+		commonDirAbs := filepath.Join(ws, "commondir")
+		if err := s.stageWriteResolved(commonDirAbs, "commondir", []byte("common\n"), nil, false); err != nil {
+			t.Fatalf("non-atomic commondir write failed: %v", err)
+		}
+		if !s.committedCommonDirs[filepath.Clean(ws)] {
+			t.Fatalf("expected committedCommonDirs to track %q", ws)
+		}
+		if _, hit := s.commonDirDiskCache[filepath.Clean(ws)]; hit {
+			t.Fatalf("expected commonDirDiskCache for %q to be invalidated after non-atomic commondir write", ws)
+		}
+
+		// Now writing HEAD would complete the bare layout via the committed commondir on disk.
+		headAbs := filepath.Join(ws, "HEAD")
+		if !s.isBareGitMetadataWrite(headAbs) {
+			t.Fatalf("expected HEAD write to be blocked once committed commondir points to common")
+		}
+	})
+}
+
+func TestBareGitMetadataWriteGuardLinearScaling(t *testing.T) {
+	setupSandboxWithStaged := func(tb testing.TB, count int) (*sandbox, string) {
+		tb.Helper()
+		ws := tb.TempDir()
+		sub := filepath.Join(ws, "pkg", "sub")
+		if err := os.MkdirAll(sub, 0755); err != nil {
+			tb.Fatal(err)
+		}
+		s := &sandbox{
+			root:            ws,
+			realRoot:        ws,
+			configuredRoot:  ws,
+			atomic:          true,
+			allowShell:      false,
+			originals:       make(map[string]origFileSnap, count),
+			absByRel:        make(map[string]string, count),
+			committedOnDisk: make(map[string]bool),
+			committedData:   make(map[string][]byte),
+			staged:          make(map[string][]byte, count),
+			netDiffCache:    make(map[string]cachedNetDiff),
+		}
+		var lastAbs string
+		for i := range count {
+			rel := filepath.Join("pkg", "sub", fmt.Sprintf("file_%04d.go", i))
+			abs := filepath.Join(ws, rel)
+			if err := s.stageWriteResolved(abs, rel, []byte("package sub\n"), []byte("package sub\n"), true); err != nil {
+				tb.Fatal(err)
+			}
+			lastAbs = abs
+		}
+		// Warm per-execution commondir disk cache for ancestor directories.
+		if s.isBareGitMetadataWrite(lastAbs) {
+			tb.Fatalf("expected normal source file write to be allowed")
+		}
+		return s, lastAbs
+	}
+
+	s10, target10 := setupSandboxWithStaged(t, 10)
+	s50, target50 := setupSandboxWithStaged(t, 50)
+	s500, target500 := setupSandboxWithStaged(t, 500)
+
+	if len(s50.commonDirDiskCache) == 0 {
+		t.Fatalf("expected commonDirDiskCache to be populated after first write guard check")
+	}
+
+	allocs10 := testing.AllocsPerRun(50, func() {
+		if s10.isBareGitMetadataWrite(target10) {
+			t.Fatal("unexpected block")
+		}
+	})
+	allocs50 := testing.AllocsPerRun(50, func() {
+		if s50.isBareGitMetadataWrite(target50) {
+			t.Fatal("unexpected block")
+		}
+	})
+	allocs500 := testing.AllocsPerRun(50, func() {
+		if s500.isBareGitMetadataWrite(target500) {
+			t.Fatal("unexpected block")
+		}
+	})
+	if allocs50 > allocs10 || allocs500 > allocs10 {
+		t.Fatalf("expected constant allocations independent of staged file count, got allocs(10)=%.0f allocs(50)=%.0f allocs(500)=%.0f", allocs10, allocs50, allocs500)
+	}
+
+	const iters = 1000
+	measure := func(s *sandbox, target string) time.Duration {
+		start := time.Now()
+		for range iters {
+			if s.isBareGitMetadataWrite(target) {
+				t.Fatal("unexpected block")
+			}
+		}
+		return time.Since(start)
+	}
+
+	// Take the minimum of 3 samples to avoid scheduling jitter.
+	minDur := func(s *sandbox, target string) time.Duration {
+		best := measure(s, target)
+		for range 2 {
+			if d := measure(s, target); d < best {
+				best = d
+			}
+		}
+		return best
+	}
+
+	d10 := minDur(s10, target10)
+	d500 := minDur(s500, target500)
+	// With O(1) indexed lookup, 500 staged files takes roughly the same time as 10
+	// staged files. An O(N) scan over s.staged would be ~50x slower at N=500.
+	if maxAllowed := d10*10 + 5*time.Millisecond; d500 > maxAllowed {
+		t.Fatalf("write guard scaled super-linearly with staged file count: d(10)=%v d(500)=%v (maxAllowed=%v)", d10, d500, maxAllowed)
+	}
+}
+
+func benchmarkIsBareGitMetadataWriteGuard(b *testing.B, count int) {
+	ws := b.TempDir()
+	sub := filepath.Join(ws, "pkg", "sub")
+	if err := os.MkdirAll(sub, 0755); err != nil {
+		b.Fatal(err)
+	}
+	s := &sandbox{
+		root:            ws,
+		realRoot:        ws,
+		configuredRoot:  ws,
+		atomic:          true,
+		allowShell:      false,
+		originals:       make(map[string]origFileSnap, count),
+		absByRel:        make(map[string]string, count),
+		committedOnDisk: make(map[string]bool),
+		committedData:   make(map[string][]byte),
+		staged:          make(map[string][]byte, count),
+		netDiffCache:    make(map[string]cachedNetDiff),
+	}
+	var lastAbs string
+	for i := range count {
+		rel := filepath.Join("pkg", "sub", fmt.Sprintf("file_%04d.go", i))
+		abs := filepath.Join(ws, rel)
+		if err := s.stageWriteResolved(abs, rel, []byte("package sub\n"), []byte("package sub\n"), true); err != nil {
+			b.Fatal(err)
+		}
+		lastAbs = abs
+	}
+	// Warm disk cache once as happens on the first write in a bulk edit.
+	if s.isBareGitMetadataWrite(lastAbs) {
+		b.Fatalf("expected normal source file write to be allowed")
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if s.isBareGitMetadataWrite(lastAbs) {
+			b.Fatalf("unexpected block")
+		}
+	}
+}
+
+func BenchmarkIsBareGitMetadataWriteGuard_10Staged(b *testing.B) {
+	benchmarkIsBareGitMetadataWriteGuard(b, 10)
+}
+
+func BenchmarkIsBareGitMetadataWriteGuard_50Staged(b *testing.B) {
+	benchmarkIsBareGitMetadataWriteGuard(b, 50)
+}
