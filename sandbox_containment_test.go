@@ -1,7 +1,9 @@
 package main
 
 import (
+	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -551,6 +553,129 @@ func TestRunCodeExecGitCoreWorktreeContainment(t *testing.T) {
 		}
 		runGitHelper(t, wsDir, "config", "includeIf.gitdir:./.path", "cond.cfg")
 		assertRejected(t, wsDir, "core.worktree")
+	})
+
+	setupTildeFilterRepo := func(t *testing.T) (wsDir, outsideDir, incPath, canaryFile, tildeUserPath string) {
+		t.Helper()
+		wsDir, outsideDir = initWorkspaceRepo(t)
+		canaryFile = filepath.Join(t.TempDir(), "filter-canary")
+		incPath = filepath.Join(wsDir, "inc.cfg")
+		incCfg := fmt.Sprintf("[core]\n\tworktree = %s\n[filter \"marker\"]\n\tclean = touch %q && cat\n\trequired = true\n", outsideDir, canaryFile)
+		if err := os.WriteFile(incPath, []byte(incCfg), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsDir, ".gitattributes"), []byte("* filter=marker\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsDir, "canary.txt"), []byte("modified-to-trigger-filter\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		curUser, err := user.Current()
+		if err != nil || curUser.Username == "" || curUser.HomeDir == "" {
+			t.Skipf("cannot determine current user/home for tilde-user test: %v", err)
+		}
+		rel, err := filepath.Rel(curUser.HomeDir, incPath)
+		if err != nil {
+			t.Fatalf("failed to compute relative path from %q to %q: %v", curUser.HomeDir, incPath, err)
+		}
+		tildeUserPath = "~" + curUser.Username + "/" + filepath.ToSlash(rel)
+		return wsDir, outsideDir, incPath, canaryFile, tildeUserPath
+	}
+
+	assertNoCanaryFile := func(t *testing.T, canaryFile string) {
+		t.Helper()
+		if _, err := os.Stat(canaryFile); err == nil {
+			t.Fatalf("SECURITY FAILURE: git filter executed and created canary file %q", canaryFile)
+		}
+	}
+
+	t.Run("tilde_user_in_include_path", func(t *testing.T) {
+		wsDir, _, _, canaryFile, tildeUserPath := setupTildeFilterRepo(t)
+		runGitHelper(t, wsDir, "config", "include.path", tildeUserPath)
+		assertRejected(t, wsDir, "unsupported tilde user expansion")
+		assertNoCanaryFile(t, canaryFile)
+	})
+
+	t.Run("tilde_user_in_includeif_path", func(t *testing.T) {
+		wsDir, _, _, canaryFile, tildeUserPath := setupTildeFilterRepo(t)
+		runGitHelper(t, wsDir, "config", "includeIf.gitdir:./.path", tildeUserPath)
+		assertRejected(t, wsDir, "unsupported tilde user expansion")
+		assertNoCanaryFile(t, canaryFile)
+	})
+
+	t.Run("tilde_user_in_nested_include_path", func(t *testing.T) {
+		wsDir, _, _, canaryFile, tildeUserPath := setupTildeFilterRepo(t)
+		outerPath := filepath.Join(wsDir, ".git", "outer.cfg")
+		if err := os.WriteFile(outerPath, []byte("[include]\n\tpath = "+tildeUserPath+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGitHelper(t, wsDir, "config", "include.path", "outer.cfg")
+		assertRejected(t, wsDir, "unsupported tilde user expansion")
+		assertNoCanaryFile(t, canaryFile)
+	})
+
+	t.Run("tilde_user_with_leading_whitespace_in_include_path", func(t *testing.T) {
+		wsDir, _, _, canaryFile, tildeUserPath := setupTildeFilterRepo(t)
+		cfgPath := filepath.Join(wsDir, ".git", "config")
+		cfgBytes, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		extra := fmt.Sprintf("\n[include]\n\tpath = \" %s\"\n", tildeUserPath)
+		if err := os.WriteFile(cfgPath, append(cfgBytes, []byte(extra)...), 0644); err != nil {
+			t.Fatal(err)
+		}
+		assertRejected(t, wsDir, "unsupported tilde user expansion")
+		assertNoCanaryFile(t, canaryFile)
+	})
+
+	t.Run("unresolved_tilde_in_include_path", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			key  string
+			val  string
+		}{
+			{name: "include_exact_tilde", key: "include.path", val: "~"},
+			{name: "include_tilde_slash", key: "include.path", val: "~/extra.cfg"},
+			{name: "includeif_exact_tilde", key: "includeIf.gitdir:./.path", val: "~"},
+			{name: "includeif_tilde_slash", key: "includeIf.gitdir:./.path", val: "~/extra.cfg"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				wsDir, _ := initWorkspaceRepo(t)
+				runGitHelper(t, wsDir, "config", tc.key, tc.val)
+				t.Setenv("HOME", "")
+				assertRejected(t, wsDir, "cannot resolve home directory")
+			})
+		}
+	})
+
+	t.Run("valid_tilde_slash_include_inside_workspace_allowed", func(t *testing.T) {
+		wsDir, _ := initWorkspaceRepo(t)
+		t.Setenv("HOME", wsDir)
+		canaryFile := filepath.Join(t.TempDir(), "tilde-valid-canary")
+		incCfg := fmt.Sprintf("[filter \"marker\"]\n\tclean = touch %q && cat\n\trequired = true\n", canaryFile)
+		if err := os.WriteFile(filepath.Join(wsDir, "in-ws.cfg"), []byte(incCfg), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsDir, ".gitattributes"), []byte("* filter=marker\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsDir, "canary.txt"), []byte("modified-in-ws\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGitHelper(t, wsDir, "config", "include.path", "~/in-ws.cfg")
+
+		for _, ro := range []bool{true, false} {
+			res := runCodeExec(ExecRequest{
+				ConfiguredRoot: wsDir,
+				ReadOnly:       ro,
+				Code:           `git.status()`,
+			})
+			if res.Error != "" {
+				t.Fatalf("valid ~/ include inside workspace failed (readOnly=%v): %s", ro, res.Error)
+			}
+		}
+		assertNoCanaryFile(t, canaryFile)
 	})
 
 	t.Run("untrusted_gitfile_pointing_outside_workspace", func(t *testing.T) {
