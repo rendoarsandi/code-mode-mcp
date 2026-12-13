@@ -252,12 +252,6 @@ func formatDiffStat(path string, added, removed int) string {
 	return fmt.Sprintf("%s (+%d/-%d lines)", path, added, removed)
 }
 
-// makeDiffStat produces a one-line summary like "src/app.js (+2/-1 lines)".
-func makeDiffStat(path, oldText, newText string) string {
-	added, removed := diffStats(oldText, newText)
-	return formatDiffStat(path, added, removed)
-}
-
 // makeSimpleDiff produces a compact multi-hunk unified diff with 3 lines of context per hunk.
 func makeSimpleDiff(path, oldText, newText string, maxDiffLines int) string {
 	if oldText == newText {
