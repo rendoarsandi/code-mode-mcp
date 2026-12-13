@@ -1,13 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 )
 
@@ -708,4 +713,195 @@ func BenchmarkScanner_Callers_MultiHit_IncludeText(b *testing.B) {
 func BenchmarkScanner_GrepFn_MultiHit(b *testing.B) {
 	root := makeMultiHitGoRepo(b, 60, 20)
 	benchSearchCode(b, root, `fs.grepFn("MATCH_NEEDLE_", "**/*.go", { maxFns: 20 });`)
+}
+
+func TestScanEntriesParallel_SymlinksLargeFilesStagedAndQuota(t *testing.T) {
+	root := t.TempDir()
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Regular small files (enough to exercise parallel workers, > 4 entries).
+	smallFiles := []string{"a.go", "b.go", "c.go", "d.go", "e.go"}
+	for _, name := range smallFiles {
+		p := filepath.Join(realRoot, name)
+		if err := os.WriteFile(p, []byte("package p // "+name+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// File > 256 KiB (triggers scratch cap reset) but <= 2 MiB (must still be scanned).
+	midPath := filepath.Join(realRoot, "mid.go")
+	midData := bytes.Repeat([]byte("m"), 300*1024)
+	if err := os.WriteFile(midPath, midData, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// File > 2 MiB on disk (must be skipped and increment skippedLarge).
+	largePath := filepath.Join(realRoot, "large.go")
+	createSparseFile(t, largePath, maxScanFileBytes+1)
+
+	// Subdirectory (must be skipped).
+	subDir := filepath.Join(realRoot, "subdir")
+	if err := os.MkdirAll(subDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlink (must be rejected by O_NOFOLLOW when passed directly as verified abs).
+	linkPath := filepath.Join(realRoot, "sym.go")
+	createSymlinkOrSkip(t, filepath.Join(realRoot, "a.go"), linkPath)
+
+	// Staged file that does not exist on disk (within 2 MiB cap -> must be scanned).
+	stagedOKPath := filepath.Join(realRoot, "staged_ok.go")
+	// Staged file exceeding 2 MiB cap (must be skipped and increment skippedLarge).
+	stagedLargePath := filepath.Join(realRoot, "staged_large.go")
+
+	sb := &sandbox{
+		ctx:      context.Background(),
+		root:     root,
+		realRoot: realRoot,
+		staged: map[string][]byte{
+			stagedOKPath:    []byte("package p // staged_ok\n"),
+			stagedLargePath: make([]byte, maxScanFileBytes+1),
+		},
+		ledger: newExecLedger(),
+	}
+
+	entries := []walkedFile{
+		{rel: "a.go", abs: filepath.Join(realRoot, "a.go"), verified: true},
+		{rel: "b.go", abs: filepath.Join(realRoot, "b.go"), verified: true},
+		{rel: "c.go", abs: filepath.Join(realRoot, "c.go"), verified: true},
+		{rel: "d.go", abs: filepath.Join(realRoot, "d.go"), verified: true},
+		{rel: "e.go", abs: filepath.Join(realRoot, "e.go"), verified: true},
+		{rel: "mid.go", abs: midPath, verified: true},
+		{rel: "large.go", abs: largePath, verified: true},
+		{rel: "subdir", abs: subDir, verified: true},
+		{rel: "sym.go", abs: linkPath, verified: true},
+		{rel: "staged_ok.go", abs: stagedOKPath, verified: true},
+		{rel: "staged_large.go", abs: stagedLargePath, verified: true},
+	}
+
+	var mu sync.Mutex
+	scanned := make(map[string]int)
+	skippedLarge := sb.scanEntriesParallel(entries, 0, func(idx int, rel string, data []byte) int {
+		mu.Lock()
+		scanned[rel] = len(data)
+		mu.Unlock()
+		return 1
+	})
+
+	if skippedLarge != 2 {
+		t.Fatalf("skippedLarge = %d, want 2 (disk large.go + staged_large.go)", skippedLarge)
+	}
+	var gotNames []string
+	for k := range scanned {
+		gotNames = append(gotNames, k)
+	}
+	slices.Sort(gotNames)
+	wantNames := []string{"a.go", "b.go", "c.go", "d.go", "e.go", "mid.go", "staged_ok.go"}
+	if strings.Join(gotNames, ",") != strings.Join(wantNames, ",") {
+		t.Fatalf("scanned = %v, want %v", gotNames, wantNames)
+	}
+	if scanned["mid.go"] != len(midData) {
+		t.Fatalf("mid.go len = %d, want %d", scanned["mid.go"], len(midData))
+	}
+
+	// Verify maxReadBytesPerExec enforcement in scanEntriesParallel.
+	quotaSB := &sandbox{
+		ctx:      context.Background(),
+		root:     root,
+		realRoot: realRoot,
+		staged:   make(map[string][]byte),
+		ledger:   newExecLedger(),
+	}
+	// Leave only 10 bytes of read budget — none of the small files (~20 bytes) fit.
+	if err := quotaSB.ledger.recordReadBytes(maxReadBytesPerExec - 10); err != nil {
+		t.Fatal(err)
+	}
+	var quotaVisited atomic.Int64
+	quotaSkippedLarge := quotaSB.scanEntriesParallel(entries[:5], 0, func(idx int, rel string, data []byte) int {
+		quotaVisited.Add(1)
+		return 1
+	})
+	if quotaVisited.Load() != 0 {
+		t.Fatalf("expected 0 files scanned when quota remaining is 10 bytes, got %d", quotaVisited.Load())
+	}
+	if quotaSkippedLarge != 0 {
+		t.Fatalf("quota rejection must not increment skippedLarge, got %d", quotaSkippedLarge)
+	}
+}
+
+func TestReadDiskFileBoundedInto_ReuseLargeAndFIFO(t *testing.T) {
+	dir := t.TempDir()
+	sb := &sandbox{
+		root:     dir,
+		realRoot: dir,
+		ledger:   newExecLedger(),
+	}
+
+	p1 := filepath.Join(dir, "f1.txt")
+	p2 := filepath.Join(dir, "f2.txt")
+	if err := os.WriteFile(p1, []byte("hello world"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p2, []byte("short"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reuse dst buffer without reallocating when capacity is sufficient.
+	scratch := make([]byte, 0, 64)
+	origPtr := &scratch[:1][0]
+	d1, err := sb.readDiskFileBoundedInto(p1, scratch, maxScanFileBytes)
+	if err != nil {
+		t.Fatalf("read f1 failed: %v", err)
+	}
+	if string(d1) != "hello world" {
+		t.Fatalf("f1 content = %q, want %q", string(d1), "hello world")
+	}
+	if &d1[0] != origPtr {
+		t.Fatalf("expected readDiskFileBoundedInto to reuse caller scratch buffer")
+	}
+	d2, err := sb.readDiskFileBoundedInto(p2, d1, maxScanFileBytes)
+	if err != nil {
+		t.Fatalf("read f2 failed: %v", err)
+	}
+	if string(d2) != "short" || &d2[0] != origPtr {
+		t.Fatalf("expected second read to reuse scratch buffer, got %q", string(d2))
+	}
+
+	// Regular file exceeding maxFileBytes returns errFileTooLarge without charging quota.
+	remBefore := sb.ledger.remainingReadBytes()
+	bigPath := filepath.Join(dir, "big.bin")
+	createSparseFile(t, bigPath, 4096)
+	if _, err := sb.readDiskFileBoundedInto(bigPath, d2, 1024); !errors.Is(err, errFileTooLarge) {
+		t.Fatalf("expected errFileTooLarge, got %v", err)
+	}
+	if sb.ledger.remainingReadBytes() != remBefore {
+		t.Fatalf("oversized regular file pre-check should not consume read quota")
+	}
+
+	// Non-regular FIFO exceeding maxFileBytes returns errFileTooLarge and charges bytes read.
+	fifoPath := filepath.Join(dir, "stream.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0600); err != nil {
+		t.Skipf("mkfifo not supported: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wf, err := os.OpenFile(fifoPath, os.O_WRONLY, 0)
+		if err != nil {
+			return
+		}
+		defer wf.Close()
+		_, _ = wf.Write(bytes.Repeat([]byte("x"), 4096))
+	}()
+	_, err = sb.readDiskFileBoundedInto(fifoPath, nil, 1024)
+	<-done
+	if !errors.Is(err, errFileTooLarge) {
+		t.Fatalf("expected errFileTooLarge for overflowing FIFO, got %v", err)
+	}
+	if got := remBefore - sb.ledger.remainingReadBytes(); got != 1025 {
+		t.Fatalf("expected FIFO read to charge 1025 bytes, charged %d", got)
+	}
 }

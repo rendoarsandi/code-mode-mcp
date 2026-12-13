@@ -30,15 +30,19 @@ import (
 )
 
 const (
-	defaultReadTimeoutMs = 15000
-	defaultExecTimeoutMs = 90000
-	maxTimeoutMs         = 300000
-	defaultMaxOutByte    = 9000
-	maxOutByteLimit      = 9600
-	maxCacheBytes        = 512 * 1024
-	maxCachedOutputs     = 8
-	maxTailPreserveBytes = 2048
+	defaultReadTimeoutMs    = 15000
+	defaultExecTimeoutMs    = 90000
+	maxTimeoutMs            = 300000
+	defaultMaxOutByte       = 9000
+	maxOutByteLimit         = 9600
+	maxCacheBytes           = 512 * 1024
+	maxCachedOutputs        = 8
+	maxTailPreserveBytes    = 2048
+	maxScanFileBytes        = 2 * 1024 * 1024
+	maxRetainedScratchBytes = 256 * 1024
 )
+
+var errFileTooLarge = errors.New("file exceeds maximum scan size")
 
 var defaultSkipDirs = map[string]bool{
 	".git":         true,
@@ -282,30 +286,30 @@ type cachedNetDiff struct {
 }
 
 type sandbox struct {
-	root            string
-	realRoot        string
-	configuredRoot  string
-	dryRun          bool
-	readOnly        bool
-	atomic          bool
-	diffMode        string
-	diffBytes       int
-	allowShell      bool
-	timeout         time.Duration
-	out             *boundedBuffer
-	originals       map[string]origFileSnap
-	originalOrder   []string
-	absByRel        map[string]string
+	root                  string
+	realRoot              string
+	configuredRoot        string
+	dryRun                bool
+	readOnly              bool
+	atomic                bool
+	diffMode              string
+	diffBytes             int
+	allowShell            bool
+	timeout               time.Duration
+	out                   *boundedBuffer
+	originals             map[string]origFileSnap
+	originalOrder         []string
+	absByRel              map[string]string
 	committedOnDisk       map[string]bool
 	committedData         map[string][]byte
 	committedDataDisabled bool
-	staged          map[string][]byte
-	stagedOrder     []string
-	netDiffCache    map[string]cachedNetDiff
-	tmpDir          string
-	ctx             context.Context
-	ledger          *execLedger
-	scratch         *scratchConsole
+	staged                map[string][]byte
+	stagedOrder           []string
+	netDiffCache          map[string]cachedNetDiff
+	tmpDir                string
+	ctx                   context.Context
+	ledger                *execLedger
+	scratch               *scratchConsole
 }
 
 func (s *sandbox) ensureTmpDir() (string, error) {
@@ -354,8 +358,8 @@ func (s *sandbox) cleanupTmpDir() {
 	}
 }
 
-func (s *sandbox) readDiskFileBounded(abs string) ([]byte, error) {
-	f, err := os.Open(abs)
+func (s *sandbox) readDiskFileBoundedInto(abs string, dst []byte, maxFileBytes int64) ([]byte, error) {
+	f, err := os.OpenFile(abs, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -373,35 +377,96 @@ func (s *sandbox) readDiskFileBounded(abs string) ([]byte, error) {
 	if s.ledger != nil {
 		remaining = s.ledger.remainingReadBytes()
 	}
-	if info.Mode().IsRegular() && info.Size() > remaining {
-		return nil, readQuotaExceededError()
+	if info.Mode().IsRegular() {
+		if maxFileBytes > 0 && info.Size() > maxFileBytes {
+			return nil, errFileTooLarge
+		}
+		if info.Size() > remaining {
+			return nil, readQuotaExceededError()
+		}
 	}
 
-	var buf bytes.Buffer
-	if info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= remaining {
-		buf.Grow(int(info.Size()) + 1)
+	readLimit := remaining
+	if maxFileBytes > 0 && maxFileBytes < readLimit {
+		readLimit = maxFileBytes
 	}
-	_, readErr := io.Copy(&buf, io.LimitReader(f, remaining+1))
-	data := buf.Bytes()
+	maxRead := readLimit + 1
+
+	buf := dst[:0]
+	if info.Mode().IsRegular() && info.Size() > 0 {
+		need := int(info.Size()) + 1
+		if int64(need) > maxRead {
+			need = int(maxRead)
+		}
+		if cap(buf) < need {
+			newCap := cap(buf) * 2
+			if newCap < need {
+				newCap = need
+			}
+			if int64(newCap) > maxRead {
+				newCap = int(maxRead)
+			}
+			buf = make([]byte, 0, newCap)
+		}
+	}
+
+	var readErr error
+	for int64(len(buf)) < maxRead {
+		if len(buf) == cap(buf) {
+			newCap := cap(buf) * 2
+			if newCap < 512 {
+				newCap = 512
+			}
+			if int64(newCap) > maxRead {
+				newCap = int(maxRead)
+			}
+			next := make([]byte, len(buf), newCap)
+			copy(next, buf)
+			buf = next
+		}
+		avail := cap(buf) - len(buf)
+		rem := maxRead - int64(len(buf))
+		if int64(avail) > rem {
+			avail = int(rem)
+		}
+		n, err := f.Read(buf[len(buf) : len(buf)+avail])
+		if n > 0 {
+			buf = buf[:len(buf)+n]
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			readErr = err
+			break
+		}
+	}
 
 	if s.ledger != nil {
-		if qErr := s.ledger.recordReadBytes(int64(len(data))); qErr != nil {
+		if qErr := s.ledger.recordReadBytes(int64(len(buf))); qErr != nil {
 			return nil, qErr
 		}
-	} else if int64(len(data)) > remaining {
+	} else if int64(len(buf)) > remaining {
 		return nil, readQuotaExceededError()
 	}
 
 	if readErr != nil {
 		return nil, readErr
 	}
-	if int64(len(data)) > remaining {
+	if int64(len(buf)) > remaining {
 		return nil, readQuotaExceededError()
 	}
-	if data == nil {
-		data = []byte{}
+	if maxFileBytes > 0 && int64(len(buf)) > maxFileBytes {
+		return nil, errFileTooLarge
 	}
-	return data, nil
+	if buf == nil {
+		buf = []byte{}
+	}
+	return buf, nil
+}
+
+func (s *sandbox) readDiskFileBounded(abs string) ([]byte, error) {
+	return s.readDiskFileBoundedInto(abs, nil, 0)
 }
 
 func (s *sandbox) readFileBytes(abs string) ([]byte, error) {
@@ -3507,7 +3572,7 @@ func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn fu
 		target = maxCount + 1
 	}
 	var skippedLarge atomic.Int64
-	process := func(idx int) int {
+	process := func(idx int, scratch *[]byte) int {
 		if sb.ctx != nil && sb.ctx.Err() != nil {
 			return 0
 		}
@@ -3520,25 +3585,39 @@ func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn fu
 				return 0
 			}
 		}
-		info, err := os.Lstat(abs)
-		if err != nil || info.IsDir() || info.Mode()&fs.ModeSymlink != 0 {
-			return 0
+		var data []byte
+		if stagedData, ok := sb.staged[abs]; ok {
+			if int64(len(stagedData)) > maxScanFileBytes {
+				skippedLarge.Add(1)
+				return 0
+			}
+			data = stagedData
+		} else {
+			var err error
+			data, err = sb.readDiskFileBoundedInto(abs, *scratch, maxScanFileBytes)
+			if err != nil {
+				if errors.Is(err, errFileTooLarge) {
+					skippedLarge.Add(1)
+				}
+				return 0
+			}
+			if cap(data) <= maxRetainedScratchBytes {
+				*scratch = data
+			} else {
+				*scratch = nil
+			}
 		}
-		if info.Size() > 2*1024*1024 {
-			skippedLarge.Add(1)
-			return 0
-		}
-		data, err := sb.readFileBytes(abs)
-		if err != nil || bytes.IndexByte(data, 0) != -1 {
+		if bytes.IndexByte(data, 0) != -1 {
 			return 0
 		}
 		return fn(idx, entry.rel, data)
 	}
 
 	if n <= 4 {
+		var scratch []byte
 		total := 0
 		for i := range n {
-			total += process(i)
+			total += process(i, &scratch)
 			if target > 0 && total >= target {
 				break
 			}
@@ -3555,12 +3634,13 @@ func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn fu
 		for range workers {
 			go func() {
 				defer wg.Done()
+				var scratch []byte
 				for {
 					i := int(next.Add(1) - 1)
-					if i >= n || sb.ctx.Err() != nil {
+					if i >= n || (sb.ctx != nil && sb.ctx.Err() != nil) {
 						return
 					}
-					process(i)
+					process(i, &scratch)
 				}
 			}()
 		}
@@ -3571,9 +3651,10 @@ func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn fu
 	waveSize := workers
 	maxWaveSize := min(workers*32, n)
 	counts := make([]int, maxWaveSize)
+	scratches := make([][]byte, workers)
 	total := 0
 
-	for start := 0; start < n && sb.ctx.Err() == nil; {
+	for start := 0; start < n && (sb.ctx == nil || sb.ctx.Err() == nil); {
 		end := min(start+waveSize, n)
 		waveLen := end - start
 		clear(counts[:waveLen])
@@ -3583,17 +3664,18 @@ func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn fu
 		var next atomic.Int64
 		var wg sync.WaitGroup
 		wg.Add(waveWorkers)
-		for range waveWorkers {
-			go func() {
+		for w := range waveWorkers {
+			go func(w int) {
 				defer wg.Done()
+				scratch := &scratches[w]
 				for {
 					offset := int(next.Add(1) - 1)
-					if offset >= waveLen || sb.ctx.Err() != nil {
+					if offset >= waveLen || (sb.ctx != nil && sb.ctx.Err() != nil) {
 						return
 					}
-					counts[offset] = process(start + offset)
+					counts[offset] = process(start+offset, scratch)
 				}
-			}()
+			}(w)
 		}
 		wg.Wait()
 
