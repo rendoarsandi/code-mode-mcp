@@ -463,7 +463,7 @@ func TestZipGrepContextCancelled(t *testing.T) {
 	cancel()
 
 	re := regexp.MustCompile("NO_SUCH_SYMBOL")
-	_, _, _, _, err = grepZipArchive(ctx, nil, zr, re, compileGlob("**/*"), compileGlobSet(nil), 200, false)
+	_, _, _, _, err = grepZipArchive(ctx, nil, &zr.Reader, re, compileGlob("**/*"), compileGlobSet(nil), 200, false)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}

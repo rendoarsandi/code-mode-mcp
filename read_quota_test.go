@@ -148,39 +148,13 @@ func TestReadFileBytesBoundedOnNonRegularFIFO(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	doneWriter := make(chan struct{})
-	go func() {
-		defer close(doneWriter)
-		wf, err := os.OpenFile(fifoPath, os.O_WRONLY, 0)
-		if err != nil {
-			return
-		}
-		defer wf.Close()
-		chunk := make([]byte, 8192)
-		for range 8 {
-			if _, err := wf.Write(chunk); err != nil {
-				return
-			}
-		}
-	}()
-
+	// Non-regular FIFO with no writer must be rejected immediately without blocking or charging quota.
 	_, err := sb.readFileBytes(fifoPath)
-	<-doneWriter
-	if err == nil || !strings.Contains(err.Error(), "file read byte quota exceeded") {
-		t.Fatalf("expected quota error on overflowing FIFO, got: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("expected non-regular file error on FIFO, got: %v", err)
 	}
-	// Bytes actually read (4097) must have been charged, exhausting remaining budget.
-	if rem := sb.ledger.remainingReadBytes(); rem != 0 {
-		t.Fatalf("expected remaining budget 0 after FIFO overflow, got %d", rem)
-	}
-
-	// Subsequent small read must be rejected immediately.
-	smallPath := filepath.Join(dir, "tiny.txt")
-	if err := os.WriteFile(smallPath, []byte("x"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := sb.readFileBytes(smallPath); err == nil || !strings.Contains(err.Error(), "file read byte quota exceeded") {
-		t.Fatalf("expected quota error after budget exhaustion, got: %v", err)
+	if rem := sb.ledger.remainingReadBytes(); rem != 4096 {
+		t.Fatalf("expected remaining budget 4096 after rejected FIFO, got %d", rem)
 	}
 }
 
