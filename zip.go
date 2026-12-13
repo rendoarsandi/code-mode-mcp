@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -57,10 +58,23 @@ func zipCtxErr(ctx context.Context) error {
 	return ctx.Err()
 }
 
+func openZipReader(abs string) (*zip.Reader, *os.File, error) {
+	f, info, err := openRegularFileReadOnly(abs)
+	if err != nil {
+		return nil, nil, err
+	}
+	zr, err := zip.NewReader(f, info.Size())
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	return zr, f, nil
+}
+
 func grepZipArchive(
 	ctx context.Context,
 	ledger *execLedger,
-	zr *zip.ReadCloser,
+	zr *zip.Reader,
 	re *regexp.Regexp,
 	includeGlob compiledGlob,
 	ignoreGlobs compiledGlobSet,
@@ -260,7 +274,7 @@ func readZipFileLimited(f *zip.File, maxBytes int) ([]byte, int64, bool, error) 
 	return data, bytesRead, false, nil
 }
 
-func findZipEntry(zr *zip.ReadCloser, entry string) *zip.File {
+func findZipEntry(zr *zip.Reader, entry string) *zip.File {
 	for _, f := range zr.File {
 		if f.Name == entry {
 			return f
@@ -343,11 +357,11 @@ func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 				maxEntries = maxZipMaxEntries
 			}
 
-			zr, err := zip.OpenReader(abs)
+			zr, zf, err := openZipReader(abs)
 			if err != nil {
 				panic(vm.NewGoError(fmt.Errorf("zip.list: failed to open %s: %w", rel, err)))
 			}
-			defer zr.Close()
+			defer zf.Close()
 
 			includeGlob := compileGlob(globPat)
 			ignoreGlobs := compileGlobSet(ignore)
@@ -438,11 +452,11 @@ func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 				maxBytes = maxZipReadBytesLimit
 			}
 
-			zr, err := zip.OpenReader(abs)
+			zr, zf, err := openZipReader(abs)
 			if err != nil {
 				panic(vm.NewGoError(fmt.Errorf("zip.read: failed to open %s: %w", rel, err)))
 			}
-			defer zr.Close()
+			defer zf.Close()
 
 			target := findZipEntry(zr, entryName)
 			if target == nil {
@@ -523,11 +537,11 @@ func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 				}
 			}
 
-			zr, err := zip.OpenReader(abs)
+			zr, zf, err := openZipReader(abs)
 			if err != nil {
 				panic(vm.NewGoError(fmt.Errorf("zip.grep: failed to open %s: %w", rel, err)))
 			}
-			defer zr.Close()
+			defer zf.Close()
 
 			includeGlob := compileGlob(opts.globPat)
 			ignoreGlobs := compileGlobSet(opts.ignore)

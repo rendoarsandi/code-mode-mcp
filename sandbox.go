@@ -375,20 +375,33 @@ func (s *sandbox) cleanupTmpDir() {
 	}
 }
 
+func openRegularFileReadOnly(abs string) (*os.File, os.FileInfo, error) {
+	f, err := os.OpenFile(abs, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if info.IsDir() {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("read %s: is a directory", abs)
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("read %s: not a regular file", abs)
+	}
+	return f, info, nil
+}
+
 func (s *sandbox) readDiskFileBoundedInto(abs string, dst []byte, maxFileBytes int64) ([]byte, error) {
-	f, err := os.OpenFile(abs, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, info, err := openRegularFileReadOnly(abs)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if info.IsDir() {
-		return nil, fmt.Errorf("read %s: is a directory", abs)
-	}
 
 	remaining := int64(maxReadBytesPerExec)
 	if s.ledger != nil {
@@ -1678,11 +1691,11 @@ func (s *sandbox) walkEntries(pattern string, maxFiles int, ignore []string) ([]
 				return nil, false, nil
 			}
 			info, err := os.Stat(resolvedAbs)
-			if err != nil || info.IsDir() {
+			if err != nil || !info.Mode().IsRegular() {
 				return nil, false, nil
 			}
 			abs = resolvedAbs
-		} else if fi.IsDir() {
+		} else if !fi.Mode().IsRegular() {
 			return nil, false, nil
 		}
 		return []walkedFile{{rel: lit, abs: abs, verified: true}}, false, nil
@@ -1754,10 +1767,12 @@ func (s *sandbox) walkEntries(pattern string, maxFiles int, ignore []string) ([]
 					return nil
 				}
 				info, err := os.Stat(resolvedAbs)
-				if err != nil || info.IsDir() {
+				if err != nil || !info.Mode().IsRegular() {
 					return nil
 				}
 				abs = resolvedAbs
+			} else if !d.Type().IsRegular() {
+				return nil
 			}
 			if len(out) >= maxFiles {
 				truncated = true
@@ -3409,19 +3424,12 @@ func (s *sandbox) readFileLineRange(abs string, startLine, endLine int, hasEnd b
 	if data, ok := s.staged[abs]; ok {
 		return extractLineRangeFromBytes(data, s.ctx, startLine, endLine, hasEnd)
 	}
-	f, err := os.Open(abs)
+	f, _, err := openRegularFileReadOnly(abs)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
 	if hasEnd && startLine > endLine {
-		info, statErr := f.Stat()
-		if statErr != nil {
-			return nil, statErr
-		}
-		if info.IsDir() {
-			return nil, fmt.Errorf("read %s: is a directory", abs)
-		}
 		return nil, nil
 	}
 	return streamLineRange(f, s.ctx, s.ledger, startLine, endLine, hasEnd)
@@ -4139,7 +4147,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				"isDir":  info.IsDir(),
 				"size":   info.Size(),
 			}
-			if !info.IsDir() && info.Size() <= 2*1024*1024 {
+			if info.Mode().IsRegular() && info.Size() <= 2*1024*1024 {
 				if data, err := sb.readFileBytes(abs); err == nil {
 					res["lines"] = bytes.Count(data, []byte("\n")) + 1
 				}

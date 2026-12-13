@@ -881,27 +881,16 @@ func TestReadDiskFileBoundedInto_ReuseLargeAndFIFO(t *testing.T) {
 		t.Fatalf("oversized regular file pre-check should not consume read quota")
 	}
 
-	// Non-regular FIFO exceeding maxFileBytes returns errFileTooLarge and charges bytes read.
+	// Non-regular FIFO with no writer is rejected immediately without blocking or charging quota.
 	fifoPath := filepath.Join(dir, "stream.fifo")
 	if err := syscall.Mkfifo(fifoPath, 0600); err != nil {
 		t.Skipf("mkfifo not supported: %v", err)
 	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		wf, err := os.OpenFile(fifoPath, os.O_WRONLY, 0)
-		if err != nil {
-			return
-		}
-		defer wf.Close()
-		_, _ = wf.Write(bytes.Repeat([]byte("x"), 4096))
-	}()
 	_, err = sb.readDiskFileBoundedInto(fifoPath, nil, 1024)
-	<-done
-	if !errors.Is(err, errFileTooLarge) {
-		t.Fatalf("expected errFileTooLarge for overflowing FIFO, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("expected non-regular file error for FIFO, got %v", err)
 	}
-	if got := remBefore - sb.ledger.remainingReadBytes(); got != 1025 {
-		t.Fatalf("expected FIFO read to charge 1025 bytes, charged %d", got)
+	if sb.ledger.remainingReadBytes() != remBefore {
+		t.Fatalf("rejected FIFO should not consume read quota")
 	}
 }
