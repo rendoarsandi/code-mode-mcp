@@ -10,10 +10,8 @@ import (
 	"io"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/dop251/goja"
 )
@@ -199,64 +197,9 @@ func grepZipArchive(
 		return len(local)
 	}
 
-	if n <= 4 {
-		total := 0
-		for i := range n {
-			if zipCtxErr(scanCtx) != nil {
-				break
-			}
-			total += process(i)
-			if target > 0 && total >= target {
-				break
-			}
-		}
-	} else {
-		workers := min(max(runtime.NumCPU(), 2), 8, n)
-		waveSize := workers
-		maxWaveSize := min(workers*32, n)
-		counts := make([]int, maxWaveSize)
-		total := 0
-
-		for start := 0; start < n && zipCtxErr(scanCtx) == nil; {
-			end := min(start+waveSize, n)
-			waveLen := end - start
-			clear(counts[:waveLen])
-
-			waveWorkers := min(workers, waveLen)
-
-			var next atomic.Int64
-			var wg sync.WaitGroup
-			wg.Add(waveWorkers)
-			for range waveWorkers {
-				go func() {
-					defer wg.Done()
-					for {
-						offset := int(next.Add(1) - 1)
-						if offset >= waveLen || zipCtxErr(scanCtx) != nil {
-							return
-						}
-						counts[offset] = process(start + offset)
-					}
-				}()
-			}
-			wg.Wait()
-
-			for j := range waveLen {
-				total += counts[j]
-			}
-			if target > 0 && total >= target {
-				break
-			}
-
-			start = end
-			if waveSize < maxWaveSize {
-				waveSize *= 2
-				if waveSize > maxWaveSize {
-					waveSize = maxWaveSize
-				}
-			}
-		}
-	}
+	runParallelWaves(scanCtx, n, target, func(_ int, idx int) int {
+		return process(idx)
+	})
 
 	if quotaErr != nil {
 		return nil, false, 0, 0, quotaErr
