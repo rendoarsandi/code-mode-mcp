@@ -2190,25 +2190,38 @@ type gitConfigSource struct {
 	gitDir string
 }
 
+// expandGitConfigTildePath expands leading "~" or "~/" using os.UserHomeDir and
+// fails closed on unsupported "~user" forms or unresolvable home directories.
+// Non-tilde paths are returned unchanged so literal whitespace in quoted paths
+// (e.g., include.path = " extra.cfg ") is preserved.
+func expandGitConfigTildePath(pathVal, label string) (string, bool, error) {
+	trimmed := strings.TrimLeft(pathVal, " \t")
+	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return "", true, fmt.Errorf("%s %q cannot resolve home directory", label, pathVal)
+		}
+		if trimmed == "~" {
+			return home, true, nil
+		}
+		return filepath.Join(home, trimmed[2:]), true, nil
+	}
+	if strings.HasPrefix(trimmed, "~") {
+		return "", true, fmt.Errorf("%s %q uses unsupported tilde user expansion", label, pathVal)
+	}
+	return pathVal, false, nil
+}
+
 func validateGitCoreWorktree(rawVal, gitDir, boundaryRoot string) error {
 	val := strings.TrimSpace(rawVal)
 	if val == "" {
 		return fmt.Errorf("git core.worktree must not be empty")
 	}
-	target := val
-	if target == "~" || strings.HasPrefix(target, "~/") {
-		home, err := os.UserHomeDir()
-		if err != nil || home == "" {
-			return fmt.Errorf("git core.worktree %q cannot resolve home directory", rawVal)
-		}
-		if target == "~" {
-			target = home
-		} else {
-			target = filepath.Join(home, target[2:])
-		}
-	} else if strings.HasPrefix(target, "~") {
-		return fmt.Errorf("git core.worktree %q uses unsupported tilde user expansion", rawVal)
-	} else if !filepath.IsAbs(target) {
+	target, expanded, err := expandGitConfigTildePath(val, "git core.worktree")
+	if err != nil {
+		return err
+	}
+	if !expanded && !filepath.IsAbs(target) {
 		if gitDir == "" {
 			return fmt.Errorf("git core.worktree %q cannot be resolved without a git directory", rawVal)
 		}
@@ -2725,12 +2738,11 @@ func scanDangerousGitConfigSources(ctx context.Context, cfgSources []gitConfigSo
 				}
 			case "include", "includeif":
 				if k == "path" && v != "" {
-					incPath := v
-					if strings.HasPrefix(incPath, "~/") {
-						if home, err := os.UserHomeDir(); err == nil && home != "" {
-							incPath = filepath.Join(home, incPath[2:])
-						}
-					} else if !filepath.IsAbs(incPath) {
+					incPath, expanded, err := expandGitConfigTildePath(v, "git config "+section+".path")
+					if err != nil {
+						return err
+					}
+					if !expanded && !filepath.IsAbs(incPath) {
 						incPath = filepath.Join(filepath.Dir(absCfg), incPath)
 					}
 					if err := scan(incPath, cfgGitDir, depth+1); err != nil {
