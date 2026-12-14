@@ -48,10 +48,62 @@ func isPureLiteralRegexp(expr string) bool {
 	return isPureLiteralSyntax(parsed)
 }
 
+// extractRequiredLiteralSyntax returns the longest required case-sensitive
+// single-line literal substring from a parsed regexp AST. It only inspects
+// direct literals, capturing groups, and top-level concatenations, never
+// descending into optional, repeated, or alternation subexpressions.
+func extractRequiredLiteralSyntax(r *syntax.Regexp) string {
+	switch r.Op {
+	case syntax.OpLiteral:
+		if r.Flags&syntax.FoldCase != 0 || len(r.Rune) == 0 {
+			return ""
+		}
+		s := string(r.Rune)
+		if strings.IndexByte(s, '\n') >= 0 {
+			return ""
+		}
+		return s
+	case syntax.OpCapture:
+		if len(r.Sub) == 1 {
+			return extractRequiredLiteralSyntax(r.Sub[0])
+		}
+		return ""
+	case syntax.OpConcat:
+		best := ""
+		for _, sub := range r.Sub {
+			if lit := extractRequiredLiteralSyntax(sub); len(lit) > len(best) {
+				best = lit
+			}
+		}
+		return best
+	default:
+		return ""
+	}
+}
+
+func extractRequiredLiteral(expr string) string {
+	parsed, err := syntax.Parse(expr, syntax.Perl)
+	if err != nil {
+		return ""
+	}
+	return extractRequiredLiteralSyntax(parsed)
+}
+
 // newGrepMatcher builds a grepMatcher from re by computing re.LiteralPrefix() once.
+// When re.LiteralPrefix() is empty (for example `\bfoo\b`), it falls back to
+// extracting a required case-sensitive literal substring from top-level
+// concatenations while keeping complete=false so scanLines always verifies
+// candidate lines with re.Match.
 func newGrepMatcher(re *regexp.Regexp) grepMatcher {
 	prefix, complete := re.LiteralPrefix()
 	if prefix == "" {
+		if lit := extractRequiredLiteral(re.String()); lit != "" {
+			return grepMatcher{
+				re:       re,
+				prefix:   []byte(lit),
+				complete: false,
+			}
+		}
 		return grepMatcher{re: re}
 	}
 	if strings.IndexByte(prefix, '\n') >= 0 {

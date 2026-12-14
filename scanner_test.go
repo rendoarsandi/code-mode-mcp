@@ -894,3 +894,193 @@ func TestReadDiskFileBoundedInto_ReuseLargeAndFIFO(t *testing.T) {
 		t.Fatalf("rejected FIFO should not consume read quota")
 	}
 }
+
+func TestCallersEquivalenceAndEdgeCases(t *testing.T) {
+	root := t.TempDir()
+	pkgDir := filepath.Join(root, "pkg")
+	if err := os.MkdirAll(pkgDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	longArg := strings.Repeat("a", 180)
+	files := map[string]string{
+		// Only comments and substring decoys: should produce zero callers.
+		"pkg/01_decoy_and_comments.go": `package pkg
+
+// Target is mentioned in a slash comment
+/* Target in block comment */
+ * Target in continuation comment
+# Target in hash comment
+
+func TargetExtra(x int) int {
+	return MyTarget(x) + Target_v2(x)
+}
+`,
+		// Definition line + multi-hit caller (>3 hits + >160-byte line) + top-level var.
+		"pkg/02_defs_and_multihit.go": fmt.Sprintf(`package pkg
+
+var TopLevelUse = Target(0)
+
+func Target(x int) int {
+	return x + 1
+}
+
+func MultiCaller(x int) int {
+	a := Target(x)
+	// Target comment inside caller should be skipped
+	b := Target(x + 1)
+	c := Target(x + 2)
+	d := Target(x + 3) + len(%q)
+	return a + b + c + d
+}
+
+func LongLineCaller(x int) int {
+	return Target(x) + len(%q)
+}
+`, longArg, longArg),
+		// CRLF line endings with comments, substring decoys, and a real call.
+		"pkg/03_crlf.go": "package pkg\r\n\r\n// Target in CRLF comment\r\nfunc CRLFCaller(x int) int {\r\n\t_ = TargetDecoy(x)\r\n\treturn Target(x)\r\n}\r\n",
+		// Top-level call outside any function/symbol definition.
+		"pkg/04_toplevel.js": "// Target in JS comment\nTarget(42);\n",
+	}
+
+	for rel, content := range files {
+		full := filepath.Join(root, rel)
+		if err := os.WriteFile(full, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	res := runCodeExec(ExecRequest{
+		Cwd: root,
+		Code: `
+			var all = fs.callers("Target", "pkg/*");
+			var withText = fs.callers("Target", "pkg/*", { includeText: true });
+			var capped = fs.callers("Target", "pkg/*", { maxCallers: 2 });
+			({
+				all: all,
+				allTrunc: all.truncated,
+				withTextFirst: withText[0].text,
+				cappedLen: capped.length,
+				cappedTrunc: capped.truncated,
+				cappedCallers: capped.map(function(c) { return c.caller; })
+			});
+		`,
+	})
+	if res.Error != "" {
+		t.Fatalf("fs.callers error: %s", res.Error)
+	}
+
+	raw, err := json.Marshal(res.Result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type callerItem struct {
+		File      string   `json:"file"`
+		Caller    string   `json:"caller"`
+		StartLine int      `json:"startLine"`
+		EndLine   int      `json:"endLine"`
+		HitLines  []int    `json:"hitLines"`
+		Snippets  []string `json:"snippets"`
+		Text      string   `json:"text"`
+	}
+	var got struct {
+		All           []callerItem `json:"all"`
+		AllTrunc      bool         `json:"allTrunc"`
+		WithTextFirst string       `json:"withTextFirst"`
+		CappedLen     int          `json:"cappedLen"`
+		CappedTrunc   bool         `json:"cappedTrunc"`
+		CappedCallers []string     `json:"cappedCallers"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+
+	if got.AllTrunc {
+		t.Fatalf("expected allTrunc=false, got true")
+	}
+	if len(got.All) != 5 {
+		t.Fatalf("expected 5 callers (TopLevelUse, MultiCaller, LongLineCaller, CRLFCaller, <top-level>), got %d: %+v", len(got.All), got.All)
+	}
+
+	// 1. TopLevelUse in pkg/02_defs_and_multihit.go
+	if got.All[0].File != "pkg/02_defs_and_multihit.go" || got.All[0].Caller != "TopLevelUse" || !slices.Equal(got.All[0].HitLines, []int{3}) {
+		t.Fatalf("unexpected caller[0]: %+v", got.All[0])
+	}
+	if got.All[0].Text != "" {
+		t.Fatalf("expected empty text when includeText=false, got %q", got.All[0].Text)
+	}
+	if got.WithTextFirst == "" {
+		t.Fatalf("expected non-empty text when includeText=true")
+	}
+
+	// 2. MultiCaller: 4 hit lines (10, 12, 13, 14), capped at 3 snippets.
+	if got.All[1].File != "pkg/02_defs_and_multihit.go" || got.All[1].Caller != "MultiCaller" {
+		t.Fatalf("unexpected caller[1]: %+v", got.All[1])
+	}
+	if !slices.Equal(got.All[1].HitLines, []int{10, 12, 13, 14}) {
+		t.Fatalf("MultiCaller hitLines = %v, want [10 12 13 14]", got.All[1].HitLines)
+	}
+	if len(got.All[1].Snippets) != 3 {
+		t.Fatalf("MultiCaller snippets len = %d, want 3: %+v", len(got.All[1].Snippets), got.All[1].Snippets)
+	}
+
+	// 3. LongLineCaller: snippet truncated to 160 bytes + "...".
+	if got.All[2].File != "pkg/02_defs_and_multihit.go" || got.All[2].Caller != "LongLineCaller" {
+		t.Fatalf("unexpected caller[2]: %+v", got.All[2])
+	}
+	if len(got.All[2].Snippets) != 1 || len(got.All[2].Snippets[0]) != 163 || !strings.HasSuffix(got.All[2].Snippets[0], "...") {
+		t.Fatalf("expected 160-byte truncated snippet with '...', got len=%d %q", len(got.All[2].Snippets[0]), got.All[2].Snippets[0])
+	}
+
+	// 4. CRLFCaller in pkg/03_crlf.go: trimmed without trailing '\r'.
+	if got.All[3].File != "pkg/03_crlf.go" || got.All[3].Caller != "CRLFCaller" || !slices.Equal(got.All[3].HitLines, []int{6}) {
+		t.Fatalf("unexpected caller[3]: %+v", got.All[3])
+	}
+	if len(got.All[3].Snippets) != 1 || got.All[3].Snippets[0] != "return Target(x)" {
+		t.Fatalf("unexpected CRLF snippet: %+v", got.All[3].Snippets)
+	}
+
+	// 5. <top-level> in pkg/04_toplevel.js
+	if got.All[4].File != "pkg/04_toplevel.js" || got.All[4].Caller != "<top-level>" || !slices.Equal(got.All[4].HitLines, []int{2}) {
+		t.Fatalf("unexpected caller[4]: %+v", got.All[4])
+	}
+
+	// 6. Capped maxCallers=2 sets truncated=true and preserves deterministic ordering.
+	if got.CappedLen != 2 || !got.CappedTrunc {
+		t.Fatalf("capped: got len=%d trunc=%v, want len=2 trunc=true", got.CappedLen, got.CappedTrunc)
+	}
+	if !slices.Equal(got.CappedCallers, []string{"TopLevelUse", "MultiCaller"}) {
+		t.Fatalf("capped callers = %v, want [TopLevelUse MultiCaller]", got.CappedCallers)
+	}
+}
+
+func makeDecoyCallersGoRepo(tb testing.TB, numFiles int) string {
+	tb.Helper()
+	root := tb.TempDir()
+	pkgDir := filepath.Join(root, "pkg")
+	if err := os.MkdirAll(pkgDir, 0755); err != nil {
+		tb.Fatal(err)
+	}
+	var body strings.Builder
+	for i := range 120 {
+		fmt.Fprintf(&body, "\t// Target comment mention %03d and ordinary padding text for benchmark\n", i)
+		fmt.Fprintf(&body, "\tv += TargetDecoy_%03d(x) + MyTargetHelper(x)\n", i)
+	}
+	bodyText := body.String()
+
+	for i := range numFiles {
+		content := fmt.Sprintf("package pkg\n\nfunc DecoyWork_%04d(x int) int {\n\tv := 0\n%s\treturn v\n}\n", i, bodyText)
+		p := filepath.Join(pkgDir, fmt.Sprintf("decoy_%04d.go", i))
+		if err := os.WriteFile(p, []byte(content), 0644); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	return root
+}
+
+func BenchmarkScanner_Callers_DecoyAndComments(b *testing.B) {
+	root := makeDecoyCallersGoRepo(b, 400)
+	benchSearchCode(b, root, `fs.callers("Target", "**/*.go");`)
+}
+
