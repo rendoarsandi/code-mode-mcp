@@ -472,21 +472,6 @@ func readZipFileLimited(f *zip.File, maxBytes int) ([]byte, int64, bool, error) 
 	return data, bytesRead, false, nil
 }
 
-func findZipEntry(zr *zip.Reader, entry string) *zip.File {
-	for _, f := range zr.File {
-		if f.Name == entry {
-			return f
-		}
-	}
-	norm := normalizeZipEntryName(entry)
-	for _, f := range zr.File {
-		if normalizeZipEntryName(f.Name) == norm {
-			return f
-		}
-	}
-	return nil
-}
-
 func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 	return map[string]any{
 		"list": func(call goja.FunctionCall) goja.Value {

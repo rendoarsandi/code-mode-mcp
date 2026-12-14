@@ -110,9 +110,6 @@ func (h *sandboxHolder) require(vm *goja.Runtime) *sandbox {
 // vmSession holds a persistent Goja runtime and its scratch console for stateful multi-turn calls.
 type vmSession struct {
 	mu        sync.Mutex
-	key       string
-	id        string
-	readOnly  bool
 	cwd       string
 	vm        *goja.Runtime
 	scratch   *scratchConsole
@@ -208,9 +205,6 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 	}
 
 	sess := &vmSession{
-		key:      key,
-		id:       id,
-		readOnly: readOnly,
 		vm:       newConfiguredVM(),
 		scratch:  newScratchConsole(defaultScratchMaxLines),
 		holder:   &sandboxHolder{},

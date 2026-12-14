@@ -1411,7 +1411,6 @@ func (s *sandbox) commitStaged() error {
 	type stagedCommit struct {
 		origAbs     string
 		resolvedAbs string
-		resolvedRel string
 		data        []byte
 	}
 	entries := make([]stagedCommit, 0, len(s.stagedOrder))
@@ -1428,7 +1427,6 @@ func (s *sandbox) commitStaged() error {
 		entries = append(entries, stagedCommit{
 			origAbs:     abs,
 			resolvedAbs: resolvedAbs,
-			resolvedRel: resolvedRel,
 			data:        s.staged[abs],
 		})
 	}

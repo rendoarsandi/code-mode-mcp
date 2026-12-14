@@ -125,9 +125,9 @@ func RunOfflineBenchmark(serverBin string) (*OfflineReport, error) {
 	// --- PART B: TOKEN EFFICIENCY & MULTI-TURN BENCHMARKS ---
 	// Each scenario uses a clean copy if it mutates files.
 	report.TokenScenarios = append(report.TokenScenarios,
-		benchTokRepoDiscovery(mcp, native, gt),
+		benchTokRepoDiscovery(mcp, native),
 		benchTokLargeFileLookup(mcp, native),
-		benchTokCallerAudit(mcp, native, gt),
+		benchTokCallerAudit(mcp, native),
 		benchTokGrepFnAudit(mcp, native),
 		benchTokBulkRefactor12(serverBin),
 		benchTokNoisyTestCheck(mcp, native),
@@ -531,7 +531,7 @@ print(JSON.stringify({ ok: r.ok, changed: r.changed }));
 
 const defaultBasePromptTokens = 1200
 
-func benchTokRepoDiscovery(mcp *MCPClient, native *NativeWorkspace, gt *FixtureGroundTruth) TokenScenarioMetric {
+func benchTokRepoDiscovery(mcp *MCPClient, native *NativeWorkspace) TokenScenarioMetric {
 	// Task: Inspect all 10 module files + config + billing (12 files) to audit LegacyConfig usage.
 	files := []string{
 		"internal/config/config.go",
@@ -629,7 +629,7 @@ print(fns.map(f => f.text).join("\n---\n"));`
 	}
 }
 
-func benchTokCallerAudit(mcp *MCPClient, native *NativeWorkspace, gt *FixtureGroundTruth) TokenScenarioMetric {
+func benchTokCallerAudit(mcp *MCPClient, native *NativeWorkspace) TokenScenarioMetric {
 	// Task: Find all real callers of ChargePayment (skipping comments/strings) and inspect them.
 	grepOut, _ := native.Grep("ChargePayment", "**/*.go", 100)
 	f1, _ := native.ReadFile("internal/orders/service.go", 1, 130)
