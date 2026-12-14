@@ -3772,6 +3772,14 @@ func toJSArrayWithProps[T any](vm *goja.Runtime, items []T, props map[string]any
 	return arr
 }
 
+func formatCallerSnippet(line string) string {
+	snip := strings.TrimSpace(line)
+	if len(snip) > 160 {
+		return snip[:160] + "..."
+	}
+	return snip
+}
+
 func flattenSearchResults[T any](perFile [][]T, maxCount int) ([]T, bool) {
 	results := make([]T, 0, boundedSliceCap(maxCount))
 	for _, batch := range perFile {
@@ -5111,8 +5119,8 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			if baseName == "" {
 				panic(vm.NewTypeError(sig + ": symbol name cannot be empty"))
 			}
-			baseBytes := []byte(baseName)
 			wordRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(baseName) + `\b`)
+			matcher := newGrepMatcher(wordRe)
 			opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 30, "maxCallers", "max")
 			if opts.maxCount > 100 {
 				opts.maxCount = 100
@@ -5135,26 +5143,23 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			}
 			perFile := make([][]*callerEntry, len(entries))
 			sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
-				if !bytes.Contains(data, baseBytes) {
-					return 0
-				}
-				text := string(data)
-				lines := strings.Split(text, "\n")
+				var lines []string
 				var syms []symbolInfo
 				var defLines map[int]bool
-				symsParsed := false
-				local := make([]*callerEntry, 0, 4)
-				seen := make(map[string]*callerEntry)
+				var local []*callerEntry
+				var seen map[string]*callerEntry
 
-				for li, line := range lines {
-					trimmed := strings.TrimSpace(line)
-					if trimmed == "" || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "/*") || strings.HasPrefix(trimmed, "*") {
-						continue
+				matcher.scanLines(data, func(lineNum int, lineBytes []byte) bool {
+					trimmedBytes := bytes.TrimSpace(lineBytes)
+					if len(trimmedBytes) == 0 ||
+						trimmedBytes[0] == '#' ||
+						trimmedBytes[0] == '*' ||
+						(len(trimmedBytes) >= 2 && trimmedBytes[0] == '/' && (trimmedBytes[1] == '/' || trimmedBytes[1] == '*')) {
+						return true
 					}
-					if !wordRe.MatchString(line) {
-						continue
-					}
-					if !symsParsed {
+					if lines == nil {
+						text := string(data)
+						lines = strings.Split(text, "\n")
 						syms = extractSymbolsWithText(rel, text, lines)
 						defLines = make(map[int]bool)
 						for _, s := range syms {
@@ -5162,11 +5167,11 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 								defLines[s.Line] = true
 							}
 						}
-						symsParsed = true
+						local = make([]*callerEntry, 0, 4)
+						seen = make(map[string]*callerEntry)
 					}
-					lineNum := li + 1
 					if defLines[lineNum] {
-						continue
+						return true
 					}
 					fn := extractFunctionAtMetaWithSymbols(rel, lines, syms, lineNum, opts.maxLines)
 					callerName := fn.Symbol
@@ -5174,19 +5179,15 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 						callerName = "<top-level>"
 					}
 					key := fmt.Sprintf("%s:%s:%d:%d", rel, callerName, fn.StartLine, fn.EndLine)
-					snip := trimmed
-					if len(snip) > 160 {
-						snip = snip[:160] + "..."
-					}
 					if existing, ok := seen[key]; ok {
 						existing.HitLines = append(existing.HitLines, lineNum)
 						if len(existing.Snippets) < 3 {
-							existing.Snippets = append(existing.Snippets, snip)
+							existing.Snippets = append(existing.Snippets, formatCallerSnippet(lines[lineNum-1]))
 						}
-						continue
+						return true
 					}
 					if len(local) >= opts.maxCount+1 {
-						break
+						return false
 					}
 					entry := &callerEntry{
 						File:      rel,
@@ -5195,14 +5196,15 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 						StartLine: fn.StartLine,
 						EndLine:   fn.EndLine,
 						HitLines:  []int{lineNum},
-						Snippets:  []string{snip},
+						Snippets:  []string{formatCallerSnippet(lines[lineNum-1])},
 					}
 					if opts.includeText {
 						entry.Text = formatFnResultText(lines, fn.StartLine, fn.EndLine)
 					}
 					seen[key] = entry
 					local = append(local, entry)
-				}
+					return true
+				})
 				perFile[idx] = local
 				return len(local)
 			})
