@@ -143,6 +143,7 @@ func grepZipArchive(
 		})
 	}
 
+	matcher := newGrepMatcher(re)
 	perEntry := make([][]zipGrepHit, n)
 	outcomes := make([]zipEntryOutcome, n)
 
@@ -177,36 +178,18 @@ func grepZipArchive(
 		}
 
 		var local []zipGrepHit
-		lineIdx := 0
-		rem := data
-		for {
-			nl := bytes.IndexByte(rem, '\n')
-			var lineBytes []byte
-			if nl >= 0 {
-				lineBytes = rem[:nl]
-			} else {
-				lineBytes = rem
+		matcher.scanLines(data, func(lineNum int, lineBytes []byte) bool {
+			trimmed := strings.TrimSpace(string(lineBytes))
+			if len(trimmed) > 200 {
+				trimmed = trimmed[:200] + "..."
 			}
-			if re.Match(lineBytes) {
-				trimmed := strings.TrimSpace(string(lineBytes))
-				if len(trimmed) > 200 {
-					trimmed = trimmed[:200] + "..."
-				}
-				local = append(local, zipGrepHit{
-					Entry: cand.name,
-					Line:  lineIdx + 1,
-					Text:  trimmed,
-				})
-				if target > 0 && len(local) >= target {
-					break
-				}
-			}
-			if nl < 0 {
-				break
-			}
-			rem = rem[nl+1:]
-			lineIdx++
-		}
+			local = append(local, zipGrepHit{
+				Entry: cand.name,
+				Line:  lineNum,
+				Text:  trimmed,
+			})
+			return target <= 0 || len(local) < target
+		})
 		perEntry[idx] = local
 		return len(local)
 	}
