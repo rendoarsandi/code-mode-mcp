@@ -3603,6 +3603,352 @@ func TestGitMetadataContainmentAllowsValidWorkspaces(t *testing.T) {
 	})
 }
 
+func TestGitInternalMetadataSymlinkContainment(t *testing.T) {
+	setConfiguredRoot("")
+	setServerDefaultCwd("")
+	t.Cleanup(func() {
+		setConfiguredRoot("")
+		setServerDefaultCwd("")
+	})
+	t.Setenv("CODE_MODE_CWD", "")
+
+	base := t.TempDir()
+	outsideRepo := filepath.Join(base, "outside-repo")
+	if err := os.MkdirAll(outsideRepo, 0755); err != nil {
+		t.Fatal(err)
+	}
+	const canary = "OUTSIDE_INTERNAL_SYMLINK_CANARY_991823"
+	runGitHelper(t, outsideRepo, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(outsideRepo, "canary.txt"), []byte(canary+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitHelper(t, outsideRepo, "add", "canary.txt")
+	runGitHelper(t, outsideRepo, "commit", "-m", "Add outside canary "+canary)
+	// Also create a second repo with packed objects & packed-refs for pack/packed-refs tests.
+	outsidePacked := filepath.Join(base, "outside-packed")
+	if err := os.MkdirAll(outsidePacked, 0755); err != nil {
+		t.Fatal(err)
+	}
+	runGitHelper(t, outsidePacked, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(outsidePacked, "canary.txt"), []byte(canary+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitHelper(t, outsidePacked, "add", "canary.txt")
+	runGitHelper(t, outsidePacked, "commit", "-m", "Add packed canary "+canary)
+	runGitHelper(t, outsidePacked, "gc", "--aggressive")
+
+	// Find a loose object fanout directory (2 hex chars) in outsideRepo.
+	var looseHexDir string
+	objEntries, err := os.ReadDir(filepath.Join(outsideRepo, ".git", "objects"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range objEntries {
+		if e.IsDir() && isGitLooseObjectFanoutDir(e.Name()) {
+			looseHexDir = e.Name()
+			break
+		}
+	}
+	if looseHexDir == "" {
+		t.Fatal("expected at least one loose object fanout directory in outsideRepo")
+	}
+
+	initWS := func(name string) string {
+		ws := filepath.Join(base, name)
+		if err := os.MkdirAll(ws, 0755); err != nil {
+			t.Fatal(err)
+		}
+		runGitHelper(t, ws, "init", "-b", "main")
+		return ws
+	}
+
+	// Case 1: Symlinked .git/objects/pack pointing outside ConfiguredRoot
+	wsObjectsPack := initWS("ws-objects-pack")
+	if err := os.RemoveAll(filepath.Join(wsObjectsPack, ".git", "objects", "pack")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outsidePacked, ".git", "objects", "pack"), filepath.Join(wsObjectsPack, ".git", "objects", "pack")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 2: Symlinked .git/objects/<hex> loose object directory pointing outside ConfiguredRoot
+	wsObjectsHex := initWS("ws-objects-hex")
+	if err := os.Symlink(filepath.Join(outsideRepo, ".git", "objects", looseHexDir), filepath.Join(wsObjectsHex, ".git", "objects", looseHexDir)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 3: Symlinked file inside .git/objects/<hex>/ pointing outside ConfiguredRoot
+	wsObjectsHexFile := initWS("ws-objects-hex-file")
+	hexChildren, err := os.ReadDir(filepath.Join(outsideRepo, ".git", "objects", looseHexDir))
+	if err != nil || len(hexChildren) == 0 {
+		t.Fatalf("expected loose object inside %s: err=%v", looseHexDir, err)
+	}
+	if err := os.MkdirAll(filepath.Join(wsObjectsHexFile, ".git", "objects", looseHexDir), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(
+		filepath.Join(outsideRepo, ".git", "objects", looseHexDir, hexChildren[0].Name()),
+		filepath.Join(wsObjectsHexFile, ".git", "objects", looseHexDir, hexChildren[0].Name()),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 4: Symlinked .git/objects/info pointing outside ConfiguredRoot
+	wsObjectsInfo := initWS("ws-objects-info")
+	if err := os.RemoveAll(filepath.Join(wsObjectsInfo, ".git", "objects", "info")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outsidePacked, ".git", "objects", "info"), filepath.Join(wsObjectsInfo, ".git", "objects", "info")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 5: Symlinked .git/refs/heads pointing outside ConfiguredRoot
+	wsRefsHeads := initWS("ws-refs-heads")
+	if err := os.RemoveAll(filepath.Join(wsRefsHeads, ".git", "refs", "heads")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outsideRepo, ".git", "refs", "heads"), filepath.Join(wsRefsHeads, ".git", "refs", "heads")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 6: Symlinked .git/packed-refs pointing outside ConfiguredRoot
+	wsPackedRefs := initWS("ws-packed-refs")
+	if err := os.Symlink(filepath.Join(outsidePacked, ".git", "packed-refs"), filepath.Join(wsPackedRefs, ".git", "packed-refs")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 7: Symlinked .git/index pointing outside ConfiguredRoot
+	wsIndex := initWS("ws-index")
+	if err := os.Symlink(filepath.Join(outsideRepo, ".git", "index"), filepath.Join(wsIndex, ".git", "index")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 8: Symlinked .git/HEAD pointing outside ConfiguredRoot
+	wsHead := initWS("ws-head")
+	if err := os.Remove(filepath.Join(wsHead, ".git", "HEAD")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outsideRepo, ".git", "HEAD"), filepath.Join(wsHead, ".git", "HEAD")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 9: Alternate object directory inside workspace whose pack/ and <hex>/ point outside ConfiguredRoot
+	wsAltNestedPack := initWS("ws-alt-nested-pack")
+	altDir := filepath.Join(wsAltNestedPack, "alt-objects")
+	if err := os.MkdirAll(altDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outsidePacked, ".git", "objects", "pack"), filepath.Join(altDir, "pack")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsAltNestedPack, ".git", "objects", "info", "alternates"), []byte(altDir+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 10: Alternate object directory inside workspace whose loose <hex> dir points outside ConfiguredRoot
+	wsAltNestedHex := initWS("ws-alt-nested-hex")
+	altHexDir := filepath.Join(wsAltNestedHex, "alt-objects")
+	if err := os.MkdirAll(altHexDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outsideRepo, ".git", "objects", looseHexDir), filepath.Join(altHexDir, looseHexDir)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsAltNestedHex, ".git", "objects", "info", "alternates"), []byte(altHexDir+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 11: In-workspace symlinked directory (.git/refs/heads -> ../../local-heads) containing an escaping symlink
+	wsNestedSymlinkDir := initWS("ws-nested-symlink-dir")
+	localHeads := filepath.Join(wsNestedSymlinkDir, "local-heads")
+	if err := os.MkdirAll(localHeads, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outsideRepo, ".git", "refs", "heads", "main"), filepath.Join(localHeads, "main")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(wsNestedSymlinkDir, ".git", "refs", "heads")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(localHeads, filepath.Join(wsNestedSymlinkDir, ".git", "refs", "heads")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 12: Broken/dangling symlink inside .git/refs/heads targeting outside ConfiguredRoot
+	wsBrokenEscape := initWS("ws-broken-escape")
+	if err := os.Symlink(filepath.Join(base, "nonexistent-outside-ref"), filepath.Join(wsBrokenEscape, ".git", "refs", "heads", "dangling")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 13: Combined bypass from verification scenario (pack + refs/heads + packed-refs)
+	wsCombined := initWS("ws-combined")
+	if err := os.RemoveAll(filepath.Join(wsCombined, ".git", "objects", "pack")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(wsCombined, ".git", "refs", "heads")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outsidePacked, ".git", "objects", "pack"), filepath.Join(wsCombined, ".git", "objects", "pack")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outsidePacked, ".git", "refs", "heads"), filepath.Join(wsCombined, ".git", "refs", "heads")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outsidePacked, ".git", "packed-refs"), filepath.Join(wsCombined, ".git", "packed-refs")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 14: Linked worktree inside workspace where commonDir has an escaping symlink in refs/heads
+	wsWorktreeEscape := filepath.Join(base, "ws-worktree-commondir-escape")
+	mainRepo := filepath.Join(wsWorktreeEscape, "main")
+	if err := os.MkdirAll(mainRepo, 0755); err != nil {
+		t.Fatal(err)
+	}
+	runGitHelper(t, mainRepo, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(mainRepo, "ok.txt"), []byte("ok\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitHelper(t, mainRepo, "add", "ok.txt")
+	runGitHelper(t, mainRepo, "commit", "-m", "initial")
+	wtDir := filepath.Join(wsWorktreeEscape, "wt")
+	runGitHelper(t, mainRepo, "worktree", "add", "-b", "feature", wtDir)
+	if err := os.Symlink(filepath.Join(outsideRepo, ".git", "refs", "heads", "main"), filepath.Join(mainRepo, ".git", "refs", "heads", "evil")); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name           string
+		configuredRoot string
+		cwd            string
+	}{
+		{name: "objects_pack_symlink", configuredRoot: wsObjectsPack, cwd: wsObjectsPack},
+		{name: "objects_hex_dir_symlink", configuredRoot: wsObjectsHex, cwd: wsObjectsHex},
+		{name: "objects_hex_file_symlink", configuredRoot: wsObjectsHexFile, cwd: wsObjectsHexFile},
+		{name: "objects_info_symlink", configuredRoot: wsObjectsInfo, cwd: wsObjectsInfo},
+		{name: "refs_heads_symlink", configuredRoot: wsRefsHeads, cwd: wsRefsHeads},
+		{name: "packed_refs_symlink", configuredRoot: wsPackedRefs, cwd: wsPackedRefs},
+		{name: "index_symlink", configuredRoot: wsIndex, cwd: wsIndex},
+		{name: "head_symlink", configuredRoot: wsHead, cwd: wsHead},
+		{name: "alternate_nested_pack_symlink", configuredRoot: wsAltNestedPack, cwd: wsAltNestedPack},
+		{name: "alternate_nested_hex_symlink", configuredRoot: wsAltNestedHex, cwd: wsAltNestedHex},
+		{name: "nested_symlink_dir_escape", configuredRoot: wsNestedSymlinkDir, cwd: wsNestedSymlinkDir},
+		{name: "broken_symlink_escape", configuredRoot: wsBrokenEscape, cwd: wsBrokenEscape},
+		{name: "combined_pack_refs_packed_refs", configuredRoot: wsCombined, cwd: wsCombined},
+		{name: "worktree_commondir_escape", configuredRoot: wsWorktreeEscape, cwd: wtDir},
+	}
+
+	gitCalls := []struct {
+		name string
+		code string
+	}{
+		{name: "git.show", code: `git.show("HEAD")`},
+		{name: "git.log", code: `git.log()`},
+		{name: "git.diff", code: `git.diff()`},
+		{name: "git.status", code: `git.status()`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := collectDangerousGitConfigOverrides(context.Background(), tc.cwd, tc.configuredRoot); err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+				t.Fatalf("expected collectDangerousGitConfigOverrides containment error, got: %v", err)
+			}
+
+			for _, ro := range []bool{true, false} {
+				for _, gc := range gitCalls {
+					res := runCodeExec(ExecRequest{
+						ConfiguredRoot: tc.configuredRoot,
+						Cwd:            tc.cwd,
+						ReadOnly:       ro,
+						Code:           gc.code,
+					})
+					if res.Error == "" || !strings.Contains(res.Error, "escapes workspace root") {
+						t.Fatalf("%s (readOnly=%v): expected containment error, got err=%q stdout=%q res=%v",
+							gc.name, ro, res.Error, res.Stdout, res.Result)
+					}
+					if strings.Contains(res.Error, canary) || strings.Contains(res.Stdout, canary) || strings.Contains(fmt.Sprint(res.Result), canary) {
+						t.Fatalf("%s (readOnly=%v): leaked outside repo canary", gc.name, ro)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestGitInternalMetadataContainmentBoundsAndEdgeCases(t *testing.T) {
+	t.Run("depth_limit_fails_closed", func(t *testing.T) {
+		ws := t.TempDir()
+		runGitHelper(t, ws, "init", "-b", "main")
+		deepDir := filepath.Join(ws, ".git", "refs", "heads")
+		for i := 0; i <= maxGitMetadataWalkDepth+2; i++ {
+			deepDir = filepath.Join(deepDir, fmt.Sprintf("d%d", i))
+		}
+		if err := os.MkdirAll(deepDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := resolveContainedGitDirs(context.Background(), ws, ws, nil); err == nil || !strings.Contains(err.Error(), "depth exceeds limit") {
+			t.Fatalf("expected depth limit error, got: %v", err)
+		}
+	})
+
+	t.Run("entry_count_limit_fails_closed", func(t *testing.T) {
+		ws := t.TempDir()
+		dir := filepath.Join(ws, "refs")
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 10; i++ {
+			if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("ref-%d", i)), []byte("0000\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		boundary, err := canonicalizeGitBoundary(ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		visitedEntries := 0
+		visitedDirs := make(map[string]bool)
+		err = validateGitPathContainment(context.Background(), dir, boundary, "git metadata path", 0, maxGitMetadataWalkDepth, &visitedEntries, 5, visitedDirs)
+		if err == nil || !strings.Contains(err.Error(), "entry count exceeds limit") {
+			t.Fatalf("expected entry count limit error, got: %v", err)
+		}
+	})
+
+	t.Run("in_workspace_directory_symlink_loop_terminates", func(t *testing.T) {
+		ws := t.TempDir()
+		runGitHelper(t, ws, "init", "-b", "main")
+		refsDir := filepath.Join(ws, ".git", "refs")
+		if err := os.Symlink(refsDir, filepath.Join(refsDir, "loop")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := resolveContainedGitDirs(context.Background(), ws, ws, nil); err != nil {
+			t.Fatalf("expected in-workspace directory symlink loop to terminate cleanly, got: %v", err)
+		}
+	})
+
+	t.Run("self_referencing_symlink_loop_fails_closed", func(t *testing.T) {
+		ws := t.TempDir()
+		runGitHelper(t, ws, "init", "-b", "main")
+		loopPath := filepath.Join(ws, ".git", "refs", "heads", "self-loop")
+		if err := os.Symlink(loopPath, loopPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := resolveContainedGitDirs(context.Background(), ws, ws, nil); err == nil {
+			t.Fatalf("expected self-referencing symlink loop to fail closed")
+		}
+	})
+
+	t.Run("dangling_symlink_within_workspace_allowed", func(t *testing.T) {
+		ws := t.TempDir()
+		runGitHelper(t, ws, "init", "-b", "main")
+		if err := os.Symlink(filepath.Join(ws, ".git", "refs", "heads", "missing-target"), filepath.Join(ws, ".git", "refs", "heads", "dangling-ok")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := resolveContainedGitDirs(context.Background(), ws, ws, nil); err != nil {
+			t.Fatalf("expected dangling symlink within workspace to be allowed, got: %v", err)
+		}
+	})
+}
+
 func TestSandboxGitMetadataIndexLifecycle(t *testing.T) {
 	newTestSandbox := func(root string, atomic bool) *sandbox {
 		return &sandbox{

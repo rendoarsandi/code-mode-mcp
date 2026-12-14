@@ -2418,9 +2418,180 @@ type containedGitDirs struct {
 }
 
 const (
-	maxGitDirHops         = 16
-	maxGitAlternatesDepth = 8
+	maxGitDirHops           = 16
+	maxGitAlternatesDepth   = 8
+	maxGitMetadataWalkDepth = 16
+	maxGitMetadataEntries   = 131072
 )
+
+var gitMetadataEntryNames = []string{
+	"HEAD",
+	"index",
+	"packed-refs",
+	"FETCH_HEAD",
+	"ORIG_HEAD",
+	"MERGE_HEAD",
+	"CHERRY_PICK_HEAD",
+	"REVERT_HEAD",
+	"BISECT_HEAD",
+	"shallow",
+	"info",
+	"logs",
+	"refs",
+}
+
+func isHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func isGitLooseObjectFanoutDir(name string) bool {
+	return len(name) == 2 && isHexDigit(name[0]) && isHexDigit(name[1])
+}
+
+func validateGitPathContainment(ctx context.Context, targetPath, boundary, label string, depth, maxDepth int, visitedEntries *int, maxEntries int, visitedDirs map[string]bool) error {
+	if boundary == "" {
+		return nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if visitedEntries != nil {
+		*visitedEntries++
+		if maxEntries > 0 && *visitedEntries > maxEntries {
+			return fmt.Errorf("%s entry count exceeds limit (%d) at %q", label, maxEntries, targetPath)
+		}
+	}
+
+	info, err := os.Lstat(targetPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("failed to stat %s %q: %w", label, targetPath, err)
+	}
+
+	walkDir := func(dirPath string, nextDepth int) error {
+		cleanDir := filepath.Clean(dirPath)
+		if visitedDirs != nil {
+			if visitedDirs[cleanDir] {
+				return nil
+			}
+			visitedDirs[cleanDir] = true
+		}
+		if nextDepth > maxDepth {
+			return fmt.Errorf("%s directory depth exceeds limit (%d) at %q", label, maxDepth, cleanDir)
+		}
+		entries, rerr := os.ReadDir(cleanDir)
+		if rerr != nil {
+			if errors.Is(rerr, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("failed to read %s directory %q: %w", label, cleanDir, rerr)
+		}
+		if visitedEntries != nil && maxEntries > 0 && *visitedEntries+len(entries) > maxEntries {
+			return fmt.Errorf("%s entry count exceeds limit (%d) at %q", label, maxEntries, cleanDir)
+		}
+		for _, entry := range entries {
+			if entry.Type().IsRegular() {
+				if visitedEntries != nil {
+					*visitedEntries++
+					if maxEntries > 0 && *visitedEntries > maxEntries {
+						return fmt.Errorf("%s entry count exceeds limit (%d) at %q", label, maxEntries, cleanDir)
+					}
+				}
+				continue
+			}
+			child := filepath.Join(cleanDir, entry.Name())
+			if err := validateGitPathContainment(ctx, child, boundary, label, nextDepth, maxDepth, visitedEntries, maxEntries, visitedDirs); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if info.Mode()&os.ModeSymlink != 0 {
+		resolved, rerr := safepath.ResolveCanonicalPath(targetPath)
+		if rerr != nil {
+			return fmt.Errorf("failed to resolve %s %q: %w", label, targetPath, rerr)
+		}
+		if !isWithinRoot(boundary, resolved) {
+			return fmt.Errorf("%s %q escapes workspace root %q", label, resolved, boundary)
+		}
+		targetInfo, serr := os.Stat(resolved)
+		if serr != nil {
+			if errors.Is(serr, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("failed to stat %s target %q: %w", label, resolved, serr)
+		}
+		if targetInfo.IsDir() {
+			return walkDir(resolved, depth+1)
+		}
+		return nil
+	}
+
+	if info.IsDir() {
+		return walkDir(targetPath, depth+1)
+	}
+	return nil
+}
+
+func validateGitMetadataContainment(ctx context.Context, dir, boundary string, visitedEntries *int, visitedDirs map[string]bool) error {
+	if boundary == "" || dir == "" {
+		return nil
+	}
+	for _, name := range gitMetadataEntryNames {
+		entryPath := filepath.Join(dir, name)
+		if err := validateGitPathContainment(ctx, entryPath, boundary, "git metadata path", 0, maxGitMetadataWalkDepth, visitedEntries, maxGitMetadataEntries, visitedDirs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateGitObjectsDirEntries(ctx context.Context, objectsDir, boundary string, visitedEntries *int, visitedDirs map[string]bool) error {
+	if boundary == "" || objectsDir == "" {
+		return nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	info, err := os.Stat(objectsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("failed to stat git objects directory %q: %w", objectsDir, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("git objects path %q is not a directory", objectsDir)
+	}
+	entries, err := os.ReadDir(objectsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("failed to read git objects directory %q: %w", objectsDir, err)
+	}
+	if visitedEntries != nil && maxGitMetadataEntries > 0 && *visitedEntries+len(entries) > maxGitMetadataEntries {
+		return fmt.Errorf("git objects entry count exceeds limit (%d) at %q", maxGitMetadataEntries, objectsDir)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name != "pack" && name != "info" && !isGitLooseObjectFanoutDir(name) {
+			continue
+		}
+		childPath := filepath.Join(objectsDir, name)
+		if err := validateGitPathContainment(ctx, childPath, boundary, "git objects path", 0, maxGitMetadataWalkDepth, visitedEntries, maxGitMetadataEntries, visitedDirs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func firstTrimmedLine(data []byte) string {
 	s := string(data)
@@ -2495,7 +2666,7 @@ func resolveContainedGitDirPath(ctx context.Context, dotGit, boundary string, re
 	return "", fmt.Errorf("gitdir indirection depth exceeds limit (%d) at %q", maxGitDirHops, dotGit)
 }
 
-func validateAlternatesContainment(ctx context.Context, objectsDir, boundary string, remainingTotal *int64, visited map[string]bool, depth int) error {
+func validateAlternatesContainment(ctx context.Context, objectsDir, boundary string, remainingTotal *int64, visited map[string]bool, visitedEntries *int, visitedDirs map[string]bool, depth int) error {
 	if boundary == "" {
 		return nil
 	}
@@ -2507,6 +2678,10 @@ func validateAlternatesContainment(ctx context.Context, objectsDir, boundary str
 		return fmt.Errorf("git alternates depth exceeds limit (%d) at %q", maxGitAlternatesDepth, cleanObjects)
 	}
 	visited[cleanObjects] = true
+
+	if err := validateGitObjectsDirEntries(ctx, cleanObjects, boundary, visitedEntries, visitedDirs); err != nil {
+		return err
+	}
 
 	altFile := filepath.Join(cleanObjects, "info", "alternates")
 	data, err := readBoundedGitConfigFile(ctx, altFile, boundary, maxGitConfigFileBytes, remainingTotal)
@@ -2543,7 +2718,7 @@ func validateAlternatesContainment(ctx context.Context, objectsDir, boundary str
 		if !isWithinRoot(boundary, resolvedTarget) {
 			return fmt.Errorf("git alternate object directory %q escapes workspace root %q", resolvedTarget, boundary)
 		}
-		if err := validateAlternatesContainment(ctx, resolvedTarget, boundary, remainingTotal, visited, depth+1); err != nil {
+		if err := validateAlternatesContainment(ctx, resolvedTarget, boundary, remainingTotal, visited, visitedEntries, visitedDirs, depth+1); err != nil {
 			return err
 		}
 	}
@@ -2602,7 +2777,7 @@ func validateGitCoreWorktree(rawVal, gitDir, boundaryRoot string) error {
 	return nil
 }
 
-func validateGitObjectsContainment(ctx context.Context, dir, boundary string, remainingTotal *int64, visited map[string]bool) error {
+func validateGitObjectsContainment(ctx context.Context, dir, boundary string, remainingTotal *int64, visited map[string]bool, visitedEntries *int, visitedDirs map[string]bool) error {
 	if boundary == "" || dir == "" {
 		return nil
 	}
@@ -2620,7 +2795,7 @@ func validateGitObjectsContainment(ctx context.Context, dir, boundary string, re
 	if !isWithinRoot(boundary, resolvedObjects) {
 		return fmt.Errorf("git objects directory %q escapes workspace root %q", resolvedObjects, boundary)
 	}
-	return validateAlternatesContainment(ctx, resolvedObjects, boundary, remainingTotal, visited, 0)
+	return validateAlternatesContainment(ctx, resolvedObjects, boundary, remainingTotal, visited, visitedEntries, visitedDirs, 0)
 }
 
 func resolveContainedGitDirs(ctx context.Context, startDir, boundaryRoot string, remainingTotal *int64) (containedGitDirs, error) {
@@ -2711,11 +2886,19 @@ func resolveContainedGitDirs(ctx context.Context, startDir, boundaryRoot string,
 	}
 
 	visitedAlternates := make(map[string]bool)
-	if err := validateGitObjectsContainment(ctx, gitDir, boundary, remainingTotal, visitedAlternates); err != nil {
+	visitedDirs := make(map[string]bool)
+	visitedEntries := 0
+	if err := validateGitMetadataContainment(ctx, gitDir, boundary, &visitedEntries, visitedDirs); err != nil {
+		return containedGitDirs{}, err
+	}
+	if err := validateGitObjectsContainment(ctx, gitDir, boundary, remainingTotal, visitedAlternates, &visitedEntries, visitedDirs); err != nil {
 		return containedGitDirs{}, err
 	}
 	if commonDir != "" && commonDir != gitDir {
-		if err := validateGitObjectsContainment(ctx, commonDir, boundary, remainingTotal, visitedAlternates); err != nil {
+		if err := validateGitMetadataContainment(ctx, commonDir, boundary, &visitedEntries, visitedDirs); err != nil {
+			return containedGitDirs{}, err
+		}
+		if err := validateGitObjectsContainment(ctx, commonDir, boundary, remainingTotal, visitedAlternates, &visitedEntries, visitedDirs); err != nil {
 			return containedGitDirs{}, err
 		}
 	}
