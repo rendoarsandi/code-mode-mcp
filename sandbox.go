@@ -340,6 +340,7 @@ type sandbox struct {
 	ctx                       context.Context
 	ledger                    *execLedger
 	scratch                   *scratchConsole
+	zipCache                  *zipArchiveCache
 }
 
 func (s *sandbox) ensureTmpDir() (string, error) {
@@ -1106,11 +1107,13 @@ func (s *sandbox) checkWriteAllowedData(abs, rel string, pendingData []byte) err
 
 func (s *sandbox) invalidateCommittedData() {
 	s.committedData = nil
+	s.closeZipCache()
 }
 
 func (s *sandbox) disableCommittedData() {
 	s.committedDataDisabled = true
 	s.committedData = nil
+	s.closeZipCache()
 }
 
 func (s *sandbox) writeContainedFile(abs string, data []byte) error {
@@ -1135,6 +1138,7 @@ func (s *sandbox) writeContainedFile(abs string, data []byte) error {
 		return err
 	}
 	s.invalidateCommonDirCacheForPath(resolvedAbs)
+	s.invalidateZipCachePath(resolvedAbs)
 	return nil
 }
 
@@ -1142,6 +1146,7 @@ func (s *sandbox) writeResolvedFile(resolvedAbs string, data []byte) error {
 	err := os.WriteFile(resolvedAbs, data, 0644)
 	if err == nil {
 		s.invalidateCommonDirCacheForPath(resolvedAbs)
+		s.invalidateZipCachePath(resolvedAbs)
 		return nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
@@ -1162,6 +1167,7 @@ func (s *sandbox) writeResolvedFile(resolvedAbs string, data []byte) error {
 		return err
 	}
 	s.invalidateCommonDirCacheForPath(resolvedAbs)
+	s.invalidateZipCachePath(resolvedAbs)
 	return nil
 }
 
@@ -4042,6 +4048,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 		scratch:         scratch,
 	}
 	defer sb.cleanupTmpDir()
+	defer sb.closeZipCache()
 
 	timer := time.AfterFunc(sb.timeout, func() {
 		vm.Interrupt(fmt.Sprintf("execution timeout exceeded (%dms; pass timeoutMs up to %d for slower builds/tests)", timeoutMs, maxTimeoutMs))
