@@ -350,6 +350,358 @@ func TestWalkFiles_3000Files_3Ignores_NoPerFileRecompile(t *testing.T) {
 	}
 }
 
+func TestCompiledGlobFastPathVsRegexParity(t *testing.T) {
+	patterns := []struct {
+		pattern      string
+		wantFastPath bool
+	}{
+		// Exact literals & regex metacharacters
+		{"main.go", true},
+		{"src/main.go", true},
+		{"./src/main.go", true},
+		{"v1.0/app.go", true},
+		{"a+b(c)|^$[0].txt", true},
+		{"data/a,b.csv", true},
+		{"vendor", true},
+
+		// Prefix globs
+		{"vendor/**", true},
+		{"vendor/**/*", true},
+		{"a/b/**", true},
+		{"a/b/**/*", true},
+		{"./vendor/**", true},
+		{"/**", true},
+		{"foo**", true},
+		{"foo**/*", true},
+
+		// Suffix globs
+		{"**/*.go", true},
+		{"**/*.gen.go", true},
+		{"**/*foo/bar.go", true},
+		{"**/*/bar.go", true},
+		{"**.go", true},
+
+		// Path suffix globs (including dir prune targets)
+		{"**/generated", true},
+		{"**/Makefile", true},
+		{"**/a/b.go", true},
+		{"**/", true},
+
+		// Any-depth segment globs
+		{"**/generated/**", true},
+		{"**/generated/**/*", true},
+		{"**/a/b/**", true},
+
+		// Prefix + wildcard + suffix globs
+		{"*.go", true},
+		{"src/*.go", true},
+		{"pkg/auth/foo*.go", true},
+		{"vendor/*", true},
+		{"a*a", true},
+		{"src/**/*.ts", true},
+		{"pkg/auth/**/*.go", true},
+		{"src/**/index.ts", true},
+		{"src**/index.ts", true},
+		{"a/**/", true},
+
+		// Brace-expanded fast paths (suffix set, exact set, multi)
+		{"**/*.{go,ts,js}", true},
+		{"**/*.{js,mjs,html,css}", true},
+		{"src/{gen,dist}", true},
+		{"src/{gen,dist}/**", true},
+		{"{worker,game}/**/*.js", true},
+		{"src/{a,b}/*.go", true},
+		{"src/{,a}", true},
+		{"src/{a}", true},
+
+		// Fallback to regex: ?, nested/unbalanced braces, over-cap braces, multi-star
+		{"file?.txt", false},
+		{"src/{a,{b,c}}/*.ts", false},
+		{"src/{foo,bar", false},
+		{"src/a}b.txt", false},
+		{"{a,b}/{c,d}/{e,f}/{g,h}/{i,j}", false},
+		{"a/*/b/*.go", false},
+		{"*foo*", false},
+		{"**/**", false},
+		{"***", false},
+		{"*{,a}*", false},
+	}
+
+	paths := []string{
+		"",
+		".",
+		"/",
+		"main.go",
+		".go",
+		"go",
+		"a",
+		"aa",
+		"aba",
+		"a/a",
+		"a/",
+		"a/b/",
+		"a/b",
+		"a/b/c.go",
+		"a/x/b/y.go",
+		"src/main.go",
+		"./src/main.go",
+		"src/index.ts",
+		"src/a/b/c/index.ts",
+		"src/myindex.ts",
+		"src/a/myindex.ts",
+		"src/a/b.go",
+		"src/.go",
+		"src/gen",
+		"src/dist",
+		"src/app",
+		"src/gen/out.go",
+		"src/dist/app.js",
+		"src/foo",
+		"src/bar",
+		"src/baz",
+		"src/a}b.txt",
+		"src/ab.txt",
+		"src/",
+		"src/a",
+		"src/b/index.ts",
+		"src/c/index.ts",
+		"src/d/index.ts",
+		"srcindex.ts",
+		"srcfoo/index.ts",
+		"srcfooindex.ts",
+		"pkg/auth/foo1.go",
+		"pkg/auth/sub/foo1.go",
+		"pkg/api.gen.go",
+		"vendor",
+		"vendor/",
+		"vendor/a.go",
+		"vendor/a/b/c.go",
+		"vendor2/a.go",
+		"generated",
+		"generated/",
+		"generated/a.go",
+		"web/generated",
+		"web/generated/",
+		"web/generated/a.go",
+		"web/generated2/a.go",
+		"web/mygenerated/a.go",
+		"/generated",
+		"/generated/a.go",
+		"/pkg",
+		"Makefile",
+		"sub/Makefile",
+		"sub/myMakefile",
+		"x/a/b.go",
+		"a/bfoo/bar.go",
+		"foo/bar.go",
+		"/bar.go",
+		"bar.go",
+		"worker/room-core.js",
+		"game/src/main.js",
+		"serve.mjs",
+		"README.md",
+		"v1.0/app.go",
+		"v1x0/app.go",
+		"a+b(c)|^$[0].txt",
+		"aab(c)|^$[0].txt",
+		"data/a,b.csv",
+		"data/a.csv",
+		"file1.txt",
+		"file/.txt",
+		"file12.txt",
+		"foo",
+		"foobar",
+		"foo/a/b",
+		"a/c/e/g/i",
+		"xfooy",
+	}
+
+	for _, tc := range patterns {
+		t.Run(tc.pattern, func(t *testing.T) {
+			cg := compileGlob(tc.pattern)
+			if tc.wantFastPath {
+				if cg.kind == globKindRegex || cg.re != nil {
+					t.Fatalf("compileGlob(%q) unexpectedly fell back to regex (kind=%d, re!=nil:%v)", tc.pattern, cg.kind, cg.re != nil)
+				}
+			} else {
+				if cg.kind != globKindRegex || cg.re == nil {
+					t.Fatalf("compileGlob(%q) expected regex fallback, got kind=%d", tc.pattern, cg.kind)
+				}
+			}
+
+			normPat := normalizeGlobPath(tc.pattern)
+			refRe, err := compileGlobRegex(normPat)
+			if err != nil {
+				t.Fatalf("compileGlobRegex(%q) failed: %v", normPat, err)
+			}
+
+			for _, p := range paths {
+				normPath := normalizeGlobPath(p)
+				want := refRe.MatchString(normPath)
+				if got := cg.match(p); got != want {
+					t.Errorf("compileGlob(%q).match(%q) = %v, want %v (regex=%q)", tc.pattern, p, got, want, refRe.String())
+				}
+				if got := cg.matchNormalized(normPath); got != want {
+					t.Errorf("compileGlob(%q).matchNormalized(%q) = %v, want %v (regex=%q)", tc.pattern, normPath, got, want, refRe.String())
+				}
+			}
+		})
+	}
+
+	// Verify compiledGlobSet file matching and directory pruning parity against regex reference.
+	dirPruneCases := [][]string{
+		{"vendor/**"},
+		{"**/generated/**"},
+		{"a/b/**/*"},
+		{"./vendor/**"},
+		{"src/{gen,dist}/**"},
+		{"**/*.gen.go"},
+		{"vendor/*"},
+		{"/**"},
+		{"vendor/**", "**/*.gen.go", "**/generated/**"},
+	}
+	dirs := []string{
+		"", ".", "./", "vendor", "./vendor", "vendor2", "generated", "web/generated",
+		"web/generated2", "a", "a/b", "a/b/c", "src/gen", "src/dist", "src/app", "pkg/api", "pkg",
+	}
+	for _, patSet := range dirPruneCases {
+		set := compileGlobSet(patSet)
+		for _, p := range paths {
+			normPath := normalizeGlobPath(p)
+			wantMatch := false
+			for _, pat := range patSet {
+				if pat == "" {
+					continue
+				}
+				refRe, err := compileGlobRegex(normalizeGlobPath(pat))
+				if err != nil {
+					t.Fatalf("compileGlobRegex(%q): %v", pat, err)
+				}
+				if refRe.MatchString(normPath) {
+					wantMatch = true
+					break
+				}
+			}
+			if got := set.match(p); got != wantMatch {
+				t.Errorf("compileGlobSet(%v).match(%q) = %v, want %v", patSet, p, got, wantMatch)
+			}
+			if got := set.matchNormalized(normPath); got != wantMatch {
+				t.Errorf("compileGlobSet(%v).matchNormalized(%q) = %v, want %v", patSet, normPath, got, wantMatch)
+			}
+		}
+		for _, d := range dirs {
+			normDir := normalizeGlobPath(d)
+			wantSkip := false
+			if normDir != "" && normDir != "." {
+				for _, pat := range patSet {
+					if pat == "" {
+						continue
+					}
+					dirPat := extractDirPrunePattern(normalizeGlobPath(pat))
+					if dirPat == "" {
+						continue
+					}
+					refRe, err := compileGlobRegex(dirPat)
+					if err != nil {
+						t.Fatalf("compileGlobRegex(%q): %v", dirPat, err)
+					}
+					if refRe.MatchString(normDir) {
+						wantSkip = true
+						break
+					}
+				}
+			}
+			if got := set.shouldSkipDir(d); got != wantSkip {
+				t.Errorf("compileGlobSet(%v).shouldSkipDir(%q) = %v, want %v", patSet, d, got, wantSkip)
+			}
+			if got := set.shouldSkipDirNormalized(normDir); got != wantSkip {
+				t.Errorf("compileGlobSet(%v).shouldSkipDirNormalized(%q) = %v, want %v", patSet, normDir, got, wantSkip)
+			}
+		}
+	}
+}
+
+func TestCompiledGlobBenchmarkPatternsFastPathZeroAlloc(t *testing.T) {
+	_, paths, expectedMatches := build3000FileTree(t)
+	pattern := "**/*.{go,ts,js}"
+	ignores := []string{"vendor/**", "**/*.gen.go", "**/generated/**"}
+
+	includeGlob := compileGlob(pattern)
+	ignoreGlobs := compileGlobSet(ignores)
+
+	if includeGlob.kind == globKindRegex || includeGlob.re != nil {
+		t.Fatalf("include pattern %q fell back to regex (kind=%d)", pattern, includeGlob.kind)
+	}
+	if len(ignoreGlobs.matchers) != len(ignores) {
+		t.Fatalf("expected %d ignore matchers, got %d", len(ignores), len(ignoreGlobs.matchers))
+	}
+	for i, m := range ignoreGlobs.matchers {
+		if m.kind == globKindRegex || m.re != nil {
+			t.Fatalf("ignore pattern %q fell back to regex (kind=%d)", ignores[i], m.kind)
+		}
+	}
+	if len(ignoreGlobs.dirMatchers) != 2 {
+		t.Fatalf("expected 2 dir prune matchers (vendor, **/generated), got %d", len(ignoreGlobs.dirMatchers))
+	}
+	for i, dm := range ignoreGlobs.dirMatchers {
+		if dm.kind == globKindRegex || dm.re != nil {
+			t.Fatalf("dir prune matcher[%d] fell back to regex (kind=%d)", i, dm.kind)
+		}
+	}
+
+	matchAllocs := testing.AllocsPerRun(5, func() {
+		matched := 0
+		for _, p := range paths {
+			if ignoreGlobs.match(p) {
+				continue
+			}
+			if includeGlob.match(p) {
+				matched++
+			}
+		}
+		if matched != expectedMatches {
+			t.Fatalf("expected %d matched paths, got %d", expectedMatches, matched)
+		}
+	})
+	if matchAllocs != 0 {
+		t.Fatalf("expected 0 allocs/run for fast-path match over 3,000 paths, got %.0f", matchAllocs)
+	}
+
+	normAllocs := testing.AllocsPerRun(5, func() {
+		matched := 0
+		for _, p := range paths {
+			if ignoreGlobs.matchNormalized(p) {
+				continue
+			}
+			if includeGlob.matchNormalized(p) {
+				matched++
+			}
+		}
+		if matched != expectedMatches {
+			t.Fatalf("expected %d matched paths, got %d", expectedMatches, matched)
+		}
+	})
+	if normAllocs != 0 {
+		t.Fatalf("expected 0 allocs/run for fast-path matchNormalized over 3,000 paths, got %.0f", normAllocs)
+	}
+
+	sampleDirs := []string{"vendor", "vendor/pkg00", "web", "web/generated", "src", "src/mod06"}
+	dirAllocs := testing.AllocsPerRun(5, func() {
+		skipped := 0
+		for _, d := range sampleDirs {
+			if ignoreGlobs.shouldSkipDirNormalized(d) {
+				skipped++
+			}
+		}
+		if skipped != 2 {
+			t.Fatalf("expected 2 skipped dirs, got %d", skipped)
+		}
+	})
+	if dirAllocs != 0 {
+		t.Fatalf("expected 0 allocs/run for fast-path shouldSkipDirNormalized, got %.0f", dirAllocs)
+	}
+}
+
 func BenchmarkWalkFiles_3000Files_3Ignores(b *testing.B) {
 	root, _, expectedMatches := build3000FileTree(b)
 	sb := &sandbox{ctx: context.Background(), root: root}
