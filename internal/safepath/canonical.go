@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 const maxSymlinkHops = 40
@@ -78,4 +79,27 @@ func ResolveCanonicalPath(target string) (string, error) {
 		suffixRev = append(suffixRev, filepath.Base(cur))
 		cur = parent
 	}
+}
+
+// RelWithinRoot computes the path of target relative to root and reports
+// whether target is contained within root (including root itself). It fails
+// closed on filepath.Rel errors and rejects ".." or "../"-prefixed relative
+// paths while allowing legitimate filenames starting with ".." (such as
+// "..env.local").
+func RelWithinRoot(root, target string) (string, bool) {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return "", false
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return rel, true
+}
+
+// IsWithinRoot reports whether target is contained within root (including root
+// itself).
+func IsWithinRoot(root, target string) bool {
+	_, ok := RelWithinRoot(root, target)
+	return ok
 }

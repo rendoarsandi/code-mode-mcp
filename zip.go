@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"code-mode-mcp/internal/safepath"
 	"github.com/dop251/goja"
 )
 
@@ -62,7 +63,7 @@ func zipCtxErr(ctx context.Context) error {
 }
 
 func openZipReader(abs string) (*zip.Reader, *os.File, os.FileInfo, error) {
-	f, info, err := openRegularFileReadOnly(abs)
+	f, info, err := safepath.OpenRegularFileReadOnly(abs)
 	if err != nil {
 		return nil, nil, nil, err
 	}

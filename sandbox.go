@@ -422,7 +422,7 @@ func (c *globalWorkspaceCommonDirCache) invalidateRoot(root string) {
 	}
 	kept := c.order[:0]
 	for _, k := range c.order {
-		if k.root == cleanRoot || isWithinRoot(cleanRoot, k.root) || isWithinRoot(k.root, cleanRoot) {
+		if k.root == cleanRoot || safepath.IsWithinRoot(cleanRoot, k.root) || safepath.IsWithinRoot(k.root, cleanRoot) {
 			delete(c.items, k)
 			continue
 		}
@@ -531,29 +531,8 @@ func (s *sandbox) cleanupTmpDir() {
 	}
 }
 
-func openRegularFileReadOnly(abs string) (*os.File, os.FileInfo, error) {
-	f, err := os.OpenFile(abs, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, nil, err
-	}
-	info, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, nil, err
-	}
-	if info.IsDir() {
-		_ = f.Close()
-		return nil, nil, fmt.Errorf("read %s: is a directory", abs)
-	}
-	if !info.Mode().IsRegular() {
-		_ = f.Close()
-		return nil, nil, fmt.Errorf("read %s: not a regular file", abs)
-	}
-	return f, info, nil
-}
-
 func (s *sandbox) readDiskFileBoundedInto(abs string, dst []byte, maxFileBytes int64) ([]byte, error) {
-	f, info, err := openRegularFileReadOnly(abs)
+	f, info, err := safepath.OpenRegularFileReadOnly(abs)
 	if err != nil {
 		return nil, err
 	}
@@ -854,7 +833,7 @@ func (s *sandbox) scanWorkspaceCommonDirs(boundaryRoot string) workspaceCommonDi
 					if _, lerr := os.Lstat(filepath.Join(fullPath, "commondir")); lerr == nil {
 						addGitDir(fullPath)
 					}
-					if isWithinRoot(canonRoot, resolved) && !visitedCanon[resolved] {
+					if safepath.IsWithinRoot(canonRoot, resolved) && !visitedCanon[resolved] {
 						if item.depth+1 > maxWorkspaceCommonDirScanDepth {
 							truncated = true
 						} else {
@@ -1741,8 +1720,8 @@ func (s *sandbox) resolvePath(rel string) (string, string, error) {
 		return "", "", fmt.Errorf("failed to resolve path %q: %w", rel, err)
 	}
 
-	relOut, err := filepath.Rel(realRoot, checkPath)
-	if err != nil || relOut == ".." || strings.HasPrefix(relOut, ".."+string(filepath.Separator)) {
+	relOut, ok := safepath.RelWithinRoot(realRoot, checkPath)
+	if !ok {
 		return "", "", fmt.Errorf("path %q escapes workspace root %q", rel, s.root)
 	}
 	return checkPath, filepath.ToSlash(relOut), nil
@@ -2262,7 +2241,7 @@ func readBoundedGitConfigFile(ctx context.Context, path, canonicalBoundary strin
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve git config path %q: %w", path, err)
 	}
-	if canonicalBoundary != "" && !isWithinRoot(canonicalBoundary, resolved) {
+	if canonicalBoundary != "" && !safepath.IsWithinRoot(canonicalBoundary, resolved) {
 		return nil, fmt.Errorf("git config path %q escapes workspace root %q", path, canonicalBoundary)
 	}
 
@@ -2514,7 +2493,7 @@ func validateGitPathContainment(ctx context.Context, targetPath, boundary, label
 		if rerr != nil {
 			return fmt.Errorf("failed to resolve %s %q: %w", label, targetPath, rerr)
 		}
-		if !isWithinRoot(boundary, resolved) {
+		if !safepath.IsWithinRoot(boundary, resolved) {
 			return fmt.Errorf("%s %q escapes workspace root %q", label, resolved, boundary)
 		}
 		targetInfo, serr := os.Stat(resolved)
@@ -2623,7 +2602,7 @@ func resolveContainedGitDirPath(ctx context.Context, dotGit, boundary string, re
 		if err != nil {
 			return "", fmt.Errorf("failed to resolve git directory %q: %w", cur, err)
 		}
-		if boundary != "" && !isWithinRoot(boundary, resolved) {
+		if boundary != "" && !safepath.IsWithinRoot(boundary, resolved) {
 			return "", fmt.Errorf("git directory %q escapes workspace root %q", resolved, boundary)
 		}
 
@@ -2713,7 +2692,7 @@ func validateAlternatesContainment(ctx context.Context, objectsDir, boundary str
 		if rerr != nil {
 			return fmt.Errorf("failed to resolve git alternate object directory %q: %w", target, rerr)
 		}
-		if !isWithinRoot(boundary, resolvedTarget) {
+		if !safepath.IsWithinRoot(boundary, resolvedTarget) {
 			return fmt.Errorf("git alternate object directory %q escapes workspace root %q", resolvedTarget, boundary)
 		}
 		if err := validateAlternatesContainment(ctx, resolvedTarget, boundary, remainingTotal, visited, visitedEntries, visitedDirs, depth+1); err != nil {
@@ -2769,7 +2748,7 @@ func validateGitCoreWorktree(rawVal, gitDir, boundaryRoot string) error {
 	if err != nil {
 		return fmt.Errorf("git core.worktree %q cannot be resolved: %w", rawVal, err)
 	}
-	if boundaryRoot != "" && !isWithinRoot(boundaryRoot, resolved) {
+	if boundaryRoot != "" && !safepath.IsWithinRoot(boundaryRoot, resolved) {
 		return fmt.Errorf("git core.worktree %q escapes workspace root", rawVal)
 	}
 	return nil
@@ -2790,7 +2769,7 @@ func validateGitObjectsContainment(ctx context.Context, dir, boundary string, re
 	if err != nil {
 		return fmt.Errorf("failed to resolve git objects directory %q: %w", objectsPath, err)
 	}
-	if !isWithinRoot(boundary, resolvedObjects) {
+	if !safepath.IsWithinRoot(boundary, resolvedObjects) {
 		return fmt.Errorf("git objects directory %q escapes workspace root %q", resolvedObjects, boundary)
 	}
 	return validateAlternatesContainment(ctx, resolvedObjects, boundary, remainingTotal, visited, visitedEntries, visitedDirs, 0)
@@ -2823,7 +2802,7 @@ func resolveContainedGitDirs(ctx context.Context, startDir, boundaryRoot string,
 				return containedGitDirs{}, err
 			}
 		}
-		if boundary != "" && !isWithinRoot(boundary, dir) {
+		if boundary != "" && !safepath.IsWithinRoot(boundary, dir) {
 			return containedGitDirs{}, nil
 		}
 
@@ -2876,7 +2855,7 @@ func resolveContainedGitDirs(ctx context.Context, startDir, boundaryRoot string,
 			if rerr != nil {
 				return containedGitDirs{}, fmt.Errorf("failed to resolve git commondir target %q: %w", commonTarget, rerr)
 			}
-			if boundary != "" && !isWithinRoot(boundary, resolvedCommon) {
+			if boundary != "" && !safepath.IsWithinRoot(boundary, resolvedCommon) {
 				return containedGitDirs{}, fmt.Errorf("git commondir %q escapes workspace root %q", resolvedCommon, boundary)
 			}
 			commonDir = resolvedCommon
@@ -3954,7 +3933,7 @@ func (s *sandbox) readFileLineRange(abs string, startLine, endLine int, hasEnd b
 	if data, ok := s.staged[abs]; ok {
 		return extractLineRangeFromBytes(data, s.ctx, startLine, endLine, hasEnd)
 	}
-	f, _, err := openRegularFileReadOnly(abs)
+	f, _, err := safepath.OpenRegularFileReadOnly(abs)
 	if err != nil {
 		return nil, err
 	}
@@ -4274,17 +4253,6 @@ func resolveCanonicalDir(dir string) (string, error) {
 	return filepath.Clean(real), nil
 }
 
-func isWithinRoot(root, target string) bool {
-	rel, err := filepath.Rel(root, target)
-	if err != nil {
-		return false
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return false
-	}
-	return true
-}
-
 func resolveActiveConfiguredRoot(req ExecRequest) (string, error) {
 	raw := strings.TrimSpace(req.ConfiguredRoot)
 	if raw == "" {
@@ -4353,7 +4321,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 	if err != nil {
 		return ExecResult{Error: fmt.Sprintf("invalid cwd: %v", err), maxOut: maxOut}
 	}
-	if configuredRoot != "" && !isWithinRoot(configuredRoot, absRoot) {
+	if configuredRoot != "" && !safepath.IsWithinRoot(configuredRoot, absRoot) {
 		return ExecResult{Error: fmt.Sprintf("cwd %q escapes configured workspace root %q", root, configuredRoot), maxOut: maxOut}
 	}
 
@@ -4384,7 +4352,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 	var scratch *scratchConsole
 	var holder *sandboxHolder
 	if sess != nil {
-		if configuredRoot == "" || isWithinRoot(configuredRoot, absRoot) {
+		if configuredRoot == "" || safepath.IsWithinRoot(configuredRoot, absRoot) {
 			sess.cwd = absRoot
 		}
 		sess.lastUsed = time.Now()
