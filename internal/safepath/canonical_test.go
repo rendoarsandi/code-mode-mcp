@@ -247,3 +247,107 @@ func TestResolveCanonicalPathHopLimits(t *testing.T) {
 		}
 	})
 }
+
+func TestRelWithinRootAndIsWithinRoot(t *testing.T) {
+	root := filepath.Join(string(filepath.Separator), "workspace", "project")
+
+	cases := []struct {
+		name    string
+		root    string
+		target  string
+		wantRel string
+		wantOK  bool
+	}{
+		{
+			name:    "equal root and target",
+			root:    root,
+			target:  root,
+			wantRel: ".",
+			wantOK:  true,
+		},
+		{
+			name:    "direct child file",
+			root:    root,
+			target:  filepath.Join(root, "main.go"),
+			wantRel: "main.go",
+			wantOK:  true,
+		},
+		{
+			name:    "nested child file",
+			root:    root,
+			target:  filepath.Join(root, "internal", "safepath", "file.go"),
+			wantRel: filepath.Join("internal", "safepath", "file.go"),
+			wantOK:  true,
+		},
+		{
+			name:    "double-dot prefixed filename inside root",
+			root:    root,
+			target:  filepath.Join(root, "..env.local"),
+			wantRel: "..env.local",
+			wantOK:  true,
+		},
+		{
+			name:    "nested double-dot prefixed filename inside root",
+			root:    root,
+			target:  filepath.Join(root, "config", "..secret"),
+			wantRel: filepath.Join("config", "..secret"),
+			wantOK:  true,
+		},
+		{
+			name:    "direct parent escape",
+			root:    root,
+			target:  filepath.Dir(root),
+			wantRel: "",
+			wantOK:  false,
+		},
+		{
+			name:    "sibling directory escape",
+			root:    root,
+			target:  filepath.Join(filepath.Dir(root), "other", "file.txt"),
+			wantRel: "",
+			wantOK:  false,
+		},
+		{
+			name:    "prefix collision sibling directory",
+			root:    root,
+			target:  root + "2",
+			wantRel: "",
+			wantOK:  false,
+		},
+		{
+			name:    "prefix collision sibling file",
+			root:    root,
+			target:  filepath.Join(root+"-extra", "a.txt"),
+			wantRel: "",
+			wantOK:  false,
+		},
+		{
+			name:    "relative root with absolute target fails closed",
+			root:    "relative/root",
+			target:  root,
+			wantRel: "",
+			wantOK:  false,
+		},
+		{
+			name:    "absolute root with relative target fails closed",
+			root:    root,
+			target:  "relative/target",
+			wantRel: "",
+			wantOK:  false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotRel, gotOK := RelWithinRoot(tc.root, tc.target)
+			if gotOK != tc.wantOK || gotRel != tc.wantRel {
+				t.Fatalf("RelWithinRoot(%q, %q) = (%q, %v), want (%q, %v)",
+					tc.root, tc.target, gotRel, gotOK, tc.wantRel, tc.wantOK)
+			}
+			if gotWithin := IsWithinRoot(tc.root, tc.target); gotWithin != tc.wantOK {
+				t.Fatalf("IsWithinRoot(%q, %q) = %v, want %v",
+					tc.root, tc.target, gotWithin, tc.wantOK)
+			}
+		})
+	}
+}

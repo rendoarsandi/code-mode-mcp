@@ -26,29 +26,8 @@ const (
 	maxNativeCommandOutputBytes = 2 << 20  // 2 MiB
 )
 
-func openRegularFileReadOnly(path string) (*os.File, os.FileInfo, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, nil, err
-	}
-	info, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, nil, err
-	}
-	if info.IsDir() {
-		_ = f.Close()
-		return nil, nil, fmt.Errorf("read %s: is a directory", path)
-	}
-	if !info.Mode().IsRegular() {
-		_ = f.Close()
-		return nil, nil, fmt.Errorf("read %s: not a regular file", path)
-	}
-	return f, info, nil
-}
-
 func readRegularFileBounded(path string, maxBytes int64) ([]byte, error) {
-	f, info, err := openRegularFileReadOnly(path)
+	f, info, err := safepath.OpenRegularFileReadOnly(path)
 	if err != nil {
 		return nil, err
 	}
@@ -197,8 +176,7 @@ func (w *NativeWorkspace) resolve(rel string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("path %q escapes workspace root", rel)
 	}
-	relToRoot, err := filepath.Rel(realRoot, resolvedTarget)
-	if err != nil || relToRoot == ".." || strings.HasPrefix(relToRoot, ".."+string(filepath.Separator)) {
+	if !safepath.IsWithinRoot(realRoot, resolvedTarget) {
 		return "", fmt.Errorf("path %q escapes workspace root", rel)
 	}
 	return resolvedTarget, nil
