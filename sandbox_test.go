@@ -1405,6 +1405,261 @@ fs.write("b/sub/hooks/pre-commit", "#!/bin/sh\n# marker\n");
 			t.Fatalf("expected workspaceCommonDirs cache to be invalidated on commondir write")
 		}
 	})
+
+	t.Run("hooks_write_without_git_common_markers_skips_workspace_scan", func(t *testing.T) {
+		ws := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(ws, "src", "hooks"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(ws, "src", "info"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		globalWorkspaceCommonDirs.reset()
+		t.Cleanup(globalWorkspaceCommonDirs.reset)
+
+		s := &sandbox{
+			root:           ws,
+			realRoot:       ws,
+			configuredRoot: ws,
+			allowShell:     false,
+		}
+
+		for _, rel := range []string{"src/hooks/useAuth.ts", "src/info/version.ts"} {
+			abs := filepath.Join(ws, filepath.FromSlash(rel))
+			if err := s.checkWriteAllowed(abs, rel); err != nil {
+				t.Fatalf("expected %q write without git common markers to be allowed, got: %v", rel, err)
+			}
+		}
+		if s.workspaceCommonDirs != nil {
+			t.Fatalf("expected scanWorkspaceCommonDirs not to be invoked for non-marker hooks/info paths, got %+v", s.workspaceCommonDirs)
+		}
+		hits, puts, size := globalWorkspaceCommonDirs.stats()
+		if hits != 0 || puts != 0 || size != 0 {
+			t.Fatalf("expected zero global workspace scan cache activity, got hits=%d puts=%d size=%d", hits, puts, size)
+		}
+	})
+
+	t.Run("empty_commondir_target_config_write_still_blocked", func(t *testing.T) {
+		ws := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(ws, "a", "objects"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "a", "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "a", "commondir"), []byte("../b/sub\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(ws, "b", "sub"), 0755); err != nil {
+			t.Fatal(err)
+		}
+
+		res := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &allowFalse,
+			Code:       `fs.write("b/sub/config", "[core]\n\tfsmonitor = evil\n")`,
+		})
+		if res.Error == "" || !strings.Contains(res.Error, "allowShell=false") {
+			t.Fatalf("expected write to b/sub/config in empty commondir target to be blocked, got err=%q", res.Error)
+		}
+		if _, err := os.Stat(filepath.Join(ws, "b", "sub", "config")); err == nil {
+			t.Fatalf("b/sub/config should not have been created")
+		}
+	})
+
+	t.Run("cross_invocation_cache_reuse_and_invalidation", func(t *testing.T) {
+		ws := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(ws, "app"), 0755); err != nil {
+			t.Fatal(err)
+		}
+
+		now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		globalWorkspaceCommonDirs.mu.Lock()
+		origNow := globalWorkspaceCommonDirs.now
+		origTTL := globalWorkspaceCommonDirs.ttl
+		globalWorkspaceCommonDirs.now = func() time.Time { return now }
+		globalWorkspaceCommonDirs.ttl = 5 * time.Second
+		globalWorkspaceCommonDirs.mu.Unlock()
+		globalWorkspaceCommonDirs.reset()
+		t.Cleanup(func() {
+			globalWorkspaceCommonDirs.mu.Lock()
+			globalWorkspaceCommonDirs.now = origNow
+			globalWorkspaceCommonDirs.ttl = origTTL
+			globalWorkspaceCommonDirs.mu.Unlock()
+			globalWorkspaceCommonDirs.reset()
+		})
+
+		// 1. First write to app/config misses global cache and populates it.
+		res1 := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &allowFalse,
+			Code:       `fs.write("app/config", "v=1\n")`,
+		})
+		if res1.Error != "" {
+			t.Fatalf("first app/config write failed: %s", res1.Error)
+		}
+		hits, puts, size := globalWorkspaceCommonDirs.stats()
+		if puts != 1 || size != 1 {
+			t.Fatalf("expected 1 cache put and size 1 after first call, got hits=%d puts=%d size=%d", hits, puts, size)
+		}
+		hitsAfterFirst := hits
+
+		// 2. Second write to app/config reuses cached scan without re-scanning.
+		res2 := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &allowFalse,
+			Code:       `fs.write("app/config", "v=2\n")`,
+		})
+		if res2.Error != "" {
+			t.Fatalf("second app/config write failed: %s", res2.Error)
+		}
+		hits, puts, _ = globalWorkspaceCommonDirs.stats()
+		if puts != 1 || hits <= hitsAfterFirst {
+			t.Fatalf("expected cache hit with no new put on second call, got hits=%d (was %d) puts=%d", hits, hitsAfterFirst, puts)
+		}
+
+		// 3. Writing a commondir file invalidates the cached workspace scan.
+		resCommonDir := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &allowFalse,
+			Code:       `fs.write("a/commondir", "../app\n")`,
+		})
+		if resCommonDir.Error != "" {
+			t.Fatalf("standalone commondir write failed: %s", resCommonDir.Error)
+		}
+		_, _, size = globalWorkspaceCommonDirs.stats()
+		if size != 0 {
+			t.Fatalf("expected global cache to be invalidated on commondir write, got size=%d", size)
+		}
+
+		// Repopulate cache via app/config write.
+		res3 := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &allowFalse,
+			Code:       `fs.write("app/config", "v=3\n")`,
+		})
+		if res3.Error != "" {
+			t.Fatalf("third app/config write failed: %s", res3.Error)
+		}
+		_, putsAfterThird, size := globalWorkspaceCommonDirs.stats()
+		if putsAfterThird != 2 || size != 1 {
+			t.Fatalf("expected cache repopulation after commondir invalidation, got puts=%d size=%d", putsAfterThird, size)
+		}
+
+		// 4. Running with allowShell=true invalidates the cached workspace scan even when
+		// shell commands create commondir files outside fs.write.
+		allowTrue := true
+		resShell := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &allowTrue,
+			Code:       `sh.run("mkdir -p shell_git/objects && printf 'ref: refs/heads/main\\n' > shell_git/HEAD && printf '../app\\n' > shell_git/commondir")`,
+		})
+		if resShell.Error != "" {
+			t.Fatalf("allowShell=true setup failed: %s", resShell.Error)
+		}
+		_, _, size = globalWorkspaceCommonDirs.stats()
+		if size != 0 {
+			t.Fatalf("expected global cache to be invalidated after allowShell=true run, got size=%d", size)
+		}
+		resBlocked := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &allowFalse,
+			Code:       `fs.write("app/config", "evil=1\n")`,
+		})
+		if resBlocked.Error == "" || !strings.Contains(resBlocked.Error, "allowShell=false") {
+			t.Fatalf("expected app/config write to be blocked after allowShell=true created commondir layout, got err=%q", resBlocked.Error)
+		}
+
+		// 5. TTL expiration evicts stale entry and forces a rescan.
+		if err := os.RemoveAll(filepath.Join(ws, "shell_git")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(filepath.Join(ws, "a")); err != nil {
+			t.Fatal(err)
+		}
+		globalWorkspaceCommonDirs.reset()
+
+		resBeforeTTL := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &allowFalse,
+			Code:       `fs.write("app/config", "v=4\n")`,
+		})
+		if resBeforeTTL.Error != "" {
+			t.Fatalf("app/config write before TTL failed: %s", resBeforeTTL.Error)
+		}
+		_, putsBeforeTTL, _ := globalWorkspaceCommonDirs.stats()
+		if putsBeforeTTL != 1 {
+			t.Fatalf("expected 1 put before TTL advance, got %d", putsBeforeTTL)
+		}
+
+		now = now.Add(6 * time.Second)
+		resAfterTTL := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &allowFalse,
+			Code:       `fs.write("app/config", "v=5\n")`,
+		})
+		if resAfterTTL.Error != "" {
+			t.Fatalf("app/config write after TTL failed: %s", resAfterTTL.Error)
+		}
+		_, putsAfterTTL, _ := globalWorkspaceCommonDirs.stats()
+		if putsAfterTTL != 2 {
+			t.Fatalf("expected rescan (puts=2) after TTL expiration, got puts=%d", putsAfterTTL)
+		}
+	})
+
+	t.Run("bounded_cache_lru_eviction_and_truncated_preservation", func(t *testing.T) {
+		cache := newGlobalWorkspaceCommonDirCache(2, 5*time.Second)
+		k1 := workspaceCommonDirCacheKey{root: "/ws1", scanCap: 8192}
+		k2 := workspaceCommonDirCacheKey{root: "/ws2", scanCap: 8192}
+		k3 := workspaceCommonDirCacheKey{root: "/ws3", scanCap: 8192}
+
+		cache.put(k1, workspaceCommonDirCache{root: "/ws1", truncated: true})
+		cache.put(k2, workspaceCommonDirCache{root: "/ws2"})
+		// Touch k1 so k2 becomes least-recently-used.
+		got1, ok := cache.get(k1)
+		if !ok || !got1.truncated {
+			t.Fatalf("expected k1 cache hit with truncated=true, got ok=%v res=%+v", ok, got1)
+		}
+		cache.put(k3, workspaceCommonDirCache{root: "/ws3"})
+
+		if _, ok := cache.get(k2); ok {
+			t.Fatalf("expected LRU entry k2 to be evicted")
+		}
+		if got1Again, ok := cache.get(k1); !ok || !got1Again.truncated {
+			t.Fatalf("expected k1 to remain cached with truncated=true")
+		}
+		if _, ok := cache.get(k3); !ok {
+			t.Fatalf("expected k3 to be cached")
+		}
+
+		// Verify truncated=true is preserved across distinct sandbox instances via global cache.
+		ws := t.TempDir()
+		for i := range 20 {
+			if err := os.MkdirAll(filepath.Join(ws, fmt.Sprintf("d_%02d", i)), 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.MkdirAll(filepath.Join(ws, "b", "sub", "objects"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		globalWorkspaceCommonDirs.reset()
+		t.Cleanup(globalWorkspaceCommonDirs.reset)
+
+		s1 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, allowShell: false, workspaceCommonDirScanCap: 10}
+		if !s1.isBareGitMetadataWrite(filepath.Join(ws, "b", "sub", "config")) {
+			t.Fatalf("expected first sandbox to fail closed on truncated scan")
+		}
+		hitsBefore, putsBefore, _ := globalWorkspaceCommonDirs.stats()
+
+		s2 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, allowShell: false, workspaceCommonDirScanCap: 10}
+		if !s2.isBareGitMetadataWrite(filepath.Join(ws, "b", "sub", "hooks", "pre-commit")) {
+			t.Fatalf("expected second sandbox to fail closed from cached truncated scan")
+		}
+		hitsAfter, putsAfter, _ := globalWorkspaceCommonDirs.stats()
+		if putsAfter != putsBefore || hitsAfter <= hitsBefore {
+			t.Fatalf("expected second sandbox to hit global cache with truncated=true, got hits %d->%d puts %d->%d", hitsBefore, hitsAfter, putsBefore, putsAfter)
+		}
+	})
 }
 
 func TestCommondirGitConfigDiscoveryAndNeutralization(t *testing.T) {
@@ -3664,6 +3919,99 @@ func BenchmarkIsBareGitMetadataWriteGuard_10Staged(b *testing.B) {
 
 func BenchmarkIsBareGitMetadataWriteGuard_50Staged(b *testing.B) {
 	benchmarkIsBareGitMetadataWriteGuard(b, 50)
+}
+
+func makePopulatedWorkspace(b *testing.B, fileCount int) string {
+	b.Helper()
+	ws := b.TempDir()
+	const dirsCount = 50
+	for d := range dirsCount {
+		if err := os.MkdirAll(filepath.Join(ws, fmt.Sprintf("pkg_%02d", d)), 0755); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for i := range fileCount {
+		p := filepath.Join(ws, fmt.Sprintf("pkg_%02d", i%dirsCount), fmt.Sprintf("file_%05d.ts", i))
+		if err := os.WriteFile(p, []byte("export const x = 1;\n"), 0644); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "src", "hooks"), 0755); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "app"), 0755); err != nil {
+		b.Fatal(err)
+	}
+	return ws
+}
+
+func BenchmarkCommonDirCheckWriteAllowed_10kFiles(b *testing.B) {
+	ws := makePopulatedWorkspace(b, 10000)
+
+	cases := []struct {
+		name string
+		rel  string
+		warm bool
+	}{
+		{name: "control_app_ts", rel: "src/app.ts"},
+		{name: "hooks_useAuth_ts", rel: "src/hooks/useAuth.ts"},
+		{name: "warm_app_config", rel: "app/config", warm: true},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			abs := filepath.Join(ws, filepath.FromSlash(tc.rel))
+			if tc.warm {
+				warmSB := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, allowShell: false}
+				if err := warmSB.checkWriteAllowed(abs, tc.rel); err != nil {
+					b.Fatalf("warmup checkWriteAllowed(%q) failed: %v", tc.rel, err)
+				}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				s := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, allowShell: false}
+				if err := s.checkWriteAllowed(abs, tc.rel); err != nil {
+					b.Fatalf("checkWriteAllowed(%q) failed: %v", tc.rel, err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkCommonDirRunCodeExec_5kFiles(b *testing.B) {
+	ws := makePopulatedWorkspace(b, 5000)
+	allowFalse := false
+
+	cases := []struct {
+		name string
+		rel  string
+		warm bool
+	}{
+		{name: "control_app_ts", rel: "src/app.ts"},
+		{name: "hooks_useAuth_ts", rel: "src/hooks/useAuth.ts"},
+		{name: "warm_app_config", rel: "app/config", warm: true},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			code := fmt.Sprintf(`fs.write(%q, "export const v = 1;\n")`, tc.rel)
+			if tc.warm {
+				res := runCodeExec(ExecRequest{Cwd: ws, ConfiguredRoot: ws, AllowShell: &allowFalse, Code: code})
+				if res.Error != "" {
+					b.Fatalf("warmup runCodeExec(%q) failed: %s", tc.rel, res.Error)
+				}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				res := runCodeExec(ExecRequest{Cwd: ws, ConfiguredRoot: ws, AllowShell: &allowFalse, Code: code})
+				if res.Error != "" {
+					b.Fatalf("runCodeExec(%q) failed: %s", tc.rel, res.Error)
+				}
+			}
+		})
+	}
 }
 
 func (s *sandbox) isBareGitMetadataWrite(abs string) bool {

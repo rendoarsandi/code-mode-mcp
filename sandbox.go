@@ -294,8 +294,10 @@ const (
 )
 
 const (
-	maxWorkspaceCommonDirScanEntries = 8192
-	maxWorkspaceCommonDirScanDepth   = 32
+	maxWorkspaceCommonDirScanEntries        = 8192
+	maxWorkspaceCommonDirScanDepth          = 32
+	maxGlobalWorkspaceCommonDirCacheEntries = 32
+	defaultWorkspaceCommonDirCacheTTL       = 5 * time.Second
 )
 
 type cachedCommonDirRead struct {
@@ -308,6 +310,146 @@ type workspaceCommonDirCache struct {
 	gitDirs   []string
 	truncated bool
 }
+
+type workspaceCommonDirCacheKey struct {
+	root    string
+	scanCap int
+}
+
+type globalWorkspaceCommonDirEntry struct {
+	result    workspaceCommonDirCache
+	createdAt time.Time
+}
+
+type globalWorkspaceCommonDirCache struct {
+	mu    sync.Mutex
+	cap   int
+	ttl   time.Duration
+	now   func() time.Time
+	items map[workspaceCommonDirCacheKey]globalWorkspaceCommonDirEntry
+	order []workspaceCommonDirCacheKey // oldest/LRU at index 0, most-recently-used at end
+	hits  int64
+	puts  int64
+}
+
+func newGlobalWorkspaceCommonDirCache(capacity int, ttl time.Duration) *globalWorkspaceCommonDirCache {
+	if capacity <= 0 {
+		capacity = maxGlobalWorkspaceCommonDirCacheEntries
+	}
+	return &globalWorkspaceCommonDirCache{
+		cap:   capacity,
+		ttl:   ttl,
+		now:   time.Now,
+		items: make(map[workspaceCommonDirCacheKey]globalWorkspaceCommonDirEntry, capacity),
+		order: make([]workspaceCommonDirCacheKey, 0, capacity),
+	}
+}
+
+func (c *globalWorkspaceCommonDirCache) currentTime() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *globalWorkspaceCommonDirCache) moveToBackLocked(key workspaceCommonDirCacheKey) {
+	idx := slices.Index(c.order, key)
+	if idx < 0 || idx == len(c.order)-1 {
+		return
+	}
+	copy(c.order[idx:], c.order[idx+1:])
+	c.order[len(c.order)-1] = key
+}
+
+func (c *globalWorkspaceCommonDirCache) removeOrderLocked(key workspaceCommonDirCacheKey) {
+	idx := slices.Index(c.order, key)
+	if idx < 0 {
+		return
+	}
+	copy(c.order[idx:], c.order[idx+1:])
+	c.order[len(c.order)-1] = workspaceCommonDirCacheKey{}
+	c.order = c.order[:len(c.order)-1]
+}
+
+func (c *globalWorkspaceCommonDirCache) get(key workspaceCommonDirCacheKey) (workspaceCommonDirCache, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.items[key]
+	if !ok {
+		return workspaceCommonDirCache{}, false
+	}
+	if c.ttl > 0 && c.currentTime().Sub(entry.createdAt) >= c.ttl {
+		delete(c.items, key)
+		c.removeOrderLocked(key)
+		return workspaceCommonDirCache{}, false
+	}
+	c.moveToBackLocked(key)
+	c.hits++
+	return entry.result, true
+}
+
+func (c *globalWorkspaceCommonDirCache) put(key workspaceCommonDirCacheKey, res workspaceCommonDirCache) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.currentTime()
+	if _, exists := c.items[key]; exists {
+		c.items[key] = globalWorkspaceCommonDirEntry{result: res, createdAt: now}
+		c.moveToBackLocked(key)
+		c.puts++
+		return
+	}
+	c.items[key] = globalWorkspaceCommonDirEntry{result: res, createdAt: now}
+	c.order = append(c.order, key)
+	c.puts++
+	for len(c.order) > c.cap {
+		evict := c.order[0]
+		copy(c.order, c.order[1:])
+		c.order[len(c.order)-1] = workspaceCommonDirCacheKey{}
+		c.order = c.order[:len(c.order)-1]
+		delete(c.items, evict)
+	}
+}
+
+func (c *globalWorkspaceCommonDirCache) invalidateRoot(root string) {
+	if root == "" {
+		return
+	}
+	cleanRoot := filepath.Clean(root)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.items) == 0 {
+		return
+	}
+	kept := c.order[:0]
+	for _, k := range c.order {
+		if k.root == cleanRoot || isWithinRoot(cleanRoot, k.root) || isWithinRoot(k.root, cleanRoot) {
+			delete(c.items, k)
+			continue
+		}
+		kept = append(kept, k)
+	}
+	for i := len(kept); i < len(c.order); i++ {
+		c.order[i] = workspaceCommonDirCacheKey{}
+	}
+	c.order = kept
+}
+
+func (c *globalWorkspaceCommonDirCache) stats() (hits, puts int64, size int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.hits, c.puts, len(c.items)
+}
+
+func (c *globalWorkspaceCommonDirCache) reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.items)
+	c.order = c.order[:0]
+	c.hits = 0
+	c.puts = 0
+}
+
+var globalWorkspaceCommonDirs = newGlobalWorkspaceCommonDirCache(maxGlobalWorkspaceCommonDirCacheEntries, defaultWorkspaceCommonDirCacheTTL)
 
 type sandbox struct {
 	root                      string
@@ -572,16 +714,44 @@ func (s *sandbox) readCachedGitCommonDirFile(cleanDir string) ([]byte, bool) {
 	return data, ok
 }
 
+func (s *sandbox) invalidateGlobalWorkspaceCommonDirCache(hintDirs ...string) {
+	if s.workspaceCommonDirs != nil && s.workspaceCommonDirs.root != "" {
+		globalWorkspaceCommonDirs.invalidateRoot(s.workspaceCommonDirs.root)
+	}
+	if boundaryRoot := s.gitBoundaryRoot(); boundaryRoot != "" {
+		if canonRoot, err := safepath.ResolveCanonicalPath(boundaryRoot); err == nil {
+			globalWorkspaceCommonDirs.invalidateRoot(canonRoot)
+		}
+		globalWorkspaceCommonDirs.invalidateRoot(filepath.Clean(boundaryRoot))
+	}
+	for _, d := range hintDirs {
+		if d == "" {
+			continue
+		}
+		if canonDir, err := safepath.ResolveCanonicalPath(d); err == nil {
+			globalWorkspaceCommonDirs.invalidateRoot(canonDir)
+		}
+		globalWorkspaceCommonDirs.invalidateRoot(filepath.Clean(d))
+	}
+}
+
 func (s *sandbox) invalidateCommonDirCacheForPath(path string) {
 	if path == "" {
 		return
 	}
 	cp := filepath.Clean(path)
-	if strings.EqualFold(filepath.Base(cp), "commondir") {
+	shouldInvalidate := strings.EqualFold(filepath.Base(cp), "commondir")
+	if !shouldInvalidate {
+		if info, err := os.Lstat(cp); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			shouldInvalidate = true
+		}
+	}
+	if shouldInvalidate {
 		if s.commonDirDiskCache != nil {
 			delete(s.commonDirDiskCache, filepath.Dir(cp))
 		}
 		s.workspaceCommonDirs = nil
+		s.invalidateGlobalWorkspaceCommonDirCache(filepath.Dir(cp))
 	}
 }
 
@@ -604,6 +774,11 @@ func (s *sandbox) scanWorkspaceCommonDirs(boundaryRoot string) workspaceCommonDi
 	maxEntries := s.workspaceCommonDirScanCap
 	if maxEntries <= 0 {
 		maxEntries = maxWorkspaceCommonDirScanEntries
+	}
+	cacheKey := workspaceCommonDirCacheKey{root: canonRoot, scanCap: maxEntries}
+	if cached, ok := globalWorkspaceCommonDirs.get(cacheKey); ok {
+		s.workspaceCommonDirs = &cached
+		return cached
 	}
 
 	type dirQueueItem struct {
@@ -710,6 +885,7 @@ func (s *sandbox) scanWorkspaceCommonDirs(boundaryRoot string) workspaceCommonDi
 		truncated: truncated,
 	}
 	s.workspaceCommonDirs = &res
+	globalWorkspaceCommonDirs.put(cacheKey, res)
 	return res
 }
 
@@ -764,7 +940,14 @@ func (s *sandbox) indexStagedPath(path string, data []byte, isNew bool) {
 func (s *sandbox) indexCommittedPath(path string) {
 	cp := filepath.Clean(path)
 	s.indexGitLayoutPathClean(cp)
-	if strings.EqualFold(filepath.Base(cp), "commondir") {
+	isCommonDir := strings.EqualFold(filepath.Base(cp), "commondir")
+	isSymlink := false
+	if !isCommonDir {
+		if info, err := os.Lstat(cp); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			isSymlink = true
+		}
+	}
+	if isCommonDir {
 		dir := filepath.Dir(cp)
 		if s.committedCommonDirs == nil {
 			s.committedCommonDirs = make(map[string]bool)
@@ -774,6 +957,11 @@ func (s *sandbox) indexCommittedPath(path string) {
 			delete(s.commonDirDiskCache, dir)
 		}
 		s.workspaceCommonDirs = nil
+		s.invalidateGlobalWorkspaceCommonDirCache(dir)
+	} else if isSymlink {
+		dir := filepath.Dir(cp)
+		s.workspaceCommonDirs = nil
+		s.invalidateGlobalWorkspaceCommonDirCache(dir)
 	}
 }
 
@@ -1050,31 +1238,37 @@ func (s *sandbox) isBareGitMetadataWriteWithData(abs string, pendingData []byte)
 					return true
 				}
 			}
-			scan := s.scanWorkspaceCommonDirs(boundaryRoot)
-			for _, candGitDir := range scan.gitDirs {
-				if candGitDir == cleanDir || candGitDir == canonCleanDir {
-					continue
-				}
-				if checkCandidateGitDir(candGitDir) {
-					return true
-				}
+			canBeCommonDir := hasStagedCommonEntries(cleanDir) || dirHasGitCommonEntriesOnDisk(cleanDir)
+			if !canBeCommonDir && canonCleanDir != cleanDir {
+				canBeCommonDir = hasStagedCommonEntries(canonCleanDir) || dirHasGitCommonEntriesOnDisk(canonCleanDir)
 			}
-			if scan.truncated && isSens {
-				_, _, stObjects, stRefs := hasStagedOrCommitted(cleanDir)
-				if stObjects || stRefs {
-					return true
-				}
-				if canonCleanDir != cleanDir {
-					_, _, cObjects, cRefs := hasStagedOrCommitted(canonCleanDir)
-					if cObjects || cRefs {
+			if canBeCommonDir {
+				scan := s.scanWorkspaceCommonDirs(boundaryRoot)
+				for _, candGitDir := range scan.gitDirs {
+					if candGitDir == cleanDir || candGitDir == canonCleanDir {
+						continue
+					}
+					if checkCandidateGitDir(candGitDir) {
 						return true
 					}
 				}
-				if info, err := os.Stat(filepath.Join(cleanDir, "objects")); err == nil && info.IsDir() {
-					return true
-				}
-				if info, err := os.Stat(filepath.Join(cleanDir, "refs")); err == nil && info.IsDir() {
-					return true
+				if scan.truncated && isSens {
+					_, _, stObjects, stRefs := hasStagedOrCommitted(cleanDir)
+					if stObjects || stRefs {
+						return true
+					}
+					if canonCleanDir != cleanDir {
+						_, _, cObjects, cRefs := hasStagedOrCommitted(canonCleanDir)
+						if cObjects || cRefs {
+							return true
+						}
+					}
+					if info, err := os.Stat(filepath.Join(cleanDir, "objects")); err == nil && info.IsDir() {
+						return true
+					}
+					if info, err := os.Stat(filepath.Join(cleanDir, "refs")); err == nil && info.IsDir() {
+						return true
+					}
 				}
 			}
 		}
@@ -1300,6 +1494,7 @@ func (s *sandbox) revertAll() (int, error) {
 	s.committedCommonDirs = nil
 	s.commonDirDiskCache = nil
 	s.workspaceCommonDirs = nil
+	s.invalidateGlobalWorkspaceCommonDirCache()
 	s.originals = make(map[string]origFileSnap)
 	s.originalOrder = nil
 	s.absByRel = make(map[string]string)
@@ -4049,6 +4244,11 @@ func runCodeExec(req ExecRequest) ExecResult {
 	}
 	defer sb.cleanupTmpDir()
 	defer sb.closeZipCache()
+	defer func() {
+		if sb.allowShell {
+			sb.invalidateGlobalWorkspaceCommonDirCache()
+		}
+	}()
 
 	timer := time.AfterFunc(sb.timeout, func() {
 		vm.Interrupt(fmt.Sprintf("execution timeout exceeded (%dms; pass timeoutMs up to %d for slower builds/tests)", timeoutMs, maxTimeoutMs))
