@@ -1085,7 +1085,7 @@ func (s *sandbox) isBareGitMetadataWriteWithData(abs string, pendingData []byte)
 	}
 
 	isBareLayout := func(gitDir, commonDir string) bool {
-		stHead, stCfg, stObjects, stRefs := hasStagedOrCommitted(gitDir)
+		stHead, _, stObjects, _ := hasStagedOrCommitted(gitDir)
 		_, _, firstGit, hasSlashGit := classifyGitMetadataTarget(gitDir, target)
 
 		hasHead := stHead || (!hasSlashGit && strings.EqualFold(firstGit, "HEAD"))
@@ -1098,37 +1098,17 @@ func (s *sandbox) isBareGitMetadataWriteWithData(abs string, pendingData []byte)
 			return false
 		}
 
-		hasCfg := stCfg || (!hasSlashGit && strings.EqualFold(firstGit, "config"))
-		if !hasCfg {
-			if info, err := os.Stat(filepath.Join(gitDir, "config")); err == nil && !info.IsDir() {
-				hasCfg = true
-			}
-		}
 		hasObjects := stObjects || (hasSlashGit && strings.EqualFold(firstGit, "objects"))
 		if !hasObjects {
 			if info, err := os.Stat(filepath.Join(gitDir, "objects")); err == nil && info.IsDir() {
 				hasObjects = true
 			}
 		}
-		hasRefs := stRefs || (hasSlashGit && strings.EqualFold(firstGit, "refs"))
-		if !hasRefs {
-			if info, err := os.Stat(filepath.Join(gitDir, "refs")); err == nil && info.IsDir() {
-				hasRefs = true
-			}
-		}
 
 		if commonDir != "" && commonDir != filepath.Clean(gitDir) {
-			_, cstCfg, cstObjects, cstRefs := hasStagedOrCommitted(commonDir)
+			_, _, cstObjects, _ := hasStagedOrCommitted(commonDir)
 			_, _, firstCommon, hasSlashCommon := classifyGitMetadataTarget(commonDir, target)
 
-			if !hasCfg {
-				hasCfg = cstCfg || (!hasSlashCommon && strings.EqualFold(firstCommon, "config"))
-				if !hasCfg {
-					if info, err := os.Stat(filepath.Join(commonDir, "config")); err == nil && !info.IsDir() {
-						hasCfg = true
-					}
-				}
-			}
 			if !hasObjects {
 				hasObjects = cstObjects || (hasSlashCommon && strings.EqualFold(firstCommon, "objects"))
 				if !hasObjects {
@@ -1137,17 +1117,9 @@ func (s *sandbox) isBareGitMetadataWriteWithData(abs string, pendingData []byte)
 					}
 				}
 			}
-			if !hasRefs {
-				hasRefs = cstRefs || (hasSlashCommon && strings.EqualFold(firstCommon, "refs"))
-				if !hasRefs {
-					if info, err := os.Stat(filepath.Join(commonDir, "refs")); err == nil && info.IsDir() {
-						hasRefs = true
-					}
-				}
-			}
 		}
 
-		return hasHead && hasObjects && (hasRefs || hasCfg)
+		return hasHead && hasObjects
 	}
 
 	boundaryRoot := s.gitBoundaryRoot()
@@ -3199,129 +3171,214 @@ func validateGitObjectsContainment(ctx context.Context, dir, boundary string, re
 	return validateAlternatesContainment(ctx, resolvedObjects, boundary, remainingTotal, visited, visitedEntries, visitedDirs, 0)
 }
 
-func resolveContainedGitDirs(ctx context.Context, startDir, boundaryRoot string, remainingTotal *int64) (containedGitDirs, error) {
+func isValidGitHeadRef(data []byte) bool {
+	s := string(data)
+	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+		s = s[:idx]
+	}
+	s = strings.TrimSuffix(s, "\r")
+	if after, ok := strings.CutPrefix(s, "ref:"); ok {
+		ref := strings.TrimSpace(after)
+		return ref != "" && !strings.ContainsAny(ref, "\x00 \t\r\n")
+	}
+	oid := strings.TrimRight(s, " \t")
+	if len(oid) != 40 && len(oid) != 64 {
+		return false
+	}
+	for i := 0; i < len(oid); i++ {
+		if !isHexDigit(oid[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidGitDir(ctx context.Context, gitDir, commonDir, boundary string, remainingTotal *int64) (bool, error) {
+	headPath := filepath.Join(gitDir, "HEAD")
+	linfo, err := os.Lstat(headPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("failed to stat git HEAD %q: %w", headPath, err)
+	}
+	if linfo.IsDir() {
+		return false, nil
+	}
+	headBytes, err := readBoundedGitConfigFile(ctx, headPath, boundary, maxGitConfigFileBytes, remainingTotal)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !isValidGitHeadRef(headBytes) {
+		return false, nil
+	}
+
+	dirExists := func(p string) bool {
+		info, serr := os.Stat(p)
+		return serr == nil && info.IsDir()
+	}
+	hasObjects := dirExists(filepath.Join(gitDir, "objects")) ||
+		(commonDir != "" && dirExists(filepath.Join(commonDir, "objects")))
+	if !hasObjects {
+		return false, nil
+	}
+	hasRefs := dirExists(filepath.Join(gitDir, "refs")) ||
+		dirExists(filepath.Join(gitDir, "reftable")) ||
+		(commonDir != "" && (dirExists(filepath.Join(commonDir, "refs")) || dirExists(filepath.Join(commonDir, "reftable"))))
+	return hasRefs, nil
+}
+
+func resolveContainedGitDirs(ctx context.Context, startDir, boundaryRoot string, remainingTotal *int64) ([]containedGitDirs, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return containedGitDirs{}, err
+			return nil, err
 		}
 	}
 	if strings.TrimSpace(startDir) == "" {
-		return containedGitDirs{}, nil
+		return nil, nil
 	}
 
 	boundary, err := canonicalizeGitBoundary(boundaryRoot)
 	if err != nil {
-		return containedGitDirs{}, err
+		return nil, err
 	}
 
 	dir, err := safepath.ResolveCanonicalPath(startDir)
 	if err != nil {
-		return containedGitDirs{}, fmt.Errorf("failed to resolve git start directory %q: %w", startDir, err)
+		return nil, fmt.Errorf("failed to resolve git start directory %q: %w", startDir, err)
 	}
 
-	gitDir := ""
+	var results []containedGitDirs
+	seenGitDirs := make(map[string]bool)
+	visitedAlternates := make(map[string]bool)
+	visitedDirs := make(map[string]bool)
+	visitedEntries := 0
+
+	addAndValidateCandidate := func(candidateGitDir string) (bool, error) {
+		cleanGitDir := filepath.Clean(candidateGitDir)
+		if seenGitDirs[cleanGitDir] {
+			return false, nil
+		}
+		seenGitDirs[cleanGitDir] = true
+
+		commonDir := ""
+		commondirPath := filepath.Join(cleanGitDir, "commondir")
+		commondirBytes, rerr := readBoundedGitConfigFile(ctx, commondirPath, boundary, maxGitConfigFileBytes, remainingTotal)
+		if rerr != nil {
+			if !errors.Is(rerr, os.ErrNotExist) {
+				return false, rerr
+			}
+		} else {
+			commonTarget := firstTrimmedLine(commondirBytes)
+			if commonTarget != "" {
+				if !filepath.IsAbs(commonTarget) {
+					commonTarget = filepath.Join(cleanGitDir, commonTarget)
+				}
+				resolvedCommon, rerr := safepath.ResolveCanonicalPath(commonTarget)
+				if rerr != nil {
+					return false, fmt.Errorf("failed to resolve git commondir target %q: %w", commonTarget, rerr)
+				}
+				if boundary != "" && !safepath.IsWithinRoot(boundary, resolvedCommon) {
+					return false, fmt.Errorf("git commondir %q escapes workspace root %q", resolvedCommon, boundary)
+				}
+				commonDir = resolvedCommon
+			}
+		}
+
+		if err := validateGitMetadataContainment(ctx, cleanGitDir, boundary, &visitedEntries, visitedDirs); err != nil {
+			return false, err
+		}
+		if err := validateGitObjectsContainment(ctx, cleanGitDir, boundary, remainingTotal, visitedAlternates, &visitedEntries, visitedDirs); err != nil {
+			return false, err
+		}
+		if commonDir != "" && commonDir != cleanGitDir {
+			if err := validateGitMetadataContainment(ctx, commonDir, boundary, &visitedEntries, visitedDirs); err != nil {
+				return false, err
+			}
+			if err := validateGitObjectsContainment(ctx, commonDir, boundary, remainingTotal, visitedAlternates, &visitedEntries, visitedDirs); err != nil {
+				return false, err
+			}
+		}
+
+		results = append(results, containedGitDirs{
+			gitDir:    cleanGitDir,
+			commonDir: commonDir,
+		})
+
+		return isValidGitDir(ctx, cleanGitDir, commonDir, boundary, remainingTotal)
+	}
+
 	for {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
-				return containedGitDirs{}, err
+				return nil, err
 			}
 		}
 		if boundary != "" && !safepath.IsWithinRoot(boundary, dir) {
-			return containedGitDirs{}, nil
+			break
 		}
+
+		foundValid := false
 
 		dotGit := filepath.Join(dir, ".git")
 		if _, lerr := os.Lstat(dotGit); lerr == nil {
 			resolved, rerr := resolveContainedGitDirPath(ctx, dotGit, boundary, remainingTotal)
 			if rerr != nil {
-				return containedGitDirs{}, rerr
+				return nil, rerr
 			}
 			if resolved != "" {
-				gitDir = resolved
-				break
+				valid, verr := addAndValidateCandidate(resolved)
+				if verr != nil {
+					return nil, verr
+				}
+				if valid {
+					foundValid = true
+				}
 			}
 		} else if !errors.Is(lerr, os.ErrNotExist) {
-			return containedGitDirs{}, fmt.Errorf("failed to stat %q: %w", dotGit, lerr)
+			return nil, fmt.Errorf("failed to stat %q: %w", dotGit, lerr)
 		}
 
 		if isBareGitDir(dir) || isBareGitDirWithCommonDir(dir) {
-			gitDir = dir
+			valid, verr := addAndValidateCandidate(dir)
+			if verr != nil {
+				return nil, verr
+			}
+			if valid {
+				foundValid = true
+			}
+		}
+
+		if boundary == "" && foundValid {
 			break
 		}
 		if boundary != "" && dir == boundary {
-			return containedGitDirs{}, nil
+			break
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return containedGitDirs{}, nil
+			break
 		}
 		dir = parent
 	}
 
-	if gitDir == "" {
-		return containedGitDirs{}, nil
-	}
-
-	commonDir := ""
-	commondirPath := filepath.Join(gitDir, "commondir")
-	commondirBytes, rerr := readBoundedGitConfigFile(ctx, commondirPath, boundary, maxGitConfigFileBytes, remainingTotal)
-	if rerr != nil {
-		if !errors.Is(rerr, os.ErrNotExist) {
-			return containedGitDirs{}, rerr
-		}
-	} else {
-		commonTarget := firstTrimmedLine(commondirBytes)
-		if commonTarget != "" {
-			if !filepath.IsAbs(commonTarget) {
-				commonTarget = filepath.Join(gitDir, commonTarget)
-			}
-			resolvedCommon, rerr := safepath.ResolveCanonicalPath(commonTarget)
-			if rerr != nil {
-				return containedGitDirs{}, fmt.Errorf("failed to resolve git commondir target %q: %w", commonTarget, rerr)
-			}
-			if boundary != "" && !safepath.IsWithinRoot(boundary, resolvedCommon) {
-				return containedGitDirs{}, fmt.Errorf("git commondir %q escapes workspace root %q", resolvedCommon, boundary)
-			}
-			commonDir = resolvedCommon
-		}
-	}
-
-	visitedAlternates := make(map[string]bool)
-	visitedDirs := make(map[string]bool)
-	visitedEntries := 0
-	if err := validateGitMetadataContainment(ctx, gitDir, boundary, &visitedEntries, visitedDirs); err != nil {
-		return containedGitDirs{}, err
-	}
-	if err := validateGitObjectsContainment(ctx, gitDir, boundary, remainingTotal, visitedAlternates, &visitedEntries, visitedDirs); err != nil {
-		return containedGitDirs{}, err
-	}
-	if commonDir != "" && commonDir != gitDir {
-		if err := validateGitMetadataContainment(ctx, commonDir, boundary, &visitedEntries, visitedDirs); err != nil {
-			return containedGitDirs{}, err
-		}
-		if err := validateGitObjectsContainment(ctx, commonDir, boundary, remainingTotal, visitedAlternates, &visitedEntries, visitedDirs); err != nil {
-			return containedGitDirs{}, err
-		}
-	}
-
-	return containedGitDirs{
-		gitDir:    gitDir,
-		commonDir: commonDir,
-	}, nil
+	return results, nil
 }
 
-func gitDirConfigSources(gitDir, commonDir string) []gitConfigSource {
+func appendGitDirConfigSources(sources []gitConfigSource, gitDir, commonDir string, seenSources, seenModules map[string]bool, remainingModules *int) []gitConfigSource {
 	cleanGitDir := filepath.Clean(gitDir)
 	cleanCommonDir := ""
 	if commonDir != "" {
 		cleanCommonDir = filepath.Clean(commonDir)
 	}
-	var sources []gitConfigSource
-	seen := make(map[string]bool)
 	addSource := func(p, owningGitDir string) {
 		cleaned := filepath.Clean(p)
-		if !seen[cleaned] {
-			seen[cleaned] = true
+		key := cleaned + "\x00" + owningGitDir
+		if !seenSources[key] {
+			seenSources[key] = true
 			sources = append(sources, gitConfigSource{path: cleaned, gitDir: owningGitDir})
 		}
 	}
@@ -3332,19 +3389,39 @@ func gitDirConfigSources(gitDir, commonDir string) []gitConfigSource {
 	}
 	addSource(filepath.Join(cleanGitDir, "config.worktree"), cleanGitDir)
 
-	remaining := maxGitModulesConfigFiles
-	modPaths := collectGitModulesConfigPaths(filepath.Join(cleanGitDir, "modules"), seen, remaining)
-	for _, mp := range modPaths {
-		sources = append(sources, gitConfigSource{path: mp, gitDir: filepath.Dir(mp)})
-	}
-	remaining -= len(modPaths)
-	if cleanCommonDir != "" && cleanCommonDir != cleanGitDir && remaining > 0 {
-		commonModPaths := collectGitModulesConfigPaths(filepath.Join(cleanCommonDir, "modules"), seen, remaining)
-		for _, mp := range commonModPaths {
-			sources = append(sources, gitConfigSource{path: mp, gitDir: filepath.Dir(mp)})
+	if *remainingModules > 0 {
+		modPaths := collectGitModulesConfigPaths(filepath.Join(cleanGitDir, "modules"), seenModules, *remainingModules)
+		for _, mp := range modPaths {
+			addSource(mp, filepath.Dir(mp))
 		}
+		*remainingModules -= len(modPaths)
+	}
+	if cleanCommonDir != "" && cleanCommonDir != cleanGitDir && *remainingModules > 0 {
+		commonModPaths := collectGitModulesConfigPaths(filepath.Join(cleanCommonDir, "modules"), seenModules, *remainingModules)
+		for _, mp := range commonModPaths {
+			addSource(mp, filepath.Dir(mp))
+		}
+		*remainingModules -= len(commonModPaths)
 	}
 	return sources
+}
+
+func gitDirsConfigSources(dirs []containedGitDirs) []gitConfigSource {
+	var sources []gitConfigSource
+	seenSources := make(map[string]bool)
+	seenModules := make(map[string]bool)
+	remaining := maxGitModulesConfigFiles
+	for _, d := range dirs {
+		if d.gitDir == "" {
+			continue
+		}
+		sources = appendGitDirConfigSources(sources, d.gitDir, d.commonDir, seenSources, seenModules, &remaining)
+	}
+	return sources
+}
+
+func gitDirConfigSources(gitDir, commonDir string) []gitConfigSource {
+	return gitDirsConfigSources([]containedGitDirs{{gitDir: gitDir, commonDir: commonDir}})
 }
 
 func parseGitConfigHeader(line string) (section, subsection, rest string, ok bool) {
@@ -3587,10 +3664,10 @@ func collectDangerousGitConfigOverrides(ctx context.Context, startDir, boundaryR
 	if err != nil {
 		return nil, err
 	}
-	if dirs.gitDir == "" {
+	if len(dirs) == 0 {
 		return nil, nil
 	}
-	return scanDangerousGitConfigSources(ctx, gitDirConfigSources(dirs.gitDir, dirs.commonDir), canonicalBoundary, &remainingTotal)
+	return scanDangerousGitConfigSources(ctx, gitDirsConfigSources(dirs), canonicalBoundary, &remainingTotal)
 }
 
 func scanDangerousGitConfigSources(ctx context.Context, cfgSources []gitConfigSource, canonicalBoundary string, remainingTotal *int64) ([]gitConfigOverride, error) {
