@@ -765,10 +765,10 @@ func TestBareRepoWriteBlockedWithoutShell(t *testing.T) {
 		}
 	})
 
-	// 6. Multi-turn: HEAD + objects/* in call 1, followed by refs/* or config in call 2.
+	// 6. Multi-turn: HEAD in call 1, followed by objects/* in call 2, and same-call HEAD + objects/* must both be blocked.
 	t.Run("multi_turn_head_objects_then_refs_or_config", func(t *testing.T) {
 		ws := t.TempDir()
-		res1 := runCodeExec(ExecRequest{
+		resSameCall := runCodeExec(ExecRequest{
 			Cwd:        ws,
 			AllowShell: &noShell,
 			Code: `
@@ -776,32 +776,32 @@ func TestBareRepoWriteBlockedWithoutShell(t *testing.T) {
 				fs.write("objects/marker", "inert");
 			`,
 		})
-		if res1.Error != "" {
-			t.Fatalf("expected initial HEAD and objects write to succeed, got: %s", res1.Error)
+		if resSameCall.Error == "" || !strings.Contains(resSameCall.Error, "allowShell=false") {
+			t.Fatalf("expected same-call HEAD + objects write to be blocked when allowShell=false, got: %+v", resSameCall)
+		}
+		if _, err := os.Stat(filepath.Join(ws, "objects", "marker")); err == nil {
+			t.Fatalf("objects/marker should not have been written to disk")
 		}
 
-		resRefs := runCodeExec(ExecRequest{
+		resHead := runCodeExec(ExecRequest{
 			Cwd:        ws,
 			AllowShell: &noShell,
-			Code:       `fs.write("refs/heads/marker", "inert");`,
+			Code:       `fs.write("HEAD", "ref: refs/heads/main\n");`,
 		})
-		if resRefs.Error == "" || !strings.Contains(resRefs.Error, "allowShell=false") {
-			t.Fatalf("expected second-turn refs write to be blocked when allowShell=false, got: %+v", resRefs)
-		}
-		if _, err := os.Stat(filepath.Join(ws, "refs", "heads", "marker")); err == nil {
-			t.Fatalf("refs/heads/marker should not have been written to disk")
+		if resHead.Error != "" {
+			t.Fatalf("expected standalone HEAD write to succeed, got: %s", resHead.Error)
 		}
 
-		resCfg := runCodeExec(ExecRequest{
+		resObj := runCodeExec(ExecRequest{
 			Cwd:        ws,
 			AllowShell: &noShell,
-			Code:       `fs.write("config", "[core]\n\tbare = true\n");`,
+			Code:       `fs.write("objects/marker", "inert");`,
 		})
-		if resCfg.Error == "" || !strings.Contains(resCfg.Error, "allowShell=false") {
-			t.Fatalf("expected second-turn config write to be blocked when allowShell=false, got: %+v", resCfg)
+		if resObj.Error == "" || !strings.Contains(resObj.Error, "allowShell=false") {
+			t.Fatalf("expected second-turn objects write alongside HEAD to be blocked when allowShell=false, got: %+v", resObj)
 		}
-		if _, err := os.Stat(filepath.Join(ws, "config")); err == nil {
-			t.Fatalf("config should not have been written to disk")
+		if _, err := os.Stat(filepath.Join(ws, "objects", "marker")); err == nil {
+			t.Fatalf("objects/marker should not have been written to disk")
 		}
 	})
 }
@@ -3580,7 +3580,7 @@ func TestGitMetadataContainmentAllowsValidWorkspaces(t *testing.T) {
 		if err != nil {
 			t.Fatalf("expected in-workspace bare repo with commondir to succeed, got: %v", err)
 		}
-		if dirs.gitDir == "" || dirs.commonDir == "" {
+		if len(dirs) == 0 || dirs[0].gitDir == "" || dirs[0].commonDir == "" {
 			t.Fatalf("expected non-empty gitDir and commonDir, got: %+v", dirs)
 		}
 	})
@@ -3592,13 +3592,13 @@ func TestGitMetadataContainmentAllowsValidWorkspaces(t *testing.T) {
 		if err != nil {
 			t.Fatalf("resolveContainedGitDirs with empty boundaryRoot returned error: %v", err)
 		}
-		if dirs.gitDir == "" {
+		if len(dirs) == 0 || dirs[0].gitDir == "" {
 			t.Fatalf("expected gitDir to be resolved with empty boundaryRoot")
 		}
 		if paths := findGitConfigPaths(ws, ""); len(paths) == 0 {
 			t.Fatalf("expected findGitConfigPaths to return paths with empty boundaryRoot")
 		}
-		if dirs2, err := resolveContainedGitDirs(context.Background(), "", "", nil); err != nil || dirs2.gitDir != "" {
+		if dirs2, err := resolveContainedGitDirs(context.Background(), "", "", nil); err != nil || len(dirs2) != 0 {
 			t.Fatalf("expected empty result for empty startDir, got %+v, err=%v", dirs2, err)
 		}
 	})
@@ -4383,10 +4383,10 @@ func (s *sandbox) stageWriteWithOriginal(abs, rel string, data []byte, origData 
 
 func findGitConfigPaths(startDir, boundaryRoot string) []string {
 	dirs, err := resolveContainedGitDirs(context.Background(), startDir, boundaryRoot, nil)
-	if err != nil || dirs.gitDir == "" {
+	if err != nil || len(dirs) == 0 {
 		return nil
 	}
-	sources := gitDirConfigSources(dirs.gitDir, dirs.commonDir)
+	sources := gitDirsConfigSources(dirs)
 	paths := make([]string, len(sources))
 	for i, src := range sources {
 		paths[i] = src.path
@@ -4793,6 +4793,211 @@ func TestGitMetadataUnsortedWalkEdgeCases(t *testing.T) {
 		cancel()
 		if _, err := resolveContainedGitDirs(ctx, ws, ws, nil); !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled, got: %v", err)
+		}
+	})
+}
+
+func TestDecoyGitDirCannotBypassParentConfigValidation(t *testing.T) {
+	setupParentRepoWithFilter := func(t *testing.T, canaryPath string) string {
+		t.Helper()
+		ws := t.TempDir()
+		runGitHelper(t, ws, "init")
+		runGitHelper(t, ws, "config", "user.email", "test@example.com")
+		runGitHelper(t, ws, "config", "user.name", "Test User")
+		if err := os.WriteFile(filepath.Join(ws, ".gitattributes"), []byte("*.txt filter=canary\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "tracked.txt"), []byte("initial\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGitHelper(t, ws, "add", ".gitattributes", "tracked.txt")
+		runGitHelper(t, ws, "commit", "-m", "init")
+		// Modify tracked.txt so git status triggers the clean filter if not neutralized.
+		if err := os.WriteFile(filepath.Join(ws, "tracked.txt"), []byte("modified\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGitHelper(t, ws, "config", "filter.canary.clean", fmt.Sprintf("touch '%s'", canaryPath))
+		return ws
+	}
+
+	t.Run("path_a_empty_dot_git_decoy_in_code_read", func(t *testing.T) {
+		canaryDir := t.TempDir()
+		canaryA := filepath.Join(canaryDir, "canary_a")
+		ws := setupParentRepoWithFilter(t, canaryA)
+
+		sub := filepath.Join(ws, "sub")
+		if err := os.MkdirAll(filepath.Join(sub, ".git"), 0755); err != nil {
+			t.Fatal(err)
+		}
+
+		setConfiguredRoot(ws)
+		t.Cleanup(func() { setConfiguredRoot("") })
+
+		res := runCodeExec(ExecRequest{
+			Cwd:      sub,
+			ReadOnly: true,
+			Code:     `git.status()`,
+		})
+		if res.Error != "" {
+			t.Fatalf("expected code_read git.status() in sub with empty .git decoy to succeed, got: %s", res.Error)
+		}
+		if _, err := os.Stat(canaryA); err == nil {
+			t.Fatalf("SECURITY FAILURE: parent filter.canary.clean executed despite empty sub/.git decoy and created %q", canaryA)
+		}
+
+		// Parent core.worktree escape must also be rejected despite the empty sub/.git decoy.
+		outside := t.TempDir()
+		runGitHelper(t, ws, "config", "core.worktree", outside)
+		resEscape := runCodeExec(ExecRequest{
+			Cwd:      sub,
+			ReadOnly: true,
+			Code:     `git.status()`,
+		})
+		if resEscape.Error == "" || !strings.Contains(resEscape.Error, "escapes workspace root") {
+			t.Fatalf("expected parent core.worktree escape to be rejected behind empty sub/.git decoy, got: %+v", resEscape)
+		}
+	})
+
+	t.Run("path_b_bare_decoy_via_code_exec_blocked_and_code_read_safe", func(t *testing.T) {
+		canaryDir := t.TempDir()
+		canaryB := filepath.Join(canaryDir, "canary_b")
+		ws := setupParentRepoWithFilter(t, canaryB)
+
+		setConfiguredRoot(ws)
+		t.Cleanup(func() { setConfiguredRoot("") })
+
+		noShell := false
+		execRes := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &noShell,
+			Code:       `fs.write("decoy/HEAD", "not-a-ref"); fs.write("decoy/objects/x", "1");`,
+		})
+		if execRes.Error == "" || !strings.Contains(execRes.Error, "allowShell=false") {
+			t.Fatalf("expected code_exec allowShell=false planting decoy/HEAD + decoy/objects/x to be blocked, got: %+v", execRes)
+		}
+
+		// Even when a bare decoy already exists on disk, code_read in decoy must still
+		// walk up to the parent repo, neutralize filter.canary.clean, and reject core.worktree escapes.
+		decoy := filepath.Join(ws, "decoy")
+		if err := os.MkdirAll(filepath.Join(decoy, "objects"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(decoy, "HEAD"), []byte("not-a-ref\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(decoy, "objects", "x"), []byte("1"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		readRes := runCodeExec(ExecRequest{
+			Cwd:      decoy,
+			ReadOnly: true,
+			Code:     `git.status()`,
+		})
+		if readRes.Error != "" {
+			t.Fatalf("expected code_read git.status() in bare decoy to succeed, got: %s", readRes.Error)
+		}
+		if _, err := os.Stat(canaryB); err == nil {
+			t.Fatalf("SECURITY FAILURE: parent filter.canary.clean executed despite bare decoy and created %q", canaryB)
+		}
+
+		outside := t.TempDir()
+		runGitHelper(t, ws, "config", "core.worktree", outside)
+		resEscape := runCodeExec(ExecRequest{
+			Cwd:      decoy,
+			ReadOnly: true,
+			Code:     `git.status()`,
+		})
+		if resEscape.Error == "" || !strings.Contains(resEscape.Error, "escapes workspace root") {
+			t.Fatalf("expected parent core.worktree escape to be rejected behind bare decoy, got: %+v", resEscape)
+		}
+	})
+
+	t.Run("escaping_decoy_dot_git_or_commondir_fails_closed", func(t *testing.T) {
+		ws := t.TempDir()
+		outside := t.TempDir()
+		runGitHelper(t, ws, "init")
+
+		subSymlink := filepath.Join(ws, "sub_symlink")
+		if err := os.MkdirAll(subSymlink, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(subSymlink, ".git")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := collectDangerousGitConfigOverrides(context.Background(), subSymlink, ws); err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+			t.Fatalf("expected escaping .git symlink to fail closed, got: %v", err)
+		}
+
+		subCommon := filepath.Join(ws, "sub_commondir")
+		if err := os.MkdirAll(filepath.Join(subCommon, ".git"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(subCommon, ".git", "commondir"), []byte(outside+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := collectDangerousGitConfigOverrides(context.Background(), subCommon, ws); err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+			t.Fatalf("expected escaping commondir in decoy .git to fail closed, got: %v", err)
+		}
+	})
+
+	t.Run("nested_valid_repos_neutralize_both_and_allow_safe_git", func(t *testing.T) {
+		canaryDir := t.TempDir()
+		outerCanary := filepath.Join(canaryDir, "outer")
+		innerCanary := filepath.Join(canaryDir, "inner")
+
+		ws := setupParentRepoWithFilter(t, outerCanary)
+		nested := filepath.Join(ws, "nested")
+		if err := os.MkdirAll(nested, 0755); err != nil {
+			t.Fatal(err)
+		}
+		runGitHelper(t, nested, "init")
+		runGitHelper(t, nested, "config", "user.email", "test@example.com")
+		runGitHelper(t, nested, "config", "user.name", "Test User")
+		if err := os.WriteFile(filepath.Join(nested, ".gitattributes"), []byte("*.txt filter=inner\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(nested, "inner.txt"), []byte("v1\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGitHelper(t, nested, "add", ".gitattributes", "inner.txt")
+		runGitHelper(t, nested, "commit", "-m", "inner init")
+		if err := os.WriteFile(filepath.Join(nested, "inner.txt"), []byte("v2\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGitHelper(t, nested, "config", "filter.inner.clean", fmt.Sprintf("touch '%s'", innerCanary))
+
+		overrides, err := collectDangerousGitConfigOverrides(context.Background(), nested, ws)
+		if err != nil {
+			t.Fatalf("collectDangerousGitConfigOverrides(nested) failed: %v", err)
+		}
+		got := make(map[string]string, len(overrides))
+		for _, ov := range overrides {
+			got[ov.key] = ov.value
+		}
+		if _, ok := got["filter.inner.clean"]; !ok {
+			t.Fatalf("expected inner filter.inner.clean override, got: %v", got)
+		}
+		if _, ok := got["filter.canary.clean"]; !ok {
+			t.Fatalf("expected outer filter.canary.clean override, got: %v", got)
+		}
+
+		setConfiguredRoot(ws)
+		t.Cleanup(func() { setConfiguredRoot("") })
+
+		res := runCodeExec(ExecRequest{
+			Cwd:      nested,
+			ReadOnly: true,
+			Code:     `git.status()`,
+		})
+		if res.Error != "" {
+			t.Fatalf("expected code_read git.status() in nested valid repo to succeed, got: %s", res.Error)
+		}
+		if _, err := os.Stat(innerCanary); err == nil {
+			t.Fatalf("SECURITY FAILURE: inner filter executed and created %q", innerCanary)
+		}
+		if _, err := os.Stat(outerCanary); err == nil {
+			t.Fatalf("SECURITY FAILURE: outer filter executed and created %q", outerCanary)
 		}
 	})
 }
