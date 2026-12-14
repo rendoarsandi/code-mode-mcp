@@ -822,7 +822,6 @@ func buildJobTail(stdout, stderr *cappedSyncBuffer) string {
 type bgJob struct {
 	id        int
 	cmd       string
-	cwd       string
 	startedAt time.Time
 	doneAt    time.Time
 	done      chan struct{}
@@ -834,7 +833,6 @@ type bgJob struct {
 	mu      sync.Mutex
 	running bool
 	code    int
-	killed  bool
 }
 
 func (j *bgJob) summary(includeTail bool) JobSummary {
@@ -950,7 +948,6 @@ func (m *jobManager) Spawn(cwd, command, stdinStr string) (*bgJob, error) {
 	job := &bgJob{
 		id:        id,
 		cmd:       command,
-		cwd:       cwd,
 		startedAt: time.Now(),
 		done:      make(chan struct{}),
 		cmdProc:   cmd,
@@ -1092,7 +1089,6 @@ func (m *jobManager) Kill(id int) (map[string]any, error) {
 	}
 	job.mu.Lock()
 	wasRunning := job.running
-	job.killed = true
 	proc := job.cmdProc.Process
 	job.mu.Unlock()
 

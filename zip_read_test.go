@@ -29,6 +29,21 @@ func referenceZipReadLineSlice(text string, startLine, endLine int) string {
 	return strings.Join(lines[startLine-1:endLine], "\n")
 }
 
+func findZipEntry(zr *zip.Reader, entry string) *zip.File {
+	for _, f := range zr.File {
+		if f.Name == entry {
+			return f
+		}
+	}
+	norm := normalizeZipEntryName(entry)
+	for _, f := range zr.File {
+		if normalizeZipEntryName(f.Name) == norm {
+			return f
+		}
+	}
+	return nil
+}
+
 func makeZipBytes(tb testing.TB, entries []zipTestEntry) []byte {
 	tb.Helper()
 	var buf bytes.Buffer
