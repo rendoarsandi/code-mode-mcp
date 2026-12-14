@@ -848,10 +848,6 @@ func classifyGitMetadataTarget(baseDir, target string) (isSensitive, isLayout bo
 	return isSensitive, isLayout, first, hasSlash
 }
 
-func (s *sandbox) isBareGitMetadataWrite(abs string) bool {
-	return s.isBareGitMetadataWriteWithData(abs, nil)
-}
-
 func (s *sandbox) isBareGitMetadataWriteWithData(abs string, pendingData []byte) bool {
 	if abs == "" {
 		return false
@@ -1167,22 +1163,6 @@ func (s *sandbox) writeResolvedFile(resolvedAbs string, data []byte) error {
 	}
 	s.invalidateCommonDirCacheForPath(resolvedAbs)
 	return nil
-}
-
-func (s *sandbox) stageWrite(abs, rel string, data []byte) error {
-	return s.stageWriteWithOriginal(abs, rel, data, nil, false)
-}
-
-func (s *sandbox) stageWriteWithOriginal(abs, rel string, data []byte, origData []byte, hasOrigData bool) error {
-	if err := s.checkWriteAllowedData(abs, rel, data); err != nil {
-		return err
-	}
-	if _, _, err := s.resolvePath(abs); err != nil {
-		return err
-	}
-	cp := make([]byte, len(data))
-	copy(cp, data)
-	return s.stageWriteResolved(abs, rel, cp, origData, hasOrigData)
 }
 
 // stageWriteResolved stages or writes a file whose path was already resolved and
@@ -1776,15 +1756,6 @@ func (s compiledGlobSet) shouldSkipDir(relDir string) bool {
 		}
 	}
 	return false
-}
-
-// matchGlob supports globbing with "**" recursive segments and "{a,b,c}" brace alternation.
-func matchGlob(pattern, relPath string) bool {
-	return compileGlob(pattern).match(relPath)
-}
-
-func matchesAnyGlob(patterns []string, relPath string) bool {
-	return compileGlobSet(patterns).match(relPath)
 }
 
 type walkedFile struct {
@@ -2589,19 +2560,6 @@ func gitDirConfigSources(gitDir, commonDir string) []gitConfigSource {
 		}
 	}
 	return sources
-}
-
-func findGitConfigPaths(startDir, boundaryRoot string) []string {
-	dirs, err := resolveContainedGitDirs(context.Background(), startDir, boundaryRoot, nil)
-	if err != nil || dirs.gitDir == "" {
-		return nil
-	}
-	sources := gitDirConfigSources(dirs.gitDir, dirs.commonDir)
-	paths := make([]string, len(sources))
-	for i, src := range sources {
-		paths[i] = src.path
-	}
-	return paths
 }
 
 func parseGitConfigHeader(line string) (section, subsection, rest string, ok bool) {
@@ -3841,17 +3799,6 @@ func parseSearchCallOpts(vm *goja.Runtime, ctx context.Context, args []goja.Valu
 		}
 	}
 	return res
-}
-
-func (sb *sandbox) scanFilesParallel(files []string, maxCount int, fn func(idx int, rel string, data []byte) int) int {
-	if len(files) == 0 {
-		return 0
-	}
-	entries := make([]walkedFile, len(files))
-	for i, rel := range files {
-		entries[i] = walkedFile{rel: rel}
-	}
-	return sb.scanEntriesParallel(entries, maxCount, fn)
 }
 
 func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn func(idx int, rel string, data []byte) int) int {

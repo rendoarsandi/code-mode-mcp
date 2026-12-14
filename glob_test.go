@@ -72,12 +72,8 @@ func TestCompiledGlobParity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cg := compileGlob(tc.pattern)
 			gotCompiled := cg.match(tc.path)
-			gotWrapper := matchGlob(tc.pattern, tc.path)
 			if gotCompiled != tc.want {
 				t.Errorf("compileGlob(%q).match(%q) = %v, want %v", tc.pattern, tc.path, gotCompiled, tc.want)
-			}
-			if gotWrapper != gotCompiled {
-				t.Errorf("matchGlob(%q, %q) = %v, compileGlob = %v", tc.pattern, tc.path, gotWrapper, gotCompiled)
 			}
 		})
 	}
@@ -189,12 +185,8 @@ func TestCompiledGlobSetParity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			set := compileGlobSet(tc.patterns)
 			gotCompiled := set.match(tc.path)
-			gotWrapper := matchesAnyGlob(tc.patterns, tc.path)
 			if gotCompiled != tc.want {
 				t.Errorf("compileGlobSet(%v).match(%q) = %v, want %v", tc.patterns, tc.path, gotCompiled, tc.want)
-			}
-			if gotWrapper != gotCompiled {
-				t.Errorf("matchesAnyGlob(%v, %q) = %v, compileGlobSet = %v", tc.patterns, tc.path, gotWrapper, gotCompiled)
 			}
 		})
 	}

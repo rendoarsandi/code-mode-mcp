@@ -3665,3 +3665,47 @@ func BenchmarkIsBareGitMetadataWriteGuard_10Staged(b *testing.B) {
 func BenchmarkIsBareGitMetadataWriteGuard_50Staged(b *testing.B) {
 	benchmarkIsBareGitMetadataWriteGuard(b, 50)
 }
+
+func (s *sandbox) isBareGitMetadataWrite(abs string) bool {
+	return s.isBareGitMetadataWriteWithData(abs, nil)
+}
+
+func (s *sandbox) stageWrite(abs, rel string, data []byte) error {
+	return s.stageWriteWithOriginal(abs, rel, data, nil, false)
+}
+
+func (s *sandbox) stageWriteWithOriginal(abs, rel string, data []byte, origData []byte, hasOrigData bool) error {
+	if err := s.checkWriteAllowedData(abs, rel, data); err != nil {
+		return err
+	}
+	if _, _, err := s.resolvePath(abs); err != nil {
+		return err
+	}
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	return s.stageWriteResolved(abs, rel, cp, origData, hasOrigData)
+}
+
+func findGitConfigPaths(startDir, boundaryRoot string) []string {
+	dirs, err := resolveContainedGitDirs(context.Background(), startDir, boundaryRoot, nil)
+	if err != nil || dirs.gitDir == "" {
+		return nil
+	}
+	sources := gitDirConfigSources(dirs.gitDir, dirs.commonDir)
+	paths := make([]string, len(sources))
+	for i, src := range sources {
+		paths[i] = src.path
+	}
+	return paths
+}
+
+func (sb *sandbox) scanFilesParallel(files []string, maxCount int, fn func(idx int, rel string, data []byte) int) int {
+	if len(files) == 0 {
+		return 0
+	}
+	entries := make([]walkedFile, len(files))
+	for i, rel := range files {
+		entries[i] = walkedFile{rel: rel}
+	}
+	return sb.scanEntriesParallel(entries, maxCount, fn)
+}
