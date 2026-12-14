@@ -4,7 +4,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestNativeWorkspaceSymlinkEscapeBlocked(t *testing.T) {
@@ -268,5 +270,194 @@ func TestNativeWorkspaceDirectStructWithSymlinkedRoot(t *testing.T) {
 	globOut, err := ws.Glob("*")
 	if err != nil || !strings.Contains(globOut, "ok.txt") {
 		t.Fatalf("Glob with direct symlinked Root failed: err=%v out=%q", err, globOut)
+	}
+}
+
+func TestNativeWorkspaceFIFOAndNonRegularGuards(t *testing.T) {
+	wsDir := t.TempDir()
+	fifoPath := filepath.Join(wsDir, "pipe.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Skipf("mkfifo not supported: %v", err)
+	}
+	regPath := filepath.Join(wsDir, "regular.txt")
+	if err := os.WriteFile(regPath, []byte("hello regular\nsecond line\n"), 0o644); err != nil {
+		t.Fatalf("write regular.txt: %v", err)
+	}
+	subDir := filepath.Join(wsDir, "subdir")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir subdir: %v", err)
+	}
+	if err := os.Symlink(fifoPath, filepath.Join(wsDir, "fifo_link")); err != nil {
+		t.Fatalf("symlink fifo_link: %v", err)
+	}
+	if err := os.Symlink(regPath, filepath.Join(wsDir, "regular_link.txt")); err != nil {
+		t.Fatalf("symlink regular_link.txt: %v", err)
+	}
+
+	ws, err := NewNativeWorkspace(wsDir)
+	if err != nil {
+		t.Fatalf("NewNativeWorkspace: %v", err)
+	}
+
+	assertPromptNonRegular := func(t *testing.T, op string, fn func() error) {
+		t.Helper()
+		start := time.Now()
+		err := fn()
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatalf("%s: expected non-regular file error, got nil", op)
+		}
+		if !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("%s: expected 'not a regular file' error, got %v", op, err)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("%s: expected prompt return (<500ms), took %v", op, elapsed)
+		}
+	}
+
+	// ReadFile rejects FIFO and symlink-to-FIFO without blocking.
+	assertPromptNonRegular(t, "ReadFile(pipe.fifo)", func() error {
+		_, err := ws.ReadFile("pipe.fifo", 0, 0)
+		return err
+	})
+	assertPromptNonRegular(t, "ReadFile(fifo_link)", func() error {
+		_, err := ws.ReadFile("fifo_link", 0, 0)
+		return err
+	})
+	if _, err := ws.ReadFile("subdir", 0, 0); err == nil || !strings.Contains(err.Error(), "is a directory") {
+		t.Fatalf("ReadFile(subdir): expected 'is a directory', got %v", err)
+	}
+
+	// EditFile rejects FIFO and symlink-to-FIFO without blocking.
+	assertPromptNonRegular(t, "EditFile(pipe.fifo)", func() error {
+		_, err := ws.EditFile("pipe.fifo", "a", "b", false)
+		return err
+	})
+	assertPromptNonRegular(t, "EditFile(fifo_link)", func() error {
+		_, err := ws.EditFile("fifo_link", "a", "b", false)
+		return err
+	})
+
+	// WriteFile rejects FIFO, symlink-to-FIFO, and directory without blocking.
+	assertPromptNonRegular(t, "WriteFile(pipe.fifo)", func() error {
+		_, err := ws.WriteFile("pipe.fifo", "data")
+		return err
+	})
+	assertPromptNonRegular(t, "WriteFile(fifo_link)", func() error {
+		_, err := ws.WriteFile("fifo_link", "data")
+		return err
+	})
+	if _, err := ws.WriteFile("subdir", "data"); err == nil || !strings.Contains(err.Error(), "is a directory") {
+		t.Fatalf("WriteFile(subdir): expected 'is a directory', got %v", err)
+	}
+
+	// Glob skips FIFO and symlink-to-FIFO while keeping regular files and valid symlinks.
+	globOut, err := ws.Glob("**/*")
+	if err != nil {
+		t.Fatalf("Glob: %v", err)
+	}
+	for _, entry := range strings.Split(globOut, "\n") {
+		if entry == "pipe.fifo" || entry == "fifo_link" {
+			t.Fatalf("Glob should skip non-regular entry %q, got:\n%s", entry, globOut)
+		}
+	}
+	if !strings.Contains(globOut, "regular.txt") || !strings.Contains(globOut, "regular_link.txt") {
+		t.Fatalf("Glob missing regular files:\n%s", globOut)
+	}
+
+	// Grep completes promptly, skips FIFOs, and matches regular files.
+	start := time.Now()
+	grepOut, err := ws.Grep("hello regular", "", 50)
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("Grep took too long with FIFO present: %v", elapsed)
+	}
+	if err != nil {
+		t.Fatalf("Grep: %v", err)
+	}
+	if !strings.Contains(grepOut, "regular.txt:1:hello regular") {
+		t.Fatalf("Grep missing expected match:\n%s", grepOut)
+	}
+	if strings.Contains(grepOut, "pipe.fifo") || strings.Contains(grepOut, "fifo_link") {
+		t.Fatalf("Grep should not include FIFO entries:\n%s", grepOut)
+	}
+}
+
+func TestNativeWorkspaceOversizedFileGuards(t *testing.T) {
+	wsDir := t.TempDir()
+	smallPath := filepath.Join(wsDir, "small.txt")
+	if err := os.WriteFile(smallPath, []byte("needle_in_small\n"), 0o644); err != nil {
+		t.Fatalf("write small.txt: %v", err)
+	}
+
+	// Create a sparse file just above maxNativeReadBytes (16 MiB + 1 byte).
+	bigPath := filepath.Join(wsDir, "huge.txt")
+	f, err := os.Create(bigPath)
+	if err != nil {
+		t.Fatalf("create huge.txt: %v", err)
+	}
+	if err := f.Truncate(maxNativeReadBytes + 1); err != nil {
+		_ = f.Close()
+		t.Fatalf("truncate huge.txt: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close huge.txt: %v", err)
+	}
+
+	ws, err := NewNativeWorkspace(wsDir)
+	if err != nil {
+		t.Fatalf("NewNativeWorkspace: %v", err)
+	}
+
+	if _, err := ws.ReadFile("huge.txt", 0, 0); err == nil || !strings.Contains(err.Error(), "exceeds limit") {
+		t.Fatalf("ReadFile(huge.txt): expected size limit error, got %v", err)
+	}
+	if _, err := ws.EditFile("huge.txt", "a", "b", false); err == nil || !strings.Contains(err.Error(), "exceeds limit") {
+		t.Fatalf("EditFile(huge.txt): expected size limit error, got %v", err)
+	}
+
+	// Grep skips oversized files and still matches normal files.
+	grepOut, err := ws.Grep("needle_in_small", "", 50)
+	if err != nil {
+		t.Fatalf("Grep with huge file failed: %v", err)
+	}
+	if !strings.Contains(grepOut, "small.txt:1:needle_in_small") {
+		t.Fatalf("Grep missing small.txt match:\n%s", grepOut)
+	}
+
+	// Direct check of bounded reader with a small custom limit.
+	if _, err := readRegularFileBounded(smallPath, 5); err == nil || !strings.Contains(err.Error(), "exceeds limit") {
+		t.Fatalf("readRegularFileBounded(small.txt, 5): expected size limit error, got %v", err)
+	}
+}
+
+func TestNativeWorkspaceRunCommandOutputCap(t *testing.T) {
+	wsDir := t.TempDir()
+	ws, err := NewNativeWorkspace(wsDir)
+	if err != nil {
+		t.Fatalf("NewNativeWorkspace: %v", err)
+	}
+
+	// Small output is returned without truncation.
+	smallOut, err := ws.RunCommand("printf 'hello world\\n'", 10*time.Second)
+	if err != nil {
+		t.Fatalf("RunCommand(small): %v", err)
+	}
+	if smallOut != "exit 0\nhello world\n" {
+		t.Fatalf("unexpected small output: %q", smallOut)
+	}
+
+	// Large output (> 2 MiB) is capped and includes a truncation notice.
+	largeOut, err := ws.RunCommand("dd if=/dev/zero bs=65536 count=48 2>/dev/null | tr '\\0' 'A'", 15*time.Second)
+	if err != nil {
+		t.Fatalf("RunCommand(large): %v", err)
+	}
+	if !strings.HasPrefix(largeOut, "exit 0\n") {
+		t.Fatalf("expected exit 0 prefix, got %q", largeOut[:min(len(largeOut), 80)])
+	}
+	if !strings.Contains(largeOut, "[output truncated at") {
+		t.Fatalf("expected truncation notice in large output (len=%d)", len(largeOut))
+	}
+	if len(largeOut) > maxNativeCommandOutputBytes+256 {
+		t.Fatalf("expected output length <= %d, got %d", maxNativeCommandOutputBytes+256, len(largeOut))
 	}
 }

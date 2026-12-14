@@ -482,6 +482,7 @@ type sandbox struct {
 	ctx                       context.Context
 	ledger                    *execLedger
 	scratch                   *scratchConsole
+	zipCache                  *zipArchiveCache
 }
 
 func (s *sandbox) ensureTmpDir() (string, error) {
@@ -1036,10 +1037,6 @@ func classifyGitMetadataTarget(baseDir, target string) (isSensitive, isLayout bo
 	return isSensitive, isLayout, first, hasSlash
 }
 
-func (s *sandbox) isBareGitMetadataWrite(abs string) bool {
-	return s.isBareGitMetadataWriteWithData(abs, nil)
-}
-
 func (s *sandbox) isBareGitMetadataWriteWithData(abs string, pendingData []byte) bool {
 	if abs == "" {
 		return false
@@ -1304,11 +1301,13 @@ func (s *sandbox) checkWriteAllowedData(abs, rel string, pendingData []byte) err
 
 func (s *sandbox) invalidateCommittedData() {
 	s.committedData = nil
+	s.closeZipCache()
 }
 
 func (s *sandbox) disableCommittedData() {
 	s.committedDataDisabled = true
 	s.committedData = nil
+	s.closeZipCache()
 }
 
 func (s *sandbox) writeContainedFile(abs string, data []byte) error {
@@ -1333,6 +1332,7 @@ func (s *sandbox) writeContainedFile(abs string, data []byte) error {
 		return err
 	}
 	s.invalidateCommonDirCacheForPath(resolvedAbs)
+	s.invalidateZipCachePath(resolvedAbs)
 	return nil
 }
 
@@ -1340,6 +1340,7 @@ func (s *sandbox) writeResolvedFile(resolvedAbs string, data []byte) error {
 	err := os.WriteFile(resolvedAbs, data, 0644)
 	if err == nil {
 		s.invalidateCommonDirCacheForPath(resolvedAbs)
+		s.invalidateZipCachePath(resolvedAbs)
 		return nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
@@ -1360,23 +1361,8 @@ func (s *sandbox) writeResolvedFile(resolvedAbs string, data []byte) error {
 		return err
 	}
 	s.invalidateCommonDirCacheForPath(resolvedAbs)
+	s.invalidateZipCachePath(resolvedAbs)
 	return nil
-}
-
-func (s *sandbox) stageWrite(abs, rel string, data []byte) error {
-	return s.stageWriteWithOriginal(abs, rel, data, nil, false)
-}
-
-func (s *sandbox) stageWriteWithOriginal(abs, rel string, data []byte, origData []byte, hasOrigData bool) error {
-	if err := s.checkWriteAllowedData(abs, rel, data); err != nil {
-		return err
-	}
-	if _, _, err := s.resolvePath(abs); err != nil {
-		return err
-	}
-	cp := make([]byte, len(data))
-	copy(cp, data)
-	return s.stageWriteResolved(abs, rel, cp, origData, hasOrigData)
 }
 
 // stageWriteResolved stages or writes a file whose path was already resolved and
@@ -1971,15 +1957,6 @@ func (s compiledGlobSet) shouldSkipDir(relDir string) bool {
 		}
 	}
 	return false
-}
-
-// matchGlob supports globbing with "**" recursive segments and "{a,b,c}" brace alternation.
-func matchGlob(pattern, relPath string) bool {
-	return compileGlob(pattern).match(relPath)
-}
-
-func matchesAnyGlob(patterns []string, relPath string) bool {
-	return compileGlobSet(patterns).match(relPath)
 }
 
 type walkedFile struct {
@@ -2784,19 +2761,6 @@ func gitDirConfigSources(gitDir, commonDir string) []gitConfigSource {
 		}
 	}
 	return sources
-}
-
-func findGitConfigPaths(startDir, boundaryRoot string) []string {
-	dirs, err := resolveContainedGitDirs(context.Background(), startDir, boundaryRoot, nil)
-	if err != nil || dirs.gitDir == "" {
-		return nil
-	}
-	sources := gitDirConfigSources(dirs.gitDir, dirs.commonDir)
-	paths := make([]string, len(sources))
-	for i, src := range sources {
-		paths[i] = src.path
-	}
-	return paths
 }
 
 func parseGitConfigHeader(line string) (section, subsection, rest string, ok bool) {
@@ -4038,17 +4002,6 @@ func parseSearchCallOpts(vm *goja.Runtime, ctx context.Context, args []goja.Valu
 	return res
 }
 
-func (sb *sandbox) scanFilesParallel(files []string, maxCount int, fn func(idx int, rel string, data []byte) int) int {
-	if len(files) == 0 {
-		return 0
-	}
-	entries := make([]walkedFile, len(files))
-	for i, rel := range files {
-		entries[i] = walkedFile{rel: rel}
-	}
-	return sb.scanEntriesParallel(entries, maxCount, fn)
-}
-
 func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn func(idx int, rel string, data []byte) int) int {
 	n := len(entries)
 	if n == 0 {
@@ -4290,6 +4243,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 		scratch:         scratch,
 	}
 	defer sb.cleanupTmpDir()
+	defer sb.closeZipCache()
 	defer func() {
 		if sb.allowShell {
 			sb.invalidateGlobalWorkspaceCommonDirCache()
@@ -4777,6 +4731,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				panic(vm.NewTypeError(sig + " requires a string or RegExp as argument 1"))
 			}
 			rawPattern, re := parseRegexArg(vm, call.Arguments[0], sig)
+			matcher := newGrepMatcher(re)
 			opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 200, "maxHits", "max")
 
 			entries, _, err := sb.walkEntries(opts.globPat, 2000, opts.ignore)
@@ -4792,32 +4747,14 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			perFile := make([][]hit, len(entries))
 			skippedLarge := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
 				var local []hit
-				lineIdx := 0
-				rem := data
-				for {
-					nl := bytes.IndexByte(rem, '\n')
-					var lineBytes []byte
-					if nl >= 0 {
-						lineBytes = rem[:nl]
-					} else {
-						lineBytes = rem
+				matcher.scanLines(data, func(lineNum int, lineBytes []byte) bool {
+					trimmed := strings.TrimSpace(string(lineBytes))
+					if len(trimmed) > 200 {
+						trimmed = trimmed[:200] + "..."
 					}
-					if re.Match(lineBytes) {
-						trimmed := strings.TrimSpace(string(lineBytes))
-						if len(trimmed) > 200 {
-							trimmed = trimmed[:200] + "..."
-						}
-						local = append(local, hit{File: rel, Line: lineIdx + 1, Text: trimmed})
-						if len(local) >= opts.maxCount+1 {
-							break
-						}
-					}
-					if nl < 0 {
-						break
-					}
-					rem = rem[nl+1:]
-					lineIdx++
-				}
+					local = append(local, hit{File: rel, Line: lineNum, Text: trimmed})
+					return len(local) < opts.maxCount+1
+				})
 				perFile[idx] = local
 				return len(local)
 			})
@@ -4835,6 +4772,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				panic(vm.NewTypeError(sig + " requires a string or RegExp as argument 1"))
 			}
 			rawPattern, re := parseRegexArg(vm, call.Arguments[0], sig)
+			matcher := newGrepMatcher(re)
 			opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 8, "maxFns", "max")
 			if opts.maxCount > 30 {
 				opts.maxCount = 30
@@ -4864,55 +4802,39 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				var syms []symbolInfo
 				var local []*grepFnEntry
 				var seen map[string]*grepFnEntry
-				lineIdx := 0
-				rem := data
-				for {
-					nl := bytes.IndexByte(rem, '\n')
-					var lineBytes []byte
-					if nl >= 0 {
-						lineBytes = rem[:nl]
-					} else {
-						lineBytes = rem
+				matcher.scanLines(data, func(lineNum int, _ []byte) bool {
+					if lines == nil {
+						text := string(data)
+						lines = strings.Split(text, "\n")
+						syms = extractSymbolsWithText(rel, text, lines)
+						local = make([]*grepFnEntry, 0, 4)
+						seen = make(map[string]*grepFnEntry)
 					}
-					if re.Match(lineBytes) {
-						if lines == nil {
-							text := string(data)
-							lines = strings.Split(text, "\n")
-							syms = extractSymbolsWithText(rel, text, lines)
-							local = make([]*grepFnEntry, 0, 4)
-							seen = make(map[string]*grepFnEntry)
-						}
-						lineNum := lineIdx + 1
-						fn := extractFunctionAtMetaWithSymbols(rel, lines, syms, lineNum, opts.maxLines)
-						key := fmt.Sprintf("%s:%d:%d", rel, fn.StartLine, fn.EndLine)
-						if existing, ok := seen[key]; ok {
-							existing.HitLines = append(existing.HitLines, lineNum)
-						} else {
-							if len(local) >= opts.maxCount+1 {
-								break
-							}
-							entry := &grepFnEntry{
-								Found:     fn.Found,
-								File:      fn.File,
-								Symbol:    fn.Symbol,
-								Receiver:  fn.Receiver,
-								Signature: fn.Signature,
-								StartLine: fn.StartLine,
-								EndLine:   fn.EndLine,
-								HitLines:  []int{lineNum},
-								Truncated: fn.Truncated,
-								Text:      formatFnResultText(lines, fn.StartLine, fn.EndLine),
-							}
-							seen[key] = entry
-							local = append(local, entry)
-						}
+					fn := extractFunctionAtMetaWithSymbols(rel, lines, syms, lineNum, opts.maxLines)
+					key := fmt.Sprintf("%s:%d:%d", rel, fn.StartLine, fn.EndLine)
+					if existing, ok := seen[key]; ok {
+						existing.HitLines = append(existing.HitLines, lineNum)
+						return true
 					}
-					if nl < 0 {
-						break
+					if len(local) >= opts.maxCount+1 {
+						return false
 					}
-					rem = rem[nl+1:]
-					lineIdx++
-				}
+					entry := &grepFnEntry{
+						Found:     fn.Found,
+						File:      fn.File,
+						Symbol:    fn.Symbol,
+						Receiver:  fn.Receiver,
+						Signature: fn.Signature,
+						StartLine: fn.StartLine,
+						EndLine:   fn.EndLine,
+						HitLines:  []int{lineNum},
+						Truncated: fn.Truncated,
+						Text:      formatFnResultText(lines, fn.StartLine, fn.EndLine),
+					}
+					seen[key] = entry
+					local = append(local, entry)
+					return true
+				})
 				perFile[idx] = local
 				return len(local)
 			})
