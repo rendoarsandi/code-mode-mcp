@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -4402,4 +4403,396 @@ func (sb *sandbox) scanFilesParallel(files []string, maxCount int, fn func(idx i
 		entries[i] = walkedFile{rel: rel}
 	}
 	return sb.scanEntriesParallel(entries, maxCount, fn)
+}
+
+func makeGitRepoWithLooseObjects(tb testing.TB, looseCount int) string {
+	tb.Helper()
+	ws := tb.TempDir()
+	runGitCmd := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = ws
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Bench",
+			"GIT_AUTHOR_EMAIL=bench@example.com",
+			"GIT_COMMITTER_NAME=Bench",
+			"GIT_COMMITTER_EMAIL=bench@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			tb.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	runGitCmd("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(ws, "README.md"), []byte("hello\n"), 0644); err != nil {
+		tb.Fatal(err)
+	}
+	runGitCmd("add", "README.md")
+	runGitCmd("commit", "-m", "initial")
+
+	objectsDir := filepath.Join(ws, ".git", "objects")
+	for i := 0; i < 256; i++ {
+		if err := os.MkdirAll(filepath.Join(objectsDir, fmt.Sprintf("%02x", i)), 0755); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	for i := 0; i < looseCount; i++ {
+		fanout := fmt.Sprintf("%02x", i%256)
+		objName := fmt.Sprintf("%038x", i)
+		p := filepath.Join(objectsDir, fanout, objName)
+		if err := os.WriteFile(p, []byte("x"), 0444); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	return ws
+}
+
+func BenchmarkGitMetadataWalk_ResolveContainedGitDirs(b *testing.B) {
+	for _, count := range []int{0, 5120, 25600} {
+		b.Run(fmt.Sprintf("loose_%d", count), func(b *testing.B) {
+			ws := makeGitRepoWithLooseObjects(b, count)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if _, err := resolveContainedGitDirs(context.Background(), ws, ws, nil); err != nil {
+					b.Fatalf("resolveContainedGitDirs failed: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkGitMetadataWalk_CollectOverrides(b *testing.B) {
+	for _, count := range []int{0, 5120, 25600} {
+		b.Run(fmt.Sprintf("loose_%d", count), func(b *testing.B) {
+			ws := makeGitRepoWithLooseObjects(b, count)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if _, err := collectDangerousGitConfigOverrides(context.Background(), ws, ws); err != nil {
+					b.Fatalf("collectDangerousGitConfigOverrides failed: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkGitMetadataWalk_CodeRead4GitCalls(b *testing.B) {
+	const code = `
+git.status();
+git.diff({stat: true});
+git.log(5);
+git.show("HEAD", {stat: true});
+`
+	for _, count := range []int{0, 5120, 25600} {
+		b.Run(fmt.Sprintf("loose_%d", count), func(b *testing.B) {
+			ws := makeGitRepoWithLooseObjects(b, count)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				res := runCodeExec(ExecRequest{
+					Cwd:            ws,
+					ConfiguredRoot: ws,
+					ReadOnly:       true,
+					Code:           code,
+				})
+				if res.Error != "" {
+					b.Fatalf("runCodeExec failed: %s", res.Error)
+				}
+			}
+		})
+	}
+}
+
+func TestGitValidationCacheReuseInCodeRead(t *testing.T) {
+	ws := makeGitRepoWithLooseObjects(t, 0)
+
+	origFn := collectGitConfigOverridesFn
+	var calls atomic.Int64
+	collectGitConfigOverridesFn = func(ctx context.Context, startDir, boundaryRoot string) ([]gitConfigOverride, error) {
+		calls.Add(1)
+		return origFn(ctx, startDir, boundaryRoot)
+	}
+	defer func() { collectGitConfigOverridesFn = origFn }()
+
+	const code = `
+git.status();
+git.diff({stat: true});
+git.log(5);
+git.show("HEAD", {stat: true});
+`
+	res := runCodeExec(ExecRequest{
+		Cwd:            ws,
+		ConfiguredRoot: ws,
+		ReadOnly:       true,
+		Code:           code,
+	})
+	if res.Error != "" {
+		t.Fatalf("first code_read failed: %s", res.Error)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected 4-call code_read script to validate git config once, got %d", got)
+	}
+
+	// A separate MCP invocation must not share the per-invocation cache.
+	res2 := runCodeExec(ExecRequest{
+		Cwd:            ws,
+		ConfiguredRoot: ws,
+		ReadOnly:       true,
+		Code:           `git.status();`,
+	})
+	if res2.Error != "" {
+		t.Fatalf("second code_read failed: %s", res2.Error)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("expected second invocation to re-validate git config (total 2), got %d", got)
+	}
+}
+
+func TestGitValidationCacheInvalidationAndDisablement(t *testing.T) {
+	t.Run("sh_run_invalidates_cache", func(t *testing.T) {
+		ws := makeGitRepoWithLooseObjects(t, 0)
+		origFn := collectGitConfigOverridesFn
+		var calls atomic.Int64
+		collectGitConfigOverridesFn = func(ctx context.Context, startDir, boundaryRoot string) ([]gitConfigOverride, error) {
+			calls.Add(1)
+			return origFn(ctx, startDir, boundaryRoot)
+		}
+		defer func() { collectGitConfigOverridesFn = origFn }()
+
+		allowTrue := true
+		res := runCodeExec(ExecRequest{
+			Cwd:            ws,
+			ConfiguredRoot: ws,
+			AllowShell:     &allowTrue,
+			Code: `
+git.status();
+git.diff({stat: true});
+sh.run("true");
+git.status();
+git.diff({stat: true});
+`,
+		})
+		if res.Error != "" {
+			t.Fatalf("code_exec failed: %s", res.Error)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("expected 2 validations across sh.run invalidation, got %d", got)
+		}
+	})
+
+	t.Run("fs_write_invalidates_cache", func(t *testing.T) {
+		ws := makeGitRepoWithLooseObjects(t, 0)
+		origFn := collectGitConfigOverridesFn
+		var calls atomic.Int64
+		collectGitConfigOverridesFn = func(ctx context.Context, startDir, boundaryRoot string) ([]gitConfigOverride, error) {
+			calls.Add(1)
+			return origFn(ctx, startDir, boundaryRoot)
+		}
+		defer func() { collectGitConfigOverridesFn = origFn }()
+
+		allowTrue := true
+		atomicFalse := false
+		res := runCodeExec(ExecRequest{
+			Cwd:            ws,
+			ConfiguredRoot: ws,
+			AllowShell:     &allowTrue,
+			Atomic:         &atomicFalse,
+			Code: `
+git.status();
+fs.write("note.txt", "hello\n");
+git.status();
+`,
+		})
+		if res.Error != "" {
+			t.Fatalf("code_exec failed: %s", res.Error)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("expected 2 validations across fs.write invalidation, got %d", got)
+		}
+	})
+
+	t.Run("revert_all_and_write_resolved_invalidate_cache", func(t *testing.T) {
+		ws := makeGitRepoWithLooseObjects(t, 0)
+		origFn := collectGitConfigOverridesFn
+		var calls atomic.Int64
+		collectGitConfigOverridesFn = func(ctx context.Context, startDir, boundaryRoot string) ([]gitConfigOverride, error) {
+			calls.Add(1)
+			return origFn(ctx, startDir, boundaryRoot)
+		}
+		defer func() { collectGitConfigOverridesFn = origFn }()
+
+		s := &sandbox{
+			root:            ws,
+			realRoot:        ws,
+			configuredRoot:  ws,
+			allowShell:      true,
+			ctx:             context.Background(),
+			originals:       make(map[string]origFileSnap),
+			absByRel:        make(map[string]string),
+			committedOnDisk: make(map[string]bool),
+			staged:          make(map[string][]byte),
+			netDiffCache:    make(map[string]cachedNetDiff),
+		}
+		if _, err := s.runGit("status", "--short"); err != nil {
+			t.Fatalf("first runGit failed: %v", err)
+		}
+		if _, err := s.runGit("status", "--short"); err != nil {
+			t.Fatalf("second runGit failed: %v", err)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("expected cached validation (1 call), got %d", got)
+		}
+
+		if _, err := s.revertAll(); err != nil {
+			t.Fatalf("revertAll failed: %v", err)
+		}
+		if _, err := s.runGit("status", "--short"); err != nil {
+			t.Fatalf("runGit after revertAll failed: %v", err)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("expected re-validation after revertAll (2 calls), got %d", got)
+		}
+
+		if err := s.writeResolvedFile(filepath.Join(ws, "resolved.txt"), []byte("ok\n")); err != nil {
+			t.Fatalf("writeResolvedFile failed: %v", err)
+		}
+		if _, err := s.runGit("status", "--short"); err != nil {
+			t.Fatalf("runGit after writeResolvedFile failed: %v", err)
+		}
+		if got := calls.Load(); got != 3 {
+			t.Fatalf("expected re-validation after writeResolvedFile (3 calls), got %d", got)
+		}
+	})
+
+	t.Run("sh_spawn_disables_cache", func(t *testing.T) {
+		ws := makeGitRepoWithLooseObjects(t, 0)
+		origFn := collectGitConfigOverridesFn
+		var calls atomic.Int64
+		collectGitConfigOverridesFn = func(ctx context.Context, startDir, boundaryRoot string) ([]gitConfigOverride, error) {
+			calls.Add(1)
+			return origFn(ctx, startDir, boundaryRoot)
+		}
+		defer func() { collectGitConfigOverridesFn = origFn }()
+
+		allowTrue := true
+		res := runCodeExec(ExecRequest{
+			Cwd:            ws,
+			ConfiguredRoot: ws,
+			AllowShell:     &allowTrue,
+			Code: `
+git.status();
+git.diff({stat: true});
+const job = sh.spawn("true");
+git.status();
+git.diff({stat: true});
+git.log(1);
+sh.wait(job.jobId, 5000);
+`,
+		})
+		if res.Error != "" {
+			t.Fatalf("code_exec failed: %s", res.Error)
+		}
+		// 1 validation for the first 2 git calls, then 3 uncached validations after sh.spawn.
+		if got := calls.Load(); got != 4 {
+			t.Fatalf("expected 4 validations (1 before sh.spawn, 3 after), got %d", got)
+		}
+	})
+
+	t.Run("errors_and_canceled_ctx_are_not_cached", func(t *testing.T) {
+		ws := makeGitRepoWithLooseObjects(t, 0)
+		origFn := collectGitConfigOverridesFn
+		var calls atomic.Int64
+		failFirst := true
+		collectGitConfigOverridesFn = func(ctx context.Context, startDir, boundaryRoot string) ([]gitConfigOverride, error) {
+			calls.Add(1)
+			if failFirst {
+				failFirst = false
+				return nil, errors.New("synthetic validation error")
+			}
+			return origFn(ctx, startDir, boundaryRoot)
+		}
+		defer func() { collectGitConfigOverridesFn = origFn }()
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		s := &sandbox{
+			root:           ws,
+			realRoot:       ws,
+			configuredRoot: ws,
+			ctx:            canceledCtx,
+		}
+		if _, err := s.runGit("status", "--short"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got: %v", err)
+		}
+		if len(s.gitValidationCache) != 0 {
+			t.Fatalf("expected empty cache after canceled context")
+		}
+
+		s.ctx = context.Background()
+		if _, err := s.runGit("status", "--short"); err == nil || !strings.Contains(err.Error(), "synthetic validation error") {
+			t.Fatalf("expected synthetic validation error, got: %v", err)
+		}
+		if len(s.gitValidationCache) != 0 {
+			t.Fatalf("expected empty cache after validation error")
+		}
+
+		if _, err := s.runGit("status", "--short"); err != nil {
+			t.Fatalf("expected subsequent runGit to succeed after transient error, got: %v", err)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("expected 2 validation attempts (1 failed + 1 succeeded), got %d", got)
+		}
+	})
+}
+
+func TestGitMetadataUnsortedWalkEdgeCases(t *testing.T) {
+	t.Run("objects_symlink_escape_fails_closed", func(t *testing.T) {
+		outside := t.TempDir()
+		ws := makeGitRepoWithLooseObjects(t, 0)
+		packPath := filepath.Join(ws, ".git", "objects", "pack")
+		if err := os.RemoveAll(packPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, packPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := resolveContainedGitDirs(context.Background(), ws, ws, nil); err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+			t.Fatalf("expected symlink escape error for objects/pack, got: %v", err)
+		}
+	})
+
+	t.Run("objects_regular_file_fanout_and_in_workspace_symlink_allowed", func(t *testing.T) {
+		ws := makeGitRepoWithLooseObjects(t, 0)
+		// Replace objects/00 with a regular file (entry.Type() == 0 fallback path).
+		dir00 := filepath.Join(ws, ".git", "objects", "00")
+		if err := os.RemoveAll(dir00); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dir00, []byte("not-a-dir"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		// Replace objects/01 with an in-workspace symlink to a valid directory.
+		inWsTarget := filepath.Join(ws, "alt-obj-01")
+		if err := os.MkdirAll(inWsTarget, 0755); err != nil {
+			t.Fatal(err)
+		}
+		dir01 := filepath.Join(ws, ".git", "objects", "01")
+		if err := os.RemoveAll(dir01); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(inWsTarget, dir01); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := resolveContainedGitDirs(context.Background(), ws, ws, nil); err != nil {
+			t.Fatalf("expected in-workspace symlink and regular file in objects to succeed, got: %v", err)
+		}
+	})
+
+	t.Run("walk_respects_canceled_context", func(t *testing.T) {
+		ws := makeGitRepoWithLooseObjects(t, 0)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := resolveContainedGitDirs(ctx, ws, ws, nil); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got: %v", err)
+		}
+	})
 }

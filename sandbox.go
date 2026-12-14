@@ -451,38 +451,45 @@ func (c *globalWorkspaceCommonDirCache) reset() {
 
 var globalWorkspaceCommonDirs = newGlobalWorkspaceCommonDirCache(maxGlobalWorkspaceCommonDirCacheEntries, defaultWorkspaceCommonDirCacheTTL)
 
+type gitValidationCacheKey struct {
+	root         string
+	boundaryRoot string
+}
+
 type sandbox struct {
-	root                      string
-	realRoot                  string
-	configuredRoot            string
-	dryRun                    bool
-	readOnly                  bool
-	atomic                    bool
-	diffMode                  string
-	diffBytes                 int
-	allowShell                bool
-	timeout                   time.Duration
-	out                       *boundedBuffer
-	originals                 map[string]origFileSnap
-	originalOrder             []string
-	absByRel                  map[string]string
-	committedOnDisk           map[string]bool
-	committedData             map[string][]byte
-	committedDataDisabled     bool
-	staged                    map[string][]byte
-	stagedOrder               []string
-	stagedOrCommittedLayout   map[string]gitDirLayoutMask
-	stagedCommonDirs          map[string]map[string][]byte
-	committedCommonDirs       map[string]bool
-	commonDirDiskCache        map[string]cachedCommonDirRead
-	workspaceCommonDirs       *workspaceCommonDirCache
-	workspaceCommonDirScanCap int
-	netDiffCache              map[string]cachedNetDiff
-	tmpDir                    string
-	ctx                       context.Context
-	ledger                    *execLedger
-	scratch                   *scratchConsole
-	zipCache                  *zipArchiveCache
+	root                       string
+	realRoot                   string
+	configuredRoot             string
+	dryRun                     bool
+	readOnly                   bool
+	atomic                     bool
+	diffMode                   string
+	diffBytes                  int
+	allowShell                 bool
+	timeout                    time.Duration
+	out                        *boundedBuffer
+	originals                  map[string]origFileSnap
+	originalOrder              []string
+	absByRel                   map[string]string
+	committedOnDisk            map[string]bool
+	committedData              map[string][]byte
+	committedDataDisabled      bool
+	gitValidationCache         map[gitValidationCacheKey][]gitConfigOverride
+	gitValidationCacheDisabled bool
+	staged                     map[string][]byte
+	stagedOrder                []string
+	stagedOrCommittedLayout    map[string]gitDirLayoutMask
+	stagedCommonDirs           map[string]map[string][]byte
+	committedCommonDirs        map[string]bool
+	commonDirDiskCache         map[string]cachedCommonDirRead
+	workspaceCommonDirs        *workspaceCommonDirCache
+	workspaceCommonDirScanCap  int
+	netDiffCache               map[string]cachedNetDiff
+	tmpDir                     string
+	ctx                        context.Context
+	ledger                     *execLedger
+	scratch                    *scratchConsole
+	zipCache                   *zipArchiveCache
 }
 
 func (s *sandbox) ensureTmpDir() (string, error) {
@@ -1280,12 +1287,15 @@ func (s *sandbox) checkWriteAllowedData(abs, rel string, pendingData []byte) err
 
 func (s *sandbox) invalidateCommittedData() {
 	s.committedData = nil
+	s.gitValidationCache = nil
 	s.closeZipCache()
 }
 
 func (s *sandbox) disableCommittedData() {
 	s.committedDataDisabled = true
 	s.committedData = nil
+	s.gitValidationCacheDisabled = true
+	s.gitValidationCache = nil
 	s.closeZipCache()
 }
 
@@ -1312,6 +1322,7 @@ func (s *sandbox) writeContainedFile(abs string, data []byte) error {
 	}
 	s.invalidateCommonDirCacheForPath(resolvedAbs)
 	s.invalidateZipCachePath(resolvedAbs)
+	s.gitValidationCache = nil
 	return nil
 }
 
@@ -1320,6 +1331,7 @@ func (s *sandbox) writeResolvedFile(resolvedAbs string, data []byte) error {
 	if err == nil {
 		s.invalidateCommonDirCacheForPath(resolvedAbs)
 		s.invalidateZipCachePath(resolvedAbs)
+		s.gitValidationCache = nil
 		return nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
@@ -1341,6 +1353,7 @@ func (s *sandbox) writeResolvedFile(resolvedAbs string, data []byte) error {
 	}
 	s.invalidateCommonDirCacheForPath(resolvedAbs)
 	s.invalidateZipCachePath(resolvedAbs)
+	s.gitValidationCache = nil
 	return nil
 }
 
@@ -2753,10 +2766,11 @@ type containedGitDirs struct {
 }
 
 const (
-	maxGitDirHops           = 16
-	maxGitAlternatesDepth   = 8
-	maxGitMetadataWalkDepth = 16
-	maxGitMetadataEntries   = 131072
+	maxGitDirHops               = 16
+	maxGitAlternatesDepth       = 8
+	maxGitMetadataWalkDepth     = 16
+	maxGitMetadataEntries       = 131072
+	gitMetadataReadDirBatchSize = 256
 )
 
 var gitMetadataEntryNames = []string{
@@ -2783,7 +2797,102 @@ func isGitLooseObjectFanoutDir(name string) bool {
 	return len(name) == 2 && isHexDigit(name[0]) && isHexDigit(name[1])
 }
 
+func walkDirEntriesUnsorted(ctx context.Context, dirPath, label string, visitedEntries *int, maxEntries int, fn func(fs.DirEntry) error) error {
+	f, err := os.Open(dirPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("failed to read %s directory %q: %w", label, dirPath, err)
+	}
+	defer f.Close()
+
+	seenInDir := 0
+	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		batchSize := gitMetadataReadDirBatchSize
+		if visitedEntries != nil && maxEntries > 0 {
+			remaining := maxEntries - *visitedEntries
+			if remaining < 0 {
+				return fmt.Errorf("%s entry count exceeds limit (%d) at %q", label, maxEntries, dirPath)
+			}
+			if batchSize > remaining+1 {
+				batchSize = remaining + 1
+			}
+		} else if maxEntries > 0 {
+			remaining := maxEntries - seenInDir
+			if remaining < 0 {
+				return fmt.Errorf("%s entry count exceeds limit (%d) at %q", label, maxEntries, dirPath)
+			}
+			if batchSize > remaining+1 {
+				batchSize = remaining + 1
+			}
+		}
+		entries, rerr := f.ReadDir(batchSize)
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			if errors.Is(rerr, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("failed to read %s directory %q: %w", label, dirPath, rerr)
+		}
+		seenInDir += len(entries)
+		if maxEntries > 0 && seenInDir > maxEntries {
+			return fmt.Errorf("%s entry count exceeds limit (%d) at %q", label, maxEntries, dirPath)
+		}
+		if visitedEntries != nil && maxEntries > 0 && *visitedEntries+len(entries) > maxEntries {
+			return fmt.Errorf("%s entry count exceeds limit (%d) at %q", label, maxEntries, dirPath)
+		}
+		for _, entry := range entries {
+			if err := fn(entry); err != nil {
+				return err
+			}
+		}
+		if errors.Is(rerr, io.EOF) {
+			return nil
+		}
+	}
+}
+
+func walkGitDirContainment(ctx context.Context, dirPath, boundary, label string, nextDepth, maxDepth int, visitedEntries *int, maxEntries int, visitedDirs map[string]bool) error {
+	cleanDir := filepath.Clean(dirPath)
+	if visitedDirs != nil {
+		if visitedDirs[cleanDir] {
+			return nil
+		}
+		visitedDirs[cleanDir] = true
+	}
+	if nextDepth > maxDepth {
+		return fmt.Errorf("%s directory depth exceeds limit (%d) at %q", label, maxDepth, cleanDir)
+	}
+	return walkDirEntriesUnsorted(ctx, cleanDir, label, visitedEntries, maxEntries, func(entry fs.DirEntry) error {
+		typ := entry.Type()
+		if typ.IsRegular() {
+			if visitedEntries != nil {
+				*visitedEntries++
+				if maxEntries > 0 && *visitedEntries > maxEntries {
+					return fmt.Errorf("%s entry count exceeds limit (%d) at %q", label, maxEntries, cleanDir)
+				}
+			}
+			return nil
+		}
+		child := filepath.Join(cleanDir, entry.Name())
+		childKnownType := fs.FileMode(0)
+		if typ&fs.ModeDir != 0 || typ&fs.ModeSymlink != 0 {
+			childKnownType = typ
+		}
+		return validateGitPathContainmentWithType(ctx, child, childKnownType, boundary, label, nextDepth, maxDepth, visitedEntries, maxEntries, visitedDirs)
+	})
+}
+
 func validateGitPathContainment(ctx context.Context, targetPath, boundary, label string, depth, maxDepth int, visitedEntries *int, maxEntries int, visitedDirs map[string]bool) error {
+	return validateGitPathContainmentWithType(ctx, targetPath, 0, boundary, label, depth, maxDepth, visitedEntries, maxEntries, visitedDirs)
+}
+
+func validateGitPathContainmentWithType(ctx context.Context, targetPath string, knownType fs.FileMode, boundary, label string, depth, maxDepth int, visitedEntries *int, maxEntries int, visitedDirs map[string]bool) error {
 	if boundary == "" {
 		return nil
 	}
@@ -2799,54 +2908,19 @@ func validateGitPathContainment(ctx context.Context, targetPath, boundary, label
 		}
 	}
 
-	info, err := os.Lstat(targetPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return fmt.Errorf("failed to stat %s %q: %w", label, targetPath, err)
-	}
-
-	walkDir := func(dirPath string, nextDepth int) error {
-		cleanDir := filepath.Clean(dirPath)
-		if visitedDirs != nil {
-			if visitedDirs[cleanDir] {
+	mode := knownType
+	if mode == 0 {
+		info, err := os.Lstat(targetPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
 				return nil
 			}
-			visitedDirs[cleanDir] = true
+			return fmt.Errorf("failed to stat %s %q: %w", label, targetPath, err)
 		}
-		if nextDepth > maxDepth {
-			return fmt.Errorf("%s directory depth exceeds limit (%d) at %q", label, maxDepth, cleanDir)
-		}
-		entries, rerr := os.ReadDir(cleanDir)
-		if rerr != nil {
-			if errors.Is(rerr, os.ErrNotExist) {
-				return nil
-			}
-			return fmt.Errorf("failed to read %s directory %q: %w", label, cleanDir, rerr)
-		}
-		if visitedEntries != nil && maxEntries > 0 && *visitedEntries+len(entries) > maxEntries {
-			return fmt.Errorf("%s entry count exceeds limit (%d) at %q", label, maxEntries, cleanDir)
-		}
-		for _, entry := range entries {
-			if entry.Type().IsRegular() {
-				if visitedEntries != nil {
-					*visitedEntries++
-					if maxEntries > 0 && *visitedEntries > maxEntries {
-						return fmt.Errorf("%s entry count exceeds limit (%d) at %q", label, maxEntries, cleanDir)
-					}
-				}
-				continue
-			}
-			child := filepath.Join(cleanDir, entry.Name())
-			if err := validateGitPathContainment(ctx, child, boundary, label, nextDepth, maxDepth, visitedEntries, maxEntries, visitedDirs); err != nil {
-				return err
-			}
-		}
-		return nil
+		mode = info.Mode()
 	}
 
-	if info.Mode()&os.ModeSymlink != 0 {
+	if mode&os.ModeSymlink != 0 {
 		resolved, rerr := safepath.ResolveCanonicalPath(targetPath)
 		if rerr != nil {
 			return fmt.Errorf("failed to resolve %s %q: %w", label, targetPath, rerr)
@@ -2862,13 +2936,13 @@ func validateGitPathContainment(ctx context.Context, targetPath, boundary, label
 			return fmt.Errorf("failed to stat %s target %q: %w", label, resolved, serr)
 		}
 		if targetInfo.IsDir() {
-			return walkDir(resolved, depth+1)
+			return walkGitDirContainment(ctx, resolved, boundary, label, depth+1, maxDepth, visitedEntries, maxEntries, visitedDirs)
 		}
 		return nil
 	}
 
-	if info.IsDir() {
-		return walkDir(targetPath, depth+1)
+	if mode.IsDir() {
+		return walkGitDirContainment(ctx, targetPath, boundary, label, depth+1, maxDepth, visitedEntries, maxEntries, visitedDirs)
 	}
 	return nil
 }
@@ -2905,27 +2979,19 @@ func validateGitObjectsDirEntries(ctx context.Context, objectsDir, boundary stri
 	if !info.IsDir() {
 		return fmt.Errorf("git objects path %q is not a directory", objectsDir)
 	}
-	entries, err := os.ReadDir(objectsDir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return fmt.Errorf("failed to read git objects directory %q: %w", objectsDir, err)
-	}
-	if visitedEntries != nil && maxGitMetadataEntries > 0 && *visitedEntries+len(entries) > maxGitMetadataEntries {
-		return fmt.Errorf("git objects entry count exceeds limit (%d) at %q", maxGitMetadataEntries, objectsDir)
-	}
-	for _, entry := range entries {
+	return walkDirEntriesUnsorted(ctx, objectsDir, "git objects", visitedEntries, maxGitMetadataEntries, func(entry fs.DirEntry) error {
 		name := entry.Name()
 		if name != "pack" && name != "info" && !isGitLooseObjectFanoutDir(name) {
-			continue
+			return nil
 		}
 		childPath := filepath.Join(objectsDir, name)
-		if err := validateGitPathContainment(ctx, childPath, boundary, "git objects path", 0, maxGitMetadataWalkDepth, visitedEntries, maxGitMetadataEntries, visitedDirs); err != nil {
-			return err
+		typ := entry.Type()
+		childKnownType := fs.FileMode(0)
+		if typ&fs.ModeDir != 0 || typ&fs.ModeSymlink != 0 {
+			childKnownType = typ
 		}
-	}
-	return nil
+		return validateGitPathContainmentWithType(ctx, childPath, childKnownType, boundary, "git objects path", 0, maxGitMetadataWalkDepth, visitedEntries, maxGitMetadataEntries, visitedDirs)
+	})
 }
 
 func firstTrimmedLine(data []byte) string {
@@ -3664,11 +3730,41 @@ func scanDangerousGitConfigSources(ctx context.Context, cfgSources []gitConfigSo
 	return overrides, nil
 }
 
+var collectGitConfigOverridesFn = collectDangerousGitConfigOverrides
+
 func (s *sandbox) gitBoundaryRoot() string {
 	if s.configuredRoot != "" {
 		return s.configuredRoot
 	}
 	return s.root
+}
+
+func (s *sandbox) getValidatedGitConfigOverrides(boundaryRoot string) ([]gitConfigOverride, error) {
+	if s.ctx != nil {
+		if err := s.ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	key := gitValidationCacheKey{
+		root:         s.root,
+		boundaryRoot: boundaryRoot,
+	}
+	if !s.gitValidationCacheDisabled && s.gitValidationCache != nil {
+		if cached, ok := s.gitValidationCache[key]; ok {
+			return cached, nil
+		}
+	}
+	overrides, err := collectGitConfigOverridesFn(s.ctx, s.root, boundaryRoot)
+	if err != nil {
+		return nil, err
+	}
+	if !s.gitValidationCacheDisabled {
+		if s.gitValidationCache == nil {
+			s.gitValidationCache = make(map[gitValidationCacheKey][]gitConfigOverride, 1)
+		}
+		s.gitValidationCache[key] = overrides
+	}
+	return overrides, nil
 }
 
 func (s *sandbox) runGit(args ...string) (string, error) {
@@ -3711,7 +3807,7 @@ func (s *sandbox) runGitWithLimit(maxLines int, args ...string) (string, bool, e
 			ceilingDir = parent
 		}
 	}
-	dynOverrides, err := collectDangerousGitConfigOverrides(s.ctx, s.root, boundaryRoot)
+	dynOverrides, err := s.getValidatedGitConfigOverrides(boundaryRoot)
 	if err != nil {
 		return "", false, err
 	}
@@ -3969,7 +4065,11 @@ func (s *sandbox) execShellWithDetach(cmdStr, stdinStr string, detachAfterMs int
 			return false, nil, -1, "", "", false, err
 		}
 		s.invalidateCommittedData()
-		return globalJobs.RunWithDetach(s.ctx, s.root, cmdStr, stdinStr, detachAfterMs)
+		detached, job, code, stdout, stderr, timedOut, err = globalJobs.RunWithDetach(s.ctx, s.root, cmdStr, stdinStr, detachAfterMs)
+		if detached {
+			s.disableCommittedData()
+		}
+		return detached, job, code, stdout, stderr, timedOut, err
 	}
 	code, stdout, stderr, timedOut, err = s.runShellCommand(cmdStr, stdinStr)
 	return false, nil, code, stdout, stderr, timedOut, err
