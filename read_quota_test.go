@@ -29,16 +29,6 @@ func TestExecLedgerReadBudget(t *testing.T) {
 	if got := l.remainingReadBytes(); got != maxReadBytesPerExec {
 		t.Fatalf("initial remainingReadBytes = %d, want %d", got, maxReadBytesPerExec)
 	}
-	if err := l.checkReadBudget(maxReadBytesPerExec); err != nil {
-		t.Fatalf("checkReadBudget(exact) failed: %v", err)
-	}
-	if err := l.checkReadBudget(maxReadBytesPerExec + 1); err == nil {
-		t.Fatalf("checkReadBudget(exact+1) expected error, got nil")
-	}
-	// checkReadBudget must not consume quota.
-	if got := l.remainingReadBytes(); got != maxReadBytesPerExec {
-		t.Fatalf("remainingReadBytes mutated by checkReadBudget: got %d", got)
-	}
 
 	if err := l.recordReadBytes(10 << 20); err != nil {
 		t.Fatalf("recordReadBytes(10MiB) failed: %v", err)
@@ -54,17 +44,11 @@ func TestExecLedgerReadBudget(t *testing.T) {
 	if got := l.remainingReadBytes(); got != 0 {
 		t.Fatalf("remainingReadBytes after overflow = %d, want 0", got)
 	}
-	if err := l.checkReadBudget(1); err == nil {
-		t.Fatalf("checkReadBudget(1) after exhaustion expected error")
-	}
 
 	// Nil ledger still enforces per-call maxReadBytesPerExec cap.
 	var nilLedger *execLedger
 	if got := nilLedger.remainingReadBytes(); got != maxReadBytesPerExec {
 		t.Fatalf("nil remainingReadBytes = %d, want %d", got, maxReadBytesPerExec)
-	}
-	if err := nilLedger.checkReadBudget(maxReadBytesPerExec + 1); err == nil {
-		t.Fatalf("nil checkReadBudget(max+1) expected error")
 	}
 	if err := nilLedger.recordReadBytes(maxReadBytesPerExec + 1); err == nil {
 		t.Fatalf("nil recordReadBytes(max+1) expected error")

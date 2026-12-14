@@ -1,0 +1,731 @@
+package main
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func referenceZipReadLineSlice(text string, startLine, endLine int) string {
+	lines := strings.Split(text, "\n")
+	if startLine < 1 {
+		startLine = 1
+	}
+	if endLine <= 0 || endLine > len(lines) {
+		endLine = len(lines)
+	}
+	if startLine > endLine {
+		return ""
+	}
+	return strings.Join(lines[startLine-1:endLine], "\n")
+}
+
+func makeZipBytes(tb testing.TB, entries []zipTestEntry) []byte {
+	tb.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, e := range entries {
+		if e.isDir {
+			name := e.name
+			if !strings.HasSuffix(name, "/") {
+				name += "/"
+			}
+			if _, err := zw.Create(name); err != nil {
+				tb.Fatalf("create dir %s: %v", name, err)
+			}
+			continue
+		}
+		w, err := zw.Create(e.name)
+		if err != nil {
+			tb.Fatalf("create entry %s: %v", e.name, err)
+		}
+		if _, err := w.Write(e.data); err != nil {
+			tb.Fatalf("write entry %s: %v", e.name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		tb.Fatalf("close zip writer: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestZipReadLineRangeParityWithStringsSplit(t *testing.T) {
+	longLine160K := strings.Repeat("L", 160*1024)
+	exactBuf32K := strings.Repeat("B", readRangeBufSize)
+
+	fixtures := []struct {
+		name    string
+		content string
+	}{
+		{name: "empty.txt", content: ""},
+		{name: "single_nl.txt", content: "\n"},
+		{name: "two_nl.txt", content: "\n\n"},
+		{name: "single_no_nl.txt", content: "hello"},
+		{name: "single_with_nl.txt", content: "hello\n"},
+		{name: "lf_no_trailing.txt", content: "a\nb\nc"},
+		{name: "lf_with_trailing.txt", content: "a\nb\nc\n"},
+		{name: "crlf_with_trailing.txt", content: "alpha\r\nbeta\r\ngamma\r\n"},
+		{name: "crlf_no_trailing.txt", content: "alpha\r\nbeta\r\ngamma\r"},
+		{name: "mixed_cr_lf.txt", content: "a\rb\n\r\nc\r"},
+		{name: "long_collected.txt", content: "head\n" + longLine160K + "\ntail\n"},
+		{name: "long_skipped.txt", content: longLine160K + "\nsecond\nthird"},
+		{name: "long_no_trailing.txt", content: "pre\n" + longLine160K},
+		{name: "exact_32k_no_nl.txt", content: exactBuf32K},
+		{name: "exact_32k_with_nl.txt", content: exactBuf32K + "\n"},
+	}
+
+	ws := t.TempDir()
+	zipPath := filepath.Join(ws, "parity.zip")
+	entries := make([]zipTestEntry, 0, len(fixtures))
+	for _, fx := range fixtures {
+		entries = append(entries, zipTestEntry{name: fx.name, data: []byte(fx.content)})
+	}
+	writeTestZip(t, zipPath, entries)
+
+	type rangeCase struct {
+		name   string
+		start  int
+		end    int
+		jsArgs string
+	}
+	ranges := []rangeCase{
+		{name: "first_line", start: 1, end: 1, jsArgs: ", 1, 1"},
+		{name: "lines_1_2", start: 1, end: 2, jsArgs: ", 1, 2"},
+		{name: "lines_2_3", start: 2, end: 3, jsArgs: ", 2, 3"},
+		{name: "lines_2_4", start: 2, end: 4, jsArgs: ", 2, 4"},
+		{name: "from_2_eof", start: 2, end: 0, jsArgs: ", 2"},
+		{name: "end_zero_eof", start: 2, end: 0, jsArgs: ", 2, 0"},
+		{name: "end_neg_eof", start: 2, end: -5, jsArgs: ", 2, -5"},
+		{name: "start_neg_clamped", start: -5, end: 2, jsArgs: ", -5, 2"},
+		{name: "start_zero_clamped", start: 0, end: 100, jsArgs: ", 0, 100"},
+		{name: "past_eof", start: 10, end: 20, jsArgs: ", 10, 20"},
+		{name: "inverted_3_2", start: 3, end: 2, jsArgs: ", 3, 2"},
+		{name: "opts_obj", start: 1, end: 2, jsArgs: ", { startLine: 1, endLine: 2, encoding: 'utf-8' }"},
+		{name: "opts_end_zero", start: 2, end: 0, jsArgs: ", { startLine: 2, endLine: 0 }"},
+		{name: "opts_inverted", start: 4, end: 2, jsArgs: ", { startLine: 4, endLine: 2 }"},
+	}
+
+	for _, fx := range fixtures {
+		t.Run(fx.name, func(t *testing.T) {
+			for _, rc := range ranges {
+				want := referenceZipReadLineSlice(fx.content, rc.start, rc.end)
+				res := runCodeExec(ExecRequest{
+					Cwd:      ws,
+					ReadOnly: true,
+					Code:     fmt.Sprintf(`zip.read("parity.zip", %q%s)`, fx.name, rc.jsArgs),
+				})
+				if res.Error != "" {
+					t.Fatalf("%s/%s unexpected error: %s", fx.name, rc.name, res.Error)
+				}
+				got, _ := res.Result.(string)
+				if got != want {
+					t.Fatalf("%s/%s: got len=%d %q, want len=%d %q",
+						fx.name, rc.name, len(got), previewShort(got), len(want), previewShort(want))
+				}
+			}
+		})
+	}
+
+	// Verify base64 and hex encodings keep full-entry reads even if startLine/endLine are passed.
+	t.Run("binary_encodings_full_entry", func(t *testing.T) {
+		raw := "alpha\r\nbeta\r\ngamma\r\n"
+		res := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: true,
+			Code: `({
+				b64: zip.read("parity.zip", "crlf_with_trailing.txt", { startLine: 1, endLine: 1, encoding: "base64" }),
+				hex: zip.read("parity.zip", "crlf_with_trailing.txt", { startLine: 1, endLine: 1, encoding: "hex" }),
+				full: zip.read("parity.zip", "crlf_with_trailing.txt"),
+			})`,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		m := res.Result.(map[string]any)
+		if m["b64"] != base64.StdEncoding.EncodeToString([]byte(raw)) {
+			t.Fatalf("base64 mismatch: got %v", m["b64"])
+		}
+		if m["hex"] != hex.EncodeToString([]byte(raw)) {
+			t.Fatalf("hex mismatch: got %v", m["hex"])
+		}
+		if m["full"] != raw {
+			t.Fatalf("full mismatch: got %q, want %q", m["full"], raw)
+		}
+	})
+}
+
+func make3MiBLinesZip(tb testing.TB, dir, name string) (string, string) {
+	tb.Helper()
+	const targetBytes = 3 * 1024 * 1024
+	var buf bytes.Buffer
+	buf.Grow(targetBytes + 128)
+	var first50 []string
+	lineIdx := 1
+	for buf.Len() < targetBytes {
+		line := fmt.Sprintf("line %06d: the quick brown fox jumps over the lazy dog 0123456789abcdef0123456789abcdef", lineIdx)
+		if lineIdx <= 50 {
+			first50 = append(first50, line)
+		}
+		buf.WriteString(line)
+		buf.WriteByte('\n')
+		lineIdx++
+	}
+	zipPath := filepath.Join(dir, name)
+	writeTestZip(tb, zipPath, []zipTestEntry{
+		{name: "large.log", data: buf.Bytes()},
+	})
+	return zipPath, strings.Join(first50, "\n")
+}
+
+func TestZipReadLineRangeQuotaAndLoop(t *testing.T) {
+	ws := t.TempDir()
+	zipPath, wantFirst50 := make3MiBLinesZip(t, ws, "big.zip")
+
+	// 1. Direct ledger measurement: lines 1..50 of a 3 MiB entry must charge < 128 KiB.
+	zr, f, _, err := openZipReader(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	ledger := newExecLedger()
+	lines, exceeded, err := readZipLineRange(zr.File[0], context.Background(), ledger, defaultZipMaxReadBytes, 1, 50, true)
+	if err != nil || exceeded {
+		t.Fatalf("readZipLineRange failed: exceeded=%v err=%v", exceeded, err)
+	}
+	if got := strings.Join(lines, "\n"); got != wantFirst50 {
+		t.Fatalf("first 50 lines mismatch: got len=%d, want len=%d", len(got), len(wantFirst50))
+	}
+	if ledger.fileReadBytes <= 0 || ledger.fileReadBytes >= 128*1024 {
+		t.Fatalf("expected ledger.fileReadBytes in (0, 128 KiB), got %d", ledger.fileReadBytes)
+	}
+
+	// 2. Repeated 30x in a single invocation (90 MiB uncompressed total > 64 MiB quota if unstreamed).
+	res := runCodeExec(ExecRequest{
+		Cwd:      ws,
+		ReadOnly: true,
+		Code: `
+			var last = "";
+			for (var i = 0; i < 30; i++) {
+				last = zip.read("big.zip", "large.log", 1, 50);
+			}
+			last;
+		`,
+	})
+	if res.Error != "" {
+		t.Fatalf("expected 30x line-sliced zip.read loop to succeed under quota, got: %s", res.Error)
+	}
+	if got, _ := res.Result.(string); got != wantFirst50 {
+		t.Fatalf("loop result mismatch: got len=%d, want len=%d", len(got), len(wantFirst50))
+	}
+}
+
+func makeForgedSizeZip(tb testing.TB, path string, entries []zipTestEntry, forgedSize uint32) {
+	tb.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, e := range entries {
+		w, err := zw.CreateHeader(&zip.FileHeader{
+			Name:   e.name,
+			Method: zip.Deflate,
+		})
+		if err != nil {
+			tb.Fatal(err)
+		}
+		if _, err := w.Write(e.data); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		tb.Fatal(err)
+	}
+
+	raw := buf.Bytes()
+	cdSig := []byte{0x50, 0x4b, 0x01, 0x02}
+	patched := 0
+	for off := 0; off+28 <= len(raw); {
+		idx := bytes.Index(raw[off:], cdSig)
+		if idx < 0 {
+			break
+		}
+		pos := off + idx
+		binary.LittleEndian.PutUint32(raw[pos+24:pos+28], forgedSize)
+		patched++
+		off = pos + 4
+	}
+	if patched != len(entries) {
+		tb.Fatalf("expected to patch %d headers, patched %d", len(entries), patched)
+	}
+	if err := os.WriteFile(path, raw, 0644); err != nil {
+		tb.Fatal(err)
+	}
+}
+
+func TestZipReadForgedHeaderLineSliceAndFull(t *testing.T) {
+	ws := t.TempDir()
+	zipPath := filepath.Join(ws, "forged_slice.zip")
+
+	// 4 MiB + 1024 bytes of single-line 'a's, and 4 MiB + 1024 bytes of multi-line text.
+	singleLine := bytes.Repeat([]byte("a"), defaultZipMaxReadBytes+1024)
+	multiLine := bytes.Repeat([]byte("0123456789abcde\n"), (defaultZipMaxReadBytes+1024)/16)
+
+	makeForgedSizeZip(t, zipPath, []zipTestEntry{
+		{name: "single.txt", data: singleLine},
+		{name: "multi.txt", data: multiLine},
+	}, uint32(defaultZipMaxReadBytes))
+
+	t.Run("line_slice_exceeds_maxBytes_direct", func(t *testing.T) {
+		// Verify zipMaxBytesReader enforces maxBytes and charges ledger on streaming line reads.
+		normalZip := filepath.Join(ws, "normal_big.zip")
+		writeTestZip(t, normalZip, []zipTestEntry{
+			{name: "single.txt", data: bytes.Repeat([]byte("a"), 200*1024)},
+			{name: "multi.txt", data: bytes.Repeat([]byte("0123456789abcde\n"), 12800)},
+		})
+		zr, f, _, err := openZipReader(normalZip)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+
+		for _, idx := range []int{0, 1} {
+			ledger := newExecLedger()
+			_, exceeded, err := readZipLineRange(zr.File[idx], context.Background(), ledger, 64*1024, 1, 100000, true)
+			if err != nil || !exceeded {
+				t.Fatalf("entry %d: expected exceeded=true err=nil, got exceeded=%v err=%v", idx, exceeded, err)
+			}
+			if ledger.fileReadBytes != 64*1024+1 {
+				t.Fatalf("entry %d: expected ledger.fileReadBytes=%d, got %d", idx, 64*1024+1, ledger.fileReadBytes)
+			}
+		}
+	})
+
+	t.Run("forged_header_errors_on_line_slice_and_full", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			code string
+		}{
+			{"single_line_1_1", `zip.read("forged_slice.zip", "single.txt", 1, 1)`},
+			{"multi_line_to_eof", `zip.read("forged_slice.zip", "multi.txt", 1)`},
+			{"full_read", `zip.read("forged_slice.zip", "single.txt")`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				res := runCodeExec(ExecRequest{
+					Cwd:      ws,
+					ReadOnly: true,
+					Code:     tc.code,
+				})
+				if res.Error == "" {
+					t.Fatalf("%s: expected error on forged entry, got result=%v", tc.name, res.Result)
+				}
+			})
+		}
+	})
+
+	t.Run("repeated_line_slice_charges_quota", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: true,
+			Code: `
+				for (var i = 0; i < 20; i++) {
+					try {
+						zip.read("forged_slice.zip", "single.txt", 1, 1);
+					} catch (e) {
+						if (String(e).indexOf("file read byte quota exceeded") !== -1) {
+							throw e;
+						}
+					}
+				}
+			`,
+		})
+		if res.Error == "" || !strings.Contains(res.Error, "file read byte quota exceeded") {
+			t.Fatalf("expected file read byte quota exceeded on forged line-sliced zip.read, got: %+v", res)
+		}
+	})
+}
+
+func TestZipCacheLazyIndexFirstMatchOrder(t *testing.T) {
+	ws := t.TempDir()
+	zipPath := filepath.Join(ws, "dup.zip")
+
+	// Write duplicate entries and prefixed entries manually.
+	f, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	for _, e := range []zipTestEntry{
+		{name: "./dir/dup.txt", data: []byte("first_dot_slash")},
+		{name: "dir/dup.txt", data: []byte("exact_match")},
+		{name: "dir/dup.txt", data: []byte("second_exact")},
+		{name: "/abs/file.txt", data: []byte("leading_slash")},
+	} {
+		w, err := zw.Create(e.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(e.data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cache := newZipArchiveCache(4)
+	defer cache.closeAll()
+
+	za, err := cache.get(zipPath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if za.indexed {
+		t.Fatalf("expected index to be built lazily, but indexed=true immediately after get")
+	}
+
+	queries := []string{
+		"dir/dup.txt",
+		"./dir/dup.txt",
+		"/dir/dup.txt",
+		"abs/file.txt",
+		"/abs/file.txt",
+		"missing.txt",
+	}
+	for _, q := range queries {
+		got := za.findEntry(q)
+		want := findZipEntry(za.reader, q)
+		if got != want {
+			t.Fatalf("findEntry(%q) = %v, want %v (same *zip.File pointer)", q, got, want)
+		}
+	}
+	if !za.indexed {
+		t.Fatalf("expected indexed=true after findEntry")
+	}
+}
+
+func TestZipCacheLRUEvictionClosesHandles(t *testing.T) {
+	ws := t.TempDir()
+	paths := make([]string, 12)
+	for i := range paths {
+		p := filepath.Join(ws, fmt.Sprintf("arch_%02d.zip", i))
+		writeTestZip(t, p, []zipTestEntry{
+			{name: "id.txt", data: []byte(fmt.Sprintf("archive-%02d\n", i))},
+		})
+		paths[i] = p
+	}
+
+	// 1. Direct LRU eviction test: verify evicted *os.File is closed and cap is respected.
+	cache := newZipArchiveCache(3)
+	a0, err := cache.get(paths[0], false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f0 := a0.file
+
+	a1, err := cache.get(paths[1], false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f1 := a1.file
+
+	if _, err := cache.get(paths[2], false); err != nil {
+		t.Fatal(err)
+	}
+	// Promote paths[0] to MRU so paths[1] becomes LRU.
+	if got, err := cache.get(paths[0], false); err != nil || got != a0 {
+		t.Fatalf("expected cache hit for paths[0], got %v err=%v", got, err)
+	}
+
+	// Opening paths[3] should evict paths[1] (LRU) and close f1, keeping f0 open.
+	if _, err := cache.get(paths[3], false); err != nil {
+		t.Fatal(err)
+	}
+	if len(cache.entries) != 3 {
+		t.Fatalf("expected 3 cached entries, got %d", len(cache.entries))
+	}
+	if _, err := f1.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("expected evicted handle f1 to be closed, got err=%v", err)
+	}
+	if _, err := f0.Stat(); err != nil {
+		t.Fatalf("expected promoted handle f0 to remain open, got err=%v", err)
+	}
+
+	cache.closeAll()
+	if _, err := f0.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("expected f0 to be closed after closeAll, got err=%v", err)
+	}
+
+	// 2. End-to-end runCodeExec opening 12 archives (> maxCachedZipArchives=8) and re-reading.
+	res := runCodeExec(ExecRequest{
+		Cwd:      ws,
+		ReadOnly: true,
+		Code: `
+			var out = [];
+			for (var i = 0; i < 12; i++) {
+				var name = "arch_" + (i < 10 ? "0" + i : "" + i) + ".zip";
+				out.push(zip.read(name, "id.txt", 1, 1));
+			}
+			out.push(zip.read("arch_00.zip", "id.txt", 1, 1));
+			out.join(",");
+		`,
+	})
+	if res.Error != "" {
+		t.Fatalf("multi-archive runCodeExec failed: %s", res.Error)
+	}
+	want := "archive-00,archive-01,archive-02,archive-03,archive-04,archive-05,archive-06,archive-07,archive-08,archive-09,archive-10,archive-11,archive-00"
+	if got, _ := res.Result.(string); got != want {
+		t.Fatalf("multi-archive result mismatch: got %q, want %q", got, want)
+	}
+}
+
+func TestZipCacheMutationInvalidationInCodeExec(t *testing.T) {
+	t.Run("sh_run_replaces_zip", func(t *testing.T) {
+		ws := t.TempDir()
+		writeTestZip(t, filepath.Join(ws, "live.zip"), []zipTestEntry{
+			{name: "ver.txt", data: []byte("version-1\n")},
+		})
+		writeTestZip(t, filepath.Join(ws, "replacement.zip"), []zipTestEntry{
+			{name: "ver.txt", data: []byte("version-2\n")},
+		})
+
+		allowShell := true
+		res := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &allowShell,
+			Code: `
+				var before = zip.read("live.zip", "ver.txt", 1, 1);
+				sh.run("cp replacement.zip live.zip");
+				var after = zip.read("live.zip", "ver.txt", 1, 1);
+				before + "->" + after;
+			`,
+		})
+		if res.Error != "" {
+			t.Fatalf("sh.run replacement failed: %s", res.Error)
+		}
+		if got, _ := res.Result.(string); got != "version-1->version-2" {
+			t.Fatalf("expected version-1->version-2, got %q", got)
+		}
+	})
+
+	t.Run("fs_write_commit_and_revert", func(t *testing.T) {
+		ws := t.TempDir()
+		v1 := makeZipBytes(t, []zipTestEntry{{name: "ver.txt", data: []byte("v1\n")}})
+		v2 := makeZipBytes(t, []zipTestEntry{{name: "ver.txt", data: []byte("v2\n")}})
+		if err := os.WriteFile(filepath.Join(ws, "mut.zip"), v1, 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Use sandbox directly to test write + commit + revert invalidation cleanly with binary zip bytes.
+		realRoot, err := filepath.EvalSymlinks(ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sb := &sandbox{
+			root:            ws,
+			realRoot:        realRoot,
+			atomic:          true,
+			originals:       make(map[string]origFileSnap),
+			absByRel:        make(map[string]string),
+			committedOnDisk: make(map[string]bool),
+			committedData:   make(map[string][]byte),
+			staged:          make(map[string][]byte),
+			netDiffCache:    make(map[string]cachedNetDiff),
+			ctx:             context.Background(),
+			ledger:          newExecLedger(),
+		}
+		defer sb.closeZipCache()
+
+		absZip := filepath.Join(realRoot, "mut.zip")
+		readVer := func() string {
+			za, err := sb.getZipArchive(absZip)
+			if err != nil {
+				t.Fatalf("getZipArchive: %v", err)
+			}
+			lines, _, err := readZipLineRange(za.findEntry("ver.txt"), sb.ctx, sb.ledger, defaultZipMaxReadBytes, 1, 1, true)
+			if err != nil {
+				t.Fatalf("readZipLineRange: %v", err)
+			}
+			return strings.Join(lines, "\n")
+		}
+
+		if got := readVer(); got != "v1" {
+			t.Fatalf("initial read: got %q, want v1", got)
+		}
+		if err := sb.stageWrite(absZip, "mut.zip", v2); err != nil {
+			t.Fatalf("stageWrite: %v", err)
+		}
+		if err := sb.commitStaged(); err != nil {
+			t.Fatalf("commitStaged: %v", err)
+		}
+		if got := readVer(); got != "v2" {
+			t.Fatalf("after commitStaged: got %q, want v2", got)
+		}
+		if _, err := sb.revertAll(); err != nil {
+			t.Fatalf("revertAll: %v", err)
+		}
+		if got := readVer(); got != "v1" {
+			t.Fatalf("after revertAll: got %q, want v1", got)
+		}
+	})
+
+	t.Run("vmSession_does_not_share_cache_across_turns", func(t *testing.T) {
+		ws := t.TempDir()
+		zipPath := filepath.Join(ws, "session.zip")
+		writeTestZip(t, zipPath, []zipTestEntry{
+			{name: "ver.txt", data: []byte("turn-1\n")},
+		})
+
+		sessID := "zip-cache-session-test"
+		res1 := runCodeExec(ExecRequest{
+			Cwd:       ws,
+			ReadOnly:  true,
+			SessionId: sessID,
+			Code:      `zip.read("session.zip", "ver.txt", 1, 1)`,
+		})
+		if res1.Error != "" || res1.Result != "turn-1" {
+			t.Fatalf("turn 1: got result=%v err=%q, want turn-1", res1.Result, res1.Error)
+		}
+
+		// Replace archive externally between turns (same size!).
+		writeTestZip(t, zipPath, []zipTestEntry{
+			{name: "ver.txt", data: []byte("turn-2\n")},
+		})
+
+		res2 := runCodeExec(ExecRequest{
+			Cwd:       ws,
+			ReadOnly:  true,
+			SessionId: sessID,
+			Code:      `zip.read("session.zip", "ver.txt", 1, 1)`,
+		})
+		if res2.Error != "" || res2.Result != "turn-2" {
+			t.Fatalf("turn 2: got result=%v err=%q, want turn-2", res2.Result, res2.Error)
+		}
+	})
+}
+
+func makeBenchZip2000Entries(tb testing.TB) string {
+	tb.Helper()
+	dir := tb.TempDir()
+	zipPath := filepath.Join(dir, "many2000.zip")
+	entries := make([]zipTestEntry, 2000)
+	for i := range entries {
+		entries[i] = zipTestEntry{
+			name: fmt.Sprintf("pkg/sub_%02d/entry_%04d.txt", i%20, i),
+			data: []byte(fmt.Sprintf("header %04d\nbody line for entry %04d\ntrailer\n", i, i)),
+		}
+	}
+	writeTestZip(tb, zipPath, entries)
+	return dir
+}
+
+func BenchmarkZipRead_10Reads_2000Entries(b *testing.B) {
+	dir := makeBenchZip2000Entries(b)
+	zipPath := filepath.Join(dir, "many2000.zip")
+	entryNames := make([]string, 10)
+	for i := range entryNames {
+		idx := i * 199
+		entryNames[i] = fmt.Sprintf("pkg/sub_%02d/entry_%04d.txt", idx%20, idx)
+	}
+
+	b.Run("uncached_baseline", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			for _, name := range entryNames {
+				zr, f, _, err := openZipReader(zipPath)
+				if err != nil {
+					b.Fatal(err)
+				}
+				target := findZipEntry(zr, name)
+				if target == nil {
+					_ = f.Close()
+					b.Fatalf("missing entry %s", name)
+				}
+				data, _, exceeded, err := readZipFileLimited(target, defaultZipMaxReadBytes)
+				_ = f.Close()
+				if err != nil || exceeded || len(data) == 0 {
+					b.Fatalf("read failed: len=%d exceeded=%v err=%v", len(data), exceeded, err)
+				}
+			}
+		}
+	})
+
+	b.Run("cached_sandbox", func(b *testing.B) {
+		code := `
+			var total = 0;
+			for (var i = 0; i < 10; i++) {
+				var idx = i * 199;
+				var sub = (idx % 20);
+				var subStr = sub < 10 ? "0" + sub : "" + sub;
+				var idxStr = ("0000" + idx).slice(-4);
+				var s = zip.read("many2000.zip", "pkg/sub_" + subStr + "/entry_" + idxStr + ".txt");
+				total += s.length;
+			}
+			total;
+		`
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res := runCodeExec(ExecRequest{
+				Cwd:      dir,
+				ReadOnly: true,
+				Code:     code,
+			})
+			if res.Error != "" {
+				b.Fatalf("benchmark failed: %s", res.Error)
+			}
+		}
+	})
+}
+
+func BenchmarkZipRead_LineRange_1to50_3MiB(b *testing.B) {
+	dir := b.TempDir()
+	zipPath, _ := make3MiBLinesZip(b, dir, "big.zip")
+	zr, f, _, err := openZipReader(zipPath)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer f.Close()
+	target := zr.File[0]
+
+	b.Run("full_decompress_split_baseline", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			ledger := newExecLedger()
+			data, bytesRead, exceeded, err := readZipFileLimited(target, defaultZipMaxReadBytes)
+			if err != nil || exceeded {
+				b.Fatalf("readZipFileLimited failed: exceeded=%v err=%v", exceeded, err)
+			}
+			if err := ledger.recordReadBytes(bytesRead); err != nil {
+				b.Fatal(err)
+			}
+			lines := strings.Split(string(data), "\n")
+			_ = strings.Join(lines[:50], "\n")
+		}
+	})
+
+	b.Run("streaming_line_range", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			ledger := newExecLedger()
+			lines, exceeded, err := readZipLineRange(target, context.Background(), ledger, defaultZipMaxReadBytes, 1, 50, true)
+			if err != nil || exceeded || len(lines) != 50 {
+				b.Fatalf("readZipLineRange failed: len=%d exceeded=%v err=%v", len(lines), exceeded, err)
+			}
+			_ = strings.Join(lines, "\n")
+		}
+	})
+}

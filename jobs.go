@@ -79,24 +79,6 @@ func (l *execLedger) remainingReadBytes() int64 {
 	return rem
 }
 
-func (l *execLedger) checkReadBudget(n int64) error {
-	if n <= 0 {
-		return nil
-	}
-	if l == nil {
-		if n > maxReadBytesPerExec {
-			return readQuotaExceededError()
-		}
-		return nil
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if n > maxReadBytesPerExec-l.fileReadBytes {
-		return readQuotaExceededError()
-	}
-	return nil
-}
-
 func (l *execLedger) recordReadBytes(n int64) error {
 	if n <= 0 {
 		return nil

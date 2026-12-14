@@ -329,8 +329,8 @@ func TestGlobBraceExpansion(t *testing.T) {
 		{"{worker,game}/**/*.js", "test/foo.js", false},
 	}
 	for _, tc := range cases {
-		if got := matchGlob(tc.pat, tc.path); got != tc.want {
-			t.Errorf("matchGlob(%q, %q) = %v, want %v", tc.pat, tc.path, got, tc.want)
+		if got := compileGlob(tc.pat).match(tc.path); got != tc.want {
+			t.Errorf("compileGlob(%q).match(%q) = %v, want %v", tc.pat, tc.path, got, tc.want)
 		}
 	}
 }

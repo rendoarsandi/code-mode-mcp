@@ -294,8 +294,10 @@ const (
 )
 
 const (
-	maxWorkspaceCommonDirScanEntries = 8192
-	maxWorkspaceCommonDirScanDepth   = 32
+	maxWorkspaceCommonDirScanEntries        = 8192
+	maxWorkspaceCommonDirScanDepth          = 32
+	maxGlobalWorkspaceCommonDirCacheEntries = 32
+	defaultWorkspaceCommonDirCacheTTL       = 5 * time.Second
 )
 
 type cachedCommonDirRead struct {
@@ -308,6 +310,146 @@ type workspaceCommonDirCache struct {
 	gitDirs   []string
 	truncated bool
 }
+
+type workspaceCommonDirCacheKey struct {
+	root    string
+	scanCap int
+}
+
+type globalWorkspaceCommonDirEntry struct {
+	result    workspaceCommonDirCache
+	createdAt time.Time
+}
+
+type globalWorkspaceCommonDirCache struct {
+	mu    sync.Mutex
+	cap   int
+	ttl   time.Duration
+	now   func() time.Time
+	items map[workspaceCommonDirCacheKey]globalWorkspaceCommonDirEntry
+	order []workspaceCommonDirCacheKey // oldest/LRU at index 0, most-recently-used at end
+	hits  int64
+	puts  int64
+}
+
+func newGlobalWorkspaceCommonDirCache(capacity int, ttl time.Duration) *globalWorkspaceCommonDirCache {
+	if capacity <= 0 {
+		capacity = maxGlobalWorkspaceCommonDirCacheEntries
+	}
+	return &globalWorkspaceCommonDirCache{
+		cap:   capacity,
+		ttl:   ttl,
+		now:   time.Now,
+		items: make(map[workspaceCommonDirCacheKey]globalWorkspaceCommonDirEntry, capacity),
+		order: make([]workspaceCommonDirCacheKey, 0, capacity),
+	}
+}
+
+func (c *globalWorkspaceCommonDirCache) currentTime() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *globalWorkspaceCommonDirCache) moveToBackLocked(key workspaceCommonDirCacheKey) {
+	idx := slices.Index(c.order, key)
+	if idx < 0 || idx == len(c.order)-1 {
+		return
+	}
+	copy(c.order[idx:], c.order[idx+1:])
+	c.order[len(c.order)-1] = key
+}
+
+func (c *globalWorkspaceCommonDirCache) removeOrderLocked(key workspaceCommonDirCacheKey) {
+	idx := slices.Index(c.order, key)
+	if idx < 0 {
+		return
+	}
+	copy(c.order[idx:], c.order[idx+1:])
+	c.order[len(c.order)-1] = workspaceCommonDirCacheKey{}
+	c.order = c.order[:len(c.order)-1]
+}
+
+func (c *globalWorkspaceCommonDirCache) get(key workspaceCommonDirCacheKey) (workspaceCommonDirCache, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.items[key]
+	if !ok {
+		return workspaceCommonDirCache{}, false
+	}
+	if c.ttl > 0 && c.currentTime().Sub(entry.createdAt) >= c.ttl {
+		delete(c.items, key)
+		c.removeOrderLocked(key)
+		return workspaceCommonDirCache{}, false
+	}
+	c.moveToBackLocked(key)
+	c.hits++
+	return entry.result, true
+}
+
+func (c *globalWorkspaceCommonDirCache) put(key workspaceCommonDirCacheKey, res workspaceCommonDirCache) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.currentTime()
+	if _, exists := c.items[key]; exists {
+		c.items[key] = globalWorkspaceCommonDirEntry{result: res, createdAt: now}
+		c.moveToBackLocked(key)
+		c.puts++
+		return
+	}
+	c.items[key] = globalWorkspaceCommonDirEntry{result: res, createdAt: now}
+	c.order = append(c.order, key)
+	c.puts++
+	for len(c.order) > c.cap {
+		evict := c.order[0]
+		copy(c.order, c.order[1:])
+		c.order[len(c.order)-1] = workspaceCommonDirCacheKey{}
+		c.order = c.order[:len(c.order)-1]
+		delete(c.items, evict)
+	}
+}
+
+func (c *globalWorkspaceCommonDirCache) invalidateRoot(root string) {
+	if root == "" {
+		return
+	}
+	cleanRoot := filepath.Clean(root)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.items) == 0 {
+		return
+	}
+	kept := c.order[:0]
+	for _, k := range c.order {
+		if k.root == cleanRoot || isWithinRoot(cleanRoot, k.root) || isWithinRoot(k.root, cleanRoot) {
+			delete(c.items, k)
+			continue
+		}
+		kept = append(kept, k)
+	}
+	for i := len(kept); i < len(c.order); i++ {
+		c.order[i] = workspaceCommonDirCacheKey{}
+	}
+	c.order = kept
+}
+
+func (c *globalWorkspaceCommonDirCache) stats() (hits, puts int64, size int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.hits, c.puts, len(c.items)
+}
+
+func (c *globalWorkspaceCommonDirCache) reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.items)
+	c.order = c.order[:0]
+	c.hits = 0
+	c.puts = 0
+}
+
+var globalWorkspaceCommonDirs = newGlobalWorkspaceCommonDirCache(maxGlobalWorkspaceCommonDirCacheEntries, defaultWorkspaceCommonDirCacheTTL)
 
 type sandbox struct {
 	root                      string
@@ -340,6 +482,7 @@ type sandbox struct {
 	ctx                       context.Context
 	ledger                    *execLedger
 	scratch                   *scratchConsole
+	zipCache                  *zipArchiveCache
 }
 
 func (s *sandbox) ensureTmpDir() (string, error) {
@@ -571,16 +714,44 @@ func (s *sandbox) readCachedGitCommonDirFile(cleanDir string) ([]byte, bool) {
 	return data, ok
 }
 
+func (s *sandbox) invalidateGlobalWorkspaceCommonDirCache(hintDirs ...string) {
+	if s.workspaceCommonDirs != nil && s.workspaceCommonDirs.root != "" {
+		globalWorkspaceCommonDirs.invalidateRoot(s.workspaceCommonDirs.root)
+	}
+	if boundaryRoot := s.gitBoundaryRoot(); boundaryRoot != "" {
+		if canonRoot, err := safepath.ResolveCanonicalPath(boundaryRoot); err == nil {
+			globalWorkspaceCommonDirs.invalidateRoot(canonRoot)
+		}
+		globalWorkspaceCommonDirs.invalidateRoot(filepath.Clean(boundaryRoot))
+	}
+	for _, d := range hintDirs {
+		if d == "" {
+			continue
+		}
+		if canonDir, err := safepath.ResolveCanonicalPath(d); err == nil {
+			globalWorkspaceCommonDirs.invalidateRoot(canonDir)
+		}
+		globalWorkspaceCommonDirs.invalidateRoot(filepath.Clean(d))
+	}
+}
+
 func (s *sandbox) invalidateCommonDirCacheForPath(path string) {
 	if path == "" {
 		return
 	}
 	cp := filepath.Clean(path)
-	if strings.EqualFold(filepath.Base(cp), "commondir") {
+	shouldInvalidate := strings.EqualFold(filepath.Base(cp), "commondir")
+	if !shouldInvalidate {
+		if info, err := os.Lstat(cp); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			shouldInvalidate = true
+		}
+	}
+	if shouldInvalidate {
 		if s.commonDirDiskCache != nil {
 			delete(s.commonDirDiskCache, filepath.Dir(cp))
 		}
 		s.workspaceCommonDirs = nil
+		s.invalidateGlobalWorkspaceCommonDirCache(filepath.Dir(cp))
 	}
 }
 
@@ -603,6 +774,11 @@ func (s *sandbox) scanWorkspaceCommonDirs(boundaryRoot string) workspaceCommonDi
 	maxEntries := s.workspaceCommonDirScanCap
 	if maxEntries <= 0 {
 		maxEntries = maxWorkspaceCommonDirScanEntries
+	}
+	cacheKey := workspaceCommonDirCacheKey{root: canonRoot, scanCap: maxEntries}
+	if cached, ok := globalWorkspaceCommonDirs.get(cacheKey); ok {
+		s.workspaceCommonDirs = &cached
+		return cached
 	}
 
 	type dirQueueItem struct {
@@ -709,6 +885,7 @@ func (s *sandbox) scanWorkspaceCommonDirs(boundaryRoot string) workspaceCommonDi
 		truncated: truncated,
 	}
 	s.workspaceCommonDirs = &res
+	globalWorkspaceCommonDirs.put(cacheKey, res)
 	return res
 }
 
@@ -763,7 +940,14 @@ func (s *sandbox) indexStagedPath(path string, data []byte, isNew bool) {
 func (s *sandbox) indexCommittedPath(path string) {
 	cp := filepath.Clean(path)
 	s.indexGitLayoutPathClean(cp)
-	if strings.EqualFold(filepath.Base(cp), "commondir") {
+	isCommonDir := strings.EqualFold(filepath.Base(cp), "commondir")
+	isSymlink := false
+	if !isCommonDir {
+		if info, err := os.Lstat(cp); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			isSymlink = true
+		}
+	}
+	if isCommonDir {
 		dir := filepath.Dir(cp)
 		if s.committedCommonDirs == nil {
 			s.committedCommonDirs = make(map[string]bool)
@@ -773,6 +957,11 @@ func (s *sandbox) indexCommittedPath(path string) {
 			delete(s.commonDirDiskCache, dir)
 		}
 		s.workspaceCommonDirs = nil
+		s.invalidateGlobalWorkspaceCommonDirCache(dir)
+	} else if isSymlink {
+		dir := filepath.Dir(cp)
+		s.workspaceCommonDirs = nil
+		s.invalidateGlobalWorkspaceCommonDirCache(dir)
 	}
 }
 
@@ -846,10 +1035,6 @@ func classifyGitMetadataTarget(baseDir, target string) (isSensitive, isLayout bo
 		(hasSlash && strings.EqualFold(first, "info"))
 	isLayout = hasSlash && (strings.EqualFold(first, "objects") || strings.EqualFold(first, "refs"))
 	return isSensitive, isLayout, first, hasSlash
-}
-
-func (s *sandbox) isBareGitMetadataWrite(abs string) bool {
-	return s.isBareGitMetadataWriteWithData(abs, nil)
 }
 
 func (s *sandbox) isBareGitMetadataWriteWithData(abs string, pendingData []byte) bool {
@@ -1053,31 +1238,37 @@ func (s *sandbox) isBareGitMetadataWriteWithData(abs string, pendingData []byte)
 					return true
 				}
 			}
-			scan := s.scanWorkspaceCommonDirs(boundaryRoot)
-			for _, candGitDir := range scan.gitDirs {
-				if candGitDir == cleanDir || candGitDir == canonCleanDir {
-					continue
-				}
-				if checkCandidateGitDir(candGitDir) {
-					return true
-				}
+			canBeCommonDir := hasStagedCommonEntries(cleanDir) || dirHasGitCommonEntriesOnDisk(cleanDir)
+			if !canBeCommonDir && canonCleanDir != cleanDir {
+				canBeCommonDir = hasStagedCommonEntries(canonCleanDir) || dirHasGitCommonEntriesOnDisk(canonCleanDir)
 			}
-			if scan.truncated && isSens {
-				_, _, stObjects, stRefs := hasStagedOrCommitted(cleanDir)
-				if stObjects || stRefs {
-					return true
-				}
-				if canonCleanDir != cleanDir {
-					_, _, cObjects, cRefs := hasStagedOrCommitted(canonCleanDir)
-					if cObjects || cRefs {
+			if canBeCommonDir {
+				scan := s.scanWorkspaceCommonDirs(boundaryRoot)
+				for _, candGitDir := range scan.gitDirs {
+					if candGitDir == cleanDir || candGitDir == canonCleanDir {
+						continue
+					}
+					if checkCandidateGitDir(candGitDir) {
 						return true
 					}
 				}
-				if info, err := os.Stat(filepath.Join(cleanDir, "objects")); err == nil && info.IsDir() {
-					return true
-				}
-				if info, err := os.Stat(filepath.Join(cleanDir, "refs")); err == nil && info.IsDir() {
-					return true
+				if scan.truncated && isSens {
+					_, _, stObjects, stRefs := hasStagedOrCommitted(cleanDir)
+					if stObjects || stRefs {
+						return true
+					}
+					if canonCleanDir != cleanDir {
+						_, _, cObjects, cRefs := hasStagedOrCommitted(canonCleanDir)
+						if cObjects || cRefs {
+							return true
+						}
+					}
+					if info, err := os.Stat(filepath.Join(cleanDir, "objects")); err == nil && info.IsDir() {
+						return true
+					}
+					if info, err := os.Stat(filepath.Join(cleanDir, "refs")); err == nil && info.IsDir() {
+						return true
+					}
 				}
 			}
 		}
@@ -1110,11 +1301,13 @@ func (s *sandbox) checkWriteAllowedData(abs, rel string, pendingData []byte) err
 
 func (s *sandbox) invalidateCommittedData() {
 	s.committedData = nil
+	s.closeZipCache()
 }
 
 func (s *sandbox) disableCommittedData() {
 	s.committedDataDisabled = true
 	s.committedData = nil
+	s.closeZipCache()
 }
 
 func (s *sandbox) writeContainedFile(abs string, data []byte) error {
@@ -1139,6 +1332,7 @@ func (s *sandbox) writeContainedFile(abs string, data []byte) error {
 		return err
 	}
 	s.invalidateCommonDirCacheForPath(resolvedAbs)
+	s.invalidateZipCachePath(resolvedAbs)
 	return nil
 }
 
@@ -1146,6 +1340,7 @@ func (s *sandbox) writeResolvedFile(resolvedAbs string, data []byte) error {
 	err := os.WriteFile(resolvedAbs, data, 0644)
 	if err == nil {
 		s.invalidateCommonDirCacheForPath(resolvedAbs)
+		s.invalidateZipCachePath(resolvedAbs)
 		return nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
@@ -1166,23 +1361,8 @@ func (s *sandbox) writeResolvedFile(resolvedAbs string, data []byte) error {
 		return err
 	}
 	s.invalidateCommonDirCacheForPath(resolvedAbs)
+	s.invalidateZipCachePath(resolvedAbs)
 	return nil
-}
-
-func (s *sandbox) stageWrite(abs, rel string, data []byte) error {
-	return s.stageWriteWithOriginal(abs, rel, data, nil, false)
-}
-
-func (s *sandbox) stageWriteWithOriginal(abs, rel string, data []byte, origData []byte, hasOrigData bool) error {
-	if err := s.checkWriteAllowedData(abs, rel, data); err != nil {
-		return err
-	}
-	if _, _, err := s.resolvePath(abs); err != nil {
-		return err
-	}
-	cp := make([]byte, len(data))
-	copy(cp, data)
-	return s.stageWriteResolved(abs, rel, cp, origData, hasOrigData)
 }
 
 // stageWriteResolved stages or writes a file whose path was already resolved and
@@ -1314,6 +1494,7 @@ func (s *sandbox) revertAll() (int, error) {
 	s.committedCommonDirs = nil
 	s.commonDirDiskCache = nil
 	s.workspaceCommonDirs = nil
+	s.invalidateGlobalWorkspaceCommonDirCache()
 	s.originals = make(map[string]origFileSnap)
 	s.originalOrder = nil
 	s.absByRel = make(map[string]string)
@@ -1778,15 +1959,6 @@ func (s compiledGlobSet) shouldSkipDir(relDir string) bool {
 	return false
 }
 
-// matchGlob supports globbing with "**" recursive segments and "{a,b,c}" brace alternation.
-func matchGlob(pattern, relPath string) bool {
-	return compileGlob(pattern).match(relPath)
-}
-
-func matchesAnyGlob(patterns []string, relPath string) bool {
-	return compileGlobSet(patterns).match(relPath)
-}
-
 type walkedFile struct {
 	rel      string
 	abs      string
@@ -2249,7 +2421,7 @@ const (
 	maxGitDirHops           = 16
 	maxGitAlternatesDepth   = 8
 	maxGitMetadataWalkDepth = 16
-	maxGitMetadataEntries   = 16384
+	maxGitMetadataEntries   = 131072
 )
 
 var gitMetadataEntryNames = []string{
@@ -2322,6 +2494,15 @@ func validateGitPathContainment(ctx context.Context, targetPath, boundary, label
 			return fmt.Errorf("%s entry count exceeds limit (%d) at %q", label, maxEntries, cleanDir)
 		}
 		for _, entry := range entries {
+			if entry.Type().IsRegular() {
+				if visitedEntries != nil {
+					*visitedEntries++
+					if maxEntries > 0 && *visitedEntries > maxEntries {
+						return fmt.Errorf("%s entry count exceeds limit (%d) at %q", label, maxEntries, cleanDir)
+					}
+				}
+				continue
+			}
 			child := filepath.Join(cleanDir, entry.Name())
 			if err := validateGitPathContainment(ctx, child, boundary, label, nextDepth, maxDepth, visitedEntries, maxEntries, visitedDirs); err != nil {
 				return err
@@ -2763,19 +2944,6 @@ func gitDirConfigSources(gitDir, commonDir string) []gitConfigSource {
 		}
 	}
 	return sources
-}
-
-func findGitConfigPaths(startDir, boundaryRoot string) []string {
-	dirs, err := resolveContainedGitDirs(context.Background(), startDir, boundaryRoot, nil)
-	if err != nil || dirs.gitDir == "" {
-		return nil
-	}
-	sources := gitDirConfigSources(dirs.gitDir, dirs.commonDir)
-	paths := make([]string, len(sources))
-	for i, src := range sources {
-		paths[i] = src.path
-	}
-	return paths
 }
 
 func parseGitConfigHeader(line string) (section, subsection, rest string, ok bool) {
@@ -4017,17 +4185,6 @@ func parseSearchCallOpts(vm *goja.Runtime, ctx context.Context, args []goja.Valu
 	return res
 }
 
-func (sb *sandbox) scanFilesParallel(files []string, maxCount int, fn func(idx int, rel string, data []byte) int) int {
-	if len(files) == 0 {
-		return 0
-	}
-	entries := make([]walkedFile, len(files))
-	for i, rel := range files {
-		entries[i] = walkedFile{rel: rel}
-	}
-	return sb.scanEntriesParallel(entries, maxCount, fn)
-}
-
 func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn func(idx int, rel string, data []byte) int) int {
 	n := len(entries)
 	if n == 0 {
@@ -4269,6 +4426,12 @@ func runCodeExec(req ExecRequest) ExecResult {
 		scratch:         scratch,
 	}
 	defer sb.cleanupTmpDir()
+	defer sb.closeZipCache()
+	defer func() {
+		if sb.allowShell {
+			sb.invalidateGlobalWorkspaceCommonDirCache()
+		}
+	}()
 
 	timer := time.AfterFunc(sb.timeout, func() {
 		vm.Interrupt(fmt.Sprintf("execution timeout exceeded (%dms; pass timeoutMs up to %d for slower builds/tests)", timeoutMs, maxTimeoutMs))
@@ -4751,6 +4914,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				panic(vm.NewTypeError(sig + " requires a string or RegExp as argument 1"))
 			}
 			rawPattern, re := parseRegexArg(vm, call.Arguments[0], sig)
+			matcher := newGrepMatcher(re)
 			opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 200, "maxHits", "max")
 
 			entries, _, err := sb.walkEntries(opts.globPat, 2000, opts.ignore)
@@ -4766,32 +4930,14 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			perFile := make([][]hit, len(entries))
 			skippedLarge := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
 				var local []hit
-				lineIdx := 0
-				rem := data
-				for {
-					nl := bytes.IndexByte(rem, '\n')
-					var lineBytes []byte
-					if nl >= 0 {
-						lineBytes = rem[:nl]
-					} else {
-						lineBytes = rem
+				matcher.scanLines(data, func(lineNum int, lineBytes []byte) bool {
+					trimmed := strings.TrimSpace(string(lineBytes))
+					if len(trimmed) > 200 {
+						trimmed = trimmed[:200] + "..."
 					}
-					if re.Match(lineBytes) {
-						trimmed := strings.TrimSpace(string(lineBytes))
-						if len(trimmed) > 200 {
-							trimmed = trimmed[:200] + "..."
-						}
-						local = append(local, hit{File: rel, Line: lineIdx + 1, Text: trimmed})
-						if len(local) >= opts.maxCount+1 {
-							break
-						}
-					}
-					if nl < 0 {
-						break
-					}
-					rem = rem[nl+1:]
-					lineIdx++
-				}
+					local = append(local, hit{File: rel, Line: lineNum, Text: trimmed})
+					return len(local) < opts.maxCount+1
+				})
 				perFile[idx] = local
 				return len(local)
 			})
@@ -4809,6 +4955,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				panic(vm.NewTypeError(sig + " requires a string or RegExp as argument 1"))
 			}
 			rawPattern, re := parseRegexArg(vm, call.Arguments[0], sig)
+			matcher := newGrepMatcher(re)
 			opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 8, "maxFns", "max")
 			if opts.maxCount > 30 {
 				opts.maxCount = 30
@@ -4838,55 +4985,39 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				var syms []symbolInfo
 				var local []*grepFnEntry
 				var seen map[string]*grepFnEntry
-				lineIdx := 0
-				rem := data
-				for {
-					nl := bytes.IndexByte(rem, '\n')
-					var lineBytes []byte
-					if nl >= 0 {
-						lineBytes = rem[:nl]
-					} else {
-						lineBytes = rem
+				matcher.scanLines(data, func(lineNum int, _ []byte) bool {
+					if lines == nil {
+						text := string(data)
+						lines = strings.Split(text, "\n")
+						syms = extractSymbolsWithText(rel, text, lines)
+						local = make([]*grepFnEntry, 0, 4)
+						seen = make(map[string]*grepFnEntry)
 					}
-					if re.Match(lineBytes) {
-						if lines == nil {
-							text := string(data)
-							lines = strings.Split(text, "\n")
-							syms = extractSymbolsWithText(rel, text, lines)
-							local = make([]*grepFnEntry, 0, 4)
-							seen = make(map[string]*grepFnEntry)
-						}
-						lineNum := lineIdx + 1
-						fn := extractFunctionAtMetaWithSymbols(rel, lines, syms, lineNum, opts.maxLines)
-						key := fmt.Sprintf("%s:%d:%d", rel, fn.StartLine, fn.EndLine)
-						if existing, ok := seen[key]; ok {
-							existing.HitLines = append(existing.HitLines, lineNum)
-						} else {
-							if len(local) >= opts.maxCount+1 {
-								break
-							}
-							entry := &grepFnEntry{
-								Found:     fn.Found,
-								File:      fn.File,
-								Symbol:    fn.Symbol,
-								Receiver:  fn.Receiver,
-								Signature: fn.Signature,
-								StartLine: fn.StartLine,
-								EndLine:   fn.EndLine,
-								HitLines:  []int{lineNum},
-								Truncated: fn.Truncated,
-								Text:      formatFnResultText(lines, fn.StartLine, fn.EndLine),
-							}
-							seen[key] = entry
-							local = append(local, entry)
-						}
+					fn := extractFunctionAtMetaWithSymbols(rel, lines, syms, lineNum, opts.maxLines)
+					key := fmt.Sprintf("%s:%d:%d", rel, fn.StartLine, fn.EndLine)
+					if existing, ok := seen[key]; ok {
+						existing.HitLines = append(existing.HitLines, lineNum)
+						return true
 					}
-					if nl < 0 {
-						break
+					if len(local) >= opts.maxCount+1 {
+						return false
 					}
-					rem = rem[nl+1:]
-					lineIdx++
-				}
+					entry := &grepFnEntry{
+						Found:     fn.Found,
+						File:      fn.File,
+						Symbol:    fn.Symbol,
+						Receiver:  fn.Receiver,
+						Signature: fn.Signature,
+						StartLine: fn.StartLine,
+						EndLine:   fn.EndLine,
+						HitLines:  []int{lineNum},
+						Truncated: fn.Truncated,
+						Text:      formatFnResultText(lines, fn.StartLine, fn.EndLine),
+					}
+					seen[key] = entry
+					local = append(local, entry)
+					return true
+				})
 				perFile[idx] = local
 				return len(local)
 			})
