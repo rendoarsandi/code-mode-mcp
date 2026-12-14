@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/dop251/goja"
 )
@@ -22,6 +24,7 @@ const (
 	maxZipMaxEntries       = 5000
 	defaultZipMaxReadBytes = 4 * 1024 * 1024
 	maxZipReadBytesLimit   = 16 * 1024 * 1024
+	maxCachedZipArchives   = 8
 )
 
 type zipEntryInfo struct {
@@ -58,17 +61,229 @@ func zipCtxErr(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func openZipReader(abs string) (*zip.Reader, *os.File, error) {
+func openZipReader(abs string) (*zip.Reader, *os.File, os.FileInfo, error) {
 	f, info, err := openRegularFileReadOnly(abs)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	zr, err := zip.NewReader(f, info.Size())
 	if err != nil {
 		_ = f.Close()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return zr, f, nil
+	return zr, f, info, nil
+}
+
+type cachedZipArchive struct {
+	abs     string
+	reader  *zip.Reader
+	file    *os.File
+	size    int64
+	modTime time.Time
+	info    os.FileInfo
+
+	indexed bool
+	exact   map[string]*zip.File
+	norm    map[string]*zip.File
+}
+
+func normalizeZipEntryName(name string) string {
+	return filepath.ToSlash(strings.TrimPrefix(strings.TrimPrefix(name, "./"), "/"))
+}
+
+func (c *cachedZipArchive) ensureIndex() {
+	if c.indexed {
+		return
+	}
+	n := len(c.reader.File)
+	c.exact = make(map[string]*zip.File, n)
+	c.norm = make(map[string]*zip.File, n)
+	for _, f := range c.reader.File {
+		if _, exists := c.exact[f.Name]; !exists {
+			c.exact[f.Name] = f
+		}
+		fn := normalizeZipEntryName(f.Name)
+		if _, exists := c.norm[fn]; !exists {
+			c.norm[fn] = f
+		}
+	}
+	c.indexed = true
+}
+
+func (c *cachedZipArchive) findEntry(entry string) *zip.File {
+	c.ensureIndex()
+	if f, ok := c.exact[entry]; ok {
+		return f
+	}
+	return c.norm[normalizeZipEntryName(entry)]
+}
+
+type zipArchiveCache struct {
+	maxOpen int
+	entries []*cachedZipArchive // ordered LRU (index 0) -> MRU (last index)
+}
+
+func newZipArchiveCache(maxOpen int) *zipArchiveCache {
+	if maxOpen <= 0 {
+		maxOpen = maxCachedZipArchives
+	}
+	return &zipArchiveCache{
+		maxOpen: maxOpen,
+		entries: make([]*cachedZipArchive, 0, maxOpen),
+	}
+}
+
+func (c *zipArchiveCache) indexOf(abs string) int {
+	for i, e := range c.entries {
+		if e.abs == abs {
+			return i
+		}
+	}
+	return -1
+}
+
+func (c *zipArchiveCache) promoteToMRU(idx int) *cachedZipArchive {
+	e := c.entries[idx]
+	last := len(c.entries) - 1
+	if idx != last {
+		copy(c.entries[idx:], c.entries[idx+1:])
+		c.entries[last] = e
+	}
+	return e
+}
+
+func (c *zipArchiveCache) removeAt(idx int) {
+	e := c.entries[idx]
+	if e.file != nil {
+		_ = e.file.Close()
+		e.file = nil
+	}
+	copy(c.entries[idx:], c.entries[idx+1:])
+	c.entries[len(c.entries)-1] = nil
+	c.entries = c.entries[:len(c.entries)-1]
+}
+
+func (c *zipArchiveCache) get(abs string, verifyDisk bool) (*cachedZipArchive, error) {
+	if idx := c.indexOf(abs); idx >= 0 {
+		e := c.entries[idx]
+		if verifyDisk {
+			info, err := os.Lstat(abs)
+			if err != nil || !info.Mode().IsRegular() || !os.SameFile(e.info, info) || info.Size() != e.size || !info.ModTime().Equal(e.modTime) {
+				c.removeAt(idx)
+			} else {
+				return c.promoteToMRU(idx), nil
+			}
+		} else {
+			return c.promoteToMRU(idx), nil
+		}
+	}
+
+	if len(c.entries) >= c.maxOpen {
+		c.removeAt(0)
+	}
+
+	zr, f, info, err := openZipReader(abs)
+	if err != nil {
+		return nil, err
+	}
+	entry := &cachedZipArchive{
+		abs:     abs,
+		reader:  zr,
+		file:    f,
+		size:    info.Size(),
+		modTime: info.ModTime(),
+		info:    info,
+	}
+	c.entries = append(c.entries, entry)
+	return entry, nil
+}
+
+func (c *zipArchiveCache) invalidatePath(abs string) {
+	if idx := c.indexOf(abs); idx >= 0 {
+		c.removeAt(idx)
+	}
+}
+
+func (c *zipArchiveCache) closeAll() {
+	for i, e := range c.entries {
+		if e != nil && e.file != nil {
+			_ = e.file.Close()
+			e.file = nil
+		}
+		c.entries[i] = nil
+	}
+	c.entries = c.entries[:0]
+}
+
+func (s *sandbox) getZipArchive(abs string) (*cachedZipArchive, error) {
+	if s.zipCache == nil {
+		s.zipCache = newZipArchiveCache(maxCachedZipArchives)
+	}
+	return s.zipCache.get(abs, !s.readOnly)
+}
+
+func (s *sandbox) invalidateZipCachePath(abs string) {
+	if s.zipCache != nil {
+		s.zipCache.invalidatePath(abs)
+	}
+}
+
+func (s *sandbox) closeZipCache() {
+	if s.zipCache != nil {
+		s.zipCache.closeAll()
+	}
+}
+
+var errZipEntryExceedsMaxBytes = errors.New("zip entry exceeds maxBytes")
+
+type zipMaxBytesReader struct {
+	r         io.Reader
+	remaining int64
+	exceeded  bool
+}
+
+func (m *zipMaxBytesReader) Read(p []byte) (int, error) {
+	if m.exceeded {
+		return 0, errZipEntryExceedsMaxBytes
+	}
+	if int64(len(p)) > m.remaining+1 {
+		p = p[:m.remaining+1]
+	}
+	n, err := m.r.Read(p)
+	if int64(n) > m.remaining {
+		m.remaining = 0
+		m.exceeded = true
+		return n, errZipEntryExceedsMaxBytes
+	}
+	m.remaining -= int64(n)
+	return n, err
+}
+
+func readZipLineRange(f *zip.File, ctx context.Context, ledger *execLedger, maxBytes, startLine, endLine int, hasEnd bool) ([]string, bool, error) {
+	if hasEnd && startLine > endLine {
+		return nil, false, nil
+	}
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	rc, err := f.Open()
+	if err != nil {
+		return nil, false, err
+	}
+	defer rc.Close()
+
+	limited := &zipMaxBytesReader{r: rc, remaining: int64(maxBytes)}
+	lines, err := streamLineRange(limited, ctx, ledger, startLine, endLine, hasEnd)
+	if err != nil {
+		if errors.Is(err, errZipEntryExceedsMaxBytes) {
+			return nil, true, nil
+		}
+		return nil, false, err
+	}
+	if limited.exceeded {
+		return nil, true, nil
+	}
+	return lines, false, nil
 }
 
 func grepZipArchive(
@@ -280,10 +495,9 @@ func findZipEntry(zr *zip.Reader, entry string) *zip.File {
 			return f
 		}
 	}
-	norm := filepath.ToSlash(strings.TrimPrefix(strings.TrimPrefix(entry, "./"), "/"))
+	norm := normalizeZipEntryName(entry)
 	for _, f := range zr.File {
-		fNorm := filepath.ToSlash(strings.TrimPrefix(strings.TrimPrefix(f.Name, "./"), "/"))
-		if fNorm == norm {
+		if normalizeZipEntryName(f.Name) == norm {
 			return f
 		}
 	}
@@ -357,11 +571,11 @@ func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 				maxEntries = maxZipMaxEntries
 			}
 
-			zr, zf, err := openZipReader(abs)
+			za, err := sb.getZipArchive(abs)
 			if err != nil {
 				panic(vm.NewGoError(fmt.Errorf("zip.list: failed to open %s: %w", rel, err)))
 			}
-			defer zf.Close()
+			zr := za.reader
 
 			includeGlob := compileGlob(globPat)
 			ignoreGlobs := compileGlobSet(ignore)
@@ -452,13 +666,12 @@ func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 				maxBytes = maxZipReadBytesLimit
 			}
 
-			zr, zf, err := openZipReader(abs)
+			za, err := sb.getZipArchive(abs)
 			if err != nil {
 				panic(vm.NewGoError(fmt.Errorf("zip.read: failed to open %s: %w", rel, err)))
 			}
-			defer zf.Close()
 
-			target := findZipEntry(zr, entryName)
+			target := za.findEntry(entryName)
 			if target == nil {
 				panic(vm.NewGoError(fmt.Errorf("zip.read: entry %q not found in %s", entryName, rel)))
 			}
@@ -467,6 +680,27 @@ func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 			}
 			if target.UncompressedSize64 > uint64(maxBytes) {
 				panic(vm.NewGoError(fmt.Errorf("zip.read: entry %q in %s is %d bytes, exceeds limit %d (pass { maxBytes } up to %d)", entryName, rel, target.UncompressedSize64, maxBytes, maxZipReadBytesLimit)))
+			}
+
+			if hasLineSlice && (encoding == "utf8" || encoding == "utf-8") {
+				if startLine < 1 {
+					startLine = 1
+				}
+				hasEnd := endLine > 0
+				if hasEnd && startLine > endLine {
+					return vm.ToValue("")
+				}
+				lines, exceeded, err := readZipLineRange(target, sb.ctx, sb.ledger, maxBytes, startLine, endLine, hasEnd)
+				if err != nil {
+					if strings.Contains(err.Error(), "file read byte quota exceeded") {
+						panic(vm.NewGoError(err))
+					}
+					panic(vm.NewGoError(fmt.Errorf("zip.read: failed to read %q from %s: %w", entryName, rel, err)))
+				}
+				if exceeded {
+					panic(vm.NewGoError(fmt.Errorf("zip.read: entry %q in %s exceeds %d byte limit (pass { maxBytes } up to %d)", entryName, rel, maxBytes, maxZipReadBytesLimit)))
+				}
+				return vm.ToValue(strings.Join(lines, "\n"))
 			}
 
 			readLimit := maxBytes
@@ -496,21 +730,7 @@ func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 				return vm.ToValue(hex.EncodeToString(data))
 			}
 
-			text := string(data)
-			if !hasLineSlice {
-				return vm.ToValue(text)
-			}
-			lines := strings.Split(text, "\n")
-			if startLine < 1 {
-				startLine = 1
-			}
-			if endLine <= 0 || endLine > len(lines) {
-				endLine = len(lines)
-			}
-			if startLine > endLine {
-				return vm.ToValue("")
-			}
-			return vm.ToValue(strings.Join(lines[startLine-1:endLine], "\n"))
+			return vm.ToValue(string(data))
 		},
 		"grep": func(call goja.FunctionCall) goja.Value {
 			sb := getSB()
@@ -537,11 +757,11 @@ func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 				}
 			}
 
-			zr, zf, err := openZipReader(abs)
+			za, err := sb.getZipArchive(abs)
 			if err != nil {
 				panic(vm.NewGoError(fmt.Errorf("zip.grep: failed to open %s: %w", rel, err)))
 			}
-			defer zf.Close()
+			zr := za.reader
 
 			includeGlob := compileGlob(opts.globPat)
 			ignoreGlobs := compileGlobSet(opts.ignore)
