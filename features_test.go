@@ -347,6 +347,147 @@ func TestZipHelperInReadOnlyMode(t *testing.T) {
 	}
 }
 
+func TestZipListOptionsAndValidation(t *testing.T) {
+	tmp := t.TempDir()
+
+	// Create a small archive for option parsing tests.
+	optsZipPath := filepath.Join(tmp, "opts.zip")
+	f, err := os.Create(optsZipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	for _, name := range []string{
+		"src/a.go",
+		"src/b.go",
+		"src/c.txt",
+		"vendor/d.go",
+		"docs/readme.md",
+	} {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create an archive with more than maxZipMaxEntries entries for clamping tests.
+	manyZipPath := filepath.Join(tmp, "many.zip")
+	mf, err := os.Create(manyZipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mzw := zip.NewWriter(mf)
+	totalMany := maxZipMaxEntries + 5
+	for i := range totalMany {
+		if _, err := mzw.Create(fmt.Sprintf("dir/file_%05d.txt", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := mzw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := mf.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	res := runCodeExec(ExecRequest{
+		Cwd:      tmp,
+		ReadOnly: true,
+		Code: `
+			var byNum = zip.list("opts.zip", 2);
+			var byMaxEntries = zip.list("opts.zip", { maxEntries: 1 });
+			var byMax = zip.list("opts.zip", { max: 3 });
+			var byPatternIgnore = zip.list("opts.zip", { pattern: "**/*.go", ignore: ["vendor/**"] });
+			var byCombined = zip.list("opts.zip", { pattern: "**/*.go", ignore: ["vendor/**"], maxEntries: 1 });
+			var clampedObj = zip.list("many.zip", { maxEntries: 99999 });
+			var clampedNum = zip.list("many.zip", 99999);
+			({
+				byNumLen: byNum.length,
+				byNumTruncated: byNum.truncated,
+				byNumTotal: byNum.totalEntries,
+				byMaxEntriesLen: byMaxEntries.length,
+				byMaxEntriesTruncated: byMaxEntries.truncated,
+				byMaxLen: byMax.length,
+				byMaxTruncated: byMax.truncated,
+				byPatternIgnoreNames: byPatternIgnore.map(function(e) { return e.name; }),
+				byPatternIgnoreTruncated: byPatternIgnore.truncated,
+				byCombinedNames: byCombined.map(function(e) { return e.name; }),
+				byCombinedTruncated: byCombined.truncated,
+				clampedObjLen: clampedObj.length,
+				clampedObjTruncated: clampedObj.truncated,
+				clampedObjTotal: clampedObj.totalEntries,
+				clampedNumLen: clampedNum.length,
+				clampedNumTruncated: clampedNum.truncated
+			});
+		`,
+	})
+	if res.Error != "" {
+		t.Fatalf("zip.list options test failed: %s", res.Error)
+	}
+	got, ok := res.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map result, got %T: %#v", res.Result, res.Result)
+	}
+	assertEq := func(key string, want any) {
+		t.Helper()
+		if got[key] != want {
+			t.Errorf("%s = %#v (%T), want %#v (%T)", key, got[key], got[key], want, want)
+		}
+	}
+	assertEq("byNumLen", int64(2))
+	assertEq("byNumTruncated", true)
+	assertEq("byNumTotal", int64(5))
+	assertEq("byMaxEntriesLen", int64(1))
+	assertEq("byMaxEntriesTruncated", true)
+	assertEq("byMaxLen", int64(3))
+	assertEq("byMaxTruncated", true)
+	assertEq("byPatternIgnoreTruncated", false)
+	assertEq("byCombinedTruncated", true)
+	assertEq("clampedObjLen", int64(maxZipMaxEntries))
+	assertEq("clampedObjTruncated", true)
+	assertEq("clampedObjTotal", int64(totalMany))
+	assertEq("clampedNumLen", int64(maxZipMaxEntries))
+	assertEq("clampedNumTruncated", true)
+
+	gotPatternNames, _ := json.Marshal(got["byPatternIgnoreNames"])
+	if string(gotPatternNames) != `["src/a.go","src/b.go"]` {
+		t.Errorf("byPatternIgnoreNames = %s, want [\"src/a.go\",\"src/b.go\"]", gotPatternNames)
+	}
+	gotCombinedNames, _ := json.Marshal(got["byCombinedNames"])
+	if string(gotCombinedNames) != `["src/a.go"]` {
+		t.Errorf("byCombinedNames = %s, want [\"src/a.go\"]", gotCombinedNames)
+	}
+
+	// Invalid second argument types must throw a TypeError.
+	for _, tc := range []struct {
+		name string
+		code string
+	}{
+		{name: "regexp", code: `zip.list("opts.zip", /abc/)`},
+		{name: "boolean", code: `zip.list("opts.zip", true)`},
+	} {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			resErr := runCodeExec(ExecRequest{
+				Cwd:      tmp,
+				ReadOnly: true,
+				Code:     tc.code,
+			})
+			if resErr.Error == "" || !strings.Contains(resErr.Error, "TypeError") {
+				t.Fatalf("expected TypeError for %s argument, got: %+v", tc.name, resErr)
+			}
+		})
+	}
+}
+
 func TestZipReadAndGrepQuotaEnforcement(t *testing.T) {
 	tmp := t.TempDir()
 	zipPath := filepath.Join(tmp, "quota_test.zip")
