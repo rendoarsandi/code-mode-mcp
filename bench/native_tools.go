@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -12,10 +14,138 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"code-mode-mcp/internal/safepath"
 )
+
+const (
+	maxNativeReadBytes          = 16 << 20 // 16 MiB
+	maxNativeCommandOutputBytes = 2 << 20  // 2 MiB
+)
+
+func openRegularFileReadOnly(path string) (*os.File, os.FileInfo, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if info.IsDir() {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("read %s: is a directory", path)
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("read %s: not a regular file", path)
+	}
+	return f, info, nil
+}
+
+func readRegularFileBounded(path string, maxBytes int64) ([]byte, error) {
+	f, info, err := openRegularFileReadOnly(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	if maxBytes > 0 && info.Size() > maxBytes {
+		return nil, fmt.Errorf("read %s: file size %d exceeds limit of %d bytes", path, info.Size(), maxBytes)
+	}
+	if maxBytes <= 0 {
+		return io.ReadAll(f)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("read %s: file size exceeds limit of %d bytes", path, maxBytes)
+	}
+	return data, nil
+}
+
+func checkRegularWriteTarget(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if info.IsDir() {
+		return fmt.Errorf("write %s: is a directory", path)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("write %s: not a regular file", path)
+	}
+	return nil
+}
+
+func writeRegularFile(path string, data []byte, perm os.FileMode) error {
+	if err := checkRegularWriteTarget(path); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, perm)
+	if err != nil {
+		return err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return err
+	}
+	if info.IsDir() {
+		_ = f.Close()
+		return fmt.Errorf("write %s: is a directory", path)
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return fmt.Errorf("write %s: not a regular file", path)
+	}
+	_, wErr := f.Write(data)
+	cErr := f.Close()
+	if wErr != nil {
+		return wErr
+	}
+	return cErr
+}
+
+type cappedOutputBuffer struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	maxSize int
+	total   int
+}
+
+func (b *cappedOutputBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.total += len(p)
+	if b.buf.Len() < b.maxSize {
+		remain := b.maxSize - b.buf.Len()
+		if len(p) <= remain {
+			b.buf.Write(p)
+		} else {
+			b.buf.Write(p[:remain])
+		}
+	}
+	return len(p), nil
+}
+
+func (b *cappedOutputBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.total > b.maxSize {
+		return fmt.Sprintf("%s\n... [output truncated at %d bytes; %d total bytes]", b.buf.String(), b.maxSize, b.total)
+	}
+	return b.buf.String()
+}
 
 // NativeWorkspace executes standard single-purpose agent tools (read_file, grep,
 // glob, edit_file, write_file, run_command) jailed to a root directory.
@@ -81,7 +211,7 @@ func (w *NativeWorkspace) ReadFile(rel string, startLine, endLine int) (string, 
 	if err != nil {
 		return "", err
 	}
-	data, err := os.ReadFile(full)
+	data, err := readRegularFileBounded(full, maxNativeReadBytes)
 	if err != nil {
 		return "", err
 	}
@@ -138,9 +268,11 @@ func (w *NativeWorkspace) Glob(pattern string) (string, error) {
 				return nil
 			}
 			info, err := os.Stat(resolved)
-			if err != nil || info.IsDir() {
+			if err != nil || !info.Mode().IsRegular() {
 				return nil
 			}
+		} else if !d.Type().IsRegular() {
+			return nil
 		}
 		rel = filepath.ToSlash(rel)
 		if pattern == "" || pattern == "*" || pattern == "**/*" || matchSimpleGlob(pattern, rel) {
@@ -214,7 +346,7 @@ func (w *NativeWorkspace) Grep(regexPattern, fileGlob string, maxHits int) (stri
 		if err != nil {
 			continue
 		}
-		data, err := os.ReadFile(full)
+		data, err := readRegularFileBounded(full, maxNativeReadBytes)
 		if err != nil {
 			continue
 		}
@@ -244,7 +376,7 @@ func (w *NativeWorkspace) EditFile(rel, target, replacement string, replaceAll b
 	if err != nil {
 		return "", err
 	}
-	data, err := os.ReadFile(full)
+	data, err := readRegularFileBounded(full, maxNativeReadBytes)
 	if err != nil {
 		return "", err
 	}
@@ -262,7 +394,7 @@ func (w *NativeWorkspace) EditFile(rel, target, replacement string, replaceAll b
 	} else {
 		updated = strings.Replace(src, target, replacement, 1)
 	}
-	if err := os.WriteFile(full, []byte(updated), 0o644); err != nil {
+	if err := writeRegularFile(full, []byte(updated), 0o644); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("Edited %s (%d replacement(s))", rel, count), nil
@@ -274,10 +406,13 @@ func (w *NativeWorkspace) WriteFile(rel, content string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if err := checkRegularWriteTarget(full); err != nil {
+		return "", err
+	}
 	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+	if err := writeRegularFile(full, []byte(content), 0o644); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("Wrote %s (%d bytes)", rel, len(content)), nil
@@ -292,9 +427,9 @@ func (w *NativeWorkspace) RunCommand(command string, timeout time.Duration) (str
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sh", "-c", command)
 	cmd.Dir = w.Root
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
+	buf := &cappedOutputBuffer{maxSize: maxNativeCommandOutputBytes}
+	cmd.Stdout = buf
+	cmd.Stderr = buf
 	err := cmd.Run()
 	out := buf.String()
 	if err != nil {
