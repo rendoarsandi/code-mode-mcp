@@ -303,58 +303,9 @@ func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 				panic(vm.NewGoError(err))
 			}
 
-			globPat := "**/*"
-			maxEntries := defaultZipMaxEntries
-			var ignore []string
-			if len(call.Arguments) >= 2 && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
-				arg1 := call.Arguments[1]
-				if obj, ok := arg1.(*goja.Object); ok {
-					if obj.ClassName() != "RegExp" {
-						if gv := obj.Get("glob"); gv != nil && !goja.IsUndefined(gv) && !goja.IsNull(gv) {
-							if _, isObj := gv.(*goja.Object); !isObj {
-								if s, ok := gv.Export().(string); ok && s != "" {
-									globPat = s
-								}
-							}
-						} else if pv := obj.Get("pattern"); pv != nil && !goja.IsUndefined(pv) && !goja.IsNull(pv) {
-							if _, isObj := pv.(*goja.Object); !isObj {
-								if s, ok := pv.Export().(string); ok && s != "" {
-									globPat = s
-								}
-							}
-						}
-						if mv := obj.Get("maxEntries"); mv != nil && !goja.IsUndefined(mv) && !goja.IsNull(mv) {
-							if n := int(mv.ToInteger()); n > 0 {
-								maxEntries = n
-							}
-						} else if mv := obj.Get("max"); mv != nil && !goja.IsUndefined(mv) && !goja.IsNull(mv) {
-							if n := int(mv.ToInteger()); n > 0 {
-								maxEntries = n
-							}
-						}
-						if ig := obj.Get("ignore"); ig != nil && !goja.IsUndefined(ig) && !goja.IsNull(ig) {
-							ignore = extractStringSlice(vm, sb.ctx, ig, "zip.list")
-						}
-					} else {
-						panic(vm.NewTypeError(sig + ": second argument must be a glob string, options object, or maxEntries"))
-					}
-				} else {
-					switch exp := arg1.Export().(type) {
-					case string:
-						if exp != "" {
-							globPat = exp
-						}
-					case int64, float64, int:
-						if n := int(arg1.ToInteger()); n > 0 {
-							maxEntries = n
-						}
-					default:
-						panic(vm.NewTypeError(sig + ": second argument must be a glob string, options object, or maxEntries"))
-					}
-				}
-			}
-			if maxEntries > maxZipMaxEntries {
-				maxEntries = maxZipMaxEntries
+			opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, defaultZipMaxEntries, "maxEntries", "max")
+			if opts.maxCount > maxZipMaxEntries {
+				opts.maxCount = maxZipMaxEntries
 			}
 
 			zr, zf, err := openZipReader(abs)
@@ -363,9 +314,9 @@ func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 			}
 			defer zf.Close()
 
-			includeGlob := compileGlob(globPat)
-			ignoreGlobs := compileGlobSet(ignore)
-			entries := make([]zipEntryInfo, 0, min(len(zr.File), maxEntries))
+			includeGlob := compileGlob(opts.globPat)
+			ignoreGlobs := compileGlobSet(opts.ignore)
+			entries := make([]zipEntryInfo, 0, min(len(zr.File), opts.maxCount))
 			truncated := false
 			for _, f := range zr.File {
 				if sb.ctx.Err() != nil {
@@ -378,7 +329,7 @@ func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 				if !includeGlob.match(name) {
 					continue
 				}
-				if len(entries) >= maxEntries {
+				if len(entries) >= opts.maxCount {
 					truncated = true
 					break
 				}
