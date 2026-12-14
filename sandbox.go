@@ -4524,6 +4524,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				panic(vm.NewTypeError(sig + " requires a string or RegExp as argument 1"))
 			}
 			rawPattern, re := parseRegexArg(vm, call.Arguments[0], sig)
+			matcher := newGrepMatcher(re)
 			opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 200, "maxHits", "max")
 
 			entries, _, err := sb.walkEntries(opts.globPat, 2000, opts.ignore)
@@ -4539,32 +4540,14 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			perFile := make([][]hit, len(entries))
 			skippedLarge := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
 				var local []hit
-				lineIdx := 0
-				rem := data
-				for {
-					nl := bytes.IndexByte(rem, '\n')
-					var lineBytes []byte
-					if nl >= 0 {
-						lineBytes = rem[:nl]
-					} else {
-						lineBytes = rem
+				matcher.scanLines(data, func(lineNum int, lineBytes []byte) bool {
+					trimmed := strings.TrimSpace(string(lineBytes))
+					if len(trimmed) > 200 {
+						trimmed = trimmed[:200] + "..."
 					}
-					if re.Match(lineBytes) {
-						trimmed := strings.TrimSpace(string(lineBytes))
-						if len(trimmed) > 200 {
-							trimmed = trimmed[:200] + "..."
-						}
-						local = append(local, hit{File: rel, Line: lineIdx + 1, Text: trimmed})
-						if len(local) >= opts.maxCount+1 {
-							break
-						}
-					}
-					if nl < 0 {
-						break
-					}
-					rem = rem[nl+1:]
-					lineIdx++
-				}
+					local = append(local, hit{File: rel, Line: lineNum, Text: trimmed})
+					return len(local) < opts.maxCount+1
+				})
 				perFile[idx] = local
 				return len(local)
 			})
@@ -4582,6 +4565,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				panic(vm.NewTypeError(sig + " requires a string or RegExp as argument 1"))
 			}
 			rawPattern, re := parseRegexArg(vm, call.Arguments[0], sig)
+			matcher := newGrepMatcher(re)
 			opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 8, "maxFns", "max")
 			if opts.maxCount > 30 {
 				opts.maxCount = 30
@@ -4611,55 +4595,39 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				var syms []symbolInfo
 				var local []*grepFnEntry
 				var seen map[string]*grepFnEntry
-				lineIdx := 0
-				rem := data
-				for {
-					nl := bytes.IndexByte(rem, '\n')
-					var lineBytes []byte
-					if nl >= 0 {
-						lineBytes = rem[:nl]
-					} else {
-						lineBytes = rem
+				matcher.scanLines(data, func(lineNum int, _ []byte) bool {
+					if lines == nil {
+						text := string(data)
+						lines = strings.Split(text, "\n")
+						syms = extractSymbolsWithText(rel, text, lines)
+						local = make([]*grepFnEntry, 0, 4)
+						seen = make(map[string]*grepFnEntry)
 					}
-					if re.Match(lineBytes) {
-						if lines == nil {
-							text := string(data)
-							lines = strings.Split(text, "\n")
-							syms = extractSymbolsWithText(rel, text, lines)
-							local = make([]*grepFnEntry, 0, 4)
-							seen = make(map[string]*grepFnEntry)
-						}
-						lineNum := lineIdx + 1
-						fn := extractFunctionAtMetaWithSymbols(rel, lines, syms, lineNum, opts.maxLines)
-						key := fmt.Sprintf("%s:%d:%d", rel, fn.StartLine, fn.EndLine)
-						if existing, ok := seen[key]; ok {
-							existing.HitLines = append(existing.HitLines, lineNum)
-						} else {
-							if len(local) >= opts.maxCount+1 {
-								break
-							}
-							entry := &grepFnEntry{
-								Found:     fn.Found,
-								File:      fn.File,
-								Symbol:    fn.Symbol,
-								Receiver:  fn.Receiver,
-								Signature: fn.Signature,
-								StartLine: fn.StartLine,
-								EndLine:   fn.EndLine,
-								HitLines:  []int{lineNum},
-								Truncated: fn.Truncated,
-								Text:      formatFnResultText(lines, fn.StartLine, fn.EndLine),
-							}
-							seen[key] = entry
-							local = append(local, entry)
-						}
+					fn := extractFunctionAtMetaWithSymbols(rel, lines, syms, lineNum, opts.maxLines)
+					key := fmt.Sprintf("%s:%d:%d", rel, fn.StartLine, fn.EndLine)
+					if existing, ok := seen[key]; ok {
+						existing.HitLines = append(existing.HitLines, lineNum)
+						return true
 					}
-					if nl < 0 {
-						break
+					if len(local) >= opts.maxCount+1 {
+						return false
 					}
-					rem = rem[nl+1:]
-					lineIdx++
-				}
+					entry := &grepFnEntry{
+						Found:     fn.Found,
+						File:      fn.File,
+						Symbol:    fn.Symbol,
+						Receiver:  fn.Receiver,
+						Signature: fn.Signature,
+						StartLine: fn.StartLine,
+						EndLine:   fn.EndLine,
+						HitLines:  []int{lineNum},
+						Truncated: fn.Truncated,
+						Text:      formatFnResultText(lines, fn.StartLine, fn.EndLine),
+					}
+					seen[key] = entry
+					local = append(local, entry)
+					return true
+				})
 				perFile[idx] = local
 				return len(local)
 			})
