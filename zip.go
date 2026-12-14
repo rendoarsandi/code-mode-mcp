@@ -314,10 +314,11 @@ func grepZipArchive(
 			continue
 		}
 		name := filepath.ToSlash(f.Name)
-		if ignoreGlobs.match(name) {
+		matchName := strings.TrimPrefix(name, "./")
+		if ignoreGlobs.matchNormalized(matchName) {
 			continue
 		}
-		if !includeGlob.match(name) {
+		if !includeGlob.matchNormalized(matchName) {
 			continue
 		}
 		if f.UncompressedSize64 > uint64(defaultZipMaxReadBytes) {
@@ -506,10 +507,11 @@ func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 					panic(vm.NewGoError(sb.ctx.Err()))
 				}
 				name := filepath.ToSlash(f.Name)
-				if ignoreGlobs.match(name) {
+				matchName := strings.TrimPrefix(name, "./")
+				if ignoreGlobs.matchNormalized(matchName) {
 					continue
 				}
-				if !includeGlob.match(name) {
+				if !includeGlob.matchNormalized(matchName) {
 					continue
 				}
 				if len(entries) >= opts.maxCount {

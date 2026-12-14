@@ -1727,48 +1727,206 @@ func (s *sandbox) resolvePath(rel string) (string, string, error) {
 	return checkPath, filepath.ToSlash(relOut), nil
 }
 
-// compiledGlob is a reusable glob matcher compiled once from a pattern.
-// It supports "**" recursive segments and "{a,b,c}" brace alternation.
-type compiledGlob struct {
-	matchAll     bool
-	re           *regexp.Regexp
-	literal      string
-	staticPrefix string
+// globKind identifies the specialized fast-path matcher selected by compileGlob.
+type globKind uint8
+
+const (
+	globKindNone globKind = iota
+	globKindMatchAll
+	globKindExact                  // relPath == a
+	globKindPrefix                 // strings.HasPrefix(relPath, a)
+	globKindSuffix                 // strings.HasSuffix(relPath, a)
+	globKindPathSuffix             // matchPathSuffix(relPath, a)
+	globKindAnySegment             // strings.HasPrefix(relPath, a) || strings.Contains(relPath, b)
+	globKindPrefixSingleStarSuffix // prefix + [^/]* + suffix
+	globKindPrefixAnySuffix        // prefix + .* + suffix
+	globKindPrefixPathSuffix       // prefix + (?:.*/)? + suffix
+	globKindSuffixSet              // any s in list: strings.HasSuffix(relPath, s)
+	globKindExactSet               // any s in list: relPath == s
+	globKindMulti                  // any m in sub: m.matchNormalized(relPath)
+	globKindRegex                  // re != nil && re.MatchString(relPath)
+)
+
+const maxGlobBraceExpansion = 16
+
+type globMatcher struct {
+	kind globKind
+	a    string
+	b    string
 }
 
-func analyzeGlobPrefix(pattern string) (literal, staticPrefix string) {
-	if pattern == "" {
-		return "", ""
+func normalizeGlobPath(p string) string {
+	return filepath.ToSlash(strings.TrimPrefix(p, "./"))
+}
+
+func matchPathSuffix(path, suffix string) bool {
+	if !strings.HasSuffix(path, suffix) {
+		return false
 	}
-	segs := strings.Split(pattern, "/")
-	if !strings.ContainsAny(pattern, "*?{}") {
-		for _, seg := range segs {
-			if seg == "" || seg == "." || seg == ".." {
-				return "", ""
+	return len(path) == len(suffix) || path[len(path)-len(suffix)-1] == '/'
+}
+
+func (m globMatcher) matchNormalized(relPath string) bool {
+	switch m.kind {
+	case globKindMatchAll:
+		return true
+	case globKindExact:
+		return relPath == m.a
+	case globKindPrefix:
+		return strings.HasPrefix(relPath, m.a)
+	case globKindSuffix:
+		return strings.HasSuffix(relPath, m.a)
+	case globKindPathSuffix:
+		return matchPathSuffix(relPath, m.a)
+	case globKindAnySegment:
+		return strings.HasPrefix(relPath, m.a) || strings.Contains(relPath, m.b)
+	case globKindPrefixSingleStarSuffix:
+		return len(relPath) >= len(m.a)+len(m.b) &&
+			strings.HasPrefix(relPath, m.a) &&
+			strings.HasSuffix(relPath, m.b) &&
+			strings.IndexByte(relPath[len(m.a):len(relPath)-len(m.b)], '/') < 0
+	case globKindPrefixAnySuffix:
+		return len(relPath) >= len(m.a)+len(m.b) &&
+			strings.HasPrefix(relPath, m.a) &&
+			strings.HasSuffix(relPath, m.b)
+	case globKindPrefixPathSuffix:
+		return strings.HasPrefix(relPath, m.a) && matchPathSuffix(relPath[len(m.a):], m.b)
+	default:
+		return false
+	}
+}
+
+// expandSimpleBraces expands non-nested, balanced {a,b} brace groups into
+// candidate patterns when the expanded count stays within maxExpanded and
+// expansion cannot alter wildcard tokenization.
+func expandSimpleBraces(pattern string, maxExpanded int) ([]string, bool) {
+	if maxExpanded <= 0 {
+		return nil, false
+	}
+	results := []string{""}
+	i := 0
+	for i < len(pattern) {
+		openIdx := strings.IndexByte(pattern[i:], '{')
+		closeBeforeOpen := strings.IndexByte(pattern[i:], '}')
+		if closeBeforeOpen >= 0 && (openIdx < 0 || closeBeforeOpen < openIdx) {
+			return nil, false
+		}
+		if openIdx < 0 {
+			tail := pattern[i:]
+			for j := range results {
+				results[j] += tail
 			}
-		}
-		if len(segs) > 1 {
-			return pattern, strings.Join(segs[:len(segs)-1], "/")
-		}
-		return pattern, ""
-	}
-	var prefixSegs []string
-	for i := 0; i < len(segs)-1; i++ {
-		seg := segs[i]
-		if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, "*?{}") {
 			break
 		}
-		prefixSegs = append(prefixSegs, seg)
+		openPos := i + openIdx
+		prefix := pattern[i:openPos]
+		closeIdx := strings.IndexByte(pattern[openPos+1:], '}')
+		if closeIdx < 0 {
+			return nil, false
+		}
+		closePos := openPos + 1 + closeIdx
+		body := pattern[openPos+1 : closePos]
+		if strings.IndexByte(body, '{') >= 0 {
+			return nil, false
+		}
+		alts := strings.Split(body, ",")
+		if len(results)*len(alts) > maxExpanded {
+			return nil, false
+		}
+		prevIsStar := openPos > 0 && pattern[openPos-1] == '*'
+		nextIsStarOrSlash := closePos+1 < len(pattern) && (pattern[closePos+1] == '*' || pattern[closePos+1] == '/')
+		for _, alt := range alts {
+			if strings.ContainsAny(alt, "*?/") {
+				return nil, false
+			}
+			if alt == "" && (prevIsStar || nextIsStarOrSlash) {
+				return nil, false
+			}
+		}
+		next := make([]string, 0, len(results)*len(alts))
+		for _, r := range results {
+			base := r + prefix
+			for _, alt := range alts {
+				next = append(next, base+alt)
+			}
+		}
+		results = next
+		i = closePos + 1
 	}
-	return "", strings.Join(prefixSegs, "/")
+	return results, true
 }
 
-func compileGlob(pattern string) compiledGlob {
-	pattern = filepath.ToSlash(strings.TrimPrefix(pattern, "./"))
-	if pattern == "" || pattern == "*" || pattern == "**" || pattern == "**/*" {
-		return compiledGlob{matchAll: true}
+// classifySimpleGlob maps a normalized pattern containing no ?, {, or }
+// into a specialized allocation-free globMatcher.
+func classifySimpleGlob(p string) (globMatcher, bool) {
+	if p == "" || p == "*" || p == "**" || p == "**/*" {
+		return globMatcher{kind: globKindMatchAll}, true
 	}
-	literal, staticPrefix := analyzeGlobPrefix(pattern)
+	firstStar := strings.IndexByte(p, '*')
+	if firstStar < 0 {
+		return globMatcher{kind: globKindExact, a: p}, true
+	}
+	// Check for **/
+	if firstStar+2 < len(p) && p[firstStar+1] == '*' && p[firstStar+2] == '/' {
+		prefix := p[:firstStar]
+		rest := p[firstStar+3:]
+		if strings.IndexByte(rest, '*') < 0 {
+			if prefix == "" {
+				return globMatcher{kind: globKindPathSuffix, a: rest}, true
+			}
+			return globMatcher{kind: globKindPrefixPathSuffix, a: prefix, b: rest}, true
+		}
+		if rest[0] == '*' && strings.IndexByte(rest[1:], '*') < 0 {
+			suffix := rest[1:]
+			if prefix == "" && suffix == "" {
+				return globMatcher{kind: globKindMatchAll}, true
+			}
+			if prefix == "" {
+				return globMatcher{kind: globKindSuffix, a: suffix}, true
+			}
+			if suffix == "" {
+				return globMatcher{kind: globKindPrefix, a: prefix}, true
+			}
+			return globMatcher{kind: globKindPrefixAnySuffix, a: prefix, b: suffix}, true
+		}
+		if prefix == "" {
+			if mid, ok := strings.CutSuffix(rest, "/**/*"); ok && mid != "" && strings.IndexByte(mid, '*') < 0 {
+				return globMatcher{kind: globKindAnySegment, a: mid + "/", b: "/" + mid + "/"}, true
+			}
+			if mid, ok := strings.CutSuffix(rest, "/**"); ok && mid != "" && strings.IndexByte(mid, '*') < 0 {
+				return globMatcher{kind: globKindAnySegment, a: mid + "/", b: "/" + mid + "/"}, true
+			}
+		}
+		return globMatcher{}, false
+	}
+	// Check for ** (not followed by /)
+	if firstStar+1 < len(p) && p[firstStar+1] == '*' {
+		prefix := p[:firstStar]
+		rest := p[firstStar+2:]
+		if strings.IndexByte(rest, '*') >= 0 {
+			return globMatcher{}, false
+		}
+		if prefix == "" && rest == "" {
+			return globMatcher{kind: globKindMatchAll}, true
+		}
+		if prefix == "" {
+			return globMatcher{kind: globKindSuffix, a: rest}, true
+		}
+		if rest == "" {
+			return globMatcher{kind: globKindPrefix, a: prefix}, true
+		}
+		return globMatcher{kind: globKindPrefixAnySuffix, a: prefix, b: rest}, true
+	}
+	// Single *
+	prefix := p[:firstStar]
+	rest := p[firstStar+1:]
+	if strings.IndexByte(rest, '*') >= 0 {
+		return globMatcher{}, false
+	}
+	return globMatcher{kind: globKindPrefixSingleStarSuffix, a: prefix, b: rest}, true
+}
+
+func compileGlobRegex(pattern string) (*regexp.Regexp, error) {
 	var re strings.Builder
 	re.WriteString("^")
 	braceDepth := 0
@@ -1817,35 +1975,219 @@ func compileGlob(pattern string) compiledGlob {
 		braceDepth--
 	}
 	re.WriteString("$")
-	compiled, err := regexp.Compile(re.String())
+	return regexp.Compile(re.String())
+}
+
+// compiledGlob is a reusable glob matcher compiled once from a pattern.
+// It supports "**" recursive segments and "{a,b,c}" brace alternation.
+type compiledGlob struct {
+	kind         globKind
+	a            string
+	b            string
+	list         []string
+	sub          []globMatcher
+	re           *regexp.Regexp
+	literal      string
+	staticPrefix string
+}
+
+func analyzeGlobPrefix(pattern string) (literal, staticPrefix string) {
+	if pattern == "" {
+		return "", ""
+	}
+	segs := strings.Split(pattern, "/")
+	if !strings.ContainsAny(pattern, "*?{}") {
+		for _, seg := range segs {
+			if seg == "" || seg == "." || seg == ".." {
+				return "", ""
+			}
+		}
+		if len(segs) > 1 {
+			return pattern, strings.Join(segs[:len(segs)-1], "/")
+		}
+		return pattern, ""
+	}
+	var prefixSegs []string
+	for i := 0; i < len(segs)-1; i++ {
+		seg := segs[i]
+		if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, "*?{}") {
+			break
+		}
+		prefixSegs = append(prefixSegs, seg)
+	}
+	return "", strings.Join(prefixSegs, "/")
+}
+
+func compileGlob(pattern string) compiledGlob {
+	pattern = normalizeGlobPath(pattern)
+	if pattern == "" || pattern == "*" || pattern == "**" || pattern == "**/*" {
+		return compiledGlob{kind: globKindMatchAll}
+	}
+	literal, staticPrefix := analyzeGlobPrefix(pattern)
+
+	if strings.IndexByte(pattern, '?') < 0 {
+		if !strings.ContainsAny(pattern, "{}") {
+			if m, ok := classifySimpleGlob(pattern); ok {
+				return compiledGlob{
+					kind:         m.kind,
+					a:            m.a,
+					b:            m.b,
+					literal:      literal,
+					staticPrefix: staticPrefix,
+				}
+			}
+		} else if expanded, ok := expandSimpleBraces(pattern, maxGlobBraceExpansion); ok {
+			sub := make([]globMatcher, 0, len(expanded))
+			allOK := true
+			allSuffix := true
+			allExact := true
+			for _, ep := range expanded {
+				m, mOK := classifySimpleGlob(ep)
+				if !mOK {
+					allOK = false
+					break
+				}
+				if m.kind == globKindMatchAll {
+					return compiledGlob{
+						kind:         globKindMatchAll,
+						literal:      literal,
+						staticPrefix: staticPrefix,
+					}
+				}
+				if m.kind != globKindSuffix {
+					allSuffix = false
+				}
+				if m.kind != globKindExact {
+					allExact = false
+				}
+				sub = append(sub, m)
+			}
+			if allOK && len(sub) > 0 {
+				if len(sub) == 1 {
+					return compiledGlob{
+						kind:         sub[0].kind,
+						a:            sub[0].a,
+						b:            sub[0].b,
+						literal:      literal,
+						staticPrefix: staticPrefix,
+					}
+				}
+				if allSuffix {
+					list := make([]string, len(sub))
+					for i, m := range sub {
+						list[i] = m.a
+					}
+					return compiledGlob{
+						kind:         globKindSuffixSet,
+						list:         list,
+						literal:      literal,
+						staticPrefix: staticPrefix,
+					}
+				}
+				if allExact {
+					list := make([]string, len(sub))
+					for i, m := range sub {
+						list[i] = m.a
+					}
+					return compiledGlob{
+						kind:         globKindExactSet,
+						list:         list,
+						literal:      literal,
+						staticPrefix: staticPrefix,
+					}
+				}
+				return compiledGlob{
+					kind:         globKindMulti,
+					sub:          sub,
+					literal:      literal,
+					staticPrefix: staticPrefix,
+				}
+			}
+		}
+	}
+
+	compiled, err := compileGlobRegex(pattern)
 	if err != nil {
 		return compiledGlob{}
 	}
 	return compiledGlob{
+		kind:         globKindRegex,
 		re:           compiled,
 		literal:      literal,
 		staticPrefix: staticPrefix,
 	}
 }
 
-func (g compiledGlob) match(relPath string) bool {
-	if g.matchAll {
+func (g compiledGlob) matchNormalized(relPath string) bool {
+	switch g.kind {
+	case globKindMatchAll:
 		return true
-	}
-	if g.re == nil {
+	case globKindExact:
+		return relPath == g.a
+	case globKindPrefix:
+		return strings.HasPrefix(relPath, g.a)
+	case globKindSuffix:
+		return strings.HasSuffix(relPath, g.a)
+	case globKindPathSuffix:
+		return matchPathSuffix(relPath, g.a)
+	case globKindAnySegment:
+		return strings.HasPrefix(relPath, g.a) || strings.Contains(relPath, g.b)
+	case globKindPrefixSingleStarSuffix:
+		return len(relPath) >= len(g.a)+len(g.b) &&
+			strings.HasPrefix(relPath, g.a) &&
+			strings.HasSuffix(relPath, g.b) &&
+			strings.IndexByte(relPath[len(g.a):len(relPath)-len(g.b)], '/') < 0
+	case globKindPrefixAnySuffix:
+		return len(relPath) >= len(g.a)+len(g.b) &&
+			strings.HasPrefix(relPath, g.a) &&
+			strings.HasSuffix(relPath, g.b)
+	case globKindPrefixPathSuffix:
+		return strings.HasPrefix(relPath, g.a) && matchPathSuffix(relPath[len(g.a):], g.b)
+	case globKindSuffixSet:
+		for _, s := range g.list {
+			if strings.HasSuffix(relPath, s) {
+				return true
+			}
+		}
+		return false
+	case globKindExactSet:
+		for _, s := range g.list {
+			if relPath == s {
+				return true
+			}
+		}
+		return false
+	case globKindMulti:
+		for i := range g.sub {
+			if g.sub[i].matchNormalized(relPath) {
+				return true
+			}
+		}
+		return false
+	case globKindRegex:
+		return g.re != nil && g.re.MatchString(relPath)
+	default:
 		return false
 	}
-	relPath = filepath.ToSlash(strings.TrimPrefix(relPath, "./"))
-	return g.re.MatchString(relPath)
+}
+
+func (g compiledGlob) match(relPath string) bool {
+	if g.kind == globKindMatchAll {
+		return true
+	}
+	if g.kind == globKindNone {
+		return false
+	}
+	return g.matchNormalized(normalizeGlobPath(relPath))
 }
 
 // compiledGlobSet matches a path against a pre-compiled list of non-empty glob patterns,
 // and tracks directory-level prune matchers for patterns matching all descendants of a directory.
 type compiledGlobSet struct {
 	matchAll    bool
-	matchers    []*regexp.Regexp
+	matchers    []compiledGlob
 	dirMatchAll bool
-	dirMatchers []*regexp.Regexp
+	dirMatchers []compiledGlob
 }
 
 func extractDirPrunePattern(normPattern string) string {
@@ -1878,23 +2220,35 @@ func compileGlobSet(patterns []string) compiledGlobSet {
 			continue
 		}
 		g := compileGlob(p)
-		if g.matchAll {
+		if g.kind == globKindMatchAll {
 			return compiledGlobSet{matchAll: true}
 		}
-		if g.re != nil {
-			set.matchers = append(set.matchers, g.re)
+		if g.kind != globKindNone {
+			set.matchers = append(set.matchers, g)
 		}
-		norm := filepath.ToSlash(strings.TrimPrefix(p, "./"))
+		norm := normalizeGlobPath(p)
 		if dirPat := extractDirPrunePattern(norm); dirPat != "" {
 			dg := compileGlob(dirPat)
-			if dg.matchAll {
+			if dg.kind == globKindMatchAll {
 				set.dirMatchAll = true
-			} else if dg.re != nil {
-				set.dirMatchers = append(set.dirMatchers, dg.re)
+			} else if dg.kind != globKindNone {
+				set.dirMatchers = append(set.dirMatchers, dg)
 			}
 		}
 	}
 	return set
+}
+
+func (s compiledGlobSet) matchNormalized(relPath string) bool {
+	if s.matchAll {
+		return true
+	}
+	for i := range s.matchers {
+		if s.matchers[i].matchNormalized(relPath) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s compiledGlobSet) match(relPath string) bool {
@@ -1904,36 +2258,40 @@ func (s compiledGlobSet) match(relPath string) bool {
 	if len(s.matchers) == 0 {
 		return false
 	}
-	relPath = filepath.ToSlash(strings.TrimPrefix(relPath, "./"))
-	for _, re := range s.matchers {
-		if re.MatchString(relPath) {
-			return true
-		}
-	}
-	return false
+	return s.matchNormalized(normalizeGlobPath(relPath))
 }
 
 func (s compiledGlobSet) hasDirPruning() bool {
 	return s.matchAll || s.dirMatchAll || len(s.dirMatchers) > 0
 }
 
-func (s compiledGlobSet) shouldSkipDir(relDir string) bool {
+func (s compiledGlobSet) shouldSkipDirNormalized(relDir string) bool {
 	if s.matchAll {
 		return true
 	}
-	relDir = filepath.ToSlash(strings.TrimPrefix(relDir, "./"))
 	if relDir == "" || relDir == "." {
 		return false
 	}
 	if s.dirMatchAll {
 		return true
 	}
-	for _, re := range s.dirMatchers {
-		if re.MatchString(relDir) {
+	for i := range s.dirMatchers {
+		if s.dirMatchers[i].matchNormalized(relDir) {
 			return true
 		}
 	}
 	return false
+}
+
+func (s compiledGlobSet) shouldSkipDir(relDir string) bool {
+	if s.matchAll {
+		return true
+	}
+	relDir = normalizeGlobPath(relDir)
+	if relDir == "" || relDir == "." {
+		return false
+	}
+	return s.shouldSkipDirNormalized(relDir)
 }
 
 type walkedFile struct {
@@ -1991,7 +2349,7 @@ func (s *sandbox) walkEntries(pattern string, maxFiles int, ignore []string) ([]
 	// Fast path for literal file paths: avoid filepath.WalkDir completely.
 	if includeGlob.literal != "" {
 		lit := includeGlob.literal
-		if ignoreGlobs.match(lit) {
+		if ignoreGlobs.matchNormalized(lit) {
 			return nil, false, nil
 		}
 		segs := strings.Split(lit, "/")
@@ -2042,7 +2400,7 @@ func (s *sandbox) walkEntries(pattern string, maxFiles int, ignore []string) ([]
 				relPrefix.WriteByte('/')
 			}
 			relPrefix.WriteString(seg)
-			if ignoreGlobs.hasDirPruning() && ignoreGlobs.shouldSkipDir(relPrefix.String()) {
+			if ignoreGlobs.hasDirPruning() && ignoreGlobs.shouldSkipDirNormalized(relPrefix.String()) {
 				return nil, false, nil
 			}
 			cur = filepath.Join(cur, seg)
@@ -2073,7 +2431,7 @@ func (s *sandbox) walkEntries(pattern string, maxFiles int, ignore []string) ([]
 			}
 			if hasDirPrune {
 				relDir := relFromRoot(realRoot, p)
-				if ignoreGlobs.shouldSkipDir(relDir) {
+				if ignoreGlobs.shouldSkipDirNormalized(relDir) {
 					return filepath.SkipDir
 				}
 			}
@@ -2083,10 +2441,10 @@ func (s *sandbox) walkEntries(pattern string, maxFiles int, ignore []string) ([]
 		if relSlash == "" {
 			return nil
 		}
-		if ignoreGlobs.match(relSlash) {
+		if ignoreGlobs.matchNormalized(relSlash) {
 			return nil
 		}
-		if includeGlob.match(relSlash) {
+		if includeGlob.matchNormalized(relSlash) {
 			abs := p
 			if d.Type()&fs.ModeSymlink != 0 {
 				resolvedAbs, _, err := s.resolvePath(relSlash)
