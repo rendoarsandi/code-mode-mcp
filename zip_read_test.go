@@ -435,7 +435,7 @@ func TestZipCacheLRUEvictionClosesHandles(t *testing.T) {
 	for i := range paths {
 		p := filepath.Join(ws, fmt.Sprintf("arch_%02d.zip", i))
 		writeTestZip(t, p, []zipTestEntry{
-			{name: "id.txt", data: []byte(fmt.Sprintf("archive-%02d\n", i))},
+			{name: "id.txt", data: fmt.Appendf(nil, "archive-%02d\n", i)},
 		})
 		paths[i] = p
 	}
@@ -637,7 +637,7 @@ func makeBenchZip2000Entries(tb testing.TB) string {
 	for i := range entries {
 		entries[i] = zipTestEntry{
 			name: fmt.Sprintf("pkg/sub_%02d/entry_%04d.txt", i%20, i),
-			data: []byte(fmt.Sprintf("header %04d\nbody line for entry %04d\ntrailer\n", i, i)),
+			data: fmt.Appendf(nil, "header %04d\nbody line for entry %04d\ntrailer\n", i, i),
 		}
 	}
 	writeTestZip(tb, zipPath, entries)

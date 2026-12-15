@@ -227,7 +227,7 @@ func TestZipGrepEquivalenceAndRace(t *testing.T) {
 
 	// 24 text entries interleaved with binary and oversized entries to exercise
 	// multi-wave parallel scanning and truncation boundaries.
-	for i := 0; i < 24; i++ {
+	for i := range 24 {
 		name := fmt.Sprintf("src/file_%02d.txt", i)
 		var b strings.Builder
 		b.WriteString(fmt.Sprintf("header %02d\r\n", i))
@@ -389,7 +389,7 @@ func makeBenchZip200x32KiB(tb testing.TB, earlyHits bool) string {
 
 	// Build a 32 KiB text payload (~512 lines of 64 bytes each).
 	var base strings.Builder
-	for line := 0; line < 512; line++ {
+	for line := range 512 {
 		fmt.Fprintf(&base, "line_%04d_payload_alpha_beta_gamma_delta_epsilon_zeta_eta_theta\n", line)
 	}
 	baseBytes := []byte(base.String())
@@ -399,7 +399,7 @@ func makeBenchZip200x32KiB(tb testing.TB, earlyHits bool) string {
 		tb.Fatalf("create bench zip: %v", err)
 	}
 	zw := zip.NewWriter(f)
-	for i := 0; i < 200; i++ {
+	for i := range 200 {
 		w, err := zw.Create(fmt.Sprintf("pkg/entry_%03d.txt", i))
 		if err != nil {
 			tb.Fatalf("create entry %d: %v", i, err)

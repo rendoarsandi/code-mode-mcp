@@ -571,10 +571,7 @@ func (s *sandbox) readDiskFileBoundedInto(abs string, dst []byte, maxFileBytes i
 			need = int(maxRead)
 		}
 		if cap(buf) < need {
-			newCap := cap(buf) * 2
-			if newCap < need {
-				newCap = need
-			}
+			newCap := max(cap(buf)*2, need)
 			if int64(newCap) > maxRead {
 				newCap = int(maxRead)
 			}
@@ -585,10 +582,7 @@ func (s *sandbox) readDiskFileBoundedInto(abs string, dst []byte, maxFileBytes i
 	var readErr error
 	for int64(len(buf)) < maxRead {
 		if len(buf) == cap(buf) {
-			newCap := cap(buf) * 2
-			if newCap < 512 {
-				newCap = 512
-			}
+			newCap := max(cap(buf)*2, 512)
 			if int64(newCap) > maxRead {
 				newCap = int(maxRead)
 			}
@@ -2136,12 +2130,7 @@ func (g compiledGlob) matchNormalized(relPath string) bool {
 		}
 		return false
 	case globKindExactSet:
-		for _, s := range g.list {
-			if relPath == s {
-				return true
-			}
-		}
-		return false
+		return slices.Contains(g.list, relPath)
 	case globKindMulti:
 		for i := range g.sub {
 			if g.sub[i].matchNormalized(relPath) {

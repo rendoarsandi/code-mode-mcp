@@ -2150,10 +2150,10 @@ func TestGitConfigParserDifferentialsNeutralized(t *testing.T) {
 		inc1 := filepath.Join(repo, ".git", " extra.cfg ")
 		inc2 := filepath.Join(repo, ".git", " extra2.cfg ")
 		// Include a UTF-8 BOM in the included file as well to verify recursive BOM stripping.
-		if err := os.WriteFile(inc1, []byte(fmt.Sprintf("\xef\xbb\xbf[filter \"marker\"]\n\tclean = touch %q && cat\n\trequired = true\n", canary)), 0644); err != nil {
+		if err := os.WriteFile(inc1, fmt.Appendf(nil, "\xef\xbb\xbf[filter \"marker\"]\n\tclean = touch %q && cat\n\trequired = true\n", canary), 0644); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(inc2, []byte(fmt.Sprintf("[diff \"ext\"]\n\ttextconv = touch %q\n", canary)), 0644); err != nil {
+		if err := os.WriteFile(inc2, fmt.Appendf(nil, "[diff \"ext\"]\n\ttextconv = touch %q\n", canary), 0644); err != nil {
 			t.Fatal(err)
 		}
 
@@ -2683,7 +2683,7 @@ func TestRunGitBoundedOutputAndEarlyMaxLines(t *testing.T) {
 		chunk = append(chunk, line...)
 	}
 	const largeSizeMiB = 70
-	for i := 0; i < largeSizeMiB; i++ {
+	for range largeSizeMiB {
 		if _, err := f.Write(chunk); err != nil {
 			f.Close()
 			t.Fatal(err)
@@ -3244,7 +3244,7 @@ func TestGitConfigBoundedRegularFileReadsFailClosed(t *testing.T) {
 			payload[i] = '#'
 		}
 		// 5 files * ~255 KiB > 1 MiB total budget.
-		for i := 0; i < 5; i++ {
+		for i := range 5 {
 			name := fmt.Sprintf("part%d.cfg", i)
 			if err := os.WriteFile(filepath.Join(repo, ".git", name), payload, 0644); err != nil {
 				t.Fatal(err)
@@ -3897,7 +3897,7 @@ func TestGitInternalMetadataContainmentBoundsAndEdgeCases(t *testing.T) {
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			t.Fatal(err)
 		}
-		for i := 0; i < 10; i++ {
+		for i := range 10 {
 			if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("ref-%d", i)), []byte("0000\n"), 0644); err != nil {
 				t.Fatal(err)
 			}
@@ -4429,12 +4429,12 @@ func makeGitRepoWithLooseObjects(tb testing.TB, looseCount int) string {
 	runGitCmd("commit", "-m", "initial")
 
 	objectsDir := filepath.Join(ws, ".git", "objects")
-	for i := 0; i < 256; i++ {
+	for i := range 256 {
 		if err := os.MkdirAll(filepath.Join(objectsDir, fmt.Sprintf("%02x", i)), 0755); err != nil {
 			tb.Fatal(err)
 		}
 	}
-	for i := 0; i < looseCount; i++ {
+	for i := range looseCount {
 		fanout := fmt.Sprintf("%02x", i%256)
 		objName := fmt.Sprintf("%038x", i)
 		p := filepath.Join(objectsDir, fanout, objName)

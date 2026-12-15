@@ -498,7 +498,7 @@ func TestZipReadAndGrepQuotaEnforcement(t *testing.T) {
 	}
 	zw := zip.NewWriter(f)
 	payload := bytes.Repeat([]byte("a"), 4*1024*1024)
-	for i := 0; i < 25; i++ {
+	for i := range 25 {
 		w, err := zw.CreateHeader(&zip.FileHeader{
 			Name:   fmt.Sprintf("entry_%02d.txt", i),
 			Method: zip.Deflate,
@@ -579,7 +579,7 @@ func TestZipForgedUncompressedSizeChargesQuota(t *testing.T) {
 	zw := zip.NewWriter(&buf)
 	// Slightly larger than defaultZipMaxReadBytes (4 MiB) so readZipFileLimited hits exceeded=true.
 	payload := bytes.Repeat([]byte("a"), defaultZipMaxReadBytes+1024)
-	for i := 0; i < 18; i++ {
+	for i := range 18 {
 		w, err := zw.CreateHeader(&zip.FileHeader{
 			Name:   fmt.Sprintf("forged_%02d.txt", i),
 			Method: zip.Deflate,
@@ -673,7 +673,7 @@ func TestZipGrepEntryScanCap(t *testing.T) {
 	}
 	zw := zip.NewWriter(f)
 	total := maxZipMaxEntries + 25
-	for i := 0; i < total; i++ {
+	for i := range total {
 		w, err := zw.Create(fmt.Sprintf("entry_%04d.txt", i))
 		if err != nil {
 			t.Fatal(err)
