@@ -544,7 +544,10 @@ func (s *sandbox) readDiskFileBoundedInto(abs string, dst []byte, maxFileBytes i
 		return nil, err
 	}
 	defer f.Close()
+	return s.readOpenFileBoundedInto(f, info, dst, maxFileBytes)
+}
 
+func (s *sandbox) readOpenFileBoundedInto(f *os.File, info os.FileInfo, dst []byte, maxFileBytes int64) ([]byte, error) {
 	remaining := int64(maxReadBytesPerExec)
 	if s.ledger != nil {
 		remaining = s.ledger.remainingReadBytes()
@@ -640,6 +643,187 @@ func (s *sandbox) readFileBytes(abs string) ([]byte, error) {
 		return data, nil
 	}
 	return s.readDiskFileBounded(abs)
+}
+
+const (
+	readSmartMinWindowBytes = 4096
+	readSmartMaxWindowBytes = 16384
+)
+
+func readAtMost(r io.Reader, buf []byte) (int, error) {
+	total := 0
+	for total < len(buf) {
+		n, err := r.Read(buf[total:])
+		if n > 0 {
+			total += n
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return total, nil
+			}
+			return total, err
+		}
+		if n == 0 {
+			return total, nil
+		}
+	}
+	return total, nil
+}
+
+func (s *sandbox) remainingReadQuota() int64 {
+	if s.ledger != nil {
+		return s.ledger.remainingReadBytes()
+	}
+	return maxReadBytesPerExec
+}
+
+func (s *sandbox) chargeReadQuota(n int64) error {
+	if s.ledger != nil {
+		return s.ledger.recordReadBytes(n)
+	}
+	if n > maxReadBytesPerExec {
+		return readQuotaExceededError()
+	}
+	return nil
+}
+
+func (s *sandbox) readSmartBoundedFromOpenFile(f *os.File, rel string, fileSize int64, opts readSmartOptions, shareHint int) (readSmartEntry, error) {
+	budget := shareHint
+	if budget <= 0 || budget > opts.MaxBytes {
+		budget = opts.MaxBytes
+	}
+	windowCap := int64(min(max(budget, readSmartMinWindowBytes), readSmartMaxWindowBytes))
+
+	headCap := windowCap
+	if opts.HeadLines <= 0 {
+		headCap = 0
+	}
+	if headCap > fileSize {
+		headCap = fileSize
+	}
+
+	var headBuf []byte
+	if headCap > 0 {
+		if headCap > s.remainingReadQuota() {
+			return readSmartEntry{}, readQuotaExceededError()
+		}
+		headBuf = make([]byte, headCap)
+		headN, err := readAtMost(f, headBuf)
+		if qErr := s.chargeReadQuota(int64(headN)); qErr != nil {
+			return readSmartEntry{}, qErr
+		}
+		if err != nil {
+			return readSmartEntry{}, err
+		}
+		headBuf = headBuf[:headN]
+		if int64(headN) >= fileSize {
+			return readSmartEntry{Rel: rel, Data: headBuf}, nil
+		}
+	}
+
+	tailCap := windowCap
+	if opts.TailLines <= 0 {
+		tailCap = 0
+	}
+	var tailBuf []byte
+	if tailCap > 0 && int64(len(headBuf)) < fileSize {
+		tailStart := fileSize - tailCap
+		if tailStart <= int64(len(headBuf)) {
+			// Tail window meets or overlaps headBuf; read the remaining bytes once to avoid double-reading.
+			remBytes := fileSize - int64(len(headBuf))
+			if remBytes > s.remainingReadQuota() {
+				return readSmartEntry{}, readQuotaExceededError()
+			}
+			remBuf := make([]byte, remBytes)
+			remN, err := readAtMost(f, remBuf)
+			if qErr := s.chargeReadQuota(int64(remN)); qErr != nil {
+				return readSmartEntry{}, qErr
+			}
+			if err != nil {
+				return readSmartEntry{}, err
+			}
+			full := make([]byte, len(headBuf)+remN)
+			copy(full, headBuf)
+			copy(full[len(headBuf):], remBuf[:remN])
+			return readSmartEntry{Rel: rel, Data: full}, nil
+		}
+
+		if tailCap > s.remainingReadQuota() {
+			return readSmartEntry{}, readQuotaExceededError()
+		}
+		if _, err := f.Seek(tailStart, io.SeekStart); err != nil {
+			return readSmartEntry{}, err
+		}
+		tailBuf = make([]byte, tailCap)
+		tailN, err := readAtMost(f, tailBuf)
+		if qErr := s.chargeReadQuota(int64(tailN)); qErr != nil {
+			return readSmartEntry{}, qErr
+		}
+		if err != nil {
+			return readSmartEntry{}, err
+		}
+		tailBuf = tailBuf[:tailN]
+	}
+
+	return readSmartEntry{
+		Rel:       rel,
+		Bounded:   true,
+		ByteSize:  fileSize,
+		HeadLines: extractBoundedHeadLines(headBuf, opts.HeadLines, int64(len(headBuf)) < fileSize),
+		TailLines: extractBoundedTailLines(tailBuf, true, opts.TailLines),
+	}, nil
+}
+
+func (s *sandbox) readSmartEntry(abs, rel string, opts readSmartOptions, shareHint int) (readSmartEntry, error) {
+	if data, ok := s.staged[abs]; ok {
+		return readSmartEntry{Rel: rel, Data: data}, nil
+	}
+	f, info, err := safepath.OpenRegularFileReadOnly(abs)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && opts.Optional {
+			return readSmartEntry{Rel: rel, Missing: true}, nil
+		}
+		return readSmartEntry{}, err
+	}
+	defer f.Close()
+
+	needsSymbols := opts.Symbols && supportsSymbolExtraction(rel)
+	if !needsSymbols && info.Size() > int64(opts.MaxBytes) {
+		return s.readSmartBoundedFromOpenFile(f, rel, info.Size(), opts, shareHint)
+	}
+
+	data, err := s.readOpenFileBoundedInto(f, info, nil, 0)
+	if err != nil {
+		return readSmartEntry{}, err
+	}
+	return readSmartEntry{Rel: rel, Data: data}, nil
+}
+
+func (s *sandbox) readSmartFiles(paths []string, opts readSmartOptions) (string, error) {
+	opts = normalizeReadSmartOptions(opts)
+	if len(paths) == 0 {
+		return "", nil
+	}
+	shareHint := opts.MaxBytes
+	if len(paths) > 1 {
+		shareHint = max(opts.MaxBytes/len(paths), 400)
+		if shareHint > opts.MaxBytes {
+			shareHint = opts.MaxBytes
+		}
+	}
+	entries := make([]readSmartEntry, 0, len(paths))
+	for _, p := range paths {
+		abs, rel, err := s.resolvePath(p)
+		if err != nil {
+			return "", err
+		}
+		entry, err := s.readSmartEntry(abs, rel, opts, shareHint)
+		if err != nil {
+			return "", err
+		}
+		entries = append(entries, entry)
+	}
+	return formatReadSmart(entries, opts), nil
 }
 
 func (s *sandbox) recordOriginal(abs, rel string) error {
@@ -5231,23 +5415,11 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				}
 			}
 
-			entries := make([]readSmartEntry, 0, len(paths))
-			for _, p := range paths {
-				abs, rel, err := sb.resolvePath(p)
-				if err != nil {
-					panic(vm.NewGoError(err))
-				}
-				data, err := sb.readFileBytes(abs)
-				if err != nil {
-					if errors.Is(err, os.ErrNotExist) && opts.Optional {
-						entries = append(entries, readSmartEntry{Rel: rel, Missing: true})
-						continue
-					}
-					panic(vm.NewGoError(err))
-				}
-				entries = append(entries, readSmartEntry{Rel: rel, Data: data})
+			out, err := sb.readSmartFiles(paths, opts)
+			if err != nil {
+				panic(vm.NewGoError(err))
 			}
-			return vm.ToValue(formatReadSmart(entries, opts))
+			return vm.ToValue(out)
 		},
 		"symbols": func(call goja.FunctionCall) goja.Value {
 			sb := getSB()

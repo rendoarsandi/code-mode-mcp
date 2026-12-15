@@ -168,12 +168,18 @@ func TestCodeReadOversizedAndTryCatchLoop(t *testing.T) {
 		t.Fatalf("expected low allocation delta (<16MiB) for 3x caught 80MiB reads, got %d bytes", allocDelta)
 	}
 
-	// All code_read file helpers must reject the 80 MiB file with a quota error.
+	// All full-read code_read file helpers must reject 80 MiB files with a quota error.
+	// Note: fs.readSmart uses bounded head and tail reads on large non-code files (like big.bin)
+	// so safe outlines succeed within quota, while full-read paths (e.g. large code files with
+	// symbols: true or callers with small remaining budget) still enforce the 64 MiB quota.
+	bigGoPath := filepath.Join(dir, "big.go")
+	createSparseFile(t, bigGoPath, 80<<20)
+
 	helpers := []string{
 		`fs.read("big.bin")`,
 		`fs.readLines("big.bin", 1, 10)`,
 		`fs.json("big.bin")`,
-		`fs.readSmart("big.bin")`,
+		`fs.readSmart("big.go")`,
 		`fs.symbols("big.bin")`,
 		`fs.readFn("big.bin", "foo")`,
 		`fs.readFnAt("big.bin", 1)`,
@@ -187,6 +193,80 @@ func TestCodeReadOversizedAndTryCatchLoop(t *testing.T) {
 		if !strings.Contains(r.Error, "file read byte quota exceeded") {
 			t.Fatalf("%s: expected quota error, got error=%q stdout=%q", expr, r.Error, r.Stdout)
 		}
+	}
+
+	// Bounded head/tail readSmart on an 80 MiB non-code file succeeds safely with low allocation.
+	runtime.ReadMemStats(&before)
+	rSmart := runCodeExec(ExecRequest{
+		Cwd:      dir,
+		ReadOnly: true,
+		Code:     `fs.readSmart("big.bin")`,
+	})
+	runtime.ReadMemStats(&after)
+	if rSmart.Error != "" {
+		t.Fatalf("fs.readSmart(\"big.bin\") unexpected error: %s", rSmart.Error)
+	}
+	smartOut, _ := rSmart.Result.(string)
+	if !strings.Contains(smartOut, "=== big.bin (83886080 bytes) [outline") {
+		t.Fatalf("expected bounded outline header with exact byte size for big.bin, got:\n%s", smartOut)
+	}
+	if allocDelta := after.TotalAlloc - before.TotalAlloc; allocDelta > 16<<20 {
+		t.Fatalf("expected low allocation delta (<16MiB) for bounded readSmart on 80MiB file, got %d bytes", allocDelta)
+	}
+}
+
+func TestReadSmartBoundedQuotaAndFIFO(t *testing.T) {
+	dir := t.TempDir()
+	bigLog := filepath.Join(dir, "server.log")
+	createSparseFile(t, bigLog, 2<<20)
+
+	newSB := func(remainingBudget int64) *sandbox {
+		sb := &sandbox{
+			root:            dir,
+			realRoot:        dir,
+			originals:       make(map[string]origFileSnap),
+			absByRel:        make(map[string]string),
+			committedOnDisk: make(map[string]bool),
+			staged:          make(map[string][]byte),
+			ledger:          newExecLedger(),
+		}
+		if remainingBudget < maxReadBytesPerExec {
+			if err := sb.ledger.recordReadBytes(maxReadBytesPerExec - remainingBudget); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return sb
+	}
+
+	// Remaining budget smaller than head window must reject before reading.
+	sbHead := newSB(1024)
+	if _, err := sbHead.readSmartFiles([]string{"server.log"}, readSmartOptions{MaxBytes: 8200, Symbols: true}); err == nil || !strings.Contains(err.Error(), "file read byte quota exceeded") {
+		t.Fatalf("expected quota error with 1024B remaining before head read, got: %v", err)
+	}
+	if got := sbHead.ledger.remainingReadBytes(); got != 1024 {
+		t.Fatalf("expected pre-check rejection to preserve 1024B remaining, got %d", got)
+	}
+
+	// Remaining budget enough for head window (8200B) but smaller than tail window must reject before tail read.
+	sbTail := newSB(9000)
+	if _, err := sbTail.readSmartFiles([]string{"server.log"}, readSmartOptions{MaxBytes: 8200, Symbols: true}); err == nil || !strings.Contains(err.Error(), "file read byte quota exceeded") {
+		t.Fatalf("expected quota error with 9000B remaining before tail read, got: %v", err)
+	}
+	if got := sbTail.ledger.remainingReadBytes(); got != 800 {
+		t.Fatalf("expected 800B remaining after 8200B head read and pre-check tail rejection, got %d", got)
+	}
+
+	// Non-regular FIFO must be rejected immediately without blocking or charging quota.
+	fifoPath := filepath.Join(dir, "stream.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0600); err != nil {
+		t.Skipf("mkfifo not supported: %v", err)
+	}
+	sbFIFO := newSB(4096)
+	if _, err := sbFIFO.readSmartFiles([]string{"stream.fifo"}, readSmartOptions{MaxBytes: 8200, Symbols: true}); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("expected non-regular file error on FIFO, got: %v", err)
+	}
+	if got := sbFIFO.ledger.remainingReadBytes(); got != 4096 {
+		t.Fatalf("expected remaining budget 4096 after rejected FIFO, got %d", got)
 	}
 }
 

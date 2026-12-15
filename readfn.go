@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"fmt"
 	"go/ast"
@@ -1150,6 +1151,27 @@ func extractBraceSymbols(rel, ext string, lines []string) []symbolInfo {
 	return out
 }
 
+// supportsSymbolExtraction reports whether rel has a file extension for a
+// supported code language. Non-code files (.log, .json, .csv, .txt, .yaml,
+// .xml, .md, .bin, etc.) return false so symbol extraction skips brace scans.
+func supportsSymbolExtraction(rel string) bool {
+	ext := strings.ToLower(filepath.Ext(rel))
+	switch ext {
+	case ".go",
+		".js", ".mjs", ".cjs", ".jsx",
+		".ts", ".mts", ".cts", ".tsx",
+		".py", ".pyi",
+		".rs",
+		".smali",
+		".java", ".kt", ".kts",
+		".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx",
+		".cs", ".swift", ".php", ".dart", ".scala", ".groovy", ".zig", ".sol":
+		return true
+	default:
+		return false
+	}
+}
+
 func extractSymbolsFromLines(rel string, lines []string) []symbolInfo {
 	ext := strings.ToLower(filepath.Ext(rel))
 	if ext == ".go" {
@@ -1160,8 +1182,11 @@ func extractSymbolsFromLines(rel string, lines []string) []symbolInfo {
 	if ext == ".smali" {
 		return extractSmaliSymbols(lines)
 	}
-	if ext == ".py" {
+	if ext == ".py" || ext == ".pyi" {
 		return extractPythonSymbols(lines)
+	}
+	if !supportsSymbolExtraction(rel) {
+		return nil
 	}
 	return extractBraceSymbols(rel, ext, lines)
 }
@@ -1291,9 +1316,123 @@ type readSmartOptions struct {
 }
 
 type readSmartEntry struct {
-	Rel     string
-	Data    []byte
-	Missing bool
+	Rel       string
+	Data      []byte
+	Missing   bool
+	Bounded   bool
+	ByteSize  int64
+	HeadLines []string
+	TailLines []string
+}
+
+func normalizeReadSmartOptions(opts readSmartOptions) readSmartOptions {
+	if opts.MaxLines <= 0 {
+		opts.MaxLines = 250
+	}
+	if opts.MaxBytes <= 0 {
+		opts.MaxBytes = 8200
+	}
+	if opts.HeadLines <= 0 {
+		opts.HeadLines = 30
+	}
+	if opts.TailLines <= 0 {
+		opts.TailLines = 15
+	}
+	return opts
+}
+
+// extractFirstNLinesFromBytes returns the first n elements of strings.Split(string(data), "\n")
+// without converting the entire byte slice to a string or splitting all lines.
+func extractFirstNLinesFromBytes(data []byte, n int) []string {
+	if n <= 0 {
+		return nil
+	}
+	out := make([]string, 0, min(n, 64))
+	start := 0
+	for len(out) < n {
+		idx := bytes.IndexByte(data[start:], '\n')
+		if idx < 0 {
+			out = append(out, string(data[start:]))
+			break
+		}
+		out = append(out, string(data[start:start+idx]))
+		start += idx + 1
+	}
+	return out
+}
+
+// extractLastNLinesFromBytes returns the last n elements of strings.Split(string(data), "\n")
+// without converting the entire byte slice to a string or splitting all lines.
+func extractLastNLinesFromBytes(data []byte, n int) []string {
+	if n <= 0 {
+		return nil
+	}
+	pos := len(data)
+	found := 0
+	start := 0
+	for pos > 0 {
+		idx := bytes.LastIndexByte(data[:pos], '\n')
+		if idx < 0 {
+			start = 0
+			break
+		}
+		found++
+		if found == n {
+			start = idx + 1
+			break
+		}
+		pos = idx
+	}
+	return strings.Split(string(data[start:]), "\n")
+}
+
+// extractBoundedHeadLines extracts up to maxLines lines from a prefix window of a larger file.
+// When truncatedEnd is true and at least one newline is present, the trailing incomplete line
+// fragment is omitted.
+func extractBoundedHeadLines(headBuf []byte, maxLines int, truncatedEnd bool) []string {
+	if maxLines <= 0 || len(headBuf) == 0 {
+		return nil
+	}
+	out := make([]string, 0, min(maxLines, 64))
+	start := 0
+	for len(out) < maxLines {
+		idx := bytes.IndexByte(headBuf[start:], '\n')
+		if idx < 0 {
+			if !truncatedEnd || len(out) == 0 {
+				out = append(out, string(headBuf[start:]))
+			}
+			break
+		}
+		out = append(out, string(headBuf[start:start+idx]))
+		start += idx + 1
+		if start == len(headBuf) {
+			break
+		}
+	}
+	return out
+}
+
+// extractBoundedTailLines extracts up to maxLines complete lines from a suffix window of a file.
+// When partialStart is true, bytes up to and including the first newline are discarded because
+// the suffix window started mid-line.
+func extractBoundedTailLines(tailBuf []byte, partialStart bool, maxLines int) []string {
+	if maxLines <= 0 || len(tailBuf) == 0 {
+		return nil
+	}
+	if partialStart {
+		idx := bytes.IndexByte(tailBuf, '\n')
+		if idx < 0 {
+			return nil
+		}
+		tailBuf = tailBuf[idx+1:]
+	}
+	if len(tailBuf) > 0 && tailBuf[len(tailBuf)-1] == '\n' {
+		tailBuf = tailBuf[:len(tailBuf)-1]
+	}
+	if len(tailBuf) == 0 {
+		return nil
+	}
+	return extractLastNLinesFromBytes(tailBuf, maxLines)
 }
 
 func appendBoundedNumberedLines(b *strings.Builder, lines []string, startIdx, endIdx, maxBytes int) {
@@ -1310,6 +1449,76 @@ func appendBoundedNumberedLines(b *strings.Builder, lines []string, startIdx, en
 		}
 		b.WriteString(lineStr)
 	}
+}
+
+func appendBoundedNumberedLinesAt(b *strings.Builder, lines []string, startLine, maxBytes int) {
+	for i, line := range lines {
+		lineStr := fmt.Sprintf("%4d: %s\n", startLine+i, line)
+		if maxBytes > 0 && b.Len()+len(lineStr) > maxBytes {
+			break
+		}
+		b.WriteString(lineStr)
+	}
+}
+
+func appendBoundedUnnumberedLines(b *strings.Builder, lines []string, maxBytes int) {
+	for _, line := range lines {
+		need := len(line) + 1
+		if maxBytes > 0 && b.Len()+need > maxBytes {
+			break
+		}
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+}
+
+func formatReadSmartBoundedOutline(rel string, byteSize int64, headLines, tailLines []string, share int, opts readSmartOptions) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "=== %s (%d bytes) [outline — use fs.readFn/fs.readLines] ===\n", rel, byteSize)
+
+	headEnd := min(opts.HeadLines, len(headLines))
+	hasTail := opts.TailLines > 0 && len(tailLines) > 0
+	headLimit := share
+	if hasTail && share > b.Len() {
+		headLimit = b.Len() + ((share-b.Len())*65)/100
+	}
+	if headEnd > 0 && share-b.Len() >= 60 {
+		fmt.Fprintf(&b, "--- head (1..%d) ---\n", headEnd)
+		appendBoundedNumberedLines(&b, headLines, 0, headEnd, headLimit)
+	}
+	if hasTail && share-b.Len() >= 80 {
+		tailCount := min(opts.TailLines, len(tailLines))
+		tailSlice := tailLines[len(tailLines)-tailCount:]
+		fmt.Fprintf(&b, "--- tail (last %d lines) ---\n", tailCount)
+		appendBoundedUnnumberedLines(&b, tailSlice, share)
+	}
+	return b.String()
+}
+
+func formatReadSmartOutlineFromBytes(rel string, data []byte, lineCount, share int, opts readSmartOptions) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "=== %s (%d lines, %d bytes) [outline — use fs.readFn/fs.readLines] ===\n", rel, lineCount, len(data))
+
+	headEnd := min(opts.HeadLines, lineCount)
+	hasTail := opts.TailLines > 0 && lineCount > headEnd
+	headLimit := share
+	if hasTail && share > b.Len() {
+		headLimit = b.Len() + ((share-b.Len())*65)/100
+	}
+	if headEnd > 0 && share-b.Len() >= 60 {
+		headLines := extractFirstNLinesFromBytes(data, headEnd)
+		fmt.Fprintf(&b, "--- head (1..%d) ---\n", headEnd)
+		appendBoundedNumberedLinesAt(&b, headLines, 1, headLimit)
+	}
+	if hasTail && share-b.Len() >= 80 {
+		tailStart := max(lineCount-opts.TailLines, headEnd)
+		if tailStart < lineCount {
+			tailLines := extractLastNLinesFromBytes(data, lineCount-tailStart)
+			fmt.Fprintf(&b, "--- tail (%d..%d) ---\n", tailStart+1, lineCount)
+			appendBoundedNumberedLinesAt(&b, tailLines, tailStart+1, share)
+		}
+	}
+	return b.String()
 }
 
 func formatReadSmartOutline(rel, text string, lines []string, byteSize, share int, opts readSmartOptions) string {
@@ -1372,26 +1581,14 @@ func formatReadSmartOutline(rel, text string, lines []string, byteSize, share in
 // formatReadSmart formats small files with full 1-based numbered lines and automatically
 // switches large or budget-exceeding files to symbol/head/tail outlines within MaxBytes.
 func formatReadSmart(entries []readSmartEntry, opts readSmartOptions) string {
-	if opts.MaxLines <= 0 {
-		opts.MaxLines = 250
-	}
-	if opts.MaxBytes <= 0 {
-		opts.MaxBytes = 8200
-	}
-	if opts.HeadLines <= 0 {
-		opts.HeadLines = 30
-	}
-	if opts.TailLines <= 0 {
-		opts.TailLines = 15
-	}
+	opts = normalizeReadSmartOptions(opts)
 	if len(entries) == 0 {
 		return ""
 	}
 
 	type prepared struct {
 		entry       readSmartEntry
-		text        string
-		lines       []string
+		lineCount   int
 		fullHeader  string
 		fullBodyLen int
 		isSmall     bool
@@ -1407,18 +1604,21 @@ func formatReadSmart(entries []readSmartEntry, opts readSmartOptions) string {
 			totalFullBytes += len(hdr)
 			continue
 		}
-		text := string(e.Data)
-		lines := strings.Split(text, "\n")
-		hdr := fmt.Sprintf("=== %s (%d lines, %d bytes) ===\n", e.Rel, len(lines), len(e.Data))
-		bodyLen := numberedLinesByteLen(len(e.Data), len(lines))
-		small := len(lines) <= opts.MaxLines
+		if e.Bounded {
+			allSmall = false
+			prep[i] = prepared{entry: e, isSmall: false}
+			continue
+		}
+		lineCount := bytes.Count(e.Data, []byte{'\n'}) + 1
+		hdr := fmt.Sprintf("=== %s (%d lines, %d bytes) ===\n", e.Rel, lineCount, len(e.Data))
+		bodyLen := numberedLinesByteLen(len(e.Data), lineCount)
+		small := lineCount <= opts.MaxLines
 		if !small {
 			allSmall = false
 		}
 		prep[i] = prepared{
 			entry:       e,
-			text:        text,
-			lines:       lines,
+			lineCount:   lineCount,
 			fullHeader:  hdr,
 			fullBodyLen: bodyLen,
 			isSmall:     small,
@@ -1432,7 +1632,8 @@ func formatReadSmart(entries []readSmartEntry, opts readSmartOptions) string {
 		for _, p := range prep {
 			b.WriteString(p.fullHeader)
 			if !p.entry.Missing {
-				b.WriteString(formatNumberedLines(p.lines, 1))
+				lines := strings.Split(string(p.entry.Data), "\n")
+				b.WriteString(formatNumberedLines(lines, 1))
 				b.WriteByte('\n')
 			}
 		}
@@ -1461,15 +1662,33 @@ func formatReadSmart(entries []readSmartEntry, opts readSmartOptions) string {
 			share = 0
 		}
 
+		if p.entry.Bounded {
+			sec := formatReadSmartBoundedOutline(p.entry.Rel, p.entry.ByteSize, p.entry.HeadLines, p.entry.TailLines, share, opts)
+			b.WriteString(sec)
+			if !strings.HasSuffix(sec, "\n") {
+				b.WriteByte('\n')
+			}
+			remaining -= len(sec)
+			continue
+		}
+
 		if p.isSmall && len(p.fullHeader)+p.fullBodyLen+1 <= share {
+			lines := strings.Split(string(p.entry.Data), "\n")
 			b.WriteString(p.fullHeader)
-			b.WriteString(formatNumberedLines(p.lines, 1))
+			b.WriteString(formatNumberedLines(lines, 1))
 			b.WriteByte('\n')
 			remaining -= len(p.fullHeader) + p.fullBodyLen + 1
 			continue
 		}
 
-		sec := formatReadSmartOutline(p.entry.Rel, p.text, p.lines, len(p.entry.Data), share, opts)
+		var sec string
+		if opts.Symbols && supportsSymbolExtraction(p.entry.Rel) {
+			text := string(p.entry.Data)
+			lines := strings.Split(text, "\n")
+			sec = formatReadSmartOutline(p.entry.Rel, text, lines, len(p.entry.Data), share, opts)
+		} else {
+			sec = formatReadSmartOutlineFromBytes(p.entry.Rel, p.entry.Data, p.lineCount, share, opts)
+		}
 		b.WriteString(sec)
 		if !strings.HasSuffix(sec, "\n") {
 			b.WriteByte('\n')

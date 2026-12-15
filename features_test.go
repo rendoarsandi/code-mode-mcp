@@ -1558,3 +1558,250 @@ func BenchmarkFormatReadSmart(b *testing.B) {
 		}
 	})
 }
+
+func makeSizedLinesFile(tb testing.TB, path string, targetBytes int, lineFn func(i int) string) int64 {
+	tb.Helper()
+	var b strings.Builder
+	b.Grow(targetBytes + 256)
+	for i := 1; b.Len() < targetBytes; i++ {
+		b.WriteString(lineFn(i))
+		b.WriteByte('\n')
+	}
+	if err := os.WriteFile(path, []byte(b.String()), 0644); err != nil {
+		tb.Fatalf("write %s: %v", path, err)
+	}
+	return int64(b.Len())
+}
+
+func TestReadSmartBoundedHeadTailAndExtensionGating(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Non-code extensions must skip extractBraceSymbols even when lines look like function declarations.
+	nonCodeExts := []string{".log", ".json", ".csv", ".txt", ".yaml", ".xml", ".md", ".bin"}
+	fakeCodeLines := []string{
+		"function fakeSymbol() {",
+		"  return 42;",
+		"}",
+		"func FakeGoFunc() {",
+		"}",
+	}
+	for _, ext := range nonCodeExts {
+		rel := "sample" + ext
+		if supportsSymbolExtraction(rel) {
+			t.Fatalf("supportsSymbolExtraction(%q) = true, want false", rel)
+		}
+		if syms := extractSymbolsFromLines(rel, fakeCodeLines); len(syms) != 0 {
+			t.Fatalf("extractSymbolsFromLines(%q) returned %d symbols, want 0", rel, len(syms))
+		}
+	}
+	for _, rel := range []string{"main.go", "app.ts", "util.py", "lib.rs", "Billing.smali"} {
+		if !supportsSymbolExtraction(rel) {
+			t.Fatalf("supportsSymbolExtraction(%q) = false, want true", rel)
+		}
+	}
+
+	newSB := func() *sandbox {
+		return &sandbox{
+			root:            dir,
+			realRoot:        dir,
+			originals:       make(map[string]origFileSnap),
+			absByRel:        make(map[string]string),
+			committedOnDisk: make(map[string]bool),
+			staged:          make(map[string][]byte),
+			ledger:          newExecLedger(),
+		}
+	}
+
+	// 2. Large .log file with brace/function-like lines must use bounded reads (<64 KiB quota) and skip symbols.
+	logPath := filepath.Join(dir, "server.log")
+	logSize := makeSizedLinesFile(t, logPath, 2<<20, func(i int) string {
+		return fmt.Sprintf("2026-01-01T00:00:00Z INFO req=%06d function fake_%d() { ok: true }", i, i)
+	})
+	sbLog := newSB()
+	outLog, err := sbLog.readSmartFiles([]string{"server.log"}, readSmartOptions{Symbols: true})
+	if err != nil {
+		t.Fatalf("readSmart server.log failed: %v", err)
+	}
+	chargedLog := maxReadBytesPerExec - sbLog.ledger.remainingReadBytes()
+	if chargedLog <= 0 || chargedLog >= 64<<10 {
+		t.Fatalf("server.log charged %d quota bytes, want bounded (0 < n < 64 KiB)", chargedLog)
+	}
+	wantLogHdr := fmt.Sprintf("=== server.log (%d bytes) [outline", logSize)
+	if !strings.Contains(outLog, wantLogHdr) {
+		t.Fatalf("expected header %q in output, got:\n%s", wantLogHdr, outLog)
+	}
+	if strings.Contains(outLog, "symbols (") {
+		t.Fatalf("expected no symbols section for .log file, got:\n%s", outLog)
+	}
+	if !strings.Contains(outLog, "--- head (1..") || !strings.Contains(outLog, "req=000001") {
+		t.Fatalf("expected head lines in server.log outline, got:\n%s", outLog)
+	}
+	if !strings.Contains(outLog, "--- tail (last 15 lines) ---") {
+		t.Fatalf("expected bounded tail label in server.log outline, got:\n%s", outLog)
+	}
+
+	// 3. Large .json file must also take bounded head/tail path (<64 KiB quota).
+	jsonPath := filepath.Join(dir, "events.json")
+	jsonSize := makeSizedLinesFile(t, jsonPath, 2<<20, func(i int) string {
+		return fmt.Sprintf(`{"id":%d,"event":"tick","payload":"value-%06d"}`, i, i)
+	})
+	sbJSON := newSB()
+	outJSON, err := sbJSON.readSmartFiles([]string{"events.json"}, readSmartOptions{Symbols: true})
+	if err != nil {
+		t.Fatalf("readSmart events.json failed: %v", err)
+	}
+	chargedJSON := maxReadBytesPerExec - sbJSON.ledger.remainingReadBytes()
+	if chargedJSON <= 0 || chargedJSON >= 64<<10 {
+		t.Fatalf("events.json charged %d quota bytes, want bounded (0 < n < 64 KiB)", chargedJSON)
+	}
+	if !strings.Contains(outJSON, fmt.Sprintf("=== events.json (%d bytes) [outline", jsonSize)) || !strings.Contains(outJSON, "--- tail (last 15 lines) ---") {
+		t.Fatalf("unexpected events.json outline:\n%s", outJSON)
+	}
+
+	// 4. Large 2.2 MiB .go file: symbols:false uses bounded reads (<64 KiB quota); symbols:true extracts symbols.
+	goPath := filepath.Join(dir, "handlers.go")
+	var goBuilder strings.Builder
+	goBuilder.WriteString("package handlers\n\n")
+	for i := 1; goBuilder.Len() < 2_200_000; i++ {
+		fmt.Fprintf(&goBuilder, "func Handle%05d(x int) int {\n\treturn x + %d\n}\n\n", i, i)
+	}
+	if err := os.WriteFile(goPath, []byte(goBuilder.String()), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	sbGoNoSym := newSB()
+	outGoNoSym, err := sbGoNoSym.readSmartFiles([]string{"handlers.go"}, readSmartOptions{Symbols: false})
+	if err != nil {
+		t.Fatalf("readSmart handlers.go (symbols:false) failed: %v", err)
+	}
+	chargedGoNoSym := maxReadBytesPerExec - sbGoNoSym.ledger.remainingReadBytes()
+	if chargedGoNoSym <= 0 || chargedGoNoSym >= 64<<10 {
+		t.Fatalf("handlers.go (symbols:false) charged %d quota bytes, want < 64 KiB", chargedGoNoSym)
+	}
+	if strings.Contains(outGoNoSym, "symbols (") || !strings.Contains(outGoNoSym, "--- tail (last 15 lines) ---") {
+		t.Fatalf("expected bounded head/tail outline for handlers.go with symbols:false, got:\n%s", outGoNoSym)
+	}
+
+	sbGoSym := newSB()
+	outGoSym, err := sbGoSym.readSmartFiles([]string{"handlers.go"}, readSmartOptions{Symbols: true})
+	if err != nil {
+		t.Fatalf("readSmart handlers.go (symbols:true) failed: %v", err)
+	}
+	if !strings.Contains(outGoSym, "symbols (") || !strings.Contains(outGoSym, "Handle00001") || !strings.Contains(outGoSym, "--- head (1..") {
+		t.Fatalf("expected symbol table and head for handlers.go with symbols:true, got:\n%s", outGoSym)
+	}
+
+	// 5. 8-file batch of 4.2 MiB .log files must use < 512 KiB of the 64 MiB quota.
+	batchPaths := make([]string, 8)
+	for i := range 8 {
+		name := fmt.Sprintf("batch_%d.log", i)
+		batchPaths[i] = name
+		makeSizedLinesFile(t, filepath.Join(dir, name), 4_200_000, func(n int) string {
+			return fmt.Sprintf("2026-01-01T00:00:00Z INFO worker=%d seq=%06d handled request ok", i, n)
+		})
+	}
+	sbBatch := newSB()
+	outBatch, err := sbBatch.readSmartFiles(batchPaths, readSmartOptions{Symbols: true, Optional: true})
+	if err != nil {
+		t.Fatalf("readSmart 8x4.2MiB batch failed: %v", err)
+	}
+	chargedBatch := maxReadBytesPerExec - sbBatch.ledger.remainingReadBytes()
+	if chargedBatch <= 0 || chargedBatch >= 512<<10 {
+		t.Fatalf("8x4.2MiB log batch charged %d quota bytes, want < 512 KiB", chargedBatch)
+	}
+	for _, name := range batchPaths {
+		if !strings.Contains(outBatch, "=== "+name+" (") {
+			t.Fatalf("missing %s in batch output", name)
+		}
+	}
+
+	// 6. Staged in-memory file preserves exact existing behavior even when larger than maxBytes.
+	sbStaged := newSB()
+	stagedAbs := filepath.Join(dir, "staged.log")
+	stagedData := makeSyntheticLinesData(400, "staged-line", true)
+	sbStaged.staged[stagedAbs] = stagedData
+	outStaged, err := sbStaged.readSmartFiles([]string{"staged.log"}, readSmartOptions{MaxBytes: 1200, Symbols: true})
+	if err != nil {
+		t.Fatalf("readSmart staged.log failed: %v", err)
+	}
+	if sbStaged.ledger.remainingReadBytes() != maxReadBytesPerExec {
+		t.Fatalf("staged file read should not charge disk quota")
+	}
+	if !strings.Contains(outStaged, "=== staged.log (401 lines, ") {
+		t.Fatalf("expected full in-memory line count header for staged.log, got:\n%s", outStaged)
+	}
+}
+
+func BenchmarkReadSmartLargeFiles(b *testing.B) {
+	dir := b.TempDir()
+
+	// 10.4 MiB .log file (~10,950,000 bytes)
+	makeSizedLinesFile(b, filepath.Join(dir, "server.log"), 10_950_000, func(i int) string {
+		return fmt.Sprintf("2026-01-01T00:00:00Z INFO request_id=%08d handler=api.v1.events status=200 latency_ms=12 msg=\"completed\"", i)
+	})
+
+	// 8.8 MiB .json file (~9,227,468 bytes)
+	makeSizedLinesFile(b, filepath.Join(dir, "events.json"), 9_227_468, func(i int) string {
+		return fmt.Sprintf(`{"ts":"2026-01-01T00:00:00Z","seq":%08d,"kind":"metric","name":"http.request.duration","value":12.34}`, i)
+	})
+
+	// 8-file batch of 4.2 MiB .log files
+	batchPaths := make([]string, 8)
+	for i := range 8 {
+		name := fmt.Sprintf("batch_%d.log", i)
+		batchPaths[i] = name
+		makeSizedLinesFile(b, filepath.Join(dir, name), 4_380_000, func(n int) string {
+			return fmt.Sprintf("2026-01-01T00:00:00Z INFO worker=%d seq=%08d status=200 path=/api/v1/items msg=\"ok\"", i, n)
+		})
+	}
+
+	// 2.2 MiB .go file for symbols:false
+	var goBuilder strings.Builder
+	goBuilder.WriteString("package benchpkg\n\n")
+	for i := 1; goBuilder.Len() < 2_200_000; i++ {
+		fmt.Fprintf(&goBuilder, "func Handler%05d(x int) int {\n\tv := x + %d\n\treturn v * 2\n}\n\n", i, i)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "handlers.go"), []byte(goBuilder.String()), 0644); err != nil {
+		b.Fatal(err)
+	}
+
+	runBench := func(b *testing.B, paths []string, opts readSmartOptions) {
+		sb := &sandbox{
+			root:            dir,
+			realRoot:        dir,
+			originals:       make(map[string]origFileSnap),
+			absByRel:        make(map[string]string),
+			committedOnDisk: make(map[string]bool),
+			staged:          make(map[string][]byte),
+			ledger:          newExecLedger(),
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		var lastQuota int64
+		for i := 0; i < b.N; i++ {
+			sb.ledger = newExecLedger()
+			out, err := sb.readSmartFiles(paths, opts)
+			if err != nil {
+				b.Fatalf("readSmartFiles failed: %v", err)
+			}
+			if len(out) == 0 {
+				b.Fatal("empty output")
+			}
+			lastQuota = maxReadBytesPerExec - sb.ledger.remainingReadBytes()
+		}
+		b.ReportMetric(float64(lastQuota), "quota_B/op")
+	}
+
+	b.Run("Log10_4MiB", func(b *testing.B) {
+		runBench(b, []string{"server.log"}, readSmartOptions{Symbols: true})
+	})
+	b.Run("JSON8_8MiB", func(b *testing.B) {
+		runBench(b, []string{"events.json"}, readSmartOptions{Symbols: true})
+	})
+	b.Run("Batch8x4_2MiBLogs", func(b *testing.B) {
+		runBench(b, batchPaths, readSmartOptions{Symbols: true, Optional: true})
+	})
+	b.Run("Go2_2MiBSymbolsFalse", func(b *testing.B) {
+		runBench(b, []string{"handlers.go"}, readSmartOptions{Symbols: false})
+	})
+}
