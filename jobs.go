@@ -62,8 +62,10 @@ func (l *execLedger) checkShellQuota(n int) error {
 	return nil
 }
 
+var errReadQuotaExceeded = errors.New("file read byte quota exceeded")
+
 func readQuotaExceededError() error {
-	return fmt.Errorf("file read byte quota exceeded (%d MiB max per invocation)", maxReadBytesPerExec/(1024*1024))
+	return fmt.Errorf("%w (%d MiB max per invocation)", errReadQuotaExceeded, maxReadBytesPerExec/(1024*1024))
 }
 
 func (l *execLedger) remainingReadBytes() int64 {
