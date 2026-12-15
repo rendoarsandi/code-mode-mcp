@@ -479,3 +479,347 @@ func BenchmarkZipGrep_EarlyCap_MaxHits10(b *testing.B) {
 	dir := makeBenchZip200x32KiB(b, true)
 	benchSearchCode(b, dir, `zip.grep("bench.zip", "BENCH_TARGET_HIT", { maxHits: 10 });`)
 }
+
+func TestZipGrepBinaryQuotaRegression(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "apk_like.zip")
+
+	const (
+		numBinaryEntries = 18
+		binaryEntrySize  = 3900 * 1024 // ~3.9 MiB each (> 64 MiB total if fully decompressed)
+	)
+	binPayload := make([]byte, binaryEntrySize)
+	copy(binPayload, []byte{'d', 'e', 'x', '\n', '0', '3', '9', 0x00})
+	for i := 8; i < len(binPayload); i += 64 {
+		binPayload[i] = 0x00
+	}
+
+	entries := make([]zipTestEntry, 0, numBinaryEntries+4)
+	for i := 0; i < numBinaryEntries; i++ {
+		entries = append(entries, zipTestEntry{
+			name: fmt.Sprintf("lib/arm64-v8a/libnative_%02d.so", i),
+			data: binPayload,
+		})
+	}
+	for i := 0; i < 4; i++ {
+		entries = append(entries, zipTestEntry{
+			name: fmt.Sprintf("res/config_%02d.xml", i),
+			data: []byte(fmt.Sprintf("<config>\n  <token>QUOTA_NEEDLE_%02d</token>\n</config>\n", i)),
+		})
+	}
+	writeTestZip(t, zipPath, entries)
+
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		t.Fatalf("open zip: %v", err)
+	}
+	defer zr.Close()
+
+	ledger := newExecLedger()
+	re := regexp.MustCompile("QUOTA_NEEDLE_")
+	hits, truncated, skippedLarge, skippedBinary, err := grepZipArchive(
+		context.Background(),
+		ledger,
+		&zr.Reader,
+		re,
+		compileGlob("**/*"),
+		compileGlobSet(nil),
+		200,
+		false,
+	)
+	if err != nil {
+		t.Fatalf("grepZipArchive unexpectedly failed (ledger read=%d): %v", ledger.fileReadBytes, err)
+	}
+	if truncated {
+		t.Fatalf("expected truncated=false, got true")
+	}
+	if skippedLarge != 0 {
+		t.Fatalf("expected skippedLarge=0, got %d", skippedLarge)
+	}
+	if skippedBinary != numBinaryEntries {
+		t.Fatalf("expected skippedBinary=%d, got %d", numBinaryEntries, skippedBinary)
+	}
+	if len(hits) != 4 {
+		t.Fatalf("expected 4 text hits, got %d: %+v", len(hits), hits)
+	}
+	if ledger.fileReadBytes >= 1<<20 {
+		t.Fatalf("expected ledger.fileReadBytes < 1 MiB, got %d bytes", ledger.fileReadBytes)
+	}
+
+	// Verify end-to-end JS zip.grep also stays under the 64 MiB invocation quota.
+	got := runZipGrepJS(t, dir, true, `"apk_like.zip", "QUOTA_NEEDLE_"`)
+	if len(got.Hits) != 4 || got.SkippedBinaryEntries != numBinaryEntries || got.SkippedLargeEntries != 0 {
+		t.Fatalf("unexpected JS zip.grep result: %+v", got)
+	}
+}
+
+func TestReadZipFileForGrepInto(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "reader_cases.zip")
+
+	earlyNul := bytes.Repeat([]byte("A"), 128*1024)
+	earlyNul[16] = 0x00
+
+	lateNul := bytes.Repeat([]byte("B"), 128*1024)
+	lateNul[20*1024] = 0x00
+
+	exact128 := bytes.Repeat([]byte("C"), 128)
+	over129Text := bytes.Repeat([]byte("D"), 129)
+	over129NulAt128 := append(bytes.Repeat([]byte("E"), 128), 0x00)
+	over129EarlyNul := append([]byte{'F', 0x00}, bytes.Repeat([]byte("F"), 127)...)
+
+	writeTestZip(t, zipPath, []zipTestEntry{
+		{name: "early_nul.bin", data: earlyNul},
+		{name: "late_nul.bin", data: lateNul},
+		{name: "exact_128.txt", data: exact128},
+		{name: "over_129.txt", data: over129Text},
+		{name: "over_129_nul_at_128.bin", data: over129NulAt128},
+		{name: "over_129_early_nul.bin", data: over129EarlyNul},
+		{name: "empty.txt", data: nil},
+	})
+
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		t.Fatalf("open zip: %v", err)
+	}
+	defer zr.Close()
+
+	byName := make(map[string]*zip.File, len(zr.File))
+	for _, f := range zr.File {
+		byName[f.Name] = f
+	}
+
+	t.Run("early_nul_aborts_within_sniff", func(t *testing.T) {
+		buf, bytesRead, isBinary, exceeded, err := readZipFileForGrepInto(byName["early_nul.bin"], nil, defaultZipMaxReadBytes, true)
+		if err != nil || !isBinary || exceeded {
+			t.Fatalf("got isBinary=%v exceeded=%v err=%v, want isBinary=true exceeded=false err=nil", isBinary, exceeded, err)
+		}
+		if bytesRead == 0 || bytesRead > zipGrepSniffBytes {
+			t.Fatalf("expected 0 < bytesRead <= %d, got %d", zipGrepSniffBytes, bytesRead)
+		}
+		if int64(len(buf)) != bytesRead {
+			t.Fatalf("expected len(buf)=%d == bytesRead=%d", len(buf), bytesRead)
+		}
+	})
+
+	t.Run("late_nul_after_first_8kib", func(t *testing.T) {
+		buf, bytesRead, isBinary, exceeded, err := readZipFileForGrepInto(byName["late_nul.bin"], nil, defaultZipMaxReadBytes, true)
+		if err != nil || !isBinary || exceeded {
+			t.Fatalf("got isBinary=%v exceeded=%v err=%v, want isBinary=true exceeded=false err=nil", isBinary, exceeded, err)
+		}
+		if bytesRead <= zipGrepSniffBytes || bytesRead >= int64(len(lateNul)) {
+			t.Fatalf("expected %d < bytesRead < %d, got %d", zipGrepSniffBytes, len(lateNul), bytesRead)
+		}
+		if int64(len(buf)) != bytesRead {
+			t.Fatalf("expected len(buf)=%d == bytesRead=%d", len(buf), bytesRead)
+		}
+	})
+
+	t.Run("include_binary_reads_full_entry", func(t *testing.T) {
+		buf, bytesRead, isBinary, exceeded, err := readZipFileForGrepInto(byName["late_nul.bin"], nil, defaultZipMaxReadBytes, false)
+		if err != nil || isBinary || exceeded {
+			t.Fatalf("got isBinary=%v exceeded=%v err=%v, want all false/nil", isBinary, exceeded, err)
+		}
+		if bytesRead != int64(len(lateNul)) || !bytes.Equal(buf, lateNul) {
+			t.Fatalf("expected full %d bytes read, got bytesRead=%d len=%d", len(lateNul), bytesRead, len(buf))
+		}
+	})
+
+	t.Run("exact_max_bytes_boundaries", func(t *testing.T) {
+		buf, bytesRead, isBinary, exceeded, err := readZipFileForGrepInto(byName["exact_128.txt"], nil, 128, true)
+		if err != nil || isBinary || exceeded || bytesRead != 128 || len(buf) != 128 {
+			t.Fatalf("exact 128: got len=%d bytesRead=%d isBinary=%v exceeded=%v err=%v", len(buf), bytesRead, isBinary, exceeded, err)
+		}
+
+		_, bytesRead, isBinary, exceeded, err = readZipFileForGrepInto(byName["over_129.txt"], nil, 128, true)
+		if err != nil || isBinary || !exceeded || bytesRead != 129 {
+			t.Fatalf("over 129 text: got bytesRead=%d isBinary=%v exceeded=%v err=%v", bytesRead, isBinary, exceeded, err)
+		}
+
+		_, bytesRead, isBinary, exceeded, err = readZipFileForGrepInto(byName["over_129_nul_at_128.bin"], nil, 128, true)
+		if err != nil || isBinary || !exceeded || bytesRead != 129 {
+			t.Fatalf("over 129 nul at index 128: got bytesRead=%d isBinary=%v exceeded=%v err=%v", bytesRead, isBinary, exceeded, err)
+		}
+
+		_, bytesRead, isBinary, exceeded, err = readZipFileForGrepInto(byName["over_129_early_nul.bin"], nil, 128, true)
+		if err != nil || !isBinary || exceeded || bytesRead == 0 {
+			t.Fatalf("over 129 early nul: got bytesRead=%d isBinary=%v exceeded=%v err=%v", bytesRead, isBinary, exceeded, err)
+		}
+	})
+
+	t.Run("zero_max_bytes_quota_edge", func(t *testing.T) {
+		_, bytesRead, isBinary, exceeded, err := readZipFileForGrepInto(byName["early_nul.bin"], nil, 0, true)
+		if err != nil || isBinary || !exceeded || bytesRead != 1 {
+			t.Fatalf("maxBytes=0 non-empty: got bytesRead=%d isBinary=%v exceeded=%v err=%v", bytesRead, isBinary, exceeded, err)
+		}
+
+		_, bytesRead, isBinary, exceeded, err = readZipFileForGrepInto(byName["empty.txt"], nil, 0, true)
+		if err != nil || isBinary || exceeded || bytesRead != 0 {
+			t.Fatalf("maxBytes=0 empty: got bytesRead=%d isBinary=%v exceeded=%v err=%v", bytesRead, isBinary, exceeded, err)
+		}
+	})
+
+	t.Run("oversized_stream_early_nul_aborts_early", func(t *testing.T) {
+		_, bytesRead, isBinary, exceeded, err := readZipFileForGrepInto(byName["early_nul.bin"], nil, 64*1024, true)
+		if err != nil || !isBinary || exceeded {
+			t.Fatalf("got isBinary=%v exceeded=%v err=%v, want isBinary=true exceeded=false err=nil", isBinary, exceeded, err)
+		}
+		if bytesRead > zipGrepSniffBytes {
+			t.Fatalf("expected bytesRead <= %d, got %d", zipGrepSniffBytes, bytesRead)
+		}
+	})
+
+	t.Run("scratch_buffer_reuse", func(t *testing.T) {
+		scratch := make([]byte, 0, 32*1024)
+		buf1, _, _, _, err := readZipFileForGrepInto(byName["exact_128.txt"], scratch, defaultZipMaxReadBytes, true)
+		if err != nil {
+			t.Fatalf("first read: %v", err)
+		}
+		buf2, _, _, _, err := readZipFileForGrepInto(byName["early_nul.bin"], buf1, defaultZipMaxReadBytes, true)
+		if err != nil {
+			t.Fatalf("second read: %v", err)
+		}
+		if &buf1[0] != &buf2[0] {
+			t.Fatalf("expected scratch backing array to be reused across entries")
+		}
+	})
+}
+
+func TestZipGrepLateNulAndParallelRace(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "parallel_late_nul.zip")
+
+	// Entry with NUL after 8 KiB and NEEDLE both before and after the NUL.
+	lateNul10K := append([]byte("NEEDLE before nul\n"), bytes.Repeat([]byte("x"), 10*1024)...)
+	lateNul10K = append(lateNul10K, 0x00)
+	lateNul10K = append(lateNul10K, []byte("\nNEEDLE after nul\n")...)
+
+	// Text entry larger than maxRetainedScratchBytes (256 KiB) to exercise
+	// scratch eviction and reallocation across parallel waves.
+	largeText := append(bytes.Repeat([]byte("padding line for large text entry\n"), 9000), []byte("NEEDLE in large text\n")...)
+
+	var entries []zipTestEntry
+	for i := 0; i < 24; i++ {
+		switch i % 4 {
+		case 0:
+			entries = append(entries, zipTestEntry{
+				name: fmt.Sprintf("bin/late_%02d.dat", i),
+				data: lateNul10K,
+			})
+		case 1:
+			entries = append(entries, zipTestEntry{
+				name: fmt.Sprintf("txt/large_%02d.txt", i),
+				data: largeText,
+			})
+		case 2:
+			entries = append(entries, zipTestEntry{
+				name: fmt.Sprintf("bin/early_%02d.dat", i),
+				data: []byte{0x00, 'N', 'E', 'E', 'D', 'L', 'E', '\n'},
+			})
+		case 3:
+			entries = append(entries, zipTestEntry{
+				name: fmt.Sprintf("txt/small_%02d.txt", i),
+				data: []byte(fmt.Sprintf("NEEDLE small %02d\n", i)),
+			})
+		}
+	}
+	writeTestZip(t, zipPath, entries)
+
+	for _, includeBinary := range []bool{false, true} {
+		label := fmt.Sprintf("includeBinary=%v", includeBinary)
+		t.Run(label, func(t *testing.T) {
+			jsArgs := fmt.Sprintf(`"parallel_late_nul.zip", "NEEDLE", { includeBinary: %v }`, includeBinary)
+			want := sequentialZipGrepRef(t, zipPath, "NEEDLE", "", nil, 200, includeBinary)
+			got := runZipGrepJS(t, dir, true, jsArgs)
+			assertZipGrepEqual(t, label, got, want)
+		})
+	}
+
+	// Verify exhausted ledger (remainingReadBytes() == 0) still triggers quota error.
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		t.Fatalf("open zip: %v", err)
+	}
+	defer zr.Close()
+
+	exhausted := newExecLedger()
+	if err := exhausted.recordReadBytes(maxReadBytesPerExec); err != nil {
+		t.Fatalf("fill ledger: %v", err)
+	}
+	_, _, _, _, err = grepZipArchive(
+		context.Background(),
+		exhausted,
+		&zr.Reader,
+		regexp.MustCompile("NEEDLE"),
+		compileGlob("**/*"),
+		compileGlobSet(nil),
+		200,
+		false,
+	)
+	if err == nil || !strings.Contains(err.Error(), "file read byte quota exceeded") {
+		t.Fatalf("expected file read byte quota exceeded error, got %v", err)
+	}
+}
+
+func BenchmarkZipGrep_MixedBinaryAndText(b *testing.B) {
+	dir := b.TempDir()
+	zipPath := filepath.Join(dir, "mixed_bench.zip")
+
+	binData := make([]byte, 1<<20) // 1 MiB binary entry
+	copy(binData, []byte{0x7f, 'E', 'L', 'F', 0x02, 0x01, 0x01, 0x00})
+	for i := 8; i < len(binData); i++ {
+		binData[i] = byte((i * 31) & 0xff)
+	}
+
+	var textBuilder strings.Builder
+	for line := 0; line < 256; line++ {
+		fmt.Fprintf(&textBuilder, "line_%04d_alpha_beta_gamma_delta_epsilon_zeta_eta_theta_iota\n", line)
+	}
+	textData := []byte(textBuilder.String())
+	textHitData := append([]byte("BENCH_MIXED_NEEDLE\n"), textData...)
+
+	entries := make([]zipTestEntry, 0, 50)
+	for i := 0; i < 30; i++ {
+		entries = append(entries, zipTestEntry{
+			name: fmt.Sprintf("lib/native_%02d.so", i),
+			data: binData,
+		})
+	}
+	for i := 0; i < 20; i++ {
+		data := textData
+		if i%5 == 0 {
+			data = textHitData
+		}
+		entries = append(entries, zipTestEntry{
+			name: fmt.Sprintf("src/module_%02d.txt", i),
+			data: data,
+		})
+	}
+	writeTestZip(b, zipPath, entries)
+
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		b.Fatalf("open zip: %v", err)
+	}
+	defer zr.Close()
+
+	re := regexp.MustCompile("BENCH_MIXED_NEEDLE")
+	includeGlob := compileGlob("**/*")
+	ignoreGlobs := compileGlobSet(nil)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	var totalLedgerBytes int64
+	for i := 0; i < b.N; i++ {
+		ledger := newExecLedger()
+		hits, _, _, skippedBin, err := grepZipArchive(context.Background(), ledger, &zr.Reader, re, includeGlob, ignoreGlobs, 200, false)
+		if err != nil {
+			b.Fatalf("grepZipArchive: %v", err)
+		}
+		if len(hits) != 4 || skippedBin != 30 {
+			b.Fatalf("unexpected hits=%d skippedBin=%d", len(hits), skippedBin)
+		}
+		totalLedgerBytes += ledger.fileReadBytes
+	}
+	b.ReportMetric(float64(totalLedgerBytes)/float64(b.N), "ledger-B/op")
+}

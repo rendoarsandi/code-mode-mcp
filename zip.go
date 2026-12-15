@@ -26,6 +26,9 @@ const (
 	defaultZipMaxReadBytes = 4 * 1024 * 1024
 	maxZipReadBytesLimit   = 16 * 1024 * 1024
 	maxCachedZipArchives   = 8
+	zipGrepSniffBytes      = 8 * 1024
+	zipGrepChunkBytes      = 32 * 1024
+	zipGrepMaxHintBytes    = 64 * 1024
 )
 
 type zipEntryInfo struct {
@@ -364,7 +367,8 @@ func grepZipArchive(
 	perEntry := make([][]zipGrepHit, n)
 	outcomes := make([]zipEntryOutcome, n)
 
-	process := func(idx int) int {
+	var scratches [maxWaveWorkers][]byte
+	process := func(workerIdx, idx int) int {
 		if zipCtxErr(scanCtx) != nil {
 			return 0
 		}
@@ -375,7 +379,12 @@ func grepZipArchive(
 				readLimit = int(rem)
 			}
 		}
-		data, bytesRead, exceeded, err := readZipFileLimited(cand.file, readLimit)
+		data, bytesRead, isBinary, exceeded, err := readZipFileForGrepInto(cand.file, scratches[workerIdx], readLimit, !includeBinary)
+		if cap(data) <= maxRetainedScratchBytes {
+			scratches[workerIdx] = data
+		} else {
+			scratches[workerIdx] = nil
+		}
 		if ledger != nil && bytesRead > 0 {
 			if qErr := ledger.recordReadBytes(bytesRead); qErr != nil {
 				recordQuotaErr(qErr)
@@ -385,12 +394,12 @@ func grepZipArchive(
 		if err != nil {
 			return 0
 		}
-		if exceeded {
-			outcomes[idx] = zipEntrySkippedLarge
+		if isBinary {
+			outcomes[idx] = zipEntrySkippedBinary
 			return 0
 		}
-		if !includeBinary && bytes.IndexByte(data, 0) != -1 {
-			outcomes[idx] = zipEntrySkippedBinary
+		if exceeded {
+			outcomes[idx] = zipEntrySkippedLarge
 			return 0
 		}
 
@@ -411,8 +420,8 @@ func grepZipArchive(
 		return len(local)
 	}
 
-	runParallelWaves(scanCtx, n, target, func(_ int, idx int) int {
-		return process(idx)
+	runParallelWaves(scanCtx, n, target, func(w int, idx int) int {
+		return process(w, idx)
 	})
 
 	if quotaErr != nil {
@@ -472,6 +481,105 @@ func readZipFileLimited(f *zip.File, maxBytes int) ([]byte, int64, bool, error) 
 		return nil, bytesRead, true, nil
 	}
 	return data, bytesRead, false, nil
+}
+
+func readZipFileForGrepInto(f *zip.File, dst []byte, maxBytes int, stopOnNul bool) ([]byte, int64, bool, bool, error) {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	buf := dst[:0]
+	rc, err := f.Open()
+	if err != nil {
+		return buf, 0, false, false, err
+	}
+	defer rc.Close()
+
+	maxRead := maxBytes + 1
+	sniffLimit := min(zipGrepSniffBytes, maxRead)
+
+	initCap := sniffLimit
+	if !stopOnNul && f.UncompressedSize64 > 0 && maxBytes > 0 {
+		hint := min(f.UncompressedSize64, uint64(maxBytes), uint64(zipGrepMaxHintBytes))
+		if hint < uint64(maxRead) {
+			hint++
+		}
+		if int(hint) > initCap {
+			initCap = int(hint)
+		}
+	}
+	if cap(buf) < initCap {
+		buf = make([]byte, 0, initCap)
+	}
+
+	grewPastSniff := !stopOnNul
+	for len(buf) < maxRead {
+		if stopOnNul && !grewPastSniff && len(buf) >= sniffLimit {
+			grewPastSniff = true
+			if f.UncompressedSize64 > 0 {
+				hint := min(f.UncompressedSize64, uint64(maxBytes), uint64(zipGrepMaxHintBytes))
+				if hint < uint64(maxRead) {
+					hint++
+				}
+				if cap(buf) < int(hint) {
+					next := make([]byte, len(buf), int(hint))
+					copy(next, buf)
+					buf = next
+				}
+			}
+		}
+
+		if len(buf) == cap(buf) {
+			newCap := cap(buf) * 2
+			if newCap < 512 {
+				newCap = 512
+			}
+			if newCap > maxRead {
+				newCap = maxRead
+			}
+			next := make([]byte, len(buf), newCap)
+			copy(next, buf)
+			buf = next
+		}
+
+		avail := cap(buf) - len(buf)
+		rem := maxRead - len(buf)
+		if avail > rem {
+			avail = rem
+		}
+		if stopOnNul {
+			if !grewPastSniff {
+				sniffRem := sniffLimit - len(buf)
+				if avail > sniffRem {
+					avail = sniffRem
+				}
+			} else if avail > zipGrepChunkBytes {
+				avail = zipGrepChunkBytes
+			}
+		}
+
+		n, readErr := rc.Read(buf[len(buf) : len(buf)+avail])
+		if n > 0 {
+			prevLen := len(buf)
+			buf = buf[:prevLen+n]
+			if stopOnNul {
+				checkEnd := min(len(buf), maxBytes)
+				if checkEnd > prevLen && bytes.IndexByte(buf[prevLen:checkEnd], 0) != -1 {
+					return buf, int64(len(buf)), true, false, nil
+				}
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return buf, int64(len(buf)), false, false, readErr
+		}
+	}
+
+	if len(buf) > maxBytes {
+		return buf, int64(len(buf)), false, true, nil
+	}
+	return buf, int64(len(buf)), false, false, nil
 }
 
 func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
