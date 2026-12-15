@@ -893,6 +893,23 @@ func (m *jobManager) runningCountLocked() int {
 	return cnt
 }
 
+func (m *jobManager) HasRunningJobs() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, j := range m.jobs {
+		j.mu.Lock()
+		r := j.running
+		j.mu.Unlock()
+		if r {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *jobManager) pruneFinishedLocked() {
 	for len(m.jobs) >= maxRetainedJobs {
 		var oldestID int
