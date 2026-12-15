@@ -2156,16 +2156,6 @@ func (g compiledGlob) matchNormalized(relPath string) bool {
 	}
 }
 
-func (g compiledGlob) match(relPath string) bool {
-	if g.kind == globKindMatchAll {
-		return true
-	}
-	if g.kind == globKindNone {
-		return false
-	}
-	return g.matchNormalized(normalizeGlobPath(relPath))
-}
-
 // compiledGlobSet matches a path against a pre-compiled list of non-empty glob patterns,
 // and tracks directory-level prune matchers for patterns matching all descendants of a directory.
 type compiledGlobSet struct {
@@ -2236,16 +2226,6 @@ func (s compiledGlobSet) matchNormalized(relPath string) bool {
 	return false
 }
 
-func (s compiledGlobSet) match(relPath string) bool {
-	if s.matchAll {
-		return true
-	}
-	if len(s.matchers) == 0 {
-		return false
-	}
-	return s.matchNormalized(normalizeGlobPath(relPath))
-}
-
 func (s compiledGlobSet) hasDirPruning() bool {
 	return s.matchAll || s.dirMatchAll || len(s.dirMatchers) > 0
 }
@@ -2266,17 +2246,6 @@ func (s compiledGlobSet) shouldSkipDirNormalized(relDir string) bool {
 		}
 	}
 	return false
-}
-
-func (s compiledGlobSet) shouldSkipDir(relDir string) bool {
-	if s.matchAll {
-		return true
-	}
-	relDir = normalizeGlobPath(relDir)
-	if relDir == "" || relDir == "." {
-		return false
-	}
-	return s.shouldSkipDirNormalized(relDir)
 }
 
 type walkedFile struct {
@@ -3418,10 +3387,6 @@ func gitDirsConfigSources(dirs []containedGitDirs) []gitConfigSource {
 		sources = appendGitDirConfigSources(sources, d.gitDir, d.commonDir, seenSources, seenModules, &remaining)
 	}
 	return sources
-}
-
-func gitDirConfigSources(gitDir, commonDir string) []gitConfigSource {
-	return gitDirsConfigSources([]containedGitDirs{{gitDir: gitDir, commonDir: commonDir}})
 }
 
 func parseGitConfigHeader(line string) (section, subsection, rest string, ok bool) {
