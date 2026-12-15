@@ -8,14 +8,16 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 )
 
 const (
-	serverName    = "code-mode-mcp"
-	serverVersion = "0.5.0"
-	protocolVer   = "2024-11-05"
+	serverName          = "code-mode-mcp"
+	serverVersion       = "0.5.0"
+	protocolVer         = "2024-11-05"
+	defaultStdioWorkers = 8
 )
 
 type rpcRequest struct {
@@ -510,35 +512,163 @@ func handleRPC(req rpcRequest) *rpcResponse {
 	}
 }
 
+type syncResponseWriter struct {
+	mu     sync.Mutex
+	enc    *json.Encoder
+	err    error
+	stopCh chan struct{}
+	closed bool
+}
+
+func newSyncResponseWriter(w io.Writer) *syncResponseWriter {
+	return &syncResponseWriter{
+		enc:    json.NewEncoder(w),
+		stopCh: make(chan struct{}),
+	}
+}
+
+func (sw *syncResponseWriter) Write(v any) error {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	if sw.err != nil {
+		return sw.err
+	}
+	if err := sw.enc.Encode(v); err != nil {
+		sw.err = err
+		if !sw.closed {
+			sw.closed = true
+			close(sw.stopCh)
+		}
+		return err
+	}
+	return nil
+}
+
+func (sw *syncResponseWriter) Err() error {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	return sw.err
+}
+
+func shouldDispatchToWorker(req rpcRequest) bool {
+	if req.Method != "tools/call" {
+		return false
+	}
+	var params struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return false
+	}
+	return params.Name == "code_read" || params.Name == "code_exec"
+}
+
+func resolveStdioWorkers(flagVal int, flagSet bool, envVal string) (int, error) {
+	if flagSet {
+		if flagVal < 1 {
+			return 0, fmt.Errorf("invalid -workers: must be >= 1, got %d", flagVal)
+		}
+		return flagVal, nil
+	}
+	envTrim := strings.TrimSpace(envVal)
+	if envTrim != "" {
+		n, err := strconv.Atoi(envTrim)
+		if err != nil || n < 1 {
+			return 0, fmt.Errorf("invalid CODE_MODE_WORKERS: must be an integer >= 1, got %q", envTrim)
+		}
+		return n, nil
+	}
+	return defaultStdioWorkers, nil
+}
+
 func serveStdio(r io.Reader, w io.Writer) error {
+	return serveStdioWithWorkers(r, w, defaultStdioWorkers)
+}
+
+func serveStdioWithWorkers(r io.Reader, w io.Writer, workers int) error {
+	if workers < 1 {
+		workers = defaultStdioWorkers
+	}
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	enc := json.NewEncoder(w)
-	for scanner.Scan() {
+	sw := newSyncResponseWriter(w)
+
+	workCh := make(chan rpcRequest, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			for req := range workCh {
+				if sw.Err() != nil {
+					continue
+				}
+				if resp := handleRPC(req); resp != nil {
+					_ = sw.Write(resp)
+				}
+			}
+		}()
+	}
+
+scanLoop:
+	for sw.Err() == nil && scanner.Scan() {
+		if sw.Err() != nil {
+			break
+		}
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
 			continue
 		}
 		var req rpcRequest
 		if err := json.Unmarshal([]byte(line), &req); err != nil {
-			_ = enc.Encode(rpcResponse{
+			if writeErr := sw.Write(rpcResponse{
 				JSONRPC: "2.0",
 				Error:   &rpcError{Code: -32700, Message: "parse error: " + err.Error()},
-			})
+			}); writeErr != nil {
+				break
+			}
+			continue
+		}
+		if shouldDispatchToWorker(req) {
+			select {
+			case workCh <- req:
+			case <-sw.stopCh:
+				break scanLoop
+			}
 			continue
 		}
 		if resp := handleRPC(req); resp != nil {
-			if err := enc.Encode(resp); err != nil {
-				return err
+			if err := sw.Write(resp); err != nil {
+				break
 			}
 		}
+	}
+
+	close(workCh)
+	wg.Wait()
+	if err := sw.Err(); err != nil {
+		return err
 	}
 	return scanner.Err()
 }
 
 func main() {
 	cwdFlag := flag.String("cwd", "", "workspace root directory (enforces containment when set)")
+	workersFlag := flag.Int("workers", defaultStdioWorkers, "maximum concurrent stdio tool workers (env CODE_MODE_WORKERS)")
 	flag.Parse()
+
+	workersFlagSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "workers" {
+			workersFlagSet = true
+		}
+	})
+	workers, err := resolveStdioWorkers(*workersFlag, workersFlagSet, os.Getenv("CODE_MODE_WORKERS"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "code-mode-mcp %v\n", err)
+		os.Exit(1)
+	}
+
 	configuredCwd := strings.TrimSpace(*cwdFlag)
 	cwdSource := "-cwd"
 	if configuredCwd == "" {
@@ -554,7 +684,7 @@ func main() {
 		setConfiguredRoot(resolved)
 		setServerDefaultCwd(resolved)
 	}
-	if err := serveStdio(os.Stdin, os.Stdout); err != nil {
+	if err := serveStdioWithWorkers(os.Stdin, os.Stdout, workers); err != nil {
 		fmt.Fprintf(os.Stderr, "code-mode-mcp fatal: %v\n", err)
 		os.Exit(1)
 	}

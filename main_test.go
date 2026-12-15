@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -347,20 +349,24 @@ func TestMCPStdioHandshakeAndCall(t *testing.T) {
 	if err := serveStdio(strings.NewReader(input), &out); err != nil {
 		t.Fatalf("serveStdio error: %v", err)
 	}
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 3 {
-		t.Fatalf("expected 3 responses, got %d: %s", len(lines), out.String())
+	byID := parseRPCResponsesByID(t, out.String())
+	if len(byID) != 3 {
+		t.Fatalf("expected 3 responses, got %d: %s", len(byID), out.String())
+	}
+	line3, ok := byID["3"]
+	if !ok {
+		t.Fatalf("missing response id=3: %s", out.String())
 	}
 	var resp3 map[string]any
-	if err := json.Unmarshal([]byte(lines[2]), &resp3); err != nil {
+	if err := json.Unmarshal([]byte(line3), &resp3); err != nil {
 		t.Fatalf("invalid json resp3: %v", err)
 	}
 	resObj := resp3["result"].(map[string]any)
 	if resObj["isError"] == true {
-		t.Fatalf("expected non-error tool call: %s", lines[2])
+		t.Fatalf("expected non-error tool call: %s", line3)
 	}
-	if !strings.Contains(lines[2], "hello mcp") {
-		t.Fatalf("expected hello mcp in output: %s", lines[2])
+	if !strings.Contains(line3, "hello mcp") {
+		t.Fatalf("expected hello mcp in output: %s", line3)
 	}
 }
 
@@ -428,18 +434,18 @@ func TestCodeReadToolAndEditLines(t *testing.T) {
 	if err := serveStdio(strings.NewReader(input), &out); err != nil {
 		t.Fatal(err)
 	}
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 3 {
-		t.Fatalf("expected 3 responses, got %d", len(lines))
+	byID := parseRPCResponsesByID(t, out.String())
+	if len(byID) != 3 {
+		t.Fatalf("expected 3 responses, got %d", len(byID))
 	}
-	if !strings.Contains(lines[0], "const title") || !strings.Contains(lines[0], "undefined") || strings.Contains(lines[0], `"isError":true`) {
-		t.Fatalf("expected code_read readLines + typeof sh === 'undefined': %s", lines[0])
+	if !strings.Contains(byID["1"], "const title") || !strings.Contains(byID["1"], "undefined") || strings.Contains(byID["1"], `"isError":true`) {
+		t.Fatalf("expected code_read readLines + typeof sh === 'undefined': %s", byID["1"])
 	}
-	if !strings.Contains(lines[1], `"isError":true`) {
-		t.Fatalf("expected code_read fs.write to fail: %s", lines[1])
+	if !strings.Contains(byID["2"], `"isError":true`) {
+		t.Fatalf("expected code_read fs.write to fail: %s", byID["2"])
 	}
-	if !strings.Contains(lines[2], `"isError":true`) {
-		t.Fatalf("expected code_read sh.run to fail: %s", lines[2])
+	if !strings.Contains(byID["3"], `"isError":true`) {
+		t.Fatalf("expected code_read sh.run to fail: %s", byID["3"])
 	}
 
 	// 2. fs.editLines rejects wrong expectStart
@@ -574,13 +580,13 @@ function helper(a, b) {
 	if err := serveStdio(strings.NewReader(input), &out); err != nil {
 		t.Fatal(err)
 	}
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("expected 2 responses, got %d", len(lines))
+	byID := parseRPCResponsesByID(t, out.String())
+	if len(byID) != 2 {
+		t.Fatalf("expected 2 responses, got %d", len(byID))
 	}
 	var initResp, callResp map[string]any
-	_ = json.Unmarshal([]byte(lines[0]), &initResp)
-	_ = json.Unmarshal([]byte(lines[1]), &callResp)
+	_ = json.Unmarshal([]byte(byID["1"]), &initResp)
+	_ = json.Unmarshal([]byte(byID["2"]), &callResp)
 	initRes := initResp["result"].(map[string]any)
 	if instr, ok := initRes["instructions"].(string); !ok || !strings.Contains(instr, "code_read") {
 		t.Fatalf("expected initialize instructions mentioning code_read, got: %v", initRes["instructions"])
@@ -1069,24 +1075,31 @@ func TestMCPStickyDefaultCwd(t *testing.T) {
 		if err := serveStdio(strings.NewReader(input), &out); err != nil {
 			t.Fatal(err)
 		}
-		lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-		if len(lines) != 6 {
-			t.Fatalf("expected 6 responses, got %d: %s", len(lines), out.String())
+		byID := parseRPCResponsesByID(t, out.String())
+		if len(byID) != 6 {
+			t.Fatalf("expected 6 responses, got %d: %s", len(byID), out.String())
 		}
-		if !strings.Contains(lines[0], "from-env") || strings.Contains(lines[0], `"isError":true`) {
-			t.Fatalf("expected CODE_MODE_CWD fallback to read from-env, got: %s", lines[0])
+		if !strings.Contains(byID["1"], "from-env") || strings.Contains(byID["1"], `"isError":true`) {
+			t.Fatalf("expected CODE_MODE_CWD fallback to read from-env, got: %s", byID["1"])
 		}
-		for i, label := range []string{"external dir", "traversal", "symlink escape"} {
-			line := lines[i+1]
+		for _, tc := range []struct {
+			id    string
+			label string
+		}{
+			{"2", "external dir"},
+			{"3", "traversal"},
+			{"4", "symlink escape"},
+		} {
+			line := byID[tc.id]
 			if !strings.Contains(line, `"isError":true`) || !strings.Contains(line, "escapes configured workspace root") || strings.Contains(line, "from-dir1") {
-				t.Fatalf("expected %s to be rejected without leaking content, got: %s", label, line)
+				t.Fatalf("expected %s to be rejected without leaking content, got: %s", tc.label, line)
 			}
 		}
-		if !strings.Contains(lines[4], "from-sub") || strings.Contains(lines[4], `"isError":true`) {
-			t.Fatalf("expected subdirectory inside CODE_MODE_CWD to succeed, got: %s", lines[4])
+		if !strings.Contains(byID["5"], "from-sub") || strings.Contains(byID["5"], `"isError":true`) {
+			t.Fatalf("expected subdirectory inside CODE_MODE_CWD to succeed, got: %s", byID["5"])
 		}
-		if !strings.Contains(lines[5], "from-env") || strings.Contains(lines[5], `"isError":true`) {
-			t.Fatalf("expected code_read subdirectory cwd NOT to mutate code_exec default cwd, got: %s", lines[5])
+		if !strings.Contains(byID["6"], "from-env") || strings.Contains(byID["6"], `"isError":true`) {
+			t.Fatalf("expected code_read subdirectory cwd NOT to mutate code_exec default cwd, got: %s", byID["6"])
 		}
 	})
 
@@ -1096,28 +1109,61 @@ func TestMCPStickyDefaultCwd(t *testing.T) {
 		setServerDefaultCwd("")
 		t.Setenv("CODE_MODE_CWD", "")
 
-		input := strings.Join([]string{
+		inR, inW := io.Pipe()
+		outR, outW := io.Pipe()
+		srvDone := make(chan error, 1)
+		go func() {
+			err := serveStdio(inR, outW)
+			_ = outW.Close()
+			srvDone <- err
+		}()
+
+		scanner := bufio.NewScanner(outR)
+		scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		readResponses := func(count int) map[string]string {
+			t.Helper()
+			var lines []string
+			for i := 0; i < count; i++ {
+				if !scanner.Scan() {
+					t.Fatalf("expected %d responses, got %d (err=%v)", count, i, scanner.Err())
+				}
+				lines = append(lines, scanner.Text())
+			}
+			return parseRPCResponsesByID(t, strings.Join(lines, "\n"))
+		}
+
+		// Turn 1: set sticky cwd independently for code_exec (dir2) and code_read (dir1)
+		turn1 := strings.Join([]string{
 			`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"code_exec","arguments":{"cwd":` + mustJSON(dir2) + `,"code":"fs.read('where.txt')"}}}`,
 			`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"code_read","arguments":{"cwd":` + mustJSON(dir1) + `,"code":"fs.read('where.txt')"}}}`,
+		}, "\n") + "\n"
+		if _, err := io.WriteString(inW, turn1); err != nil {
+			t.Fatal(err)
+		}
+		resp1 := readResponses(2)
+		if !strings.Contains(resp1["10"], "from-dir2") || !strings.Contains(resp1["11"], "from-dir1") {
+			t.Fatalf("expected dir2 for code_exec and dir1 for code_read, got:\n%s\n%s", resp1["10"], resp1["11"])
+		}
+
+		// Turn 2: omit cwd on both tools and verify each inherits its own sticky cwd
+		turn2 := strings.Join([]string{
 			`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"code_exec","arguments":{"code":"fs.read('where.txt')"}}}`,
 			`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"code_read","arguments":{"code":"fs.read('where.txt')"}}}`,
 		}, "\n") + "\n"
-		var out bytes.Buffer
-		if err := serveStdio(strings.NewReader(input), &out); err != nil {
+		if _, err := io.WriteString(inW, turn2); err != nil {
 			t.Fatal(err)
 		}
-		lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-		if len(lines) != 4 {
-			t.Fatalf("expected 4 responses, got %d: %s", len(lines), out.String())
+		_ = inW.Close()
+		resp2 := readResponses(2)
+		_ = outR.Close()
+		if err := <-srvDone; err != nil {
+			t.Fatal(err)
 		}
-		if !strings.Contains(lines[0], "from-dir2") || !strings.Contains(lines[1], "from-dir1") {
-			t.Fatalf("expected dir2 for code_exec and dir1 for code_read, got:\n%s\n%s", lines[0], lines[1])
+		if !strings.Contains(resp2["12"], "from-dir2") {
+			t.Fatalf("expected code_exec omitting cwd to remain on dir2 (not poisoned by code_read), got: %s", resp2["12"])
 		}
-		if !strings.Contains(lines[2], "from-dir2") {
-			t.Fatalf("expected code_exec omitting cwd to remain on dir2 (not poisoned by code_read), got: %s", lines[2])
-		}
-		if !strings.Contains(lines[3], "from-dir1") {
-			t.Fatalf("expected code_read omitting cwd to retain its own sticky dir1, got: %s", lines[3])
+		if !strings.Contains(resp2["13"], "from-dir1") {
+			t.Fatalf("expected code_read omitting cwd to retain its own sticky dir1, got: %s", resp2["13"])
 		}
 	})
 }
@@ -1160,16 +1206,41 @@ func TestMCPConfiguredRootContainment(t *testing.T) {
 	if err := serveStdio(strings.NewReader(input), &out); err != nil {
 		t.Fatal(err)
 	}
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 3 {
-		t.Fatalf("expected 3 responses, got %d: %s", len(lines), out.String())
+	byID := parseRPCResponsesByID(t, out.String())
+	if len(byID) != 3 {
+		t.Fatalf("expected 3 responses, got %d: %s", len(byID), out.String())
 	}
-	if !strings.Contains(lines[1], `"isError":true`) || strings.Contains(lines[1], "TOP_SECRET_CANARY") {
-		t.Fatalf("expected code_read against outsideDir to fail without canary text, got: %s", lines[1])
+	if !strings.Contains(byID["2"], `"isError":true`) || strings.Contains(byID["2"], "TOP_SECRET_CANARY") {
+		t.Fatalf("expected code_read against outsideDir to fail without canary text, got: %s", byID["2"])
 	}
-	if strings.Contains(lines[2], `"isError":true`) || !strings.Contains(lines[2], "outside=false,allowed=true") {
-		t.Fatalf("expected code_exec to stay in allowedDir and print outside=false,allowed=true, got: %s", lines[2])
+	if strings.Contains(byID["3"], `"isError":true`) || !strings.Contains(byID["3"], "outside=false,allowed=true") {
+		t.Fatalf("expected code_exec to stay in allowedDir and print outside=false,allowed=true, got: %s", byID["3"])
 	}
+}
+
+func parseRPCResponsesByID(t *testing.T, output string) map[string]string {
+	t.Helper()
+	trimmed := strings.TrimSpace(output)
+	if trimmed == "" {
+		return map[string]string{}
+	}
+	lines := strings.Split(trimmed, "\n")
+	byID := make(map[string]string, len(lines))
+	for _, line := range lines {
+		var resp rpcResponse
+		if err := json.Unmarshal([]byte(line), &resp); err != nil {
+			t.Fatalf("invalid JSON-RPC response line %q: %v", line, err)
+		}
+		id := strings.TrimSpace(string(resp.ID))
+		if id == "" {
+			t.Fatalf("missing JSON-RPC id in response line: %s", line)
+		}
+		if _, dup := byID[id]; dup {
+			t.Fatalf("duplicate JSON-RPC id %s in output:\n%s", id, output)
+		}
+		byID[id] = line
+	}
+	return byID
 }
 
 func mustJSON(v any) string {

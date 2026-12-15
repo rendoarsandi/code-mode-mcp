@@ -153,23 +153,29 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 	now := time.Now()
 
 	p.mu.Lock()
-	defer p.mu.Unlock()
 
 	// Evict expired idle sessions that are not currently locked.
 	for k, s := range p.sessions {
 		if k == key {
 			continue
 		}
-		if now.Sub(s.lastUsed) > p.idleTTL && s.mu.TryLock() {
+		if s.mu.TryLock() {
+			expired := now.Sub(s.lastUsed) > p.idleTTL
 			s.mu.Unlock()
-			delete(p.sessions, k)
+			if expired {
+				delete(p.sessions, k)
+			}
 		}
 	}
 
 	if existing, ok := p.sessions[key]; ok {
-		existing.lastUsed = now
+		if !reset && existing.mu.TryLock() {
+			existing.lastUsed = now
+			existing.mu.Unlock()
+		}
+		p.mu.Unlock()
 		if reset {
-			// Wait until any in-flight call finishes before resetting, or let caller lock and reset.
+			// Wait until any in-flight call on this session finishes without holding p.mu.
 			existing.mu.Lock()
 			existing.cwd = ""
 			existing.vm = newConfiguredVM()
@@ -179,6 +185,7 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 			}
 			existing.holder = &sandboxHolder{}
 			existing.evalCount = 0
+			existing.lastUsed = now
 			existing.mu.Unlock()
 		}
 		return existing
@@ -192,10 +199,11 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 			if !s.mu.TryLock() {
 				continue
 			}
+			lu := s.lastUsed
 			s.mu.Unlock()
-			if oldestKey == "" || s.lastUsed.Before(oldestTime) {
+			if oldestKey == "" || lu.Before(oldestTime) {
 				oldestKey = k
-				oldestTime = s.lastUsed
+				oldestTime = lu
 			}
 		}
 		if oldestKey == "" {
@@ -211,6 +219,7 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 		lastUsed: now,
 	}
 	p.sessions[key] = sess
+	p.mu.Unlock()
 	return sess
 }
 

@@ -355,12 +355,21 @@ func TestServeStdioFIFODoesNotBlockPing(t *testing.T) {
 			if len(lines) != 2 {
 				t.Fatalf("expected 2 JSON-RPC responses, got %d: %s", len(lines), out.String())
 			}
-			var pingResp rpcResponse
-			if err := json.Unmarshal([]byte(lines[1]), &pingResp); err != nil {
-				t.Fatalf("unmarshal ping response: %v", err)
+			var foundPing bool
+			for _, line := range lines {
+				var resp rpcResponse
+				if err := json.Unmarshal([]byte(line), &resp); err != nil {
+					t.Fatalf("unmarshal response %q: %v", line, err)
+				}
+				if string(resp.ID) == "3" {
+					if resp.Error != nil {
+						t.Fatalf("expected successful ping id=3, got: %s", line)
+					}
+					foundPing = true
+				}
 			}
-			if string(pingResp.ID) != "3" || pingResp.Error != nil {
-				t.Fatalf("expected successful ping id=3, got: %s", lines[1])
+			if !foundPing {
+				t.Fatalf("expected ping response id=3 in output: %s", out.String())
 			}
 		})
 	}
