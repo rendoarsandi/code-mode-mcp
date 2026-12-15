@@ -1966,9 +1966,7 @@ func compileGlobRegex(pattern string) (*regexp.Regexp, error) {
 // compiledGlob is a reusable glob matcher compiled once from a pattern.
 // It supports "**" recursive segments and "{a,b,c}" brace alternation.
 type compiledGlob struct {
-	kind         globKind
-	a            string
-	b            string
+	globMatcher
 	list         []string
 	sub          []globMatcher
 	re           *regexp.Regexp
@@ -2006,7 +2004,7 @@ func analyzeGlobPrefix(pattern string) (literal, staticPrefix string) {
 func compileGlob(pattern string) compiledGlob {
 	pattern = normalizeGlobPath(pattern)
 	if pattern == "" || pattern == "*" || pattern == "**" || pattern == "**/*" {
-		return compiledGlob{kind: globKindMatchAll}
+		return compiledGlob{globMatcher: globMatcher{kind: globKindMatchAll}}
 	}
 	literal, staticPrefix := analyzeGlobPrefix(pattern)
 
@@ -2014,9 +2012,7 @@ func compileGlob(pattern string) compiledGlob {
 		if !strings.ContainsAny(pattern, "{}") {
 			if m, ok := classifySimpleGlob(pattern); ok {
 				return compiledGlob{
-					kind:         m.kind,
-					a:            m.a,
-					b:            m.b,
+					globMatcher:  m,
 					literal:      literal,
 					staticPrefix: staticPrefix,
 				}
@@ -2034,7 +2030,7 @@ func compileGlob(pattern string) compiledGlob {
 				}
 				if m.kind == globKindMatchAll {
 					return compiledGlob{
-						kind:         globKindMatchAll,
+						globMatcher:  globMatcher{kind: globKindMatchAll},
 						literal:      literal,
 						staticPrefix: staticPrefix,
 					}
@@ -2050,9 +2046,7 @@ func compileGlob(pattern string) compiledGlob {
 			if allOK && len(sub) > 0 {
 				if len(sub) == 1 {
 					return compiledGlob{
-						kind:         sub[0].kind,
-						a:            sub[0].a,
-						b:            sub[0].b,
+						globMatcher:  sub[0],
 						literal:      literal,
 						staticPrefix: staticPrefix,
 					}
@@ -2063,7 +2057,7 @@ func compileGlob(pattern string) compiledGlob {
 						list[i] = m.a
 					}
 					return compiledGlob{
-						kind:         globKindSuffixSet,
+						globMatcher:  globMatcher{kind: globKindSuffixSet},
 						list:         list,
 						literal:      literal,
 						staticPrefix: staticPrefix,
@@ -2075,14 +2069,14 @@ func compileGlob(pattern string) compiledGlob {
 						list[i] = m.a
 					}
 					return compiledGlob{
-						kind:         globKindExactSet,
+						globMatcher:  globMatcher{kind: globKindExactSet},
 						list:         list,
 						literal:      literal,
 						staticPrefix: staticPrefix,
 					}
 				}
 				return compiledGlob{
-					kind:         globKindMulti,
+					globMatcher:  globMatcher{kind: globKindMulti},
 					sub:          sub,
 					literal:      literal,
 					staticPrefix: staticPrefix,
@@ -2096,7 +2090,7 @@ func compileGlob(pattern string) compiledGlob {
 		return compiledGlob{}
 	}
 	return compiledGlob{
-		kind:         globKindRegex,
+		globMatcher:  globMatcher{kind: globKindRegex},
 		re:           compiled,
 		literal:      literal,
 		staticPrefix: staticPrefix,
@@ -2105,29 +2099,6 @@ func compileGlob(pattern string) compiledGlob {
 
 func (g compiledGlob) matchNormalized(relPath string) bool {
 	switch g.kind {
-	case globKindMatchAll:
-		return true
-	case globKindExact:
-		return relPath == g.a
-	case globKindPrefix:
-		return strings.HasPrefix(relPath, g.a)
-	case globKindSuffix:
-		return strings.HasSuffix(relPath, g.a)
-	case globKindPathSuffix:
-		return matchPathSuffix(relPath, g.a)
-	case globKindAnySegment:
-		return strings.HasPrefix(relPath, g.a) || strings.Contains(relPath, g.b)
-	case globKindPrefixSingleStarSuffix:
-		return len(relPath) >= len(g.a)+len(g.b) &&
-			strings.HasPrefix(relPath, g.a) &&
-			strings.HasSuffix(relPath, g.b) &&
-			strings.IndexByte(relPath[len(g.a):len(relPath)-len(g.b)], '/') < 0
-	case globKindPrefixAnySuffix:
-		return len(relPath) >= len(g.a)+len(g.b) &&
-			strings.HasPrefix(relPath, g.a) &&
-			strings.HasSuffix(relPath, g.b)
-	case globKindPrefixPathSuffix:
-		return strings.HasPrefix(relPath, g.a) && matchPathSuffix(relPath[len(g.a):], g.b)
 	case globKindSuffixSet:
 		for _, s := range g.list {
 			if strings.HasSuffix(relPath, s) {
@@ -2152,7 +2123,7 @@ func (g compiledGlob) matchNormalized(relPath string) bool {
 	case globKindRegex:
 		return g.re != nil && g.re.MatchString(relPath)
 	default:
-		return false
+		return g.globMatcher.matchNormalized(relPath)
 	}
 }
 
