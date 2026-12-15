@@ -938,6 +938,9 @@ func matchesSymbolQuery(sym symbolInfo, query string) bool {
 }
 
 func extractSymbols(rel, text string) []symbolInfo {
+	if !supportsSymbolExtraction(rel) {
+		return nil
+	}
 	if strings.EqualFold(filepath.Ext(rel), ".go") {
 		if syms, ok := extractGoSymbolsAST(rel, text); ok {
 			return syms

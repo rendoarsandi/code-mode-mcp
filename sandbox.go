@@ -2425,6 +2425,10 @@ func relFromRoot(realRoot, p string) string {
 }
 
 func (s *sandbox) walkEntries(pattern string, maxFiles int, ignore []string) ([]walkedFile, bool, error) {
+	return s.walkEntriesFiltered(pattern, maxFiles, ignore, nil)
+}
+
+func (s *sandbox) walkEntriesFiltered(pattern string, maxFiles int, ignore []string, allow func(rel string) bool) ([]walkedFile, bool, error) {
 	if maxFiles <= 0 {
 		maxFiles = 2000
 	}
@@ -2454,6 +2458,9 @@ func (s *sandbox) walkEntries(pattern string, maxFiles int, ignore []string) ([]
 	if includeGlob.literal != "" {
 		lit := includeGlob.literal
 		if ignoreGlobs.matchNormalized(lit) {
+			return nil, false, nil
+		}
+		if allow != nil && !allow(lit) {
 			return nil, false, nil
 		}
 		segs := strings.Split(lit, "/")
@@ -2549,6 +2556,9 @@ func (s *sandbox) walkEntries(pattern string, maxFiles int, ignore []string) ([]
 			return nil
 		}
 		if includeGlob.matchNormalized(relSlash) {
+			if allow != nil && !allow(relSlash) {
+				return nil
+			}
 			abs := p
 			if d.Type()&fs.ModeSymlink != 0 {
 				resolvedAbs, _, err := s.resolvePath(relSlash)
@@ -5655,7 +5665,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				opts.maxCount = 100
 			}
 
-			entries, _, err := sb.walkEntries(opts.globPat, 2000, opts.ignore)
+			entries, _, err := sb.walkEntriesFiltered(opts.globPat, 2000, opts.ignore, supportsSymbolExtraction)
 			if err != nil {
 				panic(vm.NewGoError(err))
 			}
