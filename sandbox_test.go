@@ -684,7 +684,7 @@ func TestBareRepoWriteBlockedWithoutShell(t *testing.T) {
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("git init --bare failed: %v\n%s", err, string(out))
 		}
-		for _, target := range []string{"config", "HEAD", "hooks/pre-commit", "objects/pack/pack-0000000000000000000000000000000000000000.promisor", "refs/heads/pwn"} {
+		for _, target := range []string{"config", "HEAD", "hooks/pre-commit", "objects/pack/pack-0000000000000000000000000000000000000000.promisor", "refs/heads/pwn", "reftable/tables.list"} {
 			res := runCodeExec(ExecRequest{
 				Cwd:        bare,
 				AllowShell: &noShell,
@@ -711,6 +711,44 @@ func TestBareRepoWriteBlockedWithoutShell(t *testing.T) {
 		})
 		if resHooksCwd.Error == "" || !strings.Contains(resHooksCwd.Error, "allowShell=false") {
 			t.Fatalf("expected write inside bare/hooks to be blocked, got: %+v", resHooksCwd)
+		}
+	})
+
+	t.Run("reftable_commondir_writes_blocked", func(t *testing.T) {
+		ws := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(ws, "common", "reftable"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(ws, "common", "objects"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "HEAD"), []byte("ref: refs/heads/.invalid\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "commondir"), []byte("common\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if !dirHasGitCommonEntriesOnDisk(filepath.Join(ws, "common")) {
+			t.Fatalf("expected dirHasGitCommonEntriesOnDisk to recognize reftable directory")
+		}
+		for _, target := range []string{"common/reftable/tables.list", "common/config", "reftable/tables.list"} {
+			res := runCodeExec(ExecRequest{
+				Cwd:        ws,
+				AllowShell: &noShell,
+				Code:       fmt.Sprintf(`fs.write(%q, "evil\n")`, target),
+			})
+			if res.Error == "" || !strings.Contains(res.Error, "allowShell=false") {
+				t.Fatalf("expected write to %q in reftable commondir repo to be blocked, got: %+v", target, res)
+			}
+		}
+
+		// Also verify dirHasGitCommonEntriesOnDisk recognizes reftable alone (without objects/refs/config).
+		reftableOnly := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(reftableOnly, "reftable"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if !dirHasGitCommonEntriesOnDisk(reftableOnly) {
+			t.Fatalf("expected dirHasGitCommonEntriesOnDisk to return true when only reftable/ exists")
 		}
 	})
 
@@ -3873,6 +3911,153 @@ func TestGitInternalMetadataSymlinkContainment(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGitReftableMetadataSymlinkContainment(t *testing.T) {
+	setConfiguredRoot("")
+	setServerDefaultCwd("")
+	t.Cleanup(func() {
+		setConfiguredRoot("")
+		setServerDefaultCwd("")
+	})
+	t.Setenv("CODE_MODE_CWD", "")
+
+	probeDir := t.TempDir()
+	probeCmd := exec.Command("git", "init", "--ref-format=reftable", "-b", "main")
+	probeCmd.Dir = probeDir
+	if out, err := probeCmd.CombinedOutput(); err != nil {
+		t.Skipf("local git does not support --ref-format=reftable: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+
+	base := t.TempDir()
+	const canaryBranch = "canary-external-reftable-branch"
+	const canaryContent = "OUTSIDE_REFTABLE_SYMLINK_CANARY_774102"
+
+	outsideRepo := filepath.Join(base, "outside-reftable-repo")
+	if err := os.MkdirAll(outsideRepo, 0755); err != nil {
+		t.Fatal(err)
+	}
+	runGitHelper(t, outsideRepo, "init", "--ref-format=reftable", "-b", canaryBranch)
+	if err := os.WriteFile(filepath.Join(outsideRepo, "canary.txt"), []byte(canaryContent+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitHelper(t, outsideRepo, "add", "canary.txt")
+	runGitHelper(t, outsideRepo, "commit", "-m", "Add outside reftable canary "+canaryContent)
+
+	initReftableWS := func(name string) string {
+		ws := filepath.Join(base, name)
+		if err := os.MkdirAll(ws, 0755); err != nil {
+			t.Fatal(err)
+		}
+		runGitHelper(t, ws, "init", "--ref-format=reftable", "-b", "workspace-main")
+		if err := os.WriteFile(filepath.Join(ws, "ok.txt"), []byte("ok\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGitHelper(t, ws, "add", "ok.txt")
+		runGitHelper(t, ws, "commit", "-m", "initial workspace commit")
+		return ws
+	}
+
+	// Case 1: Symlinked .git/reftable directory pointing outside ConfiguredRoot
+	wsReftableDir := initReftableWS("ws-reftable-dir")
+	if err := os.RemoveAll(filepath.Join(wsReftableDir, ".git", "reftable")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outsideRepo, ".git", "reftable"), filepath.Join(wsReftableDir, ".git", "reftable")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 2: Nested .git/reftable/tables.list file symlink pointing outside ConfiguredRoot
+	wsReftableTablesList := initReftableWS("ws-reftable-tables-list")
+	if err := os.Remove(filepath.Join(wsReftableTablesList, ".git", "reftable", "tables.list")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outsideRepo, ".git", "reftable", "tables.list"), filepath.Join(wsReftableTablesList, ".git", "reftable", "tables.list")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 3: Linked worktree inside workspace where commonDir/reftable has an escaping symlink
+	wsWorktreeReftable := filepath.Join(base, "ws-worktree-reftable-escape")
+	mainRepo := filepath.Join(wsWorktreeReftable, "main")
+	if err := os.MkdirAll(mainRepo, 0755); err != nil {
+		t.Fatal(err)
+	}
+	runGitHelper(t, mainRepo, "init", "--ref-format=reftable", "-b", "workspace-main")
+	if err := os.WriteFile(filepath.Join(mainRepo, "ok.txt"), []byte("ok\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitHelper(t, mainRepo, "add", "ok.txt")
+	runGitHelper(t, mainRepo, "commit", "-m", "initial")
+	wtDir := filepath.Join(wsWorktreeReftable, "wt")
+	runGitHelper(t, mainRepo, "worktree", "add", "-b", "feature", wtDir)
+	if err := os.Remove(filepath.Join(mainRepo, ".git", "reftable", "tables.list")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outsideRepo, ".git", "reftable", "tables.list"), filepath.Join(mainRepo, ".git", "reftable", "tables.list")); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name           string
+		configuredRoot string
+		cwd            string
+	}{
+		{name: "reftable_dir_symlink", configuredRoot: wsReftableDir, cwd: wsReftableDir},
+		{name: "reftable_tables_list_symlink", configuredRoot: wsReftableTablesList, cwd: wsReftableTablesList},
+		{name: "worktree_commondir_reftable_symlink", configuredRoot: wsWorktreeReftable, cwd: wtDir},
+	}
+
+	gitCalls := []struct {
+		name string
+		code string
+	}{
+		{name: "git.show", code: `git.show("HEAD")`},
+		{name: "git.log", code: `git.log()`},
+		{name: "git.diff", code: `git.diff()`},
+		{name: "git.status", code: `git.status()`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := collectDangerousGitConfigOverrides(context.Background(), tc.cwd, tc.configuredRoot); err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+				t.Fatalf("expected collectDangerousGitConfigOverrides containment error, got: %v", err)
+			}
+
+			for _, ro := range []bool{true, false} {
+				for _, gc := range gitCalls {
+					res := runCodeExec(ExecRequest{
+						ConfiguredRoot: tc.configuredRoot,
+						Cwd:            tc.cwd,
+						ReadOnly:       ro,
+						Code:           gc.code,
+					})
+					if res.Error == "" || !strings.Contains(res.Error, "escapes workspace root") {
+						t.Fatalf("%s (readOnly=%v): expected containment error, got err=%q stdout=%q res=%v",
+							gc.name, ro, res.Error, res.Stdout, res.Result)
+					}
+					combined := res.Error + "\n" + res.Stdout + "\n" + fmt.Sprint(res.Result)
+					if strings.Contains(combined, canaryBranch) || strings.Contains(combined, canaryContent) {
+						t.Fatalf("%s (readOnly=%v): leaked outside reftable canary: %s", gc.name, ro, combined)
+					}
+				}
+			}
+		})
+	}
+
+	t.Run("legitimate_in_workspace_reftable_repo_allowed", func(t *testing.T) {
+		wsLegit := initReftableWS("ws-reftable-legit")
+		for _, ro := range []bool{true, false} {
+			res := runCodeExec(ExecRequest{
+				ConfiguredRoot: wsLegit,
+				Cwd:            wsLegit,
+				ReadOnly:       ro,
+				Code:           `({ log: git.log(), status: git.status() })`,
+			})
+			if res.Error != "" {
+				t.Fatalf("legitimate reftable repo (readOnly=%v) failed unexpectedly: %s", ro, res.Error)
+			}
+		}
+	})
 }
 
 func TestGitInternalMetadataContainmentBoundsAndEdgeCases(t *testing.T) {
