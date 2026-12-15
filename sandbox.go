@@ -899,7 +899,7 @@ func (s *sandbox) indexGitLayoutPathClean(cp string) {
 		seg := filepath.Base(cur)
 		if strings.EqualFold(seg, "objects") {
 			s.setGitLayoutBit(pDir, gitLayoutObjects)
-		} else if strings.EqualFold(seg, "refs") {
+		} else if strings.EqualFold(seg, "refs") || strings.EqualFold(seg, "reftable") {
 			s.setGitLayoutBit(pDir, gitLayoutRefs)
 		}
 		cur = pDir
@@ -956,6 +956,9 @@ func dirHasGitCommonEntriesOnDisk(dir string) bool {
 		return true
 	}
 	if info, err := os.Stat(filepath.Join(dir, "refs")); err == nil && info.IsDir() {
+		return true
+	}
+	if info, err := os.Stat(filepath.Join(dir, "reftable")); err == nil && info.IsDir() {
 		return true
 	}
 	if info, err := os.Stat(filepath.Join(dir, "config")); err == nil && !info.IsDir() {
@@ -1019,7 +1022,7 @@ func classifyGitMetadataTarget(baseDir, target string) (isSensitive, isLayout bo
 	isSensitive = (!hasSlash && (strings.EqualFold(first, "config") || strings.EqualFold(first, "config.worktree") || strings.EqualFold(first, "commondir") || strings.EqualFold(first, "HEAD"))) ||
 		strings.EqualFold(first, "hooks") ||
 		(hasSlash && strings.EqualFold(first, "info"))
-	isLayout = hasSlash && (strings.EqualFold(first, "objects") || strings.EqualFold(first, "refs"))
+	isLayout = hasSlash && (strings.EqualFold(first, "objects") || strings.EqualFold(first, "refs") || strings.EqualFold(first, "reftable"))
 	return isSensitive, isLayout, first, hasSlash
 }
 
@@ -1044,7 +1047,7 @@ func (s *sandbox) isBareGitMetadataWriteWithData(abs string, pendingData []byte)
 		}
 		_, _, first, hasSlash := classifyGitMetadataTarget(commonDir, target)
 		if (!hasSlash && strings.EqualFold(first, "config")) ||
-			(hasSlash && (strings.EqualFold(first, "objects") || strings.EqualFold(first, "refs"))) {
+			(hasSlash && (strings.EqualFold(first, "objects") || strings.EqualFold(first, "refs") || strings.EqualFold(first, "reftable"))) {
 			return true
 		}
 		return false
@@ -1225,6 +1228,9 @@ func (s *sandbox) isBareGitMetadataWriteWithData(abs string, pendingData []byte)
 						return true
 					}
 					if info, err := os.Stat(filepath.Join(cleanDir, "refs")); err == nil && info.IsDir() {
+						return true
+					}
+					if info, err := os.Stat(filepath.Join(cleanDir, "reftable")); err == nil && info.IsDir() {
 						return true
 					}
 				}
@@ -2759,6 +2765,7 @@ var gitMetadataEntryNames = []string{
 	"info",
 	"logs",
 	"refs",
+	"reftable",
 }
 
 func isHexDigit(b byte) bool {
