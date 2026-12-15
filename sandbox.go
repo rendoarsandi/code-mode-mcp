@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -301,6 +302,10 @@ const (
 	maxWorkspaceCommonDirScanDepth          = 32
 	maxGlobalWorkspaceCommonDirCacheEntries = 32
 	defaultWorkspaceCommonDirCacheTTL       = 5 * time.Second
+
+	maxGlobalGitValidationCacheEntries     = 32
+	maxGlobalGitValidationFingerprintPaths = 4096
+	gitValidationTimestampGuardWindow      = 2 * time.Second
 )
 
 type cachedCommonDirRead struct {
@@ -458,6 +463,399 @@ type gitValidationCacheKey struct {
 	root         string
 	boundaryRoot string
 }
+
+type gitFingerprintKind uint8
+
+const (
+	gitFingerprintFile gitFingerprintKind = iota
+	gitFingerprintDir
+	gitFingerprintAbsent
+)
+
+type gitFingerprintEntry struct {
+	path      string
+	kind      gitFingerprintKind
+	mode      fs.FileMode
+	size      int64
+	modTime   time.Time
+	dev       uint64
+	ino       uint64
+	hasDevIno bool
+}
+
+type gitValidationFingerprint struct {
+	entries    []gitFingerprintEntry
+	seen       map[string]struct{}
+	maxModTime time.Time
+	overflow   bool
+	maxPaths   int
+}
+
+func newGitValidationFingerprint(maxPaths int) *gitValidationFingerprint {
+	if maxPaths <= 0 {
+		maxPaths = maxGlobalGitValidationFingerprintPaths
+	}
+	return &gitValidationFingerprint{
+		seen:     make(map[string]struct{}, 64),
+		maxPaths: maxPaths,
+	}
+}
+
+func fileStatDevIno(info fs.FileInfo) (dev uint64, ino uint64, ok bool) {
+	if info == nil {
+		return 0, 0, false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return 0, 0, false
+	}
+	return uint64(st.Dev), uint64(st.Ino), true
+}
+
+func isWithinTimestampGuardWindow(modTime, now time.Time, window time.Duration) bool {
+	if window <= 0 || modTime.IsZero() {
+		return false
+	}
+	return now.Sub(modTime) < window
+}
+
+func (fp *gitValidationFingerprint) addEntry(entry gitFingerprintEntry) {
+	if fp == nil || fp.overflow || entry.path == "" {
+		return
+	}
+	cleanPath := filepath.Clean(entry.path)
+	if _, exists := fp.seen[cleanPath]; exists {
+		return
+	}
+	if len(fp.entries) >= fp.maxPaths {
+		fp.overflow = true
+		fp.entries = nil
+		fp.seen = nil
+		return
+	}
+	entry.path = cleanPath
+	fp.seen[cleanPath] = struct{}{}
+	fp.entries = append(fp.entries, entry)
+	if entry.kind != gitFingerprintAbsent && (fp.maxModTime.IsZero() || entry.modTime.After(fp.maxModTime)) {
+		fp.maxModTime = entry.modTime
+	}
+}
+
+func (fp *gitValidationFingerprint) recordFile(path string, info fs.FileInfo) {
+	if fp == nil || fp.overflow || info == nil || path == "" {
+		return
+	}
+	dev, ino, hasDevIno := fileStatDevIno(info)
+	fp.addEntry(gitFingerprintEntry{
+		path:      path,
+		kind:      gitFingerprintFile,
+		mode:      info.Mode(),
+		size:      info.Size(),
+		modTime:   info.ModTime(),
+		dev:       dev,
+		ino:       ino,
+		hasDevIno: hasDevIno,
+	})
+}
+
+func (fp *gitValidationFingerprint) recordDir(path string, info fs.FileInfo) {
+	if fp == nil || fp.overflow || info == nil || path == "" {
+		return
+	}
+	dev, ino, hasDevIno := fileStatDevIno(info)
+	fp.addEntry(gitFingerprintEntry{
+		path:      path,
+		kind:      gitFingerprintDir,
+		mode:      info.Mode(),
+		modTime:   info.ModTime(),
+		dev:       dev,
+		ino:       ino,
+		hasDevIno: hasDevIno,
+	})
+}
+
+func (fp *gitValidationFingerprint) recordPathInfo(path string, info fs.FileInfo) {
+	if fp == nil || fp.overflow || info == nil || path == "" {
+		return
+	}
+	if info.IsDir() {
+		fp.recordDir(path, info)
+		return
+	}
+	fp.recordFile(path, info)
+}
+
+func (fp *gitValidationFingerprint) recordLstat(path string) {
+	if fp == nil || fp.overflow || path == "" {
+		return
+	}
+	cleanPath := filepath.Clean(path)
+	if _, exists := fp.seen[cleanPath]; exists {
+		return
+	}
+	info, err := os.Lstat(cleanPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			fp.recordAbsent(cleanPath)
+		}
+		return
+	}
+	fp.recordPathInfo(cleanPath, info)
+}
+
+func (fp *gitValidationFingerprint) recordAbsent(path string) {
+	if fp == nil || fp.overflow || path == "" {
+		return
+	}
+	fp.addEntry(gitFingerprintEntry{
+		path: path,
+		kind: gitFingerprintAbsent,
+	})
+}
+
+func (fp *gitValidationFingerprint) finalize() {
+	if fp == nil {
+		return
+	}
+	fp.seen = nil
+}
+
+func (fp *gitValidationFingerprint) cacheable(now time.Time, guardWindow time.Duration) bool {
+	if fp == nil || fp.overflow || len(fp.entries) == 0 {
+		return false
+	}
+	if !fp.maxModTime.IsZero() && isWithinTimestampGuardWindow(fp.maxModTime, now, guardWindow) {
+		return false
+	}
+	return true
+}
+
+func (fp *gitValidationFingerprint) verify(now time.Time, guardWindow time.Duration) bool {
+	if fp == nil || fp.overflow || len(fp.entries) == 0 {
+		return false
+	}
+	for _, entry := range fp.entries {
+		info, err := os.Lstat(entry.path)
+		if entry.kind == gitFingerprintAbsent {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return false
+		}
+		if err != nil {
+			return false
+		}
+		if info.Mode() != entry.mode {
+			return false
+		}
+		if !info.ModTime().Equal(entry.modTime) {
+			return false
+		}
+		if entry.kind == gitFingerprintFile && info.Size() != entry.size {
+			return false
+		}
+		if entry.hasDevIno {
+			dev, ino, ok := fileStatDevIno(info)
+			if !ok || dev != entry.dev || ino != entry.ino {
+				return false
+			}
+		}
+		if isWithinTimestampGuardWindow(info.ModTime(), now, guardWindow) {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneGitConfigOverrides(src []gitConfigOverride) []gitConfigOverride {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]gitConfigOverride, len(src))
+	copy(out, src)
+	return out
+}
+
+type globalGitValidationCacheEntry struct {
+	overrides   []gitConfigOverride
+	fingerprint *gitValidationFingerprint
+}
+
+type globalGitValidationCache struct {
+	mu          sync.Mutex
+	cap         int
+	guardWindow time.Duration
+	maxPaths    int
+	now         func() time.Time
+	items       map[gitValidationCacheKey]globalGitValidationCacheEntry
+	order       []gitValidationCacheKey // oldest/LRU at index 0, most-recently-used at end
+	hits        int64
+	misses      int64
+	puts        int64
+	evictions   int64
+}
+
+func newGlobalGitValidationCache(capacity int, guardWindow time.Duration) *globalGitValidationCache {
+	if capacity <= 0 {
+		capacity = maxGlobalGitValidationCacheEntries
+	}
+	return &globalGitValidationCache{
+		cap:         capacity,
+		guardWindow: guardWindow,
+		maxPaths:    maxGlobalGitValidationFingerprintPaths,
+		now:         time.Now,
+		items:       make(map[gitValidationCacheKey]globalGitValidationCacheEntry, capacity),
+		order:       make([]gitValidationCacheKey, 0, capacity),
+	}
+}
+
+func (c *globalGitValidationCache) currentTime() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *globalGitValidationCache) moveToBackLocked(key gitValidationCacheKey) {
+	idx := slices.Index(c.order, key)
+	if idx < 0 || idx == len(c.order)-1 {
+		return
+	}
+	copy(c.order[idx:], c.order[idx+1:])
+	c.order[len(c.order)-1] = key
+}
+
+func (c *globalGitValidationCache) removeOrderLocked(key gitValidationCacheKey) {
+	idx := slices.Index(c.order, key)
+	if idx < 0 {
+		return
+	}
+	copy(c.order[idx:], c.order[idx+1:])
+	c.order[len(c.order)-1] = gitValidationCacheKey{}
+	c.order = c.order[:len(c.order)-1]
+}
+
+func (c *globalGitValidationCache) maxFingerprintPaths() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.maxPaths <= 0 {
+		return maxGlobalGitValidationFingerprintPaths
+	}
+	return c.maxPaths
+}
+
+func (c *globalGitValidationCache) getVerified(key gitValidationCacheKey) ([]gitConfigOverride, bool) {
+	c.mu.Lock()
+	entry, ok := c.items[key]
+	if !ok {
+		c.misses++
+		c.mu.Unlock()
+		return nil, false
+	}
+	now := c.currentTime()
+	guardWindow := c.guardWindow
+	c.mu.Unlock()
+
+	if !entry.fingerprint.verify(now, guardWindow) {
+		c.mu.Lock()
+		if cur, exists := c.items[key]; exists && cur.fingerprint == entry.fingerprint {
+			delete(c.items, key)
+			c.removeOrderLocked(key)
+		}
+		c.misses++
+		c.mu.Unlock()
+		return nil, false
+	}
+
+	c.mu.Lock()
+	if cur, exists := c.items[key]; exists && cur.fingerprint == entry.fingerprint {
+		c.moveToBackLocked(key)
+	}
+	c.hits++
+	c.mu.Unlock()
+	return cloneGitConfigOverrides(entry.overrides), true
+}
+
+func (c *globalGitValidationCache) put(key gitValidationCacheKey, overrides []gitConfigOverride, fp *gitValidationFingerprint) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.currentTime()
+	if !fp.cacheable(now, c.guardWindow) {
+		return false
+	}
+	entry := globalGitValidationCacheEntry{
+		overrides:   cloneGitConfigOverrides(overrides),
+		fingerprint: fp,
+	}
+	if _, exists := c.items[key]; exists {
+		c.items[key] = entry
+		c.moveToBackLocked(key)
+		c.puts++
+		return true
+	}
+	c.items[key] = entry
+	c.order = append(c.order, key)
+	c.puts++
+	for len(c.order) > c.cap {
+		evict := c.order[0]
+		copy(c.order, c.order[1:])
+		c.order[len(c.order)-1] = gitValidationCacheKey{}
+		c.order = c.order[:len(c.order)-1]
+		delete(c.items, evict)
+		c.evictions++
+	}
+	return true
+}
+
+func pathsOverlap(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return a == b || safepath.IsWithinRoot(a, b) || safepath.IsWithinRoot(b, a)
+}
+
+func (c *globalGitValidationCache) invalidateRoot(root string) {
+	if root == "" {
+		return
+	}
+	cleanRoot := filepath.Clean(root)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.items) == 0 {
+		return
+	}
+	kept := c.order[:0]
+	for _, k := range c.order {
+		if pathsOverlap(cleanRoot, k.root) || pathsOverlap(cleanRoot, k.boundaryRoot) {
+			delete(c.items, k)
+			continue
+		}
+		kept = append(kept, k)
+	}
+	for i := len(kept); i < len(c.order); i++ {
+		c.order[i] = gitValidationCacheKey{}
+	}
+	c.order = kept
+}
+
+func (c *globalGitValidationCache) stats() (hits, misses, puts int64, size int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.hits, c.misses, c.puts, len(c.items)
+}
+
+func (c *globalGitValidationCache) reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.items)
+	c.order = c.order[:0]
+	c.hits = 0
+	c.misses = 0
+	c.puts = 0
+	c.evictions = 0
+}
+
+var globalGitValidation = newGlobalGitValidationCache(maxGlobalGitValidationCacheEntries, gitValidationTimestampGuardWindow)
 
 type sandbox struct {
 	root                       string
@@ -1023,6 +1421,30 @@ func (s *sandbox) invalidateGlobalWorkspaceCommonDirCache(hintDirs ...string) {
 	}
 }
 
+func (s *sandbox) invalidateGlobalGitValidationCache(hintDirs ...string) {
+	if s.root != "" {
+		if canonRoot, err := safepath.ResolveCanonicalPath(s.root); err == nil {
+			globalGitValidation.invalidateRoot(canonRoot)
+		}
+		globalGitValidation.invalidateRoot(filepath.Clean(s.root))
+	}
+	if boundaryRoot := s.gitBoundaryRoot(); boundaryRoot != "" {
+		if canonRoot, err := safepath.ResolveCanonicalPath(boundaryRoot); err == nil {
+			globalGitValidation.invalidateRoot(canonRoot)
+		}
+		globalGitValidation.invalidateRoot(filepath.Clean(boundaryRoot))
+	}
+	for _, d := range hintDirs {
+		if d == "" {
+			continue
+		}
+		if canonDir, err := safepath.ResolveCanonicalPath(d); err == nil {
+			globalGitValidation.invalidateRoot(canonDir)
+		}
+		globalGitValidation.invalidateRoot(filepath.Clean(d))
+	}
+}
+
 func (s *sandbox) invalidateCommonDirCacheForPath(path string) {
 	if path == "" {
 		return
@@ -1568,6 +1990,7 @@ func (s *sandbox) checkWriteAllowedData(abs, rel string, pendingData []byte) err
 func (s *sandbox) invalidateCommittedData() {
 	s.committedData = nil
 	s.gitValidationCache = nil
+	s.invalidateGlobalGitValidationCache()
 	s.closeZipCache()
 }
 
@@ -1576,6 +1999,7 @@ func (s *sandbox) disableCommittedData() {
 	s.committedData = nil
 	s.gitValidationCacheDisabled = true
 	s.gitValidationCache = nil
+	s.invalidateGlobalGitValidationCache()
 	s.closeZipCache()
 }
 
@@ -1603,6 +2027,7 @@ func (s *sandbox) writeContainedFile(abs string, data []byte) error {
 	s.invalidateCommonDirCacheForPath(resolvedAbs)
 	s.invalidateZipCachePath(resolvedAbs)
 	s.gitValidationCache = nil
+	s.invalidateGlobalGitValidationCache(filepath.Dir(resolvedAbs))
 	return nil
 }
 
@@ -1612,6 +2037,7 @@ func (s *sandbox) writeResolvedFile(resolvedAbs string, data []byte) error {
 		s.invalidateCommonDirCacheForPath(resolvedAbs)
 		s.invalidateZipCachePath(resolvedAbs)
 		s.gitValidationCache = nil
+		s.invalidateGlobalGitValidationCache(filepath.Dir(resolvedAbs))
 		return nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
@@ -1634,6 +2060,7 @@ func (s *sandbox) writeResolvedFile(resolvedAbs string, data []byte) error {
 	s.invalidateCommonDirCacheForPath(resolvedAbs)
 	s.invalidateZipCachePath(resolvedAbs)
 	s.gitValidationCache = nil
+	s.invalidateGlobalGitValidationCache(filepath.Dir(resolvedAbs))
 	return nil
 }
 
@@ -2828,6 +3255,10 @@ func canonicalizeGitBoundary(boundaryRoot string) (string, error) {
 // shared total byte limits. Missing files within canonicalBoundary return
 // os.ErrNotExist so callers can ignore optional targets like include.path.
 func readBoundedGitConfigFile(ctx context.Context, path, canonicalBoundary string, maxFileBytes int64, remainingTotal *int64) ([]byte, error) {
+	return readBoundedGitConfigFileWithFingerprint(ctx, path, canonicalBoundary, maxFileBytes, remainingTotal, nil)
+}
+
+func readBoundedGitConfigFileWithFingerprint(ctx context.Context, path, canonicalBoundary string, maxFileBytes int64, remainingTotal *int64, fp *gitValidationFingerprint) ([]byte, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -2840,10 +3271,19 @@ func readBoundedGitConfigFile(ctx context.Context, path, canonicalBoundary strin
 	if canonicalBoundary != "" && !safepath.IsWithinRoot(canonicalBoundary, resolved) {
 		return nil, fmt.Errorf("git config path %q escapes workspace root %q", path, canonicalBoundary)
 	}
+	if fp != nil {
+		cleanPath := filepath.Clean(path)
+		if cleanPath != resolved {
+			fp.recordLstat(cleanPath)
+		}
+	}
 
 	linfo, err := os.Lstat(resolved)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			if fp != nil {
+				fp.recordAbsent(resolved)
+			}
 			return nil, err
 		}
 		return nil, fmt.Errorf("failed to stat git config path %q: %w", path, err)
@@ -2858,6 +3298,9 @@ func readBoundedGitConfigFile(ctx context.Context, path, canonicalBoundary strin
 	f, err := os.OpenFile(resolved, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			if fp != nil {
+				fp.recordAbsent(resolved)
+			}
 			return nil, err
 		}
 		return nil, fmt.Errorf("failed to open git config path %q: %w", path, err)
@@ -2914,16 +3357,31 @@ func readBoundedGitConfigFile(ctx context.Context, path, canonicalBoundary strin
 	if remainingTotal != nil {
 		*remainingTotal -= int64(buf.Len())
 	}
+	if fp != nil {
+		fp.recordFile(resolved, linfo)
+	}
 	return buf.Bytes(), nil
 }
 
-func collectGitModulesConfigPaths(modulesDir string, seen map[string]bool, remainingFiles int) []string {
+func collectGitModulesConfigPaths(modulesDir string, seen map[string]bool, remainingFiles int, fp *gitValidationFingerprint) []string {
 	if remainingFiles <= 0 {
 		return nil
 	}
 	info, err := os.Lstat(modulesDir)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+	if err != nil {
+		if fp != nil && errors.Is(err, os.ErrNotExist) {
+			fp.recordAbsent(modulesDir)
+		}
 		return nil
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		if fp != nil {
+			fp.recordPathInfo(modulesDir, info)
+		}
+		return nil
+	}
+	if fp != nil {
+		fp.recordDir(modulesDir, info)
 	}
 	var out []string
 	visitedEntries := 0
@@ -2961,6 +3419,9 @@ func collectGitModulesConfigPaths(modulesDir string, seen map[string]bool, remai
 				if isBareGitDir(filepath.Dir(p)) {
 					return filepath.SkipDir
 				}
+			}
+			if fp != nil {
+				fp.recordLstat(p)
 			}
 			return nil
 		}
@@ -3083,7 +3544,7 @@ func walkDirEntriesUnsorted(ctx context.Context, dirPath, label string, visitedE
 	}
 }
 
-func walkGitDirContainment(ctx context.Context, dirPath, boundary, label string, nextDepth, maxDepth int, visitedEntries *int, maxEntries int, visitedDirs map[string]bool) error {
+func walkGitDirContainment(ctx context.Context, dirPath, boundary, label string, nextDepth, maxDepth int, visitedEntries *int, maxEntries int, visitedDirs map[string]bool, fp *gitValidationFingerprint) error {
 	cleanDir := filepath.Clean(dirPath)
 	if visitedDirs != nil {
 		if visitedDirs[cleanDir] {
@@ -3093,6 +3554,9 @@ func walkGitDirContainment(ctx context.Context, dirPath, boundary, label string,
 	}
 	if nextDepth > maxDepth {
 		return fmt.Errorf("%s directory depth exceeds limit (%d) at %q", label, maxDepth, cleanDir)
+	}
+	if fp != nil {
+		fp.recordLstat(cleanDir)
 	}
 	return walkDirEntriesUnsorted(ctx, cleanDir, label, visitedEntries, maxEntries, func(entry fs.DirEntry) error {
 		typ := entry.Type()
@@ -3110,15 +3574,15 @@ func walkGitDirContainment(ctx context.Context, dirPath, boundary, label string,
 		if typ&fs.ModeDir != 0 || typ&fs.ModeSymlink != 0 {
 			childKnownType = typ
 		}
-		return validateGitPathContainmentWithType(ctx, child, childKnownType, boundary, label, nextDepth, maxDepth, visitedEntries, maxEntries, visitedDirs)
+		return validateGitPathContainmentWithType(ctx, child, childKnownType, boundary, label, nextDepth, maxDepth, visitedEntries, maxEntries, visitedDirs, fp)
 	})
 }
 
 func validateGitPathContainment(ctx context.Context, targetPath, boundary, label string, depth, maxDepth int, visitedEntries *int, maxEntries int, visitedDirs map[string]bool) error {
-	return validateGitPathContainmentWithType(ctx, targetPath, 0, boundary, label, depth, maxDepth, visitedEntries, maxEntries, visitedDirs)
+	return validateGitPathContainmentWithType(ctx, targetPath, 0, boundary, label, depth, maxDepth, visitedEntries, maxEntries, visitedDirs, nil)
 }
 
-func validateGitPathContainmentWithType(ctx context.Context, targetPath string, knownType fs.FileMode, boundary, label string, depth, maxDepth int, visitedEntries *int, maxEntries int, visitedDirs map[string]bool) error {
+func validateGitPathContainmentWithType(ctx context.Context, targetPath string, knownType fs.FileMode, boundary, label string, depth, maxDepth int, visitedEntries *int, maxEntries int, visitedDirs map[string]bool, fp *gitValidationFingerprint) error {
 	if boundary == "" {
 		return nil
 	}
@@ -3135,6 +3599,7 @@ func validateGitPathContainmentWithType(ctx context.Context, targetPath string, 
 	}
 
 	mode := knownType
+	var linfo fs.FileInfo
 	if mode == 0 {
 		info, err := os.Lstat(targetPath)
 		if err != nil {
@@ -3143,10 +3608,18 @@ func validateGitPathContainmentWithType(ctx context.Context, targetPath string, 
 			}
 			return fmt.Errorf("failed to stat %s %q: %w", label, targetPath, err)
 		}
+		linfo = info
 		mode = info.Mode()
 	}
 
 	if mode&os.ModeSymlink != 0 {
+		if fp != nil {
+			if linfo != nil {
+				fp.recordPathInfo(targetPath, linfo)
+			} else {
+				fp.recordLstat(targetPath)
+			}
+		}
 		resolved, rerr := safepath.ResolveCanonicalPath(targetPath)
 		if rerr != nil {
 			return fmt.Errorf("failed to resolve %s %q: %w", label, targetPath, rerr)
@@ -3162,31 +3635,34 @@ func validateGitPathContainmentWithType(ctx context.Context, targetPath string, 
 			return fmt.Errorf("failed to stat %s target %q: %w", label, resolved, serr)
 		}
 		if targetInfo.IsDir() {
-			return walkGitDirContainment(ctx, resolved, boundary, label, depth+1, maxDepth, visitedEntries, maxEntries, visitedDirs)
+			return walkGitDirContainment(ctx, resolved, boundary, label, depth+1, maxDepth, visitedEntries, maxEntries, visitedDirs, fp)
 		}
 		return nil
 	}
 
 	if mode.IsDir() {
-		return walkGitDirContainment(ctx, targetPath, boundary, label, depth+1, maxDepth, visitedEntries, maxEntries, visitedDirs)
+		if fp != nil && linfo != nil {
+			fp.recordDir(targetPath, linfo)
+		}
+		return walkGitDirContainment(ctx, targetPath, boundary, label, depth+1, maxDepth, visitedEntries, maxEntries, visitedDirs, fp)
 	}
 	return nil
 }
 
-func validateGitMetadataContainment(ctx context.Context, dir, boundary string, visitedEntries *int, visitedDirs map[string]bool) error {
+func validateGitMetadataContainment(ctx context.Context, dir, boundary string, visitedEntries *int, visitedDirs map[string]bool, fp *gitValidationFingerprint) error {
 	if boundary == "" || dir == "" {
 		return nil
 	}
 	for _, name := range gitMetadataEntryNames {
 		entryPath := filepath.Join(dir, name)
-		if err := validateGitPathContainment(ctx, entryPath, boundary, "git metadata path", 0, maxGitMetadataWalkDepth, visitedEntries, maxGitMetadataEntries, visitedDirs); err != nil {
+		if err := validateGitPathContainmentWithType(ctx, entryPath, 0, boundary, "git metadata path", 0, maxGitMetadataWalkDepth, visitedEntries, maxGitMetadataEntries, visitedDirs, fp); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validateGitObjectsDirEntries(ctx context.Context, objectsDir, boundary string, visitedEntries *int, visitedDirs map[string]bool) error {
+func validateGitObjectsDirEntries(ctx context.Context, objectsDir, boundary string, visitedEntries *int, visitedDirs map[string]bool, fp *gitValidationFingerprint) error {
 	if boundary == "" || objectsDir == "" {
 		return nil
 	}
@@ -3198,12 +3674,18 @@ func validateGitObjectsDirEntries(ctx context.Context, objectsDir, boundary stri
 	info, err := os.Stat(objectsDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			if fp != nil {
+				fp.recordAbsent(objectsDir)
+			}
 			return nil
 		}
 		return fmt.Errorf("failed to stat git objects directory %q: %w", objectsDir, err)
 	}
 	if !info.IsDir() {
 		return fmt.Errorf("git objects path %q is not a directory", objectsDir)
+	}
+	if fp != nil {
+		fp.recordLstat(objectsDir)
 	}
 	return walkDirEntriesUnsorted(ctx, objectsDir, "git objects", visitedEntries, maxGitMetadataEntries, func(entry fs.DirEntry) error {
 		name := entry.Name()
@@ -3216,7 +3698,7 @@ func validateGitObjectsDirEntries(ctx context.Context, objectsDir, boundary stri
 		if typ&fs.ModeDir != 0 || typ&fs.ModeSymlink != 0 {
 			childKnownType = typ
 		}
-		return validateGitPathContainmentWithType(ctx, childPath, childKnownType, boundary, "git objects path", 0, maxGitMetadataWalkDepth, visitedEntries, maxGitMetadataEntries, visitedDirs)
+		return validateGitPathContainmentWithType(ctx, childPath, childKnownType, boundary, "git objects path", 0, maxGitMetadataWalkDepth, visitedEntries, maxGitMetadataEntries, visitedDirs, fp)
 	})
 }
 
@@ -3240,13 +3722,16 @@ func isBareGitDirWithCommonDir(dir string) bool {
 	return true
 }
 
-func resolveContainedGitDirPath(ctx context.Context, dotGit, boundary string, remainingTotal *int64) (string, error) {
+func resolveContainedGitDirPath(ctx context.Context, dotGit, boundary string, remainingTotal *int64, fp *gitValidationFingerprint) (string, error) {
 	cur := dotGit
 	for hops := 0; hops <= maxGitDirHops; hops++ {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
 				return "", err
 			}
+		}
+		if fp != nil {
+			fp.recordLstat(cur)
 		}
 		resolved, err := safepath.ResolveCanonicalPath(cur)
 		if err != nil {
@@ -3259,18 +3744,24 @@ func resolveContainedGitDirPath(ctx context.Context, dotGit, boundary string, re
 		info, err := os.Lstat(resolved)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
+				if fp != nil {
+					fp.recordAbsent(resolved)
+				}
 				return "", nil
 			}
 			return "", fmt.Errorf("failed to stat git directory %q: %w", resolved, err)
 		}
 		if info.IsDir() {
+			if fp != nil {
+				fp.recordDir(resolved, info)
+			}
 			return resolved, nil
 		}
 		if !info.Mode().IsRegular() {
 			return "", fmt.Errorf("git config path %q is not a regular file", resolved)
 		}
 
-		data, err := readBoundedGitConfigFile(ctx, resolved, boundary, maxGitConfigFileBytes, remainingTotal)
+		data, err := readBoundedGitConfigFileWithFingerprint(ctx, resolved, boundary, maxGitConfigFileBytes, remainingTotal, fp)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return "", nil
@@ -3293,7 +3784,7 @@ func resolveContainedGitDirPath(ctx context.Context, dotGit, boundary string, re
 	return "", fmt.Errorf("gitdir indirection depth exceeds limit (%d) at %q", maxGitDirHops, dotGit)
 }
 
-func validateAlternatesContainment(ctx context.Context, objectsDir, boundary string, remainingTotal *int64, visited map[string]bool, visitedEntries *int, visitedDirs map[string]bool, depth int) error {
+func validateAlternatesContainment(ctx context.Context, objectsDir, boundary string, remainingTotal *int64, visited map[string]bool, visitedEntries *int, visitedDirs map[string]bool, depth int, fp *gitValidationFingerprint) error {
 	if boundary == "" {
 		return nil
 	}
@@ -3306,12 +3797,12 @@ func validateAlternatesContainment(ctx context.Context, objectsDir, boundary str
 	}
 	visited[cleanObjects] = true
 
-	if err := validateGitObjectsDirEntries(ctx, cleanObjects, boundary, visitedEntries, visitedDirs); err != nil {
+	if err := validateGitObjectsDirEntries(ctx, cleanObjects, boundary, visitedEntries, visitedDirs, fp); err != nil {
 		return err
 	}
 
 	altFile := filepath.Join(cleanObjects, "info", "alternates")
-	data, err := readBoundedGitConfigFile(ctx, altFile, boundary, maxGitConfigFileBytes, remainingTotal)
+	data, err := readBoundedGitConfigFileWithFingerprint(ctx, altFile, boundary, maxGitConfigFileBytes, remainingTotal, fp)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -3345,7 +3836,7 @@ func validateAlternatesContainment(ctx context.Context, objectsDir, boundary str
 		if !safepath.IsWithinRoot(boundary, resolvedTarget) {
 			return fmt.Errorf("git alternate object directory %q escapes workspace root %q", resolvedTarget, boundary)
 		}
-		if err := validateAlternatesContainment(ctx, resolvedTarget, boundary, remainingTotal, visited, visitedEntries, visitedDirs, depth+1); err != nil {
+		if err := validateAlternatesContainment(ctx, resolvedTarget, boundary, remainingTotal, visited, visitedEntries, visitedDirs, depth+1, fp); err != nil {
 			return err
 		}
 	}
@@ -3379,7 +3870,7 @@ func expandGitConfigTildePath(pathVal, label string) (string, bool, error) {
 	return pathVal, false, nil
 }
 
-func validateGitCoreWorktree(rawVal, gitDir, boundaryRoot string) error {
+func validateGitCoreWorktree(rawVal, gitDir, boundaryRoot string, fp *gitValidationFingerprint) error {
 	val := strings.TrimSpace(rawVal)
 	if val == "" {
 		return fmt.Errorf("git core.worktree must not be empty")
@@ -3401,19 +3892,32 @@ func validateGitCoreWorktree(rawVal, gitDir, boundaryRoot string) error {
 	if boundaryRoot != "" && !safepath.IsWithinRoot(boundaryRoot, resolved) {
 		return fmt.Errorf("git core.worktree %q escapes workspace root", rawVal)
 	}
+	if fp != nil {
+		fp.recordLstat(target)
+		if cleanTarget := filepath.Clean(target); cleanTarget != resolved {
+			fp.recordLstat(resolved)
+		}
+	}
 	return nil
 }
 
-func validateGitObjectsContainment(ctx context.Context, dir, boundary string, remainingTotal *int64, visited map[string]bool, visitedEntries *int, visitedDirs map[string]bool) error {
+func validateGitObjectsContainment(ctx context.Context, dir, boundary string, remainingTotal *int64, visited map[string]bool, visitedEntries *int, visitedDirs map[string]bool, fp *gitValidationFingerprint) error {
 	if boundary == "" || dir == "" {
 		return nil
 	}
 	objectsPath := filepath.Join(dir, "objects")
-	if _, err := os.Lstat(objectsPath); err != nil {
+	linfo, err := os.Lstat(objectsPath)
+	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			if fp != nil {
+				fp.recordAbsent(objectsPath)
+			}
 			return nil
 		}
 		return fmt.Errorf("failed to stat git objects directory %q: %w", objectsPath, err)
+	}
+	if fp != nil {
+		fp.recordPathInfo(objectsPath, linfo)
 	}
 	resolvedObjects, err := safepath.ResolveCanonicalPath(objectsPath)
 	if err != nil {
@@ -3422,7 +3926,7 @@ func validateGitObjectsContainment(ctx context.Context, dir, boundary string, re
 	if !safepath.IsWithinRoot(boundary, resolvedObjects) {
 		return fmt.Errorf("git objects directory %q escapes workspace root %q", resolvedObjects, boundary)
 	}
-	return validateAlternatesContainment(ctx, resolvedObjects, boundary, remainingTotal, visited, visitedEntries, visitedDirs, 0)
+	return validateAlternatesContainment(ctx, resolvedObjects, boundary, remainingTotal, visited, visitedEntries, visitedDirs, 0, fp)
 }
 
 func isValidGitHeadRef(data []byte) bool {
@@ -3447,11 +3951,14 @@ func isValidGitHeadRef(data []byte) bool {
 	return true
 }
 
-func isValidGitDir(ctx context.Context, gitDir, commonDir, boundary string, remainingTotal *int64) (bool, error) {
+func isValidGitDir(ctx context.Context, gitDir, commonDir, boundary string, remainingTotal *int64, fp *gitValidationFingerprint) (bool, error) {
 	headPath := filepath.Join(gitDir, "HEAD")
 	linfo, err := os.Lstat(headPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			if fp != nil {
+				fp.recordAbsent(headPath)
+			}
 			return false, nil
 		}
 		return false, fmt.Errorf("failed to stat git HEAD %q: %w", headPath, err)
@@ -3459,7 +3966,7 @@ func isValidGitDir(ctx context.Context, gitDir, commonDir, boundary string, rema
 	if linfo.IsDir() {
 		return false, nil
 	}
-	headBytes, err := readBoundedGitConfigFile(ctx, headPath, boundary, maxGitConfigFileBytes, remainingTotal)
+	headBytes, err := readBoundedGitConfigFileWithFingerprint(ctx, headPath, boundary, maxGitConfigFileBytes, remainingTotal, fp)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
@@ -3486,6 +3993,10 @@ func isValidGitDir(ctx context.Context, gitDir, commonDir, boundary string, rema
 }
 
 func resolveContainedGitDirs(ctx context.Context, startDir, boundaryRoot string, remainingTotal *int64) ([]containedGitDirs, error) {
+	return resolveContainedGitDirsWithFingerprint(ctx, startDir, boundaryRoot, remainingTotal, nil)
+}
+
+func resolveContainedGitDirsWithFingerprint(ctx context.Context, startDir, boundaryRoot string, remainingTotal *int64, fp *gitValidationFingerprint) ([]containedGitDirs, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -3517,10 +4028,13 @@ func resolveContainedGitDirs(ctx context.Context, startDir, boundaryRoot string,
 			return false, nil
 		}
 		seenGitDirs[cleanGitDir] = true
+		if fp != nil {
+			fp.recordLstat(cleanGitDir)
+		}
 
 		commonDir := ""
 		commondirPath := filepath.Join(cleanGitDir, "commondir")
-		commondirBytes, rerr := readBoundedGitConfigFile(ctx, commondirPath, boundary, maxGitConfigFileBytes, remainingTotal)
+		commondirBytes, rerr := readBoundedGitConfigFileWithFingerprint(ctx, commondirPath, boundary, maxGitConfigFileBytes, remainingTotal, fp)
 		if rerr != nil {
 			if !errors.Is(rerr, os.ErrNotExist) {
 				return false, rerr
@@ -3539,20 +4053,23 @@ func resolveContainedGitDirs(ctx context.Context, startDir, boundaryRoot string,
 					return false, fmt.Errorf("git commondir %q escapes workspace root %q", resolvedCommon, boundary)
 				}
 				commonDir = resolvedCommon
+				if fp != nil {
+					fp.recordLstat(commonDir)
+				}
 			}
 		}
 
-		if err := validateGitMetadataContainment(ctx, cleanGitDir, boundary, &visitedEntries, visitedDirs); err != nil {
+		if err := validateGitMetadataContainment(ctx, cleanGitDir, boundary, &visitedEntries, visitedDirs, fp); err != nil {
 			return false, err
 		}
-		if err := validateGitObjectsContainment(ctx, cleanGitDir, boundary, remainingTotal, visitedAlternates, &visitedEntries, visitedDirs); err != nil {
+		if err := validateGitObjectsContainment(ctx, cleanGitDir, boundary, remainingTotal, visitedAlternates, &visitedEntries, visitedDirs, fp); err != nil {
 			return false, err
 		}
 		if commonDir != "" && commonDir != cleanGitDir {
-			if err := validateGitMetadataContainment(ctx, commonDir, boundary, &visitedEntries, visitedDirs); err != nil {
+			if err := validateGitMetadataContainment(ctx, commonDir, boundary, &visitedEntries, visitedDirs, fp); err != nil {
 				return false, err
 			}
-			if err := validateGitObjectsContainment(ctx, commonDir, boundary, remainingTotal, visitedAlternates, &visitedEntries, visitedDirs); err != nil {
+			if err := validateGitObjectsContainment(ctx, commonDir, boundary, remainingTotal, visitedAlternates, &visitedEntries, visitedDirs, fp); err != nil {
 				return false, err
 			}
 		}
@@ -3562,7 +4079,7 @@ func resolveContainedGitDirs(ctx context.Context, startDir, boundaryRoot string,
 			commonDir: commonDir,
 		})
 
-		return isValidGitDir(ctx, cleanGitDir, commonDir, boundary, remainingTotal)
+		return isValidGitDir(ctx, cleanGitDir, commonDir, boundary, remainingTotal, fp)
 	}
 
 	for {
@@ -3579,7 +4096,7 @@ func resolveContainedGitDirs(ctx context.Context, startDir, boundaryRoot string,
 
 		dotGit := filepath.Join(dir, ".git")
 		if _, lerr := os.Lstat(dotGit); lerr == nil {
-			resolved, rerr := resolveContainedGitDirPath(ctx, dotGit, boundary, remainingTotal)
+			resolved, rerr := resolveContainedGitDirPath(ctx, dotGit, boundary, remainingTotal, fp)
 			if rerr != nil {
 				return nil, rerr
 			}
@@ -3592,7 +4109,11 @@ func resolveContainedGitDirs(ctx context.Context, startDir, boundaryRoot string,
 					foundValid = true
 				}
 			}
-		} else if !errors.Is(lerr, os.ErrNotExist) {
+		} else if errors.Is(lerr, os.ErrNotExist) {
+			if fp != nil {
+				fp.recordAbsent(dotGit)
+			}
+		} else {
 			return nil, fmt.Errorf("failed to stat %q: %w", dotGit, lerr)
 		}
 
@@ -3604,6 +4125,8 @@ func resolveContainedGitDirs(ctx context.Context, startDir, boundaryRoot string,
 			if valid {
 				foundValid = true
 			}
+		} else if fp != nil {
+			fp.recordLstat(filepath.Join(dir, "HEAD"))
 		}
 
 		if boundary == "" && foundValid {
@@ -3622,7 +4145,7 @@ func resolveContainedGitDirs(ctx context.Context, startDir, boundaryRoot string,
 	return results, nil
 }
 
-func appendGitDirConfigSources(sources []gitConfigSource, gitDir, commonDir string, seenSources, seenModules map[string]bool, remainingModules *int) []gitConfigSource {
+func appendGitDirConfigSources(sources []gitConfigSource, gitDir, commonDir string, seenSources, seenModules map[string]bool, remainingModules *int, fp *gitValidationFingerprint) []gitConfigSource {
 	cleanGitDir := filepath.Clean(gitDir)
 	cleanCommonDir := ""
 	if commonDir != "" {
@@ -3644,14 +4167,14 @@ func appendGitDirConfigSources(sources []gitConfigSource, gitDir, commonDir stri
 	addSource(filepath.Join(cleanGitDir, "config.worktree"), cleanGitDir)
 
 	if *remainingModules > 0 {
-		modPaths := collectGitModulesConfigPaths(filepath.Join(cleanGitDir, "modules"), seenModules, *remainingModules)
+		modPaths := collectGitModulesConfigPaths(filepath.Join(cleanGitDir, "modules"), seenModules, *remainingModules, fp)
 		for _, mp := range modPaths {
 			addSource(mp, filepath.Dir(mp))
 		}
 		*remainingModules -= len(modPaths)
 	}
 	if cleanCommonDir != "" && cleanCommonDir != cleanGitDir && *remainingModules > 0 {
-		commonModPaths := collectGitModulesConfigPaths(filepath.Join(cleanCommonDir, "modules"), seenModules, *remainingModules)
+		commonModPaths := collectGitModulesConfigPaths(filepath.Join(cleanCommonDir, "modules"), seenModules, *remainingModules, fp)
 		for _, mp := range commonModPaths {
 			addSource(mp, filepath.Dir(mp))
 		}
@@ -3661,6 +4184,10 @@ func appendGitDirConfigSources(sources []gitConfigSource, gitDir, commonDir stri
 }
 
 func gitDirsConfigSources(dirs []containedGitDirs) []gitConfigSource {
+	return gitDirsConfigSourcesWithFingerprint(dirs, nil)
+}
+
+func gitDirsConfigSourcesWithFingerprint(dirs []containedGitDirs, fp *gitValidationFingerprint) []gitConfigSource {
 	var sources []gitConfigSource
 	seenSources := make(map[string]bool)
 	seenModules := make(map[string]bool)
@@ -3669,7 +4196,7 @@ func gitDirsConfigSources(dirs []containedGitDirs) []gitConfigSource {
 		if d.gitDir == "" {
 			continue
 		}
-		sources = appendGitDirConfigSources(sources, d.gitDir, d.commonDir, seenSources, seenModules, &remaining)
+		sources = appendGitDirConfigSources(sources, d.gitDir, d.commonDir, seenSources, seenModules, &remaining, fp)
 	}
 	return sources
 }
@@ -3900,27 +4427,50 @@ func joinGitConfigContinuationLines(content string) []string {
 const maxGitConfigIncludeDepth = 16
 
 func collectDangerousGitConfigOverrides(ctx context.Context, startDir, boundaryRoot string) ([]gitConfigOverride, error) {
+	overrides, _, err := collectDangerousGitConfigOverridesWithFingerprint(ctx, startDir, boundaryRoot, 0)
+	return overrides, err
+}
+
+func collectDangerousGitConfigOverridesWithFingerprint(ctx context.Context, startDir, boundaryRoot string, maxFingerprintPaths int) ([]gitConfigOverride, *gitValidationFingerprint, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	canonicalBoundary, err := canonicalizeGitBoundary(boundaryRoot)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	var fp *gitValidationFingerprint
+	if maxFingerprintPaths > 0 {
+		fp = newGitValidationFingerprint(maxFingerprintPaths)
 	}
 	remainingTotal := int64(maxGitConfigTotalBytes)
-	dirs, err := resolveContainedGitDirs(ctx, startDir, canonicalBoundary, &remainingTotal)
+	dirs, err := resolveContainedGitDirsWithFingerprint(ctx, startDir, canonicalBoundary, &remainingTotal, fp)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(dirs) == 0 {
-		return nil, nil
+		if fp != nil {
+			fp.finalize()
+		}
+		return nil, fp, nil
 	}
-	return scanDangerousGitConfigSources(ctx, gitDirsConfigSources(dirs), canonicalBoundary, &remainingTotal)
+	overrides, err := scanDangerousGitConfigSourcesWithFingerprint(ctx, gitDirsConfigSourcesWithFingerprint(dirs, fp), canonicalBoundary, &remainingTotal, fp)
+	if err != nil {
+		return nil, nil, err
+	}
+	if fp != nil {
+		fp.finalize()
+	}
+	return overrides, fp, nil
 }
 
 func scanDangerousGitConfigSources(ctx context.Context, cfgSources []gitConfigSource, canonicalBoundary string, remainingTotal *int64) ([]gitConfigOverride, error) {
+	return scanDangerousGitConfigSourcesWithFingerprint(ctx, cfgSources, canonicalBoundary, remainingTotal, nil)
+}
+
+func scanDangerousGitConfigSourcesWithFingerprint(ctx context.Context, cfgSources []gitConfigSource, canonicalBoundary string, remainingTotal *int64, fp *gitValidationFingerprint) ([]gitConfigOverride, error) {
 	if len(cfgSources) == 0 {
 		return nil, nil
 	}
@@ -3957,7 +4507,7 @@ func scanDangerousGitConfigSources(ctx context.Context, cfgSources []gitConfigSo
 		}
 		visited[visitKey] = true
 
-		data, err := readBoundedGitConfigFile(ctx, absCfg, canonicalBoundary, maxGitConfigFileBytes, remainingTotal)
+		data, err := readBoundedGitConfigFileWithFingerprint(ctx, absCfg, canonicalBoundary, maxGitConfigFileBytes, remainingTotal, fp)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil
@@ -3971,7 +4521,7 @@ func scanDangerousGitConfigSources(ctx context.Context, cfgSources []gitConfigSo
 			switch section {
 			case "core":
 				if subsection == "" && k == "worktree" {
-					if err := validateGitCoreWorktree(v, cfgGitDir, canonicalBoundary); err != nil {
+					if err := validateGitCoreWorktree(v, cfgGitDir, canonicalBoundary, fp); err != nil {
 						return err
 					}
 				}
@@ -4057,7 +4607,17 @@ func scanDangerousGitConfigSources(ctx context.Context, cfgSources []gitConfigSo
 	return overrides, nil
 }
 
-var collectGitConfigOverridesFn = collectDangerousGitConfigOverrides
+var (
+	collectGitConfigOverridesFn       = collectDangerousGitConfigOverrides
+	defaultCollectGitConfigOverridesP = reflect.ValueOf(collectDangerousGitConfigOverrides).Pointer()
+)
+
+func isDefaultCollectGitConfigOverridesFn() bool {
+	if collectGitConfigOverridesFn == nil {
+		return false
+	}
+	return reflect.ValueOf(collectGitConfigOverridesFn).Pointer() == defaultCollectGitConfigOverridesP
+}
 
 func (s *sandbox) gitBoundaryRoot() string {
 	if s.configuredRoot != "" {
@@ -4078,20 +4638,60 @@ func (s *sandbox) getValidatedGitConfigOverrides(boundaryRoot string) ([]gitConf
 	}
 	if !s.gitValidationCacheDisabled && s.gitValidationCache != nil {
 		if cached, ok := s.gitValidationCache[key]; ok {
-			return cached, nil
+			return cloneGitConfigOverrides(cached), nil
 		}
 	}
-	overrides, err := collectGitConfigOverridesFn(s.ctx, s.root, boundaryRoot)
+
+	globalCacheAllowed := !s.gitValidationCacheDisabled &&
+		!globalJobs.HasRunningJobs() &&
+		isDefaultCollectGitConfigOverridesFn() &&
+		strings.TrimSpace(s.root) != ""
+
+	var globalKey gitValidationCacheKey
+	hasGlobalKey := false
+	if globalCacheAllowed {
+		canonBoundary, berr := canonicalizeGitBoundary(boundaryRoot)
+		if berr == nil {
+			if canonStart, serr := safepath.ResolveCanonicalPath(s.root); serr == nil {
+				globalKey = gitValidationCacheKey{
+					root:         canonStart,
+					boundaryRoot: canonBoundary,
+				}
+				hasGlobalKey = true
+				if cached, ok := globalGitValidation.getVerified(globalKey); ok {
+					if s.gitValidationCache == nil {
+						s.gitValidationCache = make(map[gitValidationCacheKey][]gitConfigOverride, 1)
+					}
+					s.gitValidationCache[key] = cloneGitConfigOverrides(cached)
+					return cached, nil
+				}
+			}
+		}
+	}
+
+	var (
+		overrides []gitConfigOverride
+		fp        *gitValidationFingerprint
+		err       error
+	)
+	if globalCacheAllowed && hasGlobalKey {
+		overrides, fp, err = collectDangerousGitConfigOverridesWithFingerprint(s.ctx, s.root, boundaryRoot, globalGitValidation.maxFingerprintPaths())
+	} else {
+		overrides, err = collectGitConfigOverridesFn(s.ctx, s.root, boundaryRoot)
+	}
 	if err != nil {
 		return nil, err
+	}
+	if globalCacheAllowed && hasGlobalKey && fp != nil && !globalJobs.HasRunningJobs() {
+		globalGitValidation.put(globalKey, overrides, fp)
 	}
 	if !s.gitValidationCacheDisabled {
 		if s.gitValidationCache == nil {
 			s.gitValidationCache = make(map[gitValidationCacheKey][]gitConfigOverride, 1)
 		}
-		s.gitValidationCache[key] = overrides
+		s.gitValidationCache[key] = cloneGitConfigOverrides(overrides)
 	}
-	return overrides, nil
+	return cloneGitConfigOverrides(overrides), nil
 }
 
 func (s *sandbox) runGit(args ...string) (string, error) {
@@ -4383,6 +4983,7 @@ func (s *sandbox) runShellCommand(cmdStr, stdinStr string) (code int, stdout str
 	}
 	s.invalidateCommittedData()
 	code, stdout, stderr, timedOut = runShellCmdRaw(s.ctx, s.root, cmdStr, stdinStr)
+	s.invalidateGlobalGitValidationCache()
 	return code, stdout, stderr, timedOut, nil
 }
 
@@ -5215,6 +5816,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 	defer func() {
 		if sb.allowShell {
 			sb.invalidateGlobalWorkspaceCommonDirCache()
+			sb.invalidateGlobalGitValidationCache()
 		}
 	}()
 
@@ -6771,6 +7373,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				}
 				sb.invalidateCommittedData()
 				rawResults := runParallelCommands(sb.ctx, sb.root, cmds, opts.stdin)
+				sb.invalidateGlobalGitValidationCache()
 				sb.ledger.recordStep(fmt.Sprintf("sh.parallel(%d cmds)", len(cmds)))
 				outArr := make([]goja.Value, len(rawResults))
 				for i, r := range rawResults {
@@ -6810,6 +7413,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				}
 				sb.invalidateCommittedData()
 				rawResults := runParallelCommands(sb.ctx, sb.root, cmds, opts.stdin)
+				sb.invalidateGlobalGitValidationCache()
 				results := make([]map[string]any, len(rawResults))
 				passedCount, failedCount := 0, 0
 				for i, r := range rawResults {
@@ -6885,12 +7489,13 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				return vm.ToValue(res)
 			},
 			"kill": func(call goja.FunctionCall) goja.Value {
-				_ = requireShellAccess("sh.kill")
+				sb := requireShellAccess("sh.kill")
 				if len(call.Arguments) < 1 {
 					panic(vm.NewTypeError("sh.kill(jobId) requires jobId"))
 				}
 				id := int(call.Arguments[0].ToInteger())
 				res, err := globalJobs.Kill(id)
+				sb.invalidateCommittedData()
 				if err != nil {
 					panic(vm.NewGoError(err))
 				}
