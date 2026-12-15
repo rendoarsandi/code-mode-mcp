@@ -39,6 +39,9 @@ const (
 	maxTailPreserveBytes    = 2048
 	maxScanFileBytes        = 2 * 1024 * 1024
 	maxRetainedScratchBytes = 256 * 1024
+	diskScanSniffBytes      = 8 * 1024
+	diskScanChunkBytes      = 32 * 1024
+	diskScanMaxHintBytes    = 64 * 1024
 )
 
 var errFileTooLarge = errors.New("file exceeds maximum scan size")
@@ -632,6 +635,127 @@ func (s *sandbox) readOpenFileBoundedInto(f *os.File, info os.FileInfo, dst []by
 		buf = []byte{}
 	}
 	return buf, nil
+}
+
+func (s *sandbox) readDiskFileForScanInto(abs string, dst []byte, maxFileBytes int64) ([]byte, int64, bool, error) {
+	buf := dst[:0]
+	f, info, err := safepath.OpenRegularFileReadOnly(abs)
+	if err != nil {
+		return buf, 0, false, err
+	}
+	defer f.Close()
+	return s.readReaderForScanInto(f, info.Size(), info.Mode().IsRegular(), buf, maxFileBytes)
+}
+
+func (s *sandbox) readReaderForScanInto(r io.Reader, size int64, isRegular bool, dst []byte, maxFileBytes int64) ([]byte, int64, bool, error) {
+	buf := dst[:0]
+	if isRegular && maxFileBytes > 0 && size > maxFileBytes {
+		return buf, 0, false, errFileTooLarge
+	}
+
+	remaining := int64(maxReadBytesPerExec)
+	if s.ledger != nil {
+		remaining = s.ledger.remainingReadBytes()
+	}
+
+	readLimit := remaining
+	if maxFileBytes > 0 && maxFileBytes < readLimit {
+		readLimit = maxFileBytes
+	}
+	maxRead := readLimit + 1
+	sniffLimit := min(int64(diskScanSniffBytes), maxRead)
+
+	if int64(cap(buf)) < sniffLimit {
+		buf = make([]byte, 0, int(sniffLimit))
+	}
+
+	grewPastSniff := false
+	isBinary := false
+	var readErr error
+	for int64(len(buf)) < maxRead {
+		if !grewPastSniff && int64(len(buf)) >= sniffLimit {
+			grewPastSniff = true
+			if isRegular && size > 0 {
+				hint := min(size, readLimit, int64(diskScanMaxHintBytes))
+				if hint < maxRead {
+					hint++
+				}
+				if int64(cap(buf)) < hint {
+					next := make([]byte, len(buf), int(hint))
+					copy(next, buf)
+					buf = next
+				}
+			}
+		}
+
+		if len(buf) == cap(buf) {
+			newCap := max(int64(cap(buf))*2, 512)
+			if newCap > maxRead {
+				newCap = maxRead
+			}
+			next := make([]byte, len(buf), int(newCap))
+			copy(next, buf)
+			buf = next
+		}
+
+		avail := cap(buf) - len(buf)
+		rem := maxRead - int64(len(buf))
+		if int64(avail) > rem {
+			avail = int(rem)
+		}
+		if !grewPastSniff {
+			sniffRem := sniffLimit - int64(len(buf))
+			if int64(avail) > sniffRem {
+				avail = int(sniffRem)
+			}
+		} else if avail > diskScanChunkBytes {
+			avail = diskScanChunkBytes
+		}
+
+		n, err := r.Read(buf[len(buf) : len(buf)+avail])
+		if n > 0 {
+			prevLen := len(buf)
+			buf = buf[:prevLen+n]
+			checkEnd := min(int64(len(buf)), readLimit)
+			if checkEnd > int64(prevLen) && bytes.IndexByte(buf[prevLen:int(checkEnd)], 0) != -1 {
+				isBinary = true
+				break
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			readErr = err
+			break
+		}
+	}
+
+	bytesRead := int64(len(buf))
+	if s.ledger != nil {
+		if qErr := s.ledger.recordReadBytes(bytesRead); qErr != nil {
+			return buf, bytesRead, false, qErr
+		}
+	} else if bytesRead > remaining {
+		return buf, bytesRead, false, readQuotaExceededError()
+	}
+
+	if readErr != nil {
+		return buf, bytesRead, false, readErr
+	}
+	if isBinary {
+		return buf, bytesRead, true, nil
+	}
+	if bytesRead > remaining {
+		return buf, bytesRead, false, readQuotaExceededError()
+	}
+	if maxFileBytes > 0 && bytesRead > maxFileBytes {
+		return buf, bytesRead, false, errFileTooLarge
+	}
+	if buf == nil {
+		buf = []byte{}
+	}
+	return buf, bytesRead, false, nil
 }
 
 func (s *sandbox) readDiskFileBounded(abs string) ([]byte, error) {
@@ -4821,18 +4945,35 @@ func parseSearchCallOpts(vm *goja.Runtime, ctx context.Context, args []goja.Valu
 	return res
 }
 
-func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn func(idx int, rel string, data []byte) int) int {
+func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn func(idx int, rel string, data []byte) int) (int, error) {
 	n := len(entries)
 	if n == 0 {
-		return 0
+		return 0, nil
 	}
 	target := 0
 	if maxCount > 0 {
 		target = maxCount + 1
 	}
+
+	baseCtx := sb.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	scanCtx, cancel := context.WithCancel(baseCtx)
+	defer cancel()
+
+	var quotaOnce sync.Once
+	var quotaErr error
+	recordQuotaErr := func(err error) {
+		quotaOnce.Do(func() {
+			quotaErr = err
+			cancel()
+		})
+	}
+
 	var skippedLarge atomic.Int64
 	process := func(idx int, scratch *[]byte) int {
-		if sb.ctx != nil && sb.ctx.Err() != nil {
+		if scanCtx.Err() != nil {
 			return 0
 		}
 		entry := entries[idx]
@@ -4850,33 +4991,42 @@ func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn fu
 				skippedLarge.Add(1)
 				return 0
 			}
-			data = stagedData
-		} else {
-			var err error
-			data, err = sb.readDiskFileBoundedInto(abs, *scratch, maxScanFileBytes)
-			if err != nil {
-				if errors.Is(err, errFileTooLarge) {
-					skippedLarge.Add(1)
-				}
+			if bytes.IndexByte(stagedData, 0) != -1 {
 				return 0
 			}
+			data = stagedData
+		} else {
+			var isBinary bool
+			var err error
+			data, _, isBinary, err = sb.readDiskFileForScanInto(abs, *scratch, maxScanFileBytes)
 			if cap(data) <= maxRetainedScratchBytes {
 				*scratch = data
 			} else {
 				*scratch = nil
 			}
-		}
-		if bytes.IndexByte(data, 0) != -1 {
-			return 0
+			if err != nil {
+				if errors.Is(err, errFileTooLarge) {
+					skippedLarge.Add(1)
+				} else if errors.Is(err, errReadQuotaExceeded) {
+					recordQuotaErr(err)
+				}
+				return 0
+			}
+			if isBinary {
+				return 0
+			}
 		}
 		return fn(idx, entry.rel, data)
 	}
 
 	var scratches [maxWaveWorkers][]byte
-	runParallelWaves(sb.ctx, n, target, func(w, idx int) int {
+	runParallelWaves(scanCtx, n, target, func(w, idx int) int {
 		return process(idx, &scratches[w])
 	})
-	return int(skippedLarge.Load())
+	if quotaErr != nil {
+		return int(skippedLarge.Load()), quotaErr
+	}
+	return int(skippedLarge.Load()), nil
 }
 
 func extractBaseSymbolName(query string) string {
@@ -5541,7 +5691,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				Text string `json:"text"`
 			}
 			perFile := make([][]hit, len(entries))
-			skippedLarge := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
+			skippedLarge, err := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
 				var local []hit
 				matcher.scanLines(data, func(lineNum int, lineBytes []byte) bool {
 					trimmed := strings.TrimSpace(string(lineBytes))
@@ -5554,6 +5704,9 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				perFile[idx] = local
 				return len(local)
 			})
+			if err != nil {
+				panic(vm.NewGoError(err))
+			}
 			hits, truncated := flattenSearchResults(perFile, opts.maxCount)
 			props := map[string]any{"truncated": truncated}
 			if skippedLarge > 0 {
@@ -5593,7 +5746,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				Text      string `json:"text"`
 			}
 			perFile := make([][]*grepFnEntry, len(entries))
-			sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
+			if _, err := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
 				var lines []string
 				var syms []symbolInfo
 				var local []*grepFnEntry
@@ -5633,7 +5786,9 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				})
 				perFile[idx] = local
 				return len(local)
-			})
+			}); err != nil {
+				panic(vm.NewGoError(err))
+			}
 
 			results, truncated := flattenSearchResults(perFile, opts.maxCount)
 			return toJSArrayWithProps(vm, results, map[string]any{"truncated": truncated})
@@ -5672,7 +5827,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				Text      string `json:"text,omitempty"`
 			}
 			perFile := make([][]symHit, len(entries))
-			sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
+			if _, err := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
 				if !bytes.Contains(data, baseBytes) {
 					return 0
 				}
@@ -5708,7 +5863,9 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				}
 				perFile[idx] = local
 				return len(local)
-			})
+			}); err != nil {
+				panic(vm.NewGoError(err))
+			}
 
 			results, truncated := flattenSearchResults(perFile, opts.maxCount)
 			return toJSArrayWithProps(vm, results, map[string]any{"truncated": truncated})
@@ -5747,7 +5904,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				Text      string   `json:"text,omitempty"`
 			}
 			perFile := make([][]*callerEntry, len(entries))
-			sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
+			if _, err := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
 				var lines []string
 				var syms []symbolInfo
 				var defLines map[int]bool
@@ -5812,7 +5969,9 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				})
 				perFile[idx] = local
 				return len(local)
-			})
+			}); err != nil {
+				panic(vm.NewGoError(err))
+			}
 
 			results, truncated := flattenSearchResults(perFile, opts.maxCount)
 			return toJSArrayWithProps(vm, results, map[string]any{"truncated": truncated})

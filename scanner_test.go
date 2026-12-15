@@ -784,12 +784,15 @@ func TestScanEntriesParallel_SymlinksLargeFilesStagedAndQuota(t *testing.T) {
 
 	var mu sync.Mutex
 	scanned := make(map[string]int)
-	skippedLarge := sb.scanEntriesParallel(entries, 0, func(idx int, rel string, data []byte) int {
+	skippedLarge, err := sb.scanEntriesParallel(entries, 0, func(idx int, rel string, data []byte) int {
 		mu.Lock()
 		scanned[rel] = len(data)
 		mu.Unlock()
 		return 1
 	})
+	if err != nil {
+		t.Fatalf("scanEntriesParallel unexpected error: %v", err)
+	}
 
 	if skippedLarge != 2 {
 		t.Fatalf("skippedLarge = %d, want 2 (disk large.go + staged_large.go)", skippedLarge)
@@ -807,7 +810,7 @@ func TestScanEntriesParallel_SymlinksLargeFilesStagedAndQuota(t *testing.T) {
 		t.Fatalf("mid.go len = %d, want %d", scanned["mid.go"], len(midData))
 	}
 
-	// Verify maxReadBytesPerExec enforcement in scanEntriesParallel.
+	// Verify maxReadBytesPerExec enforcement and explicit error propagation in scanEntriesParallel.
 	quotaSB := &sandbox{
 		ctx:      context.Background(),
 		root:     root,
@@ -820,10 +823,13 @@ func TestScanEntriesParallel_SymlinksLargeFilesStagedAndQuota(t *testing.T) {
 		t.Fatal(err)
 	}
 	var quotaVisited atomic.Int64
-	quotaSkippedLarge := quotaSB.scanEntriesParallel(entries[:5], 0, func(idx int, rel string, data []byte) int {
+	quotaSkippedLarge, quotaErr := quotaSB.scanEntriesParallel(entries[:5], 0, func(idx int, rel string, data []byte) int {
 		quotaVisited.Add(1)
 		return 1
 	})
+	if !errors.Is(quotaErr, errReadQuotaExceeded) {
+		t.Fatalf("expected errReadQuotaExceeded, got %v", quotaErr)
+	}
 	if quotaVisited.Load() != 0 {
 		t.Fatalf("expected 0 files scanned when quota remaining is 10 bytes, got %d", quotaVisited.Load())
 	}
@@ -1082,5 +1088,456 @@ func makeDecoyCallersGoRepo(tb testing.TB, numFiles int) string {
 func BenchmarkScanner_Callers_DecoyAndComments(b *testing.B) {
 	root := makeDecoyCallersGoRepo(b, 400)
 	benchSearchCode(b, root, `fs.callers("Target", "**/*.go");`)
+}
+
+type failingAfterReader struct {
+	data []byte
+	pos  int
+	err  error
+}
+
+func (r *failingAfterReader) Read(p []byte) (int, error) {
+	if r.pos < len(r.data) {
+		n := copy(p, r.data[r.pos:])
+		r.pos += n
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func TestReadDiskFileForScanInto(t *testing.T) {
+	dir := t.TempDir()
+
+	earlyNul := bytes.Repeat([]byte("A"), 1<<20)
+	earlyNul[16] = 0x00
+	earlyNulPath := filepath.Join(dir, "early_nul.bin")
+	if err := os.WriteFile(earlyNulPath, earlyNul, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	lateNul := bytes.Repeat([]byte("B"), 1<<20)
+	lateNul[20*1024] = 0x00
+	lateNulPath := filepath.Join(dir, "late_nul.bin")
+	if err := os.WriteFile(lateNulPath, lateNul, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	textData := bytes.Repeat([]byte("hello world line\n"), 200)
+	textPath := filepath.Join(dir, "text.go")
+	if err := os.WriteFile(textPath, textData, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	emptyPath := filepath.Join(dir, "empty.txt")
+	if err := os.WriteFile(emptyPath, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	oversizedPath := filepath.Join(dir, "oversized.bin")
+	createSparseFile(t, oversizedPath, maxScanFileBytes+4096)
+
+	exactPath := filepath.Join(dir, "exact_128.txt")
+	if err := os.WriteFile(exactPath, bytes.Repeat([]byte("C"), 128), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	newSB := func() *sandbox {
+		return &sandbox{
+			ctx:      context.Background(),
+			root:     dir,
+			realRoot: dir,
+			staged:   make(map[string][]byte),
+			ledger:   newExecLedger(),
+		}
+	}
+
+	t.Run("early_nul_reads_at_most_8kib", func(t *testing.T) {
+		sb := newSB()
+		buf, bytesRead, isBinary, err := sb.readDiskFileForScanInto(earlyNulPath, nil, maxScanFileBytes)
+		if err != nil || !isBinary {
+			t.Fatalf("got isBinary=%v err=%v, want isBinary=true err=nil", isBinary, err)
+		}
+		if bytesRead <= 0 || bytesRead > diskScanSniffBytes {
+			t.Fatalf("expected 0 < bytesRead <= %d, got %d", diskScanSniffBytes, bytesRead)
+		}
+		if int64(len(buf)) != bytesRead {
+			t.Fatalf("len(buf)=%d != bytesRead=%d", len(buf), bytesRead)
+		}
+		if sb.ledger.fileReadBytes != bytesRead {
+			t.Fatalf("ledger.fileReadBytes=%d, want %d", sb.ledger.fileReadBytes, bytesRead)
+		}
+	})
+
+	t.Run("late_nul_aborts_on_nul_chunk", func(t *testing.T) {
+		sb := newSB()
+		buf, bytesRead, isBinary, err := sb.readDiskFileForScanInto(lateNulPath, nil, maxScanFileBytes)
+		if err != nil || !isBinary {
+			t.Fatalf("got isBinary=%v err=%v, want isBinary=true err=nil", isBinary, err)
+		}
+		maxExpected := int64(diskScanSniffBytes + diskScanChunkBytes)
+		if bytesRead <= diskScanSniffBytes || bytesRead > maxExpected {
+			t.Fatalf("expected %d < bytesRead <= %d, got %d", diskScanSniffBytes, maxExpected, bytesRead)
+		}
+		if int64(len(buf)) != bytesRead {
+			t.Fatalf("len(buf)=%d != bytesRead=%d", len(buf), bytesRead)
+		}
+		if sb.ledger.fileReadBytes != bytesRead {
+			t.Fatalf("ledger.fileReadBytes=%d, want %d", sb.ledger.fileReadBytes, bytesRead)
+		}
+	})
+
+	t.Run("oversized_file_charges_zero_quota", func(t *testing.T) {
+		sb := newSB()
+		remBefore := sb.ledger.remainingReadBytes()
+		_, bytesRead, isBinary, err := sb.readDiskFileForScanInto(oversizedPath, nil, maxScanFileBytes)
+		if !errors.Is(err, errFileTooLarge) {
+			t.Fatalf("expected errFileTooLarge, got %v", err)
+		}
+		if isBinary || bytesRead != 0 {
+			t.Fatalf("expected isBinary=false bytesRead=0, got isBinary=%v bytesRead=%d", isBinary, bytesRead)
+		}
+		if sb.ledger.remainingReadBytes() != remBefore {
+			t.Fatalf("oversized file charged %d bytes, want 0", remBefore-sb.ledger.remainingReadBytes())
+		}
+	})
+
+	t.Run("exact_boundary_and_stream_overflow", func(t *testing.T) {
+		sb := newSB()
+		buf, bytesRead, isBinary, err := sb.readDiskFileForScanInto(exactPath, nil, 128)
+		if err != nil || isBinary || bytesRead != 128 || len(buf) != 128 {
+			t.Fatalf("exact 128: len=%d bytesRead=%d isBinary=%v err=%v", len(buf), bytesRead, isBinary, err)
+		}
+
+		// Simulate file growing past maxFileBytes during streaming.
+		sb2 := newSB()
+		streamData := append(bytes.Repeat([]byte("D"), 128), 0x00)
+		_, bytesRead, isBinary, err = sb2.readReaderForScanInto(bytes.NewReader(streamData), 0, false, nil, 128)
+		if !errors.Is(err, errFileTooLarge) || isBinary || bytesRead != 129 {
+			t.Fatalf("stream overflow: bytesRead=%d isBinary=%v err=%v", bytesRead, isBinary, err)
+		}
+		if sb2.ledger.fileReadBytes != 129 {
+			t.Fatalf("stream overflow ledger=%d, want 129", sb2.ledger.fileReadBytes)
+		}
+	})
+
+	t.Run("io_error_charges_exact_partial_bytes", func(t *testing.T) {
+		sb := newSB()
+		ioErr := errors.New("simulated disk read error")
+		r := &failingAfterReader{
+			data: bytes.Repeat([]byte("X"), 1024),
+			err:  ioErr,
+		}
+		_, bytesRead, isBinary, err := sb.readReaderForScanInto(r, 4096, true, nil, maxScanFileBytes)
+		if !errors.Is(err, ioErr) || isBinary {
+			t.Fatalf("got isBinary=%v err=%v, want isBinary=false err=%v", isBinary, err, ioErr)
+		}
+		if bytesRead != 1024 || sb.ledger.fileReadBytes != 1024 {
+			t.Fatalf("got bytesRead=%d ledger=%d, want 1024", bytesRead, sb.ledger.fileReadBytes)
+		}
+	})
+
+	t.Run("zero_remaining_quota_edge", func(t *testing.T) {
+		sb := newSB()
+		if err := sb.ledger.recordReadBytes(maxReadBytesPerExec); err != nil {
+			t.Fatal(err)
+		}
+		_, bytesRead, isBinary, err := sb.readDiskFileForScanInto(emptyPath, nil, maxScanFileBytes)
+		if err != nil || isBinary || bytesRead != 0 {
+			t.Fatalf("empty with 0 remaining: bytesRead=%d isBinary=%v err=%v", bytesRead, isBinary, err)
+		}
+		_, bytesRead, isBinary, err = sb.readDiskFileForScanInto(earlyNulPath, nil, maxScanFileBytes)
+		if !errors.Is(err, errReadQuotaExceeded) || isBinary || bytesRead != 1 {
+			t.Fatalf("non-empty with 0 remaining: bytesRead=%d isBinary=%v err=%v", bytesRead, isBinary, err)
+		}
+	})
+
+	t.Run("fifo_rejected_without_charging_quota", func(t *testing.T) {
+		fifoPath := filepath.Join(dir, "scan.fifo")
+		if err := syscall.Mkfifo(fifoPath, 0600); err != nil {
+			t.Skipf("mkfifo not supported: %v", err)
+		}
+		sb := newSB()
+		remBefore := sb.ledger.remainingReadBytes()
+		_, bytesRead, isBinary, err := sb.readDiskFileForScanInto(fifoPath, nil, maxScanFileBytes)
+		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("expected non-regular file error, got %v", err)
+		}
+		if isBinary || bytesRead != 0 || sb.ledger.remainingReadBytes() != remBefore {
+			t.Fatalf("rejected FIFO should not consume quota: bytesRead=%d remBefore=%d remAfter=%d",
+				bytesRead, remBefore, sb.ledger.remainingReadBytes())
+		}
+	})
+
+	t.Run("scratch_buffer_reuse_across_binary_and_text", func(t *testing.T) {
+		sb := newSB()
+		scratch := make([]byte, 0, 16*1024)
+		origPtr := &scratch[:1][0]
+
+		b1, _, isBin1, err := sb.readDiskFileForScanInto(earlyNulPath, scratch, maxScanFileBytes)
+		if err != nil || !isBin1 || &b1[0] != origPtr {
+			t.Fatalf("binary read did not reuse scratch: isBin=%v err=%v reused=%v", isBin1, err, len(b1) > 0 && &b1[0] == origPtr)
+		}
+		b2, _, isBin2, err := sb.readDiskFileForScanInto(textPath, b1, maxScanFileBytes)
+		if err != nil || isBin2 || !bytes.Equal(b2, textData) || &b2[0] != origPtr {
+			t.Fatalf("text read did not reuse scratch: isBin=%v err=%v reused=%v", isBin2, err, len(b2) > 0 && &b2[0] == origPtr)
+		}
+	})
+}
+
+func TestWorkspaceSearch_80BinaryFilesBeforeGoFiles(t *testing.T) {
+	root := t.TempDir()
+
+	binPayload := make([]byte, 1<<20)
+	copy(binPayload, []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d})
+	copy(binPayload[64:], []byte("UNIQUE_MATCH_TOKEN TargetSymbol CommonTarget"))
+	for i := 0; i < 80; i++ {
+		p := filepath.Join(root, fmt.Sprintf("00_asset_%02d.bin", i))
+		if err := os.WriteFile(p, binPayload, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for i := 0; i < 10; i++ {
+		src := fmt.Sprintf(`package pkg
+
+func TargetSymbol_%02d(x int) int {
+	// UNIQUE_MATCH_TOKEN_%02d
+	return CommonTarget(x) + %d
+}
+`, i, i, i)
+		p := filepath.Join(root, fmt.Sprintf("zz_src_%02d.go", i))
+		if err := os.WriteFile(p, []byte(src), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	res := runCodeExec(ExecRequest{
+		Cwd:      root,
+		ReadOnly: true,
+		Code: `
+			var grepHits = fs.grep("UNIQUE_MATCH_TOKEN");
+			var grepFnHits = fs.grepFn("UNIQUE_MATCH_TOKEN", "**/*", { maxFns: 20 });
+			var symHits = fs.findSymbol("TargetSymbol_00");
+			var allSyms = [];
+			for (var i = 0; i < 10; i++) {
+				var name = "TargetSymbol_" + (i < 10 ? "0" + i : "" + i);
+				allSyms = allSyms.concat(Array.prototype.slice.call(fs.findSymbol(name)));
+			}
+			var callerHits = fs.callers("CommonTarget");
+			({
+				grepCount: grepHits.length,
+				grepFnCount: grepFnHits.length,
+				sym0Count: symHits.length,
+				allSymCount: allSyms.length,
+				callerCount: callerHits.length,
+			});
+		`,
+	})
+	if res.Error != "" {
+		t.Fatalf("workspace search with 80x1MiB binaries failed: %s", res.Error)
+	}
+	raw, err := json.Marshal(res.Result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		GrepCount   int `json:"grepCount"`
+		GrepFnCount int `json:"grepFnCount"`
+		Sym0Count   int `json:"sym0Count"`
+		AllSymCount int `json:"allSymCount"`
+		CallerCount int `json:"callerCount"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.GrepCount != 10 {
+		t.Fatalf("fs.grep count = %d, want 10", got.GrepCount)
+	}
+	if got.GrepFnCount != 10 {
+		t.Fatalf("fs.grepFn count = %d, want 10", got.GrepFnCount)
+	}
+	if got.Sym0Count != 1 || got.AllSymCount != 10 {
+		t.Fatalf("fs.findSymbol counts = (sym0=%d, all=%d), want (1, 10)", got.Sym0Count, got.AllSymCount)
+	}
+	if got.CallerCount != 10 {
+		t.Fatalf("fs.callers count = %d, want 10", got.CallerCount)
+	}
+
+	// Verify single scanEntriesParallel pass charges far less than 80 MiB (< 1 MiB).
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb := &sandbox{
+		ctx:      context.Background(),
+		root:     root,
+		realRoot: realRoot,
+		staged:   make(map[string][]byte),
+		ledger:   newExecLedger(),
+	}
+	entries, _, err := sb.walkEntries("**/*", 2000, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var textFiles atomic.Int64
+	if _, err := sb.scanEntriesParallel(entries, 0, func(idx int, rel string, data []byte) int {
+		textFiles.Add(1)
+		return 1
+	}); err != nil {
+		t.Fatalf("scanEntriesParallel failed: %v", err)
+	}
+	if textFiles.Load() != 10 {
+		t.Fatalf("scanned text files = %d, want 10", textFiles.Load())
+	}
+	if sb.ledger.fileReadBytes >= 1<<20 {
+		t.Fatalf("expected ledger.fileReadBytes < 1 MiB for 80 early-NUL binaries + 10 Go files, got %d", sb.ledger.fileReadBytes)
+	}
+}
+
+func TestWorkspaceSearch_QuotaExhaustionPropagatesError(t *testing.T) {
+	root := t.TempDir()
+	// 35 x 2 MiB = 70 MiB of valid text files (each <= maxScanFileBytes) exceeds the 64 MiB read quota.
+	chunk := bytes.Repeat([]byte("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda\n"), 32768)
+	if len(chunk) > maxScanFileBytes {
+		chunk = chunk[:maxScanFileBytes]
+	}
+	for i := 0; i < 35; i++ {
+		p := filepath.Join(root, fmt.Sprintf("text_%02d.go", i))
+		if err := os.WriteFile(p, chunk, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cases := []struct {
+		name string
+		code string
+	}{
+		{"fs.grep", `fs.grep("NO_SUCH_PATTERN")`},
+		{"fs.grepFn", `fs.grepFn("NO_SUCH_PATTERN")`},
+		{"fs.findSymbol", `fs.findSymbol("NoSuchSymbol")`},
+		{"fs.callers", `fs.callers("NoSuchCaller")`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := runCodeExec(ExecRequest{
+				Cwd:      root,
+				ReadOnly: true,
+				Code:     tc.code,
+			})
+			if !strings.Contains(res.Error, "file read byte quota exceeded") {
+				t.Fatalf("%s: expected file read byte quota exceeded error, got err=%q result=%v", tc.name, res.Error, res.Result)
+			}
+		})
+	}
+}
+
+func makeMixedBinaryAndTextFixture(tb testing.TB, numBinaries, numGoFiles int) string {
+	tb.Helper()
+	root := tb.TempDir()
+
+	binData := make([]byte, 1<<20)
+	copy(binData, []byte{0x7f, 'E', 'L', 'F', 0x02, 0x01, 0x01, 0x00})
+	for i := 8; i < len(binData); i++ {
+		binData[i] = byte((i * 31) & 0xff)
+	}
+	for i := 0; i < numBinaries; i++ {
+		p := filepath.Join(root, fmt.Sprintf("assets_bin_%02d.bin", i))
+		if err := os.WriteFile(p, binData, 0644); err != nil {
+			tb.Fatal(err)
+		}
+	}
+
+	var body strings.Builder
+	for line := 0; line < 60; line++ {
+		fmt.Fprintf(&body, "\t// benchmark padding line %03d alpha beta gamma delta epsilon zeta\n", line)
+	}
+	pad := body.String()
+
+	for i := 0; i < numGoFiles; i++ {
+		src := fmt.Sprintf("package pkg\n\nfunc BenchTarget_%02d(x int) int {\n\t// MIXED_BENCH_NEEDLE_%02d\n%s\treturn x + %d\n}\n", i, i, pad, i)
+		p := filepath.Join(root, fmt.Sprintf("src_%02d.go", i))
+		if err := os.WriteFile(p, []byte(src), 0644); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	return root
+}
+
+func BenchmarkScanner_MixedBinaryAndText_Grep(b *testing.B) {
+	root := makeMixedBinaryAndTextFixture(b, 40, 20)
+	benchSearchCode(b, root, `fs.grep("MIXED_BENCH_NEEDLE");`)
+}
+
+func BenchmarkScanner_TextOnly_Grep(b *testing.B) {
+	root := makeMixedBinaryAndTextFixture(b, 0, 20)
+	benchSearchCode(b, root, `fs.grep("MIXED_BENCH_NEEDLE");`)
+}
+
+func BenchmarkScanner_MixedBinaryAndText_ScanEntriesParallel(b *testing.B) {
+	root := makeMixedBinaryAndTextFixture(b, 40, 20)
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		b.Fatal(err)
+	}
+	walkSB := &sandbox{ctx: context.Background(), root: root, realRoot: realRoot}
+	entries, _, err := walkSB.walkEntries("**/*", 2000, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	var totalReadBytes int64
+	for i := 0; i < b.N; i++ {
+		ledger := newExecLedger()
+		sb := &sandbox{
+			ctx:      context.Background(),
+			root:     root,
+			realRoot: realRoot,
+			staged:   make(map[string][]byte),
+			ledger:   ledger,
+		}
+		if _, err := sb.scanEntriesParallel(entries, 0, func(idx int, rel string, data []byte) int {
+			return bytes.Count(data, []byte("MIXED_BENCH_NEEDLE"))
+		}); err != nil {
+			b.Fatalf("scanEntriesParallel: %v", err)
+		}
+		totalReadBytes += ledger.fileReadBytes
+	}
+	b.ReportMetric(float64(totalReadBytes)/float64(b.N), "read-bytes/op")
+}
+
+func BenchmarkScanner_TextOnly_ScanEntriesParallel(b *testing.B) {
+	root := makeMixedBinaryAndTextFixture(b, 0, 20)
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		b.Fatal(err)
+	}
+	walkSB := &sandbox{ctx: context.Background(), root: root, realRoot: realRoot}
+	entries, _, err := walkSB.walkEntries("**/*", 2000, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	var totalReadBytes int64
+	for i := 0; i < b.N; i++ {
+		ledger := newExecLedger()
+		sb := &sandbox{
+			ctx:      context.Background(),
+			root:     root,
+			realRoot: realRoot,
+			staged:   make(map[string][]byte),
+			ledger:   ledger,
+		}
+		if _, err := sb.scanEntriesParallel(entries, 0, func(idx int, rel string, data []byte) int {
+			return bytes.Count(data, []byte("MIXED_BENCH_NEEDLE"))
+		}); err != nil {
+			b.Fatalf("scanEntriesParallel: %v", err)
+		}
+		totalReadBytes += ledger.fileReadBytes
+	}
+	b.ReportMetric(float64(totalReadBytes)/float64(b.N), "read-bytes/op")
 }
 

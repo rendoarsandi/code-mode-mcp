@@ -426,7 +426,7 @@ func TestScanEntriesParallel_ContainmentParity(t *testing.T) {
 	}
 	var mu sync.Mutex
 	var scannedWalked []string
-	sb.scanEntriesParallel(walked, 0, func(idx int, rel string, data []byte) int {
+	if _, err := sb.scanEntriesParallel(walked, 0, func(idx int, rel string, data []byte) int {
 		if strings.Contains(string(data), "CANARY_SYMLINK_ESCAPE_MARKER_94821") {
 			t.Errorf("scanEntriesParallel leaked external canary via %q", rel)
 		}
@@ -434,7 +434,9 @@ func TestScanEntriesParallel_ContainmentParity(t *testing.T) {
 		scannedWalked = append(scannedWalked, rel)
 		mu.Unlock()
 		return 1
-	})
+	}); err != nil {
+		t.Fatalf("scanEntriesParallel(walked) returned unexpected error: %v", err)
+	}
 	slices.Sort(scannedWalked)
 	wantWalked := []string{"inlink.go", "sub/sub.go", "workspace.go"}
 	if strings.Join(scannedWalked, ",") != strings.Join(wantWalked, ",") {
@@ -455,7 +457,7 @@ func TestScanEntriesParallel_ContainmentParity(t *testing.T) {
 		{rel: "outside_unverified", abs: filepath.Join(outsideDir, "canary.go"), verified: false},
 	}
 	var scannedMixed []string
-	sb.scanEntriesParallel(mixed, 0, func(idx int, rel string, data []byte) int {
+	if _, err := sb.scanEntriesParallel(mixed, 0, func(idx int, rel string, data []byte) int {
 		if strings.Contains(string(data), "CANARY_SYMLINK_ESCAPE_MARKER_94821") {
 			t.Errorf("scanEntriesParallel(mixed) leaked external canary via %q", rel)
 		}
@@ -463,7 +465,9 @@ func TestScanEntriesParallel_ContainmentParity(t *testing.T) {
 		scannedMixed = append(scannedMixed, rel)
 		mu.Unlock()
 		return 1
-	})
+	}); err != nil {
+		t.Fatalf("scanEntriesParallel(mixed) returned unexpected error: %v", err)
+	}
 	slices.Sort(scannedMixed)
 	wantMixed := []string{"inlink.go", "workspace.go"}
 	if strings.Join(scannedMixed, ",") != strings.Join(wantMixed, ",") {
@@ -661,9 +665,11 @@ func BenchmarkWalkFilesWaterfall(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			sb500.scanEntriesParallel(entries500, 0, func(idx int, rel string, data []byte) int {
+			if _, err := sb500.scanEntriesParallel(entries500, 0, func(idx int, rel string, data []byte) int {
 				return len(data)
-			})
+			}); err != nil {
+				b.Fatalf("scanEntriesParallel: %v", err)
+			}
 		}
 	})
 }

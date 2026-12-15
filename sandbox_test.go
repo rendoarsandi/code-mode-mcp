@@ -4587,7 +4587,8 @@ func (sb *sandbox) scanFilesParallel(files []string, maxCount int, fn func(idx i
 	for i, rel := range files {
 		entries[i] = walkedFile{rel: rel}
 	}
-	return sb.scanEntriesParallel(entries, maxCount, fn)
+	skipped, _ := sb.scanEntriesParallel(entries, maxCount, fn)
+	return skipped
 }
 
 func makeGitRepoWithLooseObjects(tb testing.TB, looseCount int) string {
