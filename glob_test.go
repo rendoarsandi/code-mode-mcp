@@ -71,9 +71,9 @@ func TestCompiledGlobParity(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cg := compileGlob(tc.pattern)
-			gotCompiled := cg.match(tc.path)
+			gotCompiled := cg.matchNormalized(normalizeGlobPath(tc.path))
 			if gotCompiled != tc.want {
-				t.Errorf("compileGlob(%q).match(%q) = %v, want %v", tc.pattern, tc.path, gotCompiled, tc.want)
+				t.Errorf("compileGlob(%q).matchNormalized(normalizeGlobPath(%q)) = %v, want %v", tc.pattern, tc.path, gotCompiled, tc.want)
 			}
 		})
 	}
@@ -81,7 +81,7 @@ func TestCompiledGlobParity(t *testing.T) {
 
 func TestCompiledGlobZeroValueSafe(t *testing.T) {
 	var zero compiledGlob
-	if zero.match("anything.go") {
+	if zero.matchNormalized("anything.go") {
 		t.Fatalf("zero-value compiledGlob should return false without panicking")
 	}
 }
@@ -155,9 +155,9 @@ func TestCompiledGlobSetDirPruning(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			set := compileGlobSet(tc.patterns)
-			got := set.shouldSkipDir(tc.dir)
+			got := set.shouldSkipDirNormalized(normalizeGlobPath(tc.dir))
 			if got != tc.wantSkip {
-				t.Errorf("compileGlobSet(%v).shouldSkipDir(%q) = %v, want %v", tc.patterns, tc.dir, got, tc.wantSkip)
+				t.Errorf("compileGlobSet(%v).shouldSkipDirNormalized(normalizeGlobPath(%q)) = %v, want %v", tc.patterns, tc.dir, got, tc.wantSkip)
 			}
 		})
 	}
@@ -184,9 +184,9 @@ func TestCompiledGlobSetParity(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			set := compileGlobSet(tc.patterns)
-			gotCompiled := set.match(tc.path)
+			gotCompiled := set.matchNormalized(normalizeGlobPath(tc.path))
 			if gotCompiled != tc.want {
-				t.Errorf("compileGlobSet(%v).match(%q) = %v, want %v", tc.patterns, tc.path, gotCompiled, tc.want)
+				t.Errorf("compileGlobSet(%v).matchNormalized(normalizeGlobPath(%q)) = %v, want %v", tc.patterns, tc.path, gotCompiled, tc.want)
 			}
 		})
 	}
@@ -320,10 +320,10 @@ func TestWalkFiles_3000Files_3Ignores_NoPerFileRecompile(t *testing.T) {
 	matchAllocs := testing.AllocsPerRun(5, func() {
 		matched := 0
 		for _, p := range paths {
-			if ignoreGlobs.match(p) {
+			if ignoreGlobs.matchNormalized(p) {
 				continue
 			}
-			if includeGlob.match(p) {
+			if includeGlob.matchNormalized(p) {
 				matched++
 			}
 		}
@@ -538,9 +538,6 @@ func TestCompiledGlobFastPathVsRegexParity(t *testing.T) {
 			for _, p := range paths {
 				normPath := normalizeGlobPath(p)
 				want := refRe.MatchString(normPath)
-				if got := cg.match(p); got != want {
-					t.Errorf("compileGlob(%q).match(%q) = %v, want %v (regex=%q)", tc.pattern, p, got, want, refRe.String())
-				}
 				if got := cg.matchNormalized(normPath); got != want {
 					t.Errorf("compileGlob(%q).matchNormalized(%q) = %v, want %v (regex=%q)", tc.pattern, normPath, got, want, refRe.String())
 				}
@@ -582,9 +579,6 @@ func TestCompiledGlobFastPathVsRegexParity(t *testing.T) {
 					break
 				}
 			}
-			if got := set.match(p); got != wantMatch {
-				t.Errorf("compileGlobSet(%v).match(%q) = %v, want %v", patSet, p, got, wantMatch)
-			}
 			if got := set.matchNormalized(normPath); got != wantMatch {
 				t.Errorf("compileGlobSet(%v).matchNormalized(%q) = %v, want %v", patSet, normPath, got, wantMatch)
 			}
@@ -610,9 +604,6 @@ func TestCompiledGlobFastPathVsRegexParity(t *testing.T) {
 						break
 					}
 				}
-			}
-			if got := set.shouldSkipDir(d); got != wantSkip {
-				t.Errorf("compileGlobSet(%v).shouldSkipDir(%q) = %v, want %v", patSet, d, got, wantSkip)
 			}
 			if got := set.shouldSkipDirNormalized(normDir); got != wantSkip {
 				t.Errorf("compileGlobSet(%v).shouldSkipDirNormalized(%q) = %v, want %v", patSet, normDir, got, wantSkip)
@@ -647,24 +638,6 @@ func TestCompiledGlobBenchmarkPatternsFastPathZeroAlloc(t *testing.T) {
 		if dm.kind == globKindRegex || dm.re != nil {
 			t.Fatalf("dir prune matcher[%d] fell back to regex (kind=%d)", i, dm.kind)
 		}
-	}
-
-	matchAllocs := testing.AllocsPerRun(5, func() {
-		matched := 0
-		for _, p := range paths {
-			if ignoreGlobs.match(p) {
-				continue
-			}
-			if includeGlob.match(p) {
-				matched++
-			}
-		}
-		if matched != expectedMatches {
-			t.Fatalf("expected %d matched paths, got %d", expectedMatches, matched)
-		}
-	})
-	if matchAllocs != 0 {
-		t.Fatalf("expected 0 allocs/run for fast-path match over 3,000 paths, got %.0f", matchAllocs)
 	}
 
 	normAllocs := testing.AllocsPerRun(5, func() {
@@ -733,10 +706,10 @@ func BenchmarkCompiledGlob_3000Paths_3Ignores(b *testing.B) {
 		ignoreGlobs := compileGlobSet(ignores)
 		matched := 0
 		for _, p := range paths {
-			if ignoreGlobs.match(p) {
+			if ignoreGlobs.matchNormalized(p) {
 				continue
 			}
-			if includeGlob.match(p) {
+			if includeGlob.matchNormalized(p) {
 				matched++
 			}
 		}
