@@ -643,7 +643,7 @@ func TestMCPBenchServerIdleRunExpiration(t *testing.T) {
 		t.Fatalf("expected run3 to start after reaping idle run2")
 	}
 
-	if _, err := os.Stat(run2Dir); !os.IsNotExist(err) {
+	if _, err := os.Stat(run2Dir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected expired run2 fixture dir %s to be cleaned up, stat err=%v", run2Dir, err)
 	}
 	if _, err := os.Stat(run1Dir); err != nil {
@@ -681,7 +681,7 @@ func TestMCPBenchServerIdleRunExpiration(t *testing.T) {
 	if run4ID == "" {
 		t.Fatalf("expected run4 to start after reaping idle run1")
 	}
-	if _, err := os.Stat(run1Dir); !os.IsNotExist(err) {
+	if _, err := os.Stat(run1Dir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected expired run1 fixture dir %s to be cleaned up, stat err=%v", run1Dir, err)
 	}
 	if _, err := os.Stat(run3Dir); err != nil {

@@ -1,6 +1,7 @@
 package bench
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -74,7 +75,7 @@ func TestNativeWorkspaceSymlinkEscapeBlocked(t *testing.T) {
 	// 2. Dangling symlink pointing outside root.
 	_, err = ws.WriteFile("dangling_extlink", "CREATED_OUTSIDE\n")
 	assertEscape(t, "WriteFile(dangling_extlink)", err)
-	if _, statErr := os.Stat(danglingTarget); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(danglingTarget); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("dangling symlink target should not have been created: statErr=%v", statErr)
 	}
 
@@ -87,7 +88,7 @@ func TestNativeWorkspaceSymlinkEscapeBlocked(t *testing.T) {
 
 	_, err = ws.WriteFile("extdirlink/newsub/pwned.txt", "PWNED\n")
 	assertEscape(t, "WriteFile(extdirlink/newsub/pwned.txt)", err)
-	if _, statErr := os.Stat(filepath.Join(outsideSubDir, "newsub")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(outsideSubDir, "newsub")); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("nested dir under external symlink should not have been created: statErr=%v", statErr)
 	}
 
@@ -220,7 +221,7 @@ func TestNativeWorkspaceValidSymlinksAndDotDotFilenames(t *testing.T) {
 	if _, err := ws.WriteFile("a/b/rootlink/dangling_rel_escape", "PWNED"); err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
 		t.Fatalf("expected escape error for relative dangling symlink through symlinked dir, got %v", err)
 	}
-	if _, statErr := os.Stat(filepath.Join(outsideDir, "pwned.txt")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(outsideDir, "pwned.txt")); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("escaped file should not exist: statErr=%v", statErr)
 	}
 

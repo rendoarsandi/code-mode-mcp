@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -145,7 +146,7 @@ func TestStaleShellClosuresRespectAllowShellFalse(t *testing.T) {
 			t.Errorf("saved sh.%s did not enforce allowShell=false: got %q", name, got)
 		}
 	}
-	if _, err := os.Stat(canaryPath); !os.IsNotExist(err) {
+	if _, err := os.Stat(canaryPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("shell canary file %s must not exist", canaryPath)
 	}
 }
@@ -301,10 +302,10 @@ func TestStaleFSWriteClosuresRespectDryRunAndCwd(t *testing.T) {
 	}
 
 	// Verify nothing was written to dirA or dirB on disk.
-	if _, err := os.Stat(filepath.Join(dirA, "write_canary.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dirA, "write_canary.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("dirA/write_canary.txt must not be created")
 	}
-	if _, err := os.Stat(filepath.Join(dirB, "write_canary.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dirB, "write_canary.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("dirB/write_canary.txt must not be created in dryRun mode")
 	}
 	dataA, _ := os.ReadFile(filepath.Join(dirA, "target.txt"))

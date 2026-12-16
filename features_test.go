@@ -121,7 +121,7 @@ func TestShTmpFileStdinAndOutputFiltering(t *testing.T) {
 	if tmpFilePath == "" || tmpDirPath == "" {
 		t.Fatalf("expected non-empty tmpFile and tmpDir, got %#v", m)
 	}
-	if _, err := os.Stat(tmpDirPath); !os.IsNotExist(err) {
+	if _, err := os.Stat(tmpDirPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected tmpDir %s to be auto-cleaned after execution", tmpDirPath)
 	}
 	if !strings.Contains(res.Stdout, "alpha") || !strings.Contains(res.Stdout, "lines omitted") || !strings.Contains(res.Stdout, "epsilon") {
@@ -1809,7 +1809,7 @@ func TestReadSmartParallelOrdering(t *testing.T) {
 	for i := range smallPaths {
 		rel := fmt.Sprintf("tiny_%02d.txt", i)
 		smallPaths[i] = rel
-		if err := os.WriteFile(filepath.Join(dir, rel), []byte(fmt.Sprintf("val=%02d\n", i)), 0644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, rel), fmt.Appendf(nil, "val=%02d\n", i), 0644); err != nil {
 			t.Fatal(err)
 		}
 	}

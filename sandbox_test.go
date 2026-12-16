@@ -220,7 +220,7 @@ func TestStageAndCommitReverifyContainment(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
 		t.Fatalf("expected commitStaged to reject swapped symlink escape, got: %v", err)
 	}
-	if _, statErr := os.Stat(filepath.Join(outside, "sub", "canary.txt")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(outside, "sub", "canary.txt")); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("escaped file was created outside workspace! statErr=%v", statErr)
 	}
 }
@@ -258,7 +258,7 @@ func TestCodeExecBlocksMultilevelSymlinkEscapeAndAllowsNestedWrites(t *testing.T
 	if !strings.Contains(res.Error, "escapes workspace root") {
 		t.Fatalf("expected workspace escape error, got: %+v", res)
 	}
-	if _, err := os.Stat(filepath.Join(outside, "sub", "canary.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(outside, "sub", "canary.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected no file outside workspace, got err=%v", err)
 	}
 

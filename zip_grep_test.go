@@ -495,16 +495,16 @@ func TestZipGrepBinaryQuotaRegression(t *testing.T) {
 	}
 
 	entries := make([]zipTestEntry, 0, numBinaryEntries+4)
-	for i := 0; i < numBinaryEntries; i++ {
+	for i := range numBinaryEntries {
 		entries = append(entries, zipTestEntry{
 			name: fmt.Sprintf("lib/arm64-v8a/libnative_%02d.so", i),
 			data: binPayload,
 		})
 	}
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		entries = append(entries, zipTestEntry{
 			name: fmt.Sprintf("res/config_%02d.xml", i),
-			data: []byte(fmt.Sprintf("<config>\n  <token>QUOTA_NEEDLE_%02d</token>\n</config>\n", i)),
+			data: fmt.Appendf(nil, "<config>\n  <token>QUOTA_NEEDLE_%02d</token>\n</config>\n", i),
 		})
 	}
 	writeTestZip(t, zipPath, entries)
@@ -699,7 +699,7 @@ func TestZipGrepLateNulAndParallelRace(t *testing.T) {
 	largeText := append(bytes.Repeat([]byte("padding line for large text entry\n"), 9000), []byte("NEEDLE in large text\n")...)
 
 	var entries []zipTestEntry
-	for i := 0; i < 24; i++ {
+	for i := range 24 {
 		switch i % 4 {
 		case 0:
 			entries = append(entries, zipTestEntry{
@@ -719,7 +719,7 @@ func TestZipGrepLateNulAndParallelRace(t *testing.T) {
 		case 3:
 			entries = append(entries, zipTestEntry{
 				name: fmt.Sprintf("txt/small_%02d.txt", i),
-				data: []byte(fmt.Sprintf("NEEDLE small %02d\n", i)),
+				data: fmt.Appendf(nil, "NEEDLE small %02d\n", i),
 			})
 		}
 	}
@@ -772,20 +772,20 @@ func BenchmarkZipGrep_MixedBinaryAndText(b *testing.B) {
 	}
 
 	var textBuilder strings.Builder
-	for line := 0; line < 256; line++ {
+	for line := range 256 {
 		fmt.Fprintf(&textBuilder, "line_%04d_alpha_beta_gamma_delta_epsilon_zeta_eta_theta_iota\n", line)
 	}
 	textData := []byte(textBuilder.String())
 	textHitData := append([]byte("BENCH_MIXED_NEEDLE\n"), textData...)
 
 	entries := make([]zipTestEntry, 0, 50)
-	for i := 0; i < 30; i++ {
+	for i := range 30 {
 		entries = append(entries, zipTestEntry{
 			name: fmt.Sprintf("lib/native_%02d.so", i),
 			data: binData,
 		})
 	}
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		data := textData
 		if i%5 == 0 {
 			data = textHitData

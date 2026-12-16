@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -890,7 +891,7 @@ func TestEditSafetyGuardsNetDiffsAndRevert(t *testing.T) {
 	if string(afterRevert) != string(beforeRevert) {
 		t.Fatalf("fs.revert did not restore vars.js:\ngot:  %q\nwant: %q", string(afterRevert), string(beforeRevert))
 	}
-	if _, err := os.Stat(filepath.Join(tmp, "temp_new.js")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(tmp, "temp_new.js")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("fs.revert did not remove newly created temp_new.js")
 	}
 }
@@ -1123,7 +1124,7 @@ func TestMCPStickyDefaultCwd(t *testing.T) {
 		readResponses := func(count int) map[string]string {
 			t.Helper()
 			var lines []string
-			for i := 0; i < count; i++ {
+			for i := range count {
 				if !scanner.Scan() {
 					t.Fatalf("expected %d responses, got %d (err=%v)", count, i, scanner.Err())
 				}

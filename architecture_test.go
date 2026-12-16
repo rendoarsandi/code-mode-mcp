@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -744,7 +745,7 @@ func TestShellCommitStagedOrderingAndGuards(t *testing.T) {
 	if !strings.Contains(resRunOptErr.Error, "second argument must be an options object") {
 		t.Fatalf("expected sh.run option TypeError, got: %+v", resRunOptErr)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "staged_run_opt_err.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dir, "staged_run_opt_err.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected staged_run_opt_err.txt not to be committed on option error, stat err=%v", err)
 	}
 	if len(resRunOptErr.EditedFiles) != 0 {
@@ -762,7 +763,7 @@ func TestShellCommitStagedOrderingAndGuards(t *testing.T) {
 	if resCheckOptErr.Error == "" {
 		t.Fatalf("expected sh.check invalid filter error, got none")
 	}
-	if _, err := os.Stat(filepath.Join(dir, "staged_check_opt_err.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dir, "staged_check_opt_err.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected staged_check_opt_err.txt not to be committed on option error, stat err=%v", err)
 	}
 	if len(resCheckOptErr.EditedFiles) != 0 {
@@ -792,7 +793,7 @@ func TestShellCommitStagedOrderingAndGuards(t *testing.T) {
 			if !strings.Contains(res.Error, "shell call quota exceeded") {
 				t.Fatalf("expected shell call quota exceeded error, got: %+v", res)
 			}
-			if _, err := os.Stat(filepath.Join(dir, tc.filename)); !os.IsNotExist(err) {
+			if _, err := os.Stat(filepath.Join(dir, tc.filename)); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("expected %s not to be committed on quota error, stat err=%v", tc.filename, err)
 			}
 			if len(res.EditedFiles) != 0 {
