@@ -1205,21 +1205,62 @@ func extractFunctionAt(rel, text string, lineNum, maxLines int) readFnResult {
 	return extractFunctionAtWithSymbols(rel, lines, syms, lineNum, maxLines)
 }
 
-func extractFunctionAtMetaWithSymbols(rel string, lines []string, syms []symbolInfo, lineNum, maxLines int) readFnResult {
+// symbolCursor resolves the innermost enclosing symbol across monotonically
+// increasing 1-based line numbers in O(S + H * D) time instead of O(H * S),
+// where S = len(syms), H = number of lookups, and D = active nesting depth.
+// It expects syms to be ordered by non-decreasing Line (guaranteed by all
+// extractors in extractSymbolsWithText).
+type symbolCursor struct {
+	syms     []symbolInfo
+	nextIdx  int
+	active   []int
+	lastLine int
+}
+
+func newSymbolCursor(syms []symbolInfo) symbolCursor {
+	return symbolCursor{syms: syms}
+}
+
+func (c *symbolCursor) atMeta(rel string, lines []string, lineNum, maxLines int) readFnResult {
 	if lineNum < 1 || lineNum > len(lines) {
 		return readFnResult{Found: false, File: rel}
 	}
-	bestIdx := -1
-	bestSpan := len(lines) + 1
-	for i, sym := range syms {
-		if sym.Line <= lineNum && lineNum <= sym.EndLine {
-			span := sym.EndLine - sym.Line
-			if bestIdx < 0 || span < bestSpan || (span == bestSpan && syms[bestIdx].Kind == "class" && sym.Kind != "class") {
-				bestIdx = i
-				bestSpan = span
-			}
+	if lineNum < c.lastLine {
+		c.nextIdx = 0
+		c.active = c.active[:0]
+	}
+	c.lastLine = lineNum
+
+	keep := 0
+	for _, idx := range c.active {
+		if c.syms[idx].EndLine >= lineNum {
+			c.active[keep] = idx
+			keep++
 		}
 	}
+	c.active = c.active[:keep]
+
+	for c.nextIdx < len(c.syms) && c.syms[c.nextIdx].Line <= lineNum {
+		if c.syms[c.nextIdx].EndLine >= lineNum {
+			c.active = append(c.active, c.nextIdx)
+		}
+		c.nextIdx++
+	}
+
+	bestIdx := -1
+	bestSpan := len(lines) + 1
+	for _, idx := range c.active {
+		sym := c.syms[idx]
+		span := sym.EndLine - sym.Line
+		if bestIdx < 0 || span < bestSpan || (span == bestSpan && c.syms[bestIdx].Kind == "class" && sym.Kind != "class") {
+			bestIdx = idx
+			bestSpan = span
+		}
+	}
+	return buildFunctionAtMetaResult(rel, lines, c.syms, bestIdx, lineNum, maxLines)
+}
+
+func buildFunctionAtMetaResult(rel string, lines []string, syms []symbolInfo, bestIdx, lineNum, maxLines int) readFnResult {
 	if bestIdx >= 0 {
 		best := syms[bestIdx]
 		res := buildFnResultMeta(rel, best.Name, len(lines), best.Line-1, best.EndLine-1, maxLines, nil)
@@ -1240,6 +1281,24 @@ func extractFunctionAtMetaWithSymbols(rel string, lines []string, syms []symbolI
 		StartLine: startIdx + 1,
 		EndLine:   endIdx + 1,
 	}
+}
+
+func extractFunctionAtMetaWithSymbols(rel string, lines []string, syms []symbolInfo, lineNum, maxLines int) readFnResult {
+	if lineNum < 1 || lineNum > len(lines) {
+		return readFnResult{Found: false, File: rel}
+	}
+	bestIdx := -1
+	bestSpan := len(lines) + 1
+	for i, sym := range syms {
+		if sym.Line <= lineNum && lineNum <= sym.EndLine {
+			span := sym.EndLine - sym.Line
+			if bestIdx < 0 || span < bestSpan || (span == bestSpan && syms[bestIdx].Kind == "class" && sym.Kind != "class") {
+				bestIdx = i
+				bestSpan = span
+			}
+		}
+	}
+	return buildFunctionAtMetaResult(rel, lines, syms, bestIdx, lineNum, maxLines)
 }
 
 func extractFunctionAtWithSymbols(rel string, lines []string, syms []symbolInfo, lineNum, maxLines int) readFnResult {

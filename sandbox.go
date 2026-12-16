@@ -6593,18 +6593,18 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			perFile := make([][]*grepFnEntry, len(entries))
 			if _, err := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
 				var lines []string
-				var syms []symbolInfo
+				var cursor symbolCursor
 				var local []*grepFnEntry
 				var seen map[string]*grepFnEntry
 				matcher.scanLines(data, func(lineNum int, _ []byte) bool {
 					if lines == nil {
 						text := string(data)
 						lines = strings.Split(text, "\n")
-						syms = extractSymbolsWithText(rel, text, lines)
+						cursor = newSymbolCursor(extractSymbolsWithText(rel, text, lines))
 						local = make([]*grepFnEntry, 0, 4)
 						seen = make(map[string]*grepFnEntry)
 					}
-					fn := extractFunctionAtMetaWithSymbols(rel, lines, syms, lineNum, opts.maxLines)
+					fn := cursor.atMeta(rel, lines, lineNum, opts.maxLines)
 					key := fmt.Sprintf("%s:%d:%d", rel, fn.StartLine, fn.EndLine)
 					if existing, ok := seen[key]; ok {
 						existing.HitLines = append(existing.HitLines, lineNum)
@@ -6751,7 +6751,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			perFile := make([][]*callerEntry, len(entries))
 			if _, err := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
 				var lines []string
-				var syms []symbolInfo
+				var cursor symbolCursor
 				var defLines map[int]bool
 				var local []*callerEntry
 				var seen map[string]*callerEntry
@@ -6767,7 +6767,8 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 					if lines == nil {
 						text := string(data)
 						lines = strings.Split(text, "\n")
-						syms = extractSymbolsWithText(rel, text, lines)
+						syms := extractSymbolsWithText(rel, text, lines)
+						cursor = newSymbolCursor(syms)
 						defLines = make(map[int]bool)
 						for _, s := range syms {
 							if s.Name == baseName {
@@ -6780,7 +6781,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 					if defLines[lineNum] {
 						return true
 					}
-					fn := extractFunctionAtMetaWithSymbols(rel, lines, syms, lineNum, opts.maxLines)
+					fn := cursor.atMeta(rel, lines, lineNum, opts.maxLines)
 					callerName := fn.Symbol
 					if !fn.Found || callerName == "" {
 						callerName = "<top-level>"
