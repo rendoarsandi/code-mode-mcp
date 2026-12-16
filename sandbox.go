@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1322,31 +1323,253 @@ func (s *sandbox) readSmartEntry(abs, rel string, opts readSmartOptions, shareHi
 	return readSmartEntry{Rel: rel, Data: data}, nil
 }
 
+func (s *sandbox) readSmartEntryMetadataOnly(abs, rel string, opts readSmartOptions) (readSmartEntry, error) {
+	if data, ok := s.staged[abs]; ok {
+		return readSmartEntry{Rel: rel, Bounded: true, ByteSize: int64(len(data))}, nil
+	}
+	f, info, err := safepath.OpenRegularFileReadOnly(abs)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && opts.Optional {
+			return readSmartEntry{Rel: rel, Missing: true}, nil
+		}
+		return readSmartEntry{}, err
+	}
+	_ = f.Close()
+	return readSmartEntry{Rel: rel, Bounded: true, ByteSize: info.Size()}, nil
+}
+
+func prepareSmartEntryWithSymbols(entry readSmartEntry, opts readSmartOptions, shareHint int) readSmartEntry {
+	if !opts.Symbols || entry.Missing || entry.Bounded || !supportsSymbolExtraction(entry.Rel) {
+		return entry
+	}
+	lineCount := bytes.Count(entry.Data, []byte{'\n'}) + 1
+	if lineCount <= opts.MaxLines {
+		hdrLen := len(fmt.Sprintf("=== %s (%d lines, %d bytes) ===\n", entry.Rel, lineCount, len(entry.Data)))
+		fullBytes := hdrLen + numberedLinesByteLen(len(entry.Data), lineCount) + 1
+		if fullBytes <= shareHint {
+			return entry
+		}
+	}
+	text := string(entry.Data)
+	lines := strings.Split(text, "\n")
+	entry.Lines = lines
+	entry.Symbols = extractSymbolsWithText(entry.Rel, text, lines)
+	entry.SymbolsReady = true
+	return entry
+}
+
+func recordFirstErrIdx(firstErr *atomic.Int64, idx int) {
+	target := int64(idx)
+	for {
+		cur := firstErr.Load()
+		if cur <= target {
+			return
+		}
+		if firstErr.CompareAndSwap(cur, target) {
+			return
+		}
+	}
+}
+
 func (s *sandbox) readSmartFiles(paths []string, opts readSmartOptions) (string, error) {
 	opts = normalizeReadSmartOptions(opts)
-	if len(paths) == 0 {
+	n := len(paths)
+	if n == 0 {
 		return "", nil
 	}
+	baseCtx := s.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if err := baseCtx.Err(); err != nil {
+		return "", err
+	}
+
 	shareHint := opts.MaxBytes
-	if len(paths) > 1 {
-		shareHint = max(opts.MaxBytes/len(paths), 400)
+	if n > 1 {
+		shareHint = max(opts.MaxBytes/n, 400)
 		if shareHint > opts.MaxBytes {
 			shareHint = opts.MaxBytes
 		}
 	}
-	entries := make([]readSmartEntry, 0, len(paths))
-	for _, p := range paths {
-		abs, rel, err := s.resolvePath(p)
-		if err != nil {
-			return "", err
+
+	prep := make([]readSmartPrepared, n)
+	allSmall := true
+	totalFullBytes := 0
+	formattedIdx := 0
+	remaining := opts.MaxBytes
+	var out strings.Builder
+
+	flushFormatted := func(upto int) {
+		if allSmall && totalFullBytes <= opts.MaxBytes {
+			return
 		}
-		entry, err := s.readSmartEntry(abs, rel, opts, shareHint)
-		if err != nil {
-			return "", err
+		for formattedIdx < upto {
+			p := prep[formattedIdx]
+			if p.entry.Missing {
+				remaining -= appendReadSmartSection(&out, p, 0, opts)
+			} else {
+				share := computeReadSmartShare(remaining, n, formattedIdx)
+				remaining -= appendReadSmartSection(&out, p, share, opts)
+			}
+			prep[formattedIdx] = readSmartPrepared{}
+			formattedIdx++
 		}
-		entries = append(entries, entry)
 	}
-	return formatReadSmart(entries, opts), nil
+
+	if n <= 4 {
+		for i, p := range paths {
+			if err := baseCtx.Err(); err != nil {
+				return "", err
+			}
+			abs, rel, err := s.resolvePath(p)
+			if err != nil {
+				return "", err
+			}
+			var entry readSmartEntry
+			if (!allSmall || totalFullBytes > opts.MaxBytes) && remaining <= 0 {
+				entry, err = s.readSmartEntryMetadataOnly(abs, rel, opts)
+			} else {
+				entry, err = s.readSmartEntry(abs, rel, opts, shareHint)
+			}
+			if err != nil {
+				return "", err
+			}
+			pe, fullBytes := prepareReadSmartEntry(entry, opts)
+			if !pe.isSmall {
+				allSmall = false
+			}
+			prep[i] = pe
+			totalFullBytes += fullBytes
+			flushFormatted(i + 1)
+		}
+		if allSmall && totalFullBytes <= opts.MaxBytes {
+			return formatReadSmartFull(prep, totalFullBytes), nil
+		}
+		return strings.TrimRight(out.String(), "\n"), nil
+	}
+
+	entries := make([]readSmartEntry, n)
+	errs := make([]error, n)
+	done := make([]bool, n)
+
+	runRange := func(start, end int, metadataOnly bool) error {
+		waveLen := end - start
+		if waveLen <= 0 {
+			return nil
+		}
+		waveCtx, cancelWave := context.WithCancel(baseCtx)
+		defer cancelWave()
+
+		var firstErr atomic.Int64
+		firstErr.Store(int64(end))
+
+		runParallelWaves(waveCtx, waveLen, 0, func(_, offset int) int {
+			idx := start + offset
+			if waveCtx.Err() != nil || int64(idx) >= firstErr.Load() {
+				return 0
+			}
+			abs, rel, err := s.resolvePath(paths[idx])
+			if err != nil {
+				errs[idx] = err
+				done[idx] = true
+				recordFirstErrIdx(&firstErr, idx)
+				if idx == start {
+					cancelWave()
+				}
+				return 0
+			}
+			var entry readSmartEntry
+			if metadataOnly {
+				entry, err = s.readSmartEntryMetadataOnly(abs, rel, opts)
+			} else {
+				entry, err = s.readSmartEntry(abs, rel, opts, shareHint)
+				if err == nil {
+					entry = prepareSmartEntryWithSymbols(entry, opts, shareHint)
+				}
+			}
+			if err != nil {
+				errs[idx] = err
+				done[idx] = true
+				recordFirstErrIdx(&firstErr, idx)
+				if idx == start {
+					cancelWave()
+				}
+				return 0
+			}
+			entries[idx] = entry
+			done[idx] = true
+			return 1
+		})
+
+		for i := start; i < end; i++ {
+			if errs[i] != nil {
+				return errs[i]
+			}
+			if !done[i] {
+				if err := baseCtx.Err(); err != nil {
+					return err
+				}
+				return context.Canceled
+			}
+		}
+		return nil
+	}
+
+	workers := min(max(runtime.NumCPU(), 2), maxWaveWorkers, n)
+	waveSize := workers
+	maxWave := workers * 4
+
+	for start := 0; start < n; {
+		if (!allSmall || totalFullBytes > opts.MaxBytes) && remaining <= 0 {
+			if err := runRange(start, n, true); err != nil {
+				return "", err
+			}
+			for i := start; i < n; i++ {
+				pe, fullBytes := prepareReadSmartEntry(entries[i], opts)
+				entries[i] = readSmartEntry{}
+				if !pe.isSmall {
+					allSmall = false
+				}
+				prep[i] = pe
+				totalFullBytes += fullBytes
+			}
+			flushFormatted(n)
+			break
+		}
+
+		curWave := waveSize
+		if !allSmall || totalFullBytes > opts.MaxBytes {
+			estFiles := max(remaining/400+1, workers)
+			if curWave > estFiles {
+				curWave = estFiles
+			}
+		}
+		end := min(start+curWave, n)
+		if err := runRange(start, end, false); err != nil {
+			return "", err
+		}
+		for i := start; i < end; i++ {
+			pe, fullBytes := prepareReadSmartEntry(entries[i], opts)
+			entries[i] = readSmartEntry{}
+			if !pe.isSmall {
+				allSmall = false
+			}
+			prep[i] = pe
+			totalFullBytes += fullBytes
+		}
+		flushFormatted(end)
+
+		start = end
+		if waveSize < maxWave {
+			waveSize = min(waveSize*2, maxWave)
+		}
+	}
+
+	if allSmall && totalFullBytes <= opts.MaxBytes {
+		return formatReadSmartFull(prep, totalFullBytes), nil
+	}
+	return strings.TrimRight(out.String(), "\n"), nil
 }
 
 func (s *sandbox) recordOriginal(abs, rel string) error {
