@@ -1524,6 +1524,118 @@ func TestFormatReadSmartDeferredNumberingEquivalence(t *testing.T) {
 	}
 }
 
+func TestFormatReadSmartOutlineBudgetBoundaries(t *testing.T) {
+	data := makeSyntheticLinesData(20, "item", false)
+	text := string(data)
+	lines := strings.Split(text, "\n")
+	opts := readSmartOptions{HeadLines: 5, TailLines: 4, Symbols: false}
+
+	fullHdr := fmt.Sprintf("=== sample.txt (%d lines, %d bytes) [outline — use fs.readFn/fs.readLines] ===\n", len(lines), len(data))
+	boundedHdr := fmt.Sprintf("=== sample.txt (%d bytes) [outline — use fs.readFn/fs.readLines] ===\n", len(data))
+
+	t.Run("head_60_byte_guard", func(t *testing.T) {
+		// 59 bytes remaining after header: head must be skipped.
+		gotBytes59 := formatReadSmartOutlineFromBytes("sample.txt", data, len(lines), len(fullHdr)+59, opts)
+		gotSyms59 := formatReadSmartOutlineWithSymbols("sample.txt", text, lines, nil, false, len(data), len(fullHdr)+59, opts)
+		if gotBytes59 != fullHdr || gotSyms59 != fullHdr {
+			t.Fatalf("expected header-only at 59 remaining bytes:\nbytes=%q\nsyms=%q", gotBytes59, gotSyms59)
+		}
+		gotBounded59 := formatReadSmartBoundedOutline("sample.txt", int64(len(data)), lines[:5], lines[16:], len(boundedHdr)+59, opts)
+		if gotBounded59 != boundedHdr {
+			t.Fatalf("expected bounded header-only at 59 remaining bytes, got %q", gotBounded59)
+		}
+
+		// 60 bytes remaining after header: head banner must be emitted (and tail skipped).
+		gotBytes60 := formatReadSmartOutlineFromBytes("sample.txt", data, len(lines), len(fullHdr)+60, opts)
+		gotSyms60 := formatReadSmartOutlineWithSymbols("sample.txt", text, lines, nil, false, len(data), len(fullHdr)+60, opts)
+		if gotBytes60 != gotSyms60 {
+			t.Fatalf("FromBytes vs WithSymbols mismatch at 60 bytes:\nbytes=%q\nsyms=%q", gotBytes60, gotSyms60)
+		}
+		if !strings.Contains(gotBytes60, "--- head (1..5) ---\n") {
+			t.Fatalf("expected head banner at 60 remaining bytes, got %q", gotBytes60)
+		}
+		if strings.Contains(gotBytes60, "--- tail ") {
+			t.Fatalf("expected no tail section at 60 remaining bytes, got %q", gotBytes60)
+		}
+
+		gotBounded60 := formatReadSmartBoundedOutline("sample.txt", int64(len(data)), lines[:5], lines[16:], len(boundedHdr)+60, opts)
+		if !strings.Contains(gotBounded60, "--- head (1..5) ---\n") {
+			t.Fatalf("expected bounded head banner at 60 remaining bytes, got %q", gotBounded60)
+		}
+		if strings.Contains(gotBounded60, "--- tail ") {
+			t.Fatalf("expected no bounded tail section at 60 remaining bytes, got %q", gotBounded60)
+		}
+	})
+
+	t.Run("tail_80_byte_guard", func(t *testing.T) {
+		// With HeadLines=0, head is skipped so remaining bytes after header directly test the 80-byte tail guard.
+		tailOnlyOpts := readSmartOptions{HeadLines: 0, TailLines: 4, Symbols: false}
+
+		gotBytes79 := formatReadSmartOutlineFromBytes("sample.txt", data, len(lines), len(fullHdr)+79, tailOnlyOpts)
+		gotSyms79 := formatReadSmartOutlineWithSymbols("sample.txt", text, lines, nil, false, len(data), len(fullHdr)+79, tailOnlyOpts)
+		if gotBytes79 != fullHdr || gotSyms79 != fullHdr {
+			t.Fatalf("expected no tail at 79 remaining bytes:\nbytes=%q\nsyms=%q", gotBytes79, gotSyms79)
+		}
+		gotBounded79 := formatReadSmartBoundedOutline("sample.txt", int64(len(data)), lines[:5], lines[16:], len(boundedHdr)+79, tailOnlyOpts)
+		if gotBounded79 != boundedHdr {
+			t.Fatalf("expected no bounded tail at 79 remaining bytes, got %q", gotBounded79)
+		}
+
+		gotBytes80 := formatReadSmartOutlineFromBytes("sample.txt", data, len(lines), len(fullHdr)+80, tailOnlyOpts)
+		gotSyms80 := formatReadSmartOutlineWithSymbols("sample.txt", text, lines, nil, false, len(data), len(fullHdr)+80, tailOnlyOpts)
+		if gotBytes80 != gotSyms80 {
+			t.Fatalf("FromBytes vs WithSymbols mismatch at 80 bytes:\nbytes=%q\nsyms=%q", gotBytes80, gotSyms80)
+		}
+		if !strings.Contains(gotBytes80, "--- tail (17..20) ---\n") || !strings.Contains(gotBytes80, "  17: item line 17 payload\n") {
+			t.Fatalf("expected numbered tail at 80 remaining bytes, got %q", gotBytes80)
+		}
+
+		gotBounded80 := formatReadSmartBoundedOutline("sample.txt", int64(len(data)), lines[:5], lines[16:], len(boundedHdr)+80, tailOnlyOpts)
+		if !strings.Contains(gotBounded80, "--- tail (last 4 lines) ---\n") {
+			t.Fatalf("expected bounded tail banner at 80 remaining bytes, got %q", gotBounded80)
+		}
+		if !strings.Contains(gotBounded80, "item line 17 payload\n") || strings.Contains(gotBounded80, "  17: item line 17 payload\n") {
+			t.Fatalf("expected unnumbered bounded tail lines at 80 remaining bytes, got %q", gotBounded80)
+		}
+	})
+
+	t.Run("bounded_outline_head_and_tail_split", func(t *testing.T) {
+		headLines := []string{"alpha", "beta", "gamma", "delta"}
+		tailLines := []string{"omega-1", "omega-2", "omega-3"}
+		got := formatReadSmartBoundedOutline("huge.log", 123456, headLines, tailLines, 500, readSmartOptions{HeadLines: 3, TailLines: 2})
+		want := "=== huge.log (123456 bytes) [outline — use fs.readFn/fs.readLines] ===\n" +
+			"--- head (1..3) ---\n" +
+			"   1: alpha\n" +
+			"   2: beta\n" +
+			"   3: gamma\n" +
+			"--- tail (last 2 lines) ---\n" +
+			"omega-2\n" +
+			"omega-3\n"
+		if got != want {
+			t.Fatalf("formatReadSmartBoundedOutline mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+		}
+	})
+
+	t.Run("from_bytes_and_with_symbols_parity_across_budgets", func(t *testing.T) {
+		optVariants := []readSmartOptions{
+			{HeadLines: 5, TailLines: 4, Symbols: false},
+			{HeadLines: 5, TailLines: 0, Symbols: false},
+			{HeadLines: 0, TailLines: 4, Symbols: false},
+			{HeadLines: 25, TailLines: 5, Symbols: false},
+		}
+		shares := []int{0, len(fullHdr), len(fullHdr) + 59, len(fullHdr) + 60, len(fullHdr) + 79, len(fullHdr) + 80, len(fullHdr) + 180, len(fullHdr) + 320, len(fullHdr) + 1000}
+		for _, opt := range optVariants {
+			for _, share := range shares {
+				gotBytes := formatReadSmartOutlineFromBytes("sample.txt", data, len(lines), share, opt)
+				gotSyms := formatReadSmartOutlineWithSymbols("sample.txt", text, lines, nil, false, len(data), share, opt)
+				if gotBytes != gotSyms {
+					t.Fatalf("parity mismatch for opts=%+v share=%d:\nbytes:\n%s\nsyms:\n%s", opt, share, gotBytes, gotSyms)
+				}
+			}
+		}
+	})
+}
+
 func BenchmarkFormatReadSmart(b *testing.B) {
 	largeLog5k := []readSmartEntry{
 		{Rel: "server.log", Data: makeSyntheticLinesData(5000, "2026-01-01T00:00:00Z INFO handler completed", true)},

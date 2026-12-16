@@ -1500,22 +1500,6 @@ func extractBoundedTailLines(tailBuf []byte, partialStart bool, maxLines int) []
 	return extractLastNLinesFromBytes(tailBuf, maxLines)
 }
 
-func appendBoundedNumberedLines(b *strings.Builder, lines []string, startIdx, endIdx, maxBytes int) {
-	if startIdx < 0 {
-		startIdx = 0
-	}
-	if endIdx > len(lines) {
-		endIdx = len(lines)
-	}
-	for i := startIdx; i < endIdx; i++ {
-		lineStr := fmt.Sprintf("%4d: %s\n", i+1, lines[i])
-		if maxBytes > 0 && b.Len()+len(lineStr) > maxBytes {
-			break
-		}
-		b.WriteString(lineStr)
-	}
-}
-
 func appendBoundedNumberedLinesAt(b *strings.Builder, lines []string, startLine, maxBytes int) {
 	for i, line := range lines {
 		lineStr := fmt.Sprintf("%4d: %s\n", startLine+i, line)
@@ -1537,26 +1521,45 @@ func appendBoundedUnnumberedLines(b *strings.Builder, lines []string, maxBytes i
 	}
 }
 
+func appendOutlineHeadAndTail(
+	b *strings.Builder,
+	share, headEnd int,
+	hasTail bool,
+	getHeadLines func() []string,
+	appendTail func(b *strings.Builder, share int),
+) {
+	headLimit := share
+	if hasTail && share > b.Len() {
+		headLimit = b.Len() + ((share-b.Len())*65)/100
+	}
+	if headEnd > 0 && share-b.Len() >= 60 {
+		fmt.Fprintf(b, "--- head (1..%d) ---\n", headEnd)
+		appendBoundedNumberedLinesAt(b, getHeadLines(), 1, headLimit)
+	}
+	if hasTail && share-b.Len() >= 80 && appendTail != nil {
+		appendTail(b, share)
+	}
+}
+
 func formatReadSmartBoundedOutline(rel string, byteSize int64, headLines, tailLines []string, share int, opts readSmartOptions) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "=== %s (%d bytes) [outline — use fs.readFn/fs.readLines] ===\n", rel, byteSize)
 
 	headEnd := min(opts.HeadLines, len(headLines))
 	hasTail := opts.TailLines > 0 && len(tailLines) > 0
-	headLimit := share
-	if hasTail && share > b.Len() {
-		headLimit = b.Len() + ((share-b.Len())*65)/100
-	}
-	if headEnd > 0 && share-b.Len() >= 60 {
-		fmt.Fprintf(&b, "--- head (1..%d) ---\n", headEnd)
-		appendBoundedNumberedLines(&b, headLines, 0, headEnd, headLimit)
-	}
-	if hasTail && share-b.Len() >= 80 {
-		tailCount := min(opts.TailLines, len(tailLines))
-		tailSlice := tailLines[len(tailLines)-tailCount:]
-		fmt.Fprintf(&b, "--- tail (last %d lines) ---\n", tailCount)
-		appendBoundedUnnumberedLines(&b, tailSlice, share)
-	}
+	appendOutlineHeadAndTail(
+		&b,
+		share,
+		headEnd,
+		hasTail,
+		func() []string { return headLines[:headEnd] },
+		func(b *strings.Builder, share int) {
+			tailCount := min(opts.TailLines, len(tailLines))
+			tailSlice := tailLines[len(tailLines)-tailCount:]
+			fmt.Fprintf(b, "--- tail (last %d lines) ---\n", tailCount)
+			appendBoundedUnnumberedLines(b, tailSlice, share)
+		},
+	)
 	return b.String()
 }
 
@@ -1566,23 +1569,21 @@ func formatReadSmartOutlineFromBytes(rel string, data []byte, lineCount, share i
 
 	headEnd := min(opts.HeadLines, lineCount)
 	hasTail := opts.TailLines > 0 && lineCount > headEnd
-	headLimit := share
-	if hasTail && share > b.Len() {
-		headLimit = b.Len() + ((share-b.Len())*65)/100
-	}
-	if headEnd > 0 && share-b.Len() >= 60 {
-		headLines := extractFirstNLinesFromBytes(data, headEnd)
-		fmt.Fprintf(&b, "--- head (1..%d) ---\n", headEnd)
-		appendBoundedNumberedLinesAt(&b, headLines, 1, headLimit)
-	}
-	if hasTail && share-b.Len() >= 80 {
-		tailStart := max(lineCount-opts.TailLines, headEnd)
-		if tailStart < lineCount {
-			tailLines := extractLastNLinesFromBytes(data, lineCount-tailStart)
-			fmt.Fprintf(&b, "--- tail (%d..%d) ---\n", tailStart+1, lineCount)
-			appendBoundedNumberedLinesAt(&b, tailLines, tailStart+1, share)
-		}
-	}
+	appendOutlineHeadAndTail(
+		&b,
+		share,
+		headEnd,
+		hasTail,
+		func() []string { return extractFirstNLinesFromBytes(data, headEnd) },
+		func(b *strings.Builder, share int) {
+			tailStart := max(lineCount-opts.TailLines, headEnd, 0)
+			if tailStart < lineCount {
+				tailLines := extractLastNLinesFromBytes(data, lineCount-tailStart)
+				fmt.Fprintf(b, "--- tail (%d..%d) ---\n", tailStart+1, lineCount)
+				appendBoundedNumberedLinesAt(b, tailLines, tailStart+1, share)
+			}
+		},
+	)
 	return b.String()
 }
 
@@ -1626,28 +1627,27 @@ func formatReadSmartOutlineWithSymbols(rel, text string, lines []string, precomp
 		if opts.HeadLines > 0 && share-b.Len() >= 120 {
 			headEnd := min(opts.HeadLines, len(lines))
 			fmt.Fprintf(&b, "--- head (1..%d) ---\n", headEnd)
-			appendBoundedNumberedLines(&b, lines, 0, headEnd, share)
+			appendBoundedNumberedLinesAt(&b, lines[:headEnd], 1, share)
 		}
 		return b.String()
 	}
 
 	headEnd := min(opts.HeadLines, len(lines))
 	hasTail := opts.TailLines > 0 && len(lines) > headEnd
-	headLimit := share
-	if hasTail && share > b.Len() {
-		headLimit = b.Len() + ((share-b.Len())*65)/100
-	}
-	if headEnd > 0 && share-b.Len() >= 60 {
-		fmt.Fprintf(&b, "--- head (1..%d) ---\n", headEnd)
-		appendBoundedNumberedLines(&b, lines, 0, headEnd, headLimit)
-	}
-	if hasTail && share-b.Len() >= 80 {
-		tailStart := max(len(lines)-opts.TailLines, headEnd)
-		if tailStart < len(lines) {
-			fmt.Fprintf(&b, "--- tail (%d..%d) ---\n", tailStart+1, len(lines))
-			appendBoundedNumberedLines(&b, lines, tailStart, len(lines), share)
-		}
-	}
+	appendOutlineHeadAndTail(
+		&b,
+		share,
+		headEnd,
+		hasTail,
+		func() []string { return lines[:headEnd] },
+		func(b *strings.Builder, share int) {
+			tailStart := max(len(lines)-opts.TailLines, headEnd, 0)
+			if tailStart < len(lines) {
+				fmt.Fprintf(b, "--- tail (%d..%d) ---\n", tailStart+1, len(lines))
+				appendBoundedNumberedLinesAt(b, lines[tailStart:], tailStart+1, share)
+			}
+		},
+	)
 	return b.String()
 }
 
