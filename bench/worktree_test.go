@@ -3,6 +3,7 @@ package bench
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -83,7 +84,7 @@ func TestCreateTempWorktreeIsolationAndCleanup(t *testing.T) {
 	// Idempotent second cleanup must not fail.
 	wt.Cleanup()
 
-	if _, err := os.Stat(wtPath); !os.IsNotExist(err) {
+	if _, err := os.Stat(wtPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected worktree dir %s to be deleted after cleanup", wtPath)
 	}
 	wtList, err := runGit(repo, "worktree", "list")

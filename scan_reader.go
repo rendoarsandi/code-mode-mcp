@@ -59,10 +59,7 @@ func readStreamForScanInto(r io.Reader, dst []byte, maxBytes int64, sizeHint int
 		}
 
 		if len(buf) == cap(buf) {
-			newCap := max(int64(cap(buf))*2, 512)
-			if newCap > maxRead {
-				newCap = maxRead
-			}
+			newCap := min(max(int64(cap(buf))*2, 512), maxRead)
 			next := make([]byte, len(buf), int(newCap))
 			copy(next, buf)
 			buf = next

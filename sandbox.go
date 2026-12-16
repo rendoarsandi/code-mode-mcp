@@ -1296,10 +1296,7 @@ func (s *sandbox) readSmartFiles(paths []string, opts readSmartOptions) (string,
 
 	shareHint := opts.MaxBytes
 	if n > 1 {
-		shareHint = max(opts.MaxBytes/n, 400)
-		if shareHint > opts.MaxBytes {
-			shareHint = opts.MaxBytes
-		}
+		shareHint = min(max(opts.MaxBytes/n, 400), opts.MaxBytes)
 	}
 
 	prep := make([]readSmartPrepared, n)

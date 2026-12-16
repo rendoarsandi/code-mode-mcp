@@ -1290,14 +1290,14 @@ func TestWorkspaceSearch_80BinaryFilesBeforeGoFiles(t *testing.T) {
 	binPayload := make([]byte, 1<<20)
 	copy(binPayload, []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d})
 	copy(binPayload[64:], []byte("UNIQUE_MATCH_TOKEN TargetSymbol CommonTarget"))
-	for i := 0; i < 80; i++ {
+	for i := range 80 {
 		p := filepath.Join(root, fmt.Sprintf("00_asset_%02d.bin", i))
 		if err := os.WriteFile(p, binPayload, 0644); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		src := fmt.Sprintf(`package pkg
 
 func TargetSymbol_%02d(x int) int {
@@ -1401,7 +1401,7 @@ func TestWorkspaceSearch_QuotaExhaustionPropagatesError(t *testing.T) {
 	if len(chunk) > maxScanFileBytes {
 		chunk = chunk[:maxScanFileBytes]
 	}
-	for i := 0; i < 35; i++ {
+	for i := range 35 {
 		p := filepath.Join(root, fmt.Sprintf("text_%02d.go", i))
 		if err := os.WriteFile(p, chunk, 0644); err != nil {
 			t.Fatal(err)
@@ -1440,7 +1440,7 @@ func makeMixedBinaryAndTextFixture(tb testing.TB, numBinaries, numGoFiles int) s
 	for i := 8; i < len(binData); i++ {
 		binData[i] = byte((i * 31) & 0xff)
 	}
-	for i := 0; i < numBinaries; i++ {
+	for i := range numBinaries {
 		p := filepath.Join(root, fmt.Sprintf("assets_bin_%02d.bin", i))
 		if err := os.WriteFile(p, binData, 0644); err != nil {
 			tb.Fatal(err)
@@ -1448,12 +1448,12 @@ func makeMixedBinaryAndTextFixture(tb testing.TB, numBinaries, numGoFiles int) s
 	}
 
 	var body strings.Builder
-	for line := 0; line < 60; line++ {
+	for line := range 60 {
 		fmt.Fprintf(&body, "\t// benchmark padding line %03d alpha beta gamma delta epsilon zeta\n", line)
 	}
 	pad := body.String()
 
-	for i := 0; i < numGoFiles; i++ {
+	for i := range numGoFiles {
 		src := fmt.Sprintf("package pkg\n\nfunc BenchTarget_%02d(x int) int {\n\t// MIXED_BENCH_NEEDLE_%02d\n%s\treturn x + %d\n}\n", i, i, pad, i)
 		p := filepath.Join(root, fmt.Sprintf("src_%02d.go", i))
 		if err := os.WriteFile(p, []byte(src), 0644); err != nil {
