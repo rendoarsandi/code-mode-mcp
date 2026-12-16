@@ -1586,10 +1586,6 @@ func formatReadSmartOutlineFromBytes(rel string, data []byte, lineCount, share i
 	return b.String()
 }
 
-func formatReadSmartOutline(rel, text string, lines []string, byteSize, share int, opts readSmartOptions) string {
-	return formatReadSmartOutlineWithSymbols(rel, text, lines, nil, false, byteSize, share, opts)
-}
-
 func formatReadSmartOutlineWithSymbols(rel, text string, lines []string, precomputedSyms []symbolInfo, symsReady bool, byteSize, share int, opts readSmartOptions) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "=== %s (%d lines, %d bytes) [outline — use fs.readFn/fs.readLines] ===\n", rel, len(lines), byteSize)
@@ -1760,41 +1756,4 @@ func appendReadSmartSection(b *strings.Builder, p readSmartPrepared, share int, 
 		b.WriteByte('\n')
 	}
 	return len(sec)
-}
-
-// formatReadSmart formats small files with full 1-based numbered lines and automatically
-// switches large or budget-exceeding files to symbol/head/tail outlines within MaxBytes.
-func formatReadSmart(entries []readSmartEntry, opts readSmartOptions) string {
-	opts = normalizeReadSmartOptions(opts)
-	if len(entries) == 0 {
-		return ""
-	}
-
-	prep := make([]readSmartPrepared, len(entries))
-	allSmall := true
-	totalFullBytes := 0
-	for i, e := range entries {
-		p, fullBytes := prepareReadSmartEntry(e, opts)
-		if !p.isSmall {
-			allSmall = false
-		}
-		prep[i] = p
-		totalFullBytes += fullBytes
-	}
-
-	if allSmall && totalFullBytes <= opts.MaxBytes {
-		return formatReadSmartFull(prep, totalFullBytes)
-	}
-
-	var b strings.Builder
-	remaining := opts.MaxBytes
-	for i, p := range prep {
-		if p.entry.Missing {
-			remaining -= appendReadSmartSection(&b, p, 0, opts)
-			continue
-		}
-		share := computeReadSmartShare(remaining, len(prep), i)
-		remaining -= appendReadSmartSection(&b, p, share, opts)
-	}
-	return strings.TrimRight(b.String(), "\n")
 }

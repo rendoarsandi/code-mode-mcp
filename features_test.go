@@ -1354,7 +1354,7 @@ func eagerFormatReadSmartReference(entries []readSmartEntry, opts readSmartOptio
 			continue
 		}
 
-		sec := formatReadSmartOutline(p.entry.Rel, string(p.entry.Data), p.lines, len(p.entry.Data), share, opts)
+		sec := formatReadSmartOutlineWithSymbols(p.entry.Rel, string(p.entry.Data), p.lines, nil, false, len(p.entry.Data), share, opts)
 		b.WriteString(sec)
 		if !strings.HasSuffix(sec, "\n") {
 			b.WriteByte('\n')
@@ -1515,48 +1515,97 @@ func TestFormatReadSmartDeferredNumberingEquivalence(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := formatReadSmart(tc.entries, tc.opts)
+			dir := t.TempDir()
+			realRoot, err := filepath.EvalSymlinks(dir)
+			if err != nil {
+				realRoot = dir
+			}
+			sb := &sandbox{
+				root:            dir,
+				realRoot:        realRoot,
+				originals:       make(map[string]origFileSnap),
+				absByRel:        make(map[string]string),
+				committedOnDisk: make(map[string]bool),
+				staged:          make(map[string][]byte, len(tc.entries)),
+				ledger:          newExecLedger(),
+			}
+			paths := make([]string, len(tc.entries))
+			for i, e := range tc.entries {
+				paths[i] = e.Rel
+				if !e.Missing {
+					sb.staged[filepath.Join(realRoot, filepath.FromSlash(e.Rel))] = e.Data
+				}
+			}
+			opts := tc.opts
+			opts.Optional = true
+			got, err := sb.readSmartFiles(paths, opts)
+			if err != nil {
+				t.Fatalf("readSmartFiles failed for %s: %v", tc.name, err)
+			}
 			want := eagerFormatReadSmartReference(tc.entries, tc.opts)
 			if got != want {
-				t.Fatalf("formatReadSmart mismatch for %s (got %d bytes, want %d bytes)", tc.name, len(got), len(want))
+				t.Fatalf("readSmartFiles mismatch for %s (got %d bytes, want %d bytes)", tc.name, len(got), len(want))
 			}
 		})
 	}
 }
 
 func BenchmarkFormatReadSmart(b *testing.B) {
-	largeLog5k := []readSmartEntry{
-		{Rel: "server.log", Data: makeSyntheticLinesData(5000, "2026-01-01T00:00:00Z INFO handler completed", true)},
+	dir := b.TempDir()
+	realRoot, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		realRoot = dir
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "pkg"), 0755); err != nil {
+		b.Fatal(err)
 	}
 
-	mixedBatch := make([]readSmartEntry, 0, 10)
+	largeLogPaths := []string{"server.log"}
+	largeLogStaged := map[string][]byte{
+		filepath.Join(realRoot, "server.log"): makeSyntheticLinesData(5000, "2026-01-01T00:00:00Z INFO handler completed", true),
+	}
+
+	mixedPaths := make([]string, 0, 10)
+	mixedStaged := make(map[string][]byte, 10)
 	for i := range 5 {
-		mixedBatch = append(mixedBatch, readSmartEntry{
-			Rel:  fmt.Sprintf("pkg/small_%d.go", i),
-			Data: makeSyntheticGoData(6),
-		})
+		rel := fmt.Sprintf("pkg/small_%d.go", i)
+		mixedPaths = append(mixedPaths, rel)
+		mixedStaged[filepath.Join(realRoot, filepath.FromSlash(rel))] = makeSyntheticGoData(6)
 	}
 	for i := range 5 {
-		mixedBatch = append(mixedBatch, readSmartEntry{
-			Rel:  fmt.Sprintf("pkg/large_%d.go", i),
-			Data: makeSyntheticGoData(150),
-		})
+		rel := fmt.Sprintf("pkg/large_%d.go", i)
+		mixedPaths = append(mixedPaths, rel)
+		mixedStaged[filepath.Join(realRoot, filepath.FromSlash(rel))] = makeSyntheticGoData(150)
 	}
 
 	opts := readSmartOptions{MaxLines: 250, MaxBytes: 8200}
 
-	b.Run("LargeSingleFile5000Lines", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			_ = formatReadSmart(largeLog5k, opts)
+	runBench := func(b *testing.B, paths []string, staged map[string][]byte) {
+		sb := &sandbox{
+			root:            dir,
+			realRoot:        realRoot,
+			originals:       make(map[string]origFileSnap),
+			absByRel:        make(map[string]string),
+			committedOnDisk: make(map[string]bool),
+			staged:          staged,
+			ledger:          newExecLedger(),
 		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			sb.ledger = newExecLedger()
+			if _, err := sb.readSmartFiles(paths, opts); err != nil {
+				b.Fatalf("readSmartFiles failed: %v", err)
+			}
+		}
+	}
+
+	b.Run("LargeSingleFile5000Lines", func(b *testing.B) {
+		runBench(b, largeLogPaths, largeLogStaged)
 	})
 
 	b.Run("MixedBatch10GoFiles", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			_ = formatReadSmart(mixedBatch, opts)
-		}
+		runBench(b, mixedPaths, mixedStaged)
 	})
 }
 
