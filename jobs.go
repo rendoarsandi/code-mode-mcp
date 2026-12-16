@@ -20,9 +20,10 @@ import (
 )
 
 const (
-	maxShellCallsPerExec = 40
-	maxReadBytesPerExec  = 64 << 20 // 64 MiB per invocation
-	maxConcurrentJobs    = 8
+	maxShellCallsPerExec    = 40
+	maxReadBytesPerExec     = 64 << 20 // 64 MiB per invocation
+	maxStatScanBytesPerExec = 64 << 20 // 64 MiB per invocation for fs.stat line counting
+	maxConcurrentJobs       = 8
 	maxRetainedJobs      = 32
 	maxJobOutputBytes    = 2 << 20  // 2 MiB per job stream
 	maxGitStderrBytes    = 64 << 10 // 64 KiB for git stderr messages
@@ -44,6 +45,7 @@ type execLedger struct {
 	mu             sync.Mutex
 	shellCalls     int
 	fileReadBytes  int64
+	statScanBytes  int64
 	failedChecks   []failedCheckEntry
 	completedSteps []string
 }
@@ -96,6 +98,40 @@ func (l *execLedger) recordReadBytes(n int64) error {
 	l.fileReadBytes += n
 	if l.fileReadBytes > maxReadBytesPerExec {
 		return readQuotaExceededError()
+	}
+	return nil
+}
+
+var errStatScanQuotaExceeded = errors.New("stat line-scan byte quota exceeded")
+
+func (l *execLedger) remainingStatScanBytes() int64 {
+	if l == nil {
+		return maxStatScanBytesPerExec
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	rem := maxStatScanBytesPerExec - l.statScanBytes
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+func (l *execLedger) recordStatScanBytes(n int64) error {
+	if n <= 0 {
+		return nil
+	}
+	if l == nil {
+		if n > maxStatScanBytesPerExec {
+			return errStatScanQuotaExceeded
+		}
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.statScanBytes += n
+	if l.statScanBytes > maxStatScanBytesPerExec {
+		return errStatScanQuotaExceeded
 	}
 	return nil
 }
