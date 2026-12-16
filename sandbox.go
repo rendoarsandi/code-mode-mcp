@@ -327,38 +327,33 @@ type globalWorkspaceCommonDirEntry struct {
 	createdAt time.Time
 }
 
-type globalWorkspaceCommonDirCache struct {
-	mu    sync.Mutex
-	cap   int
-	ttl   time.Duration
-	now   func() time.Time
-	items map[workspaceCommonDirCacheKey]globalWorkspaceCommonDirEntry
-	order []workspaceCommonDirCacheKey // oldest/LRU at index 0, most-recently-used at end
-	hits  int64
-	puts  int64
-}
-
-func newGlobalWorkspaceCommonDirCache(capacity int, ttl time.Duration) *globalWorkspaceCommonDirCache {
-	if capacity <= 0 {
-		capacity = maxGlobalWorkspaceCommonDirCacheEntries
-	}
-	return &globalWorkspaceCommonDirCache{
-		cap:   capacity,
-		ttl:   ttl,
-		now:   time.Now,
-		items: make(map[workspaceCommonDirCacheKey]globalWorkspaceCommonDirEntry, capacity),
-		order: make([]workspaceCommonDirCacheKey, 0, capacity),
-	}
-}
-
-func (c *globalWorkspaceCommonDirCache) currentTime() time.Time {
-	if c.now != nil {
-		return c.now()
+func currentClockTime(now func() time.Time) time.Time {
+	if now != nil {
+		return now()
 	}
 	return time.Now()
 }
 
-func (c *globalWorkspaceCommonDirCache) moveToBackLocked(key workspaceCommonDirCacheKey) {
+type sliceLRUCache[K comparable, V any] struct {
+	cap   int
+	items map[K]V
+	order []K // oldest/LRU at index 0, most-recently-used at end
+}
+
+func newSliceLRUCache[K comparable, V any](capacity int) sliceLRUCache[K, V] {
+	return sliceLRUCache[K, V]{
+		cap:   capacity,
+		items: make(map[K]V, capacity),
+		order: make([]K, 0, capacity),
+	}
+}
+
+func (c *sliceLRUCache[K, V]) getLocked(key K) (V, bool) {
+	v, ok := c.items[key]
+	return v, ok
+}
+
+func (c *sliceLRUCache[K, V]) moveToBackLocked(key K) {
 	idx := slices.Index(c.order, key)
 	if idx < 0 || idx == len(c.order)-1 {
 		return
@@ -367,29 +362,97 @@ func (c *globalWorkspaceCommonDirCache) moveToBackLocked(key workspaceCommonDirC
 	c.order[len(c.order)-1] = key
 }
 
-func (c *globalWorkspaceCommonDirCache) removeOrderLocked(key workspaceCommonDirCacheKey) {
+func (c *sliceLRUCache[K, V]) deleteLocked(key K) {
+	delete(c.items, key)
 	idx := slices.Index(c.order, key)
 	if idx < 0 {
 		return
 	}
+	var zero K
 	copy(c.order[idx:], c.order[idx+1:])
-	c.order[len(c.order)-1] = workspaceCommonDirCacheKey{}
+	c.order[len(c.order)-1] = zero
 	c.order = c.order[:len(c.order)-1]
+}
+
+func (c *sliceLRUCache[K, V]) putLocked(key K, val V) int64 {
+	if _, exists := c.items[key]; exists {
+		c.items[key] = val
+		c.moveToBackLocked(key)
+		return 0
+	}
+	c.items[key] = val
+	c.order = append(c.order, key)
+	var evicted int64
+	var zero K
+	for len(c.order) > c.cap {
+		evict := c.order[0]
+		copy(c.order, c.order[1:])
+		c.order[len(c.order)-1] = zero
+		c.order = c.order[:len(c.order)-1]
+		delete(c.items, evict)
+		evicted++
+	}
+	return evicted
+}
+
+func (c *sliceLRUCache[K, V]) deleteFuncLocked(shouldDelete func(K) bool) {
+	if len(c.items) == 0 {
+		return
+	}
+	kept := c.order[:0]
+	for _, k := range c.order {
+		if shouldDelete(k) {
+			delete(c.items, k)
+			continue
+		}
+		kept = append(kept, k)
+	}
+	clear(c.order[len(kept):])
+	c.order = kept
+}
+
+func (c *sliceLRUCache[K, V]) lenLocked() int {
+	return len(c.items)
+}
+
+func (c *sliceLRUCache[K, V]) resetLocked() {
+	clear(c.items)
+	clear(c.order)
+	c.order = c.order[:0]
+}
+
+type globalWorkspaceCommonDirCache struct {
+	mu   sync.Mutex
+	ttl  time.Duration
+	now  func() time.Time
+	lru  sliceLRUCache[workspaceCommonDirCacheKey, globalWorkspaceCommonDirEntry]
+	hits int64
+	puts int64
+}
+
+func newGlobalWorkspaceCommonDirCache(capacity int, ttl time.Duration) *globalWorkspaceCommonDirCache {
+	if capacity <= 0 {
+		capacity = maxGlobalWorkspaceCommonDirCacheEntries
+	}
+	return &globalWorkspaceCommonDirCache{
+		ttl: ttl,
+		now: time.Now,
+		lru: newSliceLRUCache[workspaceCommonDirCacheKey, globalWorkspaceCommonDirEntry](capacity),
+	}
 }
 
 func (c *globalWorkspaceCommonDirCache) get(key workspaceCommonDirCacheKey) (workspaceCommonDirCache, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	entry, ok := c.items[key]
+	entry, ok := c.lru.getLocked(key)
 	if !ok {
 		return workspaceCommonDirCache{}, false
 	}
-	if c.ttl > 0 && c.currentTime().Sub(entry.createdAt) >= c.ttl {
-		delete(c.items, key)
-		c.removeOrderLocked(key)
+	if c.ttl > 0 && currentClockTime(c.now).Sub(entry.createdAt) >= c.ttl {
+		c.lru.deleteLocked(key)
 		return workspaceCommonDirCache{}, false
 	}
-	c.moveToBackLocked(key)
+	c.lru.moveToBackLocked(key)
 	c.hits++
 	return entry.result, true
 }
@@ -397,23 +460,8 @@ func (c *globalWorkspaceCommonDirCache) get(key workspaceCommonDirCacheKey) (wor
 func (c *globalWorkspaceCommonDirCache) put(key workspaceCommonDirCacheKey, res workspaceCommonDirCache) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := c.currentTime()
-	if _, exists := c.items[key]; exists {
-		c.items[key] = globalWorkspaceCommonDirEntry{result: res, createdAt: now}
-		c.moveToBackLocked(key)
-		c.puts++
-		return
-	}
-	c.items[key] = globalWorkspaceCommonDirEntry{result: res, createdAt: now}
-	c.order = append(c.order, key)
+	c.lru.putLocked(key, globalWorkspaceCommonDirEntry{result: res, createdAt: currentClockTime(c.now)})
 	c.puts++
-	for len(c.order) > c.cap {
-		evict := c.order[0]
-		copy(c.order, c.order[1:])
-		c.order[len(c.order)-1] = workspaceCommonDirCacheKey{}
-		c.order = c.order[:len(c.order)-1]
-		delete(c.items, evict)
-	}
 }
 
 func (c *globalWorkspaceCommonDirCache) invalidateRoot(root string) {
@@ -423,34 +471,21 @@ func (c *globalWorkspaceCommonDirCache) invalidateRoot(root string) {
 	cleanRoot := filepath.Clean(root)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.items) == 0 {
-		return
-	}
-	kept := c.order[:0]
-	for _, k := range c.order {
-		if k.root == cleanRoot || safepath.IsWithinRoot(cleanRoot, k.root) || safepath.IsWithinRoot(k.root, cleanRoot) {
-			delete(c.items, k)
-			continue
-		}
-		kept = append(kept, k)
-	}
-	for i := len(kept); i < len(c.order); i++ {
-		c.order[i] = workspaceCommonDirCacheKey{}
-	}
-	c.order = kept
+	c.lru.deleteFuncLocked(func(k workspaceCommonDirCacheKey) bool {
+		return pathsOverlap(cleanRoot, k.root)
+	})
 }
 
 func (c *globalWorkspaceCommonDirCache) stats() (hits, puts int64, size int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.hits, c.puts, len(c.items)
+	return c.hits, c.puts, c.lru.lenLocked()
 }
 
 func (c *globalWorkspaceCommonDirCache) reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	clear(c.items)
-	c.order = c.order[:0]
+	c.lru.resetLocked()
 	c.hits = 0
 	c.puts = 0
 }
@@ -681,12 +716,10 @@ type globalGitValidationCacheEntry struct {
 
 type globalGitValidationCache struct {
 	mu          sync.Mutex
-	cap         int
 	guardWindow time.Duration
 	maxPaths    int
 	now         func() time.Time
-	items       map[gitValidationCacheKey]globalGitValidationCacheEntry
-	order       []gitValidationCacheKey // oldest/LRU at index 0, most-recently-used at end
+	lru         sliceLRUCache[gitValidationCacheKey, globalGitValidationCacheEntry]
 	hits        int64
 	misses      int64
 	puts        int64
@@ -698,39 +731,11 @@ func newGlobalGitValidationCache(capacity int, guardWindow time.Duration) *globa
 		capacity = maxGlobalGitValidationCacheEntries
 	}
 	return &globalGitValidationCache{
-		cap:         capacity,
 		guardWindow: guardWindow,
 		maxPaths:    maxGlobalGitValidationFingerprintPaths,
 		now:         time.Now,
-		items:       make(map[gitValidationCacheKey]globalGitValidationCacheEntry, capacity),
-		order:       make([]gitValidationCacheKey, 0, capacity),
+		lru:         newSliceLRUCache[gitValidationCacheKey, globalGitValidationCacheEntry](capacity),
 	}
-}
-
-func (c *globalGitValidationCache) currentTime() time.Time {
-	if c.now != nil {
-		return c.now()
-	}
-	return time.Now()
-}
-
-func (c *globalGitValidationCache) moveToBackLocked(key gitValidationCacheKey) {
-	idx := slices.Index(c.order, key)
-	if idx < 0 || idx == len(c.order)-1 {
-		return
-	}
-	copy(c.order[idx:], c.order[idx+1:])
-	c.order[len(c.order)-1] = key
-}
-
-func (c *globalGitValidationCache) removeOrderLocked(key gitValidationCacheKey) {
-	idx := slices.Index(c.order, key)
-	if idx < 0 {
-		return
-	}
-	copy(c.order[idx:], c.order[idx+1:])
-	c.order[len(c.order)-1] = gitValidationCacheKey{}
-	c.order = c.order[:len(c.order)-1]
 }
 
 func (c *globalGitValidationCache) maxFingerprintPaths() int {
@@ -744,21 +749,20 @@ func (c *globalGitValidationCache) maxFingerprintPaths() int {
 
 func (c *globalGitValidationCache) getVerified(key gitValidationCacheKey) ([]gitConfigOverride, bool) {
 	c.mu.Lock()
-	entry, ok := c.items[key]
+	entry, ok := c.lru.getLocked(key)
 	if !ok {
 		c.misses++
 		c.mu.Unlock()
 		return nil, false
 	}
-	now := c.currentTime()
+	now := currentClockTime(c.now)
 	guardWindow := c.guardWindow
 	c.mu.Unlock()
 
 	if !entry.fingerprint.verify(now, guardWindow) {
 		c.mu.Lock()
-		if cur, exists := c.items[key]; exists && cur.fingerprint == entry.fingerprint {
-			delete(c.items, key)
-			c.removeOrderLocked(key)
+		if cur, exists := c.lru.getLocked(key); exists && cur.fingerprint == entry.fingerprint {
+			c.lru.deleteLocked(key)
 		}
 		c.misses++
 		c.mu.Unlock()
@@ -766,8 +770,8 @@ func (c *globalGitValidationCache) getVerified(key gitValidationCacheKey) ([]git
 	}
 
 	c.mu.Lock()
-	if cur, exists := c.items[key]; exists && cur.fingerprint == entry.fingerprint {
-		c.moveToBackLocked(key)
+	if cur, exists := c.lru.getLocked(key); exists && cur.fingerprint == entry.fingerprint {
+		c.lru.moveToBackLocked(key)
 	}
 	c.hits++
 	c.mu.Unlock()
@@ -777,7 +781,7 @@ func (c *globalGitValidationCache) getVerified(key gitValidationCacheKey) ([]git
 func (c *globalGitValidationCache) put(key gitValidationCacheKey, overrides []gitConfigOverride, fp *gitValidationFingerprint) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := c.currentTime()
+	now := currentClockTime(c.now)
 	if !fp.cacheable(now, c.guardWindow) {
 		return false
 	}
@@ -785,23 +789,8 @@ func (c *globalGitValidationCache) put(key gitValidationCacheKey, overrides []gi
 		overrides:   cloneGitConfigOverrides(overrides),
 		fingerprint: fp,
 	}
-	if _, exists := c.items[key]; exists {
-		c.items[key] = entry
-		c.moveToBackLocked(key)
-		c.puts++
-		return true
-	}
-	c.items[key] = entry
-	c.order = append(c.order, key)
+	c.evictions += c.lru.putLocked(key, entry)
 	c.puts++
-	for len(c.order) > c.cap {
-		evict := c.order[0]
-		copy(c.order, c.order[1:])
-		c.order[len(c.order)-1] = gitValidationCacheKey{}
-		c.order = c.order[:len(c.order)-1]
-		delete(c.items, evict)
-		c.evictions++
-	}
 	return true
 }
 
@@ -819,34 +808,21 @@ func (c *globalGitValidationCache) invalidateRoot(root string) {
 	cleanRoot := filepath.Clean(root)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.items) == 0 {
-		return
-	}
-	kept := c.order[:0]
-	for _, k := range c.order {
-		if pathsOverlap(cleanRoot, k.root) || pathsOverlap(cleanRoot, k.boundaryRoot) {
-			delete(c.items, k)
-			continue
-		}
-		kept = append(kept, k)
-	}
-	for i := len(kept); i < len(c.order); i++ {
-		c.order[i] = gitValidationCacheKey{}
-	}
-	c.order = kept
+	c.lru.deleteFuncLocked(func(k gitValidationCacheKey) bool {
+		return pathsOverlap(cleanRoot, k.root) || pathsOverlap(cleanRoot, k.boundaryRoot)
+	})
 }
 
 func (c *globalGitValidationCache) stats() (hits, misses, puts int64, size int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.hits, c.misses, c.puts, len(c.items)
+	return c.hits, c.misses, c.puts, c.lru.lenLocked()
 }
 
 func (c *globalGitValidationCache) reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	clear(c.items)
-	c.order = c.order[:0]
+	c.lru.resetLocked()
 	c.hits = 0
 	c.misses = 0
 	c.puts = 0
@@ -1559,49 +1535,29 @@ func (s *sandbox) readCachedGitCommonDirFile(cleanDir string) ([]byte, bool) {
 	return data, ok
 }
 
+func invalidateCanonicalAndCleanRoots(invalidate func(string), dirs ...string) {
+	for _, d := range dirs {
+		if d == "" {
+			continue
+		}
+		if canonDir, err := safepath.ResolveCanonicalPath(d); err == nil {
+			invalidate(canonDir)
+		}
+		invalidate(filepath.Clean(d))
+	}
+}
+
 func (s *sandbox) invalidateGlobalWorkspaceCommonDirCache(hintDirs ...string) {
 	if s.workspaceCommonDirs != nil && s.workspaceCommonDirs.root != "" {
 		globalWorkspaceCommonDirs.invalidateRoot(s.workspaceCommonDirs.root)
 	}
-	if boundaryRoot := s.gitBoundaryRoot(); boundaryRoot != "" {
-		if canonRoot, err := safepath.ResolveCanonicalPath(boundaryRoot); err == nil {
-			globalWorkspaceCommonDirs.invalidateRoot(canonRoot)
-		}
-		globalWorkspaceCommonDirs.invalidateRoot(filepath.Clean(boundaryRoot))
-	}
-	for _, d := range hintDirs {
-		if d == "" {
-			continue
-		}
-		if canonDir, err := safepath.ResolveCanonicalPath(d); err == nil {
-			globalWorkspaceCommonDirs.invalidateRoot(canonDir)
-		}
-		globalWorkspaceCommonDirs.invalidateRoot(filepath.Clean(d))
-	}
+	invalidateCanonicalAndCleanRoots(globalWorkspaceCommonDirs.invalidateRoot, s.gitBoundaryRoot())
+	invalidateCanonicalAndCleanRoots(globalWorkspaceCommonDirs.invalidateRoot, hintDirs...)
 }
 
 func (s *sandbox) invalidateGlobalGitValidationCache(hintDirs ...string) {
-	if s.root != "" {
-		if canonRoot, err := safepath.ResolveCanonicalPath(s.root); err == nil {
-			globalGitValidation.invalidateRoot(canonRoot)
-		}
-		globalGitValidation.invalidateRoot(filepath.Clean(s.root))
-	}
-	if boundaryRoot := s.gitBoundaryRoot(); boundaryRoot != "" {
-		if canonRoot, err := safepath.ResolveCanonicalPath(boundaryRoot); err == nil {
-			globalGitValidation.invalidateRoot(canonRoot)
-		}
-		globalGitValidation.invalidateRoot(filepath.Clean(boundaryRoot))
-	}
-	for _, d := range hintDirs {
-		if d == "" {
-			continue
-		}
-		if canonDir, err := safepath.ResolveCanonicalPath(d); err == nil {
-			globalGitValidation.invalidateRoot(canonDir)
-		}
-		globalGitValidation.invalidateRoot(filepath.Clean(d))
-	}
+	invalidateCanonicalAndCleanRoots(globalGitValidation.invalidateRoot, s.root, s.gitBoundaryRoot())
+	invalidateCanonicalAndCleanRoots(globalGitValidation.invalidateRoot, hintDirs...)
 }
 
 func (s *sandbox) invalidateCommonDirCacheForPath(path string) {
