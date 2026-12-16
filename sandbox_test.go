@@ -5226,46 +5226,308 @@ func ageGitRepoTimestamps(tb testing.TB, repoRoot string, age time.Duration) {
 }
 
 func TestGlobalGitValidationCacheCrossTurnHit(t *testing.T) {
-	globalGitValidation.reset()
-	t.Cleanup(globalGitValidation.reset)
-
 	ws := makeGitRepoWithLooseObjects(t, 512)
 	ageGitRepoTimestamps(t, ws, 10*time.Second)
 
-	res1 := runCodeExec(ExecRequest{
-		Cwd:            ws,
-		ConfiguredRoot: ws,
-		ReadOnly:       true,
-		Code:           `git.status();`,
-	})
-	if res1.Error != "" {
-		t.Fatalf("turn 1 git.status failed: %s", res1.Error)
+	for _, tc := range []struct {
+		name     string
+		readOnly bool
+	}{
+		{name: "code_read", readOnly: true},
+		{name: "default_code_exec", readOnly: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			globalGitValidation.reset()
+			t.Cleanup(globalGitValidation.reset)
+
+			res1 := runCodeExec(ExecRequest{
+				Cwd:            ws,
+				ConfiguredRoot: ws,
+				ReadOnly:       tc.readOnly,
+				Code:           `git.status();`,
+			})
+			if res1.Error != "" {
+				t.Fatalf("turn 1 git.status failed: %s", res1.Error)
+			}
+			hits, misses, puts, size := globalGitValidation.stats()
+			if hits != 0 || misses != 1 || puts != 1 || size != 1 {
+				t.Fatalf("after turn 1 expected hits=0 misses=1 puts=1 size=1, got hits=%d misses=%d puts=%d size=%d", hits, misses, puts, size)
+			}
+
+			for turn, code := range []string{
+				`git.status();`,
+				`git.diff({stat: true});`,
+				`git.log(5);`,
+				`git.show("HEAD", {stat: true});`,
+			} {
+				res := runCodeExec(ExecRequest{
+					Cwd:            ws,
+					ConfiguredRoot: ws,
+					ReadOnly:       tc.readOnly,
+					Code:           code,
+				})
+				if res.Error != "" {
+					t.Fatalf("warm turn %d (%s) failed: %s", turn+2, code, res.Error)
+				}
+			}
+			hits, misses, puts, size = globalGitValidation.stats()
+			if hits != 4 || misses != 1 || puts != 1 || size != 1 {
+				t.Fatalf("after 4 warm turns expected hits=4 misses=1 puts=1 size=1, got hits=%d misses=%d puts=%d size=%d", hits, misses, puts, size)
+			}
+		})
 	}
-	hits, misses, puts, size := globalGitValidation.stats()
-	if hits != 0 || misses != 1 || puts != 1 || size != 1 {
-		t.Fatalf("after turn 1 expected hits=0 misses=1 puts=1 size=1, got hits=%d misses=%d puts=%d size=%d", hits, misses, puts, size)
+}
+
+func TestDefaultCodeExecPreservesWorkspaceCommonDirCacheOnRead(t *testing.T) {
+	globalWorkspaceCommonDirs.reset()
+	t.Cleanup(globalWorkspaceCommonDirs.reset)
+
+	ws := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ws, "app"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "app", "config"), []byte("v=0\n"), 0644); err != nil {
+		t.Fatal(err)
 	}
 
-	for turn, code := range []string{
-		`git.status();`,
-		`git.diff({stat: true});`,
-		`git.log(5);`,
-		`git.show("HEAD", {stat: true});`,
-	} {
+	// Populate globalWorkspaceCommonDirs via a non-shell config write.
+	allowFalse := false
+	resSeed := runCodeExec(ExecRequest{
+		Cwd:            ws,
+		ConfiguredRoot: ws,
+		AllowShell:     &allowFalse,
+		Code:           `fs.write("app/config", "v=1\n")`,
+	})
+	if resSeed.Error != "" {
+		t.Fatalf("seed app/config write failed: %s", resSeed.Error)
+	}
+	_, puts, size := globalWorkspaceCommonDirs.stats()
+	if puts != 1 || size != 1 {
+		t.Fatalf("expected globalWorkspaceCommonDirs puts=1 size=1 after seed, got puts=%d size=%d", puts, size)
+	}
+
+	// A read-only fs.read() through default code_exec (ReadOnly=false, AllowShell=nil)
+	// must keep globalWorkspaceCommonDirs intact.
+	resRead := runCodeExec(ExecRequest{
+		Cwd:            ws,
+		ConfiguredRoot: ws,
+		Code:           `fs.read("app/config")`,
+	})
+	if resRead.Error != "" {
+		t.Fatalf("default code_exec fs.read failed: %s", resRead.Error)
+	}
+	_, _, size = globalWorkspaceCommonDirs.stats()
+	if size != 1 {
+		t.Fatalf("expected globalWorkspaceCommonDirs size=1 after default code_exec fs.read, got size=%d", size)
+	}
+}
+
+func TestWorkspaceCommonDirCacheGuardedByRunningJobs(t *testing.T) {
+	globalWorkspaceCommonDirs.reset()
+	globalGitValidation.reset()
+	t.Cleanup(func() {
+		globalWorkspaceCommonDirs.reset()
+		globalGitValidation.reset()
+	})
+
+	ws := makeGitRepoWithLooseObjects(t, 8)
+	ageGitRepoTimestamps(t, ws, 10*time.Second)
+
+	// Warm both global caches first.
+	sbWarm := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
+	_ = sbWarm.scanWorkspaceCommonDirs(ws)
+	if _, err := sbWarm.getValidatedGitConfigOverrides(ws); err != nil {
+		t.Fatalf("warm git validation failed: %v", err)
+	}
+	_, _, commonSize := globalWorkspaceCommonDirs.stats()
+	_, _, _, gitSize := globalGitValidation.stats()
+	if commonSize != 1 || gitSize != 1 {
+		t.Fatalf("expected both global caches warmed (1, 1), got common=%d git=%d", commonSize, gitSize)
+	}
+
+	// Start a background job directly via globalJobs.
+	job, err := globalJobs.Spawn(ws, "sleep 30", "")
+	if err != nil {
+		t.Fatalf("spawn background job failed: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = globalJobs.Kill(job.id)
+		<-job.done
+	})
+
+	// While a background job is running, scanWorkspaceCommonDirs must neither hit nor put global cache.
+	hitsBefore, putsBefore, _ := globalWorkspaceCommonDirs.stats()
+	sbDuring := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
+	_ = sbDuring.scanWorkspaceCommonDirs(ws)
+	hitsAfter, putsAfter, _ := globalWorkspaceCommonDirs.stats()
+	if hitsAfter != hitsBefore || putsAfter != putsBefore {
+		t.Fatalf("expected scanWorkspaceCommonDirs to bypass global cache while job running, hits %d->%d puts %d->%d", hitsBefore, hitsAfter, putsBefore, putsAfter)
+	}
+
+	// A non-shell default code_exec turn while a background job is running must still evict both caches on exit.
+	res := runCodeExec(ExecRequest{
+		Cwd:            ws,
+		ConfiguredRoot: ws,
+		Code:           `fs.read("README.md")`,
+	})
+	if res.Error != "" {
+		t.Fatalf("fs.read during running job failed: %s", res.Error)
+	}
+	_, _, commonSize = globalWorkspaceCommonDirs.stats()
+	_, _, _, gitSize = globalGitValidation.stats()
+	if commonSize != 0 || gitSize != 0 {
+		t.Fatalf("expected both global caches evicted on exit while job running, got common=%d git=%d", commonSize, gitSize)
+	}
+}
+
+func TestDefaultCodeExecShellMethodsInvalidateGlobalCaches(t *testing.T) {
+	ws := makeGitRepoWithLooseObjects(t, 8)
+	ageGitRepoTimestamps(t, ws, 10*time.Second)
+
+	warmBothCaches := func(t *testing.T) {
+		t.Helper()
+		globalGitValidation.reset()
+		globalWorkspaceCommonDirs.reset()
+
+		sb := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
+		_ = sb.scanWorkspaceCommonDirs(ws)
+		if _, err := sb.getValidatedGitConfigOverrides(ws); err != nil {
+			t.Fatalf("warm git validation failed: %v", err)
+		}
+		_, _, commonSize := globalWorkspaceCommonDirs.stats()
+		_, _, _, gitSize := globalGitValidation.stats()
+		if commonSize != 1 || gitSize != 1 {
+			t.Fatalf("expected both caches warmed (1, 1), got common=%d git=%d", commonSize, gitSize)
+		}
+	}
+
+	assertBothEvicted := func(t *testing.T, label string) {
+		t.Helper()
+		_, _, commonSize := globalWorkspaceCommonDirs.stats()
+		_, _, _, gitSize := globalGitValidation.stats()
+		if commonSize != 0 || gitSize != 0 {
+			t.Fatalf("%s: expected both global caches evicted (0, 0), got common=%d git=%d", label, commonSize, gitSize)
+		}
+	}
+
+	t.Cleanup(func() {
+		globalGitValidation.reset()
+		globalWorkspaceCommonDirs.reset()
+	})
+
+	simpleCases := []struct {
+		name string
+		code string
+	}{
+		{name: "sh.run", code: `sh.run("true")`},
+		{name: "sh.$", code: "sh.$`true`"},
+		{name: "sh.check", code: `sh.check("true")`},
+		{name: "sh.parallel", code: `sh.parallel(["true"])`},
+		{name: "sh.checkAll", code: `sh.checkAll(["true"])`},
+	}
+
+	for _, tc := range simpleCases {
+		t.Run(tc.name, func(t *testing.T) {
+			warmBothCaches(t)
+			res := runCodeExec(ExecRequest{
+				Cwd:            ws,
+				ConfiguredRoot: ws,
+				Code:           tc.code,
+			})
+			if res.Error != "" {
+				t.Fatalf("%s failed: %s", tc.name, res.Error)
+			}
+			assertBothEvicted(t, tc.name)
+		})
+	}
+
+	t.Run("sh.run_detach_sync_midturn_and_exit", func(t *testing.T) {
+		warmBothCaches(t)
 		res := runCodeExec(ExecRequest{
 			Cwd:            ws,
 			ConfiguredRoot: ws,
-			ReadOnly:       true,
-			Code:           code,
+			Code: `
+				const r = sh.run("true", { detachAfterMs: 5000 });
+				if (r.detached) throw new Error("expected synchronous completion");
+				git.status();
+			`,
 		})
 		if res.Error != "" {
-			t.Fatalf("warm turn %d (%s) failed: %s", turn+2, code, res.Error)
+			t.Fatalf("sh.run with detachAfterMs failed: %s", res.Error)
 		}
-	}
-	hits, misses, puts, size = globalGitValidation.stats()
-	if hits != 4 || misses != 1 || puts != 1 || size != 1 {
-		t.Fatalf("after 4 warm turns expected hits=4 misses=1 puts=1 size=1, got hits=%d misses=%d puts=%d size=%d", hits, misses, puts, size)
-	}
+		// Mid-turn git.status() after synchronous detach run must miss (not hit stale cache).
+		hits, misses, _, _ := globalGitValidation.stats()
+		if hits != 0 || misses < 2 {
+			t.Fatalf("expected mid-turn git.status after synchronous detach run to miss (hits=0, misses>=2), got hits=%d misses=%d", hits, misses)
+		}
+		assertBothEvicted(t, "sh.run_detach_sync")
+	})
+
+	t.Run("sh.spawn", func(t *testing.T) {
+		warmBothCaches(t)
+		res := runCodeExec(ExecRequest{
+			Cwd:            ws,
+			ConfiguredRoot: ws,
+			Code:           `const j = sh.spawn("sleep 30"); j.jobId`,
+		})
+		if res.Error != "" {
+			t.Fatalf("sh.spawn failed: %s", res.Error)
+		}
+		var jobID int
+		if _, err := fmt.Sscanf(strings.TrimSpace(fmt.Sprint(res.Result)), "%d", &jobID); err != nil || jobID <= 0 {
+			t.Fatalf("expected numeric jobId from sh.spawn, got %v", res.Result)
+		}
+		t.Cleanup(func() {
+			_, _ = globalJobs.Kill(jobID)
+			globalJobs.mu.Lock()
+			j := globalJobs.jobs[jobID]
+			globalJobs.mu.Unlock()
+			if j != nil {
+				<-j.done
+			}
+		})
+		assertBothEvicted(t, "sh.spawn")
+	})
+
+	t.Run("sh.wait", func(t *testing.T) {
+		job, err := globalJobs.Spawn(ws, "true", "")
+		if err != nil {
+			t.Fatalf("spawn job for sh.wait failed: %v", err)
+		}
+		<-job.done
+
+		// Wait until no running jobs exist, warm both caches, then call sh.wait(job.id).
+		warmBothCaches(t)
+		res := runCodeExec(ExecRequest{
+			Cwd:            ws,
+			ConfiguredRoot: ws,
+			Code:           fmt.Sprintf(`sh.wait(%d, 1000)`, job.id),
+		})
+		if res.Error != "" {
+			t.Fatalf("sh.wait failed: %s", res.Error)
+		}
+		assertBothEvicted(t, "sh.wait")
+	})
+
+	t.Run("sh.kill", func(t *testing.T) {
+		job, err := globalJobs.Spawn(ws, "true", "")
+		if err != nil {
+			t.Fatalf("spawn job for sh.kill failed: %v", err)
+		}
+		<-job.done
+
+		// No running jobs exist, so exit invalidation relies solely on sb.shellExecuted set by sh.kill.
+		warmBothCaches(t)
+		res := runCodeExec(ExecRequest{
+			Cwd:            ws,
+			ConfiguredRoot: ws,
+			Code:           fmt.Sprintf(`sh.kill(%d)`, job.id),
+		})
+		if res.Error != "" {
+			t.Fatalf("sh.kill failed: %s", res.Error)
+		}
+		assertBothEvicted(t, "sh.kill")
+	})
 }
 
 func TestGlobalGitValidationCacheExternalSymlinkInvalidation(t *testing.T) {
@@ -5800,6 +6062,23 @@ func BenchmarkGitValidationCrossTurn_20480LooseObjects(b *testing.B) {
 		b.ResetTimer()
 		for range b.N {
 			res := runCodeExec(ExecRequest{Cwd: ws, ConfiguredRoot: ws, ReadOnly: true, Code: `git.status();`})
+			if res.Error != "" {
+				b.Fatalf("runCodeExec failed: %s", res.Error)
+			}
+		}
+	})
+
+	b.Run("warm_cross_turn_default_code_exec_git_status", func(b *testing.B) {
+		globalGitValidation.reset()
+		b.Cleanup(globalGitValidation.reset)
+		res := runCodeExec(ExecRequest{Cwd: ws, ConfiguredRoot: ws, Code: `git.status();`})
+		if res.Error != "" {
+			b.Fatalf("warm-up failed: %s", res.Error)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			res := runCodeExec(ExecRequest{Cwd: ws, ConfiguredRoot: ws, Code: `git.status();`})
 			if res.Error != "" {
 				b.Fatalf("runCodeExec failed: %s", res.Error)
 			}
