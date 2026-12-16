@@ -594,8 +594,8 @@ func TestReadZipFileForGrepInto(t *testing.T) {
 		if err != nil || !isBinary || exceeded {
 			t.Fatalf("got isBinary=%v exceeded=%v err=%v, want isBinary=true exceeded=false err=nil", isBinary, exceeded, err)
 		}
-		if bytesRead == 0 || bytesRead > zipGrepSniffBytes {
-			t.Fatalf("expected 0 < bytesRead <= %d, got %d", zipGrepSniffBytes, bytesRead)
+		if bytesRead == 0 || bytesRead > scanStreamSniffBytes {
+			t.Fatalf("expected 0 < bytesRead <= %d, got %d", scanStreamSniffBytes, bytesRead)
 		}
 		if int64(len(buf)) != bytesRead {
 			t.Fatalf("expected len(buf)=%d == bytesRead=%d", len(buf), bytesRead)
@@ -607,8 +607,8 @@ func TestReadZipFileForGrepInto(t *testing.T) {
 		if err != nil || !isBinary || exceeded {
 			t.Fatalf("got isBinary=%v exceeded=%v err=%v, want isBinary=true exceeded=false err=nil", isBinary, exceeded, err)
 		}
-		if bytesRead <= zipGrepSniffBytes || bytesRead >= int64(len(lateNul)) {
-			t.Fatalf("expected %d < bytesRead < %d, got %d", zipGrepSniffBytes, len(lateNul), bytesRead)
+		if bytesRead <= scanStreamSniffBytes || bytesRead >= int64(len(lateNul)) {
+			t.Fatalf("expected %d < bytesRead < %d, got %d", scanStreamSniffBytes, len(lateNul), bytesRead)
 		}
 		if int64(len(buf)) != bytesRead {
 			t.Fatalf("expected len(buf)=%d == bytesRead=%d", len(buf), bytesRead)
@@ -664,8 +664,8 @@ func TestReadZipFileForGrepInto(t *testing.T) {
 		if err != nil || !isBinary || exceeded {
 			t.Fatalf("got isBinary=%v exceeded=%v err=%v, want isBinary=true exceeded=false err=nil", isBinary, exceeded, err)
 		}
-		if bytesRead > zipGrepSniffBytes {
-			t.Fatalf("expected bytesRead <= %d, got %d", zipGrepSniffBytes, bytesRead)
+		if bytesRead > scanStreamSniffBytes {
+			t.Fatalf("expected bytesRead <= %d, got %d", scanStreamSniffBytes, bytesRead)
 		}
 	})
 
