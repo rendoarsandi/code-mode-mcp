@@ -869,9 +869,10 @@ func (j *bgJob) summary(includeTail bool) JobSummary {
 }
 
 type jobManager struct {
-	mu   sync.Mutex
-	seq  int
-	jobs map[int]*bgJob
+	mu       sync.Mutex
+	seq      int
+	starting int
+	jobs     map[int]*bgJob
 }
 
 var globalJobs = newJobManager()
@@ -901,6 +902,9 @@ func (m *jobManager) HasRunningJobs() bool {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.starting > 0 {
+		return true
+	}
 	for _, j := range m.jobs {
 		j.mu.Lock()
 		r := j.running
@@ -937,15 +941,19 @@ func (m *jobManager) pruneFinishedLocked() {
 }
 
 func (m *jobManager) Spawn(cwd, command, stdinStr string) (*bgJob, error) {
+	// Phase 1: reserve a concurrency slot and allocate a job ID under m.mu.
 	m.mu.Lock()
-	if m.runningCountLocked() >= maxConcurrentJobs {
+	if m.runningCountLocked()+m.starting >= maxConcurrentJobs {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("background job cap reached (%d running — wait or kill existing jobs via sh.jobs()/sh.kill(id))", maxConcurrentJobs)
 	}
+	m.starting++
 	m.pruneFinishedLocked()
 	m.seq++
 	id := m.seq
+	m.mu.Unlock()
 
+	// Phase 2: construct and start the child process without holding m.mu.
 	ctx, cancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(ctx, "sh", "-c", command)
 	cmd.Dir = cwd
@@ -958,12 +966,17 @@ func (m *jobManager) Spawn(cwd, command, stdinStr string) (*bgJob, error) {
 	cmd.Stdout = outBuf
 	cmd.Stderr = errBuf
 
-	if err := cmd.Start(); err != nil {
+	startErr := cmd.Start()
+
+	// Phase 3: release the starting reservation and register the started job.
+	m.mu.Lock()
+	m.starting--
+	if startErr != nil {
 		cancel()
 		m.mu.Unlock()
-		return nil, fmt.Errorf("failed to start job: %w", err)
+		return nil, fmt.Errorf("failed to start job: %w", startErr)
 	}
-
+	m.pruneFinishedLocked()
 	job := &bgJob{
 		id:        id,
 		cmd:       command,
