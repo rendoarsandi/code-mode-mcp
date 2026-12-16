@@ -46,12 +46,12 @@ Use this workflow **by default for multi-step tasks** (coding, debugging, refact
 2. **Stay Under ~9.2 KB Plain-Text Stdout (Avoid MCP Spillover)**
    - Keep raw file contents, full search hits, and verbose command logs in JS variables.
    - Print only concise, structured signal (`file:line`, counts, symbols, matched functions, failing test names) so the MCP response stays inline.
-   - Use `fs.readSmart(pathOrArr)` when reading mixed small/large files (it fits small files in full and auto-outlines large ones within the remaining inline byte budget), or slice exact ranges with `fs.readLines(path, start, end)` and paginate dropped bytes via `code_read({ outputId, outputOffset })`.
+   - Prefer `fs.readSmart(pathOrArr)` over concatenating multiple raw `fs.read(path, 1, 200)` dumps (which overflow 9 KB and drop middle sections/methods); if truncation reports missed sections/symbols, paginate via `code_read({ outputId, outputOffset })` or target them with `fs.readFn` before editing.
    - For **huge read-only reference, disassembled (`.smali`), or generated files**, outline with `fs.readSmart(path)` / `fs.symbols(path)` and extract only target methods via `fs.readFn(path, ["foo", "bar"])` or `fs.grepFn(...)` (saves 5–10× tokens).
    - Use `diffMode: "stat"` or `"none"` when running scripted edits.
 
 3. **Write Clean Goja JS (Template Literals, `sh.tmpFile`, & Built-In Filters)**
-   - Goja supports ES6 **template literals** (`` `...` ``). Always use template literals instead of `['line1', 'line2'].join('\n')` arrays or shell `cat << 'EOF'` heredocs when passing multiline strings or helper scripts.
+   - Goja supports ES6 **template literals** (`` `...` ``) and `String.raw` (`` String.raw`...` ``). Use `String.raw` when writing Go/Python/C code containing literal `\n`, `\t`, or regex backslashes so JS does not turn `\n` into a raw newline inside target string literals.
    - When running a temporary Python/Java/shell script in `code_exec`, pass it via `sh.run("python3 -", { stdin: src, head: 30, print: true })` or `var f = sh.tmpFile("Check.java", src)` (auto-cleaned `$TMPDIR` dir—works on Termux without `/tmp` permission errors) instead of escaping quotes in bash.
 
 4. **Avoid Filter Blind Spots & Keyhole Reading**

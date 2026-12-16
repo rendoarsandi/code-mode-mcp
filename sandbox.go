@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"io"
 	"io/fs"
 	"math"
@@ -93,6 +95,7 @@ type ExecResult struct {
 	RolledBack           bool         `json:"rolledBack,omitempty"`
 	EditedFiles          []string     `json:"editedFiles,omitempty"`
 	Diffs                []string     `json:"diffs,omitempty"`
+	SyntaxWarnings       []string     `json:"syntaxWarnings,omitempty"`
 	FailedChecks         []string     `json:"failedChecks,omitempty"`
 	CompletedBeforeError []string     `json:"completedBeforeError,omitempty"`
 	RunningJobs          []JobSummary `json:"runningJobs,omitempty"`
@@ -228,6 +231,148 @@ func (b *boundedBuffer) TotalBytes() int {
 	return b.totalBytes
 }
 
+func summarizeOmittedContent(omitted string) (int, []string) {
+	if omitted == "" {
+		return 0, nil
+	}
+	const maxScanBytes = 256 * 1024
+	scan := omitted
+	if len(scan) > maxScanBytes {
+		scan = scan[:maxScanBytes]
+	}
+	lines := strings.Count(omitted, "\n")
+	if !strings.HasSuffix(omitted, "\n") {
+		lines++
+	}
+
+	var sections []string
+	var decls []string
+	seen := make(map[string]struct{}, 12)
+	addUnique := func(dst *[]string, limit int, item string) {
+		if len(*dst) >= limit {
+			return
+		}
+		item = strings.TrimSpace(item)
+		if item == "" {
+			return
+		}
+		if len(item) > 64 {
+			item = strings.TrimSpace(trimUTF8Prefix(item, 61)) + "..."
+		}
+		if _, dup := seen[item]; dup {
+			return
+		}
+		seen[item] = struct{}{}
+		*dst = append(*dst, item)
+	}
+
+	for len(scan) > 0 {
+		var line string
+		if nl := strings.IndexByte(scan, '\n'); nl >= 0 {
+			line = scan[:nl]
+			scan = scan[nl+1:]
+		} else {
+			line = scan
+			scan = ""
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "=== ") || strings.HasPrefix(trimmed, "diff --git ") {
+			addUnique(&sections, 6, trimmed)
+			continue
+		}
+		if strings.HasPrefix(trimmed, "--- ") && !strings.HasPrefix(trimmed, "--- a/") && !strings.HasPrefix(trimmed, "--- /dev/null") {
+			addUnique(&sections, 6, trimmed)
+			continue
+		}
+		if len(sections) < 4 && len(decls) < 4 {
+			// Strip optional 1-based line number prefix like "  210: "
+			cand := trimmed
+			if colon := strings.Index(cand, ": "); colon > 0 && colon <= 7 {
+				allDigits := true
+				for i := 0; i < colon; i++ {
+					if cand[i] < '0' || cand[i] > '9' {
+						allDigits = false
+						break
+					}
+				}
+				if allDigits {
+					cand = strings.TrimSpace(cand[colon+2:])
+				}
+			}
+			if strings.HasPrefix(cand, "func ") ||
+				strings.HasPrefix(cand, "type ") ||
+				strings.HasPrefix(cand, "class ") ||
+				strings.HasPrefix(cand, "function ") ||
+				strings.HasPrefix(cand, "export function ") ||
+				strings.HasPrefix(cand, "export class ") ||
+				strings.HasPrefix(cand, "def ") ||
+				strings.HasPrefix(cand, "pub fn ") ||
+				strings.HasPrefix(cand, ".method ") {
+				if idx := strings.IndexAny(cand, "{"); idx > 0 {
+					cand = strings.TrimSpace(cand[:idx])
+				}
+				addUnique(&decls, 4, cand)
+			}
+		}
+	}
+
+	highlights := make([]string, 0, 6)
+	highlights = append(highlights, sections...)
+	for _, d := range decls {
+		if len(highlights) >= 6 {
+			break
+		}
+		highlights = append(highlights, d)
+	}
+	return lines, highlights
+}
+
+func formatOmittedMarker(omittedBytes int, omittedLines int, highlights []string, maxMarkerBytes int) string {
+	var base string
+	if omittedLines > 0 {
+		base = fmt.Sprintf("... [%d bytes omitted (%d lines)] ...", omittedBytes, omittedLines)
+	} else {
+		base = fmt.Sprintf("... [%d bytes omitted] ...", omittedBytes)
+	}
+	if len(highlights) == 0 || maxMarkerBytes < len(base)+32 {
+		return base
+	}
+	var b strings.Builder
+	if omittedLines > 0 {
+		fmt.Fprintf(&b, "... [%d bytes omitted (%d lines) | missed: ", omittedBytes, omittedLines)
+	} else {
+		fmt.Fprintf(&b, "... [%d bytes omitted | missed: ", omittedBytes)
+	}
+	added := 0
+	for i, h := range highlights {
+		sep := ""
+		if added > 0 {
+			sep = "; "
+		}
+		remNote := ""
+		if rem := len(highlights) - i - 1; rem > 0 {
+			remNote = fmt.Sprintf(" (+%d more)", rem)
+		}
+		if b.Len()+len(sep)+len(h)+len(remNote)+len("] ...") > maxMarkerBytes {
+			if added > 0 {
+				fmt.Fprintf(&b, " (+%d more)", len(highlights)-i)
+			}
+			break
+		}
+		b.WriteString(sep)
+		b.WriteString(h)
+		added++
+	}
+	if added == 0 {
+		return base
+	}
+	b.WriteString("] ...")
+	return b.String()
+}
+
 func (b *boundedBuffer) Render() (stdout string, truncated bool, totalBytes int, shownBytes int, nextOffset int, fullText string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -244,8 +389,11 @@ func (b *boundedBuffer) Render() (stdout string, truncated bool, totalBytes int,
 
 	// Head + tail preservation so trailing summaries/errors are never silently lost.
 	tailBudget := min(max(b.limit/5, 200), 1500)
-	const markerReserve = 56
-	headBudget := b.limit - tailBudget - markerReserve
+	maxMarkerBytes := 56
+	if b.limit >= 1200 {
+		maxMarkerBytes = 320
+	}
+	headBudget := b.limit - tailBudget - maxMarkerBytes - 2
 	if headBudget < 200 {
 		head := snapHeadPrefix(fullStr, b.limit)
 		return head, true, totalBytes, len(head), len(head), fullStr
@@ -263,9 +411,29 @@ func (b *boundedBuffer) Render() (stdout string, truncated bool, totalBytes int,
 	}
 
 	omitted := max(totalBytes-len(head)-len(tail), 0)
+	omittedLines := 0
+	var highlights []string
+	if !b.fullOverflow && len(head) < len(fullStr)-len(tail) {
+		omittedSlice := fullStr[len(head) : len(fullStr)-len(tail)]
+		omittedLines, highlights = summarizeOmittedContent(omittedSlice)
+	}
+	marker := formatOmittedMarker(omitted, omittedLines, highlights, maxMarkerBytes)
+
+	// Reclaim unused marker reserve back into headBudget when possible, staying strictly <= b.limit.
+	if extra := maxMarkerBytes - len(marker); extra >= 64 && !b.fullOverflow {
+		biggerHead := snapHeadPrefix(fullStr, headBudget+extra)
+		if len(biggerHead) > len(head) && len(biggerHead)+len(tail) < len(fullStr) {
+			head = biggerHead
+			omitted = max(totalBytes-len(head)-len(tail), 0)
+			omittedSlice := fullStr[len(head) : len(fullStr)-len(tail)]
+			omittedLines, highlights = summarizeOmittedContent(omittedSlice)
+			marker = formatOmittedMarker(omitted, omittedLines, highlights, min(maxMarkerBytes, b.limit-len(head)-len(tail)-2))
+		}
+	}
+
 	headTrim := strings.TrimRight(head, "\n")
 	tailTrim := strings.TrimLeft(tail, "\n")
-	combined := fmt.Sprintf("%s\n... [%d bytes omitted] ...\n%s", headTrim, omitted, tailTrim)
+	combined := fmt.Sprintf("%s\n%s\n%s", headTrim, marker, tailTrim)
 	return combined, true, totalBytes, len(head) + len(tail), len(head), fullStr
 }
 
@@ -838,6 +1006,7 @@ type sandbox struct {
 	atomic                     bool
 	diffMode                   string
 	diffBytes                  int
+	syntaxWarnings             []string
 	allowShell                 bool
 	shellExecuted              bool
 	timeout                    time.Duration
@@ -2318,8 +2487,51 @@ func (s *sandbox) revertAll() (int, error) {
 }
 
 // computeNetDiffs produces one clean net diff per modified file (original disk content vs final content).
+func checkEditedFileSyntax(rel string, data []byte) string {
+	if len(data) == 0 || len(data) > 1024*1024 {
+		return ""
+	}
+	ext := strings.ToLower(filepath.Ext(rel))
+	switch ext {
+	case ".go":
+		fset := token.NewFileSet()
+		_, err := parser.ParseFile(fset, rel, data, parser.SkipObjectResolution)
+		if err == nil {
+			return ""
+		}
+		msg := strings.TrimSpace(err.Error())
+		if nl := strings.IndexByte(msg, '\n'); nl >= 0 {
+			msg = msg[:nl]
+		}
+		if len(msg) > 180 {
+			msg = trimUTF8Prefix(msg, 177) + "..."
+		}
+		lower := strings.ToLower(msg)
+		if strings.Contains(lower, "string literal not terminated") || strings.Contains(lower, "newline in string") || strings.Contains(lower, "illegal character") {
+			msg += " (hint: in JS template literals, escape \\n as \\\\n or use String.raw)"
+		}
+		return msg
+	case ".json":
+		if json.Valid(data) {
+			return ""
+		}
+		var sink any
+		if err := json.Unmarshal(data, &sink); err != nil {
+			msg := strings.TrimSpace(err.Error())
+			if len(msg) > 160 {
+				msg = trimUTF8Prefix(msg, 157) + "..."
+			}
+			return fmt.Sprintf("%s: invalid JSON: %s", rel, msg)
+		}
+		return fmt.Sprintf("%s: invalid JSON", rel)
+	default:
+		return ""
+	}
+}
+
 func (s *sandbox) computeNetDiffs(committedOnly bool) (edited []string, diffs []string) {
 	s.diffBytes = 0
+	s.syntaxWarnings = nil
 	omittedFiles := 0
 	for _, rel := range s.originalOrder {
 		abs := s.absByRel[rel]
@@ -2357,6 +2569,11 @@ func (s *sandbox) computeNetDiffs(committedOnly bool) (edited []string, diffs []
 			continue
 		}
 		edited = append(edited, rel)
+		if len(s.syntaxWarnings) < 10 {
+			if warn := checkEditedFileSyntax(rel, curBytes); warn != "" {
+				s.syntaxWarnings = append(s.syntaxWarnings, warn)
+			}
+		}
 		if len(diffs) < 20 {
 			if d := s.formatNetDiff(abs, rel, orig.data, curBytes); d != "" {
 				diffs = append(diffs, d)
@@ -5976,6 +6193,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			edited, diffs := sb.computeNetDiffs(true)
 			res.EditedFiles = edited
 			res.Diffs = diffs
+			res.SyntaxWarnings = sb.syntaxWarnings
 		}
 		return res
 	}
@@ -6002,21 +6220,22 @@ func runCodeExec(req ExecRequest) ExecResult {
 
 	edited, diffs := sb.computeNetDiffs(false)
 	res := ExecResult{
-		Stdout:       stdout,
-		Truncated:    truncated,
-		TotalBytes:   totalBytes,
-		ShownBytes:   shownBytes,
-		OutputId:     outputId,
-		NextOffset:   nextOffset,
-		DryRun:       sb.dryRun,
-		EditedFiles:  edited,
-		Diffs:        diffs,
-		FailedChecks: failedChecks,
-		RunningJobs:  runningJobs,
-		SessionId:    sessionID,
-		DurationMs:   time.Since(start).Milliseconds(),
-		maxOut:       maxOut,
-		resolvedCwd:  absRoot,
+		Stdout:         stdout,
+		Truncated:      truncated,
+		TotalBytes:     totalBytes,
+		ShownBytes:     shownBytes,
+		OutputId:       outputId,
+		NextOffset:     nextOffset,
+		DryRun:         sb.dryRun,
+		EditedFiles:    edited,
+		Diffs:          diffs,
+		SyntaxWarnings: sb.syntaxWarnings,
+		FailedChecks:   failedChecks,
+		RunningJobs:    runningJobs,
+		SessionId:      sessionID,
+		DurationMs:     time.Since(start).Milliseconds(),
+		maxOut:         maxOut,
+		resolvedCwd:    absRoot,
 	}
 	if val != nil && !goja.IsUndefined(val) && !goja.IsNull(val) {
 		res.Result = val.Export()

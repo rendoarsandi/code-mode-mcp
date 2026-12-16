@@ -200,6 +200,7 @@ func runWorktreeCLI(args []string) {
 	label := fs.String("label", "", "Optional experiment label")
 	agyBin := fs.String("agy", "agy", "Path to agy CLI binary")
 	timeout := fs.Duration("timeout", 5*time.Minute, "Per-arm timeout")
+	patchDir := fs.String("save-patches", "", "Optional directory to save each arm's full git patch and final response")
 	jsonOut := fs.String("json", "", "Optional path to write full JSON results")
 	_ = fs.Parse(args)
 
@@ -252,6 +253,7 @@ func runWorktreeCLI(args []string) {
 		Label:            *label,
 		AgyBin:           *agyBin,
 		Timeout:          *timeout,
+		PatchDir:         *patchDir,
 		Progress:         os.Stderr,
 	})
 	if err != nil {

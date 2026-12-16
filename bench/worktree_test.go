@@ -268,3 +268,29 @@ func TestMCPBenchServerWorktreeStartAndSubmit(t *testing.T) {
 		t.Fatalf("parent repo modified: %q", string(origBytes))
 	}
 }
+
+func TestWorktreeFullPatchIncludesUntrackedFiles(t *testing.T) {
+	repo := initTempGitRepo(t)
+	wt, err := CreateTempWorktree(repo, "HEAD")
+	if err != nil {
+		t.Fatalf("CreateTempWorktree: %v", err)
+	}
+	defer wt.Cleanup()
+
+	if err := os.WriteFile(filepath.Join(wt.WorktreeDir, "hello.txt"), []byte("updated\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt.WorktreeDir, "newfile.go"), []byte("package demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	patch, err := wt.FullPatch()
+	if err != nil {
+		t.Fatalf("FullPatch: %v", err)
+	}
+	if !strings.Contains(patch, "hello.txt") || !strings.Contains(patch, "+updated") {
+		t.Fatalf("expected tracked modification in patch, got:\n%s", patch)
+	}
+	if !strings.Contains(patch, "newfile.go") || !strings.Contains(patch, "+package demo") {
+		t.Fatalf("expected untracked file in patch, got:\n%s", patch)
+	}
+}

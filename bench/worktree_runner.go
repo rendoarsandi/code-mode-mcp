@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -30,6 +32,7 @@ type WorktreeBenchConfig struct {
 	AgyBin           string
 	Timeout          time.Duration
 	ExtraAgyArgs     []string
+	PatchDir         string    // Optional directory to save each arm's unified patch & final response
 	Progress         io.Writer // Optional writer for live per-arm progress lines (e.g. os.Stderr)
 }
 
@@ -76,6 +79,8 @@ type WorktreeRunResult struct {
 	Grade              GradeResult      `json:"grade"`
 	DiffStat           string           `json:"diffStat,omitempty"`
 	StatusShort        string           `json:"statusShort,omitempty"`
+	PatchFile          string           `json:"patchFile,omitempty"`
+	ResponseFile       string           `json:"responseFile,omitempty"`
 	FinalAnswerPreview string           `json:"finalAnswerPreview,omitempty"`
 	Error              string           `json:"error,omitempty"`
 }
@@ -426,6 +431,20 @@ func runSingleWorktreeArm(ctx context.Context, cfg WorktreeBenchConfig, repoRoot
 	rec.DiffStat, _ = wt.DiffStat()
 	rec.StatusShort, _ = wt.StatusShort()
 	rec.Grade = GradeWorktreeTask(wt.WorktreeDir, cfg.VerifyCmd, cfg.ExpectSubstrings, metrics.Response)
+	if patchDir := strings.TrimSpace(cfg.PatchDir); patchDir != "" {
+		if mkErr := os.MkdirAll(patchDir, 0o755); mkErr == nil {
+			if patch, pErr := wt.FullPatch(); pErr == nil {
+				patchPath := filepath.Join(patchDir, rec.RunID+".patch")
+				if os.WriteFile(patchPath, []byte(patch), 0o644) == nil {
+					rec.PatchFile = patchPath
+				}
+			}
+			respPath := filepath.Join(patchDir, rec.RunID+".response.md")
+			if os.WriteFile(respPath, []byte(metrics.Response), 0o644) == nil {
+				rec.ResponseFile = respPath
+			}
+		}
+	}
 	rec.CompletedAt = time.Now().UTC().Format(time.RFC3339)
 	rec.DurationMs = time.Since(started).Milliseconds()
 	return rec

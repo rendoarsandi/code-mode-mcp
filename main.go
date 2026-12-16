@@ -140,7 +140,7 @@ func toolsList() []map[string]any {
 				"properties": map[string]any{
 					"code": map[string]any{
 						"type":        "string",
-						"description": "Read-only JavaScript source (omit when reading a cached chunk via outputId). Batch multi-file discovery and reads into 1-2 scripts instead of 1 file per turn. Globals: print, log, preview, console.{log,debug,tail,buffer,dropped,clear}, out.{used,limit,remaining,truncated}, fs.{glob,stat,read,readLines,json,readSmart,symbols,readFn,readFnAt,grep,grepFn,findSymbol,callers}, git.{status,diff,log,show}, zip.{list,read,grep}.",
+						"description": "Read-only JavaScript source (omit when reading a cached chunk via outputId). Prefer fs.readSmart([files]) + fs.symbols/fs.readFn over printing multiple raw fs.read() dumps (which trigger 9KB truncation); always paginate outputId if dropped sections/symbols are reported. Globals: print, log, preview, console.{log,debug,tail,buffer,dropped,clear}, out.{used,limit,remaining,truncated}, fs.{glob,stat,read,readLines,json,readSmart,symbols,readFn,readFnAt,grep,grepFn,findSymbol,callers}, git.{status,diff,log,show}, zip.{list,read,grep}.",
 					},
 					"cwd": map[string]any{
 						"type":        "string",
@@ -259,7 +259,7 @@ func formatExecResult(res ExecResult) string {
 		}
 		dropped := max(res.TotalBytes-shown, 0)
 		if res.OutputId != "" && res.NextOffset > 0 {
-			fmt.Fprintf(&b, "[truncated: showed %d/%d bytes (%d dropped) | outputId=%s nextOffset=%d — call code_read({ outputId: %q, outputOffset: %d }) to continue]\n",
+			fmt.Fprintf(&b, "[truncated: showed %d/%d bytes (%d dropped) | outputId=%s nextOffset=%d — call code_read({ outputId: %q, outputOffset: %d }) to continue; do not assume omitted sections/symbols]\n",
 				shown, res.TotalBytes, dropped, res.OutputId, res.NextOffset, res.OutputId, res.NextOffset)
 		} else if res.OutputId != "" {
 			fmt.Fprintf(&b, "[truncated: showed %d/%d bytes (%d dropped) | outputId=%s — call code_read({ outputId: %q, outputOffset: %d }) to read more, or use fs.readSmart / fs.symbols / fs.readFn / fs.readLines(path, start, end)]\n",
@@ -306,6 +306,14 @@ func formatExecResult(res ExecResult) string {
 		b.WriteString("--- diffs ---\n")
 		for _, d := range res.Diffs {
 			b.WriteString(strings.TrimRight(d, "\n"))
+			b.WriteByte('\n')
+		}
+	}
+	if len(res.SyntaxWarnings) > 0 {
+		fmt.Fprintf(&b, "[SYNTAX WARNINGS (%d) — fix before running tests:]\n", len(res.SyntaxWarnings))
+		for _, sw := range res.SyntaxWarnings {
+			b.WriteString("  - ")
+			b.WriteString(sw)
 			b.WriteByte('\n')
 		}
 	}

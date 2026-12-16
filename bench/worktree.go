@@ -103,6 +103,16 @@ func (w *WorktreeHandle) StatusShort() (string, error) {
 	return strings.TrimSpace(out), err
 }
 
+// FullPatch returns a unified diff covering both modified tracked files and
+// newly created untracked files inside the temporary worktree.
+func (w *WorktreeHandle) FullPatch() (string, error) {
+	if w == nil || w.WorktreeDir == "" {
+		return "", nil
+	}
+	_, _ = runGit(w.WorktreeDir, "add", "--intent-to-add", "--all")
+	return runGit(w.WorktreeDir, "diff", "HEAD")
+}
+
 func runGit(dir string, args ...string) (string, error) {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
