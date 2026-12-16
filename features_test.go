@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -1732,6 +1733,270 @@ func TestReadSmartBoundedHeadTailAndExtensionGating(t *testing.T) {
 	}
 }
 
+func TestReadSmartParallelOrdering(t *testing.T) {
+	dir := t.TempDir()
+	newSB := func() *sandbox {
+		return &sandbox{
+			root:            dir,
+			realRoot:        dir,
+			originals:       make(map[string]origFileSnap),
+			absByRel:        make(map[string]string),
+			committedOnDisk: make(map[string]bool),
+			staged:          make(map[string][]byte),
+			ledger:          newExecLedger(),
+		}
+	}
+
+	const totalFiles = 60
+	paths := make([]string, 0, totalFiles)
+	for i := range totalFiles {
+		switch {
+		case i%15 == 14:
+			// Missing optional file
+			paths = append(paths, fmt.Sprintf("missing_%02d.go", i))
+		case i%3 == 0:
+			rel := fmt.Sprintf("pkg_%02d.go", i)
+			paths = append(paths, rel)
+			var b strings.Builder
+			fmt.Fprintf(&b, "package p%02d\n\n", i)
+			for fn := range 12 {
+				fmt.Fprintf(&b, "func Func%02d_%02d(x int) int {\n\treturn x + %d\n}\n\n", i, fn, i+fn)
+			}
+			if err := os.WriteFile(filepath.Join(dir, rel), []byte(b.String()), 0644); err != nil {
+				t.Fatal(err)
+			}
+		default:
+			rel := fmt.Sprintf("note_%02d.txt", i)
+			paths = append(paths, rel)
+			content := fmt.Sprintf("file %02d line 1\nfile %02d line 2\n", i, i)
+			if err := os.WriteFile(filepath.Join(dir, rel), []byte(content), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// Verify deterministic exact input order across symbols:true and symbols:false with bounded MaxBytes.
+	for _, symbols := range []bool{true, false} {
+		var baseline string
+		for run := range 3 {
+			sb := newSB()
+			// Also include a staged overlay override on one file.
+			stagedAbs := filepath.Join(dir, paths[5])
+			sb.staged[stagedAbs] = []byte("staged overlay content\nline 2\n")
+			out, err := sb.readSmartFiles(paths, readSmartOptions{MaxBytes: 8200, Symbols: symbols, Optional: true})
+			if err != nil {
+				t.Fatalf("symbols=%v run=%d readSmartFiles failed: %v", symbols, run, err)
+			}
+			if run == 0 {
+				baseline = out
+			} else if out != baseline {
+				t.Fatalf("symbols=%v run=%d produced non-deterministic output", symbols, run)
+			}
+			pos := 0
+			for idx, rel := range paths {
+				needle := "=== " + rel + " "
+				found := strings.Index(out[pos:], needle)
+				if found < 0 {
+					t.Fatalf("symbols=%v missing or out-of-order header %q at index %d", symbols, needle, idx)
+				}
+				pos += found + len(needle)
+			}
+		}
+	}
+
+	// Verify allSmall && totalFullBytes <= MaxBytes full-file fast path preserves exact order across 55 files.
+	smallPaths := make([]string, 55)
+	for i := range smallPaths {
+		rel := fmt.Sprintf("tiny_%02d.txt", i)
+		smallPaths[i] = rel
+		if err := os.WriteFile(filepath.Join(dir, rel), []byte(fmt.Sprintf("val=%02d\n", i)), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sbFull := newSB()
+	outFull, err := sbFull.readSmartFiles(smallPaths, readSmartOptions{MaxBytes: 64_000, Symbols: true, Optional: true})
+	if err != nil {
+		t.Fatalf("small full-fit batch failed: %v", err)
+	}
+	if strings.Contains(outFull, "[outline") {
+		t.Fatalf("expected full-file fast path without [outline], got:\n%s", outFull)
+	}
+	pos := 0
+	for idx, rel := range smallPaths {
+		needle := "=== " + rel + " ("
+		found := strings.Index(outFull[pos:], needle)
+		if found < 0 {
+			t.Fatalf("full-fit batch missing or out-of-order header %q at index %d", needle, idx)
+		}
+		pos += found + len(needle)
+	}
+}
+
+func TestReadSmartParallelErrorPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	for i := range 30 {
+		rel := fmt.Sprintf("ok_%02d.go", i)
+		var b strings.Builder
+		fmt.Fprintf(&b, "package ok\n\nfunc Ok%02d() int {\n\treturn %d\n}\n", i, i)
+		for j := range 20 {
+			fmt.Fprintf(&b, "func Extra%02d_%02d() int { return %d }\n", i, j, j)
+		}
+		if err := os.WriteFile(filepath.Join(dir, rel), []byte(b.String()), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	newSB := func() *sandbox {
+		return &sandbox{
+			root:            dir,
+			realRoot:        dir,
+			originals:       make(map[string]origFileSnap),
+			absByRel:        make(map[string]string),
+			committedOnDisk: make(map[string]bool),
+			staged:          make(map[string][]byte),
+			ledger:          newExecLedger(),
+		}
+	}
+
+	// 1. Path escape at index 2 precedes missing file at index 5 in the same wave.
+	pathsEscapeFirst := make([]string, 20)
+	for i := range pathsEscapeFirst {
+		pathsEscapeFirst[i] = fmt.Sprintf("ok_%02d.go", i)
+	}
+	pathsEscapeFirst[2] = "../escape_first.go"
+	pathsEscapeFirst[5] = "missing_later.go"
+	for iter := range 10 {
+		_, err := newSB().readSmartFiles(pathsEscapeFirst, readSmartOptions{MaxBytes: 8200, Symbols: true, Optional: false})
+		if err == nil || !strings.Contains(err.Error(), "escape_first.go") || !strings.Contains(err.Error(), "escapes workspace root") {
+			t.Fatalf("iter %d: expected path-escape error for ../escape_first.go, got: %v", iter, err)
+		}
+	}
+
+	// 2. Missing file at index 1 precedes path escape at index 6 in the same wave.
+	pathsMissingFirst := make([]string, 20)
+	for i := range pathsMissingFirst {
+		pathsMissingFirst[i] = fmt.Sprintf("ok_%02d.go", i)
+	}
+	pathsMissingFirst[1] = "missing_first.go"
+	pathsMissingFirst[6] = "../escape_later.go"
+	for iter := range 10 {
+		_, err := newSB().readSmartFiles(pathsMissingFirst, readSmartOptions{MaxBytes: 8200, Symbols: true, Optional: false})
+		if err == nil || !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "missing_first.go") {
+			t.Fatalf("iter %d: expected missing-file error for missing_first.go, got: %v", iter, err)
+		}
+	}
+
+	// 3. Error precedence in metadata-only tail after MaxBytes is exhausted.
+	pathsTailErr := make([]string, 30)
+	for i := range pathsTailErr {
+		pathsTailErr[i] = fmt.Sprintf("ok_%02d.go", i)
+	}
+	pathsTailErr[24] = "missing_in_tail.go"
+	pathsTailErr[27] = "../escape_in_tail.go"
+	for iter := range 5 {
+		_, err := newSB().readSmartFiles(pathsTailErr, readSmartOptions{MaxBytes: 1200, Symbols: true, Optional: false})
+		if err == nil || !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "missing_in_tail.go") {
+			t.Fatalf("iter %d: expected tail missing-file error for missing_in_tail.go, got: %v", iter, err)
+		}
+	}
+}
+
+func TestReadSmartLargeBatchQuotaRegression(t *testing.T) {
+	dir := t.TempDir()
+
+	// Build 80 Go files totaling > 64 MiB (~880 KiB each, ~70 MiB total).
+	var template strings.Builder
+	template.WriteString("package bigbatch\n\n")
+	for fn := 1; template.Len() < 900_000; fn++ {
+		fmt.Fprintf(&template, "func Compute%05d(x int) int {\n\tv := x + %d\n\treturn v * 3\n}\n\n", fn, fn)
+	}
+	fileBytes := []byte(template.String())
+
+	const fileCount = 80
+	paths := make([]string, fileCount)
+	var totalBytes int64
+	for i := range fileCount {
+		rel := fmt.Sprintf("large_%02d.go", i)
+		paths[i] = rel
+		if err := os.WriteFile(filepath.Join(dir, rel), fileBytes, 0644); err != nil {
+			t.Fatal(err)
+		}
+		totalBytes += int64(len(fileBytes))
+	}
+	if totalBytes <= maxReadBytesPerExec {
+		t.Fatalf("test fixture total %d bytes must exceed 64 MiB quota (%d)", totalBytes, maxReadBytesPerExec)
+	}
+
+	sb := &sandbox{
+		root:            dir,
+		realRoot:        dir,
+		originals:       make(map[string]origFileSnap),
+		absByRel:        make(map[string]string),
+		committedOnDisk: make(map[string]bool),
+		staged:          make(map[string][]byte),
+		ledger:          newExecLedger(),
+	}
+
+	out, err := sb.readSmartFiles(paths, readSmartOptions{MaxBytes: 8200, Symbols: true, Optional: true})
+	if err != nil {
+		t.Fatalf("80-file (>64 MiB) readSmartFiles unexpectedly failed: %v", err)
+	}
+
+	charged := maxReadBytesPerExec - sb.ledger.remainingReadBytes()
+	if charged <= 0 || charged >= maxReadBytesPerExec/2 {
+		t.Fatalf("80-file batch charged %d quota bytes (total corpus %d), want 0 < charged < %d", charged, totalBytes, maxReadBytesPerExec/2)
+	}
+
+	// Verify all 80 headers appear in exact input order.
+	pos := 0
+	for idx, rel := range paths {
+		needle := "=== " + rel + " ("
+		found := strings.Index(out[pos:], needle)
+		if found < 0 {
+			t.Fatalf("missing or out-of-order header %q at index %d", needle, idx)
+		}
+		pos += found + len(needle)
+	}
+	if !strings.Contains(out, "symbols (") {
+		t.Fatalf("expected early wave files to include symbol outlines")
+	}
+	// Last file must be a compact metadata-only header without full body line count.
+	wantLast := fmt.Sprintf("=== %s (%d bytes) [outline", paths[fileCount-1], len(fileBytes))
+	if !strings.Contains(out, wantLast) {
+		t.Fatalf("expected compact metadata-only header %q for last file", wantLast)
+	}
+}
+
+func TestReadSmartParallelContextCancel(t *testing.T) {
+	dir := t.TempDir()
+	paths := make([]string, 20)
+	for i := range paths {
+		rel := fmt.Sprintf("f_%02d.go", i)
+		paths[i] = rel
+		if err := os.WriteFile(filepath.Join(dir, rel), []byte("package p\nfunc F() {}\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	sb := &sandbox{
+		ctx:             ctx,
+		root:            dir,
+		realRoot:        dir,
+		originals:       make(map[string]origFileSnap),
+		absByRel:        make(map[string]string),
+		committedOnDisk: make(map[string]bool),
+		staged:          make(map[string][]byte),
+		ledger:          newExecLedger(),
+	}
+	_, err := sb.readSmartFiles(paths, readSmartOptions{MaxBytes: 8200, Symbols: true})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got: %v", err)
+	}
+	if sb.ledger.remainingReadBytes() != maxReadBytesPerExec {
+		t.Fatalf("expected 0 quota bytes charged on cancelled context")
+	}
+}
+
 func BenchmarkReadSmartLargeFiles(b *testing.B) {
 	dir := b.TempDir()
 
@@ -1763,6 +2028,25 @@ func BenchmarkReadSmartLargeFiles(b *testing.B) {
 	}
 	if err := os.WriteFile(filepath.Join(dir, "handlers.go"), []byte(goBuilder.String()), 0644); err != nil {
 		b.Fatal(err)
+	}
+
+	// 100-file Go batch (~25 KiB each, ~2.5 MiB total) for parallel wave benchmarks
+	goBatchDir := filepath.Join(dir, "gobatch")
+	if err := os.MkdirAll(goBatchDir, 0755); err != nil {
+		b.Fatal(err)
+	}
+	goBatchPaths := make([]string, 100)
+	for i := range 100 {
+		rel := fmt.Sprintf("gobatch/mod_%03d.go", i)
+		goBatchPaths[i] = rel
+		var gb strings.Builder
+		fmt.Fprintf(&gb, "package gobatch\n\n// Module %03d generated for benchmark.\n", i)
+		for f := range 40 {
+			fmt.Fprintf(&gb, "func Mod%03dFn%02d(a, b int) int {\n\tx := a + %d\n\ty := b + %d\n\tif x > y {\n\t\treturn x - y\n\t}\n\treturn y - x\n}\n\n", i, f, i+f, f*2)
+		}
+		if err := os.WriteFile(filepath.Join(dir, rel), []byte(gb.String()), 0644); err != nil {
+			b.Fatal(err)
+		}
 	}
 
 	runBench := func(b *testing.B, paths []string, opts readSmartOptions) {
@@ -1803,5 +2087,11 @@ func BenchmarkReadSmartLargeFiles(b *testing.B) {
 	})
 	b.Run("Go2_2MiBSymbolsFalse", func(b *testing.B) {
 		runBench(b, []string{"handlers.go"}, readSmartOptions{Symbols: false})
+	})
+	b.Run("Batch100GoSymbolsTrue", func(b *testing.B) {
+		runBench(b, goBatchPaths, readSmartOptions{MaxBytes: 8200, Symbols: true, Optional: true})
+	})
+	b.Run("Batch100GoSymbolsFalse", func(b *testing.B) {
+		runBench(b, goBatchPaths, readSmartOptions{MaxBytes: 8200, Symbols: false, Optional: true})
 	})
 }

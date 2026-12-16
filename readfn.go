@@ -1319,13 +1319,16 @@ type readSmartOptions struct {
 }
 
 type readSmartEntry struct {
-	Rel       string
-	Data      []byte
-	Missing   bool
-	Bounded   bool
-	ByteSize  int64
-	HeadLines []string
-	TailLines []string
+	Rel          string
+	Data         []byte
+	Missing      bool
+	Bounded      bool
+	ByteSize     int64
+	HeadLines    []string
+	TailLines    []string
+	Lines        []string
+	Symbols      []symbolInfo
+	SymbolsReady bool
 }
 
 func normalizeReadSmartOptions(opts readSmartOptions) readSmartOptions {
@@ -1525,12 +1528,20 @@ func formatReadSmartOutlineFromBytes(rel string, data []byte, lineCount, share i
 }
 
 func formatReadSmartOutline(rel, text string, lines []string, byteSize, share int, opts readSmartOptions) string {
+	return formatReadSmartOutlineWithSymbols(rel, text, lines, nil, false, byteSize, share, opts)
+}
+
+func formatReadSmartOutlineWithSymbols(rel, text string, lines []string, precomputedSyms []symbolInfo, symsReady bool, byteSize, share int, opts readSmartOptions) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "=== %s (%d lines, %d bytes) [outline — use fs.readFn/fs.readLines] ===\n", rel, len(lines), byteSize)
 
 	var syms []symbolInfo
 	if opts.Symbols {
-		syms = extractSymbolsWithText(rel, text, lines)
+		if symsReady {
+			syms = precomputedSyms
+		} else {
+			syms = extractSymbolsWithText(rel, text, lines)
+		}
 	}
 
 	if len(syms) > 0 {
@@ -1581,6 +1592,117 @@ func formatReadSmartOutline(rel, text string, lines []string, byteSize, share in
 	return b.String()
 }
 
+type readSmartPrepared struct {
+	entry       readSmartEntry
+	lineCount   int
+	fullHeader  string
+	fullBodyLen int
+	isSmall     bool
+}
+
+func prepareReadSmartEntry(e readSmartEntry, opts readSmartOptions) (readSmartPrepared, int) {
+	if e.Missing {
+		hdr := fmt.Sprintf("=== %s [not found] ===\n", e.Rel)
+		return readSmartPrepared{entry: e, fullHeader: hdr, isSmall: true}, len(hdr)
+	}
+	if e.Bounded {
+		return readSmartPrepared{entry: e, isSmall: false}, 0
+	}
+	lineCount := bytes.Count(e.Data, []byte{'\n'}) + 1
+	hdr := fmt.Sprintf("=== %s (%d lines, %d bytes) ===\n", e.Rel, lineCount, len(e.Data))
+	bodyLen := numberedLinesByteLen(len(e.Data), lineCount)
+	small := lineCount <= opts.MaxLines
+	return readSmartPrepared{
+		entry:       e,
+		lineCount:   lineCount,
+		fullHeader:  hdr,
+		fullBodyLen: bodyLen,
+		isSmall:     small,
+	}, len(hdr) + bodyLen + 1
+}
+
+func computeReadSmartShare(remaining, totalFiles, idx int) int {
+	filesLeft := totalFiles - idx
+	if filesLeft <= 0 {
+		return 0
+	}
+	share := remaining / filesLeft
+	if totalFiles == 1 {
+		share = remaining
+	} else if share < 400 && remaining >= 400 {
+		share = 400
+	}
+	if share > remaining {
+		share = remaining
+	}
+	if share < 0 {
+		share = 0
+	}
+	return share
+}
+
+func formatReadSmartFull(prep []readSmartPrepared, totalFullBytes int) string {
+	var b strings.Builder
+	b.Grow(totalFullBytes)
+	for _, p := range prep {
+		b.WriteString(p.fullHeader)
+		if !p.entry.Missing {
+			lines := p.entry.Lines
+			if lines == nil {
+				lines = strings.Split(string(p.entry.Data), "\n")
+			}
+			b.WriteString(formatNumberedLines(lines, 1))
+			b.WriteByte('\n')
+		}
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func appendReadSmartSection(b *strings.Builder, p readSmartPrepared, share int, opts readSmartOptions) int {
+	if p.entry.Missing {
+		b.WriteString(p.fullHeader)
+		return len(p.fullHeader)
+	}
+	if p.entry.Bounded {
+		sec := formatReadSmartBoundedOutline(p.entry.Rel, p.entry.ByteSize, p.entry.HeadLines, p.entry.TailLines, share, opts)
+		b.WriteString(sec)
+		if !strings.HasSuffix(sec, "\n") {
+			b.WriteByte('\n')
+		}
+		return len(sec)
+	}
+	if p.isSmall && len(p.fullHeader)+p.fullBodyLen+1 <= share {
+		lines := p.entry.Lines
+		if lines == nil {
+			lines = strings.Split(string(p.entry.Data), "\n")
+		}
+		b.WriteString(p.fullHeader)
+		b.WriteString(formatNumberedLines(lines, 1))
+		b.WriteByte('\n')
+		return len(p.fullHeader) + p.fullBodyLen + 1
+	}
+
+	var sec string
+	if opts.Symbols && supportsSymbolExtraction(p.entry.Rel) {
+		var text string
+		lines := p.entry.Lines
+		if !p.entry.SymbolsReady || lines == nil {
+			text = string(p.entry.Data)
+			if lines == nil {
+				lines = strings.Split(text, "\n")
+			}
+		}
+		sec = formatReadSmartOutlineWithSymbols(p.entry.Rel, text, lines, p.entry.Symbols, p.entry.SymbolsReady, len(p.entry.Data), share, opts)
+	} else {
+		sec = formatReadSmartOutlineFromBytes(p.entry.Rel, p.entry.Data, p.lineCount, share, opts)
+	}
+	b.WriteString(sec)
+	if !strings.HasSuffix(sec, "\n") {
+		b.WriteByte('\n')
+	}
+	return len(sec)
+}
+
 // formatReadSmart formats small files with full 1-based numbered lines and automatically
 // switches large or budget-exceeding files to symbol/head/tail outlines within MaxBytes.
 func formatReadSmart(entries []readSmartEntry, opts readSmartOptions) string {
@@ -1589,114 +1711,31 @@ func formatReadSmart(entries []readSmartEntry, opts readSmartOptions) string {
 		return ""
 	}
 
-	type prepared struct {
-		entry       readSmartEntry
-		lineCount   int
-		fullHeader  string
-		fullBodyLen int
-		isSmall     bool
-	}
-
-	prep := make([]prepared, len(entries))
+	prep := make([]readSmartPrepared, len(entries))
 	allSmall := true
 	totalFullBytes := 0
 	for i, e := range entries {
-		if e.Missing {
-			hdr := fmt.Sprintf("=== %s [not found] ===\n", e.Rel)
-			prep[i] = prepared{entry: e, fullHeader: hdr, isSmall: true}
-			totalFullBytes += len(hdr)
-			continue
-		}
-		if e.Bounded {
-			allSmall = false
-			prep[i] = prepared{entry: e, isSmall: false}
-			continue
-		}
-		lineCount := bytes.Count(e.Data, []byte{'\n'}) + 1
-		hdr := fmt.Sprintf("=== %s (%d lines, %d bytes) ===\n", e.Rel, lineCount, len(e.Data))
-		bodyLen := numberedLinesByteLen(len(e.Data), lineCount)
-		small := lineCount <= opts.MaxLines
-		if !small {
+		p, fullBytes := prepareReadSmartEntry(e, opts)
+		if !p.isSmall {
 			allSmall = false
 		}
-		prep[i] = prepared{
-			entry:       e,
-			lineCount:   lineCount,
-			fullHeader:  hdr,
-			fullBodyLen: bodyLen,
-			isSmall:     small,
-		}
-		totalFullBytes += len(hdr) + bodyLen + 1
+		prep[i] = p
+		totalFullBytes += fullBytes
 	}
 
 	if allSmall && totalFullBytes <= opts.MaxBytes {
-		var b strings.Builder
-		b.Grow(totalFullBytes)
-		for _, p := range prep {
-			b.WriteString(p.fullHeader)
-			if !p.entry.Missing {
-				lines := strings.Split(string(p.entry.Data), "\n")
-				b.WriteString(formatNumberedLines(lines, 1))
-				b.WriteByte('\n')
-			}
-		}
-		return strings.TrimRight(b.String(), "\n")
+		return formatReadSmartFull(prep, totalFullBytes)
 	}
 
 	var b strings.Builder
 	remaining := opts.MaxBytes
 	for i, p := range prep {
 		if p.entry.Missing {
-			b.WriteString(p.fullHeader)
-			remaining -= len(p.fullHeader)
+			remaining -= appendReadSmartSection(&b, p, 0, opts)
 			continue
 		}
-		filesLeft := len(prep) - i
-		share := remaining / filesLeft
-		if len(prep) == 1 {
-			share = remaining
-		} else if share < 400 && remaining >= 400 {
-			share = 400
-		}
-		if share > remaining {
-			share = remaining
-		}
-		if share < 0 {
-			share = 0
-		}
-
-		if p.entry.Bounded {
-			sec := formatReadSmartBoundedOutline(p.entry.Rel, p.entry.ByteSize, p.entry.HeadLines, p.entry.TailLines, share, opts)
-			b.WriteString(sec)
-			if !strings.HasSuffix(sec, "\n") {
-				b.WriteByte('\n')
-			}
-			remaining -= len(sec)
-			continue
-		}
-
-		if p.isSmall && len(p.fullHeader)+p.fullBodyLen+1 <= share {
-			lines := strings.Split(string(p.entry.Data), "\n")
-			b.WriteString(p.fullHeader)
-			b.WriteString(formatNumberedLines(lines, 1))
-			b.WriteByte('\n')
-			remaining -= len(p.fullHeader) + p.fullBodyLen + 1
-			continue
-		}
-
-		var sec string
-		if opts.Symbols && supportsSymbolExtraction(p.entry.Rel) {
-			text := string(p.entry.Data)
-			lines := strings.Split(text, "\n")
-			sec = formatReadSmartOutline(p.entry.Rel, text, lines, len(p.entry.Data), share, opts)
-		} else {
-			sec = formatReadSmartOutlineFromBytes(p.entry.Rel, p.entry.Data, p.lineCount, share, opts)
-		}
-		b.WriteString(sec)
-		if !strings.HasSuffix(sec, "\n") {
-			b.WriteByte('\n')
-		}
-		remaining -= len(sec)
+		share := computeReadSmartShare(remaining, len(prep), i)
+		remaining -= appendReadSmartSection(&b, p, share, opts)
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
