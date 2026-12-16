@@ -723,7 +723,6 @@ type globalGitValidationCache struct {
 	hits        int64
 	misses      int64
 	puts        int64
-	evictions   int64
 }
 
 func newGlobalGitValidationCache(capacity int, guardWindow time.Duration) *globalGitValidationCache {
@@ -789,7 +788,7 @@ func (c *globalGitValidationCache) put(key gitValidationCacheKey, overrides []gi
 		overrides:   cloneGitConfigOverrides(overrides),
 		fingerprint: fp,
 	}
-	c.evictions += c.lru.putLocked(key, entry)
+	c.lru.putLocked(key, entry)
 	c.puts++
 	return true
 }
@@ -826,7 +825,6 @@ func (c *globalGitValidationCache) reset() {
 	c.hits = 0
 	c.misses = 0
 	c.puts = 0
-	c.evictions = 0
 }
 
 var globalGitValidation = newGlobalGitValidationCache(maxGlobalGitValidationCacheEntries, gitValidationTimestampGuardWindow)
@@ -3698,10 +3696,6 @@ func walkGitDirContainment(ctx context.Context, dirPath, boundary, label string,
 	})
 }
 
-func validateGitPathContainment(ctx context.Context, targetPath, boundary, label string, depth, maxDepth int, visitedEntries *int, maxEntries int, visitedDirs map[string]bool) error {
-	return validateGitPathContainmentWithType(ctx, targetPath, 0, boundary, label, depth, maxDepth, visitedEntries, maxEntries, visitedDirs, nil)
-}
-
 func validateGitPathContainmentWithType(ctx context.Context, targetPath string, knownType fs.FileMode, boundary, label string, depth, maxDepth int, visitedEntries *int, maxEntries int, visitedDirs map[string]bool, fp *gitValidationFingerprint) error {
 	if boundary == "" {
 		return nil
@@ -4112,10 +4106,6 @@ func isValidGitDir(ctx context.Context, gitDir, commonDir, boundary string, rema
 	return hasRefs, nil
 }
 
-func resolveContainedGitDirs(ctx context.Context, startDir, boundaryRoot string, remainingTotal *int64) ([]containedGitDirs, error) {
-	return resolveContainedGitDirsWithFingerprint(ctx, startDir, boundaryRoot, remainingTotal, nil)
-}
-
 func resolveContainedGitDirsWithFingerprint(ctx context.Context, startDir, boundaryRoot string, remainingTotal *int64, fp *gitValidationFingerprint) ([]containedGitDirs, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -4301,10 +4291,6 @@ func appendGitDirConfigSources(sources []gitConfigSource, gitDir, commonDir stri
 		*remainingModules -= len(commonModPaths)
 	}
 	return sources
-}
-
-func gitDirsConfigSources(dirs []containedGitDirs) []gitConfigSource {
-	return gitDirsConfigSourcesWithFingerprint(dirs, nil)
 }
 
 func gitDirsConfigSourcesWithFingerprint(dirs []containedGitDirs, fp *gitValidationFingerprint) []gitConfigSource {
@@ -4584,10 +4570,6 @@ func collectDangerousGitConfigOverridesWithFingerprint(ctx context.Context, star
 		fp.finalize()
 	}
 	return overrides, fp, nil
-}
-
-func scanDangerousGitConfigSources(ctx context.Context, cfgSources []gitConfigSource, canonicalBoundary string, remainingTotal *int64) ([]gitConfigOverride, error) {
-	return scanDangerousGitConfigSourcesWithFingerprint(ctx, cfgSources, canonicalBoundary, remainingTotal, nil)
 }
 
 func scanDangerousGitConfigSourcesWithFingerprint(ctx context.Context, cfgSources []gitConfigSource, canonicalBoundary string, remainingTotal *int64, fp *gitValidationFingerprint) ([]gitConfigOverride, error) {
