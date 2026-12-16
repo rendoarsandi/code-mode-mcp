@@ -41,9 +41,6 @@ const (
 	maxTailPreserveBytes    = 2048
 	maxScanFileBytes        = 2 * 1024 * 1024
 	maxRetainedScratchBytes = 256 * 1024
-	diskScanSniffBytes      = 8 * 1024
-	diskScanChunkBytes      = 32 * 1024
-	diskScanMaxHintBytes    = 64 * 1024
 )
 
 var errFileTooLarge = errors.New("file exceeds maximum scan size")
@@ -1062,76 +1059,14 @@ func (s *sandbox) readReaderForScanInto(r io.Reader, size int64, isRegular bool,
 	if maxFileBytes > 0 && maxFileBytes < readLimit {
 		readLimit = maxFileBytes
 	}
-	maxRead := readLimit + 1
-	sniffLimit := min(int64(diskScanSniffBytes), maxRead)
 
-	if int64(cap(buf)) < sniffLimit {
-		buf = make([]byte, 0, int(sniffLimit))
+	var sizeHint int64
+	if isRegular && size > 0 {
+		sizeHint = size
 	}
 
-	grewPastSniff := false
-	isBinary := false
-	var readErr error
-	for int64(len(buf)) < maxRead {
-		if !grewPastSniff && int64(len(buf)) >= sniffLimit {
-			grewPastSniff = true
-			if isRegular && size > 0 {
-				hint := min(size, readLimit, int64(diskScanMaxHintBytes))
-				if hint < maxRead {
-					hint++
-				}
-				if int64(cap(buf)) < hint {
-					next := make([]byte, len(buf), int(hint))
-					copy(next, buf)
-					buf = next
-				}
-			}
-		}
+	buf, bytesRead, isBinary, _, readErr := readStreamForScanInto(r, buf, readLimit, sizeHint, true)
 
-		if len(buf) == cap(buf) {
-			newCap := max(int64(cap(buf))*2, 512)
-			if newCap > maxRead {
-				newCap = maxRead
-			}
-			next := make([]byte, len(buf), int(newCap))
-			copy(next, buf)
-			buf = next
-		}
-
-		avail := cap(buf) - len(buf)
-		rem := maxRead - int64(len(buf))
-		if int64(avail) > rem {
-			avail = int(rem)
-		}
-		if !grewPastSniff {
-			sniffRem := sniffLimit - int64(len(buf))
-			if int64(avail) > sniffRem {
-				avail = int(sniffRem)
-			}
-		} else if avail > diskScanChunkBytes {
-			avail = diskScanChunkBytes
-		}
-
-		n, err := r.Read(buf[len(buf) : len(buf)+avail])
-		if n > 0 {
-			prevLen := len(buf)
-			buf = buf[:prevLen+n]
-			checkEnd := min(int64(len(buf)), readLimit)
-			if checkEnd > int64(prevLen) && bytes.IndexByte(buf[prevLen:int(checkEnd)], 0) != -1 {
-				isBinary = true
-				break
-			}
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			readErr = err
-			break
-		}
-	}
-
-	bytesRead := int64(len(buf))
 	if s.ledger != nil {
 		if qErr := s.ledger.recordReadBytes(bytesRead); qErr != nil {
 			return buf, bytesRead, false, qErr

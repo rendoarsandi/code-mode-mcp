@@ -1157,8 +1157,8 @@ func TestReadDiskFileForScanInto(t *testing.T) {
 		if err != nil || !isBinary {
 			t.Fatalf("got isBinary=%v err=%v, want isBinary=true err=nil", isBinary, err)
 		}
-		if bytesRead <= 0 || bytesRead > diskScanSniffBytes {
-			t.Fatalf("expected 0 < bytesRead <= %d, got %d", diskScanSniffBytes, bytesRead)
+		if bytesRead <= 0 || bytesRead > scanStreamSniffBytes {
+			t.Fatalf("expected 0 < bytesRead <= %d, got %d", scanStreamSniffBytes, bytesRead)
 		}
 		if int64(len(buf)) != bytesRead {
 			t.Fatalf("len(buf)=%d != bytesRead=%d", len(buf), bytesRead)
@@ -1174,9 +1174,9 @@ func TestReadDiskFileForScanInto(t *testing.T) {
 		if err != nil || !isBinary {
 			t.Fatalf("got isBinary=%v err=%v, want isBinary=true err=nil", isBinary, err)
 		}
-		maxExpected := int64(diskScanSniffBytes + diskScanChunkBytes)
-		if bytesRead <= diskScanSniffBytes || bytesRead > maxExpected {
-			t.Fatalf("expected %d < bytesRead <= %d, got %d", diskScanSniffBytes, maxExpected, bytesRead)
+		maxExpected := int64(scanStreamSniffBytes + scanStreamChunkBytes)
+		if bytesRead <= scanStreamSniffBytes || bytesRead > maxExpected {
+			t.Fatalf("expected %d < bytesRead <= %d, got %d", scanStreamSniffBytes, maxExpected, bytesRead)
 		}
 		if int64(len(buf)) != bytesRead {
 			t.Fatalf("len(buf)=%d != bytesRead=%d", len(buf), bytesRead)
