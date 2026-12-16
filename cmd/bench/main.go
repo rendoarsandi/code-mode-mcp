@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"code-mode-mcp/bench"
 )
@@ -25,6 +26,8 @@ func main() {
 		runMCPCLI(os.Args[2:])
 	case "live":
 		runLiveCLI(os.Args[2:])
+	case "worktree":
+		runWorktreeCLI(os.Args[2:])
 	case "-h", "--help", "help":
 		printUsage()
 	default:
@@ -41,12 +44,14 @@ Subcommands:
   offline   Run deterministic offline tool-accuracy & native-vs-code-mode token benchmarks.
   mcp       Start the Live A/B Benchmark MCP Server (stdio JSON-RPC) — zero LLM API keys needed!
   live      Run the headless CLI live A/B dry-run runner (supports -provider mock; API-key providers disabled).
+  worktree  Run an automated apples-to-apples A/B benchmark in temporary git worktrees via agy CLI.
 
 Examples:
   go run ./cmd/bench offline
   go run ./cmd/bench offline -json bench-offline.json
   go run ./cmd/bench mcp -server ./bin/code-mode-mcp -results .bench-results.json
-  go run ./cmd/bench live -provider mock -arms native,hybrid`)
+  go run ./cmd/bench live -provider mock -arms native,hybrid
+  go run ./cmd/bench worktree -repo /path/to/repo -model gemini-4-neon-low -effort low -arms native,hybrid -prompt "..." -verify "go test ./..."`)
 }
 
 func findRepoRoot() string {
@@ -176,5 +181,92 @@ func runLiveCLI(args []string) {
 			fmt.Fprintf(os.Stderr, "failed writing json report: %v\n", err)
 			os.Exit(1)
 		}
+	}
+}
+
+func runWorktreeCLI(args []string) {
+	fs := flag.NewFlagSet("worktree", flag.ExitOnError)
+	repoPath := fs.String("repo", "", "Path to target git repository (required)")
+	gitRef := fs.String("ref", "HEAD", "Git ref/commit/branch to detach worktrees at (default HEAD)")
+	model := fs.String("model", "gemini-4-neon-low", "Model ID for agy CLI (e.g. gemini-4-neon-low)")
+	effort := fs.String("effort", "low", "Reasoning effort for agy CLI (none|low|medium|high|xhigh|max)")
+	armsCSV := fs.String("arms", "native,hybrid", "Comma-separated arms: native,hybrid,codemode")
+	taskID := fs.String("task-id", "worktree-task", "Task identifier for reporting")
+	taskTitle := fs.String("task-title", "", "Optional human-readable task title")
+	prompt := fs.String("prompt", "", "Task prompt text (or use -prompt-file)")
+	promptFile := fs.String("prompt-file", "", "Optional path to file containing task prompt")
+	verifyCmd := fs.String("verify", "", "Optional shell command run inside each arm's worktree to grade pass/fail")
+	expectCSV := fs.String("expect", "", "Optional '||'-separated case-insensitive substrings required in the final answer")
+	label := fs.String("label", "", "Optional experiment label")
+	agyBin := fs.String("agy", "agy", "Path to agy CLI binary")
+	timeout := fs.Duration("timeout", 5*time.Minute, "Per-arm timeout")
+	jsonOut := fs.String("json", "", "Optional path to write full JSON results")
+	_ = fs.Parse(args)
+
+	if strings.TrimSpace(*repoPath) == "" {
+		fmt.Fprintln(os.Stderr, "error: -repo is required")
+		fs.Usage()
+		os.Exit(1)
+	}
+	taskPrompt := strings.TrimSpace(*prompt)
+	if *promptFile != "" {
+		raw, err := os.ReadFile(*promptFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error reading -prompt-file: %v\n", err)
+			os.Exit(1)
+		}
+		taskPrompt = strings.TrimSpace(string(raw))
+	}
+	if taskPrompt == "" {
+		fmt.Fprintln(os.Stderr, "error: -prompt or -prompt-file is required")
+		fs.Usage()
+		os.Exit(1)
+	}
+
+	var arms []string
+	for _, a := range strings.Split(*armsCSV, ",") {
+		if t := strings.TrimSpace(a); t != "" {
+			arms = append(arms, t)
+		}
+	}
+	var expect []string
+	if strings.TrimSpace(*expectCSV) != "" {
+		for _, item := range strings.Split(*expectCSV, "||") {
+			if t := strings.TrimSpace(item); t != "" {
+				expect = append(expect, t)
+			}
+		}
+	}
+
+	results, err := bench.RunWorktreeAB(context.Background(), bench.WorktreeBenchConfig{
+		RepoPath:         *repoPath,
+		GitRef:           *gitRef,
+		TaskID:           *taskID,
+		TaskTitle:        *taskTitle,
+		Prompt:           taskPrompt,
+		VerifyCmd:        *verifyCmd,
+		ExpectSubstrings: expect,
+		Arms:             arms,
+		Model:            *model,
+		Effort:           *effort,
+		Label:            *label,
+		AgyBin:           *agyBin,
+		Timeout:          *timeout,
+		Progress:         os.Stderr,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "worktree benchmark error: %v\n", err)
+		os.Exit(1)
+	}
+
+	fmt.Print(bench.FormatWorktreeABMarkdown(results))
+
+	if *jsonOut != "" {
+		b, _ := json.MarshalIndent(results, "", "  ")
+		if err := os.WriteFile(*jsonOut, b, 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "failed writing json report: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Fprintf(os.Stderr, "Wrote JSON report to %s\n", *jsonOut)
 	}
 }
