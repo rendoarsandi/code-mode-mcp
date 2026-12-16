@@ -3614,7 +3614,7 @@ func TestGitMetadataContainmentAllowsValidWorkspaces(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		dirs, err := resolveContainedGitDirs(context.Background(), linkedBare, ws, nil)
+		dirs, err := resolveContainedGitDirsWithFingerprint(context.Background(), linkedBare, ws, nil, nil)
 		if err != nil {
 			t.Fatalf("expected in-workspace bare repo with commondir to succeed, got: %v", err)
 		}
@@ -3626,9 +3626,9 @@ func TestGitMetadataContainmentAllowsValidWorkspaces(t *testing.T) {
 	t.Run("empty_boundary_root_no_panic", func(t *testing.T) {
 		ws := t.TempDir()
 		runGitHelper(t, ws, "init")
-		dirs, err := resolveContainedGitDirs(context.Background(), ws, "", nil)
+		dirs, err := resolveContainedGitDirsWithFingerprint(context.Background(), ws, "", nil, nil)
 		if err != nil {
-			t.Fatalf("resolveContainedGitDirs with empty boundaryRoot returned error: %v", err)
+			t.Fatalf("resolveContainedGitDirsWithFingerprint with empty boundaryRoot returned error: %v", err)
 		}
 		if len(dirs) == 0 || dirs[0].gitDir == "" {
 			t.Fatalf("expected gitDir to be resolved with empty boundaryRoot")
@@ -3636,7 +3636,7 @@ func TestGitMetadataContainmentAllowsValidWorkspaces(t *testing.T) {
 		if paths := findGitConfigPaths(ws, ""); len(paths) == 0 {
 			t.Fatalf("expected findGitConfigPaths to return paths with empty boundaryRoot")
 		}
-		if dirs2, err := resolveContainedGitDirs(context.Background(), "", "", nil); err != nil || len(dirs2) != 0 {
+		if dirs2, err := resolveContainedGitDirsWithFingerprint(context.Background(), "", "", nil, nil); err != nil || len(dirs2) != 0 {
 			t.Fatalf("expected empty result for empty startDir, got %+v, err=%v", dirs2, err)
 		}
 	})
@@ -4071,7 +4071,7 @@ func TestGitInternalMetadataContainmentBoundsAndEdgeCases(t *testing.T) {
 		if err := os.MkdirAll(deepDir, 0755); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := resolveContainedGitDirs(context.Background(), ws, ws, nil); err == nil || !strings.Contains(err.Error(), "depth exceeds limit") {
+		if _, err := resolveContainedGitDirsWithFingerprint(context.Background(), ws, ws, nil, nil); err == nil || !strings.Contains(err.Error(), "depth exceeds limit") {
 			t.Fatalf("expected depth limit error, got: %v", err)
 		}
 	})
@@ -4093,7 +4093,7 @@ func TestGitInternalMetadataContainmentBoundsAndEdgeCases(t *testing.T) {
 		}
 		visitedEntries := 0
 		visitedDirs := make(map[string]bool)
-		err = validateGitPathContainment(context.Background(), dir, boundary, "git metadata path", 0, maxGitMetadataWalkDepth, &visitedEntries, 5, visitedDirs)
+		err = validateGitPathContainmentWithType(context.Background(), dir, 0, boundary, "git metadata path", 0, maxGitMetadataWalkDepth, &visitedEntries, 5, visitedDirs, nil)
 		if err == nil || !strings.Contains(err.Error(), "entry count exceeds limit") {
 			t.Fatalf("expected entry count limit error, got: %v", err)
 		}
@@ -4106,7 +4106,7 @@ func TestGitInternalMetadataContainmentBoundsAndEdgeCases(t *testing.T) {
 		if err := os.Symlink(refsDir, filepath.Join(refsDir, "loop")); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := resolveContainedGitDirs(context.Background(), ws, ws, nil); err != nil {
+		if _, err := resolveContainedGitDirsWithFingerprint(context.Background(), ws, ws, nil, nil); err != nil {
 			t.Fatalf("expected in-workspace directory symlink loop to terminate cleanly, got: %v", err)
 		}
 	})
@@ -4118,7 +4118,7 @@ func TestGitInternalMetadataContainmentBoundsAndEdgeCases(t *testing.T) {
 		if err := os.Symlink(loopPath, loopPath); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := resolveContainedGitDirs(context.Background(), ws, ws, nil); err == nil {
+		if _, err := resolveContainedGitDirsWithFingerprint(context.Background(), ws, ws, nil, nil); err == nil {
 			t.Fatalf("expected self-referencing symlink loop to fail closed")
 		}
 	})
@@ -4129,7 +4129,7 @@ func TestGitInternalMetadataContainmentBoundsAndEdgeCases(t *testing.T) {
 		if err := os.Symlink(filepath.Join(ws, ".git", "refs", "heads", "missing-target"), filepath.Join(ws, ".git", "refs", "heads", "dangling-ok")); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := resolveContainedGitDirs(context.Background(), ws, ws, nil); err != nil {
+		if _, err := resolveContainedGitDirsWithFingerprint(context.Background(), ws, ws, nil, nil); err != nil {
 			t.Fatalf("expected dangling symlink within workspace to be allowed, got: %v", err)
 		}
 	})
@@ -4567,11 +4567,11 @@ func (s *sandbox) stageWriteWithOriginal(abs, rel string, data []byte, origData 
 }
 
 func findGitConfigPaths(startDir, boundaryRoot string) []string {
-	dirs, err := resolveContainedGitDirs(context.Background(), startDir, boundaryRoot, nil)
+	dirs, err := resolveContainedGitDirsWithFingerprint(context.Background(), startDir, boundaryRoot, nil, nil)
 	if err != nil || len(dirs) == 0 {
 		return nil
 	}
-	sources := gitDirsConfigSources(dirs)
+	sources := gitDirsConfigSourcesWithFingerprint(dirs, nil)
 	paths := make([]string, len(sources))
 	for i, src := range sources {
 		paths[i] = src.path
@@ -4638,8 +4638,8 @@ func BenchmarkGitMetadataWalk_ResolveContainedGitDirs(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {
-				if _, err := resolveContainedGitDirs(context.Background(), ws, ws, nil); err != nil {
-					b.Fatalf("resolveContainedGitDirs failed: %v", err)
+				if _, err := resolveContainedGitDirsWithFingerprint(context.Background(), ws, ws, nil, nil); err != nil {
+					b.Fatalf("resolveContainedGitDirsWithFingerprint failed: %v", err)
 				}
 			}
 		})
@@ -4941,7 +4941,7 @@ func TestGitMetadataUnsortedWalkEdgeCases(t *testing.T) {
 		if err := os.Symlink(outside, packPath); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := resolveContainedGitDirs(context.Background(), ws, ws, nil); err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+		if _, err := resolveContainedGitDirsWithFingerprint(context.Background(), ws, ws, nil, nil); err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
 			t.Fatalf("expected symlink escape error for objects/pack, got: %v", err)
 		}
 	})
@@ -4968,7 +4968,7 @@ func TestGitMetadataUnsortedWalkEdgeCases(t *testing.T) {
 		if err := os.Symlink(inWsTarget, dir01); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := resolveContainedGitDirs(context.Background(), ws, ws, nil); err != nil {
+		if _, err := resolveContainedGitDirsWithFingerprint(context.Background(), ws, ws, nil, nil); err != nil {
 			t.Fatalf("expected in-workspace symlink and regular file in objects to succeed, got: %v", err)
 		}
 	})
@@ -4977,7 +4977,7 @@ func TestGitMetadataUnsortedWalkEdgeCases(t *testing.T) {
 		ws := makeGitRepoWithLooseObjects(t, 0)
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		if _, err := resolveContainedGitDirs(ctx, ws, ws, nil); !errors.Is(err, context.Canceled) {
+		if _, err := resolveContainedGitDirsWithFingerprint(ctx, ws, ws, nil, nil); !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled, got: %v", err)
 		}
 	})
