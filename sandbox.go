@@ -867,6 +867,7 @@ type sandbox struct {
 	diffMode                   string
 	diffBytes                  int
 	allowShell                 bool
+	shellExecuted              bool
 	timeout                    time.Duration
 	out                        *boundedBuffer
 	originals                  map[string]origFileSnap
@@ -1486,9 +1487,12 @@ func (s *sandbox) scanWorkspaceCommonDirs(boundaryRoot string) workspaceCommonDi
 		maxEntries = maxWorkspaceCommonDirScanEntries
 	}
 	cacheKey := workspaceCommonDirCacheKey{root: canonRoot, scanCap: maxEntries}
-	if cached, ok := globalWorkspaceCommonDirs.get(cacheKey); ok {
-		s.workspaceCommonDirs = &cached
-		return cached
+	globalCacheAllowed := !globalJobs.HasRunningJobs()
+	if globalCacheAllowed {
+		if cached, ok := globalWorkspaceCommonDirs.get(cacheKey); ok {
+			s.workspaceCommonDirs = &cached
+			return cached
+		}
 	}
 
 	type dirQueueItem struct {
@@ -1595,7 +1599,9 @@ func (s *sandbox) scanWorkspaceCommonDirs(boundaryRoot string) workspaceCommonDi
 		truncated: truncated,
 	}
 	s.workspaceCommonDirs = &res
-	globalWorkspaceCommonDirs.put(cacheKey, res)
+	if globalCacheAllowed && !globalJobs.HasRunningJobs() {
+		globalWorkspaceCommonDirs.put(cacheKey, res)
+	}
 	return res
 }
 
@@ -4978,6 +4984,7 @@ func parseShellCheckOpts(vm *goja.Runtime, optsVal goja.Value, label string, all
 }
 
 func (s *sandbox) runShellCommand(cmdStr, stdinStr string) (code int, stdout string, stderr string, timedOut bool, err error) {
+	s.shellExecuted = true
 	if err := s.commitStaged(); err != nil {
 		return -1, "", "", false, err
 	}
@@ -4988,6 +4995,7 @@ func (s *sandbox) runShellCommand(cmdStr, stdinStr string) (code int, stdout str
 }
 
 func (s *sandbox) execShellWithDetach(cmdStr, stdinStr string, detachAfterMs int) (detached bool, job *bgJob, code int, stdout string, stderr string, timedOut bool, err error) {
+	s.shellExecuted = true
 	if detachAfterMs > 0 {
 		if err := s.commitStaged(); err != nil {
 			return false, nil, -1, "", "", false, err
@@ -4996,6 +5004,8 @@ func (s *sandbox) execShellWithDetach(cmdStr, stdinStr string, detachAfterMs int
 		detached, job, code, stdout, stderr, timedOut, err = globalJobs.RunWithDetach(s.ctx, s.root, cmdStr, stdinStr, detachAfterMs)
 		if detached {
 			s.disableCommittedData()
+		} else {
+			s.invalidateGlobalGitValidationCache()
 		}
 		return detached, job, code, stdout, stderr, timedOut, err
 	}
@@ -5814,7 +5824,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 	defer sb.cleanupTmpDir()
 	defer sb.closeZipCache()
 	defer func() {
-		if sb.allowShell {
+		if sb.allowShell && (sb.shellExecuted || globalJobs.HasRunningJobs()) {
 			sb.invalidateGlobalWorkspaceCommonDirCache()
 			sb.invalidateGlobalGitValidationCache()
 		}
@@ -7368,6 +7378,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 					optsVal = call.Arguments[1]
 				}
 				opts := parseShellRunOpts(vm, optsVal, "sh.parallel", false, false)
+				sb.shellExecuted = true
 				if err := sb.commitStaged(); err != nil {
 					panic(vm.NewGoError(err))
 				}
@@ -7408,6 +7419,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 					optsVal = call.Arguments[1]
 				}
 				opts := parseShellCheckOpts(vm, optsVal, "sh.checkAll", false)
+				sb.shellExecuted = true
 				if err := sb.commitStaged(); err != nil {
 					panic(vm.NewGoError(err))
 				}
@@ -7451,6 +7463,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 						}
 					}
 				}
+				sb.shellExecuted = true
 				if err := sb.commitStaged(); err != nil {
 					panic(vm.NewGoError(err))
 				}
@@ -7481,6 +7494,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				if len(call.Arguments) >= 2 && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
 					waitMs = int(call.Arguments[1].ToInteger())
 				}
+				sb.shellExecuted = true
 				res, err := globalJobs.Wait(sb.ctx, id, waitMs)
 				sb.invalidateCommittedData()
 				if err != nil {
@@ -7494,6 +7508,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 					panic(vm.NewTypeError("sh.kill(jobId) requires jobId"))
 				}
 				id := int(call.Arguments[0].ToInteger())
+				sb.shellExecuted = true
 				res, err := globalJobs.Kill(id)
 				sb.invalidateCommittedData()
 				if err != nil {
