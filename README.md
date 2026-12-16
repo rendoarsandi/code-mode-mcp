@@ -52,9 +52,9 @@ go build -o bin/code-mode-mcp .
 ```
 > **Sticky `cwd`:** `cwd` is remembered per `sessionId` and across MCP calls after the first use, or you can pre-configure a default workspace root via `-cwd /path/to/repo` in `"args"` or `CODE_MODE_CWD`.
 
-## Quick Start & Agent Rules Setup
+## Quick Start, Global Skill & Agent Rules Setup
 
-After cloning and building (`go build -o bin/code-mode-mcp .`), agents get the best results when your global rules tell them **when to use `code_read`, when to use native edits, and when to use `code_exec`**.
+This repo ships the ready-to-install global skill at `skills/code-mode/SKILL.md` plus the benchmark-tested **Full Code Mode Policy** for your global rules file.
 
 ### Option A — Let Your AI Configure Everything Automatically
 Paste this prompt into your AI coding assistant right after cloning:
@@ -62,24 +62,36 @@ Paste this prompt into your AI coding assistant right after cloning:
 > Set up `code-mode-mcp` from `<path-to-cloned-repo>`:
 > 1. Run `go test ./... && go build -o bin/code-mode-mcp .` inside the repo.
 > 2. Register `code-mode` in my MCP client config pointing to `<path-to-cloned-repo>/bin/code-mode-mcp`.
-> 3. Add the benchmark-tested `Code Mode (code-mode MCP)` global rule from `README.md` ("Option B") to my global rules file (`~/.gemini/GEMINI.md`, `~/.claude/CLAUDE.md`, or `.cursorrules`).
+> 3. Copy `<path-to-cloned-repo>/skills/code-mode/SKILL.md` into my global skills directory (`~/.gemini/skills/code-mode/SKILL.md` for Antigravity, or `~/.agents/skills/code-mode/SKILL.md` for other skill-compatible agents).
+> 4. Add the `Code Mode (code-mode MCP) — Full Code Mode Policy` block from `README.md` ("Option B") to my global rules file (`~/.gemini/GEMINI.md`, `~/.claude/CLAUDE.md`, or `.cursorrules`).
 
-### Option B — Manual Global Rules (Copy-Paste)
-Add this block to `~/.gemini/GEMINI.md` (Antigravity), `~/.claude/CLAUDE.md`, or your editor's rules file:
+### Option B — Manual Setup (Global Skill + Global Rules)
+1. **Install the global skill** (`skills/code-mode/SKILL.md`):
+```bash
+# Antigravity:
+mkdir -p ~/.gemini/skills/code-mode && cp skills/code-mode/SKILL.md ~/.gemini/skills/code-mode/SKILL.md
+# Cross-agent (~/.agents/skills):
+mkdir -p ~/.agents/skills/code-mode && cp skills/code-mode/SKILL.md ~/.agents/skills/code-mode/SKILL.md
+```
+
+2. **Add the global rules block** to `~/.gemini/GEMINI.md` (Antigravity), `~/.claude/CLAUDE.md`, or your editor's rules file:
 
 ````markdown
-- **Code Mode (`code-mode` MCP) — Hybrid Threshold Policy:**
-  - **Native `read_file` / `run_command` for quick 1-off lookups:** use native `read_file` for 1–2 known files, binary/media files (images, PDFs, audio, video), MCP tool schema files, or when `code-mode` MCP is unavailable; use native `run_command` for single tiny commands (<20 lines output).
-  - **Use `code_read({ code, cwd?, maxOutputBytes?, timeoutMs?, outputId?, outputOffset? })`** for **3+ files, repo discovery/audits, cross-file `grep`/`grepFn`/`findSymbol`/`callers`, large files (`fs.readSmart`/`fs.symbols`/`fs.readFn`), read-only `git.*`, and `zip.*`**:
-    - `fs.readSmart(pathOrArr)` reads small files in full and auto-outlines large files within the inline budget (soft-failing missing entries with `[not found]` by default on arrays). `cwd` is sticky per `sessionId` and across calls after the first use.
-    - **Batch discovery into 1–3 `code_read` scripts** — never issue sequential 1-file-per-turn `code_read` calls.
-  - **Use parallel native `edit_file` / `write_file`** by default for **normal edits (1–9 files)** — preserves native diffs, avoids JS template-literal escaping friction, and emits fewer output tokens.
-  - **Use `code_exec({ code, cwd?, dryRun?, atomic?, diffMode?, allowShell?, maxOutputBytes?, timeoutMs? })`** by default for **builds, linters, and test suites** (`sh.{check,checkAll,parallel,$,run,tmpFile}`) and for **10+ file mechanical bulk refactors** or `dryRun: true` previews (`fs.{edit,editLines,write}` with `diffMode: "stat"` or `"none"`).
-    - **Always store and print every `sh.check()` result (`ok`, `code`)** — never run bare sequential `sh.check(...); sh.check(...);`, because `code_exec` only returns the last expression and silently masks earlier failures.
+- **Code Mode (`code-mode` MCP) — Full Code Mode Policy:**
+  - **Default to `code_read({ code, cwd?, maxOutputBytes?, timeoutMs?, outputId?, outputOffset? })`** for **all text-file reading, repo discovery/audits, search (`grep`/`grepFn`/`findSymbol`/`callers`), large files (`fs.readSmart`/`fs.symbols`/`fs.readFn`/`fs.readFnAt`), read-only `git.*`, and `zip.*`**:
+    - **Batch aggressively into 1–2 `code_read` scripts** — never issue sequential 1-file-per-turn `code_read` calls (each extra LLM step re-reads cached prompt context).
+    - Pass `cwd` on the first call (`cwd` is sticky per `sessionId` and across calls afterward). Use `fs.readSmart(pathOrArr)` / `fs.readFn` / `fs.callers` to keep output concise, and paginate truncated outputs with `{ outputId, outputOffset }`.
+  - **Default to `code_exec({ code, cwd?, dryRun?, atomic?, diffMode?, allowShell?, maxOutputBytes?, timeoutMs? })`** for **all text-file edits and file creation** (`fs.edit`, `fs.editLines`, `fs.write`):
+    - **Batch related edits across files into a single atomic `code_exec` call** with `diffMode: "stat"` (or `"none"`) to minimize LLM steps and avoid context bloat.
+    - Avoid JS escaping retries by using `fs.editLines(path, start, end, replacement, { expectStart, expectEnd })` or array `.join("\n")` when editing blocks with backticks/nested quotes, and `dryRun: true` before risky bulk refactors.
+  - **Use native tools only where Code Mode is not suitable:**
+    - **Always use native `run_command`** for builds, linters, test suites, dev servers, and shell commands so long-running processes run visibly/asynchronously without blocking inside an MCP call.
+    - **Use native `read_file` only for binary/media files** (images, PDFs, audio, video), MCP tool schema files, or when `code-mode` MCP is unavailable.
+    - **Fallback to native `edit_file` / `write_file`** only if `code-mode` MCP is unavailable, the file is outside the workspace jail, or a `code_exec` edit hits escaping friction.
 ````
 
-### Why This Split Works
-Controlled A/B benchmarks showed that **`code_read` (`fs.readSmart` + AST/symbol slicing)** cuts prompt tokens by **~40–50%** and avoids context bloat, while **parallel native `edit_file` / `write_file`** for 1–9 file edits generates **fewer output tokens** (the priciest token type) and avoids JS string/backtick escaping errors, with `code_exec` handling **builds, tests, and 10+ file atomic refactors**.
+### Why Full Code Mode Works
+Live apples-to-apples git-worktree A/B benchmarks on real multi-package Go repos showed that batching discovery into `code_read` and batching multi-file edits into a single atomic `code_exec` (`diffMode: "stat"`) cuts both **uncached input tokens** and **output tokens** (~16–17% lower total billed tokens and 3× fewer tool calls) at identical 100% pass quality, while keeping native `run_command` for visible/async builds and tests.
 
 ## Benchmarks (Offline & Zero-API Live A/B via MCP)
 
@@ -123,8 +135,25 @@ Instead of calling an external LLM API, run `code-mode-bench mcp` as an MCP serv
 
 > **Fairness tip:** To prevent cross-arm memory contamination, run Arm A (`native`) and Arm B (`hybrid`) in separate fresh subagents, then call `bench_report` from the coordinator.
 
-### 3. Headless CLI Live Runner (Optional)
-Also supports deterministic offline dry-runs (`-provider mock`) or direct HTTP API runs (`openai`, `anthropic`, `gemini`):
+### 3. Automated Git Worktree Live A/B Runner (Real Repos via `agy` CLI)
+Creates a fresh detached temporary `git worktree` at the exact same pinned commit SHA for every arm, runs `agy --output-format stream-json` with the exact same `--model` and `--effort`, parses exact model-billed tokens (`input`, `cache_read`, `output`, `thinking`, `total`) and arm compliance, runs `-verify`, and removes/prunes every temp worktree automatically:
+
+```bash
+./bin/code-mode-bench worktree \
+  -repo /path/to/repo \
+  -ref HEAD \
+  -model gemini-4-neon-low \
+  -effort low \
+  -arms native,hybrid,codemode \
+  -prompt "Audit callers and add helper + unit tests" \
+  -verify "go test ./..." \
+  -json worktree-ab.json
+```
+
+*(MCP `bench_start` also accepts optional `repoPath`, `gitRef`, `prompt`, `verifyCmd`, and `expectSubstrings` to run detached git worktree tasks via MCP.)*
+
+### 4. Headless CLI Dry-Run Runner (Optional)
+Deterministic mock dry-run of the live A/B loop:
 
 ```bash
 ./bin/code-mode-bench live -provider mock -arms native,hybrid

@@ -252,14 +252,19 @@ func (s *MCPBenchServer) toolsList() []map[string]any {
 		},
 		{
 			"name":        "bench_start",
-			"description": "Start an isolated live benchmark run for a (taskId, arm) pair. Creates a fresh temporary fixture repo and returns runId, task prompt, and arm rules.",
+			"description": "Start an isolated live benchmark run for a (taskId, arm) pair. Creates a fresh temporary fixture repo by default, or a detached temporary git worktree when repoPath is provided.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"taskId": map[string]any{"type": "string", "description": "Task ID from bench_list_tasks (e.g. audit-callers, bugfix-large-file, bulk-refactor-12, multi-lang-trace)."},
-					"arm":    map[string]any{"type": "string", "enum": []string{"native", "hybrid", "codemode"}, "description": "Benchmark arm controlling which tools are permitted."},
-					"label":  map[string]any{"type": "string", "description": "Optional experiment label to group A/B runs in bench_report."},
-					"model":  map[string]any{"type": "string", "description": "Optional model name label for reporting."},
+					"taskId":           map[string]any{"type": "string", "description": "Task ID from bench_list_tasks (or custom task ID when repoPath is set)."},
+					"arm":              map[string]any{"type": "string", "enum": []string{"native", "hybrid", "codemode"}, "description": "Benchmark arm controlling which tools are permitted."},
+					"label":            map[string]any{"type": "string", "description": "Optional experiment label to group A/B runs in bench_report."},
+					"model":            map[string]any{"type": "string", "description": "Optional model name label for reporting."},
+					"repoPath":         map[string]any{"type": "string", "description": "Optional path to a real git repository. When set, creates an isolated detached git worktree at gitRef instead of the synthetic fixture."},
+					"gitRef":           map[string]any{"type": "string", "description": "Optional git ref/commit/branch for repoPath (default HEAD)."},
+					"prompt":           map[string]any{"type": "string", "description": "Task prompt (required when repoPath is provided)."},
+					"verifyCmd":        map[string]any{"type": "string", "description": "Optional shell command run inside the worktree during bench_submit to grade pass/fail."},
+					"expectSubstrings": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional case-insensitive substrings required in the final answer for grading."},
 				},
 				"required": []string{"taskId", "arm"},
 			},
@@ -447,13 +452,43 @@ func (s *MCPBenchServer) handleToolCall(name string, args map[string]any) map[st
 	case "bench_start":
 		taskID := strArg("taskId")
 		arm := strArg("arm")
-		task, ok := FindTask(taskID)
-		if !ok {
-			return textResult(fmt.Sprintf("unknown taskId %q; call bench_list_tasks first", taskID), true)
-		}
+		repoPath := strings.TrimSpace(strArg("repoPath"))
 		if arm != "native" && arm != "hybrid" && arm != "codemode" {
 			return textResult(fmt.Sprintf("invalid arm %q (must be native, hybrid, or codemode)", arm), true)
 		}
+
+		var task BenchTask
+		if repoPath != "" {
+			customPrompt := strings.TrimSpace(strArg("prompt"))
+			if customPrompt == "" {
+				return textResult("prompt is required when repoPath is set", true)
+			}
+			verifyCmd := strings.TrimSpace(strArg("verifyCmd"))
+			var expectSubstrings []string
+			if rawArr, ok := args["expectSubstrings"].([]any); ok {
+				for _, elem := range rawArr {
+					if s, ok := elem.(string); ok && strings.TrimSpace(s) != "" {
+						expectSubstrings = append(expectSubstrings, s)
+					}
+				}
+			}
+			task = BenchTask{
+				ID:       taskID,
+				Title:    fmt.Sprintf("Worktree task (%s)", filepath.Base(repoPath)),
+				Category: "worktree",
+				Prompt:   customPrompt,
+				Grade: func(ws *NativeWorkspace, _ *FixtureGroundTruth, finalAnswer string) GradeResult {
+					return GradeWorktreeTask(ws.Root, verifyCmd, expectSubstrings, finalAnswer)
+				},
+			}
+		} else {
+			var ok bool
+			task, ok = FindTask(taskID)
+			if !ok {
+				return textResult(fmt.Sprintf("unknown taskId %q; call bench_list_tasks first (or pass repoPath + prompt for a git worktree task)", taskID), true)
+			}
+		}
+
 		reserved, limit := s.reserveRunSlot()
 		if !reserved {
 			return textResult(fmt.Sprintf("active benchmark run limit reached (%d); submit or wait for idle runs to expire before starting a new run", limit), true)
@@ -465,18 +500,37 @@ func (s *MCPBenchServer) handleToolCall(name string, args map[string]any) map[st
 			}
 		}()
 
-		gt, cleanup, err := CreateFixtureRepo(task.WithTaxBug)
-		if err != nil {
-			return textResult("failed to create fixture workspace: "+err.Error(), true)
+		var (
+			wsRoot  string
+			gt      *FixtureGroundTruth
+			cleanup func()
+			gitSHA  string
+		)
+		if repoPath != "" {
+			wt, err := CreateTempWorktree(repoPath, strArg("gitRef"))
+			if err != nil {
+				return textResult("failed to create temp git worktree: "+err.Error(), true)
+			}
+			wsRoot = wt.WorktreeDir
+			gitSHA = wt.GitSHA
+			cleanup = wt.Cleanup
+		} else {
+			var err error
+			gt, cleanup, err = CreateFixtureRepo(task.WithTaxBug)
+			if err != nil {
+				return textResult("failed to create fixture workspace: "+err.Error(), true)
+			}
+			wsRoot = gt.RootDir
 		}
-		nativeWS, err := NewNativeWorkspace(gt.RootDir)
+
+		nativeWS, err := NewNativeWorkspace(wsRoot)
 		if err != nil {
 			cleanup()
 			return textResult("failed to init workspace: "+err.Error(), true)
 		}
 		var mcpClient *MCPClient
 		if arm == "hybrid" || arm == "codemode" {
-			mcpClient, err = StartMCPClient(s.ServerBin, gt.RootDir)
+			mcpClient, err = StartMCPClient(s.ServerBin, wsRoot)
 			if err != nil {
 				cleanup()
 				return textResult("failed to start code-mode-mcp: "+err.Error(), true)
@@ -514,7 +568,7 @@ func (s *MCPBenchServer) handleToolCall(name string, args map[string]any) map[st
 			allowed = []string{"bench_code_read", "bench_code_exec", "bench_submit"}
 		}
 
-		out, _ := json.MarshalIndent(map[string]any{
+		respPayload := map[string]any{
 			"runId":        id,
 			"taskId":       task.ID,
 			"taskTitle":    task.Title,
@@ -523,7 +577,11 @@ func (s *MCPBenchServer) handleToolCall(name string, args map[string]any) map[st
 			"policy":       policy,
 			"prompt":       task.Prompt,
 			"instructions": "Solve the prompt using ONLY the allowedTools for this runId, then call bench_submit({ runId, answer }). Do NOT inspect host filesystem outside bench_* tools.",
-		}, "", "  ")
+		}
+		if gitSHA != "" {
+			respPayload["gitSha"] = gitSHA
+		}
+		out, _ := json.MarshalIndent(respPayload, "", "  ")
 		return textResult(string(out), false)
 
 	case "bench_native":

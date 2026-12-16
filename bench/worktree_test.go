@@ -1,0 +1,269 @@
+package bench
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func initTempGitRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	mustGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Bench Test",
+			"GIT_AUTHOR_EMAIL=bench@example.com",
+			"GIT_COMMITTER_NAME=Bench Test",
+			"GIT_COMMITTER_EMAIL=bench@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+
+	mustGit("init")
+	if err := os.WriteFile(filepath.Join(dir, "hello.txt"), []byte("hello world\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustGit("add", "hello.txt")
+	mustGit("commit", "-m", "initial commit")
+	return dir
+}
+
+func TestCreateTempWorktreeIsolationAndCleanup(t *testing.T) {
+	repo := initTempGitRepo(t)
+
+	wt, err := CreateTempWorktree(repo, "HEAD")
+	if err != nil {
+		t.Fatalf("CreateTempWorktree: %v", err)
+	}
+	if len(wt.GitSHA) < 7 {
+		t.Fatalf("expected resolved git SHA, got %q", wt.GitSHA)
+	}
+	wtPath := wt.WorktreeDir
+
+	// Mutate file inside worktree and verify parent repo stays untouched.
+	if err := os.WriteFile(filepath.Join(wtPath, "hello.txt"), []byte("mutated in worktree\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	origBytes, err := os.ReadFile(filepath.Join(repo, "hello.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(origBytes) != "hello world\n" {
+		t.Fatalf("parent repo was mutated: %q", string(origBytes))
+	}
+
+	diffStat, err := wt.DiffStat()
+	if err != nil {
+		t.Fatalf("DiffStat: %v", err)
+	}
+	if !strings.Contains(diffStat, "hello.txt") {
+		t.Fatalf("expected hello.txt in diffStat, got %q", diffStat)
+	}
+
+	status, err := wt.StatusShort()
+	if err != nil {
+		t.Fatalf("StatusShort: %v", err)
+	}
+	if !strings.Contains(status, "M hello.txt") {
+		t.Fatalf("expected modified hello.txt in status, got %q", status)
+	}
+
+	wt.Cleanup()
+	// Idempotent second cleanup must not fail.
+	wt.Cleanup()
+
+	if _, err := os.Stat(wtPath); !os.IsNotExist(err) {
+		t.Fatalf("expected worktree dir %s to be deleted after cleanup", wtPath)
+	}
+	wtList, err := runGit(repo, "worktree", "list")
+	if err != nil {
+		t.Fatalf("git worktree list: %v", err)
+	}
+	if strings.Contains(wtList, wtPath) {
+		t.Fatalf("expected worktree %s to be pruned from git worktree list:\n%s", wtPath, wtList)
+	}
+}
+
+func TestParseAgyStreamJSONAndArmCompliance(t *testing.T) {
+	ndjson := strings.Join([]string{
+		`warning: non-json stderr/stdout noise line`,
+		`{"event":"init","conversation_id":"conv-123","init":{"model":"gemini-4-neon-low","cwd":"/tmp/wt"}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-123","step_index":1,"state":"DONE","step_type":"agent_response","duration_seconds":2.1,"usage":{"input_tokens":10000,"output_tokens":150,"thinking_tokens":100,"cache_read_tokens":0,"total_tokens":10150}}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-123","step_index":2,"state":"DONE","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"code-mode","ToolName":"code_read"}}}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-123","step_index":3,"state":"DONE","step_type":"tool","tool_name":"edit_file","tool_info":{"name":"edit_file"}}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-123","step_index":4,"state":"DONE","step_type":"agent_response","duration_seconds":1.4,"usage":{"input_tokens":2000,"output_tokens":50,"thinking_tokens":20,"cache_read_tokens":9500,"total_tokens":2050}}}`,
+		`{"event":"result","result":{"conversation_id":"conv-123","status":"SUCCESS","response":"fixed","duration_seconds":4.2,"num_turns":1,"usage":{"input_tokens":12000,"output_tokens":200,"thinking_tokens":120,"cache_read_tokens":9500,"total_tokens":12200}}}`,
+	}, "\n")
+
+	mHybrid, err := ParseAgyStreamJSON([]byte(ndjson), "hybrid")
+	if err != nil {
+		t.Fatalf("ParseAgyStreamJSON(hybrid): %v", err)
+	}
+	if mHybrid.ConversationID != "conv-123" || mHybrid.ReportedModel != "gemini-4-neon-low" {
+		t.Fatalf("unexpected metadata: %+v", mHybrid)
+	}
+	if mHybrid.LLMSteps != 2 || mHybrid.ToolCalls != 2 || mHybrid.CodeModeToolCalls != 1 || mHybrid.NativeToolCalls != 1 {
+		t.Fatalf("unexpected step/tool counts: %+v", mHybrid)
+	}
+	if mHybrid.InputTokens != 12000 || mHybrid.CacheReadTokens != 9500 || mHybrid.TotalPromptTokens != 21500 || mHybrid.OutputTokens != 200 || mHybrid.ThinkingTokens != 120 {
+		t.Fatalf("unexpected token counts: %+v", mHybrid)
+	}
+	if len(mHybrid.ArmViolations) != 0 {
+		t.Fatalf("expected 0 violations in hybrid arm, got %v", mHybrid.ArmViolations)
+	}
+
+	mNative, err := ParseAgyStreamJSON([]byte(ndjson), "native")
+	if err != nil {
+		t.Fatalf("ParseAgyStreamJSON(native): %v", err)
+	}
+	if len(mNative.ArmViolations) != 1 {
+		t.Fatalf("expected 1 violation when native arm calls code-mode, got %v", mNative.ArmViolations)
+	}
+
+	mCM, err := ParseAgyStreamJSON([]byte(ndjson), "codemode")
+	if err != nil {
+		t.Fatalf("ParseAgyStreamJSON(codemode): %v", err)
+	}
+	if len(mCM.ArmViolations) != 1 {
+		t.Fatalf("expected 1 violation when codemode arm calls native edit_file, got %v", mCM.ArmViolations)
+	}
+}
+
+func TestRunWorktreeABWithFakeAgyAndReport(t *testing.T) {
+	repo := initTempGitRepo(t)
+	fakeAgy := filepath.Join(t.TempDir(), "fake-agy.sh")
+	script := `#!/bin/sh
+cat > /dev/null
+echo "updated" > hello.txt
+echo '{"event":"init","conversation_id":"conv-mock","init":{"model":"gemini-4-neon-low","cwd":"'"$(pwd)"'"}}'
+echo '{"event":"step_update","step_update":{"conversation_id":"conv-mock","step_index":1,"state":"DONE","step_type":"agent_response","duration_seconds":1.0,"usage":{"input_tokens":5000,"output_tokens":80,"thinking_tokens":40,"cache_read_tokens":1000,"total_tokens":5080}}}'
+echo '{"event":"result","result":{"conversation_id":"conv-mock","status":"SUCCESS","response":"Done: updated hello.txt","duration_seconds":1.2,"num_turns":1,"usage":{"input_tokens":5000,"output_tokens":80,"thinking_tokens":40,"cache_read_tokens":1000,"total_tokens":5080}}}'
+`
+	if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	results, err := RunWorktreeAB(context.Background(), WorktreeBenchConfig{
+		RepoPath:         repo,
+		GitRef:           "HEAD",
+		TaskID:           "smoke-wt",
+		TaskTitle:        "Smoke test worktree",
+		Prompt:           "Update hello.txt",
+		VerifyCmd:        `grep -q "updated" hello.txt`,
+		ExpectSubstrings: []string{"updated"},
+		Arms:             []string{"native", "hybrid"},
+		Model:            "gemini-4-neon-low",
+		Effort:           "low",
+		AgyBin:           fakeAgy,
+		Timeout:          30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("RunWorktreeAB: %v", err)
+	}
+	if len(results) != 2 {
+		t.Fatalf("expected 2 results, got %d", len(results))
+	}
+	for _, r := range results {
+		if !r.Grade.Passed {
+			t.Fatalf("expected arm %s to pass, grade=%+v err=%s", r.Arm, r.Grade, r.Error)
+		}
+		if r.GitSHA == "" || r.GitSHA != results[0].GitSHA {
+			t.Fatalf("expected identical pinned GitSHA across arms: %+v", results)
+		}
+		if !strings.Contains(r.DiffStat, "hello.txt") {
+			t.Fatalf("expected hello.txt diffStat on arm %s, got %q", r.Arm, r.DiffStat)
+		}
+	}
+
+	// Verify parent repo stayed completely untouched.
+	origBytes, err := os.ReadFile(filepath.Join(repo, "hello.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(origBytes) != "hello world\n" {
+		t.Fatalf("parent repo modified unexpectedly: %q", string(origBytes))
+	}
+
+	md := FormatWorktreeABMarkdown(results)
+	if !strings.Contains(md, "Git Worktree Live A/B Benchmark Report") || !strings.Contains(md, "hybrid vs. native") {
+		t.Fatalf("unexpected markdown report:\n%s", md)
+	}
+}
+
+func TestMCPBenchServerWorktreeStartAndSubmit(t *testing.T) {
+	bin := testServerBinary(t)
+	repo := initTempGitRepo(t)
+	srv := NewMCPBenchServer(bin, "")
+	defer srv.Close()
+
+	startText, isErr := callBenchTool(t, srv, "bench_start", map[string]any{
+		"taskId":           "wt-mcp-test",
+		"arm":              "native",
+		"repoPath":         repo,
+		"gitRef":           "HEAD",
+		"prompt":           "Replace hello world with hi worktree in hello.txt",
+		"verifyCmd":        `grep -q "hi worktree" hello.txt`,
+		"expectSubstrings": []any{"hi worktree"},
+	})
+	if isErr {
+		t.Fatalf("bench_start worktree failed: %s", startText)
+	}
+	var startPayload struct {
+		RunID  string `json:"runId"`
+		GitSHA string `json:"gitSha"`
+	}
+	if err := json.Unmarshal([]byte(startText), &startPayload); err != nil {
+		t.Fatalf("decode start payload: %v", err)
+	}
+	if startPayload.RunID == "" || startPayload.GitSHA == "" {
+		t.Fatalf("expected runId and gitSha, got %+v", startPayload)
+	}
+
+	_, isErr = callBenchTool(t, srv, "bench_native", map[string]any{
+		"runId": startPayload.RunID,
+		"tool":  "edit_file",
+		"args": map[string]any{
+			"path":        "hello.txt",
+			"target":      "hello world",
+			"replacement": "hi worktree",
+		},
+	})
+	if isErr {
+		t.Fatalf("bench_native edit_file failed")
+	}
+
+	subText, isErr := callBenchTool(t, srv, "bench_submit", map[string]any{
+		"runId":  startPayload.RunID,
+		"answer": "Updated hello.txt to hi worktree",
+	})
+	if isErr {
+		t.Fatalf("bench_submit failed: %s", subText)
+	}
+	var rec LiveRunRecord
+	if err := json.Unmarshal([]byte(subText), &rec); err != nil {
+		t.Fatalf("decode submit record: %v", err)
+	}
+	if !rec.Grade.Passed {
+		t.Fatalf("expected worktree grade PASS, got %+v", rec.Grade)
+	}
+
+	// Ensure original repo was untouched.
+	origBytes, err := os.ReadFile(filepath.Join(repo, "hello.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(origBytes) != "hello world\n" {
+		t.Fatalf("parent repo modified: %q", string(origBytes))
+	}
+}

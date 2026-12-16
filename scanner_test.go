@@ -1157,8 +1157,8 @@ func TestReadDiskFileForScanInto(t *testing.T) {
 		if err != nil || !isBinary {
 			t.Fatalf("got isBinary=%v err=%v, want isBinary=true err=nil", isBinary, err)
 		}
-		if bytesRead <= 0 || bytesRead > diskScanSniffBytes {
-			t.Fatalf("expected 0 < bytesRead <= %d, got %d", diskScanSniffBytes, bytesRead)
+		if bytesRead <= 0 || bytesRead > scanStreamSniffBytes {
+			t.Fatalf("expected 0 < bytesRead <= %d, got %d", scanStreamSniffBytes, bytesRead)
 		}
 		if int64(len(buf)) != bytesRead {
 			t.Fatalf("len(buf)=%d != bytesRead=%d", len(buf), bytesRead)
@@ -1174,9 +1174,9 @@ func TestReadDiskFileForScanInto(t *testing.T) {
 		if err != nil || !isBinary {
 			t.Fatalf("got isBinary=%v err=%v, want isBinary=true err=nil", isBinary, err)
 		}
-		maxExpected := int64(diskScanSniffBytes + diskScanChunkBytes)
-		if bytesRead <= diskScanSniffBytes || bytesRead > maxExpected {
-			t.Fatalf("expected %d < bytesRead <= %d, got %d", diskScanSniffBytes, maxExpected, bytesRead)
+		maxExpected := int64(scanStreamSniffBytes + scanStreamChunkBytes)
+		if bytesRead <= scanStreamSniffBytes || bytesRead > maxExpected {
+			t.Fatalf("expected %d < bytesRead <= %d, got %d", scanStreamSniffBytes, maxExpected, bytesRead)
 		}
 		if int64(len(buf)) != bytesRead {
 			t.Fatalf("len(buf)=%d != bytesRead=%d", len(buf), bytesRead)
@@ -1541,3 +1541,197 @@ func BenchmarkScanner_TextOnly_ScanEntriesParallel(b *testing.B) {
 	b.ReportMetric(float64(totalReadBytes)/float64(b.N), "read-bytes/op")
 }
 
+func assertReadFnResultEqual(t *testing.T, label string, got, want readFnResult) {
+	t.Helper()
+	if got.Found != want.Found ||
+		got.File != want.File ||
+		got.Symbol != want.Symbol ||
+		got.Receiver != want.Receiver ||
+		got.Signature != want.Signature ||
+		got.StartLine != want.StartLine ||
+		got.EndLine != want.EndLine ||
+		got.Truncated != want.Truncated ||
+		got.Text != want.Text {
+		t.Fatalf("%s: cursor=%+v, want=%+v", label, got, want)
+	}
+}
+
+func TestSymbolCursorEquivalence(t *testing.T) {
+	t.Run("nested_classes_methods_and_top_level", func(t *testing.T) {
+		src := strings.Join([]string{
+			"// top-level header",
+			"const TOP = 1;",
+			"class OuterA {",
+			"  alpha() {",
+			"    const x = 1;",
+			"    return x;",
+			"  }",
+			"  beta() {",
+			"    function innerHelper() {",
+			"      return 42;",
+			"    }",
+			"    return innerHelper();",
+			"  }",
+			"}",
+			"// top-level middle",
+			"function standalone() {",
+			"  return 7;",
+			"}",
+			"class OuterB {",
+			"  gamma() {",
+			"    return 9;",
+			"  }",
+			"}",
+			"// top-level tail",
+		}, "\n")
+		lines := strings.Split(src, "\n")
+		syms := extractSymbolsWithText("nested.ts", src, lines)
+		if len(syms) < 5 {
+			t.Fatalf("expected nested symbols to be extracted, got %d: %+v", len(syms), syms)
+		}
+
+		// Monotonic pass across all lines including out-of-range boundaries.
+		cursor := newSymbolCursor(syms)
+		for lineNum := 0; lineNum <= len(lines)+1; lineNum++ {
+			got := cursor.atMeta("nested.ts", lines, lineNum, 200)
+			want := extractFunctionAtMetaWithSymbols("nested.ts", lines, syms, lineNum, 200)
+			assertReadFnResultEqual(t, fmt.Sprintf("monotonic line %d", lineNum), got, want)
+		}
+
+		// Duplicate lines, out-of-range interleaved, and non-monotonic backward/forward jumps.
+		queries := []int{21, 21, 0, 10, 10, 999, 5, 1, 24, 15, 9, -3, 17, 4, 21}
+		for i, lineNum := range queries {
+			got := cursor.atMeta("nested.ts", lines, lineNum, 10)
+			want := extractFunctionAtMetaWithSymbols("nested.ts", lines, syms, lineNum, 10)
+			assertReadFnResultEqual(t, fmt.Sprintf("query[%d] line %d", i, lineNum), got, want)
+		}
+	})
+
+	t.Run("equal_span_and_overlapping_ties", func(t *testing.T) {
+		lines := make([]string, 30)
+		for i := range lines {
+			lines[i] = fmt.Sprintf("line %d", i+1)
+		}
+		// Ordered by non-decreasing Line, exercising:
+		// - outer container staying active across multiple inner symbols
+		// - equal-span class vs non-class (both orders)
+		// - equal-span non-class vs non-class (earlier index must win after compaction)
+		// - overlapping non-nested intervals
+		syms := []symbolInfo{
+			{Name: "ShortBefore", Kind: "function", Line: 2, EndLine: 3},
+			{Name: "OuterContainer", Kind: "class", Line: 4, EndLine: 25},
+			{Name: "ClassTieFirst", Kind: "class", Line: 6, EndLine: 10},
+			{Name: "MethodTieSecond", Kind: "method", Line: 6, EndLine: 10},
+			{Name: "MethodTieFirst", Kind: "method", Line: 12, EndLine: 15},
+			{Name: "ClassTieSecond", Kind: "class", Line: 12, EndLine: 15},
+			{Name: "FuncFirst", Kind: "function", Line: 17, EndLine: 20},
+			{Name: "MethodSecond", Kind: "method", Line: 17, EndLine: 20},
+			{Name: "OverlapA", Kind: "function", Line: 21, EndLine: 24},
+			{Name: "OverlapB", Kind: "function", Line: 22, EndLine: 26},
+		}
+
+		cursor := newSymbolCursor(syms)
+		for lineNum := 1; lineNum <= len(lines); lineNum++ {
+			got := cursor.atMeta("ties.ts", lines, lineNum, 200)
+			want := extractFunctionAtMetaWithSymbols("ties.ts", lines, syms, lineNum, 200)
+			assertReadFnResultEqual(t, fmt.Sprintf("ties monotonic line %d", lineNum), got, want)
+		}
+		// Spot-check expected tie winners explicitly.
+		if got := cursor.atMeta("ties.ts", lines, 8, 200); got.Symbol != "MethodTieSecond" {
+			t.Fatalf("line 8: expected non-class MethodTieSecond, got %+v", got)
+		}
+		if got := cursor.atMeta("ties.ts", lines, 13, 200); got.Symbol != "MethodTieFirst" {
+			t.Fatalf("line 13: expected non-class MethodTieFirst, got %+v", got)
+		}
+		if got := cursor.atMeta("ties.ts", lines, 18, 200); got.Symbol != "FuncFirst" {
+			t.Fatalf("line 18: expected earlier FuncFirst, got %+v", got)
+		}
+		// Backward jump to line 8 after advancing to 18.
+		if got := cursor.atMeta("ties.ts", lines, 8, 200); got.Symbol != "MethodTieSecond" {
+			t.Fatalf("backward line 8: expected MethodTieSecond, got %+v", got)
+		}
+	})
+
+	t.Run("empty_symbols_and_out_of_range", func(t *testing.T) {
+		lines := make([]string, 40)
+		for i := range lines {
+			lines[i] = fmt.Sprintf("const x%d = %d;", i, i)
+		}
+		cursor := newSymbolCursor(nil)
+		for _, lineNum := range []int{-1, 0, 1, 20, 40, 41, 10} {
+			got := cursor.atMeta("empty.ts", lines, lineNum, 200)
+			want := extractFunctionAtMetaWithSymbols("empty.ts", lines, nil, lineNum, 200)
+			assertReadFnResultEqual(t, fmt.Sprintf("empty line %d", lineNum), got, want)
+			if got.Found {
+				t.Fatalf("line %d: expected Found=false, got %+v", lineNum, got)
+			}
+		}
+	})
+}
+
+func makeManySymbolTSFixture(numClasses, methodsPerClass, hitsPerMethod int) (string, []string, []symbolInfo, []int) {
+	var b strings.Builder
+	var hitLines []int
+	lineNum := 1
+	writeLine := func(s string) {
+		b.WriteString(s)
+		b.WriteByte('\n')
+		lineNum++
+	}
+	for c := range numClasses {
+		writeLine(fmt.Sprintf("export class Service%04d {", c))
+		for m := range methodsPerClass {
+			writeLine(fmt.Sprintf("  handle_%04d_%02d(x: number): number {", c, m))
+			for h := range hitsPerMethod {
+				hitLines = append(hitLines, lineNum)
+				writeLine(fmt.Sprintf("    x = targetCall(x + %d); // BENCH_HIT", h))
+			}
+			writeLine("    return x;")
+			writeLine("  }")
+		}
+		writeLine("}")
+	}
+	src := b.String()
+	lines := strings.Split(src, "\n")
+	syms := extractSymbolsWithText("big.ts", src, lines)
+	return src, lines, syms, hitLines
+}
+
+func BenchmarkSymbolLookup_2000Symbols(b *testing.B) {
+	// 100 classes + 1900 methods = 2000 symbols; 1900 * 5 = 9500 hits.
+	_, lines, syms, hitLines := makeManySymbolTSFixture(100, 19, 5)
+	if len(syms) != 2000 {
+		b.Fatalf("expected 2000 symbols, got %d", len(syms))
+	}
+
+	b.Run("linear", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		var sink int
+		for range b.N {
+			for _, ln := range hitLines {
+				res := extractFunctionAtMetaWithSymbols("big.ts", lines, syms, ln, 200)
+				sink += res.StartLine
+			}
+		}
+		if sink == 0 {
+			b.Fatal("unexpected zero sink")
+		}
+	})
+
+	b.Run("cursor", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		var sink int
+		for range b.N {
+			cursor := newSymbolCursor(syms)
+			for _, ln := range hitLines {
+				res := cursor.atMeta("big.ts", lines, ln, 200)
+				sink += res.StartLine
+			}
+		}
+		if sink == 0 {
+			b.Fatal("unexpected zero sink")
+		}
+	})
+}

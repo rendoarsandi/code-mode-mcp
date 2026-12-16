@@ -6099,3 +6099,109 @@ func BenchmarkGitValidationCrossTurn_20480LooseObjects(b *testing.B) {
 		}
 	})
 }
+
+func TestSliceLRUCacheCore(t *testing.T) {
+	c := newSliceLRUCache[string, int](2)
+
+	if evicted := c.putLocked("a", 1); evicted != 0 {
+		t.Fatalf("expected 0 evictions for first put, got %d", evicted)
+	}
+	if evicted := c.putLocked("b", 2); evicted != 0 {
+		t.Fatalf("expected 0 evictions for second put, got %d", evicted)
+	}
+	// Access "a" and promote it so "b" becomes LRU.
+	if v, ok := c.getLocked("a"); !ok || v != 1 {
+		t.Fatalf("expected (1, true), got (%d, %v)", v, ok)
+	}
+	c.moveToBackLocked("a")
+
+	// Inserting "c" should evict "b".
+	if evicted := c.putLocked("c", 3); evicted != 1 {
+		t.Fatalf("expected 1 eviction, got %d", evicted)
+	}
+	if _, ok := c.getLocked("b"); ok {
+		t.Fatalf("expected b to be evicted")
+	}
+	if c.lenLocked() != 2 {
+		t.Fatalf("expected len 2, got %d", c.lenLocked())
+	}
+
+	// Updating existing key promotes it without eviction.
+	if evicted := c.putLocked("a", 10); evicted != 0 {
+		t.Fatalf("expected 0 evictions on update, got %d", evicted)
+	}
+	if v, ok := c.getLocked("a"); !ok || v != 10 {
+		t.Fatalf("expected updated value 10, got (%d, %v)", v, ok)
+	}
+
+	// deleteLocked removes entry and zeroes vacated trailing slot.
+	backing := c.order[:cap(c.order)]
+	c.deleteLocked("c")
+	if c.lenLocked() != 1 {
+		t.Fatalf("expected len 1 after deleteLocked, got %d", c.lenLocked())
+	}
+	if backing[len(c.order)] != "" {
+		t.Fatalf("expected vacated order slot to be zeroed after deleteLocked, got %q", backing[len(c.order)])
+	}
+
+	// deleteFuncLocked removes matching entries and zeroes trailing slots.
+	c.putLocked("keep", 20)
+	backing = c.order[:cap(c.order)]
+	c.deleteFuncLocked(func(k string) bool { return k == "a" })
+	if c.lenLocked() != 1 {
+		t.Fatalf("expected len 1 after deleteFuncLocked, got %d", c.lenLocked())
+	}
+	if _, ok := c.getLocked("keep"); !ok {
+		t.Fatalf("expected keep to remain after deleteFuncLocked")
+	}
+	if backing[len(c.order)] != "" {
+		t.Fatalf("expected vacated order slot to be zeroed after deleteFuncLocked, got %q", backing[len(c.order)])
+	}
+
+	// resetLocked clears items and zeroes backing order slots.
+	backing = c.order[:cap(c.order)]
+	c.resetLocked()
+	if c.lenLocked() != 0 || len(c.order) != 0 {
+		t.Fatalf("expected empty cache after resetLocked, got len=%d order=%d", c.lenLocked(), len(c.order))
+	}
+	if backing[0] != "" {
+		t.Fatalf("expected order slot 0 to be zeroed after resetLocked, got %q", backing[0])
+	}
+}
+
+func TestCurrentClockTime(t *testing.T) {
+	fixed := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	if got := currentClockTime(func() time.Time { return fixed }); !got.Equal(fixed) {
+		t.Fatalf("expected fixed time %v, got %v", fixed, got)
+	}
+	if got := currentClockTime(nil); got.IsZero() {
+		t.Fatalf("expected non-zero time from nil clock")
+	}
+}
+
+func TestInvalidateCanonicalAndCleanRoots(t *testing.T) {
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real")
+	if err := os.MkdirAll(realDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(base, "link")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Skipf("symlink creation unsupported: %v", err)
+	}
+	canonReal, err := filepath.EvalSymlinks(realDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uncleanLink := linkDir + string(os.PathSeparator) + "."
+
+	var calls []string
+	invalidateCanonicalAndCleanRoots(func(p string) {
+		calls = append(calls, p)
+	}, "", uncleanLink)
+
+	want := []string{canonReal, filepath.Clean(uncleanLink)}
+	if len(calls) != len(want) || calls[0] != want[0] || calls[1] != want[1] {
+		t.Fatalf("expected invalidation calls %v, got %v", want, calls)
+	}
+}

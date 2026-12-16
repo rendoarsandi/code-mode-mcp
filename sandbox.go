@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -40,9 +41,6 @@ const (
 	maxTailPreserveBytes    = 2048
 	maxScanFileBytes        = 2 * 1024 * 1024
 	maxRetainedScratchBytes = 256 * 1024
-	diskScanSniffBytes      = 8 * 1024
-	diskScanChunkBytes      = 32 * 1024
-	diskScanMaxHintBytes    = 64 * 1024
 )
 
 var errFileTooLarge = errors.New("file exceeds maximum scan size")
@@ -329,38 +327,33 @@ type globalWorkspaceCommonDirEntry struct {
 	createdAt time.Time
 }
 
-type globalWorkspaceCommonDirCache struct {
-	mu    sync.Mutex
-	cap   int
-	ttl   time.Duration
-	now   func() time.Time
-	items map[workspaceCommonDirCacheKey]globalWorkspaceCommonDirEntry
-	order []workspaceCommonDirCacheKey // oldest/LRU at index 0, most-recently-used at end
-	hits  int64
-	puts  int64
-}
-
-func newGlobalWorkspaceCommonDirCache(capacity int, ttl time.Duration) *globalWorkspaceCommonDirCache {
-	if capacity <= 0 {
-		capacity = maxGlobalWorkspaceCommonDirCacheEntries
-	}
-	return &globalWorkspaceCommonDirCache{
-		cap:   capacity,
-		ttl:   ttl,
-		now:   time.Now,
-		items: make(map[workspaceCommonDirCacheKey]globalWorkspaceCommonDirEntry, capacity),
-		order: make([]workspaceCommonDirCacheKey, 0, capacity),
-	}
-}
-
-func (c *globalWorkspaceCommonDirCache) currentTime() time.Time {
-	if c.now != nil {
-		return c.now()
+func currentClockTime(now func() time.Time) time.Time {
+	if now != nil {
+		return now()
 	}
 	return time.Now()
 }
 
-func (c *globalWorkspaceCommonDirCache) moveToBackLocked(key workspaceCommonDirCacheKey) {
+type sliceLRUCache[K comparable, V any] struct {
+	cap   int
+	items map[K]V
+	order []K // oldest/LRU at index 0, most-recently-used at end
+}
+
+func newSliceLRUCache[K comparable, V any](capacity int) sliceLRUCache[K, V] {
+	return sliceLRUCache[K, V]{
+		cap:   capacity,
+		items: make(map[K]V, capacity),
+		order: make([]K, 0, capacity),
+	}
+}
+
+func (c *sliceLRUCache[K, V]) getLocked(key K) (V, bool) {
+	v, ok := c.items[key]
+	return v, ok
+}
+
+func (c *sliceLRUCache[K, V]) moveToBackLocked(key K) {
 	idx := slices.Index(c.order, key)
 	if idx < 0 || idx == len(c.order)-1 {
 		return
@@ -369,29 +362,97 @@ func (c *globalWorkspaceCommonDirCache) moveToBackLocked(key workspaceCommonDirC
 	c.order[len(c.order)-1] = key
 }
 
-func (c *globalWorkspaceCommonDirCache) removeOrderLocked(key workspaceCommonDirCacheKey) {
+func (c *sliceLRUCache[K, V]) deleteLocked(key K) {
+	delete(c.items, key)
 	idx := slices.Index(c.order, key)
 	if idx < 0 {
 		return
 	}
+	var zero K
 	copy(c.order[idx:], c.order[idx+1:])
-	c.order[len(c.order)-1] = workspaceCommonDirCacheKey{}
+	c.order[len(c.order)-1] = zero
 	c.order = c.order[:len(c.order)-1]
+}
+
+func (c *sliceLRUCache[K, V]) putLocked(key K, val V) int64 {
+	if _, exists := c.items[key]; exists {
+		c.items[key] = val
+		c.moveToBackLocked(key)
+		return 0
+	}
+	c.items[key] = val
+	c.order = append(c.order, key)
+	var evicted int64
+	var zero K
+	for len(c.order) > c.cap {
+		evict := c.order[0]
+		copy(c.order, c.order[1:])
+		c.order[len(c.order)-1] = zero
+		c.order = c.order[:len(c.order)-1]
+		delete(c.items, evict)
+		evicted++
+	}
+	return evicted
+}
+
+func (c *sliceLRUCache[K, V]) deleteFuncLocked(shouldDelete func(K) bool) {
+	if len(c.items) == 0 {
+		return
+	}
+	kept := c.order[:0]
+	for _, k := range c.order {
+		if shouldDelete(k) {
+			delete(c.items, k)
+			continue
+		}
+		kept = append(kept, k)
+	}
+	clear(c.order[len(kept):])
+	c.order = kept
+}
+
+func (c *sliceLRUCache[K, V]) lenLocked() int {
+	return len(c.items)
+}
+
+func (c *sliceLRUCache[K, V]) resetLocked() {
+	clear(c.items)
+	clear(c.order)
+	c.order = c.order[:0]
+}
+
+type globalWorkspaceCommonDirCache struct {
+	mu   sync.Mutex
+	ttl  time.Duration
+	now  func() time.Time
+	lru  sliceLRUCache[workspaceCommonDirCacheKey, globalWorkspaceCommonDirEntry]
+	hits int64
+	puts int64
+}
+
+func newGlobalWorkspaceCommonDirCache(capacity int, ttl time.Duration) *globalWorkspaceCommonDirCache {
+	if capacity <= 0 {
+		capacity = maxGlobalWorkspaceCommonDirCacheEntries
+	}
+	return &globalWorkspaceCommonDirCache{
+		ttl: ttl,
+		now: time.Now,
+		lru: newSliceLRUCache[workspaceCommonDirCacheKey, globalWorkspaceCommonDirEntry](capacity),
+	}
 }
 
 func (c *globalWorkspaceCommonDirCache) get(key workspaceCommonDirCacheKey) (workspaceCommonDirCache, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	entry, ok := c.items[key]
+	entry, ok := c.lru.getLocked(key)
 	if !ok {
 		return workspaceCommonDirCache{}, false
 	}
-	if c.ttl > 0 && c.currentTime().Sub(entry.createdAt) >= c.ttl {
-		delete(c.items, key)
-		c.removeOrderLocked(key)
+	if c.ttl > 0 && currentClockTime(c.now).Sub(entry.createdAt) >= c.ttl {
+		c.lru.deleteLocked(key)
 		return workspaceCommonDirCache{}, false
 	}
-	c.moveToBackLocked(key)
+	c.lru.moveToBackLocked(key)
 	c.hits++
 	return entry.result, true
 }
@@ -399,23 +460,8 @@ func (c *globalWorkspaceCommonDirCache) get(key workspaceCommonDirCacheKey) (wor
 func (c *globalWorkspaceCommonDirCache) put(key workspaceCommonDirCacheKey, res workspaceCommonDirCache) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := c.currentTime()
-	if _, exists := c.items[key]; exists {
-		c.items[key] = globalWorkspaceCommonDirEntry{result: res, createdAt: now}
-		c.moveToBackLocked(key)
-		c.puts++
-		return
-	}
-	c.items[key] = globalWorkspaceCommonDirEntry{result: res, createdAt: now}
-	c.order = append(c.order, key)
+	c.lru.putLocked(key, globalWorkspaceCommonDirEntry{result: res, createdAt: currentClockTime(c.now)})
 	c.puts++
-	for len(c.order) > c.cap {
-		evict := c.order[0]
-		copy(c.order, c.order[1:])
-		c.order[len(c.order)-1] = workspaceCommonDirCacheKey{}
-		c.order = c.order[:len(c.order)-1]
-		delete(c.items, evict)
-	}
 }
 
 func (c *globalWorkspaceCommonDirCache) invalidateRoot(root string) {
@@ -425,34 +471,21 @@ func (c *globalWorkspaceCommonDirCache) invalidateRoot(root string) {
 	cleanRoot := filepath.Clean(root)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.items) == 0 {
-		return
-	}
-	kept := c.order[:0]
-	for _, k := range c.order {
-		if k.root == cleanRoot || safepath.IsWithinRoot(cleanRoot, k.root) || safepath.IsWithinRoot(k.root, cleanRoot) {
-			delete(c.items, k)
-			continue
-		}
-		kept = append(kept, k)
-	}
-	for i := len(kept); i < len(c.order); i++ {
-		c.order[i] = workspaceCommonDirCacheKey{}
-	}
-	c.order = kept
+	c.lru.deleteFuncLocked(func(k workspaceCommonDirCacheKey) bool {
+		return pathsOverlap(cleanRoot, k.root)
+	})
 }
 
 func (c *globalWorkspaceCommonDirCache) stats() (hits, puts int64, size int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.hits, c.puts, len(c.items)
+	return c.hits, c.puts, c.lru.lenLocked()
 }
 
 func (c *globalWorkspaceCommonDirCache) reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	clear(c.items)
-	c.order = c.order[:0]
+	c.lru.resetLocked()
 	c.hits = 0
 	c.puts = 0
 }
@@ -683,12 +716,10 @@ type globalGitValidationCacheEntry struct {
 
 type globalGitValidationCache struct {
 	mu          sync.Mutex
-	cap         int
 	guardWindow time.Duration
 	maxPaths    int
 	now         func() time.Time
-	items       map[gitValidationCacheKey]globalGitValidationCacheEntry
-	order       []gitValidationCacheKey // oldest/LRU at index 0, most-recently-used at end
+	lru         sliceLRUCache[gitValidationCacheKey, globalGitValidationCacheEntry]
 	hits        int64
 	misses      int64
 	puts        int64
@@ -699,39 +730,11 @@ func newGlobalGitValidationCache(capacity int, guardWindow time.Duration) *globa
 		capacity = maxGlobalGitValidationCacheEntries
 	}
 	return &globalGitValidationCache{
-		cap:         capacity,
 		guardWindow: guardWindow,
 		maxPaths:    maxGlobalGitValidationFingerprintPaths,
 		now:         time.Now,
-		items:       make(map[gitValidationCacheKey]globalGitValidationCacheEntry, capacity),
-		order:       make([]gitValidationCacheKey, 0, capacity),
+		lru:         newSliceLRUCache[gitValidationCacheKey, globalGitValidationCacheEntry](capacity),
 	}
-}
-
-func (c *globalGitValidationCache) currentTime() time.Time {
-	if c.now != nil {
-		return c.now()
-	}
-	return time.Now()
-}
-
-func (c *globalGitValidationCache) moveToBackLocked(key gitValidationCacheKey) {
-	idx := slices.Index(c.order, key)
-	if idx < 0 || idx == len(c.order)-1 {
-		return
-	}
-	copy(c.order[idx:], c.order[idx+1:])
-	c.order[len(c.order)-1] = key
-}
-
-func (c *globalGitValidationCache) removeOrderLocked(key gitValidationCacheKey) {
-	idx := slices.Index(c.order, key)
-	if idx < 0 {
-		return
-	}
-	copy(c.order[idx:], c.order[idx+1:])
-	c.order[len(c.order)-1] = gitValidationCacheKey{}
-	c.order = c.order[:len(c.order)-1]
 }
 
 func (c *globalGitValidationCache) maxFingerprintPaths() int {
@@ -745,21 +748,20 @@ func (c *globalGitValidationCache) maxFingerprintPaths() int {
 
 func (c *globalGitValidationCache) getVerified(key gitValidationCacheKey) ([]gitConfigOverride, bool) {
 	c.mu.Lock()
-	entry, ok := c.items[key]
+	entry, ok := c.lru.getLocked(key)
 	if !ok {
 		c.misses++
 		c.mu.Unlock()
 		return nil, false
 	}
-	now := c.currentTime()
+	now := currentClockTime(c.now)
 	guardWindow := c.guardWindow
 	c.mu.Unlock()
 
 	if !entry.fingerprint.verify(now, guardWindow) {
 		c.mu.Lock()
-		if cur, exists := c.items[key]; exists && cur.fingerprint == entry.fingerprint {
-			delete(c.items, key)
-			c.removeOrderLocked(key)
+		if cur, exists := c.lru.getLocked(key); exists && cur.fingerprint == entry.fingerprint {
+			c.lru.deleteLocked(key)
 		}
 		c.misses++
 		c.mu.Unlock()
@@ -767,8 +769,8 @@ func (c *globalGitValidationCache) getVerified(key gitValidationCacheKey) ([]git
 	}
 
 	c.mu.Lock()
-	if cur, exists := c.items[key]; exists && cur.fingerprint == entry.fingerprint {
-		c.moveToBackLocked(key)
+	if cur, exists := c.lru.getLocked(key); exists && cur.fingerprint == entry.fingerprint {
+		c.lru.moveToBackLocked(key)
 	}
 	c.hits++
 	c.mu.Unlock()
@@ -778,7 +780,7 @@ func (c *globalGitValidationCache) getVerified(key gitValidationCacheKey) ([]git
 func (c *globalGitValidationCache) put(key gitValidationCacheKey, overrides []gitConfigOverride, fp *gitValidationFingerprint) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := c.currentTime()
+	now := currentClockTime(c.now)
 	if !fp.cacheable(now, c.guardWindow) {
 		return false
 	}
@@ -786,22 +788,8 @@ func (c *globalGitValidationCache) put(key gitValidationCacheKey, overrides []gi
 		overrides:   cloneGitConfigOverrides(overrides),
 		fingerprint: fp,
 	}
-	if _, exists := c.items[key]; exists {
-		c.items[key] = entry
-		c.moveToBackLocked(key)
-		c.puts++
-		return true
-	}
-	c.items[key] = entry
-	c.order = append(c.order, key)
+	c.lru.putLocked(key, entry)
 	c.puts++
-	for len(c.order) > c.cap {
-		evict := c.order[0]
-		copy(c.order, c.order[1:])
-		c.order[len(c.order)-1] = gitValidationCacheKey{}
-		c.order = c.order[:len(c.order)-1]
-		delete(c.items, evict)
-	}
 	return true
 }
 
@@ -819,34 +807,21 @@ func (c *globalGitValidationCache) invalidateRoot(root string) {
 	cleanRoot := filepath.Clean(root)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.items) == 0 {
-		return
-	}
-	kept := c.order[:0]
-	for _, k := range c.order {
-		if pathsOverlap(cleanRoot, k.root) || pathsOverlap(cleanRoot, k.boundaryRoot) {
-			delete(c.items, k)
-			continue
-		}
-		kept = append(kept, k)
-	}
-	for i := len(kept); i < len(c.order); i++ {
-		c.order[i] = gitValidationCacheKey{}
-	}
-	c.order = kept
+	c.lru.deleteFuncLocked(func(k gitValidationCacheKey) bool {
+		return pathsOverlap(cleanRoot, k.root) || pathsOverlap(cleanRoot, k.boundaryRoot)
+	})
 }
 
 func (c *globalGitValidationCache) stats() (hits, misses, puts int64, size int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.hits, c.misses, c.puts, len(c.items)
+	return c.hits, c.misses, c.puts, c.lru.lenLocked()
 }
 
 func (c *globalGitValidationCache) reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	clear(c.items)
-	c.order = c.order[:0]
+	c.lru.resetLocked()
 	c.hits = 0
 	c.misses = 0
 	c.puts = 0
@@ -1058,76 +1033,14 @@ func (s *sandbox) readReaderForScanInto(r io.Reader, size int64, isRegular bool,
 	if maxFileBytes > 0 && maxFileBytes < readLimit {
 		readLimit = maxFileBytes
 	}
-	maxRead := readLimit + 1
-	sniffLimit := min(int64(diskScanSniffBytes), maxRead)
 
-	if int64(cap(buf)) < sniffLimit {
-		buf = make([]byte, 0, int(sniffLimit))
+	var sizeHint int64
+	if isRegular && size > 0 {
+		sizeHint = size
 	}
 
-	grewPastSniff := false
-	isBinary := false
-	var readErr error
-	for int64(len(buf)) < maxRead {
-		if !grewPastSniff && int64(len(buf)) >= sniffLimit {
-			grewPastSniff = true
-			if isRegular && size > 0 {
-				hint := min(size, readLimit, int64(diskScanMaxHintBytes))
-				if hint < maxRead {
-					hint++
-				}
-				if int64(cap(buf)) < hint {
-					next := make([]byte, len(buf), int(hint))
-					copy(next, buf)
-					buf = next
-				}
-			}
-		}
+	buf, bytesRead, isBinary, _, readErr := readStreamForScanInto(r, buf, readLimit, sizeHint, true)
 
-		if len(buf) == cap(buf) {
-			newCap := max(int64(cap(buf))*2, 512)
-			if newCap > maxRead {
-				newCap = maxRead
-			}
-			next := make([]byte, len(buf), int(newCap))
-			copy(next, buf)
-			buf = next
-		}
-
-		avail := cap(buf) - len(buf)
-		rem := maxRead - int64(len(buf))
-		if int64(avail) > rem {
-			avail = int(rem)
-		}
-		if !grewPastSniff {
-			sniffRem := sniffLimit - int64(len(buf))
-			if int64(avail) > sniffRem {
-				avail = int(sniffRem)
-			}
-		} else if avail > diskScanChunkBytes {
-			avail = diskScanChunkBytes
-		}
-
-		n, err := r.Read(buf[len(buf) : len(buf)+avail])
-		if n > 0 {
-			prevLen := len(buf)
-			buf = buf[:prevLen+n]
-			checkEnd := min(int64(len(buf)), readLimit)
-			if checkEnd > int64(prevLen) && bytes.IndexByte(buf[prevLen:int(checkEnd)], 0) != -1 {
-				isBinary = true
-				break
-			}
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			readErr = err
-			break
-		}
-	}
-
-	bytesRead := int64(len(buf))
 	if s.ledger != nil {
 		if qErr := s.ledger.recordReadBytes(bytesRead); qErr != nil {
 			return buf, bytesRead, false, qErr
@@ -1319,31 +1232,253 @@ func (s *sandbox) readSmartEntry(abs, rel string, opts readSmartOptions, shareHi
 	return readSmartEntry{Rel: rel, Data: data}, nil
 }
 
+func (s *sandbox) readSmartEntryMetadataOnly(abs, rel string, opts readSmartOptions) (readSmartEntry, error) {
+	if data, ok := s.staged[abs]; ok {
+		return readSmartEntry{Rel: rel, Bounded: true, ByteSize: int64(len(data))}, nil
+	}
+	f, info, err := safepath.OpenRegularFileReadOnly(abs)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && opts.Optional {
+			return readSmartEntry{Rel: rel, Missing: true}, nil
+		}
+		return readSmartEntry{}, err
+	}
+	_ = f.Close()
+	return readSmartEntry{Rel: rel, Bounded: true, ByteSize: info.Size()}, nil
+}
+
+func prepareSmartEntryWithSymbols(entry readSmartEntry, opts readSmartOptions, shareHint int) readSmartEntry {
+	if !opts.Symbols || entry.Missing || entry.Bounded || !supportsSymbolExtraction(entry.Rel) {
+		return entry
+	}
+	lineCount := bytes.Count(entry.Data, []byte{'\n'}) + 1
+	if lineCount <= opts.MaxLines {
+		hdrLen := len(fmt.Sprintf("=== %s (%d lines, %d bytes) ===\n", entry.Rel, lineCount, len(entry.Data)))
+		fullBytes := hdrLen + numberedLinesByteLen(len(entry.Data), lineCount) + 1
+		if fullBytes <= shareHint {
+			return entry
+		}
+	}
+	text := string(entry.Data)
+	lines := strings.Split(text, "\n")
+	entry.Lines = lines
+	entry.Symbols = extractSymbolsWithText(entry.Rel, text, lines)
+	entry.SymbolsReady = true
+	return entry
+}
+
+func recordFirstErrIdx(firstErr *atomic.Int64, idx int) {
+	target := int64(idx)
+	for {
+		cur := firstErr.Load()
+		if cur <= target {
+			return
+		}
+		if firstErr.CompareAndSwap(cur, target) {
+			return
+		}
+	}
+}
+
 func (s *sandbox) readSmartFiles(paths []string, opts readSmartOptions) (string, error) {
 	opts = normalizeReadSmartOptions(opts)
-	if len(paths) == 0 {
+	n := len(paths)
+	if n == 0 {
 		return "", nil
 	}
+	baseCtx := s.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if err := baseCtx.Err(); err != nil {
+		return "", err
+	}
+
 	shareHint := opts.MaxBytes
-	if len(paths) > 1 {
-		shareHint = max(opts.MaxBytes/len(paths), 400)
+	if n > 1 {
+		shareHint = max(opts.MaxBytes/n, 400)
 		if shareHint > opts.MaxBytes {
 			shareHint = opts.MaxBytes
 		}
 	}
-	entries := make([]readSmartEntry, 0, len(paths))
-	for _, p := range paths {
-		abs, rel, err := s.resolvePath(p)
-		if err != nil {
-			return "", err
+
+	prep := make([]readSmartPrepared, n)
+	allSmall := true
+	totalFullBytes := 0
+	formattedIdx := 0
+	remaining := opts.MaxBytes
+	var out strings.Builder
+
+	flushFormatted := func(upto int) {
+		if allSmall && totalFullBytes <= opts.MaxBytes {
+			return
 		}
-		entry, err := s.readSmartEntry(abs, rel, opts, shareHint)
-		if err != nil {
-			return "", err
+		for formattedIdx < upto {
+			p := prep[formattedIdx]
+			if p.entry.Missing {
+				remaining -= appendReadSmartSection(&out, p, 0, opts)
+			} else {
+				share := computeReadSmartShare(remaining, n, formattedIdx)
+				remaining -= appendReadSmartSection(&out, p, share, opts)
+			}
+			prep[formattedIdx] = readSmartPrepared{}
+			formattedIdx++
 		}
-		entries = append(entries, entry)
 	}
-	return formatReadSmart(entries, opts), nil
+
+	if n <= 4 {
+		for i, p := range paths {
+			if err := baseCtx.Err(); err != nil {
+				return "", err
+			}
+			abs, rel, err := s.resolvePath(p)
+			if err != nil {
+				return "", err
+			}
+			var entry readSmartEntry
+			if (!allSmall || totalFullBytes > opts.MaxBytes) && remaining <= 0 {
+				entry, err = s.readSmartEntryMetadataOnly(abs, rel, opts)
+			} else {
+				entry, err = s.readSmartEntry(abs, rel, opts, shareHint)
+			}
+			if err != nil {
+				return "", err
+			}
+			pe, fullBytes := prepareReadSmartEntry(entry, opts)
+			if !pe.isSmall {
+				allSmall = false
+			}
+			prep[i] = pe
+			totalFullBytes += fullBytes
+			flushFormatted(i + 1)
+		}
+		if allSmall && totalFullBytes <= opts.MaxBytes {
+			return formatReadSmartFull(prep, totalFullBytes), nil
+		}
+		return strings.TrimRight(out.String(), "\n"), nil
+	}
+
+	entries := make([]readSmartEntry, n)
+	errs := make([]error, n)
+	done := make([]bool, n)
+
+	runRange := func(start, end int, metadataOnly bool) error {
+		waveLen := end - start
+		if waveLen <= 0 {
+			return nil
+		}
+		waveCtx, cancelWave := context.WithCancel(baseCtx)
+		defer cancelWave()
+
+		var firstErr atomic.Int64
+		firstErr.Store(int64(end))
+
+		runParallelWaves(waveCtx, waveLen, 0, func(_, offset int) int {
+			idx := start + offset
+			if waveCtx.Err() != nil || int64(idx) >= firstErr.Load() {
+				return 0
+			}
+			abs, rel, err := s.resolvePath(paths[idx])
+			if err != nil {
+				errs[idx] = err
+				done[idx] = true
+				recordFirstErrIdx(&firstErr, idx)
+				if idx == start {
+					cancelWave()
+				}
+				return 0
+			}
+			var entry readSmartEntry
+			if metadataOnly {
+				entry, err = s.readSmartEntryMetadataOnly(abs, rel, opts)
+			} else {
+				entry, err = s.readSmartEntry(abs, rel, opts, shareHint)
+				if err == nil {
+					entry = prepareSmartEntryWithSymbols(entry, opts, shareHint)
+				}
+			}
+			if err != nil {
+				errs[idx] = err
+				done[idx] = true
+				recordFirstErrIdx(&firstErr, idx)
+				if idx == start {
+					cancelWave()
+				}
+				return 0
+			}
+			entries[idx] = entry
+			done[idx] = true
+			return 1
+		})
+
+		for i := start; i < end; i++ {
+			if errs[i] != nil {
+				return errs[i]
+			}
+			if !done[i] {
+				if err := baseCtx.Err(); err != nil {
+					return err
+				}
+				return context.Canceled
+			}
+		}
+		return nil
+	}
+
+	workers := min(max(runtime.NumCPU(), 2), maxWaveWorkers, n)
+	waveSize := workers
+	maxWave := workers * 4
+
+	for start := 0; start < n; {
+		if (!allSmall || totalFullBytes > opts.MaxBytes) && remaining <= 0 {
+			if err := runRange(start, n, true); err != nil {
+				return "", err
+			}
+			for i := start; i < n; i++ {
+				pe, fullBytes := prepareReadSmartEntry(entries[i], opts)
+				entries[i] = readSmartEntry{}
+				if !pe.isSmall {
+					allSmall = false
+				}
+				prep[i] = pe
+				totalFullBytes += fullBytes
+			}
+			flushFormatted(n)
+			break
+		}
+
+		curWave := waveSize
+		if !allSmall || totalFullBytes > opts.MaxBytes {
+			estFiles := max(remaining/400+1, workers)
+			if curWave > estFiles {
+				curWave = estFiles
+			}
+		}
+		end := min(start+curWave, n)
+		if err := runRange(start, end, false); err != nil {
+			return "", err
+		}
+		for i := start; i < end; i++ {
+			pe, fullBytes := prepareReadSmartEntry(entries[i], opts)
+			entries[i] = readSmartEntry{}
+			if !pe.isSmall {
+				allSmall = false
+			}
+			prep[i] = pe
+			totalFullBytes += fullBytes
+		}
+		flushFormatted(end)
+
+		start = end
+		if waveSize < maxWave {
+			waveSize = min(waveSize*2, maxWave)
+		}
+	}
+
+	if allSmall && totalFullBytes <= opts.MaxBytes {
+		return formatReadSmartFull(prep, totalFullBytes), nil
+	}
+	return strings.TrimRight(out.String(), "\n"), nil
 }
 
 func (s *sandbox) recordOriginal(abs, rel string) error {
@@ -1398,49 +1533,29 @@ func (s *sandbox) readCachedGitCommonDirFile(cleanDir string) ([]byte, bool) {
 	return data, ok
 }
 
+func invalidateCanonicalAndCleanRoots(invalidate func(string), dirs ...string) {
+	for _, d := range dirs {
+		if d == "" {
+			continue
+		}
+		if canonDir, err := safepath.ResolveCanonicalPath(d); err == nil {
+			invalidate(canonDir)
+		}
+		invalidate(filepath.Clean(d))
+	}
+}
+
 func (s *sandbox) invalidateGlobalWorkspaceCommonDirCache(hintDirs ...string) {
 	if s.workspaceCommonDirs != nil && s.workspaceCommonDirs.root != "" {
 		globalWorkspaceCommonDirs.invalidateRoot(s.workspaceCommonDirs.root)
 	}
-	if boundaryRoot := s.gitBoundaryRoot(); boundaryRoot != "" {
-		if canonRoot, err := safepath.ResolveCanonicalPath(boundaryRoot); err == nil {
-			globalWorkspaceCommonDirs.invalidateRoot(canonRoot)
-		}
-		globalWorkspaceCommonDirs.invalidateRoot(filepath.Clean(boundaryRoot))
-	}
-	for _, d := range hintDirs {
-		if d == "" {
-			continue
-		}
-		if canonDir, err := safepath.ResolveCanonicalPath(d); err == nil {
-			globalWorkspaceCommonDirs.invalidateRoot(canonDir)
-		}
-		globalWorkspaceCommonDirs.invalidateRoot(filepath.Clean(d))
-	}
+	invalidateCanonicalAndCleanRoots(globalWorkspaceCommonDirs.invalidateRoot, s.gitBoundaryRoot())
+	invalidateCanonicalAndCleanRoots(globalWorkspaceCommonDirs.invalidateRoot, hintDirs...)
 }
 
 func (s *sandbox) invalidateGlobalGitValidationCache(hintDirs ...string) {
-	if s.root != "" {
-		if canonRoot, err := safepath.ResolveCanonicalPath(s.root); err == nil {
-			globalGitValidation.invalidateRoot(canonRoot)
-		}
-		globalGitValidation.invalidateRoot(filepath.Clean(s.root))
-	}
-	if boundaryRoot := s.gitBoundaryRoot(); boundaryRoot != "" {
-		if canonRoot, err := safepath.ResolveCanonicalPath(boundaryRoot); err == nil {
-			globalGitValidation.invalidateRoot(canonRoot)
-		}
-		globalGitValidation.invalidateRoot(filepath.Clean(boundaryRoot))
-	}
-	for _, d := range hintDirs {
-		if d == "" {
-			continue
-		}
-		if canonDir, err := safepath.ResolveCanonicalPath(d); err == nil {
-			globalGitValidation.invalidateRoot(canonDir)
-		}
-		globalGitValidation.invalidateRoot(filepath.Clean(d))
-	}
+	invalidateCanonicalAndCleanRoots(globalGitValidation.invalidateRoot, s.root, s.gitBoundaryRoot())
+	invalidateCanonicalAndCleanRoots(globalGitValidation.invalidateRoot, hintDirs...)
 }
 
 func (s *sandbox) invalidateCommonDirCacheForPath(path string) {
@@ -6351,18 +6466,18 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			perFile := make([][]*grepFnEntry, len(entries))
 			if _, err := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
 				var lines []string
-				var syms []symbolInfo
+				var cursor symbolCursor
 				var local []*grepFnEntry
 				var seen map[string]*grepFnEntry
 				matcher.scanLines(data, func(lineNum int, _ []byte) bool {
 					if lines == nil {
 						text := string(data)
 						lines = strings.Split(text, "\n")
-						syms = extractSymbolsWithText(rel, text, lines)
+						cursor = newSymbolCursor(extractSymbolsWithText(rel, text, lines))
 						local = make([]*grepFnEntry, 0, 4)
 						seen = make(map[string]*grepFnEntry)
 					}
-					fn := extractFunctionAtMetaWithSymbols(rel, lines, syms, lineNum, opts.maxLines)
+					fn := cursor.atMeta(rel, lines, lineNum, opts.maxLines)
 					key := fmt.Sprintf("%s:%d:%d", rel, fn.StartLine, fn.EndLine)
 					if existing, ok := seen[key]; ok {
 						existing.HitLines = append(existing.HitLines, lineNum)
@@ -6509,7 +6624,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			perFile := make([][]*callerEntry, len(entries))
 			if _, err := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
 				var lines []string
-				var syms []symbolInfo
+				var cursor symbolCursor
 				var defLines map[int]bool
 				var local []*callerEntry
 				var seen map[string]*callerEntry
@@ -6525,7 +6640,8 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 					if lines == nil {
 						text := string(data)
 						lines = strings.Split(text, "\n")
-						syms = extractSymbolsWithText(rel, text, lines)
+						syms := extractSymbolsWithText(rel, text, lines)
+						cursor = newSymbolCursor(syms)
 						defLines = make(map[int]bool)
 						for _, s := range syms {
 							if s.Name == baseName {
@@ -6538,7 +6654,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 					if defLines[lineNum] {
 						return true
 					}
-					fn := extractFunctionAtMetaWithSymbols(rel, lines, syms, lineNum, opts.maxLines)
+					fn := cursor.atMeta(rel, lines, lineNum, opts.maxLines)
 					callerName := fn.Symbol
 					if !fn.Found || callerName == "" {
 						callerName = "<top-level>"

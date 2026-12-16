@@ -1,0 +1,532 @@
+package bench
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os/exec"
+	"strings"
+	"time"
+)
+
+// WorktreeBenchConfig configures an automated apples-to-apples A/B benchmark
+// running the same model, effort, commit SHA, and prompt across isolated temporary
+// git worktrees via the `agy` CLI (`--output-format stream-json`).
+type WorktreeBenchConfig struct {
+	RepoPath         string
+	GitRef           string
+	TaskID           string
+	TaskTitle        string
+	Prompt           string
+	VerifyCmd        string
+	ExpectSubstrings []string
+	Arms             []string
+	Model            string
+	Effort           string
+	Label            string
+	AgyBin           string
+	Timeout          time.Duration
+	ExtraAgyArgs     []string
+	Progress         io.Writer // Optional writer for live per-arm progress lines (e.g. os.Stderr)
+}
+
+// AgyStreamMetrics captures exact model-billed token usage and tool-call telemetry
+// parsed from `agy --output-format stream-json` NDJSON output.
+type AgyStreamMetrics struct {
+	ConversationID    string   `json:"conversationId,omitempty"`
+	ReportedModel     string   `json:"reportedModel,omitempty"`
+	Status            string   `json:"status"`
+	Response          string   `json:"-"`
+	DurationSeconds   float64  `json:"durationSeconds"`
+	NumTurns          int      `json:"numTurns"`
+	LLMSteps          int      `json:"llmSteps"`
+	InputTokens       int      `json:"inputTokens"`
+	CacheReadTokens   int      `json:"cacheReadTokens"`
+	TotalPromptTokens int      `json:"totalPromptTokens"`
+	OutputTokens      int      `json:"outputTokens"`
+	ThinkingTokens    int      `json:"thinkingTokens"`
+	TotalBilledTokens int      `json:"totalBilledTokens"`
+	ToolCalls         int      `json:"toolCalls"`
+	NativeToolCalls   int      `json:"nativeToolCalls"`
+	CodeModeToolCalls int      `json:"codeModeToolCalls"`
+	OtherMCPToolCalls int      `json:"otherMcpToolCalls"`
+	ToolNames         []string `json:"toolNames,omitempty"`
+	ArmViolations     []string `json:"armViolations,omitempty"`
+}
+
+// WorktreeRunResult records one arm's complete apples-to-apples worktree run.
+type WorktreeRunResult struct {
+	RunID              string           `json:"runId"`
+	Label              string           `json:"label,omitempty"`
+	RepoPath           string           `json:"repoPath"`
+	GitSHA             string           `json:"gitSha"`
+	TaskID             string           `json:"taskId"`
+	TaskTitle          string           `json:"taskTitle,omitempty"`
+	Arm                string           `json:"arm"`
+	Model              string           `json:"model"`
+	Effort             string           `json:"effort"`
+	StartedAt          string           `json:"startedAt"`
+	CompletedAt        string           `json:"completedAt"`
+	DurationMs         int64            `json:"durationMs"`
+	ArmCompliant       bool             `json:"armCompliant"`
+	Metrics            AgyStreamMetrics `json:"metrics"`
+	Grade              GradeResult      `json:"grade"`
+	DiffStat           string           `json:"diffStat,omitempty"`
+	StatusShort        string           `json:"statusShort,omitempty"`
+	FinalAnswerPreview string           `json:"finalAnswerPreview,omitempty"`
+	Error              string           `json:"error,omitempty"`
+}
+
+// WorktreeArmPrompt wraps the task prompt with explicit, fair per-arm tool rules
+// and pins the working directory to the isolated detached worktree path.
+func WorktreeArmPrompt(arm, worktreeDir, taskPrompt string) string {
+	var policy string
+	switch arm {
+	case "native":
+		policy = fmt.Sprintf(`BENCHMARK OVERRIDE — ARM: NATIVE (NON-CODEMODE) BASELINE
+For this controlled benchmark run, ignore any global preference to use code-mode MCP.
+STRICT RULES:
+- Do NOT call code-mode MCP (code_read, code_exec, code_api) or any MCP server tools.
+- Solve the task using ONLY standard native tools (read_file, view_file, grep_search, find_by_name, list_dir, edit_file, replace_file_content, multi_replace_file_content, write_file, write_to_file, run_command).
+- Work strictly inside this isolated git worktree directory: %s
+- Do not modify files outside %s.`, worktreeDir, worktreeDir)
+	case "hybrid":
+		policy = fmt.Sprintf(`BENCHMARK ARM: HYBRID CODE MODE
+STRICT RULES:
+- Use code-mode MCP code_read (passing cwd: %q on first call) for 3+ files, repo discovery/audits, cross-file grep/grepFn/findSymbol/callers, large files (fs.readSmart/fs.symbols/fs.readFn), and read-only git inspection; batch discovery into 1-3 scripts.
+- Use native read_file only for 1-2 small known files, native edit_file/write_file for 1-9 file edits, native run_command for builds/tests, and code_exec only for 10+ file bulk refactors.
+- Work strictly inside this isolated git worktree directory: %s
+- Do not modify files outside %s.`, worktreeDir, worktreeDir, worktreeDir)
+	case "codemode":
+		policy = fmt.Sprintf(`BENCHMARK ARM: CODE MODE
+STRICT RULES:
+- Use code-mode MCP (code_read for discovery/reading/symbol/caller/grep lookups, and code_exec for edits or bulk scripts, passing cwd: %q on first call).
+- Do NOT use native file-reading/search/editing tools (read_file, view_file, grep_search, find_by_name, list_dir, edit_file, write_file). You may use native run_command for running tests/builds (or code_exec).
+- Batch file inspection and edits into minimal, concise scripts.
+- Work strictly inside this isolated git worktree directory: %s
+- Do not modify files outside %s.`, worktreeDir, worktreeDir, worktreeDir)
+	default:
+		policy = fmt.Sprintf("Work strictly inside this isolated git worktree directory: %s", worktreeDir)
+	}
+
+	return policy + "\n\n---\nTASK:\n" + strings.TrimSpace(taskPrompt) + "\n"
+}
+
+type agyStreamEnvelope struct {
+	Event          string `json:"event"`
+	ConversationID string `json:"conversation_id"`
+	Init           *struct {
+		Model string `json:"model"`
+		Cwd   string `json:"cwd"`
+	} `json:"init"`
+	StepUpdate *struct {
+		ConversationID  string  `json:"conversation_id"`
+		StepIndex       int     `json:"step_index"`
+		State           string  `json:"state"`
+		StepType        string  `json:"step_type"`
+		ToolName        string  `json:"tool_name"`
+		DurationSeconds float64 `json:"duration_seconds"`
+		ToolInfo        *struct {
+			Name       string         `json:"name"`
+			Parameters map[string]any `json:"parameters"`
+			Output     string         `json:"output"`
+		} `json:"tool_info"`
+		Usage *agyUsagePayload `json:"usage"`
+	} `json:"step_update"`
+	Result *struct {
+		ConversationID  string           `json:"conversation_id"`
+		Status          string           `json:"status"`
+		Response        string           `json:"response"`
+		DurationSeconds float64          `json:"duration_seconds"`
+		NumTurns        int              `json:"num_turns"`
+		Usage           *agyUsagePayload `json:"usage"`
+	} `json:"result"`
+}
+
+type agyUsagePayload struct {
+	InputTokens     int `json:"input_tokens"`
+	OutputTokens    int `json:"output_tokens"`
+	ThinkingTokens  int `json:"thinking_tokens"`
+	CacheReadTokens int `json:"cache_read_tokens"`
+	TotalTokens     int `json:"total_tokens"`
+}
+
+var nativeFileToolsDisallowedInPureCodeMode = map[string]bool{
+	"read_file":                  true,
+	"view_file":                  true,
+	"grep_search":                true,
+	"find_by_name":               true,
+	"list_dir":                   true,
+	"edit_file":                  true,
+	"replace_file_content":       true,
+	"multi_replace_file_content": true,
+	"write_file":                 true,
+	"write_to_file":              true,
+	"sed_file":                   true,
+}
+
+// ParseAgyStreamJSON parses NDJSON lines from `agy --output-format stream-json`
+// and computes exact model-billed token totals, tool call counts, and arm compliance.
+func ParseAgyStreamJSON(raw []byte, arm string) (AgyStreamMetrics, error) {
+	var m AgyStreamMetrics
+	var stepInput, stepCache, stepOutput, stepThinking, stepTotal int
+	seenToolStep := map[int]bool{}
+
+	scanner := bufio.NewScanner(bytes.NewReader(raw))
+	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	parsedAny := false
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var env agyStreamEnvelope
+		if err := json.Unmarshal([]byte(line), &env); err != nil {
+			continue
+		}
+		parsedAny = true
+		if env.ConversationID != "" && m.ConversationID == "" {
+			m.ConversationID = env.ConversationID
+		}
+		if env.Init != nil && env.Init.Model != "" {
+			m.ReportedModel = env.Init.Model
+		}
+		if su := env.StepUpdate; su != nil {
+			if su.ConversationID != "" && m.ConversationID == "" {
+				m.ConversationID = su.ConversationID
+			}
+			if su.StepType == "agent_response" && su.State == "DONE" {
+				m.LLMSteps++
+				if su.Usage != nil {
+					stepInput += su.Usage.InputTokens
+					stepCache += su.Usage.CacheReadTokens
+					stepOutput += su.Usage.OutputTokens
+					stepThinking += su.Usage.ThinkingTokens
+					stepTotal += su.Usage.TotalTokens
+				}
+			}
+			if su.StepType == "tool" && su.State == "DONE" && !seenToolStep[su.StepIndex] {
+				seenToolStep[su.StepIndex] = true
+				m.ToolCalls++
+
+				toolName := su.ToolName
+				if toolName == "" && su.ToolInfo != nil {
+					toolName = su.ToolInfo.Name
+				}
+
+				if toolName == "call_mcp_tool" {
+					serverName := ""
+					mcpTool := ""
+					if su.ToolInfo != nil && su.ToolInfo.Parameters != nil {
+						if s, ok := su.ToolInfo.Parameters["ServerName"].(string); ok {
+							serverName = s
+						}
+						if t, ok := su.ToolInfo.Parameters["ToolName"].(string); ok {
+							mcpTool = t
+						}
+					}
+					label := "mcp:" + serverName + "/" + mcpTool
+					m.ToolNames = append(m.ToolNames, label)
+					if serverName == "code-mode" || mcpTool == "code_read" || mcpTool == "code_exec" || mcpTool == "code_api" {
+						m.CodeModeToolCalls++
+						if arm == "native" {
+							m.ArmViolations = append(m.ArmViolations, fmt.Sprintf("step %d called %s in native arm", su.StepIndex, label))
+						}
+					} else {
+						m.OtherMCPToolCalls++
+						if arm == "native" {
+							m.ArmViolations = append(m.ArmViolations, fmt.Sprintf("step %d called %s in native arm", su.StepIndex, label))
+						}
+					}
+				} else {
+					m.NativeToolCalls++
+					m.ToolNames = append(m.ToolNames, toolName)
+					if arm == "codemode" && nativeFileToolsDisallowedInPureCodeMode[toolName] {
+						m.ArmViolations = append(m.ArmViolations, fmt.Sprintf("step %d called native tool %s in codemode arm", su.StepIndex, toolName))
+					}
+				}
+			}
+		}
+		if res := env.Result; res != nil {
+			if res.ConversationID != "" {
+				m.ConversationID = res.ConversationID
+			}
+			m.Status = res.Status
+			m.Response = res.Response
+			m.DurationSeconds = res.DurationSeconds
+			m.NumTurns = res.NumTurns
+			if res.Usage != nil {
+				m.InputTokens = res.Usage.InputTokens
+				m.CacheReadTokens = res.Usage.CacheReadTokens
+				m.OutputTokens = res.Usage.OutputTokens
+				m.ThinkingTokens = res.Usage.ThinkingTokens
+				m.TotalBilledTokens = res.Usage.TotalTokens
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return m, err
+	}
+	if !parsedAny {
+		return m, fmt.Errorf("no valid agy stream-json events found")
+	}
+
+	// Fall back to summed step usages if final result event was absent.
+	if m.InputTokens == 0 && m.OutputTokens == 0 && (stepInput > 0 || stepOutput > 0) {
+		m.InputTokens = stepInput
+		m.CacheReadTokens = stepCache
+		m.OutputTokens = stepOutput
+		m.ThinkingTokens = stepThinking
+		m.TotalBilledTokens = stepTotal
+	}
+	m.TotalPromptTokens = m.InputTokens + m.CacheReadTokens
+	if m.TotalBilledTokens == 0 {
+		m.TotalBilledTokens = m.InputTokens + m.OutputTokens
+	}
+	return m, nil
+}
+
+// RunWorktreeAB runs an automated apples-to-apples A/B benchmark across cfg.Arms,
+// checking out a fresh detached git worktree at the same resolved commit SHA for
+// every arm, invoking `agy` non-interactively with exact model & effort settings,
+// grading each run inside its worktree, and cleaning up every worktree afterwards.
+func RunWorktreeAB(ctx context.Context, cfg WorktreeBenchConfig) ([]WorktreeRunResult, error) {
+	if strings.TrimSpace(cfg.RepoPath) == "" {
+		return nil, fmt.Errorf("RepoPath is required")
+	}
+	if strings.TrimSpace(cfg.Prompt) == "" {
+		return nil, fmt.Errorf("Prompt is required")
+	}
+	if len(cfg.Arms) == 0 {
+		cfg.Arms = []string{"native", "hybrid"}
+	}
+	for _, arm := range cfg.Arms {
+		if arm != "native" && arm != "hybrid" && arm != "codemode" {
+			return nil, fmt.Errorf("invalid arm %q (must be native, hybrid, or codemode)", arm)
+		}
+	}
+	if strings.TrimSpace(cfg.TaskID) == "" {
+		cfg.TaskID = "worktree-task"
+	}
+	if strings.TrimSpace(cfg.GitRef) == "" {
+		cfg.GitRef = "HEAD"
+	}
+	if strings.TrimSpace(cfg.AgyBin) == "" {
+		cfg.AgyBin = "agy"
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = 5 * time.Minute
+	}
+
+	// Pin the commit SHA once before arm 1 starts so every arm gets byte-for-byte
+	// identical repository state even if HEAD moves mid-suite.
+	probeWT, err := CreateTempWorktree(cfg.RepoPath, cfg.GitRef)
+	if err != nil {
+		return nil, err
+	}
+	pinnedSHA := probeWT.GitSHA
+	repoRoot := probeWT.RepoRoot
+	probeWT.Cleanup()
+
+	results := make([]WorktreeRunResult, 0, len(cfg.Arms))
+	for i, arm := range cfg.Arms {
+		if cfg.Progress != nil {
+			fmt.Fprintf(cfg.Progress, "[%d/%d] starting arm=%s model=%s effort=%s sha=%s\n",
+				i+1, len(cfg.Arms), arm, cfg.Model, cfg.Effort, pinnedSHA[:min(10, len(pinnedSHA))])
+		}
+		res := runSingleWorktreeArm(ctx, cfg, repoRoot, pinnedSHA, arm, i+1)
+		if cfg.Progress != nil {
+			status := "FAIL"
+			if res.Grade.Passed {
+				status = "PASS"
+			}
+			fmt.Fprintf(cfg.Progress, "[%d/%d] finished arm=%s %s (score=%.2f compliant=%v) steps=%d calls=%d uncached_in=%d cache_read=%d out=%d think=%d billed=%d time=%.1fs\n",
+				i+1, len(cfg.Arms), arm, status, res.Grade.Score, res.ArmCompliant,
+				res.Metrics.LLMSteps, res.Metrics.ToolCalls,
+				res.Metrics.InputTokens, res.Metrics.CacheReadTokens,
+				res.Metrics.OutputTokens, res.Metrics.ThinkingTokens,
+				res.Metrics.TotalBilledTokens, float64(res.DurationMs)/1000.0)
+		}
+		results = append(results, res)
+	}
+	return results, nil
+}
+
+func runSingleWorktreeArm(ctx context.Context, cfg WorktreeBenchConfig, repoRoot, pinnedSHA, arm string, seq int) WorktreeRunResult {
+	started := time.Now()
+	rec := WorktreeRunResult{
+		RunID:     fmt.Sprintf("wt-%d-%s-%s", seq, cfg.TaskID, arm),
+		Label:     cfg.Label,
+		RepoPath:  repoRoot,
+		GitSHA:    pinnedSHA,
+		TaskID:    cfg.TaskID,
+		TaskTitle: cfg.TaskTitle,
+		Arm:       arm,
+		Model:     cfg.Model,
+		Effort:    cfg.Effort,
+		StartedAt: started.UTC().Format(time.RFC3339),
+	}
+
+	wt, err := CreateTempWorktree(repoRoot, pinnedSHA)
+	if err != nil {
+		rec.Error = err.Error()
+		rec.CompletedAt = time.Now().UTC().Format(time.RFC3339)
+		rec.DurationMs = time.Since(started).Milliseconds()
+		return rec
+	}
+	defer wt.Cleanup()
+
+	args := []string{
+		"--dangerously-skip-permissions",
+		"--output-format", "stream-json",
+		"--disable-slash-commands",
+	}
+	if strings.TrimSpace(cfg.Model) != "" {
+		args = append(args, "--model", strings.TrimSpace(cfg.Model))
+	}
+	if strings.TrimSpace(cfg.Effort) != "" {
+		args = append(args, "--effort", strings.TrimSpace(cfg.Effort))
+	}
+	args = append(args, cfg.ExtraAgyArgs...)
+
+	runCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, cfg.AgyBin, args...)
+	cmd.Dir = wt.WorktreeDir
+	cmd.Stdin = strings.NewReader(WorktreeArmPrompt(arm, wt.WorktreeDir, cfg.Prompt))
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	runErr := cmd.Run()
+	metrics, parseErr := ParseAgyStreamJSON(stdout.Bytes(), arm)
+	rec.Metrics = metrics
+	rec.ArmCompliant = len(metrics.ArmViolations) == 0
+	if metrics.ReportedModel != "" {
+		rec.Model = metrics.ReportedModel
+	}
+	rec.FinalAnswerPreview = trimForGrade(metrics.Response, 220)
+
+	if runErr != nil {
+		errDetail := strings.TrimSpace(stderr.String())
+		if errDetail != "" {
+			rec.Error = fmt.Sprintf("%v: %s", runErr, trimForGrade(errDetail, 300))
+		} else {
+			rec.Error = runErr.Error()
+		}
+	} else if parseErr != nil {
+		rec.Error = parseErr.Error()
+	}
+
+	rec.DiffStat, _ = wt.DiffStat()
+	rec.StatusShort, _ = wt.StatusShort()
+	rec.Grade = GradeWorktreeTask(wt.WorktreeDir, cfg.VerifyCmd, cfg.ExpectSubstrings, metrics.Response)
+	rec.CompletedAt = time.Now().UTC().Format(time.RFC3339)
+	rec.DurationMs = time.Since(started).Milliseconds()
+	return rec
+}
+
+// FormatWorktreeABMarkdown renders an apples-to-apples Markdown A/B comparison
+// report for git-worktree benchmark runs with exact model-billed token counts.
+func FormatWorktreeABMarkdown(results []WorktreeRunResult) string {
+	var b strings.Builder
+	b.WriteString("# code-mode-mcp Git Worktree Live A/B Benchmark Report\n\n")
+	if len(results) == 0 {
+		b.WriteString("_No worktree benchmark runs recorded._\n")
+		return b.String()
+	}
+
+	first := results[0]
+	shaShort := first.GitSHA
+	if len(shaShort) > 10 {
+		shaShort = shaShort[:10]
+	}
+	fmt.Fprintf(&b, "- **Repository:** `%s` (`%s`)\n", first.RepoPath, shaShort)
+	fmt.Fprintf(&b, "- **Task:** `%s`", first.TaskID)
+	if first.TaskTitle != "" {
+		fmt.Fprintf(&b, " — %s", first.TaskTitle)
+	}
+	b.WriteString("\n")
+	fmt.Fprintf(&b, "- **Model:** `%s` | **Reasoning Effort:** `%s`\n\n", first.Model, first.Effort)
+
+	b.WriteString("## Arm Comparison (Exact Model-Billed Tokens)\n\n")
+	b.WriteString("| Arm | Pass | Compliant | LLM Steps | Calls (Nat/CM) | Uncached In | Cache Read | Total Prompt | Output | Thinking | Billed Total | Time |\n")
+	b.WriteString("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
+
+	byArm := map[string]WorktreeRunResult{}
+	for _, r := range results {
+		byArm[r.Arm] = r
+		pass := "FAIL"
+		if r.Grade.Passed {
+			pass = "PASS"
+		}
+		comp := "YES"
+		if !r.ArmCompliant {
+			comp = fmt.Sprintf("NO (%d)", len(r.Metrics.ArmViolations))
+		}
+		fmt.Fprintf(&b, "| %s | %s (%.2f) | %s | %d | %d (%d/%d) | %d | %d | %d | %d | %d | %d | %.1fs |\n",
+			r.Arm, pass, r.Grade.Score, comp,
+			r.Metrics.LLMSteps,
+			r.Metrics.ToolCalls, r.Metrics.NativeToolCalls, r.Metrics.CodeModeToolCalls,
+			r.Metrics.InputTokens, r.Metrics.CacheReadTokens, r.Metrics.TotalPromptTokens,
+			r.Metrics.OutputTokens, r.Metrics.ThinkingTokens, r.Metrics.TotalBilledTokens,
+			float64(r.DurationMs)/1000.0,
+		)
+	}
+
+	if nat, ok := byArm["native"]; ok {
+		b.WriteString("\n## Delta vs. Native Baseline\n")
+		for _, other := range []string{"hybrid", "codemode"} {
+			if oth, ok2 := byArm[other]; ok2 {
+				fmt.Fprintf(&b, "\n- **%s vs. native:**\n", other)
+				fmt.Fprintf(&b, "  - Total Prompt Tokens (Input+Cache): **%+.1f%%** (`%d -> %d`)\n",
+					pctSavings(nat.Metrics.TotalPromptTokens, oth.Metrics.TotalPromptTokens),
+					nat.Metrics.TotalPromptTokens, oth.Metrics.TotalPromptTokens)
+				fmt.Fprintf(&b, "  - Uncached Input Tokens: **%+.1f%%** (`%d -> %d`)\n",
+					pctSavings(nat.Metrics.InputTokens, oth.Metrics.InputTokens),
+					nat.Metrics.InputTokens, oth.Metrics.InputTokens)
+				fmt.Fprintf(&b, "  - Output Tokens (incl. thinking): **%+.1f%%** (`%d -> %d`)\n",
+					pctSavings(nat.Metrics.OutputTokens, oth.Metrics.OutputTokens),
+					nat.Metrics.OutputTokens, oth.Metrics.OutputTokens)
+				fmt.Fprintf(&b, "  - Thinking Tokens: **%+.1f%%** (`%d -> %d`)\n",
+					pctSavings(nat.Metrics.ThinkingTokens, oth.Metrics.ThinkingTokens),
+					nat.Metrics.ThinkingTokens, oth.Metrics.ThinkingTokens)
+				fmt.Fprintf(&b, "  - Billed Total (Uncached In + Out): **%+.1f%%** (`%d -> %d`)\n",
+					pctSavings(nat.Metrics.TotalBilledTokens, oth.Metrics.TotalBilledTokens),
+					nat.Metrics.TotalBilledTokens, oth.Metrics.TotalBilledTokens)
+				fmt.Fprintf(&b, "  - LLM Steps / Tool Calls: **`%d -> %d` steps** | **`%d -> %d` calls** | **Time: `%.1fs -> %.1fs`**\n",
+					nat.Metrics.LLMSteps, oth.Metrics.LLMSteps,
+					nat.Metrics.ToolCalls, oth.Metrics.ToolCalls,
+					float64(nat.DurationMs)/1000.0, float64(oth.DurationMs)/1000.0)
+			}
+		}
+	}
+
+	b.WriteString("\n## Run Details & Verification\n")
+	for _, r := range results {
+		fmt.Fprintf(&b, "\n### Arm: `%s` (`%s`)\n", r.Arm, r.RunID)
+		if r.Metrics.ConversationID != "" {
+			fmt.Fprintf(&b, "- **Conversation ID:** `%s`\n", r.Metrics.ConversationID)
+		}
+		fmt.Fprintf(&b, "- **Grade:** %v (score=%.2f) — %s\n", r.Grade.Passed, r.Grade.Score, r.Grade.Details)
+		if r.Error != "" {
+			fmt.Fprintf(&b, "- **Runner Error:** %s\n", r.Error)
+		}
+		if len(r.Metrics.ArmViolations) > 0 {
+			fmt.Fprintf(&b, "- **Arm Violations:** %s\n", strings.Join(r.Metrics.ArmViolations, "; "))
+		}
+		if len(r.Metrics.ToolNames) > 0 {
+			fmt.Fprintf(&b, "- **Tool Sequence:** `%s`\n", strings.Join(r.Metrics.ToolNames, " -> "))
+		}
+		if r.DiffStat != "" {
+			fmt.Fprintf(&b, "- **Diff Stat:**\n```text\n%s\n```\n", r.DiffStat)
+		}
+	}
+
+	return b.String()
+}
