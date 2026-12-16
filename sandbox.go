@@ -1033,6 +1033,8 @@ type sandbox struct {
 	ledger                     *execLedger
 	scratch                    *scratchConsole
 	zipCache                   *zipArchiveCache
+	dirCache                   safepath.CanonicalDirCache
+	resolveHook                func()
 }
 
 func (s *sandbox) ensureTmpDir() (string, error) {
@@ -2271,11 +2273,16 @@ func (s *sandbox) checkWriteAllowedData(abs, rel string, pendingData []byte) err
 	return nil
 }
 
+func (s *sandbox) invalidateDirCachePath(path string) {
+	s.dirCache.Invalidate(path)
+}
+
 func (s *sandbox) invalidateCommittedData() {
 	s.committedData = nil
 	s.gitValidationCache = nil
 	s.invalidateGlobalGitValidationCache()
 	s.closeZipCache()
+	s.dirCache.Clear()
 }
 
 func (s *sandbox) disableCommittedData() {
@@ -2285,6 +2292,7 @@ func (s *sandbox) disableCommittedData() {
 	s.gitValidationCache = nil
 	s.invalidateGlobalGitValidationCache()
 	s.closeZipCache()
+	s.dirCache.Disable()
 }
 
 func (s *sandbox) writeContainedFile(abs string, data []byte) error {
@@ -2295,24 +2303,7 @@ func (s *sandbox) writeContainedFile(abs string, data []byte) error {
 	if err := s.checkWriteAllowedData(resolvedAbs, resolvedRel, data); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(resolvedAbs), 0755); err != nil {
-		return err
-	}
-	resolvedAbs, resolvedRel, err = s.resolvePath(resolvedAbs)
-	if err != nil {
-		return err
-	}
-	if err := s.checkWriteAllowedData(resolvedAbs, resolvedRel, data); err != nil {
-		return err
-	}
-	if err := os.WriteFile(resolvedAbs, data, 0644); err != nil {
-		return err
-	}
-	s.invalidateCommonDirCacheForPath(resolvedAbs)
-	s.invalidateZipCachePath(resolvedAbs)
-	s.gitValidationCache = nil
-	s.invalidateGlobalGitValidationCache(filepath.Dir(resolvedAbs))
-	return nil
+	return s.writeResolvedFile(resolvedAbs, data)
 }
 
 func (s *sandbox) writeResolvedFile(resolvedAbs string, data []byte) error {
@@ -2327,9 +2318,11 @@ func (s *sandbox) writeResolvedFile(resolvedAbs string, data []byte) error {
 	if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(resolvedAbs), 0755); err != nil {
+	parentDir := filepath.Dir(resolvedAbs)
+	if err := os.MkdirAll(parentDir, 0755); err != nil {
 		return err
 	}
+	s.invalidateDirCachePath(parentDir)
 	var resolvedRel string
 	resolvedAbs, resolvedRel, err = s.resolvePath(resolvedAbs)
 	if err != nil {
@@ -2373,7 +2366,10 @@ func (s *sandbox) stageWriteResolved(abs, rel string, data []byte, origData []by
 		s.indexStagedPath(abs, data, !exists)
 		return nil
 	}
-	if err := s.writeContainedFile(abs, data); err != nil {
+	if err := s.checkWriteAllowedData(abs, rel, data); err != nil {
+		return err
+	}
+	if err := s.writeResolvedFile(abs, data); err != nil {
 		return err
 	}
 	s.committedOnDisk[abs] = true
@@ -2391,6 +2387,9 @@ func (s *sandbox) commitStaged() error {
 	if s.dryRun || len(s.stagedOrder) == 0 {
 		return nil
 	}
+	// Clear cached parent directories before re-verifying staged paths so any
+	// external directory-to-symlink swap between stage and commit is caught.
+	s.dirCache.Clear()
 	type stagedCommit struct {
 		origAbs     string
 		resolvedAbs string
@@ -2436,6 +2435,9 @@ func (s *sandbox) revertAll() (int, error) {
 	reverted := len(s.originalOrder)
 	var firstErr error
 	if !s.dryRun {
+		// Clear cached parent directories before re-verifying reverted paths so
+		// any directory-to-symlink swap prior to revert is caught.
+		s.dirCache.Clear()
 		for _, rel := range s.originalOrder {
 			abs := s.absByRel[rel]
 			if !s.committedOnDisk[abs] {
@@ -2463,6 +2465,7 @@ func (s *sandbox) revertAll() (int, error) {
 				if err := os.Remove(resolvedAbs); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
 					firstErr = err
 				} else {
+					s.invalidateDirCachePath(resolvedAbs)
 					s.invalidateCommonDirCacheForPath(resolvedAbs)
 				}
 			}
@@ -2749,6 +2752,9 @@ func (s *sandbox) formatNetDiff(abs, rel string, origBytes, curBytes []byte) str
 }
 
 func (s *sandbox) resolvePath(rel string) (string, string, error) {
+	if s.resolveHook != nil {
+		s.resolveHook()
+	}
 	if rel == "" {
 		rel = "."
 	}
@@ -2767,7 +2773,7 @@ func (s *sandbox) resolvePath(rel string) (string, string, error) {
 			return "", "", fmt.Errorf("failed to resolve workspace root %q: %w", s.root, err)
 		}
 	}
-	checkPath, err := safepath.ResolveCanonicalPath(target)
+	checkPath, err := safepath.ResolveCanonicalPathWithCache(realRoot, target, &s.dirCache)
 	if err != nil {
 		return "", "", fmt.Errorf("failed to resolve path %q: %w", rel, err)
 	}
@@ -6130,6 +6136,9 @@ func runCodeExec(req ExecRequest) ExecResult {
 		ctx:             ctx,
 		ledger:          newExecLedger(),
 		scratch:         scratch,
+	}
+	if globalJobs.HasRunningJobs() {
+		sb.dirCache.Disable()
 	}
 	defer sb.cleanupTmpDir()
 	defer sb.closeZipCache()
