@@ -179,4 +179,112 @@ func TestReadStreamForScanInto(t *testing.T) {
 			t.Fatalf("second read: n=%d isBin=%v exc=%v err=%v reused=%v", n2, isBin2, exc2, err, len(b2) > 0 && &b2[0] == origPtr)
 		}
 	})
+
+	t.Run("small_size_hint_preallocates_without_sniff_realloc", func(t *testing.T) {
+		payload := bytes.Repeat([]byte("z"), 32*1024)
+		buf, bytesRead, isBinary, exceeded, err := readStreamForScanInto(bytes.NewReader(payload), nil, 1024*1024, int64(len(payload)), true)
+		if err != nil || isBinary || exceeded {
+			t.Fatalf("got isBinary=%v exceeded=%v err=%v, want false/false/nil", isBinary, exceeded, err)
+		}
+		if bytesRead != int64(len(payload)) || !bytes.Equal(buf, payload) {
+			t.Fatalf("got bytesRead=%d len=%d, want %d", bytesRead, len(buf), len(payload))
+		}
+		if cap(buf) != len(payload)+1 {
+			t.Fatalf("expected upfront cap=%d for small sizeHint, got %d", len(payload)+1, cap(buf))
+		}
+	})
+}
+
+func TestReadRegularForScanInto(t *testing.T) {
+	t.Run("single_read_small_text_without_eof_probe", func(t *testing.T) {
+		payload := bytes.Repeat([]byte("hello world line\n"), 1000) // 17,000 bytes <= 64 KiB
+		rr := &recordingReader{r: bytes.NewReader(payload)}
+
+		buf, bytesRead, isBinary, exceeded, err := readRegularForScanInto(rr, nil, 1024*1024, int64(len(payload)), true)
+		if err != nil || isBinary || exceeded {
+			t.Fatalf("got isBinary=%v exceeded=%v err=%v, want false/false/nil", isBinary, exceeded, err)
+		}
+		if bytesRead != int64(len(payload)) || !bytes.Equal(buf, payload) {
+			t.Fatalf("got bytesRead=%d len=%d, want %d", bytesRead, len(buf), len(payload))
+		}
+		if len(rr.readSizes) != 1 {
+			t.Fatalf("expected exactly 1 Read call without trailing EOF probe, got %d (%v)", len(rr.readSizes), rr.readSizes)
+		}
+		if rr.readSizes[0] != len(payload)+1 {
+			t.Fatalf("expected single Read of size+1=%d, got %d", len(payload)+1, rr.readSizes[0])
+		}
+	})
+
+	t.Run("single_read_detects_nul_in_loaded_slice", func(t *testing.T) {
+		payload := bytes.Repeat([]byte("a"), 16*1024)
+		payload[12*1024] = 0x00 // past 8 KiB sniff window, within small-file threshold
+		rr := &recordingReader{r: bytes.NewReader(payload)}
+
+		buf, bytesRead, isBinary, exceeded, err := readRegularForScanInto(rr, nil, 1024*1024, int64(len(payload)), true)
+		if err != nil || !isBinary || exceeded {
+			t.Fatalf("got isBinary=%v exceeded=%v err=%v, want true/false/nil", isBinary, exceeded, err)
+		}
+		if bytesRead != int64(len(payload)) || len(buf) != len(payload) {
+			t.Fatalf("got bytesRead=%d len=%d, want %d", bytesRead, len(buf), len(payload))
+		}
+		if len(rr.readSizes) != 1 {
+			t.Fatalf("expected 1 Read call, got %d (%v)", len(rr.readSizes), rr.readSizes)
+		}
+	})
+
+	t.Run("concurrent_file_growth_reads_full_grown_content", func(t *testing.T) {
+		grown := bytes.Repeat([]byte("G"), 500)
+		// Stat reported 128 bytes, but file grew to 500 bytes before Read.
+		buf, bytesRead, isBinary, exceeded, err := readRegularForScanInto(bytes.NewReader(grown), nil, 4096, 128, true)
+		if err != nil || isBinary || exceeded {
+			t.Fatalf("got isBinary=%v exceeded=%v err=%v, want false/false/nil", isBinary, exceeded, err)
+		}
+		if bytesRead != int64(len(grown)) || !bytes.Equal(buf, grown) {
+			t.Fatalf("got bytesRead=%d len=%d, want %d", bytesRead, len(buf), len(grown))
+		}
+	})
+
+	t.Run("concurrent_growth_overflow_sentinel_ignores_nul", func(t *testing.T) {
+		// Stat reported 128 bytes (= maxBytes), but file grew to 129 bytes with NUL at index 128.
+		grown := append(bytes.Repeat([]byte("C"), 128), 0x00)
+		buf, bytesRead, isBinary, exceeded, err := readRegularForScanInto(bytes.NewReader(grown), nil, 128, 128, true)
+		if err != nil || isBinary || !exceeded {
+			t.Fatalf("got isBinary=%v exceeded=%v err=%v, want false/true/nil", isBinary, exceeded, err)
+		}
+		if bytesRead != 129 || len(buf) != 129 {
+			t.Fatalf("got bytesRead=%d len=%d, want 129", bytesRead, len(buf))
+		}
+	})
+
+	t.Run("concurrent_file_truncation_returns_actual_bytes", func(t *testing.T) {
+		truncated := bytes.Repeat([]byte("T"), 500)
+		// Stat reported 4096 bytes, but file was truncated to 500 bytes before Read.
+		buf, bytesRead, isBinary, exceeded, err := readRegularForScanInto(bytes.NewReader(truncated), nil, 64*1024, 4096, true)
+		if err != nil || isBinary || exceeded {
+			t.Fatalf("got isBinary=%v exceeded=%v err=%v, want false/false/nil", isBinary, exceeded, err)
+		}
+		if bytesRead != int64(len(truncated)) || !bytes.Equal(buf, truncated) {
+			t.Fatalf("got bytesRead=%d len=%d, want %d", bytesRead, len(buf), len(truncated))
+		}
+	})
+
+	t.Run("large_regular_file_uses_two_phase_sniff", func(t *testing.T) {
+		payload := bytes.Repeat([]byte("L"), 128*1024)
+		payload[64] = 0x00
+		rr := &recordingReader{r: bytes.NewReader(payload)}
+
+		buf, bytesRead, isBinary, exceeded, err := readRegularForScanInto(rr, nil, 1024*1024, int64(len(payload)), true)
+		if err != nil || !isBinary || exceeded {
+			t.Fatalf("got isBinary=%v exceeded=%v err=%v, want true/false/nil", isBinary, exceeded, err)
+		}
+		if bytesRead <= 0 || bytesRead > scanStreamSniffBytes {
+			t.Fatalf("expected 0 < bytesRead <= %d, got %d", scanStreamSniffBytes, bytesRead)
+		}
+		if cap(buf) != scanStreamSniffBytes {
+			t.Fatalf("expected sniff cap=%d, got %d", scanStreamSniffBytes, cap(buf))
+		}
+		if len(rr.readSizes) != 1 || rr.readSizes[0] != scanStreamSniffBytes {
+			t.Fatalf("expected single 8 KiB sniff read, got %v", rr.readSizes)
+		}
+	})
 }
