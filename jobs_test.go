@@ -1,13 +1,20 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -695,4 +702,194 @@ func TestJobManagerSpawnStartFailureReleasesSlot(t *testing.T) {
 	if m2.HasRunningJobs() {
 		t.Fatalf("expected HasRunningJobs() == false when m.starting == 0 and no jobs running")
 	}
+}
+
+func readPIDFile(t *testing.T, path string) int {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read pid file %s: %v", path, err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid pid in %s: %q (%v)", path, string(data), err)
+	}
+	return pid
+}
+
+func waitForPIDDead(t *testing.T, pid int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		err := syscall.Kill(pid, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			t.Fatalf("expected child pid %d to be terminated, but it is still alive (err=%v)", pid, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestRunShellCmdRawTimeoutKillsProcessGroup(t *testing.T) {
+	dir := t.TempDir()
+
+	// Normal commands finishing before timeout preserve exit code and output.
+	code, stdout, stderr, timedOut := runShellCmdRaw(context.Background(), dir, "printf 'ok-out\\n'; printf 'ok-err\\n' >&2; exit 7", "")
+	if code != 7 || stdout != "ok-out\n" || stderr != "ok-err\n" || timedOut {
+		t.Fatalf("unexpected normal command result: code=%d stdout=%q stderr=%q timedOut=%v", code, stdout, stderr, timedOut)
+	}
+
+	// Timed-out command with a forked child must kill the entire process group and return promptly.
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	t0 := time.Now()
+	code, _, _, timedOut = runShellCmdRaw(ctx, dir, "sleep 10 & echo $! > child.pid; wait", "")
+	elapsed := time.Since(t0)
+
+	if !timedOut {
+		t.Fatalf("expected timedOut=true, got false (code=%d, elapsed=%v)", code, elapsed)
+	}
+	if code == 0 {
+		t.Fatalf("expected non-zero exit code on timeout, got 0")
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("expected runShellCmdRaw to return promptly after 300ms timeout, took %v", elapsed)
+	}
+
+	pid := readPIDFile(t, filepath.Join(dir, "child.pid"))
+	waitForPIDDead(t, pid, 1*time.Second)
+}
+
+func TestRunShellCmdRawWaitDelayWithDetachedDescendant(t *testing.T) {
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid not available")
+	}
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "detached.pid")
+	t.Cleanup(func() {
+		if data, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	t0 := time.Now()
+	code, _, _, timedOut := runShellCmdRaw(ctx, dir, "setsid sleep 15 </dev/null & echo $! > detached.pid; wait", "")
+	elapsed := time.Since(t0)
+
+	if !timedOut {
+		t.Fatalf("expected timedOut=true even when WaitDelay expires, got false (code=%d, elapsed=%v)", code, elapsed)
+	}
+	if code == 0 {
+		t.Fatalf("expected non-zero code on timeout/WaitDelay, got 0")
+	}
+	if elapsed >= 5*time.Second {
+		t.Fatalf("expected WaitDelay to bound return time well below 15s, took %v", elapsed)
+	}
+}
+
+func TestRunParallelCommandsTimeoutKillsProcessGroups(t *testing.T) {
+	dir := t.TempDir()
+	cmds := []string{
+		"sleep 10 & echo $! > child0.pid; wait",
+		"sleep 10 & echo $! > child1.pid; wait",
+		"sleep 10 & echo $! > child2.pid; wait",
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	t0 := time.Now()
+	results := runParallelCommands(ctx, dir, cmds, "")
+	elapsed := time.Since(t0)
+
+	if elapsed >= 2*time.Second {
+		t.Fatalf("expected runParallelCommands to return promptly after 300ms timeout, took %v", elapsed)
+	}
+	if len(results) != len(cmds) {
+		t.Fatalf("expected %d results, got %d", len(cmds), len(results))
+	}
+	for i, r := range results {
+		if !r.timedOut {
+			t.Fatalf("result[%d]: expected timedOut=true, got false (code=%d)", i, r.code)
+		}
+		if r.code == 0 {
+			t.Fatalf("result[%d]: expected non-zero code on timeout, got 0", i)
+		}
+		pid := readPIDFile(t, filepath.Join(dir, fmt.Sprintf("child%d.pid", i)))
+		waitForPIDDead(t, pid, 1*time.Second)
+	}
+}
+
+func TestStdioWorkerUnblocksAfterShellTimeout(t *testing.T) {
+	t.Cleanup(func() { setServerDefaultCwd("") })
+	tmp := t.TempDir()
+
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srvDone := make(chan error, 1)
+	go func() {
+		err := serveStdioWithWorkers(inR, outW, 1)
+		_ = outW.Close()
+		srvDone <- err
+	}()
+
+	req1 := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_exec","arguments":{"cwd":%s,"timeoutMs":500,"code":"sh.run(\"sleep 4 & echo $! > child.pid; wait\")"}}}`+"\n", mustJSON(tmp))
+	req2 := fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"code_read","arguments":{"cwd":%s,"code":"1 + 1"}}}`+"\n", mustJSON(tmp))
+
+	t0 := time.Now()
+	if _, err := inW.WriteString(req1 + req2); err != nil {
+		t.Fatal(err)
+	}
+	_ = inW.Close()
+
+	rawByID := make(map[string]string)
+	scanner := bufio.NewScanner(outR)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		line := scanner.Text()
+		var resp rpcResponse
+		if err := json.Unmarshal([]byte(line), &resp); err != nil {
+			t.Fatalf("invalid json response %q: %v", line, err)
+		}
+		rawByID[string(resp.ID)] = line
+	}
+	elapsed := time.Since(t0)
+	_ = outR.Close()
+	_ = inR.Close()
+	if err := <-srvDone; err != nil {
+		t.Fatalf("serveStdioWithWorkers error: %v", err)
+	}
+
+	if elapsed >= 2500*time.Millisecond {
+		t.Fatalf("expected timed-out code_exec + queued code_read to finish in <2500ms, took %v", elapsed)
+	}
+	if len(rawByID) != 2 {
+		t.Fatalf("expected 2 responses, got %d: %v", len(rawByID), rawByID)
+	}
+	if !strings.Contains(rawByID["1"], `"isError":true`) || !strings.Contains(strings.ToLower(rawByID["1"]), "timeout") {
+		t.Fatalf("expected timeout error response for id=1, got: %s", rawByID["1"])
+	}
+	if strings.Contains(rawByID["2"], `"isError":true`) || !strings.Contains(rawByID["2"], "2") {
+		t.Fatalf("expected successful code_read response for id=2, got: %s", rawByID["2"])
+	}
+
+	pid := readPIDFile(t, filepath.Join(tmp, "child.pid"))
+	waitForPIDDead(t, pid, 1*time.Second)
 }
