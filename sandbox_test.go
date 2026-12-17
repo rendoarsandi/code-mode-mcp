@@ -3103,6 +3103,79 @@ func BenchmarkCodeExecFsEdit_50x50KB(b *testing.B) {
 	benchmarkCodeExecFsEditBulk(b, 50)
 }
 
+func setupBulkGoWorkspace(tb testing.TB, count int) (string, []string) {
+	tb.Helper()
+	src, err := os.ReadFile("readfn.go")
+	if err != nil {
+		tb.Fatalf("read readfn.go fixture: %v", err)
+	}
+	ws := tb.TempDir()
+	dir := filepath.Join(ws, "a", "b", "c", "d")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		tb.Fatal(err)
+	}
+	body := append([]byte("// MARKER_A\n"), src...)
+	rels := make([]string, count)
+	for i := range count {
+		rel := fmt.Sprintf("a/b/c/d/file_%03d.go", i)
+		rels[i] = rel
+		if err := os.WriteFile(filepath.Join(ws, filepath.FromSlash(rel)), body, 0644); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	return ws, rels
+}
+
+func benchmarkCodeExecFsEditBulkGo(b *testing.B, count int, diffMode string) {
+	ws, rels := setupBulkGoWorkspace(b, count)
+	allowShell := false
+	buildCode := func(from, to string) string {
+		var sb strings.Builder
+		for _, rel := range rels {
+			fmt.Fprintf(&sb, "fs.edit(%q, %q, %q);\n", rel, from, to)
+		}
+		return sb.String()
+	}
+	codeAtoB := buildCode("// MARKER_A", "// MARKER_B")
+	codeBtoA := buildCode("// MARKER_B", "// MARKER_A")
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		code := codeAtoB
+		if i%2 == 1 {
+			code = codeBtoA
+		}
+		res := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			DiffMode:   diffMode,
+			AllowShell: &allowShell,
+			Code:       code,
+		})
+		if res.Error != "" {
+			b.Fatalf("runCodeExec failed: %s", res.Error)
+		}
+		if len(res.EditedFiles) != count {
+			b.Fatalf("expected %d edited files, got %d", count, len(res.EditedFiles))
+		}
+		if len(res.SyntaxWarnings) != 0 {
+			b.Fatalf("expected 0 syntax warnings on valid Go files, got %v", res.SyntaxWarnings)
+		}
+	}
+}
+
+func BenchmarkCodeExecFsEdit_Go_50x48KB_Auto(b *testing.B) {
+	benchmarkCodeExecFsEditBulkGo(b, 50, "auto")
+}
+
+func BenchmarkCodeExecFsEdit_Go_50x48KB_None(b *testing.B) {
+	benchmarkCodeExecFsEditBulkGo(b, 50, "none")
+}
+
+func BenchmarkCodeExecFsEdit_Go_100x48KB_Auto(b *testing.B) {
+	benchmarkCodeExecFsEditBulkGo(b, 100, "auto")
+}
+
 func BenchmarkCodeExecFsEditLines_10x50KB(b *testing.B) {
 	ws, rels := setupBulk50KBWorkspace(b, 10)
 	allowShell := false
