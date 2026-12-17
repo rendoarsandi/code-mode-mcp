@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"strings"
 )
@@ -252,6 +253,86 @@ func formatDiffStat(path string, added, removed int) string {
 	return fmt.Sprintf("%s (+%d/-%d lines)", path, added, removed)
 }
 
+// trimCommonLineWindowBytes trims identical leading and trailing lines from orig and cur,
+// preserving up to ctxLines unchanged lines on each side of the changed region.
+// baseLine is the 1-based line number of the first line in the returned slices.
+func trimCommonLineWindowBytes(orig, cur []byte, ctxLines int) (origWin, curWin []byte, baseLine int) {
+	if bytes.Equal(orig, cur) {
+		return nil, nil, 1
+	}
+	minLen := min(len(orig), len(cur))
+	diffStart := 0
+	for diffStart < minLen && orig[diffStart] == cur[diffStart] {
+		diffStart++
+	}
+	// Walk back to the start of the first differing line.
+	lineStart := bytes.LastIndexByte(orig[:diffStart], '\n') + 1
+	winStart := lineStart
+	for i := 0; i < ctxLines && winStart > 0; i++ {
+		prevNL := bytes.LastIndexByte(orig[:winStart-1], '\n')
+		if prevNL < 0 {
+			winStart = 0
+			break
+		}
+		winStart = prevNL + 1
+	}
+	baseLine = 1
+	if winStart > 0 {
+		baseLine += bytes.Count(orig[:winStart], []byte{'\n'})
+	}
+
+	// Find longest common suffix starting at or after lineStart in both slices.
+	origRem := len(orig) - lineStart
+	curRem := len(cur) - lineStart
+	maxSuffix := min(origRem, curRem)
+	suffixLen := 0
+	for suffixLen < maxSuffix && orig[len(orig)-1-suffixLen] == cur[len(cur)-1-suffixLen] {
+		suffixLen++
+	}
+
+	origWinEnd := len(orig)
+	curWinEnd := len(cur)
+	if suffixLen > 0 {
+		origCut := len(orig) - suffixLen
+		curCut := len(cur) - suffixLen
+		// Align cut to a newline separator belonging to the common suffix.
+		// If origCut-1 and curCut-1 are both '\n' (and >= winStart), the common suffix
+		// already begins on a line boundary; otherwise advance to the first '\n' inside the suffix.
+		sepOffset := -1
+		if origCut > winStart && curCut > winStart && orig[origCut-1] == '\n' && cur[curCut-1] == '\n' {
+			sepOffset = -1
+		} else {
+			nl := bytes.IndexByte(orig[origCut:], '\n')
+			if nl < 0 {
+				return orig[winStart:], cur[winStart:], baseLine
+			}
+			sepOffset = nl
+		}
+		// sepPos is the index of the '\n' immediately before the identical suffix lines.
+		origSep := origCut + sepOffset
+		curSep := curCut + sepOffset
+		if origSep >= winStart && curSep >= winStart {
+			// Keep up to ctxLines identical lines after origSep/curSep.
+			pos := origSep
+			kept := 0
+			for kept < ctxLines {
+				nextNL := bytes.IndexByte(orig[pos+1:], '\n')
+				if nextNL < 0 {
+					// Fewer than ctxLines+1 trailing lines remain; include to end of slice.
+					return orig[winStart:], cur[winStart:], baseLine
+				}
+				pos += 1 + nextNL
+				kept++
+			}
+			delta := pos - origSep
+			origWinEnd = origSep + delta
+			curWinEnd = curSep + delta
+		}
+	}
+
+	return orig[winStart:origWinEnd], cur[winStart:curWinEnd], baseLine
+}
+
 // makeSimpleDiff produces a compact multi-hunk unified diff with 3 lines of context per hunk.
 func makeSimpleDiff(path, oldText, newText string, maxDiffLines int) string {
 	if oldText == newText {
@@ -263,8 +344,17 @@ func makeSimpleDiff(path, oldText, newText string, maxDiffLines int) string {
 
 // formatSimpleDiffFromOps formats a precomputed edit script as a compact multi-hunk unified diff.
 func formatSimpleDiffFromOps(path string, ops []diffOp, maxDiffLines int) string {
+	return formatSimpleDiffFromOpsWithOffset(path, ops, maxDiffLines, 1)
+}
+
+// formatSimpleDiffFromOpsWithOffset formats a precomputed edit script as a compact multi-hunk
+// unified diff where the first op starts at 1-based line number baseLine.
+func formatSimpleDiffFromOpsWithOffset(path string, ops []diffOp, maxDiffLines int, baseLine int) string {
 	if maxDiffLines <= 0 {
 		maxDiffLines = 60
+	}
+	if baseLine < 1 {
+		baseLine = 1
 	}
 
 	// Identify non-equal ranges and group hunks separated by <= 6 equal lines.
@@ -292,7 +382,7 @@ func formatSimpleDiffFromOps(path string, ops []diffOp, maxDiffLines int) string
 	// Precompute 1-based old/new line numbers at each op index.
 	oldPos := make([]int, len(ops)+1)
 	newPos := make([]int, len(ops)+1)
-	oLine, nLine := 1, 1
+	oLine, nLine := baseLine, baseLine
 	for i, op := range ops {
 		oldPos[i] = oLine
 		newPos[i] = nLine

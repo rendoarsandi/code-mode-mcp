@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -907,3 +908,150 @@ func BenchmarkRunCodeExec_FsEdit_LargeRewrite(b *testing.B) {
 		}
 	}
 }
+
+func TestFsEditAndEditLinesLazyDiffProperty(t *testing.T) {
+	modes := []string{"auto", "stat", "compact", "full", "none"}
+	orig1 := "alpha\nbeta\ngamma\ndelta\n"
+	orig2 := "one\ntwo\nthree\nfour\n"
+
+	for _, mode := range modes {
+		t.Run("mode_"+mode, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte(orig1), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "b.txt"), []byte(orig2), 0644); err != nil {
+				t.Fatal(err)
+			}
+			allowShell := false
+			res := runCodeExec(ExecRequest{
+				Cwd:        dir,
+				DiffMode:   mode,
+				AllowShell: &allowShell,
+				Code: `
+					const r1 = fs.edit("a.txt", "beta", "BETA");
+					const r2 = fs.editLines("b.txt", 3, 3, "THREE");
+					const d1a = r1.diff;
+					const d1b = r1.diff;
+					const d2a = r2.diff;
+					const d2b = r2.diff;
+					console.log(JSON.stringify({
+						r1HasDiff: "diff" in r1,
+						r2HasDiff: "diff" in r2,
+						r1KeysHasDiff: Object.keys(r1).includes("diff"),
+						r2KeysHasDiff: Object.keys(r2).includes("diff"),
+						r1Same: d1a === d1b,
+						r2Same: d2a === d2b,
+						r1Diff: d1a === undefined ? null : d1a,
+						r2Diff: d2a === undefined ? null : d2a,
+						r1Json: JSON.parse(JSON.stringify(r1)),
+						r2Json: JSON.parse(JSON.stringify(r2)),
+					}));
+				`,
+			})
+			if res.Error != "" {
+				t.Fatalf("mode=%s runCodeExec error: %s", mode, res.Error)
+			}
+
+			var got struct {
+				R1HasDiff     bool           `json:"r1HasDiff"`
+				R2HasDiff     bool           `json:"r2HasDiff"`
+				R1KeysHasDiff bool           `json:"r1KeysHasDiff"`
+				R2KeysHasDiff bool           `json:"r2KeysHasDiff"`
+				R1Same        bool           `json:"r1Same"`
+				R2Same        bool           `json:"r2Same"`
+				R1Diff        *string        `json:"r1Diff"`
+				R2Diff        *string        `json:"r2Diff"`
+				R1Json        map[string]any `json:"r1Json"`
+				R2Json        map[string]any `json:"r2Json"`
+			}
+			if err := json.Unmarshal([]byte(strings.TrimSpace(res.Stdout)), &got); err != nil {
+				t.Fatalf("mode=%s decode stdout %q: %v", mode, res.Stdout, err)
+			}
+			if !got.R1Same || !got.R2Same {
+				t.Fatalf("mode=%s expected repeated reads of res.diff to be memoized/identical", mode)
+			}
+
+			if mode == "none" {
+				if got.R1HasDiff || got.R2HasDiff || got.R1KeysHasDiff || got.R2KeysHasDiff {
+					t.Fatalf("mode=none expected diff property omitted, got %+v", got)
+				}
+				if got.R1Diff != nil || got.R2Diff != nil {
+					t.Fatalf("mode=none expected undefined diff, got r1=%v r2=%v", got.R1Diff, got.R2Diff)
+				}
+				if _, ok := got.R1Json["diff"]; ok {
+					t.Fatalf("mode=none expected JSON.stringify(r1) to omit diff, got %v", got.R1Json)
+				}
+				if _, ok := got.R2Json["diff"]; ok {
+					t.Fatalf("mode=none expected JSON.stringify(r2) to omit diff, got %v", got.R2Json)
+				}
+				return
+			}
+
+			if !got.R1HasDiff || !got.R2HasDiff || !got.R1KeysHasDiff || !got.R2KeysHasDiff {
+				t.Fatalf("mode=%s expected enumerable diff property, got %+v", mode, got)
+			}
+			refBytes := 0
+			want1 := referenceFormatDiff(mode, &refBytes, "a.txt", orig1, "alpha\nBETA\ngamma\ndelta\n")
+			want2 := referenceFormatDiff(mode, &refBytes, "b.txt", orig2, "one\ntwo\nTHREE\nfour\n")
+			if got.R1Diff == nil || *got.R1Diff != want1 {
+				t.Fatalf("mode=%s fs.edit res.diff mismatch:\ngot:\n%v\nwant:\n%s", mode, got.R1Diff, want1)
+			}
+			if got.R2Diff == nil || *got.R2Diff != want2 {
+				t.Fatalf("mode=%s fs.editLines res.diff mismatch:\ngot:\n%v\nwant:\n%s", mode, got.R2Diff, want2)
+			}
+			if got.R1Json["diff"] != want1 || got.R2Json["diff"] != want2 {
+				t.Fatalf("mode=%s JSON.stringify diff mismatch: r1=%v r2=%v", mode, got.R1Json["diff"], got.R2Json["diff"])
+			}
+		})
+	}
+}
+
+func TestFormatDiffBytesWithCacheParity(t *testing.T) {
+	baseLines := makeNumberedLines(40, "line")
+	editStart := append([]string(nil), baseLines...)
+	editStart[0] = "CHANGED_FIRST"
+
+	editMid := append([]string(nil), baseLines...)
+	editMid[20] = "CHANGED_MID"
+
+	editEnd := append([]string(nil), baseLines...)
+	editEnd[len(editEnd)-1] = "CHANGED_LAST"
+
+	editMulti := append([]string(nil), baseLines...)
+	editMulti[2] = "CHANGED_2"
+	editMulti[37] = "CHANGED_37"
+
+	cases := []struct {
+		name string
+		old  string
+		new  string
+	}{
+		{"identical", strings.Join(baseLines, "\n") + "\n", strings.Join(baseLines, "\n") + "\n"},
+		{"start_of_file", strings.Join(baseLines, "\n") + "\n", strings.Join(editStart, "\n") + "\n"},
+		{"mid_of_file", strings.Join(baseLines, "\n") + "\n", strings.Join(editMid, "\n") + "\n"},
+		{"end_of_file", strings.Join(baseLines, "\n") + "\n", strings.Join(editEnd, "\n") + "\n"},
+		{"multi_hunk", strings.Join(baseLines, "\n") + "\n", strings.Join(editMulti, "\n") + "\n"},
+		{"no_trailing_nl_added", "a\nb\nc", "a\nb\nc\n"},
+		{"trailing_nl_removed", "a\nb\nc\n", "a\nb\nc"},
+		{"single_line", "hello", "world"},
+		{"empty_to_nonempty", "", "first\nsecond\n"},
+		{"nonempty_to_empty", "first\nsecond\n", ""},
+	}
+
+	for _, mode := range []string{"none", "stat", "compact", "full", "auto"} {
+		for _, tc := range cases {
+			sbStr := &sandbox{diffMode: mode}
+			sbBytes := &sandbox{diffMode: mode}
+			want := sbStr.formatDiff("sample.go", tc.old, tc.new)
+			got := sbBytes.formatDiffBytesWithCache("", "sample.go", []byte(tc.old), []byte(tc.new), false)
+			if got != want {
+				t.Fatalf("mode=%s case=%s mismatch:\ngot:\n%s\nwant:\n%s", mode, tc.name, got, want)
+			}
+			if sbBytes.diffBytes != sbStr.diffBytes {
+				t.Fatalf("mode=%s case=%s diffBytes mismatch: got %d, want %d", mode, tc.name, sbBytes.diffBytes, sbStr.diffBytes)
+			}
+		}
+	}
+}
+
