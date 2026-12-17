@@ -6826,6 +6826,9 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				if !bytes.Contains(data, baseBytes) {
 					return 0
 				}
+				if strings.EqualFold(filepath.Ext(rel), ".go") && !mayDeclareGoSymbol(data, baseBytes) {
+					return 0
+				}
 				text := string(data)
 				syms := extractSymbols(rel, text)
 				var lines []string

@@ -341,3 +341,455 @@ func BenchmarkFindSymbol_MixedRepo24MiB(b *testing.B) {
 		benchSearchCode(b, dir, `fs.findSymbol("Start", "**/*.go");`)
 	})
 }
+
+func TestMayDeclareGoSymbol_Negative(t *testing.T) {
+	cases := []struct {
+		name   string
+		symbol string
+		src    string
+	}{
+		{
+			name:   "function body call only",
+			symbol: "TargetFn",
+			src: `package pkg
+
+func Caller(x int) int {
+	if x > 0 {
+		return TargetFn(x)
+	}
+	return 0
+}
+`,
+		},
+		{
+			name:   "line and block comments",
+			symbol: "TargetFn",
+			src: `package pkg
+
+// func TargetFn() {}
+/*
+type TargetFn struct{}
+const TargetFn = 1
+var TargetFn = 2
+*/
+func Other() {}
+`,
+		},
+		{
+			name:   "interpreted raw and rune literals",
+			symbol: "TargetFn",
+			src: `package pkg
+
+const s1 = "func TargetFn() {}"
+const s2 = ` + "`" + `
+func TargetFn() {}
+type TargetFn struct{}
+` + "`" + `
+var escaped = "quote \" func TargetFn() {}"
+var r = 'T'
+`,
+		},
+		{
+			name:   "struct and interface field bodies",
+			symbol: "TargetFn",
+			src: `package pkg
+
+type Container struct {
+	TargetFn int
+	nested   struct {
+		TargetFn string
+	}
+}
+
+type Runner interface {
+	TargetFn(x int) error
+}
+`,
+		},
+		{
+			name:   "package and import aliases",
+			symbol: "TargetFn",
+			src: `package TargetFn
+
+import (
+	TargetFn "example.com/pkg"
+)
+
+func Other() {
+	TargetFn.Do()
+}
+`,
+		},
+		{
+			name:   "substring of longer identifier",
+			symbol: "Start",
+			src: `package pkg
+
+func StartServer() {}
+func ReStart() {}
+type Starter struct{}
+const StartTimeout = 10
+var StartCount = 0
+`,
+		},
+		{
+			name:   "receiver and parameter types on unrelated method",
+			symbol: "Server",
+			src: `package pkg
+
+func (s *Server) Handle(arg Server) *Server {
+	return s
+}
+`,
+		},
+		{
+			name:   "grouped struct field only",
+			symbol: "TargetField",
+			src: `package pkg
+
+type (
+	Alpha struct {
+		TargetField int
+	}
+	Beta interface {
+		TargetField()
+	}
+)
+`,
+		},
+		{
+			name:   "rune literal with brace inside body",
+			symbol: "TargetFn",
+			src: `package pkg
+
+func Parse(b byte) bool {
+	if b == '}' || b == '{' || b == '"' {
+		return TargetFn(b)
+	}
+	return false
+}
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if mayDeclareGoSymbol([]byte(tc.src), []byte(tc.symbol)) {
+				t.Fatalf("mayDeclareGoSymbol(%q) = true, want false\nsrc:\n%s", tc.symbol, tc.src)
+			}
+		})
+	}
+}
+
+func TestMayDeclareGoSymbol_PositiveAndMalformed(t *testing.T) {
+	cases := []struct {
+		name   string
+		symbol string
+		src    string
+	}{
+		{
+			name:   "top-level func",
+			symbol: "Start",
+			src:    "package pkg\n\nfunc Start() error {\n\treturn nil\n}\n",
+		},
+		{
+			name:   "generic func",
+			symbol: "MapSlice",
+			src:    "package pkg\n\nfunc MapSlice[T any, U any](in []T, fn func(T) U) []U {\n\treturn nil\n}\n",
+		},
+		{
+			name:   "pointer receiver method",
+			symbol: "Start",
+			src:    "package pkg\n\nfunc (s *Server) Start() error {\n\treturn nil\n}\n",
+		},
+		{
+			name:   "generic pointer receiver method",
+			symbol: "Get",
+			src:    "package pkg\n\nfunc (c *Cache[K, V]) Get(k K) (V, bool) {\n\tvar zero V\n\treturn zero, false\n}\n",
+		},
+		{
+			name:   "bodyless external func",
+			symbol: "AsmAdd",
+			src:    "package pkg\n\nfunc AsmAdd(a, b int) int\n",
+		},
+		{
+			name:   "single type struct",
+			symbol: "Server",
+			src:    "package pkg\n\ntype Server struct {\n\tAddr string\n}\n",
+		},
+		{
+			name:   "generic type alias",
+			symbol: "Pair",
+			src:    "package pkg\n\ntype Pair[A, B any] = struct{ First A; Second B }\n",
+		},
+		{
+			name:   "grouped type declarations with struct bodies",
+			symbol: "TargetType",
+			src: `package pkg
+
+type (
+	First struct {
+		X int
+	}
+	Second func()
+	TargetType interface {
+		Run()
+	}
+)
+`,
+		},
+		{
+			name:   "single const and multi-name const",
+			symbol: "SecondConst",
+			src:    "package pkg\n\nconst FirstConst, SecondConst = 1, 2\n",
+		},
+		{
+			name:   "grouped const block",
+			symbol: "StatusReady",
+			src: `package pkg
+
+const (
+	StatusInit = iota
+	StatusRunning
+	StatusReady
+)
+`,
+		},
+		{
+			name:   "single var and multi-name var",
+			symbol: "ErrClosed",
+			src:    "package pkg\n\nvar ErrOpen, ErrClosed error\n",
+		},
+		{
+			name:   "grouped var block with func literal and composite literal",
+			symbol: "TargetVar",
+			src: `package pkg
+
+var (
+	first = func() int {
+		return 1
+	}()
+	second = map[string]int{
+		"a": 1,
+	}
+	third, TargetVar = 3, 4
+)
+`,
+		},
+		{
+			name:   "decl after bodyless func type",
+			symbol: "TargetVar",
+			src: `package pkg
+
+type Handler func()
+var TargetVar = 1
+`,
+		},
+		{
+			name:   "unicode identifier",
+			symbol: "Café",
+			src:    "package pkg\n\nfunc Café() int { return 1 }\n",
+		},
+		{
+			name:   "malformed unclosed block comment",
+			symbol: "TargetFn",
+			src:    "package pkg\n\n/* unclosed comment\nfunc Other() { TargetFn() }\n",
+		},
+		{
+			name:   "malformed unclosed interpreted string",
+			symbol: "TargetFn",
+			src:    "package pkg\n\nvar s = \"unclosed\nfunc Other() { TargetFn() }\n",
+		},
+		{
+			name:   "malformed unclosed raw string",
+			symbol: "TargetFn",
+			src:    "package pkg\n\nvar s = `unclosed\nfunc Other() { TargetFn() }\n",
+		},
+		{
+			name:   "malformed unclosed rune literal",
+			symbol: "TargetFn",
+			src:    "package pkg\n\nvar r = 'a\nfunc Other() { TargetFn() }\n",
+		},
+		{
+			name:   "malformed unbalanced opening brace",
+			symbol: "TargetFn",
+			src:    "package pkg\n\nfunc Broken() {\n\tTargetFn()\n",
+		},
+		{
+			name:   "malformed extra closing brace",
+			symbol: "TargetFn",
+			src:    "package pkg\n\nfunc Broken() {\n\tTargetFn()\n}}\n",
+		},
+		{
+			name:   "malformed unclosed paren",
+			symbol: "TargetFn",
+			src:    "package pkg\n\nfunc Broken(a int {\n\tTargetFn()\n}\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !mayDeclareGoSymbol([]byte(tc.src), []byte(tc.symbol)) {
+				t.Fatalf("mayDeclareGoSymbol(%q) = false, want true\nsrc:\n%s", tc.symbol, tc.src)
+			}
+		})
+	}
+}
+
+func buildGoDecoyCallerFile(fileIdx int, symbol string, targetBytes int) []byte {
+	var b strings.Builder
+	fmt.Fprintf(&b, "package callers\n\n// Decoy caller file %d referencing %s.\n", fileIdx, symbol)
+	fmt.Fprintf(&b, "type DecoyState%d struct {\n\t%s int\n\tLabel string\n}\n\n", fileIdx, symbol)
+	for fnIdx := 0; b.Len() < targetBytes; fnIdx++ {
+		fmt.Fprintf(&b, "func DecoyCaller_%03d_%03d(n int) int {\n", fileIdx, fnIdx)
+		fmt.Fprintf(&b, "\t// Call %s inside body\n", symbol)
+		fmt.Fprintf(&b, "\tmsg := \"calling %s\"\n", symbol)
+		fmt.Fprintf(&b, "\tacc := len(msg) + n\n")
+		fmt.Fprintf(&b, "\tif acc > 0 {\n\t\tacc += %s(acc)\n\t}\n", symbol)
+		fmt.Fprintf(&b, "\treturn acc\n}\n\n")
+	}
+	return []byte(b.String())
+}
+
+var mayDeclareGoSymbolSink bool
+
+func TestMayDeclareGoSymbol_ZeroAllocs(t *testing.T) {
+	data := buildGoDecoyCallerFile(0, "TargetSymbol", 48*1024)
+	base := []byte("TargetSymbol")
+
+	if mayDeclareGoSymbol(data, base) {
+		t.Fatalf("expected mayDeclareGoSymbol to return false on decoy caller file")
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		mayDeclareGoSymbolSink = mayDeclareGoSymbol(data, base)
+	})
+	if allocs != 0 {
+		t.Fatalf("mayDeclareGoSymbol allocated %.2f times/op, want 0", allocs)
+	}
+}
+
+func makeGoDecoyRepo(tb testing.TB, numDecoys int, decoySize int) string {
+	tb.Helper()
+	dir := tb.TempDir()
+	pkgDir := filepath.Join(dir, "callers")
+	if err := os.MkdirAll(pkgDir, 0755); err != nil {
+		tb.Fatalf("mkdir %s: %v", pkgDir, err)
+	}
+	for i := range numDecoys {
+		p := filepath.Join(pkgDir, fmt.Sprintf("caller_%04d.go", i))
+		data := buildGoDecoyCallerFile(i, "TargetSymbol", decoySize)
+		if err := os.WriteFile(p, data, 0644); err != nil {
+			tb.Fatalf("write %s: %v", p, err)
+		}
+	}
+	declSrc := `package callers
+
+type Engine struct{}
+
+func TargetSymbol(n int) int {
+	return n + 1
+}
+
+func (e *Engine) TargetSymbol(n int) int {
+	return n + 2
+}
+`
+	if err := os.WriteFile(filepath.Join(pkgDir, "zzz_decl.go"), []byte(declSrc), 0644); err != nil {
+		tb.Fatalf("write zzz_decl.go: %v", err)
+	}
+	return dir
+}
+
+func TestFindSymbol_GoPrefilterSkipsCallerAST(t *testing.T) {
+	dir := makeGoDecoyRepo(t, 60, 48*1024)
+
+	// Verify exact symbol output for bare and receiver-qualified queries.
+	res := runCodeExec(ExecRequest{
+		Cwd:      dir,
+		ReadOnly: true,
+		Code: `
+			var bare = fs.findSymbol("TargetSymbol", "**/*.go");
+			var recv = fs.findSymbol("(*Engine).TargetSymbol", "**/*.go", { includeText: true });
+			({
+				bare: bare,
+				recv: recv
+			});
+		`,
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected error: %s", res.Error)
+	}
+	raw, err := json.Marshal(res.Result)
+	if err != nil {
+		t.Fatalf("marshal result: %v", err)
+	}
+	var got struct {
+		Bare []struct {
+			File     string `json:"file"`
+			Name     string `json:"name"`
+			Kind     string `json:"kind"`
+			Receiver string `json:"receiver"`
+			Line     int    `json:"line"`
+			EndLine  int    `json:"endLine"`
+		} `json:"bare"`
+		Recv []struct {
+			File     string `json:"file"`
+			Name     string `json:"name"`
+			Kind     string `json:"kind"`
+			Receiver string `json:"receiver"`
+			Line     int    `json:"line"`
+			EndLine  int    `json:"endLine"`
+			Text     string `json:"text"`
+		} `json:"recv"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal result: %v", err)
+	}
+	if len(got.Bare) != 2 {
+		t.Fatalf("bare findSymbol len = %d, want 2: %+v", len(got.Bare), got.Bare)
+	}
+	if got.Bare[0].File != "callers/zzz_decl.go" || got.Bare[0].Kind != "func" || got.Bare[0].Line != 5 || got.Bare[0].EndLine != 7 {
+		t.Fatalf("unexpected bare[0]: %+v", got.Bare[0])
+	}
+	if got.Bare[1].File != "callers/zzz_decl.go" || got.Bare[1].Kind != "method" || got.Bare[1].Receiver != "*Engine" || got.Bare[1].Line != 9 || got.Bare[1].EndLine != 11 {
+		t.Fatalf("unexpected bare[1]: %+v", got.Bare[1])
+	}
+	if len(got.Recv) != 1 || got.Recv[0].File != "callers/zzz_decl.go" || got.Recv[0].Receiver != "*Engine" || !strings.Contains(got.Recv[0].Text, "return n + 2") {
+		t.Fatalf("unexpected recv result: %+v", got.Recv)
+	}
+
+	// Regression guard: without the Go top-level prefilter, 60 x 48 KiB caller files
+	// parse ~60 full Go ASTs and allocate ~38 MiB/op. With the prefilter, only the
+	// 1 declaring file is parsed, keeping allocations well under 8 MiB/op.
+	bm := testing.Benchmark(func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			r := runCodeExec(ExecRequest{
+				Cwd:      dir,
+				ReadOnly: true,
+				Code:     `fs.findSymbol("TargetSymbol", "**/*.go");`,
+			})
+			if r.Error != "" {
+				b.Fatalf("findSymbol error: %s", r.Error)
+			}
+		}
+	})
+	const maxBytesPerOp = 8 << 20 // 8 MiB (vs ~38 MiB unprefiltered)
+	if bm.AllocedBytesPerOp() > maxBytesPerOp {
+		t.Fatalf("fs.findSymbol allocated %d bytes/op across 60 decoy Go caller files (limit %d); prefilter may be bypassed", bm.AllocedBytesPerOp(), maxBytesPerOp)
+	}
+}
+
+func BenchmarkFindSymbol_GoDecoys(b *testing.B) {
+	b.Run("200Decoys_48KiB", func(b *testing.B) {
+		dir := makeGoDecoyRepo(b, 200, 48*1024)
+		benchSearchCode(b, dir, `fs.findSymbol("TargetSymbol", "**/*.go");`)
+	})
+	b.Run("200Decoys_NoMatchBaseline", func(b *testing.B) {
+		dir := makeGoDecoyRepo(b, 200, 48*1024)
+		benchSearchCode(b, dir, `fs.findSymbol("NoSuchSymbolXYZ", "**/*.go");`)
+	})
+	b.Run("400Decoys_48KiB", func(b *testing.B) {
+		dir := makeGoDecoyRepo(b, 400, 48*1024)
+		benchSearchCode(b, dir, `fs.findSymbol("TargetSymbol", "**/*.go");`)
+	})
+}
