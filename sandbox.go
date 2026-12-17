@@ -6377,8 +6377,8 @@ func runCodeExec(req ExecRequest) ExecResult {
 	if timeoutMs > maxTimeoutMs {
 		timeoutMs = maxTimeoutMs
 	}
-	allowShell := !req.ReadOnly
-	if req.AllowShell != nil && !req.ReadOnly {
+	allowShell := !req.ReadOnly && !req.DryRun
+	if req.AllowShell != nil && !req.ReadOnly && !req.DryRun {
 		allowShell = *req.AllowShell
 	}
 	atomic := true
@@ -7912,6 +7912,9 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			sb := getSB()
 			if sb.readOnly {
 				panic(vm.NewGoError(errors.New(method + " is disabled in read-only mode (code_read)")))
+			}
+			if sb.dryRun {
+				panic(vm.NewGoError(errors.New(method + " is disabled in dry-run mode (dryRun=true)")))
 			}
 			if !sb.allowShell {
 				panic(vm.NewGoError(errors.New(method + " is disabled (allowShell=false)")))
