@@ -1,10 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -384,6 +386,234 @@ func TestHardCapDFallbackCountsAndOutput(t *testing.T) {
 		if got != want {
 			t.Fatalf("fallback mode=%s mismatch:\ngot:\n%s\nwant:\n%s", mode, got, want)
 		}
+	}
+}
+
+func TestMyersEarlyAbortBoundaries(t *testing.T) {
+	pfx := makeNumberedLines(5, "pfx")
+	sfx := makeNumberedLines(5, "sfx")
+
+	// 1. abs(n-m) > maxD (delete heavy: n=1600, m=50 -> |n-m|=1550 > 1500).
+	delHeavyA := append(append(append([]string(nil), pfx...), makeNumberedLines(1600, "delA")...), sfx...)
+	delHeavyB := append(append(append([]string(nil), pfx...), makeNumberedLines(50, "delB")...), sfx...)
+
+	// 2. abs(n-m) > maxD (insert heavy: n=50, m=1600 -> |n-m|=1550 > 1500).
+	insHeavyA := append(append(append([]string(nil), pfx...), makeNumberedLines(50, "insA")...), sfx...)
+	insHeavyB := append(append(append([]string(nil), pfx...), makeNumberedLines(1600, "insB")...), sfx...)
+
+	// 3. abs(n-m) == maxD (n=10, m=1510, all 10 lines shared in order -> exact D=1500).
+	exactDiffLenMidA := makeNumberedLines(10, "shared")
+	exactDiffLenMidB := make([]string, 0, 1510)
+	for i := range 10 {
+		exactDiffLenMidB = append(exactDiffLenMidB, exactDiffLenMidA[i])
+		for j := range 150 {
+			exactDiffLenMidB = append(exactDiffLenMidB, fmt.Sprintf("extra-%d-%d", i, j))
+		}
+	}
+	exactDiffLenA := append(append(append([]string(nil), pfx...), exactDiffLenMidA...), sfx...)
+	exactDiffLenB := append(append(append([]string(nil), pfx...), exactDiffLenMidB...), sfx...)
+
+	// 4. n+m > maxD with exact minCommon = (2000-1500+1)/2 = 250 shared lines in order -> exact D=1500.
+	exactCommonA := makeNumberedLines(1000, "a1000")
+	exactCommonB := makeNumberedLines(1000, "b1000")
+	for i := range 250 {
+		shared := fmt.Sprintf("common-ordered-%04d", i)
+		exactCommonA[i*4] = shared
+		exactCommonB[i*4] = shared
+	}
+
+	// 5. n+m > maxD with minCommon - 1 = 249 shared lines in order -> D=1502 > 1500 (aborts at probe).
+	overCommonA := append([]string(nil), exactCommonA...)
+	overCommonB := append([]string(nil), exactCommonB...)
+	overCommonB[0] = "broken-common-0"
+
+	// 6. n+m > maxD with 300 common lines in reverse order (common >= minCommon, but LCS=1 -> D=1998 > 1500).
+	revCommonA := makeNumberedLines(1000, "ra")
+	revCommonB := makeNumberedLines(1000, "rb")
+	for i := range 300 {
+		shared := fmt.Sprintf("common-rev-%04d", i)
+		revCommonA[i] = shared
+		revCommonB[299-i] = shared
+	}
+
+	cases := []struct {
+		name    string
+		oldText string
+		newText string
+	}{
+		{"abs_n_minus_m_over_cap_delete", strings.Join(delHeavyA, "\n"), strings.Join(delHeavyB, "\n")},
+		{"abs_n_minus_m_over_cap_insert", strings.Join(insHeavyA, "\n"), strings.Join(insHeavyB, "\n")},
+		{"abs_n_minus_m_exact_cap_1500", strings.Join(exactDiffLenA, "\n"), strings.Join(exactDiffLenB, "\n")},
+		{"exact_hardCapD_1500_minCommon_250", strings.Join(exactCommonA, "\n"), strings.Join(exactCommonB, "\n")},
+		{"over_hardCapD_1502_common_249", strings.Join(overCommonA, "\n"), strings.Join(overCommonB, "\n")},
+		{"common_lines_reversed_over_cap", strings.Join(revCommonA, "\n"), strings.Join(revCommonB, "\n")},
+	}
+
+	modes := []string{"none", "stat", "compact", "full", "auto"}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := strings.Split(tc.oldText, "\n")
+			b := strings.Split(tc.newText, "\n")
+
+			refOps := referenceMyersLineDiff(a, b)
+			gotOps := myersLineDiff(a, b)
+			if len(gotOps) != len(refOps) {
+				t.Fatalf("ops len mismatch: got %d, want %d", len(gotOps), len(refOps))
+			}
+			for i := range refOps {
+				if gotOps[i] != refOps[i] {
+					t.Fatalf("op[%d] mismatch: got %+v, want %+v", i, gotOps[i], refOps[i])
+				}
+			}
+
+			refAdded, refRemoved := referenceDiffStats(tc.oldText, tc.newText)
+			gotAdded, gotRemoved := diffStats(tc.oldText, tc.newText)
+			if gotAdded != refAdded || gotRemoved != refRemoved {
+				t.Fatalf("diffStats mismatch: got (+%d/-%d), want (+%d/-%d)", gotAdded, gotRemoved, refAdded, refRemoved)
+			}
+
+			res25 := myersLineDiffWithLimit(a, b, myersEarlyAbortProbeD)
+			if res25.added != refAdded || res25.removed != refRemoved {
+				t.Fatalf("maxTraceD=25 counts mismatch: got (+%d/-%d), want (+%d/-%d)", res25.added, res25.removed, refAdded, refRemoved)
+			}
+
+			for _, mode := range modes {
+				sb := &sandbox{diffMode: mode}
+				refBytes := 0
+				got := sb.formatDiff("boundary.txt", tc.oldText, tc.newText)
+				want := referenceFormatDiff(mode, &refBytes, "boundary.txt", tc.oldText, tc.newText)
+				if got != want {
+					t.Fatalf("mode=%s mismatch:\ngot:\n%s\nwant:\n%s", mode, got, want)
+				}
+			}
+		})
+	}
+
+	// Verify makeSimpleDiff with maxDiffLines < D <= myersHardCapD preserves exact hunk headers and omitted counts.
+	t.Run("makeSimpleDiff_medium_d200_preserves_exact_hunks", func(t *testing.T) {
+		medOld, medNew := makeMediumEditPair(400, 100)
+		for _, tc := range []struct {
+			mode         string
+			maxDiffLines int
+		}{
+			{"compact", 20},
+			{"full", 60},
+		} {
+			refBytes := 0
+			want := referenceFormatDiff(tc.mode, &refBytes, "med.txt", medOld, medNew)
+			got := makeSimpleDiff("med.txt", medOld, medNew, tc.maxDiffLines)
+			if got != want {
+				t.Fatalf("makeSimpleDiff(%s, %d) mismatch:\ngot:\n%s\nwant:\n%s", tc.mode, tc.maxDiffLines, got, want)
+			}
+		}
+	})
+}
+
+func TestMyersPoolConcurrencyAndDirtyV(t *testing.T) {
+	smallOld, smallNew := makeSmallFarApartPair(200)
+	medOld, medNew := makeMediumEditPair(400, 100)
+	rewriteOld, rewriteNew := makeRewritePair(1600)
+
+	exactCapOld := makeNumberedLines(800, "base")
+	exactCapNew := append([]string(nil), exactCapOld...)
+	for i := range 750 {
+		exactCapNew[i] = fmt.Sprintf("rep %04d", i)
+	}
+	overCapOld := makeNumberedLines(800, "base")
+	overCapNew := append([]string(nil), overCapOld...)
+	for i := range 751 {
+		overCapNew[i] = fmt.Sprintf("rep %04d", i)
+	}
+
+	type sample struct {
+		name         string
+		oldText      string
+		newText      string
+		a            []string
+		b            []string
+		wantOps      []diffOp
+		wantAdded    int
+		wantRemoved  int
+		wantCompact  string
+		wantAuto     string
+	}
+
+	raw := []struct {
+		name    string
+		oldText string
+		newText string
+	}{
+		{"small", smallOld, smallNew},
+		{"medium_d200", medOld, medNew},
+		{"exact_cap_1500", strings.Join(exactCapOld, "\n"), strings.Join(exactCapNew, "\n")},
+		{"over_cap_1502", strings.Join(overCapOld, "\n"), strings.Join(overCapNew, "\n")},
+		{"rewrite_1600", rewriteOld, rewriteNew},
+	}
+
+	samples := make([]sample, len(raw))
+	for i, r := range raw {
+		a := strings.Split(r.oldText, "\n")
+		b := strings.Split(r.newText, "\n")
+		added, removed := referenceDiffStats(r.oldText, r.newText)
+		refBytesCompact := 0
+		refBytesAuto := 0
+		samples[i] = sample{
+			name:        r.name,
+			oldText:     r.oldText,
+			newText:     r.newText,
+			a:           a,
+			b:           b,
+			wantOps:     referenceMyersLineDiff(a, b),
+			wantAdded:   added,
+			wantRemoved: removed,
+			wantCompact: referenceFormatDiff("compact", &refBytesCompact, "c.txt", r.oldText, r.newText),
+			wantAuto:    referenceFormatDiff("auto", &refBytesAuto, "c.txt", r.oldText, r.newText),
+		}
+	}
+
+	const workers = 12
+	const iters = 20
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+
+	for w := range workers {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			for it := range iters {
+				s := samples[(workerID+it)%len(samples)]
+				gotOps := myersLineDiff(s.a, s.b)
+				if len(gotOps) != len(s.wantOps) {
+					errCh <- fmt.Errorf("%s: ops len got %d, want %d", s.name, len(gotOps), len(s.wantOps))
+					return
+				}
+				for i := range s.wantOps {
+					if gotOps[i] != s.wantOps[i] {
+						errCh <- fmt.Errorf("%s: op[%d] got %+v, want %+v", s.name, i, gotOps[i], s.wantOps[i])
+						return
+					}
+				}
+				gotA, gotR := diffStats(s.oldText, s.newText)
+				if gotA != s.wantAdded || gotR != s.wantRemoved {
+					errCh <- fmt.Errorf("%s: stats got (+%d/-%d), want (+%d/-%d)", s.name, gotA, gotR, s.wantAdded, s.wantRemoved)
+					return
+				}
+				if gotC := makeSimpleDiff("c.txt", s.oldText, s.newText, 20); gotC != s.wantCompact {
+					errCh <- fmt.Errorf("%s: compact diff mismatch", s.name)
+					return
+				}
+				sb := &sandbox{diffMode: "auto"}
+				if gotAuto := sb.formatDiff("c.txt", s.oldText, s.newText); gotAuto != s.wantAuto {
+					errCh <- fmt.Errorf("%s: auto diff mismatch", s.name)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
 	}
 }
 
@@ -907,3 +1137,150 @@ func BenchmarkRunCodeExec_FsEdit_LargeRewrite(b *testing.B) {
 		}
 	}
 }
+
+func TestFsEditAndEditLinesLazyDiffProperty(t *testing.T) {
+	modes := []string{"auto", "stat", "compact", "full", "none"}
+	orig1 := "alpha\nbeta\ngamma\ndelta\n"
+	orig2 := "one\ntwo\nthree\nfour\n"
+
+	for _, mode := range modes {
+		t.Run("mode_"+mode, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte(orig1), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "b.txt"), []byte(orig2), 0644); err != nil {
+				t.Fatal(err)
+			}
+			allowShell := false
+			res := runCodeExec(ExecRequest{
+				Cwd:        dir,
+				DiffMode:   mode,
+				AllowShell: &allowShell,
+				Code: `
+					const r1 = fs.edit("a.txt", "beta", "BETA");
+					const r2 = fs.editLines("b.txt", 3, 3, "THREE");
+					const d1a = r1.diff;
+					const d1b = r1.diff;
+					const d2a = r2.diff;
+					const d2b = r2.diff;
+					console.log(JSON.stringify({
+						r1HasDiff: "diff" in r1,
+						r2HasDiff: "diff" in r2,
+						r1KeysHasDiff: Object.keys(r1).includes("diff"),
+						r2KeysHasDiff: Object.keys(r2).includes("diff"),
+						r1Same: d1a === d1b,
+						r2Same: d2a === d2b,
+						r1Diff: d1a === undefined ? null : d1a,
+						r2Diff: d2a === undefined ? null : d2a,
+						r1Json: JSON.parse(JSON.stringify(r1)),
+						r2Json: JSON.parse(JSON.stringify(r2)),
+					}));
+				`,
+			})
+			if res.Error != "" {
+				t.Fatalf("mode=%s runCodeExec error: %s", mode, res.Error)
+			}
+
+			var got struct {
+				R1HasDiff     bool           `json:"r1HasDiff"`
+				R2HasDiff     bool           `json:"r2HasDiff"`
+				R1KeysHasDiff bool           `json:"r1KeysHasDiff"`
+				R2KeysHasDiff bool           `json:"r2KeysHasDiff"`
+				R1Same        bool           `json:"r1Same"`
+				R2Same        bool           `json:"r2Same"`
+				R1Diff        *string        `json:"r1Diff"`
+				R2Diff        *string        `json:"r2Diff"`
+				R1Json        map[string]any `json:"r1Json"`
+				R2Json        map[string]any `json:"r2Json"`
+			}
+			if err := json.Unmarshal([]byte(strings.TrimSpace(res.Stdout)), &got); err != nil {
+				t.Fatalf("mode=%s decode stdout %q: %v", mode, res.Stdout, err)
+			}
+			if !got.R1Same || !got.R2Same {
+				t.Fatalf("mode=%s expected repeated reads of res.diff to be memoized/identical", mode)
+			}
+
+			if mode == "none" {
+				if got.R1HasDiff || got.R2HasDiff || got.R1KeysHasDiff || got.R2KeysHasDiff {
+					t.Fatalf("mode=none expected diff property omitted, got %+v", got)
+				}
+				if got.R1Diff != nil || got.R2Diff != nil {
+					t.Fatalf("mode=none expected undefined diff, got r1=%v r2=%v", got.R1Diff, got.R2Diff)
+				}
+				if _, ok := got.R1Json["diff"]; ok {
+					t.Fatalf("mode=none expected JSON.stringify(r1) to omit diff, got %v", got.R1Json)
+				}
+				if _, ok := got.R2Json["diff"]; ok {
+					t.Fatalf("mode=none expected JSON.stringify(r2) to omit diff, got %v", got.R2Json)
+				}
+				return
+			}
+
+			if !got.R1HasDiff || !got.R2HasDiff || !got.R1KeysHasDiff || !got.R2KeysHasDiff {
+				t.Fatalf("mode=%s expected enumerable diff property, got %+v", mode, got)
+			}
+			refBytes := 0
+			want1 := referenceFormatDiff(mode, &refBytes, "a.txt", orig1, "alpha\nBETA\ngamma\ndelta\n")
+			want2 := referenceFormatDiff(mode, &refBytes, "b.txt", orig2, "one\ntwo\nTHREE\nfour\n")
+			if got.R1Diff == nil || *got.R1Diff != want1 {
+				t.Fatalf("mode=%s fs.edit res.diff mismatch:\ngot:\n%v\nwant:\n%s", mode, got.R1Diff, want1)
+			}
+			if got.R2Diff == nil || *got.R2Diff != want2 {
+				t.Fatalf("mode=%s fs.editLines res.diff mismatch:\ngot:\n%v\nwant:\n%s", mode, got.R2Diff, want2)
+			}
+			if got.R1Json["diff"] != want1 || got.R2Json["diff"] != want2 {
+				t.Fatalf("mode=%s JSON.stringify diff mismatch: r1=%v r2=%v", mode, got.R1Json["diff"], got.R2Json["diff"])
+			}
+		})
+	}
+}
+
+func TestFormatDiffBytesWithCacheParity(t *testing.T) {
+	baseLines := makeNumberedLines(40, "line")
+	editStart := append([]string(nil), baseLines...)
+	editStart[0] = "CHANGED_FIRST"
+
+	editMid := append([]string(nil), baseLines...)
+	editMid[20] = "CHANGED_MID"
+
+	editEnd := append([]string(nil), baseLines...)
+	editEnd[len(editEnd)-1] = "CHANGED_LAST"
+
+	editMulti := append([]string(nil), baseLines...)
+	editMulti[2] = "CHANGED_2"
+	editMulti[37] = "CHANGED_37"
+
+	cases := []struct {
+		name string
+		old  string
+		new  string
+	}{
+		{"identical", strings.Join(baseLines, "\n") + "\n", strings.Join(baseLines, "\n") + "\n"},
+		{"start_of_file", strings.Join(baseLines, "\n") + "\n", strings.Join(editStart, "\n") + "\n"},
+		{"mid_of_file", strings.Join(baseLines, "\n") + "\n", strings.Join(editMid, "\n") + "\n"},
+		{"end_of_file", strings.Join(baseLines, "\n") + "\n", strings.Join(editEnd, "\n") + "\n"},
+		{"multi_hunk", strings.Join(baseLines, "\n") + "\n", strings.Join(editMulti, "\n") + "\n"},
+		{"no_trailing_nl_added", "a\nb\nc", "a\nb\nc\n"},
+		{"trailing_nl_removed", "a\nb\nc\n", "a\nb\nc"},
+		{"single_line", "hello", "world"},
+		{"empty_to_nonempty", "", "first\nsecond\n"},
+		{"nonempty_to_empty", "first\nsecond\n", ""},
+	}
+
+	for _, mode := range []string{"none", "stat", "compact", "full", "auto"} {
+		for _, tc := range cases {
+			sbStr := &sandbox{diffMode: mode}
+			sbBytes := &sandbox{diffMode: mode}
+			want := sbStr.formatDiff("sample.go", tc.old, tc.new)
+			got := sbBytes.formatDiffBytesWithCache("", "sample.go", []byte(tc.old), []byte(tc.new), false)
+			if got != want {
+				t.Fatalf("mode=%s case=%s mismatch:\ngot:\n%s\nwant:\n%s", mode, tc.name, got, want)
+			}
+			if sbBytes.diffBytes != sbStr.diffBytes {
+				t.Fatalf("mode=%s case=%s diffBytes mismatch: got %d, want %d", mode, tc.name, sbBytes.diffBytes, sbStr.diffBytes)
+			}
+		}
+	}
+}
+

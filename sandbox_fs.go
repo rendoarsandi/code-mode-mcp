@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -590,8 +589,8 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 	if baseName == "" {
 		panic(vm.NewTypeError(sig + ": symbol name cannot be empty"))
 	}
-	wordRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(baseName) + `\b`)
-	matcher := newGrepMatcher(wordRe)
+	matcher := newWordBoundaryMatcher(baseName)
+	matcher.skipComments = true
 	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 30, "maxCallers", "max")
 	if opts.maxCount > 100 {
 		opts.maxCount = 100
@@ -620,14 +619,7 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 		var local []*callerEntry
 		var seen map[string]*callerEntry
 
-		matcher.scanLines(data, func(lineNum int, lineBytes []byte) bool {
-			trimmedBytes := bytes.TrimSpace(lineBytes)
-			if len(trimmedBytes) == 0 ||
-				trimmedBytes[0] == '#' ||
-				trimmedBytes[0] == '*' ||
-				(len(trimmedBytes) >= 2 && trimmedBytes[0] == '/' && (trimmedBytes[1] == '/' || trimmedBytes[1] == '*')) {
-				return true
-			}
+		matcher.scanLines(data, func(lineNum int, _ []byte) bool {
 			if lines == nil {
 				text := string(data)
 				lines = strings.Split(text, "\n")
@@ -820,8 +812,7 @@ func fsEdit(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
-	oldText := string(data)
-	curText := oldText
+	curBytes := data
 	totalOcc := 0
 	editsApplied := 0
 
@@ -860,13 +851,13 @@ func fsEdit(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	}
 
 	for idx, sp := range specs {
-		spans := findLiteralMatches(curText, sp.target, sp.opts.wholeWord)
+		spans := findLiteralMatchesBytes(curBytes, []byte(sp.target), sp.opts.wholeWord)
 		count := len(spans)
 		prev := previewTarget(sp.target)
 		if sp.opts.expectCount > 0 && count != sp.opts.expectCount {
 			hint := ""
 			if count == 0 {
-				hint = findClosestLineHint(curText, sp.target)
+				hint = findClosestLineHint(string(curBytes), sp.target)
 			}
 			return failEdit(sp.opts.soft, count, fmt.Sprintf("%starget %q expected %d occurrences in %s, found %d%s", errPrefix(idx), prev, sp.opts.expectCount, rel, count, hint))
 		}
@@ -874,7 +865,7 @@ func fsEdit(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 			if sp.opts.optional {
 				continue
 			}
-			hint := findClosestLineHint(curText, sp.target)
+			hint := findClosestLineHint(string(curBytes), sp.target)
 			return failEdit(sp.opts.soft, 0, fmt.Sprintf("%starget %q not found in %s%s (pass { optional: true } to ignore)", errPrefix(idx), prev, rel, hint))
 		}
 		if sp.opts.maxReplacements > 0 && count > sp.opts.maxReplacements {
@@ -884,16 +875,16 @@ func fsEdit(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 			return failEdit(sp.opts.soft, count, fmt.Sprintf("%starget %q matched %d times in %s (pass { replaceAll: true } or add surrounding context)", errPrefix(idx), prev, count, rel))
 		}
 		if sp.opts.replaceAll || sp.opts.expectCount > 0 {
-			curText = applySpanReplacements(curText, spans, sp.replacement)
+			curBytes = applySpanReplacementsBytes(curBytes, spans, []byte(sp.replacement))
 			totalOcc += count
 		} else {
-			curText = applySpanReplacements(curText, spans[:1], sp.replacement)
+			curBytes = applySpanReplacementsBytes(curBytes, spans[:1], []byte(sp.replacement))
 			totalOcc += 1
 		}
 		editsApplied++
 	}
 
-	if curText == oldText {
+	if editsApplied == 0 || bytes.Equal(curBytes, data) {
 		out := map[string]any{"ok": true, "changed": false, "occurrences": 0, "file": rel, "dryRun": sb.dryRun}
 		if isMulti {
 			out["editsApplied"] = 0
@@ -901,20 +892,23 @@ func fsEdit(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		return vm.ToValue(out)
 	}
 
-	newBytes := []byte(curText)
-	if err := sb.stageWriteResolved(abs, rel, newBytes, data, !wasStaged); err != nil {
+	if err := sb.stageWriteResolved(abs, rel, curBytes, data, !wasStaged); err != nil {
 		panic(vm.NewGoError(err))
 	}
 	sb.ledger.recordStep(fmt.Sprintf("fs.edit(%q)", rel))
-	diff := sb.formatDiffForEdit(abs, rel, data, oldText, newBytes, curText)
-	out := map[string]any{"ok": true, "changed": true, "occurrences": totalOcc, "file": rel, "dryRun": sb.dryRun}
-	if isMulti {
-		out["editsApplied"] = editsApplied
-	}
-	if diff != "" {
-		out["diff"] = diff
-	}
-	return vm.ToValue(out)
+	return vm.NewDynamicObject(&lazyEditResult{
+		vm:           vm,
+		sb:           sb,
+		abs:          abs,
+		rel:          rel,
+		oldBytes:     data,
+		newBytes:     curBytes,
+		occurrences:  totalOcc,
+		editsApplied: editsApplied,
+		isMulti:      isMulti,
+		dryRun:       sb.dryRun,
+		hasDiff:      sb.diffMode != "none",
+	})
 }
 
 func fsEditLines(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
@@ -1000,10 +994,17 @@ func fsEditLines(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Val
 		panic(vm.NewGoError(err))
 	}
 	sb.ledger.recordStep(fmt.Sprintf("fs.editLines(%q)", rel))
-	diff := sb.formatDiffForEdit(abs, rel, data, oldText, newBytes, newText)
-	out := map[string]any{"ok": true, "changed": true, "file": rel, "startLine": startLine, "endLine": endLine, "dryRun": sb.dryRun}
-	if diff != "" {
-		out["diff"] = diff
-	}
-	return vm.ToValue(out)
+	return vm.NewDynamicObject(&lazyEditResult{
+		vm:        vm,
+		sb:        sb,
+		abs:       abs,
+		rel:       rel,
+		oldBytes:  data,
+		newBytes:  newBytes,
+		startLine: startLine,
+		endLine:   endLine,
+		isLines:   true,
+		dryRun:    sb.dryRun,
+		hasDiff:   sb.diffMode != "none",
+	})
 }

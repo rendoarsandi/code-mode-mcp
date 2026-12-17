@@ -454,7 +454,8 @@ func readZipFileForGrepInto(f *zip.File, dst []byte, maxBytes int, stopOnNul boo
 
 	var sizeHint int64
 	if f.UncompressedSize64 > 0 {
-		sizeHint = int64(min(f.UncompressedSize64, uint64(scanStreamMaxHintBytes)))
+		const maxSizeHint = uint64(1<<63 - 1)
+		sizeHint = int64(min(f.UncompressedSize64, maxSizeHint))
 	}
 	return readStreamForScanInto(rc, buf, int64(maxBytes), sizeHint, stopOnNul)
 }

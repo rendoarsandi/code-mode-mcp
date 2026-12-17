@@ -11,12 +11,12 @@ import (
 	"github.com/dop251/goja"
 )
 
-func bindShellAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowShell bool) {
+func bindShellAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowShell bool) goja.Value {
 	// sh API (omitted entirely in read-only code_read mode)
 	if readOnly {
 		_ = vm.Set("sh", goja.Undefined())
 		_ = vm.Set("$", goja.Undefined())
-		return
+		return nil
 	}
 
 	dollarFn := func(call goja.FunctionCall) goja.Value {
@@ -24,14 +24,15 @@ func bindShellAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allow
 		cmdStr := buildShellTemplateCommand(vm, sb.ctx, call)
 		return runShellWithOpts(vm, sb, cmdStr, nil)
 	}
+	dollarVal := vm.ToValue(dollarFn)
 	if allowShell {
-		_ = vm.Set("$", dollarFn)
+		_ = vm.Set("$", dollarVal)
 	} else {
 		_ = vm.Set("$", goja.Undefined())
 	}
 
 	_ = vm.Set("sh", map[string]any{
-		"$": dollarFn,
+		"$": dollarVal,
 		"quote": func(call goja.FunctionCall) goja.Value {
 			sb := getSB()
 			if len(call.Arguments) == 0 {
@@ -140,12 +141,16 @@ func bindShellAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allow
 			return vm.ToValue(res)
 		},
 	})
+	return dollarVal
 }
 
 func requireShellAccess(vm *goja.Runtime, getSB func() *sandbox, method string) *sandbox {
 	sb := getSB()
 	if sb.readOnly {
 		panic(vm.NewGoError(errors.New(method + " is disabled in read-only mode (code_read)")))
+	}
+	if sb.dryRun {
+		panic(vm.NewGoError(errors.New(method + " is disabled in dry-run mode (dryRun=true)")))
 	}
 	if !sb.allowShell {
 		panic(vm.NewGoError(errors.New(method + " is disabled (allowShell=false)")))
