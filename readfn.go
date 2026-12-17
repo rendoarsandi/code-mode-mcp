@@ -235,163 +235,223 @@ func isRegexLeadWord(word string) bool {
 	return false
 }
 
+const (
+	braceCharOther   uint8 = 0
+	braceCharSpace   uint8 = 1
+	braceCharIdent   uint8 = 2
+	braceCharSpecial uint8 = 3
+)
+
+var braceCharClass = [256]uint8{
+	' ':  braceCharSpace,
+	'\t': braceCharSpace,
+	'\r': braceCharSpace,
+	'_':  braceCharIdent,
+	'$':  braceCharIdent,
+	'0':  braceCharIdent, '1': braceCharIdent, '2': braceCharIdent, '3': braceCharIdent, '4': braceCharIdent,
+	'5': braceCharIdent, '6': braceCharIdent, '7': braceCharIdent, '8': braceCharIdent, '9': braceCharIdent,
+	'A': braceCharIdent, 'B': braceCharIdent, 'C': braceCharIdent, 'D': braceCharIdent, 'E': braceCharIdent,
+	'F': braceCharIdent, 'G': braceCharIdent, 'H': braceCharIdent, 'I': braceCharIdent, 'J': braceCharIdent,
+	'K': braceCharIdent, 'L': braceCharIdent, 'M': braceCharIdent, 'N': braceCharIdent, 'O': braceCharIdent,
+	'P': braceCharIdent, 'Q': braceCharIdent, 'R': braceCharIdent, 'S': braceCharIdent, 'T': braceCharIdent,
+	'U': braceCharIdent, 'V': braceCharIdent, 'W': braceCharIdent, 'X': braceCharIdent, 'Y': braceCharIdent,
+	'Z': braceCharIdent,
+	'a': braceCharIdent, 'b': braceCharIdent, 'c': braceCharIdent, 'd': braceCharIdent, 'e': braceCharIdent,
+	'f': braceCharIdent, 'g': braceCharIdent, 'h': braceCharIdent, 'i': braceCharIdent, 'j': braceCharIdent,
+	'k': braceCharIdent, 'l': braceCharIdent, 'm': braceCharIdent, 'n': braceCharIdent, 'o': braceCharIdent,
+	'p': braceCharIdent, 'q': braceCharIdent, 'r': braceCharIdent, 's': braceCharIdent, 't': braceCharIdent,
+	'u': braceCharIdent, 'v': braceCharIdent, 'w': braceCharIdent, 'x': braceCharIdent, 'y': braceCharIdent,
+	'z':  braceCharIdent,
+	'/':  braceCharSpecial,
+	'\'': braceCharSpecial,
+	'"':  braceCharSpecial,
+	'`':  braceCharSpecial,
+	'(':  braceCharSpecial,
+	')':  braceCharSpecial,
+	'{':  braceCharSpecial,
+	'}':  braceCharSpecial,
+}
+
+func (st *braceScanState) scanBacktick(line string, i int) (int, byte) {
+	if st.isGo {
+		// Go raw strings have no escapes and no interpolations.
+		if idx := strings.IndexByte(line[i:], '`'); idx >= 0 {
+			st.inBacktick = false
+			return i + idx + 1, '`'
+		}
+		return len(line), 0
+	}
+	n := len(line)
+	for i < n {
+		c := line[i]
+		if c == '\\' {
+			i += 2
+			continue
+		}
+		if c == '`' {
+			st.inBacktick = false
+			return i + 1, '`'
+		}
+		if st.isJS && c == '$' && i+1 < n && line[i+1] == '{' {
+			// Enter JS template interpolation expression; braces inside are real code.
+			st.inBacktick = false
+			st.tplExprDepths = append(st.tplExprDepths, 1)
+			return i + 2, '{'
+		}
+		i++
+	}
+	return n, 0
+}
+
 // scanLine advances st across line and returns brace counts (opened, net delta) and paren delta.
 func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDelta int) {
-	inSingle, inDouble := false, false
-	inRegex, inRegexClass := false, false
-	escaped := false
+	n := len(line)
+	i := 0
 	var lastSigByte byte
 	wordStart, wordEnd := 0, 0
-	inWord := false
 
-	for i := 0; i < len(line); i++ {
+	if st.inBlockComment {
+		idx := strings.Index(line, "*/")
+		if idx < 0 {
+			return 0, 0, 0
+		}
+		st.inBlockComment = false
+		i = idx + 2
+	} else if st.inBacktick {
+		var sig byte
+		i, sig = st.scanBacktick(line, 0)
+		if i >= n {
+			return 0, 0, 0
+		}
+		lastSigByte = sig
+	}
+
+	isJS := st.isJS
+	for i < n {
 		c := line[i]
-
-		if st.inBlockComment {
-			if c == '*' && i+1 < len(line) && line[i+1] == '/' {
-				st.inBlockComment = false
-				i++
-			}
-			continue
-		}
-
-		if inRegex {
-			if escaped {
-				escaped = false
-				continue
-			}
-			if c == '\\' {
-				escaped = true
-				continue
-			}
-			if inRegexClass {
-				if c == ']' {
-					inRegexClass = false
-				}
-				continue
-			}
-			if c == '[' {
-				inRegexClass = true
-				continue
-			}
-			if c == '/' {
-				inRegex = false
-				lastSigByte = '/'
-				wordStart, wordEnd = 0, 0
-				inWord = false
-			}
-			continue
-		}
-
-		if inSingle {
-			if escaped {
-				escaped = false
-				continue
-			}
-			if c == '\\' {
-				escaped = true
-			} else if c == '\'' {
-				inSingle = false
-				lastSigByte = '\''
-				wordStart, wordEnd = 0, 0
-				inWord = false
-			}
-			continue
-		}
-
-		if inDouble {
-			if escaped {
-				escaped = false
-				continue
-			}
-			if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				inDouble = false
-				lastSigByte = '"'
-				wordStart, wordEnd = 0, 0
-				inWord = false
-			}
-			continue
-		}
-
-		if st.inBacktick {
-			if st.isGo {
-				// Go raw strings have no escapes and no interpolations.
-				if c == '`' {
-					st.inBacktick = false
-					lastSigByte = '`'
+		cls := braceCharClass[c]
+		if cls != braceCharSpecial {
+			if isJS {
+				switch cls {
+				case braceCharIdent:
+					wordStart = i
+					i++
+					for i < n && braceCharClass[line[i]] == braceCharIdent {
+						i++
+					}
+					wordEnd = i
+					lastSigByte = 'W'
+					continue
+				case braceCharSpace:
+					// preserve lastSigByte and last word span across spaces
+					i++
+					continue
+				default:
+					lastSigByte = c
 					wordStart, wordEnd = 0, 0
-					inWord = false
+					i++
+					continue
 				}
-				continue
 			}
-			if escaped {
-				escaped = false
-				continue
-			}
-			if c == '\\' {
-				escaped = true
-				continue
-			}
-			if c == '`' {
-				st.inBacktick = false
-				lastSigByte = '`'
-				wordStart, wordEnd = 0, 0
-				inWord = false
-				continue
-			}
-			if st.isJS && c == '$' && i+1 < len(line) && line[i+1] == '{' {
-				// Enter JS template interpolation expression; braces inside are real code.
-				st.inBacktick = false
-				st.tplExprDepths = append(st.tplExprDepths, 1)
-				lastSigByte = '{'
-				wordStart, wordEnd = 0, 0
-				inWord = false
-				i++
-				continue
-			}
-			continue
-		}
-
-		// Line comment
-		if c == '/' && i+1 < len(line) && line[i+1] == '/' {
-			break
-		}
-		// Block comment start
-		if c == '/' && i+1 < len(line) && line[i+1] == '*' {
-			st.inBlockComment = true
 			i++
-			continue
-		}
-		// JS regex literal heuristic
-		if st.isJS && c == '/' && (isRegexLeadChar(lastSigByte) || (wordEnd > wordStart && isRegexLeadWord(line[wordStart:wordEnd]))) {
-			inRegex = true
-			inRegexClass = false
-			escaped = false
 			continue
 		}
 
 		switch c {
-		case '\'':
-			inSingle = true
-			escaped = false
-		case '"':
-			inDouble = true
-			escaped = false
+		case '/':
+			if i+1 < n {
+				next := line[i+1]
+				if next == '/' {
+					return opened, delta, parenDelta
+				}
+				if next == '*' {
+					idx := strings.Index(line[i+2:], "*/")
+					if idx < 0 {
+						st.inBlockComment = true
+						return opened, delta, parenDelta
+					}
+					i += 2 + idx + 2
+					continue
+				}
+			}
+			// JS regex literal heuristic
+			if isJS && (isRegexLeadChar(lastSigByte) || (wordEnd > wordStart && isRegexLeadWord(line[wordStart:wordEnd]))) {
+				i++
+				inClass := false
+				for i < n {
+					rc := line[i]
+					if rc == '\\' {
+						i += 2
+						continue
+					}
+					if inClass {
+						if rc == ']' {
+							inClass = false
+						}
+						i++
+						continue
+					}
+					if rc == '[' {
+						inClass = true
+						i++
+						continue
+					}
+					if rc == '/' {
+						i++
+						lastSigByte = '/'
+						wordStart, wordEnd = 0, 0
+						break
+					}
+					i++
+				}
+				continue
+			}
+			if isJS {
+				lastSigByte = '/'
+				wordStart, wordEnd = 0, 0
+			}
+			i++
+		case '\'', '"':
+			quote := c
+			i++
+			for i < n {
+				sc := line[i]
+				if sc == '\\' {
+					i += 2
+					continue
+				}
+				if sc == quote {
+					i++
+					if isJS {
+						lastSigByte = quote
+						wordStart, wordEnd = 0, 0
+					}
+					break
+				}
+				i++
+			}
 		case '`':
 			st.inBacktick = true
-			escaped = false
+			var sig byte
+			i, sig = st.scanBacktick(line, i+1)
+			if isJS && !st.inBacktick {
+				lastSigByte = sig
+				wordStart, wordEnd = 0, 0
+			}
 		case '(':
 			parenDelta++
-			lastSigByte = c
-			wordStart, wordEnd = 0, 0
-			inWord = false
+			if isJS {
+				lastSigByte = '('
+				wordStart, wordEnd = 0, 0
+			}
+			i++
 		case ')':
 			parenDelta--
-			lastSigByte = c
-			wordStart, wordEnd = 0, 0
-			inWord = false
+			if isJS {
+				lastSigByte = ')'
+				wordStart, wordEnd = 0, 0
+			}
+			i++
 		case '{':
 			if len(st.tplExprDepths) > 0 {
 				st.tplExprDepths[len(st.tplExprDepths)-1]++
@@ -399,9 +459,11 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 				opened++
 				delta++
 			}
-			lastSigByte = c
-			wordStart, wordEnd = 0, 0
-			inWord = false
+			if isJS {
+				lastSigByte = '{'
+				wordStart, wordEnd = 0, 0
+			}
+			i++
 		case '}':
 			if len(st.tplExprDepths) > 0 {
 				top := len(st.tplExprDepths) - 1
@@ -409,29 +471,26 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 				if st.tplExprDepths[top] == 0 {
 					st.tplExprDepths = st.tplExprDepths[:top]
 					st.inBacktick = true
+					var sig byte
+					i, sig = st.scanBacktick(line, i+1)
+					if isJS {
+						if !st.inBacktick {
+							lastSigByte = sig
+						} else {
+							lastSigByte = '}'
+						}
+						wordStart, wordEnd = 0, 0
+					}
+					continue
 				}
 			} else {
 				delta--
 			}
-			lastSigByte = c
-			wordStart, wordEnd = 0, 0
-			inWord = false
-		default:
-			if c == ' ' || c == '\t' || c == '\r' {
-				// preserve lastSigByte and last word span across spaces
-				inWord = false
-			} else if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' {
-				if !inWord {
-					wordStart = i
-					inWord = true
-				}
-				wordEnd = i + 1
-				lastSigByte = 'W'
-			} else {
-				lastSigByte = c
+			if isJS {
+				lastSigByte = '}'
 				wordStart, wordEnd = 0, 0
-				inWord = false
 			}
+			i++
 		}
 	}
 	return opened, delta, parenDelta
@@ -458,16 +517,48 @@ type lineScan struct {
 	parenDelta int
 }
 
-// looksLikeMultilineMethod peeks ahead from a line matching `name(` using pre-scanned
-// line deltas to verify that the matching `)` is followed by `{` (optionally with a
-// `: ReturnType` annotation) rather than `;`/`,`/`.`.
-func looksLikeMultilineMethod(lines []string, scans []lineScan, startIdx int) bool {
+// lineScanRing streams lexical scans on demand into a fixed stack-allocated
+// 16-entry ring buffer, supporting up to 15 lines of lookahead without
+// allocating a per-file []lineScan slice.
+type lineScanRing struct {
+	lines   []string
+	st      braceScanState
+	ring    [16]lineScan
+	scanned int
+}
+
+func (r *lineScanRing) init(rel string, lines []string) {
+	r.lines = lines
+	r.st = newBraceScanState(rel)
+	r.scanned = 0
+}
+
+func (r *lineScanRing) at(idx int) lineScan {
+	for r.scanned <= idx {
+		atCode := r.st.atCodeLevel()
+		opened, delta, pDelta := r.st.scanLine(r.lines[r.scanned])
+		r.ring[r.scanned&15] = lineScan{
+			atCode:     atCode,
+			opened:     opened,
+			delta:      delta,
+			parenDelta: pDelta,
+		}
+		r.scanned++
+	}
+	return r.ring[idx&15]
+}
+
+// looksLikeMultilineMethod peeks ahead from a line matching `name(` using the
+// streaming line scan ring to verify that the matching `)` is followed by `{`
+// (optionally with a `: ReturnType` annotation) rather than `;`/`,`/`.`.
+func looksLikeMultilineMethod(lines []string, ring *lineScanRing, startIdx int) bool {
 	parenDepth := 0
 	maxLook := min(startIdx+15, len(lines))
 	for i := startIdx; i < maxLook; i++ {
-		parenDepth += scans[i].parenDelta
+		sc := ring.at(i)
+		parenDepth += sc.parenDelta
 		if parenDepth <= 0 {
-			if scans[i].opened > 0 {
+			if sc.opened > 0 {
 				return true
 			}
 			// Check the text after the final `)` on this line, or `{` on the immediate next line.
@@ -485,7 +576,7 @@ func looksLikeMultilineMethod(lines []string, scans []lineScan, startIdx int) bo
 }
 
 func isASCIIWhitespace(c byte) bool {
-	return c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v'
+	return c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\n'
 }
 
 func isIdentStart(c byte) bool {
@@ -494,6 +585,66 @@ func isIdentStart(c byte) bool {
 
 func isIdentPart(c byte) bool {
 	return isIdentStart(c) || (c >= '0' && c <= '9')
+}
+
+func isWordStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+func isWordByte(c byte) bool {
+	return isWordStart(c) || (c >= '0' && c <= '9')
+}
+
+func skipSpaces(s string) string {
+	i := 0
+	for i < len(s) && isASCIIWhitespace(s[i]) {
+		i++
+	}
+	return s[i:]
+}
+
+func skipRequiredSpaces(s string) (string, bool) {
+	if len(s) == 0 || !isASCIIWhitespace(s[0]) {
+		return s, false
+	}
+	i := 1
+	for i < len(s) && isASCIIWhitespace(s[i]) {
+		i++
+	}
+	return s[i:], true
+}
+
+func consumeKeywordSpace(s, kw string) (string, bool) {
+	if len(s) <= len(kw) || !strings.HasPrefix(s, kw) || !isASCIIWhitespace(s[len(kw)]) {
+		return s, false
+	}
+	i := len(kw) + 1
+	for i < len(s) && isASCIIWhitespace(s[i]) {
+		i++
+	}
+	return s[i:], true
+}
+
+func parseJSIdent(s string) (name, rest string, ok bool) {
+	if len(s) == 0 || !isIdentStart(s[0]) {
+		return "", s, false
+	}
+	i := 1
+	for i < len(s) && isIdentPart(s[i]) {
+		i++
+	}
+	return s[:i], s[i:], true
+}
+
+func parseWordIdent(s string) (name, rest string, ok bool) {
+	if len(s) == 0 || !isWordStart(s[0]) {
+		return "", s, false
+	}
+	i := 1
+	for i < len(s) && isWordByte(s[i]) {
+		i++
+	}
+	return s[:i], s[i:], true
 }
 
 func firstNonWSByte(s string) byte {
@@ -505,14 +656,6 @@ func firstNonWSByte(s string) byte {
 	return 0
 }
 
-func hasArrowOrFnAfterEq(rest string) bool {
-	_, after, ok := strings.Cut(rest, "=")
-	if !ok {
-		return false
-	}
-	return strings.IndexByte(after, '(') >= 0 || strings.Contains(after, "=>") || strings.Contains(after, "function")
-}
-
 func isMethodModifier(tok string) bool {
 	switch tok {
 	case "public", "private", "protected", "static", "readonly", "override", "abstract", "async", "get", "set":
@@ -521,8 +664,412 @@ func isMethodModifier(tok string) bool {
 	return false
 }
 
-// matchSymbolLine pre-filters line by leading token and file extension before evaluating
-// any regex in symbolExtractors or multilineMethodStart, preserving exact match priority.
+// parseFunctionDecl matches symbolExtractors[0]:
+// ^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)
+func parseFunctionDecl(s string) (string, bool) {
+	if p, ok := consumeKeywordSpace(s, "export"); ok {
+		s = p
+	}
+	if p, ok := consumeKeywordSpace(s, "default"); ok {
+		s = p
+	}
+	if p, ok := consumeKeywordSpace(s, "async"); ok {
+		s = p
+	}
+	if !strings.HasPrefix(s, "function") {
+		return "", false
+	}
+	s = skipSpaces(s[len("function"):])
+	if len(s) > 0 && s[0] == '*' {
+		s = skipSpaces(s[1:])
+	}
+	name, _, ok := parseJSIdent(s)
+	return name, ok
+}
+
+// matchArrowOrFnRHS matches (?:<[^>]*>\s*)?(?:\(|function\b|[A-Za-z_$][\w$]*\s*=>)
+func matchArrowOrFnRHS(s string) bool {
+	if len(s) > 0 && s[0] == '<' {
+		gt := strings.IndexByte(s[1:], '>')
+		if gt < 0 {
+			return false
+		}
+		s = skipSpaces(s[gt+2:])
+	}
+	if len(s) == 0 {
+		return false
+	}
+	if s[0] == '(' {
+		return true
+	}
+	if strings.HasPrefix(s, "function") && (len(s) == len("function") || !isWordByte(s[len("function")])) {
+		return true
+	}
+	if isIdentStart(s[0]) {
+		_, rest, _ := parseJSIdent(s)
+		rest = skipSpaces(rest)
+		return strings.HasPrefix(rest, "=>")
+	}
+	return false
+}
+
+// parseVarFnDecl matches symbolExtractors[1]:
+// ^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:<[^>]*>\s*)?(?:\(|function\b|[A-Za-z_$][\w$]*\s*=>)
+func parseVarFnDecl(s string) (string, bool) {
+	if p, ok := consumeKeywordSpace(s, "export"); ok {
+		s = p
+	}
+	if p, ok := consumeKeywordSpace(s, "const"); ok {
+		s = p
+	} else if p, ok := consumeKeywordSpace(s, "let"); ok {
+		s = p
+	} else if p, ok := consumeKeywordSpace(s, "var"); ok {
+		s = p
+	} else {
+		return "", false
+	}
+	name, rest, ok := parseJSIdent(s)
+	if !ok {
+		return "", false
+	}
+	rest = skipSpaces(rest)
+	if len(rest) == 0 {
+		return "", false
+	}
+	if rest[0] == ':' {
+		rest = rest[1:]
+		eq := strings.IndexByte(rest, '=')
+		if eq <= 0 {
+			return "", false
+		}
+		rest = rest[eq+1:]
+	} else if rest[0] == '=' {
+		rest = rest[1:]
+	} else {
+		return "", false
+	}
+	rest = skipSpaces(rest)
+	if strings.HasPrefix(rest, "async") {
+		if matchArrowOrFnRHS(skipSpaces(rest[len("async"):])) {
+			return name, true
+		}
+	}
+	if matchArrowOrFnRHS(rest) {
+		return name, true
+	}
+	return "", false
+}
+
+// parseGoFuncDecl matches symbolExtractors[2]:
+// ^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)(?:\[[^\]]*\])?\s*\(
+func parseGoFuncDecl(s string) (string, bool) {
+	p, ok := consumeKeywordSpace(s, "func")
+	if !ok {
+		return "", false
+	}
+	if len(p) > 0 && p[0] == '(' {
+		rp := strings.IndexByte(p[1:], ')')
+		if rp < 0 {
+			return "", false
+		}
+		p = skipSpaces(p[rp+2:])
+	}
+	name, rest, ok := parseWordIdent(p)
+	if !ok {
+		return "", false
+	}
+	if len(rest) > 0 && rest[0] == '[' {
+		rb := strings.IndexByte(rest[1:], ']')
+		if rb < 0 {
+			return "", false
+		}
+		rest = rest[rb+2:]
+	}
+	rest = skipSpaces(rest)
+	if len(rest) == 0 || rest[0] != '(' {
+		return "", false
+	}
+	return name, true
+}
+
+// parseDefDecl matches symbolExtractors[3]:
+// ^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(
+func parseDefDecl(s string) (string, bool) {
+	if p, ok := consumeKeywordSpace(s, "async"); ok {
+		s = p
+	}
+	p, ok := consumeKeywordSpace(s, "def")
+	if !ok {
+		return "", false
+	}
+	name, rest, ok := parseWordIdent(p)
+	if !ok {
+		return "", false
+	}
+	rest = skipSpaces(rest)
+	if len(rest) == 0 || rest[0] != '(' {
+		return "", false
+	}
+	return name, true
+}
+
+// parseClassDecl matches symbolExtractors[4]:
+// ^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)
+func parseClassDecl(s string) (string, bool) {
+	if p, ok := consumeKeywordSpace(s, "export"); ok {
+		s = p
+	}
+	if p, ok := consumeKeywordSpace(s, "default"); ok {
+		s = p
+	}
+	if p, ok := consumeKeywordSpace(s, "abstract"); ok {
+		s = p
+	}
+	p, ok := consumeKeywordSpace(s, "class")
+	if !ok {
+		return "", false
+	}
+	name, _, ok := parseJSIdent(p)
+	return name, ok
+}
+
+// parseGoTypeDecl matches symbolExtractors[5]:
+// ^\s*type\s+([A-Za-z_]\w*)(?:\[[^\]]*\])?\s+(?:struct|interface)\b
+func parseGoTypeDecl(s string) (string, bool) {
+	p, ok := consumeKeywordSpace(s, "type")
+	if !ok {
+		return "", false
+	}
+	name, rest, ok := parseWordIdent(p)
+	if !ok {
+		return "", false
+	}
+	if len(rest) > 0 && rest[0] == '[' {
+		rb := strings.IndexByte(rest[1:], ']')
+		if rb < 0 {
+			return "", false
+		}
+		rest = rest[rb+2:]
+	}
+	rest, ok = skipRequiredSpaces(rest)
+	if !ok {
+		return "", false
+	}
+	if strings.HasPrefix(rest, "struct") && (len(rest) == len("struct") || !isWordByte(rest[len("struct")])) {
+		return name, true
+	}
+	if strings.HasPrefix(rest, "interface") && (len(rest) == len("interface") || !isWordByte(rest[len("interface")])) {
+		return name, true
+	}
+	return "", false
+}
+
+// parseInterfaceDecl matches symbolExtractors[6]:
+// ^\s*(?:export\s+)?interface\s+([A-Za-z_$][\w$]*)
+func parseInterfaceDecl(s string) (string, bool) {
+	if p, ok := consumeKeywordSpace(s, "export"); ok {
+		s = p
+	}
+	p, ok := consumeKeywordSpace(s, "interface")
+	if !ok {
+		return "", false
+	}
+	name, _, ok := parseJSIdent(p)
+	return name, ok
+}
+
+// parseRustFnDecl matches symbolExtractors[7]:
+// ^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_]\w*)(?:<[^>]*>)?\s*\(
+func parseRustFnDecl(s string) (string, bool) {
+	if strings.HasPrefix(s, "pub") {
+		p := s[len("pub"):]
+		if len(p) > 0 && p[0] == '(' {
+			rp := strings.IndexByte(p[1:], ')')
+			if rp >= 0 {
+				if after, ok := skipRequiredSpaces(p[rp+2:]); ok {
+					s = after
+				}
+			}
+		} else if after, ok := skipRequiredSpaces(p); ok {
+			s = after
+		}
+	}
+	if p, ok := consumeKeywordSpace(s, "async"); ok {
+		s = p
+	}
+	if p, ok := consumeKeywordSpace(s, "unsafe"); ok {
+		s = p
+	}
+	p, ok := consumeKeywordSpace(s, "fn")
+	if !ok {
+		return "", false
+	}
+	name, rest, ok := parseWordIdent(p)
+	if !ok {
+		return "", false
+	}
+	if len(rest) > 0 && rest[0] == '<' {
+		gt := strings.IndexByte(rest[1:], '>')
+		if gt < 0 {
+			return "", false
+		}
+		rest = rest[gt+2:]
+	}
+	rest = skipSpaces(rest)
+	if len(rest) == 0 || rest[0] != '(' {
+		return "", false
+	}
+	return name, true
+}
+
+// parseExportConstDecl matches symbolExtractors[8]:
+// ^\s*export\s+(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=
+func parseExportConstDecl(s string) (string, bool) {
+	p, ok := consumeKeywordSpace(s, "export")
+	if !ok {
+		return "", false
+	}
+	if q, ok := consumeKeywordSpace(p, "const"); ok {
+		p = q
+	} else if q, ok := consumeKeywordSpace(p, "let"); ok {
+		p = q
+	} else if q, ok := consumeKeywordSpace(p, "var"); ok {
+		p = q
+	} else {
+		return "", false
+	}
+	name, rest, ok := parseJSIdent(p)
+	if !ok {
+		return "", false
+	}
+	rest = skipSpaces(rest)
+	if len(rest) == 0 {
+		return "", false
+	}
+	if rest[0] == ':' {
+		eq := strings.IndexByte(rest[1:], '=')
+		return name, eq > 0
+	}
+	return name, rest[0] == '='
+}
+
+// parseMethodPrefix consumes leading method modifiers and returns the method name
+// and the slice starting immediately after the opening `(` of its parameter list.
+// Matches: (?:(?:public|...|set)\s+)*([A-Za-z_$][\w$]*)(?:<[^>]*>)?\s*\(
+func parseMethodPrefix(s string) (name, afterLParen string, ok bool) {
+	tok, rest, ok := parseJSIdent(s)
+	if !ok {
+		return "", "", false
+	}
+	for isMethodModifier(tok) {
+		afterWS, hasSpace := skipRequiredSpaces(rest)
+		if !hasSpace || len(afterWS) == 0 || !isIdentStart(afterWS[0]) {
+			break
+		}
+		tok, rest, _ = parseJSIdent(afterWS)
+	}
+	if len(rest) > 0 && rest[0] == '<' {
+		gt := strings.IndexByte(rest[1:], '>')
+		if gt < 0 {
+			return "", "", false
+		}
+		rest = rest[gt+2:]
+	}
+	rest = skipSpaces(rest)
+	if len(rest) == 0 || rest[0] != '(' {
+		return "", "", false
+	}
+	return tok, rest[1:], true
+}
+
+// parseMethodDecl matches symbolExtractors[9]:
+// ^\s*(?:(?:public|...|set)\s+)*([A-Za-z_$][\w$]*)(?:<[^>]*>)?\s*\([^)]*\)\s*(?::\s*[^={;]+)?\{
+func parseMethodDecl(s string) (string, bool) {
+	name, afterLP, ok := parseMethodPrefix(s)
+	if !ok {
+		return "", false
+	}
+	rp := strings.IndexByte(afterLP, ')')
+	if rp < 0 {
+		return "", false
+	}
+	rest := skipSpaces(afterLP[rp+1:])
+	if len(rest) == 0 {
+		return "", false
+	}
+	if rest[0] == '{' {
+		return name, true
+	}
+	if rest[0] != ':' {
+		return "", false
+	}
+	// Match (?::\s*[^={;]+)\{ — since \s is disjoint from {=, {, ;}, at least one
+	// byte before '{' must be non-={;}, and no '=' or ';' may appear before '{'.
+	rest = rest[1:]
+	if len(rest) == 0 || rest[0] == '=' || rest[0] == '{' || rest[0] == ';' {
+		return "", false
+	}
+	for i := 1; i < len(rest); i++ {
+		switch rest[i] {
+		case '{':
+			return name, true
+		case '=', ';':
+			return "", false
+		}
+	}
+	return "", false
+}
+
+// parseObjectMethodDecl matches symbolExtractors[10]:
+// ^\s*([A-Za-z_$][\w$]*)\s*:\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*(?::\s*[^=]+)?=>)
+func parseObjectMethodDecl(name, rest string) bool {
+	rest = skipSpaces(rest)
+	if len(rest) == 0 || rest[0] != ':' {
+		return false
+	}
+	rest = skipSpaces(rest[1:])
+	if strings.HasPrefix(rest, "async") {
+		rest = skipSpaces(rest[len("async"):])
+	}
+	if strings.HasPrefix(rest, "function") && (len(rest) == len("function") || !isWordByte(rest[len("function")])) {
+		return true
+	}
+	if len(rest) == 0 || rest[0] != '(' {
+		return false
+	}
+	rp := strings.IndexByte(rest[1:], ')')
+	if rp < 0 {
+		return false
+	}
+	rest = skipSpaces(rest[rp+2:])
+	if strings.HasPrefix(rest, "=>") {
+		return true
+	}
+	if len(rest) == 0 || rest[0] != ':' {
+		return false
+	}
+	// Match (?::\s*[^=]+)=> — at least one non-'=' byte between ':' and '=>'.
+	rest = rest[1:]
+	eq := strings.IndexByte(rest, '=')
+	return eq > 0 && eq+1 < len(rest) && rest[eq+1] == '>'
+}
+
+// parseMultilineMethodStart matches multilineMethodStart:
+// ^\s*(?:(?:public|...|set)\s+)*([A-Za-z_$][\w$]*)(?:<[^>]*>)?\s*\([^)]*$
+func parseMultilineMethodStart(s string) (string, bool) {
+	name, afterLP, ok := parseMethodPrefix(s)
+	if !ok {
+		return "", false
+	}
+	if strings.IndexByte(afterLP, ')') >= 0 {
+		return "", false
+	}
+	return name, true
+}
+
+// matchSymbolLine parses line with zero-allocation byte parsers, preserving the
+// exact match priority, extension guards, and ignoredControlKeywords semantics
+// of symbolExtractors and multilineMethodStart.
 func matchSymbolLine(line, ext string, isPy bool) (name, kind string, isMultiline, ok bool) {
 	i := 0
 	for i < len(line) && isASCIIWhitespace(line[i]) {
@@ -546,16 +1093,12 @@ func matchSymbolLine(line, ext string, isPy bool) (name, kind string, isMultilin
 	if isPy {
 		switch tok {
 		case "def", "async":
-			if m := symbolExtractors[3].re.FindStringSubmatch(line); len(m) == 2 {
-				if !ignoredControlKeywords[m[1]] {
-					return m[1], symbolExtractors[3].kind, false, true
-				}
+			if n, matched := parseDefDecl(s); matched && !ignoredControlKeywords[n] {
+				return n, "def", false, true
 			}
 		case "class":
-			if m := symbolExtractors[4].re.FindStringSubmatch(line); len(m) == 2 {
-				if !ignoredControlKeywords[m[1]] {
-					return m[1], symbolExtractors[4].kind, false, true
-				}
+			if n, matched := parseClassDecl(s); matched && !ignoredControlKeywords[n] {
+				return n, "class", false, true
 			}
 		}
 		return "", "", false, false
@@ -567,128 +1110,130 @@ func matchSymbolLine(line, ext string, isPy bool) (name, kind string, isMultilin
 
 	// Helper: returns (name, kind, handled, ok) where handled=true means an extractor matched
 	// (even if rejected by ignoredControlKeywords) so we must stop without trying later rules.
-	trySpec := func(idx int) (string, string, bool, bool) {
-		if m := symbolExtractors[idx].re.FindStringSubmatch(line); len(m) == 2 {
-			if !ignoredControlKeywords[m[1]] {
-				return m[1], symbolExtractors[idx].kind, true, true
-			}
-			return "", "", true, false
+	accept := func(n, kd string) (string, string, bool, bool) {
+		if !ignoredControlKeywords[n] {
+			return n, kd, true, true
 		}
-		return "", "", false, false
+		return "", "", true, false
 	}
 
 	switch tok {
 	case "export":
 		if !isGo && !isRS {
-			if strings.Contains(rest, "function") {
-				if n, kd, handled, matched := trySpec(0); handled {
-					return n, kd, false, matched
-				}
+			if n, matched := parseFunctionDecl(s); matched {
+				n, kd, _, ok := accept(n, "function")
+				return n, kd, false, ok
 			}
-			if hasArrowOrFnAfterEq(rest) {
-				if n, kd, handled, matched := trySpec(1); handled {
-					return n, kd, false, matched
-				}
+			if n, matched := parseVarFnDecl(s); matched {
+				n, kd, _, ok := accept(n, "function")
+				return n, kd, false, ok
 			}
-			if strings.Contains(rest, "class") {
-				if n, kd, handled, matched := trySpec(4); handled {
-					return n, kd, false, matched
-				}
+			if n, matched := parseClassDecl(s); matched {
+				n, kd, _, ok := accept(n, "class")
+				return n, kd, false, ok
 			}
-			if strings.Contains(rest, "interface") {
-				if n, kd, handled, matched := trySpec(6); handled {
-					return n, kd, false, matched
-				}
+			if n, matched := parseInterfaceDecl(s); matched {
+				n, kd, _, ok := accept(n, "interface")
+				return n, kd, false, ok
 			}
-			if strings.IndexByte(rest, '=') >= 0 {
-				if n, kd, handled, matched := trySpec(8); handled {
-					return n, kd, false, matched
-				}
+			if n, matched := parseExportConstDecl(s); matched {
+				n, kd, _, ok := accept(n, "const")
+				return n, kd, false, ok
 			}
 		}
 	case "default":
 		if !isGo && !isRS {
-			if strings.Contains(rest, "function") {
-				if n, kd, handled, matched := trySpec(0); handled {
-					return n, kd, false, matched
-				}
+			if n, matched := parseFunctionDecl(s); matched {
+				n, kd, _, ok := accept(n, "function")
+				return n, kd, false, ok
 			}
-			if strings.Contains(rest, "class") {
-				if n, kd, handled, matched := trySpec(4); handled {
-					return n, kd, false, matched
-				}
+			if n, matched := parseClassDecl(s); matched {
+				n, kd, _, ok := accept(n, "class")
+				return n, kd, false, ok
 			}
 		}
 	case "async":
-		if !isGo && !isRS && strings.Contains(rest, "function") {
-			if n, kd, handled, matched := trySpec(0); handled {
-				return n, kd, false, matched
+		if !isGo && !isRS {
+			if n, matched := parseFunctionDecl(s); matched {
+				n, kd, _, ok := accept(n, "function")
+				return n, kd, false, ok
 			}
 		}
-		if !isJS && !isGo && !isRS && strings.Contains(rest, "def") {
-			if n, kd, handled, matched := trySpec(3); handled {
-				return n, kd, false, matched
+		if !isJS && !isGo && !isRS {
+			if n, matched := parseDefDecl(s); matched {
+				n, kd, _, ok := accept(n, "def")
+				return n, kd, false, ok
 			}
 		}
-		if (isRS || (!isJS && !isGo)) && strings.Contains(rest, "fn") {
-			if n, kd, handled, matched := trySpec(7); handled {
-				return n, kd, false, matched
+		if isRS || (!isJS && !isGo) {
+			if n, matched := parseRustFnDecl(s); matched {
+				n, kd, _, ok := accept(n, "fn")
+				return n, kd, false, ok
 			}
 		}
 	case "function":
 		if !isGo && !isRS {
-			if n, kd, handled, matched := trySpec(0); handled {
-				return n, kd, false, matched
+			if n, matched := parseFunctionDecl(s); matched {
+				n, kd, _, ok := accept(n, "function")
+				return n, kd, false, ok
 			}
 		}
 		return "", "", false, false
 	case "const", "let", "var":
-		if !isGo && !isRS && hasArrowOrFnAfterEq(rest) {
-			if n, kd, handled, matched := trySpec(1); handled {
-				return n, kd, false, matched
+		if !isGo && !isRS {
+			if n, matched := parseVarFnDecl(s); matched {
+				n, kd, _, ok := accept(n, "function")
+				return n, kd, false, ok
 			}
 		}
 	case "func":
 		if !isJS && !isRS {
-			if n, kd, handled, matched := trySpec(2); handled {
-				return n, kd, false, matched
+			if n, matched := parseGoFuncDecl(s); matched {
+				n, kd, _, ok := accept(n, "func")
+				return n, kd, false, ok
 			}
 		}
 		return "", "", false, false
 	case "def":
 		if !isJS && !isGo && !isRS {
-			if n, kd, handled, matched := trySpec(3); handled {
-				return n, kd, false, matched
+			if n, matched := parseDefDecl(s); matched {
+				n, kd, _, ok := accept(n, "def")
+				return n, kd, false, ok
 			}
 		}
 	case "class":
 		if !isGo && !isRS {
-			if n, kd, handled, matched := trySpec(4); handled {
-				return n, kd, false, matched
+			if n, matched := parseClassDecl(s); matched {
+				n, kd, _, ok := accept(n, "class")
+				return n, kd, false, ok
 			}
 		}
 	case "abstract":
-		if !isGo && !isRS && strings.Contains(rest, "class") {
-			if n, kd, handled, matched := trySpec(4); handled {
-				return n, kd, false, matched
+		if !isGo && !isRS {
+			if n, matched := parseClassDecl(s); matched {
+				n, kd, _, ok := accept(n, "class")
+				return n, kd, false, ok
 			}
 		}
 	case "type":
-		if !isJS && !isRS && (strings.Contains(rest, "struct") || strings.Contains(rest, "interface")) {
-			if n, kd, handled, matched := trySpec(5); handled {
-				return n, kd, false, matched
+		if !isJS && !isRS {
+			if n, matched := parseGoTypeDecl(s); matched {
+				n, kd, _, ok := accept(n, "type")
+				return n, kd, false, ok
 			}
 		}
 	case "interface":
 		if !isGo && !isRS {
-			if n, kd, handled, matched := trySpec(6); handled {
-				return n, kd, false, matched
+			if n, matched := parseInterfaceDecl(s); matched {
+				n, kd, _, ok := accept(n, "interface")
+				return n, kd, false, ok
 			}
 		}
 	case "pub", "unsafe", "fn":
-		if (isRS || (!isJS && !isGo)) && (tok == "fn" || strings.Contains(rest, "fn")) {
-			if n, kd, handled, matched := trySpec(7); handled {
-				return n, kd, false, matched
+		if isRS || (!isJS && !isGo) {
+			if n, matched := parseRustFnDecl(s); matched {
+				n, kd, _, ok := accept(n, "fn")
+				return n, kd, false, ok
 			}
 		}
 	}
@@ -697,23 +1242,21 @@ func matchSymbolLine(line, ext string, isPy bool) (name, kind string, isMultilin
 	nextByte := firstNonWSByte(rest)
 	mod := isMethodModifier(tok)
 	if mod || nextByte == '(' || nextByte == '<' {
-		if strings.IndexByte(rest, '(') >= 0 && strings.IndexByte(rest, '{') >= 0 {
-			if n, kd, handled, matched := trySpec(9); handled {
-				return n, kd, false, matched
-			}
+		if n, matched := parseMethodDecl(s); matched {
+			n, kd, _, ok := accept(n, "method")
+			return n, kd, false, ok
 		}
 	}
-	if nextByte == ':' && (strings.Contains(rest, "=>") || strings.Contains(rest, "function")) {
-		if n, kd, handled, matched := trySpec(10); handled {
-			return n, kd, false, matched
+	if nextByte == ':' {
+		if parseObjectMethodDecl(tok, rest) {
+			n, kd, _, ok := accept(tok, "method")
+			return n, kd, false, ok
 		}
 	}
 	if mod || nextByte == '(' || nextByte == '<' {
-		if lp := strings.LastIndexByte(rest, '('); lp >= 0 && strings.IndexByte(rest[lp+1:], ')') < 0 {
-			if m := multilineMethodStart.FindStringSubmatch(line); len(m) == 2 {
-				if !ignoredControlKeywords[m[1]] {
-					return m[1], "method", true, true
-				}
+		if n, matched := parseMultilineMethodStart(s); matched {
+			if !ignoredControlKeywords[n] {
+				return n, "method", true, true
 			}
 		}
 	}
@@ -2038,19 +2581,8 @@ func extractBraceSymbols(rel, ext string, lines []string) []symbolInfo {
 	if len(lines) == 0 {
 		return nil
 	}
-	// Single lexical pass recording code-level status and per-line brace/paren deltas.
-	scans := make([]lineScan, len(lines))
-	st := newBraceScanState(rel)
-	for i, line := range lines {
-		atCode := st.atCodeLevel()
-		opened, delta, pDelta := st.scanLine(line)
-		scans[i] = lineScan{
-			atCode:     atCode,
-			opened:     opened,
-			delta:      delta,
-			parenDelta: pDelta,
-		}
-	}
+	var ring lineScanRing
+	ring.init(rel, lines)
 
 	type openBraceSym struct {
 		symIdx    int
@@ -2079,7 +2611,7 @@ func extractBraceSymbols(rel, ext string, lines []string) []symbolInfo {
 	cumParen := 0
 
 	for i, line := range lines {
-		sc := scans[i]
+		sc := ring.at(i)
 		prevBrace := cumBrace
 		prevParen := cumParen
 		cumBrace += sc.delta
@@ -2131,7 +2663,7 @@ func extractBraceSymbols(rel, ext string, lines []string) []symbolInfo {
 		if !ok {
 			continue
 		}
-		if isMultiline && !looksLikeMultilineMethod(lines, scans, i) {
+		if isMultiline && !looksLikeMultilineMethod(lines, &ring, i) {
 			continue
 		}
 
