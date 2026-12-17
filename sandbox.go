@@ -2697,12 +2697,12 @@ func (s *sandbox) formatDiffWithCache(abs, rel, oldText, newText string, newByte
 		if oldText == newText {
 			return ""
 		}
-		maxTraceD := 25
+		maxTraceD := myersEarlyAbortProbeD
 		if s.diffBytes >= 2600 {
 			maxTraceD = 0
 		}
 		res := myersLineDiffWithLimit(strings.Split(oldText, "\n"), strings.Split(newText, "\n"), maxTraceD)
-		if res.added+res.removed <= 25 && s.diffBytes < 2600 && res.hasOps {
+		if res.added+res.removed <= myersEarlyAbortProbeD && s.diffBytes < 2600 && res.hasOps {
 			d := formatSimpleDiffFromOps(rel, res.ops, 20)
 			if canCache {
 				s.putNetDiffCache(abs, cachedNetDiff{
