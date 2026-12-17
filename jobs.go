@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -30,6 +31,7 @@ const (
 	maxParallelWorkers   = 8
 	jobTailMaxLines      = 8
 	jobTailMaxBytes      = 300
+	shellCmdWaitDelay    = 2 * time.Second
 )
 
 type failedCheckEntry struct {
@@ -465,6 +467,19 @@ func makeShellResultObject(vm *goja.Runtime, code int, stdout, stderr string, ti
 func runShellCmdRaw(ctx context.Context, cwd, cmdStr, stdinStr string) (code int, stdout, stderr string, timedOut bool) {
 	cmd := exec.CommandContext(ctx, "sh", "-c", cmdStr)
 	cmd.Dir = cwd
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil || cmd.Process.Pid <= 0 {
+			return nil
+		}
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
+			if killErr := cmd.Process.Kill(); killErr != nil && !errors.Is(killErr, os.ErrProcessDone) && !errors.Is(killErr, syscall.ESRCH) {
+				return killErr
+			}
+		}
+		return nil
+	}
+	cmd.WaitDelay = shellCmdWaitDelay
 	if stdinStr != "" {
 		cmd.Stdin = strings.NewReader(stdinStr)
 	}
