@@ -91,7 +91,7 @@ func (c *scratchConsole) Write(text string) {
 			c.lines = c.lines[:c.maxLines]
 		}
 		rest := tail
-		for i := 0; i < c.maxLines; i++ {
+		for i := range c.maxLines {
 			if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
 				c.lines[i] = rest[:nl]
 				rest = rest[nl+1:]
@@ -125,9 +125,7 @@ func (c *scratchConsole) joinLastLocked(n int) string {
 	if total == 0 || n <= 0 {
 		return ""
 	}
-	if n > total {
-		n = total
-	}
+	n = min(n, total)
 	startIdx := (c.head + total - n) % total
 	if n == 1 {
 		return c.lines[startIdx]
@@ -362,12 +360,7 @@ func previewJSVal(v goja.Value, maxChars int) string {
 	if maxChars <= 0 {
 		maxChars = 200
 	}
-	if maxChars < 20 {
-		maxChars = 20
-	}
-	if maxChars > 4000 {
-		maxChars = 4000
-	}
+	maxChars = min(max(maxChars, 20), 4000)
 
 	if v != nil && !goja.IsUndefined(v) && !goja.IsNull(v) {
 		if obj, ok := v.(*goja.Object); ok && obj.ClassName() == "Object" {
@@ -441,9 +434,7 @@ func findClosestLineHint(content string, target string) string {
 		dist := levenshtein(wantLower, candLower)
 		sim := 1.0 - float64(dist)/float64(maxLen)
 		if strings.Contains(candLower, wantLower) || strings.Contains(wantLower, candLower) {
-			if sim < 0.72 {
-				sim = 0.72
-			}
+			sim = max(sim, 0.72)
 		}
 		if sim > bestSim {
 			bestSim = sim

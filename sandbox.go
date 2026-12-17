@@ -11,6 +11,7 @@ import (
 	"go/token"
 	"io"
 	"io/fs"
+	"maps"
 	"math"
 	"os"
 	"os/exec"
@@ -914,9 +915,7 @@ func cloneGitConfigOverrides(src []gitConfigOverride) []gitConfigOverride {
 	if len(src) == 0 {
 		return nil
 	}
-	out := make([]gitConfigOverride, len(src))
-	copy(out, src)
-	return out
+	return slices.Clone(src)
 }
 
 type globalGitValidationCacheEntry struct {
@@ -1404,9 +1403,7 @@ func (s *sandbox) readSmartBoundedFromOpenFile(f *os.File, rel string, fileSize 
 	if opts.HeadLines <= 0 {
 		headCap = 0
 	}
-	if headCap > fileSize {
-		headCap = fileSize
-	}
+	headCap = min(headCap, fileSize)
 
 	var headBuf []byte
 	if headCap > 0 {
@@ -1720,9 +1717,7 @@ func (s *sandbox) readSmartFiles(paths []string, opts readSmartOptions) (string,
 		curWave := waveSize
 		if !allSmall || totalFullBytes > opts.MaxBytes {
 			estFiles := max(remaining/400+1, workers)
-			if curWave > estFiles {
-				curWave = estFiles
-			}
+			curWave = min(curWave, estFiles)
 		}
 		end := min(start+curWave, n)
 		if err := runRange(start, end, false); err != nil {
@@ -3562,7 +3557,7 @@ func analyzeGlobPrefix(pattern string) (literal, staticPrefix string) {
 		return pattern, ""
 	}
 	var prefixSegs []string
-	for i := 0; i < len(segs)-1; i++ {
+	for i := range len(segs) - 1 {
 		seg := segs[i]
 		if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, "*?{}") {
 			break
@@ -3795,8 +3790,7 @@ func relFromRoot(realRoot, p string) string {
 	if p == realRoot {
 		return ""
 	}
-	if strings.HasPrefix(p, realRoot) {
-		rest := p[len(realRoot):]
+	if rest, ok := strings.CutPrefix(p, realRoot); ok {
 		if len(rest) > 0 && rest[0] == filepath.Separator {
 			return filepath.ToSlash(rest[1:])
 		}
@@ -4775,7 +4769,7 @@ func isValidGitHeadRef(data []byte) bool {
 	if len(oid) != 40 && len(oid) != 64 {
 		return false
 	}
-	for i := 0; i < len(oid); i++ {
+	for i := range len(oid) {
 		if !isHexDigit(oid[i]) {
 			return false
 		}
@@ -5070,7 +5064,7 @@ func parseGitConfigHeader(line string) (section, subsection, rest string, ok boo
 		subPart := after
 		var sb strings.Builder
 		esc := false
-		for i := 0; i < len(subPart); i++ {
+		for i := range len(subPart) {
 			c := subPart[i]
 			if esc {
 				sb.WriteByte(c)
@@ -5102,7 +5096,7 @@ func isValidGitConfigKey(key string) bool {
 	if key == "" {
 		return false
 	}
-	for i := 0; i < len(key); i++ {
+	for i := range len(key) {
 		c := key[i]
 		isAlpha := c >= 'a' && c <= 'z'
 		isDigit := c >= '0' && c <= '9'
@@ -5143,7 +5137,7 @@ func parseGitConfigKeyValue(line string) (key, val string, ok bool) {
 	var pendingSpace strings.Builder
 	inQuote := false
 	escaped := false
-	for i := 0; i < len(rawVal); i++ {
+	for i := range len(rawVal) {
 		c := rawVal[i]
 		if escaped {
 			if pendingSpace.Len() > 0 {
@@ -5206,7 +5200,7 @@ func joinGitConfigContinuationLines(content string) []string {
 		line := strings.TrimSuffix(raw, "\r")
 		escaped := false
 		commented := false
-		for i := 0; i < len(line); i++ {
+		for i := range len(line) {
 			c := line[i]
 			if escaped {
 				escaped = false
@@ -6299,9 +6293,7 @@ func readFileRange(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall, sig st
 	if hasEnd {
 		endLine = int(call.Arguments[2].ToInteger())
 	}
-	if startLine < 1 {
-		startLine = 1
-	}
+	startLine = max(startLine, 1)
 	lines, err := sb.readFileLineRange(abs, startLine, endLine, hasEnd)
 	if err != nil {
 		panic(vm.NewGoError(err))
@@ -6923,13 +6915,7 @@ func formatSyntaxErrorSnippet(code string, line, col int) string {
 		displayRunes := rawRunes
 		caretCol := col
 		if len(rawRunes) > maxDisplayRunes {
-			c := col
-			if c < 1 {
-				c = 1
-			}
-			if c > len(rawRunes)+1 {
-				c = len(rawRunes) + 1
-			}
+			c := min(max(col, 1), len(rawRunes)+1)
 			winStart := max(0, c-1-60)
 			winEnd := min(len(rawRunes), winStart+maxDisplayRunes)
 			if winEnd == len(rawRunes) {
@@ -6951,15 +6937,9 @@ func formatSyntaxErrorSnippet(code string, line, col int) string {
 
 		fmt.Fprintf(&b, "> %*d | %s\n", width, ln, string(displayRunes))
 		if !pastEOF && caretCol >= 1 {
-			caretIdx := caretCol - 1
-			if caretIdx < 0 {
-				caretIdx = 0
-			}
-			if caretIdx > len(displayRunes) {
-				caretIdx = len(displayRunes)
-			}
+			caretIdx := min(max(caretCol-1, 0), len(displayRunes))
 			var caret strings.Builder
-			for i := 0; i < caretIdx; i++ {
+			for i := range caretIdx {
 				if displayRunes[i] == '\t' {
 					caret.WriteByte('\t')
 				} else {
@@ -6976,10 +6956,7 @@ func formatSyntaxErrorSnippet(code string, line, col int) string {
 func formatGojaSyntaxError(code string, err error, lineOffset int, readOnly bool) string {
 	errText := err.Error()
 	if line, col, ok := extractSyntaxErrorLocation(err, errText); ok {
-		userLine := line - lineOffset
-		if userLine < 1 {
-			userLine = 1
-		}
+		userLine := max(line-lineOffset, 1)
 		if lineOffset > 0 && userLine != line {
 			errText = strings.Replace(errText, fmt.Sprintf("Line %d:%d", line, col), fmt.Sprintf("Line %d:%d", userLine, col), 1)
 			errText = strings.Replace(errText, fmt.Sprintf(":%d:%d", line, col), fmt.Sprintf(":%d:%d", userLine, col), 1)
@@ -7013,9 +6990,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 	if maxOut <= 0 {
 		maxOut = defaultMaxOutByte
 	}
-	if maxOut > maxOutByteLimit {
-		maxOut = maxOutByteLimit
-	}
+	maxOut = min(maxOut, maxOutByteLimit)
 
 	// Fast-path continuation read from in-memory output cache without re-executing a script.
 	if strings.TrimSpace(req.OutputId) != "" {
@@ -7081,9 +7056,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 			timeoutMs = defaultExecTimeoutMs
 		}
 	}
-	if timeoutMs > maxTimeoutMs {
-		timeoutMs = maxTimeoutMs
-	}
+	timeoutMs = min(timeoutMs, maxTimeoutMs)
 	allowShell := !req.ReadOnly && !req.DryRun
 	if req.AllowShell != nil && !req.ReadOnly && !req.DryRun {
 		allowShell = *req.AllowShell
@@ -7216,11 +7189,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 
 	// Stage optional top-level files map through the exact same workspace-jailed atomic/dryRun pipeline as fs.write.
 	if len(req.Files) > 0 {
-		filePaths := make([]string, 0, len(req.Files))
-		for p := range req.Files {
-			filePaths = append(filePaths, p)
-		}
-		slices.Sort(filePaths)
+		filePaths := slices.Sorted(maps.Keys(req.Files))
 		for _, relPath := range filePaths {
 			if valErr := validateFilesMapPath(relPath); valErr != nil {
 				return ExecResult{
@@ -7783,9 +7752,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			rawPattern, re := parseRegexArg(vm, call.Arguments[0], sig)
 			matcher := newGrepMatcher(re)
 			opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 8, "maxFns", "max")
-			if opts.maxCount > 30 {
-				opts.maxCount = 30
-			}
+			opts.maxCount = min(opts.maxCount, 30)
 
 			entries, _, err := sb.walkEntries(opts.globPat, 2000, opts.ignore)
 			if err != nil {
@@ -7866,9 +7833,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			baseName := extractBaseSymbolName(query)
 			baseBytes := []byte(baseName)
 			opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 20, "maxResults", "max")
-			if opts.maxCount > 100 {
-				opts.maxCount = 100
-			}
+			opts.maxCount = min(opts.maxCount, 100)
 
 			entries, _, err := sb.walkEntriesFiltered(opts.globPat, 2000, opts.ignore, supportsSymbolExtraction)
 			if err != nil {
@@ -7947,9 +7912,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			matcher := newWordBoundaryMatcher(baseName)
 			matcher.skipComments = true
 			opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 30, "maxCallers", "max")
-			if opts.maxCount > 100 {
-				opts.maxCount = 100
-			}
+			opts.maxCount = min(opts.maxCount, 100)
 
 			entries, _, err := sb.walkEntries(opts.globPat, 2000, opts.ignore)
 			if err != nil {
@@ -8539,12 +8502,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 					}
 				}
 			}
-			if n < 1 {
-				n = 1
-			}
-			if n > 500 {
-				n = 500
-			}
+			n = min(max(n, 1), 500)
 			if !onelineSet {
 				oneline = !stat && !patch
 			}

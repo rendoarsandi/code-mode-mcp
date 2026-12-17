@@ -148,10 +148,7 @@ func runParallelWaves(ctx context.Context, n, target int, fn func(workerIdx, ite
 
 		start = end
 		if waveSize < maxWaveSize {
-			waveSize *= 2
-			if waveSize > maxWaveSize {
-				waveSize = maxWaveSize
-			}
+			waveSize = min(waveSize*2, maxWaveSize)
 		}
 	}
 }

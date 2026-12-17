@@ -498,7 +498,7 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 
 func leadingIndent(s string) int {
 	n := 0
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		if s[i] == ' ' {
 			n++
 		} else if s[i] == '\t' {
@@ -648,7 +648,7 @@ func parseWordIdent(s string) (name, rest string, ok bool) {
 }
 
 func firstNonWSByte(s string) byte {
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		if !isASCIIWhitespace(s[i]) {
 			return s[i]
 		}
@@ -1267,9 +1267,7 @@ func buildFnResultMeta(rel, symbol string, totalLines, defIdx, endIdx, maxLines 
 	if maxLines <= 0 {
 		maxLines = 200
 	}
-	if maxLines > 1000 {
-		maxLines = 1000
-	}
+	maxLines = min(maxLines, 1000)
 	// Include 2 lines of surrounding context above and below so adjacent declarations/TDZ are visible.
 	startIdx := max(defIdx-2, 0)
 	ctxEndIdx := endIdx + 2
@@ -1301,9 +1299,7 @@ func formatFnResultText(lines []string, startLine, endLine int) string {
 	if startLine < 1 || endLine < startLine || startLine > len(lines) {
 		return ""
 	}
-	if endLine > len(lines) {
-		endLine = len(lines)
-	}
+	endLine = min(endLine, len(lines))
 	return formatNumberedLines(lines[startLine-1:endLine], startLine)
 }
 
@@ -3241,12 +3237,7 @@ func computeReadSmartShare(remaining, totalFiles, idx int) int {
 	} else if share < 400 && remaining >= 400 {
 		share = 400
 	}
-	if share > remaining {
-		share = remaining
-	}
-	if share < 0 {
-		share = 0
-	}
+	share = max(min(share, remaining), 0)
 	return share
 }
 

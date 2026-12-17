@@ -35,9 +35,7 @@ func readRegularForScanInto(r io.Reader, dst []byte, maxBytes int64, fileSize in
 }
 
 func readForScanInto(r io.Reader, dst []byte, maxBytes int64, sizeHint int64, exactRegular bool, stopOnNul bool) ([]byte, int64, bool, bool, error) {
-	if maxBytes < 0 {
-		maxBytes = 0
-	}
+	maxBytes = max(maxBytes, 0)
 	buf := dst[:0]
 	maxRead := maxBytes + 1
 	sniffLimit := min(int64(scanStreamSniffBytes), maxRead)
@@ -81,9 +79,7 @@ func readForScanInto(r io.Reader, dst []byte, maxBytes int64, sizeHint int64, ex
 		if hint < maxRead {
 			hint++
 		}
-		if hint > initCap {
-			initCap = hint
-		}
+		initCap = max(initCap, hint)
 	}
 	if int64(cap(buf)) < initCap {
 		next := make([]byte, len(buf), int(initCap))

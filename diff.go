@@ -126,7 +126,7 @@ func myersLineDiffWithHint(a, b []string, maxTraceD, traceHintD int) myersResult
 	alwaysBuildOps := maxTraceD < 0
 	buildSimpleOps := func(kind diffOpKind, mid []string) []diffOp {
 		ops := make([]diffOp, 0, len(a)+len(mid))
-		for i := 0; i < prefix; i++ {
+		for i := range prefix {
 			ops = append(ops, diffOp{opEqual, a[i]})
 		}
 		for _, l := range mid {
@@ -144,7 +144,7 @@ func myersLineDiffWithHint(a, b []string, maxTraceD, traceHintD int) myersResult
 		}
 		// Fallback when file underwent a massive rewrite (>1500 line edits).
 		ops := make([]diffOp, 0, len(a)+len(b))
-		for i := 0; i < prefix; i++ {
+		for i := range prefix {
 			ops = append(ops, diffOp{opEqual, a[i]})
 		}
 		for _, l := range midA {
@@ -338,7 +338,7 @@ func myersBuildResult[T int32 | int](a, midA, midB []string, prefix, aEnd, found
 
 	// Backtrack edit script from compact triangular trace.
 	ops := make([]diffOp, 0, len(a)+added)
-	for i := 0; i < prefix; i++ {
+	for i := range prefix {
 		ops = append(ops, diffOp{opEqual, a[i]})
 	}
 	midOps := make([]diffOp, 0, n+added)

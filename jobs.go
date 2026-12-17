@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -157,9 +158,7 @@ func (l *execLedger) snapshotSteps() []string {
 	if len(l.completedSteps) == 0 {
 		return nil
 	}
-	out := make([]string, len(l.completedSteps))
-	copy(out, l.completedSteps)
-	return out
+	return slices.Clone(l.completedSteps)
 }
 
 func shortStepArg(s string, maxLen int) string {
@@ -710,7 +709,7 @@ func (w *quotaBoundedWriter) Write(p []byte) (int, error) {
 
 		// We already buffered maxLines complete lines; check if any non-whitespace
 		// content follows (meaning there are strictly more than maxLines lines).
-		for i := 0; i < len(rem); i++ {
+		for i := range len(rem) {
 			if !isStreamWhitespace(rem[i]) {
 				w.linesExceeded = true
 				if w.cancel != nil {
@@ -1138,15 +1137,11 @@ func (m *jobManager) Wait(ctx context.Context, id int, waitMs int) (map[string]a
 	if !ok {
 		return nil, fmt.Errorf("unknown job id %d", id)
 	}
-	if waitMs < 0 {
-		waitMs = 0
-	}
+	waitMs = max(waitMs, 0)
 	if waitMs == 0 {
 		waitMs = 5000
 	}
-	if waitMs > maxTimeoutMs {
-		waitMs = maxTimeoutMs
-	}
+	waitMs = min(waitMs, maxTimeoutMs)
 
 	timer := time.NewTimer(time.Duration(waitMs) * time.Millisecond)
 	defer timer.Stop()
