@@ -284,6 +284,146 @@ func TestMCPCodeExecVarsAndFilesViaJSONRPC(t *testing.T) {
 	}
 }
 
+func TestCodeExecFilesRejectsQuotedAndControlCharPaths(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. Mis-serialized quoted key with slashes fails fast even with atomic=false and writes nothing.
+	atomicFalse := false
+	quotedKey := `"internal/cli/apicheck/foo.go"`
+	res := runCodeExec(ExecRequest{
+		Cwd:    tmp,
+		Atomic: &atomicFalse,
+		Files: map[string]string{
+			"000_valid.txt": "should not be written",
+			quotedKey:       "package apicheck\n",
+		},
+	})
+	if res.Error == "" || !strings.Contains(res.Error, "literal double quote") || !strings.Contains(res.Error, "vars") {
+		t.Fatalf("expected literal double quote error with vars hint, got: %+v", res)
+	}
+	if _, err := os.Stat(filepath.Join(tmp, "000_valid.txt")); !os.IsNotExist(err) {
+		t.Fatalf("pre-validation must prevent writing earlier valid files even when atomic=false")
+	}
+	if entries, err := os.ReadDir(tmp); err != nil || len(entries) != 0 {
+		t.Fatalf("expected empty workspace after rejected files key, err=%v entries=%v", err, entries)
+	}
+
+	// 2. Embedded quote inside a path segment is also rejected (including in dryRun mode).
+	dryQuoted := runCodeExec(ExecRequest{
+		Cwd:    tmp,
+		DryRun: true,
+		Files: map[string]string{
+			`internal/cli/"foo.go"`: "package cli\n",
+		},
+	})
+	if dryQuoted.Error == "" || !strings.Contains(dryQuoted.Error, "literal double quote") {
+		t.Fatalf("expected dryRun rejection for embedded quote, got: %+v", dryQuoted)
+	}
+
+	// 3. Control characters (NUL, LF, CR, TAB, DEL, C1) are rejected with zero disk writes.
+	ctrlCases := []struct {
+		name string
+		key  string
+	}{
+		{"nul", "internal/foo\x00.go"},
+		{"lf", "internal/foo\n.go"},
+		{"cr", "internal/foo\r.go"},
+		{"tab", "internal/\tfoo.go"},
+		{"del", "internal/foo\x7f.go"},
+		{"c1", "internal/foo\u0085.go"},
+	}
+	for _, tc := range ctrlCases {
+		ctrlRes := runCodeExec(ExecRequest{
+			Cwd:    tmp,
+			Atomic: &atomicFalse,
+			Files: map[string]string{
+				"000_before.txt": "nope",
+				tc.key:           "data",
+			},
+		})
+		if ctrlRes.Error == "" || !strings.Contains(ctrlRes.Error, "control character") {
+			t.Fatalf("%s: expected control character error, got: %+v", tc.name, ctrlRes)
+		}
+		if entries, err := os.ReadDir(tmp); err != nil || len(entries) != 0 {
+			t.Fatalf("%s: expected empty workspace, err=%v entries=%v", tc.name, err, entries)
+		}
+	}
+
+	// 4. Empty / whitespace-only keys are rejected.
+	for _, emptyKey := range []string{"", "   "} {
+		emptyRes := runCodeExec(ExecRequest{
+			Cwd:   tmp,
+			Files: map[string]string{emptyKey: "data"},
+		})
+		if emptyRes.Error == "" || !strings.Contains(emptyRes.Error, "empty path") {
+			t.Fatalf("key %q: expected empty path error, got: %+v", emptyKey, emptyRes)
+		}
+	}
+
+	// 5. Persistent session: rejected files key does not bind `files` global in the session VM.
+	sid := "files-reject-sess-" + t.Name()
+	badSess := runCodeExec(ExecRequest{
+		Cwd:       tmp,
+		SessionId: sid,
+		Files:     map[string]string{quotedKey: "bad"},
+		Code:      `print("should not run");`,
+	})
+	if badSess.Error == "" {
+		t.Fatalf("expected error on bad session files key")
+	}
+	followSess := runCodeExec(ExecRequest{
+		Cwd:       tmp,
+		SessionId: sid,
+		Code:      `print("type=" + typeof files);`,
+	})
+	if followSess.Error != "" || !strings.Contains(followSess.Stdout, "type=undefined") {
+		t.Fatalf("expected files global to remain unbound after rejection, got: %+v", followSess)
+	}
+
+	// 6. JSON-RPC tools/call returns isError=true for mis-serialized quoted key and writes nothing.
+	args := map[string]any{
+		"cwd": tmp,
+		"files": map[string]string{
+			quotedKey: "package apicheck\n",
+		},
+	}
+	paramsB, _ := json.Marshal(map[string]any{"name": "code_exec", "arguments": args})
+	resp := handleRPC(rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("99"), Method: "tools/call", Params: paramsB})
+	if resp == nil || resp.Error != nil {
+		t.Fatalf("unexpected RPC error: %+v", resp)
+	}
+	resultMap := resp.Result.(map[string]any)
+	if isErr, _ := resultMap["isError"].(bool); !isErr {
+		t.Fatalf("expected isError=true for quoted files key, got: %+v", resultMap)
+	}
+	if entries, err := os.ReadDir(tmp); err != nil || len(entries) != 0 {
+		t.Fatalf("expected empty workspace after RPC rejection, err=%v entries=%v", err, entries)
+	}
+
+	// 7. Workaround via simple vars keys + fs.write works cleanly with nested paths containing '/'.
+	varsRes := runCodeExec(ExecRequest{
+		Cwd:      tmp,
+		DiffMode: "stat",
+		Vars: map[string]any{
+			"a": "package apicheck\n\ntype Rule struct { Name string `json:\"name\"` }\n",
+			"b": "package apicheck\n\nfunc Check() bool { return true }\n",
+		},
+		Code: `
+			fs.write("internal/cli/apicheck/foo.go", vars.a);
+			fs.write("internal/cli/apicheck/bar.go", vars.b);
+		`,
+	})
+	if varsRes.Error != "" {
+		t.Fatalf("vars + fs.write failed: %+v", varsRes)
+	}
+	if b, err := os.ReadFile(filepath.Join(tmp, "internal/cli/apicheck/foo.go")); err != nil || !strings.Contains(string(b), "`json:\"name\"`") {
+		t.Fatalf("foo.go mismatch: err=%v got=%q", err, string(b))
+	}
+	if b, err := os.ReadFile(filepath.Join(tmp, "internal/cli/apicheck/bar.go")); err != nil || !strings.Contains(string(b), "func Check()") {
+		t.Fatalf("bar.go mismatch: err=%v got=%q", err, string(b))
+	}
+}
+
 func TestGojaSyntaxErrorShowsOffendingLineSnippet(t *testing.T) {
 	tmp := t.TempDir()
 

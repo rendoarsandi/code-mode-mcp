@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"code-mode-mcp/internal/safepath"
@@ -2781,6 +2782,24 @@ func (s *sandbox) formatNetDiff(abs, rel string, origBytes, curBytes []byte) str
 		}
 	}
 	return s.formatDiff(rel, string(origBytes), string(curBytes))
+}
+
+// validateFilesMapPath rejects mis-serialized or malformed keys in the top-level
+// code_exec `files` map (e.g. literal double quotes emitted by tool-call serializers
+// around keys containing '/', control characters, or empty/whitespace-only keys).
+func validateFilesMapPath(relPath string) error {
+	if strings.TrimSpace(relPath) == "" {
+		return errors.New("empty path is not allowed")
+	}
+	for _, r := range relPath {
+		if r == '"' {
+			return errors.New(`path contains literal double quote '"' (likely a mis-serialized map key; pass raw contents via simple vars keys like vars.a + fs.write("path/to/file", vars.a) instead)`)
+		}
+		if unicode.IsControl(r) {
+			return fmt.Errorf("path contains control character %U", r)
+		}
+	}
+	return nil
 }
 
 func (s *sandbox) resolvePath(rel string) (string, string, error) {
@@ -6440,12 +6459,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 	} else {
 		_ = vm.Set("vars", vm.NewObject())
 	}
-	if len(req.Files) > 0 {
-		_ = vm.Set("files", toJSValue(vm, req.Files))
-		if sess != nil {
-			sess.boundFilesGlobal = true
-		}
-	} else if sess != nil && sess.boundFilesGlobal {
+	if len(req.Files) == 0 && sess != nil && sess.boundFilesGlobal {
 		_ = vm.GlobalObject().Delete("files")
 		sess.boundFilesGlobal = false
 	}
@@ -6476,6 +6490,22 @@ func runCodeExec(req ExecRequest) ExecResult {
 			filePaths = append(filePaths, p)
 		}
 		slices.Sort(filePaths)
+		for _, relPath := range filePaths {
+			if valErr := validateFilesMapPath(relPath); valErr != nil {
+				return ExecResult{
+					DryRun:      sb.dryRun,
+					SessionId:   sessionID,
+					DurationMs:  time.Since(start).Milliseconds(),
+					Error:       fmt.Sprintf("files[%q]: %v", relPath, valErr),
+					maxOut:      maxOut,
+					resolvedCwd: absRoot,
+				}
+			}
+		}
+		_ = vm.Set("files", toJSValue(vm, req.Files))
+		if sess != nil {
+			sess.boundFilesGlobal = true
+		}
 		for _, relPath := range filePaths {
 			data := []byte(req.Files[relPath])
 			abs, rel, resolveErr := sb.resolvePath(relPath)

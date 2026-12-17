@@ -54,7 +54,7 @@ Globals:
   console.tail(n?) / buffer() / dropped() / clear() -> inspect/clear scratch ring buffer (500 lines)
   out.{used,limit,remaining,truncated}() -> inspect remaining stdout byte budget in JS
   vars                                   -> object populated from optional top-level vars parameter (pass raw Go/MD/TS text here to avoid JS backtick/${...} escaping)
-  files                                  -> (code_exec) optional top-level { path: rawText } map auto-staged atomically before code runs (and exposed as files in JS)
+  files                                  -> (code_exec) optional top-level { path: rawText } map auto-staged atomically before code runs (rejects literal '"' or control chars; use vars + fs.write to avoid '/' in map keys)
 
 fs (workspace-jailed to cwd):
   fs.glob(pattern?, optsOrMaxFiles?)     -> string[] (supports ** and {a,b}; opts: { maxFiles, ignore }; .truncated flag)
@@ -187,12 +187,12 @@ func toolsList() []map[string]any {
 					},
 					"vars": map[string]any{
 						"type":        "object",
-						"description": "Optional key/value map exposed to JS as the global `vars` object (e.g. vars.a). Pass raw Go/Markdown/TS file or replacement text here as plain JSON strings to avoid JS template-literal backtick/${...} escaping.",
+						"description": "Optional key/value map exposed to JS as the global `vars` object (e.g. vars.a). Pass raw Go/Markdown/TS file or replacement text here as plain JSON strings to avoid JS template-literal backtick/${...} escaping (use simple keys like vars.a + fs.write(\"path/to/file\", vars.a) to avoid '/' in JSON map keys).",
 					},
 					"files": map[string]any{
 						"type":                 "object",
 						"additionalProperties": map[string]any{"type": "string"},
-						"description":          "Optional map of relative workspace paths to raw UTF-8 file contents. Staged before `code` runs via the same workspace-jailed atomic/dryRun/diffMode pipeline as fs.write (and exposed as `files` in JS). Avoids backtick/${...} escaping completely.",
+						"description":          "Optional map of relative workspace paths to raw UTF-8 file contents. Staged before `code` runs via the same workspace-jailed atomic/dryRun/diffMode pipeline as fs.write (and exposed as `files` in JS). Rejects paths containing literal '\"' or control characters; for nested paths you can also pass simple `vars` keys + fs.write.",
 					},
 					"cwd": map[string]any{
 						"type":        "string",
