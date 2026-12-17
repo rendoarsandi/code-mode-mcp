@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"code-mode-mcp/internal/safepath"
@@ -339,36 +338,11 @@ func grepZipArchive(
 		return []zipGrepHit{}, entryCapTruncated, trailingHeaderSkipped, 0, nil
 	}
 
-	target := 0
-	if maxCount > 0 {
-		target = maxCount + 1
-	}
-
-	baseCtx := ctx
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
-	scanCtx, cancel := context.WithCancel(baseCtx)
-	defer cancel()
-
-	var quotaOnce sync.Once
-	var quotaErr error
-	recordQuotaErr := func(err error) {
-		quotaOnce.Do(func() {
-			quotaErr = err
-			cancel()
-		})
-	}
-
 	matcher := newGrepMatcher(re)
 	perEntry := make([][]zipGrepHit, n)
 	outcomes := make([]zipEntryOutcome, n)
 
-	var scratches [maxWaveWorkers][]byte
-	process := func(workerIdx, idx int) int {
-		if zipCtxErr(scanCtx) != nil {
-			return 0
-		}
+	quotaErr := runParallelScan(ctx, n, maxCount, func(idx int, scratch []byte) (int, []byte, error) {
 		cand := candidates[idx]
 		readLimit := defaultZipMaxReadBytes
 		if ledger != nil {
@@ -376,28 +350,22 @@ func grepZipArchive(
 				readLimit = int(rem)
 			}
 		}
-		data, bytesRead, isBinary, exceeded, err := readZipFileForGrepInto(cand.file, scratches[workerIdx], readLimit, !includeBinary)
-		if cap(data) <= maxRetainedScratchBytes {
-			scratches[workerIdx] = data
-		} else {
-			scratches[workerIdx] = nil
-		}
+		data, bytesRead, isBinary, exceeded, err := readZipFileForGrepInto(cand.file, scratch, readLimit, !includeBinary)
 		if ledger != nil && bytesRead > 0 {
 			if qErr := ledger.recordReadBytes(bytesRead); qErr != nil {
-				recordQuotaErr(qErr)
-				return 0
+				return 0, data, qErr
 			}
 		}
 		if err != nil {
-			return 0
+			return 0, data, nil
 		}
 		if isBinary {
 			outcomes[idx] = zipEntrySkippedBinary
-			return 0
+			return 0, data, nil
 		}
 		if exceeded {
 			outcomes[idx] = zipEntrySkippedLarge
-			return 0
+			return 0, data, nil
 		}
 
 		var local []zipGrepHit
@@ -411,14 +379,10 @@ func grepZipArchive(
 				Line:  lineNum,
 				Text:  trimmed,
 			})
-			return target <= 0 || len(local) < target
+			return maxCount <= 0 || len(local) <= maxCount
 		})
 		perEntry[idx] = local
-		return len(local)
-	}
-
-	runParallelWaves(scanCtx, n, target, func(w int, idx int) int {
-		return process(w, idx)
+		return len(local), data, nil
 	})
 
 	if quotaErr != nil {

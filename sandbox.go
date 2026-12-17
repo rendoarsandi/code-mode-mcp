@@ -33,16 +33,15 @@ import (
 )
 
 const (
-	defaultReadTimeoutMs    = 15000
-	defaultExecTimeoutMs    = 90000
-	maxTimeoutMs            = 300000
-	defaultMaxOutByte       = 9000
-	maxOutByteLimit         = 9600
-	maxCacheBytes           = 512 * 1024
-	maxCachedOutputs        = 8
-	maxTailPreserveBytes    = 2048
-	maxScanFileBytes        = 2 * 1024 * 1024
-	maxRetainedScratchBytes = 256 * 1024
+	defaultReadTimeoutMs = 15000
+	defaultExecTimeoutMs = 90000
+	maxTimeoutMs         = 300000
+	defaultMaxOutByte    = 9000
+	maxOutByteLimit      = 9600
+	maxCacheBytes        = 512 * 1024
+	maxCachedOutputs     = 8
+	maxTailPreserveBytes = 2048
+	maxScanFileBytes     = 2 * 1024 * 1024
 )
 
 var errFileTooLarge = errors.New("file exceeds maximum scan size")
@@ -5972,87 +5971,51 @@ func parseSearchCallOpts(vm *goja.Runtime, ctx context.Context, args []goja.Valu
 }
 
 func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn func(idx int, rel string, data []byte) int) (int, error) {
-	n := len(entries)
-	if n == 0 {
+	if len(entries) == 0 {
 		return 0, nil
-	}
-	target := 0
-	if maxCount > 0 {
-		target = maxCount + 1
-	}
-
-	baseCtx := sb.ctx
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
-	scanCtx, cancel := context.WithCancel(baseCtx)
-	defer cancel()
-
-	var quotaOnce sync.Once
-	var quotaErr error
-	recordQuotaErr := func(err error) {
-		quotaOnce.Do(func() {
-			quotaErr = err
-			cancel()
-		})
 	}
 
 	var skippedLarge atomic.Int64
-	process := func(idx int, scratch *[]byte) int {
-		if scanCtx.Err() != nil {
-			return 0
-		}
+	err := runParallelScan(sb.ctx, len(entries), maxCount, func(idx int, scratch []byte) (int, []byte, error) {
 		entry := entries[idx]
 		abs := entry.abs
 		if !entry.verified || abs == "" {
 			var err error
 			abs, _, err = sb.resolvePath(entry.rel)
 			if err != nil {
-				return 0
+				return 0, scratch, nil
 			}
 		}
 		var data []byte
 		if stagedData, ok := sb.staged[abs]; ok {
 			if int64(len(stagedData)) > maxScanFileBytes {
 				skippedLarge.Add(1)
-				return 0
+				return 0, scratch, nil
 			}
 			if bytes.IndexByte(stagedData, 0) != -1 {
-				return 0
+				return 0, scratch, nil
 			}
 			data = stagedData
 		} else {
 			var isBinary bool
 			var err error
-			data, _, isBinary, err = sb.readDiskFileForScanInto(abs, *scratch, maxScanFileBytes)
-			if cap(data) <= maxRetainedScratchBytes {
-				*scratch = data
-			} else {
-				*scratch = nil
-			}
+			data, _, isBinary, err = sb.readDiskFileForScanInto(abs, scratch, maxScanFileBytes)
+			scratch = data
 			if err != nil {
 				if errors.Is(err, errFileTooLarge) {
 					skippedLarge.Add(1)
 				} else if errors.Is(err, errReadQuotaExceeded) {
-					recordQuotaErr(err)
+					return 0, scratch, err
 				}
-				return 0
+				return 0, scratch, nil
 			}
 			if isBinary {
-				return 0
+				return 0, scratch, nil
 			}
 		}
-		return fn(idx, entry.rel, data)
-	}
-
-	var scratches [maxWaveWorkers][]byte
-	runParallelWaves(scanCtx, n, target, func(w, idx int) int {
-		return process(idx, &scratches[w])
+		return fn(idx, entry.rel, data), scratch, nil
 	})
-	if quotaErr != nil {
-		return int(skippedLarge.Load()), quotaErr
-	}
-	return int(skippedLarge.Load()), nil
+	return int(skippedLarge.Load()), err
 }
 
 func extractBaseSymbolName(query string) string {

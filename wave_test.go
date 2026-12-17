@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"runtime"
 	"slices"
 	"sync/atomic"
@@ -218,4 +220,186 @@ func TestRunParallelWavesDisjointWorkerIdxRace(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRunParallelScanZeroAndNegative(t *testing.T) {
+	for _, n := range []int{0, -1, -5} {
+		var called atomic.Int64
+		err := runParallelScan(context.Background(), n, 0, func(idx int, scratch []byte) (int, []byte, error) {
+			called.Add(1)
+			return 1, scratch, nil
+		})
+		if err != nil {
+			t.Fatalf("n=%d: unexpected error %v", n, err)
+		}
+		if got := called.Load(); got != 0 {
+			t.Fatalf("n=%d: expected 0 calls, got %d", n, got)
+		}
+	}
+}
+
+func TestRunParallelScanNilContextFallback(t *testing.T) {
+	var nilCtx context.Context
+	const n = 32
+	seen := make([]atomic.Int64, n)
+	err := runParallelScan(nilCtx, n, 0, func(idx int, scratch []byte) (int, []byte, error) {
+		seen[idx].Add(1)
+		return 1, scratch, nil
+	})
+	if err != nil {
+		t.Fatalf("unexpected error with nil context: %v", err)
+	}
+	for i := range n {
+		if got := seen[i].Load(); got != 1 {
+			t.Fatalf("item %d visited %d times, want 1", i, got)
+		}
+	}
+}
+
+func TestRunParallelScanFirstErrorCancellation(t *testing.T) {
+	t.Run("sequential_first_error_stops_remaining", func(t *testing.T) {
+		sentinel := errors.New("quota exceeded")
+		var visited []int
+		err := runParallelScan(context.Background(), 4, 0, func(idx int, scratch []byte) (int, []byte, error) {
+			visited = append(visited, idx)
+			if idx == 1 {
+				return 0, scratch, sentinel
+			}
+			return 1, scratch, nil
+		})
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("got error %v, want %v", err, sentinel)
+		}
+		want := []int{0, 1}
+		if !slices.Equal(visited, want) {
+			t.Fatalf("visited = %v, want %v", visited, want)
+		}
+	})
+
+	t.Run("concurrent_first_error_cancels_remaining", func(t *testing.T) {
+		const n = 10000
+		var called atomic.Int64
+		err := runParallelScan(context.Background(), n, 0, func(idx int, scratch []byte) (int, []byte, error) {
+			c := called.Add(1)
+			if c >= 1 {
+				return 0, scratch, fmt.Errorf("stop-%d", idx)
+			}
+			return 1, scratch, nil
+		})
+		if err == nil {
+			t.Fatalf("expected non-nil stop error")
+		}
+		if got := called.Load(); got == 0 || got >= n {
+			t.Fatalf("expected stopErr cancellation to halt early, called %d/%d", got, n)
+		}
+	})
+
+	t.Run("parent_cancel_returns_nil_error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var called atomic.Int64
+		err := runParallelScan(ctx, 10000, 0, func(idx int, scratch []byte) (int, []byte, error) {
+			if called.Add(1) == 1 {
+				cancel()
+			}
+			return 1, scratch, nil
+		})
+		if err != nil {
+			t.Fatalf("expected nil error on parent context cancellation, got %v", err)
+		}
+		if got := called.Load(); got == 0 || got >= 10000 {
+			t.Fatalf("expected parent cancellation to stop early, called %d/10000", got)
+		}
+	})
+}
+
+func TestRunParallelScanMaxCountEarlyStopping(t *testing.T) {
+	t.Run("sequential_stops_at_maxCount_plus_one", func(t *testing.T) {
+		var order []int
+		err := runParallelScan(context.Background(), 4, 2, func(idx int, scratch []byte) (int, []byte, error) {
+			order = append(order, idx)
+			return 1, scratch, nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := []int{0, 1, 2}
+		if !slices.Equal(order, want) {
+			t.Fatalf("order = %v, want %v (maxCount+1=3)", order, want)
+		}
+	})
+
+	t.Run("multi_wave_stops_at_maxCount_plus_one", func(t *testing.T) {
+		const n = 300
+		workers := min(max(runtime.NumCPU(), 2), maxWaveWorkers, n)
+		// maxCount = workers => target = workers + 1, requiring wave 1 (workers)
+		// and wave 2 (2*workers), then stopping before n.
+		var visited atomic.Int64
+		err := runParallelScan(context.Background(), n, workers, func(idx int, scratch []byte) (int, []byte, error) {
+			visited.Add(1)
+			return 1, scratch, nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		wantVisited := int64(workers + 2*workers)
+		if got := visited.Load(); got != wantVisited {
+			t.Fatalf("visited = %d, want %d across first 2 waves (workers=%d)", got, wantVisited, workers)
+		}
+	})
+}
+
+func TestRunParallelScanScratchRetentionAndEviction(t *testing.T) {
+	t.Run("sequential_retain_boundary_and_evict", func(t *testing.T) {
+		smallBuf := make([]byte, 0, 1024)
+		boundaryBuf := make([]byte, 0, maxRetainedScratchBytes)
+		oversizedBuf := make([]byte, 0, maxRetainedScratchBytes+1)
+
+		err := runParallelScan(context.Background(), 4, 0, func(idx int, scratch []byte) (int, []byte, error) {
+			switch idx {
+			case 0:
+				if scratch != nil {
+					t.Errorf("idx 0: expected nil initial scratch, got cap=%d", cap(scratch))
+				}
+				// Return count=0 (like a binary skip or non-fatal read error) with smallBuf;
+				// smallBuf must still be retained for the next item.
+				return 0, smallBuf, nil
+			case 1:
+				if cap(scratch) != cap(smallBuf) || &scratch[:cap(scratch)][0] != &smallBuf[:cap(smallBuf)][0] {
+					t.Errorf("idx 1: expected retained smallBuf (cap=%d), got cap=%d", cap(smallBuf), cap(scratch))
+				}
+				return 1, boundaryBuf, nil
+			case 2:
+				if cap(scratch) != cap(boundaryBuf) || &scratch[:cap(scratch)][0] != &boundaryBuf[:cap(boundaryBuf)][0] {
+					t.Errorf("idx 2: expected retained boundaryBuf (cap=%d), got cap=%d", cap(boundaryBuf), cap(scratch))
+				}
+				return 1, oversizedBuf, nil
+			case 3:
+				if scratch != nil {
+					t.Errorf("idx 3: expected oversized scratch to be evicted (nil), got cap=%d", cap(scratch))
+				}
+				return 1, scratch, nil
+			}
+			return 0, scratch, nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("parallel_evicts_oversized_and_is_race_free", func(t *testing.T) {
+		const n = 200
+		err := runParallelScan(context.Background(), n, 0, func(idx int, scratch []byte) (int, []byte, error) {
+			if cap(scratch) > maxRetainedScratchBytes {
+				t.Errorf("idx %d: received oversized scratch cap=%d > %d", idx, cap(scratch), maxRetainedScratchBytes)
+			}
+			if idx%10 == 0 {
+				return 0, make([]byte, 0, maxRetainedScratchBytes+1), nil
+			}
+			buf := append(scratch[:0], byte(idx))
+			return 1, buf, nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
 }
