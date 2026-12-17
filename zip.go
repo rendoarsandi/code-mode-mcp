@@ -263,9 +263,7 @@ func readZipLineRange(f *zip.File, ctx context.Context, ledger *execLedger, maxB
 	if hasEnd && startLine > endLine {
 		return nil, false, nil
 	}
-	if maxBytes < 0 {
-		maxBytes = 0
-	}
+	maxBytes = max(maxBytes, 0)
 	rc, err := f.Open()
 	if err != nil {
 		return nil, false, err
@@ -417,9 +415,7 @@ func grepZipArchive(
 }
 
 func readZipFileLimited(f *zip.File, maxBytes int) ([]byte, int64, bool, error) {
-	if maxBytes < 0 {
-		maxBytes = 0
-	}
+	maxBytes = max(maxBytes, 0)
 	rc, err := f.Open()
 	if err != nil {
 		return nil, 0, false, err
@@ -473,9 +469,7 @@ func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 			}
 
 			opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, defaultZipMaxEntries, "maxEntries", "max")
-			if opts.maxCount > maxZipMaxEntries {
-				opts.maxCount = maxZipMaxEntries
-			}
+			opts.maxCount = min(opts.maxCount, maxZipMaxEntries)
 
 			za, err := sb.getZipArchive(abs)
 			if err != nil {
@@ -569,9 +563,7 @@ func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 				endLine = int(call.Arguments[3].ToInteger())
 				hasLineSlice = true
 			}
-			if maxBytes > maxZipReadBytesLimit {
-				maxBytes = maxZipReadBytesLimit
-			}
+			maxBytes = min(maxBytes, maxZipReadBytesLimit)
 
 			za, err := sb.getZipArchive(abs)
 			if err != nil {
@@ -590,9 +582,7 @@ func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 			}
 
 			if hasLineSlice && (encoding == "utf8" || encoding == "utf-8") {
-				if startLine < 1 {
-					startLine = 1
-				}
+				startLine = max(startLine, 1)
 				hasEnd := endLine > 0
 				if hasEnd && startLine > endLine {
 					return vm.ToValue("")

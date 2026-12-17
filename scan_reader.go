@@ -20,9 +20,7 @@ const (
 // Any NUL byte at the overflow sentinel index maxBytes is ignored so oversized
 // streams are reported via exceeded rather than misclassified as binary.
 func readStreamForScanInto(r io.Reader, dst []byte, maxBytes int64, sizeHint int64, stopOnNul bool) ([]byte, int64, bool, bool, error) {
-	if maxBytes < 0 {
-		maxBytes = 0
-	}
+	maxBytes = max(maxBytes, 0)
 	buf := dst[:0]
 	maxRead := maxBytes + 1
 	sniffLimit := min(int64(scanStreamSniffBytes), maxRead)
@@ -33,9 +31,7 @@ func readStreamForScanInto(r io.Reader, dst []byte, maxBytes int64, sizeHint int
 		if hint < maxRead {
 			hint++
 		}
-		if hint > initCap {
-			initCap = hint
-		}
+		initCap = max(initCap, hint)
 	}
 	if int64(cap(buf)) < initCap {
 		buf = make([]byte, 0, int(initCap))

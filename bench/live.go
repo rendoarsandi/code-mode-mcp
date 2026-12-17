@@ -184,7 +184,7 @@ func runSingleLiveTask(ctx context.Context, cfg LiveConfig, client LLMClient, ta
 	}
 
 	var finalAnswer string
-	for turn := 0; turn < cfg.MaxTurns; turn++ {
+	for range cfg.MaxTurns {
 		resp, err := client.Chat(ctx, messages, tools)
 		if err != nil {
 			return rec, err
