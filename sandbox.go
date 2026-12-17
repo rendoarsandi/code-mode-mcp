@@ -1,14 +1,11 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"go/parser"
-	"go/token"
 	"io"
 	"io/fs"
 	"math"
@@ -17,7 +14,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -25,8 +21,6 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"code-mode-mcp/internal/safepath"
 
@@ -69,19 +63,19 @@ type ExecRequest struct {
 	Vars           map[string]any    `json:"vars,omitempty"`
 	Files          map[string]string `json:"files,omitempty"`
 	Cwd            string            `json:"cwd"`
-	FallbackCwd    string `json:"-"`
-	ConfiguredRoot string `json:"-"`
-	DryRun         bool   `json:"dryRun"`
-	ReadOnly       bool   `json:"readOnly"`
-	Atomic         *bool  `json:"atomic"`
-	DiffMode       string `json:"diffMode"`
-	AllowShell     *bool  `json:"allowShell"`
-	TimeoutMs      int    `json:"timeoutMs"`
-	MaxOutByte     int    `json:"maxOutputBytes"`
-	OutputId       string `json:"outputId"`
-	OutputOffset   int    `json:"outputOffset"`
-	SessionId      string `json:"sessionId"`
-	ResetSession   bool   `json:"resetSession"`
+	FallbackCwd    string            `json:"-"`
+	ConfiguredRoot string            `json:"-"`
+	DryRun         bool              `json:"dryRun"`
+	ReadOnly       bool              `json:"readOnly"`
+	Atomic         *bool             `json:"atomic"`
+	DiffMode       string            `json:"diffMode"`
+	AllowShell     *bool             `json:"allowShell"`
+	TimeoutMs      int               `json:"timeoutMs"`
+	MaxOutByte     int               `json:"maxOutputBytes"`
+	OutputId       string            `json:"outputId"`
+	OutputOffset   int               `json:"outputOffset"`
+	SessionId      string            `json:"sessionId"`
+	ResetSession   bool              `json:"resetSession"`
 }
 
 type ExecResult struct {
@@ -106,354 +100,6 @@ type ExecResult struct {
 	Error                string       `json:"error,omitempty"`
 	maxOut               int
 	resolvedCwd          string
-}
-
-type outputCache struct {
-	mu    sync.Mutex
-	seq   int
-	cap   int
-	order []string
-	items map[string]string
-}
-
-func newOutputCache(capacity int) *outputCache {
-	return &outputCache{
-		cap:   capacity,
-		items: make(map[string]string, capacity),
-	}
-}
-
-func (c *outputCache) put(full string) string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.seq++
-	id := fmt.Sprintf("out_%d", c.seq)
-	c.items[id] = full
-	c.order = append(c.order, id)
-	for len(c.order) > c.cap {
-		evict := c.order[0]
-		c.order = c.order[1:]
-		delete(c.items, evict)
-	}
-	return id
-}
-
-func (c *outputCache) get(id string) (string, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	v, ok := c.items[id]
-	return v, ok
-}
-
-var globalOutputCache = newOutputCache(maxCachedOutputs)
-
-type boundedBuffer struct {
-	mu           sync.Mutex
-	full         bytes.Buffer
-	tail         []byte
-	limit        int
-	totalBytes   int
-	fullOverflow bool
-}
-
-func trimUTF8Prefix(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	cut := maxBytes
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut]
-}
-
-func trimUTF8Suffix(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	start := len(s) - maxBytes
-	for start < len(s) && !utf8.RuneStart(s[start]) {
-		start++
-	}
-	return s[start:]
-}
-
-func snapHeadPrefix(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	prefix := trimUTF8Prefix(s, maxBytes)
-	if nl := strings.LastIndexByte(prefix, '\n'); nl >= 0 && nl+1 >= maxBytes*3/4 {
-		return prefix[:nl+1]
-	}
-	return prefix
-}
-
-func snapTailSuffix(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	suffix := trimUTF8Suffix(s, maxBytes)
-	if nl := strings.IndexByte(suffix, '\n'); nl >= 0 && len(suffix)-(nl+1) >= maxBytes*3/5 {
-		return suffix[nl+1:]
-	}
-	return suffix
-}
-
-func (b *boundedBuffer) WriteString(s string) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.totalBytes += len(s)
-	if !b.fullOverflow {
-		remain := maxCacheBytes - b.full.Len()
-		if len(s) <= remain {
-			b.full.WriteString(s)
-		} else {
-			if remain > 0 {
-				b.full.WriteString(trimUTF8Prefix(s, remain))
-			}
-			b.fullOverflow = true
-		}
-	}
-	if b.fullOverflow {
-		if len(s) >= maxTailPreserveBytes {
-			b.tail = append(b.tail[:0], s[len(s)-maxTailPreserveBytes:]...)
-		} else {
-			b.tail = append(b.tail, s...)
-			if len(b.tail) > maxTailPreserveBytes {
-				b.tail = append(b.tail[:0], b.tail[len(b.tail)-maxTailPreserveBytes:]...)
-			}
-		}
-	}
-}
-
-func (b *boundedBuffer) TotalBytes() int {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.totalBytes
-}
-
-func summarizeOmittedContent(omitted string) (int, []string) {
-	if omitted == "" {
-		return 0, nil
-	}
-	const maxScanBytes = 256 * 1024
-	scan := omitted
-	if len(scan) > maxScanBytes {
-		scan = scan[:maxScanBytes]
-	}
-	lines := strings.Count(omitted, "\n")
-	if !strings.HasSuffix(omitted, "\n") {
-		lines++
-	}
-
-	var sections []string
-	var decls []string
-	seen := make(map[string]struct{}, 12)
-	addUnique := func(dst *[]string, limit int, item string) {
-		if len(*dst) >= limit {
-			return
-		}
-		item = strings.TrimSpace(item)
-		if item == "" {
-			return
-		}
-		if len(item) > 64 {
-			item = strings.TrimSpace(trimUTF8Prefix(item, 61)) + "..."
-		}
-		if _, dup := seen[item]; dup {
-			return
-		}
-		seen[item] = struct{}{}
-		*dst = append(*dst, item)
-	}
-
-	for len(scan) > 0 {
-		var line string
-		if nl := strings.IndexByte(scan, '\n'); nl >= 0 {
-			line = scan[:nl]
-			scan = scan[nl+1:]
-		} else {
-			line = scan
-			scan = ""
-		}
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "=== ") || strings.HasPrefix(trimmed, "diff --git ") {
-			addUnique(&sections, 6, trimmed)
-			continue
-		}
-		if strings.HasPrefix(trimmed, "--- ") && !strings.HasPrefix(trimmed, "--- a/") && !strings.HasPrefix(trimmed, "--- /dev/null") {
-			addUnique(&sections, 6, trimmed)
-			continue
-		}
-		if len(sections) < 4 && len(decls) < 4 {
-			// Strip optional 1-based line number prefix like "  210: "
-			cand := trimmed
-			if colon := strings.Index(cand, ": "); colon > 0 && colon <= 7 {
-				allDigits := true
-				for i := range colon {
-					if cand[i] < '0' || cand[i] > '9' {
-						allDigits = false
-						break
-					}
-				}
-				if allDigits {
-					cand = strings.TrimSpace(cand[colon+2:])
-				}
-			}
-			if strings.HasPrefix(cand, "func ") ||
-				strings.HasPrefix(cand, "type ") ||
-				strings.HasPrefix(cand, "class ") ||
-				strings.HasPrefix(cand, "function ") ||
-				strings.HasPrefix(cand, "export function ") ||
-				strings.HasPrefix(cand, "export class ") ||
-				strings.HasPrefix(cand, "def ") ||
-				strings.HasPrefix(cand, "pub fn ") ||
-				strings.HasPrefix(cand, ".method ") {
-				if idx := strings.IndexAny(cand, "{"); idx > 0 {
-					cand = strings.TrimSpace(cand[:idx])
-				}
-				addUnique(&decls, 4, cand)
-			}
-		}
-	}
-
-	highlights := make([]string, 0, 6)
-	highlights = append(highlights, sections...)
-	for _, d := range decls {
-		if len(highlights) >= 6 {
-			break
-		}
-		highlights = append(highlights, d)
-	}
-	return lines, highlights
-}
-
-func formatOmittedMarker(omittedBytes int, omittedLines int, highlights []string, maxMarkerBytes int) string {
-	var base string
-	if omittedLines > 0 {
-		base = fmt.Sprintf("... [%d bytes omitted (%d lines)] ...", omittedBytes, omittedLines)
-	} else {
-		base = fmt.Sprintf("... [%d bytes omitted] ...", omittedBytes)
-	}
-	if len(highlights) == 0 || maxMarkerBytes < len(base)+32 {
-		return base
-	}
-	var b strings.Builder
-	if omittedLines > 0 {
-		fmt.Fprintf(&b, "... [%d bytes omitted (%d lines) | missed: ", omittedBytes, omittedLines)
-	} else {
-		fmt.Fprintf(&b, "... [%d bytes omitted | missed: ", omittedBytes)
-	}
-	added := 0
-	for i, h := range highlights {
-		sep := ""
-		if added > 0 {
-			sep = "; "
-		}
-		remNote := ""
-		if rem := len(highlights) - i - 1; rem > 0 {
-			remNote = fmt.Sprintf(" (+%d more)", rem)
-		}
-		if b.Len()+len(sep)+len(h)+len(remNote)+len("] ...") > maxMarkerBytes {
-			if added > 0 {
-				fmt.Fprintf(&b, " (+%d more)", len(highlights)-i)
-			}
-			break
-		}
-		b.WriteString(sep)
-		b.WriteString(h)
-		added++
-	}
-	if added == 0 {
-		return base
-	}
-	b.WriteString("] ...")
-	return b.String()
-}
-
-func (b *boundedBuffer) Render() (stdout string, truncated bool, totalBytes int, shownBytes int, nextOffset int, fullText string) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	totalBytes = b.totalBytes
-	fullStr := b.full.String()
-	if totalBytes <= b.limit && !b.fullOverflow {
-		return fullStr, false, totalBytes, totalBytes, 0, ""
-	}
-	// Preserve exact head-only truncation for small budgets (<512 bytes) where splitting makes no sense.
-	if b.limit < 512 {
-		head := snapHeadPrefix(fullStr, b.limit)
-		return head, true, totalBytes, len(head), len(head), fullStr
-	}
-
-	// Head + tail preservation so trailing summaries/errors are never silently lost.
-	tailBudget := min(max(b.limit/5, 200), 1500)
-	maxMarkerBytes := 56
-	if b.limit >= 1200 {
-		maxMarkerBytes = 320
-	}
-	headBudget := b.limit - tailBudget - maxMarkerBytes - 2
-	if headBudget < 200 {
-		head := snapHeadPrefix(fullStr, b.limit)
-		return head, true, totalBytes, len(head), len(head), fullStr
-	}
-
-	head := snapHeadPrefix(fullStr, headBudget)
-	tailSource := fullStr
-	if b.fullOverflow && len(b.tail) > 0 {
-		tailSource = string(b.tail)
-	}
-	tail := snapTailSuffix(tailSource, tailBudget)
-	if !b.fullOverflow && len(head)+len(tail) >= len(fullStr) {
-		headOnly := snapHeadPrefix(fullStr, b.limit)
-		return headOnly, true, totalBytes, len(headOnly), len(headOnly), fullStr
-	}
-
-	omitted := max(totalBytes-len(head)-len(tail), 0)
-	omittedLines := 0
-	var highlights []string
-	if !b.fullOverflow && len(head) < len(fullStr)-len(tail) {
-		omittedSlice := fullStr[len(head) : len(fullStr)-len(tail)]
-		omittedLines, highlights = summarizeOmittedContent(omittedSlice)
-	}
-	marker := formatOmittedMarker(omitted, omittedLines, highlights, maxMarkerBytes)
-
-	// Reclaim unused marker reserve back into headBudget when possible, staying strictly <= b.limit.
-	if extra := maxMarkerBytes - len(marker); extra >= 64 && !b.fullOverflow {
-		biggerHead := snapHeadPrefix(fullStr, headBudget+extra)
-		if len(biggerHead) > len(head) && len(biggerHead)+len(tail) < len(fullStr) {
-			head = biggerHead
-			omitted = max(totalBytes-len(head)-len(tail), 0)
-			omittedSlice := fullStr[len(head) : len(fullStr)-len(tail)]
-			omittedLines, highlights = summarizeOmittedContent(omittedSlice)
-			marker = formatOmittedMarker(omitted, omittedLines, highlights, min(maxMarkerBytes, b.limit-len(head)-len(tail)-2))
-		}
-	}
-
-	headTrim := strings.TrimRight(head, "\n")
-	tailTrim := strings.TrimLeft(tail, "\n")
-	combined := fmt.Sprintf("%s\n%s\n%s", headTrim, marker, tailTrim)
-	return combined, true, totalBytes, len(head) + len(tail), len(head), fullStr
-}
-
-type origFileSnap struct {
-	existed bool
-	data    []byte
-}
-
-type cachedNetDiff struct {
-	rel         string
-	postBytes   []byte
-	added       int
-	removed     int
-	hasCounts   bool
-	compactDiff string
-	hasCompact  bool
-	fullDiff    string
-	hasFull     bool
 }
 
 type gitDirLayoutMask uint8
@@ -1085,589 +731,6 @@ func (s *sandbox) cleanupTmpDir() {
 	}
 }
 
-func (s *sandbox) readDiskFileBoundedInto(abs string, dst []byte, maxFileBytes int64) ([]byte, error) {
-	f, info, err := safepath.OpenRegularFileReadOnly(abs)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	return s.readOpenFileBoundedInto(f, info, dst, maxFileBytes)
-}
-
-func (s *sandbox) readOpenFileBoundedInto(f *os.File, info os.FileInfo, dst []byte, maxFileBytes int64) ([]byte, error) {
-	remaining := int64(maxReadBytesPerExec)
-	if s.ledger != nil {
-		remaining = s.ledger.remainingReadBytes()
-	}
-	if info.Mode().IsRegular() {
-		if maxFileBytes > 0 && info.Size() > maxFileBytes {
-			return nil, errFileTooLarge
-		}
-		if info.Size() > remaining {
-			return nil, readQuotaExceededError()
-		}
-	}
-
-	readLimit := remaining
-	if maxFileBytes > 0 && maxFileBytes < readLimit {
-		readLimit = maxFileBytes
-	}
-	maxRead := readLimit + 1
-
-	buf := dst[:0]
-	if info.Mode().IsRegular() && info.Size() > 0 {
-		need := int(info.Size()) + 1
-		if int64(need) > maxRead {
-			need = int(maxRead)
-		}
-		if cap(buf) < need {
-			newCap := max(cap(buf)*2, need)
-			if int64(newCap) > maxRead {
-				newCap = int(maxRead)
-			}
-			buf = make([]byte, 0, newCap)
-		}
-	}
-
-	var readErr error
-	for int64(len(buf)) < maxRead {
-		if len(buf) == cap(buf) {
-			newCap := max(cap(buf)*2, 512)
-			if int64(newCap) > maxRead {
-				newCap = int(maxRead)
-			}
-			next := make([]byte, len(buf), newCap)
-			copy(next, buf)
-			buf = next
-		}
-		avail := cap(buf) - len(buf)
-		rem := maxRead - int64(len(buf))
-		if int64(avail) > rem {
-			avail = int(rem)
-		}
-		n, err := f.Read(buf[len(buf) : len(buf)+avail])
-		if n > 0 {
-			buf = buf[:len(buf)+n]
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			readErr = err
-			break
-		}
-	}
-
-	if s.ledger != nil {
-		if qErr := s.ledger.recordReadBytes(int64(len(buf))); qErr != nil {
-			return nil, qErr
-		}
-	} else if int64(len(buf)) > remaining {
-		return nil, readQuotaExceededError()
-	}
-
-	if readErr != nil {
-		return nil, readErr
-	}
-	if int64(len(buf)) > remaining {
-		return nil, readQuotaExceededError()
-	}
-	if maxFileBytes > 0 && int64(len(buf)) > maxFileBytes {
-		return nil, errFileTooLarge
-	}
-	if buf == nil {
-		buf = []byte{}
-	}
-	return buf, nil
-}
-
-func (s *sandbox) readDiskFileForScanInto(abs string, dst []byte, maxFileBytes int64) ([]byte, int64, bool, error) {
-	buf := dst[:0]
-	f, info, err := safepath.OpenRegularFileReadOnly(abs)
-	if err != nil {
-		return buf, 0, false, err
-	}
-	defer f.Close()
-	return s.readReaderForScanInto(f, info.Size(), info.Mode().IsRegular(), buf, maxFileBytes)
-}
-
-func (s *sandbox) readReaderForScanInto(r io.Reader, size int64, isRegular bool, dst []byte, maxFileBytes int64) ([]byte, int64, bool, error) {
-	buf := dst[:0]
-	if isRegular && maxFileBytes > 0 && size > maxFileBytes {
-		return buf, 0, false, errFileTooLarge
-	}
-
-	remaining := int64(maxReadBytesPerExec)
-	if s.ledger != nil {
-		remaining = s.ledger.remainingReadBytes()
-	}
-
-	readLimit := remaining
-	if maxFileBytes > 0 && maxFileBytes < readLimit {
-		readLimit = maxFileBytes
-	}
-
-	var sizeHint int64
-	if isRegular && size > 0 {
-		sizeHint = size
-	}
-
-	buf, bytesRead, isBinary, _, readErr := readStreamForScanInto(r, buf, readLimit, sizeHint, true)
-
-	if s.ledger != nil {
-		if qErr := s.ledger.recordReadBytes(bytesRead); qErr != nil {
-			return buf, bytesRead, false, qErr
-		}
-	} else if bytesRead > remaining {
-		return buf, bytesRead, false, readQuotaExceededError()
-	}
-
-	if readErr != nil {
-		return buf, bytesRead, false, readErr
-	}
-	if isBinary {
-		return buf, bytesRead, true, nil
-	}
-	if bytesRead > remaining {
-		return buf, bytesRead, false, readQuotaExceededError()
-	}
-	if maxFileBytes > 0 && bytesRead > maxFileBytes {
-		return buf, bytesRead, false, errFileTooLarge
-	}
-	if buf == nil {
-		buf = []byte{}
-	}
-	return buf, bytesRead, false, nil
-}
-
-func (s *sandbox) readDiskFileBounded(abs string) ([]byte, error) {
-	return s.readDiskFileBoundedInto(abs, nil, 0)
-}
-
-func (s *sandbox) readFileBytes(abs string) ([]byte, error) {
-	if data, ok := s.staged[abs]; ok {
-		return data, nil
-	}
-	return s.readDiskFileBounded(abs)
-}
-
-const (
-	readSmartMinWindowBytes = 4096
-	readSmartMaxWindowBytes = 16384
-)
-
-func readAtMost(r io.Reader, buf []byte) (int, error) {
-	total := 0
-	for total < len(buf) {
-		n, err := r.Read(buf[total:])
-		if n > 0 {
-			total += n
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return total, nil
-			}
-			return total, err
-		}
-		if n == 0 {
-			return total, nil
-		}
-	}
-	return total, nil
-}
-
-func (s *sandbox) remainingReadQuota() int64 {
-	if s.ledger != nil {
-		return s.ledger.remainingReadBytes()
-	}
-	return maxReadBytesPerExec
-}
-
-func (s *sandbox) chargeReadQuota(n int64) error {
-	if s.ledger != nil {
-		return s.ledger.recordReadBytes(n)
-	}
-	if n > maxReadBytesPerExec {
-		return readQuotaExceededError()
-	}
-	return nil
-}
-
-func (s *sandbox) readSmartBoundedFromOpenFile(f *os.File, rel string, fileSize int64, opts readSmartOptions, shareHint int) (readSmartEntry, error) {
-	budget := shareHint
-	if budget <= 0 || budget > opts.MaxBytes {
-		budget = opts.MaxBytes
-	}
-	windowCap := int64(min(max(budget, readSmartMinWindowBytes), readSmartMaxWindowBytes))
-
-	headCap := windowCap
-	if opts.HeadLines <= 0 {
-		headCap = 0
-	}
-	if headCap > fileSize {
-		headCap = fileSize
-	}
-
-	var headBuf []byte
-	if headCap > 0 {
-		if headCap > s.remainingReadQuota() {
-			return readSmartEntry{}, readQuotaExceededError()
-		}
-		headBuf = make([]byte, headCap)
-		headN, err := readAtMost(f, headBuf)
-		if qErr := s.chargeReadQuota(int64(headN)); qErr != nil {
-			return readSmartEntry{}, qErr
-		}
-		if err != nil {
-			return readSmartEntry{}, err
-		}
-		headBuf = headBuf[:headN]
-		if int64(headN) >= fileSize {
-			return readSmartEntry{Rel: rel, Data: headBuf}, nil
-		}
-	}
-
-	tailCap := windowCap
-	if opts.TailLines <= 0 {
-		tailCap = 0
-	}
-	var tailBuf []byte
-	if tailCap > 0 && int64(len(headBuf)) < fileSize {
-		tailStart := fileSize - tailCap
-		if tailStart <= int64(len(headBuf)) {
-			// Tail window meets or overlaps headBuf; read the remaining bytes once to avoid double-reading.
-			remBytes := fileSize - int64(len(headBuf))
-			if remBytes > s.remainingReadQuota() {
-				return readSmartEntry{}, readQuotaExceededError()
-			}
-			remBuf := make([]byte, remBytes)
-			remN, err := readAtMost(f, remBuf)
-			if qErr := s.chargeReadQuota(int64(remN)); qErr != nil {
-				return readSmartEntry{}, qErr
-			}
-			if err != nil {
-				return readSmartEntry{}, err
-			}
-			full := make([]byte, len(headBuf)+remN)
-			copy(full, headBuf)
-			copy(full[len(headBuf):], remBuf[:remN])
-			return readSmartEntry{Rel: rel, Data: full}, nil
-		}
-
-		if tailCap > s.remainingReadQuota() {
-			return readSmartEntry{}, readQuotaExceededError()
-		}
-		if _, err := f.Seek(tailStart, io.SeekStart); err != nil {
-			return readSmartEntry{}, err
-		}
-		tailBuf = make([]byte, tailCap)
-		tailN, err := readAtMost(f, tailBuf)
-		if qErr := s.chargeReadQuota(int64(tailN)); qErr != nil {
-			return readSmartEntry{}, qErr
-		}
-		if err != nil {
-			return readSmartEntry{}, err
-		}
-		tailBuf = tailBuf[:tailN]
-	}
-
-	return readSmartEntry{
-		Rel:       rel,
-		Bounded:   true,
-		ByteSize:  fileSize,
-		HeadLines: extractBoundedHeadLines(headBuf, opts.HeadLines, int64(len(headBuf)) < fileSize),
-		TailLines: extractBoundedTailLines(tailBuf, true, opts.TailLines),
-	}, nil
-}
-
-func (s *sandbox) readSmartEntry(abs, rel string, opts readSmartOptions, shareHint int) (readSmartEntry, error) {
-	if data, ok := s.staged[abs]; ok {
-		return readSmartEntry{Rel: rel, Data: data}, nil
-	}
-	f, info, err := safepath.OpenRegularFileReadOnly(abs)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) && opts.Optional {
-			return readSmartEntry{Rel: rel, Missing: true}, nil
-		}
-		return readSmartEntry{}, err
-	}
-	defer f.Close()
-
-	needsSymbols := opts.Symbols && supportsSymbolExtraction(rel)
-	if !needsSymbols && info.Size() > int64(opts.MaxBytes) {
-		return s.readSmartBoundedFromOpenFile(f, rel, info.Size(), opts, shareHint)
-	}
-
-	data, err := s.readOpenFileBoundedInto(f, info, nil, 0)
-	if err != nil {
-		return readSmartEntry{}, err
-	}
-	return readSmartEntry{Rel: rel, Data: data}, nil
-}
-
-func (s *sandbox) readSmartEntryMetadataOnly(abs, rel string, opts readSmartOptions) (readSmartEntry, error) {
-	if data, ok := s.staged[abs]; ok {
-		return readSmartEntry{Rel: rel, Bounded: true, ByteSize: int64(len(data))}, nil
-	}
-	f, info, err := safepath.OpenRegularFileReadOnly(abs)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) && opts.Optional {
-			return readSmartEntry{Rel: rel, Missing: true}, nil
-		}
-		return readSmartEntry{}, err
-	}
-	_ = f.Close()
-	return readSmartEntry{Rel: rel, Bounded: true, ByteSize: info.Size()}, nil
-}
-
-func prepareSmartEntryWithSymbols(entry readSmartEntry, opts readSmartOptions, shareHint int) readSmartEntry {
-	if !opts.Symbols || entry.Missing || entry.Bounded || !supportsSymbolExtraction(entry.Rel) {
-		return entry
-	}
-	lineCount := bytes.Count(entry.Data, []byte{'\n'}) + 1
-	if lineCount <= opts.MaxLines {
-		hdrLen := len(fmt.Sprintf("=== %s (%d lines, %d bytes) ===\n", entry.Rel, lineCount, len(entry.Data)))
-		fullBytes := hdrLen + numberedLinesByteLen(len(entry.Data), lineCount) + 1
-		if fullBytes <= shareHint {
-			return entry
-		}
-	}
-	text := string(entry.Data)
-	lines := strings.Split(text, "\n")
-	entry.Lines = lines
-	entry.Symbols = extractSymbolsWithText(entry.Rel, text, lines)
-	entry.SymbolsReady = true
-	return entry
-}
-
-func recordFirstErrIdx(firstErr *atomic.Int64, idx int) {
-	target := int64(idx)
-	for {
-		cur := firstErr.Load()
-		if cur <= target {
-			return
-		}
-		if firstErr.CompareAndSwap(cur, target) {
-			return
-		}
-	}
-}
-
-func (s *sandbox) readSmartFiles(paths []string, opts readSmartOptions) (string, error) {
-	opts = normalizeReadSmartOptions(opts)
-	n := len(paths)
-	if n == 0 {
-		return "", nil
-	}
-	baseCtx := s.ctx
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
-	if err := baseCtx.Err(); err != nil {
-		return "", err
-	}
-
-	shareHint := opts.MaxBytes
-	if n > 1 {
-		shareHint = min(max(opts.MaxBytes/n, 400), opts.MaxBytes)
-	}
-
-	prep := make([]readSmartPrepared, n)
-	allSmall := true
-	totalFullBytes := 0
-	formattedIdx := 0
-	remaining := opts.MaxBytes
-	var out strings.Builder
-
-	flushFormatted := func(upto int) {
-		if allSmall && totalFullBytes <= opts.MaxBytes {
-			return
-		}
-		for formattedIdx < upto {
-			p := prep[formattedIdx]
-			if p.entry.Missing {
-				remaining -= appendReadSmartSection(&out, p, 0, opts)
-			} else {
-				share := computeReadSmartShare(remaining, n, formattedIdx)
-				remaining -= appendReadSmartSection(&out, p, share, opts)
-			}
-			prep[formattedIdx] = readSmartPrepared{}
-			formattedIdx++
-		}
-	}
-
-	if n <= 4 {
-		for i, p := range paths {
-			if err := baseCtx.Err(); err != nil {
-				return "", err
-			}
-			abs, rel, err := s.resolvePath(p)
-			if err != nil {
-				return "", err
-			}
-			var entry readSmartEntry
-			if (!allSmall || totalFullBytes > opts.MaxBytes) && remaining <= 0 {
-				entry, err = s.readSmartEntryMetadataOnly(abs, rel, opts)
-			} else {
-				entry, err = s.readSmartEntry(abs, rel, opts, shareHint)
-			}
-			if err != nil {
-				return "", err
-			}
-			pe, fullBytes := prepareReadSmartEntry(entry, opts)
-			if !pe.isSmall {
-				allSmall = false
-			}
-			prep[i] = pe
-			totalFullBytes += fullBytes
-			flushFormatted(i + 1)
-		}
-		if allSmall && totalFullBytes <= opts.MaxBytes {
-			return formatReadSmartFull(prep, totalFullBytes), nil
-		}
-		return strings.TrimRight(out.String(), "\n"), nil
-	}
-
-	entries := make([]readSmartEntry, n)
-	errs := make([]error, n)
-	done := make([]bool, n)
-
-	runRange := func(start, end int, metadataOnly bool) error {
-		waveLen := end - start
-		if waveLen <= 0 {
-			return nil
-		}
-		waveCtx, cancelWave := context.WithCancel(baseCtx)
-		defer cancelWave()
-
-		var firstErr atomic.Int64
-		firstErr.Store(int64(end))
-
-		runParallelWaves(waveCtx, waveLen, 0, func(_, offset int) int {
-			idx := start + offset
-			if waveCtx.Err() != nil || int64(idx) >= firstErr.Load() {
-				return 0
-			}
-			abs, rel, err := s.resolvePath(paths[idx])
-			if err != nil {
-				errs[idx] = err
-				done[idx] = true
-				recordFirstErrIdx(&firstErr, idx)
-				if idx == start {
-					cancelWave()
-				}
-				return 0
-			}
-			var entry readSmartEntry
-			if metadataOnly {
-				entry, err = s.readSmartEntryMetadataOnly(abs, rel, opts)
-			} else {
-				entry, err = s.readSmartEntry(abs, rel, opts, shareHint)
-				if err == nil {
-					entry = prepareSmartEntryWithSymbols(entry, opts, shareHint)
-				}
-			}
-			if err != nil {
-				errs[idx] = err
-				done[idx] = true
-				recordFirstErrIdx(&firstErr, idx)
-				if idx == start {
-					cancelWave()
-				}
-				return 0
-			}
-			entries[idx] = entry
-			done[idx] = true
-			return 1
-		})
-
-		for i := start; i < end; i++ {
-			if errs[i] != nil {
-				return errs[i]
-			}
-			if !done[i] {
-				if err := baseCtx.Err(); err != nil {
-					return err
-				}
-				return context.Canceled
-			}
-		}
-		return nil
-	}
-
-	workers := min(max(runtime.NumCPU(), 2), maxWaveWorkers, n)
-	waveSize := workers
-	maxWave := workers * 4
-
-	for start := 0; start < n; {
-		if (!allSmall || totalFullBytes > opts.MaxBytes) && remaining <= 0 {
-			if err := runRange(start, n, true); err != nil {
-				return "", err
-			}
-			for i := start; i < n; i++ {
-				pe, fullBytes := prepareReadSmartEntry(entries[i], opts)
-				entries[i] = readSmartEntry{}
-				if !pe.isSmall {
-					allSmall = false
-				}
-				prep[i] = pe
-				totalFullBytes += fullBytes
-			}
-			flushFormatted(n)
-			break
-		}
-
-		curWave := waveSize
-		if !allSmall || totalFullBytes > opts.MaxBytes {
-			estFiles := max(remaining/400+1, workers)
-			if curWave > estFiles {
-				curWave = estFiles
-			}
-		}
-		end := min(start+curWave, n)
-		if err := runRange(start, end, false); err != nil {
-			return "", err
-		}
-		for i := start; i < end; i++ {
-			pe, fullBytes := prepareReadSmartEntry(entries[i], opts)
-			entries[i] = readSmartEntry{}
-			if !pe.isSmall {
-				allSmall = false
-			}
-			prep[i] = pe
-			totalFullBytes += fullBytes
-		}
-		flushFormatted(end)
-
-		start = end
-		if waveSize < maxWave {
-			waveSize = min(waveSize*2, maxWave)
-		}
-	}
-
-	if allSmall && totalFullBytes <= opts.MaxBytes {
-		return formatReadSmartFull(prep, totalFullBytes), nil
-	}
-	return strings.TrimRight(out.String(), "\n"), nil
-}
-
-func (s *sandbox) recordOriginal(abs, rel string) error {
-	if _, exists := s.originals[abs]; exists {
-		return nil
-	}
-	data, err := s.readDiskFileBounded(abs)
-	if err == nil {
-		s.originals[abs] = origFileSnap{existed: true, data: data}
-	} else if errors.Is(err, os.ErrNotExist) {
-		s.originals[abs] = origFileSnap{existed: false}
-	} else {
-		return err
-	}
-	s.originalOrder = append(s.originalOrder, rel)
-	s.absByRel[rel] = abs
-	return nil
-}
-
 func isGitMetadataPath(rel string) bool {
 	cleaned := strings.TrimPrefix(filepath.ToSlash(rel), "./")
 	for _, seg := range strings.Split(cleaned, "/") {
@@ -2255,1285 +1318,6 @@ func (s *sandbox) isBareGitMetadataWriteWithData(abs string, pendingData []byte)
 		}
 		dir = parent
 	}
-}
-
-func (s *sandbox) checkWriteAllowed(abs, rel string) error {
-	return s.checkWriteAllowedData(abs, rel, nil)
-}
-
-func (s *sandbox) checkWriteAllowedData(abs, rel string, pendingData []byte) error {
-	if s.readOnly {
-		return errors.New("write operations are disabled in read-only mode (code_read)")
-	}
-	if !s.allowShell && (isGitMetadataPath(rel) || isGitMetadataPath(abs) || s.isBareGitMetadataWriteWithData(abs, pendingData)) {
-		display := rel
-		if display == "" || (!isGitMetadataPath(rel) && isGitMetadataPath(abs) && abs != "") {
-			display = abs
-		}
-		return fmt.Errorf("writing to %q is blocked when shell execution is disabled (allowShell=false)", display)
-	}
-	return nil
-}
-
-func (s *sandbox) invalidateDirCachePath(path string) {
-	s.dirCache.Invalidate(path)
-}
-
-func (s *sandbox) invalidateCommittedData() {
-	s.committedData = nil
-	s.gitValidationCache = nil
-	s.invalidateGlobalGitValidationCache()
-	s.closeZipCache()
-	s.dirCache.Clear()
-}
-
-func (s *sandbox) disableCommittedData() {
-	s.committedDataDisabled = true
-	s.committedData = nil
-	s.gitValidationCacheDisabled = true
-	s.gitValidationCache = nil
-	s.invalidateGlobalGitValidationCache()
-	s.closeZipCache()
-	s.dirCache.Disable()
-}
-
-func (s *sandbox) writeContainedFile(abs string, data []byte) error {
-	resolvedAbs, resolvedRel, err := s.resolvePath(abs)
-	if err != nil {
-		return err
-	}
-	if err := s.checkWriteAllowedData(resolvedAbs, resolvedRel, data); err != nil {
-		return err
-	}
-	return s.writeResolvedFile(resolvedAbs, data)
-}
-
-func (s *sandbox) writeResolvedFile(resolvedAbs string, data []byte) error {
-	err := os.WriteFile(resolvedAbs, data, 0644)
-	if err == nil {
-		s.invalidateCommonDirCacheForPath(resolvedAbs)
-		s.invalidateZipCachePath(resolvedAbs)
-		s.gitValidationCache = nil
-		s.invalidateGlobalGitValidationCache(filepath.Dir(resolvedAbs))
-		return nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	parentDir := filepath.Dir(resolvedAbs)
-	if err := os.MkdirAll(parentDir, 0755); err != nil {
-		return err
-	}
-	s.invalidateDirCachePath(parentDir)
-	var resolvedRel string
-	resolvedAbs, resolvedRel, err = s.resolvePath(resolvedAbs)
-	if err != nil {
-		return err
-	}
-	if err := s.checkWriteAllowedData(resolvedAbs, resolvedRel, data); err != nil {
-		return err
-	}
-	if err := os.WriteFile(resolvedAbs, data, 0644); err != nil {
-		return err
-	}
-	s.invalidateCommonDirCacheForPath(resolvedAbs)
-	s.invalidateZipCachePath(resolvedAbs)
-	s.gitValidationCache = nil
-	s.invalidateGlobalGitValidationCache(filepath.Dir(resolvedAbs))
-	return nil
-}
-
-// stageWriteResolved stages or writes a file whose path was already resolved and
-// checked for write permission in the current synchronous host call.
-// When hasOrig is true, origData is stored directly as the original snapshot if
-// abs has not been recorded yet, avoiding a redundant disk read and copy.
-// Callers must pass a fresh, unmutated data slice.
-func (s *sandbox) stageWriteResolved(abs, rel string, data []byte, origData []byte, hasOrig bool) error {
-	if _, exists := s.originals[abs]; !exists {
-		if hasOrig {
-			s.originals[abs] = origFileSnap{existed: true, data: origData}
-			s.originalOrder = append(s.originalOrder, rel)
-			s.absByRel[rel] = abs
-		} else if err := s.recordOriginal(abs, rel); err != nil {
-			return err
-		}
-	}
-	delete(s.netDiffCache, abs)
-	if s.dryRun || s.atomic {
-		_, exists := s.staged[abs]
-		if !exists {
-			s.stagedOrder = append(s.stagedOrder, abs)
-		}
-		s.staged[abs] = data
-		s.indexStagedPath(abs, data, !exists)
-		return nil
-	}
-	if err := s.checkWriteAllowedData(abs, rel, data); err != nil {
-		return err
-	}
-	if err := s.writeResolvedFile(abs, data); err != nil {
-		return err
-	}
-	s.committedOnDisk[abs] = true
-	s.indexCommittedPath(abs)
-	if !s.committedDataDisabled {
-		if s.committedData == nil {
-			s.committedData = make(map[string][]byte)
-		}
-		s.committedData[abs] = data
-	}
-	return nil
-}
-
-func (s *sandbox) commitStaged() error {
-	if s.dryRun || len(s.stagedOrder) == 0 {
-		return nil
-	}
-	// Clear cached parent directories before re-verifying staged paths so any
-	// external directory-to-symlink swap between stage and commit is caught.
-	s.dirCache.Clear()
-	type stagedCommit struct {
-		origAbs     string
-		resolvedAbs string
-		data        []byte
-	}
-	entries := make([]stagedCommit, 0, len(s.stagedOrder))
-	// Pre-flight validate all staged paths before writing anything to disk
-	// so atomic commits cannot partially materialize a bare Git repository.
-	for _, abs := range s.stagedOrder {
-		resolvedAbs, resolvedRel, err := s.resolvePath(abs)
-		if err != nil {
-			return err
-		}
-		if err := s.checkWriteAllowed(resolvedAbs, resolvedRel); err != nil {
-			return err
-		}
-		entries = append(entries, stagedCommit{
-			origAbs:     abs,
-			resolvedAbs: resolvedAbs,
-			data:        s.staged[abs],
-		})
-	}
-	if !s.committedDataDisabled && s.committedData == nil {
-		s.committedData = make(map[string][]byte, len(entries))
-	}
-	for _, entry := range entries {
-		if err := s.writeResolvedFile(entry.resolvedAbs, entry.data); err != nil {
-			return err
-		}
-		s.committedOnDisk[entry.origAbs] = true
-		s.indexCommittedPath(entry.origAbs)
-		if !s.committedDataDisabled {
-			s.committedData[entry.origAbs] = entry.data
-		}
-	}
-	s.staged = make(map[string][]byte)
-	s.stagedOrder = nil
-	s.stagedCommonDirs = nil
-	return nil
-}
-
-func (s *sandbox) revertAll() (int, error) {
-	reverted := len(s.originalOrder)
-	var firstErr error
-	if !s.dryRun {
-		// Clear cached parent directories before re-verifying reverted paths so
-		// any directory-to-symlink swap prior to revert is caught.
-		s.dirCache.Clear()
-		for _, rel := range s.originalOrder {
-			abs := s.absByRel[rel]
-			if !s.committedOnDisk[abs] {
-				continue
-			}
-			orig := s.originals[abs]
-			if orig.existed {
-				if err := s.writeContainedFile(abs, orig.data); err != nil && firstErr == nil {
-					firstErr = err
-				}
-			} else {
-				resolvedAbs, resolvedRel, rerr := s.resolvePath(abs)
-				if rerr != nil {
-					if firstErr == nil {
-						firstErr = rerr
-					}
-					continue
-				}
-				if cerr := s.checkWriteAllowed(resolvedAbs, resolvedRel); cerr != nil {
-					if firstErr == nil {
-						firstErr = cerr
-					}
-					continue
-				}
-				if err := os.Remove(resolvedAbs); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
-					firstErr = err
-				} else {
-					s.invalidateDirCachePath(resolvedAbs)
-					s.invalidateCommonDirCacheForPath(resolvedAbs)
-				}
-			}
-		}
-	}
-	s.staged = make(map[string][]byte)
-	s.stagedOrder = nil
-	s.stagedOrCommittedLayout = nil
-	s.stagedCommonDirs = nil
-	s.committedCommonDirs = nil
-	s.commonDirDiskCache = nil
-	s.workspaceCommonDirs = nil
-	s.invalidateGlobalWorkspaceCommonDirCache()
-	s.originals = make(map[string]origFileSnap)
-	s.originalOrder = nil
-	s.absByRel = make(map[string]string)
-	s.committedOnDisk = make(map[string]bool)
-	s.invalidateCommittedData()
-	s.netDiffCache = make(map[string]cachedNetDiff)
-	s.diffBytes = 0
-	return reverted, firstErr
-}
-
-const (
-	maxSyntaxCheckWarnings   = 10
-	maxSyntaxCheckFiles      = 20
-	maxSyntaxCheckFileBytes  = 1024 * 1024     // 1 MiB per file
-	maxSyntaxCheckTotalBytes = 2 * 1024 * 1024 // 2 MiB per turn
-)
-
-func isSyntaxCheckEligible(rel string, data []byte) bool {
-	if len(data) == 0 || len(data) > maxSyntaxCheckFileBytes {
-		return false
-	}
-	switch strings.ToLower(filepath.Ext(rel)) {
-	case ".go", ".json":
-		return true
-	default:
-		return false
-	}
-}
-
-func checkEditedFileSyntax(rel string, data []byte) string {
-	if len(data) == 0 || len(data) > maxSyntaxCheckFileBytes {
-		return ""
-	}
-	ext := strings.ToLower(filepath.Ext(rel))
-	switch ext {
-	case ".go":
-		fset := token.NewFileSet()
-		_, err := parser.ParseFile(fset, rel, data, parser.SkipObjectResolution)
-		if err == nil {
-			return ""
-		}
-		msg := strings.TrimSpace(err.Error())
-		if nl := strings.IndexByte(msg, '\n'); nl >= 0 {
-			msg = msg[:nl]
-		}
-		if len(msg) > 180 {
-			msg = trimUTF8Prefix(msg, 177) + "..."
-		}
-		lower := strings.ToLower(msg)
-		if strings.Contains(lower, "string literal not terminated") || strings.Contains(lower, "newline in string") || strings.Contains(lower, "illegal character") {
-			msg += " (hint: in JS template literals, escape \\n as \\\\n or use String.raw)"
-		}
-		return msg
-	case ".json":
-		if json.Valid(data) {
-			return ""
-		}
-		var sink any
-		if err := json.Unmarshal(data, &sink); err != nil {
-			msg := strings.TrimSpace(err.Error())
-			if len(msg) > 160 {
-				msg = trimUTF8Prefix(msg, 157) + "..."
-			}
-			return fmt.Sprintf("%s: invalid JSON: %s", rel, msg)
-		}
-		return fmt.Sprintf("%s: invalid JSON", rel)
-	default:
-		return ""
-	}
-}
-
-// computeNetDiffs produces one clean net diff per modified file (original disk content vs final content).
-func (s *sandbox) computeNetDiffs(committedOnly bool) (edited []string, diffs []string) {
-	s.diffBytes = 0
-	s.syntaxWarnings = nil
-	omittedFiles := 0
-	syntaxFilesChecked := 0
-	syntaxBytesChecked := 0
-	syntaxBudgetExhausted := false
-	for _, rel := range s.originalOrder {
-		abs := s.absByRel[rel]
-		if committedOnly && !s.committedOnDisk[abs] {
-			continue
-		}
-		orig := s.originals[abs]
-		var curBytes []byte
-		var readErr error
-		if !committedOnly {
-			if stData, ok := s.staged[abs]; ok {
-				curBytes = stData
-			} else if cmData, ok := s.committedData[abs]; ok {
-				curBytes = cmData
-			} else {
-				curBytes, readErr = s.readDiskFileBounded(abs)
-			}
-		} else if cmData, ok := s.committedData[abs]; ok {
-			curBytes = cmData
-		} else {
-			curBytes, readErr = s.readDiskFileBounded(abs)
-		}
-		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
-			edited = append(edited, rel)
-			if s.diffMode != "none" {
-				if len(diffs) < 20 {
-					diffs = append(diffs, fmt.Sprintf("--- %s (diff skipped: %v)", rel, readErr))
-				} else {
-					omittedFiles++
-				}
-			}
-			continue
-		}
-		if orig.existed && bytes.Equal(orig.data, curBytes) {
-			continue
-		}
-		edited = append(edited, rel)
-		if s.diffMode != "none" && !syntaxBudgetExhausted &&
-			len(s.syntaxWarnings) < maxSyntaxCheckWarnings &&
-			syntaxFilesChecked < maxSyntaxCheckFiles &&
-			isSyntaxCheckEligible(rel, curBytes) {
-			if syntaxBytesChecked+len(curBytes) > maxSyntaxCheckTotalBytes {
-				syntaxBudgetExhausted = true
-			} else {
-				syntaxFilesChecked++
-				syntaxBytesChecked += len(curBytes)
-				if warn := checkEditedFileSyntax(rel, curBytes); warn != "" {
-					s.syntaxWarnings = append(s.syntaxWarnings, warn)
-				}
-			}
-		}
-		if len(diffs) < 20 {
-			if d := s.formatNetDiff(abs, rel, orig.data, curBytes); d != "" {
-				diffs = append(diffs, d)
-			}
-		} else {
-			omittedFiles++
-		}
-	}
-	if omittedFiles > 0 {
-		diffs = append(diffs, fmt.Sprintf("... (+%d more edited files omitted from diffs)", omittedFiles))
-	}
-	return edited, diffs
-}
-
-func normalizeDiffMode(raw string, dryRun bool) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "none", "stat", "compact", "full", "auto":
-		return strings.ToLower(strings.TrimSpace(raw))
-	default:
-		if dryRun {
-			return "compact"
-		}
-		return "auto"
-	}
-}
-
-func (s *sandbox) formatDiff(rel, oldText, newText string) string {
-	return s.formatDiffWithCache("", rel, oldText, newText, nil, false)
-}
-
-func (s *sandbox) putNetDiffCache(abs string, entry cachedNetDiff) {
-	if s.netDiffCache == nil {
-		s.netDiffCache = make(map[string]cachedNetDiff)
-	}
-	s.netDiffCache[abs] = entry
-}
-
-// formatDiffForEdit formats a diff for fs.edit / fs.editLines and caches the result
-// for computeNetDiffs when the pre-edit bytes match the recorded original file.
-func (s *sandbox) formatDiffForEdit(abs, rel string, oldBytes []byte, oldText string, newBytes []byte, newText string) string {
-	orig, hasOrig := s.originals[abs]
-	canCache := hasOrig && bytes.Equal(oldBytes, orig.data)
-	return s.formatDiffWithCache(abs, rel, oldText, newText, newBytes, canCache)
-}
-
-func (s *sandbox) formatDiffWithCache(abs, rel, oldText, newText string, newBytes []byte, canCache bool) string {
-	switch s.diffMode {
-	case "none":
-		return ""
-	case "stat":
-		added, removed := diffStats(oldText, newText)
-		if canCache {
-			s.putNetDiffCache(abs, cachedNetDiff{
-				rel:       rel,
-				postBytes: newBytes,
-				added:     added,
-				removed:   removed,
-				hasCounts: true,
-			})
-		}
-		return formatDiffStat(rel, added, removed)
-	case "compact":
-		d := makeSimpleDiff(rel, oldText, newText, 20)
-		if canCache {
-			s.putNetDiffCache(abs, cachedNetDiff{
-				rel:         rel,
-				postBytes:   newBytes,
-				compactDiff: d,
-				hasCompact:  true,
-			})
-		}
-		return d
-	case "full":
-		d := makeSimpleDiff(rel, oldText, newText, 60)
-		if canCache {
-			s.putNetDiffCache(abs, cachedNetDiff{
-				rel:       rel,
-				postBytes: newBytes,
-				fullDiff:  d,
-				hasFull:   true,
-			})
-		}
-		return d
-	default: // "auto": compact ±3-line diff for small edits while within inline budget, else stat
-		if oldText == newText {
-			return ""
-		}
-		maxTraceD := 25
-		if s.diffBytes >= 2600 {
-			maxTraceD = 0
-		}
-		res := myersLineDiffWithLimit(strings.Split(oldText, "\n"), strings.Split(newText, "\n"), maxTraceD)
-		if res.added+res.removed <= 25 && s.diffBytes < 2600 && res.hasOps {
-			d := formatSimpleDiffFromOps(rel, res.ops, 20)
-			if canCache {
-				s.putNetDiffCache(abs, cachedNetDiff{
-					rel:         rel,
-					postBytes:   newBytes,
-					added:       res.added,
-					removed:     res.removed,
-					hasCounts:   true,
-					compactDiff: d,
-					hasCompact:  true,
-				})
-			}
-			if s.diffBytes+len(d) <= 3200 {
-				s.diffBytes += len(d)
-				return d
-			}
-			st := formatDiffStat(rel, res.added, res.removed)
-			s.diffBytes += len(st)
-			return st
-		}
-		if canCache {
-			s.putNetDiffCache(abs, cachedNetDiff{
-				rel:       rel,
-				postBytes: newBytes,
-				added:     res.added,
-				removed:   res.removed,
-				hasCounts: true,
-			})
-		}
-		st := formatDiffStat(rel, res.added, res.removed)
-		s.diffBytes += len(st)
-		return st
-	}
-}
-
-// formatNetDiff returns the net diff for computeNetDiffs, reusing netDiffCache when
-// post-edit content matches and the cached representation satisfies current budget rules.
-func (s *sandbox) formatNetDiff(abs, rel string, origBytes, curBytes []byte) string {
-	if s.diffMode == "none" {
-		return ""
-	}
-	if entry, ok := s.netDiffCache[abs]; ok && entry.rel == rel && bytes.Equal(entry.postBytes, curBytes) {
-		switch s.diffMode {
-		case "stat":
-			if entry.hasCounts {
-				return formatDiffStat(rel, entry.added, entry.removed)
-			}
-		case "compact":
-			if entry.hasCompact {
-				return entry.compactDiff
-			}
-		case "full":
-			if entry.hasFull {
-				return entry.fullDiff
-			}
-		default: // "auto"
-			if entry.hasCounts {
-				if entry.added+entry.removed <= 25 && s.diffBytes < 2600 {
-					if entry.hasCompact {
-						d := entry.compactDiff
-						if s.diffBytes+len(d) <= 3200 {
-							s.diffBytes += len(d)
-							return d
-						}
-						st := formatDiffStat(rel, entry.added, entry.removed)
-						s.diffBytes += len(st)
-						return st
-					}
-					// Cached entry only has counts (e.g. fs.edit ran with diffBytes >= 2600),
-					// while computeNetDiffs has budget for a compact diff; recompute below.
-				} else {
-					st := formatDiffStat(rel, entry.added, entry.removed)
-					s.diffBytes += len(st)
-					return st
-				}
-			}
-		}
-	}
-	return s.formatDiff(rel, string(origBytes), string(curBytes))
-}
-
-// validateFilesMapPath rejects mis-serialized or malformed keys in the top-level
-// code_exec `files` map (e.g. literal double quotes emitted by tool-call serializers
-// around keys containing '/', control characters, or empty/whitespace-only keys).
-func validateFilesMapPath(relPath string) error {
-	if strings.TrimSpace(relPath) == "" {
-		return errors.New("empty path is not allowed")
-	}
-	for _, r := range relPath {
-		if r == '"' {
-			return errors.New(`path contains literal double quote '"' (likely a mis-serialized map key; pass raw contents via simple vars keys like vars.a + fs.write("path/to/file", vars.a) instead)`)
-		}
-		if unicode.IsControl(r) {
-			return fmt.Errorf("path contains control character %U", r)
-		}
-	}
-	return nil
-}
-
-func (s *sandbox) resolvePath(rel string) (string, string, error) {
-	if s.resolveHook != nil {
-		s.resolveHook()
-	}
-	if rel == "" {
-		rel = "."
-	}
-	var target string
-	if filepath.IsAbs(rel) {
-		target = filepath.Clean(rel)
-	} else {
-		target = filepath.Clean(filepath.Join(s.root, rel))
-	}
-	// Resolve symlinks on root (using cached realRoot when already canonicalized) and fail closed.
-	realRoot := s.realRoot
-	if realRoot == "" {
-		var err error
-		realRoot, err = filepath.EvalSymlinks(s.root)
-		if err != nil {
-			return "", "", fmt.Errorf("failed to resolve workspace root %q: %w", s.root, err)
-		}
-	}
-	checkPath, err := safepath.ResolveCanonicalPathWithCache(realRoot, target, &s.dirCache)
-	if err != nil {
-		return "", "", fmt.Errorf("failed to resolve path %q: %w", rel, err)
-	}
-
-	relOut, ok := safepath.RelWithinRoot(realRoot, checkPath)
-	if !ok {
-		return "", "", fmt.Errorf("path %q escapes workspace root %q", rel, s.root)
-	}
-	return checkPath, filepath.ToSlash(relOut), nil
-}
-
-// globKind identifies the specialized fast-path matcher selected by compileGlob.
-type globKind uint8
-
-const (
-	globKindNone globKind = iota
-	globKindMatchAll
-	globKindExact                  // relPath == a
-	globKindPrefix                 // strings.HasPrefix(relPath, a)
-	globKindSuffix                 // strings.HasSuffix(relPath, a)
-	globKindPathSuffix             // matchPathSuffix(relPath, a)
-	globKindAnySegment             // strings.HasPrefix(relPath, a) || strings.Contains(relPath, b)
-	globKindPrefixSingleStarSuffix // prefix + [^/]* + suffix
-	globKindPrefixAnySuffix        // prefix + .* + suffix
-	globKindPrefixPathSuffix       // prefix + (?:.*/)? + suffix
-	globKindSuffixSet              // any s in list: strings.HasSuffix(relPath, s)
-	globKindExactSet               // any s in list: relPath == s
-	globKindMulti                  // any m in sub: m.matchNormalized(relPath)
-	globKindRegex                  // re != nil && re.MatchString(relPath)
-)
-
-const maxGlobBraceExpansion = 16
-
-type globMatcher struct {
-	kind globKind
-	a    string
-	b    string
-}
-
-func normalizeGlobPath(p string) string {
-	return filepath.ToSlash(strings.TrimPrefix(p, "./"))
-}
-
-func matchPathSuffix(path, suffix string) bool {
-	if !strings.HasSuffix(path, suffix) {
-		return false
-	}
-	return len(path) == len(suffix) || path[len(path)-len(suffix)-1] == '/'
-}
-
-func (m globMatcher) matchNormalized(relPath string) bool {
-	switch m.kind {
-	case globKindMatchAll:
-		return true
-	case globKindExact:
-		return relPath == m.a
-	case globKindPrefix:
-		return strings.HasPrefix(relPath, m.a)
-	case globKindSuffix:
-		return strings.HasSuffix(relPath, m.a)
-	case globKindPathSuffix:
-		return matchPathSuffix(relPath, m.a)
-	case globKindAnySegment:
-		return strings.HasPrefix(relPath, m.a) || strings.Contains(relPath, m.b)
-	case globKindPrefixSingleStarSuffix:
-		return len(relPath) >= len(m.a)+len(m.b) &&
-			strings.HasPrefix(relPath, m.a) &&
-			strings.HasSuffix(relPath, m.b) &&
-			strings.IndexByte(relPath[len(m.a):len(relPath)-len(m.b)], '/') < 0
-	case globKindPrefixAnySuffix:
-		return len(relPath) >= len(m.a)+len(m.b) &&
-			strings.HasPrefix(relPath, m.a) &&
-			strings.HasSuffix(relPath, m.b)
-	case globKindPrefixPathSuffix:
-		return strings.HasPrefix(relPath, m.a) && matchPathSuffix(relPath[len(m.a):], m.b)
-	default:
-		return false
-	}
-}
-
-// expandSimpleBraces expands non-nested, balanced {a,b} brace groups into
-// candidate patterns when the expanded count stays within maxExpanded and
-// expansion cannot alter wildcard tokenization.
-func expandSimpleBraces(pattern string, maxExpanded int) ([]string, bool) {
-	if maxExpanded <= 0 {
-		return nil, false
-	}
-	results := []string{""}
-	i := 0
-	for i < len(pattern) {
-		openIdx := strings.IndexByte(pattern[i:], '{')
-		closeBeforeOpen := strings.IndexByte(pattern[i:], '}')
-		if closeBeforeOpen >= 0 && (openIdx < 0 || closeBeforeOpen < openIdx) {
-			return nil, false
-		}
-		if openIdx < 0 {
-			tail := pattern[i:]
-			for j := range results {
-				results[j] += tail
-			}
-			break
-		}
-		openPos := i + openIdx
-		prefix := pattern[i:openPos]
-		closeIdx := strings.IndexByte(pattern[openPos+1:], '}')
-		if closeIdx < 0 {
-			return nil, false
-		}
-		closePos := openPos + 1 + closeIdx
-		body := pattern[openPos+1 : closePos]
-		if strings.IndexByte(body, '{') >= 0 {
-			return nil, false
-		}
-		alts := strings.Split(body, ",")
-		if len(results)*len(alts) > maxExpanded {
-			return nil, false
-		}
-		prevIsStar := openPos > 0 && pattern[openPos-1] == '*'
-		nextIsStarOrSlash := closePos+1 < len(pattern) && (pattern[closePos+1] == '*' || pattern[closePos+1] == '/')
-		for _, alt := range alts {
-			if strings.ContainsAny(alt, "*?/") {
-				return nil, false
-			}
-			if alt == "" && (prevIsStar || nextIsStarOrSlash) {
-				return nil, false
-			}
-		}
-		next := make([]string, 0, len(results)*len(alts))
-		for _, r := range results {
-			base := r + prefix
-			for _, alt := range alts {
-				next = append(next, base+alt)
-			}
-		}
-		results = next
-		i = closePos + 1
-	}
-	return results, true
-}
-
-// classifySimpleGlob maps a normalized pattern containing no ?, {, or }
-// into a specialized allocation-free globMatcher.
-func classifySimpleGlob(p string) (globMatcher, bool) {
-	if p == "" || p == "*" || p == "**" || p == "**/*" {
-		return globMatcher{kind: globKindMatchAll}, true
-	}
-	firstStar := strings.IndexByte(p, '*')
-	if firstStar < 0 {
-		return globMatcher{kind: globKindExact, a: p}, true
-	}
-	// Check for **/
-	if firstStar+2 < len(p) && p[firstStar+1] == '*' && p[firstStar+2] == '/' {
-		prefix := p[:firstStar]
-		rest := p[firstStar+3:]
-		if strings.IndexByte(rest, '*') < 0 {
-			if prefix == "" {
-				return globMatcher{kind: globKindPathSuffix, a: rest}, true
-			}
-			return globMatcher{kind: globKindPrefixPathSuffix, a: prefix, b: rest}, true
-		}
-		if rest[0] == '*' && strings.IndexByte(rest[1:], '*') < 0 {
-			suffix := rest[1:]
-			if prefix == "" && suffix == "" {
-				return globMatcher{kind: globKindMatchAll}, true
-			}
-			if prefix == "" {
-				return globMatcher{kind: globKindSuffix, a: suffix}, true
-			}
-			if suffix == "" {
-				return globMatcher{kind: globKindPrefix, a: prefix}, true
-			}
-			return globMatcher{kind: globKindPrefixAnySuffix, a: prefix, b: suffix}, true
-		}
-		if prefix == "" {
-			if mid, ok := strings.CutSuffix(rest, "/**/*"); ok && mid != "" && strings.IndexByte(mid, '*') < 0 {
-				return globMatcher{kind: globKindAnySegment, a: mid + "/", b: "/" + mid + "/"}, true
-			}
-			if mid, ok := strings.CutSuffix(rest, "/**"); ok && mid != "" && strings.IndexByte(mid, '*') < 0 {
-				return globMatcher{kind: globKindAnySegment, a: mid + "/", b: "/" + mid + "/"}, true
-			}
-		}
-		return globMatcher{}, false
-	}
-	// Check for ** (not followed by /)
-	if firstStar+1 < len(p) && p[firstStar+1] == '*' {
-		prefix := p[:firstStar]
-		rest := p[firstStar+2:]
-		if strings.IndexByte(rest, '*') >= 0 {
-			return globMatcher{}, false
-		}
-		if prefix == "" && rest == "" {
-			return globMatcher{kind: globKindMatchAll}, true
-		}
-		if prefix == "" {
-			return globMatcher{kind: globKindSuffix, a: rest}, true
-		}
-		if rest == "" {
-			return globMatcher{kind: globKindPrefix, a: prefix}, true
-		}
-		return globMatcher{kind: globKindPrefixAnySuffix, a: prefix, b: rest}, true
-	}
-	// Single *
-	prefix := p[:firstStar]
-	rest := p[firstStar+1:]
-	if strings.IndexByte(rest, '*') >= 0 {
-		return globMatcher{}, false
-	}
-	return globMatcher{kind: globKindPrefixSingleStarSuffix, a: prefix, b: rest}, true
-}
-
-func compileGlobRegex(pattern string) (*regexp.Regexp, error) {
-	var re strings.Builder
-	re.WriteString("^")
-	braceDepth := 0
-	for i := 0; i < len(pattern); i++ {
-		c := pattern[i]
-		switch c {
-		case '*':
-			if i+1 < len(pattern) && pattern[i+1] == '*' {
-				if i+2 < len(pattern) && pattern[i+2] == '/' {
-					re.WriteString("(?:.*/)?")
-					i += 2
-				} else {
-					re.WriteString(".*")
-					i++
-				}
-			} else {
-				re.WriteString("[^/]*")
-			}
-		case '?':
-			re.WriteString("[^/]")
-		case '{':
-			braceDepth++
-			re.WriteString("(?:")
-		case '}':
-			if braceDepth > 0 {
-				braceDepth--
-				re.WriteByte(')')
-			} else {
-				re.WriteString("\\}")
-			}
-		case ',':
-			if braceDepth > 0 {
-				re.WriteByte('|')
-			} else {
-				re.WriteByte(',')
-			}
-		case '.', '+', '(', ')', '|', '^', '$', '[', ']', '\\':
-			re.WriteByte('\\')
-			re.WriteByte(c)
-		default:
-			re.WriteByte(c)
-		}
-	}
-	for braceDepth > 0 {
-		re.WriteByte(')')
-		braceDepth--
-	}
-	re.WriteString("$")
-	return regexp.Compile(re.String())
-}
-
-// compiledGlob is a reusable glob matcher compiled once from a pattern.
-// It supports "**" recursive segments and "{a,b,c}" brace alternation.
-type compiledGlob struct {
-	globMatcher
-	list         []string
-	sub          []globMatcher
-	re           *regexp.Regexp
-	literal      string
-	staticPrefix string
-}
-
-func analyzeGlobPrefix(pattern string) (literal, staticPrefix string) {
-	if pattern == "" {
-		return "", ""
-	}
-	segs := strings.Split(pattern, "/")
-	if !strings.ContainsAny(pattern, "*?{}") {
-		for _, seg := range segs {
-			if seg == "" || seg == "." || seg == ".." {
-				return "", ""
-			}
-		}
-		if len(segs) > 1 {
-			return pattern, strings.Join(segs[:len(segs)-1], "/")
-		}
-		return pattern, ""
-	}
-	var prefixSegs []string
-	for i := 0; i < len(segs)-1; i++ {
-		seg := segs[i]
-		if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, "*?{}") {
-			break
-		}
-		prefixSegs = append(prefixSegs, seg)
-	}
-	return "", strings.Join(prefixSegs, "/")
-}
-
-func compileGlob(pattern string) compiledGlob {
-	pattern = normalizeGlobPath(pattern)
-	if pattern == "" || pattern == "*" || pattern == "**" || pattern == "**/*" {
-		return compiledGlob{globMatcher: globMatcher{kind: globKindMatchAll}}
-	}
-	literal, staticPrefix := analyzeGlobPrefix(pattern)
-
-	if strings.IndexByte(pattern, '?') < 0 {
-		if !strings.ContainsAny(pattern, "{}") {
-			if m, ok := classifySimpleGlob(pattern); ok {
-				return compiledGlob{
-					globMatcher:  m,
-					literal:      literal,
-					staticPrefix: staticPrefix,
-				}
-			}
-		} else if expanded, ok := expandSimpleBraces(pattern, maxGlobBraceExpansion); ok {
-			sub := make([]globMatcher, 0, len(expanded))
-			allOK := true
-			allSuffix := true
-			allExact := true
-			for _, ep := range expanded {
-				m, mOK := classifySimpleGlob(ep)
-				if !mOK {
-					allOK = false
-					break
-				}
-				if m.kind == globKindMatchAll {
-					return compiledGlob{
-						globMatcher:  globMatcher{kind: globKindMatchAll},
-						literal:      literal,
-						staticPrefix: staticPrefix,
-					}
-				}
-				if m.kind != globKindSuffix {
-					allSuffix = false
-				}
-				if m.kind != globKindExact {
-					allExact = false
-				}
-				sub = append(sub, m)
-			}
-			if allOK && len(sub) > 0 {
-				if len(sub) == 1 {
-					return compiledGlob{
-						globMatcher:  sub[0],
-						literal:      literal,
-						staticPrefix: staticPrefix,
-					}
-				}
-				if allSuffix {
-					list := make([]string, len(sub))
-					for i, m := range sub {
-						list[i] = m.a
-					}
-					return compiledGlob{
-						globMatcher:  globMatcher{kind: globKindSuffixSet},
-						list:         list,
-						literal:      literal,
-						staticPrefix: staticPrefix,
-					}
-				}
-				if allExact {
-					list := make([]string, len(sub))
-					for i, m := range sub {
-						list[i] = m.a
-					}
-					return compiledGlob{
-						globMatcher:  globMatcher{kind: globKindExactSet},
-						list:         list,
-						literal:      literal,
-						staticPrefix: staticPrefix,
-					}
-				}
-				return compiledGlob{
-					globMatcher:  globMatcher{kind: globKindMulti},
-					sub:          sub,
-					literal:      literal,
-					staticPrefix: staticPrefix,
-				}
-			}
-		}
-	}
-
-	compiled, err := compileGlobRegex(pattern)
-	if err != nil {
-		return compiledGlob{}
-	}
-	return compiledGlob{
-		globMatcher:  globMatcher{kind: globKindRegex},
-		re:           compiled,
-		literal:      literal,
-		staticPrefix: staticPrefix,
-	}
-}
-
-func (g compiledGlob) matchNormalized(relPath string) bool {
-	switch g.kind {
-	case globKindSuffixSet:
-		for _, s := range g.list {
-			if strings.HasSuffix(relPath, s) {
-				return true
-			}
-		}
-		return false
-	case globKindExactSet:
-		return slices.Contains(g.list, relPath)
-	case globKindMulti:
-		for i := range g.sub {
-			if g.sub[i].matchNormalized(relPath) {
-				return true
-			}
-		}
-		return false
-	case globKindRegex:
-		return g.re != nil && g.re.MatchString(relPath)
-	default:
-		return g.globMatcher.matchNormalized(relPath)
-	}
-}
-
-// compiledGlobSet matches a path against a pre-compiled list of non-empty glob patterns,
-// and tracks directory-level prune matchers for patterns matching all descendants of a directory.
-type compiledGlobSet struct {
-	matchAll    bool
-	matchers    []compiledGlob
-	dirMatchAll bool
-	dirMatchers []compiledGlob
-}
-
-func extractDirPrunePattern(normPattern string) string {
-	dirPat := normPattern
-	stripped := false
-	for {
-		if before, ok := strings.CutSuffix(dirPat, "/**/*"); ok {
-			dirPat = before
-			stripped = true
-		} else if before, ok := strings.CutSuffix(dirPat, "/**"); ok {
-			dirPat = before
-			stripped = true
-		} else {
-			break
-		}
-	}
-	if !stripped || dirPat == "" {
-		return ""
-	}
-	if strings.Count(dirPat, "{") != strings.Count(dirPat, "}") {
-		return ""
-	}
-	return dirPat
-}
-
-func compileGlobSet(patterns []string) compiledGlobSet {
-	var set compiledGlobSet
-	for _, p := range patterns {
-		if p == "" {
-			continue
-		}
-		g := compileGlob(p)
-		if g.kind == globKindMatchAll {
-			return compiledGlobSet{matchAll: true}
-		}
-		if g.kind != globKindNone {
-			set.matchers = append(set.matchers, g)
-		}
-		norm := normalizeGlobPath(p)
-		if dirPat := extractDirPrunePattern(norm); dirPat != "" {
-			dg := compileGlob(dirPat)
-			if dg.kind == globKindMatchAll {
-				set.dirMatchAll = true
-			} else if dg.kind != globKindNone {
-				set.dirMatchers = append(set.dirMatchers, dg)
-			}
-		}
-	}
-	return set
-}
-
-func (s compiledGlobSet) matchNormalized(relPath string) bool {
-	if s.matchAll {
-		return true
-	}
-	for i := range s.matchers {
-		if s.matchers[i].matchNormalized(relPath) {
-			return true
-		}
-	}
-	return false
-}
-
-func (s compiledGlobSet) hasDirPruning() bool {
-	return s.matchAll || s.dirMatchAll || len(s.dirMatchers) > 0
-}
-
-func (s compiledGlobSet) shouldSkipDirNormalized(relDir string) bool {
-	if s.matchAll {
-		return true
-	}
-	if relDir == "" || relDir == "." {
-		return false
-	}
-	if s.dirMatchAll {
-		return true
-	}
-	for i := range s.dirMatchers {
-		if s.dirMatchers[i].matchNormalized(relDir) {
-			return true
-		}
-	}
-	return false
-}
-
-type walkedFile struct {
-	rel      string
-	abs      string
-	verified bool
-}
-
-func relFromRoot(realRoot, p string) string {
-	if p == realRoot {
-		return ""
-	}
-	if strings.HasPrefix(p, realRoot) {
-		rest := p[len(realRoot):]
-		if len(rest) > 0 && rest[0] == filepath.Separator {
-			return filepath.ToSlash(rest[1:])
-		}
-		if len(realRoot) > 0 && realRoot[len(realRoot)-1] == filepath.Separator {
-			return filepath.ToSlash(rest)
-		}
-	}
-	rel, err := filepath.Rel(realRoot, p)
-	if err != nil {
-		return ""
-	}
-	return filepath.ToSlash(rel)
-}
-
-func (s *sandbox) walkEntries(pattern string, maxFiles int, ignore []string) ([]walkedFile, bool, error) {
-	return s.walkEntriesFiltered(pattern, maxFiles, ignore, nil)
-}
-
-func (s *sandbox) walkEntriesFiltered(pattern string, maxFiles int, ignore []string, allow func(rel string) bool) ([]walkedFile, bool, error) {
-	if maxFiles <= 0 {
-		maxFiles = 2000
-	}
-	if s.ctx != nil && s.ctx.Err() != nil {
-		return nil, false, s.ctx.Err()
-	}
-	includeGlob := compileGlob(pattern)
-	ignoreGlobs := compileGlobSet(ignore)
-	if ignoreGlobs.matchAll {
-		return nil, false, nil
-	}
-
-	realRoot := s.realRoot
-	if realRoot == "" {
-		var err error
-		realRoot, err = filepath.EvalSymlinks(s.root)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil, false, nil
-			}
-			return nil, false, fmt.Errorf("failed to resolve workspace root %q: %w", s.root, err)
-		}
-	}
-	realRoot = filepath.Clean(realRoot)
-
-	// Fast path for literal file paths: avoid filepath.WalkDir completely.
-	if includeGlob.literal != "" {
-		lit := includeGlob.literal
-		if ignoreGlobs.matchNormalized(lit) {
-			return nil, false, nil
-		}
-		if allow != nil && !allow(lit) {
-			return nil, false, nil
-		}
-		segs := strings.Split(lit, "/")
-		cur := realRoot
-		for _, seg := range segs[:len(segs)-1] {
-			if defaultSkipDirs[seg] {
-				return nil, false, nil
-			}
-			cur = filepath.Join(cur, seg)
-			fi, err := os.Lstat(cur)
-			if err != nil || !fi.IsDir() || fi.Mode()&fs.ModeSymlink != 0 {
-				return nil, false, nil
-			}
-		}
-		cur = filepath.Join(cur, segs[len(segs)-1])
-		fi, err := os.Lstat(cur)
-		if err != nil {
-			return nil, false, nil
-		}
-		abs := cur
-		if fi.Mode()&fs.ModeSymlink != 0 {
-			resolvedAbs, _, err := s.resolvePath(lit)
-			if err != nil {
-				return nil, false, nil
-			}
-			info, err := os.Stat(resolvedAbs)
-			if err != nil || !info.Mode().IsRegular() {
-				return nil, false, nil
-			}
-			abs = resolvedAbs
-		} else if !fi.Mode().IsRegular() {
-			return nil, false, nil
-		}
-		return []walkedFile{{rel: lit, abs: abs, verified: true}}, false, nil
-	}
-
-	// Narrow WalkDir root when pattern has a static directory prefix.
-	walkRoot := realRoot
-	if includeGlob.staticPrefix != "" {
-		segs := strings.Split(includeGlob.staticPrefix, "/")
-		cur := realRoot
-		var relPrefix strings.Builder
-		for i, seg := range segs {
-			if defaultSkipDirs[seg] {
-				return nil, false, nil
-			}
-			if i > 0 {
-				relPrefix.WriteByte('/')
-			}
-			relPrefix.WriteString(seg)
-			if ignoreGlobs.hasDirPruning() && ignoreGlobs.shouldSkipDirNormalized(relPrefix.String()) {
-				return nil, false, nil
-			}
-			cur = filepath.Join(cur, seg)
-			fi, err := os.Lstat(cur)
-			if err != nil || !fi.IsDir() || fi.Mode()&fs.ModeSymlink != 0 {
-				return nil, false, nil
-			}
-		}
-		walkRoot = cur
-	}
-
-	hasDirPrune := ignoreGlobs.hasDirPruning()
-	var out []walkedFile
-	truncated := false
-	err := filepath.WalkDir(walkRoot, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if s.ctx != nil && s.ctx.Err() != nil {
-			return s.ctx.Err()
-		}
-		if d.IsDir() {
-			if p == walkRoot {
-				return nil
-			}
-			if defaultSkipDirs[d.Name()] {
-				return filepath.SkipDir
-			}
-			if hasDirPrune {
-				relDir := relFromRoot(realRoot, p)
-				if ignoreGlobs.shouldSkipDirNormalized(relDir) {
-					return filepath.SkipDir
-				}
-			}
-			return nil
-		}
-		relSlash := relFromRoot(realRoot, p)
-		if relSlash == "" {
-			return nil
-		}
-		if ignoreGlobs.matchNormalized(relSlash) {
-			return nil
-		}
-		if includeGlob.matchNormalized(relSlash) {
-			if allow != nil && !allow(relSlash) {
-				return nil
-			}
-			abs := p
-			if d.Type()&fs.ModeSymlink != 0 {
-				resolvedAbs, _, err := s.resolvePath(relSlash)
-				if err != nil {
-					return nil
-				}
-				info, err := os.Stat(resolvedAbs)
-				if err != nil || !info.Mode().IsRegular() {
-					return nil
-				}
-				abs = resolvedAbs
-			} else if !d.Type().IsRegular() {
-				return nil
-			}
-			if len(out) >= maxFiles {
-				truncated = true
-				return filepath.SkipAll
-			}
-			out = append(out, walkedFile{rel: relSlash, abs: abs, verified: true})
-		}
-		return nil
-	})
-	return out, truncated, err
-}
-
-func (s *sandbox) walkFiles(pattern string, maxFiles int, ignore []string) ([]string, bool, error) {
-	entries, truncated, err := s.walkEntries(pattern, maxFiles, ignore)
-	if len(entries) == 0 {
-		return nil, truncated, err
-	}
-	out := make([]string, len(entries))
-	for i, e := range entries {
-		out[i] = e.rel
-	}
-	return out, truncated, err
 }
 
 type gitConfigOverride struct {
@@ -5165,221 +2949,6 @@ func validateGitRef(ref, fnName string) error {
 	return nil
 }
 
-func limitOutputLines(text string, maxLines int) string {
-	if maxLines <= 0 || text == "" {
-		return text
-	}
-	lines := strings.Split(text, "\n")
-	if len(lines) <= maxLines {
-		return text
-	}
-	return strings.Join(lines[:maxLines], "\n") + fmt.Sprintf("\n... [truncated: showed %d/%d lines]", maxLines, len(lines))
-}
-
-func filterShellOutput(raw string, grepRe *regexp.Regexp, head, tail int) (string, int) {
-	if grepRe == nil && head <= 0 && tail <= 0 {
-		return raw, 0
-	}
-	trimmed := strings.TrimRight(raw, "\n")
-	if trimmed == "" {
-		return "", 0
-	}
-	lines := strings.Split(trimmed, "\n")
-	if grepRe != nil {
-		filtered := make([]string, 0, len(lines))
-		for _, l := range lines {
-			if grepRe.MatchString(l) {
-				filtered = append(filtered, l)
-			}
-		}
-		lines = filtered
-	}
-	matchedCount := len(lines)
-	if len(lines) == 0 {
-		return "", 0
-	}
-	if head > 0 && tail > 0 {
-		if len(lines) > head+tail {
-			omitted := len(lines) - head - tail
-			combined := make([]string, 0, head+tail+1)
-			combined = append(combined, lines[:head]...)
-			combined = append(combined, fmt.Sprintf("... [%d lines omitted] ...", omitted))
-			combined = append(combined, lines[len(lines)-tail:]...)
-			lines = combined
-		}
-	} else if head > 0 && len(lines) > head {
-		omitted := len(lines) - head
-		lines = append(lines[:head:head], fmt.Sprintf("... [%d more lines omitted] ...", omitted))
-	} else if tail > 0 && len(lines) > tail {
-		omitted := len(lines) - tail
-		combined := make([]string, 0, tail+1)
-		combined = append(combined, fmt.Sprintf("... [%d earlier lines omitted] ...", omitted))
-		combined = append(combined, lines[len(lines)-tail:]...)
-		lines = combined
-	}
-	out := strings.Join(lines, "\n")
-	if strings.HasSuffix(raw, "\n") {
-		out += "\n"
-	}
-	return out, matchedCount
-}
-
-type shellRunOpts struct {
-	stdin         string
-	head          int
-	tail          int
-	detachAfterMs int
-	grepRe        *regexp.Regexp
-	autoPrint     bool
-}
-
-func parseShellRunOpts(vm *goja.Runtime, optsVal goja.Value, label string, allowDetach, strictObject bool) shellRunOpts {
-	var opts shellRunOpts
-	if optsVal == nil || goja.IsUndefined(optsVal) || goja.IsNull(optsVal) {
-		return opts
-	}
-	obj, ok := optsVal.(*goja.Object)
-	if !ok || obj.ClassName() == "RegExp" {
-		if strictObject {
-			panic(vm.NewTypeError(fmt.Sprintf("%s(command, opts?): second argument must be an options object", label)))
-		}
-		return opts
-	}
-	if sv := obj.Get("stdin"); sv != nil && !goja.IsUndefined(sv) && !goja.IsNull(sv) {
-		opts.stdin = sv.String()
-	}
-	if hv := obj.Get("head"); hv != nil && !goja.IsUndefined(hv) && !goja.IsNull(hv) {
-		if n := int(hv.ToInteger()); n > 0 {
-			opts.head = n
-		}
-	}
-	if tv := obj.Get("tail"); tv != nil && !goja.IsUndefined(tv) && !goja.IsNull(tv) {
-		if n := int(tv.ToInteger()); n > 0 {
-			opts.tail = n
-		}
-	}
-	if allowDetach {
-		if dv := obj.Get("detachAfterMs"); dv != nil && !goja.IsUndefined(dv) && !goja.IsNull(dv) {
-			if n := int(dv.ToInteger()); n > 0 {
-				opts.detachAfterMs = n
-			}
-		}
-	}
-	if gv := obj.Get("grep"); gv != nil && !goja.IsUndefined(gv) && !goja.IsNull(gv) {
-		_, opts.grepRe = parseRegexArg(vm, gv, label+" grep")
-	}
-	if pv := obj.Get("print"); pv != nil && !goja.IsUndefined(pv) && !goja.IsNull(pv) {
-		opts.autoPrint = pv.ToBoolean()
-	}
-	return opts
-}
-
-func filterShellStreams(stdout, stderr string, code int, opts shellRunOpts, preserveStderrOnError bool) (string, string) {
-	if opts.grepRe == nil && opts.head <= 0 && opts.tail <= 0 {
-		return stdout, stderr
-	}
-	stdout, _ = filterShellOutput(stdout, opts.grepRe, opts.head, opts.tail)
-	if stderr != "" {
-		filtErr, matchedErr := filterShellOutput(stderr, opts.grepRe, opts.head, opts.tail)
-		if preserveStderrOnError && opts.grepRe != nil && code != 0 && matchedErr == 0 {
-			// Preserve bounded stderr on non-zero exit so errors aren't hidden by a stdout grep filter.
-			errTail := opts.tail
-			errHead := opts.head
-			if errHead == 0 && errTail == 0 {
-				errTail = 30
-			}
-			stderr, _ = filterShellOutput(stderr, nil, errHead, errTail)
-		} else {
-			stderr = filtErr
-		}
-	}
-	return stdout, stderr
-}
-
-type shellCheckOpts struct {
-	filterRe      *regexp.Regexp
-	maxMatches    int
-	tailLines     int
-	contextLines  int
-	stdin         string
-	detachAfterMs int
-}
-
-func parseShellCheckOpts(vm *goja.Runtime, optsVal goja.Value, label string, allowDetach bool) shellCheckOpts {
-	opts := shellCheckOpts{
-		filterRe:     defaultCheckFailRe,
-		maxMatches:   50,
-		tailLines:    15,
-		contextLines: 3,
-	}
-	if optsVal == nil || goja.IsUndefined(optsVal) || goja.IsNull(optsVal) {
-		return opts
-	}
-	if obj, ok := optsVal.(*goja.Object); ok && obj.ClassName() != "RegExp" {
-		if fv := obj.Get("filter"); fv != nil && !goja.IsUndefined(fv) && !goja.IsNull(fv) {
-			_, opts.filterRe = parseRegexArg(vm, fv, label+" filter")
-		}
-		if mv := obj.Get("maxMatches"); mv != nil && !goja.IsUndefined(mv) && !goja.IsNull(mv) {
-			if n := int(mv.ToInteger()); n > 0 {
-				opts.maxMatches = n
-			}
-		}
-		if tv := obj.Get("tailLines"); tv != nil && !goja.IsUndefined(tv) && !goja.IsNull(tv) {
-			if n := int(tv.ToInteger()); n >= 0 {
-				opts.tailLines = n
-			}
-		}
-		if cv := obj.Get("contextLines"); cv != nil && !goja.IsUndefined(cv) && !goja.IsNull(cv) {
-			if n := int(cv.ToInteger()); n >= 0 {
-				opts.contextLines = n
-			}
-		}
-		if sv := obj.Get("stdin"); sv != nil && !goja.IsUndefined(sv) && !goja.IsNull(sv) {
-			opts.stdin = sv.String()
-		}
-		if allowDetach {
-			if dv := obj.Get("detachAfterMs"); dv != nil && !goja.IsUndefined(dv) && !goja.IsNull(dv) {
-				if n := int(dv.ToInteger()); n > 0 {
-					opts.detachAfterMs = n
-				}
-			}
-		}
-	} else {
-		_, opts.filterRe = parseRegexArg(vm, optsVal, label+" filter")
-	}
-	return opts
-}
-
-func (s *sandbox) runShellCommand(cmdStr, stdinStr string) (code int, stdout string, stderr string, timedOut bool, err error) {
-	s.shellExecuted = true
-	if err := s.commitStaged(); err != nil {
-		return -1, "", "", false, err
-	}
-	s.invalidateCommittedData()
-	code, stdout, stderr, timedOut = runShellCmdRaw(s.ctx, s.root, cmdStr, stdinStr)
-	s.invalidateGlobalGitValidationCache()
-	return code, stdout, stderr, timedOut, nil
-}
-
-func (s *sandbox) execShellWithDetach(cmdStr, stdinStr string, detachAfterMs int) (detached bool, job *bgJob, code int, stdout string, stderr string, timedOut bool, err error) {
-	s.shellExecuted = true
-	if detachAfterMs > 0 {
-		if err := s.commitStaged(); err != nil {
-			return false, nil, -1, "", "", false, err
-		}
-		s.invalidateCommittedData()
-		detached, job, code, stdout, stderr, timedOut, err = globalJobs.RunWithDetach(s.ctx, s.root, cmdStr, stdinStr, detachAfterMs)
-		if detached {
-			s.disableCommittedData()
-		} else {
-			s.invalidateGlobalGitValidationCache()
-		}
-		return detached, job, code, stdout, stderr, timedOut, err
-	}
-	code, stdout, stderr, timedOut, err = s.runShellCommand(cmdStr, stdinStr)
-	return false, nil, code, stdout, stderr, timedOut, err
-}
-
 func formatJSVal(v goja.Value) string {
 	if v == nil || goja.IsUndefined(v) {
 		return "undefined"
@@ -5573,366 +3142,6 @@ func runGitWithPaths(vm *goja.Runtime, sb *sandbox, args []string, paths []strin
 		return vm.ToValue(strings.TrimSuffix(out, "\n") + fmt.Sprintf("\n... [truncated: showed %d/%d+ lines]", maxLines, maxLines+1))
 	}
 	return vm.ToValue(limitOutputLines(strings.TrimSpace(out), maxLines))
-}
-
-const (
-	readRangeBufSize      = 32 * 1024
-	maxStatLineCountBytes = 2 * 1024 * 1024
-)
-
-var (
-	statNewlineByte = []byte{'\n'}
-	statLineBufPool = sync.Pool{
-		New: func() any {
-			b := make([]byte, readRangeBufSize)
-			return &b
-		},
-	}
-)
-
-// countFileLinesForStat streams a regular file in 32 KiB chunks using a pooled
-// buffer, aborts early if a NUL byte appears in the first 8 KiB (binary sniff),
-// honors context cancellation, and charges bytes against the isolated stat scan
-// budget on execLedger rather than the shared 64 MiB fileReadBytes quota.
-func (s *sandbox) countFileLinesForStat(abs string, maxBytes int64) (int, bool) {
-	if s.ctx != nil && s.ctx.Err() != nil {
-		return 0, false
-	}
-	remaining := s.ledger.remainingStatScanBytes()
-	f, info, err := safepath.OpenRegularFileReadOnly(abs)
-	if err != nil {
-		return 0, false
-	}
-	defer f.Close()
-	if info.Size() > maxBytes || info.Size() > remaining {
-		return 0, false
-	}
-	return s.countReaderLinesForStat(f, maxBytes)
-}
-
-func (s *sandbox) countReaderLinesForStat(r io.Reader, maxBytes int64) (int, bool) {
-	bufPtr := statLineBufPool.Get().(*[]byte)
-	buf := *bufPtr
-	defer statLineBufPool.Put(bufPtr)
-
-	var totalRead int64
-	lines := 1
-	for {
-		if s.ctx != nil && s.ctx.Err() != nil {
-			return 0, false
-		}
-		budgetRem := s.ledger.remainingStatScanBytes()
-		fileRem := (maxBytes + 1) - totalRead
-		if fileRem <= 0 {
-			return 0, false
-		}
-		want := len(buf)
-		if totalRead < scanStreamSniffBytes {
-			if sniffRem := int(scanStreamSniffBytes - totalRead); sniffRem < want {
-				want = sniffRem
-			}
-		}
-		if int64(want) > fileRem {
-			want = int(fileRem)
-		}
-		if int64(want) > budgetRem+1 {
-			want = int(budgetRem + 1)
-		}
-		if want <= 0 {
-			return 0, false
-		}
-
-		n, readErr := r.Read(buf[:want])
-		if n > 0 {
-			if err := s.ledger.recordStatScanBytes(int64(n)); err != nil {
-				return 0, false
-			}
-			chunk := buf[:n]
-			if totalRead < scanStreamSniffBytes && bytes.IndexByte(chunk, 0) != -1 {
-				return 0, false
-			}
-			totalRead += int64(n)
-			if totalRead > maxBytes {
-				return 0, false
-			}
-			lines += bytes.Count(chunk, statNewlineByte)
-		}
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				return lines, true
-			}
-			return 0, false
-		}
-	}
-}
-
-type quotaContextReader struct {
-	r      io.Reader
-	ctx    context.Context
-	ledger *execLedger
-}
-
-func (q *quotaContextReader) Read(p []byte) (int, error) {
-	if q.ctx != nil {
-		if err := q.ctx.Err(); err != nil {
-			return 0, err
-		}
-	}
-	n, err := q.r.Read(p)
-	if n > 0 && q.ledger != nil {
-		if qErr := q.ledger.recordReadBytes(int64(n)); qErr != nil {
-			return 0, qErr
-		}
-	}
-	return n, err
-}
-
-// extractLineRangeFromBytes slices 1-indexed lines [startLine, endLine] (or through EOF when !hasEnd)
-// directly from data, splitting strictly on '\n' to match strings.Split(string(data), "\n").
-func extractLineRangeFromBytes(data []byte, ctx context.Context, startLine, endLine int, hasEnd bool) ([]string, error) {
-	if hasEnd && startLine > endLine {
-		return nil, nil
-	}
-	var lines []string
-	if hasEnd {
-		lines = make([]string, 0, min(endLine-startLine+1, 256))
-	}
-	pos := 0
-	lineNum := 1
-	for {
-		if ctx != nil && lineNum&4095 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-		}
-		idx := bytes.IndexByte(data[pos:], '\n')
-		if idx < 0 {
-			if lineNum >= startLine {
-				lines = append(lines, string(data[pos:]))
-			}
-			return lines, nil
-		}
-		if lineNum >= startLine {
-			lines = append(lines, string(data[pos:pos+idx]))
-		}
-		if hasEnd && lineNum == endLine {
-			return lines, nil
-		}
-		pos += idx + 1
-		lineNum++
-	}
-}
-
-// streamLineRange reads 1-indexed lines [startLine, endLine] (or through EOF when !hasEnd)
-// from r using bufio.Reader.ReadSlice('\n'), charging ledger incrementally per disk read and
-// preserving exact strings.Split(text, "\n") semantics including CRLF and trailing newlines.
-func streamLineRange(r io.Reader, ctx context.Context, ledger *execLedger, startLine, endLine int, hasEnd bool) ([]string, error) {
-	if hasEnd && startLine > endLine {
-		return nil, nil
-	}
-	qr := &quotaContextReader{r: r, ctx: ctx, ledger: ledger}
-	br := bufio.NewReaderSize(qr, readRangeBufSize)
-
-	var lines []string
-	if hasEnd && endLine >= startLine {
-		lines = make([]string, 0, min(endLine-startLine+1, 256))
-	}
-
-	var lineBuf []byte
-	lineNum := 1
-	for {
-		if ctx != nil && lineNum&4095 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-		}
-
-		collecting := lineNum >= startLine
-		lineBuf = lineBuf[:0]
-		multiChunk := false
-
-		for {
-			frag, err := br.ReadSlice('\n')
-			if err == bufio.ErrBufferFull {
-				if collecting {
-					lineBuf = append(lineBuf, frag...)
-					multiChunk = true
-				}
-				continue
-			}
-			if err != nil && err != io.EOF {
-				return nil, err
-			}
-
-			if err == nil && len(frag) > 0 && frag[len(frag)-1] == '\n' {
-				frag = frag[:len(frag)-1]
-			}
-
-			if collecting {
-				if multiChunk {
-					lineBuf = append(lineBuf, frag...)
-					lines = append(lines, string(lineBuf))
-				} else {
-					lines = append(lines, string(frag))
-				}
-			}
-
-			if err == io.EOF {
-				return lines, nil
-			}
-			if hasEnd && lineNum == endLine {
-				return lines, nil
-			}
-			lineNum++
-			break
-		}
-	}
-}
-
-func (s *sandbox) readFileLineRange(abs string, startLine, endLine int, hasEnd bool) ([]string, error) {
-	if data, ok := s.staged[abs]; ok {
-		return extractLineRangeFromBytes(data, s.ctx, startLine, endLine, hasEnd)
-	}
-	f, _, err := safepath.OpenRegularFileReadOnly(abs)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	if hasEnd && startLine > endLine {
-		return nil, nil
-	}
-	return streamLineRange(f, s.ctx, s.ledger, startLine, endLine, hasEnd)
-}
-
-func readFileRange(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall, sig string, numbered bool) goja.Value {
-	if len(call.Arguments) < 1 {
-		panic(vm.NewTypeError(sig + " requires path"))
-	}
-	abs, _, err := sb.resolvePath(call.Arguments[0].String())
-	if err != nil {
-		panic(vm.NewGoError(err))
-	}
-	if !numbered && (len(call.Arguments) == 1 || (goja.IsUndefined(call.Arguments[1]) && (len(call.Arguments) < 3 || goja.IsUndefined(call.Arguments[2])))) {
-		data, err := sb.readFileBytes(abs)
-		if err != nil {
-			panic(vm.NewGoError(err))
-		}
-		return vm.ToValue(string(data))
-	}
-	startLine := 1
-	if len(call.Arguments) >= 2 && !goja.IsUndefined(call.Arguments[1]) {
-		startLine = int(call.Arguments[1].ToInteger())
-	}
-	hasEnd := len(call.Arguments) >= 3 && !goja.IsUndefined(call.Arguments[2])
-	endLine := 0
-	if hasEnd {
-		endLine = int(call.Arguments[2].ToInteger())
-	}
-	if startLine < 1 {
-		startLine = 1
-	}
-	lines, err := sb.readFileLineRange(abs, startLine, endLine, hasEnd)
-	if err != nil {
-		panic(vm.NewGoError(err))
-	}
-	if len(lines) == 0 {
-		return vm.ToValue("")
-	}
-	if numbered {
-		return vm.ToValue(formatNumberedLines(lines, startLine))
-	}
-	return vm.ToValue(strings.Join(lines, "\n"))
-}
-
-func isIdentRune(r rune) bool {
-	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '$'
-}
-
-func findLiteralMatches(text, target string, wholeWord bool) [][2]int {
-	if target == "" {
-		return nil
-	}
-	var spans [][2]int
-	pos := 0
-	for pos <= len(text)-len(target) {
-		idx := strings.Index(text[pos:], target)
-		if idx < 0 {
-			break
-		}
-		start := pos + idx
-		end := start + len(target)
-		if wholeWord {
-			if start > 0 {
-				prevR, _ := utf8.DecodeLastRuneInString(text[:start])
-				if isIdentRune(prevR) {
-					pos = start + 1
-					continue
-				}
-			}
-			if end < len(text) {
-				nextR, _ := utf8.DecodeRuneInString(text[end:])
-				if isIdentRune(nextR) {
-					pos = start + 1
-					continue
-				}
-			}
-		}
-		spans = append(spans, [2]int{start, end})
-		pos = end
-	}
-	return spans
-}
-
-func applySpanReplacements(text string, spans [][2]int, replacement string) string {
-	var b strings.Builder
-	last := 0
-	for _, sp := range spans {
-		b.WriteString(text[last:sp[0]])
-		b.WriteString(replacement)
-		last = sp[1]
-	}
-	b.WriteString(text[last:])
-	return b.String()
-}
-
-func serveCachedOutput(req ExecRequest, maxOut int, start time.Time) ExecResult {
-	full, ok := globalOutputCache.get(strings.TrimSpace(req.OutputId))
-	if !ok {
-		return ExecResult{
-			Error:      fmt.Sprintf("outputId %q not found or expired (cache holds last %d truncated outputs)", req.OutputId, maxCachedOutputs),
-			DurationMs: time.Since(start).Milliseconds(),
-			maxOut:     maxOut,
-		}
-	}
-	offset := min(max(req.OutputOffset, 0), len(full))
-	for offset < len(full) && !utf8.RuneStart(full[offset]) {
-		offset++
-	}
-	rest := full[offset:]
-	if len(rest) <= maxOut {
-		return ExecResult{
-			Stdout:       rest,
-			Truncated:    false,
-			TotalBytes:   len(full),
-			ShownBytes:   len(rest),
-			OutputId:     req.OutputId,
-			OutputOffset: offset,
-			DurationMs:   time.Since(start).Milliseconds(),
-			maxOut:       maxOut,
-		}
-	}
-	chunk := snapHeadPrefix(rest, maxOut)
-	return ExecResult{
-		Stdout:       chunk,
-		Truncated:    true,
-		TotalBytes:   len(full),
-		ShownBytes:   len(chunk),
-		OutputId:     req.OutputId,
-		OutputOffset: offset,
-		NextOffset:   offset + len(chunk),
-		DurationMs:   time.Since(start).Milliseconds(),
-		maxOut:       maxOut,
-	}
 }
 
 type searchCallOpts struct {
@@ -6300,8 +3509,16 @@ func compileScript(code string) (prog *goja.Program, lineOffset int, err error) 
 	return prog, 0, err
 }
 
-func runCodeExec(req ExecRequest) ExecResult {
-	start := time.Now()
+type execConfig struct {
+	maxOut     int
+	timeoutMs  int
+	allowShell bool
+	atomic     bool
+	hasCode    bool
+	sessionID  string
+}
+
+func prepareExecConfig(req ExecRequest, start time.Time) (execConfig, *ExecResult) {
 	maxOut := req.MaxOutByte
 	if maxOut <= 0 {
 		maxOut = defaultMaxOutByte
@@ -6312,32 +3529,60 @@ func runCodeExec(req ExecRequest) ExecResult {
 
 	// Fast-path continuation read from in-memory output cache without re-executing a script.
 	if strings.TrimSpace(req.OutputId) != "" {
-		return serveCachedOutput(req, maxOut, start)
+		res := serveCachedOutput(req, maxOut, start)
+		return execConfig{}, &res
 	}
 
 	if req.ReadOnly && len(req.Files) > 0 {
-		return ExecResult{Error: "files parameter is disabled in read-only mode (code_read)", DurationMs: 0, maxOut: maxOut}
+		res := ExecResult{Error: "files parameter is disabled in read-only mode (code_read)", DurationMs: 0, maxOut: maxOut}
+		return execConfig{}, &res
 	}
 
 	hasCode := strings.TrimSpace(req.Code) != ""
 	if !hasCode && len(req.Files) == 0 {
+		msg := "code or files is required (or pass outputId to read a cached chunk)"
 		if req.ReadOnly {
-			return ExecResult{Error: "code is required (or pass outputId to read a cached chunk)", DurationMs: 0, maxOut: maxOut}
+			msg = "code is required (or pass outputId to read a cached chunk)"
 		}
-		return ExecResult{Error: "code or files is required (or pass outputId to read a cached chunk)", DurationMs: 0, maxOut: maxOut}
+		res := ExecResult{Error: msg, DurationMs: 0, maxOut: maxOut}
+		return execConfig{}, &res
 	}
 
-	var sess *vmSession
-	sessionID := strings.TrimSpace(req.SessionId)
-	if sessionID != "" {
-		sess = globalSessionPool.acquire(sessionID, req.ReadOnly, req.ResetSession)
-		sess.mu.Lock()
-		defer sess.mu.Unlock()
+	timeoutMs := req.TimeoutMs
+	if timeoutMs <= 0 {
+		if req.ReadOnly {
+			timeoutMs = defaultReadTimeoutMs
+		} else {
+			timeoutMs = defaultExecTimeoutMs
+		}
+	}
+	if timeoutMs > maxTimeoutMs {
+		timeoutMs = maxTimeoutMs
 	}
 
+	allowShell := !req.ReadOnly
+	if req.AllowShell != nil && !req.ReadOnly {
+		allowShell = *req.AllowShell
+	}
+	atomic := true
+	if req.Atomic != nil {
+		atomic = *req.Atomic
+	}
+
+	return execConfig{
+		maxOut:     maxOut,
+		timeoutMs:  timeoutMs,
+		allowShell: allowShell,
+		atomic:     atomic,
+		hasCode:    hasCode,
+		sessionID:  strings.TrimSpace(req.SessionId),
+	}, nil
+}
+
+func resolveExecWorkspaceRoot(req ExecRequest, sess *vmSession) (string, string, error) {
 	configuredRoot, err := resolveActiveConfiguredRoot(req)
 	if err != nil {
-		return ExecResult{Error: fmt.Sprintf("invalid configured workspace root: %v", err), maxOut: maxOut}
+		return "", "", fmt.Errorf("invalid configured workspace root: %v", err)
 	}
 
 	root := strings.TrimSpace(req.Cwd)
@@ -6360,68 +3605,43 @@ func runCodeExec(req ExecRequest) ExecResult {
 	}
 	absRoot, err := resolveCanonicalDir(root)
 	if err != nil {
-		return ExecResult{Error: fmt.Sprintf("invalid cwd: %v", err), maxOut: maxOut}
+		return "", "", fmt.Errorf("invalid cwd: %v", err)
 	}
 	if configuredRoot != "" && !safepath.IsWithinRoot(configuredRoot, absRoot) {
-		return ExecResult{Error: fmt.Sprintf("cwd %q escapes configured workspace root %q", root, configuredRoot), maxOut: maxOut}
+		return "", "", fmt.Errorf("cwd %q escapes configured workspace root %q", root, configuredRoot)
 	}
+	return absRoot, configuredRoot, nil
+}
 
-	timeoutMs := req.TimeoutMs
-	if timeoutMs <= 0 {
-		if req.ReadOnly {
-			timeoutMs = defaultReadTimeoutMs
-		} else {
-			timeoutMs = defaultExecTimeoutMs
-		}
-	}
-	if timeoutMs > maxTimeoutMs {
-		timeoutMs = maxTimeoutMs
-	}
-	allowShell := !req.ReadOnly
-	if req.AllowShell != nil && !req.ReadOnly {
-		allowShell = *req.AllowShell
-	}
-	atomic := true
-	if req.Atomic != nil {
-		atomic = *req.Atomic
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
-	defer cancel()
-
-	var vm *goja.Runtime
-	var scratch *scratchConsole
-	var holder *sandboxHolder
+func prepareExecSessionVM(sess *vmSession, configuredRoot, absRoot string) (*goja.Runtime, *scratchConsole, *sandboxHolder) {
 	if sess != nil {
 		if configuredRoot == "" || safepath.IsWithinRoot(configuredRoot, absRoot) {
 			sess.cwd = absRoot
 		}
 		sess.lastUsed = time.Now()
 		sess.evalCount++
-		vm = sess.vm
+		vm := sess.vm
 		vm.ClearInterrupt()
-		scratch = sess.scratch
 		if sess.holder == nil {
 			sess.holder = &sandboxHolder{}
 		}
-		holder = sess.holder
-	} else {
-		vm = newConfiguredVM()
-		scratch = newScratchConsole(defaultScratchMaxLines)
-		holder = &sandboxHolder{}
+		return vm, sess.scratch, sess.holder
 	}
+	return newConfiguredVM(), newScratchConsole(defaultScratchMaxLines), &sandboxHolder{}
+}
 
+func newExecSandbox(req ExecRequest, cfg execConfig, absRoot, configuredRoot string, ctx context.Context, scratch *scratchConsole) *sandbox {
 	sb := &sandbox{
 		root:            absRoot,
 		realRoot:        absRoot,
 		configuredRoot:  configuredRoot,
 		dryRun:          req.DryRun,
 		readOnly:        req.ReadOnly,
-		atomic:          atomic,
+		atomic:          cfg.atomic,
 		diffMode:        normalizeDiffMode(req.DiffMode, req.DryRun),
-		allowShell:      allowShell,
-		timeout:         time.Duration(timeoutMs) * time.Millisecond,
-		out:             &boundedBuffer{limit: maxOut},
+		allowShell:      cfg.allowShell,
+		timeout:         time.Duration(cfg.timeoutMs) * time.Millisecond,
+		out:             &boundedBuffer{limit: cfg.maxOut},
 		originals:       make(map[string]origFileSnap),
 		absByRel:        make(map[string]string),
 		committedOnDisk: make(map[string]bool),
@@ -6435,24 +3655,10 @@ func runCodeExec(req ExecRequest) ExecResult {
 	if globalJobs.HasRunningJobs() {
 		sb.dirCache.Disable()
 	}
-	defer sb.cleanupTmpDir()
-	defer sb.closeZipCache()
-	defer func() {
-		if sb.allowShell && (sb.shellExecuted || globalJobs.HasRunningJobs()) {
-			sb.invalidateGlobalWorkspaceCommonDirCache()
-			sb.invalidateGlobalGitValidationCache()
-		}
-	}()
+	return sb
+}
 
-	timer := time.AfterFunc(sb.timeout, func() {
-		vm.Interrupt(fmt.Sprintf("execution timeout exceeded (%dms; pass timeoutMs up to %d for slower builds/tests)", timeoutMs, maxTimeoutMs))
-	})
-	defer timer.Stop()
-
-	holder.set(sb)
-	defer holder.set(nil)
-	bindHostAPIs(vm, func() *sandbox { return holder.require(vm) }, sb.readOnly, sb.allowShell)
-
+func bindExecGlobals(vm *goja.Runtime, req ExecRequest, sess *vmSession) {
 	// Bind per-invocation vars global (always a fresh JS object so values never leak across session turns).
 	if req.Vars != nil {
 		_ = vm.Set("vars", toJSValue(vm, req.Vars))
@@ -6463,91 +3669,76 @@ func runCodeExec(req ExecRequest) ExecResult {
 		_ = vm.GlobalObject().Delete("files")
 		sess.boundFilesGlobal = false
 	}
+}
 
-	var (
-		prog       *goja.Program
-		lineOffset int
-		compileErr error
-	)
-	if hasCode {
-		prog, lineOffset, compileErr = compileScript(req.Code)
-		if compileErr != nil {
-			return ExecResult{
-				DryRun:      sb.dryRun,
-				SessionId:   sessionID,
-				DurationMs:  time.Since(start).Milliseconds(),
-				Error:       formatGojaSyntaxError(req.Code, compileErr, lineOffset, sb.readOnly),
-				maxOut:      maxOut,
-				resolvedCwd: absRoot,
-			}
-		}
+func attachCommittedDiffs(sb *sandbox, res *ExecResult) {
+	if len(sb.committedOnDisk) > 0 {
+		edited, diffs := sb.computeNetDiffs(true)
+		res.EditedFiles = edited
+		res.Diffs = diffs
+		res.SyntaxWarnings = sb.syntaxWarnings
 	}
+}
 
+func stageRequestFiles(sb *sandbox, vm *goja.Runtime, sess *vmSession, req ExecRequest, cfg execConfig, start time.Time) *ExecResult {
+	if len(req.Files) == 0 {
+		return nil
+	}
 	// Stage optional top-level files map through the exact same workspace-jailed atomic/dryRun pipeline as fs.write.
-	if len(req.Files) > 0 {
-		filePaths := make([]string, 0, len(req.Files))
-		for p := range req.Files {
-			filePaths = append(filePaths, p)
-		}
-		slices.Sort(filePaths)
-		for _, relPath := range filePaths {
-			if valErr := validateFilesMapPath(relPath); valErr != nil {
-				return ExecResult{
-					DryRun:      sb.dryRun,
-					SessionId:   sessionID,
-					DurationMs:  time.Since(start).Milliseconds(),
-					Error:       fmt.Sprintf("files[%q]: %v", relPath, valErr),
-					maxOut:      maxOut,
-					resolvedCwd: absRoot,
-				}
+	filePaths := make([]string, 0, len(req.Files))
+	for p := range req.Files {
+		filePaths = append(filePaths, p)
+	}
+	slices.Sort(filePaths)
+	for _, relPath := range filePaths {
+		if valErr := validateFilesMapPath(relPath); valErr != nil {
+			res := ExecResult{
+				DryRun:      sb.dryRun,
+				SessionId:   cfg.sessionID,
+				DurationMs:  time.Since(start).Milliseconds(),
+				Error:       fmt.Sprintf("files[%q]: %v", relPath, valErr),
+				maxOut:      cfg.maxOut,
+				resolvedCwd: sb.root,
 			}
-		}
-		_ = vm.Set("files", toJSValue(vm, req.Files))
-		if sess != nil {
-			sess.boundFilesGlobal = true
-		}
-		for _, relPath := range filePaths {
-			data := []byte(req.Files[relPath])
-			abs, rel, resolveErr := sb.resolvePath(relPath)
-			var stageErr error
-			if resolveErr != nil {
-				stageErr = resolveErr
-			} else if allowErr := sb.checkWriteAllowedData(abs, rel, data); allowErr != nil {
-				stageErr = allowErr
-			} else if wErr := sb.stageWriteResolved(abs, rel, data, nil, false); wErr != nil {
-				stageErr = wErr
-			}
-			if stageErr != nil {
-				rolledBack := sb.atomic && !sb.dryRun && len(sb.stagedOrder) > 0
-				res := ExecResult{
-					DryRun:               sb.dryRun,
-					RolledBack:           rolledBack,
-					CompletedBeforeError: sb.ledger.snapshotSteps(),
-					SessionId:            sessionID,
-					DurationMs:           time.Since(start).Milliseconds(),
-					Error:                fmt.Sprintf("files[%q]: %v", relPath, stageErr),
-					maxOut:               maxOut,
-					resolvedCwd:          absRoot,
-				}
-				if len(sb.committedOnDisk) > 0 {
-					edited, diffs := sb.computeNetDiffs(true)
-					res.EditedFiles = edited
-					res.Diffs = diffs
-					res.SyntaxWarnings = sb.syntaxWarnings
-				}
-				return res
-			}
-			sb.ledger.recordStep(fmt.Sprintf("files[%q]", rel))
+			return &res
 		}
 	}
+	_ = vm.Set("files", toJSValue(vm, req.Files))
+	if sess != nil {
+		sess.boundFilesGlobal = true
+	}
+	for _, relPath := range filePaths {
+		data := []byte(req.Files[relPath])
+		abs, rel, resolveErr := sb.resolvePath(relPath)
+		var stageErr error
+		if resolveErr != nil {
+			stageErr = resolveErr
+		} else if allowErr := sb.checkWriteAllowedData(abs, rel, data); allowErr != nil {
+			stageErr = allowErr
+		} else if wErr := sb.stageWriteResolved(abs, rel, data, nil, false); wErr != nil {
+			stageErr = wErr
+		}
+		if stageErr != nil {
+			rolledBack := sb.atomic && !sb.dryRun && len(sb.stagedOrder) > 0
+			res := ExecResult{
+				DryRun:               sb.dryRun,
+				RolledBack:           rolledBack,
+				CompletedBeforeError: sb.ledger.snapshotSteps(),
+				SessionId:            cfg.sessionID,
+				DurationMs:           time.Since(start).Milliseconds(),
+				Error:                fmt.Sprintf("files[%q]: %v", relPath, stageErr),
+				maxOut:               cfg.maxOut,
+				resolvedCwd:          sb.root,
+			}
+			attachCommittedDiffs(sb, &res)
+			return &res
+		}
+		sb.ledger.recordStep(fmt.Sprintf("files[%q]", rel))
+	}
+	return nil
+}
 
-	var (
-		val    goja.Value
-		runErr error
-	)
-	if prog != nil {
-		val, runErr = vm.RunProgram(prog)
-	}
+func finalizeExecResult(sb *sandbox, val goja.Value, runErr error, cfg execConfig, start time.Time) ExecResult {
 	stdout, truncated, totalBytes, shownBytes, nextOffset, fullText := sb.out.Render()
 	outputId := ""
 	if truncated && fullText != "" {
@@ -6559,83 +3750,124 @@ func runCodeExec(req ExecRequest) ExecResult {
 		runningJobs = globalJobs.RunningSummaries()
 	}
 
+	res := ExecResult{
+		Stdout:       stdout,
+		Truncated:    truncated,
+		TotalBytes:   totalBytes,
+		ShownBytes:   shownBytes,
+		OutputId:     outputId,
+		NextOffset:   nextOffset,
+		DryRun:       sb.dryRun,
+		FailedChecks: failedChecks,
+		RunningJobs:  runningJobs,
+		SessionId:    cfg.sessionID,
+		maxOut:       cfg.maxOut,
+		resolvedCwd:  sb.root,
+	}
+
 	if runErr != nil {
-		rolledBack := sb.atomic && !sb.dryRun && len(sb.stagedOrder) > 0
-		completedBeforeError := sb.ledger.snapshotSteps()
 		errText := runErr.Error()
 		if strings.Contains(errText, "SyntaxError") {
 			errText += "\n[hint: Goja runs synchronous ES6 — avoid async/await, import/export, and check backtick/template escaping]"
 		}
-		res := ExecResult{
-			Stdout:               stdout,
-			Truncated:            truncated,
-			TotalBytes:           totalBytes,
-			ShownBytes:           shownBytes,
-			OutputId:             outputId,
-			NextOffset:           nextOffset,
-			DryRun:               sb.dryRun,
-			RolledBack:           rolledBack,
-			FailedChecks:         failedChecks,
-			CompletedBeforeError: completedBeforeError,
-			RunningJobs:          runningJobs,
-			SessionId:            sessionID,
-			DurationMs:           time.Since(start).Milliseconds(),
-			Error:                errText,
-			maxOut:               maxOut,
-			resolvedCwd:          absRoot,
-		}
-		if len(sb.committedOnDisk) > 0 {
-			edited, diffs := sb.computeNetDiffs(true)
-			res.EditedFiles = edited
-			res.Diffs = diffs
-			res.SyntaxWarnings = sb.syntaxWarnings
-		}
+		res.RolledBack = sb.atomic && !sb.dryRun && len(sb.stagedOrder) > 0
+		res.CompletedBeforeError = sb.ledger.snapshotSteps()
+		res.DurationMs = time.Since(start).Milliseconds()
+		res.Error = errText
+		attachCommittedDiffs(sb, &res)
 		return res
 	}
 
 	if commitErr := sb.commitStaged(); commitErr != nil {
-		return ExecResult{
-			Stdout:               stdout,
-			Truncated:            truncated,
-			TotalBytes:           totalBytes,
-			ShownBytes:           shownBytes,
-			OutputId:             outputId,
-			NextOffset:           nextOffset,
-			DryRun:               sb.dryRun,
-			FailedChecks:         failedChecks,
-			CompletedBeforeError: sb.ledger.snapshotSteps(),
-			RunningJobs:          runningJobs,
-			SessionId:            sessionID,
-			DurationMs:           time.Since(start).Milliseconds(),
-			Error:                "atomic commit failed: " + commitErr.Error(),
-			maxOut:               maxOut,
-			resolvedCwd:          absRoot,
-		}
+		res.CompletedBeforeError = sb.ledger.snapshotSteps()
+		res.DurationMs = time.Since(start).Milliseconds()
+		res.Error = "atomic commit failed: " + commitErr.Error()
+		return res
 	}
 
 	edited, diffs := sb.computeNetDiffs(false)
-	res := ExecResult{
-		Stdout:         stdout,
-		Truncated:      truncated,
-		TotalBytes:     totalBytes,
-		ShownBytes:     shownBytes,
-		OutputId:       outputId,
-		NextOffset:     nextOffset,
-		DryRun:         sb.dryRun,
-		EditedFiles:    edited,
-		Diffs:          diffs,
-		SyntaxWarnings: sb.syntaxWarnings,
-		FailedChecks:   failedChecks,
-		RunningJobs:    runningJobs,
-		SessionId:      sessionID,
-		DurationMs:     time.Since(start).Milliseconds(),
-		maxOut:         maxOut,
-		resolvedCwd:    absRoot,
-	}
+	res.EditedFiles = edited
+	res.Diffs = diffs
+	res.SyntaxWarnings = sb.syntaxWarnings
+	res.DurationMs = time.Since(start).Milliseconds()
 	if val != nil && !goja.IsUndefined(val) && !goja.IsNull(val) {
 		res.Result = val.Export()
 	}
 	return res
+}
+
+func runCodeExec(req ExecRequest) ExecResult {
+	start := time.Now()
+	cfg, early := prepareExecConfig(req, start)
+	if early != nil {
+		return *early
+	}
+
+	var sess *vmSession
+	if cfg.sessionID != "" {
+		sess = globalSessionPool.acquire(cfg.sessionID, req.ReadOnly, req.ResetSession)
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+	}
+
+	absRoot, configuredRoot, err := resolveExecWorkspaceRoot(req, sess)
+	if err != nil {
+		return ExecResult{Error: err.Error(), maxOut: cfg.maxOut}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.timeoutMs)*time.Millisecond)
+	defer cancel()
+
+	vm, scratch, holder := prepareExecSessionVM(sess, configuredRoot, absRoot)
+	sb := newExecSandbox(req, cfg, absRoot, configuredRoot, ctx, scratch)
+	defer sb.cleanupTmpDir()
+	defer sb.closeZipCache()
+	defer func() {
+		if sb.allowShell && (sb.shellExecuted || globalJobs.HasRunningJobs()) {
+			sb.invalidateGlobalWorkspaceCommonDirCache()
+			sb.invalidateGlobalGitValidationCache()
+		}
+	}()
+
+	timer := time.AfterFunc(sb.timeout, func() {
+		vm.Interrupt(fmt.Sprintf("execution timeout exceeded (%dms; pass timeoutMs up to %d for slower builds/tests)", cfg.timeoutMs, maxTimeoutMs))
+	})
+	defer timer.Stop()
+
+	holder.set(sb)
+	defer holder.set(nil)
+	bindHostAPIs(vm, func() *sandbox { return holder.require(vm) }, sb.readOnly, sb.allowShell)
+	bindExecGlobals(vm, req, sess)
+
+	var prog *goja.Program
+	if cfg.hasCode {
+		var lineOffset int
+		var compileErr error
+		prog, lineOffset, compileErr = compileScript(req.Code)
+		if compileErr != nil {
+			return ExecResult{
+				DryRun:      sb.dryRun,
+				SessionId:   cfg.sessionID,
+				DurationMs:  time.Since(start).Milliseconds(),
+				Error:       formatGojaSyntaxError(req.Code, compileErr, lineOffset, sb.readOnly),
+				maxOut:      cfg.maxOut,
+				resolvedCwd: absRoot,
+			}
+		}
+	}
+
+	if stageRes := stageRequestFiles(sb, vm, sess, req, cfg, start); stageRes != nil {
+		return *stageRes
+	}
+
+	var (
+		val    goja.Value
+		runErr error
+	)
+	if prog != nil {
+		val, runErr = vm.RunProgram(prog)
+	}
+	return finalizeExecResult(sb, val, runErr, cfg, start)
 }
 
 func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowShell bool) {
