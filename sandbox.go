@@ -1002,6 +1002,7 @@ var globalGitValidation = newGlobalGitValidationCache(maxGlobalGitValidationCach
 type sandbox struct {
 	root                       string
 	realRoot                   string
+	pinnedRoot                 *safepath.Root
 	configuredRoot             string
 	dryRun                     bool
 	readOnly                   bool
@@ -2308,32 +2309,35 @@ func (s *sandbox) writeContainedFile(abs string, data []byte) error {
 	return s.writeResolvedFile(resolvedAbs, data)
 }
 
-func (s *sandbox) writeResolvedFile(resolvedAbs string, data []byte) error {
-	err := os.WriteFile(resolvedAbs, data, 0644)
-	if err == nil {
-		s.invalidateCommonDirCacheForPath(resolvedAbs)
-		s.invalidateZipCachePath(resolvedAbs)
-		s.gitValidationCache = nil
-		s.invalidateGlobalGitValidationCache(filepath.Dir(resolvedAbs))
-		return nil
+func (s *sandbox) canonicalRoot() (string, error) {
+	if s.realRoot != "" {
+		return s.realRoot, nil
 	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	parentDir := filepath.Dir(resolvedAbs)
-	if err := os.MkdirAll(parentDir, 0755); err != nil {
-		return err
-	}
-	s.invalidateDirCachePath(parentDir)
-	var resolvedRel string
-	resolvedAbs, resolvedRel, err = s.resolvePath(resolvedAbs)
+	realRoot, err := filepath.EvalSymlinks(s.root)
 	if err != nil {
-		return err
+		return "", fmt.Errorf("failed to resolve workspace root %q: %w", s.root, err)
 	}
-	if err := s.checkWriteAllowedData(resolvedAbs, resolvedRel, data); err != nil {
-		return err
+	return realRoot, nil
+}
+
+func (s *sandbox) writeResolvedFile(resolvedAbs string, data []byte) error {
+	var (
+		createdParents bool
+		err            error
+	)
+	if s.pinnedRoot != nil {
+		createdParents, err = s.pinnedRoot.WriteRegularFile(resolvedAbs, data, 0644)
+	} else {
+		realRoot, rerr := s.canonicalRoot()
+		if rerr != nil {
+			return rerr
+		}
+		createdParents, err = safepath.WriteRegularFileContained(realRoot, resolvedAbs, data, 0644)
 	}
-	if err := os.WriteFile(resolvedAbs, data, 0644); err != nil {
+	if createdParents {
+		s.invalidateDirCachePath(filepath.Dir(resolvedAbs))
+	}
+	if err != nil {
 		return err
 	}
 	s.invalidateCommonDirCacheForPath(resolvedAbs)
@@ -2341,6 +2345,17 @@ func (s *sandbox) writeResolvedFile(resolvedAbs string, data []byte) error {
 	s.gitValidationCache = nil
 	s.invalidateGlobalGitValidationCache(filepath.Dir(resolvedAbs))
 	return nil
+}
+
+func (s *sandbox) removeResolvedFile(resolvedAbs string) error {
+	if s.pinnedRoot != nil {
+		return s.pinnedRoot.RemoveFile(resolvedAbs)
+	}
+	realRoot, err := s.canonicalRoot()
+	if err != nil {
+		return err
+	}
+	return safepath.RemoveFileContained(realRoot, resolvedAbs)
 }
 
 // stageWriteResolved stages or writes a file whose path was already resolved and
@@ -2395,6 +2410,7 @@ func (s *sandbox) commitStaged() error {
 	type stagedCommit struct {
 		origAbs     string
 		resolvedAbs string
+		resolvedRel string
 		data        []byte
 	}
 	entries := make([]stagedCommit, 0, len(s.stagedOrder))
@@ -2405,19 +2421,24 @@ func (s *sandbox) commitStaged() error {
 		if err != nil {
 			return err
 		}
-		if err := s.checkWriteAllowed(resolvedAbs, resolvedRel); err != nil {
+		data := s.staged[abs]
+		if err := s.checkWriteAllowedData(resolvedAbs, resolvedRel, data); err != nil {
 			return err
 		}
 		entries = append(entries, stagedCommit{
 			origAbs:     abs,
 			resolvedAbs: resolvedAbs,
-			data:        s.staged[abs],
+			resolvedRel: resolvedRel,
+			data:        data,
 		})
 	}
 	if !s.committedDataDisabled && s.committedData == nil {
 		s.committedData = make(map[string][]byte, len(entries))
 	}
 	for _, entry := range entries {
+		if err := s.checkWriteAllowedData(entry.resolvedAbs, entry.resolvedRel, entry.data); err != nil {
+			return err
+		}
 		if err := s.writeResolvedFile(entry.resolvedAbs, entry.data); err != nil {
 			return err
 		}
@@ -2464,7 +2485,7 @@ func (s *sandbox) revertAll() (int, error) {
 					}
 					continue
 				}
-				if err := os.Remove(resolvedAbs); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
+				if err := s.removeResolvedFile(resolvedAbs); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
 					firstErr = err
 				} else {
 					s.invalidateDirCachePath(resolvedAbs)
@@ -6429,9 +6450,19 @@ func runCodeExec(req ExecRequest) ExecResult {
 		holder = &sandboxHolder{}
 	}
 
+	var pinnedRoot *safepath.Root
+	if !req.ReadOnly {
+		pinnedRoot, err = safepath.OpenRoot(absRoot)
+		if err != nil {
+			return ExecResult{Error: fmt.Sprintf("invalid cwd: %v", err), maxOut: maxOut}
+		}
+		defer func() { _ = pinnedRoot.Close() }()
+	}
+
 	sb := &sandbox{
 		root:            absRoot,
 		realRoot:        absRoot,
+		pinnedRoot:      pinnedRoot,
 		configuredRoot:  configuredRoot,
 		dryRun:          req.DryRun,
 		readOnly:        req.ReadOnly,
