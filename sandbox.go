@@ -6451,7 +6451,21 @@ func runCodeExec(req ExecRequest) ExecResult {
 
 	holder.set(sb)
 	defer holder.set(nil)
-	bindHostAPIs(vm, func() *sandbox { return holder.require(vm) }, sb.readOnly, sb.allowShell)
+	if sess == nil {
+		bindHostAPIs(vm, func() *sandbox { return holder.require(vm) }, sb.readOnly, sb.allowShell)
+	} else if !sess.hostAPIsBound || sess.boundReadOnly != sb.readOnly {
+		sess.dollarFn = bindHostAPIs(vm, func() *sandbox { return holder.require(vm) }, sb.readOnly, sb.allowShell)
+		sess.hostAPIsBound = true
+		sess.boundReadOnly = sb.readOnly
+		sess.boundAllowShell = sb.allowShell
+	} else if !sb.readOnly && sess.boundAllowShell != sb.allowShell {
+		if sb.allowShell {
+			_ = vm.Set("$", sess.dollarFn)
+		} else {
+			_ = vm.Set("$", goja.Undefined())
+		}
+		sess.boundAllowShell = sb.allowShell
+	}
 
 	// Bind per-invocation vars global (always a fresh JS object so values never leak across session turns).
 	if req.Vars != nil {
@@ -6638,7 +6652,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 	return res
 }
 
-func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowShell bool) {
+func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowShell bool) goja.Value {
 	// print / log / preview / console (with scratch ring buffer) / out budget helper
 	printFn := func(call goja.FunctionCall) goja.Value {
 		sb := getSB()
@@ -7907,6 +7921,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 	if readOnly {
 		_ = vm.Set("sh", goja.Undefined())
 		_ = vm.Set("$", goja.Undefined())
+		return nil
 	} else {
 		requireShellAccess := func(method string) *sandbox {
 			sb := getSB()
@@ -7967,14 +7982,15 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			cmdStr := buildShellTemplateCommand(vm, sb.ctx, call)
 			return runShellWithOpts(sb, cmdStr, nil)
 		}
+		dollarVal := vm.ToValue(dollarFn)
 		if allowShell {
-			_ = vm.Set("$", dollarFn)
+			_ = vm.Set("$", dollarVal)
 		} else {
 			_ = vm.Set("$", goja.Undefined())
 		}
 
 		_ = vm.Set("sh", map[string]any{
-			"$": dollarFn,
+			"$": dollarVal,
 			"quote": func(call goja.FunctionCall) goja.Value {
 				sb := getSB()
 				if len(call.Arguments) == 0 {
@@ -8228,5 +8244,6 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				return vm.ToValue(res)
 			},
 		})
+		return dollarVal
 	}
 }
