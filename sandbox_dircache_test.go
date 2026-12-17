@@ -274,7 +274,9 @@ func TestSandboxNonAtomicWriteSingleResolution(t *testing.T) {
 		t.Fatalf("existing-dir non-atomic writes invoked resolvePath %d times for %d writes, want %d (1 per write)", got, fileCount, fileCount)
 	}
 
-	// Missing parent directory: should resolve once before write + once after MkdirAll = 2 total.
+	// Missing parent directory: dirfd-pinned WriteRegularFile creates missing
+	// parents safely relative to the pinned root without needing a second
+	// resolvePath call = 1 total.
 	resolveCalls.Store(0)
 	newRel := "brand/new/nested/file.txt"
 	abs, cleanRel, err := sb.resolvePath(newRel)
@@ -284,8 +286,8 @@ func TestSandboxNonAtomicWriteSingleResolution(t *testing.T) {
 	if err := sb.stageWriteResolved(abs, cleanRel, []byte("created\n"), nil, false); err != nil {
 		t.Fatalf("stageWriteResolved(%q): %v", newRel, err)
 	}
-	if got := resolveCalls.Load(); got != 2 {
-		t.Fatalf("missing-dir non-atomic write invoked resolvePath %d times, want 2", got)
+	if got := resolveCalls.Load(); got != 1 {
+		t.Fatalf("missing-dir non-atomic write invoked resolvePath %d times, want 1", got)
 	}
 	data, err := os.ReadFile(filepath.Join(realRoot, filepath.FromSlash(newRel)))
 	if err != nil || string(data) != "created\n" {
