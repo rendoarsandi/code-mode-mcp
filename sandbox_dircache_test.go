@@ -188,12 +188,12 @@ func TestSandboxReadSmartConcurrentDirCacheRace(t *testing.T) {
 	}
 
 	var paths []string
-	for d := 0; d < 4; d++ {
+	for d := range 4 {
 		dir := filepath.Join(realWS, fmt.Sprintf("pkg%d", d), "sub", "deep")
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatalf("MkdirAll: %v", err)
 		}
-		for f := 0; f < 4; f++ {
+		for f := range 4 {
 			name := fmt.Sprintf("file_%d.go", f)
 			full := filepath.Join(dir, name)
 			content := fmt.Sprintf("package deep\n\nfunc Fn_%d_%d() int { return %d }\n", d, f, d*10+f)
@@ -224,8 +224,8 @@ func TestSandboxReadSmartConcurrentDirCacheRace(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected string result, got %T", res.Result)
 	}
-	for d := 0; d < 4; d++ {
-		for f := 0; f < 4; f++ {
+	for d := range 4 {
+		for f := range 4 {
 			want := fmt.Sprintf("func Fn_%d_%d()", d, f)
 			if !strings.Contains(out, want) {
 				t.Errorf("readSmart output missing %q", want)
@@ -265,7 +265,7 @@ func TestSandboxNonAtomicWriteSingleResolution(t *testing.T) {
 		if err := sb.checkWriteAllowed(abs, cleanRel); err != nil {
 			t.Fatalf("checkWriteAllowed(%q): %v", rel, err)
 		}
-		payload := []byte(fmt.Sprintf("updated %d\n", i))
+		payload := fmt.Appendf(nil, "updated %d\n", i)
 		if err := sb.stageWriteResolved(abs, cleanRel, payload, nil, false); err != nil {
 			t.Fatalf("stageWriteResolved(%q): %v", rel, err)
 		}

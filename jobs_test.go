@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -406,7 +406,7 @@ func BenchmarkHasRunningJobsContentionDuringSpawn(b *testing.B) {
 	stopCh := make(chan struct{})
 	samples := make([][]int64, numReaders)
 	var readerWG sync.WaitGroup
-	for r := 0; r < numReaders; r++ {
+	for r := range numReaders {
 		readerWG.Add(1)
 		go func(idx int) {
 			defer readerWG.Done()
@@ -456,7 +456,7 @@ func BenchmarkHasRunningJobsContentionDuringSpawn(b *testing.B) {
 		all = append(all, s...)
 	}
 	if len(all) > 0 {
-		sort.Slice(all, func(i, j int) bool { return all[i] < all[j] })
+		slices.Sort(all)
 		pct := func(p float64) float64 {
 			idx := int(float64(len(all)-1) * p)
 			return float64(all[idx])
@@ -481,7 +481,7 @@ func BenchmarkSpawnParallelScaling(b *testing.B) {
 				jobs := make([]*bgJob, workers)
 				errs := make([]error, workers)
 				start := make(chan struct{})
-				for w := 0; w < workers; w++ {
+				for w := range workers {
 					wg.Add(1)
 					go func(idx int) {
 						defer wg.Done()
@@ -514,7 +514,7 @@ func TestJobManagerSpawnConcurrencyCap(t *testing.T) {
 
 	// Run concurrent readers while spawns race for slots to verify no races or nil derefs.
 	var readerWG sync.WaitGroup
-	for r := 0; r < 4; r++ {
+	for range 4 {
 		readerWG.Add(1)
 		go func() {
 			defer readerWG.Done()
@@ -537,7 +537,7 @@ func TestJobManagerSpawnConcurrencyCap(t *testing.T) {
 	}
 	results := make([]result, totalAttempts)
 	var spawnWG sync.WaitGroup
-	for i := 0; i < totalAttempts; i++ {
+	for i := range totalAttempts {
 		spawnWG.Add(1)
 		go func(idx int) {
 			defer spawnWG.Done()
@@ -656,7 +656,7 @@ func TestJobManagerSpawnStartFailureReleasesSlot(t *testing.T) {
 			_, _ = m.Kill(j.id)
 		}
 	}()
-	for i := 0; i < maxConcurrentJobs-1; i++ {
+	for i := range maxConcurrentJobs - 1 {
 		j, err := m.Spawn(validDir, "sleep 10", "")
 		if err != nil {
 			t.Fatalf("spawn filler job %d: %v", i, err)

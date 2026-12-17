@@ -25,7 +25,7 @@ func setupDepthTree(tb testing.TB, depth, fileCount int) (string, []string) {
 	}
 	relDir := filepath.Join(parts[1:]...)
 	relPaths := make([]string, fileCount)
-	for i := 0; i < fileCount; i++ {
+	for i := range fileCount {
 		name := fmt.Sprintf("file_%03d.txt", i)
 		full := filepath.Join(leafDir, name)
 		if err := os.WriteFile(full, []byte("hello\n"), 0o644); err != nil {
