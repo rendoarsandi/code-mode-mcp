@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
@@ -868,9 +869,11 @@ type bgJob struct {
 	stdout    *cappedSyncBuffer
 	stderr    *cappedSyncBuffer
 
-	mu      sync.Mutex
-	running bool
-	code    int
+	mu                 sync.Mutex
+	running            bool
+	code               int
+	finalSummary       JobSummary
+	finalSummaryCached bool
 }
 
 func (j *bgJob) summary(includeTail bool) JobSummary {
@@ -878,6 +881,11 @@ func (j *bgJob) summary(includeTail bool) JobSummary {
 	running := j.running
 	code := j.code
 	doneAt := j.doneAt
+	if !running && includeTail && j.finalSummaryCached {
+		cached := j.finalSummary
+		j.mu.Unlock()
+		return cached
+	}
 	j.mu.Unlock()
 
 	elapsed := time.Since(j.startedAt).Milliseconds()
@@ -893,7 +901,7 @@ func (j *bgJob) summary(includeTail bool) JobSummary {
 	if includeTail {
 		tailStr = buildJobTail(j.stdout, j.stderr)
 	}
-	return JobSummary{
+	sum := JobSummary{
 		ID:        j.id,
 		Cmd:       cmdShort,
 		Running:   running,
@@ -902,54 +910,61 @@ func (j *bgJob) summary(includeTail bool) JobSummary {
 		Bytes:     totalBytes,
 		Tail:      tailStr,
 	}
+	if !running && includeTail {
+		j.mu.Lock()
+		if !j.running && !j.finalSummaryCached {
+			j.finalSummary = sum
+			j.finalSummaryCached = true
+		}
+		j.mu.Unlock()
+	}
+	return sum
 }
 
 type jobManager struct {
-	mu       sync.Mutex
-	seq      int
-	starting int
-	jobs     map[int]*bgJob
+	mu           sync.Mutex
+	seq          int
+	starting     atomic.Int64
+	runningCount atomic.Int64
+	jobs         map[int]*bgJob
+	running      map[int]*bgJob
 }
 
 var globalJobs = newJobManager()
 
 func newJobManager() *jobManager {
 	return &jobManager{
-		jobs: make(map[int]*bgJob),
+		jobs:    make(map[int]*bgJob),
+		running: make(map[int]*bgJob),
 	}
 }
 
-func (m *jobManager) runningCountLocked() int {
-	cnt := 0
-	for _, j := range m.jobs {
-		j.mu.Lock()
-		r := j.running
-		j.mu.Unlock()
-		if r {
-			cnt++
-		}
+func (m *jobManager) registerJobLocked(j *bgJob) {
+	m.jobs[j.id] = j
+	if j.running {
+		m.running[j.id] = j
+		m.runningCount.Store(int64(len(m.running)))
 	}
-	return cnt
+}
+
+func (m *jobManager) markJobFinished(j *bgJob, code int, doneAt time.Time) {
+	j.mu.Lock()
+	j.code = code
+	j.running = false
+	j.doneAt = doneAt
+	j.mu.Unlock()
+
+	m.mu.Lock()
+	delete(m.running, j.id)
+	m.runningCount.Store(int64(len(m.running)))
+	m.mu.Unlock()
 }
 
 func (m *jobManager) HasRunningJobs() bool {
 	if m == nil {
 		return false
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.starting > 0 {
-		return true
-	}
-	for _, j := range m.jobs {
-		j.mu.Lock()
-		r := j.running
-		j.mu.Unlock()
-		if r {
-			return true
-		}
-	}
-	return false
+	return m.starting.Load() > 0 || m.runningCount.Load() > 0
 }
 
 func (m *jobManager) pruneFinishedLocked() {
@@ -979,11 +994,11 @@ func (m *jobManager) pruneFinishedLocked() {
 func (m *jobManager) Spawn(cwd, command, stdinStr string) (*bgJob, error) {
 	// Phase 1: reserve a concurrency slot and allocate a job ID under m.mu.
 	m.mu.Lock()
-	if m.runningCountLocked()+m.starting >= maxConcurrentJobs {
+	if len(m.running)+int(m.starting.Load()) >= maxConcurrentJobs {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("background job cap reached (%d running — wait or kill existing jobs via sh.jobs()/sh.kill(id))", maxConcurrentJobs)
 	}
-	m.starting++
+	m.starting.Add(1)
 	m.pruneFinishedLocked()
 	m.seq++
 	id := m.seq
@@ -1004,10 +1019,10 @@ func (m *jobManager) Spawn(cwd, command, stdinStr string) (*bgJob, error) {
 
 	startErr := cmd.Start()
 
-	// Phase 3: release the starting reservation and register the started job.
+	// Phase 3: register the started job before releasing the starting reservation.
 	m.mu.Lock()
-	m.starting--
 	if startErr != nil {
+		m.starting.Add(-1)
 		cancel()
 		m.mu.Unlock()
 		return nil, fmt.Errorf("failed to start job: %w", startErr)
@@ -1024,7 +1039,8 @@ func (m *jobManager) Spawn(cwd, command, stdinStr string) (*bgJob, error) {
 		stderr:    errBuf,
 		running:   true,
 	}
-	m.jobs[id] = job
+	m.registerJobLocked(job)
+	m.starting.Add(-1)
 	m.mu.Unlock()
 
 	go func() {
@@ -1038,11 +1054,7 @@ func (m *jobManager) Spawn(cwd, command, stdinStr string) (*bgJob, error) {
 				code = -1
 			}
 		}
-		job.mu.Lock()
-		job.code = code
-		job.running = false
-		job.doneAt = time.Now()
-		job.mu.Unlock()
+		m.markJobFinished(job, code, time.Now())
 		cancel()
 		close(job.done)
 	}()
@@ -1072,21 +1084,19 @@ func (m *jobManager) List() []JobSummary {
 }
 
 func (m *jobManager) RunningSummaries() []JobSummary {
-	m.mu.Lock()
-	var jobs []*bgJob
-	for _, j := range m.jobs {
-		j.mu.Lock()
-		r := j.running
-		j.mu.Unlock()
-		if r {
-			jobs = append(jobs, j)
-		}
-	}
-	m.mu.Unlock()
-
-	if len(jobs) == 0 {
+	if m == nil || m.runningCount.Load() == 0 {
 		return nil
 	}
+	m.mu.Lock()
+	if len(m.running) == 0 {
+		m.mu.Unlock()
+		return nil
+	}
+	jobs := make([]*bgJob, 0, len(m.running))
+	for _, j := range m.running {
+		jobs = append(jobs, j)
+	}
+	m.mu.Unlock()
 
 	running := make([]JobSummary, 0, len(jobs))
 	for _, j := range jobs {
@@ -1183,6 +1193,8 @@ func (m *jobManager) Kill(id int) (map[string]any, error) {
 func (m *jobManager) Remove(id int) {
 	m.mu.Lock()
 	delete(m.jobs, id)
+	delete(m.running, id)
+	m.runningCount.Store(int64(len(m.running)))
 	m.mu.Unlock()
 }
 
