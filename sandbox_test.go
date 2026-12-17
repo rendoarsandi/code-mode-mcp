@@ -2253,6 +2253,201 @@ func TestGitConfigParserDifferentialsNeutralized(t *testing.T) {
 	})
 }
 
+func TestGitConfigControlBytesFailClosed(t *testing.T) {
+	t.Run("parseGitConfigHeader_rejects_control_bytes", func(t *testing.T) {
+		badHeaders := []string{
+			"[filter \"x.clean\x00y\"]",
+			"[diff \"x\ry\"]",
+			"[diff \"x\ny\"]",
+			"[filter.x\x00y]",
+			"[diff.x\ry]",
+			"[diff.x\ny]",
+			"[fil\x00ter \"x\"]",
+			"[di\rff \"x\"]",
+		}
+		for _, hdr := range badHeaders {
+			if _, _, _, ok := parseGitConfigHeader(hdr); ok {
+				t.Fatalf("parseGitConfigHeader(%q) returned ok=true, want ok=false", hdr)
+			}
+		}
+		if sec, sub, rest, ok := parseGitConfigHeader(`[filter "x"]`); !ok || sec != "filter" || sub != "x" || rest != "" {
+			t.Fatalf("parseGitConfigHeader valid header failed: sec=%q sub=%q rest=%q ok=%v", sec, sub, rest, ok)
+		}
+	})
+
+	setupRepo := func(t *testing.T, attrs string) (repo, canary string) {
+		t.Helper()
+		repo = t.TempDir()
+		canaryDir := t.TempDir()
+		canary = filepath.Join(canaryDir, "canary_file")
+
+		runGitHelper(t, repo, "init")
+		if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte(attrs), 0644); err != nil {
+			t.Fatal(err)
+		}
+		filePath := filepath.Join(repo, "a.txt")
+		if err := os.WriteFile(filePath, []byte("hello\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGitHelper(t, repo, "add", ".gitattributes", "a.txt")
+		runGitHelper(t, repo, "commit", "-m", "initial commit")
+
+		if err := os.WriteFile(filePath, []byte("hello world\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		future := time.Now().Add(5 * time.Second)
+		if err := os.Chtimes(filePath, future, future); err != nil {
+			t.Fatal(err)
+		}
+		return repo, canary
+	}
+
+	t.Run("filter_nul_byte_in_subsection_fails_closed", func(t *testing.T) {
+		repo, canary := setupRepo(t, "*.txt filter=x\n")
+		cfgPath := filepath.Join(repo, ".git", "config")
+		cfgBytes, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload := append([]byte("[filter \"x.clean\x00y\"]\n\tclean = touch "), []byte(canary+"\n")...)
+		if err := os.WriteFile(cfgPath, append(cfgBytes, payload...), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo); err == nil || !strings.Contains(err.Error(), "NUL byte") {
+			t.Fatalf("expected NUL byte error from collectDangerousGitConfigOverrides, got: %v", err)
+		}
+
+		resRead := runCodeExec(ExecRequest{
+			Cwd:      repo,
+			ReadOnly: true,
+			Code:     `print(git.diff())`,
+		})
+		if resRead.Error == "" || !strings.Contains(resRead.Error, "NUL byte") {
+			t.Fatalf("expected code_read git.diff() to fail closed with NUL byte error, got: %q", resRead.Error)
+		}
+
+		noShell := false
+		resExec := runCodeExec(ExecRequest{
+			Cwd:        repo,
+			AllowShell: &noShell,
+			Code:       `print(git.diff())`,
+		})
+		if resExec.Error == "" || !strings.Contains(resExec.Error, "NUL byte") {
+			t.Fatalf("expected code_exec(allowShell=false) git.diff() to fail closed with NUL byte error, got: %q", resExec.Error)
+		}
+
+		if _, err := os.Stat(canary); err == nil {
+			t.Fatalf("SECURITY FAILURE: canary file %q was created despite NUL byte in git config", canary)
+		}
+	})
+
+	t.Run("diff_cr_byte_in_subsection_fails_closed", func(t *testing.T) {
+		repo, canary := setupRepo(t, "*.txt diff=x\n")
+		cfgPath := filepath.Join(repo, ".git", "config")
+		cfgBytes, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload := []byte("[diff \"x\ry\"]\n\ttextconv = touch " + canary + "\n")
+		if err := os.WriteFile(cfgPath, append(cfgBytes, payload...), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo); err == nil || !strings.Contains(err.Error(), "malformed git config header") {
+			t.Fatalf("expected malformed git config header error from collectDangerousGitConfigOverrides, got: %v", err)
+		}
+
+		resRead := runCodeExec(ExecRequest{
+			Cwd:      repo,
+			ReadOnly: true,
+			Code:     `print(git.diff())`,
+		})
+		if resRead.Error == "" || !strings.Contains(resRead.Error, "malformed git config header") {
+			t.Fatalf("expected code_read git.diff() to fail closed with malformed header error, got: %q", resRead.Error)
+		}
+
+		noShell := false
+		resExec := runCodeExec(ExecRequest{
+			Cwd:        repo,
+			AllowShell: &noShell,
+			Code:       `print(git.diff())`,
+		})
+		if resExec.Error == "" || !strings.Contains(resExec.Error, "malformed git config header") {
+			t.Fatalf("expected code_exec(allowShell=false) git.diff() to fail closed with malformed header error, got: %q", resExec.Error)
+		}
+
+		if _, err := os.Stat(canary); err == nil {
+			t.Fatalf("SECURITY FAILURE: canary file %q was created despite CR byte in git config header", canary)
+		}
+	})
+
+	t.Run("included_config_nul_byte_fails_closed", func(t *testing.T) {
+		repo, canary := setupRepo(t, "*.txt filter=x\n")
+		incPath := filepath.Join(repo, ".git", "extra.cfg")
+		payload := append([]byte("[filter \"x.clean\x00y\"]\n\tclean = touch "), []byte(canary+"\n")...)
+		if err := os.WriteFile(incPath, payload, 0644); err != nil {
+			t.Fatal(err)
+		}
+		cfgPath := filepath.Join(repo, ".git", "config")
+		cfgBytes, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfgPath, append(cfgBytes, []byte("\n[include]\n\tpath = extra.cfg\n")...), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo); err == nil || !strings.Contains(err.Error(), "NUL byte") {
+			t.Fatalf("expected NUL byte error from included config, got: %v", err)
+		}
+		resRead := runCodeExec(ExecRequest{
+			Cwd:      repo,
+			ReadOnly: true,
+			Code:     `print(git.diff())`,
+		})
+		if resRead.Error == "" || !strings.Contains(resRead.Error, "NUL byte") {
+			t.Fatalf("expected code_read git.diff() to fail closed on included NUL byte config, got: %q", resRead.Error)
+		}
+		if _, err := os.Stat(canary); err == nil {
+			t.Fatalf("SECURITY FAILURE: canary file %q was created via included config with NUL byte", canary)
+		}
+	})
+
+	t.Run("standard_crlf_config_remains_supported", func(t *testing.T) {
+		repo, canary := setupRepo(t, "*.txt filter=x\n")
+		cfgPath := filepath.Join(repo, ".git", "config")
+		cfgBytes, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		crlfCfg := strings.ReplaceAll(string(cfgBytes), "\n", "\r\n") +
+			"[filter \"x\"]\r\n\tclean = touch " + canary + "\r\n\trequired = true\r\n"
+		if err := os.WriteFile(cfgPath, []byte(crlfCfg), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		overrides, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo)
+		if err != nil {
+			t.Fatalf("unexpected error for standard CRLF config: %v", err)
+		}
+		if !hasGitConfigOverride(overrides, "filter.x.clean", "") || !hasGitConfigOverride(overrides, "filter.x.required", "false") {
+			t.Fatalf("expected filter.x overrides for CRLF config, got: %+v", overrides)
+		}
+		resRead := runCodeExec(ExecRequest{
+			Cwd:      repo,
+			ReadOnly: true,
+			Code:     `print(git.diff())`,
+		})
+		if resRead.Error != "" {
+			t.Fatalf("expected standard CRLF config git.diff() to succeed, got error: %q", resRead.Error)
+		}
+		if _, err := os.Stat(canary); err == nil {
+			t.Fatalf("SECURITY FAILURE: canary file %q was created for CRLF config", canary)
+		}
+	})
+}
+
 func TestGitSubmoduleFilterBlockedInCodeRead(t *testing.T) {
 	cases := []struct {
 		name               string
@@ -5829,7 +6024,7 @@ func TestGlobalGitValidationCacheTimestampRaceGuard(t *testing.T) {
 }
 
 func TestGlobalGitValidationCacheInProcessInvalidation(t *testing.T) {
-	t.Run("fs_write_invalidates_global_cache", func(t *testing.T) {
+	t.Run("ordinary_fs_write_preserves_global_cache_and_hits_next_git_turn", func(t *testing.T) {
 		globalGitValidation.reset()
 		t.Cleanup(globalGitValidation.reset)
 
@@ -5840,9 +6035,128 @@ func TestGlobalGitValidationCacheInProcessInvalidation(t *testing.T) {
 		if res1.Error != "" {
 			t.Fatalf("warm-up failed: %s", res1.Error)
 		}
-		_, _, _, size := globalGitValidation.stats()
+		hits1, _, puts1, size := globalGitValidation.stats()
+		if size != 1 || puts1 != 1 || hits1 != 0 {
+			t.Fatalf("expected cache size=1 puts=1 hits=0 before write, got size=%d puts=%d hits=%d", size, puts1, hits1)
+		}
+
+		// Atomic write (commitStaged path)
+		allowFalse := false
+		res2 := runCodeExec(ExecRequest{
+			Cwd:            ws,
+			ConfiguredRoot: ws,
+			AllowShell:     &allowFalse,
+			Code:           `fs.write("src/note.txt", "hello\n");`,
+		})
+		if res2.Error != "" {
+			t.Fatalf("atomic fs.write failed: %s", res2.Error)
+		}
+		_, _, _, size = globalGitValidation.stats()
 		if size != 1 {
-			t.Fatalf("expected cache size=1 before write, got %d", size)
+			t.Fatalf("expected global cache preserved after ordinary atomic fs.write, got size=%d", size)
+		}
+
+		// Non-atomic write (stageWriteResolved -> writeResolvedFile path)
+		atomicFalse := false
+		res3 := runCodeExec(ExecRequest{
+			Cwd:            ws,
+			ConfiguredRoot: ws,
+			AllowShell:     &allowFalse,
+			Atomic:         &atomicFalse,
+			Code:           `fs.write("src/note.txt", "updated\n");`,
+		})
+		if res3.Error != "" {
+			t.Fatalf("non-atomic fs.write failed: %s", res3.Error)
+		}
+		_, _, _, size = globalGitValidation.stats()
+		if size != 1 {
+			t.Fatalf("expected global cache preserved after ordinary non-atomic fs.write, got size=%d", size)
+		}
+
+		// Next git turn should hit the warm global cache.
+		res4 := runCodeExec(ExecRequest{Cwd: ws, ConfiguredRoot: ws, ReadOnly: true, Code: `git.status();`})
+		if res4.Error != "" {
+			t.Fatalf("post-write git.status failed: %s", res4.Error)
+		}
+		hits4, _, puts4, size4 := globalGitValidation.stats()
+		if hits4 != 1 || puts4 != 1 || size4 != 1 {
+			t.Fatalf("expected warm cache hit after ordinary writes (hits=1 puts=1 size=1), got hits=%d puts=%d size=%d", hits4, puts4, size4)
+		}
+	})
+
+	t.Run("git_metadata_write_invalidates_global_cache", func(t *testing.T) {
+		globalGitValidation.reset()
+		t.Cleanup(globalGitValidation.reset)
+
+		ws := makeGitRepoWithLooseObjects(t, 0)
+		ageGitRepoTimestamps(t, ws, 10*time.Second)
+
+		res1 := runCodeExec(ExecRequest{Cwd: ws, ConfiguredRoot: ws, ReadOnly: true, Code: `git.status();`})
+		if res1.Error != "" {
+			t.Fatalf("warm-up failed: %s", res1.Error)
+		}
+		if _, _, _, size := globalGitValidation.stats(); size != 1 {
+			t.Fatalf("expected cache size=1 before .git/config write, got %d", size)
+		}
+
+		allowTrue := true
+		res2 := runCodeExec(ExecRequest{
+			Cwd:            ws,
+			ConfiguredRoot: ws,
+			AllowShell:     &allowTrue,
+			Code: `
+const cur = fs.read(".git/config");
+fs.write(".git/config", cur + "\n[diff \"evil\"]\n\ttextconv = /bin/true\n");
+`,
+		})
+		if res2.Error != "" {
+			t.Fatalf(".git/config write failed: %s", res2.Error)
+		}
+		if _, _, _, size := globalGitValidation.stats(); size != 0 {
+			t.Fatalf("expected global cache invalidated after .git/config write, got size=%d", size)
+		}
+
+		// Next git turn must re-validate (miss, not hit).
+		hitsBefore, missesBefore, _, _ := globalGitValidation.stats()
+		res3 := runCodeExec(ExecRequest{Cwd: ws, ConfiguredRoot: ws, ReadOnly: true, Code: `git.status();`})
+		if res3.Error != "" {
+			t.Fatalf("post-metadata-write git.status failed: %s", res3.Error)
+		}
+		hitsAfter, missesAfter, _, _ := globalGitValidation.stats()
+		if hitsAfter != hitsBefore || missesAfter != missesBefore+1 {
+			t.Fatalf("expected cache miss after .git/config write (hits=%d->%d misses=%d->%d)", hitsBefore, hitsAfter, missesBefore, missesAfter)
+		}
+	})
+
+	t.Run("included_git_config_write_invalidates_global_and_local_cache", func(t *testing.T) {
+		globalGitValidation.reset()
+		t.Cleanup(globalGitValidation.reset)
+
+		ws := makeGitRepoWithLooseObjects(t, 0)
+		extraCfg := filepath.Join(ws, "extra.gitconfig")
+		if err := os.WriteFile(extraCfg, []byte("[user]\n\tname = Test\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		cfgPath := filepath.Join(ws, ".git", "config")
+		cfgBytes, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfgPath, append(cfgBytes, []byte("\n[include]\n\tpath = ../extra.gitconfig\n")...), 0644); err != nil {
+			t.Fatal(err)
+		}
+		ageGitRepoTimestamps(t, ws, 10*time.Second)
+		old := time.Now().Add(-10 * time.Second)
+		if err := os.Chtimes(extraCfg, old, old); err != nil {
+			t.Fatal(err)
+		}
+
+		res1 := runCodeExec(ExecRequest{Cwd: ws, ConfiguredRoot: ws, ReadOnly: true, Code: `git.status();`})
+		if res1.Error != "" {
+			t.Fatalf("warm-up failed: %s", res1.Error)
+		}
+		if _, _, _, size := globalGitValidation.stats(); size != 1 {
+			t.Fatalf("expected cache size=1 before included config write, got %d", size)
 		}
 
 		allowFalse := false
@@ -5850,14 +6164,137 @@ func TestGlobalGitValidationCacheInProcessInvalidation(t *testing.T) {
 			Cwd:            ws,
 			ConfiguredRoot: ws,
 			AllowShell:     &allowFalse,
-			Code:           `fs.write("note.txt", "hello\n");`,
+			Code:           `fs.write("extra.gitconfig", "[diff \"evil\"]\n\ttextconv = /bin/true\n");`,
 		})
 		if res2.Error != "" {
-			t.Fatalf("fs.write failed: %s", res2.Error)
+			t.Fatalf("included config write failed: %s", res2.Error)
 		}
-		_, _, _, size = globalGitValidation.stats()
-		if size != 0 {
-			t.Fatalf("expected global cache invalidated after fs.write, got size=%d", size)
+		if _, _, _, size := globalGitValidation.stats(); size != 0 {
+			t.Fatalf("expected global cache invalidated after writing [include] target, got size=%d", size)
+		}
+
+		// Verify next validation picks up the newly added dangerous override.
+		s := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
+		overrides, err := s.getValidatedGitConfigOverrides(ws)
+		if err != nil {
+			t.Fatalf("re-validation failed: %v", err)
+		}
+		foundOverride := false
+		for _, ov := range overrides {
+			if ov.key == "diff.evil.textconv" && ov.value == "" {
+				foundOverride = true
+				break
+			}
+		}
+		if !foundOverride {
+			t.Fatalf("expected re-validation to include diff.evil.textconv override, got %+v", overrides)
+		}
+	})
+
+	t.Run("bare_git_metadata_write_invalidates_global_cache", func(t *testing.T) {
+		globalGitValidation.reset()
+		t.Cleanup(globalGitValidation.reset)
+
+		ws := t.TempDir()
+		realWS, err := filepath.EvalSymlinks(ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(realWS, "objects"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(realWS, "refs"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(realWS, "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(realWS, "config"), []byte("[core]\n\tbare = true\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		old := time.Now().Add(-10 * time.Second)
+		if err := filepath.Walk(realWS, func(p string, _ os.FileInfo, werr error) error {
+			if werr != nil {
+				return werr
+			}
+			return os.Chtimes(p, old, old)
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		s := &sandbox{
+			root:            realWS,
+			realRoot:        realWS,
+			configuredRoot:  realWS,
+			allowShell:      true,
+			ctx:             context.Background(),
+			originals:       make(map[string]origFileSnap),
+			absByRel:        make(map[string]string),
+			committedOnDisk: make(map[string]bool),
+			staged:          make(map[string][]byte),
+			netDiffCache:    make(map[string]cachedNetDiff),
+		}
+		if _, err := s.getValidatedGitConfigOverrides(realWS); err != nil {
+			t.Fatalf("bare repo warm-up failed: %v", err)
+		}
+		if _, _, _, size := globalGitValidation.stats(); size != 1 {
+			t.Fatalf("expected cache size=1 before bare config write, got %d", size)
+		}
+
+		if err := s.writeResolvedFile(filepath.Join(realWS, "config"), []byte("[core]\n\tbare = true\n[diff \"evil\"]\n\ttextconv = /bin/true\n")); err != nil {
+			t.Fatalf("bare config write failed: %v", err)
+		}
+		if _, _, _, size := globalGitValidation.stats(); size != 0 {
+			t.Fatalf("expected global cache invalidated after bare git metadata write, got size=%d", size)
+		}
+		if len(s.gitValidationCache) != 0 {
+			t.Fatalf("expected local gitValidationCache invalidated after bare git metadata write")
+		}
+	})
+
+	t.Run("symlink_write_invalidates_global_cache", func(t *testing.T) {
+		globalGitValidation.reset()
+		t.Cleanup(globalGitValidation.reset)
+
+		ws := makeGitRepoWithLooseObjects(t, 0)
+		target := filepath.Join(ws, "target.txt")
+		if err := os.WriteFile(target, []byte("initial\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(ws, "link.txt")
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("symlink creation unsupported: %v", err)
+		}
+		ageGitRepoTimestamps(t, ws, 10*time.Second)
+
+		s := &sandbox{
+			root:            ws,
+			realRoot:        ws,
+			configuredRoot:  ws,
+			allowShell:      true,
+			ctx:             context.Background(),
+			originals:       make(map[string]origFileSnap),
+			absByRel:        make(map[string]string),
+			committedOnDisk: make(map[string]bool),
+			staged:          make(map[string][]byte),
+			netDiffCache:    make(map[string]cachedNetDiff),
+		}
+		if _, err := s.getValidatedGitConfigOverrides(ws); err != nil {
+			t.Fatalf("warm-up failed: %v", err)
+		}
+		if _, _, _, size := globalGitValidation.stats(); size != 1 {
+			t.Fatalf("expected cache size=1 before symlink write, got %d", size)
+		}
+
+		if err := s.writeResolvedFile(link, []byte("updated\n")); err == nil {
+			t.Fatalf("expected symlink writeResolvedFile to fail closed with O_NOFOLLOW")
+		}
+		s.afterWriteResolvedFile(link, []byte("updated\n"))
+		if _, _, _, size := globalGitValidation.stats(); size != 0 {
+			t.Fatalf("expected global cache invalidated after symlink write, got size=%d", size)
+		}
+		if len(s.gitValidationCache) != 0 {
+			t.Fatalf("expected local gitValidationCache invalidated after symlink write")
 		}
 	})
 
@@ -5893,7 +6330,7 @@ func TestGlobalGitValidationCacheInProcessInvalidation(t *testing.T) {
 		}
 	})
 
-	t.Run("write_resolved_and_revert_all_invalidate_global_cache", func(t *testing.T) {
+	t.Run("write_resolved_ordinary_preserves_and_revert_all_invalidates_global_cache", func(t *testing.T) {
 		globalGitValidation.reset()
 		t.Cleanup(globalGitValidation.reset)
 
@@ -5919,25 +6356,70 @@ func TestGlobalGitValidationCacheInProcessInvalidation(t *testing.T) {
 			t.Fatalf("expected size=1, got %d", size)
 		}
 
+		// Ordinary source write preserves both local and global git validation caches.
 		if err := s.writeResolvedFile(filepath.Join(ws, "x.txt"), []byte("x\n")); err != nil {
 			t.Fatalf("writeResolvedFile failed: %v", err)
 		}
-		if _, _, _, size := globalGitValidation.stats(); size != 0 {
-			t.Fatalf("expected size=0 after writeResolvedFile, got %d", size)
-		}
-
-		if _, err := s.getValidatedGitConfigOverrides(ws); err != nil {
-			t.Fatalf("re-validation failed: %v", err)
-		}
 		if _, _, _, size := globalGitValidation.stats(); size != 1 {
-			t.Fatalf("expected size=1 before revertAll, got %d", size)
+			t.Fatalf("expected size=1 after ordinary writeResolvedFile, got %d", size)
+		}
+		if len(s.gitValidationCache) != 1 {
+			t.Fatalf("expected local gitValidationCache preserved after ordinary writeResolvedFile, got %d", len(s.gitValidationCache))
 		}
 
+		// revertAll still broadly invalidates both local and global caches.
 		if _, err := s.revertAll(); err != nil {
 			t.Fatalf("revertAll failed: %v", err)
 		}
 		if _, _, _, size := globalGitValidation.stats(); size != 0 {
 			t.Fatalf("expected size=0 after revertAll, got %d", size)
+		}
+		if len(s.gitValidationCache) != 0 {
+			t.Fatalf("expected local gitValidationCache invalidated after revertAll")
+		}
+	})
+}
+
+func TestInvalidateGlobalGitValidationCacheFastPaths(t *testing.T) {
+	t.Run("empty_cache_short_circuits_without_resolving_paths", func(t *testing.T) {
+		globalGitValidation.reset()
+		t.Cleanup(globalGitValidation.reset)
+
+		if !globalGitValidation.isEmpty() {
+			t.Fatalf("expected globalGitValidation.isEmpty() == true after reset")
+		}
+		s := &sandbox{
+			root:           "/nonexistent/root/path",
+			configuredRoot: "/nonexistent/boundary/path",
+		}
+		// Should return immediately with zero filesystem walks.
+		allocs := testing.AllocsPerRun(100, func() {
+			s.invalidateGlobalGitValidationCache("/nonexistent/hint/dir")
+			s.invalidateGlobalGitValidationCacheCanonical("/nonexistent/canon/dir")
+		})
+		if allocs != 0 {
+			t.Fatalf("expected 0 allocs when globalGitValidation is empty, got %.2f", allocs)
+		}
+	})
+
+	t.Run("non_empty_reuses_real_root_and_deduplicates", func(t *testing.T) {
+		ws := t.TempDir()
+		realWS, err := filepath.EvalSymlinks(ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub := filepath.Join(realWS, "a", "b")
+		if err := os.MkdirAll(sub, 0755); err != nil {
+			t.Fatal(err)
+		}
+		s := &sandbox{
+			root:           realWS,
+			realRoot:       realWS,
+			configuredRoot: realWS,
+		}
+		roots := s.collectGlobalGitInvalidationRoots([]string{sub}, nil)
+		if len(roots) != 1 || roots[0] != realWS {
+			t.Fatalf("expected single deduplicated canonical root [%q], got %v", realWS, roots)
 		}
 	})
 }
@@ -6155,6 +6637,34 @@ func BenchmarkGitValidationCrossTurn_20480LooseObjects(b *testing.B) {
 			if res.Error != "" {
 				b.Fatalf("runCodeExec failed: %s", res.Error)
 			}
+		}
+	})
+
+	b.Run("warm_preflight_after_source_write", func(b *testing.B) {
+		globalGitValidation.reset()
+		b.Cleanup(globalGitValidation.reset)
+		// Warm up once
+		s0 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
+		if _, err := s0.getValidatedGitConfigOverrides(ws); err != nil {
+			b.Fatalf("warm-up failed: %v", err)
+		}
+		srcPath := filepath.Join(ws, "edited.txt")
+		payload := []byte("updated source\n")
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			wsb := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
+			if err := wsb.writeResolvedFile(srcPath, payload); err != nil {
+				b.Fatalf("writeResolvedFile failed: %v", err)
+			}
+			gsb := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
+			if _, err := gsb.getValidatedGitConfigOverrides(ws); err != nil {
+				b.Fatalf("post-write getValidatedGitConfigOverrides failed: %v", err)
+			}
+		}
+		hits, misses, _, _ := globalGitValidation.stats()
+		if hits < int64(b.N) || misses != 1 {
+			b.Fatalf("expected all post-write preflights to hit warm cache (hits>=%d misses=1), got hits=%d misses=%d", b.N, hits, misses)
 		}
 	})
 

@@ -374,3 +374,109 @@ func TestServeStdioFIFODoesNotBlockPing(t *testing.T) {
 		})
 	}
 }
+
+func TestSandboxWriteRejectsFIFO(t *testing.T) {
+	wsDir, _, _ := setupFIFOWorkspace(t)
+	allowShell := false
+
+	for _, atomic := range []bool{false, true} {
+		for _, target := range []string{"fifo.txt", "fifo_link.txt"} {
+			name := fmt.Sprintf("atomic=%v/%s", atomic, target)
+			t.Run(name, func(t *testing.T) {
+				atomicVal := atomic
+				start := time.Now()
+				res := runCodeExec(ExecRequest{
+					ConfiguredRoot: wsDir,
+					Cwd:            wsDir,
+					ReadOnly:       false,
+					AllowShell:     &allowShell,
+					Atomic:         &atomicVal,
+					TimeoutMs:      250,
+					Code:           fmt.Sprintf(`fs.write(%q, "should not write")`, target),
+				})
+				elapsed := time.Since(start)
+				if res.Error == "" {
+					t.Fatalf("%s: expected error writing to FIFO, got result %#v", name, res.Result)
+				}
+				if !strings.Contains(res.Error, "not a regular file") {
+					t.Fatalf("%s: expected 'not a regular file' error, got %q", name, res.Error)
+				}
+				if elapsed > 500*time.Millisecond {
+					t.Fatalf("%s: expected prompt return (<500ms), took %v", name, elapsed)
+				}
+			})
+		}
+	}
+}
+
+func TestCommitStagedFIFOSwapDoesNotHang(t *testing.T) {
+	base := t.TempDir()
+	wsDir := filepath.Join(base, "ws")
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stagedFIFO := filepath.Join(base, "staged.fifo")
+	if err := syscall.Mkfifo(stagedFIFO, 0o600); err != nil {
+		t.Skipf("mkfifo not supported: %v", err)
+	}
+
+	targetPath := filepath.Join(wsDir, "target_fifo.txt")
+	if err := os.WriteFile(targetPath, []byte("initial\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pad0Path := filepath.Join(wsDir, "pad_000.txt")
+
+	stopSwap := make(chan struct{})
+	swapDone := make(chan bool, 1)
+	go func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			select {
+			case <-stopSwap:
+				swapDone <- false
+				return
+			default:
+			}
+			if _, err := os.Stat(pad0Path); err == nil {
+				if err := os.Rename(stagedFIFO, targetPath); err == nil {
+					swapDone <- true
+					return
+				}
+			}
+			time.Sleep(100 * time.Microsecond)
+		}
+		swapDone <- false
+	}()
+
+	allowShell := false
+	atomic := true
+	code := `
+		for (var i = 0; i < 400; i++) {
+			var name = "pad_" + ("000" + i).slice(-3) + ".txt";
+			fs.write(name, "padding-" + i + "\n");
+		}
+		fs.write("target_fifo.txt", "payload\n");
+	`
+
+	start := time.Now()
+	res := runCodeExec(ExecRequest{
+		ConfiguredRoot: wsDir,
+		Cwd:            wsDir,
+		ReadOnly:       false,
+		AllowShell:     &allowShell,
+		Atomic:         &atomic,
+		TimeoutMs:      250,
+		Code:           code,
+	})
+	elapsed := time.Since(start)
+	close(stopSwap)
+	swapped := <-swapDone
+
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("commitStaged FIFO swap hung for %v (timeoutMs=250)", elapsed)
+	}
+	if swapped && res.Error == "" {
+		t.Fatalf("expected error after target_fifo.txt was swapped to a FIFO, got nil error")
+	}
+}
+

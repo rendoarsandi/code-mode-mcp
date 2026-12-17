@@ -5,6 +5,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/dop251/goja"
 )
 
 func TestScratchConsoleEmptyAndNewlineOnlyWrites(t *testing.T) {
@@ -246,6 +249,191 @@ func TestScratchConsoleConcurrentAccess(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestScratchConsoleLazyAllocation(t *testing.T) {
+	sc := newScratchConsole(100)
+	if sc.lines != nil || cap(sc.lines) != 0 {
+		t.Fatalf("expected nil/0-cap lines after newScratchConsole, got len=%d cap=%d", len(sc.lines), cap(sc.lines))
+	}
+
+	// Non-writing operations and empty writes must not allocate backing slice.
+	sc.Write("")
+	if got := sc.Tail(10); got != "" {
+		t.Fatalf("Tail on fresh console = %q, want empty", got)
+	}
+	if got := sc.Buffer(); got != "" {
+		t.Fatalf("Buffer on fresh console = %q, want empty", got)
+	}
+	if got := sc.Dropped(); got != 0 {
+		t.Fatalf("Dropped on fresh console = %d, want 0", got)
+	}
+	sc.Clear()
+	if sc.lines != nil || cap(sc.lines) != 0 {
+		t.Fatalf("expected lines to remain nil/0-cap before first non-empty Write, got len=%d cap=%d", len(sc.lines), cap(sc.lines))
+	}
+
+	// First non-empty Write allocates lazily up to min(maxLines, 64).
+	sc.Write("first")
+	if sc.lines == nil || len(sc.lines) != 1 || cap(sc.lines) != 64 {
+		t.Fatalf("expected len=1 cap=64 after first Write, got len=%d cap=%d", len(sc.lines), cap(sc.lines))
+	}
+	if got := sc.Buffer(); got != "first" {
+		t.Fatalf("Buffer() = %q, want %q", got, "first")
+	}
+
+	// Small maxLines caps initial lazy capacity to maxLines.
+	scSmall := newScratchConsole(10)
+	if scSmall.lines != nil {
+		t.Fatalf("expected nil lines on newScratchConsole(10)")
+	}
+	scSmall.Write("x")
+	if len(scSmall.lines) != 1 || cap(scSmall.lines) != 10 {
+		t.Fatalf("expected len=1 cap=10, got len=%d cap=%d", len(scSmall.lines), cap(scSmall.lines))
+	}
+
+	// Multi-line overflow as the very first Write on a nil-lines console.
+	scOverflow := newScratchConsole(4)
+	scOverflow.Write("a\nb\nc\nd\ne")
+	if got := scOverflow.Buffer(); got != "b\nc\nd\ne" {
+		t.Fatalf("Buffer() = %q, want %q", got, "b\nc\nd\ne")
+	}
+	if got := scOverflow.Dropped(); got != 1 {
+		t.Fatalf("Dropped() = %d, want 1", got)
+	}
+}
+
+func TestSessionPoolConcurrentAcquireDoesNotSerializeVMCreation(t *testing.T) {
+	pool := newSessionPool(8, time.Minute)
+
+	enteredFirst := make(chan struct{})
+	enteredSecond := make(chan struct{})
+	release := make(chan struct{})
+	var mu sync.Mutex
+	calls := 0
+
+	pool.newVM = func() *goja.Runtime {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		switch n {
+		case 1:
+			close(enteredFirst)
+			<-release
+		case 2:
+			close(enteredSecond)
+			close(release)
+		}
+		return newConfiguredVM()
+	}
+
+	var sessA, sessB *vmSession
+	doneA := make(chan struct{})
+	doneB := make(chan struct{})
+
+	go func() {
+		sessA = pool.acquire("distinct-a", true, false)
+		close(doneA)
+	}()
+
+	select {
+	case <-enteredFirst:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first acquire to enter newVM")
+	}
+
+	// While first acquire is blocked inside newVM, a second acquire for a distinct
+	// session ID must also enter newVM concurrently instead of blocking on pool.mu.
+	go func() {
+		sessB = pool.acquire("distinct-b", true, false)
+		close(doneB)
+	}()
+
+	select {
+	case <-enteredSecond:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("second acquire on distinct session ID was blocked by first acquire's newVM")
+	}
+
+	<-doneA
+	<-doneB
+
+	if sessA == nil || sessB == nil || sessA == sessB {
+		t.Fatalf("expected two distinct non-nil sessions, got A=%v B=%v", sessA, sessB)
+	}
+	for name, s := range map[string]*vmSession{"A": sessA, "B": sessB} {
+		s.mu.Lock()
+		if s.vm == nil || s.scratch == nil || s.holder == nil {
+			s.mu.Unlock()
+			t.Fatalf("session %s was not fully initialized: vm=%v scratch=%v holder=%v", name, s.vm, s.scratch, s.holder)
+		}
+		s.mu.Unlock()
+	}
+
+	// Verify concurrent acquire on the SAME session ID serializes initialization via sess.mu.
+	sameEntered := make(chan struct{})
+	sameRelease := make(chan struct{})
+	pool.newVM = func() *goja.Runtime {
+		close(sameEntered)
+		<-sameRelease
+		return newConfiguredVM()
+	}
+
+	var s1, s2 *vmSession
+	s1Done := make(chan struct{})
+	go func() {
+		s1 = pool.acquire("same-id", false, false)
+		close(s1Done)
+	}()
+
+	<-sameEntered
+
+	s2Done := make(chan struct{})
+	go func() {
+		s2 = pool.acquire("same-id", false, false)
+		s2.mu.Lock()
+		if s2.vm == nil || s2.scratch == nil || s2.holder == nil {
+			t.Errorf("concurrent same-id caller observed uninitialized session under sess.mu")
+		}
+		s2.mu.Unlock()
+		close(s2Done)
+	}()
+
+	close(sameRelease)
+	<-s1Done
+	<-s2Done
+	if s1 != s2 {
+		t.Fatalf("expected same session pointer for same-id, got %p vs %p", s1, s2)
+	}
+}
+
+func TestSessionPoolResetClearsBindingState(t *testing.T) {
+	pool := newSessionPool(4, time.Minute)
+	s := pool.acquire("reset-bind", false, false)
+	s.mu.Lock()
+	prevVM := s.vm
+	s.hostAPIsBound = true
+	s.boundReadOnly = false
+	s.boundAllowShell = true
+	s.dollarFn = s.vm.ToValue(func() {})
+	s.boundFilesGlobal = true
+	s.mu.Unlock()
+
+	s2 := pool.acquire("reset-bind", false, true)
+	if s2 != s {
+		t.Fatalf("expected reset to reuse session slot")
+	}
+	s2.mu.Lock()
+	defer s2.mu.Unlock()
+	if s2.vm == nil || s2.vm == prevVM {
+		t.Fatalf("expected fresh VM after reset")
+	}
+	if s2.hostAPIsBound || s2.boundReadOnly || s2.boundAllowShell || s2.dollarFn != nil || s2.boundFilesGlobal {
+		t.Fatalf("expected all binding flags and dollarFn to be cleared after reset, got hostAPIsBound=%v boundReadOnly=%v boundAllowShell=%v dollarFn=%v boundFilesGlobal=%v",
+			s2.hostAPIsBound, s2.boundReadOnly, s2.boundAllowShell, s2.dollarFn, s2.boundFilesGlobal)
+	}
 }
 
 func makeMultiLinePayload(n int) string {
