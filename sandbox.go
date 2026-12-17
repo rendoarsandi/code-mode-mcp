@@ -833,9 +833,7 @@ func prepareExecConfig(req ExecRequest, start time.Time) (execConfig, *ExecResul
 			timeoutMs = defaultExecTimeoutMs
 		}
 	}
-	if timeoutMs > maxTimeoutMs {
-		timeoutMs = maxTimeoutMs
-	}
+	timeoutMs = min(timeoutMs, maxTimeoutMs)
 
 	allowShell := !req.ReadOnly && !req.DryRun
 	if req.AllowShell != nil && !req.ReadOnly && !req.DryRun {

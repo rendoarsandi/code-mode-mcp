@@ -241,9 +241,7 @@ func (s *sandbox) readSmartBoundedFromOpenFile(f *os.File, rel string, fileSize 
 	if opts.HeadLines <= 0 {
 		headCap = 0
 	}
-	if headCap > fileSize {
-		headCap = fileSize
-	}
+	headCap = min(headCap, fileSize)
 
 	var headBuf []byte
 	if headCap > 0 {
@@ -557,9 +555,7 @@ func (s *sandbox) readSmartFiles(paths []string, opts readSmartOptions) (string,
 		curWave := waveSize
 		if !allSmall || totalFullBytes > opts.MaxBytes {
 			estFiles := max(remaining/400+1, workers)
-			if curWave > estFiles {
-				curWave = estFiles
-			}
+			curWave = min(curWave, estFiles)
 		}
 		end := min(start+curWave, n)
 		if err := runRange(start, end, false); err != nil {
@@ -841,9 +837,7 @@ func readFileRange(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall, sig st
 	if hasEnd {
 		endLine = int(call.Arguments[2].ToInteger())
 	}
-	if startLine < 1 {
-		startLine = 1
-	}
+	startLine = max(startLine, 1)
 	lines, err := sb.readFileLineRange(abs, startLine, endLine, hasEnd)
 	if err != nil {
 		panic(vm.NewGoError(err))

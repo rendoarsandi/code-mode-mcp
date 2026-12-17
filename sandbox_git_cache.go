@@ -473,9 +473,7 @@ func cloneGitConfigOverrides(src []gitConfigOverride) []gitConfigOverride {
 	if len(src) == 0 {
 		return nil
 	}
-	out := make([]gitConfigOverride, len(src))
-	copy(out, src)
-	return out
+	return slices.Clone(src)
 }
 
 type globalGitValidationCacheEntry struct {

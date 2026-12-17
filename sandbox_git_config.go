@@ -741,7 +741,7 @@ func isValidGitHeadRef(data []byte) bool {
 	if len(oid) != 40 && len(oid) != 64 {
 		return false
 	}
-	for i := 0; i < len(oid); i++ {
+	for i := range len(oid) {
 		if !isHexDigit(oid[i]) {
 			return false
 		}
@@ -1036,7 +1036,7 @@ func parseGitConfigHeader(line string) (section, subsection, rest string, ok boo
 		subPart := after
 		var sb strings.Builder
 		esc := false
-		for i := 0; i < len(subPart); i++ {
+		for i := range len(subPart) {
 			c := subPart[i]
 			if esc {
 				sb.WriteByte(c)
@@ -1068,7 +1068,7 @@ func isValidGitConfigKey(key string) bool {
 	if key == "" {
 		return false
 	}
-	for i := 0; i < len(key); i++ {
+	for i := range len(key) {
 		c := key[i]
 		isAlpha := c >= 'a' && c <= 'z'
 		isDigit := c >= '0' && c <= '9'
@@ -1109,7 +1109,7 @@ func parseGitConfigKeyValue(line string) (key, val string, ok bool) {
 	var pendingSpace strings.Builder
 	inQuote := false
 	escaped := false
-	for i := 0; i < len(rawVal); i++ {
+	for i := range len(rawVal) {
 		c := rawVal[i]
 		if escaped {
 			if pendingSpace.Len() > 0 {
@@ -1172,7 +1172,7 @@ func joinGitConfigContinuationLines(content string) []string {
 		line := strings.TrimSuffix(raw, "\r")
 		escaped := false
 		commented := false
-		for i := 0; i < len(line); i++ {
+		for i := range len(line) {
 			c := line[i]
 			if escaped {
 				escaped = false

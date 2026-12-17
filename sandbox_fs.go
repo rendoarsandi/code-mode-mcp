@@ -400,9 +400,7 @@ func fsGrepFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 	rawPattern, re := parseRegexArg(vm, call.Arguments[0], sig)
 	matcher := newGrepMatcher(re)
 	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 8, "maxFns", "max")
-	if opts.maxCount > 30 {
-		opts.maxCount = 30
-	}
+	opts.maxCount = min(opts.maxCount, 30)
 
 	entries, _, err := sb.walkEntries(opts.globPat, 2000, opts.ignore)
 	if err != nil {
@@ -483,9 +481,7 @@ func fsFindSymbol(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Va
 	baseName := extractBaseSymbolName(query)
 	baseBytes := []byte(baseName)
 	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 20, "maxResults", "max")
-	if opts.maxCount > 100 {
-		opts.maxCount = 100
-	}
+	opts.maxCount = min(opts.maxCount, 100)
 
 	entries, _, err := sb.walkEntriesFiltered(opts.globPat, 2000, opts.ignore, supportsSymbolExtraction)
 	if err != nil {
@@ -564,9 +560,7 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 	matcher := newWordBoundaryMatcher(baseName)
 	matcher.skipComments = true
 	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 30, "maxCallers", "max")
-	if opts.maxCount > 100 {
-		opts.maxCount = 100
-	}
+	opts.maxCount = min(opts.maxCount, 100)
 
 	entries, _, err := sb.walkEntries(opts.globPat, 2000, opts.ignore)
 	if err != nil {

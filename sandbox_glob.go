@@ -290,7 +290,7 @@ func analyzeGlobPrefix(pattern string) (literal, staticPrefix string) {
 		return pattern, ""
 	}
 	var prefixSegs []string
-	for i := 0; i < len(segs)-1; i++ {
+	for i := range len(segs) - 1 {
 		seg := segs[i]
 		if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, "*?{}") {
 			break
@@ -523,8 +523,7 @@ func relFromRoot(realRoot, p string) string {
 	if p == realRoot {
 		return ""
 	}
-	if strings.HasPrefix(p, realRoot) {
-		rest := p[len(realRoot):]
+	if rest, ok := strings.CutPrefix(p, realRoot); ok {
 		if len(rest) > 0 && rest[0] == filepath.Separator {
 			return filepath.ToSlash(rest[1:])
 		}
