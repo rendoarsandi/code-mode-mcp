@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -139,6 +140,22 @@ func (c *sliceLRUCache[K, V]) deleteFuncLocked(shouldDelete func(K) bool) {
 	c.order = kept
 }
 
+func (c *sliceLRUCache[K, V]) deleteEntryFuncLocked(shouldDelete func(K, V) bool) {
+	if len(c.items) == 0 {
+		return
+	}
+	kept := c.order[:0]
+	for _, k := range c.order {
+		if shouldDelete(k, c.items[k]) {
+			delete(c.items, k)
+			continue
+		}
+		kept = append(kept, k)
+	}
+	clear(c.order[len(kept):])
+	c.order = kept
+}
+
 func (c *sliceLRUCache[K, V]) lenLocked() int {
 	return len(c.items)
 }
@@ -154,6 +171,7 @@ type globalWorkspaceCommonDirCache struct {
 	ttl  time.Duration
 	now  func() time.Time
 	lru  sliceLRUCache[workspaceCommonDirCacheKey, globalWorkspaceCommonDirEntry]
+	size atomic.Int32
 	hits int64
 	puts int64
 }
@@ -169,6 +187,10 @@ func newGlobalWorkspaceCommonDirCache(capacity int, ttl time.Duration) *globalWo
 	}
 }
 
+func (c *globalWorkspaceCommonDirCache) isEmpty() bool {
+	return c.size.Load() == 0
+}
+
 func (c *globalWorkspaceCommonDirCache) get(key workspaceCommonDirCacheKey) (workspaceCommonDirCache, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -178,6 +200,7 @@ func (c *globalWorkspaceCommonDirCache) get(key workspaceCommonDirCacheKey) (wor
 	}
 	if c.ttl > 0 && currentClockTime(c.now).Sub(entry.createdAt) >= c.ttl {
 		c.lru.deleteLocked(key)
+		c.size.Store(int32(c.lru.lenLocked()))
 		return workspaceCommonDirCache{}, false
 	}
 	c.lru.moveToBackLocked(key)
@@ -189,11 +212,12 @@ func (c *globalWorkspaceCommonDirCache) put(key workspaceCommonDirCacheKey, res 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.lru.putLocked(key, globalWorkspaceCommonDirEntry{result: res, createdAt: currentClockTime(c.now)})
+	c.size.Store(int32(c.lru.lenLocked()))
 	c.puts++
 }
 
 func (c *globalWorkspaceCommonDirCache) invalidateRoot(root string) {
-	if root == "" {
+	if root == "" || c.isEmpty() {
 		return
 	}
 	cleanRoot := filepath.Clean(root)
@@ -202,6 +226,7 @@ func (c *globalWorkspaceCommonDirCache) invalidateRoot(root string) {
 	c.lru.deleteFuncLocked(func(k workspaceCommonDirCacheKey) bool {
 		return pathsOverlap(cleanRoot, k.root)
 	})
+	c.size.Store(int32(c.lru.lenLocked()))
 }
 
 func (c *globalWorkspaceCommonDirCache) stats() (hits, puts int64, size int) {
@@ -214,6 +239,7 @@ func (c *globalWorkspaceCommonDirCache) reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.lru.resetLocked()
+	c.size.Store(0)
 	c.hits = 0
 	c.puts = 0
 }
@@ -375,10 +401,25 @@ func (fp *gitValidationFingerprint) recordAbsent(path string) {
 }
 
 func (fp *gitValidationFingerprint) finalize() {
-	if fp == nil {
-		return
+	// Keep fp.seen populated for O(depth) tracksPath lookups during scoped
+	// write invalidation; fp.seen is already bounded by fp.maxPaths.
+}
+
+func (fp *gitValidationFingerprint) tracksPath(path string) bool {
+	if fp == nil || fp.overflow || path == "" || len(fp.seen) == 0 {
+		return false
 	}
-	fp.seen = nil
+	cur := filepath.Clean(path)
+	for {
+		if _, ok := fp.seen[cur]; ok {
+			return true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
 }
 
 func (fp *gitValidationFingerprint) cacheable(now time.Time, guardWindow time.Duration) bool {
@@ -448,6 +489,7 @@ type globalGitValidationCache struct {
 	maxPaths    int
 	now         func() time.Time
 	lru         sliceLRUCache[gitValidationCacheKey, globalGitValidationCacheEntry]
+	size        atomic.Int32
 	hits        int64
 	misses      int64
 	puts        int64
@@ -465,6 +507,10 @@ func newGlobalGitValidationCache(capacity int, guardWindow time.Duration) *globa
 	}
 }
 
+func (c *globalGitValidationCache) isEmpty() bool {
+	return c.size.Load() == 0
+}
+
 func (c *globalGitValidationCache) maxFingerprintPaths() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -475,12 +521,17 @@ func (c *globalGitValidationCache) maxFingerprintPaths() int {
 }
 
 func (c *globalGitValidationCache) getVerified(key gitValidationCacheKey) ([]gitConfigOverride, bool) {
+	overrides, _, ok := c.getVerifiedWithFingerprint(key)
+	return overrides, ok
+}
+
+func (c *globalGitValidationCache) getVerifiedWithFingerprint(key gitValidationCacheKey) ([]gitConfigOverride, *gitValidationFingerprint, bool) {
 	c.mu.Lock()
 	entry, ok := c.lru.getLocked(key)
 	if !ok {
 		c.misses++
 		c.mu.Unlock()
-		return nil, false
+		return nil, nil, false
 	}
 	now := currentClockTime(c.now)
 	guardWindow := c.guardWindow
@@ -490,10 +541,11 @@ func (c *globalGitValidationCache) getVerified(key gitValidationCacheKey) ([]git
 		c.mu.Lock()
 		if cur, exists := c.lru.getLocked(key); exists && cur.fingerprint == entry.fingerprint {
 			c.lru.deleteLocked(key)
+			c.size.Store(int32(c.lru.lenLocked()))
 		}
 		c.misses++
 		c.mu.Unlock()
-		return nil, false
+		return nil, nil, false
 	}
 
 	c.mu.Lock()
@@ -502,7 +554,7 @@ func (c *globalGitValidationCache) getVerified(key gitValidationCacheKey) ([]git
 	}
 	c.hits++
 	c.mu.Unlock()
-	return cloneGitConfigOverrides(entry.overrides), true
+	return cloneGitConfigOverrides(entry.overrides), entry.fingerprint, true
 }
 
 func (c *globalGitValidationCache) put(key gitValidationCacheKey, overrides []gitConfigOverride, fp *gitValidationFingerprint) bool {
@@ -517,6 +569,7 @@ func (c *globalGitValidationCache) put(key gitValidationCacheKey, overrides []gi
 		fingerprint: fp,
 	}
 	c.lru.putLocked(key, entry)
+	c.size.Store(int32(c.lru.lenLocked()))
 	c.puts++
 	return true
 }
@@ -529,7 +582,7 @@ func pathsOverlap(a, b string) bool {
 }
 
 func (c *globalGitValidationCache) invalidateRoot(root string) {
-	if root == "" {
+	if root == "" || c.isEmpty() {
 		return
 	}
 	cleanRoot := filepath.Clean(root)
@@ -538,6 +591,46 @@ func (c *globalGitValidationCache) invalidateRoot(root string) {
 	c.lru.deleteFuncLocked(func(k gitValidationCacheKey) bool {
 		return pathsOverlap(cleanRoot, k.root) || pathsOverlap(cleanRoot, k.boundaryRoot)
 	})
+	c.size.Store(int32(c.lru.lenLocked()))
+}
+
+func (c *globalGitValidationCache) invalidateRoots(roots []string) {
+	if len(roots) == 0 || c.isEmpty() {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lru.lenLocked() == 0 {
+		return
+	}
+	c.lru.deleteFuncLocked(func(k gitValidationCacheKey) bool {
+		for _, r := range roots {
+			if pathsOverlap(r, k.root) || pathsOverlap(r, k.boundaryRoot) {
+				return true
+			}
+		}
+		return false
+	})
+	c.size.Store(int32(c.lru.lenLocked()))
+}
+
+func (c *globalGitValidationCache) invalidatePath(path string) bool {
+	if path == "" || c.isEmpty() {
+		return false
+	}
+	cleanPath := filepath.Clean(path)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	before := c.lru.lenLocked()
+	if before == 0 {
+		return false
+	}
+	c.lru.deleteEntryFuncLocked(func(_ gitValidationCacheKey, entry globalGitValidationCacheEntry) bool {
+		return entry.fingerprint == nil || entry.fingerprint.overflow || entry.fingerprint.tracksPath(cleanPath)
+	})
+	after := c.lru.lenLocked()
+	c.size.Store(int32(after))
+	return after != before
 }
 
 func (c *globalGitValidationCache) stats() (hits, misses, puts int64, size int) {
@@ -550,6 +643,7 @@ func (c *globalGitValidationCache) reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.lru.resetLocked()
+	c.size.Store(0)
 	c.hits = 0
 	c.misses = 0
 	c.puts = 0
@@ -558,39 +652,171 @@ func (c *globalGitValidationCache) reset() {
 var globalGitValidation = newGlobalGitValidationCache(maxGlobalGitValidationCacheEntries, gitValidationTimestampGuardWindow)
 
 func invalidateCanonicalAndCleanRoots(invalidate func(string), dirs ...string) {
+	seen := make([]string, 0, len(dirs)*2)
+	emit := func(p string) {
+		if p == "" || slices.Contains(seen, p) {
+			return
+		}
+		seen = append(seen, p)
+		invalidate(p)
+	}
+	seenInput := make([]string, 0, len(dirs))
 	for _, d := range dirs {
 		if d == "" {
 			continue
 		}
-		if canonDir, err := safepath.ResolveCanonicalPath(d); err == nil {
-			invalidate(canonDir)
+		cleanDir := filepath.Clean(d)
+		if slices.Contains(seenInput, cleanDir) {
+			continue
 		}
-		invalidate(filepath.Clean(d))
+		seenInput = append(seenInput, cleanDir)
+		if canonDir, err := safepath.ResolveCanonicalPath(cleanDir); err == nil {
+			emit(canonDir)
+		}
+		emit(cleanDir)
 	}
 }
 
+func (s *sandbox) canonicalGitBoundaryRoot() string {
+	boundary := s.gitBoundaryRoot()
+	if boundary == "" {
+		return ""
+	}
+	cleanBoundary := filepath.Clean(boundary)
+	if s.realRoot != "" {
+		cleanReal := filepath.Clean(s.realRoot)
+		if cleanBoundary == cleanReal || (s.root != "" && cleanBoundary == filepath.Clean(s.root)) {
+			return cleanReal
+		}
+	}
+	if s.canonGitBoundarySrc == cleanBoundary && s.canonGitBoundary != "" {
+		return s.canonGitBoundary
+	}
+	if canon, err := safepath.ResolveCanonicalPath(cleanBoundary); err == nil {
+		s.canonGitBoundarySrc = cleanBoundary
+		s.canonGitBoundary = canon
+		return canon
+	}
+	return cleanBoundary
+}
+
+func (s *sandbox) collectGlobalGitInvalidationRoots(canonHintDirs, rawHintDirs []string) []string {
+	roots := make([]string, 0, 4+len(canonHintDirs)+len(rawHintDirs)*2)
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		cp := filepath.Clean(p)
+		if !slices.Contains(roots, cp) {
+			roots = append(roots, cp)
+		}
+	}
+
+	var cleanRealRoot string
+	if s.realRoot != "" {
+		cleanRealRoot = filepath.Clean(s.realRoot)
+		add(cleanRealRoot)
+		if s.root != "" {
+			add(s.root)
+		}
+	} else if s.root != "" {
+		cleanRoot := filepath.Clean(s.root)
+		if canonRoot, err := safepath.ResolveCanonicalPath(cleanRoot); err == nil {
+			add(canonRoot)
+		}
+		add(cleanRoot)
+	}
+
+	if boundary := s.gitBoundaryRoot(); boundary != "" {
+		add(s.canonicalGitBoundaryRoot())
+		add(boundary)
+	}
+
+	for _, d := range canonHintDirs {
+		if d == "" {
+			continue
+		}
+		cp := filepath.Clean(d)
+		// If cp is already canonical and within cleanRealRoot, cleanRealRoot
+		// already covers all overlapping cache keys.
+		if cleanRealRoot != "" && safepath.IsWithinRoot(cleanRealRoot, cp) {
+			continue
+		}
+		add(cp)
+	}
+
+	seenRaw := make([]string, 0, len(rawHintDirs))
+	for _, d := range rawHintDirs {
+		if d == "" {
+			continue
+		}
+		cp := filepath.Clean(d)
+		if slices.Contains(seenRaw, cp) {
+			continue
+		}
+		seenRaw = append(seenRaw, cp)
+		if slices.Contains(roots, cp) {
+			continue
+		}
+		if canonDir, err := safepath.ResolveCanonicalPath(cp); err == nil {
+			add(canonDir)
+		}
+		add(cp)
+	}
+	return roots
+}
+
 func (s *sandbox) invalidateGlobalWorkspaceCommonDirCache(hintDirs ...string) {
+	if globalWorkspaceCommonDirs.isEmpty() {
+		return
+	}
 	if s.workspaceCommonDirs != nil && s.workspaceCommonDirs.root != "" {
 		globalWorkspaceCommonDirs.invalidateRoot(s.workspaceCommonDirs.root)
 	}
-	invalidateCanonicalAndCleanRoots(globalWorkspaceCommonDirs.invalidateRoot, s.gitBoundaryRoot())
+	boundary := s.gitBoundaryRoot()
+	if boundary != "" {
+		canonBoundary := s.canonicalGitBoundaryRoot()
+		globalWorkspaceCommonDirs.invalidateRoot(canonBoundary)
+		cleanBoundary := filepath.Clean(boundary)
+		if cleanBoundary != canonBoundary {
+			globalWorkspaceCommonDirs.invalidateRoot(cleanBoundary)
+		}
+	}
 	invalidateCanonicalAndCleanRoots(globalWorkspaceCommonDirs.invalidateRoot, hintDirs...)
 }
 
 func (s *sandbox) invalidateGlobalGitValidationCache(hintDirs ...string) {
-	invalidateCanonicalAndCleanRoots(globalGitValidation.invalidateRoot, s.root, s.gitBoundaryRoot())
-	invalidateCanonicalAndCleanRoots(globalGitValidation.invalidateRoot, hintDirs...)
+	if globalGitValidation.isEmpty() {
+		return
+	}
+	roots := s.collectGlobalGitInvalidationRoots(nil, hintDirs)
+	globalGitValidation.invalidateRoots(roots)
 }
 
-func (s *sandbox) invalidateCommonDirCacheForPath(path string) {
-	if path == "" {
+func (s *sandbox) invalidateGlobalGitValidationCacheCanonical(canonHintDirs ...string) {
+	if globalGitValidation.isEmpty() {
 		return
+	}
+	roots := s.collectGlobalGitInvalidationRoots(canonHintDirs, nil)
+	globalGitValidation.invalidateRoots(roots)
+}
+
+func (s *sandbox) invalidateCommonDirCacheForPath(path string) (lstatChecked bool, isSymlink bool) {
+	if path == "" {
+		return false, false
+	}
+	if s.commonDirDiskCache == nil && s.workspaceCommonDirs == nil && globalWorkspaceCommonDirs.isEmpty() {
+		return false, false
 	}
 	cp := filepath.Clean(path)
 	shouldInvalidate := strings.EqualFold(filepath.Base(cp), "commondir")
 	if !shouldInvalidate {
-		if info, err := os.Lstat(cp); err == nil && info.Mode()&os.ModeSymlink != 0 {
-			shouldInvalidate = true
+		if info, err := os.Lstat(cp); err == nil {
+			lstatChecked = true
+			if info.Mode()&os.ModeSymlink != 0 {
+				isSymlink = true
+				shouldInvalidate = true
+			}
 		}
 	}
 	if shouldInvalidate {
@@ -600,4 +826,5 @@ func (s *sandbox) invalidateCommonDirCacheForPath(path string) {
 		s.workspaceCommonDirs = nil
 		s.invalidateGlobalWorkspaceCommonDirCache(filepath.Dir(cp))
 	}
+	return lstatChecked, isSymlink
 }

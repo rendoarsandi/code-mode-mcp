@@ -13,10 +13,45 @@ var newlineByteSlice = []byte{'\n'}
 // scans single-line slices from a file buffer without mutating state, making it
 // safe for concurrent use across parallel scan workers.
 type grepMatcher struct {
-	re         *regexp.Regexp
-	prefix     []byte
-	complete   bool
-	impossible bool
+	re           *regexp.Regexp
+	prefix       []byte
+	complete     bool
+	impossible   bool
+	wordBoundary bool
+	skipComments bool
+}
+
+// isASCIIWordByte reports whether b is an ASCII word byte ([0-9A-Za-z_]),
+// matching Go regexp (RE2) \b word-character semantics.
+func isASCIIWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+// isCommentOnlyLine reports whether lineBytes is empty/whitespace-only or
+// begins (after leading whitespace) with a common comment prefix (#, *, //, /*).
+// It scans only from the start of the line for ASCII whitespace and falls back
+// to bytes.TrimSpace only when a leading non-ASCII byte (>= 0x80) is seen.
+func isCommentOnlyLine(lineBytes []byte) bool {
+	i := 0
+	for i < len(lineBytes) {
+		b := lineBytes[i]
+		if b == ' ' || (b >= '\t' && b <= '\r') {
+			i++
+			continue
+		}
+		var rem []byte
+		if b >= 0x80 {
+			rem = bytes.TrimSpace(lineBytes[i:])
+			if len(rem) == 0 {
+				return true
+			}
+		} else {
+			rem = lineBytes[i:]
+		}
+		return rem[0] == '#' || rem[0] == '*' ||
+			(len(rem) >= 2 && rem[0] == '/' && (rem[1] == '/' || rem[1] == '*'))
+	}
+	return true
 }
 
 // isPureLiteralSyntax reports whether r matches only an unanchored,
@@ -81,27 +116,99 @@ func extractRequiredLiteralSyntax(r *syntax.Regexp) string {
 	}
 }
 
-func extractRequiredLiteral(expr string) string {
-	parsed, err := syntax.Parse(expr, syntax.Perl)
-	if err != nil {
-		return ""
+// appendPureLiteralSyntax appends the exact case-sensitive, single-line literal
+// bytes of r to b if r consists solely of case-sensitive literals, captures,
+// and concatenations.
+func appendPureLiteralSyntax(r *syntax.Regexp, b *strings.Builder) bool {
+	switch r.Op {
+	case syntax.OpLiteral:
+		if r.Flags&syntax.FoldCase != 0 {
+			return false
+		}
+		for _, ru := range r.Rune {
+			if ru == '\n' {
+				return false
+			}
+			b.WriteRune(ru)
+		}
+		return true
+	case syntax.OpConcat, syntax.OpCapture:
+		for _, sub := range r.Sub {
+			if !appendPureLiteralSyntax(sub, b) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
 	}
-	return extractRequiredLiteralSyntax(parsed)
+}
+
+// extractWordBoundaryLiteralSyntax reports whether r is strictly a
+// \b<literal>\b pattern (optionally wrapped in capturing groups) where
+// <literal> is a non-empty, single-line, case-sensitive literal sequence.
+func extractWordBoundaryLiteralSyntax(r *syntax.Regexp) (string, bool) {
+	for r.Op == syntax.OpCapture && len(r.Sub) == 1 {
+		r = r.Sub[0]
+	}
+	if r.Op != syntax.OpConcat || len(r.Sub) < 3 {
+		return "", false
+	}
+	if r.Sub[0].Op != syntax.OpWordBoundary || r.Sub[len(r.Sub)-1].Op != syntax.OpWordBoundary {
+		return "", false
+	}
+	var b strings.Builder
+	for _, sub := range r.Sub[1 : len(r.Sub)-1] {
+		if !appendPureLiteralSyntax(sub, &b) {
+			return "", false
+		}
+	}
+	if b.Len() == 0 {
+		return "", false
+	}
+	return b.String(), true
+}
+
+// newWordBoundaryMatcher builds a grepMatcher that matches symbol as an ASCII
+// word-boundary literal (\b<symbol>\b) using direct byte scanning without
+// compiling a regular expression.
+func newWordBoundaryMatcher(symbol string) grepMatcher {
+	if symbol == "" {
+		return newGrepMatcher(regexp.MustCompile(`\b\b`))
+	}
+	if strings.IndexByte(symbol, '\n') >= 0 {
+		return grepMatcher{impossible: true}
+	}
+	return grepMatcher{
+		prefix:       []byte(symbol),
+		wordBoundary: true,
+	}
 }
 
 // newGrepMatcher builds a grepMatcher from re by computing re.LiteralPrefix() once.
-// When re.LiteralPrefix() is empty (for example `\bfoo\b`), it falls back to
+// When re.LiteralPrefix() is empty (for example `\bfoo\b`), it first checks for
+// a strict `\b<literal>\b` pattern (enabling direct byte-level word-boundary
+// scanning while keeping complete=false), and otherwise falls back to
 // extracting a required case-sensitive literal substring from top-level
-// concatenations while keeping complete=false so scanLines always verifies
-// candidate lines with re.Match.
+// concatenations verified with re.Match.
 func newGrepMatcher(re *regexp.Regexp) grepMatcher {
 	prefix, complete := re.LiteralPrefix()
 	if prefix == "" {
-		if lit := extractRequiredLiteral(re.String()); lit != "" {
-			return grepMatcher{
-				re:       re,
-				prefix:   []byte(lit),
-				complete: false,
+		if parsed, err := syntax.Parse(re.String(), syntax.Perl); err == nil {
+			if lit, ok := extractWordBoundaryLiteralSyntax(parsed); ok {
+				return grepMatcher{
+					re:           re,
+					prefix:       []byte(lit),
+					complete:     false,
+					wordBoundary: true,
+				}
+			}
+			if lit := extractRequiredLiteralSyntax(parsed); lit != "" {
+				return grepMatcher{
+					re:       re,
+					prefix:   []byte(lit),
+					complete: false,
+				}
 			}
 		}
 		return grepMatcher{re: re}
@@ -116,6 +223,34 @@ func newGrepMatcher(re *regexp.Regexp) grepMatcher {
 		re:       re,
 		prefix:   []byte(prefix),
 		complete: complete,
+	}
+}
+
+// matchWordBoundary reports whether m.prefix occurs in lineBytes (starting at
+// or after firstHit, where lineBytes[firstHit:] begins with m.prefix) with
+// ASCII word boundaries (\b) on both sides.
+func (m grepMatcher) matchWordBoundary(lineBytes []byte, firstHit int) bool {
+	pLen := len(m.prefix)
+	firstWord := isASCIIWordByte(m.prefix[0])
+	lastWord := isASCIIWordByte(m.prefix[pLen-1])
+
+	idx := firstHit
+	for {
+		prevWord := idx > 0 && isASCIIWordByte(lineBytes[idx-1])
+		end := idx + pLen
+		nextWord := end < len(lineBytes) && isASCIIWordByte(lineBytes[end])
+		if prevWord != firstWord && lastWord != nextWord {
+			return true
+		}
+		next := idx + 1
+		if next+pLen > len(lineBytes) {
+			return false
+		}
+		rel := bytes.Index(lineBytes[next:], m.prefix)
+		if rel < 0 {
+			return false
+		}
+		idx = next + rel
 	}
 }
 
@@ -141,7 +276,7 @@ func (m grepMatcher) scanLines(data []byte, fn func(lineNum int, lineBytes []byt
 			} else {
 				lineBytes = rem
 			}
-			if m.re.Match(lineBytes) {
+			if (!m.skipComments || !isCommentOnlyLine(lineBytes)) && m.re.Match(lineBytes) {
 				if !fn(lineNum, lineBytes) {
 					return
 				}
@@ -175,9 +310,19 @@ func (m grepMatcher) scanLines(data []byte, fn func(lineNum int, lineBytes []byt
 			nextPos = lineEnd + 1
 		}
 		lineBytes := data[lineStart:lineEnd]
-		if m.complete || m.re.Match(lineBytes) {
-			if !fn(lineNum, lineBytes) {
-				return
+		if !m.skipComments || !isCommentOnlyLine(lineBytes) {
+			matched := m.complete
+			if !matched {
+				if m.wordBoundary {
+					matched = m.matchWordBoundary(lineBytes, hit-lineStart)
+				} else {
+					matched = m.re.Match(lineBytes)
+				}
+			}
+			if matched {
+				if !fn(lineNum, lineBytes) {
+					return
+				}
 			}
 		}
 		if nextPos >= len(data) {

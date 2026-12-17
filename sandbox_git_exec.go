@@ -103,7 +103,7 @@ func (s *sandbox) getValidatedGitConfigOverrides(boundaryRoot string) ([]gitConf
 	}
 	if !s.gitValidationCacheDisabled && s.gitValidationCache != nil {
 		if cached, ok := s.gitValidationCache[key]; ok {
-			return cloneGitConfigOverrides(cached), nil
+			return cloneGitConfigOverrides(cached.overrides), nil
 		}
 	}
 
@@ -123,11 +123,14 @@ func (s *sandbox) getValidatedGitConfigOverrides(boundaryRoot string) ([]gitConf
 					boundaryRoot: canonBoundary,
 				}
 				hasGlobalKey = true
-				if cached, ok := globalGitValidation.getVerified(globalKey); ok {
+				if cached, fp, ok := globalGitValidation.getVerifiedWithFingerprint(globalKey); ok {
 					if s.gitValidationCache == nil {
-						s.gitValidationCache = make(map[gitValidationCacheKey][]gitConfigOverride, 1)
+						s.gitValidationCache = make(map[gitValidationCacheKey]globalGitValidationCacheEntry, 1)
 					}
-					s.gitValidationCache[key] = cloneGitConfigOverrides(cached)
+					s.gitValidationCache[key] = globalGitValidationCacheEntry{
+						overrides:   cloneGitConfigOverrides(cached),
+						fingerprint: fp,
+					}
 					return cached, nil
 				}
 			}
@@ -152,9 +155,12 @@ func (s *sandbox) getValidatedGitConfigOverrides(boundaryRoot string) ([]gitConf
 	}
 	if !s.gitValidationCacheDisabled {
 		if s.gitValidationCache == nil {
-			s.gitValidationCache = make(map[gitValidationCacheKey][]gitConfigOverride, 1)
+			s.gitValidationCache = make(map[gitValidationCacheKey]globalGitValidationCacheEntry, 1)
 		}
-		s.gitValidationCache[key] = cloneGitConfigOverrides(overrides)
+		s.gitValidationCache[key] = globalGitValidationCacheEntry{
+			overrides:   cloneGitConfigOverrides(overrides),
+			fingerprint: fp,
+		}
 	}
 	return cloneGitConfigOverrides(overrides), nil
 }

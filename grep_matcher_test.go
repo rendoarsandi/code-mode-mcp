@@ -151,6 +151,188 @@ func TestGrepMatcherNonLiteralUsesPerLineFallback(t *testing.T) {
 	}
 }
 
+func TestGrepMatcherWordBoundaryEquivalence(t *testing.T) {
+	modeCases := []struct {
+		pattern          string
+		wantWordBoundary bool
+		wantPrefix       string
+	}{
+		{pattern: `\bfoo\b`, wantWordBoundary: true, wantPrefix: "foo"},
+		{pattern: `\bfoo\.bar\b`, wantWordBoundary: true, wantPrefix: "foo.bar"},
+		{pattern: `\b(foo)\b`, wantWordBoundary: true, wantPrefix: "foo"},
+		{pattern: `(\bfoo\b)`, wantWordBoundary: true, wantPrefix: "foo"},
+		{pattern: `\b(foo)(bar)\b`, wantWordBoundary: true, wantPrefix: "foobar"},
+		{pattern: `(?i)\bfoo\b`, wantWordBoundary: false, wantPrefix: ""},
+		{pattern: `\bfoo\b|\bbar\b`, wantWordBoundary: false, wantPrefix: ""},
+		{pattern: "\\bfoo\nbar\\b", wantWordBoundary: false, wantPrefix: ""},
+		{pattern: `\b\b`, wantWordBoundary: false, wantPrefix: ""},
+		{pattern: `\bfoo\bbar\b`, wantWordBoundary: false, wantPrefix: "foo"},
+		{pattern: `\bfoo`, wantWordBoundary: false, wantPrefix: "foo"},
+	}
+	for _, tc := range modeCases {
+		re := regexp.MustCompile(tc.pattern)
+		m := newGrepMatcher(re)
+		if m.wordBoundary != tc.wantWordBoundary || string(m.prefix) != tc.wantPrefix || m.complete {
+			t.Errorf("pattern %q: got wordBoundary=%v prefix=%q complete=%v; want wordBoundary=%v prefix=%q complete=false",
+				tc.pattern, m.wordBoundary, string(m.prefix), m.complete, tc.wantWordBoundary, tc.wantPrefix)
+		}
+	}
+
+	inputs := []struct {
+		name string
+		data string
+	}{
+		{
+			name: "decoys_and_multiple_occurrences",
+			data: "TargetDecoy + MyTargetHelper\n" +
+				"TargetDecoy + Target()\n" +
+				"MyTarget + TargetDecoy + Target + Target2\n" +
+				"Target\n" +
+				"foo_Target_bar\n" +
+				"a+Target-b\n",
+		},
+		{
+			name: "crlf_and_boundaries",
+			data: "Target\r\n" +
+				"TargetDecoy\r\n" +
+				"  Target  \r\n" +
+				"TargetDecoy + Target\r\n" +
+				"xTarget\r\n" +
+				"Target",
+		},
+		{
+			name: "non_word_edges_and_overlaps",
+			data: "a.foo\n" +
+				" .foo\n" +
+				".foo\n" +
+				"foo.a\n" +
+				"foo. \n" +
+				"foo.\n" +
+				"a.foo.b\n" +
+				" .a.a.y\n" +
+				"x.a.a.y\n" +
+				" .a. \n" +
+				"a-b\n" +
+				" - \n",
+		},
+		{
+			name: "utf8_neighbors",
+			data: "éTargeté\n" +
+				"αTarget\n" +
+				"Targetβ\n" +
+				"aéTarget\n" +
+				"Targetéa\n" +
+				"éTargetDecoy\n" +
+				"xéfoo\n" +
+				" éfoo\n" +
+				"fooéx\n" +
+				"fooé \n",
+		},
+	}
+
+	symbols := []string{
+		"Target",
+		".foo",
+		"foo.",
+		".foo.",
+		".a.",
+		"-",
+		"éfoo",
+		"fooé",
+		"foo\nbar",
+	}
+
+	for _, sym := range symbols {
+		re := regexp.MustCompile(`\b` + regexp.QuoteMeta(sym) + `\b`)
+		regexMatcher := newGrepMatcher(re)
+		directMatcher := newWordBoundaryMatcher(sym)
+
+		for _, in := range inputs {
+			for _, maxHits := range []int{0, 1, 2} {
+				want := referenceScanLines(re, []byte(in.data), maxHits)
+
+				var gotRegex []lineMatch
+				regexMatcher.scanLines([]byte(in.data), func(lineNum int, lineBytes []byte) bool {
+					gotRegex = append(gotRegex, lineMatch{lineNum: lineNum, text: string(lineBytes)})
+					return maxHits <= 0 || len(gotRegex) < maxHits
+				})
+				if !reflect.DeepEqual(gotRegex, want) {
+					t.Fatalf("newGrepMatcher mismatch sym=%q input=%s maxHits=%d:\n got: %+v\nwant: %+v",
+						sym, in.name, maxHits, gotRegex, want)
+				}
+
+				var gotDirect []lineMatch
+				directMatcher.scanLines([]byte(in.data), func(lineNum int, lineBytes []byte) bool {
+					gotDirect = append(gotDirect, lineMatch{lineNum: lineNum, text: string(lineBytes)})
+					return maxHits <= 0 || len(gotDirect) < maxHits
+				})
+				if !reflect.DeepEqual(gotDirect, want) {
+					t.Fatalf("newWordBoundaryMatcher mismatch sym=%q input=%s maxHits=%d:\n got: %+v\nwant: %+v",
+						sym, in.name, maxHits, gotDirect, want)
+				}
+			}
+		}
+	}
+}
+
+func TestIsCommentOnlyLine(t *testing.T) {
+	lines := []string{
+		"",
+		"   ",
+		"\t\r ",
+		"// Target()",
+		"\t  // Target()",
+		"/* Target() */",
+		"   * Target()",
+		"# Target()",
+		"\t# Target()",
+		"/",
+		"  / Target()",
+		"\tTarget() // trailing comment",
+		"x := Target()",
+		"\u00a0// nbsp comment",
+		"\u3000\t* ideographic space doc",
+		"\u00a0\u3000",
+		"\t\u00a0Target()",
+		"éTarget()",
+	}
+	for _, line := range lines {
+		b := []byte(line)
+		trimmed := bytes.TrimSpace(b)
+		want := len(trimmed) == 0 ||
+			trimmed[0] == '#' ||
+			trimmed[0] == '*' ||
+			(len(trimmed) >= 2 && trimmed[0] == '/' && (trimmed[1] == '/' || trimmed[1] == '*'))
+		if got := isCommentOnlyLine(b); got != want {
+			t.Errorf("isCommentOnlyLine(%q) = %v, want %v", line, got, want)
+		}
+	}
+}
+
+func TestWordBoundaryMatcherSkipComments(t *testing.T) {
+	data := []byte(
+		"\t// Target comment\n" +
+			"\t/* Target block */\n" +
+			"\t * Target doc\n" +
+			"\t# Target py\n" +
+			"\u00a0// Target nbsp\n" +
+			"\tv += TargetDecoy(x)\n" +
+			"\tv += Target(x) // inline comment\n" +
+			"\tv += TargetDecoy(x) + Target(y)\r\n",
+	)
+	m := newWordBoundaryMatcher("Target")
+	m.skipComments = true
+	var got []int
+	m.scanLines(data, func(lineNum int, _ []byte) bool {
+		got = append(got, lineNum)
+		return true
+	})
+	want := []int{7, 8}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("skipComments matched lines %v, want %v", got, want)
+	}
+}
+
 func TestGrepToolsEndToEndEquivalence(t *testing.T) {
 	dir := t.TempDir()
 	files := map[string]string{

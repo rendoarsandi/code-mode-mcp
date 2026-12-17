@@ -1028,7 +1028,7 @@ func parseGitConfigHeader(line string) (section, subsection, rest string, ok boo
 	}
 	inner := strings.TrimSpace(line[1:closeIdx])
 	rest = strings.TrimSpace(line[closeIdx+1:])
-	if inner == "" {
+	if inner == "" || strings.ContainsAny(inner, "\x00\r\n") {
 		return "", "", "", false
 	}
 	if before, after, ok := strings.Cut(inner, `"`); ok {
@@ -1266,15 +1266,16 @@ type gitConfigScanner struct {
 	overrides         []gitConfigOverride
 }
 
-func (sc *gitConfigScanner) addOverride(key, val string) {
+func (sc *gitConfigScanner) addOverride(key, val string) error {
 	if strings.ContainsAny(key, "\x00\n\r") || strings.ContainsAny(val, "\x00\n\r") {
-		return
+		return fmt.Errorf("git config override contains invalid control byte in key %q", key)
 	}
 	dedupKey := key + "\x00" + val
 	if !sc.seenOverride[dedupKey] {
 		sc.seenOverride[dedupKey] = true
 		sc.overrides = append(sc.overrides, gitConfigOverride{key: key, value: val})
 	}
+	return nil
 }
 
 func resolveGitConfigIncludePath(section, val, absCfg string) (string, error) {
@@ -1296,26 +1297,40 @@ func (sc *gitConfigScanner) handleKeyValue(section, subsection, key, val, absCfg
 		}
 	case "filter":
 		if subsection != "" && (key == "clean" || key == "smudge" || key == "process") {
-			sc.addOverride("filter."+subsection+"."+key, "")
-			sc.addOverride("filter."+subsection+".required", "false")
+			if err := sc.addOverride("filter."+subsection+"."+key, ""); err != nil {
+				return err
+			}
+			if err := sc.addOverride("filter."+subsection+".required", "false"); err != nil {
+				return err
+			}
 		}
 	case "diff":
 		if subsection != "" && (key == "command" || key == "textconv") {
-			sc.addOverride("diff."+subsection+"."+key, "")
+			if err := sc.addOverride("diff."+subsection+"."+key, ""); err != nil {
+				return err
+			}
 		}
 	case "gpg":
 		if subsection != "" && key == "program" {
-			sc.addOverride("gpg."+subsection+".program", "false")
+			if err := sc.addOverride("gpg."+subsection+".program", "false"); err != nil {
+				return err
+			}
 		}
 	case "remote":
 		if subsection != "" {
 			switch key {
 			case "uploadpack", "receivepack":
-				sc.addOverride("remote."+subsection+"."+key, "false")
+				if err := sc.addOverride("remote."+subsection+"."+key, "false"); err != nil {
+					return err
+				}
 			case "proxy":
-				sc.addOverride("remote."+subsection+".proxy", "")
+				if err := sc.addOverride("remote."+subsection+".proxy", ""); err != nil {
+					return err
+				}
 			case "promisor":
-				sc.addOverride("remote."+subsection+".promisor", "false")
+				if err := sc.addOverride("remote."+subsection+".promisor", "false"); err != nil {
+					return err
+				}
 			}
 		}
 	case "include", "includeif":
@@ -1352,6 +1367,9 @@ func (sc *gitConfigScanner) scanFile(cfgPath, cfgGitDir string, depth int) error
 			return nil
 		}
 		return err
+	}
+	if bytes.IndexByte(data, 0) >= 0 {
+		return fmt.Errorf("git config contains NUL byte in %s", absCfg)
 	}
 
 	section := ""

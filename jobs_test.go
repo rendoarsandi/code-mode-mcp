@@ -1,13 +1,20 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -185,7 +192,9 @@ func TestJobManagerRunningSummaries(t *testing.T) {
 		if !running {
 			j.doneAt = now.Add(-50 * time.Millisecond)
 		}
-		m.jobs[id] = j
+		m.mu.Lock()
+		m.registerJobLocked(j)
+		m.mu.Unlock()
 		return j
 	}
 	addJob(10, true, "cmd-10", "out10\n", "err10\n")
@@ -221,10 +230,7 @@ func TestJobManagerRunningSummaries(t *testing.T) {
 	}()
 	for _, id := range []int{2, 5, 10} {
 		j := m.jobs[id]
-		j.mu.Lock()
-		j.running = false
-		j.doneAt = time.Now()
-		j.mu.Unlock()
+		m.markJobFinished(j, 0, time.Now())
 		close(j.done)
 	}
 	wg.Wait()
@@ -586,8 +592,8 @@ func TestJobManagerSpawnConcurrencyCap(t *testing.T) {
 		t.Fatalf("expected %d cap errors, got %d", totalAttempts-maxConcurrentJobs, capErrors)
 	}
 
+	starting := m.starting.Load()
 	m.mu.Lock()
-	starting := m.starting
 	jobCount := len(m.jobs)
 	m.mu.Unlock()
 	if starting != 0 {
@@ -628,8 +634,8 @@ func TestJobManagerSpawnStartFailureReleasesSlot(t *testing.T) {
 		t.Fatalf("expected wrapped start error, got: %v", err)
 	}
 
+	starting := m.starting.Load()
 	m.mu.Lock()
-	starting := m.starting
 	jobCount := len(m.jobs)
 	m.mu.Unlock()
 	if starting != 0 {
@@ -674,25 +680,328 @@ func TestJobManagerSpawnStartFailureReleasesSlot(t *testing.T) {
 	}
 	running = append(running, lastJob)
 
-	m.mu.Lock()
-	starting = m.starting
-	m.mu.Unlock()
+	starting = m.starting.Load()
 	if starting != 0 {
 		t.Fatalf("expected m.starting == 0, got %d", starting)
 	}
 
 	// 3. Direct check that HasRunningJobs returns true when m.starting > 0.
 	m2 := newJobManager()
-	m2.mu.Lock()
-	m2.starting = 1
-	m2.mu.Unlock()
+	m2.starting.Store(1)
 	if !m2.HasRunningJobs() {
 		t.Fatalf("expected HasRunningJobs() == true when m.starting > 0")
 	}
-	m2.mu.Lock()
-	m2.starting = 0
-	m2.mu.Unlock()
+	m2.starting.Store(0)
 	if m2.HasRunningJobs() {
 		t.Fatalf("expected HasRunningJobs() == false when m.starting == 0 and no jobs running")
+	}
+}
+
+func readPIDFile(t *testing.T, path string) int {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read pid file %s: %v", path, err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid pid in %s: %q (%v)", path, string(data), err)
+	}
+	return pid
+}
+
+func waitForPIDDead(t *testing.T, pid int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		err := syscall.Kill(pid, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			t.Fatalf("expected child pid %d to be terminated, but it is still alive (err=%v)", pid, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestRunShellCmdRawTimeoutKillsProcessGroup(t *testing.T) {
+	dir := t.TempDir()
+
+	// Normal commands finishing before timeout preserve exit code and output.
+	code, stdout, stderr, timedOut := runShellCmdRaw(context.Background(), dir, "printf 'ok-out\\n'; printf 'ok-err\\n' >&2; exit 7", "")
+	if code != 7 || stdout != "ok-out\n" || stderr != "ok-err\n" || timedOut {
+		t.Fatalf("unexpected normal command result: code=%d stdout=%q stderr=%q timedOut=%v", code, stdout, stderr, timedOut)
+	}
+
+	// Timed-out command with a forked child must kill the entire process group and return promptly.
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	t0 := time.Now()
+	code, _, _, timedOut = runShellCmdRaw(ctx, dir, "sleep 10 & echo $! > child.pid; wait", "")
+	elapsed := time.Since(t0)
+
+	if !timedOut {
+		t.Fatalf("expected timedOut=true, got false (code=%d, elapsed=%v)", code, elapsed)
+	}
+	if code == 0 {
+		t.Fatalf("expected non-zero exit code on timeout, got 0")
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("expected runShellCmdRaw to return promptly after 300ms timeout, took %v", elapsed)
+	}
+
+	pid := readPIDFile(t, filepath.Join(dir, "child.pid"))
+	waitForPIDDead(t, pid, 1*time.Second)
+}
+
+func TestRunShellCmdRawWaitDelayWithDetachedDescendant(t *testing.T) {
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid not available")
+	}
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "detached.pid")
+	t.Cleanup(func() {
+		if data, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	t0 := time.Now()
+	code, _, _, timedOut := runShellCmdRaw(ctx, dir, "setsid sleep 15 </dev/null & echo $! > detached.pid; wait", "")
+	elapsed := time.Since(t0)
+
+	if !timedOut {
+		t.Fatalf("expected timedOut=true even when WaitDelay expires, got false (code=%d, elapsed=%v)", code, elapsed)
+	}
+	if code == 0 {
+		t.Fatalf("expected non-zero code on timeout/WaitDelay, got 0")
+	}
+	if elapsed >= 5*time.Second {
+		t.Fatalf("expected WaitDelay to bound return time well below 15s, took %v", elapsed)
+	}
+}
+
+func TestRunParallelCommandsTimeoutKillsProcessGroups(t *testing.T) {
+	dir := t.TempDir()
+	cmds := []string{
+		"sleep 10 & echo $! > child0.pid; wait",
+		"sleep 10 & echo $! > child1.pid; wait",
+		"sleep 10 & echo $! > child2.pid; wait",
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	t0 := time.Now()
+	results := runParallelCommands(ctx, dir, cmds, "")
+	elapsed := time.Since(t0)
+
+	if elapsed >= 2*time.Second {
+		t.Fatalf("expected runParallelCommands to return promptly after 300ms timeout, took %v", elapsed)
+	}
+	if len(results) != len(cmds) {
+		t.Fatalf("expected %d results, got %d", len(cmds), len(results))
+	}
+	for i, r := range results {
+		if !r.timedOut {
+			t.Fatalf("result[%d]: expected timedOut=true, got false (code=%d)", i, r.code)
+		}
+		if r.code == 0 {
+			t.Fatalf("result[%d]: expected non-zero code on timeout, got 0", i)
+		}
+		pid := readPIDFile(t, filepath.Join(dir, fmt.Sprintf("child%d.pid", i)))
+		waitForPIDDead(t, pid, 1*time.Second)
+	}
+}
+
+func TestStdioWorkerUnblocksAfterShellTimeout(t *testing.T) {
+	t.Cleanup(func() { setServerDefaultCwd("") })
+	tmp := t.TempDir()
+
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srvDone := make(chan error, 1)
+	go func() {
+		err := serveStdioWithWorkers(inR, outW, 1)
+		_ = outW.Close()
+		srvDone <- err
+	}()
+
+	req1 := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_exec","arguments":{"cwd":%s,"timeoutMs":500,"code":"sh.run(\"sleep 4 & echo $! > child.pid; wait\")"}}}`+"\n", mustJSON(tmp))
+	req2 := fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"code_read","arguments":{"cwd":%s,"code":"1 + 1"}}}`+"\n", mustJSON(tmp))
+
+	t0 := time.Now()
+	if _, err := inW.WriteString(req1 + req2); err != nil {
+		t.Fatal(err)
+	}
+	_ = inW.Close()
+
+	rawByID := make(map[string]string)
+	scanner := bufio.NewScanner(outR)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		line := scanner.Text()
+		var resp rpcResponse
+		if err := json.Unmarshal([]byte(line), &resp); err != nil {
+			t.Fatalf("invalid json response %q: %v", line, err)
+		}
+		rawByID[string(resp.ID)] = line
+	}
+	elapsed := time.Since(t0)
+	_ = outR.Close()
+	_ = inR.Close()
+	if err := <-srvDone; err != nil {
+		t.Fatalf("serveStdioWithWorkers error: %v", err)
+	}
+
+	if elapsed >= 2500*time.Millisecond {
+		t.Fatalf("expected timed-out code_exec + queued code_read to finish in <2500ms, took %v", elapsed)
+	}
+	if len(rawByID) != 2 {
+		t.Fatalf("expected 2 responses, got %d: %v", len(rawByID), rawByID)
+	}
+	if !strings.Contains(rawByID["1"], `"isError":true`) || !strings.Contains(strings.ToLower(rawByID["1"]), "timeout") {
+		t.Fatalf("expected timeout error response for id=1, got: %s", rawByID["1"])
+	}
+	if strings.Contains(rawByID["2"], `"isError":true`) || !strings.Contains(rawByID["2"], "2") {
+		t.Fatalf("expected successful code_read response for id=2, got: %s", rawByID["2"])
+	}
+
+	pid := readPIDFile(t, filepath.Join(tmp, "child.pid"))
+	waitForPIDDead(t, pid, 1*time.Second)
+}
+
+func TestJobManagerListCachesFinishedSummaryAndTracksLiveJobs(t *testing.T) {
+	m := newJobManager()
+	now := time.Now()
+
+	// 1. Register a finished job and verify repeated List() calls return identical summaries and cache it.
+	doneCh := make(chan struct{})
+	close(doneCh)
+	finishedJob := &bgJob{
+		id:        1,
+		cmd:       "echo done",
+		startedAt: now.Add(-2 * time.Second),
+		doneAt:    now.Add(-1 * time.Second),
+		done:      doneCh,
+		stdout:    makeCappedBuf("line1\nline2\n"),
+		stderr:    makeCappedBuf("err1\n"),
+		running:   false,
+		code:      0,
+	}
+	m.mu.Lock()
+	m.registerJobLocked(finishedJob)
+	m.mu.Unlock()
+
+	// 2. Register a live running job whose output will grow between List() calls.
+	liveJob := &bgJob{
+		id:        2,
+		cmd:       "live-worker",
+		startedAt: now.Add(-500 * time.Millisecond),
+		done:      make(chan struct{}),
+		stdout:    makeCappedBuf("step1\n"),
+		stderr:    makeCappedBuf(""),
+		running:   true,
+	}
+	m.mu.Lock()
+	m.registerJobLocked(liveJob)
+	m.mu.Unlock()
+
+	if !m.HasRunningJobs() {
+		t.Fatalf("expected HasRunningJobs() == true while live job is running")
+	}
+
+	firstList := m.List()
+	if len(firstList) != 2 {
+		t.Fatalf("expected 2 jobs in List(), got %d", len(firstList))
+	}
+	if firstList[0].ID != 1 || firstList[0].Running || firstList[0].Tail != referenceJobTail("line1\nline2\n", "err1\n") {
+		t.Fatalf("unexpected finished job summary on first List(): %+v", firstList[0])
+	}
+	if firstList[1].ID != 2 || !firstList[1].Running || firstList[1].Tail != "step1" {
+		t.Fatalf("unexpected live job summary on first List(): %+v", firstList[1])
+	}
+
+	finishedJob.mu.Lock()
+	finCached := finishedJob.finalSummaryCached
+	finishedJob.mu.Unlock()
+	if !finCached {
+		t.Fatalf("expected finished job summary to be cached after List()")
+	}
+	liveJob.mu.Lock()
+	liveCached := liveJob.finalSummaryCached
+	liveJob.mu.Unlock()
+	if liveCached {
+		t.Fatalf("expected live running job summary not to be cached")
+	}
+
+	// Append output to live job and verify List() reflects the new output while finished job stays identical.
+	_, _ = liveJob.stdout.Write([]byte("step2\n"))
+	secondList := m.List()
+	if secondList[0] != firstList[0] {
+		t.Fatalf("expected identical cached summary for finished job:\nfirst:  %+v\nsecond: %+v", firstList[0], secondList[0])
+	}
+	if secondList[1].Tail != "step1\nstep2" || secondList[1].Bytes != len("step1\nstep2\n") {
+		t.Fatalf("expected updated live job summary, got %+v", secondList[1])
+	}
+
+	// Mark live job finished, call List() twice, and verify caching and identical output.
+	m.markJobFinished(liveJob, 0, time.Now())
+	close(liveJob.done)
+	if m.HasRunningJobs() {
+		t.Fatalf("expected HasRunningJobs() == false after live job finished")
+	}
+	if got := m.RunningSummaries(); got != nil {
+		t.Fatalf("expected nil RunningSummaries() after live job finished, got %+v", got)
+	}
+
+	thirdList := m.List()
+	fourthList := m.List()
+	if thirdList[1] != fourthList[1] {
+		t.Fatalf("expected identical cached summary after live job finished:\nthird:  %+v\nfourth: %+v", thirdList[1], fourthList[1])
+	}
+	if thirdList[1].Running || thirdList[1].Tail != "step1\nstep2" {
+		t.Fatalf("unexpected final summary for completed job: %+v", thirdList[1])
+	}
+
+	// 3. Verify Remove on a running job followed by markJobFinished does not underflow runningCount.
+	removedJob := &bgJob{
+		id:        3,
+		cmd:       "removed-while-running",
+		startedAt: time.Now(),
+		done:      make(chan struct{}),
+		stdout:    makeCappedBuf(""),
+		stderr:    makeCappedBuf(""),
+		running:   true,
+	}
+	m.mu.Lock()
+	m.registerJobLocked(removedJob)
+	m.mu.Unlock()
+	if !m.HasRunningJobs() {
+		t.Fatalf("expected HasRunningJobs() == true after registering running job")
+	}
+	m.Remove(removedJob.id)
+	m.markJobFinished(removedJob, 0, time.Now())
+	if got := m.runningCount.Load(); got != 0 {
+		t.Fatalf("expected runningCount == 0 after Remove + markJobFinished, got %d", got)
+	}
+	if m.HasRunningJobs() {
+		t.Fatalf("expected HasRunningJobs() == false after Remove")
 	}
 }

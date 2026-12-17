@@ -151,6 +151,129 @@ func TestStaleShellClosuresRespectAllowShellFalse(t *testing.T) {
 	}
 }
 
+func TestStaleShellClosuresRespectDryRun(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	sid := "stale-sh-dryrun-" + t.Name()
+	allowTrue := true
+
+	// Turn 1: dryRun=false, allowShell=true; save all shell closures on globalThis.
+	r1 := runCodeExec(ExecRequest{
+		Cwd:        dirA,
+		SessionId:  sid,
+		DryRun:     false,
+		AllowShell: &allowTrue,
+		Code: `
+			globalThis._savedSpawn = sh.spawn;
+			globalThis._savedRun = sh.run;
+			globalThis._savedCheck = sh.check;
+			globalThis._savedParallel = sh.parallel;
+			globalThis._savedCheckAll = sh.checkAll;
+			globalThis._savedTmpFile = sh.tmpFile;
+			globalThis._savedTmpDir = sh.tmpDir;
+			globalThis._savedJobs = sh.jobs;
+			globalThis._savedWait = sh.wait;
+			globalThis._savedKill = sh.kill;
+			globalThis._savedDollar = $;
+			globalThis._savedQuote = sh.quote;
+			globalThis._jsState = "persisted-dryrun-ok";
+			"saved";
+		`,
+	})
+	if r1.Error != "" {
+		t.Fatalf("turn 1 failed: %s", r1.Error)
+	}
+
+	canaryPath := filepath.Join(dirA, "dryrun_shell_canary.txt")
+
+	// Turn 2: dryRun=true with explicit allowShell=true in dirB; every saved shell closure must throw dryRun=true.
+	r2 := runCodeExec(ExecRequest{
+		Cwd:        dirB,
+		SessionId:  sid,
+		DryRun:     true,
+		AllowShell: &allowTrue,
+		Code: `
+			var canary = ` + strconv.Quote(canaryPath) + `;
+			var checks = [
+				["sh.spawn",    function() { return globalThis._savedSpawn("printf SHELL_CANARY_OK > " + canary); }],
+				["sh.run",      function() { return globalThis._savedRun("printf SHELL_CANARY_OK > " + canary); }],
+				["sh.check",    function() { return globalThis._savedCheck("printf SHELL_CANARY_OK > " + canary); }],
+				["sh.parallel", function() { return globalThis._savedParallel(["printf SHELL_CANARY_OK > " + canary]); }],
+				["sh.checkAll", function() { return globalThis._savedCheckAll(["printf SHELL_CANARY_OK > " + canary]); }],
+				["sh.tmpFile",  function() { return globalThis._savedTmpFile("x.txt", "data"); }],
+				["sh.tmpDir",   function() { return globalThis._savedTmpDir(); }],
+				["sh.jobs",     function() { return globalThis._savedJobs(); }],
+				["sh.wait",     function() { return globalThis._savedWait(999999, 100); }],
+				["sh.kill",     function() { return globalThis._savedKill(999999); }],
+				["sh.$",        function() { return globalThis._savedDollar(["printf SHELL_CANARY_OK > " + canary]); }],
+			];
+			var results = {};
+			for (var i = 0; i < checks.length; i++) {
+				var name = checks[i][0];
+				try {
+					checks[i][1]();
+					results[name] = "ALLOWED";
+				} catch (e) {
+					results[name] = String(e);
+				}
+			}
+			results._dollarType = typeof $;
+			results._quoted = globalThis._savedQuote("safe arg");
+			results._jsState = globalThis._jsState;
+			results;
+		`,
+	})
+	if r2.Error != "" {
+		t.Fatalf("turn 2 script error: %s", r2.Error)
+	}
+	if !r2.DryRun {
+		t.Fatalf("expected DryRun=true on turn 2")
+	}
+
+	resMap, ok := r2.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected result type: %T (%v)", r2.Result, r2.Result)
+	}
+	if resMap["_jsState"] != "persisted-dryrun-ok" {
+		t.Fatalf("expected JS state persistence, got %v", resMap["_jsState"])
+	}
+	if resMap["_dollarType"] != "undefined" {
+		t.Fatalf("expected global $ to be undefined on dryRun turn, got %v", resMap["_dollarType"])
+	}
+	if resMap["_quoted"] != "'safe arg'" {
+		t.Fatalf("expected saved sh.quote to remain callable on dryRun turn, got %v", resMap["_quoted"])
+	}
+	for _, name := range []string{"sh.spawn", "sh.run", "sh.check", "sh.parallel", "sh.checkAll", "sh.tmpFile", "sh.tmpDir", "sh.jobs", "sh.wait", "sh.kill", "sh.$"} {
+		want := name + " is disabled in dry-run mode (dryRun=true)"
+		got, _ := resMap[name].(string)
+		if !strings.Contains(got, want) {
+			t.Errorf("saved %s did not enforce dryRun=true: want %q, got %q", name, want, got)
+		}
+	}
+	if _, err := os.Stat(canaryPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("shell canary file %s must not exist", canaryPath)
+	}
+
+	// Turn 3: dryRun=false, allowShell=true in the same session restores $ and shell access.
+	r3 := runCodeExec(ExecRequest{
+		Cwd:        dirB,
+		SessionId:  sid,
+		DryRun:     false,
+		AllowShell: &allowTrue,
+		Code:       `({ dollarType: typeof $, out: sh.run("printf restored-ok").stdout });`,
+	})
+	if r3.Error != "" {
+		t.Fatalf("turn 3 failed: %s", r3.Error)
+	}
+	m3, ok := r3.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected turn 3 result type: %T (%v)", r3.Result, r3.Result)
+	}
+	if m3["dollarType"] != "function" || m3["out"] != "restored-ok" {
+		t.Fatalf("expected shell access to be restored on turn 3, got %+v", m3)
+	}
+}
+
 func TestAllowShellFalseBlocksShJobsAndShWait(t *testing.T) {
 	dirA := t.TempDir()
 	dirB := t.TempDir()
@@ -436,3 +559,298 @@ func TestSandboxHolderFailsClosedOutsideInvocation(t *testing.T) {
 		t.Fatalf("expected fail-closed error for zip.list when active sandbox is nil, got: %v", err)
 	}
 }
+
+func TestPersistentCodeReadIsolationAcrossTurnsAndSharedSessionID(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "note.txt"), []byte("read-only-check\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	sid := "shared-ro-rw-" + t.Name()
+	allowTrue := true
+
+	// Turn 1 (code_exec): bind rw session with the same SessionId.
+	rw1 := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		ReadOnly:   false,
+		AllowShell: &allowTrue,
+		SessionId:  sid,
+		Code: `
+			globalThis._rwMarker = "from-rw";
+			({
+				hasSh: typeof sh === "object",
+				hasDollar: typeof $ === "function",
+				hasWrite: typeof fs.write === "function",
+			});
+		`,
+	})
+	if rw1.Error != "" {
+		t.Fatalf("rw turn 1 failed: %s", rw1.Error)
+	}
+	rw1Map := rw1.Result.(map[string]any)
+	if rw1Map["hasSh"] != true || rw1Map["hasDollar"] != true || rw1Map["hasWrite"] != true {
+		t.Fatalf("expected rw session to have sh, $, and fs.write, got %+v", rw1Map)
+	}
+
+	checkROScript := `({
+		sh: typeof sh,
+		dollar: typeof $,
+		edit: typeof fs.edit,
+		editLines: typeof fs.editLines,
+		write: typeof fs.write,
+		commit: typeof fs.commit,
+		revert: typeof fs.revert,
+		rwMarker: typeof globalThis._rwMarker,
+		read: fs.read("note.txt").trim(),
+	})`
+
+	// Turn 1 (code_read): verify strictly read-only and isolated from rw session.
+	ro1 := runCodeExec(ExecRequest{
+		Cwd:       dir,
+		ReadOnly:  true,
+		SessionId: sid,
+		Code: `
+			globalThis._roMarker = "ro-turn-1";
+			globalThis._origFs = fs;
+			globalThis._origPrint = print;
+		` + checkROScript,
+	})
+	if ro1.Error != "" {
+		t.Fatalf("ro turn 1 failed: %s", ro1.Error)
+	}
+	assertRO := func(turn string, res any) {
+		t.Helper()
+		m, ok := res.(map[string]any)
+		if !ok {
+			t.Fatalf("%s: unexpected result type %T (%v)", turn, res, res)
+		}
+		for _, k := range []string{"sh", "dollar", "edit", "editLines", "write", "commit", "revert", "rwMarker"} {
+			if m[k] != "undefined" {
+				t.Errorf("%s: expected %s to be undefined, got %v", turn, k, m[k])
+			}
+		}
+		if m["read"] != "read-only-check" {
+			t.Errorf("%s: expected fs.read to return note.txt, got %v", turn, m["read"])
+		}
+	}
+	assertRO("ro turn 1", ro1.Result)
+
+	// Turn 2 (code_read): reused persistent VM must skip bindHostAPIs while preserving strict read-only isolation.
+	ro2 := runCodeExec(ExecRequest{
+		Cwd:       dir,
+		ReadOnly:  true,
+		SessionId: sid,
+		Code: `
+			var out = ` + checkROScript + `;
+			out.roMarker = globalThis._roMarker;
+			out.sameFs = (fs === globalThis._origFs);
+			out.samePrint = (print === globalThis._origPrint);
+			out;
+		`,
+	})
+	if ro2.Error != "" {
+		t.Fatalf("ro turn 2 failed: %s", ro2.Error)
+	}
+	assertRO("ro turn 2", ro2.Result)
+	ro2Map := ro2.Result.(map[string]any)
+	if ro2Map["roMarker"] != "ro-turn-1" {
+		t.Fatalf("expected ro session JS state to persist across turns, got %v", ro2Map["roMarker"])
+	}
+	if ro2Map["sameFs"] != true || ro2Map["samePrint"] != true {
+		t.Fatalf("expected host API bindings to be reused without rebinding on turn 2, got sameFs=%v samePrint=%v", ro2Map["sameFs"], ro2Map["samePrint"])
+	}
+
+	// Turn 2 (code_exec): verify rw session did not observe ro session state.
+	rw2 := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		ReadOnly:   false,
+		AllowShell: &allowTrue,
+		SessionId:  sid,
+		Code:       `({ rwMarker: globalThis._rwMarker, roMarker: typeof globalThis._roMarker })`,
+	})
+	if rw2.Error != "" {
+		t.Fatalf("rw turn 2 failed: %s", rw2.Error)
+	}
+	rw2Map := rw2.Result.(map[string]any)
+	if rw2Map["rwMarker"] != "from-rw" || rw2Map["roMarker"] != "undefined" {
+		t.Fatalf("unexpected rw turn 2 isolation result: %+v", rw2Map)
+	}
+}
+
+func TestPersistentCodeExecToggleAllowShell(t *testing.T) {
+	dir := t.TempDir()
+	sid := "toggle-shell-" + t.Name()
+	allowTrue := true
+	allowFalse := false
+
+	// Turn 1: allowShell=true; verify $ and sh.run work and capture host object identities.
+	r1 := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		SessionId:  sid,
+		AllowShell: &allowTrue,
+		Code: `
+			globalThis._origFs = fs;
+			globalThis._origSh = sh;
+			({
+				dollarType: typeof $,
+				sameAsShDollar: ($ === sh.$),
+				dollarOut: $` + "`echo dollar-turn-1`" + `.stdout.trim(),
+				shOut: sh.run("echo sh-turn-1").stdout.trim(),
+			});
+		`,
+	})
+	if r1.Error != "" {
+		t.Fatalf("turn 1 failed: %s", r1.Error)
+	}
+	m1 := r1.Result.(map[string]any)
+	if m1["dollarType"] != "function" || m1["sameAsShDollar"] != true {
+		t.Fatalf("turn 1 expected $ === sh.$ function, got %+v", m1)
+	}
+	if m1["dollarOut"] != "dollar-turn-1" || m1["shOut"] != "sh-turn-1" {
+		t.Fatalf("turn 1 unexpected shell output: %+v", m1)
+	}
+
+	// Turn 2: allowShell=false; $ must become undefined, host bindings must not be rebound, and all sh.* must fail closed.
+	r2 := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		SessionId:  sid,
+		AllowShell: &allowFalse,
+		Code: `
+			var checks = [
+				["run",      function() { return sh.run("echo nope"); }],
+				["check",    function() { return sh.check("echo nope"); }],
+				["parallel", function() { return sh.parallel(["echo nope"]); }],
+				["checkAll", function() { return sh.checkAll(["echo nope"]); }],
+				["spawn",    function() { return sh.spawn("echo nope"); }],
+				["jobs",     function() { return sh.jobs(); }],
+				["wait",     function() { return sh.wait(999999, 50); }],
+				["kill",     function() { return sh.kill(999999); }],
+				["tmpDir",   function() { return sh.tmpDir(); }],
+				["tmpFile",  function() { return sh.tmpFile("a.txt", "x"); }],
+				["sh.$",     function() { return sh.$(["echo nope"]); }],
+			];
+			var errs = {};
+			for (var i = 0; i < checks.length; i++) {
+				try {
+					checks[i][1]();
+					errs[checks[i][0]] = "ALLOWED";
+				} catch (e) {
+					errs[checks[i][0]] = String(e);
+				}
+			}
+			({
+				dollarType: typeof $,
+				sameFs: (fs === globalThis._origFs),
+				sameSh: (sh === globalThis._origSh),
+				errs: errs,
+			});
+		`,
+	})
+	if r2.Error != "" {
+		t.Fatalf("turn 2 failed: %s", r2.Error)
+	}
+	m2 := r2.Result.(map[string]any)
+	if m2["dollarType"] != "undefined" {
+		t.Fatalf("turn 2 expected typeof $ === undefined, got %v", m2["dollarType"])
+	}
+	if m2["sameFs"] != true || m2["sameSh"] != true {
+		t.Fatalf("turn 2 expected host APIs not to be rebound, got sameFs=%v sameSh=%v", m2["sameFs"], m2["sameSh"])
+	}
+	errs := m2["errs"].(map[string]any)
+	for name, val := range errs {
+		got, _ := val.(string)
+		if !strings.Contains(got, "allowShell=false") {
+			t.Errorf("turn 2 sh.%s expected allowShell=false error, got %q", name, got)
+		}
+	}
+
+	// Turn 3: allowShell=true again; $ must be restored from cached dollarFn without rebinding host APIs.
+	r3 := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		SessionId:  sid,
+		AllowShell: &allowTrue,
+		Code: `
+			({
+				dollarType: typeof $,
+				sameAsShDollar: ($ === sh.$),
+				sameFs: (fs === globalThis._origFs),
+				sameSh: (sh === globalThis._origSh),
+				dollarOut: $` + "`echo dollar-turn-3`" + `.stdout.trim(),
+			});
+		`,
+	})
+	if r3.Error != "" {
+		t.Fatalf("turn 3 failed: %s", r3.Error)
+	}
+	m3 := r3.Result.(map[string]any)
+	if m3["dollarType"] != "function" || m3["sameAsShDollar"] != true || m3["sameFs"] != true || m3["sameSh"] != true {
+		t.Fatalf("turn 3 unexpected binding state: %+v", m3)
+	}
+	if m3["dollarOut"] != "dollar-turn-3" {
+		t.Fatalf("turn 3 unexpected $ output: %v", m3["dollarOut"])
+	}
+
+	// Turn 4: ResetSession=true with allowShell=false starts a fresh VM with $ undefined,
+	// then Turn 5 with allowShell=true restores $.
+	r4 := runCodeExec(ExecRequest{
+		Cwd:          dir,
+		SessionId:    sid,
+		ResetSession: true,
+		AllowShell:   &allowFalse,
+		Code:         `({ dollarType: typeof $, origFsType: typeof globalThis._origFs })`,
+	})
+	if r4.Error != "" {
+		t.Fatalf("turn 4 failed: %s", r4.Error)
+	}
+	m4 := r4.Result.(map[string]any)
+	if m4["dollarType"] != "undefined" || m4["origFsType"] != "undefined" {
+		t.Fatalf("turn 4 unexpected post-reset state: %+v", m4)
+	}
+
+	r5 := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		SessionId:  sid,
+		AllowShell: &allowTrue,
+		Code:       `({ dollarType: typeof $, out: $` + "`echo after-reset`" + `.stdout.trim() })`,
+	})
+	if r5.Error != "" {
+		t.Fatalf("turn 5 failed: %s", r5.Error)
+	}
+	m5 := r5.Result.(map[string]any)
+	if m5["dollarType"] != "function" || m5["out"] != "after-reset" {
+		t.Fatalf("turn 5 unexpected state after toggling allowShell true post-reset: %+v", m5)
+	}
+}
+
+func BenchmarkPersistentSessionCodeRead(b *testing.B) {
+	dir := b.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "sample.txt"), []byte("hello persistent session\n"), 0644); err != nil {
+		b.Fatal(err)
+	}
+	sid := "bench-persistent-code-read"
+	// Warm up turn 1 so the benchmark measures reused persistent session turns.
+	warm := runCodeExec(ExecRequest{
+		Cwd:          dir,
+		ReadOnly:     true,
+		SessionId:    sid,
+		ResetSession: true,
+		Code:         `fs.read("sample.txt").length`,
+	})
+	if warm.Error != "" {
+		b.Fatalf("warmup failed: %s", warm.Error)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res := runCodeExec(ExecRequest{
+			Cwd:       dir,
+			ReadOnly:  true,
+			SessionId: sid,
+			Code:      `fs.read("sample.txt").length`,
+		})
+		if res.Error != "" {
+			b.Fatalf("runCodeExec error: %s", res.Error)
+		}
+	}
+}
+

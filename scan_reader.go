@@ -7,9 +7,10 @@ import (
 )
 
 const (
-	scanStreamSniffBytes   = 8 * 1024
-	scanStreamChunkBytes   = 32 * 1024
-	scanStreamMaxHintBytes = 64 * 1024
+	scanStreamSniffBytes      = 8 * 1024
+	scanStreamChunkBytes      = 32 * 1024
+	scanStreamMaxHintBytes    = 64 * 1024
+	scanSmallFileReadMaxBytes = 64 * 1024
 )
 
 // readStreamForScanInto reads up to maxBytes+1 bytes from r into dst[:0],
@@ -20,6 +21,20 @@ const (
 // Any NUL byte at the overflow sentinel index maxBytes is ignored so oversized
 // streams are reported via exceeded rather than misclassified as binary.
 func readStreamForScanInto(r io.Reader, dst []byte, maxBytes int64, sizeHint int64, stopOnNul bool) ([]byte, int64, bool, bool, error) {
+	return readForScanInto(r, dst, maxBytes, sizeHint, false, stopOnNul)
+}
+
+// readRegularForScanInto reads a regular file whose known f.Stat() size is
+// fileSize. When fileSize fits within scanSmallFileReadMaxBytes and maxBytes,
+// it uses a single-read fast path requesting fileSize+1 bytes to avoid a
+// trailing EOF syscall while still detecting concurrent file growth, truncation,
+// and NUL bytes in the loaded slice. Larger files fall back to the two-phase
+// sniff and chunked streaming loop.
+func readRegularForScanInto(r io.Reader, dst []byte, maxBytes int64, fileSize int64, stopOnNul bool) ([]byte, int64, bool, bool, error) {
+	return readForScanInto(r, dst, maxBytes, fileSize, true, stopOnNul)
+}
+
+func readForScanInto(r io.Reader, dst []byte, maxBytes int64, sizeHint int64, exactRegular bool, stopOnNul bool) ([]byte, int64, bool, bool, error) {
 	if maxBytes < 0 {
 		maxBytes = 0
 	}
@@ -27,8 +42,41 @@ func readStreamForScanInto(r io.Reader, dst []byte, maxBytes int64, sizeHint int
 	maxRead := maxBytes + 1
 	sniffLimit := min(int64(scanStreamSniffBytes), maxRead)
 
+	// Fast path for small regular files with a known f.Stat() size: read up to
+	// sizeHint+1 bytes in a single syscall. On an unchanged regular file this
+	// returns exactly sizeHint bytes (no +1 byte present), avoiding a second
+	// read syscall to observe io.EOF while still detecting concurrent growth
+	// (n > sizeHint) or truncation/short reads (n < sizeHint).
+	if exactRegular && sizeHint > 0 && sizeHint <= scanSmallFileReadMaxBytes && sizeHint <= maxBytes {
+		needCap := sizeHint + 1
+		if int64(cap(buf)) < needCap {
+			buf = make([]byte, 0, int(needCap))
+		}
+		n, readErr := r.Read(buf[:int(needCap)])
+		if n > 0 {
+			buf = buf[:n]
+			if stopOnNul {
+				checkEnd := min(int64(n), maxBytes)
+				if checkEnd > 0 && bytes.IndexByte(buf[:int(checkEnd)], 0) != -1 {
+					return buf, int64(n), true, false, nil
+				}
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return buf, int64(len(buf)), false, false, nil
+			}
+			return buf, int64(len(buf)), false, false, readErr
+		}
+		if int64(n) == sizeHint {
+			return buf, int64(n), false, false, nil
+		}
+		// File grew (n > sizeHint) or shrank/short-read (n < sizeHint):
+		// fall through to the streaming loop with buf[:n] already populated.
+	}
+
 	initCap := sniffLimit
-	if !stopOnNul && sizeHint > 0 && maxBytes > 0 {
+	if sizeHint > 0 && maxBytes > 0 && (!stopOnNul || sizeHint <= scanSmallFileReadMaxBytes) {
 		hint := min(sizeHint, maxBytes, int64(scanStreamMaxHintBytes))
 		if hint < maxRead {
 			hint++
@@ -38,10 +86,12 @@ func readStreamForScanInto(r io.Reader, dst []byte, maxBytes int64, sizeHint int
 		}
 	}
 	if int64(cap(buf)) < initCap {
-		buf = make([]byte, 0, int(initCap))
+		next := make([]byte, len(buf), int(initCap))
+		copy(next, buf)
+		buf = next
 	}
 
-	grewPastSniff := !stopOnNul
+	grewPastSniff := !stopOnNul || int64(len(buf)) >= sniffLimit
 	for int64(len(buf)) < maxRead {
 		if stopOnNul && !grewPastSniff && int64(len(buf)) >= sniffLimit {
 			grewPastSniff = true
