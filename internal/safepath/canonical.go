@@ -6,9 +6,147 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
-const maxSymlinkHops = 40
+const (
+	maxSymlinkHops = 40
+
+	// DefaultMaxDirCacheEntries bounds per-sandbox canonical directory caches
+	// to prevent unbounded memory growth in large repositories.
+	DefaultMaxDirCacheEntries = 4096
+)
+
+// CanonicalDirCache is a concurrency-safe, zero-value-usable cache mapping
+// cleaned absolute directory paths to their verified canonical directory paths
+// inside a workspace root. Only verified existing directories inside the
+// workspace root are stored; negative lookups, non-existent suffix paths, and
+// paths outside the workspace root are never cached.
+type CanonicalDirCache struct {
+	mu       sync.RWMutex
+	entries  map[string]string
+	disabled bool
+	maxSize  int
+}
+
+// Clear removes all cached directory entries without changing disabled state.
+func (c *CanonicalDirCache) Clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	clear(c.entries)
+	c.mu.Unlock()
+}
+
+// Disable permanently disables caching for this cache instance and clears any
+// existing entries.
+func (c *CanonicalDirCache) Disable() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.disabled = true
+	c.entries = nil
+	c.mu.Unlock()
+}
+
+// IsDisabled reports whether caching has been disabled.
+func (c *CanonicalDirCache) IsDisabled() bool {
+	if c == nil {
+		return true
+	}
+	c.mu.RLock()
+	disabled := c.disabled
+	c.mu.RUnlock()
+	return disabled
+}
+
+// Len returns the number of cached directory entries.
+func (c *CanonicalDirCache) Len() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.RLock()
+	n := len(c.entries)
+	c.mu.RUnlock()
+	return n
+}
+
+// Invalidate removes any cached entry whose logical key or canonical value is
+// equal to or contained within path.
+func (c *CanonicalDirCache) Invalidate(path string) {
+	if c == nil || path == "" {
+		return
+	}
+	clean := filepath.Clean(path)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.entries) == 0 {
+		return
+	}
+	for k, v := range c.entries {
+		if k == clean || v == clean || IsWithinRoot(clean, k) || IsWithinRoot(clean, v) {
+			delete(c.entries, k)
+		}
+	}
+}
+
+type dirCacheEntry struct {
+	logical   string
+	canonical string
+}
+
+func (c *CanonicalDirCache) lookupDeepestAncestor(dir string) (string, string, []string, bool) {
+	if c == nil {
+		return "", "", nil, false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.disabled || len(c.entries) == 0 {
+		return "", "", nil, false
+	}
+	cur := dir
+	var revSuffix []string
+	for {
+		if canon, ok := c.entries[cur]; ok {
+			for i, j := 0, len(revSuffix)-1; i < j; i, j = i+1, j-1 {
+				revSuffix[i], revSuffix[j] = revSuffix[j], revSuffix[i]
+			}
+			return cur, canon, revSuffix, true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", "", nil, false
+		}
+		revSuffix = append(revSuffix, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func (c *CanonicalDirCache) putBatch(items []dirCacheEntry) {
+	if c == nil || len(items) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.disabled {
+		return
+	}
+	limit := c.maxSize
+	if limit <= 0 {
+		limit = DefaultMaxDirCacheEntries
+	}
+	if c.entries == nil {
+		c.entries = make(map[string]string, min(max(len(items), 16), limit))
+	}
+	for _, it := range items {
+		if _, exists := c.entries[it.logical]; !exists && len(c.entries) >= limit {
+			clear(c.entries)
+		}
+		c.entries[it.logical] = it.canonical
+	}
+}
 
 // ResolveCanonicalPath walks up target component by component until
 // filepath.EvalSymlinks succeeds on an existing ancestor directory, then
@@ -17,6 +155,10 @@ const maxSymlinkHops = 40
 // validated rather than treated as a plain non-existent path. Non-ErrNotExist
 // errors (e.g., symlink loops or permission errors) fail closed.
 func ResolveCanonicalPath(target string) (string, error) {
+	return resolveCanonicalPath(target, target)
+}
+
+func resolveCanonicalPath(origTarget, target string) (string, error) {
 	cur := filepath.Clean(target)
 	var suffixRev []string
 	hops := 0
@@ -58,7 +200,7 @@ func ResolveCanonicalPath(target string) (string, error) {
 				}
 				hops++
 				if hops > maxSymlinkHops {
-					return "", fmt.Errorf("too many levels of symbolic links resolving %q", target)
+					return "", fmt.Errorf("too many levels of symbolic links resolving %q", origTarget)
 				}
 				cur = joinWithSuffix(linkTarget)
 				suffixRev = suffixRev[:0]
@@ -79,6 +221,153 @@ func ResolveCanonicalPath(target string) (string, error) {
 		suffixRev = append(suffixRev, filepath.Base(cur))
 		cur = parent
 	}
+}
+
+// ResolveCanonicalPathWithCache resolves target to its canonical path using
+// cache to skip repeated root-to-parent symlink traversals for verified
+// existing directories inside realRoot. The leaf segment is always inspected
+// via os.Lstat or filepath.EvalSymlinks so leaf symlinks, dangling symlinks,
+// symlink loops, and escapes fail closed identically to ResolveCanonicalPath.
+func ResolveCanonicalPathWithCache(realRoot, target string, cache *CanonicalDirCache) (string, error) {
+	if cache == nil || cache.IsDisabled() || realRoot == "" {
+		return ResolveCanonicalPath(target)
+	}
+	cleanRoot := filepath.Clean(realRoot)
+	cleanTarget := filepath.Clean(target)
+	if !filepath.IsAbs(cleanRoot) || !filepath.IsAbs(cleanTarget) {
+		return ResolveCanonicalPath(target)
+	}
+	parentDir := filepath.Dir(cleanTarget)
+	if parentDir == cleanTarget {
+		return ResolveCanonicalPath(target)
+	}
+	leaf := filepath.Base(cleanTarget)
+
+	logicalCur, canonCur, parentSegs, hit := cache.lookupDeepestAncestor(parentDir)
+	var pending []dirCacheEntry
+
+	if !hit {
+		if relParent, ok := RelWithinRoot(cleanRoot, parentDir); ok {
+			canonRoot, err := filepath.EvalSymlinks(cleanRoot)
+			if err != nil {
+				return ResolveCanonicalPath(target)
+			}
+			fi, lerr := os.Lstat(canonRoot)
+			if lerr != nil || !fi.IsDir() || !IsWithinRoot(cleanRoot, canonRoot) {
+				return ResolveCanonicalPath(target)
+			}
+			logicalCur = cleanRoot
+			canonCur = canonRoot
+			pending = append(pending, dirCacheEntry{logical: cleanRoot, canonical: canonRoot})
+			if relParent != "." {
+				parentSegs = strings.Split(relParent, string(filepath.Separator))
+			}
+			hit = true
+		}
+	}
+
+	if !hit {
+		resolved, err := ResolveCanonicalPath(target)
+		if err != nil {
+			return "", err
+		}
+		// If target resolved inside realRoot (e.g. via a symlinked workspace root),
+		// cache its verified existing parent directory for subsequent lookups.
+		if IsWithinRoot(cleanRoot, resolved) {
+			if canonParent, perr := filepath.EvalSymlinks(parentDir); perr == nil && IsWithinRoot(cleanRoot, canonParent) {
+				if st, serr := os.Stat(canonParent); serr == nil && st.IsDir() {
+					items := []dirCacheEntry{{logical: parentDir, canonical: canonParent}}
+					if canonParent != parentDir {
+						items = append(items, dirCacheEntry{logical: canonParent, canonical: canonParent})
+					}
+					cache.putBatch(items)
+				}
+			}
+		}
+		return resolved, nil
+	}
+
+	// Fast path: parentDir itself was cached, so only the leaf segment needs inspection.
+	if len(parentSegs) == 0 {
+		nextCanon := filepath.Join(canonCur, leaf)
+		fi, err := os.Lstat(nextCanon)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				cache.putBatch(pending)
+				return nextCanon, nil
+			}
+			return "", err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			cache.putBatch(pending)
+			return resolveCanonicalPath(target, nextCanon)
+		}
+		if fi.IsDir() && IsWithinRoot(cleanRoot, nextCanon) {
+			pending = append(pending, dirCacheEntry{logical: cleanTarget, canonical: nextCanon})
+			if nextCanon != cleanTarget {
+				pending = append(pending, dirCacheEntry{logical: nextCanon, canonical: nextCanon})
+			}
+		}
+		cache.putBatch(pending)
+		return nextCanon, nil
+	}
+
+	// Walk remaining parent directory segments plus the leaf segment.
+	segs := make([]string, 0, len(parentSegs)+1)
+	segs = append(segs, parentSegs...)
+	segs = append(segs, leaf)
+
+	for i, seg := range segs {
+		isLeaf := i == len(segs)-1
+		nextCanon := filepath.Join(canonCur, seg)
+		nextLogical := filepath.Join(logicalCur, seg)
+
+		fi, err := os.Lstat(nextCanon)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				cache.putBatch(pending)
+				rem := make([]string, 0, 1+len(segs)-i)
+				rem = append(rem, canonCur)
+				rem = append(rem, segs[i:]...)
+				return filepath.Clean(filepath.Join(rem...)), nil
+			}
+			cache.putBatch(pending)
+			return "", err
+		}
+
+		if fi.Mode()&os.ModeSymlink != 0 {
+			if !isLeaf {
+				if resolvedDir, derr := filepath.EvalSymlinks(nextCanon); derr == nil && IsWithinRoot(cleanRoot, resolvedDir) {
+					if st, serr := os.Stat(resolvedDir); serr == nil && st.IsDir() {
+						pending = append(pending, dirCacheEntry{logical: nextLogical, canonical: resolvedDir})
+						if resolvedDir != nextLogical {
+							pending = append(pending, dirCacheEntry{logical: resolvedDir, canonical: resolvedDir})
+						}
+						canonCur = resolvedDir
+						logicalCur = nextLogical
+						continue
+					}
+				}
+			}
+			cache.putBatch(pending)
+			rem := make([]string, 0, 1+len(segs)-i)
+			rem = append(rem, canonCur)
+			rem = append(rem, segs[i:]...)
+			return resolveCanonicalPath(target, filepath.Join(rem...))
+		}
+
+		canonCur = nextCanon
+		logicalCur = nextLogical
+		if fi.IsDir() && IsWithinRoot(cleanRoot, canonCur) {
+			pending = append(pending, dirCacheEntry{logical: logicalCur, canonical: canonCur})
+			if canonCur != logicalCur {
+				pending = append(pending, dirCacheEntry{logical: canonCur, canonical: canonCur})
+			}
+		}
+	}
+
+	cache.putBatch(pending)
+	return canonCur, nil
 }
 
 // RelWithinRoot computes the path of target relative to root and reports

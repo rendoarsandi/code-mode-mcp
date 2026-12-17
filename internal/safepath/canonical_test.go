@@ -351,3 +351,193 @@ func TestRelWithinRootAndIsWithinRoot(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveCanonicalPathWithCacheMatchesUncached(t *testing.T) {
+	base := t.TempDir()
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(base): %v", err)
+	}
+
+	ws := filepath.Join(realBase, "ws")
+	outside := filepath.Join(realBase, "outside")
+	nested := filepath.Join(ws, "a", "b", "c")
+	for _, d := range []string{ws, outside, nested} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", d, err)
+		}
+	}
+
+	file1 := filepath.Join(nested, "f1.txt")
+	file2 := filepath.Join(nested, "f2.txt")
+	outsideFile := filepath.Join(outside, "secret.txt")
+	for _, f := range []string{file1, file2, outsideFile} {
+		if err := os.WriteFile(f, []byte("ok"), 0o644); err != nil {
+			t.Fatalf("WriteFile(%q): %v", f, err)
+		}
+	}
+
+	inRootDirLink := filepath.Join(ws, "dirlink")
+	if err := os.Symlink(nested, inRootDirLink); err != nil {
+		t.Fatalf("Symlink dirlink: %v", err)
+	}
+	inRootFileLink := filepath.Join(nested, "filelink.txt")
+	if err := os.Symlink(file1, inRootFileLink); err != nil {
+		t.Fatalf("Symlink filelink: %v", err)
+	}
+	escapeDirLink := filepath.Join(ws, "a", "escape_dir")
+	if err := os.Symlink(outside, escapeDirLink); err != nil {
+		t.Fatalf("Symlink escape_dir: %v", err)
+	}
+	escapeFileLink := filepath.Join(nested, "escape_file")
+	if err := os.Symlink(outsideFile, escapeFileLink); err != nil {
+		t.Fatalf("Symlink escape_file: %v", err)
+	}
+	danglingEscape := filepath.Join(nested, "dangling_escape")
+	if err := os.Symlink(filepath.Join("..", "..", "..", "..", "outside", "future.txt"), danglingEscape); err != nil {
+		t.Fatalf("Symlink dangling_escape: %v", err)
+	}
+	danglingInRoot := filepath.Join(nested, "dangling_inroot")
+	if err := os.Symlink("missing_leaf.txt", danglingInRoot); err != nil {
+		t.Fatalf("Symlink dangling_inroot: %v", err)
+	}
+	loop1 := filepath.Join(nested, "loop1")
+	loop2 := filepath.Join(nested, "loop2")
+	if err := os.Symlink(loop2, loop1); err != nil {
+		t.Fatalf("Symlink loop1: %v", err)
+	}
+	if err := os.Symlink(loop1, loop2); err != nil {
+		t.Fatalf("Symlink loop2: %v", err)
+	}
+
+	var cache CanonicalDirCache
+
+	targets := []struct {
+		name    string
+		target  string
+		wantErr bool
+	}{
+		{"nested file cold", file1, false},
+		{"nested file warm", file2, false},
+		{"nested dir itself", nested, false},
+		{"in-root file symlink", inRootFileLink, false},
+		{"in-root dir symlink child 1", filepath.Join(inRootDirLink, "f1.txt"), false},
+		{"in-root dir symlink child 2", filepath.Join(inRootDirLink, "f2.txt"), false},
+		{"in-root dir symlink leaf", inRootDirLink, false},
+		{"missing single leaf", filepath.Join(nested, "does_not_exist.txt"), false},
+		{"missing multi-level suffix", filepath.Join(nested, "x", "y", "z.txt"), false},
+		{"missing suffix under dir symlink", filepath.Join(inRootDirLink, "newdir", "new.txt"), false},
+		{"escaping dir symlink child", filepath.Join(escapeDirLink, "secret.txt"), false},
+		{"escaping file symlink", escapeFileLink, false},
+		{"dangling escaping symlink", danglingEscape, false},
+		{"dangling escaping symlink with suffix", filepath.Join(danglingEscape, "sub", "leaf.txt"), false},
+		{"dangling in-root symlink", danglingInRoot, false},
+		{"direct outside path", outsideFile, false},
+		{"symlink loop", loop1, true},
+		{"symlink loop with suffix", filepath.Join(loop1, "sub", "file.txt"), true},
+		{"not a dir through regular file", filepath.Join(file1, "child.txt"), true},
+	}
+
+	for _, tc := range targets {
+		t.Run(tc.name, func(t *testing.T) {
+			want, wantErr := ResolveCanonicalPath(tc.target)
+			got, gotErr := ResolveCanonicalPathWithCache(ws, tc.target, &cache)
+			if tc.wantErr {
+				if wantErr == nil || gotErr == nil {
+					t.Fatalf("expected errors for %q: uncached=(%q, %v), cached=(%q, %v)", tc.target, want, wantErr, got, gotErr)
+				}
+				return
+			}
+			if wantErr != nil {
+				t.Fatalf("uncached ResolveCanonicalPath(%q) unexpected error: %v", tc.target, wantErr)
+			}
+			if gotErr != nil {
+				t.Fatalf("cached ResolveCanonicalPathWithCache(%q) unexpected error: %v", tc.target, gotErr)
+			}
+			if got != want {
+				t.Fatalf("ResolveCanonicalPathWithCache(%q) = %q, want %q", tc.target, got, want)
+			}
+		})
+	}
+
+	// Verify no outside-root or non-existent paths were cached.
+	cache.mu.RLock()
+	for k, v := range cache.entries {
+		if !IsWithinRoot(ws, v) {
+			t.Errorf("cached value %q (for key %q) is outside root %q", v, k, ws)
+		}
+		if strings.Contains(k, "does_not_exist") || strings.Contains(k, "newdir") || strings.Contains(k, "outside") {
+			t.Errorf("unexpected non-existent or outside key cached: %q -> %q", k, v)
+		}
+	}
+	cache.mu.RUnlock()
+}
+
+func TestCanonicalDirCacheBoundsInvalidationAndDisable(t *testing.T) {
+	base := t.TempDir()
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	subA := filepath.Join(realBase, "a")
+	subB := filepath.Join(realBase, "b")
+	subC := filepath.Join(realBase, "c")
+	subD := filepath.Join(realBase, "d")
+	for _, d := range []string{subA, subB, subC, subD} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+	}
+
+	// Test bounded size reset on overflow.
+	cache := CanonicalDirCache{maxSize: 2}
+	for _, d := range []string{subA, subB, subC, subD} {
+		if _, err := ResolveCanonicalPathWithCache(realBase, filepath.Join(d, "f.txt"), &cache); err != nil {
+			t.Fatalf("ResolveCanonicalPathWithCache(%q): %v", d, err)
+		}
+		if cache.Len() > 2 {
+			t.Fatalf("cache.Len() = %d, exceeds maxSize 2", cache.Len())
+		}
+	}
+
+	// Test Invalidate removes both logical key and canonical value matches.
+	linkToA := filepath.Join(realBase, "link_a")
+	if err := os.Symlink(subA, linkToA); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	var c2 CanonicalDirCache
+	if _, err := ResolveCanonicalPathWithCache(realBase, filepath.Join(linkToA, "x.txt"), &c2); err != nil {
+		t.Fatalf("ResolveCanonicalPathWithCache: %v", err)
+	}
+	if c2.Len() == 0 {
+		t.Fatal("expected cache to be populated")
+	}
+	c2.Invalidate(subA)
+	c2.mu.RLock()
+	_, hasLink := c2.entries[linkToA]
+	_, hasSubA := c2.entries[subA]
+	c2.mu.RUnlock()
+	if hasLink || hasSubA {
+		t.Fatalf("expected Invalidate(subA) to evict both link_a and subA, got hasLink=%v hasSubA=%v", hasLink, hasSubA)
+	}
+
+	// Test Clear does not disable, and Disable is permanent even after Clear.
+	c2.Clear()
+	if c2.Len() != 0 || c2.IsDisabled() {
+		t.Fatalf("after Clear: len=%d disabled=%v, want 0 false", c2.Len(), c2.IsDisabled())
+	}
+	c2.Disable()
+	if !c2.IsDisabled() {
+		t.Fatal("expected IsDisabled() == true after Disable()")
+	}
+	c2.Clear()
+	if !c2.IsDisabled() {
+		t.Fatal("expected IsDisabled() to remain true after Clear()")
+	}
+	if _, err := ResolveCanonicalPathWithCache(realBase, filepath.Join(subA, "x.txt"), &c2); err != nil {
+		t.Fatalf("ResolveCanonicalPathWithCache when disabled: %v", err)
+	}
+	if c2.Len() != 0 {
+		t.Fatalf("expected disabled cache to remain empty, got len=%d", c2.Len())
+	}
+}
