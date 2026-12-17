@@ -192,7 +192,9 @@ func TestJobManagerRunningSummaries(t *testing.T) {
 		if !running {
 			j.doneAt = now.Add(-50 * time.Millisecond)
 		}
-		m.jobs[id] = j
+		m.mu.Lock()
+		m.registerJobLocked(j)
+		m.mu.Unlock()
 		return j
 	}
 	addJob(10, true, "cmd-10", "out10\n", "err10\n")
@@ -228,10 +230,7 @@ func TestJobManagerRunningSummaries(t *testing.T) {
 	}()
 	for _, id := range []int{2, 5, 10} {
 		j := m.jobs[id]
-		j.mu.Lock()
-		j.running = false
-		j.doneAt = time.Now()
-		j.mu.Unlock()
+		m.markJobFinished(j, 0, time.Now())
 		close(j.done)
 	}
 	wg.Wait()
@@ -593,8 +592,8 @@ func TestJobManagerSpawnConcurrencyCap(t *testing.T) {
 		t.Fatalf("expected %d cap errors, got %d", totalAttempts-maxConcurrentJobs, capErrors)
 	}
 
+	starting := m.starting.Load()
 	m.mu.Lock()
-	starting := m.starting
 	jobCount := len(m.jobs)
 	m.mu.Unlock()
 	if starting != 0 {
@@ -635,8 +634,8 @@ func TestJobManagerSpawnStartFailureReleasesSlot(t *testing.T) {
 		t.Fatalf("expected wrapped start error, got: %v", err)
 	}
 
+	starting := m.starting.Load()
 	m.mu.Lock()
-	starting := m.starting
 	jobCount := len(m.jobs)
 	m.mu.Unlock()
 	if starting != 0 {
@@ -681,24 +680,18 @@ func TestJobManagerSpawnStartFailureReleasesSlot(t *testing.T) {
 	}
 	running = append(running, lastJob)
 
-	m.mu.Lock()
-	starting = m.starting
-	m.mu.Unlock()
+	starting = m.starting.Load()
 	if starting != 0 {
 		t.Fatalf("expected m.starting == 0, got %d", starting)
 	}
 
 	// 3. Direct check that HasRunningJobs returns true when m.starting > 0.
 	m2 := newJobManager()
-	m2.mu.Lock()
-	m2.starting = 1
-	m2.mu.Unlock()
+	m2.starting.Store(1)
 	if !m2.HasRunningJobs() {
 		t.Fatalf("expected HasRunningJobs() == true when m.starting > 0")
 	}
-	m2.mu.Lock()
-	m2.starting = 0
-	m2.mu.Unlock()
+	m2.starting.Store(0)
 	if m2.HasRunningJobs() {
 		t.Fatalf("expected HasRunningJobs() == false when m.starting == 0 and no jobs running")
 	}
@@ -892,4 +885,123 @@ func TestStdioWorkerUnblocksAfterShellTimeout(t *testing.T) {
 
 	pid := readPIDFile(t, filepath.Join(tmp, "child.pid"))
 	waitForPIDDead(t, pid, 1*time.Second)
+}
+
+func TestJobManagerListCachesFinishedSummaryAndTracksLiveJobs(t *testing.T) {
+	m := newJobManager()
+	now := time.Now()
+
+	// 1. Register a finished job and verify repeated List() calls return identical summaries and cache it.
+	doneCh := make(chan struct{})
+	close(doneCh)
+	finishedJob := &bgJob{
+		id:        1,
+		cmd:       "echo done",
+		startedAt: now.Add(-2 * time.Second),
+		doneAt:    now.Add(-1 * time.Second),
+		done:      doneCh,
+		stdout:    makeCappedBuf("line1\nline2\n"),
+		stderr:    makeCappedBuf("err1\n"),
+		running:   false,
+		code:      0,
+	}
+	m.mu.Lock()
+	m.registerJobLocked(finishedJob)
+	m.mu.Unlock()
+
+	// 2. Register a live running job whose output will grow between List() calls.
+	liveJob := &bgJob{
+		id:        2,
+		cmd:       "live-worker",
+		startedAt: now.Add(-500 * time.Millisecond),
+		done:      make(chan struct{}),
+		stdout:    makeCappedBuf("step1\n"),
+		stderr:    makeCappedBuf(""),
+		running:   true,
+	}
+	m.mu.Lock()
+	m.registerJobLocked(liveJob)
+	m.mu.Unlock()
+
+	if !m.HasRunningJobs() {
+		t.Fatalf("expected HasRunningJobs() == true while live job is running")
+	}
+
+	firstList := m.List()
+	if len(firstList) != 2 {
+		t.Fatalf("expected 2 jobs in List(), got %d", len(firstList))
+	}
+	if firstList[0].ID != 1 || firstList[0].Running || firstList[0].Tail != referenceJobTail("line1\nline2\n", "err1\n") {
+		t.Fatalf("unexpected finished job summary on first List(): %+v", firstList[0])
+	}
+	if firstList[1].ID != 2 || !firstList[1].Running || firstList[1].Tail != "step1" {
+		t.Fatalf("unexpected live job summary on first List(): %+v", firstList[1])
+	}
+
+	finishedJob.mu.Lock()
+	finCached := finishedJob.finalSummaryCached
+	finishedJob.mu.Unlock()
+	if !finCached {
+		t.Fatalf("expected finished job summary to be cached after List()")
+	}
+	liveJob.mu.Lock()
+	liveCached := liveJob.finalSummaryCached
+	liveJob.mu.Unlock()
+	if liveCached {
+		t.Fatalf("expected live running job summary not to be cached")
+	}
+
+	// Append output to live job and verify List() reflects the new output while finished job stays identical.
+	_, _ = liveJob.stdout.Write([]byte("step2\n"))
+	secondList := m.List()
+	if secondList[0] != firstList[0] {
+		t.Fatalf("expected identical cached summary for finished job:\nfirst:  %+v\nsecond: %+v", firstList[0], secondList[0])
+	}
+	if secondList[1].Tail != "step1\nstep2" || secondList[1].Bytes != len("step1\nstep2\n") {
+		t.Fatalf("expected updated live job summary, got %+v", secondList[1])
+	}
+
+	// Mark live job finished, call List() twice, and verify caching and identical output.
+	m.markJobFinished(liveJob, 0, time.Now())
+	close(liveJob.done)
+	if m.HasRunningJobs() {
+		t.Fatalf("expected HasRunningJobs() == false after live job finished")
+	}
+	if got := m.RunningSummaries(); got != nil {
+		t.Fatalf("expected nil RunningSummaries() after live job finished, got %+v", got)
+	}
+
+	thirdList := m.List()
+	fourthList := m.List()
+	if thirdList[1] != fourthList[1] {
+		t.Fatalf("expected identical cached summary after live job finished:\nthird:  %+v\nfourth: %+v", thirdList[1], fourthList[1])
+	}
+	if thirdList[1].Running || thirdList[1].Tail != "step1\nstep2" {
+		t.Fatalf("unexpected final summary for completed job: %+v", thirdList[1])
+	}
+
+	// 3. Verify Remove on a running job followed by markJobFinished does not underflow runningCount.
+	removedJob := &bgJob{
+		id:        3,
+		cmd:       "removed-while-running",
+		startedAt: time.Now(),
+		done:      make(chan struct{}),
+		stdout:    makeCappedBuf(""),
+		stderr:    makeCappedBuf(""),
+		running:   true,
+	}
+	m.mu.Lock()
+	m.registerJobLocked(removedJob)
+	m.mu.Unlock()
+	if !m.HasRunningJobs() {
+		t.Fatalf("expected HasRunningJobs() == true after registering running job")
+	}
+	m.Remove(removedJob.id)
+	m.markJobFinished(removedJob, 0, time.Now())
+	if got := m.runningCount.Load(); got != 0 {
+		t.Fatalf("expected runningCount == 0 after Remove + markJobFinished, got %d", got)
+	}
+	if m.HasRunningJobs() {
+		t.Fatalf("expected HasRunningJobs() == false after Remove")
+	}
 }
