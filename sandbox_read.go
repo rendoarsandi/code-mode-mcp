@@ -140,12 +140,16 @@ func (s *sandbox) readReaderForScanInto(r io.Reader, size int64, isRegular bool,
 		readLimit = maxFileBytes
 	}
 
-	var sizeHint int64
+	var (
+		bytesRead int64
+		isBinary  bool
+		readErr   error
+	)
 	if isRegular && size > 0 {
-		sizeHint = size
+		buf, bytesRead, isBinary, _, readErr = readRegularForScanInto(r, buf, readLimit, size, true)
+	} else {
+		buf, bytesRead, isBinary, _, readErr = readStreamForScanInto(r, buf, readLimit, 0, true)
 	}
-
-	buf, bytesRead, isBinary, _, readErr := readStreamForScanInto(r, buf, readLimit, sizeHint, true)
 
 	if s.ledger != nil {
 		if qErr := s.ledger.recordReadBytes(bytesRead); qErr != nil {

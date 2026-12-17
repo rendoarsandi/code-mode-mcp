@@ -104,7 +104,7 @@ zip (strictly read-only, workspace-jailed — great for APK/JAR/archive inspecti
   zip.grep(path, regex, globOrOpts?, opts?)
                                          -> [{ entry, line, text }] (.truncated, .skippedLargeEntries?, .skippedBinaryEntries?)
 
-sh (code_exec only, when allowShell !== false; global $ also bound as sh.$):
+sh (code_exec only, when allowShell !== false and dryRun !== true; global $ also bound as sh.$):
   sh.$(strings, ...vals) / $('cmd')      -> tagged template or string call; auto single-quotes ${val} ({raw:s} unquoted, arrays joined)
   sh.quote(val)                          -> POSIX single-quote a string or array
   sh.tmpFile(name, content)              -> string (writes file into an auto-cleaned $TMPDIR temp dir; returns absolute path)
@@ -125,9 +125,9 @@ Sessions & Guardrails:
   - Per-invocation guardrails: max 40 shell calls, 64 MiB file reads, 8 concurrent background jobs.
   - Cross-file edits are ATOMIC by default (atomic: true): if file #2 throws, file #1 is rolled back and disk stays untouched.
   - Truncated outputs preserve head+tail and return an outputId; pass { outputId, outputOffset } to code_read to page through the dropped bytes without re-running the script.
-  - Set dryRun: true to preview fs.edit / fs.editLines / fs.write diffs without modifying disk.
+  - Set dryRun: true to preview fs.edit / fs.editLines / fs.write diffs without modifying disk; dryRun: true also disables shell execution ($ and sh.*).
   - diffMode: "auto" (default: compact ±3-line unified diff for small edits within inline budget, auto-falling back to stat), "stat", "compact", "full", or "none".
-  - Set allowShell: false for pure read/edit sandboxing with zero shell execution.
+  - Set allowShell: false for pure read/edit sandboxing with zero shell execution (also automatically disabled when dryRun: true).
   - Timeout defaults to 15000ms for code_read / 90000ms for code_exec (max 300000ms); stdout defaults to 9000 bytes (hard max 9600) in plain text so outputs always stay inline without MCP spillover.`
 
 const serverInstructions = "Use native read_file for 1-2 quick known-file lookups and native run_command for single tiny commands (<20 lines). Use code_read for 3+ files, repo discovery/audits, cross-file grep/grepFn/findSymbol/callers, large files (fs.readSmart/fs.symbols/fs.readFn), read-only git.*, and zip.*; batch discovery into 1-3 scripts and note fs.readSmart([...]) defaults optional:true on arrays. Use parallel native edit_file/write_file for 1-9 file edits; use code_exec for builds/linters/tests (sh.check/checkAll/parallel, printing every sh.check .ok/.code) and 10+ file bulk refactors (dryRun:true, diffMode:'stat'|'none'). cwd is sticky per session and across calls after first use (or via -cwd / CODE_MODE_CWD). Keep stdout concise (default 9000B / max 9600B)."
@@ -208,7 +208,7 @@ func toolsList() []map[string]any {
 					},
 					"dryRun": map[string]any{
 						"type":        "boolean",
-						"description": "If true, files / fs.edit / fs.editLines / fs.write compute and return unified diffs without modifying files on disk.",
+						"description": "If true, files / fs.edit / fs.editLines / fs.write compute and return unified diffs without modifying files on disk, and shell execution ($ and sh.*) is disabled.",
 					},
 					"atomic": map[string]any{
 						"type":        "boolean",
@@ -221,7 +221,7 @@ func toolsList() []map[string]any {
 					},
 					"allowShell": map[string]any{
 						"type":        "boolean",
-						"description": "Allow sh.run/sh.check inside the script (default true). Set false for pure sandboxed fs/git execution.",
+						"description": "Allow sh.run/sh.check inside the script (default true). Set false for pure sandboxed fs/git execution. Disabled automatically when dryRun is true.",
 					},
 					"timeoutMs": map[string]any{
 						"type":        "integer",

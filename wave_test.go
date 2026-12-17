@@ -357,8 +357,8 @@ func TestRunParallelScanScratchRetentionAndEviction(t *testing.T) {
 		err := runParallelScan(context.Background(), 4, 0, func(idx int, scratch []byte) (int, []byte, error) {
 			switch idx {
 			case 0:
-				if scratch != nil {
-					t.Errorf("idx 0: expected nil initial scratch, got cap=%d", cap(scratch))
+				if len(scratch) != 0 || cap(scratch) > maxRetainedScratchBytes {
+					t.Errorf("idx 0: expected empty scratch with cap <= %d, got len=%d cap=%d", maxRetainedScratchBytes, len(scratch), cap(scratch))
 				}
 				// Return count=0 (like a binary skip or non-fatal read error) with smallBuf;
 				// smallBuf must still be retained for the next item.
@@ -400,6 +400,97 @@ func TestRunParallelScanScratchRetentionAndEviction(t *testing.T) {
 		})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("pooled_scratch_isolation_across_concurrent_scans", func(t *testing.T) {
+		// Seed the pool with buffers of size 4096, then run two concurrent
+		// runParallelScan calls and verify each worker gets an isolated buffer
+		// reset to len 0 with cap <= maxRetainedScratchBytes.
+		err := runParallelScan(context.Background(), 64, 0, func(idx int, scratch []byte) (int, []byte, error) {
+			if cap(scratch) < 4096 {
+				scratch = make([]byte, 0, 4096)
+			}
+			scratch = append(scratch[:0], byte(idx), byte(idx>>8))
+			return 1, scratch, nil
+		})
+		if err != nil {
+			t.Fatalf("seed scan failed: %v", err)
+		}
+
+		const concurrentScans = 4
+		errCh := make(chan error, concurrentScans)
+		for s := range concurrentScans {
+			go func(scanID int) {
+				marker := byte(0xA0 + scanID)
+				errCh <- runParallelScan(context.Background(), 128, 0, func(idx int, scratch []byte) (int, []byte, error) {
+					if len(scratch) != 0 {
+						return 0, scratch, fmt.Errorf("scan %d idx %d: expected len(scratch)==0, got %d", scanID, idx, len(scratch))
+					}
+					if cap(scratch) > maxRetainedScratchBytes {
+						return 0, scratch, fmt.Errorf("scan %d idx %d: oversized pooled scratch cap=%d", scanID, idx, cap(scratch))
+					}
+					if cap(scratch) < 256 {
+						scratch = make([]byte, 0, 256)
+					}
+					buf := scratch[:256]
+					for i := range buf {
+						buf[i] = marker
+					}
+					for i := range buf {
+						if buf[i] != marker {
+							return 0, buf, fmt.Errorf("scan %d idx %d: scratch buffer clobbered at %d", scanID, idx, i)
+						}
+					}
+					return 1, buf, nil
+				})
+			}(s)
+		}
+		for range concurrentScans {
+			if err := <-errCh; err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+}
+
+func TestRunParallelWavesPersistentWorkersCancelAndTrailingWave(t *testing.T) {
+	t.Run("mid_wave_cancel_joins_all_workers_before_return", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var afterReturn atomic.Bool
+		var called atomic.Int64
+
+		runParallelWaves(ctx, 500, 400, func(w, idx int) int {
+			if afterReturn.Load() {
+				t.Errorf("worker %d executed idx %d after runParallelWaves returned", w, idx)
+			}
+			if called.Add(1) == 12 {
+				cancel()
+			}
+			return 1
+		})
+		afterReturn.Store(true)
+		if got := called.Load(); got < 12 || got >= 500 {
+			t.Fatalf("expected early cancellation between 12 and 500, got %d", got)
+		}
+	})
+
+	t.Run("partial_trailing_wave_visits_every_item_once", func(t *testing.T) {
+		// Choose n so the final wave has waveLen < workers.
+		workers := min(max(runtime.NumCPU(), 2), maxWaveWorkers)
+		n := workers + 1 // wave 1: workers, wave 2: 1 (< workers)
+		seen := make([]atomic.Int64, n)
+		runParallelWaves(context.Background(), n, n+10, func(w, idx int) int {
+			if w < 0 || w >= workers {
+				t.Errorf("workerIdx out of bounds: %d (workers=%d)", w, workers)
+			}
+			seen[idx].Add(1)
+			return 1
+		})
+		for i := range n {
+			if got := seen[i].Load(); got != 1 {
+				t.Fatalf("item %d visited %d times, want 1", i, got)
+			}
 		}
 	})
 }

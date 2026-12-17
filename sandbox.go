@@ -227,6 +227,22 @@ func (c *sliceLRUCache[K, V]) deleteFuncLocked(shouldDelete func(K) bool) {
 	c.order = kept
 }
 
+func (c *sliceLRUCache[K, V]) deleteEntryFuncLocked(shouldDelete func(K, V) bool) {
+	if len(c.items) == 0 {
+		return
+	}
+	kept := c.order[:0]
+	for _, k := range c.order {
+		if shouldDelete(k, c.items[k]) {
+			delete(c.items, k)
+			continue
+		}
+		kept = append(kept, k)
+	}
+	clear(c.order[len(kept):])
+	c.order = kept
+}
+
 func (c *sliceLRUCache[K, V]) lenLocked() int {
 	return len(c.items)
 }
@@ -242,6 +258,7 @@ type globalWorkspaceCommonDirCache struct {
 	ttl  time.Duration
 	now  func() time.Time
 	lru  sliceLRUCache[workspaceCommonDirCacheKey, globalWorkspaceCommonDirEntry]
+	size atomic.Int32
 	hits int64
 	puts int64
 }
@@ -257,6 +274,10 @@ func newGlobalWorkspaceCommonDirCache(capacity int, ttl time.Duration) *globalWo
 	}
 }
 
+func (c *globalWorkspaceCommonDirCache) isEmpty() bool {
+	return c.size.Load() == 0
+}
+
 func (c *globalWorkspaceCommonDirCache) get(key workspaceCommonDirCacheKey) (workspaceCommonDirCache, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -266,6 +287,7 @@ func (c *globalWorkspaceCommonDirCache) get(key workspaceCommonDirCacheKey) (wor
 	}
 	if c.ttl > 0 && currentClockTime(c.now).Sub(entry.createdAt) >= c.ttl {
 		c.lru.deleteLocked(key)
+		c.size.Store(int32(c.lru.lenLocked()))
 		return workspaceCommonDirCache{}, false
 	}
 	c.lru.moveToBackLocked(key)
@@ -277,11 +299,12 @@ func (c *globalWorkspaceCommonDirCache) put(key workspaceCommonDirCacheKey, res 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.lru.putLocked(key, globalWorkspaceCommonDirEntry{result: res, createdAt: currentClockTime(c.now)})
+	c.size.Store(int32(c.lru.lenLocked()))
 	c.puts++
 }
 
 func (c *globalWorkspaceCommonDirCache) invalidateRoot(root string) {
-	if root == "" {
+	if root == "" || c.isEmpty() {
 		return
 	}
 	cleanRoot := filepath.Clean(root)
@@ -290,6 +313,7 @@ func (c *globalWorkspaceCommonDirCache) invalidateRoot(root string) {
 	c.lru.deleteFuncLocked(func(k workspaceCommonDirCacheKey) bool {
 		return pathsOverlap(cleanRoot, k.root)
 	})
+	c.size.Store(int32(c.lru.lenLocked()))
 }
 
 func (c *globalWorkspaceCommonDirCache) stats() (hits, puts int64, size int) {
@@ -302,6 +326,7 @@ func (c *globalWorkspaceCommonDirCache) reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.lru.resetLocked()
+	c.size.Store(0)
 	c.hits = 0
 	c.puts = 0
 }
@@ -463,10 +488,25 @@ func (fp *gitValidationFingerprint) recordAbsent(path string) {
 }
 
 func (fp *gitValidationFingerprint) finalize() {
-	if fp == nil {
-		return
+	// Keep fp.seen populated for O(depth) tracksPath lookups during scoped
+	// write invalidation; fp.seen is already bounded by fp.maxPaths.
+}
+
+func (fp *gitValidationFingerprint) tracksPath(path string) bool {
+	if fp == nil || fp.overflow || path == "" || len(fp.seen) == 0 {
+		return false
 	}
-	fp.seen = nil
+	cur := filepath.Clean(path)
+	for {
+		if _, ok := fp.seen[cur]; ok {
+			return true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
 }
 
 func (fp *gitValidationFingerprint) cacheable(now time.Time, guardWindow time.Duration) bool {
@@ -536,6 +576,7 @@ type globalGitValidationCache struct {
 	maxPaths    int
 	now         func() time.Time
 	lru         sliceLRUCache[gitValidationCacheKey, globalGitValidationCacheEntry]
+	size        atomic.Int32
 	hits        int64
 	misses      int64
 	puts        int64
@@ -553,6 +594,10 @@ func newGlobalGitValidationCache(capacity int, guardWindow time.Duration) *globa
 	}
 }
 
+func (c *globalGitValidationCache) isEmpty() bool {
+	return c.size.Load() == 0
+}
+
 func (c *globalGitValidationCache) maxFingerprintPaths() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -563,12 +608,17 @@ func (c *globalGitValidationCache) maxFingerprintPaths() int {
 }
 
 func (c *globalGitValidationCache) getVerified(key gitValidationCacheKey) ([]gitConfigOverride, bool) {
+	overrides, _, ok := c.getVerifiedWithFingerprint(key)
+	return overrides, ok
+}
+
+func (c *globalGitValidationCache) getVerifiedWithFingerprint(key gitValidationCacheKey) ([]gitConfigOverride, *gitValidationFingerprint, bool) {
 	c.mu.Lock()
 	entry, ok := c.lru.getLocked(key)
 	if !ok {
 		c.misses++
 		c.mu.Unlock()
-		return nil, false
+		return nil, nil, false
 	}
 	now := currentClockTime(c.now)
 	guardWindow := c.guardWindow
@@ -578,10 +628,11 @@ func (c *globalGitValidationCache) getVerified(key gitValidationCacheKey) ([]git
 		c.mu.Lock()
 		if cur, exists := c.lru.getLocked(key); exists && cur.fingerprint == entry.fingerprint {
 			c.lru.deleteLocked(key)
+			c.size.Store(int32(c.lru.lenLocked()))
 		}
 		c.misses++
 		c.mu.Unlock()
-		return nil, false
+		return nil, nil, false
 	}
 
 	c.mu.Lock()
@@ -590,7 +641,7 @@ func (c *globalGitValidationCache) getVerified(key gitValidationCacheKey) ([]git
 	}
 	c.hits++
 	c.mu.Unlock()
-	return cloneGitConfigOverrides(entry.overrides), true
+	return cloneGitConfigOverrides(entry.overrides), entry.fingerprint, true
 }
 
 func (c *globalGitValidationCache) put(key gitValidationCacheKey, overrides []gitConfigOverride, fp *gitValidationFingerprint) bool {
@@ -605,6 +656,7 @@ func (c *globalGitValidationCache) put(key gitValidationCacheKey, overrides []gi
 		fingerprint: fp,
 	}
 	c.lru.putLocked(key, entry)
+	c.size.Store(int32(c.lru.lenLocked()))
 	c.puts++
 	return true
 }
@@ -617,7 +669,7 @@ func pathsOverlap(a, b string) bool {
 }
 
 func (c *globalGitValidationCache) invalidateRoot(root string) {
-	if root == "" {
+	if root == "" || c.isEmpty() {
 		return
 	}
 	cleanRoot := filepath.Clean(root)
@@ -626,6 +678,46 @@ func (c *globalGitValidationCache) invalidateRoot(root string) {
 	c.lru.deleteFuncLocked(func(k gitValidationCacheKey) bool {
 		return pathsOverlap(cleanRoot, k.root) || pathsOverlap(cleanRoot, k.boundaryRoot)
 	})
+	c.size.Store(int32(c.lru.lenLocked()))
+}
+
+func (c *globalGitValidationCache) invalidateRoots(roots []string) {
+	if len(roots) == 0 || c.isEmpty() {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lru.lenLocked() == 0 {
+		return
+	}
+	c.lru.deleteFuncLocked(func(k gitValidationCacheKey) bool {
+		for _, r := range roots {
+			if pathsOverlap(r, k.root) || pathsOverlap(r, k.boundaryRoot) {
+				return true
+			}
+		}
+		return false
+	})
+	c.size.Store(int32(c.lru.lenLocked()))
+}
+
+func (c *globalGitValidationCache) invalidatePath(path string) bool {
+	if path == "" || c.isEmpty() {
+		return false
+	}
+	cleanPath := filepath.Clean(path)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	before := c.lru.lenLocked()
+	if before == 0 {
+		return false
+	}
+	c.lru.deleteEntryFuncLocked(func(_ gitValidationCacheKey, entry globalGitValidationCacheEntry) bool {
+		return entry.fingerprint == nil || entry.fingerprint.overflow || entry.fingerprint.tracksPath(cleanPath)
+	})
+	after := c.lru.lenLocked()
+	c.size.Store(int32(after))
+	return after != before
 }
 
 func (c *globalGitValidationCache) stats() (hits, misses, puts int64, size int) {
@@ -638,6 +730,7 @@ func (c *globalGitValidationCache) reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.lru.resetLocked()
+	c.size.Store(0)
 	c.hits = 0
 	c.misses = 0
 	c.puts = 0
@@ -648,6 +741,7 @@ var globalGitValidation = newGlobalGitValidationCache(maxGlobalGitValidationCach
 type sandbox struct {
 	root                       string
 	realRoot                   string
+	pinnedRoot                 *safepath.Root
 	configuredRoot             string
 	dryRun                     bool
 	readOnly                   bool
@@ -665,8 +759,10 @@ type sandbox struct {
 	committedOnDisk            map[string]bool
 	committedData              map[string][]byte
 	committedDataDisabled      bool
-	gitValidationCache         map[gitValidationCacheKey][]gitConfigOverride
+	gitValidationCache         map[gitValidationCacheKey]globalGitValidationCacheEntry
 	gitValidationCacheDisabled bool
+	canonGitBoundarySrc        string
+	canonGitBoundary           string
 	staged                     map[string][]byte
 	stagedOrder                []string
 	stagedOrCommittedLayout    map[string]gitDirLayoutMask
@@ -767,39 +863,171 @@ func (s *sandbox) readCachedGitCommonDirFile(cleanDir string) ([]byte, bool) {
 }
 
 func invalidateCanonicalAndCleanRoots(invalidate func(string), dirs ...string) {
+	seen := make([]string, 0, len(dirs)*2)
+	emit := func(p string) {
+		if p == "" || slices.Contains(seen, p) {
+			return
+		}
+		seen = append(seen, p)
+		invalidate(p)
+	}
+	seenInput := make([]string, 0, len(dirs))
 	for _, d := range dirs {
 		if d == "" {
 			continue
 		}
-		if canonDir, err := safepath.ResolveCanonicalPath(d); err == nil {
-			invalidate(canonDir)
+		cleanDir := filepath.Clean(d)
+		if slices.Contains(seenInput, cleanDir) {
+			continue
 		}
-		invalidate(filepath.Clean(d))
+		seenInput = append(seenInput, cleanDir)
+		if canonDir, err := safepath.ResolveCanonicalPath(cleanDir); err == nil {
+			emit(canonDir)
+		}
+		emit(cleanDir)
 	}
 }
 
+func (s *sandbox) canonicalGitBoundaryRoot() string {
+	boundary := s.gitBoundaryRoot()
+	if boundary == "" {
+		return ""
+	}
+	cleanBoundary := filepath.Clean(boundary)
+	if s.realRoot != "" {
+		cleanReal := filepath.Clean(s.realRoot)
+		if cleanBoundary == cleanReal || (s.root != "" && cleanBoundary == filepath.Clean(s.root)) {
+			return cleanReal
+		}
+	}
+	if s.canonGitBoundarySrc == cleanBoundary && s.canonGitBoundary != "" {
+		return s.canonGitBoundary
+	}
+	if canon, err := safepath.ResolveCanonicalPath(cleanBoundary); err == nil {
+		s.canonGitBoundarySrc = cleanBoundary
+		s.canonGitBoundary = canon
+		return canon
+	}
+	return cleanBoundary
+}
+
+func (s *sandbox) collectGlobalGitInvalidationRoots(canonHintDirs, rawHintDirs []string) []string {
+	roots := make([]string, 0, 4+len(canonHintDirs)+len(rawHintDirs)*2)
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		cp := filepath.Clean(p)
+		if !slices.Contains(roots, cp) {
+			roots = append(roots, cp)
+		}
+	}
+
+	var cleanRealRoot string
+	if s.realRoot != "" {
+		cleanRealRoot = filepath.Clean(s.realRoot)
+		add(cleanRealRoot)
+		if s.root != "" {
+			add(s.root)
+		}
+	} else if s.root != "" {
+		cleanRoot := filepath.Clean(s.root)
+		if canonRoot, err := safepath.ResolveCanonicalPath(cleanRoot); err == nil {
+			add(canonRoot)
+		}
+		add(cleanRoot)
+	}
+
+	if boundary := s.gitBoundaryRoot(); boundary != "" {
+		add(s.canonicalGitBoundaryRoot())
+		add(boundary)
+	}
+
+	for _, d := range canonHintDirs {
+		if d == "" {
+			continue
+		}
+		cp := filepath.Clean(d)
+		// If cp is already canonical and within cleanRealRoot, cleanRealRoot
+		// already covers all overlapping cache keys.
+		if cleanRealRoot != "" && safepath.IsWithinRoot(cleanRealRoot, cp) {
+			continue
+		}
+		add(cp)
+	}
+
+	seenRaw := make([]string, 0, len(rawHintDirs))
+	for _, d := range rawHintDirs {
+		if d == "" {
+			continue
+		}
+		cp := filepath.Clean(d)
+		if slices.Contains(seenRaw, cp) {
+			continue
+		}
+		seenRaw = append(seenRaw, cp)
+		if slices.Contains(roots, cp) {
+			continue
+		}
+		if canonDir, err := safepath.ResolveCanonicalPath(cp); err == nil {
+			add(canonDir)
+		}
+		add(cp)
+	}
+	return roots
+}
+
 func (s *sandbox) invalidateGlobalWorkspaceCommonDirCache(hintDirs ...string) {
+	if globalWorkspaceCommonDirs.isEmpty() {
+		return
+	}
 	if s.workspaceCommonDirs != nil && s.workspaceCommonDirs.root != "" {
 		globalWorkspaceCommonDirs.invalidateRoot(s.workspaceCommonDirs.root)
 	}
-	invalidateCanonicalAndCleanRoots(globalWorkspaceCommonDirs.invalidateRoot, s.gitBoundaryRoot())
+	boundary := s.gitBoundaryRoot()
+	if boundary != "" {
+		canonBoundary := s.canonicalGitBoundaryRoot()
+		globalWorkspaceCommonDirs.invalidateRoot(canonBoundary)
+		cleanBoundary := filepath.Clean(boundary)
+		if cleanBoundary != canonBoundary {
+			globalWorkspaceCommonDirs.invalidateRoot(cleanBoundary)
+		}
+	}
 	invalidateCanonicalAndCleanRoots(globalWorkspaceCommonDirs.invalidateRoot, hintDirs...)
 }
 
 func (s *sandbox) invalidateGlobalGitValidationCache(hintDirs ...string) {
-	invalidateCanonicalAndCleanRoots(globalGitValidation.invalidateRoot, s.root, s.gitBoundaryRoot())
-	invalidateCanonicalAndCleanRoots(globalGitValidation.invalidateRoot, hintDirs...)
+	if globalGitValidation.isEmpty() {
+		return
+	}
+	roots := s.collectGlobalGitInvalidationRoots(nil, hintDirs)
+	globalGitValidation.invalidateRoots(roots)
 }
 
-func (s *sandbox) invalidateCommonDirCacheForPath(path string) {
-	if path == "" {
+func (s *sandbox) invalidateGlobalGitValidationCacheCanonical(canonHintDirs ...string) {
+	if globalGitValidation.isEmpty() {
 		return
+	}
+	roots := s.collectGlobalGitInvalidationRoots(canonHintDirs, nil)
+	globalGitValidation.invalidateRoots(roots)
+}
+
+func (s *sandbox) invalidateCommonDirCacheForPath(path string) (lstatChecked bool, isSymlink bool) {
+	if path == "" {
+		return false, false
+	}
+	if s.commonDirDiskCache == nil && s.workspaceCommonDirs == nil && globalWorkspaceCommonDirs.isEmpty() {
+		return false, false
 	}
 	cp := filepath.Clean(path)
 	shouldInvalidate := strings.EqualFold(filepath.Base(cp), "commondir")
 	if !shouldInvalidate {
-		if info, err := os.Lstat(cp); err == nil && info.Mode()&os.ModeSymlink != 0 {
-			shouldInvalidate = true
+		if info, err := os.Lstat(cp); err == nil {
+			lstatChecked = true
+			if info.Mode()&os.ModeSymlink != 0 {
+				isSymlink = true
+				shouldInvalidate = true
+			}
 		}
 	}
 	if shouldInvalidate {
@@ -809,6 +1037,7 @@ func (s *sandbox) invalidateCommonDirCacheForPath(path string) {
 		s.workspaceCommonDirs = nil
 		s.invalidateGlobalWorkspaceCommonDirCache(filepath.Dir(cp))
 	}
+	return lstatChecked, isSymlink
 }
 
 func (s *sandbox) scanWorkspaceCommonDirs(boundaryRoot string) workspaceCommonDirCache {
@@ -2399,7 +2628,7 @@ func parseGitConfigHeader(line string) (section, subsection, rest string, ok boo
 	}
 	inner := strings.TrimSpace(line[1:closeIdx])
 	rest = strings.TrimSpace(line[closeIdx+1:])
-	if inner == "" {
+	if inner == "" || strings.ContainsAny(inner, "\x00\r\n") {
 		return "", "", "", false
 	}
 	if before, after, ok := strings.Cut(inner, `"`); ok {
@@ -2636,15 +2865,16 @@ func scanDangerousGitConfigSourcesWithFingerprint(ctx context.Context, cfgSource
 	seenOverride := make(map[string]bool)
 	var overrides []gitConfigOverride
 
-	addOverride := func(key, val string) {
+	addOverride := func(key, val string) error {
 		if strings.ContainsAny(key, "\x00\n\r") || strings.ContainsAny(val, "\x00\n\r") {
-			return
+			return fmt.Errorf("git config override contains invalid control byte in key %q", key)
 		}
 		dedupKey := key + "\x00" + val
 		if !seenOverride[dedupKey] {
 			seenOverride[dedupKey] = true
 			overrides = append(overrides, gitConfigOverride{key: key, value: val})
 		}
+		return nil
 	}
 
 	var scan func(cfgPath, cfgGitDir string, depth int) error
@@ -2671,6 +2901,9 @@ func scanDangerousGitConfigSourcesWithFingerprint(ctx context.Context, cfgSource
 			}
 			return err
 		}
+		if bytes.IndexByte(data, 0) >= 0 {
+			return fmt.Errorf("git config contains NUL byte in %s", absCfg)
+		}
 
 		section := ""
 		subsection := ""
@@ -2684,26 +2917,40 @@ func scanDangerousGitConfigSourcesWithFingerprint(ctx context.Context, cfgSource
 				}
 			case "filter":
 				if subsection != "" && (k == "clean" || k == "smudge" || k == "process") {
-					addOverride("filter."+subsection+"."+k, "")
-					addOverride("filter."+subsection+".required", "false")
+					if err := addOverride("filter."+subsection+"."+k, ""); err != nil {
+						return err
+					}
+					if err := addOverride("filter."+subsection+".required", "false"); err != nil {
+						return err
+					}
 				}
 			case "diff":
 				if subsection != "" && (k == "command" || k == "textconv") {
-					addOverride("diff."+subsection+"."+k, "")
+					if err := addOverride("diff."+subsection+"."+k, ""); err != nil {
+						return err
+					}
 				}
 			case "gpg":
 				if subsection != "" && k == "program" {
-					addOverride("gpg."+subsection+".program", "false")
+					if err := addOverride("gpg."+subsection+".program", "false"); err != nil {
+						return err
+					}
 				}
 			case "remote":
 				if subsection != "" {
 					switch k {
 					case "uploadpack", "receivepack":
-						addOverride("remote."+subsection+"."+k, "false")
+						if err := addOverride("remote."+subsection+"."+k, "false"); err != nil {
+							return err
+						}
 					case "proxy":
-						addOverride("remote."+subsection+".proxy", "")
+						if err := addOverride("remote."+subsection+".proxy", ""); err != nil {
+							return err
+						}
 					case "promisor":
-						addOverride("remote."+subsection+".promisor", "false")
+						if err := addOverride("remote."+subsection+".promisor", "false"); err != nil {
+							return err
+						}
 					}
 				}
 			case "include", "includeif":
@@ -2795,7 +3042,7 @@ func (s *sandbox) getValidatedGitConfigOverrides(boundaryRoot string) ([]gitConf
 	}
 	if !s.gitValidationCacheDisabled && s.gitValidationCache != nil {
 		if cached, ok := s.gitValidationCache[key]; ok {
-			return cloneGitConfigOverrides(cached), nil
+			return cloneGitConfigOverrides(cached.overrides), nil
 		}
 	}
 
@@ -2815,11 +3062,14 @@ func (s *sandbox) getValidatedGitConfigOverrides(boundaryRoot string) ([]gitConf
 					boundaryRoot: canonBoundary,
 				}
 				hasGlobalKey = true
-				if cached, ok := globalGitValidation.getVerified(globalKey); ok {
+				if cached, fp, ok := globalGitValidation.getVerifiedWithFingerprint(globalKey); ok {
 					if s.gitValidationCache == nil {
-						s.gitValidationCache = make(map[gitValidationCacheKey][]gitConfigOverride, 1)
+						s.gitValidationCache = make(map[gitValidationCacheKey]globalGitValidationCacheEntry, 1)
 					}
-					s.gitValidationCache[key] = cloneGitConfigOverrides(cached)
+					s.gitValidationCache[key] = globalGitValidationCacheEntry{
+						overrides:   cloneGitConfigOverrides(cached),
+						fingerprint: fp,
+					}
 					return cached, nil
 				}
 			}
@@ -2844,9 +3094,12 @@ func (s *sandbox) getValidatedGitConfigOverrides(boundaryRoot string) ([]gitConf
 	}
 	if !s.gitValidationCacheDisabled {
 		if s.gitValidationCache == nil {
-			s.gitValidationCache = make(map[gitValidationCacheKey][]gitConfigOverride, 1)
+			s.gitValidationCache = make(map[gitValidationCacheKey]globalGitValidationCacheEntry, 1)
 		}
-		s.gitValidationCache[key] = cloneGitConfigOverrides(overrides)
+		s.gitValidationCache[key] = globalGitValidationCacheEntry{
+			overrides:   cloneGitConfigOverrides(overrides),
+			fingerprint: fp,
+		}
 	}
 	return cloneGitConfigOverrides(overrides), nil
 }
@@ -2956,7 +3209,7 @@ func formatJSVal(v goja.Value) string {
 	if goja.IsNull(v) {
 		return "null"
 	}
-	exported := v.Export()
+	exported := normalizeExportedResult(v.Export(), 0)
 	switch val := exported.(type) {
 	case string:
 		return val
@@ -3560,8 +3813,8 @@ func prepareExecConfig(req ExecRequest, start time.Time) (execConfig, *ExecResul
 		timeoutMs = maxTimeoutMs
 	}
 
-	allowShell := !req.ReadOnly
-	if req.AllowShell != nil && !req.ReadOnly {
+	allowShell := !req.ReadOnly && !req.DryRun
+	if req.AllowShell != nil && !req.ReadOnly && !req.DryRun {
 		allowShell = *req.AllowShell
 	}
 	atomic := true
@@ -3630,10 +3883,11 @@ func prepareExecSessionVM(sess *vmSession, configuredRoot, absRoot string) (*goj
 	return newConfiguredVM(), newScratchConsole(defaultScratchMaxLines), &sandboxHolder{}
 }
 
-func newExecSandbox(req ExecRequest, cfg execConfig, absRoot, configuredRoot string, ctx context.Context, scratch *scratchConsole) *sandbox {
+func newExecSandbox(req ExecRequest, cfg execConfig, absRoot, configuredRoot string, pinnedRoot *safepath.Root, ctx context.Context, scratch *scratchConsole) *sandbox {
 	sb := &sandbox{
 		root:            absRoot,
 		realRoot:        absRoot,
+		pinnedRoot:      pinnedRoot,
 		configuredRoot:  configuredRoot,
 		dryRun:          req.DryRun,
 		readOnly:        req.ReadOnly,
@@ -3656,6 +3910,24 @@ func newExecSandbox(req ExecRequest, cfg execConfig, absRoot, configuredRoot str
 		sb.dirCache.Disable()
 	}
 	return sb
+}
+
+func bindExecHostAPIs(vm *goja.Runtime, sess *vmSession, holder *sandboxHolder, sb *sandbox) {
+	if sess == nil {
+		bindHostAPIs(vm, func() *sandbox { return holder.require(vm) }, sb.readOnly, sb.allowShell)
+	} else if !sess.hostAPIsBound || sess.boundReadOnly != sb.readOnly {
+		sess.dollarFn = bindHostAPIs(vm, func() *sandbox { return holder.require(vm) }, sb.readOnly, sb.allowShell)
+		sess.hostAPIsBound = true
+		sess.boundReadOnly = sb.readOnly
+		sess.boundAllowShell = sb.allowShell
+	} else if !sb.readOnly && sess.boundAllowShell != sb.allowShell {
+		if sb.allowShell {
+			_ = vm.Set("$", sess.dollarFn)
+		} else {
+			_ = vm.Set("$", goja.Undefined())
+		}
+		sess.boundAllowShell = sb.allowShell
+	}
 }
 
 func bindExecGlobals(vm *goja.Runtime, req ExecRequest, sess *vmSession) {
@@ -3791,7 +4063,7 @@ func finalizeExecResult(sb *sandbox, val goja.Value, runErr error, cfg execConfi
 	res.SyntaxWarnings = sb.syntaxWarnings
 	res.DurationMs = time.Since(start).Milliseconds()
 	if val != nil && !goja.IsUndefined(val) && !goja.IsNull(val) {
-		res.Result = val.Export()
+		res.Result = normalizeExportedResult(val.Export(), 0)
 	}
 	return res
 }
@@ -3819,7 +4091,17 @@ func runCodeExec(req ExecRequest) ExecResult {
 	defer cancel()
 
 	vm, scratch, holder := prepareExecSessionVM(sess, configuredRoot, absRoot)
-	sb := newExecSandbox(req, cfg, absRoot, configuredRoot, ctx, scratch)
+
+	var pinnedRoot *safepath.Root
+	if !req.ReadOnly {
+		pinnedRoot, err = safepath.OpenRoot(absRoot)
+		if err != nil {
+			return ExecResult{Error: fmt.Sprintf("invalid cwd: %v", err), maxOut: cfg.maxOut}
+		}
+		defer func() { _ = pinnedRoot.Close() }()
+	}
+
+	sb := newExecSandbox(req, cfg, absRoot, configuredRoot, pinnedRoot, ctx, scratch)
 	defer sb.cleanupTmpDir()
 	defer sb.closeZipCache()
 	defer func() {
@@ -3836,7 +4118,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 
 	holder.set(sb)
 	defer holder.set(nil)
-	bindHostAPIs(vm, func() *sandbox { return holder.require(vm) }, sb.readOnly, sb.allowShell)
+	bindExecHostAPIs(vm, sess, holder, sb)
 	bindExecGlobals(vm, req, sess)
 
 	var prog *goja.Program
@@ -3870,7 +4152,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 	return finalizeExecResult(sb, val, runErr, cfg, start)
 }
 
-func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowShell bool) {
+func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowShell bool) goja.Value {
 	// print / log / preview / console (with scratch ring buffer) / out budget helper
 	printFn := func(call goja.FunctionCall) goja.Value {
 		sb := getSB()
@@ -4445,8 +4727,8 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			if baseName == "" {
 				panic(vm.NewTypeError(sig + ": symbol name cannot be empty"))
 			}
-			wordRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(baseName) + `\b`)
-			matcher := newGrepMatcher(wordRe)
+			matcher := newWordBoundaryMatcher(baseName)
+			matcher.skipComments = true
 			opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 30, "maxCallers", "max")
 			if opts.maxCount > 100 {
 				opts.maxCount = 100
@@ -4475,14 +4757,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				var local []*callerEntry
 				var seen map[string]*callerEntry
 
-				matcher.scanLines(data, func(lineNum int, lineBytes []byte) bool {
-					trimmedBytes := bytes.TrimSpace(lineBytes)
-					if len(trimmedBytes) == 0 ||
-						trimmedBytes[0] == '#' ||
-						trimmedBytes[0] == '*' ||
-						(len(trimmedBytes) >= 2 && trimmedBytes[0] == '/' && (trimmedBytes[1] == '/' || trimmedBytes[1] == '*')) {
-						return true
-					}
+				matcher.scanLines(data, func(lineNum int, _ []byte) bool {
 					if lines == nil {
 						text := string(data)
 						lines = strings.Split(text, "\n")
@@ -4675,8 +4950,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			if err != nil {
 				panic(vm.NewGoError(err))
 			}
-			oldText := string(data)
-			curText := oldText
+			curBytes := data
 			totalOcc := 0
 			editsApplied := 0
 
@@ -4715,13 +4989,13 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			}
 
 			for idx, sp := range specs {
-				spans := findLiteralMatches(curText, sp.target, sp.opts.wholeWord)
+				spans := findLiteralMatchesBytes(curBytes, []byte(sp.target), sp.opts.wholeWord)
 				count := len(spans)
 				prev := previewTarget(sp.target)
 				if sp.opts.expectCount > 0 && count != sp.opts.expectCount {
 					hint := ""
 					if count == 0 {
-						hint = findClosestLineHint(curText, sp.target)
+						hint = findClosestLineHint(string(curBytes), sp.target)
 					}
 					return failEdit(sp.opts.soft, count, fmt.Sprintf("%starget %q expected %d occurrences in %s, found %d%s", errPrefix(idx), prev, sp.opts.expectCount, rel, count, hint))
 				}
@@ -4729,7 +5003,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 					if sp.opts.optional {
 						continue
 					}
-					hint := findClosestLineHint(curText, sp.target)
+					hint := findClosestLineHint(string(curBytes), sp.target)
 					return failEdit(sp.opts.soft, 0, fmt.Sprintf("%starget %q not found in %s%s (pass { optional: true } to ignore)", errPrefix(idx), prev, rel, hint))
 				}
 				if sp.opts.maxReplacements > 0 && count > sp.opts.maxReplacements {
@@ -4739,16 +5013,16 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 					return failEdit(sp.opts.soft, count, fmt.Sprintf("%starget %q matched %d times in %s (pass { replaceAll: true } or add surrounding context)", errPrefix(idx), prev, count, rel))
 				}
 				if sp.opts.replaceAll || sp.opts.expectCount > 0 {
-					curText = applySpanReplacements(curText, spans, sp.replacement)
+					curBytes = applySpanReplacementsBytes(curBytes, spans, []byte(sp.replacement))
 					totalOcc += count
 				} else {
-					curText = applySpanReplacements(curText, spans[:1], sp.replacement)
+					curBytes = applySpanReplacementsBytes(curBytes, spans[:1], []byte(sp.replacement))
 					totalOcc += 1
 				}
 				editsApplied++
 			}
 
-			if curText == oldText {
+			if editsApplied == 0 || bytes.Equal(curBytes, data) {
 				out := map[string]any{"ok": true, "changed": false, "occurrences": 0, "file": rel, "dryRun": sb.dryRun}
 				if isMulti {
 					out["editsApplied"] = 0
@@ -4756,20 +5030,23 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				return vm.ToValue(out)
 			}
 
-			newBytes := []byte(curText)
-			if err := sb.stageWriteResolved(abs, rel, newBytes, data, !wasStaged); err != nil {
+			if err := sb.stageWriteResolved(abs, rel, curBytes, data, !wasStaged); err != nil {
 				panic(vm.NewGoError(err))
 			}
 			sb.ledger.recordStep(fmt.Sprintf("fs.edit(%q)", rel))
-			diff := sb.formatDiffForEdit(abs, rel, data, oldText, newBytes, curText)
-			out := map[string]any{"ok": true, "changed": true, "occurrences": totalOcc, "file": rel, "dryRun": sb.dryRun}
-			if isMulti {
-				out["editsApplied"] = editsApplied
-			}
-			if diff != "" {
-				out["diff"] = diff
-			}
-			return vm.ToValue(out)
+			return vm.NewDynamicObject(&lazyEditResult{
+				vm:           vm,
+				sb:           sb,
+				abs:          abs,
+				rel:          rel,
+				oldBytes:     data,
+				newBytes:     curBytes,
+				occurrences:  totalOcc,
+				editsApplied: editsApplied,
+				isMulti:      isMulti,
+				dryRun:       sb.dryRun,
+				hasDiff:      sb.diffMode != "none",
+			})
 		},
 		"editLines": func(call goja.FunctionCall) goja.Value {
 			sb := getSB()
@@ -4855,12 +5132,19 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				panic(vm.NewGoError(err))
 			}
 			sb.ledger.recordStep(fmt.Sprintf("fs.editLines(%q)", rel))
-			diff := sb.formatDiffForEdit(abs, rel, data, oldText, newBytes, newText)
-			out := map[string]any{"ok": true, "changed": true, "file": rel, "startLine": startLine, "endLine": endLine, "dryRun": sb.dryRun}
-			if diff != "" {
-				out["diff"] = diff
-			}
-			return vm.ToValue(out)
+			return vm.NewDynamicObject(&lazyEditResult{
+				vm:        vm,
+				sb:        sb,
+				abs:       abs,
+				rel:       rel,
+				oldBytes:  data,
+				newBytes:  newBytes,
+				startLine: startLine,
+				endLine:   endLine,
+				isLines:   true,
+				dryRun:    sb.dryRun,
+				hasDiff:   sb.diffMode != "none",
+			})
 		},
 		"write": func(call goja.FunctionCall) goja.Value {
 			sb := getSB()
@@ -5139,11 +5423,15 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 	if readOnly {
 		_ = vm.Set("sh", goja.Undefined())
 		_ = vm.Set("$", goja.Undefined())
+		return nil
 	} else {
 		requireShellAccess := func(method string) *sandbox {
 			sb := getSB()
 			if sb.readOnly {
 				panic(vm.NewGoError(errors.New(method + " is disabled in read-only mode (code_read)")))
+			}
+			if sb.dryRun {
+				panic(vm.NewGoError(errors.New(method + " is disabled in dry-run mode (dryRun=true)")))
 			}
 			if !sb.allowShell {
 				panic(vm.NewGoError(errors.New(method + " is disabled (allowShell=false)")))
@@ -5199,14 +5487,15 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			cmdStr := buildShellTemplateCommand(vm, sb.ctx, call)
 			return runShellWithOpts(sb, cmdStr, nil)
 		}
+		dollarVal := vm.ToValue(dollarFn)
 		if allowShell {
-			_ = vm.Set("$", dollarFn)
+			_ = vm.Set("$", dollarVal)
 		} else {
 			_ = vm.Set("$", goja.Undefined())
 		}
 
 		_ = vm.Set("sh", map[string]any{
-			"$": dollarFn,
+			"$": dollarVal,
 			"quote": func(call goja.FunctionCall) goja.Value {
 				sb := getSB()
 				if len(call.Arguments) == 0 {
@@ -5460,5 +5749,6 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				return vm.ToValue(res)
 			},
 		})
+		return dollarVal
 	}
 }
