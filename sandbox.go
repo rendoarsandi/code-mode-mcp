@@ -4615,7 +4615,7 @@ func parseGitConfigHeader(line string) (section, subsection, rest string, ok boo
 	}
 	inner := strings.TrimSpace(line[1:closeIdx])
 	rest = strings.TrimSpace(line[closeIdx+1:])
-	if inner == "" {
+	if inner == "" || strings.ContainsAny(inner, "\x00\r\n") {
 		return "", "", "", false
 	}
 	if before, after, ok := strings.Cut(inner, `"`); ok {
@@ -4852,15 +4852,16 @@ func scanDangerousGitConfigSourcesWithFingerprint(ctx context.Context, cfgSource
 	seenOverride := make(map[string]bool)
 	var overrides []gitConfigOverride
 
-	addOverride := func(key, val string) {
+	addOverride := func(key, val string) error {
 		if strings.ContainsAny(key, "\x00\n\r") || strings.ContainsAny(val, "\x00\n\r") {
-			return
+			return fmt.Errorf("git config override contains invalid control byte in key %q", key)
 		}
 		dedupKey := key + "\x00" + val
 		if !seenOverride[dedupKey] {
 			seenOverride[dedupKey] = true
 			overrides = append(overrides, gitConfigOverride{key: key, value: val})
 		}
+		return nil
 	}
 
 	var scan func(cfgPath, cfgGitDir string, depth int) error
@@ -4887,6 +4888,9 @@ func scanDangerousGitConfigSourcesWithFingerprint(ctx context.Context, cfgSource
 			}
 			return err
 		}
+		if bytes.IndexByte(data, 0) >= 0 {
+			return fmt.Errorf("git config contains NUL byte in %s", absCfg)
+		}
 
 		section := ""
 		subsection := ""
@@ -4900,26 +4904,40 @@ func scanDangerousGitConfigSourcesWithFingerprint(ctx context.Context, cfgSource
 				}
 			case "filter":
 				if subsection != "" && (k == "clean" || k == "smudge" || k == "process") {
-					addOverride("filter."+subsection+"."+k, "")
-					addOverride("filter."+subsection+".required", "false")
+					if err := addOverride("filter."+subsection+"."+k, ""); err != nil {
+						return err
+					}
+					if err := addOverride("filter."+subsection+".required", "false"); err != nil {
+						return err
+					}
 				}
 			case "diff":
 				if subsection != "" && (k == "command" || k == "textconv") {
-					addOverride("diff."+subsection+"."+k, "")
+					if err := addOverride("diff."+subsection+"."+k, ""); err != nil {
+						return err
+					}
 				}
 			case "gpg":
 				if subsection != "" && k == "program" {
-					addOverride("gpg."+subsection+".program", "false")
+					if err := addOverride("gpg."+subsection+".program", "false"); err != nil {
+						return err
+					}
 				}
 			case "remote":
 				if subsection != "" {
 					switch k {
 					case "uploadpack", "receivepack":
-						addOverride("remote."+subsection+"."+k, "false")
+						if err := addOverride("remote."+subsection+"."+k, "false"); err != nil {
+							return err
+						}
 					case "proxy":
-						addOverride("remote."+subsection+".proxy", "")
+						if err := addOverride("remote."+subsection+".proxy", ""); err != nil {
+							return err
+						}
 					case "promisor":
-						addOverride("remote."+subsection+".promisor", "false")
+						if err := addOverride("remote."+subsection+".promisor", "false"); err != nil {
+							return err
+						}
 					}
 				}
 			case "include", "includeif":

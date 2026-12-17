@@ -2253,6 +2253,201 @@ func TestGitConfigParserDifferentialsNeutralized(t *testing.T) {
 	})
 }
 
+func TestGitConfigControlBytesFailClosed(t *testing.T) {
+	t.Run("parseGitConfigHeader_rejects_control_bytes", func(t *testing.T) {
+		badHeaders := []string{
+			"[filter \"x.clean\x00y\"]",
+			"[diff \"x\ry\"]",
+			"[diff \"x\ny\"]",
+			"[filter.x\x00y]",
+			"[diff.x\ry]",
+			"[diff.x\ny]",
+			"[fil\x00ter \"x\"]",
+			"[di\rff \"x\"]",
+		}
+		for _, hdr := range badHeaders {
+			if _, _, _, ok := parseGitConfigHeader(hdr); ok {
+				t.Fatalf("parseGitConfigHeader(%q) returned ok=true, want ok=false", hdr)
+			}
+		}
+		if sec, sub, rest, ok := parseGitConfigHeader(`[filter "x"]`); !ok || sec != "filter" || sub != "x" || rest != "" {
+			t.Fatalf("parseGitConfigHeader valid header failed: sec=%q sub=%q rest=%q ok=%v", sec, sub, rest, ok)
+		}
+	})
+
+	setupRepo := func(t *testing.T, attrs string) (repo, canary string) {
+		t.Helper()
+		repo = t.TempDir()
+		canaryDir := t.TempDir()
+		canary = filepath.Join(canaryDir, "canary_file")
+
+		runGitHelper(t, repo, "init")
+		if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte(attrs), 0644); err != nil {
+			t.Fatal(err)
+		}
+		filePath := filepath.Join(repo, "a.txt")
+		if err := os.WriteFile(filePath, []byte("hello\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGitHelper(t, repo, "add", ".gitattributes", "a.txt")
+		runGitHelper(t, repo, "commit", "-m", "initial commit")
+
+		if err := os.WriteFile(filePath, []byte("hello world\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		future := time.Now().Add(5 * time.Second)
+		if err := os.Chtimes(filePath, future, future); err != nil {
+			t.Fatal(err)
+		}
+		return repo, canary
+	}
+
+	t.Run("filter_nul_byte_in_subsection_fails_closed", func(t *testing.T) {
+		repo, canary := setupRepo(t, "*.txt filter=x\n")
+		cfgPath := filepath.Join(repo, ".git", "config")
+		cfgBytes, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload := append([]byte("[filter \"x.clean\x00y\"]\n\tclean = touch "), []byte(canary+"\n")...)
+		if err := os.WriteFile(cfgPath, append(cfgBytes, payload...), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo); err == nil || !strings.Contains(err.Error(), "NUL byte") {
+			t.Fatalf("expected NUL byte error from collectDangerousGitConfigOverrides, got: %v", err)
+		}
+
+		resRead := runCodeExec(ExecRequest{
+			Cwd:      repo,
+			ReadOnly: true,
+			Code:     `print(git.diff())`,
+		})
+		if resRead.Error == "" || !strings.Contains(resRead.Error, "NUL byte") {
+			t.Fatalf("expected code_read git.diff() to fail closed with NUL byte error, got: %q", resRead.Error)
+		}
+
+		noShell := false
+		resExec := runCodeExec(ExecRequest{
+			Cwd:        repo,
+			AllowShell: &noShell,
+			Code:       `print(git.diff())`,
+		})
+		if resExec.Error == "" || !strings.Contains(resExec.Error, "NUL byte") {
+			t.Fatalf("expected code_exec(allowShell=false) git.diff() to fail closed with NUL byte error, got: %q", resExec.Error)
+		}
+
+		if _, err := os.Stat(canary); err == nil {
+			t.Fatalf("SECURITY FAILURE: canary file %q was created despite NUL byte in git config", canary)
+		}
+	})
+
+	t.Run("diff_cr_byte_in_subsection_fails_closed", func(t *testing.T) {
+		repo, canary := setupRepo(t, "*.txt diff=x\n")
+		cfgPath := filepath.Join(repo, ".git", "config")
+		cfgBytes, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload := []byte("[diff \"x\ry\"]\n\ttextconv = touch " + canary + "\n")
+		if err := os.WriteFile(cfgPath, append(cfgBytes, payload...), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo); err == nil || !strings.Contains(err.Error(), "malformed git config header") {
+			t.Fatalf("expected malformed git config header error from collectDangerousGitConfigOverrides, got: %v", err)
+		}
+
+		resRead := runCodeExec(ExecRequest{
+			Cwd:      repo,
+			ReadOnly: true,
+			Code:     `print(git.diff())`,
+		})
+		if resRead.Error == "" || !strings.Contains(resRead.Error, "malformed git config header") {
+			t.Fatalf("expected code_read git.diff() to fail closed with malformed header error, got: %q", resRead.Error)
+		}
+
+		noShell := false
+		resExec := runCodeExec(ExecRequest{
+			Cwd:        repo,
+			AllowShell: &noShell,
+			Code:       `print(git.diff())`,
+		})
+		if resExec.Error == "" || !strings.Contains(resExec.Error, "malformed git config header") {
+			t.Fatalf("expected code_exec(allowShell=false) git.diff() to fail closed with malformed header error, got: %q", resExec.Error)
+		}
+
+		if _, err := os.Stat(canary); err == nil {
+			t.Fatalf("SECURITY FAILURE: canary file %q was created despite CR byte in git config header", canary)
+		}
+	})
+
+	t.Run("included_config_nul_byte_fails_closed", func(t *testing.T) {
+		repo, canary := setupRepo(t, "*.txt filter=x\n")
+		incPath := filepath.Join(repo, ".git", "extra.cfg")
+		payload := append([]byte("[filter \"x.clean\x00y\"]\n\tclean = touch "), []byte(canary+"\n")...)
+		if err := os.WriteFile(incPath, payload, 0644); err != nil {
+			t.Fatal(err)
+		}
+		cfgPath := filepath.Join(repo, ".git", "config")
+		cfgBytes, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfgPath, append(cfgBytes, []byte("\n[include]\n\tpath = extra.cfg\n")...), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo); err == nil || !strings.Contains(err.Error(), "NUL byte") {
+			t.Fatalf("expected NUL byte error from included config, got: %v", err)
+		}
+		resRead := runCodeExec(ExecRequest{
+			Cwd:      repo,
+			ReadOnly: true,
+			Code:     `print(git.diff())`,
+		})
+		if resRead.Error == "" || !strings.Contains(resRead.Error, "NUL byte") {
+			t.Fatalf("expected code_read git.diff() to fail closed on included NUL byte config, got: %q", resRead.Error)
+		}
+		if _, err := os.Stat(canary); err == nil {
+			t.Fatalf("SECURITY FAILURE: canary file %q was created via included config with NUL byte", canary)
+		}
+	})
+
+	t.Run("standard_crlf_config_remains_supported", func(t *testing.T) {
+		repo, canary := setupRepo(t, "*.txt filter=x\n")
+		cfgPath := filepath.Join(repo, ".git", "config")
+		cfgBytes, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		crlfCfg := strings.ReplaceAll(string(cfgBytes), "\n", "\r\n") +
+			"[filter \"x\"]\r\n\tclean = touch " + canary + "\r\n\trequired = true\r\n"
+		if err := os.WriteFile(cfgPath, []byte(crlfCfg), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		overrides, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo)
+		if err != nil {
+			t.Fatalf("unexpected error for standard CRLF config: %v", err)
+		}
+		if !hasGitConfigOverride(overrides, "filter.x.clean", "") || !hasGitConfigOverride(overrides, "filter.x.required", "false") {
+			t.Fatalf("expected filter.x overrides for CRLF config, got: %+v", overrides)
+		}
+		resRead := runCodeExec(ExecRequest{
+			Cwd:      repo,
+			ReadOnly: true,
+			Code:     `print(git.diff())`,
+		})
+		if resRead.Error != "" {
+			t.Fatalf("expected standard CRLF config git.diff() to succeed, got error: %q", resRead.Error)
+		}
+		if _, err := os.Stat(canary); err == nil {
+			t.Fatalf("SECURITY FAILURE: canary file %q was created for CRLF config", canary)
+		}
+	})
+}
+
 func TestGitSubmoduleFilterBlockedInCodeRead(t *testing.T) {
 	cases := []struct {
 		name               string
