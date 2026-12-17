@@ -151,6 +151,129 @@ func TestStaleShellClosuresRespectAllowShellFalse(t *testing.T) {
 	}
 }
 
+func TestStaleShellClosuresRespectDryRun(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	sid := "stale-sh-dryrun-" + t.Name()
+	allowTrue := true
+
+	// Turn 1: dryRun=false, allowShell=true; save all shell closures on globalThis.
+	r1 := runCodeExec(ExecRequest{
+		Cwd:        dirA,
+		SessionId:  sid,
+		DryRun:     false,
+		AllowShell: &allowTrue,
+		Code: `
+			globalThis._savedSpawn = sh.spawn;
+			globalThis._savedRun = sh.run;
+			globalThis._savedCheck = sh.check;
+			globalThis._savedParallel = sh.parallel;
+			globalThis._savedCheckAll = sh.checkAll;
+			globalThis._savedTmpFile = sh.tmpFile;
+			globalThis._savedTmpDir = sh.tmpDir;
+			globalThis._savedJobs = sh.jobs;
+			globalThis._savedWait = sh.wait;
+			globalThis._savedKill = sh.kill;
+			globalThis._savedDollar = $;
+			globalThis._savedQuote = sh.quote;
+			globalThis._jsState = "persisted-dryrun-ok";
+			"saved";
+		`,
+	})
+	if r1.Error != "" {
+		t.Fatalf("turn 1 failed: %s", r1.Error)
+	}
+
+	canaryPath := filepath.Join(dirA, "dryrun_shell_canary.txt")
+
+	// Turn 2: dryRun=true with explicit allowShell=true in dirB; every saved shell closure must throw dryRun=true.
+	r2 := runCodeExec(ExecRequest{
+		Cwd:        dirB,
+		SessionId:  sid,
+		DryRun:     true,
+		AllowShell: &allowTrue,
+		Code: `
+			var canary = ` + strconv.Quote(canaryPath) + `;
+			var checks = [
+				["sh.spawn",    function() { return globalThis._savedSpawn("printf SHELL_CANARY_OK > " + canary); }],
+				["sh.run",      function() { return globalThis._savedRun("printf SHELL_CANARY_OK > " + canary); }],
+				["sh.check",    function() { return globalThis._savedCheck("printf SHELL_CANARY_OK > " + canary); }],
+				["sh.parallel", function() { return globalThis._savedParallel(["printf SHELL_CANARY_OK > " + canary]); }],
+				["sh.checkAll", function() { return globalThis._savedCheckAll(["printf SHELL_CANARY_OK > " + canary]); }],
+				["sh.tmpFile",  function() { return globalThis._savedTmpFile("x.txt", "data"); }],
+				["sh.tmpDir",   function() { return globalThis._savedTmpDir(); }],
+				["sh.jobs",     function() { return globalThis._savedJobs(); }],
+				["sh.wait",     function() { return globalThis._savedWait(999999, 100); }],
+				["sh.kill",     function() { return globalThis._savedKill(999999); }],
+				["sh.$",        function() { return globalThis._savedDollar(["printf SHELL_CANARY_OK > " + canary]); }],
+			];
+			var results = {};
+			for (var i = 0; i < checks.length; i++) {
+				var name = checks[i][0];
+				try {
+					checks[i][1]();
+					results[name] = "ALLOWED";
+				} catch (e) {
+					results[name] = String(e);
+				}
+			}
+			results._dollarType = typeof $;
+			results._quoted = globalThis._savedQuote("safe arg");
+			results._jsState = globalThis._jsState;
+			results;
+		`,
+	})
+	if r2.Error != "" {
+		t.Fatalf("turn 2 script error: %s", r2.Error)
+	}
+	if !r2.DryRun {
+		t.Fatalf("expected DryRun=true on turn 2")
+	}
+
+	resMap, ok := r2.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected result type: %T (%v)", r2.Result, r2.Result)
+	}
+	if resMap["_jsState"] != "persisted-dryrun-ok" {
+		t.Fatalf("expected JS state persistence, got %v", resMap["_jsState"])
+	}
+	if resMap["_dollarType"] != "undefined" {
+		t.Fatalf("expected global $ to be undefined on dryRun turn, got %v", resMap["_dollarType"])
+	}
+	if resMap["_quoted"] != "'safe arg'" {
+		t.Fatalf("expected saved sh.quote to remain callable on dryRun turn, got %v", resMap["_quoted"])
+	}
+	for _, name := range []string{"sh.spawn", "sh.run", "sh.check", "sh.parallel", "sh.checkAll", "sh.tmpFile", "sh.tmpDir", "sh.jobs", "sh.wait", "sh.kill", "sh.$"} {
+		want := name + " is disabled in dry-run mode (dryRun=true)"
+		got, _ := resMap[name].(string)
+		if !strings.Contains(got, want) {
+			t.Errorf("saved %s did not enforce dryRun=true: want %q, got %q", name, want, got)
+		}
+	}
+	if _, err := os.Stat(canaryPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("shell canary file %s must not exist", canaryPath)
+	}
+
+	// Turn 3: dryRun=false, allowShell=true in the same session restores $ and shell access.
+	r3 := runCodeExec(ExecRequest{
+		Cwd:        dirB,
+		SessionId:  sid,
+		DryRun:     false,
+		AllowShell: &allowTrue,
+		Code:       `({ dollarType: typeof $, out: sh.run("printf restored-ok").stdout });`,
+	})
+	if r3.Error != "" {
+		t.Fatalf("turn 3 failed: %s", r3.Error)
+	}
+	m3, ok := r3.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected turn 3 result type: %T (%v)", r3.Result, r3.Result)
+	}
+	if m3["dollarType"] != "function" || m3["out"] != "restored-ok" {
+		t.Fatalf("expected shell access to be restored on turn 3, got %+v", m3)
+	}
+}
+
 func TestAllowShellFalseBlocksShJobsAndShWait(t *testing.T) {
 	dirA := t.TempDir()
 	dirB := t.TempDir()

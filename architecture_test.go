@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -844,3 +845,72 @@ func TestShellCommitStagedOrderingAndGuards(t *testing.T) {
 		}
 	}
 }
+
+func TestDryRunDisablesShellExecution(t *testing.T) {
+	allowTrue := true
+	cases := []struct {
+		name       string
+		allowShell *bool
+	}{
+		{name: "allowShell_omitted", allowShell: nil},
+		{name: "allowShell_true", allowShell: &allowTrue},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			markerPath := filepath.Join(dir, "dryrun_marker.txt")
+			res := runCodeExec(ExecRequest{
+				Cwd:        dir,
+				DryRun:     true,
+				AllowShell: tc.allowShell,
+				Code: `
+					var marker = ` + strconv.Quote(markerPath) + `;
+					var errs = {};
+					var calls = {
+						"sh.$": function() { return sh.$(["printf bad > " + marker]); },
+						"sh.tmpDir": function() { return sh.tmpDir(); },
+						"sh.tmpFile": function() { return sh.tmpFile("a.txt", "x"); },
+						"sh.run": function() { return sh.run("printf bad > " + marker); },
+						"sh.check": function() { return sh.check("printf bad > " + marker); },
+						"sh.parallel": function() { return sh.parallel(["printf bad > " + marker]); },
+						"sh.checkAll": function() { return sh.checkAll(["printf bad > " + marker]); },
+						"sh.spawn": function() { return sh.spawn("printf bad > " + marker); },
+						"sh.jobs": function() { return sh.jobs(); },
+						"sh.wait": function() { return sh.wait(1); },
+						"sh.kill": function() { return sh.kill(1); }
+					};
+					for (var k in calls) {
+						try { calls[k](); errs[k] = "NO_ERROR"; } catch (e) { errs[k] = String(e); }
+					}
+					({ errs: errs, dollarType: typeof $, quoted: sh.quote("hello world") });
+				`,
+			})
+			if res.Error != "" {
+				t.Fatalf("unexpected error in dryRun shell guard test: %s", res.Error)
+			}
+			if !res.DryRun {
+				t.Fatalf("expected DryRun=true in result")
+			}
+			m := res.Result.(map[string]any)
+			if m["dollarType"] != "undefined" {
+				t.Fatalf("expected global $ to be undefined in dryRun mode, got typeof $ = %v", m["dollarType"])
+			}
+			if m["quoted"] != "'hello world'" {
+				t.Fatalf("expected sh.quote to remain callable in dryRun mode, got: %v", m["quoted"])
+			}
+			errsMap := m["errs"].(map[string]any)
+			for _, name := range []string{"sh.$", "sh.tmpDir", "sh.tmpFile", "sh.run", "sh.check", "sh.parallel", "sh.checkAll", "sh.spawn", "sh.jobs", "sh.wait", "sh.kill"} {
+				want := name + " is disabled in dry-run mode (dryRun=true)"
+				got, _ := errsMap[name].(string)
+				if !strings.Contains(got, want) {
+					t.Errorf("for %s: expected error containing %q, got %q", name, want, got)
+				}
+			}
+			if _, err := os.Stat(markerPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("marker file %s must not be created in dryRun mode, stat err=%v", markerPath, err)
+			}
+		})
+	}
+}
+
