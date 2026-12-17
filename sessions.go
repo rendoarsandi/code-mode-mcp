@@ -22,6 +22,7 @@ type scratchConsole struct {
 	mu       sync.Mutex
 	maxLines int
 	lines    []string
+	head     int // index of oldest line when len(lines) == maxLines; 0 while growing
 	dropped  int
 }
 
@@ -31,8 +32,21 @@ func newScratchConsole(maxLines int) *scratchConsole {
 	}
 	return &scratchConsole{
 		maxLines: maxLines,
-		lines:    make([]string, 0, 64),
+		lines:    make([]string, 0, min(maxLines, 64)),
 	}
+}
+
+func (c *scratchConsole) pushLocked(line string) {
+	if len(c.lines) < c.maxLines {
+		c.lines = append(c.lines, line)
+		return
+	}
+	c.lines[c.head] = line
+	c.head++
+	if c.head == c.maxLines {
+		c.head = 0
+	}
+	c.dropped++
 }
 
 func (c *scratchConsole) Write(text string) {
@@ -40,19 +54,107 @@ func (c *scratchConsole) Write(text string) {
 		return
 	}
 	trimmed := strings.TrimRight(text, "\r\n")
-	parts := strings.Split(trimmed, "\n")
+
+	// Fast path for single-line inputs (including newline-only inputs trimmed to "").
+	if strings.IndexByte(trimmed, '\n') < 0 {
+		c.mu.Lock()
+		c.pushLocked(trimmed)
+		c.mu.Unlock()
+		return
+	}
+
+	// Count lines outside the lock. c.maxLines is immutable after construction.
+	lineCount := strings.Count(trimmed, "\n") + 1
+	if lineCount >= c.maxLines {
+		start := 0
+		if lineCount > c.maxLines {
+			pos := len(trimmed)
+			for remaining := c.maxLines; remaining > 0; remaining-- {
+				idx := strings.LastIndexByte(trimmed[:pos], '\n')
+				if idx < 0 {
+					pos = 0
+					break
+				}
+				pos = idx
+			}
+			start = pos + 1
+		}
+		tail := trimmed[start:]
+
+		c.mu.Lock()
+		prevLen := len(c.lines)
+		if cap(c.lines) < c.maxLines {
+			c.lines = make([]string, c.maxLines)
+		} else {
+			c.lines = c.lines[:c.maxLines]
+		}
+		rest := tail
+		for i := 0; i < c.maxLines; i++ {
+			if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+				c.lines[i] = rest[:nl]
+				rest = rest[nl+1:]
+			} else {
+				c.lines[i] = rest
+				break
+			}
+		}
+		c.head = 0
+		c.dropped += prevLen + lineCount - c.maxLines
+		c.mu.Unlock()
+		return
+	}
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, p := range parts {
-		if len(c.lines) >= c.maxLines {
-			copy(c.lines, c.lines[1:])
-			c.lines[len(c.lines)-1] = p
-			c.dropped++
-		} else {
-			c.lines = append(c.lines, p)
+	rest := trimmed
+	for {
+		nl := strings.IndexByte(rest, '\n')
+		if nl < 0 {
+			c.pushLocked(rest)
+			break
 		}
+		c.pushLocked(rest[:nl])
+		rest = rest[nl+1:]
 	}
+	c.mu.Unlock()
+}
+
+func (c *scratchConsole) joinLastLocked(n int) string {
+	total := len(c.lines)
+	if total == 0 || n <= 0 {
+		return ""
+	}
+	if n > total {
+		n = total
+	}
+	startIdx := (c.head + total - n) % total
+	if n == 1 {
+		return c.lines[startIdx]
+	}
+
+	firstLen := min(n, total-startIdx)
+	secondLen := n - firstLen
+
+	size := n - 1
+	for _, s := range c.lines[startIdx : startIdx+firstLen] {
+		size += len(s)
+	}
+	for _, s := range c.lines[:secondLen] {
+		size += len(s)
+	}
+
+	var b strings.Builder
+	b.Grow(size)
+	for i, s := range c.lines[startIdx : startIdx+firstLen] {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(s)
+	}
+	for _, s := range c.lines[:secondLen] {
+		b.WriteByte('\n')
+		b.WriteString(s)
+	}
+	return b.String()
 }
 
 func (c *scratchConsole) Tail(n int) string {
@@ -61,17 +163,13 @@ func (c *scratchConsole) Tail(n int) string {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.lines) == 0 {
-		return ""
-	}
-	start := max(len(c.lines)-n, 0)
-	return strings.Join(c.lines[start:], "\n")
+	return c.joinLastLocked(n)
 }
 
 func (c *scratchConsole) Buffer() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return strings.Join(c.lines, "\n")
+	return c.joinLastLocked(len(c.lines))
 }
 
 func (c *scratchConsole) Dropped() int {
@@ -83,7 +181,9 @@ func (c *scratchConsole) Dropped() int {
 func (c *scratchConsole) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	clear(c.lines)
 	c.lines = c.lines[:0]
+	c.head = 0
 	c.dropped = 0
 }
 
