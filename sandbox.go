@@ -7213,8 +7213,8 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			if baseName == "" {
 				panic(vm.NewTypeError(sig + ": symbol name cannot be empty"))
 			}
-			wordRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(baseName) + `\b`)
-			matcher := newGrepMatcher(wordRe)
+			matcher := newWordBoundaryMatcher(baseName)
+			matcher.skipComments = true
 			opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 30, "maxCallers", "max")
 			if opts.maxCount > 100 {
 				opts.maxCount = 100
@@ -7243,14 +7243,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				var local []*callerEntry
 				var seen map[string]*callerEntry
 
-				matcher.scanLines(data, func(lineNum int, lineBytes []byte) bool {
-					trimmedBytes := bytes.TrimSpace(lineBytes)
-					if len(trimmedBytes) == 0 ||
-						trimmedBytes[0] == '#' ||
-						trimmedBytes[0] == '*' ||
-						(len(trimmedBytes) >= 2 && trimmedBytes[0] == '/' && (trimmedBytes[1] == '/' || trimmedBytes[1] == '*')) {
-						return true
-					}
+				matcher.scanLines(data, func(lineNum int, _ []byte) bool {
 					if lines == nil {
 						text := string(data)
 						lines = strings.Split(text, "\n")
