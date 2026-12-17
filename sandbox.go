@@ -292,7 +292,7 @@ func summarizeOmittedContent(omitted string) (int, []string) {
 			cand := trimmed
 			if colon := strings.Index(cand, ": "); colon > 0 && colon <= 7 {
 				allDigits := true
-				for i := 0; i < colon; i++ {
+				for i := range colon {
 					if cand[i] < '0' || cand[i] > '9' {
 						allDigits = false
 						break
