@@ -744,3 +744,39 @@ func BenchmarkZipRead_LineRange_1to50_3MiB(b *testing.B) {
 		}
 	})
 }
+
+func TestZipReadNullUndefinedAndZeroOptions(t *testing.T) {
+	ws := t.TempDir()
+	zipPath := filepath.Join(ws, "opts.zip")
+	writeTestZip(t, zipPath, []zipTestEntry{
+		{name: "notes.txt", data: []byte("line1\nline2\nline3")},
+	})
+
+	res := runCodeExec(ExecRequest{
+		Cwd:      ws,
+		ReadOnly: true,
+		Code: `({
+			nullOpts: zip.read("opts.zip", "notes.txt", {
+				startLine: null,
+				endLine: undefined,
+				maxBytes: null,
+				encoding: undefined
+			}),
+			zeroStart: zip.read("opts.zip", "notes.txt", { startLine: 0, endLine: 2 }),
+			onlyEndZero: zip.read("opts.zip", "notes.txt", { endLine: 0 })
+		})`,
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected error: %s", res.Error)
+	}
+	m := res.Result.(map[string]any)
+	if m["nullOpts"] != "line1\nline2\nline3" {
+		t.Fatalf("nullOpts mismatch: got %q", m["nullOpts"])
+	}
+	if m["zeroStart"] != "line1\nline2" {
+		t.Fatalf("zeroStart mismatch: got %q", m["zeroStart"])
+	}
+	if m["onlyEndZero"] != "line1\nline2\nline3" {
+		t.Fatalf("onlyEndZero mismatch: got %q", m["onlyEndZero"])
+	}
+}

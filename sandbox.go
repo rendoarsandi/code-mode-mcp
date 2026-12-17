@@ -5689,6 +5689,75 @@ func filterShellOutput(raw string, grepRe *regexp.Regexp, head, tail int) (strin
 	return out, matchedCount
 }
 
+type jsOpts struct {
+	obj *goja.Object
+}
+
+func (o jsOpts) get(key string) (goja.Value, bool) {
+	if o.obj == nil {
+		return nil, false
+	}
+	v := o.obj.Get(key)
+	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
+		return nil, false
+	}
+	return v, true
+}
+
+func (o jsOpts) optString(key string) (string, bool) {
+	v, ok := o.get(key)
+	if !ok {
+		return "", false
+	}
+	return v.String(), true
+}
+
+func (o jsOpts) optBool(key string) (bool, bool) {
+	v, ok := o.get(key)
+	if !ok {
+		return false, false
+	}
+	return v.ToBoolean(), true
+}
+
+func (o jsOpts) optBoolDefined(key string) (bool, bool) {
+	if o.obj == nil {
+		return false, false
+	}
+	v := o.obj.Get(key)
+	if v == nil || goja.IsUndefined(v) {
+		return false, false
+	}
+	return v.ToBoolean(), true
+}
+
+func (o jsOpts) optInt(key string) (int, bool) {
+	v, ok := o.get(key)
+	if !ok {
+		return 0, false
+	}
+	return int(v.ToInteger()), true
+}
+
+func (o jsOpts) optPosInt(key string) (int, bool) {
+	v, ok := o.get(key)
+	if !ok {
+		return 0, false
+	}
+	if n := int(v.ToInteger()); n > 0 {
+		return n, true
+	}
+	return 0, false
+}
+
+func (o jsOpts) optStringSlice(vm *goja.Runtime, ctx context.Context, key, fnSig string) ([]string, bool) {
+	v, ok := o.get(key)
+	if !ok {
+		return nil, false
+	}
+	return extractStringSlice(vm, ctx, v, fnSig), true
+}
+
 type shellRunOpts struct {
 	stdin         string
 	head          int
@@ -5710,31 +5779,26 @@ func parseShellRunOpts(vm *goja.Runtime, optsVal goja.Value, label string, allow
 		}
 		return opts
 	}
-	if sv := obj.Get("stdin"); sv != nil && !goja.IsUndefined(sv) && !goja.IsNull(sv) {
-		opts.stdin = sv.String()
+	o := jsOpts{obj}
+	if s, ok := o.optString("stdin"); ok {
+		opts.stdin = s
 	}
-	if hv := obj.Get("head"); hv != nil && !goja.IsUndefined(hv) && !goja.IsNull(hv) {
-		if n := int(hv.ToInteger()); n > 0 {
-			opts.head = n
-		}
+	if n, ok := o.optPosInt("head"); ok {
+		opts.head = n
 	}
-	if tv := obj.Get("tail"); tv != nil && !goja.IsUndefined(tv) && !goja.IsNull(tv) {
-		if n := int(tv.ToInteger()); n > 0 {
-			opts.tail = n
-		}
+	if n, ok := o.optPosInt("tail"); ok {
+		opts.tail = n
 	}
 	if allowDetach {
-		if dv := obj.Get("detachAfterMs"); dv != nil && !goja.IsUndefined(dv) && !goja.IsNull(dv) {
-			if n := int(dv.ToInteger()); n > 0 {
-				opts.detachAfterMs = n
-			}
+		if n, ok := o.optPosInt("detachAfterMs"); ok {
+			opts.detachAfterMs = n
 		}
 	}
-	if gv := obj.Get("grep"); gv != nil && !goja.IsUndefined(gv) && !goja.IsNull(gv) {
+	if gv, ok := o.get("grep"); ok {
 		_, opts.grepRe = parseRegexArg(vm, gv, label+" grep")
 	}
-	if pv := obj.Get("print"); pv != nil && !goja.IsUndefined(pv) && !goja.IsNull(pv) {
-		opts.autoPrint = pv.ToBoolean()
+	if b, ok := o.optBool("print"); ok {
+		opts.autoPrint = b
 	}
 	return opts
 }
@@ -5781,32 +5845,25 @@ func parseShellCheckOpts(vm *goja.Runtime, optsVal goja.Value, label string, all
 		return opts
 	}
 	if obj, ok := optsVal.(*goja.Object); ok && obj.ClassName() != "RegExp" {
-		if fv := obj.Get("filter"); fv != nil && !goja.IsUndefined(fv) && !goja.IsNull(fv) {
+		o := jsOpts{obj}
+		if fv, ok := o.get("filter"); ok {
 			_, opts.filterRe = parseRegexArg(vm, fv, label+" filter")
 		}
-		if mv := obj.Get("maxMatches"); mv != nil && !goja.IsUndefined(mv) && !goja.IsNull(mv) {
-			if n := int(mv.ToInteger()); n > 0 {
-				opts.maxMatches = n
-			}
+		if n, ok := o.optPosInt("maxMatches"); ok {
+			opts.maxMatches = n
 		}
-		if tv := obj.Get("tailLines"); tv != nil && !goja.IsUndefined(tv) && !goja.IsNull(tv) {
-			if n := int(tv.ToInteger()); n >= 0 {
-				opts.tailLines = n
-			}
+		if n, ok := o.optInt("tailLines"); ok && n >= 0 {
+			opts.tailLines = n
 		}
-		if cv := obj.Get("contextLines"); cv != nil && !goja.IsUndefined(cv) && !goja.IsNull(cv) {
-			if n := int(cv.ToInteger()); n >= 0 {
-				opts.contextLines = n
-			}
+		if n, ok := o.optInt("contextLines"); ok && n >= 0 {
+			opts.contextLines = n
 		}
-		if sv := obj.Get("stdin"); sv != nil && !goja.IsUndefined(sv) && !goja.IsNull(sv) {
-			opts.stdin = sv.String()
+		if s, ok := o.optString("stdin"); ok {
+			opts.stdin = s
 		}
 		if allowDetach {
-			if dv := obj.Get("detachAfterMs"); dv != nil && !goja.IsUndefined(dv) && !goja.IsNull(dv) {
-				if n := int(dv.ToInteger()); n > 0 {
-					opts.detachAfterMs = n
-				}
+			if n, ok := o.optPosInt("detachAfterMs"); ok {
+				opts.detachAfterMs = n
 			}
 		}
 	} else {
@@ -5902,22 +5959,45 @@ func checkJSLoopCtx(vm *goja.Runtime, ctx context.Context, i int) {
 	}
 }
 
+type jsStringArrayMode uint8
+
+const (
+	jsArraySkipNull jsStringArrayMode = iota
+	jsArrayTrimSkipBlank
+	jsArrayKeepEmpty
+)
+
+func extractJSStringArray(vm *goja.Runtime, ctx context.Context, obj *goja.Object, fnSig string, mode jsStringArrayMode) []string {
+	n := jsArrayLength(vm, obj, maxJSArrayLen, fnSig)
+	out := make([]string, 0, boundedSliceCap(n))
+	for i := range n {
+		checkJSLoopCtx(vm, ctx, i)
+		item := obj.Get(strconv.Itoa(i))
+		if item == nil || goja.IsUndefined(item) || goja.IsNull(item) {
+			if mode == jsArrayKeepEmpty {
+				out = append(out, "")
+			}
+			continue
+		}
+		s := item.String()
+		if mode == jsArrayTrimSkipBlank {
+			s = strings.TrimSpace(s)
+			if s == "" {
+				continue
+			}
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
 func extractStringSlice(vm *goja.Runtime, ctx context.Context, v goja.Value, fnSig string) []string {
 	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
 		return nil
 	}
 	if obj, ok := v.(*goja.Object); ok {
 		if obj.ClassName() == "Array" {
-			n := jsArrayLength(vm, obj, maxJSArrayLen, fnSig)
-			out := make([]string, 0, boundedSliceCap(n))
-			for i := range n {
-				checkJSLoopCtx(vm, ctx, i)
-				item := obj.Get(strconv.Itoa(i))
-				if item != nil && !goja.IsUndefined(item) && !goja.IsNull(item) {
-					out = append(out, item.String())
-				}
-			}
-			return out
+			return extractJSStringArray(vm, ctx, obj, fnSig, jsArraySkipNull)
 		}
 		return nil
 	}
@@ -6009,12 +6089,12 @@ func checkSwappedGrepArgs(vm *goja.Runtime, sb *sandbox, opts searchCallOpts, en
 	}
 }
 
-func extractGitPathsOpt(vm *goja.Runtime, ctx context.Context, obj *goja.Object, fnName string) []string {
-	if pv := obj.Get("path"); pv != nil && !goja.IsUndefined(pv) && !goja.IsNull(pv) {
-		return extractStringSlice(vm, ctx, pv, fnName)
+func extractGitPathsOpt(vm *goja.Runtime, ctx context.Context, o jsOpts, fnName string) []string {
+	if paths, ok := o.optStringSlice(vm, ctx, "path", fnName); ok {
+		return paths
 	}
-	if pv := obj.Get("paths"); pv != nil && !goja.IsUndefined(pv) && !goja.IsNull(pv) {
-		return extractStringSlice(vm, ctx, pv, fnName)
+	if paths, ok := o.optStringSlice(vm, ctx, "paths", fnName); ok {
+		return paths
 	}
 	return nil
 }
@@ -6650,14 +6730,15 @@ func parseSearchCallOpts(vm *goja.Runtime, ctx context.Context, args []goja.Valu
 		maxLines: 200,
 	}
 	applyObj := func(obj *goja.Object) {
-		if gv := obj.Get("glob"); gv != nil && !goja.IsUndefined(gv) && !goja.IsNull(gv) {
+		o := jsOpts{obj}
+		if gv, ok := o.get("glob"); ok {
 			if _, isObj := gv.(*goja.Object); !isObj {
 				if s, ok := gv.Export().(string); ok && s != "" {
 					res.globPat = s
 					res.hasGlobArg = true
 				}
 			}
-		} else if pv := obj.Get("pattern"); pv != nil && !goja.IsUndefined(pv) && !goja.IsNull(pv) {
+		} else if pv, ok := o.get("pattern"); ok {
 			if _, isObj := pv.(*goja.Object); !isObj {
 				if s, ok := pv.Export().(string); ok && s != "" {
 					res.globPat = s
@@ -6666,23 +6747,19 @@ func parseSearchCallOpts(vm *goja.Runtime, ctx context.Context, args []goja.Valu
 			}
 		}
 		for _, k := range maxKeys {
-			if mv := obj.Get(k); mv != nil && !goja.IsUndefined(mv) && !goja.IsNull(mv) {
-				if n := int(mv.ToInteger()); n > 0 {
-					res.maxCount = n
-					break
-				}
+			if n, ok := o.optPosInt(k); ok {
+				res.maxCount = n
+				break
 			}
 		}
-		if ml := obj.Get("maxLines"); ml != nil && !goja.IsUndefined(ml) && !goja.IsNull(ml) {
-			if n := int(ml.ToInteger()); n > 0 {
-				res.maxLines = n
-			}
+		if n, ok := o.optPosInt("maxLines"); ok {
+			res.maxLines = n
 		}
-		if it := obj.Get("includeText"); it != nil && !goja.IsUndefined(it) && !goja.IsNull(it) {
-			res.includeText = it.ToBoolean()
+		if b, ok := o.optBool("includeText"); ok {
+			res.includeText = b
 		}
-		if ig := obj.Get("ignore"); ig != nil && !goja.IsUndefined(ig) && !goja.IsNull(ig) {
-			res.ignore = extractStringSlice(vm, ctx, ig, sig)
+		if ig, ok := o.optStringSlice(vm, ctx, "ignore", sig); ok {
+			res.ignore = ig
 		}
 	}
 
@@ -7434,12 +7511,11 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			if len(call.Arguments) > 1 && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
 				arg1 := call.Arguments[1]
 				if obj, ok := arg1.(*goja.Object); ok {
-					if mv := obj.Get("maxFiles"); mv != nil && !goja.IsUndefined(mv) && !goja.IsNull(mv) {
-						if n := int(mv.ToInteger()); n > 0 {
-							maxFiles = n
-						}
+					o := jsOpts{obj}
+					if n, ok := o.optPosInt("maxFiles"); ok {
+						maxFiles = n
 					}
-					ignore = extractStringSlice(vm, sb.ctx, obj.Get("ignore"), "fs.glob")
+					ignore, _ = o.optStringSlice(vm, sb.ctx, "ignore", "fs.glob")
 				} else if n := int(arg1.ToInteger()); n > 0 {
 					maxFiles = n
 				}
@@ -7524,17 +7600,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			arg0 := call.Arguments[0]
 			if obj, ok := arg0.(*goja.Object); ok && obj.ClassName() == "Array" {
 				isArray = true
-				n := jsArrayLength(vm, obj, maxJSArrayLen, sig)
-				paths = make([]string, 0, boundedSliceCap(n))
-				for i := range n {
-					checkJSLoopCtx(vm, sb.ctx, i)
-					item := obj.Get(strconv.Itoa(i))
-					if item != nil && !goja.IsUndefined(item) && !goja.IsNull(item) {
-						if s := strings.TrimSpace(item.String()); s != "" {
-							paths = append(paths, s)
-						}
-					}
-				}
+				paths = extractJSStringArray(vm, sb.ctx, obj, sig, jsArrayTrimSkipBlank)
 				if len(paths) == 0 {
 					return vm.ToValue("")
 				}
@@ -7565,31 +7631,24 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			}
 			if len(call.Arguments) >= 2 && call.Arguments[1] != nil && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
 				if optObj := call.Arguments[1].ToObject(vm); optObj != nil {
-					if v := optObj.Get("maxLines"); v != nil && !goja.IsUndefined(v) && !goja.IsNull(v) {
-						if n := int(v.ToInteger()); n > 0 {
-							opts.MaxLines = n
-						}
+					o := jsOpts{optObj}
+					if n, ok := o.optPosInt("maxLines"); ok {
+						opts.MaxLines = n
 					}
-					if v := optObj.Get("maxBytes"); v != nil && !goja.IsUndefined(v) && !goja.IsNull(v) {
-						if n := int(v.ToInteger()); n > 0 {
-							opts.MaxBytes = n
-						}
+					if n, ok := o.optPosInt("maxBytes"); ok {
+						opts.MaxBytes = n
 					}
-					if v := optObj.Get("headLines"); v != nil && !goja.IsUndefined(v) && !goja.IsNull(v) {
-						if n := int(v.ToInteger()); n > 0 {
-							opts.HeadLines = n
-						}
+					if n, ok := o.optPosInt("headLines"); ok {
+						opts.HeadLines = n
 					}
-					if v := optObj.Get("tailLines"); v != nil && !goja.IsUndefined(v) && !goja.IsNull(v) {
-						if n := int(v.ToInteger()); n > 0 {
-							opts.TailLines = n
-						}
+					if n, ok := o.optPosInt("tailLines"); ok {
+						opts.TailLines = n
 					}
-					if v := optObj.Get("symbols"); v != nil && !goja.IsUndefined(v) && !goja.IsNull(v) {
-						opts.Symbols = v.ToBoolean()
+					if b, ok := o.optBool("symbols"); ok {
+						opts.Symbols = b
 					}
-					if v := optObj.Get("optional"); v != nil && !goja.IsUndefined(v) && !goja.IsNull(v) {
-						opts.Optional = v.ToBoolean()
+					if b, ok := o.optBool("optional"); ok {
+						opts.Optional = b
 					}
 				}
 			}
@@ -7654,17 +7713,7 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			arg1 := call.Arguments[1]
 			if arg1 != nil && !goja.IsUndefined(arg1) && !goja.IsNull(arg1) {
 				if obj, ok := arg1.(*goja.Object); ok && obj.ClassName() == "Array" {
-					n := jsArrayLength(vm, obj, maxJSArrayLen, "fs.readFn")
-					names := make([]string, 0, boundedSliceCap(n))
-					for i := range n {
-						checkJSLoopCtx(vm, sb.ctx, i)
-						item := obj.Get(strconv.Itoa(i))
-						if item != nil && !goja.IsUndefined(item) && !goja.IsNull(item) {
-							names = append(names, item.String())
-						} else {
-							names = append(names, "")
-						}
-					}
+					names := extractJSStringArray(vm, sb.ctx, obj, "fs.readFn", jsArrayKeepEmpty)
 					return toJSArrayWithProps(vm, extractFunctionsBatch(rel, string(data), names, maxLines), nil)
 				}
 			}
@@ -8030,27 +8079,24 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				if obj == nil {
 					return out
 				}
-				if ov := obj.Get("optional"); ov != nil && !goja.IsUndefined(ov) {
-					out.optional = ov.ToBoolean()
+				o := jsOpts{obj}
+				if b, ok := o.optBoolDefined("optional"); ok {
+					out.optional = b
 				}
-				if sv := obj.Get("soft"); sv != nil && !goja.IsUndefined(sv) {
-					out.soft = sv.ToBoolean()
+				if b, ok := o.optBoolDefined("soft"); ok {
+					out.soft = b
 				}
-				if rv := obj.Get("replaceAll"); rv != nil && !goja.IsUndefined(rv) {
-					out.replaceAll = rv.ToBoolean()
+				if b, ok := o.optBoolDefined("replaceAll"); ok {
+					out.replaceAll = b
 				}
-				if wv := obj.Get("wholeWord"); wv != nil && !goja.IsUndefined(wv) {
-					out.wholeWord = wv.ToBoolean()
+				if b, ok := o.optBoolDefined("wholeWord"); ok {
+					out.wholeWord = b
 				}
-				if ev := obj.Get("expectCount"); ev != nil && !goja.IsUndefined(ev) && !goja.IsNull(ev) {
-					if n := int(ev.ToInteger()); n > 0 {
-						out.expectCount = n
-					}
+				if n, ok := o.optPosInt("expectCount"); ok {
+					out.expectCount = n
 				}
-				if mv := obj.Get("maxReplacements"); mv != nil && !goja.IsUndefined(mv) && !goja.IsNull(mv) {
-					if n := int(mv.ToInteger()); n > 0 {
-						out.maxReplacements = n
-					}
+				if n, ok := o.optPosInt("maxReplacements"); ok {
+					out.maxReplacements = n
 				}
 				return out
 			}
@@ -8252,14 +8298,15 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			soft := false
 			if len(call.Arguments) >= 5 && !goja.IsUndefined(call.Arguments[4]) && !goja.IsNull(call.Arguments[4]) {
 				if obj := call.Arguments[4].ToObject(vm); obj != nil {
-					if ev := obj.Get("expectStart"); ev != nil && !goja.IsUndefined(ev) && !goja.IsNull(ev) {
-						expectStart = ev.String()
+					o := jsOpts{obj}
+					if s, ok := o.optString("expectStart"); ok {
+						expectStart = s
 					}
-					if ev := obj.Get("expectEnd"); ev != nil && !goja.IsUndefined(ev) && !goja.IsNull(ev) {
-						expectEnd = ev.String()
+					if s, ok := o.optString("expectEnd"); ok {
+						expectEnd = s
 					}
-					if sv := obj.Get("soft"); sv != nil && !goja.IsUndefined(sv) {
-						soft = sv.ToBoolean()
+					if b, ok := o.optBoolDefined("soft"); ok {
+						soft = b
 					}
 				}
 			}
@@ -8408,20 +8455,19 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			if len(call.Arguments) > 0 && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
 				arg0 := call.Arguments[0]
 				if obj, ok := arg0.(*goja.Object); ok && obj.ClassName() != "RegExp" {
-					if sv := obj.Get("stat"); sv != nil && !goja.IsUndefined(sv) && !goja.IsNull(sv) {
-						statOnly = sv.ToBoolean()
+					o := jsOpts{obj}
+					if b, ok := o.optBool("stat"); ok {
+						statOnly = b
 					}
-					if cv := obj.Get("staged"); cv != nil && !goja.IsUndefined(cv) && !goja.IsNull(cv) {
-						staged = cv.ToBoolean()
-					} else if cv := obj.Get("cached"); cv != nil && !goja.IsUndefined(cv) && !goja.IsNull(cv) {
-						staged = cv.ToBoolean()
+					if b, ok := o.optBool("staged"); ok {
+						staged = b
+					} else if b, ok := o.optBool("cached"); ok {
+						staged = b
 					}
-					if mv := obj.Get("maxLines"); mv != nil && !goja.IsUndefined(mv) && !goja.IsNull(mv) {
-						if n := int(mv.ToInteger()); n > 0 {
-							maxLines = n
-						}
+					if n, ok := o.optPosInt("maxLines"); ok {
+						maxLines = n
 					}
-					paths = extractGitPathsOpt(vm, sb.ctx, obj, "git.diff")
+					paths = extractGitPathsOpt(vm, sb.ctx, o, "git.diff")
 				} else {
 					statOnly = arg0.ToBoolean()
 				}
@@ -8453,41 +8499,38 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				arg0 := call.Arguments[0]
 				if obj, ok := arg0.(*goja.Object); ok {
 					if obj.ClassName() != "RegExp" {
-						if nv := obj.Get("n"); nv != nil && !goja.IsUndefined(nv) && !goja.IsNull(nv) {
-							if v := int(nv.ToInteger()); v > 0 {
-								n = v
-							}
+						o := jsOpts{obj}
+						if v, ok := o.optPosInt("n"); ok {
+							n = v
 						}
-						if sv := obj.Get("stat"); sv != nil && !goja.IsUndefined(sv) && !goja.IsNull(sv) {
-							stat = sv.ToBoolean()
+						if b, ok := o.optBool("stat"); ok {
+							stat = b
 						}
-						if pv := obj.Get("patch"); pv != nil && !goja.IsUndefined(pv) && !goja.IsNull(pv) {
-							patch = pv.ToBoolean()
+						if b, ok := o.optBool("patch"); ok {
+							patch = b
 						}
-						if ov := obj.Get("oneline"); ov != nil && !goja.IsUndefined(ov) && !goja.IsNull(ov) {
+						if b, ok := o.optBool("oneline"); ok {
 							onelineSet = true
-							oneline = ov.ToBoolean()
+							oneline = b
 						}
-						if rv := obj.Get("rev"); rv != nil && !goja.IsUndefined(rv) && !goja.IsNull(rv) {
-							rev = strings.TrimSpace(rv.String())
-						} else if rv := obj.Get("ref"); rv != nil && !goja.IsUndefined(rv) && !goja.IsNull(rv) {
-							rev = strings.TrimSpace(rv.String())
+						if s, ok := o.optString("rev"); ok {
+							rev = strings.TrimSpace(s)
+						} else if s, ok := o.optString("ref"); ok {
+							rev = strings.TrimSpace(s)
 						}
-						if gv := obj.Get("grep"); gv != nil && !goja.IsUndefined(gv) && !goja.IsNull(gv) {
-							grepPat = gv.String()
+						if s, ok := o.optString("grep"); ok {
+							grepPat = s
 						}
-						if av := obj.Get("author"); av != nil && !goja.IsUndefined(av) && !goja.IsNull(av) {
-							author = av.String()
+						if s, ok := o.optString("author"); ok {
+							author = s
 						}
-						if sv := obj.Get("since"); sv != nil && !goja.IsUndefined(sv) && !goja.IsNull(sv) {
-							since = sv.String()
+						if s, ok := o.optString("since"); ok {
+							since = s
 						}
-						if mv := obj.Get("maxLines"); mv != nil && !goja.IsUndefined(mv) && !goja.IsNull(mv) {
-							if v := int(mv.ToInteger()); v > 0 {
-								maxLines = v
-							}
+						if v, ok := o.optPosInt("maxLines"); ok {
+							maxLines = v
 						}
-						paths = extractGitPathsOpt(vm, sb.ctx, obj, "git.log")
+						paths = extractGitPathsOpt(vm, sb.ctx, o, "git.log")
 					} else {
 						panic(vm.NewTypeError("git.log(optsOrN?) expects an options object or positive integer"))
 					}
@@ -8560,19 +8603,18 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 			}
 			if optsVal != nil {
 				if obj, ok := optsVal.(*goja.Object); ok && obj.ClassName() != "RegExp" {
-					if sv := obj.Get("stat"); sv != nil && !goja.IsUndefined(sv) && !goja.IsNull(sv) {
-						stat = sv.ToBoolean()
+					o := jsOpts{obj}
+					if b, ok := o.optBool("stat"); ok {
+						stat = b
 					}
-					if pv := obj.Get("patch"); pv != nil && !goja.IsUndefined(pv) && !goja.IsNull(pv) {
+					if b, ok := o.optBool("patch"); ok {
 						patchSet = true
-						patch = pv.ToBoolean()
+						patch = b
 					}
-					if mv := obj.Get("maxLines"); mv != nil && !goja.IsUndefined(mv) && !goja.IsNull(mv) {
-						if v := int(mv.ToInteger()); v > 0 {
-							maxLines = v
-						}
+					if v, ok := o.optPosInt("maxLines"); ok {
+						maxLines = v
 					}
-					paths = extractGitPathsOpt(vm, sb.ctx, obj, "git.show")
+					paths = extractGitPathsOpt(vm, sb.ctx, o, "git.show")
 				}
 			}
 
@@ -8865,8 +8907,8 @@ func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowS
 				stdinStr := ""
 				if len(call.Arguments) >= 2 && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
 					if obj, ok := call.Arguments[1].(*goja.Object); ok {
-						if sv := obj.Get("stdin"); sv != nil && !goja.IsUndefined(sv) && !goja.IsNull(sv) {
-							stdinStr = sv.String()
+						if s, ok := (jsOpts{obj}).optString("stdin"); ok {
+							stdinStr = s
 						}
 					}
 				}

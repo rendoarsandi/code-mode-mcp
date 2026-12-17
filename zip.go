@@ -534,21 +534,20 @@ func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 			if len(call.Arguments) >= 3 && !goja.IsUndefined(call.Arguments[2]) && !goja.IsNull(call.Arguments[2]) {
 				arg2 := call.Arguments[2]
 				if obj, ok := arg2.(*goja.Object); ok && obj.ClassName() != "RegExp" {
-					if sv := obj.Get("startLine"); sv != nil && !goja.IsUndefined(sv) && !goja.IsNull(sv) {
-						startLine = int(sv.ToInteger())
+					o := jsOpts{obj}
+					if n, ok := o.optInt("startLine"); ok {
+						startLine = n
 						hasLineSlice = true
 					}
-					if ev := obj.Get("endLine"); ev != nil && !goja.IsUndefined(ev) && !goja.IsNull(ev) {
-						endLine = int(ev.ToInteger())
+					if n, ok := o.optInt("endLine"); ok {
+						endLine = n
 						hasLineSlice = true
 					}
-					if mv := obj.Get("maxBytes"); mv != nil && !goja.IsUndefined(mv) && !goja.IsNull(mv) {
-						if n := int(mv.ToInteger()); n > 0 {
-							maxBytes = n
-						}
+					if n, ok := o.optPosInt("maxBytes"); ok {
+						maxBytes = n
 					}
-					if env := obj.Get("encoding"); env != nil && !goja.IsUndefined(env) && !goja.IsNull(env) {
-						enc := strings.ToLower(strings.TrimSpace(env.String()))
+					if s, ok := o.optString("encoding"); ok {
+						enc := strings.ToLower(strings.TrimSpace(s))
 						if enc == "base64" || enc == "hex" || enc == "utf8" || enc == "utf-8" {
 							encoding = enc
 						} else {
@@ -648,8 +647,8 @@ func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 			for _, argIdx := range []int{2, 3} {
 				if len(call.Arguments) > argIdx && !goja.IsUndefined(call.Arguments[argIdx]) && !goja.IsNull(call.Arguments[argIdx]) {
 					if obj, ok := call.Arguments[argIdx].(*goja.Object); ok && obj.ClassName() != "RegExp" {
-						if bv := obj.Get("includeBinary"); bv != nil && !goja.IsUndefined(bv) && !goja.IsNull(bv) {
-							includeBinary = bv.ToBoolean()
+						if b, ok := (jsOpts{obj}).optBool("includeBinary"); ok {
+							includeBinary = b
 						}
 					}
 				}
