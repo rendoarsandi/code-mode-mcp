@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/dop251/goja"
 )
 
 func TestResolvePathSymlinkSecurity(t *testing.T) {
@@ -6276,5 +6278,244 @@ func TestInvalidateCanonicalAndCleanRoots(t *testing.T) {
 	want := []string{canonReal, filepath.Clean(uncleanLink)}
 	if len(calls) != len(want) || calls[0] != want[0] || calls[1] != want[1] {
 		t.Fatalf("expected invalidation calls %v, got %v", want, calls)
+	}
+}
+
+func TestJSOptsNullUndefinedAndZeroHandling(t *testing.T) {
+	// Zero-value jsOpts (nil obj) safely returns false for every reader.
+	var empty jsOpts
+	if _, ok := empty.get("k"); ok {
+		t.Fatal("nil jsOpts.get should return ok=false")
+	}
+	if _, ok := empty.optString("k"); ok {
+		t.Fatal("nil jsOpts.optString should return ok=false")
+	}
+	if _, ok := empty.optBool("k"); ok {
+		t.Fatal("nil jsOpts.optBool should return ok=false")
+	}
+	if _, ok := empty.optBoolDefined("k"); ok {
+		t.Fatal("nil jsOpts.optBoolDefined should return ok=false")
+	}
+	if _, ok := empty.optInt("k"); ok {
+		t.Fatal("nil jsOpts.optInt should return ok=false")
+	}
+	if _, ok := empty.optPosInt("k"); ok {
+		t.Fatal("nil jsOpts.optPosInt should return ok=false")
+	}
+	if _, ok := empty.optStringSlice(nil, context.Background(), "k", "test"); ok {
+		t.Fatal("nil jsOpts.optStringSlice should return ok=false")
+	}
+
+	vm := goja.New()
+	val, err := vm.RunString(`({
+		str: "hello",
+		nullVal: null,
+		undefVal: undefined,
+		zero: 0,
+		neg: -3,
+		pos: 7,
+		boolTrue: true,
+		boolFalse: false,
+		arr: ["a", null, undefined, "b"]
+	})`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := jsOpts{val.ToObject(vm)}
+
+	if s, ok := o.optString("str"); !ok || s != "hello" {
+		t.Fatalf("optString(str) = (%q, %v), want (\"hello\", true)", s, ok)
+	}
+	for _, k := range []string{"nullVal", "undefVal", "missing"} {
+		if _, ok := o.optString(k); ok {
+			t.Fatalf("optString(%q) should return ok=false", k)
+		}
+		if _, ok := o.optBool(k); ok {
+			t.Fatalf("optBool(%q) should return ok=false", k)
+		}
+		if _, ok := o.optInt(k); ok {
+			t.Fatalf("optInt(%q) should return ok=false", k)
+		}
+		if _, ok := o.optPosInt(k); ok {
+			t.Fatalf("optPosInt(%q) should return ok=false", k)
+		}
+		if _, ok := o.optStringSlice(vm, context.Background(), k, "test"); ok {
+			t.Fatalf("optStringSlice(%q) should return ok=false", k)
+		}
+	}
+
+	// optBoolDefined treats null as false (ok=true), while undefined/missing remain ok=false.
+	if b, ok := o.optBoolDefined("nullVal"); !ok || b {
+		t.Fatalf("optBoolDefined(nullVal) = (%v, %v), want (false, true)", b, ok)
+	}
+	if _, ok := o.optBoolDefined("undefVal"); ok {
+		t.Fatal("optBoolDefined(undefVal) should return ok=false")
+	}
+	if _, ok := o.optBoolDefined("missing"); ok {
+		t.Fatal("optBoolDefined(missing) should return ok=false")
+	}
+	if b, ok := o.optBoolDefined("boolTrue"); !ok || !b {
+		t.Fatalf("optBoolDefined(boolTrue) = (%v, %v), want (true, true)", b, ok)
+	}
+
+	// optInt accepts 0 and negatives; optPosInt requires > 0.
+	if n, ok := o.optInt("zero"); !ok || n != 0 {
+		t.Fatalf("optInt(zero) = (%d, %v), want (0, true)", n, ok)
+	}
+	if n, ok := o.optInt("neg"); !ok || n != -3 {
+		t.Fatalf("optInt(neg) = (%d, %v), want (-3, true)", n, ok)
+	}
+	if _, ok := o.optPosInt("zero"); ok {
+		t.Fatal("optPosInt(zero) should return ok=false")
+	}
+	if _, ok := o.optPosInt("neg"); ok {
+		t.Fatal("optPosInt(neg) should return ok=false")
+	}
+	if n, ok := o.optPosInt("pos"); !ok || n != 7 {
+		t.Fatalf("optPosInt(pos) = (%d, %v), want (7, true)", n, ok)
+	}
+
+	if got, ok := o.optStringSlice(vm, context.Background(), "arr", "test"); !ok || !slices.Equal(got, []string{"a", "b"}) {
+		t.Fatalf("optStringSlice(arr) = (%v, %v), want ([a b], true)", got, ok)
+	}
+
+	// parseShellCheckOpts must allow zero for tailLines and contextLines, and ignore null/undefined.
+	chkVal, err := vm.RunString(`({ tailLines: 0, contextLines: 0, maxMatches: null, stdin: undefined, detachAfterMs: 0 })`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chkOpts := parseShellCheckOpts(vm, chkVal, "sh.check", true)
+	if chkOpts.tailLines != 0 || chkOpts.contextLines != 0 {
+		t.Fatalf("expected zero tailLines and contextLines, got tailLines=%d contextLines=%d", chkOpts.tailLines, chkOpts.contextLines)
+	}
+	if chkOpts.maxMatches != 50 || chkOpts.stdin != "" || chkOpts.detachAfterMs != 0 {
+		t.Fatalf("unexpected defaults after null/undefined/zero opts: %+v", chkOpts)
+	}
+}
+
+func TestFSEditMultiEditNullBoolOverrides(t *testing.T) {
+	ws := t.TempDir()
+	filePath := filepath.Join(ws, "sample.txt")
+	if err := os.WriteFile(filePath, []byte("alpha\nbeta\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Top-level defaults set optional:true and soft:true; item overrides optional:null (=> false)
+	// so missing target fails instead of being skipped, while still returning a soft error object.
+	res := runCodeExec(ExecRequest{
+		Cwd: ws,
+		Code: `fs.edit("sample.txt", [
+			{ target: "MISSING", replacement: "X", optional: null }
+		], { optional: true, soft: true })`,
+	})
+	if res.Error != "" {
+		t.Fatalf("expected soft failure object, got runtime error: %s", res.Error)
+	}
+	m, ok := res.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map result, got %T", res.Result)
+	}
+	if okVal, _ := m["ok"].(bool); okVal {
+		t.Fatalf("expected optional:null to override inherited optional:true and fail, got %+v", m)
+	}
+
+	// Item overrides both optional:null and soft:null (=> false), so missing target throws.
+	resThrow := runCodeExec(ExecRequest{
+		Cwd: ws,
+		Code: `fs.edit("sample.txt", [
+			{ target: "MISSING", replacement: "X", optional: null, soft: null }
+		], { optional: true, soft: true })`,
+	})
+	if resThrow.Error == "" || !strings.Contains(resThrow.Error, "not found") {
+		t.Fatalf("expected thrown error when optional:null and soft:null override defaults, got err=%q result=%v", resThrow.Error, resThrow.Result)
+	}
+
+	// fs.editLines with soft:null must throw rather than returning a soft error object.
+	resLines := runCodeExec(ExecRequest{
+		Cwd: ws,
+		Code: `fs.editLines("sample.txt", 1, 1, "gamma", {
+			expectStart: "NO_MATCH",
+			expectEnd: null,
+			soft: null
+		})`,
+	})
+	if resLines.Error == "" {
+		t.Fatalf("expected fs.editLines with soft:null to throw on expectStart mismatch, got result=%v", resLines.Result)
+	}
+}
+
+func TestFSReadSmartWhitespacePathFiltering(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("hello from a\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "b.txt"), []byte("hello from b\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Array with whitespace-only, null, undefined, and padded paths must filter blanks and trim valid entries.
+	res := runCodeExec(ExecRequest{
+		Cwd:      ws,
+		ReadOnly: true,
+		Code: `({
+			mixed: fs.readSmart([null, undefined, "   ", "\t\n", "  a.txt  ", " b.txt\t"], {
+				maxLines: null,
+				maxBytes: undefined,
+				symbols: null,
+				optional: undefined
+			}),
+			onlyBlanks: fs.readSmart([null, undefined, "", "   "])
+		})`,
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected error: %s", res.Error)
+	}
+	m := res.Result.(map[string]any)
+	mixed, _ := m["mixed"].(string)
+	if !strings.Contains(mixed, "hello from a") || !strings.Contains(mixed, "hello from b") {
+		t.Fatalf("expected both trimmed paths to be read, got %q", mixed)
+	}
+	if onlyBlanks, _ := m["onlyBlanks"].(string); onlyBlanks != "" {
+		t.Fatalf("expected empty string for all-blank/null path array, got %q", onlyBlanks)
+	}
+}
+
+func TestFSReadFnNullSlotIndexPreservation(t *testing.T) {
+	ws := t.TempDir()
+	src := "package p\n\nfunc Alpha() int {\n\treturn 1\n}\n\nfunc Beta() int {\n\treturn 2\n}\n"
+	if err := os.WriteFile(filepath.Join(ws, "fns.go"), []byte(src), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	res := runCodeExec(ExecRequest{
+		Cwd:      ws,
+		ReadOnly: true,
+		Code:     `fs.readFn("fns.go", [null, "Alpha", undefined, "Beta"])`,
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected error: %s", res.Error)
+	}
+	arr, ok := res.Result.([]any)
+	if !ok {
+		t.Fatalf("expected array result, got %T", res.Result)
+	}
+	if len(arr) != 4 {
+		t.Fatalf("expected 4 preserved result slots, got %d: %+v", len(arr), arr)
+	}
+	slot0 := arr[0].(readFnResult)
+	slot1 := arr[1].(readFnResult)
+	slot2 := arr[2].(readFnResult)
+	slot3 := arr[3].(readFnResult)
+	if slot0.Found || slot0.Symbol != "" {
+		t.Fatalf("expected slot 0 (null) not found with empty symbol, got %+v", slot0)
+	}
+	if !slot1.Found || slot1.Symbol != "Alpha" {
+		t.Fatalf("expected slot 1 to be Alpha, got %+v", slot1)
+	}
+	if slot2.Found || slot2.Symbol != "" {
+		t.Fatalf("expected slot 2 (undefined) not found with empty symbol, got %+v", slot2)
+	}
+	if !slot3.Found || slot3.Symbol != "Beta" {
+		t.Fatalf("expected slot 3 to be Beta, got %+v", slot3)
 	}
 }

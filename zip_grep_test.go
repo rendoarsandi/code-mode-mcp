@@ -823,3 +823,29 @@ func BenchmarkZipGrep_MixedBinaryAndText(b *testing.B) {
 	}
 	b.ReportMetric(float64(totalLedgerBytes)/float64(b.N), "ledger-B/op")
 }
+
+func TestZipGrepNullUndefinedIncludeBinary(t *testing.T) {
+	ws := t.TempDir()
+	zipPath := filepath.Join(ws, "bin.zip")
+	writeTestZip(t, zipPath, []zipTestEntry{
+		{name: "text.txt", data: []byte("NEEDLE text\n")},
+		{name: "blob.bin", data: []byte{'b', 0x00, 'N', 'E', 'E', 'D', 'L', 'E'}},
+	})
+
+	// null and undefined includeBinary keep default (false), skipping binary entries.
+	gotNull := runZipGrepJS(t, ws, true, `"bin.zip", "NEEDLE", { includeBinary: null }`)
+	if len(gotNull.Hits) != 1 || gotNull.SkippedBinaryEntries != 1 {
+		t.Fatalf("includeBinary:null expected 1 hit and 1 skipped binary, got hits=%d skipped=%d", len(gotNull.Hits), gotNull.SkippedBinaryEntries)
+	}
+
+	gotUndef := runZipGrepJS(t, ws, true, `"bin.zip", "NEEDLE", "**/*", { includeBinary: undefined }`)
+	if len(gotUndef.Hits) != 1 || gotUndef.SkippedBinaryEntries != 1 {
+		t.Fatalf("includeBinary:undefined expected 1 hit and 1 skipped binary, got hits=%d skipped=%d", len(gotUndef.Hits), gotUndef.SkippedBinaryEntries)
+	}
+
+	// Explicit includeBinary:true in arg 3 scans binary entries.
+	gotTrue := runZipGrepJS(t, ws, true, `"bin.zip", "NEEDLE", "**/*", { includeBinary: true }`)
+	if len(gotTrue.Hits) != 2 || gotTrue.SkippedBinaryEntries != 0 {
+		t.Fatalf("includeBinary:true expected 2 hits and 0 skipped binary, got hits=%d skipped=%d", len(gotTrue.Hits), gotTrue.SkippedBinaryEntries)
+	}
+}
