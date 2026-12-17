@@ -51,7 +51,8 @@ Use this workflow **by default for multi-step tasks** (coding, debugging, refact
    - Use `diffMode: "stat"` or `"none"` when running scripted edits.
 
 3. **Write Clean Goja JS (Template Literals, `sh.tmpFile`, & Built-In Filters)**
-   - Goja supports ES6 **template literals** (`` `...` ``) and `String.raw` (`` String.raw`...` ``). Use `String.raw` when writing Go/Python/C code containing literal `\n`, `\t`, or regex backslashes so JS does not turn `\n` into a raw newline inside target string literals.
+   - For Go files (full of `` `json:"..."` `` struct tags), Markdown, or TS/JS blocks with backticks/`${...}`, pass raw text via `code_exec`'s top-level `vars: { a: "..." }` (exposed as `vars.a`) or `files: { "path.go": "..." }` (auto-staged atomically with `dryRun`/`diffMode` support) instead of escaping template literals.
+   - Goja also supports ES6 **template literals** (`` `...` ``) and `String.raw` (`` String.raw`...` ``) for inline snippets.
    - When running a temporary Python/Java/shell script in `code_exec`, pass it via `sh.run("python3 -", { stdin: src, head: 30, print: true })` or `var f = sh.tmpFile("Check.java", src)` (auto-cleaned `$TMPDIR` dir—works on Termux without `/tmp` permission errors) instead of escaping quotes in bash.
 
 4. **Avoid Filter Blind Spots & Keyhole Reading**

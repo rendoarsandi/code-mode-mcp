@@ -209,13 +209,14 @@ func (h *sandboxHolder) require(vm *goja.Runtime) *sandbox {
 
 // vmSession holds a persistent Goja runtime and its scratch console for stateful multi-turn calls.
 type vmSession struct {
-	mu        sync.Mutex
-	cwd       string
-	vm        *goja.Runtime
-	scratch   *scratchConsole
-	holder    *sandboxHolder
-	lastUsed  time.Time
-	evalCount int
+	mu               sync.Mutex
+	cwd              string
+	vm               *goja.Runtime
+	scratch          *scratchConsole
+	holder           *sandboxHolder
+	boundFilesGlobal bool
+	lastUsed         time.Time
+	evalCount        int
 }
 
 type sessionPool struct {
@@ -284,6 +285,7 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 				existing.holder.set(nil)
 			}
 			existing.holder = &sandboxHolder{}
+			existing.boundFilesGlobal = false
 			existing.evalCount = 0
 			existing.lastUsed = now
 			existing.mu.Unlock()

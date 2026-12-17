@@ -306,7 +306,9 @@ func (s *MCPBenchServer) toolsList() []map[string]any {
 				"type": "object",
 				"properties": map[string]any{
 					"runId":          map[string]any{"type": "string", "description": "Active runId returned by bench_start."},
-					"code":           map[string]any{"type": "string", "description": "JS script to execute."},
+					"code":           map[string]any{"type": "string", "description": "JS script to execute (optional when files is provided)."},
+					"vars":           map[string]any{"type": "object", "description": "Optional key/value map exposed as global vars in JS (avoids template-literal escaping)."},
+					"files":          map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Optional map of workspace-relative paths to raw file contents staged atomically before code runs."},
 					"dryRun":         map[string]any{"type": "boolean"},
 					"atomic":         map[string]any{"type": "boolean"},
 					"diffMode":       map[string]any{"type": "string", "enum": []string{"auto", "stat", "compact", "full", "none"}},
@@ -315,7 +317,7 @@ func (s *MCPBenchServer) toolsList() []map[string]any {
 					"resetSession":   map[string]any{"type": "boolean"},
 					"maxOutputBytes": map[string]any{"type": "integer"},
 				},
-				"required": []string{"runId", "code"},
+				"required": []string{"runId"},
 			},
 		},
 		{

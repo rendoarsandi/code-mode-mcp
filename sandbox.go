@@ -64,8 +64,10 @@ var defaultSkipDirs = map[string]bool{
 var defaultCheckFailRe = regexp.MustCompile(`(?i)(FAIL|ERROR|ERR!|ERR_ASSERTION|Exception|AssertionError|ReferenceError|TypeError|SyntaxError|panic:|fatal:|--- FAIL|not ok|✗|✘|✖)`)
 
 type ExecRequest struct {
-	Code           string `json:"code"`
-	Cwd            string `json:"cwd"`
+	Code           string            `json:"code"`
+	Vars           map[string]any    `json:"vars,omitempty"`
+	Files          map[string]string `json:"files,omitempty"`
+	Cwd            string            `json:"cwd"`
 	FallbackCwd    string `json:"-"`
 	ConfiguredRoot string `json:"-"`
 	DryRun         bool   `json:"dryRun"`
@@ -6096,6 +6098,189 @@ func resolveActiveConfiguredRoot(req ExecRequest) (string, error) {
 	return resolveCanonicalDir(raw)
 }
 
+var (
+	syntaxLineColRe   = regexp.MustCompile(`Line (\d+):(\d+)`)
+	syntaxAtLineColRe = regexp.MustCompile(`at [^:\s]*:(\d+):(\d+)`)
+)
+
+func toJSValue(vm *goja.Runtime, v any) goja.Value {
+	switch x := v.(type) {
+	case nil:
+		return goja.Null()
+	case map[string]any:
+		obj := vm.NewObject()
+		for k, val := range x {
+			_ = obj.Set(k, toJSValue(vm, val))
+		}
+		return obj
+	case map[string]string:
+		obj := vm.NewObject()
+		for k, val := range x {
+			_ = obj.Set(k, val)
+		}
+		return obj
+	case []any:
+		arr := vm.NewArray()
+		for i, item := range x {
+			_ = arr.Set(strconv.Itoa(i), toJSValue(vm, item))
+		}
+		return arr
+	case []string:
+		arr := vm.NewArray()
+		for i, item := range x {
+			_ = arr.Set(strconv.Itoa(i), item)
+		}
+		return arr
+	default:
+		return vm.ToValue(v)
+	}
+}
+
+func extractSyntaxErrorLocation(err error, errText string) (line, col int, ok bool) {
+	var cse *goja.CompilerSyntaxError
+	if errors.As(err, &cse) && cse.File != nil {
+		pos := cse.File.Position(cse.Offset)
+		if pos.Line > 0 {
+			return pos.Line, pos.Column, true
+		}
+	}
+	for _, re := range []*regexp.Regexp{syntaxLineColRe, syntaxAtLineColRe} {
+		if m := re.FindStringSubmatch(errText); len(m) == 3 {
+			l, errL := strconv.Atoi(m[1])
+			c, errC := strconv.Atoi(m[2])
+			if errL == nil && errC == nil && l > 0 {
+				return l, c, true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+func formatSyntaxErrorSnippet(code string, line, col int) string {
+	if line < 1 || code == "" {
+		return ""
+	}
+	norm := strings.ReplaceAll(code, "\r\n", "\n")
+	norm = strings.ReplaceAll(norm, "\r", "\n")
+	lines := strings.Split(norm, "\n")
+	if len(lines) == 0 {
+		return ""
+	}
+
+	errLine := line
+	pastEOF := false
+	if errLine > len(lines) {
+		errLine = len(lines)
+		pastEOF = true
+	}
+
+	startLine := max(1, errLine-1)
+	if len(lines) >= 3 && (pastEOF || (errLine == len(lines) && strings.TrimSpace(lines[errLine-1]) == "")) {
+		startLine = max(1, errLine-2)
+	}
+	endLine := min(len(lines), errLine+1)
+	width := len(strconv.Itoa(endLine))
+
+	const maxDisplayRunes = 160
+	var b strings.Builder
+	for ln := startLine; ln <= endLine; ln++ {
+		rawRunes := []rune(lines[ln-1])
+		if ln != errLine {
+			display := string(rawRunes)
+			if len(rawRunes) > maxDisplayRunes {
+				display = string(rawRunes[:maxDisplayRunes]) + "..."
+			}
+			fmt.Fprintf(&b, "  %*d | %s\n", width, ln, display)
+			continue
+		}
+
+		displayRunes := rawRunes
+		caretCol := col
+		if len(rawRunes) > maxDisplayRunes {
+			c := col
+			if c < 1 {
+				c = 1
+			}
+			if c > len(rawRunes)+1 {
+				c = len(rawRunes) + 1
+			}
+			winStart := max(0, c-1-60)
+			winEnd := min(len(rawRunes), winStart+maxDisplayRunes)
+			if winEnd == len(rawRunes) {
+				winStart = max(0, winEnd-maxDisplayRunes)
+			}
+			prefixDots := ""
+			if winStart > 0 {
+				prefixDots = "..."
+			}
+			suffixDots := ""
+			if winEnd < len(rawRunes) {
+				suffixDots = "..."
+			}
+			displayRunes = []rune(prefixDots + string(rawRunes[winStart:winEnd]) + suffixDots)
+			if col >= 1 {
+				caretCol = col - winStart + len(prefixDots)
+			}
+		}
+
+		fmt.Fprintf(&b, "> %*d | %s\n", width, ln, string(displayRunes))
+		if !pastEOF && caretCol >= 1 {
+			caretIdx := caretCol - 1
+			if caretIdx < 0 {
+				caretIdx = 0
+			}
+			if caretIdx > len(displayRunes) {
+				caretIdx = len(displayRunes)
+			}
+			var caret strings.Builder
+			for i := 0; i < caretIdx; i++ {
+				if displayRunes[i] == '\t' {
+					caret.WriteByte('\t')
+				} else {
+					caret.WriteByte(' ')
+				}
+			}
+			caret.WriteByte('^')
+			fmt.Fprintf(&b, "  %*s | %s\n", width, "", caret.String())
+		}
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func formatGojaSyntaxError(code string, err error, lineOffset int, readOnly bool) string {
+	errText := err.Error()
+	if line, col, ok := extractSyntaxErrorLocation(err, errText); ok {
+		userLine := line - lineOffset
+		if userLine < 1 {
+			userLine = 1
+		}
+		if lineOffset > 0 && userLine != line {
+			errText = strings.Replace(errText, fmt.Sprintf("Line %d:%d", line, col), fmt.Sprintf("Line %d:%d", userLine, col), 1)
+			errText = strings.Replace(errText, fmt.Sprintf(":%d:%d", line, col), fmt.Sprintf(":%d:%d", userLine, col), 1)
+		}
+		if snip := formatSyntaxErrorSnippet(code, userLine, col); snip != "" {
+			errText += "\n" + snip
+		}
+	}
+	if strings.Contains(errText, "SyntaxError") {
+		if readOnly {
+			errText += "\n[hint: Goja runs synchronous ES6 — avoid async/await, import/export, and check backtick/template escaping]"
+		} else {
+			errText += "\n[hint: Goja runs synchronous ES6 — avoid async/await, import/export, and check backtick/template escaping (or pass raw text via vars/files)]"
+		}
+	}
+	return errText
+}
+
+func compileScript(code string) (prog *goja.Program, lineOffset int, err error) {
+	prog, err = goja.Compile("", code, false)
+	if err != nil && strings.Contains(err.Error(), "Illegal return statement") {
+		prog, err = goja.Compile("", "(function(){\n"+code+"\n})()", false)
+		return prog, 1, err
+	}
+	return prog, 0, err
+}
+
 func runCodeExec(req ExecRequest) ExecResult {
 	start := time.Now()
 	maxOut := req.MaxOutByte
@@ -6111,8 +6296,16 @@ func runCodeExec(req ExecRequest) ExecResult {
 		return serveCachedOutput(req, maxOut, start)
 	}
 
-	if strings.TrimSpace(req.Code) == "" {
-		return ExecResult{Error: "code is required (or pass outputId to read a cached chunk)", DurationMs: 0, maxOut: maxOut}
+	if req.ReadOnly && len(req.Files) > 0 {
+		return ExecResult{Error: "files parameter is disabled in read-only mode (code_read)", DurationMs: 0, maxOut: maxOut}
+	}
+
+	hasCode := strings.TrimSpace(req.Code) != ""
+	if !hasCode && len(req.Files) == 0 {
+		if req.ReadOnly {
+			return ExecResult{Error: "code is required (or pass outputId to read a cached chunk)", DurationMs: 0, maxOut: maxOut}
+		}
+		return ExecResult{Error: "code or files is required (or pass outputId to read a cached chunk)", DurationMs: 0, maxOut: maxOut}
 	}
 
 	var sess *vmSession
@@ -6241,9 +6434,89 @@ func runCodeExec(req ExecRequest) ExecResult {
 	defer holder.set(nil)
 	bindHostAPIs(vm, func() *sandbox { return holder.require(vm) }, sb.readOnly, sb.allowShell)
 
-	val, runErr := vm.RunString(req.Code)
-	if runErr != nil && strings.Contains(runErr.Error(), "Illegal return statement") {
-		val, runErr = vm.RunString("(function(){\n" + req.Code + "\n})()")
+	// Bind per-invocation vars global (always a fresh JS object so values never leak across session turns).
+	if req.Vars != nil {
+		_ = vm.Set("vars", toJSValue(vm, req.Vars))
+	} else {
+		_ = vm.Set("vars", vm.NewObject())
+	}
+	if len(req.Files) > 0 {
+		_ = vm.Set("files", toJSValue(vm, req.Files))
+		if sess != nil {
+			sess.boundFilesGlobal = true
+		}
+	} else if sess != nil && sess.boundFilesGlobal {
+		_ = vm.GlobalObject().Delete("files")
+		sess.boundFilesGlobal = false
+	}
+
+	var (
+		prog       *goja.Program
+		lineOffset int
+		compileErr error
+	)
+	if hasCode {
+		prog, lineOffset, compileErr = compileScript(req.Code)
+		if compileErr != nil {
+			return ExecResult{
+				DryRun:      sb.dryRun,
+				SessionId:   sessionID,
+				DurationMs:  time.Since(start).Milliseconds(),
+				Error:       formatGojaSyntaxError(req.Code, compileErr, lineOffset, sb.readOnly),
+				maxOut:      maxOut,
+				resolvedCwd: absRoot,
+			}
+		}
+	}
+
+	// Stage optional top-level files map through the exact same workspace-jailed atomic/dryRun pipeline as fs.write.
+	if len(req.Files) > 0 {
+		filePaths := make([]string, 0, len(req.Files))
+		for p := range req.Files {
+			filePaths = append(filePaths, p)
+		}
+		slices.Sort(filePaths)
+		for _, relPath := range filePaths {
+			data := []byte(req.Files[relPath])
+			abs, rel, resolveErr := sb.resolvePath(relPath)
+			var stageErr error
+			if resolveErr != nil {
+				stageErr = resolveErr
+			} else if allowErr := sb.checkWriteAllowedData(abs, rel, data); allowErr != nil {
+				stageErr = allowErr
+			} else if wErr := sb.stageWriteResolved(abs, rel, data, nil, false); wErr != nil {
+				stageErr = wErr
+			}
+			if stageErr != nil {
+				rolledBack := sb.atomic && !sb.dryRun && len(sb.stagedOrder) > 0
+				res := ExecResult{
+					DryRun:               sb.dryRun,
+					RolledBack:           rolledBack,
+					CompletedBeforeError: sb.ledger.snapshotSteps(),
+					SessionId:            sessionID,
+					DurationMs:           time.Since(start).Milliseconds(),
+					Error:                fmt.Sprintf("files[%q]: %v", relPath, stageErr),
+					maxOut:               maxOut,
+					resolvedCwd:          absRoot,
+				}
+				if len(sb.committedOnDisk) > 0 {
+					edited, diffs := sb.computeNetDiffs(true)
+					res.EditedFiles = edited
+					res.Diffs = diffs
+					res.SyntaxWarnings = sb.syntaxWarnings
+				}
+				return res
+			}
+			sb.ledger.recordStep(fmt.Sprintf("files[%q]", rel))
+		}
+	}
+
+	var (
+		val    goja.Value
+		runErr error
+	)
+	if prog != nil {
+		val, runErr = vm.RunProgram(prog)
 	}
 	stdout, truncated, totalBytes, shownBytes, nextOffset, fullText := sb.out.Render()
 	outputId := ""
