@@ -286,3 +286,100 @@ func TestCodeExecSyntaxCheckByteBudget(t *testing.T) {
 		t.Fatalf("expected 1 warning within 2 MiB budget, got %v", resWithinBudget.SyntaxWarnings)
 	}
 }
+
+func TestCodeExecParallelSyntaxCheckOrderAndCaps(t *testing.T) {
+	dir := t.TempDir()
+	allowShell := false
+
+	// 1. Order preservation + 10-warning cap + 20-file cap + String.raw hint under parallel workers.
+	// Create 25 eligible files in reverse-lexicographical names so deterministic s.originalOrder
+	// is clearly distinct from sorted order:
+	// - First 20 eligible files include 12 broken files (mix of .go with unterminated string, .go syntax error, .json error)
+	//   and 8 valid files, interspersed with non-eligible .txt files.
+	// - Files 21..25 are broken but must be skipped by the 20-file cap.
+	var js strings.Builder
+	var wantOrder []string
+	for i := range 25 {
+		// Interleave a non-eligible file every 3rd entry to ensure it does not consume the 20-file cap.
+		if i%3 == 0 {
+			fmt.Fprintf(&js, "fs.write(\"note_%02d.txt\", \"not checked %d\\n\");\n", i, i)
+		}
+		nameIdx := 99 - i // descending names to verify insertion order, not alphabetical order
+		switch {
+		case i < 20 && i%5 == 0:
+			name := fmt.Sprintf("z_%02d_unterm.go", nameIdx)
+			fmt.Fprintf(&js, "fs.write(%q, \"package demo\\nfunc f() { _ = \\\"hi\\nworld\\\" }\\n\");\n", name)
+			wantOrder = append(wantOrder, name)
+		case i < 20 && i%2 == 1:
+			if i%4 == 1 {
+				name := fmt.Sprintf("z_%02d_bad.json", nameIdx)
+				fmt.Fprintf(&js, "fs.write(%q, \"{\\\"k\\\": 1,}\");\n", name)
+				wantOrder = append(wantOrder, name)
+			} else {
+				name := fmt.Sprintf("z_%02d_syntax.go", nameIdx)
+				fmt.Fprintf(&js, "fs.write(%q, \"package demo\\nfunc broken( {\\n\");\n", name)
+				wantOrder = append(wantOrder, name)
+			}
+		case i < 20:
+			name := fmt.Sprintf("z_%02d_ok.go", nameIdx)
+			fmt.Fprintf(&js, "fs.write(%q, \"package demo\\nvar ok%d = %d\\n\");\n", name, i, i)
+		default:
+			name := fmt.Sprintf("z_%02d_after_cap.go", nameIdx)
+			fmt.Fprintf(&js, "fs.write(%q, \"package demo\\nfunc afterCap( {\\n\");\n", name)
+		}
+	}
+	if len(wantOrder) <= maxSyntaxCheckWarnings {
+		t.Fatalf("test setup expected >%d broken files within first 20 eligible, got %d", maxSyntaxCheckWarnings, len(wantOrder))
+	}
+	wantOrder = wantOrder[:maxSyntaxCheckWarnings]
+
+	res := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		DiffMode:   "auto",
+		AllowShell: &allowShell,
+		Code:       js.String(),
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected error: %s", res.Error)
+	}
+	if len(res.SyntaxWarnings) != maxSyntaxCheckWarnings {
+		t.Fatalf("expected %d warnings (capped), got %d: %v", maxSyntaxCheckWarnings, len(res.SyntaxWarnings), res.SyntaxWarnings)
+	}
+	for i, wantName := range wantOrder {
+		if !strings.Contains(res.SyntaxWarnings[i], wantName) {
+			t.Fatalf("warning[%d] order mismatch: got %q, want substring %q (all=%v)", i, res.SyntaxWarnings[i], wantName, res.SyntaxWarnings)
+		}
+		if strings.HasSuffix(wantName, "_unterm.go") && !strings.Contains(res.SyntaxWarnings[i], "String.raw") {
+			t.Fatalf("warning[%d] for %s missing String.raw hint: %q", i, wantName, res.SyntaxWarnings[i])
+		}
+	}
+
+	// 2. Parallel 2 MiB stop-on-exhaustion rule:
+	// First 2 broken files (900 KiB each = 1.8 MiB) MUST be reported in order,
+	// 3rd broken file (300 KiB -> exceeds 2 MiB) stops selection,
+	// so 4th small broken file is NOT checked even though it would fit in the remaining 200 KiB.
+	resBudget := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		DiffMode:   "auto",
+		AllowShell: &allowShell,
+		Code: `
+			const bad900K = "package demo\n// " + "a".repeat(900*1024) + "\nfunc b( {\n";
+			const bad300K = "package demo\n// " + "b".repeat(300*1024) + "\nfunc c( {\n";
+			fs.write("p_second_900k.go", bad900K);
+			fs.write("p_first_900k.go", bad900K);
+			fs.write("p_over_300k.go", bad300K);
+			fs.write("p_tail_small.go", "package demo\nfunc tail( {\n");
+		`,
+	})
+	if resBudget.Error != "" {
+		t.Fatalf("unexpected error: %s", resBudget.Error)
+	}
+	if len(resBudget.SyntaxWarnings) != 2 {
+		t.Fatalf("expected 2 warnings before 2 MiB budget exhaustion, got %d: %v", len(resBudget.SyntaxWarnings), resBudget.SyntaxWarnings)
+	}
+	if !strings.Contains(resBudget.SyntaxWarnings[0], "p_second_900k.go") ||
+		!strings.Contains(resBudget.SyntaxWarnings[1], "p_first_900k.go") {
+		t.Fatalf("expected warnings in originalOrder [p_second_900k.go, p_first_900k.go], got %v", resBudget.SyntaxWarnings)
+	}
+}
+

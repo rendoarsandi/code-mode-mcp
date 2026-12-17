@@ -32,11 +32,13 @@ func newScratchConsole(maxLines int) *scratchConsole {
 	}
 	return &scratchConsole{
 		maxLines: maxLines,
-		lines:    make([]string, 0, min(maxLines, 64)),
 	}
 }
 
 func (c *scratchConsole) pushLocked(line string) {
+	if c.lines == nil {
+		c.lines = make([]string, 0, min(c.maxLines, 64))
+	}
 	if len(c.lines) < c.maxLines {
 		c.lines = append(c.lines, line)
 		return
@@ -215,6 +217,10 @@ type vmSession struct {
 	scratch          *scratchConsole
 	holder           *sandboxHolder
 	boundFilesGlobal bool
+	hostAPIsBound    bool
+	boundReadOnly    bool
+	boundAllowShell  bool
+	dollarFn         goja.Value
 	lastUsed         time.Time
 	evalCount        int
 }
@@ -224,6 +230,14 @@ type sessionPool struct {
 	maxSessions int
 	idleTTL     time.Duration
 	sessions    map[string]*vmSession
+	newVM       func() *goja.Runtime // optional override for tests; defaults to newConfiguredVM
+}
+
+func (p *sessionPool) createVM() *goja.Runtime {
+	if p.newVM != nil {
+		return p.newVM()
+	}
+	return newConfiguredVM()
 }
 
 var globalSessionPool = newSessionPool(defaultSessionMax, defaultSessionIdleTTL)
@@ -279,13 +293,17 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 			// Wait until any in-flight call on this session finishes without holding p.mu.
 			existing.mu.Lock()
 			existing.cwd = ""
-			existing.vm = newConfiguredVM()
+			existing.vm = p.createVM()
 			existing.scratch = newScratchConsole(defaultScratchMaxLines)
 			if existing.holder != nil {
 				existing.holder.set(nil)
 			}
 			existing.holder = &sandboxHolder{}
 			existing.boundFilesGlobal = false
+			existing.hostAPIsBound = false
+			existing.boundReadOnly = false
+			existing.boundAllowShell = false
+			existing.dollarFn = nil
 			existing.evalCount = 0
 			existing.lastUsed = now
 			existing.mu.Unlock()
@@ -314,14 +332,20 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 		delete(p.sessions, oldestKey)
 	}
 
+	// Reserve the session entry under p.mu and lock sess.mu before releasing p.mu
+	// so VM and scratchConsole initialization runs concurrently across distinct sessions
+	// while any concurrent caller on the same key serializes on sess.mu.
 	sess := &vmSession{
-		vm:       newConfiguredVM(),
-		scratch:  newScratchConsole(defaultScratchMaxLines),
-		holder:   &sandboxHolder{},
 		lastUsed: now,
 	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
 	p.sessions[key] = sess
 	p.mu.Unlock()
+
+	sess.vm = p.createVM()
+	sess.scratch = newScratchConsole(defaultScratchMaxLines)
+	sess.holder = &sandboxHolder{}
 	return sess
 }
 

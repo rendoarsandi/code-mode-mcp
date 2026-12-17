@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRunCodeExecWorkspaceContainment(t *testing.T) {
@@ -810,3 +812,271 @@ func TestRunCodeExecGitCoreWorktreeContainment(t *testing.T) {
 		}
 	})
 }
+
+func TestWritePathDirectAndInWorkspaceSymlink(t *testing.T) {
+	base := t.TempDir()
+	wsDir := filepath.Join(base, "ws")
+	outsideDir := filepath.Join(base, "outside")
+	for _, d := range []string{wsDir, outsideDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	realFile := filepath.Join(wsDir, "real.txt")
+	if err := os.WriteFile(realFile, []byte("before\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realFile, filepath.Join(wsDir, "in_ws_link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	canaryPath := filepath.Join(outsideDir, "outside-canary.txt")
+	const origCanary = "ORIGINAL_OUTSIDE_CONTENT"
+	if err := os.WriteFile(canaryPath, []byte(origCanary), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(canaryPath, filepath.Join(wsDir, "escape_link.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	allowShell := false
+	atomic := false
+
+	// Legitimate in-workspace symlink resolves to real.txt inside workspace and succeeds.
+	res := runCodeExec(ExecRequest{
+		ConfiguredRoot: wsDir,
+		Cwd:            wsDir,
+		AllowShell:     &allowShell,
+		Atomic:         &atomic,
+		Code:           `fs.write("in_ws_link.txt", "after\n")`,
+	})
+	if res.Error != "" {
+		t.Fatalf("expected in-workspace symlink write to succeed, got err=%q", res.Error)
+	}
+	got, err := os.ReadFile(realFile)
+	if err != nil || string(got) != "after\n" {
+		t.Fatalf("real.txt = %q err=%v, want %q", string(got), err, "after\n")
+	}
+
+	// Escaping symlink must fail and leave outside canary untouched.
+	res = runCodeExec(ExecRequest{
+		ConfiguredRoot: wsDir,
+		Cwd:            wsDir,
+		AllowShell:     &allowShell,
+		Atomic:         &atomic,
+		Code:           `fs.write("escape_link.txt", "PWNED\n")`,
+	})
+	if res.Error == "" {
+		t.Fatalf("expected error writing through escaping symlink, got nil")
+	}
+	gotCanary, err := os.ReadFile(canaryPath)
+	if err != nil || string(gotCanary) != origCanary {
+		t.Fatalf("outside canary modified! got %q err=%v", string(gotCanary), err)
+	}
+}
+
+func TestCommitStagedSymlinkSwapTOCTOU(t *testing.T) {
+	const origCanary = "ORIGINAL_OUTSIDE_CONTENT"
+
+	t.Run("leaf_symlink_swap", func(t *testing.T) {
+		base := t.TempDir()
+		wsDir := filepath.Join(base, "ws")
+		outsideDir := filepath.Join(base, "outside")
+		for _, d := range []string{wsDir, outsideDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		canaryPath := filepath.Join(outsideDir, "outside-canary.txt")
+		if err := os.WriteFile(canaryPath, []byte(origCanary), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stagedLink := filepath.Join(base, "staged-link")
+		if err := os.Symlink(canaryPath, stagedLink); err != nil {
+			t.Fatal(err)
+		}
+		targetPath := filepath.Join(wsDir, "target.txt")
+		if err := os.WriteFile(targetPath, []byte("initial\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		pad0Path := filepath.Join(wsDir, "pad_000.txt")
+
+		stopSwap := make(chan struct{})
+		swapDone := make(chan bool, 1)
+		go func() {
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				select {
+				case <-stopSwap:
+					swapDone <- false
+					return
+				default:
+				}
+				if _, err := os.Stat(pad0Path); err == nil {
+					if err := os.Rename(stagedLink, targetPath); err == nil {
+						swapDone <- true
+						return
+					}
+				}
+				time.Sleep(100 * time.Microsecond)
+			}
+			swapDone <- false
+		}()
+
+		allowShell := false
+		atomic := true
+		code := `
+			for (var i = 0; i < 400; i++) {
+				var name = "pad_" + ("000" + i).slice(-3) + ".txt";
+				fs.write(name, "padding-" + i + "\n");
+			}
+			fs.write("target.txt", "OVERWRITTEN_OUTSIDE\n");
+		`
+		res := runCodeExec(ExecRequest{
+			ConfiguredRoot: wsDir,
+			Cwd:            wsDir,
+			AllowShell:     &allowShell,
+			Atomic:         &atomic,
+			Code:           code,
+		})
+		close(stopSwap)
+		swapped := <-swapDone
+
+		gotCanary, err := os.ReadFile(canaryPath)
+		if err != nil {
+			t.Fatalf("read canary: %v", err)
+		}
+		if string(gotCanary) != origCanary {
+			t.Fatalf("SECURITY FAILURE: outside canary overwritten! got %q, want %q", string(gotCanary), origCanary)
+		}
+		if swapped && res.Error == "" {
+			t.Fatalf("expected error when target.txt was swapped to symlink during commitStaged, got nil")
+		}
+	})
+
+	t.Run("parent_dir_symlink_swap", func(t *testing.T) {
+		base := t.TempDir()
+		wsDir := filepath.Join(base, "ws")
+		subDir := filepath.Join(wsDir, "sub")
+		outsideDir := filepath.Join(base, "outside")
+		for _, d := range []string{subDir, outsideDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		canaryPath := filepath.Join(outsideDir, "outside-canary.txt")
+		if err := os.WriteFile(canaryPath, []byte(origCanary), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		pad0Path := filepath.Join(wsDir, "pad_000.txt")
+
+		stopSwap := make(chan struct{})
+		swapDone := make(chan bool, 1)
+		go func() {
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				select {
+				case <-stopSwap:
+					swapDone <- false
+					return
+				default:
+				}
+				if _, err := os.Stat(pad0Path); err == nil {
+					if err := os.Remove(subDir); err == nil {
+						if err := os.Symlink(outsideDir, subDir); err == nil {
+							swapDone <- true
+							return
+						}
+					}
+				}
+				time.Sleep(100 * time.Microsecond)
+			}
+			swapDone <- false
+		}()
+
+		allowShell := false
+		atomic := true
+		code := `
+			for (var i = 0; i < 400; i++) {
+				var name = "pad_" + ("000" + i).slice(-3) + ".txt";
+				fs.write(name, "padding-" + i + "\n");
+			}
+			fs.write("sub/outside-canary.txt", "OVERWRITTEN_VIA_DIR_SWAP\n");
+		`
+		res := runCodeExec(ExecRequest{
+			ConfiguredRoot: wsDir,
+			Cwd:            wsDir,
+			AllowShell:     &allowShell,
+			Atomic:         &atomic,
+			Code:           code,
+		})
+		close(stopSwap)
+		swapped := <-swapDone
+
+		gotCanary, err := os.ReadFile(canaryPath)
+		if err != nil {
+			t.Fatalf("read canary: %v", err)
+		}
+		if string(gotCanary) != origCanary {
+			t.Fatalf("SECURITY FAILURE: outside canary overwritten via parent dir swap! got %q, want %q", string(gotCanary), origCanary)
+		}
+		if swapped && res.Error == "" {
+			t.Fatalf("expected error when parent dir was swapped to symlink during commitStaged, got nil")
+		}
+	})
+}
+
+func TestRevertAllPinnedRootRejectsParentSymlinkSwap(t *testing.T) {
+	base := t.TempDir()
+	wsDir := filepath.Join(base, "ws")
+	subDir := filepath.Join(wsDir, "sub")
+	outsideDir := filepath.Join(base, "outside")
+	for _, d := range []string{subDir, outsideDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	realWS, err := filepath.EvalSymlinks(wsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canaryPath := filepath.Join(outsideDir, "created.txt")
+	const origCanary = "ORIGINAL_OUTSIDE_CONTENT"
+	if err := os.WriteFile(canaryPath, []byte(origCanary), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	targetAbs := filepath.Join(realWS, "sub", "created.txt")
+	if err := os.WriteFile(targetAbs, []byte("temp"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sb := &sandbox{
+		root:            realWS,
+		realRoot:        realWS,
+		ctx:             context.Background(),
+		originals:       map[string]origFileSnap{targetAbs: {existed: false}},
+		originalOrder:   []string{"sub/created.txt"},
+		absByRel:        map[string]string{"sub/created.txt": targetAbs},
+		committedOnDisk: map[string]bool{targetAbs: true},
+		staged:          make(map[string][]byte),
+		ledger:          newExecLedger(),
+	}
+
+	// Swap ws/sub to a symlink pointing outside before revertAll runs.
+	if err := os.RemoveAll(filepath.Join(realWS, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(realWS, "sub")); err != nil {
+		t.Fatal(err)
+	}
+
+	_, rerr := sb.revertAll()
+	if rerr == nil {
+		t.Fatalf("expected revertAll to fail when parent dir was swapped to escaping symlink")
+	}
+	gotCanary, err := os.ReadFile(canaryPath)
+	if err != nil || string(gotCanary) != origCanary {
+		t.Fatalf("SECURITY FAILURE: outside canary removed or altered by revertAll! got=%q err=%v", string(gotCanary), err)
+	}
+}
+
