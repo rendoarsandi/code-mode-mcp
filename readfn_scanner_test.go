@@ -389,6 +389,148 @@ type BrokenStruct struct {
 .end method
 `,
 		},
+		{
+			name: "TypeScript arrow functions, generics, generators, and const fallbacks",
+			rel:  "src/arrows_edge.ts",
+			src: `const a = async => 1;
+const b = async x => x + 1;
+const c = async (x: number) => {
+  return x;
+};
+const d = <T>(x: T) => x;
+const e = async <T extends string>(x: T) => {
+  return x;
+};
+const f: Foo = async <T>(x: T) => x;
+const g: (x: number) => number = x => x;
+const h = function(x: number) {
+  return x;
+};
+const i = async function(x: number) {
+  return x;
+};
+export const j = x => x * 2;
+export const k: number = 42;
+export let l = "hello";
+export var m = { a: 1 };
+export const n := () => {};
+function* gen1() {
+  yield 1;
+}
+export function * gen2() {
+  yield 2;
+}
+export default async function* gen3() {
+  yield 3;
+}
+export default abstract class Base {
+  abstract run(): void;
+}
+`,
+		},
+		{
+			name: "TypeScript modifiers, method name collisions, object methods, and control keyword rejection",
+			rel:  "src/methods_edge.ts",
+			src: `export class EdgeMethods {
+  get(key: string) {
+    return key;
+  }
+  public get (key: string) {
+    return key;
+  }
+  set(key: string, val: number) {
+    return val;
+  }
+  public static async fetch<T>(url: string): Promise<T> {
+    return {} as T;
+  }
+  private override readonly compute<K, V>(a: K): Record<K, V> {
+    return {} as any;
+  }
+  colonSpaceBrace(): {
+    return {};
+  }
+  colonNoSpace():{
+    return {};
+  }
+  nestedParenParam(cb: (x: number) => void) {
+    cb(1);
+  }
+  export(x: number) {
+    return x;
+  }
+  public async () {
+    return 1;
+  }
+  public while(x: number) {
+    return x;
+  }
+}
+
+const handlers = {
+  onClick: async () => {
+    return 1;
+  },
+  onHover: async function() {
+    return 2;
+  },
+  onEnd: (x: number): void => {
+    return;
+  },
+  onEmptyColonSpace: (): => {
+    return;
+  },
+  onEmptyColonNoSpace: ():=> {
+    return;
+  },
+  notAFn: functionName,
+  dollarFn$: function$() {
+    return 3;
+  },
+  if: () => {
+    return 0;
+  },
+};
+
+export const if = () => {
+  return 0;
+};
+export function for() {
+  return 0;
+}
+`,
+		},
+		{
+			name: "Multiline signatures near EOF and lexical traps",
+			rel:  "src/eof_lexical.ts",
+			src: `export function lexicalEdgeCases(s: string) {
+  const s1 = "escaped \" { quote }";
+  const s2 = 'escaped \' { quote }';
+  const r1 = /[/}]/;
+  const r2 = /[\]/{}]/;
+  const t1 = ` + "`" + `a ${s ? { k: 1 } : { k: 2 }} b ${` + "`" + `inner ${1} end` + "`" + `} c` + "`" + `;
+  const t2 = ` + "`" + `escaped \` + "`" + ` and \${notInterp { }` + "`" + `;
+  /* multi
+     line } comment */ const afterComment = 1;
+  return s1 + s2 + t1 + t2 + String(r1) + String(r2) + afterComment;
+}
+
+class NearEOF {
+  notAMethod(
+    a: number,
+    b: number,
+  ),
+  nearEOFMethod<T>(
+    a: T,
+    b: number,
+  ): Promise<T> {
+    return Promise.resolve(a);
+  }
+  unclosedNearEOF(
+    x: number,
+    y: number
+`,
+		},
 	}
 
 	for _, tc := range cases {
