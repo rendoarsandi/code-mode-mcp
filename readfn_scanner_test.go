@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -580,5 +582,330 @@ func BenchmarkExtractSymbols_TS200Files(b *testing.B) {
 		for j, lines := range files {
 			_ = extractSymbolsFromLines(fmt.Sprintf("src/service_%d.ts", j), lines)
 		}
+	}
+}
+
+func TestExtractGoSymbolsScan_RepoFilesDifferential(t *testing.T) {
+	count := 0
+	err := filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" || d.Name() == "bin" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if filepath.Ext(path) != ".go" {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		src := string(data)
+		want, wantOK := extractGoSymbolsAST(path, src)
+		if !wantOK {
+			return nil
+		}
+		got, gotOK := extractGoSymbolsScan(path, src)
+		if !gotOK {
+			t.Errorf("extractGoSymbolsScan(%s) returned ok=false, want ok=true", path)
+			return nil
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("extractGoSymbolsScan(%s) mismatch:\ngot:  %+v\nwant: %+v", path, got, want)
+		}
+		count++
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WalkDir: %v", err)
+	}
+	if count == 0 {
+		t.Fatal("expected to test at least one .go file in repository")
+	}
+}
+
+func TestExtractGoSymbolsScan_SyntheticDifferential(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "empty package",
+			src:  "package empty\n",
+		},
+		{
+			name: "empty package no trailing newline",
+			src:  "package empty",
+		},
+		{
+			name: "generic and qualified receivers",
+			src: `package recv
+
+type Box[T any] struct{ V T }
+type Pair[K comparable, V any] struct {
+	Key K
+	Val V
+}
+
+func (b Box[T]) Get() T { return b.V }
+func (b *Box[T]) Set(v T) {
+	b.V = v
+}
+func (Box[T]) UnnamedVal() {}
+func (*Box[T]) UnnamedPtr() {}
+func (p *Pair[K, V]) Swap() Pair[V, K] {
+	return Pair[V, K]{Key: p.Val, Val: p.Key}
+}
+func (p *Pair[K, V,]) TrailingComma() {}
+func (Pair[K, V]) UnnamedGeneric() {}
+func (r *pkg.Qualified) Qual() {}
+func (r *Box[*pkg.Item]) NestedGeneric() {}
+func Map[T any, U comparable](in []T, fn func(T) U) []U {
+	out := make([]U, len(in))
+	for i, v := range in {
+		out[i] = fn(v)
+	}
+	return out
+}
+`,
+		},
+		{
+			name: "grouped type const var blocks and blank identifiers",
+			src: `package grouped
+
+import (
+	"fmt"
+	_ "io"
+	. "strings"
+)
+
+type ()
+const ()
+var ()
+
+type (
+	Alias = int
+	_     struct{}
+	Node[T any] struct {
+		Val  T
+		Next *Node[T]
+	}
+	Reader interface {
+		Read(p []byte) (int, error)
+	}
+	Handler func(
+		a int,
+		b string,
+	) error
+)
+
+const (
+	First = iota
+	Second
+	_
+	Third, Fourth = 3, 4
+	_, Fifth      = 5, 6
+)
+
+var (
+	Single int
+	_      = fmt.Sprint
+	A, B   = 1, 2
+	Multi,
+	LineVar string
+	Closure = func(x int) int {
+		if x > 0 {
+			return x
+		}
+		return -x
+	}
+	MapLit = map[string]int{
+		"one": 1,
+		"two": 2,
+	}
+)
+
+const SingleConst = "hello"
+var SingleVar = 42
+var _ = TrimSpace
+
+func _() {
+	_ = SingleVar
+}
+`,
+		},
+		{
+			name: "struct interface and func literals in signatures",
+			src: `package sigs
+
+func ParamStruct(x struct {
+	A int
+	B string
+}, y interface {
+	M() error
+}) int {
+	return x.A
+}
+
+func ReturnStruct() struct {
+	A int
+} {
+	return struct {
+		A int
+	}{A: 1}
+}
+
+func ReturnInterface() interface {
+	Close() error
+} {
+	return nil
+}
+
+func ReturnFunc() func(a int) struct {
+	OK bool
+} {
+	return func(a int) struct{ OK bool } {
+		return struct{ OK bool }{OK: a > 0}
+	}
+}
+
+func ReturnParenStruct() (res struct {
+	X int
+}, err error) {
+	return
+}
+
+func GenericConstraint[T interface{ ~int | ~string }](v T) T {
+	return v
+}
+`,
+		},
+		{
+			name: "raw strings interpreted strings runes and comments with braces",
+			src: "package strings\n\n" +
+				"const Raw = `\nfunc Fake() {\n\t}\n`\n\n" +
+				"const Interp = \"{\\\"a\\\": \\\"}\\\"}\"\n\n" +
+				"const RuneOpen = '{'\n" +
+				"const RuneClose = '}'\n\n" +
+				"/*\nfunc CommentedOut() {\n\t}}\n*/\n" +
+				"// func LineComment() {\n" +
+				"func Real() string {\n" +
+				"\ts := `{{{` + \"}}}\" + string('}')\n" +
+				"\t/* }}} */\n" +
+				"\treturn s\n" +
+				"}\n",
+		},
+		{
+			name: "bodyless declarations",
+			src: `package stubs
+
+func SimpleStub(x int) int
+
+func MultilineStub(
+	a int,
+	b string,
+) (
+	c int,
+	err error,
+)
+
+func StructReturnStub() struct {
+	X int
+	Y int
+}
+
+func InterfaceReturnStub() interface {
+	Do()
+}
+
+type T struct{}
+func (t *T) MethodStub(x int)
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rel := "fixture.go"
+			want, wantOK := extractGoSymbolsAST(rel, tc.src)
+			if !wantOK {
+				t.Fatalf("fixture %q failed to parse with extractGoSymbolsAST", tc.name)
+			}
+			got, gotOK := extractGoSymbolsScan(rel, tc.src)
+			if !gotOK {
+				t.Fatalf("extractGoSymbolsScan(%q) returned ok=false, want ok=true", tc.name)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("extractGoSymbolsScan(%q) mismatch:\ngot:  %+v\nwant: %+v", tc.name, got, want)
+			}
+			// Verify routed entrypoints match as well.
+			if gotText := extractSymbols(rel, tc.src); !reflect.DeepEqual(gotText, want) {
+				t.Errorf("extractSymbols(%q) mismatch:\ngot:  %+v\nwant: %+v", tc.name, gotText, want)
+			}
+			lines := strings.Split(tc.src, "\n")
+			if gotLines := extractSymbolsFromLines(rel, lines); !reflect.DeepEqual(gotLines, want) {
+				t.Errorf("extractSymbolsFromLines(%q) mismatch:\ngot:  %+v\nwant: %+v", tc.name, gotLines, want)
+			}
+		})
+	}
+}
+
+func TestExtractGoSymbolsScan_MalformedFallback(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "missing package",
+			src:  "func Orphan() {\n\treturn\n}\n",
+		},
+		{
+			name: "unclosed brace",
+			src:  "package bad\nfunc Broken() {\n\tif true {\n\t}\n",
+		},
+		{
+			name: "unbalanced paren in body",
+			src:  "package bad\nfunc Broken() {\n\tfoo(\n}\n",
+		},
+		{
+			name: "unclosed raw string",
+			src:  "package bad\nconst s = `unterminated\nfunc After() {}\n",
+		},
+		{
+			name: "unclosed block comment",
+			src:  "package bad\n/* unterminated\nfunc After() {}\n",
+		},
+		{
+			name: "import after func",
+			src:  "package bad\nfunc A() {}\nimport \"fmt\"\n",
+		},
+		{
+			name: "stray top-level token",
+			src:  "package bad\n}\nfunc After() {}\n",
+		},
+		{
+			name: "incomplete var assignment",
+			src:  "package bad\nvar x =\nfunc After() {}\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rel := "broken.go"
+			if _, ok := extractGoSymbolsScan(rel, tc.src); ok {
+				t.Errorf("extractGoSymbolsScan(%q) returned ok=true, want ok=false", tc.name)
+			}
+			// Verify fallback path matches legacyExtractSymbolsFromLines.
+			lines := strings.Split(tc.src, "\n")
+			got := extractSymbols(rel, tc.src)
+			want := legacyExtractSymbolsFromLines(rel, lines)
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("fallback extractSymbols(%q) mismatch:\ngot:  %+v\nwant: %+v", tc.name, got, want)
+			}
+		})
 	}
 }
