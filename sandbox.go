@@ -2488,9 +2488,27 @@ func (s *sandbox) revertAll() (int, error) {
 	return reverted, firstErr
 }
 
-// computeNetDiffs produces one clean net diff per modified file (original disk content vs final content).
+const (
+	maxSyntaxCheckWarnings   = 10
+	maxSyntaxCheckFiles      = 20
+	maxSyntaxCheckFileBytes  = 1024 * 1024     // 1 MiB per file
+	maxSyntaxCheckTotalBytes = 2 * 1024 * 1024 // 2 MiB per turn
+)
+
+func isSyntaxCheckEligible(rel string, data []byte) bool {
+	if len(data) == 0 || len(data) > maxSyntaxCheckFileBytes {
+		return false
+	}
+	switch strings.ToLower(filepath.Ext(rel)) {
+	case ".go", ".json":
+		return true
+	default:
+		return false
+	}
+}
+
 func checkEditedFileSyntax(rel string, data []byte) string {
-	if len(data) == 0 || len(data) > 1024*1024 {
+	if len(data) == 0 || len(data) > maxSyntaxCheckFileBytes {
 		return ""
 	}
 	ext := strings.ToLower(filepath.Ext(rel))
@@ -2531,10 +2549,14 @@ func checkEditedFileSyntax(rel string, data []byte) string {
 	}
 }
 
+// computeNetDiffs produces one clean net diff per modified file (original disk content vs final content).
 func (s *sandbox) computeNetDiffs(committedOnly bool) (edited []string, diffs []string) {
 	s.diffBytes = 0
 	s.syntaxWarnings = nil
 	omittedFiles := 0
+	syntaxFilesChecked := 0
+	syntaxBytesChecked := 0
+	syntaxBudgetExhausted := false
 	for _, rel := range s.originalOrder {
 		abs := s.absByRel[rel]
 		if committedOnly && !s.committedOnDisk[abs] {
@@ -2571,9 +2593,18 @@ func (s *sandbox) computeNetDiffs(committedOnly bool) (edited []string, diffs []
 			continue
 		}
 		edited = append(edited, rel)
-		if len(s.syntaxWarnings) < 10 {
-			if warn := checkEditedFileSyntax(rel, curBytes); warn != "" {
-				s.syntaxWarnings = append(s.syntaxWarnings, warn)
+		if s.diffMode != "none" && !syntaxBudgetExhausted &&
+			len(s.syntaxWarnings) < maxSyntaxCheckWarnings &&
+			syntaxFilesChecked < maxSyntaxCheckFiles &&
+			isSyntaxCheckEligible(rel, curBytes) {
+			if syntaxBytesChecked+len(curBytes) > maxSyntaxCheckTotalBytes {
+				syntaxBudgetExhausted = true
+			} else {
+				syntaxFilesChecked++
+				syntaxBytesChecked += len(curBytes)
+				if warn := checkEditedFileSyntax(rel, curBytes); warn != "" {
+					s.syntaxWarnings = append(s.syntaxWarnings, warn)
+				}
 			}
 		}
 		if len(diffs) < 20 {

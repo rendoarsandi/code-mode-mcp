@@ -206,7 +206,7 @@ func toolsList() []map[string]any {
 					"diffMode": map[string]any{
 						"type":        "string",
 						"enum":        []string{"auto", "stat", "compact", "full", "none"},
-						"description": "Controls diff verbosity: 'auto' (default: compact ±3-line unified diff for small edits within inline budget, falling back to stat), 'stat' (one-line +/- summary), 'compact' (up to 20 changed lines ±3 ctx), 'full' (up to 60 changed lines), or 'none'.",
+						"description": "Controls diff verbosity: 'auto' (default: compact ±3-line unified diff for small edits within inline budget, falling back to stat), 'stat' (one-line +/- summary), 'compact' (up to 20 changed lines ±3 ctx), 'full' (up to 60 changed lines), or 'none' (omits diffs and skips post-edit syntax checks for fast bulk refactors).",
 					},
 					"allowShell": map[string]any{
 						"type":        "boolean",
