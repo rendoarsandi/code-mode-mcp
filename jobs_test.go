@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -394,4 +396,303 @@ func BenchmarkRunCodeExecWithRetainedJobs(b *testing.B) {
 			}
 		}
 	})
+}
+
+func BenchmarkHasRunningJobsContentionDuringSpawn(b *testing.B) {
+	dir := b.TempDir()
+	m := newJobManager()
+
+	const numReaders = 7
+	stopCh := make(chan struct{})
+	samples := make([][]int64, numReaders)
+	var readerWG sync.WaitGroup
+	for r := 0; r < numReaders; r++ {
+		readerWG.Add(1)
+		go func(idx int) {
+			defer readerWG.Done()
+			local := make([]int64, 0, 1024)
+			for {
+				select {
+				case <-stopCh:
+					samples[idx] = local
+					return
+				default:
+				}
+				t0 := time.Now()
+				_ = m.HasRunningJobs()
+				local = append(local, time.Since(t0).Nanoseconds())
+				time.Sleep(100 * time.Microsecond)
+			}
+		}(r)
+	}
+
+	sem := make(chan struct{}, maxConcurrentJobs)
+	var reaperWG sync.WaitGroup
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		sem <- struct{}{}
+		job, err := m.Spawn(dir, "true", "")
+		if err != nil {
+			<-sem
+			close(stopCh)
+			readerWG.Wait()
+			reaperWG.Wait()
+			b.Fatalf("spawn %d failed: %v", i, err)
+		}
+		reaperWG.Add(1)
+		go func(j *bgJob) {
+			defer reaperWG.Done()
+			<-j.done
+			<-sem
+		}(job)
+	}
+	b.StopTimer()
+	close(stopCh)
+	readerWG.Wait()
+	reaperWG.Wait()
+
+	var all []int64
+	for _, s := range samples {
+		all = append(all, s...)
+	}
+	if len(all) > 0 {
+		sort.Slice(all, func(i, j int) bool { return all[i] < all[j] })
+		pct := func(p float64) float64 {
+			idx := int(float64(len(all)-1) * p)
+			return float64(all[idx])
+		}
+		b.ReportMetric(pct(0.50), "p50-ns")
+		b.ReportMetric(pct(0.95), "p95-ns")
+		b.ReportMetric(pct(0.99), "p99-ns")
+		b.ReportMetric(float64(all[len(all)-1]), "max-ns")
+		b.ReportMetric(float64(len(all)), "samples")
+	}
+}
+
+func BenchmarkSpawnParallelScaling(b *testing.B) {
+	dir := b.TempDir()
+	for _, workers := range []int{1, 4, 8} {
+		b.Run(fmt.Sprintf("Workers%d", workers), func(b *testing.B) {
+			m := newJobManager()
+			b.StopTimer()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var wg sync.WaitGroup
+				jobs := make([]*bgJob, workers)
+				errs := make([]error, workers)
+				start := make(chan struct{})
+				for w := 0; w < workers; w++ {
+					wg.Add(1)
+					go func(idx int) {
+						defer wg.Done()
+						<-start
+						jobs[idx], errs[idx] = m.Spawn(dir, "true", "")
+					}(w)
+				}
+				b.StartTimer()
+				close(start)
+				wg.Wait()
+				b.StopTimer()
+				for w, err := range errs {
+					if err != nil {
+						b.Fatalf("worker %d spawn failed: %v", w, err)
+					}
+					<-jobs[w].done
+				}
+			}
+		})
+	}
+}
+
+func TestJobManagerSpawnConcurrencyCap(t *testing.T) {
+	m := newJobManager()
+	dir := t.TempDir()
+
+	const totalAttempts = maxConcurrentJobs * 3
+	startCh := make(chan struct{})
+	stopReaders := make(chan struct{})
+
+	// Run concurrent readers while spawns race for slots to verify no races or nil derefs.
+	var readerWG sync.WaitGroup
+	for r := 0; r < 4; r++ {
+		readerWG.Add(1)
+		go func() {
+			defer readerWG.Done()
+			for {
+				select {
+				case <-stopReaders:
+					return
+				default:
+					_ = m.HasRunningJobs()
+					_ = m.RunningSummaries()
+					_ = m.List()
+				}
+			}
+		}()
+	}
+
+	type result struct {
+		job *bgJob
+		err error
+	}
+	results := make([]result, totalAttempts)
+	var spawnWG sync.WaitGroup
+	for i := 0; i < totalAttempts; i++ {
+		spawnWG.Add(1)
+		go func(idx int) {
+			defer spawnWG.Done()
+			<-startCh
+			job, err := m.Spawn(dir, "sleep 10", "")
+			results[idx] = result{job: job, err: err}
+		}(i)
+	}
+
+	close(startCh)
+	spawnWG.Wait()
+	close(stopReaders)
+	readerWG.Wait()
+
+	var succeeded []*bgJob
+	defer func() {
+		for _, j := range succeeded {
+			_, _ = m.Kill(j.id)
+		}
+	}()
+
+	seenIDs := make(map[int]bool, maxConcurrentJobs)
+	capErrors := 0
+	for _, r := range results {
+		if r.err == nil {
+			if r.job == nil {
+				t.Fatalf("expected non-nil job on nil error")
+			}
+			if seenIDs[r.job.id] {
+				t.Fatalf("duplicate job id %d", r.job.id)
+			}
+			seenIDs[r.job.id] = true
+			succeeded = append(succeeded, r.job)
+		} else {
+			if !strings.Contains(r.err.Error(), "background job cap reached") {
+				t.Fatalf("unexpected spawn error: %v", r.err)
+			}
+			capErrors++
+		}
+	}
+
+	if len(succeeded) != maxConcurrentJobs {
+		t.Fatalf("expected exactly %d succeeded spawns, got %d (capErrors=%d)", maxConcurrentJobs, len(succeeded), capErrors)
+	}
+	if capErrors != totalAttempts-maxConcurrentJobs {
+		t.Fatalf("expected %d cap errors, got %d", totalAttempts-maxConcurrentJobs, capErrors)
+	}
+
+	m.mu.Lock()
+	starting := m.starting
+	jobCount := len(m.jobs)
+	m.mu.Unlock()
+	if starting != 0 {
+		t.Fatalf("expected m.starting == 0 after spawns settled, got %d", starting)
+	}
+	if jobCount != maxConcurrentJobs {
+		t.Fatalf("expected %d jobs in map, got %d", maxConcurrentJobs, jobCount)
+	}
+	if !m.HasRunningJobs() {
+		t.Fatalf("expected HasRunningJobs() == true while %d jobs are running", maxConcurrentJobs)
+	}
+	if running := m.RunningSummaries(); len(running) != maxConcurrentJobs {
+		t.Fatalf("expected %d RunningSummaries, got %d", maxConcurrentJobs, len(running))
+	}
+
+	for _, j := range succeeded {
+		if _, err := m.Kill(j.id); err != nil {
+			t.Fatalf("kill job %d: %v", j.id, err)
+		}
+	}
+	if m.HasRunningJobs() {
+		t.Fatalf("expected HasRunningJobs() == false after killing all jobs")
+	}
+}
+
+func TestJobManagerSpawnStartFailureReleasesSlot(t *testing.T) {
+	m := newJobManager()
+	validDir := t.TempDir()
+	missingDir := filepath.Join(validDir, "does-not-exist")
+
+	// 1. Single failed Spawn releases m.starting and leaves m.jobs empty.
+	job, err := m.Spawn(missingDir, "true", "")
+	if err == nil {
+		_, _ = m.Kill(job.id)
+		t.Fatalf("expected error for invalid cwd, got nil")
+	}
+	if !strings.Contains(err.Error(), "failed to start job:") {
+		t.Fatalf("expected wrapped start error, got: %v", err)
+	}
+
+	m.mu.Lock()
+	starting := m.starting
+	jobCount := len(m.jobs)
+	m.mu.Unlock()
+	if starting != 0 {
+		t.Fatalf("expected m.starting == 0 after failed start, got %d", starting)
+	}
+	if jobCount != 0 {
+		t.Fatalf("expected empty m.jobs after failed start, got %d entries", jobCount)
+	}
+	if m.HasRunningJobs() {
+		t.Fatalf("expected HasRunningJobs() == false after failed start")
+	}
+	if got := m.List(); len(got) != 0 {
+		t.Fatalf("expected empty List() after failed start, got %+v", got)
+	}
+	if got := m.RunningSummaries(); got != nil {
+		t.Fatalf("expected nil RunningSummaries() after failed start, got %+v", got)
+	}
+
+	// 2. When maxConcurrentJobs-1 jobs are running, a failed Spawn releases its reserved slot
+	// so a subsequent valid Spawn succeeds.
+	running := make([]*bgJob, 0, maxConcurrentJobs)
+	defer func() {
+		for _, j := range running {
+			_, _ = m.Kill(j.id)
+		}
+	}()
+	for i := 0; i < maxConcurrentJobs-1; i++ {
+		j, err := m.Spawn(validDir, "sleep 10", "")
+		if err != nil {
+			t.Fatalf("spawn filler job %d: %v", i, err)
+		}
+		running = append(running, j)
+	}
+
+	if _, err := m.Spawn(missingDir, "true", ""); err == nil {
+		t.Fatalf("expected failed start for missingDir")
+	}
+
+	lastJob, err := m.Spawn(validDir, "sleep 10", "")
+	if err != nil {
+		t.Fatalf("expected valid Spawn to succeed after failed start released slot, got: %v", err)
+	}
+	running = append(running, lastJob)
+
+	m.mu.Lock()
+	starting = m.starting
+	m.mu.Unlock()
+	if starting != 0 {
+		t.Fatalf("expected m.starting == 0, got %d", starting)
+	}
+
+	// 3. Direct check that HasRunningJobs returns true when m.starting > 0.
+	m2 := newJobManager()
+	m2.mu.Lock()
+	m2.starting = 1
+	m2.mu.Unlock()
+	if !m2.HasRunningJobs() {
+		t.Fatalf("expected HasRunningJobs() == true when m.starting > 0")
+	}
+	m2.mu.Lock()
+	m2.starting = 0
+	m2.mu.Unlock()
+	if m2.HasRunningJobs() {
+		t.Fatalf("expected HasRunningJobs() == false when m.starting == 0 and no jobs running")
+	}
 }
