@@ -1662,6 +1662,212 @@ func TestFormatReadSmartOutlineBudgetBoundaries(t *testing.T) {
 	})
 }
 
+func TestReadSmartStrconvFormattingParity(t *testing.T) {
+	refFormatNumberedLines := func(lines []string, startLine int) string {
+		if len(lines) == 0 {
+			return ""
+		}
+		var b strings.Builder
+		for i, l := range lines {
+			fmt.Fprintf(&b, "%4d: %s\n", startLine+i, l)
+		}
+		return strings.TrimSuffix(b.String(), "\n")
+	}
+
+	refAppendBounded := func(b *strings.Builder, lines []string, startLine, maxBytes int) {
+		for i, line := range lines {
+			lineStr := fmt.Sprintf("%4d: %s\n", startLine+i, line)
+			if maxBytes > 0 && b.Len()+len(lineStr) > maxBytes {
+				break
+			}
+			b.WriteString(lineStr)
+		}
+	}
+
+	t.Run("formatNumberedLines_1_to_6_digits", func(t *testing.T) {
+		if got := formatNumberedLines(nil, 1); got != "" {
+			t.Fatalf("formatNumberedLines(nil, 1) = %q, want empty", got)
+		}
+		if got := formatNumberedLines([]string{}, 1); got != "" {
+			t.Fatalf("formatNumberedLines([], 1) = %q, want empty", got)
+		}
+		if got := formatNumberedLines([]string{""}, 1); got != "   1: " {
+			t.Fatalf("formatNumberedLines([\"\"], 1) = %q, want %q", got, "   1: ")
+		}
+
+		sampleLines := []string{"first", "", "third\twith\ttabs", "fourth — unicode", "fifth"}
+		startLines := []int{1, 8, 9, 10, 98, 99, 100, 998, 999, 1000, 9998, 9999, 10000, 99998, 99999, 100000, 123456}
+		for _, start := range startLines {
+			got := formatNumberedLines(sampleLines, start)
+			want := refFormatNumberedLines(sampleLines, start)
+			if got != want {
+				t.Fatalf("formatNumberedLines(start=%d) mismatch:\ngot:\n%q\nwant:\n%q", start, got, want)
+			}
+
+			var b strings.Builder
+			b.WriteString("HEADER\n")
+			appendNumberedLines(&b, sampleLines, start)
+			if b.String() != "HEADER\n"+want {
+				t.Fatalf("appendNumberedLines(start=%d) mismatch:\ngot:\n%q\nwant:\n%q", start, b.String(), "HEADER\n"+want)
+			}
+		}
+	})
+
+	t.Run("appendBoundedNumberedLinesAt_limits", func(t *testing.T) {
+		sampleLines := []string{"alpha", "beta-line", "gamma", "delta-line", "epsilon"}
+		startLines := []int{1, 998, 9998, 99998, 123456}
+		for _, start := range startLines {
+			firstLine := fmt.Sprintf("%4d: %s\n", start, sampleLines[0])
+			secondLine := fmt.Sprintf("%4d: %s\n", start+1, sampleLines[1])
+			thirdLine := fmt.Sprintf("%4d: %s\n", start+2, sampleLines[2])
+
+			// Test with and without pre-existing prefix in the builder.
+			for _, prefix := range []string{"", "--- head ---\n"} {
+				pLen := len(prefix)
+				limits := []int{
+					-1,
+					0,
+					pLen,
+					pLen + len(firstLine) - 1,
+					pLen + len(firstLine),
+					pLen + len(firstLine) + len(secondLine) - 1,
+					pLen + len(firstLine) + len(secondLine),
+					pLen + len(firstLine) + len(secondLine) + len(thirdLine) - 1,
+					pLen + len(firstLine) + len(secondLine) + len(thirdLine),
+					pLen + 1000,
+				}
+				for _, maxBytes := range limits {
+					var gotB, wantB strings.Builder
+					gotB.WriteString(prefix)
+					wantB.WriteString(prefix)
+					appendBoundedNumberedLinesAt(&gotB, sampleLines, start, maxBytes)
+					refAppendBounded(&wantB, sampleLines, start, maxBytes)
+					if gotB.String() != wantB.String() {
+						t.Fatalf("appendBoundedNumberedLinesAt(start=%d, prefix=%q, maxBytes=%d) mismatch:\ngot:\n%q\nwant:\n%q",
+							start, prefix, maxBytes, gotB.String(), wantB.String())
+					}
+					// Explicitly verify zero bytes written when first line exceeds maxBytes.
+					if maxBytes > 0 && maxBytes < pLen+len(firstLine) && gotB.Len() != pLen {
+						t.Fatalf("expected zero bytes written when first line exceeds maxBytes=%d (prefix=%d), got len=%d",
+							maxBytes, pLen, gotB.Len())
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("formatReadSmartOutlineWithSymbols_parity_and_truncation", func(t *testing.T) {
+		lines := []string{
+			"package demo",
+			"func Alpha(x int) int { return x }",
+			"type Server struct{}",
+			"func (s *Server) Handle(w, r any) {}",
+			"func Beta() {}",
+		}
+		text := strings.Join(lines, "\n")
+		syms := []symbolInfo{
+			{Kind: "func", Name: "Alpha", Signature: "(x int) int", Line: 2, EndLine: 9},
+			{Kind: "type", Name: "Server", Line: 10, EndLine: 99},
+			{Kind: "method", Receiver: "*Server", Name: "Handle", Signature: "(w, r any)", Line: 100, EndLine: 9999},
+			{Kind: "func", Name: "Beta", Signature: "()", Line: 10000, EndLine: 123456},
+			{Kind: "func", Name: "Gamma", Signature: "(a, b string) error", Line: 123457, EndLine: 200000},
+		}
+
+		refOutlineWithSymbols := func(rel string, lines []string, syms []symbolInfo, byteSize, share int, opts readSmartOptions) string {
+			var b strings.Builder
+			fmt.Fprintf(&b, "=== %s (%d lines, %d bytes) [outline — use fs.readFn/fs.readLines] ===\n", rel, len(lines), byteSize)
+			symLimit := (share * 60) / 100
+			if symLimit < b.Len()+120 {
+				symLimit = share
+			}
+			fmt.Fprintf(&b, "symbols (%d):\n", len(syms))
+			written := 0
+			for _, sym := range syms {
+				display := sym.Name + sym.Signature
+				if sym.Receiver != "" {
+					display = sym.Receiver + "." + sym.Name
+				}
+				line := fmt.Sprintf("  %s %s (%d-%d)\n", sym.Kind, display, sym.Line, sym.EndLine)
+				if b.Len()+len(line) > symLimit && written > 0 {
+					fmt.Fprintf(&b, "  ... (+%d more symbols)\n", len(syms)-written)
+					break
+				}
+				b.WriteString(line)
+				written++
+			}
+			if opts.HeadLines > 0 && share-b.Len() >= 120 {
+				headEnd := min(opts.HeadLines, len(lines))
+				fmt.Fprintf(&b, "--- head (1..%d) ---\n", headEnd)
+				refAppendBounded(&b, lines[:headEnd], 1, share)
+			}
+			return b.String()
+		}
+
+		opts := readSmartOptions{HeadLines: 3, TailLines: 2, Symbols: true}
+		// Cover very tight shares (truncation after 1st symbol), exact symbol boundaries, and generous shares.
+		shares := []int{50, 120, 150, 180, 210, 240, 270, 300, 360, 450, 600, 1200}
+		for _, share := range shares {
+			got := formatReadSmartOutlineWithSymbols("demo.go", text, lines, syms, true, len(text), share, opts)
+			want := refOutlineWithSymbols("demo.go", lines, syms, len(text), share, opts)
+			if got != want {
+				t.Fatalf("formatReadSmartOutlineWithSymbols(share=%d) mismatch:\ngot:\n%s\nwant:\n%s", share, got, want)
+			}
+		}
+	})
+}
+
+func TestReadSmartStrconvFormattingAllocs(t *testing.T) {
+	lines := make([]string, 200)
+	for i := range lines {
+		lines[i] = "func exampleHandler(ctx context.Context) error { return nil }"
+	}
+
+	if allocs := testing.AllocsPerRun(50, func() {
+		var b strings.Builder
+		b.Grow(32 * 1024)
+		appendNumberedLines(&b, lines, 1)
+	}); allocs > 1 {
+		t.Fatalf("appendNumberedLines into pre-grown builder allocated %.1f times, want <= 1", allocs)
+	}
+
+	if allocs := testing.AllocsPerRun(50, func() {
+		var b strings.Builder
+		b.Grow(32 * 1024)
+		appendBoundedNumberedLinesAt(&b, lines, 9990, 16*1024)
+	}); allocs > 1 {
+		t.Fatalf("appendBoundedNumberedLinesAt into pre-grown builder allocated %.1f times, want <= 1", allocs)
+	}
+
+	if allocs := testing.AllocsPerRun(50, func() {
+		_ = formatNumberedLines(lines, 1)
+	}); allocs > 1 {
+		t.Fatalf("formatNumberedLines(start=1) allocated %.1f times, want <= 1", allocs)
+	}
+
+	if allocs := testing.AllocsPerRun(50, func() {
+		_ = formatNumberedLines(lines, 9995)
+	}); allocs > 1 {
+		t.Fatalf("formatNumberedLines(start=9995) allocated %.1f times, want <= 1", allocs)
+	}
+
+	syms := make([]symbolInfo, 80)
+	for i := range syms {
+		syms[i] = symbolInfo{
+			Kind:      "func",
+			Name:      "Handler",
+			Signature: "(ctx context.Context) error",
+			Line:      i*10 + 1,
+			EndLine:   i*10 + 8,
+		}
+	}
+	opts := readSmartOptions{HeadLines: 30, TailLines: 15, Symbols: true}
+	if allocs := testing.AllocsPerRun(50, func() {
+		_ = formatReadSmartOutlineWithSymbols("demo.go", "", lines, syms, true, 12000, 4000, opts)
+	}); allocs > 20 {
+		t.Fatalf("formatReadSmartOutlineWithSymbols allocated %.1f times, want <= 20", allocs)
+	}
+}
+
 func BenchmarkFormatReadSmart(b *testing.B) {
 	dir := b.TempDir()
 	realRoot, err := filepath.EvalSymlinks(dir)
