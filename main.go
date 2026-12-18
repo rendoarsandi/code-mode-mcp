@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -426,7 +427,67 @@ func setConfiguredRoot(dir string) {
 	serverDefaultCwdMu.Unlock()
 }
 
+type toolCallParams struct {
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments"`
+}
+
+type rpcJob struct {
+	req           rpcRequest
+	toolParams    toolCallParams
+	hasToolParams bool
+	toolParamsErr error
+}
+
+// rawSlice borrows the underlying byte slice from json.Unmarshal without copying.
+// Callers must ensure it does not outlive the input buffer.
+type rawSlice []byte
+
+func (r *rawSlice) UnmarshalJSON(data []byte) error {
+	*r = data
+	return nil
+}
+
+type wireRPCRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  rawSlice        `json:"params,omitempty"`
+}
+
+func decodeRPCJob(line []byte) (rpcJob, bool, error) {
+	var wire wireRPCRequest
+	if err := json.Unmarshal(line, &wire); err != nil {
+		return rpcJob{}, false, err
+	}
+	job := rpcJob{
+		req: rpcRequest{
+			JSONRPC: wire.JSONRPC,
+			ID:      wire.ID,
+			Method:  wire.Method,
+		},
+	}
+	if wire.Method == "tools/call" {
+		if err := json.Unmarshal(wire.Params, &job.toolParams); err != nil {
+			job.toolParamsErr = err
+			return job, false, nil
+		}
+		job.hasToolParams = true
+		dispatch := job.toolParams.Name == "code_read" || job.toolParams.Name == "code_exec"
+		return job, dispatch, nil
+	}
+	if len(wire.Params) > 0 {
+		job.req.Params = bytes.Clone(wire.Params)
+	}
+	return job, false, nil
+}
+
 func handleRPC(req rpcRequest) *rpcResponse {
+	return handleRPCJob(rpcJob{req: req})
+}
+
+func handleRPCJob(job rpcJob) *rpcResponse {
+	req := job.req
 	switch req.Method {
 	case "initialize":
 		return &rpcResponse{
@@ -455,12 +516,14 @@ func handleRPC(req rpcRequest) *rpcResponse {
 			Result:  map[string]any{"tools": toolsList()},
 		}
 	case "tools/call":
-		var params struct {
-			Name      string          `json:"name"`
-			Arguments json.RawMessage `json:"arguments"`
+		if job.toolParamsErr != nil {
+			return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "invalid params: " + job.toolParamsErr.Error()}}
 		}
-		if err := json.Unmarshal(req.Params, &params); err != nil {
-			return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "invalid params: " + err.Error()}}
+		params := job.toolParams
+		if !job.hasToolParams {
+			if err := json.Unmarshal(req.Params, &params); err != nil {
+				return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "invalid params: " + err.Error()}}
+			}
 		}
 		switch params.Name {
 		case "code_api":
@@ -531,54 +594,155 @@ func handleRPC(req rpcRequest) *rpcResponse {
 }
 
 type syncResponseWriter struct {
-	mu     sync.Mutex
-	enc    *json.Encoder
-	err    error
-	stopCh chan struct{}
-	closed bool
+	mu      sync.Mutex
+	w       io.Writer
+	errPtr  atomic.Pointer[error]
+	stopCh  chan struct{}
+	closed  bool
+	onError func()
 }
 
 func newSyncResponseWriter(w io.Writer) *syncResponseWriter {
 	return &syncResponseWriter{
-		enc:    json.NewEncoder(w),
+		w:      w,
 		stopCh: make(chan struct{}),
 	}
 }
 
 func (sw *syncResponseWriter) Write(v any) error {
-	sw.mu.Lock()
-	defer sw.mu.Unlock()
-	if sw.err != nil {
-		return sw.err
-	}
-	if err := sw.enc.Encode(v); err != nil {
-		sw.err = err
-		if !sw.closed {
-			sw.closed = true
-			close(sw.stopCh)
-		}
+	if err := sw.Err(); err != nil {
 		return err
+	}
+	data, err := json.Marshal(v)
+	if err != nil {
+		return sw.recordError(err)
+	}
+	data = append(data, '\n')
+
+	sw.mu.Lock()
+	if existing := sw.Err(); existing != nil {
+		sw.mu.Unlock()
+		return existing
+	}
+	_, writeErr := sw.w.Write(data)
+	if writeErr == nil {
+		sw.mu.Unlock()
+		return nil
+	}
+	recorded, first := sw.recordErrorLocked(writeErr)
+	onError := sw.onError
+	sw.mu.Unlock()
+	if first && onError != nil {
+		onError()
+	}
+	return recorded
+}
+
+func (sw *syncResponseWriter) recordError(err error) error {
+	sw.mu.Lock()
+	recorded, first := sw.recordErrorLocked(err)
+	onError := sw.onError
+	sw.mu.Unlock()
+	if first && onError != nil {
+		onError()
+	}
+	return recorded
+}
+
+func (sw *syncResponseWriter) recordErrorLocked(err error) (error, bool) {
+	if existing := sw.Err(); existing != nil {
+		return existing, false
+	}
+	e := err
+	sw.errPtr.Store(&e)
+	if !sw.closed {
+		sw.closed = true
+		close(sw.stopCh)
+	}
+	return err, true
+}
+
+func (sw *syncResponseWriter) Err() error {
+	if p := sw.errPtr.Load(); p != nil {
+		return *p
 	}
 	return nil
 }
 
-func (sw *syncResponseWriter) Err() error {
-	sw.mu.Lock()
-	defer sw.mu.Unlock()
-	return sw.err
+type rpcJobQueue struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	buf     []rpcJob
+	head    int
+	count   int
+	closed  bool
+	aborted bool
 }
 
-func shouldDispatchToWorker(req rpcRequest) bool {
-	if req.Method != "tools/call" {
+func stdioQueueCapacity(workers int) int {
+	if workers < 1 {
+		workers = defaultStdioWorkers
+	}
+	return max(64, workers*8)
+}
+
+func newRPCJobQueue(capacity int) *rpcJobQueue {
+	if capacity < 1 {
+		capacity = 64
+	}
+	q := &rpcJobQueue{
+		buf: make([]rpcJob, capacity),
+	}
+	q.cond = sync.NewCond(&q.mu)
+	return q
+}
+
+func (q *rpcJobQueue) TryPush(job rpcJob) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed || q.aborted || q.count == len(q.buf) {
 		return false
 	}
-	var params struct {
-		Name string `json:"name"`
+	tail := (q.head + q.count) % len(q.buf)
+	q.buf[tail] = job
+	q.count++
+	q.cond.Signal()
+	return true
+}
+
+func (q *rpcJobQueue) Pop() (rpcJob, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for q.count == 0 && !q.closed && !q.aborted {
+		q.cond.Wait()
 	}
-	if err := json.Unmarshal(req.Params, &params); err != nil {
-		return false
+	if q.aborted || q.count == 0 {
+		return rpcJob{}, false
 	}
-	return params.Name == "code_read" || params.Name == "code_exec"
+	job := q.buf[q.head]
+	q.buf[q.head] = rpcJob{}
+	q.head = (q.head + 1) % len(q.buf)
+	q.count--
+	return job, true
+}
+
+func (q *rpcJobQueue) Close() {
+	q.mu.Lock()
+	q.closed = true
+	q.cond.Broadcast()
+	q.mu.Unlock()
+}
+
+func (q *rpcJobQueue) Abort() {
+	q.mu.Lock()
+	if !q.aborted {
+		q.aborted = true
+		clear(q.buf)
+		q.head = 0
+		q.count = 0
+		q.cond.Broadcast()
+	}
+	q.mu.Unlock()
 }
 
 func resolveStdioWorkers(flagVal int, flagSet bool, envVal string) (int, error) {
@@ -609,37 +773,44 @@ func serveStdioWithWorkers(r io.Reader, w io.Writer, workers int) error {
 	}
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	queue := newRPCJobQueue(stdioQueueCapacity(workers))
 	sw := newSyncResponseWriter(w)
+	sw.onError = queue.Abort
 
-	workCh := make(chan rpcRequest, workers)
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for range workers {
 		go func() {
 			defer wg.Done()
-			for req := range workCh {
-				if sw.Err() != nil {
-					continue
+			for {
+				job, ok := queue.Pop()
+				if !ok {
+					return
 				}
-				if resp := handleRPC(req); resp != nil {
-					_ = sw.Write(resp)
+				if sw.Err() != nil {
+					queue.Abort()
+					return
+				}
+				if resp := handleRPCJob(job); resp != nil {
+					if err := sw.Write(resp); err != nil {
+						return
+					}
 				}
 			}
 		}()
 	}
 
-scanLoop:
 	for sw.Err() == nil && scanner.Scan() {
 		if sw.Err() != nil {
 			break
 		}
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
 			continue
 		}
-		var req rpcRequest
-		if err := json.Unmarshal([]byte(line), &req); err != nil {
-			if writeErr := sw.Write(rpcResponse{
+		job, dispatch, err := decodeRPCJob(line)
+		if err != nil {
+			if writeErr := sw.Write(&rpcResponse{
 				JSONRPC: "2.0",
 				Error:   &rpcError{Code: -32700, Message: "parse error: " + err.Error()},
 			}); writeErr != nil {
@@ -647,22 +818,33 @@ scanLoop:
 			}
 			continue
 		}
-		if shouldDispatchToWorker(req) {
-			select {
-			case workCh <- req:
-			case <-sw.stopCh:
-				break scanLoop
+		if dispatch {
+			if !queue.TryPush(job) {
+				if sw.Err() != nil {
+					break
+				}
+				if writeErr := sw.Write(&rpcResponse{
+					JSONRPC: "2.0",
+					ID:      job.req.ID,
+					Error:   &rpcError{Code: -32000, Message: "server busy: worker queue full"},
+				}); writeErr != nil {
+					break
+				}
 			}
 			continue
 		}
-		if resp := handleRPC(req); resp != nil {
+		if resp := handleRPCJob(job); resp != nil {
 			if err := sw.Write(resp); err != nil {
 				break
 			}
 		}
 	}
 
-	close(workCh)
+	if sw.Err() != nil {
+		queue.Abort()
+	} else {
+		queue.Close()
+	}
 	wg.Wait()
 	if err := sw.Err(); err != nil {
 		return err

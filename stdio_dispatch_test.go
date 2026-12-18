@@ -559,3 +559,305 @@ func BenchmarkStdioBatch4x150ms(b *testing.B) {
 	}
 	b.ReportMetric(totalWallMs/float64(b.N), "batch_wall_ms/op")
 }
+
+func TestStdioPingDoesNotStallBehindMultipleSlowRequestsWithOneWorker(t *testing.T) {
+	t.Cleanup(func() { setServerDefaultCwd("") })
+	tmp := t.TempDir()
+
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srvDone := make(chan error, 1)
+	go func() {
+		err := serveStdioWithWorkers(inR, outW, 1)
+		_ = outW.Close()
+		srvDone <- err
+	}()
+
+	// Send 3 slow code_exec requests to a 1-worker pool so 1 runs and 2 sit in the bounded queue.
+	for id := 1; id <= 3; id++ {
+		req := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"code_exec","arguments":{"cwd":%s,"code":"sh.run('sleep 0.15'); print('slow-%d')"}}}`+"\n", id, mustJSON(tmp), id)
+		if _, err := inW.WriteString(req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(20 * time.Millisecond)
+
+	tPing := time.Now()
+	if _, err := inW.WriteString(`{"jsonrpc":"2.0","id":4,"method":"ping"}` + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = inW.Close()
+
+	var order []string
+	var pingDur time.Duration
+	rawByID := make(map[string]string)
+
+	scanner := bufio.NewScanner(outR)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		line := scanner.Text()
+		var resp rpcResponse
+		if err := json.Unmarshal([]byte(line), &resp); err != nil {
+			t.Fatalf("invalid json: %v", err)
+		}
+		id := string(resp.ID)
+		order = append(order, id)
+		rawByID[id] = line
+		if id == "4" {
+			pingDur = time.Since(tPing)
+		}
+	}
+	_ = outR.Close()
+	_ = inR.Close()
+	if err := <-srvDone; err != nil {
+		t.Fatalf("serveStdioWithWorkers error: %v", err)
+	}
+
+	if len(order) != 4 {
+		t.Fatalf("expected 4 responses, got %d (%v)", len(order), order)
+	}
+	if order[0] != "4" {
+		t.Fatalf("expected ping (id=4) to complete first ahead of 3 slow requests, got order %v (pingDur=%v)", order, pingDur)
+	}
+	if pingDur >= 20*time.Millisecond {
+		t.Fatalf("expected ping to complete under 20ms, got %v", pingDur)
+	}
+	for id := 1; id <= 3; id++ {
+		line := rawByID[strconv.Itoa(id)]
+		if strings.Contains(line, `"isError":true`) || !strings.Contains(line, fmt.Sprintf("slow-%d", id)) {
+			t.Fatalf("unexpected response for slow id=%d: %s", id, line)
+		}
+	}
+}
+
+type blockingWriter struct {
+	delay   time.Duration
+	started chan struct{}
+	err     error
+	mu      sync.Mutex
+	calls   int
+}
+
+func (bw *blockingWriter) Write(p []byte) (int, error) {
+	bw.mu.Lock()
+	bw.calls++
+	callNum := bw.calls
+	bw.mu.Unlock()
+	if callNum == 1 && bw.started != nil {
+		close(bw.started)
+	}
+	time.Sleep(bw.delay)
+	if bw.err != nil {
+		return 0, bw.err
+	}
+	return len(p), nil
+}
+
+func TestSyncResponseWriterErrLockFreeDuringSlowWrite(t *testing.T) {
+	bw := &blockingWriter{
+		delay:   80 * time.Millisecond,
+		started: make(chan struct{}),
+	}
+	sw := newSyncResponseWriter(bw)
+
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- sw.Write(&rpcResponse{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("1"),
+			Result:  map[string]any{"ok": true},
+		})
+	}()
+
+	<-bw.started
+	t0 := time.Now()
+	err := sw.Err()
+	dur := time.Since(t0)
+
+	if err != nil {
+		t.Fatalf("expected nil Err() during in-flight write, got %v", err)
+	}
+	if dur >= 1*time.Millisecond {
+		t.Fatalf("expected lock-free Err() under 1ms during 80ms write, got %v", dur)
+	}
+	if writeErr := <-writeDone; writeErr != nil {
+		t.Fatalf("unexpected write error: %v", writeErr)
+	}
+
+	// Verify fatal error is stored atomically and subsequent writes do not hit the underlying writer.
+	errBoom := errors.New("broken pipe")
+	bwErr := &blockingWriter{
+		delay:   80 * time.Millisecond,
+		started: make(chan struct{}),
+		err:     errBoom,
+	}
+	swErr := newSyncResponseWriter(bwErr)
+	writeDone2 := make(chan error, 1)
+	go func() {
+		writeDone2 <- swErr.Write(&rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("2"), Result: map[string]any{}})
+	}()
+
+	<-bwErr.started
+	t1 := time.Now()
+	_ = swErr.Err()
+	if dur2 := time.Since(t1); dur2 >= 1*time.Millisecond {
+		t.Fatalf("expected lock-free Err() under 1ms during failing 80ms write, got %v", dur2)
+	}
+	if got := <-writeDone2; !errors.Is(got, errBoom) {
+		t.Fatalf("expected %v, got %v", errBoom, got)
+	}
+	if got := swErr.Err(); !errors.Is(got, errBoom) {
+		t.Fatalf("expected stored %v from Err(), got %v", errBoom, got)
+	}
+	if got := swErr.Write(&rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("3"), Result: map[string]any{}}); !errors.Is(got, errBoom) {
+		t.Fatalf("expected subsequent Write to return %v, got %v", errBoom, got)
+	}
+	bwErr.mu.Lock()
+	calls := bwErr.calls
+	bwErr.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("expected underlying writer to be called once, got %d", calls)
+	}
+}
+
+func TestStdioBoundedQueueOverflowReturnsBusyWithoutStallingPing(t *testing.T) {
+	t.Cleanup(func() { setServerDefaultCwd("") })
+	tmp := t.TempDir()
+
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srvDone := make(chan error, 1)
+	go func() {
+		err := serveStdioWithWorkers(inR, outW, 1)
+		_ = outW.Close()
+		srvDone <- err
+	}()
+
+	// 1. Occupy the single worker with a slow code_exec.
+	slowReq := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_exec","arguments":{"cwd":%s,"code":"sh.run('sleep 0.2'); print('slow-1')"}}}`+"\n", mustJSON(tmp))
+	if _, err := inW.WriteString(slowReq); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(25 * time.Millisecond)
+
+	// 2. Fill the entire bounded queue (capacity = stdioQueueCapacity(1)).
+	qCap := stdioQueueCapacity(1)
+	var batch strings.Builder
+	for i := 0; i < qCap; i++ {
+		id := 2 + i
+		fmt.Fprintf(&batch, `{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"code_exec","arguments":{"cwd":%s,"code":"print('q-%d')"}}}`+"\n", id, mustJSON(tmp), id)
+	}
+	// 3. Exceed the bounded queue by 1 request, then immediately send ping.
+	overflowID := 2 + qCap
+	pingID := overflowID + 1
+	fmt.Fprintf(&batch, `{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"code_exec","arguments":{"cwd":%s,"code":"print('overflow')"}}}`+"\n", overflowID, mustJSON(tmp))
+
+	if _, err := inW.WriteString(batch.String()); err != nil {
+		t.Fatal(err)
+	}
+
+	tPing := time.Now()
+	if _, err := fmt.Fprintf(inW, `{"jsonrpc":"2.0","id":%d,"method":"ping"}`+"\n", pingID); err != nil {
+		t.Fatal(err)
+	}
+	_ = inW.Close()
+
+	var (
+		seen         int
+		overflowResp *rpcResponse
+		pingResp     *rpcResponse
+		pingDur      time.Duration
+	)
+	overflowIDStr := strconv.Itoa(overflowID)
+	pingIDStr := strconv.Itoa(pingID)
+
+	scanner := bufio.NewScanner(outR)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		var resp rpcResponse
+		if err := json.Unmarshal(scanner.Bytes(), &resp); err != nil {
+			t.Fatalf("invalid json: %v", err)
+		}
+		seen++
+		switch string(resp.ID) {
+		case overflowIDStr:
+			r := resp
+			overflowResp = &r
+		case pingIDStr:
+			r := resp
+			pingResp = &r
+			pingDur = time.Since(tPing)
+		}
+	}
+	_ = outR.Close()
+	_ = inR.Close()
+	if err := <-srvDone; err != nil {
+		t.Fatalf("serveStdioWithWorkers error: %v", err)
+	}
+
+	wantTotal := 1 + qCap + 2
+	if seen != wantTotal {
+		t.Fatalf("expected %d responses (1 slow + %d queued + 1 busy + 1 ping), got %d", wantTotal, qCap, seen)
+	}
+	if overflowResp == nil || overflowResp.Error == nil {
+		t.Fatalf("expected -32000 busy error for overflow id=%d, got %+v", overflowID, overflowResp)
+	}
+	if overflowResp.Error.Code != -32000 {
+		t.Fatalf("expected error code -32000 for overflow request, got %d (%s)", overflowResp.Error.Code, overflowResp.Error.Message)
+	}
+	if pingResp == nil || pingResp.Error != nil {
+		t.Fatalf("expected successful ping response for id=%d, got %+v", pingID, pingResp)
+	}
+	if pingDur >= 20*time.Millisecond {
+		t.Fatalf("expected ping to complete under 20ms despite full queue, got %v", pingDur)
+	}
+}
+
+func benchmarkStdioDecodeAndRoute(b *testing.B, payloadBytes int) {
+	codePayload := strings.Repeat("x", payloadBytes)
+	line := []byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_exec","arguments":{"code":%s}}}`+"\n", mustJSON(codePayload)))
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(line)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		trimmed := bytes.TrimSpace(line)
+		job, dispatch, err := decodeRPCJob(trimmed)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if !dispatch {
+			b.Fatal("expected dispatch=true")
+		}
+		var execReq ExecRequest
+		if err := json.Unmarshal(job.toolParams.Arguments, &execReq); err != nil {
+			b.Fatal(err)
+		}
+		if len(execReq.Code) != payloadBytes {
+			b.Fatalf("unexpected code length: %d", len(execReq.Code))
+		}
+	}
+}
+
+func BenchmarkStdioDecodeAndRoute_64KB(b *testing.B) {
+	benchmarkStdioDecodeAndRoute(b, 64*1024)
+}
+
+func BenchmarkStdioDecodeAndRoute_512KB(b *testing.B) {
+	benchmarkStdioDecodeAndRoute(b, 512*1024)
+}
+
