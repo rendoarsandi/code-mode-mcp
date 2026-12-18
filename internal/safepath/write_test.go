@@ -194,3 +194,112 @@ func TestWriteRegularFileContained(t *testing.T) {
 		}
 	})
 }
+
+func TestWriteCommonHelpers(t *testing.T) {
+	base := t.TempDir()
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("Root.Path handles nil and non-nil root", func(t *testing.T) {
+		var nilRoot *Root
+		if got := nilRoot.Path(); got != "" {
+			t.Fatalf("nilRoot.Path() = %q, want empty", got)
+		}
+		root, err := OpenRoot(realBase)
+		if err != nil {
+			t.Fatalf("OpenRoot: %v", err)
+		}
+		defer root.Close()
+		if got := root.Path(); got != realBase {
+			t.Fatalf("root.Path() = %q, want %q", got, realBase)
+		}
+	})
+
+	t.Run("WriteRegularFileContained and RemoveFileContained round-trip", func(t *testing.T) {
+		target := filepath.Join(realBase, "sub", "wrapped.txt")
+		created, err := WriteRegularFileContained(realBase, target, []byte("hello"), 0o644)
+		if err != nil {
+			t.Fatalf("WriteRegularFileContained: %v", err)
+		}
+		if !created {
+			t.Fatalf("expected createdParents=true")
+		}
+		got, err := os.ReadFile(target)
+		if err != nil || string(got) != "hello" {
+			t.Fatalf("got %q err=%v, want %q", string(got), err, "hello")
+		}
+		if err := RemoveFileContained(realBase, target); err != nil {
+			t.Fatalf("RemoveFileContained: %v", err)
+		}
+		if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected file removed, stat err=%v", err)
+		}
+	})
+
+	t.Run("splitContainedPath validates containment and root directory target", func(t *testing.T) {
+		dirs, leaf, err := splitContainedPath(realBase, filepath.Join(realBase, "a", "b", "c.txt"))
+		if err != nil {
+			t.Fatalf("splitContainedPath: %v", err)
+		}
+		if len(dirs) != 2 || dirs[0] != "a" || dirs[1] != "b" || leaf != "c.txt" {
+			t.Fatalf("got dirs=%v leaf=%q", dirs, leaf)
+		}
+		if _, _, err := splitContainedPath(realBase, realBase); err == nil || !strings.Contains(err.Error(), "is a directory") {
+			t.Fatalf("expected is a directory error for root target, got %v", err)
+		}
+		if _, _, err := splitContainedPath(realBase, filepath.Dir(realBase)); err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+			t.Fatalf("expected escapes workspace root error, got %v", err)
+		}
+	})
+
+	t.Run("writeOpenedRegularFile rejects directory and truncates regular file", func(t *testing.T) {
+		subDir := filepath.Join(realBase, "dir_target")
+		if err := os.Mkdir(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		dirFile, err := os.Open(subDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeOpenedRegularFile(dirFile, subDir, []byte("x")); err == nil || !strings.Contains(err.Error(), "is a directory") {
+			t.Fatalf("expected is a directory error, got %v", err)
+		}
+
+		regPath := filepath.Join(realBase, "reg_target.txt")
+		if err := os.WriteFile(regPath, []byte("longer initial content"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		regFile, err := os.OpenFile(regPath, os.O_WRONLY, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeOpenedRegularFile(regFile, regPath, []byte("ok")); err != nil {
+			t.Fatalf("writeOpenedRegularFile(regular): %v", err)
+		}
+		got, err := os.ReadFile(regPath)
+		if err != nil || string(got) != "ok" {
+			t.Fatalf("got %q err=%v, want %q", string(got), err, "ok")
+		}
+	})
+
+	t.Run("mapUnixWriteOpenError maps ENXIO, EISDIR, ELOOP and passes through others", func(t *testing.T) {
+		for _, tc := range []struct {
+			errno   syscall.Errno
+			wantSub string
+		}{
+			{syscall.ENXIO, "not a regular file"},
+			{syscall.EISDIR, "is a directory"},
+			{syscall.ELOOP, "refusing to follow symlink"},
+		} {
+			mapped, ok := mapUnixWriteOpenError("/tmp/x", tc.errno)
+			if !ok || mapped == nil || !strings.Contains(mapped.Error(), tc.wantSub) || !errors.Is(mapped, tc.errno) {
+				t.Fatalf("mapUnixWriteOpenError(%v) = (%v, %v), want substring %q", tc.errno, mapped, ok, tc.wantSub)
+			}
+		}
+		if mapped, ok := mapUnixWriteOpenError("/tmp/x", syscall.EACCES); ok || mapped != nil {
+			t.Fatalf("expected unmapped EACCES, got (%v, %v)", mapped, ok)
+		}
+	})
+}

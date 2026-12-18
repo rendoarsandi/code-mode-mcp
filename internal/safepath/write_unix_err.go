@@ -1,0 +1,26 @@
+//go:build unix
+
+package safepath
+
+import (
+	"errors"
+	"fmt"
+	"syscall"
+)
+
+// mapUnixWriteOpenError maps Unix open/openat errno values for special files,
+// directories, and symlinks to consistent write error messages. It returns
+// (mappedErr, true) when err matches ENXIO, EISDIR, or ELOOP, or (nil, false)
+// otherwise so callers can apply their platform-appropriate fallback wrapping.
+func mapUnixWriteOpenError(path string, err error) (error, bool) {
+	if errors.Is(err, syscall.ENXIO) {
+		return fmt.Errorf("write %s: not a regular file: %w", path, err), true
+	}
+	if errors.Is(err, syscall.EISDIR) {
+		return fmt.Errorf("write %s: is a directory: %w", path, err), true
+	}
+	if errors.Is(err, syscall.ELOOP) {
+		return fmt.Errorf("write %s: refusing to follow symlink: %w", path, err), true
+	}
+	return nil, false
+}

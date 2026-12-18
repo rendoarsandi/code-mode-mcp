@@ -5,10 +5,8 @@ package safepath
 import (
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"syscall"
 )
@@ -39,14 +37,6 @@ func OpenRoot(rootDir string) (*Root, error) {
 		path: cleanRoot,
 		fd:   fd,
 	}, nil
-}
-
-// Path returns the cleaned root directory path associated with this Root.
-func (r *Root) Path() string {
-	if r == nil {
-		return ""
-	}
-	return r.path
 }
 
 // Close releases the pinned root directory file descriptor.
@@ -101,36 +91,7 @@ func (r *Root) WriteRegularFile(targetAbs string, data []byte, perm os.FileMode)
 	}
 
 	f := os.NewFile(uintptr(leafFD), cleanTarget)
-	info, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return createdParents, err
-	}
-	if info.IsDir() {
-		_ = f.Close()
-		return createdParents, fmt.Errorf("write %s: is a directory", cleanTarget)
-	}
-	if !info.Mode().IsRegular() {
-		_ = f.Close()
-		return createdParents, fmt.Errorf("write %s: not a regular file", cleanTarget)
-	}
-
-	if err := f.Truncate(0); err != nil {
-		_ = f.Close()
-		return createdParents, err
-	}
-	if len(data) > 0 {
-		n, err := f.Write(data)
-		if err != nil {
-			_ = f.Close()
-			return createdParents, err
-		}
-		if n != len(data) {
-			_ = f.Close()
-			return createdParents, io.ErrShortWrite
-		}
-	}
-	if err := f.Close(); err != nil {
+	if err := writeOpenedRegularFile(f, cleanTarget, data); err != nil {
 		return createdParents, err
 	}
 	return createdParents, nil
@@ -168,47 +129,6 @@ func (r *Root) RemoveFile(targetAbs string) error {
 	return nil
 }
 
-// WriteRegularFileContained opens rootDir pinned via OpenRoot, writes data to
-// targetAbs safely without following symlinks or blocking on special files, and
-// closes the pinned root descriptor.
-func WriteRegularFileContained(rootDir, targetAbs string, data []byte, perm os.FileMode) (bool, error) {
-	root, err := OpenRoot(rootDir)
-	if err != nil {
-		return false, err
-	}
-	defer func() { _ = root.Close() }()
-	return root.WriteRegularFile(targetAbs, data, perm)
-}
-
-// RemoveFileContained opens rootDir pinned via OpenRoot, removes targetAbs
-// safely relative to the pinned root without following parent symlinks, and
-// closes the pinned root descriptor.
-func RemoveFileContained(rootDir, targetAbs string) error {
-	root, err := OpenRoot(rootDir)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = root.Close() }()
-	return root.RemoveFile(targetAbs)
-}
-
-func splitContainedPath(rootDir, cleanTarget string) ([]string, string, error) {
-	rel, ok := RelWithinRoot(rootDir, cleanTarget)
-	if !ok {
-		return nil, "", fmt.Errorf("path %q escapes workspace root %q", cleanTarget, rootDir)
-	}
-	if rel == "" || rel == "." {
-		return nil, "", errors.New("is a directory")
-	}
-	segs := strings.Split(rel, string(filepath.Separator))
-	for _, seg := range segs {
-		if seg == "" || seg == "." || seg == ".." {
-			return nil, "", fmt.Errorf("invalid path segment %q in %q", seg, cleanTarget)
-		}
-	}
-	return segs[:len(segs)-1], segs[len(segs)-1], nil
-}
-
 func openParentDirAt(rootFD int, dirSegs []string, createMissing bool) (fd int, closeFD bool, created bool, err error) {
 	curFD := rootFD
 	curOwned := false
@@ -243,14 +163,8 @@ func openParentDirAt(rootFD int, dirSegs []string, createMissing bool) (fd int, 
 }
 
 func formatWriteOpenError(path string, err error) error {
-	if errors.Is(err, syscall.ENXIO) {
-		return fmt.Errorf("write %s: not a regular file: %w", path, err)
-	}
-	if errors.Is(err, syscall.EISDIR) {
-		return fmt.Errorf("write %s: is a directory: %w", path, err)
-	}
-	if errors.Is(err, syscall.ELOOP) {
-		return fmt.Errorf("write %s: refusing to follow symlink: %w", path, err)
+	if mapped, ok := mapUnixWriteOpenError(path, err); ok {
+		return mapped
 	}
 	return &os.PathError{Op: "open", Path: path, Err: err}
 }
