@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestBoundedBufferOmittedManifestHighlightsSectionsAndSymbols(t *testing.T) {
@@ -382,4 +383,275 @@ func TestCodeExecParallelSyntaxCheckOrderAndCaps(t *testing.T) {
 		t.Fatalf("expected warnings in originalOrder [p_second_900k.go, p_first_900k.go], got %v", resBudget.SyntaxWarnings)
 	}
 }
+
+func TestBoundedBufferTailRingBufferWrapAndBoundaries(t *testing.T) {
+	t.Run("wrap_around_small_writes_and_utf8", func(t *testing.T) {
+		b := &boundedBuffer{limit: 2000}
+		b.WriteString(strings.Repeat("H", maxCacheBytes))
+
+		var written strings.Builder
+		for i := range 120 {
+			chunk := fmt.Sprintf("line-%03d-日本語-%02d\n", i, i%10)
+			b.WriteString(chunk)
+			written.WriteString(chunk)
+		}
+		sentinel := "END_WRAP_SENTINEL=42\n"
+		b.WriteString(sentinel)
+		written.WriteString(sentinel)
+
+		if !b.fullOverflow {
+			t.Fatalf("expected fullOverflow=true")
+		}
+		if b.tailLen != maxTailPreserveBytes {
+			t.Fatalf("expected tailLen=%d, got %d", maxTailPreserveBytes, b.tailLen)
+		}
+		if b.tailPos == 0 {
+			t.Fatalf("expected non-zero tailPos to exercise wrapped linearization")
+		}
+
+		stdout1, truncated, total, _, _, _ := b.Render()
+		if !truncated || total != maxCacheBytes+written.Len() {
+			t.Fatalf("unexpected metadata: truncated=%v total=%d want=%d", truncated, total, maxCacheBytes+written.Len())
+		}
+		if len(stdout1) > b.limit {
+			t.Fatalf("rendered stdout (%d) exceeded limit %d", len(stdout1), b.limit)
+		}
+		if !utf8.ValidString(stdout1) {
+			t.Fatalf("rendered stdout is not valid UTF-8")
+		}
+
+		all := written.String()
+		wantTailSource := all[len(all)-maxTailPreserveBytes:]
+		wantTail := strings.TrimLeft(snapTailSuffix(wantTailSource, 400), "\n")
+		if !strings.HasSuffix(stdout1, wantTail) {
+			t.Fatalf("rendered stdout tail mismatch:\ngot suffix: %q\nwant suffix: %q", stdout1[max(0, len(stdout1)-len(wantTail)-20):], wantTail)
+		}
+		if !strings.Contains(stdout1, "END_WRAP_SENTINEL=42") {
+			t.Fatalf("expected sentinel in rendered stdout")
+		}
+
+		// Second Render call must be idempotent.
+		stdout2, _, _, _, _, _ := b.Render()
+		if stdout2 != stdout1 {
+			t.Fatalf("expected idempotent Render output")
+		}
+	})
+
+	t.Run("exact_boundary_writes", func(t *testing.T) {
+		// 1. Partial fill (< maxTailPreserveBytes) after overflow.
+		b := &boundedBuffer{limit: 2000}
+		b.WriteString(strings.Repeat("a", maxCacheBytes))
+		partial := "partial-tail-line\nPARTIAL_TAIL_OK\n"
+		b.WriteString(partial)
+		if b.tailLen != len(partial) || b.tailPos != len(partial) {
+			t.Fatalf("expected tailLen=%d tailPos=%d, got tailLen=%d tailPos=%d", len(partial), len(partial), b.tailLen, b.tailPos)
+		}
+		stdout, truncated, _, _, _, _ := b.Render()
+		if !truncated || !strings.Contains(stdout, "PARTIAL_TAIL_OK") {
+			t.Fatalf("expected partial tail preserved, got truncated=%v stdout=%q", truncated, stdout)
+		}
+
+		// 2. Exact maxTailPreserveBytes write.
+		exact := strings.Repeat("E", maxTailPreserveBytes-16) + "EXACT_2048_END!\n"
+		b.WriteString(exact)
+		if b.tailLen != maxTailPreserveBytes || b.tailPos != 0 {
+			t.Fatalf("expected tailLen=%d tailPos=0, got tailLen=%d tailPos=%d", maxTailPreserveBytes, b.tailLen, b.tailPos)
+		}
+		stdout, _, _, _, _, _ = b.Render()
+		if !strings.Contains(stdout, "EXACT_2048_END!") {
+			t.Fatalf("expected exact boundary tail preserved")
+		}
+
+		// 3. Oversized write (> maxTailPreserveBytes).
+		oversized := strings.Repeat("O", maxTailPreserveBytes+500) + "OVERSIZED_END!\n"
+		b.WriteString(oversized)
+		if b.tailLen != maxTailPreserveBytes || b.tailPos != 0 {
+			t.Fatalf("expected tailLen=%d tailPos=0 after oversized write, got tailLen=%d tailPos=%d", maxTailPreserveBytes, b.tailLen, b.tailPos)
+		}
+		stdout, _, _, _, _, _ = b.Render()
+		if !strings.Contains(stdout, "OVERSIZED_END!") {
+			t.Fatalf("expected oversized tail preserved")
+		}
+
+		// 4. Exact wrap landing back on tailPos == 0 via small writes (32 * 64 = 2048).
+		b2 := &boundedBuffer{limit: 2000}
+		b2.WriteString(strings.Repeat("x", maxCacheBytes))
+		var last string
+		for i := range 32 {
+			chunk := fmt.Sprintf("%063d\n", i)
+			b2.WriteString(chunk)
+			last = chunk
+		}
+		if b2.tailLen != maxTailPreserveBytes || b2.tailPos != 0 {
+			t.Fatalf("expected exact wrap tailLen=%d tailPos=0, got tailLen=%d tailPos=%d", maxTailPreserveBytes, b2.tailLen, b2.tailPos)
+		}
+		stdout, _, _, _, _, _ = b2.Render()
+		if !strings.Contains(stdout, strings.TrimSpace(last)) {
+			t.Fatalf("expected last wrapped chunk in stdout")
+		}
+	})
+
+	t.Run("empty_writes_after_overflow", func(t *testing.T) {
+		b := &boundedBuffer{limit: 2000}
+		b.WriteString(strings.Repeat("x", maxCacheBytes+100))
+		b.WriteString("AFTER_OVERFLOW_SENTINEL\n")
+		posBefore, lenBefore := b.tailPos, b.tailLen
+		outBefore, _, _, _, _, _ := b.Render()
+
+		for range 5 {
+			b.WriteString("")
+		}
+		if b.tailPos != posBefore || b.tailLen != lenBefore {
+			t.Fatalf("empty writes mutated ring state: before=(%d,%d) after=(%d,%d)", posBefore, lenBefore, b.tailPos, b.tailLen)
+		}
+		outAfter, _, _, _, _, _ := b.Render()
+		if outAfter != outBefore {
+			t.Fatalf("empty writes changed rendered output")
+		}
+	})
+}
+
+func TestBoundedBufferReclaimMarkerSpaceFastPathAndFallback(t *testing.T) {
+	t.Run("fast_path_reuses_summary_without_highlights", func(t *testing.T) {
+		b := &boundedBuffer{limit: 2000}
+		for i := 1; i <= 200; i++ {
+			b.WriteString(fmt.Sprintf("  %03d: plain payload line %s\n", i, strings.Repeat("p", 35)))
+		}
+		stdout, truncated, total, shown, nextOff, fullText := b.Render()
+		if !truncated || len(stdout) > b.limit || len(fullText) != total {
+			t.Fatalf("unexpected render state: truncated=%v len=%d total=%d full=%d", truncated, len(stdout), total, len(fullText))
+		}
+		tailLen := shown - nextOff
+		wantLines, wantHighlights, _ := summarizeOmittedContent(fullText[nextOff : len(fullText)-tailLen])
+		if len(wantHighlights) != 0 {
+			t.Fatalf("expected no highlights in plain payload, got %v", wantHighlights)
+		}
+		wantMarker := fmt.Sprintf("... [%d bytes omitted (%d lines)] ...", total-shown, wantLines)
+		if !strings.Contains(stdout, wantMarker) {
+			t.Fatalf("expected marker %q in stdout:\n%s", wantMarker, stdout)
+		}
+	})
+
+	t.Run("fast_path_reuses_summary_with_later_highlight", func(t *testing.T) {
+		b := &boundedBuffer{limit: 2000}
+		for i := 1; i <= 45; i++ {
+			b.WriteString(fmt.Sprintf("  %03d: plain head line %s\n", i, strings.Repeat("h", 30)))
+		}
+		b.WriteString("=== later_section.go ===\n")
+		for i := 1; i <= 60; i++ {
+			b.WriteString(fmt.Sprintf("  %03d: plain tail line %s\n", i, strings.Repeat("t", 30)))
+		}
+		stdout, truncated, _, shown, nextOff, fullText := b.Render()
+		if !truncated || len(stdout) > b.limit {
+			t.Fatalf("unexpected render state: truncated=%v len=%d", truncated, len(stdout))
+		}
+		tailLen := shown - nextOff
+		wantLines, _, _ := summarizeOmittedContent(fullText[nextOff : len(fullText)-tailLen])
+		wantLineNote := fmt.Sprintf("(%d lines) | missed: === later_section.go ===", wantLines)
+		if !strings.Contains(stdout, wantLineNote) {
+			t.Fatalf("expected %q in stdout:\n%s", wantLineNote, stdout)
+		}
+	})
+
+	t.Run("fallback_when_highlight_moves_into_reclaimed_head", func(t *testing.T) {
+		// limit=2000 => tailBudget=400, maxMarkerBytes=320, headBudget=1278.
+		// Place a highlight right after byte 1278 so it starts inside omittedSlice on pass 1,
+		// then gets pulled into biggerHead when unused marker space (~230 bytes) is reclaimed.
+		b := &boundedBuffer{limit: 2000}
+		for b.TotalBytes() < 1260 {
+			b.WriteString("01234567890123456789012345678\n") // 30 bytes each -> 42 lines = 1260 bytes
+		}
+		b.WriteString("=== reclaimed_section.go ===\n")
+		for i := 1; i <= 30; i++ {
+			b.WriteString(fmt.Sprintf("  %03d: middle line %s\n", i, strings.Repeat("m", 35)))
+		}
+		b.WriteString("=== still_omitted.go ===\n")
+		for i := 1; i <= 30; i++ {
+			b.WriteString(fmt.Sprintf("  %03d: trailing line %s\n", i, strings.Repeat("z", 35)))
+		}
+
+		stdout, truncated, _, _, _, _ := b.Render()
+		if !truncated || len(stdout) > b.limit {
+			t.Fatalf("unexpected render state: truncated=%v len=%d", truncated, len(stdout))
+		}
+		markerIdx := strings.Index(stdout, "... [")
+		if markerIdx < 0 {
+			t.Fatalf("expected omission marker in stdout:\n%s", stdout)
+		}
+		headPart := stdout[:markerIdx]
+		markerLine := stdout[markerIdx:]
+		if nl := strings.IndexByte(markerLine, '\n'); nl >= 0 {
+			markerLine = markerLine[:nl]
+		}
+		if !strings.Contains(headPart, "=== reclaimed_section.go ===") {
+			t.Fatalf("expected reclaimed section to move into head, got head:\n%s", headPart)
+		}
+		if strings.Contains(markerLine, "=== reclaimed_section.go ===") {
+			t.Fatalf("reclaimed section should not remain in missed marker: %s", markerLine)
+		}
+		if !strings.Contains(markerLine, "=== still_omitted.go ===") {
+			t.Fatalf("expected remaining omitted section in missed marker: %s", markerLine)
+		}
+	})
+
+	t.Run("fallback_when_reclaimed_splits_line_mid_line", func(t *testing.T) {
+		// Create a long line without newlines spanning the biggerHead boundary so reclaimed
+		// does not end with '\n', forcing a fresh summarizeOmittedContent pass.
+		b := &boundedBuffer{limit: 2000}
+		for b.TotalBytes() < 1260 {
+			b.WriteString("01234567890123456789012345678\n") // 1260 bytes
+		}
+		// 500-byte line without newline: biggerHead will cut mid-line inside this block.
+		b.WriteString(strings.Repeat("x", 240) + "func splitReveal() {\n")
+		for i := 1; i <= 40; i++ {
+			b.WriteString(fmt.Sprintf("  %03d: body line %s\n", i, strings.Repeat("b", 35)))
+		}
+
+		stdout, truncated, total, shown, nextOff, fullText := b.Render()
+		if !truncated || len(stdout) > b.limit {
+			t.Fatalf("unexpected render state: truncated=%v len=%d", truncated, len(stdout))
+		}
+		tailLen := shown - nextOff
+		wantLines, wantHighlights, _ := summarizeOmittedContent(fullText[nextOff : len(fullText)-tailLen])
+		wantMarker := formatOmittedMarker(total-shown, wantLines, wantHighlights, min(320, b.limit-shown-2))
+		if !strings.Contains(stdout, wantMarker) {
+			t.Fatalf("expected fallback marker %q in stdout:\n%s", wantMarker, stdout)
+		}
+	})
+}
+
+func BenchmarkBoundedBufferOverflowWrites(b *testing.B) {
+	const numWrites = 50000
+	prefix := strings.Repeat("a", maxCacheBytes+1)
+	chunk := "0123456789abcdef0123456789abcde\n" // 32 bytes
+
+	b.ReportAllocs()
+	for b.Loop() {
+		b.StopTimer()
+		buf := &boundedBuffer{limit: defaultMaxOutByte}
+		buf.WriteString(prefix)
+		b.StartTimer()
+		for range numWrites {
+			buf.WriteString(chunk)
+		}
+	}
+}
+
+func BenchmarkBoundedBufferRender400KB(b *testing.B) {
+	buf := &boundedBuffer{limit: defaultMaxOutByte}
+	line := "  123: var payload = \"abcdefghijklmnopqrstuvwxyz0123456789\"\n"
+	for buf.TotalBytes() < 400*1024 {
+		buf.WriteString(line)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		stdout, truncated, _, _, _, _ := buf.Render()
+		if !truncated || len(stdout) == 0 {
+			b.Fatalf("expected truncated non-empty output")
+		}
+	}
+}
+
 
