@@ -673,3 +673,199 @@ func BenchmarkWalkFilesWaterfall(b *testing.B) {
 		}
 	})
 }
+
+func buildMultiLevelGlobTree(tb testing.TB) string {
+	tb.Helper()
+	root := tb.TempDir()
+
+	// 5 root .go files
+	for i := range 5 {
+		p := filepath.Join(root, fmt.Sprintf("root_%02d.go", i))
+		if err := os.WriteFile(p, []byte("package main\n"), 0644); err != nil {
+			tb.Fatal(err)
+		}
+	}
+
+	// 5 src/*.ts files + 20 deep subdirs under src/ containing 40 .ts files each (800 deep files)
+	srcDir := filepath.Join(root, "src")
+	if err := os.MkdirAll(srcDir, 0755); err != nil {
+		tb.Fatal(err)
+	}
+	for i := range 5 {
+		p := filepath.Join(srcDir, fmt.Sprintf("top_%02d.ts", i))
+		if err := os.WriteFile(p, []byte("export const x = 1;\n"), 0644); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	for d := range 20 {
+		deep := filepath.Join(srcDir, fmt.Sprintf("mod_%02d", d), "sub", "deep")
+		if err := os.MkdirAll(deep, 0755); err != nil {
+			tb.Fatal(err)
+		}
+		for i := range 40 {
+			p := filepath.Join(deep, fmt.Sprintf("f_%02d.ts", i))
+			if err := os.WriteFile(p, []byte("export const y = 2;\n"), 0644); err != nil {
+				tb.Fatal(err)
+			}
+		}
+	}
+
+	// Brace-alternation targets under src/a/ and src/b/c/
+	for _, rel := range []string{"src/a/one.ts", "src/b/c/two.ts", "src/b/c/d/three.ts"} {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+			tb.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("export const z = 3;\n"), 0644); err != nil {
+			tb.Fatal(err)
+		}
+	}
+
+	// 10 pkg/<sub_i>/*.go dirs (2 direct .go files each = 20) + deep subdirs with 40 .go files each (1600 deep files)
+	for d := range 10 {
+		subDir := filepath.Join(root, "pkg", fmt.Sprintf("sub_%02d", d))
+		if err := os.MkdirAll(subDir, 0755); err != nil {
+			tb.Fatal(err)
+		}
+		for i := range 2 {
+			p := filepath.Join(subDir, fmt.Sprintf("direct_%02d.go", i))
+			if err := os.WriteFile(p, []byte("package sub\n"), 0644); err != nil {
+				tb.Fatal(err)
+			}
+		}
+		for k := range 4 {
+			deep := filepath.Join(subDir, fmt.Sprintf("inner_%02d", k), "leaf")
+			if err := os.MkdirAll(deep, 0755); err != nil {
+				tb.Fatal(err)
+			}
+			for i := range 40 {
+				p := filepath.Join(deep, fmt.Sprintf("deep_%02d.go", i))
+				if err := os.WriteFile(p, []byte("package leaf\n"), 0644); err != nil {
+					tb.Fatal(err)
+				}
+			}
+		}
+	}
+
+	return root
+}
+
+func TestWalkFiles_MaxDepthPruning(t *testing.T) {
+	root := buildMultiLevelGlobTree(t)
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb := &sandbox{ctx: context.Background(), root: root, realRoot: realRoot}
+
+	// Verify exact match parity
+	rootFiles, _, err := sb.walkFiles("*.go", 5000, nil)
+	if err != nil || len(rootFiles) != 5 {
+		t.Fatalf("*.go: got len=%d err=%v, want 5", len(rootFiles), err)
+	}
+	srcFiles, _, err := sb.walkFiles("src/*.ts", 5000, nil)
+	if err != nil || len(srcFiles) != 5 {
+		t.Fatalf("src/*.ts: got len=%d err=%v, want 5", len(srcFiles), err)
+	}
+	pkgFiles, _, err := sb.walkFiles("pkg/*/*.go", 5000, nil)
+	if err != nil || len(pkgFiles) != 20 {
+		t.Fatalf("pkg/*/*.go: got len=%d err=%v, want 20", len(pkgFiles), err)
+	}
+	braceFiles, _, err := sb.walkFiles("src/{a,b/c}/*.ts", 5000, nil)
+	if err != nil || len(braceFiles) != 2 {
+		t.Fatalf("src/{a,b/c}/*.ts: got len=%d (%v) err=%v, want 2", len(braceFiles), braceFiles, err)
+	}
+	allStarFiles, _, err := sb.walkFiles("*", 5000, nil)
+	if err != nil || len(allStarFiles) != 5+5+800+3+20+1600 {
+		t.Fatalf("*: got len=%d err=%v, want %d", len(allStarFiles), err, 5+5+800+3+20+1600)
+	}
+
+	// Verify allocation reduction compared to full recursive walk
+	fullAllocs := testing.AllocsPerRun(2, func() {
+		files, _, err := sb.walkFiles("**/*.go", 5000, nil)
+		if err != nil || len(files) != 5+20+1600 {
+			t.Fatalf("**/*.go: len=%d err=%v", len(files), err)
+		}
+	})
+	rootAllocs := testing.AllocsPerRun(5, func() {
+		files, _, err := sb.walkFiles("*.go", 5000, nil)
+		if err != nil || len(files) != 5 {
+			t.Fatalf("*.go: len=%d err=%v", len(files), err)
+		}
+	})
+	srcAllocs := testing.AllocsPerRun(5, func() {
+		files, _, err := sb.walkFiles("src/*.ts", 5000, nil)
+		if err != nil || len(files) != 5 {
+			t.Fatalf("src/*.ts: len=%d err=%v", len(files), err)
+		}
+	})
+	pkgAllocs := testing.AllocsPerRun(5, func() {
+		files, _, err := sb.walkFiles("pkg/*/*.go", 5000, nil)
+		if err != nil || len(files) != 20 {
+			t.Fatalf("pkg/*/*.go: len=%d err=%v", len(files), err)
+		}
+	})
+
+	if rootAllocs*50 > fullAllocs {
+		t.Fatalf("*.go allocated %.0f vs full walk %.0f (expected >=50x fewer allocs)", rootAllocs, fullAllocs)
+	}
+	if srcAllocs*20 > fullAllocs {
+		t.Fatalf("src/*.ts allocated %.0f vs full walk %.0f (expected >=20x fewer allocs)", srcAllocs, fullAllocs)
+	}
+	if pkgAllocs*10 > fullAllocs {
+		t.Fatalf("pkg/*/*.go allocated %.0f vs full walk %.0f (expected >=10x fewer allocs)", pkgAllocs, fullAllocs)
+	}
+}
+
+func BenchmarkWalkFiles(b *testing.B) {
+	root := buildMultiLevelGlobTree(b)
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		b.Fatal(err)
+	}
+	sb := &sandbox{ctx: context.Background(), root: root, realRoot: realRoot}
+
+	b.Run("RootGlob", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			files, _, err := sb.walkFiles("*.go", 5000, nil)
+			if err != nil || len(files) != 5 {
+				b.Fatalf("len=%d err=%v", len(files), err)
+			}
+		}
+	})
+
+	b.Run("SrcPrefixGlob", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			files, _, err := sb.walkFiles("src/*.ts", 5000, nil)
+			if err != nil || len(files) != 5 {
+				b.Fatalf("len=%d err=%v", len(files), err)
+			}
+		}
+	})
+
+	b.Run("TwoLevelGlob", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			files, _, err := sb.walkFiles("pkg/*/*.go", 5000, nil)
+			if err != nil || len(files) != 20 {
+				b.Fatalf("len=%d err=%v", len(files), err)
+			}
+		}
+	})
+
+	b.Run("FullRecursiveGlob", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			files, _, err := sb.walkFiles("**/*.go", 5000, nil)
+			if err != nil || len(files) != 1625 {
+				b.Fatalf("len=%d err=%v", len(files), err)
+			}
+		}
+	})
+}

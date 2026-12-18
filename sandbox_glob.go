@@ -271,6 +271,7 @@ type compiledGlob struct {
 	re           *regexp.Regexp
 	literal      string
 	staticPrefix string
+	maxDepth     int
 }
 
 func analyzeGlobPrefix(pattern string) (literal, staticPrefix string) {
@@ -300,20 +301,81 @@ func analyzeGlobPrefix(pattern string) (literal, staticPrefix string) {
 	return "", strings.Join(prefixSegs, "/")
 }
 
+// computeGlobMaxDepth returns the maximum number of slash-separated path
+// segments that a normalized glob pattern can match, or 0 if depth is
+// unbounded (match-all patterns or patterns containing "**").
+func computeGlobMaxDepth(pattern string) int {
+	if pattern == "" || pattern == "*" || strings.Contains(pattern, "**") {
+		return 0
+	}
+	if strings.IndexByte(pattern, '{') < 0 {
+		return strings.Count(pattern, "/") + 1
+	}
+	type braceFrame struct {
+		best int
+		cur  int
+	}
+	var stack []braceFrame
+	best := 0
+	cur := 0
+	for i := 0; i < len(pattern); i++ {
+		switch pattern[i] {
+		case '/':
+			cur++
+		case '{':
+			stack = append(stack, braceFrame{best: best, cur: cur})
+			best = 0
+			cur = 0
+		case ',':
+			if len(stack) > 0 {
+				if cur > best {
+					best = cur
+				}
+				cur = 0
+			}
+		case '}':
+			if len(stack) > 0 {
+				if cur > best {
+					best = cur
+				}
+				top := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				cur = top.cur + best
+				best = top.best
+			}
+		}
+	}
+	for len(stack) > 0 {
+		if cur > best {
+			best = cur
+		}
+		top := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		cur = top.cur + best
+		best = top.best
+	}
+	return cur + 1
+}
+
 func compileGlob(pattern string) compiledGlob {
 	pattern = normalizeGlobPath(pattern)
 	if pattern == "" || pattern == "*" || pattern == "**" || pattern == "**/*" {
 		return compiledGlob{globMatcher: globMatcher{kind: globKindMatchAll}}
 	}
 	literal, staticPrefix := analyzeGlobPrefix(pattern)
+	maxDepth := computeGlobMaxDepth(pattern)
 
 	if strings.IndexByte(pattern, '?') < 0 {
 		if !strings.ContainsAny(pattern, "{}") {
 			if m, ok := classifySimpleGlob(pattern); ok {
+				if m.kind == globKindMatchAll {
+					maxDepth = 0
+				}
 				return compiledGlob{
 					globMatcher:  m,
 					literal:      literal,
 					staticPrefix: staticPrefix,
+					maxDepth:     maxDepth,
 				}
 			}
 		} else if expanded, ok := expandSimpleBraces(pattern, maxGlobBraceExpansion); ok {
@@ -348,6 +410,7 @@ func compileGlob(pattern string) compiledGlob {
 						globMatcher:  sub[0],
 						literal:      literal,
 						staticPrefix: staticPrefix,
+						maxDepth:     maxDepth,
 					}
 				}
 				if allSuffix {
@@ -360,6 +423,7 @@ func compileGlob(pattern string) compiledGlob {
 						list:         list,
 						literal:      literal,
 						staticPrefix: staticPrefix,
+						maxDepth:     maxDepth,
 					}
 				}
 				if allExact {
@@ -372,6 +436,7 @@ func compileGlob(pattern string) compiledGlob {
 						list:         list,
 						literal:      literal,
 						staticPrefix: staticPrefix,
+						maxDepth:     maxDepth,
 					}
 				}
 				return compiledGlob{
@@ -379,6 +444,7 @@ func compileGlob(pattern string) compiledGlob {
 					sub:          sub,
 					literal:      literal,
 					staticPrefix: staticPrefix,
+					maxDepth:     maxDepth,
 				}
 			}
 		}
@@ -393,6 +459,7 @@ func compileGlob(pattern string) compiledGlob {
 		re:           compiled,
 		literal:      literal,
 		staticPrefix: staticPrefix,
+		maxDepth:     maxDepth,
 	}
 }
 
@@ -638,6 +705,7 @@ func (s *sandbox) walkEntriesFiltered(pattern string, maxFiles int, ignore []str
 	}
 
 	hasDirPrune := ignoreGlobs.hasDirPruning()
+	maxDepth := includeGlob.maxDepth
 	var out []walkedFile
 	truncated := false
 	err := filepath.WalkDir(walkRoot, func(p string, d fs.DirEntry, err error) error {
@@ -654,9 +722,12 @@ func (s *sandbox) walkEntriesFiltered(pattern string, maxFiles int, ignore []str
 			if defaultSkipDirs[d.Name()] {
 				return filepath.SkipDir
 			}
-			if hasDirPrune {
+			if maxDepth > 0 || hasDirPrune {
 				relDir := relFromRoot(realRoot, p)
-				if ignoreGlobs.shouldSkipDirNormalized(relDir) {
+				if maxDepth > 0 && strings.Count(relDir, "/")+1 >= maxDepth {
+					return filepath.SkipDir
+				}
+				if hasDirPrune && ignoreGlobs.shouldSkipDirNormalized(relDir) {
 					return filepath.SkipDir
 				}
 			}
