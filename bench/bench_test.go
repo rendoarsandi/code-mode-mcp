@@ -689,6 +689,63 @@ func TestMCPBenchServerIdleRunExpiration(t *testing.T) {
 	}
 }
 
+func TestActiveRunRecordExchange(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	run := &activeRun{StartedAt: t0}
+
+	// 1. Native success call starts turn 1.
+	run.recordExchange("grep", map[string]any{"pattern": "ChargePayment"}, "match-1", false, false, t0)
+	// 2. Native error call within 300ms coalesces into turn 1 and increments ToolErrors.
+	run.recordExchange("read_file", map[string]any{"path": "missing.go"}, "not found", true, false, t0.Add(200*time.Millisecond))
+	// 3. Code-mode success call >300ms later starts turn 2.
+	t2 := t0.Add(600 * time.Millisecond)
+	run.recordExchange("code_read", map[string]any{"code": "print(1)"}, "1", false, true, t2)
+	// 4. Code-mode error call at exactly 300ms coalesces into turn 2.
+	t3 := t2.Add(300 * time.Millisecond)
+	run.recordExchange("code_exec", map[string]any{"code": "bad()"}, "err", true, true, t3)
+
+	if run.ToolCalls != 4 {
+		t.Fatalf("expected ToolCalls=4, got %d", run.ToolCalls)
+	}
+	if run.NativeToolCalls != 2 {
+		t.Fatalf("expected NativeToolCalls=2, got %d", run.NativeToolCalls)
+	}
+	if run.CodeModeToolCalls != 2 {
+		t.Fatalf("expected CodeModeToolCalls=2, got %d", run.CodeModeToolCalls)
+	}
+	if run.ToolErrors != 2 {
+		t.Fatalf("expected ToolErrors=2, got %d", run.ToolErrors)
+	}
+	if len(run.Exchanges) != 2 {
+		t.Fatalf("expected 2 coalesced turns, got %d", len(run.Exchanges))
+	}
+	if len(run.Exchanges[0]) != 2 || len(run.Exchanges[1]) != 2 {
+		t.Fatalf("expected [2, 2] exchanges per turn, got [%d, %d]", len(run.Exchanges[0]), len(run.Exchanges[1]))
+	}
+	if run.Exchanges[0][0].ToolName != "grep" || run.Exchanges[0][0].ArgsJSON != `{"pattern":"ChargePayment"}` || run.Exchanges[0][0].Output != "match-1" {
+		t.Fatalf("unexpected first exchange: %+v", run.Exchanges[0][0])
+	}
+	if run.Exchanges[1][1].ToolName != "code_exec" || run.Exchanges[1][1].ArgsJSON != `{"code":"bad()"}` || run.Exchanges[1][1].Output != "err" {
+		t.Fatalf("unexpected last exchange: %+v", run.Exchanges[1][1])
+	}
+	if !run.lastCallAt.Equal(t3) {
+		t.Fatalf("expected lastCallAt=%v, got %v", t3, run.lastCallAt)
+	}
+
+	// 5. recordError must remain distinct: appends a new turn even within 300ms and does not increment arm counters.
+	t4 := t3.Add(50 * time.Millisecond)
+	run.recordError("bench_native", map[string]any{"runId": "r1"}, "blocked", t4)
+	if run.ToolCalls != 5 || run.ToolErrors != 3 {
+		t.Fatalf("expected ToolCalls=5 ToolErrors=3 after recordError, got %d/%d", run.ToolCalls, run.ToolErrors)
+	}
+	if run.NativeToolCalls != 2 || run.CodeModeToolCalls != 2 {
+		t.Fatalf("expected recordError not to change arm counters, got native=%d codemode=%d", run.NativeToolCalls, run.CodeModeToolCalls)
+	}
+	if len(run.Exchanges) != 3 || len(run.Exchanges[2]) != 1 {
+		t.Fatalf("expected recordError to append a separate non-coalesced turn, got %d turns", len(run.Exchanges))
+	}
+}
+
 func TestMCPBenchServerServeStdioLineLimit(t *testing.T) {
 	srv := NewMCPBenchServer("", "")
 	defer srv.Close()
