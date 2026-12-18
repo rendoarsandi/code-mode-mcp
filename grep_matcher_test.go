@@ -133,21 +133,162 @@ func TestGrepMatcherEquivalence(t *testing.T) {
 }
 
 func TestGrepMatcherNonLiteralUsesPerLineFallback(t *testing.T) {
-	nonLiteralPatterns := []string{
+	prefilteredPatterns := []string{
 		`(?i)nonexistent_err|fatal_crash_xyz`,
 		`(?i)foo`,
 		`alpha|beta`,
-		`^$`,
+		`(?i)\bfoo\b`,
+		`\bfoo\b|\bbar\b`,
+		`foo|(?i)bar`,
+		`aa01|bb02|cc03|dd04|ee05|ff06|gg07|hh08|ii09|jj10|kk11|ll12|mm13|nn14|oo15|pp16`,
 	}
-	for _, pat := range nonLiteralPatterns {
+	for _, pat := range prefilteredPatterns {
+		re := regexp.MustCompile(pat)
+		m := newGrepMatcher(re)
+		if len(m.prefix) != 0 {
+			t.Fatalf("pattern %q: expected empty prefix, got %q", pat, string(m.prefix))
+		}
+		if len(m.prefilter) == 0 {
+			t.Fatalf("pattern %q: expected active prefilter, got none", pat)
+		}
+		if m.impossible {
+			t.Fatalf("pattern %q: expected impossible=false", pat)
+		}
+	}
+
+	fallbackPatterns := []string{
+		`^$`,
+		`foo|.*`,
+		`foo|`,
+		`(?i)k`,
+		`(?i)s`,
+		`(?i)ks`,
+		`(?i)é`,
+		"foo\nbar|baz",
+		`aa01|bb02|cc03|dd04|ee05|ff06|gg07|hh08|ii09|jj10|kk11|ll12|mm13|nn14|oo15|pp16|qq17`,
+		`(aa01|bb02|cc03|dd04|ee05|ff06|gg07|hh08|ii09)|(jj10|kk11|ll12|mm13|nn14|oo15|pp16|qq17)`,
+	}
+	for _, pat := range fallbackPatterns {
 		re := regexp.MustCompile(pat)
 		m := newGrepMatcher(re)
 		if len(m.prefix) != 0 {
 			t.Fatalf("pattern %q: expected empty prefix for per-line fallback, got %q", pat, string(m.prefix))
 		}
+		if len(m.prefilter) != 0 {
+			t.Fatalf("pattern %q: expected empty prefilter for per-line fallback, got %d entries", pat, len(m.prefilter))
+		}
 		if m.impossible {
 			t.Fatalf("pattern %q: expected impossible=false", pat)
 		}
+	}
+}
+
+func TestGrepMatcherPrefilterEquivalence(t *testing.T) {
+	inputs := []struct {
+		name string
+		data string
+	}{
+		{
+			name: "unicode_simple_fold_edges",
+			data: "ordinary ascii line\n" +
+				"kelvin sign: \u212Ailo and ta\u017F\u212A\n" +
+				"long s: \u017Ftatus and te\u017Ft\n" +
+				"only kelvin \u212A here\n" +
+				"only long s \u017F here\n" +
+				"CAFÉ au lait and café noir\n" +
+				"greek ΑΒΓ and αβγ\n" +
+				"TASK and TEST\n",
+		},
+		{
+			name: "mixed_alternations_and_crlf",
+			data: "Alpha first\r\n" +
+				"  foo_decoy BAR  \r\n" +
+				"bar only\r\n" +
+				"FOO and bar\n" +
+				"gamma\r\n" +
+				"GAMMA\n" +
+				"hh08 hit\n" +
+				"qq17 hit\n" +
+				"\u212A123_456 marker\n" +
+				"trailing a and AB",
+		},
+		{
+			name: "empty",
+			data: "",
+		},
+		{
+			name: "only_newlines",
+			data: "\n\n\n",
+		},
+	}
+
+	patterns := []struct {
+		name          string
+		pattern       string
+		wantPrefilter bool
+	}{
+		{name: "fold_kelvin_only", pattern: `(?i)k`, wantPrefilter: false},
+		{name: "fold_long_s_only", pattern: `(?i)s`, wantPrefilter: false},
+		{name: "fold_kelvin_and_s", pattern: `(?i)task`, wantPrefilter: true},
+		{name: "fold_kelvin_prefix", pattern: `(?i)kilo`, wantPrefilter: true},
+		{name: "fold_long_s_middle", pattern: `(?i)test`, wantPrefilter: true},
+		{name: "fold_long_s_start", pattern: `(?i)status`, wantPrefilter: true},
+		{name: "fold_non_ascii_suffix", pattern: `(?i)café`, wantPrefilter: true},
+		{name: "fold_non_ascii_only", pattern: `(?i)αβγ`, wantPrefilter: false},
+		{name: "fold_non_letter_run", pattern: `(?i)k123_456`, wantPrefilter: true},
+		{name: "fold_single_letter", pattern: `(?i)a`, wantPrefilter: true},
+		{name: "fold_two_letters", pattern: `(?i)ab`, wantPrefilter: true},
+		{name: "mixed_case_alternation", pattern: `foo|(?i)bar`, wantPrefilter: true},
+		{name: "anchored_mixed_alternation", pattern: `^Alpha|(?i)gamma$`, wantPrefilter: true},
+		{name: "word_boundary_fold_alt", pattern: `(?i)\bfoo\b|\bbar\b`, wantPrefilter: true},
+		{name: "fold_concat_with_alt", pattern: `(?i)(?:foo|bar)baz`, wantPrefilter: true},
+		{name: "fold_plus_alt", pattern: `(?i)(?:foo|bar)+`, wantPrefilter: true},
+		{name: "fold_with_newline_split", pattern: "(?i)foo\nbar|gamma", wantPrefilter: true},
+		{name: "cap_16_branches", pattern: `aa01|bb02|cc03|dd04|ee05|ff06|gg07|hh08|ii09|jj10|kk11|ll12|mm13|nn14|oo15|pp16`, wantPrefilter: true},
+		{name: "cap_17_branches_fallback", pattern: `aa01|bb02|cc03|dd04|ee05|ff06|gg07|hh08|ii09|jj10|kk11|ll12|mm13|nn14|oo15|pp16|qq17`, wantPrefilter: false},
+	}
+
+	for _, pat := range patterns {
+		re := regexp.MustCompile(pat.pattern)
+		m := newGrepMatcher(re)
+		gotPrefilter := len(m.prefilter) > 0
+		if gotPrefilter != pat.wantPrefilter {
+			t.Errorf("pattern %s (%q): got prefilter active=%v (len=%d), want %v",
+				pat.name, pat.pattern, gotPrefilter, len(m.prefilter), pat.wantPrefilter)
+		}
+		for _, in := range inputs {
+			for _, maxHits := range []int{0, 1, 2, 5} {
+				got := matcherScanLines(re, []byte(in.data), maxHits)
+				want := referenceScanLines(re, []byte(in.data), maxHits)
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("mismatch for pattern=%s (%q) input=%s maxHits=%d:\n got: %+v\nwant: %+v",
+						pat.name, pat.pattern, in.name, maxHits, got, want)
+				}
+			}
+		}
+	}
+
+	// Verify skipComments works identically on the prefilter path.
+	commentData := []byte(
+		"\t// FOO comment\n" +
+			"\t# bar comment\n" +
+			"\tx := FOO()\n" +
+			"\ty := bar()\n",
+	)
+	re := regexp.MustCompile(`(?i)foo|bar`)
+	m := newGrepMatcher(re)
+	m.skipComments = true
+	if len(m.prefilter) == 0 {
+		t.Fatalf("expected active prefilter for (?i)foo|bar")
+	}
+	var gotLines []int
+	m.scanLines(commentData, func(lineNum int, _ []byte) bool {
+		gotLines = append(gotLines, lineNum)
+		return true
+	})
+	wantLines := []int{3, 4}
+	if !reflect.DeepEqual(gotLines, wantLines) {
+		t.Fatalf("skipComments with prefilter matched lines %v, want %v", gotLines, wantLines)
 	}
 }
 
@@ -579,4 +720,34 @@ func BenchmarkGrepMatcher_NonLiteral_ZeroMatch(b *testing.B) {
 			}
 		}
 	})
+}
+
+func BenchmarkGrepMatcher_FoldCaseAndAlternation_ZeroMatch(b *testing.B) {
+	buf := makeBenchBuffer(400)
+	cases := []struct {
+		name    string
+		pattern string
+	}{
+		{name: "foldcase_with_anchor", pattern: `(?i)nonexistent_err`},
+		{name: "foldcase_all_letters", pattern: `(?i)nonexistent`},
+		{name: "alternation_exact", pattern: `nonexistent_err|fatal_crash_xyz`},
+		{name: "alternation_foldcase", pattern: `(?i)nonexistent_err|fatal_crash_xyz`},
+	}
+	for _, tc := range cases {
+		re := regexp.MustCompile(tc.pattern)
+		m := newGrepMatcher(re)
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				hits := 0
+				m.scanLines(buf, func(int, []byte) bool {
+					hits++
+					return true
+				})
+				if hits != 0 {
+					b.Fatalf("expected 0 hits, got %d", hits)
+				}
+			}
+		})
+	}
 }

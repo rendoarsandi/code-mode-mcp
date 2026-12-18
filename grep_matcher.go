@@ -5,9 +5,24 @@ import (
 	"regexp"
 	"regexp/syntax"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
+const maxPrefilterLiterals = 16
+
 var newlineByteSlice = []byte{'\n'}
+
+// prefilterLiteral represents an immutable required literal candidate for
+// prefiltering buffers before invoking re.Match on candidate lines.
+// When foldCase is true, needle is lowercase ASCII with at least one 'a'..'z'
+// byte, and anchor is the index of a case-invariant byte in needle (or -1 if
+// every byte in needle is an ASCII letter).
+type prefilterLiteral struct {
+	needle   []byte
+	foldCase bool
+	anchor   int
+}
 
 // grepMatcher precomputes literal-prefix metadata for a compiled regexp and
 // scans single-line slices from a file buffer without mutating state, making it
@@ -15,6 +30,7 @@ var newlineByteSlice = []byte{'\n'}
 type grepMatcher struct {
 	re           *regexp.Regexp
 	prefix       []byte
+	prefilter    []prefilterLiteral
 	complete     bool
 	impossible   bool
 	wordBoundary bool
@@ -116,6 +132,189 @@ func extractRequiredLiteralSyntax(r *syntax.Regexp) string {
 	}
 }
 
+// isASCIIOnlyFoldRune reports whether r is a single-line ASCII rune whose
+// entire unicode.SimpleFold equivalence class stays within ASCII. This
+// excludes '\n', non-ASCII runes, and ASCII letters whose Unicode fold orbits
+// include non-ASCII code points ('k'/'K' -> U+212A, 's'/'S' -> U+017F).
+func isASCIIOnlyFoldRune(r rune) bool {
+	if r < 0 || r >= utf8.RuneSelf || r == '\n' {
+		return false
+	}
+	for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+		if f >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+// makeFoldCasePrefilterLiteral builds a prefilterLiteral from a non-empty
+// lowercase ASCII byte slice. If the slice contains no ASCII letters, foldCase
+// is cleared so scanning can use bytes.Index directly.
+func makeFoldCasePrefilterLiteral(lower []byte) prefilterLiteral {
+	hasLetter := false
+	anchor := -1
+	for i, b := range lower {
+		if b >= 'a' && b <= 'z' {
+			hasLetter = true
+			continue
+		}
+		// Prefer a non-whitespace case-invariant byte as the SIMD anchor.
+		if anchor < 0 || (lower[anchor] == ' ' || lower[anchor] == '\t') {
+			anchor = i
+		}
+	}
+	if !hasLetter {
+		return prefilterLiteral{needle: lower, foldCase: false, anchor: -1}
+	}
+	return prefilterLiteral{needle: lower, foldCase: true, anchor: anchor}
+}
+
+// extractFoldCaseASCIILiteral splits a FoldCase literal rune slice at '\n' and
+// any rune whose SimpleFold orbit leaves ASCII, returning the longest lowercase
+// ASCII run.
+func extractFoldCaseASCIILiteral(runes []rune) (prefilterLiteral, bool) {
+	bestStart, bestLen := 0, 0
+	curStart := 0
+	for i, ru := range runes {
+		if !isASCIIOnlyFoldRune(ru) {
+			if i-curStart > bestLen {
+				bestStart = curStart
+				bestLen = i - curStart
+			}
+			curStart = i + 1
+		}
+	}
+	if len(runes)-curStart > bestLen {
+		bestStart = curStart
+		bestLen = len(runes) - curStart
+	}
+	if bestLen == 0 {
+		return prefilterLiteral{}, false
+	}
+	lower := make([]byte, bestLen)
+	for i, ru := range runes[bestStart : bestStart+bestLen] {
+		b := byte(ru)
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		lower[i] = b
+	}
+	return makeFoldCasePrefilterLiteral(lower), true
+}
+
+// prefilterBetter reports whether candidate is a better prefilter than current.
+// It prefers fewer literals, then longer minimum needle length, then fewer
+// fold-case entries, then larger total needle length.
+func prefilterBetter(candidate, current []prefilterLiteral) bool {
+	if len(current) == 0 {
+		return len(candidate) > 0
+	}
+	if len(candidate) != len(current) {
+		return len(candidate) < len(current)
+	}
+	candMin, candFold, candTotal := prefilterStats(candidate)
+	curMin, curFold, curTotal := prefilterStats(current)
+	if candMin != curMin {
+		return candMin > curMin
+	}
+	if candFold != curFold {
+		return candFold < curFold
+	}
+	return candTotal > curTotal
+}
+
+func prefilterStats(lits []prefilterLiteral) (minLen, foldCount, totalLen int) {
+	minLen = len(lits[0].needle)
+	for _, lit := range lits {
+		n := len(lit.needle)
+		if n < minLen {
+			minLen = n
+		}
+		if lit.foldCase {
+			foldCount++
+		}
+		totalLen += n
+	}
+	return minLen, foldCount, totalLen
+}
+
+// extractPrefilterSyntax returns a bounded set of required single-line literals
+// (supporting ASCII case-folded literals and bounded alternations) from a
+// parsed regexp AST. It returns nil if any required branch has no safe literal
+// or if the alternation exceeds maxPrefilterLiterals.
+func extractPrefilterSyntax(r *syntax.Regexp) []prefilterLiteral {
+	switch r.Op {
+	case syntax.OpLiteral:
+		if len(r.Rune) == 0 {
+			return nil
+		}
+		if r.Flags&syntax.FoldCase != 0 {
+			lit, ok := extractFoldCaseASCIILiteral(r.Rune)
+			if !ok {
+				return nil
+			}
+			return []prefilterLiteral{lit}
+		}
+		s := string(r.Rune)
+		if strings.IndexByte(s, '\n') >= 0 {
+			return nil
+		}
+		return []prefilterLiteral{{needle: []byte(s), foldCase: false, anchor: -1}}
+	case syntax.OpCapture, syntax.OpPlus:
+		if len(r.Sub) == 1 {
+			return extractPrefilterSyntax(r.Sub[0])
+		}
+		return nil
+	case syntax.OpRepeat:
+		if r.Min >= 1 && len(r.Sub) == 1 {
+			return extractPrefilterSyntax(r.Sub[0])
+		}
+		return nil
+	case syntax.OpConcat:
+		var best []prefilterLiteral
+		for _, sub := range r.Sub {
+			if cand := extractPrefilterSyntax(sub); len(cand) > 0 && prefilterBetter(cand, best) {
+				best = cand
+			}
+		}
+		return best
+	case syntax.OpAlternate:
+		if len(r.Sub) == 0 || len(r.Sub) > maxPrefilterLiterals {
+			return nil
+		}
+		out := make([]prefilterLiteral, 0, len(r.Sub))
+		for _, sub := range r.Sub {
+			branchLits := extractPrefilterSyntax(sub)
+			if len(branchLits) == 0 {
+				return nil
+			}
+			for _, lit := range branchLits {
+				dup := false
+				for _, existing := range out {
+					if existing.foldCase == lit.foldCase && bytes.Equal(existing.needle, lit.needle) {
+						dup = true
+						break
+					}
+				}
+				if dup {
+					continue
+				}
+				out = append(out, lit)
+				if len(out) > maxPrefilterLiterals {
+					return nil
+				}
+			}
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
 // appendPureLiteralSyntax appends the exact case-sensitive, single-line literal
 // bytes of r to b if r consists solely of case-sensitive literals, captures,
 // and concatenations.
@@ -210,6 +409,12 @@ func newGrepMatcher(re *regexp.Regexp) grepMatcher {
 					complete: false,
 				}
 			}
+			if prefilter := extractPrefilterSyntax(parsed); len(prefilter) > 0 {
+				return grepMatcher{
+					re:        re,
+					prefilter: prefilter,
+				}
+			}
 		}
 		return grepMatcher{re: re}
 	}
@@ -254,39 +459,171 @@ func (m grepMatcher) matchWordBoundary(lineBytes []byte, firstHit int) bool {
 	}
 }
 
+// equalFoldASCII reports whether a equals lowerNeedle under ASCII-only case
+// folding. lowerNeedle must already be lowercased ASCII and len(a) == len(lowerNeedle).
+func equalFoldASCII(a, lowerNeedle []byte) bool {
+	for i, c := range lowerNeedle {
+		b := a[i]
+		if b != c && !(c >= 'a' && c <= 'z' && b == c-('a'-'A')) {
+			return false
+		}
+	}
+	return true
+}
+
+// indexFoldASCII returns the index of the first ASCII case-folded occurrence of
+// lowerNeedle in data, or -1 if not found. When anchor >= 0, lowerNeedle[anchor]
+// is a case-invariant byte used to accelerate scanning via bytes.IndexByte.
+func indexFoldASCII(data, lowerNeedle []byte, anchor int) int {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return 0
+	}
+	if len(data) < n {
+		return -1
+	}
+	limit := len(data) - n
+	if anchor >= 0 {
+		target := lowerNeedle[anchor]
+		for pos := 0; pos <= limit; {
+			rel := bytes.IndexByte(data[pos+anchor:limit+anchor+1], target)
+			if rel < 0 {
+				return -1
+			}
+			idx := pos + rel
+			if equalFoldASCII(data[idx:idx+n], lowerNeedle) {
+				return idx
+			}
+			pos = idx + 1
+		}
+		return -1
+	}
+	c0 := lowerNeedle[0]
+	u0 := c0 - ('a' - 'A')
+	if n == 1 {
+		for i := 0; i <= limit; i++ {
+			if b := data[i]; b == c0 || b == u0 {
+				return i
+			}
+		}
+		return -1
+	}
+	cLast := lowerNeedle[n-1]
+	uLast := cLast - ('a' - 'A')
+	for i := 0; i <= limit; i++ {
+		if b := data[i]; b == c0 || b == u0 {
+			if bLast := data[i+n-1]; bLast == cLast || bLast == uLast {
+				if n == 2 || equalFoldASCII(data[i+1:i+n-1], lowerNeedle[1:n-1]) {
+					return i
+				}
+			}
+		}
+	}
+	return -1
+}
+
+// indexPrefilter returns the earliest match offset and matched literal length
+// across m.prefilter in buf, or (-1, 0) if no literal matches.
+func (m grepMatcher) indexPrefilter(buf []byte) (int, int) {
+	best := -1
+	bestLen := 0
+	for _, lit := range m.prefilter {
+		searchBuf := buf
+		if best >= 0 {
+			end := best + len(lit.needle) - 1
+			if end < len(searchBuf) {
+				searchBuf = searchBuf[:end]
+			}
+		}
+		var idx int
+		if lit.foldCase {
+			idx = indexFoldASCII(searchBuf, lit.needle, lit.anchor)
+		} else {
+			idx = bytes.Index(searchBuf, lit.needle)
+		}
+		if idx >= 0 && (best < 0 || idx < best) {
+			best = idx
+			bestLen = len(lit.needle)
+			if best == 0 {
+				return 0, bestLen
+			}
+		}
+	}
+	return best, bestLen
+}
+
 // scanLines invokes fn(lineNum, lineBytes) for each matching 1-based line in
 // data. Returning false from fn stops scanning immediately.
 //
 // When the regexp has a non-empty literal prefix without '\n', scanLines uses
 // bytes.Index to skip non-matching buffers in a single pass and jump directly
-// between candidate lines. When the prefix is empty, it falls back to the
-// per-line re.Match loop without calling whole-buffer re.Match(data).
+// between candidate lines. When prefix is empty but prefilter literals were
+// extracted (ASCII case-folded or bounded alternation), it scans for the
+// earliest prefilter literal and verifies candidate lines with m.re.Match.
+// Otherwise it falls back to the per-line re.Match loop without calling
+// whole-buffer re.Match(data).
 func (m grepMatcher) scanLines(data []byte, fn func(lineNum int, lineBytes []byte) bool) {
 	if m.impossible {
 		return
 	}
 	if len(m.prefix) == 0 {
-		lineNum := 1
-		rem := data
-		for {
-			nl := bytes.IndexByte(rem, '\n')
-			var lineBytes []byte
-			if nl >= 0 {
-				lineBytes = rem[:nl]
-			} else {
-				lineBytes = rem
+		if len(m.prefilter) == 0 {
+			lineNum := 1
+			rem := data
+			for {
+				nl := bytes.IndexByte(rem, '\n')
+				var lineBytes []byte
+				if nl >= 0 {
+					lineBytes = rem[:nl]
+				} else {
+					lineBytes = rem
+				}
+				if (!m.skipComments || !isCommentOnlyLine(lineBytes)) && m.re.Match(lineBytes) {
+					if !fn(lineNum, lineBytes) {
+						return
+					}
+				}
+				if nl < 0 {
+					return
+				}
+				rem = rem[nl+1:]
+				lineNum++
 			}
+		}
+
+		pos := 0
+		lineNum := 1
+		for pos < len(data) {
+			rel, matchLen := m.indexPrefilter(data[pos:])
+			if rel < 0 {
+				return
+			}
+			hit := pos + rel
+			lineStart := pos
+			if prevNL := bytes.LastIndexByte(data[pos:hit], '\n'); prevNL >= 0 {
+				lineNum += bytes.Count(data[pos:pos+prevNL+1], newlineByteSlice)
+				lineStart = pos + prevNL + 1
+			}
+			afterHit := hit + matchLen
+			lineEnd := len(data)
+			nextPos := len(data)
+			if nextNL := bytes.IndexByte(data[afterHit:], '\n'); nextNL >= 0 {
+				lineEnd = afterHit + nextNL
+				nextPos = lineEnd + 1
+			}
+			lineBytes := data[lineStart:lineEnd]
 			if (!m.skipComments || !isCommentOnlyLine(lineBytes)) && m.re.Match(lineBytes) {
 				if !fn(lineNum, lineBytes) {
 					return
 				}
 			}
-			if nl < 0 {
+			if nextPos >= len(data) {
 				return
 			}
-			rem = rem[nl+1:]
+			pos = nextPos
 			lineNum++
 		}
+		return
 	}
 
 	pos := 0
