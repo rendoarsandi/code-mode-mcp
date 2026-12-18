@@ -551,23 +551,11 @@ func normalizeDiffMode(raw string, dryRun bool) string {
 	}
 }
 
-func (s *sandbox) formatDiff(rel, oldText, newText string) string {
-	return s.formatDiffWithCache("", rel, oldText, newText, nil, false)
-}
-
 func (s *sandbox) putNetDiffCache(abs string, entry cachedNetDiff) {
 	if s.netDiffCache == nil {
 		s.netDiffCache = make(map[string]cachedNetDiff)
 	}
 	s.netDiffCache[abs] = entry
-}
-
-// formatDiffForEdit formats a diff for fs.edit / fs.editLines and caches the result
-// for computeNetDiffs when the pre-edit bytes match the recorded original file.
-func (s *sandbox) formatDiffForEdit(abs, rel string, oldBytes []byte, oldText string, newBytes []byte, newText string) string {
-	orig, hasOrig := s.originals[abs]
-	canCache := hasOrig && bytes.Equal(oldBytes, orig.data)
-	return s.formatDiffWithCache(abs, rel, oldText, newText, newBytes, canCache)
 }
 
 func (s *sandbox) formatDiffForEditBytes(abs, rel string, oldBytes, newBytes []byte) string {
@@ -633,89 +621,6 @@ func (s *sandbox) formatDiffBytesWithCache(abs, rel string, oldBytes, newBytes [
 		res := myersLineDiffWithLimit(strings.Split(oldText, "\n"), strings.Split(newText, "\n"), maxTraceD)
 		if res.added+res.removed <= 25 && s.diffBytes < 2600 && res.hasOps {
 			d := formatSimpleDiffFromOpsWithOffset(rel, res.ops, 20, baseLine)
-			if canCache {
-				s.putNetDiffCache(abs, cachedNetDiff{
-					rel:         rel,
-					postBytes:   newBytes,
-					added:       res.added,
-					removed:     res.removed,
-					hasCounts:   true,
-					compactDiff: d,
-					hasCompact:  true,
-				})
-			}
-			if s.diffBytes+len(d) <= 3200 {
-				s.diffBytes += len(d)
-				return d
-			}
-			st := formatDiffStat(rel, res.added, res.removed)
-			s.diffBytes += len(st)
-			return st
-		}
-		if canCache {
-			s.putNetDiffCache(abs, cachedNetDiff{
-				rel:       rel,
-				postBytes: newBytes,
-				added:     res.added,
-				removed:   res.removed,
-				hasCounts: true,
-			})
-		}
-		st := formatDiffStat(rel, res.added, res.removed)
-		s.diffBytes += len(st)
-		return st
-	}
-}
-
-func (s *sandbox) formatDiffWithCache(abs, rel, oldText, newText string, newBytes []byte, canCache bool) string {
-	switch s.diffMode {
-	case "none":
-		return ""
-	case "stat":
-		added, removed := diffStats(oldText, newText)
-		if canCache {
-			s.putNetDiffCache(abs, cachedNetDiff{
-				rel:       rel,
-				postBytes: newBytes,
-				added:     added,
-				removed:   removed,
-				hasCounts: true,
-			})
-		}
-		return formatDiffStat(rel, added, removed)
-	case "compact":
-		d := makeSimpleDiff(rel, oldText, newText, 20)
-		if canCache {
-			s.putNetDiffCache(abs, cachedNetDiff{
-				rel:         rel,
-				postBytes:   newBytes,
-				compactDiff: d,
-				hasCompact:  true,
-			})
-		}
-		return d
-	case "full":
-		d := makeSimpleDiff(rel, oldText, newText, 60)
-		if canCache {
-			s.putNetDiffCache(abs, cachedNetDiff{
-				rel:       rel,
-				postBytes: newBytes,
-				fullDiff:  d,
-				hasFull:   true,
-			})
-		}
-		return d
-	default: // "auto": compact ±3-line diff for small edits while within inline budget, else stat
-		if oldText == newText {
-			return ""
-		}
-		maxTraceD := myersEarlyAbortProbeD
-		if s.diffBytes >= 2600 {
-			maxTraceD = 0
-		}
-		res := myersLineDiffWithLimit(strings.Split(oldText, "\n"), strings.Split(newText, "\n"), maxTraceD)
-		if res.added+res.removed <= myersEarlyAbortProbeD && s.diffBytes < 2600 && res.hasOps {
-			d := formatSimpleDiffFromOps(rel, res.ops, 20)
 			if canCache {
 				s.putNetDiffCache(abs, cachedNetDiff{
 					rel:         rel,

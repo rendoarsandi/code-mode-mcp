@@ -170,18 +170,18 @@ func referenceFormatDiff(mode string, diffBytes *int, rel, oldText, newText stri
 		if oldText == newText {
 			return ""
 		}
-		return formatSimpleDiffFromOps(rel, referenceMyersLineDiff(strings.Split(oldText, "\n"), strings.Split(newText, "\n")), 20)
+		return formatSimpleDiffFromOpsWithOffset(rel, referenceMyersLineDiff(strings.Split(oldText, "\n"), strings.Split(newText, "\n")), 20, 1)
 	case "full":
 		if oldText == newText {
 			return ""
 		}
-		return formatSimpleDiffFromOps(rel, referenceMyersLineDiff(strings.Split(oldText, "\n"), strings.Split(newText, "\n")), 60)
+		return formatSimpleDiffFromOpsWithOffset(rel, referenceMyersLineDiff(strings.Split(oldText, "\n"), strings.Split(newText, "\n")), 60, 1)
 	default:
 		added, removed := referenceDiffStats(oldText, newText)
 		if added+removed <= 25 && *diffBytes < 2600 {
 			var d string
 			if oldText != newText {
-				d = formatSimpleDiffFromOps(rel, referenceMyersLineDiff(strings.Split(oldText, "\n"), strings.Split(newText, "\n")), 20)
+				d = formatSimpleDiffFromOpsWithOffset(rel, referenceMyersLineDiff(strings.Split(oldText, "\n"), strings.Split(newText, "\n")), 20, 1)
 			}
 			if *diffBytes+len(d) <= 3200 {
 				*diffBytes += len(d)
@@ -314,7 +314,7 @@ func TestMyersCompactTraceMatchesReference(t *testing.T) {
 			for _, mode := range modes {
 				sb := &sandbox{diffMode: mode}
 				refBytes := 0
-				got := sb.formatDiff("file.txt", tc.oldText, tc.newText)
+				got := sb.formatDiffBytesWithCache("", "file.txt", []byte(tc.oldText), []byte(tc.newText), false)
 				want := referenceFormatDiff(mode, &refBytes, "file.txt", tc.oldText, tc.newText)
 				if got != want {
 					t.Fatalf("mode=%s output mismatch:\ngot:\n%s\nwant:\n%s", mode, got, want)
@@ -381,7 +381,7 @@ func TestHardCapDFallbackCountsAndOutput(t *testing.T) {
 	for _, mode := range []string{"compact", "full", "stat", "auto"} {
 		sb := &sandbox{diffMode: mode}
 		refBytes := 0
-		got := sb.formatDiff("big.txt", oldText, newText)
+		got := sb.formatDiffBytesWithCache("", "big.txt", []byte(oldText), []byte(newText), false)
 		want := referenceFormatDiff(mode, &refBytes, "big.txt", oldText, newText)
 		if got != want {
 			t.Fatalf("fallback mode=%s mismatch:\ngot:\n%s\nwant:\n%s", mode, got, want)
@@ -480,7 +480,7 @@ func TestMyersEarlyAbortBoundaries(t *testing.T) {
 			for _, mode := range modes {
 				sb := &sandbox{diffMode: mode}
 				refBytes := 0
-				got := sb.formatDiff("boundary.txt", tc.oldText, tc.newText)
+				got := sb.formatDiffBytesWithCache("", "boundary.txt", []byte(tc.oldText), []byte(tc.newText), false)
 				want := referenceFormatDiff(mode, &refBytes, "boundary.txt", tc.oldText, tc.newText)
 				if got != want {
 					t.Fatalf("mode=%s mismatch:\ngot:\n%s\nwant:\n%s", mode, got, want)
@@ -489,9 +489,11 @@ func TestMyersEarlyAbortBoundaries(t *testing.T) {
 		})
 	}
 
-	// Verify makeSimpleDiff with maxDiffLines < D <= myersHardCapD preserves exact hunk headers and omitted counts.
-	t.Run("makeSimpleDiff_medium_d200_preserves_exact_hunks", func(t *testing.T) {
+	// Verify compact/full byte diffs with maxDiffLines < D <= myersHardCapD preserve exact hunk headers and omitted counts.
+	t.Run("compact_full_medium_d200_preserves_exact_hunks", func(t *testing.T) {
 		medOld, medNew := makeMediumEditPair(400, 100)
+		medOldBytes := []byte(medOld)
+		medNewBytes := []byte(medNew)
 		for _, tc := range []struct {
 			mode         string
 			maxDiffLines int
@@ -501,9 +503,10 @@ func TestMyersEarlyAbortBoundaries(t *testing.T) {
 		} {
 			refBytes := 0
 			want := referenceFormatDiff(tc.mode, &refBytes, "med.txt", medOld, medNew)
-			got := makeSimpleDiff("med.txt", medOld, medNew, tc.maxDiffLines)
+			sb := &sandbox{diffMode: tc.mode}
+			got := sb.formatDiffBytesWithCache("", "med.txt", medOldBytes, medNewBytes, false)
 			if got != want {
-				t.Fatalf("makeSimpleDiff(%s, %d) mismatch:\ngot:\n%s\nwant:\n%s", tc.mode, tc.maxDiffLines, got, want)
+				t.Fatalf("formatDiffBytesWithCache(%s, %d) mismatch:\ngot:\n%s\nwant:\n%s", tc.mode, tc.maxDiffLines, got, want)
 			}
 		}
 	})
@@ -526,16 +529,18 @@ func TestMyersPoolConcurrencyAndDirtyV(t *testing.T) {
 	}
 
 	type sample struct {
-		name         string
-		oldText      string
-		newText      string
-		a            []string
-		b            []string
-		wantOps      []diffOp
-		wantAdded    int
-		wantRemoved  int
-		wantCompact  string
-		wantAuto     string
+		name        string
+		oldText     string
+		newText     string
+		oldBytes    []byte
+		newBytes    []byte
+		a           []string
+		b           []string
+		wantOps     []diffOp
+		wantAdded   int
+		wantRemoved int
+		wantCompact string
+		wantAuto    string
 	}
 
 	raw := []struct {
@@ -561,6 +566,8 @@ func TestMyersPoolConcurrencyAndDirtyV(t *testing.T) {
 			name:        r.name,
 			oldText:     r.oldText,
 			newText:     r.newText,
+			oldBytes:    []byte(r.oldText),
+			newBytes:    []byte(r.newText),
 			a:           a,
 			b:           b,
 			wantOps:     referenceMyersLineDiff(a, b),
@@ -598,12 +605,13 @@ func TestMyersPoolConcurrencyAndDirtyV(t *testing.T) {
 					errCh <- fmt.Errorf("%s: stats got (+%d/-%d), want (+%d/-%d)", s.name, gotA, gotR, s.wantAdded, s.wantRemoved)
 					return
 				}
-				if gotC := makeSimpleDiff("c.txt", s.oldText, s.newText, 20); gotC != s.wantCompact {
+				sbCompact := &sandbox{diffMode: "compact"}
+				if gotC := sbCompact.formatDiffBytesWithCache("", "c.txt", s.oldBytes, s.newBytes, false); gotC != s.wantCompact {
 					errCh <- fmt.Errorf("%s: compact diff mismatch", s.name)
 					return
 				}
 				sb := &sandbox{diffMode: "auto"}
-				if gotAuto := sb.formatDiff("c.txt", s.oldText, s.newText); gotAuto != s.wantAuto {
+				if gotAuto := sb.formatDiffBytesWithCache("", "c.txt", s.oldBytes, s.newBytes, false); gotAuto != s.wantAuto {
 					errCh <- fmt.Errorf("%s: auto diff mismatch", s.name)
 					return
 				}
@@ -626,25 +634,26 @@ func TestAutoDiffBudgetBoundaries(t *testing.T) {
 	}
 	plus26 := append(append([]string(nil), plus25...), "added 25")
 
+	baseBytes := []byte(strings.Join(base, "\n"))
 	sb25 := &sandbox{diffMode: "auto"}
-	d25 := sb25.formatDiff("a.txt", strings.Join(base, "\n"), strings.Join(plus25, "\n"))
+	d25 := sb25.formatDiffBytesWithCache("", "a.txt", baseBytes, []byte(strings.Join(plus25, "\n")), false)
 	if !strings.HasPrefix(d25, "--- a/a.txt\n") {
 		t.Fatalf("expected compact diff at 25 changed lines, got: %q", d25)
 	}
 
 	sb26 := &sandbox{diffMode: "auto"}
-	d26 := sb26.formatDiff("a.txt", strings.Join(base, "\n"), strings.Join(plus26, "\n"))
+	d26 := sb26.formatDiffBytesWithCache("", "a.txt", baseBytes, []byte(strings.Join(plus26, "\n")), false)
 	if d26 != "a.txt (+26/-0 lines)" {
 		t.Fatalf("expected stat diff at 26 changed lines, got: %q", d26)
 	}
 
 	// 2. Pre-check byte budget boundary: diffBytes=2599 (compact) vs diffBytes=2600 (stat).
-	oldSmall := "alpha\nbeta\ngamma"
-	newSmall := "alpha\nBETA\ngamma"
-	compactSample := makeSimpleDiff("b.txt", oldSmall, newSmall, 20)
+	oldSmall := []byte("alpha\nbeta\ngamma")
+	newSmall := []byte("alpha\nBETA\ngamma")
+	compactSample := (&sandbox{diffMode: "compact"}).formatDiffBytesWithCache("", "b.txt", oldSmall, newSmall, false)
 
 	sb2599 := &sandbox{diffMode: "auto", diffBytes: 2599}
-	d2599 := sb2599.formatDiff("b.txt", oldSmall, newSmall)
+	d2599 := sb2599.formatDiffBytesWithCache("", "b.txt", oldSmall, newSmall, false)
 	if d2599 != compactSample {
 		t.Fatalf("expected compact diff at diffBytes=2599, got: %q", d2599)
 	}
@@ -653,7 +662,7 @@ func TestAutoDiffBudgetBoundaries(t *testing.T) {
 	}
 
 	sb2600 := &sandbox{diffMode: "auto", diffBytes: 2600}
-	d2600 := sb2600.formatDiff("b.txt", oldSmall, newSmall)
+	d2600 := sb2600.formatDiffBytesWithCache("", "b.txt", oldSmall, newSmall, false)
 	if d2600 != "b.txt (+1/-1 lines)" {
 		t.Fatalf("expected stat diff at diffBytes=2600, got: %q", d2600)
 	}
@@ -661,22 +670,22 @@ func TestAutoDiffBudgetBoundaries(t *testing.T) {
 	// 3. Total byte budget boundary: diffBytes+len(d) == 3200 (compact) vs 3201 (stat).
 	// Make a single changed line whose compact diff is > 700 bytes so we can test around 3200
 	// while keeping starting diffBytes < 2600.
-	longOld := "prefix\n" + strings.Repeat("a", 400) + "\nsuffix"
-	longNew := "prefix\n" + strings.Repeat("b", 400) + "\nsuffix"
-	longCompact := makeSimpleDiff("c.txt", longOld, longNew, 20)
+	longOld := []byte("prefix\n" + strings.Repeat("a", 400) + "\nsuffix")
+	longNew := []byte("prefix\n" + strings.Repeat("b", 400) + "\nsuffix")
+	longCompact := (&sandbox{diffMode: "compact"}).formatDiffBytesWithCache("", "c.txt", longOld, longNew, false)
 	startExact := 3200 - len(longCompact)
 	if startExact >= 2600 || startExact < 0 {
 		t.Fatalf("unexpected compact diff len %d for boundary test", len(longCompact))
 	}
 
 	sbExact := &sandbox{diffMode: "auto", diffBytes: startExact}
-	dExact := sbExact.formatDiff("c.txt", longOld, longNew)
+	dExact := sbExact.formatDiffBytesWithCache("", "c.txt", longOld, longNew, false)
 	if dExact != longCompact || sbExact.diffBytes != 3200 {
 		t.Fatalf("expected compact diff at exact 3200 boundary, got len=%d diffBytes=%d", len(dExact), sbExact.diffBytes)
 	}
 
 	sbOver := &sandbox{diffMode: "auto", diffBytes: startExact + 1}
-	dOver := sbOver.formatDiff("c.txt", longOld, longNew)
+	dOver := sbOver.formatDiffBytesWithCache("", "c.txt", longOld, longNew, false)
 	wantStat := "c.txt (+1/-1 lines)"
 	if dOver != wantStat || sbOver.diffBytes != startExact+1+len(wantStat) {
 		t.Fatalf("expected stat diff at 3201 boundary, got %q diffBytes=%d", dOver, sbOver.diffBytes)
@@ -750,7 +759,7 @@ func TestNetDiffCacheHitInvalidationAndBudgetReset(t *testing.T) {
 			t.Fatalf("runCodeExec error: %s", res.Error)
 		}
 		final := "line1\nLINE2_V2\nline3\nLINE4_FINAL\n"
-		want := makeSimpleDiff("multi.txt", orig, final, 20)
+		want := (&sandbox{diffMode: "compact"}).formatDiffBytesWithCache("", "multi.txt", []byte(orig), []byte(final), false)
 		if len(res.Diffs) != 1 || res.Diffs[0] != want {
 			t.Fatalf("multi-edit net diff mismatch:\ngot:\n%#v\nwant:\n%s", res.Diffs, want)
 		}
@@ -779,7 +788,7 @@ func TestNetDiffCacheHitInvalidationAndBudgetReset(t *testing.T) {
 			t.Fatalf("runCodeExec error: %s", res.Error)
 		}
 		final := "alpha\nBETA_FROM_SHELL\ngamma\n"
-		want := makeSimpleDiff("ext.txt", orig, final, 20)
+		want := (&sandbox{diffMode: "compact"}).formatDiffBytesWithCache("", "ext.txt", []byte(orig), []byte(final), false)
 		if len(res.Diffs) != 1 || res.Diffs[0] != want {
 			t.Fatalf("shell-modified net diff mismatch:\ngot:\n%#v\nwant:\n%s", res.Diffs, want)
 		}
@@ -809,7 +818,7 @@ func TestNetDiffCacheHitInvalidationAndBudgetReset(t *testing.T) {
 		if err := sb.stageWrite(abs, "small.txt", []byte(updated)); err != nil {
 			t.Fatal(err)
 		}
-		editDiff := sb.formatDiffForEdit(abs, "small.txt", []byte(orig), orig, []byte(updated), updated)
+		editDiff := sb.formatDiffForEditBytes(abs, "small.txt", []byte(orig), []byte(updated))
 		if editDiff != "small.txt (+1/-1 lines)" {
 			t.Fatalf("expected stat diff during fs.edit at diffBytes=2600, got %q", editDiff)
 		}
@@ -821,7 +830,7 @@ func TestNetDiffCacheHitInvalidationAndBudgetReset(t *testing.T) {
 
 		// computeNetDiffs resets diffBytes=0, so it must emit the compact diff.
 		_, diffs := sb.computeNetDiffs(false)
-		wantCompact := makeSimpleDiff("small.txt", orig, updated, 20)
+		wantCompact := (&sandbox{diffMode: "compact"}).formatDiffBytesWithCache("", "small.txt", []byte(orig), []byte(updated), false)
 		if len(diffs) != 1 || diffs[0] != wantCompact {
 			t.Fatalf("expected computeNetDiffs to upgrade stat to compact:\ngot:\n%#v\nwant:\n%s", diffs, wantCompact)
 		}
@@ -847,7 +856,7 @@ func TestNetDiffCacheHitInvalidationAndBudgetReset(t *testing.T) {
 		if err := sb.stageWrite(abs, "rev.txt", []byte("b\n")); err != nil {
 			t.Fatal(err)
 		}
-		sb.formatDiffForEdit(abs, "rev.txt", []byte("a\n"), "a\n", []byte("b\n"), "b\n")
+		sb.formatDiffForEditBytes(abs, "rev.txt", []byte("a\n"), []byte("b\n"))
 		if len(sb.netDiffCache) != 1 {
 			t.Fatalf("expected 1 cached entry, got %d", len(sb.netDiffCache))
 		}
@@ -889,19 +898,21 @@ func TestNetDiffCacheHitInvalidationAndBudgetReset(t *testing.T) {
 
 func TestFormatDiffAutoLargeRewriteAllocs(t *testing.T) {
 	oldText, newText := makeRewritePair(2000)
+	oldBytes := []byte(oldText)
+	newBytes := []byte(newText)
 
 	allocs := testing.AllocsPerRun(5, func() {
 		sb := &sandbox{diffMode: "auto"}
-		out := sb.formatDiff("rewrite.txt", oldText, newText)
+		out := sb.formatDiffBytesWithCache("", "rewrite.txt", oldBytes, newBytes, false)
 		if out != "rewrite.txt (+2000/-2000 lines)" {
 			t.Fatalf("unexpected output: %q", out)
 		}
 	})
-	// Before optimization, cap-hitting formatDiff("auto") allocated >3,000 objects (~70.96 MiB).
+	// Before optimization, cap-hitting auto diff allocated >3,000 objects (~70.96 MiB).
 	// With compact triangular trace (maxTraceD=25) and single-pass auto, it should allocate ~15 objects.
 	const maxAllowedAllocs = 50
 	if allocs > maxAllowedAllocs {
-		t.Fatalf("formatDiff(auto) on 2000-line rewrite allocated %.0f times/op (limit %d); trace cloning or redundant Myers pass regressed", allocs, maxAllowedAllocs)
+		t.Fatalf("formatDiffBytesWithCache(auto) on 2000-line rewrite allocated %.0f times/op (limit %d); trace cloning or redundant Myers pass regressed", allocs, maxAllowedAllocs)
 	}
 }
 
@@ -975,13 +986,13 @@ func TestFormatDiffAndFormatDiffForEditParity(t *testing.T) {
 					diffMode:  mode,
 					diffBytes: tc.startDiffBytes,
 				}
-				gotPlain := sbPlain.formatDiff(rel, tc.oldText, tc.newText)
+				gotPlain := sbPlain.formatDiffBytesWithCache("", rel, oldBytes, newBytes, false)
 
 				sbUncached := &sandbox{
 					diffMode:  mode,
 					diffBytes: tc.startDiffBytes,
 				}
-				gotUncached := sbUncached.formatDiffForEdit(abs, rel, oldBytes, tc.oldText, newBytes, tc.newText)
+				gotUncached := sbUncached.formatDiffForEditBytes(abs, rel, oldBytes, newBytes)
 
 				sbCached := &sandbox{
 					diffMode:  mode,
@@ -990,7 +1001,7 @@ func TestFormatDiffAndFormatDiffForEditParity(t *testing.T) {
 						abs: {existed: true, data: append([]byte(nil), oldBytes...)},
 					},
 				}
-				gotCached := sbCached.formatDiffForEdit(abs, rel, oldBytes, tc.oldText, newBytes, tc.newText)
+				gotCached := sbCached.formatDiffForEditBytes(abs, rel, oldBytes, newBytes)
 
 				if gotUncached != gotPlain {
 					t.Fatalf("mode=%s uncached output mismatch:\ngot:\n%q\nwant:\n%q", mode, gotUncached, gotPlain)
@@ -1066,11 +1077,13 @@ func BenchmarkMyers_LargeRewrite_HitCapD1500(b *testing.B) {
 
 func BenchmarkFormatDiff_Auto_SmallEdit(b *testing.B) {
 	oldText, newText := makeSmallFarApartPair(2000)
+	oldBytes := []byte(oldText)
+	newBytes := []byte(newText)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
 		sb := &sandbox{diffMode: "auto"}
-		if d := sb.formatDiff("app.go", oldText, newText); d == "" {
+		if d := sb.formatDiffBytesWithCache("", "app.go", oldBytes, newBytes, false); d == "" {
 			b.Fatal("empty diff")
 		}
 	}
@@ -1078,17 +1091,17 @@ func BenchmarkFormatDiff_Auto_SmallEdit(b *testing.B) {
 
 func BenchmarkFormatDiff_Auto_BudgetOverflow(b *testing.B) {
 	// Small edit (D <= 25) whose compact diff pushes diffBytes over 3200,
-	// previously triggering diffStats + makeSimpleDiff + makeDiffStat (3 Myers runs).
+	// previously triggering 3 redundant Myers runs.
 	oldLines := makeNumberedLines(2000, "same")
 	newLines := append([]string(nil), oldLines...)
 	newLines[10] = strings.Repeat("X", 800)
-	oldText := strings.Join(oldLines, "\n")
-	newText := strings.Join(newLines, "\n")
+	oldBytes := []byte(strings.Join(oldLines, "\n"))
+	newBytes := []byte(strings.Join(newLines, "\n"))
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
 		sb := &sandbox{diffMode: "auto", diffBytes: 2500}
-		if d := sb.formatDiff("app.go", oldText, newText); d == "" {
+		if d := sb.formatDiffBytesWithCache("", "app.go", oldBytes, newBytes, false); d == "" {
 			b.Fatal("empty diff")
 		}
 	}
@@ -1096,11 +1109,13 @@ func BenchmarkFormatDiff_Auto_BudgetOverflow(b *testing.B) {
 
 func BenchmarkFormatDiff_Auto_LargeRewrite(b *testing.B) {
 	oldText, newText := makeRewritePair(2000)
+	oldBytes := []byte(oldText)
+	newBytes := []byte(newText)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
 		sb := &sandbox{diffMode: "auto"}
-		if d := sb.formatDiff("app.go", oldText, newText); d == "" {
+		if d := sb.formatDiffBytesWithCache("", "app.go", oldBytes, newBytes, false); d == "" {
 			b.Fatal("empty diff")
 		}
 	}
@@ -1270,15 +1285,15 @@ func TestFormatDiffBytesWithCacheParity(t *testing.T) {
 
 	for _, mode := range []string{"none", "stat", "compact", "full", "auto"} {
 		for _, tc := range cases {
-			sbStr := &sandbox{diffMode: mode}
 			sbBytes := &sandbox{diffMode: mode}
-			want := sbStr.formatDiff("sample.go", tc.old, tc.new)
+			refBytes := 0
+			want := referenceFormatDiff(mode, &refBytes, "sample.go", tc.old, tc.new)
 			got := sbBytes.formatDiffBytesWithCache("", "sample.go", []byte(tc.old), []byte(tc.new), false)
 			if got != want {
 				t.Fatalf("mode=%s case=%s mismatch:\ngot:\n%s\nwant:\n%s", mode, tc.name, got, want)
 			}
-			if sbBytes.diffBytes != sbStr.diffBytes {
-				t.Fatalf("mode=%s case=%s diffBytes mismatch: got %d, want %d", mode, tc.name, sbBytes.diffBytes, sbStr.diffBytes)
+			if sbBytes.diffBytes != refBytes {
+				t.Fatalf("mode=%s case=%s diffBytes mismatch: got %d, want %d", mode, tc.name, sbBytes.diffBytes, refBytes)
 			}
 		}
 	}
