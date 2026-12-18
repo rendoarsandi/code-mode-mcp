@@ -542,6 +542,110 @@ func (s *sandbox) walkEntries(pattern string, maxFiles int, ignore []string) ([]
 	return s.walkEntriesFiltered(pattern, maxFiles, ignore, nil)
 }
 
+func (s *sandbox) resolveWalkRealRoot() (string, bool, error) {
+	realRoot := s.realRoot
+	if realRoot == "" {
+		var err error
+		realRoot, err = filepath.EvalSymlinks(s.root)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return "", false, nil
+			}
+			return "", false, fmt.Errorf("failed to resolve workspace root %q: %w", s.root, err)
+		}
+	}
+	return filepath.Clean(realRoot), true, nil
+}
+
+func (s *sandbox) verifyWalkedRegularFile(relSlash, absPath string, mode fs.FileMode) (string, bool) {
+	if mode&fs.ModeSymlink != 0 {
+		resolvedAbs, _, err := s.resolvePath(relSlash)
+		if err != nil {
+			return "", false
+		}
+		info, err := os.Stat(resolvedAbs)
+		if err != nil || !info.Mode().IsRegular() {
+			return "", false
+		}
+		return resolvedAbs, true
+	}
+	if !mode.IsRegular() {
+		return "", false
+	}
+	return absPath, true
+}
+
+func (s *sandbox) walkLiteralEntry(realRoot, lit string, ignoreGlobs compiledGlobSet, allow func(rel string) bool) (walkedFile, bool) {
+	if ignoreGlobs.matchNormalized(lit) {
+		return walkedFile{}, false
+	}
+	if allow != nil && !allow(lit) {
+		return walkedFile{}, false
+	}
+	segs := strings.Split(lit, "/")
+	cur := realRoot
+	for _, seg := range segs[:len(segs)-1] {
+		if defaultSkipDirs[seg] {
+			return walkedFile{}, false
+		}
+		cur = filepath.Join(cur, seg)
+		fi, err := os.Lstat(cur)
+		if err != nil || !fi.IsDir() || fi.Mode()&fs.ModeSymlink != 0 {
+			return walkedFile{}, false
+		}
+	}
+	cur = filepath.Join(cur, segs[len(segs)-1])
+	fi, err := os.Lstat(cur)
+	if err != nil {
+		return walkedFile{}, false
+	}
+	abs, ok := s.verifyWalkedRegularFile(lit, cur, fi.Mode())
+	if !ok {
+		return walkedFile{}, false
+	}
+	return walkedFile{rel: lit, abs: abs, verified: true}, true
+}
+
+func narrowWalkRoot(realRoot, staticPrefix string, ignoreGlobs compiledGlobSet) (string, bool) {
+	if staticPrefix == "" {
+		return realRoot, true
+	}
+	segs := strings.Split(staticPrefix, "/")
+	cur := realRoot
+	var relPrefix strings.Builder
+	for i, seg := range segs {
+		if defaultSkipDirs[seg] {
+			return "", false
+		}
+		if i > 0 {
+			relPrefix.WriteByte('/')
+		}
+		relPrefix.WriteString(seg)
+		if ignoreGlobs.hasDirPruning() && ignoreGlobs.shouldSkipDirNormalized(relPrefix.String()) {
+			return "", false
+		}
+		cur = filepath.Join(cur, seg)
+		fi, err := os.Lstat(cur)
+		if err != nil || !fi.IsDir() || fi.Mode()&fs.ModeSymlink != 0 {
+			return "", false
+		}
+	}
+	return cur, true
+}
+
+func shouldSkipWalkDir(p, walkRoot, realRoot, name string, hasDirPrune bool, ignoreGlobs compiledGlobSet) bool {
+	if p == walkRoot {
+		return false
+	}
+	if defaultSkipDirs[name] {
+		return true
+	}
+	if hasDirPrune && ignoreGlobs.shouldSkipDirNormalized(relFromRoot(realRoot, p)) {
+		return true
+	}
+	return false
+}
+
 func (s *sandbox) walkEntriesFiltered(pattern string, maxFiles int, ignore []string, allow func(rel string) bool) ([]walkedFile, bool, error) {
 	if maxFiles <= 0 {
 		maxFiles = 2000
@@ -555,92 +659,29 @@ func (s *sandbox) walkEntriesFiltered(pattern string, maxFiles int, ignore []str
 		return nil, false, nil
 	}
 
-	realRoot := s.realRoot
-	if realRoot == "" {
-		var err error
-		realRoot, err = filepath.EvalSymlinks(s.root)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil, false, nil
-			}
-			return nil, false, fmt.Errorf("failed to resolve workspace root %q: %w", s.root, err)
-		}
+	realRoot, ok, err := s.resolveWalkRealRoot()
+	if err != nil || !ok {
+		return nil, false, err
 	}
-	realRoot = filepath.Clean(realRoot)
 
 	// Fast path for literal file paths: avoid filepath.WalkDir completely.
 	if includeGlob.literal != "" {
-		lit := includeGlob.literal
-		if ignoreGlobs.matchNormalized(lit) {
-			return nil, false, nil
+		if entry, ok := s.walkLiteralEntry(realRoot, includeGlob.literal, ignoreGlobs, allow); ok {
+			return []walkedFile{entry}, false, nil
 		}
-		if allow != nil && !allow(lit) {
-			return nil, false, nil
-		}
-		segs := strings.Split(lit, "/")
-		cur := realRoot
-		for _, seg := range segs[:len(segs)-1] {
-			if defaultSkipDirs[seg] {
-				return nil, false, nil
-			}
-			cur = filepath.Join(cur, seg)
-			fi, err := os.Lstat(cur)
-			if err != nil || !fi.IsDir() || fi.Mode()&fs.ModeSymlink != 0 {
-				return nil, false, nil
-			}
-		}
-		cur = filepath.Join(cur, segs[len(segs)-1])
-		fi, err := os.Lstat(cur)
-		if err != nil {
-			return nil, false, nil
-		}
-		abs := cur
-		if fi.Mode()&fs.ModeSymlink != 0 {
-			resolvedAbs, _, err := s.resolvePath(lit)
-			if err != nil {
-				return nil, false, nil
-			}
-			info, err := os.Stat(resolvedAbs)
-			if err != nil || !info.Mode().IsRegular() {
-				return nil, false, nil
-			}
-			abs = resolvedAbs
-		} else if !fi.Mode().IsRegular() {
-			return nil, false, nil
-		}
-		return []walkedFile{{rel: lit, abs: abs, verified: true}}, false, nil
+		return nil, false, nil
 	}
 
 	// Narrow WalkDir root when pattern has a static directory prefix.
-	walkRoot := realRoot
-	if includeGlob.staticPrefix != "" {
-		segs := strings.Split(includeGlob.staticPrefix, "/")
-		cur := realRoot
-		var relPrefix strings.Builder
-		for i, seg := range segs {
-			if defaultSkipDirs[seg] {
-				return nil, false, nil
-			}
-			if i > 0 {
-				relPrefix.WriteByte('/')
-			}
-			relPrefix.WriteString(seg)
-			if ignoreGlobs.hasDirPruning() && ignoreGlobs.shouldSkipDirNormalized(relPrefix.String()) {
-				return nil, false, nil
-			}
-			cur = filepath.Join(cur, seg)
-			fi, err := os.Lstat(cur)
-			if err != nil || !fi.IsDir() || fi.Mode()&fs.ModeSymlink != 0 {
-				return nil, false, nil
-			}
-		}
-		walkRoot = cur
+	walkRoot, ok := narrowWalkRoot(realRoot, includeGlob.staticPrefix, ignoreGlobs)
+	if !ok {
+		return nil, false, nil
 	}
 
 	hasDirPrune := ignoreGlobs.hasDirPruning()
 	var out []walkedFile
 	truncated := false
-	err := filepath.WalkDir(walkRoot, func(p string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(walkRoot, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
@@ -648,51 +689,27 @@ func (s *sandbox) walkEntriesFiltered(pattern string, maxFiles int, ignore []str
 			return s.ctx.Err()
 		}
 		if d.IsDir() {
-			if p == walkRoot {
-				return nil
-			}
-			if defaultSkipDirs[d.Name()] {
+			if shouldSkipWalkDir(p, walkRoot, realRoot, d.Name(), hasDirPrune, ignoreGlobs) {
 				return filepath.SkipDir
-			}
-			if hasDirPrune {
-				relDir := relFromRoot(realRoot, p)
-				if ignoreGlobs.shouldSkipDirNormalized(relDir) {
-					return filepath.SkipDir
-				}
 			}
 			return nil
 		}
 		relSlash := relFromRoot(realRoot, p)
-		if relSlash == "" {
+		if relSlash == "" || ignoreGlobs.matchNormalized(relSlash) || !includeGlob.matchNormalized(relSlash) {
 			return nil
 		}
-		if ignoreGlobs.matchNormalized(relSlash) {
+		if allow != nil && !allow(relSlash) {
 			return nil
 		}
-		if includeGlob.matchNormalized(relSlash) {
-			if allow != nil && !allow(relSlash) {
-				return nil
-			}
-			abs := p
-			if d.Type()&fs.ModeSymlink != 0 {
-				resolvedAbs, _, err := s.resolvePath(relSlash)
-				if err != nil {
-					return nil
-				}
-				info, err := os.Stat(resolvedAbs)
-				if err != nil || !info.Mode().IsRegular() {
-					return nil
-				}
-				abs = resolvedAbs
-			} else if !d.Type().IsRegular() {
-				return nil
-			}
-			if len(out) >= maxFiles {
-				truncated = true
-				return filepath.SkipAll
-			}
-			out = append(out, walkedFile{rel: relSlash, abs: abs, verified: true})
+		abs, ok := s.verifyWalkedRegularFile(relSlash, p, d.Type())
+		if !ok {
+			return nil
 		}
+		if len(out) >= maxFiles {
+			truncated = true
+			return filepath.SkipAll
+		}
+		out = append(out, walkedFile{rel: relSlash, abs: abs, verified: true})
 		return nil
 	})
 	return out, truncated, err

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -670,6 +671,178 @@ func BenchmarkWalkFilesWaterfall(b *testing.B) {
 			}); err != nil {
 				b.Fatalf("scanEntriesParallel: %v", err)
 			}
+		}
+	})
+}
+
+func TestVerifyWalkedRegularFile(t *testing.T) {
+	wsDir, _ := setupSymlinkContainmentFixture(t)
+	realRoot, err := filepath.EvalSymlinks(wsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb := &sandbox{ctx: context.Background(), root: wsDir, realRoot: realRoot}
+
+	t.Run("regular_file", func(t *testing.T) {
+		p := filepath.Join(realRoot, "workspace.go")
+		fi, err := os.Lstat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, ok := sb.verifyWalkedRegularFile("workspace.go", p, fi.Mode())
+		if !ok || got != p {
+			t.Fatalf("verifyWalkedRegularFile(workspace.go) = (%q, %v), want (%q, true)", got, ok, p)
+		}
+	})
+
+	t.Run("in_workspace_symlink", func(t *testing.T) {
+		p := filepath.Join(realRoot, "inlink.go")
+		fi, err := os.Lstat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := filepath.Join(realRoot, "workspace.go")
+		got, ok := sb.verifyWalkedRegularFile("inlink.go", p, fi.Mode())
+		if !ok || got != want {
+			t.Fatalf("verifyWalkedRegularFile(inlink.go) = (%q, %v), want (%q, true)", got, ok, want)
+		}
+	})
+
+	for _, rel := range []string{
+		"extlink.go",
+		"dangling_ext.go",
+		"dangling_int.go",
+		"dirlink",
+		"extdirlink",
+		"sub",
+	} {
+		t.Run("reject_"+rel, func(t *testing.T) {
+			p := filepath.Join(realRoot, rel)
+			fi, err := os.Lstat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, ok := sb.verifyWalkedRegularFile(rel, p, fi.Mode()); ok {
+				t.Fatalf("verifyWalkedRegularFile(%q) = (%q, true), want rejected", rel, got)
+			}
+		})
+	}
+
+	t.Run("reject_non_regular_modes", func(t *testing.T) {
+		p := filepath.Join(realRoot, "workspace.go")
+		for _, mode := range []fs.FileMode{fs.ModeNamedPipe, fs.ModeSocket, fs.ModeDevice, fs.ModeDir} {
+			if got, ok := sb.verifyWalkedRegularFile("workspace.go", p, mode); ok {
+				t.Fatalf("verifyWalkedRegularFile(mode=%v) = (%q, true), want rejected", mode, got)
+			}
+		}
+	})
+
+	t.Run("reject_fifo_and_fifo_symlink", func(t *testing.T) {
+		fifoWS, _, _ := setupFIFOWorkspace(t)
+		fifoRoot, err := filepath.EvalSymlinks(fifoWS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fifoSB := &sandbox{ctx: context.Background(), root: fifoWS, realRoot: fifoRoot}
+
+		for _, rel := range []string{"fifo.txt", "fifo_link.txt"} {
+			p := filepath.Join(fifoRoot, rel)
+			fi, err := os.Lstat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, ok := fifoSB.verifyWalkedRegularFile(rel, p, fi.Mode()); ok {
+				t.Fatalf("verifyWalkedRegularFile(%q) = (%q, true), want rejected", rel, got)
+			}
+		}
+		regularP := filepath.Join(fifoRoot, "hello_link.txt")
+		fi, err := os.Lstat(regularP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := filepath.Join(fifoRoot, "hello.txt")
+		if got, ok := fifoSB.verifyWalkedRegularFile("hello_link.txt", regularP, fi.Mode()); !ok || got != want {
+			t.Fatalf("verifyWalkedRegularFile(hello_link.txt) = (%q, %v), want (%q, true)", got, ok, want)
+		}
+	})
+}
+
+func TestNarrowWalkRoot(t *testing.T) {
+	wsDir, _ := setupSymlinkContainmentFixture(t)
+	for _, rel := range []string{
+		"pkg/auth/handler.go",
+		"vendor/lib/a.go",
+		"node_modules/dep/index.js",
+	} {
+		full := filepath.Join(wsDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("x\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	realRoot, err := filepath.EvalSymlinks(wsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("empty_prefix_returns_real_root", func(t *testing.T) {
+		got, ok := narrowWalkRoot(realRoot, "", compiledGlobSet{})
+		if !ok || got != realRoot {
+			t.Fatalf("narrowWalkRoot(empty) = (%q, %v), want (%q, true)", got, ok, realRoot)
+		}
+	})
+
+	t.Run("valid_nested_prefix", func(t *testing.T) {
+		got, ok := narrowWalkRoot(realRoot, "pkg/auth", compiledGlobSet{})
+		want := filepath.Join(realRoot, "pkg", "auth")
+		if !ok || got != want {
+			t.Fatalf("narrowWalkRoot(pkg/auth) = (%q, %v), want (%q, true)", got, ok, want)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		prefix string
+		ignore []string
+	}{
+		{"symlink_internal_dir", "dirlink", nil},
+		{"symlink_external_dir", "extdirlink", nil},
+		{"default_skip_dir", "node_modules/dep", nil},
+		{"ignored_dir", "vendor/lib", []string{"vendor/**"}},
+		{"missing_dir", "doesnotexist/sub", nil},
+		{"regular_file_prefix", "workspace.go", nil},
+	} {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			ignoreSet := compileGlobSet(tc.ignore)
+			if got, ok := narrowWalkRoot(realRoot, tc.prefix, ignoreSet); ok {
+				t.Fatalf("narrowWalkRoot(%q, ignore=%v) = (%q, true), want rejected", tc.prefix, tc.ignore, got)
+			}
+		})
+	}
+}
+
+func TestResolveWalkRealRoot(t *testing.T) {
+	wsDir := t.TempDir()
+	realRoot, err := filepath.EvalSymlinks(wsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("resolves_when_realRoot_empty", func(t *testing.T) {
+		sb := &sandbox{ctx: context.Background(), root: wsDir}
+		got, ok, err := sb.resolveWalkRealRoot()
+		if err != nil || !ok || got != filepath.Clean(realRoot) {
+			t.Fatalf("resolveWalkRealRoot() = (%q, %v, %v), want (%q, true, nil)", got, ok, err, filepath.Clean(realRoot))
+		}
+	})
+
+	t.Run("missing_root_returns_not_ok_without_error", func(t *testing.T) {
+		sb := &sandbox{ctx: context.Background(), root: filepath.Join(wsDir, "nonexistent")}
+		got, ok, err := sb.resolveWalkRealRoot()
+		if err != nil || ok || got != "" {
+			t.Fatalf("resolveWalkRealRoot(missing) = (%q, %v, %v), want (\"\", false, nil)", got, ok, err)
 		}
 	})
 }
