@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1005,3 +1007,459 @@ func TestJobManagerListCachesFinishedSummaryAndTracksLiveJobs(t *testing.T) {
 		t.Fatalf("expected HasRunningJobs() == false after Remove")
 	}
 }
+
+func referenceDistillCheckOutput(code int, stdout, stderr string, timedOut bool, filterRe *regexp.Regexp, maxMatches, tailLines, contextLines int) checkResult {
+	combined := stdout
+	if stderr != "" {
+		if combined != "" && !strings.HasSuffix(combined, "\n") {
+			combined += "\n"
+		}
+		combined += stderr
+	}
+	allLines := strings.Split(strings.TrimRight(combined, "\n"), "\n")
+	if len(allLines) == 1 && allLines[0] == "" {
+		allLines = nil
+	}
+	matches := make([]string, 0, 16)
+	matchCount := 0
+	captured := make(map[int]bool)
+	nonEmpty := make([]string, 0, len(allLines))
+	for idx, l := range allLines {
+		if strings.TrimSpace(l) != "" {
+			nonEmpty = append(nonEmpty, l)
+		}
+		if filterRe.MatchString(l) {
+			matchCount++
+			if len(matches) < maxMatches && !captured[idx] {
+				matches = append(matches, l)
+				captured[idx] = true
+			}
+			added := 0
+			for j := idx + 1; j < len(allLines) && added < contextLines && len(matches) < maxMatches; j++ {
+				if strings.TrimSpace(allLines[j]) == "" {
+					continue
+				}
+				if !captured[j] {
+					matches = append(matches, allLines[j])
+					captured[j] = true
+					added++
+				}
+			}
+		}
+	}
+	var tail []string
+	if tailLines > 0 && len(nonEmpty) > 0 {
+		startTail := max(len(nonEmpty)-tailLines, 0)
+		tail = nonEmpty[startTail:]
+	}
+	ok := code == 0 && !timedOut
+	outId := ""
+	if len(combined) > 0 && (!ok || len(combined) > 2048) {
+		outId = "cached"
+	}
+	return checkResult{
+		OK:         ok,
+		Code:       code,
+		TimedOut:   timedOut,
+		TotalLines: len(allLines),
+		MatchCount: matchCount,
+		Matches:    matches,
+		Tail:       tail,
+		OutputId:   outId,
+		Bytes:      len(combined),
+	}
+}
+
+func assertCheckResultEqual(t *testing.T, label string, got, want checkResult) {
+	t.Helper()
+	if got.OK != want.OK || got.Code != want.Code || got.TimedOut != want.TimedOut ||
+		got.TotalLines != want.TotalLines || got.MatchCount != want.MatchCount ||
+		got.Bytes != want.Bytes {
+		t.Fatalf("%s: scalar mismatch:\n got: %+v\nwant: %+v", label, got, want)
+	}
+	if (got.OutputId != "") != (want.OutputId != "") {
+		t.Fatalf("%s: OutputId presence mismatch: got=%q want=%q", label, got.OutputId, want.OutputId)
+	}
+	if (got.Matches == nil) != (want.Matches == nil) {
+		t.Fatalf("%s: Matches nilness mismatch: got=%#v want=%#v", label, got.Matches, want.Matches)
+	}
+	if !slices.Equal(got.Matches, want.Matches) {
+		t.Fatalf("%s: Matches mismatch:\n got: %#v\nwant: %#v", label, got.Matches, want.Matches)
+	}
+	if (got.Tail == nil) != (want.Tail == nil) {
+		t.Fatalf("%s: Tail nilness mismatch: got=%#v want=%#v", label, got.Tail, want.Tail)
+	}
+	if !slices.Equal(got.Tail, want.Tail) {
+		t.Fatalf("%s: Tail mismatch:\n got: %#v\nwant: %#v", label, got.Tail, want.Tail)
+	}
+}
+
+func TestDistillCheckOutputEquivalence(t *testing.T) {
+	customRe := regexp.MustCompile(`WARN:[0-9]+`)
+	cases := []struct {
+		name         string
+		code         int
+		stdout       string
+		stderr       string
+		timedOut     bool
+		filterRe     *regexp.Regexp
+		maxMatches   int
+		tailLines    int
+		contextLines int
+	}{
+		{
+			name:         "empty output",
+			code:         0,
+			stdout:       "",
+			stderr:       "",
+			filterRe:     defaultCheckFailRe,
+			maxMatches:   50,
+			tailLines:    15,
+			contextLines: 3,
+		},
+		{
+			name:         "only newlines",
+			code:         1,
+			stdout:       "\n\n\n",
+			stderr:       "",
+			filterRe:     defaultCheckFailRe,
+			maxMatches:   50,
+			tailLines:    15,
+			contextLines: 3,
+		},
+		{
+			name:         "only whitespace lines",
+			code:         0,
+			stdout:       "   \n\t\n\u00a0\n",
+			stderr:       "",
+			filterRe:     defaultCheckFailRe,
+			maxMatches:   50,
+			tailLines:    15,
+			contextLines: 3,
+		},
+		{
+			name:         "leading newline and single line",
+			code:         0,
+			stdout:       "\nhello world\n",
+			stderr:       "",
+			filterRe:     defaultCheckFailRe,
+			maxMatches:   50,
+			tailLines:    15,
+			contextLines: 3,
+		},
+		{
+			name:         "stdout without trailing newline plus stderr",
+			code:         1,
+			stdout:       "step 1\nstep 2",
+			stderr:       "ERROR: boom\nstack 1\nstack 2\nstack 3\nstack 4\n",
+			filterRe:     defaultCheckFailRe,
+			maxMatches:   50,
+			tailLines:    3,
+			contextLines: 2,
+		},
+		{
+			name:         "overlapping consecutive matches",
+			code:         1,
+			stdout:       "ok 1\nFAIL 1\nFAIL 2\nctx A\nctx B\nctx C\nctx D\nok 2\n",
+			stderr:       "",
+			filterRe:     defaultCheckFailRe,
+			maxMatches:   50,
+			tailLines:    5,
+			contextLines: 2,
+		},
+		{
+			name:         "three overlapping consecutive matches",
+			code:         1,
+			stdout:       "FAIL 1\nFAIL 2\nFAIL 3\nc1\nc2\nc3\nc4\nc5\nc6\nc7\n",
+			stderr:       "",
+			filterRe:     defaultCheckFailRe,
+			maxMatches:   50,
+			tailLines:    4,
+			contextLines: 2,
+		},
+		{
+			name:         "overlapping matches with blank lines in context",
+			code:         1,
+			stdout:       "FAIL 1\n\n   \nc1\nFAIL 2\n\nc2\nc3\nc4\nc5\n",
+			stderr:       "",
+			filterRe:     defaultCheckFailRe,
+			maxMatches:   50,
+			tailLines:    4,
+			contextLines: 2,
+		},
+		{
+			name:         "maxMatches cap preserves matchCount",
+			code:         1,
+			stdout:       "FAIL 1\nc1\nc2\nFAIL 2\nc3\nFAIL 3\nFAIL 4\n",
+			stderr:       "",
+			filterRe:     defaultCheckFailRe,
+			maxMatches:   3,
+			tailLines:    2,
+			contextLines: 2,
+		},
+		{
+			name:         "maxMatches zero still counts matches",
+			code:         1,
+			stdout:       "FAIL 1\nERROR 2\nok\n",
+			stderr:       "",
+			filterRe:     defaultCheckFailRe,
+			maxMatches:   0,
+			tailLines:    2,
+			contextLines: 2,
+		},
+		{
+			name:         "tailLines zero yields nil tail",
+			code:         0,
+			stdout:       "a\nb\nc\n",
+			stderr:       "",
+			filterRe:     defaultCheckFailRe,
+			maxMatches:   50,
+			tailLines:    0,
+			contextLines: 3,
+		},
+		{
+			name:         "tailLines exact multiple of nonEmpty count",
+			code:         0,
+			stdout:       "1\n2\n3\n4\n5\n6\n",
+			stderr:       "",
+			filterRe:     defaultCheckFailRe,
+			maxMatches:   50,
+			tailLines:    3,
+			contextLines: 0,
+		},
+		{
+			name:         "tailLines larger than nonEmpty count",
+			code:         0,
+			stdout:       "1\n\n2\n",
+			stderr:       "",
+			filterRe:     defaultCheckFailRe,
+			maxMatches:   50,
+			tailLines:    10,
+			contextLines: 0,
+		},
+		{
+			name:         "all default tokens and unicode symbols",
+			code:         1,
+			stdout:       "--- FAIL: TestA\nTypeError: x\nERR! npm\nerr_assertion\nException in thread\npanic: nil\nfatal: bad\nnot ok 1\n✗ test 1\n✘ test 2\n✖ test 3\nnot o\u212a 2\nerr_a\u017f\u017fertion\n✓ passed\n",
+			stderr:       "",
+			filterRe:     defaultCheckFailRe,
+			maxMatches:   50,
+			tailLines:    5,
+			contextLines: 0,
+		},
+		{
+			name:         "custom regex filter",
+			code:         0,
+			stdout:       "ok\nFAIL ignored by custom\nWARN:42 something\ndetail 1\ndetail 2\nWARN:99 next\ndetail 3\n",
+			stderr:       "",
+			filterRe:     customRe,
+			maxMatches:   50,
+			tailLines:    4,
+			contextLines: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := distillCheckOutput(tc.code, tc.stdout, tc.stderr, tc.timedOut, tc.filterRe, tc.maxMatches, tc.tailLines, tc.contextLines)
+			want := referenceDistillCheckOutput(tc.code, tc.stdout, tc.stderr, tc.timedOut, tc.filterRe, tc.maxMatches, tc.tailLines, tc.contextLines)
+			assertCheckResultEqual(t, tc.name, got, want)
+		})
+	}
+
+	// Randomized equivalence fuzzing across diverse lines and parameters.
+	rng := rand.New(rand.NewSource(12345))
+	linePool := []string{
+		"",
+		"   ",
+		"\t",
+		"=== RUN   TestSomething",
+		"--- PASS: TestSomething (0.01s)",
+		"ok  \tpkg/foo\t0.123s",
+		"--- FAIL: TestBroken (0.02s)",
+		"    foo_test.go:42: Error: expected 1, got 2",
+		"ERR! code ELIFECYCLE",
+		"ERR_ASSERTION: boom",
+		"NullPointerException at line 10",
+		"panic: runtime error",
+		"fatal: not a git repository",
+		"not ok 3 - should work",
+		"✗ failed test",
+		"✘ failed test",
+		"✖ failed test",
+		"✓ passed test with unicode é",
+		"not o\u212a 4 - kelvin sign",
+		"err_a\u017f\u017fertion - long s",
+		"WARN:123 custom warning",
+		"regular non-matching line with panic and fatal without colon",
+	}
+	for i := range 200 {
+		nOut := rng.Intn(40)
+		var sbOut, sbErr strings.Builder
+		for range nOut {
+			sbOut.WriteString(linePool[rng.Intn(len(linePool))])
+			sbOut.WriteByte('\n')
+		}
+		nErr := rng.Intn(10)
+		for range nErr {
+			sbErr.WriteString(linePool[rng.Intn(len(linePool))])
+			sbErr.WriteByte('\n')
+		}
+		filter := defaultCheckFailRe
+		if i%5 == 0 {
+			filter = customRe
+		}
+		maxM := []int{0, 1, 3, 10, 50}[rng.Intn(5)]
+		tailL := []int{0, 1, 3, 7, 15}[rng.Intn(5)]
+		ctxL := []int{0, 1, 2, 3}[rng.Intn(4)]
+		code := rng.Intn(2)
+		got := distillCheckOutput(code, sbOut.String(), sbErr.String(), false, filter, maxM, tailL, ctxL)
+		want := referenceDistillCheckOutput(code, sbOut.String(), sbErr.String(), false, filter, maxM, tailL, ctxL)
+		assertCheckResultEqual(t, fmt.Sprintf("fuzz-%d", i), got, want)
+	}
+}
+
+func makeDistillBenchOutput(lines int, withMatches bool) string {
+	var sb strings.Builder
+	sb.Grow(lines * 48)
+	for i := range lines {
+		if withMatches && i%500 == 250 {
+			fmt.Fprintf(&sb, "--- FAIL: TestSuiteCase%05d (0.01s)\n", i)
+		} else {
+			fmt.Fprintf(&sb, "--- PASS: TestSuiteCase%05d (0.00s)\n", i)
+		}
+	}
+	return sb.String()
+}
+
+func TestMatchDefaultCheckFailEquivalence(t *testing.T) {
+	lines := []string{
+		"",
+		"   ",
+		"--- PASS: TestFoo (0.00s)",
+		"ok  \tcode-mode-mcp\t0.123s",
+		"FAIL",
+		"fail",
+		"FaIlEd to build",
+		"--- FAIL: TestBar",
+		"ERROR",
+		"error",
+		"AssertionError: expected true",
+		"ReferenceError: x is not defined",
+		"TypeError: cannot read property",
+		"SyntaxError: unexpected token",
+		"ERR!",
+		"err! npm failure",
+		"ERR_ASSERTION",
+		"err_assertion",
+		"Exception",
+		"NullPointerException",
+		"panic:",
+		"PANIC: runtime error",
+		"fatal:",
+		"FATAL: repository not found",
+		"not ok",
+		"NOT OK 1 - test",
+		"✗",
+		"✘",
+		"✖",
+		"  ✗ test failed",
+		"  ✘ test failed",
+		"  ✖ test failed",
+		"✓ passed",
+		"✓ passed with FAIL",
+		"✓ passed with unicode é and no error token",
+		"not o\u212a 1",         // Unicode Kelvin sign folds to 'k'
+		"err_a\u017f\u017fertion", // Unicode long s folds to 's'
+		"panic without colon",
+		"fatal without colon",
+		"err without bang or or",
+		"err_assert",
+		"not_ok",
+		"not\tok",
+		"except",
+		"f",
+		"fa",
+		"fai",
+		"e",
+		"er",
+		"err",
+		"p",
+		"n",
+		"\xe2\x9c",     // truncated UTF-8 prefix of cross symbols
+		"\xe2\x9c\x95", // ✓ (U+2715 ✕) not in defaultCheckFailRe
+		"\xe2\x9c\x99", // ✙ (U+2719) not in defaultCheckFailRe
+	}
+	for _, line := range lines {
+		got := matchDefaultCheckFail(line)
+		want := defaultCheckFailRe.MatchString(line)
+		if got != want {
+			t.Errorf("matchDefaultCheckFail(%q) = %v, want %v", line, got, want)
+		}
+	}
+}
+
+func TestDistillCheckOutputAllocations(t *testing.T) {
+	out := makeDistillBenchOutput(10000, false)
+	// Warm up globalOutputCache so steady-state allocations reflect only per-call work.
+	_ = distillCheckOutput(0, out, "", false, defaultCheckFailRe, 50, 15, 3)
+
+	const runs = 20
+	allocs := testing.AllocsPerRun(runs, func() {
+		res := distillCheckOutput(0, out, "", false, defaultCheckFailRe, 50, 15, 3)
+		if res.TotalLines != 10000 || len(res.Tail) != 15 || res.MatchCount != 0 {
+			t.Fatalf("unexpected result: total=%d tail=%d matches=%d", res.TotalLines, len(res.Tail), res.MatchCount)
+		}
+	})
+	if allocs > 10 {
+		t.Fatalf("expected O(1) allocations for streaming distillCheckOutput on 10k lines, got %.1f allocs/run", allocs)
+	}
+
+	var m1, m2 runtime.MemStats
+	runtime.ReadMemStats(&m1)
+	for range runs {
+		_ = distillCheckOutput(0, out, "", false, defaultCheckFailRe, 50, 15, 3)
+	}
+	runtime.ReadMemStats(&m2)
+	bytesPerRun := (m2.TotalAlloc - m1.TotalAlloc) / runs
+	if bytesPerRun > 4096 {
+		t.Fatalf("expected O(tailLines) bytes allocated for 10k lines, got %d B/run (want <= 4096)", bytesPerRun)
+	}
+}
+
+func BenchmarkDistillCheckOutput_1kLines(b *testing.B) {
+	out := makeDistillBenchOutput(1000, false)
+	b.SetBytes(int64(len(out)))
+	b.ResetTimer()
+	for range b.N {
+		_ = distillCheckOutput(0, out, "", false, defaultCheckFailRe, 50, 15, 3)
+	}
+}
+
+func BenchmarkDistillCheckOutput_10kLines(b *testing.B) {
+	out := makeDistillBenchOutput(10000, false)
+	b.SetBytes(int64(len(out)))
+	b.ResetTimer()
+	for range b.N {
+		_ = distillCheckOutput(0, out, "", false, defaultCheckFailRe, 50, 15, 3)
+	}
+}
+
+func BenchmarkDistillCheckOutput_50kLines(b *testing.B) {
+	out := makeDistillBenchOutput(50000, false)
+	b.SetBytes(int64(len(out)))
+	b.ResetTimer()
+	for range b.N {
+		_ = distillCheckOutput(0, out, "", false, defaultCheckFailRe, 50, 15, 3)
+	}
+}
+
+func BenchmarkDistillCheckOutput_10kLinesWithMatches(b *testing.B) {
+	out := makeDistillBenchOutput(10000, true)
+	b.SetBytes(int64(len(out)))
+	b.ResetTimer()
+	for range b.N {
+		_ = distillCheckOutput(1, out, "", false, defaultCheckFailRe, 50, 15, 3)
+	}
+}
+
