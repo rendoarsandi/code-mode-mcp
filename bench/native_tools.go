@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -15,7 +14,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"code-mode-mcp/internal/safepath"
@@ -47,52 +45,6 @@ func readRegularFileBounded(path string, maxBytes int64) ([]byte, error) {
 		return nil, fmt.Errorf("read %s: file size exceeds limit of %d bytes", path, maxBytes)
 	}
 	return data, nil
-}
-
-func checkRegularWriteTarget(path string) error {
-	info, err := os.Lstat(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	if info.IsDir() {
-		return fmt.Errorf("write %s: is a directory", path)
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("write %s: not a regular file", path)
-	}
-	return nil
-}
-
-func writeRegularFile(path string, data []byte, perm os.FileMode) error {
-	if err := checkRegularWriteTarget(path); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, perm)
-	if err != nil {
-		return err
-	}
-	info, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return err
-	}
-	if info.IsDir() {
-		_ = f.Close()
-		return fmt.Errorf("write %s: is a directory", path)
-	}
-	if !info.Mode().IsRegular() {
-		_ = f.Close()
-		return fmt.Errorf("write %s: not a regular file", path)
-	}
-	_, wErr := f.Write(data)
-	cErr := f.Close()
-	if wErr != nil {
-		return wErr
-	}
-	return cErr
 }
 
 type cappedOutputBuffer struct {
@@ -158,13 +110,13 @@ func (w *NativeWorkspace) realRoot() (string, error) {
 	return realRoot, nil
 }
 
-func (w *NativeWorkspace) resolve(rel string) (string, error) {
+func (w *NativeWorkspace) resolveWithRoot(rel string) (string, string, error) {
 	realRoot, err := w.realRoot()
 	if err != nil {
-		return "", fmt.Errorf("path %q escapes workspace root", rel)
+		return "", "", fmt.Errorf("path %q escapes workspace root", rel)
 	}
 	if rel == "" {
-		return realRoot, nil
+		return realRoot, realRoot, nil
 	}
 	var candidate string
 	if filepath.IsAbs(rel) {
@@ -174,12 +126,17 @@ func (w *NativeWorkspace) resolve(rel string) (string, error) {
 	}
 	resolvedTarget, err := safepath.ResolveCanonicalPath(candidate)
 	if err != nil {
-		return "", fmt.Errorf("path %q escapes workspace root", rel)
+		return "", "", fmt.Errorf("path %q escapes workspace root", rel)
 	}
 	if !safepath.IsWithinRoot(realRoot, resolvedTarget) {
-		return "", fmt.Errorf("path %q escapes workspace root", rel)
+		return "", "", fmt.Errorf("path %q escapes workspace root", rel)
 	}
-	return resolvedTarget, nil
+	return realRoot, resolvedTarget, nil
+}
+
+func (w *NativeWorkspace) resolve(rel string) (string, error) {
+	_, resolvedTarget, err := w.resolveWithRoot(rel)
+	return resolvedTarget, err
 }
 
 // ReadFile mimics standard agent read_file output (1-based numbered lines,
@@ -350,7 +307,7 @@ func (w *NativeWorkspace) Grep(regexPattern, fileGlob string, maxHits int) (stri
 // EditFile performs exact target->replacement substitution (all occurrences if replaceAll,
 // otherwise requires a unique match).
 func (w *NativeWorkspace) EditFile(rel, target, replacement string, replaceAll bool) (string, error) {
-	full, err := w.resolve(rel)
+	realRoot, full, err := w.resolveWithRoot(rel)
 	if err != nil {
 		return "", err
 	}
@@ -372,7 +329,7 @@ func (w *NativeWorkspace) EditFile(rel, target, replacement string, replaceAll b
 	} else {
 		updated = strings.Replace(src, target, replacement, 1)
 	}
-	if err := writeRegularFile(full, []byte(updated), 0o644); err != nil {
+	if _, err := safepath.WriteRegularFileContained(realRoot, full, []byte(updated), 0o644); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("Edited %s (%d replacement(s))", rel, count), nil
@@ -380,17 +337,11 @@ func (w *NativeWorkspace) EditFile(rel, target, replacement string, replaceAll b
 
 // WriteFile writes full content to a file inside the workspace.
 func (w *NativeWorkspace) WriteFile(rel, content string) (string, error) {
-	full, err := w.resolve(rel)
+	realRoot, full, err := w.resolveWithRoot(rel)
 	if err != nil {
 		return "", err
 	}
-	if err := checkRegularWriteTarget(full); err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-		return "", err
-	}
-	if err := writeRegularFile(full, []byte(content), 0o644); err != nil {
+	if _, err := safepath.WriteRegularFileContained(realRoot, full, []byte(content), 0o644); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("Wrote %s (%d bytes)", rel, len(content)), nil
