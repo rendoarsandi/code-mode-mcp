@@ -863,6 +863,36 @@ type fsEditFailure struct {
 	msg  string
 }
 
+func matchLineNumbersHint(data []byte, spans [][2]int) string {
+	if len(spans) == 0 {
+		return ""
+	}
+	const maxShown = 12
+	limit := len(spans)
+	if limit > maxShown {
+		limit = maxShown
+	}
+	lines := make([]string, 0, limit+1)
+	lineNo := 1
+	pos := 0
+	for i := 0; i < limit; i++ {
+		off := spans[i][0]
+		if off > len(data) {
+			off = len(data)
+		}
+		if off > pos {
+			lineNo += bytes.Count(data[pos:off], []byte{'\n'})
+			pos = off
+		}
+		lines = append(lines, strconv.Itoa(lineNo))
+	}
+	suffix := ""
+	if len(spans) > maxShown {
+		suffix = fmt.Sprintf(", +%d more", len(spans)-maxShown)
+	}
+	return " at lines " + strings.Join(lines, ", ") + suffix
+}
+
 func applyFSEditSpec(curBytes []byte, rel string, idx int, sp fsEditSpec, isMulti bool) ([]byte, int, bool, *fsEditFailure) {
 	spans := findLiteralMatchesBytes(curBytes, []byte(sp.target), sp.opts.wholeWord)
 	count := len(spans)
@@ -871,6 +901,8 @@ func applyFSEditSpec(curBytes []byte, rel string, idx int, sp fsEditSpec, isMult
 		hint := ""
 		if count == 0 {
 			hint = findClosestLineHint(string(curBytes), sp.target)
+		} else if count > 1 {
+			hint = matchLineNumbersHint(curBytes, spans)
 		}
 		return curBytes, 0, false, &fsEditFailure{
 			soft: sp.opts.soft,
@@ -893,14 +925,14 @@ func applyFSEditSpec(curBytes []byte, rel string, idx int, sp fsEditSpec, isMult
 		return curBytes, 0, false, &fsEditFailure{
 			soft: sp.opts.soft,
 			occ:  count,
-			msg:  fmt.Sprintf("%starget %q matched %d times in %s, exceeds maxReplacements=%d", fsEditErrorPrefix(isMulti, idx), prev, count, rel, sp.opts.maxReplacements),
+			msg:  fmt.Sprintf("%starget %q matched %d times in %s%s, exceeds maxReplacements=%d", fsEditErrorPrefix(isMulti, idx), prev, count, rel, matchLineNumbersHint(curBytes, spans), sp.opts.maxReplacements),
 		}
 	}
 	if count > 1 && !sp.opts.replaceAll && sp.opts.expectCount == 0 {
 		return curBytes, 0, false, &fsEditFailure{
 			soft: sp.opts.soft,
 			occ:  count,
-			msg:  fmt.Sprintf("%starget %q matched %d times in %s (pass { replaceAll: true } or add surrounding context)", fsEditErrorPrefix(isMulti, idx), prev, count, rel),
+			msg:  fmt.Sprintf("%starget %q matched %d times in %s%s (pass { replaceAll: true }, add surrounding context, or use fs.editLines)", fsEditErrorPrefix(isMulti, idx), prev, count, rel, matchLineNumbersHint(curBytes, spans)),
 		}
 	}
 	if sp.opts.replaceAll || sp.opts.expectCount > 0 {

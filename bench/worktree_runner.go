@@ -101,17 +101,17 @@ STRICT RULES:
 	case "hybrid":
 		policy = fmt.Sprintf(`BENCHMARK ARM: HYBRID CODE MODE
 STRICT RULES:
-- Use code-mode MCP code_read (passing cwd: %q on first call) for 3+ files, repo discovery/audits, cross-file grep/grepFn/findSymbol/callers, large files (fs.readSmart/fs.symbols/fs.readFn), and read-only git inspection; batch discovery into 1-3 scripts.
+- Use code-mode MCP code_read (passing cwd: %q on first call; use fs.glob, not fs.list) for 3+ files, repo discovery/audits, cross-file grep/grepFn/findSymbol/callers, large files (fs.readSmart/fs.symbols/fs.readFn), and read-only git inspection; batch discovery into 1-2 scripts with compact file:line output (stay <=9000B stdout to avoid truncation).
 - Use native read_file only for 1-2 small known files, native edit_file/write_file for 1-9 file edits, native run_command for builds/tests, and code_exec only for 10+ file bulk refactors.
 - Work strictly inside this isolated git worktree directory: %s
 - Do not modify files outside %s.`, worktreeDir, worktreeDir, worktreeDir)
 	case "codemode":
 		policy = fmt.Sprintf(`BENCHMARK ARM: CODE MODE
 STRICT RULES:
-- Use code-mode MCP (pass cwd: %q on first call; sync Goja ES6 only — no async/await/Promise; always call fs.* — no bare grep/read globals).
+- Use code-mode MCP (pass cwd: %q on first call; sync Goja ES6 only — no async/await/Promise; always call fs.* — no bare grep/read globals; use fs.glob, not fs.list).
 - Do NOT use native file-reading/search/editing tools (read_file, view_file, grep_search, find_by_name, list_dir, edit_file, write_file).
-- Batch all discovery & targeted reads into 1-2 code_read scripts (use fs.grep(re, globOrDir, {ignore:['**/*_test.go']}), fs.readLines(p, s, e), fs.readFn(p, symOrArr)) and print compact file:line: text.
-- Batch all edits + sh.check(...) verification into 1 code_exec call with diffMode:'stat' (print every sh.check .ok/.code; do not re-run the same tests in run_command once passed). Note: linked/detached worktrees store .git outside the worktree, so use run_command if you need git status/diff.
+- Batch all discovery & targeted reads into 1-2 code_read scripts (use fs.grep(re, globOrDir, {ignore:['**/*_test.go']}), fs.readLines(p, s, e), fs.readFn(p, symOrArr)) and print compact file:line: text (stay <=9000B stdout to avoid truncation).
+- Apply edits with code_exec (diffMode:'stat'), using unique surrounding context or fs.editLines so edits match cleanly; split large production + test edits into separate calls (or preview with dryRun:true) rather than putting 40KB+ in one risky batch. Verify with sh.check(...) (print every .ok/.code; do not re-run the same tests in run_command once passed). Note: linked/detached worktrees store .git outside the worktree, so use run_command if you need git status/diff.
 - Work strictly inside this isolated git worktree directory: %s
 - Do not modify files outside %s.`, worktreeDir, worktreeDir, worktreeDir)
 	default:
@@ -406,7 +406,16 @@ func runSingleWorktreeArm(ctx context.Context, cfg WorktreeBenchConfig, repoRoot
 	cmd.Dir = wt.WorktreeDir
 	cmd.Stdin = strings.NewReader(WorktreeArmPrompt(arm, wt.WorktreeDir, cfg.Prompt))
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
+	if cfg.Progress != nil {
+		cmd.Stdout = &streamProgressTee{
+			dst:      &stdout,
+			progress: cfg.Progress,
+			prefix:   fmt.Sprintf("[%d/%d] arm=%s", seq, max(len(cfg.Arms), 1), arm),
+			started:  started,
+		}
+	} else {
+		cmd.Stdout = &stdout
+	}
 	cmd.Stderr = &stderr
 
 	runErr := cmd.Run()
@@ -475,8 +484,8 @@ func FormatWorktreeABMarkdown(results []WorktreeRunResult) string {
 	fmt.Fprintf(&b, "- **Model:** `%s` | **Reasoning Effort:** `%s`\n\n", first.Model, first.Effort)
 
 	b.WriteString("## Arm Comparison (Exact Model-Billed Tokens)\n\n")
-	b.WriteString("| Arm | Pass | Compliant | LLM Steps | Calls (Nat/CM) | Uncached In | Cache Read | Total Prompt | Output | Thinking | Billed Total | Time |\n")
-	b.WriteString("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
+	b.WriteString("| Arm | Pass | Compliant | LLM Steps | Calls (Nat/CM) | Uncached In | Cache Read (Hit%) | Total Prompt | Output (Think/Resp) | Billed (1:0:1) | Weighted (1:0.1:1) | Weighted (1:0.25:1) | Time |\n")
+	b.WriteString("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
 
 	byArm := map[string]WorktreeRunResult{}
 	for _, r := range results {
@@ -489,36 +498,66 @@ func FormatWorktreeABMarkdown(results []WorktreeRunResult) string {
 		if !r.ArmCompliant {
 			comp = fmt.Sprintf("NO (%d)", len(r.Metrics.ArmViolations))
 		}
-		fmt.Fprintf(&b, "| %s | %s (%.2f) | %s | %d | %d (%d/%d) | %d | %d | %d | %d | %d | %d | %.1fs |\n",
+		hitPct := 0.0
+		if r.Metrics.TotalPromptTokens > 0 {
+			hitPct = 100.0 * float64(r.Metrics.CacheReadTokens) / float64(r.Metrics.TotalPromptTokens)
+		}
+		respOut := max(r.Metrics.OutputTokens-r.Metrics.ThinkingTokens, 0)
+		w01 := float64(r.Metrics.InputTokens) + 0.1*float64(r.Metrics.CacheReadTokens) + float64(r.Metrics.OutputTokens)
+		w025 := float64(r.Metrics.InputTokens) + 0.25*float64(r.Metrics.CacheReadTokens) + float64(r.Metrics.OutputTokens)
+		fmt.Fprintf(&b, "| %s | %s (%.2f) | %s | %d | %d (%d/%d) | %d | %d (%.1f%%) | %d | %d (%d/%d) | %d | %.0f | %.0f | %.1fs |\n",
 			r.Arm, pass, r.Grade.Score, comp,
 			r.Metrics.LLMSteps,
 			r.Metrics.ToolCalls, r.Metrics.NativeToolCalls, r.Metrics.CodeModeToolCalls,
-			r.Metrics.InputTokens, r.Metrics.CacheReadTokens, r.Metrics.TotalPromptTokens,
-			r.Metrics.OutputTokens, r.Metrics.ThinkingTokens, r.Metrics.TotalBilledTokens,
+			r.Metrics.InputTokens, r.Metrics.CacheReadTokens, hitPct, r.Metrics.TotalPromptTokens,
+			r.Metrics.OutputTokens, r.Metrics.ThinkingTokens, respOut, r.Metrics.TotalBilledTokens,
+			w01, w025,
 			float64(r.DurationMs)/1000.0,
 		)
 	}
 
+	fmtDelta := func(base, other float64) string {
+		if base <= 0 {
+			return "n/a"
+		}
+		d := 100.0 * (other - base) / base
+		if d < 0 {
+			return fmt.Sprintf("**%.1f%%** (saved)", d)
+		}
+		return fmt.Sprintf("**+%.1f%%** (more)", d)
+	}
+
 	if nat, ok := byArm["native"]; ok {
-		b.WriteString("\n## Delta vs. Native Baseline\n")
+		b.WriteString("\n## Delta vs. Native Baseline (`−` = saved, `+` = more)\n")
+		natW01 := float64(nat.Metrics.InputTokens) + 0.1*float64(nat.Metrics.CacheReadTokens) + float64(nat.Metrics.OutputTokens)
+		natW025 := float64(nat.Metrics.InputTokens) + 0.25*float64(nat.Metrics.CacheReadTokens) + float64(nat.Metrics.OutputTokens)
 		for _, other := range []string{"hybrid", "codemode"} {
 			if oth, ok2 := byArm[other]; ok2 {
+				othW01 := float64(oth.Metrics.InputTokens) + 0.1*float64(oth.Metrics.CacheReadTokens) + float64(oth.Metrics.OutputTokens)
+				othW025 := float64(oth.Metrics.InputTokens) + 0.25*float64(oth.Metrics.CacheReadTokens) + float64(oth.Metrics.OutputTokens)
 				fmt.Fprintf(&b, "\n- **%s vs. native:**\n", other)
-				fmt.Fprintf(&b, "  - Total Prompt Tokens (Input+Cache): **%+.1f%%** (`%d -> %d`)\n",
-					pctSavings(nat.Metrics.TotalPromptTokens, oth.Metrics.TotalPromptTokens),
+				fmt.Fprintf(&b, "  - Total Prompt Tokens (Input+Cache): %s (`%d -> %d`)\n",
+					fmtDelta(float64(nat.Metrics.TotalPromptTokens), float64(oth.Metrics.TotalPromptTokens)),
 					nat.Metrics.TotalPromptTokens, oth.Metrics.TotalPromptTokens)
-				fmt.Fprintf(&b, "  - Uncached Input Tokens: **%+.1f%%** (`%d -> %d`)\n",
-					pctSavings(nat.Metrics.InputTokens, oth.Metrics.InputTokens),
+				fmt.Fprintf(&b, "  - Uncached Input Tokens: %s (`%d -> %d`)\n",
+					fmtDelta(float64(nat.Metrics.InputTokens), float64(oth.Metrics.InputTokens)),
 					nat.Metrics.InputTokens, oth.Metrics.InputTokens)
-				fmt.Fprintf(&b, "  - Output Tokens (incl. thinking): **%+.1f%%** (`%d -> %d`)\n",
-					pctSavings(nat.Metrics.OutputTokens, oth.Metrics.OutputTokens),
+				fmt.Fprintf(&b, "  - Cache Read Tokens: %s (`%d -> %d`)\n",
+					fmtDelta(float64(nat.Metrics.CacheReadTokens), float64(oth.Metrics.CacheReadTokens)),
+					nat.Metrics.CacheReadTokens, oth.Metrics.CacheReadTokens)
+				fmt.Fprintf(&b, "  - Output Tokens (incl. thinking): %s (`%d -> %d`)\n",
+					fmtDelta(float64(nat.Metrics.OutputTokens), float64(oth.Metrics.OutputTokens)),
 					nat.Metrics.OutputTokens, oth.Metrics.OutputTokens)
-				fmt.Fprintf(&b, "  - Thinking Tokens: **%+.1f%%** (`%d -> %d`)\n",
-					pctSavings(nat.Metrics.ThinkingTokens, oth.Metrics.ThinkingTokens),
+				fmt.Fprintf(&b, "  - Thinking Tokens: %s (`%d -> %d`)\n",
+					fmtDelta(float64(nat.Metrics.ThinkingTokens), float64(oth.Metrics.ThinkingTokens)),
 					nat.Metrics.ThinkingTokens, oth.Metrics.ThinkingTokens)
-				fmt.Fprintf(&b, "  - Billed Total (Uncached In + Out): **%+.1f%%** (`%d -> %d`)\n",
-					pctSavings(nat.Metrics.TotalBilledTokens, oth.Metrics.TotalBilledTokens),
+				fmt.Fprintf(&b, "  - Billed Total (1:0:1, Uncached In + Out): %s (`%d -> %d`)\n",
+					fmtDelta(float64(nat.Metrics.TotalBilledTokens), float64(oth.Metrics.TotalBilledTokens)),
 					nat.Metrics.TotalBilledTokens, oth.Metrics.TotalBilledTokens)
+				fmt.Fprintf(&b, "  - Weighted Cost (1:0.1:1): %s (`%.0f -> %.0f`)\n",
+					fmtDelta(natW01, othW01), natW01, othW01)
+				fmt.Fprintf(&b, "  - Weighted Cost (1:0.25:1): %s (`%.0f -> %.0f`)\n",
+					fmtDelta(natW025, othW025), natW025, othW025)
 				fmt.Fprintf(&b, "  - LLM Steps / Tool Calls: **`%d -> %d` steps** | **`%d -> %d` calls** | **Time: `%.1fs -> %.1fs`**\n",
 					nat.Metrics.LLMSteps, oth.Metrics.LLMSteps,
 					nat.Metrics.ToolCalls, oth.Metrics.ToolCalls,
@@ -549,4 +588,64 @@ func FormatWorktreeABMarkdown(results []WorktreeRunResult) string {
 	}
 
 	return b.String()
+}
+
+type streamProgressTee struct {
+	dst      *bytes.Buffer
+	progress io.Writer
+	prefix   string
+	started  time.Time
+	partial  []byte
+	steps    int
+	seenTool map[int]bool
+}
+
+func (w *streamProgressTee) Write(p []byte) (int, error) {
+	_, _ = w.dst.Write(p)
+	w.partial = append(w.partial, p...)
+	for {
+		idx := bytes.IndexByte(w.partial, '\n')
+		if idx < 0 {
+			break
+		}
+		line := bytes.TrimSpace(w.partial[:idx])
+		w.partial = w.partial[idx+1:]
+		w.emitLine(line)
+	}
+	return len(p), nil
+}
+
+func (w *streamProgressTee) emitLine(line []byte) {
+	if len(line) == 0 || line[0] != '{' || w.progress == nil {
+		return
+	}
+	var env agyStreamEnvelope
+	if err := json.Unmarshal(line, &env); err != nil {
+		return
+	}
+	elapsed := time.Since(w.started).Seconds()
+	if su := env.StepUpdate; su != nil {
+		if su.StepType == "agent_response" && su.State == "DONE" {
+			w.steps++
+			fmt.Fprintf(w.progress, "%s step=%d done (%.1fs)\n", w.prefix, w.steps, elapsed)
+		}
+		if su.StepType == "tool" && su.State == "DONE" {
+			if w.seenTool == nil {
+				w.seenTool = map[int]bool{}
+			}
+			if !w.seenTool[su.StepIndex] {
+				w.seenTool[su.StepIndex] = true
+				name := su.ToolName
+				if name == "" && su.ToolInfo != nil {
+					name = su.ToolInfo.Name
+				}
+				if name == "call_mcp_tool" && su.ToolInfo != nil && su.ToolInfo.Parameters != nil {
+					if mt, ok := su.ToolInfo.Parameters["ToolName"].(string); ok && mt != "" {
+						name = "mcp:" + mt
+					}
+				}
+				fmt.Fprintf(w.progress, "%s tool=%s (%.1fs)\n", w.prefix, name, elapsed)
+			}
+		}
+	}
 }

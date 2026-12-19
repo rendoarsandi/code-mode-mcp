@@ -197,7 +197,11 @@ echo '{"event":"result","result":{"conversation_id":"conv-mock","status":"SUCCES
 	}
 
 	md := FormatWorktreeABMarkdown(results)
-	if !strings.Contains(md, "Git Worktree Live A/B Benchmark Report") || !strings.Contains(md, "hybrid vs. native") {
+	if !strings.Contains(md, "Git Worktree Live A/B Benchmark Report") ||
+		!strings.Contains(md, "hybrid vs. native") ||
+		!strings.Contains(md, "Weighted (1:0.1:1)") ||
+		!strings.Contains(md, "Weighted (1:0.25:1)") ||
+		!strings.Contains(md, "Cache Read (Hit%)") {
 		t.Fatalf("unexpected markdown report:\n%s", md)
 	}
 }

@@ -132,7 +132,7 @@ Sessions & Guardrails:
   - Set allowShell: false for pure read/edit sandboxing with zero shell execution (also automatically disabled when dryRun: true).
   - Timeout defaults to 15000ms for code_read / 90000ms for code_exec (max 300000ms); stdout defaults to 9000 bytes (hard max 9600) in plain text so outputs always stay inline without MCP spillover.`
 
-const serverInstructions = "Sync Goja ES6 only (no async/await, Promise, or import). Always call fs.* (no bare grep/read globals). Batch discovery/reads into 1-2 code_read calls; print compact file:line: text (avoid JSON.stringify of grep arrays). Use fs.grep(re, globOrDir?, {ignore:['**/*_test.go'], maxHits?}), fs.readLines(p, s, e), fs.readSmart([p]), fs.readFn(p, symOrArr). Batch cross-file edits into 1 atomic code_exec call with diffMode:'stat'; use native run_command for long-running builds/tests (when using sh.check in code_exec, print every check's .ok/.code). In linked/detached git worktrees, use run_command for git status/diff. cwd is sticky after first call. Stay <=9000B stdout."
+const serverInstructions = "Sync Goja ES6 only (no async/await, Promise, or import). Always call fs.* (no bare grep/read globals; use fs.glob, not fs.list). Batch discovery/reads into 1-2 code_read calls; print compact file:line: text or filtered functions (stay <=9000B stdout to avoid truncation). Use fs.grep(re, globOrDir?, {ignore:['**/*_test.go'], maxHits?}), fs.readLines(p, s, e), fs.readSmart([p]), fs.readFn(p, symOrArr). Batch related cross-file edits with atomic code_exec (diffMode:'stat'), using unique context or fs.editLines (and split huge prod+test edits so a single mismatch never forces re-emitting a 50KB script). Use native run_command for long-running builds/tests (when using sh.check in code_exec, print every check's .ok/.code). In linked/detached git worktrees, use run_command for git status/diff. cwd is sticky after first call."
 
 func toolsList() []map[string]any {
 	return []map[string]any{
@@ -164,7 +164,7 @@ func toolsList() []map[string]any {
 				"properties": map[string]any{
 					"code": map[string]any{
 						"type":        "string",
-						"description": "Sync JS (optional if files set). Read APIs + vars, files, fs.{edit(p,old,new,opts?)|edit(p,[{target,replacement}],opts?),editLines(p,s,e,rep,opts?),write(p,s),commit(),revert()}, $, sh.{$,quote,tmpFile,tmpDir,run,check,parallel,checkAll,spawn,jobs,wait,kill}. Edits auto-commit before sh.*; when calling sh.check, print every check's .ok/.code.",
+						"description": "Sync JS (optional if files set). Read APIs + vars, files, fs.{edit(p,old,new,opts?)|edit(p,[{target,replacement}],opts?),editLines(p,s,e,rep,opts?),write(p,s),commit(),revert()}, $, sh.{$,quote,tmpFile,tmpDir,run,check,parallel,checkAll,spawn,jobs,wait,kill}. Use unique context or fs.editLines (and split huge prod+test edits) to avoid rollback re-emits; edits auto-commit before sh.*; when calling sh.check, print every check's .ok/.code.",
 					},
 					"vars":           map[string]any{"type": "object", "description": "Raw string map exposed as vars.* (avoids template escaping)."},
 					"files":          map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Rel path -> UTF-8 content map staged before code runs."},
@@ -307,11 +307,18 @@ func formatExecResult(res ExecResult) string {
 			} else {
 				summary = strings.Join(steps, ", ")
 			}
-			fmt.Fprintf(&b, "[completed before error: %s]\n", summary)
+			if res.RolledBack {
+				fmt.Fprintf(&b, "[rolled back before error (no files changed): %s]\n", summary)
+			} else {
+				fmt.Fprintf(&b, "[completed before error: %s]\n", summary)
+			}
 		}
 		b.WriteString("--- error ---\n")
 		b.WriteString(strings.TrimRight(res.Error, "\n"))
 		b.WriteByte('\n')
+		if strings.Contains(res.Error, "Object has no member 'list'") {
+			b.WriteString("[hint: use fs.glob(pattern, { ignore? }) to list files]\n")
+		}
 	}
 	meta := []string{fmt.Sprintf("%dms", res.DurationMs)}
 	if res.SessionId != "" {

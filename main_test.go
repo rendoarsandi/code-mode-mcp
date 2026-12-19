@@ -121,8 +121,20 @@ func TestEditStrictnessMultiEditAndPerHunkDiff(t *testing.T) {
 		Cwd:  tmp,
 		Code: `fs.edit("big.js", "if (flag) run();", "if (flag) runFast();");`,
 	})
-	if !strings.Contains(resAmb.Error, "matched 2 times") {
-		t.Fatalf("expected ambiguity error, got: %+v", resAmb)
+	if !strings.Contains(resAmb.Error, "matched 2 times") || !strings.Contains(resAmb.Error, "at lines ") {
+		t.Fatalf("expected ambiguity error with line numbers, got: %+v", resAmb)
+	}
+	rbRendered := formatExecResult(ExecResult{
+		RolledBack:           true,
+		CompletedBeforeError: []string{`fs.edit("a.js")`},
+		Error:                "TypeError: Object has no member 'list'",
+		DurationMs:           5,
+	})
+	if !strings.Contains(rbRendered, "[rolled back before error (no files changed):") {
+		t.Fatalf("expected honest rolled-back label, got:\n%s", rbRendered)
+	}
+	if !strings.Contains(rbRendered, "fs.glob") {
+		t.Fatalf("expected fs.glob hint for fs.list typo, got:\n%s", rbRendered)
 	}
 
 	// 4. Ambiguous succeeds with { replaceAll: true } AND reports exact per-hunk (+2/-2 lines), NOT (+151/-151)!
