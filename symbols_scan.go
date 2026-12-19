@@ -2,7 +2,6 @@ package main
 
 import (
 	"path/filepath"
-	"regexp"
 	"strings"
 )
 
@@ -14,47 +13,6 @@ type symbolInfo struct {
 	Line      int    `json:"line"`
 	EndLine   int    `json:"endLine"`
 }
-
-type symbolSpec struct {
-	re   *regexp.Regexp
-	kind string
-}
-
-const (
-	symSpecJSFunc = iota
-	symSpecJSArrowOrFnVar
-	symSpecGoFunc
-	symSpecPyDef
-	symSpecClass
-	symSpecGoType
-	symSpecInterface
-	symSpecRustFn
-	symSpecExportConst
-	symSpecClassMethod
-	symSpecObjMethod
-)
-
-var symbolExtractors = []symbolSpec{
-	symSpecJSFunc:         {regexp.MustCompile(`^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)`), "function"},
-	symSpecJSArrowOrFnVar: {regexp.MustCompile(`^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:<[^>]*>\s*)?(?:\(|function\b|[A-Za-z_$][\w$]*\s*=>)`), "function"},
-	symSpecGoFunc:         {regexp.MustCompile(`^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)(?:\[[^\]]*\])?\s*\(`), "func"},
-	symSpecPyDef:          {regexp.MustCompile(`^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(`), "def"},
-	symSpecClass:          {regexp.MustCompile(`^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)`), "class"},
-	symSpecGoType:         {regexp.MustCompile(`^\s*type\s+([A-Za-z_]\w*)(?:\[[^\]]*\])?\s+(?:struct|interface)\b`), "type"},
-	symSpecInterface:      {regexp.MustCompile(`^\s*(?:export\s+)?interface\s+([A-Za-z_$][\w$]*)`), "interface"},
-	symSpecRustFn:         {regexp.MustCompile(`^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_]\w*)(?:<[^>]*>)?\s*\(`), "fn"},
-	symSpecExportConst:    {regexp.MustCompile(`^\s*export\s+(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=`), "const"},
-	symSpecClassMethod:    {regexp.MustCompile(`^\s*(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\s+)*([A-Za-z_$][\w$]*)(?:<[^>]*>)?\s*\([^)]*\)\s*(?::\s*[^={;]+)?\{`), "method"},
-	symSpecObjMethod:      {regexp.MustCompile(`^\s*([A-Za-z_$][\w$]*)\s*:\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*(?::\s*[^=]+)?=>)`), "method"},
-}
-
-// multilineMethodStart catches method declarations whose parameter list spans multiple lines, e.g.:
-//
-//	public async buildMesh(
-//	  cx: number,
-//	  cz: number,
-//	): Promise<void> {
-var multilineMethodStart = regexp.MustCompile(`^\s*(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\s+)*([A-Za-z_$][\w$]*)(?:<[^>]*>)?\s*\([^)]*$`)
 
 var ignoredControlKeywords = map[string]bool{
 	"if": true, "for": true, "while": true, "switch": true, "catch": true,
@@ -917,7 +875,7 @@ func parseMethodDecl(s string) (string, bool) {
 
 // parseObjectMethodDecl matches symbolExtractors[10]:
 // ^\s*([A-Za-z_$][\w$]*)\s*:\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*(?::\s*[^=]+)?=>)
-func parseObjectMethodDecl(name, rest string) bool {
+func parseObjectMethodDecl(rest string) bool {
 	rest = skipSpaces(rest)
 	if len(rest) == 0 || rest[0] != ':' {
 		return false
@@ -1133,7 +1091,7 @@ func matchMethodFallbackLine(s, tok, rest string) (name, kind string, isMultilin
 		}
 	}
 	if nextByte == ':' {
-		if parseObjectMethodDecl(tok, rest) {
+		if parseObjectMethodDecl(rest) {
 			n, kd, _, ok := acceptSymbolName(tok, "method")
 			return n, kd, false, ok
 		}

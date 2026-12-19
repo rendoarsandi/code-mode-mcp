@@ -579,19 +579,6 @@ func pathsOverlap(a, b string) bool {
 	return a == b || safepath.IsWithinRoot(a, b) || safepath.IsWithinRoot(b, a)
 }
 
-func (c *globalGitValidationCache) invalidateRoot(root string) {
-	if root == "" || c.isEmpty() {
-		return
-	}
-	cleanRoot := filepath.Clean(root)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.lru.deleteFuncLocked(func(k gitValidationCacheKey) bool {
-		return pathsOverlap(cleanRoot, k.root) || pathsOverlap(cleanRoot, k.boundaryRoot)
-	})
-	c.size.Store(int32(c.lru.lenLocked()))
-}
-
 func (c *globalGitValidationCache) invalidateRoots(roots []string) {
 	if len(roots) == 0 || c.isEmpty() {
 		return
