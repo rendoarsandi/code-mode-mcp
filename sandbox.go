@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -93,6 +94,7 @@ type ExecResult struct {
 	DurationMs           int64        `json:"durationMs"`
 	Error                string       `json:"error,omitempty"`
 	maxOut               int
+	maxOutClamped        bool
 	resolvedCwd          string
 }
 
@@ -137,6 +139,11 @@ type sandbox struct {
 	zipCache                   *zipArchiveCache
 	dirCache                   safepath.CanonicalDirCache
 	resolveHook                func()
+	sessionID                  string
+	session                    *vmSession
+	auditMu                    sync.Mutex
+	shellCommands              []string
+	netRequests                []auditNetEvent
 }
 
 func (s *sandbox) ensureTmpDir() (string, error) {
@@ -758,6 +765,10 @@ func formatSyntaxErrorSnippet(code string, line, col int) string {
 }
 
 func formatGojaSyntaxError(code string, err error, lineOffset int, readOnly bool) string {
+	return formatGojaSyntaxErrorForSession(code, err, lineOffset, readOnly, false)
+}
+
+func formatGojaSyntaxErrorForSession(code string, err error, lineOffset int, readOnly, persistent bool) string {
 	errText := err.Error()
 	if line, col, ok := extractSyntaxErrorLocation(err, errText); ok {
 		userLine := max(line-lineOffset, 1)
@@ -769,13 +780,7 @@ func formatGojaSyntaxError(code string, err error, lineOffset int, readOnly bool
 			errText += "\n" + snip
 		}
 	}
-	if strings.Contains(errText, "SyntaxError") {
-		if readOnly {
-			errText += "\n[hint: Goja runs synchronous ES6 — avoid async/await, import/export, and check backtick/template escaping]"
-		} else {
-			errText += "\n[hint: Goja runs synchronous ES6 — avoid async/await, import/export, and check backtick/template escaping (or pass raw text via vars/files)]"
-		}
-	}
+	errText = appendJSModeHint(code, errText, readOnly, persistent)
 	return errText
 }
 
@@ -789,8 +794,9 @@ func compileScript(code string) (prog *goja.Program, lineOffset int, err error) 
 }
 
 type execConfig struct {
-	maxOut     int
-	timeoutMs  int
+	maxOut        int
+	maxOutClamped bool
+	timeoutMs     int
 	allowShell bool
 	atomic     bool
 	hasCode    bool
@@ -802,6 +808,7 @@ func prepareExecConfig(req ExecRequest, start time.Time) (execConfig, *ExecResul
 	if maxOut <= 0 {
 		maxOut = defaultMaxOutByte
 	}
+	maxOutClamped := maxOut > maxOutByteLimit
 	maxOut = min(maxOut, maxOutByteLimit)
 
 	// Fast-path continuation read from in-memory output cache without re-executing a script.
@@ -845,12 +852,13 @@ func prepareExecConfig(req ExecRequest, start time.Time) (execConfig, *ExecResul
 	}
 
 	return execConfig{
-		maxOut:     maxOut,
+		maxOut:        maxOut,
+		maxOutClamped: maxOutClamped,
 		timeoutMs:  timeoutMs,
 		allowShell: allowShell,
 		atomic:     atomic,
 		hasCode:    hasCode,
-		sessionID:  strings.TrimSpace(req.SessionId),
+		sessionID:  resolveEffectiveSessionID(req.SessionId),
 	}, nil
 }
 
@@ -905,7 +913,7 @@ func prepareExecSessionVM(sess *vmSession, configuredRoot, absRoot string) (*goj
 	return newConfiguredVM(), newScratchConsole(defaultScratchMaxLines), &sandboxHolder{}
 }
 
-func newExecSandbox(req ExecRequest, cfg execConfig, absRoot, configuredRoot string, pinnedRoot *safepath.Root, ctx context.Context, scratch *scratchConsole) *sandbox {
+func newExecSandbox(req ExecRequest, cfg execConfig, absRoot, configuredRoot string, pinnedRoot *safepath.Root, ctx context.Context, scratch *scratchConsole, sess *vmSession) *sandbox {
 	sb := &sandbox{
 		root:            absRoot,
 		realRoot:        absRoot,
@@ -927,6 +935,8 @@ func newExecSandbox(req ExecRequest, cfg execConfig, absRoot, configuredRoot str
 		ctx:             ctx,
 		ledger:          newExecLedger(),
 		scratch:         scratch,
+		sessionID:       cfg.sessionID,
+		session:         sess,
 	}
 	if globalJobs.HasRunningJobs() {
 		sb.dirCache.Disable()
@@ -935,6 +945,10 @@ func newExecSandbox(req ExecRequest, cfg execConfig, absRoot, configuredRoot str
 }
 
 func bindExecHostAPIs(vm *goja.Runtime, sess *vmSession, holder *sandboxHolder, sb *sandbox) {
+	netEnabled := false
+	if np := getGlobalNetPolicy(); np != nil && np.Enabled {
+		netEnabled = true
+	}
 	if sess == nil {
 		bindHostAPIs(vm, func() *sandbox { return holder.require(vm) }, sb.readOnly, sb.allowShell)
 	} else if !sess.hostAPIsBound || sess.boundReadOnly != sb.readOnly {
@@ -942,13 +956,20 @@ func bindExecHostAPIs(vm *goja.Runtime, sess *vmSession, holder *sandboxHolder, 
 		sess.hostAPIsBound = true
 		sess.boundReadOnly = sb.readOnly
 		sess.boundAllowShell = sb.allowShell
-	} else if !sb.readOnly && sess.boundAllowShell != sb.allowShell {
-		if sb.allowShell {
-			_ = vm.Set("$", sess.dollarFn)
-		} else {
-			_ = vm.Set("$", goja.Undefined())
+		sess.boundNetEnabled = netEnabled
+	} else {
+		if !sb.readOnly && sess.boundAllowShell != sb.allowShell {
+			if sb.allowShell {
+				_ = vm.Set("$", sess.dollarFn)
+			} else {
+				_ = vm.Set("$", goja.Undefined())
+			}
+			sess.boundAllowShell = sb.allowShell
 		}
-		sess.boundAllowShell = sb.allowShell
+		if sess.boundNetEnabled != netEnabled {
+			bindNetAPIs(vm, func() *sandbox { return holder.require(vm) }, sb.readOnly)
+			sess.boundNetEnabled = netEnabled
+		}
 	}
 }
 
@@ -1028,7 +1049,7 @@ func stageRequestFiles(sb *sandbox, vm *goja.Runtime, sess *vmSession, req ExecR
 	return nil
 }
 
-func finalizeExecResult(sb *sandbox, val goja.Value, runErr error, cfg execConfig, start time.Time) ExecResult {
+func finalizeExecResult(sb *sandbox, code string, val goja.Value, runErr error, cfg execConfig, start time.Time) ExecResult {
 	stdout, truncated, totalBytes, shownBytes, nextOffset, fullText := sb.out.Render()
 	outputId := ""
 	if truncated && fullText != "" {
@@ -1051,15 +1072,13 @@ func finalizeExecResult(sb *sandbox, val goja.Value, runErr error, cfg execConfi
 		FailedChecks: failedChecks,
 		RunningJobs:  runningJobs,
 		SessionId:    cfg.sessionID,
-		maxOut:       cfg.maxOut,
-		resolvedCwd:  sb.root,
+		maxOut:        cfg.maxOut,
+		maxOutClamped: cfg.maxOutClamped,
+		resolvedCwd:   sb.root,
 	}
 
 	if runErr != nil {
-		errText := runErr.Error()
-		if strings.Contains(errText, "SyntaxError") {
-			errText += "\n[hint: Goja runs synchronous ES6 — avoid async/await, import/export, and check backtick/template escaping]"
-		}
+		errText := appendJSModeHint(code, runErr.Error(), sb.readOnly, sb.session != nil)
 		res.RolledBack = sb.atomic && !sb.dryRun && len(sb.stagedOrder) > 0
 		res.CompletedBeforeError = sb.ledger.snapshotSteps()
 		res.DurationMs = time.Since(start).Milliseconds()
@@ -1080,8 +1099,10 @@ func finalizeExecResult(sb *sandbox, val goja.Value, runErr error, cfg execConfi
 	res.Diffs = diffs
 	res.SyntaxWarnings = sb.syntaxWarnings
 	res.DurationMs = time.Since(start).Milliseconds()
-	if val != nil && !goja.IsUndefined(val) && !goja.IsNull(val) {
-		res.Result = normalizeExportedResult(val.Export(), 0)
+	if unwrapped, pErr, hasVal := unwrapGojaPromiseResult(val, sb.readOnly); pErr != "" {
+		res.Error = pErr
+	} else if hasVal {
+		res.Result = normalizeExportedResult(unwrapped, 0)
 	}
 	return res
 }
@@ -1102,7 +1123,9 @@ func runCodeExec(req ExecRequest) ExecResult {
 
 	absRoot, configuredRoot, err := resolveExecWorkspaceRoot(req, sess)
 	if err != nil {
-		return ExecResult{Error: err.Error(), maxOut: cfg.maxOut}
+		res := ExecResult{SessionId: cfg.sessionID, DurationMs: time.Since(start).Milliseconds(), Error: err.Error(), maxOut: cfg.maxOut}
+		writeAuditRecord(req, cfg, nil, res)
+		return res
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.timeoutMs)*time.Millisecond)
@@ -1114,12 +1137,14 @@ func runCodeExec(req ExecRequest) ExecResult {
 	if !req.ReadOnly {
 		pinnedRoot, err = safepath.OpenRoot(absRoot)
 		if err != nil {
-			return ExecResult{Error: fmt.Sprintf("invalid cwd: %v", err), maxOut: cfg.maxOut}
+			res := ExecResult{SessionId: cfg.sessionID, DurationMs: time.Since(start).Milliseconds(), Error: fmt.Sprintf("invalid cwd: %v", err), maxOut: cfg.maxOut, resolvedCwd: absRoot}
+			writeAuditRecord(req, cfg, nil, res)
+			return res
 		}
 		defer func() { _ = pinnedRoot.Close() }()
 	}
 
-	sb := newExecSandbox(req, cfg, absRoot, configuredRoot, pinnedRoot, ctx, scratch)
+	sb := newExecSandbox(req, cfg, absRoot, configuredRoot, pinnedRoot, ctx, scratch, sess)
 	defer sb.cleanupTmpDir()
 	defer sb.closeZipCache()
 	defer func() {
@@ -1145,18 +1170,21 @@ func runCodeExec(req ExecRequest) ExecResult {
 		var compileErr error
 		prog, lineOffset, compileErr = compileScript(req.Code)
 		if compileErr != nil {
-			return ExecResult{
+			res := ExecResult{
 				DryRun:      sb.dryRun,
 				SessionId:   cfg.sessionID,
 				DurationMs:  time.Since(start).Milliseconds(),
-				Error:       formatGojaSyntaxError(req.Code, compileErr, lineOffset, sb.readOnly),
+				Error:       formatGojaSyntaxErrorForSession(req.Code, compileErr, lineOffset, sb.readOnly, sess != nil),
 				maxOut:      cfg.maxOut,
 				resolvedCwd: absRoot,
 			}
+			writeAuditRecord(req, cfg, sb, res)
+			return res
 		}
 	}
 
 	if stageRes := stageRequestFiles(sb, vm, sess, req, cfg, start); stageRes != nil {
+		writeAuditRecord(req, cfg, sb, *stageRes)
 		return *stageRes
 	}
 
@@ -1167,11 +1195,15 @@ func runCodeExec(req ExecRequest) ExecResult {
 	if prog != nil {
 		val, runErr = vm.RunProgram(prog)
 	}
-	return finalizeExecResult(sb, val, runErr, cfg, start)
+	res := finalizeExecResult(sb, req.Code, val, runErr, cfg, start)
+	writeAuditRecord(req, cfg, sb, res)
+	return res
 }
 
 func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowShell bool) goja.Value {
 	bindConsoleAPIs(vm, getSB)
+	bindSessionAPIs(vm, getSB)
+	bindNetAPIs(vm, getSB, readOnly)
 	_ = vm.Set("fs", buildFSAPI(vm, getSB, readOnly))
 	_ = vm.Set("zip", buildZipAPI(vm, getSB))
 	_ = vm.Set("git", buildGitAPI(vm, getSB))

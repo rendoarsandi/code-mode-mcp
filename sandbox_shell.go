@@ -183,6 +183,7 @@ func parseShellCheckOpts(vm *goja.Runtime, optsVal goja.Value, label string, all
 
 func (s *sandbox) runShellCommand(cmdStr, stdinStr string) (code int, stdout string, stderr string, timedOut bool, err error) {
 	s.shellExecuted = true
+	s.recordAuditShellCmd(cmdStr)
 	if err := s.commitStaged(); err != nil {
 		return -1, "", "", false, err
 	}
@@ -195,6 +196,7 @@ func (s *sandbox) runShellCommand(cmdStr, stdinStr string) (code int, stdout str
 func (s *sandbox) execShellWithDetach(cmdStr, stdinStr string, detachAfterMs int) (detached bool, job *bgJob, code int, stdout string, stderr string, timedOut bool, err error) {
 	s.shellExecuted = true
 	if detachAfterMs > 0 {
+		s.recordAuditShellCmd(cmdStr)
 		if err := s.commitStaged(); err != nil {
 			return false, nil, -1, "", "", false, err
 		}

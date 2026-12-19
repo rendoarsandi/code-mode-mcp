@@ -108,9 +108,9 @@ STRICT RULES:
 	case "codemode":
 		policy = fmt.Sprintf(`BENCHMARK ARM: CODE MODE
 STRICT RULES:
-- Use code-mode MCP (pass cwd: %q on first call; sync Goja ES6 only — no async/await/Promise; always call fs.* — no bare grep/read globals; use fs.glob, not fs.list).
+- Use code-mode MCP (pass cwd: %q on first call; Goja ES6 — always call fs.*, use fs.glob not fs.list, no top-level await/import).
 - Do NOT use native file-reading/search/editing tools (read_file, view_file, grep_search, find_by_name, list_dir, edit_file, write_file).
-- Batch all discovery & targeted reads into 1-2 code_read scripts (use fs.grep(re, globOrDir, {ignore:['**/*_test.go']}), fs.readLines(p, s, e), fs.readFn(p, symOrArr)) and print compact file:line: text (stay <=9000B stdout to avoid truncation).
+- Run multi-pattern searches with fs.grepMany(pats, "{dir1,dir2}/**/*.go", {ignore:['**/*_test.go']}) (->[{pattern,count,hits:[{file,line,text}]}]). Keep each call <=9000B: use fs.readMany only for <=8KB or JS filtering; for >8KB of known full files, send parallel code_read calls in the SAME turn (each gets 9KB; avoid outputId paging). Combine search + known-file reads in turn 1 when possible.
 - Apply edits with code_exec (diffMode:'stat'), using unique surrounding context or fs.editLines so edits match cleanly; split large production + test edits into separate calls (or preview with dryRun:true) rather than putting 40KB+ in one risky batch. Verify with sh.check(...) (print every .ok/.code; do not re-run the same tests in run_command once passed). Note: linked/detached worktrees store .git outside the worktree, so use run_command if you need git status/diff.
 - Work strictly inside this isolated git worktree directory: %s
 - Do not modify files outside %s.`, worktreeDir, worktreeDir, worktreeDir)

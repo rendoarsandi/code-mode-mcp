@@ -41,148 +41,97 @@ type rpcResponse struct {
 	Error   *rpcError       `json:"error,omitempty"`
 }
 
-const apiReference = `Code Mode MCP — JavaScript Host API (runs in sandboxed Goja JS VM):
+const apiReference = `Code Mode MCP (Goja ES6; Promise.all & async functions settle synchronously; no top-level await/import/timers)
 
 Tools:
-  code_read  -> STRICTLY READ-ONLY (fs.glob/stat/read/readLines/json/readSmart/symbols/readFn/readFnAt/grep/grepFn/findSymbol/callers,
-                git.status/diff/log/show, zip.list/read/grep). Safe to auto-approve; zero write or shell blast radius.
-  code_exec  -> Full read/write/shell with cross-file atomic staging (commits to disk only if
-                the script completes without error, or before sh.run / explicit fs.commit()).
+  code_read  -> Read-only (fs read/search, git.*, zip.*, optional GET/HEAD net.fetch).
+  code_exec  -> Read/write/shell with atomic cross-file staging (auto-commits on success or before sh.*).
 
 Globals:
-  print(...args) / log(...args)        -> append to capped plain-text stdout (head+tail preserved) & scratch console
-  preview(val, maxChars?)                -> bounded preview string (default 200 chars; formats shell outputs cleanly)
-  console.log/info/warn/error(...)       -> append to stdout & scratch; console.debug(...) writes ONLY to scratch ring buffer
-  console.tail(n?) / buffer() / dropped() / clear() -> inspect/clear scratch ring buffer (500 lines)
-  out.{used,limit,remaining,truncated}() -> inspect remaining stdout byte budget in JS
-  vars                                   -> object populated from optional top-level vars parameter (pass raw Go/MD/TS text here to avoid JS backtick/${...} escaping)
-  files                                  -> (code_exec) optional top-level { path: rawText } map auto-staged atomically before code runs (rejects literal '"' or control chars; use vars + fs.write to avoid '/' in map keys)
+  print/log/console.{log,info,warn,error}(...) -> capped plain-text stdout (default 9000B, max 9600B, head+tail)
+  console.debug(...) / console.{tail,buffer,dropped,clear}() -> 500-line scratch ring buffer (not printed)
+  preview(val, maxChars?) / out.{used,limit,remaining,truncated}()
+  session.{id,persistent,evalCount,vars,info}() -> active REPL session & bound global names/types
+  vars -> raw string map; files -> {relPath:content} map (code_exec, auto-staged)
 
-fs (workspace-jailed to cwd):
-  fs.glob(pattern?, optsOrMaxFiles?)     -> string[] (supports ** and {a,b}; opts: { maxFiles, ignore }; .truncated flag)
-  fs.stat(path)                          -> { exists, path, isDir, size, lines? }
-  fs.read(path, startLine?, endLine?)    -> string (1-indexed inclusive line slice)
-  fs.readLines(path, startLine?, end?)   -> string (1-indexed numbered lines "  12: ...")
-  fs.json(path)                          -> parsed JSON value (throws clear parse error with path on invalid JSON)
-  fs.readSmart(pathOrArr, opts?)         -> auto-read small files in full (numbered) & auto-outline large files within inline budget (opts: { maxLines?, maxBytes?, headLines?, tailLines?, symbols?, optional? }; optional defaults to true for arrays, false for single strings)
-  fs.symbols(path)                       -> [{ name, kind, receiver?, signature?, line, endLine }]
-                                            Go AST for .go; .method ... .end method for .smali; JS/TS/Py/Rust declarations
-  fs.readFn(path, symbolOrArr, maxLines?)-> { found, file, symbol, receiver?, signature?, startLine, endLine, text, matches?, suggestions? }
-                                            Accepts a single symbol string OR an array of symbol names (parsed in one pass).
-                                            Supports Go receiver names ("(*Client).Start") and .smali overload signatures ("a(I)V", "<init>").
-  fs.readFnAt(path, line, maxLines?)     -> { found, file, symbol, receiver?, signature?, startLine, endLine, text }
-                                            Returns innermost enclosing function/method/class around 1-based line
-                                            (or ±15 lines fallback context in text with found:false if top-level).
-  fs.grep(regex, globOrDir?, opts?)      -> [{ file, line, text }] (parallel; accepts glob/dir string OR { glob, maxHits, ignore }; .truncated)
-  fs.grepFn(regex, globOrDir?, opts?)    -> [{ found, file, symbol, receiver?, signature?, startLine, endLine, hitLines, text }]
-                                            Parallel grep + deduplicated enclosing functions (default maxFns=8; accepts glob/dir string OR { glob, maxFns, maxLines, ignore })
-  fs.findSymbol(name, globOrDir?, opts?) -> [{ file, name, kind, receiver?, signature?, line, endLine, text? }]
-                                            Fast cross-file symbol definition lookup (supports Go "(*Type).Method" & .smali; accepts glob/dir string; pass { includeText: true } for bodies)
-  fs.callers(symbol, globOrDir?, opts?)  -> [{ file, caller, receiver?, startLine, endLine, hitLines, snippets, text? }]
-                                            Whole-word caller lookup across files, skipping definitions & comments, grouped by enclosing function (accepts glob/dir string)
-  fs.edit(path, target, replacement, opts?)
-                                         -> { ok, changed, occurrences, file, dryRun, diff?, error? }
-                                            opts: { optional?, soft?, replaceAll?, wholeWord?, expectCount?, maxReplacements? }
-                                            (soft: true returns { ok: false, changed: false, error } with line hint instead of throwing)
-  fs.edit(path, [{ target, replacement, ... }], opts?)
-                                         -> atomic multi-edit (also accepts old/new and find/replace aliases; supports { soft: true })
-  fs.editLines(path, startLine, endLine, replacement, opts?)
-                                         -> replace 1-indexed inclusive line range -> { ok, changed, file, dryRun, diff?, error? }
-                                            opts: { expectStart?, expectEnd?, soft? }
-  fs.write(path, content)                -> { written, dryRun, file, bytes }
-  fs.commit()                            -> flush staged atomic edits to disk immediately (auto-called on clean exit & before sh.run)
-  fs.revert()                            -> restore all files touched in this script back to their pre-script disk state
+fs (jailed to cwd):
+  glob(pat?, opts?) -> string[] (.truncated; opts:{maxFiles,ignore})
+  stat(p) -> {exists,path,isDir,size,lines?}
+  read(p, s?, e?) / readLines(p, s, e) -> string (1-based inclusive; readLines numbered)
+  readMany(paths, opts?) -> [{path,exists,size?,lines?,startLine?,endLine?,text?,truncated?,error?}] (parallel; path or {path,startLine?,endLine?,numbered?}; opts:{numbered?,startLine?,endLine?,maxBytesPerFile?,optional?})
+  json(p) -> parsed JSON
+  readSmart(pOrArr, opts?) -> full numbered small files, outlined large files (opts:{maxLines?,maxBytes?,headLines?,tailLines?,symbols?,optional?})
+  symbols(p) -> [{name,kind,receiver?,signature?,line,endLine}] (Go AST, .smali, JS/TS/Py/Rust)
+  readFn(p, symOrArr, maxLines?) / readFnAt(p, line, maxLines?) -> enclosing symbol body
+  grep(re, globOrDir?, opts?) -> [{file,line,text}] (parallel; .truncated; opts:{glob,maxHits,ignore})
+  grepMany(pats, globOrDir?, opts?) -> [{pattern,name?,count,truncated,skippedLargeFiles?,hits}] (single-pass; str/RegExp or {pattern,name?,glob?,ignore?,maxHits?}; .totalHits/.truncated)
+  grepFn(re, globOrDir?, opts?) -> deduplicated enclosing functions (default maxFns=8)
+  findSymbol(name, globOrDir?, opts?) -> definitions ({includeText?})
+  callers(sym, globOrDir?, opts?) -> whole-word callers grouped by function
+  edit(p, target, rep, opts?) / edit(p, [{target,replacement,...}], opts?) -> {ok,changed,occurrences,file,dryRun,diff?,error?} (opts:{optional?,soft?,replaceAll?,wholeWord?,expectCount?,maxReplacements?}; aliases old/new, find/replace)
+  editLines(p, s, e, rep, opts?) -> 1-based inclusive range replace (opts:{expectStart?,expectEnd?,soft?})
+  write(p, content) / commit() / revert()
 
-git (strictly read-only):
-  git.status()                           -> string (git status --short)
-  git.diff(statOrOpts?)                  -> string (bool statOnly OR { stat?, staged?, path?, maxLines? })
-  git.log(optsOrN?)                      -> string (n OR { n?, stat?, patch?, oneline?, rev?, path?, grep?, author?, since?, maxLines? })
-  git.show(rev?, opts?)                  -> string (default rev="HEAD"; opts: { stat?, patch?, path?, maxLines? })
+git (read-only): status() | diff(statOrOpts?) | log(optsOrN?) | show(rev?, opts?)
+zip (read-only): list(p, globOrOpts?) | read(p, entry, startOrOpts?, end?) | grep(p, re, globOrOpts?, opts?)
+net (opt-in via -allow-fetch + -fetch-allow-hosts): fetch(url, opts?) -> {ok,status,statusText,url,method,headers,body,truncated,bytes,durationMs,json()}
+sh (code_exec): $(cmd) | quote(v) | tmpFile(name,src) | tmpDir() | run(cmd,opts?) | check(cmd,optsOrRe?) | parallel(cmds,opts?) | checkAll(cmds,opts?) | spawn/jobs/wait/kill
 
-zip (strictly read-only, workspace-jailed — great for APK/JAR/archive inspection):
-  zip.list(path, globOrOpts?)            -> [{ name, size, compressedSize, isDir }] (.truncated, .totalEntries)
-  zip.read(path, entry, startOrOpts?, end?)
-                                         -> string (1-indexed line slice OR { startLine?, endLine?, maxBytes?, encoding?: "utf8"|"base64"|"hex" })
-  zip.grep(path, regex, globOrOpts?, opts?)
-                                         -> [{ entry, line, text }] (.truncated, .skippedLargeEntries?, .skippedBinaryEntries?)
+Flags & Guardrails:
+  -cwd / CODE_MODE_CWD | -default-session / CODE_MODE_DEFAULT_SESSION | -audit-log / CODE_MODE_AUDIT_LOG | -allow-fetch / -fetch-allow-hosts
+  Sticky cwd; atomic:true default; dryRun disables shell; diffMode: auto|stat|compact|full|none; max 40 shell/64MiB read/8 jobs; timeout 15s read/90s exec (max 300s).`
 
-sh (code_exec only, when allowShell !== false and dryRun !== true; global $ also bound as sh.$):
-  sh.$(strings, ...vals) / $('cmd')      -> tagged template or string call; auto single-quotes ${val} ({raw:s} unquoted, arrays joined)
-  sh.quote(val)                          -> POSIX single-quote a string or array
-  sh.tmpFile(name, content)              -> string (writes file into an auto-cleaned $TMPDIR temp dir; returns absolute path)
-  sh.tmpDir()                            -> string (returns the auto-cleaned temp dir path for this invocation)
-  sh.run(command, opts?)                 -> { ok, code, stdout, stderr, timedOut, durationMs, output, text(), lines(), json() }
-                                            opts: { stdin?, head?, tail?, grep?, print?, detachAfterMs? }
-  sh.check(command, optsOrFilterRegex?)  -> { ok, code, timedOut, totalLines, matchCount, matches, tail, durationMs, outputId?, bytes? }
-                                            opts: { stdin?, filter?, maxMatches?, tailLines?, contextLines? (default 3), detachAfterMs? }
-                                            Failed checks are tracked in the invocation ledger and surfaced even if later lines pass.
-                                            Raw output is cached as outputId on failure or >2048B (inspect via code_read({ outputId })).
-  sh.parallel(cmds, opts?)               -> run shell commands concurrently (up to 8 workers), returning results in order
-  sh.checkAll(cmds, opts?)               -> run checks concurrently -> { ok, total, passedCount, failedCount, results } (each result caches outputId on failure or >2048B)
-  sh.spawn(cmd, opts?) / sh.jobs() / sh.wait(jobId, waitMs?) / sh.kill(jobId) -> background shell job management
-
-Sessions & Guardrails:
-  - Pass sessionId (optional) to reuse a persistent Goja VM & scratch console across turns (isolated per read-only vs read-write). Pass resetSession: true to clear.
-  - Sticky cwd: once cwd is passed (or configured via -cwd / CODE_MODE_CWD), subsequent calls in the same session or server process inherit it automatically when cwd is omitted (code_read sticky cwd is isolated from code_exec). When -cwd or CODE_MODE_CWD is set, all calls are confined to that workspace root.
-  - Per-invocation guardrails: max 40 shell calls, 64 MiB file reads, 8 concurrent background jobs.
-  - Cross-file edits are ATOMIC by default (atomic: true): if file #2 throws, file #1 is rolled back and disk stays untouched.
-  - Truncated outputs preserve head+tail and return an outputId; pass { outputId, outputOffset } to code_read to page through the dropped bytes without re-running the script.
-  - Set dryRun: true to preview fs.edit / fs.editLines / fs.write diffs without modifying disk; dryRun: true also disables shell execution ($ and sh.*).
-  - diffMode: "auto" (default: compact ±3-line unified diff for small edits within inline budget, auto-falling back to stat), "stat", "compact", "full", or "none".
-  - Set allowShell: false for pure read/edit sandboxing with zero shell execution (also automatically disabled when dryRun: true).
-  - Timeout defaults to 15000ms for code_read / 90000ms for code_exec (max 300000ms); stdout defaults to 9000 bytes (hard max 9600) in plain text so outputs always stay inline without MCP spillover.`
-
-const serverInstructions = "Sync Goja ES6 only (no async/await, Promise, or import). Always call fs.* (no bare grep/read globals; use fs.glob, not fs.list). Batch discovery/reads into 1-2 code_read calls; print compact file:line: text or filtered functions (stay <=9000B stdout to avoid truncation). Use fs.grep(re, globOrDir?, {ignore:['**/*_test.go'], maxHits?}), fs.readLines(p, s, e), fs.readSmart([p]), fs.readFn(p, symOrArr). Batch related cross-file edits with atomic code_exec (diffMode:'stat'), using unique context or fs.editLines (and split huge prod+test edits so a single mismatch never forces re-emitting a 50KB script). Use native run_command for long-running builds/tests (when using sh.check in code_exec, print every check's .ok/.code). In linked/detached git worktrees, use run_command for git status/diff. cwd is sticky after first call."
+const serverInstructions = "Goja ES6 (no top-level await/import; always use fs.*). Use fs.grepMany(pats,globOrDir,{ignore:['**/*_test.go']}) for multi-pattern searches. Stay <=9000B per call: use fs.readMany only for <=8KB or JS-side filtering; for >8KB of known files, issue parallel code_read calls in the SAME turn (avoid outputId paging). Batch edits atomically in code_exec (diffMode:'stat'). Use run_command for long builds/tests and worktree git. Keep final answers concise (group matches by pattern/file)."
 
 func toolsList() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "code_read",
-			"description": "Read-only sync Goja ES6 JS (no async/await/Promise; always use fs.*). Batch discovery/reads in 1-2 scripts and print compact text (f:line: text).",
+			"description": "Read-only Goja JS (always use fs.*). Use fs.grepMany for multi-pattern search; for >8KB of files, issue parallel code_read calls in one turn (avoid truncation/paging).",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"code": map[string]any{
 						"type":        "string",
-						"description": "Sync JS (omit with outputId). API: print, log, out.{used,remaining,truncated}, fs.{glob(pat,{ignore?}),stat(p),read(p,s?,e?),readLines(p,s,e),json(p),readSmart(pOrArr),symbols(p),readFn(p,symOrArr),readFnAt(p,line),grep(re,globOrDir?,{ignore?,maxHits?})->[{file,line,text}],grepFn(re,globOrDir?,{ignore?,maxFns?}),findSymbol(name,globOrDir?,{ignore?}),callers(sym,globOrDir?,{ignore?})}, git.{status,diff,log,show}, zip.{list,read,grep}.",
+						"description": "JS (omit with outputId). print, log, out.{used,remaining,truncated}, session.{id,persistent,evalCount,vars,info}, fs.{glob,stat,read,readLines,readMany(paths,opts?)->[{path,exists,text,lines,truncated}],json,readSmart,symbols,readFn,readFnAt,grep->[{file,line,text}],grepMany(pats,glob?,opts?)->[{pattern,count,hits:[{file,line,text}]}],grepFn,findSymbol,callers}, git.{status,diff,log,show}, zip.{list,read,grep}.",
 					},
-					"cwd":            map[string]any{"type": "string", "description": "Workspace root (sticky after first call)."},
-					"sessionId":      map[string]any{"type": "string", "description": "Optional persistent VM ID."},
-					"resetSession":   map[string]any{"type": "boolean", "description": "Reset VM for sessionId."},
-					"timeoutMs":      map[string]any{"type": "integer", "description": "Timeout ms (default 15000, max 300000)."},
-					"maxOutputBytes": map[string]any{"type": "integer", "description": "Stdout limit (default 9000, max 9600)."},
-					"outputId":       map[string]any{"type": "string", "description": "Cached outputId for next chunk."},
+					"cwd":            map[string]any{"type": "string", "description": "Workspace root (sticky)."},
+					"sessionId":      map[string]any{"type": "string", "description": "Persistent VM ID."},
+					"resetSession":   map[string]any{"type": "boolean", "description": "Reset session VM."},
+					"timeoutMs":      map[string]any{"type": "integer", "description": "Default 15000, max 300000."},
+					"maxOutputBytes": map[string]any{"type": "integer", "description": "Default 9000, max 9600."},
+					"outputId":       map[string]any{"type": "string", "description": "Cached output chunk ID."},
 					"outputOffset":   map[string]any{"type": "integer", "description": "Byte offset for outputId."},
 				},
 			},
 		},
 		{
 			"name":        "code_exec",
-			"description": "Sync Goja ES6 JS (no async/await/Promise; always use fs.*). Batch atomic cross-file edits (fs.edit/editLines/write) in 1 call.",
+			"description": "Goja JS with atomic cross-file edits (fs.edit/editLines/write) and shell.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"code": map[string]any{
 						"type":        "string",
-						"description": "Sync JS (optional if files set). Read APIs + vars, files, fs.{edit(p,old,new,opts?)|edit(p,[{target,replacement}],opts?),editLines(p,s,e,rep,opts?),write(p,s),commit(),revert()}, $, sh.{$,quote,tmpFile,tmpDir,run,check,parallel,checkAll,spawn,jobs,wait,kill}. Use unique context or fs.editLines (and split huge prod+test edits) to avoid rollback re-emits; edits auto-commit before sh.*; when calling sh.check, print every check's .ok/.code.",
+						"description": "JS (optional if files set). Read APIs + vars, files, fs.{edit,editLines,write,commit,revert}, $, sh.{$,quote,tmpFile,tmpDir,run,check,parallel,checkAll,spawn,jobs,wait,kill}. Auto-commits before sh.*; print every sh.check .ok/.code.",
 					},
-					"vars":           map[string]any{"type": "object", "description": "Raw string map exposed as vars.* (avoids template escaping)."},
-					"files":          map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Rel path -> UTF-8 content map staged before code runs."},
-					"cwd":            map[string]any{"type": "string", "description": "Workspace root (sticky after first call)."},
-					"sessionId":      map[string]any{"type": "string", "description": "Optional persistent VM ID."},
-					"resetSession":   map[string]any{"type": "boolean", "description": "Reset VM for sessionId."},
-					"dryRun":         map[string]any{"type": "boolean", "description": "Preview diffs without writing; disables shell."},
-					"atomic":         map[string]any{"type": "boolean", "description": "Commit all edits only on success (default true)."},
-					"diffMode":       map[string]any{"type": "string", "enum": []string{"auto", "stat", "compact", "full", "none"}, "description": "Diff verbosity (use 'stat' or 'none' for low tokens)."},
+					"vars":           map[string]any{"type": "object", "description": "Raw strings exposed as vars.*."},
+					"files":          map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Staged path->content map."},
+					"cwd":            map[string]any{"type": "string", "description": "Workspace root (sticky)."},
+					"sessionId":      map[string]any{"type": "string", "description": "Persistent VM ID."},
+					"resetSession":   map[string]any{"type": "boolean", "description": "Reset session VM."},
+					"dryRun":         map[string]any{"type": "boolean", "description": "Preview diffs; disables shell."},
+					"atomic":         map[string]any{"type": "boolean", "description": "Rollback on error (default true)."},
+					"diffMode":       map[string]any{"type": "string", "enum": []string{"auto", "stat", "compact", "full", "none"}, "description": "Use stat/none for low tokens."},
 					"allowShell":     map[string]any{"type": "boolean", "description": "Allow sh.* (default true)."},
-					"timeoutMs":      map[string]any{"type": "integer", "description": "Timeout ms (default 90000, max 300000)."},
-					"maxOutputBytes": map[string]any{"type": "integer", "description": "Stdout limit (default 9000, max 9600)."},
+					"timeoutMs":      map[string]any{"type": "integer", "description": "Default 90000, max 300000."},
+					"maxOutputBytes": map[string]any{"type": "integer", "description": "Default 9000, max 9600."},
 				},
 			},
 		},
 		{
 			"name":        "code_api",
-			"description": "Return concise JS helper reference for code_read and code_exec.",
+			"description": "Compact JS helper reference.",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 		},
 	}
@@ -211,9 +160,13 @@ func formatExecResult(res ExecResult) string {
 			shown = len(res.Stdout)
 		}
 		dropped := max(res.TotalBytes-shown, 0)
+		clampNote := ""
+		if res.maxOutClamped {
+			clampNote = fmt.Sprintf(" | maxOutputBytes capped at %d", maxOutByteLimit)
+		}
 		if res.OutputId != "" && res.NextOffset > 0 {
-			fmt.Fprintf(&b, "[truncated: showed %d/%d bytes (%d dropped) | outputId=%s nextOffset=%d — call code_read({ outputId: %q, outputOffset: %d }) to continue; do not assume omitted sections/symbols]\n",
-				shown, res.TotalBytes, dropped, res.OutputId, res.NextOffset, res.OutputId, res.NextOffset)
+			fmt.Fprintf(&b, "[truncated: showed %d/%d bytes (%d dropped)%s | outputId=%s nextOffset=%d — call code_read({ outputId: %q, outputOffset: %d }) to continue; next time split >8KB full reads into parallel code_read calls in one turn]\n",
+				shown, res.TotalBytes, dropped, clampNote, res.OutputId, res.NextOffset, res.OutputId, res.NextOffset)
 		} else if res.OutputId != "" {
 			fmt.Fprintf(&b, "[truncated: showed %d/%d bytes (%d dropped) | outputId=%s — call code_read({ outputId: %q, outputOffset: %d }) to read more, or use fs.readSmart / fs.symbols / fs.readFn / fs.readLines(path, start, end)]\n",
 				shown, res.TotalBytes, dropped, res.OutputId, res.OutputId, res.NextOffset)
@@ -344,7 +297,27 @@ var (
 	serverDefaultCwd     string
 	serverReadDefaultCwd string
 	serverConfiguredRoot string
+	serverDefaultSession string
 )
+
+func getServerDefaultSession() string {
+	serverDefaultCwdMu.RLock()
+	defer serverDefaultCwdMu.RUnlock()
+	return serverDefaultSession
+}
+
+func setServerDefaultSession(id string) {
+	serverDefaultCwdMu.Lock()
+	serverDefaultSession = strings.TrimSpace(id)
+	serverDefaultCwdMu.Unlock()
+}
+
+func resolveEffectiveSessionID(raw string) string {
+	if s := strings.TrimSpace(raw); s != "" {
+		return s
+	}
+	return getServerDefaultSession()
+}
 
 func getServerDefaultCwd() string {
 	serverDefaultCwdMu.RLock()
@@ -810,6 +783,10 @@ func serveStdioWithWorkers(r io.Reader, w io.Writer, workers int) error {
 func main() {
 	cwdFlag := flag.String("cwd", "", "workspace root directory (enforces containment when set)")
 	workersFlag := flag.Int("workers", defaultStdioWorkers, "maximum concurrent stdio tool workers (env CODE_MODE_WORKERS)")
+	defaultSessionFlag := flag.String("default-session", "", "default persistent sessionId when omitted (env CODE_MODE_DEFAULT_SESSION)")
+	auditLogFlag := flag.String("audit-log", "", "optional JSONL audit log file path (env CODE_MODE_AUDIT_LOG)")
+	allowFetchFlag := flag.Bool("allow-fetch", false, "enable opt-in SSRF-hardened net.fetch (env CODE_MODE_ALLOW_FETCH=1)")
+	fetchHostsFlag := flag.String("fetch-allow-hosts", "", "comma-separated allowlist for net.fetch (env CODE_MODE_FETCH_ALLOW_HOSTS)")
 	flag.Parse()
 
 	workersFlagSet := false
@@ -839,6 +816,44 @@ func main() {
 		setConfiguredRoot(resolved)
 		setServerDefaultCwd(resolved)
 	}
+	defaultSession := strings.TrimSpace(*defaultSessionFlag)
+	if defaultSession == "" {
+		defaultSession = strings.TrimSpace(os.Getenv("CODE_MODE_DEFAULT_SESSION"))
+	}
+	if defaultSession != "" {
+		setServerDefaultSession(defaultSession)
+	}
+
+	auditPath := strings.TrimSpace(*auditLogFlag)
+	if auditPath == "" {
+		auditPath = strings.TrimSpace(os.Getenv("CODE_MODE_AUDIT_LOG"))
+	}
+	if auditPath != "" {
+		l, err := openAuditLogger(auditPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "code-mode-mcp %v\n", err)
+			os.Exit(1)
+		}
+		setGlobalAuditLogger(l)
+		defer closeGlobalAuditLogger()
+	}
+
+	allowFetch := *allowFetchFlag
+	if !allowFetch {
+		envFetch := strings.ToLower(strings.TrimSpace(os.Getenv("CODE_MODE_ALLOW_FETCH")))
+		allowFetch = envFetch == "1" || envFetch == "true" || envFetch == "yes"
+	}
+	if allowFetch {
+		rawHosts := strings.TrimSpace(*fetchHostsFlag)
+		if rawHosts == "" {
+			rawHosts = strings.TrimSpace(os.Getenv("CODE_MODE_FETCH_ALLOW_HOSTS"))
+		}
+		setGlobalNetPolicy(&netPolicy{
+			Enabled:    true,
+			AllowHosts: parseFetchAllowHosts(rawHosts),
+		})
+	}
+
 	if err := serveStdioWithWorkers(os.Stdin, os.Stdout, workers); err != nil {
 		fmt.Fprintf(os.Stderr, "code-mode-mcp fatal: %v\n", err)
 		os.Exit(1)

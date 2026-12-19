@@ -43,8 +43,14 @@ func buildFSAPI(vm *goja.Runtime, getSB func() *sandbox, readOnly bool) map[stri
 		"readFnAt": func(call goja.FunctionCall) goja.Value {
 			return fsReadFnAt(vm, getSB(), call)
 		},
+		"readMany": func(call goja.FunctionCall) goja.Value {
+			return fsReadMany(vm, getSB(), call)
+		},
 		"grep": func(call goja.FunctionCall) goja.Value {
 			return fsGrep(vm, getSB(), call)
+		},
+		"grepMany": func(call goja.FunctionCall) goja.Value {
+			return fsGrepMany(vm, getSB(), call)
 		},
 		"grepFn": func(call goja.FunctionCall) goja.Value {
 			return fsGrepFn(vm, getSB(), call)

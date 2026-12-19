@@ -93,6 +93,7 @@ func bindShellAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allow
 			}
 			sb.disableCommittedData()
 			cmdStr := call.Arguments[0].String()
+			sb.recordAuditShellCmd(cmdStr)
 			job, err := globalJobs.Spawn(sb.root, cmdStr, stdinStr)
 			if err != nil {
 				panic(vm.NewGoError(err))
@@ -293,6 +294,9 @@ func shParallel(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 		panic(vm.NewGoError(err))
 	}
 	sb.invalidateCommittedData()
+	for _, c := range cmds {
+		sb.recordAuditShellCmd(c)
+	}
 	rawResults := runParallelCommands(sb.ctx, sb.root, cmds, opts.stdin)
 	sb.invalidateGlobalGitValidationCache()
 	sb.ledger.recordStep(fmt.Sprintf("sh.parallel(%d cmds)", len(cmds)))
@@ -334,6 +338,9 @@ func shCheckAll(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 		panic(vm.NewGoError(err))
 	}
 	sb.invalidateCommittedData()
+	for _, c := range cmds {
+		sb.recordAuditShellCmd(c)
+	}
 	rawResults := runParallelCommands(sb.ctx, sb.root, cmds, opts.stdin)
 	sb.invalidateGlobalGitValidationCache()
 	results := make([]map[string]any, len(rawResults))

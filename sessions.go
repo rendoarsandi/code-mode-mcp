@@ -218,6 +218,7 @@ type vmSession struct {
 	hostAPIsBound    bool
 	boundReadOnly    bool
 	boundAllowShell  bool
+	boundNetEnabled  bool
 	dollarFn         goja.Value
 	lastUsed         time.Time
 	evalCount        int
@@ -301,6 +302,7 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 			existing.hostAPIsBound = false
 			existing.boundReadOnly = false
 			existing.boundAllowShell = false
+			existing.boundNetEnabled = false
 			existing.dollarFn = nil
 			existing.evalCount = 0
 			existing.lastUsed = now

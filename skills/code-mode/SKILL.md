@@ -24,7 +24,9 @@ Use this workflow **by default for multi-step tasks** (coding, debugging, refact
 | Finding definitions & callers across a whole repo | **`code_read` (`fs.findSymbol`, `fs.callers`)** | Uses Go AST for `.go` (supports `"(*Type).Method"`), `.method` blocks for `.smali`; `fs.callers` groups references by enclosing function & skips definitions/comments. |
 | Jumping from grep hits to enclosing functions / slicing huge `.smali` or generated files | **`code_read` (`fs.grepFn`, `fs.symbols`, `fs.readFn`, `fs.readFnAt`)** | `fs.grepFn` deduplicates hits into full enclosing functions; `fs.readFn(path, ["foo", "bar"])` extracts a batch of methods in 1 parse pass (saves 5–10× tokens on huge read-only files). |
 | Reading dropped bytes after truncation | **`code_read({ outputId, outputOffset })`** | Streams the next chunk from in-memory cache in ~1 ms without re-running the script. |
-| **All text files (1 or many), mixed unknown-size files, or repo exploration** | **`code_read` (`fs.readSmart(pathOrArr)` / `fs.readLines`)** | Auto-reads small files in full (numbered) and auto-outlines large files within inline budget in 1–2 batched calls; `cwd` is sticky after first use. |
+| **All text files (1 or many), mixed unknown-size files, or repo exploration** | **`code_read` (`fs.readSmart` / `fs.readMany` / parallel `code_read`)** | Use `fs.readMany` for `<=8KB` or JS-side filtering; for `>8KB` of full files, split into parallel `code_read` calls in the **same turn** (each gets 9 KB; avoids `outputId` paging). |
+| **Multi-pattern cross-repo audits (2+ regexes)** | **`code_read` (`fs.grepMany(patterns, globOrDir?, opts?)`)** | Single-pass parallel walk & file scan across all patterns at once (`.totalHits`, `.truncated`). |
+| **Inspecting persistent REPL variables** | **`code_read` / `code_exec` (`session.vars()`, `session.info()`)** | Lists bound user variable names/types without dumping values (enable default persistence with `-default-session` / `CODE_MODE_DEFAULT_SESSION`). |
 | **Large files** or huge `.smali`/generated reference files | **`code_read` (`fs.readSmart`, `fs.symbols`, `fs.readFn`, `fs.grepFn`)** | Outlines or slices only target functions instead of dumping 800-line chunks. |
 | **All text-file edits and file creation (1 or many files)** | **`code_exec` (`fs.edit` / `fs.editLines` / `fs.write`, `diffMode: "stat"` or `"none"`)** | Batches related cross-file edits into 1 atomic turn with rollback on mismatch + `{ wholeWord, expectCount, maxReplacements }` guards + `dryRun: true` previews. |
 | **Builds, linters, test suites, dev servers, and shell commands** | **Native `run_command`** | Runs visibly/asynchronously without blocking inside an MCP call. |
@@ -51,7 +53,7 @@ Use this workflow **by default for multi-step tasks** (coding, debugging, refact
    - Use `diffMode: "stat"` or `"none"` when running scripted edits.
 
 3. **Write Clean Sync Goja JS (Template Literals, `sh.tmpFile`, & Built-In Filters)**
-   - **Sync Goja ES6 only:** no `async`/`await`, `Promise`, or `import`/`export`. Always call `fs.*` (no bare `grep`/`read` globals). `fs.grep(re, globOrDir?, { ignore: ['**/*_test.go'], maxHits? })` accepts bare directory paths (e.g. `"cmd/realbot"`, `"."`) and returns `[{file,line,text}]` (use `h.file`, not `h.path`). `fs.readLines(p, s, e)` returns a **numbered string** (not an array). `fs.edit(p, [{target, replacement}])` also accepts `old`/`new` and `find`/`replace` aliases. In linked/detached git worktrees, use `run_command` for `git status`/`git diff` (`.git` metadata lives outside the worktree).
+   - **Goja ES6:** supports `Promise`/`Promise.all` and `async`/`await` inside `async` functions (settling synchronously with no event loop/timers), but no top-level `await` or `import`/`export`; prefer Go-parallel `fs.readMany`, `fs.grepMany`, `sh.parallel`, and `sh.checkAll`. Always call `fs.*` (no bare `grep`/`read` globals). `fs.grep(re, globOrDir?, { ignore: ['**/*_test.go'], maxHits? })` accepts bare directory paths (e.g. `"cmd/realbot"`, `"."`) and returns `[{file,line,text}]` (use `h.file`, not `h.path`). `fs.readLines(p, s, e)` returns a **numbered string** (not an array). `fs.edit(p, [{target, replacement}])` also accepts `old`/`new` and `find`/`replace` aliases. In linked/detached git worktrees, use `run_command` for `git status`/`git diff` (`.git` metadata lives outside the worktree).
    - For Go files (full of `` `json:"..."` `` struct tags), Markdown, or TS/JS blocks with backticks/`${...}`, pass raw text via `code_exec`'s top-level `vars: { a: "..." }` + `fs.write("path/to/file.go", vars.a)` (avoids `/` in JSON map keys) or `files: { "path.go": "..." }` (auto-staged atomically with `dryRun`/`diffMode` support; rejects paths with literal `"` or control chars) instead of escaping template literals.
    - Goja also supports ES6 **template literals** (`` `...` ``) and `String.raw` (`` String.raw`...` ``) for inline snippets.
    - When running a temporary Python/Java/shell script in `code_exec`, pass it via `sh.run("python3 -", { stdin: src, head: 30, print: true })` or `var f = sh.tmpFile("Check.java", src)` (auto-cleaned `$TMPDIR` dir—works on Termux without `/tmp` permission errors) instead of escaping quotes in bash.
@@ -141,8 +143,15 @@ files.forEach(function(f) {
 print("would modify " + touched + " files");
 ```
 
-### 8. Smart Read (Small Files in Full, Large Files Auto-Outlined)
+### 8. Smart Read & Single-Pass Batch Search/Read
 ```javascript
 // Small files print with full 1-based line numbers; large files auto-outline within budget:
 print(fs.readSmart(["src/a.ts", "src/b.ts", "src/large.ts"]));
+
+// Single-pass multi-pattern grep -> [{ pattern, count, truncated, hits: [{ file, line, text }] }]
+var g = fs.grepMany([/foo/, /bar/], "{cmd,internal}/**/*.go", { ignore: ["**/*_test.go"] });
+g.forEach(p => { print(`[${p.pattern}] (${p.count})`); p.hits.forEach(h => print(`${h.file}:${h.line}: ${h.text}`)); });
+
+// Parallel multi-file read for <=8KB total or JS-side filtering (for >8KB full files, issue parallel code_read calls in the same turn):
+var rf = fs.readMany(["a.go", { path: "b.go", startLine: 1, endLine: 60, numbered: true }]);
 ```
