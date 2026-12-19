@@ -1010,6 +1010,68 @@ type T struct{}
 func (t *T) MethodStub(x int)
 `,
 		},
+		{
+			name: "automatic semicolon insertion comments and BOM",
+			src: "\xef\xbb\xbfpackage asi\n\n" +
+				"var A = 1 /*\n*/ var B = 2\n" +
+				"func /* inline comment */ InlineFunc() {} // trailing comment\n" +
+				"type Arr [4]int\n" +
+				"var Indexed = Arr{1, 2, 3, 4}[0]\n" +
+				"func ControlFlow(x int) int {\n" +
+				"\tx++\n" +
+				"\tx--\n" +
+				"\tswitch x {\n" +
+				"\tcase 1:\n" +
+				"\t\tfallthrough\n" +
+				"\tcase 2:\n" +
+				"\t\tbreak\n" +
+				"\t}\n" +
+				"\tfor i := 0; i < x; i++ {\n" +
+				"\t\tcontinue\n" +
+				"\t}\n" +
+				"\treturn x\n" +
+				"}\n" +
+				"var NoTrailingNewline = 99",
+		},
+		{
+			name: "multiline raw strings runes and numeric literals",
+			src: "package literals\n\n" +
+				"const MultiRaw = `line1\nline2\n{not a block\nline4`\n" +
+				"var (\n" +
+				"\tHexFloat = 0x1.fp+2\n" +
+				"\tBinInt   = 0b_1010_0101\n" +
+				"\tOctInt   = 0o_755\n" +
+				"\tLegOct   = 0755\n" +
+				"\tDotFloat = .5 + 08.5 + 1_000.25e-2\n" +
+				"\tImagLit  = 1.5i + 0x1p2i\n" +
+				"\tRunes    = []rune{'\\'', '\\n', '\\x41', '\\u0041', '\\U00000041', '\\101', 'λ'}\n" +
+				"\tRawVar   = `a\r\nb\nc`\n" +
+				")\n",
+		},
+		{
+			name: "utf8 identifiers",
+			src: `package unicodeid
+
+type 構造体 struct {
+	値 int
+}
+
+const Π = 3.14159
+var Δ1 = 42
+
+func (s *構造体) 計算(α, β int) int {
+	return s.値 + α + β
+}
+
+func Σ(xs []int) int {
+	total := 0
+	for _, x := range xs {
+		total += x
+	}
+	return total
+}
+`,
+		},
 	}
 
 	for _, tc := range cases {
@@ -1060,6 +1122,22 @@ func TestExtractGoSymbolsScan_MalformedFallback(t *testing.T) {
 			src:  "package bad\nconst s = `unterminated\nfunc After() {}\n",
 		},
 		{
+			name: "unclosed interpreted string",
+			src:  "package bad\nconst s = \"unterminated\nfunc After() {}\n",
+		},
+		{
+			name: "unclosed rune literal",
+			src:  "package bad\nconst r = 'a\nfunc After() {}\n",
+		},
+		{
+			name: "invalid escape sequence",
+			src:  "package bad\nconst s = \"\\q\"\nfunc After() {}\n",
+		},
+		{
+			name: "illegal character",
+			src:  "package bad\nconst x = @\nfunc After() {}\n",
+		},
+		{
 			name: "unclosed block comment",
 			src:  "package bad\n/* unterminated\nfunc After() {}\n",
 		},
@@ -1075,6 +1153,22 @@ func TestExtractGoSymbolsScan_MalformedFallback(t *testing.T) {
 			name: "incomplete var assignment",
 			src:  "package bad\nvar x =\nfunc After() {}\n",
 		},
+		{
+			name: "line directive top-level",
+			src:  "package linedir\n//line virtual.go:100\nfunc Remapped() {}\n",
+		},
+		{
+			name: "block line directive top-level",
+			src:  "package linedir\n/*line virtual.go:200*/\nfunc RemappedBlock() {}\n",
+		},
+		{
+			name: "line directive inside func body",
+			src:  "package linedir\nfunc WithDirective() {\n//line virtual.go:300\n}\nfunc AfterDirective() {}\n",
+		},
+		{
+			name: "block line directive inside func body",
+			src:  "package linedir\nfunc WithBlockDirective() {\n/*line virtual.go:400*/\n}\nfunc AfterBlockDirective() {}\n",
+		},
 	}
 
 	for _, tc := range cases {
@@ -1083,10 +1177,14 @@ func TestExtractGoSymbolsScan_MalformedFallback(t *testing.T) {
 			if _, ok := extractGoSymbolsScan(rel, tc.src); ok {
 				t.Errorf("extractGoSymbolsScan(%q) returned ok=true, want ok=false", tc.name)
 			}
-			// Verify fallback path matches legacyExtractSymbolsFromLines.
-			lines := strings.Split(tc.src, "\n")
+			// Verify fallback path matches extractGoSymbolsAST when valid (e.g. //line directives),
+			// or legacyExtractSymbolsFromLines when invalid Go syntax.
+			want, astOK := extractGoSymbolsAST(rel, tc.src)
+			if !astOK {
+				lines := strings.Split(tc.src, "\n")
+				want = legacyExtractSymbolsFromLines(rel, lines)
+			}
 			got := extractSymbols(rel, tc.src)
-			want := legacyExtractSymbolsFromLines(rel, lines)
 			if !reflect.DeepEqual(got, want) {
 				t.Errorf("fallback extractSymbols(%q) mismatch:\ngot:  %+v\nwant: %+v", tc.name, got, want)
 			}
@@ -1163,3 +1261,26 @@ func TestSymbolScanOptimizationEdgeCases(t *testing.T) {
 	})
 }
 
+func TestExtractGoSymbolsScan_Allocs(t *testing.T) {
+	var gb strings.Builder
+	gb.WriteString("package allocpkg\n\n// Generated fixture with 40 functions.\n")
+	for f := range 40 {
+		fmt.Fprintf(&gb, "func ModFn%02d(a, b int) int {\n\tx := a + %d\n\ty := b + %d\n\tif x > y {\n\t\treturn x - y\n\t}\n\treturn y - x\n}\n\n", f, f, f*2)
+	}
+	src := gb.String()
+
+	syms, ok := extractGoSymbolsScan("allocpkg.go", src)
+	if !ok || len(syms) != 40 {
+		t.Fatalf("extractGoSymbolsScan returned ok=%v len=%d, want ok=true len=40", ok, len(syms))
+	}
+
+	allocs := testing.AllocsPerRun(100, func() {
+		got, ok := extractGoSymbolsScan("allocpkg.go", src)
+		if !ok || len(got) != 40 {
+			t.Fatalf("unexpected result: ok=%v len=%d", ok, len(got))
+		}
+	})
+	if allocs > 2 {
+		t.Fatalf("extractGoSymbolsScan allocated %.1f objects/run, want <= 2", allocs)
+	}
+}
