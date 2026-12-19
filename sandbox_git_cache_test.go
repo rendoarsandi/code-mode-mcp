@@ -114,6 +114,16 @@ func TestGlobalGitValidationCacheBareGitMarkerInvalidation(t *testing.T) {
 	})
 
 	t.Run("dangling_symlink_markers_not_cacheable", func(t *testing.T) {
+		globalGitValidation.mu.Lock()
+		prevNow := globalGitValidation.now
+		globalGitValidation.now = func() time.Time { return time.Now().Add(15 * time.Second) }
+		globalGitValidation.mu.Unlock()
+		t.Cleanup(func() {
+			globalGitValidation.mu.Lock()
+			globalGitValidation.now = prevNow
+			globalGitValidation.mu.Unlock()
+		})
+
 		for _, tc := range []struct {
 			name   string
 			setup  func(t *testing.T, ws, outside string)
@@ -254,6 +264,79 @@ func TestGlobalGitValidationCacheBareGitMarkerInvalidation(t *testing.T) {
 		}
 		if _, ok := fp.seen[filepath.Join(ws, "commondir")]; ok {
 			t.Fatalf("expected normal non-git dir not to record commondir marker")
+		}
+	})
+
+	t.Run("directory_head_skips_extra_markers", func(t *testing.T) {
+		ws := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(ws, "HEAD"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(ws, "objects"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(ws, "missing-commondir"), filepath.Join(ws, "commondir")); err != nil {
+			t.Fatal(err)
+		}
+
+		fp := newGitValidationFingerprint(16)
+		if _, err := resolveContainedGitDirsWithFingerprint(context.Background(), ws, ws, nil, fp); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if fp.overflow {
+			t.Fatalf("expected directory HEAD not to fail closed on unrelated objects/commondir")
+		}
+		if _, ok := fp.seen[filepath.Join(ws, "HEAD")]; !ok {
+			t.Fatalf("expected HEAD directory entry to be recorded")
+		}
+		if _, ok := fp.seen[filepath.Join(ws, "objects")]; ok {
+			t.Fatalf("expected directory HEAD not to record objects marker")
+		}
+		if _, ok := fp.seen[filepath.Join(ws, "commondir")]; ok {
+			t.Fatalf("expected directory HEAD not to record commondir marker")
+		}
+	})
+
+	t.Run("toctou_contradicting_markers_fail_closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			setup func(t *testing.T, ws string)
+		}{
+			{
+				name: "objects_dir_present",
+				setup: func(t *testing.T, ws string) {
+					if err := os.MkdirAll(filepath.Join(ws, "objects"), 0755); err != nil {
+						t.Fatal(err)
+					}
+					ageFile(t, filepath.Join(ws, "objects"))
+				},
+			},
+			{
+				name: "commondir_file_present",
+				setup: func(t *testing.T, ws string) {
+					cdPath := filepath.Join(ws, "commondir")
+					if err := os.WriteFile(cdPath, []byte("common-git\n"), 0644); err != nil {
+						t.Fatal(err)
+					}
+					ageFile(t, cdPath)
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ws := t.TempDir()
+				headPath := filepath.Join(ws, "HEAD")
+				if err := os.WriteFile(headPath, []byte("ref: refs/heads/main\n"), 0644); err != nil {
+					t.Fatal(err)
+				}
+				ageFile(t, headPath)
+				tc.setup(t, ws)
+
+				fp := newGitValidationFingerprint(16)
+				recordNonBareGitDirMarkers(fp, ws)
+				if !fp.overflow || fp.cacheable(time.Now(), gitValidationTimestampGuardWindow) {
+					t.Fatalf("expected contradicting bare git marker to fail closed to non-cacheable")
+				}
+			})
 		}
 	})
 }
