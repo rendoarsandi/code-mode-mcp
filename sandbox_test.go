@@ -7029,3 +7029,222 @@ func TestFSReadFnNullSlotIndexPreservation(t *testing.T) {
 		t.Fatalf("expected slot 3 to be Beta, got %+v", slot3)
 	}
 }
+
+func TestFSEditMultiNullBooleanOverrides(t *testing.T) {
+	ws := t.TempDir()
+	path := filepath.Join(ws, "sample.txt")
+
+	// 1. optional: top-level true, item null overrides to false (fails on missing target),
+	//    while undefined inherits true (skips missing target).
+	if err := os.WriteFile(path, []byte("alpha\nbeta\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	res := runCodeExec(ExecRequest{
+		Cwd: ws,
+		Code: `({
+			inherited: fs.edit("sample.txt", [
+				{ target: "missing", replacement: "x", optional: undefined },
+				{ target: "alpha", replacement: "ALPHA" }
+			], { optional: true }),
+			overridden: fs.edit("sample.txt", [
+				{ target: "missing", replacement: "x", optional: null }
+			], { optional: true, soft: true })
+		})`,
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected error: %s", res.Error)
+	}
+	m := res.Result.(map[string]any)
+	inherited := m["inherited"].(map[string]any)
+	if inherited["ok"] != true || inherited["changed"] != true {
+		t.Fatalf("expected inherited optional=true to succeed, got %+v", inherited)
+	}
+	overridden := m["overridden"].(map[string]any)
+	if overridden["ok"] != false || overridden["changed"] != false {
+		t.Fatalf("expected item optional:null to override top-level optional:true and fail, got %+v", overridden)
+	}
+	if errMsg, _ := overridden["error"].(string); !strings.Contains(errMsg, "not found") {
+		t.Fatalf("expected not found error for optional:null override, got %q", errMsg)
+	}
+
+	// 2. soft: top-level true, item null overrides to false (throws instead of returning soft error).
+	res = runCodeExec(ExecRequest{
+		Cwd: ws,
+		Code: `fs.edit("sample.txt", [
+			{ target: "missing", replacement: "x", soft: null }
+		], { soft: true })`,
+	})
+	if !strings.Contains(res.Error, "not found") {
+		t.Fatalf("expected hard throw when soft:null overrides soft:true, got error=%q result=%+v", res.Error, res.Result)
+	}
+
+	// 3. replaceAll: top-level true, item null overrides to false (fails on multiple matches),
+	//    while undefined inherits true (replaces all matches).
+	if err := os.WriteFile(path, []byte("dup dup\nkeep keep\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	res = runCodeExec(ExecRequest{
+		Cwd: ws,
+		Code: `({
+			overridden: fs.edit("sample.txt", [
+				{ target: "dup", replacement: "ONE", replaceAll: null }
+			], { replaceAll: true, soft: true }),
+			inherited: fs.edit("sample.txt", [
+				{ target: "dup", replacement: "ALL", replaceAll: undefined }
+			], { replaceAll: true })
+		})`,
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected error: %s", res.Error)
+	}
+	m = res.Result.(map[string]any)
+	overridden = m["overridden"].(map[string]any)
+	if overridden["ok"] != false || !strings.Contains(overridden["error"].(string), "matched 2 times") {
+		t.Fatalf("expected replaceAll:null to fail on ambiguity, got %+v", overridden)
+	}
+	inherited = m["inherited"].(map[string]any)
+	if inherited["ok"] != true || inherited["occurrences"] != int64(2) {
+		t.Fatalf("expected replaceAll:undefined to inherit true and replace 2 occurrences, got %+v", inherited)
+	}
+
+	// 4. wholeWord: top-level true, item null overrides to false (matches substring "foo" inside "foobar"),
+	//    while undefined inherits true (only matches whole word).
+	if err := os.WriteFile(path, []byte("foobar\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	res = runCodeExec(ExecRequest{
+		Cwd: ws,
+		Code: `({
+			inherited: fs.edit("sample.txt", [
+				{ target: "foo", replacement: "baz", wholeWord: undefined }
+			], { wholeWord: true, soft: true }),
+			overridden: fs.edit("sample.txt", [
+				{ target: "foo", replacement: "baz", wholeWord: null }
+			], { wholeWord: true })
+		})`,
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected error: %s", res.Error)
+	}
+	m = res.Result.(map[string]any)
+	inherited = m["inherited"].(map[string]any)
+	if inherited["ok"] != false {
+		t.Fatalf("expected wholeWord:undefined to inherit true and not match substring, got %+v", inherited)
+	}
+	overridden = m["overridden"].(map[string]any)
+	if overridden["ok"] != true || overridden["changed"] != true {
+		t.Fatalf("expected wholeWord:null to override true and match substring, got %+v", overridden)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "bazbar\n" {
+		t.Fatalf("expected bazbar\\n on disk, got %q", string(got))
+	}
+}
+
+func TestFSEditSoftFailurePayloadsAndNoStagedWrites(t *testing.T) {
+	ws := t.TempDir()
+	path := filepath.Join(ws, "doc.txt")
+	orig := "first\nsecond\nsecond\n"
+	if err := os.WriteFile(path, []byte(orig), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	res := runCodeExec(ExecRequest{
+		Cwd: ws,
+		Code: `({
+			single: fs.edit("doc.txt", "second", "SECOND", { soft: true }),
+			multi: fs.edit("doc.txt", [
+				{ target: "first", replacement: "FIRST" },
+				{ target: "second", replacement: "SECOND" }
+			], { soft: true }),
+			afterContent: fs.read("doc.txt")
+		})`,
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected error: %s", res.Error)
+	}
+	m := res.Result.(map[string]any)
+
+	single := m["single"].(map[string]any)
+	if single["ok"] != false || single["changed"] != false || single["occurrences"] != 2 || single["file"] != "doc.txt" || single["dryRun"] != false {
+		t.Fatalf("unexpected single soft-failure payload: %+v", single)
+	}
+	if _, hasEditsApplied := single["editsApplied"]; hasEditsApplied {
+		t.Fatalf("single-edit soft-failure must not include editsApplied, got %+v", single)
+	}
+	if errMsg, _ := single["error"].(string); !strings.HasPrefix(errMsg, "fs.edit: target ") || !strings.Contains(errMsg, "matched 2 times") {
+		t.Fatalf("unexpected single error message: %q", errMsg)
+	}
+
+	multi := m["multi"].(map[string]any)
+	if multi["ok"] != false || multi["changed"] != false || multi["occurrences"] != 2 || multi["editsApplied"] != 0 || multi["file"] != "doc.txt" || multi["dryRun"] != false {
+		t.Fatalf("unexpected multi soft-failure payload: %+v", multi)
+	}
+	if errMsg, _ := multi["error"].(string); !strings.HasPrefix(errMsg, "fs.edit: edit[1] target ") || !strings.Contains(errMsg, "matched 2 times") {
+		t.Fatalf("unexpected multi error message: %q", errMsg)
+	}
+
+	// Neither edit[0] nor edit[1] may be staged when edit[1] fails.
+	if got := m["afterContent"].(string); got != orig {
+		t.Fatalf("expected no staged writes after failed multi-edit, got %q", got)
+	}
+	onDisk, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(onDisk) != orig {
+		t.Fatalf("expected file on disk unchanged, got %q", string(onDisk))
+	}
+}
+
+func TestFSWriteCommitRevertReadOnlyGuards(t *testing.T) {
+	ws := t.TempDir()
+
+	// 1. buildFSAPI with readOnly=true removes write, commit, and revert bindings.
+	res := runCodeExec(ExecRequest{
+		Cwd:      ws,
+		ReadOnly: true,
+		Code:     `({ write: typeof fs.write, commit: typeof fs.commit, revert: typeof fs.revert })`,
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected error: %s", res.Error)
+	}
+	m := res.Result.(map[string]any)
+	for _, k := range []string{"write", "commit", "revert"} {
+		if m[k] != "undefined" {
+			t.Fatalf("expected fs.%s to be undefined in read-only mode, got %v", k, m[k])
+		}
+	}
+
+	// 2. Direct handler guards in fsWrite, fsCommit, and fsRevert reject readOnly sandboxes.
+	vm := goja.New()
+	sb := &sandbox{readOnly: true}
+	cases := []struct {
+		name    string
+		fn      func(*goja.Runtime, *sandbox, goja.FunctionCall) goja.Value
+		wantErr string
+	}{
+		{name: "write", fn: fsWrite, wantErr: "fs.write is disabled in read-only mode (code_read)"},
+		{name: "commit", fn: fsCommit, wantErr: "fs.commit is disabled in read-only mode (code_read)"},
+		{name: "revert", fn: fsRevert, wantErr: "fs.revert is disabled in read-only mode (code_read)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				tc.fn(vm, sb, goja.FunctionCall{})
+			}()
+			if recovered == nil {
+				t.Fatalf("expected panic for %s in read-only mode", tc.name)
+			}
+			if !strings.Contains(fmt.Sprint(recovered), tc.wantErr) {
+				t.Fatalf("panic = %v, want substring %q", recovered, tc.wantErr)
+			}
+		})
+	}
+}
+
