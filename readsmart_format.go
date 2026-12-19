@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -33,20 +34,44 @@ func numberedLinesByteLen(dataLen, lineCount int) int {
 	return dataLen + lineCount*6 + numberedPrefixExtraBytes(1, lineCount)
 }
 
+// formatLinePrefix formats a 4-column right-aligned line number followed by ": "
+// into the caller-supplied stack buffer without heap allocation.
+func formatLinePrefix(buf *[24]byte, lineNum int) []byte {
+	num := strconv.AppendInt(buf[:0], int64(lineNum), 10)
+	if len(num) < 4 {
+		pad := 4 - len(num)
+		copy(buf[pad:pad+len(num)], num)
+		for i := range pad {
+			buf[i] = ' '
+		}
+		num = buf[:4]
+	}
+	return append(num, ':', ' ')
+}
+
+func appendNumberedLines(b *strings.Builder, lines []string, startLine int) {
+	var buf [24]byte
+	for i, l := range lines {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.Write(formatLinePrefix(&buf, startLine+i))
+		b.WriteString(l)
+	}
+}
+
 func formatNumberedLines(lines []string, startLine int) string {
 	if len(lines) == 0 {
 		return ""
 	}
-	total := len(lines)*7 + numberedPrefixExtraBytes(startLine, len(lines))
+	total := len(lines)*7 - 1 + numberedPrefixExtraBytes(startLine, len(lines))
 	for _, l := range lines {
 		total += len(l)
 	}
 	var b strings.Builder
 	b.Grow(total)
-	for i, l := range lines {
-		fmt.Fprintf(&b, "%4d: %s\n", startLine+i, l)
-	}
-	return strings.TrimSuffix(b.String(), "\n")
+	appendNumberedLines(&b, lines, startLine)
+	return b.String()
 }
 
 type readSmartOptions struct {
@@ -182,12 +207,16 @@ func extractBoundedTailLines(tailBuf []byte, partialStart bool, maxLines int) []
 }
 
 func appendBoundedNumberedLinesAt(b *strings.Builder, lines []string, startLine, maxBytes int) {
+	var buf [24]byte
 	for i, line := range lines {
-		lineStr := fmt.Sprintf("%4d: %s\n", startLine+i, line)
-		if maxBytes > 0 && b.Len()+len(lineStr) > maxBytes {
+		prefix := formatLinePrefix(&buf, startLine+i)
+		need := len(prefix) + len(line) + 1
+		if maxBytes > 0 && b.Len()+need > maxBytes {
 			break
 		}
-		b.WriteString(lineStr)
+		b.Write(prefix)
+		b.WriteString(line)
+		b.WriteByte('\n')
 	}
 }
 
@@ -287,18 +316,39 @@ func formatReadSmartOutlineWithSymbols(rel, text string, lines []string, precomp
 			symLimit = share
 		}
 		fmt.Fprintf(&b, "symbols (%d):\n", len(syms))
+		var lineBuf, endBuf [24]byte
 		written := 0
 		for _, sym := range syms {
-			display := sym.Name + sym.Signature
+			lineNum := strconv.AppendInt(lineBuf[:0], int64(sym.Line), 10)
+			endNum := strconv.AppendInt(endBuf[:0], int64(sym.EndLine), 10)
+			var displayLen int
 			if sym.Receiver != "" {
-				display = sym.Receiver + "." + sym.Name
+				displayLen = len(sym.Receiver) + 1 + len(sym.Name)
+			} else {
+				displayLen = len(sym.Name) + len(sym.Signature)
 			}
-			line := fmt.Sprintf("  %s %s (%d-%d)\n", sym.Kind, display, sym.Line, sym.EndLine)
-			if b.Len()+len(line) > symLimit && written > 0 {
+			// "  " (2) + sym.Kind + " " (1) + display + " (" (2) + lineNum + "-" (1) + endNum + ")\n" (2)
+			need := 8 + len(sym.Kind) + displayLen + len(lineNum) + len(endNum)
+			if b.Len()+need > symLimit && written > 0 {
 				fmt.Fprintf(&b, "  ... (+%d more symbols)\n", len(syms)-written)
 				break
 			}
-			b.WriteString(line)
+			b.WriteString("  ")
+			b.WriteString(sym.Kind)
+			b.WriteByte(' ')
+			if sym.Receiver != "" {
+				b.WriteString(sym.Receiver)
+				b.WriteByte('.')
+				b.WriteString(sym.Name)
+			} else {
+				b.WriteString(sym.Name)
+				b.WriteString(sym.Signature)
+			}
+			b.WriteString(" (")
+			b.Write(lineNum)
+			b.WriteByte('-')
+			b.Write(endNum)
+			b.WriteString(")\n")
 			written++
 		}
 		if opts.HeadLines > 0 && share-b.Len() >= 120 {
@@ -382,7 +432,7 @@ func formatReadSmartFull(prep []readSmartPrepared, totalFullBytes int) string {
 			if lines == nil {
 				lines = strings.Split(string(p.entry.Data), "\n")
 			}
-			b.WriteString(formatNumberedLines(lines, 1))
+			appendNumberedLines(&b, lines, 1)
 			b.WriteByte('\n')
 		}
 	}
@@ -408,7 +458,7 @@ func appendReadSmartSection(b *strings.Builder, p readSmartPrepared, share int, 
 			lines = strings.Split(string(p.entry.Data), "\n")
 		}
 		b.WriteString(p.fullHeader)
-		b.WriteString(formatNumberedLines(lines, 1))
+		appendNumberedLines(b, lines, 1)
 		b.WriteByte('\n')
 		return len(p.fullHeader) + p.fullBodyLen + 1
 	}
