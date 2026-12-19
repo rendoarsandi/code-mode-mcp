@@ -375,7 +375,7 @@ func fsReadFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 
 func (s *sandbox) expandSearchDirGlob(pattern string) string {
 	pat := strings.ReplaceAll(strings.TrimSpace(pattern), "\\", "/")
-	if pat == "" || strings.ContainsAny(pat, "*?[{") || filepath.IsAbs(pat) || filepath.VolumeName(pat) != "" {
+	if pat == "" || strings.ContainsAny(pat, "*?{") || filepath.IsAbs(pat) || filepath.VolumeName(pat) != "" {
 		return pattern
 	}
 	for _, seg := range strings.Split(pat, "/") {
@@ -761,6 +761,10 @@ func parseFSEditSpecs(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) ([]
 
 	if len(call.Arguments) < 3 {
 		panic(vm.NewTypeError("fs.edit(path, target, replacement, opts?) requires at least 3 arguments"))
+	}
+	if call.Arguments[1] == nil || goja.IsUndefined(call.Arguments[1]) || goja.IsNull(call.Arguments[1]) ||
+		call.Arguments[2] == nil || goja.IsUndefined(call.Arguments[2]) || goja.IsNull(call.Arguments[2]) {
+		panic(vm.NewTypeError("fs.edit(path, target, replacement, opts?) requires target and replacement"))
 	}
 	target := call.Arguments[1].String()
 	replacement := call.Arguments[2].String()

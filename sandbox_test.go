@@ -6333,4 +6333,43 @@ func TestFSEditMultiAcceptsFindReplaceAliases(t *testing.T) {
 	if resNullMissing.Error == "" || !strings.Contains(resNullMissing.Error, "requires target and replacement") {
 		t.Fatalf("expected null target without fallback to error, got %q", resNullMissing.Error)
 	}
+	for _, expr := range []string{
+		`fs.edit("a.txt", null, "X")`,
+		`fs.edit("a.txt", "ONE", null)`,
+		`fs.edit("a.txt", "ONE", undefined)`,
+	} {
+		r := execNoShell(ws, expr)
+		if r.Error == "" || !strings.Contains(r.Error, "requires target and replacement") {
+			t.Fatalf("expected %s to reject null/undefined, got %q", expr, r.Error)
+		}
+	}
+	resDelete := execNoShell(ws, `fs.edit("a.txt", "ONE", "")`)
+	if resDelete.Error != "" || string(mustReadFile(t, filepath.Join(ws, "a.txt"))) != "\nBETA\n" {
+		t.Fatalf("expected empty replacement deletion to succeed, err=%q", resDelete.Error)
+	}
+}
+
+func TestResolveContainedGitDirPathWorktreeHint(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		relDir string
+	}{
+		{name: "standard_dot_git_worktree", relDir: filepath.Join(".git", "worktrees", "wt1")},
+		{name: "bare_repo_worktree", relDir: filepath.Join("repo.git", "worktrees", "wt1")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			ws := filepath.Join(base, "ws")
+			outside := filepath.Join(base, "outside")
+			wtDir := filepath.Join(outside, tc.relDir)
+			mustMkdirAll(t, ws)
+			mustMkdirAll(t, wtDir)
+			dotGit := filepath.Join(ws, ".git")
+			mustWriteFile(t, dotGit, "gitdir: "+wtDir+"\n")
+			_, err := resolveContainedGitDirPath(context.Background(), dotGit, ws, nil, nil)
+			if err == nil || !strings.Contains(err.Error(), "escapes workspace root") || !strings.Contains(err.Error(), "linked/detached git worktree") {
+				t.Fatalf("expected escaping worktree hint error, got: %v", err)
+			}
+		})
+	}
 }

@@ -1235,8 +1235,8 @@ func TestFormatExecResultTruncatedStdoutDoesNotSpillResult(t *testing.T) {
 	if len(formatted) >= maxOutByteLimit {
 		t.Fatalf("expected formatted result < %d bytes to avoid MCP spillover, got %d", maxOutByteLimit, len(formatted))
 	}
-	if strings.Contains(formatted, "=> rrrr") {
-		t.Fatalf("expected result to be omitted when stdout already truncated")
+	if strings.Contains(formatted, "=> rrrr") || !strings.Contains(formatted, "[result omitted: stdout truncated]") {
+		t.Fatalf("expected omitted-truncated notice when stdout already truncated, got tail: %q", formatted[max(0, len(formatted)-160):])
 	}
 	omitted := formatExecResult(ExecResult{
 		Stdout:     strings.Repeat("y", defaultMaxOutByte-100),
@@ -1245,5 +1245,22 @@ func TestFormatExecResultTruncatedStdoutDoesNotSpillResult(t *testing.T) {
 	})
 	if !strings.Contains(omitted, "[result omitted: stdout filled inline budget]") || len(omitted) >= maxOutByteLimit {
 		t.Fatalf("expected omitted-result notice under %d bytes, got len=%d", maxOutByteLimit, len(omitted))
+	}
+	small := formatExecResult(ExecResult{
+		Stdout:     "hi\n",
+		Result:     42,
+		maxOut:     200,
+		DurationMs: 1,
+	})
+	if !strings.Contains(small, "=> 42") {
+		t.Fatalf("expected small maxOutputBytes to keep return value, got: %q", small)
+	}
+	emptyHuge := formatExecResult(ExecResult{
+		Result:     strings.Repeat("r", 20000),
+		maxOut:     maxOutByteLimit,
+		DurationMs: 1234,
+	})
+	if !strings.Contains(emptyHuge, "[result truncated:") || len(emptyHuge) > maxOutByteLimit {
+		t.Fatalf("expected empty-stdout huge result truncated within %d bytes, got len=%d", maxOutByteLimit, len(emptyHuge))
 	}
 }

@@ -73,19 +73,19 @@ fs (workspace-jailed to cwd):
   fs.readFnAt(path, line, maxLines?)     -> { found, file, symbol, receiver?, signature?, startLine, endLine, text }
                                             Returns innermost enclosing function/method/class around 1-based line
                                             (or ±15 lines fallback context in text with found:false if top-level).
-  fs.grep(regex, globOrOpts?, opts?)     -> [{ file, line, text }] (parallel; accepts glob string OR { glob, maxHits, ignore }; .truncated)
-  fs.grepFn(regex, globOrOpts?, opts?)   -> [{ found, file, symbol, receiver?, signature?, startLine, endLine, hitLines, text }]
-                                            Parallel grep + deduplicated enclosing functions (default maxFns=8; accepts glob string OR { glob, maxFns, maxLines, ignore })
-  fs.findSymbol(name, globOrOpts?, opts?)-> [{ file, name, kind, receiver?, signature?, line, endLine, text? }]
-                                            Fast cross-file symbol definition lookup (supports Go "(*Type).Method" & .smali; pass { includeText: true } for bodies)
-  fs.callers(symbol, globOrOpts?, opts?) -> [{ file, caller, receiver?, startLine, endLine, hitLines, snippets, text? }]
-                                            Whole-word caller lookup across files, skipping definitions & comments, grouped by enclosing function
+  fs.grep(regex, globOrDir?, opts?)      -> [{ file, line, text }] (parallel; accepts glob/dir string OR { glob, maxHits, ignore }; .truncated)
+  fs.grepFn(regex, globOrDir?, opts?)    -> [{ found, file, symbol, receiver?, signature?, startLine, endLine, hitLines, text }]
+                                            Parallel grep + deduplicated enclosing functions (default maxFns=8; accepts glob/dir string OR { glob, maxFns, maxLines, ignore })
+  fs.findSymbol(name, globOrDir?, opts?) -> [{ file, name, kind, receiver?, signature?, line, endLine, text? }]
+                                            Fast cross-file symbol definition lookup (supports Go "(*Type).Method" & .smali; accepts glob/dir string; pass { includeText: true } for bodies)
+  fs.callers(symbol, globOrDir?, opts?)  -> [{ file, caller, receiver?, startLine, endLine, hitLines, snippets, text? }]
+                                            Whole-word caller lookup across files, skipping definitions & comments, grouped by enclosing function (accepts glob/dir string)
   fs.edit(path, target, replacement, opts?)
                                          -> { ok, changed, occurrences, file, dryRun, diff?, error? }
                                             opts: { optional?, soft?, replaceAll?, wholeWord?, expectCount?, maxReplacements? }
                                             (soft: true returns { ok: false, changed: false, error } with line hint instead of throwing)
   fs.edit(path, [{ target, replacement, ... }], opts?)
-                                         -> atomic multi-edit (supports { soft: true })
+                                         -> atomic multi-edit (also accepts old/new and find/replace aliases; supports { soft: true })
   fs.editLines(path, startLine, endLine, replacement, opts?)
                                          -> replace 1-indexed inclusive line range -> { ok, changed, file, dryRun, diff?, error? }
                                             opts: { expectStart?, expectEnd?, soft? }
@@ -132,7 +132,7 @@ Sessions & Guardrails:
   - Set allowShell: false for pure read/edit sandboxing with zero shell execution (also automatically disabled when dryRun: true).
   - Timeout defaults to 15000ms for code_read / 90000ms for code_exec (max 300000ms); stdout defaults to 9000 bytes (hard max 9600) in plain text so outputs always stay inline without MCP spillover.`
 
-const serverInstructions = "Sync Goja ES6 only (no async/await, Promise, or import). Always call fs.* (no bare grep/read globals). Batch discovery/reads into 1-2 code_read calls; print compact file:line: text (avoid JSON.stringify of grep arrays). Use fs.grep(re, globOrDir?, {ignore:['**/*_test.go'], maxHits?}), fs.readLines(p, s, e), fs.readSmart([p]), fs.readFn(p, symOrArr). Batch cross-file edits + sh.check(...) into 1 code_exec call with diffMode:'stat' (print every check's .ok/.code). In linked/detached git worktrees, use run_command for git status/diff. cwd is sticky after first call. Stay <=9000B stdout."
+const serverInstructions = "Sync Goja ES6 only (no async/await, Promise, or import). Always call fs.* (no bare grep/read globals). Batch discovery/reads into 1-2 code_read calls; print compact file:line: text (avoid JSON.stringify of grep arrays). Use fs.grep(re, globOrDir?, {ignore:['**/*_test.go'], maxHits?}), fs.readLines(p, s, e), fs.readSmart([p]), fs.readFn(p, symOrArr). Batch cross-file edits into 1 atomic code_exec call with diffMode:'stat'; use native run_command for long-running builds/tests (when using sh.check in code_exec, print every check's .ok/.code). In linked/detached git worktrees, use run_command for git status/diff. cwd is sticky after first call. Stay <=9000B stdout."
 
 func toolsList() []map[string]any {
 	return []map[string]any{
@@ -158,13 +158,13 @@ func toolsList() []map[string]any {
 		},
 		{
 			"name":        "code_exec",
-			"description": "Sync Goja ES6 JS (no async/await/Promise; always use fs.*). Batch atomic edits (fs.edit/editLines/write) + sh.check(...) in 1 call.",
+			"description": "Sync Goja ES6 JS (no async/await/Promise; always use fs.*). Batch atomic cross-file edits (fs.edit/editLines/write) in 1 call.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"code": map[string]any{
 						"type":        "string",
-						"description": "Sync JS (optional if files set). Read APIs + vars, files, fs.{edit(p,old,new,opts?)|edit(p,[{target,replacement}],opts?),editLines(p,s,e,rep,opts?),write(p,s),commit(),revert()}, $, sh.{$,quote,tmpFile,tmpDir,run,check,parallel,checkAll,spawn,jobs,wait,kill}. Edits auto-commit before sh.*; print every sh.check .ok/.code (skip redundant run_command test turn).",
+						"description": "Sync JS (optional if files set). Read APIs + vars, files, fs.{edit(p,old,new,opts?)|edit(p,[{target,replacement}],opts?),editLines(p,s,e,rep,opts?),write(p,s),commit(),revert()}, $, sh.{$,quote,tmpFile,tmpDir,run,check,parallel,checkAll,spawn,jobs,wait,kill}. Edits auto-commit before sh.*; when calling sh.check, print every check's .ok/.code.",
 					},
 					"vars":           map[string]any{"type": "object", "description": "Raw string map exposed as vars.* (avoids template escaping)."},
 					"files":          map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Rel path -> UTF-8 content map staged before code runs."},
@@ -222,34 +222,48 @@ func formatExecResult(res ExecResult) string {
 				shown, res.TotalBytes, dropped)
 		}
 	}
-	if res.Result != nil && !res.Truncated {
-		resBudget := res.maxOut
-		if resBudget <= 0 {
-			resBudget = defaultMaxOutByte
-		}
-		if len(res.Stdout) > 0 {
-			resBudget -= len(res.Stdout) + 256
-		}
-		if resBudget <= 0 {
-			b.WriteString("[result omitted: stdout filled inline budget]\n")
+	if res.Result != nil {
+		if res.Truncated {
+			b.WriteString("[result omitted: stdout truncated]\n")
 		} else {
-			var rendered string
-			if s, ok := res.Result.(string); ok {
-				rendered = s
-			} else {
-				rendered = marshalCompactNoEscape(res.Result)
+			maxInline := res.maxOut
+			if maxInline <= 0 {
+				maxInline = defaultMaxOutByte
 			}
-			if len(rendered) > resBudget {
-				origLen := len(rendered)
-				rendered = trimUTF8Prefix(rendered, resBudget)
-				b.WriteString("=> ")
-				b.WriteString(rendered)
-				b.WriteByte('\n')
-				fmt.Fprintf(&b, "[result truncated: showed %d/%d bytes — print filtered fields or increase maxOutputBytes]\n", len(rendered), origLen)
+			const (
+				metaReserve   = 16  // "=> " + "\n" + "[1234ms]"
+				truncOverhead = 144 // "=> " + "\n" + "[result truncated: ...]\n" + "[1234ms]"
+			)
+			remain := maxInline - b.Len()
+			if remain <= metaReserve && len(res.Stdout) > 0 {
+				b.WriteString("[result omitted: stdout filled inline budget]\n")
 			} else {
-				b.WriteString("=> ")
-				b.WriteString(rendered)
-				b.WriteByte('\n')
+				var rendered string
+				if s, ok := res.Result.(string); ok {
+					rendered = s
+				} else {
+					rendered = marshalCompactNoEscape(res.Result)
+				}
+				if len(rendered) <= remain-metaReserve {
+					b.WriteString("=> ")
+					b.WriteString(rendered)
+					b.WriteByte('\n')
+				} else {
+					truncBudget := remain - truncOverhead
+					if truncBudget < 32 && len(res.Stdout) > 0 {
+						b.WriteString("[result omitted: stdout filled inline budget]\n")
+					} else {
+						if truncBudget < 16 {
+							truncBudget = 16
+						}
+						origLen := len(rendered)
+						rendered = trimUTF8Prefix(rendered, truncBudget)
+						b.WriteString("=> ")
+						b.WriteString(rendered)
+						b.WriteByte('\n')
+						fmt.Fprintf(&b, "[result truncated: showed %d/%d bytes — print filtered fields or increase maxOutputBytes]\n", len(rendered), origLen)
+					}
+				}
 			}
 		}
 	}

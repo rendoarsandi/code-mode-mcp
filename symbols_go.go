@@ -709,7 +709,7 @@ func (g *goDeclScanner) next() {
 			}
 			if b >= utf8.RuneSelf {
 				r, size := utf8.DecodeRuneInString(src[i:])
-				if r == utf8.RuneError && size == 1 {
+				if (r == utf8.RuneError && size == 1) || r == 0xFEFF {
 					g.setIllegal()
 					return
 				}

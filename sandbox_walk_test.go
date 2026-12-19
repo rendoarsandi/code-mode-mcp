@@ -1160,11 +1160,13 @@ func TestSearchDirGlobExpansionAndContainment(t *testing.T) {
 	ws := filepath.Join(base, "ws")
 	outside := filepath.Join(base, "outside")
 	mustMkdirAll(t, filepath.Join(ws, "pkg", "sub"))
+	mustMkdirAll(t, filepath.Join(ws, "app", "users", "[id]"))
 	mustMkdirAll(t, filepath.Join(ws, "node_modules"))
 	mustMkdirAll(t, outside)
 	mustWriteFile(t, filepath.Join(ws, "node_modules", "skip.go"), "package nm\nfunc TargetSkip() {}\n")
 	mustWriteFile(t, filepath.Join(ws, "pkg", "a.go"), "package pkg\nfunc TargetA() {}\n")
 	mustWriteFile(t, filepath.Join(ws, "pkg", "sub", "b.go"), "package sub\nfunc TargetB() { TargetA() }\n")
+	mustWriteFile(t, filepath.Join(ws, "app", "users", "[id]", "page.go"), "package page\nfunc BracketPage() {}\n")
 	mustWriteFile(t, filepath.Join(outside, "leak.go"), "package outside\nfunc TargetLeak() {}\n")
 	mustSymlink(t, outside, filepath.Join(ws, "extdir"))
 
@@ -1184,6 +1186,7 @@ func TestSearchDirGlobExpansionAndContainment(t *testing.T) {
 			pkgDotDot: fs.grep("Target", "pkg/..").map(h => h.file),
 			skipDir: fs.grep("TargetSkip", "node_modules").map(h => h.file),
 			parent: fs.grep("TargetLeak", "../outside").map(h => h.file),
+			bracket: fs.grep("BracketPage", "app/users/[id]").map(h => h.file),
 		})`,
 	})
 	if res.Error != "" {
@@ -1202,6 +1205,7 @@ func TestSearchDirGlobExpansionAndContainment(t *testing.T) {
 		PkgDotDot []string `json:"pkgDotDot"`
 		SkipDir   []string `json:"skipDir"`
 		Parent    []string `json:"parent"`
+		Bracket   []string `json:"bracket"`
 	}
 	raw, err := json.Marshal(res.Result)
 	if err != nil {
@@ -1216,6 +1220,9 @@ func TestSearchDirGlobExpansionAndContainment(t *testing.T) {
 	}
 	if !slices.Equal(got.File, []string{"pkg/a.go"}) || !slices.Equal(got.Sym, []string{"pkg/a.go:TargetA"}) || !slices.Equal(got.GFn, []string{"pkg/sub/b.go:TargetB"}) || !slices.Equal(got.Cal, []string{"pkg/sub/b.go:TargetB"}) {
 		t.Fatalf("unexpected file/sym/gfn/cal results: file=%v sym=%v gfn=%v cal=%v", got.File, got.Sym, got.GFn, got.Cal)
+	}
+	if !slices.Equal(got.Bracket, []string{"app/users/[id]/page.go"}) {
+		t.Fatalf("unexpected bracket dir expansion result: %v", got.Bracket)
 	}
 	if len(got.ExtDir) != 0 || len(got.ExtDotDot) != 0 || len(got.PkgDotDot) != 0 || len(got.SkipDir) != 0 || len(got.Parent) != 0 {
 		t.Fatalf("unexpected traversal leak: extDir=%v extDotDot=%v pkgDotDot=%v skipDir=%v parent=%v", got.ExtDir, got.ExtDotDot, got.PkgDotDot, got.SkipDir, got.Parent)

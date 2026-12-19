@@ -536,7 +536,8 @@ func resolveContainedGitDirPath(ctx context.Context, dotGit, boundary string, re
 		}
 		if boundary != "" && !safepath.IsWithinRoot(boundary, resolved) {
 			hint := ""
-			if strings.Contains(filepath.ToSlash(resolved), "/.git/worktrees/") {
+			slash := filepath.ToSlash(resolved)
+			if strings.Contains(slash, ".git/worktrees/") || filepath.Base(filepath.Dir(resolved)) == "worktrees" {
 				hint = " (linked/detached git worktree stores metadata outside the worktree; use run_command for git status/diff)"
 			}
 			return "", fmt.Errorf("git directory %q escapes workspace root %q%s", resolved, boundary, hint)
