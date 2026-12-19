@@ -262,11 +262,25 @@ func TestNativeWorkspaceDirectStructWithSymlinkedRoot(t *testing.T) {
 	}
 
 	// Construct NativeWorkspace directly without NewNativeWorkspace to verify
-	// resolve() and Glob() canonicalize w.Root themselves.
+	// resolve(), WriteFile(), EditFile(), and Glob() canonicalize w.Root themselves.
 	ws := &NativeWorkspace{Root: symRoot}
 	out, err := ws.ReadFile("ok.txt", 0, 0)
 	if err != nil || !strings.Contains(out, "OK") {
 		t.Fatalf("ReadFile with direct symlinked Root failed: err=%v out=%q", err, out)
+	}
+	if _, err := ws.WriteFile("nested/written.txt", "WRITTEN\n"); err != nil {
+		t.Fatalf("WriteFile with direct symlinked Root failed: %v", err)
+	}
+	gotWritten, err := os.ReadFile(filepath.Join(realWS, "nested", "written.txt"))
+	if err != nil || string(gotWritten) != "WRITTEN\n" {
+		t.Fatalf("unexpected written.txt content: err=%v content=%q", err, string(gotWritten))
+	}
+	if _, err := ws.EditFile("ok.txt", "OK", "EDITED", false); err != nil {
+		t.Fatalf("EditFile with direct symlinked Root failed: %v", err)
+	}
+	gotEdited, err := os.ReadFile(filepath.Join(realWS, "ok.txt"))
+	if err != nil || string(gotEdited) != "EDITED\n" {
+		t.Fatalf("unexpected ok.txt content after EditFile: err=%v content=%q", err, string(gotEdited))
 	}
 	globOut, err := ws.Glob("*")
 	if err != nil || !strings.Contains(globOut, "ok.txt") {
