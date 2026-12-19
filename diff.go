@@ -481,24 +481,6 @@ func trimCommonLineWindowBytes(orig, cur []byte, ctxLines int) (origWin, curWin 
 	return orig[winStart:origWinEnd], cur[winStart:curWinEnd], baseLine
 }
 
-// makeSimpleDiff produces a compact multi-hunk unified diff with 3 lines of context per hunk.
-func makeSimpleDiff(path, oldText, newText string, maxDiffLines int) string {
-	if oldText == newText {
-		return ""
-	}
-	hintD := maxDiffLines
-	if hintD <= 0 {
-		hintD = 60
-	}
-	ops := myersLineDiffWithHint(strings.Split(oldText, "\n"), strings.Split(newText, "\n"), -1, hintD).ops
-	return formatSimpleDiffFromOps(path, ops, maxDiffLines)
-}
-
-// formatSimpleDiffFromOps formats a precomputed edit script as a compact multi-hunk unified diff.
-func formatSimpleDiffFromOps(path string, ops []diffOp, maxDiffLines int) string {
-	return formatSimpleDiffFromOpsWithOffset(path, ops, maxDiffLines, 1)
-}
-
 // formatSimpleDiffFromOpsWithOffset formats a precomputed edit script as a compact multi-hunk
 // unified diff where the first op starts at 1-based line number baseLine.
 func formatSimpleDiffFromOpsWithOffset(path string, ops []diffOp, maxDiffLines int, baseLine int) string {
