@@ -388,6 +388,205 @@ func recordFirstErrIdx(firstErr *atomic.Int64, idx int) {
 	}
 }
 
+type readSmartBatch struct {
+	opts           readSmartOptions
+	prep           []readSmartPrepared
+	allSmall       bool
+	totalFullBytes int
+	formattedIdx   int
+	remaining      int
+	out            strings.Builder
+}
+
+func newReadSmartBatch(n int, opts readSmartOptions) *readSmartBatch {
+	return &readSmartBatch{
+		opts:      opts,
+		prep:      make([]readSmartPrepared, n),
+		allSmall:  true,
+		remaining: opts.MaxBytes,
+	}
+}
+
+func (b *readSmartBatch) fitsFull() bool {
+	return b.allSmall && b.totalFullBytes <= b.opts.MaxBytes
+}
+
+func (b *readSmartBatch) exhausted() bool {
+	return !b.fitsFull() && b.remaining <= 0
+}
+
+func (b *readSmartBatch) prepare(idx int, entry readSmartEntry) {
+	pe, fullBytes := prepareReadSmartEntry(entry, b.opts)
+	if !pe.isSmall {
+		b.allSmall = false
+	}
+	b.prep[idx] = pe
+	b.totalFullBytes += fullBytes
+}
+
+func (b *readSmartBatch) prepareRange(entries []readSmartEntry, start, end int) {
+	for i := start; i < end; i++ {
+		entry := entries[i]
+		entries[i] = readSmartEntry{}
+		b.prepare(i, entry)
+	}
+}
+
+func (b *readSmartBatch) flush(upto int) {
+	if b.fitsFull() {
+		return
+	}
+	n := len(b.prep)
+	for b.formattedIdx < upto {
+		p := b.prep[b.formattedIdx]
+		if p.entry.Missing {
+			b.remaining -= appendReadSmartSection(&b.out, p, 0, b.opts)
+		} else {
+			share := computeReadSmartShare(b.remaining, n, b.formattedIdx)
+			b.remaining -= appendReadSmartSection(&b.out, p, share, b.opts)
+		}
+		b.prep[b.formattedIdx] = readSmartPrepared{}
+		b.formattedIdx++
+	}
+}
+
+func (b *readSmartBatch) finish() string {
+	if b.fitsFull() {
+		return formatReadSmartFull(b.prep, b.totalFullBytes)
+	}
+	return strings.TrimRight(b.out.String(), "\n")
+}
+
+func (s *sandbox) readSmartSequential(baseCtx context.Context, paths []string, opts readSmartOptions, shareHint int, batch *readSmartBatch) error {
+	for i, p := range paths {
+		if err := baseCtx.Err(); err != nil {
+			return err
+		}
+		abs, rel, err := s.resolvePath(p)
+		if err != nil {
+			return err
+		}
+		var entry readSmartEntry
+		if batch.exhausted() {
+			entry, err = s.readSmartEntryMetadataOnly(abs, rel, opts)
+		} else {
+			entry, err = s.readSmartEntry(abs, rel, opts, shareHint)
+		}
+		if err != nil {
+			return err
+		}
+		batch.prepare(i, entry)
+		batch.flush(i + 1)
+	}
+	return nil
+}
+
+func (s *sandbox) readSmartWaveRange(
+	baseCtx context.Context,
+	paths []string,
+	opts readSmartOptions,
+	shareHint int,
+	start, end int,
+	metadataOnly bool,
+	entries []readSmartEntry,
+	errs []error,
+	done []bool,
+) error {
+	waveLen := end - start
+	if waveLen <= 0 {
+		return nil
+	}
+	waveCtx, cancelWave := context.WithCancel(baseCtx)
+	defer cancelWave()
+
+	var firstErr atomic.Int64
+	firstErr.Store(int64(end))
+
+	runParallelWaves(waveCtx, waveLen, 0, func(_, offset int) int {
+		idx := start + offset
+		if waveCtx.Err() != nil || int64(idx) >= firstErr.Load() {
+			return 0
+		}
+		var entry readSmartEntry
+		abs, rel, err := s.resolvePath(paths[idx])
+		if err == nil {
+			if metadataOnly {
+				entry, err = s.readSmartEntryMetadataOnly(abs, rel, opts)
+			} else {
+				entry, err = s.readSmartEntry(abs, rel, opts, shareHint)
+				if err == nil {
+					entry = prepareSmartEntryWithSymbols(entry, opts, shareHint)
+				}
+			}
+		}
+		if err != nil {
+			errs[idx] = err
+			done[idx] = true
+			recordFirstErrIdx(&firstErr, idx)
+			if idx == start {
+				cancelWave()
+			}
+			return 0
+		}
+		entries[idx] = entry
+		done[idx] = true
+		return 1
+	})
+
+	for i := start; i < end; i++ {
+		if errs[i] != nil {
+			return errs[i]
+		}
+		if !done[i] {
+			if err := baseCtx.Err(); err != nil {
+				return err
+			}
+			return context.Canceled
+		}
+	}
+	return nil
+}
+
+func (s *sandbox) readSmartParallelWaves(baseCtx context.Context, paths []string, opts readSmartOptions, shareHint int, batch *readSmartBatch) error {
+	n := len(paths)
+	entries := make([]readSmartEntry, n)
+	errs := make([]error, n)
+	done := make([]bool, n)
+
+	workers := min(max(runtime.NumCPU(), 2), maxWaveWorkers, n)
+	waveSize := workers
+	maxWave := workers * 4
+
+	for start := 0; start < n; {
+		if batch.exhausted() {
+			if err := s.readSmartWaveRange(baseCtx, paths, opts, shareHint, start, n, true, entries, errs, done); err != nil {
+				return err
+			}
+			batch.prepareRange(entries, start, n)
+			batch.flush(n)
+			break
+		}
+
+		curWave := waveSize
+		if !batch.fitsFull() {
+			estFiles := max(batch.remaining/400+1, workers)
+			curWave = min(curWave, estFiles)
+		}
+		end := min(start+curWave, n)
+		if err := s.readSmartWaveRange(baseCtx, paths, opts, shareHint, start, end, false, entries, errs, done); err != nil {
+			return err
+		}
+		batch.prepareRange(entries, start, end)
+		batch.flush(end)
+
+		start = end
+		if waveSize < maxWave {
+			waveSize = min(waveSize*2, maxWave)
+		}
+	}
+	return nil
+}
+
 func (s *sandbox) readSmartFiles(paths []string, opts readSmartOptions) (string, error) {
 	opts = normalizeReadSmartOptions(opts)
 	n := len(paths)
@@ -407,181 +606,17 @@ func (s *sandbox) readSmartFiles(paths []string, opts readSmartOptions) (string,
 		shareHint = min(max(opts.MaxBytes/n, 400), opts.MaxBytes)
 	}
 
-	prep := make([]readSmartPrepared, n)
-	allSmall := true
-	totalFullBytes := 0
-	formattedIdx := 0
-	remaining := opts.MaxBytes
-	var out strings.Builder
-
-	flushFormatted := func(upto int) {
-		if allSmall && totalFullBytes <= opts.MaxBytes {
-			return
-		}
-		for formattedIdx < upto {
-			p := prep[formattedIdx]
-			if p.entry.Missing {
-				remaining -= appendReadSmartSection(&out, p, 0, opts)
-			} else {
-				share := computeReadSmartShare(remaining, n, formattedIdx)
-				remaining -= appendReadSmartSection(&out, p, share, opts)
-			}
-			prep[formattedIdx] = readSmartPrepared{}
-			formattedIdx++
-		}
-	}
-
+	batch := newReadSmartBatch(n, opts)
+	var err error
 	if n <= 4 {
-		for i, p := range paths {
-			if err := baseCtx.Err(); err != nil {
-				return "", err
-			}
-			abs, rel, err := s.resolvePath(p)
-			if err != nil {
-				return "", err
-			}
-			var entry readSmartEntry
-			if (!allSmall || totalFullBytes > opts.MaxBytes) && remaining <= 0 {
-				entry, err = s.readSmartEntryMetadataOnly(abs, rel, opts)
-			} else {
-				entry, err = s.readSmartEntry(abs, rel, opts, shareHint)
-			}
-			if err != nil {
-				return "", err
-			}
-			pe, fullBytes := prepareReadSmartEntry(entry, opts)
-			if !pe.isSmall {
-				allSmall = false
-			}
-			prep[i] = pe
-			totalFullBytes += fullBytes
-			flushFormatted(i + 1)
-		}
-		if allSmall && totalFullBytes <= opts.MaxBytes {
-			return formatReadSmartFull(prep, totalFullBytes), nil
-		}
-		return strings.TrimRight(out.String(), "\n"), nil
+		err = s.readSmartSequential(baseCtx, paths, opts, shareHint, batch)
+	} else {
+		err = s.readSmartParallelWaves(baseCtx, paths, opts, shareHint, batch)
 	}
-
-	entries := make([]readSmartEntry, n)
-	errs := make([]error, n)
-	done := make([]bool, n)
-
-	runRange := func(start, end int, metadataOnly bool) error {
-		waveLen := end - start
-		if waveLen <= 0 {
-			return nil
-		}
-		waveCtx, cancelWave := context.WithCancel(baseCtx)
-		defer cancelWave()
-
-		var firstErr atomic.Int64
-		firstErr.Store(int64(end))
-
-		runParallelWaves(waveCtx, waveLen, 0, func(_, offset int) int {
-			idx := start + offset
-			if waveCtx.Err() != nil || int64(idx) >= firstErr.Load() {
-				return 0
-			}
-			abs, rel, err := s.resolvePath(paths[idx])
-			if err != nil {
-				errs[idx] = err
-				done[idx] = true
-				recordFirstErrIdx(&firstErr, idx)
-				if idx == start {
-					cancelWave()
-				}
-				return 0
-			}
-			var entry readSmartEntry
-			if metadataOnly {
-				entry, err = s.readSmartEntryMetadataOnly(abs, rel, opts)
-			} else {
-				entry, err = s.readSmartEntry(abs, rel, opts, shareHint)
-				if err == nil {
-					entry = prepareSmartEntryWithSymbols(entry, opts, shareHint)
-				}
-			}
-			if err != nil {
-				errs[idx] = err
-				done[idx] = true
-				recordFirstErrIdx(&firstErr, idx)
-				if idx == start {
-					cancelWave()
-				}
-				return 0
-			}
-			entries[idx] = entry
-			done[idx] = true
-			return 1
-		})
-
-		for i := start; i < end; i++ {
-			if errs[i] != nil {
-				return errs[i]
-			}
-			if !done[i] {
-				if err := baseCtx.Err(); err != nil {
-					return err
-				}
-				return context.Canceled
-			}
-		}
-		return nil
+	if err != nil {
+		return "", err
 	}
-
-	workers := min(max(runtime.NumCPU(), 2), maxWaveWorkers, n)
-	waveSize := workers
-	maxWave := workers * 4
-
-	for start := 0; start < n; {
-		if (!allSmall || totalFullBytes > opts.MaxBytes) && remaining <= 0 {
-			if err := runRange(start, n, true); err != nil {
-				return "", err
-			}
-			for i := start; i < n; i++ {
-				pe, fullBytes := prepareReadSmartEntry(entries[i], opts)
-				entries[i] = readSmartEntry{}
-				if !pe.isSmall {
-					allSmall = false
-				}
-				prep[i] = pe
-				totalFullBytes += fullBytes
-			}
-			flushFormatted(n)
-			break
-		}
-
-		curWave := waveSize
-		if !allSmall || totalFullBytes > opts.MaxBytes {
-			estFiles := max(remaining/400+1, workers)
-			curWave = min(curWave, estFiles)
-		}
-		end := min(start+curWave, n)
-		if err := runRange(start, end, false); err != nil {
-			return "", err
-		}
-		for i := start; i < end; i++ {
-			pe, fullBytes := prepareReadSmartEntry(entries[i], opts)
-			entries[i] = readSmartEntry{}
-			if !pe.isSmall {
-				allSmall = false
-			}
-			prep[i] = pe
-			totalFullBytes += fullBytes
-		}
-		flushFormatted(end)
-
-		start = end
-		if waveSize < maxWave {
-			waveSize = min(waveSize*2, maxWave)
-		}
-	}
-
-	if allSmall && totalFullBytes <= opts.MaxBytes {
-		return formatReadSmartFull(prep, totalFullBytes), nil
-	}
-	return strings.TrimRight(out.String(), "\n"), nil
+	return batch.finish(), nil
 }
 
 const (
