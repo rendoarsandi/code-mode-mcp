@@ -1093,3 +1093,73 @@ func TestExtractGoSymbolsScan_MalformedFallback(t *testing.T) {
 		})
 	}
 }
+
+func TestSymbolScanOptimizationEdgeCases(t *testing.T) {
+	t.Run("isIgnoredControlKeyword matches map", func(t *testing.T) {
+		for kw, want := range ignoredControlKeywords {
+			if got := isIgnoredControlKeyword(kw); got != want {
+				t.Errorf("isIgnoredControlKeyword(%q) = %v, want %v", kw, got, want)
+			}
+		}
+		for _, nonKW := range []string{"", "def", "class", "async", "export", "public", "get", "set", "foo", "ifx", "returns"} {
+			if got := isIgnoredControlKeyword(nonKW); got != ignoredControlKeywords[nonKW] {
+				t.Errorf("isIgnoredControlKeyword(%q) = %v, want %v", nonKW, got, ignoredControlKeywords[nonKW])
+			}
+		}
+	})
+
+	t.Run("zero-symbol files return nil", func(t *testing.T) {
+		if got := extractSymbols("src/empty.ts", "import { x } from './x';\nconst a = 1;\n"); got != nil {
+			t.Errorf("expected nil for zero-symbol TS file, got %+v", got)
+		}
+		if got := extractSymbols("pkg/empty.py", "# header\nimport os\nx = 1\n"); got != nil {
+			t.Errorf("expected nil for zero-symbol Python file, got %+v", got)
+		}
+	})
+
+	t.Run("JS regex after comment and template expression", func(t *testing.T) {
+		src := "export function regexEdge(x: string) {\n" +
+			"  const a = /* block } */ /\\}/;\n" +
+			"  const b = `tpl ${x ? /\\{/ : /\\}/}`;\n" +
+			"  const c = `multi\n" +
+			"end` && /\\}/;\n" +
+			"  return a && b && c;\n" +
+			"}\n" +
+			"const modObj = {\n" +
+			"  get: () => {\n" +
+			"    return 1;\n" +
+			"  },\n" +
+			"  async: (x: number) => {\n" +
+			"    return x;\n" +
+			"  },\n" +
+			"};\n"
+		lines := strings.Split(src, "\n")
+		want := legacyExtractSymbolsFromLines("src/regex_edge.ts", lines)
+		got := extractSymbolsFromLines("src/regex_edge.ts", lines)
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("mismatch:\ngot:  %+v\nwant: %+v", got, want)
+		}
+	})
+
+	t.Run("deep Python nesting spills cleanly and handles CRLF", func(t *testing.T) {
+		var b strings.Builder
+		b.WriteString("# header\r\n   \r\n")
+		for i := range 24 {
+			indent := strings.Repeat("    ", i)
+			fmt.Fprintf(&b, "%sdef fn_%d():\r\n", indent, i)
+			fmt.Fprintf(&b, "%s    # comment %d\r\n", indent, i)
+		}
+		b.WriteString(strings.Repeat("    ", 24) + "return 1\r\n")
+		src := b.String()
+		lines := strings.Split(src, "\n")
+		want := legacyExtractSymbolsFromLines("pkg/deep.py", lines)
+		got := extractSymbolsFromLines("pkg/deep.py", lines)
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("deep Python mismatch:\ngot:  %+v\nwant: %+v", got, want)
+		}
+		if len(got) != 24 {
+			t.Errorf("expected 24 nested Python symbols, got %d", len(got))
+		}
+	})
+}
+

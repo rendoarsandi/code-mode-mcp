@@ -21,6 +21,17 @@ var ignoredControlKeywords = map[string]bool{
 	"func": true, "function": true,
 }
 
+func isIgnoredControlKeyword(s string) bool {
+	switch s {
+	case "if", "for", "while", "switch", "catch",
+		"else", "return", "try", "finally", "with",
+		"new", "typeof", "delete", "throw", "case",
+		"func", "function":
+		return true
+	}
+	return false
+}
+
 // braceScanState tracks multi-line lexical state (block comments, backtick strings/template literals,
 // and JS regex literals) so braces inside comments/strings/regexes never corrupt block boundaries.
 type braceScanState struct {
@@ -224,33 +235,36 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 		tok.setPunct(sig)
 	}
 
-	isJS := st.isJS
+	trackRegex := st.isJS && strings.IndexByte(line[i:], '/') >= 0
 	for i < n {
 		c := line[i]
 		cls := braceCharClass[c]
 		if cls != braceCharSpecial {
-			if isJS {
-				switch cls {
-				case braceCharIdent:
-					wordStart := i
+			if !trackRegex {
+				i++
+				for i < n && braceCharClass[line[i]] != braceCharSpecial {
 					i++
-					for i < n && braceCharClass[line[i]] == braceCharIdent {
-						i++
-					}
-					tok.setWord(wordStart, i)
-					continue
-				case braceCharSpace:
-					// preserve lastSigByte and last word span across spaces
-					i++
-					continue
-				default:
-					tok.setPunct(c)
-					i++
-					continue
 				}
+				continue
 			}
-			i++
-			continue
+			switch cls {
+			case braceCharIdent:
+				wordStart := i
+				i++
+				for i < n && braceCharClass[line[i]] == braceCharIdent {
+					i++
+				}
+				tok.setWord(wordStart, i)
+				continue
+			case braceCharSpace:
+				// preserve lastSigByte and last word span across spaces
+				i++
+				continue
+			default:
+				tok.setPunct(c)
+				i++
+				continue
+			}
 		}
 
 		switch c {
@@ -271,7 +285,7 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 				}
 			}
 			// JS regex literal heuristic
-			if isJS && tok.canLeadRegex(line) {
+			if trackRegex && tok.canLeadRegex(line) {
 				var closed bool
 				i, closed = scanJSRegexLiteral(line, i+1)
 				if closed {
@@ -279,32 +293,32 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 				}
 				continue
 			}
-			if isJS {
+			if trackRegex {
 				tok.setPunct('/')
 			}
 			i++
 		case '\'', '"':
 			var closed bool
 			i, closed = scanQuotedLiteral(line, i+1, c)
-			if isJS && closed {
+			if trackRegex && closed {
 				tok.setPunct(c)
 			}
 		case '`':
 			st.inBacktick = true
 			var sig byte
 			i, sig = st.scanBacktick(line, i+1)
-			if isJS && !st.inBacktick {
+			if trackRegex && !st.inBacktick {
 				tok.setPunct(sig)
 			}
 		case '(':
 			parenDelta++
-			if isJS {
+			if trackRegex {
 				tok.setPunct('(')
 			}
 			i++
 		case ')':
 			parenDelta--
-			if isJS {
+			if trackRegex {
 				tok.setPunct(')')
 			}
 			i++
@@ -315,7 +329,7 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 				opened++
 				delta++
 			}
-			if isJS {
+			if trackRegex {
 				tok.setPunct('{')
 			}
 			i++
@@ -328,7 +342,7 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 					st.inBacktick = true
 					var sig byte
 					i, sig = st.scanBacktick(line, i+1)
-					if isJS {
+					if trackRegex {
 						if !st.inBacktick {
 							tok.setPunct(sig)
 						} else {
@@ -340,7 +354,7 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 			} else {
 				delta--
 			}
-			if isJS {
+			if trackRegex {
 				tok.setPunct('}')
 			}
 			i++
@@ -835,42 +849,39 @@ func parseMethodPrefix(s string) (name, afterLParen string, ok bool) {
 	return tok, rest[1:], true
 }
 
-// parseMethodDecl matches symbolExtractors[9]:
-// ^\s*(?:(?:public|...|set)\s+)*([A-Za-z_$][\w$]*)(?:<[^>]*>)?\s*\([^)]*\)\s*(?::\s*[^={;]+)?\{
-func parseMethodDecl(s string) (string, bool) {
-	name, afterLP, ok := parseMethodPrefix(s)
-	if !ok {
-		return "", false
-	}
+// matchMethodDeclAfterLParen checks the slice after `(` for a closing `)` and
+// a single-line method body `{` (optionally preceded by `: ReturnType`), matching
+// the suffix of symbolExtractors[9]: [^)]*\)\s*(?::\s*[^={;]+)?\{.
+func matchMethodDeclAfterLParen(afterLP string) (hasRParen, isMethod bool) {
 	rp := strings.IndexByte(afterLP, ')')
 	if rp < 0 {
-		return "", false
+		return false, false
 	}
 	rest := skipSpaces(afterLP[rp+1:])
 	if len(rest) == 0 {
-		return "", false
+		return true, false
 	}
 	if rest[0] == '{' {
-		return name, true
+		return true, true
 	}
 	if rest[0] != ':' {
-		return "", false
+		return true, false
 	}
 	// Match (?::\s*[^={;]+)\{ — since \s is disjoint from {=, {, ;}, at least one
 	// byte before '{' must be non-={;}, and no '=' or ';' may appear before '{'.
 	rest = rest[1:]
 	if len(rest) == 0 || rest[0] == '=' || rest[0] == '{' || rest[0] == ';' {
-		return "", false
+		return true, false
 	}
 	for i := 1; i < len(rest); i++ {
 		switch rest[i] {
 		case '{':
-			return name, true
+			return true, true
 		case '=', ';':
-			return "", false
+			return true, false
 		}
 	}
-	return "", false
+	return true, false
 }
 
 // parseObjectMethodDecl matches symbolExtractors[10]:
@@ -907,19 +918,6 @@ func parseObjectMethodDecl(rest string) bool {
 	return eq > 0 && eq+1 < len(rest) && rest[eq+1] == '>'
 }
 
-// parseMultilineMethodStart matches multilineMethodStart:
-// ^\s*(?:(?:public|...|set)\s+)*([A-Za-z_$][\w$]*)(?:<[^>]*>)?\s*\([^)]*$
-func parseMultilineMethodStart(s string) (string, bool) {
-	name, afterLP, ok := parseMethodPrefix(s)
-	if !ok {
-		return "", false
-	}
-	if strings.IndexByte(afterLP, ')') >= 0 {
-		return "", false
-	}
-	return name, true
-}
-
 // matchSymbolLine parses line with zero-allocation byte parsers, preserving the
 // exact match priority, extension guards, and ignoredControlKeywords semantics
 // of symbolExtractors and multilineMethodStart.
@@ -942,7 +940,7 @@ func leadingIdentToken(line string) (s, tok, rest string, ok bool) {
 // acceptSymbolName returns (name, kind, handled=true, ok) where handled=true means an extractor
 // matched (even if rejected by ignoredControlKeywords), so callers must stop without trying later rules.
 func acceptSymbolName(name, kind string) (string, string, bool, bool) {
-	if !ignoredControlKeywords[name] {
+	if !isIgnoredControlKeyword(name) {
 		return name, kind, true, true
 	}
 	return "", "", true, false
@@ -951,11 +949,11 @@ func acceptSymbolName(name, kind string) (string, string, bool, bool) {
 func matchPythonSymbolLine(s, tok string) (name, kind string, isMultiline, ok bool) {
 	switch tok {
 	case "def", "async":
-		if n, matched := parseDefDecl(s); matched && !ignoredControlKeywords[n] {
+		if n, matched := parseDefDecl(s); matched && !isIgnoredControlKeyword(n) {
 			return n, "def", false, true
 		}
 	case "class":
-		if n, matched := parseClassDecl(s); matched && !ignoredControlKeywords[n] {
+		if n, matched := parseClassDecl(s); matched && !isIgnoredControlKeyword(n) {
 			return n, "class", false, true
 		}
 	}
@@ -1083,11 +1081,19 @@ func matchKeywordSymbolLine(s, tok, ext string) (name, kind string, handled, ok 
 
 func matchMethodFallbackLine(s, tok, rest string) (name, kind string, isMultiline, ok bool) {
 	nextByte := firstNonWSByte(rest)
-	mod := isMethodModifier(tok)
-	if mod || nextByte == '(' || nextByte == '<' {
-		if n, matched := parseMethodDecl(s); matched {
-			n, kd, _, ok := acceptSymbolName(n, "method")
-			return n, kd, false, ok
+	var prefixName string
+	var prefixOK bool
+	var hasRParen bool
+	if isMethodModifier(tok) || nextByte == '(' || nextByte == '<' {
+		var afterLP string
+		prefixName, afterLP, prefixOK = parseMethodPrefix(s)
+		if prefixOK {
+			var isMethod bool
+			hasRParen, isMethod = matchMethodDeclAfterLParen(afterLP)
+			if isMethod {
+				n, kd, _, ok := acceptSymbolName(prefixName, "method")
+				return n, kd, false, ok
+			}
 		}
 	}
 	if nextByte == ':' {
@@ -1096,12 +1102,8 @@ func matchMethodFallbackLine(s, tok, rest string) (name, kind string, isMultilin
 			return n, kd, false, ok
 		}
 	}
-	if mod || nextByte == '(' || nextByte == '<' {
-		if n, matched := parseMultilineMethodStart(s); matched {
-			if !ignoredControlKeywords[n] {
-				return n, "method", true, true
-			}
-		}
+	if prefixOK && !hasRParen && !isIgnoredControlKeyword(prefixName) {
+		return prefixName, "method", true, true
 	}
 	return "", "", false, false
 }
@@ -1114,11 +1116,11 @@ func matchSymbolLine(line, ext string, isPy bool) (name, kind string, isMultilin
 	if !ok {
 		return "", "", false, false
 	}
-	if ignoredControlKeywords[tok] && tok != "func" && tok != "function" {
-		return "", "", false, false
-	}
 	if isPy {
 		return matchPythonSymbolLine(s, tok)
+	}
+	if isIgnoredControlKeyword(tok) && tok != "func" && tok != "function" {
+		return "", "", false, false
 	}
 	if n, kd, handled, matched := matchKeywordSymbolLine(s, tok, ext); handled {
 		return n, kd, false, matched
@@ -1172,6 +1174,17 @@ func extractSmaliSymbols(lines []string) []symbolInfo {
 	return out
 }
 
+func symbolSliceCapHint(lineCount, linesPerSym int) int {
+	hint := lineCount/linesPerSym + 4
+	if hint < 8 {
+		return 8
+	}
+	if hint > 256 {
+		return 256
+	}
+	return hint
+}
+
 func extractPythonSymbols(lines []string) []symbolInfo {
 	type pyOpenSym struct {
 		symIdx     int
@@ -1179,19 +1192,45 @@ func extractPythonSymbols(lines []string) []symbolInfo {
 		baseIndent int
 	}
 	var out []symbolInfo
-	var stack []pyOpenSym
+	var stackBuf [16]pyOpenSym
+	stack := stackBuf[:0]
 	lastNonBlank := -1
 
 	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
+		indent := 0
+		pos := 0
+		n := len(line)
+		for pos < n {
+			c := line[pos]
+			if c == ' ' {
+				indent++
+				pos++
+			} else if c == '\t' {
+				indent += 4
+				pos++
+			} else {
+				break
+			}
+		}
+		if pos == n {
 			continue
 		}
-		if strings.HasPrefix(trimmed, "#") {
+		rest := line[pos:]
+		if c := rest[0]; c == '#' {
 			lastNonBlank = i
 			continue
+		} else if c == '\r' || c == '\n' || c == '\f' || c == '\v' || c >= 0x80 {
+			trimmed := strings.TrimSpace(rest)
+			if trimmed == "" {
+				continue
+			}
+			if trimmed[0] == '#' {
+				lastNonBlank = i
+				continue
+			}
+			rest = skipSpaces(rest)
 		}
-		indent := leadingIndent(line)
+
 		for len(stack) > 0 && indent <= stack[len(stack)-1].baseIndent {
 			top := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
@@ -1200,7 +1239,25 @@ func extractPythonSymbols(lines []string) []symbolInfo {
 		}
 		lastNonBlank = i
 
-		if name, kind, _, ok := matchSymbolLine(line, ".py", true); ok {
+		if len(rest) == 0 {
+			continue
+		}
+		var name, kind string
+		var matched bool
+		switch rest[0] {
+		case 'd', 'a':
+			if sym, ok := parseDefDecl(rest); ok && !isIgnoredControlKeyword(sym) {
+				name, kind, matched = sym, "def", true
+			}
+		case 'c':
+			if sym, ok := parseClassDecl(rest); ok && !isIgnoredControlKeyword(sym) {
+				name, kind, matched = sym, "class", true
+			}
+		}
+		if matched {
+			if out == nil {
+				out = make([]symbolInfo, 0, symbolSliceCapHint(len(lines), 8))
+			}
 			symIdx := len(out)
 			out = append(out, symbolInfo{
 				Name:    name,
@@ -1300,8 +1357,10 @@ func extractBraceSymbols(rel, ext string, lines []string) []symbolInfo {
 	ring.init(rel, lines)
 
 	var out []symbolInfo
-	var braceStack []openBraceSym
-	var pending []pendingBraceSym
+	var braceStackBuf [32]openBraceSym
+	braceStack := braceStackBuf[:0]
+	var pendingBuf [8]pendingBraceSym
+	pending := pendingBuf[:0]
 
 	cumBrace := 0
 	cumParen := 0
@@ -1334,6 +1393,9 @@ func extractBraceSymbols(rel, ext string, lines []string) []symbolInfo {
 			continue
 		}
 
+		if out == nil {
+			out = make([]symbolInfo, 0, symbolSliceCapHint(len(lines), 16))
+		}
 		symIdx := len(out)
 		out = append(out, symbolInfo{
 			Name:    name,
