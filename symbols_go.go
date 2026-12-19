@@ -298,7 +298,7 @@ func (g *goDeclScanner) scanString() {
 		}
 		if c >= utf8.RuneSelf {
 			r, size := utf8.DecodeRuneInString(src[i:])
-			if r == utf8.RuneError && size == 1 {
+			if (r == utf8.RuneError && size == 1) || r == 0xFEFF {
 				g.setIllegal()
 				return
 			}
@@ -335,7 +335,7 @@ func (g *goDeclScanner) scanRawString() {
 		}
 		if c >= utf8.RuneSelf {
 			r, size := utf8.DecodeRuneInString(src[i:])
-			if r == utf8.RuneError && size == 1 {
+			if (r == utf8.RuneError && size == 1) || r == 0xFEFF {
 				g.setIllegal()
 				return
 			}
@@ -369,7 +369,7 @@ func (g *goDeclScanner) scanRune() {
 		i = nextIdx
 	} else if c >= utf8.RuneSelf {
 		r, size := utf8.DecodeRuneInString(src[i:])
-		if r == utf8.RuneError && size == 1 {
+		if (r == utf8.RuneError && size == 1) || r == 0xFEFF {
 			g.setIllegal()
 			return
 		}
@@ -472,19 +472,23 @@ func (g *goDeclScanner) scanNumber(seenDecimalPoint bool) {
 			}
 		}
 		var ok bool
-		if prefix == '0' {
-			// Scan decimal digits first; validate octal later if it remains an integer.
+		if prefix == '0' || prefix == 'b' || prefix == 'o' {
+			realBase := base
+			if prefix == '0' {
+				realBase = 8
+			}
+			// Scan decimal digits first to mirror go/scanner; validate against realBase.
 			intStart := i
-			i, hasDigits, ok = scanGoDigits(src, i, 10, false)
+			i, hasDigits, ok = scanGoDigits(src, i, 10, prefix != '0')
 			if !ok {
 				g.setIllegal()
 				return
 			}
-			// Check for fractional part or exponent or imaginary.
-			isFloatOrImag := i < n && (src[i] == '.' || src[i] == 'e' || src[i] == 'E' || src[i] == 'i')
+			// Leading '0' without prefix may be a decimal float/imag; '0b'/'0o' always require valid base digits.
+			isFloatOrImag := prefix == '0' && i < n && (src[i] == '.' || src[i] == 'e' || src[i] == 'E' || src[i] == 'i')
 			if !isFloatOrImag {
 				for j := intStart; j < i; j++ {
-					if src[j] == '8' || src[j] == '9' {
+					if src[j] >= '0' && src[j] <= '9' && int(src[j]-'0') >= realBase {
 						g.setIllegal()
 						return
 					}
@@ -616,9 +620,19 @@ func (g *goDeclScanner) next() {
 				}
 				g.off += 2
 				for g.off < n && src[g.off] != '\n' {
-					if src[g.off] == 0 {
+					c := src[g.off]
+					if c == 0 {
 						g.setIllegal()
 						return
+					}
+					if c >= utf8.RuneSelf {
+						r, size := utf8.DecodeRuneInString(src[g.off:])
+						if (r == utf8.RuneError && size == 1) || r == 0xFEFF {
+							g.setIllegal()
+							return
+						}
+						g.off += size
+						continue
 					}
 					g.off++
 				}
@@ -646,6 +660,14 @@ func (g *goDeclScanner) next() {
 						g.off += 2
 						closed = true
 						break
+					} else if c >= utf8.RuneSelf {
+						r, size := utf8.DecodeRuneInString(src[g.off:])
+						if (r == utf8.RuneError && size == 1) || r == 0xFEFF {
+							g.setIllegal()
+							return
+						}
+						g.off += size
+						continue
 					}
 					g.off++
 				}
@@ -727,7 +749,7 @@ func (g *goDeclScanner) next() {
 				break
 			}
 			r, size = utf8.DecodeRuneInString(src[i:])
-			if r == utf8.RuneError && size == 1 {
+			if (r == utf8.RuneError && size == 1) || r == 0xFEFF {
 				g.setIllegal()
 				return
 			}
@@ -1682,8 +1704,10 @@ func extractGoSymbolsScan(_, src string) ([]symbolInfo, bool) {
 	}
 
 	var out []symbolInfo
-	if g.tok != token.EOF {
-		out = make([]symbolInfo, 0, min(max(len(src)/96, 8), 512))
+	allocOut := func() {
+		if out == nil {
+			out = make([]symbolInfo, 0, min(max(len(src)/96, 8), 512))
+		}
 	}
 	seenNonImport := false
 	for g.tok != token.EOF {
@@ -1697,21 +1721,25 @@ func extractGoSymbolsScan(_, src string) ([]symbolInfo, bool) {
 			}
 		case token.FUNC:
 			seenNonImport = true
+			allocOut()
 			if !g.parseFuncDecl(&out) {
 				return nil, false
 			}
 		case token.TYPE:
 			seenNonImport = true
+			allocOut()
 			if !g.parseTypeDecl(&out) {
 				return nil, false
 			}
 		case token.CONST:
 			seenNonImport = true
+			allocOut()
 			if !g.parseValueDecl("const", &out) {
 				return nil, false
 			}
 		case token.VAR:
 			seenNonImport = true
+			allocOut()
 			if !g.parseValueDecl("var", &out) {
 				return nil, false
 			}

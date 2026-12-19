@@ -89,10 +89,13 @@ func walkParentDirs(rootPath, cleanTarget string, dirSegs []string, createMissin
 		cur = filepath.Join(cur, seg)
 		fi, err := os.Lstat(cur)
 		if createMissing && errors.Is(err, os.ErrNotExist) {
-			if mkErr := os.Mkdir(cur, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+			mkErr := os.Mkdir(cur, 0o755)
+			if mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
 				return createdParents, mkErr
 			}
-			createdParents = true
+			if mkErr == nil {
+				createdParents = true
+			}
 			fi, err = os.Lstat(cur)
 		}
 		if err != nil {

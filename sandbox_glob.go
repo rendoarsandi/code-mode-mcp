@@ -308,6 +308,7 @@ func analyzeGlobPrefix(pattern string) (literal, staticPrefix string) {
 // computeGlobMaxDepth returns the maximum number of slash-separated path
 // segments that a normalized glob pattern can match, or 0 if depth is
 // unbounded (match-all patterns or patterns containing "**").
+// Brace-expanded match-all forms such as "{a,}" are handled by compileGlob.
 func computeGlobMaxDepth(pattern string) int {
 	if pattern == "" || pattern == "*" || strings.Contains(pattern, "**") {
 		return 0

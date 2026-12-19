@@ -144,7 +144,9 @@ func openParentDirAt(rootFD int, dirSegs []string, createMissing bool) (fd int, 
 				}
 				return -1, false, created, mkErr
 			}
-			created = true
+			if mkErr == nil {
+				created = true
+			}
 			nextFD, openErr = openatWithEINTR(curFD, seg, dirFlags, 0)
 		}
 		if openErr != nil {

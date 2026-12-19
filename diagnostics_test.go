@@ -626,7 +626,7 @@ func BenchmarkBoundedBufferOverflowWrites(b *testing.B) {
 	chunk := "0123456789abcdef0123456789abcde\n" // 32 bytes
 
 	b.ReportAllocs()
-	for b.Loop() {
+	for range b.N {
 		b.StopTimer()
 		buf := &boundedBuffer{limit: defaultMaxOutByte}
 		buf.WriteString(prefix)
@@ -646,7 +646,7 @@ func BenchmarkBoundedBufferRender400KB(b *testing.B) {
 
 	b.ReportAllocs()
 	b.ResetTimer()
-	for b.Loop() {
+	for range b.N {
 		stdout, truncated, _, _, _, _ := buf.Render()
 		if !truncated || len(stdout) == 0 {
 			b.Fatalf("expected truncated non-empty output")
@@ -654,4 +654,39 @@ func BenchmarkBoundedBufferRender400KB(b *testing.B) {
 	}
 }
 
-
+func TestBoundedBufferRender_ReclaimPastMaxScanBytes(t *testing.T) {
+	plainLine := strings.Repeat("p", 63) + "\n" // 64 bytes
+	var probe strings.Builder
+	for probe.Len() < 2000 {
+		probe.WriteString(plainLine)
+	}
+	headBytes := len(snapHeadPrefix(probe.String(), 2000-2000/3-280))
+	var src strings.Builder
+	for src.Len() < headBytes+omittedMaxScanBytes+64 {
+		src.WriteString(plainLine)
+	}
+	src.WriteString("=== late_section.go ===\n")
+	src.WriteString(strings.Repeat(plainLine, 40))
+	target := &boundedBuffer{limit: 2000}
+	target.WriteString(src.String())
+	fullStr := target.full.String()
+	origHead := snapHeadPrefix(fullStr, 2000-2000/3-280)
+	origTail := snapTailSuffix(fullStr, 2000/3)
+	origOmitted := fullStr[len(origHead) : len(fullStr)-len(origTail)]
+	if len(origOmitted) <= omittedMaxScanBytes {
+		t.Fatalf("expected origOmitted > omittedMaxScanBytes, got %d", len(origOmitted))
+	}
+	_, _, first := summarizeOmittedContent(origOmitted)
+	marker0 := formatOmittedMarker(len(origOmitted), strings.Count(origOmitted, "\n"), nil, 280)
+	extra := 280 - len(marker0)
+	biggerHead := snapHeadPrefix(fullStr, 2000-2000/3-280+extra)
+	newOmitted := fullStr[len(biggerHead) : len(fullStr)-len(origTail)]
+	_, wantHighlights, _ := summarizeOmittedContent(newOmitted)
+	if first != -1 || len(wantHighlights) == 0 {
+		t.Fatalf("fixture setup missed boundary: first=%d wantHighlights=%v", first, wantHighlights)
+	}
+	out, truncated, _, _, _, _ := target.Render()
+	if !truncated || !strings.Contains(out, "late_section.go") {
+		t.Fatalf("expected reclaimed highlight late_section.go in output, got:\n%s", out)
+	}
+}

@@ -143,14 +143,15 @@ func (b *boundedBuffer) TotalBytes() int {
 	return b.totalBytes
 }
 
+const omittedMaxScanBytes = 256 * 1024
+
 func summarizeOmittedContent(omitted string) (int, []string, int) {
 	if omitted == "" {
 		return 0, nil, -1
 	}
-	const maxScanBytes = 256 * 1024
 	scan := omitted
-	if len(scan) > maxScanBytes {
-		scan = scan[:maxScanBytes]
+	if len(scan) > omittedMaxScanBytes {
+		scan = scan[:omittedMaxScanBytes]
 	}
 	lines := strings.Count(omitted, "\n")
 	if !strings.HasSuffix(omitted, "\n") {
@@ -342,8 +343,10 @@ func (b *boundedBuffer) Render() (stdout string, truncated bool, totalBytes int,
 	omittedLines := 0
 	var highlights []string
 	firstHighlightOffset := -1
+	origOmittedLen := 0
 	if !b.fullOverflow && len(head) < len(fullStr)-len(tail) {
 		omittedSlice := fullStr[len(head) : len(fullStr)-len(tail)]
+		origOmittedLen = len(omittedSlice)
 		omittedLines, highlights, firstHighlightOffset = summarizeOmittedContent(omittedSlice)
 	}
 	marker := formatOmittedMarker(omitted, omittedLines, highlights, maxMarkerBytes)
@@ -355,7 +358,7 @@ func (b *boundedBuffer) Render() (stdout string, truncated bool, totalBytes int,
 			reclaimed := fullStr[len(head):len(biggerHead)]
 			head = biggerHead
 			omitted = max(totalBytes-len(head)-len(tail), 0)
-			if strings.HasSuffix(reclaimed, "\n") && (firstHighlightOffset < 0 || firstHighlightOffset >= len(reclaimed)) {
+			if origOmittedLen <= omittedMaxScanBytes && strings.HasSuffix(reclaimed, "\n") && (firstHighlightOffset < 0 || firstHighlightOffset >= len(reclaimed)) {
 				omittedLines -= strings.Count(reclaimed, "\n")
 			} else {
 				omittedSlice := fullStr[len(head) : len(fullStr)-len(tail)]

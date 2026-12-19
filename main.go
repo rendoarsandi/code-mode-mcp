@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -444,6 +445,9 @@ type rpcJob struct {
 type rawSlice []byte
 
 func (r *rawSlice) UnmarshalJSON(data []byte) error {
+	if r == nil {
+		return errors.New("rawSlice: UnmarshalJSON on nil pointer")
+	}
 	*r = data
 	return nil
 }
@@ -597,16 +601,11 @@ type syncResponseWriter struct {
 	mu      sync.Mutex
 	w       io.Writer
 	errPtr  atomic.Pointer[error]
-	stopCh  chan struct{}
-	closed  bool
 	onError func()
 }
 
 func newSyncResponseWriter(w io.Writer) *syncResponseWriter {
-	return &syncResponseWriter{
-		w:      w,
-		stopCh: make(chan struct{}),
-	}
+	return &syncResponseWriter{w: w}
 }
 
 func (sw *syncResponseWriter) Write(v any) error {
@@ -655,10 +654,6 @@ func (sw *syncResponseWriter) recordErrorLocked(err error) (error, bool) {
 	}
 	e := err
 	sw.errPtr.Store(&e)
-	if !sw.closed {
-		sw.closed = true
-		close(sw.stopCh)
-	}
 	return err, true
 }
 

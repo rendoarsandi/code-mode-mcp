@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -1150,6 +1152,59 @@ func TestWalkEntries_ParallelDeterminismTruncationAndCancel(t *testing.T) {
 		want := []string{"a.go", "b.go", "c.go"}
 		if !slices.Equal(got, want) {
 			t.Fatalf("flat walk = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("allow_receives_immutable_strings_under_parallel_walk", func(t *testing.T) {
+		var mu sync.Mutex
+		var seen []string
+		entries, trunc, err := sb.walkEntriesFiltered("**/*.go", 5000, []string{"vendor/**"}, func(rel string) bool {
+			mu.Lock()
+			seen = append(seen, rel)
+			mu.Unlock()
+			return true
+		})
+		if err != nil || trunc {
+			t.Fatalf("walkEntriesFiltered: trunc=%v err=%v", trunc, err)
+		}
+		slices.Sort(seen)
+		want := make([]string, len(entries))
+		for i, e := range entries {
+			want[i] = e.rel
+		}
+		if !slices.Equal(seen, want) {
+			t.Fatalf("retained allow strings mismatch: got %d entries, want %d", len(seen), len(want))
+		}
+	})
+
+	t.Run("parallel_symlink_containment", func(t *testing.T) {
+		wsDir, _ := setupSymlinkContainmentFixture(t)
+		symRealRoot, err := filepath.EvalSymlinks(wsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Add extra subdirs so parallel workers run alongside the symlink fixtures.
+		for i := range 8 {
+			dir := filepath.Join(wsDir, fmt.Sprintf("par_%d", i))
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "ok.go"), []byte("package p\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		symSB := &sandbox{ctx: context.Background(), root: wsDir, realRoot: symRealRoot}
+		got, trunc, err := symSB.walkFiles("**/*.go", 500, nil)
+		if err != nil || trunc {
+			t.Fatalf("parallel symlink walk: trunc=%v err=%v", trunc, err)
+		}
+		if !slices.Contains(got, "inlink.go") || !slices.Contains(got, "workspace.go") {
+			t.Fatalf("expected in-workspace files in %v", got)
+		}
+		for _, forbidden := range []string{"extlink.go", "dangling_ext.go", "dangling_int.go"} {
+			if slices.Contains(got, forbidden) {
+				t.Fatalf("forbidden symlink %q leaked in %v", forbidden, got)
+			}
 		}
 	})
 }

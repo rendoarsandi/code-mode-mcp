@@ -1387,7 +1387,7 @@ func TestMatchDefaultCheckFailEquivalence(t *testing.T) {
 		"p",
 		"n",
 		"\xe2\x9c",     // truncated UTF-8 prefix of cross symbols
-		"\xe2\x9c\x95", // ✓ (U+2715 ✕) not in defaultCheckFailRe
+		"\xe2\x9c\x95", // ✕ (U+2715) not in defaultCheckFailRe
 		"\xe2\x9c\x99", // ✙ (U+2719) not in defaultCheckFailRe
 	}
 	for _, line := range lines {

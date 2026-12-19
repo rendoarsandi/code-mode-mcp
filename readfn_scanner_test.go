@@ -1169,6 +1169,54 @@ func TestExtractGoSymbolsScan_MalformedFallback(t *testing.T) {
 			name: "block line directive inside func body",
 			src:  "package linedir\nfunc WithBlockDirective() {\n/*line virtual.go:400*/\n}\nfunc AfterBlockDirective() {}\n",
 		},
+		{
+			name: "invalid binary literal digit",
+			src:  "package bad\nconst x = 0b12\nfunc After() {}\n",
+		},
+		{
+			name: "invalid octal literal digit",
+			src:  "package bad\nconst x = 0o78\nfunc After() {}\n",
+		},
+		{
+			name: "invalid binary float literal",
+			src:  "package bad\nconst x = 0b12.3\nfunc After() {}\n",
+		},
+		{
+			name: "hex float missing exponent",
+			src:  "package bad\nconst x = 0x1.2\nfunc After() {}\n",
+		},
+		{
+			name: "invalid legacy octal digit",
+			src:  "package bad\nconst x = 09\nfunc After() {}\n",
+		},
+		{
+			name: "octal escape overflow",
+			src:  "package bad\nconst s = \"\\400\"\nfunc After() {}\n",
+		},
+		{
+			name: "surrogate unicode escape",
+			src:  "package bad\nconst s = \"\\uD800\"\nfunc After() {}\n",
+		},
+		{
+			name: "unclosed slash-star-slash comment",
+			src:  "package bad\n/*/\nfunc After() {}\n",
+		},
+		{
+			name: "invalid utf8 in line comment",
+			src:  "package bad\n// \xff\nfunc After() {}\n",
+		},
+		{
+			name: "invalid utf8 in block comment",
+			src:  "package bad\n/* \xff */\nfunc After() {}\n",
+		},
+		{
+			name: "mid-file BOM in string",
+			src:  "package bad\nconst s = \"\xef\xbb\xbf\"\nfunc After() {}\n",
+		},
+		{
+			name: "mid-file BOM in line comment",
+			src:  "package bad\n// \xef\xbb\xbf\nfunc After() {}\n",
+		},
 	}
 
 	for _, tc := range cases {
