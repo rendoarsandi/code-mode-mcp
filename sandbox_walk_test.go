@@ -1042,3 +1042,114 @@ func BenchmarkWalkFiles(b *testing.B) {
 		}
 	})
 }
+
+func TestWalkEntries_ParallelDeterminismTruncationAndCancel(t *testing.T) {
+	root := build2000FileScopedTree(t)
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb := &sandbox{ctx: context.Background(), root: root, realRoot: realRoot}
+
+	t.Run("exact_maxFiles_not_truncated", func(t *testing.T) {
+		entries, truncated, err := sb.walkEntries("**/*.go", 2000, nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if truncated {
+			t.Fatalf("expected truncated=false when file count equals maxFiles (2000)")
+		}
+		if len(entries) != 2000 {
+			t.Fatalf("expected 2000 entries, got %d", len(entries))
+		}
+		for i := 1; i < len(entries); i++ {
+			if entries[i-1].rel >= entries[i].rel {
+				t.Fatalf("entries not strictly sorted at %d: %q >= %q", i, entries[i-1].rel, entries[i].rel)
+			}
+		}
+	})
+
+	t.Run("early_stop_truncation_sorted_and_capped", func(t *testing.T) {
+		const capLimit = 75
+		entries, truncated, err := sb.walkEntries("**/*.go", capLimit, nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !truncated {
+			t.Fatalf("expected truncated=true when matching files exceed %d", capLimit)
+		}
+		if len(entries) != capLimit {
+			t.Fatalf("expected %d entries, got %d", capLimit, len(entries))
+		}
+		for i := 1; i < len(entries); i++ {
+			if entries[i-1].rel >= entries[i].rel {
+				t.Fatalf("truncated entries not strictly sorted at %d: %q >= %q", i, entries[i-1].rel, entries[i].rel)
+			}
+		}
+	})
+
+	t.Run("determinism_and_sequential_parity", func(t *testing.T) {
+		want, trunc, err := sb.walkFiles("**/*.go", 5000, []string{"vendor/**"})
+		if err != nil || trunc {
+			t.Fatalf("parallel walk: trunc=%v err=%v", trunc, err)
+		}
+		for range 5 {
+			got, trunc2, err2 := sb.walkFiles("**/*.go", 5000, []string{"vendor/**"})
+			if err2 != nil || trunc2 {
+				t.Fatalf("repeat parallel walk: trunc=%v err=%v", trunc2, err2)
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("parallel walk output is non-deterministic")
+			}
+		}
+
+		// Force sequential fallback via GOMAXPROCS(1) and verify exact parity.
+		prev := runtime.GOMAXPROCS(1)
+		defer runtime.GOMAXPROCS(prev)
+		seq, truncSeq, errSeq := sb.walkFiles("**/*.go", 5000, []string{"vendor/**"})
+		if errSeq != nil || truncSeq {
+			t.Fatalf("sequential fallback walk: trunc=%v err=%v", truncSeq, errSeq)
+		}
+		if !slices.Equal(seq, want) {
+			t.Fatalf("sequential fallback output differs from parallel output")
+		}
+	})
+
+	t.Run("context_cancellation_stops_parallel_walk", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cancelSB := &sandbox{ctx: ctx, root: root, realRoot: realRoot}
+		var seen atomic.Int32
+		_, _, err := cancelSB.walkEntriesFiltered("**/*.go", 5000, nil, func(rel string) bool {
+			if seen.Add(1) == 25 {
+				cancel()
+			}
+			return true
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	})
+
+	t.Run("flat_root_no_subdirs_sequential_path", func(t *testing.T) {
+		flatDir := t.TempDir()
+		for _, name := range []string{"c.go", "a.go", "b.go", "readme.md"} {
+			if err := os.WriteFile(filepath.Join(flatDir, name), []byte("package flat\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		realFlat, err := filepath.EvalSymlinks(flatDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		flatSB := &sandbox{ctx: context.Background(), root: flatDir, realRoot: realFlat}
+		got, trunc, err := flatSB.walkFiles("*.go", 100, nil)
+		if err != nil || trunc {
+			t.Fatalf("flat walk: trunc=%v err=%v", trunc, err)
+		}
+		want := []string{"a.go", "b.go", "c.go"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("flat walk = %v, want %v", got, want)
+		}
+	})
+}

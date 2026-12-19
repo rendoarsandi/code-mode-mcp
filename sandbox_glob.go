@@ -7,8 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"unsafe"
 )
 
 // globKind identifies the specialized fast-path matcher selected by compileGlob.
@@ -586,23 +590,97 @@ type walkedFile struct {
 	verified bool
 }
 
-func relFromRoot(realRoot, p string) string {
-	if p == realRoot {
-		return ""
+const (
+	pathSepStr = string(filepath.Separator)
+	isSlashSep = filepath.Separator == '/'
+)
+
+func joinAbsChild(dirAbs, name string) string {
+	if len(dirAbs) > 0 && dirAbs[len(dirAbs)-1] == filepath.Separator {
+		return dirAbs + name
 	}
-	if rest, ok := strings.CutPrefix(p, realRoot); ok {
-		if len(rest) > 0 && rest[0] == filepath.Separator {
-			return filepath.ToSlash(rest[1:])
+	return dirAbs + pathSepStr + name
+}
+
+func joinRelChild(dirRel, name string) string {
+	if dirRel == "" {
+		return name
+	}
+	return dirRel + "/" + name
+}
+
+func childRelFromAbs(childAbs string, absRelStart int, dirRel, name string) string {
+	if isSlashSep && absRelStart <= len(childAbs) {
+		return childAbs[absRelStart:]
+	}
+	return joinRelChild(dirRel, name)
+}
+
+type walkDirTask struct {
+	abs string
+	rel string
+}
+
+type walkDirQueue struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	pending []walkDirTask
+	active  int
+	done    bool
+}
+
+func newWalkDirQueue(initial []walkDirTask) *walkDirQueue {
+	q := &walkDirQueue{pending: initial}
+	q.cond = sync.NewCond(&q.mu)
+	return q
+}
+
+func (q *walkDirQueue) pop() (walkDirTask, bool) {
+	q.mu.Lock()
+	for !q.done && len(q.pending) == 0 {
+		if q.active == 0 {
+			q.done = true
+			q.cond.Broadcast()
+			q.mu.Unlock()
+			return walkDirTask{}, false
 		}
-		if len(realRoot) > 0 && realRoot[len(realRoot)-1] == filepath.Separator {
-			return filepath.ToSlash(rest)
+		q.cond.Wait()
+	}
+	if q.done {
+		q.mu.Unlock()
+		return walkDirTask{}, false
+	}
+	idx := len(q.pending) - 1
+	task := q.pending[idx]
+	q.pending[idx] = walkDirTask{}
+	q.pending = q.pending[:idx]
+	q.active++
+	q.mu.Unlock()
+	return task, true
+}
+
+func (q *walkDirQueue) complete(dirs []walkDirTask, stopped bool) {
+	q.mu.Lock()
+	q.active--
+	if stopped {
+		q.done = true
+		q.pending = q.pending[:0]
+		q.cond.Broadcast()
+	} else {
+		if len(dirs) > 0 && !q.done {
+			q.pending = append(q.pending, dirs...)
+			if len(q.pending) == 1 {
+				q.cond.Signal()
+			} else {
+				q.cond.Broadcast()
+			}
+		}
+		if q.active == 0 && len(q.pending) == 0 {
+			q.done = true
+			q.cond.Broadcast()
 		}
 	}
-	rel, err := filepath.Rel(realRoot, p)
-	if err != nil {
-		return ""
-	}
-	return filepath.ToSlash(rel)
+	q.mu.Unlock()
 }
 
 func (s *sandbox) walkEntries(pattern string, maxFiles int, ignore []string) ([]walkedFile, bool, error) {
@@ -677,6 +755,7 @@ func narrowWalkRoot(realRoot, staticPrefix string, ignoreGlobs compiledGlobSet) 
 	if staticPrefix == "" {
 		return realRoot, true
 	}
+	hasDirPrune := ignoreGlobs.hasDirPruning()
 	segs := strings.Split(staticPrefix, "/")
 	cur := realRoot
 	var relPrefix strings.Builder
@@ -688,7 +767,7 @@ func narrowWalkRoot(realRoot, staticPrefix string, ignoreGlobs compiledGlobSet) 
 			relPrefix.WriteByte('/')
 		}
 		relPrefix.WriteString(seg)
-		if ignoreGlobs.hasDirPruning() && ignoreGlobs.shouldSkipDirNormalized(relPrefix.String()) {
+		if hasDirPrune && ignoreGlobs.shouldSkipDirNormalized(relPrefix.String()) {
 			return "", false
 		}
 		cur = filepath.Join(cur, seg)
@@ -700,25 +779,16 @@ func narrowWalkRoot(realRoot, staticPrefix string, ignoreGlobs compiledGlobSet) 
 	return cur, true
 }
 
-func shouldSkipWalkDir(p, walkRoot, realRoot, name string, maxDepth int, hasDirPrune bool, ignoreGlobs compiledGlobSet) bool {
-	if p == walkRoot {
-		return false
-	}
-	if defaultSkipDirs[name] {
-		return true
-	}
-	if maxDepth > 0 || hasDirPrune {
-		relDir := relFromRoot(realRoot, p)
-		if maxDepth > 0 && relDir != "" && relDir != "." && strings.Count(relDir, "/")+1 >= maxDepth {
-			return true
-		}
-		if hasDirPrune && ignoreGlobs.shouldSkipDirNormalized(relDir) {
-			return true
-		}
-	}
-	return false
-}
-
+// walkEntriesFiltered discovers workspace files matching pattern (and optional
+// allow predicate) while pruning defaultSkipDirs, ignore patterns, and directories
+// deeper than includeGlob.maxDepth.
+//
+// Directories are traversed concurrently with up to maxWaveWorkers workers, so
+// allow must be concurrency-safe and receives an immutable slash-normalized rel
+// path. Non-truncated results are sorted and deterministic. When the match count
+// exceeds maxFiles, traversal stops early and sets truncated=true; in parallel
+// mode, the returned slice is a sorted subset of collected matches rather than
+// guaranteeing the lexically first or same maxFiles entries across runs.
 func (s *sandbox) walkEntriesFiltered(pattern string, maxFiles int, ignore []string, allow func(rel string) bool) ([]walkedFile, bool, error) {
 	if maxFiles <= 0 {
 		maxFiles = 2000
@@ -737,7 +807,7 @@ func (s *sandbox) walkEntriesFiltered(pattern string, maxFiles int, ignore []str
 		return nil, false, err
 	}
 
-	// Fast path for literal file paths: avoid filepath.WalkDir completely.
+	// Fast path for literal file paths: avoid directory traversal completely.
 	if includeGlob.literal != "" {
 		if entry, ok := s.walkLiteralEntry(realRoot, includeGlob.literal, ignoreGlobs, allow); ok {
 			return []walkedFile{entry}, false, nil
@@ -745,48 +815,222 @@ func (s *sandbox) walkEntriesFiltered(pattern string, maxFiles int, ignore []str
 		return nil, false, nil
 	}
 
-	// Narrow WalkDir root when pattern has a static directory prefix.
+	// Narrow traversal root when pattern has a static directory prefix.
 	walkRoot, ok := narrowWalkRoot(realRoot, includeGlob.staticPrefix, ignoreGlobs)
 	if !ok {
 		return nil, false, nil
 	}
+	walkRelRoot := includeGlob.staticPrefix
 
 	hasDirPrune := ignoreGlobs.hasDirPruning()
 	maxDepth := includeGlob.maxDepth
-	var out []walkedFile
-	truncated := false
-	err = filepath.WalkDir(walkRoot, func(p string, d fs.DirEntry, err error) error {
+	absRelStart := len(realRoot)
+	if absRelStart > 0 && realRoot[absRelStart-1] != filepath.Separator {
+		absRelStart++
+	}
+	ctx := s.ctx
+	var collected atomic.Int64
+	var truncated atomic.Bool
+	var stopped atomic.Bool
+
+	scanDir := func(dir walkDirTask, localOut *[]walkedFile, childDirs *[]walkDirTask, relBuf *[]byte, initCap int) {
+		if stopped.Load() {
+			return
+		}
+		if ctx != nil && ctx.Err() != nil {
+			stopped.Store(true)
+			return
+		}
+		f, err := os.Open(dir.abs)
 		if err != nil {
-			return nil
+			return
 		}
-		if s.ctx != nil && s.ctx.Err() != nil {
-			return s.ctx.Err()
+		entries, _ := f.ReadDir(-1)
+		_ = f.Close()
+		if len(entries) == 0 {
+			return
 		}
-		if d.IsDir() {
-			if shouldSkipWalkDir(p, walkRoot, realRoot, d.Name(), maxDepth, hasDirPrune, ignoreGlobs) {
-				return filepath.SkipDir
+
+		buf := (*relBuf)[:0]
+		if dir.rel != "" {
+			buf = append(buf, dir.rel...)
+			buf = append(buf, '/')
+		}
+		prefixLen := len(buf)
+
+		for _, d := range entries {
+			if stopped.Load() {
+				break
 			}
-			return nil
+			if ctx != nil && ctx.Err() != nil {
+				stopped.Store(true)
+				break
+			}
+			name := d.Name()
+			if d.IsDir() {
+				if defaultSkipDirs[name] {
+					continue
+				}
+				if maxDepth > 0 || hasDirPrune {
+					buf = append(buf[:prefixLen], name...)
+					relView := unsafe.String(unsafe.SliceData(buf), len(buf))
+					if maxDepth > 0 && relView != "" && relView != "." && strings.Count(relView, "/")+1 >= maxDepth {
+						continue
+					}
+					if hasDirPrune && ignoreGlobs.shouldSkipDirNormalized(relView) {
+						continue
+					}
+				}
+				childAbs := joinAbsChild(dir.abs, name)
+				*childDirs = append(*childDirs, walkDirTask{
+					abs: childAbs,
+					rel: childRelFromAbs(childAbs, absRelStart, dir.rel, name),
+				})
+				continue
+			}
+			typ := d.Type()
+			isSymlink := typ&fs.ModeSymlink != 0
+			if !isSymlink && !typ.IsRegular() {
+				continue
+			}
+			buf = append(buf[:prefixLen], name...)
+			if len(buf) == 0 {
+				continue
+			}
+			relView := unsafe.String(unsafe.SliceData(buf), len(buf))
+			if ignoreGlobs.matchNormalized(relView) {
+				continue
+			}
+			if !includeGlob.matchNormalized(relView) {
+				continue
+			}
+			var abs, childRel string
+			if isSymlink {
+				childRel = joinRelChild(dir.rel, name)
+				if allow != nil && !allow(childRel) {
+					continue
+				}
+				var ok bool
+				abs, ok = s.verifyWalkedRegularFile(childRel, "", typ)
+				if !ok {
+					continue
+				}
+			} else {
+				abs = joinAbsChild(dir.abs, name)
+				childRel = childRelFromAbs(abs, absRelStart, dir.rel, name)
+				if allow != nil && !allow(childRel) {
+					continue
+				}
+			}
+			if collected.Add(1) > int64(maxFiles) {
+				truncated.Store(true)
+				stopped.Store(true)
+				break
+			}
+			if *localOut == nil {
+				capHint := max(initCap, min(len(entries), 256, maxFiles))
+				*localOut = make([]walkedFile, 0, capHint)
+			}
+			*localOut = append(*localOut, walkedFile{rel: childRel, abs: abs, verified: true})
 		}
-		relSlash := relFromRoot(realRoot, p)
-		if relSlash == "" || ignoreGlobs.matchNormalized(relSlash) || !includeGlob.matchNormalized(relSlash) {
-			return nil
+		*relBuf = buf
+	}
+
+	var rootOut []walkedFile
+	var rootSubdirs []walkDirTask
+	var rootRelBuf []byte
+	scanDir(walkDirTask{abs: walkRoot, rel: walkRelRoot}, &rootOut, &rootSubdirs, &rootRelBuf, 0)
+	for len(rootSubdirs) == 1 && !stopped.Load() {
+		next := rootSubdirs[0]
+		rootSubdirs[0] = walkDirTask{}
+		rootSubdirs = rootSubdirs[:0]
+		scanDir(next, &rootOut, &rootSubdirs, &rootRelBuf, 0)
+	}
+
+	workers := min(runtime.GOMAXPROCS(0), maxWaveWorkers)
+	var out []walkedFile
+
+	if len(rootSubdirs) == 0 || stopped.Load() {
+		out = rootOut
+	} else if workers <= 1 {
+		// Sequential fallback when only one worker is available.
+		out = rootOut
+		stack := rootSubdirs
+		for len(stack) > 0 && !stopped.Load() {
+			idx := len(stack) - 1
+			task := stack[idx]
+			stack[idx] = walkDirTask{}
+			stack = stack[:idx]
+			scanDir(task, &out, &stack, &rootRelBuf, min(maxFiles, 64))
 		}
-		if allow != nil && !allow(relSlash) {
-			return nil
+	} else {
+		q := newWalkDirQueue(rootSubdirs)
+		workerOuts := make([][]walkedFile, workers)
+		workerInitCap := min(maxFiles, 128)
+
+		runWorker := func(w int) {
+			var localOut []walkedFile
+			var childDirs []walkDirTask
+			relBuf := make([]byte, 0, 128)
+			for {
+				task, ok := q.pop()
+				if !ok {
+					break
+				}
+				childDirs = childDirs[:0]
+				scanDir(task, &localOut, &childDirs, &relBuf, workerInitCap)
+				q.complete(childDirs, stopped.Load())
+			}
+			workerOuts[w] = localOut
 		}
-		abs, ok := s.verifyWalkedRegularFile(relSlash, p, d.Type())
-		if !ok {
-			return nil
+
+		var wg sync.WaitGroup
+		wg.Add(workers - 1)
+		for w := 1; w < workers; w++ {
+			go func(w int) {
+				defer wg.Done()
+				runWorker(w)
+			}(w)
 		}
-		if len(out) >= maxFiles {
-			truncated = true
-			return filepath.SkipAll
+		runWorker(0)
+		wg.Wait()
+
+		total := len(rootOut)
+		nonEmpty := 0
+		var single []walkedFile
+		if len(rootOut) > 0 {
+			nonEmpty++
+			single = rootOut
 		}
-		out = append(out, walkedFile{rel: relSlash, abs: abs, verified: true})
-		return nil
-	})
-	return out, truncated, err
+		for _, wOut := range workerOuts {
+			if len(wOut) > 0 {
+				total += len(wOut)
+				nonEmpty++
+				single = wOut
+			}
+		}
+		if nonEmpty == 1 {
+			out = single
+		} else if total > 0 {
+			out = make([]walkedFile, 0, total)
+			out = append(out, rootOut...)
+			for _, wOut := range workerOuts {
+				if len(wOut) > 0 {
+					out = append(out, wOut...)
+				}
+			}
+		}
+	}
+
+	if len(out) > 1 {
+		slices.SortFunc(out, func(a, b walkedFile) int {
+			return strings.Compare(a.rel, b.rel)
+		})
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return out, truncated.Load(), ctx.Err()
+	}
+	return out, truncated.Load(), nil
 }
 
 func (s *sandbox) walkFiles(pattern string, maxFiles int, ignore []string) ([]string, bool, error) {
