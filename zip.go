@@ -284,23 +284,19 @@ func readZipLineRange(f *zip.File, ctx context.Context, ledger *execLedger, maxB
 	return lines, false, nil
 }
 
-func grepZipArchive(
+func collectZipGrepCandidates(
 	ctx context.Context,
-	ledger *execLedger,
 	zr *zip.Reader,
-	re *regexp.Regexp,
 	includeGlob compiledGlob,
 	ignoreGlobs compiledGlobSet,
-	maxCount int,
-	includeBinary bool,
-) ([]zipGrepHit, bool, int, int, error) {
+) ([]zipGrepCandidate, bool, int, error) {
 	pendingHeaderSkipped := 0
 	entryCapTruncated := false
 	inspectedEntries := 0
 	candidates := make([]zipGrepCandidate, 0, min(len(zr.File), maxZipMaxEntries))
 	for _, f := range zr.File {
 		if err := zipCtxErr(ctx); err != nil {
-			return nil, false, 0, 0, err
+			return nil, false, 0, err
 		}
 		if inspectedEntries >= maxZipMaxEntries {
 			entryCapTruncated = true
@@ -329,7 +325,51 @@ func grepZipArchive(
 		})
 		pendingHeaderSkipped = 0
 	}
-	trailingHeaderSkipped := pendingHeaderSkipped
+	return candidates, entryCapTruncated, pendingHeaderSkipped, nil
+}
+
+func summarizeZipGrepSkips(
+	candidates []zipGrepCandidate,
+	outcomes []zipEntryOutcome,
+	perEntry [][]zipGrepHit,
+	maxCount int,
+	hitTruncated bool,
+	trailingHeaderSkipped int,
+) (skippedLarge int, skippedBinary int) {
+	seenHits := 0
+	for i, cand := range candidates {
+		skippedLarge += cand.headerSkippedBefore
+		switch outcomes[i] {
+		case zipEntrySkippedLarge:
+			skippedLarge++
+		case zipEntrySkippedBinary:
+			skippedBinary++
+		}
+		if hitTruncated && seenHits+len(perEntry[i]) > maxCount {
+			break
+		}
+		seenHits += len(perEntry[i])
+	}
+	if !hitTruncated {
+		skippedLarge += trailingHeaderSkipped
+	}
+	return skippedLarge, skippedBinary
+}
+
+func grepZipArchive(
+	ctx context.Context,
+	ledger *execLedger,
+	zr *zip.Reader,
+	re *regexp.Regexp,
+	includeGlob compiledGlob,
+	ignoreGlobs compiledGlobSet,
+	maxCount int,
+	includeBinary bool,
+) ([]zipGrepHit, bool, int, int, error) {
+	candidates, entryCapTruncated, trailingHeaderSkipped, err := collectZipGrepCandidates(ctx, zr, includeGlob, ignoreGlobs)
+	if err != nil {
+		return nil, false, 0, 0, err
+	}
 
 	n := len(candidates)
 	if n == 0 {
@@ -391,25 +431,7 @@ func grepZipArchive(
 	}
 
 	hits, hitTruncated := flattenSearchResults(perEntry, maxCount)
-	skippedLarge := 0
-	skippedBinary := 0
-	seenHits := 0
-	for i, cand := range candidates {
-		skippedLarge += cand.headerSkippedBefore
-		switch outcomes[i] {
-		case zipEntrySkippedLarge:
-			skippedLarge++
-		case zipEntrySkippedBinary:
-			skippedBinary++
-		}
-		if hitTruncated && seenHits+len(perEntry[i]) > maxCount {
-			break
-		}
-		seenHits += len(perEntry[i])
-	}
-	if !hitTruncated {
-		skippedLarge += trailingHeaderSkipped
-	}
+	skippedLarge, skippedBinary := summarizeZipGrepSkips(candidates, outcomes, perEntry, maxCount, hitTruncated, trailingHeaderSkipped)
 
 	return hits, hitTruncated || entryCapTruncated, skippedLarge, skippedBinary, nil
 }
@@ -456,225 +478,246 @@ func readZipFileForGrepInto(f *zip.File, dst []byte, maxBytes int, stopOnNul boo
 	return readStreamForScanInto(rc, buf, int64(maxBytes), sizeHint, stopOnNul)
 }
 
+type zipReadOpts struct {
+	startLine    int
+	endLine      int
+	hasLineSlice bool
+	maxBytes     int
+	encoding     string
+}
+
+func parseZipReadOpts(vm *goja.Runtime, args []goja.Value, sig string) zipReadOpts {
+	opts := zipReadOpts{
+		maxBytes: defaultZipMaxReadBytes,
+		encoding: "utf8",
+	}
+
+	if len(args) >= 3 && !goja.IsUndefined(args[2]) && !goja.IsNull(args[2]) {
+		arg2 := args[2]
+		if obj, ok := arg2.(*goja.Object); ok && obj.ClassName() != "RegExp" {
+			o := jsOpts{obj}
+			if n, ok := o.optInt("startLine"); ok {
+				opts.startLine = n
+				opts.hasLineSlice = true
+			}
+			if n, ok := o.optInt("endLine"); ok {
+				opts.endLine = n
+				opts.hasLineSlice = true
+			}
+			if n, ok := o.optPosInt("maxBytes"); ok {
+				opts.maxBytes = n
+			}
+			if s, ok := o.optString("encoding"); ok {
+				enc := strings.ToLower(strings.TrimSpace(s))
+				if enc == "base64" || enc == "hex" || enc == "utf8" || enc == "utf-8" {
+					opts.encoding = enc
+				} else {
+					panic(vm.NewTypeError(fmt.Sprintf("%s: unsupported encoding %q (use utf8, base64, or hex)", sig, enc)))
+				}
+			}
+		} else {
+			opts.startLine = int(arg2.ToInteger())
+			opts.hasLineSlice = true
+		}
+	}
+	if len(args) >= 4 && !goja.IsUndefined(args[3]) && !goja.IsNull(args[3]) {
+		opts.endLine = int(args[3].ToInteger())
+		opts.hasLineSlice = true
+	}
+	opts.maxBytes = min(opts.maxBytes, maxZipReadBytesLimit)
+	return opts
+}
+
 func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 	return map[string]any{
 		"list": func(call goja.FunctionCall) goja.Value {
-			sb := getSB()
-			const sig = "zip.list(path, globOrOpts?)"
-			if len(call.Arguments) < 1 {
-				panic(vm.NewTypeError(sig + " requires archive path"))
-			}
-			abs, rel, err := sb.resolvePath(call.Arguments[0].String())
-			if err != nil {
-				panic(vm.NewGoError(err))
-			}
-
-			opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, defaultZipMaxEntries, "maxEntries", "max")
-			opts.maxCount = min(opts.maxCount, maxZipMaxEntries)
-
-			za, err := sb.getZipArchive(abs)
-			if err != nil {
-				panic(vm.NewGoError(fmt.Errorf("zip.list: failed to open %s: %w", rel, err)))
-			}
-			zr := za.reader
-
-			includeGlob := compileGlob(opts.globPat)
-			ignoreGlobs := compileGlobSet(opts.ignore)
-			entries := make([]zipEntryInfo, 0, min(len(zr.File), opts.maxCount))
-			truncated := false
-			for _, f := range zr.File {
-				if sb.ctx.Err() != nil {
-					panic(vm.NewGoError(sb.ctx.Err()))
-				}
-				name := filepath.ToSlash(f.Name)
-				matchName := strings.TrimPrefix(name, "./")
-				if ignoreGlobs.matchNormalized(matchName) {
-					continue
-				}
-				if !includeGlob.matchNormalized(matchName) {
-					continue
-				}
-				if len(entries) >= opts.maxCount {
-					truncated = true
-					break
-				}
-				entries = append(entries, zipEntryInfo{
-					Name:           name,
-					Size:           f.UncompressedSize64,
-					CompressedSize: f.CompressedSize64,
-					IsDir:          f.FileInfo().IsDir(),
-				})
-			}
-			return toJSArrayWithProps(vm, entries, map[string]any{
-				"truncated":    truncated,
-				"totalEntries": len(zr.File),
-			})
+			return zipList(vm, getSB(), call)
 		},
 		"read": func(call goja.FunctionCall) goja.Value {
-			sb := getSB()
-			const sig = "zip.read(path, entry, startLineOrOpts?, endLine?)"
-			if len(call.Arguments) < 2 {
-				panic(vm.NewTypeError(sig + " requires archive path and entry name"))
-			}
-			abs, rel, err := sb.resolvePath(call.Arguments[0].String())
-			if err != nil {
-				panic(vm.NewGoError(err))
-			}
-			entryName := strings.TrimSpace(call.Arguments[1].String())
-			if entryName == "" {
-				panic(vm.NewTypeError(sig + ": entry name cannot be empty"))
-			}
-
-			startLine := 0
-			endLine := 0
-			hasLineSlice := false
-			maxBytes := defaultZipMaxReadBytes
-			encoding := "utf8"
-
-			if len(call.Arguments) >= 3 && !goja.IsUndefined(call.Arguments[2]) && !goja.IsNull(call.Arguments[2]) {
-				arg2 := call.Arguments[2]
-				if obj, ok := arg2.(*goja.Object); ok && obj.ClassName() != "RegExp" {
-					o := jsOpts{obj}
-					if n, ok := o.optInt("startLine"); ok {
-						startLine = n
-						hasLineSlice = true
-					}
-					if n, ok := o.optInt("endLine"); ok {
-						endLine = n
-						hasLineSlice = true
-					}
-					if n, ok := o.optPosInt("maxBytes"); ok {
-						maxBytes = n
-					}
-					if s, ok := o.optString("encoding"); ok {
-						enc := strings.ToLower(strings.TrimSpace(s))
-						if enc == "base64" || enc == "hex" || enc == "utf8" || enc == "utf-8" {
-							encoding = enc
-						} else {
-							panic(vm.NewTypeError(fmt.Sprintf("%s: unsupported encoding %q (use utf8, base64, or hex)", sig, enc)))
-						}
-					}
-				} else {
-					startLine = int(arg2.ToInteger())
-					hasLineSlice = true
-				}
-			}
-			if len(call.Arguments) >= 4 && !goja.IsUndefined(call.Arguments[3]) && !goja.IsNull(call.Arguments[3]) {
-				endLine = int(call.Arguments[3].ToInteger())
-				hasLineSlice = true
-			}
-			maxBytes = min(maxBytes, maxZipReadBytesLimit)
-
-			za, err := sb.getZipArchive(abs)
-			if err != nil {
-				panic(vm.NewGoError(fmt.Errorf("zip.read: failed to open %s: %w", rel, err)))
-			}
-
-			target := za.findEntry(entryName)
-			if target == nil {
-				panic(vm.NewGoError(fmt.Errorf("zip.read: entry %q not found in %s", entryName, rel)))
-			}
-			if target.FileInfo().IsDir() {
-				panic(vm.NewGoError(fmt.Errorf("zip.read: entry %q in %s is a directory", entryName, rel)))
-			}
-			if target.UncompressedSize64 > uint64(maxBytes) {
-				panic(vm.NewGoError(fmt.Errorf("zip.read: entry %q in %s is %d bytes, exceeds limit %d (pass { maxBytes } up to %d)", entryName, rel, target.UncompressedSize64, maxBytes, maxZipReadBytesLimit)))
-			}
-
-			if hasLineSlice && (encoding == "utf8" || encoding == "utf-8") {
-				startLine = max(startLine, 1)
-				hasEnd := endLine > 0
-				if hasEnd && startLine > endLine {
-					return vm.ToValue("")
-				}
-				lines, exceeded, err := readZipLineRange(target, sb.ctx, sb.ledger, maxBytes, startLine, endLine, hasEnd)
-				if err != nil {
-					if strings.Contains(err.Error(), "file read byte quota exceeded") {
-						panic(vm.NewGoError(err))
-					}
-					panic(vm.NewGoError(fmt.Errorf("zip.read: failed to read %q from %s: %w", entryName, rel, err)))
-				}
-				if exceeded {
-					panic(vm.NewGoError(fmt.Errorf("zip.read: entry %q in %s exceeds %d byte limit (pass { maxBytes } up to %d)", entryName, rel, maxBytes, maxZipReadBytesLimit)))
-				}
-				return vm.ToValue(strings.Join(lines, "\n"))
-			}
-
-			readLimit := maxBytes
-			if sb.ledger != nil {
-				if rem := sb.ledger.remainingReadBytes(); rem < int64(readLimit) {
-					readLimit = int(rem)
-				}
-			}
-
-			data, bytesRead, exceeded, err := readZipFileLimited(target, readLimit)
-			if sb.ledger != nil && bytesRead > 0 {
-				if qErr := sb.ledger.recordReadBytes(bytesRead); qErr != nil {
-					panic(vm.NewGoError(qErr))
-				}
-			}
-			if err != nil {
-				panic(vm.NewGoError(fmt.Errorf("zip.read: failed to read %q from %s: %w", entryName, rel, err)))
-			}
-			if exceeded {
-				panic(vm.NewGoError(fmt.Errorf("zip.read: entry %q in %s exceeds %d byte limit (pass { maxBytes } up to %d)", entryName, rel, maxBytes, maxZipReadBytesLimit)))
-			}
-
-			switch encoding {
-			case "base64":
-				return vm.ToValue(base64.StdEncoding.EncodeToString(data))
-			case "hex":
-				return vm.ToValue(hex.EncodeToString(data))
-			}
-
-			return vm.ToValue(string(data))
+			return zipRead(vm, getSB(), call)
 		},
 		"grep": func(call goja.FunctionCall) goja.Value {
-			sb := getSB()
-			const sig = "zip.grep(path, pattern, globOrOpts?, optsOrMaxHits?)"
-			if len(call.Arguments) < 2 {
-				panic(vm.NewTypeError(sig + " requires archive path and regex/string pattern"))
-			}
-			abs, rel, err := sb.resolvePath(call.Arguments[0].String())
-			if err != nil {
-				panic(vm.NewGoError(err))
-			}
-			_, re := parseRegexArg(vm, call.Arguments[1], sig)
-
-			// Shift arguments by 1 so parseSearchCallOpts parses globOrOpts and optsOrMaxHits cleanly.
-			opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments[1:], sig, 200, "maxHits", "max")
-			includeBinary := false
-			for _, argIdx := range []int{2, 3} {
-				if len(call.Arguments) > argIdx && !goja.IsUndefined(call.Arguments[argIdx]) && !goja.IsNull(call.Arguments[argIdx]) {
-					if obj, ok := call.Arguments[argIdx].(*goja.Object); ok && obj.ClassName() != "RegExp" {
-						if b, ok := (jsOpts{obj}).optBool("includeBinary"); ok {
-							includeBinary = b
-						}
-					}
-				}
-			}
-
-			za, err := sb.getZipArchive(abs)
-			if err != nil {
-				panic(vm.NewGoError(fmt.Errorf("zip.grep: failed to open %s: %w", rel, err)))
-			}
-			zr := za.reader
-
-			includeGlob := compileGlob(opts.globPat)
-			ignoreGlobs := compileGlobSet(opts.ignore)
-			hits, truncated, skippedLarge, skippedBinary, err := grepZipArchive(sb.ctx, sb.ledger, zr, re, includeGlob, ignoreGlobs, opts.maxCount, includeBinary)
-			if err != nil {
-				panic(vm.NewGoError(err))
-			}
-
-			props := map[string]any{"truncated": truncated}
-			if skippedLarge > 0 {
-				props["skippedLargeEntries"] = skippedLarge
-			}
-			if skippedBinary > 0 {
-				props["skippedBinaryEntries"] = skippedBinary
-			}
-			return toJSArrayWithProps(vm, hits, props)
+			return zipGrep(vm, getSB(), call)
 		},
 	}
+}
+
+func zipList(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
+	const sig = "zip.list(path, globOrOpts?)"
+	if len(call.Arguments) < 1 {
+		panic(vm.NewTypeError(sig + " requires archive path"))
+	}
+	abs, rel, err := sb.resolvePath(call.Arguments[0].String())
+	if err != nil {
+		panic(vm.NewGoError(err))
+	}
+
+	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, defaultZipMaxEntries, "maxEntries", "max")
+	opts.maxCount = min(opts.maxCount, maxZipMaxEntries)
+
+	za, err := sb.getZipArchive(abs)
+	if err != nil {
+		panic(vm.NewGoError(fmt.Errorf("zip.list: failed to open %s: %w", rel, err)))
+	}
+	zr := za.reader
+
+	includeGlob := compileGlob(opts.globPat)
+	ignoreGlobs := compileGlobSet(opts.ignore)
+	entries := make([]zipEntryInfo, 0, min(len(zr.File), opts.maxCount))
+	truncated := false
+	for _, f := range zr.File {
+		if sb.ctx.Err() != nil {
+			panic(vm.NewGoError(sb.ctx.Err()))
+		}
+		name := filepath.ToSlash(f.Name)
+		matchName := strings.TrimPrefix(name, "./")
+		if ignoreGlobs.matchNormalized(matchName) {
+			continue
+		}
+		if !includeGlob.matchNormalized(matchName) {
+			continue
+		}
+		if len(entries) >= opts.maxCount {
+			truncated = true
+			break
+		}
+		entries = append(entries, zipEntryInfo{
+			Name:           name,
+			Size:           f.UncompressedSize64,
+			CompressedSize: f.CompressedSize64,
+			IsDir:          f.FileInfo().IsDir(),
+		})
+	}
+	return toJSArrayWithProps(vm, entries, map[string]any{
+		"truncated":    truncated,
+		"totalEntries": len(zr.File),
+	})
+}
+
+func zipRead(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
+	const sig = "zip.read(path, entry, startLineOrOpts?, endLine?)"
+	if len(call.Arguments) < 2 {
+		panic(vm.NewTypeError(sig + " requires archive path and entry name"))
+	}
+	abs, rel, err := sb.resolvePath(call.Arguments[0].String())
+	if err != nil {
+		panic(vm.NewGoError(err))
+	}
+	entryName := strings.TrimSpace(call.Arguments[1].String())
+	if entryName == "" {
+		panic(vm.NewTypeError(sig + ": entry name cannot be empty"))
+	}
+
+	opts := parseZipReadOpts(vm, call.Arguments, sig)
+
+	za, err := sb.getZipArchive(abs)
+	if err != nil {
+		panic(vm.NewGoError(fmt.Errorf("zip.read: failed to open %s: %w", rel, err)))
+	}
+
+	target := za.findEntry(entryName)
+	if target == nil {
+		panic(vm.NewGoError(fmt.Errorf("zip.read: entry %q not found in %s", entryName, rel)))
+	}
+	if target.FileInfo().IsDir() {
+		panic(vm.NewGoError(fmt.Errorf("zip.read: entry %q in %s is a directory", entryName, rel)))
+	}
+	if target.UncompressedSize64 > uint64(opts.maxBytes) {
+		panic(vm.NewGoError(fmt.Errorf("zip.read: entry %q in %s is %d bytes, exceeds limit %d (pass { maxBytes } up to %d)", entryName, rel, target.UncompressedSize64, opts.maxBytes, maxZipReadBytesLimit)))
+	}
+
+	if opts.hasLineSlice && (opts.encoding == "utf8" || opts.encoding == "utf-8") {
+		startLine := max(opts.startLine, 1)
+		hasEnd := opts.endLine > 0
+		if hasEnd && startLine > opts.endLine {
+			return vm.ToValue("")
+		}
+		lines, exceeded, err := readZipLineRange(target, sb.ctx, sb.ledger, opts.maxBytes, startLine, opts.endLine, hasEnd)
+		if err != nil {
+			if strings.Contains(err.Error(), "file read byte quota exceeded") {
+				panic(vm.NewGoError(err))
+			}
+			panic(vm.NewGoError(fmt.Errorf("zip.read: failed to read %q from %s: %w", entryName, rel, err)))
+		}
+		if exceeded {
+			panic(vm.NewGoError(fmt.Errorf("zip.read: entry %q in %s exceeds %d byte limit (pass { maxBytes } up to %d)", entryName, rel, opts.maxBytes, maxZipReadBytesLimit)))
+		}
+		return vm.ToValue(strings.Join(lines, "\n"))
+	}
+
+	readLimit := opts.maxBytes
+	if sb.ledger != nil {
+		if rem := sb.ledger.remainingReadBytes(); rem < int64(readLimit) {
+			readLimit = int(rem)
+		}
+	}
+
+	data, bytesRead, exceeded, err := readZipFileLimited(target, readLimit)
+	if sb.ledger != nil && bytesRead > 0 {
+		if qErr := sb.ledger.recordReadBytes(bytesRead); qErr != nil {
+			panic(vm.NewGoError(qErr))
+		}
+	}
+	if err != nil {
+		panic(vm.NewGoError(fmt.Errorf("zip.read: failed to read %q from %s: %w", entryName, rel, err)))
+	}
+	if exceeded {
+		panic(vm.NewGoError(fmt.Errorf("zip.read: entry %q in %s exceeds %d byte limit (pass { maxBytes } up to %d)", entryName, rel, opts.maxBytes, maxZipReadBytesLimit)))
+	}
+
+	switch opts.encoding {
+	case "base64":
+		return vm.ToValue(base64.StdEncoding.EncodeToString(data))
+	case "hex":
+		return vm.ToValue(hex.EncodeToString(data))
+	}
+
+	return vm.ToValue(string(data))
+}
+
+func zipGrep(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
+	const sig = "zip.grep(path, pattern, globOrOpts?, optsOrMaxHits?)"
+	if len(call.Arguments) < 2 {
+		panic(vm.NewTypeError(sig + " requires archive path and regex/string pattern"))
+	}
+	abs, rel, err := sb.resolvePath(call.Arguments[0].String())
+	if err != nil {
+		panic(vm.NewGoError(err))
+	}
+	_, re := parseRegexArg(vm, call.Arguments[1], sig)
+
+	// Shift arguments by 1 so parseSearchCallOpts parses globOrOpts and optsOrMaxHits cleanly.
+	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments[1:], sig, 200, "maxHits", "max")
+	includeBinary := false
+	for _, argIdx := range []int{2, 3} {
+		if len(call.Arguments) > argIdx && !goja.IsUndefined(call.Arguments[argIdx]) && !goja.IsNull(call.Arguments[argIdx]) {
+			if obj, ok := call.Arguments[argIdx].(*goja.Object); ok && obj.ClassName() != "RegExp" {
+				if b, ok := (jsOpts{obj}).optBool("includeBinary"); ok {
+					includeBinary = b
+				}
+			}
+		}
+	}
+
+	za, err := sb.getZipArchive(abs)
+	if err != nil {
+		panic(vm.NewGoError(fmt.Errorf("zip.grep: failed to open %s: %w", rel, err)))
+	}
+	zr := za.reader
+
+	includeGlob := compileGlob(opts.globPat)
+	ignoreGlobs := compileGlobSet(opts.ignore)
+	hits, truncated, skippedLarge, skippedBinary, err := grepZipArchive(sb.ctx, sb.ledger, zr, re, includeGlob, ignoreGlobs, opts.maxCount, includeBinary)
+	if err != nil {
+		panic(vm.NewGoError(err))
+	}
+
+	props := map[string]any{"truncated": truncated}
+	if skippedLarge > 0 {
+		props["skippedLargeEntries"] = skippedLarge
+	}
+	if skippedBinary > 0 {
+		props["skippedBinaryEntries"] = skippedBinary
+	}
+	return toJSArrayWithProps(vm, hits, props)
 }
