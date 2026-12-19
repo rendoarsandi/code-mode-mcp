@@ -262,6 +262,106 @@ func (c checkResult) failureSummary() string {
 	return msg
 }
 
+func hasFoldPrefixASCII(s, lowerASCII string) bool {
+	if len(s) < len(lowerASCII) {
+		return false
+	}
+	for i := 0; i < len(lowerASCII); i++ {
+		if (s[i] | 0x20) != lowerASCII[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// matchDefaultCheckFail is a fast, allocation-free equivalent of
+// defaultCheckFailRe.MatchString(line). It scans bytes linearly for the 8
+// minimal ASCII tokens (fail, error, err!, err_assertion, exception, panic:,
+// fatal:, not ok) and the 3 UTF-8 cross symbols (✗, ✘, ✖), falling back to
+// defaultCheckFailRe only when a line contains a non-ASCII byte and no direct
+// token matches (preserving Go regexp Unicode case folding).
+func matchDefaultCheckFail(line string) bool {
+	n := len(line)
+	hasNonASCII := false
+	for i := 0; i < n; i++ {
+		b := line[i]
+		if b >= 0x80 {
+			hasNonASCII = true
+			if b == 0xe2 && i+2 < n && line[i+1] == 0x9c {
+				b2 := line[i+2]
+				if b2 == 0x96 || b2 == 0x97 || b2 == 0x98 {
+					return true
+				}
+			}
+			continue
+		}
+		switch b | 0x20 {
+		case 'f':
+			if i+4 <= n && (line[i+1]|0x20) == 'a' {
+				if (line[i+2]|0x20) == 'i' && (line[i+3]|0x20) == 'l' {
+					return true
+				}
+				if i+6 <= n && (line[i+2]|0x20) == 't' && (line[i+3]|0x20) == 'a' && (line[i+4]|0x20) == 'l' && line[i+5] == ':' {
+					return true
+				}
+			}
+		case 'e':
+			if i+4 <= n {
+				b1 := line[i+1] | 0x20
+				if b1 == 'r' && (line[i+2]|0x20) == 'r' {
+					b3 := line[i+3]
+					if b3 == '!' {
+						return true
+					}
+					if i+5 <= n && (b3|0x20) == 'o' && (line[i+4]|0x20) == 'r' {
+						return true
+					}
+					if i+13 <= n && b3 == '_' && hasFoldPrefixASCII(line[i+4:], "assertion") {
+						return true
+					}
+				} else if b1 == 'x' && i+9 <= n && hasFoldPrefixASCII(line[i+2:], "ception") {
+					return true
+				}
+			}
+		case 'p':
+			if i+6 <= n &&
+				(line[i+1]|0x20) == 'a' &&
+				(line[i+2]|0x20) == 'n' &&
+				(line[i+3]|0x20) == 'i' &&
+				(line[i+4]|0x20) == 'c' &&
+				line[i+5] == ':' {
+				return true
+			}
+		case 'n':
+			if i+6 <= n &&
+				(line[i+1]|0x20) == 'o' &&
+				(line[i+2]|0x20) == 't' &&
+				line[i+3] == ' ' &&
+				(line[i+4]|0x20) == 'o' &&
+				(line[i+5]|0x20) == 'k' {
+				return true
+			}
+		}
+	}
+	if hasNonASCII {
+		return defaultCheckFailRe.MatchString(line)
+	}
+	return false
+}
+
+func isBlankLine(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b >= 0x80 {
+			return strings.TrimSpace(s[i:]) == ""
+		}
+		if b != ' ' && b != '\t' && b != '\r' && b != '\n' && b != '\v' && b != '\f' {
+			return false
+		}
+	}
+	return true
+}
+
 func distillCheckOutput(code int, stdout, stderr string, timedOut bool, filterRe *regexp.Regexp, maxMatches, tailLines, contextLines int) checkResult {
 	combined := stdout
 	if stderr != "" {
@@ -270,42 +370,81 @@ func distillCheckOutput(code int, stdout, stderr string, timedOut bool, filterRe
 		}
 		combined += stderr
 	}
-	allLines := strings.Split(strings.TrimRight(combined, "\n"), "\n")
-	if len(allLines) == 1 && allLines[0] == "" {
-		allLines = nil
-	}
-	matches := make([]string, 0, 16)
+	trimmed := strings.TrimRight(combined, "\n")
+	useFastDefault := filterRe == defaultCheckFailRe
+	matches := []string{}
 	matchCount := 0
-	captured := make(map[int]bool)
-	nonEmpty := make([]string, 0, len(allLines))
-	for idx, l := range allLines {
-		if strings.TrimSpace(l) != "" {
-			nonEmpty = append(nonEmpty, l)
-		}
-		if filterRe.MatchString(l) {
-			matchCount++
-			if len(matches) < maxMatches && !captured[idx] {
-				matches = append(matches, l)
-				captured[idx] = true
+	totalLines := 0
+	pendingContext := 0
+	var tailRing []string
+	tailCount := 0
+
+	if trimmed != "" {
+		for rest := trimmed; ; {
+			nl := strings.IndexByte(rest, '\n')
+			var l string
+			if nl >= 0 {
+				l = rest[:nl]
+				rest = rest[nl+1:]
+			} else {
+				l = rest
 			}
-			added := 0
-			for j := idx + 1; j < len(allLines) && added < contextLines && len(matches) < maxMatches; j++ {
-				if strings.TrimSpace(allLines[j]) == "" {
-					continue
+			totalLines++
+
+			blank := isBlankLine(l)
+			if !blank && tailLines > 0 {
+				if tailRing == nil {
+					tailRing = make([]string, tailLines)
 				}
-				if !captured[j] {
-					matches = append(matches, allLines[j])
-					captured[j] = true
-					added++
+				tailRing[tailCount%tailLines] = l
+				tailCount++
+			}
+
+			var matched bool
+			if useFastDefault {
+				matched = matchDefaultCheckFail(l)
+			} else {
+				matched = filterRe.MatchString(l)
+			}
+
+			if matched {
+				matchCount++
+				if !blank && pendingContext > 0 {
+					pendingContext--
 				}
+				if len(matches) < maxMatches {
+					matches = append(matches, l)
+					if contextLines > 0 {
+						pendingContext += contextLines
+					}
+				}
+			} else if !blank && pendingContext > 0 {
+				pendingContext--
+				if len(matches) < maxMatches {
+					matches = append(matches, l)
+				}
+			}
+
+			if nl < 0 {
+				break
 			}
 		}
 	}
+
 	var tail []string
-	if tailLines > 0 && len(nonEmpty) > 0 {
-		startTail := max(len(nonEmpty)-tailLines, 0)
-		tail = nonEmpty[startTail:]
+	if tailCount > 0 {
+		if tailCount <= tailLines {
+			tail = tailRing[:tailCount]
+		} else {
+			if start := tailCount % tailLines; start != 0 {
+				slices.Reverse(tailRing[:start])
+				slices.Reverse(tailRing[start:])
+				slices.Reverse(tailRing)
+			}
+			tail = tailRing
+		}
 	}
+
 	ok := code == 0 && !timedOut
 	outId := ""
 	if len(combined) > 0 && (!ok || len(combined) > 2048) {
@@ -319,7 +458,7 @@ func distillCheckOutput(code int, stdout, stderr string, timedOut bool, filterRe
 		OK:         ok,
 		Code:       code,
 		TimedOut:   timedOut,
-		TotalLines: len(allLines),
+		TotalLines: totalLines,
 		MatchCount: matchCount,
 		Matches:    matches,
 		Tail:       tail,
