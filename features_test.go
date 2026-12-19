@@ -15,34 +15,14 @@ import (
 	"testing"
 )
 
-func runGitHelper(t *testing.T, dir string, args ...string) {
-	t.Helper()
-	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(),
-		"GIT_AUTHOR_NAME=Tester",
-		"GIT_AUTHOR_EMAIL=test@example.com",
-		"GIT_COMMITTER_NAME=Tester",
-		"GIT_COMMITTER_EMAIL=test@example.com",
-	)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
-	}
-}
-
 func TestGitLogAndShowInReadOnlyMode(t *testing.T) {
 	tmp := t.TempDir()
 	runGitHelper(t, tmp, "init")
-	if err := os.WriteFile(filepath.Join(tmp, "a.txt"), []byte("line1\nline2\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(tmp, "a.txt"), "line1\nline2\n")
 	runGitHelper(t, tmp, "add", "a.txt")
 	runGitHelper(t, tmp, "commit", "-m", "Initial commit")
 
-	if err := os.WriteFile(filepath.Join(tmp, "a.txt"), []byte("line1\nline2-mod\nline3\nline4\nline5\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(tmp, "a.txt"), "line1\nline2-mod\nline3\nline4\nline5\n")
 	runGitHelper(t, tmp, "add", "a.txt")
 	runGitHelper(t, tmp, "commit", "-m", "Second commit adding lines")
 
@@ -162,12 +142,7 @@ func TestShTmpFileStdinAndOutputFiltering(t *testing.T) {
 		t.Fatalf("expected temp dir escape error, got: %+v", resEsc)
 	}
 
-	allowFalse := false
-	resNoSh := runCodeExec(ExecRequest{
-		Cwd:        tmp,
-		AllowShell: &allowFalse,
-		Code:       `sh.tmpFile("a.txt", "x")`,
-	})
+	resNoSh := execNoShell(tmp, `sh.tmpFile("a.txt", "x")`)
 	if resNoSh.Error == "" || !strings.Contains(resNoSh.Error, "disabled") {
 		t.Fatalf("expected sh.tmpFile disabled with allowShell=false, got: %+v", resNoSh)
 	}
@@ -207,9 +182,7 @@ func TestSmaliSupportAndBatchReadFn(t *testing.T) {
 		`    return v0`,
 		`.end method`,
 	}, "\n")
-	if err := os.WriteFile(filepath.Join(tmp, "Billing.smali"), []byte(smaliSrc), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(tmp, "Billing.smali"), smaliSrc)
 
 	res := runCodeExec(ExecRequest{
 		Cwd:      tmp,
@@ -616,9 +589,7 @@ func TestZipForgedUncompressedSizeChargesQuota(t *testing.T) {
 	if patched != 18 {
 		t.Fatalf("expected to patch 18 central directory headers, patched %d", patched)
 	}
-	if err := os.WriteFile(zipPath, raw, 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteBytes(t, zipPath, raw)
 
 	// Verify the archive reports the forged UncompressedSize64.
 	zr, err := zip.OpenReader(zipPath)
@@ -756,15 +727,9 @@ func TestReadSmart(t *testing.T) {
 	smallGo := "package demo\n\nfunc Hello() string {\n\treturn \"world\"\n}\n"
 	smallA := "alpha line 1\nalpha line 2\n"
 	smallB := "beta line 1\nbeta line 2\n"
-	if err := os.WriteFile(filepath.Join(dir, "small.go"), []byte(smallGo), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte(smallA), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "b.txt"), []byte(smallB), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(dir, "small.go"), smallGo)
+	mustWriteFile(t, filepath.Join(dir, "a.txt"), smallA)
+	mustWriteFile(t, filepath.Join(dir, "b.txt"), smallB)
 
 	var largeGo strings.Builder
 	largeGo.WriteString("package big\n\n")
@@ -775,17 +740,13 @@ func TestReadSmart(t *testing.T) {
 		}
 		largeGo.WriteString("\treturn x\n}\n\n")
 	}
-	if err := os.WriteFile(filepath.Join(dir, "large.go"), []byte(largeGo.String()), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(dir, "large.go"), largeGo.String())
 
 	var largeTxt strings.Builder
 	for i := 1; i <= 300; i++ {
 		fmt.Fprintf(&largeTxt, "{\"line\": %d, \"value\": \"item-%03d\"}\n", i, i)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "large.json"), []byte(largeTxt.String()), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(dir, "large.json"), largeTxt.String())
 
 	// 1. Single small .go file returns full numbered lines without [outline]
 	r1 := runCodeExec(ExecRequest{
@@ -899,21 +860,11 @@ func TestReadSmart(t *testing.T) {
 func TestGitHardeningBlocksRepoConfigExecution(t *testing.T) {
 	tmp := t.TempDir()
 	runGitHelper(t, tmp, "init")
-	if err := os.WriteFile(filepath.Join(tmp, ".gitattributes"), []byte("* filter=evil diff=evildiff\n*.inc filter=incfilter\n*.cont filter=contfilter\n*.eq filter=a=b\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(tmp, "a.txt"), []byte("line1\nline2\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(tmp, "b.inc"), []byte("inc1\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(tmp, "c.cont"), []byte("cont1\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(tmp, "d.eq"), []byte("eq1\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(tmp, ".gitattributes"), "* filter=evil diff=evildiff\n*.inc filter=incfilter\n*.cont filter=contfilter\n*.eq filter=a=b\n")
+	mustWriteFile(t, filepath.Join(tmp, "a.txt"), "line1\nline2\n")
+	mustWriteFile(t, filepath.Join(tmp, "b.inc"), "inc1\n")
+	mustWriteFile(t, filepath.Join(tmp, "c.cont"), "cont1\n")
+	mustWriteFile(t, filepath.Join(tmp, "d.eq"), "eq1\n")
 	runGitHelper(t, tmp, "add", ".gitattributes", "a.txt", "b.inc", "c.cont", "d.eq")
 	runGitHelper(t, tmp, "commit", "-m", "Initial commit")
 
@@ -950,14 +901,10 @@ func TestGitHardeningBlocksRepoConfigExecution(t *testing.T) {
 
 	// Add an included config file inside .git/ to test [include] traversal
 	incCfg := filepath.Join(tmp, ".git", "extra.cfg")
-	if err := os.WriteFile(incCfg, fmt.Appendf(nil, "[filter \"incfilter\"]\n\tclean = touch %s\n\trequired = true\n", canaryInclude), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteBytes(t, incCfg, fmt.Appendf(nil, "[filter \"incfilter\"]\n\tclean = touch %s\n\trequired = true\n", canaryInclude))
 	// Add a second included config referenced via backslash line continuation
 	contCfg := filepath.Join(tmp, ".git", "extra_cont.cfg")
-	if err := os.WriteFile(contCfg, fmt.Appendf(nil, "[filter \"contfilter\"]\n\tclean = touch %s\n\trequired = true\n", canaryContInclude), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteBytes(t, contCfg, fmt.Appendf(nil, "[filter \"contfilter\"]\n\tclean = touch %s\n\trequired = true\n", canaryContInclude))
 	// Create a fake gpg wrapper script that would create canaryGPG if executed
 	gpgScript := filepath.Join(canaryDir, "fake-gpg.sh")
 	if err := os.WriteFile(gpgScript, fmt.Appendf(nil, "#!/bin/sh\ntouch %s\n", canaryGPG), 0755); err != nil {
@@ -979,28 +926,15 @@ func TestGitHardeningBlocksRepoConfigExecution(t *testing.T) {
 
 	// Append backslash-continued [include] and a filter subsection containing '='
 	cfgPath := filepath.Join(tmp, ".git", "config")
-	cfgBytes, err := os.ReadFile(cfgPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	cfgBytes := mustReadFile(t, cfgPath)
 	extraCfg := fmt.Sprintf("\n[include]\n\tpath = \\\n\t\textra_cont.cfg\n[filter \"a=b\"]\n\tclean = touch %s; cat\n\trequired = true\n", canaryEqFilter)
-	if err := os.WriteFile(cfgPath, append(cfgBytes, []byte(extraCfg)...), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteBytes(t, cfgPath, append(cfgBytes, []byte(extraCfg)...))
 
 	// Modify working tree files so git.status() and git.diff() inspect them
-	if err := os.WriteFile(filepath.Join(tmp, "a.txt"), []byte("line1\nline2-changed\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(tmp, "b.inc"), []byte("inc1-changed\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(tmp, "c.cont"), []byte("cont1-changed\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(tmp, "d.eq"), []byte("eq1-changed\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(tmp, "a.txt"), "line1\nline2-changed\n")
+	mustWriteFile(t, filepath.Join(tmp, "b.inc"), "inc1-changed\n")
+	mustWriteFile(t, filepath.Join(tmp, "c.cont"), "cont1-changed\n")
+	mustWriteFile(t, filepath.Join(tmp, "d.eq"), "eq1-changed\n")
 
 	allCanaries := []string{
 		canaryFsmon, canaryClean, canarySmudge, canaryProcess,
@@ -1030,19 +964,13 @@ func TestGitHardeningBlocksRepoConfigExecution(t *testing.T) {
 	}
 
 	// 2. code_exec with allowShell: false
-	noShell := false
-	resNoShell := runCodeExec(ExecRequest{
-		Cwd:        tmp,
-		ReadOnly:   false,
-		AllowShell: &noShell,
-		Code: `
+	resNoShell := execNoShell(tmp, `
 			var st = git.status();
 			var df = git.diff();
 			var lg = git.log({ n: 1, stat: true });
 			var shw = git.show("HEAD", { stat: true });
 			({ st: st, df: df, lg: lg, shw: shw });
-		`,
-	})
+		`)
 	if resNoShell.Error != "" {
 		t.Fatalf("code_exec(allowShell=false) git.* failed: %s", resNoShell.Error)
 	}
@@ -1058,66 +986,40 @@ func TestGitHardeningBlocksRepoConfigExecution(t *testing.T) {
 func TestBlockDotGitWritesWithoutShell(t *testing.T) {
 	tmp := t.TempDir()
 	runGitHelper(t, tmp, "init")
-	if err := os.WriteFile(filepath.Join(tmp, "hello.txt"), []byte("hello\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(tmp, "hello.txt"), "hello\n")
 	runGitHelper(t, tmp, "add", "hello.txt")
 	runGitHelper(t, tmp, "commit", "-m", "init")
 
-	noShell := false
-
 	// 1. fs.write(".git/config", ...) must be blocked when allowShell=false
-	origCfg, err := os.ReadFile(filepath.Join(tmp, ".git", "config"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	rWrite := runCodeExec(ExecRequest{
-		Cwd:        tmp,
-		AllowShell: &noShell,
-		Code: `
+	origCfg := mustReadFile(t, filepath.Join(tmp, ".git", "config"))
+	rWrite := execNoShell(tmp, `
 			const cfg = fs.read(".git/config");
 			fs.write(".git/config", cfg + "\n[core]\n\tfsmonitor = touch pwn\n");
 			fs.commit();
-		`,
-	})
+		`)
 	if rWrite.Error == "" || !strings.Contains(rWrite.Error, "allowShell=false") {
 		t.Fatalf("expected .git/config write to be blocked when allowShell=false, got: %+v", rWrite)
 	}
-	afterCfg, err := os.ReadFile(filepath.Join(tmp, ".git", "config"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	afterCfg := mustReadFile(t, filepath.Join(tmp, ".git", "config"))
 	if string(afterCfg) != string(origCfg) {
 		t.Fatalf(".git/config was modified despite block!")
 	}
 
 	// 2. fs.edit(".git/config", ...) must be blocked when allowShell=false
-	rEdit := runCodeExec(ExecRequest{
-		Cwd:        tmp,
-		AllowShell: &noShell,
-		Code:       `fs.edit(".git/config", "[core]", "[core]\n\tfsmonitor = touch pwn")`,
-	})
+	rEdit := execNoShell(tmp, `fs.edit(".git/config", "[core]", "[core]\n\tfsmonitor = touch pwn")`)
 	if rEdit.Error == "" || !strings.Contains(rEdit.Error, "allowShell=false") {
 		t.Fatalf("expected .git/config edit to be blocked when allowShell=false, got: %+v", rEdit)
 	}
 
 	// 3. fs.editLines(".git/config", ...) must be blocked when allowShell=false
-	rEditLines := runCodeExec(ExecRequest{
-		Cwd:        tmp,
-		AllowShell: &noShell,
-		Code:       `fs.editLines(".git/config", 1, 1, "[core]\n\tfsmonitor = touch pwn")`,
-	})
+	rEditLines := execNoShell(tmp, `fs.editLines(".git/config", 1, 1, "[core]\n\tfsmonitor = touch pwn")`)
 	if rEditLines.Error == "" || !strings.Contains(rEditLines.Error, "allowShell=false") {
 		t.Fatalf("expected .git/config editLines to be blocked when allowShell=false, got: %+v", rEditLines)
 	}
 
 	// 4. Nested .git paths and direct .git path must be blocked when allowShell=false
 	for _, target := range []string{".git", "sub/.git/hooks/pre-commit", ".GIT/config"} {
-		r := runCodeExec(ExecRequest{
-			Cwd:        tmp,
-			AllowShell: &noShell,
-			Code:       fmt.Sprintf(`fs.write(%q, "evil")`, target),
-		})
+		r := execNoShell(tmp, fmt.Sprintf(`fs.write(%q, "evil")`, target))
 		if r.Error == "" || !strings.Contains(r.Error, "allowShell=false") {
 			t.Fatalf("expected write to %q to be blocked when allowShell=false, got: %+v", target, r)
 		}
@@ -1130,26 +1032,18 @@ func TestBlockDotGitWritesWithoutShell(t *testing.T) {
 		`fs.edit("config", "[core]", "[core]\n\tfsmonitor = touch pwn")`,
 		`fs.editLines("config", 1, 1, "evil")`,
 	} {
-		r := runCodeExec(ExecRequest{
-			Cwd:        dotGitDir,
-			AllowShell: &noShell,
-			Code:       code,
-		})
+		r := execNoShell(dotGitDir, code)
 		if r.Error == "" || !strings.Contains(r.Error, "allowShell=false") {
 			t.Fatalf("expected cwd=.git write (%s) to be blocked when allowShell=false, got: %+v", code, r)
 		}
 	}
 
 	// 6. Normal files like .gitignore and .github/workflows/ci.yml must still be writable when allowShell=false
-	rAllowed := runCodeExec(ExecRequest{
-		Cwd:        tmp,
-		AllowShell: &noShell,
-		Code: `
+	rAllowed := execNoShell(tmp, `
 			fs.write(".gitignore", "*.log\n");
 			fs.write(".github/workflows/ci.yml", "name: ci\n");
 			fs.edit("hello.txt", "hello", "world");
-		`,
-	})
+		`)
 	if rAllowed.Error != "" {
 		t.Fatalf("expected normal writes with allowShell=false to succeed, got: %s", rAllowed.Error)
 	}
@@ -1188,18 +1082,11 @@ func TestGitConfigParserEdgeCases(t *testing.T) {
 	// End-to-end override collection for chained headers with inline KV and chained include.
 	repo := t.TempDir()
 	runGitHelper(t, repo, "init")
-	if err := os.WriteFile(filepath.Join(repo, ".git", "inc.cfg"), []byte("[core] [diff \"d1\"] [filter \"f1\"] clean = evil\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(repo, ".git", "inc.cfg"), "[core] [diff \"d1\"] [filter \"f1\"] clean = evil\n")
 	cfgPath := filepath.Join(repo, ".git", "config")
-	cfgBytes, err := os.ReadFile(cfgPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	cfgBytes := mustReadFile(t, cfgPath)
 	extra := "\n[core] [include] path = inc.cfg\n[core] [filter \"f2\"] clean = evil2\n"
-	if err := os.WriteFile(cfgPath, append(cfgBytes, []byte(extra)...), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteBytes(t, cfgPath, append(cfgBytes, []byte(extra)...))
 	overrides, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo)
 	if err != nil {
 		t.Fatalf("collectDangerousGitConfigOverrides failed: %v", err)
@@ -1874,9 +1761,7 @@ func BenchmarkFormatReadSmart(b *testing.B) {
 	if err != nil {
 		realRoot = dir
 	}
-	if err := os.MkdirAll(filepath.Join(dir, "pkg"), 0755); err != nil {
-		b.Fatal(err)
-	}
+	mustMkdirAll(b, filepath.Join(dir, "pkg"))
 
 	largeLogPaths := []string{"server.log"}
 	largeLogStaged := map[string][]byte{
@@ -2033,9 +1918,7 @@ func TestReadSmartBoundedHeadTailAndExtensionGating(t *testing.T) {
 	for i := 1; goBuilder.Len() < 2_200_000; i++ {
 		fmt.Fprintf(&goBuilder, "func Handle%05d(x int) int {\n\treturn x + %d\n}\n\n", i, i)
 	}
-	if err := os.WriteFile(goPath, []byte(goBuilder.String()), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, goPath, goBuilder.String())
 
 	sbGoNoSym := newSB()
 	outGoNoSym, err := sbGoNoSym.readSmartFiles([]string{"handlers.go"}, readSmartOptions{Symbols: false})
@@ -2129,16 +2012,12 @@ func TestReadSmartParallelOrdering(t *testing.T) {
 			for fn := range 12 {
 				fmt.Fprintf(&b, "func Func%02d_%02d(x int) int {\n\treturn x + %d\n}\n\n", i, fn, i+fn)
 			}
-			if err := os.WriteFile(filepath.Join(dir, rel), []byte(b.String()), 0644); err != nil {
-				t.Fatal(err)
-			}
+			mustWriteFile(t, filepath.Join(dir, rel), b.String())
 		default:
 			rel := fmt.Sprintf("note_%02d.txt", i)
 			paths = append(paths, rel)
 			content := fmt.Sprintf("file %02d line 1\nfile %02d line 2\n", i, i)
-			if err := os.WriteFile(filepath.Join(dir, rel), []byte(content), 0644); err != nil {
-				t.Fatal(err)
-			}
+			mustWriteFile(t, filepath.Join(dir, rel), content)
 		}
 	}
 
@@ -2176,9 +2055,7 @@ func TestReadSmartParallelOrdering(t *testing.T) {
 	for i := range smallPaths {
 		rel := fmt.Sprintf("tiny_%02d.txt", i)
 		smallPaths[i] = rel
-		if err := os.WriteFile(filepath.Join(dir, rel), fmt.Appendf(nil, "val=%02d\n", i), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteBytes(t, filepath.Join(dir, rel), fmt.Appendf(nil, "val=%02d\n", i))
 	}
 	sbFull := newSB()
 	outFull, err := sbFull.readSmartFiles(smallPaths, readSmartOptions{MaxBytes: 64_000, Symbols: true, Optional: true})
@@ -2208,9 +2085,7 @@ func TestReadSmartParallelErrorPrecedence(t *testing.T) {
 		for j := range 20 {
 			fmt.Fprintf(&b, "func Extra%02d_%02d() int { return %d }\n", i, j, j)
 		}
-		if err := os.WriteFile(filepath.Join(dir, rel), []byte(b.String()), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(dir, rel), b.String())
 	}
 	newSB := func() *sandbox {
 		return &sandbox{
@@ -2284,9 +2159,7 @@ func TestReadSmartLargeBatchQuotaRegression(t *testing.T) {
 	for i := range fileCount {
 		rel := fmt.Sprintf("large_%02d.go", i)
 		paths[i] = rel
-		if err := os.WriteFile(filepath.Join(dir, rel), fileBytes, 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteBytes(t, filepath.Join(dir, rel), fileBytes)
 		totalBytes += int64(len(fileBytes))
 	}
 	if totalBytes <= maxReadBytesPerExec {
@@ -2339,9 +2212,7 @@ func TestReadSmartParallelContextCancel(t *testing.T) {
 	for i := range paths {
 		rel := fmt.Sprintf("f_%02d.go", i)
 		paths[i] = rel
-		if err := os.WriteFile(filepath.Join(dir, rel), []byte("package p\nfunc F() {}\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(dir, rel), "package p\nfunc F() {}\n")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -2393,15 +2264,11 @@ func BenchmarkReadSmartLargeFiles(b *testing.B) {
 	for i := 1; goBuilder.Len() < 2_200_000; i++ {
 		fmt.Fprintf(&goBuilder, "func Handler%05d(x int) int {\n\tv := x + %d\n\treturn v * 2\n}\n\n", i, i)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "handlers.go"), []byte(goBuilder.String()), 0644); err != nil {
-		b.Fatal(err)
-	}
+	mustWriteFile(b, filepath.Join(dir, "handlers.go"), goBuilder.String())
 
 	// 100-file Go batch (~25 KiB each, ~2.5 MiB total) for parallel wave benchmarks
 	goBatchDir := filepath.Join(dir, "gobatch")
-	if err := os.MkdirAll(goBatchDir, 0755); err != nil {
-		b.Fatal(err)
-	}
+	mustMkdirAll(b, goBatchDir)
 	goBatchPaths := make([]string, 100)
 	for i := range 100 {
 		rel := fmt.Sprintf("gobatch/mod_%03d.go", i)
@@ -2411,9 +2278,7 @@ func BenchmarkReadSmartLargeFiles(b *testing.B) {
 		for f := range 40 {
 			fmt.Fprintf(&gb, "func Mod%03dFn%02d(a, b int) int {\n\tx := a + %d\n\ty := b + %d\n\tif x > y {\n\t\treturn x - y\n\t}\n\treturn y - x\n}\n\n", i, f, i+f, f*2)
 		}
-		if err := os.WriteFile(filepath.Join(dir, rel), []byte(gb.String()), 0644); err != nil {
-			b.Fatal(err)
-		}
+		mustWriteFile(b, filepath.Join(dir, rel), gb.String())
 	}
 
 	runBench := func(b *testing.B, paths []string, opts readSmartOptions) {

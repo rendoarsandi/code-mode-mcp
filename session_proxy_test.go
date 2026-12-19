@@ -4,7 +4,6 @@ import (
 	"archive/zip"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -35,22 +34,8 @@ func createTestZip(t *testing.T, zipPath string, files map[string]string) {
 
 func initTestGitRepo(t *testing.T, dir, filename, content, commitMsg string) {
 	t.Helper()
-	if err := os.WriteFile(filepath.Join(dir, filename), []byte(content), 0644); err != nil {
-		t.Fatalf("write git file: %v", err)
-	}
-	run := func(args ...string) {
-		cmd := exec.Command("git", args...)
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(),
-			"GIT_AUTHOR_NAME=Test",
-			"GIT_AUTHOR_EMAIL=test@example.com",
-			"GIT_COMMITTER_NAME=Test",
-			"GIT_COMMITTER_EMAIL=test@example.com",
-		)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
-		}
-	}
+	mustWriteFile(t, filepath.Join(dir, filename), content)
+	run := func(args ...string) { t.Helper(); runGitHelper(t, dir, args...) }
 	run("init")
 	run("add", filename)
 	run("commit", "-m", commitMsg)
@@ -278,7 +263,6 @@ func TestAllowShellFalseBlocksShJobsAndShWait(t *testing.T) {
 	dirA := t.TempDir()
 	dirB := t.TempDir()
 	allowTrue := true
-	allowFalse := false
 	const marker = "marker-job-output-9f2a"
 
 	// Invocation 1: spawn a background shell job in dirA with allowShell=true.
@@ -315,16 +299,12 @@ func TestAllowShellFalseBlocksShJobsAndShWait(t *testing.T) {
 	})
 
 	// Invocation 2: allowShell=false in dirB must block both sh.jobs() and sh.wait().
-	r2 := runCodeExec(ExecRequest{
-		Cwd:        dirB,
-		AllowShell: &allowFalse,
-		Code: `
+	r2 := execNoShell(dirB, `
 			var out = {};
 			try { out.jobs = sh.jobs(); } catch (e) { out.jobsErr = String(e); }
-			try { out.wait = sh.wait(` + jobIDStr + `, 2000); } catch (e) { out.waitErr = String(e); }
+			try { out.wait = sh.wait(`+jobIDStr+`, 2000); } catch (e) { out.waitErr = String(e); }
 			out;
-		`,
-	})
+		`)
 	if r2.Error != "" {
 		t.Fatalf("allowShell=false invocation failed: %s", r2.Error)
 	}
@@ -562,9 +542,7 @@ func TestSandboxHolderFailsClosedOutsideInvocation(t *testing.T) {
 
 func TestPersistentCodeReadIsolationAcrossTurnsAndSharedSessionID(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "note.txt"), []byte("read-only-check\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(dir, "note.txt"), "read-only-check\n")
 	sid := "shared-ro-rw-" + t.Name()
 	allowTrue := true
 
@@ -823,9 +801,7 @@ func TestPersistentCodeExecToggleAllowShell(t *testing.T) {
 
 func BenchmarkPersistentSessionCodeRead(b *testing.B) {
 	dir := b.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "sample.txt"), []byte("hello persistent session\n"), 0644); err != nil {
-		b.Fatal(err)
-	}
+	mustWriteFile(b, filepath.Join(dir, "sample.txt"), "hello persistent session\n")
 	sid := "bench-persistent-code-read"
 	// Warm up turn 1 so the benchmark measures reused persistent session turns.
 	warm := runCodeExec(ExecRequest{

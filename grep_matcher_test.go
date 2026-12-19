@@ -483,12 +483,8 @@ func TestGrepToolsEndToEndEquivalence(t *testing.T) {
 	}
 	for rel, content := range files {
 		full := filepath.Join(dir, rel)
-		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(full, []byte(content), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, filepath.Dir(full))
+		mustWriteFile(t, full, content)
 	}
 
 	// Build a zip containing the same files for zip.grep testing.

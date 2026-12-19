@@ -412,18 +412,14 @@ func TestSandboxWriteRejectsFIFO(t *testing.T) {
 func TestCommitStagedFIFOSwapDoesNotHang(t *testing.T) {
 	base := t.TempDir()
 	wsDir := filepath.Join(base, "ws")
-	if err := os.MkdirAll(wsDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, wsDir)
 	stagedFIFO := filepath.Join(base, "staged.fifo")
 	if err := syscall.Mkfifo(stagedFIFO, 0o600); err != nil {
 		t.Skipf("mkfifo not supported: %v", err)
 	}
 
 	targetPath := filepath.Join(wsDir, "target_fifo.txt")
-	if err := os.WriteFile(targetPath, []byte("initial\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, targetPath, "initial\n")
 	pad0Path := filepath.Join(wsDir, "pad_000.txt")
 
 	stopSwap := make(chan struct{})

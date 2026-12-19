@@ -18,9 +18,7 @@ import (
 func TestStdioFastPathAndReadDoNotBlockBehindSlowExec(t *testing.T) {
 	t.Cleanup(func() { setServerDefaultCwd("") })
 	tmp := t.TempDir()
-	if err := os.WriteFile(filepath.Join(tmp, "note.txt"), []byte("fast-read-ok\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(tmp, "note.txt"), "fast-read-ok\n")
 
 	inR, inW, err := os.Pipe()
 	if err != nil {
@@ -228,9 +226,7 @@ func TestStdioBatchConcurrentExec(t *testing.T) {
 func TestStdioConcurrentWriterSafety(t *testing.T) {
 	t.Cleanup(func() { setServerDefaultCwd("") })
 	tmp := t.TempDir()
-	if err := os.WriteFile(filepath.Join(tmp, "f.txt"), []byte("payload\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(tmp, "f.txt"), "payload\n")
 
 	var reqs []string
 	for id := 1; id <= 32; id++ {
@@ -432,9 +428,7 @@ func TestResolveStdioWorkers(t *testing.T) {
 
 func BenchmarkStdioHOLPingAndRead(b *testing.B) {
 	tmp := b.TempDir()
-	if err := os.WriteFile(filepath.Join(tmp, "hello.txt"), []byte("hello world\n"), 0644); err != nil {
-		b.Fatal(err)
-	}
+	mustWriteFile(b, filepath.Join(tmp, "hello.txt"), "hello world\n")
 	b.Cleanup(func() { setServerDefaultCwd("") })
 
 	var totalPingMs, totalReadMs float64

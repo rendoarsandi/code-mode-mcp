@@ -27,9 +27,7 @@ func TestGlobalGitValidationCacheBareGitMarkerInvalidation(t *testing.T) {
 		ws := t.TempDir()
 
 		headPath := filepath.Join(ws, "HEAD")
-		if err := os.WriteFile(headPath, []byte("ref: refs/heads/main\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, headPath, "ref: refs/heads/main\n")
 		ageFile(t, headPath)
 		ageFile(t, ws)
 
@@ -42,16 +40,10 @@ func TestGlobalGitValidationCacheBareGitMarkerInvalidation(t *testing.T) {
 			t.Fatalf("expected cache populated (puts=1, size=1), got puts=%d size=%d", puts, size)
 		}
 
-		if err := os.MkdirAll(filepath.Join(ws, "objects"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Join(ws, "refs", "heads"), 0755); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, filepath.Join(ws, "objects"))
+		mustMkdirAll(t, filepath.Join(ws, "refs", "heads"))
 		cfg := fmt.Sprintf("[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = %s\n", outside)
-		if err := os.WriteFile(filepath.Join(ws, "config"), []byte(cfg), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(ws, "config"), cfg)
 
 		s2 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
 		_, err := s2.getValidatedGitConfigOverrides(ws)
@@ -72,9 +64,7 @@ func TestGlobalGitValidationCacheBareGitMarkerInvalidation(t *testing.T) {
 		ws := t.TempDir()
 
 		headPath := filepath.Join(ws, "HEAD")
-		if err := os.WriteFile(headPath, []byte("ref: refs/heads/main\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, headPath, "ref: refs/heads/main\n")
 		ageFile(t, headPath)
 		ageFile(t, ws)
 
@@ -88,19 +78,11 @@ func TestGlobalGitValidationCacheBareGitMarkerInvalidation(t *testing.T) {
 		}
 
 		commonDir := filepath.Join(ws, "common-git")
-		if err := os.MkdirAll(filepath.Join(commonDir, "objects"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Join(commonDir, "refs", "heads"), 0755); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, filepath.Join(commonDir, "objects"))
+		mustMkdirAll(t, filepath.Join(commonDir, "refs", "heads"))
 		cfg := fmt.Sprintf("[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = %s\n", outside)
-		if err := os.WriteFile(filepath.Join(commonDir, "config"), []byte(cfg), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(ws, "commondir"), []byte("common-git\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(commonDir, "config"), cfg)
+		mustWriteFile(t, filepath.Join(ws, "commondir"), "common-git\n")
 
 		s2 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
 		_, err := s2.getValidatedGitConfigOverrides(ws)
@@ -132,75 +114,45 @@ func TestGlobalGitValidationCacheBareGitMarkerInvalidation(t *testing.T) {
 			{
 				name: "dangling_HEAD_symlink",
 				setup: func(t *testing.T, ws, outside string) {
-					if err := os.Symlink(filepath.Join(ws, "head-target"), filepath.Join(ws, "HEAD")); err != nil {
-						t.Fatal(err)
-					}
-					if err := os.MkdirAll(filepath.Join(ws, "objects"), 0755); err != nil {
-						t.Fatal(err)
-					}
-					if err := os.MkdirAll(filepath.Join(ws, "refs", "heads"), 0755); err != nil {
-						t.Fatal(err)
-					}
+					mustSymlink(t, filepath.Join(ws, "head-target"), filepath.Join(ws, "HEAD"))
+					mustMkdirAll(t, filepath.Join(ws, "objects"))
+					mustMkdirAll(t, filepath.Join(ws, "refs", "heads"))
 					cfg := fmt.Sprintf("[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = %s\n", outside)
-					if err := os.WriteFile(filepath.Join(ws, "config"), []byte(cfg), 0644); err != nil {
-						t.Fatal(err)
-					}
+					mustWriteFile(t, filepath.Join(ws, "config"), cfg)
 				},
 				mutate: func(t *testing.T, ws, _ string) {
-					if err := os.WriteFile(filepath.Join(ws, "head-target"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
-						t.Fatal(err)
-					}
+					mustWriteFile(t, filepath.Join(ws, "head-target"), "ref: refs/heads/main\n")
 				},
 			},
 			{
 				name: "dangling_objects_symlink",
 				setup: func(t *testing.T, ws, outside string) {
 					headPath := filepath.Join(ws, "HEAD")
-					if err := os.WriteFile(headPath, []byte("ref: refs/heads/main\n"), 0644); err != nil {
-						t.Fatal(err)
-					}
+					mustWriteFile(t, headPath, "ref: refs/heads/main\n")
 					ageFile(t, headPath)
-					if err := os.Symlink(filepath.Join(ws, "objects-target"), filepath.Join(ws, "objects")); err != nil {
-						t.Fatal(err)
-					}
-					if err := os.MkdirAll(filepath.Join(ws, "refs", "heads"), 0755); err != nil {
-						t.Fatal(err)
-					}
+					mustSymlink(t, filepath.Join(ws, "objects-target"), filepath.Join(ws, "objects"))
+					mustMkdirAll(t, filepath.Join(ws, "refs", "heads"))
 					cfg := fmt.Sprintf("[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = %s\n", outside)
-					if err := os.WriteFile(filepath.Join(ws, "config"), []byte(cfg), 0644); err != nil {
-						t.Fatal(err)
-					}
+					mustWriteFile(t, filepath.Join(ws, "config"), cfg)
 				},
 				mutate: func(t *testing.T, ws, _ string) {
-					if err := os.MkdirAll(filepath.Join(ws, "objects-target"), 0755); err != nil {
-						t.Fatal(err)
-					}
+					mustMkdirAll(t, filepath.Join(ws, "objects-target"))
 				},
 			},
 			{
 				name: "dangling_commondir_symlink",
 				setup: func(t *testing.T, ws, outside string) {
 					headPath := filepath.Join(ws, "HEAD")
-					if err := os.WriteFile(headPath, []byte("ref: refs/heads/main\n"), 0644); err != nil {
-						t.Fatal(err)
-					}
+					mustWriteFile(t, headPath, "ref: refs/heads/main\n")
 					ageFile(t, headPath)
-					if err := os.Symlink(filepath.Join(ws, "commondir-target"), filepath.Join(ws, "commondir")); err != nil {
-						t.Fatal(err)
-					}
+					mustSymlink(t, filepath.Join(ws, "commondir-target"), filepath.Join(ws, "commondir"))
 					commonDir := filepath.Join(ws, "common-git")
-					if err := os.MkdirAll(filepath.Join(commonDir, "objects"), 0755); err != nil {
-						t.Fatal(err)
-					}
+					mustMkdirAll(t, filepath.Join(commonDir, "objects"))
 					cfg := fmt.Sprintf("[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = %s\n", outside)
-					if err := os.WriteFile(filepath.Join(commonDir, "config"), []byte(cfg), 0644); err != nil {
-						t.Fatal(err)
-					}
+					mustWriteFile(t, filepath.Join(commonDir, "config"), cfg)
 				},
 				mutate: func(t *testing.T, ws, _ string) {
-					if err := os.WriteFile(filepath.Join(ws, "commondir-target"), []byte("common-git\n"), 0644); err != nil {
-						t.Fatal(err)
-					}
+					mustWriteFile(t, filepath.Join(ws, "commondir-target"), "common-git\n")
 				},
 			},
 		} {
@@ -235,9 +187,7 @@ func TestGlobalGitValidationCacheBareGitMarkerInvalidation(t *testing.T) {
 	t.Run("maxPaths_overflow_fails_closed", func(t *testing.T) {
 		ws := t.TempDir()
 		headPath := filepath.Join(ws, "HEAD")
-		if err := os.WriteFile(headPath, []byte("ref: refs/heads/main\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, headPath, "ref: refs/heads/main\n")
 		ageFile(t, headPath)
 
 		// .git (absent) + HEAD + objects + commondir = 4 entries; cap at 2 to force overflow.
@@ -269,15 +219,9 @@ func TestGlobalGitValidationCacheBareGitMarkerInvalidation(t *testing.T) {
 
 	t.Run("directory_head_skips_extra_markers", func(t *testing.T) {
 		ws := t.TempDir()
-		if err := os.MkdirAll(filepath.Join(ws, "HEAD"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Join(ws, "objects"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(filepath.Join(ws, "missing-commondir"), filepath.Join(ws, "commondir")); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, filepath.Join(ws, "HEAD"))
+		mustMkdirAll(t, filepath.Join(ws, "objects"))
+		mustSymlink(t, filepath.Join(ws, "missing-commondir"), filepath.Join(ws, "commondir"))
 
 		fp := newGitValidationFingerprint(16)
 		if _, err := resolveContainedGitDirsWithFingerprint(context.Background(), ws, ws, nil, fp); err != nil {
@@ -305,9 +249,7 @@ func TestGlobalGitValidationCacheBareGitMarkerInvalidation(t *testing.T) {
 			{
 				name: "objects_dir_present",
 				setup: func(t *testing.T, ws string) {
-					if err := os.MkdirAll(filepath.Join(ws, "objects"), 0755); err != nil {
-						t.Fatal(err)
-					}
+					mustMkdirAll(t, filepath.Join(ws, "objects"))
 					ageFile(t, filepath.Join(ws, "objects"))
 				},
 			},
@@ -315,9 +257,7 @@ func TestGlobalGitValidationCacheBareGitMarkerInvalidation(t *testing.T) {
 				name: "commondir_file_present",
 				setup: func(t *testing.T, ws string) {
 					cdPath := filepath.Join(ws, "commondir")
-					if err := os.WriteFile(cdPath, []byte("common-git\n"), 0644); err != nil {
-						t.Fatal(err)
-					}
+					mustWriteFile(t, cdPath, "common-git\n")
 					ageFile(t, cdPath)
 				},
 			},
@@ -325,9 +265,7 @@ func TestGlobalGitValidationCacheBareGitMarkerInvalidation(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				ws := t.TempDir()
 				headPath := filepath.Join(ws, "HEAD")
-				if err := os.WriteFile(headPath, []byte("ref: refs/heads/main\n"), 0644); err != nil {
-					t.Fatal(err)
-				}
+				mustWriteFile(t, headPath, "ref: refs/heads/main\n")
 				ageFile(t, headPath)
 				tc.setup(t, ws)
 

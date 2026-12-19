@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -701,12 +700,8 @@ func TestNetDiffCacheHitInvalidationAndBudgetReset(t *testing.T) {
 			p2 := filepath.Join(dir, "two.txt")
 			orig1 := "l1\nl2\nl3\nl4\nl5\n"
 			orig2 := "a1\na2\na3\na4\na5\n"
-			if err := os.WriteFile(p1, []byte(orig1), 0644); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(p2, []byte(orig2), 0644); err != nil {
-				t.Fatal(err)
-			}
+			mustWriteFile(t, p1, orig1)
+			mustWriteFile(t, p2, orig2)
 
 			res := runCodeExec(ExecRequest{
 				Cwd:      dir,
@@ -743,9 +738,7 @@ func TestNetDiffCacheHitInvalidationAndBudgetReset(t *testing.T) {
 	t.Run("multi_edit_same_file", func(t *testing.T) {
 		dir := t.TempDir()
 		orig := "line1\nline2\nline3\nline4\n"
-		if err := os.WriteFile(filepath.Join(dir, "multi.txt"), []byte(orig), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(dir, "multi.txt"), orig)
 		res := runCodeExec(ExecRequest{
 			Cwd:      dir,
 			DiffMode: "auto",
@@ -769,9 +762,7 @@ func TestNetDiffCacheHitInvalidationAndBudgetReset(t *testing.T) {
 	t.Run("external_shell_write_invalidates_cache", func(t *testing.T) {
 		dir := t.TempDir()
 		orig := "alpha\nbeta\ngamma\n"
-		if err := os.WriteFile(filepath.Join(dir, "ext.txt"), []byte(orig), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(dir, "ext.txt"), orig)
 		atomicFalse := false
 		allowShellTrue := true
 		res := runCodeExec(ExecRequest{
@@ -801,9 +792,7 @@ func TestNetDiffCacheHitInvalidationAndBudgetReset(t *testing.T) {
 		abs := filepath.Join(dir, "small.txt")
 		orig := "one\ntwo\nthree\n"
 		updated := "one\nTWO\nthree\n"
-		if err := os.WriteFile(abs, []byte(orig), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, abs, orig)
 		sb := &sandbox{
 			root:            dir,
 			realRoot:        dir,
@@ -840,9 +829,7 @@ func TestNetDiffCacheHitInvalidationAndBudgetReset(t *testing.T) {
 	t.Run("revertAll_clears_cache", func(t *testing.T) {
 		dir := t.TempDir()
 		abs := filepath.Join(dir, "rev.txt")
-		if err := os.WriteFile(abs, []byte("a\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, abs, "a\n")
 		sb := &sandbox{
 			root:            dir,
 			realRoot:        dir,
@@ -874,9 +861,7 @@ func TestNetDiffCacheHitInvalidationAndBudgetReset(t *testing.T) {
 		var js strings.Builder
 		for i := range 22 {
 			name := fmt.Sprintf("f%02d.txt", i)
-			if err := os.WriteFile(filepath.Join(dir, name), []byte("old\n"), 0644); err != nil {
-				t.Fatal(err)
-			}
+			mustWriteFile(t, filepath.Join(dir, name), "old\n")
 			fmt.Fprintf(&js, "fs.edit(%q, 'old', 'new');\n", name)
 		}
 		res := runCodeExec(ExecRequest{
@@ -1125,14 +1110,10 @@ func BenchmarkRunCodeExec_FsEdit_LargeRewrite(b *testing.B) {
 	oldText, newText := makeRewritePair(2000)
 	dir := b.TempDir()
 	target := filepath.Join(dir, "big.txt")
-	if err := os.WriteFile(target, []byte(oldText), 0644); err != nil {
-		b.Fatal(err)
-	}
+	mustWriteFile(b, target, oldText)
 	// Stage replacement in a sibling file so JS code stays small and does not dominate parsing.
 	repFile := filepath.Join(dir, "replacement.txt")
-	if err := os.WriteFile(repFile, []byte(newText), 0644); err != nil {
-		b.Fatal(err)
-	}
+	mustWriteFile(b, repFile, newText)
 	code := `
 		const oldText = fs.read("big.txt");
 		const newText = fs.read("replacement.txt");
@@ -1161,12 +1142,8 @@ func TestFsEditAndEditLinesLazyDiffProperty(t *testing.T) {
 	for _, mode := range modes {
 		t.Run("mode_"+mode, func(t *testing.T) {
 			dir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte(orig1), 0644); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(dir, "b.txt"), []byte(orig2), 0644); err != nil {
-				t.Fatal(err)
-			}
+			mustWriteFile(t, filepath.Join(dir, "a.txt"), orig1)
+			mustWriteFile(t, filepath.Join(dir, "b.txt"), orig2)
 			allowShell := false
 			res := runCodeExec(ExecRequest{
 				Cwd:        dir,

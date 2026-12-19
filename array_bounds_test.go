@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"math"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -101,9 +100,7 @@ func TestExtractStringSliceContextCanceled(t *testing.T) {
 func TestCodeReadBoundedArrays(t *testing.T) {
 	dir := t.TempDir()
 	sample := "package sample\n\nfunc Alpha() int { return 1 }\nfunc Beta() int { return 2 }\n"
-	if err := os.WriteFile(filepath.Join(dir, "sample.go"), []byte(sample), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(dir, "sample.go"), sample)
 
 	allowFalse := false
 
@@ -194,9 +191,7 @@ func TestCodeReadBoundedArrays(t *testing.T) {
 
 func TestCodeExecBoundedArraysAndRecursion(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "sample.txt"), []byte("hello world\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(dir, "sample.txt"), "hello world\n")
 
 	allowFalse := false
 	allowTrue := true

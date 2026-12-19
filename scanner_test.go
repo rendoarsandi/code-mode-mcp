@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -22,9 +21,7 @@ func makeLargeGoRepo(tb testing.TB, numFiles int) string {
 	tb.Helper()
 	root := tb.TempDir()
 	pkgDir := filepath.Join(root, "pkg")
-	if err := os.MkdirAll(pkgDir, 0755); err != nil {
-		tb.Fatal(err)
-	}
+	mustMkdirAll(tb, pkgDir)
 	var pad strings.Builder
 	for i := range 160 {
 		fmt.Fprintf(&pad, "\t// padding comment line %03d to simulate realistic source file size in benchmark\n", i)
@@ -49,9 +46,7 @@ func CommonSymbol(x int) int {
 }
 `, i, i, padding, i, i)
 		p := filepath.Join(pkgDir, fmt.Sprintf("f%04d.go", i))
-		if err := os.WriteFile(p, []byte(content), 0644); err != nil {
-			tb.Fatal(err)
-		}
+		mustWriteFile(tb, p, content)
 	}
 	return root
 }
@@ -181,9 +176,7 @@ func TestWaveScannerLineAnchors(t *testing.T) {
 		"}",
 		"",
 	}, "\n")
-	if err := os.WriteFile(filepath.Join(root, "demo.go"), []byte(src), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(root, "demo.go"), src)
 
 	res := runCodeExec(ExecRequest{
 		Cwd: root,
@@ -255,14 +248,10 @@ func TestWaveScannerSkippedLargeFiles(t *testing.T) {
 	for i := range large {
 		large[i] = 'a'
 	}
-	if err := os.WriteFile(filepath.Join(root, "00_large.txt"), large, 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteBytes(t, filepath.Join(root, "00_large.txt"), large)
 	for i := 1; i <= 10; i++ {
 		name := fmt.Sprintf("%02d_small.txt", i)
-		if err := os.WriteFile(filepath.Join(root, name), []byte("NEEDLE_HIT\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(root, name), "NEEDLE_HIT\n")
 	}
 
 	res := runCodeExec(ExecRequest{
@@ -345,9 +334,7 @@ func TestWaveScannerPerFileEarlyBreak(t *testing.T) {
 	for i := range 40 {
 		fmt.Fprintf(&b, "func Caller_%02d() {\n\tTarget()\n}\n\n", i)
 	}
-	if err := os.WriteFile(filepath.Join(root, "many.go"), []byte(b.String()), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(root, "many.go"), b.String())
 
 	res := runCodeExec(ExecRequest{
 		Cwd: root,
@@ -428,9 +415,7 @@ func makeMultiHitGoRepo(tb testing.TB, numFiles, hitsPerFn int) string {
 	tb.Helper()
 	root := tb.TempDir()
 	pkgDir := filepath.Join(root, "pkg")
-	if err := os.MkdirAll(pkgDir, 0755); err != nil {
-		tb.Fatal(err)
-	}
+	mustMkdirAll(tb, pkgDir)
 
 	var body strings.Builder
 	for h := range hitsPerFn {
@@ -457,9 +442,7 @@ func MultiCallerB_%04d(x int) int {
 }
 `, i, fnBody, i, fnBody)
 		p := filepath.Join(pkgDir, fmt.Sprintf("m%04d.go", i))
-		if err := os.WriteFile(p, []byte(content), 0644); err != nil {
-			tb.Fatal(err)
-		}
+		mustWriteFile(tb, p, content)
 	}
 	return root
 }
@@ -532,9 +515,7 @@ func TestExtractFunctionAtMetaEquivalenceAndGuards(t *testing.T) {
 func TestDeferredFormattingEquivalenceCallersAndGrepFn(t *testing.T) {
 	root := t.TempDir()
 	topSrc := "const initVal = 1;\nTarget(initVal); // TOP_HIT_1\n"
-	if err := os.WriteFile(filepath.Join(root, "a_top.js"), []byte(topSrc), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(root, "a_top.js"), topSrc)
 
 	var b strings.Builder
 	b.WriteString("package demo\n\n")
@@ -558,9 +539,7 @@ func TestDeferredFormattingEquivalenceCallersAndGrepFn(t *testing.T) {
 	b.WriteString("}\n")
 
 	src := b.String()
-	if err := os.WriteFile(filepath.Join(root, "b_demo.go"), []byte(src), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(root, "b_demo.go"), src)
 	topLines := strings.Split(topSrc, "\n")
 	topSyms := extractSymbolsFromLines("a_top.js", topLines)
 	lines := strings.Split(src, "\n")
@@ -726,17 +705,13 @@ func TestScanEntriesParallel_SymlinksLargeFilesStagedAndQuota(t *testing.T) {
 	smallFiles := []string{"a.go", "b.go", "c.go", "d.go", "e.go"}
 	for _, name := range smallFiles {
 		p := filepath.Join(realRoot, name)
-		if err := os.WriteFile(p, []byte("package p // "+name+"\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, p, "package p // "+name+"\n")
 	}
 
 	// File > 256 KiB (triggers scratch cap reset) but <= 2 MiB (must still be scanned).
 	midPath := filepath.Join(realRoot, "mid.go")
 	midData := bytes.Repeat([]byte("m"), 300*1024)
-	if err := os.WriteFile(midPath, midData, 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteBytes(t, midPath, midData)
 
 	// File > 2 MiB on disk (must be skipped and increment skippedLarge).
 	largePath := filepath.Join(realRoot, "large.go")
@@ -744,9 +719,7 @@ func TestScanEntriesParallel_SymlinksLargeFilesStagedAndQuota(t *testing.T) {
 
 	// Subdirectory (must be skipped).
 	subDir := filepath.Join(realRoot, "subdir")
-	if err := os.MkdirAll(subDir, 0755); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, subDir)
 
 	// Symlink (must be rejected by O_NOFOLLOW when passed directly as verified abs).
 	linkPath := filepath.Join(realRoot, "sym.go")
@@ -848,12 +821,8 @@ func TestReadDiskFileBoundedInto_ReuseLargeAndFIFO(t *testing.T) {
 
 	p1 := filepath.Join(dir, "f1.txt")
 	p2 := filepath.Join(dir, "f2.txt")
-	if err := os.WriteFile(p1, []byte("hello world"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(p2, []byte("short"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, p1, "hello world")
+	mustWriteFile(t, p2, "short")
 
 	// Reuse dst buffer without reallocating when capacity is sufficient.
 	scratch := make([]byte, 0, 64)
@@ -904,9 +873,7 @@ func TestReadDiskFileBoundedInto_ReuseLargeAndFIFO(t *testing.T) {
 func TestCallersEquivalenceAndEdgeCases(t *testing.T) {
 	root := t.TempDir()
 	pkgDir := filepath.Join(root, "pkg")
-	if err := os.MkdirAll(pkgDir, 0755); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, pkgDir)
 
 	longArg := strings.Repeat("a", 180)
 	files := map[string]string{
@@ -952,9 +919,7 @@ func LongLineCaller(x int) int {
 
 	for rel, content := range files {
 		full := filepath.Join(root, rel)
-		if err := os.WriteFile(full, []byte(content), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, full, content)
 	}
 
 	res := runCodeExec(ExecRequest{
@@ -1065,9 +1030,7 @@ func makeDecoyCallersGoRepo(tb testing.TB, numFiles int) string {
 	tb.Helper()
 	root := tb.TempDir()
 	pkgDir := filepath.Join(root, "pkg")
-	if err := os.MkdirAll(pkgDir, 0755); err != nil {
-		tb.Fatal(err)
-	}
+	mustMkdirAll(tb, pkgDir)
 	var body strings.Builder
 	for i := range 120 {
 		fmt.Fprintf(&body, "\t// Target comment mention %03d and ordinary padding text for benchmark\n", i)
@@ -1078,9 +1041,7 @@ func makeDecoyCallersGoRepo(tb testing.TB, numFiles int) string {
 	for i := range numFiles {
 		content := fmt.Sprintf("package pkg\n\nfunc DecoyWork_%04d(x int) int {\n\tv := 0\n%s\treturn v\n}\n", i, bodyText)
 		p := filepath.Join(pkgDir, fmt.Sprintf("decoy_%04d.go", i))
-		if err := os.WriteFile(p, []byte(content), 0644); err != nil {
-			tb.Fatal(err)
-		}
+		mustWriteFile(tb, p, content)
 	}
 	return root
 }
@@ -1111,35 +1072,25 @@ func TestReadDiskFileForScanInto(t *testing.T) {
 	earlyNul := bytes.Repeat([]byte("A"), 1<<20)
 	earlyNul[16] = 0x00
 	earlyNulPath := filepath.Join(dir, "early_nul.bin")
-	if err := os.WriteFile(earlyNulPath, earlyNul, 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteBytes(t, earlyNulPath, earlyNul)
 
 	lateNul := bytes.Repeat([]byte("B"), 1<<20)
 	lateNul[20*1024] = 0x00
 	lateNulPath := filepath.Join(dir, "late_nul.bin")
-	if err := os.WriteFile(lateNulPath, lateNul, 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteBytes(t, lateNulPath, lateNul)
 
 	textData := bytes.Repeat([]byte("hello world line\n"), 200)
 	textPath := filepath.Join(dir, "text.go")
-	if err := os.WriteFile(textPath, textData, 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteBytes(t, textPath, textData)
 
 	emptyPath := filepath.Join(dir, "empty.txt")
-	if err := os.WriteFile(emptyPath, nil, 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteBytes(t, emptyPath, nil)
 
 	oversizedPath := filepath.Join(dir, "oversized.bin")
 	createSparseFile(t, oversizedPath, maxScanFileBytes+4096)
 
 	exactPath := filepath.Join(dir, "exact_128.txt")
-	if err := os.WriteFile(exactPath, bytes.Repeat([]byte("C"), 128), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteBytes(t, exactPath, bytes.Repeat([]byte("C"), 128))
 
 	newSB := func() *sandbox {
 		return &sandbox{
@@ -1292,9 +1243,7 @@ func TestWorkspaceSearch_80BinaryFilesBeforeGoFiles(t *testing.T) {
 	copy(binPayload[64:], []byte("UNIQUE_MATCH_TOKEN TargetSymbol CommonTarget"))
 	for i := range 80 {
 		p := filepath.Join(root, fmt.Sprintf("00_asset_%02d.bin", i))
-		if err := os.WriteFile(p, binPayload, 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteBytes(t, p, binPayload)
 	}
 
 	for i := range 10 {
@@ -1306,9 +1255,7 @@ func TargetSymbol_%02d(x int) int {
 }
 `, i, i, i)
 		p := filepath.Join(root, fmt.Sprintf("zz_src_%02d.go", i))
-		if err := os.WriteFile(p, []byte(src), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, p, src)
 	}
 
 	res := runCodeExec(ExecRequest{
@@ -1403,9 +1350,7 @@ func TestWorkspaceSearch_QuotaExhaustionPropagatesError(t *testing.T) {
 	}
 	for i := range 35 {
 		p := filepath.Join(root, fmt.Sprintf("text_%02d.go", i))
-		if err := os.WriteFile(p, chunk, 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteBytes(t, p, chunk)
 	}
 
 	cases := []struct {
@@ -1442,9 +1387,7 @@ func makeMixedBinaryAndTextFixture(tb testing.TB, numBinaries, numGoFiles int) s
 	}
 	for i := range numBinaries {
 		p := filepath.Join(root, fmt.Sprintf("assets_bin_%02d.bin", i))
-		if err := os.WriteFile(p, binData, 0644); err != nil {
-			tb.Fatal(err)
-		}
+		mustWriteBytes(tb, p, binData)
 	}
 
 	var body strings.Builder
@@ -1456,9 +1399,7 @@ func makeMixedBinaryAndTextFixture(tb testing.TB, numBinaries, numGoFiles int) s
 	for i := range numGoFiles {
 		src := fmt.Sprintf("package pkg\n\nfunc BenchTarget_%02d(x int) int {\n\t// MIXED_BENCH_NEEDLE_%02d\n%s\treturn x + %d\n}\n", i, i, pad, i)
 		p := filepath.Join(root, fmt.Sprintf("src_%02d.go", i))
-		if err := os.WriteFile(p, []byte(src), 0644); err != nil {
-			tb.Fatal(err)
-		}
+		mustWriteFile(tb, p, src)
 	}
 	return root
 }

@@ -24,27 +24,15 @@ func TestRunCodeExecWorkspaceContainment(t *testing.T) {
 	sub := filepath.Join(allowed, "sub")
 	outside := filepath.Join(parent, "outside")
 	for _, d := range []string{allowed, sub, outside} {
-		if err := os.MkdirAll(d, 0755); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, d)
 	}
-	if err := os.WriteFile(filepath.Join(allowed, "f.txt"), []byte("root"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(sub, "f.txt"), []byte("sub"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(outside, "f.txt"), []byte("outside"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(allowed, "f.txt"), "root")
+	mustWriteFile(t, filepath.Join(sub, "f.txt"), "sub")
+	mustWriteFile(t, filepath.Join(outside, "f.txt"), "outside")
 	symlinkOutside := filepath.Join(allowed, "link-out")
-	if err := os.Symlink(outside, symlinkOutside); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, outside, symlinkOutside)
 	symlinkInside := filepath.Join(allowed, "link-sub")
-	if err := os.Symlink(sub, symlinkInside); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, sub, symlinkInside)
 
 	traversal := filepath.Join(allowed, "..", "outside")
 
@@ -122,16 +110,10 @@ func TestRunCodeExecSessionCwdContainment(t *testing.T) {
 	sub := filepath.Join(allowed, "sub")
 	outside := filepath.Join(parent, "outside")
 	for _, d := range []string{allowed, sub, outside} {
-		if err := os.MkdirAll(d, 0755); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, d)
 	}
-	if err := os.WriteFile(filepath.Join(sub, "f.txt"), []byte("sub"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(outside, "f.txt"), []byte("outside"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(sub, "f.txt"), "sub")
+	mustWriteFile(t, filepath.Join(outside, "f.txt"), "outside")
 
 	sid := "sess-containment-test"
 
@@ -195,12 +177,8 @@ func TestRunCodeExecUnconfinedBackwardCompat(t *testing.T) {
 
 	dir1 := t.TempDir()
 	dir2 := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir1, "f.txt"), []byte("one"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir2, "f.txt"), []byte("two"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(dir1, "f.txt"), "one")
+	mustWriteFile(t, filepath.Join(dir2, "f.txt"), "two")
 
 	r1 := runCodeExec(ExecRequest{Cwd: dir1, ReadOnly: true, Code: `fs.read("f.txt")`})
 	if r1.Error != "" || r1.Result != "one" {
@@ -223,26 +201,18 @@ func TestRunCodeExecGitCeilingContainment(t *testing.T) {
 	parentRepo := t.TempDir()
 	runGitHelper(t, parentRepo, "init")
 	const secretMarker = "SECRET_OUTSIDE_MARKER_12345"
-	if err := os.WriteFile(filepath.Join(parentRepo, "outside-marker.txt"), []byte(secretMarker+"\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(parentRepo, "outside-marker.txt"), secretMarker+"\n")
 	runGitHelper(t, parentRepo, "add", "outside-marker.txt")
 	runGitHelper(t, parentRepo, "commit", "-m", "Add outside marker")
 
 	allowed := filepath.Join(parentRepo, "allowed-workspace")
 	nested := filepath.Join(allowed, "nested")
-	if err := os.MkdirAll(nested, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(allowed, "inside.txt"), []byte("inside\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, nested)
+	mustWriteFile(t, filepath.Join(allowed, "inside.txt"), "inside\n")
 
 	linkParent := t.TempDir()
 	allowedLink := filepath.Join(linkParent, "workspace-link")
-	if err := os.Symlink(allowed, allowedLink); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, allowed, allowedLink)
 
 	// Inherited GIT_CEILING_DIRECTORIES must be stripped so it cannot weaken containment.
 	t.Setenv("GIT_CEILING_DIRECTORIES", filepath.Dir(parentRepo))
@@ -318,13 +288,9 @@ func TestRunCodeExecGitAllowedInsideWorkspaceRoot(t *testing.T) {
 	// Case 1: Repository rooted AT configuredRoot, queried from root and from a nested subdirectory.
 	workspaceRepo := t.TempDir()
 	runGitHelper(t, workspaceRepo, "init")
-	if err := os.WriteFile(filepath.Join(workspaceRepo, "inside.txt"), []byte("inside-content\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(workspaceRepo, "inside.txt"), "inside-content\n")
 	sub := filepath.Join(workspaceRepo, "sub", "dir")
-	if err := os.MkdirAll(sub, 0755); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, sub)
 	runGitHelper(t, workspaceRepo, "add", "inside.txt")
 	runGitHelper(t, workspaceRepo, "commit", "-m", "Initial inside commit")
 
@@ -366,13 +332,9 @@ func TestRunCodeExecGitAllowedInsideWorkspaceRoot(t *testing.T) {
 	// Case 2: Repository rooted INSIDE configuredRoot (nested repo).
 	outerWorkspace := t.TempDir()
 	childRepo := filepath.Join(outerWorkspace, "child-repo")
-	if err := os.MkdirAll(childRepo, 0755); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, childRepo)
 	runGitHelper(t, childRepo, "init")
-	if err := os.WriteFile(filepath.Join(childRepo, "child.txt"), []byte("child-content\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(childRepo, "child.txt"), "child-content\n")
 	runGitHelper(t, childRepo, "add", "child.txt")
 	runGitHelper(t, childRepo, "commit", "-m", "Child repo commit")
 
@@ -398,9 +360,7 @@ func TestFindGitConfigPathsAndGitSafeEnvCeiling(t *testing.T) {
 	nested := filepath.Join(allowed, "nested")
 	outside := filepath.Join(t.TempDir(), "other")
 	for _, d := range []string{nested, outside} {
-		if err := os.MkdirAll(d, 0755); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, d)
 	}
 
 	// Must not walk above allowed to find parentRepo/.git/config.
@@ -458,17 +418,11 @@ func TestRunCodeExecGitCoreWorktreeContainment(t *testing.T) {
 		wsDir = filepath.Join(base, "ws")
 		outsideDir = filepath.Join(base, "outside")
 		for _, d := range []string{wsDir, outsideDir} {
-			if err := os.MkdirAll(d, 0755); err != nil {
-				t.Fatal(err)
-			}
+			mustMkdirAll(t, d)
 		}
-		if err := os.WriteFile(filepath.Join(outsideDir, "canary.txt"), []byte(canarySecret+"\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(outsideDir, "canary.txt"), canarySecret+"\n")
 		runGitHelper(t, wsDir, "init")
-		if err := os.WriteFile(filepath.Join(wsDir, "canary.txt"), []byte(""), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(wsDir, "canary.txt"), "")
 		runGitHelper(t, wsDir, "add", "canary.txt")
 		runGitHelper(t, wsDir, "commit", "-m", "initial")
 		return wsDir, outsideDir
@@ -519,9 +473,7 @@ func TestRunCodeExecGitCoreWorktreeContainment(t *testing.T) {
 	t.Run("symlink_escaping_workspace_in_git_config", func(t *testing.T) {
 		wsDir, outsideDir := initWorkspaceRepo(t)
 		linkPath := filepath.Join(wsDir, "wt-link")
-		if err := os.Symlink(outsideDir, linkPath); err != nil {
-			t.Fatal(err)
-		}
+		mustSymlink(t, outsideDir, linkPath)
 		// Relative to wsDir/.git, ../wt-link resolves through symlink to outsideDir.
 		runGitHelper(t, wsDir, "config", "core.worktree", filepath.Join("..", "wt-link"))
 		assertRejected(t, wsDir, "core.worktree")
@@ -531,18 +483,14 @@ func TestRunCodeExecGitCoreWorktreeContainment(t *testing.T) {
 		wsDir, outsideDir := initWorkspaceRepo(t)
 		runGitHelper(t, wsDir, "config", "extensions.worktreeConfig", "true")
 		wtCfg := "[core]\n\tworktree = " + outsideDir + "\n"
-		if err := os.WriteFile(filepath.Join(wsDir, ".git", "config.worktree"), []byte(wtCfg), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(wsDir, ".git", "config.worktree"), wtCfg)
 		assertRejected(t, wsDir, "core.worktree")
 	})
 
 	t.Run("outside_in_include_path", func(t *testing.T) {
 		wsDir, outsideDir := initWorkspaceRepo(t)
 		incPath := filepath.Join(wsDir, ".git", "extra.cfg")
-		if err := os.WriteFile(incPath, []byte("[core]\n\tworktree = "+outsideDir+"\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, incPath, "[core]\n\tworktree = "+outsideDir+"\n")
 		runGitHelper(t, wsDir, "config", "include.path", "extra.cfg")
 		assertRejected(t, wsDir, "core.worktree")
 	})
@@ -550,9 +498,7 @@ func TestRunCodeExecGitCoreWorktreeContainment(t *testing.T) {
 	t.Run("outside_in_includeif_path", func(t *testing.T) {
 		wsDir, outsideDir := initWorkspaceRepo(t)
 		incPath := filepath.Join(wsDir, ".git", "cond.cfg")
-		if err := os.WriteFile(incPath, []byte("[core]\n\tworktree = "+outsideDir+"\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, incPath, "[core]\n\tworktree = "+outsideDir+"\n")
 		runGitHelper(t, wsDir, "config", "includeIf.gitdir:./.path", "cond.cfg")
 		assertRejected(t, wsDir, "core.worktree")
 	})
@@ -563,15 +509,9 @@ func TestRunCodeExecGitCoreWorktreeContainment(t *testing.T) {
 		canaryFile = filepath.Join(t.TempDir(), "filter-canary")
 		incPath = filepath.Join(wsDir, "inc.cfg")
 		incCfg := fmt.Sprintf("[core]\n\tworktree = %s\n[filter \"marker\"]\n\tclean = touch %q && cat\n\trequired = true\n", outsideDir, canaryFile)
-		if err := os.WriteFile(incPath, []byte(incCfg), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(wsDir, ".gitattributes"), []byte("* filter=marker\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(wsDir, "canary.txt"), []byte("modified-to-trigger-filter\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, incPath, incCfg)
+		mustWriteFile(t, filepath.Join(wsDir, ".gitattributes"), "* filter=marker\n")
+		mustWriteFile(t, filepath.Join(wsDir, "canary.txt"), "modified-to-trigger-filter\n")
 		curUser, err := user.Current()
 		if err != nil || curUser.Username == "" || curUser.HomeDir == "" {
 			t.Skipf("cannot determine current user/home for tilde-user test: %v", err)
@@ -608,9 +548,7 @@ func TestRunCodeExecGitCoreWorktreeContainment(t *testing.T) {
 	t.Run("tilde_user_in_nested_include_path", func(t *testing.T) {
 		wsDir, _, _, canaryFile, tildeUserPath := setupTildeFilterRepo(t)
 		outerPath := filepath.Join(wsDir, ".git", "outer.cfg")
-		if err := os.WriteFile(outerPath, []byte("[include]\n\tpath = "+tildeUserPath+"\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, outerPath, "[include]\n\tpath = "+tildeUserPath+"\n")
 		runGitHelper(t, wsDir, "config", "include.path", "outer.cfg")
 		assertRejected(t, wsDir, "unsupported tilde user expansion")
 		assertNoCanaryFile(t, canaryFile)
@@ -619,14 +557,9 @@ func TestRunCodeExecGitCoreWorktreeContainment(t *testing.T) {
 	t.Run("tilde_user_with_leading_whitespace_in_include_path", func(t *testing.T) {
 		wsDir, _, _, canaryFile, tildeUserPath := setupTildeFilterRepo(t)
 		cfgPath := filepath.Join(wsDir, ".git", "config")
-		cfgBytes, err := os.ReadFile(cfgPath)
-		if err != nil {
-			t.Fatal(err)
-		}
+		cfgBytes := mustReadFile(t, cfgPath)
 		extra := fmt.Sprintf("\n[include]\n\tpath = \" %s\"\n", tildeUserPath)
-		if err := os.WriteFile(cfgPath, append(cfgBytes, []byte(extra)...), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteBytes(t, cfgPath, append(cfgBytes, []byte(extra)...))
 		assertRejected(t, wsDir, "unsupported tilde user expansion")
 		assertNoCanaryFile(t, canaryFile)
 	})
@@ -659,15 +592,9 @@ func TestRunCodeExecGitCoreWorktreeContainment(t *testing.T) {
 		t.Setenv("HOME", wsDir)
 		canaryFile := filepath.Join(t.TempDir(), "tilde-valid-canary")
 		incCfg := fmt.Sprintf("[filter \"marker\"]\n\tclean = touch %q && cat\n\trequired = true\n", canaryFile)
-		if err := os.WriteFile(filepath.Join(wsDir, "in-ws.cfg"), []byte(incCfg), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(wsDir, ".gitattributes"), []byte("* filter=marker\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(wsDir, "canary.txt"), []byte("modified-in-ws\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(wsDir, "in-ws.cfg"), incCfg)
+		mustWriteFile(t, filepath.Join(wsDir, ".gitattributes"), "* filter=marker\n")
+		mustWriteFile(t, filepath.Join(wsDir, "canary.txt"), "modified-in-ws\n")
 		runGitHelper(t, wsDir, "config", "include.path", "~/in-ws.cfg")
 
 		for _, ro := range []bool{true, false} {
@@ -688,21 +615,15 @@ func TestRunCodeExecGitCoreWorktreeContainment(t *testing.T) {
 		outsideRepo := filepath.Join(base, "outside-repo")
 		wsDir := filepath.Join(base, "ws")
 		for _, d := range []string{outsideRepo, wsDir} {
-			if err := os.MkdirAll(d, 0755); err != nil {
-				t.Fatal(err)
-			}
+			mustMkdirAll(t, d)
 		}
 		runGitHelper(t, outsideRepo, "init")
-		if err := os.WriteFile(filepath.Join(outsideRepo, "canary.txt"), []byte(canarySecret+"\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(outsideRepo, "canary.txt"), canarySecret+"\n")
 		runGitHelper(t, outsideRepo, "add", "canary.txt")
 		runGitHelper(t, outsideRepo, "commit", "-m", "outside commit")
 
 		gitFileContent := "gitdir: " + filepath.Join(outsideRepo, ".git") + "\n"
-		if err := os.WriteFile(filepath.Join(wsDir, ".git"), []byte(gitFileContent), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(wsDir, ".git"), gitFileContent)
 		assertRejected(t, wsDir, "escapes workspace root")
 	})
 
@@ -711,32 +632,22 @@ func TestRunCodeExecGitCoreWorktreeContainment(t *testing.T) {
 		outsideRepo := filepath.Join(base, "outside-repo")
 		wsDir := filepath.Join(base, "ws")
 		for _, d := range []string{outsideRepo, wsDir} {
-			if err := os.MkdirAll(d, 0755); err != nil {
-				t.Fatal(err)
-			}
+			mustMkdirAll(t, d)
 		}
 		runGitHelper(t, outsideRepo, "init")
-		if err := os.WriteFile(filepath.Join(outsideRepo, "canary.txt"), []byte(canarySecret+"\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(outsideRepo, "canary.txt"), canarySecret+"\n")
 		runGitHelper(t, outsideRepo, "add", "canary.txt")
 		runGitHelper(t, outsideRepo, "commit", "-m", "outside commit")
 
-		if err := os.Symlink(filepath.Join(outsideRepo, ".git"), filepath.Join(wsDir, ".git")); err != nil {
-			t.Fatal(err)
-		}
+		mustSymlink(t, filepath.Join(outsideRepo, ".git"), filepath.Join(wsDir, ".git"))
 		assertRejected(t, wsDir, "escapes workspace root")
 	})
 
 	t.Run("valid_in_workspace_core_worktree_allowed", func(t *testing.T) {
 		wsDir, _ := initWorkspaceRepo(t)
 		inWt := filepath.Join(wsDir, "sub-worktree")
-		if err := os.MkdirAll(inWt, 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(inWt, "canary.txt"), []byte("in-workspace-change\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, inWt)
+		mustWriteFile(t, filepath.Join(inWt, "canary.txt"), "in-workspace-change\n")
 		// Relative to wsDir/.git, ../sub-worktree resolves to wsDir/sub-worktree (inside wsDir).
 		runGitHelper(t, wsDir, "config", "core.worktree", filepath.Join("..", "sub-worktree"))
 
@@ -780,19 +691,13 @@ func TestRunCodeExecGitCoreWorktreeContainment(t *testing.T) {
 		wsDir := t.TempDir()
 		mainRepo := filepath.Join(wsDir, "main")
 		wtDir := filepath.Join(wsDir, "linked-wt")
-		if err := os.MkdirAll(mainRepo, 0755); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, mainRepo)
 		runGitHelper(t, mainRepo, "init")
-		if err := os.WriteFile(filepath.Join(mainRepo, "file.txt"), []byte("v1\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(mainRepo, "file.txt"), "v1\n")
 		runGitHelper(t, mainRepo, "add", "file.txt")
 		runGitHelper(t, mainRepo, "commit", "-m", "init")
 		runGitHelper(t, mainRepo, "worktree", "add", "-b", "wt-branch", wtDir)
-		if err := os.WriteFile(filepath.Join(wtDir, "file.txt"), []byte("v2\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(wtDir, "file.txt"), "v2\n")
 
 		res := runCodeExec(ExecRequest{
 			ConfiguredRoot: wsDir,
@@ -818,25 +723,15 @@ func TestWritePathDirectAndInWorkspaceSymlink(t *testing.T) {
 	wsDir := filepath.Join(base, "ws")
 	outsideDir := filepath.Join(base, "outside")
 	for _, d := range []string{wsDir, outsideDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, d)
 	}
 	realFile := filepath.Join(wsDir, "real.txt")
-	if err := os.WriteFile(realFile, []byte("before\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(realFile, filepath.Join(wsDir, "in_ws_link.txt")); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, realFile, "before\n")
+	mustSymlink(t, realFile, filepath.Join(wsDir, "in_ws_link.txt"))
 	canaryPath := filepath.Join(outsideDir, "outside-canary.txt")
 	const origCanary = "ORIGINAL_OUTSIDE_CONTENT"
-	if err := os.WriteFile(canaryPath, []byte(origCanary), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(canaryPath, filepath.Join(wsDir, "escape_link.txt")); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, canaryPath, origCanary)
+	mustSymlink(t, canaryPath, filepath.Join(wsDir, "escape_link.txt"))
 
 	allowShell := false
 	atomic := false
@@ -882,22 +777,14 @@ func TestCommitStagedSymlinkSwapTOCTOU(t *testing.T) {
 		wsDir := filepath.Join(base, "ws")
 		outsideDir := filepath.Join(base, "outside")
 		for _, d := range []string{wsDir, outsideDir} {
-			if err := os.MkdirAll(d, 0o755); err != nil {
-				t.Fatal(err)
-			}
+			mustMkdirAll(t, d)
 		}
 		canaryPath := filepath.Join(outsideDir, "outside-canary.txt")
-		if err := os.WriteFile(canaryPath, []byte(origCanary), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, canaryPath, origCanary)
 		stagedLink := filepath.Join(base, "staged-link")
-		if err := os.Symlink(canaryPath, stagedLink); err != nil {
-			t.Fatal(err)
-		}
+		mustSymlink(t, canaryPath, stagedLink)
 		targetPath := filepath.Join(wsDir, "target.txt")
-		if err := os.WriteFile(targetPath, []byte("initial\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, targetPath, "initial\n")
 		pad0Path := filepath.Join(wsDir, "pad_000.txt")
 
 		stopSwap := make(chan struct{})
@@ -959,14 +846,10 @@ func TestCommitStagedSymlinkSwapTOCTOU(t *testing.T) {
 		subDir := filepath.Join(wsDir, "sub")
 		outsideDir := filepath.Join(base, "outside")
 		for _, d := range []string{subDir, outsideDir} {
-			if err := os.MkdirAll(d, 0o755); err != nil {
-				t.Fatal(err)
-			}
+			mustMkdirAll(t, d)
 		}
 		canaryPath := filepath.Join(outsideDir, "outside-canary.txt")
-		if err := os.WriteFile(canaryPath, []byte(origCanary), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, canaryPath, origCanary)
 		pad0Path := filepath.Join(wsDir, "pad_000.txt")
 
 		stopSwap := make(chan struct{})
@@ -1031,9 +914,7 @@ func TestRevertAllPinnedRootRejectsParentSymlinkSwap(t *testing.T) {
 	subDir := filepath.Join(wsDir, "sub")
 	outsideDir := filepath.Join(base, "outside")
 	for _, d := range []string{subDir, outsideDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, d)
 	}
 	realWS, err := filepath.EvalSymlinks(wsDir)
 	if err != nil {
@@ -1041,14 +922,10 @@ func TestRevertAllPinnedRootRejectsParentSymlinkSwap(t *testing.T) {
 	}
 	canaryPath := filepath.Join(outsideDir, "created.txt")
 	const origCanary = "ORIGINAL_OUTSIDE_CONTENT"
-	if err := os.WriteFile(canaryPath, []byte(origCanary), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, canaryPath, origCanary)
 
 	targetAbs := filepath.Join(realWS, "sub", "created.txt")
-	if err := os.WriteFile(targetAbs, []byte("temp"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, targetAbs, "temp")
 
 	sb := &sandbox{
 		root:            realWS,
@@ -1066,9 +943,7 @@ func TestRevertAllPinnedRootRejectsParentSymlinkSwap(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(realWS, "sub")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outsideDir, filepath.Join(realWS, "sub")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, outsideDir, filepath.Join(realWS, "sub"))
 
 	_, rerr := sb.revertAll()
 	if rerr == nil {

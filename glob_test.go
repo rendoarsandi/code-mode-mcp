@@ -320,9 +320,7 @@ func build3000FileTree(tb testing.TB) (string, []string, int) {
 			dirRel = filepath.Join("src", fmt.Sprintf("mod%02d", d))
 		}
 		absDir := filepath.Join(root, dirRel)
-		if err := os.MkdirAll(absDir, 0755); err != nil {
-			tb.Fatal(err)
-		}
+		mustMkdirAll(tb, absDir)
 		for i := range filesPerDir {
 			var name string
 			switch i % 4 {
@@ -336,9 +334,7 @@ func build3000FileTree(tb testing.TB) (string, []string, int) {
 				name = fmt.Sprintf("file_%03d.md", i)
 			}
 			absFile := filepath.Join(absDir, name)
-			if err := os.WriteFile(absFile, nil, 0644); err != nil {
-				tb.Fatal(err)
-			}
+			mustWriteBytes(tb, absFile, nil)
 			relSlash := filepath.ToSlash(filepath.Join(dirRel, name))
 			paths = append(paths, relSlash)
 			if d >= 6 && (i%4 == 0 || i%4 == 2) {

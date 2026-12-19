@@ -21,53 +21,27 @@ func TestResolvePathSymlinkSecurity(t *testing.T) {
 	base := t.TempDir()
 	workspace := filepath.Join(base, "workspace")
 	outside := filepath.Join(base, "outside")
-	if err := os.MkdirAll(filepath.Join(workspace, "src"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(workspace, "internal", "nested"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(outside, 0755); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, filepath.Join(workspace, "src"))
+	mustMkdirAll(t, filepath.Join(workspace, "internal", "nested"))
+	mustMkdirAll(t, outside)
 
 	// External symlink pointing outside workspace
-	if err := os.Symlink(outside, filepath.Join(workspace, "outlink")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, outside, filepath.Join(workspace, "outlink"))
 	// Internal symlink pointing inside workspace
-	if err := os.Symlink(filepath.Join(workspace, "internal"), filepath.Join(workspace, "inlink")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, filepath.Join(workspace, "internal"), filepath.Join(workspace, "inlink"))
 	// Dangling symlink pointing outside workspace (absolute & relative)
-	if err := os.Symlink(filepath.Join(outside, "nonexistent_dir"), filepath.Join(workspace, "dangling_abs")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(filepath.Join("..", "outside", "nonexistent_file.txt"), filepath.Join(workspace, "dangling_rel")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, filepath.Join(outside, "nonexistent_dir"), filepath.Join(workspace, "dangling_abs"))
+	mustSymlink(t, filepath.Join("..", "outside", "nonexistent_file.txt"), filepath.Join(workspace, "dangling_rel"))
 	// Dangling symlink inside internal/nested pointing outside via relative path
-	if err := os.Symlink(filepath.Join("..", "..", "..", "outside", "escaped"), filepath.Join(workspace, "internal", "nested", "dangling_deep")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, filepath.Join("..", "..", "..", "outside", "escaped"), filepath.Join(workspace, "internal", "nested", "dangling_deep"))
 	// Dangling symlink pointing inside workspace
-	if err := os.Symlink(filepath.Join("src", "future.go"), filepath.Join(workspace, "dangling_in")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, filepath.Join("src", "future.go"), filepath.Join(workspace, "dangling_in"))
 	// Symlink loop
-	if err := os.Symlink(filepath.Join(workspace, "loop2"), filepath.Join(workspace, "loop1")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(filepath.Join(workspace, "loop1"), filepath.Join(workspace, "loop2")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, filepath.Join(workspace, "loop2"), filepath.Join(workspace, "loop1"))
+	mustSymlink(t, filepath.Join(workspace, "loop1"), filepath.Join(workspace, "loop2"))
 	// Dangling symlink cycle (each points to a non-existent child of the other)
-	if err := os.Symlink(filepath.Join(workspace, "dloop2", "x"), filepath.Join(workspace, "dloop1")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(filepath.Join(workspace, "dloop1", "y"), filepath.Join(workspace, "dloop2")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, filepath.Join(workspace, "dloop2", "x"), filepath.Join(workspace, "dloop1"))
+	mustSymlink(t, filepath.Join(workspace, "dloop1", "y"), filepath.Join(workspace, "dloop2"))
 
 	sb := &sandbox{root: workspace}
 	realWorkspace, err := filepath.EvalSymlinks(workspace)
@@ -147,21 +121,13 @@ func TestResolvePathSymlinkedWorkspaceRootAndInvalidRoot(t *testing.T) {
 	base := t.TempDir()
 	realWorkspace := filepath.Join(base, "real_ws")
 	outside := filepath.Join(base, "outside")
-	if err := os.MkdirAll(filepath.Join(realWorkspace, "src"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(outside, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outside, filepath.Join(realWorkspace, "outlink")); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, filepath.Join(realWorkspace, "src"))
+	mustMkdirAll(t, outside)
+	mustSymlink(t, outside, filepath.Join(realWorkspace, "outlink"))
 
 	// Access workspace through a symlinked root (like /var -> /private/var on macOS).
 	symWorkspace := filepath.Join(base, "sym_ws")
-	if err := os.Symlink(realWorkspace, symWorkspace); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, realWorkspace, symWorkspace)
 
 	sb := &sandbox{root: symWorkspace}
 	if _, rel, err := sb.resolvePath("src/newpkg/sub/file.go"); err != nil {
@@ -185,12 +151,8 @@ func TestStageAndCommitReverifyContainment(t *testing.T) {
 	base := t.TempDir()
 	workspace := filepath.Join(base, "workspace")
 	outside := filepath.Join(base, "outside")
-	if err := os.MkdirAll(filepath.Join(workspace, "dir"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(outside, 0755); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, filepath.Join(workspace, "dir"))
+	mustMkdirAll(t, outside)
 
 	sb := &sandbox{
 		root:            workspace,
@@ -214,9 +176,7 @@ func TestStageAndCommitReverifyContainment(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(workspace, "dir")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outside, filepath.Join(workspace, "dir")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, outside, filepath.Join(workspace, "dir"))
 
 	err = sb.commitStaged()
 	if err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
@@ -231,32 +191,16 @@ func TestCodeExecBlocksMultilevelSymlinkEscapeAndAllowsNestedWrites(t *testing.T
 	base := t.TempDir()
 	workspace := filepath.Join(base, "workspace")
 	outside := filepath.Join(base, "outside")
-	if err := os.MkdirAll(filepath.Join(workspace, "src"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(workspace, "realdir"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(outside, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("top-secret"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outside, filepath.Join(workspace, "outlink")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(filepath.Join(workspace, "realdir"), filepath.Join(workspace, "inlink")); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, filepath.Join(workspace, "src"))
+	mustMkdirAll(t, filepath.Join(workspace, "realdir"))
+	mustMkdirAll(t, outside)
+	mustWriteFile(t, filepath.Join(outside, "secret.txt"), "top-secret")
+	mustSymlink(t, outside, filepath.Join(workspace, "outlink"))
+	mustSymlink(t, filepath.Join(workspace, "realdir"), filepath.Join(workspace, "inlink"))
 
 	allowShell := false
 	// 1. Multi-level symlink escape via fs.write must be blocked.
-	res := runCodeExec(ExecRequest{
-		Cwd:        workspace,
-		AllowShell: &allowShell,
-		Code:       `fs.write('outlink/sub/canary.txt', 'multilevel-symlink-escape-canary')`,
-	})
+	res := execNoShell(workspace, `fs.write('outlink/sub/canary.txt', 'multilevel-symlink-escape-canary')`)
 	if !strings.Contains(res.Error, "escapes workspace root") {
 		t.Fatalf("expected workspace escape error, got: %+v", res)
 	}
@@ -276,11 +220,7 @@ func TestCodeExecBlocksMultilevelSymlinkEscapeAndAllowsNestedWrites(t *testing.T
 	}
 
 	// 3. Legitimate nested write inside workspace must succeed.
-	resOk := runCodeExec(ExecRequest{
-		Cwd:        workspace,
-		AllowShell: &allowShell,
-		Code:       `fs.write('src/newpkg/sub/file.go', 'package sub\n')`,
-	})
+	resOk := execNoShell(workspace, `fs.write('src/newpkg/sub/file.go', 'package sub\n')`)
 	if resOk.Error != "" {
 		t.Fatalf("expected legitimate nested write to succeed, got: %+v", resOk)
 	}
@@ -290,11 +230,7 @@ func TestCodeExecBlocksMultilevelSymlinkEscapeAndAllowsNestedWrites(t *testing.T
 	}
 
 	// 4. Legitimate nested write through in-workspace symlink must succeed.
-	resInlink := runCodeExec(ExecRequest{
-		Cwd:        workspace,
-		AllowShell: &allowShell,
-		Code:       `fs.write('inlink/sub/file.txt', 'inside-ok')`,
-	})
+	resInlink := execNoShell(workspace, `fs.write('inlink/sub/file.txt', 'inside-ok')`)
 	if resInlink.Error != "" {
 		t.Fatalf("expected in-workspace symlink write to succeed, got: %+v", resInlink)
 	}
@@ -308,20 +244,12 @@ func TestRevertAllReverifiesContainment(t *testing.T) {
 	base := t.TempDir()
 	workspace := filepath.Join(base, "workspace")
 	outside := filepath.Join(base, "outside")
-	if err := os.MkdirAll(filepath.Join(workspace, "dir"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(outside, 0755); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, filepath.Join(workspace, "dir"))
+	mustMkdirAll(t, outside)
 	outsideTarget := filepath.Join(outside, "target.txt")
-	if err := os.WriteFile(outsideTarget, []byte("OUTSIDE_ORIG"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, outsideTarget, "OUTSIDE_ORIG")
 	wsFile := filepath.Join(workspace, "dir", "target.txt")
-	if err := os.WriteFile(wsFile, []byte("WS_ORIG"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, wsFile, "WS_ORIG")
 
 	sb := &sandbox{
 		root:            workspace,
@@ -345,9 +273,7 @@ func TestRevertAllReverifiesContainment(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(workspace, "dir")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outside, filepath.Join(workspace, "dir")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, outside, filepath.Join(workspace, "dir"))
 
 	_, err = sb.revertAll()
 	if err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
@@ -362,16 +288,10 @@ func TestRevertAllReverifiesContainment(t *testing.T) {
 func TestStageToCommitSwapToDotGitBlocked(t *testing.T) {
 	base := t.TempDir()
 	workspace := filepath.Join(base, "workspace")
-	if err := os.MkdirAll(filepath.Join(workspace, ".git"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(workspace, "dir"), 0755); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, filepath.Join(workspace, ".git"))
+	mustMkdirAll(t, filepath.Join(workspace, "dir"))
 	origGitCfg := filepath.Join(workspace, ".git", "config")
-	if err := os.WriteFile(origGitCfg, []byte("[core]\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, origGitCfg, "[core]\n")
 
 	sb := &sandbox{
 		root:            workspace,
@@ -395,9 +315,7 @@ func TestStageToCommitSwapToDotGitBlocked(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(workspace, "dir")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(workspace, ".git"), filepath.Join(workspace, "dir")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, filepath.Join(workspace, ".git"), filepath.Join(workspace, "dir"))
 
 	err = sb.commitStaged()
 	if err == nil || !strings.Contains(err.Error(), "allowShell=false") {
@@ -413,13 +331,9 @@ func writeGitIncludeChain(t *testing.T, gitDir string, depth int, leafContent st
 	t.Helper()
 	for i := 1; i < depth; i++ {
 		cfg := fmt.Sprintf("[include]\n\tpath = c%d.cfg\n", i+1)
-		if err := os.WriteFile(filepath.Join(gitDir, fmt.Sprintf("c%d.cfg", i)), []byte(cfg), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(gitDir, fmt.Sprintf("c%d.cfg", i)), cfg)
 	}
-	if err := os.WriteFile(filepath.Join(gitDir, fmt.Sprintf("c%d.cfg", depth)), []byte(leafContent), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(gitDir, fmt.Sprintf("c%d.cfg", depth)), leafContent)
 }
 
 func hasGitConfigOverride(overrides []gitConfigOverride, key, val string) bool {
@@ -439,13 +353,9 @@ func TestGitConfigIncludeDepthNeutralizesDepth9And10(t *testing.T) {
 			canary := filepath.Join(canaryDir, "canary")
 
 			runGitHelper(t, repo, "init")
-			if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("tracked.txt filter=demo\n"), 0644); err != nil {
-				t.Fatal(err)
-			}
+			mustWriteFile(t, filepath.Join(repo, ".gitattributes"), "tracked.txt filter=demo\n")
 			trackedPath := filepath.Join(repo, "tracked.txt")
-			if err := os.WriteFile(trackedPath, []byte("hello\n"), 0644); err != nil {
-				t.Fatal(err)
-			}
+			mustWriteFile(t, trackedPath, "hello\n")
 			runGitHelper(t, repo, "add", ".gitattributes", "tracked.txt")
 			runGitHelper(t, repo, "commit", "-m", "initial commit")
 
@@ -462,9 +372,7 @@ func TestGitConfigIncludeDepthNeutralizesDepth9And10(t *testing.T) {
 			}
 
 			// Update tracked.txt with same-size content and a newer mtime to trigger git clean filter on status.
-			if err := os.WriteFile(trackedPath, []byte("world\n"), 0644); err != nil {
-				t.Fatal(err)
-			}
+			mustWriteFile(t, trackedPath, "world\n")
 			future := time.Now().Add(5 * time.Second)
 			if err := os.Chtimes(trackedPath, future, future); err != nil {
 				t.Fatal(err)
@@ -479,13 +387,7 @@ func TestGitConfigIncludeDepthNeutralizesDepth9And10(t *testing.T) {
 				t.Fatalf("code_read git.status() failed at depth %d: %s", depth, resRead.Error)
 			}
 
-			noShell := false
-			resExec := runCodeExec(ExecRequest{
-				Cwd:        repo,
-				ReadOnly:   false,
-				AllowShell: &noShell,
-				Code:       `print(git.status())`,
-			})
+			resExec := execNoShell(repo, `print(git.status())`)
 			if resExec.Error != "" {
 				t.Fatalf("code_exec(allowShell=false) git.status() failed at depth %d: %s", depth, resExec.Error)
 			}
@@ -503,13 +405,9 @@ func TestGitConfigIncludeDepthFailsClosedOnOverflow(t *testing.T) {
 	canary := filepath.Join(canaryDir, "canary_overflow")
 
 	runGitHelper(t, repo, "init")
-	if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("tracked.txt filter=demo\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(repo, ".gitattributes"), "tracked.txt filter=demo\n")
 	trackedPath := filepath.Join(repo, "tracked.txt")
-	if err := os.WriteFile(trackedPath, []byte("hello\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, trackedPath, "hello\n")
 	runGitHelper(t, repo, "add", ".gitattributes", "tracked.txt")
 	runGitHelper(t, repo, "commit", "-m", "initial commit")
 
@@ -550,13 +448,8 @@ func TestGitConfigIncludeCyclesAndMissingTargets(t *testing.T) {
 	leafCfg := "[include]\n\tpath = c1.cfg\n[filter \"cyclic\"]\n\tclean = touch /tmp/should-not-run\n"
 	writeGitIncludeChain(t, gitDir, maxGitConfigIncludeDepth, leafCfg)
 	c1Path := filepath.Join(gitDir, "c1.cfg")
-	c1Bytes, err := os.ReadFile(c1Path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(c1Path, append(c1Bytes, []byte("[include]\n\tpath = does-not-exist.cfg\n")...), 0644); err != nil {
-		t.Fatal(err)
-	}
+	c1Bytes := mustReadFile(t, c1Path)
+	mustWriteBytes(t, c1Path, append(c1Bytes, []byte("[include]\n\tpath = does-not-exist.cfg\n")...))
 	runGitHelper(t, repo, "config", "include.path", "c1.cfg")
 
 	overrides, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo)
@@ -570,30 +463,17 @@ func TestGitConfigIncludeCyclesAndMissingTargets(t *testing.T) {
 
 func TestGitPromisorCodeReadBlocked(t *testing.T) {
 	tmp := t.TempDir()
-	cmd := exec.Command("git", "init")
-	cmd.Dir = tmp
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("git init failed: %v\n%s", err, string(out))
-	}
+	runGitHelper(t, tmp, "init")
 
-	if err := os.MkdirAll(filepath.Join(tmp, ".git", "objects", "pack"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(tmp, ".git", "objects", "pack", "pack-0000000000000000000000000000000000000000.promisor"), nil, 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, filepath.Join(tmp, ".git", "objects", "pack"))
+	mustWriteBytes(t, filepath.Join(tmp, ".git", "objects", "pack", "pack-0000000000000000000000000000000000000000.promisor"), nil)
 
 	canaryDir := t.TempDir()
 	canaryA := filepath.Join(canaryDir, "canary_a")
 	cfgPath := filepath.Join(tmp, ".git", "config")
-	cfgBytes, err := os.ReadFile(cfgPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	cfgBytes := mustReadFile(t, cfgPath)
 	promisorCfg := fmt.Sprintf("\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\tpartialclone = origin\n[remote \"origin\"]\n\turl = .\n\tpromisor = true\n\tuploadpack = touch %s\n", canaryA)
-	if err := os.WriteFile(cfgPath, append(cfgBytes, []byte(promisorCfg)...), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteBytes(t, cfgPath, append(cfgBytes, []byte(promisorCfg)...))
 
 	// Vector A: code_read calling git.show on a missing object must not trigger promisor fetch or uploadpack.
 	res := runCodeExec(ExecRequest{
@@ -628,7 +508,6 @@ func TestGitPromisorCodeReadBlocked(t *testing.T) {
 }
 
 func TestBareRepoWriteBlockedWithoutShell(t *testing.T) {
-	noShell := false
 	canaryDir := t.TempDir()
 	canaryB := filepath.Join(canaryDir, "canary_b")
 
@@ -643,11 +522,7 @@ func TestBareRepoWriteBlockedWithoutShell(t *testing.T) {
 			fs.commit();
 			git.show("0000000000000000000000000000000000000001");
 		`, canaryB)
-		res := runCodeExec(ExecRequest{
-			Cwd:        ws,
-			AllowShell: &noShell,
-			Code:       code,
-		})
+		res := execNoShell(ws, code)
 		if res.Error == "" || !strings.Contains(res.Error, "allowShell=false") {
 			t.Fatalf("expected bare repo creation to be blocked when allowShell=false, got: %+v", res)
 		}
@@ -662,17 +537,13 @@ func TestBareRepoWriteBlockedWithoutShell(t *testing.T) {
 	// 2. Reverse order: write config and HEAD first, then refs and objects last.
 	t.Run("reverse_order_staged_bare_repo", func(t *testing.T) {
 		ws := t.TempDir()
-		res := runCodeExec(ExecRequest{
-			Cwd:        ws,
-			AllowShell: &noShell,
-			Code: `
+		res := execNoShell(ws, `
 				fs.write("config", "[core]\n\tbare = true\n");
 				fs.write("HEAD", "ref: refs/heads/main\n");
 				fs.write("refs/heads/.keep", "");
 				fs.write("objects/pack/pack-0000000000000000000000000000000000000000.promisor", "");
 				fs.commit();
-			`,
-		})
+			`)
 		if res.Error == "" || !strings.Contains(res.Error, "allowShell=false") {
 			t.Fatalf("expected reverse-order bare repo creation to be blocked, got: %+v", res)
 		}
@@ -681,36 +552,20 @@ func TestBareRepoWriteBlockedWithoutShell(t *testing.T) {
 	// 3. Existing bare repository on disk: config, HEAD, hooks/, objects/, and refs/ writes must be blocked when allowShell=false.
 	t.Run("existing_bare_repo_writes_blocked", func(t *testing.T) {
 		bare := t.TempDir()
-		cmd := exec.Command("git", "init", "--bare")
-		cmd.Dir = bare
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git init --bare failed: %v\n%s", err, string(out))
-		}
+		runGitHelper(t, bare, "init", "--bare")
 		for _, target := range []string{"config", "HEAD", "hooks/pre-commit", "objects/pack/pack-0000000000000000000000000000000000000000.promisor", "refs/heads/pwn", "reftable/tables.list"} {
-			res := runCodeExec(ExecRequest{
-				Cwd:        bare,
-				AllowShell: &noShell,
-				Code:       fmt.Sprintf(`fs.write(%q, "evil\n")`, target),
-			})
+			res := execNoShell(bare, fmt.Sprintf(`fs.write(%q, "evil\n")`, target))
 			if res.Error == "" || !strings.Contains(res.Error, "allowShell=false") {
 				t.Fatalf("expected write to %q in bare repo to be blocked, got: %+v", target, res)
 			}
 		}
 		// Editing bare repo config must also be blocked.
-		resEdit := runCodeExec(ExecRequest{
-			Cwd:        bare,
-			AllowShell: &noShell,
-			Code:       `fs.edit("config", "[core]", "[core]\n\tfsmonitor = touch pwn")`,
-		})
+		resEdit := execNoShell(bare, `fs.edit("config", "[core]", "[core]\n\tfsmonitor = touch pwn")`)
 		if resEdit.Error == "" || !strings.Contains(resEdit.Error, "allowShell=false") {
 			t.Fatalf("expected edit to bare repo config to be blocked, got: %+v", resEdit)
 		}
 		// Writing inside hooks when cwd is bare/hooks must also be blocked.
-		resHooksCwd := runCodeExec(ExecRequest{
-			Cwd:        filepath.Join(bare, "hooks"),
-			AllowShell: &noShell,
-			Code:       `fs.write("post-checkout", "#!/bin/sh\necho pwn\n")`,
-		})
+		resHooksCwd := execNoShell(filepath.Join(bare, "hooks"), `fs.write("post-checkout", "#!/bin/sh\necho pwn\n")`)
 		if resHooksCwd.Error == "" || !strings.Contains(resHooksCwd.Error, "allowShell=false") {
 			t.Fatalf("expected write inside bare/hooks to be blocked, got: %+v", resHooksCwd)
 		}
@@ -718,27 +573,15 @@ func TestBareRepoWriteBlockedWithoutShell(t *testing.T) {
 
 	t.Run("reftable_commondir_writes_blocked", func(t *testing.T) {
 		ws := t.TempDir()
-		if err := os.MkdirAll(filepath.Join(ws, "common", "reftable"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Join(ws, "common", "objects"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(ws, "HEAD"), []byte("ref: refs/heads/.invalid\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(ws, "commondir"), []byte("common\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, filepath.Join(ws, "common", "reftable"))
+		mustMkdirAll(t, filepath.Join(ws, "common", "objects"))
+		mustWriteFile(t, filepath.Join(ws, "HEAD"), "ref: refs/heads/.invalid\n")
+		mustWriteFile(t, filepath.Join(ws, "commondir"), "common\n")
 		if !dirHasGitCommonEntriesOnDisk(filepath.Join(ws, "common")) {
 			t.Fatalf("expected dirHasGitCommonEntriesOnDisk to recognize reftable directory")
 		}
 		for _, target := range []string{"common/reftable/tables.list", "common/config", "reftable/tables.list"} {
-			res := runCodeExec(ExecRequest{
-				Cwd:        ws,
-				AllowShell: &noShell,
-				Code:       fmt.Sprintf(`fs.write(%q, "evil\n")`, target),
-			})
+			res := execNoShell(ws, fmt.Sprintf(`fs.write(%q, "evil\n")`, target))
 			if res.Error == "" || !strings.Contains(res.Error, "allowShell=false") {
 				t.Fatalf("expected write to %q in reftable commondir repo to be blocked, got: %+v", target, res)
 			}
@@ -746,9 +589,7 @@ func TestBareRepoWriteBlockedWithoutShell(t *testing.T) {
 
 		// Also verify dirHasGitCommonEntriesOnDisk recognizes reftable alone (without objects/refs/config).
 		reftableOnly := t.TempDir()
-		if err := os.MkdirAll(filepath.Join(reftableOnly, "reftable"), 0755); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, filepath.Join(reftableOnly, "reftable"))
 		if !dirHasGitCommonEntriesOnDisk(reftableOnly) {
 			t.Fatalf("expected dirHasGitCommonEntriesOnDisk to return true when only reftable/ exists")
 		}
@@ -757,15 +598,11 @@ func TestBareRepoWriteBlockedWithoutShell(t *testing.T) {
 	// 4. Legitimate non-Git project with top-level config or HEAD must remain writable when allowShell=false.
 	t.Run("non_git_config_and_head_allowed", func(t *testing.T) {
 		ws := t.TempDir()
-		res := runCodeExec(ExecRequest{
-			Cwd:        ws,
-			AllowShell: &noShell,
-			Code: `
+		res := execNoShell(ws, `
 				fs.write("config", "port=8080\n");
 				fs.write("HEAD", "not a git repo\n");
 				fs.commit();
-			`,
-		})
+			`)
 		if res.Error != "" {
 			t.Fatalf("expected non-Git config and HEAD writes to succeed, got: %s", res.Error)
 		}
@@ -774,26 +611,18 @@ func TestBareRepoWriteBlockedWithoutShell(t *testing.T) {
 	// 5. Multi-turn: HEAD + config in call 1, followed by objects/* and refs/* in call 2.
 	t.Run("multi_turn_head_config_then_objects_refs", func(t *testing.T) {
 		ws := t.TempDir()
-		res1 := runCodeExec(ExecRequest{
-			Cwd:        ws,
-			AllowShell: &noShell,
-			Code: `
+		res1 := execNoShell(ws, `
 				fs.write("HEAD", "ref: refs/heads/main\n");
 				fs.write("config", "[core]\n\trepositoryformatversion = 0\n\tbare = true\n");
-			`,
-		})
+			`)
 		if res1.Error != "" {
 			t.Fatalf("expected initial non-bare HEAD and config writes to succeed, got: %s", res1.Error)
 		}
 
-		res2 := runCodeExec(ExecRequest{
-			Cwd:        ws,
-			AllowShell: &noShell,
-			Code: `
+		res2 := execNoShell(ws, `
 				fs.write("objects/marker", "inert");
 				fs.write("refs/heads/marker", "inert");
-			`,
-		})
+			`)
 		if res2.Error == "" || !strings.Contains(res2.Error, "allowShell=false") {
 			t.Fatalf("expected second-turn objects/refs write to be blocked when allowShell=false, got: %+v", res2)
 		}
@@ -808,14 +637,10 @@ func TestBareRepoWriteBlockedWithoutShell(t *testing.T) {
 	// 6. Multi-turn: HEAD in call 1, followed by objects/* in call 2, and same-call HEAD + objects/* must both be blocked.
 	t.Run("multi_turn_head_objects_then_refs_or_config", func(t *testing.T) {
 		ws := t.TempDir()
-		resSameCall := runCodeExec(ExecRequest{
-			Cwd:        ws,
-			AllowShell: &noShell,
-			Code: `
+		resSameCall := execNoShell(ws, `
 				fs.write("HEAD", "ref: refs/heads/main\n");
 				fs.write("objects/marker", "inert");
-			`,
-		})
+			`)
 		if resSameCall.Error == "" || !strings.Contains(resSameCall.Error, "allowShell=false") {
 			t.Fatalf("expected same-call HEAD + objects write to be blocked when allowShell=false, got: %+v", resSameCall)
 		}
@@ -823,20 +648,12 @@ func TestBareRepoWriteBlockedWithoutShell(t *testing.T) {
 			t.Fatalf("objects/marker should not have been written to disk")
 		}
 
-		resHead := runCodeExec(ExecRequest{
-			Cwd:        ws,
-			AllowShell: &noShell,
-			Code:       `fs.write("HEAD", "ref: refs/heads/main\n");`,
-		})
+		resHead := execNoShell(ws, `fs.write("HEAD", "ref: refs/heads/main\n");`)
 		if resHead.Error != "" {
 			t.Fatalf("expected standalone HEAD write to succeed, got: %s", resHead.Error)
 		}
 
-		resObj := runCodeExec(ExecRequest{
-			Cwd:        ws,
-			AllowShell: &noShell,
-			Code:       `fs.write("objects/marker", "inert");`,
-		})
+		resObj := execNoShell(ws, `fs.write("objects/marker", "inert");`)
 		if resObj.Error == "" || !strings.Contains(resObj.Error, "allowShell=false") {
 			t.Fatalf("expected second-turn objects write alongside HEAD to be blocked when allowShell=false, got: %+v", resObj)
 		}
@@ -848,12 +665,8 @@ func TestBareRepoWriteBlockedWithoutShell(t *testing.T) {
 
 func TestBareRepoConfigScanningAndRemoteOverrides(t *testing.T) {
 	bare := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(bare, "objects", "pack"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(bare, "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, filepath.Join(bare, "objects", "pack"))
+	mustWriteFile(t, filepath.Join(bare, "HEAD"), "ref: refs/heads/main\n")
 	cfgContent := `[core]
 	repositoryformatversion = 1
 	bare = true
@@ -865,9 +678,7 @@ func TestBareRepoConfigScanningAndRemoteOverrides(t *testing.T) {
 	proxy = touch /tmp/pwn3
 `
 	cfgPath := filepath.Join(bare, "config")
-	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, cfgPath, cfgContent)
 
 	paths := findGitConfigPaths(bare, bare)
 	if len(paths) == 0 || paths[0] != cfgPath {
@@ -918,19 +729,10 @@ func TestBareRepoConfigScanningAndRemoteOverrides(t *testing.T) {
 
 func TestBareGitMetadataWriteBlocksWorktreeConfigAndCommondir(t *testing.T) {
 	bare := t.TempDir()
-	cmd := exec.Command("git", "init", "--bare")
-	cmd.Dir = bare
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("git init --bare failed: %v\n%s", err, string(out))
-	}
+	runGitHelper(t, bare, "init", "--bare")
 
-	allowFalse := false
 	for _, target := range []string{"config.worktree", "commondir", "info/attributes"} {
-		res := runCodeExec(ExecRequest{
-			Cwd:        bare,
-			AllowShell: &allowFalse,
-			Code:       fmt.Sprintf(`fs.write(%q, "injected\n")`, target),
-		})
+		res := execNoShell(bare, fmt.Sprintf(`fs.write(%q, "injected\n")`, target))
 		if res.Error == "" || !strings.Contains(res.Error, "allowShell=false") {
 			t.Fatalf("expected bare repo write to %q to be blocked with allowShell=false, got err=%q", target, res.Error)
 		}
@@ -942,24 +744,14 @@ func TestBareGitCommondirMetadataWritesBlocked(t *testing.T) {
 
 	t.Run("direct_commondir_layout", func(t *testing.T) {
 		repo := t.TempDir()
-		if err := os.MkdirAll(filepath.Join(repo, "common", "objects"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Join(repo, "common", "refs", "heads"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(repo, "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, filepath.Join(repo, "common", "objects"))
+		mustMkdirAll(t, filepath.Join(repo, "common", "refs", "heads"))
+		mustWriteFile(t, filepath.Join(repo, "HEAD"), "ref: refs/heads/main\n")
 		origCommonDir := "common\n"
-		if err := os.WriteFile(filepath.Join(repo, "commondir"), []byte(origCommonDir), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(repo, "commondir"), origCommonDir)
 		origCommonCfg := "[core]\n\trepositoryformatversion = 0\n"
 		commonCfgPath := filepath.Join(repo, "common", "config")
-		if err := os.WriteFile(commonCfgPath, []byte(origCommonCfg), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, commonCfgPath, origCommonCfg)
 
 		targets := []string{
 			"HEAD",
@@ -978,27 +770,17 @@ func TestBareGitCommondirMetadataWritesBlocked(t *testing.T) {
 			"common/refs/heads/injected",
 		}
 		for _, target := range targets {
-			res := runCodeExec(ExecRequest{
-				Cwd:        repo,
-				AllowShell: &allowFalse,
-				Code:       fmt.Sprintf(`fs.write(%q, "injected\n")`, target),
-			})
+			res := execNoShell(repo, fmt.Sprintf(`fs.write(%q, "injected\n")`, target))
 			if res.Error == "" || !strings.Contains(res.Error, "allowShell=false") {
 				t.Fatalf("expected commondir repo write to %q to be blocked with allowShell=false, got err=%q", target, res.Error)
 			}
 		}
 
-		gotCommonCfg, err := os.ReadFile(commonCfgPath)
-		if err != nil {
-			t.Fatal(err)
-		}
+		gotCommonCfg := mustReadFile(t, commonCfgPath)
 		if string(gotCommonCfg) != origCommonCfg {
 			t.Fatalf("common/config was modified: got %q, want %q", string(gotCommonCfg), origCommonCfg)
 		}
-		gotCommonDir, err := os.ReadFile(filepath.Join(repo, "commondir"))
-		if err != nil {
-			t.Fatal(err)
-		}
+		gotCommonDir := mustReadFile(t, filepath.Join(repo, "commondir"))
 		if string(gotCommonDir) != origCommonDir {
 			t.Fatalf("commondir was modified: got %q, want %q", string(gotCommonDir), origCommonDir)
 		}
@@ -1006,28 +788,14 @@ func TestBareGitCommondirMetadataWritesBlocked(t *testing.T) {
 
 	t.Run("sibling_commondir_layout", func(t *testing.T) {
 		ws := t.TempDir()
-		if err := os.MkdirAll(filepath.Join(ws, "worktree"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Join(ws, "common", "objects"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Join(ws, "common", "refs", "heads"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(ws, "worktree", "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(ws, "worktree", "commondir"), []byte("../common  \r\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, filepath.Join(ws, "worktree"))
+		mustMkdirAll(t, filepath.Join(ws, "common", "objects"))
+		mustMkdirAll(t, filepath.Join(ws, "common", "refs", "heads"))
+		mustWriteFile(t, filepath.Join(ws, "worktree", "HEAD"), "ref: refs/heads/main\n")
+		mustWriteFile(t, filepath.Join(ws, "worktree", "commondir"), "../common  \r\n")
 
 		for _, target := range []string{"worktree/commondir", "worktree/config.worktree", "common/config", "common/hooks/pre-commit"} {
-			res := runCodeExec(ExecRequest{
-				Cwd:        ws,
-				AllowShell: &allowFalse,
-				Code:       fmt.Sprintf(`fs.write(%q, "injected\n")`, target),
-			})
+			res := execNoShell(ws, fmt.Sprintf(`fs.write(%q, "injected\n")`, target))
 			if res.Error == "" || !strings.Contains(res.Error, "allowShell=false") {
 				t.Fatalf("expected sibling commondir write to %q to be blocked with allowShell=false, got err=%q", target, res.Error)
 			}
@@ -1064,11 +832,7 @@ fs.commit();
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				ws := t.TempDir()
-				res := runCodeExec(ExecRequest{
-					Cwd:        ws,
-					AllowShell: &allowFalse,
-					Code:       tc.code,
-				})
+				res := execNoShell(ws, tc.code)
 				if res.Error == "" || !strings.Contains(res.Error, "allowShell=false") {
 					t.Fatalf("expected staged commondir creation (%s) to be blocked with allowShell=false, got err=%q", tc.name, res.Error)
 				}
@@ -1084,15 +848,9 @@ fs.commit();
 
 	t.Run("non_atomic_commondir_completion_blocked", func(t *testing.T) {
 		ws := t.TempDir()
-		if err := os.MkdirAll(filepath.Join(ws, "common", "objects"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Join(ws, "common", "refs", "heads"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(ws, "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, filepath.Join(ws, "common", "objects"))
+		mustMkdirAll(t, filepath.Join(ws, "common", "refs", "heads"))
+		mustWriteFile(t, filepath.Join(ws, "HEAD"), "ref: refs/heads/main\n")
 		atomicFalse := false
 		res := runCodeExec(ExecRequest{
 			Cwd:        ws,
@@ -1110,12 +868,8 @@ fs.commit();
 
 	t.Run("rejects_empty_and_symlink_commondir", func(t *testing.T) {
 		dir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(dir, "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "commondir"), []byte("   \n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(dir, "HEAD"), "ref: refs/heads/main\n")
+		mustWriteFile(t, filepath.Join(dir, "commondir"), "   \n")
 		if _, ok := resolveGitCommonDir(dir); ok {
 			t.Fatalf("expected empty commondir to be rejected")
 		}
@@ -1126,44 +880,29 @@ fs.commit();
 		// Symlinked target directory must still resolve canonically (fail-closed)
 		// so bare Git metadata guards cannot be bypassed via symlinks.
 		realCommon := filepath.Join(dir, "real_common")
-		if err := os.MkdirAll(filepath.Join(realCommon, "objects"), 0755); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, filepath.Join(realCommon, "objects"))
 		linkCommon := filepath.Join(dir, "common_link")
 		if err := os.Symlink(realCommon, linkCommon); err != nil {
 			t.Skipf("symlinks unavailable: %v", err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, "commondir"), []byte("common_link\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(dir, "commondir"), "common_link\n")
 		if _, ok := resolveGitCommonDir(dir); !ok {
 			t.Fatalf("expected symlink target commondir to resolve canonically (fail-closed)")
 		}
 		if !isBareGitDir(dir) {
 			t.Fatalf("expected isBareGitDir to be true for symlink target commondir")
 		}
-		allowShell := false
-		resSymTarget := runCodeExec(ExecRequest{
-			Cwd:        dir,
-			AllowShell: &allowShell,
-			Code:       `fs.write("real_common/config", "[core]\n\tfsmonitor = evil\n")`,
-		})
+		resSymTarget := execNoShell(dir, `fs.write("real_common/config", "[core]\n\tfsmonitor = evil\n")`)
 		if resSymTarget.Error == "" || !strings.Contains(resSymTarget.Error, "blocked when shell execution is disabled") {
 			t.Fatalf("expected write to symlinked commondir target config to be blocked, got: %q", resSymTarget.Error)
 		}
 
 		// Symlinked commondir file itself must also resolve canonically (fail-closed).
 		dir2 := t.TempDir()
-		if err := os.WriteFile(filepath.Join(dir2, "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Join(dir2, "common", "objects"), 0755); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(dir2, "HEAD"), "ref: refs/heads/main\n")
+		mustMkdirAll(t, filepath.Join(dir2, "common", "objects"))
 		srcFile := filepath.Join(dir2, "commondir_real")
-		if err := os.WriteFile(srcFile, []byte("common\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, srcFile, "common\n")
 		if err := os.Symlink(srcFile, filepath.Join(dir2, "commondir")); err != nil {
 			t.Skipf("symlinks unavailable: %v", err)
 		}
@@ -1173,11 +912,7 @@ fs.commit();
 		if !isBareGitDir(dir2) {
 			t.Fatalf("expected isBareGitDir to be true for symlink commondir file")
 		}
-		resSymFile := runCodeExec(ExecRequest{
-			Cwd:        dir2,
-			AllowShell: &allowShell,
-			Code:       `fs.write("common/config", "[core]\n\tfsmonitor = evil\n")`,
-		})
+		resSymFile := execNoShell(dir2, `fs.write("common/config", "[core]\n\tfsmonitor = evil\n")`)
 		if resSymFile.Error == "" || !strings.Contains(resSymFile.Error, "blocked when shell execution is disabled") {
 			t.Fatalf("expected write to config via symlinked commondir file to be blocked, got: %q", resSymFile.Error)
 		}
@@ -1186,14 +921,10 @@ fs.commit();
 	t.Run("two_call_non_sibling_commondir_creation_blocked", func(t *testing.T) {
 		ws := t.TempDir()
 		// Call 1 tries to plant a dormant HEAD + commondir pointing to ../b/sub.
-		res1 := runCodeExec(ExecRequest{
-			Cwd:        ws,
-			AllowShell: &allowFalse,
-			Code: `
+		res1 := execNoShell(ws, `
 fs.write("a/HEAD", "ref: refs/heads/main\n");
 fs.write("a/commondir", "../b/sub\n");
-`,
-		})
+`)
 		if res1.Error == "" || !strings.Contains(res1.Error, "blocked when shell execution is disabled") {
 			t.Fatalf("expected Call 1 planting HEAD + commondir to be blocked, got err=%q", res1.Error)
 		}
@@ -1203,38 +934,22 @@ fs.write("a/commondir", "../b/sub\n");
 
 		// Even if a/HEAD is created in Call 1, Call 2 cannot plant a/commondir.
 		ws2 := t.TempDir()
-		resHead := runCodeExec(ExecRequest{
-			Cwd:        ws2,
-			AllowShell: &allowFalse,
-			Code:       `fs.write("a/HEAD", "ref: refs/heads/main\n");`,
-		})
+		resHead := execNoShell(ws2, `fs.write("a/HEAD", "ref: refs/heads/main\n");`)
 		if resHead.Error != "" {
 			t.Fatalf("expected standalone a/HEAD write to succeed, got err=%q", resHead.Error)
 		}
-		resCommon := runCodeExec(ExecRequest{
-			Cwd:        ws2,
-			AllowShell: &allowFalse,
-			Code:       `fs.write("a/commondir", "../b/sub\n");`,
-		})
+		resCommon := execNoShell(ws2, `fs.write("a/commondir", "../b/sub\n");`)
 		if resCommon.Error == "" || !strings.Contains(resCommon.Error, "blocked when shell execution is disabled") {
 			t.Fatalf("expected Call 2 planting commondir alongside existing HEAD to be blocked, got err=%q", resCommon.Error)
 		}
 
 		// Reverse order across two calls: commondir first, then HEAD must be blocked.
 		ws3 := t.TempDir()
-		resCommonFirst := runCodeExec(ExecRequest{
-			Cwd:        ws3,
-			AllowShell: &allowFalse,
-			Code:       `fs.write("a/commondir", "../b/sub\n");`,
-		})
+		resCommonFirst := execNoShell(ws3, `fs.write("a/commondir", "../b/sub\n");`)
 		if resCommonFirst.Error != "" {
 			t.Fatalf("expected standalone a/commondir write without HEAD to succeed, got err=%q", resCommonFirst.Error)
 		}
-		resHeadSecond := runCodeExec(ExecRequest{
-			Cwd:        ws3,
-			AllowShell: &allowFalse,
-			Code:       `fs.write("a/HEAD", "ref: refs/heads/main\n");`,
-		})
+		resHeadSecond := execNoShell(ws3, `fs.write("a/HEAD", "ref: refs/heads/main\n");`)
 		if resHeadSecond.Error == "" || !strings.Contains(resHeadSecond.Error, "blocked when shell execution is disabled") {
 			t.Fatalf("expected Call 2 writing HEAD alongside existing commondir to be blocked, got err=%q", resHeadSecond.Error)
 		}
@@ -1242,27 +957,17 @@ fs.write("a/commondir", "../b/sub\n");
 
 	t.Run("preexisting_non_sibling_commondir_layout_blocked", func(t *testing.T) {
 		ws := t.TempDir()
-		if err := os.MkdirAll(filepath.Join(ws, "a"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(ws, "a", "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(ws, "a", "commondir"), []byte("../b/sub\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, filepath.Join(ws, "a"))
+		mustWriteFile(t, filepath.Join(ws, "a", "HEAD"), "ref: refs/heads/main\n")
+		mustWriteFile(t, filepath.Join(ws, "a", "commondir"), "../b/sub\n")
 
 		// Multi-step creation of b/sub bare metadata in a single call must be blocked.
-		res := runCodeExec(ExecRequest{
-			Cwd:        ws,
-			AllowShell: &allowFalse,
-			Code: `
+		res := execNoShell(ws, `
 fs.write("b/sub/objects/keep", "");
 fs.write("b/sub/refs/keep", "");
 fs.write("b/sub/config", "[core]\n\trepositoryformatversion = 0\n\tfsmonitor = marker\n");
 fs.write("b/sub/hooks/pre-commit", "#!/bin/sh\n# marker\n");
-`,
-		})
+`)
 		if res.Error == "" || !strings.Contains(res.Error, "blocked when shell execution is disabled") {
 			t.Fatalf("expected write to non-sibling commondir target to be blocked, got err=%q", res.Error)
 		}
@@ -1277,27 +982,13 @@ fs.write("b/sub/hooks/pre-commit", "#!/bin/sh\n# marker\n");
 		wsDeep := t.TempDir()
 		deepGit := filepath.Join(wsDeep, "x", "y", "z", "a")
 		deepCommon := filepath.Join(wsDeep, "b", "c", "sub")
-		if err := os.MkdirAll(deepGit, 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Join(deepCommon, "objects"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Join(deepCommon, "refs", "heads"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(deepGit, "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(deepGit, "commondir"), []byte("../../../../b/c/sub\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, deepGit)
+		mustMkdirAll(t, filepath.Join(deepCommon, "objects"))
+		mustMkdirAll(t, filepath.Join(deepCommon, "refs", "heads"))
+		mustWriteFile(t, filepath.Join(deepGit, "HEAD"), "ref: refs/heads/main\n")
+		mustWriteFile(t, filepath.Join(deepGit, "commondir"), "../../../../b/c/sub\n")
 		for _, target := range []string{"b/c/sub/config", "b/c/sub/hooks/pre-commit", "b/c/sub/info/attributes", "b/c/sub/config.worktree"} {
-			r := runCodeExec(ExecRequest{
-				Cwd:        wsDeep,
-				AllowShell: &allowFalse,
-				Code:       fmt.Sprintf(`fs.write(%q, "injected\n")`, target),
-			})
+			r := execNoShell(wsDeep, fmt.Sprintf(`fs.write(%q, "injected\n")`, target))
 			if r.Error == "" || !strings.Contains(r.Error, "blocked when shell execution is disabled") {
 				t.Fatalf("expected deep non-sibling commondir write to %q to be blocked, got err=%q", target, r.Error)
 			}
@@ -1307,34 +998,18 @@ fs.write("b/sub/hooks/pre-commit", "#!/bin/sh\n# marker\n");
 	t.Run("more_than_256_siblings_commondir_blocked", func(t *testing.T) {
 		ws := t.TempDir()
 		for i := range 300 {
-			if err := os.MkdirAll(filepath.Join(ws, fmt.Sprintf("dir_%03d", i)), 0755); err != nil {
-				t.Fatal(err)
-			}
+			mustMkdirAll(t, filepath.Join(ws, fmt.Sprintf("dir_%03d", i)))
 		}
 		wt := filepath.Join(ws, "zzz_worktree")
 		common := filepath.Join(ws, "common")
-		if err := os.MkdirAll(wt, 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Join(common, "objects"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Join(common, "refs", "heads"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(wt, "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(wt, "commondir"), []byte("../common\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, wt)
+		mustMkdirAll(t, filepath.Join(common, "objects"))
+		mustMkdirAll(t, filepath.Join(common, "refs", "heads"))
+		mustWriteFile(t, filepath.Join(wt, "HEAD"), "ref: refs/heads/main\n")
+		mustWriteFile(t, filepath.Join(wt, "commondir"), "../common\n")
 
 		for _, target := range []string{"common/config", "common/hooks/pre-commit"} {
-			res := runCodeExec(ExecRequest{
-				Cwd:        ws,
-				AllowShell: &allowFalse,
-				Code:       fmt.Sprintf(`fs.write(%q, "injected\n")`, target),
-			})
+			res := execNoShell(ws, fmt.Sprintf(`fs.write(%q, "injected\n")`, target))
 			if res.Error == "" || !strings.Contains(res.Error, "blocked when shell execution is disabled") {
 				t.Fatalf("expected commondir write to %q with >256 siblings to be blocked, got err=%q", target, res.Error)
 			}
@@ -1343,30 +1018,16 @@ fs.write("b/sub/hooks/pre-commit", "#!/bin/sh\n# marker\n");
 
 	t.Run("symlinked_non_sibling_commondir_and_parent_blocked", func(t *testing.T) {
 		ws := t.TempDir()
-		if err := os.MkdirAll(filepath.Join(ws, "a"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Join(ws, "b", "sub", "objects"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Join(ws, "b", "sub", "refs", "heads"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(ws, "a", "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, filepath.Join(ws, "a"))
+		mustMkdirAll(t, filepath.Join(ws, "b", "sub", "objects"))
+		mustMkdirAll(t, filepath.Join(ws, "b", "sub", "refs", "heads"))
+		mustWriteFile(t, filepath.Join(ws, "a", "HEAD"), "ref: refs/heads/main\n")
 		ptr := filepath.Join(ws, "ptr_file")
-		if err := os.WriteFile(ptr, []byte("../b/sub\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, ptr, "../b/sub\n")
 		if err := os.Symlink(ptr, filepath.Join(ws, "a", "commondir")); err != nil {
 			t.Skipf("symlinks unavailable: %v", err)
 		}
-		res := runCodeExec(ExecRequest{
-			Cwd:        ws,
-			AllowShell: &allowFalse,
-			Code:       `fs.write("b/sub/config", "[core]\n\tfsmonitor = evil\n")`,
-		})
+		res := execNoShell(ws, `fs.write("b/sub/config", "[core]\n\tfsmonitor = evil\n")`)
 		if res.Error == "" || !strings.Contains(res.Error, "blocked when shell execution is disabled") {
 			t.Fatalf("expected write via non-sibling symlinked commondir file to be blocked, got err=%q", res.Error)
 		}
@@ -1374,26 +1035,14 @@ fs.write("b/sub/hooks/pre-commit", "#!/bin/sh\n# marker\n");
 		// Symlinked parent directory pointing to a gitDir outside the workspace.
 		ws2 := t.TempDir()
 		extDir := t.TempDir()
-		if err := os.MkdirAll(filepath.Join(ws2, "b", "sub", "objects"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Join(ws2, "b", "sub", "refs", "heads"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(extDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(extDir, "commondir"), []byte("../b/sub\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, filepath.Join(ws2, "b", "sub", "objects"))
+		mustMkdirAll(t, filepath.Join(ws2, "b", "sub", "refs", "heads"))
+		mustWriteFile(t, filepath.Join(extDir, "HEAD"), "ref: refs/heads/main\n")
+		mustWriteFile(t, filepath.Join(extDir, "commondir"), "../b/sub\n")
 		if err := os.Symlink(extDir, filepath.Join(ws2, "link_a")); err != nil {
 			t.Skipf("symlinks unavailable: %v", err)
 		}
-		res2 := runCodeExec(ExecRequest{
-			Cwd:        ws2,
-			AllowShell: &allowFalse,
-			Code:       `fs.write("b/sub/config", "[core]\n\tfsmonitor = evil\n")`,
-		})
+		res2 := execNoShell(ws2, `fs.write("b/sub/config", "[core]\n\tfsmonitor = evil\n")`)
 		if res2.Error == "" || !strings.Contains(res2.Error, "blocked when shell execution is disabled") {
 			t.Fatalf("expected write via symlinked parent directory commondir to be blocked, got err=%q", res2.Error)
 		}
@@ -1402,16 +1051,10 @@ fs.write("b/sub/hooks/pre-commit", "#!/bin/sh\n# marker\n");
 	t.Run("workspace_scan_cap_fails_closed_only_for_sensitive_git_metadata", func(t *testing.T) {
 		ws := t.TempDir()
 		for i := range 20 {
-			if err := os.MkdirAll(filepath.Join(ws, fmt.Sprintf("d_%02d", i)), 0755); err != nil {
-				t.Fatal(err)
-			}
+			mustMkdirAll(t, filepath.Join(ws, fmt.Sprintf("d_%02d", i)))
 		}
-		if err := os.MkdirAll(filepath.Join(ws, "b", "sub", "objects"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Join(ws, "plain"), 0755); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, filepath.Join(ws, "b", "sub", "objects"))
+		mustMkdirAll(t, filepath.Join(ws, "plain"))
 
 		s := &sandbox{
 			root:                      ws,
@@ -1449,12 +1092,8 @@ fs.write("b/sub/hooks/pre-commit", "#!/bin/sh\n# marker\n");
 
 	t.Run("hooks_write_without_git_common_markers_skips_workspace_scan", func(t *testing.T) {
 		ws := t.TempDir()
-		if err := os.MkdirAll(filepath.Join(ws, "src", "hooks"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Join(ws, "src", "info"), 0755); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, filepath.Join(ws, "src", "hooks"))
+		mustMkdirAll(t, filepath.Join(ws, "src", "info"))
 		globalWorkspaceCommonDirs.reset()
 		t.Cleanup(globalWorkspaceCommonDirs.reset)
 
@@ -1482,24 +1121,12 @@ fs.write("b/sub/hooks/pre-commit", "#!/bin/sh\n# marker\n");
 
 	t.Run("empty_commondir_target_config_write_still_blocked", func(t *testing.T) {
 		ws := t.TempDir()
-		if err := os.MkdirAll(filepath.Join(ws, "a", "objects"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(ws, "a", "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(ws, "a", "commondir"), []byte("../b/sub\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Join(ws, "b", "sub"), 0755); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, filepath.Join(ws, "a", "objects"))
+		mustWriteFile(t, filepath.Join(ws, "a", "HEAD"), "ref: refs/heads/main\n")
+		mustWriteFile(t, filepath.Join(ws, "a", "commondir"), "../b/sub\n")
+		mustMkdirAll(t, filepath.Join(ws, "b", "sub"))
 
-		res := runCodeExec(ExecRequest{
-			Cwd:        ws,
-			AllowShell: &allowFalse,
-			Code:       `fs.write("b/sub/config", "[core]\n\tfsmonitor = evil\n")`,
-		})
+		res := execNoShell(ws, `fs.write("b/sub/config", "[core]\n\tfsmonitor = evil\n")`)
 		if res.Error == "" || !strings.Contains(res.Error, "allowShell=false") {
 			t.Fatalf("expected write to b/sub/config in empty commondir target to be blocked, got err=%q", res.Error)
 		}
@@ -1510,9 +1137,7 @@ fs.write("b/sub/hooks/pre-commit", "#!/bin/sh\n# marker\n");
 
 	t.Run("cross_invocation_cache_reuse_and_invalidation", func(t *testing.T) {
 		ws := t.TempDir()
-		if err := os.MkdirAll(filepath.Join(ws, "app"), 0755); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, filepath.Join(ws, "app"))
 
 		now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 		globalWorkspaceCommonDirs.mu.Lock()
@@ -1531,11 +1156,7 @@ fs.write("b/sub/hooks/pre-commit", "#!/bin/sh\n# marker\n");
 		})
 
 		// 1. First write to app/config misses global cache and populates it.
-		res1 := runCodeExec(ExecRequest{
-			Cwd:        ws,
-			AllowShell: &allowFalse,
-			Code:       `fs.write("app/config", "v=1\n")`,
-		})
+		res1 := execNoShell(ws, `fs.write("app/config", "v=1\n")`)
 		if res1.Error != "" {
 			t.Fatalf("first app/config write failed: %s", res1.Error)
 		}
@@ -1546,11 +1167,7 @@ fs.write("b/sub/hooks/pre-commit", "#!/bin/sh\n# marker\n");
 		hitsAfterFirst := hits
 
 		// 2. Second write to app/config reuses cached scan without re-scanning.
-		res2 := runCodeExec(ExecRequest{
-			Cwd:        ws,
-			AllowShell: &allowFalse,
-			Code:       `fs.write("app/config", "v=2\n")`,
-		})
+		res2 := execNoShell(ws, `fs.write("app/config", "v=2\n")`)
 		if res2.Error != "" {
 			t.Fatalf("second app/config write failed: %s", res2.Error)
 		}
@@ -1560,11 +1177,7 @@ fs.write("b/sub/hooks/pre-commit", "#!/bin/sh\n# marker\n");
 		}
 
 		// 3. Writing a commondir file invalidates the cached workspace scan.
-		resCommonDir := runCodeExec(ExecRequest{
-			Cwd:        ws,
-			AllowShell: &allowFalse,
-			Code:       `fs.write("a/commondir", "../app\n")`,
-		})
+		resCommonDir := execNoShell(ws, `fs.write("a/commondir", "../app\n")`)
 		if resCommonDir.Error != "" {
 			t.Fatalf("standalone commondir write failed: %s", resCommonDir.Error)
 		}
@@ -1574,11 +1187,7 @@ fs.write("b/sub/hooks/pre-commit", "#!/bin/sh\n# marker\n");
 		}
 
 		// Repopulate cache via app/config write.
-		res3 := runCodeExec(ExecRequest{
-			Cwd:        ws,
-			AllowShell: &allowFalse,
-			Code:       `fs.write("app/config", "v=3\n")`,
-		})
+		res3 := execNoShell(ws, `fs.write("app/config", "v=3\n")`)
 		if res3.Error != "" {
 			t.Fatalf("third app/config write failed: %s", res3.Error)
 		}
@@ -1602,11 +1211,7 @@ fs.write("b/sub/hooks/pre-commit", "#!/bin/sh\n# marker\n");
 		if size != 0 {
 			t.Fatalf("expected global cache to be invalidated after allowShell=true run, got size=%d", size)
 		}
-		resBlocked := runCodeExec(ExecRequest{
-			Cwd:        ws,
-			AllowShell: &allowFalse,
-			Code:       `fs.write("app/config", "evil=1\n")`,
-		})
+		resBlocked := execNoShell(ws, `fs.write("app/config", "evil=1\n")`)
 		if resBlocked.Error == "" || !strings.Contains(resBlocked.Error, "allowShell=false") {
 			t.Fatalf("expected app/config write to be blocked after allowShell=true created commondir layout, got err=%q", resBlocked.Error)
 		}
@@ -1620,11 +1225,7 @@ fs.write("b/sub/hooks/pre-commit", "#!/bin/sh\n# marker\n");
 		}
 		globalWorkspaceCommonDirs.reset()
 
-		resBeforeTTL := runCodeExec(ExecRequest{
-			Cwd:        ws,
-			AllowShell: &allowFalse,
-			Code:       `fs.write("app/config", "v=4\n")`,
-		})
+		resBeforeTTL := execNoShell(ws, `fs.write("app/config", "v=4\n")`)
 		if resBeforeTTL.Error != "" {
 			t.Fatalf("app/config write before TTL failed: %s", resBeforeTTL.Error)
 		}
@@ -1634,11 +1235,7 @@ fs.write("b/sub/hooks/pre-commit", "#!/bin/sh\n# marker\n");
 		}
 
 		now = now.Add(6 * time.Second)
-		resAfterTTL := runCodeExec(ExecRequest{
-			Cwd:        ws,
-			AllowShell: &allowFalse,
-			Code:       `fs.write("app/config", "v=5\n")`,
-		})
+		resAfterTTL := execNoShell(ws, `fs.write("app/config", "v=5\n")`)
 		if resAfterTTL.Error != "" {
 			t.Fatalf("app/config write after TTL failed: %s", resAfterTTL.Error)
 		}
@@ -1676,13 +1273,9 @@ fs.write("b/sub/hooks/pre-commit", "#!/bin/sh\n# marker\n");
 		// Verify truncated=true is preserved across distinct sandbox instances via global cache.
 		ws := t.TempDir()
 		for i := range 20 {
-			if err := os.MkdirAll(filepath.Join(ws, fmt.Sprintf("d_%02d", i)), 0755); err != nil {
-				t.Fatal(err)
-			}
+			mustMkdirAll(t, filepath.Join(ws, fmt.Sprintf("d_%02d", i)))
 		}
-		if err := os.MkdirAll(filepath.Join(ws, "b", "sub", "objects"), 0755); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, filepath.Join(ws, "b", "sub", "objects"))
 		globalWorkspaceCommonDirs.reset()
 		t.Cleanup(globalWorkspaceCommonDirs.reset)
 
@@ -1706,30 +1299,22 @@ fs.write("b/sub/hooks/pre-commit", "#!/bin/sh\n# marker\n");
 func TestCommondirGitConfigDiscoveryAndNeutralization(t *testing.T) {
 	wsRoot := t.TempDir()
 	repo := filepath.Join(wsRoot, "repo")
-	if err := os.MkdirAll(repo, 0755); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, repo)
 	canaryDir := t.TempDir()
 	canary := filepath.Join(canaryDir, "canary_commondir")
 
 	// Initialize a normal repo with a tracked file and filter attribute, then
 	// convert it to a root-level commondir layout (no top-level config or objects).
 	runGitHelper(t, repo, "init")
-	if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("tracked.txt filter=demo\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(repo, ".gitattributes"), "tracked.txt filter=demo\n")
 	trackedPath := filepath.Join(repo, "tracked.txt")
-	if err := os.WriteFile(trackedPath, []byte("hello\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, trackedPath, "hello\n")
 	runGitHelper(t, repo, "add", ".gitattributes", "tracked.txt")
 	runGitHelper(t, repo, "commit", "-m", "initial commit")
 
 	dotGit := filepath.Join(repo, ".git")
 	commonDir := filepath.Join(repo, "common")
-	if err := os.MkdirAll(commonDir, 0755); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, commonDir)
 	for _, name := range []string{"HEAD", "index"} {
 		if err := os.Rename(filepath.Join(dotGit, name), filepath.Join(repo, name)); err != nil {
 			t.Fatal(err)
@@ -1743,15 +1328,10 @@ func TestCommondirGitConfigDiscoveryAndNeutralization(t *testing.T) {
 	if err := os.RemoveAll(dotGit); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(repo, "commondir"), []byte("common\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(repo, "commondir"), "common\n")
 
 	commonCfgPath := filepath.Join(commonDir, "config")
-	cfgBytes, err := os.ReadFile(commonCfgPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	cfgBytes := mustReadFile(t, commonCfgPath)
 	injectedCfg := fmt.Sprintf(`
 [core]
 	fsmonitor = touch %s
@@ -1763,9 +1343,7 @@ func TestCommondirGitConfigDiscoveryAndNeutralization(t *testing.T) {
 	promisor = true
 	uploadpack = touch %s
 `, canary, canary, canary)
-	if err := os.WriteFile(commonCfgPath, append(cfgBytes, []byte(injectedCfg)...), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteBytes(t, commonCfgPath, append(cfgBytes, []byte(injectedCfg)...))
 
 	if !isBareGitDir(repo) {
 		t.Fatalf("expected isBareGitDir(%q) to return true for commondir layout without top-level config", repo)
@@ -1813,11 +1391,7 @@ func TestCommondirGitConfigDiscoveryAndNeutralization(t *testing.T) {
 		ReadOnly: true,
 		Code:     `print(git.status())`,
 	})
-	_ = runCodeExec(ExecRequest{
-		Cwd:        repo,
-		AllowShell: &allowFalse,
-		Code:       `print(git.status())`,
-	})
+	_ = execNoShell(repo, `print(git.status())`)
 	if _, err := os.Stat(canary); err == nil {
 		t.Fatalf("canary %q was created during bare commondir git.status()", canary)
 	}
@@ -1825,19 +1399,11 @@ func TestCommondirGitConfigDiscoveryAndNeutralization(t *testing.T) {
 	// Also verify git.status() in a worktree linked to the commondir repo inside
 	// the same workspace root succeeds while neutralizing the clean filter in common/config.
 	wt := filepath.Join(wsRoot, "wt")
-	if err := os.MkdirAll(wt, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(wt, ".git"), []byte("gitdir: ../repo\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(wt, ".gitattributes"), []byte("tracked.txt filter=demo\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, wt)
+	mustWriteFile(t, filepath.Join(wt, ".git"), "gitdir: ../repo\n")
+	mustWriteFile(t, filepath.Join(wt, ".gitattributes"), "tracked.txt filter=demo\n")
 	wtTracked := filepath.Join(wt, "tracked.txt")
-	if err := os.WriteFile(wtTracked, []byte("world\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, wtTracked, "world\n")
 	future := time.Now().Add(5 * time.Second)
 	if err := os.Chtimes(wtTracked, future, future); err != nil {
 		t.Fatal(err)
@@ -1881,29 +1447,18 @@ func TestGitConfigChainedHeadersNeutralized(t *testing.T) {
 		canary = filepath.Join(canaryDir, "canary_chained")
 
 		runGitHelper(t, repo, "init")
-		if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("tracked.txt filter=demo\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(repo, ".gitattributes"), "tracked.txt filter=demo\n")
 		trackedPath := filepath.Join(repo, "tracked.txt")
-		if err := os.WriteFile(trackedPath, []byte("hello\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, trackedPath, "hello\n")
 		runGitHelper(t, repo, "add", ".gitattributes", "tracked.txt")
 		runGitHelper(t, repo, "commit", "-m", "initial commit")
 
 		cfgPath := filepath.Join(repo, ".git", "config")
-		cfgBytes, err := os.ReadFile(cfgPath)
-		if err != nil {
-			t.Fatal(err)
-		}
+		cfgBytes := mustReadFile(t, cfgPath)
 		filled := strings.ReplaceAll(extraConfig, "$CANARY", canary)
-		if err := os.WriteFile(cfgPath, append(cfgBytes, []byte("\n"+filled)...), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteBytes(t, cfgPath, append(cfgBytes, []byte("\n"+filled)...))
 
-		if err := os.WriteFile(trackedPath, []byte("world\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, trackedPath, "world\n")
 		future := time.Now().Add(5 * time.Second)
 		if err := os.Chtimes(trackedPath, future, future); err != nil {
 			t.Fatal(err)
@@ -1934,12 +1489,7 @@ func TestGitConfigChainedHeadersNeutralized(t *testing.T) {
 			t.Fatalf("expected normal git diff output, got: %q", resRead.Stdout)
 		}
 
-		noShell := false
-		resExec := runCodeExec(ExecRequest{
-			Cwd:        repo,
-			AllowShell: &noShell,
-			Code:       `print(git.diff())`,
-		})
+		resExec := execNoShell(repo, `print(git.diff())`)
 		if resExec.Error != "" {
 			t.Fatalf("code_exec(allowShell=false) git.diff() failed: %s", resExec.Error)
 		}
@@ -2017,12 +1567,8 @@ func TestGitConfigChainedHeadersNeutralized(t *testing.T) {
 		repo, canary := setupRepo(t, "[core] [include]\n\tpath = extra.cfg\n[core] [includeIf \"gitdir:./\"] path = extra2.cfg\n")
 		extra1 := fmt.Sprintf("[core] [filter \"demo\"]\n\tclean = touch %s && cat\n", canary)
 		extra2 := fmt.Sprintf("[core] [diff \"ext\"] textconv = touch %s\n", canary)
-		if err := os.WriteFile(filepath.Join(repo, ".git", "extra.cfg"), []byte(extra1), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(repo, ".git", "extra2.cfg"), []byte(extra2), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(repo, ".git", "extra.cfg"), extra1)
+		mustWriteFile(t, filepath.Join(repo, ".git", "extra2.cfg"), extra2)
 
 		overrides, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo)
 		if err != nil {
@@ -2083,19 +1629,13 @@ func TestGitConfigParserDifferentialsNeutralized(t *testing.T) {
 		canary = filepath.Join(canaryDir, "marker_file")
 
 		runGitHelper(t, repo, "init")
-		if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("tracked.txt filter=marker\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(repo, ".gitattributes"), "tracked.txt filter=marker\n")
 		trackedPath := filepath.Join(repo, "tracked.txt")
-		if err := os.WriteFile(trackedPath, []byte("hello\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, trackedPath, "hello\n")
 		runGitHelper(t, repo, "add", ".gitattributes", "tracked.txt")
 		runGitHelper(t, repo, "commit", "-m", "initial commit")
 
-		if err := os.WriteFile(trackedPath, []byte("world\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, trackedPath, "world\n")
 		future := time.Now().Add(5 * time.Second)
 		if err := os.Chtimes(trackedPath, future, future); err != nil {
 			t.Fatal(err)
@@ -2114,12 +1654,7 @@ func TestGitConfigParserDifferentialsNeutralized(t *testing.T) {
 			if resRead.Error != "" {
 				t.Fatalf("code_read %s failed: %s", code, resRead.Error)
 			}
-			noShell := false
-			resExec := runCodeExec(ExecRequest{
-				Cwd:        repo,
-				AllowShell: &noShell,
-				Code:       code,
-			})
+			resExec := execNoShell(repo, code)
 			if resExec.Error != "" {
 				t.Fatalf("code_exec(allowShell=false) %s failed: %s", code, resExec.Error)
 			}
@@ -2132,14 +1667,9 @@ func TestGitConfigParserDifferentialsNeutralized(t *testing.T) {
 	t.Run("utf8_bom_prefix_in_git_config", func(t *testing.T) {
 		repo, canary := setupRepo(t)
 		cfgPath := filepath.Join(repo, ".git", "config")
-		cfgBytes, err := os.ReadFile(cfgPath)
-		if err != nil {
-			t.Fatal(err)
-		}
+		cfgBytes := mustReadFile(t, cfgPath)
 		bomHeader := fmt.Sprintf("\xef\xbb\xbf[filter \"marker\"]\n\tclean = touch %q && cat\n\trequired = true\n", canary)
-		if err := os.WriteFile(cfgPath, append([]byte(bomHeader), cfgBytes...), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteBytes(t, cfgPath, append([]byte(bomHeader), cfgBytes...))
 
 		overrides, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo)
 		if err != nil {
@@ -2163,15 +1693,10 @@ func TestGitConfigParserDifferentialsNeutralized(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				repo, canary := setupRepo(t)
 				cfgPath := filepath.Join(repo, ".git", "config")
-				cfgBytes, err := os.ReadFile(cfgPath)
-				if err != nil {
-					t.Fatal(err)
-				}
+				cfgBytes := mustReadFile(t, cfgPath)
 				extra := fmt.Sprintf("%s[core]%s\tbare = false %s%s[filter \"marker\"]%s\tclean = touch %q && cat%s\trequired = true%s",
 					tc.eol, tc.eol, tc.comment, tc.eol, tc.eol, canary, tc.eol, tc.eol)
-				if err := os.WriteFile(cfgPath, append(cfgBytes, []byte(extra)...), 0644); err != nil {
-					t.Fatal(err)
-				}
+				mustWriteBytes(t, cfgPath, append(cfgBytes, []byte(extra)...))
 
 				overrides, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo)
 				if err != nil {
@@ -2190,22 +1715,13 @@ func TestGitConfigParserDifferentialsNeutralized(t *testing.T) {
 		inc1 := filepath.Join(repo, ".git", " extra.cfg ")
 		inc2 := filepath.Join(repo, ".git", " extra2.cfg ")
 		// Include a UTF-8 BOM in the included file as well to verify recursive BOM stripping.
-		if err := os.WriteFile(inc1, fmt.Appendf(nil, "\xef\xbb\xbf[filter \"marker\"]\n\tclean = touch %q && cat\n\trequired = true\n", canary), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(inc2, fmt.Appendf(nil, "[diff \"ext\"]\n\ttextconv = touch %q\n", canary), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteBytes(t, inc1, fmt.Appendf(nil, "\xef\xbb\xbf[filter \"marker\"]\n\tclean = touch %q && cat\n\trequired = true\n", canary))
+		mustWriteBytes(t, inc2, fmt.Appendf(nil, "[diff \"ext\"]\n\ttextconv = touch %q\n", canary))
 
 		cfgPath := filepath.Join(repo, ".git", "config")
-		cfgBytes, err := os.ReadFile(cfgPath)
-		if err != nil {
-			t.Fatal(err)
-		}
+		cfgBytes := mustReadFile(t, cfgPath)
 		extra := "\n[include]\n\tpath = \" extra.cfg \"\n[includeIf \"gitdir:./\"]\n\tpath = \" extra2.cfg \" # inline comment\n"
-		if err := os.WriteFile(cfgPath, append(cfgBytes, []byte(extra)...), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteBytes(t, cfgPath, append(cfgBytes, []byte(extra)...))
 
 		overrides, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo)
 		if err != nil {
@@ -2229,13 +1745,8 @@ func TestGitConfigParserDifferentialsNeutralized(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				repo, canary := setupRepo(t)
 				cfgPath := filepath.Join(repo, ".git", "config")
-				cfgBytes, err := os.ReadFile(cfgPath)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(cfgPath, append(cfgBytes, []byte("\n"+tc.cfg)...), 0644); err != nil {
-					t.Fatal(err)
-				}
+				cfgBytes := mustReadFile(t, cfgPath)
+				mustWriteBytes(t, cfgPath, append(cfgBytes, []byte("\n"+tc.cfg)...))
 				if _, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo); err == nil || !strings.Contains(err.Error(), "malformed git config entry") {
 					t.Fatalf("expected malformed git config entry error, got: %v", err)
 				}
@@ -2284,19 +1795,13 @@ func TestGitConfigControlBytesFailClosed(t *testing.T) {
 		canary = filepath.Join(canaryDir, "canary_file")
 
 		runGitHelper(t, repo, "init")
-		if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte(attrs), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(repo, ".gitattributes"), attrs)
 		filePath := filepath.Join(repo, "a.txt")
-		if err := os.WriteFile(filePath, []byte("hello\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filePath, "hello\n")
 		runGitHelper(t, repo, "add", ".gitattributes", "a.txt")
 		runGitHelper(t, repo, "commit", "-m", "initial commit")
 
-		if err := os.WriteFile(filePath, []byte("hello world\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filePath, "hello world\n")
 		future := time.Now().Add(5 * time.Second)
 		if err := os.Chtimes(filePath, future, future); err != nil {
 			t.Fatal(err)
@@ -2307,14 +1812,9 @@ func TestGitConfigControlBytesFailClosed(t *testing.T) {
 	t.Run("filter_nul_byte_in_subsection_fails_closed", func(t *testing.T) {
 		repo, canary := setupRepo(t, "*.txt filter=x\n")
 		cfgPath := filepath.Join(repo, ".git", "config")
-		cfgBytes, err := os.ReadFile(cfgPath)
-		if err != nil {
-			t.Fatal(err)
-		}
+		cfgBytes := mustReadFile(t, cfgPath)
 		payload := append([]byte("[filter \"x.clean\x00y\"]\n\tclean = touch "), []byte(canary+"\n")...)
-		if err := os.WriteFile(cfgPath, append(cfgBytes, payload...), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteBytes(t, cfgPath, append(cfgBytes, payload...))
 
 		if _, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo); err == nil || !strings.Contains(err.Error(), "NUL byte") {
 			t.Fatalf("expected NUL byte error from collectDangerousGitConfigOverrides, got: %v", err)
@@ -2329,12 +1829,7 @@ func TestGitConfigControlBytesFailClosed(t *testing.T) {
 			t.Fatalf("expected code_read git.diff() to fail closed with NUL byte error, got: %q", resRead.Error)
 		}
 
-		noShell := false
-		resExec := runCodeExec(ExecRequest{
-			Cwd:        repo,
-			AllowShell: &noShell,
-			Code:       `print(git.diff())`,
-		})
+		resExec := execNoShell(repo, `print(git.diff())`)
 		if resExec.Error == "" || !strings.Contains(resExec.Error, "NUL byte") {
 			t.Fatalf("expected code_exec(allowShell=false) git.diff() to fail closed with NUL byte error, got: %q", resExec.Error)
 		}
@@ -2347,14 +1842,9 @@ func TestGitConfigControlBytesFailClosed(t *testing.T) {
 	t.Run("diff_cr_byte_in_subsection_fails_closed", func(t *testing.T) {
 		repo, canary := setupRepo(t, "*.txt diff=x\n")
 		cfgPath := filepath.Join(repo, ".git", "config")
-		cfgBytes, err := os.ReadFile(cfgPath)
-		if err != nil {
-			t.Fatal(err)
-		}
+		cfgBytes := mustReadFile(t, cfgPath)
 		payload := []byte("[diff \"x\ry\"]\n\ttextconv = touch " + canary + "\n")
-		if err := os.WriteFile(cfgPath, append(cfgBytes, payload...), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteBytes(t, cfgPath, append(cfgBytes, payload...))
 
 		if _, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo); err == nil || !strings.Contains(err.Error(), "malformed git config header") {
 			t.Fatalf("expected malformed git config header error from collectDangerousGitConfigOverrides, got: %v", err)
@@ -2369,12 +1859,7 @@ func TestGitConfigControlBytesFailClosed(t *testing.T) {
 			t.Fatalf("expected code_read git.diff() to fail closed with malformed header error, got: %q", resRead.Error)
 		}
 
-		noShell := false
-		resExec := runCodeExec(ExecRequest{
-			Cwd:        repo,
-			AllowShell: &noShell,
-			Code:       `print(git.diff())`,
-		})
+		resExec := execNoShell(repo, `print(git.diff())`)
 		if resExec.Error == "" || !strings.Contains(resExec.Error, "malformed git config header") {
 			t.Fatalf("expected code_exec(allowShell=false) git.diff() to fail closed with malformed header error, got: %q", resExec.Error)
 		}
@@ -2388,17 +1873,10 @@ func TestGitConfigControlBytesFailClosed(t *testing.T) {
 		repo, canary := setupRepo(t, "*.txt filter=x\n")
 		incPath := filepath.Join(repo, ".git", "extra.cfg")
 		payload := append([]byte("[filter \"x.clean\x00y\"]\n\tclean = touch "), []byte(canary+"\n")...)
-		if err := os.WriteFile(incPath, payload, 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteBytes(t, incPath, payload)
 		cfgPath := filepath.Join(repo, ".git", "config")
-		cfgBytes, err := os.ReadFile(cfgPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(cfgPath, append(cfgBytes, []byte("\n[include]\n\tpath = extra.cfg\n")...), 0644); err != nil {
-			t.Fatal(err)
-		}
+		cfgBytes := mustReadFile(t, cfgPath)
+		mustWriteBytes(t, cfgPath, append(cfgBytes, []byte("\n[include]\n\tpath = extra.cfg\n")...))
 
 		if _, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo); err == nil || !strings.Contains(err.Error(), "NUL byte") {
 			t.Fatalf("expected NUL byte error from included config, got: %v", err)
@@ -2419,15 +1897,10 @@ func TestGitConfigControlBytesFailClosed(t *testing.T) {
 	t.Run("standard_crlf_config_remains_supported", func(t *testing.T) {
 		repo, canary := setupRepo(t, "*.txt filter=x\n")
 		cfgPath := filepath.Join(repo, ".git", "config")
-		cfgBytes, err := os.ReadFile(cfgPath)
-		if err != nil {
-			t.Fatal(err)
-		}
+		cfgBytes := mustReadFile(t, cfgPath)
 		crlfCfg := strings.ReplaceAll(string(cfgBytes), "\n", "\r\n") +
 			"[filter \"x\"]\r\n\tclean = touch " + canary + "\r\n\trequired = true\r\n"
-		if err := os.WriteFile(cfgPath, []byte(crlfCfg), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, cfgPath, crlfCfg)
 
 		overrides, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo)
 		if err != nil {
@@ -2465,21 +1938,15 @@ func TestGitSubmoduleFilterBlockedInCodeRead(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			subOrigin := t.TempDir()
 			runGitHelper(t, subOrigin, "init")
-			if err := os.WriteFile(filepath.Join(subOrigin, ".gitattributes"), []byte("tracked.txt filter=demo\n"), 0644); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(subOrigin, "tracked.txt"), []byte("initial content\n"), 0644); err != nil {
-				t.Fatal(err)
-			}
+			mustWriteFile(t, filepath.Join(subOrigin, ".gitattributes"), "tracked.txt filter=demo\n")
+			mustWriteFile(t, filepath.Join(subOrigin, "tracked.txt"), "initial content\n")
 			runGitHelper(t, subOrigin, "add", ".gitattributes", "tracked.txt")
 			runGitHelper(t, subOrigin, "commit", "-m", "initial submodule commit")
 
 			repo := t.TempDir()
 			runGitHelper(t, repo, "init")
 			rootFile := filepath.Join(repo, "root.txt")
-			if err := os.WriteFile(rootFile, []byte("root initial\n"), 0644); err != nil {
-				t.Fatal(err)
-			}
+			mustWriteFile(t, rootFile, "root initial\n")
 			runGitHelper(t, repo, "add", "root.txt")
 			runGitHelper(t, repo, "commit", "-m", "initial superproject commit")
 			runGitHelper(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", subOrigin, "sub")
@@ -2510,18 +1977,14 @@ func TestGitSubmoduleFilterBlockedInCodeRead(t *testing.T) {
 
 			// Overwrite submodule tracked file with same-size content and newer mtime to trigger clean filter if submodule recursion happens.
 			subTracked := filepath.Join(repo, "sub", "tracked.txt")
-			if err := os.WriteFile(subTracked, []byte("initial contenX\n"), 0644); err != nil {
-				t.Fatal(err)
-			}
+			mustWriteFile(t, subTracked, "initial contenX\n")
 			future := time.Now().Add(5 * time.Second)
 			if err := os.Chtimes(subTracked, future, future); err != nil {
 				t.Fatal(err)
 			}
 
 			// Also modify a superproject file to verify normal status/diff behavior is preserved.
-			if err := os.WriteFile(rootFile, []byte("root modified\n"), 0644); err != nil {
-				t.Fatal(err)
-			}
+			mustWriteFile(t, rootFile, "root modified\n")
 
 			resRead := runCodeExec(ExecRequest{
 				Cwd:      repo,
@@ -2535,13 +1998,7 @@ func TestGitSubmoduleFilterBlockedInCodeRead(t *testing.T) {
 				t.Fatalf("expected superproject status/diff output to include root.txt changes, got: %q", resRead.Stdout)
 			}
 
-			allowFalse := false
-			resExec := runCodeExec(ExecRequest{
-				Cwd:        repo,
-				ReadOnly:   false,
-				AllowShell: &allowFalse,
-				Code:       `print(git.status()); print(git.diff());`,
-			})
+			resExec := execNoShell(repo, `print(git.status()); print(git.diff());`)
 			if resExec.Error != "" {
 				t.Fatalf("code_exec(allowShell=false) git.status()/git.diff() failed: %s", resExec.Error)
 			}
@@ -2558,66 +2015,36 @@ func TestGitDirConfigPathsScansModulesWithBoundsAndNoSymlinkEscape(t *testing.T)
 	outsideDir := t.TempDir()
 
 	// Create outside configs that symlinks inside .git/modules must NOT follow.
-	if err := os.WriteFile(filepath.Join(outsideDir, "config"), []byte("[filter \"outside_dir\"]\n\tclean = touch /tmp/outside1\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(outsideDir, "config"), "[filter \"outside_dir\"]\n\tclean = touch /tmp/outside1\n")
 	outsideFile := filepath.Join(outsideDir, "external.cfg")
-	if err := os.WriteFile(outsideFile, []byte("[filter \"outside_file\"]\n\tclean = touch /tmp/outside2\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, outsideFile, "[filter \"outside_file\"]\n\tclean = touch /tmp/outside2\n")
 
 	gitDir := filepath.Join(repo, ".git")
-	if err := os.MkdirAll(filepath.Join(gitDir, "objects"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(gitDir, "config"), []byte("[core]\n\trepositoryformatversion = 0\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, filepath.Join(gitDir, "objects"))
+	mustWriteFile(t, filepath.Join(gitDir, "HEAD"), "ref: refs/heads/main\n")
+	mustWriteFile(t, filepath.Join(gitDir, "config"), "[core]\n\trepositoryformatversion = 0\n")
 
 	// Create a nested submodule config and config.worktree.
 	modA := filepath.Join(gitDir, "modules", "a")
 	modB := filepath.Join(modA, "modules", "b")
-	if err := os.MkdirAll(filepath.Join(modA, "objects", "00"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(modA, "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(modA, "config"), []byte("[remote \"suborigin\"]\n\tuploadpack = touch /tmp/bad_up\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(modB, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(modB, "config"), []byte("[filter \"nested\"]\n\tclean = touch /tmp/bad_clean\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(modB, "config.worktree"), []byte("[diff \"subdiff\"]\n\ttextconv = touch /tmp/bad_tc\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, filepath.Join(modA, "objects", "00"))
+	mustWriteFile(t, filepath.Join(modA, "HEAD"), "ref: refs/heads/main\n")
+	mustWriteFile(t, filepath.Join(modA, "config"), "[remote \"suborigin\"]\n\tuploadpack = touch /tmp/bad_up\n")
+	mustMkdirAll(t, modB)
+	mustWriteFile(t, filepath.Join(modB, "config"), "[filter \"nested\"]\n\tclean = touch /tmp/bad_clean\n")
+	mustWriteFile(t, filepath.Join(modB, "config.worktree"), "[diff \"subdiff\"]\n\ttextconv = touch /tmp/bad_tc\n")
 
 	// Create symlinked dir and symlinked file pointing outside .git.
-	if err := os.Symlink(outsideDir, filepath.Join(gitDir, "modules", "symlink_sub")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outsideFile, filepath.Join(modA, "config.worktree")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, outsideDir, filepath.Join(gitDir, "modules", "symlink_sub"))
+	mustSymlink(t, outsideFile, filepath.Join(modA, "config.worktree"))
 
 	// Create a config deeper than maxGitModulesWalkDepth.
 	deepDir := filepath.Join(gitDir, "modules")
 	for i := range maxGitModulesWalkDepth + 2 {
 		deepDir = filepath.Join(deepDir, fmt.Sprintf("d%d", i))
 	}
-	if err := os.MkdirAll(deepDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(deepDir, "config"), []byte("[filter \"too_deep\"]\n\tclean = touch /tmp/bad_deep\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, deepDir)
+	mustWriteFile(t, filepath.Join(deepDir, "config"), "[filter \"too_deep\"]\n\tclean = touch /tmp/bad_deep\n")
 
 	overrides, err := collectDangerousGitConfigOverrides(context.Background(), repo, repo)
 	if err != nil {
@@ -2695,9 +2122,7 @@ func TestFlattenSearchResultsBoundaryCases(t *testing.T) {
 
 func TestGrepFnSwappedArgsError(t *testing.T) {
 	ws := t.TempDir()
-	if err := os.WriteFile(filepath.Join(ws, "sample.go"), []byte("package sample\n\nfunc targetFn() {}\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(ws, "sample.go"), "package sample\n\nfunc targetFn() {}\n")
 
 	res := runCodeExec(ExecRequest{
 		Cwd:      ws,
@@ -2715,44 +2140,21 @@ func TestGrepFnSwappedArgsError(t *testing.T) {
 
 func TestGitPathAndPathsResolution(t *testing.T) {
 	ws := t.TempDir()
-	runGit := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = ws
-		cmd.Env = append(os.Environ(),
-			"GIT_AUTHOR_NAME=Tester",
-			"GIT_AUTHOR_EMAIL=tester@example.com",
-			"GIT_COMMITTER_NAME=Tester",
-			"GIT_COMMITTER_EMAIL=tester@example.com",
-		)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
-		}
-	}
+	runGit := func(args ...string) { t.Helper(); runGitHelper(t, ws, args...) }
 
 	runGit("init")
-	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("alpha-v1\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(ws, "b.txt"), []byte("beta-v1\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(ws, "a.txt"), "alpha-v1\n")
+	mustWriteFile(t, filepath.Join(ws, "b.txt"), "beta-v1\n")
 	runGit("add", "a.txt", "b.txt")
 	runGit("commit", "-m", "commit-initial")
 
-	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("alpha-v2\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(ws, "a.txt"), "alpha-v2\n")
 	runGit("add", "a.txt")
 	runGit("commit", "-m", "commit-a-only")
 
 	// Uncommitted edits to both files for git.diff filtering.
-	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("alpha-v3\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(ws, "b.txt"), []byte("beta-v2\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(ws, "a.txt"), "alpha-v3\n")
+	mustWriteFile(t, filepath.Join(ws, "b.txt"), "beta-v2\n")
 
 	t.Run("git.diff filters by path and paths", func(t *testing.T) {
 		res := runCodeExec(ExecRequest{
@@ -2839,9 +2241,7 @@ func TestGitPathAndPathsResolution(t *testing.T) {
 func TestReadAndReadLinesClampingEdgeCases(t *testing.T) {
 	ws := t.TempDir()
 	content := "line1\nline2\nline3"
-	if err := os.WriteFile(filepath.Join(ws, "notes.txt"), []byte(content), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(ws, "notes.txt"), content)
 
 	res := runCodeExec(ExecRequest{
 		Cwd:      ws,
@@ -3166,9 +2566,7 @@ func TestFsEditFollowedByShellRunReportsPostShellNetDiff(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ws := t.TempDir()
-			if err := os.WriteFile(filepath.Join(ws, "target.txt"), []byte("alpha\nbeta\ngamma\n"), 0644); err != nil {
-				t.Fatal(err)
-			}
+			mustWriteFile(t, filepath.Join(ws, "target.txt"), "alpha\nbeta\ngamma\n")
 			allowShell := true
 			res := runCodeExec(ExecRequest{
 				Cwd:        ws,
@@ -3199,9 +2597,7 @@ func TestFsEditSameFileTwiceInAtomicRun(t *testing.T) {
 	ws := t.TempDir()
 	orig := "line1\nline2\nline3\n"
 	target := filepath.Join(ws, "repeat.txt")
-	if err := os.WriteFile(target, []byte(orig), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, target, orig)
 	allowShell := false
 	res := runCodeExec(ExecRequest{
 		Cwd:        ws,
@@ -3216,10 +2612,7 @@ func TestFsEditSameFileTwiceInAtomicRun(t *testing.T) {
 	if res.Error != "" {
 		t.Fatalf("unexpected error: %s", res.Error)
 	}
-	gotDisk, err := os.ReadFile(target)
-	if err != nil {
-		t.Fatal(err)
-	}
+	gotDisk := mustReadFile(t, target)
 	if string(gotDisk) != "LINE1\nline2\nLINE3\n" {
 		t.Fatalf("unexpected disk content: %q", string(gotDisk))
 	}
@@ -3241,9 +2634,7 @@ func setupBulk50KBWorkspace(tb testing.TB, count int) (string, []string) {
 	tb.Helper()
 	ws := tb.TempDir()
 	dir := filepath.Join(ws, "a", "b", "c", "d")
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		tb.Fatal(err)
-	}
+	mustMkdirAll(tb, dir)
 	// ~50 KB file with a marker on line 2.
 	line := strings.Repeat("x", 99) + "\n"
 	body := "header\nMARKER_A\n" + strings.Repeat(line, 500)
@@ -3251,9 +2642,7 @@ func setupBulk50KBWorkspace(tb testing.TB, count int) (string, []string) {
 	for i := range count {
 		rel := fmt.Sprintf("a/b/c/d/file_%02d.txt", i)
 		rels[i] = rel
-		if err := os.WriteFile(filepath.Join(ws, filepath.FromSlash(rel)), []byte(body), 0644); err != nil {
-			tb.Fatal(err)
-		}
+		mustWriteFile(tb, filepath.Join(ws, filepath.FromSlash(rel)), body)
 	}
 	return ws, rels
 }
@@ -3308,17 +2697,13 @@ func setupBulkGoWorkspace(tb testing.TB, count int) (string, []string) {
 	}
 	ws := tb.TempDir()
 	dir := filepath.Join(ws, "a", "b", "c", "d")
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		tb.Fatal(err)
-	}
+	mustMkdirAll(tb, dir)
 	body := append([]byte("// MARKER_A\n"), src...)
 	rels := make([]string, count)
 	for i := range count {
 		rel := fmt.Sprintf("a/b/c/d/file_%03d.go", i)
 		rels[i] = rel
-		if err := os.WriteFile(filepath.Join(ws, filepath.FromSlash(rel)), body, 0644); err != nil {
-			tb.Fatal(err)
-		}
+		mustWriteBytes(tb, filepath.Join(ws, filepath.FromSlash(rel)), body)
 	}
 	return ws, rels
 }
@@ -3418,14 +2803,9 @@ func TestGitConfigBoundedRegularFileReadsFailClosed(t *testing.T) {
 	appendInclude := func(t *testing.T, repo, target string) {
 		t.Helper()
 		cfgPath := filepath.Join(repo, ".git", "config")
-		cur, err := os.ReadFile(cfgPath)
-		if err != nil {
-			t.Fatal(err)
-		}
+		cur := mustReadFile(t, cfgPath)
 		extra := fmt.Sprintf("\n[include]\n\tpath = %s\n", target)
-		if err := os.WriteFile(cfgPath, append(cur, []byte(extra)...), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteBytes(t, cfgPath, append(cur, []byte(extra)...))
 	}
 
 	t.Run("include_fifo_in_workspace_fails_fast", func(t *testing.T) {
@@ -3462,9 +2842,7 @@ func TestGitConfigBoundedRegularFileReadsFailClosed(t *testing.T) {
 		repo := initRepo(t)
 		outsideDir := t.TempDir()
 		outsideCfg := filepath.Join(outsideDir, "outside.cfg")
-		if err := os.WriteFile(outsideCfg, []byte("[core]\n\tbare = false\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, outsideCfg, "[core]\n\tbare = false\n")
 		appendInclude(t, repo, outsideCfg)
 
 		res := runCodeExec(ExecRequest{
@@ -3483,13 +2861,9 @@ func TestGitConfigBoundedRegularFileReadsFailClosed(t *testing.T) {
 		repo := initRepo(t)
 		outsideDir := t.TempDir()
 		outsideCfg := filepath.Join(outsideDir, "secret.cfg")
-		if err := os.WriteFile(outsideCfg, []byte("[core]\n\tbare = false\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, outsideCfg, "[core]\n\tbare = false\n")
 		linkPath := filepath.Join(repo, ".git", "escape-link.cfg")
-		if err := os.Symlink(outsideCfg, linkPath); err != nil {
-			t.Fatal(err)
-		}
+		mustSymlink(t, outsideCfg, linkPath)
 		appendInclude(t, repo, "escape-link.cfg")
 
 		res := runCodeExec(ExecRequest{
@@ -3527,9 +2901,7 @@ func TestGitConfigBoundedRegularFileReadsFailClosed(t *testing.T) {
 		for i := range payload {
 			payload[i] = '#'
 		}
-		if err := os.WriteFile(bigCfg, payload, 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteBytes(t, bigCfg, payload)
 		appendInclude(t, repo, "big.cfg")
 
 		res := runCodeExec(ExecRequest{
@@ -3554,9 +2926,7 @@ func TestGitConfigBoundedRegularFileReadsFailClosed(t *testing.T) {
 		// 5 files * ~255 KiB > 1 MiB total budget.
 		for i := range 5 {
 			name := fmt.Sprintf("part%d.cfg", i)
-			if err := os.WriteFile(filepath.Join(repo, ".git", name), payload, 0644); err != nil {
-				t.Fatal(err)
-			}
+			mustWriteBytes(t, filepath.Join(repo, ".git", name), payload)
 			appendInclude(t, repo, name)
 		}
 
@@ -3633,126 +3003,73 @@ func TestGitMetadataContainmentBlocksEscapes(t *testing.T) {
 
 	base := t.TempDir()
 	outsideRepo := filepath.Join(base, "outside-repo")
-	if err := os.MkdirAll(outsideRepo, 0755); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, outsideRepo)
 	const canary = "OUTSIDE_REPO_CANARY_847291"
 	runGitHelper(t, outsideRepo, "init")
-	if err := os.WriteFile(filepath.Join(outsideRepo, "canary.txt"), []byte(canary+"\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(outsideRepo, "canary.txt"), canary+"\n")
 	runGitHelper(t, outsideRepo, "add", "canary.txt")
 	runGitHelper(t, outsideRepo, "commit", "-m", "Add outside canary "+canary)
 
-	outsideHead, err := os.ReadFile(filepath.Join(outsideRepo, ".git", "HEAD"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	outsideHead := mustReadFile(t, filepath.Join(outsideRepo, ".git", "HEAD"))
 
 	makeWS := func(name string) string {
 		ws := filepath.Join(base, name)
-		if err := os.MkdirAll(ws, 0755); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, ws)
 		return ws
 	}
 
 	// WS1: .git file with relative gitdir: pointing outside configuredRoot
 	wsGitdirRel := makeWS("ws-gitdir-rel")
-	if err := os.WriteFile(filepath.Join(wsGitdirRel, ".git"), []byte("gitdir: ../outside-repo/.git\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(wsGitdirRel, ".git"), "gitdir: ../outside-repo/.git\n")
 
 	// WS1b: .git file with absolute gitdir: pointing outside configuredRoot
 	wsGitdirAbs := makeWS("ws-gitdir-abs")
-	if err := os.WriteFile(filepath.Join(wsGitdirAbs, ".git"), []byte("gitdir: "+filepath.Join(outsideRepo, ".git")+"\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(wsGitdirAbs, ".git"), "gitdir: "+filepath.Join(outsideRepo, ".git")+"\n")
 
 	// WS2: .git symlink pointing outside configuredRoot
 	wsSymlink := makeWS("ws-symlink")
-	if err := os.Symlink("../outside-repo/.git", filepath.Join(wsSymlink, ".git")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, "../outside-repo/.git", filepath.Join(wsSymlink, ".git"))
 
 	// WS3: .git directory with commondir pointing outside configuredRoot (relative)
 	wsCommonRel := makeWS("ws-commondir-rel")
-	if err := os.MkdirAll(filepath.Join(wsCommonRel, ".git"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(wsCommonRel, ".git", "HEAD"), outsideHead, 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(wsCommonRel, ".git", "commondir"), []byte("../../outside-repo/.git\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, filepath.Join(wsCommonRel, ".git"))
+	mustWriteBytes(t, filepath.Join(wsCommonRel, ".git", "HEAD"), outsideHead)
+	mustWriteFile(t, filepath.Join(wsCommonRel, ".git", "commondir"), "../../outside-repo/.git\n")
 
 	// WS3b: .git directory with commondir pointing outside configuredRoot (absolute)
 	wsCommonAbs := makeWS("ws-commondir-abs")
-	if err := os.MkdirAll(filepath.Join(wsCommonAbs, ".git"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(wsCommonAbs, ".git", "HEAD"), outsideHead, 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(wsCommonAbs, ".git", "commondir"), []byte(filepath.Join(outsideRepo, ".git")+"\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, filepath.Join(wsCommonAbs, ".git"))
+	mustWriteBytes(t, filepath.Join(wsCommonAbs, ".git", "HEAD"), outsideHead)
+	mustWriteFile(t, filepath.Join(wsCommonAbs, ".git", "commondir"), filepath.Join(outsideRepo, ".git")+"\n")
 
 	// WS4: Chained gitdir: indirection escaping configuredRoot
 	wsChained := makeWS("ws-chained-gitdir")
-	if err := os.MkdirAll(filepath.Join(wsChained, "sub"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(wsChained, ".git"), []byte("gitdir: sub/ptr\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(wsChained, "sub", "ptr"), []byte("gitdir: ../../outside-repo/.git\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, filepath.Join(wsChained, "sub"))
+	mustWriteFile(t, filepath.Join(wsChained, ".git"), "gitdir: sub/ptr\n")
+	mustWriteFile(t, filepath.Join(wsChained, "sub", "ptr"), "gitdir: ../../outside-repo/.git\n")
 
 	// WS5: Symlinked parent directory along gitdir: target path
 	wsSymlinkParent := makeWS("ws-symlink-parent")
-	if err := os.Symlink("../outside-repo", filepath.Join(wsSymlinkParent, "link")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(wsSymlinkParent, ".git"), []byte("gitdir: link/.git\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, "../outside-repo", filepath.Join(wsSymlinkParent, "link"))
+	mustWriteFile(t, filepath.Join(wsSymlinkParent, ".git"), "gitdir: link/.git\n")
 
 	// WS6: objects/info/alternates pointing outside configuredRoot
 	wsAlternates := makeWS("ws-alternates")
 	runGitHelper(t, wsAlternates, "init")
-	if err := os.MkdirAll(filepath.Join(wsAlternates, ".git", "objects", "info"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(wsAlternates, ".git", "objects", "info", "alternates"), []byte(filepath.Join(outsideRepo, ".git", "objects")+"\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, filepath.Join(wsAlternates, ".git", "objects", "info"))
+	mustWriteFile(t, filepath.Join(wsAlternates, ".git", "objects", "info", "alternates"), filepath.Join(outsideRepo, ".git", "objects")+"\n")
 
 	// WS7: Bare-like repo with commondir pointing outside configuredRoot
 	wsBareCommon := makeWS("ws-bare-commondir")
-	if err := os.WriteFile(filepath.Join(wsBareCommon, "HEAD"), outsideHead, 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(wsBareCommon, "commondir"), []byte("../outside-repo/.git\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteBytes(t, filepath.Join(wsBareCommon, "HEAD"), outsideHead)
+	mustWriteFile(t, filepath.Join(wsBareCommon, "commondir"), "../outside-repo/.git\n")
 
 	// WS8: Chained gitdir: through in-workspace symlink + .. escape
 	wsChainedSymlinkDotDot := makeWS("ws-chained-symlink-dotdot")
-	if err := os.MkdirAll(filepath.Join(wsChainedSymlinkDotDot, "a", "b", "c"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(wsChainedSymlinkDotDot, filepath.Join(wsChainedSymlinkDotDot, "a", "b", "c", "link")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(wsChainedSymlinkDotDot, ".git"), []byte("gitdir: a/b/c/link/ptr\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(wsChainedSymlinkDotDot, "ptr"), []byte("gitdir: ../outside-repo/.git\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, filepath.Join(wsChainedSymlinkDotDot, "a", "b", "c"))
+	mustSymlink(t, wsChainedSymlinkDotDot, filepath.Join(wsChainedSymlinkDotDot, "a", "b", "c", "link"))
+	mustWriteFile(t, filepath.Join(wsChainedSymlinkDotDot, ".git"), "gitdir: a/b/c/link/ptr\n")
+	mustWriteFile(t, filepath.Join(wsChainedSymlinkDotDot, "ptr"), "gitdir: ../outside-repo/.git\n")
 
 	cases := []struct {
 		name string
@@ -3822,13 +3139,9 @@ func TestGitMetadataContainmentAllowsValidWorkspaces(t *testing.T) {
 	t.Run("linked_worktree_inside_workspace", func(t *testing.T) {
 		ws := t.TempDir()
 		mainRepo := filepath.Join(ws, "main")
-		if err := os.MkdirAll(mainRepo, 0755); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, mainRepo)
 		runGitHelper(t, mainRepo, "init")
-		if err := os.WriteFile(filepath.Join(mainRepo, "hello.txt"), []byte("worktree-inside-ok\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(mainRepo, "hello.txt"), "worktree-inside-ok\n")
 		runGitHelper(t, mainRepo, "add", "hello.txt")
 		runGitHelper(t, mainRepo, "commit", "-m", "Initial worktree commit")
 
@@ -3870,19 +3183,10 @@ func TestGitMetadataContainmentAllowsValidWorkspaces(t *testing.T) {
 		runGitHelper(t, ws, "init", "--bare", mainBare)
 
 		linkedBare := filepath.Join(ws, "linked-bare")
-		if err := os.MkdirAll(linkedBare, 0755); err != nil {
-			t.Fatal(err)
-		}
-		headBytes, err := os.ReadFile(filepath.Join(mainBare, "HEAD"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(linkedBare, "HEAD"), headBytes, 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(linkedBare, "commondir"), []byte("../main.git\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, linkedBare)
+		headBytes := mustReadFile(t, filepath.Join(mainBare, "HEAD"))
+		mustWriteBytes(t, filepath.Join(linkedBare, "HEAD"), headBytes)
+		mustWriteFile(t, filepath.Join(linkedBare, "commondir"), "../main.git\n")
 
 		dirs, err := resolveContainedGitDirsWithFingerprint(context.Background(), linkedBare, ws, nil, nil)
 		if err != nil {
@@ -3923,25 +3227,17 @@ func TestGitInternalMetadataSymlinkContainment(t *testing.T) {
 
 	base := t.TempDir()
 	outsideRepo := filepath.Join(base, "outside-repo")
-	if err := os.MkdirAll(outsideRepo, 0755); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, outsideRepo)
 	const canary = "OUTSIDE_INTERNAL_SYMLINK_CANARY_991823"
 	runGitHelper(t, outsideRepo, "init", "-b", "main")
-	if err := os.WriteFile(filepath.Join(outsideRepo, "canary.txt"), []byte(canary+"\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(outsideRepo, "canary.txt"), canary+"\n")
 	runGitHelper(t, outsideRepo, "add", "canary.txt")
 	runGitHelper(t, outsideRepo, "commit", "-m", "Add outside canary "+canary)
 	// Also create a second repo with packed objects & packed-refs for pack/packed-refs tests.
 	outsidePacked := filepath.Join(base, "outside-packed")
-	if err := os.MkdirAll(outsidePacked, 0755); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, outsidePacked)
 	runGitHelper(t, outsidePacked, "init", "-b", "main")
-	if err := os.WriteFile(filepath.Join(outsidePacked, "canary.txt"), []byte(canary+"\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(outsidePacked, "canary.txt"), canary+"\n")
 	runGitHelper(t, outsidePacked, "add", "canary.txt")
 	runGitHelper(t, outsidePacked, "commit", "-m", "Add packed canary "+canary)
 	runGitHelper(t, outsidePacked, "gc", "--aggressive")
@@ -3964,9 +3260,7 @@ func TestGitInternalMetadataSymlinkContainment(t *testing.T) {
 
 	initWS := func(name string) string {
 		ws := filepath.Join(base, name)
-		if err := os.MkdirAll(ws, 0755); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, ws)
 		runGitHelper(t, ws, "init", "-b", "main")
 		return ws
 	}
@@ -3976,15 +3270,11 @@ func TestGitInternalMetadataSymlinkContainment(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(wsObjectsPack, ".git", "objects", "pack")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(outsidePacked, ".git", "objects", "pack"), filepath.Join(wsObjectsPack, ".git", "objects", "pack")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, filepath.Join(outsidePacked, ".git", "objects", "pack"), filepath.Join(wsObjectsPack, ".git", "objects", "pack"))
 
 	// Case 2: Symlinked .git/objects/<hex> loose object directory pointing outside ConfiguredRoot
 	wsObjectsHex := initWS("ws-objects-hex")
-	if err := os.Symlink(filepath.Join(outsideRepo, ".git", "objects", looseHexDir), filepath.Join(wsObjectsHex, ".git", "objects", looseHexDir)); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, filepath.Join(outsideRepo, ".git", "objects", looseHexDir), filepath.Join(wsObjectsHex, ".git", "objects", looseHexDir))
 
 	// Case 3: Symlinked file inside .git/objects/<hex>/ pointing outside ConfiguredRoot
 	wsObjectsHexFile := initWS("ws-objects-hex-file")
@@ -3992,9 +3282,7 @@ func TestGitInternalMetadataSymlinkContainment(t *testing.T) {
 	if err != nil || len(hexChildren) == 0 {
 		t.Fatalf("expected loose object inside %s: err=%v", looseHexDir, err)
 	}
-	if err := os.MkdirAll(filepath.Join(wsObjectsHexFile, ".git", "objects", looseHexDir), 0755); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, filepath.Join(wsObjectsHexFile, ".git", "objects", looseHexDir))
 	if err := os.Symlink(
 		filepath.Join(outsideRepo, ".git", "objects", looseHexDir, hexChildren[0].Name()),
 		filepath.Join(wsObjectsHexFile, ".git", "objects", looseHexDir, hexChildren[0].Name()),
@@ -4007,87 +3295,57 @@ func TestGitInternalMetadataSymlinkContainment(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(wsObjectsInfo, ".git", "objects", "info")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(outsidePacked, ".git", "objects", "info"), filepath.Join(wsObjectsInfo, ".git", "objects", "info")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, filepath.Join(outsidePacked, ".git", "objects", "info"), filepath.Join(wsObjectsInfo, ".git", "objects", "info"))
 
 	// Case 5: Symlinked .git/refs/heads pointing outside ConfiguredRoot
 	wsRefsHeads := initWS("ws-refs-heads")
 	if err := os.RemoveAll(filepath.Join(wsRefsHeads, ".git", "refs", "heads")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(outsideRepo, ".git", "refs", "heads"), filepath.Join(wsRefsHeads, ".git", "refs", "heads")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, filepath.Join(outsideRepo, ".git", "refs", "heads"), filepath.Join(wsRefsHeads, ".git", "refs", "heads"))
 
 	// Case 6: Symlinked .git/packed-refs pointing outside ConfiguredRoot
 	wsPackedRefs := initWS("ws-packed-refs")
-	if err := os.Symlink(filepath.Join(outsidePacked, ".git", "packed-refs"), filepath.Join(wsPackedRefs, ".git", "packed-refs")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, filepath.Join(outsidePacked, ".git", "packed-refs"), filepath.Join(wsPackedRefs, ".git", "packed-refs"))
 
 	// Case 7: Symlinked .git/index pointing outside ConfiguredRoot
 	wsIndex := initWS("ws-index")
-	if err := os.Symlink(filepath.Join(outsideRepo, ".git", "index"), filepath.Join(wsIndex, ".git", "index")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, filepath.Join(outsideRepo, ".git", "index"), filepath.Join(wsIndex, ".git", "index"))
 
 	// Case 8: Symlinked .git/HEAD pointing outside ConfiguredRoot
 	wsHead := initWS("ws-head")
 	if err := os.Remove(filepath.Join(wsHead, ".git", "HEAD")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(outsideRepo, ".git", "HEAD"), filepath.Join(wsHead, ".git", "HEAD")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, filepath.Join(outsideRepo, ".git", "HEAD"), filepath.Join(wsHead, ".git", "HEAD"))
 
 	// Case 9: Alternate object directory inside workspace whose pack/ and <hex>/ point outside ConfiguredRoot
 	wsAltNestedPack := initWS("ws-alt-nested-pack")
 	altDir := filepath.Join(wsAltNestedPack, "alt-objects")
-	if err := os.MkdirAll(altDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(filepath.Join(outsidePacked, ".git", "objects", "pack"), filepath.Join(altDir, "pack")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(wsAltNestedPack, ".git", "objects", "info", "alternates"), []byte(altDir+"\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, altDir)
+	mustSymlink(t, filepath.Join(outsidePacked, ".git", "objects", "pack"), filepath.Join(altDir, "pack"))
+	mustWriteFile(t, filepath.Join(wsAltNestedPack, ".git", "objects", "info", "alternates"), altDir+"\n")
 
 	// Case 10: Alternate object directory inside workspace whose loose <hex> dir points outside ConfiguredRoot
 	wsAltNestedHex := initWS("ws-alt-nested-hex")
 	altHexDir := filepath.Join(wsAltNestedHex, "alt-objects")
-	if err := os.MkdirAll(altHexDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(filepath.Join(outsideRepo, ".git", "objects", looseHexDir), filepath.Join(altHexDir, looseHexDir)); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(wsAltNestedHex, ".git", "objects", "info", "alternates"), []byte(altHexDir+"\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, altHexDir)
+	mustSymlink(t, filepath.Join(outsideRepo, ".git", "objects", looseHexDir), filepath.Join(altHexDir, looseHexDir))
+	mustWriteFile(t, filepath.Join(wsAltNestedHex, ".git", "objects", "info", "alternates"), altHexDir+"\n")
 
 	// Case 11: In-workspace symlinked directory (.git/refs/heads -> ../../local-heads) containing an escaping symlink
 	wsNestedSymlinkDir := initWS("ws-nested-symlink-dir")
 	localHeads := filepath.Join(wsNestedSymlinkDir, "local-heads")
-	if err := os.MkdirAll(localHeads, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(filepath.Join(outsideRepo, ".git", "refs", "heads", "main"), filepath.Join(localHeads, "main")); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, localHeads)
+	mustSymlink(t, filepath.Join(outsideRepo, ".git", "refs", "heads", "main"), filepath.Join(localHeads, "main"))
 	if err := os.RemoveAll(filepath.Join(wsNestedSymlinkDir, ".git", "refs", "heads")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(localHeads, filepath.Join(wsNestedSymlinkDir, ".git", "refs", "heads")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, localHeads, filepath.Join(wsNestedSymlinkDir, ".git", "refs", "heads"))
 
 	// Case 12: Broken/dangling symlink inside .git/refs/heads targeting outside ConfiguredRoot
 	wsBrokenEscape := initWS("ws-broken-escape")
-	if err := os.Symlink(filepath.Join(base, "nonexistent-outside-ref"), filepath.Join(wsBrokenEscape, ".git", "refs", "heads", "dangling")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, filepath.Join(base, "nonexistent-outside-ref"), filepath.Join(wsBrokenEscape, ".git", "refs", "heads", "dangling"))
 
 	// Case 13: Combined bypass from verification scenario (pack + refs/heads + packed-refs)
 	wsCombined := initWS("ws-combined")
@@ -4097,33 +3355,21 @@ func TestGitInternalMetadataSymlinkContainment(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(wsCombined, ".git", "refs", "heads")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(outsidePacked, ".git", "objects", "pack"), filepath.Join(wsCombined, ".git", "objects", "pack")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(filepath.Join(outsidePacked, ".git", "refs", "heads"), filepath.Join(wsCombined, ".git", "refs", "heads")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(filepath.Join(outsidePacked, ".git", "packed-refs"), filepath.Join(wsCombined, ".git", "packed-refs")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, filepath.Join(outsidePacked, ".git", "objects", "pack"), filepath.Join(wsCombined, ".git", "objects", "pack"))
+	mustSymlink(t, filepath.Join(outsidePacked, ".git", "refs", "heads"), filepath.Join(wsCombined, ".git", "refs", "heads"))
+	mustSymlink(t, filepath.Join(outsidePacked, ".git", "packed-refs"), filepath.Join(wsCombined, ".git", "packed-refs"))
 
 	// Case 14: Linked worktree inside workspace where commonDir has an escaping symlink in refs/heads
 	wsWorktreeEscape := filepath.Join(base, "ws-worktree-commondir-escape")
 	mainRepo := filepath.Join(wsWorktreeEscape, "main")
-	if err := os.MkdirAll(mainRepo, 0755); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, mainRepo)
 	runGitHelper(t, mainRepo, "init", "-b", "main")
-	if err := os.WriteFile(filepath.Join(mainRepo, "ok.txt"), []byte("ok\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(mainRepo, "ok.txt"), "ok\n")
 	runGitHelper(t, mainRepo, "add", "ok.txt")
 	runGitHelper(t, mainRepo, "commit", "-m", "initial")
 	wtDir := filepath.Join(wsWorktreeEscape, "wt")
 	runGitHelper(t, mainRepo, "worktree", "add", "-b", "feature", wtDir)
-	if err := os.Symlink(filepath.Join(outsideRepo, ".git", "refs", "heads", "main"), filepath.Join(mainRepo, ".git", "refs", "heads", "evil")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, filepath.Join(outsideRepo, ".git", "refs", "heads", "main"), filepath.Join(mainRepo, ".git", "refs", "heads", "evil"))
 
 	cases := []struct {
 		name           string
@@ -4204,25 +3450,17 @@ func TestGitReftableMetadataSymlinkContainment(t *testing.T) {
 	const canaryContent = "OUTSIDE_REFTABLE_SYMLINK_CANARY_774102"
 
 	outsideRepo := filepath.Join(base, "outside-reftable-repo")
-	if err := os.MkdirAll(outsideRepo, 0755); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, outsideRepo)
 	runGitHelper(t, outsideRepo, "init", "--ref-format=reftable", "-b", canaryBranch)
-	if err := os.WriteFile(filepath.Join(outsideRepo, "canary.txt"), []byte(canaryContent+"\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(outsideRepo, "canary.txt"), canaryContent+"\n")
 	runGitHelper(t, outsideRepo, "add", "canary.txt")
 	runGitHelper(t, outsideRepo, "commit", "-m", "Add outside reftable canary "+canaryContent)
 
 	initReftableWS := func(name string) string {
 		ws := filepath.Join(base, name)
-		if err := os.MkdirAll(ws, 0755); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, ws)
 		runGitHelper(t, ws, "init", "--ref-format=reftable", "-b", "workspace-main")
-		if err := os.WriteFile(filepath.Join(ws, "ok.txt"), []byte("ok\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(ws, "ok.txt"), "ok\n")
 		runGitHelper(t, ws, "add", "ok.txt")
 		runGitHelper(t, ws, "commit", "-m", "initial workspace commit")
 		return ws
@@ -4233,29 +3471,21 @@ func TestGitReftableMetadataSymlinkContainment(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(wsReftableDir, ".git", "reftable")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(outsideRepo, ".git", "reftable"), filepath.Join(wsReftableDir, ".git", "reftable")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, filepath.Join(outsideRepo, ".git", "reftable"), filepath.Join(wsReftableDir, ".git", "reftable"))
 
 	// Case 2: Nested .git/reftable/tables.list file symlink pointing outside ConfiguredRoot
 	wsReftableTablesList := initReftableWS("ws-reftable-tables-list")
 	if err := os.Remove(filepath.Join(wsReftableTablesList, ".git", "reftable", "tables.list")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(outsideRepo, ".git", "reftable", "tables.list"), filepath.Join(wsReftableTablesList, ".git", "reftable", "tables.list")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, filepath.Join(outsideRepo, ".git", "reftable", "tables.list"), filepath.Join(wsReftableTablesList, ".git", "reftable", "tables.list"))
 
 	// Case 3: Linked worktree inside workspace where commonDir/reftable has an escaping symlink
 	wsWorktreeReftable := filepath.Join(base, "ws-worktree-reftable-escape")
 	mainRepo := filepath.Join(wsWorktreeReftable, "main")
-	if err := os.MkdirAll(mainRepo, 0755); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, mainRepo)
 	runGitHelper(t, mainRepo, "init", "--ref-format=reftable", "-b", "workspace-main")
-	if err := os.WriteFile(filepath.Join(mainRepo, "ok.txt"), []byte("ok\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(mainRepo, "ok.txt"), "ok\n")
 	runGitHelper(t, mainRepo, "add", "ok.txt")
 	runGitHelper(t, mainRepo, "commit", "-m", "initial")
 	wtDir := filepath.Join(wsWorktreeReftable, "wt")
@@ -4263,9 +3493,7 @@ func TestGitReftableMetadataSymlinkContainment(t *testing.T) {
 	if err := os.Remove(filepath.Join(mainRepo, ".git", "reftable", "tables.list")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(outsideRepo, ".git", "reftable", "tables.list"), filepath.Join(mainRepo, ".git", "reftable", "tables.list")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, filepath.Join(outsideRepo, ".git", "reftable", "tables.list"), filepath.Join(mainRepo, ".git", "reftable", "tables.list"))
 
 	cases := []struct {
 		name           string
@@ -4338,9 +3566,7 @@ func TestGitInternalMetadataContainmentBoundsAndEdgeCases(t *testing.T) {
 		for i := 0; i <= maxGitMetadataWalkDepth+2; i++ {
 			deepDir = filepath.Join(deepDir, fmt.Sprintf("d%d", i))
 		}
-		if err := os.MkdirAll(deepDir, 0755); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, deepDir)
 		if _, err := resolveContainedGitDirsWithFingerprint(context.Background(), ws, ws, nil, nil); err == nil || !strings.Contains(err.Error(), "depth exceeds limit") {
 			t.Fatalf("expected depth limit error, got: %v", err)
 		}
@@ -4349,13 +3575,9 @@ func TestGitInternalMetadataContainmentBoundsAndEdgeCases(t *testing.T) {
 	t.Run("entry_count_limit_fails_closed", func(t *testing.T) {
 		ws := t.TempDir()
 		dir := filepath.Join(ws, "refs")
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, dir)
 		for i := range 10 {
-			if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("ref-%d", i)), []byte("0000\n"), 0644); err != nil {
-				t.Fatal(err)
-			}
+			mustWriteFile(t, filepath.Join(dir, fmt.Sprintf("ref-%d", i)), "0000\n")
 		}
 		boundary, err := canonicalizeGitBoundary(ws)
 		if err != nil {
@@ -4373,9 +3595,7 @@ func TestGitInternalMetadataContainmentBoundsAndEdgeCases(t *testing.T) {
 		ws := t.TempDir()
 		runGitHelper(t, ws, "init", "-b", "main")
 		refsDir := filepath.Join(ws, ".git", "refs")
-		if err := os.Symlink(refsDir, filepath.Join(refsDir, "loop")); err != nil {
-			t.Fatal(err)
-		}
+		mustSymlink(t, refsDir, filepath.Join(refsDir, "loop"))
 		if _, err := resolveContainedGitDirsWithFingerprint(context.Background(), ws, ws, nil, nil); err != nil {
 			t.Fatalf("expected in-workspace directory symlink loop to terminate cleanly, got: %v", err)
 		}
@@ -4385,9 +3605,7 @@ func TestGitInternalMetadataContainmentBoundsAndEdgeCases(t *testing.T) {
 		ws := t.TempDir()
 		runGitHelper(t, ws, "init", "-b", "main")
 		loopPath := filepath.Join(ws, ".git", "refs", "heads", "self-loop")
-		if err := os.Symlink(loopPath, loopPath); err != nil {
-			t.Fatal(err)
-		}
+		mustSymlink(t, loopPath, loopPath)
 		if _, err := resolveContainedGitDirsWithFingerprint(context.Background(), ws, ws, nil, nil); err == nil {
 			t.Fatalf("expected self-referencing symlink loop to fail closed")
 		}
@@ -4396,9 +3614,7 @@ func TestGitInternalMetadataContainmentBoundsAndEdgeCases(t *testing.T) {
 	t.Run("dangling_symlink_within_workspace_allowed", func(t *testing.T) {
 		ws := t.TempDir()
 		runGitHelper(t, ws, "init", "-b", "main")
-		if err := os.Symlink(filepath.Join(ws, ".git", "refs", "heads", "missing-target"), filepath.Join(ws, ".git", "refs", "heads", "dangling-ok")); err != nil {
-			t.Fatal(err)
-		}
+		mustSymlink(t, filepath.Join(ws, ".git", "refs", "heads", "missing-target"), filepath.Join(ws, ".git", "refs", "heads", "dangling-ok"))
 		if _, err := resolveContainedGitDirsWithFingerprint(context.Background(), ws, ws, nil, nil); err != nil {
 			t.Fatalf("expected dangling symlink within workspace to be allowed, got: %v", err)
 		}
@@ -4542,12 +3758,8 @@ func TestSandboxGitMetadataIndexLifecycle(t *testing.T) {
 		ws := t.TempDir()
 		s := newTestSandbox(ws, false)
 
-		if err := os.MkdirAll(filepath.Join(ws, "common", "objects"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Join(ws, "common", "refs", "heads"), 0755); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, filepath.Join(ws, "common", "objects"))
+		mustMkdirAll(t, filepath.Join(ws, "common", "refs", "heads"))
 
 		// Prime negative disk cache for ws.
 		commonCfgAbs := filepath.Join(ws, "common", "config")
@@ -4583,9 +3795,7 @@ func TestBareGitMetadataWriteGuardLinearScaling(t *testing.T) {
 		tb.Helper()
 		ws := tb.TempDir()
 		sub := filepath.Join(ws, "pkg", "sub")
-		if err := os.MkdirAll(sub, 0755); err != nil {
-			tb.Fatal(err)
-		}
+		mustMkdirAll(tb, sub)
 		s := &sandbox{
 			root:            ws,
 			realRoot:        ws,
@@ -4676,9 +3886,7 @@ func TestBareGitMetadataWriteGuardLinearScaling(t *testing.T) {
 func benchmarkIsBareGitMetadataWriteGuard(b *testing.B, count int) {
 	ws := b.TempDir()
 	sub := filepath.Join(ws, "pkg", "sub")
-	if err := os.MkdirAll(sub, 0755); err != nil {
-		b.Fatal(err)
-	}
+	mustMkdirAll(b, sub)
 	s := &sandbox{
 		root:            ws,
 		realRoot:        ws,
@@ -4728,22 +3936,14 @@ func makePopulatedWorkspace(b *testing.B, fileCount int) string {
 	ws := b.TempDir()
 	const dirsCount = 50
 	for d := range dirsCount {
-		if err := os.MkdirAll(filepath.Join(ws, fmt.Sprintf("pkg_%02d", d)), 0755); err != nil {
-			b.Fatal(err)
-		}
+		mustMkdirAll(b, filepath.Join(ws, fmt.Sprintf("pkg_%02d", d)))
 	}
 	for i := range fileCount {
 		p := filepath.Join(ws, fmt.Sprintf("pkg_%02d", i%dirsCount), fmt.Sprintf("file_%05d.ts", i))
-		if err := os.WriteFile(p, []byte("export const x = 1;\n"), 0644); err != nil {
-			b.Fatal(err)
-		}
+		mustWriteFile(b, p, "export const x = 1;\n")
 	}
-	if err := os.MkdirAll(filepath.Join(ws, "src", "hooks"), 0755); err != nil {
-		b.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(ws, "app"), 0755); err != nil {
-		b.Fatal(err)
-	}
+	mustMkdirAll(b, filepath.Join(ws, "src", "hooks"))
+	mustMkdirAll(b, filepath.Join(ws, "app"))
 	return ws
 }
 
@@ -4864,31 +4064,15 @@ func (sb *sandbox) scanFilesParallel(files []string, maxCount int, fn func(idx i
 func makeGitRepoWithLooseObjects(tb testing.TB, looseCount int) string {
 	tb.Helper()
 	ws := tb.TempDir()
-	runGitCmd := func(args ...string) {
-		cmd := exec.Command("git", args...)
-		cmd.Dir = ws
-		cmd.Env = append(os.Environ(),
-			"GIT_AUTHOR_NAME=Bench",
-			"GIT_AUTHOR_EMAIL=bench@example.com",
-			"GIT_COMMITTER_NAME=Bench",
-			"GIT_COMMITTER_EMAIL=bench@example.com",
-		)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			tb.Fatalf("git %v failed: %v\n%s", args, err, out)
-		}
-	}
+	runGitCmd := func(args ...string) { tb.Helper(); runGitHelper(tb, ws, args...) }
 	runGitCmd("init", "-b", "main")
-	if err := os.WriteFile(filepath.Join(ws, "README.md"), []byte("hello\n"), 0644); err != nil {
-		tb.Fatal(err)
-	}
+	mustWriteFile(tb, filepath.Join(ws, "README.md"), "hello\n")
 	runGitCmd("add", "README.md")
 	runGitCmd("commit", "-m", "initial")
 
 	objectsDir := filepath.Join(ws, ".git", "objects")
 	for i := range 256 {
-		if err := os.MkdirAll(filepath.Join(objectsDir, fmt.Sprintf("%02x", i)), 0755); err != nil {
-			tb.Fatal(err)
-		}
+		mustMkdirAll(tb, filepath.Join(objectsDir, fmt.Sprintf("%02x", i)))
 	}
 	for i := range looseCount {
 		fanout := fmt.Sprintf("%02x", i%256)
@@ -5208,9 +4392,7 @@ func TestGitMetadataUnsortedWalkEdgeCases(t *testing.T) {
 		if err := os.RemoveAll(packPath); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Symlink(outside, packPath); err != nil {
-			t.Fatal(err)
-		}
+		mustSymlink(t, outside, packPath)
 		if _, err := resolveContainedGitDirsWithFingerprint(context.Background(), ws, ws, nil, nil); err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
 			t.Fatalf("expected symlink escape error for objects/pack, got: %v", err)
 		}
@@ -5223,21 +4405,15 @@ func TestGitMetadataUnsortedWalkEdgeCases(t *testing.T) {
 		if err := os.RemoveAll(dir00); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(dir00, []byte("not-a-dir"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, dir00, "not-a-dir")
 		// Replace objects/01 with an in-workspace symlink to a valid directory.
 		inWsTarget := filepath.Join(ws, "alt-obj-01")
-		if err := os.MkdirAll(inWsTarget, 0755); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, inWsTarget)
 		dir01 := filepath.Join(ws, ".git", "objects", "01")
 		if err := os.RemoveAll(dir01); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Symlink(inWsTarget, dir01); err != nil {
-			t.Fatal(err)
-		}
+		mustSymlink(t, inWsTarget, dir01)
 		if _, err := resolveContainedGitDirsWithFingerprint(context.Background(), ws, ws, nil, nil); err != nil {
 			t.Fatalf("expected in-workspace symlink and regular file in objects to succeed, got: %v", err)
 		}
@@ -5260,18 +4436,12 @@ func TestDecoyGitDirCannotBypassParentConfigValidation(t *testing.T) {
 		runGitHelper(t, ws, "init")
 		runGitHelper(t, ws, "config", "user.email", "test@example.com")
 		runGitHelper(t, ws, "config", "user.name", "Test User")
-		if err := os.WriteFile(filepath.Join(ws, ".gitattributes"), []byte("*.txt filter=canary\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(ws, "tracked.txt"), []byte("initial\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(ws, ".gitattributes"), "*.txt filter=canary\n")
+		mustWriteFile(t, filepath.Join(ws, "tracked.txt"), "initial\n")
 		runGitHelper(t, ws, "add", ".gitattributes", "tracked.txt")
 		runGitHelper(t, ws, "commit", "-m", "init")
 		// Modify tracked.txt so git status triggers the clean filter if not neutralized.
-		if err := os.WriteFile(filepath.Join(ws, "tracked.txt"), []byte("modified\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(ws, "tracked.txt"), "modified\n")
 		runGitHelper(t, ws, "config", "filter.canary.clean", fmt.Sprintf("touch '%s'", canaryPath))
 		return ws
 	}
@@ -5282,9 +4452,7 @@ func TestDecoyGitDirCannotBypassParentConfigValidation(t *testing.T) {
 		ws := setupParentRepoWithFilter(t, canaryA)
 
 		sub := filepath.Join(ws, "sub")
-		if err := os.MkdirAll(filepath.Join(sub, ".git"), 0755); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, filepath.Join(sub, ".git"))
 
 		setConfiguredRoot(ws)
 		t.Cleanup(func() { setConfiguredRoot("") })
@@ -5322,12 +4490,7 @@ func TestDecoyGitDirCannotBypassParentConfigValidation(t *testing.T) {
 		setConfiguredRoot(ws)
 		t.Cleanup(func() { setConfiguredRoot("") })
 
-		noShell := false
-		execRes := runCodeExec(ExecRequest{
-			Cwd:        ws,
-			AllowShell: &noShell,
-			Code:       `fs.write("decoy/HEAD", "not-a-ref"); fs.write("decoy/objects/x", "1");`,
-		})
+		execRes := execNoShell(ws, `fs.write("decoy/HEAD", "not-a-ref"); fs.write("decoy/objects/x", "1");`)
 		if execRes.Error == "" || !strings.Contains(execRes.Error, "allowShell=false") {
 			t.Fatalf("expected code_exec allowShell=false planting decoy/HEAD + decoy/objects/x to be blocked, got: %+v", execRes)
 		}
@@ -5335,15 +4498,9 @@ func TestDecoyGitDirCannotBypassParentConfigValidation(t *testing.T) {
 		// Even when a bare decoy already exists on disk, code_read in decoy must still
 		// walk up to the parent repo, neutralize filter.canary.clean, and reject core.worktree escapes.
 		decoy := filepath.Join(ws, "decoy")
-		if err := os.MkdirAll(filepath.Join(decoy, "objects"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(decoy, "HEAD"), []byte("not-a-ref\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(decoy, "objects", "x"), []byte("1"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, filepath.Join(decoy, "objects"))
+		mustWriteFile(t, filepath.Join(decoy, "HEAD"), "not-a-ref\n")
+		mustWriteFile(t, filepath.Join(decoy, "objects", "x"), "1")
 
 		readRes := runCodeExec(ExecRequest{
 			Cwd:      decoy,
@@ -5375,23 +4532,15 @@ func TestDecoyGitDirCannotBypassParentConfigValidation(t *testing.T) {
 		runGitHelper(t, ws, "init")
 
 		subSymlink := filepath.Join(ws, "sub_symlink")
-		if err := os.MkdirAll(subSymlink, 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(outside, filepath.Join(subSymlink, ".git")); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, subSymlink)
+		mustSymlink(t, outside, filepath.Join(subSymlink, ".git"))
 		if _, err := collectDangerousGitConfigOverrides(context.Background(), subSymlink, ws); err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
 			t.Fatalf("expected escaping .git symlink to fail closed, got: %v", err)
 		}
 
 		subCommon := filepath.Join(ws, "sub_commondir")
-		if err := os.MkdirAll(filepath.Join(subCommon, ".git"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(subCommon, ".git", "commondir"), []byte(outside+"\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, filepath.Join(subCommon, ".git"))
+		mustWriteFile(t, filepath.Join(subCommon, ".git", "commondir"), outside+"\n")
 		if _, err := collectDangerousGitConfigOverrides(context.Background(), subCommon, ws); err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
 			t.Fatalf("expected escaping commondir in decoy .git to fail closed, got: %v", err)
 		}
@@ -5404,23 +4553,15 @@ func TestDecoyGitDirCannotBypassParentConfigValidation(t *testing.T) {
 
 		ws := setupParentRepoWithFilter(t, outerCanary)
 		nested := filepath.Join(ws, "nested")
-		if err := os.MkdirAll(nested, 0755); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, nested)
 		runGitHelper(t, nested, "init")
 		runGitHelper(t, nested, "config", "user.email", "test@example.com")
 		runGitHelper(t, nested, "config", "user.name", "Test User")
-		if err := os.WriteFile(filepath.Join(nested, ".gitattributes"), []byte("*.txt filter=inner\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(nested, "inner.txt"), []byte("v1\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(nested, ".gitattributes"), "*.txt filter=inner\n")
+		mustWriteFile(t, filepath.Join(nested, "inner.txt"), "v1\n")
 		runGitHelper(t, nested, "add", ".gitattributes", "inner.txt")
 		runGitHelper(t, nested, "commit", "-m", "inner init")
-		if err := os.WriteFile(filepath.Join(nested, "inner.txt"), []byte("v2\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(nested, "inner.txt"), "v2\n")
 		runGitHelper(t, nested, "config", "filter.inner.clean", fmt.Sprintf("touch '%s'", innerCanary))
 
 		overrides, err := collectDangerousGitConfigOverrides(context.Background(), nested, ws)
@@ -5553,12 +4694,8 @@ func TestDefaultCodeExecPreservesWorkspaceCommonDirCacheOnRead(t *testing.T) {
 	t.Cleanup(globalWorkspaceCommonDirs.reset)
 
 	ws := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(ws, "app"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(ws, "app", "config"), []byte("v=0\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, filepath.Join(ws, "app"))
+	mustWriteFile(t, filepath.Join(ws, "app", "config"), "v=0\n")
 
 	// Populate globalWorkspaceCommonDirs via a non-shell config write.
 	allowFalse := false
@@ -5807,9 +4944,7 @@ func TestGlobalGitValidationCacheExternalSymlinkInvalidation(t *testing.T) {
 
 		outside := t.TempDir()
 		secret := filepath.Join(outside, "secret.txt")
-		if err := os.WriteFile(secret, []byte("secret\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, secret, "secret\n")
 
 		ws := makeGitRepoWithLooseObjects(t, 256)
 		ageGitRepoTimestamps(t, ws, 10*time.Second)
@@ -5829,9 +4964,7 @@ func TestGlobalGitValidationCacheExternalSymlinkInvalidation(t *testing.T) {
 		}
 
 		escapeLink := filepath.Join(ws, ".git", "objects", "00", "deadbeef000000000000000000000000000000")
-		if err := os.Symlink(secret, escapeLink); err != nil {
-			t.Fatal(err)
-		}
+		mustSymlink(t, secret, escapeLink)
 
 		res2 := runCodeExec(ExecRequest{
 			Cwd:            ws,
@@ -5854,9 +4987,7 @@ func TestGlobalGitValidationCacheExternalSymlinkInvalidation(t *testing.T) {
 
 		outside := t.TempDir()
 		secret := filepath.Join(outside, "secret.txt")
-		if err := os.WriteFile(secret, []byte("secret\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, secret, "secret\n")
 
 		ws := makeGitRepoWithLooseObjects(t, 0)
 		ageGitRepoTimestamps(t, ws, 10*time.Second)
@@ -5872,9 +5003,7 @@ func TestGlobalGitValidationCacheExternalSymlinkInvalidation(t *testing.T) {
 		}
 
 		escapeRef := filepath.Join(ws, ".git", "refs", "heads", "escape-branch")
-		if err := os.Symlink(secret, escapeRef); err != nil {
-			t.Fatal(err)
-		}
+		mustSymlink(t, secret, escapeRef)
 
 		res2 := runCodeExec(ExecRequest{
 			Cwd:            ws,
@@ -5906,14 +5035,9 @@ func TestGlobalGitValidationCacheConfigAndIncludeInvalidation(t *testing.T) {
 		}
 
 		cfgPath := filepath.Join(ws, ".git", "config")
-		orig, err := os.ReadFile(cfgPath)
-		if err != nil {
-			t.Fatal(err)
-		}
+		orig := mustReadFile(t, cfgPath)
 		updated := string(orig) + "\n[filter \"danger\"]\n\tclean = evil-cmd\n"
-		if err := os.WriteFile(cfgPath, []byte(updated), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, cfgPath, updated)
 
 		s2 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
 		ov2, err := s2.getValidatedGitConfigOverrides(ws)
@@ -5938,17 +5062,10 @@ func TestGlobalGitValidationCacheConfigAndIncludeInvalidation(t *testing.T) {
 
 		ws := makeGitRepoWithLooseObjects(t, 0)
 		extraCfg := filepath.Join(ws, ".git", "extra.cfg")
-		if err := os.WriteFile(extraCfg, []byte("[user]\n\tname = Safe\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, extraCfg, "[user]\n\tname = Safe\n")
 		cfgPath := filepath.Join(ws, ".git", "config")
-		orig, err := os.ReadFile(cfgPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(cfgPath, append(orig, []byte("\n[include]\n\tpath = extra.cfg\n")...), 0644); err != nil {
-			t.Fatal(err)
-		}
+		orig := mustReadFile(t, cfgPath)
+		mustWriteBytes(t, cfgPath, append(orig, []byte("\n[include]\n\tpath = extra.cfg\n")...))
 		ageGitRepoTimestamps(t, ws, 10*time.Second)
 
 		s1 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
@@ -5960,9 +5077,7 @@ func TestGlobalGitValidationCacheConfigAndIncludeInvalidation(t *testing.T) {
 			t.Fatalf("expected 0 initial overrides, got %v", ov1)
 		}
 
-		if err := os.WriteFile(extraCfg, []byte("[diff \"evil\"]\n\ttextconv = bad-cmd\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, extraCfg, "[diff \"evil\"]\n\ttextconv = bad-cmd\n")
 
 		s2 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
 		ov2, err := s2.getValidatedGitConfigOverrides(ws)
@@ -6136,17 +5251,10 @@ fs.write(".git/config", cur + "\n[diff \"evil\"]\n\ttextconv = /bin/true\n");
 
 		ws := makeGitRepoWithLooseObjects(t, 0)
 		extraCfg := filepath.Join(ws, "extra.gitconfig")
-		if err := os.WriteFile(extraCfg, []byte("[user]\n\tname = Test\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, extraCfg, "[user]\n\tname = Test\n")
 		cfgPath := filepath.Join(ws, ".git", "config")
-		cfgBytes, err := os.ReadFile(cfgPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(cfgPath, append(cfgBytes, []byte("\n[include]\n\tpath = ../extra.gitconfig\n")...), 0644); err != nil {
-			t.Fatal(err)
-		}
+		cfgBytes := mustReadFile(t, cfgPath)
+		mustWriteBytes(t, cfgPath, append(cfgBytes, []byte("\n[include]\n\tpath = ../extra.gitconfig\n")...))
 		ageGitRepoTimestamps(t, ws, 10*time.Second)
 		old := time.Now().Add(-10 * time.Second)
 		if err := os.Chtimes(extraCfg, old, old); err != nil {
@@ -6202,18 +5310,10 @@ fs.write(".git/config", cur + "\n[diff \"evil\"]\n\ttextconv = /bin/true\n");
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.MkdirAll(filepath.Join(realWS, "objects"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Join(realWS, "refs"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(realWS, "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(realWS, "config"), []byte("[core]\n\tbare = true\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, filepath.Join(realWS, "objects"))
+		mustMkdirAll(t, filepath.Join(realWS, "refs"))
+		mustWriteFile(t, filepath.Join(realWS, "HEAD"), "ref: refs/heads/main\n")
+		mustWriteFile(t, filepath.Join(realWS, "config"), "[core]\n\tbare = true\n")
 		old := time.Now().Add(-10 * time.Second)
 		if err := filepath.Walk(realWS, func(p string, _ os.FileInfo, werr error) error {
 			if werr != nil {
@@ -6260,9 +5360,7 @@ fs.write(".git/config", cur + "\n[diff \"evil\"]\n\ttextconv = /bin/true\n");
 
 		ws := makeGitRepoWithLooseObjects(t, 0)
 		target := filepath.Join(ws, "target.txt")
-		if err := os.WriteFile(target, []byte("initial\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, target, "initial\n")
 		link := filepath.Join(ws, "link.txt")
 		if err := os.Symlink(target, link); err != nil {
 			t.Skipf("symlink creation unsupported: %v", err)
@@ -6411,9 +5509,7 @@ func TestInvalidateGlobalGitValidationCacheFastPaths(t *testing.T) {
 			t.Fatal(err)
 		}
 		sub := filepath.Join(realWS, "a", "b")
-		if err := os.MkdirAll(sub, 0755); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, sub)
 		s := &sandbox{
 			root:           realWS,
 			realRoot:       realWS,
@@ -6488,13 +5584,8 @@ func TestGlobalGitValidationCacheDefensiveCopyLRUAndOverflow(t *testing.T) {
 
 		ws := makeGitRepoWithLooseObjects(t, 0)
 		cfgPath := filepath.Join(ws, ".git", "config")
-		orig, err := os.ReadFile(cfgPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(cfgPath, append(orig, []byte("\n[filter \"mut\"]\n\tclean = cmd\n")...), 0644); err != nil {
-			t.Fatal(err)
-		}
+		orig := mustReadFile(t, cfgPath)
+		mustWriteBytes(t, cfgPath, append(orig, []byte("\n[filter \"mut\"]\n\tclean = cmd\n")...))
 		ageGitRepoTimestamps(t, ws, 10*time.Second)
 
 		s1 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
@@ -6767,9 +5858,7 @@ func TestCurrentClockTime(t *testing.T) {
 func TestInvalidateCanonicalAndCleanRoots(t *testing.T) {
 	base := t.TempDir()
 	realDir := filepath.Join(base, "real")
-	if err := os.MkdirAll(realDir, 0755); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, realDir)
 	linkDir := filepath.Join(base, "link")
 	if err := os.Symlink(realDir, linkDir); err != nil {
 		t.Skipf("symlink creation unsupported: %v", err)
@@ -6906,9 +5995,7 @@ func TestJSOptsNullUndefinedAndZeroHandling(t *testing.T) {
 func TestFSEditMultiEditNullBoolOverrides(t *testing.T) {
 	ws := t.TempDir()
 	filePath := filepath.Join(ws, "sample.txt")
-	if err := os.WriteFile(filePath, []byte("alpha\nbeta\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filePath, "alpha\nbeta\n")
 
 	// Top-level defaults set optional:true and soft:true; item overrides optional:null (=> false)
 	// so missing target fails instead of being skipped, while still returning a soft error object.
@@ -6956,12 +6043,8 @@ func TestFSEditMultiEditNullBoolOverrides(t *testing.T) {
 
 func TestFSReadSmartWhitespacePathFiltering(t *testing.T) {
 	ws := t.TempDir()
-	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("hello from a\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(ws, "b.txt"), []byte("hello from b\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(ws, "a.txt"), "hello from a\n")
+	mustWriteFile(t, filepath.Join(ws, "b.txt"), "hello from b\n")
 
 	// Array with whitespace-only, null, undefined, and padded paths must filter blanks and trim valid entries.
 	res := runCodeExec(ExecRequest{
@@ -6993,9 +6076,7 @@ func TestFSReadSmartWhitespacePathFiltering(t *testing.T) {
 func TestFSReadFnNullSlotIndexPreservation(t *testing.T) {
 	ws := t.TempDir()
 	src := "package p\n\nfunc Alpha() int {\n\treturn 1\n}\n\nfunc Beta() int {\n\treturn 2\n}\n"
-	if err := os.WriteFile(filepath.Join(ws, "fns.go"), []byte(src), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(ws, "fns.go"), src)
 
 	res := runCodeExec(ExecRequest{
 		Cwd:      ws,
@@ -7036,9 +6117,7 @@ func TestFSEditMultiNullBooleanOverrides(t *testing.T) {
 
 	// 1. optional: top-level true, item null overrides to false (fails on missing target),
 	//    while undefined inherits true (skips missing target).
-	if err := os.WriteFile(path, []byte("alpha\nbeta\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, path, "alpha\nbeta\n")
 	res := runCodeExec(ExecRequest{
 		Cwd: ws,
 		Code: `({
@@ -7080,9 +6159,7 @@ func TestFSEditMultiNullBooleanOverrides(t *testing.T) {
 
 	// 3. replaceAll: top-level true, item null overrides to false (fails on multiple matches),
 	//    while undefined inherits true (replaces all matches).
-	if err := os.WriteFile(path, []byte("dup dup\nkeep keep\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, path, "dup dup\nkeep keep\n")
 	res = runCodeExec(ExecRequest{
 		Cwd: ws,
 		Code: `({
@@ -7109,9 +6186,7 @@ func TestFSEditMultiNullBooleanOverrides(t *testing.T) {
 
 	// 4. wholeWord: top-level true, item null overrides to false (matches substring "foo" inside "foobar"),
 	//    while undefined inherits true (only matches whole word).
-	if err := os.WriteFile(path, []byte("foobar\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, path, "foobar\n")
 	res = runCodeExec(ExecRequest{
 		Cwd: ws,
 		Code: `({
@@ -7135,10 +6210,7 @@ func TestFSEditMultiNullBooleanOverrides(t *testing.T) {
 	if overridden["ok"] != true || overridden["changed"] != true {
 		t.Fatalf("expected wholeWord:null to override true and match substring, got %+v", overridden)
 	}
-	got, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	got := mustReadFile(t, path)
 	if string(got) != "bazbar\n" {
 		t.Fatalf("expected bazbar\\n on disk, got %q", string(got))
 	}
@@ -7148,9 +6220,7 @@ func TestFSEditSoftFailurePayloadsAndNoStagedWrites(t *testing.T) {
 	ws := t.TempDir()
 	path := filepath.Join(ws, "doc.txt")
 	orig := "first\nsecond\nsecond\n"
-	if err := os.WriteFile(path, []byte(orig), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, path, orig)
 
 	res := runCodeExec(ExecRequest{
 		Cwd: ws,
@@ -7191,10 +6261,7 @@ func TestFSEditSoftFailurePayloadsAndNoStagedWrites(t *testing.T) {
 	if got := m["afterContent"].(string); got != orig {
 		t.Fatalf("expected no staged writes after failed multi-edit, got %q", got)
 	}
-	onDisk, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	onDisk := mustReadFile(t, path)
 	if string(onDisk) != orig {
 		t.Fatalf("expected file on disk unchanged, got %q", string(onDisk))
 	}
@@ -7248,3 +6315,22 @@ func TestFSWriteCommitRevertReadOnlyGuards(t *testing.T) {
 	}
 }
 
+func TestFSEditMultiAcceptsFindReplaceAliases(t *testing.T) {
+	ws := t.TempDir()
+	mustWriteFile(t, filepath.Join(ws, "a.txt"), "alpha\nbeta\n")
+	res := execNoShell(ws, `fs.edit("a.txt", [{ find: "alpha", replace: "ALPHA" }, { old: "beta", new: "BETA" }])`)
+	if res.Error != "" {
+		t.Fatalf("fs.edit find/replace failed: %s", res.Error)
+	}
+	if got := string(mustReadFile(t, filepath.Join(ws, "a.txt"))); got != "ALPHA\nBETA\n" {
+		t.Fatalf("unexpected file content: %q", got)
+	}
+	resNull := execNoShell(ws, `fs.edit("a.txt", [{ target: null, find: "ALPHA", replace: "ONE" }])`)
+	if resNull.Error != "" || string(mustReadFile(t, filepath.Join(ws, "a.txt"))) != "ONE\nBETA\n" {
+		t.Fatalf("expected null target to fall back to find/replace, err=%q", resNull.Error)
+	}
+	resNullMissing := execNoShell(ws, `fs.edit("a.txt", [{ target: null, replacement: "TWO" }])`)
+	if resNullMissing.Error == "" || !strings.Contains(resNullMissing.Error, "requires target and replacement") {
+		t.Fatalf("expected null target without fallback to error, got %q", resNullMissing.Error)
+	}
+}

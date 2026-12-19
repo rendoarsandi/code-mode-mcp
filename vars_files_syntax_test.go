@@ -32,10 +32,7 @@ func TestCodeExecVarsRawTextAndSessionIsolation(t *testing.T) {
 	if !strings.Contains(res.Stdout, "keys=meta,model") || !strings.Contains(res.Stdout, "pkg=model tags=a+b arr=true") {
 		t.Fatalf("unexpected stdout: %q", res.Stdout)
 	}
-	got, err := os.ReadFile(filepath.Join(tmp, "model.go"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	got := mustReadFile(t, filepath.Join(tmp, "model.go"))
 	if string(got) != goSrc {
 		t.Fatalf("file content mismatch:\ngot:  %q\nwant: %q", string(got), goSrc)
 	}

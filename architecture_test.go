@@ -211,9 +211,7 @@ func TestBackgroundJobsAndAutoDetach(t *testing.T) {
 func TestShellTemplatePreviewScratchAndEditHint(t *testing.T) {
 	dir := t.TempDir()
 	sample := filepath.Join(dir, "sample.txt")
-	if err := os.WriteFile(sample, []byte("alpha\nfunc calculateTotalScore(x int) int {\n\treturn x * 2\n}\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, sample, "alpha\nfunc calculateTotalScore(x int) int {\n\treturn x * 2\n}\n")
 
 	// 1. sh.$ quoting + .text() + .lines() + console.debug scratch + preview()
 	r := runCodeExec(ExecRequest{
@@ -312,15 +310,9 @@ func TestSoftEditAndEditLines(t *testing.T) {
 	aPath := filepath.Join(dir, "a.txt")
 	bPath := filepath.Join(dir, "b.txt")
 	cPath := filepath.Join(dir, "c.txt")
-	if err := os.WriteFile(aPath, []byte("alpha\nfunc calculateTotalScore(x int) int {\n\treturn x * 2\n}\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(bPath, []byte("const value = 1;\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(cPath, []byte("dup\ndup\nline3\nline4\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, aPath, "alpha\nfunc calculateTotalScore(x int) int {\n\treturn x * 2\n}\n")
+	mustWriteFile(t, bPath, "const value = 1;\n")
+	mustWriteFile(t, cPath, "dup\ndup\nline3\nline4\n")
 
 	// 1. fs.edit { soft: true } on miss returns { ok: false, error } with closest-match hint and does not abort later edit
 	r := runCodeExec(ExecRequest{
@@ -500,12 +492,8 @@ func TestCheckOutputIdCachingAndLedger(t *testing.T) {
 
 func TestPartialProgressCompletedBeforeError(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "a.js"), []byte("const a = 1;\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "missing.js"), []byte("const m = 1;\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(dir, "a.js"), "const a = 1;\n")
+	mustWriteFile(t, filepath.Join(dir, "missing.js"), "const m = 1;\n")
 
 	atomicFalse := false
 	res := runCodeExec(ExecRequest{
@@ -554,15 +542,9 @@ func TestPartialProgressCompletedBeforeError(t *testing.T) {
 
 func TestFsJsonReadAndError(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "cfg.json"), []byte(`{"name":"demo","count":3,"items":["x","y"],"nilVal":null}`), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "bad.json"), []byte(`{"broken": `), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "null.json"), []byte(`null`), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(dir, "cfg.json"), `{"name":"demo","count":3,"items":["x","y"],"nilVal":null}`)
+	mustWriteFile(t, filepath.Join(dir, "bad.json"), `{"broken": `)
+	mustWriteFile(t, filepath.Join(dir, "null.json"), `null`)
 
 	// 1. Works in strictly read-only code_read and code_exec
 	for _, ro := range []bool{true, false} {
@@ -594,12 +576,8 @@ func TestFsJsonReadAndError(t *testing.T) {
 func TestStickySessionCwdAndReset(t *testing.T) {
 	dir1 := t.TempDir()
 	dir2 := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir1, "marker.txt"), []byte("one"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir2, "marker.txt"), []byte("two"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(dir1, "marker.txt"), "one")
+	mustWriteFile(t, filepath.Join(dir2, "marker.txt"), "two")
 	sid := "sticky-cwd-" + t.Name()
 
 	// 1. First call sets session cwd to dir1
@@ -804,11 +782,7 @@ func TestShellCommitStagedOrderingAndGuards(t *testing.T) {
 	}
 
 	// 4. allowShell=false enforces exact error messages for all 11 guarded sh.* methods while keeping sh.quote unguarded
-	allowFalse := false
-	resGuard := runCodeExec(ExecRequest{
-		Cwd:        dir,
-		AllowShell: &allowFalse,
-		Code: `
+	resGuard := execNoShell(dir, `
 			var errs = {};
 			var calls = {
 				"sh.$": function() { return sh.$(["echo hi"]); },
@@ -827,8 +801,7 @@ func TestShellCommitStagedOrderingAndGuards(t *testing.T) {
 				try { calls[k](); errs[k] = "NO_ERROR"; } catch (e) { errs[k] = String(e); }
 			}
 			({ errs: errs, quoted: sh.quote("hello world") });
-		`,
-	})
+		`)
 	if resGuard.Error != "" {
 		t.Fatalf("unexpected error in allowShell=false guard test: %s", resGuard.Error)
 	}

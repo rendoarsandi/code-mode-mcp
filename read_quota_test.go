@@ -61,9 +61,7 @@ func TestReadFileBytesRejectsOversizedBeforeAllocation(t *testing.T) {
 	createSparseFile(t, bigPath, 80<<20)
 
 	smallPath := filepath.Join(dir, "small.txt")
-	if err := os.WriteFile(smallPath, []byte("hello world"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, smallPath, "hello world")
 
 	sb := &sandbox{
 		root:            dir,
@@ -309,9 +307,7 @@ func TestCodeExecWriteOversizedFileQuota(t *testing.T) {
 func TestComputeNetDiffsBoundedRead(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "tracked.txt")
-	if err := os.WriteFile(target, []byte("before\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, target, "before\n")
 
 	sb := &sandbox{
 		root:            dir,
@@ -352,9 +348,7 @@ func TestStageWriteWithOriginalDoesNotDoubleChargeQuota(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "mid.txt")
 	payload := []byte(strings.Repeat("a", 1024))
-	if err := os.WriteFile(target, payload, 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteBytes(t, target, payload)
 
 	sb := &sandbox{
 		root:            dir,

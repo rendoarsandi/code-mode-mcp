@@ -108,9 +108,10 @@ STRICT RULES:
 	case "codemode":
 		policy = fmt.Sprintf(`BENCHMARK ARM: CODE MODE
 STRICT RULES:
-- Use code-mode MCP (code_read for discovery/reading/symbol/caller/grep lookups, and code_exec for edits or bulk scripts, passing cwd: %q on first call).
-- Do NOT use native file-reading/search/editing tools (read_file, view_file, grep_search, find_by_name, list_dir, edit_file, write_file). You may use native run_command for running tests/builds (or code_exec).
-- Batch file inspection and edits into minimal, concise scripts.
+- Use code-mode MCP (pass cwd: %q on first call; sync Goja ES6 only — no async/await/Promise; always call fs.* — no bare grep/read globals).
+- Do NOT use native file-reading/search/editing tools (read_file, view_file, grep_search, find_by_name, list_dir, edit_file, write_file).
+- Batch all discovery & targeted reads into 1-2 code_read scripts (use fs.grep(re, globOrDir, {ignore:['**/*_test.go']}), fs.readLines(p, s, e), fs.readFn(p, symOrArr)) and print compact file:line: text.
+- Batch all edits + sh.check(...) verification into 1 code_exec call with diffMode:'stat' (print every sh.check .ok/.code; do not re-run the same tests in run_command once passed). Note: linked/detached worktrees store .git outside the worktree, so use run_command if you need git status/diff.
 - Work strictly inside this isolated git worktree directory: %s
 - Do not modify files outside %s.`, worktreeDir, worktreeDir, worktreeDir)
 	default:

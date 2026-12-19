@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -372,6 +373,33 @@ func fsReadFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 	return vm.ToValue(extractFunction(rel, string(data), symbol, maxLines))
 }
 
+func (s *sandbox) expandSearchDirGlob(pattern string) string {
+	pat := strings.ReplaceAll(strings.TrimSpace(pattern), "\\", "/")
+	if pat == "" || strings.ContainsAny(pat, "*?[{") || filepath.IsAbs(pat) || filepath.VolumeName(pat) != "" {
+		return pattern
+	}
+	for _, seg := range strings.Split(pat, "/") {
+		if seg == ".." {
+			return pattern
+		}
+	}
+	clean := path.Clean(pat)
+	if strings.HasPrefix(clean, "/") {
+		return pattern
+	}
+	realRoot, ok, err := s.resolveWalkRealRoot()
+	if err != nil || !ok {
+		return pattern
+	}
+	if clean == "." {
+		return "**/*"
+	}
+	if _, isDir := narrowWalkRoot(realRoot, clean, compiledGlobSet{}); isDir {
+		return clean + "/**/*"
+	}
+	return pattern
+}
+
 func fsGrep(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	const sig = "fs.grep(regex, globOrOpts?, optsOrMaxHits?)"
 	if len(call.Arguments) < 1 {
@@ -381,6 +409,7 @@ func fsGrep(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	matcher := newGrepMatcher(re)
 	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 200, "maxHits", "max")
 
+	opts.globPat = sb.expandSearchDirGlob(opts.globPat)
 	entries, _, err := sb.walkEntries(opts.globPat, 2000, opts.ignore)
 	if err != nil {
 		panic(vm.NewGoError(err))
@@ -426,6 +455,7 @@ func fsGrepFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 8, "maxFns", "max")
 	opts.maxCount = min(opts.maxCount, 30)
 
+	opts.globPat = sb.expandSearchDirGlob(opts.globPat)
 	entries, _, err := sb.walkEntries(opts.globPat, 2000, opts.ignore)
 	if err != nil {
 		panic(vm.NewGoError(err))
@@ -507,6 +537,7 @@ func fsFindSymbol(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Va
 	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 20, "maxResults", "max")
 	opts.maxCount = min(opts.maxCount, 100)
 
+	opts.globPat = sb.expandSearchDirGlob(opts.globPat)
 	entries, _, err := sb.walkEntriesFiltered(opts.globPat, 2000, opts.ignore, supportsSymbolExtraction)
 	if err != nil {
 		panic(vm.NewGoError(err))
@@ -586,6 +617,7 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 30, "maxCallers", "max")
 	opts.maxCount = min(opts.maxCount, 100)
 
+	opts.globPat = sb.expandSearchDirGlob(opts.globPat)
 	entries, _, err := sb.walkEntries(opts.globPat, 2000, opts.ignore)
 	if err != nil {
 		panic(vm.NewGoError(err))
@@ -756,15 +788,22 @@ func parseFSMultiEditSpecs(vm *goja.Runtime, sb *sandbox, obj *goja.Object, topO
 			panic(vm.NewTypeError(fmt.Sprintf("fs.edit edit[%d] must be an object", i)))
 		}
 		itemObj := itemVal.ToObject(vm)
+		missing := func(v goja.Value) bool { return v == nil || goja.IsUndefined(v) || goja.IsNull(v) }
 		tVal := itemObj.Get("target")
-		if tVal == nil || goja.IsUndefined(tVal) {
+		if missing(tVal) {
 			tVal = itemObj.Get("old")
 		}
+		if missing(tVal) {
+			tVal = itemObj.Get("find")
+		}
 		rVal := itemObj.Get("replacement")
-		if rVal == nil || goja.IsUndefined(rVal) {
+		if missing(rVal) {
 			rVal = itemObj.Get("new")
 		}
-		if tVal == nil || goja.IsUndefined(tVal) || rVal == nil || goja.IsUndefined(rVal) {
+		if missing(rVal) {
+			rVal = itemObj.Get("replace")
+		}
+		if missing(tVal) || missing(rVal) {
 			panic(vm.NewTypeError(fmt.Sprintf("fs.edit edit[%d] requires target and replacement", i)))
 		}
 		target := tVal.String()

@@ -132,117 +132,58 @@ Sessions & Guardrails:
   - Set allowShell: false for pure read/edit sandboxing with zero shell execution (also automatically disabled when dryRun: true).
   - Timeout defaults to 15000ms for code_read / 90000ms for code_exec (max 300000ms); stdout defaults to 9000 bytes (hard max 9600) in plain text so outputs always stay inline without MCP spillover.`
 
-const serverInstructions = "Use native read_file for 1-2 quick known-file lookups and native run_command for single tiny commands (<20 lines). Use code_read for 3+ files, repo discovery/audits, cross-file grep/grepFn/findSymbol/callers, large files (fs.readSmart/fs.symbols/fs.readFn), read-only git.*, and zip.*; batch discovery into 1-3 scripts and note fs.readSmart([...]) defaults optional:true on arrays. Use parallel native edit_file/write_file for 1-9 file edits; use code_exec for builds/linters/tests (sh.check/checkAll/parallel, printing every sh.check .ok/.code) and 10+ file bulk refactors (dryRun:true, diffMode:'stat'|'none'). cwd is sticky per session and across calls after first use (or via -cwd / CODE_MODE_CWD). Keep stdout concise (default 9000B / max 9600B)."
+const serverInstructions = "Sync Goja ES6 only (no async/await, Promise, or import). Always call fs.* (no bare grep/read globals). Batch discovery/reads into 1-2 code_read calls; print compact file:line: text (avoid JSON.stringify of grep arrays). Use fs.grep(re, globOrDir?, {ignore:['**/*_test.go'], maxHits?}), fs.readLines(p, s, e), fs.readSmart([p]), fs.readFn(p, symOrArr). Batch cross-file edits + sh.check(...) into 1 code_exec call with diffMode:'stat' (print every check's .ok/.code). In linked/detached git worktrees, use run_command for git status/diff. cwd is sticky after first call. Stay <=9000B stdout."
 
 func toolsList() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "code_read",
-			"description": "Execute a STRICTLY READ-ONLY sandboxed JavaScript script (Goja VM) for reading small/large files (fs.readSmart, fs.read, fs.readLines, fs.json), parallel multi-file glob, grep, grepFn, findSymbol, callers, stat, symbols, readFn (single or batch array; supports .smali), readFnAt, git.{status,diff,log,show}, and zip.{list,read,grep}. No file writes and no shell execution — safe to auto-approve.",
+			"description": "Read-only sync Goja ES6 JS (no async/await/Promise; always use fs.*). Batch discovery/reads in 1-2 scripts and print compact text (f:line: text).",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"code": map[string]any{
 						"type":        "string",
-						"description": "Read-only JavaScript source (omit when reading a cached chunk via outputId). Prefer fs.readSmart([files]) + fs.symbols/fs.readFn over printing multiple raw fs.read() dumps (which trigger 9KB truncation); always paginate outputId if dropped sections/symbols are reported. Globals: print, log, preview, console.{log,debug,tail,buffer,dropped,clear}, out.{used,limit,remaining,truncated}, fs.{glob,stat,read,readLines,json,readSmart,symbols,readFn,readFnAt,grep,grepFn,findSymbol,callers}, git.{status,diff,log,show}, zip.{list,read,grep}.",
+						"description": "Sync JS (omit with outputId). API: print, log, out.{used,remaining,truncated}, fs.{glob(pat,{ignore?}),stat(p),read(p,s?,e?),readLines(p,s,e),json(p),readSmart(pOrArr),symbols(p),readFn(p,symOrArr),readFnAt(p,line),grep(re,globOrDir?,{ignore?,maxHits?})->[{file,line,text}],grepFn(re,globOrDir?,{ignore?,maxFns?}),findSymbol(name,globOrDir?,{ignore?}),callers(sym,globOrDir?,{ignore?})}, git.{status,diff,log,show}, zip.{list,read,grep}.",
 					},
-					"cwd": map[string]any{
-						"type":        "string",
-						"description": "Workspace root directory (paths are jailed inside this directory, and confined to -cwd / CODE_MODE_CWD when configured). Optional after the first call — defaults to session cwd, last used code_read cwd, CODE_MODE_CWD / -cwd, or server working directory.",
-					},
-					"sessionId": map[string]any{
-						"type":        "string",
-						"description": "Optional persistent VM session ID so variables, parsed files, and console scratch buffer persist across code_read turns (isolated from code_exec).",
-					},
-					"resetSession": map[string]any{
-						"type":        "boolean",
-						"description": "Reset the persistent VM for sessionId before running this script.",
-					},
-					"timeoutMs": map[string]any{
-						"type":        "integer",
-						"description": "Execution timeout in milliseconds (default 15000, max 300000).",
-					},
-					"maxOutputBytes": map[string]any{
-						"type":        "integer",
-						"description": "Maximum stdout bytes returned (default 9000, hard max 9600 to stay inline without MCP spillover; use outputId pagination if truncated).",
-					},
-					"outputId": map[string]any{
-						"type":        "string",
-						"description": "Cached outputId from a previously truncated call to read the next byte chunk without re-running the script.",
-					},
-					"outputOffset": map[string]any{
-						"type":        "integer",
-						"description": "Byte offset into cached outputId (default 0).",
-					},
+					"cwd":            map[string]any{"type": "string", "description": "Workspace root (sticky after first call)."},
+					"sessionId":      map[string]any{"type": "string", "description": "Optional persistent VM ID."},
+					"resetSession":   map[string]any{"type": "boolean", "description": "Reset VM for sessionId."},
+					"timeoutMs":      map[string]any{"type": "integer", "description": "Timeout ms (default 15000, max 300000)."},
+					"maxOutputBytes": map[string]any{"type": "integer", "description": "Stdout limit (default 9000, max 9600)."},
+					"outputId":       map[string]any{"type": "string", "description": "Cached outputId for next chunk."},
+					"outputOffset":   map[string]any{"type": "integer", "description": "Byte offset for outputId."},
 				},
 			},
 		},
 		{
 			"name":        "code_exec",
-			"description": "Execute a sandboxed JavaScript script in a Go-hosted JS VM (Goja) to batch multi-file reads, symbol/caller discovery, atomic cross-file edits (fs.edit with closest-match hints, { soft: true }, and wholeWord/expectCount/maxReplacements, fs.editLines, fs.write, fs.revert, net-per-file diffs & dryRun), git/zip inspection, and shell orchestration ($, sh.quote, sh.tmpFile, sh.run/check with detachAfterMs & outputId caching, sh.parallel/checkAll, sh.spawn/jobs/wait/kill) in one tool call.",
+			"description": "Sync Goja ES6 JS (no async/await/Promise; always use fs.*). Batch atomic edits (fs.edit/editLines/write) + sh.check(...) in 1 call.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"code": map[string]any{
 						"type":        "string",
-						"description": "JavaScript source to execute (optional when `files` is provided). Globals: vars, files (when provided), print, log, preview, console.{log,debug,tail,buffer,dropped,clear}, out.*, fs.{glob,stat,read,readLines,json,readSmart,symbols,readFn,readFnAt,grep,grepFn,findSymbol,callers,edit,editLines,write,commit,revert}, git.*, zip.*, $, sh.{$,quote,tmpFile,tmpDir,run,check,parallel,checkAll,spawn,jobs,wait,kill}. Cross-file edits are staged atomically; failed sh.check/checkAll calls are always surfaced.",
+						"description": "Sync JS (optional if files set). Read APIs + vars, files, fs.{edit(p,old,new,opts?)|edit(p,[{target,replacement}],opts?),editLines(p,s,e,rep,opts?),write(p,s),commit(),revert()}, $, sh.{$,quote,tmpFile,tmpDir,run,check,parallel,checkAll,spawn,jobs,wait,kill}. Edits auto-commit before sh.*; print every sh.check .ok/.code (skip redundant run_command test turn).",
 					},
-					"vars": map[string]any{
-						"type":        "object",
-						"description": "Optional key/value map exposed to JS as the global `vars` object (e.g. vars.a). Pass raw Go/Markdown/TS file or replacement text here as plain JSON strings to avoid JS template-literal backtick/${...} escaping (use simple keys like vars.a + fs.write(\"path/to/file\", vars.a) to avoid '/' in JSON map keys).",
-					},
-					"files": map[string]any{
-						"type":                 "object",
-						"additionalProperties": map[string]any{"type": "string"},
-						"description":          "Optional map of relative workspace paths to raw UTF-8 file contents. Staged before `code` runs via the same workspace-jailed atomic/dryRun/diffMode pipeline as fs.write (and exposed as `files` in JS). Rejects paths containing literal '\"' or control characters; for nested paths you can also pass simple `vars` keys + fs.write.",
-					},
-					"cwd": map[string]any{
-						"type":        "string",
-						"description": "Workspace root directory (paths are jailed inside this directory, and confined to -cwd / CODE_MODE_CWD when configured). Optional after the first call — defaults to session cwd, last used code_exec cwd, CODE_MODE_CWD / -cwd, or server working directory.",
-					},
-					"sessionId": map[string]any{
-						"type":        "string",
-						"description": "Optional persistent VM session ID so variables and console scratch buffer persist across code_exec turns (isolated from code_read).",
-					},
-					"resetSession": map[string]any{
-						"type":        "boolean",
-						"description": "Reset the persistent VM for sessionId before running this script.",
-					},
-					"dryRun": map[string]any{
-						"type":        "boolean",
-						"description": "If true, files / fs.edit / fs.editLines / fs.write compute and return unified diffs without modifying files on disk, and shell execution ($ and sh.*) is disabled.",
-					},
-					"atomic": map[string]any{
-						"type":        "boolean",
-						"description": "Stage all file edits in memory and commit to disk only if the script succeeds without error (default true). Also auto-commits before sh.run().",
-					},
-					"diffMode": map[string]any{
-						"type":        "string",
-						"enum":        []string{"auto", "stat", "compact", "full", "none"},
-						"description": "Controls diff verbosity: 'auto' (default: compact ±3-line unified diff for small edits within inline budget, falling back to stat), 'stat' (one-line +/- summary), 'compact' (up to 20 changed lines ±3 ctx), 'full' (up to 60 changed lines), or 'none' (omits diffs and skips post-edit syntax checks for fast bulk refactors).",
-					},
-					"allowShell": map[string]any{
-						"type":        "boolean",
-						"description": "Allow sh.run/sh.check inside the script (default true). Set false for pure sandboxed fs/git execution. Disabled automatically when dryRun is true.",
-					},
-					"timeoutMs": map[string]any{
-						"type":        "integer",
-						"description": "Execution timeout in milliseconds (default 90000 for builds/tests, max 300000).",
-					},
-					"maxOutputBytes": map[string]any{
-						"type":        "integer",
-						"description": "Maximum stdout bytes returned (default 9000, hard max 9600 to stay inline without MCP spillover; use outputId pagination if truncated).",
-					},
+					"vars":           map[string]any{"type": "object", "description": "Raw string map exposed as vars.* (avoids template escaping)."},
+					"files":          map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Rel path -> UTF-8 content map staged before code runs."},
+					"cwd":            map[string]any{"type": "string", "description": "Workspace root (sticky after first call)."},
+					"sessionId":      map[string]any{"type": "string", "description": "Optional persistent VM ID."},
+					"resetSession":   map[string]any{"type": "boolean", "description": "Reset VM for sessionId."},
+					"dryRun":         map[string]any{"type": "boolean", "description": "Preview diffs without writing; disables shell."},
+					"atomic":         map[string]any{"type": "boolean", "description": "Commit all edits only on success (default true)."},
+					"diffMode":       map[string]any{"type": "string", "enum": []string{"auto", "stat", "compact", "full", "none"}, "description": "Diff verbosity (use 'stat' or 'none' for low tokens)."},
+					"allowShell":     map[string]any{"type": "boolean", "description": "Allow sh.* (default true)."},
+					"timeoutMs":      map[string]any{"type": "integer", "description": "Timeout ms (default 90000, max 300000)."},
+					"maxOutputBytes": map[string]any{"type": "integer", "description": "Stdout limit (default 9000, max 9600)."},
 				},
 			},
 		},
 		{
 			"name":        "code_api",
-			"description": "Return the concise API reference for the sandboxed JavaScript helpers available in code_read and code_exec.",
-			"inputSchema": map[string]any{
-				"type":       "object",
-				"properties": map[string]any{},
-			},
+			"description": "Return concise JS helper reference for code_read and code_exec.",
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 		},
 	}
 }
@@ -281,37 +222,35 @@ func formatExecResult(res ExecResult) string {
 				shown, res.TotalBytes, dropped)
 		}
 	}
-	if res.Result != nil {
-		var rendered string
-		if s, ok := res.Result.(string); ok {
-			rendered = s
-		} else {
-			rendered = marshalCompactNoEscape(res.Result)
-		}
-		// Bound res.Result against maxOut so returning a large expression cannot blow the inline budget.
+	if res.Result != nil && !res.Truncated {
 		resBudget := res.maxOut
 		if resBudget <= 0 {
 			resBudget = defaultMaxOutByte
 		}
-		if remain := resBudget - len(res.Stdout); remain < resBudget {
-			if remain < 1024 && resBudget >= 1024 {
-				remain = 1024
-			}
-			if remain > 0 {
-				resBudget = remain
-			}
+		if len(res.Stdout) > 0 {
+			resBudget -= len(res.Stdout) + 256
 		}
-		if len(rendered) > resBudget {
-			origLen := len(rendered)
-			rendered = trimUTF8Prefix(rendered, resBudget)
-			b.WriteString("=> ")
-			b.WriteString(rendered)
-			b.WriteByte('\n')
-			fmt.Fprintf(&b, "[result truncated: showed %d/%d bytes — print filtered fields or increase maxOutputBytes]\n", len(rendered), origLen)
+		if resBudget <= 0 {
+			b.WriteString("[result omitted: stdout filled inline budget]\n")
 		} else {
-			b.WriteString("=> ")
-			b.WriteString(rendered)
-			b.WriteByte('\n')
+			var rendered string
+			if s, ok := res.Result.(string); ok {
+				rendered = s
+			} else {
+				rendered = marshalCompactNoEscape(res.Result)
+			}
+			if len(rendered) > resBudget {
+				origLen := len(rendered)
+				rendered = trimUTF8Prefix(rendered, resBudget)
+				b.WriteString("=> ")
+				b.WriteString(rendered)
+				b.WriteByte('\n')
+				fmt.Fprintf(&b, "[result truncated: showed %d/%d bytes — print filtered fields or increase maxOutputBytes]\n", len(rendered), origLen)
+			} else {
+				b.WriteString("=> ")
+				b.WriteString(rendered)
+				b.WriteByte('\n')
+			}
 		}
 	}
 	if len(res.Diffs) > 0 {

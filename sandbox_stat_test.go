@@ -81,9 +81,7 @@ func TestFSStatLineCountSemantics(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "subdir"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(dir, "multi_trailing_nl.txt"), filepath.Join(dir, "link.txt")); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, filepath.Join(dir, "multi_trailing_nl.txt"), filepath.Join(dir, "link.txt"))
 
 	for _, readOnly := range []bool{true, false} {
 		name := "code_exec"
@@ -211,9 +209,7 @@ func TestFSStatBinarySniffing(t *testing.T) {
 			data := bytes.Repeat([]byte("a"), fileSize)
 			data[offset] = 0x00
 			p := filepath.Join(dir, fmt.Sprintf("bin_%d.dat", offset))
-			if err := os.WriteFile(p, data, 0644); err != nil {
-				t.Fatal(err)
-			}
+			mustWriteBytes(t, p, data)
 			realPath := filepath.Join(realRoot, fmt.Sprintf("bin_%d.dat", offset))
 
 			sb := &sandbox{
@@ -261,9 +257,7 @@ func (r *cancelAfterNReadsReader) Read(p []byte) (int, error) {
 func TestFSStatContextCancellation(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "sample.txt")
-	if err := os.WriteFile(p, []byte("hello\nworld\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, p, "hello\nworld\n")
 
 	// Already-canceled context aborts before reading.
 	canceledCtx, cancel := context.WithCancel(context.Background())
@@ -319,13 +313,9 @@ func TestFSStatQuotaIsolation40x1800KiB(t *testing.T) {
 	const numFiles = 40
 	for i := range numFiles {
 		name := fmt.Sprintf("f_%02d.txt", i)
-		if err := os.WriteFile(filepath.Join(dir, name), content, 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteBytes(t, filepath.Join(dir, name), content)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "after.txt"), []byte("still readable\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(dir, "after.txt"), "still readable\n")
 
 	// Direct sandbox + Goja binding check to inspect execLedger.remainingReadBytes().
 	vm := goja.New()
@@ -424,16 +414,12 @@ func BenchmarkFSStatLineCount(b *testing.B) {
 	absFiles := make([]string, 0, 50)
 	for i := range 25 {
 		p := filepath.Join(dir, fmt.Sprintf("text_%02d.go", i))
-		if err := os.WriteFile(p, textChunk, 0644); err != nil {
-			b.Fatal(err)
-		}
+		mustWriteBytes(b, p, textChunk)
 		absFiles = append(absFiles, filepath.Join(realRoot, fmt.Sprintf("text_%02d.go", i)))
 	}
 	for i := range 25 {
 		p := filepath.Join(dir, fmt.Sprintf("blob_%02d.bin", i))
-		if err := os.WriteFile(p, binChunk, 0644); err != nil {
-			b.Fatal(err)
-		}
+		mustWriteBytes(b, p, binChunk)
 		absFiles = append(absFiles, filepath.Join(realRoot, fmt.Sprintf("blob_%02d.bin", i)))
 	}
 

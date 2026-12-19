@@ -280,12 +280,8 @@ func TestWalkEntries_LiteralAndScopedPrefixAndSkipDirs(t *testing.T) {
 	}
 	for _, rel := range extraFiles {
 		full := filepath.Join(wsDir, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(full, []byte("package x\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, filepath.Dir(full))
+		mustWriteFile(t, full, "package x\n")
 	}
 
 	realRoot, err := filepath.EvalSymlinks(wsDir)
@@ -484,42 +480,28 @@ func build2000FileScopedTree(tb testing.TB) string {
 	// 1,500 files under vendor/ (15 dirs x 100 files)
 	for d := range 15 {
 		dir := filepath.Join(root, "vendor", fmt.Sprintf("dep%02d", d))
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			tb.Fatal(err)
-		}
+		mustMkdirAll(tb, dir)
 		for i := range 100 {
 			p := filepath.Join(dir, fmt.Sprintf("v_%03d.go", i))
-			if err := os.WriteFile(p, []byte("package dep\n"), 0644); err != nil {
-				tb.Fatal(err)
-			}
+			mustWriteFile(tb, p, "package dep\n")
 		}
 	}
 	// 480 files under pkg/other/ (12 dirs x 40 files)
 	for d := range 12 {
 		dir := filepath.Join(root, "pkg", "other", fmt.Sprintf("mod%02d", d))
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			tb.Fatal(err)
-		}
+		mustMkdirAll(tb, dir)
 		for i := range 40 {
 			p := filepath.Join(dir, fmt.Sprintf("m_%03d.go", i))
-			if err := os.WriteFile(p, []byte("package other\n"), 0644); err != nil {
-				tb.Fatal(err)
-			}
+			mustWriteFile(tb, p, "package other\n")
 		}
 	}
 	// 20 files under pkg/auth/ (including pkg/auth/handler.go)
 	authDir := filepath.Join(root, "pkg", "auth")
-	if err := os.MkdirAll(authDir, 0755); err != nil {
-		tb.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(authDir, "handler.go"), []byte("package auth\nfunc AuthToken() {}\n"), 0644); err != nil {
-		tb.Fatal(err)
-	}
+	mustMkdirAll(tb, authDir)
+	mustWriteFile(tb, filepath.Join(authDir, "handler.go"), "package auth\nfunc AuthToken() {}\n")
 	for i := 1; i < 20; i++ {
 		p := filepath.Join(authDir, fmt.Sprintf("auth_%02d.go", i))
-		if err := os.WriteFile(p, []byte("package auth\n"), 0644); err != nil {
-			tb.Fatal(err)
-		}
+		mustWriteFile(tb, p, "package auth\n")
 	}
 	return root
 }
@@ -530,14 +512,10 @@ func build500DeepFiles(tb testing.TB) string {
 	content := []byte("package deep\n\nfunc Work() int { return 42 }\n")
 	for d := range 10 {
 		dir := filepath.Join(root, "a", "b", "c", "d", fmt.Sprintf("e%02d", d))
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			tb.Fatal(err)
-		}
+		mustMkdirAll(tb, dir)
 		for i := range 50 {
 			p := filepath.Join(dir, fmt.Sprintf("f_%03d.go", i))
-			if err := os.WriteFile(p, content, 0644); err != nil {
-				tb.Fatal(err)
-			}
+			mustWriteBytes(tb, p, content)
 		}
 	}
 	return root
@@ -777,12 +755,8 @@ func TestNarrowWalkRoot(t *testing.T) {
 		"node_modules/dep/index.js",
 	} {
 		full := filepath.Join(wsDir, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(full, []byte("x\n"), 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustMkdirAll(t, filepath.Dir(full))
+		mustWriteFile(t, full, "x\n")
 	}
 	realRoot, err := filepath.EvalSymlinks(wsDir)
 	if err != nil {
@@ -856,68 +830,46 @@ func buildMultiLevelGlobTree(tb testing.TB) string {
 	// 5 root .go files
 	for i := range 5 {
 		p := filepath.Join(root, fmt.Sprintf("root_%02d.go", i))
-		if err := os.WriteFile(p, []byte("package main\n"), 0644); err != nil {
-			tb.Fatal(err)
-		}
+		mustWriteFile(tb, p, "package main\n")
 	}
 
 	// 5 src/*.ts files + 20 deep subdirs under src/ containing 40 .ts files each (800 deep files)
 	srcDir := filepath.Join(root, "src")
-	if err := os.MkdirAll(srcDir, 0755); err != nil {
-		tb.Fatal(err)
-	}
+	mustMkdirAll(tb, srcDir)
 	for i := range 5 {
 		p := filepath.Join(srcDir, fmt.Sprintf("top_%02d.ts", i))
-		if err := os.WriteFile(p, []byte("export const x = 1;\n"), 0644); err != nil {
-			tb.Fatal(err)
-		}
+		mustWriteFile(tb, p, "export const x = 1;\n")
 	}
 	for d := range 20 {
 		deep := filepath.Join(srcDir, fmt.Sprintf("mod_%02d", d), "sub", "deep")
-		if err := os.MkdirAll(deep, 0755); err != nil {
-			tb.Fatal(err)
-		}
+		mustMkdirAll(tb, deep)
 		for i := range 40 {
 			p := filepath.Join(deep, fmt.Sprintf("f_%02d.ts", i))
-			if err := os.WriteFile(p, []byte("export const y = 2;\n"), 0644); err != nil {
-				tb.Fatal(err)
-			}
+			mustWriteFile(tb, p, "export const y = 2;\n")
 		}
 	}
 
 	// Brace-alternation targets under src/a/ and src/b/c/
 	for _, rel := range []string{"src/a/one.ts", "src/b/c/two.ts", "src/b/c/d/three.ts"} {
 		full := filepath.Join(root, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
-			tb.Fatal(err)
-		}
-		if err := os.WriteFile(full, []byte("export const z = 3;\n"), 0644); err != nil {
-			tb.Fatal(err)
-		}
+		mustMkdirAll(tb, filepath.Dir(full))
+		mustWriteFile(tb, full, "export const z = 3;\n")
 	}
 
 	// 10 pkg/<sub_i>/*.go dirs (2 direct .go files each = 20) + deep subdirs with 40 .go files each (1600 deep files)
 	for d := range 10 {
 		subDir := filepath.Join(root, "pkg", fmt.Sprintf("sub_%02d", d))
-		if err := os.MkdirAll(subDir, 0755); err != nil {
-			tb.Fatal(err)
-		}
+		mustMkdirAll(tb, subDir)
 		for i := range 2 {
 			p := filepath.Join(subDir, fmt.Sprintf("direct_%02d.go", i))
-			if err := os.WriteFile(p, []byte("package sub\n"), 0644); err != nil {
-				tb.Fatal(err)
-			}
+			mustWriteFile(tb, p, "package sub\n")
 		}
 		for k := range 4 {
 			deep := filepath.Join(subDir, fmt.Sprintf("inner_%02d", k), "leaf")
-			if err := os.MkdirAll(deep, 0755); err != nil {
-				tb.Fatal(err)
-			}
+			mustMkdirAll(tb, deep)
 			for i := range 40 {
 				p := filepath.Join(deep, fmt.Sprintf("deep_%02d.go", i))
-				if err := os.WriteFile(p, []byte("package leaf\n"), 0644); err != nil {
-					tb.Fatal(err)
-				}
+				mustWriteFile(tb, p, "package leaf\n")
 			}
 		}
 	}
@@ -1136,9 +1088,7 @@ func TestWalkEntries_ParallelDeterminismTruncationAndCancel(t *testing.T) {
 	t.Run("flat_root_no_subdirs_sequential_path", func(t *testing.T) {
 		flatDir := t.TempDir()
 		for _, name := range []string{"c.go", "a.go", "b.go", "readme.md"} {
-			if err := os.WriteFile(filepath.Join(flatDir, name), []byte("package flat\n"), 0644); err != nil {
-				t.Fatal(err)
-			}
+			mustWriteFile(t, filepath.Join(flatDir, name), "package flat\n")
 		}
 		realFlat, err := filepath.EvalSymlinks(flatDir)
 		if err != nil {
@@ -1186,12 +1136,8 @@ func TestWalkEntries_ParallelDeterminismTruncationAndCancel(t *testing.T) {
 		// Add extra subdirs so parallel workers run alongside the symlink fixtures.
 		for i := range 8 {
 			dir := filepath.Join(wsDir, fmt.Sprintf("par_%d", i))
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(dir, "ok.go"), []byte("package p\n"), 0o644); err != nil {
-				t.Fatal(err)
-			}
+			mustMkdirAll(t, dir)
+			mustWriteFile(t, filepath.Join(dir, "ok.go"), "package p\n")
 		}
 		symSB := &sandbox{ctx: context.Background(), root: wsDir, realRoot: symRealRoot}
 		got, trunc, err := symSB.walkFiles("**/*.go", 500, nil)
@@ -1207,4 +1153,71 @@ func TestWalkEntries_ParallelDeterminismTruncationAndCancel(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestSearchDirGlobExpansionAndContainment(t *testing.T) {
+	base := t.TempDir()
+	ws := filepath.Join(base, "ws")
+	outside := filepath.Join(base, "outside")
+	mustMkdirAll(t, filepath.Join(ws, "pkg", "sub"))
+	mustMkdirAll(t, filepath.Join(ws, "node_modules"))
+	mustMkdirAll(t, outside)
+	mustWriteFile(t, filepath.Join(ws, "node_modules", "skip.go"), "package nm\nfunc TargetSkip() {}\n")
+	mustWriteFile(t, filepath.Join(ws, "pkg", "a.go"), "package pkg\nfunc TargetA() {}\n")
+	mustWriteFile(t, filepath.Join(ws, "pkg", "sub", "b.go"), "package sub\nfunc TargetB() { TargetA() }\n")
+	mustWriteFile(t, filepath.Join(outside, "leak.go"), "package outside\nfunc TargetLeak() {}\n")
+	mustSymlink(t, outside, filepath.Join(ws, "extdir"))
+
+	res := runCodeExec(ExecRequest{
+		Cwd:      ws,
+		ReadOnly: true,
+		Code: `({
+			dir: fs.grep("Target", "pkg").map(h => h.file),
+			dirSlash: fs.grep("Target", "pkg/").map(h => h.file),
+			dot: fs.grep("Target", ".").map(h => h.file),
+			file: fs.grep("Target", "pkg/a.go").map(h => h.file),
+			sym: fs.findSymbol("TargetA", "pkg").map(s => s.file + ":" + s.name),
+			gfn: fs.grepFn("TargetB", "pkg").map(f => f.file + ":" + f.symbol),
+			cal: fs.callers("TargetA", "pkg").map(c => c.file + ":" + c.caller),
+			extDir: fs.grep("TargetLeak", "extdir").map(h => h.file),
+			extDotDot: fs.grep("Target", "extdir/..").map(h => h.file),
+			pkgDotDot: fs.grep("Target", "pkg/..").map(h => h.file),
+			skipDir: fs.grep("TargetSkip", "node_modules").map(h => h.file),
+			parent: fs.grep("TargetLeak", "../outside").map(h => h.file),
+		})`,
+	})
+	if res.Error != "" {
+		t.Fatalf("code_read failed: %s", res.Error)
+	}
+	var got struct {
+		Dir       []string `json:"dir"`
+		DirSlash  []string `json:"dirSlash"`
+		Dot       []string `json:"dot"`
+		File      []string `json:"file"`
+		Sym       []string `json:"sym"`
+		GFn       []string `json:"gfn"`
+		Cal       []string `json:"cal"`
+		ExtDir    []string `json:"extDir"`
+		ExtDotDot []string `json:"extDotDot"`
+		PkgDotDot []string `json:"pkgDotDot"`
+		SkipDir   []string `json:"skipDir"`
+		Parent    []string `json:"parent"`
+	}
+	raw, err := json.Marshal(res.Result)
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal failed: %v (%s)", err, string(raw))
+	}
+	wantPkg := []string{"pkg/a.go", "pkg/sub/b.go"}
+	if !slices.Equal(got.Dir, wantPkg) || !slices.Equal(got.DirSlash, wantPkg) || !slices.Equal(got.Dot, wantPkg) {
+		t.Fatalf("unexpected dir expansion results: dir=%v dirSlash=%v dot=%v", got.Dir, got.DirSlash, got.Dot)
+	}
+	if !slices.Equal(got.File, []string{"pkg/a.go"}) || !slices.Equal(got.Sym, []string{"pkg/a.go:TargetA"}) || !slices.Equal(got.GFn, []string{"pkg/sub/b.go:TargetB"}) || !slices.Equal(got.Cal, []string{"pkg/sub/b.go:TargetB"}) {
+		t.Fatalf("unexpected file/sym/gfn/cal results: file=%v sym=%v gfn=%v cal=%v", got.File, got.Sym, got.GFn, got.Cal)
+	}
+	if len(got.ExtDir) != 0 || len(got.ExtDotDot) != 0 || len(got.PkgDotDot) != 0 || len(got.SkipDir) != 0 || len(got.Parent) != 0 {
+		t.Fatalf("unexpected traversal leak: extDir=%v extDotDot=%v pkgDotDot=%v skipDir=%v parent=%v", got.ExtDir, got.ExtDotDot, got.PkgDotDot, got.SkipDir, got.Parent)
+	}
 }

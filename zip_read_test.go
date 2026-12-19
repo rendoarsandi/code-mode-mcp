@@ -280,9 +280,7 @@ func makeForgedSizeZip(tb testing.TB, path string, entries []zipTestEntry, forge
 	if patched != len(entries) {
 		tb.Fatalf("expected to patch %d headers, patched %d", len(entries), patched)
 	}
-	if err := os.WriteFile(path, raw, 0644); err != nil {
-		tb.Fatal(err)
-	}
+	mustWriteBytes(tb, path, raw)
 }
 
 func TestZipReadForgedHeaderLineSliceAndFull(t *testing.T) {
@@ -537,9 +535,7 @@ func TestZipCacheMutationInvalidationInCodeExec(t *testing.T) {
 		ws := t.TempDir()
 		v1 := makeZipBytes(t, []zipTestEntry{{name: "ver.txt", data: []byte("v1\n")}})
 		v2 := makeZipBytes(t, []zipTestEntry{{name: "ver.txt", data: []byte("v2\n")}})
-		if err := os.WriteFile(filepath.Join(ws, "mut.zip"), v1, 0644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteBytes(t, filepath.Join(ws, "mut.zip"), v1)
 
 		// Use sandbox directly to test write + commit + revert invalidation cleanly with binary zip bytes.
 		realRoot, err := filepath.EvalSymlinks(ws)

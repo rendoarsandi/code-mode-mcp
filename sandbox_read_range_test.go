@@ -109,9 +109,7 @@ func TestReadFileRangeParityWithStringsSplit(t *testing.T) {
 		t.Run(fx.name, func(t *testing.T) {
 			relPath := fx.name + ".txt"
 			absPath := filepath.Join(realRoot, relPath)
-			if err := os.WriteFile(absPath, []byte(fx.content), 0644); err != nil {
-				t.Fatal(err)
-			}
+			mustWriteFile(t, absPath, fx.content)
 
 			for _, rs := range ranges {
 				for _, numbered := range []bool{false, true} {

@@ -14,12 +14,8 @@ import (
 
 func TestCodeExecGlobGrepReadEditAndDryRun(t *testing.T) {
 	tmp := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(tmp, "src"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(tmp, "src", "app.js"), []byte("const a = 1;\n// TODO fix bug\nconst b = 2;\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, filepath.Join(tmp, "src"))
+	mustWriteFile(t, filepath.Join(tmp, "src", "app.js"), "const a = 1;\n// TODO fix bug\nconst b = 2;\n")
 
 	// 1. Glob + Grep + Read + DryRun Edit
 	res := runCodeExec(ExecRequest{
@@ -100,9 +96,7 @@ func TestEditStrictnessMultiEditAndPerHunkDiff(t *testing.T) {
 	}
 	orig := strings.Join(lines, "\n") + "\n"
 	fp := filepath.Join(tmp, "big.js")
-	if err := os.WriteFile(fp, []byte(orig), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, fp, orig)
 
 	// 1. Unmatched target throws by default with target preview
 	res := runCodeExec(ExecRequest{
@@ -496,9 +490,7 @@ function helper(a, b) {
   return a + b;
 }
 `
-	if err := os.WriteFile(filepath.Join(tmp, "voxel.js"), []byte(js), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteFile(t, filepath.Join(tmp, "voxel.js"), js)
 
 	// 1. fs.symbols extracts class, methods, and functions with line ranges
 	resSyms := runCodeExec(ExecRequest{
@@ -1037,25 +1029,13 @@ func TestMCPStickyDefaultCwd(t *testing.T) {
 	dir2 := t.TempDir()
 	dirEnv := t.TempDir()
 	subDir := filepath.Join(dirEnv, "sub")
-	if err := os.MkdirAll(subDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir1, "where.txt"), []byte("from-dir1"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir2, "where.txt"), []byte("from-dir2"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dirEnv, "where.txt"), []byte("from-env"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(subDir, "where.txt"), []byte("from-sub"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, subDir)
+	mustWriteFile(t, filepath.Join(dir1, "where.txt"), "from-dir1")
+	mustWriteFile(t, filepath.Join(dir2, "where.txt"), "from-dir2")
+	mustWriteFile(t, filepath.Join(dirEnv, "where.txt"), "from-env")
+	mustWriteFile(t, filepath.Join(subDir, "where.txt"), "from-sub")
 	escapeLink := filepath.Join(dirEnv, "escape-link")
-	if err := os.Symlink(dir1, escapeLink); err != nil {
-		t.Fatal(err)
-	}
+	mustSymlink(t, dir1, escapeLink)
 
 	// 1. CODE_MODE_CWD acts as both default and enforced workspace boundary
 	t.Run("enforced_code_mode_cwd", func(t *testing.T) {
@@ -1173,18 +1153,10 @@ func TestMCPConfiguredRootContainment(t *testing.T) {
 	parent := t.TempDir()
 	allowedDir := filepath.Join(parent, "allowed")
 	outsideDir := filepath.Join(parent, "outside")
-	if err := os.MkdirAll(allowedDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(outsideDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(allowedDir, "marker.txt"), []byte("allowed"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(outsideDir, "canary.txt"), []byte("TOP_SECRET_CANARY"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	mustMkdirAll(t, allowedDir)
+	mustMkdirAll(t, outsideDir)
+	mustWriteFile(t, filepath.Join(allowedDir, "marker.txt"), "allowed")
+	mustWriteFile(t, filepath.Join(outsideDir, "canary.txt"), "TOP_SECRET_CANARY")
 
 	resolvedAllowed, err := resolveCanonicalDir(allowedDir)
 	if err != nil {
@@ -1247,4 +1219,31 @@ func parseRPCResponsesByID(t *testing.T, output string) map[string]string {
 func mustJSON(v any) string {
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+func TestFormatExecResultTruncatedStdoutDoesNotSpillResult(t *testing.T) {
+	formatted := formatExecResult(ExecResult{
+		Stdout:     strings.Repeat("x", defaultMaxOutByte),
+		Truncated:  true,
+		TotalBytes: defaultMaxOutByte + 500,
+		ShownBytes: defaultMaxOutByte,
+		OutputId:   "out_99",
+		NextOffset: defaultMaxOutByte,
+		Result:     strings.Repeat("r", 4000),
+		DurationMs: 12,
+	})
+	if len(formatted) >= maxOutByteLimit {
+		t.Fatalf("expected formatted result < %d bytes to avoid MCP spillover, got %d", maxOutByteLimit, len(formatted))
+	}
+	if strings.Contains(formatted, "=> rrrr") {
+		t.Fatalf("expected result to be omitted when stdout already truncated")
+	}
+	omitted := formatExecResult(ExecResult{
+		Stdout:     strings.Repeat("y", defaultMaxOutByte-100),
+		Result:     strings.Repeat("z", 200),
+		DurationMs: 5,
+	})
+	if !strings.Contains(omitted, "[result omitted: stdout filled inline budget]") || len(omitted) >= maxOutByteLimit {
+		t.Fatalf("expected omitted-result notice under %d bytes, got len=%d", maxOutByteLimit, len(omitted))
+	}
 }
