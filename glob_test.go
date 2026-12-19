@@ -128,6 +128,60 @@ func TestCompiledGlobPrefixAndLiteralAnalysis(t *testing.T) {
 	}
 }
 
+func TestCompiledGlobMaxDepth(t *testing.T) {
+	cases := []struct {
+		pattern string
+		want    int
+	}{
+		// Match-all and recursive patterns: unbounded (0)
+		{"", 0},
+		{"*", 0},
+		{"./*", 0},
+		{"**", 0},
+		{"**/*", 0},
+		{"./**/*", 0},
+		{"**/*.go", 0},
+		{"src/**/index.ts", 0},
+		{"vendor/**", 0},
+		{"src/{a,b}/**/*.ts", 0},
+		{"{a,}", 0},
+
+		// Root globs (depth 1)
+		{"*.go", 1},
+		{"./*.go", 1},
+		{"file?.txt", 1},
+		{"main.go", 1},
+		{"{a,b}.go", 1},
+		{"*.{go,ts}", 1},
+
+		// Prefix and multi-level globs
+		{"src/*.ts", 2},
+		{"./src/*.ts", 2},
+		{"*/*.ts", 2},
+		{"pkg/*/*.go", 3},
+		{"a/b/c/d.go", 4},
+
+		// Brace alternations with slashes (nested and sequential)
+		{"src/{a,b/c}/*.ts", 4},
+		{"src/{a,{b/c,d/e/f}}/*.ts", 5},
+		{"{a,b/c}/{d,e/f/g}.go", 5},
+
+		// Unbalanced braces and literal commas outside braces
+		{"src/{foo,bar/baz", 3},
+		{"src/a}b/c.go", 3},
+		{"data/a,b.csv", 2},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.pattern, func(t *testing.T) {
+			g := compileGlob(tc.pattern)
+			if g.maxDepth != tc.want {
+				t.Errorf("compileGlob(%q).maxDepth = %d, want %d", tc.pattern, g.maxDepth, tc.want)
+			}
+		})
+	}
+}
+
 func TestCompiledGlobSetDirPruning(t *testing.T) {
 	cases := []struct {
 		name     string
