@@ -869,6 +869,45 @@ func (st *gitDirDiscoveryState) addAndValidateCandidate(candidateGitDir string) 
 	return isValidGitDir(st.ctx, cleanGitDir, commonDir, st.boundary, st.remainingTotal, st.fp)
 }
 
+func recordBareGitMarker(fp *gitValidationFingerprint, path string) (os.FileInfo, bool) {
+	if fp == nil || fp.overflow || path == "" {
+		return nil, false
+	}
+	cleanPath := filepath.Clean(path)
+	info, err := os.Lstat(cleanPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			fp.recordAbsent(cleanPath)
+			return nil, false
+		}
+		fp.markUncacheable()
+		return nil, false
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		fp.markUncacheable()
+		return nil, false
+	}
+	fp.recordPathInfo(cleanPath, info)
+	return info, true
+}
+
+func recordNonBareGitDirMarkers(fp *gitValidationFingerprint, dir string) {
+	if fp == nil || fp.overflow {
+		return
+	}
+	headInfo, ok := recordBareGitMarker(fp, filepath.Join(dir, "HEAD"))
+	if !ok || headInfo.IsDir() {
+		return
+	}
+	if objInfo, ok := recordBareGitMarker(fp, filepath.Join(dir, "objects")); ok && objInfo.IsDir() {
+		fp.markUncacheable()
+		return
+	}
+	if cdInfo, ok := recordBareGitMarker(fp, filepath.Join(dir, "commondir")); ok && !cdInfo.IsDir() {
+		fp.markUncacheable()
+	}
+}
+
 func (st *gitDirDiscoveryState) inspectDir(dir string) (bool, error) {
 	foundValid := false
 
@@ -904,7 +943,7 @@ func (st *gitDirDiscoveryState) inspectDir(dir string) (bool, error) {
 			foundValid = true
 		}
 	} else if st.fp != nil {
-		st.fp.recordLstat(filepath.Join(dir, "HEAD"))
+		recordNonBareGitDirMarkers(st.fp, dir)
 	}
 
 	return foundValid, nil
