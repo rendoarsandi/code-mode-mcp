@@ -306,6 +306,15 @@ func isWithinTimestampGuardWindow(modTime, now time.Time, window time.Duration) 
 	return now.Sub(modTime) < window
 }
 
+func (fp *gitValidationFingerprint) markUncacheable() {
+	if fp == nil {
+		return
+	}
+	fp.overflow = true
+	fp.entries = nil
+	fp.seen = nil
+}
+
 func (fp *gitValidationFingerprint) addEntry(entry gitFingerprintEntry) {
 	if fp == nil || fp.overflow || entry.path == "" {
 		return
@@ -315,9 +324,7 @@ func (fp *gitValidationFingerprint) addEntry(entry gitFingerprintEntry) {
 		return
 	}
 	if len(fp.entries) >= fp.maxPaths {
-		fp.overflow = true
-		fp.entries = nil
-		fp.seen = nil
+		fp.markUncacheable()
 		return
 	}
 	entry.path = cleanPath
