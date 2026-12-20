@@ -265,7 +265,7 @@ func shCheck(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 			"tail":       []string{},
 		})
 	}
-	chk := distillCheckOutput(code, stdout, stderr, timedOut, opts.filterRe, opts.maxMatches, opts.tailLines, opts.contextLines)
+	chk := distillCheckOutputScoped(sb.sessionID, sb.root, code, stdout, stderr, timedOut, opts.filterRe, opts.maxMatches, opts.tailLines, opts.contextLines)
 	if !chk.OK {
 		sb.ledger.recordFailedCheck(cmdStr, chk.Code, chk.TimedOut, chk.failureSummary(), chk.OutputId)
 	}
@@ -346,7 +346,7 @@ func shCheckAll(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 	results := make([]map[string]any, len(rawResults))
 	passedCount, failedCount := 0, 0
 	for i, r := range rawResults {
-		chk := distillCheckOutput(r.code, r.stdout, r.stderr, r.timedOut, opts.filterRe, opts.maxMatches, opts.tailLines, opts.contextLines)
+		chk := distillCheckOutputScoped(sb.sessionID, sb.root, r.code, r.stdout, r.stderr, r.timedOut, opts.filterRe, opts.maxMatches, opts.tailLines, opts.contextLines)
 		if chk.OK {
 			passedCount++
 		} else {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -79,7 +80,7 @@ func TestCodeExecFilesStagingDryRunRollbackAndNoCode(t *testing.T) {
 	if !dry.DryRun || len(dry.EditedFiles) != 2 || len(dry.Diffs) != 2 {
 		t.Fatalf("expected 2 dryRun diffs, got: %+v", dry)
 	}
-	if _, err := os.Stat(filepath.Join(tmp, "README.md")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(tmp, "README.md")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("dryRun should not write README.md to disk")
 	}
 
@@ -139,7 +140,7 @@ func TestCodeExecFilesStagingDryRunRollbackAndNoCode(t *testing.T) {
 	if rollback.Error == "" || !rollback.RolledBack {
 		t.Fatalf("expected atomic rollback, got: %+v", rollback)
 	}
-	if _, err := os.Stat(filepath.Join(tmp, "should_not_exist.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(tmp, "should_not_exist.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("rolled back file must not exist on disk")
 	}
 
@@ -156,7 +157,7 @@ func TestCodeExecFilesStagingDryRunRollbackAndNoCode(t *testing.T) {
 	if synFail.Error == "" || !strings.Contains(synFail.Error, "SyntaxError") {
 		t.Fatalf("expected SyntaxError, got: %+v", synFail)
 	}
-	if _, err := os.Stat(filepath.Join(tmp, "never_written.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(tmp, "never_written.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("syntax error must prevent staging files even when atomic=false")
 	}
 
@@ -201,7 +202,7 @@ func TestCodeExecFilesSecurityAndSessionBehavior(t *testing.T) {
 	if esc.Error == "" || !strings.Contains(esc.Error, "../escape.txt") {
 		t.Fatalf("expected path escape error, got: %+v", esc)
 	}
-	if _, err := os.Stat(filepath.Join(tmp, "aaa_valid.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(tmp, "aaa_valid.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("atomic rollback should prevent writing aaa_valid.txt on later files error")
 	}
 
@@ -265,7 +266,7 @@ func TestMCPCodeExecVarsAndFilesViaJSONRPC(t *testing.T) {
 		"code": `fs.write("pkg/b.go", vars.b); print("ok");`,
 	}
 	paramsB, _ := json.Marshal(map[string]any{"name": "code_exec", "arguments": args})
-	resp := handleRPC(rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("1"), Method: "tools/call", Params: paramsB})
+	resp := handleRPCJob(rpcJob{req: rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("1"), Method: "tools/call", Params: paramsB}})
 	if resp == nil || resp.Error != nil {
 		t.Fatalf("unexpected RPC error: %+v", resp)
 	}
@@ -298,7 +299,7 @@ func TestCodeExecFilesRejectsQuotedAndControlCharPaths(t *testing.T) {
 	if res.Error == "" || !strings.Contains(res.Error, "literal double quote") || !strings.Contains(res.Error, "vars") {
 		t.Fatalf("expected literal double quote error with vars hint, got: %+v", res)
 	}
-	if _, err := os.Stat(filepath.Join(tmp, "000_valid.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(tmp, "000_valid.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("pre-validation must prevent writing earlier valid files even when atomic=false")
 	}
 	if entries, err := os.ReadDir(tmp); err != nil || len(entries) != 0 {
@@ -385,7 +386,7 @@ func TestCodeExecFilesRejectsQuotedAndControlCharPaths(t *testing.T) {
 		},
 	}
 	paramsB, _ := json.Marshal(map[string]any{"name": "code_exec", "arguments": args})
-	resp := handleRPC(rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("99"), Method: "tools/call", Params: paramsB})
+	resp := handleRPCJob(rpcJob{req: rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("99"), Method: "tools/call", Params: paramsB}})
 	if resp == nil || resp.Error != nil {
 		t.Fatalf("unexpected RPC error: %+v", resp)
 	}
