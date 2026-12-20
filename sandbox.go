@@ -888,15 +888,15 @@ func prepareExecConfig(req ExecRequest, start time.Time) (execConfig, *ExecResul
 	}, nil
 }
 
-func resolveExecWorkspaceRoot(req ExecRequest, sess *vmSession) (string, string, error) {
+func resolveExecWorkspaceRoot(req ExecRequest, stickyCwd string) (string, string, error) {
 	configuredRoot, err := resolveActiveConfiguredRoot(req)
 	if err != nil {
 		return "", "", fmt.Errorf("invalid configured workspace root: %v", err)
 	}
 
 	root := strings.TrimSpace(req.Cwd)
-	if root == "" && sess != nil && sess.cwd != "" {
-		root = sess.cwd
+	if root == "" && stickyCwd != "" {
+		root = stickyCwd
 	}
 	if root == "" {
 		root = strings.TrimSpace(req.FallbackCwd)
@@ -925,7 +925,7 @@ func resolveExecWorkspaceRoot(req ExecRequest, sess *vmSession) (string, string,
 func prepareExecSessionVM(sess *vmSession, configuredRoot, absRoot string) (*goja.Runtime, *scratchConsole, *sandboxHolder) {
 	if sess != nil {
 		if configuredRoot == "" || safepath.IsWithinRoot(configuredRoot, absRoot) {
-			sess.cwd = absRoot
+			sess.setCwd(absRoot)
 		}
 		sess.lastUsed = time.Now()
 		sess.evalCount++
@@ -1140,22 +1140,31 @@ func runCodeExec(req ExecRequest) ExecResult {
 		return *early
 	}
 
-	var sess *vmSession
-	if cfg.sessionID != "" {
-		sess = globalSessionPool.acquire(cfg.sessionID, req.ReadOnly, req.ResetSession)
-		sess.mu.Lock()
-		defer sess.mu.Unlock()
-	}
-
-	absRoot, configuredRoot, err := resolveExecWorkspaceRoot(req, sess)
-	if err != nil {
-		res := ExecResult{SessionId: cfg.sessionID, DurationMs: time.Since(start).Milliseconds(), Error: err.Error(), maxOut: cfg.maxOut}
+	if cfg.hasOutputID {
+		stickyCwd := globalSessionPool.peekCwd(cfg.sessionID, req.ReadOnly)
+		absRoot, _, err := resolveExecWorkspaceRoot(req, stickyCwd)
+		if err != nil {
+			res := ExecResult{SessionId: cfg.sessionID, DurationMs: time.Since(start).Milliseconds(), Error: err.Error(), maxOut: cfg.maxOut}
+			writeAuditRecord(req, cfg, nil, res)
+			return res
+		}
+		res := serveCachedOutput(req, cfg, absRoot, start)
 		writeAuditRecord(req, cfg, nil, res)
 		return res
 	}
 
-	if cfg.hasOutputID {
-		res := serveCachedOutput(req, cfg, absRoot, start)
+	var sess *vmSession
+	var stickyCwd string
+	if cfg.sessionID != "" {
+		sess = globalSessionPool.acquire(cfg.sessionID, req.ReadOnly, req.ResetSession)
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		stickyCwd = sess.cwd
+	}
+
+	absRoot, configuredRoot, err := resolveExecWorkspaceRoot(req, stickyCwd)
+	if err != nil {
+		res := ExecResult{SessionId: cfg.sessionID, DurationMs: time.Since(start).Milliseconds(), Error: err.Error(), maxOut: cfg.maxOut}
 		writeAuditRecord(req, cfg, nil, res)
 		return res
 	}

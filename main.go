@@ -148,6 +148,30 @@ func marshalCompactNoEscape(v any) string {
 }
 
 // formatExecResult renders ExecResult as compact plain text without JSON-escaping stdout/diffs.
+func formatOutputContinuationHint(res ExecResult) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "code_read({ outputId: %q, outputOffset: %d", res.OutputId, res.NextOffset)
+	if res.SessionId != "" && res.SessionId != getServerDefaultSession() {
+		fmt.Fprintf(&b, ", sessionId: %q", res.SessionId)
+	}
+	if res.resolvedCwd != "" {
+		defaultReadCwd := strings.TrimSpace(getServerReadDefaultCwd())
+		if defaultReadCwd == "" {
+			defaultReadCwd = strings.TrimSpace(getConfiguredRoot())
+		}
+		if defaultReadCwd == "" {
+			if wd, err := os.Getwd(); err == nil {
+				defaultReadCwd = wd
+			}
+		}
+		if canon, err := resolveCanonicalDir(defaultReadCwd); err != nil || canon != res.resolvedCwd {
+			fmt.Fprintf(&b, ", cwd: %q", res.resolvedCwd)
+		}
+	}
+	b.WriteString(" })")
+	return b.String()
+}
+
 func formatExecResult(res ExecResult) string {
 	var b strings.Builder
 	if res.Stdout != "" {
@@ -165,11 +189,11 @@ func formatExecResult(res ExecResult) string {
 			clampNote = fmt.Sprintf(" | maxOutputBytes capped at %d", maxOutByteLimit)
 		}
 		if res.OutputId != "" && res.NextOffset > 0 {
-			fmt.Fprintf(&b, "[truncated: showed %d/%d bytes (%d dropped)%s | outputId=%s nextOffset=%d — call code_read({ outputId: %q, outputOffset: %d }) to continue; next time split >8KB full reads into parallel code_read calls in one turn]\n",
-				shown, res.TotalBytes, dropped, clampNote, res.OutputId, res.NextOffset, res.OutputId, res.NextOffset)
+			fmt.Fprintf(&b, "[truncated: showed %d/%d bytes (%d dropped)%s | outputId=%s nextOffset=%d — call %s to continue; next time split >8KB full reads into parallel code_read calls in one turn]\n",
+				shown, res.TotalBytes, dropped, clampNote, res.OutputId, res.NextOffset, formatOutputContinuationHint(res))
 		} else if res.OutputId != "" {
-			fmt.Fprintf(&b, "[truncated: showed %d/%d bytes (%d dropped) | outputId=%s — call code_read({ outputId: %q, outputOffset: %d }) to read more, or use fs.readSmart / fs.symbols / fs.readFn / fs.readLines(path, start, end)]\n",
-				shown, res.TotalBytes, dropped, res.OutputId, res.OutputId, res.NextOffset)
+			fmt.Fprintf(&b, "[truncated: showed %d/%d bytes (%d dropped) | outputId=%s — call %s to read more, or use fs.readSmart / fs.symbols / fs.readFn / fs.readLines(path, start, end)]\n",
+				shown, res.TotalBytes, dropped, res.OutputId, formatOutputContinuationHint(res))
 		} else {
 			fmt.Fprintf(&b, "[truncated: showed %d/%d bytes (%d dropped) — narrow output, or use fs.readSmart / fs.symbols / fs.readFn / fs.readLines(path, start, end)]\n",
 				shown, res.TotalBytes, dropped)

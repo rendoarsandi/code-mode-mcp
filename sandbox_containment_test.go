@@ -1192,6 +1192,44 @@ func TestOutputIdCacheScopingAndContainment(t *testing.T) {
 	}); badChkWS.Error == "" || strings.Contains(badChkWS.Stdout, "CHK_CANARY_SECRET") {
 		t.Fatalf("cross-workspace sh.check outputId read should fail: err=%q", badChkWS.Error)
 	}
+	// Pure code_read({ outputId, sessionId }) without Cwd must resolve rw: sticky cwd
+	// without allocating a ro: session VM or resetting an existing rw: session.
+	roKey := sessionPoolKey("chk-sess-"+t.Name(), true)
+	if okNoCwd := runCodeExec(ExecRequest{
+		ConfiguredRoot: allowed,
+		ReadOnly:       true,
+		SessionId:      "chk-sess-" + t.Name(),
+		ResetSession:   true,
+		OutputId:       chkID,
+	}); okNoCwd.Error != "" || !strings.Contains(okNoCwd.Stdout, "CHK_CANARY_SECRET") {
+		t.Fatalf("outputId continuation without Cwd failed: err=%q stdout=%q", okNoCwd.Error, okNoCwd.Stdout)
+	}
+	globalSessionPool.mu.Lock()
+	_, createdRO := globalSessionPool.sessions[roKey]
+	globalSessionPool.mu.Unlock()
+	if createdRO {
+		t.Fatalf("outputId continuation unexpectedly allocated ro session %q", roKey)
+	}
+	// Hint omits default sessionId/cwd and includes non-default values.
+	prevDefSess := getServerDefaultSession()
+	prevDefCwd := getServerDefaultCwd()
+	prevReadCwd := getServerReadDefaultCwd()
+	setServerDefaultSession("default-s")
+	setServerDefaultCwd(wsA)
+	setServerReadDefaultCwd(wsA)
+	t.Cleanup(func() {
+		setServerDefaultSession(prevDefSess)
+		setServerDefaultCwd(prevDefCwd)
+		setServerReadDefaultCwd(prevReadCwd)
+	})
+	canonA, _ := resolveCanonicalDir(wsA)
+	canonB, _ := resolveCanonicalDir(wsB)
+	if got := formatOutputContinuationHint(ExecResult{OutputId: "out_x", NextOffset: 10, SessionId: "default-s", resolvedCwd: canonA}); got != `code_read({ outputId: "out_x", outputOffset: 10 })` {
+		t.Fatalf("default hint mismatch: %s", got)
+	}
+	if got := formatOutputContinuationHint(ExecResult{OutputId: "out_x", NextOffset: 10, SessionId: "custom-s", resolvedCwd: canonB}); !strings.Contains(got, `sessionId: "custom-s"`) || !strings.Contains(got, fmt.Sprintf(`cwd: %q`, canonB)) {
+		t.Fatalf("non-default hint missing sessionId/cwd: %s", got)
+	}
 	if okChk := runCodeExec(ExecRequest{
 		ConfiguredRoot: allowed,
 		ReadOnly:       true,
