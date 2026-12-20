@@ -209,9 +209,7 @@ func myersLineDiffWithHint(a, b []string, maxTraceD, traceHintD int) myersResult
 		if traceHintD > 0 {
 			hintD := min(traceHintD, traceLimit)
 			hintEntries := hintD * (hintD + 1) / 2
-			if hintEntries > initTraceCap {
-				initTraceCap = hintEntries
-			}
+			initTraceCap = max(initTraceCap, hintEntries)
 		}
 		initTraceCap = min(initTraceCap, min(maxEntries, 4096))
 	}
@@ -501,9 +499,7 @@ func formatSimpleDiffFromOpsWithOffset(path string, ops []diffOp, maxDiffLines i
 	if maxDiffLines <= 0 {
 		maxDiffLines = 60
 	}
-	if baseLine < 1 {
-		baseLine = 1
-	}
+	baseLine = max(baseLine, 1)
 
 	// Identify non-equal ranges and group hunks separated by <= 6 equal lines.
 	const ctxLines = 3

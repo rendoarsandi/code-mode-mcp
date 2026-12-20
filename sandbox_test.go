@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -5315,7 +5316,7 @@ fs.write(".git/config", cur + "\n[diff \"evil\"]\n\ttextconv = /bin/true\n");
 		mustWriteFile(t, filepath.Join(realWS, "HEAD"), "ref: refs/heads/main\n")
 		mustWriteFile(t, filepath.Join(realWS, "config"), "[core]\n\tbare = true\n")
 		old := time.Now().Add(-10 * time.Second)
-		if err := filepath.Walk(realWS, func(p string, _ os.FileInfo, werr error) error {
+		if err := filepath.WalkDir(realWS, func(p string, _ fs.DirEntry, werr error) error {
 			if werr != nil {
 				return werr
 			}
