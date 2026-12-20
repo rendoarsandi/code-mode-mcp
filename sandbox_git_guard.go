@@ -235,11 +235,15 @@ func (s *sandbox) indexStagedPath(path string, data []byte, isNew bool) {
 }
 
 func (s *sandbox) indexCommittedPath(path string) {
+	s.indexCommittedPathWithHint(path, false)
+}
+
+func (s *sandbox) indexCommittedPathWithHint(path string, knownRegular bool) {
 	cp := filepath.Clean(path)
 	s.indexGitLayoutPathClean(cp)
 	isCommonDir := strings.EqualFold(filepath.Base(cp), "commondir")
 	isSymlink := false
-	if !isCommonDir {
+	if !isCommonDir && !knownRegular {
 		if info, err := os.Lstat(cp); err == nil && info.Mode()&os.ModeSymlink != 0 {
 			isSymlink = true
 		}

@@ -142,7 +142,11 @@ func (s *sandbox) invalidateGitValidationForWrittenPath(resolvedAbs string, data
 }
 
 func (s *sandbox) afterWriteResolvedFile(resolvedAbs string, data []byte) {
-	lstatChecked, isSymlink := s.invalidateCommonDirCacheForPath(resolvedAbs)
+	s.afterWriteResolvedFileWithHint(resolvedAbs, data, false)
+}
+
+func (s *sandbox) afterWriteResolvedFileWithHint(resolvedAbs string, data []byte, knownRegular bool) {
+	lstatChecked, isSymlink := s.invalidateCommonDirCacheForPathWithHint(resolvedAbs, knownRegular)
 	s.invalidateZipCachePath(resolvedAbs)
 	s.invalidateGitValidationForWrittenPath(resolvedAbs, data, lstatChecked, isSymlink)
 }
@@ -178,7 +182,7 @@ func (s *sandbox) writeResolvedFile(resolvedAbs string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	s.afterWriteResolvedFile(resolvedAbs, data)
+	s.afterWriteResolvedFileWithHint(resolvedAbs, data, true)
 	return nil
 }
 
@@ -225,7 +229,7 @@ func (s *sandbox) stageWriteResolved(abs, rel string, data []byte, origData []by
 		return err
 	}
 	s.committedOnDisk[abs] = true
-	s.indexCommittedPath(abs)
+	s.indexCommittedPathWithHint(abs, true)
 	if !s.committedDataDisabled {
 		if s.committedData == nil {
 			s.committedData = make(map[string][]byte)
@@ -278,7 +282,7 @@ func (s *sandbox) commitStaged() error {
 			return err
 		}
 		s.committedOnDisk[entry.origAbs] = true
-		s.indexCommittedPath(entry.origAbs)
+		s.indexCommittedPathWithHint(entry.origAbs, filepath.Clean(entry.origAbs) == filepath.Clean(entry.resolvedAbs))
 		if !s.committedDataDisabled {
 			s.committedData[entry.origAbs] = entry.data
 		}

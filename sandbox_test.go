@@ -6373,3 +6373,133 @@ func TestResolveContainedGitDirPathWorktreeHint(t *testing.T) {
 		})
 	}
 }
+
+func TestPostWriteKnownRegularHint(t *testing.T) {
+	t.Run("commondir_still_invalidates_caches_with_hint", func(t *testing.T) {
+		globalWorkspaceCommonDirs.reset()
+		t.Cleanup(globalWorkspaceCommonDirs.reset)
+
+		ws := t.TempDir()
+		subDir := filepath.Join(ws, "a")
+		mustMkdirAll(t, subDir)
+		commondirPath := filepath.Join(subDir, "commondir")
+
+		s := &sandbox{
+			root:           ws,
+			realRoot:       ws,
+			configuredRoot: ws,
+			commonDirDiskCache: map[string]cachedCommonDirRead{
+				subDir: {ok: true, data: []byte("..\n")},
+			},
+			workspaceCommonDirs: &workspaceCommonDirCache{root: ws},
+		}
+		globalKey := workspaceCommonDirCacheKey{root: ws, scanCap: maxWorkspaceCommonDirScanEntries}
+		globalWorkspaceCommonDirs.put(globalKey, workspaceCommonDirCache{root: ws})
+
+		lstatChecked, isSymlink := s.invalidateCommonDirCacheForPathWithHint(commondirPath, true)
+		if !lstatChecked || isSymlink {
+			t.Fatalf("expected (lstatChecked=true, isSymlink=false), got (%v, %v)", lstatChecked, isSymlink)
+		}
+		if _, ok := s.commonDirDiskCache[subDir]; ok {
+			t.Fatalf("expected commonDirDiskCache entry for %q to be deleted", subDir)
+		}
+		if s.workspaceCommonDirs != nil {
+			t.Fatalf("expected workspaceCommonDirs to be invalidated for commondir write")
+		}
+		if _, _, size := globalWorkspaceCommonDirs.stats(); size != 0 {
+			t.Fatalf("expected globalWorkspaceCommonDirs to be invalidated, got size=%d", size)
+		}
+
+		// Re-populate caches and verify indexCommittedPathWithHint(..., true) also invalidates commondir caches.
+		s.commonDirDiskCache[subDir] = cachedCommonDirRead{ok: true, data: []byte("..\n")}
+		s.workspaceCommonDirs = &workspaceCommonDirCache{root: ws}
+		globalWorkspaceCommonDirs.put(globalKey, workspaceCommonDirCache{root: ws})
+
+		s.indexCommittedPathWithHint(commondirPath, true)
+		if !s.committedCommonDirs[subDir] {
+			t.Fatalf("expected committedCommonDirs[%q] to be recorded", subDir)
+		}
+		if _, ok := s.commonDirDiskCache[subDir]; ok {
+			t.Fatalf("expected commonDirDiskCache entry for %q to be deleted by indexCommittedPathWithHint", subDir)
+		}
+		if s.workspaceCommonDirs != nil {
+			t.Fatalf("expected workspaceCommonDirs to be invalidated by indexCommittedPathWithHint")
+		}
+		if _, _, size := globalWorkspaceCommonDirs.stats(); size != 0 {
+			t.Fatalf("expected globalWorkspaceCommonDirs to be invalidated by indexCommittedPathWithHint, got size=%d", size)
+		}
+	})
+
+	t.Run("git_metadata_write_still_invalidates_git_validation_with_hint", func(t *testing.T) {
+		globalGitValidation.reset()
+		t.Cleanup(globalGitValidation.reset)
+
+		ws := makeGitRepoWithLooseObjects(t, 0)
+		ageGitRepoTimestamps(t, ws, 10*time.Second)
+
+		s := &sandbox{
+			root:            ws,
+			realRoot:        ws,
+			configuredRoot:  ws,
+			allowShell:      true,
+			ctx:             context.Background(),
+			originals:       make(map[string]origFileSnap),
+			absByRel:        make(map[string]string),
+			committedOnDisk: make(map[string]bool),
+			staged:          make(map[string][]byte),
+			netDiffCache:    make(map[string]cachedNetDiff),
+		}
+		if _, err := s.getValidatedGitConfigOverrides(ws); err != nil {
+			t.Fatalf("warm-up failed: %v", err)
+		}
+		if _, _, _, size := globalGitValidation.stats(); size != 1 {
+			t.Fatalf("expected global git validation cache size=1, got %d", size)
+		}
+
+		// Ordinary non-git regular file with knownRegular=true preserves both caches.
+		s.afterWriteResolvedFileWithHint(filepath.Join(ws, "regular.txt"), []byte("ok\n"), true)
+		if _, _, _, size := globalGitValidation.stats(); size != 1 {
+			t.Fatalf("expected global git validation cache preserved for ordinary file, got size=%d", size)
+		}
+		if len(s.gitValidationCache) != 1 {
+			t.Fatalf("expected local gitValidationCache preserved for ordinary file, got %d", len(s.gitValidationCache))
+		}
+
+		// Git metadata write with knownRegular=true still invalidates both caches.
+		s.afterWriteResolvedFileWithHint(filepath.Join(ws, ".git", "config"), []byte("[core]\n\tbare = false\n"), true)
+		if _, _, _, size := globalGitValidation.stats(); size != 0 {
+			t.Fatalf("expected global git validation cache invalidated for .git/config write, got size=%d", size)
+		}
+		if len(s.gitValidationCache) != 0 {
+			t.Fatalf("expected local gitValidationCache invalidated for .git/config write, got %d", len(s.gitValidationCache))
+		}
+	})
+
+	t.Run("known_regular_skips_lstat_for_non_commondir", func(t *testing.T) {
+		globalWorkspaceCommonDirs.reset()
+		t.Cleanup(globalWorkspaceCommonDirs.reset)
+
+		ws := t.TempDir()
+		cleanRegular := filepath.Clean(filepath.Join(ws, "regular.go"))
+		mustWriteFile(t, cleanRegular, "package p\n")
+
+		s := &sandbox{
+			root:               ws,
+			realRoot:           ws,
+			configuredRoot:     ws,
+			commonDirDiskCache: map[string]cachedCommonDirRead{},
+		}
+
+		allocs := testing.AllocsPerRun(100, func() {
+			lstatChecked, isSymlink := s.invalidateCommonDirCacheForPathWithHint(cleanRegular, true)
+			if !lstatChecked || isSymlink {
+				t.Fatalf("unexpected hint result: (%v, %v)", lstatChecked, isSymlink)
+			}
+			s.indexCommittedPathWithHint(cleanRegular, true)
+		})
+		if allocs != 0 {
+			t.Fatalf("expected 0 allocs when knownRegular=true skips os.Lstat, got %v", allocs)
+		}
+	})
+}
+
