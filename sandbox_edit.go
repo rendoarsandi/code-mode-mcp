@@ -63,12 +63,16 @@ func (s *sandbox) checkWriteAllowedData(abs, rel string, pendingData []byte) err
 	if s.readOnly {
 		return errors.New("write operations are disabled in read-only mode (code_read)")
 	}
-	if !s.allowShell && (isGitMetadataPath(rel) || isGitMetadataPath(abs) || s.isBareGitMetadataWriteWithData(abs, pendingData)) {
-		display := rel
-		if display == "" || (!isGitMetadataPath(rel) && isGitMetadataPath(abs) && abs != "") {
-			display = abs
+	if !s.allowShell {
+		relGit := isGitMetadataPath(rel)
+		absGit := !relGit && isGitMetadataPath(abs)
+		if relGit || absGit || s.isBareGitMetadataWriteWithData(abs, pendingData) {
+			display := rel
+			if display == "" || (!relGit && absGit && abs != "") {
+				display = abs
+			}
+			return fmt.Errorf("writing to %q is blocked when shell execution is disabled (allowShell=false)", display)
 		}
-		return fmt.Errorf("writing to %q is blocked when shell execution is disabled (allowShell=false)", display)
 	}
 	return nil
 }
@@ -245,7 +249,6 @@ func (s *sandbox) commitStaged() error {
 	type stagedCommit struct {
 		origAbs     string
 		resolvedAbs string
-		resolvedRel string
 		data        []byte
 	}
 	entries := make([]stagedCommit, 0, len(s.stagedOrder))
@@ -257,13 +260,15 @@ func (s *sandbox) commitStaged() error {
 			return err
 		}
 		data := s.staged[abs]
+		if resolvedAbs != abs {
+			s.indexStagedPath(resolvedAbs, data, true)
+		}
 		if err := s.checkWriteAllowedData(resolvedAbs, resolvedRel, data); err != nil {
 			return err
 		}
 		entries = append(entries, stagedCommit{
 			origAbs:     abs,
 			resolvedAbs: resolvedAbs,
-			resolvedRel: resolvedRel,
 			data:        data,
 		})
 	}
@@ -271,14 +276,14 @@ func (s *sandbox) commitStaged() error {
 		s.committedData = make(map[string][]byte, len(entries))
 	}
 	for _, entry := range entries {
-		if err := s.checkWriteAllowedData(entry.resolvedAbs, entry.resolvedRel, entry.data); err != nil {
-			return err
-		}
 		if err := s.writeResolvedFile(entry.resolvedAbs, entry.data); err != nil {
 			return err
 		}
 		s.committedOnDisk[entry.origAbs] = true
 		s.indexCommittedPath(entry.origAbs)
+		if entry.resolvedAbs != entry.origAbs {
+			s.indexCommittedPath(entry.resolvedAbs)
+		}
 		if !s.committedDataDisabled {
 			s.committedData[entry.origAbs] = entry.data
 		}
