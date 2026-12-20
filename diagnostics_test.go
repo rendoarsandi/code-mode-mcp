@@ -690,3 +690,263 @@ func TestBoundedBufferRender_ReclaimPastMaxScanBytes(t *testing.T) {
 		t.Fatalf("expected reclaimed highlight late_section.go in output, got:\n%s", out)
 	}
 }
+
+func TestCheckGoFileSyntaxDiffScopedParity(t *testing.T) {
+	// Build a realistic multi-declaration Go file large enough that single-decl
+	// edits stay well below the 50% size threshold.
+	var baseBuilder strings.Builder
+	baseBuilder.WriteString("// header comment A\n")
+	baseBuilder.WriteString("package demo\n\n")
+	baseBuilder.WriteString("import (\n\t\"fmt\"\n\t\"strings\"\n)\n\n")
+	baseBuilder.WriteString("const (\n\tAlpha = iota\n\tBeta\n\tGamma\n)\n\n")
+	baseBuilder.WriteString("type Sample struct {\n\tName string\n\tVal  int\n}\n\n")
+	baseBuilder.WriteString("var globalVal = 42\n\n")
+	baseBuilder.WriteString("// doc comment for targetFunc\n")
+	baseBuilder.WriteString("func targetFunc(s Sample) string {\n\treturn fmt.Sprintf(\"%s:%d\", strings.TrimSpace(s.Name), s.Val)\n}\n\n")
+	for i := range 25 {
+		fmt.Fprintf(&baseBuilder, "func filler%02d(x int) int {\n\tacc := x + %d\n\tfor j := 0; j < 4; j++ {\n\t\tacc += j * %d\n\t}\n\treturn acc\n}\n\n", i, i+1, i+2)
+	}
+	base := baseBuilder.String()
+
+	tests := []struct {
+		name        string
+		orig        string
+		origExisted bool
+		edited      string
+		wantMode    goSyntaxCheckMode
+		wantWarnSub string
+	}{
+		{
+			name:        "comment_before_package",
+			orig:        base,
+			origExisted: true,
+			edited:      strings.Replace(base, "// header comment A", "// header comment B", 1),
+			wantMode:    goSyntaxSkipped,
+		},
+		{
+			name:        "doc_comment_between_decls",
+			orig:        base,
+			origExisted: true,
+			edited:      strings.Replace(base, "// doc comment for targetFunc", "// updated doc comment for targetFunc", 1),
+			wantMode:    goSyntaxSkipped,
+		},
+		{
+			name:        "single_function_valid_edit",
+			orig:        base,
+			origExisted: true,
+			edited:      strings.Replace(base, "strings.TrimSpace(s.Name)", "strings.ToUpper(s.Name)", 1),
+			wantMode:    goSyntaxScoped,
+		},
+		{
+			name:        "single_function_balanced_syntax_error",
+			orig:        base,
+			origExisted: true,
+			edited:      strings.Replace(base, "return fmt.Sprintf", "return == fmt.Sprintf", 1),
+			wantMode:    goSyntaxFull,
+			wantWarnSub: "demo.go:",
+		},
+		{
+			name:        "single_function_unterminated_string_with_hint",
+			orig:        base,
+			origExisted: true,
+			edited:      strings.Replace(base, "\"%s:%d\"", "\"%s:\n%d\"", 1),
+			wantMode:    goSyntaxFull,
+			wantWarnSub: "String.raw",
+		},
+		{
+			name:        "single_function_unbalanced_braces",
+			orig:        base,
+			origExisted: true,
+			edited:      strings.Replace(base, "func targetFunc(s Sample) string {", "func targetFunc(s Sample) string {{", 1),
+			wantMode:    goSyntaxFull,
+			wantWarnSub: "demo.go:",
+		},
+		{
+			name:        "multi_declaration_valid_edit",
+			orig:        base,
+			origExisted: true,
+			edited: strings.Replace(
+				strings.Replace(base, "var globalVal = 42", "var globalVal = 99", 1),
+				"strings.TrimSpace(s.Name)", "strings.ToLower(s.Name)", 1,
+			),
+			wantMode: goSyntaxScoped,
+		},
+		{
+			name:        "grouped_const_iota_valid_edit",
+			orig:        base,
+			origExisted: true,
+			edited:      strings.Replace(base, "\tGamma\n", "\tGamma\n\tDelta\n", 1),
+			wantMode:    goSyntaxScoped,
+		},
+		{
+			name:        "grouped_const_invalid_edit",
+			orig:        base,
+			origExisted: true,
+			edited:      strings.Replace(base, "\tBeta\n", "\tBeta = == 1\n", 1),
+			wantMode:    goSyntaxFull,
+			wantWarnSub: "demo.go:",
+		},
+		{
+			name:        "package_clause_edit_falls_back",
+			orig:        base,
+			origExisted: true,
+			edited:      strings.Replace(base, "package demo", "package demo2", 1),
+			wantMode:    goSyntaxFull,
+		},
+		{
+			name:        "import_edit_falls_back",
+			orig:        base,
+			origExisted: true,
+			edited:      strings.Replace(base, "\"strings\"", "\"strconv\"", 1),
+			wantMode:    goSyntaxFull,
+		},
+		{
+			name:        "new_file_falls_back",
+			orig:        "",
+			origExisted: false,
+			edited:      base,
+			wantMode:    goSyntaxFull,
+		},
+		{
+			name:        "line_directive_comment_falls_back",
+			orig:        base,
+			origExisted: true,
+			edited:      strings.Replace(base, "// header comment A", "//line fake.go:100", 1),
+			wantMode:    goSyntaxFull,
+		},
+		{
+			name:        "block_line_directive_falls_back",
+			orig:        base,
+			origExisted: true,
+			edited:      strings.Replace(base, "// header comment A", "/*line fake.go:100*/", 1),
+			wantMode:    goSyntaxFull,
+		},
+		{
+			name:        "unclosed_block_comment_falls_back",
+			orig:        base,
+			origExisted: true,
+			edited:      strings.Replace(base, "// header comment A", "/* unclosed comment", 1),
+			wantMode:    goSyntaxFull,
+			wantWarnSub: "demo.go:",
+		},
+		{
+			name:        "pure_deletion_merging_two_funcs_on_one_line",
+			orig:        base,
+			origExisted: true,
+			edited:      strings.Replace(base, "}\n\nfunc filler00", "} func filler00", 1),
+			wantMode:    goSyntaxFull,
+			wantWarnSub: "demo.go:",
+		},
+		{
+			name:        "broad_refactor_exceeds_threshold",
+			orig:        base,
+			origExisted: true,
+			edited:      strings.ReplaceAll(base, "acc", "sum"),
+			wantMode:    goSyntaxFull,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotWarn, gotMode := checkGoFileSyntaxDiffScoped("demo.go", []byte(tc.orig), tc.origExisted, []byte(tc.edited))
+			wantWarn := checkGoFileSyntaxFull("demo.go", []byte(tc.edited))
+			if gotWarn != wantWarn {
+				t.Fatalf("warning mismatch vs full parser.ParseFile:\n  got:  %q\n  want: %q", gotWarn, wantWarn)
+			}
+			if gotMode != tc.wantMode {
+				t.Fatalf("mode mismatch: got %d, want %d", gotMode, tc.wantMode)
+			}
+			if tc.wantWarnSub != "" && !strings.Contains(gotWarn, tc.wantWarnSub) {
+				t.Fatalf("expected warning containing %q, got %q", tc.wantWarnSub, gotWarn)
+			}
+		})
+	}
+}
+
+func TestCheckGoFileSyntaxDiffScopedSkipsUntouchedDecls(t *testing.T) {
+	// Construct a large Go file where an untouched function body has a balanced
+	// syntax error (documenting the known boundary) while the edit only touches
+	// either a top-level comment or a separate valid function. If untouched
+	// declarations were AST-parsed, parser.ParseFile would fail on brokenUntouched.
+	var sb strings.Builder
+	sb.WriteString("// MARKER_A\npackage demo\n\n")
+	sb.WriteString("func editedValid(x int) int {\n\treturn x + 1\n}\n\n")
+	sb.WriteString("func brokenUntouched() {\n\tif == 1 {}\n}\n\n")
+	for i := range 30 {
+		fmt.Fprintf(&sb, "func pad%02d(v int) int {\n\treturn v * %d\n}\n\n", i, i+3)
+	}
+	orig := sb.String()
+
+	// 1. Comment edit skips AST parsing entirely.
+	commentEdited := strings.Replace(orig, "// MARKER_A", "// MARKER_B", 1)
+	if warn, mode := checkGoFileSyntaxDiffScoped("large.go", []byte(orig), true, []byte(commentEdited)); warn != "" || mode != goSyntaxSkipped {
+		t.Fatalf("expected comment edit to skip AST parsing (mode=%d, warn=%q)", mode, warn)
+	}
+
+	// 2. Localized edit to editedValid parses only editedValid, not brokenUntouched.
+	funcEdited := strings.Replace(orig, "return x + 1", "return x + 2", 1)
+	if warn, mode := checkGoFileSyntaxDiffScoped("large.go", []byte(orig), true, []byte(funcEdited)); warn != "" || mode != goSyntaxScoped {
+		t.Fatalf("expected localized func edit to stay scoped (mode=%d, warn=%q)", mode, warn)
+	}
+
+	// 3. Editing brokenUntouched itself MUST detect the syntax error and match full parse.
+	brokenEdited := strings.Replace(orig, "if == 1 {}", "if == 2 {}", 1)
+	gotWarn, gotMode := checkGoFileSyntaxDiffScoped("large.go", []byte(orig), true, []byte(brokenEdited))
+	wantWarn := checkGoFileSyntaxFull("large.go", []byte(brokenEdited))
+	if gotMode != goSyntaxFull || gotWarn == "" || gotWarn != wantWarn {
+		t.Fatalf("expected edit to brokenUntouched to fall back and match full parse: mode=%d got=%q want=%q", gotMode, gotWarn, wantWarn)
+	}
+}
+
+func TestCodeExecDiffScopedGoSyntaxIntegration(t *testing.T) {
+	dir := t.TempDir()
+	allowShell := false
+
+	var sb strings.Builder
+	sb.WriteString("// header v1\npackage demo\n\n")
+	sb.WriteString("func greet(name string) string {\n\treturn \"hi \" + name\n}\n\n")
+	for i := range 20 {
+		fmt.Fprintf(&sb, "func helper%02d(n int) int {\n\treturn n + %d\n}\n\n", i, i)
+	}
+	origSrc := sb.String()
+
+	// Create initial valid file.
+	resInit := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		DiffMode:   "auto",
+		AllowShell: &allowShell,
+		Code:       fmt.Sprintf("fs.write(\"app.go\", %q);", origSrc),
+	})
+	if resInit.Error != "" || len(resInit.SyntaxWarnings) != 0 {
+		t.Fatalf("initial write failed: err=%q warnings=%v", resInit.Error, resInit.SyntaxWarnings)
+	}
+
+	// 1. Valid localized edit produces 0 syntax warnings.
+	resValidEdit := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		DiffMode:   "auto",
+		AllowShell: &allowShell,
+		Code:       `fs.edit("app.go", 'return "hi " + name', 'return "hello " + name');`,
+	})
+	if resValidEdit.Error != "" || len(resValidEdit.SyntaxWarnings) != 0 {
+		t.Fatalf("valid localized edit failed: err=%q warnings=%v", resValidEdit.Error, resValidEdit.SyntaxWarnings)
+	}
+
+	// 2. Invalid localized edit (unterminated string) reports exact warning + String.raw hint.
+	resBadEdit := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		DiffMode:   "auto",
+		AllowShell: &allowShell,
+		Code:       "fs.edit(\"app.go\", 'return \"hello \" + name', 'return \"hello \\n\" + name');",
+	})
+	if resBadEdit.Error != "" {
+		t.Fatalf("expected non-blocking syntax warning, got hard error: %s", resBadEdit.Error)
+	}
+	if len(resBadEdit.SyntaxWarnings) != 1 {
+		t.Fatalf("expected 1 syntax warning, got %v", resBadEdit.SyntaxWarnings)
+	}
+	wantFull := checkGoFileSyntaxFull("app.go", []byte(strings.Replace(origSrc, "return \"hi \" + name", "return \"hello \n\" + name", 1)))
+	if resBadEdit.SyntaxWarnings[0] != wantFull {
+		t.Fatalf("end-to-end SyntaxWarnings mismatch:\n  got:  %q\n  want: %q", resBadEdit.SyntaxWarnings[0], wantFull)
+	}
+}

@@ -366,51 +366,123 @@ func isSyntaxCheckEligible(rel string, data []byte) bool {
 	}
 }
 
-func checkEditedFileSyntax(rel string, data []byte) string {
-	if len(data) == 0 || len(data) > maxSyntaxCheckFileBytes {
+func checkGoFileSyntaxFull(rel string, data []byte) string {
+	fset := token.NewFileSet()
+	_, err := parser.ParseFile(fset, rel, data, parser.SkipObjectResolution)
+	if err == nil {
 		return ""
 	}
-	ext := strings.ToLower(filepath.Ext(rel))
+	msg := strings.TrimSpace(err.Error())
+	if nl := strings.IndexByte(msg, '\n'); nl >= 0 {
+		msg = msg[:nl]
+	}
+	if len(msg) > 180 {
+		msg = trimUTF8Prefix(msg, 177) + "..."
+	}
+	lower := strings.ToLower(msg)
+	if strings.Contains(lower, "string literal not terminated") || strings.Contains(lower, "newline in string") || strings.Contains(lower, "illegal character") {
+		msg += " (hint: in JS template literals, escape \\n as \\\\n or use String.raw)"
+	}
+	return msg
+}
+
+type goSyntaxCheckMode uint8
+
+const (
+	goSyntaxFull goSyntaxCheckMode = iota
+	goSyntaxSkipped
+	goSyntaxScoped
+)
+
+// changedByteSpan computes the minimal changed byte span [start, end) in cur
+// relative to orig using a zero-allocation common prefix/suffix scan.
+func changedByteSpan(orig, cur []byte) (start, end int, changed bool) {
+	if bytes.Equal(orig, cur) {
+		return 0, 0, false
+	}
+	minLen := min(len(orig), len(cur))
+	prefix := 0
+	for prefix < minLen && orig[prefix] == cur[prefix] {
+		prefix++
+	}
+	maxSuffix := min(len(orig)-prefix, len(cur)-prefix)
+	suffix := 0
+	for suffix < maxSuffix && orig[len(orig)-1-suffix] == cur[len(cur)-1-suffix] {
+		suffix++
+	}
+	return prefix, len(cur) - suffix, true
+}
+
+func checkGoFileSyntaxDiffScoped(rel string, origData []byte, origExisted bool, data []byte) (string, goSyntaxCheckMode) {
+	if !origExisted || len(origData) == 0 {
+		return checkGoFileSyntaxFull(rel, data), goSyntaxFull
+	}
+	diffStart, diffEnd, changed := changedByteSpan(origData, data)
+	if !changed {
+		return "", goSyntaxSkipped
+	}
+	maxTouchedBytes := len(data) / 2
+	scanRes, ok := scanGoDeclSpans(data, diffStart, diffEnd, maxTouchedBytes)
+	if !ok {
+		return checkGoFileSyntaxFull(rel, data), goSyntaxFull
+	}
+	if len(scanRes.touchedDecls) == 0 {
+		return "", goSyntaxSkipped
+	}
+	pkgLen := scanRes.pkgSpan.end - scanRes.pkgSpan.start
+	buf := make([]byte, 0, pkgLen+1+scanRes.touchedBytes+len(scanRes.touchedDecls))
+	buf = append(buf, data[scanRes.pkgSpan.start:scanRes.pkgSpan.end]...)
+	buf = append(buf, '\n')
+	for _, span := range scanRes.touchedDecls {
+		buf = append(buf, data[span.start:span.end]...)
+		buf = append(buf, '\n')
+	}
+	fset := token.NewFileSet()
+	if _, err := parser.ParseFile(fset, rel, buf, parser.SkipObjectResolution); err != nil {
+		return checkGoFileSyntaxFull(rel, data), goSyntaxFull
+	}
+	return "", goSyntaxScoped
+}
+
+func checkEditedFileSyntax(rel string, data []byte) string {
+	return checkEditedFileSyntaxCandidate(syntaxCandidate{
+		rel:  rel,
+		data: data,
+	})
+}
+
+func checkEditedFileSyntaxCandidate(c syntaxCandidate) string {
+	if len(c.data) == 0 || len(c.data) > maxSyntaxCheckFileBytes {
+		return ""
+	}
+	ext := strings.ToLower(filepath.Ext(c.rel))
 	switch ext {
 	case ".go":
-		fset := token.NewFileSet()
-		_, err := parser.ParseFile(fset, rel, data, parser.SkipObjectResolution)
-		if err == nil {
-			return ""
-		}
-		msg := strings.TrimSpace(err.Error())
-		if nl := strings.IndexByte(msg, '\n'); nl >= 0 {
-			msg = msg[:nl]
-		}
-		if len(msg) > 180 {
-			msg = trimUTF8Prefix(msg, 177) + "..."
-		}
-		lower := strings.ToLower(msg)
-		if strings.Contains(lower, "string literal not terminated") || strings.Contains(lower, "newline in string") || strings.Contains(lower, "illegal character") {
-			msg += " (hint: in JS template literals, escape \\n as \\\\n or use String.raw)"
-		}
-		return msg
+		warn, _ := checkGoFileSyntaxDiffScoped(c.rel, c.origData, c.origExisted, c.data)
+		return warn
 	case ".json":
-		if json.Valid(data) {
+		if json.Valid(c.data) {
 			return ""
 		}
 		var sink any
-		if err := json.Unmarshal(data, &sink); err != nil {
+		if err := json.Unmarshal(c.data, &sink); err != nil {
 			msg := strings.TrimSpace(err.Error())
 			if len(msg) > 160 {
 				msg = trimUTF8Prefix(msg, 157) + "..."
 			}
-			return fmt.Sprintf("%s: invalid JSON: %s", rel, msg)
+			return fmt.Sprintf("%s: invalid JSON: %s", c.rel, msg)
 		}
-		return fmt.Sprintf("%s: invalid JSON", rel)
+		return fmt.Sprintf("%s: invalid JSON", c.rel)
 	default:
 		return ""
 	}
 }
 
 type syntaxCandidate struct {
-	rel  string
-	data []byte
+	rel         string
+	data        []byte
+	origData    []byte
+	origExisted bool
 }
 
 func checkEditedFilesSyntaxParallel(candidates []syntaxCandidate) []string {
@@ -421,7 +493,7 @@ func checkEditedFilesSyntaxParallel(candidates []syntaxCandidate) []string {
 	if len(candidates) == 1 || workers <= 1 {
 		var warnings []string
 		for _, c := range candidates {
-			if warn := checkEditedFileSyntax(c.rel, c.data); warn != "" {
+			if warn := checkEditedFileSyntaxCandidate(c); warn != "" {
 				warnings = append(warnings, warn)
 				if len(warnings) >= maxSyntaxCheckWarnings {
 					break
@@ -443,8 +515,7 @@ func checkEditedFilesSyntaxParallel(candidates []syntaxCandidate) []string {
 				if idx >= len(candidates) {
 					return
 				}
-				c := candidates[idx]
-				results[idx] = checkEditedFileSyntax(c.rel, c.data)
+				results[idx] = checkEditedFileSyntaxCandidate(candidates[idx])
 			}
 		}()
 	}
@@ -515,8 +586,10 @@ func (s *sandbox) computeNetDiffs(committedOnly bool) (edited []string, diffs []
 			} else {
 				syntaxBytesChecked += len(curBytes)
 				syntaxCandidates = append(syntaxCandidates, syntaxCandidate{
-					rel:  rel,
-					data: curBytes,
+					rel:         rel,
+					data:        curBytes,
+					origData:    orig.data,
+					origExisted: orig.existed,
 				})
 			}
 		}

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 )
 
 func formatGoReceiverType(expr ast.Expr) string {
@@ -121,12 +122,13 @@ type goDeclScanner struct {
 	insertSemi bool
 	hadErr     bool
 
-	tokStart int
-	tokLine  int
-	tokEnd   int
-	tok      token.Token
-	lit      string
-	nameBuf  []string
+	tokStart      int
+	tokLine       int
+	tokEnd        int
+	lastRBraceEnd int
+	tok           token.Token
+	lit           string
+	nameBuf       []string
 }
 
 func (g *goDeclScanner) setIllegal() {
@@ -1129,6 +1131,7 @@ func (g *goDeclScanner) skipBraces() (int, bool) {
 					return 0, false
 				}
 				endLine := lbraceLine + newlines
+				g.lastRBraceEnd = i + 1
 				g.off = i + 1
 				g.line = endLine
 				g.insertSemi = true
@@ -1768,6 +1771,534 @@ func extractGoSymbols(rel, src string) ([]symbolInfo, bool) {
 		return syms, true
 	}
 	return extractGoSymbolsAST(rel, src)
+}
+
+type goByteSpan struct {
+	start int
+	end   int
+}
+
+// byteSpanOverlapsDiff reports whether byte span [span.start, span.end)
+// overlaps the changed byte span [diffStart, diffEnd) in the edited buffer.
+// For pure deletions (diffStart == diffEnd), closed-endpoint matching ensures
+// deletions at a declaration boundary still mark that declaration as touched.
+func byteSpanOverlapsDiff(span goByteSpan, diffStart, diffEnd int) bool {
+	if diffStart == diffEnd {
+		return span.start <= diffStart && diffStart <= span.end
+	}
+	return span.start < diffEnd && diffStart < span.end
+}
+
+type goDeclSpanScanResult struct {
+	pkgSpan      goByteSpan
+	touchedDecls []goByteSpan
+	touchedBytes int
+}
+
+func (g *goDeclScanner) scanImportDeclSpan() (int, int, bool) {
+	start := g.tokStart
+	g.next()
+	if g.hadErr {
+		return 0, 0, false
+	}
+	if g.tok == token.LPAREN {
+		g.next()
+		for g.tok != token.RPAREN {
+			if g.hadErr || g.tok == token.EOF {
+				return 0, 0, false
+			}
+			if g.tok == token.IDENT || g.tok == token.PERIOD {
+				g.next()
+			}
+			if g.hadErr || g.tok != token.STRING {
+				return 0, 0, false
+			}
+			g.next()
+			if g.tok == token.SEMICOLON {
+				g.next()
+			} else if g.tok != token.RPAREN {
+				return 0, 0, false
+			}
+		}
+		end := g.off
+		g.next() // consume ')'
+		if g.tok == token.SEMICOLON {
+			g.next()
+		} else if g.tok != token.EOF {
+			return 0, 0, false
+		}
+		return start, end, !g.hadErr
+	}
+	if g.tok == token.IDENT || g.tok == token.PERIOD {
+		g.next()
+	}
+	if g.hadErr || g.tok != token.STRING {
+		return 0, 0, false
+	}
+	end := g.off
+	g.next()
+	if g.tok == token.SEMICOLON {
+		g.next()
+	} else if g.tok != token.EOF {
+		return 0, 0, false
+	}
+	return start, end, !g.hadErr
+}
+
+func (g *goDeclScanner) scanFuncDeclSpan() (int, int, bool) {
+	start := g.tokStart
+	g.next()
+	if g.hadErr {
+		return 0, 0, false
+	}
+
+	if g.tok == token.LPAREN {
+		g.next()
+		depth := 1
+		seenTok := false
+		for depth > 0 {
+			if g.hadErr || g.tok == token.ILLEGAL || g.tok == token.EOF {
+				return 0, 0, false
+			}
+			switch g.tok {
+			case token.LPAREN:
+				depth++
+				seenTok = true
+			case token.RPAREN:
+				depth--
+			case token.LBRACE:
+				return 0, 0, false
+			default:
+				seenTok = true
+			}
+			g.next()
+		}
+		if !seenTok || g.hadErr {
+			return 0, 0, false
+		}
+	}
+
+	if g.hadErr || g.tok != token.IDENT {
+		return 0, 0, false
+	}
+	lastEnd := g.off
+	prevTok := g.tok
+	g.next()
+
+	parenDepth := 0
+	brackDepth := 0
+	seenParams := false
+
+	for {
+		if g.hadErr || g.tok == token.ILLEGAL {
+			return 0, 0, false
+		}
+		if parenDepth == 0 && brackDepth == 0 {
+			switch g.tok {
+			case token.LBRACE:
+				if prevTok == token.STRUCT || prevTok == token.INTERFACE {
+					if _, ok := g.skipBraces(); !ok {
+						return 0, 0, false
+					}
+					lastEnd = g.lastRBraceEnd
+					prevTok = token.RBRACE
+					continue
+				}
+				if !seenParams {
+					return 0, 0, false
+				}
+				if _, ok := g.skipBraces(); !ok {
+					return 0, 0, false
+				}
+				end := g.lastRBraceEnd
+				if g.tok == token.SEMICOLON {
+					g.next()
+				} else if g.tok != token.EOF {
+					return 0, 0, false
+				}
+				return start, end, !g.hadErr
+			case token.SEMICOLON, token.EOF:
+				if !seenParams {
+					return 0, 0, false
+				}
+				if g.tok == token.SEMICOLON {
+					g.next()
+				}
+				return start, lastEnd, !g.hadErr
+			case token.PACKAGE, token.IMPORT, token.TYPE, token.CONST, token.VAR:
+				return 0, 0, false
+			}
+		}
+		if g.tok == token.EOF {
+			return 0, 0, false
+		}
+
+		switch g.tok {
+		case token.LBRACE:
+			if _, ok := g.skipBraces(); !ok {
+				return 0, 0, false
+			}
+			lastEnd = g.lastRBraceEnd
+			prevTok = token.RBRACE
+			continue
+		case token.LPAREN:
+			if parenDepth == 0 && brackDepth == 0 {
+				seenParams = true
+			}
+			parenDepth++
+		case token.RPAREN:
+			parenDepth--
+			if parenDepth < 0 {
+				return 0, 0, false
+			}
+		case token.LBRACK:
+			brackDepth++
+		case token.RBRACK:
+			brackDepth--
+			if brackDepth < 0 {
+				return 0, 0, false
+			}
+		}
+
+		lastEnd = g.off
+		prevTok = g.tok
+		g.next()
+	}
+}
+
+func (g *goDeclScanner) scanTypeSpecSpan(grouped bool) (int, bool) {
+	if g.hadErr || g.tok != token.IDENT {
+		return 0, false
+	}
+	lastEnd := g.off
+	g.next()
+
+	parenDepth := 0
+	brackDepth := 0
+	seenTypeTok := false
+
+	for {
+		if g.hadErr || g.tok == token.ILLEGAL {
+			return 0, false
+		}
+		if parenDepth == 0 && brackDepth == 0 {
+			switch g.tok {
+			case token.SEMICOLON:
+				g.next()
+				goto done
+			case token.EOF:
+				if grouped {
+					return 0, false
+				}
+				goto done
+			case token.RPAREN:
+				if grouped {
+					goto done
+				}
+				return 0, false
+			case token.PACKAGE, token.IMPORT, token.TYPE, token.CONST, token.VAR:
+				return 0, false
+			}
+		}
+		if g.tok == token.EOF {
+			return 0, false
+		}
+
+		seenTypeTok = true
+		switch g.tok {
+		case token.LBRACE:
+			if _, ok := g.skipBraces(); !ok {
+				return 0, false
+			}
+			lastEnd = g.lastRBraceEnd
+			continue
+		case token.LPAREN:
+			parenDepth++
+		case token.RPAREN:
+			parenDepth--
+			if parenDepth < 0 {
+				return 0, false
+			}
+		case token.LBRACK:
+			brackDepth++
+		case token.RBRACK:
+			brackDepth--
+			if brackDepth < 0 {
+				return 0, false
+			}
+		}
+
+		lastEnd = g.off
+		g.next()
+	}
+
+done:
+	if !seenTypeTok {
+		return 0, false
+	}
+	return lastEnd, true
+}
+
+func (g *goDeclScanner) scanTypeDeclSpan() (int, int, bool) {
+	start := g.tokStart
+	g.next()
+	if g.hadErr {
+		return 0, 0, false
+	}
+	if g.tok == token.LPAREN {
+		g.next()
+		for g.tok != token.RPAREN {
+			if g.hadErr || g.tok == token.EOF {
+				return 0, 0, false
+			}
+			if _, ok := g.scanTypeSpecSpan(true); !ok {
+				return 0, 0, false
+			}
+		}
+		end := g.off
+		g.next() // consume ')'
+		if g.tok == token.SEMICOLON {
+			g.next()
+		} else if g.tok != token.EOF {
+			return 0, 0, false
+		}
+		return start, end, !g.hadErr
+	}
+	end, ok := g.scanTypeSpecSpan(false)
+	return start, end, ok && !g.hadErr
+}
+
+func (g *goDeclScanner) scanValueSpecSpan(isVar, grouped bool) (int, bool) {
+	if g.hadErr || g.tok != token.IDENT {
+		return 0, false
+	}
+	lastEnd := g.off
+	lastTok := g.tok
+	g.next()
+
+	for g.tok == token.COMMA {
+		g.next()
+		if g.hadErr || g.tok != token.IDENT {
+			return 0, false
+		}
+		lastEnd = g.off
+		lastTok = g.tok
+		g.next()
+	}
+
+	parenDepth := 0
+	brackDepth := 0
+	seenRest := false
+
+	for {
+		if g.hadErr || g.tok == token.ILLEGAL {
+			return 0, false
+		}
+		if parenDepth == 0 && brackDepth == 0 {
+			switch g.tok {
+			case token.SEMICOLON:
+				g.next()
+				goto done
+			case token.EOF:
+				if grouped {
+					return 0, false
+				}
+				goto done
+			case token.RPAREN:
+				if grouped {
+					goto done
+				}
+				return 0, false
+			case token.PACKAGE, token.IMPORT, token.TYPE, token.CONST, token.VAR:
+				return 0, false
+			}
+		}
+		if g.tok == token.EOF {
+			return 0, false
+		}
+
+		if lastTok == token.FUNC && g.tok != token.LPAREN {
+			return 0, false
+		}
+		seenRest = true
+		switch g.tok {
+		case token.LBRACE:
+			if _, ok := g.skipBraces(); !ok {
+				return 0, false
+			}
+			lastEnd = g.lastRBraceEnd
+			lastTok = token.RBRACE
+			continue
+		case token.LPAREN:
+			parenDepth++
+		case token.RPAREN:
+			parenDepth--
+			if parenDepth < 0 {
+				return 0, false
+			}
+		case token.LBRACK:
+			brackDepth++
+		case token.RBRACK:
+			brackDepth--
+			if brackDepth < 0 {
+				return 0, false
+			}
+		}
+
+		lastEnd = g.off
+		lastTok = g.tok
+		g.next()
+	}
+
+done:
+	if lastTok == token.ASSIGN {
+		return 0, false
+	}
+	if !seenRest && (isVar || !grouped) {
+		return 0, false
+	}
+	return lastEnd, true
+}
+
+func (g *goDeclScanner) scanValueDeclSpan(isVar bool) (int, int, bool) {
+	start := g.tokStart
+	g.next()
+	if g.hadErr {
+		return 0, 0, false
+	}
+	if g.tok == token.LPAREN {
+		g.next()
+		for g.tok != token.RPAREN {
+			if g.hadErr || g.tok == token.EOF {
+				return 0, 0, false
+			}
+			if _, ok := g.scanValueSpecSpan(isVar, true); !ok {
+				return 0, 0, false
+			}
+		}
+		end := g.off
+		g.next() // consume ')'
+		if g.tok == token.SEMICOLON {
+			g.next()
+		} else if g.tok != token.EOF {
+			return 0, 0, false
+		}
+		return start, end, !g.hadErr
+	}
+	end, ok := g.scanValueSpecSpan(isVar, false)
+	return start, end, ok && !g.hadErr
+}
+
+// scanGoDeclSpans scans top-level Go declarations in data without allocating
+// AST nodes, verifying lexical validity, delimiter balance, and top-level
+// structure. It collects only declarations overlapping [diffStart, diffEnd)
+// up to maxTouchedBytes. Returns (res, true) on clean scan, or (_, false) when
+// the caller must fall back to full parser.ParseFile (including package/import
+// edits, lexical/structural errors, //line or /*line directives, or touched
+// declarations exceeding maxTouchedBytes).
+func scanGoDeclSpans(data []byte, diffStart, diffEnd, maxTouchedBytes int) (goDeclSpanScanResult, bool) {
+	var res goDeclSpanScanResult
+	if len(data) == 0 {
+		return res, false
+	}
+
+	var g goDeclScanner
+	g.src = unsafe.String(unsafe.SliceData(data), len(data))
+	g.line = 1
+	if strings.HasPrefix(g.src, "\xef\xbb\xbf") {
+		g.off = 3
+	}
+
+	g.next()
+	if g.hadErr || g.tok != token.PACKAGE {
+		return res, false
+	}
+	pkgStart := g.tokStart
+	g.next()
+	if g.hadErr || g.tok != token.IDENT {
+		return res, false
+	}
+	pkgEnd := g.off
+	res.pkgSpan = goByteSpan{start: pkgStart, end: pkgEnd}
+	if byteSpanOverlapsDiff(res.pkgSpan, diffStart, diffEnd) {
+		return res, false
+	}
+
+	g.next()
+	if g.tok == token.SEMICOLON {
+		g.next()
+	} else if g.tok != token.EOF {
+		return res, false
+	}
+
+	seenNonImport := false
+	for g.tok != token.EOF {
+		if g.hadErr {
+			return res, false
+		}
+		switch g.tok {
+		case token.IMPORT:
+			if seenNonImport {
+				return res, false
+			}
+			impStart, impEnd, ok := g.scanImportDeclSpan()
+			if !ok {
+				return res, false
+			}
+			if byteSpanOverlapsDiff(goByteSpan{start: impStart, end: impEnd}, diffStart, diffEnd) {
+				return res, false
+			}
+		case token.FUNC:
+			seenNonImport = true
+			dStart, dEnd, ok := g.scanFuncDeclSpan()
+			if !ok {
+				return res, false
+			}
+			span := goByteSpan{start: dStart, end: dEnd}
+			if byteSpanOverlapsDiff(span, diffStart, diffEnd) {
+				res.touchedBytes += dEnd - dStart
+				if res.touchedBytes > maxTouchedBytes {
+					return res, false
+				}
+				res.touchedDecls = append(res.touchedDecls, span)
+			}
+		case token.TYPE:
+			seenNonImport = true
+			dStart, dEnd, ok := g.scanTypeDeclSpan()
+			if !ok {
+				return res, false
+			}
+			span := goByteSpan{start: dStart, end: dEnd}
+			if byteSpanOverlapsDiff(span, diffStart, diffEnd) {
+				res.touchedBytes += dEnd - dStart
+				if res.touchedBytes > maxTouchedBytes {
+					return res, false
+				}
+				res.touchedDecls = append(res.touchedDecls, span)
+			}
+		case token.CONST, token.VAR:
+			seenNonImport = true
+			isVar := g.tok == token.VAR
+			dStart, dEnd, ok := g.scanValueDeclSpan(isVar)
+			if !ok {
+				return res, false
+			}
+			span := goByteSpan{start: dStart, end: dEnd}
+			if byteSpanOverlapsDiff(span, diffStart, diffEnd) {
+				res.touchedBytes += dEnd - dStart
+				if res.touchedBytes > maxTouchedBytes {
+					return res, false
+				}
+				res.touchedDecls = append(res.touchedDecls, span)
+			}
+		default:
+			return res, false
+		}
+	}
+	if g.hadErr {
+		return res, false
+	}
+	return res, true
 }
 
 var (
