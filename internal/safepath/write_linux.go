@@ -171,15 +171,6 @@ func formatWriteOpenError(path string, err error) error {
 	return &os.PathError{Op: "open", Path: path, Err: err}
 }
 
-func openWithEINTR(path string, mode int, perm uint32) (int, error) {
-	for {
-		fd, err := syscall.Open(path, mode, perm)
-		if err != syscall.EINTR {
-			return fd, err
-		}
-	}
-}
-
 func openatWithEINTR(dirfd int, path string, flags int, mode uint32) (int, error) {
 	for {
 		fd, err := syscall.Openat(dirfd, path, flags, mode)

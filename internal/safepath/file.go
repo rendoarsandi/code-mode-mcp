@@ -3,14 +3,13 @@ package safepath
 import (
 	"fmt"
 	"os"
-	"syscall"
 )
 
 // OpenRegularFileReadOnly opens path read-only without following symlinks and
 // without blocking on FIFOs/special files, then verifies via f.Stat() that the
 // opened descriptor refers to a regular file.
 func OpenRegularFileReadOnly(path string) (*os.File, os.FileInfo, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := openReadOnlyFile(path)
 	if err != nil {
 		return nil, nil, err
 	}
