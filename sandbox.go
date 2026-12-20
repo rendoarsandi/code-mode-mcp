@@ -406,9 +406,15 @@ func parseRegexArg(vm *goja.Runtime, arg0 goja.Value, fnSig string) (string, *re
 }
 
 func toJSArrayWithProps[T any](vm *goja.Runtime, items []T, props map[string]any) goja.Value {
-	arr := vm.NewArray()
-	for i, item := range items {
-		_ = arr.Set(fmt.Sprintf("%d", i), vm.ToValue(item))
+	var arr *goja.Object
+	if len(items) == 0 {
+		arr = vm.NewArray()
+	} else {
+		vals := make([]any, len(items))
+		for i, item := range items {
+			vals[i] = item
+		}
+		arr = vm.NewArray(vals...)
 	}
 	for k, v := range props {
 		_ = arr.DefineDataProperty(k, vm.ToValue(v), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
@@ -649,17 +655,23 @@ func toJSValue(vm *goja.Runtime, v any) goja.Value {
 		}
 		return obj
 	case []any:
-		arr := vm.NewArray()
-		for i, item := range x {
-			_ = arr.Set(strconv.Itoa(i), toJSValue(vm, item))
+		if len(x) == 0 {
+			return vm.NewArray()
 		}
-		return arr
+		vals := make([]any, len(x))
+		for i, item := range x {
+			vals[i] = toJSValue(vm, item)
+		}
+		return vm.NewArray(vals...)
 	case []string:
-		arr := vm.NewArray()
-		for i, item := range x {
-			_ = arr.Set(strconv.Itoa(i), item)
+		if len(x) == 0 {
+			return vm.NewArray()
 		}
-		return arr
+		vals := make([]any, len(x))
+		for i, item := range x {
+			vals[i] = item
+		}
+		return vm.NewArray(vals...)
 	default:
 		return vm.ToValue(v)
 	}
