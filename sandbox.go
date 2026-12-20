@@ -532,6 +532,41 @@ func parseSearchCallOpts(vm *goja.Runtime, ctx context.Context, args []goja.Valu
 	return res
 }
 
+func (sb *sandbox) readEntryForScan(entry walkedFile, scratch []byte, skippedLarge *atomic.Int64) ([]byte, []byte, bool, error) {
+	abs := entry.abs
+	if !entry.verified || abs == "" {
+		var err error
+		abs, _, err = sb.resolvePath(entry.rel)
+		if err != nil {
+			return nil, scratch, false, nil
+		}
+	}
+	if stagedData, ok := sb.staged[abs]; ok {
+		if int64(len(stagedData)) > maxScanFileBytes {
+			skippedLarge.Add(1)
+			return nil, scratch, false, nil
+		}
+		if bytes.IndexByte(stagedData, 0) != -1 {
+			return nil, scratch, false, nil
+		}
+		return stagedData, scratch, true, nil
+	}
+	data, _, isBinary, err := sb.readDiskFileForScanInto(abs, scratch, maxScanFileBytes)
+	scratch = data
+	if err != nil {
+		if errors.Is(err, errFileTooLarge) {
+			skippedLarge.Add(1)
+		} else if errors.Is(err, errReadQuotaExceeded) {
+			return nil, scratch, false, err
+		}
+		return nil, scratch, false, nil
+	}
+	if isBinary {
+		return nil, scratch, false, nil
+	}
+	return data, scratch, true, nil
+}
+
 func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn func(idx int, rel string, data []byte) int) (int, error) {
 	if len(entries) == 0 {
 		return 0, nil
@@ -539,44 +574,29 @@ func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn fu
 
 	var skippedLarge atomic.Int64
 	err := runParallelScan(sb.ctx, len(entries), maxCount, func(idx int, scratch []byte) (int, []byte, error) {
-		entry := entries[idx]
-		abs := entry.abs
-		if !entry.verified || abs == "" {
-			var err error
-			abs, _, err = sb.resolvePath(entry.rel)
-			if err != nil {
-				return 0, scratch, nil
-			}
+		data, nextScratch, ok, stopErr := sb.readEntryForScan(entries[idx], scratch, &skippedLarge)
+		if !ok || stopErr != nil {
+			return 0, nextScratch, stopErr
 		}
-		var data []byte
-		if stagedData, ok := sb.staged[abs]; ok {
-			if int64(len(stagedData)) > maxScanFileBytes {
-				skippedLarge.Add(1)
-				return 0, scratch, nil
-			}
-			if bytes.IndexByte(stagedData, 0) != -1 {
-				return 0, scratch, nil
-			}
-			data = stagedData
-		} else {
-			var isBinary bool
-			var err error
-			data, _, isBinary, err = sb.readDiskFileForScanInto(abs, scratch, maxScanFileBytes)
-			scratch = data
-			if err != nil {
-				if errors.Is(err, errFileTooLarge) {
-					skippedLarge.Add(1)
-				} else if errors.Is(err, errReadQuotaExceeded) {
-					return 0, scratch, err
-				}
-				return 0, scratch, nil
-			}
-			if isBinary {
-				return 0, scratch, nil
-			}
-		}
-		return fn(idx, entry.rel, data), scratch, nil
+		return fn(idx, entries[idx].rel, data), nextScratch, nil
 	})
+	return int(skippedLarge.Load()), err
+}
+
+func (sb *sandbox) scanEntriesParallelUntil(entries []walkedFile, fn func(idx int, rel string, data []byte), onWaveComplete func(start, end int) bool) (int, error) {
+	if len(entries) == 0 {
+		return 0, nil
+	}
+
+	var skippedLarge atomic.Int64
+	err := runParallelScanUntil(sb.ctx, len(entries), func(idx int, scratch []byte) ([]byte, error) {
+		data, nextScratch, ok, stopErr := sb.readEntryForScan(entries[idx], scratch, &skippedLarge)
+		if !ok || stopErr != nil {
+			return nextScratch, stopErr
+		}
+		fn(idx, entries[idx].rel, data)
+		return nextScratch, nil
+	}, onWaveComplete)
 	return int(skippedLarge.Load()), err
 }
 

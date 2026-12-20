@@ -563,20 +563,18 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			panic(vm.NewGoError(err))
 		}
 		perPatternPerFile := make([][][]grepManyHit, len(grp))
-		hitCounts := make([]atomic.Int64, len(grp))
-		var fullPatterns atomic.Int64
 		for pIdx := range grp {
 			perPatternPerFile[pIdx] = make([][]grepManyHit, len(entries))
 		}
-		skippedLarge, err := sb.scanEntriesParallel(entries, 0, func(fileIdx int, rel string, data []byte) int {
-			if int(fullPatterns.Load()) >= len(grp) {
-				return 0
-			}
+		hitCounts := make([]int, len(grp))
+		saturated := make([]bool, len(grp))
+		saturatedCount := 0
+		skippedLarge, err := sb.scanEntriesParallelUntil(entries, func(fileIdx int, rel string, data []byte) {
 			for pIdx, spec := range grp {
-				capLimit := int64(spec.maxHits + 1)
-				if hitCounts[pIdx].Load() >= capLimit {
+				if saturated[pIdx] {
 					continue
 				}
+				capLimit := spec.maxHits + 1
 				var local []grepManyHit
 				spec.matcher.scanLines(data, func(lineNum int, lineBytes []byte) bool {
 					trimmed := strings.TrimSpace(string(lineBytes))
@@ -584,17 +582,27 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 						trimmed = trimmed[:200] + "..."
 					}
 					local = append(local, grepManyHit{File: rel, Line: lineNum, Text: trimmed})
-					return int64(len(local)) < capLimit
+					return len(local) < capLimit
 				})
 				if len(local) > 0 {
 					perPatternPerFile[pIdx][fileIdx] = local
-					prev := hitCounts[pIdx].Add(int64(len(local)))
-					if prev-int64(len(local)) < capLimit && prev >= capLimit {
-						fullPatterns.Add(1)
-					}
 				}
 			}
-			return 1
+		}, func(start, end int) bool {
+			for pIdx, spec := range grp {
+				if saturated[pIdx] {
+					continue
+				}
+				capLimit := spec.maxHits + 1
+				for fileIdx := start; fileIdx < end; fileIdx++ {
+					hitCounts[pIdx] += len(perPatternPerFile[pIdx][fileIdx])
+				}
+				if hitCounts[pIdx] >= capLimit {
+					saturated[pIdx] = true
+					saturatedCount++
+				}
+			}
+			return saturatedCount >= len(grp)
 		})
 		if err != nil {
 			panic(vm.NewGoError(err))
