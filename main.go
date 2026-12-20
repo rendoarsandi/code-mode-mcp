@@ -852,6 +852,7 @@ func main() {
 			Enabled:    true,
 			AllowHosts: parseFetchAllowHosts(rawHosts),
 		})
+		defer closeGlobalNetPolicy()
 	}
 
 	if err := serveStdioWithWorkers(os.Stdin, os.Stdout, workers); err != nil {

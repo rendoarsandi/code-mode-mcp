@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -19,12 +21,17 @@ import (
 )
 
 const (
-	defaultNetTimeoutMs = 10000
-	maxNetTimeoutMs     = 30000
-	defaultNetMaxBytes  = 256 * 1024
-	hardNetMaxBytes     = 2 * 1024 * 1024
-	maxNetRedirects     = 5
-	maxNetBodyReqBytes  = 512 * 1024
+	defaultNetTimeoutMs    = 10000
+	maxNetTimeoutMs        = 30000
+	defaultNetMaxBytes     = 256 * 1024
+	hardNetMaxBytes        = 2 * 1024 * 1024
+	maxNetRedirects        = 5
+	maxNetBodyReqBytes     = 512 * 1024
+	netMaxIdleConns        = 32
+	netMaxIdleConnsPerHost = 8
+	netIdleConnTimeout     = 30 * time.Second
+	netTLSHandshakeTimeout = 10 * time.Second
+	netDialKeepAlive       = 30 * time.Second
 )
 
 var blockedNetPrefixes = []netip.Prefix{
@@ -38,19 +45,113 @@ var blockedNetPrefixes = []netip.Prefix{
 }
 
 type netPolicy struct {
-	Enabled             bool
-	AllowHosts          []string
-	allowPrivateForTest bool
+	Enabled                bool
+	AllowHosts             []string
+	allowPrivateForTest    bool
+	tlsClientConfigForTest *tls.Config
+
+	transportMu sync.Mutex
+	transport   atomic.Pointer[http.Transport]
 }
 
 var globalNetPolicy atomic.Pointer[netPolicy]
 
 func setGlobalNetPolicy(p *netPolicy) *netPolicy {
-	return globalNetPolicy.Swap(p)
+	prev := globalNetPolicy.Swap(p)
+	if prev != nil && prev != p {
+		prev.closeIdleConnections()
+	}
+	return prev
 }
 
 func getGlobalNetPolicy() *netPolicy {
 	return globalNetPolicy.Load()
+}
+
+func closeGlobalNetPolicy() {
+	if prev := globalNetPolicy.Swap(nil); prev != nil {
+		prev.closeIdleConnections()
+	}
+}
+
+func (p *netPolicy) getTransport() *http.Transport {
+	if tr := p.transport.Load(); tr != nil {
+		return tr
+	}
+	p.transportMu.Lock()
+	defer p.transportMu.Unlock()
+	if tr := p.transport.Load(); tr != nil {
+		return tr
+	}
+	tr := p.newTransport()
+	p.transport.Store(tr)
+	return tr
+}
+
+func (p *netPolicy) closeIdleConnections() {
+	if p == nil {
+		return
+	}
+	p.transportMu.Lock()
+	tr := p.transport.Load()
+	p.transportMu.Unlock()
+	if tr != nil {
+		tr.CloseIdleConnections()
+	}
+}
+
+func (p *netPolicy) newTransport() *http.Transport {
+	dialer := &net.Dialer{
+		Timeout:   time.Duration(maxNetTimeoutMs) * time.Millisecond,
+		KeepAlive: netDialKeepAlive,
+	}
+	lookup := net.DefaultResolver
+	var tlsCfg *tls.Config
+	if p.tlsClientConfigForTest != nil {
+		tlsCfg = p.tlsClientConfigForTest.Clone()
+	}
+	return &http.Transport{
+		Proxy:                 nil, // prevent HTTP_PROXY/HTTPS_PROXY SSRF bypass
+		DisableKeepAlives:     false,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          netMaxIdleConns,
+		MaxIdleConnsPerHost:   netMaxIdleConnsPerHost,
+		IdleConnTimeout:       netIdleConnTimeout,
+		TLSHandshakeTimeout:   netTLSHandshakeTimeout,
+		ExpectContinueTimeout: 1 * time.Second,
+		TLSClientConfig:       tlsCfg,
+		DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, fmt.Errorf("invalid dial address %q: %w", addr, err)
+			}
+			if !isHostAllowed(host, p.AllowHosts) {
+				return nil, fmt.Errorf("dial host %q denied by allowlist", host)
+			}
+			if p.allowPrivateForTest {
+				return dialer.DialContext(dialCtx, network, addr)
+			}
+			var addrs []netip.Addr
+			if parsed, parseErr := netip.ParseAddr(strings.Trim(host, "[]")); parseErr == nil {
+				addrs = []netip.Addr{parsed}
+			} else {
+				addrs, err = lookup.LookupNetIP(dialCtx, "ip", host)
+				if err != nil {
+					return nil, fmt.Errorf("DNS lookup failed for %q: %w", host, err)
+				}
+			}
+			if len(addrs) == 0 {
+				return nil, fmt.Errorf("no IP addresses resolved for %q", host)
+			}
+			for _, a := range addrs {
+				if isBlockedIP(a) {
+					return nil, fmt.Errorf("blocked IP %s for host %q (SSRF guard)", a.Unmap().String(), host)
+				}
+			}
+			selected := addrs[0].Unmap()
+			return dialer.DialContext(dialCtx, network, net.JoinHostPort(selected.String(), port))
+		},
+	}
 }
 
 func parseFetchAllowHosts(raw string) []string {
@@ -140,46 +241,12 @@ func validateFetchURL(rawURL string, policy *netPolicy) (*url.URL, error) {
 }
 
 func buildSafeHTTPClient(policy *netPolicy, timeout time.Duration) *http.Client {
-	dialer := &net.Dialer{Timeout: timeout}
-	lookup := net.DefaultResolver
-	transport := &http.Transport{
-		Proxy:             nil, // prevent HTTP_PROXY/HTTPS_PROXY SSRF bypass
-		DisableKeepAlives: true,
-		DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, fmt.Errorf("invalid dial address %q: %w", addr, err)
-			}
-			if !isHostAllowed(host, policy.AllowHosts) {
-				return nil, fmt.Errorf("dial host %q denied by allowlist", host)
-			}
-			if policy.allowPrivateForTest {
-				return dialer.DialContext(dialCtx, network, addr)
-			}
-			var addrs []netip.Addr
-			if parsed, parseErr := netip.ParseAddr(strings.Trim(host, "[]")); parseErr == nil {
-				addrs = []netip.Addr{parsed}
-			} else {
-				addrs, err = lookup.LookupNetIP(dialCtx, "ip", host)
-				if err != nil {
-					return nil, fmt.Errorf("DNS lookup failed for %q: %w", host, err)
-				}
-			}
-			if len(addrs) == 0 {
-				return nil, fmt.Errorf("no IP addresses resolved for %q", host)
-			}
-			for _, a := range addrs {
-				if isBlockedIP(a) {
-					return nil, fmt.Errorf("blocked IP %s for host %q (SSRF guard)", a.Unmap().String(), host)
-				}
-			}
-			selected := addrs[0].Unmap()
-			return dialer.DialContext(dialCtx, network, net.JoinHostPort(selected.String(), port))
-		},
+	if policy == nil {
+		policy = &netPolicy{}
 	}
 	return &http.Client{
 		Timeout:   timeout,
-		Transport: transport,
+		Transport: policy.getTransport(),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= maxNetRedirects {
 				return fmt.Errorf("too many redirects (max %d)", maxNetRedirects)
@@ -317,9 +384,11 @@ func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, c
 	for k, vs := range resp.Header {
 		respHeaders[k] = strings.Join(vs, ", ")
 	}
-	bodyStr := string(raw)
+	var bodyStr string
 	if encoding == "base64" {
 		bodyStr = base64.StdEncoding.EncodeToString(raw)
+	} else {
+		bodyStr = string(raw)
 	}
 
 	return vm.ToValue(map[string]any{
