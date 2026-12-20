@@ -396,6 +396,16 @@ func BenchmarkScanner_Grep_EarlyCap(b *testing.B) {
 	benchSearchCode(b, root, `fs.grep("TARGET_TOKEN", "**/*.go");`)
 }
 
+func BenchmarkScanner_Grep_EarlyCap10(b *testing.B) {
+	root := makeLargeGoRepo(b, 1000)
+	benchSearchCode(b, root, `fs.grep("TARGET_TOKEN", "**/*.go", { maxHits: 10 });`)
+}
+
+func BenchmarkScanner_GrepMany_EarlyCap(b *testing.B) {
+	root := makeLargeGoRepo(b, 1000)
+	benchSearchCode(b, root, `fs.grepMany(["TARGET_TOKEN", "HelperWork"], "**/*.go", { maxHits: 10 });`)
+}
+
 func BenchmarkScanner_Grep_ZeroMatch(b *testing.B) {
 	root := makeLargeGoRepo(b, 1000)
 	benchSearchCode(b, root, `fs.grep("NO_SUCH_TOKEN_XYZ", "**/*.go");`)
