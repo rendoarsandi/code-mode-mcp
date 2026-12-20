@@ -13,7 +13,7 @@
   - Fallback to native `edit_file` / `write_file` only when `code-mode` MCP is unavailable, the file is outside the workspace jail, or a `code_exec` edit hits escaping friction.
 
 ## Repository Structure
-- Root (`package main`): MCP server (`main.go`), Goja JS sandbox & host APIs (`sandbox.go`, `readfn.go`, `symbols_go.go`, `symbols_scan.go`, `readsmart_format.go`, `diff.go`, `grep_matcher.go`, `sessions.go`, `jobs.go`, `wave.go`, `zip.go`).
+- Root (`package main`): MCP server (`main.go`), Goja JS sandbox & host APIs (`sandbox.go`, `readfn.go`, `symbols_go.go`, `symbols_go_lexer.go`, `symbols_go_prefilter.go`, `symbols_scan.go`, `readsmart_format.go`, `diff.go`, `grep_matcher.go`, `sessions.go`, `jobs.go`, `wave.go`, `zip.go`).
 - `internal/safepath/`: Workspace jail & symlink/FIFO containment helpers.
 - `bench/`: Offline accuracy/token benchmarks (`offline.go`, `fixtures.go`, `tokens.go`), native baseline executor (`native_tools.go`), MCP live A/B harness (`mcp_harness.go`), and automated detached `git worktree` A/B runner (`worktree.go`, `worktree_runner.go`).
 - `cmd/bench/`: CLI entrypoint (`offline`, `mcp`, `live`, `worktree`).
