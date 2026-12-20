@@ -1420,6 +1420,24 @@ func TestBraceScanStateJSRegexBackwardDetection(t *testing.T) {
 			wantOpen:  1,
 			wantDelta: 1,
 		},
+		{
+			name:      "nested block comment open before regex hides closing brace",
+			lines:     []string{`return /* a /* b */ /}/;`},
+			wantOpen:  0,
+			wantDelta: 0,
+		},
+		{
+			name:      "nested block comment open before division does not start regex",
+			lines:     []string{`const y = foo /* /* */ / 2; if (y) {`},
+			wantOpen:  1,
+			wantDelta: 1,
+		},
+		{
+			name:      "nested block comment containing return before division",
+			lines:     []string{`const y = foo /* /* return */ / 2; if (y) {`},
+			wantOpen:  1,
+			wantDelta: 1,
+		},
 	}
 
 	for _, tc := range cases {

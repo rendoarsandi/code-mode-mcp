@@ -79,23 +79,28 @@ func isRegexLeadWord(word string) bool {
 }
 
 // canLeadRegexBefore inspects line[segStart:slashIdx] backwards to determine
-// whether a lone '/' at slashIdx can begin a JS regex literal.
-func canLeadRegexBefore(line string, segStart, slashIdx int) bool {
+// whether a lone '/' at slashIdx can begin a JS regex literal. inlineComments
+// contains exact forward-parsed [start, end) spans of closed /* ... */ comments
+// so nested '/*' sequences inside comments never misalign backward skipping.
+func canLeadRegexBefore(line string, segStart, slashIdx int, inlineComments [][2]int) bool {
 	j := slashIdx - 1
+	cIdx := len(inlineComments) - 1
 	for j >= segStart {
 		c := line[j]
 		if braceCharClass[c] == braceCharSpace {
 			j--
 			continue
 		}
-		// Skip inline block comments /* ... */ within the current code segment.
+		// Skip inline block comments /* ... */ using exact forward-recorded spans.
 		if c == '/' && j > segStart && line[j-1] == '*' {
-			open := strings.LastIndex(line[segStart:j-1], "/*")
-			if open < 0 {
-				return true
+			for cIdx >= 0 && inlineComments[cIdx][1] > j+1 {
+				cIdx--
 			}
-			j = segStart + open - 1
-			continue
+			if cIdx >= 0 && inlineComments[cIdx][1] == j+1 && inlineComments[cIdx][0] >= segStart {
+				j = inlineComments[cIdx][0] - 1
+				cIdx--
+				continue
+			}
 		}
 		if braceCharClass[c] == braceCharIdent {
 			end := j + 1
@@ -227,6 +232,8 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 	n := len(line)
 	i := 0
 	segStart := 0
+	var inlineCommentsBuf [4][2]int
+	inlineComments := inlineCommentsBuf[:0]
 
 	if st.inBlockComment {
 		idx := strings.Index(line, "*/")
@@ -267,12 +274,16 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 						st.inBlockComment = true
 						return opened, delta, parenDelta
 					}
-					i += 2 + idx + 2
+					end := i + 2 + idx + 2
+					if st.isJS {
+						inlineComments = append(inlineComments, [2]int{i, end})
+					}
+					i = end
 					continue
 				}
 			}
 			// JS regex literal heuristic
-			if st.isJS && canLeadRegexBefore(line, segStart, i) {
+			if st.isJS && canLeadRegexBefore(line, segStart, i, inlineComments) {
 				var closed bool
 				i, closed = scanJSRegexLiteral(line, i+1)
 				if closed {
