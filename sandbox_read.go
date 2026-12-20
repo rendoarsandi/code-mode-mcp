@@ -116,12 +116,12 @@ func (s *sandbox) readOpenFileBoundedInto(f *os.File, info os.FileInfo, dst []by
 
 func (s *sandbox) readDiskFileForScanInto(abs string, dst []byte, maxFileBytes int64) ([]byte, int64, bool, error) {
 	buf := dst[:0]
-	f, info, err := safepath.OpenRegularFileReadOnly(abs)
+	f, err := safepath.OpenRegularFileRaw(abs)
 	if err != nil {
 		return buf, 0, false, err
 	}
 	defer f.Close()
-	return s.readReaderForScanInto(f, info.Size(), info.Mode().IsRegular(), buf, maxFileBytes)
+	return s.readReaderForScanInto(f, f.Size(), true, buf, maxFileBytes)
 }
 
 func (s *sandbox) readReaderForScanInto(r io.Reader, size int64, isRegular bool, dst []byte, maxFileBytes int64) ([]byte, int64, bool, error) {
