@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -144,10 +145,39 @@ func (s *sandbox) recordAuditShellCmd(cmdStr string) {
 	s.auditMu.Unlock()
 }
 
+func sanitizeAuditURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if u, err := url.Parse(raw); err == nil {
+		u.User = nil
+		u.RawQuery = ""
+		u.ForceQuery = false
+		u.Fragment = ""
+		u.RawFragment = ""
+		return u.String()
+	}
+	if idx := strings.IndexAny(raw, "?#"); idx >= 0 {
+		raw = raw[:idx]
+	}
+	if schemeEnd := strings.Index(raw, "://"); schemeEnd >= 0 {
+		rest := raw[schemeEnd+3:]
+		authority := rest
+		if slashIdx := strings.IndexByte(rest, '/'); slashIdx >= 0 {
+			authority = rest[:slashIdx]
+		}
+		if atIdx := strings.LastIndexByte(authority, '@'); atIdx >= 0 {
+			raw = raw[:schemeEnd+3] + rest[atIdx+1:]
+		}
+	}
+	return raw
+}
+
 func (s *sandbox) recordAuditNetEvent(ev auditNetEvent) {
 	if getGlobalAuditLogger() == nil {
 		return
 	}
+	ev.URL = sanitizeAuditURL(ev.URL)
 	ev.URL, _ = truncateAuditUTF8(ev.URL, maxAuditNetURLLen)
 	ev.Error, _ = truncateAuditUTF8(ev.Error, 512)
 	s.auditMu.Lock()
