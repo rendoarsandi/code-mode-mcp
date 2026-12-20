@@ -323,7 +323,7 @@ func computeGlobMaxDepth(pattern string) int {
 	var stack []braceFrame
 	best := 0
 	cur := 0
-	for i := 0; i < len(pattern); i++ {
+	for i := range len(pattern) {
 		switch pattern[i] {
 		case '/':
 			cur++
@@ -333,16 +333,12 @@ func computeGlobMaxDepth(pattern string) int {
 			cur = 0
 		case ',':
 			if len(stack) > 0 {
-				if cur > best {
-					best = cur
-				}
+				best = max(best, cur)
 				cur = 0
 			}
 		case '}':
 			if len(stack) > 0 {
-				if cur > best {
-					best = cur
-				}
+				best = max(best, cur)
 				top := stack[len(stack)-1]
 				stack = stack[:len(stack)-1]
 				cur = top.cur + best
@@ -351,9 +347,7 @@ func computeGlobMaxDepth(pattern string) int {
 		}
 	}
 	for len(stack) > 0 {
-		if cur > best {
-			best = cur
-		}
+		best = max(best, cur)
 		top := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 		cur = top.cur + best

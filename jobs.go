@@ -266,7 +266,7 @@ func hasFoldPrefixASCII(s, lowerASCII string) bool {
 	if len(s) < len(lowerASCII) {
 		return false
 	}
-	for i := 0; i < len(lowerASCII); i++ {
+	for i := range len(lowerASCII) {
 		if (s[i] | 0x20) != lowerASCII[i] {
 			return false
 		}
@@ -283,7 +283,7 @@ func hasFoldPrefixASCII(s, lowerASCII string) bool {
 func matchDefaultCheckFail(line string) bool {
 	n := len(line)
 	hasNonASCII := false
-	for i := 0; i < n; i++ {
+	for i := range n {
 		b := line[i]
 		if b >= 0x80 {
 			hasNonASCII = true
@@ -350,7 +350,7 @@ func matchDefaultCheckFail(line string) bool {
 }
 
 func isBlankLine(s string) bool {
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		b := s[i]
 		if b >= 0x80 {
 			return strings.TrimSpace(s[i:]) == ""

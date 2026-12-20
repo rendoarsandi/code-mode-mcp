@@ -206,9 +206,7 @@ func formatExecResult(res ExecResult) string {
 					if truncBudget < 32 && len(res.Stdout) > 0 {
 						b.WriteString("[result omitted: stdout filled inline budget]\n")
 					} else {
-						if truncBudget < 16 {
-							truncBudget = 16
-						}
+						truncBudget = max(truncBudget, 16)
 						origLen := len(rendered)
 						rendered = trimUTF8Prefix(rendered, truncBudget)
 						b.WriteString("=> ")

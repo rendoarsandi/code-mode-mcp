@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -160,17 +161,7 @@ func (s *sandbox) recordAuditNetEvent(ev auditNetEvent) {
 func (s *sandbox) snapshotAuditEvents() ([]string, []auditNetEvent) {
 	s.auditMu.Lock()
 	defer s.auditMu.Unlock()
-	var cmds []string
-	if len(s.shellCommands) > 0 {
-		cmds = make([]string, len(s.shellCommands))
-		copy(cmds, s.shellCommands)
-	}
-	var nets []auditNetEvent
-	if len(s.netRequests) > 0 {
-		nets = make([]auditNetEvent, len(s.netRequests))
-		copy(nets, s.netRequests)
-	}
-	return cmds, nets
+	return slices.Clone(s.shellCommands), slices.Clone(s.netRequests)
 }
 
 func writeAuditRecord(req ExecRequest, cfg execConfig, sb *sandbox, res ExecResult) {
