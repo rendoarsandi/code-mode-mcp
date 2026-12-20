@@ -8,6 +8,7 @@ import (
 	"io"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -306,7 +307,7 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 	specs := make([]readManySpec, 0, n)
 	for i := range n {
 		checkJSLoopCtx(vm, sb.ctx, i)
-		item := arrObj.Get(fmt.Sprintf("%d", i))
+		item := arrObj.Get(strconv.Itoa(i))
 		if item == nil || goja.IsUndefined(item) || goja.IsNull(item) {
 			continue
 		}
@@ -492,7 +493,7 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 	specs := make([]grepManySpec, 0, n)
 	for i := range n {
 		checkJSLoopCtx(vm, sb.ctx, i)
-		item := arrObj.Get(fmt.Sprintf("%d", i))
+		item := arrObj.Get(strconv.Itoa(i))
 		if item == nil || goja.IsUndefined(item) || goja.IsNull(item) {
 			continue
 		}

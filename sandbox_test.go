@@ -6374,3 +6374,202 @@ func TestResolveContainedGitDirPathWorktreeHint(t *testing.T) {
 		})
 	}
 }
+
+func TestToJSArrayWithProps(t *testing.T) {
+	runAssert := func(t *testing.T, vm *goja.Runtime, val goja.Value, expr string) {
+		t.Helper()
+		if err := vm.Set("arr", val); err != nil {
+			t.Fatalf("vm.Set: %v", err)
+		}
+		res, err := vm.RunString(expr)
+		if err != nil {
+			t.Fatalf("JS error running %s: %v", expr, err)
+		}
+		if !res.ToBoolean() {
+			t.Fatalf("assertion failed: %s", expr)
+		}
+	}
+
+	t.Run("empty_slice_with_props", func(t *testing.T) {
+		vm := goja.New()
+		arr := toJSArrayWithProps(vm, []string{}, map[string]any{"truncated": false, "total": 0})
+		runAssert(t, vm, arr, `
+			Array.isArray(arr) &&
+			arr.length === 0 &&
+			Object.keys(arr).length === 0 &&
+			arr.truncated === false &&
+			arr.total === 0 &&
+			(() => {
+				const d = Object.getOwnPropertyDescriptor(arr, "truncated");
+				return d && d.enumerable === false && d.writable === false && d.configurable === false;
+			})()
+		`)
+	})
+
+	t.Run("single_numeric_int_slice", func(t *testing.T) {
+		vm := goja.New()
+		arr := toJSArrayWithProps(vm, []int{5}, map[string]any{"count": 1})
+		runAssert(t, vm, arr, `
+			Array.isArray(arr) &&
+			arr.length === 1 &&
+			arr[0] === 5 &&
+			arr.count === 1 &&
+			Object.keys(arr).join(",") === "0"
+		`)
+	})
+
+	t.Run("single_numeric_any_slice", func(t *testing.T) {
+		vm := goja.New()
+		arr := toJSArrayWithProps(vm, []any{5}, nil)
+		runAssert(t, vm, arr, `
+			Array.isArray(arr) &&
+			arr.length === 1 &&
+			arr[0] === 5
+		`)
+	})
+
+	t.Run("multi_element_strings_with_props", func(t *testing.T) {
+		vm := goja.New()
+		arr := toJSArrayWithProps(vm, []string{"alpha", "beta", "gamma"}, map[string]any{
+			"truncated": true,
+			"total":     10,
+		})
+		runAssert(t, vm, arr, `
+			Array.isArray(arr) &&
+			arr.length === 3 &&
+			JSON.stringify(arr) === '["alpha","beta","gamma"]' &&
+			Object.keys(arr).join(",") === "0,1,2" &&
+			arr.truncated === true &&
+			arr.total === 10
+		`)
+	})
+
+	t.Run("multi_element_structs_with_props", func(t *testing.T) {
+		vm := goja.New()
+		vm.SetFieldNameMapper(goja.TagFieldNameMapper("json", true))
+		hits := []grepManyHit{
+			{File: "a.go", Line: 10, Text: "foo"},
+			{File: "b.go", Line: 20, Text: "bar"},
+		}
+		arr := toJSArrayWithProps(vm, hits, map[string]any{"truncated": false})
+		runAssert(t, vm, arr, `
+			Array.isArray(arr) &&
+			arr.length === 2 &&
+			arr[0].file === "a.go" && arr[0].line === 10 && arr[0].text === "foo" &&
+			arr[1].file === "b.go" && arr[1].line === 20 && arr[1].text === "bar" &&
+			arr.truncated === false &&
+			Object.keys(arr).join(",") === "0,1"
+		`)
+	})
+}
+
+func TestToJSValueArrays(t *testing.T) {
+	runAssert := func(t *testing.T, vm *goja.Runtime, val goja.Value, expr string) {
+		t.Helper()
+		if err := vm.Set("v", val); err != nil {
+			t.Fatalf("vm.Set: %v", err)
+		}
+		res, err := vm.RunString(expr)
+		if err != nil {
+			t.Fatalf("JS error running %s: %v", expr, err)
+		}
+		if !res.ToBoolean() {
+			t.Fatalf("assertion failed: %s", expr)
+		}
+	}
+
+	t.Run("empty_any_and_string_slices", func(t *testing.T) {
+		vm := goja.New()
+		runAssert(t, vm, toJSValue(vm, []any{}), `Array.isArray(v) && v.length === 0`)
+		runAssert(t, vm, toJSValue(vm, []string{}), `Array.isArray(v) && v.length === 0`)
+	})
+
+	t.Run("single_numeric_any_slice", func(t *testing.T) {
+		vm := goja.New()
+		runAssert(t, vm, toJSValue(vm, []any{5}), `Array.isArray(v) && v.length === 1 && v[0] === 5`)
+	})
+
+	t.Run("multi_string_slice", func(t *testing.T) {
+		vm := goja.New()
+		runAssert(t, vm, toJSValue(vm, []string{"x", "y", "z"}), `
+			Array.isArray(v) &&
+			v.length === 3 &&
+			JSON.stringify(v) === '["x","y","z"]'
+		`)
+	})
+
+	t.Run("nested_any_with_nil_and_maps", func(t *testing.T) {
+		vm := goja.New()
+		in := []any{
+			nil,
+			map[string]any{
+				"nested": 42,
+				"inner":  []any{nil, "ok"},
+			},
+			map[string]string{"k": "val"},
+			[]string{"p", "q"},
+			7,
+		}
+		runAssert(t, vm, toJSValue(vm, in), `
+			Array.isArray(v) &&
+			v.length === 5 &&
+			v[0] === null &&
+			v[1].nested === 42 &&
+			Array.isArray(v[1].inner) &&
+			v[1].inner.length === 2 &&
+			v[1].inner[0] === null &&
+			v[1].inner[1] === "ok" &&
+			v[2].k === "val" &&
+			Array.isArray(v[3]) &&
+			v[3].length === 2 &&
+			v[3][0] === "p" &&
+			v[3][1] === "q" &&
+			v[4] === 7
+		`)
+	})
+}
+
+func BenchmarkToJSArrayWithProps_Strings2000(b *testing.B) {
+	items := make([]string, 2000)
+	for i := range items {
+		items[i] = fmt.Sprintf("path/to/file_%04d.go", i)
+	}
+	props := map[string]any{"truncated": false, "total": len(items)}
+	vm := goja.New()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		_ = toJSArrayWithProps(vm, items, props)
+	}
+}
+
+func BenchmarkToJSArrayWithProps_GrepManyHits500(b *testing.B) {
+	items := make([]grepManyHit, 500)
+	for i := range items {
+		items[i] = grepManyHit{
+			File: fmt.Sprintf("pkg/mod/file_%03d.go", i),
+			Line: i + 1,
+			Text: "func example() error { return nil }",
+		}
+	}
+	props := map[string]any{"truncated": false}
+	vm := goja.New()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		_ = toJSArrayWithProps(vm, items, props)
+	}
+}
+
+func BenchmarkToJSValue_Strings1000(b *testing.B) {
+	items := make([]string, 1000)
+	for i := range items {
+		items[i] = fmt.Sprintf("item_%04d", i)
+	}
+	vm := goja.New()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		_ = toJSValue(vm, items)
+	}
+}
