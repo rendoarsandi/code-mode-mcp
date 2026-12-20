@@ -38,6 +38,8 @@ type auditEntry struct {
 	Tool          string          `json:"tool"`
 	Cwd           string          `json:"cwd,omitempty"`
 	SessionID     string          `json:"sessionId,omitempty"`
+	OutputID      string          `json:"outputId,omitempty"`
+	OutputOffset  int             `json:"outputOffset,omitempty"`
 	CodeHash      string          `json:"codeHash,omitempty"`
 	CodeBytes     int             `json:"codeBytes"`
 	Code          string          `json:"code,omitempty"`
@@ -209,11 +211,18 @@ func writeAuditRecord(req ExecRequest, cfg execConfig, sb *sandbox, res ExecResu
 	if cwd == "" {
 		cwd = req.Cwd
 	}
+	outputID := strings.TrimSpace(req.OutputId)
+	outputOffset := 0
+	if outputID != "" {
+		outputOffset = req.OutputOffset
+	}
 	entry := auditEntry{
 		TS:            time.Now().UTC().Format(time.RFC3339Nano),
 		Tool:          tool,
 		Cwd:           cwd,
 		SessionID:     res.SessionId,
+		OutputID:      outputID,
+		OutputOffset:  outputOffset,
 		CodeHash:      hex.EncodeToString(sum[:8]),
 		CodeBytes:     len(req.Code),
 		Code:          codeText,

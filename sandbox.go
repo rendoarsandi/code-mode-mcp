@@ -825,10 +825,11 @@ type execConfig struct {
 	maxOut        int
 	maxOutClamped bool
 	timeoutMs     int
-	allowShell bool
-	atomic     bool
-	hasCode    bool
-	sessionID  string
+	allowShell    bool
+	atomic        bool
+	hasCode       bool
+	hasOutputID   bool
+	sessionID     string
 }
 
 func prepareExecConfig(req ExecRequest, start time.Time) (execConfig, *ExecResult) {
@@ -839,11 +840,7 @@ func prepareExecConfig(req ExecRequest, start time.Time) (execConfig, *ExecResul
 	maxOutClamped := maxOut > maxOutByteLimit
 	maxOut = min(maxOut, maxOutByteLimit)
 
-	// Fast-path continuation read from in-memory output cache without re-executing a script.
-	if strings.TrimSpace(req.OutputId) != "" {
-		res := serveCachedOutput(req, maxOut, start)
-		return execConfig{}, &res
-	}
+	hasOutputID := strings.TrimSpace(req.OutputId) != ""
 
 	if req.ReadOnly && len(req.Files) > 0 {
 		res := ExecResult{Error: "files parameter is disabled in read-only mode (code_read)", DurationMs: 0, maxOut: maxOut}
@@ -851,7 +848,7 @@ func prepareExecConfig(req ExecRequest, start time.Time) (execConfig, *ExecResul
 	}
 
 	hasCode := strings.TrimSpace(req.Code) != ""
-	if !hasCode && len(req.Files) == 0 {
+	if !hasOutputID && !hasCode && len(req.Files) == 0 {
 		msg := "code or files is required (or pass outputId to read a cached chunk)"
 		if req.ReadOnly {
 			msg = "code is required (or pass outputId to read a cached chunk)"
@@ -882,11 +879,12 @@ func prepareExecConfig(req ExecRequest, start time.Time) (execConfig, *ExecResul
 	return execConfig{
 		maxOut:        maxOut,
 		maxOutClamped: maxOutClamped,
-		timeoutMs:  timeoutMs,
-		allowShell: allowShell,
-		atomic:     atomic,
-		hasCode:    hasCode,
-		sessionID:  resolveEffectiveSessionID(req.SessionId),
+		timeoutMs:     timeoutMs,
+		allowShell:    allowShell,
+		atomic:        atomic,
+		hasCode:       hasCode,
+		hasOutputID:   hasOutputID,
+		sessionID:     resolveEffectiveSessionID(req.SessionId),
 	}, nil
 }
 
@@ -1081,7 +1079,7 @@ func finalizeExecResult(sb *sandbox, code string, val goja.Value, runErr error, 
 	stdout, truncated, totalBytes, shownBytes, nextOffset, fullText := sb.out.Render()
 	outputId := ""
 	if truncated && fullText != "" {
-		outputId = globalOutputCache.put(fullText)
+		outputId = globalOutputCache.put(fullText, cfg.sessionID, sb.root)
 	}
 	failedChecks := sb.ledger.formatFailedChecks()
 	var runningJobs []JobSummary
@@ -1152,6 +1150,12 @@ func runCodeExec(req ExecRequest) ExecResult {
 	absRoot, configuredRoot, err := resolveExecWorkspaceRoot(req, sess)
 	if err != nil {
 		res := ExecResult{SessionId: cfg.sessionID, DurationMs: time.Since(start).Milliseconds(), Error: err.Error(), maxOut: cfg.maxOut}
+		writeAuditRecord(req, cfg, nil, res)
+		return res
+	}
+
+	if cfg.hasOutputID {
+		res := serveCachedOutput(req, cfg, absRoot, start)
 		writeAuditRecord(req, cfg, nil, res)
 		return res
 	}

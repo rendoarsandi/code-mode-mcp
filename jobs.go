@@ -384,6 +384,10 @@ func isBlankLine(s string) bool {
 }
 
 func distillCheckOutput(code int, stdout, stderr string, timedOut bool, filterRe *regexp.Regexp, maxMatches, tailLines, contextLines int) checkResult {
+	return distillCheckOutputScoped("", "", code, stdout, stderr, timedOut, filterRe, maxMatches, tailLines, contextLines)
+}
+
+func distillCheckOutputScoped(sessionID, canonicalRoot string, code int, stdout, stderr string, timedOut bool, filterRe *regexp.Regexp, maxMatches, tailLines, contextLines int) checkResult {
 	combined := stdout
 	if stderr != "" {
 		if combined != "" && !strings.HasSuffix(combined, "\n") {
@@ -473,7 +477,7 @@ func distillCheckOutput(code int, stdout, stderr string, timedOut bool, filterRe
 		if len(toCache) > maxCacheBytes {
 			toCache = trimUTF8Prefix(toCache, maxCacheBytes)
 		}
-		outId = globalOutputCache.put(toCache)
+		outId = globalOutputCache.put(toCache, sessionID, canonicalRoot)
 	}
 	return checkResult{
 		OK:         ok,

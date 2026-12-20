@@ -632,7 +632,7 @@ func TestHeadTailTruncationOutputCursorOutBudgetAndResultBound(t *testing.T) {
 	}
 
 	// 2. Continue reading dropped bytes via code_read({ outputId, outputOffset }) without re-running script!
-	input := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_read","arguments":{"outputId":` + mustJSON(res.OutputId) + `,"outputOffset":` + mustJSON(res.NextOffset) + `,"maxOutputBytes":1000}}}` + "\n"
+	input := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_read","arguments":{"cwd":` + mustJSON(tmp) + `,"outputId":` + mustJSON(res.OutputId) + `,"outputOffset":` + mustJSON(res.NextOffset) + `,"maxOutputBytes":1000}}}` + "\n"
 	var rpcOut bytes.Buffer
 	if err := serveStdio(strings.NewReader(input), &rpcOut); err != nil {
 		t.Fatal(err)
