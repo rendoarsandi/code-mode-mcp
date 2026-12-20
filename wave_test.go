@@ -494,3 +494,253 @@ func TestRunParallelWavesPersistentWorkersCancelAndTrailingWave(t *testing.T) {
 		}
 	})
 }
+
+func TestRunParallelWavesUntil(t *testing.T) {
+	t.Run("zero_and_negative", func(t *testing.T) {
+		for _, n := range []int{0, -1, -7} {
+			var fnCalls, waveCalls atomic.Int64
+			runParallelWavesUntil(context.Background(), n, func(w, idx int) {
+				fnCalls.Add(1)
+			}, func(start, end int) bool {
+				waveCalls.Add(1)
+				return false
+			})
+			if fnCalls.Load() != 0 || waveCalls.Load() != 0 {
+				t.Fatalf("n=%d: expected 0 calls, got fn=%d wave=%d", n, fnCalls.Load(), waveCalls.Load())
+			}
+		}
+	})
+
+	t.Run("sequential_n_le_4_stops_on_predicate", func(t *testing.T) {
+		var order []int
+		var ranges [][2]int
+		runParallelWavesUntil(context.Background(), 4, func(w, idx int) {
+			if w != 0 {
+				t.Errorf("expected workerIdx=0 for sequential path, got %d", w)
+			}
+			order = append(order, idx)
+		}, func(start, end int) bool {
+			ranges = append(ranges, [2]int{start, end})
+			return end >= 2
+		})
+		if want := []int{0, 1}; !slices.Equal(order, want) {
+			t.Fatalf("order = %v, want %v", order, want)
+		}
+		wantRanges := [][2]int{{0, 1}, {1, 2}}
+		if !slices.Equal(ranges, wantRanges) {
+			t.Fatalf("ranges = %v, want %v", ranges, wantRanges)
+		}
+	})
+
+	t.Run("parallel_n_gt_4_stops_on_predicate_and_wave_local_state", func(t *testing.T) {
+		const n = 300
+		workers := min(max(runtime.NumCPU(), 2), maxWaveWorkers, n)
+		// Non-atomic state mutated strictly inside onWaveComplete and read by
+		// workers during each wave; race-free under `go test -race`.
+		retired := false
+		var retiredReads atomic.Int64
+		seen := make([]atomic.Int64, n)
+		var waves [][2]int
+
+		runParallelWavesUntil(context.Background(), n, func(w, idx int) {
+			if w < 0 || w >= workers {
+				t.Errorf("workerIdx out of bounds: %d", w)
+			}
+			if retired {
+				retiredReads.Add(1)
+			}
+			seen[idx].Add(1)
+		}, func(start, end int) bool {
+			waves = append(waves, [2]int{start, end})
+			if len(waves) == 1 {
+				retired = true
+				return false
+			}
+			return true
+		})
+
+		wantWaves := [][2]int{{0, workers}, {workers, workers + 2*workers}}
+		if !slices.Equal(waves, wantWaves) {
+			t.Fatalf("waves = %v, want %v", waves, wantWaves)
+		}
+		if got := retiredReads.Load(); got != int64(2*workers) {
+			t.Fatalf("expected wave 2 workers (%d items) to observe retired=true, got %d", 2*workers, got)
+		}
+		wantVisited := workers + 2*workers
+		for i := range wantVisited {
+			if got := seen[i].Load(); got != 1 {
+				t.Fatalf("item %d visited %d times, want 1", i, got)
+			}
+		}
+		for i := wantVisited; i < n; i++ {
+			if got := seen[i].Load(); got != 0 {
+				t.Fatalf("item %d after cutoff visited %d times, want 0", i, got)
+			}
+		}
+	})
+
+	t.Run("nil_predicate_scans_all", func(t *testing.T) {
+		const n = 128
+		seen := make([]atomic.Int64, n)
+		runParallelWavesUntil(context.Background(), n, func(w, idx int) {
+			seen[idx].Add(1)
+		}, nil)
+		for i := range n {
+			if got := seen[i].Load(); got != 1 {
+				t.Fatalf("item %d visited %d times, want 1", i, got)
+			}
+		}
+	})
+
+	t.Run("context_cancellation", func(t *testing.T) {
+		t.Run("pre_cancelled", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			var called atomic.Int64
+			runParallelWavesUntil(ctx, 100, func(w, idx int) {
+				called.Add(1)
+			}, func(start, end int) bool {
+				called.Add(1)
+				return false
+			})
+			if called.Load() != 0 {
+				t.Fatalf("expected 0 calls on pre-cancelled context, got %d", called.Load())
+			}
+		})
+
+		t.Run("mid_scan_sequential", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			var visited []int
+			var waveCalls int
+			runParallelWavesUntil(ctx, 4, func(w, idx int) {
+				visited = append(visited, idx)
+				if idx == 1 {
+					cancel()
+				}
+			}, func(start, end int) bool {
+				waveCalls++
+				return false
+			})
+			if want := []int{0, 1}; !slices.Equal(visited, want) {
+				t.Fatalf("visited = %v, want %v", visited, want)
+			}
+			if waveCalls != 1 {
+				t.Fatalf("expected 1 onWaveComplete before cancel, got %d", waveCalls)
+			}
+		})
+
+		t.Run("mid_scan_parallel", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			var called atomic.Int64
+			var waveCalls atomic.Int64
+			runParallelWavesUntil(ctx, 10000, func(w, idx int) {
+				if called.Add(1) == 1 {
+					cancel()
+				}
+			}, func(start, end int) bool {
+				waveCalls.Add(1)
+				return false
+			})
+			if got := called.Load(); got == 0 || got >= 10000 {
+				t.Fatalf("expected mid-scan cancellation to stop early, called %d/10000", got)
+			}
+			if got := waveCalls.Load(); got != 0 {
+				t.Fatalf("expected 0 onWaveComplete calls when wave 1 was cancelled, got %d", got)
+			}
+		})
+	})
+}
+
+func TestRunParallelScanUntil(t *testing.T) {
+	t.Run("sequential_n_le_4_predicate_and_stopErr", func(t *testing.T) {
+		var order []int
+		err := runParallelScanUntil(context.Background(), 4, func(idx int, scratch []byte) ([]byte, error) {
+			order = append(order, idx)
+			return append(scratch[:0], byte(idx)), nil
+		}, func(start, end int) bool {
+			return end >= 3
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if want := []int{0, 1, 2}; !slices.Equal(order, want) {
+			t.Fatalf("order = %v, want %v", order, want)
+		}
+
+		sentinel := errors.New("quota exceeded")
+		var errOrder []int
+		err = runParallelScanUntil(context.Background(), 4, func(idx int, scratch []byte) ([]byte, error) {
+			errOrder = append(errOrder, idx)
+			if idx == 1 {
+				return scratch, sentinel
+			}
+			return scratch, nil
+		}, func(start, end int) bool {
+			return false
+		})
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("got error %v, want %v", err, sentinel)
+		}
+		if want := []int{0, 1}; !slices.Equal(errOrder, want) {
+			t.Fatalf("errOrder = %v, want %v", errOrder, want)
+		}
+	})
+
+	t.Run("parallel_n_gt_4_stops_on_predicate", func(t *testing.T) {
+		const n = 300
+		workers := min(max(runtime.NumCPU(), 2), maxWaveWorkers, n)
+		var visited atomic.Int64
+		err := runParallelScanUntil(nil, n, func(idx int, scratch []byte) ([]byte, error) {
+			visited.Add(1)
+			return append(scratch[:0], byte(idx)), nil
+		}, func(start, end int) bool {
+			return end >= workers+2*workers
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := int64(workers + 2*workers)
+		if got := visited.Load(); got != want {
+			t.Fatalf("visited = %d, want %d", got, want)
+		}
+	})
+
+	t.Run("parallel_stopErr_cancels_remaining", func(t *testing.T) {
+		const n = 10000
+		sentinel := errors.New("stop now")
+		var called atomic.Int64
+		err := runParallelScanUntil(context.Background(), n, func(idx int, scratch []byte) ([]byte, error) {
+			if called.Add(1) == 1 {
+				return scratch, sentinel
+			}
+			return scratch, nil
+		}, func(start, end int) bool {
+			return false
+		})
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("got error %v, want %v", err, sentinel)
+		}
+		if got := called.Load(); got == 0 || got >= n {
+			t.Fatalf("expected stopErr to halt early, called %d/%d", got, n)
+		}
+	})
+
+	t.Run("parent_cancel_returns_nil_error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var called atomic.Int64
+		err := runParallelScanUntil(ctx, 10000, func(idx int, scratch []byte) ([]byte, error) {
+			if called.Add(1) == 1 {
+				cancel()
+			}
+			return scratch, nil
+		}, func(start, end int) bool {
+			return false
+		})
+		if err != nil {
+			t.Fatalf("expected nil error on parent cancel, got %v", err)
+		}
+		if got := called.Load(); got == 0 || got >= 10000 {
+			t.Fatalf("expected parent cancel to halt early, called %d/10000", got)
+		}
+	})
+}

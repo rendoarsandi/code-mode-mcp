@@ -139,3 +139,185 @@ func TestOpenRegularFileReadOnly(t *testing.T) {
 		}
 	})
 }
+
+func TestOpenRegularFileRaw(t *testing.T) {
+	dir := t.TempDir()
+
+	regularPath := filepath.Join(dir, "regular.txt")
+	wantContent := "hello raw safepath\n"
+	if err := os.WriteFile(regularPath, []byte(wantContent), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	emptyPath := filepath.Join(dir, "empty.txt")
+	if err := os.WriteFile(emptyPath, nil, 0o644); err != nil {
+		t.Fatalf("WriteFile empty: %v", err)
+	}
+
+	subDir := filepath.Join(dir, "subdir")
+	if err := os.Mkdir(subDir, 0o755); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+
+	symlinkToFile := filepath.Join(dir, "link_to_file.txt")
+	if err := os.Symlink(regularPath, symlinkToFile); err != nil {
+		t.Fatalf("Symlink to file: %v", err)
+	}
+
+	symlinkToDir := filepath.Join(dir, "link_to_dir")
+	if err := os.Symlink(subDir, symlinkToDir); err != nil {
+		t.Fatalf("Symlink to dir: %v", err)
+	}
+
+	t.Run("regular file succeeds", func(t *testing.T) {
+		f, err := OpenRegularFileRaw(regularPath)
+		if err != nil {
+			t.Fatalf("OpenRegularFileRaw(%q) unexpected error: %v", regularPath, err)
+		}
+		defer f.Close()
+
+		if gotSize := f.Size(); gotSize != int64(len(wantContent)) {
+			t.Fatalf("Size() = %d, want %d", gotSize, len(wantContent))
+		}
+		// Zero-length read must not return EOF.
+		if n, err := f.Read(nil); n != 0 || err != nil {
+			t.Fatalf("Read(nil) = (%d, %v), want (0, nil)", n, err)
+		}
+		got, err := io.ReadAll(f)
+		if err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		if string(got) != wantContent {
+			t.Fatalf("content = %q, want %q", string(got), wantContent)
+		}
+	})
+
+	t.Run("empty regular file returns EOF", func(t *testing.T) {
+		f, err := OpenRegularFileRaw(emptyPath)
+		if err != nil {
+			t.Fatalf("OpenRegularFileRaw(%q) unexpected error: %v", emptyPath, err)
+		}
+		defer f.Close()
+
+		if gotSize := f.Size(); gotSize != 0 {
+			t.Fatalf("Size() = %d, want 0", gotSize)
+		}
+		got, err := io.ReadAll(f)
+		if err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("content = %q, want empty", string(got))
+		}
+	})
+
+	t.Run("directory returns exact is a directory error", func(t *testing.T) {
+		f, err := OpenRegularFileRaw(subDir)
+		if f != nil {
+			_ = f.Close()
+			t.Fatalf("expected nil file on error, got %v", f)
+		}
+		wantErr := fmt.Sprintf("read %s: is a directory", subDir)
+		if err == nil || err.Error() != wantErr {
+			t.Fatalf("error = %v, want %q", err, wantErr)
+		}
+	})
+
+	t.Run("symlink to regular file rejected via O_NOFOLLOW", func(t *testing.T) {
+		f, err := OpenRegularFileRaw(symlinkToFile)
+		if f != nil {
+			_ = f.Close()
+			t.Fatalf("expected nil file on symlink, got %v", f)
+		}
+		if err == nil {
+			t.Fatalf("expected error opening symlink %q, got nil", symlinkToFile)
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected O_NOFOLLOW error, got ErrNotExist: %v", err)
+		}
+	})
+
+	t.Run("symlink to directory rejected via O_NOFOLLOW", func(t *testing.T) {
+		f, err := OpenRegularFileRaw(symlinkToDir)
+		if f != nil {
+			_ = f.Close()
+			t.Fatalf("expected nil file on dir symlink, got %v", f)
+		}
+		if err == nil {
+			t.Fatalf("expected error opening dir symlink %q, got nil", symlinkToDir)
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected O_NOFOLLOW error, got ErrNotExist: %v", err)
+		}
+	})
+
+	t.Run("FIFO returns without blocking and reports not a regular file", func(t *testing.T) {
+		fifoPath := filepath.Join(dir, "test_raw.fifo")
+		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+			t.Skipf("mkfifo not supported: %v", err)
+		}
+
+		start := time.Now()
+		f, err := OpenRegularFileRaw(fifoPath)
+		elapsed := time.Since(start)
+
+		if f != nil {
+			_ = f.Close()
+			t.Fatalf("expected nil file on FIFO, got %v", f)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("OpenRegularFileRaw(FIFO) blocked for %v", elapsed)
+		}
+		wantErr := fmt.Sprintf("read %s: not a regular file", fifoPath)
+		if err == nil || err.Error() != wantErr {
+			t.Fatalf("error = %v, want %q", err, wantErr)
+		}
+	})
+
+	t.Run("non-existent path returns ErrNotExist", func(t *testing.T) {
+		missing := filepath.Join(dir, "does_not_exist_raw.txt")
+		f, err := OpenRegularFileRaw(missing)
+		if f != nil {
+			_ = f.Close()
+			t.Fatalf("expected nil file on missing path, got %v", f)
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("error = %v, want os.ErrNotExist", err)
+		}
+	})
+
+	t.Run("Close is idempotent and does not close reused descriptors", func(t *testing.T) {
+		f1, err := OpenRegularFileRaw(regularPath)
+		if err != nil {
+			t.Fatalf("OpenRegularFileRaw #1: %v", err)
+		}
+		if err := f1.Close(); err != nil {
+			t.Fatalf("first Close: %v", err)
+		}
+
+		// Open another file that may reuse f1's descriptor number.
+		f2, err := OpenRegularFileRaw(regularPath)
+		if err != nil {
+			t.Fatalf("OpenRegularFileRaw #2: %v", err)
+		}
+		defer f2.Close()
+
+		// Second Close on f1 must be a no-op and must not disturb f2.
+		if err := f1.Close(); err != nil {
+			t.Fatalf("second Close: %v", err)
+		}
+
+		var buf [16]byte
+		if _, err := f1.Read(buf[:]); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("Read after Close error = %v, want os.ErrClosed", err)
+		}
+
+		got, err := io.ReadAll(f2)
+		if err != nil {
+			t.Fatalf("ReadAll(f2) after f1 double-Close: %v", err)
+		}
+		if string(got) != wantContent {
+			t.Fatalf("f2 content = %q, want %q", string(got), wantContent)
+		}
+	})
+}

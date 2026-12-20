@@ -49,18 +49,64 @@ type waveWork struct {
 // scanning stops once the accumulated return values reach target or ctx is
 // cancelled.
 func runParallelWaves(ctx context.Context, n, target int, fn func(workerIdx, itemIdx int) int) {
+	if target <= 0 {
+		runParallelWavesCore(ctx, n, fn, false, nil)
+		return
+	}
+	total := 0
+	runParallelWavesCore(ctx, n, fn, true, func(_, _ int, waveCounts []int) bool {
+		for _, c := range waveCounts {
+			total += c
+		}
+		return total >= target
+	})
+}
+
+// runParallelWavesUntil executes fn(workerIdx, itemIdx) across item indices
+// [0, n) using the same persistent doubling-wave worker loop as
+// runParallelWaves. When onWaveComplete is non-nil, it is invoked strictly on
+// the coordinator goroutine after each wave [start, end) completes (and after
+// each single item [i, i+1) in the n <= 4 sequential path); returning true
+// stops subsequent waves immediately. When onWaveComplete is nil, all items
+// are scanned in a single unbounded pass.
+func runParallelWavesUntil(ctx context.Context, n int, fn func(workerIdx, itemIdx int), onWaveComplete func(start, end int) bool) {
+	if onWaveComplete == nil {
+		runParallelWavesCore(ctx, n, func(w, idx int) int {
+			fn(w, idx)
+			return 0
+		}, false, nil)
+		return
+	}
+	runParallelWavesCore(ctx, n, func(w, idx int) int {
+		fn(w, idx)
+		return 0
+	}, false, func(start, end int, _ []int) bool {
+		return onWaveComplete(start, end)
+	})
+}
+
+func runParallelWavesCore(
+	ctx context.Context,
+	n int,
+	fn func(workerIdx, itemIdx int) int,
+	trackCounts bool,
+	onWaveComplete func(start, end int, waveCounts []int) bool,
+) {
 	if n <= 0 || (ctx != nil && ctx.Err() != nil) {
 		return
 	}
 
 	if n <= 4 {
-		total := 0
+		var single [1]int
 		for i := range n {
 			if ctx != nil && ctx.Err() != nil {
 				break
 			}
-			total += fn(0, i)
-			if target > 0 && total >= target {
+			single[0] = fn(0, i)
+			if ctx != nil && ctx.Err() != nil {
+				break
+			}
+			if onWaveComplete != nil && onWaveComplete(i, i+1, single[:]) {
 				break
 			}
 		}
@@ -69,7 +115,7 @@ func runParallelWaves(ctx context.Context, n, target int, fn func(workerIdx, ite
 
 	workers := min(max(runtime.NumCPU(), 2), maxWaveWorkers, n)
 
-	if target <= 0 {
+	if onWaveComplete == nil {
 		var next atomic.Int64
 		var wg sync.WaitGroup
 		wg.Add(workers)
@@ -91,8 +137,10 @@ func runParallelWaves(ctx context.Context, n, target int, fn func(workerIdx, ite
 
 	waveSize := workers
 	maxWaveSize := min(workers*32, n)
-	counts := make([]int, maxWaveSize)
-	total := 0
+	var counts []int
+	if trackCounts {
+		counts = make([]int, maxWaveSize)
+	}
 
 	var next atomic.Int64
 	var waveDone sync.WaitGroup
@@ -111,7 +159,10 @@ func runParallelWaves(ctx context.Context, n, target int, fn func(workerIdx, ite
 						if offset >= wave.waveLen || (ctx != nil && ctx.Err() != nil) {
 							return
 						}
-						counts[offset] = fn(w, wave.start+offset)
+						c := fn(w, wave.start+offset)
+						if counts != nil {
+							counts[offset] = c
+						}
 					}
 				}()
 			}
@@ -128,7 +179,9 @@ func runParallelWaves(ctx context.Context, n, target int, fn func(workerIdx, ite
 		if waveLen <= 0 {
 			break
 		}
-		clear(counts[:waveLen])
+		if counts != nil {
+			clear(counts[:waveLen])
+		}
 		next.Store(0)
 
 		waveWorkers := min(workers, waveLen)
@@ -139,10 +192,14 @@ func runParallelWaves(ctx context.Context, n, target int, fn func(workerIdx, ite
 		}
 		waveDone.Wait()
 
-		for j := range waveLen {
-			total += counts[j]
+		if ctx != nil && ctx.Err() != nil {
+			break
 		}
-		if total >= target {
+		var waveCounts []int
+		if counts != nil {
+			waveCounts = counts[:waveLen]
+		}
+		if onWaveComplete(start, end, waveCounts) {
 			break
 		}
 
@@ -163,12 +220,43 @@ func runParallelWaves(ctx context.Context, n, target int, fn func(workerIdx, ite
 // Parent context cancellation stops scanning early without returning an error;
 // only a non-nil stopErr returned by fn is returned to the caller.
 func runParallelScan(ctx context.Context, n, maxCount int, fn func(idx int, scratch []byte) (count int, nextScratch []byte, stopErr error)) error {
-	if n <= 0 {
-		return nil
-	}
 	target := 0
 	if maxCount > 0 {
 		target = maxCount + 1
+	}
+	return runParallelScanCore(ctx, n, target, fn, nil)
+}
+
+// runParallelScanUntil wraps runParallelWavesUntil with the shared scan harness:
+//   - derives a cancellable scan context with a context.Background() fallback,
+//   - records the first non-nil stopErr via sync.Once and cancels remaining work,
+//   - pools per-worker scratch buffers up to maxRetainedScratchBytes,
+//   - invokes onWaveComplete(start, end) on the coordinator goroutine after each
+//     wave (or each item when n <= 4) and stops early when it returns true.
+//
+// Parent context cancellation stops scanning early without returning an error;
+// only a non-nil stopErr returned by fn is returned to the caller.
+func runParallelScanUntil(
+	ctx context.Context,
+	n int,
+	fn func(idx int, scratch []byte) (nextScratch []byte, stopErr error),
+	onWaveComplete func(start, end int) bool,
+) error {
+	return runParallelScanCore(ctx, n, 0, func(idx int, scratch []byte) (int, []byte, error) {
+		nextScratch, stopErr := fn(idx, scratch)
+		return 0, nextScratch, stopErr
+	}, onWaveComplete)
+}
+
+func runParallelScanCore(
+	ctx context.Context,
+	n int,
+	target int,
+	fn func(idx int, scratch []byte) (count int, nextScratch []byte, stopErr error),
+	onWaveComplete func(start, end int) bool,
+) error {
+	if n <= 0 {
+		return nil
 	}
 
 	baseCtx := ctx
@@ -197,7 +285,7 @@ func runParallelScan(ctx context.Context, n, maxCount int, fn func(idx int, scra
 		}
 	}()
 
-	runParallelWaves(scanCtx, n, target, func(w, idx int) int {
+	runItem := func(w, idx int) int {
 		if scanCtx.Err() != nil {
 			return 0
 		}
@@ -217,6 +305,14 @@ func runParallelScan(ctx context.Context, n, maxCount int, fn func(idx int, scra
 			return 0
 		}
 		return count
-	})
+	}
+
+	if onWaveComplete != nil {
+		runParallelWavesUntil(scanCtx, n, func(w, idx int) {
+			runItem(w, idx)
+		}, onWaveComplete)
+	} else {
+		runParallelWaves(scanCtx, n, target, runItem)
+	}
 	return stopErr
 }

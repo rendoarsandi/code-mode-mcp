@@ -72,6 +72,27 @@ func findRepoRoot() string {
 	}
 }
 
+func writeJSONReport(path string, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, b, 0o644)
+}
+
+func parseDelimitedFlag(raw, sep string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, sep) {
+		if t := strings.TrimSpace(part); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 func runOfflineCLI(args []string) {
 	fs := flag.NewFlagSet("offline", flag.ExitOnError)
 	serverBin := fs.String("server", "", "Path to prebuilt code-mode-mcp binary (auto-built if empty)")
@@ -93,8 +114,7 @@ func runOfflineCLI(args []string) {
 	fmt.Print(bench.FormatOfflineMarkdown(rep))
 
 	if *jsonOut != "" {
-		b, _ := json.MarshalIndent(rep, "", "  ")
-		if err := os.WriteFile(*jsonOut, b, 0o644); err != nil {
+		if err := writeJSONReport(*jsonOut, rep); err != nil {
 			fmt.Fprintf(os.Stderr, "failed writing json report: %v\n", err)
 			os.Exit(1)
 		}
@@ -145,20 +165,8 @@ func runLiveCLI(args []string) {
 	}
 	defer cleanup()
 
-	var arms []string
-	for _, a := range strings.Split(*armsCSV, ",") {
-		if t := strings.TrimSpace(a); t != "" {
-			arms = append(arms, t)
-		}
-	}
-	var taskIDs []string
-	if strings.TrimSpace(*tasksCSV) != "" {
-		for _, id := range strings.Split(*tasksCSV, ",") {
-			if t := strings.TrimSpace(id); t != "" {
-				taskIDs = append(taskIDs, t)
-			}
-		}
-	}
+	arms := parseDelimitedFlag(*armsCSV, ",")
+	taskIDs := parseDelimitedFlag(*tasksCSV, ",")
 
 	records, err := bench.RunLiveSuite(context.Background(), bench.LiveConfig{
 		ServerBin: bin,
@@ -176,8 +184,7 @@ func runLiveCLI(args []string) {
 	fmt.Print(bench.FormatLiveABMarkdown(records))
 
 	if *jsonOut != "" {
-		b, _ := json.MarshalIndent(records, "", "  ")
-		if err := os.WriteFile(*jsonOut, b, 0o644); err != nil {
+		if err := writeJSONReport(*jsonOut, records); err != nil {
 			fmt.Fprintf(os.Stderr, "failed writing json report: %v\n", err)
 			os.Exit(1)
 		}
@@ -224,20 +231,8 @@ func runWorktreeCLI(args []string) {
 		os.Exit(1)
 	}
 
-	var arms []string
-	for _, a := range strings.Split(*armsCSV, ",") {
-		if t := strings.TrimSpace(a); t != "" {
-			arms = append(arms, t)
-		}
-	}
-	var expect []string
-	if strings.TrimSpace(*expectCSV) != "" {
-		for _, item := range strings.Split(*expectCSV, "||") {
-			if t := strings.TrimSpace(item); t != "" {
-				expect = append(expect, t)
-			}
-		}
-	}
+	arms := parseDelimitedFlag(*armsCSV, ",")
+	expect := parseDelimitedFlag(*expectCSV, "||")
 
 	results, err := bench.RunWorktreeAB(context.Background(), bench.WorktreeBenchConfig{
 		RepoPath:         *repoPath,
@@ -264,8 +259,7 @@ func runWorktreeCLI(args []string) {
 	fmt.Print(bench.FormatWorktreeABMarkdown(results))
 
 	if *jsonOut != "" {
-		b, _ := json.MarshalIndent(results, "", "  ")
-		if err := os.WriteFile(*jsonOut, b, 0o644); err != nil {
+		if err := writeJSONReport(*jsonOut, results); err != nil {
 			fmt.Fprintf(os.Stderr, "failed writing json report: %v\n", err)
 			os.Exit(1)
 		}

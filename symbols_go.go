@@ -228,7 +228,7 @@ func scanGoEscape(src string, i int, quote byte) (int, bool) {
 			return i, false
 		}
 		var v uint32
-		for j := 0; j < 3; j++ {
+		for j := range 3 {
 			d := src[i+j]
 			if d < '0' || d > '7' {
 				return i, false
@@ -256,7 +256,7 @@ func scanGoEscape(src string, i int, quote byte) (int, bool) {
 			return i, false
 		}
 		var v uint32
-		for j := 0; j < digits; j++ {
+		for j := range digits {
 			d := hexDigitVal(src[i+1+j])
 			if d < 0 {
 				return i, false
@@ -2301,19 +2301,43 @@ func scanGoDeclSpans(data []byte, diffStart, diffEnd, maxTouchedBytes int) (goDe
 	return res, true
 }
 
+const (
+	goCharBodySpecial uint8 = 1 << iota // '/', '"', '\'', '`', '{', '}'
+	goCharIdentStart                    // ASCII [A-Za-z_]
+	goCharIdentCont                     // ASCII [A-Za-z0-9_]
+)
+
 var (
-	goKwPackage = []byte("package")
-	goKwImport  = []byte("import")
-	goKwFunc    = []byte("func")
-	goKwType    = []byte("type")
-	goKwConst   = []byte("const")
-	goKwVar     = []byte("var")
+	goKwPackage       = []byte("package")
+	goKwImport        = []byte("import")
+	goKwFunc          = []byte("func")
+	goKwType          = []byte("type")
+	goKwConst         = []byte("const")
+	goKwVar           = []byte("var")
+	goBlockCommentEnd = []byte("*/")
+	goCharClass       = func() [256]uint8 {
+		var t [256]uint8
+		for c := 'a'; c <= 'z'; c++ {
+			t[c] |= goCharIdentStart | goCharIdentCont
+		}
+		for c := 'A'; c <= 'Z'; c++ {
+			t[c] |= goCharIdentStart | goCharIdentCont
+		}
+		for c := '0'; c <= '9'; c++ {
+			t[c] |= goCharIdentCont
+		}
+		t['_'] |= goCharIdentStart | goCharIdentCont
+		for _, c := range []byte{'/', '"', '\'', '`', '{', '}'} {
+			t[c] |= goCharBodySpecial
+		}
+		return t
+	}()
 )
 
 func isGoIdentStart(data []byte, i int) (int, bool) {
 	b := data[i]
 	if b < utf8.RuneSelf {
-		return 1, (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+		return 1, goCharClass[b]&goCharIdentStart != 0
 	}
 	r, size := utf8.DecodeRune(data[i:])
 	if r == utf8.RuneError && size == 1 {
@@ -2325,7 +2349,7 @@ func isGoIdentStart(data []byte, i int) (int, bool) {
 func isGoIdentContinue(data []byte, i int) (int, bool) {
 	b := data[i]
 	if b < utf8.RuneSelf {
-		return 1, (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+		return 1, goCharClass[b]&goCharIdentCont != 0
 	}
 	r, size := utf8.DecodeRune(data[i:])
 	if r == utf8.RuneError && size == 1 {
@@ -2334,29 +2358,19 @@ func isGoIdentContinue(data []byte, i int) (int, bool) {
 	return size, unicode.IsLetter(r) || unicode.IsDigit(r)
 }
 
-// mayDeclareGoSymbol reports whether Go source data may contain a top-level
-// declaration (func, method, type, const, or var) of baseName. It scans data
-// directly with zero allocations, skipping comments, string/rune literals, and
-// brace-delimited bodies (braceDepth > 0). On any lexical or structural
-// anomaly (unclosed comment/literal, unbalanced braces or top-level parens),
-// it conservatively returns true so the caller falls through to extractSymbols.
 func skipGoComment(data []byte, i int) (int, bool) {
-	n := len(data)
 	if data[i+1] == '/' {
 		i += 2
-		for i < n && data[i] != '\n' {
-			i++
+		if nl := bytes.IndexByte(data[i:], '\n'); nl >= 0 {
+			return i + nl, true
 		}
-		return i, true
+		return len(data), true
 	}
 	i += 2
-	for i+1 < n {
-		if data[i] == '*' && data[i+1] == '/' {
-			return i + 2, true
-		}
-		i++
+	if end := bytes.Index(data[i:], goBlockCommentEnd); end >= 0 {
+		return i + end + 2, true
 	}
-	return i, false
+	return len(data), false
 }
 
 func skipGoQuotedLiteral(data []byte, i int) (int, bool) {
@@ -2384,25 +2398,36 @@ func skipGoQuotedLiteral(data []byte, i int) (int, bool) {
 }
 
 func skipGoRawString(data []byte, i int) (int, bool) {
-	n := len(data)
 	i++
-	for i < n {
-		if data[i] == '`' {
-			return i + 1, true
-		}
-		i++
+	if end := bytes.IndexByte(data[i:], '`'); end >= 0 {
+		return i + end + 1, true
 	}
-	return i, false
+	return len(data), false
 }
 
 func scanGoIdent(data []byte, i int) (int, bool) {
-	step, ok := isGoIdentStart(data, i)
-	if !ok {
+	b := data[i]
+	if goCharClass[b]&goCharIdentStart != 0 {
+		i++
+	} else if b < utf8.RuneSelf {
 		return i, false
+	} else {
+		step, ok := isGoIdentStart(data, i)
+		if !ok {
+			return i, false
+		}
+		i += step
 	}
 	n := len(data)
-	i += step
 	for i < n {
+		c := data[i]
+		if goCharClass[c]&goCharIdentCont != 0 {
+			i++
+			continue
+		}
+		if c < utf8.RuneSelf {
+			break
+		}
 		cstep, cok := isGoIdentContinue(data, i)
 		if !cok {
 			break
@@ -2437,6 +2462,15 @@ func mayDeclareGoSymbol(data []byte, baseName []byte) bool {
 	state := goDeclNone
 
 	for i := 0; i < n; {
+		if braceDepth > 0 {
+			for i < n && goCharClass[data[i]]&goCharBodySpecial == 0 {
+				i++
+			}
+			if i >= n {
+				break
+			}
+		}
+
 		b := data[i]
 
 		// Skip comments.

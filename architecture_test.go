@@ -430,6 +430,7 @@ func TestCheckOutputIdCachingAndLedger(t *testing.T) {
 	// Follow-up code_read({ outputId }) retrieves full raw output
 	rRead := runCodeExec(ExecRequest{
 		ReadOnly: true,
+		Cwd:      dir,
 		OutputId: outID,
 	})
 	if rRead.Error != "" {
@@ -461,7 +462,7 @@ func TestCheckOutputIdCachingAndLedger(t *testing.T) {
 	if bigID == "" {
 		t.Fatalf("expected >2048B passing sh.check to cache outputId, got: %+v", big)
 	}
-	rReadBig := runCodeExec(ExecRequest{ReadOnly: true, OutputId: bigID})
+	rReadBig := runCodeExec(ExecRequest{ReadOnly: true, Cwd: dir, OutputId: bigID})
 	if rReadBig.Error != "" || len(rReadBig.Stdout) <= 2048 {
 		t.Fatalf("expected >2048B cached output from passing check, err=%q len=%d", rReadBig.Error, len(rReadBig.Stdout))
 	}

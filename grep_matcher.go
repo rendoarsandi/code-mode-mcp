@@ -228,9 +228,7 @@ func prefilterStats(lits []prefilterLiteral) (minLen, foldCount, totalLen int) {
 	minLen = len(lits[0].needle)
 	for _, lit := range lits {
 		n := len(lit.needle)
-		if n < minLen {
-			minLen = n
-		}
+		minLen = min(minLen, n)
 		if lit.foldCase {
 			foldCount++
 		}
