@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -10,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestDefaultSessionPersistenceIsolationAndVars(t *testing.T) {
@@ -1096,3 +1100,301 @@ net.fetch("` + srv.URL + `/chunk", { maxBytes: 2 * 1024 * 1024 });
 		t.Fatalf("expected file read byte quota error on partial remaining budget, got err=%q res=%#v", rPartial.Error, rPartial.Result)
 	}
 }
+
+
+func TestFSReadManyLineCountsFormattingAndUTF8Truncation(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"empty.txt":     "",
+		"lf_nl.txt":     "alpha\nbeta\n",
+		"lf_nonl.txt":   "alpha\nbeta",
+		"crlf_nl.txt":   "alpha\r\nbeta\r\n",
+		"crlf_nonl.txt": "alpha\r\nbeta",
+		"bare_cr.txt":   "alpha\r",
+		"only_nl.txt":   "\n",
+		"only_crlf.txt": "\r\n",
+		"utf8.txt":      "ab€c", // 6 bytes: 'a', 'b', 0xE2, 0x82, 0xAC, 'c'
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Unnumbered reads: exact line counts and raw text preservation.
+	rPlain := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `JSON.stringify(fs.readMany([
+			"empty.txt", "lf_nl.txt", "lf_nonl.txt", "crlf_nl.txt",
+			"crlf_nonl.txt", "bare_cr.txt", "only_nl.txt", "only_crlf.txt"
+		]))`,
+	})
+	if rPlain.Error != "" {
+		t.Fatalf("unnumbered readMany error: %s", rPlain.Error)
+	}
+	var plain []readManyResult
+	if err := json.Unmarshal([]byte(rPlain.Result.(string)), &plain); err != nil {
+		t.Fatalf("unmarshal plain: %v", err)
+	}
+	wantPlain := []struct {
+		path    string
+		lines   int
+		endLine int
+		text    string
+	}{
+		{"empty.txt", 0, 0, ""},
+		{"lf_nl.txt", 2, 2, "alpha\nbeta\n"},
+		{"lf_nonl.txt", 2, 2, "alpha\nbeta"},
+		{"crlf_nl.txt", 2, 2, "alpha\r\nbeta\r\n"},
+		{"crlf_nonl.txt", 2, 2, "alpha\r\nbeta"},
+		{"bare_cr.txt", 1, 1, "alpha\r"},
+		{"only_nl.txt", 1, 1, "\n"},
+		{"only_crlf.txt", 1, 1, "\r\n"},
+	}
+	for i, w := range wantPlain {
+		got := plain[i]
+		if !got.Exists || got.Path != w.path || got.Lines != w.lines || got.EndLine != w.endLine || got.Text != w.text {
+			t.Fatalf("plain[%d] (%s): got %+v, want lines=%d endLine=%d text=%q", i, w.path, got, w.lines, w.endLine, w.text)
+		}
+	}
+
+	// Numbered reads: strip \r from \r\n, keep bare \r, exact line counts.
+	rNum := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `JSON.stringify(fs.readMany([
+			"empty.txt", "lf_nl.txt", "lf_nonl.txt", "crlf_nl.txt",
+			"crlf_nonl.txt", "bare_cr.txt", "only_nl.txt", "only_crlf.txt"
+		], { numbered: true }))`,
+	})
+	if rNum.Error != "" {
+		t.Fatalf("numbered readMany error: %s", rNum.Error)
+	}
+	var numbered []readManyResult
+	if err := json.Unmarshal([]byte(rNum.Result.(string)), &numbered); err != nil {
+		t.Fatalf("unmarshal numbered: %v", err)
+	}
+	wantNum := []struct {
+		path    string
+		lines   int
+		endLine int
+		text    string
+	}{
+		{"empty.txt", 0, 0, ""},
+		{"lf_nl.txt", 2, 2, "1:alpha\n2:beta"},
+		{"lf_nonl.txt", 2, 2, "1:alpha\n2:beta"},
+		{"crlf_nl.txt", 2, 2, "1:alpha\n2:beta"},
+		{"crlf_nonl.txt", 2, 2, "1:alpha\n2:beta"},
+		{"bare_cr.txt", 1, 1, "1:alpha\r"},
+		{"only_nl.txt", 1, 1, "1:"},
+		{"only_crlf.txt", 1, 1, "1:"},
+	}
+	for i, w := range wantNum {
+		got := numbered[i]
+		if !got.Exists || got.Path != w.path || got.Lines != w.lines || got.EndLine != w.endLine || got.Text != w.text {
+			t.Fatalf("numbered[%d] (%s): got %+v, want lines=%d endLine=%d text=%q", i, w.path, got, w.lines, w.endLine, w.text)
+		}
+	}
+
+	// UTF-8 multi-byte truncation boundaries on disk files.
+	for _, tc := range []struct {
+		cap  int
+		want string
+	}{
+		{3, "ab"},  // splits inside 3-byte €
+		{4, "ab"},  // splits inside 3-byte €
+		{5, "ab€"}, // ends cleanly right after €
+	} {
+		rUTF8 := runCodeExec(ExecRequest{
+			ReadOnly: true,
+			Cwd:      dir,
+			Code:     fmt.Sprintf(`JSON.stringify(fs.readMany(["utf8.txt"], { maxBytesPerFile: %d })[0])`, tc.cap),
+		})
+		if rUTF8.Error != "" {
+			t.Fatalf("utf8 cap=%d error: %s", tc.cap, rUTF8.Error)
+		}
+		var item readManyResult
+		if err := json.Unmarshal([]byte(rUTF8.Result.(string)), &item); err != nil {
+			t.Fatalf("unmarshal utf8 cap=%d: %v", tc.cap, err)
+		}
+		if !item.Truncated || item.Text != tc.want || !utf8.ValidString(item.Text) {
+			t.Fatalf("utf8 cap=%d: got truncated=%v text=%q valid=%v, want text=%q", tc.cap, item.Truncated, item.Text, utf8.ValidString(item.Text), tc.want)
+		}
+	}
+
+	// UTF-8 truncation boundary on staged edits.
+	rStagedUTF8 := runCodeExec(ExecRequest{
+		ReadOnly: false,
+		DryRun:   true,
+		Cwd:      dir,
+		Code: `
+fs.write("staged_utf8.txt", "xy€z");
+JSON.stringify(fs.readMany(["staged_utf8.txt"], { maxBytesPerFile: 4 })[0]);
+`,
+	})
+	if rStagedUTF8.Error != "" {
+		t.Fatalf("staged utf8 error: %s", rStagedUTF8.Error)
+	}
+	var stagedItem readManyResult
+	if err := json.Unmarshal([]byte(rStagedUTF8.Result.(string)), &stagedItem); err != nil {
+		t.Fatalf("unmarshal staged utf8: %v", err)
+	}
+	if !stagedItem.Truncated || stagedItem.Text != "xy" || !utf8.ValidString(stagedItem.Text) {
+		t.Fatalf("staged utf8: got %+v, want truncated=true text=%q", stagedItem, "xy")
+	}
+
+	// Direct check of formatCompactNumberedLines across digit boundaries.
+	if got := formatCompactNumberedLines(nil, 1); got != "" {
+		t.Fatalf("formatCompactNumberedLines(nil) = %q, want empty", got)
+	}
+	if got := formatCompactNumberedLines([]string{"nine", "ten", "eleven"}, 9); got != "9:nine\n10:ten\n11:eleven" {
+		t.Fatalf("formatCompactNumberedLines digit boundary = %q", got)
+	}
+}
+
+func TestReadFileWithCapBinaryQuotaAndSentinel(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Early binary NUL rejection charges only the sniffed prefix, not the full file size.
+	binPath := filepath.Join(dir, "large.bin")
+	binPayload := bytes.Repeat([]byte{'A'}, 256*1024)
+	binPayload[128] = 0
+	if err := os.WriteFile(binPath, binPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	newSB := func(remainingBudget int64) *sandbox {
+		sb := &sandbox{
+			root:            dir,
+			realRoot:        dir,
+			originals:       make(map[string]origFileSnap),
+			absByRel:        make(map[string]string),
+			committedOnDisk: make(map[string]bool),
+			staged:          make(map[string][]byte),
+			ledger:          newExecLedger(),
+		}
+		if remainingBudget < maxReadBytesPerExec {
+			if err := sb.ledger.recordReadBytes(maxReadBytesPerExec - remainingBudget); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return sb
+	}
+
+	sbBin := newSB(maxReadBytesPerExec)
+	_, size, truncated, isBinary, err := readFileWithCap(sbBin, binPath, maxScanFileBytes)
+	if err != nil {
+		t.Fatalf("binary readFileWithCap err: %v", err)
+	}
+	if !isBinary || truncated || size != int64(len(binPayload)) {
+		t.Fatalf("binary readFileWithCap: isBinary=%v truncated=%v size=%d, want true/false/%d", isBinary, truncated, size, len(binPayload))
+	}
+	charged := maxReadBytesPerExec - sbBin.ledger.remainingReadBytes()
+	if charged <= 0 || charged > int64(scanStreamSniffBytes) {
+		t.Fatalf("expected early binary sniff to charge <= %d bytes, charged %d", scanStreamSniffBytes, charged)
+	}
+
+	// 2. Remaining read quota smaller than maxBytes returns errReadQuotaExceeded instead of silently truncating.
+	txtPath := filepath.Join(dir, "text.txt")
+	if err := os.WriteFile(txtPath, bytes.Repeat([]byte("hello world\n"), 400), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sbQuota := newSB(1024)
+	_, _, truncated, isBinary, err = readFileWithCap(sbQuota, txtPath, 4096)
+	if !errors.Is(err, errReadQuotaExceeded) {
+		t.Fatalf("expected errReadQuotaExceeded when remaining quota < maxBytes, got err=%v truncated=%v isBinary=%v", err, truncated, isBinary)
+	}
+
+	// 3. NUL byte at the overflow sentinel index maxBytes must not misclassify an oversized text file as binary.
+	sentinelPath := filepath.Join(dir, "sentinel.txt")
+	sentinelPayload := append(bytes.Repeat([]byte{'x'}, 100), 0, 'y', 'z')
+	if err := os.WriteFile(sentinelPath, sentinelPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sbSentinel := newSB(maxReadBytesPerExec)
+	data, size, truncated, isBinary, err := readFileWithCap(sbSentinel, sentinelPath, 100)
+	if err != nil {
+		t.Fatalf("sentinel disk readFileWithCap err: %v", err)
+	}
+	if isBinary || !truncated || len(data) != 100 || size != int64(len(sentinelPayload)) {
+		t.Fatalf("sentinel disk: isBinary=%v truncated=%v len=%d size=%d", isBinary, truncated, len(data), size)
+	}
+
+	// 3b. Exact remaining == maxBytes with oversized file must succeed and charge exact maxBytes (not +1 sentinel).
+	sbExact := newSB(100)
+	dataExact, sizeExact, truncExact, binExact, errExact := readFileWithCap(sbExact, sentinelPath, 100)
+	if errExact != nil || binExact || !truncExact || len(dataExact) != 100 || sizeExact != int64(len(sentinelPayload)) {
+		t.Fatalf("exact boundary readFileWithCap: err=%v bin=%v trunc=%v len=%d size=%d", errExact, binExact, truncExact, len(dataExact), sizeExact)
+	}
+	if rem := sbExact.ledger.remainingReadBytes(); rem != 0 {
+		t.Fatalf("expected 0 remaining bytes after exact maxBytes charge, got %d", rem)
+	}
+	// 3c. maxBytes == 0 reads and charges 0 bytes.
+	sbZero := newSB(100)
+	dataZero, sizeZero, truncZero, binZero, errZero := readFileWithCap(sbZero, sentinelPath, 0)
+	if errZero != nil || binZero || !truncZero || len(dataZero) != 0 || sizeZero != int64(len(sentinelPayload)) || sbZero.ledger.remainingReadBytes() != 100 {
+		t.Fatalf("zero maxBytes readFileWithCap: err=%v bin=%v trunc=%v len=%d size=%d rem=%d", errZero, binZero, truncZero, len(dataZero), sizeZero, sbZero.ledger.remainingReadBytes())
+	}
+
+	// Same sentinel guarantee for staged files, plus NUL inside maxBytes detected as binary.
+	stagedSentinelPath := filepath.Join(dir, "staged_sentinel.txt")
+	sbSentinel.staged[stagedSentinelPath] = sentinelPayload
+	data, size, truncated, isBinary, err = readFileWithCap(sbSentinel, stagedSentinelPath, 100)
+	if err != nil {
+		t.Fatalf("sentinel staged readFileWithCap err: %v", err)
+	}
+	if isBinary || !truncated || len(data) != 100 || size != int64(len(sentinelPayload)) {
+		t.Fatalf("sentinel staged: isBinary=%v truncated=%v len=%d size=%d", isBinary, truncated, len(data), size)
+	}
+
+	stagedBinPath := filepath.Join(dir, "staged_bin.dat")
+	sbSentinel.staged[stagedBinPath] = []byte("abc\x00def")
+	_, size, truncated, isBinary, err = readFileWithCap(sbSentinel, stagedBinPath, 100)
+	if err != nil || !isBinary || truncated || size != 7 {
+		t.Fatalf("staged binary: err=%v isBinary=%v truncated=%v size=%d", err, isBinary, truncated, size)
+	}
+}
+
+func BenchmarkFSReadMany(b *testing.B) {
+	dir := b.TempDir()
+	line := "const value = computeMetric(input, offset, threshold);\n" // 55 bytes
+	content := strings.Repeat(line, 954)                                // ~52,470 bytes (~51.25 KB)
+	paths := make([]string, 50)
+	for i := range paths {
+		name := fmt.Sprintf("file_%02d.js", i)
+		paths[i] = name
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			b.Fatal(err)
+		}
+	}
+	pathsJSON, err := json.Marshal(paths)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		numbered bool
+	}{
+		{"Unnumbered_50x51KB", false},
+		{"Numbered_50x51KB", true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			code := fmt.Sprintf(`fs.readMany(%s, { numbered: %t }).length`, string(pathsJSON), tc.numbered)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				res := runCodeExec(ExecRequest{
+					ReadOnly: true,
+					Cwd:      dir,
+					Code:     code,
+				})
+				if res.Error != "" {
+					b.Fatalf("fs.readMany error: %s", res.Error)
+				}
+			}
+		})
+	}
+}
+
