@@ -408,14 +408,10 @@ func grepZipArchive(
 
 		var local []zipGrepHit
 		matcher.scanLines(data, func(lineNum int, lineBytes []byte) bool {
-			trimmed := strings.TrimSpace(string(lineBytes))
-			if len(trimmed) > 200 {
-				trimmed = trimmed[:200] + "..."
-			}
 			local = append(local, zipGrepHit{
 				Entry: cand.name,
 				Line:  lineNum,
-				Text:  trimmed,
+				Text:  trimGrepHitText(lineBytes),
 			})
 			return maxCount <= 0 || len(local) <= maxCount
 		})

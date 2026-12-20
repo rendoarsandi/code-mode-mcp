@@ -421,22 +421,9 @@ func fsGrep(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		panic(vm.NewGoError(err))
 	}
 	checkSwappedGrepArgs(vm, sb, opts, entries, rawPattern, "fs.grep", sig)
-	type hit struct {
-		File string `json:"file"`
-		Line int    `json:"line"`
-		Text string `json:"text"`
-	}
-	perFile := make([][]hit, len(entries))
+	perFile := make([][]grepHit, len(entries))
 	skippedLarge, err := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
-		var local []hit
-		matcher.scanLines(data, func(lineNum int, lineBytes []byte) bool {
-			trimmed := strings.TrimSpace(string(lineBytes))
-			if len(trimmed) > 200 {
-				trimmed = trimmed[:200] + "..."
-			}
-			local = append(local, hit{File: rel, Line: lineNum, Text: trimmed})
-			return len(local) < opts.maxCount+1
-		})
+		local := collectGrepHits(matcher, rel, data, opts.maxCount+1)
 		perFile[idx] = local
 		return len(local)
 	})

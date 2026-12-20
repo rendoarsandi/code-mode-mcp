@@ -747,3 +747,86 @@ func BenchmarkGrepMatcher_FoldCaseAndAlternation_ZeroMatch(b *testing.B) {
 		})
 	}
 }
+
+func TestTrimGrepHitText(t *testing.T) {
+	s199 := strings.Repeat("a", 199)
+	s200 := strings.Repeat("b", 200)
+	s201 := strings.Repeat("c", 201)
+
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "trims_whitespace", in: " \t hello world \r ", want: "hello world"},
+		{name: "length_199_not_truncated", in: s199, want: s199},
+		{name: "length_200_not_truncated", in: s200, want: s200},
+		{name: "length_201_truncated", in: s201, want: s201[:200] + "..."},
+		{name: "whitespace_trimmed_before_200_check", in: "   " + s200 + "\t\r", want: s200},
+		{name: "whitespace_trimmed_before_201_truncation", in: "  " + s201 + "  ", want: s201[:200] + "..."},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := trimGrepHitText([]byte(tc.in)); got != tc.want {
+				t.Fatalf("trimGrepHitText(%d bytes): got len=%d %q, want len=%d %q",
+					len(tc.in), len(got), got, len(tc.want), tc.want)
+			}
+		})
+	}
+}
+
+func TestCollectGrepHits(t *testing.T) {
+	longMatch := "match " + strings.Repeat("x", 210)
+	data := []byte(strings.Join([]string{
+		"no hit here",
+		"  first match  \r",
+		"  " + longMatch + "  ",
+		"third match",
+		"fourth match",
+	}, "\n"))
+	matcher := newGrepMatcher(regexp.MustCompile(`match`))
+
+	t.Run("cap_enforced", func(t *testing.T) {
+		got := collectGrepHits(matcher, "dir/file.go", data, 2)
+		want := []grepHit{
+			{File: "dir/file.go", Line: 2, Text: "first match"},
+			{File: "dir/file.go", Line: 3, Text: longMatch[:200] + "..."},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("collectGrepHits(cap=2):\n got: %+v\nwant: %+v", got, want)
+		}
+	})
+
+	t.Run("cap_one", func(t *testing.T) {
+		got := collectGrepHits(matcher, "dir/file.go", data, 1)
+		want := []grepHit{
+			{File: "dir/file.go", Line: 2, Text: "first match"},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("collectGrepHits(cap=1):\n got: %+v\nwant: %+v", got, want)
+		}
+	})
+
+	t.Run("cap_larger_than_matches", func(t *testing.T) {
+		got := collectGrepHits(matcher, "dir/file.go", data, 10)
+		if len(got) != 4 {
+			t.Fatalf("expected 4 hits, got %d: %+v", len(got), got)
+		}
+	})
+
+	t.Run("uncapped_when_non_positive", func(t *testing.T) {
+		got := collectGrepHits(matcher, "dir/file.go", data, 0)
+		if len(got) != 4 {
+			t.Fatalf("expected 4 hits when capLimit=0, got %d: %+v", len(got), got)
+		}
+	})
+
+	t.Run("no_matches", func(t *testing.T) {
+		none := newGrepMatcher(regexp.MustCompile(`does_not_exist`))
+		got := collectGrepHits(none, "dir/file.go", data, 5)
+		if len(got) != 0 {
+			t.Fatalf("expected 0 hits, got %+v", got)
+		}
+	})
+}

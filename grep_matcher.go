@@ -669,3 +669,30 @@ func (m grepMatcher) scanLines(data []byte, fn func(lineNum int, lineBytes []byt
 		lineNum++
 	}
 }
+
+type grepHit struct {
+	File string `json:"file"`
+	Line int    `json:"line"`
+	Text string `json:"text"`
+}
+
+func trimGrepHitText(lineBytes []byte) string {
+	trimmed := strings.TrimSpace(string(lineBytes))
+	if len(trimmed) > 200 {
+		trimmed = trimmed[:200] + "..."
+	}
+	return trimmed
+}
+
+func collectGrepHits(matcher grepMatcher, rel string, data []byte, capLimit int) []grepHit {
+	var hits []grepHit
+	matcher.scanLines(data, func(lineNum int, lineBytes []byte) bool {
+		hits = append(hits, grepHit{
+			File: rel,
+			Line: lineNum,
+			Text: trimGrepHitText(lineBytes),
+		})
+		return capLimit <= 0 || len(hits) < capLimit
+	})
+	return hits
+}

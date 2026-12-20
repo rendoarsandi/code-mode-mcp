@@ -447,19 +447,13 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 	return toJSArrayWithProps(vm, results, nil)
 }
 
-type grepManyHit struct {
-	File string `json:"file"`
-	Line int    `json:"line"`
-	Text string `json:"text"`
-}
-
 type grepManyResult struct {
-	Pattern           string        `json:"pattern"`
-	Name              string        `json:"name,omitempty"`
-	Count             int           `json:"count"`
-	Truncated         bool          `json:"truncated,omitempty"`
-	SkippedLargeFiles int           `json:"skippedLargeFiles,omitempty"`
-	Hits              []grepManyHit `json:"hits"`
+	Pattern           string    `json:"pattern"`
+	Name              string    `json:"name,omitempty"`
+	Count             int       `json:"count"`
+	Truncated         bool      `json:"truncated,omitempty"`
+	SkippedLargeFiles int       `json:"skippedLargeFiles,omitempty"`
+	Hits              []grepHit `json:"hits"`
 }
 
 type grepManySpec struct {
@@ -562,11 +556,11 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 		if err != nil {
 			panic(vm.NewGoError(err))
 		}
-		perPatternPerFile := make([][][]grepManyHit, len(grp))
+		perPatternPerFile := make([][][]grepHit, len(grp))
 		hitCounts := make([]atomic.Int64, len(grp))
 		var fullPatterns atomic.Int64
 		for pIdx := range grp {
-			perPatternPerFile[pIdx] = make([][]grepManyHit, len(entries))
+			perPatternPerFile[pIdx] = make([][]grepHit, len(entries))
 		}
 		skippedLarge, err := sb.scanEntriesParallel(entries, 0, func(fileIdx int, rel string, data []byte) int {
 			if int(fullPatterns.Load()) >= len(grp) {
@@ -577,15 +571,7 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 				if hitCounts[pIdx].Load() >= capLimit {
 					continue
 				}
-				var local []grepManyHit
-				spec.matcher.scanLines(data, func(lineNum int, lineBytes []byte) bool {
-					trimmed := strings.TrimSpace(string(lineBytes))
-					if len(trimmed) > 200 {
-						trimmed = trimmed[:200] + "..."
-					}
-					local = append(local, grepManyHit{File: rel, Line: lineNum, Text: trimmed})
-					return int64(len(local)) < capLimit
-				})
+				local := collectGrepHits(spec.matcher, rel, data, int(capLimit))
 				if len(local) > 0 {
 					perPatternPerFile[pIdx][fileIdx] = local
 					prev := hitCounts[pIdx].Add(int64(len(local)))
@@ -602,7 +588,7 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 		for pIdx, spec := range grp {
 			hits, trunc := flattenSearchResults(perPatternPerFile[pIdx], spec.maxHits)
 			if hits == nil {
-				hits = []grepManyHit{}
+				hits = []grepHit{}
 			}
 			results[spec.origIdx] = grepManyResult{
 				Pattern:           spec.rawPattern,
