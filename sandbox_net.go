@@ -291,6 +291,14 @@ func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, c
 		httpReq.Header.Set("User-Agent", "code-mode-mcp/"+serverVersion)
 	}
 
+	if err := sb.ledger.checkNetQuota(1); err != nil {
+		panic(vm.NewGoError(err))
+	}
+	remaining := sb.remainingReadQuota()
+	if remaining <= 0 {
+		panic(vm.NewGoError(readQuotaExceededError()))
+	}
+
 	client := buildSafeHTTPClient(policy, time.Duration(timeoutMs)*time.Millisecond)
 	t0 := time.Now()
 	resp, err := client.Do(httpReq)
@@ -300,8 +308,10 @@ func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, c
 		panic(vm.NewGoError(err))
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxBytes)+1))
+	readLimit := min(int64(maxBytes), remaining)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, readLimit+1))
 	if err != nil {
+		_ = sb.chargeReadQuota(int64(len(raw)))
 		dur := time.Since(t0).Milliseconds()
 		sb.recordAuditNetEvent(auditNetEvent{Method: method, URL: u.String(), Status: resp.StatusCode, DurationMs: dur, Error: err.Error()})
 		panic(vm.NewGoError(err))
@@ -309,6 +319,11 @@ func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, c
 	truncated := len(raw) > maxBytes
 	if truncated {
 		raw = raw[:maxBytes]
+	}
+	if qErr := sb.chargeReadQuota(int64(len(raw))); qErr != nil {
+		dur := time.Since(t0).Milliseconds()
+		sb.recordAuditNetEvent(auditNetEvent{Method: method, URL: u.String(), Status: resp.StatusCode, Bytes: len(raw), DurationMs: dur, Error: qErr.Error()})
+		panic(vm.NewGoError(qErr))
 	}
 	dur := time.Since(t0).Milliseconds()
 	sb.recordAuditNetEvent(auditNetEvent{Method: method, URL: u.String(), Status: resp.StatusCode, Bytes: len(raw), DurationMs: dur})

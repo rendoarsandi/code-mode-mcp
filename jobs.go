@@ -24,6 +24,7 @@ import (
 
 const (
 	maxShellCallsPerExec    = 40
+	maxNetCallsPerExec      = 40
 	maxReadBytesPerExec     = 64 << 20 // 64 MiB per invocation
 	maxStatScanBytesPerExec = 64 << 20 // 64 MiB per invocation for fs.stat line counting
 	maxConcurrentJobs       = 8
@@ -44,10 +45,11 @@ type failedCheckEntry struct {
 	OutputId string
 }
 
-// execLedger tracks per-invocation shell/read quotas, completed mutating/shell steps, and any failed sh.check / sh.checkAll checks.
+// execLedger tracks per-invocation shell/net/read quotas, completed mutating/shell steps, and any failed sh.check / sh.checkAll checks.
 type execLedger struct {
 	mu             sync.Mutex
 	shellCalls     int
+	netCalls       int
 	fileReadBytes  int64
 	statScanBytes  int64
 	failedChecks   []failedCheckEntry
@@ -65,6 +67,25 @@ func (l *execLedger) checkShellQuota(n int) error {
 		return fmt.Errorf("shell call quota exceeded (%d + %d > %d max per invocation)", l.shellCalls, n, maxShellCallsPerExec)
 	}
 	l.shellCalls += n
+	return nil
+}
+
+func (l *execLedger) checkNetQuota(n int) error {
+	if n <= 0 {
+		return nil
+	}
+	if l == nil {
+		if n > maxNetCallsPerExec {
+			return fmt.Errorf("net call quota exceeded (0 + %d > %d max per invocation)", n, maxNetCallsPerExec)
+		}
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.netCalls+n > maxNetCallsPerExec {
+		return fmt.Errorf("net call quota exceeded (%d + %d > %d max per invocation)", l.netCalls, n, maxNetCallsPerExec)
+	}
+	l.netCalls += n
 	return nil
 }
 

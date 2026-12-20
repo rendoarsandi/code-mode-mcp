@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -574,5 +575,123 @@ JSON.stringify({ ok: res.ok, status: res.status, data: res.json(), bigTrunc: big
 	})
 	if rAfterOff.Error != "" || rAfterOff.Result != "undefined" {
 		t.Fatalf("expected net unbound after disabling policy, err=%q res=%#v", rAfterOff.Error, rAfterOff.Result)
+	}
+}
+
+func TestNetFetchQuotas(t *testing.T) {
+	dir := t.TempDir()
+	prev := getGlobalNetPolicy()
+	defer setGlobalNetPolicy(prev)
+
+	// Nil ledger handles checkNetQuota safely.
+	var nilLedger *execLedger
+	if err := nilLedger.checkNetQuota(1); err != nil {
+		t.Fatalf("nil checkNetQuota(1) unexpected error: %v", err)
+	}
+	if err := nilLedger.checkNetQuota(maxNetCallsPerExec + 1); err == nil || !strings.Contains(err.Error(), "net call quota exceeded") {
+		t.Fatalf("nil checkNetQuota(max+1) expected quota error, got: %v", err)
+	}
+
+	chunk := []byte(strings.Repeat("a", hardNetMaxBytes))
+	var smallHits, chunkHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/small":
+			smallHits.Add(1)
+			_, _ = w.Write([]byte("ok"))
+		case "/chunk":
+			chunkHits.Add(1)
+			_, _ = w.Write(chunk)
+		case "/redir-evil":
+			http.Redirect(w, r, "https://evil.example/secret", http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	srvURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	setGlobalNetPolicy(&netPolicy{
+		Enabled:             true,
+		AllowHosts:          []string{srvURL.Hostname()},
+		allowPrivateForTest: true,
+	})
+
+	// Sub-check 1: 50 calls to /small in one code_read execution must hit net call quota.
+	rCalls := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `
+for (var i = 0; i < 50; i++) {
+	net.fetch("` + srv.URL + `/small");
+}
+`,
+	})
+	if !strings.Contains(rCalls.Error, "net call quota exceeded") {
+		t.Fatalf("expected net call quota error, got err=%q res=%#v", rCalls.Error, rCalls.Result)
+	}
+	if got := int(smallHits.Load()); got != maxNetCallsPerExec {
+		t.Fatalf("expected exactly %d server hits before quota cutoff, got %d", maxNetCallsPerExec, got)
+	}
+
+	// Failed/errored attempts caught in try/catch still count toward maxNetCallsPerExec.
+	rErrLoop := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `
+var quotaErrors = 0;
+for (var i = 0; i < 50; i++) {
+	try {
+		net.fetch("` + srv.URL + `/redir-evil");
+	} catch (e) {
+		if (String(e).indexOf("net call quota exceeded") >= 0) quotaErrors++;
+	}
+}
+quotaErrors;
+`,
+	})
+	if rErrLoop.Error != "" {
+		t.Fatalf("unexpected rErrLoop error: %s", rErrLoop.Error)
+	}
+	if got, ok := rErrLoop.Result.(int64); !ok || got != int64(50-maxNetCallsPerExec) {
+		t.Fatalf("expected %d quota errors in error loop, got %#v", 50-maxNetCallsPerExec, rErrLoop.Result)
+	}
+
+	// Sub-check 2: 36 x 2 MiB (72 MiB) downloads in one code_read execution must hit 64 MiB read quota.
+	rBytes := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `
+for (var i = 0; i < 36; i++) {
+	net.fetch("` + srv.URL + `/chunk", { maxBytes: 2 * 1024 * 1024 });
+}
+`,
+	})
+	if !strings.Contains(rBytes.Error, "file read byte quota exceeded") {
+		t.Fatalf("expected file read byte quota error, got err=%q res=%#v", rBytes.Error, rBytes.Result)
+	}
+	wantChunks := maxReadBytesPerExec / hardNetMaxBytes
+	if got := int(chunkHits.Load()); got != wantChunks {
+		t.Fatalf("expected exactly %d chunk downloads (64 MiB), got %d", wantChunks, got)
+	}
+
+	// Partial remaining budget: 31 x 2 MiB + 1 MiB leaves 1 MiB remaining; fetching a 2 MiB chunk with maxBytes=2 MiB must fail with read quota error.
+	chunkHits.Store(0)
+	rPartial := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `
+for (var i = 0; i < 31; i++) {
+	net.fetch("` + srv.URL + `/chunk", { maxBytes: 2 * 1024 * 1024 });
+}
+net.fetch("` + srv.URL + `/chunk", { maxBytes: 1024 * 1024 });
+net.fetch("` + srv.URL + `/chunk", { maxBytes: 2 * 1024 * 1024 });
+`,
+	})
+	if !strings.Contains(rPartial.Error, "file read byte quota exceeded") {
+		t.Fatalf("expected file read byte quota error on partial remaining budget, got err=%q res=%#v", rPartial.Error, rPartial.Result)
 	}
 }
