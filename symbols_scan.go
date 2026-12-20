@@ -363,20 +363,6 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 	return opened, delta, parenDelta
 }
 
-func leadingIndent(s string) int {
-	n := 0
-	for i := range len(s) {
-		if s[i] == ' ' {
-			n++
-		} else if s[i] == '\t' {
-			n += 4
-		} else {
-			break
-		}
-	}
-	return n
-}
-
 type lineScan struct {
 	atCode     bool
 	opened     int

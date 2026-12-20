@@ -525,11 +525,6 @@ func (c *globalGitValidationCache) maxFingerprintPaths() int {
 	return c.maxPaths
 }
 
-func (c *globalGitValidationCache) getVerified(key gitValidationCacheKey) ([]gitConfigOverride, bool) {
-	overrides, _, ok := c.getVerifiedWithFingerprint(key)
-	return overrides, ok
-}
-
 func (c *globalGitValidationCache) getVerifiedWithFingerprint(key gitValidationCacheKey) ([]gitConfigOverride, *gitValidationFingerprint, bool) {
 	c.mu.Lock()
 	entry, ok := c.lru.getLocked(key)

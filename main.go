@@ -419,10 +419,6 @@ func decodeRPCJob(line []byte) (rpcJob, bool, error) {
 	return job, false, nil
 }
 
-func handleRPC(req rpcRequest) *rpcResponse {
-	return handleRPCJob(rpcJob{req: req})
-}
-
 func handleRPCJob(job rpcJob) *rpcResponse {
 	req := job.req
 	switch req.Method {

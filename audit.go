@@ -57,7 +57,6 @@ type auditEntry struct {
 type auditLogger struct {
 	mu   sync.Mutex
 	file *os.File
-	path string
 }
 
 var globalAuditLogger atomic.Pointer[auditLogger]
@@ -76,7 +75,7 @@ func openAuditLogger(path string) (*auditLogger, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open audit log %q: %w", clean, err)
 	}
-	return &auditLogger{file: f, path: clean}, nil
+	return &auditLogger{file: f}, nil
 }
 
 func setGlobalAuditLogger(l *auditLogger) *auditLogger {

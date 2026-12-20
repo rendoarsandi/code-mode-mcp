@@ -136,6 +136,20 @@ func legacyLooksLikeMultilineMethod(rel string, lines []string, startIdx int) bo
 	return false
 }
 
+func leadingIndent(s string) int {
+	n := 0
+	for i := range len(s) {
+		if s[i] == ' ' {
+			n++
+		} else if s[i] == '\t' {
+			n += 4
+		} else {
+			break
+		}
+	}
+	return n
+}
+
 func legacyFindBlockEnd(rel string, lines []string, defIdx int, isPy bool) int {
 	endIdx := defIdx
 	if isPy {

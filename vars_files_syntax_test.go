@@ -265,7 +265,7 @@ func TestMCPCodeExecVarsAndFilesViaJSONRPC(t *testing.T) {
 		"code": `fs.write("pkg/b.go", vars.b); print("ok");`,
 	}
 	paramsB, _ := json.Marshal(map[string]any{"name": "code_exec", "arguments": args})
-	resp := handleRPC(rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("1"), Method: "tools/call", Params: paramsB})
+	resp := handleRPCJob(rpcJob{req: rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("1"), Method: "tools/call", Params: paramsB}})
 	if resp == nil || resp.Error != nil {
 		t.Fatalf("unexpected RPC error: %+v", resp)
 	}
@@ -385,7 +385,7 @@ func TestCodeExecFilesRejectsQuotedAndControlCharPaths(t *testing.T) {
 		},
 	}
 	paramsB, _ := json.Marshal(map[string]any{"name": "code_exec", "arguments": args})
-	resp := handleRPC(rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("99"), Method: "tools/call", Params: paramsB})
+	resp := handleRPCJob(rpcJob{req: rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("99"), Method: "tools/call", Params: paramsB}})
 	if resp == nil || resp.Error != nil {
 		t.Fatalf("unexpected RPC error: %+v", resp)
 	}
