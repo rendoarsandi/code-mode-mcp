@@ -764,10 +764,6 @@ func formatSyntaxErrorSnippet(code string, line, col int) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-func formatGojaSyntaxError(code string, err error, lineOffset int, readOnly bool) string {
-	return formatGojaSyntaxErrorForSession(code, err, lineOffset, readOnly, false)
-}
-
 func formatGojaSyntaxErrorForSession(code string, err error, lineOffset int, readOnly, persistent bool) string {
 	errText := err.Error()
 	if line, col, ok := extractSyntaxErrorLocation(err, errText); ok {

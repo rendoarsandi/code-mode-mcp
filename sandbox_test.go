@@ -5624,18 +5624,18 @@ func TestGlobalGitValidationCacheDefensiveCopyLRUAndOverflow(t *testing.T) {
 		c.put(k1, []gitConfigOverride{{key: "k1", value: "v1"}}, mkFP(k1.root))
 		c.put(k2, []gitConfigOverride{{key: "k2", value: "v2"}}, mkFP(k2.root))
 		// Touch k1 so k2 becomes LRU.
-		if _, ok := c.getVerified(k1); !ok {
+		if _, _, ok := c.getVerifiedWithFingerprint(k1); !ok {
 			t.Fatalf("expected k1 cache hit")
 		}
 		c.put(k3, []gitConfigOverride{{key: "k3", value: "v3"}}, mkFP(k3.root))
 
-		if _, ok := c.getVerified(k2); ok {
+		if _, _, ok := c.getVerifiedWithFingerprint(k2); ok {
 			t.Fatalf("expected k2 to be evicted as LRU")
 		}
-		if _, ok := c.getVerified(k1); !ok {
+		if _, _, ok := c.getVerifiedWithFingerprint(k1); !ok {
 			t.Fatalf("expected k1 to remain in cache")
 		}
-		if _, ok := c.getVerified(k3); !ok {
+		if _, _, ok := c.getVerifiedWithFingerprint(k3); !ok {
 			t.Fatalf("expected k3 to remain in cache")
 		}
 	})
