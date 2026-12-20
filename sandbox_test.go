@@ -6573,3 +6573,180 @@ func BenchmarkToJSValue_Strings1000(b *testing.B) {
 		_ = toJSValue(vm, items)
 	}
 }
+
+
+func TestIsGitMetadataPathZeroAllocsAndEdgeCases(t *testing.T) {
+	sep := string(filepath.Separator)
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{path: ".git", want: true},
+		{path: "./.git", want: true},
+		{path: ".git/config", want: true},
+		{path: "./.git/config", want: true},
+		{path: "sub/.git/hooks/pre-commit", want: true},
+		{path: ".GIT/config", want: true},
+		{path: "sub/.GiT/HEAD", want: true},
+		{path: "/tmp/ws/.git/index", want: true},
+		{path: "sub" + sep + ".git/config", want: true},
+		{path: "." + sep + ".GIT" + sep + "config", want: true},
+		{path: "", want: false},
+		{path: ".", want: false},
+		{path: "./", want: false},
+		{path: ".gitignore", want: false},
+		{path: ".github/workflows/ci.yml", want: false},
+		{path: ".gitmodules", want: false},
+		{path: "repo.git/config", want: false},
+		{path: ".git2/config", want: false},
+		{path: "src/git.go", want: false},
+		{path: "/tmp/ws/pkg/file.go", want: false},
+	}
+
+	for _, tc := range cases {
+		if got := isGitMetadataPath(tc.path); got != tc.want {
+			t.Errorf("isGitMetadataPath(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+
+	allocPaths := []string{
+		"/tmp/workspace/internal/pkg/service/handler.go",
+		"sub" + sep + ".GIT/hooks/pre-commit",
+		"./.github/workflows/ci.yml",
+	}
+	for _, p := range allocPaths {
+		allocs := testing.AllocsPerRun(100, func() {
+			_ = isGitMetadataPath(p)
+		})
+		if allocs != 0 {
+			t.Errorf("isGitMetadataPath(%q) allocated %v times per run, want 0", p, allocs)
+		}
+	}
+}
+
+func TestCommitStagedBareGitAndCommonDirRejection(t *testing.T) {
+	t.Run("atomic_bare_repo_layout", func(t *testing.T) {
+		ws := t.TempDir()
+		res := execNoShell(ws, `
+			fs.write("bare/HEAD", "ref: refs/heads/main\n");
+			fs.write("bare/objects/pack/placeholder", "x");
+			fs.write("bare/config", "[core]\n\tbare = true\n");
+		`)
+		if res.Error == "" || !strings.Contains(res.Error, "allowShell=false") {
+			t.Fatalf("expected allowShell=false rejection for bare repo layout, got: %q", res.Error)
+		}
+		for _, rel := range []string{"bare/HEAD", "bare/objects/pack/placeholder", "bare/config"} {
+			if _, err := os.Stat(filepath.Join(ws, rel)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected %s not to be written to disk, stat err=%v", rel, err)
+			}
+		}
+	})
+
+	t.Run("symlink_swap_hides_bare_repo_layout", func(t *testing.T) {
+		ws := t.TempDir()
+		dirA := filepath.Join(ws, "dirA")
+		dirB := filepath.Join(ws, "dirB")
+		mustMkdirAll(t, dirA)
+		mustMkdirAll(t, dirB)
+
+		sb := &sandbox{
+			root:            ws,
+			configuredRoot:  ws,
+			atomic:          true,
+			originals:       make(map[string]origFileSnap),
+			absByRel:        make(map[string]string),
+			committedOnDisk: make(map[string]bool),
+			staged:          make(map[string][]byte),
+		}
+
+		// Stage HEAD in dirA and objects/... in dirB: separate directories pass staging.
+		absA, relA, err := sb.resolvePath("dirA/HEAD")
+		if err != nil {
+			t.Fatalf("resolvePath dirA/HEAD: %v", err)
+		}
+		if err := sb.stageWrite(absA, relA, []byte("ref: refs/heads/main\n")); err != nil {
+			t.Fatalf("stage dirA/HEAD: %v", err)
+		}
+		absB, relB, err := sb.resolvePath("dirB/objects/pack/placeholder")
+		if err != nil {
+			t.Fatalf("resolvePath dirB/objects/pack/placeholder: %v", err)
+		}
+		if err := sb.stageWrite(absB, relB, []byte("x")); err != nil {
+			t.Fatalf("stage dirB/objects/pack/placeholder: %v", err)
+		}
+
+		// Swap dirA to a symlink pointing to dirB before commitStaged runs.
+		if err := os.Remove(dirA); err != nil {
+			t.Fatalf("remove dirA: %v", err)
+		}
+		if err := os.Symlink(dirB, dirA); err != nil {
+			t.Fatalf("symlink dirA -> dirB: %v", err)
+		}
+
+		err = sb.commitStaged()
+		if err == nil || !strings.Contains(err.Error(), "allowShell=false") {
+			t.Fatalf("expected commitStaged to reject symlink-swapped bare repo layout, got: %v", err)
+		}
+		for _, p := range []string{filepath.Join(dirB, "HEAD"), filepath.Join(dirB, "objects", "pack", "placeholder")} {
+			if _, serr := os.Stat(p); !errors.Is(serr, os.ErrNotExist) {
+				t.Fatalf("expected %s not to be written to disk, stat err=%v", p, serr)
+			}
+		}
+	})
+
+	t.Run("commondir_bare_repo_layout", func(t *testing.T) {
+		ws := t.TempDir()
+		mustMkdirAll(t, filepath.Join(ws, "shared", "objects"))
+
+		sb := &sandbox{
+			root:            ws,
+			configuredRoot:  ws,
+			atomic:          true,
+			originals:       make(map[string]origFileSnap),
+			absByRel:        make(map[string]string),
+			committedOnDisk: make(map[string]bool),
+			staged:          make(map[string][]byte),
+		}
+
+		absHead, relHead, err := sb.resolvePath("wt/HEAD")
+		if err != nil {
+			t.Fatalf("resolvePath wt/HEAD: %v", err)
+		}
+		if err := sb.stageWrite(absHead, relHead, []byte("ref: refs/heads/main\n")); err != nil {
+			t.Fatalf("stage wt/HEAD: %v", err)
+		}
+		absCD, relCD, err := sb.resolvePath("wt/commondir")
+		if err != nil {
+			t.Fatalf("resolvePath wt/commondir: %v", err)
+		}
+		err = sb.stageWrite(absCD, relCD, []byte("../shared\n"))
+		if err == nil {
+			err = sb.commitStaged()
+		}
+		if err == nil || !strings.Contains(err.Error(), "allowShell=false") {
+			t.Fatalf("expected allowShell=false rejection for commondir bare layout, got: %v", err)
+		}
+		for _, rel := range []string{"wt/HEAD", "wt/commondir"} {
+			if _, serr := os.Stat(filepath.Join(ws, rel)); !errors.Is(serr, os.ErrNotExist) {
+				t.Fatalf("expected %s not to be written to disk, stat err=%v", rel, serr)
+			}
+		}
+	})
+
+	t.Run("parent_bare_repo_ancestor_walk", func(t *testing.T) {
+		parentBare := t.TempDir()
+		mustWriteFile(t, filepath.Join(parentBare, "HEAD"), "ref: refs/heads/main\n")
+		mustMkdirAll(t, filepath.Join(parentBare, "objects"))
+		ws := filepath.Join(parentBare, "hooks")
+		mustMkdirAll(t, ws)
+
+		res := execNoShell(ws, `fs.write("pre-commit", "#!/bin/sh\necho pwned\n");`)
+		if res.Error == "" || !strings.Contains(res.Error, "allowShell=false") {
+			t.Fatalf("expected ancestor bare repo hook write to be blocked, got: %q", res.Error)
+		}
+		if _, err := os.Stat(filepath.Join(ws, "pre-commit")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected pre-commit not to be written, stat err=%v", err)
+		}
+	})
+}
+
