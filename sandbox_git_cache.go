@@ -789,15 +789,21 @@ func (s *sandbox) invalidateGlobalGitValidationCacheCanonical(canonHintDirs ...s
 }
 
 func (s *sandbox) invalidateCommonDirCacheForPath(path string) (lstatChecked bool, isSymlink bool) {
+	return s.invalidateCommonDirCacheForPathWithHint(path, false)
+}
+
+func (s *sandbox) invalidateCommonDirCacheForPathWithHint(path string, knownRegular bool) (lstatChecked bool, isSymlink bool) {
 	if path == "" {
 		return false, false
 	}
 	if s.commonDirDiskCache == nil && s.workspaceCommonDirs == nil && globalWorkspaceCommonDirs.isEmpty() {
-		return false, false
+		return knownRegular, false
 	}
 	cp := filepath.Clean(path)
 	shouldInvalidate := strings.EqualFold(filepath.Base(cp), "commondir")
-	if !shouldInvalidate {
+	if knownRegular {
+		lstatChecked = true
+	} else if !shouldInvalidate {
 		if info, err := os.Lstat(cp); err == nil {
 			lstatChecked = true
 			if info.Mode()&os.ModeSymlink != 0 {
