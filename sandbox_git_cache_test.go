@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -275,6 +278,155 @@ func TestGlobalGitValidationCacheBareGitMarkerInvalidation(t *testing.T) {
 					t.Fatalf("expected contradicting bare git marker to fail closed to non-cacheable")
 				}
 			})
+		}
+	})
+}
+
+func TestWalkGitDirContainment(t *testing.T) {
+	t.Run("escaping_file_symlink", func(t *testing.T) {
+		outside := t.TempDir()
+		outsideFile := filepath.Join(outside, "secret.txt")
+		mustWriteFile(t, outsideFile, "secret\n")
+
+		ws := t.TempDir()
+		dir := filepath.Join(ws, ".git", "objects", "aa")
+		mustMkdirAll(t, dir)
+		mustWriteFile(t, filepath.Join(dir, "111111"), "obj\n")
+		mustSymlink(t, outsideFile, filepath.Join(dir, "222222"))
+
+		visitedEntries := 0
+		err := walkGitDirContainment(context.Background(), dir, ws, "git objects path", 1, maxGitMetadataWalkDepth, &visitedEntries, maxGitMetadataEntries, map[string]bool{}, nil)
+		if err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+			t.Fatalf("expected escaping symlink error, got: %v", err)
+		}
+	})
+
+	t.Run("escaping_dir_symlink_in_nested_dirs", func(t *testing.T) {
+		outside := t.TempDir()
+		mustWriteFile(t, filepath.Join(outside, "data"), "outside\n")
+
+		ws := t.TempDir()
+		nested := filepath.Join(ws, ".git", "refs", "heads", "feature")
+		mustMkdirAll(t, nested)
+		mustWriteFile(t, filepath.Join(nested, "main"), "abc\n")
+		mustSymlink(t, outside, filepath.Join(nested, "escape-dir"))
+
+		visitedEntries := 0
+		err := walkGitDirContainment(context.Background(), filepath.Join(ws, ".git", "refs"), ws, "git metadata path", 1, maxGitMetadataWalkDepth, &visitedEntries, maxGitMetadataEntries, map[string]bool{}, nil)
+		if err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+			t.Fatalf("expected nested escaping symlink error, got: %v", err)
+		}
+	})
+
+	t.Run("nested_dirs_and_exact_visited_count", func(t *testing.T) {
+		ws := t.TempDir()
+		root := filepath.Join(ws, ".git", "refs")
+		sub := filepath.Join(root, "heads", "nested")
+		mustMkdirAll(t, sub)
+		mustWriteFile(t, filepath.Join(root, "f1"), "1\n")
+		mustWriteFile(t, filepath.Join(root, "heads", "f2"), "2\n")
+		mustWriteFile(t, filepath.Join(sub, "f3"), "3\n")
+		mustSymlink(t, filepath.Join(sub, "f3"), filepath.Join(sub, "link_f3"))
+
+		// Entries under root:
+		//   root: f1 (reg), heads (dir) -> 2
+		//   heads: f2 (reg), nested (dir) -> 2
+		//   nested: f3 (reg), link_f3 (symlink) -> 2
+		// Total = 6 entries (verifies no double-counting on dir or symlink).
+		visitedEntries := 0
+		fp := newGitValidationFingerprint(64)
+		err := walkGitDirContainment(context.Background(), root, ws, "git metadata path", 1, maxGitMetadataWalkDepth, &visitedEntries, 6, map[string]bool{}, fp)
+		if err != nil {
+			t.Fatalf("unexpected error at exact maxEntries=6: %v", err)
+		}
+		if visitedEntries != 6 {
+			t.Fatalf("expected visitedEntries=6, got %d", visitedEntries)
+		}
+		if _, ok := fp.seen[filepath.Clean(filepath.Join(sub, "link_f3"))]; !ok {
+			t.Fatalf("expected symlink to be recorded in validation fingerprint")
+		}
+	})
+
+	t.Run("maxEntries_enforced_for_regular_files", func(t *testing.T) {
+		ws := t.TempDir()
+		dir := filepath.Join(ws, ".git", "objects", "ff")
+		mustMkdirAll(t, dir)
+		for i := range 6 {
+			mustWriteFile(t, filepath.Join(dir, fmt.Sprintf("obj%02d", i)), "x\n")
+		}
+
+		visitedEntries := 0
+		err := walkGitDirContainment(context.Background(), dir, ws, "git objects path", 1, maxGitMetadataWalkDepth, &visitedEntries, 5, map[string]bool{}, nil)
+		if err == nil || !strings.Contains(err.Error(), "entry count exceeds limit (5)") {
+			t.Fatalf("expected maxEntries limit error, got: %v", err)
+		}
+	})
+
+	t.Run("fifo_special_file_handled_without_blocking", func(t *testing.T) {
+		ws := t.TempDir()
+		dir := filepath.Join(ws, ".git", "objects", "ab")
+		mustMkdirAll(t, dir)
+		mustWriteFile(t, filepath.Join(dir, "reg1"), "x\n")
+		fifoPath := filepath.Join(dir, "pipe1")
+		if err := syscall.Mkfifo(fifoPath, 0600); err != nil {
+			t.Skipf("mkfifo not supported: %v", err)
+		}
+
+		var callbackTypes []fs.FileMode
+		visitedEntries := 0
+		if err := scanGitContainmentDirEntries(context.Background(), dir, "git objects path", &visitedEntries, 10, func(name string, knownType fs.FileMode) error {
+			if name == "pipe1" {
+				callbackTypes = append(callbackTypes, knownType)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("scanGitContainmentDirEntries on dir with FIFO failed: %v", err)
+		}
+		if len(callbackTypes) != 1 || callbackTypes[0] != 0 {
+			t.Fatalf("expected FIFO to invoke callback once with knownType=0, got %+v", callbackTypes)
+		}
+
+		visitedEntries = 0
+		done := make(chan error, 1)
+		go func() {
+			done <- walkGitDirContainment(context.Background(), dir, ws, "git objects path", 1, maxGitMetadataWalkDepth, &visitedEntries, 10, map[string]bool{}, nil)
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("walkGitDirContainment on dir with FIFO failed: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("walkGitDirContainment blocked on FIFO")
+		}
+		if visitedEntries != 2 {
+			t.Fatalf("expected visitedEntries=2 (1 regular + 1 FIFO), got %d", visitedEntries)
+		}
+	})
+
+	t.Run("context_cancellation", func(t *testing.T) {
+		ws := t.TempDir()
+		dir := filepath.Join(ws, ".git", "objects", "cd")
+		mustMkdirAll(t, dir)
+		mustWriteFile(t, filepath.Join(dir, "reg1"), "x\n")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		visitedEntries := 0
+		err := walkGitDirContainment(ctx, dir, ws, "git objects path", 1, maxGitMetadataWalkDepth, &visitedEntries, maxGitMetadataEntries, map[string]bool{}, nil)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got: %v", err)
+		}
+	})
+
+	t.Run("missing_dir_ignored", func(t *testing.T) {
+		ws := t.TempDir()
+		missing := filepath.Join(ws, "does-not-exist")
+		visitedEntries := 0
+		err := walkGitDirContainment(context.Background(), missing, ws, "git objects path", 1, maxGitMetadataWalkDepth, &visitedEntries, maxGitMetadataEntries, map[string]bool{}, nil)
+		if err != nil {
+			t.Fatalf("expected nil for missing dir, got: %v", err)
 		}
 	})
 }
