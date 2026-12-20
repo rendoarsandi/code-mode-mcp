@@ -955,3 +955,252 @@ func TestRevertAllPinnedRootRejectsParentSymlinkSwap(t *testing.T) {
 	}
 }
 
+func isOpaqueOutputID(id string) bool {
+	if !strings.HasPrefix(id, "out_") {
+		return false
+	}
+	hexPart := strings.TrimPrefix(id, "out_")
+	if len(hexPart) != 32 {
+		return false
+	}
+	for i := 0; i < len(hexPart); i++ {
+		c := hexPart[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func TestOutputIdCacheScopingAndContainment(t *testing.T) {
+	prevRoot := getConfiguredRoot()
+	prevCwd := getServerDefaultCwd()
+	prevSess := getServerDefaultSession()
+	setConfiguredRoot("")
+	setServerDefaultCwd("")
+	setServerDefaultSession("")
+	t.Cleanup(func() {
+		setConfiguredRoot(prevRoot)
+		setServerDefaultCwd(prevCwd)
+		setServerDefaultSession(prevSess)
+	})
+
+	parent := t.TempDir()
+	allowed := filepath.Join(parent, "allowed")
+	wsA := filepath.Join(allowed, "wsA")
+	wsB := filepath.Join(allowed, "wsB")
+	outside := filepath.Join(parent, "outside")
+	for _, d := range []string{allowed, wsA, wsB, outside} {
+		mustMkdirAll(t, d)
+	}
+	symlinkOutside := filepath.Join(allowed, "link-out")
+	mustSymlink(t, outside, symlinkOutside)
+	symlinkInside := filepath.Join(allowed, "link-wsA")
+	mustSymlink(t, wsA, symlinkInside)
+
+	// 1. Produce truncated output in exec-sess / wsA and verify opaque non-sequential IDs.
+	const canary = "CANARY_OUTPUT_MARKER"
+	produce := func(sessID, cwd string) ExecResult {
+		t.Helper()
+		res := runCodeExec(ExecRequest{
+			ConfiguredRoot: allowed,
+			SessionId:      sessID,
+			Cwd:            cwd,
+			MaxOutByte:     256,
+			Code:           `console.log(Array(25).fill("CANARY_OUTPUT_MARKER").join("\n"));`,
+		})
+		if res.Error != "" {
+			t.Fatalf("produce error: %s", res.Error)
+		}
+		if !res.Truncated || res.OutputId == "" {
+			t.Fatalf("expected truncated output with outputId, got truncated=%v id=%q", res.Truncated, res.OutputId)
+		}
+		return res
+	}
+
+	r1 := produce("exec-sess", wsA)
+	r2 := produce("exec-sess", wsA)
+	if !isOpaqueOutputID(r1.OutputId) || !isOpaqueOutputID(r2.OutputId) {
+		t.Fatalf("expected opaque crypto/rand outputIds (out_<32-hex>), got %q and %q", r1.OutputId, r2.OutputId)
+	}
+	if r1.OutputId == r2.OutputId {
+		t.Fatalf("expected distinct outputIds across calls, got duplicate %q", r1.OutputId)
+	}
+
+	// 2. Cross-session read is blocked even in the same workspace.
+	crossSess := runCodeExec(ExecRequest{
+		ConfiguredRoot: allowed,
+		ReadOnly:       true,
+		SessionId:      "read-sess",
+		Cwd:            wsA,
+		OutputId:       r1.OutputId,
+		OutputOffset:   0,
+	})
+	if crossSess.Error == "" || strings.Contains(crossSess.Stdout, canary) {
+		t.Fatalf("SECURITY FAILURE: cross-session outputId read succeeded: err=%q stdout=%q", crossSess.Error, crossSess.Stdout)
+	}
+
+	// 3. Cross-workspace read in the same session is blocked.
+	crossWS := runCodeExec(ExecRequest{
+		ConfiguredRoot: allowed,
+		ReadOnly:       true,
+		SessionId:      "exec-sess",
+		Cwd:            wsB,
+		OutputId:       r1.OutputId,
+		OutputOffset:   0,
+	})
+	if crossWS.Error == "" || strings.Contains(crossWS.Stdout, canary) {
+		t.Fatalf("SECURITY FAILURE: cross-workspace outputId read succeeded: err=%q stdout=%q", crossWS.Error, crossWS.Stdout)
+	}
+
+	// 4. Outside-root cwd (direct, ../ traversal, and symlink outside) is rejected with containment error.
+	for _, tc := range []struct {
+		name string
+		cwd  string
+	}{
+		{"outside_dir", outside},
+		{"dotdot_traversal", filepath.Join(allowed, "..", "outside")},
+		{"symlink_outside", symlinkOutside},
+	} {
+		outRead := runCodeExec(ExecRequest{
+			ConfiguredRoot: allowed,
+			ReadOnly:       true,
+			SessionId:      "exec-sess",
+			Cwd:            tc.cwd,
+			OutputId:       r1.OutputId,
+			OutputOffset:   0,
+		})
+		if outRead.Error == "" || !strings.Contains(outRead.Error, "escapes configured workspace root") {
+			t.Fatalf("%s: expected containment error, got err=%q stdout=%q", tc.name, outRead.Error, outRead.Stdout)
+		}
+		if strings.Contains(outRead.Stdout, canary) {
+			t.Fatalf("%s: leaked canary in stdout", tc.name)
+		}
+		if outRead.resolvedCwd != "" {
+			t.Fatalf("%s: expected empty resolvedCwd on containment error, got %q", tc.name, outRead.resolvedCwd)
+		}
+	}
+
+	// 5. Same-session, same canonical workspace root (direct and via inside symlink) succeeds.
+	for _, cwd := range []string{wsA, symlinkInside} {
+		okRead := runCodeExec(ExecRequest{
+			ConfiguredRoot: allowed,
+			ReadOnly:       true,
+			SessionId:      "exec-sess",
+			Cwd:            cwd,
+			OutputId:       r1.OutputId,
+			OutputOffset:   0,
+		})
+		if okRead.Error != "" || !strings.Contains(okRead.Stdout, canary) {
+			t.Fatalf("same-session continuation (cwd=%q) failed: err=%q stdout=%q", cwd, okRead.Error, okRead.Stdout)
+		}
+	}
+
+	// 6. Omitting cwd on code_read({ outputId }) resolves via sticky session cwd or -cwd.
+	stickySess := "sticky-output-sess-" + t.Name()
+	prime := runCodeExec(ExecRequest{
+		ConfiguredRoot: allowed,
+		ReadOnly:       true,
+		SessionId:      stickySess,
+		Cwd:            wsA,
+		Code:           `1`,
+	})
+	if prime.Error != "" {
+		t.Fatalf("prime sticky session error: %s", prime.Error)
+	}
+	rSticky := produce(stickySess, wsA)
+	stickyRead := runCodeExec(ExecRequest{
+		ConfiguredRoot: allowed,
+		ReadOnly:       true,
+		SessionId:      stickySess,
+		OutputId:       rSticky.OutputId,
+		OutputOffset:   0,
+	})
+	if stickyRead.Error != "" || !strings.Contains(stickyRead.Stdout, canary) {
+		t.Fatalf("sticky-cwd continuation failed: err=%q stdout=%q", stickyRead.Error, stickyRead.Stdout)
+	}
+
+	rRoot := produce("root-default-sess-"+t.Name(), allowed)
+	rootRead := runCodeExec(ExecRequest{
+		ConfiguredRoot: allowed,
+		ReadOnly:       true,
+		SessionId:      "root-default-sess-" + t.Name(),
+		OutputId:       rRoot.OutputId,
+		OutputOffset:   0,
+	})
+	if rootRead.Error != "" || !strings.Contains(rootRead.Stdout, canary) {
+		t.Fatalf("configured-root default cwd continuation failed: err=%q stdout=%q", rootRead.Error, rootRead.Stdout)
+	}
+
+	// 7. Stateless (empty sessionId) entries match only empty sessionId + same canonical workspace root.
+	rStateless := produce("", wsA)
+	if named := runCodeExec(ExecRequest{
+		ConfiguredRoot: allowed,
+		ReadOnly:       true,
+		SessionId:      "exec-sess",
+		Cwd:            wsA,
+		OutputId:       rStateless.OutputId,
+	}); named.Error == "" || strings.Contains(named.Stdout, canary) {
+		t.Fatalf("named session should not read stateless outputId: err=%q", named.Error)
+	}
+	if otherWS := runCodeExec(ExecRequest{
+		ConfiguredRoot: allowed,
+		ReadOnly:       true,
+		Cwd:            wsB,
+		OutputId:       rStateless.OutputId,
+	}); otherWS.Error == "" || strings.Contains(otherWS.Stdout, canary) {
+		t.Fatalf("stateless call in other workspace should not read outputId: err=%q", otherWS.Error)
+	}
+	if sameStateless := runCodeExec(ExecRequest{
+		ConfiguredRoot: allowed,
+		ReadOnly:       true,
+		Cwd:            wsA,
+		OutputId:       rStateless.OutputId,
+	}); sameStateless.Error != "" || !strings.Contains(sameStateless.Stdout, canary) {
+		t.Fatalf("same stateless workspace continuation failed: err=%q stdout=%q", sameStateless.Error, sameStateless.Stdout)
+	}
+
+	// 8. sh.check outputId is also scoped by session and canonical workspace root.
+	rChk := runCodeExec(ExecRequest{
+		ConfiguredRoot: allowed,
+		SessionId:      "chk-sess-" + t.Name(),
+		Cwd:            wsA,
+		Code:           `sh.check("printf 'CHK_CANARY_SECRET\\n'; exit 2");`,
+	})
+	if rChk.Error != "" {
+		t.Fatalf("sh.check error: %s", rChk.Error)
+	}
+	chkID, _ := rChk.Result.(map[string]any)["outputId"].(string)
+	if !isOpaqueOutputID(chkID) {
+		t.Fatalf("expected opaque sh.check outputId, got %q", chkID)
+	}
+	if badChk := runCodeExec(ExecRequest{
+		ConfiguredRoot: allowed,
+		ReadOnly:       true,
+		SessionId:      "other-sess",
+		Cwd:            wsA,
+		OutputId:       chkID,
+	}); badChk.Error == "" || strings.Contains(badChk.Stdout, "CHK_CANARY_SECRET") {
+		t.Fatalf("cross-session sh.check outputId read should fail: err=%q", badChk.Error)
+	}
+	if badChkWS := runCodeExec(ExecRequest{
+		ConfiguredRoot: allowed,
+		ReadOnly:       true,
+		SessionId:      "chk-sess-" + t.Name(),
+		Cwd:            wsB,
+		OutputId:       chkID,
+	}); badChkWS.Error == "" || strings.Contains(badChkWS.Stdout, "CHK_CANARY_SECRET") {
+		t.Fatalf("cross-workspace sh.check outputId read should fail: err=%q", badChkWS.Error)
+	}
+	if okChk := runCodeExec(ExecRequest{
+		ConfiguredRoot: allowed,
+		ReadOnly:       true,
+		SessionId:      "chk-sess-" + t.Name(),
+		Cwd:            wsA,
+		OutputId:       chkID,
+	}); okChk.Error != "" || !strings.Contains(okChk.Stdout, "CHK_CANARY_SECRET") {
+		t.Fatalf("same-session sh.check outputId continuation failed: err=%q stdout=%q", okChk.Error, okChk.Stdout)
+	}
+}
+
+
