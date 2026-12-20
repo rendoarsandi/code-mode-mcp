@@ -133,12 +133,12 @@ JSON.stringify(session.vars());
 func TestReadManyAndGrepManyParallel(t *testing.T) {
 	dir := t.TempDir()
 	files := map[string]string{
-		"a.go":   "package a\nfunc Alpha() {}\n// CALL Beta()\n",
-		"b.go":   "package b\nfunc Beta() {}\n// CALL Gamma()\n",
-		"c.go":   "package c\nfunc Gamma() {}\n// NOTE Alpha\n",
-		"d.go":   "package d\nfunc Delta() {}\n// line2\n// line3\n// line4\n",
-		"e.go":   "package e\nfunc Epsilon() {}\n// CALL Delta()\n",
-		"f.go":   "package f\nfunc Zeta() {}\n// CALL Epsilon()\n",
+		"a.go":    "package a\nfunc Alpha() {}\n// CALL Beta()\n",
+		"b.go":    "package b\nfunc Beta() {}\n// CALL Gamma()\n",
+		"c.go":    "package c\nfunc Gamma() {}\n// NOTE Alpha\n",
+		"d.go":    "package d\nfunc Delta() {}\n// line2\n// line3\n// line4\n",
+		"e.go":    "package e\nfunc Epsilon() {}\n// CALL Delta()\n",
+		"f.go":    "package f\nfunc Zeta() {}\n// CALL Epsilon()\n",
 		"bin.dat": "abc\x00def",
 	}
 	for name, content := range files {
@@ -460,9 +460,15 @@ func TestNetFetchSecurityAndBehavior(t *testing.T) {
 	}
 
 	// Live httptest server for SSRF guard + allowed local test mode.
-	var sawAuthOnRedirect string
+	var otherHeaders http.Header
+	var srvFinalHeaders http.Header
+	var srvURLStr string
 	otherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sawAuthOnRedirect = r.Header.Get("Authorization")
+		otherHeaders = r.Header.Clone()
+		if r.URL.Path == "/bounce-back" {
+			http.Redirect(w, r, srvURLStr+"/final", http.StatusFound)
+			return
+		}
 		_, _ = w.Write([]byte("other"))
 	}))
 	defer otherSrv.Close()
@@ -479,11 +485,19 @@ func TestNetFetchSecurityAndBehavior(t *testing.T) {
 			http.Redirect(w, r, "https://evil.example/secret", http.StatusFound)
 		case "/redir-other":
 			http.Redirect(w, r, otherSrv.URL+"/x", http.StatusFound)
+		case "/redir-same":
+			http.Redirect(w, r, "/final", http.StatusFound)
+		case "/redir-bounce":
+			http.Redirect(w, r, otherSrv.URL+"/bounce-back", http.StatusFound)
+		case "/final":
+			srvFinalHeaders = r.Header.Clone()
+			_, _ = w.Write([]byte("final"))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	defer srv.Close()
+	srvURLStr = srv.URL
 	srvURL, _ := url.Parse(srv.URL)
 
 	// SSRF dial guard blocks 127.0.0.1 even when host is allowlisted.
@@ -499,7 +513,7 @@ func TestNetFetchSecurityAndBehavior(t *testing.T) {
 
 	// Test-only private-IP bypass on the same host tests full fetch semantics.
 	sid := "net-toggle-" + t.Name()
-	setGlobalNetPolicy(&netPolicy{Enabled: true, AllowHosts: []string{srvURL.Hostname(), otherURL.Hostname()}, allowPrivateForTest: true})
+	setGlobalNetPolicy(&netPolicy{Enabled: true, AllowHosts: []string{srvURL.Hostname(), otherURL.Hostname(), "localhost"}, allowPrivateForTest: true})
 
 	rGet := runCodeExec(ExecRequest{
 		ReadOnly:  true,
@@ -548,21 +562,183 @@ JSON.stringify({ ok: res.ok, status: res.status, data: res.json(), bigTrunc: big
 		t.Fatalf("expected redirect block, got %q", rRedir.Error)
 	}
 
-	// Cross-host redirect strips Authorization and Cookie headers.
+	// Same-origin redirect preserves caller headers.
+	srvFinalHeaders = nil
+	rSameOrig := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `net.fetch("` + srv.URL + `/redir-same", {
+			headers: {
+				"Authorization": "Bearer secret",
+				"Cookie": "sid=abc",
+				"X-API-Key": "k-123",
+				"Proxy-Authorization": "Basic p",
+				"Accept": "text/plain"
+			}
+		}).body`,
+	})
+	if rSameOrig.Error != "" || rSameOrig.Result != "final" {
+		t.Fatalf("expected same-origin redirect to succeed, err=%q res=%#v", rSameOrig.Error, rSameOrig.Result)
+	}
+	if srvFinalHeaders.Get("Authorization") != "Bearer secret" || srvFinalHeaders.Get("Cookie") != "sid=abc" || srvFinalHeaders.Get("X-API-Key") != "k-123" || srvFinalHeaders.Get("Accept") != "text/plain" {
+		t.Fatalf("expected same-origin redirect to keep headers, got %v", srvFinalHeaders)
+	}
+
+	// Cross-port redirect on same host (127.0.0.1:<portA> -> 127.0.0.1:<portB>) strips sensitive headers.
+	otherHeaders = nil
+	rCrossPort := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `net.fetch("` + srv.URL + `/redir-other", {
+			headers: {
+				"Authorization": "Bearer secret",
+				"Cookie": "sid=abc",
+				"Cookie2": "v=1",
+				"X-API-Key": "k-123",
+				"X-Auth-Token": "tok-123",
+				"Proxy-Authorization": "Basic p",
+				"Accept": "text/plain"
+			}
+		}).body`,
+	})
+	if rCrossPort.Error != "" || rCrossPort.Result != "other" {
+		t.Fatalf("expected cross-port redirect to succeed, err=%q res=%#v", rCrossPort.Error, rCrossPort.Result)
+	}
+	for _, h := range []string{"Authorization", "Cookie", "Cookie2", "X-API-Key", "X-Auth-Token", "Proxy-Authorization"} {
+		if got := otherHeaders.Get(h); got != "" {
+			t.Fatalf("expected %s stripped on cross-port redirect, got %q", h, got)
+		}
+	}
+	if got := otherHeaders.Get("Accept"); got != "text/plain" {
+		t.Fatalf("expected non-sensitive Accept header preserved on cross-port redirect, got %q", got)
+	}
+
+	// Cross-host redirect (localhost:<portA> -> 127.0.0.1:<portB>) strips custom auth headers.
+	otherHeaders = nil
+	rCrossHost := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `net.fetch("http://localhost:` + srvURL.Port() + `/redir-other", {
+			headers: {
+				"Authorization": "Bearer secret",
+				"Cookie": "sid=abc",
+				"X-API-Key": "k-123",
+				"Proxy-Authorization": "Basic p"
+			}
+		}).body`,
+	})
+	if rCrossHost.Error != "" || rCrossHost.Result != "other" {
+		t.Fatalf("expected cross-host redirect to succeed, err=%q res=%#v", rCrossHost.Error, rCrossHost.Result)
+	}
+	for _, h := range []string{"Authorization", "Cookie", "X-API-Key", "Proxy-Authorization"} {
+		if got := otherHeaders.Get(h); got != "" {
+			t.Fatalf("expected %s stripped on cross-host redirect, got %q", h, got)
+		}
+	}
+
+	// Multi-hop A -> B -> A redirect must not re-attach stripped credentials when returning to A.
+	srvFinalHeaders = nil
+	rBounce := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `net.fetch("` + srv.URL + `/redir-bounce", {
+			headers: {
+				"Authorization": "Bearer secret",
+				"Cookie": "sid=abc",
+				"X-API-Key": "k-123",
+				"Proxy-Authorization": "Basic p"
+			}
+		}).body`,
+	})
+	if rBounce.Error != "" || rBounce.Result != "final" {
+		t.Fatalf("expected A->B->A redirect to succeed, err=%q res=%#v", rBounce.Error, rBounce.Result)
+	}
+	for _, h := range []string{"Authorization", "Cookie", "X-API-Key", "Proxy-Authorization"} {
+		if got := srvFinalHeaders.Get(h); got != "" {
+			t.Fatalf("expected %s not re-attached on A->B->A redirect, got %q", h, got)
+		}
+	}
+
+	// Origin normalization and CheckRedirect unit checks.
+	mustURL := func(raw string) *url.URL {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("url.Parse(%q): %v", raw, err)
+		}
+		return u
+	}
+	if !sameOrigin(mustURL("https://a.example.com:443/p"), mustURL("https://A.Example.Com./q")) {
+		t.Fatal("expected explicit default HTTPS port and trailing dot to match sameOrigin")
+	}
+	if !sameOrigin(mustURL("http://a.example.com:80/p"), mustURL("http://a.example.com/q")) {
+		t.Fatal("expected explicit default HTTP port to match sameOrigin")
+	}
+	if sameOrigin(mustURL("https://a.example.com/p"), mustURL("http://a.example.com/p")) {
+		t.Fatal("expected different schemes not to match sameOrigin")
+	}
+	if sameOrigin(mustURL("https://a.example.com:8443/p"), mustURL("https://a.example.com/p")) {
+		t.Fatal("expected different ports not to match sameOrigin")
+	}
+
 	redirClient := buildSafeHTTPClient(&netPolicy{Enabled: true, AllowHosts: []string{"a.example.com", "b.example.com"}}, 0)
+
+	// Cross-host redirect strips Authorization, Cookie, Cookie2, X-API-Key, Proxy-Authorization, X-Auth-Token.
 	prevReq, _ := http.NewRequest("GET", "https://a.example.com/start", nil)
 	prevReq.Header.Set("Authorization", "Bearer secret")
 	prevReq.Header.Set("Cookie", "sid=abc")
 	nextReq, _ := http.NewRequest("GET", "https://b.example.com/end", nil)
 	nextReq.Header.Set("Authorization", "Bearer secret")
 	nextReq.Header.Set("Cookie", "sid=abc")
+	nextReq.Header.Set("Cookie2", "v=1")
+	nextReq.Header.Set("X-API-Key", "k-123")
+	nextReq.Header.Set("Proxy-Authorization", "Basic p")
+	nextReq.Header.Set("X-Auth-Token", "tok-123")
+	nextReq.Header.Set("Accept", "application/json")
 	if err := redirClient.CheckRedirect(nextReq, []*http.Request{prevReq}); err != nil {
 		t.Fatalf("expected allowlisted redirect to pass: %v", err)
 	}
-	if nextReq.Header.Get("Authorization") != "" || nextReq.Header.Get("Cookie") != "" {
-		t.Fatalf("expected Authorization/Cookie stripped on cross-host redirect, got %v", nextReq.Header)
+	for _, h := range []string{"Authorization", "Cookie", "Cookie2", "X-API-Key", "Proxy-Authorization", "X-Auth-Token"} {
+		if got := nextReq.Header.Get(h); got != "" {
+			t.Fatalf("expected %s stripped on cross-host redirect, got %q", h, got)
+		}
 	}
-	_ = sawAuthOnRedirect
+	if nextReq.Header.Get("Accept") != "application/json" {
+		t.Fatalf("expected Accept preserved, got %q", nextReq.Header.Get("Accept"))
+	}
+
+	// Same-origin redirect with explicit default port and trailing dot preserves headers.
+	sameNormPrev, _ := http.NewRequest("GET", "https://a.example.com:443/start", nil)
+	sameNormNext, _ := http.NewRequest("GET", "https://a.example.com./next", nil)
+	sameNormNext.Header.Set("Authorization", "Bearer keep")
+	sameNormNext.Header.Set("X-API-Key", "k-keep")
+	if err := redirClient.CheckRedirect(sameNormNext, []*http.Request{sameNormPrev}); err != nil {
+		t.Fatalf("expected normalized same-origin redirect to pass: %v", err)
+	}
+	if sameNormNext.Header.Get("Authorization") != "Bearer keep" || sameNormNext.Header.Get("X-API-Key") != "k-keep" {
+		t.Fatalf("expected normalized same-origin redirect to keep headers, got %v", sameNormNext.Header)
+	}
+
+	// HTTPS -> HTTP downgrade is blocked (single-hop and multi-hop).
+	downNext, _ := http.NewRequest("GET", "http://a.example.com/downgraded", nil)
+	if err := redirClient.CheckRedirect(downNext, []*http.Request{prevReq}); err == nil || !strings.Contains(err.Error(), "downgrade") {
+		t.Fatalf("expected HTTPS->HTTP downgrade error, got %v", err)
+	}
+	httpInit, _ := http.NewRequest("GET", "http://a.example.com/init", nil)
+	httpsMid, _ := http.NewRequest("GET", "https://a.example.com/mid", nil)
+	if err := redirClient.CheckRedirect(downNext, []*http.Request{httpInit, httpsMid}); err == nil || !strings.Contains(err.Error(), "downgrade") {
+		t.Fatalf("expected multi-hop HTTP->HTTPS->HTTP downgrade error, got %v", err)
+	}
+
+	// HTTP -> HTTPS upgrade is allowed but treated as cross-origin (strips sensitive headers).
+	upNext, _ := http.NewRequest("GET", "https://a.example.com/upgraded", nil)
+	upNext.Header.Set("Authorization", "Bearer secret")
+	upNext.Header.Set("X-API-Key", "k-123")
+	if err := redirClient.CheckRedirect(upNext, []*http.Request{httpInit}); err != nil {
+		t.Fatalf("expected HTTP->HTTPS upgrade to pass: %v", err)
+	}
+	if upNext.Header.Get("Authorization") != "" || upNext.Header.Get("X-API-Key") != "" {
+		t.Fatalf("expected sensitive headers stripped on HTTP->HTTPS scheme change, got %v", upNext.Header)
+	}
 
 	// Toggling global net policy off unbinds net in existing persistent session.
 	setGlobalNetPolicy(nil)
