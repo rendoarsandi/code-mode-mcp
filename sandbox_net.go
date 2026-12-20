@@ -118,7 +118,7 @@ func validateFetchURL(rawURL string, policy *netPolicy) (*url.URL, error) {
 	}
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
-		return nil, fmt.Errorf("invalid URL: %w", err)
+		return nil, fmt.Errorf("invalid URL: %w", sanitizeNetError(err))
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return nil, fmt.Errorf("unsupported URL scheme %q (only http/https allowed)", u.Scheme)
@@ -210,6 +210,18 @@ func bindNetAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool) {
 	})
 }
 
+func sanitizeNetError(err error) error {
+	for cur := err; cur != nil; {
+		var urlErr *url.Error
+		if !errors.As(cur, &urlErr) {
+			break
+		}
+		urlErr.URL = sanitizeAuditURL(urlErr.URL)
+		cur = urlErr.Err
+	}
+	return err
+}
+
 func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, call goja.FunctionCall) goja.Value {
 	const sig = "net.fetch(url, opts?)"
 	if len(call.Arguments) < 1 {
@@ -218,7 +230,7 @@ func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, c
 	rawURL := strings.TrimSpace(call.Arguments[0].String())
 	u, err := validateFetchURL(rawURL, policy)
 	if err != nil {
-		panic(vm.NewGoError(err))
+		panic(vm.NewGoError(sanitizeNetError(err)))
 	}
 	method := http.MethodGet
 	headers := make(map[string]string)
@@ -282,7 +294,7 @@ func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, c
 	}
 	httpReq, err := http.NewRequestWithContext(sb.ctx, method, u.String(), bodyReader)
 	if err != nil {
-		panic(vm.NewGoError(err))
+		panic(vm.NewGoError(sanitizeNetError(err)))
 	}
 	for k, v := range headers {
 		httpReq.Header.Set(k, v)
@@ -295,15 +307,29 @@ func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, c
 	t0 := time.Now()
 	resp, err := client.Do(httpReq)
 	if err != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		err = sanitizeNetError(err)
 		dur := time.Since(t0).Milliseconds()
-		sb.recordAuditNetEvent(auditNetEvent{Method: method, URL: u.String(), DurationMs: dur, Error: err.Error()})
+		auditURL := u.String()
+		if resp != nil && resp.Request != nil && resp.Request.URL != nil {
+			auditURL = resp.Request.URL.String()
+		}
+		sb.recordAuditNetEvent(auditNetEvent{Method: method, URL: sanitizeAuditURL(auditURL), DurationMs: dur, Error: err.Error()})
 		panic(vm.NewGoError(err))
 	}
 	defer resp.Body.Close()
+	auditURL := u.String()
+	if resp.Request != nil && resp.Request.URL != nil {
+		auditURL = resp.Request.URL.String()
+	}
+	auditURL = sanitizeAuditURL(auditURL)
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxBytes)+1))
 	if err != nil {
+		err = sanitizeNetError(err)
 		dur := time.Since(t0).Milliseconds()
-		sb.recordAuditNetEvent(auditNetEvent{Method: method, URL: u.String(), Status: resp.StatusCode, DurationMs: dur, Error: err.Error()})
+		sb.recordAuditNetEvent(auditNetEvent{Method: method, URL: auditURL, Status: resp.StatusCode, DurationMs: dur, Error: err.Error()})
 		panic(vm.NewGoError(err))
 	}
 	truncated := len(raw) > maxBytes
@@ -311,7 +337,7 @@ func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, c
 		raw = raw[:maxBytes]
 	}
 	dur := time.Since(t0).Milliseconds()
-	sb.recordAuditNetEvent(auditNetEvent{Method: method, URL: u.String(), Status: resp.StatusCode, Bytes: len(raw), DurationMs: dur})
+	sb.recordAuditNetEvent(auditNetEvent{Method: method, URL: auditURL, Status: resp.StatusCode, Bytes: len(raw), DurationMs: dur})
 
 	respHeaders := make(map[string]string, len(resp.Header))
 	for k, vs := range resp.Header {
