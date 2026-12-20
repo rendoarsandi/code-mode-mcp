@@ -160,6 +160,66 @@ type agyUsagePayload struct {
 	TotalTokens     int `json:"total_tokens"`
 }
 
+type agyDecodedStep struct {
+	AgentResponseDone bool
+	ToolDone          bool
+	StepIndex         int
+	ToolName          string
+	IsMCP             bool
+	MCPServerName     string
+	MCPToolName       string
+	Usage             *agyUsagePayload
+}
+
+type agyStreamDecoder struct {
+	seenTool map[int]bool
+}
+
+func (d *agyStreamDecoder) decodeLine(line []byte) (agyStreamEnvelope, agyDecodedStep, bool) {
+	line = bytes.TrimSpace(line)
+	if len(line) == 0 || line[0] != '{' {
+		return agyStreamEnvelope{}, agyDecodedStep{}, false
+	}
+	var env agyStreamEnvelope
+	if err := json.Unmarshal(line, &env); err != nil {
+		return agyStreamEnvelope{}, agyDecodedStep{}, false
+	}
+	var step agyDecodedStep
+	if su := env.StepUpdate; su != nil {
+		step.StepIndex = su.StepIndex
+		if su.StepType == "agent_response" && su.State == "DONE" {
+			step.AgentResponseDone = true
+			step.Usage = su.Usage
+		}
+		if su.StepType == "tool" && su.State == "DONE" {
+			if d.seenTool == nil {
+				d.seenTool = map[int]bool{}
+			}
+			if !d.seenTool[su.StepIndex] {
+				d.seenTool[su.StepIndex] = true
+				step.ToolDone = true
+				toolName := su.ToolName
+				if toolName == "" && su.ToolInfo != nil {
+					toolName = su.ToolInfo.Name
+				}
+				step.ToolName = toolName
+				if toolName == "call_mcp_tool" {
+					step.IsMCP = true
+					if su.ToolInfo != nil && su.ToolInfo.Parameters != nil {
+						if s, ok := su.ToolInfo.Parameters["ServerName"].(string); ok {
+							step.MCPServerName = s
+						}
+						if t, ok := su.ToolInfo.Parameters["ToolName"].(string); ok {
+							step.MCPToolName = t
+						}
+					}
+				}
+			}
+		}
+	}
+	return env, step, true
+}
+
 var nativeFileToolsDisallowedInPureCodeMode = map[string]bool{
 	"read_file":                  true,
 	"view_file":                  true,
@@ -179,19 +239,15 @@ var nativeFileToolsDisallowedInPureCodeMode = map[string]bool{
 func ParseAgyStreamJSON(raw []byte, arm string) (AgyStreamMetrics, error) {
 	var m AgyStreamMetrics
 	var stepInput, stepCache, stepOutput, stepThinking, stepTotal int
-	seenToolStep := map[int]bool{}
+	var decoder agyStreamDecoder
 
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
 	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
 	parsedAny := false
 
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "{") {
-			continue
-		}
-		var env agyStreamEnvelope
-		if err := json.Unmarshal([]byte(line), &env); err != nil {
+		env, step, ok := decoder.decodeLine(scanner.Bytes())
+		if !ok {
 			continue
 		}
 		parsedAny = true
@@ -201,59 +257,40 @@ func ParseAgyStreamJSON(raw []byte, arm string) (AgyStreamMetrics, error) {
 		if env.Init != nil && env.Init.Model != "" {
 			m.ReportedModel = env.Init.Model
 		}
-		if su := env.StepUpdate; su != nil {
-			if su.ConversationID != "" && m.ConversationID == "" {
-				m.ConversationID = su.ConversationID
+		if su := env.StepUpdate; su != nil && su.ConversationID != "" && m.ConversationID == "" {
+			m.ConversationID = su.ConversationID
+		}
+		if step.AgentResponseDone {
+			m.LLMSteps++
+			if step.Usage != nil {
+				stepInput += step.Usage.InputTokens
+				stepCache += step.Usage.CacheReadTokens
+				stepOutput += step.Usage.OutputTokens
+				stepThinking += step.Usage.ThinkingTokens
+				stepTotal += step.Usage.TotalTokens
 			}
-			if su.StepType == "agent_response" && su.State == "DONE" {
-				m.LLMSteps++
-				if su.Usage != nil {
-					stepInput += su.Usage.InputTokens
-					stepCache += su.Usage.CacheReadTokens
-					stepOutput += su.Usage.OutputTokens
-					stepThinking += su.Usage.ThinkingTokens
-					stepTotal += su.Usage.TotalTokens
-				}
-			}
-			if su.StepType == "tool" && su.State == "DONE" && !seenToolStep[su.StepIndex] {
-				seenToolStep[su.StepIndex] = true
-				m.ToolCalls++
-
-				toolName := su.ToolName
-				if toolName == "" && su.ToolInfo != nil {
-					toolName = su.ToolInfo.Name
-				}
-
-				if toolName == "call_mcp_tool" {
-					serverName := ""
-					mcpTool := ""
-					if su.ToolInfo != nil && su.ToolInfo.Parameters != nil {
-						if s, ok := su.ToolInfo.Parameters["ServerName"].(string); ok {
-							serverName = s
-						}
-						if t, ok := su.ToolInfo.Parameters["ToolName"].(string); ok {
-							mcpTool = t
-						}
-					}
-					label := "mcp:" + serverName + "/" + mcpTool
-					m.ToolNames = append(m.ToolNames, label)
-					if serverName == "code-mode" || mcpTool == "code_read" || mcpTool == "code_exec" || mcpTool == "code_api" {
-						m.CodeModeToolCalls++
-						if arm == "native" {
-							m.ArmViolations = append(m.ArmViolations, fmt.Sprintf("step %d called %s in native arm", su.StepIndex, label))
-						}
-					} else {
-						m.OtherMCPToolCalls++
-						if arm == "native" {
-							m.ArmViolations = append(m.ArmViolations, fmt.Sprintf("step %d called %s in native arm", su.StepIndex, label))
-						}
+		}
+		if step.ToolDone {
+			m.ToolCalls++
+			if step.IsMCP {
+				label := "mcp:" + step.MCPServerName + "/" + step.MCPToolName
+				m.ToolNames = append(m.ToolNames, label)
+				if step.MCPServerName == "code-mode" || step.MCPToolName == "code_read" || step.MCPToolName == "code_exec" || step.MCPToolName == "code_api" {
+					m.CodeModeToolCalls++
+					if arm == "native" {
+						m.ArmViolations = append(m.ArmViolations, fmt.Sprintf("step %d called %s in native arm", step.StepIndex, label))
 					}
 				} else {
-					m.NativeToolCalls++
-					m.ToolNames = append(m.ToolNames, toolName)
-					if arm == "codemode" && nativeFileToolsDisallowedInPureCodeMode[toolName] {
-						m.ArmViolations = append(m.ArmViolations, fmt.Sprintf("step %d called native tool %s in codemode arm", su.StepIndex, toolName))
+					m.OtherMCPToolCalls++
+					if arm == "native" {
+						m.ArmViolations = append(m.ArmViolations, fmt.Sprintf("step %d called %s in native arm", step.StepIndex, label))
 					}
+				}
+			} else {
+				m.NativeToolCalls++
+				m.ToolNames = append(m.ToolNames, step.ToolName)
+				if arm == "codemode" && nativeFileToolsDisallowedInPureCodeMode[step.ToolName] {
+					m.ArmViolations = append(m.ArmViolations, fmt.Sprintf("step %d called native tool %s in codemode arm", step.StepIndex, step.ToolName))
 				}
 			}
 		}
@@ -597,7 +634,7 @@ type streamProgressTee struct {
 	started  time.Time
 	partial  []byte
 	steps    int
-	seenTool map[int]bool
+	decoder  agyStreamDecoder
 }
 
 func (w *streamProgressTee) Write(p []byte) (int, error) {
@@ -616,36 +653,23 @@ func (w *streamProgressTee) Write(p []byte) (int, error) {
 }
 
 func (w *streamProgressTee) emitLine(line []byte) {
-	if len(line) == 0 || line[0] != '{' || w.progress == nil {
+	if w.progress == nil {
 		return
 	}
-	var env agyStreamEnvelope
-	if err := json.Unmarshal(line, &env); err != nil {
+	_, step, ok := w.decoder.decodeLine(line)
+	if !ok {
 		return
 	}
 	elapsed := time.Since(w.started).Seconds()
-	if su := env.StepUpdate; su != nil {
-		if su.StepType == "agent_response" && su.State == "DONE" {
-			w.steps++
-			fmt.Fprintf(w.progress, "%s step=%d done (%.1fs)\n", w.prefix, w.steps, elapsed)
+	if step.AgentResponseDone {
+		w.steps++
+		fmt.Fprintf(w.progress, "%s step=%d done (%.1fs)\n", w.prefix, w.steps, elapsed)
+	}
+	if step.ToolDone {
+		name := step.ToolName
+		if step.IsMCP && step.MCPToolName != "" {
+			name = "mcp:" + step.MCPToolName
 		}
-		if su.StepType == "tool" && su.State == "DONE" {
-			if w.seenTool == nil {
-				w.seenTool = map[int]bool{}
-			}
-			if !w.seenTool[su.StepIndex] {
-				w.seenTool[su.StepIndex] = true
-				name := su.ToolName
-				if name == "" && su.ToolInfo != nil {
-					name = su.ToolInfo.Name
-				}
-				if name == "call_mcp_tool" && su.ToolInfo != nil && su.ToolInfo.Parameters != nil {
-					if mt, ok := su.ToolInfo.Parameters["ToolName"].(string); ok && mt != "" {
-						name = "mcp:" + mt
-					}
-				}
-				fmt.Fprintf(w.progress, "%s tool=%s (%.1fs)\n", w.prefix, name, elapsed)
-			}
-		}
+		fmt.Fprintf(w.progress, "%s tool=%s (%.1fs)\n", w.prefix, name, elapsed)
 	}
 }

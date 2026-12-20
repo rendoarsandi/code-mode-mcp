@@ -118,7 +118,7 @@ func scanGoEscape(src string, i int, quote byte) (int, bool) {
 			return i, false
 		}
 		var v uint32
-		for j := 0; j < 3; j++ {
+		for j := range 3 {
 			d := src[i+j]
 			if d < '0' || d > '7' {
 				return i, false
@@ -146,7 +146,7 @@ func scanGoEscape(src string, i int, quote byte) (int, bool) {
 			return i, false
 		}
 		var v uint32
-		for j := 0; j < digits; j++ {
+		for j := range digits {
 			d := hexDigitVal(src[i+1+j])
 			if d < 0 {
 				return i, false

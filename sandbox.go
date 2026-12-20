@@ -406,9 +406,15 @@ func parseRegexArg(vm *goja.Runtime, arg0 goja.Value, fnSig string) (string, *re
 }
 
 func toJSArrayWithProps[T any](vm *goja.Runtime, items []T, props map[string]any) goja.Value {
-	arr := vm.NewArray()
-	for i, item := range items {
-		_ = arr.Set(fmt.Sprintf("%d", i), vm.ToValue(item))
+	var arr *goja.Object
+	if len(items) == 0 {
+		arr = vm.NewArray()
+	} else {
+		vals := make([]any, len(items))
+		for i, item := range items {
+			vals[i] = item
+		}
+		arr = vm.NewArray(vals...)
 	}
 	for k, v := range props {
 		_ = arr.DefineDataProperty(k, vm.ToValue(v), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
@@ -532,6 +538,41 @@ func parseSearchCallOpts(vm *goja.Runtime, ctx context.Context, args []goja.Valu
 	return res
 }
 
+func (sb *sandbox) readEntryForScan(entry walkedFile, scratch []byte, skippedLarge *atomic.Int64) ([]byte, []byte, bool, error) {
+	abs := entry.abs
+	if !entry.verified || abs == "" {
+		var err error
+		abs, _, err = sb.resolvePath(entry.rel)
+		if err != nil {
+			return nil, scratch, false, nil
+		}
+	}
+	if stagedData, ok := sb.staged[abs]; ok {
+		if int64(len(stagedData)) > maxScanFileBytes {
+			skippedLarge.Add(1)
+			return nil, scratch, false, nil
+		}
+		if bytes.IndexByte(stagedData, 0) != -1 {
+			return nil, scratch, false, nil
+		}
+		return stagedData, scratch, true, nil
+	}
+	data, _, isBinary, err := sb.readDiskFileForScanInto(abs, scratch, maxScanFileBytes)
+	scratch = data
+	if err != nil {
+		if errors.Is(err, errFileTooLarge) {
+			skippedLarge.Add(1)
+		} else if errors.Is(err, errReadQuotaExceeded) {
+			return nil, scratch, false, err
+		}
+		return nil, scratch, false, nil
+	}
+	if isBinary {
+		return nil, scratch, false, nil
+	}
+	return data, scratch, true, nil
+}
+
 func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn func(idx int, rel string, data []byte) int) (int, error) {
 	if len(entries) == 0 {
 		return 0, nil
@@ -539,44 +580,29 @@ func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn fu
 
 	var skippedLarge atomic.Int64
 	err := runParallelScan(sb.ctx, len(entries), maxCount, func(idx int, scratch []byte) (int, []byte, error) {
-		entry := entries[idx]
-		abs := entry.abs
-		if !entry.verified || abs == "" {
-			var err error
-			abs, _, err = sb.resolvePath(entry.rel)
-			if err != nil {
-				return 0, scratch, nil
-			}
+		data, nextScratch, ok, stopErr := sb.readEntryForScan(entries[idx], scratch, &skippedLarge)
+		if !ok || stopErr != nil {
+			return 0, nextScratch, stopErr
 		}
-		var data []byte
-		if stagedData, ok := sb.staged[abs]; ok {
-			if int64(len(stagedData)) > maxScanFileBytes {
-				skippedLarge.Add(1)
-				return 0, scratch, nil
-			}
-			if bytes.IndexByte(stagedData, 0) != -1 {
-				return 0, scratch, nil
-			}
-			data = stagedData
-		} else {
-			var isBinary bool
-			var err error
-			data, _, isBinary, err = sb.readDiskFileForScanInto(abs, scratch, maxScanFileBytes)
-			scratch = data
-			if err != nil {
-				if errors.Is(err, errFileTooLarge) {
-					skippedLarge.Add(1)
-				} else if errors.Is(err, errReadQuotaExceeded) {
-					return 0, scratch, err
-				}
-				return 0, scratch, nil
-			}
-			if isBinary {
-				return 0, scratch, nil
-			}
-		}
-		return fn(idx, entry.rel, data), scratch, nil
+		return fn(idx, entries[idx].rel, data), nextScratch, nil
 	})
+	return int(skippedLarge.Load()), err
+}
+
+func (sb *sandbox) scanEntriesParallelUntil(entries []walkedFile, fn func(idx int, rel string, data []byte), onWaveComplete func(start, end int) bool) (int, error) {
+	if len(entries) == 0 {
+		return 0, nil
+	}
+
+	var skippedLarge atomic.Int64
+	err := runParallelScanUntil(sb.ctx, len(entries), func(idx int, scratch []byte) ([]byte, error) {
+		data, nextScratch, ok, stopErr := sb.readEntryForScan(entries[idx], scratch, &skippedLarge)
+		if !ok || stopErr != nil {
+			return nextScratch, stopErr
+		}
+		fn(idx, entries[idx].rel, data)
+		return nextScratch, nil
+	}, onWaveComplete)
 	return int(skippedLarge.Load()), err
 }
 
@@ -649,17 +675,23 @@ func toJSValue(vm *goja.Runtime, v any) goja.Value {
 		}
 		return obj
 	case []any:
-		arr := vm.NewArray()
-		for i, item := range x {
-			_ = arr.Set(strconv.Itoa(i), toJSValue(vm, item))
+		if len(x) == 0 {
+			return vm.NewArray()
 		}
-		return arr
+		vals := make([]any, len(x))
+		for i, item := range x {
+			vals[i] = toJSValue(vm, item)
+		}
+		return vm.NewArray(vals...)
 	case []string:
-		arr := vm.NewArray()
-		for i, item := range x {
-			_ = arr.Set(strconv.Itoa(i), item)
+		if len(x) == 0 {
+			return vm.NewArray()
 		}
-		return arr
+		vals := make([]any, len(x))
+		for i, item := range x {
+			vals[i] = item
+		}
+		return vm.NewArray(vals...)
 	default:
 		return vm.ToValue(v)
 	}
@@ -764,10 +796,6 @@ func formatSyntaxErrorSnippet(code string, line, col int) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-func formatGojaSyntaxError(code string, err error, lineOffset int, readOnly bool) string {
-	return formatGojaSyntaxErrorForSession(code, err, lineOffset, readOnly, false)
-}
-
 func formatGojaSyntaxErrorForSession(code string, err error, lineOffset int, readOnly, persistent bool) string {
 	errText := err.Error()
 	if line, col, ok := extractSyntaxErrorLocation(err, errText); ok {
@@ -797,10 +825,11 @@ type execConfig struct {
 	maxOut        int
 	maxOutClamped bool
 	timeoutMs     int
-	allowShell bool
-	atomic     bool
-	hasCode    bool
-	sessionID  string
+	allowShell    bool
+	atomic        bool
+	hasCode       bool
+	hasOutputID   bool
+	sessionID     string
 }
 
 func prepareExecConfig(req ExecRequest, start time.Time) (execConfig, *ExecResult) {
@@ -811,11 +840,7 @@ func prepareExecConfig(req ExecRequest, start time.Time) (execConfig, *ExecResul
 	maxOutClamped := maxOut > maxOutByteLimit
 	maxOut = min(maxOut, maxOutByteLimit)
 
-	// Fast-path continuation read from in-memory output cache without re-executing a script.
-	if strings.TrimSpace(req.OutputId) != "" {
-		res := serveCachedOutput(req, maxOut, start)
-		return execConfig{}, &res
-	}
+	hasOutputID := strings.TrimSpace(req.OutputId) != ""
 
 	if req.ReadOnly && len(req.Files) > 0 {
 		res := ExecResult{Error: "files parameter is disabled in read-only mode (code_read)", DurationMs: 0, maxOut: maxOut}
@@ -823,7 +848,7 @@ func prepareExecConfig(req ExecRequest, start time.Time) (execConfig, *ExecResul
 	}
 
 	hasCode := strings.TrimSpace(req.Code) != ""
-	if !hasCode && len(req.Files) == 0 {
+	if !hasOutputID && !hasCode && len(req.Files) == 0 {
 		msg := "code or files is required (or pass outputId to read a cached chunk)"
 		if req.ReadOnly {
 			msg = "code is required (or pass outputId to read a cached chunk)"
@@ -854,23 +879,24 @@ func prepareExecConfig(req ExecRequest, start time.Time) (execConfig, *ExecResul
 	return execConfig{
 		maxOut:        maxOut,
 		maxOutClamped: maxOutClamped,
-		timeoutMs:  timeoutMs,
-		allowShell: allowShell,
-		atomic:     atomic,
-		hasCode:    hasCode,
-		sessionID:  resolveEffectiveSessionID(req.SessionId),
+		timeoutMs:     timeoutMs,
+		allowShell:    allowShell,
+		atomic:        atomic,
+		hasCode:       hasCode,
+		hasOutputID:   hasOutputID,
+		sessionID:     resolveEffectiveSessionID(req.SessionId),
 	}, nil
 }
 
-func resolveExecWorkspaceRoot(req ExecRequest, sess *vmSession) (string, string, error) {
+func resolveExecWorkspaceRoot(req ExecRequest, stickyCwd string) (string, string, error) {
 	configuredRoot, err := resolveActiveConfiguredRoot(req)
 	if err != nil {
 		return "", "", fmt.Errorf("invalid configured workspace root: %v", err)
 	}
 
 	root := strings.TrimSpace(req.Cwd)
-	if root == "" && sess != nil && sess.cwd != "" {
-		root = sess.cwd
+	if root == "" && stickyCwd != "" {
+		root = stickyCwd
 	}
 	if root == "" {
 		root = strings.TrimSpace(req.FallbackCwd)
@@ -899,7 +925,7 @@ func resolveExecWorkspaceRoot(req ExecRequest, sess *vmSession) (string, string,
 func prepareExecSessionVM(sess *vmSession, configuredRoot, absRoot string) (*goja.Runtime, *scratchConsole, *sandboxHolder) {
 	if sess != nil {
 		if configuredRoot == "" || safepath.IsWithinRoot(configuredRoot, absRoot) {
-			sess.cwd = absRoot
+			sess.setCwd(absRoot)
 		}
 		sess.lastUsed = time.Now()
 		sess.evalCount++
@@ -1053,7 +1079,7 @@ func finalizeExecResult(sb *sandbox, code string, val goja.Value, runErr error, 
 	stdout, truncated, totalBytes, shownBytes, nextOffset, fullText := sb.out.Render()
 	outputId := ""
 	if truncated && fullText != "" {
-		outputId = globalOutputCache.put(fullText)
+		outputId = globalOutputCache.put(fullText, cfg.sessionID, sb.root)
 	}
 	failedChecks := sb.ledger.formatFailedChecks()
 	var runningJobs []JobSummary
@@ -1114,14 +1140,29 @@ func runCodeExec(req ExecRequest) ExecResult {
 		return *early
 	}
 
+	if cfg.hasOutputID {
+		stickyCwd := globalSessionPool.peekCwd(cfg.sessionID, req.ReadOnly)
+		absRoot, _, err := resolveExecWorkspaceRoot(req, stickyCwd)
+		if err != nil {
+			res := ExecResult{SessionId: cfg.sessionID, DurationMs: time.Since(start).Milliseconds(), Error: err.Error(), maxOut: cfg.maxOut}
+			writeAuditRecord(req, cfg, nil, res)
+			return res
+		}
+		res := serveCachedOutput(req, cfg, absRoot, start)
+		writeAuditRecord(req, cfg, nil, res)
+		return res
+	}
+
 	var sess *vmSession
+	var stickyCwd string
 	if cfg.sessionID != "" {
 		sess = globalSessionPool.acquire(cfg.sessionID, req.ReadOnly, req.ResetSession)
 		sess.mu.Lock()
 		defer sess.mu.Unlock()
+		stickyCwd = sess.cwd
 	}
 
-	absRoot, configuredRoot, err := resolveExecWorkspaceRoot(req, sess)
+	absRoot, configuredRoot, err := resolveExecWorkspaceRoot(req, stickyCwd)
 	if err != nil {
 		res := ExecResult{SessionId: cfg.sessionID, DurationMs: time.Since(start).Milliseconds(), Error: err.Error(), maxOut: cfg.maxOut}
 		writeAuditRecord(req, cfg, nil, res)

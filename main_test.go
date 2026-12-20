@@ -632,7 +632,7 @@ func TestHeadTailTruncationOutputCursorOutBudgetAndResultBound(t *testing.T) {
 	}
 
 	// 2. Continue reading dropped bytes via code_read({ outputId, outputOffset }) without re-running script!
-	input := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_read","arguments":{"outputId":` + mustJSON(res.OutputId) + `,"outputOffset":` + mustJSON(res.NextOffset) + `,"maxOutputBytes":1000}}}` + "\n"
+	input := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_read","arguments":{"cwd":` + mustJSON(tmp) + `,"outputId":` + mustJSON(res.OutputId) + `,"outputOffset":` + mustJSON(res.NextOffset) + `,"maxOutputBytes":1000}}}` + "\n"
 	var rpcOut bytes.Buffer
 	if err := serveStdio(strings.NewReader(input), &rpcOut); err != nil {
 		t.Fatal(err)
@@ -1274,5 +1274,197 @@ func TestFormatExecResultTruncatedStdoutDoesNotSpillResult(t *testing.T) {
 	})
 	if !strings.Contains(emptyHuge, "[result truncated:") || len(emptyHuge) > maxOutByteLimit {
 		t.Fatalf("expected empty-stdout huge result truncated within %d bytes, got len=%d", maxOutByteLimit, len(emptyHuge))
+	}
+}
+
+func TestFormatExecResultSections(t *testing.T) {
+	t.Run("truncation_notice_variants", func(t *testing.T) {
+		withNextOffsetAndClamp := formatExecResult(ExecResult{
+			Stdout:        "hello\n",
+			Truncated:     true,
+			TotalBytes:    200,
+			ShownBytes:    50,
+			OutputId:      "out_1",
+			NextOffset:    50,
+			maxOutClamped: true,
+			DurationMs:    3,
+		})
+		wantClamp := "hello\n" +
+			"[truncated: showed 50/200 bytes (150 dropped) | maxOutputBytes capped at 9600 | outputId=out_1 nextOffset=50 — call code_read({ outputId: \"out_1\", outputOffset: 50 }) to continue; next time split >8KB full reads into parallel code_read calls in one turn]\n" +
+			"[3ms]"
+		if withNextOffsetAndClamp != wantClamp {
+			t.Fatalf("unexpected clamped truncation output:\ngot:  %q\nwant: %q", withNextOffsetAndClamp, wantClamp)
+		}
+
+		withOutputIDOnly := formatExecResult(ExecResult{
+			Stdout:     "abcd",
+			Truncated:  true,
+			TotalBytes: 100,
+			ShownBytes: 0, // falls back to len(Stdout) == 4
+			OutputId:   "out_2",
+			NextOffset: 0,
+			DurationMs: 4,
+		})
+		wantIDOnly := "abcd\n" +
+			"[truncated: showed 4/100 bytes (96 dropped) | outputId=out_2 — call code_read({ outputId: \"out_2\", outputOffset: 0 }) to read more, or use fs.readSmart / fs.symbols / fs.readFn / fs.readLines(path, start, end)]\n" +
+			"[4ms]"
+		if withOutputIDOnly != wantIDOnly {
+			t.Fatalf("unexpected outputId-only truncation output:\ngot:  %q\nwant: %q", withOutputIDOnly, wantIDOnly)
+		}
+
+		withoutOutputID := formatExecResult(ExecResult{
+			Stdout:     "xy",
+			Truncated:  true,
+			TotalBytes: 20,
+			ShownBytes: 2,
+			DurationMs: 5,
+		})
+		wantNoID := "xy\n" +
+			"[truncated: showed 2/20 bytes (18 dropped) — narrow output, or use fs.readSmart / fs.symbols / fs.readFn / fs.readLines(path, start, end)]\n" +
+			"[5ms]"
+		if withoutOutputID != wantNoID {
+			t.Fatalf("unexpected no-outputId truncation output:\ngot:  %q\nwant: %q", withoutOutputID, wantNoID)
+		}
+	})
+
+	t.Run("diagnostics_and_metadata_footer", func(t *testing.T) {
+		got := formatExecResult(ExecResult{
+			Stdout:         "ok\n\n",
+			Result:         map[string]any{"a": 1},
+			Diffs:          []string{"--- a.go\n+++ a.go\n+line\n\n"},
+			SyntaxWarnings: []string{"a.go:1: syntax error"},
+			FailedChecks:   []string{"go test ./... (exit 1)"},
+			RunningJobs: []JobSummary{
+				{ID: 7, Cmd: "sleep 5", ElapsedMs: 120},
+			},
+			SessionId:   "sess-1",
+			DryRun:      true,
+			RolledBack:  true,
+			EditedFiles: []string{"a.go", "b.go"},
+			DurationMs:  42,
+		})
+		want := strings.Join([]string{
+			"ok",
+			`=> {"a":1}`,
+			"--- diffs ---",
+			"--- a.go",
+			"+++ a.go",
+			"+line",
+			"[SYNTAX WARNINGS (1) — fix before running tests:]",
+			"  - a.go:1: syntax error",
+			"[FAILED CHECKS (1) — do NOT ignore:]",
+			"  - go test ./... (exit 1)",
+			`[running jobs: #7 "sleep 5" (120ms)]`,
+			"[42ms | session=sess-1 | dryRun=true | rolledBack=true | edited=a.go,b.go]",
+		}, "\n")
+		if got != want {
+			t.Fatalf("unexpected diagnostics/meta output:\ngot:\n%s\nwant:\n%s", got, want)
+		}
+	})
+
+	t.Run("error_rollback_summary_and_list_hint", func(t *testing.T) {
+		steps := []string{"s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10"}
+		rolledBack := formatExecResult(ExecResult{
+			CompletedBeforeError: steps,
+			RolledBack:           true,
+			Error:                "TypeError: Object has no member 'list'\n",
+			DurationMs:           9,
+		})
+		wantRolledBack := strings.Join([]string{
+			"[rolled back before error (no files changed): s1, s2, s3, s4, s5, s6, s7, s8 (+2 more)]",
+			"--- error ---",
+			"TypeError: Object has no member 'list'",
+			"[hint: use fs.glob(pattern, { ignore? }) to list files]",
+			"[9ms | rolledBack=true]",
+		}, "\n")
+		if rolledBack != wantRolledBack {
+			t.Fatalf("unexpected rolled-back error output:\ngot:\n%s\nwant:\n%s", rolledBack, wantRolledBack)
+		}
+
+		completed := formatExecResult(ExecResult{
+			CompletedBeforeError: []string{"edit a.go", "edit b.go"},
+			RolledBack:           false,
+			Error:                "boom",
+			DurationMs:           11,
+		})
+		wantCompleted := strings.Join([]string{
+			"[completed before error: edit a.go, edit b.go]",
+			"--- error ---",
+			"boom",
+			"[11ms]",
+		}, "\n")
+		if completed != wantCompleted {
+			t.Fatalf("unexpected completed-before-error output:\ngot:\n%s\nwant:\n%s", completed, wantCompleted)
+		}
+	})
+}
+
+func TestHandleCodeToolCallReadOnlyIsolation(t *testing.T) {
+	setConfiguredRoot("")
+	setServerDefaultCwd("")
+	setServerReadDefaultCwd("")
+	t.Cleanup(func() {
+		setConfiguredRoot("")
+		setServerDefaultCwd("")
+		setServerReadDefaultCwd("")
+	})
+
+	dirExec := t.TempDir()
+	dirRead := t.TempDir()
+	mustWriteFile(t, filepath.Join(dirExec, "file.txt"), "exec-dir")
+	mustWriteFile(t, filepath.Join(dirRead, "file.txt"), "read-dir")
+
+	// Invalid JSON arguments return JSON-RPC -32602.
+	badResp := handleCodeToolCall(json.RawMessage(`1`), json.RawMessage(`{bad`), true)
+	if badResp == nil || badResp.Error == nil || badResp.Error.Code != -32602 || !strings.Contains(badResp.Error.Message, "invalid arguments:") {
+		t.Fatalf("expected -32602 invalid arguments error, got: %#v", badResp)
+	}
+
+	// Set sticky exec CWD via code_exec.
+	execResp := handleCodeToolCall(json.RawMessage(`2`), json.RawMessage(`{"cwd":`+mustJSON(dirExec)+`,"code":"fs.read('file.txt')"}`), false)
+	if execResp == nil || execResp.Error != nil {
+		t.Fatalf("expected code_exec success, got: %#v", execResp)
+	}
+	execResMap := execResp.Result.(map[string]any)
+	if execResMap["isError"] != false {
+		t.Fatalf("expected isError=false for code_exec, got: %#v", execResMap)
+	}
+
+	// Caller-supplied dryRun=true and allowShell=true must be overwritten for code_read,
+	// and code_read cwd must not overwrite serverDefaultCwd.
+	readResp := handleCodeToolCall(
+		json.RawMessage(`3`),
+		json.RawMessage(`{"cwd":`+mustJSON(dirRead)+`,"dryRun":true,"allowShell":true,"code":"({ file: fs.read('file.txt'), hasSh: typeof sh !== 'undefined', hasWrite: typeof fs.write !== 'undefined' })"}`),
+		true,
+	)
+	if readResp == nil || readResp.Error != nil {
+		t.Fatalf("expected code_read success, got: %#v", readResp)
+	}
+	readResMap := readResp.Result.(map[string]any)
+	if readResMap["isError"] != false {
+		t.Fatalf("expected isError=false for code_read, got: %#v", readResMap)
+	}
+	text := readResMap["content"].([]map[string]any)[0]["text"].(string)
+	if !strings.Contains(text, `"file":"read-dir"`) || !strings.Contains(text, `"hasSh":false`) || !strings.Contains(text, `"hasWrite":false`) {
+		t.Fatalf("expected read-only bindings without sh/write, got: %s", text)
+	}
+	if strings.Contains(text, "dryRun=true") {
+		t.Fatalf("expected code_read to overwrite caller dryRun=true, got: %s", text)
+	}
+
+	// Verify serverDefaultCwd remained dirExec while serverReadDefaultCwd updated to dirRead.
+	resolvedExec, err := resolveCanonicalDir(dirExec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolvedRead, err := resolveCanonicalDir(dirRead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := getServerDefaultCwd(); got != resolvedExec {
+		t.Fatalf("expected serverDefaultCwd=%q, got %q", resolvedExec, got)
+	}
+	if got := getServerReadDefaultCwd(); got != resolvedRead {
+		t.Fatalf("expected serverReadDefaultCwd=%q, got %q", resolvedRead, got)
 	}
 }

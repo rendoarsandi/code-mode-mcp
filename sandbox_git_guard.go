@@ -13,10 +13,14 @@ import (
 )
 
 func isGitMetadataPath(rel string) bool {
-	cleaned := strings.TrimPrefix(filepath.ToSlash(rel), "./")
-	for _, seg := range strings.Split(cleaned, "/") {
-		if strings.EqualFold(seg, ".git") {
-			return true
+	start := 0
+	for i := 0; i <= len(rel); i++ {
+		if i == len(rel) || rel[i] == '/' || rel[i] == filepath.Separator {
+			seg := rel[start:i]
+			if len(seg) == 4 && strings.EqualFold(seg, ".git") {
+				return true
+			}
+			start = i + 1
 		}
 	}
 	return false
@@ -235,11 +239,15 @@ func (s *sandbox) indexStagedPath(path string, data []byte, isNew bool) {
 }
 
 func (s *sandbox) indexCommittedPath(path string) {
+	s.indexCommittedPathWithHint(path, false)
+}
+
+func (s *sandbox) indexCommittedPathWithHint(path string, knownRegular bool) {
 	cp := filepath.Clean(path)
 	s.indexGitLayoutPathClean(cp)
 	isCommonDir := strings.EqualFold(filepath.Base(cp), "commondir")
 	isSymlink := false
-	if !isCommonDir {
+	if !isCommonDir && !knownRegular {
 		if info, err := os.Lstat(cp); err == nil && info.Mode()&os.ModeSymlink != 0 {
 			isSymlink = true
 		}
@@ -323,6 +331,14 @@ func resolveGitCommonDir(dir string) (string, bool) {
 	return resolveGitCommonDirFromBytes(dir, raw, nil)
 }
 
+func classifyGitMetadataSegment(first string, hasSlash bool) (isSensitive, isLayout bool) {
+	isSensitive = (!hasSlash && (strings.EqualFold(first, "config") || strings.EqualFold(first, "config.worktree") || strings.EqualFold(first, "commondir") || strings.EqualFold(first, "HEAD"))) ||
+		strings.EqualFold(first, "hooks") ||
+		(hasSlash && strings.EqualFold(first, "info"))
+	isLayout = hasSlash && (strings.EqualFold(first, "objects") || strings.EqualFold(first, "refs") || strings.EqualFold(first, "reftable"))
+	return isSensitive, isLayout
+}
+
 func classifyGitMetadataTarget(baseDir, target string) (isSensitive, isLayout bool, first string, hasSlash bool) {
 	rel, err := filepath.Rel(baseDir, target)
 	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
@@ -330,10 +346,7 @@ func classifyGitMetadataTarget(baseDir, target string) (isSensitive, isLayout bo
 	}
 	relSlash := filepath.ToSlash(rel)
 	first, _, hasSlash = strings.Cut(relSlash, "/")
-	isSensitive = (!hasSlash && (strings.EqualFold(first, "config") || strings.EqualFold(first, "config.worktree") || strings.EqualFold(first, "commondir") || strings.EqualFold(first, "HEAD"))) ||
-		strings.EqualFold(first, "hooks") ||
-		(hasSlash && strings.EqualFold(first, "info"))
-	isLayout = hasSlash && (strings.EqualFold(first, "objects") || strings.EqualFold(first, "refs") || strings.EqualFold(first, "reftable"))
+	isSensitive, isLayout = classifyGitMetadataSegment(first, hasSlash)
 	return isSensitive, isLayout, first, hasSlash
 }
 
@@ -356,11 +369,20 @@ func (s *sandbox) hasStagedGitCommonEntries(commonDir, target string) bool {
 }
 
 func (s *sandbox) resolveGitCommonDirsForTarget(gitDir, target string, pendingData []byte) []string {
-	cleanGitDir := filepath.Clean(gitDir)
-	hasStagedCommonEntries := func(commonDir string) bool {
-		return s.hasStagedGitCommonEntries(commonDir, target)
-	}
+	return s.resolveGitCommonDirsForTargetClean(filepath.Clean(gitDir), target, pendingData)
+}
+
+func (s *sandbox) resolveGitCommonDirsForTargetClean(cleanGitDir, target string, pendingData []byte) []string {
 	var out []string
+	var hasStagedCommonEntries func(commonDir string) bool
+	ensureHasStaged := func() func(commonDir string) bool {
+		if hasStagedCommonEntries == nil {
+			hasStagedCommonEntries = func(commonDir string) bool {
+				return s.hasStagedGitCommonEntries(commonDir, target)
+			}
+		}
+		return hasStagedCommonEntries
+	}
 	add := func(cd string) {
 		if cd == "" || slices.Contains(out, cd) {
 			return
@@ -371,21 +393,22 @@ func (s *sandbox) resolveGitCommonDirsForTarget(gitDir, target string, pendingDa
 	// Prefer staged commondir content if present; otherwise read from disk
 	// (which also covers committedOnDisk writes).
 	if stagedEntries := s.stagedCommonDirs[cleanGitDir]; len(stagedEntries) > 0 {
+		hasStaged := ensureHasStaged()
 		for _, data := range stagedEntries {
-			if cd, ok := resolveGitCommonDirFromBytes(cleanGitDir, data, hasStagedCommonEntries); ok {
+			if cd, ok := resolveGitCommonDirFromBytes(cleanGitDir, data, hasStaged); ok {
 				add(cd)
 			}
 		}
 	} else if raw, ok := s.readCachedGitCommonDirFile(cleanGitDir); ok {
-		if cd, ok := resolveGitCommonDirFromBytes(cleanGitDir, raw, hasStagedCommonEntries); ok {
+		if cd, ok := resolveGitCommonDirFromBytes(cleanGitDir, raw, ensureHasStaged()); ok {
 			add(cd)
 		}
 	}
 
 	// Also evaluate pending write content when writing commondir itself so
 	// non-atomic writes completing a bare layout are blocked before hitting disk.
-	if pendingData != nil && filepath.Dir(target) == cleanGitDir && strings.EqualFold(filepath.Base(target), "commondir") {
-		if cd, ok := resolveGitCommonDirFromBytes(cleanGitDir, pendingData, hasStagedCommonEntries); ok {
+	if pendingData != nil && strings.EqualFold(filepath.Base(target), "commondir") && filepath.Dir(target) == cleanGitDir {
+		if cd, ok := resolveGitCommonDirFromBytes(cleanGitDir, pendingData, ensureHasStaged()); ok {
 			add(cd)
 		}
 	}
@@ -534,10 +557,19 @@ func (s *sandbox) isBareGitMetadataWriteWithData(abs string, pendingData []byte)
 	}
 	target := filepath.Clean(abs)
 	boundaryRoot := s.gitBoundaryRoot()
+	child := target
 	dir := filepath.Dir(target)
+	hasSlash := false
 	for {
-		isSens, isLay, first, hasSlash := classifyGitMetadataTarget(dir, target)
-		commonDirs := s.resolveGitCommonDirsForTarget(dir, target, pendingData)
+		var (
+			isSens, isLay bool
+			first         string
+		)
+		if dir != child {
+			first = filepath.Base(child)
+			isSens, isLay = classifyGitMetadataSegment(first, hasSlash)
+		}
+		commonDirs := s.resolveGitCommonDirsForTargetClean(dir, target, pendingData)
 
 		// 1. Target is a direct sensitive/layout path under dir.
 		if (isSens || isLay) && s.isDirectBareGitMetadataWrite(dir, target, first, hasSlash, commonDirs) {
@@ -562,6 +594,8 @@ func (s *sandbox) isBareGitMetadataWriteWithData(abs string, pendingData []byte)
 		if parent == dir {
 			return false
 		}
+		child = dir
 		dir = parent
+		hasSlash = true
 	}
 }

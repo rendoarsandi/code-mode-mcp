@@ -636,6 +636,103 @@ var TargetVar = 1
 	}
 }
 
+func TestMayDeclareGoSymbol_UTF8AndUnclosedEdgeCases(t *testing.T) {
+	cases := []struct {
+		name   string
+		symbol string
+		src    []byte
+		want   bool
+	}{
+		{
+			name:   "utf8 non-ascii start declaration",
+			symbol: "αβγ",
+			src:    []byte("package pkg\n\nfunc αβγ() int { return 1 }\n"),
+			want:   true,
+		},
+		{
+			name:   "utf8 non-ascii start prefix non-match",
+			symbol: "αβ",
+			src:    []byte("package pkg\n\nfunc αβγ() int { return 1 }\n"),
+			want:   false,
+		},
+		{
+			name:   "utf8 ascii start with non-ascii continuation",
+			symbol: "fooÉ1",
+			src:    []byte("package pkg\n\nvar fooÉ1 = 42\n"),
+			want:   true,
+		},
+		{
+			name:   "utf8 decoy inside body skipped",
+			symbol: "αβγ",
+			src:    []byte("package pkg\n\nfunc Caller() int {\n\t// αβγ\n\treturn αβγ() + Café()\n}\n"),
+			want:   false,
+		},
+		{
+			name:   "invalid utf8 bytes at top level and inside body",
+			symbol: "TargetFn",
+			src:    []byte("package pkg\n\n\xff func Caller() {\n\t_ = \"\x80\"\n\tTargetFn()\n}\n"),
+			want:   false,
+		},
+		{
+			name:   "unclosed block comment at EOF",
+			symbol: "TargetFn",
+			src:    []byte("package pkg\n\nfunc Caller() { TargetFn() }\n/*"),
+			want:   true,
+		},
+		{
+			name:   "malformed slash-star-slash at EOF",
+			symbol: "TargetFn",
+			src:    []byte("package pkg\n\nfunc Caller() { TargetFn() }\n/*/"),
+			want:   true,
+		},
+		{
+			name:   "empty block comment inside body",
+			symbol: "TargetFn",
+			src:    []byte("package pkg\n\nfunc Caller() {\n\t/**/ TargetFn()\n}\n"),
+			want:   false,
+		},
+		{
+			name:   "line comment at EOF without trailing newline",
+			symbol: "TargetFn",
+			src:    []byte("package pkg\n\nfunc Caller() { TargetFn() }\n// TargetFn"),
+			want:   false,
+		},
+		{
+			name:   "unclosed raw string at EOF",
+			symbol: "TargetFn",
+			src:    []byte("package pkg\n\nfunc Caller() { TargetFn() }\n`"),
+			want:   true,
+		},
+		{
+			name:   "raw string with braces and empty raw string inside body",
+			symbol: "TargetFn",
+			src:    []byte("package pkg\n\nfunc Caller() string {\n\t_ = ``\n\ts := `} func TargetFn() {`\n\treturn s\n}\n"),
+			want:   false,
+		},
+		{
+			name:   "unclosed quoted string with trailing backslash at EOF",
+			symbol: "TargetFn",
+			src:    []byte("package pkg\n\nfunc Caller() { TargetFn() }\nvar s = \"abc\\"),
+			want:   true,
+		},
+		{
+			name:   "escaped quotes and division operator inside body",
+			symbol: "TargetFn",
+			src:    []byte("package pkg\n\nfunc Caller(a, b int) int {\n\t_ = \"escaped \\\"}\\\" quote\"\n\treturn a / b + TargetFn()\n}\n"),
+			want:   false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := mayDeclareGoSymbol(tc.src, []byte(tc.symbol))
+			if got != tc.want {
+				t.Fatalf("mayDeclareGoSymbol(%q) = %v, want %v\nsrc:\n%s", tc.symbol, got, tc.want, tc.src)
+			}
+		})
+	}
+}
+
 func buildGoDecoyCallerFile(fileIdx int, symbol string, targetBytes int) []byte {
 	var b strings.Builder
 	fmt.Fprintf(&b, "package callers\n\n// Decoy caller file %d referencing %s.\n", fileIdx, symbol)
