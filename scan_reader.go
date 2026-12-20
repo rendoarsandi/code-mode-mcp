@@ -122,8 +122,8 @@ func readForScanInto(r io.Reader, dst []byte, maxBytes int64, sizeHint int64, ex
 				if int64(avail) > sniffRem {
 					avail = int(sniffRem)
 				}
-			} else if avail > scanStreamChunkBytes {
-				avail = scanStreamChunkBytes
+			} else {
+				avail = min(avail, scanStreamChunkBytes)
 			}
 		}
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
@@ -1275,4 +1276,193 @@ func TestFormatDiffBytesWithCacheParity(t *testing.T) {
 		}
 	}
 }
+
+func referenceTrimCommonLineWindowBytes(orig, cur []byte, ctxLines int) (origWin, curWin []byte, baseLine int) {
+	if bytes.Equal(orig, cur) {
+		return nil, nil, 1
+	}
+	minLen := min(len(orig), len(cur))
+	diffStart := 0
+	for diffStart < minLen && orig[diffStart] == cur[diffStart] {
+		diffStart++
+	}
+	lineStart := bytes.LastIndexByte(orig[:diffStart], '\n') + 1
+	winStart := lineStart
+	for i := 0; i < ctxLines && winStart > 0; i++ {
+		prevNL := bytes.LastIndexByte(orig[:winStart-1], '\n')
+		if prevNL < 0 {
+			winStart = 0
+			break
+		}
+		winStart = prevNL + 1
+	}
+	baseLine = 1
+	if winStart > 0 {
+		baseLine += bytes.Count(orig[:winStart], []byte{'\n'})
+	}
+	origRem := len(orig) - lineStart
+	curRem := len(cur) - lineStart
+	maxSuffix := min(origRem, curRem)
+	suffixLen := 0
+	for suffixLen < maxSuffix && orig[len(orig)-1-suffixLen] == cur[len(cur)-1-suffixLen] {
+		suffixLen++
+	}
+	origWinEnd := len(orig)
+	curWinEnd := len(cur)
+	if suffixLen > 0 {
+		origCut := len(orig) - suffixLen
+		curCut := len(cur) - suffixLen
+		sepOffset := -1
+		if origCut > winStart && curCut > winStart && orig[origCut-1] == '\n' && cur[curCut-1] == '\n' {
+			sepOffset = -1
+		} else {
+			nl := bytes.IndexByte(orig[origCut:], '\n')
+			if nl < 0 {
+				return orig[winStart:], cur[winStart:], baseLine
+			}
+			sepOffset = nl
+		}
+		origSep := origCut + sepOffset
+		curSep := curCut + sepOffset
+		if origSep >= winStart && curSep >= winStart {
+			pos := origSep
+			kept := 0
+			for kept < ctxLines {
+				nextNL := bytes.IndexByte(orig[pos+1:], '\n')
+				if nextNL < 0 {
+					return orig[winStart:], cur[winStart:], baseLine
+				}
+				pos += 1 + nextNL
+				kept++
+			}
+			delta := pos - origSep
+			origWinEnd = origSep + delta
+			curWinEnd = curSep + delta
+		}
+	}
+	return orig[winStart:origWinEnd], cur[winStart:curWinEnd], baseLine
+}
+
+func TestTrimCommonLineWindowBytesBoundaries(t *testing.T) {
+	makeLinesOfByteLen := func(targetBytes int) []byte {
+		var buf bytes.Buffer
+		lineNum := 0
+		for buf.Len() < targetBytes {
+			fmt.Fprintf(&buf, "line-%05d-payload\n", lineNum)
+			lineNum++
+		}
+		return buf.Bytes()[:targetBytes]
+	}
+
+	flipByteAt := func(src []byte, idx int) []byte {
+		dst := append([]byte(nil), src...)
+		if dst[idx] == 'X' {
+			dst[idx] = 'Y'
+		} else {
+			dst[idx] = 'X'
+		}
+		return dst
+	}
+
+	type testCase struct {
+		name string
+		orig []byte
+		cur  []byte
+	}
+
+	chunk := trimCommonChunkSize
+	cases := []testCase{
+		{"identical_nil", nil, nil},
+		{"identical_empty", []byte{}, []byte{}},
+		{"identical_short", []byte("abc\ndef\n"), []byte("abc\ndef\n")},
+		{"identical_chunk_minus_1", makeLinesOfByteLen(chunk - 1), makeLinesOfByteLen(chunk - 1)},
+		{"identical_exact_chunk", makeLinesOfByteLen(chunk), makeLinesOfByteLen(chunk)},
+		{"identical_chunk_plus_1", makeLinesOfByteLen(chunk + 1), makeLinesOfByteLen(chunk + 1)},
+		{"identical_multi_chunk", makeLinesOfByteLen(chunk*4 + 17), makeLinesOfByteLen(chunk*4 + 17)},
+		{"empty_to_short", nil, []byte("a")},
+		{"short_to_empty", []byte("a"), nil},
+		{"short_single_byte_diff", []byte("a"), []byte("b")},
+		{"short_prefix_extension", []byte("abc"), []byte("abcd")},
+		{"short_prefix_shrink", []byte("abcd"), []byte("abc")},
+		{"overlapping_prefix_suffix_insert", []byte("aaaa"), []byte("aaaaa")},
+		{"overlapping_prefix_suffix_delete", []byte("aaaaa"), []byte("aaaa")},
+		{"overlapping_lines_insert", []byte("dup\ndup\ndup\n"), []byte("dup\ndup\ndup\ndup\n")},
+		{"overlapping_lines_delete", []byte("dup\ndup\ndup\ndup\n"), []byte("dup\ndup\ndup\n")},
+		{"missing_trailing_nl_add", []byte("a\nb\nc"), []byte("a\nb\nc\n")},
+		{"missing_trailing_nl_del", []byte("a\nb\nc\n"), []byte("a\nb\nc")},
+	}
+
+	// Prefix/suffix chunk boundary mutations across 3 chunks of structured lines.
+	large := makeLinesOfByteLen(chunk*3 + 37)
+	boundaryOffsets := []int{
+		0,
+		1,
+		chunk - 1,
+		chunk,
+		chunk + 1,
+		chunk*2 - 1,
+		chunk * 2,
+		chunk*2 + 1,
+		len(large) - chunk - 1,
+		len(large) - chunk,
+		len(large) - chunk + 1,
+		len(large) - 2,
+		len(large) - 1,
+	}
+	for _, off := range boundaryOffsets {
+		if off < 0 || off >= len(large) {
+			continue
+		}
+		cases = append(cases, testCase{
+			name: fmt.Sprintf("flip_at_%d", off),
+			orig: large,
+			cur:  flipByteAt(large, off),
+		})
+	}
+
+	// Insert/delete in the middle with exact chunk-sized common prefix and suffix.
+	midPfx := makeLinesOfByteLen(chunk * 2)
+	midSfx := makeLinesOfByteLen(chunk * 2)
+	origMid := append(append(append([]byte(nil), midPfx...), []byte("\nOLD_MID\n")...), midSfx...)
+	curMid := append(append(append([]byte(nil), midPfx...), []byte("\nNEW_MID_LONGER\n")...), midSfx...)
+	cases = append(cases, testCase{name: "multi_chunk_prefix_and_suffix", orig: origMid, cur: curMid})
+
+	for _, tc := range cases {
+		for _, ctxLines := range []int{0, 1, 3} {
+			gotOrig, gotCur, gotBase := trimCommonLineWindowBytes(tc.orig, tc.cur, ctxLines)
+			wantOrig, wantCur, wantBase := referenceTrimCommonLineWindowBytes(tc.orig, tc.cur, ctxLines)
+			if gotBase != wantBase {
+				t.Fatalf("%s ctx=%d baseLine mismatch: got %d, want %d", tc.name, ctxLines, gotBase, wantBase)
+			}
+			if (gotOrig == nil) != (wantOrig == nil) || !bytes.Equal(gotOrig, wantOrig) {
+				t.Fatalf("%s ctx=%d origWin mismatch: got %q (nil=%v), want %q (nil=%v)",
+					tc.name, ctxLines, gotOrig, gotOrig == nil, wantOrig, wantOrig == nil)
+			}
+			if (gotCur == nil) != (wantCur == nil) || !bytes.Equal(gotCur, wantCur) {
+				t.Fatalf("%s ctx=%d curWin mismatch: got %q (nil=%v), want %q (nil=%v)",
+					tc.name, ctxLines, gotCur, gotCur == nil, wantCur, wantCur == nil)
+			}
+		}
+	}
+}
+
+func TestMyersBuildResultInPlaceSingleAlloc(t *testing.T) {
+	oldText, newText := makeSmallFarApartPair(2000)
+	a := strings.Split(oldText, "\n")
+	b := strings.Split(newText, "\n")
+
+	// Warm up sync.Pools before measuring allocations.
+	_ = myersLineDiff(a, b)
+
+	allocs := testing.AllocsPerRun(20, func() {
+		ops := myersLineDiff(a, b)
+		if len(ops) != len(a)+2 {
+			t.Fatalf("unexpected ops len %d, want %d", len(ops), len(a)+2)
+		}
+	})
+	if allocs > 1 {
+		t.Fatalf("myersLineDiff on 2000-line small edit allocated %.0f times/op, want <= 1 (in-place ops without midOps)", allocs)
+	}
+}
+
 
