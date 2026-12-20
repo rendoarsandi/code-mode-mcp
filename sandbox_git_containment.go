@@ -359,23 +359,9 @@ func walkGitDirContainment(ctx context.Context, dirPath, boundary, label string,
 	if fp != nil {
 		fp.recordLstat(cleanDir)
 	}
-	return walkDirEntriesUnsorted(ctx, cleanDir, label, visitedEntries, maxEntries, func(entry fs.DirEntry) error {
-		typ := entry.Type()
-		if typ.IsRegular() {
-			if visitedEntries != nil {
-				*visitedEntries++
-				if maxEntries > 0 && *visitedEntries > maxEntries {
-					return fmt.Errorf("%s entry count exceeds limit (%d) at %q", label, maxEntries, cleanDir)
-				}
-			}
-			return nil
-		}
-		child := filepath.Join(cleanDir, entry.Name())
-		childKnownType := fs.FileMode(0)
-		if typ&fs.ModeDir != 0 || typ&fs.ModeSymlink != 0 {
-			childKnownType = typ
-		}
-		return validateGitPathContainmentWithType(ctx, child, childKnownType, boundary, label, nextDepth, maxDepth, visitedEntries, maxEntries, visitedDirs, fp)
+	return scanGitContainmentDirEntries(ctx, cleanDir, label, visitedEntries, maxEntries, func(name string, knownType fs.FileMode) error {
+		child := filepath.Join(cleanDir, name)
+		return validateGitPathContainmentWithType(ctx, child, knownType, boundary, label, nextDepth, maxDepth, visitedEntries, maxEntries, visitedDirs, fp)
 	})
 }
 

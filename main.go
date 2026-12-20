@@ -147,6 +147,30 @@ func marshalCompactNoEscape(v any) string {
 	return strings.TrimRight(buf.String(), "\n")
 }
 
+func formatOutputContinuationHint(res ExecResult) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "code_read({ outputId: %q, outputOffset: %d", res.OutputId, res.NextOffset)
+	if res.SessionId != "" && res.SessionId != getServerDefaultSession() {
+		fmt.Fprintf(&b, ", sessionId: %q", res.SessionId)
+	}
+	if res.resolvedCwd != "" {
+		defaultReadCwd := strings.TrimSpace(getServerReadDefaultCwd())
+		if defaultReadCwd == "" {
+			defaultReadCwd = strings.TrimSpace(getConfiguredRoot())
+		}
+		if defaultReadCwd == "" {
+			if wd, err := os.Getwd(); err == nil {
+				defaultReadCwd = wd
+			}
+		}
+		if canon, err := resolveCanonicalDir(defaultReadCwd); err != nil || canon != res.resolvedCwd {
+			fmt.Fprintf(&b, ", cwd: %q", res.resolvedCwd)
+		}
+	}
+	b.WriteString(" })")
+	return b.String()
+}
+
 // formatExecResult renders ExecResult as compact plain text without JSON-escaping stdout/diffs.
 func formatExecResult(res ExecResult) string {
 	var b strings.Builder
@@ -154,72 +178,89 @@ func formatExecResult(res ExecResult) string {
 		b.WriteString(strings.TrimRight(res.Stdout, "\n"))
 		b.WriteByte('\n')
 	}
+	writeExecTruncationNotice(&b, res)
+	writeExecInlineResult(&b, res)
+	writeExecDiagnostics(&b, res)
+	writeExecError(&b, res)
+	writeExecMeta(&b, res)
+	return b.String()
+}
+
+func writeExecTruncationNotice(b *strings.Builder, res ExecResult) {
+	if !res.Truncated {
+		return
+	}
+	shown := res.ShownBytes
+	if shown <= 0 {
+		shown = len(res.Stdout)
+	}
+	dropped := max(res.TotalBytes-shown, 0)
+	clampNote := ""
+	if res.maxOutClamped {
+		clampNote = fmt.Sprintf(" | maxOutputBytes capped at %d", maxOutByteLimit)
+	}
+	if res.OutputId != "" && res.NextOffset > 0 {
+		fmt.Fprintf(b, "[truncated: showed %d/%d bytes (%d dropped)%s | outputId=%s nextOffset=%d — call %s to continue; next time split >8KB full reads into parallel code_read calls in one turn]\n",
+			shown, res.TotalBytes, dropped, clampNote, res.OutputId, res.NextOffset, formatOutputContinuationHint(res))
+	} else if res.OutputId != "" {
+		fmt.Fprintf(b, "[truncated: showed %d/%d bytes (%d dropped) | outputId=%s — call %s to read more, or use fs.readSmart / fs.symbols / fs.readFn / fs.readLines(path, start, end)]\n",
+			shown, res.TotalBytes, dropped, res.OutputId, formatOutputContinuationHint(res))
+	} else {
+		fmt.Fprintf(b, "[truncated: showed %d/%d bytes (%d dropped) — narrow output, or use fs.readSmart / fs.symbols / fs.readFn / fs.readLines(path, start, end)]\n",
+			shown, res.TotalBytes, dropped)
+	}
+}
+
+func writeExecInlineResult(b *strings.Builder, res ExecResult) {
+	if res.Result == nil {
+		return
+	}
 	if res.Truncated {
-		shown := res.ShownBytes
-		if shown <= 0 {
-			shown = len(res.Stdout)
-		}
-		dropped := max(res.TotalBytes-shown, 0)
-		clampNote := ""
-		if res.maxOutClamped {
-			clampNote = fmt.Sprintf(" | maxOutputBytes capped at %d", maxOutByteLimit)
-		}
-		if res.OutputId != "" && res.NextOffset > 0 {
-			fmt.Fprintf(&b, "[truncated: showed %d/%d bytes (%d dropped)%s | outputId=%s nextOffset=%d — call code_read({ outputId: %q, outputOffset: %d }) to continue; next time split >8KB full reads into parallel code_read calls in one turn]\n",
-				shown, res.TotalBytes, dropped, clampNote, res.OutputId, res.NextOffset, res.OutputId, res.NextOffset)
-		} else if res.OutputId != "" {
-			fmt.Fprintf(&b, "[truncated: showed %d/%d bytes (%d dropped) | outputId=%s — call code_read({ outputId: %q, outputOffset: %d }) to read more, or use fs.readSmart / fs.symbols / fs.readFn / fs.readLines(path, start, end)]\n",
-				shown, res.TotalBytes, dropped, res.OutputId, res.OutputId, res.NextOffset)
-		} else {
-			fmt.Fprintf(&b, "[truncated: showed %d/%d bytes (%d dropped) — narrow output, or use fs.readSmart / fs.symbols / fs.readFn / fs.readLines(path, start, end)]\n",
-				shown, res.TotalBytes, dropped)
-		}
+		b.WriteString("[result omitted: stdout truncated]\n")
+		return
 	}
-	if res.Result != nil {
-		if res.Truncated {
-			b.WriteString("[result omitted: stdout truncated]\n")
-		} else {
-			maxInline := res.maxOut
-			if maxInline <= 0 {
-				maxInline = defaultMaxOutByte
-			}
-			const (
-				metaReserve   = 16  // "=> " + "\n" + "[1234ms]"
-				truncOverhead = 144 // "=> " + "\n" + "[result truncated: ...]\n" + "[1234ms]"
-			)
-			remain := maxInline - b.Len()
-			if remain <= metaReserve && len(res.Stdout) > 0 {
-				b.WriteString("[result omitted: stdout filled inline budget]\n")
-			} else {
-				var rendered string
-				if s, ok := res.Result.(string); ok {
-					rendered = s
-				} else {
-					rendered = marshalCompactNoEscape(res.Result)
-				}
-				if len(rendered) <= remain-metaReserve {
-					b.WriteString("=> ")
-					b.WriteString(rendered)
-					b.WriteByte('\n')
-				} else {
-					truncBudget := remain - truncOverhead
-					if truncBudget < 32 && len(res.Stdout) > 0 {
-						b.WriteString("[result omitted: stdout filled inline budget]\n")
-					} else {
-						if truncBudget < 16 {
-							truncBudget = 16
-						}
-						origLen := len(rendered)
-						rendered = trimUTF8Prefix(rendered, truncBudget)
-						b.WriteString("=> ")
-						b.WriteString(rendered)
-						b.WriteByte('\n')
-						fmt.Fprintf(&b, "[result truncated: showed %d/%d bytes — print filtered fields or increase maxOutputBytes]\n", len(rendered), origLen)
-					}
-				}
-			}
-		}
+	maxInline := res.maxOut
+	if maxInline <= 0 {
+		maxInline = defaultMaxOutByte
 	}
+	const (
+		metaReserve   = 16  // "=> " + "\n" + "[1234ms]"
+		truncOverhead = 144 // "=> " + "\n" + "[result truncated: ...]\n" + "[1234ms]"
+	)
+	remain := maxInline - b.Len()
+	if remain <= metaReserve && len(res.Stdout) > 0 {
+		b.WriteString("[result omitted: stdout filled inline budget]\n")
+		return
+	}
+	var rendered string
+	if s, ok := res.Result.(string); ok {
+		rendered = s
+	} else {
+		rendered = marshalCompactNoEscape(res.Result)
+	}
+	if len(rendered) <= remain-metaReserve {
+		b.WriteString("=> ")
+		b.WriteString(rendered)
+		b.WriteByte('\n')
+		return
+	}
+	truncBudget := remain - truncOverhead
+	if truncBudget < 32 && len(res.Stdout) > 0 {
+		b.WriteString("[result omitted: stdout filled inline budget]\n")
+		return
+	}
+	if truncBudget < 16 {
+		truncBudget = 16
+	}
+	origLen := len(rendered)
+	rendered = trimUTF8Prefix(rendered, truncBudget)
+	b.WriteString("=> ")
+	b.WriteString(rendered)
+	b.WriteByte('\n')
+	fmt.Fprintf(b, "[result truncated: showed %d/%d bytes — print filtered fields or increase maxOutputBytes]\n", len(rendered), origLen)
+}
+
+func writeExecDiagnostics(b *strings.Builder, res ExecResult) {
 	if len(res.Diffs) > 0 {
 		b.WriteString("--- diffs ---\n")
 		for _, d := range res.Diffs {
@@ -228,7 +269,7 @@ func formatExecResult(res ExecResult) string {
 		}
 	}
 	if len(res.SyntaxWarnings) > 0 {
-		fmt.Fprintf(&b, "[SYNTAX WARNINGS (%d) — fix before running tests:]\n", len(res.SyntaxWarnings))
+		fmt.Fprintf(b, "[SYNTAX WARNINGS (%d) — fix before running tests:]\n", len(res.SyntaxWarnings))
 		for _, sw := range res.SyntaxWarnings {
 			b.WriteString("  - ")
 			b.WriteString(sw)
@@ -236,7 +277,7 @@ func formatExecResult(res ExecResult) string {
 		}
 	}
 	if len(res.FailedChecks) > 0 {
-		fmt.Fprintf(&b, "[FAILED CHECKS (%d) — do NOT ignore:]\n", len(res.FailedChecks))
+		fmt.Fprintf(b, "[FAILED CHECKS (%d) — do NOT ignore:]\n", len(res.FailedChecks))
 		for _, fc := range res.FailedChecks {
 			b.WriteString("  - ")
 			b.WriteString(fc)
@@ -248,31 +289,38 @@ func formatExecResult(res ExecResult) string {
 		for _, j := range res.RunningJobs {
 			parts = append(parts, fmt.Sprintf("#%d %q (%dms)", j.ID, j.Cmd, j.ElapsedMs))
 		}
-		fmt.Fprintf(&b, "[running jobs: %s]\n", strings.Join(parts, ", "))
+		fmt.Fprintf(b, "[running jobs: %s]\n", strings.Join(parts, ", "))
 	}
-	if res.Error != "" {
-		if len(res.CompletedBeforeError) > 0 {
-			steps := res.CompletedBeforeError
-			const maxShown = 8
-			var summary string
-			if len(steps) > maxShown {
-				summary = strings.Join(steps[:maxShown], ", ") + fmt.Sprintf(" (+%d more)", len(steps)-maxShown)
-			} else {
-				summary = strings.Join(steps, ", ")
-			}
-			if res.RolledBack {
-				fmt.Fprintf(&b, "[rolled back before error (no files changed): %s]\n", summary)
-			} else {
-				fmt.Fprintf(&b, "[completed before error: %s]\n", summary)
-			}
+}
+
+func writeExecError(b *strings.Builder, res ExecResult) {
+	if res.Error == "" {
+		return
+	}
+	if len(res.CompletedBeforeError) > 0 {
+		steps := res.CompletedBeforeError
+		const maxShown = 8
+		var summary string
+		if len(steps) > maxShown {
+			summary = strings.Join(steps[:maxShown], ", ") + fmt.Sprintf(" (+%d more)", len(steps)-maxShown)
+		} else {
+			summary = strings.Join(steps, ", ")
 		}
-		b.WriteString("--- error ---\n")
-		b.WriteString(strings.TrimRight(res.Error, "\n"))
-		b.WriteByte('\n')
-		if strings.Contains(res.Error, "Object has no member 'list'") {
-			b.WriteString("[hint: use fs.glob(pattern, { ignore? }) to list files]\n")
+		if res.RolledBack {
+			fmt.Fprintf(b, "[rolled back before error (no files changed): %s]\n", summary)
+		} else {
+			fmt.Fprintf(b, "[completed before error: %s]\n", summary)
 		}
 	}
+	b.WriteString("--- error ---\n")
+	b.WriteString(strings.TrimRight(res.Error, "\n"))
+	b.WriteByte('\n')
+	if strings.Contains(res.Error, "Object has no member 'list'") {
+		b.WriteString("[hint: use fs.glob(pattern, { ignore? }) to list files]\n")
+	}
+}
+
+func writeExecMeta(b *strings.Builder, res ExecResult) {
 	meta := []string{fmt.Sprintf("%dms", res.DurationMs)}
 	if res.SessionId != "" {
 		meta = append(meta, "session="+res.SessionId)
@@ -289,7 +337,6 @@ func formatExecResult(res ExecResult) string {
 	b.WriteByte('[')
 	b.WriteString(strings.Join(meta, " | "))
 	b.WriteByte(']')
-	return b.String()
 }
 
 var (
@@ -419,10 +466,6 @@ func decodeRPCJob(line []byte) (rpcJob, bool, error) {
 	return job, false, nil
 }
 
-func handleRPC(req rpcRequest) *rpcResponse {
-	return handleRPCJob(rpcJob{req: req})
-}
-
 func handleRPCJob(job rpcJob) *rpcResponse {
 	req := job.req
 	switch req.Method {
@@ -472,53 +515,9 @@ func handleRPCJob(job rpcJob) *rpcResponse {
 				},
 			}
 		case "code_read":
-			var execReq ExecRequest
-			if len(params.Arguments) > 0 {
-				if err := json.Unmarshal(params.Arguments, &execReq); err != nil {
-					return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "invalid arguments: " + err.Error()}}
-				}
-			}
-			allowFalse := false
-			execReq.ReadOnly = true
-			execReq.DryRun = false
-			execReq.AllowShell = &allowFalse
-			execReq.ConfiguredRoot = getConfiguredRoot()
-			execReq.FallbackCwd = getServerReadDefaultCwd()
-			execRes := runCodeExec(execReq)
-			if strings.TrimSpace(execReq.Cwd) != "" && execRes.resolvedCwd != "" {
-				setServerReadDefaultCwd(execRes.resolvedCwd)
-			}
-			isErr := execRes.Error != ""
-			return &rpcResponse{
-				JSONRPC: "2.0",
-				ID:      req.ID,
-				Result: map[string]any{
-					"content": []map[string]any{{"type": "text", "text": formatExecResult(execRes)}},
-					"isError": isErr,
-				},
-			}
+			return handleCodeToolCall(req.ID, params.Arguments, true)
 		case "code_exec":
-			var execReq ExecRequest
-			if len(params.Arguments) > 0 {
-				if err := json.Unmarshal(params.Arguments, &execReq); err != nil {
-					return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "invalid arguments: " + err.Error()}}
-				}
-			}
-			execReq.ConfiguredRoot = getConfiguredRoot()
-			execReq.FallbackCwd = getServerDefaultCwd()
-			execRes := runCodeExec(execReq)
-			if strings.TrimSpace(execReq.Cwd) != "" && execRes.resolvedCwd != "" {
-				setServerDefaultCwd(execRes.resolvedCwd)
-			}
-			isErr := execRes.Error != ""
-			return &rpcResponse{
-				JSONRPC: "2.0",
-				ID:      req.ID,
-				Result: map[string]any{
-					"content": []map[string]any{{"type": "text", "text": formatExecResult(execRes)}},
-					"isError": isErr,
-				},
-			}
+			return handleCodeToolCall(req.ID, params.Arguments, false)
 		default:
 			return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32601, Message: "unknown tool: " + params.Name}}
 		}
@@ -527,6 +526,42 @@ func handleRPCJob(job rpcJob) *rpcResponse {
 			return nil // ignore unknown notifications
 		}
 		return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32601, Message: "method not found: " + req.Method}}
+	}
+}
+
+func handleCodeToolCall(reqID json.RawMessage, rawArgs json.RawMessage, readOnly bool) *rpcResponse {
+	var execReq ExecRequest
+	if len(rawArgs) > 0 {
+		if err := json.Unmarshal(rawArgs, &execReq); err != nil {
+			return &rpcResponse{JSONRPC: "2.0", ID: reqID, Error: &rpcError{Code: -32602, Message: "invalid arguments: " + err.Error()}}
+		}
+	}
+	execReq.ConfiguredRoot = getConfiguredRoot()
+	if readOnly {
+		allowFalse := false
+		execReq.ReadOnly = true
+		execReq.DryRun = false
+		execReq.AllowShell = &allowFalse
+		execReq.FallbackCwd = getServerReadDefaultCwd()
+	} else {
+		execReq.FallbackCwd = getServerDefaultCwd()
+	}
+	execRes := runCodeExec(execReq)
+	if strings.TrimSpace(execReq.Cwd) != "" && execRes.resolvedCwd != "" {
+		if readOnly {
+			setServerReadDefaultCwd(execRes.resolvedCwd)
+		} else {
+			setServerDefaultCwd(execRes.resolvedCwd)
+		}
+	}
+	isErr := execRes.Error != ""
+	return &rpcResponse{
+		JSONRPC: "2.0",
+		ID:      reqID,
+		Result: map[string]any{
+			"content": []map[string]any{{"type": "text", "text": formatExecResult(execRes)}},
+			"isError": isErr,
+		},
 	}
 }
 
@@ -852,6 +887,7 @@ func main() {
 			Enabled:    true,
 			AllowHosts: parseFetchAllowHosts(rawHosts),
 		})
+		defer closeGlobalNetPolicy()
 	}
 
 	if err := serveStdioWithWorkers(os.Stdin, os.Stdout, workers); err != nil {

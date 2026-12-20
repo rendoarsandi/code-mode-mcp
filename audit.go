@@ -5,8 +5,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,6 +38,8 @@ type auditEntry struct {
 	Tool          string          `json:"tool"`
 	Cwd           string          `json:"cwd,omitempty"`
 	SessionID     string          `json:"sessionId,omitempty"`
+	OutputID      string          `json:"outputId,omitempty"`
+	OutputOffset  int             `json:"outputOffset,omitempty"`
 	CodeHash      string          `json:"codeHash,omitempty"`
 	CodeBytes     int             `json:"codeBytes"`
 	Code          string          `json:"code,omitempty"`
@@ -57,7 +61,6 @@ type auditEntry struct {
 type auditLogger struct {
 	mu   sync.Mutex
 	file *os.File
-	path string
 }
 
 var globalAuditLogger atomic.Pointer[auditLogger]
@@ -76,7 +79,7 @@ func openAuditLogger(path string) (*auditLogger, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open audit log %q: %w", clean, err)
 	}
-	return &auditLogger{file: f, path: clean}, nil
+	return &auditLogger{file: f}, nil
 }
 
 func setGlobalAuditLogger(l *auditLogger) *auditLogger {
@@ -144,10 +147,39 @@ func (s *sandbox) recordAuditShellCmd(cmdStr string) {
 	s.auditMu.Unlock()
 }
 
+func sanitizeAuditURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if u, err := url.Parse(raw); err == nil {
+		u.User = nil
+		u.RawQuery = ""
+		u.ForceQuery = false
+		u.Fragment = ""
+		u.RawFragment = ""
+		return u.String()
+	}
+	if idx := strings.IndexAny(raw, "?#"); idx >= 0 {
+		raw = raw[:idx]
+	}
+	if schemeEnd := strings.Index(raw, "://"); schemeEnd >= 0 {
+		rest := raw[schemeEnd+3:]
+		authority := rest
+		if slashIdx := strings.IndexByte(rest, '/'); slashIdx >= 0 {
+			authority = rest[:slashIdx]
+		}
+		if atIdx := strings.LastIndexByte(authority, '@'); atIdx >= 0 {
+			raw = raw[:schemeEnd+3] + rest[atIdx+1:]
+		}
+	}
+	return raw
+}
+
 func (s *sandbox) recordAuditNetEvent(ev auditNetEvent) {
 	if getGlobalAuditLogger() == nil {
 		return
 	}
+	ev.URL = sanitizeAuditURL(ev.URL)
 	ev.URL, _ = truncateAuditUTF8(ev.URL, maxAuditNetURLLen)
 	ev.Error, _ = truncateAuditUTF8(ev.Error, 512)
 	s.auditMu.Lock()
@@ -160,17 +192,7 @@ func (s *sandbox) recordAuditNetEvent(ev auditNetEvent) {
 func (s *sandbox) snapshotAuditEvents() ([]string, []auditNetEvent) {
 	s.auditMu.Lock()
 	defer s.auditMu.Unlock()
-	var cmds []string
-	if len(s.shellCommands) > 0 {
-		cmds = make([]string, len(s.shellCommands))
-		copy(cmds, s.shellCommands)
-	}
-	var nets []auditNetEvent
-	if len(s.netRequests) > 0 {
-		nets = make([]auditNetEvent, len(s.netRequests))
-		copy(nets, s.netRequests)
-	}
-	return cmds, nets
+	return slices.Clone(s.shellCommands), slices.Clone(s.netRequests)
 }
 
 func writeAuditRecord(req ExecRequest, cfg execConfig, sb *sandbox, res ExecResult) {
@@ -189,11 +211,18 @@ func writeAuditRecord(req ExecRequest, cfg execConfig, sb *sandbox, res ExecResu
 	if cwd == "" {
 		cwd = req.Cwd
 	}
+	outputID := strings.TrimSpace(req.OutputId)
+	outputOffset := 0
+	if outputID != "" {
+		outputOffset = req.OutputOffset
+	}
 	entry := auditEntry{
 		TS:            time.Now().UTC().Format(time.RFC3339Nano),
 		Tool:          tool,
 		Cwd:           cwd,
 		SessionID:     res.SessionId,
+		OutputID:      outputID,
+		OutputOffset:  outputOffset,
 		CodeHash:      hex.EncodeToString(sum[:8]),
 		CodeBytes:     len(req.Code),
 		Code:          codeText,

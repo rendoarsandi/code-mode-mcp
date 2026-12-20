@@ -1,12 +1,14 @@
 package bench
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -138,6 +140,116 @@ func TestParseAgyStreamJSONAndArmCompliance(t *testing.T) {
 	}
 	if len(mCM.ArmViolations) != 1 {
 		t.Fatalf("expected 1 violation when codemode arm calls native edit_file, got %v", mCM.ArmViolations)
+	}
+}
+
+func TestParseAgyStreamJSONEdgeCases(t *testing.T) {
+	ndjson := strings.Join([]string{
+		`not json at all`,
+		`{malformed json`,
+		`{"event":"step_update","step_update":{"step_index":1,"state":"RUNNING","step_type":"tool","tool_name":"read_file"}}`,
+		// ToolInfo.Name fallback for native tool.
+		`{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_info":{"name":"read_file"}}}`,
+		// Duplicate StepIndex for completed tool must be ignored.
+		`{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"read_file"}}`,
+		// ToolInfo.Name fallback for call_mcp_tool with populated ServerName and ToolName.
+		`{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"code-mode","ToolName":"code_exec"}}}}`,
+		// Duplicate StepIndex for MCP tool must be ignored.
+		`{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"code-mode","ToolName":"code_exec"}}}}`,
+		// call_mcp_tool with empty ToolName parameter.
+		`{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"other-srv","ToolName":""}}}}`,
+		// Completed agent_response step.
+		`{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":100,"output_tokens":20}}}`,
+	}, "\n")
+
+	m, err := ParseAgyStreamJSON([]byte(ndjson), "hybrid")
+	if err != nil {
+		t.Fatalf("ParseAgyStreamJSON: %v", err)
+	}
+	if m.LLMSteps != 1 {
+		t.Fatalf("expected 1 LLM step, got %d", m.LLMSteps)
+	}
+	if m.ToolCalls != 3 || m.NativeToolCalls != 1 || m.CodeModeToolCalls != 1 || m.OtherMCPToolCalls != 1 {
+		t.Fatalf("unexpected tool counts: %+v", m)
+	}
+	wantTools := []string{"read_file", "mcp:code-mode/code_exec", "mcp:other-srv/"}
+	if !reflect.DeepEqual(m.ToolNames, wantTools) {
+		t.Fatalf("ToolNames = %v, want %v", m.ToolNames, wantTools)
+	}
+}
+
+func TestStreamProgressTeeLiveOutputOrderAndEdgeCases(t *testing.T) {
+	lines := []string{
+		`noise line`,
+		`{bad json`,
+		`{"event":"init","conversation_id":"conv-1","init":{"model":"gemini-4"}}`,
+		`{"event":"step_update","step_update":{"step_index":1,"state":"RUNNING","step_type":"agent_response"}}`,
+		`{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response"}}`,
+		`{"event":"step_update","step_update":{"step_index":2,"state":"RUNNING","step_type":"tool","tool_name":"read_file"}}`,
+		// ToolInfo.Name fallback when tool_name is empty.
+		`{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_info":{"name":"read_file"}}}`,
+		// Duplicate StepIndex must not emit twice.
+		`{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file"}}`,
+		// MCP tool with ToolName -> mcp:<tool>.
+		`{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"code-mode","ToolName":"code_read"}}}}`,
+		// MCP tool with empty ToolName -> falls back to call_mcp_tool.
+		`{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"code-mode","ToolName":""}}}}`,
+		`{"event":"step_update","step_update":{"step_index":5,"state":"DONE","step_type":"agent_response"}}`,
+	}
+	payload := strings.Join(lines, "\n") + "\n"
+
+	var dst, prog bytes.Buffer
+	// Zero-value decoder on streamProgressTee must work without a constructor.
+	tee := &streamProgressTee{
+		dst:      &dst,
+		progress: &prog,
+		prefix:   "[1/2] arm=hybrid",
+		started:  time.Now(),
+	}
+
+	// Write in small chunks to exercise line buffering across Write calls.
+	for i := 0; i < len(payload); i += 37 {
+		end := min(i+37, len(payload))
+		if _, err := tee.Write([]byte(payload[i:end])); err != nil {
+			t.Fatalf("tee.Write: %v", err)
+		}
+	}
+
+	if dst.String() != payload {
+		t.Fatalf("dst did not receive full unmodified stream")
+	}
+
+	gotLines := strings.Split(strings.TrimSpace(prog.String()), "\n")
+	wantPrefixes := []string{
+		"[1/2] arm=hybrid step=1 done (",
+		"[1/2] arm=hybrid tool=read_file (",
+		"[1/2] arm=hybrid tool=mcp:code_read (",
+		"[1/2] arm=hybrid tool=call_mcp_tool (",
+		"[1/2] arm=hybrid step=2 done (",
+	}
+	if len(gotLines) != len(wantPrefixes) {
+		t.Fatalf("got %d progress lines, want %d:\n%s", len(gotLines), len(wantPrefixes), prog.String())
+	}
+	for i, want := range wantPrefixes {
+		if !strings.HasPrefix(gotLines[i], want) {
+			t.Errorf("line %d = %q, want prefix %q", i, gotLines[i], want)
+		}
+	}
+
+	// Verify progress == nil fast path does not panic or decode.
+	var nilProgDst bytes.Buffer
+	nilTee := &streamProgressTee{
+		dst:     &nilProgDst,
+		started: time.Now(),
+	}
+	if _, err := nilTee.Write([]byte(payload)); err != nil {
+		t.Fatalf("nilTee.Write: %v", err)
+	}
+	if nilProgDst.String() != payload {
+		t.Fatalf("nilTee dst mismatch")
+	}
+	if nilTee.steps != 0 || nilTee.decoder.seenTool != nil {
+		t.Fatalf("expected nil progress fast path to skip decoding, got steps=%d seenTool=%v", nilTee.steps, nilTee.decoder.seenTool)
 	}
 }
 

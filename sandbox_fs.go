@@ -874,18 +874,12 @@ func matchLineNumbersHint(data []byte, spans [][2]int) string {
 		return ""
 	}
 	const maxShown = 12
-	limit := len(spans)
-	if limit > maxShown {
-		limit = maxShown
-	}
+	limit := min(len(spans), maxShown)
 	lines := make([]string, 0, limit+1)
 	lineNo := 1
 	pos := 0
-	for i := 0; i < limit; i++ {
-		off := spans[i][0]
-		if off > len(data) {
-			off = len(data)
-		}
+	for i := range limit {
+		off := min(spans[i][0], len(data))
 		if off > pos {
 			lineNo += bytes.Count(data[pos:off], []byte{'\n'})
 			pos = off

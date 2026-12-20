@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -5315,7 +5316,7 @@ fs.write(".git/config", cur + "\n[diff \"evil\"]\n\ttextconv = /bin/true\n");
 		mustWriteFile(t, filepath.Join(realWS, "HEAD"), "ref: refs/heads/main\n")
 		mustWriteFile(t, filepath.Join(realWS, "config"), "[core]\n\tbare = true\n")
 		old := time.Now().Add(-10 * time.Second)
-		if err := filepath.Walk(realWS, func(p string, _ os.FileInfo, werr error) error {
+		if err := filepath.WalkDir(realWS, func(p string, _ fs.DirEntry, werr error) error {
 			if werr != nil {
 				return werr
 			}
@@ -5624,18 +5625,18 @@ func TestGlobalGitValidationCacheDefensiveCopyLRUAndOverflow(t *testing.T) {
 		c.put(k1, []gitConfigOverride{{key: "k1", value: "v1"}}, mkFP(k1.root))
 		c.put(k2, []gitConfigOverride{{key: "k2", value: "v2"}}, mkFP(k2.root))
 		// Touch k1 so k2 becomes LRU.
-		if _, ok := c.getVerified(k1); !ok {
+		if _, _, ok := c.getVerifiedWithFingerprint(k1); !ok {
 			t.Fatalf("expected k1 cache hit")
 		}
 		c.put(k3, []gitConfigOverride{{key: "k3", value: "v3"}}, mkFP(k3.root))
 
-		if _, ok := c.getVerified(k2); ok {
+		if _, _, ok := c.getVerifiedWithFingerprint(k2); ok {
 			t.Fatalf("expected k2 to be evicted as LRU")
 		}
-		if _, ok := c.getVerified(k1); !ok {
+		if _, _, ok := c.getVerifiedWithFingerprint(k1); !ok {
 			t.Fatalf("expected k1 to remain in cache")
 		}
-		if _, ok := c.getVerified(k3); !ok {
+		if _, _, ok := c.getVerifiedWithFingerprint(k3); !ok {
 			t.Fatalf("expected k3 to remain in cache")
 		}
 	})
@@ -6373,3 +6374,508 @@ func TestResolveContainedGitDirPathWorktreeHint(t *testing.T) {
 		})
 	}
 }
+
+func TestToJSArrayWithProps(t *testing.T) {
+	runAssert := func(t *testing.T, vm *goja.Runtime, val goja.Value, expr string) {
+		t.Helper()
+		if err := vm.Set("arr", val); err != nil {
+			t.Fatalf("vm.Set: %v", err)
+		}
+		res, err := vm.RunString(expr)
+		if err != nil {
+			t.Fatalf("JS error running %s: %v", expr, err)
+		}
+		if !res.ToBoolean() {
+			t.Fatalf("assertion failed: %s", expr)
+		}
+	}
+
+	t.Run("empty_slice_with_props", func(t *testing.T) {
+		vm := goja.New()
+		arr := toJSArrayWithProps(vm, []string{}, map[string]any{"truncated": false, "total": 0})
+		runAssert(t, vm, arr, `
+			Array.isArray(arr) &&
+			arr.length === 0 &&
+			Object.keys(arr).length === 0 &&
+			arr.truncated === false &&
+			arr.total === 0 &&
+			(() => {
+				const d = Object.getOwnPropertyDescriptor(arr, "truncated");
+				return d && d.enumerable === false && d.writable === false && d.configurable === false;
+			})()
+		`)
+	})
+
+	t.Run("single_numeric_int_slice", func(t *testing.T) {
+		vm := goja.New()
+		arr := toJSArrayWithProps(vm, []int{5}, map[string]any{"count": 1})
+		runAssert(t, vm, arr, `
+			Array.isArray(arr) &&
+			arr.length === 1 &&
+			arr[0] === 5 &&
+			arr.count === 1 &&
+			Object.keys(arr).join(",") === "0"
+		`)
+	})
+
+	t.Run("single_numeric_any_slice", func(t *testing.T) {
+		vm := goja.New()
+		arr := toJSArrayWithProps(vm, []any{5}, nil)
+		runAssert(t, vm, arr, `
+			Array.isArray(arr) &&
+			arr.length === 1 &&
+			arr[0] === 5
+		`)
+	})
+
+	t.Run("multi_element_strings_with_props", func(t *testing.T) {
+		vm := goja.New()
+		arr := toJSArrayWithProps(vm, []string{"alpha", "beta", "gamma"}, map[string]any{
+			"truncated": true,
+			"total":     10,
+		})
+		runAssert(t, vm, arr, `
+			Array.isArray(arr) &&
+			arr.length === 3 &&
+			JSON.stringify(arr) === '["alpha","beta","gamma"]' &&
+			Object.keys(arr).join(",") === "0,1,2" &&
+			arr.truncated === true &&
+			arr.total === 10
+		`)
+	})
+
+	t.Run("multi_element_structs_with_props", func(t *testing.T) {
+		vm := goja.New()
+		vm.SetFieldNameMapper(goja.TagFieldNameMapper("json", true))
+		hits := []grepManyHit{
+			{File: "a.go", Line: 10, Text: "foo"},
+			{File: "b.go", Line: 20, Text: "bar"},
+		}
+		arr := toJSArrayWithProps(vm, hits, map[string]any{"truncated": false})
+		runAssert(t, vm, arr, `
+			Array.isArray(arr) &&
+			arr.length === 2 &&
+			arr[0].file === "a.go" && arr[0].line === 10 && arr[0].text === "foo" &&
+			arr[1].file === "b.go" && arr[1].line === 20 && arr[1].text === "bar" &&
+			arr.truncated === false &&
+			Object.keys(arr).join(",") === "0,1"
+		`)
+	})
+}
+
+func TestToJSValueArrays(t *testing.T) {
+	runAssert := func(t *testing.T, vm *goja.Runtime, val goja.Value, expr string) {
+		t.Helper()
+		if err := vm.Set("v", val); err != nil {
+			t.Fatalf("vm.Set: %v", err)
+		}
+		res, err := vm.RunString(expr)
+		if err != nil {
+			t.Fatalf("JS error running %s: %v", expr, err)
+		}
+		if !res.ToBoolean() {
+			t.Fatalf("assertion failed: %s", expr)
+		}
+	}
+
+	t.Run("empty_any_and_string_slices", func(t *testing.T) {
+		vm := goja.New()
+		runAssert(t, vm, toJSValue(vm, []any{}), `Array.isArray(v) && v.length === 0`)
+		runAssert(t, vm, toJSValue(vm, []string{}), `Array.isArray(v) && v.length === 0`)
+	})
+
+	t.Run("single_numeric_any_slice", func(t *testing.T) {
+		vm := goja.New()
+		runAssert(t, vm, toJSValue(vm, []any{5}), `Array.isArray(v) && v.length === 1 && v[0] === 5`)
+	})
+
+	t.Run("multi_string_slice", func(t *testing.T) {
+		vm := goja.New()
+		runAssert(t, vm, toJSValue(vm, []string{"x", "y", "z"}), `
+			Array.isArray(v) &&
+			v.length === 3 &&
+			JSON.stringify(v) === '["x","y","z"]'
+		`)
+	})
+
+	t.Run("nested_any_with_nil_and_maps", func(t *testing.T) {
+		vm := goja.New()
+		in := []any{
+			nil,
+			map[string]any{
+				"nested": 42,
+				"inner":  []any{nil, "ok"},
+			},
+			map[string]string{"k": "val"},
+			[]string{"p", "q"},
+			7,
+		}
+		runAssert(t, vm, toJSValue(vm, in), `
+			Array.isArray(v) &&
+			v.length === 5 &&
+			v[0] === null &&
+			v[1].nested === 42 &&
+			Array.isArray(v[1].inner) &&
+			v[1].inner.length === 2 &&
+			v[1].inner[0] === null &&
+			v[1].inner[1] === "ok" &&
+			v[2].k === "val" &&
+			Array.isArray(v[3]) &&
+			v[3].length === 2 &&
+			v[3][0] === "p" &&
+			v[3][1] === "q" &&
+			v[4] === 7
+		`)
+	})
+}
+
+func BenchmarkToJSArrayWithProps_Strings2000(b *testing.B) {
+	items := make([]string, 2000)
+	for i := range items {
+		items[i] = fmt.Sprintf("path/to/file_%04d.go", i)
+	}
+	props := map[string]any{"truncated": false, "total": len(items)}
+	vm := goja.New()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		_ = toJSArrayWithProps(vm, items, props)
+	}
+}
+
+func BenchmarkToJSArrayWithProps_GrepManyHits500(b *testing.B) {
+	items := make([]grepManyHit, 500)
+	for i := range items {
+		items[i] = grepManyHit{
+			File: fmt.Sprintf("pkg/mod/file_%03d.go", i),
+			Line: i + 1,
+			Text: "func example() error { return nil }",
+		}
+	}
+	props := map[string]any{"truncated": false}
+	vm := goja.New()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		_ = toJSArrayWithProps(vm, items, props)
+	}
+}
+
+func BenchmarkToJSValue_Strings1000(b *testing.B) {
+	items := make([]string, 1000)
+	for i := range items {
+		items[i] = fmt.Sprintf("item_%04d", i)
+	}
+	vm := goja.New()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		_ = toJSValue(vm, items)
+	}
+}
+
+
+func TestIsGitMetadataPathZeroAllocsAndEdgeCases(t *testing.T) {
+	sep := string(filepath.Separator)
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{path: ".git", want: true},
+		{path: "./.git", want: true},
+		{path: ".git/config", want: true},
+		{path: "./.git/config", want: true},
+		{path: "sub/.git/hooks/pre-commit", want: true},
+		{path: ".GIT/config", want: true},
+		{path: "sub/.GiT/HEAD", want: true},
+		{path: "/tmp/ws/.git/index", want: true},
+		{path: "sub" + sep + ".git/config", want: true},
+		{path: "." + sep + ".GIT" + sep + "config", want: true},
+		{path: "", want: false},
+		{path: ".", want: false},
+		{path: "./", want: false},
+		{path: ".gitignore", want: false},
+		{path: ".github/workflows/ci.yml", want: false},
+		{path: ".gitmodules", want: false},
+		{path: "repo.git/config", want: false},
+		{path: ".git2/config", want: false},
+		{path: "src/git.go", want: false},
+		{path: "/tmp/ws/pkg/file.go", want: false},
+	}
+
+	for _, tc := range cases {
+		if got := isGitMetadataPath(tc.path); got != tc.want {
+			t.Errorf("isGitMetadataPath(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+
+	allocPaths := []string{
+		"/tmp/workspace/internal/pkg/service/handler.go",
+		"sub" + sep + ".GIT/hooks/pre-commit",
+		"./.github/workflows/ci.yml",
+	}
+	for _, p := range allocPaths {
+		allocs := testing.AllocsPerRun(100, func() {
+			_ = isGitMetadataPath(p)
+		})
+		if allocs != 0 {
+			t.Errorf("isGitMetadataPath(%q) allocated %v times per run, want 0", p, allocs)
+		}
+	}
+}
+
+func TestCommitStagedBareGitAndCommonDirRejection(t *testing.T) {
+	t.Run("atomic_bare_repo_layout", func(t *testing.T) {
+		ws := t.TempDir()
+		res := execNoShell(ws, `
+			fs.write("bare/HEAD", "ref: refs/heads/main\n");
+			fs.write("bare/objects/pack/placeholder", "x");
+			fs.write("bare/config", "[core]\n\tbare = true\n");
+		`)
+		if res.Error == "" || !strings.Contains(res.Error, "allowShell=false") {
+			t.Fatalf("expected allowShell=false rejection for bare repo layout, got: %q", res.Error)
+		}
+		for _, rel := range []string{"bare/HEAD", "bare/objects/pack/placeholder", "bare/config"} {
+			if _, err := os.Stat(filepath.Join(ws, rel)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected %s not to be written to disk, stat err=%v", rel, err)
+			}
+		}
+	})
+
+	t.Run("symlink_swap_hides_bare_repo_layout", func(t *testing.T) {
+		ws := t.TempDir()
+		dirA := filepath.Join(ws, "dirA")
+		dirB := filepath.Join(ws, "dirB")
+		mustMkdirAll(t, dirA)
+		mustMkdirAll(t, dirB)
+
+		sb := &sandbox{
+			root:            ws,
+			configuredRoot:  ws,
+			atomic:          true,
+			originals:       make(map[string]origFileSnap),
+			absByRel:        make(map[string]string),
+			committedOnDisk: make(map[string]bool),
+			staged:          make(map[string][]byte),
+		}
+
+		// Stage HEAD in dirA and objects/... in dirB: separate directories pass staging.
+		absA, relA, err := sb.resolvePath("dirA/HEAD")
+		if err != nil {
+			t.Fatalf("resolvePath dirA/HEAD: %v", err)
+		}
+		if err := sb.stageWrite(absA, relA, []byte("ref: refs/heads/main\n")); err != nil {
+			t.Fatalf("stage dirA/HEAD: %v", err)
+		}
+		absB, relB, err := sb.resolvePath("dirB/objects/pack/placeholder")
+		if err != nil {
+			t.Fatalf("resolvePath dirB/objects/pack/placeholder: %v", err)
+		}
+		if err := sb.stageWrite(absB, relB, []byte("x")); err != nil {
+			t.Fatalf("stage dirB/objects/pack/placeholder: %v", err)
+		}
+
+		// Swap dirA to a symlink pointing to dirB before commitStaged runs.
+		if err := os.Remove(dirA); err != nil {
+			t.Fatalf("remove dirA: %v", err)
+		}
+		if err := os.Symlink(dirB, dirA); err != nil {
+			t.Fatalf("symlink dirA -> dirB: %v", err)
+		}
+
+		err = sb.commitStaged()
+		if err == nil || !strings.Contains(err.Error(), "allowShell=false") {
+			t.Fatalf("expected commitStaged to reject symlink-swapped bare repo layout, got: %v", err)
+		}
+		for _, p := range []string{filepath.Join(dirB, "HEAD"), filepath.Join(dirB, "objects", "pack", "placeholder")} {
+			if _, serr := os.Stat(p); !errors.Is(serr, os.ErrNotExist) {
+				t.Fatalf("expected %s not to be written to disk, stat err=%v", p, serr)
+			}
+		}
+	})
+
+	t.Run("commondir_bare_repo_layout", func(t *testing.T) {
+		ws := t.TempDir()
+		mustMkdirAll(t, filepath.Join(ws, "shared", "objects"))
+
+		sb := &sandbox{
+			root:            ws,
+			configuredRoot:  ws,
+			atomic:          true,
+			originals:       make(map[string]origFileSnap),
+			absByRel:        make(map[string]string),
+			committedOnDisk: make(map[string]bool),
+			staged:          make(map[string][]byte),
+		}
+
+		absHead, relHead, err := sb.resolvePath("wt/HEAD")
+		if err != nil {
+			t.Fatalf("resolvePath wt/HEAD: %v", err)
+		}
+		if err := sb.stageWrite(absHead, relHead, []byte("ref: refs/heads/main\n")); err != nil {
+			t.Fatalf("stage wt/HEAD: %v", err)
+		}
+		absCD, relCD, err := sb.resolvePath("wt/commondir")
+		if err != nil {
+			t.Fatalf("resolvePath wt/commondir: %v", err)
+		}
+		err = sb.stageWrite(absCD, relCD, []byte("../shared\n"))
+		if err == nil {
+			err = sb.commitStaged()
+		}
+		if err == nil || !strings.Contains(err.Error(), "allowShell=false") {
+			t.Fatalf("expected allowShell=false rejection for commondir bare layout, got: %v", err)
+		}
+		for _, rel := range []string{"wt/HEAD", "wt/commondir"} {
+			if _, serr := os.Stat(filepath.Join(ws, rel)); !errors.Is(serr, os.ErrNotExist) {
+				t.Fatalf("expected %s not to be written to disk, stat err=%v", rel, serr)
+			}
+		}
+	})
+
+	t.Run("parent_bare_repo_ancestor_walk", func(t *testing.T) {
+		parentBare := t.TempDir()
+		mustWriteFile(t, filepath.Join(parentBare, "HEAD"), "ref: refs/heads/main\n")
+		mustMkdirAll(t, filepath.Join(parentBare, "objects"))
+		ws := filepath.Join(parentBare, "hooks")
+		mustMkdirAll(t, ws)
+
+		res := execNoShell(ws, `fs.write("pre-commit", "#!/bin/sh\necho pwned\n");`)
+		if res.Error == "" || !strings.Contains(res.Error, "allowShell=false") {
+			t.Fatalf("expected ancestor bare repo hook write to be blocked, got: %q", res.Error)
+		}
+		if _, err := os.Stat(filepath.Join(ws, "pre-commit")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected pre-commit not to be written, stat err=%v", err)
+		}
+	})
+}
+
+func TestPostWriteKnownRegularHint(t *testing.T) {
+	t.Run("commondir_still_invalidates_caches_with_hint", func(t *testing.T) {
+		globalWorkspaceCommonDirs.reset()
+		t.Cleanup(globalWorkspaceCommonDirs.reset)
+
+		ws := t.TempDir()
+		subDir := filepath.Join(ws, "a")
+		mustMkdirAll(t, subDir)
+		commondirPath := filepath.Join(subDir, "commondir")
+
+		s := &sandbox{
+			root:           ws,
+			realRoot:       ws,
+			configuredRoot: ws,
+			commonDirDiskCache: map[string]cachedCommonDirRead{
+				subDir: {ok: true, data: []byte("..\n")},
+			},
+			workspaceCommonDirs: &workspaceCommonDirCache{root: ws},
+		}
+		globalKey := workspaceCommonDirCacheKey{root: ws, scanCap: maxWorkspaceCommonDirScanEntries}
+		globalWorkspaceCommonDirs.put(globalKey, workspaceCommonDirCache{root: ws})
+
+		lstatChecked, isSymlink := s.invalidateCommonDirCacheForPathWithHint(commondirPath, true)
+		if !lstatChecked || isSymlink {
+			t.Fatalf("expected (lstatChecked=true, isSymlink=false), got (%v, %v)", lstatChecked, isSymlink)
+		}
+		if _, ok := s.commonDirDiskCache[subDir]; ok {
+			t.Fatalf("expected commonDirDiskCache entry for %q to be deleted", subDir)
+		}
+		if s.workspaceCommonDirs != nil {
+			t.Fatalf("expected workspaceCommonDirs to be invalidated for commondir write")
+		}
+		if _, _, size := globalWorkspaceCommonDirs.stats(); size != 0 {
+			t.Fatalf("expected globalWorkspaceCommonDirs to be invalidated, got size=%d", size)
+		}
+
+		// Re-populate caches and verify indexCommittedPathWithHint(..., true) also invalidates commondir caches.
+		s.commonDirDiskCache[subDir] = cachedCommonDirRead{ok: true, data: []byte("..\n")}
+		s.workspaceCommonDirs = &workspaceCommonDirCache{root: ws}
+		globalWorkspaceCommonDirs.put(globalKey, workspaceCommonDirCache{root: ws})
+
+		s.indexCommittedPathWithHint(commondirPath, true)
+		if !s.committedCommonDirs[subDir] {
+			t.Fatalf("expected committedCommonDirs[%q] to be recorded", subDir)
+		}
+		if _, ok := s.commonDirDiskCache[subDir]; ok {
+			t.Fatalf("expected commonDirDiskCache entry for %q to be deleted by indexCommittedPathWithHint", subDir)
+		}
+		if s.workspaceCommonDirs != nil {
+			t.Fatalf("expected workspaceCommonDirs to be invalidated by indexCommittedPathWithHint")
+		}
+		if _, _, size := globalWorkspaceCommonDirs.stats(); size != 0 {
+			t.Fatalf("expected globalWorkspaceCommonDirs to be invalidated by indexCommittedPathWithHint, got size=%d", size)
+		}
+	})
+
+	t.Run("git_metadata_write_still_invalidates_git_validation_with_hint", func(t *testing.T) {
+		globalGitValidation.reset()
+		t.Cleanup(globalGitValidation.reset)
+
+		ws := makeGitRepoWithLooseObjects(t, 0)
+		ageGitRepoTimestamps(t, ws, 10*time.Second)
+
+		s := &sandbox{
+			root:            ws,
+			realRoot:        ws,
+			configuredRoot:  ws,
+			allowShell:      true,
+			ctx:             context.Background(),
+			originals:       make(map[string]origFileSnap),
+			absByRel:        make(map[string]string),
+			committedOnDisk: make(map[string]bool),
+			staged:          make(map[string][]byte),
+			netDiffCache:    make(map[string]cachedNetDiff),
+		}
+		if _, err := s.getValidatedGitConfigOverrides(ws); err != nil {
+			t.Fatalf("warm-up failed: %v", err)
+		}
+		if _, _, _, size := globalGitValidation.stats(); size != 1 {
+			t.Fatalf("expected global git validation cache size=1, got %d", size)
+		}
+
+		// Ordinary non-git regular file with knownRegular=true preserves both caches.
+		s.afterWriteResolvedFileWithHint(filepath.Join(ws, "regular.txt"), []byte("ok\n"), true)
+		if _, _, _, size := globalGitValidation.stats(); size != 1 {
+			t.Fatalf("expected global git validation cache preserved for ordinary file, got size=%d", size)
+		}
+		if len(s.gitValidationCache) != 1 {
+			t.Fatalf("expected local gitValidationCache preserved for ordinary file, got %d", len(s.gitValidationCache))
+		}
+
+		// Git metadata write with knownRegular=true still invalidates both caches.
+		s.afterWriteResolvedFileWithHint(filepath.Join(ws, ".git", "config"), []byte("[core]\n\tbare = false\n"), true)
+		if _, _, _, size := globalGitValidation.stats(); size != 0 {
+			t.Fatalf("expected global git validation cache invalidated for .git/config write, got size=%d", size)
+		}
+		if len(s.gitValidationCache) != 0 {
+			t.Fatalf("expected local gitValidationCache invalidated for .git/config write, got %d", len(s.gitValidationCache))
+		}
+	})
+
+	t.Run("known_regular_skips_lstat_for_non_commondir", func(t *testing.T) {
+		globalWorkspaceCommonDirs.reset()
+		t.Cleanup(globalWorkspaceCommonDirs.reset)
+
+		ws := t.TempDir()
+		cleanRegular := filepath.Clean(filepath.Join(ws, "regular.go"))
+		mustWriteFile(t, cleanRegular, "package p\n")
+
+		s := &sandbox{
+			root:               ws,
+			realRoot:           ws,
+			configuredRoot:     ws,
+			commonDirDiskCache: map[string]cachedCommonDirRead{},
+		}
+
+		allocs := testing.AllocsPerRun(100, func() {
+			lstatChecked, isSymlink := s.invalidateCommonDirCacheForPathWithHint(cleanRegular, true)
+			if !lstatChecked || isSymlink {
+				t.Fatalf("unexpected hint result: (%v, %v)", lstatChecked, isSymlink)
+			}
+			s.indexCommittedPathWithHint(cleanRegular, true)
+		})
+		if allocs != 0 {
+			t.Fatalf("expected 0 allocs when knownRegular=true skips os.Lstat, got %v", allocs)
+		}
+	})
+}
+
