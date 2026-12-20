@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -574,5 +575,252 @@ JSON.stringify({ ok: res.ok, status: res.status, data: res.json(), bigTrunc: big
 	})
 	if rAfterOff.Error != "" || rAfterOff.Result != "undefined" {
 		t.Fatalf("expected net unbound after disabling policy, err=%q res=%#v", rAfterOff.Error, rAfterOff.Result)
+	}
+}
+
+func TestNetFetchOptionsEncodingAndAudit(t *testing.T) {
+	dir := t.TempDir()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ua":
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte(r.Header.Get("User-Agent")))
+		case "/bin":
+			w.Header().Add("X-Multi", "a")
+			w.Header().Add("X-Multi", "b")
+			_, _ = w.Write([]byte{0x00, 0x01, 0xfe, 0xff})
+		case "/badjson":
+			_, _ = w.Write([]byte("{not-json"))
+		case "/redir-evil":
+			http.Redirect(w, r, "https://evil.example/nope", http.StatusFound)
+		case "/read-err":
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("partial"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+				}
+			}
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer srv.Close()
+	srvURL, _ := url.Parse(srv.URL)
+
+	prevNet := setGlobalNetPolicy(&netPolicy{
+		Enabled:             true,
+		AllowHosts:          []string{srvURL.Hostname()},
+		allowPrivateForTest: true,
+	})
+	defer setGlobalNetPolicy(prevNet)
+
+	// 1. dryRun blocks mutating methods while allowing GET and HEAD.
+	for _, method := range []string{"POST", "PUT", "PATCH", "DELETE"} {
+		r := runCodeExec(ExecRequest{
+			ReadOnly: false,
+			DryRun:   true,
+			Cwd:      dir,
+			Code:     `net.fetch("` + srv.URL + `/ok", { method: "` + method + `" })`,
+		})
+		if !strings.Contains(r.Error, "not allowed in read-only or dryRun mode") {
+			t.Fatalf("expected dryRun %s block, got %q", method, r.Error)
+		}
+	}
+	rDryGet := runCodeExec(ExecRequest{
+		ReadOnly: false,
+		DryRun:   true,
+		Cwd:      dir,
+		Code:     `net.fetch("` + srv.URL + `/ok", { method: "GET" }).status`,
+	})
+	if rDryGet.Error != "" || rDryGet.Result != int64(200) {
+		t.Fatalf("expected dryRun GET to succeed, err=%q res=%#v", rDryGet.Error, rDryGet.Result)
+	}
+
+	// 2. base64 encoding, header flattening, .json() rejection, and invalid JSON parse error.
+	expectedB64 := base64.StdEncoding.EncodeToString([]byte{0x00, 0x01, 0xfe, 0xff})
+	rB64 := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `
+var res = net.fetch("` + srv.URL + `/bin", { encoding: "base64" });
+var jsonErr = "";
+try {
+  res.json();
+} catch (e) {
+  jsonErr = String(e);
+}
+JSON.stringify({ body: res.body, bytes: res.bytes, multi: res.headers["X-Multi"], jsonErr: jsonErr });
+`,
+	})
+	if rB64.Error != "" {
+		t.Fatalf("rB64 error: %s", rB64.Error)
+	}
+	var b64Out struct {
+		Body    string `json:"body"`
+		Bytes   int    `json:"bytes"`
+		Multi   string `json:"multi"`
+		JsonErr string `json:"jsonErr"`
+	}
+	if err := json.Unmarshal([]byte(rB64.Result.(string)), &b64Out); err != nil {
+		t.Fatal(err)
+	}
+	if b64Out.Body != expectedB64 || b64Out.Bytes != 4 || b64Out.Multi != "a, b" {
+		t.Fatalf("unexpected base64 response: %+v", b64Out)
+	}
+	if !strings.Contains(b64Out.JsonErr, "json() requires utf8 encoding") {
+		t.Fatalf("expected base64 json() error, got %q", b64Out.JsonErr)
+	}
+
+	rBadJSON := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code:     `net.fetch("` + srv.URL + `/badjson").json()`,
+	})
+	if !strings.Contains(rBadJSON.Error, "json parse error") {
+		t.Fatalf("expected json parse error, got %q", rBadJSON.Error)
+	}
+
+	// 3. Invalid options: missing URL (TypeError), non-object opts (TypeError), bad method/encoding/body size.
+	invalidCases := []struct {
+		name string
+		code string
+		want string
+	}{
+		{
+			name: "missing_url",
+			code: `net.fetch()`,
+			want: "TypeError: net.fetch(url, opts?) requires url",
+		},
+		{
+			name: "non_object_opts",
+			code: `net.fetch("` + srv.URL + `/ok", "not-an-object")`,
+			want: "TypeError: net.fetch(url, opts?): opts must be an object",
+		},
+		{
+			name: "unsupported_method",
+			code: `net.fetch("` + srv.URL + `/ok", { method: "TRACE" })`,
+			want: `unsupported HTTP method "TRACE"`,
+		},
+		{
+			name: "unsupported_encoding",
+			code: `net.fetch("` + srv.URL + `/ok", { encoding: "latin1" })`,
+			want: `unsupported encoding "latin1"`,
+		},
+		{
+			name: "body_too_large",
+			code: `net.fetch("` + srv.URL + `/ok", { method: "POST", body: "a".repeat(512 * 1024 + 1) })`,
+			want: "request body exceeds",
+		},
+	}
+	for _, tc := range invalidCases {
+		r := runCodeExec(ExecRequest{
+			ReadOnly: false,
+			Cwd:      dir,
+			Code:     tc.code,
+		})
+		if !strings.Contains(r.Error, tc.want) {
+			t.Fatalf("%s: expected error containing %q, got %q", tc.name, tc.want, r.Error)
+		}
+	}
+
+	// 4. Default User-Agent vs caller-provided User-Agent.
+	rUA := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `
+var defUA = net.fetch("` + srv.URL + `/ua").body;
+var customUA = net.fetch("` + srv.URL + `/ua", { headers: { "User-Agent": "custom-agent/1.0" } }).body;
+JSON.stringify({ defUA: defUA, customUA: customUA });
+`,
+	})
+	if rUA.Error != "" {
+		t.Fatalf("rUA error: %s", rUA.Error)
+	}
+	var uaOut struct {
+		DefUA    string `json:"defUA"`
+		CustomUA string `json:"customUA"`
+	}
+	if err := json.Unmarshal([]byte(rUA.Result.(string)), &uaOut); err != nil {
+		t.Fatal(err)
+	}
+	if uaOut.DefUA != "code-mode-mcp/"+serverVersion || uaOut.CustomUA != "custom-agent/1.0" {
+		t.Fatalf("unexpected User-Agent values: %+v", uaOut)
+	}
+
+	// 5. Audit net events on success, client.Do failure, and response body read failure.
+	auditPath := filepath.Join(dir, "net-audit.jsonl")
+	logger, err := openAuditLogger(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevAudit := setGlobalAuditLogger(logger)
+	defer func() {
+		setGlobalAuditLogger(prevAudit)
+		_ = logger.Close()
+	}()
+
+	rOk := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code:     `net.fetch("` + srv.URL + `/ok").status`,
+	})
+	if rOk.Error != "" {
+		t.Fatalf("rOk error: %s", rOk.Error)
+	}
+	rDoErr := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code:     `net.fetch("` + srv.URL + `/redir-evil")`,
+	})
+	if !strings.Contains(rDoErr.Error, "redirect blocked") {
+		t.Fatalf("expected redirect blocked error, got %q", rDoErr.Error)
+	}
+	rReadErr := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code:     `net.fetch("` + srv.URL + `/read-err")`,
+	})
+	if rReadErr.Error == "" {
+		t.Fatal("expected body read error on truncated hijacked response")
+	}
+
+	if err := logger.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 audit entries, got %d:\n%s", len(lines), string(raw))
+	}
+	var entries [3]auditEntry
+	for i, line := range lines {
+		if err := json.Unmarshal([]byte(line), &entries[i]); err != nil {
+			t.Fatalf("unmarshal audit entry %d: %v", i, err)
+		}
+		if len(entries[i].NetRequests) != 1 {
+			t.Fatalf("entry %d: expected 1 net request, got %+v", i, entries[i].NetRequests)
+		}
+	}
+	okEv := entries[0].NetRequests[0]
+	if okEv.Method != "GET" || okEv.Status != 200 || okEv.Bytes != len(`{"ok":true}`) || okEv.Error != "" {
+		t.Fatalf("unexpected success audit event: %+v", okEv)
+	}
+	doErrEv := entries[1].NetRequests[0]
+	if doErrEv.Method != "GET" || doErrEv.Status != 0 || !strings.Contains(doErrEv.Error, "redirect blocked") {
+		t.Fatalf("unexpected client.Do error audit event: %+v", doErrEv)
+	}
+	readErrEv := entries[2].NetRequests[0]
+	if readErrEv.Method != "GET" || readErrEv.Status != 200 || readErrEv.Error == "" {
+		t.Fatalf("unexpected body read error audit event: %+v", readErrEv)
 	}
 }

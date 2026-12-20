@@ -210,7 +210,27 @@ func bindNetAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool) {
 	})
 }
 
-func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, call goja.FunctionCall) goja.Value {
+type netFetchOpts struct {
+	url      *url.URL
+	method   string
+	headers  map[string]string
+	body     string
+	timeout  time.Duration
+	maxBytes int
+	encoding string
+}
+
+type netFetchResult struct {
+	statusCode int
+	status     string
+	finalURL   string
+	headers    http.Header
+	body       []byte
+	truncated  bool
+	durationMs int64
+}
+
+func parseNetFetchOpts(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, call goja.FunctionCall) netFetchOpts {
 	const sig = "net.fetch(url, opts?)"
 	if len(call.Arguments) < 1 {
 		panic(vm.NewTypeError(sig + " requires url"))
@@ -221,7 +241,7 @@ func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, c
 		panic(vm.NewGoError(err))
 	}
 	method := http.MethodGet
-	headers := make(map[string]string)
+	var headers map[string]string
 	reqBody := ""
 	timeoutMs := defaultNetTimeoutMs
 	maxBytes := defaultNetMaxBytes
@@ -250,7 +270,9 @@ func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, c
 		}
 		if hv, ok := o.get("headers"); ok && !goja.IsUndefined(hv) && !goja.IsNull(hv) {
 			if hobj, ok := hv.(*goja.Object); ok {
-				for _, k := range hobj.Keys() {
+				keys := hobj.Keys()
+				headers = make(map[string]string, len(keys))
+				for _, k := range keys {
 					headers[k] = formatJSVal(hobj.Get(k))
 				}
 			}
@@ -276,72 +298,107 @@ func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, c
 	timeoutMs = min(timeoutMs, maxNetTimeoutMs)
 	maxBytes = min(maxBytes, hardNetMaxBytes)
 
+	return netFetchOpts{
+		url:      u,
+		method:   method,
+		headers:  headers,
+		body:     reqBody,
+		timeout:  time.Duration(timeoutMs) * time.Millisecond,
+		maxBytes: maxBytes,
+		encoding: encoding,
+	}
+}
+
+func executeNetFetch(sb *sandbox, policy *netPolicy, opts netFetchOpts) (netFetchResult, error) {
 	var bodyReader io.Reader
-	if reqBody != "" {
-		bodyReader = strings.NewReader(reqBody)
+	if opts.body != "" {
+		bodyReader = strings.NewReader(opts.body)
 	}
-	httpReq, err := http.NewRequestWithContext(sb.ctx, method, u.String(), bodyReader)
+	reqURL := opts.url.String()
+	httpReq, err := http.NewRequestWithContext(sb.ctx, opts.method, reqURL, bodyReader)
 	if err != nil {
-		panic(vm.NewGoError(err))
+		return netFetchResult{}, err
 	}
-	for k, v := range headers {
+	for k, v := range opts.headers {
 		httpReq.Header.Set(k, v)
 	}
 	if httpReq.Header.Get("User-Agent") == "" {
 		httpReq.Header.Set("User-Agent", "code-mode-mcp/"+serverVersion)
 	}
 
-	client := buildSafeHTTPClient(policy, time.Duration(timeoutMs)*time.Millisecond)
+	client := buildSafeHTTPClient(policy, opts.timeout)
 	t0 := time.Now()
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		dur := time.Since(t0).Milliseconds()
-		sb.recordAuditNetEvent(auditNetEvent{Method: method, URL: u.String(), DurationMs: dur, Error: err.Error()})
-		panic(vm.NewGoError(err))
+		sb.recordAuditNetEvent(auditNetEvent{Method: opts.method, URL: reqURL, DurationMs: dur, Error: err.Error()})
+		return netFetchResult{}, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxBytes)+1))
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, int64(opts.maxBytes)+1))
 	if err != nil {
 		dur := time.Since(t0).Milliseconds()
-		sb.recordAuditNetEvent(auditNetEvent{Method: method, URL: u.String(), Status: resp.StatusCode, DurationMs: dur, Error: err.Error()})
-		panic(vm.NewGoError(err))
+		sb.recordAuditNetEvent(auditNetEvent{Method: opts.method, URL: reqURL, Status: resp.StatusCode, DurationMs: dur, Error: err.Error()})
+		return netFetchResult{}, err
 	}
-	truncated := len(raw) > maxBytes
+	truncated := len(raw) > opts.maxBytes
 	if truncated {
-		raw = raw[:maxBytes]
+		raw = raw[:opts.maxBytes]
 	}
 	dur := time.Since(t0).Milliseconds()
-	sb.recordAuditNetEvent(auditNetEvent{Method: method, URL: u.String(), Status: resp.StatusCode, Bytes: len(raw), DurationMs: dur})
+	sb.recordAuditNetEvent(auditNetEvent{Method: opts.method, URL: reqURL, Status: resp.StatusCode, Bytes: len(raw), DurationMs: dur})
 
-	respHeaders := make(map[string]string, len(resp.Header))
-	for k, vs := range resp.Header {
+	return netFetchResult{
+		statusCode: resp.StatusCode,
+		status:     resp.Status,
+		finalURL:   resp.Request.URL.String(),
+		headers:    resp.Header,
+		body:       raw,
+		truncated:  truncated,
+		durationMs: dur,
+	}, nil
+}
+
+func buildNetFetchResponse(vm *goja.Runtime, opts netFetchOpts, res netFetchResult) goja.Value {
+	respHeaders := make(map[string]string, len(res.headers))
+	for k, vs := range res.headers {
 		respHeaders[k] = strings.Join(vs, ", ")
 	}
-	bodyStr := string(raw)
-	if encoding == "base64" {
-		bodyStr = base64.StdEncoding.EncodeToString(raw)
+	bodyStr := string(res.body)
+	if opts.encoding == "base64" {
+		bodyStr = base64.StdEncoding.EncodeToString(res.body)
 	}
 
 	return vm.ToValue(map[string]any{
-		"ok":         resp.StatusCode >= 200 && resp.StatusCode < 300,
-		"status":     resp.StatusCode,
-		"statusText": resp.Status,
-		"url":        resp.Request.URL.String(),
-		"method":     method,
+		"ok":         res.statusCode >= 200 && res.statusCode < 300,
+		"status":     res.statusCode,
+		"statusText": res.status,
+		"url":        res.finalURL,
+		"method":     opts.method,
 		"headers":    respHeaders,
 		"body":       bodyStr,
-		"truncated":  truncated,
-		"bytes":      len(raw),
-		"durationMs": dur,
+		"truncated":  res.truncated,
+		"bytes":      len(res.body),
+		"durationMs": res.durationMs,
 		"json": func() any {
-			if encoding != "utf8" {
+			if opts.encoding != "utf8" {
 				panic(vm.NewGoError(errors.New("net.fetch: json() requires utf8 encoding")))
 			}
 			var out any
-			if err := json.Unmarshal(raw, &out); err != nil {
+			if err := json.Unmarshal(res.body, &out); err != nil {
 				panic(vm.NewGoError(fmt.Errorf("net.fetch: json parse error: %w", err)))
 			}
 			return out
 		},
 	})
+}
+
+func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, call goja.FunctionCall) goja.Value {
+	opts := parseNetFetchOpts(vm, sb, policy, readOnly, call)
+	res, err := executeNetFetch(sb, policy, opts)
+	if err != nil {
+		panic(vm.NewGoError(err))
+	}
+	return buildNetFetchResponse(vm, opts, res)
 }
