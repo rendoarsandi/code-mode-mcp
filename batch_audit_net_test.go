@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -10,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/dop251/goja"
 )
 
 func TestDefaultSessionPersistenceIsolationAndVars(t *testing.T) {
@@ -263,6 +267,265 @@ JSON.stringify({ totalHits: hits.totalHits, truncated: hits.truncated, items: hi
 	if gm.Items[2].Count != 0 {
 		// Case-sensitive string pattern "epsilon" should not match "Epsilon".
 		t.Fatalf("expected case-sensitive miss on item 2, got %+v", gm.Items[2])
+	}
+}
+
+func TestReadManyAndGrepManyTypeErrorsAndSparseArrays(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.go"), []byte("package a\nfunc Alpha() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	typeErrCases := []struct {
+		name    string
+		code    string
+		wantSub string
+	}{
+		{
+			name:    "readMany missing arg",
+			code:    `fs.readMany()`,
+			wantSub: "fs.readMany(paths, opts?) requires an array of paths or {path, startLine?, endLine?, numbered?} objects",
+		},
+		{
+			name:    "readMany null arg",
+			code:    `fs.readMany(null)`,
+			wantSub: "fs.readMany(paths, opts?) requires an array of paths or {path, startLine?, endLine?, numbered?} objects",
+		},
+		{
+			name:    "readMany non-array first arg",
+			code:    `fs.readMany("a.go")`,
+			wantSub: "fs.readMany(paths, opts?): first argument must be an array",
+		},
+		{
+			name:    "readMany non-object opts",
+			code:    `fs.readMany(["a.go"], "bad")`,
+			wantSub: "fs.readMany(paths, opts?): opts must be an object",
+		},
+		{
+			name:    "readMany item missing path",
+			code:    `fs.readMany([{ startLine: 1 }])`,
+			wantSub: "fs.readMany(paths, opts?): item 0 missing non-empty path",
+		},
+		{
+			name:    "readMany item blank path",
+			code:    `fs.readMany(["a.go", { path: "   " }])`,
+			wantSub: "fs.readMany(paths, opts?): item 1 missing non-empty path",
+		},
+		{
+			name:    "grepMany missing arg",
+			code:    `fs.grepMany()`,
+			wantSub: "fs.grepMany(patterns, globOrDir?, opts?) requires an array of patterns",
+		},
+		{
+			name:    "grepMany null arg",
+			code:    `fs.grepMany(null)`,
+			wantSub: "fs.grepMany(patterns, globOrDir?, opts?) requires an array of patterns",
+		},
+		{
+			name:    "grepMany non-array first arg",
+			code:    `fs.grepMany("Alpha")`,
+			wantSub: "fs.grepMany(patterns, globOrDir?, opts?): first argument must be an array",
+		},
+		{
+			name:    "grepMany item missing pattern",
+			code:    `fs.grepMany([/Alpha/, { name: "missing" }])`,
+			wantSub: "fs.grepMany(patterns, globOrDir?, opts?): item 1 missing pattern",
+		},
+	}
+	for _, tc := range typeErrCases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := runCodeExec(ExecRequest{
+				ReadOnly: true,
+				Cwd:      dir,
+				Code:     tc.code,
+			})
+			if r.Error == "" || !strings.Contains(r.Error, "TypeError") || !strings.Contains(r.Error, tc.wantSub) {
+				t.Fatalf("expected TypeError containing %q, got %q", tc.wantSub, r.Error)
+			}
+		})
+	}
+
+	// Empty and sparse/null/whitespace arrays for fs.readMany and fs.grepMany.
+	rSparse := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `
+var rEmpty = fs.readMany([]);
+var rSparse = fs.readMany([null, undefined, "   ", ,]);
+var rMixed = fs.readMany([null, "a.go", undefined, "  "]);
+var gEmpty = fs.grepMany([]);
+var gAllNull = fs.grepMany([null, undefined, ,]);
+var gMixed = fs.grepMany([null, /Alpha/, undefined], "*.go");
+JSON.stringify({
+  rEmptyIsArr: Array.isArray(rEmpty),
+  rEmptyLen: rEmpty.length,
+  rSparseIsArr: Array.isArray(rSparse),
+  rSparseLen: rSparse.length,
+  rMixedLen: rMixed.length,
+  rMixedPath: rMixed[0].path,
+  gEmptyIsArr: Array.isArray(gEmpty),
+  gEmptyLen: gEmpty.length,
+  gEmptyTotal: gEmpty.totalHits,
+  gEmptyTrunc: gEmpty.truncated,
+  gAllNullIsArr: Array.isArray(gAllNull),
+  gAllNullLen: gAllNull.length,
+  gAllNullTotal: gAllNull.totalHits,
+  gAllNullTrunc: gAllNull.truncated,
+  gMixedLen: gMixed.length,
+  gMixedTotal: gMixed.totalHits
+});
+`,
+	})
+	if rSparse.Error != "" {
+		t.Fatalf("sparse array test error: %s", rSparse.Error)
+	}
+	var got map[string]any
+	if err := json.Unmarshal([]byte(rSparse.Result.(string)), &got); err != nil {
+		t.Fatalf("unmarshal sparse result: %v", err)
+	}
+	if got["rEmptyIsArr"] != true || got["rEmptyLen"] != float64(0) ||
+		got["rSparseIsArr"] != true || got["rSparseLen"] != float64(0) ||
+		got["rMixedLen"] != float64(1) || got["rMixedPath"] != "a.go" {
+		t.Fatalf("unexpected readMany sparse results: %#v", got)
+	}
+	if got["gEmptyIsArr"] != true || got["gEmptyLen"] != float64(0) ||
+		got["gEmptyTotal"] != float64(0) || got["gEmptyTrunc"] != false ||
+		got["gAllNullIsArr"] != true || got["gAllNullLen"] != float64(0) ||
+		got["gAllNullTotal"] != float64(0) || got["gAllNullTrunc"] != false ||
+		got["gMixedLen"] != float64(1) || got["gMixedTotal"] != float64(1) {
+		t.Fatalf("unexpected grepMany sparse results: %#v", got)
+	}
+}
+
+func TestReadManyQuotaExhaustionCancelsEvenWhenOptional(t *testing.T) {
+	dir := t.TempDir()
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := strings.Repeat("line of text\n", 10)
+	for _, name := range []string{"a.txt", "b.txt", "c.txt"} {
+		if err := os.WriteFile(filepath.Join(realDir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cases := []struct {
+		name string
+		code string
+	}{
+		{
+			name: "full file read",
+			code: `readMany(["a.txt", "b.txt", "c.txt"], { optional: true })`,
+		},
+		{
+			name: "line range read",
+			code: `readMany([{ path: "a.txt", startLine: 1, endLine: 5 }, { path: "b.txt", startLine: 1, endLine: 5 }], { optional: true })`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sb := &sandbox{
+				ctx:      context.Background(),
+				root:     realDir,
+				realRoot: realDir,
+				staged:   make(map[string][]byte),
+				ledger:   newExecLedger(),
+			}
+			// Leave only 5 bytes of read budget so every file exceeds quota.
+			if err := sb.ledger.recordReadBytes(maxReadBytesPerExec - 5); err != nil {
+				t.Fatal(err)
+			}
+			vm := goja.New()
+			if err := vm.Set("readMany", func(call goja.FunctionCall) goja.Value {
+				return fsReadMany(vm, sb, call)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			_, runErr := vm.RunString(tc.code)
+			if runErr == nil {
+				t.Fatalf("expected quota error even with optional:true, got nil")
+			}
+			if !errors.Is(runErr, errReadQuotaExceeded) && !strings.Contains(runErr.Error(), errReadQuotaExceeded.Error()) {
+				t.Fatalf("expected errReadQuotaExceeded, got %v", runErr)
+			}
+		})
+	}
+}
+
+func TestGrepManyIgnoreOrderGrouping(t *testing.T) {
+	// Unit test groupGrepManySpecs: identical (globPat, ignore) in different order share one group.
+	ig1 := []string{"vendor/**", "dist/**"}
+	ig2 := []string{"dist/**", "vendor/**"}
+	specs := []grepManySpec{
+		{origIdx: 0, rawPattern: "p0", globPat: "*.go", ignore: ig1},
+		{origIdx: 1, rawPattern: "p1", globPat: "*.txt", ignore: []string{"tmp/**"}},
+		{origIdx: 2, rawPattern: "p2", globPat: "*.go", ignore: ig2},
+		{origIdx: 3, rawPattern: "p3", globPat: "*.go", ignore: []string{"dist/**"}},
+	}
+	groups := groupGrepManySpecs(specs)
+	if len(groups) != 3 {
+		t.Fatalf("expected 3 groups, got %d: %#v", len(groups), groups)
+	}
+	if len(groups[0]) != 2 || groups[0][0].origIdx != 0 || groups[0][1].origIdx != 2 {
+		t.Fatalf("expected group 0 to merge specs 0 and 2, got %#v", groups[0])
+	}
+	if len(groups[1]) != 1 || groups[1][0].origIdx != 1 {
+		t.Fatalf("expected group 1 to contain spec 1 (preserving first-seen order), got %#v", groups[1])
+	}
+	if len(groups[2]) != 1 || groups[2][0].origIdx != 3 {
+		t.Fatalf("expected group 2 to contain spec 3, got %#v", groups[2])
+	}
+	// Verify original ignore slice was not mutated in place.
+	if ig1[0] != "vendor/**" || ig1[1] != "dist/**" {
+		t.Fatalf("groupGrepManySpecs mutated input ignore slice: %#v", ig1)
+	}
+
+	// End-to-end JS verification with differently ordered ignore lists.
+	dir := t.TempDir()
+	for rel, content := range map[string]string{
+		"keep.go":        "package main\n// TOKEN_ONE TOKEN_TWO\n",
+		"skip1/bad1.go":  "package skip1\n// TOKEN_ONE\n",
+		"skip2/bad2.go":  "package skip2\n// TOKEN_TWO\n",
+	} {
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	r := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `
+var hits = fs.grepMany([
+  { pattern: "TOKEN_ONE", glob: "**/*.go", ignore: ["skip2/**", "skip1/**"] },
+  { pattern: "TOKEN_TWO", glob: "**/*.go", ignore: ["skip1/**", "skip2/**"] }
+]);
+JSON.stringify({ totalHits: hits.totalHits, truncated: hits.truncated, items: hits });
+`,
+	})
+	if r.Error != "" {
+		t.Fatalf("grepMany ignore-order error: %s", r.Error)
+	}
+	var gm struct {
+		TotalHits int              `json:"totalHits"`
+		Truncated bool             `json:"truncated"`
+		Items     []grepManyResult `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(r.Result.(string)), &gm); err != nil {
+		t.Fatalf("unmarshal grepMany ignore-order: %v", err)
+	}
+	if gm.TotalHits != 2 || gm.Truncated || len(gm.Items) != 2 {
+		t.Fatalf("unexpected ignore-order grepMany summary: %+v", gm)
+	}
+	if gm.Items[0].Count != 1 || gm.Items[0].Hits[0].File != "keep.go" ||
+		gm.Items[1].Count != 1 || gm.Items[1].Hits[0].File != "keep.go" {
+		t.Fatalf("expected only keep.go hits, got %+v", gm.Items)
 	}
 }
 

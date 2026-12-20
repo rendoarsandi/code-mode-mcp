@@ -259,63 +259,63 @@ func readFileWithCap(sb *sandbox, abs string, maxBytes int64) ([]byte, int64, bo
 	return buf, size, truncated, nil
 }
 
-func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
-	const sig = "fs.readMany(paths, opts?)"
-	if len(call.Arguments) < 1 || goja.IsUndefined(call.Arguments[0]) || goja.IsNull(call.Arguments[0]) {
-		panic(vm.NewTypeError(sig + " requires an array of paths or {path, startLine?, endLine?, numbered?} objects"))
+type readManyOpts struct {
+	defaultNumbered bool
+	defaultStart    int
+	defaultEnd      int
+	defaultHasStart bool
+	defaultHasEnd   bool
+	optional        bool
+	maxBytes        int64
+}
+
+func parseReadManyOpts(vm *goja.Runtime, args []goja.Value, sig string) readManyOpts {
+	opts := readManyOpts{
+		optional: true,
+		maxBytes: int64(maxScanFileBytes),
 	}
-	arrObj, ok := call.Arguments[0].(*goja.Object)
+	if len(args) < 2 || goja.IsUndefined(args[1]) || goja.IsNull(args[1]) {
+		return opts
+	}
+	optsObj, ok := args[1].(*goja.Object)
 	if !ok {
-		panic(vm.NewTypeError(sig + ": first argument must be an array"))
+		panic(vm.NewTypeError(sig + ": opts must be an object"))
 	}
-	n := jsArrayLength(vm, arrObj, maxJSArrayLen, sig)
-
-	defaultNumbered := false
-	defaultStart := 0
-	defaultEnd := 0
-	defaultHasStart := false
-	defaultHasEnd := false
-	optional := true
-	maxBytes := int64(maxScanFileBytes)
-
-	if len(call.Arguments) >= 2 && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
-		if optsObj, ok := call.Arguments[1].(*goja.Object); ok {
-			o := jsOpts{optsObj}
-			if b, ok := o.optBool("numbered"); ok {
-				defaultNumbered = b
-			}
-			if b, ok := o.optBool("optional"); ok {
-				optional = b
-			}
-			if v, ok := o.optPosInt("startLine"); ok {
-				defaultStart = v
-				defaultHasStart = true
-			}
-			if v, ok := o.optPosInt("endLine"); ok {
-				defaultEnd = v
-				defaultHasEnd = true
-			}
-			if v, ok := o.optPosInt("maxBytesPerFile"); ok {
-				maxBytes = min(int64(v), int64(maxScanFileBytes))
-			}
-		} else {
-			panic(vm.NewTypeError(sig + ": opts must be an object"))
-		}
+	o := jsOpts{optsObj}
+	if b, ok := o.optBool("numbered"); ok {
+		opts.defaultNumbered = b
 	}
+	if b, ok := o.optBool("optional"); ok {
+		opts.optional = b
+	}
+	if v, ok := o.optPosInt("startLine"); ok {
+		opts.defaultStart = v
+		opts.defaultHasStart = true
+	}
+	if v, ok := o.optPosInt("endLine"); ok {
+		opts.defaultEnd = v
+		opts.defaultHasEnd = true
+	}
+	if v, ok := o.optPosInt("maxBytesPerFile"); ok {
+		opts.maxBytes = min(int64(v), int64(maxScanFileBytes))
+	}
+	return opts
+}
 
+func parseReadManySpecs(vm *goja.Runtime, ctx context.Context, arrObj *goja.Object, n int, opts readManyOpts, sig string) []readManySpec {
 	specs := make([]readManySpec, 0, n)
 	for i := range n {
-		checkJSLoopCtx(vm, sb.ctx, i)
+		checkJSLoopCtx(vm, ctx, i)
 		item := arrObj.Get(fmt.Sprintf("%d", i))
 		if item == nil || goja.IsUndefined(item) || goja.IsNull(item) {
 			continue
 		}
 		spec := readManySpec{
-			startLine: defaultStart,
-			endLine:   defaultEnd,
-			hasStart:  defaultHasStart,
-			hasEnd:    defaultHasEnd,
-			numbered:  defaultNumbered,
+			startLine: opts.defaultStart,
+			endLine:   opts.defaultEnd,
+			hasStart:  opts.defaultHasStart,
+			hasEnd:    opts.defaultHasEnd,
+			numbered:  opts.defaultNumbered,
 		}
 		if obj, ok := item.(*goja.Object); ok {
 			o := jsOpts{obj}
@@ -344,6 +344,105 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 		}
 		specs = append(specs, spec)
 	}
+	return specs
+}
+
+func readManyLineRange(sb *sandbox, abs, rel string, spec readManySpec) (readManyResult, error) {
+	startLine := max(spec.startLine, 1)
+	lines, err := sb.readFileLineRange(abs, startLine, spec.endLine, spec.hasEnd)
+	if err != nil {
+		return readManyResult{Path: rel, Exists: false, Error: err.Error()}, err
+	}
+	text := ""
+	if len(lines) > 0 {
+		if spec.numbered {
+			text = formatCompactNumberedLines(lines, startLine)
+		} else {
+			text = strings.Join(lines, "\n")
+		}
+	}
+	endLine := startLine + len(lines) - 1
+	if len(lines) == 0 {
+		endLine = startLine - 1
+	}
+	return readManyResult{
+		Path:      rel,
+		Exists:    true,
+		Lines:     len(lines),
+		StartLine: startLine,
+		EndLine:   endLine,
+		Text:      text,
+	}, nil
+}
+
+func readManyFullFile(sb *sandbox, abs, rel string, spec readManySpec, maxBytes int64) (readManyResult, error) {
+	data, size, truncated, err := readFileWithCap(sb, abs, maxBytes)
+	if err != nil {
+		return readManyResult{Path: rel, Exists: false, Error: err.Error()}, err
+	}
+	if bytes.IndexByte(data, 0) != -1 {
+		return readManyResult{Path: rel, Exists: true, Size: size, Error: "binary file"}, nil
+	}
+	rawStr := string(data)
+	lineCount := 0
+	text := rawStr
+	if rawStr != "" {
+		lines := strings.Split(strings.ReplaceAll(rawStr, "\r\n", "\n"), "\n")
+		if strings.HasSuffix(rawStr, "\n") && len(lines) > 0 && lines[len(lines)-1] == "" {
+			lines = lines[:len(lines)-1]
+		}
+		lineCount = len(lines)
+		if spec.numbered {
+			text = formatCompactNumberedLines(lines, 1)
+		}
+	}
+	return readManyResult{
+		Path:      rel,
+		Exists:    true,
+		Size:      size,
+		Lines:     lineCount,
+		StartLine: 1,
+		EndLine:   lineCount,
+		Text:      text,
+		Truncated: truncated,
+	}, nil
+}
+
+func executeReadManySpec(sb *sandbox, spec readManySpec, opts readManyOpts) (res readManyResult, fatal error, ok bool) {
+	abs, rel, err := sb.resolvePath(spec.path)
+	if err != nil {
+		res = readManyResult{Path: spec.path, Exists: false, Error: err.Error()}
+		if !opts.optional {
+			fatal = err
+		}
+		return res, fatal, false
+	}
+	if spec.hasStart || spec.hasEnd {
+		res, err = readManyLineRange(sb, abs, rel, spec)
+	} else {
+		res, err = readManyFullFile(sb, abs, rel, spec, opts.maxBytes)
+	}
+	if err != nil {
+		if errors.Is(err, errReadQuotaExceeded) || !opts.optional {
+			fatal = err
+		}
+		return res, fatal, false
+	}
+	return res, nil, true
+}
+
+func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
+	const sig = "fs.readMany(paths, opts?)"
+	if len(call.Arguments) < 1 || goja.IsUndefined(call.Arguments[0]) || goja.IsNull(call.Arguments[0]) {
+		panic(vm.NewTypeError(sig + " requires an array of paths or {path, startLine?, endLine?, numbered?} objects"))
+	}
+	arrObj, ok := call.Arguments[0].(*goja.Object)
+	if !ok {
+		panic(vm.NewTypeError(sig + ": first argument must be an array"))
+	}
+	n := jsArrayLength(vm, arrObj, maxJSArrayLen, sig)
+	opts := parseReadManyOpts(vm, call.Arguments, sig)
+	specs := parseReadManySpecs(vm, sb.ctx, arrObj, n, opts, sig)
 
 	if len(specs) == 0 {
 		return toJSArrayWithProps(vm, []readManyResult{}, nil)
@@ -358,85 +457,14 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 		if ctx.Err() != nil {
 			return 0
 		}
-		spec := specs[idx]
-		abs, rel, err := sb.resolvePath(spec.path)
+		res, err, ok := executeReadManySpec(sb, specs[idx], opts)
+		results[idx] = res
 		if err != nil {
-			results[idx] = readManyResult{Path: spec.path, Exists: false, Error: err.Error()}
-			if !optional {
-				fatalErr.CompareAndSwap(nil, err)
-				cancel()
-			}
+			fatalErr.CompareAndSwap(nil, err)
+			cancel()
+		}
+		if !ok {
 			return 0
-		}
-		if spec.hasStart || spec.hasEnd {
-			startLine := max(spec.startLine, 1)
-			lines, err := sb.readFileLineRange(abs, startLine, spec.endLine, spec.hasEnd)
-			if err != nil {
-				results[idx] = readManyResult{Path: rel, Exists: false, Error: err.Error()}
-				if errors.Is(err, errReadQuotaExceeded) || !optional {
-					fatalErr.CompareAndSwap(nil, err)
-					cancel()
-				}
-				return 0
-			}
-			text := ""
-			if len(lines) > 0 {
-				if spec.numbered {
-					text = formatCompactNumberedLines(lines, startLine)
-				} else {
-					text = strings.Join(lines, "\n")
-				}
-			}
-			endLine := startLine + len(lines) - 1
-			if len(lines) == 0 {
-				endLine = startLine - 1
-			}
-			results[idx] = readManyResult{
-				Path:      rel,
-				Exists:    true,
-				Lines:     len(lines),
-				StartLine: startLine,
-				EndLine:   endLine,
-				Text:      text,
-			}
-			return 1
-		}
-
-		data, size, truncated, err := readFileWithCap(sb, abs, maxBytes)
-		if err != nil {
-			results[idx] = readManyResult{Path: rel, Exists: false, Error: err.Error()}
-			if errors.Is(err, errReadQuotaExceeded) || !optional {
-				fatalErr.CompareAndSwap(nil, err)
-				cancel()
-			}
-			return 0
-		}
-		if bytes.IndexByte(data, 0) != -1 {
-			results[idx] = readManyResult{Path: rel, Exists: true, Size: size, Error: "binary file"}
-			return 1
-		}
-		rawStr := string(data)
-		lineCount := 0
-		text := rawStr
-		if rawStr != "" {
-			lines := strings.Split(strings.ReplaceAll(rawStr, "\r\n", "\n"), "\n")
-			if strings.HasSuffix(rawStr, "\n") && len(lines) > 0 && lines[len(lines)-1] == "" {
-				lines = lines[:len(lines)-1]
-			}
-			lineCount = len(lines)
-			if spec.numbered {
-				text = formatCompactNumberedLines(lines, 1)
-			}
-		}
-		results[idx] = readManyResult{
-			Path:      rel,
-			Exists:    true,
-			Size:      size,
-			Lines:     lineCount,
-			StartLine: 1,
-			EndLine:   lineCount,
-			Text:      text,
-			Truncated: truncated,
 		}
 		return 1
 	})
@@ -472,23 +500,7 @@ type grepManySpec struct {
 	maxHits    int
 }
 
-func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
-	const sig = "fs.grepMany(patterns, globOrDir?, opts?)"
-	if len(call.Arguments) < 1 || goja.IsUndefined(call.Arguments[0]) || goja.IsNull(call.Arguments[0]) {
-		panic(vm.NewTypeError(sig + " requires an array of patterns"))
-	}
-	arrObj, ok := call.Arguments[0].(*goja.Object)
-	if !ok {
-		panic(vm.NewTypeError(sig + ": first argument must be an array"))
-	}
-	n := jsArrayLength(vm, arrObj, maxJSArrayLen, sig)
-	if n == 0 {
-		return toJSArrayWithProps(vm, []grepManyResult{}, map[string]any{"totalHits": 0, "truncated": false})
-	}
-
-	baseOpts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 50, "maxHitsPerPattern", "maxHits", "max")
-	baseGlob := sb.expandSearchDirGlob(baseOpts.globPat)
-
+func parseGrepManySpecs(vm *goja.Runtime, sb *sandbox, arrObj *goja.Object, n int, baseGlob string, baseOpts searchCallOpts, sig string) []grepManySpec {
 	specs := make([]grepManySpec, 0, n)
 	for i := range n {
 		checkJSLoopCtx(vm, sb.ctx, i)
@@ -530,92 +542,130 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 		}
 		specs = append(specs, spec)
 	}
+	return specs
+}
 
-	if len(specs) == 0 {
-		return toJSArrayWithProps(vm, []grepManyResult{}, map[string]any{"totalHits": 0, "truncated": false})
-	}
-
-	// Group specs sharing exact (globPat, ignore) so every file is walked and read once per group.
+// groupGrepManySpecs partitions specs sharing exact (globPat, ignore) so every
+// file is walked and read once per group, preserving first-seen group order.
+func groupGrepManySpecs(specs []grepManySpec) [][]grepManySpec {
 	type groupKey struct {
 		globPat string
 		ignore  string
 	}
-	groupOrder := make([]groupKey, 0)
-	groups := make(map[groupKey][]grepManySpec)
+	groupIdx := make(map[groupKey]int)
+	groups := make([][]grepManySpec, 0)
 	for _, spec := range specs {
 		igSorted := slices.Clone(spec.ignore)
 		slices.Sort(igSorted)
 		gk := groupKey{globPat: spec.globPat, ignore: strings.Join(igSorted, "\x00")}
-		if _, exists := groups[gk]; !exists {
-			groupOrder = append(groupOrder, gk)
+		idx, exists := groupIdx[gk]
+		if !exists {
+			idx = len(groups)
+			groupIdx[gk] = idx
+			groups = append(groups, nil)
 		}
-		groups[gk] = append(groups[gk], spec)
+		groups[idx] = append(groups[idx], spec)
+	}
+	return groups
+}
+
+func runGrepManyGroup(sb *sandbox, grp []grepManySpec, results []grepManyResult) (totalHits int, anyTruncated bool, err error) {
+	entries, _, err := sb.walkEntries(grp[0].globPat, 2000, grp[0].ignore)
+	if err != nil {
+		return 0, false, err
+	}
+	perPatternPerFile := make([][][]grepManyHit, len(grp))
+	hitCounts := make([]atomic.Int64, len(grp))
+	var fullPatterns atomic.Int64
+	for pIdx := range grp {
+		perPatternPerFile[pIdx] = make([][]grepManyHit, len(entries))
+	}
+	skippedLarge, err := sb.scanEntriesParallel(entries, 0, func(fileIdx int, rel string, data []byte) int {
+		if int(fullPatterns.Load()) >= len(grp) {
+			return 0
+		}
+		for pIdx, spec := range grp {
+			capLimit := int64(spec.maxHits + 1)
+			if hitCounts[pIdx].Load() >= capLimit {
+				continue
+			}
+			var local []grepManyHit
+			spec.matcher.scanLines(data, func(lineNum int, lineBytes []byte) bool {
+				trimmed := strings.TrimSpace(string(lineBytes))
+				if len(trimmed) > 200 {
+					trimmed = trimmed[:200] + "..."
+				}
+				local = append(local, grepManyHit{File: rel, Line: lineNum, Text: trimmed})
+				return int64(len(local)) < capLimit
+			})
+			if len(local) > 0 {
+				perPatternPerFile[pIdx][fileIdx] = local
+				prev := hitCounts[pIdx].Add(int64(len(local)))
+				if prev-int64(len(local)) < capLimit && prev >= capLimit {
+					fullPatterns.Add(1)
+				}
+			}
+		}
+		return 1
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	for pIdx, spec := range grp {
+		hits, trunc := flattenSearchResults(perPatternPerFile[pIdx], spec.maxHits)
+		if hits == nil {
+			hits = []grepManyHit{}
+		}
+		results[spec.origIdx] = grepManyResult{
+			Pattern:           spec.rawPattern,
+			Name:              spec.name,
+			Count:             len(hits),
+			Truncated:         trunc,
+			SkippedLargeFiles: skippedLarge,
+			Hits:              hits,
+		}
+		totalHits += len(hits)
+		if trunc {
+			anyTruncated = true
+		}
+	}
+	return totalHits, anyTruncated, nil
+}
+
+func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
+	const sig = "fs.grepMany(patterns, globOrDir?, opts?)"
+	if len(call.Arguments) < 1 || goja.IsUndefined(call.Arguments[0]) || goja.IsNull(call.Arguments[0]) {
+		panic(vm.NewTypeError(sig + " requires an array of patterns"))
+	}
+	arrObj, ok := call.Arguments[0].(*goja.Object)
+	if !ok {
+		panic(vm.NewTypeError(sig + ": first argument must be an array"))
+	}
+	n := jsArrayLength(vm, arrObj, maxJSArrayLen, sig)
+	if n == 0 {
+		return toJSArrayWithProps(vm, []grepManyResult{}, map[string]any{"totalHits": 0, "truncated": false})
+	}
+
+	baseOpts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 50, "maxHitsPerPattern", "maxHits", "max")
+	baseGlob := sb.expandSearchDirGlob(baseOpts.globPat)
+	specs := parseGrepManySpecs(vm, sb, arrObj, n, baseGlob, baseOpts, sig)
+
+	if len(specs) == 0 {
+		return toJSArrayWithProps(vm, []grepManyResult{}, map[string]any{"totalHits": 0, "truncated": false})
 	}
 
 	results := make([]grepManyResult, len(specs))
 	totalHits := 0
 	anyTruncated := false
 
-	for _, gk := range groupOrder {
-		grp := groups[gk]
-		entries, _, err := sb.walkEntries(grp[0].globPat, 2000, grp[0].ignore)
+	for _, grp := range groupGrepManySpecs(specs) {
+		hits, trunc, err := runGrepManyGroup(sb, grp, results)
 		if err != nil {
 			panic(vm.NewGoError(err))
 		}
-		perPatternPerFile := make([][][]grepManyHit, len(grp))
-		hitCounts := make([]atomic.Int64, len(grp))
-		var fullPatterns atomic.Int64
-		for pIdx := range grp {
-			perPatternPerFile[pIdx] = make([][]grepManyHit, len(entries))
-		}
-		skippedLarge, err := sb.scanEntriesParallel(entries, 0, func(fileIdx int, rel string, data []byte) int {
-			if int(fullPatterns.Load()) >= len(grp) {
-				return 0
-			}
-			for pIdx, spec := range grp {
-				capLimit := int64(spec.maxHits + 1)
-				if hitCounts[pIdx].Load() >= capLimit {
-					continue
-				}
-				var local []grepManyHit
-				spec.matcher.scanLines(data, func(lineNum int, lineBytes []byte) bool {
-					trimmed := strings.TrimSpace(string(lineBytes))
-					if len(trimmed) > 200 {
-						trimmed = trimmed[:200] + "..."
-					}
-					local = append(local, grepManyHit{File: rel, Line: lineNum, Text: trimmed})
-					return int64(len(local)) < capLimit
-				})
-				if len(local) > 0 {
-					perPatternPerFile[pIdx][fileIdx] = local
-					prev := hitCounts[pIdx].Add(int64(len(local)))
-					if prev-int64(len(local)) < capLimit && prev >= capLimit {
-						fullPatterns.Add(1)
-					}
-				}
-			}
-			return 1
-		})
-		if err != nil {
-			panic(vm.NewGoError(err))
-		}
-		for pIdx, spec := range grp {
-			hits, trunc := flattenSearchResults(perPatternPerFile[pIdx], spec.maxHits)
-			if hits == nil {
-				hits = []grepManyHit{}
-			}
-			results[spec.origIdx] = grepManyResult{
-				Pattern:           spec.rawPattern,
-				Name:              spec.name,
-				Count:             len(hits),
-				Truncated:         trunc,
-				SkippedLargeFiles: skippedLarge,
-				Hits:              hits,
-			}
-			totalHits += len(hits)
-			if trunc {
-				anyTruncated = true
-			}
+		totalHits += hits
+		if trunc {
+			anyTruncated = true
 		}
 	}
 
