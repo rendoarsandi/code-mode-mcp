@@ -139,6 +139,65 @@ func validateFetchURL(rawURL string, policy *netPolicy) (*url.URL, error) {
 	return u, nil
 }
 
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil || a.Scheme == "" || b.Scheme == "" {
+		return false
+	}
+	if !strings.EqualFold(a.Scheme, b.Scheme) {
+		return false
+	}
+	hostA := strings.ToLower(strings.TrimSuffix(a.Hostname(), "."))
+	hostB := strings.ToLower(strings.TrimSuffix(b.Hostname(), "."))
+	if hostA == "" || hostA != hostB {
+		return false
+	}
+	return effectivePort(a) == effectivePort(b)
+}
+
+func isSensitiveRedirectHeader(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	for _, token := range []string{
+		"auth",
+		"cookie",
+		"token",
+		"key",
+		"secret",
+		"session",
+		"credential",
+		"password",
+		"passwd",
+		"jwt",
+		"bearer",
+	} {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripSensitiveRedirectHeaders(h http.Header) {
+	for k := range h {
+		if isSensitiveRedirectHeader(k) {
+			delete(h, k)
+		}
+	}
+}
+
 func buildSafeHTTPClient(policy *netPolicy, timeout time.Duration) *http.Client {
 	dialer := &net.Dialer{Timeout: timeout}
 	lookup := net.DefaultResolver
@@ -187,9 +246,20 @@ func buildSafeHTTPClient(policy *netPolicy, timeout time.Duration) *http.Client 
 			if _, err := validateFetchURL(req.URL.String(), policy); err != nil {
 				return fmt.Errorf("redirect blocked: %w", err)
 			}
-			if prev := via[len(via)-1]; !strings.EqualFold(prev.URL.Hostname(), req.URL.Hostname()) {
-				req.Header.Del("Cookie")
-				req.Header.Del("Authorization")
+			for _, v := range via {
+				if v != nil && v.URL != nil && strings.EqualFold(v.URL.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http") {
+					return errors.New("redirect blocked: HTTPS to HTTP downgrade not allowed")
+				}
+			}
+			crossOrigin := false
+			for _, v := range via {
+				if v == nil || !sameOrigin(v.URL, req.URL) {
+					crossOrigin = true
+					break
+				}
+			}
+			if crossOrigin {
+				stripSensitiveRedirectHeaders(req.Header)
 			}
 			return nil
 		},
