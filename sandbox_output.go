@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"strings"
 	"sync"
@@ -9,27 +11,49 @@ import (
 	"unicode/utf8"
 )
 
+type cachedOutputEntry struct {
+	full          string
+	sessionID     string
+	canonicalRoot string
+}
+
 type outputCache struct {
 	mu    sync.Mutex
-	seq   int
 	cap   int
 	order []string
-	items map[string]string
+	items map[string]cachedOutputEntry
 }
 
 func newOutputCache(capacity int) *outputCache {
 	return &outputCache{
 		cap:   capacity,
-		items: make(map[string]string, capacity),
+		items: make(map[string]cachedOutputEntry, capacity),
 	}
 }
 
-func (c *outputCache) put(full string) string {
+func generateOutputID() string {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		panic("crypto/rand failed: " + err.Error())
+	}
+	var buf [4 + 32]byte
+	copy(buf[:4], "out_")
+	hex.Encode(buf[4:], raw[:])
+	return string(buf[:])
+}
+
+func (c *outputCache) put(full, sessionID, canonicalRoot string) string {
+	id := generateOutputID()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.seq++
-	id := fmt.Sprintf("out_%d", c.seq)
-	c.items[id] = full
+	for _, exists := c.items[id]; exists; _, exists = c.items[id] {
+		id = generateOutputID()
+	}
+	c.items[id] = cachedOutputEntry{
+		full:          full,
+		sessionID:     sessionID,
+		canonicalRoot: canonicalRoot,
+	}
 	c.order = append(c.order, id)
 	for len(c.order) > c.cap {
 		evict := c.order[0]
@@ -39,11 +63,17 @@ func (c *outputCache) put(full string) string {
 	return id
 }
 
-func (c *outputCache) get(id string) (string, bool) {
+func (c *outputCache) get(id, sessionID, canonicalRoot string) (string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	v, ok := c.items[id]
-	return v, ok
+	entry, ok := c.items[id]
+	if !ok {
+		return "", false
+	}
+	if entry.sessionID != sessionID || entry.canonicalRoot != canonicalRoot {
+		return "", false
+	}
+	return entry.full, true
 }
 
 var globalOutputCache = newOutputCache(maxCachedOutputs)
@@ -374,13 +404,17 @@ func (b *boundedBuffer) Render() (stdout string, truncated bool, totalBytes int,
 	return combined, true, totalBytes, len(head) + len(tail), len(head), fullStr
 }
 
-func serveCachedOutput(req ExecRequest, maxOut int, start time.Time) ExecResult {
-	full, ok := globalOutputCache.get(strings.TrimSpace(req.OutputId))
+func serveCachedOutput(req ExecRequest, cfg execConfig, canonicalRoot string, start time.Time) ExecResult {
+	id := strings.TrimSpace(req.OutputId)
+	full, ok := globalOutputCache.get(id, cfg.sessionID, canonicalRoot)
 	if !ok {
 		return ExecResult{
-			Error:      fmt.Sprintf("outputId %q not found or expired (cache holds last %d truncated outputs)", req.OutputId, maxCachedOutputs),
-			DurationMs: time.Since(start).Milliseconds(),
-			maxOut:     maxOut,
+			Error:         fmt.Sprintf("outputId %q not found or expired (cache holds last %d truncated outputs)", req.OutputId, maxCachedOutputs),
+			SessionId:     cfg.sessionID,
+			DurationMs:    time.Since(start).Milliseconds(),
+			maxOut:        cfg.maxOut,
+			maxOutClamped: cfg.maxOutClamped,
+			resolvedCwd:   canonicalRoot,
 		}
 	}
 	offset := min(max(req.OutputOffset, 0), len(full))
@@ -388,28 +422,34 @@ func serveCachedOutput(req ExecRequest, maxOut int, start time.Time) ExecResult 
 		offset++
 	}
 	rest := full[offset:]
-	if len(rest) <= maxOut {
+	if len(rest) <= cfg.maxOut {
 		return ExecResult{
-			Stdout:       rest,
-			Truncated:    false,
-			TotalBytes:   len(full),
-			ShownBytes:   len(rest),
-			OutputId:     req.OutputId,
-			OutputOffset: offset,
-			DurationMs:   time.Since(start).Milliseconds(),
-			maxOut:       maxOut,
+			Stdout:        rest,
+			Truncated:     false,
+			TotalBytes:    len(full),
+			ShownBytes:    len(rest),
+			OutputId:      id,
+			OutputOffset:  offset,
+			SessionId:     cfg.sessionID,
+			DurationMs:    time.Since(start).Milliseconds(),
+			maxOut:        cfg.maxOut,
+			maxOutClamped: cfg.maxOutClamped,
+			resolvedCwd:   canonicalRoot,
 		}
 	}
-	chunk := snapHeadPrefix(rest, maxOut)
+	chunk := snapHeadPrefix(rest, cfg.maxOut)
 	return ExecResult{
-		Stdout:       chunk,
-		Truncated:    true,
-		TotalBytes:   len(full),
-		ShownBytes:   len(chunk),
-		OutputId:     req.OutputId,
-		OutputOffset: offset,
-		NextOffset:   offset + len(chunk),
-		DurationMs:   time.Since(start).Milliseconds(),
-		maxOut:       maxOut,
+		Stdout:        chunk,
+		Truncated:     true,
+		TotalBytes:    len(full),
+		ShownBytes:    len(chunk),
+		OutputId:      id,
+		OutputOffset:  offset,
+		NextOffset:    offset + len(chunk),
+		SessionId:     cfg.sessionID,
+		DurationMs:    time.Since(start).Milliseconds(),
+		maxOut:        cfg.maxOut,
+		maxOutClamped: cfg.maxOutClamped,
+		resolvedCwd:   canonicalRoot,
 	}
 }

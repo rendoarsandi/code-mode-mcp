@@ -5,12 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"code-mode-mcp/internal/safepath"
 
@@ -216,47 +217,148 @@ type readManyResult struct {
 	Error     string `json:"error,omitempty"`
 }
 
-func formatCompactNumberedLines(lines []string, startLine int) string {
+func intDigits(n int) int {
+	if n < 0 {
+		n = -n
+	}
+	d := 1
+	for n >= 10 {
+		n /= 10
+		d++
+	}
+	return d
+}
+
+func trimUTF8PrefixBytes(b []byte, maxBytes int) []byte {
+	if maxBytes <= 0 {
+		return b[:0]
+	}
+	if len(b) <= maxBytes {
+		return b
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(b[cut]) {
+		cut--
+	}
+	return b[:cut]
+}
+
+func countLinesBytes(data []byte) int {
+	if len(data) == 0 {
+		return 0
+	}
+	n := bytes.Count(data, []byte{'\n'})
+	if data[len(data)-1] != '\n' {
+		n++
+	}
+	return n
+}
+
+func formatCompactNumberedBytes(data []byte, startLine int) (string, int) {
+	if len(data) == 0 {
+		return "", 0
+	}
+	lineCount := countLinesBytes(data)
+	prefixEst := intDigits(startLine+lineCount-1) + 1
 	var b strings.Builder
+	b.Grow(len(data) + lineCount*prefixEst)
+	var numBuf [20]byte
+	lineNo := startLine
+	rem := data
+	for len(rem) > 0 {
+		if lineNo > startLine {
+			b.WriteByte('\n')
+		}
+		idx := bytes.IndexByte(rem, '\n')
+		var line []byte
+		if idx >= 0 {
+			line = rem[:idx]
+			rem = rem[idx+1:]
+			if len(line) > 0 && line[len(line)-1] == '\r' {
+				line = line[:len(line)-1]
+			}
+		} else {
+			line = rem
+			rem = nil
+		}
+		b.Write(strconv.AppendInt(numBuf[:0], int64(lineNo), 10))
+		b.WriteByte(':')
+		b.Write(line)
+		lineNo++
+	}
+	return b.String(), lineNo - startLine
+}
+
+func formatCompactNumberedLines(lines []string, startLine int) string {
+	if len(lines) == 0 {
+		return ""
+	}
+	total := len(lines) - 1
+	prefixEst := intDigits(startLine+len(lines)-1) + 1
+	for _, ln := range lines {
+		total += len(ln) + prefixEst
+	}
+	var b strings.Builder
+	b.Grow(total)
+	var numBuf [20]byte
 	for i, ln := range lines {
 		if i > 0 {
 			b.WriteByte('\n')
 		}
-		fmt.Fprintf(&b, "%d:%s", startLine+i, ln)
+		b.Write(strconv.AppendInt(numBuf[:0], int64(startLine+i), 10))
+		b.WriteByte(':')
+		b.WriteString(ln)
 	}
 	return b.String()
 }
 
-func readFileWithCap(sb *sandbox, abs string, maxBytes int64) ([]byte, int64, bool, error) {
+func readFileWithCap(sb *sandbox, abs string, maxBytes int64) ([]byte, int64, bool, bool, error) {
+	maxBytes = max(maxBytes, 0)
 	if data, ok := sb.staged[abs]; ok {
 		size := int64(len(data))
 		if size > maxBytes {
-			return append([]byte(nil), trimUTF8Prefix(string(data), int(maxBytes))...), size, true, nil
+			if bytes.IndexByte(data[:maxBytes], 0) != -1 {
+				return nil, size, false, true, nil
+			}
+			return trimUTF8PrefixBytes(data, int(maxBytes)), size, true, false, nil
 		}
-		return data, size, false, nil
+		if bytes.IndexByte(data, 0) != -1 {
+			return nil, size, false, true, nil
+		}
+		return data, size, false, false, nil
 	}
 	f, info, err := safepath.OpenRegularFileReadOnly(abs)
 	if err != nil {
-		return nil, 0, false, err
+		return nil, 0, false, false, err
 	}
 	defer f.Close()
 	if info.IsDir() {
-		return nil, 0, false, errors.New("path is a directory")
+		return nil, 0, false, false, errors.New("path is a directory")
 	}
 	size := info.Size()
+	if maxBytes == 0 {
+		return nil, size, size > 0, false, nil
+	}
+	remaining := sb.remainingReadQuota()
 	want := min(size, maxBytes)
-	if err := sb.chargeReadQuota(want); err != nil {
-		return nil, size, false, err
+	if remaining < want {
+		return nil, size, false, false, readQuotaExceededError()
 	}
-	buf, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	buf, bytesRead, isBinary, exceeded, err := readRegularForScanInto(f, nil, maxBytes, size, true)
+	charge := min(bytesRead, maxBytes)
+	if qErr := sb.chargeReadQuota(charge); qErr != nil {
+		return nil, size, false, false, qErr
+	}
 	if err != nil {
-		return nil, size, false, err
+		return nil, size, false, false, err
 	}
-	truncated := int64(len(buf)) > maxBytes
-	if truncated {
-		buf = []byte(trimUTF8Prefix(string(buf[:maxBytes]), int(maxBytes)))
+	if isBinary {
+		return nil, size, false, true, nil
 	}
-	return buf, size, truncated, nil
+	if exceeded {
+		return trimUTF8PrefixBytes(buf, int(maxBytes)), size, true, false, nil
+	}
+	return buf, size, false, false, nil
 }
 
 type readManyOpts struct {
@@ -306,7 +408,7 @@ func parseReadManySpecs(vm *goja.Runtime, ctx context.Context, arrObj *goja.Obje
 	specs := make([]readManySpec, 0, n)
 	for i := range n {
 		checkJSLoopCtx(vm, ctx, i)
-		item := arrObj.Get(fmt.Sprintf("%d", i))
+		item := arrObj.Get(strconv.Itoa(i))
 		if item == nil || goja.IsUndefined(item) || goja.IsNull(item) {
 			continue
 		}
@@ -376,24 +478,21 @@ func readManyLineRange(sb *sandbox, abs, rel string, spec readManySpec) (readMan
 }
 
 func readManyFullFile(sb *sandbox, abs, rel string, spec readManySpec, maxBytes int64) (readManyResult, error) {
-	data, size, truncated, err := readFileWithCap(sb, abs, maxBytes)
+	data, size, truncated, isBinary, err := readFileWithCap(sb, abs, maxBytes)
 	if err != nil {
 		return readManyResult{Path: rel, Exists: false, Error: err.Error()}, err
 	}
-	if bytes.IndexByte(data, 0) != -1 {
+	if isBinary {
 		return readManyResult{Path: rel, Exists: true, Size: size, Error: "binary file"}, nil
 	}
-	rawStr := string(data)
 	lineCount := 0
-	text := rawStr
-	if rawStr != "" {
-		lines := strings.Split(strings.ReplaceAll(rawStr, "\r\n", "\n"), "\n")
-		if strings.HasSuffix(rawStr, "\n") && len(lines) > 0 && lines[len(lines)-1] == "" {
-			lines = lines[:len(lines)-1]
-		}
-		lineCount = len(lines)
+	text := ""
+	if len(data) > 0 {
 		if spec.numbered {
-			text = formatCompactNumberedLines(lines, 1)
+			text, lineCount = formatCompactNumberedBytes(data, 1)
+		} else {
+			lineCount = countLinesBytes(data)
+			text = string(data)
 		}
 	}
 	return readManyResult{
@@ -504,7 +603,7 @@ func parseGrepManySpecs(vm *goja.Runtime, sb *sandbox, arrObj *goja.Object, n in
 	specs := make([]grepManySpec, 0, n)
 	for i := range n {
 		checkJSLoopCtx(vm, sb.ctx, i)
-		item := arrObj.Get(fmt.Sprintf("%d", i))
+		item := arrObj.Get(strconv.Itoa(i))
 		if item == nil || goja.IsUndefined(item) || goja.IsNull(item) {
 			continue
 		}
@@ -575,20 +674,18 @@ func runGrepManyGroup(sb *sandbox, grp []grepManySpec, results []grepManyResult)
 		return 0, false, err
 	}
 	perPatternPerFile := make([][][]grepManyHit, len(grp))
-	hitCounts := make([]atomic.Int64, len(grp))
-	var fullPatterns atomic.Int64
 	for pIdx := range grp {
 		perPatternPerFile[pIdx] = make([][]grepManyHit, len(entries))
 	}
-	skippedLarge, err := sb.scanEntriesParallel(entries, 0, func(fileIdx int, rel string, data []byte) int {
-		if int(fullPatterns.Load()) >= len(grp) {
-			return 0
-		}
+	hitCounts := make([]int, len(grp))
+	saturated := make([]bool, len(grp))
+	saturatedCount := 0
+	skippedLarge, err := sb.scanEntriesParallelUntil(entries, func(fileIdx int, rel string, data []byte) {
 		for pIdx, spec := range grp {
-			capLimit := int64(spec.maxHits + 1)
-			if hitCounts[pIdx].Load() >= capLimit {
+			if saturated[pIdx] {
 				continue
 			}
+			capLimit := spec.maxHits + 1
 			var local []grepManyHit
 			spec.matcher.scanLines(data, func(lineNum int, lineBytes []byte) bool {
 				trimmed := strings.TrimSpace(string(lineBytes))
@@ -596,17 +693,27 @@ func runGrepManyGroup(sb *sandbox, grp []grepManySpec, results []grepManyResult)
 					trimmed = trimmed[:200] + "..."
 				}
 				local = append(local, grepManyHit{File: rel, Line: lineNum, Text: trimmed})
-				return int64(len(local)) < capLimit
+				return len(local) < capLimit
 			})
 			if len(local) > 0 {
 				perPatternPerFile[pIdx][fileIdx] = local
-				prev := hitCounts[pIdx].Add(int64(len(local)))
-				if prev-int64(len(local)) < capLimit && prev >= capLimit {
-					fullPatterns.Add(1)
-				}
 			}
 		}
-		return 1
+	}, func(start, end int) bool {
+		for pIdx, spec := range grp {
+			if saturated[pIdx] {
+				continue
+			}
+			capLimit := spec.maxHits + 1
+			for fileIdx := start; fileIdx < end; fileIdx++ {
+				hitCounts[pIdx] += len(perPatternPerFile[pIdx][fileIdx])
+			}
+			if hitCounts[pIdx] >= capLimit {
+				saturated[pIdx] = true
+				saturatedCount++
+			}
+		}
+		return saturatedCount >= len(grp)
 	})
 	if err != nil {
 		return 0, false, err

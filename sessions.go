@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -211,6 +212,7 @@ func (h *sandboxHolder) require(vm *goja.Runtime) *sandbox {
 type vmSession struct {
 	mu               sync.Mutex
 	cwd              string
+	cwdSnap          atomic.Pointer[string]
 	vm               *goja.Runtime
 	scratch          *scratchConsole
 	holder           *sandboxHolder
@@ -262,6 +264,49 @@ func newConfiguredVM() *goja.Runtime {
 	return vm
 }
 
+func (s *vmSession) setCwd(dir string) {
+	s.cwd = dir
+	if dir == "" {
+		s.cwdSnap.Store(nil)
+		return
+	}
+	cp := dir
+	s.cwdSnap.Store(&cp)
+}
+
+func (s *vmSession) getCwdSnap() string {
+	if p := s.cwdSnap.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+// peekCwd returns the sticky cwd for a session without creating, evicting,
+// resetting, or locking the session VM. When readOnly is true and no read-only
+// session cwd is present, it falls back to the matching read-write session so
+// code_read({ outputId, sessionId }) can continue a code_exec output.
+func (p *sessionPool) peekCwd(id string, readOnly bool) string {
+	if id == "" {
+		return ""
+	}
+	p.mu.Lock()
+	s := p.sessions[sessionPoolKey(id, readOnly)]
+	var fallback *vmSession
+	if readOnly {
+		fallback = p.sessions[sessionPoolKey(id, false)]
+	}
+	p.mu.Unlock()
+	if s != nil {
+		if cwd := s.getCwdSnap(); cwd != "" {
+			return cwd
+		}
+	}
+	if fallback != nil {
+		return fallback.getCwdSnap()
+	}
+	return ""
+}
+
 func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 	key := sessionPoolKey(id, readOnly)
 	now := time.Now()
@@ -291,7 +336,7 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 		if reset {
 			// Wait until any in-flight call on this session finishes without holding p.mu.
 			existing.mu.Lock()
-			existing.cwd = ""
+			existing.setCwd("")
 			existing.vm = p.createVM()
 			existing.scratch = newScratchConsole(defaultScratchMaxLines)
 			if existing.holder != nil {

@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -11,7 +13,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/dop251/goja"
 )
@@ -137,12 +141,12 @@ JSON.stringify(session.vars());
 func TestReadManyAndGrepManyParallel(t *testing.T) {
 	dir := t.TempDir()
 	files := map[string]string{
-		"a.go":   "package a\nfunc Alpha() {}\n// CALL Beta()\n",
-		"b.go":   "package b\nfunc Beta() {}\n// CALL Gamma()\n",
-		"c.go":   "package c\nfunc Gamma() {}\n// NOTE Alpha\n",
-		"d.go":   "package d\nfunc Delta() {}\n// line2\n// line3\n// line4\n",
-		"e.go":   "package e\nfunc Epsilon() {}\n// CALL Delta()\n",
-		"f.go":   "package f\nfunc Zeta() {}\n// CALL Epsilon()\n",
+		"a.go":    "package a\nfunc Alpha() {}\n// CALL Beta()\n",
+		"b.go":    "package b\nfunc Beta() {}\n// CALL Gamma()\n",
+		"c.go":    "package c\nfunc Gamma() {}\n// NOTE Alpha\n",
+		"d.go":    "package d\nfunc Delta() {}\n// line2\n// line3\n// line4\n",
+		"e.go":    "package e\nfunc Epsilon() {}\n// CALL Delta()\n",
+		"f.go":    "package f\nfunc Zeta() {}\n// CALL Epsilon()\n",
 		"bin.dat": "abc\x00def",
 	}
 	for name, content := range files {
@@ -723,9 +727,15 @@ func TestNetFetchSecurityAndBehavior(t *testing.T) {
 	}
 
 	// Live httptest server for SSRF guard + allowed local test mode.
-	var sawAuthOnRedirect string
+	var otherHeaders http.Header
+	var srvFinalHeaders http.Header
+	var srvURLStr string
 	otherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sawAuthOnRedirect = r.Header.Get("Authorization")
+		otherHeaders = r.Header.Clone()
+		if r.URL.Path == "/bounce-back" {
+			http.Redirect(w, r, srvURLStr+"/final", http.StatusFound)
+			return
+		}
 		_, _ = w.Write([]byte("other"))
 	}))
 	defer otherSrv.Close()
@@ -742,11 +752,19 @@ func TestNetFetchSecurityAndBehavior(t *testing.T) {
 			http.Redirect(w, r, "https://evil.example/secret", http.StatusFound)
 		case "/redir-other":
 			http.Redirect(w, r, otherSrv.URL+"/x", http.StatusFound)
+		case "/redir-same":
+			http.Redirect(w, r, "/final", http.StatusFound)
+		case "/redir-bounce":
+			http.Redirect(w, r, otherSrv.URL+"/bounce-back", http.StatusFound)
+		case "/final":
+			srvFinalHeaders = r.Header.Clone()
+			_, _ = w.Write([]byte("final"))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	defer srv.Close()
+	srvURLStr = srv.URL
 	srvURL, _ := url.Parse(srv.URL)
 
 	// SSRF dial guard blocks 127.0.0.1 even when host is allowlisted.
@@ -762,7 +780,7 @@ func TestNetFetchSecurityAndBehavior(t *testing.T) {
 
 	// Test-only private-IP bypass on the same host tests full fetch semantics.
 	sid := "net-toggle-" + t.Name()
-	setGlobalNetPolicy(&netPolicy{Enabled: true, AllowHosts: []string{srvURL.Hostname(), otherURL.Hostname()}, allowPrivateForTest: true})
+	setGlobalNetPolicy(&netPolicy{Enabled: true, AllowHosts: []string{srvURL.Hostname(), otherURL.Hostname(), "localhost"}, allowPrivateForTest: true})
 
 	rGet := runCodeExec(ExecRequest{
 		ReadOnly:  true,
@@ -811,21 +829,183 @@ JSON.stringify({ ok: res.ok, status: res.status, data: res.json(), bigTrunc: big
 		t.Fatalf("expected redirect block, got %q", rRedir.Error)
 	}
 
-	// Cross-host redirect strips Authorization and Cookie headers.
+	// Same-origin redirect preserves caller headers.
+	srvFinalHeaders = nil
+	rSameOrig := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `net.fetch("` + srv.URL + `/redir-same", {
+			headers: {
+				"Authorization": "Bearer secret",
+				"Cookie": "sid=abc",
+				"X-API-Key": "k-123",
+				"Proxy-Authorization": "Basic p",
+				"Accept": "text/plain"
+			}
+		}).body`,
+	})
+	if rSameOrig.Error != "" || rSameOrig.Result != "final" {
+		t.Fatalf("expected same-origin redirect to succeed, err=%q res=%#v", rSameOrig.Error, rSameOrig.Result)
+	}
+	if srvFinalHeaders.Get("Authorization") != "Bearer secret" || srvFinalHeaders.Get("Cookie") != "sid=abc" || srvFinalHeaders.Get("X-API-Key") != "k-123" || srvFinalHeaders.Get("Accept") != "text/plain" {
+		t.Fatalf("expected same-origin redirect to keep headers, got %v", srvFinalHeaders)
+	}
+
+	// Cross-port redirect on same host (127.0.0.1:<portA> -> 127.0.0.1:<portB>) strips sensitive headers.
+	otherHeaders = nil
+	rCrossPort := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `net.fetch("` + srv.URL + `/redir-other", {
+			headers: {
+				"Authorization": "Bearer secret",
+				"Cookie": "sid=abc",
+				"Cookie2": "v=1",
+				"X-API-Key": "k-123",
+				"X-Auth-Token": "tok-123",
+				"Proxy-Authorization": "Basic p",
+				"Accept": "text/plain"
+			}
+		}).body`,
+	})
+	if rCrossPort.Error != "" || rCrossPort.Result != "other" {
+		t.Fatalf("expected cross-port redirect to succeed, err=%q res=%#v", rCrossPort.Error, rCrossPort.Result)
+	}
+	for _, h := range []string{"Authorization", "Cookie", "Cookie2", "X-API-Key", "X-Auth-Token", "Proxy-Authorization"} {
+		if got := otherHeaders.Get(h); got != "" {
+			t.Fatalf("expected %s stripped on cross-port redirect, got %q", h, got)
+		}
+	}
+	if got := otherHeaders.Get("Accept"); got != "text/plain" {
+		t.Fatalf("expected non-sensitive Accept header preserved on cross-port redirect, got %q", got)
+	}
+
+	// Cross-host redirect (localhost:<portA> -> 127.0.0.1:<portB>) strips custom auth headers.
+	otherHeaders = nil
+	rCrossHost := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `net.fetch("http://localhost:` + srvURL.Port() + `/redir-other", {
+			headers: {
+				"Authorization": "Bearer secret",
+				"Cookie": "sid=abc",
+				"X-API-Key": "k-123",
+				"Proxy-Authorization": "Basic p"
+			}
+		}).body`,
+	})
+	if rCrossHost.Error != "" || rCrossHost.Result != "other" {
+		t.Fatalf("expected cross-host redirect to succeed, err=%q res=%#v", rCrossHost.Error, rCrossHost.Result)
+	}
+	for _, h := range []string{"Authorization", "Cookie", "X-API-Key", "Proxy-Authorization"} {
+		if got := otherHeaders.Get(h); got != "" {
+			t.Fatalf("expected %s stripped on cross-host redirect, got %q", h, got)
+		}
+	}
+
+	// Multi-hop A -> B -> A redirect must not re-attach stripped credentials when returning to A.
+	srvFinalHeaders = nil
+	rBounce := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `net.fetch("` + srv.URL + `/redir-bounce", {
+			headers: {
+				"Authorization": "Bearer secret",
+				"Cookie": "sid=abc",
+				"X-API-Key": "k-123",
+				"Proxy-Authorization": "Basic p"
+			}
+		}).body`,
+	})
+	if rBounce.Error != "" || rBounce.Result != "final" {
+		t.Fatalf("expected A->B->A redirect to succeed, err=%q res=%#v", rBounce.Error, rBounce.Result)
+	}
+	for _, h := range []string{"Authorization", "Cookie", "X-API-Key", "Proxy-Authorization"} {
+		if got := srvFinalHeaders.Get(h); got != "" {
+			t.Fatalf("expected %s not re-attached on A->B->A redirect, got %q", h, got)
+		}
+	}
+
+	// Origin normalization and CheckRedirect unit checks.
+	mustURL := func(raw string) *url.URL {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("url.Parse(%q): %v", raw, err)
+		}
+		return u
+	}
+	if !sameOrigin(mustURL("https://a.example.com:443/p"), mustURL("https://A.Example.Com./q")) {
+		t.Fatal("expected explicit default HTTPS port and trailing dot to match sameOrigin")
+	}
+	if !sameOrigin(mustURL("http://a.example.com:80/p"), mustURL("http://a.example.com/q")) {
+		t.Fatal("expected explicit default HTTP port to match sameOrigin")
+	}
+	if sameOrigin(mustURL("https://a.example.com/p"), mustURL("http://a.example.com/p")) {
+		t.Fatal("expected different schemes not to match sameOrigin")
+	}
+	if sameOrigin(mustURL("https://a.example.com:8443/p"), mustURL("https://a.example.com/p")) {
+		t.Fatal("expected different ports not to match sameOrigin")
+	}
+
 	redirClient := buildSafeHTTPClient(&netPolicy{Enabled: true, AllowHosts: []string{"a.example.com", "b.example.com"}}, 0)
+
+	// Cross-host redirect strips Authorization, Cookie, Cookie2, X-API-Key, Proxy-Authorization, X-Auth-Token.
 	prevReq, _ := http.NewRequest("GET", "https://a.example.com/start", nil)
 	prevReq.Header.Set("Authorization", "Bearer secret")
 	prevReq.Header.Set("Cookie", "sid=abc")
 	nextReq, _ := http.NewRequest("GET", "https://b.example.com/end", nil)
 	nextReq.Header.Set("Authorization", "Bearer secret")
 	nextReq.Header.Set("Cookie", "sid=abc")
+	nextReq.Header.Set("Cookie2", "v=1")
+	nextReq.Header.Set("X-API-Key", "k-123")
+	nextReq.Header.Set("Proxy-Authorization", "Basic p")
+	nextReq.Header.Set("X-Auth-Token", "tok-123")
+	nextReq.Header.Set("Accept", "application/json")
 	if err := redirClient.CheckRedirect(nextReq, []*http.Request{prevReq}); err != nil {
 		t.Fatalf("expected allowlisted redirect to pass: %v", err)
 	}
-	if nextReq.Header.Get("Authorization") != "" || nextReq.Header.Get("Cookie") != "" {
-		t.Fatalf("expected Authorization/Cookie stripped on cross-host redirect, got %v", nextReq.Header)
+	for _, h := range []string{"Authorization", "Cookie", "Cookie2", "X-API-Key", "Proxy-Authorization", "X-Auth-Token"} {
+		if got := nextReq.Header.Get(h); got != "" {
+			t.Fatalf("expected %s stripped on cross-host redirect, got %q", h, got)
+		}
 	}
-	_ = sawAuthOnRedirect
+	if nextReq.Header.Get("Accept") != "application/json" {
+		t.Fatalf("expected Accept preserved, got %q", nextReq.Header.Get("Accept"))
+	}
+
+	// Same-origin redirect with explicit default port and trailing dot preserves headers.
+	sameNormPrev, _ := http.NewRequest("GET", "https://a.example.com:443/start", nil)
+	sameNormNext, _ := http.NewRequest("GET", "https://a.example.com./next", nil)
+	sameNormNext.Header.Set("Authorization", "Bearer keep")
+	sameNormNext.Header.Set("X-API-Key", "k-keep")
+	if err := redirClient.CheckRedirect(sameNormNext, []*http.Request{sameNormPrev}); err != nil {
+		t.Fatalf("expected normalized same-origin redirect to pass: %v", err)
+	}
+	if sameNormNext.Header.Get("Authorization") != "Bearer keep" || sameNormNext.Header.Get("X-API-Key") != "k-keep" {
+		t.Fatalf("expected normalized same-origin redirect to keep headers, got %v", sameNormNext.Header)
+	}
+
+	// HTTPS -> HTTP downgrade is blocked (single-hop and multi-hop).
+	downNext, _ := http.NewRequest("GET", "http://a.example.com/downgraded", nil)
+	if err := redirClient.CheckRedirect(downNext, []*http.Request{prevReq}); err == nil || !strings.Contains(err.Error(), "downgrade") {
+		t.Fatalf("expected HTTPS->HTTP downgrade error, got %v", err)
+	}
+	httpInit, _ := http.NewRequest("GET", "http://a.example.com/init", nil)
+	httpsMid, _ := http.NewRequest("GET", "https://a.example.com/mid", nil)
+	if err := redirClient.CheckRedirect(downNext, []*http.Request{httpInit, httpsMid}); err == nil || !strings.Contains(err.Error(), "downgrade") {
+		t.Fatalf("expected multi-hop HTTP->HTTPS->HTTP downgrade error, got %v", err)
+	}
+
+	// HTTP -> HTTPS upgrade is allowed but treated as cross-origin (strips sensitive headers).
+	upNext, _ := http.NewRequest("GET", "https://a.example.com/upgraded", nil)
+	upNext.Header.Set("Authorization", "Bearer secret")
+	upNext.Header.Set("X-API-Key", "k-123")
+	if err := redirClient.CheckRedirect(upNext, []*http.Request{httpInit}); err != nil {
+		t.Fatalf("expected HTTP->HTTPS upgrade to pass: %v", err)
+	}
+	if upNext.Header.Get("Authorization") != "" || upNext.Header.Get("X-API-Key") != "" {
+		t.Fatalf("expected sensitive headers stripped on HTTP->HTTPS scheme change, got %v", upNext.Header)
+	}
 
 	// Toggling global net policy off unbinds net in existing persistent session.
 	setGlobalNetPolicy(nil)
@@ -839,3 +1019,645 @@ JSON.stringify({ ok: res.ok, status: res.status, data: res.json(), bigTrunc: big
 		t.Fatalf("expected net unbound after disabling policy, err=%q res=%#v", rAfterOff.Error, rAfterOff.Result)
 	}
 }
+
+func TestSanitizeAuditURL(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"https://api.example.com/v1/items?api_key=secret&x=1#frag", "https://api.example.com/v1/items"},
+		{"https://user:pass@api.example.com:8443/v1/items?tok=abc#sec", "https://api.example.com:8443/v1/items"},
+		{"https://api.example.com/v1/items?", "https://api.example.com/v1/items"},
+		{"http://[::1]:8080/v1/items?k=v#f", "http://[::1]:8080/v1/items"},
+		{"http://127.0.0.1:8080/bad\x7fpath?api_key=secret#frag", "http://127.0.0.1:8080/bad\x7fpath"},
+		{"http://u:p@bad host/path?secret=1#frag", "http://bad host/path"},
+		{"https://example.com/path#frag?k=v", "https://example.com/path"},
+	}
+	for _, tc := range cases {
+		if got := sanitizeAuditURL(tc.in); got != tc.want {
+			t.Errorf("sanitizeAuditURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestNetFetchAuditLogSanitizesURLsErrorsAndRedirects(t *testing.T) {
+	dir := t.TempDir()
+	const (
+		queryMarker     = "INERT_QUERY_MARKER_9F2A"
+		fragMarker      = "INERT_FRAG_MARKER_7C1B"
+		redirTokMarker  = "INERT_REDIR_TOKEN_4D8E"
+		redirFragMarker = "INERT_REDIR_FRAG_2B6C"
+		evilTokMarker   = "INERT_EVIL_TOKEN_1A2B"
+		evilFragMarker  = "INERT_EVIL_FRAG_3C4D"
+	)
+	if err := os.WriteFile(filepath.Join(dir, "creds.txt"), []byte(queryMarker+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	logger, err := openAuditLogger(auditPath)
+	if err != nil {
+		t.Fatalf("openAuditLogger: %v", err)
+	}
+	prevLogger := setGlobalAuditLogger(logger)
+	defer func() {
+		setGlobalAuditLogger(prevLogger)
+		_ = logger.Close()
+	}()
+	prevPolicy := setGlobalNetPolicy(nil)
+	defer setGlobalNetPolicy(prevPolicy)
+
+	var gotServerQuery string
+	otherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"dest":"final"}`))
+	}))
+	defer otherSrv.Close()
+	otherURL, _ := url.Parse(otherSrv.URL)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/items":
+			gotServerQuery = r.URL.RawQuery
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/redir":
+			http.Redirect(w, r, otherSrv.URL+"/final/dest?redirect_token="+redirTokMarker+"#"+redirFragMarker, http.StatusFound)
+		case "/redir-evil":
+			http.Redirect(w, r, "https://evil.example/secret?leak="+evilTokMarker+"#"+evilFragMarker, http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	srvURL, _ := url.Parse(srv.URL)
+
+	// 1. Failed fetch (SSRF block) with dynamic query param + fragment.
+	setGlobalNetPolicy(&netPolicy{Enabled: true, AllowHosts: []string{srvURL.Hostname()}})
+	rSSRF := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `
+var tok = fs.read("creds.txt").trim();
+net.fetch("` + srv.URL + `/v1/items?api_key=" + tok + "#` + fragMarker + `");
+`,
+	})
+	if rSSRF.Error == "" || !strings.Contains(rSSRF.Error, "SSRF guard") {
+		t.Fatalf("expected SSRF guard error, got %q", rSSRF.Error)
+	}
+	if strings.Contains(rSSRF.Error, queryMarker) || strings.Contains(rSSRF.Error, fragMarker) {
+		t.Fatalf("SSRF error leaked query/fragment: %q", rSSRF.Error)
+	}
+
+	// 2. Successful fetch with dynamic query param + fragment (allowPrivateForTest).
+	setGlobalNetPolicy(&netPolicy{
+		Enabled:             true,
+		AllowHosts:          []string{srvURL.Hostname(), otherURL.Hostname()},
+		allowPrivateForTest: true,
+	})
+	rOK := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `
+var tok = fs.read("creds.txt").trim();
+var res = net.fetch("` + srv.URL + `/v1/items?api_key=" + tok + "#` + fragMarker + `");
+res.url;
+`,
+	})
+	if rOK.Error != "" {
+		t.Fatalf("rOK error: %s", rOK.Error)
+	}
+	if gotServerQuery != "api_key="+queryMarker {
+		t.Fatalf("expected outbound request to keep query, got %q", gotServerQuery)
+	}
+	if resURL, ok := rOK.Result.(string); !ok || !strings.Contains(resURL, "api_key="+queryMarker) {
+		t.Fatalf("expected JS res.url to remain intact, got %#v", rOK.Result)
+	}
+
+	// 3. Redirecting fetch records sanitized final destination URL in audit log.
+	rRedir := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `
+var tok = fs.read("creds.txt").trim();
+var res = net.fetch("` + srv.URL + `/redir?api_key=" + tok + "#` + fragMarker + `");
+res.url;
+`,
+	})
+	if rRedir.Error != "" {
+		t.Fatalf("rRedir error: %s", rRedir.Error)
+	}
+	if resURL, ok := rRedir.Result.(string); !ok || !strings.Contains(resURL, redirTokMarker) {
+		t.Fatalf("expected JS res.url to keep final redirect query, got %#v", rRedir.Result)
+	}
+
+	// 4. Blocked redirect with query + fragment must not leak redirect URL secrets.
+	rBlockedRedir := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `
+var tok = fs.read("creds.txt").trim();
+net.fetch("` + srv.URL + `/redir-evil?api_key=" + tok + "#` + fragMarker + `");
+`,
+	})
+	if rBlockedRedir.Error == "" || !strings.Contains(rBlockedRedir.Error, "redirect blocked") {
+		t.Fatalf("expected redirect blocked error, got %q", rBlockedRedir.Error)
+	}
+	if strings.Contains(rBlockedRedir.Error, evilTokMarker) || strings.Contains(rBlockedRedir.Error, evilFragMarker) ||
+		strings.Contains(rBlockedRedir.Error, queryMarker) || strings.Contains(rBlockedRedir.Error, fragMarker) {
+		t.Fatalf("blocked redirect error leaked query/fragment: %q", rBlockedRedir.Error)
+	}
+
+	// 5. Malformed URL parse error must not leak query or fragment.
+	rMalformed := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `
+var tok = fs.read("creds.txt").trim();
+net.fetch("` + srv.URL + `/bad\x7f?api_key=" + tok + "#` + fragMarker + `");
+`,
+	})
+	if rMalformed.Error == "" {
+		t.Fatal("expected malformed URL error")
+	}
+	if strings.Contains(rMalformed.Error, queryMarker) || strings.Contains(rMalformed.Error, fragMarker) {
+		t.Fatalf("malformed URL error leaked query/fragment: %q", rMalformed.Error)
+	}
+
+	if err := logger.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 5 {
+		t.Fatalf("expected 5 audit entries, got %d:\n%s", len(lines), string(raw))
+	}
+
+	entries := make([]auditEntry, len(lines))
+	allSecrets := []string{queryMarker, fragMarker, redirTokMarker, redirFragMarker, evilTokMarker, evilFragMarker}
+	for i, line := range lines {
+		if err := json.Unmarshal([]byte(line), &entries[i]); err != nil {
+			t.Fatalf("unmarshal audit line %d: %v", i, err)
+		}
+		for _, secret := range allSecrets {
+			if strings.Contains(entries[i].Error, secret) {
+				t.Errorf("entry[%d].error leaked %q: %q", i, secret, entries[i].Error)
+			}
+			for j, nr := range entries[i].NetRequests {
+				if strings.Contains(nr.URL, secret) {
+					t.Errorf("entry[%d].netRequests[%d].url leaked %q: %q", i, j, secret, nr.URL)
+				}
+				if strings.Contains(nr.Error, secret) {
+					t.Errorf("entry[%d].netRequests[%d].error leaked %q: %q", i, j, secret, nr.Error)
+				}
+			}
+		}
+	}
+
+	// Entry 0: failed SSRF fetch.
+	if len(entries[0].NetRequests) != 1 || entries[0].NetRequests[0].URL != srv.URL+"/v1/items" {
+		t.Fatalf("unexpected entry[0].NetRequests: %+v", entries[0].NetRequests)
+	}
+	if !strings.Contains(entries[0].NetRequests[0].Error, "SSRF guard") {
+		t.Fatalf("expected SSRF guard in entry[0].NetRequests[0].Error, got %q", entries[0].NetRequests[0].Error)
+	}
+
+	// Entry 1: successful fetch.
+	if len(entries[1].NetRequests) != 1 || entries[1].NetRequests[0].URL != srv.URL+"/v1/items" || entries[1].NetRequests[0].Status != http.StatusOK {
+		t.Fatalf("unexpected entry[1].NetRequests: %+v", entries[1].NetRequests)
+	}
+
+	// Entry 2: redirected fetch logs sanitized final destination URL.
+	wantFinalURL := otherSrv.URL + "/final/dest"
+	if len(entries[2].NetRequests) != 1 || entries[2].NetRequests[0].URL != wantFinalURL || entries[2].NetRequests[0].Status != http.StatusOK {
+		t.Fatalf("expected sanitized final redirect URL %q, got %+v", wantFinalURL, entries[2].NetRequests)
+	}
+
+	// Entry 3: blocked redirect logs sanitized URL and sanitized error.
+	if len(entries[3].NetRequests) != 1 || entries[3].NetRequests[0].URL != srv.URL+"/redir-evil" {
+		t.Fatalf("unexpected entry[3].NetRequests: %+v", entries[3].NetRequests)
+	}
+	if !strings.Contains(entries[3].NetRequests[0].Error, "https://evil.example/secret") {
+		t.Fatalf("expected sanitized redirect target in error, got %q", entries[3].NetRequests[0].Error)
+	}
+}
+
+func TestNetFetchQuotas(t *testing.T) {
+	dir := t.TempDir()
+	prev := getGlobalNetPolicy()
+	defer setGlobalNetPolicy(prev)
+
+	// Nil ledger handles checkNetQuota safely.
+	var nilLedger *execLedger
+	if err := nilLedger.checkNetQuota(1); err != nil {
+		t.Fatalf("nil checkNetQuota(1) unexpected error: %v", err)
+	}
+	if err := nilLedger.checkNetQuota(maxNetCallsPerExec + 1); err == nil || !strings.Contains(err.Error(), "net call quota exceeded") {
+		t.Fatalf("nil checkNetQuota(max+1) expected quota error, got: %v", err)
+	}
+
+	chunk := []byte(strings.Repeat("a", hardNetMaxBytes))
+	var smallHits, chunkHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/small":
+			smallHits.Add(1)
+			_, _ = w.Write([]byte("ok"))
+		case "/chunk":
+			chunkHits.Add(1)
+			_, _ = w.Write(chunk)
+		case "/redir-evil":
+			http.Redirect(w, r, "https://evil.example/secret", http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	srvURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	setGlobalNetPolicy(&netPolicy{
+		Enabled:             true,
+		AllowHosts:          []string{srvURL.Hostname()},
+		allowPrivateForTest: true,
+	})
+
+	// Sub-check 1: 50 calls to /small in one code_read execution must hit net call quota.
+	rCalls := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `
+for (var i = 0; i < 50; i++) {
+	net.fetch("` + srv.URL + `/small");
+}
+`,
+	})
+	if !strings.Contains(rCalls.Error, "net call quota exceeded") {
+		t.Fatalf("expected net call quota error, got err=%q res=%#v", rCalls.Error, rCalls.Result)
+	}
+	if got := int(smallHits.Load()); got != maxNetCallsPerExec {
+		t.Fatalf("expected exactly %d server hits before quota cutoff, got %d", maxNetCallsPerExec, got)
+	}
+
+	// Failed/errored attempts caught in try/catch still count toward maxNetCallsPerExec.
+	rErrLoop := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `
+var quotaErrors = 0;
+for (var i = 0; i < 50; i++) {
+	try {
+		net.fetch("` + srv.URL + `/redir-evil");
+	} catch (e) {
+		if (String(e).indexOf("net call quota exceeded") >= 0) quotaErrors++;
+	}
+}
+quotaErrors;
+`,
+	})
+	if rErrLoop.Error != "" {
+		t.Fatalf("unexpected rErrLoop error: %s", rErrLoop.Error)
+	}
+	if got, ok := rErrLoop.Result.(int64); !ok || got != int64(50-maxNetCallsPerExec) {
+		t.Fatalf("expected %d quota errors in error loop, got %#v", 50-maxNetCallsPerExec, rErrLoop.Result)
+	}
+
+	// Sub-check 2: 36 x 2 MiB (72 MiB) downloads in one code_read execution must hit 64 MiB read quota.
+	rBytes := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `
+for (var i = 0; i < 36; i++) {
+	net.fetch("` + srv.URL + `/chunk", { maxBytes: 2 * 1024 * 1024 });
+}
+`,
+	})
+	if !strings.Contains(rBytes.Error, "file read byte quota exceeded") {
+		t.Fatalf("expected file read byte quota error, got err=%q res=%#v", rBytes.Error, rBytes.Result)
+	}
+	wantChunks := maxReadBytesPerExec / hardNetMaxBytes
+	if got := int(chunkHits.Load()); got != wantChunks {
+		t.Fatalf("expected exactly %d chunk downloads (64 MiB), got %d", wantChunks, got)
+	}
+
+	// Partial remaining budget: 31 x 2 MiB + 1 MiB leaves 1 MiB remaining; fetching a 2 MiB chunk with maxBytes=2 MiB must fail with read quota error.
+	chunkHits.Store(0)
+	rPartial := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `
+for (var i = 0; i < 31; i++) {
+	net.fetch("` + srv.URL + `/chunk", { maxBytes: 2 * 1024 * 1024 });
+}
+net.fetch("` + srv.URL + `/chunk", { maxBytes: 1024 * 1024 });
+net.fetch("` + srv.URL + `/chunk", { maxBytes: 2 * 1024 * 1024 });
+`,
+	})
+	if !strings.Contains(rPartial.Error, "file read byte quota exceeded") {
+		t.Fatalf("expected file read byte quota error on partial remaining budget, got err=%q res=%#v", rPartial.Error, rPartial.Result)
+	}
+}
+
+
+func TestFSReadManyLineCountsFormattingAndUTF8Truncation(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"empty.txt":     "",
+		"lf_nl.txt":     "alpha\nbeta\n",
+		"lf_nonl.txt":   "alpha\nbeta",
+		"crlf_nl.txt":   "alpha\r\nbeta\r\n",
+		"crlf_nonl.txt": "alpha\r\nbeta",
+		"bare_cr.txt":   "alpha\r",
+		"only_nl.txt":   "\n",
+		"only_crlf.txt": "\r\n",
+		"utf8.txt":      "ab€c", // 6 bytes: 'a', 'b', 0xE2, 0x82, 0xAC, 'c'
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Unnumbered reads: exact line counts and raw text preservation.
+	rPlain := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `JSON.stringify(fs.readMany([
+			"empty.txt", "lf_nl.txt", "lf_nonl.txt", "crlf_nl.txt",
+			"crlf_nonl.txt", "bare_cr.txt", "only_nl.txt", "only_crlf.txt"
+		]))`,
+	})
+	if rPlain.Error != "" {
+		t.Fatalf("unnumbered readMany error: %s", rPlain.Error)
+	}
+	var plain []readManyResult
+	if err := json.Unmarshal([]byte(rPlain.Result.(string)), &plain); err != nil {
+		t.Fatalf("unmarshal plain: %v", err)
+	}
+	wantPlain := []struct {
+		path    string
+		lines   int
+		endLine int
+		text    string
+	}{
+		{"empty.txt", 0, 0, ""},
+		{"lf_nl.txt", 2, 2, "alpha\nbeta\n"},
+		{"lf_nonl.txt", 2, 2, "alpha\nbeta"},
+		{"crlf_nl.txt", 2, 2, "alpha\r\nbeta\r\n"},
+		{"crlf_nonl.txt", 2, 2, "alpha\r\nbeta"},
+		{"bare_cr.txt", 1, 1, "alpha\r"},
+		{"only_nl.txt", 1, 1, "\n"},
+		{"only_crlf.txt", 1, 1, "\r\n"},
+	}
+	for i, w := range wantPlain {
+		got := plain[i]
+		if !got.Exists || got.Path != w.path || got.Lines != w.lines || got.EndLine != w.endLine || got.Text != w.text {
+			t.Fatalf("plain[%d] (%s): got %+v, want lines=%d endLine=%d text=%q", i, w.path, got, w.lines, w.endLine, w.text)
+		}
+	}
+
+	// Numbered reads: strip \r from \r\n, keep bare \r, exact line counts.
+	rNum := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `JSON.stringify(fs.readMany([
+			"empty.txt", "lf_nl.txt", "lf_nonl.txt", "crlf_nl.txt",
+			"crlf_nonl.txt", "bare_cr.txt", "only_nl.txt", "only_crlf.txt"
+		], { numbered: true }))`,
+	})
+	if rNum.Error != "" {
+		t.Fatalf("numbered readMany error: %s", rNum.Error)
+	}
+	var numbered []readManyResult
+	if err := json.Unmarshal([]byte(rNum.Result.(string)), &numbered); err != nil {
+		t.Fatalf("unmarshal numbered: %v", err)
+	}
+	wantNum := []struct {
+		path    string
+		lines   int
+		endLine int
+		text    string
+	}{
+		{"empty.txt", 0, 0, ""},
+		{"lf_nl.txt", 2, 2, "1:alpha\n2:beta"},
+		{"lf_nonl.txt", 2, 2, "1:alpha\n2:beta"},
+		{"crlf_nl.txt", 2, 2, "1:alpha\n2:beta"},
+		{"crlf_nonl.txt", 2, 2, "1:alpha\n2:beta"},
+		{"bare_cr.txt", 1, 1, "1:alpha\r"},
+		{"only_nl.txt", 1, 1, "1:"},
+		{"only_crlf.txt", 1, 1, "1:"},
+	}
+	for i, w := range wantNum {
+		got := numbered[i]
+		if !got.Exists || got.Path != w.path || got.Lines != w.lines || got.EndLine != w.endLine || got.Text != w.text {
+			t.Fatalf("numbered[%d] (%s): got %+v, want lines=%d endLine=%d text=%q", i, w.path, got, w.lines, w.endLine, w.text)
+		}
+	}
+
+	// UTF-8 multi-byte truncation boundaries on disk files.
+	for _, tc := range []struct {
+		cap  int
+		want string
+	}{
+		{3, "ab"},  // splits inside 3-byte €
+		{4, "ab"},  // splits inside 3-byte €
+		{5, "ab€"}, // ends cleanly right after €
+	} {
+		rUTF8 := runCodeExec(ExecRequest{
+			ReadOnly: true,
+			Cwd:      dir,
+			Code:     fmt.Sprintf(`JSON.stringify(fs.readMany(["utf8.txt"], { maxBytesPerFile: %d })[0])`, tc.cap),
+		})
+		if rUTF8.Error != "" {
+			t.Fatalf("utf8 cap=%d error: %s", tc.cap, rUTF8.Error)
+		}
+		var item readManyResult
+		if err := json.Unmarshal([]byte(rUTF8.Result.(string)), &item); err != nil {
+			t.Fatalf("unmarshal utf8 cap=%d: %v", tc.cap, err)
+		}
+		if !item.Truncated || item.Text != tc.want || !utf8.ValidString(item.Text) {
+			t.Fatalf("utf8 cap=%d: got truncated=%v text=%q valid=%v, want text=%q", tc.cap, item.Truncated, item.Text, utf8.ValidString(item.Text), tc.want)
+		}
+	}
+
+	// UTF-8 truncation boundary on staged edits.
+	rStagedUTF8 := runCodeExec(ExecRequest{
+		ReadOnly: false,
+		DryRun:   true,
+		Cwd:      dir,
+		Code: `
+fs.write("staged_utf8.txt", "xy€z");
+JSON.stringify(fs.readMany(["staged_utf8.txt"], { maxBytesPerFile: 4 })[0]);
+`,
+	})
+	if rStagedUTF8.Error != "" {
+		t.Fatalf("staged utf8 error: %s", rStagedUTF8.Error)
+	}
+	var stagedItem readManyResult
+	if err := json.Unmarshal([]byte(rStagedUTF8.Result.(string)), &stagedItem); err != nil {
+		t.Fatalf("unmarshal staged utf8: %v", err)
+	}
+	if !stagedItem.Truncated || stagedItem.Text != "xy" || !utf8.ValidString(stagedItem.Text) {
+		t.Fatalf("staged utf8: got %+v, want truncated=true text=%q", stagedItem, "xy")
+	}
+
+	// Direct check of formatCompactNumberedLines across digit boundaries.
+	if got := formatCompactNumberedLines(nil, 1); got != "" {
+		t.Fatalf("formatCompactNumberedLines(nil) = %q, want empty", got)
+	}
+	if got := formatCompactNumberedLines([]string{"nine", "ten", "eleven"}, 9); got != "9:nine\n10:ten\n11:eleven" {
+		t.Fatalf("formatCompactNumberedLines digit boundary = %q", got)
+	}
+}
+
+func TestReadFileWithCapBinaryQuotaAndSentinel(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Early binary NUL rejection charges only the sniffed prefix, not the full file size.
+	binPath := filepath.Join(dir, "large.bin")
+	binPayload := bytes.Repeat([]byte{'A'}, 256*1024)
+	binPayload[128] = 0
+	if err := os.WriteFile(binPath, binPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	newSB := func(remainingBudget int64) *sandbox {
+		sb := &sandbox{
+			root:            dir,
+			realRoot:        dir,
+			originals:       make(map[string]origFileSnap),
+			absByRel:        make(map[string]string),
+			committedOnDisk: make(map[string]bool),
+			staged:          make(map[string][]byte),
+			ledger:          newExecLedger(),
+		}
+		if remainingBudget < maxReadBytesPerExec {
+			if err := sb.ledger.recordReadBytes(maxReadBytesPerExec - remainingBudget); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return sb
+	}
+
+	sbBin := newSB(maxReadBytesPerExec)
+	_, size, truncated, isBinary, err := readFileWithCap(sbBin, binPath, maxScanFileBytes)
+	if err != nil {
+		t.Fatalf("binary readFileWithCap err: %v", err)
+	}
+	if !isBinary || truncated || size != int64(len(binPayload)) {
+		t.Fatalf("binary readFileWithCap: isBinary=%v truncated=%v size=%d, want true/false/%d", isBinary, truncated, size, len(binPayload))
+	}
+	charged := maxReadBytesPerExec - sbBin.ledger.remainingReadBytes()
+	if charged <= 0 || charged > int64(scanStreamSniffBytes) {
+		t.Fatalf("expected early binary sniff to charge <= %d bytes, charged %d", scanStreamSniffBytes, charged)
+	}
+
+	// 2. Remaining read quota smaller than maxBytes returns errReadQuotaExceeded instead of silently truncating.
+	txtPath := filepath.Join(dir, "text.txt")
+	if err := os.WriteFile(txtPath, bytes.Repeat([]byte("hello world\n"), 400), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sbQuota := newSB(1024)
+	_, _, truncated, isBinary, err = readFileWithCap(sbQuota, txtPath, 4096)
+	if !errors.Is(err, errReadQuotaExceeded) {
+		t.Fatalf("expected errReadQuotaExceeded when remaining quota < maxBytes, got err=%v truncated=%v isBinary=%v", err, truncated, isBinary)
+	}
+
+	// 3. NUL byte at the overflow sentinel index maxBytes must not misclassify an oversized text file as binary.
+	sentinelPath := filepath.Join(dir, "sentinel.txt")
+	sentinelPayload := append(bytes.Repeat([]byte{'x'}, 100), 0, 'y', 'z')
+	if err := os.WriteFile(sentinelPath, sentinelPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sbSentinel := newSB(maxReadBytesPerExec)
+	data, size, truncated, isBinary, err := readFileWithCap(sbSentinel, sentinelPath, 100)
+	if err != nil {
+		t.Fatalf("sentinel disk readFileWithCap err: %v", err)
+	}
+	if isBinary || !truncated || len(data) != 100 || size != int64(len(sentinelPayload)) {
+		t.Fatalf("sentinel disk: isBinary=%v truncated=%v len=%d size=%d", isBinary, truncated, len(data), size)
+	}
+
+	// 3b. Exact remaining == maxBytes with oversized file must succeed and charge exact maxBytes (not +1 sentinel).
+	sbExact := newSB(100)
+	dataExact, sizeExact, truncExact, binExact, errExact := readFileWithCap(sbExact, sentinelPath, 100)
+	if errExact != nil || binExact || !truncExact || len(dataExact) != 100 || sizeExact != int64(len(sentinelPayload)) {
+		t.Fatalf("exact boundary readFileWithCap: err=%v bin=%v trunc=%v len=%d size=%d", errExact, binExact, truncExact, len(dataExact), sizeExact)
+	}
+	if rem := sbExact.ledger.remainingReadBytes(); rem != 0 {
+		t.Fatalf("expected 0 remaining bytes after exact maxBytes charge, got %d", rem)
+	}
+	// 3c. maxBytes == 0 reads and charges 0 bytes.
+	sbZero := newSB(100)
+	dataZero, sizeZero, truncZero, binZero, errZero := readFileWithCap(sbZero, sentinelPath, 0)
+	if errZero != nil || binZero || !truncZero || len(dataZero) != 0 || sizeZero != int64(len(sentinelPayload)) || sbZero.ledger.remainingReadBytes() != 100 {
+		t.Fatalf("zero maxBytes readFileWithCap: err=%v bin=%v trunc=%v len=%d size=%d rem=%d", errZero, binZero, truncZero, len(dataZero), sizeZero, sbZero.ledger.remainingReadBytes())
+	}
+
+	// Same sentinel guarantee for staged files, plus NUL inside maxBytes detected as binary.
+	stagedSentinelPath := filepath.Join(dir, "staged_sentinel.txt")
+	sbSentinel.staged[stagedSentinelPath] = sentinelPayload
+	data, size, truncated, isBinary, err = readFileWithCap(sbSentinel, stagedSentinelPath, 100)
+	if err != nil {
+		t.Fatalf("sentinel staged readFileWithCap err: %v", err)
+	}
+	if isBinary || !truncated || len(data) != 100 || size != int64(len(sentinelPayload)) {
+		t.Fatalf("sentinel staged: isBinary=%v truncated=%v len=%d size=%d", isBinary, truncated, len(data), size)
+	}
+
+	stagedBinPath := filepath.Join(dir, "staged_bin.dat")
+	sbSentinel.staged[stagedBinPath] = []byte("abc\x00def")
+	_, size, truncated, isBinary, err = readFileWithCap(sbSentinel, stagedBinPath, 100)
+	if err != nil || !isBinary || truncated || size != 7 {
+		t.Fatalf("staged binary: err=%v isBinary=%v truncated=%v size=%d", err, isBinary, truncated, size)
+	}
+}
+
+func BenchmarkFSReadMany(b *testing.B) {
+	dir := b.TempDir()
+	line := "const value = computeMetric(input, offset, threshold);\n" // 55 bytes
+	content := strings.Repeat(line, 954)                                // ~52,470 bytes (~51.25 KB)
+	paths := make([]string, 50)
+	for i := range paths {
+		name := fmt.Sprintf("file_%02d.js", i)
+		paths[i] = name
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			b.Fatal(err)
+		}
+	}
+	pathsJSON, err := json.Marshal(paths)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		numbered bool
+	}{
+		{"Unnumbered_50x51KB", false},
+		{"Numbered_50x51KB", true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			code := fmt.Sprintf(`fs.readMany(%s, { numbered: %t }).length`, string(pathsJSON), tc.numbered)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				res := runCodeExec(ExecRequest{
+					ReadOnly: true,
+					Cwd:      dir,
+					Code:     code,
+				})
+				if res.Error != "" {
+					b.Fatalf("fs.readMany error: %s", res.Error)
+				}
+			}
+		})
+	}
+}
+

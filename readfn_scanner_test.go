@@ -136,6 +136,20 @@ func legacyLooksLikeMultilineMethod(rel string, lines []string, startIdx int) bo
 	return false
 }
 
+func leadingIndent(s string) int {
+	n := 0
+	for i := range len(s) {
+		if s[i] == ' ' {
+			n++
+		} else if s[i] == '\t' {
+			n += 4
+		} else {
+			break
+		}
+	}
+	return n
+}
+
 func legacyFindBlockEnd(rel string, lines []string, defIdx int, isPy bool) int {
 	endIdx := defIdx
 	if isPy {
@@ -1332,3 +1346,239 @@ func TestExtractGoSymbolsScan_Allocs(t *testing.T) {
 		t.Fatalf("extractGoSymbolsScan allocated %.1f objects/run, want <= 2", allocs)
 	}
 }
+
+func TestBraceScanStateJSRegexBackwardDetection(t *testing.T) {
+	cases := []struct {
+		name      string
+		lines     []string
+		wantOpen  int
+		wantDelta int
+	}{
+		{
+			name:      "regex after keywords hides braces",
+			lines:     []string{`return /}/; case /}/: throw /}/; typeof /}/; await /}/; else /}/;`},
+			wantOpen:  0,
+			wantDelta: 0,
+		},
+		{
+			name:      "regex after punctuation hides braces",
+			lines:     []string{`const a = /}/, b = (/}/), c = [/{/], d = x ? /}/ : /{/;`},
+			wantOpen:  0,
+			wantDelta: 0,
+		},
+		{
+			name:      "regex at start of line hides braces",
+			lines:     []string{`  /\{[a-z]+\}/.test(s);`},
+			wantOpen:  0,
+			wantDelta: 0,
+		},
+		{
+			name:      "regex after single and multiple inline block comments",
+			lines:     []string{`return /* c1 */ /}/; const x = /* c2 */ /* c3 */ /{/ ;`},
+			wantOpen:  0,
+			wantDelta: 0,
+		},
+		{
+			name:      "division after identifier and inline block comment does not start regex",
+			lines:     []string{`const x = foo /* c */ / 2; if (x) {`},
+			wantOpen:  1,
+			wantDelta: 1,
+		},
+		{
+			name:      "regex after multi-line block comment end stops at segment start",
+			lines:     []string{`/* multi`, `   end */ /}/; if (ok) {`},
+			wantOpen:  1,
+			wantDelta: 1,
+		},
+		{
+			name:      "division after multi-line template close does not start regex",
+			lines:     []string{"const s = `multi", "end` / 2; if (s) {"},
+			wantOpen:  1,
+			wantDelta: 1,
+		},
+		{
+			name:      "regex inside template interpolation hides closing brace",
+			lines:     []string{"const s = `multi", "${ /}/ }`; if (s) {"},
+			wantOpen:  1,
+			wantDelta: 1,
+		},
+		{
+			name:      "quoted string ending with star-slash before division",
+			lines:     []string{`const s = "foo*/" / 2; if (s) {`},
+			wantOpen:  1,
+			wantDelta: 1,
+		},
+		{
+			name:      "regex ending with star-slash before division",
+			lines:     []string{`const r = /a*/ / 2; if (r) {`},
+			wantOpen:  1,
+			wantDelta: 1,
+		},
+		{
+			name:      "division after paren and bracket does not start regex",
+			lines:     []string{`const v = (a + b) / arr[0] / 2; if (v) {`},
+			wantOpen:  1,
+			wantDelta: 1,
+		},
+		{
+			name:      "nested block comment open before regex hides closing brace",
+			lines:     []string{`return /* a /* b */ /}/;`},
+			wantOpen:  0,
+			wantDelta: 0,
+		},
+		{
+			name:      "nested block comment open before division does not start regex",
+			lines:     []string{`const y = foo /* /* */ / 2; if (y) {`},
+			wantOpen:  1,
+			wantDelta: 1,
+		},
+		{
+			name:      "nested block comment containing return before division",
+			lines:     []string{`const y = foo /* /* return */ / 2; if (y) {`},
+			wantOpen:  1,
+			wantDelta: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newBraceScanState("src/test.ts")
+			var opened, delta int
+			for _, line := range tc.lines {
+				o, d, _ := st.scanLine(line)
+				opened += o
+				delta += d
+			}
+			if opened != tc.wantOpen || delta != tc.wantDelta {
+				t.Errorf("scanLine(%q) = (opened=%d, delta=%d), want (opened=%d, delta=%d)",
+					tc.lines, opened, delta, tc.wantOpen, tc.wantDelta)
+			}
+		})
+	}
+
+	// Verify differential parity on a full TS file combining all regex/comment/template traps.
+	src := `export function regexTraps(input: string, n: number) {
+  const a = /* c1 */ /* c2 */ /\{fake\}/;
+  const b = "foo*/" / 2;
+  const c = /a*/ / 2;
+  /* multi
+     line */ /\{alsoFake\}/.test(input);
+  const d = ` + "`" + `start
+${/}/} end` + "`" + ` / 2;
+  if (n > 0) {
+    return /* c3 */ /\{ret\}/.test(input) ? a : b;
+  }
+  return c + d;
+}
+
+export function afterRegexTraps() {
+  return 1;
+}
+`
+	lines := strings.Split(src, "\n")
+	want := legacyExtractSymbolsFromLines("src/regex_traps.ts", lines)
+	got := extractSymbolsFromLines("src/regex_traps.ts", lines)
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("extractSymbolsFromLines mismatch:\ngot:  %+v\nwant: %+v", got, want)
+	}
+}
+
+func TestLineScanRingLookaheadAndBraceClosure(t *testing.T) {
+	t.Run("consecutive multiline lookaheads stay synchronized with ring", func(t *testing.T) {
+		src := `export class Pipeline {
+  // Overlapping/consecutive multiline method and non-method calls
+  public async stepOne(
+    a: number,
+    b: number,
+  ): Promise<number> {
+    helperCall(
+      a,
+      b,
+    );
+    anotherCall(
+      a,
+      b,
+    ),
+    return a + b;
+  }
+
+  protected stepTwo(
+    x: string,
+    y: string,
+  )
+  {
+    return x + y;
+  }
+}
+`
+		lines := strings.Split(src, "\n")
+		want := legacyExtractSymbolsFromLines("src/pipeline.ts", lines)
+		got := extractSymbolsFromLines("src/pipeline.ts", lines)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("multiline lookahead mismatch:\ngot:  %+v\nwant: %+v", got, want)
+		}
+
+		// Directly exercise ring.next and ring.at to confirm sequential and lookahead
+		// paths return identical scans without desynchronizing r.scanned.
+		var ring lineScanRing
+		ring.init(lines, false, true)
+		var ref lineScanRing
+		ref.init(lines, false, true)
+		for i := range lines {
+			gotScan := ring.next(i)
+			wantScan := ref.at(i)
+			if gotScan != wantScan {
+				t.Fatalf("line %d: ring.next=%+v, ref.at=%+v", i, gotScan, wantScan)
+			}
+			// Trigger lookahead on multiline start lines.
+			if strings.Contains(lines[i], "(") && !strings.Contains(lines[i], ")") {
+				for k := i + 1; k < min(i+4, len(lines)); k++ {
+					_ = ring.at(k)
+				}
+			}
+		}
+		if ring.scanned != len(lines) {
+			t.Fatalf("ring.scanned = %d, want %d", ring.scanned, len(lines))
+		}
+	})
+
+	t.Run("brace closure handles positive zero and multi-close negative deltas", func(t *testing.T) {
+		src := `export function oneLiner() { return 1; }
+export function outer() {
+  const mid = () => {
+    const inner = () => { return 42; };
+    const deep = () => {
+      const x = 1;
+      return x; }; };
+  return mid();
+}
+export function afterClose() {
+  return 2;
+}
+`
+		lines := strings.Split(src, "\n")
+		want := legacyExtractSymbolsFromLines("src/closure.ts", lines)
+		got := extractSymbolsFromLines("src/closure.ts", lines)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("brace closure mismatch:\ngot:  %+v\nwant: %+v", got, want)
+		}
+		if len(got) != 6 {
+			t.Fatalf("expected 6 symbols, got %d: %+v", len(got), got)
+		}
+		// Verify multi-close line 7 closes both deep (line 5) and mid (line 3), while outer closes at line 9.
+		wantEnds := map[string]int{
+			"oneLiner":   1,
+			"outer":      9,
+			"mid":        7,
+			"inner":      4,
+			"deep":       7,
+			"afterClose": 12,
+		}
+		for _, sym := range got {
+			if we, ok := wantEnds[sym.Name]; ok && sym.EndLine != we {
+				t.Errorf("symbol %s EndLine = %d, want %d", sym.Name, sym.EndLine, we)
+			}
+		}
+	})
+}
+

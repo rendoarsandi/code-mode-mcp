@@ -209,9 +209,7 @@ func myersLineDiffWithHint(a, b []string, maxTraceD, traceHintD int) myersResult
 		if traceHintD > 0 {
 			hintD := min(traceHintD, traceLimit)
 			hintEntries := hintD * (hintD + 1) / 2
-			if hintEntries > initTraceCap {
-				initTraceCap = hintEntries
-			}
+			initTraceCap = max(initTraceCap, hintEntries)
 		}
 		initTraceCap = min(initTraceCap, min(maxEntries, 4096))
 	}
@@ -336,12 +334,13 @@ func myersBuildResult[T int32 | int](a, midA, midB []string, prefix, aEnd, found
 		return res
 	}
 
-	// Backtrack edit script from compact triangular trace.
-	ops := make([]diffOp, 0, len(a)+added)
+	// Backtrack edit script directly into ops from compact triangular trace.
+	ops := make([]diffOp, len(a)+added)
 	for i := range prefix {
-		ops = append(ops, diffOp{opEqual, a[i]})
+		ops[i] = diffOp{opEqual, a[i]}
 	}
-	midOps := make([]diffOp, 0, n+added)
+	midEnd := prefix + n + added
+	pos := midEnd
 	x, y := n, m
 	for d := foundD; d > 0; d-- {
 		base := d * (d - 1) / 2
@@ -357,27 +356,27 @@ func myersBuildResult[T int32 | int](a, midA, midB []string, prefix, aEnd, found
 		for x > prevX && y > prevY {
 			x--
 			y--
-			midOps = append(midOps, diffOp{opEqual, midA[x]})
+			pos--
+			ops[pos] = diffOp{opEqual, midA[x]}
 		}
 		if x == prevX {
 			y--
-			midOps = append(midOps, diffOp{opInsert, midB[y]})
+			pos--
+			ops[pos] = diffOp{opInsert, midB[y]}
 		} else {
 			x--
-			midOps = append(midOps, diffOp{opDelete, midA[x]})
+			pos--
+			ops[pos] = diffOp{opDelete, midA[x]}
 		}
 	}
 	for x > 0 && y > 0 {
 		x--
 		y--
-		midOps = append(midOps, diffOp{opEqual, midA[x]})
+		pos--
+		ops[pos] = diffOp{opEqual, midA[x]}
 	}
-	// Reverse midOps into ops.
-	for i := len(midOps) - 1; i >= 0; i-- {
-		ops = append(ops, midOps[i])
-	}
-	for i := aEnd; i < len(a); i++ {
-		ops = append(ops, diffOp{opEqual, a[i]})
+	for i, j := aEnd, midEnd; i < len(a); i, j = i+1, j+1 {
+		ops[j] = diffOp{opEqual, a[i]}
 	}
 	res.ops = ops
 	res.hasOps = true
@@ -401,17 +400,23 @@ func formatDiffStat(path string, added, removed int) string {
 	return fmt.Sprintf("%s (+%d/-%d lines)", path, added, removed)
 }
 
+const trimCommonChunkSize = 256
+
 // trimCommonLineWindowBytes trims identical leading and trailing lines from orig and cur,
 // preserving up to ctxLines unchanged lines on each side of the changed region.
 // baseLine is the 1-based line number of the first line in the returned slices.
 func trimCommonLineWindowBytes(orig, cur []byte, ctxLines int) (origWin, curWin []byte, baseLine int) {
-	if bytes.Equal(orig, cur) {
-		return nil, nil, 1
-	}
 	minLen := min(len(orig), len(cur))
 	diffStart := 0
+	for diffStart+trimCommonChunkSize <= minLen &&
+		bytes.Equal(orig[diffStart:diffStart+trimCommonChunkSize], cur[diffStart:diffStart+trimCommonChunkSize]) {
+		diffStart += trimCommonChunkSize
+	}
 	for diffStart < minLen && orig[diffStart] == cur[diffStart] {
 		diffStart++
+	}
+	if diffStart == len(orig) && diffStart == len(cur) {
+		return nil, nil, 1
 	}
 	// Walk back to the start of the first differing line.
 	lineStart := bytes.LastIndexByte(orig[:diffStart], '\n') + 1
@@ -434,6 +439,13 @@ func trimCommonLineWindowBytes(orig, cur []byte, ctxLines int) (origWin, curWin 
 	curRem := len(cur) - lineStart
 	maxSuffix := min(origRem, curRem)
 	suffixLen := 0
+	for suffixLen+trimCommonChunkSize <= maxSuffix &&
+		bytes.Equal(
+			orig[len(orig)-suffixLen-trimCommonChunkSize:len(orig)-suffixLen],
+			cur[len(cur)-suffixLen-trimCommonChunkSize:len(cur)-suffixLen],
+		) {
+		suffixLen += trimCommonChunkSize
+	}
 	for suffixLen < maxSuffix && orig[len(orig)-1-suffixLen] == cur[len(cur)-1-suffixLen] {
 		suffixLen++
 	}
@@ -487,9 +499,7 @@ func formatSimpleDiffFromOpsWithOffset(path string, ops []diffOp, maxDiffLines i
 	if maxDiffLines <= 0 {
 		maxDiffLines = 60
 	}
-	if baseLine < 1 {
-		baseLine = 1
-	}
+	baseLine = max(baseLine, 1)
 
 	// Identify non-equal ranges and group hunks separated by <= 6 equal lines.
 	const ctxLines = 3
@@ -513,54 +523,60 @@ func formatSimpleDiffFromOpsWithOffset(path string, ops []diffOp, maxDiffLines i
 		return ""
 	}
 
-	// Precompute 1-based old/new line numbers at each op index.
-	oldPos := make([]int, len(ops)+1)
-	newPos := make([]int, len(ops)+1)
-	oLine, nLine := baseLine, baseLine
-	for i, op := range ops {
-		oldPos[i] = oLine
-		newPos[i] = nLine
-		switch op.kind {
-		case opEqual:
-			oLine++
-			nLine++
-		case opDelete:
-			oLine++
-		case opInsert:
-			nLine++
-		}
-	}
-	oldPos[len(ops)] = oLine
-	newPos[len(ops)] = nLine
-
 	var b strings.Builder
 	fmt.Fprintf(&b, "--- a/%s\n+++ b/%s\n", path, path)
 	shownChanged := 0
 	omittedChanged := 0
+	oLine, nLine := baseLine, baseLine
+	idx := 0
 
 	for _, h := range hunks {
-		oStart := oldPos[h.start]
-		nStart := newPos[h.start]
-		oCount := oldPos[h.end] - oStart
-		nCount := newPos[h.end] - nStart
+		// All ops outside hunks are opEqual, so advancing across gaps increments both line numbers equally.
+		if gap := h.start - idx; gap > 0 {
+			oLine += gap
+			nLine += gap
+		}
+		oStart, nStart := oLine, nLine
+		oCount, nCount := 0, 0
+		for i := h.start; i < h.end; i++ {
+			switch ops[i].kind {
+			case opEqual:
+				oCount++
+				nCount++
+			case opDelete:
+				oCount++
+			case opInsert:
+				nCount++
+			}
+		}
+		oLine += oCount
+		nLine += nCount
+		idx = h.end
+
 		fmt.Fprintf(&b, "@@ -%d,%d +%d,%d @@\n", oStart, oCount, nStart, nCount)
 		for i := h.start; i < h.end; i++ {
 			op := ops[i]
 			switch op.kind {
 			case opEqual:
 				if shownChanged <= maxDiffLines {
-					b.WriteString(" " + op.line + "\n")
+					b.WriteByte(' ')
+					b.WriteString(op.line)
+					b.WriteByte('\n')
 				}
 			case opDelete:
 				if shownChanged < maxDiffLines {
-					b.WriteString("-" + op.line + "\n")
+					b.WriteByte('-')
+					b.WriteString(op.line)
+					b.WriteByte('\n')
 				} else {
 					omittedChanged++
 				}
 				shownChanged++
 			case opInsert:
 				if shownChanged < maxDiffLines {
-					b.WriteString("+" + op.line + "\n")
+					b.WriteByte('+')
+					b.WriteString(op.line)
+					b.WriteByte('\n')
 				} else {
 					omittedChanged++
 				}
