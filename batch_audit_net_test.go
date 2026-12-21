@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/dop251/goja"
 )
 
 func TestDefaultSessionPersistenceIsolationAndVars(t *testing.T) {
@@ -1354,6 +1356,201 @@ func TestReadFileWithCapBinaryQuotaAndSentinel(t *testing.T) {
 	_, size, truncated, isBinary, err = readFileWithCap(sbSentinel, stagedBinPath, 100)
 	if err != nil || !isBinary || truncated || size != 7 {
 		t.Fatalf("staged binary: err=%v isBinary=%v truncated=%v size=%d", err, isBinary, truncated, size)
+	}
+}
+
+func TestReadFileWithCapIntoScratchReuse(t *testing.T) {
+	dir := t.TempDir()
+	diskA := filepath.Join(dir, "a.txt")
+	diskB := filepath.Join(dir, "b.txt")
+	if err := os.WriteFile(diskA, []byte("alpha line 1\nalpha line 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(diskB, []byte("bravo line 1\nbravo line 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sb := &sandbox{
+		root:            dir,
+		realRoot:        dir,
+		originals:       make(map[string]origFileSnap),
+		absByRel:        make(map[string]string),
+		committedOnDisk: make(map[string]bool),
+		staged:          make(map[string][]byte),
+		ledger:          newExecLedger(),
+	}
+
+	scratch := make([]byte, 0, 1024)
+	scratchPtr := &scratch[:1][0]
+
+	// Disk read reuses caller's scratch backing array.
+	data, nextScratch, size, truncated, isBinary, err := readFileWithCapInto(sb, diskA, scratch, maxScanFileBytes)
+	if err != nil || truncated || isBinary || size != 26 || string(data) != "alpha line 1\nalpha line 2\n" {
+		t.Fatalf("diskA readFileWithCapInto: err=%v trunc=%v bin=%v size=%d data=%q", err, truncated, isBinary, size, string(data))
+	}
+	if cap(nextScratch) < 1024 || &nextScratch[:1][0] != scratchPtr {
+		t.Fatalf("expected diskA readFileWithCapInto to reuse scratch backing array")
+	}
+
+	// Staged hit must return incoming dst unchanged and never expose sb.staged as nextScratch.
+	stagedPath := filepath.Join(dir, "staged.txt")
+	stagedOrig := []byte("staged immutable payload\n")
+	sb.staged[stagedPath] = append([]byte(nil), stagedOrig...)
+	stagedData, stagedNextScratch, stagedSize, stagedTrunc, stagedBin, stagedErr := readFileWithCapInto(sb, stagedPath, nextScratch, maxScanFileBytes)
+	if stagedErr != nil || stagedTrunc || stagedBin || stagedSize != int64(len(stagedOrig)) || string(stagedData) != string(stagedOrig) {
+		t.Fatalf("staged readFileWithCapInto: err=%v trunc=%v bin=%v size=%d data=%q", stagedErr, stagedTrunc, stagedBin, stagedSize, string(stagedData))
+	}
+	if cap(stagedNextScratch) < 1024 || &stagedNextScratch[:1][0] != scratchPtr {
+		t.Fatalf("expected staged hit to return incoming dst unchanged")
+	}
+	if &stagedNextScratch[:1][0] == &sb.staged[stagedPath][0] {
+		t.Fatalf("staged slice must never be returned as nextScratch")
+	}
+
+	// Reusing stagedNextScratch for another disk read must not mutate sb.staged.
+	dataB, nextScratchB, sizeB, truncB, binB, errB := readFileWithCapInto(sb, diskB, stagedNextScratch, maxScanFileBytes)
+	if errB != nil || truncB || binB || sizeB != 26 || string(dataB) != "bravo line 1\nbravo line 2\n" {
+		t.Fatalf("diskB readFileWithCapInto: err=%v trunc=%v bin=%v size=%d data=%q", errB, truncB, binB, sizeB, string(dataB))
+	}
+	if &nextScratchB[:1][0] != scratchPtr {
+		t.Fatalf("expected diskB readFileWithCapInto to reuse scratch backing array")
+	}
+	if !bytes.Equal(sb.staged[stagedPath], stagedOrig) {
+		t.Fatalf("sb.staged mutated: got %q, want %q", string(sb.staged[stagedPath]), string(stagedOrig))
+	}
+}
+
+func TestFSReadManyPooledScratchMixedAndQuota(t *testing.T) {
+	dir := t.TempDir()
+
+	// Create 12+ heterogeneous files to force parallel worker execution (n > 4)
+	// and verify scratch reuse across disk, staged, binary, truncated, and line-range items.
+	for i := range 8 {
+		name := fmt.Sprintf("disk_%02d.txt", i)
+		body := fmt.Sprintf("file-%02d-line-1\nfile-%02d-line-2\nfile-%02d-line-3\n", i, i, i)
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "binary.dat"), []byte("hdr\x00payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Multi-byte UTF-8 file to verify truncation boundary under parallel scratch reuse.
+	if err := os.WriteFile(filepath.Join(dir, "trunc.txt"), []byte("1234567890éextra"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "staged_a.txt"), []byte("on-disk-a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "staged_b.txt"), []byte("on-disk-b\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run through code_exec with staged writes mixed among parallel disk, binary, truncated,
+	// line-range, and missing optional reads.
+	r := runCodeExec(ExecRequest{
+		Cwd:    dir,
+		DryRun: true,
+		Code: `
+fs.write("staged_a.txt", "STAGED-A-1\nSTAGED-A-2");
+fs.write("staged_b.txt", "STAGED-B-1\nSTAGED-B-2\nSTAGED-B-3");
+var batch = fs.readMany([
+	"disk_00.txt",
+	"staged_a.txt",
+	"disk_01.txt",
+	"binary.dat",
+	"disk_02.txt",
+	"trunc.txt",
+	"disk_03.txt",
+	"staged_b.txt",
+	{ path: "disk_04.txt", startLine: 2, endLine: 3, numbered: true },
+	"disk_05.txt",
+	"missing_optional.txt",
+	{ path: "disk_06.txt", numbered: true },
+	"disk_07.txt"
+], { maxBytesPerFile: 11 });
+JSON.stringify({
+	batch: batch,
+	stagedAAfter: fs.read("staged_a.txt"),
+	stagedBAfter: fs.read("staged_b.txt")
+});
+`,
+	})
+	if r.Error != "" {
+		t.Fatalf("mixed fs.readMany error: %s", r.Error)
+	}
+	var payload struct {
+		Batch        []readManyResult `json:"batch"`
+		StagedAAfter string           `json:"stagedAAfter"`
+		StagedBAfter string           `json:"stagedBAfter"`
+	}
+	if err := json.Unmarshal([]byte(r.Result.(string)), &payload); err != nil {
+		t.Fatalf("unmarshal mixed result: %v", err)
+	}
+	if len(payload.Batch) != 13 {
+		t.Fatalf("got %d results, want 13", len(payload.Batch))
+	}
+	// Disk files truncated to 11 bytes.
+	if payload.Batch[0].Text != "file-00-lin" || !payload.Batch[0].Truncated {
+		t.Fatalf("disk_00: got %+v", payload.Batch[0])
+	}
+	// Staged files truncated to 11 bytes, and underlying staged buffers remain completely intact.
+	if payload.Batch[1].Text != "STAGED-A-1\n" || !payload.Batch[1].Truncated {
+		t.Fatalf("staged_a: got %+v", payload.Batch[1])
+	}
+	if payload.Batch[7].Text != "STAGED-B-1\n" || !payload.Batch[7].Truncated {
+		t.Fatalf("staged_b: got %+v", payload.Batch[7])
+	}
+	if payload.StagedAAfter != "STAGED-A-1\nSTAGED-A-2" {
+		t.Fatalf("staged_a mutated after readMany: got %q", payload.StagedAAfter)
+	}
+	if payload.StagedBAfter != "STAGED-B-1\nSTAGED-B-2\nSTAGED-B-3" {
+		t.Fatalf("staged_b mutated after readMany: got %q", payload.StagedBAfter)
+	}
+	// Binary file detected.
+	if !payload.Batch[3].Exists || payload.Batch[3].Error != "binary file" {
+		t.Fatalf("binary.dat: got %+v", payload.Batch[3])
+	}
+	// UTF-8 boundary trimmed cleanly ("1234567890" = 10 bytes, 'é' is 2 bytes so 11-byte cap trims to 10).
+	if payload.Batch[5].Text != "1234567890" || !payload.Batch[5].Truncated {
+		t.Fatalf("trunc.txt UTF-8 boundary: got %+v", payload.Batch[5])
+	}
+	// Line-range request works unaffected.
+	if payload.Batch[8].Text != "2:file-04-line-2\n3:file-04-line-3" || payload.Batch[8].StartLine != 2 || payload.Batch[8].EndLine != 3 {
+		t.Fatalf("disk_04 line range: got %+v", payload.Batch[8])
+	}
+	// Missing optional file recorded without aborting batch.
+	if payload.Batch[10].Exists || payload.Batch[10].Error == "" {
+		t.Fatalf("missing_optional: got %+v", payload.Batch[10])
+	}
+	// Per-item numbered override works.
+	if payload.Batch[11].Text != "1:file-06-lin" || !payload.Batch[11].Truncated {
+		t.Fatalf("disk_06 numbered: got %+v", payload.Batch[11])
+	}
+
+	// Quota-exceeded fatal error in parallel fs.readMany aborts and propagates errReadQuotaExceeded.
+	sbQuota := &sandbox{
+		root:            dir,
+		realRoot:        dir,
+		originals:       make(map[string]origFileSnap),
+		absByRel:        make(map[string]string),
+		committedOnDisk: make(map[string]bool),
+		staged:          make(map[string][]byte),
+		ledger:          newExecLedger(),
+	}
+	// Leave only 64 bytes of read quota so reading 8 disk files (~45 bytes each) exceeds quota.
+	if err := sbQuota.ledger.recordReadBytes(maxReadBytesPerExec - 64); err != nil {
+		t.Fatal(err)
+	}
+	vm := goja.New()
+	fsObj := vm.NewObject()
+	_ = fsObj.Set("readMany", func(call goja.FunctionCall) goja.Value {
+		return fsReadMany(vm, sbQuota, call)
+	})
+	_ = vm.Set("fs", fsObj)
+	_, quotaErr := vm.RunString(`fs.readMany(["disk_00.txt","disk_01.txt","disk_02.txt","disk_03.txt","disk_04.txt","disk_05.txt"])`)
+	if quotaErr == nil || !strings.Contains(quotaErr.Error(), errReadQuotaExceeded.Error()) {
+		t.Fatalf("expected errReadQuotaExceeded from parallel fs.readMany, got %v", quotaErr)
 	}
 }
 
