@@ -6879,3 +6879,390 @@ func TestPostWriteKnownRegularHint(t *testing.T) {
 	})
 }
 
+func TestFSEditLinesByteSpliceBehavior(t *testing.T) {
+	refEditLines := func(oldText string, startLine, endLine int, replacement string) string {
+		lines := strings.Split(oldText, "\n")
+		var repLines []string
+		if replacement != "" {
+			repLines = strings.Split(replacement, "\n")
+		}
+		newLines := make([]string, 0, len(lines)-(endLine-startLine+1)+len(repLines))
+		newLines = append(newLines, lines[:startLine-1]...)
+		newLines = append(newLines, repLines...)
+		newLines = append(newLines, lines[endLine:]...)
+		return strings.Join(newLines, "\n")
+	}
+
+	t.Run("valid_edits_and_deletions", func(t *testing.T) {
+		tests := []struct {
+			name        string
+			initial     string
+			startLine   int
+			endLine     int
+			replacement string
+			expectStart string
+			expectEnd   string
+			want        string
+			wantChanged bool
+		}{
+			{
+				name:        "single_line_replace_start",
+				initial:     "a\nb\nc",
+				startLine:   1,
+				endLine:     1,
+				replacement: "A",
+				expectStart: "a",
+				expectEnd:   "a",
+				want:        "A\nb\nc",
+				wantChanged: true,
+			},
+			{
+				name:        "single_line_replace_middle",
+				initial:     "a\nb\nc",
+				startLine:   2,
+				endLine:     2,
+				replacement: "B",
+				want:        "a\nB\nc",
+				wantChanged: true,
+			},
+			{
+				name:        "single_line_replace_end",
+				initial:     "a\nb\nc",
+				startLine:   3,
+				endLine:     3,
+				replacement: "C",
+				want:        "a\nb\nC",
+				wantChanged: true,
+			},
+			{
+				name:        "single_line_expand_multiline",
+				initial:     "a\nb\nc\n",
+				startLine:   2,
+				endLine:     2,
+				replacement: "b1\nb2\nb3",
+				want:        "a\nb1\nb2\nb3\nc\n",
+				wantChanged: true,
+			},
+			{
+				name:        "multiline_replace_shrink",
+				initial:     "l1\nl2\nl3\nl4\n",
+				startLine:   2,
+				endLine:     4,
+				replacement: "merged",
+				expectStart: "l2",
+				expectEnd:   "l4",
+				want:        "l1\nmerged\n",
+				wantChanged: true,
+			},
+			{
+				name:        "delete_start_line",
+				initial:     "a\nb\nc",
+				startLine:   1,
+				endLine:     1,
+				replacement: "",
+				want:        "b\nc",
+				wantChanged: true,
+			},
+			{
+				name:        "delete_middle_lines",
+				initial:     "a\nb\nc\nd",
+				startLine:   2,
+				endLine:     3,
+				replacement: "",
+				want:        "a\nd",
+				wantChanged: true,
+			},
+			{
+				name:        "delete_end_line_no_trailing_nl",
+				initial:     "a\nb\nc",
+				startLine:   3,
+				endLine:     3,
+				replacement: "",
+				want:        "a\nb",
+				wantChanged: true,
+			},
+			{
+				name:        "delete_full_file_no_trailing_nl",
+				initial:     "a\nb\nc",
+				startLine:   1,
+				endLine:     3,
+				replacement: "",
+				want:        "",
+				wantChanged: true,
+			},
+			{
+				name:        "delete_single_line_file",
+				initial:     "only",
+				startLine:   1,
+				endLine:     1,
+				replacement: "",
+				want:        "",
+				wantChanged: true,
+			},
+			{
+				name:        "trailing_nl_delete_middle",
+				initial:     "a\nb\n",
+				startLine:   2,
+				endLine:     2,
+				replacement: "",
+				want:        "a\n",
+				wantChanged: true,
+			},
+			{
+				name:        "trailing_nl_delete_trailing_empty_line",
+				initial:     "a\nb\n",
+				startLine:   3,
+				endLine:     3,
+				replacement: "",
+				want:        "a\nb",
+				wantChanged: true,
+			},
+			{
+				name:        "trailing_nl_delete_all_lines",
+				initial:     "a\nb\n",
+				startLine:   1,
+				endLine:     3,
+				replacement: "",
+				want:        "",
+				wantChanged: true,
+			},
+			{
+				name:        "trailing_nl_replace_trailing_empty_line",
+				initial:     "a\nb\n",
+				startLine:   3,
+				endLine:     3,
+				replacement: "c",
+				want:        "a\nb\nc",
+				wantChanged: true,
+			},
+			{
+				name:        "single_newline_delete_line1",
+				initial:     "\n",
+				startLine:   1,
+				endLine:     1,
+				replacement: "",
+				want:        "",
+				wantChanged: true,
+			},
+			{
+				name:        "empty_file_replace_line1",
+				initial:     "",
+				startLine:   1,
+				endLine:     1,
+				replacement: "first",
+				want:        "first",
+				wantChanged: true,
+			},
+			{
+				name:        "empty_file_delete_line1_noop",
+				initial:     "",
+				startLine:   1,
+				endLine:     1,
+				replacement: "",
+				want:        "",
+				wantChanged: false,
+			},
+			{
+				name:        "noop_identical_single_line",
+				initial:     "a\nb\nc\n",
+				startLine:   2,
+				endLine:     2,
+				replacement: "b",
+				want:        "a\nb\nc\n",
+				wantChanged: false,
+			},
+			{
+				name:        "noop_identical_multiline",
+				initial:     "a\nb\nc\n",
+				startLine:   1,
+				endLine:     3,
+				replacement: "a\nb\nc",
+				want:        "a\nb\nc\n",
+				wantChanged: false,
+			},
+			{
+				name:        "crlf_preserved_on_untouched_lines_replace",
+				initial:     "a\r\nb\r\nc\r\n",
+				startLine:   2,
+				endLine:     2,
+				replacement: "B\r",
+				expectStart: "b",
+				expectEnd:   "b",
+				want:        "a\r\nB\r\nc\r\n",
+				wantChanged: true,
+			},
+			{
+				name:        "crlf_preserved_on_untouched_lines_delete",
+				initial:     "a\r\nb\r\nc\r\n",
+				startLine:   2,
+				endLine:     2,
+				replacement: "",
+				want:        "a\r\nc\r\n",
+				wantChanged: true,
+			},
+		}
+
+		allowShell := false
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				if ref := refEditLines(tc.initial, tc.startLine, tc.endLine, tc.replacement); ref != tc.want {
+					t.Fatalf("test fixture bug: ref=%q != want=%q", ref, tc.want)
+				}
+				ws := t.TempDir()
+				target := filepath.Join(ws, "sample.txt")
+				mustWriteFile(t, target, tc.initial)
+
+				code := fmt.Sprintf(
+					`fs.editLines("sample.txt", %d, %d, %q, { expectStart: %q, expectEnd: %q });`,
+					tc.startLine, tc.endLine, tc.replacement, tc.expectStart, tc.expectEnd,
+				)
+				res := runCodeExec(ExecRequest{
+					Cwd:        ws,
+					AllowShell: &allowShell,
+					Code:       code,
+				})
+				if res.Error != "" {
+					t.Fatalf("runCodeExec failed: %s", res.Error)
+				}
+				gotMap, ok := res.Result.(map[string]any)
+				if !ok {
+					t.Fatalf("expected map result, got %T (%v)", res.Result, res.Result)
+				}
+				if gotMap["ok"] != true {
+					t.Fatalf("expected ok=true, got %+v", gotMap)
+				}
+				if gotMap["changed"] != tc.wantChanged {
+					t.Fatalf("expected changed=%v, got %+v", tc.wantChanged, gotMap)
+				}
+				if tc.wantChanged {
+					if len(res.EditedFiles) != 1 {
+						t.Fatalf("expected 1 edited file, got %v", res.EditedFiles)
+					}
+				} else if len(res.EditedFiles) != 0 {
+					t.Fatalf("expected 0 edited files on no-op, got %v", res.EditedFiles)
+				}
+				gotDisk := string(mustReadFile(t, target))
+				if gotDisk != tc.want {
+					t.Fatalf("file content mismatch:\ngot:  %q\nwant: %q", gotDisk, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("error_cases_and_soft_mode", func(t *testing.T) {
+		tests := []struct {
+			name        string
+			initial     string
+			startLine   int
+			endLine     int
+			replacement string
+			expectStart string
+			expectEnd   string
+			wantErr     string
+		}{
+			{
+				name:        "start_below_1",
+				initial:     "a\nb\n",
+				startLine:   0,
+				endLine:     1,
+				replacement: "x",
+				wantErr:     "fs.editLines: invalid line range 0..1 for sample.txt (3 lines)",
+			},
+			{
+				name:        "end_before_start",
+				initial:     "a\nb\n",
+				startLine:   2,
+				endLine:     1,
+				replacement: "x",
+				wantErr:     "fs.editLines: invalid line range 2..1 for sample.txt (3 lines)",
+			},
+			{
+				name:        "end_exceeds_lines",
+				initial:     "a\nb\n",
+				startLine:   1,
+				endLine:     4,
+				replacement: "x",
+				wantErr:     "fs.editLines: invalid line range 1..4 for sample.txt (3 lines)",
+			},
+			{
+				name:        "empty_file_line2_out_of_range",
+				initial:     "",
+				startLine:   2,
+				endLine:     2,
+				replacement: "x",
+				wantErr:     "fs.editLines: invalid line range 2..2 for sample.txt (1 lines)",
+			},
+			{
+				name:        "expectStart_mismatch_trims_whitespace_and_cr",
+				initial:     "  alpha \r\nbeta\r\n",
+				startLine:   1,
+				endLine:     2,
+				replacement: "x",
+				expectStart: "NOPE",
+				wantErr:     `fs.editLines: line 1 in sample.txt does not contain expectStart "NOPE" (got "alpha")`,
+			},
+			{
+				name:        "expectEnd_mismatch_trims_whitespace_and_cr",
+				initial:     "alpha\r\n\tbeta  \r\n",
+				startLine:   1,
+				endLine:     2,
+				replacement: "x",
+				expectStart: "alpha",
+				expectEnd:   "MISSING",
+				wantErr:     `fs.editLines: line 2 in sample.txt does not contain expectEnd "MISSING" (got "beta")`,
+			},
+		}
+
+		allowShell := false
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				ws := t.TempDir()
+				target := filepath.Join(ws, "sample.txt")
+				mustWriteFile(t, target, tc.initial)
+
+				// Soft mode returns structured error without modifying the file.
+				softCode := fmt.Sprintf(
+					`fs.editLines("sample.txt", %d, %d, %q, { expectStart: %q, expectEnd: %q, soft: true });`,
+					tc.startLine, tc.endLine, tc.replacement, tc.expectStart, tc.expectEnd,
+				)
+				softRes := runCodeExec(ExecRequest{
+					Cwd:        ws,
+					AllowShell: &allowShell,
+					Code:       softCode,
+				})
+				if softRes.Error != "" {
+					t.Fatalf("soft mode should not fail execution, got: %s", softRes.Error)
+				}
+				m, ok := softRes.Result.(map[string]any)
+				if !ok {
+					t.Fatalf("expected map result, got %T (%v)", softRes.Result, softRes.Result)
+				}
+				if m["ok"] != false || m["changed"] != false || m["error"] != tc.wantErr {
+					t.Fatalf("unexpected soft payload:\ngot:  %+v\nwant error: %q", m, tc.wantErr)
+				}
+				if len(softRes.EditedFiles) != 0 {
+					t.Fatalf("expected no edited files on soft error, got %v", softRes.EditedFiles)
+				}
+				if gotDisk := string(mustReadFile(t, target)); gotDisk != tc.initial {
+					t.Fatalf("file modified on soft error: got %q, want %q", gotDisk, tc.initial)
+				}
+
+				// Hard mode throws with the same message.
+				hardCode := fmt.Sprintf(
+					`fs.editLines("sample.txt", %d, %d, %q, { expectStart: %q, expectEnd: %q });`,
+					tc.startLine, tc.endLine, tc.replacement, tc.expectStart, tc.expectEnd,
+				)
+				hardRes := runCodeExec(ExecRequest{
+					Cwd:        ws,
+					AllowShell: &allowShell,
+					Code:       hardCode,
+				})
+				if !strings.Contains(hardRes.Error, tc.wantErr) {
+					t.Fatalf("expected hard error containing %q, got %q", tc.wantErr, hardRes.Error)
+				}
+			})
+		}
+	})
+}
+
+

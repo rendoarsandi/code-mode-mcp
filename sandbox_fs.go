@@ -1062,32 +1062,38 @@ func fsEditLines(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Val
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
-	oldText := string(data)
-	lines := strings.Split(oldText, "\n")
-	if startLine < 1 || endLine < startLine || endLine > len(lines) {
-		return failEditLines(fmt.Sprintf("fs.editLines: invalid line range %d..%d for %s (%d lines)", startLine, endLine, rel, len(lines)))
+	startOff, startEnd, endOff, endEnd, ok := findLineRangeBounds(data, startLine, endLine)
+	if !ok {
+		totalLines := bytes.Count(data, []byte{'\n'}) + 1
+		return failEditLines(fmt.Sprintf("fs.editLines: invalid line range %d..%d for %s (%d lines)", startLine, endLine, rel, totalLines))
 	}
-	if expectStart != "" && !strings.Contains(lines[startLine-1], expectStart) {
-		return failEditLines(fmt.Sprintf("fs.editLines: line %d in %s does not contain expectStart %q (got %q)", startLine, rel, expectStart, strings.TrimSpace(lines[startLine-1])))
+	if expectStart != "" && !bytes.Contains(data[startOff:startEnd], []byte(expectStart)) {
+		return failEditLines(fmt.Sprintf("fs.editLines: line %d in %s does not contain expectStart %q (got %q)", startLine, rel, expectStart, string(bytes.TrimSpace(data[startOff:startEnd]))))
 	}
-	if expectEnd != "" && !strings.Contains(lines[endLine-1], expectEnd) {
-		return failEditLines(fmt.Sprintf("fs.editLines: line %d in %s does not contain expectEnd %q (got %q)", endLine, rel, expectEnd, strings.TrimSpace(lines[endLine-1])))
+	if expectEnd != "" && !bytes.Contains(data[endOff:endEnd], []byte(expectEnd)) {
+		return failEditLines(fmt.Sprintf("fs.editLines: line %d in %s does not contain expectEnd %q (got %q)", endLine, rel, expectEnd, string(bytes.TrimSpace(data[endOff:endEnd]))))
 	}
 
-	var repLines []string
-	if replacement != "" {
-		repLines = strings.Split(replacement, "\n")
+	spliceStart, spliceEnd := startOff, endEnd
+	if replacement == "" {
+		switch {
+		case endEnd < len(data):
+			spliceEnd = endEnd + 1
+		case startOff > 0:
+			spliceStart = startOff - 1
+		default:
+			spliceStart = 0
+			spliceEnd = len(data)
+		}
 	}
-	newLines := make([]string, 0, len(lines)-(endLine-startLine+1)+len(repLines))
-	newLines = append(newLines, lines[:startLine-1]...)
-	newLines = append(newLines, repLines...)
-	newLines = append(newLines, lines[endLine:]...)
-	newText := strings.Join(newLines, "\n")
 
-	if newText == oldText {
+	if len(replacement) == spliceEnd-spliceStart && string(data[spliceStart:spliceEnd]) == replacement {
 		return vm.ToValue(map[string]any{"ok": true, "changed": false, "file": rel, "dryRun": sb.dryRun})
 	}
-	newBytes := []byte(newText)
+	newBytes := make([]byte, spliceStart+len(replacement)+(len(data)-spliceEnd))
+	n := copy(newBytes, data[:spliceStart])
+	n += copy(newBytes[n:], replacement)
+	copy(newBytes[n:], data[spliceEnd:])
 	if err := sb.stageWriteResolved(abs, rel, newBytes, data, !wasStaged); err != nil {
 		panic(vm.NewGoError(err))
 	}
@@ -1105,4 +1111,36 @@ func fsEditLines(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Val
 		dryRun:    sb.dryRun,
 		hasDiff:   sb.diffMode != "none",
 	})
+}
+
+// findLineRangeBounds locates the byte offsets [startOff, startEnd) of 1-based startLine
+// and [endOff, endEnd) of 1-based endLine in data, splitting only on '\n' to match
+// strings.Split(string(data), "\n"). It stops scanning as soon as endLine ends.
+func findLineRangeBounds(data []byte, startLine, endLine int) (startOff, startEnd, endOff, endEnd int, ok bool) {
+	if startLine < 1 || endLine < startLine {
+		return 0, 0, 0, 0, false
+	}
+	line := 1
+	pos := 0
+	for {
+		idx := bytes.IndexByte(data[pos:], '\n')
+		var lineEnd int
+		if idx < 0 {
+			lineEnd = len(data)
+		} else {
+			lineEnd = pos + idx
+		}
+		if line == startLine {
+			startOff = pos
+			startEnd = lineEnd
+		}
+		if line == endLine {
+			return startOff, startEnd, pos, lineEnd, true
+		}
+		if idx < 0 {
+			return 0, 0, 0, 0, false
+		}
+		pos = lineEnd + 1
+		line++
+	}
 }
