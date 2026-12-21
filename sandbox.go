@@ -1,20 +1,16 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"code-mode-mcp/internal/safepath"
@@ -193,437 +189,6 @@ func (s *sandbox) cleanupTmpDir() {
 	}
 }
 
-type jsOpts struct {
-	obj *goja.Object
-}
-
-func (o jsOpts) get(key string) (goja.Value, bool) {
-	if o.obj == nil {
-		return nil, false
-	}
-	v := o.obj.Get(key)
-	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
-		return nil, false
-	}
-	return v, true
-}
-
-func (o jsOpts) optString(key string) (string, bool) {
-	v, ok := o.get(key)
-	if !ok {
-		return "", false
-	}
-	return v.String(), true
-}
-
-func (o jsOpts) optBool(key string) (bool, bool) {
-	v, ok := o.get(key)
-	if !ok {
-		return false, false
-	}
-	return v.ToBoolean(), true
-}
-
-func (o jsOpts) optBoolDefined(key string) (bool, bool) {
-	if o.obj == nil {
-		return false, false
-	}
-	v := o.obj.Get(key)
-	if v == nil || goja.IsUndefined(v) {
-		return false, false
-	}
-	return v.ToBoolean(), true
-}
-
-func (o jsOpts) optInt(key string) (int, bool) {
-	v, ok := o.get(key)
-	if !ok {
-		return 0, false
-	}
-	return int(v.ToInteger()), true
-}
-
-func (o jsOpts) optPosInt(key string) (int, bool) {
-	v, ok := o.get(key)
-	if !ok {
-		return 0, false
-	}
-	if n := int(v.ToInteger()); n > 0 {
-		return n, true
-	}
-	return 0, false
-}
-
-func (o jsOpts) optStringSlice(vm *goja.Runtime, ctx context.Context, key, fnSig string) ([]string, bool) {
-	v, ok := o.get(key)
-	if !ok {
-		return nil, false
-	}
-	return extractStringSlice(vm, ctx, v, fnSig), true
-}
-
-func formatJSVal(v goja.Value) string {
-	if v == nil || goja.IsUndefined(v) {
-		return "undefined"
-	}
-	if goja.IsNull(v) {
-		return "null"
-	}
-	exported := normalizeExportedResult(v.Export(), 0)
-	switch val := exported.(type) {
-	case string:
-		return val
-	case int64, float64, bool:
-		return fmt.Sprint(val)
-	default:
-		return marshalCompactNoEscape(val)
-	}
-}
-
-const (
-	maxJSArrayLen     = 10000
-	maxJSArrayInitCap = 64
-	maxSHQuoteDepth   = 16
-)
-
-func jsArrayLength(vm *goja.Runtime, obj *goja.Object, maxLen int, fnSig string) int {
-	lenVal := obj.Get("length")
-	if lenVal == nil || goja.IsUndefined(lenVal) || goja.IsNull(lenVal) {
-		panic(vm.NewTypeError(fmt.Sprintf("%s: invalid array length", fnSig)))
-	}
-	f := lenVal.ToFloat()
-	if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || math.Trunc(f) != f {
-		panic(vm.NewTypeError(fmt.Sprintf("%s: invalid array length %v", fnSig, f)))
-	}
-	if f > float64(maxLen) {
-		panic(vm.NewTypeError(fmt.Sprintf("%s: array length %.0f exceeds maximum of %d", fnSig, f, maxLen)))
-	}
-	return int(f)
-}
-
-func boundedSliceCap(n int) int {
-	if n <= 0 {
-		return 0
-	}
-	if n > maxJSArrayInitCap {
-		return maxJSArrayInitCap
-	}
-	return n
-}
-
-func checkJSLoopCtx(vm *goja.Runtime, ctx context.Context, i int) {
-	if ctx != nil && i&255 == 0 {
-		if err := ctx.Err(); err != nil {
-			panic(vm.NewGoError(err))
-		}
-	}
-}
-
-type jsStringArrayMode uint8
-
-const (
-	jsArraySkipNull jsStringArrayMode = iota
-	jsArrayTrimSkipBlank
-	jsArrayKeepEmpty
-)
-
-func extractJSStringArray(vm *goja.Runtime, ctx context.Context, obj *goja.Object, fnSig string, mode jsStringArrayMode) []string {
-	n := jsArrayLength(vm, obj, maxJSArrayLen, fnSig)
-	out := make([]string, 0, boundedSliceCap(n))
-	for i := range n {
-		checkJSLoopCtx(vm, ctx, i)
-		item := obj.Get(strconv.Itoa(i))
-		if item == nil || goja.IsUndefined(item) || goja.IsNull(item) {
-			if mode == jsArrayKeepEmpty {
-				out = append(out, "")
-			}
-			continue
-		}
-		s := item.String()
-		if mode == jsArrayTrimSkipBlank {
-			s = strings.TrimSpace(s)
-			if s == "" {
-				continue
-			}
-		}
-		out = append(out, s)
-	}
-	return out
-}
-
-func extractStringSlice(vm *goja.Runtime, ctx context.Context, v goja.Value, fnSig string) []string {
-	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
-		return nil
-	}
-	if obj, ok := v.(*goja.Object); ok {
-		if obj.ClassName() == "Array" {
-			return extractJSStringArray(vm, ctx, obj, fnSig, jsArraySkipNull)
-		}
-		return nil
-	}
-	if s, ok := v.Export().(string); ok && s != "" {
-		return []string{s}
-	}
-	return nil
-}
-
-func parseRegexArg(vm *goja.Runtime, arg0 goja.Value, fnSig string) (string, *regexp.Regexp) {
-	if arg0 == nil || goja.IsUndefined(arg0) || goja.IsNull(arg0) {
-		panic(vm.NewTypeError(fnSig + " requires a string or RegExp as argument 1"))
-	}
-	var rawPattern string
-	if obj, ok := arg0.(*goja.Object); ok {
-		if obj.ClassName() == "RegExp" {
-			src := obj.Get("source").String()
-			flags := ""
-			if fv := obj.Get("flags"); fv != nil && !goja.IsUndefined(fv) {
-				flags = fv.String()
-			}
-			prefix := ""
-			if strings.Contains(flags, "i") {
-				prefix += "i"
-			}
-			if strings.Contains(flags, "m") {
-				prefix += "m"
-			}
-			if prefix != "" {
-				rawPattern = "(?" + prefix + ")" + src
-			} else {
-				rawPattern = src
-			}
-		} else {
-			panic(vm.NewTypeError(fnSig + ": first argument must be a string or RegExp"))
-		}
-	} else if _, ok := arg0.Export().(string); ok {
-		rawPattern = arg0.String()
-	} else {
-		panic(vm.NewTypeError(fnSig + ": first argument must be a string or RegExp"))
-	}
-	re, err := regexp.Compile(rawPattern)
-	if err != nil {
-		panic(vm.NewGoError(fmt.Errorf("%s invalid regex %q: %w", fnSig, rawPattern, err)))
-	}
-	return rawPattern, re
-}
-
-func toJSArrayWithProps[T any](vm *goja.Runtime, items []T, props map[string]any) goja.Value {
-	var arr *goja.Object
-	if len(items) == 0 {
-		arr = vm.NewArray()
-	} else {
-		vals := make([]any, len(items))
-		for i, item := range items {
-			vals[i] = item
-		}
-		arr = vm.NewArray(vals...)
-	}
-	for k, v := range props {
-		_ = arr.DefineDataProperty(k, vm.ToValue(v), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
-	}
-	return arr
-}
-
-func formatCallerSnippet(line string) string {
-	snip := strings.TrimSpace(line)
-	if len(snip) > 160 {
-		return snip[:160] + "..."
-	}
-	return snip
-}
-
-func flattenSearchResults[T any](perFile [][]T, maxCount int) ([]T, bool) {
-	results := make([]T, 0, boundedSliceCap(maxCount))
-	for _, batch := range perFile {
-		for _, item := range batch {
-			if len(results) >= maxCount {
-				return results, true
-			}
-			results = append(results, item)
-		}
-	}
-	return results, false
-}
-
-// checkSwappedGrepArgs catches swapped (filePath, regex) arguments instead of silently returning [].
-func checkSwappedGrepArgs(vm *goja.Runtime, sb *sandbox, opts searchCallOpts, entries []walkedFile, rawPattern, fnName, sig string) {
-	if opts.hasGlobArg && len(entries) == 0 {
-		if abs0, _, rerr := sb.resolvePath(rawPattern); rerr == nil {
-			if _, serr := os.Stat(abs0); serr == nil {
-				panic(vm.NewTypeError(fmt.Sprintf("%s: globPattern %q matched 0 files, while first arg %q is an existing path — arguments look swapped; signature is %s", fnName, opts.globPat, rawPattern, sig)))
-			}
-		}
-	}
-}
-
-type searchCallOpts struct {
-	globPat     string
-	hasGlobArg  bool
-	maxCount    int
-	maxLines    int
-	includeText bool
-	ignore      []string
-}
-
-func parseSearchCallOpts(vm *goja.Runtime, ctx context.Context, args []goja.Value, sig string, defaultMax int, maxKeys ...string) searchCallOpts {
-	res := searchCallOpts{
-		globPat:  "**/*",
-		maxCount: defaultMax,
-		maxLines: 200,
-	}
-	applyObj := func(obj *goja.Object) {
-		o := jsOpts{obj}
-		if gv, ok := o.get("glob"); ok {
-			if _, isObj := gv.(*goja.Object); !isObj {
-				if s, ok := gv.Export().(string); ok && s != "" {
-					res.globPat = s
-					res.hasGlobArg = true
-				}
-			}
-		} else if pv, ok := o.get("pattern"); ok {
-			if _, isObj := pv.(*goja.Object); !isObj {
-				if s, ok := pv.Export().(string); ok && s != "" {
-					res.globPat = s
-					res.hasGlobArg = true
-				}
-			}
-		}
-		for _, k := range maxKeys {
-			if n, ok := o.optPosInt(k); ok {
-				res.maxCount = n
-				break
-			}
-		}
-		if n, ok := o.optPosInt("maxLines"); ok {
-			res.maxLines = n
-		}
-		if b, ok := o.optBool("includeText"); ok {
-			res.includeText = b
-		}
-		if ig, ok := o.optStringSlice(vm, ctx, "ignore", sig); ok {
-			res.ignore = ig
-		}
-	}
-
-	if len(args) >= 2 && !goja.IsUndefined(args[1]) && !goja.IsNull(args[1]) {
-		arg1 := args[1]
-		if obj, ok := arg1.(*goja.Object); ok {
-			if obj.ClassName() != "RegExp" {
-				applyObj(obj)
-			} else {
-				panic(vm.NewTypeError(sig + ": second argument must be a glob string, options object, or max count"))
-			}
-		} else {
-			switch exp := arg1.Export().(type) {
-			case string:
-				if exp != "" {
-					res.globPat = exp
-					res.hasGlobArg = true
-				}
-			case int64, float64, int:
-				if n := int(arg1.ToInteger()); n > 0 {
-					res.maxCount = n
-				}
-			default:
-				panic(vm.NewTypeError(sig + ": second argument must be a glob string, options object, or max count"))
-			}
-		}
-	}
-	if len(args) >= 3 && !goja.IsUndefined(args[2]) && !goja.IsNull(args[2]) {
-		arg2 := args[2]
-		if obj, ok := arg2.(*goja.Object); ok {
-			applyObj(obj)
-		} else if n := int(arg2.ToInteger()); n > 0 {
-			res.maxCount = n
-		}
-	}
-	return res
-}
-
-func (sb *sandbox) readEntryForScan(entry walkedFile, scratch []byte, skippedLarge *atomic.Int64) ([]byte, []byte, bool, error) {
-	abs := entry.abs
-	if !entry.verified || abs == "" {
-		var err error
-		abs, _, err = sb.resolvePath(entry.rel)
-		if err != nil {
-			return nil, scratch, false, nil
-		}
-	}
-	if stagedData, ok := sb.staged[abs]; ok {
-		if int64(len(stagedData)) > maxScanFileBytes {
-			skippedLarge.Add(1)
-			return nil, scratch, false, nil
-		}
-		if bytes.IndexByte(stagedData, 0) != -1 {
-			return nil, scratch, false, nil
-		}
-		return stagedData, scratch, true, nil
-	}
-	data, _, isBinary, err := sb.readDiskFileForScanInto(abs, scratch, maxScanFileBytes)
-	scratch = data
-	if err != nil {
-		if errors.Is(err, errFileTooLarge) {
-			skippedLarge.Add(1)
-		} else if errors.Is(err, errReadQuotaExceeded) {
-			return nil, scratch, false, err
-		}
-		return nil, scratch, false, nil
-	}
-	if isBinary {
-		return nil, scratch, false, nil
-	}
-	return data, scratch, true, nil
-}
-
-func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn func(idx int, rel string, data []byte) int) (int, error) {
-	if len(entries) == 0 {
-		return 0, nil
-	}
-
-	var skippedLarge atomic.Int64
-	err := runParallelScan(sb.ctx, len(entries), maxCount, func(idx int, scratch []byte) (int, []byte, error) {
-		data, nextScratch, ok, stopErr := sb.readEntryForScan(entries[idx], scratch, &skippedLarge)
-		if !ok || stopErr != nil {
-			return 0, nextScratch, stopErr
-		}
-		return fn(idx, entries[idx].rel, data), nextScratch, nil
-	})
-	return int(skippedLarge.Load()), err
-}
-
-func (sb *sandbox) scanEntriesParallelUntil(entries []walkedFile, fn func(idx int, rel string, data []byte), onWaveComplete func(start, end int) bool) (int, error) {
-	if len(entries) == 0 {
-		return 0, nil
-	}
-
-	var skippedLarge atomic.Int64
-	err := runParallelScanUntil(sb.ctx, len(entries), func(idx int, scratch []byte) ([]byte, error) {
-		data, nextScratch, ok, stopErr := sb.readEntryForScan(entries[idx], scratch, &skippedLarge)
-		if !ok || stopErr != nil {
-			return nextScratch, stopErr
-		}
-		fn(idx, entries[idx].rel, data)
-		return nextScratch, nil
-	}, onWaveComplete)
-	return int(skippedLarge.Load()), err
-}
-
-func extractBaseSymbolName(query string) string {
-	s := strings.TrimSpace(query)
-	if strings.HasPrefix(s, "(") {
-		if idx := strings.LastIndex(s, ")."); idx >= 0 && idx+2 < len(s) {
-			return strings.TrimSpace(s[idx+2:])
-		}
-	}
-	prefix := s
-	if p := strings.IndexByte(prefix, '('); p >= 0 {
-		prefix = prefix[:p]
-	}
-	if idx := strings.LastIndexByte(prefix, '.'); idx >= 0 && idx+1 < len(s) {
-		s = s[idx+1:]
-	}
-	return strings.TrimSpace(s)
-}
-
 func resolveCanonicalDir(dir string) (string, error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
@@ -652,174 +217,6 @@ func resolveActiveConfiguredRoot(req ExecRequest) (string, error) {
 		return "", nil
 	}
 	return resolveCanonicalDir(raw)
-}
-
-var (
-	syntaxLineColRe   = regexp.MustCompile(`Line (\d+):(\d+)`)
-	syntaxAtLineColRe = regexp.MustCompile(`at [^:\s]*:(\d+):(\d+)`)
-)
-
-func toJSValue(vm *goja.Runtime, v any) goja.Value {
-	switch x := v.(type) {
-	case nil:
-		return goja.Null()
-	case map[string]any:
-		obj := vm.NewObject()
-		for k, val := range x {
-			_ = obj.Set(k, toJSValue(vm, val))
-		}
-		return obj
-	case map[string]string:
-		obj := vm.NewObject()
-		for k, val := range x {
-			_ = obj.Set(k, val)
-		}
-		return obj
-	case []any:
-		if len(x) == 0 {
-			return vm.NewArray()
-		}
-		vals := make([]any, len(x))
-		for i, item := range x {
-			vals[i] = toJSValue(vm, item)
-		}
-		return vm.NewArray(vals...)
-	case []string:
-		if len(x) == 0 {
-			return vm.NewArray()
-		}
-		vals := make([]any, len(x))
-		for i, item := range x {
-			vals[i] = item
-		}
-		return vm.NewArray(vals...)
-	default:
-		return vm.ToValue(v)
-	}
-}
-
-func extractSyntaxErrorLocation(err error, errText string) (line, col int, ok bool) {
-	var cse *goja.CompilerSyntaxError
-	if errors.As(err, &cse) && cse.File != nil {
-		pos := cse.File.Position(cse.Offset)
-		if pos.Line > 0 {
-			return pos.Line, pos.Column, true
-		}
-	}
-	for _, re := range []*regexp.Regexp{syntaxLineColRe, syntaxAtLineColRe} {
-		if m := re.FindStringSubmatch(errText); len(m) == 3 {
-			l, errL := strconv.Atoi(m[1])
-			c, errC := strconv.Atoi(m[2])
-			if errL == nil && errC == nil && l > 0 {
-				return l, c, true
-			}
-		}
-	}
-	return 0, 0, false
-}
-
-func formatSyntaxErrorSnippet(code string, line, col int) string {
-	if line < 1 || code == "" {
-		return ""
-	}
-	norm := strings.ReplaceAll(code, "\r\n", "\n")
-	norm = strings.ReplaceAll(norm, "\r", "\n")
-	lines := strings.Split(norm, "\n")
-	if len(lines) == 0 {
-		return ""
-	}
-
-	errLine := line
-	pastEOF := false
-	if errLine > len(lines) {
-		errLine = len(lines)
-		pastEOF = true
-	}
-
-	startLine := max(1, errLine-1)
-	if len(lines) >= 3 && (pastEOF || (errLine == len(lines) && strings.TrimSpace(lines[errLine-1]) == "")) {
-		startLine = max(1, errLine-2)
-	}
-	endLine := min(len(lines), errLine+1)
-	width := len(strconv.Itoa(endLine))
-
-	const maxDisplayRunes = 160
-	var b strings.Builder
-	for ln := startLine; ln <= endLine; ln++ {
-		rawRunes := []rune(lines[ln-1])
-		if ln != errLine {
-			display := string(rawRunes)
-			if len(rawRunes) > maxDisplayRunes {
-				display = string(rawRunes[:maxDisplayRunes]) + "..."
-			}
-			fmt.Fprintf(&b, "  %*d | %s\n", width, ln, display)
-			continue
-		}
-
-		displayRunes := rawRunes
-		caretCol := col
-		if len(rawRunes) > maxDisplayRunes {
-			c := min(max(col, 1), len(rawRunes)+1)
-			winStart := max(0, c-1-60)
-			winEnd := min(len(rawRunes), winStart+maxDisplayRunes)
-			if winEnd == len(rawRunes) {
-				winStart = max(0, winEnd-maxDisplayRunes)
-			}
-			prefixDots := ""
-			if winStart > 0 {
-				prefixDots = "..."
-			}
-			suffixDots := ""
-			if winEnd < len(rawRunes) {
-				suffixDots = "..."
-			}
-			displayRunes = []rune(prefixDots + string(rawRunes[winStart:winEnd]) + suffixDots)
-			if col >= 1 {
-				caretCol = col - winStart + len(prefixDots)
-			}
-		}
-
-		fmt.Fprintf(&b, "> %*d | %s\n", width, ln, string(displayRunes))
-		if !pastEOF && caretCol >= 1 {
-			caretIdx := min(max(caretCol-1, 0), len(displayRunes))
-			var caret strings.Builder
-			for i := range caretIdx {
-				if displayRunes[i] == '\t' {
-					caret.WriteByte('\t')
-				} else {
-					caret.WriteByte(' ')
-				}
-			}
-			caret.WriteByte('^')
-			fmt.Fprintf(&b, "  %*s | %s\n", width, "", caret.String())
-		}
-	}
-	return strings.TrimRight(b.String(), "\n")
-}
-
-func formatGojaSyntaxErrorForSession(code string, err error, lineOffset int, readOnly, persistent bool) string {
-	errText := err.Error()
-	if line, col, ok := extractSyntaxErrorLocation(err, errText); ok {
-		userLine := max(line-lineOffset, 1)
-		if lineOffset > 0 && userLine != line {
-			errText = strings.Replace(errText, fmt.Sprintf("Line %d:%d", line, col), fmt.Sprintf("Line %d:%d", userLine, col), 1)
-			errText = strings.Replace(errText, fmt.Sprintf(":%d:%d", line, col), fmt.Sprintf(":%d:%d", userLine, col), 1)
-		}
-		if snip := formatSyntaxErrorSnippet(code, userLine, col); snip != "" {
-			errText += "\n" + snip
-		}
-	}
-	errText = appendJSModeHint(code, errText, readOnly, persistent)
-	return errText
-}
-
-func compileScript(code string) (prog *goja.Program, lineOffset int, err error) {
-	prog, err = goja.Compile("", code, false)
-	if err != nil && strings.Contains(err.Error(), "Illegal return statement") {
-		prog, err = goja.Compile("", "(function(){\n"+code+"\n})()", false)
-		return prog, 1, err
-	}
-	return prog, 0, err
 }
 
 type execConfig struct {
@@ -1134,6 +531,46 @@ func finalizeExecResult(sb *sandbox, code string, val goja.Value, runErr error, 
 	return res
 }
 
+func serveOutputIDRequest(req ExecRequest, cfg execConfig, start time.Time) ExecResult {
+	stickyCwd := globalSessionPool.peekCwd(cfg.sessionID, req.ReadOnly)
+	absRoot, _, err := resolveExecWorkspaceRoot(req, stickyCwd)
+	if err != nil {
+		res := ExecResult{SessionId: cfg.sessionID, DurationMs: time.Since(start).Milliseconds(), Error: err.Error(), maxOut: cfg.maxOut}
+		writeAuditRecord(req, cfg, nil, res)
+		return res
+	}
+	res := serveCachedOutput(req, cfg, absRoot, start)
+	writeAuditRecord(req, cfg, nil, res)
+	return res
+}
+
+func compileAndStageExec(sb *sandbox, vm *goja.Runtime, sess *vmSession, req ExecRequest, cfg execConfig, start time.Time) (*goja.Program, *ExecResult) {
+	var prog *goja.Program
+	if cfg.hasCode {
+		var lineOffset int
+		var compileErr error
+		prog, lineOffset, compileErr = compileScript(req.Code)
+		if compileErr != nil {
+			res := ExecResult{
+				DryRun:      sb.dryRun,
+				SessionId:   cfg.sessionID,
+				DurationMs:  time.Since(start).Milliseconds(),
+				Error:       formatGojaSyntaxErrorForSession(req.Code, compileErr, lineOffset, sb.readOnly, sess != nil),
+				maxOut:      cfg.maxOut,
+				resolvedCwd: sb.root,
+			}
+			writeAuditRecord(req, cfg, sb, res)
+			return nil, &res
+		}
+	}
+
+	if stageRes := stageRequestFiles(sb, vm, sess, req, cfg, start); stageRes != nil {
+		writeAuditRecord(req, cfg, sb, *stageRes)
+		return nil, stageRes
+	}
+	return prog, nil
+}
+
 func runCodeExec(req ExecRequest) ExecResult {
 	start := time.Now()
 	cfg, early := prepareExecConfig(req, start)
@@ -1142,16 +579,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 	}
 
 	if cfg.hasOutputID {
-		stickyCwd := globalSessionPool.peekCwd(cfg.sessionID, req.ReadOnly)
-		absRoot, _, err := resolveExecWorkspaceRoot(req, stickyCwd)
-		if err != nil {
-			res := ExecResult{SessionId: cfg.sessionID, DurationMs: time.Since(start).Milliseconds(), Error: err.Error(), maxOut: cfg.maxOut}
-			writeAuditRecord(req, cfg, nil, res)
-			return res
-		}
-		res := serveCachedOutput(req, cfg, absRoot, start)
-		writeAuditRecord(req, cfg, nil, res)
-		return res
+		return serveOutputIDRequest(req, cfg, start)
 	}
 
 	var sess *vmSession
@@ -1206,28 +634,9 @@ func runCodeExec(req ExecRequest) ExecResult {
 	bindExecHostAPIs(vm, sess, holder, sb)
 	bindExecGlobals(vm, req, sess)
 
-	var prog *goja.Program
-	if cfg.hasCode {
-		var lineOffset int
-		var compileErr error
-		prog, lineOffset, compileErr = compileScript(req.Code)
-		if compileErr != nil {
-			res := ExecResult{
-				DryRun:      sb.dryRun,
-				SessionId:   cfg.sessionID,
-				DurationMs:  time.Since(start).Milliseconds(),
-				Error:       formatGojaSyntaxErrorForSession(req.Code, compileErr, lineOffset, sb.readOnly, sess != nil),
-				maxOut:      cfg.maxOut,
-				resolvedCwd: absRoot,
-			}
-			writeAuditRecord(req, cfg, sb, res)
-			return res
-		}
-	}
-
-	if stageRes := stageRequestFiles(sb, vm, sess, req, cfg, start); stageRes != nil {
-		writeAuditRecord(req, cfg, sb, *stageRes)
-		return *stageRes
+	prog, earlyRes := compileAndStageExec(sb, vm, sess, req, cfg, start)
+	if earlyRes != nil {
+		return *earlyRes
 	}
 
 	var (
