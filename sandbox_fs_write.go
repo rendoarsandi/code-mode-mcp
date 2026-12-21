@@ -1,0 +1,499 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/dop251/goja"
+)
+
+func fsWrite(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
+	if sb.readOnly {
+		panic(vm.NewGoError(errors.New("fs.write is disabled in read-only mode (code_read)")))
+	}
+	if len(call.Arguments) < 2 {
+		panic(vm.NewTypeError("fs.write(path, content) requires 2 arguments"))
+	}
+	abs, rel, err := sb.resolvePath(call.Arguments[0].String())
+	if err != nil {
+		panic(vm.NewGoError(err))
+	}
+	if err := sb.checkWriteAllowed(abs, rel); err != nil {
+		panic(vm.NewGoError(err))
+	}
+	content := call.Arguments[1].String()
+	if err := sb.stageWriteResolved(abs, rel, []byte(content), nil, false); err != nil {
+		panic(vm.NewGoError(err))
+	}
+	sb.ledger.recordStep(fmt.Sprintf("fs.write(%q)", rel))
+	return vm.ToValue(map[string]any{"written": !sb.dryRun, "dryRun": sb.dryRun, "file": rel, "bytes": len(content)})
+}
+
+func fsCommit(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
+	if sb.readOnly {
+		panic(vm.NewGoError(errors.New("fs.commit is disabled in read-only mode (code_read)")))
+	}
+	count := len(sb.stagedOrder)
+	if err := sb.commitStaged(); err != nil {
+		panic(vm.NewGoError(err))
+	}
+	if count > 0 {
+		sb.ledger.recordStep(fmt.Sprintf("fs.commit(%d)", count))
+	}
+	return vm.ToValue(map[string]any{"committed": count, "dryRun": sb.dryRun})
+}
+
+func fsRevert(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
+	if sb.readOnly {
+		panic(vm.NewGoError(errors.New("fs.revert is disabled in read-only mode (code_read)")))
+	}
+	count, err := sb.revertAll()
+	if err != nil {
+		panic(vm.NewGoError(err))
+	}
+	if count > 0 {
+		sb.ledger.recordStep(fmt.Sprintf("fs.revert(%d)", count))
+	}
+	return vm.ToValue(map[string]any{"reverted": count, "dryRun": sb.dryRun})
+}
+
+type fsEditOpts struct {
+	optional        bool
+	soft            bool
+	replaceAll      bool
+	wholeWord       bool
+	expectCount     int
+	maxReplacements int
+}
+
+type fsEditSpec struct {
+	target      string
+	replacement string
+	opts        fsEditOpts
+}
+
+func parseFSEditOpts(vm *goja.Runtime, v goja.Value, def fsEditOpts) fsEditOpts {
+	out := def
+	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
+		return out
+	}
+	obj := v.ToObject(vm)
+	if obj == nil {
+		return out
+	}
+	o := jsOpts{obj}
+	if b, ok := o.optBoolDefined("optional"); ok {
+		out.optional = b
+	}
+	if b, ok := o.optBoolDefined("soft"); ok {
+		out.soft = b
+	}
+	if b, ok := o.optBoolDefined("replaceAll"); ok {
+		out.replaceAll = b
+	}
+	if b, ok := o.optBoolDefined("wholeWord"); ok {
+		out.wholeWord = b
+	}
+	if n, ok := o.optPosInt("expectCount"); ok {
+		out.expectCount = n
+	}
+	if n, ok := o.optPosInt("maxReplacements"); ok {
+		out.maxReplacements = n
+	}
+	return out
+}
+
+func parseFSEditSpecs(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) ([]fsEditSpec, bool) {
+	arg1 := call.Arguments[1]
+	if arg1 != nil && !goja.IsUndefined(arg1) && !goja.IsNull(arg1) {
+		if obj, ok := arg1.(*goja.Object); ok && obj.ClassName() == "Array" {
+			var topOpts goja.Value
+			if len(call.Arguments) >= 3 {
+				topOpts = call.Arguments[2]
+			}
+			return parseFSMultiEditSpecs(vm, sb, obj, topOpts), true
+		}
+	}
+
+	if len(call.Arguments) < 3 {
+		panic(vm.NewTypeError("fs.edit(path, target, replacement, opts?) requires at least 3 arguments"))
+	}
+	if call.Arguments[1] == nil || goja.IsUndefined(call.Arguments[1]) || goja.IsNull(call.Arguments[1]) ||
+		call.Arguments[2] == nil || goja.IsUndefined(call.Arguments[2]) || goja.IsNull(call.Arguments[2]) {
+		panic(vm.NewTypeError("fs.edit(path, target, replacement, opts?) requires target and replacement"))
+	}
+	target := call.Arguments[1].String()
+	replacement := call.Arguments[2].String()
+	if target == "" {
+		panic(vm.NewTypeError("fs.edit target cannot be empty"))
+	}
+	var optsVal goja.Value
+	if len(call.Arguments) >= 4 {
+		optsVal = call.Arguments[3]
+	}
+	return []fsEditSpec{{target: target, replacement: replacement, opts: parseFSEditOpts(vm, optsVal, fsEditOpts{})}}, false
+}
+
+func parseFSMultiEditSpecs(vm *goja.Runtime, sb *sandbox, obj *goja.Object, topOpts goja.Value) []fsEditSpec {
+	def := parseFSEditOpts(vm, topOpts, fsEditOpts{})
+	n := jsArrayLength(vm, obj, maxJSArrayLen, "fs.edit")
+	if n == 0 {
+		panic(vm.NewTypeError("fs.edit multi-edit array cannot be empty"))
+	}
+	specs := make([]fsEditSpec, 0, boundedSliceCap(n))
+	for i := range n {
+		checkJSLoopCtx(vm, sb.ctx, i)
+		itemVal := obj.Get(strconv.Itoa(i))
+		if itemVal == nil || goja.IsUndefined(itemVal) || goja.IsNull(itemVal) {
+			panic(vm.NewTypeError(fmt.Sprintf("fs.edit edit[%d] must be an object", i)))
+		}
+		itemObj := itemVal.ToObject(vm)
+		missing := func(v goja.Value) bool { return v == nil || goja.IsUndefined(v) || goja.IsNull(v) }
+		tVal := itemObj.Get("target")
+		if missing(tVal) {
+			tVal = itemObj.Get("old")
+		}
+		if missing(tVal) {
+			tVal = itemObj.Get("find")
+		}
+		rVal := itemObj.Get("replacement")
+		if missing(rVal) {
+			rVal = itemObj.Get("new")
+		}
+		if missing(rVal) {
+			rVal = itemObj.Get("replace")
+		}
+		if missing(tVal) || missing(rVal) {
+			panic(vm.NewTypeError(fmt.Sprintf("fs.edit edit[%d] requires target and replacement", i)))
+		}
+		target := tVal.String()
+		if target == "" {
+			panic(vm.NewTypeError(fmt.Sprintf("fs.edit edit[%d] target cannot be empty", i)))
+		}
+		specs = append(specs, fsEditSpec{
+			target:      target,
+			replacement: rVal.String(),
+			opts:        parseFSEditOpts(vm, itemVal, def),
+		})
+	}
+	return specs
+}
+
+func previewFSEditTarget(s string) string {
+	clean := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\n", "\\n"))
+	r := []rune(clean)
+	if len(r) > 40 {
+		return string(r[:40]) + "..."
+	}
+	return clean
+}
+
+func fsEditErrorPrefix(isMulti bool, idx int) string {
+	if isMulti {
+		return fmt.Sprintf("fs.edit: edit[%d] ", idx)
+	}
+	return "fs.edit: "
+}
+
+func failFSEdit(vm *goja.Runtime, sb *sandbox, rel string, isMulti, soft bool, occ int, msg string) goja.Value {
+	if soft {
+		out := map[string]any{
+			"ok":          false,
+			"changed":     false,
+			"occurrences": occ,
+			"file":        rel,
+			"dryRun":      sb.dryRun,
+			"error":       msg,
+		}
+		if isMulti {
+			out["editsApplied"] = 0
+		}
+		return vm.ToValue(out)
+	}
+	panic(vm.NewGoError(errors.New(msg)))
+}
+
+type fsEditFailure struct {
+	soft bool
+	occ  int
+	msg  string
+}
+
+func matchLineNumbersHint(data []byte, spans [][2]int) string {
+	if len(spans) == 0 {
+		return ""
+	}
+	const maxShown = 12
+	limit := min(len(spans), maxShown)
+	lines := make([]string, 0, limit+1)
+	lineNo := 1
+	pos := 0
+	for i := range limit {
+		off := min(spans[i][0], len(data))
+		if off > pos {
+			lineNo += bytes.Count(data[pos:off], []byte{'\n'})
+			pos = off
+		}
+		lines = append(lines, strconv.Itoa(lineNo))
+	}
+	suffix := ""
+	if len(spans) > maxShown {
+		suffix = fmt.Sprintf(", +%d more", len(spans)-maxShown)
+	}
+	return " at lines " + strings.Join(lines, ", ") + suffix
+}
+
+func applyFSEditSpec(curBytes []byte, rel string, idx int, sp fsEditSpec, isMulti bool) ([]byte, int, bool, *fsEditFailure) {
+	spans := findLiteralMatchesBytes(curBytes, []byte(sp.target), sp.opts.wholeWord)
+	count := len(spans)
+	prev := previewFSEditTarget(sp.target)
+	if sp.opts.expectCount > 0 && count != sp.opts.expectCount {
+		hint := ""
+		if count == 0 {
+			hint = findClosestLineHint(string(curBytes), sp.target)
+		} else if count > 1 {
+			hint = matchLineNumbersHint(curBytes, spans)
+		}
+		return curBytes, 0, false, &fsEditFailure{
+			soft: sp.opts.soft,
+			occ:  count,
+			msg:  fmt.Sprintf("%starget %q expected %d occurrences in %s, found %d%s", fsEditErrorPrefix(isMulti, idx), prev, sp.opts.expectCount, rel, count, hint),
+		}
+	}
+	if count == 0 {
+		if sp.opts.optional {
+			return curBytes, 0, false, nil
+		}
+		hint := findClosestLineHint(string(curBytes), sp.target)
+		return curBytes, 0, false, &fsEditFailure{
+			soft: sp.opts.soft,
+			occ:  0,
+			msg:  fmt.Sprintf("%starget %q not found in %s%s (pass { optional: true } to ignore)", fsEditErrorPrefix(isMulti, idx), prev, rel, hint),
+		}
+	}
+	if sp.opts.maxReplacements > 0 && count > sp.opts.maxReplacements {
+		return curBytes, 0, false, &fsEditFailure{
+			soft: sp.opts.soft,
+			occ:  count,
+			msg:  fmt.Sprintf("%starget %q matched %d times in %s%s, exceeds maxReplacements=%d", fsEditErrorPrefix(isMulti, idx), prev, count, rel, matchLineNumbersHint(curBytes, spans), sp.opts.maxReplacements),
+		}
+	}
+	if count > 1 && !sp.opts.replaceAll && sp.opts.expectCount == 0 {
+		return curBytes, 0, false, &fsEditFailure{
+			soft: sp.opts.soft,
+			occ:  count,
+			msg:  fmt.Sprintf("%starget %q matched %d times in %s%s (pass { replaceAll: true }, add surrounding context, or use fs.editLines)", fsEditErrorPrefix(isMulti, idx), prev, count, rel, matchLineNumbersHint(curBytes, spans)),
+		}
+	}
+	if sp.opts.replaceAll || sp.opts.expectCount > 0 {
+		return applySpanReplacementsBytes(curBytes, spans, []byte(sp.replacement)), count, true, nil
+	}
+	return applySpanReplacementsBytes(curBytes, spans[:1], []byte(sp.replacement)), 1, true, nil
+}
+
+func fsEdit(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
+	if sb.readOnly {
+		panic(vm.NewGoError(errors.New("fs.edit is disabled in read-only mode (code_read)")))
+	}
+	if len(call.Arguments) < 2 {
+		panic(vm.NewTypeError("fs.edit(path, target, replacement, opts?) or fs.edit(path, [{target, replacement}], opts?)"))
+	}
+	abs, rel, err := sb.resolvePath(call.Arguments[0].String())
+	if err != nil {
+		panic(vm.NewGoError(err))
+	}
+	if err := sb.checkWriteAllowed(abs, rel); err != nil {
+		panic(vm.NewGoError(err))
+	}
+
+	specs, isMulti := parseFSEditSpecs(vm, sb, call)
+
+	_, wasStaged := sb.staged[abs]
+	data, err := sb.readFileBytes(abs)
+	if err != nil {
+		panic(vm.NewGoError(err))
+	}
+	curBytes := data
+	totalOcc := 0
+	editsApplied := 0
+
+	for idx, sp := range specs {
+		var occ int
+		var applied bool
+		var fail *fsEditFailure
+		curBytes, occ, applied, fail = applyFSEditSpec(curBytes, rel, idx, sp, isMulti)
+		if fail != nil {
+			return failFSEdit(vm, sb, rel, isMulti, fail.soft, fail.occ, fail.msg)
+		}
+		if applied {
+			totalOcc += occ
+			editsApplied++
+		}
+	}
+
+	if editsApplied == 0 || bytes.Equal(curBytes, data) {
+		out := map[string]any{"ok": true, "changed": false, "occurrences": 0, "file": rel, "dryRun": sb.dryRun}
+		if isMulti {
+			out["editsApplied"] = 0
+		}
+		return vm.ToValue(out)
+	}
+
+	if err := sb.stageWriteResolved(abs, rel, curBytes, data, !wasStaged); err != nil {
+		panic(vm.NewGoError(err))
+	}
+	sb.ledger.recordStep(fmt.Sprintf("fs.edit(%q)", rel))
+	return vm.NewDynamicObject(&lazyEditResult{
+		vm:           vm,
+		sb:           sb,
+		abs:          abs,
+		rel:          rel,
+		oldBytes:     data,
+		newBytes:     curBytes,
+		occurrences:  totalOcc,
+		editsApplied: editsApplied,
+		isMulti:      isMulti,
+		dryRun:       sb.dryRun,
+		hasDiff:      sb.diffMode != "none",
+	})
+}
+
+func fsEditLines(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
+	if sb.readOnly {
+		panic(vm.NewGoError(errors.New("fs.editLines is disabled in read-only mode (code_read)")))
+	}
+	if len(call.Arguments) < 4 {
+		panic(vm.NewTypeError("fs.editLines(path, startLine, endLine, replacement, opts?) requires 4 arguments"))
+	}
+	abs, rel, err := sb.resolvePath(call.Arguments[0].String())
+	if err != nil {
+		panic(vm.NewGoError(err))
+	}
+	if err := sb.checkWriteAllowed(abs, rel); err != nil {
+		panic(vm.NewGoError(err))
+	}
+	startLine := int(call.Arguments[1].ToInteger())
+	endLine := int(call.Arguments[2].ToInteger())
+	replacement := call.Arguments[3].String()
+
+	expectStart := ""
+	expectEnd := ""
+	soft := false
+	if len(call.Arguments) >= 5 && !goja.IsUndefined(call.Arguments[4]) && !goja.IsNull(call.Arguments[4]) {
+		if obj := call.Arguments[4].ToObject(vm); obj != nil {
+			o := jsOpts{obj}
+			if s, ok := o.optString("expectStart"); ok {
+				expectStart = s
+			}
+			if s, ok := o.optString("expectEnd"); ok {
+				expectEnd = s
+			}
+			if b, ok := o.optBoolDefined("soft"); ok {
+				soft = b
+			}
+		}
+	}
+
+	failEditLines := func(msg string) goja.Value {
+		if soft {
+			return vm.ToValue(map[string]any{
+				"ok":      false,
+				"changed": false,
+				"file":    rel,
+				"dryRun":  sb.dryRun,
+				"error":   msg,
+			})
+		}
+		panic(vm.NewGoError(errors.New(msg)))
+	}
+
+	_, wasStaged := sb.staged[abs]
+	data, err := sb.readFileBytes(abs)
+	if err != nil {
+		panic(vm.NewGoError(err))
+	}
+	startOff, startEnd, endOff, endEnd, ok := findLineRangeBounds(data, startLine, endLine)
+	if !ok {
+		totalLines := bytes.Count(data, []byte{'\n'}) + 1
+		return failEditLines(fmt.Sprintf("fs.editLines: invalid line range %d..%d for %s (%d lines)", startLine, endLine, rel, totalLines))
+	}
+	if expectStart != "" && !bytes.Contains(data[startOff:startEnd], []byte(expectStart)) {
+		return failEditLines(fmt.Sprintf("fs.editLines: line %d in %s does not contain expectStart %q (got %q)", startLine, rel, expectStart, string(bytes.TrimSpace(data[startOff:startEnd]))))
+	}
+	if expectEnd != "" && !bytes.Contains(data[endOff:endEnd], []byte(expectEnd)) {
+		return failEditLines(fmt.Sprintf("fs.editLines: line %d in %s does not contain expectEnd %q (got %q)", endLine, rel, expectEnd, string(bytes.TrimSpace(data[endOff:endEnd]))))
+	}
+
+	spliceStart, spliceEnd := startOff, endEnd
+	if replacement == "" {
+		switch {
+		case endEnd < len(data):
+			spliceEnd = endEnd + 1
+		case startOff > 0:
+			spliceStart = startOff - 1
+		default:
+			spliceStart = 0
+			spliceEnd = len(data)
+		}
+	}
+
+	if len(replacement) == spliceEnd-spliceStart && string(data[spliceStart:spliceEnd]) == replacement {
+		return vm.ToValue(map[string]any{"ok": true, "changed": false, "file": rel, "dryRun": sb.dryRun})
+	}
+	newBytes := make([]byte, spliceStart+len(replacement)+(len(data)-spliceEnd))
+	n := copy(newBytes, data[:spliceStart])
+	n += copy(newBytes[n:], replacement)
+	copy(newBytes[n:], data[spliceEnd:])
+	if err := sb.stageWriteResolved(abs, rel, newBytes, data, !wasStaged); err != nil {
+		panic(vm.NewGoError(err))
+	}
+	sb.ledger.recordStep(fmt.Sprintf("fs.editLines(%q)", rel))
+	return vm.NewDynamicObject(&lazyEditResult{
+		vm:        vm,
+		sb:        sb,
+		abs:       abs,
+		rel:       rel,
+		oldBytes:  data,
+		newBytes:  newBytes,
+		startLine: startLine,
+		endLine:   endLine,
+		isLines:   true,
+		dryRun:    sb.dryRun,
+		hasDiff:   sb.diffMode != "none",
+	})
+}
+
+// findLineRangeBounds locates the byte offsets [startOff, startEnd) of 1-based startLine
+// and [endOff, endEnd) of 1-based endLine in data, splitting only on '\n' to match
+// strings.Split(string(data), "\n"). It stops scanning as soon as endLine ends.
+func findLineRangeBounds(data []byte, startLine, endLine int) (startOff, startEnd, endOff, endEnd int, ok bool) {
+	if startLine < 1 || endLine < startLine {
+		return 0, 0, 0, 0, false
+	}
+	line := 1
+	pos := 0
+	for {
+		idx := bytes.IndexByte(data[pos:], '\n')
+		var lineEnd int
+		if idx < 0 {
+			lineEnd = len(data)
+		} else {
+			lineEnd = pos + idx
+		}
+		if line == startLine {
+			startOff = pos
+			startEnd = lineEnd
+		}
+		if line == endLine {
+			return startOff, startEnd, pos, lineEnd, true
+		}
+		if idx < 0 {
+			return 0, 0, 0, 0, false
+		}
+		pos = lineEnd + 1
+		line++
+	}
+}
