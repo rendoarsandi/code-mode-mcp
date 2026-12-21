@@ -292,6 +292,115 @@ func TestGrepMatcherPrefilterEquivalence(t *testing.T) {
 	}
 }
 
+func TestMakeFoldCasePrefilterLiteralAnchorSelection(t *testing.T) {
+	cases := []struct {
+		needle       string
+		wantFoldCase bool
+		wantAnchor   int
+	}{
+		{needle: "nonexi", wantFoldCase: true, wantAnchor: 4},            // 'x' is rarest
+		{needle: "handler", wantFoldCase: true, wantAnchor: 3},           // 'd' is rarest among h,a,n,d,l,e,r
+		{needle: "quiz", wantFoldCase: true, wantAnchor: 3},              // 'z' is rarest
+		{needle: "a", wantFoldCase: true, wantAnchor: 0},                 // single letter
+		{needle: "ab", wantFoldCase: true, wantAnchor: 1},                // 'b' rarer than 'a'
+		{needle: "ba", wantFoldCase: true, wantAnchor: 0},                // 'b' rarer than 'a'
+		{needle: "nonexistent_err", wantFoldCase: true, wantAnchor: 11},  // '_' case-invariant preferred
+		{needle: "foo bar_baz", wantFoldCase: true, wantAnchor: 7},       // '_' preferred over ' '
+		{needle: "foo bar", wantFoldCase: true, wantAnchor: 3},           // ' ' fallback case-invariant
+		{needle: "123_456", wantFoldCase: false, wantAnchor: -1},         // no letters
+	}
+	for _, tc := range cases {
+		got := makeFoldCasePrefilterLiteral([]byte(tc.needle))
+		if got.foldCase != tc.wantFoldCase || got.anchor != tc.wantAnchor {
+			t.Errorf("makeFoldCasePrefilterLiteral(%q) = {foldCase:%v anchor:%d}, want {foldCase:%v anchor:%d}",
+				tc.needle, got.foldCase, got.anchor, tc.wantFoldCase, tc.wantAnchor)
+		}
+	}
+}
+
+func TestIndexFoldASCIIDualIndexByte(t *testing.T) {
+	cases := []struct {
+		name   string
+		data   string
+		needle string
+		anchor int
+		want   int
+	}{
+		{name: "single_letter_lower_start", data: "abcdef", needle: "a", anchor: 0, want: 0},
+		{name: "single_letter_upper_before_lower", data: "xxAxxa", needle: "a", anchor: 0, want: 2},
+		{name: "single_letter_lower_before_upper", data: "xxaxxA", needle: "a", anchor: 0, want: 2},
+		{name: "single_letter_end", data: "bcdefA", needle: "a", anchor: 0, want: 5},
+		{name: "single_letter_zero_match", data: "bcdefg", needle: "a", anchor: 0, want: -1},
+		{name: "two_letter_start", data: "Abcd", needle: "ab", anchor: 1, want: 0},
+		{name: "two_letter_end", data: "xxxaB", needle: "ab", anchor: 1, want: 3},
+		{name: "two_letter_decoys_upper_then_lower", data: "xBxbxBxAbxab", needle: "ab", anchor: 1, want: 7},
+		{name: "two_letter_decoys_lower_then_upper", data: "xbxBxbxabxAB", needle: "ab", anchor: 1, want: 7},
+		{name: "two_letter_zero_match", data: "bBbBaAaA", needle: "ab", anchor: 1, want: -1},
+		{name: "multi_letter_start", data: "NoNeXi rest", needle: "nonexi", anchor: 4, want: 0},
+		{name: "multi_letter_end", data: "prefix NONEXI", needle: "nonexi", anchor: 4, want: 7},
+		{name: "multi_letter_upper_before_lower", data: "xxx Xxx NoNeXi nonexi", needle: "nonexi", anchor: 4, want: 8},
+		{name: "multi_letter_decoys_both_cases", data: "axb XxX nOnExa nOnExI nonexi", needle: "nonexi", anchor: 4, want: 15},
+		{name: "multi_letter_zero_match", data: "ordinary x X benchmark line", needle: "nonexi", anchor: 4, want: -1},
+		{name: "anchor_negative_guard", data: "zzFoOzz", needle: "foo", anchor: -1, want: 2},
+		{name: "anchor_oob_guard", data: "zzFoOzz", needle: "foo", anchor: 99, want: 2},
+		{name: "empty_needle", data: "abc", needle: "", anchor: 0, want: 0},
+		{name: "data_shorter_than_needle", data: "ab", needle: "abc", anchor: 1, want: -1},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := indexFoldASCII([]byte(tc.data), []byte(tc.needle), tc.anchor)
+			if got != tc.want {
+				t.Fatalf("indexFoldASCII(%q, %q, %d) = %d, want %d", tc.data, tc.needle, tc.anchor, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGrepMatcherAllLetterFoldCaseEquivalence(t *testing.T) {
+	inputs := []struct {
+		name string
+		data string
+	}{
+		{name: "start_and_end_single_line", data: "NonExi"},
+		{name: "single_letter_edges", data: "Z\nz\nxxxZ\nxxxz\nyyy\n"},
+		{name: "two_letter_mixed_decoys", data: "bBxbxB\naB\nAb\nab\nAB\nba\n"},
+		{name: "multi_letter_decoys_and_mixed", data: "x X xXx\nnoneXi\nNONEXI\nnonexi\nordinary line with x and X\nfooHandlerBar\nHANDLER\nhandler"},
+		{name: "zero_match_dense_decoys", data: strings.Repeat("\tv += HelperWork(x + 1) // X decoy line\n", 50)},
+	}
+
+	patterns := []string{
+		`(?i)z`,
+		`(?i)a`,
+		`(?i)ab`,
+		`(?i)nonexi`,
+		`(?i)nonexistent`,
+		`(?i)handler`,
+		`(?i)quiz`,
+	}
+
+	for _, pat := range patterns {
+		re := regexp.MustCompile(pat)
+		m := newGrepMatcher(re)
+		if len(m.prefilter) == 0 {
+			t.Fatalf("pattern %q: expected active prefilter", pat)
+		}
+		if m.prefilter[0].anchor < 0 {
+			t.Fatalf("pattern %q: expected non-negative anchor, got %d", pat, m.prefilter[0].anchor)
+		}
+		for _, in := range inputs {
+			for _, maxHits := range []int{0, 1, 2} {
+				got := matcherScanLines(re, []byte(in.data), maxHits)
+				want := referenceScanLines(re, []byte(in.data), maxHits)
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("mismatch for pattern=%q input=%s maxHits=%d:\n got: %+v\nwant: %+v",
+						pat, in.name, maxHits, got, want)
+				}
+			}
+		}
+	}
+}
+
 func TestGrepMatcherWordBoundaryEquivalence(t *testing.T) {
 	modeCases := []struct {
 		pattern          string
