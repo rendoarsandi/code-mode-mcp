@@ -1,0 +1,228 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"sync/atomic"
+
+	"github.com/dop251/goja"
+)
+
+func formatCallerSnippet(line string) string {
+	snip := strings.TrimSpace(line)
+	if len(snip) > 160 {
+		return snip[:160] + "..."
+	}
+	return snip
+}
+
+func flattenSearchResults[T any](perFile [][]T, maxCount int) ([]T, bool) {
+	results := make([]T, 0, boundedSliceCap(maxCount))
+	for _, batch := range perFile {
+		for _, item := range batch {
+			if len(results) >= maxCount {
+				return results, true
+			}
+			results = append(results, item)
+		}
+	}
+	return results, false
+}
+
+// checkSwappedGrepArgs catches swapped (filePath, regex) arguments instead of silently returning [].
+func checkSwappedGrepArgs(vm *goja.Runtime, sb *sandbox, opts searchCallOpts, entries []walkedFile, rawPattern, fnName, sig string) {
+	if opts.hasGlobArg && len(entries) == 0 {
+		if abs0, _, rerr := sb.resolvePath(rawPattern); rerr == nil {
+			if _, serr := os.Stat(abs0); serr == nil {
+				panic(vm.NewTypeError(fmt.Sprintf("%s: globPattern %q matched 0 files, while first arg %q is an existing path — arguments look swapped; signature is %s", fnName, opts.globPat, rawPattern, sig)))
+			}
+		}
+	}
+}
+
+type searchCallOpts struct {
+	globPat     string
+	hasGlobArg  bool
+	maxCount    int
+	maxLines    int
+	includeText bool
+	ignore      []string
+}
+
+func readSearchGlobProp(o jsOpts) (string, bool) {
+	v, ok := o.get("glob")
+	if !ok {
+		v, ok = o.get("pattern")
+	}
+	if !ok {
+		return "", false
+	}
+	if _, isObj := v.(*goja.Object); isObj {
+		return "", false
+	}
+	s, ok := v.Export().(string)
+	if !ok || s == "" {
+		return "", false
+	}
+	return s, true
+}
+
+func applySearchOptsObject(vm *goja.Runtime, ctx context.Context, obj *goja.Object, sig string, maxKeys []string, res *searchCallOpts) {
+	o := jsOpts{obj}
+	if s, ok := readSearchGlobProp(o); ok {
+		res.globPat = s
+		res.hasGlobArg = true
+	}
+	for _, k := range maxKeys {
+		if n, ok := o.optPosInt(k); ok {
+			res.maxCount = n
+			break
+		}
+	}
+	if n, ok := o.optPosInt("maxLines"); ok {
+		res.maxLines = n
+	}
+	if b, ok := o.optBool("includeText"); ok {
+		res.includeText = b
+	}
+	if ig, ok := o.optStringSlice(vm, ctx, "ignore", sig); ok {
+		res.ignore = ig
+	}
+}
+
+func applySearchSecondArg(vm *goja.Runtime, ctx context.Context, arg1 goja.Value, sig string, maxKeys []string, res *searchCallOpts) {
+	if obj, ok := arg1.(*goja.Object); ok {
+		if obj.ClassName() == "RegExp" {
+			panic(vm.NewTypeError(sig + ": second argument must be a glob string, options object, or max count"))
+		}
+		applySearchOptsObject(vm, ctx, obj, sig, maxKeys, res)
+		return
+	}
+	switch exp := arg1.Export().(type) {
+	case string:
+		if exp != "" {
+			res.globPat = exp
+			res.hasGlobArg = true
+		}
+	case int64, float64, int:
+		if n := int(arg1.ToInteger()); n > 0 {
+			res.maxCount = n
+		}
+	default:
+		panic(vm.NewTypeError(sig + ": second argument must be a glob string, options object, or max count"))
+	}
+}
+
+func applySearchThirdArg(vm *goja.Runtime, ctx context.Context, arg2 goja.Value, sig string, maxKeys []string, res *searchCallOpts) {
+	if obj, ok := arg2.(*goja.Object); ok {
+		applySearchOptsObject(vm, ctx, obj, sig, maxKeys, res)
+		return
+	}
+	if n := int(arg2.ToInteger()); n > 0 {
+		res.maxCount = n
+	}
+}
+
+func parseSearchCallOpts(vm *goja.Runtime, ctx context.Context, args []goja.Value, sig string, defaultMax int, maxKeys ...string) searchCallOpts {
+	res := searchCallOpts{
+		globPat:  "**/*",
+		maxCount: defaultMax,
+		maxLines: 200,
+	}
+	if len(args) >= 2 && !goja.IsUndefined(args[1]) && !goja.IsNull(args[1]) {
+		applySearchSecondArg(vm, ctx, args[1], sig, maxKeys, &res)
+	}
+	if len(args) >= 3 && !goja.IsUndefined(args[2]) && !goja.IsNull(args[2]) {
+		applySearchThirdArg(vm, ctx, args[2], sig, maxKeys, &res)
+	}
+	return res
+}
+
+func (sb *sandbox) readEntryForScan(entry walkedFile, scratch []byte, skippedLarge *atomic.Int64) ([]byte, []byte, bool, error) {
+	abs := entry.abs
+	if !entry.verified || abs == "" {
+		var err error
+		abs, _, err = sb.resolvePath(entry.rel)
+		if err != nil {
+			return nil, scratch, false, nil
+		}
+	}
+	if stagedData, ok := sb.staged[abs]; ok {
+		if int64(len(stagedData)) > maxScanFileBytes {
+			skippedLarge.Add(1)
+			return nil, scratch, false, nil
+		}
+		if bytes.IndexByte(stagedData, 0) != -1 {
+			return nil, scratch, false, nil
+		}
+		return stagedData, scratch, true, nil
+	}
+	data, _, isBinary, err := sb.readDiskFileForScanInto(abs, scratch, maxScanFileBytes)
+	scratch = data
+	if err != nil {
+		if errors.Is(err, errFileTooLarge) {
+			skippedLarge.Add(1)
+		} else if errors.Is(err, errReadQuotaExceeded) {
+			return nil, scratch, false, err
+		}
+		return nil, scratch, false, nil
+	}
+	if isBinary {
+		return nil, scratch, false, nil
+	}
+	return data, scratch, true, nil
+}
+
+func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn func(idx int, rel string, data []byte) int) (int, error) {
+	if len(entries) == 0 {
+		return 0, nil
+	}
+
+	var skippedLarge atomic.Int64
+	err := runParallelScan(sb.ctx, len(entries), maxCount, func(idx int, scratch []byte) (int, []byte, error) {
+		data, nextScratch, ok, stopErr := sb.readEntryForScan(entries[idx], scratch, &skippedLarge)
+		if !ok || stopErr != nil {
+			return 0, nextScratch, stopErr
+		}
+		return fn(idx, entries[idx].rel, data), nextScratch, nil
+	})
+	return int(skippedLarge.Load()), err
+}
+
+func (sb *sandbox) scanEntriesParallelUntil(entries []walkedFile, fn func(idx int, rel string, data []byte), onWaveComplete func(start, end int) bool) (int, error) {
+	if len(entries) == 0 {
+		return 0, nil
+	}
+
+	var skippedLarge atomic.Int64
+	err := runParallelScanUntil(sb.ctx, len(entries), func(idx int, scratch []byte) ([]byte, error) {
+		data, nextScratch, ok, stopErr := sb.readEntryForScan(entries[idx], scratch, &skippedLarge)
+		if !ok || stopErr != nil {
+			return nextScratch, stopErr
+		}
+		fn(idx, entries[idx].rel, data)
+		return nextScratch, nil
+	}, onWaveComplete)
+	return int(skippedLarge.Load()), err
+}
+
+func extractBaseSymbolName(query string) string {
+	s := strings.TrimSpace(query)
+	if strings.HasPrefix(s, "(") {
+		if idx := strings.LastIndex(s, ")."); idx >= 0 && idx+2 < len(s) {
+			return strings.TrimSpace(s[idx+2:])
+		}
+	}
+	prefix := s
+	if p := strings.IndexByte(prefix, '('); p >= 0 {
+		prefix = prefix[:p]
+	}
+	if idx := strings.LastIndexByte(prefix, '.'); idx >= 0 && idx+1 < len(s) {
+		s = s[idx+1:]
+	}
+	return strings.TrimSpace(s)
+}
