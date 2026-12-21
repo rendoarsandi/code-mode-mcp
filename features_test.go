@@ -1755,6 +1755,270 @@ func TestReadSmartStrconvFormattingAllocs(t *testing.T) {
 	}
 }
 
+func TestReadSmartGoBytesOutlineParity(t *testing.T) {
+	opts := normalizeReadSmartOptions(readSmartOptions{
+		MaxLines:  10,
+		MaxBytes:  8200,
+		HeadLines: 8,
+		TailLines: 5,
+		Symbols:   true,
+	})
+
+	var withSymsBuilder strings.Builder
+	withSymsBuilder.WriteString("package demo\n\n// Header comment\n")
+	for i := range 20 {
+		fmt.Fprintf(&withSymsBuilder, "func Worker%02d(x int) int {\n\treturn x + %d\n}\n\n", i, i)
+	}
+	goWithSyms := withSymsBuilder.String()
+	goWithSymsNoTrail := strings.TrimSuffix(goWithSyms, "\n")
+
+	var noSymsBuilder strings.Builder
+	noSymsBuilder.WriteString("package commentsonly\n")
+	for i := range 30 {
+		fmt.Fprintf(&noSymsBuilder, "// comment line %02d without any declarations\n", i)
+	}
+	goNoSyms := noSymsBuilder.String()
+	goNoSymsNoTrail := strings.TrimSuffix(goNoSyms, "\n")
+
+	// Malformed Go syntax (missing package clause + stray token) so both
+	// extractGoSymbolsScan and extractGoSymbolsAST return ok == false,
+	// exercising the brace-scanner fallback.
+	var malformedBuilder strings.Builder
+	malformedBuilder.WriteString("??? malformed header\n")
+	for i := range 15 {
+		fmt.Fprintf(&malformedBuilder, "func FallbackFn%02d(a int) {\n\t_ = a + %d\n}\n", i, i)
+	}
+	goMalformed := malformedBuilder.String()
+
+	refOutlineSection := func(rel string, data []byte, share int) string {
+		text := string(data)
+		lines := strings.Split(text, "\n")
+		sec := formatReadSmartOutlineWithSymbols(rel, text, lines, nil, false, len(data), share, opts)
+		if !strings.HasSuffix(sec, "\n") {
+			sec += "\n"
+		}
+		return sec
+	}
+
+	cases := []struct {
+		name           string
+		rel            string
+		content        string
+		expectNilLines bool
+		expectSubstr   string
+	}{
+		{
+			name:           "valid_with_symbols_trailing_nl",
+			rel:            "valid.go",
+			content:        goWithSyms,
+			expectNilLines: true,
+			expectSubstr:   "symbols (20):",
+		},
+		{
+			name:           "valid_with_symbols_no_trailing_nl",
+			rel:            "valid_notrail.go",
+			content:        goWithSymsNoTrail,
+			expectNilLines: true,
+			expectSubstr:   "symbols (20):",
+		},
+		{
+			name:           "valid_uppercase_ext",
+			rel:            "UPPER.GO",
+			content:        goWithSyms,
+			expectNilLines: true,
+			expectSubstr:   "symbols (20):",
+		},
+		{
+			name:           "valid_zero_declarations_trailing_nl",
+			rel:            "comments.go",
+			content:        goNoSyms,
+			expectNilLines: true,
+			expectSubstr:   "--- tail (",
+		},
+		{
+			name:           "valid_zero_declarations_no_trailing_nl",
+			rel:            "comments_notrail.go",
+			content:        goNoSymsNoTrail,
+			expectNilLines: true,
+			expectSubstr:   "--- tail (",
+		},
+		{
+			name:           "empty_go_file",
+			rel:            "empty.go",
+			content:        "",
+			expectNilLines: false,
+			expectSubstr:   "=== empty.go (1 lines, 0 bytes)",
+		},
+		{
+			name:           "malformed_go_brace_fallback",
+			rel:            "broken.go",
+			content:        goMalformed,
+			expectNilLines: false,
+			expectSubstr:   "FallbackFn00",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data := []byte(tc.content)
+			shares := []int{200, 400, 1200, 4000}
+			if len(data) == 0 {
+				// Force outline path for empty file by passing a tiny share smaller than fullHeader+body.
+				shares = []int{10, 400}
+			}
+
+			for _, share := range shares {
+				want := refOutlineSection(tc.rel, data, share)
+
+				// Sequential path: SymbolsReady == false, Lines == nil.
+				seqPrep, _ := prepareReadSmartEntry(readSmartEntry{Rel: tc.rel, Data: data}, opts)
+				seqPrep.isSmall = false // force outline formatting even for empty.go
+				var seqBuf strings.Builder
+				appendReadSmartSection(&seqBuf, seqPrep, share, opts)
+				if got := seqBuf.String(); got != want {
+					t.Fatalf("sequential share=%d mismatch:\ngot:\n%s\nwant:\n%s", share, got, want)
+				}
+
+				// Parallel-prepared path: prepareSmartEntryWithSymbols -> appendReadSmartSection.
+				parEntry := prepareSmartEntryWithSymbols(readSmartEntry{Rel: tc.rel, Data: data}, opts, 1)
+				if tc.expectNilLines && parEntry.Lines != nil {
+					t.Fatalf("prepareSmartEntryWithSymbols(%s) unexpectedly populated Lines (len=%d)", tc.rel, len(parEntry.Lines))
+				}
+				if !parEntry.SymbolsReady {
+					t.Fatalf("prepareSmartEntryWithSymbols(%s) did not set SymbolsReady", tc.rel)
+				}
+				parPrep, _ := prepareReadSmartEntry(parEntry, opts)
+				parPrep.isSmall = false
+				var parBuf strings.Builder
+				appendReadSmartSection(&parBuf, parPrep, share, opts)
+				if got := parBuf.String(); got != want {
+					t.Fatalf("parallel share=%d mismatch:\ngot:\n%s\nwant:\n%s", share, got, want)
+				}
+
+				if share >= 400 && tc.expectSubstr != "" && !strings.Contains(parBuf.String(), tc.expectSubstr) {
+					t.Fatalf("share=%d output missing expected %q:\n%s", share, tc.expectSubstr, parBuf.String())
+				}
+			}
+		})
+	}
+
+	// End-to-end readSmartFiles parity across sequential (n <= 4) and parallel (n > 4) batches.
+	dir := t.TempDir()
+	files := map[string]string{
+		"a_syms.go":      goWithSyms,
+		"b_nosyms.go":    goNoSyms,
+		"c_malformed.go": goMalformed,
+		"d_notrail.go":   goWithSymsNoTrail,
+		"e_extra1.go":    goWithSyms,
+		"f_extra2.go":    goNoSymsNoTrail,
+	}
+	for name, content := range files {
+		mustWriteFile(t, filepath.Join(dir, name), content)
+	}
+
+	refBatchOutput := func(paths []string, batchOpts readSmartOptions) string {
+		batchOpts = normalizeReadSmartOptions(batchOpts)
+		var out strings.Builder
+		remaining := batchOpts.MaxBytes
+		for idx, rel := range paths {
+			data := []byte(files[rel])
+			share := computeReadSmartShare(remaining, len(paths), idx)
+			sec := refOutlineSection(rel, data, share)
+			out.WriteString(sec)
+			remaining -= len(sec)
+		}
+		return strings.TrimRight(out.String(), "\n")
+	}
+
+	sb := &sandbox{
+		root:            dir,
+		realRoot:        dir,
+		originals:       make(map[string]origFileSnap),
+		absByRel:        make(map[string]string),
+		committedOnDisk: make(map[string]bool),
+		staged:          make(map[string][]byte),
+		ledger:          newExecLedger(),
+	}
+
+	t.Run("batch_sequential_n4", func(t *testing.T) {
+		paths := []string{"a_syms.go", "b_nosyms.go", "c_malformed.go", "d_notrail.go"}
+		sb.ledger = newExecLedger()
+		got, err := sb.readSmartFiles(paths, opts)
+		if err != nil {
+			t.Fatalf("readSmartFiles sequential failed: %v", err)
+		}
+		want := refBatchOutput(paths, opts)
+		if got != want {
+			t.Fatalf("sequential batch output mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+		}
+	})
+
+	t.Run("batch_parallel_n6", func(t *testing.T) {
+		paths := []string{"a_syms.go", "b_nosyms.go", "c_malformed.go", "d_notrail.go", "e_extra1.go", "f_extra2.go"}
+		sb.ledger = newExecLedger()
+		got, err := sb.readSmartFiles(paths, opts)
+		if err != nil {
+			t.Fatalf("readSmartFiles parallel failed: %v", err)
+		}
+		want := refBatchOutput(paths, opts)
+		if got != want {
+			t.Fatalf("parallel batch output mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+		}
+	})
+}
+
+func TestReadSmartGoBytesNoFullSplitAllocs(t *testing.T) {
+	var gb strings.Builder
+	gb.WriteString("package allocdemo\n\n")
+	for i := range 40 {
+		fmt.Fprintf(&gb, "func Handler%03d(a, b int) int {\n", i)
+		for j := range 45 {
+			fmt.Fprintf(&gb, "\ta += b + %d // padding line to make body realistically sized for byte-window testing\n", i*100+j)
+		}
+		gb.WriteString("\treturn a\n}\n\n")
+	}
+	data := []byte(gb.String())
+	if len(data) < 100_000 {
+		t.Fatalf("expected >=100KB synthetic Go file, got %d bytes", len(data))
+	}
+	opts := normalizeReadSmartOptions(readSmartOptions{MaxLines: 100, MaxBytes: 8200, HeadLines: 15, TailLines: 10, Symbols: true})
+
+	// Parallel preparation must avoid converting data to string or splitting all lines.
+	if allocs := testing.AllocsPerRun(20, func() {
+		e := prepareSmartEntryWithSymbols(readSmartEntry{Rel: "allocdemo.go", Data: data}, opts, 800)
+		if !e.SymbolsReady || e.Lines != nil || len(e.Symbols) != 40 {
+			t.Fatalf("unexpected prepared entry: ready=%v lines=%v syms=%d", e.SymbolsReady, e.Lines != nil, len(e.Symbols))
+		}
+	}); allocs > 5 {
+		t.Fatalf("prepareSmartEntryWithSymbols allocated %.1f times, want <= 5", allocs)
+	}
+	prepRes := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			_ = prepareSmartEntryWithSymbols(readSmartEntry{Rel: "allocdemo.go", Data: data}, opts, 800)
+		}
+	})
+	if gotBytes := prepRes.AllocedBytesPerOp(); gotBytes >= int64(len(data)) {
+		t.Fatalf("prepareSmartEntryWithSymbols allocated %d B/op for %d-byte Go file, want < %d B/op (avoid full string/split copy)", gotBytes, len(data), len(data))
+	}
+
+	// Sequential outline rendering (SymbolsReady == false, Lines == nil) must also avoid full copy/split.
+	seqPrep, _ := prepareReadSmartEntry(readSmartEntry{Rel: "allocdemo.go", Data: data}, opts)
+	seqRes := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			var out strings.Builder
+			appendReadSmartSection(&out, seqPrep, 1200, opts)
+			if out.Len() == 0 {
+				b.Fatal("empty section")
+			}
+		}
+	})
+	if gotBytes := seqRes.AllocedBytesPerOp(); gotBytes >= int64(len(data)) {
+		t.Fatalf("sequential appendReadSmartSection allocated %d B/op for %d-byte Go file, want < %d B/op (avoid full string/split copy)", gotBytes, len(data), len(data))
+	}
+}
+
 func BenchmarkFormatReadSmart(b *testing.B) {
 	dir := b.TempDir()
 	realRoot, err := filepath.EvalSymlinks(dir)
