@@ -16,8 +16,9 @@ var newlineByteSlice = []byte{'\n'}
 // prefilterLiteral represents an immutable required literal candidate for
 // prefiltering buffers before invoking re.Match on candidate lines.
 // When foldCase is true, needle is lowercase ASCII with at least one 'a'..'z'
-// byte, and anchor is the index of a case-invariant byte in needle (or -1 if
-// every byte in needle is an ASCII letter).
+// byte, and anchor is the index of either a case-invariant byte in needle
+// (preferred, for single-byte SIMD scanning) or the rarest ASCII letter in
+// needle when every byte is an ASCII letter (for dual-byte SIMD scanning).
 type prefilterLiteral struct {
 	needle   []byte
 	foldCase bool
@@ -148,15 +149,53 @@ func isASCIIOnlyFoldRune(r rune) bool {
 	return true
 }
 
+// asciiLetterFreqRank ranks lowercase ASCII letters ('a'..'z') by approximate
+// frequency in English/code text (0 = rarest, 25 = most common). Used to pick
+// the rarest letter anchor for all-letter case-insensitive prefilter literals.
+var asciiLetterFreqRank = [26]uint8{
+	23, // a
+	6,  // b
+	14, // c
+	15, // d
+	25, // e
+	11, // f
+	9,  // g
+	17, // h
+	21, // i
+	2,  // j
+	4,  // k
+	16, // l
+	12, // m
+	20, // n
+	22, // o
+	10, // p
+	1,  // q
+	18, // r
+	19, // s
+	24, // t
+	13, // u
+	5,  // v
+	8,  // w
+	3,  // x
+	7,  // y
+	0,  // z
+}
+
 // makeFoldCasePrefilterLiteral builds a prefilterLiteral from a non-empty
 // lowercase ASCII byte slice. If the slice contains no ASCII letters, foldCase
 // is cleared so scanning can use bytes.Index directly.
 func makeFoldCasePrefilterLiteral(lower []byte) prefilterLiteral {
 	hasLetter := false
 	anchor := -1
+	rarestLetterIdx := -1
+	rarestRank := uint8(255)
 	for i, b := range lower {
 		if b >= 'a' && b <= 'z' {
 			hasLetter = true
+			if rank := asciiLetterFreqRank[b-'a']; rank < rarestRank {
+				rarestRank = rank
+				rarestLetterIdx = i
+			}
 			continue
 		}
 		// Prefer a non-whitespace case-invariant byte as the SIMD anchor.
@@ -166,6 +205,9 @@ func makeFoldCasePrefilterLiteral(lower []byte) prefilterLiteral {
 	}
 	if !hasLetter {
 		return prefilterLiteral{needle: lower, foldCase: false, anchor: -1}
+	}
+	if anchor < 0 {
+		anchor = rarestLetterIdx
 	}
 	return prefilterLiteral{needle: lower, foldCase: true, anchor: anchor}
 }
@@ -470,8 +512,10 @@ func equalFoldASCII(a, lowerNeedle []byte) bool {
 }
 
 // indexFoldASCII returns the index of the first ASCII case-folded occurrence of
-// lowerNeedle in data, or -1 if not found. When anchor >= 0, lowerNeedle[anchor]
-// is a case-invariant byte used to accelerate scanning via bytes.IndexByte.
+// lowerNeedle in data, or -1 if not found. lowerNeedle[anchor] is used to
+// accelerate scanning via bytes.IndexByte: a single scan when it is a
+// case-invariant byte, or a dual lowercase/uppercase scan when it is an ASCII
+// letter ('a'..'z').
 func indexFoldASCII(data, lowerNeedle []byte, anchor int) int {
 	n := len(lowerNeedle)
 	if n == 0 {
@@ -480,9 +524,12 @@ func indexFoldASCII(data, lowerNeedle []byte, anchor int) int {
 	if len(data) < n {
 		return -1
 	}
+	if anchor < 0 || anchor >= n {
+		anchor = 0
+	}
 	limit := len(data) - n
-	if anchor >= 0 {
-		target := lowerNeedle[anchor]
+	target := lowerNeedle[anchor]
+	if target < 'a' || target > 'z' {
 		for pos := 0; pos <= limit; {
 			rel := bytes.IndexByte(data[pos+anchor:limit+anchor+1], target)
 			if rel < 0 {
@@ -496,24 +543,40 @@ func indexFoldASCII(data, lowerNeedle []byte, anchor int) int {
 		}
 		return -1
 	}
-	c0 := lowerNeedle[0]
-	u0 := c0 - ('a' - 'A')
-	if n == 1 {
-		for i := 0; i <= limit; i++ {
-			if b := data[i]; b == c0 || b == u0 {
-				return i
+
+	upper := target - ('a' - 'A')
+	window := data[anchor : limit+anchor+1]
+	nextLower := bytes.IndexByte(window, target)
+	nextUpper := bytes.IndexByte(window, upper)
+	for nextLower >= 0 || nextUpper >= 0 {
+		var idx int
+		if nextUpper < 0 || (nextLower >= 0 && nextLower < nextUpper) {
+			idx = nextLower
+			if n == 1 || equalFoldASCII(data[idx:idx+n], lowerNeedle) {
+				return idx
 			}
-		}
-		return -1
-	}
-	cLast := lowerNeedle[n-1]
-	uLast := cLast - ('a' - 'A')
-	for i := 0; i <= limit; i++ {
-		if b := data[i]; b == c0 || b == u0 {
-			if bLast := data[i+n-1]; bLast == cLast || bLast == uLast {
-				if n == 2 || equalFoldASCII(data[i+1:i+n-1], lowerNeedle[1:n-1]) {
-					return i
+			if idx+1 < len(window) {
+				if rel := bytes.IndexByte(window[idx+1:], target); rel >= 0 {
+					nextLower = idx + 1 + rel
+				} else {
+					nextLower = -1
 				}
+			} else {
+				nextLower = -1
+			}
+		} else {
+			idx = nextUpper
+			if n == 1 || equalFoldASCII(data[idx:idx+n], lowerNeedle) {
+				return idx
+			}
+			if idx+1 < len(window) {
+				if rel := bytes.IndexByte(window[idx+1:], upper); rel >= 0 {
+					nextUpper = idx + 1 + rel
+				} else {
+					nextUpper = -1
+				}
+			} else {
+				nextUpper = -1
 			}
 		}
 	}
