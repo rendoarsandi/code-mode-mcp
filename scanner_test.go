@@ -471,7 +471,7 @@ func TestExtractFunctionAtMetaEquivalenceAndGuards(t *testing.T) {
 		"",
 		"var topVal = 42",
 	}
-	syms := extractSymbolsFromLines("demo.go", lines)
+	syms := extractSymbolsWithText("demo.go", "", lines)
 
 	for _, tc := range []struct {
 		name     string
@@ -551,9 +551,9 @@ func TestDeferredFormattingEquivalenceCallersAndGrepFn(t *testing.T) {
 	src := b.String()
 	mustWriteFile(t, filepath.Join(root, "b_demo.go"), src)
 	topLines := strings.Split(topSrc, "\n")
-	topSyms := extractSymbolsFromLines("a_top.js", topLines)
+	topSyms := extractSymbolsWithText("a_top.js", "", topLines)
 	lines := strings.Split(src, "\n")
-	syms := extractSymbolsFromLines("b_demo.go", lines)
+	syms := extractSymbolsWithText("b_demo.go", "", lines)
 
 	// Reference expectations computed via extractFunctionAtWithSymbols.
 	topRef := extractFunctionAtWithSymbols("a_top.js", topLines, topSyms, 2, 200)

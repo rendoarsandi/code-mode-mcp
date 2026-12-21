@@ -147,10 +147,6 @@ func (s *sandbox) invalidateGitValidationForWrittenPath(resolvedAbs string, data
 	}
 }
 
-func (s *sandbox) afterWriteResolvedFile(resolvedAbs string, data []byte) {
-	s.afterWriteResolvedFileWithHint(resolvedAbs, data, false)
-}
-
 func (s *sandbox) afterWriteResolvedFileWithHint(resolvedAbs string, data []byte, knownRegular bool) {
 	lstatChecked, isSymlink := s.invalidateCommonDirCacheForPathWithHint(resolvedAbs, knownRegular)
 	s.invalidateZipCachePath(resolvedAbs)

@@ -66,7 +66,7 @@ func legacyExtractSymbolsFromLines(rel string, lines []string) []symbolInfo {
 		return extractSmaliSymbols(lines)
 	}
 	isPy := ext == ".py"
-	st := newBraceScanState(rel)
+	st := braceScanState{isGo: ext == ".go", isJS: isJSOrTSExt(ext)}
 	var out []symbolInfo
 	for i, line := range lines {
 		atCode := st.atCodeLevel()
@@ -113,7 +113,8 @@ func legacyExtractSymbolsFromLines(rel string, lines []string) []symbolInfo {
 }
 
 func legacyLooksLikeMultilineMethod(rel string, lines []string, startIdx int) bool {
-	st := newBraceScanState(rel)
+	ext := strings.ToLower(filepath.Ext(rel))
+	st := braceScanState{isGo: ext == ".go", isJS: isJSOrTSExt(ext)}
 	parenDepth := 0
 	maxLook := min(startIdx+15, len(lines))
 	for i := startIdx; i < maxLook; i++ {
@@ -171,7 +172,8 @@ func legacyFindBlockEnd(rel string, lines []string, defIdx int, isPy bool) int {
 		return endIdx
 	}
 
-	st := newBraceScanState(rel)
+	ext := strings.ToLower(filepath.Ext(rel))
+	st := braceScanState{isGo: ext == ".go", isJS: isJSOrTSExt(ext)}
 	depth := 0
 	parenDepth := 0
 	seenBrace := false
@@ -595,11 +597,11 @@ class NearEOF {
 		t.Run(tc.name, func(t *testing.T) {
 			lines := strings.Split(tc.src, "\n")
 			want := legacyExtractSymbolsFromLines(tc.rel, lines)
-			gotLines := extractSymbolsFromLines(tc.rel, lines)
+			gotLines := extractSymbolsWithText(tc.rel, "", lines)
 			gotText := extractSymbols(tc.rel, tc.src)
 
 			if !reflect.DeepEqual(gotLines, want) {
-				t.Errorf("extractSymbolsFromLines(%s) mismatch:\ngot:  %+v\nwant: %+v", tc.rel, gotLines, want)
+				t.Errorf("extractSymbolsWithText(%s) mismatch:\ngot:  %+v\nwant: %+v", tc.rel, gotLines, want)
 			}
 			if !reflect.DeepEqual(gotText, want) {
 				t.Errorf("extractSymbols(%s) mismatch:\ngot:  %+v\nwant: %+v", tc.rel, gotText, want)
@@ -685,7 +687,7 @@ func TestExtractSymbolsNestedLinearScaling(t *testing.T) {
 		}
 
 		// Verify exact parity with legacy output on nested structure.
-		got := extractSymbolsFromLines("nested.ts", lines)
+		got := extractSymbolsWithText("nested.ts", "", lines)
 		want := legacyExtractSymbolsFromLines("nested.ts", lines)
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("depth %d: nested symbols mismatch (got %d, want %d)", d, len(got), len(want))
@@ -694,7 +696,7 @@ func TestExtractSymbolsNestedLinearScaling(t *testing.T) {
 		// Measure allocations per run; linear O(L) keeps allocs O(log L) or O(1),
 		// whereas quadratic rescanning with strings.Builder allocates O(L^2).
 		allocs[idx] = testing.AllocsPerRun(5, func() {
-			_ = extractSymbolsFromLines("nested.ts", lines)
+			_ = extractSymbolsWithText("nested.ts", "", lines)
 		})
 	}
 
@@ -723,7 +725,7 @@ func TestBraceScanStateScanLineZeroAllocs(t *testing.T) {
 		`    if (id && payload) { return id.length / 2; }`,
 		`  }`,
 	}
-	st := newBraceScanState("src/test.ts")
+	st := braceScanState{isJS: true}
 	allocs := testing.AllocsPerRun(50, func() {
 		for _, line := range lines {
 			st.scanLine(line)
@@ -740,7 +742,7 @@ func BenchmarkExtractSymbols_TSClass(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = extractSymbolsFromLines("src/data_service.ts", lines)
+		_ = extractSymbolsWithText("src/data_service.ts", "", lines)
 	}
 }
 
@@ -752,7 +754,7 @@ func BenchmarkExtractSymbols_TSNested(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				_ = extractSymbolsFromLines("src/nested.ts", lines)
+				_ = extractSymbolsWithText("src/nested.ts", "", lines)
 			}
 		})
 	}
@@ -764,7 +766,7 @@ func BenchmarkExtractSymbols_PyClass(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = extractSymbolsFromLines("pkg/processor.py", lines)
+		_ = extractSymbolsWithText("pkg/processor.py", "", lines)
 	}
 }
 
@@ -778,7 +780,7 @@ func BenchmarkExtractSymbols_TS200Files(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		for j, lines := range files {
-			_ = extractSymbolsFromLines(fmt.Sprintf("src/service_%d.ts", j), lines)
+			_ = extractSymbolsWithText(fmt.Sprintf("src/service_%d.ts", j), "", lines)
 		}
 	}
 }
@@ -1107,8 +1109,8 @@ func Σ(xs []int) int {
 				t.Errorf("extractSymbols(%q) mismatch:\ngot:  %+v\nwant: %+v", tc.name, gotText, want)
 			}
 			lines := strings.Split(tc.src, "\n")
-			if gotLines := extractSymbolsFromLines(rel, lines); !reflect.DeepEqual(gotLines, want) {
-				t.Errorf("extractSymbolsFromLines(%q) mismatch:\ngot:  %+v\nwant: %+v", tc.name, gotLines, want)
+			if gotLines := extractSymbolsWithText(rel, "", lines); !reflect.DeepEqual(gotLines, want) {
+				t.Errorf("extractSymbolsWithText(%q) mismatch:\ngot:  %+v\nwant: %+v", tc.name, gotLines, want)
 			}
 		})
 	}
@@ -1295,7 +1297,7 @@ func TestSymbolScanOptimizationEdgeCases(t *testing.T) {
 			"};\n"
 		lines := strings.Split(src, "\n")
 		want := legacyExtractSymbolsFromLines("src/regex_edge.ts", lines)
-		got := extractSymbolsFromLines("src/regex_edge.ts", lines)
+		got := extractSymbolsWithText("src/regex_edge.ts", "", lines)
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("mismatch:\ngot:  %+v\nwant: %+v", got, want)
 		}
@@ -1313,7 +1315,7 @@ func TestSymbolScanOptimizationEdgeCases(t *testing.T) {
 		src := b.String()
 		lines := strings.Split(src, "\n")
 		want := legacyExtractSymbolsFromLines("pkg/deep.py", lines)
-		got := extractSymbolsFromLines("pkg/deep.py", lines)
+		got := extractSymbolsWithText("pkg/deep.py", "", lines)
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("deep Python mismatch:\ngot:  %+v\nwant: %+v", got, want)
 		}
@@ -1442,7 +1444,7 @@ func TestBraceScanStateJSRegexBackwardDetection(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			st := newBraceScanState("src/test.ts")
+			st := braceScanState{isJS: true}
 			var opened, delta int
 			for _, line := range tc.lines {
 				o, d, _ := st.scanLine(line)
@@ -1477,9 +1479,9 @@ export function afterRegexTraps() {
 `
 	lines := strings.Split(src, "\n")
 	want := legacyExtractSymbolsFromLines("src/regex_traps.ts", lines)
-	got := extractSymbolsFromLines("src/regex_traps.ts", lines)
+	got := extractSymbolsWithText("src/regex_traps.ts", "", lines)
 	if !reflect.DeepEqual(got, want) {
-		t.Errorf("extractSymbolsFromLines mismatch:\ngot:  %+v\nwant: %+v", got, want)
+		t.Errorf("extractSymbolsWithText mismatch:\ngot:  %+v\nwant: %+v", got, want)
 	}
 }
 
@@ -1513,7 +1515,7 @@ func TestLineScanRingLookaheadAndBraceClosure(t *testing.T) {
 `
 		lines := strings.Split(src, "\n")
 		want := legacyExtractSymbolsFromLines("src/pipeline.ts", lines)
-		got := extractSymbolsFromLines("src/pipeline.ts", lines)
+		got := extractSymbolsWithText("src/pipeline.ts", "", lines)
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("multiline lookahead mismatch:\ngot:  %+v\nwant: %+v", got, want)
 		}
@@ -1558,7 +1560,7 @@ export function afterClose() {
 `
 		lines := strings.Split(src, "\n")
 		want := legacyExtractSymbolsFromLines("src/closure.ts", lines)
-		got := extractSymbolsFromLines("src/closure.ts", lines)
+		got := extractSymbolsWithText("src/closure.ts", "", lines)
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("brace closure mismatch:\ngot:  %+v\nwant: %+v", got, want)
 		}

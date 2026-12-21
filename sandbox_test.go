@@ -5392,7 +5392,7 @@ fs.write(".git/config", cur + "\n[diff \"evil\"]\n\ttextconv = /bin/true\n");
 		if err := s.writeResolvedFile(link, []byte("updated\n")); err == nil {
 			t.Fatalf("expected symlink writeResolvedFile to fail closed with O_NOFOLLOW")
 		}
-		s.afterWriteResolvedFile(link, []byte("updated\n"))
+		s.afterWriteResolvedFileWithHint(link, []byte("updated\n"), false)
 		if _, _, _, size := globalGitValidation.stats(); size != 0 {
 			t.Fatalf("expected global cache invalidated after symlink write, got size=%d", size)
 		}
@@ -7439,7 +7439,7 @@ func TestCommonDirEntriesDiskCacheInvalidation(t *testing.T) {
 				if err := os.Symlink(targetObj, linkPath); err != nil {
 					t.Skipf("symlink creation unsupported: %v", err)
 				}
-				s.afterWriteResolvedFile(linkPath, nil)
+				s.afterWriteResolvedFileWithHint(linkPath, nil, false)
 			},
 		},
 		{

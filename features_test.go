@@ -2107,8 +2107,8 @@ func TestReadSmartBoundedHeadTailAndExtensionGating(t *testing.T) {
 		if supportsSymbolExtraction(rel) {
 			t.Fatalf("supportsSymbolExtraction(%q) = true, want false", rel)
 		}
-		if syms := extractSymbolsFromLines(rel, fakeCodeLines); len(syms) != 0 {
-			t.Fatalf("extractSymbolsFromLines(%q) returned %d symbols, want 0", rel, len(syms))
+		if syms := extractSymbolsWithText(rel, "", fakeCodeLines); len(syms) != 0 {
+			t.Fatalf("extractSymbolsWithText(%q) returned %d symbols, want 0", rel, len(syms))
 		}
 	}
 	for _, rel := range []string{"main.go", "app.ts", "util.py", "lib.rs", "Billing.smali"} {
