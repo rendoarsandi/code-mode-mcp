@@ -1261,7 +1261,7 @@ func TestDistillCheckOutputEquivalence(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := distillCheckOutput(tc.code, tc.stdout, tc.stderr, tc.timedOut, tc.filterRe, tc.maxMatches, tc.tailLines, tc.contextLines)
+			got := distillCheckOutputScoped("", "", tc.code, tc.stdout, tc.stderr, tc.timedOut, tc.filterRe, tc.maxMatches, tc.tailLines, tc.contextLines)
 			want := referenceDistillCheckOutput(tc.code, tc.stdout, tc.stderr, tc.timedOut, tc.filterRe, tc.maxMatches, tc.tailLines, tc.contextLines)
 			assertCheckResultEqual(t, tc.name, got, want)
 		})
@@ -1313,7 +1313,7 @@ func TestDistillCheckOutputEquivalence(t *testing.T) {
 		tailL := []int{0, 1, 3, 7, 15}[rng.Intn(5)]
 		ctxL := []int{0, 1, 2, 3}[rng.Intn(4)]
 		code := rng.Intn(2)
-		got := distillCheckOutput(code, sbOut.String(), sbErr.String(), false, filter, maxM, tailL, ctxL)
+		got := distillCheckOutputScoped("", "", code, sbOut.String(), sbErr.String(), false, filter, maxM, tailL, ctxL)
 		want := referenceDistillCheckOutput(code, sbOut.String(), sbErr.String(), false, filter, maxM, tailL, ctxL)
 		assertCheckResultEqual(t, fmt.Sprintf("fuzz-%d", i), got, want)
 	}
@@ -1402,23 +1402,23 @@ func TestMatchDefaultCheckFailEquivalence(t *testing.T) {
 func TestDistillCheckOutputAllocations(t *testing.T) {
 	out := makeDistillBenchOutput(10000, false)
 	// Warm up globalOutputCache so steady-state allocations reflect only per-call work.
-	_ = distillCheckOutput(0, out, "", false, defaultCheckFailRe, 50, 15, 3)
+	_ = distillCheckOutputScoped("", "", 0, out, "", false, defaultCheckFailRe, 50, 15, 3)
 
 	const runs = 20
 	allocs := testing.AllocsPerRun(runs, func() {
-		res := distillCheckOutput(0, out, "", false, defaultCheckFailRe, 50, 15, 3)
+		res := distillCheckOutputScoped("", "", 0, out, "", false, defaultCheckFailRe, 50, 15, 3)
 		if res.TotalLines != 10000 || len(res.Tail) != 15 || res.MatchCount != 0 {
 			t.Fatalf("unexpected result: total=%d tail=%d matches=%d", res.TotalLines, len(res.Tail), res.MatchCount)
 		}
 	})
 	if allocs > 10 {
-		t.Fatalf("expected O(1) allocations for streaming distillCheckOutput on 10k lines, got %.1f allocs/run", allocs)
+		t.Fatalf("expected O(1) allocations for streaming distillCheckOutputScoped on 10k lines, got %.1f allocs/run", allocs)
 	}
 
 	var m1, m2 runtime.MemStats
 	runtime.ReadMemStats(&m1)
 	for range runs {
-		_ = distillCheckOutput(0, out, "", false, defaultCheckFailRe, 50, 15, 3)
+		_ = distillCheckOutputScoped("", "", 0, out, "", false, defaultCheckFailRe, 50, 15, 3)
 	}
 	runtime.ReadMemStats(&m2)
 	bytesPerRun := (m2.TotalAlloc - m1.TotalAlloc) / runs
@@ -1432,7 +1432,7 @@ func BenchmarkDistillCheckOutput_1kLines(b *testing.B) {
 	b.SetBytes(int64(len(out)))
 	b.ResetTimer()
 	for range b.N {
-		_ = distillCheckOutput(0, out, "", false, defaultCheckFailRe, 50, 15, 3)
+		_ = distillCheckOutputScoped("", "", 0, out, "", false, defaultCheckFailRe, 50, 15, 3)
 	}
 }
 
@@ -1441,7 +1441,7 @@ func BenchmarkDistillCheckOutput_10kLines(b *testing.B) {
 	b.SetBytes(int64(len(out)))
 	b.ResetTimer()
 	for range b.N {
-		_ = distillCheckOutput(0, out, "", false, defaultCheckFailRe, 50, 15, 3)
+		_ = distillCheckOutputScoped("", "", 0, out, "", false, defaultCheckFailRe, 50, 15, 3)
 	}
 }
 
@@ -1450,7 +1450,7 @@ func BenchmarkDistillCheckOutput_50kLines(b *testing.B) {
 	b.SetBytes(int64(len(out)))
 	b.ResetTimer()
 	for range b.N {
-		_ = distillCheckOutput(0, out, "", false, defaultCheckFailRe, 50, 15, 3)
+		_ = distillCheckOutputScoped("", "", 0, out, "", false, defaultCheckFailRe, 50, 15, 3)
 	}
 }
 
@@ -1459,7 +1459,7 @@ func BenchmarkDistillCheckOutput_10kLinesWithMatches(b *testing.B) {
 	b.SetBytes(int64(len(out)))
 	b.ResetTimer()
 	for range b.N {
-		_ = distillCheckOutput(1, out, "", false, defaultCheckFailRe, 50, 15, 3)
+		_ = distillCheckOutputScoped("", "", 1, out, "", false, defaultCheckFailRe, 50, 15, 3)
 	}
 }
 

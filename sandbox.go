@@ -230,7 +230,7 @@ type execConfig struct {
 	sessionID     string
 }
 
-func prepareExecConfig(req ExecRequest, start time.Time) (execConfig, *ExecResult) {
+func prepareExecConfig(req ExecRequest) (execConfig, *ExecResult) {
 	maxOut := req.MaxOutByte
 	if maxOut <= 0 {
 		maxOut = defaultMaxOutByte
@@ -573,7 +573,7 @@ func compileAndStageExec(sb *sandbox, vm *goja.Runtime, sess *vmSession, req Exe
 
 func runCodeExec(req ExecRequest) ExecResult {
 	start := time.Now()
-	cfg, early := prepareExecConfig(req, start)
+	cfg, early := prepareExecConfig(req)
 	if early != nil {
 		return *early
 	}

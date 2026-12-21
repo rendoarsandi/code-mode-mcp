@@ -1,9 +1,6 @@
 package main
 
-import (
-	"path/filepath"
-	"strings"
-)
+import "strings"
 
 // braceScanState tracks multi-line lexical state (block comments, backtick strings/template literals,
 // and JS regex literals) so braces inside comments/strings/regexes never corrupt block boundaries.
@@ -21,14 +18,6 @@ func isJSOrTSExt(ext string) bool {
 		return true
 	}
 	return false
-}
-
-func newBraceScanState(rel string) braceScanState {
-	ext := strings.ToLower(filepath.Ext(rel))
-	return braceScanState{
-		isGo: ext == ".go",
-		isJS: isJSOrTSExt(ext),
-	}
 }
 
 func (st *braceScanState) atCodeLevel() bool {

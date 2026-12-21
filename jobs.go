@@ -383,10 +383,6 @@ func isBlankLine(s string) bool {
 	return true
 }
 
-func distillCheckOutput(code int, stdout, stderr string, timedOut bool, filterRe *regexp.Regexp, maxMatches, tailLines, contextLines int) checkResult {
-	return distillCheckOutputScoped("", "", code, stdout, stderr, timedOut, filterRe, maxMatches, tailLines, contextLines)
-}
-
 func distillCheckOutputScoped(sessionID, canonicalRoot string, code int, stdout, stderr string, timedOut bool, filterRe *regexp.Regexp, maxMatches, tailLines, contextLines int) checkResult {
 	combined := stdout
 	if stderr != "" {

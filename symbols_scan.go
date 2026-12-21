@@ -110,7 +110,7 @@ func advancePendingBraceSyms(
 	return pending[:w], braceStack
 }
 
-func extractBraceSymbols(rel, ext string, lines []string) []symbolInfo {
+func extractBraceSymbols(ext string, lines []string) []symbolInfo {
 	if len(lines) == 0 {
 		return nil
 	}
@@ -247,7 +247,7 @@ func extractSymbolsFromLinesNonAST(rel, ext string, lines []string) []symbolInfo
 	if !supportsSymbolExtraction(rel) {
 		return nil
 	}
-	return extractBraceSymbols(rel, ext, lines)
+	return extractBraceSymbols(ext, lines)
 }
 
 // extractSymbols returns all top-level and nested symbol declarations with 1-based line ranges,
@@ -267,14 +267,6 @@ func extractSymbols(rel, text string) []symbolInfo {
 func extractSymbolsWithText(rel, text string, lines []string) []symbolInfo {
 	ext := strings.ToLower(filepath.Ext(rel))
 	if syms, ok := tryExtractGoSymbols(rel, ext, text, lines); ok {
-		return syms
-	}
-	return extractSymbolsFromLinesNonAST(rel, ext, lines)
-}
-
-func extractSymbolsFromLines(rel string, lines []string) []symbolInfo {
-	ext := strings.ToLower(filepath.Ext(rel))
-	if syms, ok := tryExtractGoSymbols(rel, ext, "", lines); ok {
 		return syms
 	}
 	return extractSymbolsFromLinesNonAST(rel, ext, lines)

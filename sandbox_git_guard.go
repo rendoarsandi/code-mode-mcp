@@ -247,10 +247,6 @@ func (s *sandbox) indexStagedPath(path string, data []byte, isNew bool) {
 	}
 }
 
-func (s *sandbox) indexCommittedPath(path string) {
-	s.indexCommittedPathWithHint(path, false)
-}
-
 func (s *sandbox) indexCommittedPathWithHint(path string, knownRegular bool) {
 	cp := filepath.Clean(path)
 	s.indexGitLayoutPathClean(cp)
