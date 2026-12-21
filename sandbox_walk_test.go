@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"unsafe"
 )
 
 func createSymlinkOrSkip(t *testing.T, target, linkPath string) {
@@ -1287,4 +1288,227 @@ func TestMergeWalkedFiles(t *testing.T) {
 			t.Fatalf("got %v, want %v", got, want)
 		}
 	})
+}
+
+func TestMergeWalkedSlices_Strings(t *testing.T) {
+	if got := mergeWalkedSlices[string](nil, nil); got != nil {
+		t.Fatalf("expected nil for nil inputs, got %v", got)
+	}
+	rootOut := []string{"a.go"}
+	if got := mergeWalkedSlices(rootOut, [][]string{nil, {}}); !slices.Equal(got, rootOut) || &got[0] != &rootOut[0] {
+		t.Fatalf("expected single non-empty root slice to be reused without copy, got %v", got)
+	}
+	w0 := []string{"a/1.go"}
+	w1 := []string{"b/1.go", "b/2.go"}
+	got := mergeWalkedSlices(rootOut, [][]string{w0, nil, w1})
+	want := []string{"a.go", "a/1.go", "b/1.go", "b/2.go"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestWalkFiles_ParityWithWalkEntries(t *testing.T) {
+	wsDir, _ := setupSymlinkContainmentFixture(t)
+	extraFiles := []string{
+		"pkg/auth/handler.go",
+		"pkg/auth/token.go",
+		"pkg/auth/sub/jwt.go",
+		"pkg/other/service.go",
+		"src/top.ts",
+		"src/deep/sub/leaf.ts",
+		"node_modules/dep/index.js",
+		"vendor/lib/a.go",
+		"web/generated/gen.go",
+		"pkg/api.gen.go",
+	}
+	for _, rel := range extraFiles {
+		full := filepath.Join(wsDir, filepath.FromSlash(rel))
+		mustMkdirAll(t, filepath.Dir(full))
+		mustWriteFile(t, full, "package x\n")
+	}
+
+	realRoot, err := filepath.EvalSymlinks(wsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb := &sandbox{ctx: context.Background(), root: wsDir, realRoot: realRoot}
+
+	relFromEntries := func(entries []walkedFile) []string {
+		if len(entries) == 0 {
+			return nil
+		}
+		out := make([]string, len(entries))
+		for i, e := range entries {
+			out[i] = e.rel
+		}
+		return out
+	}
+
+	cases := []struct {
+		name    string
+		pattern string
+		ignore  []string
+	}{
+		{"regular_and_symlinks", "**/*.go", nil},
+		{"ignored_paths_and_dir_pruning", "**/*.go", []string{"vendor/**", "**/generated/**", "**/*.gen.go"}},
+		{"literal_regular", "pkg/auth/handler.go", nil},
+		{"literal_in_workspace_symlink", "inlink.go", nil},
+		{"literal_escaping_symlink", "extlink.go", nil},
+		{"literal_ignored", "vendor/lib/a.go", []string{"vendor/**"}},
+		{"literal_missing", "pkg/auth/missing.go", nil},
+		{"static_prefix", "pkg/auth/**/*.go", nil},
+		{"max_depth_root", "*.go", nil},
+		{"max_depth_src", "src/*.ts", nil},
+		{"max_depth_two_level", "pkg/*/*.go", nil},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			files, truncFiles, errFiles := sb.walkFiles(tc.pattern, 500, tc.ignore)
+			entries, truncEntries, errEntries := sb.walkEntries(tc.pattern, 500, tc.ignore)
+			if errFiles != nil || errEntries != nil {
+				t.Fatalf("unexpected errors: walkFiles=%v walkEntries=%v", errFiles, errEntries)
+			}
+			if truncFiles != truncEntries {
+				t.Fatalf("truncated mismatch: walkFiles=%v walkEntries=%v", truncFiles, truncEntries)
+			}
+			want := relFromEntries(entries)
+			if !slices.Equal(files, want) {
+				t.Fatalf("walkFiles(%q, ignore=%v) = %v, want %v", tc.pattern, tc.ignore, files, want)
+			}
+			for _, f := range files {
+				if f == "extlink.go" || f == "dangling_ext.go" || f == "dangling_int.go" {
+					t.Fatalf("forbidden symlink %q leaked in walkFiles", f)
+				}
+			}
+		})
+	}
+
+	t.Run("max_files_truncation", func(t *testing.T) {
+		allEntries, allTrunc, err := sb.walkEntries("**/*.go", 500, nil)
+		if err != nil || allTrunc {
+			t.Fatalf("full walkEntries: trunc=%v err=%v", allTrunc, err)
+		}
+		allSet := make(map[string]bool, len(allEntries))
+		for _, e := range allEntries {
+			allSet[e.rel] = true
+		}
+
+		const capLimit = 3
+		files, truncated, err := sb.walkFiles("**/*.go", capLimit, nil)
+		if err != nil {
+			t.Fatalf("walkFiles truncation error: %v", err)
+		}
+		if !truncated {
+			t.Fatalf("expected truncated=true for maxFiles=%d", capLimit)
+		}
+		if len(files) != capLimit {
+			t.Fatalf("expected %d files, got %d (%v)", capLimit, len(files), files)
+		}
+		for i, f := range files {
+			if !allSet[f] {
+				t.Fatalf("truncated result %q not in full valid workspace set", f)
+			}
+			if i > 0 && files[i-1] >= f {
+				t.Fatalf("truncated results not strictly sorted at %d: %q >= %q", i, files[i-1], f)
+			}
+		}
+	})
+}
+
+func TestWalkFiles_NoWorkspaceRootBackingRetention(t *testing.T) {
+	buildTree := func(root string) {
+		for d := range 5 {
+			dir := filepath.Join(root, fmt.Sprintf("pkg%02d", d))
+			mustMkdirAll(t, dir)
+			for i := range 100 {
+				mustWriteFile(t, filepath.Join(dir, fmt.Sprintf("file_%03d.go", i)), "package p\n")
+			}
+		}
+	}
+
+	shortBase := t.TempDir()
+	shortRoot := filepath.Join(shortBase, "w")
+	buildTree(shortRoot)
+	shortReal, err := filepath.EvalSymlinks(shortRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	longBase := t.TempDir()
+	longRoot := filepath.Join(longBase, strings.Repeat("long_workspace_root_prefix/", 10)+"w")
+	buildTree(longRoot)
+	longReal, err := filepath.EvalSymlinks(longRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prefixDelta := len(longReal) - len(shortReal)
+	if prefixDelta < 200 {
+		t.Fatalf("expected at least 200-byte root prefix difference, got %d", prefixDelta)
+	}
+
+	shortSB := &sandbox{ctx: context.Background(), root: shortRoot, realRoot: shortReal}
+	longSB := &sandbox{ctx: context.Background(), root: longRoot, realRoot: longReal}
+
+	shortFiles, _, err := shortSB.walkFiles("**/*.go", 1000, nil)
+	if err != nil || len(shortFiles) != 500 {
+		t.Fatalf("short walkFiles: len=%d err=%v", len(shortFiles), err)
+	}
+	longFiles, _, err := longSB.walkFiles("**/*.go", 1000, nil)
+	if err != nil || len(longFiles) != 500 {
+		t.Fatalf("long walkFiles: len=%d err=%v", len(longFiles), err)
+	}
+	if !slices.Equal(shortFiles, longFiles) {
+		t.Fatalf("short and long root walkFiles returned different relative paths")
+	}
+
+	// Verify no returned relative path aliases the workspace root string backing array.
+	rootStart := uintptr(unsafe.Pointer(unsafe.StringData(longReal)))
+	rootEnd := rootStart + uintptr(len(longReal))
+	for _, rel := range longFiles {
+		ptr := uintptr(unsafe.Pointer(unsafe.StringData(rel)))
+		if ptr >= rootStart && ptr < rootEnd {
+			t.Fatalf("relative path %q shares backing storage with workspace root", rel)
+		}
+	}
+
+	// If walkFiles allocated full absolute paths per regular file (as joinAbsChild +
+	// childRelFromAbs would), a ~270-byte deeper root across 500 files would add
+	// ~135 KB/op. With independent relBuf copies, only the 5 subdirectory tasks grow (~1.5 KB).
+	shortRes := testing.Benchmark(func(b *testing.B) {
+		for range b.N {
+			files, _, err := shortSB.walkFiles("**/*.go", 1000, nil)
+			if err != nil || len(files) != 500 {
+				b.Fatalf("len=%d err=%v", len(files), err)
+			}
+		}
+	})
+	longRes := testing.Benchmark(func(b *testing.B) {
+		for range b.N {
+			files, _, err := longSB.walkFiles("**/*.go", 1000, nil)
+			if err != nil || len(files) != 500 {
+				b.Fatalf("len=%d err=%v", len(files), err)
+			}
+		}
+	})
+	entriesRes := testing.Benchmark(func(b *testing.B) {
+		for range b.N {
+			entries, _, err := longSB.walkEntries("**/*.go", 1000, nil)
+			if err != nil || len(entries) != 500 {
+				b.Fatalf("len=%d err=%v", len(entries), err)
+			}
+		}
+	})
+
+	bytesDelta := longRes.AllocedBytesPerOp() - shortRes.AllocedBytesPerOp()
+	expectedIfRootPinned := int64(500 * prefixDelta)
+	if bytesDelta > expectedIfRootPinned/4 {
+		t.Fatalf("walkFiles bytes/op grew by %d bytes for +%d-byte root across 500 files (short=%d, long=%d); relative paths appear to retain workspace root prefix",
+			bytesDelta, prefixDelta, shortRes.AllocedBytesPerOp(), longRes.AllocedBytesPerOp())
+	}
+	if longRes.AllocedBytesPerOp() >= entriesRes.AllocedBytesPerOp() {
+		t.Fatalf("expected walkFiles (%d B/op) to allocate fewer bytes than walkEntries (%d B/op)",
+			longRes.AllocedBytesPerOp(), entriesRes.AllocedBytesPerOp())
+	}
 }
