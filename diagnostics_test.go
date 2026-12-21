@@ -690,3 +690,211 @@ func TestBoundedBufferRender_ReclaimPastMaxScanBytes(t *testing.T) {
 		t.Fatalf("expected reclaimed highlight late_section.go in output, got:\n%s", out)
 	}
 }
+
+func TestSummarizeOmittedContent_EarlyExitAtSixSections(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString("  1: func earlyDecl() {\n")
+	var sixthOffset int
+	for i := 1; i <= 8; i++ {
+		if i == 6 {
+			sixthOffset = sb.Len()
+		}
+		sb.WriteString(fmt.Sprintf("=== section_%d.go ===\n", i))
+		sb.WriteString(fmt.Sprintf("  %d: func decl_%d() {\n", i+10, i))
+	}
+	sb.WriteString(strings.Repeat("plain line\n", 100))
+
+	state := newOmittedSummaryState()
+	state.scan(sb.String(), 0)
+	if len(state.sections) != 6 {
+		t.Fatalf("expected 6 sections, got %d (%v)", len(state.sections), state.sections)
+	}
+	if state.lastHighlightOffset != sixthOffset {
+		t.Fatalf("expected scan to stop at 6th section offset %d, got lastHighlightOffset=%d", sixthOffset, state.lastHighlightOffset)
+	}
+
+	_, highlights, firstOff := summarizeOmittedContent(sb.String())
+	if firstOff != 0 {
+		t.Fatalf("expected firstHighlightOffset=0, got %d", firstOff)
+	}
+	if len(highlights) != 6 {
+		t.Fatalf("expected 6 highlights, got %d (%v)", len(highlights), highlights)
+	}
+	for i := range 6 {
+		want := fmt.Sprintf("=== section_%d.go ===", i+1)
+		if highlights[i] != want {
+			t.Fatalf("highlights[%d] = %q, want %q", i, highlights[i], want)
+		}
+	}
+}
+
+func TestBoundedBufferRender_ReclaimPastMaxScanBytesWithHighlightsAndStraddling(t *testing.T) {
+	assertMatchesFullRescan := func(t *testing.T, b *boundedBuffer) string {
+		t.Helper()
+		stdout, truncated, total, shown, nextOff, fullText := b.Render()
+		if !truncated || len(stdout) > b.limit {
+			t.Fatalf("unexpected render state: truncated=%v len=%d limit=%d", truncated, len(stdout), b.limit)
+		}
+		tailLen := shown - nextOff
+		wantLines, wantHighlights, _ := summarizeOmittedContent(fullText[nextOff : len(fullText)-tailLen])
+		wantMarker := formatOmittedMarker(total-shown, wantLines, wantHighlights, min(320, b.limit-shown-2))
+		if !strings.Contains(stdout, wantMarker) {
+			t.Fatalf("expected marker %q in stdout:\n%s", wantMarker, stdout)
+		}
+		return stdout
+	}
+
+	t.Run("highlights_before_and_after_max_scan_boundary", func(t *testing.T) {
+		// limit=2000 => tailBudget=400, maxMarkerBytes=320, headBudget=1278.
+		plainLine := strings.Repeat("p", 63) + "\n" // 64 bytes
+		var src strings.Builder
+		for src.Len() < 1278 {
+			src.WriteString(plainLine)
+		}
+		headEnd := len(snapHeadPrefix(src.String(), 1278))
+		// Leave room for reclaimed bytes (~200-260 bytes), then place an early highlight before 256 KiB.
+		for src.Len() < headEnd+512 {
+			src.WriteString(plainLine)
+		}
+		src.WriteString("=== early_omitted.go ===\n")
+		src.WriteString("  42: func earlyOmittedFn() {\n")
+		for src.Len() < headEnd+omittedMaxScanBytes+32 {
+			src.WriteString(plainLine)
+		}
+		src.WriteString("=== late_exposed.go ===\n")
+		src.WriteString(strings.Repeat(plainLine, 30))
+
+		b := &boundedBuffer{limit: 2000}
+		b.WriteString(src.String())
+		stdout := assertMatchesFullRescan(t, b)
+		if !strings.Contains(stdout, "=== early_omitted.go ===") || !strings.Contains(stdout, "=== late_exposed.go ===") {
+			t.Fatalf("expected both early and late highlights in marker:\n%s", stdout)
+		}
+	})
+
+	t.Run("straddling_highlight_line_at_max_scan_bytes_falls_back", func(t *testing.T) {
+		plainLine := strings.Repeat("p", 63) + "\n" // 64 bytes
+		var src strings.Builder
+		for src.Len() < 1278 {
+			src.WriteString(plainLine)
+		}
+		headEnd := len(snapHeadPrefix(src.String(), 1278))
+		// Position "=== straddling_section_complete ===" so that omittedMaxScanBytes cuts right after "=== strad".
+		targetStart := headEnd + omittedMaxScanBytes - len("=== strad")
+		for src.Len()+len(plainLine) <= targetStart {
+			src.WriteString(plainLine)
+		}
+		if pad := targetStart - src.Len(); pad > 0 {
+			src.WriteString(strings.Repeat("x", pad-1) + "\n")
+		}
+		src.WriteString("=== straddling_section_complete ===\n")
+		src.WriteString(strings.Repeat(plainLine, 30))
+
+		b := &boundedBuffer{limit: 2000}
+		b.WriteString(src.String())
+		stdout := assertMatchesFullRescan(t, b)
+		if !strings.Contains(stdout, "=== straddling_section_complete ===") {
+			t.Fatalf("expected full straddling highlight in marker:\n%s", stdout)
+		}
+		if strings.Count(stdout, "=== strad") != 1 {
+			t.Fatalf("expected straddling highlight once without duplicate truncated entry:\n%s", stdout)
+		}
+	})
+
+	t.Run("straddling_split_prefix_caught_by_tail_scan", func(t *testing.T) {
+		plainLine := strings.Repeat("p", 63) + "\n" // 64 bytes
+		var src strings.Builder
+		for src.Len() < 1278 {
+			src.WriteString(plainLine)
+		}
+		headEnd := len(snapHeadPrefix(src.String(), 1278))
+		// Position "func straddledDecl() {" so omittedMaxScanBytes cuts after "fun" (no match in pass 1).
+		targetStart := headEnd + omittedMaxScanBytes - 3
+		for src.Len()+len(plainLine) <= targetStart {
+			src.WriteString(plainLine)
+		}
+		if pad := targetStart - src.Len(); pad > 0 {
+			src.WriteString(strings.Repeat("x", pad-1) + "\n")
+		}
+		src.WriteString("func straddledDecl() {\n")
+		src.WriteString(strings.Repeat(plainLine, 30))
+
+		b := &boundedBuffer{limit: 2000}
+		b.WriteString(src.String())
+		stdout := assertMatchesFullRescan(t, b)
+		if !strings.Contains(stdout, "func straddledDecl()") {
+			t.Fatalf("expected straddledDecl in marker:\n%s", stdout)
+		}
+	})
+
+	t.Run("no_newline_within_max_scan_bytes_falls_back", func(t *testing.T) {
+		plainLine := strings.Repeat("p", 63) + "\n" // 64 bytes
+		var src strings.Builder
+		for src.Len() < 1278 {
+			src.WriteString(plainLine)
+		}
+		// Single >256 KiB line with no newline inside omittedMaxScanBytes.
+		src.WriteString(strings.Repeat("q", omittedMaxScanBytes+128) + "\n")
+		src.WriteString("=== after_huge_line.go ===\n")
+		src.WriteString(strings.Repeat(plainLine, 30))
+
+		b := &boundedBuffer{limit: 2000}
+		b.WriteString(src.String())
+		assertMatchesFullRescan(t, b)
+	})
+}
+
+func TestSummarizeOmittedContent_LineNumberedAndFastDispatch(t *testing.T) {
+	t.Run("line_number_bounds_and_non_digits", func(t *testing.T) {
+		input := strings.Join([]string{
+			"  1: func oneDigit() {",
+			"1234567: type SevenDigits struct {",
+			"12345678: func eightDigitsIgnored() {",
+			"12a: func nonDigitIgnored() {",
+			"123:func missingSpaceIgnored() {",
+			"  42:    ",
+			"func   ",
+			"===   ",
+			"---   ",
+			"--- a/ignored.go",
+			"--- /dev/null",
+		}, "\n") + "\n"
+
+		_, highlights, _ := summarizeOmittedContent(input)
+		want := []string{"func oneDigit()", "type SevenDigits struct"}
+		if len(highlights) != len(want) {
+			t.Fatalf("got highlights %v, want %v", highlights, want)
+		}
+		for i := range want {
+			if highlights[i] != want[i] {
+				t.Fatalf("highlights[%d] = %q, want %q", i, highlights[i], want[i])
+			}
+		}
+	})
+
+	t.Run("all_declaration_and_section_prefixes_and_unicode_space", func(t *testing.T) {
+		cases := []struct {
+			line string
+			want string
+		}{
+			{"\u00a0=== unicode_sec ===", "=== unicode_sec ==="},
+			{"diff --git a/a.go b/a.go", "diff --git a/a.go b/a.go"},
+			{"--- custom header", "--- custom header"},
+			{"\u3000func goFn() {", "func goFn()"},
+			{"  9: type GoType struct {", "type GoType struct"},
+			{"  10: class PyClass:", "class PyClass:"},
+			{"  11: function jsFn() {", "function jsFn()"},
+			{"  12: export function tsFn() {", "export function tsFn()"},
+			{"  13: export class TsClass {", "export class TsClass"},
+			{"  14: def py_fn():", "def py_fn():"},
+			{"  15: pub fn rs_fn() {", "pub fn rs_fn()"},
+			{"  16: .method smaliMethod()", ".method smaliMethod()"},
+		}
+		for _, tc := range cases {
+			_, highlights, _ := summarizeOmittedContent(tc.line + "\n")
+			if len(highlights) != 1 || highlights[0] != tc.want {
+				t.Fatalf("line %q: got %v, want [%q]", tc.line, highlights, tc.want)
+			}
+		}
+	})
+}

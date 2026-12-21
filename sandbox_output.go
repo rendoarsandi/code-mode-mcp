@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -175,110 +176,216 @@ func (b *boundedBuffer) TotalBytes() int {
 
 const omittedMaxScanBytes = 256 * 1024
 
-func summarizeOmittedContent(omitted string) (int, []string, int) {
-	if omitted == "" {
-		return 0, nil, -1
-	}
-	scan := omitted
-	if len(scan) > omittedMaxScanBytes {
-		scan = scan[:omittedMaxScanBytes]
-	}
-	lines := strings.Count(omitted, "\n")
-	if !strings.HasSuffix(omitted, "\n") {
-		lines++
-	}
+type omittedSummaryState struct {
+	sections             []string
+	decls                []string
+	seen                 map[string]struct{}
+	firstHighlightOffset int
+	lastHighlightOffset  int
+}
 
-	var sections []string
-	var decls []string
-	firstHighlightOffset := -1
-	seen := make(map[string]struct{}, 12)
-	addUnique := func(dst *[]string, limit int, item string, lineStart int) {
-		if len(*dst) >= limit {
-			return
+func newOmittedSummaryState() omittedSummaryState {
+	return omittedSummaryState{
+		firstHighlightOffset: -1,
+		lastHighlightOffset:  -1,
+	}
+}
+
+func (s *omittedSummaryState) addUnique(dst *[]string, limit int, item string, lineStart int) {
+	if len(*dst) >= limit {
+		return
+	}
+	item = strings.TrimSpace(item)
+	if item == "" {
+		return
+	}
+	if len(item) > 64 {
+		item = strings.TrimSpace(trimUTF8Prefix(item, 61)) + "..."
+	}
+	if s.seen == nil {
+		s.seen = make(map[string]struct{}, 12)
+	}
+	if _, dup := s.seen[item]; dup {
+		return
+	}
+	s.seen[item] = struct{}{}
+	*dst = append(*dst, item)
+	if s.firstHighlightOffset < 0 {
+		s.firstHighlightOffset = lineStart
+	}
+	if lineStart > s.lastHighlightOffset {
+		s.lastHighlightOffset = lineStart
+	}
+}
+
+func trimLeadingSpace(s string) string {
+	i := 0
+	for i < len(s) {
+		c := s[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f' {
+			i++
+			continue
 		}
-		item = strings.TrimSpace(item)
-		if item == "" {
-			return
+		if c >= utf8.RuneSelf {
+			return strings.TrimLeftFunc(s[i:], unicode.IsSpace)
 		}
-		if len(item) > 64 {
-			item = strings.TrimSpace(trimUTF8Prefix(item, 61)) + "..."
+		break
+	}
+	return s[i:]
+}
+
+func matchDeclPrefix(cand string) int {
+	switch cand[0] {
+	case 'f':
+		if strings.HasPrefix(cand, "func ") {
+			return 5
 		}
-		if _, dup := seen[item]; dup {
-			return
+		if strings.HasPrefix(cand, "function ") {
+			return 9
 		}
-		seen[item] = struct{}{}
-		*dst = append(*dst, item)
-		if firstHighlightOffset < 0 {
-			firstHighlightOffset = lineStart
+	case 't':
+		if strings.HasPrefix(cand, "type ") {
+			return 5
+		}
+	case 'c':
+		if strings.HasPrefix(cand, "class ") {
+			return 6
+		}
+	case 'e':
+		if strings.HasPrefix(cand, "export function ") {
+			return 16
+		}
+		if strings.HasPrefix(cand, "export class ") {
+			return 13
+		}
+	case 'd':
+		if strings.HasPrefix(cand, "def ") {
+			return 4
+		}
+	case 'p':
+		if strings.HasPrefix(cand, "pub fn ") {
+			return 7
+		}
+	case '.':
+		if strings.HasPrefix(cand, ".method ") {
+			return 8
 		}
 	}
+	return 0
+}
 
-	offset := 0
-	for len(scan) > 0 {
+func (s *omittedSummaryState) scan(chunk string, baseOffset int) {
+	if len(s.sections) >= 6 || chunk == "" {
+		return
+	}
+	offset := baseOffset
+	for len(chunk) > 0 {
 		lineStart := offset
 		var line string
-		if nl := strings.IndexByte(scan, '\n'); nl >= 0 {
-			line = scan[:nl]
-			scan = scan[nl+1:]
+		if nl := strings.IndexByte(chunk, '\n'); nl >= 0 {
+			line = chunk[:nl]
+			chunk = chunk[nl+1:]
 			offset += nl + 1
 		} else {
-			line = scan
-			scan = ""
+			line = chunk
+			chunk = ""
 			offset += len(line)
 		}
-		trimmed := strings.TrimSpace(line)
+		trimmed := trimLeadingSpace(line)
 		if trimmed == "" {
 			continue
 		}
-		if strings.HasPrefix(trimmed, "=== ") || strings.HasPrefix(trimmed, "diff --git ") {
-			addUnique(&sections, 6, trimmed, lineStart)
-			continue
+		switch trimmed[0] {
+		case '=':
+			if strings.HasPrefix(trimmed, "=== ") && trimLeadingSpace(trimmed[4:]) != "" {
+				s.addUnique(&s.sections, 6, trimmed, lineStart)
+				if len(s.sections) >= 6 {
+					return
+				}
+				continue
+			}
+		case 'd':
+			if strings.HasPrefix(trimmed, "diff --git ") && trimLeadingSpace(trimmed[11:]) != "" {
+				s.addUnique(&s.sections, 6, trimmed, lineStart)
+				if len(s.sections) >= 6 {
+					return
+				}
+				continue
+			}
+		case '-':
+			if strings.HasPrefix(trimmed, "--- ") && !strings.HasPrefix(trimmed, "--- a/") && !strings.HasPrefix(trimmed, "--- /dev/null") && trimLeadingSpace(trimmed[4:]) != "" {
+				s.addUnique(&s.sections, 6, trimmed, lineStart)
+				if len(s.sections) >= 6 {
+					return
+				}
+				continue
+			}
 		}
-		if strings.HasPrefix(trimmed, "--- ") && !strings.HasPrefix(trimmed, "--- a/") && !strings.HasPrefix(trimmed, "--- /dev/null") {
-			addUnique(&sections, 6, trimmed, lineStart)
-			continue
-		}
-		if len(sections) < 4 && len(decls) < 4 {
+		if len(s.sections) < 4 && len(s.decls) < 4 {
 			// Strip optional 1-based line number prefix like "  210: "
 			cand := trimmed
-			if colon := strings.Index(cand, ": "); colon > 0 && colon <= 7 {
-				allDigits := true
-				for i := range colon {
-					if cand[i] < '0' || cand[i] > '9' {
-						allDigits = false
-						break
+			if cand[0] >= '0' && cand[0] <= '9' {
+				i := 1
+				limit := min(len(cand), 8)
+				for i < limit && cand[i] >= '0' && cand[i] <= '9' {
+					i++
+				}
+				if i <= 7 && i+1 < len(cand) && cand[i] == ':' && cand[i+1] == ' ' {
+					cand = trimLeadingSpace(cand[i+2:])
+					if cand == "" {
+						continue
 					}
 				}
-				if allDigits {
-					cand = strings.TrimSpace(cand[colon+2:])
-				}
 			}
-			if strings.HasPrefix(cand, "func ") ||
-				strings.HasPrefix(cand, "type ") ||
-				strings.HasPrefix(cand, "class ") ||
-				strings.HasPrefix(cand, "function ") ||
-				strings.HasPrefix(cand, "export function ") ||
-				strings.HasPrefix(cand, "export class ") ||
-				strings.HasPrefix(cand, "def ") ||
-				strings.HasPrefix(cand, "pub fn ") ||
-				strings.HasPrefix(cand, ".method ") {
-				if idx := strings.IndexAny(cand, "{"); idx > 0 {
+			if prefixLen := matchDeclPrefix(cand); prefixLen > 0 && trimLeadingSpace(cand[prefixLen:]) != "" {
+				if idx := strings.IndexByte(cand, '{'); idx > 0 {
 					cand = strings.TrimSpace(cand[:idx])
 				}
-				addUnique(&decls, 4, cand, lineStart)
+				s.addUnique(&s.decls, 4, cand, lineStart)
 			}
 		}
 	}
+}
 
-	highlights := make([]string, 0, 6)
-	highlights = append(highlights, sections...)
-	for _, d := range decls {
+func (s *omittedSummaryState) highlights() []string {
+	total := len(s.sections) + len(s.decls)
+	if total == 0 {
+		return nil
+	}
+	highlights := make([]string, 0, min(total, 6))
+	highlights = append(highlights, s.sections...)
+	for _, d := range s.decls {
 		if len(highlights) >= 6 {
 			break
 		}
 		highlights = append(highlights, d)
 	}
-	return lines, highlights, firstHighlightOffset
+	return highlights
+}
+
+func countOmittedLines(omitted string) int {
+	if omitted == "" {
+		return 0
+	}
+	lines := strings.Count(omitted, "\n")
+	if !strings.HasSuffix(omitted, "\n") {
+		lines++
+	}
+	return lines
+}
+
+func summarizeOmittedContent(omitted string) (int, []string, int) {
+	if omitted == "" {
+		return 0, nil, -1
+	}
+	lines := countOmittedLines(omitted)
+	state := newOmittedSummaryState()
+	scan := omitted
+	if len(scan) > omittedMaxScanBytes {
+		scan = scan[:omittedMaxScanBytes]
+	}
+	state.scan(scan, 0)
+	return lines, state.highlights(), state.firstHighlightOffset
 }
 
 func formatOmittedMarker(omittedBytes int, omittedLines int, highlights []string, maxMarkerBytes int) string {
@@ -372,12 +479,18 @@ func (b *boundedBuffer) Render() (stdout string, truncated bool, totalBytes int,
 	omitted := max(totalBytes-len(head)-len(tail), 0)
 	omittedLines := 0
 	var highlights []string
-	firstHighlightOffset := -1
-	origOmittedLen := 0
+	var summaryState omittedSummaryState
+	var origOmitted string
 	if !b.fullOverflow && len(head) < len(fullStr)-len(tail) {
-		omittedSlice := fullStr[len(head) : len(fullStr)-len(tail)]
-		origOmittedLen = len(omittedSlice)
-		omittedLines, highlights, firstHighlightOffset = summarizeOmittedContent(omittedSlice)
+		origOmitted = fullStr[len(head) : len(fullStr)-len(tail)]
+		omittedLines = countOmittedLines(origOmitted)
+		summaryState = newOmittedSummaryState()
+		scan := origOmitted
+		if len(scan) > omittedMaxScanBytes {
+			scan = scan[:omittedMaxScanBytes]
+		}
+		summaryState.scan(scan, 0)
+		highlights = summaryState.highlights()
 	}
 	marker := formatOmittedMarker(omitted, omittedLines, highlights, maxMarkerBytes)
 
@@ -388,9 +501,27 @@ func (b *boundedBuffer) Render() (stdout string, truncated bool, totalBytes int,
 			reclaimed := fullStr[len(head):len(biggerHead)]
 			head = biggerHead
 			omitted = max(totalBytes-len(head)-len(tail), 0)
-			if origOmittedLen <= omittedMaxScanBytes && strings.HasSuffix(reclaimed, "\n") && (firstHighlightOffset < 0 || firstHighlightOffset >= len(reclaimed)) {
-				omittedLines -= strings.Count(reclaimed, "\n")
-			} else {
+			reused := false
+			if strings.HasSuffix(reclaimed, "\n") && (summaryState.firstHighlightOffset < 0 || summaryState.firstHighlightOffset >= len(reclaimed)) {
+				if len(origOmitted) <= omittedMaxScanBytes {
+					omittedLines -= strings.Count(reclaimed, "\n")
+					reused = true
+				} else if lastNL := strings.LastIndexByte(origOmitted[:omittedMaxScanBytes], '\n'); lastNL >= 0 {
+					tailStart := lastNL + 1
+					if tailStart >= len(reclaimed) && summaryState.lastHighlightOffset < tailStart {
+						omittedLines -= strings.Count(reclaimed, "\n")
+						if len(summaryState.sections) < 6 {
+							tailEnd := min(len(origOmitted), len(reclaimed)+omittedMaxScanBytes)
+							if tailEnd > tailStart {
+								summaryState.scan(origOmitted[tailStart:tailEnd], tailStart)
+								highlights = summaryState.highlights()
+							}
+						}
+						reused = true
+					}
+				}
+			}
+			if !reused {
 				omittedSlice := fullStr[len(head) : len(fullStr)-len(tail)]
 				omittedLines, highlights, _ = summarizeOmittedContent(omittedSlice)
 			}
