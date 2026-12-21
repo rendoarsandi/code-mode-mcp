@@ -335,6 +335,69 @@ func TestRelWithinRootAndIsWithinRoot(t *testing.T) {
 			wantRel: "",
 			wantOK:  false,
 		},
+		{
+			name:    "filesystem root equal to itself",
+			root:    string(filepath.Separator),
+			target:  string(filepath.Separator),
+			wantRel: ".",
+			wantOK:  true,
+		},
+		{
+			name:    "filesystem root with direct child",
+			root:    string(filepath.Separator),
+			target:  filepath.Join(string(filepath.Separator), "workspace"),
+			wantRel: "workspace",
+			wantOK:  true,
+		},
+		{
+			name:    "filesystem root with nested child",
+			root:    string(filepath.Separator),
+			target:  filepath.Join(string(filepath.Separator), "workspace", "project", "main.go"),
+			wantRel: filepath.Join("workspace", "project", "main.go"),
+			wantOK:  true,
+		},
+		{
+			name:    "filesystem root with double-dot prefixed filename",
+			root:    string(filepath.Separator),
+			target:  filepath.Join(string(filepath.Separator), "..env.local"),
+			wantRel: "..env.local",
+			wantOK:  true,
+		},
+		{
+			name:    "root with trailing slash",
+			root:    root + string(filepath.Separator),
+			target:  filepath.Join(root, "sub", "file.go"),
+			wantRel: filepath.Join("sub", "file.go"),
+			wantOK:  true,
+		},
+		{
+			name:    "target with trailing slash",
+			root:    root,
+			target:  filepath.Join(root, "sub") + string(filepath.Separator),
+			wantRel: "sub",
+			wantOK:  true,
+		},
+		{
+			name:    "unclean target staying inside root",
+			root:    root,
+			target:  root + string(filepath.Separator) + "a" + string(filepath.Separator) + ".." + string(filepath.Separator) + "b" + string(filepath.Separator) + "." + string(filepath.Separator) + "c.go",
+			wantRel: filepath.Join("b", "c.go"),
+			wantOK:  true,
+		},
+		{
+			name:    "unclean target escaping root via dot-dot",
+			root:    root,
+			target:  root + string(filepath.Separator) + ".." + string(filepath.Separator) + "project2" + string(filepath.Separator) + "x.go",
+			wantRel: "",
+			wantOK:  false,
+		},
+		{
+			name:    "unclean target with repeated slashes",
+			root:    root,
+			target:  root + string(filepath.Separator) + string(filepath.Separator) + "a" + string(filepath.Separator) + string(filepath.Separator) + "b.go",
+			wantRel: filepath.Join("a", "b.go"),
+			wantOK:  true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -370,8 +433,9 @@ func TestResolveCanonicalPathWithCacheMatchesUncached(t *testing.T) {
 
 	file1 := filepath.Join(nested, "f1.txt")
 	file2 := filepath.Join(nested, "f2.txt")
+	dotDotFile := filepath.Join(nested, "..env.local")
 	outsideFile := filepath.Join(outside, "secret.txt")
-	for _, f := range []string{file1, file2, outsideFile} {
+	for _, f := range []string{file1, file2, dotDotFile, outsideFile} {
 		if err := os.WriteFile(f, []byte("ok"), 0o644); err != nil {
 			t.Fatalf("WriteFile(%q): %v", f, err)
 		}
@@ -436,6 +500,12 @@ func TestResolveCanonicalPathWithCacheMatchesUncached(t *testing.T) {
 		{"symlink loop", loop1, true},
 		{"symlink loop with suffix", filepath.Join(loop1, "sub", "file.txt"), true},
 		{"not a dir through regular file", filepath.Join(file1, "child.txt"), true},
+		{"double-dot prefixed filename", dotDotFile, false},
+		{"unclean target with trailing slash", nested + string(filepath.Separator), false},
+		{"unclean target with repeated slashes and dot segments", ws + "//a/./b//c/f1.txt", false},
+		{"unclean target with dot-dot staying inside", nested + string(filepath.Separator) + ".." + string(filepath.Separator) + "c" + string(filepath.Separator) + "f2.txt", false},
+		{"unclean target escaping via symlink", ws + string(filepath.Separator) + "a" + string(filepath.Separator) + "." + string(filepath.Separator) + "escape_dir" + string(filepath.Separator) + "secret.txt", false},
+		{"filesystem root target", string(filepath.Separator), false},
 	}
 
 	for _, tc := range targets {
@@ -539,5 +609,87 @@ func TestCanonicalDirCacheBoundsInvalidationAndDisable(t *testing.T) {
 	}
 	if c2.Len() != 0 {
 		t.Fatalf("expected disabled cache to remain empty, got len=%d", c2.Len())
+	}
+}
+
+func TestCleanPathHelpers(t *testing.T) {
+	if filepath.Separator != '/' {
+		t.Skip("POSIX clean-path helper tests require '/' separator")
+	}
+
+	cleanCases := []struct {
+		path string
+		want bool
+	}{
+		{"/", true},
+		{"/a", true},
+		{"/workspace/project/main.go", true},
+		{"/workspace/..env.local", true},
+		{"/workspace/.git/HEAD", true},
+		{"/workspace/...", true},
+		{"", false},
+		{"relative/path", false},
+		{"//", false},
+		{"/a/", false},
+		{"/a//b", false},
+		{"/.", false},
+		{"/..", false},
+		{"/a/./b", false},
+		{"/a/../b", false},
+		{"/a/.", false},
+		{"/a/..", false},
+	}
+	for _, tc := range cleanCases {
+		if got := isCleanAbsPath(tc.path); got != tc.want {
+			t.Errorf("isCleanAbsPath(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+		if tc.want && (!filepath.IsAbs(tc.path) || filepath.Clean(tc.path) != tc.path) {
+			t.Errorf("isCleanAbsPath(%q) returned true, but filepath.Clean = %q", tc.path, filepath.Clean(tc.path))
+		}
+	}
+
+	splitCases := []struct {
+		path       string
+		wantParent string
+		wantLeaf   string
+		wantOK     bool
+	}{
+		{"/a", "/", "a", true},
+		{"/a/b/c.txt", "/a/b", "c.txt", true},
+		{"/workspace/..env.local", "/workspace", "..env.local", true},
+		{"/", "", "", false},
+		{"", "", "", false},
+		{"/a/", "", "", false},
+		{"relative/path", "", "", false},
+	}
+	for _, tc := range splitCases {
+		parent, leaf, ok := splitCleanAbs(tc.path)
+		if ok != tc.wantOK || parent != tc.wantParent || leaf != tc.wantLeaf {
+			t.Errorf("splitCleanAbs(%q) = (%q, %q, %v), want (%q, %q, %v)",
+				tc.path, parent, leaf, ok, tc.wantParent, tc.wantLeaf, tc.wantOK)
+		}
+	}
+
+	joinCases := []struct {
+		dir   string
+		child string
+	}{
+		{"/", "a"},
+		{"/", "..env.local"},
+		{"/workspace/project", "main.go"},
+		{"/workspace/project", "..env.local"},
+		{"/workspace/project/", "main.go"},
+		{"/workspace/project", "."},
+		{"/workspace/project", ".."},
+		{"/workspace/project", "sub/file.go"},
+		{"/workspace/project", ""},
+		{"relative", "child"},
+	}
+	for _, tc := range joinCases {
+		got := joinCleanChild(tc.dir, tc.child)
+		want := filepath.Join(tc.dir, tc.child)
+		if got != want {
+			t.Errorf("joinCleanChild(%q, %q) = %q, want %q", tc.dir, tc.child, got, want)
+		}
 	}
 }

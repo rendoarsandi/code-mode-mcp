@@ -115,11 +115,15 @@ func (c *CanonicalDirCache) lookupDeepestAncestor(dir string) (string, string, [
 			}
 			return cur, canon, revSuffix, true
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", "", nil, false
+		parent, base, ok := splitCleanAbs(cur)
+		if !ok {
+			parent = filepath.Dir(cur)
+			if parent == cur {
+				return "", "", nil, false
+			}
+			base = filepath.Base(cur)
 		}
-		revSuffix = append(revSuffix, filepath.Base(cur))
+		revSuffix = append(revSuffix, base)
 		cur = parent
 	}
 }
@@ -232,16 +236,28 @@ func ResolveCanonicalPathWithCache(realRoot, target string, cache *CanonicalDirC
 	if cache == nil || cache.IsDisabled() || realRoot == "" {
 		return ResolveCanonicalPath(target)
 	}
-	cleanRoot := filepath.Clean(realRoot)
-	cleanTarget := filepath.Clean(target)
-	if !filepath.IsAbs(cleanRoot) || !filepath.IsAbs(cleanTarget) {
-		return ResolveCanonicalPath(target)
+	cleanRoot := realRoot
+	if !isCleanAbsPath(cleanRoot) {
+		cleanRoot = filepath.Clean(realRoot)
+		if !filepath.IsAbs(cleanRoot) {
+			return ResolveCanonicalPath(target)
+		}
 	}
-	parentDir := filepath.Dir(cleanTarget)
-	if parentDir == cleanTarget {
-		return ResolveCanonicalPath(target)
+	cleanTarget := target
+	if !isCleanAbsPath(cleanTarget) {
+		cleanTarget = filepath.Clean(target)
+		if !filepath.IsAbs(cleanTarget) {
+			return ResolveCanonicalPath(target)
+		}
 	}
-	leaf := filepath.Base(cleanTarget)
+	parentDir, leaf, ok := splitCleanAbs(cleanTarget)
+	if !ok {
+		parentDir = filepath.Dir(cleanTarget)
+		if parentDir == cleanTarget {
+			return ResolveCanonicalPath(target)
+		}
+		leaf = filepath.Base(cleanTarget)
+	}
 
 	logicalCur, canonCur, parentSegs, hit := cache.lookupDeepestAncestor(parentDir)
 	var pending []dirCacheEntry
@@ -289,7 +305,10 @@ func ResolveCanonicalPathWithCache(realRoot, target string, cache *CanonicalDirC
 
 	// Fast path: parentDir itself was cached, so only the leaf segment needs inspection.
 	if len(parentSegs) == 0 {
-		nextCanon := filepath.Join(canonCur, leaf)
+		nextCanon := cleanTarget
+		if canonCur != parentDir {
+			nextCanon = joinCleanChild(canonCur, leaf)
+		}
 		fi, err := os.Lstat(nextCanon)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
@@ -319,8 +338,11 @@ func ResolveCanonicalPathWithCache(realRoot, target string, cache *CanonicalDirC
 
 	for i, seg := range segs {
 		isLeaf := i == len(segs)-1
-		nextCanon := filepath.Join(canonCur, seg)
-		nextLogical := filepath.Join(logicalCur, seg)
+		nextLogical := joinCleanChild(logicalCur, seg)
+		nextCanon := nextLogical
+		if canonCur != logicalCur {
+			nextCanon = joinCleanChild(canonCur, seg)
+		}
 
 		fi, err := os.Lstat(nextCanon)
 		if err != nil {
@@ -329,7 +351,7 @@ func ResolveCanonicalPathWithCache(realRoot, target string, cache *CanonicalDirC
 				rem := make([]string, 0, 1+len(segs)-i)
 				rem = append(rem, canonCur)
 				rem = append(rem, segs[i:]...)
-				return filepath.Clean(filepath.Join(rem...)), nil
+				return filepath.Join(rem...), nil
 			}
 			cache.putBatch(pending)
 			return "", err
@@ -370,12 +392,90 @@ func ResolveCanonicalPathWithCache(realRoot, target string, cache *CanonicalDirC
 	return canonCur, nil
 }
 
+// isCleanAbsPath reports whether p is an already-clean POSIX absolute path
+// (filepath.IsAbs(p) && filepath.Clean(p) == p) on POSIX platforms.
+func isCleanAbsPath(p string) bool {
+	if filepath.Separator != '/' || len(p) == 0 || p[0] != '/' {
+		return false
+	}
+	if len(p) == 1 {
+		return true
+	}
+	if p[len(p)-1] == '/' {
+		return false
+	}
+	segStart := 1
+	for i := 1; i <= len(p); i++ {
+		if i == len(p) || p[i] == '/' {
+			segLen := i - segStart
+			if segLen == 0 {
+				return false
+			}
+			if segLen == 1 && p[segStart] == '.' {
+				return false
+			}
+			if segLen == 2 && p[segStart] == '.' && p[segStart+1] == '.' {
+				return false
+			}
+			segStart = i + 1
+		}
+	}
+	return true
+}
+
+// splitCleanAbs splits a clean non-root POSIX absolute path into its parent
+// directory and leaf segment without allocating. It returns ok=false for "/",
+// non-POSIX separators, or malformed inputs so callers can fall back to
+// filepath.Dir and filepath.Base.
+func splitCleanAbs(p string) (parent, leaf string, ok bool) {
+	if filepath.Separator != '/' || len(p) <= 1 || p[0] != '/' || p[len(p)-1] == '/' {
+		return "", "", false
+	}
+	idx := strings.LastIndexByte(p, '/')
+	if idx < 0 {
+		return "", "", false
+	}
+	if idx == 0 {
+		return "/", p[1:], true
+	}
+	return p[:idx], p[idx+1:], true
+}
+
+// joinCleanChild joins a clean POSIX absolute directory with a single clean
+// child segment without filepath.Join/Clean overhead. It falls back to
+// filepath.Join for non-POSIX separators, empty inputs, or non-clean segments.
+func joinCleanChild(dir, child string) string {
+	if filepath.Separator == '/' && len(dir) > 0 && dir[0] == '/' &&
+		len(child) > 0 && child != "." && child != ".." &&
+		strings.IndexByte(child, '/') < 0 {
+		if dir == "/" {
+			return "/" + child
+		}
+		if dir[len(dir)-1] != '/' {
+			return dir + "/" + child
+		}
+	}
+	return filepath.Join(dir, child)
+}
+
 // RelWithinRoot computes the path of target relative to root and reports
 // whether target is contained within root (including root itself). It fails
 // closed on filepath.Rel errors and rejects ".." or "../"-prefixed relative
 // paths while allowing legitimate filenames starting with ".." (such as
 // "..env.local").
 func RelWithinRoot(root, target string) (string, bool) {
+	if isCleanAbsPath(root) && isCleanAbsPath(target) {
+		if target == root {
+			return ".", true
+		}
+		if root == "/" {
+			return target[1:], true
+		}
+		if len(target) > len(root) && target[len(root)] == '/' && strings.HasPrefix(target, root) {
+			return target[len(root)+1:], true
+		}
+		return "", false
+	}
 	rel, err := filepath.Rel(root, target)
 	if err != nil {
 		return "", false
