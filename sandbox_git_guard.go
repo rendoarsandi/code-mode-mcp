@@ -59,9 +59,18 @@ func (s *sandbox) scanWorkspaceCommonDirs(boundaryRoot string) workspaceCommonDi
 	if scanRoot == "" {
 		return workspaceCommonDirCache{}
 	}
-	canonRoot, err := safepath.ResolveCanonicalPath(scanRoot)
-	if err != nil {
-		return workspaceCommonDirCache{root: filepath.Clean(scanRoot), truncated: true}
+	var (
+		canonRoot string
+		err       error
+	)
+	if gb := s.gitBoundaryRoot(); gb != "" && filepath.Clean(scanRoot) == filepath.Clean(gb) {
+		canonRoot = s.canonicalGitBoundaryRoot()
+	}
+	if canonRoot == "" {
+		canonRoot, err = safepath.ResolveCanonicalPath(scanRoot)
+		if err != nil {
+			return workspaceCommonDirCache{root: filepath.Clean(scanRoot), truncated: true}
+		}
 	}
 	if s.workspaceCommonDirs != nil && s.workspaceCommonDirs.root == canonRoot {
 		return *s.workspaceCommonDirs
@@ -268,6 +277,49 @@ func (s *sandbox) indexCommittedPathWithHint(path string, knownRegular bool) {
 		s.workspaceCommonDirs = nil
 		s.invalidateGlobalWorkspaceCommonDirCache(dir)
 	}
+	if s.commonDirEntriesDiskCache != nil && (isSymlink || pathTouchesGitCommonEntry(cp)) {
+		s.commonDirEntriesDiskCache = nil
+	}
+}
+
+func pathTouchesGitCommonEntry(cp string) bool {
+	base := filepath.Base(cp)
+	if strings.EqualFold(base, "config") ||
+		strings.EqualFold(base, "objects") ||
+		strings.EqualFold(base, "refs") ||
+		strings.EqualFold(base, "reftable") {
+		return true
+	}
+	for cur := filepath.Dir(cp); ; {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		seg := filepath.Base(cur)
+		if strings.EqualFold(seg, "objects") ||
+			strings.EqualFold(seg, "refs") ||
+			strings.EqualFold(seg, "reftable") {
+			return true
+		}
+		cur = parent
+	}
+}
+
+func (s *sandbox) dirHasGitCommonEntriesOnDiskCached(cleanDir string) bool {
+	if s.committedDataDisabled {
+		return dirHasGitCommonEntriesOnDisk(cleanDir)
+	}
+	if s.commonDirEntriesDiskCache != nil {
+		if cached, hit := s.commonDirEntriesDiskCache[cleanDir]; hit {
+			return cached
+		}
+	}
+	res := dirHasGitCommonEntriesOnDisk(cleanDir)
+	if s.commonDirEntriesDiskCache == nil {
+		s.commonDirEntriesDiskCache = make(map[string]bool)
+	}
+	s.commonDirEntriesDiskCache[cleanDir] = res
+	return res
 }
 
 func dirHasGitCommonEntriesOnDisk(dir string) bool {
@@ -505,13 +557,34 @@ func (s *sandbox) hasGitCommonDirLayoutOnDiskOrStaged(cleanDir, canonCleanDir st
 
 func (s *sandbox) isReferencedGitCommonDirWrite(dir, target, boundaryRoot string, isSens bool, pendingData []byte) bool {
 	cleanDir := filepath.Clean(dir)
-	canonCleanDir, err := safepath.ResolveCanonicalPath(cleanDir)
-	if err != nil {
-		canonCleanDir = cleanDir
+	var (
+		canonCleanDir string
+		canonResolved bool
+	)
+	resolveCanonCleanDir := func() string {
+		if canonResolved {
+			return canonCleanDir
+		}
+		canonResolved = true
+		var (
+			resolved string
+			err      error
+		)
+		if s.realRoot != "" {
+			resolved, err = safepath.ResolveCanonicalPathWithCache(s.realRoot, cleanDir, &s.dirCache)
+		} else {
+			resolved, err = safepath.ResolveCanonicalPath(cleanDir)
+		}
+		if err != nil {
+			canonCleanDir = cleanDir
+		} else {
+			canonCleanDir = resolved
+		}
+		return canonCleanDir
 	}
 	checkCandidateGitDir := func(candGitDir string) bool {
 		for _, cd := range s.resolveGitCommonDirsForTarget(candGitDir, target, pendingData) {
-			if (cd == cleanDir || cd == canonCleanDir) && s.isBareGitLayoutForTarget(candGitDir, cleanDir, target) {
+			if (cd == cleanDir || cd == resolveCanonCleanDir()) && s.isBareGitLayoutForTarget(candGitDir, cleanDir, target) {
 				return true
 			}
 		}
@@ -528,9 +601,11 @@ func (s *sandbox) isReferencedGitCommonDirWrite(dir, target, boundaryRoot string
 		}
 	}
 
-	canBeCommonDir := s.hasStagedGitCommonEntries(cleanDir, target) || dirHasGitCommonEntriesOnDisk(cleanDir)
-	if !canBeCommonDir && canonCleanDir != cleanDir {
-		canBeCommonDir = s.hasStagedGitCommonEntries(canonCleanDir, target) || dirHasGitCommonEntriesOnDisk(canonCleanDir)
+	canBeCommonDir := s.hasStagedGitCommonEntries(cleanDir, target) || s.dirHasGitCommonEntriesOnDiskCached(cleanDir)
+	if !canBeCommonDir && len(s.stagedOrCommittedLayout) > 0 {
+		if canon := resolveCanonCleanDir(); canon != cleanDir {
+			canBeCommonDir = s.hasStagedGitCommonEntries(canon, target) || s.dirHasGitCommonEntriesOnDiskCached(canon)
+		}
 	}
 	if !canBeCommonDir {
 		return false
@@ -538,7 +613,7 @@ func (s *sandbox) isReferencedGitCommonDirWrite(dir, target, boundaryRoot string
 
 	scan := s.scanWorkspaceCommonDirs(boundaryRoot)
 	for _, candGitDir := range scan.gitDirs {
-		if candGitDir == cleanDir || candGitDir == canonCleanDir {
+		if candGitDir == cleanDir || candGitDir == resolveCanonCleanDir() {
 			continue
 		}
 		if checkCandidateGitDir(candGitDir) {
@@ -546,9 +621,27 @@ func (s *sandbox) isReferencedGitCommonDirWrite(dir, target, boundaryRoot string
 		}
 	}
 	if scan.truncated && isSens {
-		return s.hasGitCommonDirLayoutOnDiskOrStaged(cleanDir, canonCleanDir)
+		canon := cleanDir
+		if len(s.stagedOrCommittedLayout) > 0 {
+			canon = resolveCanonCleanDir()
+		}
+		return s.hasGitCommonDirLayoutOnDiskOrStaged(cleanDir, canon)
 	}
 	return false
+}
+
+func clampBareGitStopRoot(stopRoot string) string {
+	clamped := stopRoot
+	for cur := stopRoot; ; {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clamped
+		}
+		if isSens, isLay := classifyGitMetadataSegment(filepath.Base(cur), true); isSens || isLay {
+			clamped = parent
+		}
+		cur = parent
+	}
 }
 
 func (s *sandbox) isBareGitMetadataWriteWithData(abs string, pendingData []byte) bool {
@@ -557,6 +650,17 @@ func (s *sandbox) isBareGitMetadataWriteWithData(abs string, pendingData []byte)
 	}
 	target := filepath.Clean(abs)
 	boundaryRoot := s.gitBoundaryRoot()
+	stopRoot := ""
+	if boundaryRoot != "" {
+		if canonBoundary := s.canonicalGitBoundaryRoot(); canonBoundary != "" && safepath.IsWithinRoot(canonBoundary, target) {
+			stopRoot = canonBoundary
+		} else if cleanBoundary := filepath.Clean(boundaryRoot); safepath.IsWithinRoot(cleanBoundary, target) {
+			stopRoot = cleanBoundary
+		}
+	}
+	if stopRoot != "" {
+		stopRoot = clampBareGitStopRoot(stopRoot)
+	}
 	child := target
 	dir := filepath.Dir(target)
 	hasSlash := false
@@ -590,6 +694,9 @@ func (s *sandbox) isBareGitMetadataWriteWithData(abs string, pendingData []byte)
 			return true
 		}
 
+		if stopRoot != "" && dir == stopRoot {
+			return false
+		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
 			return false

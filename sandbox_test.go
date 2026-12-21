@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"code-mode-mcp/internal/safepath"
+
 	"github.com/dop251/goja"
 )
 
@@ -6574,7 +6576,6 @@ func BenchmarkToJSValue_Strings1000(b *testing.B) {
 	}
 }
 
-
 func TestIsGitMetadataPathZeroAllocsAndEdgeCases(t *testing.T) {
 	sep := string(filepath.Separator)
 	cases := []struct {
@@ -7265,4 +7266,247 @@ func TestFSEditLinesByteSpliceBehavior(t *testing.T) {
 	})
 }
 
+func TestBareGitMetadataWriteClampsToBoundaryRoot(t *testing.T) {
+	t.Run("stops_at_boundary_and_ignores_unrelated_commondir_above", func(t *testing.T) {
+		outer := t.TempDir()
+		ws := filepath.Join(outer, "ws")
+		hooksDir := filepath.Join(ws, "src", "hooks")
+		mustMkdirAll(t, hooksDir)
 
+		// Plant a valid bare-repo + commondir layout strictly ABOVE boundaryRoot.
+		outerCommon := filepath.Join(outer, "outer-common")
+		mustMkdirAll(t, filepath.Join(outerCommon, "objects"))
+		mustMkdirAll(t, filepath.Join(outerCommon, "refs"))
+		mustWriteFile(t, filepath.Join(outer, "HEAD"), "ref: refs/heads/main\n")
+		mustWriteFile(t, filepath.Join(outer, "commondir"), "outer-common\n")
+
+		realWS, err := filepath.EvalSymlinks(ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := &sandbox{
+			root:           ws,
+			realRoot:       realWS,
+			configuredRoot: ws,
+			allowShell:     false,
+		}
+
+		// Writing inside ws should NOT walk above ws or probe outer/commondir.
+		target := filepath.Join(realWS, "src", "hooks", "useAuth.ts")
+		if s.isBareGitMetadataWrite(target) {
+			t.Fatalf("expected write to %q to be allowed when bare layout is strictly above boundaryRoot", target)
+		}
+		for cachedDir := range s.commonDirDiskCache {
+			if !safepath.IsWithinRoot(realWS, cachedDir) {
+				t.Fatalf("expected zero commondir probes strictly above boundaryRoot %q, found cached entry %q", realWS, cachedDir)
+			}
+		}
+		if _, probedOuter := s.commonDirDiskCache[filepath.Clean(outer)]; probedOuter {
+			t.Fatalf("expected outer directory %q not to be probed", outer)
+		}
+
+		// Even a file named "config" directly under ws must not walk above ws.
+		if s.isBareGitMetadataWrite(filepath.Join(realWS, "config")) {
+			t.Fatalf("expected write to ws/config to be allowed when HEAD/commondir are strictly above boundaryRoot")
+		}
+		for cachedDir := range s.commonDirDiskCache {
+			if !safepath.IsWithinRoot(realWS, cachedDir) {
+				t.Fatalf("expected zero commondir probes strictly above boundaryRoot %q after ws/config check, found %q", realWS, cachedDir)
+			}
+		}
+	})
+
+	t.Run("blocks_bare_repo_and_commondir_rooted_directly_at_boundaryRoot", func(t *testing.T) {
+		// Case 1: bare repo rooted directly at boundaryRoot.
+		wsBare := t.TempDir()
+		mustMkdirAll(t, filepath.Join(wsBare, "objects"))
+		mustMkdirAll(t, filepath.Join(wsBare, "refs"))
+		mustWriteFile(t, filepath.Join(wsBare, "HEAD"), "ref: refs/heads/main\n")
+		realBare, err := filepath.EvalSymlinks(wsBare)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sBare := &sandbox{
+			root:           wsBare,
+			realRoot:       realBare,
+			configuredRoot: wsBare,
+			allowShell:     false,
+		}
+		for _, rel := range []string{"config", "HEAD", "commondir", "hooks/pre-commit", "info/exclude", "objects/pack/x", "refs/heads/main"} {
+			abs := filepath.Join(realBare, filepath.FromSlash(rel))
+			if !sBare.isBareGitMetadataWrite(abs) {
+				t.Fatalf("expected write to %q in bare repo rooted at boundaryRoot to be blocked", rel)
+			}
+		}
+
+		// Case 2: commondir rooted directly at boundaryRoot pointing to child common dir.
+		wsWorktree := t.TempDir()
+		mustMkdirAll(t, filepath.Join(wsWorktree, "common", "objects"))
+		mustMkdirAll(t, filepath.Join(wsWorktree, "common", "refs"))
+		mustWriteFile(t, filepath.Join(wsWorktree, "HEAD"), "ref: refs/heads/main\n")
+		mustWriteFile(t, filepath.Join(wsWorktree, "commondir"), "common\n")
+		realWT, err := filepath.EvalSymlinks(wsWorktree)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sWT := &sandbox{
+			root:           wsWorktree,
+			realRoot:       realWT,
+			configuredRoot: wsWorktree,
+			allowShell:     false,
+		}
+		for _, rel := range []string{"config", "commondir", "HEAD", "common/config", "common/hooks/pre-commit"} {
+			abs := filepath.Join(realWT, filepath.FromSlash(rel))
+			if !sWT.isBareGitMetadataWrite(abs) {
+				t.Fatalf("expected write to %q with commondir rooted at boundaryRoot to be blocked", rel)
+			}
+		}
+	})
+
+	t.Run("fails_closed_when_boundary_empty_or_target_outside_boundary", func(t *testing.T) {
+		outer := t.TempDir()
+		mustMkdirAll(t, filepath.Join(outer, "objects"))
+		mustWriteFile(t, filepath.Join(outer, "HEAD"), "ref: refs/heads/main\n")
+		target := filepath.Join(outer, "hooks", "pre-commit")
+
+		// Empty boundaryRoot walks to / and blocks.
+		sEmpty := &sandbox{allowShell: false}
+		if !sEmpty.isBareGitMetadataWrite(target) {
+			t.Fatalf("expected empty boundaryRoot to fail closed and block %q", target)
+		}
+
+		// Target outside configured boundaryRoot walks to / and blocks.
+		otherWS := t.TempDir()
+		sOutside := &sandbox{
+			root:           otherWS,
+			realRoot:       otherWS,
+			configuredRoot: otherWS,
+			allowShell:     false,
+		}
+		if !sOutside.isBareGitMetadataWrite(target) {
+			t.Fatalf("expected target outside boundaryRoot to fail closed and block %q", target)
+		}
+	})
+}
+
+func TestCommonDirEntriesDiskCacheInvalidation(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, s *sandbox, commonDir string)
+	}{
+		{
+			name: "objects_dir_created_via_write",
+			setup: func(t *testing.T, s *sandbox, commonDir string) {
+				objFile := filepath.Join(commonDir, "objects", "marker")
+				if err := s.writeResolvedFile(objFile, []byte("1")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "refs_dir_created_via_write",
+			setup: func(t *testing.T, s *sandbox, commonDir string) {
+				refFile := filepath.Join(commonDir, "refs", "heads", "main")
+				if err := s.writeResolvedFile(refFile, []byte("0000\n")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "reftable_dir_created_via_write",
+			setup: func(t *testing.T, s *sandbox, commonDir string) {
+				rtFile := filepath.Join(commonDir, "reftable", "tables.list")
+				if err := s.writeResolvedFile(rtFile, []byte("table\n")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "config_file_created_via_write",
+			setup: func(t *testing.T, s *sandbox, commonDir string) {
+				cfgFile := filepath.Join(commonDir, "config")
+				if err := s.writeResolvedFile(cfgFile, []byte("[core]\n")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "symlink_created_and_invalidated",
+			setup: func(t *testing.T, s *sandbox, commonDir string) {
+				targetObj := filepath.Join(filepath.Dir(commonDir), "real-objects")
+				mustMkdirAll(t, targetObj)
+				linkPath := filepath.Join(commonDir, "objects")
+				if err := os.Symlink(targetObj, linkPath); err != nil {
+					t.Skipf("symlink creation unsupported: %v", err)
+				}
+				s.afterWriteResolvedFile(linkPath, nil)
+			},
+		},
+		{
+			name: "invalidateCommittedData_clears_cache",
+			setup: func(t *testing.T, s *sandbox, commonDir string) {
+				mustMkdirAll(t, filepath.Join(commonDir, "objects"))
+				s.invalidateCommittedData()
+			},
+		},
+		{
+			name: "disableCommittedData_clears_and_bypasses_cache",
+			setup: func(t *testing.T, s *sandbox, commonDir string) {
+				s.disableCommittedData()
+				mustMkdirAll(t, filepath.Join(commonDir, "objects"))
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := t.TempDir()
+			realWS, err := filepath.EvalSymlinks(ws)
+			if err != nil {
+				t.Fatal(err)
+			}
+			commonDir := filepath.Join(realWS, "common")
+			mustMkdirAll(t, filepath.Join(commonDir, "hooks"))
+
+			s := &sandbox{
+				root:            realWS,
+				realRoot:        realWS,
+				configuredRoot:  realWS,
+				allowShell:      false,
+				originals:       make(map[string]origFileSnap),
+				absByRel:        make(map[string]string),
+				committedOnDisk: make(map[string]bool),
+				staged:          make(map[string][]byte),
+				netDiffCache:    make(map[string]cachedNetDiff),
+			}
+
+			// Prime negative cache entry for commonDir via hooks write check.
+			if s.isBareGitMetadataWrite(filepath.Join(commonDir, "hooks", "useAuth.ts")) {
+				t.Fatalf("expected hooks write to be allowed before git common entries exist")
+			}
+			cached, hit := s.commonDirEntriesDiskCache[commonDir]
+			if !hit || cached {
+				t.Fatalf("expected negative commonDirEntriesDiskCache entry for %q, got hit=%v val=%v", commonDir, hit, cached)
+			}
+
+			// Writing an unrelated regular file must preserve the cache entry.
+			if err := s.writeResolvedFile(filepath.Join(commonDir, "notes.txt"), []byte("hello\n")); err != nil {
+				t.Fatal(err)
+			}
+			if cached, hit := s.commonDirEntriesDiskCache[commonDir]; !hit || cached {
+				t.Fatalf("expected unrelated write to preserve commonDirEntriesDiskCache entry")
+			}
+
+			// Apply the mutating operation and confirm cache invalidation / fresh read.
+			tc.setup(t, s, commonDir)
+			if s.commonDirEntriesDiskCache != nil {
+				if _, stillHit := s.commonDirEntriesDiskCache[commonDir]; stillHit {
+					t.Fatalf("expected commonDirEntriesDiskCache entry for %q to be invalidated", commonDir)
+				}
+			}
+			if !s.dirHasGitCommonEntriesOnDiskCached(commonDir) {
+				t.Fatalf("expected dirHasGitCommonEntriesOnDiskCached(%q) to return true after mutation", commonDir)
+			}
+		})
+	}
+}

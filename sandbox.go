@@ -129,6 +129,7 @@ type sandbox struct {
 	stagedCommonDirs           map[string]map[string][]byte
 	committedCommonDirs        map[string]bool
 	commonDirDiskCache         map[string]cachedCommonDirRead
+	commonDirEntriesDiskCache  map[string]bool
 	workspaceCommonDirs        *workspaceCommonDirCache
 	workspaceCommonDirScanCap  int
 	netDiffCache               map[string]cachedNetDiff
