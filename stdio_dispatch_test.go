@@ -821,6 +821,211 @@ func TestStdioBoundedQueueOverflowReturnsBusyWithoutStallingPing(t *testing.T) {
 	}
 }
 
+func TestDecodeRPCJobSinglePassAndFallbackEdgeCases(t *testing.T) {
+	t.Cleanup(func() {
+		setConfiguredRoot("")
+		setServerDefaultCwd("")
+		setServerReadDefaultCwd("")
+	})
+	tmp := t.TempDir()
+	mustWriteFile(t, filepath.Join(tmp, "sample.txt"), "hello-single-pass")
+
+	t.Run("single_pass_owned_values_survive_buffer_mutation", func(t *testing.T) {
+		line := []byte(fmt.Sprintf(
+			`{"jsonrpc":"2.0","id":"req-1","method":"tools/call","params":{"name":"code_exec","arguments":{"cwd":%s,"code":"print(vars.k)","vars":{"k":"val"},"files":{"a.txt":"body"},"timeoutMs":1234,"dryRun":true}}}`,
+			mustJSON(tmp),
+		))
+		job, dispatch, err := decodeRPCJob(line)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !dispatch {
+			t.Fatalf("expected dispatch=true")
+		}
+		if !job.hasExecReq {
+			t.Fatalf("expected hasExecReq=true on single-pass decode")
+		}
+		if len(job.toolParams.Arguments) != 0 {
+			t.Fatalf("expected no raw Arguments copy on single-pass decode, got %d bytes", len(job.toolParams.Arguments))
+		}
+		// Mutate the input line buffer in-place to simulate bufio.Scanner buffer reuse.
+		for i := range line {
+			line[i] = 'X'
+		}
+		if string(job.req.ID) != `"req-1"` {
+			t.Fatalf("req.ID corrupted after buffer mutation: %q", string(job.req.ID))
+		}
+		if job.req.Method != "tools/call" || job.toolParams.Name != "code_exec" {
+			t.Fatalf("unexpected method/name after mutation: %q / %q", job.req.Method, job.toolParams.Name)
+		}
+		if job.execReq.Cwd != tmp || job.execReq.Code != "print(vars.k)" || job.execReq.TimeoutMs != 1234 || !job.execReq.DryRun {
+			t.Fatalf("unexpected execReq after mutation: %+v", job.execReq)
+		}
+		if job.execReq.Vars["k"] != "val" || job.execReq.Files["a.txt"] != "body" {
+			t.Fatalf("unexpected vars/files after mutation: vars=%+v files=%+v", job.execReq.Vars, job.execReq.Files)
+		}
+	})
+
+	t.Run("reversed_key_order", func(t *testing.T) {
+		line := []byte(fmt.Sprintf(
+			`{"params":{"arguments":{"code":"fs.read('sample.txt')","cwd":%s},"name":"code_read"},"method":"tools/call","id":42,"jsonrpc":"2.0"}`,
+			mustJSON(tmp),
+		))
+		job, dispatch, err := decodeRPCJob(line)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !dispatch || !job.hasExecReq {
+			t.Fatalf("expected dispatch=true and hasExecReq=true, got dispatch=%v hasExecReq=%v", dispatch, job.hasExecReq)
+		}
+		resp := handleRPCJob(job)
+		if resp == nil || resp.Error != nil {
+			t.Fatalf("expected success response, got %+v", resp)
+		}
+		resMap := resp.Result.(map[string]any)
+		if resMap["isError"] != false {
+			t.Fatalf("expected isError=false, got %+v", resMap)
+		}
+		text := resMap["content"].([]map[string]any)[0]["text"].(string)
+		if !strings.Contains(text, "hello-single-pass") {
+			t.Fatalf("expected sample.txt content, got %s", text)
+		}
+	})
+
+	t.Run("null_and_omitted_arguments", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			line string
+		}{
+			{"null_arguments", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_read","arguments":null}}`},
+			{"omitted_arguments", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"code_exec"}}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				job, dispatch, err := decodeRPCJob([]byte(tc.line))
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if !dispatch || !job.hasExecReq {
+					t.Fatalf("expected dispatch=true and hasExecReq=true, got dispatch=%v hasExecReq=%v", dispatch, job.hasExecReq)
+				}
+				resp := handleRPCJob(job)
+				if resp == nil || resp.Error != nil {
+					t.Fatalf("expected non-RPC-error response, got %+v", resp)
+				}
+			})
+		}
+	})
+
+	t.Run("read_only_overrides_enforced_on_single_pass", func(t *testing.T) {
+		line := []byte(fmt.Sprintf(
+			`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"code_read","arguments":{"cwd":%s,"dryRun":true,"allowShell":true,"readOnly":false,"code":"({ hasSh: typeof sh !== 'undefined', hasWrite: typeof fs.write !== 'undefined' })"}}}`,
+			mustJSON(tmp),
+		))
+		job, dispatch, err := decodeRPCJob(line)
+		if err != nil || !dispatch || !job.hasExecReq {
+			t.Fatalf("expected single-pass dispatch, got err=%v dispatch=%v hasExecReq=%v", err, dispatch, job.hasExecReq)
+		}
+		resp := handleRPCJob(job)
+		if resp == nil || resp.Error != nil {
+			t.Fatalf("unexpected RPC error: %+v", resp)
+		}
+		text := resp.Result.(map[string]any)["content"].([]map[string]any)[0]["text"].(string)
+		if !strings.Contains(text, `"hasSh":false`) || !strings.Contains(text, `"hasWrite":false`) {
+			t.Fatalf("expected read-only bindings enforced, got %s", text)
+		}
+	})
+
+	t.Run("error_codes_and_fallback_classification", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			line        string
+			wantCode    int
+			wantMsgPart string
+		}{
+			{
+				name:        "syntax_error",
+				line:        `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{bad`,
+				wantCode:    -32700,
+				wantMsgPart: "parse error:",
+			},
+			{
+				name:        "top_level_type_error",
+				line:        `{"jsonrpc":"2.0","id":2,"method":123}`,
+				wantCode:    -32700,
+				wantMsgPart: "parse error:",
+			},
+			{
+				name:        "omitted_params",
+				line:        `{"jsonrpc":"2.0","id":3,"method":"tools/call"}`,
+				wantCode:    -32602,
+				wantMsgPart: "invalid params:",
+			},
+			{
+				name:        "non_object_params",
+				line:        `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":[1,2,3]}`,
+				wantCode:    -32602,
+				wantMsgPart: "invalid params:",
+			},
+			{
+				name:        "null_params",
+				line:        `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":null}`,
+				wantCode:    -32601,
+				wantMsgPart: "unknown tool:",
+			},
+			{
+				name:        "unknown_tool_with_mismatched_arguments_type",
+				line:        `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"no_such_tool","arguments":{"code":12345}}}`,
+				wantCode:    -32601,
+				wantMsgPart: "unknown tool: no_such_tool",
+			},
+			{
+				name:        "unknown_tool_with_scalar_arguments",
+				line:        `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"other_tool","arguments":"not-an-object"}}`,
+				wantCode:    -32601,
+				wantMsgPart: "unknown tool: other_tool",
+			},
+			{
+				name:        "invalid_exec_request_field_type",
+				line:        `{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"code_exec","arguments":{"code":12345}}}`,
+				wantCode:    -32602,
+				wantMsgPart: "invalid arguments:",
+			},
+			{
+				name:        "non_object_arguments_for_code_read",
+				line:        `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"code_read","arguments":[1,2]}}`,
+				wantCode:    -32602,
+				wantMsgPart: "invalid arguments:",
+			},
+			{
+				name:        "invalid_params_name_type",
+				line:        `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":999,"arguments":{}}}`,
+				wantCode:    -32602,
+				wantMsgPart: "invalid params:",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var out bytes.Buffer
+				if err := serveStdio(strings.NewReader(tc.line+"\n"), &out); err != nil {
+					t.Fatalf("serveStdio error: %v", err)
+				}
+				var resp rpcResponse
+				if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
+					t.Fatalf("invalid response JSON %q: %v", out.String(), err)
+				}
+				if resp.Error == nil {
+					t.Fatalf("expected error code %d, got success: %+v", tc.wantCode, resp)
+				}
+				if resp.Error.Code != tc.wantCode || !strings.Contains(resp.Error.Message, tc.wantMsgPart) {
+					t.Fatalf("expected code=%d msg containing %q, got code=%d msg=%q",
+						tc.wantCode, tc.wantMsgPart, resp.Error.Code, resp.Error.Message)
+				}
+			})
+		}
+	})
+}
+
 func benchmarkStdioDecodeAndRoute(b *testing.B, payloadBytes int) {
 	codePayload := strings.Repeat("x", payloadBytes)
 	line := []byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_exec","arguments":{"code":%s}}}`+"\n", mustJSON(codePayload)))
@@ -838,7 +1043,9 @@ func benchmarkStdioDecodeAndRoute(b *testing.B, payloadBytes int) {
 			b.Fatal("expected dispatch=true")
 		}
 		var execReq ExecRequest
-		if err := json.Unmarshal(job.toolParams.Arguments, &execReq); err != nil {
+		if job.hasExecReq {
+			execReq = job.execReq
+		} else if err := json.Unmarshal(job.toolParams.Arguments, &execReq); err != nil {
 			b.Fatal(err)
 		}
 		if len(execReq.Code) != payloadBytes {

@@ -413,11 +413,18 @@ type toolCallParams struct {
 	Arguments json.RawMessage `json:"arguments"`
 }
 
+type typedToolCallParams struct {
+	Name      string      `json:"name"`
+	Arguments ExecRequest `json:"arguments"`
+}
+
 type rpcJob struct {
 	req           rpcRequest
 	toolParams    toolCallParams
 	hasToolParams bool
 	toolParamsErr error
+	execReq       ExecRequest
+	hasExecReq    bool
 }
 
 // rawSlice borrows the underlying byte slice from json.Unmarshal without copying.
@@ -439,7 +446,49 @@ type wireRPCRequest struct {
 	Params  rawSlice        `json:"params,omitempty"`
 }
 
+type typedWireRPCRequest struct {
+	JSONRPC string               `json:"jsonrpc"`
+	ID      json.RawMessage      `json:"id,omitempty"`
+	Method  string               `json:"method"`
+	Params  *typedToolCallParams `json:"params,omitempty"`
+}
+
 func decodeRPCJob(line []byte) (rpcJob, bool, error) {
+	var wire typedWireRPCRequest
+	if err := json.Unmarshal(line, &wire); err != nil {
+		var syntaxErr *json.SyntaxError
+		if errors.As(err, &syntaxErr) {
+			return rpcJob{}, false, err
+		}
+		return decodeRPCJobFallback(line)
+	}
+	job := rpcJob{
+		req: rpcRequest{
+			JSONRPC: wire.JSONRPC,
+			ID:      wire.ID,
+			Method:  wire.Method,
+		},
+	}
+	if wire.Method == "tools/call" {
+		if wire.Params == nil {
+			return decodeRPCJobFallback(line)
+		}
+		job.toolParams.Name = wire.Params.Name
+		job.hasToolParams = true
+		if wire.Params.Name == "code_read" || wire.Params.Name == "code_exec" {
+			job.execReq = wire.Params.Arguments
+			job.hasExecReq = true
+			return job, true, nil
+		}
+		return job, false, nil
+	}
+	if wire.Params != nil {
+		return decodeRPCJobFallback(line)
+	}
+	return job, false, nil
+}
+
+func decodeRPCJobFallback(line []byte) (rpcJob, bool, error) {
 	var wire wireRPCRequest
 	if err := json.Unmarshal(line, &wire); err != nil {
 		return rpcJob{}, false, err
@@ -515,8 +564,14 @@ func handleRPCJob(job rpcJob) *rpcResponse {
 				},
 			}
 		case "code_read":
+			if job.hasExecReq {
+				return handleDecodedCodeToolCall(req.ID, job.execReq, true)
+			}
 			return handleCodeToolCall(req.ID, params.Arguments, true)
 		case "code_exec":
+			if job.hasExecReq {
+				return handleDecodedCodeToolCall(req.ID, job.execReq, false)
+			}
 			return handleCodeToolCall(req.ID, params.Arguments, false)
 		default:
 			return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32601, Message: "unknown tool: " + params.Name}}
@@ -536,6 +591,10 @@ func handleCodeToolCall(reqID json.RawMessage, rawArgs json.RawMessage, readOnly
 			return &rpcResponse{JSONRPC: "2.0", ID: reqID, Error: &rpcError{Code: -32602, Message: "invalid arguments: " + err.Error()}}
 		}
 	}
+	return handleDecodedCodeToolCall(reqID, execReq, readOnly)
+}
+
+func handleDecodedCodeToolCall(reqID json.RawMessage, execReq ExecRequest, readOnly bool) *rpcResponse {
 	execReq.ConfiguredRoot = getConfiguredRoot()
 	if readOnly {
 		allowFalse := false
