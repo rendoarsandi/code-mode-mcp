@@ -10,6 +10,7 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 )
 
 func formatGoReceiverType(expr ast.Expr) string {
@@ -1768,6 +1769,16 @@ func extractGoSymbols(rel, src string) ([]symbolInfo, bool) {
 		return syms, true
 	}
 	return extractGoSymbolsAST(rel, src)
+}
+
+// extractGoSymbolsFromBytes extracts Go symbols using a temporary zero-copy
+// string view over data. Returned symbol strings may alias data, so callers
+// must keep data immutable until any needed symbol text is copied out.
+func extractGoSymbolsFromBytes(rel string, data []byte) ([]symbolInfo, bool) {
+	if len(data) == 0 {
+		return extractGoSymbols(rel, "")
+	}
+	return extractGoSymbols(rel, unsafe.String(unsafe.SliceData(data), len(data)))
 }
 
 const (

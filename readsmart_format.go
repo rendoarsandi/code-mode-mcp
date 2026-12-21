@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -298,8 +299,15 @@ func formatReadSmartOutlineFromBytes(rel string, data []byte, lineCount, share i
 }
 
 func formatReadSmartOutlineWithSymbols(rel, text string, lines []string, precomputedSyms []symbolInfo, symsReady bool, byteSize, share int, opts readSmartOptions) string {
+	return formatReadSmartOutlineWithSymbolsFrom(rel, text, nil, lines, len(lines), precomputedSyms, symsReady, byteSize, share, opts)
+}
+
+func formatReadSmartOutlineWithSymbolsFrom(rel, text string, data []byte, lines []string, lineCount int, precomputedSyms []symbolInfo, symsReady bool, byteSize, share int, opts readSmartOptions) string {
+	if lines != nil {
+		lineCount = len(lines)
+	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "=== %s (%d lines, %d bytes) [outline — use fs.readFn/fs.readLines] ===\n", rel, len(lines), byteSize)
+	fmt.Fprintf(&b, "=== %s (%d lines, %d bytes) [outline — use fs.readFn/fs.readLines] ===\n", rel, lineCount, byteSize)
 
 	var syms []symbolInfo
 	if opts.Symbols {
@@ -352,26 +360,43 @@ func formatReadSmartOutlineWithSymbols(rel, text string, lines []string, precomp
 			written++
 		}
 		if opts.HeadLines > 0 && share-b.Len() >= 120 {
-			headEnd := min(opts.HeadLines, len(lines))
+			headEnd := min(opts.HeadLines, lineCount)
 			fmt.Fprintf(&b, "--- head (1..%d) ---\n", headEnd)
-			appendBoundedNumberedLinesAt(&b, lines[:headEnd], 1, share)
+			var headLines []string
+			if lines != nil {
+				headLines = lines[:headEnd]
+			} else {
+				headLines = extractFirstNLinesFromBytes(data, headEnd)
+			}
+			appendBoundedNumberedLinesAt(&b, headLines, 1, share)
 		}
 		return b.String()
 	}
 
-	headEnd := min(opts.HeadLines, len(lines))
-	hasTail := opts.TailLines > 0 && len(lines) > headEnd
+	headEnd := min(opts.HeadLines, lineCount)
+	hasTail := opts.TailLines > 0 && lineCount > headEnd
 	appendOutlineHeadAndTail(
 		&b,
 		share,
 		headEnd,
 		hasTail,
-		func() []string { return lines[:headEnd] },
+		func() []string {
+			if lines != nil {
+				return lines[:headEnd]
+			}
+			return extractFirstNLinesFromBytes(data, headEnd)
+		},
 		func(b *strings.Builder, share int) {
-			tailStart := max(len(lines)-opts.TailLines, headEnd, 0)
-			if tailStart < len(lines) {
-				fmt.Fprintf(b, "--- tail (%d..%d) ---\n", tailStart+1, len(lines))
-				appendBoundedNumberedLinesAt(b, lines[tailStart:], tailStart+1, share)
+			tailStart := max(lineCount-opts.TailLines, headEnd, 0)
+			if tailStart < lineCount {
+				var tailLines []string
+				if lines != nil {
+					tailLines = lines[tailStart:]
+				} else {
+					tailLines = extractLastNLinesFromBytes(data, lineCount-tailStart)
+				}
+				fmt.Fprintf(b, "--- tail (%d..%d) ---\n", tailStart+1, lineCount)
+				appendBoundedNumberedLinesAt(b, tailLines, tailStart+1, share)
 			}
 		},
 	)
@@ -467,13 +492,27 @@ func appendReadSmartSection(b *strings.Builder, p readSmartPrepared, share int, 
 	if opts.Symbols && supportsSymbolExtraction(p.entry.Rel) {
 		var text string
 		lines := p.entry.Lines
-		if !p.entry.SymbolsReady || lines == nil {
-			text = string(p.entry.Data)
-			if lines == nil {
-				lines = strings.Split(text, "\n")
+		syms := p.entry.Symbols
+		symsReady := p.entry.SymbolsReady
+		if !symsReady {
+			if strings.EqualFold(filepath.Ext(p.entry.Rel), ".go") {
+				if goSyms, ok := extractGoSymbolsFromBytes(p.entry.Rel, p.entry.Data); ok {
+					syms = goSyms
+					symsReady = true
+				} else {
+					text = string(p.entry.Data)
+					lines = strings.Split(text, "\n")
+					syms = extractSymbolsFromLinesNonAST(p.entry.Rel, ".go", lines)
+					symsReady = true
+				}
+			} else {
+				text = string(p.entry.Data)
+				if lines == nil {
+					lines = strings.Split(text, "\n")
+				}
 			}
 		}
-		sec = formatReadSmartOutlineWithSymbols(p.entry.Rel, text, lines, p.entry.Symbols, p.entry.SymbolsReady, len(p.entry.Data), share, opts)
+		sec = formatReadSmartOutlineWithSymbolsFrom(p.entry.Rel, text, p.entry.Data, lines, p.lineCount, syms, symsReady, len(p.entry.Data), share, opts)
 	} else {
 		sec = formatReadSmartOutlineFromBytes(p.entry.Rel, p.entry.Data, p.lineCount, share, opts)
 	}
