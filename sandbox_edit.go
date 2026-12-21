@@ -83,6 +83,7 @@ func (s *sandbox) invalidateDirCachePath(path string) {
 
 func (s *sandbox) invalidateCommittedData() {
 	s.committedData = nil
+	s.commonDirEntriesDiskCache = nil
 	s.gitValidationCache = nil
 	s.invalidateGlobalGitValidationCache()
 	s.closeZipCache()
@@ -92,6 +93,7 @@ func (s *sandbox) invalidateCommittedData() {
 func (s *sandbox) disableCommittedData() {
 	s.committedDataDisabled = true
 	s.committedData = nil
+	s.commonDirEntriesDiskCache = nil
 	s.gitValidationCacheDisabled = true
 	s.gitValidationCache = nil
 	s.invalidateGlobalGitValidationCache()
@@ -344,6 +346,7 @@ func (s *sandbox) revertAll() (int, error) {
 	s.stagedCommonDirs = nil
 	s.committedCommonDirs = nil
 	s.commonDirDiskCache = nil
+	s.commonDirEntriesDiskCache = nil
 	s.workspaceCommonDirs = nil
 	s.invalidateGlobalWorkspaceCommonDirCache()
 	s.originals = make(map[string]origFileSnap)

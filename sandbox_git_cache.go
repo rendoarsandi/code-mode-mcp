@@ -796,7 +796,7 @@ func (s *sandbox) invalidateCommonDirCacheForPathWithHint(path string, knownRegu
 	if path == "" {
 		return false, false
 	}
-	if s.commonDirDiskCache == nil && s.workspaceCommonDirs == nil && globalWorkspaceCommonDirs.isEmpty() {
+	if s.commonDirDiskCache == nil && s.commonDirEntriesDiskCache == nil && s.workspaceCommonDirs == nil && globalWorkspaceCommonDirs.isEmpty() {
 		return knownRegular, false
 	}
 	cp := filepath.Clean(path)
@@ -818,6 +818,9 @@ func (s *sandbox) invalidateCommonDirCacheForPathWithHint(path string, knownRegu
 		}
 		s.workspaceCommonDirs = nil
 		s.invalidateGlobalWorkspaceCommonDirCache(filepath.Dir(cp))
+	}
+	if s.commonDirEntriesDiskCache != nil && (isSymlink || pathTouchesGitCommonEntry(cp)) {
+		s.commonDirEntriesDiskCache = nil
 	}
 	return lstatChecked, isSymlink
 }
