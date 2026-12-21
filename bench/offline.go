@@ -165,24 +165,66 @@ func parseJSONFromCodeOutput(text string, dst any) error {
 	return json.Unmarshal([]byte(body), dst)
 }
 
-func benchGoSymbolsAccuracy(mcp *MCPClient, gt *FixtureGroundTruth) AccuracyMetric {
+func runCodeReadJSONAccuracy(mcp *MCPClient, name, category, code string, dst any) (AccuracyMetric, bool) {
 	start := time.Now()
-	res, err := mcp.CallTool("code_read", map[string]any{
-		"code": `print(JSON.stringify(fs.symbols("internal/orders/service.go").map(s => s.name)));`,
-	})
-	m := AccuracyMetric{Name: "fs.symbols (Go AST)", Category: "symbols", Duration: time.Since(start).Milliseconds()}
+	res, err := mcp.CallTool("code_read", map[string]any{"code": code})
+	m := AccuracyMetric{Name: name, Category: category, Duration: time.Since(start).Milliseconds()}
 	if err != nil || res.IsError {
 		m.Details = fmt.Sprintf("tool error: %v %s", err, res.Text)
-		return m
+		return m, false
 	}
-	var got []string
-	if err := parseJSONFromCodeOutput(res.Text, &got); err != nil {
+	if err := parseJSONFromCodeOutput(res.Text, dst); err != nil {
 		m.Details = "parse error: " + err.Error()
-		return m
+		return m, false
 	}
-	gotSet := map[string]bool{}
-	for _, name := range got {
-		gotSet[name] = true
+	return m, true
+}
+
+func scoreStringSet(m *AccuracyMetric, expected map[string]bool, got []string, dedupeGot bool) {
+	seen := make(map[string]bool, len(got))
+	for _, item := range got {
+		if dedupeGot && seen[item] {
+			continue
+		}
+		seen[item] = true
+		if expected[item] {
+			m.TruePos++
+		} else {
+			m.FalsePos++
+		}
+	}
+	for want := range expected {
+		if !seen[want] {
+			m.FalseNeg++
+		}
+	}
+	m.Precision, m.Recall, m.F1 = computePRF1(m.TruePos, m.FalsePos, m.FalseNeg)
+	m.Passed = m.FalseNeg == 0 && m.FalsePos == 0
+}
+
+func scoreBoolChecks(m *AccuracyMetric, checks []bool) {
+	for _, ok := range checks {
+		if ok {
+			m.TruePos++
+		} else {
+			m.FalseNeg++
+		}
+	}
+	m.Precision, m.Recall, m.F1 = computePRF1(m.TruePos, 0, m.FalseNeg)
+	m.Passed = m.FalseNeg == 0
+}
+
+func benchGoSymbolsAccuracy(mcp *MCPClient, gt *FixtureGroundTruth) AccuracyMetric {
+	var got []string
+	m, ok := runCodeReadJSONAccuracy(
+		mcp,
+		"fs.symbols (Go AST)",
+		"symbols",
+		`print(JSON.stringify(fs.symbols("internal/orders/service.go").map(s => s.name)));`,
+		&got,
+	)
+	if !ok {
+		return m
 	}
 	// Expected: 9 required core symbols + 24 ReportMetric01..24 = 33 symbols.
 	expectedSet := map[string]bool{}
@@ -192,28 +234,18 @@ func benchGoSymbolsAccuracy(mcp *MCPClient, gt *FixtureGroundTruth) AccuracyMetr
 	for i := 1; i <= 24; i++ {
 		expectedSet[fmt.Sprintf("ReportMetric%02d", i)] = true
 	}
-	for name := range expectedSet {
-		if gotSet[name] {
-			m.TruePos++
-		} else {
-			m.FalseNeg++
-		}
-	}
-	for name := range gotSet {
-		if !expectedSet[name] {
-			m.FalsePos++
-		}
-	}
-	m.Precision, m.Recall, m.F1 = computePRF1(m.TruePos, m.FalsePos, m.FalseNeg)
-	m.Passed = m.FalseNeg == 0 && m.FalsePos == 0
+	scoreStringSet(&m, expectedSet, got, true)
 	m.Details = fmt.Sprintf("matched %d/%d Go AST symbols (fp=%d, fn=%d)", m.TruePos, len(expectedSet), m.FalsePos, m.FalseNeg)
 	return m
 }
 
 func benchMultiLangSymbolsAccuracy(mcp *MCPClient, gt *FixtureGroundTruth) AccuracyMetric {
-	start := time.Now()
-	res, err := mcp.CallTool("code_read", map[string]any{
-		"code": `
+	var got map[string][]string
+	m, ok := runCodeReadJSONAccuracy(
+		mcp,
+		"fs.symbols (TS/Py/Rust/Smali)",
+		"symbols",
+		`
 const files = ["web/client.ts", "scripts/reconcile.py", "native/pricing.rs", "android/PaymentHelper.smali"];
 const out = {};
 for (const f of files) {
@@ -221,15 +253,9 @@ for (const f of files) {
 }
 print(JSON.stringify(out));
 `,
-	})
-	m := AccuracyMetric{Name: "fs.symbols (TS/Py/Rust/Smali)", Category: "symbols", Duration: time.Since(start).Milliseconds()}
-	if err != nil || res.IsError {
-		m.Details = fmt.Sprintf("tool error: %v %s", err, res.Text)
-		return m
-	}
-	var got map[string][]string
-	if err := parseJSONFromCodeOutput(res.Text, &got); err != nil {
-		m.Details = "parse error: " + err.Error()
+		&got,
+	)
+	if !ok {
 		return m
 	}
 	var missing []string
@@ -258,9 +284,18 @@ print(JSON.stringify(out));
 }
 
 func benchReadFnAndSmaliAccuracy(mcp *MCPClient) AccuracyMetric {
-	start := time.Now()
-	res, err := mcp.CallTool("code_read", map[string]any{
-		"code": `
+	var got struct {
+		GoBatchLen    int  `json:"goBatchLen"`
+		TaxFound      bool `json:"taxFound"`
+		CreateFound   bool `json:"createFound"`
+		SmaliFound    bool `json:"smaliFound"`
+		MissSuggested bool `json:"missSuggested"`
+	}
+	m, ok := runCodeReadJSONAccuracy(
+		mcp,
+		"fs.readFn (Go receiver, batch, Smali, suggest)",
+		"slicing",
+		`
 const goBatch = fs.readFn("internal/orders/service.go", ["(*OrderService).ComputeTaxCents", "(*OrderService).CreateOrder"]);
 const smaliHit = fs.readFn("android/PaymentHelper.smali", "compute(I)I");
 const missHit = fs.readFn("internal/orders/service.go", "ComputTaxCent");
@@ -272,97 +307,56 @@ print(JSON.stringify({
   missSuggested: !missHit.found && Array.isArray(missHit.suggestions) && missHit.suggestions.some(s => s.includes("ComputeTaxCents"))
 }));
 `,
-	})
-	m := AccuracyMetric{Name: "fs.readFn (Go receiver, batch, Smali, suggest)", Category: "slicing", Duration: time.Since(start).Milliseconds()}
-	if err != nil || res.IsError {
-		m.Details = fmt.Sprintf("tool error: %v %s", err, res.Text)
-		return m
-	}
-	var got struct {
-		GoBatchLen    int  `json:"goBatchLen"`
-		TaxFound      bool `json:"taxFound"`
-		CreateFound   bool `json:"createFound"`
-		SmaliFound    bool `json:"smaliFound"`
-		MissSuggested bool `json:"missSuggested"`
-	}
-	if err := parseJSONFromCodeOutput(res.Text, &got); err != nil {
-		m.Details = "parse error: " + err.Error()
+		&got,
+	)
+	if !ok {
 		return m
 	}
 	checks := []bool{got.GoBatchLen == 2, got.TaxFound, got.CreateFound, got.SmaliFound, got.MissSuggested}
-	for _, ok := range checks {
-		if ok {
-			m.TruePos++
-		} else {
-			m.FalseNeg++
-		}
-	}
-	m.Precision, m.Recall, m.F1 = computePRF1(m.TruePos, 0, m.FalseNeg)
-	m.Passed = m.FalseNeg == 0
+	scoreBoolChecks(&m, checks)
 	m.Details = fmt.Sprintf("%d/%d readFn checks passed", m.TruePos, len(checks))
 	return m
 }
 
 func benchReadFnAtAccuracy(mcp *MCPClient) AccuracyMetric {
-	start := time.Now()
-	res, err := mcp.CallTool("code_read", map[string]any{
-		"code": `
+	var got []string
+	m, ok := runCodeReadJSONAccuracy(
+		mcp,
+		"fs.readFnAt (enclosing scope lookup)",
+		"slicing",
+		`
 const hits = fs.grep("billing\\.ChargePayment", "internal/orders/service.go");
 const enclosing = hits.map(h => fs.readFnAt(h.file, h.line).symbol);
 print(JSON.stringify(enclosing));
 `,
-	})
-	m := AccuracyMetric{Name: "fs.readFnAt (enclosing scope lookup)", Category: "slicing", Duration: time.Since(start).Milliseconds()}
-	if err != nil || res.IsError {
-		m.Details = fmt.Sprintf("tool error: %v %s", err, res.Text)
-		return m
-	}
-	var got []string
-	if err := parseJSONFromCodeOutput(res.Text, &got); err != nil {
-		m.Details = "parse error: " + err.Error()
+		&got,
+	)
+	if !ok {
 		return m
 	}
 	expected := map[string]bool{"CreateOrder": true, "RetryCharge": true}
-	seen := map[string]bool{}
-	for _, s := range got {
-		seen[s] = true
-		if expected[s] {
-			m.TruePos++
-		} else {
-			m.FalsePos++
-		}
-	}
-	for want := range expected {
-		if !seen[want] {
-			m.FalseNeg++
-		}
-	}
-	m.Precision, m.Recall, m.F1 = computePRF1(m.TruePos, m.FalsePos, m.FalseNeg)
-	m.Passed = m.FalseNeg == 0 && m.FalsePos == 0
+	scoreStringSet(&m, expected, got, false)
 	m.Details = fmt.Sprintf("resolved enclosing functions: %v", got)
 	return m
 }
 
 func benchFindSymbolAccuracy(mcp *MCPClient) AccuracyMetric {
-	start := time.Now()
-	res, err := mcp.CallTool("code_read", map[string]any{
-		"code": `
-const defs = fs.findSymbol("ChargePayment", "**/*.go");
-print(JSON.stringify(defs.map(d => ({ file: d.file, name: d.name, kind: d.kind }))));
-`,
-	})
-	m := AccuracyMetric{Name: "fs.findSymbol (cross-file definition)", Category: "navigation", Duration: time.Since(start).Milliseconds()}
-	if err != nil || res.IsError {
-		m.Details = fmt.Sprintf("tool error: %v %s", err, res.Text)
-		return m
-	}
 	var defs []struct {
 		File string `json:"file"`
 		Name string `json:"name"`
 		Kind string `json:"kind"`
 	}
-	if err := parseJSONFromCodeOutput(res.Text, &defs); err != nil {
-		m.Details = "parse error: " + err.Error()
+	m, ok := runCodeReadJSONAccuracy(
+		mcp,
+		"fs.findSymbol (cross-file definition)",
+		"navigation",
+		`
+const defs = fs.findSymbol("ChargePayment", "**/*.go");
+print(JSON.stringify(defs.map(d => ({ file: d.file, name: d.name, kind: d.kind }))));
+`,
+		&defs,
+	)
+	if !ok {
 		return m
 	}
 	foundExact := false
@@ -384,24 +378,21 @@ print(JSON.stringify(defs.map(d => ({ file: d.file, name: d.name, kind: d.kind }
 }
 
 func benchCallersAccuracy(mcp *MCPClient, gt *FixtureGroundTruth) AccuracyMetric {
-	start := time.Now()
-	res, err := mcp.CallTool("code_read", map[string]any{
-		"code": `
-const callers = fs.callers("ChargePayment", "**/*.go");
-print(JSON.stringify(callers.map(c => ({ file: c.file, fn: c.caller || "" }))));
-`,
-	})
-	m := AccuracyMetric{Name: "fs.callers (decoy comment/string filtering)", Category: "navigation", Duration: time.Since(start).Milliseconds()}
-	if err != nil || res.IsError {
-		m.Details = fmt.Sprintf("tool error: %v %s", err, res.Text)
-		return m
-	}
 	var got []struct {
 		File string `json:"file"`
 		Fn   string `json:"fn"`
 	}
-	if err := parseJSONFromCodeOutput(res.Text, &got); err != nil {
-		m.Details = "parse error: " + err.Error()
+	m, ok := runCodeReadJSONAccuracy(
+		mcp,
+		"fs.callers (decoy comment/string filtering)",
+		"navigation",
+		`
+const callers = fs.callers("ChargePayment", "**/*.go");
+print(JSON.stringify(callers.map(c => ({ file: c.file, fn: c.caller || "" }))));
+`,
+		&got,
+	)
+	if !ok {
 		return m
 	}
 	wantPairs := map[string]bool{}
@@ -410,65 +401,35 @@ print(JSON.stringify(callers.map(c => ({ file: c.file, fn: c.caller || "" }))));
 			wantPairs[f+"::"+fn] = true
 		}
 	}
-	gotPairs := map[string]bool{}
-	for _, c := range got {
-		key := c.File + "::" + c.Fn
-		gotPairs[key] = true
-		if wantPairs[key] {
-			m.TruePos++
-		} else {
-			m.FalsePos++
-		}
+	gotPairs := make([]string, len(got))
+	for i, c := range got {
+		gotPairs[i] = c.File + "::" + c.Fn
 	}
-	for k := range wantPairs {
-		if !gotPairs[k] {
-			m.FalseNeg++
-		}
-	}
-	m.Precision, m.Recall, m.F1 = computePRF1(m.TruePos, m.FalsePos, m.FalseNeg)
-	m.Passed = m.FalseNeg == 0 && m.FalsePos == 0
+	scoreStringSet(&m, wantPairs, gotPairs, false)
 	m.Details = fmt.Sprintf("tp=%d fp=%d fn=%d (precision=%.2f recall=%.2f)", m.TruePos, m.FalsePos, m.FalseNeg, m.Precision, m.Recall)
 	return m
 }
 
 func benchGrepFnAccuracy(mcp *MCPClient, gt *FixtureGroundTruth) AccuracyMetric {
-	start := time.Now()
-	res, err := mcp.CallTool("code_read", map[string]any{
-		"code": `
+	var got []string
+	m, ok := runCodeReadJSONAccuracy(
+		mcp,
+		"fs.grepFn (deduplicated enclosing hits)",
+		"search",
+		`
 const hits = fs.grepFn("auditLog\\(", "**/*.go");
 print(JSON.stringify(hits.map(h => h.symbol)));
 `,
-	})
-	m := AccuracyMetric{Name: "fs.grepFn (deduplicated enclosing hits)", Category: "search", Duration: time.Since(start).Milliseconds()}
-	if err != nil || res.IsError {
-		m.Details = fmt.Sprintf("tool error: %v %s", err, res.Text)
-		return m
-	}
-	var got []string
-	if err := parseJSONFromCodeOutput(res.Text, &got); err != nil {
-		m.Details = "parse error: " + err.Error()
+		&got,
+	)
+	if !ok {
 		return m
 	}
 	want := map[string]bool{}
 	for _, fn := range gt.AuditLogEnclosingFns {
 		want[fn] = true
 	}
-	seen := map[string]bool{}
-	for _, fn := range got {
-		seen[fn] = true
-		if want[fn] {
-			m.TruePos++
-		} else {
-			m.FalsePos++
-		}
-	}
-	for fn := range want {
-		if !seen[fn] {
-			m.FalseNeg++
-		}
-	}
-	m.Precision, m.Recall, m.F1 = computePRF1(m.TruePos, m.FalsePos, m.FalseNeg)
-	m.Passed = m.FalseNeg == 0 && m.FalsePos == 0
+	scoreStringSet(&m, want, got, false)
 	m.Details = fmt.Sprintf("found %v (tp=%d fp=%d fn=%d)", got, m.TruePos, m.FalsePos, m.FalseNeg)
 	return m
 }
@@ -513,15 +474,7 @@ print(JSON.stringify({ ok: r.ok, changed: r.changed }));
 		softParsed,
 		err3 == nil && !resDry.IsError && strings.Contains(resDry.Text, "dryRun=true") && beforeCfg == afterDry,
 	}
-	for _, ok := range checks {
-		if ok {
-			m.TruePos++
-		} else {
-			m.FalseNeg++
-		}
-	}
-	m.Precision, m.Recall, m.F1 = computePRF1(m.TruePos, 0, m.FalseNeg)
-	m.Passed = m.FalseNeg == 0
+	scoreBoolChecks(&m, checks)
 	m.Duration = time.Since(start).Milliseconds()
 	m.Details = fmt.Sprintf("%d/%d edit safety & rollback checks passed", m.TruePos, len(checks))
 	return m
@@ -530,6 +483,44 @@ print(JSON.stringify({ ok: r.ok, changed: r.changed }));
 // --- PART B: TOKEN EFFICIENCY SCENARIOS ---
 
 const defaultBasePromptTokens = 1200
+
+type tokenScenarioSpec struct {
+	Name              string
+	Category          string
+	RecommendedWinner string
+	Notes             string
+	ToolName          string
+	ToolArgs          map[string]any
+	NativeTurns       [][]ToolExchange
+	Verify            func(ToolCallResult) bool
+}
+
+func buildTokenScenarioMetric(name, category, recommendedWinner, notes string, verifiedAccurate bool, nativeTurns, cmTurns [][]ToolExchange) TokenScenarioMetric {
+	natSum := ComputeMultiTurnTokens(defaultBasePromptTokens, nativeTurns)
+	cmSum := ComputeMultiTurnTokens(defaultBasePromptTokens, cmTurns)
+	return TokenScenarioMetric{
+		Name:                     name,
+		Category:                 category,
+		VerifiedAccurate:         verifiedAccurate,
+		RecommendedWinner:        recommendedWinner,
+		Native:                   natSum,
+		CodeMode:                 cmSum,
+		PayloadTokenSavingsPct:   pctSavings(natSum.ToolResultTokens, cmSum.ToolResultTokens),
+		MultiTurnTokenSavingsPct: pctSavings(natSum.CumulativeInputTokens, cmSum.CumulativeInputTokens),
+		OutputTokenDelta:         cmSum.CallInputTokens - natSum.CallInputTokens,
+		Notes:                    notes,
+	}
+}
+
+func runTokenScenario(mcp *MCPClient, spec tokenScenarioSpec) TokenScenarioMetric {
+	cmRes, _ := mcp.CallTool(spec.ToolName, spec.ToolArgs)
+	cmArgs, _ := json.Marshal(spec.ToolArgs)
+	cmTurns := [][]ToolExchange{
+		{{ToolName: spec.ToolName, ArgsJSON: string(cmArgs), Output: cmRes.Text}},
+	}
+	accurate := spec.Verify != nil && spec.Verify(cmRes)
+	return buildTokenScenarioMetric(spec.Name, spec.Category, spec.RecommendedWinner, spec.Notes, accurate, spec.NativeTurns, cmTurns)
+}
 
 func benchTokRepoDiscovery(mcp *MCPClient, native *NativeWorkspace) TokenScenarioMetric {
 	// Task: Inspect all 10 module files + config + billing (12 files) to audit LegacyConfig usage.
@@ -574,27 +565,18 @@ const summary = files.map(f => {
   return f + " | syms=" + syms.join(",") + " | legacyRefs=" + refs;
 });
 print(summary.join("\n"));`
-	cmRes, _ := mcp.CallTool("code_read", map[string]any{"code": cmCode})
-	cmArgs, _ := json.Marshal(map[string]any{"code": cmCode})
-	cmTurns := [][]ToolExchange{
-		{{ToolName: "code_read", ArgsJSON: string(cmArgs), Output: cmRes.Text}},
-	}
-
-	natSum := ComputeMultiTurnTokens(defaultBasePromptTokens, nativeTurns)
-	cmSum := ComputeMultiTurnTokens(defaultBasePromptTokens, cmTurns)
-	accurate := !cmRes.IsError && strings.Contains(cmRes.Text, "webhook.go") && strings.Contains(cmRes.Text, "DefaultLegacyConfig")
-	return TokenScenarioMetric{
-		Name:                     "Repo discovery & audit (12 files)",
-		Category:                 "discovery",
-		VerifiedAccurate:         accurate,
-		RecommendedWinner:        "code_mode",
-		Native:                   natSum,
-		CodeMode:                 cmSum,
-		PayloadTokenSavingsPct:   pctSavings(natSum.ToolResultTokens, cmSum.ToolResultTokens),
-		MultiTurnTokenSavingsPct: pctSavings(natSum.CumulativeInputTokens, cmSum.CumulativeInputTokens),
-		OutputTokenDelta:         cmSum.CallInputTokens - natSum.CallInputTokens,
-		Notes:                    "1 code_read script vs glob + 12 read_file calls",
-	}
+	return runTokenScenario(mcp, tokenScenarioSpec{
+		Name:              "Repo discovery & audit (12 files)",
+		Category:          "discovery",
+		RecommendedWinner: "code_mode",
+		Notes:             "1 code_read script vs glob + 12 read_file calls",
+		ToolName:          "code_read",
+		ToolArgs:          map[string]any{"code": cmCode},
+		NativeTurns:       nativeTurns,
+		Verify: func(cmRes ToolCallResult) bool {
+			return !cmRes.IsError && strings.Contains(cmRes.Text, "webhook.go") && strings.Contains(cmRes.Text, "DefaultLegacyConfig")
+		},
+	})
 }
 
 func benchTokLargeFileLookup(mcp *MCPClient, native *NativeWorkspace) TokenScenarioMetric {
@@ -606,27 +588,18 @@ func benchTokLargeFileLookup(mcp *MCPClient, native *NativeWorkspace) TokenScena
 
 	cmCode := `const fns = fs.readFn("internal/orders/service.go", ["ComputeTaxCents", "CreateOrder"]);
 print(fns.map(f => f.text).join("\n---\n"));`
-	cmRes, _ := mcp.CallTool("code_read", map[string]any{"code": cmCode})
-	cmArgs, _ := json.Marshal(map[string]any{"code": cmCode})
-	cmTurns := [][]ToolExchange{
-		{{ToolName: "code_read", ArgsJSON: string(cmArgs), Output: cmRes.Text}},
-	}
-
-	natSum := ComputeMultiTurnTokens(defaultBasePromptTokens, nativeTurns)
-	cmSum := ComputeMultiTurnTokens(defaultBasePromptTokens, cmTurns)
-	accurate := !cmRes.IsError && strings.Contains(cmRes.Text, "TaxBasisPoints") && strings.Contains(cmRes.Text, "billing.ChargePayment")
-	return TokenScenarioMetric{
-		Name:                     "Large file targeted lookup (~550 LOC)",
-		Category:                 "slicing",
-		VerifiedAccurate:         accurate,
-		RecommendedWinner:        "code_mode",
-		Native:                   natSum,
-		CodeMode:                 cmSum,
-		PayloadTokenSavingsPct:   pctSavings(natSum.ToolResultTokens, cmSum.ToolResultTokens),
-		MultiTurnTokenSavingsPct: pctSavings(natSum.CumulativeInputTokens, cmSum.CumulativeInputTokens),
-		OutputTokenDelta:         cmSum.CallInputTokens - natSum.CallInputTokens,
-		Notes:                    "AST readFn batch slice vs full read_file",
-	}
+	return runTokenScenario(mcp, tokenScenarioSpec{
+		Name:              "Large file targeted lookup (~550 LOC)",
+		Category:          "slicing",
+		RecommendedWinner: "code_mode",
+		Notes:             "AST readFn batch slice vs full read_file",
+		ToolName:          "code_read",
+		ToolArgs:          map[string]any{"code": cmCode},
+		NativeTurns:       nativeTurns,
+		Verify: func(cmRes ToolCallResult) bool {
+			return !cmRes.IsError && strings.Contains(cmRes.Text, "TaxBasisPoints") && strings.Contains(cmRes.Text, "billing.ChargePayment")
+		},
+	})
 }
 
 func benchTokCallerAudit(mcp *MCPClient, native *NativeWorkspace) TokenScenarioMetric {
@@ -651,32 +624,23 @@ func benchTokCallerAudit(mcp *MCPClient, native *NativeWorkspace) TokenScenarioM
 const callers = fs.callers("ChargePayment", "**/*.go");
 print("DEF:", JSON.stringify(def.map(d => d.file + ":" + d.startLine)));
 print("CALLERS:", JSON.stringify(callers.map(c => ({ file: c.file, fn: c.caller, lines: c.hitLines }))));`
-	cmRes, _ := mcp.CallTool("code_read", map[string]any{"code": cmCode})
-	cmArgs, _ := json.Marshal(map[string]any{"code": cmCode})
-	cmTurns := [][]ToolExchange{
-		{{ToolName: "code_read", ArgsJSON: string(cmArgs), Output: cmRes.Text}},
-	}
-
-	natSum := ComputeMultiTurnTokens(defaultBasePromptTokens, nativeTurns)
-	cmSum := ComputeMultiTurnTokens(defaultBasePromptTokens, cmTurns)
-	accurate := !cmRes.IsError &&
-		strings.Contains(cmRes.Text, "CreateOrder") &&
-		strings.Contains(cmRes.Text, "RetryCharge") &&
-		strings.Contains(cmRes.Text, "RenewMonthly") &&
-		strings.Contains(cmRes.Text, "HandleManualCapture") &&
-		!strings.Contains(cmRes.Text, "DescribeChargeFlow")
-	return TokenScenarioMetric{
-		Name:                     "Cross-file caller & impact audit",
-		Category:                 "navigation",
-		VerifiedAccurate:         accurate,
-		RecommendedWinner:        "code_mode",
-		Native:                   natSum,
-		CodeMode:                 cmSum,
-		PayloadTokenSavingsPct:   pctSavings(natSum.ToolResultTokens, cmSum.ToolResultTokens),
-		MultiTurnTokenSavingsPct: pctSavings(natSum.CumulativeInputTokens, cmSum.CumulativeInputTokens),
-		OutputTokenDelta:         cmSum.CallInputTokens - natSum.CallInputTokens,
-		Notes:                    "findSymbol + callers filters out comment/string decoys in 1 turn",
-	}
+	return runTokenScenario(mcp, tokenScenarioSpec{
+		Name:              "Cross-file caller & impact audit",
+		Category:          "navigation",
+		RecommendedWinner: "code_mode",
+		Notes:             "findSymbol + callers filters out comment/string decoys in 1 turn",
+		ToolName:          "code_read",
+		ToolArgs:          map[string]any{"code": cmCode},
+		NativeTurns:       nativeTurns,
+		Verify: func(cmRes ToolCallResult) bool {
+			return !cmRes.IsError &&
+				strings.Contains(cmRes.Text, "CreateOrder") &&
+				strings.Contains(cmRes.Text, "RetryCharge") &&
+				strings.Contains(cmRes.Text, "RenewMonthly") &&
+				strings.Contains(cmRes.Text, "HandleManualCapture") &&
+				!strings.Contains(cmRes.Text, "DescribeChargeFlow")
+		},
+	})
 }
 
 func benchTokGrepFnAudit(mcp *MCPClient, native *NativeWorkspace) TokenScenarioMetric {
@@ -689,27 +653,18 @@ func benchTokGrepFnAudit(mcp *MCPClient, native *NativeWorkspace) TokenScenarioM
 
 	cmCode := `const hits = fs.grepFn("auditLog\\(", "**/*.go");
 print(hits.map(h => h.file + ":" + h.symbol + " hits=" + JSON.stringify(h.hitLines)).join("\n"));`
-	cmRes, _ := mcp.CallTool("code_read", map[string]any{"code": cmCode})
-	cmArgs, _ := json.Marshal(map[string]any{"code": cmCode})
-	cmTurns := [][]ToolExchange{
-		{{ToolName: "code_read", ArgsJSON: string(cmArgs), Output: cmRes.Text}},
-	}
-
-	natSum := ComputeMultiTurnTokens(defaultBasePromptTokens, nativeTurns)
-	cmSum := ComputeMultiTurnTokens(defaultBasePromptTokens, cmTurns)
-	accurate := !cmRes.IsError && strings.Contains(cmRes.Text, "CancelOrder") && strings.Contains(cmRes.Text, "CreateOrder")
-	return TokenScenarioMetric{
-		Name:                     "Pattern-to-function audit (grepFn)",
-		Category:                 "search",
-		VerifiedAccurate:         accurate,
-		RecommendedWinner:        "code_mode",
-		Native:                   natSum,
-		CodeMode:                 cmSum,
-		PayloadTokenSavingsPct:   pctSavings(natSum.ToolResultTokens, cmSum.ToolResultTokens),
-		MultiTurnTokenSavingsPct: pctSavings(natSum.CumulativeInputTokens, cmSum.CumulativeInputTokens),
-		OutputTokenDelta:         cmSum.CallInputTokens - natSum.CallInputTokens,
-		Notes:                    "grepFn returns deduplicated enclosing scopes in 1 call",
-	}
+	return runTokenScenario(mcp, tokenScenarioSpec{
+		Name:              "Pattern-to-function audit (grepFn)",
+		Category:          "search",
+		RecommendedWinner: "code_mode",
+		Notes:             "grepFn returns deduplicated enclosing scopes in 1 call",
+		ToolName:          "code_read",
+		ToolArgs:          map[string]any{"code": cmCode},
+		NativeTurns:       nativeTurns,
+		Verify: func(cmRes ToolCallResult) bool {
+			return !cmRes.IsError && strings.Contains(cmRes.Text, "CancelOrder") && strings.Contains(cmRes.Text, "CreateOrder")
+		},
+	})
 }
 
 func benchTokBulkRefactor12(serverBin string) TokenScenarioMetric {
@@ -760,32 +715,22 @@ for (const f of files) {
   fs.edit(f, "LegacyConfig", "RuntimeConfig", { replaceAll: true });
 }
 print("Updated " + files.length + " files");`
-	cmRes, _ := mcp.CallTool("code_exec", map[string]any{"code": cmCode, "diffMode": "stat"})
-	cmArgs, _ := json.Marshal(map[string]any{"code": cmCode, "diffMode": "stat"})
-	cmTurns := [][]ToolExchange{
-		{{ToolName: "code_exec", ArgsJSON: string(cmArgs), Output: cmRes.Text}},
-	}
-
-	// Verify code_exec refactor still compiles & passes go test!
-	cmWS, _ := NewNativeWorkspace(gtCM.RootDir)
-	testOut, _ := cmWS.RunCommand("go test ./...", 45*time.Second)
-	remOut, _ := cmWS.Grep("LegacyConfig", "**/*.go", 10)
-	accurate := !cmRes.IsError && strings.HasPrefix(testOut, "exit 0") && remOut == "(no matches)"
-
-	natSum := ComputeMultiTurnTokens(defaultBasePromptTokens, nativeTurns)
-	cmSum := ComputeMultiTurnTokens(defaultBasePromptTokens, cmTurns)
-	return TokenScenarioMetric{
-		Name:                     "14-file mechanical bulk refactor",
-		Category:                 "refactor",
-		VerifiedAccurate:         accurate,
-		RecommendedWinner:        "code_mode",
-		Native:                   natSum,
-		CodeMode:                 cmSum,
-		PayloadTokenSavingsPct:   pctSavings(natSum.ToolResultTokens, cmSum.ToolResultTokens),
-		MultiTurnTokenSavingsPct: pctSavings(natSum.CumulativeInputTokens, cmSum.CumulativeInputTokens),
-		OutputTokenDelta:         cmSum.CallInputTokens - natSum.CallInputTokens,
-		Notes:                    "1 atomic code_exec (diffMode=stat) vs 14 read + 14 edit calls",
-	}
+	return runTokenScenario(mcp, tokenScenarioSpec{
+		Name:              "14-file mechanical bulk refactor",
+		Category:          "refactor",
+		RecommendedWinner: "code_mode",
+		Notes:             "1 atomic code_exec (diffMode=stat) vs 14 read + 14 edit calls",
+		ToolName:          "code_exec",
+		ToolArgs:          map[string]any{"code": cmCode, "diffMode": "stat"},
+		NativeTurns:       nativeTurns,
+		Verify: func(cmRes ToolCallResult) bool {
+			// Verify code_exec refactor still compiles & passes go test!
+			cmWS, _ := NewNativeWorkspace(gtCM.RootDir)
+			testOut, _ := cmWS.RunCommand("go test ./...", 45*time.Second)
+			remOut, _ := cmWS.Grep("LegacyConfig", "**/*.go", 10)
+			return !cmRes.IsError && strings.HasPrefix(testOut, "exit 0") && remOut == "(no matches)"
+		},
+	})
 }
 
 func benchTokNoisyTestCheck(mcp *MCPClient, native *NativeWorkspace) TokenScenarioMetric {
@@ -798,27 +743,18 @@ func benchTokNoisyTestCheck(mcp *MCPClient, native *NativeWorkspace) TokenScenar
 
 	cmCode := fmt.Sprintf(`const r = sh.check(%q);
 print(JSON.stringify({ ok: r.ok, code: r.code, tail: r.tail }));`, noisyCmd)
-	cmRes, _ := mcp.CallTool("code_exec", map[string]any{"code": cmCode})
-	cmArgs, _ := json.Marshal(map[string]any{"code": cmCode})
-	cmTurns := [][]ToolExchange{
-		{{ToolName: "code_exec", ArgsJSON: string(cmArgs), Output: cmRes.Text}},
-	}
-
-	natSum := ComputeMultiTurnTokens(defaultBasePromptTokens, nativeTurns)
-	cmSum := ComputeMultiTurnTokens(defaultBasePromptTokens, cmTurns)
-	accurate := !cmRes.IsError && strings.Contains(cmRes.Text, `"ok":true`)
-	return TokenScenarioMetric{
-		Name:                     "Noisy test/command output filtering",
-		Category:                 "shell",
-		VerifiedAccurate:         accurate,
-		RecommendedWinner:        "code_mode",
-		Native:                   natSum,
-		CodeMode:                 cmSum,
-		PayloadTokenSavingsPct:   pctSavings(natSum.ToolResultTokens, cmSum.ToolResultTokens),
-		MultiTurnTokenSavingsPct: pctSavings(natSum.CumulativeInputTokens, cmSum.CumulativeInputTokens),
-		OutputTokenDelta:         cmSum.CallInputTokens - natSum.CallInputTokens,
-		Notes:                    "sh.check distills 200+ verbose lines down to status + tail",
-	}
+	return runTokenScenario(mcp, tokenScenarioSpec{
+		Name:              "Noisy test/command output filtering",
+		Category:          "shell",
+		RecommendedWinner: "code_mode",
+		Notes:             "sh.check distills 200+ verbose lines down to status + tail",
+		ToolName:          "code_exec",
+		ToolArgs:          map[string]any{"code": cmCode},
+		NativeTurns:       nativeTurns,
+		Verify: func(cmRes ToolCallResult) bool {
+			return !cmRes.IsError && strings.Contains(cmRes.Text, `"ok":true`)
+		},
+	})
 }
 
 func benchTokSingleSmallFileControl(mcp *MCPClient, native *NativeWorkspace) TokenScenarioMetric {
@@ -830,27 +766,18 @@ func benchTokSingleSmallFileControl(mcp *MCPClient, native *NativeWorkspace) Tok
 	}
 
 	cmCode := `print(fs.read("internal/config/config.go"));`
-	cmRes, _ := mcp.CallTool("code_read", map[string]any{"code": cmCode})
-	cmArgs, _ := json.Marshal(map[string]any{"code": cmCode})
-	cmTurns := [][]ToolExchange{
-		{{ToolName: "code_read", ArgsJSON: string(cmArgs), Output: cmRes.Text}},
-	}
-
-	natSum := ComputeMultiTurnTokens(defaultBasePromptTokens, nativeTurns)
-	cmSum := ComputeMultiTurnTokens(defaultBasePromptTokens, cmTurns)
-	accurate := !cmRes.IsError && strings.Contains(cmRes.Text, "LegacyConfig")
-	return TokenScenarioMetric{
-		Name:                     "Control: 1 known tiny file (18 LOC)",
-		Category:                 "control",
-		VerifiedAccurate:         accurate,
-		RecommendedWinner:        "native",
-		Native:                   natSum,
-		CodeMode:                 cmSum,
-		PayloadTokenSavingsPct:   pctSavings(natSum.ToolResultTokens, cmSum.ToolResultTokens),
-		MultiTurnTokenSavingsPct: pctSavings(natSum.CumulativeInputTokens, cmSum.CumulativeInputTokens),
-		OutputTokenDelta:         cmSum.CallInputTokens - natSum.CallInputTokens,
-		Notes:                    "Control case validating Hybrid Policy (native is simpler/cheaper for 1 tiny file)",
-	}
+	return runTokenScenario(mcp, tokenScenarioSpec{
+		Name:              "Control: 1 known tiny file (18 LOC)",
+		Category:          "control",
+		RecommendedWinner: "native",
+		Notes:             "Control case validating Hybrid Policy (native is simpler/cheaper for 1 tiny file)",
+		ToolName:          "code_read",
+		ToolArgs:          map[string]any{"code": cmCode},
+		NativeTurns:       nativeTurns,
+		Verify: func(cmRes ToolCallResult) bool {
+			return !cmRes.IsError && strings.Contains(cmRes.Text, "LegacyConfig")
+		},
+	})
 }
 
 // FormatOfflineMarkdown renders the OfflineReport as clean GitHub-flavored Markdown.
