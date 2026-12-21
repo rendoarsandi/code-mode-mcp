@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -5664,6 +5665,213 @@ func TestGlobalGitValidationCacheDefensiveCopyLRUAndOverflow(t *testing.T) {
 		_, _, puts, size := globalGitValidation.stats()
 		if puts != 0 || size != 0 {
 			t.Fatalf("expected overflowed fingerprint to skip global cache (puts=0 size=0), got puts=%d size=%d", puts, size)
+		}
+	})
+}
+
+func TestGitValidationFingerprintParentGroupedVerify(t *testing.T) {
+	t.Run("modify_file_inside_fanout_dir_invalidates_and_revalidates", func(t *testing.T) {
+		globalGitValidation.reset()
+		t.Cleanup(globalGitValidation.reset)
+
+		ws := makeGitRepoWithLooseObjects(t, 256)
+		ageGitRepoTimestamps(t, ws, 10*time.Second)
+
+		s1 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
+		if _, err := s1.getValidatedGitConfigOverrides(ws); err != nil {
+			t.Fatalf("warm-up validation failed: %v", err)
+		}
+		key := gitValidationCacheKey{root: ws, boundaryRoot: ws}
+		_, fp, ok := globalGitValidation.getVerifiedWithFingerprint(key)
+		if !ok || fp == nil {
+			t.Fatalf("expected cached fingerprint hit after warm-up")
+		}
+		if !fp.finalized || len(fp.verifyGroups) == 0 {
+			t.Fatalf("expected finalized parent-grouped verification plan, got finalized=%v groups=%d", fp.finalized, len(fp.verifyGroups))
+		}
+
+		// Adding a file inside .git/objects/ab updates .git/objects/ab mtime
+		// without changing .git/objects mtime.
+		fanoutDir := filepath.Join(ws, ".git", "objects", "ab")
+		mustWriteBytes(t, filepath.Join(fanoutDir, "deadbeef"), []byte("obj"))
+
+		if fp.verify(time.Now(), gitValidationTimestampGuardWindow) {
+			t.Fatalf("expected fp.verify to return false after modifying .git/objects/ab")
+		}
+		if _, _, hit := globalGitValidation.getVerifiedWithFingerprint(key); hit {
+			t.Fatalf("expected global cache miss after modifying .git/objects/ab")
+		}
+
+		// Full re-validation should succeed and re-populate once timestamps age.
+		ageGitRepoTimestamps(t, ws, 10*time.Second)
+		s2 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
+		if _, err := s2.getValidatedGitConfigOverrides(ws); err != nil {
+			t.Fatalf("re-validation failed: %v", err)
+		}
+		if _, _, hit := globalGitValidation.getVerifiedWithFingerprint(key); !hit {
+			t.Fatalf("expected cache hit after re-validation and aging")
+		}
+	})
+
+	t.Run("replace_fanout_dir_with_symlink_invalidates_and_rejects", func(t *testing.T) {
+		globalGitValidation.reset()
+		t.Cleanup(globalGitValidation.reset)
+
+		ws := makeGitRepoWithLooseObjects(t, 256)
+		outside := t.TempDir()
+		ageGitRepoTimestamps(t, ws, 10*time.Second)
+
+		s1 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
+		if _, err := s1.getValidatedGitConfigOverrides(ws); err != nil {
+			t.Fatalf("warm-up validation failed: %v", err)
+		}
+		key := gitValidationCacheKey{root: ws, boundaryRoot: ws}
+		_, fp, ok := globalGitValidation.getVerifiedWithFingerprint(key)
+		if !ok || fp == nil {
+			t.Fatalf("expected cached fingerprint hit")
+		}
+
+		fanoutDir := filepath.Join(ws, ".git", "objects", "ab")
+		if err := os.RemoveAll(fanoutDir); err != nil {
+			t.Fatalf("remove fanout dir: %v", err)
+		}
+		if err := os.Symlink(outside, fanoutDir); err != nil {
+			t.Fatalf("symlink fanout dir: %v", err)
+		}
+
+		if fp.verify(time.Now(), gitValidationTimestampGuardWindow) {
+			t.Fatalf("expected fp.verify to return false after replacing .git/objects/ab with symlink")
+		}
+		s2 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
+		if _, err := s2.getValidatedGitConfigOverrides(ws); err == nil {
+			t.Fatalf("expected full re-validation to reject symlinked .git/objects/ab")
+		}
+	})
+
+	t.Run("replace_objects_dir_with_symlink_invalidates_and_rejects", func(t *testing.T) {
+		globalGitValidation.reset()
+		t.Cleanup(globalGitValidation.reset)
+
+		ws := makeGitRepoWithLooseObjects(t, 256)
+		outside := t.TempDir()
+		ageGitRepoTimestamps(t, ws, 10*time.Second)
+
+		s1 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
+		if _, err := s1.getValidatedGitConfigOverrides(ws); err != nil {
+			t.Fatalf("warm-up validation failed: %v", err)
+		}
+		key := gitValidationCacheKey{root: ws, boundaryRoot: ws}
+		_, fp, ok := globalGitValidation.getVerifiedWithFingerprint(key)
+		if !ok || fp == nil {
+			t.Fatalf("expected cached fingerprint hit")
+		}
+
+		objectsDir := filepath.Join(ws, ".git", "objects")
+		if err := os.RemoveAll(objectsDir); err != nil {
+			t.Fatalf("remove objects dir: %v", err)
+		}
+		if err := os.Symlink(outside, objectsDir); err != nil {
+			t.Fatalf("symlink objects dir: %v", err)
+		}
+
+		if fp.verify(time.Now(), gitValidationTimestampGuardWindow) {
+			t.Fatalf("expected fp.verify to return false after replacing .git/objects with symlink")
+		}
+		s2 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
+		if _, err := s2.getValidatedGitConfigOverrides(ws); err == nil {
+			t.Fatalf("expected full re-validation to reject symlinked .git/objects")
+		}
+	})
+
+	t.Run("create_previously_absent_path_invalidates", func(t *testing.T) {
+		dir := t.TempDir()
+		absentPath := filepath.Join(dir, "previously-absent")
+		oldTime := time.Now().Add(-10 * time.Second)
+		if err := os.Chtimes(dir, oldTime, oldTime); err != nil {
+			t.Fatalf("chtimes dir: %v", err)
+		}
+
+		fp := newGitValidationFingerprint(16)
+		fp.recordLstat(dir)
+		fp.recordAbsent(absentPath)
+		fp.finalize()
+
+		if !fp.verify(time.Now(), gitValidationTimestampGuardWindow) {
+			t.Fatalf("expected fp.verify to pass while absent path does not exist")
+		}
+
+		mustWriteBytes(t, absentPath, []byte("created"))
+		if err := os.Chtimes(dir, oldTime, oldTime); err != nil {
+			t.Fatalf("restore dir mtime: %v", err)
+		}
+		if fp.verify(time.Now(), gitValidationTimestampGuardWindow) {
+			t.Fatalf("expected fp.verify to return false after creating previously absent path")
+		}
+	})
+
+	t.Run("unfinalized_fingerprint_falls_back_cleanly", func(t *testing.T) {
+		dir := t.TempDir()
+		filePath := filepath.Join(dir, "sample.txt")
+		mustWriteBytes(t, filePath, []byte("hello"))
+		oldTime := time.Now().Add(-10 * time.Second)
+		if err := os.Chtimes(filePath, oldTime, oldTime); err != nil {
+			t.Fatalf("chtimes file: %v", err)
+		}
+		if err := os.Chtimes(dir, oldTime, oldTime); err != nil {
+			t.Fatalf("chtimes dir: %v", err)
+		}
+
+		fp := newGitValidationFingerprint(16)
+		fp.recordLstat(dir)
+		fp.recordLstat(filePath)
+		// Deliberately skip fp.finalize().
+		if fp.finalized {
+			t.Fatalf("expected unfinalized fingerprint")
+		}
+		if !fp.verify(time.Now(), gitValidationTimestampGuardWindow) {
+			t.Fatalf("expected unfinalized fp.verify to succeed")
+		}
+		mustWriteBytes(t, filePath, []byte("changed-content"))
+		if fp.verify(time.Now(), gitValidationTimestampGuardWindow) {
+			t.Fatalf("expected unfinalized fp.verify to detect file modification")
+		}
+	})
+
+	t.Run("concurrent_getVerifiedWithFingerprint_race_free", func(t *testing.T) {
+		globalGitValidation.reset()
+		t.Cleanup(globalGitValidation.reset)
+
+		ws := makeGitRepoWithLooseObjects(t, 256)
+		ageGitRepoTimestamps(t, ws, 10*time.Second)
+
+		s0 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
+		if _, err := s0.getValidatedGitConfigOverrides(ws); err != nil {
+			t.Fatalf("warm-up validation failed: %v", err)
+		}
+		key := gitValidationCacheKey{root: ws, boundaryRoot: ws}
+
+		var wg sync.WaitGroup
+		errCh := make(chan string, 16)
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 20; i++ {
+					_, _, ok := globalGitValidation.getVerifiedWithFingerprint(key)
+					if !ok {
+						select {
+						case errCh <- "unexpected cache miss during concurrent verification":
+						default:
+						}
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		close(errCh)
+		for msg := range errCh {
+			t.Fatal(msg)
 		}
 	})
 }

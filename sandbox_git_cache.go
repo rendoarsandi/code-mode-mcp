@@ -260,22 +260,49 @@ const (
 )
 
 type gitFingerprintEntry struct {
-	path      string
-	kind      gitFingerprintKind
-	mode      fs.FileMode
-	size      int64
-	modTime   time.Time
-	dev       uint64
-	ino       uint64
-	hasDevIno bool
+	path       string
+	kind       gitFingerprintKind
+	mode       fs.FileMode
+	size       int64
+	modTime    time.Time
+	dev        uint64
+	ino        uint64
+	hasDevIno  bool
+	rawMode    uint32
+	mtimeSec   int64
+	mtimeNsec  int64
+	hasRawStat bool
+}
+
+type gitFingerprintCompiledEntry struct {
+	kind       gitFingerprintKind
+	hasDevIno  bool
+	hasRawStat bool
+	rawMode    uint32
+	mode       fs.FileMode
+	size       int64
+	mtimeSec   int64
+	mtimeNsec  int64
+	modTime    time.Time
+	dev        uint64
+	ino        uint64
+	cpath      []byte // NUL-terminated basename (for group child) or full path (for group parent / ungrouped)
+}
+
+type gitFingerprintVerifyGroup struct {
+	parent   gitFingerprintCompiledEntry
+	children []gitFingerprintCompiledEntry
 }
 
 type gitValidationFingerprint struct {
-	entries    []gitFingerprintEntry
-	seen       map[string]struct{}
-	maxModTime time.Time
-	overflow   bool
-	maxPaths   int
+	entries         []gitFingerprintEntry
+	seen            map[string]struct{}
+	maxModTime      time.Time
+	overflow        bool
+	maxPaths        int
+	finalized       bool
+	verifyGroups    []gitFingerprintVerifyGroup
+	verifyUngrouped []gitFingerprintCompiledEntry
 }
 
 func newGitValidationFingerprint(maxPaths int) *gitValidationFingerprint {
@@ -313,6 +340,9 @@ func (fp *gitValidationFingerprint) markUncacheable() {
 	fp.overflow = true
 	fp.entries = nil
 	fp.seen = nil
+	fp.finalized = false
+	fp.verifyGroups = nil
+	fp.verifyUngrouped = nil
 }
 
 func (fp *gitValidationFingerprint) addEntry(entry gitFingerprintEntry) {
@@ -330,6 +360,11 @@ func (fp *gitValidationFingerprint) addEntry(entry gitFingerprintEntry) {
 	entry.path = cleanPath
 	fp.seen[cleanPath] = struct{}{}
 	fp.entries = append(fp.entries, entry)
+	if fp.finalized {
+		fp.finalized = false
+		fp.verifyGroups = nil
+		fp.verifyUngrouped = nil
+	}
 	if entry.kind != gitFingerprintAbsent && (fp.maxModTime.IsZero() || entry.modTime.After(fp.maxModTime)) {
 		fp.maxModTime = entry.modTime
 	}
@@ -340,7 +375,7 @@ func (fp *gitValidationFingerprint) recordFile(path string, info fs.FileInfo) {
 		return
 	}
 	dev, ino, hasDevIno := fileStatDevIno(info)
-	fp.addEntry(gitFingerprintEntry{
+	entry := gitFingerprintEntry{
 		path:      path,
 		kind:      gitFingerprintFile,
 		mode:      info.Mode(),
@@ -349,7 +384,9 @@ func (fp *gitValidationFingerprint) recordFile(path string, info fs.FileInfo) {
 		dev:       dev,
 		ino:       ino,
 		hasDevIno: hasDevIno,
-	})
+	}
+	fillGitFingerprintRawStat(&entry, info)
+	fp.addEntry(entry)
 }
 
 func (fp *gitValidationFingerprint) recordDir(path string, info fs.FileInfo) {
@@ -357,7 +394,7 @@ func (fp *gitValidationFingerprint) recordDir(path string, info fs.FileInfo) {
 		return
 	}
 	dev, ino, hasDevIno := fileStatDevIno(info)
-	fp.addEntry(gitFingerprintEntry{
+	entry := gitFingerprintEntry{
 		path:      path,
 		kind:      gitFingerprintDir,
 		mode:      info.Mode(),
@@ -365,7 +402,9 @@ func (fp *gitValidationFingerprint) recordDir(path string, info fs.FileInfo) {
 		dev:       dev,
 		ino:       ino,
 		hasDevIno: hasDevIno,
-	})
+	}
+	fillGitFingerprintRawStat(&entry, info)
+	fp.addEntry(entry)
 }
 
 func (fp *gitValidationFingerprint) recordPathInfo(path string, info fs.FileInfo) {
@@ -407,9 +446,139 @@ func (fp *gitValidationFingerprint) recordAbsent(path string) {
 	})
 }
 
+func makeCompiledGitFingerprintEntry(src *gitFingerprintEntry, cpath []byte) gitFingerprintCompiledEntry {
+	return gitFingerprintCompiledEntry{
+		kind:       src.kind,
+		hasDevIno:  src.hasDevIno,
+		hasRawStat: src.hasRawStat,
+		rawMode:    src.rawMode,
+		mode:       src.mode,
+		size:       src.size,
+		mtimeSec:   src.mtimeSec,
+		mtimeNsec:  src.mtimeNsec,
+		modTime:    src.modTime,
+		dev:        src.dev,
+		ino:        src.ino,
+		cpath:      cpath,
+	}
+}
+
 func (fp *gitValidationFingerprint) finalize() {
 	// Keep fp.seen populated for O(depth) tracksPath lookups during scoped
 	// write invalidation; fp.seen is already bounded by fp.maxPaths.
+	if fp == nil || fp.overflow || len(fp.entries) == 0 {
+		return
+	}
+	fp.buildVerifyPlan()
+}
+
+func (fp *gitValidationFingerprint) buildVerifyPlan() {
+	n := len(fp.entries)
+	dirIdx := make(map[string]int, n)
+	for i := range fp.entries {
+		if fp.entries[i].kind == gitFingerprintDir {
+			dirIdx[fp.entries[i].path] = i
+		}
+	}
+
+	parentOf := make([]int, n)
+	baseNames := make([]string, n)
+	rawChildCount := make([]int, n)
+	for i := range fp.entries {
+		parentOf[i] = -1
+		p := fp.entries[i].path
+		if p == "" || strings.IndexByte(p, 0) >= 0 {
+			// Invalid path for C-string encoding; fall back to portable verify.
+			fp.finalized = false
+			fp.verifyGroups = nil
+			fp.verifyUngrouped = nil
+			return
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			continue
+		}
+		if pIdx, ok := dirIdx[parent]; ok && pIdx != i {
+			base := filepath.Base(p)
+			if base != "" && base != "." && base != ".." && !strings.ContainsRune(base, filepath.Separator) {
+				parentOf[i] = pIdx
+				baseNames[i] = base
+				rawChildCount[pIdx]++
+			}
+		}
+	}
+
+	// Count grouped children for each parent directory, excluding entries that
+	// are themselves parents of other entries so each directory is verified once.
+	actualChildCount := make([]int, n)
+	for i := range fp.entries {
+		if rawChildCount[i] == 0 && parentOf[i] >= 0 {
+			actualChildCount[parentOf[i]]++
+		}
+	}
+
+	// Entries whose own actualChildCount == 0 (including dirs whose only
+	// children became their own parent groups) can be grouped under their
+	// parent if that parent has actualChildCount > 0.
+	groupCount := 0
+	ungroupedCount := 0
+	totalArenaBytes := 0
+	for i := range fp.entries {
+		switch {
+		case actualChildCount[i] > 0:
+			groupCount++
+			totalArenaBytes += len(fp.entries[i].path) + 1
+		case parentOf[i] >= 0 && actualChildCount[parentOf[i]] > 0:
+			// Also count promoted child if it previously had rawChildCount > 0.
+			if rawChildCount[i] > 0 {
+				actualChildCount[parentOf[i]]++
+			}
+			totalArenaBytes += len(baseNames[i]) + 1
+		default:
+			ungroupedCount++
+			totalArenaBytes += len(fp.entries[i].path) + 1
+		}
+	}
+
+	arena := make([]byte, 0, totalArenaBytes)
+	appendNul := func(s string) []byte {
+		start := len(arena)
+		arena = append(arena, s...)
+		arena = append(arena, 0)
+		return arena[start:len(arena):len(arena)]
+	}
+
+	groups := make([]gitFingerprintVerifyGroup, 0, groupCount)
+	groupSlot := make([]int, n)
+	for i := range groupSlot {
+		groupSlot[i] = -1
+	}
+	for i := range fp.entries {
+		if actualChildCount[i] > 0 {
+			groupSlot[i] = len(groups)
+			groups = append(groups, gitFingerprintVerifyGroup{
+				parent:   makeCompiledGitFingerprintEntry(&fp.entries[i], appendNul(fp.entries[i].path)),
+				children: make([]gitFingerprintCompiledEntry, 0, actualChildCount[i]),
+			})
+		}
+	}
+
+	ungrouped := make([]gitFingerprintCompiledEntry, 0, ungroupedCount)
+	for i := range fp.entries {
+		if actualChildCount[i] > 0 {
+			continue
+		}
+		if pIdx := parentOf[i]; pIdx >= 0 && groupSlot[pIdx] >= 0 {
+			slot := groupSlot[pIdx]
+			groups[slot].children = append(groups[slot].children, makeCompiledGitFingerprintEntry(&fp.entries[i], appendNul(baseNames[i])))
+			continue
+		}
+		ungrouped = append(ungrouped, makeCompiledGitFingerprintEntry(&fp.entries[i], appendNul(fp.entries[i].path)))
+	}
+
+	fp.verifyGroups = groups
+	fp.verifyUngrouped = ungrouped
+	fp.finalized = true
 }
 
 func (fp *gitValidationFingerprint) tracksPath(path string) bool {
@@ -443,6 +612,13 @@ func (fp *gitValidationFingerprint) verify(now time.Time, guardWindow time.Durat
 	if fp == nil || fp.overflow || len(fp.entries) == 0 {
 		return false
 	}
+	if !fp.finalized {
+		return fp.verifyPortable(now, guardWindow)
+	}
+	return fp.verifyFinalized(now, guardWindow)
+}
+
+func (fp *gitValidationFingerprint) verifyPortable(now time.Time, guardWindow time.Duration) bool {
 	for _, entry := range fp.entries {
 		info, err := os.Lstat(entry.path)
 		if entry.kind == gitFingerprintAbsent {
