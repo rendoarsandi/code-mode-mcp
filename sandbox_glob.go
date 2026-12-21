@@ -775,12 +775,14 @@ func narrowWalkRoot(realRoot, staticPrefix string, ignoreGlobs compiledGlobSet) 
 	return cur, true
 }
 
-type walkEntriesState struct {
+type walkEntriesState[T any] struct {
 	s           *sandbox
 	ctx         context.Context
 	includeGlob compiledGlob
 	ignoreGlobs compiledGlobSet
 	allow       func(rel string) bool
+	makeItem    func(rel, abs string) T
+	needAbs     bool
 	hasDirPrune bool
 	maxDepth    int
 	absRelStart int
@@ -790,7 +792,7 @@ type walkEntriesState struct {
 	stopped     atomic.Bool
 }
 
-func (w *walkEntriesState) scanDir(dir walkDirTask, localOut *[]walkedFile, childDirs *[]walkDirTask, relBuf *[]byte, initCap int) {
+func (w *walkEntriesState[T]) scanDir(dir walkDirTask, localOut *[]T, childDirs *[]walkDirTask, relBuf *[]byte, initCap int) {
 	if w.stopped.Load() {
 		return
 	}
@@ -863,7 +865,11 @@ func (w *walkEntriesState) scanDir(dir walkDirTask, localOut *[]walkedFile, chil
 		}
 		var abs, childRel string
 		if isSymlink {
-			childRel = joinRelChild(dir.rel, name)
+			if prefixLen == 0 {
+				childRel = name
+			} else {
+				childRel = string(buf)
+			}
 			if w.allow != nil && !w.allow(childRel) {
 				continue
 			}
@@ -872,9 +878,18 @@ func (w *walkEntriesState) scanDir(dir walkDirTask, localOut *[]walkedFile, chil
 			if !ok {
 				continue
 			}
-		} else {
+		} else if w.needAbs {
 			abs = joinAbsChild(dir.abs, name)
 			childRel = childRelFromAbs(abs, w.absRelStart, dir.rel, name)
+			if w.allow != nil && !w.allow(childRel) {
+				continue
+			}
+		} else {
+			if prefixLen == 0 {
+				childRel = name
+			} else {
+				childRel = string(buf)
+			}
 			if w.allow != nil && !w.allow(childRel) {
 				continue
 			}
@@ -886,20 +901,20 @@ func (w *walkEntriesState) scanDir(dir walkDirTask, localOut *[]walkedFile, chil
 		}
 		if *localOut == nil {
 			capHint := max(initCap, min(len(entries), 256, w.maxFiles))
-			*localOut = make([]walkedFile, 0, capHint)
+			*localOut = make([]T, 0, capHint)
 		}
-		*localOut = append(*localOut, walkedFile{rel: childRel, abs: abs, verified: true})
+		*localOut = append(*localOut, w.makeItem(childRel, abs))
 	}
 	*relBuf = buf
 }
 
-func (w *walkEntriesState) runParallel(rootSubdirs []walkDirTask, workers int) [][]walkedFile {
+func (w *walkEntriesState[T]) runParallel(rootSubdirs []walkDirTask, workers int) [][]T {
 	q := newWalkDirQueue(rootSubdirs)
-	workerOuts := make([][]walkedFile, workers)
+	workerOuts := make([][]T, workers)
 	workerInitCap := min(w.maxFiles, 128)
 
 	runWorker := func(workerIdx int) {
-		var localOut []walkedFile
+		var localOut []T
 		var childDirs []walkDirTask
 		relBuf := make([]byte, 0, 128)
 		for {
@@ -927,10 +942,10 @@ func (w *walkEntriesState) runParallel(rootSubdirs []walkDirTask, workers int) [
 	return workerOuts
 }
 
-func mergeWalkedFiles(rootOut []walkedFile, workerOuts [][]walkedFile) []walkedFile {
+func mergeWalkedSlices[T any](rootOut []T, workerOuts [][]T) []T {
 	total := len(rootOut)
 	nonEmpty := 0
-	var single []walkedFile
+	var single []T
 	if len(rootOut) > 0 {
 		nonEmpty++
 		single = rootOut
@@ -948,7 +963,7 @@ func mergeWalkedFiles(rootOut []walkedFile, workerOuts [][]walkedFile) []walkedF
 	if total == 0 {
 		return nil
 	}
-	out := make([]walkedFile, 0, total)
+	out := make([]T, 0, total)
 	out = append(out, rootOut...)
 	for _, wOut := range workerOuts {
 		if len(wOut) > 0 {
@@ -958,17 +973,20 @@ func mergeWalkedFiles(rootOut []walkedFile, workerOuts [][]walkedFile) []walkedF
 	return out
 }
 
-// walkEntriesFiltered discovers workspace files matching pattern (and optional
-// allow predicate) while pruning defaultSkipDirs, ignore patterns, and directories
-// deeper than includeGlob.maxDepth.
-//
-// Directories are traversed concurrently with up to maxWaveWorkers workers, so
-// allow must be concurrency-safe and receives an immutable slash-normalized rel
-// path. Non-truncated results are sorted and deterministic. When the match count
-// exceeds maxFiles, traversal stops early and sets truncated=true; in parallel
-// mode, the returned slice is a sorted subset of collected matches rather than
-// guaranteeing the lexically first or same maxFiles entries across runs.
-func (s *sandbox) walkEntriesFiltered(pattern string, maxFiles int, ignore []string, allow func(rel string) bool) ([]walkedFile, bool, error) {
+func mergeWalkedFiles(rootOut []walkedFile, workerOuts [][]walkedFile) []walkedFile {
+	return mergeWalkedSlices(rootOut, workerOuts)
+}
+
+func walkFiltered[T any](
+	s *sandbox,
+	pattern string,
+	maxFiles int,
+	ignore []string,
+	allow func(rel string) bool,
+	needAbs bool,
+	makeItem func(rel, abs string) T,
+	sortOut func([]T),
+) ([]T, bool, error) {
 	if maxFiles <= 0 {
 		maxFiles = 2000
 	}
@@ -989,7 +1007,7 @@ func (s *sandbox) walkEntriesFiltered(pattern string, maxFiles int, ignore []str
 	// Fast path for literal file paths: avoid directory traversal completely.
 	if includeGlob.literal != "" {
 		if entry, ok := s.walkLiteralEntry(realRoot, includeGlob.literal, ignoreGlobs, allow); ok {
-			return []walkedFile{entry}, false, nil
+			return []T{makeItem(entry.rel, entry.abs)}, false, nil
 		}
 		return nil, false, nil
 	}
@@ -1005,19 +1023,21 @@ func (s *sandbox) walkEntriesFiltered(pattern string, maxFiles int, ignore []str
 	if absRelStart > 0 && realRoot[absRelStart-1] != filepath.Separator {
 		absRelStart++
 	}
-	state := walkEntriesState{
+	state := walkEntriesState[T]{
 		s:           s,
 		ctx:         s.ctx,
 		includeGlob: includeGlob,
 		ignoreGlobs: ignoreGlobs,
 		allow:       allow,
+		makeItem:    makeItem,
+		needAbs:     needAbs,
 		hasDirPrune: ignoreGlobs.hasDirPruning(),
 		maxDepth:    includeGlob.maxDepth,
 		absRelStart: absRelStart,
 		maxFiles:    maxFiles,
 	}
 
-	var rootOut []walkedFile
+	var rootOut []T
 	var rootSubdirs []walkDirTask
 	var rootRelBuf []byte
 	state.scanDir(walkDirTask{abs: walkRoot, rel: walkRelRoot}, &rootOut, &rootSubdirs, &rootRelBuf, 0)
@@ -1029,7 +1049,7 @@ func (s *sandbox) walkEntriesFiltered(pattern string, maxFiles int, ignore []str
 	}
 
 	workers := min(runtime.GOMAXPROCS(0), maxWaveWorkers)
-	var out []walkedFile
+	var out []T
 
 	if len(rootSubdirs) == 0 || state.stopped.Load() {
 		out = rootOut
@@ -1046,13 +1066,11 @@ func (s *sandbox) walkEntriesFiltered(pattern string, maxFiles int, ignore []str
 		}
 	} else {
 		workerOuts := state.runParallel(rootSubdirs, workers)
-		out = mergeWalkedFiles(rootOut, workerOuts)
+		out = mergeWalkedSlices(rootOut, workerOuts)
 	}
 
 	if len(out) > 1 {
-		slices.SortFunc(out, func(a, b walkedFile) int {
-			return strings.Compare(a.rel, b.rel)
-		})
+		sortOut(out)
 	}
 	if state.ctx != nil && state.ctx.Err() != nil {
 		return out, state.truncated.Load(), state.ctx.Err()
@@ -1060,14 +1078,46 @@ func (s *sandbox) walkEntriesFiltered(pattern string, maxFiles int, ignore []str
 	return out, state.truncated.Load(), nil
 }
 
+// walkEntriesFiltered discovers workspace files matching pattern (and optional
+// allow predicate) while pruning defaultSkipDirs, ignore patterns, and directories
+// deeper than includeGlob.maxDepth.
+//
+// Directories are traversed concurrently with up to maxWaveWorkers workers, so
+// allow must be concurrency-safe and receives an immutable slash-normalized rel
+// path. Non-truncated results are sorted and deterministic. When the match count
+// exceeds maxFiles, traversal stops early and sets truncated=true; in parallel
+// mode, the returned slice is a sorted subset of collected matches rather than
+// guaranteeing the lexically first or same maxFiles entries across runs.
+func (s *sandbox) walkEntriesFiltered(pattern string, maxFiles int, ignore []string, allow func(rel string) bool) ([]walkedFile, bool, error) {
+	return walkFiltered(
+		s,
+		pattern,
+		maxFiles,
+		ignore,
+		allow,
+		true,
+		func(rel, abs string) walkedFile {
+			return walkedFile{rel: rel, abs: abs, verified: true}
+		},
+		func(out []walkedFile) {
+			slices.SortFunc(out, func(a, b walkedFile) int {
+				return strings.Compare(a.rel, b.rel)
+			})
+		},
+	)
+}
+
 func (s *sandbox) walkFiles(pattern string, maxFiles int, ignore []string) ([]string, bool, error) {
-	entries, truncated, err := s.walkEntries(pattern, maxFiles, ignore)
-	if len(entries) == 0 {
-		return nil, truncated, err
-	}
-	out := make([]string, len(entries))
-	for i, e := range entries {
-		out[i] = e.rel
-	}
-	return out, truncated, err
+	return walkFiltered(
+		s,
+		pattern,
+		maxFiles,
+		ignore,
+		nil,
+		false,
+		func(rel, _ string) string {
+			return rel
+		},
+		slices.Sort[[]string],
+	)
 }
