@@ -611,19 +611,69 @@ var TargetVar = 1
 			src:    "package pkg\n\nvar r = 'a\nfunc Other() { TargetFn() }\n",
 		},
 		{
-			name:   "malformed unbalanced opening brace",
+			name:   "malformed extra closing brace before occurrence",
 			symbol: "TargetFn",
-			src:    "package pkg\n\nfunc Broken() {\n\tTargetFn()\n",
+			src:    "package pkg\n\nfunc Broken() {\n}}\nfunc Other() {\n\tTargetFn()\n}\n",
 		},
 		{
-			name:   "malformed extra closing brace",
+			name:   "malformed extra closing paren before occurrence",
 			symbol: "TargetFn",
-			src:    "package pkg\n\nfunc Broken() {\n\tTargetFn()\n}}\n",
+			src:    "package pkg\n\nfunc Broken(a int)) {\n}\nfunc Other() {\n\tTargetFn()\n}\n",
 		},
 		{
-			name:   "malformed unclosed paren",
+			name:   "multi-line block comment with // closing before decl",
 			symbol: "TargetFn",
-			src:    "package pkg\n\nfunc Broken(a int {\n\tTargetFn()\n}\n",
+			src:    "package pkg\n\n/*\n// */ func TargetFn() {}\n",
+		},
+		{
+			name:   "multi-line block comment with quote closing before decl",
+			symbol: "TargetFn",
+			src:    "package pkg\n\n/*\n\" */ func TargetFn() {}\n",
+		},
+		{
+			name:   "multi-line block comment with return closing before decl",
+			symbol: "TargetFn",
+			src:    "package pkg\n\n/*\nreturn */ func TargetFn() {}\n",
+		},
+		{
+			name:   "multi-line raw string with // closing before decl",
+			symbol: "TargetFn",
+			src:    "package pkg\n\nvar s = `\n// ` ; func TargetFn() {}\n",
+		},
+		{
+			name:   "multi-line raw string with quote closing before decl",
+			symbol: "TargetFn",
+			src:    "package pkg\n\nvar s = `\n\" ` ; func TargetFn() {}\n",
+		},
+		{
+			name:   "same-line semicolon after assignment before decl",
+			symbol: "TargetFn",
+			src:    "package pkg\n\nvar a = 1; var TargetFn = 2\n",
+		},
+		{
+			name:   "same-line grouped const after semicolon",
+			symbol: "TargetFn",
+			src:    "package pkg\n\nconst ( a = 1; TargetFn = 2 )\n",
+		},
+		{
+			name:   "same-line grouped type after semicolon",
+			symbol: "TargetFn",
+			src:    "package pkg\n\ntype ( A = int; TargetFn struct{} )\n",
+		},
+		{
+			name:   "unicode identifier ending in keyword before multi-name var",
+			symbol: "TargetFn",
+			src:    "package pkg\n\nvar αif, TargetFn = 1, 2\n",
+		},
+		{
+			name:   "func keyword on previous line",
+			symbol: "TargetFn",
+			src:    "package pkg\n\nfunc\n\tTargetFn() {}\n",
+		},
+		{
+			name:   "multi-name var split across lines",
+			symbol: "TargetFn",
+			src:    "package pkg\n\nvar a,\n\tTargetFn = 1, 2\n",
 		},
 	}
 
@@ -674,16 +724,16 @@ func TestMayDeclareGoSymbol_UTF8AndUnclosedEdgeCases(t *testing.T) {
 			want:   false,
 		},
 		{
-			name:   "unclosed block comment at EOF",
+			name:   "unclosed block comment strictly after last occurrence",
 			symbol: "TargetFn",
 			src:    []byte("package pkg\n\nfunc Caller() { TargetFn() }\n/*"),
-			want:   true,
+			want:   false,
 		},
 		{
-			name:   "malformed slash-star-slash at EOF",
+			name:   "malformed slash-star-slash strictly after last occurrence",
 			symbol: "TargetFn",
 			src:    []byte("package pkg\n\nfunc Caller() { TargetFn() }\n/*/"),
-			want:   true,
+			want:   false,
 		},
 		{
 			name:   "empty block comment inside body",
@@ -698,10 +748,10 @@ func TestMayDeclareGoSymbol_UTF8AndUnclosedEdgeCases(t *testing.T) {
 			want:   false,
 		},
 		{
-			name:   "unclosed raw string at EOF",
+			name:   "unclosed raw string strictly after last occurrence",
 			symbol: "TargetFn",
 			src:    []byte("package pkg\n\nfunc Caller() { TargetFn() }\n`"),
-			want:   true,
+			want:   false,
 		},
 		{
 			name:   "raw string with braces and empty raw string inside body",
@@ -710,9 +760,33 @@ func TestMayDeclareGoSymbol_UTF8AndUnclosedEdgeCases(t *testing.T) {
 			want:   false,
 		},
 		{
-			name:   "unclosed quoted string with trailing backslash at EOF",
+			name:   "unclosed quoted string with trailing backslash strictly after last occurrence",
 			symbol: "TargetFn",
 			src:    []byte("package pkg\n\nfunc Caller() { TargetFn() }\nvar s = \"abc\\"),
+			want:   false,
+		},
+		{
+			name:   "trailing unbalanced brace strictly after last occurrence",
+			symbol: "TargetFn",
+			src:    []byte("package pkg\n\nfunc Broken() {\n\tTargetFn()\n"),
+			want:   false,
+		},
+		{
+			name:   "trailing extra closing brace strictly after last occurrence",
+			symbol: "TargetFn",
+			src:    []byte("package pkg\n\nfunc Broken() {\n\tTargetFn()\n}}\n"),
+			want:   false,
+		},
+		{
+			name:   "trailing unclosed paren strictly after last occurrence",
+			symbol: "TargetFn",
+			src:    []byte("package pkg\n\nfunc Broken(a int {\n\tTargetFn()\n}\n"),
+			want:   false,
+		},
+		{
+			name:   "unclosed slash-star-slash before occurrence",
+			symbol: "TargetFn",
+			src:    []byte("package pkg\n\n/*/\nfunc Caller() { TargetFn() }\n"),
 			want:   true,
 		},
 		{
@@ -720,6 +794,33 @@ func TestMayDeclareGoSymbol_UTF8AndUnclosedEdgeCases(t *testing.T) {
 			symbol: "TargetFn",
 			src:    []byte("package pkg\n\nfunc Caller(a, b int) int {\n\t_ = \"escaped \\\"}\\\" quote\"\n\treturn a / b + TargetFn()\n}\n"),
 			want:   false,
+		},
+		{
+			name:   "selector and statement prefixes rejected locally",
+			symbol: "TargetFn",
+			src: []byte(`package pkg
+
+func Caller(x int) int {
+	pkg.TargetFn()
+	_ = s . TargetFn
+	go TargetFn()
+	defer TargetFn()
+	if TargetFn(x) > 0 {
+		for range TargetFn() {
+		}
+	}
+	switch x {
+	case TargetFn:
+		return TargetFn(x)
+	}
+	y := TargetFn(x)
+	y += TargetFn(y)
+	return y
+}
+type Alias = TargetFn
+var Val = TargetFn
+`),
+			want: false,
 		},
 	}
 
@@ -730,6 +831,111 @@ func TestMayDeclareGoSymbol_UTF8AndUnclosedEdgeCases(t *testing.T) {
 				t.Fatalf("mayDeclareGoSymbol(%q) = %v, want %v\nsrc:\n%s", tc.symbol, got, tc.want, tc.src)
 			}
 		})
+	}
+}
+
+func TestMayDeclareGoSymbol_DifferentialCorpus(t *testing.T) {
+	checkSource := func(t *testing.T, label string, data []byte) {
+		t.Helper()
+		syms, ok := extractGoSymbols(label, string(data))
+		if !ok {
+			return
+		}
+		for _, sym := range syms {
+			if sym.Name == "" || sym.Name == "_" {
+				continue
+			}
+			base := []byte(sym.Name)
+			if !mayDeclareGoSymbol(data, base) {
+				t.Errorf("%s: false negative in mayDeclareGoSymbol for %s %q (line %d)", label, sym.Kind, sym.Name, sym.Line)
+			}
+			firstIdx := bytes.Index(data, base)
+			if firstIdx < 0 || !mayDeclareGoSymbolFrom(data, base, firstIdx) {
+				t.Errorf("%s: false negative in mayDeclareGoSymbolFrom for %s %q (line %d, firstIdx=%d)", label, sym.Kind, sym.Name, sym.Line, firstIdx)
+			}
+		}
+	}
+
+	// 1. Differential check across every .go file in the repository.
+	var checkedFiles int
+	err := filepath.WalkDir(".", func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" || d.Name() == "vendor" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.EqualFold(filepath.Ext(path), ".go") {
+			return nil
+		}
+		data, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return readErr
+		}
+		checkedFiles++
+		checkSource(t, path, data)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk repo go files: %v", err)
+	}
+	if checkedFiles == 0 {
+		t.Fatalf("expected to check at least one .go file in repository")
+	}
+
+	// 2. Edge-case fixtures covering comments, raw strings, struct fields,
+	// grouped blocks, generic receivers, bodyless external funcs, multi-name
+	// const/var specs, and UTF-8 identifiers.
+	fixtures := map[string]string{
+		"edge_all.go": `package edge
+
+// Comment mentioning TargetFunc, TargetMethod, TargetType, TargetConst, TargetVar, Café
+/*
+multi-line comment with // and " and return
+*/ func TargetFunc[T any](x T) T { return x }
+
+type Box[K comparable, V any] struct {
+	TargetMethod int
+	TargetType   string
+	nested       struct {
+		TargetConst int
+	}
+}
+
+func (b *Box[K, V]) TargetMethod(k K) (v V) { return v }
+
+func BodylessExternal(a, b int) int
+
+type (
+	AliasOne = int; TargetType struct {
+		Field int
+	}
+	Handler func()
+)
+
+const (
+	FirstConst, TargetConst = 1, 2
+	// comment inside const block
+	ThirdConst = iota
+)
+
+var (
+	raw = ` + "`" + `
+// fake comment inside raw string
+return
+` + "`" + ` ; TargetVar = func() int { return 1 }()
+	a, MultiVar = 1, 2
+)
+
+func Café() int { return 1 }
+var αβγ = "hello"
+`,
+	}
+	for name, src := range fixtures {
+		checkSource(t, name, []byte(src))
 	}
 }
 

@@ -1774,6 +1774,7 @@ const (
 	goCharBodySpecial uint8 = 1 << iota // '/', '"', '\'', '`', '{', '}'
 	goCharIdentStart                    // ASCII [A-Za-z_]
 	goCharIdentCont                     // ASCII [A-Za-z0-9_]
+	goCharLineSpecial                   // '`', '/', '*', '"', '\'', ';', '='
 )
 
 var (
@@ -1798,6 +1799,9 @@ var (
 		t['_'] |= goCharIdentStart | goCharIdentCont
 		for _, c := range []byte{'/', '"', '\'', '`', '{', '}'} {
 			t[c] |= goCharBodySpecial
+		}
+		for _, c := range []byte{'\n', '`', '/', '*', '"', '\'', ';', '='} {
+			t[c] |= goCharLineSpecial
 		}
 		return t
 	}()
@@ -1906,152 +1910,217 @@ func scanGoIdent(data []byte, i int) (int, bool) {
 	return i, true
 }
 
-// mayDeclareGoSymbol reports whether Go source data may contain a top-level
-// declaration (func, method, type, const, or var) of baseName. It scans data
-// directly with zero allocations, skipping comments, string/rune literals, and
-// brace-delimited bodies (braceDepth > 0). On any lexical or structural
-// anomaly (unclosed comment/literal, unbalanced braces or top-level parens),
-// it conservatively returns true so the caller falls through to extractSymbols.
-func mayDeclareGoSymbol(data []byte, baseName []byte) bool {
-	if len(baseName) == 0 {
+const (
+	goDeclNone uint8 = iota
+	goDeclFunc
+	goDeclPending
+	goDeclSingle
+	goDeclGroup
+)
+
+func isGoWholeIdentMatch(data []byte, idx, baseLen int) bool {
+	if idx > 0 {
+		b := data[idx-1]
+		if b < utf8.RuneSelf {
+			if goCharClass[b]&goCharIdentCont != 0 {
+				return false
+			}
+		} else if isGoIdentRuneBefore(data, idx) {
+			return false
+		}
+	}
+	end := idx + baseLen
+	if end < len(data) {
+		b := data[end]
+		if b < utf8.RuneSelf {
+			if goCharClass[b]&goCharIdentCont != 0 {
+				return false
+			}
+		} else if _, ok := isGoIdentContinue(data, end); ok {
+			return false
+		}
+	}
+	return true
+}
+
+func isGoIdentRuneBefore(data []byte, idx int) bool {
+	r, size := utf8.DecodeLastRune(data[:idx])
+	return !(r == utf8.RuneError && size == 1) && (unicode.IsLetter(r) || unicode.IsDigit(r))
+}
+
+func isGoNonDeclKeyword(ident []byte) bool {
+	switch string(ident) {
+	case "return", "if", "for", "case", "go", "defer",
+		"switch", "select", "else", "range", "break",
+		"continue", "fallthrough", "goto", "default",
+		"package", "import":
+		return true
+	}
+	return false
+}
+
+// canRejectGoOccurrenceLocally reports whether a whole-identifier occurrence
+// at idx is provably outside a top-level Go declaration position using only
+// the current line prefix data[lineStart:idx]. It returns false (ambiguous)
+// whenever a multi-line raw string or block comment delimiter ('`', "/*", "*/")
+// appears on the prefix so the caller defers to the incremental lexical cursor.
+func canRejectGoOccurrenceLocally(data []byte, idx int) bool {
+	// Selector expressions (e.g. pkg.Name, x.Name, ...Name) can never declare
+	// a top-level symbol; spaces/tabs cannot close any comment or string literal.
+	p := idx
+	for p > 0 && (data[p-1] == ' ' || data[p-1] == '\t') {
+		p--
+	}
+	if p > 0 && data[p-1] == '.' {
 		return true
 	}
 
-	const (
-		goDeclNone = iota
-		goDeclFunc
-		goDeclPending
-		goDeclSingle
-		goDeclGroup
+	var (
+		sawSemi        bool
+		sawEq          bool
+		sawSlashSlash  bool
+		sawSingleQuote bool
+		doubleQuotes   int
+		lastDQuote     int
 	)
-
-	n := len(data)
-	braceDepth := 0
-	parenDepth := 0
-	state := goDeclNone
-
-	for i := 0; i < n; {
-		if braceDepth > 0 {
-			for i < n && goCharClass[data[i]]&goCharBodySpecial == 0 {
-				i++
+	lineStart := 0
+	for i := p - 1; i >= 0; {
+		for i >= 0 && goCharClass[data[i]]&goCharLineSpecial == 0 {
+			i--
+		}
+		if i < 0 {
+			break
+		}
+		b := data[i]
+		if b == '\n' {
+			lineStart = i + 1
+			break
+		}
+		switch b {
+		case '`':
+			return false
+		case '/':
+			if i > 0 {
+				prev := data[i-1]
+				if prev == '*' {
+					return false
+				}
+				if prev == '/' {
+					sawSlashSlash = true
+				}
 			}
-			if i >= n {
-				break
+			if i+1 < idx && data[i+1] == '*' {
+				return false
+			}
+		case '*':
+			if i+1 < idx && data[i+1] == '/' {
+				return false
+			}
+			if i > 0 && data[i-1] == '/' {
+				return false
+			}
+		case '"':
+			doubleQuotes++
+			lastDQuote = i
+		case '\'':
+			sawSingleQuote = true
+		case ';':
+			sawSemi = true
+		case '=':
+			sawEq = true
+		}
+		i--
+	}
+
+	// Fast path 1: no quotes and no semicolons on the line prefix.
+	if doubleQuotes == 0 && !sawSingleQuote && !sawSemi {
+		if sawSlashSlash || sawEq {
+			return true
+		}
+		i := lineStart
+		for i < idx && (data[i] == ' ' || data[i] == '\t') {
+			i++
+		}
+		if i < idx && (goCharClass[data[i]]&goCharIdentStart != 0 || data[i] >= utf8.RuneSelf) {
+			if nextIdx, ok := scanGoIdent(data[:idx], i); ok && isGoNonDeclKeyword(data[i:nextIdx]) {
+				return true
 			}
 		}
+		return false
+	}
 
+	// Fast path 2: single unescaped '"' on the line prefix with no '\'' or ';'.
+	if !sawSemi && !sawSingleQuote && doubleQuotes == 1 {
+		if lastDQuote == lineStart || data[lastDQuote-1] != '\\' {
+			return true
+		}
+	}
+
+	return canRejectGoOccurrenceSlow(data, lineStart, idx)
+}
+
+// canRejectGoOccurrenceSlow handles line prefixes that contain quotes and/or
+// semicolons, after the caller has already verified that data[lineStart:idx]
+// contains no '`', "/*", or "*/".
+func canRejectGoOccurrenceSlow(data []byte, lineStart, idx int) bool {
+	hasNonDeclPrefix := false
+	for i := lineStart; i < idx; {
 		b := data[i]
 
-		// Skip comments.
-		if b == '/' && i+1 < n && (data[i+1] == '/' || data[i+1] == '*') {
-			nextIdx, ok := skipGoComment(data, i)
-			if !ok {
-				return true
-			}
-			i = nextIdx
-			continue
+		if b == '/' && i+1 < idx && data[i+1] == '/' {
+			return true
 		}
 
-		// Skip interpreted string literals and rune literals.
 		if b == '"' || b == '\'' {
-			nextIdx, ok := skipGoQuotedLiteral(data, i)
-			if !ok {
-				return true
-			}
-			i = nextIdx
-			continue
-		}
-
-		// Skip raw backtick string literals.
-		if b == '`' {
-			nextIdx, ok := skipGoRawString(data, i)
-			if !ok {
-				return true
-			}
-			i = nextIdx
-			continue
-		}
-
-		// Track brace depth across all levels.
-		if b == '{' {
-			if braceDepth == 0 && state == goDeclFunc {
-				state = goDeclNone
-			}
-			braceDepth++
+			quote := b
 			i++
-			continue
-		}
-		if b == '}' {
-			if braceDepth == 0 {
-				return true
-			}
-			braceDepth--
-			i++
-			continue
-		}
-
-		// Ignore everything inside brace-delimited bodies.
-		if braceDepth > 0 {
-			i++
-			continue
-		}
-
-		// Track parentheses at top level (braceDepth == 0).
-		if b == '(' {
-			if parenDepth == 0 && state == goDeclPending {
-				state = goDeclGroup
-			}
-			parenDepth++
-			i++
-			continue
-		}
-		if b == ')' {
-			if parenDepth == 0 {
-				return true
-			}
-			parenDepth--
-			if parenDepth == 0 && state == goDeclGroup {
-				state = goDeclNone
-			}
-			i++
-			continue
-		}
-
-		// Scan whole identifiers at braceDepth == 0.
-		if nextIdx, ok := scanGoIdent(data, i); ok {
-			ident := data[i:nextIdx]
-			i = nextIdx
-
-			if parenDepth == 0 {
-				switch {
-				case bytes.Equal(ident, goKwPackage), bytes.Equal(ident, goKwImport):
-					state = goDeclNone
-				case bytes.Equal(ident, goKwFunc):
-					state = goDeclFunc
-				case bytes.Equal(ident, goKwType), bytes.Equal(ident, goKwConst), bytes.Equal(ident, goKwVar):
-					state = goDeclPending
-				default:
-					switch state {
-					case goDeclFunc:
-						if bytes.Equal(ident, baseName) {
-							return true
-						}
-						state = goDeclNone
-					case goDeclPending:
-						state = goDeclSingle
-						if bytes.Equal(ident, baseName) {
-							return true
-						}
-					case goDeclSingle:
-						if bytes.Equal(ident, baseName) {
-							return true
-						}
+			closed := false
+			for i < idx {
+				c := data[i]
+				if c == '\\' {
+					if i+1 < idx {
+						i += 2
+						continue
 					}
-				}
-			} else if parenDepth == 1 && state == goDeclGroup {
-				if bytes.Equal(ident, baseName) {
 					return true
 				}
+				if c == quote {
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return true
+			}
+			continue
+		}
+
+		if b == ';' {
+			hasNonDeclPrefix = false
+			i++
+			continue
+		}
+
+		if b == '=' {
+			hasNonDeclPrefix = true
+			i++
+			continue
+		}
+
+		if goCharClass[b]&goCharIdentStart != 0 || b >= utf8.RuneSelf {
+			if nextIdx, ok := scanGoIdent(data[:idx], i); ok {
+				if !hasNonDeclPrefix && isGoNonDeclKeyword(data[i:nextIdx]) {
+					hasNonDeclPrefix = true
+				}
+				i = nextIdx
+				continue
+			}
+		} else if b >= '0' && b <= '9' {
+			i++
+			for i < idx && goCharClass[data[i]]&goCharIdentCont != 0 {
+				i++
 			}
 			continue
 		}
@@ -2059,8 +2128,260 @@ func mayDeclareGoSymbol(data []byte, baseName []byte) bool {
 		i++
 	}
 
-	if braceDepth != 0 || parenDepth != 0 {
+	return hasNonDeclPrefix
+}
+
+type goLexCursor struct {
+	pos        int
+	braceDepth int
+	parenDepth int
+	state      uint8
+}
+
+// advanceAndCheck advances the lexical cursor up to candidate offset idx and
+// reports whether data[idx:idx+baseLen] may be a top-level Go declaration or
+// whether a lexical/structural anomaly was encountered at or before idx.
+func (c *goLexCursor) advanceAndCheck(data []byte, idx, baseLen int) bool {
+	if c.pos > idx {
+		return false
+	}
+
+	n := len(data)
+	for c.pos < idx {
+		if c.braceDepth > 0 {
+			for c.pos < idx && goCharClass[data[c.pos]]&goCharBodySpecial == 0 {
+				c.pos++
+			}
+			if c.pos >= idx {
+				break
+			}
+		}
+
+		b := data[c.pos]
+
+		// Skip comments.
+		if b == '/' && c.pos+1 < n && (data[c.pos+1] == '/' || data[c.pos+1] == '*') {
+			nextIdx, ok := skipGoComment(data, c.pos)
+			if !ok {
+				return true
+			}
+			c.pos = nextIdx
+			continue
+		}
+
+		// Skip interpreted string literals and rune literals.
+		if b == '"' || b == '\'' {
+			nextIdx, ok := skipGoQuotedLiteral(data, c.pos)
+			if !ok {
+				return true
+			}
+			c.pos = nextIdx
+			continue
+		}
+
+		// Skip raw backtick string literals.
+		if b == '`' {
+			nextIdx, ok := skipGoRawString(data, c.pos)
+			if !ok {
+				return true
+			}
+			c.pos = nextIdx
+			continue
+		}
+
+		// Track brace depth across all levels.
+		if b == '{' {
+			if c.braceDepth == 0 && c.state == goDeclFunc {
+				c.state = goDeclNone
+			}
+			c.braceDepth++
+			c.pos++
+			continue
+		}
+		if b == '}' {
+			if c.braceDepth == 0 {
+				return true
+			}
+			c.braceDepth--
+			c.pos++
+			continue
+		}
+
+		// Ignore everything inside brace-delimited bodies.
+		if c.braceDepth > 0 {
+			c.pos++
+			continue
+		}
+
+		// Track parentheses at top level (braceDepth == 0).
+		if b == '(' {
+			if c.parenDepth == 0 && c.state == goDeclPending {
+				c.state = goDeclGroup
+			}
+			c.parenDepth++
+			c.pos++
+			continue
+		}
+		if b == ')' {
+			if c.parenDepth == 0 {
+				return true
+			}
+			c.parenDepth--
+			if c.parenDepth == 0 && c.state == goDeclGroup {
+				c.state = goDeclNone
+			}
+			c.pos++
+			continue
+		}
+
+		// Scan whole identifiers at braceDepth == 0.
+		if nextIdx, ok := scanGoIdent(data, c.pos); ok {
+			ident := data[c.pos:nextIdx]
+			c.pos = nextIdx
+			if c.parenDepth == 0 {
+				switch {
+				case bytes.Equal(ident, goKwPackage), bytes.Equal(ident, goKwImport):
+					c.state = goDeclNone
+				case bytes.Equal(ident, goKwFunc):
+					c.state = goDeclFunc
+				case bytes.Equal(ident, goKwType), bytes.Equal(ident, goKwConst), bytes.Equal(ident, goKwVar):
+					c.state = goDeclPending
+				default:
+					switch c.state {
+					case goDeclFunc:
+						c.state = goDeclNone
+					case goDeclPending:
+						c.state = goDeclSingle
+					}
+				}
+			}
+			continue
+		}
+
+		c.pos++
+	}
+
+	// If a comment or literal starting before idx spanned past idx, idx is not code.
+	if c.pos > idx {
+		return false
+	}
+
+	// Candidate sits inside a brace-delimited body (func/struct/interface/literal).
+	if c.braceDepth > 0 {
+		c.pos = idx + baseLen
+		return false
+	}
+
+	ident := data[idx : idx+baseLen]
+	c.pos = idx + baseLen
+
+	if c.parenDepth == 0 {
+		switch {
+		case bytes.Equal(ident, goKwPackage), bytes.Equal(ident, goKwImport):
+			c.state = goDeclNone
+			return false
+		case bytes.Equal(ident, goKwFunc):
+			c.state = goDeclFunc
+			return false
+		case bytes.Equal(ident, goKwType), bytes.Equal(ident, goKwConst), bytes.Equal(ident, goKwVar):
+			c.state = goDeclPending
+			return false
+		default:
+			switch c.state {
+			case goDeclFunc, goDeclPending, goDeclSingle:
+				return true
+			}
+		}
+	} else if c.parenDepth == 1 && c.state == goDeclGroup {
 		return true
+	}
+
+	return false
+}
+
+// mayDeclareGoSymbol reports whether Go source data may contain a top-level
+// declaration (func, method, type, const, or var) of baseName. It locates
+// candidate occurrences via SIMD bytes.Index, rejects non-identifier and
+// provably non-declaration local-line occurrences, and incrementally verifies
+// remaining ambiguous occurrences with zero heap allocations.
+func mayDeclareGoSymbol(data []byte, baseName []byte) bool {
+	if len(baseName) == 0 {
+		return true
+	}
+	firstIdx := bytes.Index(data, baseName)
+	if firstIdx < 0 {
+		return false
+	}
+	return mayDeclareGoSymbolFrom(data, baseName, firstIdx)
+}
+
+// mayDeclareGoSymbolFrom is like mayDeclareGoSymbol when the caller has
+// already located the first occurrence of baseName at firstIdx.
+func mayDeclareGoSymbolFrom(data []byte, baseName []byte, firstIdx int) bool {
+	baseLen := len(baseName)
+	if baseLen == 0 {
+		return true
+	}
+	if firstIdx < 0 || firstIdx+baseLen > len(data) {
+		return false
+	}
+
+	n := len(data)
+	c0 := baseName[0]
+	cLast := baseName[baseLen-1]
+	lastOff := baseLen - 1
+	limit := n - lastOff
+
+	var cursor goLexCursor
+	for idx := firstIdx; idx >= 0; {
+		nextPos := idx + 1
+		if isGoWholeIdentMatch(data, idx, baseLen) {
+			nextPos = idx + baseLen
+			if !canRejectGoOccurrenceLocally(data, idx) {
+				if cursor.advanceAndCheck(data, idx, baseLen) {
+					return true
+				}
+			}
+		}
+		if cursor.pos > nextPos {
+			nextPos = cursor.pos
+		}
+		if nextPos >= limit {
+			return false
+		}
+		if baseLen == 1 {
+			rel := bytes.IndexByte(data[nextPos:], c0)
+			if rel < 0 {
+				return false
+			}
+			idx = nextPos + rel
+			continue
+		}
+		// Fast path: probe with SIMD IndexByte on c0 before falling back to
+		// full bytes.Index after repeated false positives on c0.
+		idx = -1
+		pos := nextPos
+		for fails := 0; pos < limit; {
+			rel := bytes.IndexByte(data[pos:limit], c0)
+			if rel < 0 {
+				return false
+			}
+			cand := pos + rel
+			if data[cand+lastOff] == cLast && bytes.Equal(data[cand:cand+baseLen], baseName) {
+				idx = cand
+				break
+			}
+			fails++
+			pos = cand + 1
+			if fails >= 4 {
+				rel = bytes.Index(data[pos:], baseName)
+				if rel < 0 {
+					return false
+				}
+				idx = pos + rel
+				break
+			}
+		}
 	}
 	return false
 }

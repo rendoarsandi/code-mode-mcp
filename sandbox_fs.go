@@ -562,10 +562,11 @@ func fsFindSymbol(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Va
 	}
 	perFile := make([][]symHit, len(entries))
 	if _, err := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
-		if !bytes.Contains(data, baseBytes) {
+		firstIdx := bytes.Index(data, baseBytes)
+		if firstIdx < 0 {
 			return 0
 		}
-		if strings.EqualFold(filepath.Ext(rel), ".go") && !mayDeclareGoSymbol(data, baseBytes) {
+		if strings.EqualFold(filepath.Ext(rel), ".go") && !mayDeclareGoSymbolFrom(data, baseBytes, firstIdx) {
 			return 0
 		}
 		text := string(data)
