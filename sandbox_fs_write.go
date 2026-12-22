@@ -342,6 +342,61 @@ func applyFSEditSpec(curBytes []byte, rel string, idx int, sp fsEditSpec, isMult
 	return applySpanReplacementsBytes(curBytes, spans[:1], []byte(sp.replacement)), 1, true, nil
 }
 
+func isIdentRune(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '$'
+}
+
+func findLiteralMatchesBytes(data, target []byte, wholeWord bool) [][2]int {
+	if len(target) == 0 {
+		return nil
+	}
+	var spans [][2]int
+	pos := 0
+	for pos <= len(data)-len(target) {
+		idx := bytes.Index(data[pos:], target)
+		if idx < 0 {
+			break
+		}
+		start := pos + idx
+		end := start + len(target)
+		if wholeWord {
+			if start > 0 {
+				prevR, _ := utf8.DecodeLastRune(data[:start])
+				if isIdentRune(prevR) {
+					pos = start + 1
+					continue
+				}
+			}
+			if end < len(data) {
+				nextR, _ := utf8.DecodeRune(data[end:])
+				if isIdentRune(nextR) {
+					pos = start + 1
+					continue
+				}
+			}
+		}
+		spans = append(spans, [2]int{start, end})
+		pos = end
+	}
+	return spans
+}
+
+func applySpanReplacementsBytes(data []byte, spans [][2]int, replacement []byte) []byte {
+	outLen := len(data)
+	for _, sp := range spans {
+		outLen += len(replacement) - (sp[1] - sp[0])
+	}
+	out := make([]byte, 0, outLen)
+	last := 0
+	for _, sp := range spans {
+		out = append(out, data[last:sp[0]]...)
+		out = append(out, replacement...)
+		last = sp[1]
+	}
+	out = append(out, data[last:]...)
+	return out
+}
+
 func fsEdit(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	if sb.readOnly {
 		panic(vm.NewGoError(errors.New("fs.edit is disabled in read-only mode (code_read)")))
