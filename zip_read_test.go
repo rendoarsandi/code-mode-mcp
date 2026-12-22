@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func referenceZipReadLineSlice(text string, startLine, endLine int) string {
@@ -775,4 +776,339 @@ func TestZipReadNullUndefinedAndZeroOptions(t *testing.T) {
 	if m["onlyEndZero"] != "line1\nline2\nline3" {
 		t.Fatalf("onlyEndZero mismatch: got %q", m["onlyEndZero"])
 	}
+}
+
+func TestZipSessionCacheReuseAndSameSizeInvalidation(t *testing.T) {
+	ws := t.TempDir()
+	zipPath := filepath.Join(ws, "persist.zip")
+	writeTestZip(t, zipPath, []zipTestEntry{
+		{name: "pkg/ver.txt", data: []byte("turn-1\n")},
+	})
+
+	sessID := "zip-session-reuse-" + t.Name()
+	t.Cleanup(func() {
+		globalSessionPool.acquire(sessID, true, true)
+	})
+
+	// Turn 1 opens and caches the archive on the vmSession.
+	res1 := runCodeExec(ExecRequest{
+		Cwd:       ws,
+		ReadOnly:  true,
+		SessionId: sessID,
+		Code:      `zip.read("persist.zip", "pkg/ver.txt", 1, 1)`,
+	})
+	if res1.Error != "" || res1.Result != "turn-1" {
+		t.Fatalf("turn 1: got result=%v err=%q, want turn-1", res1.Result, res1.Error)
+	}
+
+	sess := globalSessionPool.acquire(sessID, true, false)
+	sess.mu.Lock()
+	if sess.zipCache == nil || len(sess.zipCache.entries) != 1 {
+		sess.mu.Unlock()
+		t.Fatalf("expected 1 cached zip archive on vmSession after turn 1, got %v", sess.zipCache)
+	}
+	entry1 := sess.zipCache.entries[0]
+	file1 := entry1.file
+	sess.mu.Unlock()
+
+	// Turn 2 on unchanged archive must reuse the exact same *cachedZipArchive and *os.File without reopening.
+	res2 := runCodeExec(ExecRequest{
+		Cwd:       ws,
+		ReadOnly:  true,
+		SessionId: sessID,
+		Code:      `zip.read("persist.zip", "pkg/ver.txt", 1, 1)`,
+	})
+	if res2.Error != "" || res2.Result != "turn-1" {
+		t.Fatalf("turn 2: got result=%v err=%q, want turn-1", res2.Result, res2.Error)
+	}
+
+	sess.mu.Lock()
+	if sess.zipCache == nil || len(sess.zipCache.entries) != 1 {
+		sess.mu.Unlock()
+		t.Fatalf("expected 1 cached zip archive after turn 2")
+	}
+	entry2 := sess.zipCache.entries[0]
+	sess.mu.Unlock()
+	if entry2 != entry1 || entry2.file != file1 {
+		t.Fatalf("expected unchanged archive to be reused across turns without reopening (entry1=%p entry2=%p)", entry1, entry2)
+	}
+	if _, err := file1.Stat(); err != nil {
+		t.Fatalf("expected reused file handle to remain open, got err=%v", err)
+	}
+
+	// Overwrite archive in place via os.Create with the exact same byte size.
+	writeTestZip(t, zipPath, []zipTestEntry{
+		{name: "pkg/ver.txt", data: []byte("turn-2\n")},
+	})
+
+	// Turn 3 must detect the modified Central Directory CRC-32, close file1, reopen, and return turn-2.
+	res3 := runCodeExec(ExecRequest{
+		Cwd:       ws,
+		ReadOnly:  true,
+		SessionId: sessID,
+		Code:      `zip.read("persist.zip", "pkg/ver.txt", 1, 1)`,
+	})
+	if res3.Error != "" || res3.Result != "turn-2" {
+		t.Fatalf("turn 3: got result=%v err=%q, want turn-2", res3.Result, res3.Error)
+	}
+
+	if _, err := file1.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("expected invalidated handle file1 to be closed, got err=%v", err)
+	}
+	sess.mu.Lock()
+	entry3 := sess.zipCache.entries[0]
+	sess.mu.Unlock()
+	if entry3 == entry1 {
+		t.Fatalf("expected new *cachedZipArchive after same-size in-place overwrite")
+	}
+}
+
+func TestSessionPoolZipCacheCleanupOnResetAndEviction(t *testing.T) {
+	ws := t.TempDir()
+	zipPath := filepath.Join(ws, "cleanup.zip")
+	writeTestZip(t, zipPath, []zipTestEntry{
+		{name: "a.txt", data: []byte("hello\n")},
+	})
+
+	attachCachedZip := func(s *vmSession) *os.File {
+		t.Helper()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.zipCache = newZipArchiveCache(maxCachedZipArchives)
+		za, err := s.zipCache.get(zipPath, false)
+		if err != nil {
+			t.Fatalf("zipCache.get: %v", err)
+		}
+		return za.file
+	}
+
+	t.Run("reset_closes_handles", func(t *testing.T) {
+		pool := newSessionPool(4, time.Minute)
+		defer pool.closeAll()
+
+		s := pool.acquire("s-reset", true, false)
+		f := attachCachedZip(s)
+
+		pool.acquire("s-reset", true, true)
+		if _, err := f.Stat(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("expected cached handle to be closed on session reset, got err=%v", err)
+		}
+	})
+
+	t.Run("idle_ttl_eviction_closes_handles", func(t *testing.T) {
+		pool := newSessionPool(4, 50*time.Millisecond)
+		defer pool.closeAll()
+
+		sIdle := pool.acquire("s-idle", true, false)
+		fIdle := attachCachedZip(sIdle)
+
+		// Age sIdle past idleTTL.
+		sIdle.mu.Lock()
+		sIdle.lastUsed = time.Now().Add(-time.Second)
+		sIdle.mu.Unlock()
+
+		// Acquiring another session triggers idle TTL eviction.
+		pool.acquire("s-active", true, false)
+		if _, err := fIdle.Stat(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("expected cached handle to be closed on idle TTL eviction, got err=%v", err)
+		}
+	})
+
+	t.Run("lru_eviction_closes_handles", func(t *testing.T) {
+		pool := newSessionPool(2, time.Hour)
+		defer pool.closeAll()
+
+		s1 := pool.acquire("s-1", true, false)
+		f1 := attachCachedZip(s1)
+		s1.mu.Lock()
+		s1.lastUsed = time.Now().Add(-2 * time.Minute)
+		s1.mu.Unlock()
+
+		s2 := pool.acquire("s-2", true, false)
+		f2 := attachCachedZip(s2)
+		s2.mu.Lock()
+		s2.lastUsed = time.Now().Add(-1 * time.Minute)
+		s2.mu.Unlock()
+
+		// Acquiring s-3 at capacity=2 must evict s-1 (LRU) and close f1 while keeping f2 open.
+		pool.acquire("s-3", true, false)
+		if _, err := f1.Stat(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("expected LRU-evicted handle f1 to be closed, got err=%v", err)
+		}
+		if _, err := f2.Stat(); err != nil {
+			t.Fatalf("expected newer handle f2 to remain open, got err=%v", err)
+		}
+
+		// closeAll closes all remaining handles.
+		pool.closeAll()
+		if _, err := f2.Stat(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("expected handle f2 to be closed after closeAll, got err=%v", err)
+		}
+	})
+}
+
+func TestZipCacheLazySingleMapIndex(t *testing.T) {
+	ws := t.TempDir()
+
+	t.Run("normalized_archive_keeps_norm_nil", func(t *testing.T) {
+		zipPath := filepath.Join(ws, "norm.zip")
+		writeTestZip(t, zipPath, []zipTestEntry{
+			{name: "pkg/a.txt", data: []byte("a")},
+			{name: "pkg/b.txt", data: []byte("b")},
+			{name: "root.txt", data: []byte("root")},
+		})
+
+		cache := newZipArchiveCache(4)
+		defer cache.closeAll()
+
+		za, err := cache.get(zipPath, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		queries := []string{
+			"pkg/a.txt",
+			"./pkg/a.txt",
+			"/pkg/b.txt",
+			"root.txt",
+			"./root.txt",
+			"missing.txt",
+			"./missing.txt",
+		}
+		for _, q := range queries {
+			got := za.findEntry(q)
+			want := findZipEntry(za.reader, q)
+			if got != want {
+				t.Fatalf("findEntry(%q) = %v, want %v", q, got, want)
+			}
+		}
+		if !za.indexed {
+			t.Fatalf("expected indexed=true after findEntry")
+		}
+		if za.hasNonNorm {
+			t.Fatalf("expected hasNonNorm=false for normalized archive")
+		}
+		if za.norm != nil {
+			t.Fatalf("expected c.norm to remain nil for normalized archive, got len=%d", len(za.norm))
+		}
+	})
+
+	t.Run("non_normalized_archive_matches_findZipEntry", func(t *testing.T) {
+		zipPath := filepath.Join(ws, "nonnorm.zip")
+		f, err := os.Create(zipPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := zip.NewWriter(f)
+		for _, e := range []zipTestEntry{
+			{name: "./dir/file.txt", data: []byte("dot-slash")},
+			{name: "/leading/slash.txt", data: []byte("leading-slash")},
+			{name: "normal/ok.txt", data: []byte("normal")},
+		} {
+			w, err := zw.Create(e.name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Write(e.data); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		cache := newZipArchiveCache(4)
+		defer cache.closeAll()
+
+		za, err := cache.get(zipPath, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Exact hit should not even build c.norm yet.
+		if got, want := za.findEntry("normal/ok.txt"), findZipEntry(za.reader, "normal/ok.txt"); got != want {
+			t.Fatalf("exact hit mismatch: got %v want %v", got, want)
+		}
+		if !za.hasNonNorm {
+			t.Fatalf("expected hasNonNorm=true for non-normalized archive")
+		}
+		if za.norm != nil {
+			t.Fatalf("expected c.norm to stay nil until first exact miss")
+		}
+
+		// Exact miss triggers lazy c.norm build and matches findZipEntry on every query.
+		queries := []string{
+			"dir/file.txt",
+			"./dir/file.txt",
+			"/dir/file.txt",
+			"leading/slash.txt",
+			"/leading/slash.txt",
+			"./normal/ok.txt",
+			"missing.txt",
+		}
+		for _, q := range queries {
+			got := za.findEntry(q)
+			want := findZipEntry(za.reader, q)
+			if got != want {
+				t.Fatalf("findEntry(%q) = %v, want %v", q, got, want)
+			}
+		}
+		if za.norm == nil {
+			t.Fatalf("expected c.norm to be populated after exact miss on non-normalized archive")
+		}
+	})
+}
+
+func BenchmarkZipRead_MultiTurn_Session_2000Entries(b *testing.B) {
+	dir := makeBenchZip2000Entries(b)
+	code := `zip.read("many2000.zip", "pkg/sub_19/entry_1999.txt")`
+
+	b.Run("stateless_turn", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res := runCodeExec(ExecRequest{
+				Cwd:      dir,
+				ReadOnly: true,
+				Code:     code,
+			})
+			if res.Error != "" {
+				b.Fatalf("stateless turn failed: %s", res.Error)
+			}
+		}
+	})
+
+	b.Run("warm_vmSession_turn", func(b *testing.B) {
+		sessID := "bench-zip-multiturn-2000"
+		b.Cleanup(func() {
+			globalSessionPool.acquire(sessID, true, true)
+		})
+		// Warm turn 1 (opens archive + builds exact index).
+		warm := runCodeExec(ExecRequest{
+			Cwd:       dir,
+			ReadOnly:  true,
+			SessionId: sessID,
+			Code:      code,
+		})
+		if warm.Error != "" {
+			b.Fatalf("warm turn failed: %s", warm.Error)
+		}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res := runCodeExec(ExecRequest{
+				Cwd:       dir,
+				ReadOnly:  true,
+				SessionId: sessID,
+				Code:      code,
+			})
+			if res.Error != "" {
+				b.Fatalf("warm session turn failed: %s", res.Error)
+			}
+		}
+	})
 }

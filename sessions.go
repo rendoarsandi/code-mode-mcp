@@ -216,6 +216,7 @@ type vmSession struct {
 	vm               *goja.Runtime
 	scratch          *scratchConsole
 	holder           *sandboxHolder
+	zipCache         *zipArchiveCache
 	boundFilesGlobal bool
 	hostAPIsBound    bool
 	boundReadOnly    bool
@@ -224,6 +225,19 @@ type vmSession struct {
 	dollarFn         goja.Value
 	lastUsed         time.Time
 	evalCount        int
+}
+
+func (s *vmSession) closeLocked() {
+	if s.zipCache != nil {
+		s.zipCache.closeAll()
+		s.zipCache = nil
+	}
+}
+
+func (s *vmSession) close() {
+	s.mu.Lock()
+	s.closeLocked()
+	s.mu.Unlock()
 }
 
 type sessionPool struct {
@@ -311,6 +325,13 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 	key := sessionPoolKey(id, readOnly)
 	now := time.Now()
 
+	var evicted []*vmSession
+	defer func() {
+		for _, s := range evicted {
+			s.close()
+		}
+	}()
+
 	p.mu.Lock()
 
 	// Evict expired idle sessions that are not currently locked.
@@ -323,6 +344,7 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 			s.mu.Unlock()
 			if expired {
 				delete(p.sessions, k)
+				evicted = append(evicted, s)
 			}
 		}
 	}
@@ -336,6 +358,7 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 		if reset {
 			// Wait until any in-flight call on this session finishes without holding p.mu.
 			existing.mu.Lock()
+			existing.closeLocked()
 			existing.setCwd("")
 			existing.vm = p.createVM()
 			existing.scratch = newScratchConsole(defaultScratchMaxLines)
@@ -359,6 +382,7 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 	// Evict least-recently-used unlocked session if at capacity.
 	for len(p.sessions) >= p.maxSessions {
 		var oldestKey string
+		var oldestSess *vmSession
 		var oldestTime time.Time
 		for k, s := range p.sessions {
 			if !s.mu.TryLock() {
@@ -368,6 +392,7 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 			s.mu.Unlock()
 			if oldestKey == "" || lu.Before(oldestTime) {
 				oldestKey = k
+				oldestSess = s
 				oldestTime = lu
 			}
 		}
@@ -375,6 +400,7 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 			break
 		}
 		delete(p.sessions, oldestKey)
+		evicted = append(evicted, oldestSess)
 	}
 
 	// Reserve the session entry under p.mu and lock sess.mu before releasing p.mu
@@ -392,6 +418,19 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 	sess.scratch = newScratchConsole(defaultScratchMaxLines)
 	sess.holder = &sandboxHolder{}
 	return sess
+}
+
+func (p *sessionPool) closeAll() {
+	p.mu.Lock()
+	sessions := make([]*vmSession, 0, len(p.sessions))
+	for k, s := range p.sessions {
+		sessions = append(sessions, s)
+		delete(p.sessions, k)
+	}
+	p.mu.Unlock()
+	for _, s := range sessions {
+		s.close()
+	}
 }
 
 func truncPreviewRunes(s string, maxChars int) string {

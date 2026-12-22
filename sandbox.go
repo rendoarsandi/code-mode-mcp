@@ -134,6 +134,7 @@ type sandbox struct {
 	ledger                     *execLedger
 	scratch                    *scratchConsole
 	zipCache                   *zipArchiveCache
+	zipVerified                map[string]bool
 	dirCache                   safepath.CanonicalDirCache
 	resolveHook                func()
 	sessionID                  string
@@ -361,6 +362,9 @@ func newExecSandbox(req ExecRequest, cfg execConfig, absRoot, configuredRoot str
 		scratch:         scratch,
 		sessionID:       cfg.sessionID,
 		session:         sess,
+	}
+	if sess != nil {
+		sb.zipCache = sess.zipCache
 	}
 	if globalJobs.HasRunningJobs() {
 		sb.dirCache.Disable()
@@ -616,7 +620,9 @@ func runCodeExec(req ExecRequest) ExecResult {
 
 	sb := newExecSandbox(req, cfg, absRoot, configuredRoot, pinnedRoot, ctx, scratch, sess)
 	defer sb.cleanupTmpDir()
-	defer sb.closeZipCache()
+	if sess == nil {
+		defer sb.closeZipCache()
+	}
 	defer func() {
 		if sb.allowShell && (sb.shellExecuted || globalJobs.HasRunningJobs()) {
 			sb.invalidateGlobalWorkspaceCommonDirCache()

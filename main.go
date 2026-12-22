@@ -949,6 +949,7 @@ func main() {
 		defer closeGlobalNetPolicy()
 	}
 
+	defer globalSessionPool.closeAll()
 	if err := serveStdioWithWorkers(os.Stdin, os.Stdout, workers); err != nil {
 		fmt.Fprintf(os.Stderr, "code-mode-mcp fatal: %v\n", err)
 		os.Exit(1)
