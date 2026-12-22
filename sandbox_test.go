@@ -7510,3 +7510,87 @@ func TestCommonDirEntriesDiskCacheInvalidation(t *testing.T) {
 		})
 	}
 }
+
+func TestPreviewFSEditTarget(t *testing.T) {
+	refPreview := func(s string) string {
+		clean := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\n", "\\n"))
+		r := []rune(clean)
+		if len(r) > 40 {
+			return string(r[:40]) + "..."
+		}
+		return clean
+	}
+
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "empty", input: "", want: ""},
+		{name: "whitespace_only", input: " \t\r\v\f\u00a0\u2003 ", want: ""},
+		{name: "short_single_line", input: "  hello world  ", want: "hello world"},
+		{name: "exact_40_ascii", input: strings.Repeat("a", 40), want: strings.Repeat("a", 40)},
+		{name: "41_ascii", input: strings.Repeat("a", 41), want: strings.Repeat("a", 40) + "..."},
+		{name: "exact_40_multibyte", input: strings.Repeat("é", 40), want: strings.Repeat("é", 40)},
+		{name: "41_multibyte", input: strings.Repeat("😀", 41), want: strings.Repeat("😀", 40) + "..."},
+		{name: "38_plus_lf_fits_40", input: strings.Repeat("a", 38) + "\n", want: strings.Repeat("a", 38) + `\n`},
+		{name: "38_plus_crlf_fits_40", input: strings.Repeat("a", 38) + "\r\n", want: strings.Repeat("a", 38) + `\n`},
+		{name: "38_plus_lf_plus_char", input: strings.Repeat("a", 38) + "\nb", want: strings.Repeat("a", 38) + `\n...`},
+		{name: "39_plus_lf_splits_escape", input: strings.Repeat("a", 39) + "\n", want: strings.Repeat("a", 39) + `\...`},
+		{name: "39_plus_crlf_splits_escape", input: strings.Repeat("a", 39) + "\r\n", want: strings.Repeat("a", 39) + `\...`},
+		{name: "40_plus_lf", input: strings.Repeat("a", 40) + "\n", want: strings.Repeat("a", 40) + "..."},
+		{name: "40_plus_crlf", input: strings.Repeat("a", 40) + "\r\n", want: strings.Repeat("a", 40) + "..."},
+		{name: "leading_lf_preserved", input: "  \t\nfoo\n  ", want: `\nfoo\n`},
+		{name: "leading_crlf_preserved", input: " \t\r\nfoo\r\n\t ", want: `\nfoo\n`},
+		{name: "bare_cr_trimmed_and_middle_preserved", input: "\r\ra\rb\r\r", want: "a\rb"},
+		{name: "double_cr_lf_leading", input: "\r\r\nfoo", want: `\nfoo`},
+		{name: "double_cr_lf_middle", input: "a\r\r\nb", want: "a\r\\nb"},
+		{name: "crlf_followed_by_trailing_cr", input: "foo\r\n\r", want: `foo\n`},
+		{name: "unicode_space_around_lf", input: "\u00a0\u2003\nbar\u2003\u00a0", want: `\nbar`},
+		{name: "large_multiline", input: strings.Repeat("line content with words\r\n", 10000), want: refPreview(strings.Repeat("line content with words\r\n", 10000))},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := previewFSEditTarget(tc.input)
+			if got != tc.want {
+				t.Fatalf("previewFSEditTarget(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+			if ref := refPreview(tc.input); got != ref {
+				t.Fatalf("previewFSEditTarget(%q) = %q, differs from reference %q", tc.input, got, ref)
+			}
+		})
+	}
+}
+
+func TestPreviewFSEditTargetBoundedAllocs(t *testing.T) {
+	largeTarget := strings.Repeat("line 01234567890123456789\r\n", 10000)
+
+	allocs := testing.AllocsPerRun(50, func() {
+		got := previewFSEditTarget(largeTarget)
+		if len(got) == 0 {
+			t.Fatal("empty preview")
+		}
+	})
+	if allocs > 2 {
+		t.Fatalf("previewFSEditTarget on large target allocated %.1f times/op, want <= 2", allocs)
+	}
+
+	// Verify skipped optional edit does not eagerly build a preview for a large target.
+	haystack := []byte("unrelated file content\n")
+	spec := fsEditSpec{
+		target:      largeTarget,
+		replacement: "x",
+		opts:        fsEditOpts{optional: true},
+	}
+	optAllocs := testing.AllocsPerRun(50, func() {
+		_, _, applied, fail := applyFSEditSpec(haystack, "file.txt", 0, spec, false)
+		if applied || fail != nil {
+			t.Fatalf("expected skipped optional edit, got applied=%v fail=%v", applied, fail)
+		}
+	})
+	if optAllocs > 2 {
+		t.Fatalf("skipped optional applyFSEditSpec allocated %.1f times/op, want <= 2", optAllocs)
+	}
+}
+
