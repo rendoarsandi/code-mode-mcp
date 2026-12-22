@@ -422,10 +422,6 @@ func mergeWalkedSlices[T any](rootOut []T, workerOuts [][]T) []T {
 	return out
 }
 
-func mergeWalkedFiles(rootOut []walkedFile, workerOuts [][]walkedFile) []walkedFile {
-	return mergeWalkedSlices(rootOut, workerOuts)
-}
-
 func walkFiltered[T any](
 	s *sandbox,
 	pattern string,

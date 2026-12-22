@@ -298,10 +298,6 @@ func formatReadSmartOutlineFromBytes(rel string, data []byte, lineCount, share i
 	return b.String()
 }
 
-func formatReadSmartOutlineWithSymbols(rel, text string, lines []string, precomputedSyms []symbolInfo, symsReady bool, byteSize, share int, opts readSmartOptions) string {
-	return formatReadSmartOutlineWithSymbolsFrom(rel, text, nil, lines, len(lines), precomputedSyms, symsReady, byteSize, share, opts)
-}
-
 func formatReadSmartOutlineWithSymbolsFrom(rel, text string, data []byte, lines []string, lineCount int, precomputedSyms []symbolInfo, symsReady bool, byteSize, share int, opts readSmartOptions) string {
 	if lines != nil {
 		lineCount = len(lines)

@@ -1232,17 +1232,17 @@ func TestSearchDirGlobExpansionAndContainment(t *testing.T) {
 
 func TestMergeWalkedFiles(t *testing.T) {
 	t.Run("empty_inputs", func(t *testing.T) {
-		if got := mergeWalkedFiles(nil, nil); got != nil {
+		if got := mergeWalkedSlices[walkedFile](nil, nil); got != nil {
 			t.Fatalf("expected nil for nil inputs, got %v", got)
 		}
-		if got := mergeWalkedFiles([]walkedFile{}, [][]walkedFile{nil, {}}); got != nil {
+		if got := mergeWalkedSlices([]walkedFile{}, [][]walkedFile{nil, {}}); got != nil {
 			t.Fatalf("expected nil for empty slices, got %v", got)
 		}
 	})
 
 	t.Run("single_non_empty_root_reused_without_copy", func(t *testing.T) {
 		rootOut := []walkedFile{{rel: "a.go", abs: "/ws/a.go", verified: true}}
-		got := mergeWalkedFiles(rootOut, [][]walkedFile{nil, {}})
+		got := mergeWalkedSlices(rootOut, [][]walkedFile{nil, {}})
 		if !slices.Equal(got, rootOut) {
 			t.Fatalf("got %v, want %v", got, rootOut)
 		}
@@ -1256,7 +1256,7 @@ func TestMergeWalkedFiles(t *testing.T) {
 			{rel: "pkg/a.go", abs: "/ws/pkg/a.go", verified: true},
 			{rel: "pkg/b.go", abs: "/ws/pkg/b.go", verified: true},
 		}
-		got := mergeWalkedFiles(nil, [][]walkedFile{nil, workerOut, {}})
+		got := mergeWalkedSlices(nil, [][]walkedFile{nil, workerOut, {}})
 		if !slices.Equal(got, workerOut) {
 			t.Fatalf("got %v, want %v", got, workerOut)
 		}
@@ -1272,7 +1272,7 @@ func TestMergeWalkedFiles(t *testing.T) {
 			{rel: "b/1.go", abs: "/ws/b/1.go", verified: true},
 			{rel: "b/2.go", abs: "/ws/b/2.go", verified: true},
 		}
-		got := mergeWalkedFiles(rootOut, [][]walkedFile{w0, nil, w2, {}})
+		got := mergeWalkedSlices(rootOut, [][]walkedFile{w0, nil, w2, {}})
 		want := []walkedFile{rootOut[0], w0[0], w2[0], w2[1]}
 		if !slices.Equal(got, want) {
 			t.Fatalf("got %v, want %v", got, want)
@@ -1282,7 +1282,7 @@ func TestMergeWalkedFiles(t *testing.T) {
 	t.Run("multi_worker_merge_without_root", func(t *testing.T) {
 		w0 := []walkedFile{{rel: "a/1.go", abs: "/ws/a/1.go", verified: true}}
 		w1 := []walkedFile{{rel: "b/1.go", abs: "/ws/b/1.go", verified: true}}
-		got := mergeWalkedFiles(nil, [][]walkedFile{w0, w1})
+		got := mergeWalkedSlices(nil, [][]walkedFile{w0, w1})
 		want := []walkedFile{w0[0], w1[0]}
 		if !slices.Equal(got, want) {
 			t.Fatalf("got %v, want %v", got, want)
