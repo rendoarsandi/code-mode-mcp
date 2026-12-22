@@ -471,34 +471,6 @@ func newGrepMatcher(re *regexp.Regexp) grepMatcher {
 	}
 }
 
-// matchWordBoundary reports whether m.prefix occurs in lineBytes (starting at
-// or after firstHit, where lineBytes[firstHit:] begins with m.prefix) with
-// ASCII word boundaries (\b) on both sides.
-func (m grepMatcher) matchWordBoundary(lineBytes []byte, firstHit int) bool {
-	pLen := len(m.prefix)
-	firstWord := isASCIIWordByte(m.prefix[0])
-	lastWord := isASCIIWordByte(m.prefix[pLen-1])
-
-	idx := firstHit
-	for {
-		prevWord := idx > 0 && isASCIIWordByte(lineBytes[idx-1])
-		end := idx + pLen
-		nextWord := end < len(lineBytes) && isASCIIWordByte(lineBytes[end])
-		if prevWord != firstWord && lastWord != nextWord {
-			return true
-		}
-		next := idx + 1
-		if next+pLen > len(lineBytes) {
-			return false
-		}
-		rel := bytes.Index(lineBytes[next:], m.prefix)
-		if rel < 0 {
-			return false
-		}
-		idx = next + rel
-	}
-}
-
 // equalFoldASCII reports whether a equals lowerNeedle under ASCII-only case
 // folding. lowerNeedle must already be lowercased ASCII and len(a) == len(lowerNeedle).
 func equalFoldASCII(a, lowerNeedle []byte) bool {
@@ -653,6 +625,7 @@ func (m grepMatcher) scanLines(data []byte, fn func(lineNum int, lineBytes []byt
 		}
 
 		pos := 0
+		countedPos := 0
 		lineNum := 1
 		for pos < len(data) {
 			rel, matchLen := m.indexPrefilter(data[pos:])
@@ -660,10 +633,9 @@ func (m grepMatcher) scanLines(data []byte, fn func(lineNum int, lineBytes []byt
 				return
 			}
 			hit := pos + rel
-			lineStart := pos
-			if prevNL := bytes.LastIndexByte(data[pos:hit], '\n'); prevNL >= 0 {
-				lineNum += bytes.Count(data[pos:pos+prevNL+1], newlineByteSlice)
-				lineStart = pos + prevNL + 1
+			lineStart := countedPos
+			if prevNL := bytes.LastIndexByte(data[countedPos:hit], '\n'); prevNL >= 0 {
+				lineStart = countedPos + prevNL + 1
 			}
 			afterHit := hit + matchLen
 			lineEnd := len(data)
@@ -674,20 +646,36 @@ func (m grepMatcher) scanLines(data []byte, fn func(lineNum int, lineBytes []byt
 			}
 			lineBytes := data[lineStart:lineEnd]
 			if (!m.skipComments || !isCommentOnlyLine(lineBytes)) && m.re.Match(lineBytes) {
+				if lineStart > countedPos {
+					lineNum += bytes.Count(data[countedPos:lineStart], newlineByteSlice)
+				}
 				if !fn(lineNum, lineBytes) {
 					return
 				}
+				if nextPos >= len(data) {
+					return
+				}
+				countedPos = nextPos
+				pos = nextPos
+				lineNum++
+				continue
 			}
 			if nextPos >= len(data) {
 				return
 			}
 			pos = nextPos
-			lineNum++
 		}
 		return
 	}
 
+	pLen := len(m.prefix)
+	var firstWord, lastWord bool
+	if m.wordBoundary {
+		firstWord = isASCIIWordByte(m.prefix[0])
+		lastWord = isASCIIWordByte(m.prefix[pLen-1])
+	}
 	pos := 0
+	countedPos := 0
 	lineNum := 1
 	for pos < len(data) {
 		rel := bytes.Index(data[pos:], m.prefix)
@@ -695,12 +683,19 @@ func (m grepMatcher) scanLines(data []byte, fn func(lineNum int, lineBytes []byt
 			return
 		}
 		hit := pos + rel
-		lineStart := pos
-		if prevNL := bytes.LastIndexByte(data[pos:hit], '\n'); prevNL >= 0 {
-			lineNum += bytes.Count(data[pos:pos+prevNL+1], newlineByteSlice)
-			lineStart = pos + prevNL + 1
+		afterPrefix := hit + pLen
+		if m.wordBoundary {
+			prevWord := hit > 0 && isASCIIWordByte(data[hit-1])
+			nextWord := afterPrefix < len(data) && isASCIIWordByte(data[afterPrefix])
+			if prevWord == firstWord || lastWord == nextWord {
+				pos = hit + 1
+				continue
+			}
 		}
-		afterPrefix := hit + len(m.prefix)
+		lineStart := countedPos
+		if prevNL := bytes.LastIndexByte(data[countedPos:hit], '\n'); prevNL >= 0 {
+			lineStart = countedPos + prevNL + 1
+		}
 		lineEnd := len(data)
 		nextPos := len(data)
 		if nextNL := bytes.IndexByte(data[afterPrefix:], '\n'); nextNL >= 0 {
@@ -709,24 +704,29 @@ func (m grepMatcher) scanLines(data []byte, fn func(lineNum int, lineBytes []byt
 		}
 		lineBytes := data[lineStart:lineEnd]
 		if !m.skipComments || !isCommentOnlyLine(lineBytes) {
-			matched := m.complete
+			matched := m.complete || m.wordBoundary
 			if !matched {
-				if m.wordBoundary {
-					matched = m.matchWordBoundary(lineBytes, hit-lineStart)
-				} else {
-					matched = m.re.Match(lineBytes)
-				}
+				matched = m.re.Match(lineBytes)
 			}
 			if matched {
+				if lineStart > countedPos {
+					lineNum += bytes.Count(data[countedPos:lineStart], newlineByteSlice)
+				}
 				if !fn(lineNum, lineBytes) {
 					return
 				}
+				if nextPos >= len(data) {
+					return
+				}
+				countedPos = nextPos
+				pos = nextPos
+				lineNum++
+				continue
 			}
 		}
 		if nextPos >= len(data) {
 			return
 		}
 		pos = nextPos
-		lineNum++
 	}
 }
