@@ -1707,7 +1707,7 @@ func extractGoSymbolsScan(_, src string) ([]symbolInfo, bool) {
 	var out []symbolInfo
 	allocOut := func() {
 		if out == nil {
-			out = make([]symbolInfo, 0, min(max(len(src)/96, 8), 512))
+			out = make([]symbolInfo, 0, min(max(len(src)/104, 8), 64))
 		}
 	}
 	seenNonImport := false

@@ -202,7 +202,11 @@ func newSymbolCursor(syms []symbolInfo) symbolCursor {
 }
 
 func (c *symbolCursor) atMeta(rel string, lines []string, lineNum, maxLines int) readFnResult {
-	if lineNum < 1 || lineNum > len(lines) {
+	return c.atMetaLineCount(rel, len(lines), lineNum, maxLines)
+}
+
+func (c *symbolCursor) atMetaLineCount(rel string, lineCount, lineNum, maxLines int) readFnResult {
+	if lineNum < 1 || lineNum > lineCount {
 		return readFnResult{Found: false, File: rel}
 	}
 	if lineNum < c.lastLine {
@@ -228,7 +232,7 @@ func (c *symbolCursor) atMeta(rel string, lines []string, lineNum, maxLines int)
 	}
 
 	bestIdx := -1
-	bestSpan := len(lines) + 1
+	bestSpan := lineCount + 1
 	for _, idx := range c.active {
 		sym := c.syms[idx]
 		span := sym.EndLine - sym.Line
@@ -237,13 +241,13 @@ func (c *symbolCursor) atMeta(rel string, lines []string, lineNum, maxLines int)
 			bestSpan = span
 		}
 	}
-	return buildFunctionAtMetaResult(rel, lines, c.syms, bestIdx, lineNum, maxLines)
+	return buildFunctionAtMetaResult(rel, lineCount, c.syms, bestIdx, lineNum, maxLines)
 }
 
-func buildFunctionAtMetaResult(rel string, lines []string, syms []symbolInfo, bestIdx, lineNum, maxLines int) readFnResult {
+func buildFunctionAtMetaResult(rel string, lineCount int, syms []symbolInfo, bestIdx, lineNum, maxLines int) readFnResult {
 	if bestIdx >= 0 {
 		best := syms[bestIdx]
-		res := buildFnResultMeta(rel, best.Name, len(lines), best.Line-1, best.EndLine-1, maxLines, nil)
+		res := buildFnResultMeta(rel, best.Name, lineCount, best.Line-1, best.EndLine-1, maxLines, nil)
 		res.Receiver = best.Receiver
 		res.Signature = best.Signature
 		return res
@@ -252,8 +256,8 @@ func buildFunctionAtMetaResult(rel string, lines []string, syms []symbolInfo, be
 	// Fallback for top-level code: compute ±15 line window around lineNum with Found: false.
 	startIdx := max(lineNum-1-15, 0)
 	endIdx := lineNum - 1 + 15
-	if endIdx >= len(lines) {
-		endIdx = len(lines) - 1
+	if endIdx >= lineCount {
+		endIdx = lineCount - 1
 	}
 	return readFnResult{
 		Found:     false,
@@ -278,7 +282,7 @@ func extractFunctionAtMetaWithSymbols(rel string, lines []string, syms []symbolI
 			}
 		}
 	}
-	return buildFunctionAtMetaResult(rel, lines, syms, bestIdx, lineNum, maxLines)
+	return buildFunctionAtMetaResult(rel, len(lines), syms, bestIdx, lineNum, maxLines)
 }
 
 func extractFunctionAtWithSymbols(rel string, lines []string, syms []symbolInfo, lineNum, maxLines int) readFnResult {

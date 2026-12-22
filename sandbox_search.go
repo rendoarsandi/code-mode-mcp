@@ -20,6 +20,17 @@ func formatCallerSnippet(line string) string {
 	return snip
 }
 
+func formatCallerSnippetBytes(line []byte) string {
+	snip := bytes.TrimSpace(line)
+	if len(snip) > 160 {
+		var buf [163]byte
+		copy(buf[:160], snip[:160])
+		copy(buf[160:], "...")
+		return string(buf[:])
+	}
+	return string(snip)
+}
+
 func flattenSearchResults[T any](perFile [][]T, maxCount int) ([]T, bool) {
 	results := make([]T, 0, boundedSliceCap(maxCount))
 	for _, batch := range perFile {
