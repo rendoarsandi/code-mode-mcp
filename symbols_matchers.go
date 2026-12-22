@@ -388,12 +388,6 @@ func parseObjectMethodDecl(rest string) bool {
 	return eq > 0 && eq+1 < len(rest) && rest[eq+1] == '>'
 }
 
-// leadingIdentToken extracts the first ASCII identifier token and the remaining
-// suffix of line using the 256-byte asciiCharFlags table.
-func leadingIdentToken(line string) (tok, rest string, ok bool) {
-	return parseJSIdent(skipSpaces(line))
-}
-
 // acceptSymbolName returns (name, kind, handled=true, ok) where handled=true means an extractor
 // matched (even if rejected by ignoredControlKeywords), so callers must stop without trying later rules.
 func acceptSymbolName(name, kind string) (string, string, bool, bool) {
@@ -401,15 +395,6 @@ func acceptSymbolName(name, kind string) (string, string, bool, bool) {
 		return name, kind, true, true
 	}
 	return "", "", true, false
-}
-
-func matchAfterSpace(rest, kind string, parse func(string) (string, bool)) (string, string, bool, bool) {
-	if p, ok := skipRequiredSpaces(rest); ok {
-		if n, matched := parse(p); matched {
-			return acceptSymbolName(n, kind)
-		}
-	}
-	return "", "", false, false
 }
 
 func matchDefaultSymbolLine(rest string) (name, kind string, handled, ok bool) {
@@ -471,7 +456,11 @@ func matchExportSymbolLine(rest string) (name, kind string, handled, ok bool) {
 	case "default":
 		return matchDefaultSymbolLine(rest2)
 	case "async":
-		return matchAfterSpace(rest2, "function", parseFunctionDeclFromFunction)
+		if p, ok := skipRequiredSpaces(rest2); ok {
+			if n, matched := parseFunctionDeclFromFunction(p); matched {
+				return acceptSymbolName(n, "function")
+			}
+		}
 	case "function":
 		if n, matched := parseFunctionDeclAfterFunction(rest2); matched {
 			return acceptSymbolName(n, "function")
@@ -515,85 +504,86 @@ func matchAsyncSymbolLine(rest string, isJS, isGo, isRS bool) (name, kind string
 	return "", "", false, false
 }
 
-func matchJSKeywordLine(tok, rest string, allowJS bool) (name, kind string, handled, ok bool) {
-	if !allowJS {
-		return "", "", tok == "function", false
-	}
+func matchKeywordSymbolLine(tok, rest string, isJS, isGo, isRS bool) (name, kind string, handled, ok bool) {
 	switch tok {
+	case "async":
+		return matchAsyncSymbolLine(rest, isJS, isGo, isRS)
 	case "export":
-		return matchExportSymbolLine(rest)
+		if !isGo && !isRS {
+			return matchExportSymbolLine(rest)
+		}
 	case "default":
-		return matchDefaultSymbolLine(rest)
+		if !isGo && !isRS {
+			return matchDefaultSymbolLine(rest)
+		}
 	case "function":
-		if n, matched := parseFunctionDeclAfterFunction(rest); matched {
-			return acceptSymbolName(n, "function")
+		if !isGo && !isRS {
+			if n, matched := parseFunctionDeclAfterFunction(rest); matched {
+				return acceptSymbolName(n, "function")
+			}
 		}
 		return "", "", true, false
 	case "const", "let", "var":
-		return matchAfterSpace(rest, "function", parseVarFnDeclAfterKeyword)
+		if !isGo && !isRS {
+			if p, ok := skipRequiredSpaces(rest); ok {
+				if n, matched := parseVarFnDeclAfterKeyword(p); matched {
+					return acceptSymbolName(n, "function")
+				}
+			}
+		}
 	case "class", "abstract", "interface":
-		return matchClassOrInterfaceKeyword(tok, rest)
-	}
-	return "", "", false, false
-}
-
-func matchGoKeywordLine(tok, rest string, allowGo bool) (name, kind string, handled, ok bool) {
-	if tok != "func" && tok != "type" {
-		return "", "", false, false
-	}
-	if !allowGo {
-		return "", "", tok == "func", false
-	}
-	if tok == "func" {
-		if n, kd, _, matched := matchAfterSpace(rest, "func", parseGoFuncDeclAfterFunc); matched {
-			return n, kd, true, true
+		if !isGo && !isRS {
+			return matchClassOrInterfaceKeyword(tok, rest)
+		}
+	case "func":
+		if !isJS && !isRS {
+			if p, ok := skipRequiredSpaces(rest); ok {
+				if n, matched := parseGoFuncDeclAfterFunc(p); matched {
+					return acceptSymbolName(n, "func")
+				}
+			}
 		}
 		return "", "", true, false
-	}
-	return matchAfterSpace(rest, "type", parseGoTypeDeclAfterType)
-}
-
-func matchRustKeywordLine(tok, rest string) (name, kind string, handled, ok bool) {
-	switch tok {
+	case "type":
+		if !isJS && !isRS {
+			if p, ok := skipRequiredSpaces(rest); ok {
+				if n, matched := parseGoTypeDeclAfterType(p); matched {
+					return acceptSymbolName(n, "type")
+				}
+			}
+		}
 	case "pub":
-		if n, matched := parseRustFnDeclAfterPub(rest); matched {
-			return acceptSymbolName(n, "fn")
+		if isRS || (!isJS && !isGo) {
+			if n, matched := parseRustFnDeclAfterPub(rest); matched {
+				return acceptSymbolName(n, "fn")
+			}
 		}
 	case "unsafe":
-		if p, ok := skipRequiredSpaces(rest); ok {
-			if q, ok := consumeKeywordSpace(p, "fn"); ok {
-				if n, matched := parseRustFnDeclAfterFn(q); matched {
-					return acceptSymbolName(n, "fn")
+		if isRS || (!isJS && !isGo) {
+			if p, ok := skipRequiredSpaces(rest); ok {
+				if q, ok := consumeKeywordSpace(p, "fn"); ok {
+					if n, matched := parseRustFnDeclAfterFn(q); matched {
+						return acceptSymbolName(n, "fn")
+					}
 				}
 			}
 		}
 	case "fn":
-		return matchAfterSpace(rest, "fn", parseRustFnDeclAfterFn)
-	}
-	return "", "", false, false
-}
-
-func matchPythonDefLine(rest string) (name, kind string, handled, ok bool) {
-	return matchAfterSpace(rest, "def", parseDefDeclAfterDef)
-}
-
-func matchKeywordSymbolLine(tok, rest string, isJS, isGo, isRS bool) (name, kind string, handled, ok bool) {
-	if tok == "async" {
-		return matchAsyncSymbolLine(rest, isJS, isGo, isRS)
-	}
-	if n, kd, handled, matched := matchJSKeywordLine(tok, rest, !isGo && !isRS); handled {
-		return n, kd, true, matched
-	}
-	if n, kd, handled, matched := matchGoKeywordLine(tok, rest, !isJS && !isRS); handled {
-		return n, kd, true, matched
-	}
-	if isRS || (!isJS && !isGo) {
-		if n, kd, handled, matched := matchRustKeywordLine(tok, rest); handled {
-			return n, kd, true, matched
+		if isRS || (!isJS && !isGo) {
+			if p, ok := skipRequiredSpaces(rest); ok {
+				if n, matched := parseRustFnDeclAfterFn(p); matched {
+					return acceptSymbolName(n, "fn")
+				}
+			}
 		}
-	}
-	if tok == "def" && !isJS && !isGo && !isRS {
-		return matchPythonDefLine(rest)
+	case "def":
+		if !isJS && !isGo && !isRS {
+			if p, ok := skipRequiredSpaces(rest); ok {
+				if n, matched := parseDefDeclAfterDef(p); matched {
+					return acceptSymbolName(n, "def")
+				}
+			}
+		}
 	}
 	return "", "", false, false
 }
@@ -626,7 +616,7 @@ func matchMethodFallbackLine(tok, rest string) (name, kind string, isMultiline, 
 // exact match priority, extension guards, and ignoredControlKeywords semantics
 // of symbolExtractors and multilineMethodStart.
 func matchSymbolLine(line string, isJS, isGo, isRS bool) (name, kind string, isMultiline, ok bool) {
-	tok, rest, ok := leadingIdentToken(line)
+	tok, rest, ok := parseJSIdent(skipSpaces(line))
 	if !ok {
 		return "", "", false, false
 	}
