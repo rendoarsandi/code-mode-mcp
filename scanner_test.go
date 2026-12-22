@@ -1766,9 +1766,13 @@ func TestFSCallers_ZeroCopyPooledBufferSafety(t *testing.T) {
 			t.Fatalf("file %d corrupted: got {File:%q Caller:%q Receiver:%q}, want {%q %q %q}",
 				i, item.File, item.Caller, item.Receiver, wantFile, wantCaller, wantReceiver)
 		}
-		if item.StartLine != ref.StartLine || item.EndLine != ref.EndLine {
-			t.Fatalf("file %d line range mismatch: noText=(%d,%d) withText=(%d,%d)",
-				i, item.StartLine, item.EndLine, ref.StartLine, ref.EndLine)
+		if item.StartLine != 5 || item.EndLine != 9 {
+			t.Fatalf("file %d noText exact bounds mismatch: got (%d,%d), want (5,9)",
+				i, item.StartLine, item.EndLine)
+		}
+		if ref.StartLine != 3 || ref.EndLine != 10 {
+			t.Fatalf("file %d withText padded bounds mismatch: got (%d,%d), want (3,10)",
+				i, ref.StartLine, ref.EndLine)
 		}
 		if len(item.HitLines) != 2 || item.HitLines[0] != 6 || item.HitLines[1] != 7 {
 			t.Fatalf("file %d hitLines=%v, want [6 7]", i, item.HitLines)
@@ -1788,8 +1792,67 @@ func TestFSCallers_ZeroCopyPooledBufferSafety(t *testing.T) {
 	malNoText := got.NoText[numFiles]
 	malWithText := got.WithText[numFiles]
 	if malNoText.File != "z_malformed.go" || malNoText.Caller != malWithText.Caller ||
-		malNoText.StartLine != malWithText.StartLine || malNoText.EndLine != malWithText.EndLine ||
+		malNoText.StartLine != 2 || malNoText.EndLine != 4 ||
+		malWithText.StartLine != 1 || malWithText.EndLine != 5 ||
 		!slices.Equal(malNoText.Snippets, malWithText.Snippets) {
 		t.Fatalf("malformed .go fallback mismatch:\nnoText:   %+v\nwithText: %+v", malNoText, malWithText)
+	}
+}
+
+func TestFSCallers_ExactBoundsLongFunction(t *testing.T) {
+	root := t.TempDir()
+	var b strings.Builder
+	b.WriteString("package longpkg\n\n")
+	b.WriteString("func helper() int { return 1 }\n\n")
+	b.WriteString("func BigCaller() int {\n")
+	for i := 0; i < 250; i++ {
+		if i == 20 || i == 230 {
+			b.WriteString("\t_ = TargetWork()\n")
+		} else {
+			b.WriteString("\t_ = helper()\n")
+		}
+	}
+	b.WriteString("\treturn 0\n}\n")
+	mustWriteFile(t, filepath.Join(root, "long.go"), b.String())
+
+	res := runCodeExec(ExecRequest{
+		Cwd: root,
+		Code: `({
+			noText: fs.callers("TargetWork", "**/*.go"),
+			withText: fs.callers("TargetWork", "**/*.go", { includeText: true }),
+		})`,
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected error: %s", res.Error)
+	}
+	type callerItem struct {
+		Caller    string `json:"caller"`
+		StartLine int    `json:"startLine"`
+		EndLine   int    `json:"endLine"`
+		HitLines  []int  `json:"hitLines"`
+		Text      string `json:"text"`
+	}
+	var got struct {
+		NoText   []callerItem `json:"noText"`
+		WithText []callerItem `json:"withText"`
+	}
+	raw, err := json.Marshal(res.Result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.NoText) != 1 || len(got.WithText) != 1 {
+		t.Fatalf("expected 1 caller, got noText=%d withText=%d", len(got.NoText), len(got.WithText))
+	}
+	if c := got.NoText[0]; c.Caller != "BigCaller" || c.StartLine != 5 || c.EndLine != 257 || !slices.Equal(c.HitLines, []int{26, 236}) {
+		t.Fatalf("noText: got %s (%d-%d) hits=%v, want BigCaller (5-257) hits=[26 236]", c.Caller, c.StartLine, c.EndLine, c.HitLines)
+	}
+	if c := got.WithText[0]; c.Caller != "BigCaller" || c.StartLine != 3 || c.EndLine != 202 || !slices.Equal(c.HitLines, []int{26, 236}) {
+		t.Fatalf("withText: got %s (%d-%d) hits=%v, want BigCaller (3-202) hits=[26 236]", c.Caller, c.StartLine, c.EndLine, c.HitLines)
+	}
+	if got.NoText[0].Text != "" || got.WithText[0].Text == "" {
+		t.Fatalf("unexpected text fields: noText=%q withTextLen=%d", got.NoText[0].Text, len(got.WithText[0].Text))
 	}
 }

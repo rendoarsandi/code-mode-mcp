@@ -326,7 +326,12 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 			if defLines[lineNum] {
 				return true
 			}
-			fn := cursor.atMetaLineCount(rel, lineCount, lineNum, opts.maxLines)
+			var fn readFnResult
+			if opts.includeText {
+				fn = cursor.atMetaLineCount(rel, lineCount, lineNum, opts.maxLines)
+			} else {
+				fn = cursor.atExactMetaLineCount(rel, lineCount, lineNum)
+			}
 			callerName := fn.Symbol
 			if !fn.Found || callerName == "" {
 				callerName = "<top-level>"
