@@ -1286,12 +1286,12 @@ func TestReadFileWithCapBinaryQuotaAndSentinel(t *testing.T) {
 	}
 
 	sbBin := newSB(maxReadBytesPerExec)
-	_, size, truncated, isBinary, err := readFileWithCap(sbBin, binPath, maxScanFileBytes)
+	_, _, size, truncated, isBinary, err := readFileWithCapInto(sbBin, binPath, nil, maxScanFileBytes)
 	if err != nil {
-		t.Fatalf("binary readFileWithCap err: %v", err)
+		t.Fatalf("binary readFileWithCapInto err: %v", err)
 	}
 	if !isBinary || truncated || size != int64(len(binPayload)) {
-		t.Fatalf("binary readFileWithCap: isBinary=%v truncated=%v size=%d, want true/false/%d", isBinary, truncated, size, len(binPayload))
+		t.Fatalf("binary readFileWithCapInto: isBinary=%v truncated=%v size=%d, want true/false/%d", isBinary, truncated, size, len(binPayload))
 	}
 	charged := maxReadBytesPerExec - sbBin.ledger.remainingReadBytes()
 	if charged <= 0 || charged > int64(scanStreamSniffBytes) {
@@ -1304,7 +1304,7 @@ func TestReadFileWithCapBinaryQuotaAndSentinel(t *testing.T) {
 		t.Fatal(err)
 	}
 	sbQuota := newSB(1024)
-	_, _, truncated, isBinary, err = readFileWithCap(sbQuota, txtPath, 4096)
+	_, _, _, truncated, isBinary, err = readFileWithCapInto(sbQuota, txtPath, nil, 4096)
 	if !errors.Is(err, errReadQuotaExceeded) {
 		t.Fatalf("expected errReadQuotaExceeded when remaining quota < maxBytes, got err=%v truncated=%v isBinary=%v", err, truncated, isBinary)
 	}
@@ -1316,9 +1316,9 @@ func TestReadFileWithCapBinaryQuotaAndSentinel(t *testing.T) {
 		t.Fatal(err)
 	}
 	sbSentinel := newSB(maxReadBytesPerExec)
-	data, size, truncated, isBinary, err := readFileWithCap(sbSentinel, sentinelPath, 100)
+	data, _, size, truncated, isBinary, err := readFileWithCapInto(sbSentinel, sentinelPath, nil, 100)
 	if err != nil {
-		t.Fatalf("sentinel disk readFileWithCap err: %v", err)
+		t.Fatalf("sentinel disk readFileWithCapInto err: %v", err)
 	}
 	if isBinary || !truncated || len(data) != 100 || size != int64(len(sentinelPayload)) {
 		t.Fatalf("sentinel disk: isBinary=%v truncated=%v len=%d size=%d", isBinary, truncated, len(data), size)
@@ -1326,26 +1326,26 @@ func TestReadFileWithCapBinaryQuotaAndSentinel(t *testing.T) {
 
 	// 3b. Exact remaining == maxBytes with oversized file must succeed and charge exact maxBytes (not +1 sentinel).
 	sbExact := newSB(100)
-	dataExact, sizeExact, truncExact, binExact, errExact := readFileWithCap(sbExact, sentinelPath, 100)
+	dataExact, _, sizeExact, truncExact, binExact, errExact := readFileWithCapInto(sbExact, sentinelPath, nil, 100)
 	if errExact != nil || binExact || !truncExact || len(dataExact) != 100 || sizeExact != int64(len(sentinelPayload)) {
-		t.Fatalf("exact boundary readFileWithCap: err=%v bin=%v trunc=%v len=%d size=%d", errExact, binExact, truncExact, len(dataExact), sizeExact)
+		t.Fatalf("exact boundary readFileWithCapInto: err=%v bin=%v trunc=%v len=%d size=%d", errExact, binExact, truncExact, len(dataExact), sizeExact)
 	}
 	if rem := sbExact.ledger.remainingReadBytes(); rem != 0 {
 		t.Fatalf("expected 0 remaining bytes after exact maxBytes charge, got %d", rem)
 	}
 	// 3c. maxBytes == 0 reads and charges 0 bytes.
 	sbZero := newSB(100)
-	dataZero, sizeZero, truncZero, binZero, errZero := readFileWithCap(sbZero, sentinelPath, 0)
+	dataZero, _, sizeZero, truncZero, binZero, errZero := readFileWithCapInto(sbZero, sentinelPath, nil, 0)
 	if errZero != nil || binZero || !truncZero || len(dataZero) != 0 || sizeZero != int64(len(sentinelPayload)) || sbZero.ledger.remainingReadBytes() != 100 {
-		t.Fatalf("zero maxBytes readFileWithCap: err=%v bin=%v trunc=%v len=%d size=%d rem=%d", errZero, binZero, truncZero, len(dataZero), sizeZero, sbZero.ledger.remainingReadBytes())
+		t.Fatalf("zero maxBytes readFileWithCapInto: err=%v bin=%v trunc=%v len=%d size=%d rem=%d", errZero, binZero, truncZero, len(dataZero), sizeZero, sbZero.ledger.remainingReadBytes())
 	}
 
 	// Same sentinel guarantee for staged files, plus NUL inside maxBytes detected as binary.
 	stagedSentinelPath := filepath.Join(dir, "staged_sentinel.txt")
 	sbSentinel.staged[stagedSentinelPath] = sentinelPayload
-	data, size, truncated, isBinary, err = readFileWithCap(sbSentinel, stagedSentinelPath, 100)
+	data, _, size, truncated, isBinary, err = readFileWithCapInto(sbSentinel, stagedSentinelPath, nil, 100)
 	if err != nil {
-		t.Fatalf("sentinel staged readFileWithCap err: %v", err)
+		t.Fatalf("sentinel staged readFileWithCapInto err: %v", err)
 	}
 	if isBinary || !truncated || len(data) != 100 || size != int64(len(sentinelPayload)) {
 		t.Fatalf("sentinel staged: isBinary=%v truncated=%v len=%d size=%d", isBinary, truncated, len(data), size)
@@ -1353,7 +1353,7 @@ func TestReadFileWithCapBinaryQuotaAndSentinel(t *testing.T) {
 
 	stagedBinPath := filepath.Join(dir, "staged_bin.dat")
 	sbSentinel.staged[stagedBinPath] = []byte("abc\x00def")
-	_, size, truncated, isBinary, err = readFileWithCap(sbSentinel, stagedBinPath, 100)
+	_, _, size, truncated, isBinary, err = readFileWithCapInto(sbSentinel, stagedBinPath, nil, 100)
 	if err != nil || !isBinary || truncated || size != 7 {
 		t.Fatalf("staged binary: err=%v isBinary=%v truncated=%v size=%d", err, isBinary, truncated, size)
 	}

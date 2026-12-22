@@ -1241,7 +1241,7 @@ func eagerFormatReadSmartReference(entries []readSmartEntry, opts readSmartOptio
 			continue
 		}
 
-		sec := formatReadSmartOutlineWithSymbols(p.entry.Rel, string(p.entry.Data), p.lines, nil, false, len(p.entry.Data), share, opts)
+		sec := formatReadSmartOutlineWithSymbolsFrom(p.entry.Rel, string(p.entry.Data), nil, p.lines, len(p.lines), nil, false, len(p.entry.Data), share, opts)
 		b.WriteString(sec)
 		if !strings.HasSuffix(sec, "\n") {
 			b.WriteByte('\n')
@@ -1449,7 +1449,7 @@ func TestFormatReadSmartOutlineBudgetBoundaries(t *testing.T) {
 	t.Run("head_60_byte_guard", func(t *testing.T) {
 		// 59 bytes remaining after header: head must be skipped.
 		gotBytes59 := formatReadSmartOutlineFromBytes("sample.txt", data, len(lines), len(fullHdr)+59, opts)
-		gotSyms59 := formatReadSmartOutlineWithSymbols("sample.txt", text, lines, nil, false, len(data), len(fullHdr)+59, opts)
+		gotSyms59 := formatReadSmartOutlineWithSymbolsFrom("sample.txt", text, nil, lines, len(lines), nil, false, len(data), len(fullHdr)+59, opts)
 		if gotBytes59 != fullHdr || gotSyms59 != fullHdr {
 			t.Fatalf("expected header-only at 59 remaining bytes:\nbytes=%q\nsyms=%q", gotBytes59, gotSyms59)
 		}
@@ -1460,7 +1460,7 @@ func TestFormatReadSmartOutlineBudgetBoundaries(t *testing.T) {
 
 		// 60 bytes remaining after header: head banner must be emitted (and tail skipped).
 		gotBytes60 := formatReadSmartOutlineFromBytes("sample.txt", data, len(lines), len(fullHdr)+60, opts)
-		gotSyms60 := formatReadSmartOutlineWithSymbols("sample.txt", text, lines, nil, false, len(data), len(fullHdr)+60, opts)
+		gotSyms60 := formatReadSmartOutlineWithSymbolsFrom("sample.txt", text, nil, lines, len(lines), nil, false, len(data), len(fullHdr)+60, opts)
 		if gotBytes60 != gotSyms60 {
 			t.Fatalf("FromBytes vs WithSymbols mismatch at 60 bytes:\nbytes=%q\nsyms=%q", gotBytes60, gotSyms60)
 		}
@@ -1485,7 +1485,7 @@ func TestFormatReadSmartOutlineBudgetBoundaries(t *testing.T) {
 		tailOnlyOpts := readSmartOptions{HeadLines: 0, TailLines: 4, Symbols: false}
 
 		gotBytes79 := formatReadSmartOutlineFromBytes("sample.txt", data, len(lines), len(fullHdr)+79, tailOnlyOpts)
-		gotSyms79 := formatReadSmartOutlineWithSymbols("sample.txt", text, lines, nil, false, len(data), len(fullHdr)+79, tailOnlyOpts)
+		gotSyms79 := formatReadSmartOutlineWithSymbolsFrom("sample.txt", text, nil, lines, len(lines), nil, false, len(data), len(fullHdr)+79, tailOnlyOpts)
 		if gotBytes79 != fullHdr || gotSyms79 != fullHdr {
 			t.Fatalf("expected no tail at 79 remaining bytes:\nbytes=%q\nsyms=%q", gotBytes79, gotSyms79)
 		}
@@ -1495,7 +1495,7 @@ func TestFormatReadSmartOutlineBudgetBoundaries(t *testing.T) {
 		}
 
 		gotBytes80 := formatReadSmartOutlineFromBytes("sample.txt", data, len(lines), len(fullHdr)+80, tailOnlyOpts)
-		gotSyms80 := formatReadSmartOutlineWithSymbols("sample.txt", text, lines, nil, false, len(data), len(fullHdr)+80, tailOnlyOpts)
+		gotSyms80 := formatReadSmartOutlineWithSymbolsFrom("sample.txt", text, nil, lines, len(lines), nil, false, len(data), len(fullHdr)+80, tailOnlyOpts)
 		if gotBytes80 != gotSyms80 {
 			t.Fatalf("FromBytes vs WithSymbols mismatch at 80 bytes:\nbytes=%q\nsyms=%q", gotBytes80, gotSyms80)
 		}
@@ -1540,7 +1540,7 @@ func TestFormatReadSmartOutlineBudgetBoundaries(t *testing.T) {
 		for _, opt := range optVariants {
 			for _, share := range shares {
 				gotBytes := formatReadSmartOutlineFromBytes("sample.txt", data, len(lines), share, opt)
-				gotSyms := formatReadSmartOutlineWithSymbols("sample.txt", text, lines, nil, false, len(data), share, opt)
+				gotSyms := formatReadSmartOutlineWithSymbolsFrom("sample.txt", text, nil, lines, len(lines), nil, false, len(data), share, opt)
 				if gotBytes != gotSyms {
 					t.Fatalf("parity mismatch for opts=%+v share=%d:\nbytes:\n%s\nsyms:\n%s", opt, share, gotBytes, gotSyms)
 				}
@@ -1694,10 +1694,10 @@ func TestReadSmartStrconvFormattingParity(t *testing.T) {
 		// Cover very tight shares (truncation after 1st symbol), exact symbol boundaries, and generous shares.
 		shares := []int{50, 120, 150, 180, 210, 240, 270, 300, 360, 450, 600, 1200}
 		for _, share := range shares {
-			got := formatReadSmartOutlineWithSymbols("demo.go", text, lines, syms, true, len(text), share, opts)
+			got := formatReadSmartOutlineWithSymbolsFrom("demo.go", text, nil, lines, len(lines), syms, true, len(text), share, opts)
 			want := refOutlineWithSymbols("demo.go", lines, syms, len(text), share, opts)
 			if got != want {
-				t.Fatalf("formatReadSmartOutlineWithSymbols(share=%d) mismatch:\ngot:\n%s\nwant:\n%s", share, got, want)
+				t.Fatalf("formatReadSmartOutlineWithSymbolsFrom(share=%d) mismatch:\ngot:\n%s\nwant:\n%s", share, got, want)
 			}
 		}
 	})
@@ -1749,9 +1749,9 @@ func TestReadSmartStrconvFormattingAllocs(t *testing.T) {
 	}
 	opts := readSmartOptions{HeadLines: 30, TailLines: 15, Symbols: true}
 	if allocs := testing.AllocsPerRun(50, func() {
-		_ = formatReadSmartOutlineWithSymbols("demo.go", "", lines, syms, true, 12000, 4000, opts)
+		_ = formatReadSmartOutlineWithSymbolsFrom("demo.go", "", nil, lines, len(lines), syms, true, 12000, 4000, opts)
 	}); allocs > 20 {
-		t.Fatalf("formatReadSmartOutlineWithSymbols allocated %.1f times, want <= 20", allocs)
+		t.Fatalf("formatReadSmartOutlineWithSymbolsFrom allocated %.1f times, want <= 20", allocs)
 	}
 }
 
@@ -1793,7 +1793,7 @@ func TestReadSmartGoBytesOutlineParity(t *testing.T) {
 	refOutlineSection := func(rel string, data []byte, share int) string {
 		text := string(data)
 		lines := strings.Split(text, "\n")
-		sec := formatReadSmartOutlineWithSymbols(rel, text, lines, nil, false, len(data), share, opts)
+		sec := formatReadSmartOutlineWithSymbolsFrom(rel, text, nil, lines, len(lines), nil, false, len(data), share, opts)
 		if !strings.HasSuffix(sec, "\n") {
 			sec += "\n"
 		}

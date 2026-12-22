@@ -310,11 +310,6 @@ func formatCompactNumberedLines(lines []string, startLine int) string {
 	return b.String()
 }
 
-func readFileWithCap(sb *sandbox, abs string, maxBytes int64) ([]byte, int64, bool, bool, error) {
-	data, _, size, truncated, isBinary, err := readFileWithCapInto(sb, abs, nil, maxBytes)
-	return data, size, truncated, isBinary, err
-}
-
 func readFileWithCapInto(sb *sandbox, abs string, dst []byte, maxBytes int64) ([]byte, []byte, int64, bool, bool, error) {
 	maxBytes = max(maxBytes, 0)
 	if data, ok := sb.staged[abs]; ok {

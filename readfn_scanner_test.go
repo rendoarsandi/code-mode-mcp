@@ -809,7 +809,7 @@ func TestExtractGoSymbolsScan_RepoFilesDifferential(t *testing.T) {
 		if !wantOK {
 			return nil
 		}
-		got, gotOK := extractGoSymbolsScan(path, src)
+		got, gotOK := extractGoSymbolsScan(src)
 		if !gotOK {
 			t.Errorf("extractGoSymbolsScan(%s) returned ok=false, want ok=true", path)
 			return nil
@@ -1097,7 +1097,7 @@ func Σ(xs []int) int {
 			if !wantOK {
 				t.Fatalf("fixture %q failed to parse with extractGoSymbolsAST", tc.name)
 			}
-			got, gotOK := extractGoSymbolsScan(rel, tc.src)
+			got, gotOK := extractGoSymbolsScan(tc.src)
 			if !gotOK {
 				t.Fatalf("extractGoSymbolsScan(%q) returned ok=false, want ok=true", tc.name)
 			}
@@ -1238,7 +1238,7 @@ func TestExtractGoSymbolsScan_MalformedFallback(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rel := "broken.go"
-			if _, ok := extractGoSymbolsScan(rel, tc.src); ok {
+			if _, ok := extractGoSymbolsScan(tc.src); ok {
 				t.Errorf("extractGoSymbolsScan(%q) returned ok=true, want ok=false", tc.name)
 			}
 			// Verify fallback path matches extractGoSymbolsAST when valid (e.g. //line directives),
@@ -1333,13 +1333,13 @@ func TestExtractGoSymbolsScan_Allocs(t *testing.T) {
 	}
 	src := gb.String()
 
-	syms, ok := extractGoSymbolsScan("allocpkg.go", src)
+	syms, ok := extractGoSymbolsScan(src)
 	if !ok || len(syms) != 40 {
 		t.Fatalf("extractGoSymbolsScan returned ok=%v len=%d, want ok=true len=40", ok, len(syms))
 	}
 
 	allocs := testing.AllocsPerRun(100, func() {
-		got, ok := extractGoSymbolsScan("allocpkg.go", src)
+		got, ok := extractGoSymbolsScan(src)
 		if !ok || len(got) != 40 {
 			t.Fatalf("unexpected result: ok=%v len=%d", ok, len(got))
 		}

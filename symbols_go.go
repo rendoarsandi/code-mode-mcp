@@ -1681,7 +1681,7 @@ func (g *goDeclScanner) parseValueDecl(kind string, out *[]symbolInfo) bool {
 // It returns (nil, false) on any lexical error, line directive, unbalanced
 // delimiter, or unsupported/malformed syntax so callers can fall back to
 // extractGoSymbolsAST.
-func extractGoSymbolsScan(_, src string) ([]symbolInfo, bool) {
+func extractGoSymbolsScan(src string) ([]symbolInfo, bool) {
 	var g goDeclScanner
 	g.src = src
 	g.line = 1
@@ -1765,7 +1765,7 @@ func extractGoSymbolsScan(_, src string) ([]symbolInfo, bool) {
 }
 
 func extractGoSymbols(rel, src string) ([]symbolInfo, bool) {
-	if syms, ok := extractGoSymbolsScan(rel, src); ok {
+	if syms, ok := extractGoSymbolsScan(src); ok {
 		return syms, true
 	}
 	return extractGoSymbolsAST(rel, src)
