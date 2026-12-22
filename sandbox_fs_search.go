@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"fmt"
 	"path"
 	"path/filepath"
 	"strings"
@@ -111,22 +110,26 @@ func fsGrepFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 		Truncated bool   `json:"truncated,omitempty"`
 		Text      string `json:"text"`
 	}
+	type grepFnKey struct {
+		startLine int
+		endLine   int
+	}
 	perFile := make([][]*grepFnEntry, len(entries))
 	if _, err := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
 		var lines []string
 		var cursor symbolCursor
 		var local []*grepFnEntry
-		var seen map[string]*grepFnEntry
+		var seen map[grepFnKey]*grepFnEntry
 		matcher.scanLines(data, func(lineNum int, _ []byte) bool {
 			if lines == nil {
 				text := string(data)
 				lines = strings.Split(text, "\n")
 				cursor = newSymbolCursor(extractSymbolsWithText(rel, text, lines))
 				local = make([]*grepFnEntry, 0, 4)
-				seen = make(map[string]*grepFnEntry)
+				seen = make(map[grepFnKey]*grepFnEntry)
 			}
 			fn := cursor.atMeta(rel, lines, lineNum, opts.maxLines)
-			key := fmt.Sprintf("%s:%d:%d", rel, fn.StartLine, fn.EndLine)
+			key := grepFnKey{startLine: fn.StartLine, endLine: fn.EndLine}
 			if existing, ok := seen[key]; ok {
 				existing.HitLines = append(existing.HitLines, lineNum)
 				return true
@@ -270,56 +273,103 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 		Snippets  []string `json:"snippets"`
 		Text      string   `json:"text,omitempty"`
 	}
+	type callerKey struct {
+		caller    string
+		startLine int
+		endLine   int
+	}
 	perFile := make([][]*callerEntry, len(entries))
 	if _, err := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
 		var lines []string
+		var lineCount int
+		var initialized bool
+		var zeroCopySyms bool
 		var cursor symbolCursor
 		var defLines map[int]bool
 		var local []*callerEntry
-		var seen map[string]*callerEntry
+		var seen map[callerKey]*callerEntry
 
-		matcher.scanLines(data, func(lineNum int, _ []byte) bool {
-			if lines == nil {
-				text := string(data)
-				lines = strings.Split(text, "\n")
-				syms := extractSymbolsWithText(rel, text, lines)
+		matcher.scanLines(data, func(lineNum int, lineBytes []byte) bool {
+			if !initialized {
+				initialized = true
+				var syms []symbolInfo
+				isGo := strings.EqualFold(filepath.Ext(rel), ".go")
+				if !opts.includeText && isGo {
+					if goSyms, ok := extractGoSymbolsFromBytes(rel, data); ok {
+						syms = goSyms
+						lineCount = bytes.Count(data, newlineByteSlice) + 1
+						zeroCopySyms = true
+					}
+				}
+				if !zeroCopySyms {
+					text := string(data)
+					lines = strings.Split(text, "\n")
+					lineCount = len(lines)
+					if !opts.includeText && isGo {
+						syms = extractSymbolsFromLinesNonAST(rel, ".go", lines)
+					} else {
+						syms = extractSymbolsWithText(rel, text, lines)
+					}
+				}
 				cursor = newSymbolCursor(syms)
-				defLines = make(map[int]bool)
 				for _, s := range syms {
 					if s.Name == baseName {
+						if defLines == nil {
+							defLines = make(map[int]bool)
+						}
 						defLines[s.Line] = true
 					}
 				}
 				local = make([]*callerEntry, 0, 4)
-				seen = make(map[string]*callerEntry)
+				seen = make(map[callerKey]*callerEntry)
 			}
 			if defLines[lineNum] {
 				return true
 			}
-			fn := cursor.atMeta(rel, lines, lineNum, opts.maxLines)
+			fn := cursor.atMetaLineCount(rel, lineCount, lineNum, opts.maxLines)
 			callerName := fn.Symbol
 			if !fn.Found || callerName == "" {
 				callerName = "<top-level>"
 			}
-			key := fmt.Sprintf("%s:%s:%d:%d", rel, callerName, fn.StartLine, fn.EndLine)
+			key := callerKey{caller: callerName, startLine: fn.StartLine, endLine: fn.EndLine}
 			if existing, ok := seen[key]; ok {
 				existing.HitLines = append(existing.HitLines, lineNum)
 				if len(existing.Snippets) < 3 {
-					existing.Snippets = append(existing.Snippets, formatCallerSnippet(lines[lineNum-1]))
+					if zeroCopySyms {
+						existing.Snippets = append(existing.Snippets, formatCallerSnippetBytes(lineBytes))
+					} else {
+						existing.Snippets = append(existing.Snippets, formatCallerSnippet(lines[lineNum-1]))
+					}
 				}
 				return true
 			}
 			if len(local) >= opts.maxCount+1 {
 				return false
 			}
+			storedCaller := callerName
+			storedReceiver := fn.Receiver
+			if zeroCopySyms {
+				if callerName != "<top-level>" {
+					storedCaller = strings.Clone(callerName)
+				}
+				if storedReceiver != "" {
+					storedReceiver = strings.Clone(storedReceiver)
+				}
+			}
+			var snippet string
+			if zeroCopySyms {
+				snippet = formatCallerSnippetBytes(lineBytes)
+			} else {
+				snippet = formatCallerSnippet(lines[lineNum-1])
+			}
 			entry := &callerEntry{
 				File:      rel,
-				Caller:    callerName,
-				Receiver:  fn.Receiver,
+				Caller:    storedCaller,
+				Receiver:  storedReceiver,
 				StartLine: fn.StartLine,
 				EndLine:   fn.EndLine,
 				HitLines:  []int{lineNum},
-				Snippets:  []string{formatCallerSnippet(lines[lineNum-1])},
+				Snippets:  []string{snippet},
 			}
 			if opts.includeText {
 				entry.Text = formatFnResultText(lines, fn.StartLine, fn.EndLine)

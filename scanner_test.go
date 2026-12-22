@@ -1686,3 +1686,110 @@ func BenchmarkSymbolLookup_2000Symbols(b *testing.B) {
 		}
 	})
 }
+
+func TestFSCallers_ZeroCopyPooledBufferSafety(t *testing.T) {
+	root := t.TempDir()
+	const numFiles = 64
+
+	// Create 64 .go files (many more than worker count) so pooled scratch
+	// buffers are heavily reused across files. Include CRLF endings and >160-byte
+	// lines so snippet trimming/truncation and owned string cloning are exercised.
+	longPad := strings.Repeat("x", 180)
+	for i := range numFiles {
+		nl := "\n"
+		if i%3 == 0 {
+			nl = "\r\n"
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "package p%02d%s%s", i, nl, nl)
+		fmt.Fprintf(&b, "type Svc%02d struct{}%s%s", i, nl, nl)
+		fmt.Fprintf(&b, "func (s *Svc%02d) HandleCall%02d(v int) int {%s", i, i, nl)
+		fmt.Fprintf(&b, "\tfirst := TargetWork(%d)%s", i, nl)
+		fmt.Fprintf(&b, "\tsecond := TargetWork(%d) // %s%s", i*10, longPad, nl)
+		fmt.Fprintf(&b, "\treturn first + second%s}%s", nl, nl)
+		p := filepath.Join(root, fmt.Sprintf("f%02d.go", i))
+		mustWriteFile(t, p, b.String())
+	}
+
+	// Malformed .go file that triggers extractGoSymbolsFromBytes -> false fallback.
+	malformed := "package broken\nfunc BrokenCaller( {\n\tTargetWork(999)\n}\n"
+	mustWriteFile(t, filepath.Join(root, "z_malformed.go"), malformed)
+
+	// Run fs.callers without includeText (exercises zero-copy Go path) and with includeText.
+	code := `({
+		noText: fs.callers("TargetWork", "**/*.go", { maxCallers: 100 }),
+		withText: fs.callers("TargetWork", "**/*.go", { maxCallers: 100, includeText: true }),
+	})`
+	res := runCodeExec(ExecRequest{Cwd: root, Code: code})
+	if res.Error != "" {
+		t.Fatalf("unexpected error: %s", res.Error)
+	}
+
+	type callerItem struct {
+		File      string   `json:"file"`
+		Caller    string   `json:"caller"`
+		Receiver  string   `json:"receiver"`
+		StartLine int      `json:"startLine"`
+		EndLine   int      `json:"endLine"`
+		HitLines  []int    `json:"hitLines"`
+		Snippets  []string `json:"snippets"`
+		Text      string   `json:"text"`
+	}
+	var got struct {
+		NoText   []callerItem `json:"noText"`
+		WithText []callerItem `json:"withText"`
+	}
+	raw, err := json.Marshal(res.Result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+
+	wantCount := numFiles + 1
+	if len(got.NoText) != wantCount || len(got.WithText) != wantCount {
+		t.Fatalf("got len noText=%d withText=%d, want %d", len(got.NoText), len(got.WithText), wantCount)
+	}
+
+	for i := range numFiles {
+		item := got.NoText[i]
+		ref := got.WithText[i]
+		wantFile := fmt.Sprintf("f%02d.go", i)
+		wantCaller := fmt.Sprintf("HandleCall%02d", i)
+		wantReceiver := fmt.Sprintf("*Svc%02d", i)
+		wantSnip0 := fmt.Sprintf("first := TargetWork(%d)", i)
+		wantSnip1Full := fmt.Sprintf("second := TargetWork(%d) // %s", i*10, longPad)
+		wantSnip1 := wantSnip1Full[:160] + "..."
+
+		if item.File != wantFile || item.Caller != wantCaller || item.Receiver != wantReceiver {
+			t.Fatalf("file %d corrupted: got {File:%q Caller:%q Receiver:%q}, want {%q %q %q}",
+				i, item.File, item.Caller, item.Receiver, wantFile, wantCaller, wantReceiver)
+		}
+		if item.StartLine != ref.StartLine || item.EndLine != ref.EndLine {
+			t.Fatalf("file %d line range mismatch: noText=(%d,%d) withText=(%d,%d)",
+				i, item.StartLine, item.EndLine, ref.StartLine, ref.EndLine)
+		}
+		if len(item.HitLines) != 2 || item.HitLines[0] != 6 || item.HitLines[1] != 7 {
+			t.Fatalf("file %d hitLines=%v, want [6 7]", i, item.HitLines)
+		}
+		if len(item.Snippets) != 2 || item.Snippets[0] != wantSnip0 || item.Snippets[1] != wantSnip1 {
+			t.Fatalf("file %d snippets mismatch:\ngot:  %q\nwant: [%q %q]", i, item.Snippets, wantSnip0, wantSnip1)
+		}
+		if item.Snippets[0] != ref.Snippets[0] || item.Snippets[1] != ref.Snippets[1] {
+			t.Fatalf("file %d snippets differ from includeText path: %q vs %q", i, item.Snippets, ref.Snippets)
+		}
+		if item.Text != "" || ref.Text == "" {
+			t.Fatalf("file %d text presence mismatch: noText=%q withTextLen=%d", i, item.Text, len(ref.Text))
+		}
+	}
+
+	// Verify malformed .go file fallback parity.
+	malNoText := got.NoText[numFiles]
+	malWithText := got.WithText[numFiles]
+	if malNoText.File != "z_malformed.go" || malNoText.Caller != malWithText.Caller ||
+		malNoText.StartLine != malWithText.StartLine || malNoText.EndLine != malWithText.EndLine ||
+		!slices.Equal(malNoText.Snippets, malWithText.Snippets) {
+		t.Fatalf("malformed .go fallback mismatch:\nnoText:   %+v\nwithText: %+v", malNoText, malWithText)
+	}
+}
