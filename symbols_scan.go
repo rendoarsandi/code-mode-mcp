@@ -131,7 +131,20 @@ func extractBraceSymbols(ext string, lines []string) []symbolInfo {
 	cumParen := 0
 
 	for i, line := range lines {
-		sc := ring.next(i)
+		var sc lineScan
+		if i == ring.scanned {
+			atCode := !ring.st.inBlockComment && !ring.st.inBacktick
+			opened, delta, pDelta := ring.st.scanLine(line)
+			ring.scanned = i + 1
+			sc = lineScan{
+				atCode:     atCode,
+				opened:     opened,
+				delta:      delta,
+				parenDelta: pDelta,
+			}
+		} else {
+			sc = ring.at(i)
+		}
 		prevBrace := cumBrace
 		prevParen := cumParen
 		cumBrace += sc.delta

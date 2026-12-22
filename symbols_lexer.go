@@ -263,9 +263,13 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 	var inlineCommentsBuf [4][2]int
 	inlineComments := inlineCommentsBuf[:0]
 
-	i, segStart, done := st.resumeLineStart(line)
-	if done {
-		return 0, 0, 0
+	var i, segStart int
+	if st.inBlockComment || st.inBacktick {
+		var done bool
+		i, segStart, done = st.resumeLineStart(line)
+		if done {
+			return 0, 0, 0
+		}
 	}
 
 	for i < n {
@@ -280,6 +284,9 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 
 		switch c {
 		case '/':
+			if i+1 < n && line[i+1] == '/' {
+				return opened, delta, parenDelta
+			}
 			nextI, nextSeg, commentEnd, stop := st.scanSlashToken(line, i, segStart, inlineComments)
 			if stop {
 				return opened, delta, parenDelta
@@ -315,9 +322,14 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 			}
 			i++
 		case '}':
-			var d int
-			i, segStart, d = st.scanCloseBrace(line, i, segStart)
-			delta += d
+			if len(st.tplExprDepths) == 0 {
+				delta--
+				i++
+			} else {
+				var d int
+				i, segStart, d = st.scanCloseBrace(line, i, segStart)
+				delta += d
+			}
 		}
 	}
 	return opened, delta, parenDelta
