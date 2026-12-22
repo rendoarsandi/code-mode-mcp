@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/dop251/goja"
 )
@@ -183,12 +185,59 @@ func parseFSMultiEditSpecs(vm *goja.Runtime, sb *sandbox, obj *goja.Object, topO
 }
 
 func previewFSEditTarget(s string) string {
-	clean := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\n", "\\n"))
-	r := []rune(clean)
-	if len(r) > 40 {
-		return string(r[:40]) + "..."
+	for len(s) > 0 {
+		r, size := utf8.DecodeRuneInString(s)
+		if r == '\n' || (r == '\r' && len(s) > 1 && s[1] == '\n') || !unicode.IsSpace(r) {
+			break
+		}
+		s = s[size:]
 	}
-	return clean
+	for len(s) > 0 {
+		r, size := utf8.DecodeLastRuneInString(s)
+		if r == '\n' || !unicode.IsSpace(r) {
+			break
+		}
+		s = s[:len(s)-size]
+	}
+	if s == "" {
+		return ""
+	}
+
+	const maxRunes = 40
+	var b strings.Builder
+	b.Grow(min(len(s)*2+3, maxRunes*utf8.UTFMax+3))
+	runes := 0
+	for i := 0; i < len(s); {
+		if s[i] == '\n' || (s[i] == '\r' && i+1 < len(s) && s[i+1] == '\n') {
+			step := 1
+			if s[i] == '\r' {
+				step = 2
+			}
+			if runes == maxRunes {
+				b.WriteString("...")
+				return b.String()
+			}
+			b.WriteByte('\\')
+			runes++
+			if runes == maxRunes {
+				b.WriteString("...")
+				return b.String()
+			}
+			b.WriteByte('n')
+			runes++
+			i += step
+			continue
+		}
+		if runes == maxRunes {
+			b.WriteString("...")
+			return b.String()
+		}
+		_, size := utf8.DecodeRuneInString(s[i:])
+		b.WriteString(s[i : i+size])
+		runes++
+		i += size
+	}
+	return b.String()
 }
 
 func fsEditErrorPrefix(isMulti bool, idx int) string {
@@ -249,7 +298,6 @@ func matchLineNumbersHint(data []byte, spans [][2]int) string {
 func applyFSEditSpec(curBytes []byte, rel string, idx int, sp fsEditSpec, isMulti bool) ([]byte, int, bool, *fsEditFailure) {
 	spans := findLiteralMatchesBytes(curBytes, []byte(sp.target), sp.opts.wholeWord)
 	count := len(spans)
-	prev := previewFSEditTarget(sp.target)
 	if sp.opts.expectCount > 0 && count != sp.opts.expectCount {
 		hint := ""
 		if count == 0 {
@@ -260,7 +308,7 @@ func applyFSEditSpec(curBytes []byte, rel string, idx int, sp fsEditSpec, isMult
 		return curBytes, 0, false, &fsEditFailure{
 			soft: sp.opts.soft,
 			occ:  count,
-			msg:  fmt.Sprintf("%starget %q expected %d occurrences in %s, found %d%s", fsEditErrorPrefix(isMulti, idx), prev, sp.opts.expectCount, rel, count, hint),
+			msg:  fmt.Sprintf("%starget %q expected %d occurrences in %s, found %d%s", fsEditErrorPrefix(isMulti, idx), previewFSEditTarget(sp.target), sp.opts.expectCount, rel, count, hint),
 		}
 	}
 	if count == 0 {
@@ -271,21 +319,21 @@ func applyFSEditSpec(curBytes []byte, rel string, idx int, sp fsEditSpec, isMult
 		return curBytes, 0, false, &fsEditFailure{
 			soft: sp.opts.soft,
 			occ:  0,
-			msg:  fmt.Sprintf("%starget %q not found in %s%s (pass { optional: true } to ignore)", fsEditErrorPrefix(isMulti, idx), prev, rel, hint),
+			msg:  fmt.Sprintf("%starget %q not found in %s%s (pass { optional: true } to ignore)", fsEditErrorPrefix(isMulti, idx), previewFSEditTarget(sp.target), rel, hint),
 		}
 	}
 	if sp.opts.maxReplacements > 0 && count > sp.opts.maxReplacements {
 		return curBytes, 0, false, &fsEditFailure{
 			soft: sp.opts.soft,
 			occ:  count,
-			msg:  fmt.Sprintf("%starget %q matched %d times in %s%s, exceeds maxReplacements=%d", fsEditErrorPrefix(isMulti, idx), prev, count, rel, matchLineNumbersHint(curBytes, spans), sp.opts.maxReplacements),
+			msg:  fmt.Sprintf("%starget %q matched %d times in %s%s, exceeds maxReplacements=%d", fsEditErrorPrefix(isMulti, idx), previewFSEditTarget(sp.target), count, rel, matchLineNumbersHint(curBytes, spans), sp.opts.maxReplacements),
 		}
 	}
 	if count > 1 && !sp.opts.replaceAll && sp.opts.expectCount == 0 {
 		return curBytes, 0, false, &fsEditFailure{
 			soft: sp.opts.soft,
 			occ:  count,
-			msg:  fmt.Sprintf("%starget %q matched %d times in %s%s (pass { replaceAll: true }, add surrounding context, or use fs.editLines)", fsEditErrorPrefix(isMulti, idx), prev, count, rel, matchLineNumbersHint(curBytes, spans)),
+			msg:  fmt.Sprintf("%starget %q matched %d times in %s%s (pass { replaceAll: true }, add surrounding context, or use fs.editLines)", fsEditErrorPrefix(isMulti, idx), previewFSEditTarget(sp.target), count, rel, matchLineNumbersHint(curBytes, spans)),
 		}
 	}
 	if sp.opts.replaceAll || sp.opts.expectCount > 0 {
