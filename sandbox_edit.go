@@ -944,6 +944,8 @@ func normalizeExportedResult(v any, depth int) any {
 	switch x := v.(type) {
 	case *lazyEditResult:
 		return x.toMap()
+	case exportNormalizer:
+		return x.exportNormalized(depth)
 	case map[string]any:
 		for k, val := range x {
 			if norm := normalizeExportedResult(val, depth+1); norm != nil {

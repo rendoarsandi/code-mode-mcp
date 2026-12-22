@@ -224,19 +224,182 @@ func parseRegexArg(vm *goja.Runtime, arg0 goja.Value, fnSig string) (string, *re
 	return rawPattern, re
 }
 
-func toJSArrayWithProps[T any](vm *goja.Runtime, items []T, props map[string]any) goja.Value {
-	var arr *goja.Object
-	if len(items) == 0 {
-		arr = vm.NewArray()
-	} else {
-		vals := make([]any, len(items))
-		for i, item := range items {
-			vals[i] = item
-		}
-		arr = vm.NewArray(vals...)
+type jsMarshaler interface {
+	toJS(vm *goja.Runtime) goja.Value
+}
+
+type exportNormalizer interface {
+	exportNormalized(depth int) any
+}
+
+type jsSliceArray[T any] struct {
+	vm        *goja.Runtime
+	items     []T
+	cache     []goja.Value
+	vals      []goja.Value
+	recursive bool
+	mutated   bool
+}
+
+func (a *jsSliceArray[T]) Len() int {
+	if a.mutated {
+		return len(a.vals)
 	}
-	for k, v := range props {
-		_ = arr.DefineDataProperty(k, vm.ToValue(v), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
+	return len(a.items)
+}
+
+func (a *jsSliceArray[T]) convertAt(idx int) goja.Value {
+	if a.recursive {
+		return toJSValue(a.vm, any(a.items[idx]))
+	}
+	switch p := any(&a.items[idx]).(type) {
+	case *string:
+		return a.vm.ToValue(*p)
+	case *int:
+		return a.vm.ToValue(*p)
+	case jsMarshaler:
+		return p.toJS(a.vm)
+	default:
+		item := a.items[idx]
+		if m, ok := any(item).(jsMarshaler); ok {
+			if m == nil {
+				return goja.Null()
+			}
+			return m.toJS(a.vm)
+		}
+		return a.vm.ToValue(item)
+	}
+}
+
+func (a *jsSliceArray[T]) Get(idx int) goja.Value {
+	if a.mutated {
+		if idx < 0 || idx >= len(a.vals) {
+			return nil
+		}
+		if a.vals[idx] == nil {
+			return goja.Undefined()
+		}
+		return a.vals[idx]
+	}
+	if idx < 0 || idx >= len(a.items) {
+		return nil
+	}
+	if a.cache != nil && a.cache[idx] != nil {
+		return a.cache[idx]
+	}
+	v := a.convertAt(idx)
+	if v == nil {
+		v = goja.Undefined()
+	}
+	if _, isObj := v.(*goja.Object); isObj {
+		if a.cache == nil {
+			a.cache = make([]goja.Value, len(a.items))
+		}
+		a.cache[idx] = v
+	}
+	return v
+}
+
+func (a *jsSliceArray[T]) materialize() {
+	if a.mutated {
+		return
+	}
+	n := len(a.items)
+	vals := make([]goja.Value, n)
+	for i := range n {
+		if a.cache != nil && a.cache[i] != nil {
+			vals[i] = a.cache[i]
+		} else {
+			v := a.convertAt(i)
+			if v == nil {
+				v = goja.Undefined()
+			}
+			vals[i] = v
+		}
+	}
+	a.vals = vals
+	a.items = nil
+	a.cache = nil
+	a.mutated = true
+}
+
+func (a *jsSliceArray[T]) Set(idx int, val goja.Value) bool {
+	if idx < 0 {
+		return false
+	}
+	a.materialize()
+	if val == nil {
+		val = goja.Undefined()
+	}
+	if idx >= len(a.vals) {
+		grown := make([]goja.Value, idx+1)
+		copy(grown, a.vals)
+		for i := len(a.vals); i < idx; i++ {
+			grown[i] = goja.Undefined()
+		}
+		a.vals = grown
+	}
+	a.vals[idx] = val
+	return true
+}
+
+func (a *jsSliceArray[T]) SetLen(n int) bool {
+	if n < 0 {
+		return false
+	}
+	a.materialize()
+	cur := len(a.vals)
+	if n == cur {
+		return true
+	}
+	if n < cur {
+		clear(a.vals[n:cur])
+		a.vals = a.vals[:n]
+		return true
+	}
+	grown := make([]goja.Value, n)
+	copy(grown, a.vals)
+	for i := cur; i < n; i++ {
+		grown[i] = goja.Undefined()
+	}
+	a.vals = grown
+	return true
+}
+
+func (a *jsSliceArray[T]) exportNormalized(depth int) any {
+	if a.mutated {
+		out := make([]any, len(a.vals))
+		for i, v := range a.vals {
+			if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
+				out[i] = nil
+			} else {
+				out[i] = normalizeExportedResult(v.Export(), depth+1)
+			}
+		}
+		return out
+	}
+	out := make([]any, len(a.items))
+	for i, item := range a.items {
+		if a.cache != nil && a.cache[i] != nil {
+			out[i] = normalizeExportedResult(a.cache[i].Export(), depth+1)
+		} else {
+			out[i] = normalizeExportedResult(item, depth+1)
+		}
+	}
+	return out
+}
+
+func toJSArrayWithProps[T any](vm *goja.Runtime, items []T, props map[string]any) goja.Value {
+	arr := vm.NewDynamicArray(&jsSliceArray[T]{
+		vm:    vm,
+		items: items,
+	})
+	if len(props) > 0 {
+		proto := vm.CreateObject(arr.Prototype())
+		for k, v := range props {
+			_ = proto.DefineDataProperty(k, vm.ToValue(v), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
+		}
+		_ = arr.SetPrototype(proto)
 	}
 	return arr
 }
@@ -258,23 +421,16 @@ func toJSValue(vm *goja.Runtime, v any) goja.Value {
 		}
 		return obj
 	case []any:
-		if len(x) == 0 {
-			return vm.NewArray()
-		}
-		vals := make([]any, len(x))
-		for i, item := range x {
-			vals[i] = toJSValue(vm, item)
-		}
-		return vm.NewArray(vals...)
+		return vm.NewDynamicArray(&jsSliceArray[any]{
+			vm:        vm,
+			items:     x,
+			recursive: true,
+		})
 	case []string:
-		if len(x) == 0 {
-			return vm.NewArray()
-		}
-		vals := make([]any, len(x))
-		for i, item := range x {
-			vals[i] = item
-		}
-		return vm.NewArray(vals...)
+		return vm.NewDynamicArray(&jsSliceArray[string]{
+			vm:    vm,
+			items: x,
+		})
 	default:
 		return vm.ToValue(v)
 	}

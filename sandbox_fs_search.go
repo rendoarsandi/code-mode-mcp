@@ -37,6 +37,48 @@ func (s *sandbox) expandSearchDirGlob(pattern string) string {
 	return pattern
 }
 
+type grepHit struct {
+	File string `json:"file"`
+	Line int    `json:"line"`
+	Text string `json:"text"`
+}
+
+type grepFnEntry struct {
+	Found     bool   `json:"found"`
+	File      string `json:"file"`
+	Symbol    string `json:"symbol"`
+	Receiver  string `json:"receiver,omitempty"`
+	Signature string `json:"signature,omitempty"`
+	StartLine int    `json:"startLine"`
+	EndLine   int    `json:"endLine"`
+	HitLines  []int  `json:"hitLines"`
+	Truncated bool   `json:"truncated,omitempty"`
+	Text      string `json:"text"`
+}
+
+type symHit struct {
+	File      string `json:"file"`
+	Name      string `json:"name"`
+	Kind      string `json:"kind"`
+	Receiver  string `json:"receiver,omitempty"`
+	Signature string `json:"signature,omitempty"`
+	Line      int    `json:"line"`
+	EndLine   int    `json:"endLine"`
+	Truncated bool   `json:"truncated,omitempty"`
+	Text      string `json:"text,omitempty"`
+}
+
+type callerEntry struct {
+	File      string   `json:"file"`
+	Caller    string   `json:"caller"`
+	Receiver  string   `json:"receiver,omitempty"`
+	StartLine int      `json:"startLine"`
+	EndLine   int      `json:"endLine"`
+	HitLines  []int    `json:"hitLines"`
+	Snippets  []string `json:"snippets"`
+	Text      string   `json:"text,omitempty"`
+}
+
 func fsGrep(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	const sig = "fs.grep(regex, globOrOpts?, optsOrMaxHits?)"
 	if len(call.Arguments) < 1 {
@@ -52,20 +94,15 @@ func fsGrep(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		panic(vm.NewGoError(err))
 	}
 	checkSwappedGrepArgs(vm, sb, opts, entries, rawPattern, "fs.grep", sig)
-	type hit struct {
-		File string `json:"file"`
-		Line int    `json:"line"`
-		Text string `json:"text"`
-	}
-	perFile := make([][]hit, len(entries))
+	perFile := make([][]grepHit, len(entries))
 	skippedLarge, err := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
-		var local []hit
+		var local []grepHit
 		matcher.scanLines(data, func(lineNum int, lineBytes []byte) bool {
 			trimmed := strings.TrimSpace(string(lineBytes))
 			if len(trimmed) > 200 {
 				trimmed = trimmed[:200] + "..."
 			}
-			local = append(local, hit{File: rel, Line: lineNum, Text: trimmed})
+			local = append(local, grepHit{File: rel, Line: lineNum, Text: trimmed})
 			return len(local) < opts.maxCount+1
 		})
 		perFile[idx] = local
@@ -99,18 +136,6 @@ func fsGrepFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 	}
 	checkSwappedGrepArgs(vm, sb, opts, entries, rawPattern, "fs.grepFn", sig)
 
-	type grepFnEntry struct {
-		Found     bool   `json:"found"`
-		File      string `json:"file"`
-		Symbol    string `json:"symbol"`
-		Receiver  string `json:"receiver,omitempty"`
-		Signature string `json:"signature,omitempty"`
-		StartLine int    `json:"startLine"`
-		EndLine   int    `json:"endLine"`
-		HitLines  []int  `json:"hitLines"`
-		Truncated bool   `json:"truncated,omitempty"`
-		Text      string `json:"text"`
-	}
 	perFile := make([][]*grepFnEntry, len(entries))
 	if _, err := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
 		var lines []string
@@ -180,17 +205,6 @@ func fsFindSymbol(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Va
 		panic(vm.NewGoError(err))
 	}
 
-	type symHit struct {
-		File      string `json:"file"`
-		Name      string `json:"name"`
-		Kind      string `json:"kind"`
-		Receiver  string `json:"receiver,omitempty"`
-		Signature string `json:"signature,omitempty"`
-		Line      int    `json:"line"`
-		EndLine   int    `json:"endLine"`
-		Truncated bool   `json:"truncated,omitempty"`
-		Text      string `json:"text,omitempty"`
-	}
 	perFile := make([][]symHit, len(entries))
 	if _, err := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
 		if !bytes.Contains(data, baseBytes) {
@@ -260,16 +274,6 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 		panic(vm.NewGoError(err))
 	}
 
-	type callerEntry struct {
-		File      string   `json:"file"`
-		Caller    string   `json:"caller"`
-		Receiver  string   `json:"receiver,omitempty"`
-		StartLine int      `json:"startLine"`
-		EndLine   int      `json:"endLine"`
-		HitLines  []int    `json:"hitLines"`
-		Snippets  []string `json:"snippets"`
-		Text      string   `json:"text,omitempty"`
-	}
 	perFile := make([][]*callerEntry, len(entries))
 	if _, err := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
 		var lines []string

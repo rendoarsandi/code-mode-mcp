@@ -6399,10 +6399,14 @@ func TestToJSArrayWithProps(t *testing.T) {
 			Array.isArray(arr) &&
 			arr.length === 0 &&
 			Object.keys(arr).length === 0 &&
+			JSON.stringify(arr) === "[]" &&
 			arr.truncated === false &&
 			arr.total === 0 &&
+			("truncated" in arr) &&
+			Object.getOwnPropertyDescriptor(arr, "truncated") === undefined &&
 			(() => {
-				const d = Object.getOwnPropertyDescriptor(arr, "truncated");
+				const proto = Object.getPrototypeOf(arr);
+				const d = Object.getOwnPropertyDescriptor(proto, "truncated");
 				return d && d.enumerable === false && d.writable === false && d.configurable === false;
 			})()
 		`)
@@ -6426,7 +6430,8 @@ func TestToJSArrayWithProps(t *testing.T) {
 		runAssert(t, vm, arr, `
 			Array.isArray(arr) &&
 			arr.length === 1 &&
-			arr[0] === 5
+			arr[0] === 5 &&
+			Object.getPrototypeOf(arr) === Array.prototype
 		`)
 	})
 
@@ -6459,8 +6464,10 @@ func TestToJSArrayWithProps(t *testing.T) {
 			arr.length === 2 &&
 			arr[0].file === "a.go" && arr[0].line === 10 && arr[0].text === "foo" &&
 			arr[1].file === "b.go" && arr[1].line === 20 && arr[1].text === "bar" &&
+			arr[0] === arr[0] &&
 			arr.truncated === false &&
-			Object.keys(arr).join(",") === "0,1"
+			Object.keys(arr).join(",") === "0,1" &&
+			JSON.stringify(arr) === '[{"file":"a.go","line":10,"text":"foo"},{"file":"b.go","line":20,"text":"bar"}]'
 		`)
 	})
 }
@@ -6531,6 +6538,125 @@ func TestToJSValueArrays(t *testing.T) {
 	})
 }
 
+func TestToJSValueCopyOnWriteIsolation(t *testing.T) {
+	vm := goja.New()
+
+	goStrings := []string{"c", "a", "b"}
+	if err := vm.Set("strs", toJSValue(vm, goStrings)); err != nil {
+		t.Fatalf("vm.Set strs: %v", err)
+	}
+	nestedStrings := []string{"inner0", "inner1"}
+	goAnys := []any{"first", nestedStrings, 42}
+	if err := vm.Set("anys", toJSValue(vm, goAnys)); err != nil {
+		t.Fatalf("vm.Set anys: %v", err)
+	}
+
+	res, err := vm.RunString(`
+		strs[0] = "mutated";
+		strs.push("d");
+		strs.sort();
+		anys[0] = "changed";
+		anys[1][0] = "innerMutated";
+		anys.length = 5;
+		anys[4] = "end";
+		JSON.stringify({ strs, anys });
+	`)
+	if err != nil {
+		t.Fatalf("JS mutation error: %v", err)
+	}
+	wantJS := `{"strs":["a","b","d","mutated"],"anys":["changed",["innerMutated","inner1"],42,null,"end"]}`
+	if got := res.String(); got != wantJS {
+		t.Fatalf("JS state mismatch:\ngot:  %s\nwant: %s", got, wantJS)
+	}
+
+	// Verify caller-owned Go slices were not mutated.
+	if goStrings[0] != "c" || goStrings[1] != "a" || goStrings[2] != "b" || len(goStrings) != 3 {
+		t.Fatalf("goStrings was mutated: %v", goStrings)
+	}
+	if goAnys[0] != "first" || goAnys[2] != 42 || len(goAnys) != 3 {
+		t.Fatalf("goAnys was mutated: %v", goAnys)
+	}
+	if nestedStrings[0] != "inner0" || nestedStrings[1] != "inner1" || len(nestedStrings) != 2 {
+		t.Fatalf("nestedStrings was mutated: %v", nestedStrings)
+	}
+}
+
+func TestToJSDynamicArrayAndObjectViewSemantics(t *testing.T) {
+	vm := goja.New()
+
+	t.Run("dynamic_array_bounds_and_resize", func(t *testing.T) {
+		arr := toJSArrayWithProps(vm, []string{"a", "b", "c"}, nil)
+		if err := vm.Set("a", arr); err != nil {
+			t.Fatal(err)
+		}
+		res, err := vm.RunString(`
+			const oobNeg = a[-1] === undefined;
+			const oobHigh = a[99] === undefined;
+			a.length = 1;
+			const afterShrink = a.length === 1 && a[0] === "a" && a[1] === undefined;
+			a.length = 3;
+			const afterGrow = a.length === 3 && a[1] === undefined && a[2] === undefined;
+			a[4] = "e";
+			const afterSparseSet = a.length === 5 && a[3] === undefined && a[4] === "e";
+			delete a[0];
+			const afterDelete = a[0] === undefined && a.hasOwnProperty(0);
+			const mapped = a.map(x => x || "_").join(",");
+			oobNeg && oobHigh && afterShrink && afterGrow && afterSparseSet && afterDelete && mapped === "_,_,_,_,e";
+		`)
+		if err != nil {
+			t.Fatalf("JS error: %v", err)
+		}
+		if !res.ToBoolean() {
+			t.Fatalf("dynamic array bounds/resize assertions failed")
+		}
+	})
+
+	t.Run("dynamic_object_omitempty_and_mutation", func(t *testing.T) {
+		items := []readManyResult{
+			{Path: "empty.txt", Exists: true},
+			{Path: "a.go", Exists: true, Size: 12, Lines: 1, StartLine: 1, EndLine: 1, Text: "package main", Truncated: true},
+		}
+		arr := toJSArrayWithProps(vm, items, nil)
+		if err := vm.Set("res", arr); err != nil {
+			t.Fatal(err)
+		}
+		out, err := vm.RunString(`
+			const k0 = Object.keys(res[0]).join(",");
+			const k1 = Object.keys(res[1]).join(",");
+			const s0 = JSON.stringify(res[0]);
+			res[0].extra = 99;
+			delete res[0].exists;
+			const mutated = res[0].extra === 99 && res[0].exists === undefined && !("exists" in res[0]);
+			k0 === "path,exists" &&
+			k1 === "path,exists,size,lines,startLine,endLine,text,truncated" &&
+			s0 === '{"path":"empty.txt","exists":true}' &&
+			mutated;
+		`)
+		if err != nil {
+			t.Fatalf("JS error: %v", err)
+		}
+		if !out.ToBoolean() {
+			t.Fatalf("dynamic object omitempty/mutation assertions failed")
+		}
+		exported := normalizeExportedResult(arr.Export(), 0)
+		slice, ok := exported.([]any)
+		if !ok || len(slice) != 2 {
+			t.Fatalf("expected []any of len 2, got %T %+v", exported, exported)
+		}
+		m0, ok := slice[0].(map[string]any)
+		if !ok || m0["path"] != "empty.txt" || m0["extra"] != int64(99) {
+			t.Fatalf("expected mutated item 0 as map[string]any, got %T %+v", slice[0], slice[0])
+		}
+		if _, hasExists := m0["exists"]; hasExists {
+			t.Fatalf("deleted key 'exists' should not be in exported map: %+v", m0)
+		}
+		r1, ok := slice[1].(readManyResult)
+		if !ok || r1.Path != "a.go" || !r1.Truncated {
+			t.Fatalf("expected unmutated item 1 as readManyResult, got %T %+v", slice[1], slice[1])
+		}
+	})
+}
+
 func BenchmarkToJSArrayWithProps_Strings2000(b *testing.B) {
 	items := make([]string, 2000)
 	for i := range items {
@@ -6560,6 +6686,40 @@ func BenchmarkToJSArrayWithProps_GrepManyHits500(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		_ = toJSArrayWithProps(vm, items, props)
+	}
+}
+
+func BenchmarkToJSArrayWithProps_GrepManyHits500_ReadFields(b *testing.B) {
+	items := make([]grepManyHit, 500)
+	for i := range items {
+		items[i] = grepManyHit{
+			File: fmt.Sprintf("pkg/mod/file_%03d.go", i),
+			Line: i + 1,
+			Text: "func example() error { return nil }",
+		}
+	}
+	props := map[string]any{"truncated": false}
+	vm := goja.New()
+	prog, err := goja.Compile("read_hits", `(() => {
+		let total = 0;
+		for (let i = 0; i < hits.length; i++) {
+			const h = hits[i];
+			total += h.file.length + h.line + h.text.length;
+		}
+		return total;
+	})()`, false)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if err := vm.Set("hits", toJSArrayWithProps(vm, items, props)); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := vm.RunProgram(prog); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 

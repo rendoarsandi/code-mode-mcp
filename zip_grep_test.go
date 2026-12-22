@@ -116,9 +116,9 @@ func runZipGrepJS(tb testing.TB, dir string, readOnly bool, jsArgs string) zipGr
 		({
 			hits: Array.prototype.slice.call(hits),
 			truncated: hits.truncated,
-			hasSkippedLarge: Object.prototype.hasOwnProperty.call(hits, "skippedLargeEntries"),
+			hasSkippedLarge: "skippedLargeEntries" in hits,
 			skippedLargeEntries: hits.skippedLargeEntries || 0,
-			hasSkippedBinary: Object.prototype.hasOwnProperty.call(hits, "skippedBinaryEntries"),
+			hasSkippedBinary: "skippedBinaryEntries" in hits,
 			skippedBinaryEntries: hits.skippedBinaryEntries || 0
 		});
 	`, jsArgs)
