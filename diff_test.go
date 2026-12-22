@@ -1465,4 +1465,195 @@ func TestMyersBuildResultInPlaceSingleAlloc(t *testing.T) {
 	}
 }
 
+func TestSplitLinesPooledParity(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+	}{
+		{name: "empty", in: ""},
+		{name: "single_line", in: "hello"},
+		{name: "single_newline", in: "\n"},
+		{name: "trailing_newline", in: "alpha\n"},
+		{name: "leading_newline", in: "\nalpha"},
+		{name: "consecutive_newlines", in: "a\n\nb\n\n"},
+		{name: "multi_line", in: "line1\nline2\nline3"},
+		{name: "exceeds_pool_cap", in: strings.Join(makeNumberedLines(myersMaxPooledLinesCap+50, "row"), "\n")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want := strings.Split(tc.in, "\n")
+			buf, got := splitLinesPooled(tc.in)
+			if len(got) != len(want) {
+				putDiffLinesBuf(buf)
+				t.Fatalf("len mismatch: got %d, want %d", len(got), len(want))
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					putDiffLinesBuf(buf)
+					t.Fatalf("line[%d] mismatch: got %q, want %q", i, got[i], want[i])
+				}
+			}
+			putDiffLinesBuf(buf)
+			// Verify every element was cleared before returning to pool.
+			for i, s := range buf.s[:cap(buf.s)] {
+				if s != "" {
+					t.Fatalf("buf.s[%d] not cleared: %q", i, s)
+				}
+			}
+		})
+	}
+}
+
+func TestHasEnoughCommonLinesHashTable(t *testing.T) {
+	cases := []struct {
+		name      string
+		a, b      []string
+		minCommon int
+		want      bool
+	}{
+		{name: "min_zero", a: []string{"a"}, b: []string{"b"}, minCommon: 0, want: true},
+		{name: "min_negative", a: nil, b: nil, minCommon: -1, want: true},
+		{name: "small_shorter_than_min", a: []string{"a"}, b: []string{"a", "b"}, minCommon: 2, want: false},
+		{name: "exact_duplicates_pass", a: []string{"a", "a", "b"}, b: []string{"a", "a", "a"}, minCommon: 2, want: true},
+		{name: "exact_duplicates_fail", a: []string{"a", "a", "b"}, b: []string{"a", "a", "a"}, minCommon: 3, want: false},
+		{name: "swapped_order", a: []string{"x", "y", "z", "w"}, b: []string{"w", "x"}, minCommon: 2, want: true},
+		{name: "empty_lines", a: []string{"", "", "x"}, b: []string{"", "y", ""}, minCommon: 2, want: true},
+		{name: "disjoint_large_rewrite", a: makeNumberedLines(2000, "old"), b: makeNumberedLines(2000, "new"), minCommon: 1250, want: false},
+		{name: "exceeds_pool_cap", a: makeNumberedLines(myersMaxPooledHashCap/2+64, "old"), b: makeNumberedLines(myersMaxPooledHashCap/2+64, "new"), minCommon: 100, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hasEnoughCommonLines(tc.a, tc.b, tc.minCommon); got != tc.want {
+				t.Fatalf("hasEnoughCommonLines() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFormatDiffBytesWithCacheNoAliasing(t *testing.T) {
+	modes := []string{"stat", "compact", "full", "auto"}
+	for _, mode := range modes {
+		t.Run(mode, func(t *testing.T) {
+			oldOrig := "line 1\nline 2\nline 3\nline 4\nline 5\n"
+			newOrig := "line 1\nLINE TWO\nline 3\nline 4\nline 5\n"
+			oldBytes := []byte(oldOrig)
+			newBytes := []byte(newOrig)
+
+			sb := &sandbox{diffMode: mode}
+			got := sb.formatDiffBytesWithCache("/tmp/a.txt", "a.txt", oldBytes, newBytes, true)
+			wantCopy := strings.Clone(got)
+			entryBefore := sb.netDiffCache["/tmp/a.txt"]
+			wantCompact := strings.Clone(entryBefore.compactDiff)
+			wantFull := strings.Clone(entryBefore.fullDiff)
+
+			// Mutate both input buffers in-place; if any read-only unsafe.String view escaped,
+			// the returned or cached diff strings would be corrupted.
+			for i := range oldBytes {
+				oldBytes[i] = 'Z'
+			}
+			for i := range newBytes {
+				newBytes[i] = 'Q'
+			}
+
+			if got != wantCopy {
+				t.Fatalf("mode=%s returned diff aliased input bytes:\ngot:\n%s\nwant:\n%s", mode, got, wantCopy)
+			}
+			entryAfter := sb.netDiffCache["/tmp/a.txt"]
+			if entryAfter.compactDiff != wantCompact || entryAfter.fullDiff != wantFull {
+				t.Fatalf("mode=%s cached diff aliased input bytes", mode)
+			}
+		})
+	}
+}
+
+func TestFormatDiffBytesWithCacheAllocBudget(t *testing.T) {
+	// Verify 2,000-line small edit avoids copying window bytes (~94 KB) and splitting (~63 KB).
+	smallOld, smallNew := makeSmallFarApartPair(2000)
+	smallOldBytes, smallNewBytes := []byte(smallOld), []byte(smallNew)
+	smallRes := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			sb := &sandbox{diffMode: "auto"}
+			if d := sb.formatDiffBytesWithCache("", "app.go", smallOldBytes, smallNewBytes, false); d == "" {
+				b.Fatal("empty diff")
+			}
+		}
+	})
+	if bpo := smallRes.AllocedBytesPerOp(); bpo > 120_000 {
+		t.Fatalf("formatDiffBytesWithCache(auto, 2000-line small edit) allocated %d B/op, want <= 120000 (baseline was ~215 KB/op)", bpo)
+	}
+
+	// Verify 2,000-line rewrite avoids window copies, strings.Split, and map[string]int (~274 KB/op baseline).
+	rwOld, rwNew := makeRewritePair(2000)
+	rwOldBytes, rwNewBytes := []byte(rwOld), []byte(rwNew)
+	rwRes := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			sb := &sandbox{diffMode: "auto"}
+			if d := sb.formatDiffBytesWithCache("", "app.go", rwOldBytes, rwNewBytes, false); d != "app.go (+2000/-2000 lines)" {
+				b.Fatalf("unexpected diff: %q", d)
+			}
+		}
+	})
+	if bpo := rwRes.AllocedBytesPerOp(); bpo > 80_000 {
+		t.Fatalf("formatDiffBytesWithCache(auto, 2000-line rewrite) allocated %d B/op, want <= 80000 (baseline was ~274 KB/op)", bpo)
+	}
+
+	// Verify hasEnoughCommonLines avoids map[string]int (~111 KB/op baseline).
+	rwOldLines := strings.Split(rwOld, "\n")
+	rwNewLines := strings.Split(rwNew, "\n")
+	hashRes := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			if hasEnoughCommonLines(rwOldLines, rwNewLines, 1250) {
+				b.Fatal("expected false for disjoint rewrite")
+			}
+		}
+	})
+	if bpo := hashRes.AllocedBytesPerOp(); bpo > 40_000 {
+		t.Fatalf("hasEnoughCommonLines(2000-line rewrite) allocated %d B/op, want <= 40000 (baseline map[string]int was ~111 KB/op)", bpo)
+	}
+}
+
+func TestDiffPoolsConcurrent(t *testing.T) {
+	smallOld, smallNew := makeSmallFarApartPair(500)
+	rwOld, rwNew := makeRewritePair(500)
+	smallOldBytes, smallNewBytes := []byte(smallOld), []byte(smallNew)
+	rwOldBytes, rwNewBytes := []byte(rwOld), []byte(rwNew)
+	rwOldLines := strings.Split(rwOld, "\n")
+	rwNewLines := strings.Split(rwNew, "\n")
+
+	wantSmallAuto := (&sandbox{diffMode: "auto"}).formatDiffBytesWithCache("", "app.go", smallOldBytes, smallNewBytes, false)
+	wantRwAuto := (&sandbox{diffMode: "auto"}).formatDiffBytesWithCache("", "app.go", rwOldBytes, rwNewBytes, false)
+	wantSmallStat := (&sandbox{diffMode: "stat"}).formatDiffBytesWithCache("", "app.go", smallOldBytes, smallNewBytes, false)
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 25 {
+				if got := (&sandbox{diffMode: "auto"}).formatDiffBytesWithCache("", "app.go", smallOldBytes, smallNewBytes, false); got != wantSmallAuto {
+					t.Errorf("concurrent small auto mismatch")
+					return
+				}
+				if got := (&sandbox{diffMode: "auto"}).formatDiffBytesWithCache("", "app.go", rwOldBytes, rwNewBytes, false); got != wantRwAuto {
+					t.Errorf("concurrent rewrite auto mismatch")
+					return
+				}
+				if got := (&sandbox{diffMode: "stat"}).formatDiffBytesWithCache("", "app.go", smallOldBytes, smallNewBytes, false); got != wantSmallStat {
+					t.Errorf("concurrent small stat mismatch")
+					return
+				}
+				if hasEnoughCommonLines(rwOldLines, rwNewLines, 250) {
+					t.Errorf("concurrent hasEnoughCommonLines unexpectedly returned true")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+
 

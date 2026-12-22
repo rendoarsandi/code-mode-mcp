@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 
 	"code-mode-mcp/internal/safepath"
 
@@ -572,6 +573,16 @@ func (s *sandbox) formatDiffForEditBytes(abs, rel string, oldBytes, newBytes []b
 	return s.formatDiffBytesWithCache(abs, rel, oldBytes, newBytes, canCache)
 }
 
+// bytesToReadOnlyString returns a zero-copy read-only string view over b.
+// Callers must ensure the returned string and any substrings derived from it
+// never outlive or escape the immutable lifetime of b.
+func bytesToReadOnlyString(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	return unsafe.String(unsafe.SliceData(b), len(b))
+}
+
 func (s *sandbox) formatDiffBytesWithCache(abs, rel string, oldBytes, newBytes []byte, canCache bool) string {
 	if s.diffMode == "none" || bytes.Equal(oldBytes, newBytes) {
 		return ""
@@ -581,12 +592,19 @@ func (s *sandbox) formatDiffBytesWithCache(abs, rel string, oldBytes, newBytes [
 		ctxLines = 0
 	}
 	origWin, curWin, baseLine := trimCommonLineWindowBytes(oldBytes, newBytes, ctxLines)
-	oldText := string(origWin)
-	newText := string(curWin)
+	// Read-only views over origWin/curWin; neither view nor pooled line slices escape
+	// because all returned/cached strings come from fmt.Sprintf or strings.Builder.String().
+	oldText := bytesToReadOnlyString(origWin)
+	newText := bytesToReadOnlyString(curWin)
+	oldBuf, oldLines := splitLinesPooled(oldText)
+	defer putDiffLinesBuf(oldBuf)
+	newBuf, newLines := splitLinesPooled(newText)
+	defer putDiffLinesBuf(newBuf)
 
 	switch s.diffMode {
 	case "stat":
-		added, removed := diffStats(oldText, newText)
+		res := myersLineDiffWithLimit(oldLines, newLines, 0)
+		added, removed := res.added, res.removed
 		if canCache {
 			s.putNetDiffCache(abs, cachedNetDiff{
 				rel:       rel,
@@ -598,7 +616,7 @@ func (s *sandbox) formatDiffBytesWithCache(abs, rel string, oldBytes, newBytes [
 		}
 		return formatDiffStat(rel, added, removed)
 	case "compact":
-		ops := myersLineDiff(strings.Split(oldText, "\n"), strings.Split(newText, "\n"))
+		ops := myersLineDiff(oldLines, newLines)
 		d := formatSimpleDiffFromOpsWithOffset(rel, ops, 20, baseLine)
 		if canCache {
 			s.putNetDiffCache(abs, cachedNetDiff{
@@ -610,7 +628,7 @@ func (s *sandbox) formatDiffBytesWithCache(abs, rel string, oldBytes, newBytes [
 		}
 		return d
 	case "full":
-		ops := myersLineDiff(strings.Split(oldText, "\n"), strings.Split(newText, "\n"))
+		ops := myersLineDiff(oldLines, newLines)
 		d := formatSimpleDiffFromOpsWithOffset(rel, ops, 60, baseLine)
 		if canCache {
 			s.putNetDiffCache(abs, cachedNetDiff{
@@ -626,7 +644,7 @@ func (s *sandbox) formatDiffBytesWithCache(abs, rel string, oldBytes, newBytes [
 		if s.diffBytes >= 2600 {
 			maxTraceD = 0
 		}
-		res := myersLineDiffWithLimit(strings.Split(oldText, "\n"), strings.Split(newText, "\n"), maxTraceD)
+		res := myersLineDiffWithLimit(oldLines, newLines, maxTraceD)
 		if res.added+res.removed <= 25 && s.diffBytes < 2600 && res.hasOps {
 			d := formatSimpleDiffFromOpsWithOffset(rel, res.ops, 20, baseLine)
 			if canCache {

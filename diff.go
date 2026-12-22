@@ -36,10 +36,22 @@ const (
 	myersMaxPooledVCap = 4096
 	// 65536 int32s = 256 KiB (covers up to D≈361 without reallocation).
 	myersMaxPooledTraceCap = 65536
+	// 4096 string headers = 64 KiB; 4096 hash-table slots = 64 KiB (covers <=2048 lines at <=50% load).
+	myersMaxPooledLinesCap = 4096
+	myersMaxPooledHashCap  = 4096
 )
 
 type myersInt32Buf struct {
 	s []int32
+}
+
+type diffLinesBuf struct {
+	s []string
+}
+
+type myersHashTableBuf struct {
+	keys   []uint64
+	counts []int
 }
 
 var (
@@ -51,11 +63,78 @@ var (
 	myersTracePool = sync.Pool{
 		New: func() any { return &myersInt32Buf{} },
 	}
+	// diffLinesPool holds cleared []string buffers for line splitting.
+	// Callers must release buffers via putDiffLinesBuf so string headers never pin backing arrays.
+	diffLinesPool = sync.Pool{
+		New: func() any { return &diffLinesBuf{} },
+	}
+	// myersHashTablePool holds zeroed open-addressed hash table buffers for hasEnoughCommonLines.
+	// Callers must clear used slots before returning a buffer.
+	myersHashTablePool = sync.Pool{
+		New: func() any { return &myersHashTableBuf{} },
+	}
 )
 
-// hasEnoughCommonLines reports whether the multiset intersection size of a and b
-// is at least minCommon. Since LCS(a, b) <= multiset intersection size, returning
-// false proves that the minimum edit distance n + m - 2*LCS exceeds maxD.
+// splitLinesPooled splits s on '\n' into a pooled []string slice with exact
+// strings.Split(s, "\n") semantics. Callers must release the returned buffer
+// via putDiffLinesBuf once the line slice is no longer referenced.
+func splitLinesPooled(s string) (*diffLinesBuf, []string) {
+	buf := diffLinesPool.Get().(*diffLinesBuf)
+	n := strings.Count(s, "\n") + 1
+	if cap(buf.s) < n {
+		buf.s = make([]string, n)
+	}
+	lines := buf.s[:n]
+	i := 0
+	for {
+		idx := strings.IndexByte(s, '\n')
+		if idx < 0 {
+			lines[i] = s
+			break
+		}
+		lines[i] = s[:idx]
+		s = s[idx+1:]
+		i++
+	}
+	buf.s = lines
+	return buf, lines
+}
+
+// putDiffLinesBuf clears all string references in buf and returns it to
+// diffLinesPool when its capacity is within myersMaxPooledLinesCap.
+func putDiffLinesBuf(buf *diffLinesBuf) {
+	if buf == nil {
+		return
+	}
+	clear(buf.s)
+	if cap(buf.s) <= myersMaxPooledLinesCap {
+		buf.s = buf.s[:0]
+		diffLinesPool.Put(buf)
+	}
+}
+
+// fnv1a64Line computes a non-zero 64-bit FNV-1a hash of a single line.
+// Mapping 0 -> 1 reserves 0 as the empty-slot sentinel in the open-addressed table.
+func fnv1a64Line(s string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= prime64
+	}
+	if h == 0 {
+		return 1
+	}
+	return h
+}
+
+// hasEnoughCommonLines reports whether the hashed multiset intersection size of
+// a and b is at least minCommon. Since LCS(a, b) <= multiset(a, b) <= multiset(hash(a), hash(b)),
+// returning false proves that the minimum edit distance n + m - 2*LCS exceeds maxD,
+// guaranteeing zero false early aborts.
 func hasEnoughCommonLines(a, b []string, minCommon int) bool {
 	if minCommon <= 0 {
 		return true
@@ -67,18 +146,67 @@ func hasEnoughCommonLines(a, b []string, minCommon int) bool {
 	if len(small) < minCommon {
 		return false
 	}
-	counts := make(map[string]int, len(small))
-	for _, line := range small {
-		counts[line]++
+
+	capSize := 16
+	need := len(small) * 2
+	for capSize < need {
+		capSize <<= 1
 	}
+
+	buf := myersHashTablePool.Get().(*myersHashTableBuf)
+	if cap(buf.keys) < capSize || cap(buf.counts) < capSize {
+		buf.keys = make([]uint64, capSize)
+		buf.counts = make([]int, capSize)
+	}
+	keys := buf.keys[:capSize]
+	counts := buf.counts[:capSize]
+	defer func() {
+		clear(keys)
+		clear(counts)
+		if cap(buf.keys) <= myersMaxPooledHashCap {
+			myersHashTablePool.Put(buf)
+		}
+	}()
+
+	mask := uint64(capSize - 1)
+	for _, line := range small {
+		h := fnv1a64Line(line)
+		slot := h & mask
+		for {
+			k := keys[slot]
+			if k == 0 {
+				keys[slot] = h
+				counts[slot] = 1
+				break
+			}
+			if k == h {
+				counts[slot]++
+				break
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+
 	common := 0
 	for i, line := range large {
-		if c := counts[line]; c > 0 {
-			counts[line] = c - 1
-			common++
-			if common >= minCommon {
-				return true
+		h := fnv1a64Line(line)
+		slot := h & mask
+		for {
+			k := keys[slot]
+			if k == 0 {
+				break
 			}
+			if k == h {
+				if counts[slot] > 0 {
+					counts[slot]--
+					common++
+					if common >= minCommon {
+						return true
+					}
+				}
+				break
+			}
+			slot = (slot + 1) & mask
 		}
 		if common+(len(large)-1-i) < minCommon {
 			return false
@@ -388,7 +516,11 @@ func diffStats(oldText, newText string) (added, removed int) {
 	if oldText == newText {
 		return 0, 0
 	}
-	res := myersLineDiffWithLimit(strings.Split(oldText, "\n"), strings.Split(newText, "\n"), 0)
+	oldBuf, oldLines := splitLinesPooled(oldText)
+	defer putDiffLinesBuf(oldBuf)
+	newBuf, newLines := splitLinesPooled(newText)
+	defer putDiffLinesBuf(newBuf)
+	res := myersLineDiffWithLimit(oldLines, newLines, 0)
 	return res.added, res.removed
 }
 
