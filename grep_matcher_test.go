@@ -583,6 +583,152 @@ func TestWordBoundaryMatcherSkipComments(t *testing.T) {
 	}
 }
 
+func TestScanLinesDirectBoundaryAndLazyNewlines(t *testing.T) {
+	t.Run("mixed_decoys_comments_crlf_and_eof_without_newline", func(t *testing.T) {
+		data := []byte(
+			"plain header\n" +
+				"\t// Target comment before match\n" +
+				"\t// TargetDecoy_000 Target comment with decoy then real\r\n" +
+				"\tTargetDecoy_001 + MyTargetHelper\n" +
+				"\tTargetDecoy_002 Target\r\n" +
+				"\tTargetDecoy_003\n" +
+				"\t/* Target block */\n" +
+				"\tTargetDecoy_004 + MyTarget + Target",
+		)
+
+		re := regexp.MustCompile(`\bTarget\b`)
+		wantNoSkip := referenceScanLines(re, data, 0)
+		for _, m := range []grepMatcher{newGrepMatcher(re), newWordBoundaryMatcher("Target")} {
+			var got []lineMatch
+			m.scanLines(data, func(lineNum int, lineBytes []byte) bool {
+				got = append(got, lineMatch{lineNum: lineNum, text: string(lineBytes)})
+				return true
+			})
+			if !reflect.DeepEqual(got, wantNoSkip) {
+				t.Fatalf("no skipComments mismatch:\n got: %+v\nwant: %+v", got, wantNoSkip)
+			}
+		}
+
+		// With skipComments enabled, comment lines (2, 3, 7) are skipped while
+		// exact 1-based line numbers (5, 8) and full lineBytes are preserved.
+		wantSkip := []lineMatch{
+			{lineNum: 5, text: "\tTargetDecoy_002 Target\r"},
+			{lineNum: 8, text: "\tTargetDecoy_004 + MyTarget + Target"},
+		}
+		for _, m := range []grepMatcher{newGrepMatcher(re), newWordBoundaryMatcher("Target")} {
+			m.skipComments = true
+			var got []lineMatch
+			m.scanLines(data, func(lineNum int, lineBytes []byte) bool {
+				got = append(got, lineMatch{lineNum: lineNum, text: string(lineBytes)})
+				return true
+			})
+			if !reflect.DeepEqual(got, wantSkip) {
+				t.Fatalf("skipComments mismatch:\n got: %+v\nwant: %+v", got, wantSkip)
+			}
+		}
+
+		// Early termination after skipped comments/decoys must stop immediately.
+		m := newWordBoundaryMatcher("Target")
+		m.skipComments = true
+		var gotEarly []lineMatch
+		m.scanLines(data, func(lineNum int, lineBytes []byte) bool {
+			gotEarly = append(gotEarly, lineMatch{lineNum: lineNum, text: string(lineBytes)})
+			return false
+		})
+		if !reflect.DeepEqual(gotEarly, wantSkip[:1]) {
+			t.Fatalf("early stop mismatch:\n got: %+v\nwant: %+v", gotEarly, wantSkip[:1])
+		}
+	})
+
+	t.Run("overlapping_prefixes_and_non_word_boundaries", func(t *testing.T) {
+		cases := []struct {
+			name string
+			sym  string
+			data string
+		}{
+			{
+				name: "overlapping_word_prefix",
+				sym:  "aa",
+				data: "aaa\nbaa\naab\naaa aa\naa",
+			},
+			{
+				name: "overlapping_non_word_prefix",
+				sym:  ".a.",
+				data: ".a.a.\n .a.a.y\nx.a.a. \n .a.a.y\r\nx.a.y",
+			},
+			{
+				name: "non_word_trailing_and_eof",
+				sym:  "foo.",
+				data: "foo.\nfoo. \nfoo.a\nfoo. foo.b\nbar foo.x",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				re := regexp.MustCompile(`\b` + regexp.QuoteMeta(tc.sym) + `\b`)
+				buf := []byte(tc.data)
+				for _, maxHits := range []int{0, 1, 2} {
+					want := referenceScanLines(re, buf, maxHits)
+					for _, m := range []grepMatcher{newGrepMatcher(re), newWordBoundaryMatcher(tc.sym)} {
+						var got []lineMatch
+						m.scanLines(buf, func(lineNum int, lineBytes []byte) bool {
+							got = append(got, lineMatch{lineNum: lineNum, text: string(lineBytes)})
+							return maxHits <= 0 || len(got) < maxHits
+						})
+						if !reflect.DeepEqual(got, want) {
+							t.Fatalf("sym=%q maxHits=%d:\n got: %+v\nwant: %+v", tc.sym, maxHits, got, want)
+						}
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("prefilter_lazy_newlines_comments_and_early_stop", func(t *testing.T) {
+		data := []byte(
+			"line 1\n" +
+				"\t// FOO comment\n" +
+				"FOO_decoy\r\n" +
+				"\t# bar comment\r\n" +
+				"ok FOO\r\n" +
+				"no match\n" +
+				"ok bar",
+		)
+		re := regexp.MustCompile(`(?i)\bfoo\b|\bbar\b`)
+		m := newGrepMatcher(re)
+		if len(m.prefix) != 0 || len(m.prefilter) == 0 {
+			t.Fatalf("expected prefilter path for %q", re.String())
+		}
+
+		// Without skipComments, matches referenceScanLines exactly.
+		for _, maxHits := range []int{0, 1, 2} {
+			want := referenceScanLines(re, data, maxHits)
+			var got []lineMatch
+			m.scanLines(data, func(lineNum int, lineBytes []byte) bool {
+				got = append(got, lineMatch{lineNum: lineNum, text: string(lineBytes)})
+				return maxHits <= 0 || len(got) < maxHits
+			})
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("prefilter maxHits=%d:\n got: %+v\nwant: %+v", maxHits, got, want)
+			}
+		}
+
+		// With skipComments, skips comment lines 2 & 4 and decoy line 3.
+		m.skipComments = true
+		var got []lineMatch
+		m.scanLines(data, func(lineNum int, lineBytes []byte) bool {
+			got = append(got, lineMatch{lineNum: lineNum, text: string(lineBytes)})
+			return true
+		})
+		want := []lineMatch{
+			{lineNum: 5, text: "ok FOO\r"},
+			{lineNum: 7, text: "ok bar"},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("prefilter skipComments:\n got: %+v\nwant: %+v", got, want)
+		}
+	})
+}
+
 func TestGrepToolsEndToEndEquivalence(t *testing.T) {
 	dir := t.TempDir()
 	files := map[string]string{
