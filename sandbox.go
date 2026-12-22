@@ -189,7 +189,12 @@ func (s *sandbox) cleanupTmpDir() {
 	}
 }
 
+var resolveCanonicalDirHook func(string)
+
 func resolveCanonicalDir(dir string) (string, error) {
+	if resolveCanonicalDirHook != nil {
+		resolveCanonicalDirHook(dir)
+	}
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return "", err
@@ -310,6 +315,9 @@ func resolveExecWorkspaceRoot(req ExecRequest, stickyCwd string) (string, string
 	if root != "" && !filepath.IsAbs(root) && configuredRoot != "" {
 		root = filepath.Join(configuredRoot, root)
 	}
+	if configuredRoot != "" && root == configuredRoot {
+		return configuredRoot, configuredRoot, nil
+	}
 	absRoot, err := resolveCanonicalDir(root)
 	if err != nil {
 		return "", "", fmt.Errorf("invalid cwd: %v", err)
@@ -339,31 +347,35 @@ func prepareExecSessionVM(sess *vmSession, configuredRoot, absRoot string) (*goj
 
 func newExecSandbox(req ExecRequest, cfg execConfig, absRoot, configuredRoot string, pinnedRoot *safepath.Root, ctx context.Context, scratch *scratchConsole, sess *vmSession) *sandbox {
 	sb := &sandbox{
-		root:            absRoot,
-		realRoot:        absRoot,
-		pinnedRoot:      pinnedRoot,
-		configuredRoot:  configuredRoot,
-		dryRun:          req.DryRun,
-		readOnly:        req.ReadOnly,
-		atomic:          cfg.atomic,
-		diffMode:        normalizeDiffMode(req.DiffMode, req.DryRun),
-		allowShell:      cfg.allowShell,
-		timeout:         time.Duration(cfg.timeoutMs) * time.Millisecond,
-		out:             &boundedBuffer{limit: cfg.maxOut},
-		originals:       make(map[string]origFileSnap),
-		absByRel:        make(map[string]string),
-		committedOnDisk: make(map[string]bool),
-		committedData:   make(map[string][]byte),
-		staged:          make(map[string][]byte),
-		netDiffCache:    make(map[string]cachedNetDiff),
-		ctx:             ctx,
-		ledger:          newExecLedger(),
-		scratch:         scratch,
-		sessionID:       cfg.sessionID,
-		session:         sess,
+		root:           absRoot,
+		realRoot:       absRoot,
+		pinnedRoot:     pinnedRoot,
+		configuredRoot: configuredRoot,
+		dryRun:         req.DryRun,
+		readOnly:       req.ReadOnly,
+		atomic:         cfg.atomic,
+		diffMode:       normalizeDiffMode(req.DiffMode, req.DryRun),
+		allowShell:     cfg.allowShell,
+		timeout:        time.Duration(cfg.timeoutMs) * time.Millisecond,
+		out:            &boundedBuffer{limit: cfg.maxOut},
+		ctx:            ctx,
+		ledger:         newExecLedger(),
+		scratch:        scratch,
+		sessionID:      cfg.sessionID,
+		session:        sess,
+	}
+	if !req.ReadOnly {
+		sb.originals = make(map[string]origFileSnap)
+		sb.absByRel = make(map[string]string)
+		sb.committedOnDisk = make(map[string]bool)
+		sb.committedData = make(map[string][]byte)
+		sb.staged = make(map[string][]byte)
+		sb.netDiffCache = make(map[string]cachedNetDiff)
 	}
 	if globalJobs.HasRunningJobs() {
 		sb.dirCache.Disable()
+	} else if absRoot != "" {
+		sb.dirCache.SeedRoot(absRoot)
 	}
 	return sb
 }

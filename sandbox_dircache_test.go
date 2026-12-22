@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -292,5 +293,207 @@ func TestSandboxNonAtomicWriteSingleResolution(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(realRoot, filepath.FromSlash(newRel)))
 	if err != nil || string(data) != "created\n" {
 		t.Fatalf("unexpected created file content: %q, err=%v", string(data), err)
+	}
+}
+
+func TestNewExecSandboxReadOnlySkipsWriteMapsAndSeedsRoot(t *testing.T) {
+	ws := t.TempDir()
+	realWS, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(realWS, "sample.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	roReq := ExecRequest{Code: `fs.read("sample.txt")`, Cwd: realWS, ReadOnly: true}
+	roCfg, early := prepareExecConfig(roReq)
+	if early != nil {
+		t.Fatalf("prepareExecConfig(ro) unexpected error: %+v", early)
+	}
+	roSB := newExecSandbox(roReq, roCfg, realWS, realWS, nil, context.Background(), newScratchConsole(defaultScratchMaxLines), nil)
+	if roSB.originals != nil || roSB.absByRel != nil || roSB.committedOnDisk != nil ||
+		roSB.committedData != nil || roSB.staged != nil || roSB.netDiffCache != nil {
+		t.Fatalf("expected all six write-tracking maps to be nil in ReadOnly sandbox")
+	}
+	if got := roSB.dirCache.SeededRoot(); got != realWS {
+		t.Fatalf("expected ReadOnly dirCache.SeededRoot() = %q, got %q", realWS, got)
+	}
+
+	// Root-level resolvePath and read-only finalize helpers must work without allocating dirCache entries or panicking.
+	abs, rel, err := roSB.resolvePath("sample.txt")
+	if err != nil {
+		t.Fatalf("roSB.resolvePath(sample.txt): %v", err)
+	}
+	if abs != filepath.Join(realWS, "sample.txt") || rel != "sample.txt" {
+		t.Fatalf("unexpected resolvePath result: abs=%q rel=%q", abs, rel)
+	}
+	if roSB.dirCache.Len() != 0 {
+		t.Fatalf("expected root-level read not to allocate dirCache entries map, got len=%d", roSB.dirCache.Len())
+	}
+	if err := roSB.commitStaged(); err != nil {
+		t.Fatalf("roSB.commitStaged(): %v", err)
+	}
+	if edited, diffs := roSB.computeNetDiffs(false); len(edited) != 0 || len(diffs) != 0 {
+		t.Fatalf("expected empty diffs in ReadOnly sandbox, got edited=%v diffs=%v", edited, diffs)
+	}
+
+	rwReq := ExecRequest{Code: `fs.read("sample.txt")`, Cwd: realWS, ReadOnly: false}
+	rwCfg, early := prepareExecConfig(rwReq)
+	if early != nil {
+		t.Fatalf("prepareExecConfig(rw) unexpected error: %+v", early)
+	}
+	rwSB := newExecSandbox(rwReq, rwCfg, realWS, realWS, nil, context.Background(), newScratchConsole(defaultScratchMaxLines), nil)
+	if rwSB.originals == nil || rwSB.absByRel == nil || rwSB.committedOnDisk == nil ||
+		rwSB.committedData == nil || rwSB.staged == nil || rwSB.netDiffCache == nil {
+		t.Fatalf("expected all six write-tracking maps to be allocated in writable sandbox")
+	}
+	if got := rwSB.dirCache.SeededRoot(); got != realWS {
+		t.Fatalf("expected writable dirCache.SeededRoot() = %q, got %q", realWS, got)
+	}
+}
+
+func TestResolveExecWorkspaceRootDeduplicatesConfiguredRoot(t *testing.T) {
+	base := t.TempDir()
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	ws := filepath.Join(realBase, "ws")
+	sub := filepath.Join(ws, "sub")
+	outside := filepath.Join(realBase, "outside")
+	for _, d := range []string{ws, sub, outside} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", d, err)
+		}
+	}
+
+	prevRoot := getConfiguredRoot()
+	setConfiguredRoot("")
+	t.Cleanup(func() { setConfiguredRoot(prevRoot) })
+
+	var calls atomic.Int64
+	prevHook := resolveCanonicalDirHook
+	resolveCanonicalDirHook = func(string) { calls.Add(1) }
+	t.Cleanup(func() { resolveCanonicalDirHook = prevHook })
+
+	dedupCases := []struct {
+		name      string
+		req       ExecRequest
+		stickyCwd string
+	}{
+		{
+			name: "empty cwd defaults to configuredRoot",
+			req:  ExecRequest{ConfiguredRoot: ws},
+		},
+		{
+			name: "dot cwd joins to configuredRoot",
+			req:  ExecRequest{ConfiguredRoot: ws, Cwd: "."},
+		},
+		{
+			name:      "stickyCwd equals configuredRoot",
+			req:       ExecRequest{ConfiguredRoot: ws},
+			stickyCwd: ws,
+		},
+		{
+			name: "explicit cwd equals configuredRoot",
+			req:  ExecRequest{ConfiguredRoot: ws, Cwd: ws},
+		},
+		{
+			name: "FallbackCwd equals configuredRoot",
+			req:  ExecRequest{ConfiguredRoot: ws, FallbackCwd: ws},
+		},
+	}
+
+	for _, tc := range dedupCases {
+		t.Run(tc.name, func(t *testing.T) {
+			calls.Store(0)
+			absRoot, cfgRoot, err := resolveExecWorkspaceRoot(tc.req, tc.stickyCwd)
+			if err != nil {
+				t.Fatalf("resolveExecWorkspaceRoot: %v", err)
+			}
+			if absRoot != ws || cfgRoot != ws {
+				t.Fatalf("got (%q, %q), want (%q, %q)", absRoot, cfgRoot, ws, ws)
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("resolveCanonicalDir called %d times, want 1", got)
+			}
+		})
+	}
+
+	// Subdirectory under configuredRoot still canonicalizes both root and subdir.
+	calls.Store(0)
+	absRoot, cfgRoot, err := resolveExecWorkspaceRoot(ExecRequest{ConfiguredRoot: ws, Cwd: "sub"}, "")
+	if err != nil {
+		t.Fatalf("resolveExecWorkspaceRoot(sub): %v", err)
+	}
+	if absRoot != sub || cfgRoot != ws {
+		t.Fatalf("got (%q, %q), want (%q, %q)", absRoot, cfgRoot, sub, ws)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("resolveCanonicalDir for subdir called %d times, want 2", got)
+	}
+
+	// Escape outside configuredRoot still fails closed.
+	if _, _, err := resolveExecWorkspaceRoot(ExecRequest{ConfiguredRoot: ws, Cwd: outside}, ""); err == nil || !strings.Contains(err.Error(), "escapes configured workspace root") {
+		t.Fatalf("expected escape error, got: %v", err)
+	}
+}
+
+func TestPersistentSessionCodeReadDetectsInterTurnSymlinkSwap(t *testing.T) {
+	base := t.TempDir()
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	ws := filepath.Join(realBase, "ws")
+	sub := filepath.Join(ws, "sub")
+	outside := filepath.Join(realBase, "outside")
+	for _, d := range []string{sub, outside} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", d, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(sub, "data.txt"), []byte("inside\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile inside: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "data.txt"), []byte("SECRET\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile outside: %v", err)
+	}
+
+	sid := "test-inter-turn-symlink-swap"
+	r1 := runCodeExec(ExecRequest{
+		Cwd:          ws,
+		ReadOnly:     true,
+		SessionId:    sid,
+		ResetSession: true,
+		Code:         `fs.read("sub/data.txt")`,
+	})
+	if r1.Error != "" {
+		t.Fatalf("turn 1 unexpected error: %s", r1.Error)
+	}
+	if got, _ := r1.Result.(string); got != "inside\n" {
+		t.Fatalf("turn 1 got %q, want %q", got, "inside\n")
+	}
+
+	// Externally replace sub with a symlink pointing outside the workspace between turns.
+	if err := os.RemoveAll(sub); err != nil {
+		t.Fatalf("RemoveAll(sub): %v", err)
+	}
+	if err := os.Symlink(outside, sub); err != nil {
+		t.Fatalf("Symlink(outside, sub): %v", err)
+	}
+
+	r2 := runCodeExec(ExecRequest{
+		Cwd:       ws,
+		ReadOnly:  true,
+		SessionId: sid,
+		Code:      `fs.read("sub/data.txt")`,
+	})
+	if r2.Error == "" {
+		t.Fatalf("turn 2 expected symlink escape error, got nil (result=%v)", r2.Result)
+	}
+	if !strings.Contains(r2.Error, "escapes workspace root") {
+		t.Fatalf("turn 2 expected 'escapes workspace root' error, got: %s", r2.Error)
 	}
 }

@@ -23,24 +23,63 @@ const (
 // workspace root are stored; negative lookups, non-existent suffix paths, and
 // paths outside the workspace root are never cached.
 type CanonicalDirCache struct {
-	mu       sync.RWMutex
-	entries  map[string]string
-	disabled bool
-	maxSize  int
+	mu         sync.RWMutex
+	entries    map[string]string
+	seededRoot string
+	disabled   bool
+	maxSize    int
 }
 
-// Clear removes all cached directory entries without changing disabled state.
+// SeedRoot records an already-verified canonical workspace root directory
+// without allocating the backing map. If the cache is nil, disabled, or
+// canonicalRoot is empty or not an absolute path, SeedRoot is a no-op.
+func (c *CanonicalDirCache) SeedRoot(canonicalRoot string) {
+	if c == nil || canonicalRoot == "" {
+		return
+	}
+	clean := canonicalRoot
+	if !isCleanAbsPath(clean) {
+		clean = filepath.Clean(canonicalRoot)
+		if !filepath.IsAbs(clean) {
+			return
+		}
+	}
+	c.mu.Lock()
+	if !c.disabled {
+		c.seededRoot = clean
+	}
+	c.mu.Unlock()
+}
+
+// SeededRoot returns the currently seeded canonical workspace root, or "" if
+// none is seeded or the cache is disabled.
+func (c *CanonicalDirCache) SeededRoot() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.RLock()
+	root := ""
+	if !c.disabled {
+		root = c.seededRoot
+	}
+	c.mu.RUnlock()
+	return root
+}
+
+// Clear removes all cached directory entries and the seeded root without
+// changing disabled state.
 func (c *CanonicalDirCache) Clear() {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	clear(c.entries)
+	c.seededRoot = ""
 	c.mu.Unlock()
 }
 
 // Disable permanently disables caching for this cache instance and clears any
-// existing entries.
+// existing entries and the seeded root.
 func (c *CanonicalDirCache) Disable() {
 	if c == nil {
 		return
@@ -48,6 +87,7 @@ func (c *CanonicalDirCache) Disable() {
 	c.mu.Lock()
 	c.disabled = true
 	c.entries = nil
+	c.seededRoot = ""
 	c.mu.Unlock()
 }
 
@@ -74,7 +114,8 @@ func (c *CanonicalDirCache) Len() int {
 }
 
 // Invalidate removes any cached entry whose logical key or canonical value is
-// equal to or contained within path.
+// equal to or contained within path, and clears the seeded root if it is equal
+// to or contained within path.
 func (c *CanonicalDirCache) Invalidate(path string) {
 	if c == nil || path == "" {
 		return
@@ -82,6 +123,9 @@ func (c *CanonicalDirCache) Invalidate(path string) {
 	clean := filepath.Clean(path)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.seededRoot != "" && (c.seededRoot == clean || IsWithinRoot(clean, c.seededRoot)) {
+		c.seededRoot = ""
+	}
 	if len(c.entries) == 0 {
 		return
 	}
@@ -103,7 +147,19 @@ func (c *CanonicalDirCache) lookupDeepestAncestor(dir string) (string, string, [
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if c.disabled || len(c.entries) == 0 {
+	if c.disabled || (len(c.entries) == 0 && c.seededRoot == "") {
+		return "", "", nil, false
+	}
+	if c.seededRoot != "" && dir == c.seededRoot {
+		return c.seededRoot, c.seededRoot, nil, true
+	}
+	if len(c.entries) == 0 {
+		if rel, ok := RelWithinRoot(c.seededRoot, dir); ok {
+			if rel == "." {
+				return c.seededRoot, c.seededRoot, nil, true
+			}
+			return c.seededRoot, c.seededRoot, strings.Split(rel, string(filepath.Separator)), true
+		}
 		return "", "", nil, false
 	}
 	cur := dir
@@ -114,6 +170,12 @@ func (c *CanonicalDirCache) lookupDeepestAncestor(dir string) (string, string, [
 				revSuffix[i], revSuffix[j] = revSuffix[j], revSuffix[i]
 			}
 			return cur, canon, revSuffix, true
+		}
+		if c.seededRoot != "" && cur == c.seededRoot {
+			for i, j := 0, len(revSuffix)-1; i < j; i, j = i+1, j-1 {
+				revSuffix[i], revSuffix[j] = revSuffix[j], revSuffix[i]
+			}
+			return c.seededRoot, c.seededRoot, revSuffix, true
 		}
 		parent, base, ok := splitCleanAbs(cur)
 		if !ok {
