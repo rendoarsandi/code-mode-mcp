@@ -345,55 +345,70 @@ func ResolveCanonicalPathWithCache(realRoot, target string, cache *CanonicalDirC
 	}
 
 	if !hit {
-		resolved, err := ResolveCanonicalPath(target)
-		if err != nil {
-			return "", err
-		}
-		// If target resolved inside realRoot (e.g. via a symlinked workspace root),
-		// cache its verified existing parent directory for subsequent lookups.
-		if IsWithinRoot(cleanRoot, resolved) {
-			if canonParent, perr := filepath.EvalSymlinks(parentDir); perr == nil && IsWithinRoot(cleanRoot, canonParent) {
-				if st, serr := os.Stat(canonParent); serr == nil && st.IsDir() {
-					items := []dirCacheEntry{{logical: parentDir, canonical: canonParent}}
-					if canonParent != parentDir {
-						items = append(items, dirCacheEntry{logical: canonParent, canonical: canonParent})
-					}
-					cache.putBatch(items)
-				}
-			}
-		}
-		return resolved, nil
+		return resolveUncachedWithParentCache(cleanRoot, target, parentDir, cache)
 	}
 
-	// Fast path: parentDir itself was cached, so only the leaf segment needs inspection.
 	if len(parentSegs) == 0 {
-		nextCanon := cleanTarget
-		if canonCur != parentDir {
-			nextCanon = joinCleanChild(canonCur, leaf)
-		}
-		fi, err := os.Lstat(nextCanon)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				cache.putBatch(pending)
-				return nextCanon, nil
-			}
-			return "", err
-		}
-		if fi.Mode()&os.ModeSymlink != 0 {
-			cache.putBatch(pending)
-			return resolveCanonicalPath(target, nextCanon)
-		}
-		if fi.IsDir() && IsWithinRoot(cleanRoot, nextCanon) {
-			pending = append(pending, dirCacheEntry{logical: cleanTarget, canonical: nextCanon})
-			if nextCanon != cleanTarget {
-				pending = append(pending, dirCacheEntry{logical: nextCanon, canonical: nextCanon})
-			}
-		}
-		cache.putBatch(pending)
-		return nextCanon, nil
+		return resolveCachedParentLeaf(cleanRoot, target, cleanTarget, parentDir, leaf, canonCur, pending, cache)
 	}
 
-	// Walk remaining parent directory segments plus the leaf segment.
+	return walkCanonicalSegments(cleanRoot, target, logicalCur, canonCur, parentSegs, leaf, pending, cache)
+}
+
+func appendDirCacheEntries(dst []dirCacheEntry, logical, canonical string) []dirCacheEntry {
+	dst = append(dst, dirCacheEntry{logical: logical, canonical: canonical})
+	if canonical != logical {
+		dst = append(dst, dirCacheEntry{logical: canonical, canonical: canonical})
+	}
+	return dst
+}
+
+func resolveUncachedWithParentCache(cleanRoot, target, parentDir string, cache *CanonicalDirCache) (string, error) {
+	resolved, err := ResolveCanonicalPath(target)
+	if err != nil {
+		return "", err
+	}
+	// If target resolved inside realRoot (e.g. via a symlinked workspace root),
+	// cache its verified existing parent directory for subsequent lookups.
+	if IsWithinRoot(cleanRoot, resolved) {
+		if canonParent, perr := filepath.EvalSymlinks(parentDir); perr == nil && IsWithinRoot(cleanRoot, canonParent) {
+			if st, serr := os.Stat(canonParent); serr == nil && st.IsDir() {
+				cache.putBatch(appendDirCacheEntries(nil, parentDir, canonParent))
+			}
+		}
+	}
+	return resolved, nil
+}
+
+// resolveCachedParentLeaf handles the fast path where parentDir itself was
+// cached, so only the leaf segment needs inspection.
+func resolveCachedParentLeaf(cleanRoot, target, cleanTarget, parentDir, leaf, canonCur string, pending []dirCacheEntry, cache *CanonicalDirCache) (string, error) {
+	nextCanon := cleanTarget
+	if canonCur != parentDir {
+		nextCanon = joinCleanChild(canonCur, leaf)
+	}
+	fi, err := os.Lstat(nextCanon)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			cache.putBatch(pending)
+			return nextCanon, nil
+		}
+		return "", err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		cache.putBatch(pending)
+		return resolveCanonicalPath(target, nextCanon)
+	}
+	if fi.IsDir() && IsWithinRoot(cleanRoot, nextCanon) {
+		pending = appendDirCacheEntries(pending, cleanTarget, nextCanon)
+	}
+	cache.putBatch(pending)
+	return nextCanon, nil
+}
+
+// walkCanonicalSegments walks the remaining parent directory segments plus the
+// leaf segment from a cached or root-seeded ancestor.
+func walkCanonicalSegments(cleanRoot, target, logicalCur, canonCur string, parentSegs []string, leaf string, pending []dirCacheEntry, cache *CanonicalDirCache) (string, error) {
 	segs := make([]string, 0, len(parentSegs)+1)
 	segs = append(segs, parentSegs...)
 	segs = append(segs, leaf)
@@ -408,14 +423,13 @@ func ResolveCanonicalPathWithCache(realRoot, target string, cache *CanonicalDirC
 
 		fi, err := os.Lstat(nextCanon)
 		if err != nil {
+			cache.putBatch(pending)
 			if errors.Is(err, os.ErrNotExist) {
-				cache.putBatch(pending)
 				rem := make([]string, 0, 1+len(segs)-i)
 				rem = append(rem, canonCur)
 				rem = append(rem, segs[i:]...)
 				return filepath.Join(rem...), nil
 			}
-			cache.putBatch(pending)
 			return "", err
 		}
 
@@ -423,10 +437,7 @@ func ResolveCanonicalPathWithCache(realRoot, target string, cache *CanonicalDirC
 			if !isLeaf {
 				if resolvedDir, derr := filepath.EvalSymlinks(nextCanon); derr == nil && IsWithinRoot(cleanRoot, resolvedDir) {
 					if st, serr := os.Stat(resolvedDir); serr == nil && st.IsDir() {
-						pending = append(pending, dirCacheEntry{logical: nextLogical, canonical: resolvedDir})
-						if resolvedDir != nextLogical {
-							pending = append(pending, dirCacheEntry{logical: resolvedDir, canonical: resolvedDir})
-						}
+						pending = appendDirCacheEntries(pending, nextLogical, resolvedDir)
 						canonCur = resolvedDir
 						logicalCur = nextLogical
 						continue
@@ -443,10 +454,7 @@ func ResolveCanonicalPathWithCache(realRoot, target string, cache *CanonicalDirC
 		canonCur = nextCanon
 		logicalCur = nextLogical
 		if fi.IsDir() && IsWithinRoot(cleanRoot, canonCur) {
-			pending = append(pending, dirCacheEntry{logical: logicalCur, canonical: canonCur})
-			if canonCur != logicalCur {
-				pending = append(pending, dirCacheEntry{logical: canonCur, canonical: canonCur})
-			}
+			pending = appendDirCacheEntries(pending, logicalCur, canonCur)
 		}
 	}
 
