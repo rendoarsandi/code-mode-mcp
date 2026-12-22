@@ -693,3 +693,192 @@ func TestCleanPathHelpers(t *testing.T) {
 		}
 	}
 }
+
+func TestCanonicalDirCacheSeedRootFastPathAndSymlinkSafety(t *testing.T) {
+	base := t.TempDir()
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(base): %v", err)
+	}
+
+	ws := filepath.Join(realBase, "ws")
+	outside := filepath.Join(realBase, "outside")
+	subDir := filepath.Join(ws, "sub")
+	otherDir := filepath.Join(ws, "other")
+	for _, d := range []string{ws, outside, subDir, otherDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", d, err)
+		}
+	}
+
+	rootFile := filepath.Join(ws, "sample.txt")
+	subFile := filepath.Join(subDir, "nested.txt")
+	otherFile := filepath.Join(otherDir, "sibling.txt")
+	outsideFile := filepath.Join(outside, "secret.txt")
+	for _, f := range []string{rootFile, subFile, otherFile, outsideFile} {
+		if err := os.WriteFile(f, []byte("ok\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile(%q): %v", f, err)
+		}
+	}
+
+	leafEscapeLink := filepath.Join(ws, "escape_leaf")
+	if err := os.Symlink(outsideFile, leafEscapeLink); err != nil {
+		t.Fatalf("Symlink escape_leaf: %v", err)
+	}
+	danglingEscapeLink := filepath.Join(ws, "dangling_escape")
+	if err := os.Symlink(filepath.Join("..", "outside", "future.txt"), danglingEscapeLink); err != nil {
+		t.Fatalf("Symlink dangling_escape: %v", err)
+	}
+	loop1 := filepath.Join(ws, "loop1")
+	loop2 := filepath.Join(ws, "loop2")
+	if err := os.Symlink(loop2, loop1); err != nil {
+		t.Fatalf("Symlink loop1: %v", err)
+	}
+	if err := os.Symlink(loop1, loop2); err != nil {
+		t.Fatalf("Symlink loop2: %v", err)
+	}
+
+	var cache CanonicalDirCache
+	cache.SeedRoot(ws)
+	if got := cache.SeededRoot(); got != ws {
+		t.Fatalf("SeededRoot() = %q, want %q", got, ws)
+	}
+	if cache.entries != nil || cache.Len() != 0 {
+		t.Fatalf("expected nil backing map after SeedRoot, got len=%d nil=%v", cache.Len(), cache.entries == nil)
+	}
+
+	// Root-level regular file and missing file must resolve without allocating entries map.
+	for _, target := range []string{rootFile, filepath.Join(ws, "missing.txt")} {
+		want, err := ResolveCanonicalPath(target)
+		if err != nil {
+			t.Fatalf("ResolveCanonicalPath(%q): %v", target, err)
+		}
+		got, err := ResolveCanonicalPathWithCache(ws, target, &cache)
+		if err != nil {
+			t.Fatalf("ResolveCanonicalPathWithCache(%q): %v", target, err)
+		}
+		if got != want {
+			t.Fatalf("ResolveCanonicalPathWithCache(%q) = %q, want %q", target, got, want)
+		}
+		if cache.entries != nil || cache.Len() != 0 {
+			t.Fatalf("root-level lookup %q allocated backing map (len=%d)", target, cache.Len())
+		}
+	}
+
+	// Root-level leaf symlink and dangling symlink must still resolve to their outside targets
+	// (so callers reject them as escapes) without allocating the backing map.
+	for _, target := range []string{leafEscapeLink, danglingEscapeLink} {
+		want, err := ResolveCanonicalPath(target)
+		if err != nil {
+			t.Fatalf("ResolveCanonicalPath(%q): %v", target, err)
+		}
+		got, err := ResolveCanonicalPathWithCache(ws, target, &cache)
+		if err != nil {
+			t.Fatalf("ResolveCanonicalPathWithCache(%q): %v", target, err)
+		}
+		if got != want {
+			t.Fatalf("ResolveCanonicalPathWithCache(%q) = %q, want %q", target, got, want)
+		}
+		if IsWithinRoot(ws, got) {
+			t.Fatalf("expected %q to resolve outside %q, got %q", target, ws, got)
+		}
+		if cache.entries != nil || cache.Len() != 0 {
+			t.Fatalf("root-level symlink %q allocated backing map (len=%d)", target, cache.Len())
+		}
+	}
+
+	// Root-level symlink loop must still fail closed.
+	if got, err := ResolveCanonicalPathWithCache(ws, loop1, &cache); err == nil {
+		t.Fatalf("expected symlink loop error for %q, got %q", loop1, got)
+	}
+	if cache.entries != nil || cache.Len() != 0 {
+		t.Fatalf("root-level symlink loop allocated backing map (len=%d)", cache.Len())
+	}
+
+	// Nested file lookup uses seededRoot to walk sub and populates entries,
+	// and a subsequent sibling lookup still hits seededRoot cleanly.
+	for _, target := range []string{subFile, otherFile} {
+		want, err := ResolveCanonicalPath(target)
+		if err != nil {
+			t.Fatalf("ResolveCanonicalPath(%q): %v", target, err)
+		}
+		got, err := ResolveCanonicalPathWithCache(ws, target, &cache)
+		if err != nil {
+			t.Fatalf("ResolveCanonicalPathWithCache(%q): %v", target, err)
+		}
+		if got != want {
+			t.Fatalf("ResolveCanonicalPathWithCache(%q) = %q, want %q", target, got, want)
+		}
+	}
+	if cache.Len() < 2 {
+		t.Fatalf("expected nested lookups to populate backing map, got len=%d", cache.Len())
+	}
+}
+
+func TestCanonicalDirCacheSeedRootResetOnClearDisableInvalidate(t *testing.T) {
+	base := t.TempDir()
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(base): %v", err)
+	}
+	ws := filepath.Join(realBase, "ws")
+	sub := filepath.Join(ws, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	var cache CanonicalDirCache
+	// Invalid inputs are no-ops.
+	cache.SeedRoot("")
+	cache.SeedRoot("relative/dir")
+	if cache.SeededRoot() != "" {
+		t.Fatalf("expected empty SeededRoot for invalid inputs, got %q", cache.SeededRoot())
+	}
+
+	// Clear resets seededRoot without disabling.
+	cache.SeedRoot(ws)
+	if cache.SeededRoot() != ws {
+		t.Fatalf("SeededRoot() = %q, want %q", cache.SeededRoot(), ws)
+	}
+	cache.Clear()
+	if cache.SeededRoot() != "" || cache.IsDisabled() {
+		t.Fatalf("after Clear: seededRoot=%q disabled=%v, want \"\" false", cache.SeededRoot(), cache.IsDisabled())
+	}
+
+	// Invalidate on child preserves seededRoot while evicting child entry.
+	cache.SeedRoot(ws)
+	if _, err := ResolveCanonicalPathWithCache(ws, filepath.Join(sub, "f.txt"), &cache); err != nil {
+		t.Fatalf("ResolveCanonicalPathWithCache: %v", err)
+	}
+	cache.Invalidate(sub)
+	if cache.SeededRoot() != ws {
+		t.Fatalf("Invalidate(sub) unexpectedly cleared seededRoot: got %q, want %q", cache.SeededRoot(), ws)
+	}
+	if cache.Len() != 0 {
+		t.Fatalf("expected Invalidate(sub) to evict sub entry, got len=%d", cache.Len())
+	}
+
+	// Invalidate on ws root clears seededRoot even when entries is empty.
+	cache.Invalidate(ws)
+	if cache.SeededRoot() != "" {
+		t.Fatalf("expected Invalidate(ws) to clear seededRoot, got %q", cache.SeededRoot())
+	}
+
+	// Invalidate on ancestor of ws clears seededRoot.
+	cache.SeedRoot(ws)
+	cache.Invalidate(realBase)
+	if cache.SeededRoot() != "" {
+		t.Fatalf("expected Invalidate(ancestor) to clear seededRoot, got %q", cache.SeededRoot())
+	}
+
+	// Disable clears seededRoot and blocks subsequent SeedRoot calls.
+	cache.SeedRoot(ws)
+	cache.Disable()
+	if cache.SeededRoot() != "" || !cache.IsDisabled() {
+		t.Fatalf("after Disable: seededRoot=%q disabled=%v, want \"\" true", cache.SeededRoot(), cache.IsDisabled())
+	}
+	cache.SeedRoot(ws)
+	if cache.SeededRoot() != "" {
+		t.Fatalf("expected SeedRoot on disabled cache to be no-op, got %q", cache.SeededRoot())
+	}
+}
