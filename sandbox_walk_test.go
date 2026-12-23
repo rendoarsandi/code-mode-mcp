@@ -1512,3 +1512,95 @@ func TestWalkFiles_NoWorkspaceRootBackingRetention(t *testing.T) {
 			longRes.AllocedBytesPerOp(), entriesRes.AllocedBytesPerOp())
 	}
 }
+
+func TestWalkEntriesFiltered_EarlyAllowAndAllowView(t *testing.T) {
+	root := t.TempDir()
+	for d := range 6 {
+		dir := filepath.Join(root, fmt.Sprintf("dir_%02d", d))
+		mustMkdirAll(t, dir)
+		for i := range 50 {
+			mustWriteFile(t, filepath.Join(dir, fmt.Sprintf("asset_%02d.json", i)), "{}\n")
+		}
+		mustWriteFile(t, filepath.Join(dir, "code.go"), "package p\n")
+	}
+	mustSymlink(t, filepath.Join(root, "dir_00", "code.go"), filepath.Join(root, "link.go"))
+	mustSymlink(t, filepath.Join(root, "dir_00", "asset_00.json"), filepath.Join(root, "link.json"))
+
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb := &sandbox{ctx: context.Background(), root: root, realRoot: realRoot}
+
+	// 1. walkEntriesFilteredView matches exact code files on wildcard and literal paths.
+	viewEntries, trunc, err := sb.walkEntriesFilteredView("**/*", 500, nil, supportsSymbolExtraction)
+	if err != nil || trunc {
+		t.Fatalf("walkEntriesFilteredView: trunc=%v err=%v", trunc, err)
+	}
+	if len(viewEntries) != 7 {
+		t.Fatalf("walkEntriesFilteredView got %d entries, want 7: %+v", len(viewEntries), viewEntries)
+	}
+	for _, e := range viewEntries {
+		if !supportsSymbolExtraction(e.rel) || !filepath.IsAbs(e.abs) {
+			t.Fatalf("unexpected entry %+v", e)
+		}
+	}
+	litReject, trunc, err := sb.walkEntriesFilteredView("dir_00/asset_00.json", 10, nil, supportsSymbolExtraction)
+	if err != nil || trunc || len(litReject) != 0 {
+		t.Fatalf("literal rejected allowView = (%+v, %v, %v), want empty", litReject, trunc, err)
+	}
+	litAccept, trunc, err := sb.walkEntriesFilteredView("dir_00/code.go", 10, nil, supportsSymbolExtraction)
+	if err != nil || trunc || len(litAccept) != 1 || litAccept[0].rel != "dir_00/code.go" {
+		t.Fatalf("literal accepted allowView = (%+v, %v, %v), want [dir_00/code.go]", litAccept, trunc, err)
+	}
+
+	// 2. walkEntriesFiltered passes immutable rel strings to allow under parallel walk
+	// and avoids allocating abs for rejected files.
+	var mu sync.Mutex
+	var retained []string
+	allowEntries, trunc, err := sb.walkEntriesFiltered("**/*", 500, nil, func(rel string) bool {
+		mu.Lock()
+		retained = append(retained, rel)
+		mu.Unlock()
+		return supportsSymbolExtraction(rel)
+	})
+	if err != nil || trunc {
+		t.Fatalf("walkEntriesFiltered: trunc=%v err=%v", trunc, err)
+	}
+	if len(allowEntries) != len(viewEntries) {
+		t.Fatalf("walkEntriesFiltered len=%d != walkEntriesFilteredView len=%d", len(allowEntries), len(viewEntries))
+	}
+	for i := range allowEntries {
+		if allowEntries[i].rel != viewEntries[i].rel || allowEntries[i].abs != viewEntries[i].abs {
+			t.Fatalf("mismatch at %d: allow=%+v view=%+v", i, allowEntries[i], viewEntries[i])
+		}
+	}
+	if len(retained) != 308 {
+		t.Fatalf("expected 308 retained allow strings, got %d", len(retained))
+	}
+	slices.Sort(retained)
+	for i := 1; i < len(retained); i++ {
+		if retained[i-1] == retained[i] {
+			t.Fatalf("duplicate/aliased retained allow string %q", retained[i])
+		}
+	}
+
+	// 3. Verify allowView allocates dramatically fewer objects than general allow
+	// when most files are rejected (301 rejected .json vs 7 accepted .go).
+	viewAllocs := testing.AllocsPerRun(5, func() {
+		got, _, err := sb.walkEntriesFilteredView("**/*", 500, nil, supportsSymbolExtraction)
+		if err != nil || len(got) != 7 {
+			t.Fatalf("len=%d err=%v", len(got), err)
+		}
+	})
+	allowAllocs := testing.AllocsPerRun(5, func() {
+		got, _, err := sb.walkEntriesFiltered("**/*", 500, nil, supportsSymbolExtraction)
+		if err != nil || len(got) != 7 {
+			t.Fatalf("len=%d err=%v", len(got), err)
+		}
+	})
+	if viewAllocs*3 > allowAllocs {
+		t.Fatalf("expected walkEntriesFilteredView (%.0f allocs) to allocate >=3x fewer objects than walkEntriesFiltered (%.0f allocs)", viewAllocs, allowAllocs)
+	}
+}
+
