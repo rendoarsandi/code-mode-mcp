@@ -24,6 +24,7 @@ const (
 	maxTimeoutMs         = 300000
 	defaultMaxOutByte    = 9600
 	maxOutByteLimit      = 10000
+	maxOutFooterReserve  = 400
 	maxCacheBytes        = 512 * 1024
 	maxCachedOutputs     = 8
 	maxTailPreserveBytes = 2048
@@ -89,10 +90,12 @@ type ExecResult struct {
 	SessionId            string       `json:"sessionId,omitempty"`
 	DurationMs           int64        `json:"durationMs"`
 	Error                string       `json:"error,omitempty"`
-	maxOut               int
-	maxOutClamped        bool
-	resolvedCwd          string
-	resultOutputId       string
+	maxOut            int
+	maxOutClamped     bool
+	resolvedCwd       string
+	resultOutputId    string
+	renderedResult    string
+	hasRenderedResult bool
 }
 
 type sandbox struct {
@@ -243,7 +246,7 @@ func prepareExecConfig(req ExecRequest) (execConfig, *ExecResult) {
 		maxOut = defaultMaxOutByte
 	}
 	maxOutClamped := maxOut > maxOutByteLimit
-	maxOut = min(maxOut, maxOutByteLimit)
+	maxOut = min(maxOut, maxOutByteLimit-maxOutFooterReserve)
 
 	hasOutputID := strings.TrimSpace(req.OutputId) != ""
 
@@ -491,6 +494,13 @@ func stageRequestFiles(sb *sandbox, vm *goja.Runtime, sess *vmSession, req ExecR
 }
 
 func finalizeExecResult(sb *sandbox, code string, val goja.Value, runErr error, cfg execConfig, start time.Time) ExecResult {
+	if sb.out.TotalBytes() > cfg.maxOut {
+		hasResult := runErr == nil && val != nil && !goja.IsUndefined(val) && !goja.IsNull(val)
+		reserve := truncatedStdoutFooterReserve(cfg.maxOutClamped, cfg.sessionID, sb.root, hasResult, sb.dryRun)
+		if maxBudget := maxOutByteLimit - reserve; cfg.maxOut > maxBudget {
+			sb.out.SetLimit(max(maxBudget, 512))
+		}
+	}
 	stdout, truncated, totalBytes, shownBytes, nextOffset, fullText := sb.out.Render()
 	outputId := ""
 	if truncated && fullText != "" {

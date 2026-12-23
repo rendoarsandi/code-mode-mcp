@@ -173,6 +173,12 @@ func (b *boundedBuffer) TotalBytes() int {
 	return b.totalBytes
 }
 
+func (b *boundedBuffer) SetLimit(limit int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.limit = limit
+}
+
 const omittedMaxScanBytes = 256 * 1024
 
 func summarizeOmittedContent(omitted string) (int, []string, int) {
@@ -437,7 +443,12 @@ func serveCachedOutput(req ExecRequest, cfg execConfig, canonicalRoot string, st
 			resolvedCwd:   canonicalRoot,
 		}
 	}
-	chunk := snapHeadPrefix(rest, cfg.maxOut)
+	chunkLimit := cfg.maxOut
+	reserve := truncatedStdoutFooterReserve(cfg.maxOutClamped, cfg.sessionID, canonicalRoot, false, false)
+	if maxBudget := maxOutByteLimit - reserve; chunkLimit > maxBudget {
+		chunkLimit = max(maxBudget, 512)
+	}
+	chunk := snapHeadPrefix(rest, chunkLimit)
 	return ExecResult{
 		Stdout:        chunk,
 		Truncated:     true,
