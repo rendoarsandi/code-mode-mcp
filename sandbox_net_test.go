@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"runtime"
 	"strconv"
@@ -594,6 +595,99 @@ func TestNetFetchBase64AllocationRegression(t *testing.T) {
 	}
 	if got := measureAllocPerFetch("/chunked"); got > 1_500_000 {
 		t.Fatalf("chunked 256 KiB base64 fetch allocated %d B/op, expected <= 1,500,000 B/op", got)
+	}
+}
+
+func TestIsBlockedIP(t *testing.T) {
+	if !isBlockedIP(netip.Addr{}) {
+		t.Fatal("expected invalid zero netip.Addr to be blocked")
+	}
+
+	blocked := []string{
+		"0.0.0.0",
+		"0.0.0.1",
+		"127.0.0.1",
+		"10.0.0.1",
+		"100.64.0.1",
+		"169.254.169.254",
+		"172.16.0.1",
+		"192.168.1.1",
+		"224.0.0.1",
+		"255.255.255.255",
+		"::",
+		"::1",
+		"::ffff:127.0.0.1",
+		"::ffff:0.0.0.1",
+		"::127.0.0.1",
+		"::ffff:0:127.0.0.1",
+		"64:ff9b::169.254.169.254",
+		"64:ff9b:1::10.0.0.1",
+		"2002:a9fe:a9fe::1",
+		"2001::1",
+		"2001:db8::1",
+		"fec0::1",
+		"fe80::1",
+		"fe80::1%eth0",
+		"2606:2800:220:1:248:1893:25c8:1946%eth0",
+		"100::1",
+		"fc00::1",
+		"ff02::1",
+	}
+	for _, raw := range blocked {
+		addr := netip.MustParseAddr(raw)
+		if !isBlockedIP(addr) {
+			t.Errorf("expected IP %s to be blocked", raw)
+		}
+	}
+
+	allowed := []string{
+		"93.184.216.34",
+		"1.1.1.1",
+		"2606:2800:220:1:248:1893:25c8:1946",
+		"2001:4860:4860::8888",
+	}
+	for _, raw := range allowed {
+		addr := netip.MustParseAddr(raw)
+		if isBlockedIP(addr) {
+			t.Errorf("expected public IP %s to be allowed", raw)
+		}
+	}
+}
+
+func TestNetFetchSSRFGuardBlocksSpecialAndTransitionPrefixes(t *testing.T) {
+	dir := t.TempDir()
+	hosts := []string{
+		"169.254.169.254",
+		"0.0.0.1",
+		"64:ff9b::169.254.169.254",
+		"64:ff9b:1::10.0.0.1",
+		"2002:a9fe:a9fe::1",
+		"::ffff:0:127.0.0.1",
+		"::127.0.0.1",
+		"2001::1",
+		"2001:db8::1",
+		"fec0::1",
+		"100::1",
+	}
+	prev := setGlobalNetPolicy(&netPolicy{
+		Enabled:    true,
+		AllowHosts: hosts,
+	})
+	defer setGlobalNetPolicy(prev)
+
+	for _, host := range hosts {
+		target := "http://" + host + "/"
+		if strings.Contains(host, ":") {
+			target = "http://[" + host + "]/"
+		}
+		res := runCodeExec(ExecRequest{
+			ReadOnly: true,
+			Cwd:      dir,
+			Code:     fmt.Sprintf(`net.fetch(%q, { timeoutMs: 250 })`, target),
+		})
+		if !strings.Contains(res.Error, "SSRF guard") {
+			t.Errorf("expected SSRF guard error for %s, got err=%q res=%#v", target, res.Error, res.Result)
+		}
 	}
 }
 
