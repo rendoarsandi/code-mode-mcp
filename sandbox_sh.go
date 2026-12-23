@@ -111,13 +111,16 @@ func bindShellAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allow
 		},
 		"wait": func(call goja.FunctionCall) goja.Value {
 			sb := requireShellAccess(vm, getSB, "sh.wait")
+			const sig = "sh.wait(jobId, waitMs?)"
 			if len(call.Arguments) < 1 {
-				panic(vm.NewTypeError("sh.wait(jobId, waitMs?) requires jobId"))
+				panic(vm.NewTypeError(sig + " requires jobId"))
 			}
-			id := int(call.Arguments[0].ToInteger())
+			id := requireJSPosInt(vm, call.Arguments[0], sig, "jobId")
 			waitMs := 5000
-			if len(call.Arguments) >= 2 && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
-				waitMs = int(call.Arguments[1].ToInteger())
+			if len(call.Arguments) >= 2 {
+				if n, ok := optJSNonNegInt(vm, call.Arguments[1], sig, "waitMs"); ok {
+					waitMs = n
+				}
 			}
 			sb.shellExecuted = true
 			res, err := globalJobs.Wait(sb.ctx, id, waitMs)
@@ -129,10 +132,11 @@ func bindShellAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allow
 		},
 		"kill": func(call goja.FunctionCall) goja.Value {
 			sb := requireShellAccess(vm, getSB, "sh.kill")
+			const sig = "sh.kill(jobId)"
 			if len(call.Arguments) < 1 {
-				panic(vm.NewTypeError("sh.kill(jobId) requires jobId"))
+				panic(vm.NewTypeError(sig + " requires jobId"))
 			}
-			id := int(call.Arguments[0].ToInteger())
+			id := requireJSPosInt(vm, call.Arguments[0], sig, "jobId")
 			sb.shellExecuted = true
 			res, err := globalJobs.Kill(id)
 			sb.invalidateCommittedData()

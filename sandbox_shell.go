@@ -170,10 +170,10 @@ func parseShellCheckOpts(vm *goja.Runtime, optsVal goja.Value, label string, all
 		if n, ok := o.optPosInt("maxMatches"); ok {
 			opts.maxMatches = n
 		}
-		if n, ok := o.optInt("tailLines"); ok && n >= 0 {
+		if n, ok := o.optIntStrict(vm, "tailLines", label); ok && n >= 0 {
 			opts.tailLines = n
 		}
-		if n, ok := o.optInt("contextLines"); ok && n >= 0 {
+		if n, ok := o.optIntStrict(vm, "contextLines", label); ok && n >= 0 {
 			opts.contextLines = n
 		}
 		if s, ok := o.optString("stdin"); ok {

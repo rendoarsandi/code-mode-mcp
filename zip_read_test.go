@@ -16,12 +16,12 @@ import (
 	"time"
 )
 
-func referenceZipReadLineSlice(text string, startLine, endLine int) string {
+func referenceZipReadLineSlice(text string, startLine, endLine int, hasEnd bool) string {
 	lines := strings.Split(text, "\n")
 	if startLine < 1 {
 		startLine = 1
 	}
-	if endLine <= 0 || endLine > len(lines) {
+	if !hasEnd || endLine > len(lines) {
 		endLine = len(lines)
 	}
 	if startLine > endLine {
@@ -111,29 +111,31 @@ func TestZipReadLineRangeParityWithStringsSplit(t *testing.T) {
 		name   string
 		start  int
 		end    int
+		hasEnd bool
 		jsArgs string
 	}
 	ranges := []rangeCase{
-		{name: "first_line", start: 1, end: 1, jsArgs: ", 1, 1"},
-		{name: "lines_1_2", start: 1, end: 2, jsArgs: ", 1, 2"},
-		{name: "lines_2_3", start: 2, end: 3, jsArgs: ", 2, 3"},
-		{name: "lines_2_4", start: 2, end: 4, jsArgs: ", 2, 4"},
-		{name: "from_2_eof", start: 2, end: 0, jsArgs: ", 2"},
-		{name: "end_zero_eof", start: 2, end: 0, jsArgs: ", 2, 0"},
-		{name: "end_neg_eof", start: 2, end: -5, jsArgs: ", 2, -5"},
-		{name: "start_neg_clamped", start: -5, end: 2, jsArgs: ", -5, 2"},
-		{name: "start_zero_clamped", start: 0, end: 100, jsArgs: ", 0, 100"},
-		{name: "past_eof", start: 10, end: 20, jsArgs: ", 10, 20"},
-		{name: "inverted_3_2", start: 3, end: 2, jsArgs: ", 3, 2"},
-		{name: "opts_obj", start: 1, end: 2, jsArgs: ", { startLine: 1, endLine: 2, encoding: 'utf-8' }"},
-		{name: "opts_end_zero", start: 2, end: 0, jsArgs: ", { startLine: 2, endLine: 0 }"},
-		{name: "opts_inverted", start: 4, end: 2, jsArgs: ", { startLine: 4, endLine: 2 }"},
+		{name: "first_line", start: 1, end: 1, hasEnd: true, jsArgs: ", 1, 1"},
+		{name: "lines_1_2", start: 1, end: 2, hasEnd: true, jsArgs: ", 1, 2"},
+		{name: "lines_2_3", start: 2, end: 3, hasEnd: true, jsArgs: ", 2, 3"},
+		{name: "lines_2_4", start: 2, end: 4, hasEnd: true, jsArgs: ", 2, 4"},
+		{name: "from_2_eof", start: 2, hasEnd: false, jsArgs: ", 2"},
+		{name: "from_2_null_eof", start: 2, hasEnd: false, jsArgs: ", 2, null"},
+		{name: "end_zero_empty", start: 2, end: 0, hasEnd: true, jsArgs: ", 2, 0"},
+		{name: "end_neg_empty", start: 2, end: -5, hasEnd: true, jsArgs: ", 2, -5"},
+		{name: "start_neg_clamped", start: -5, end: 2, hasEnd: true, jsArgs: ", -5, 2"},
+		{name: "start_zero_clamped", start: 0, end: 100, hasEnd: true, jsArgs: ", 0, 100"},
+		{name: "past_eof", start: 10, end: 20, hasEnd: true, jsArgs: ", 10, 20"},
+		{name: "inverted_3_2", start: 3, end: 2, hasEnd: true, jsArgs: ", 3, 2"},
+		{name: "opts_obj", start: 1, end: 2, hasEnd: true, jsArgs: ", { startLine: 1, endLine: 2, encoding: 'utf-8' }"},
+		{name: "opts_end_zero", start: 2, end: 0, hasEnd: true, jsArgs: ", { startLine: 2, endLine: 0 }"},
+		{name: "opts_inverted", start: 4, end: 2, hasEnd: true, jsArgs: ", { startLine: 4, endLine: 2 }"},
 	}
 
 	for _, fx := range fixtures {
 		t.Run(fx.name, func(t *testing.T) {
 			for _, rc := range ranges {
-				want := referenceZipReadLineSlice(fx.content, rc.start, rc.end)
+				want := referenceZipReadLineSlice(fx.content, rc.start, rc.end, rc.hasEnd)
 				res := runCodeExec(ExecRequest{
 					Cwd:      ws,
 					ReadOnly: true,
@@ -773,8 +775,8 @@ func TestZipReadNullUndefinedAndZeroOptions(t *testing.T) {
 	if m["zeroStart"] != "line1\nline2" {
 		t.Fatalf("zeroStart mismatch: got %q", m["zeroStart"])
 	}
-	if m["onlyEndZero"] != "line1\nline2\nline3" {
-		t.Fatalf("onlyEndZero mismatch: got %q", m["onlyEndZero"])
+	if m["onlyEndZero"] != "" {
+		t.Fatalf("onlyEndZero mismatch: got %q, want empty string", m["onlyEndZero"])
 	}
 }
 
