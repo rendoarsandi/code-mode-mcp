@@ -136,6 +136,7 @@ type sandbox struct {
 	scratch                    *scratchConsole
 	zipCache                   *zipArchiveCache
 	zipVerified                map[string]bool
+	zipHeld                    []*cachedZipArchive
 	dirCache                   safepath.CanonicalDirCache
 	resolveHook                func()
 	sessionID                  string
@@ -634,13 +635,12 @@ func runCodeExec(req ExecRequest) ExecResult {
 
 	sb := newExecSandbox(req, cfg, absRoot, configuredRoot, pinnedRoot, ctx, scratch, sess)
 	defer sb.cleanupTmpDir()
-	if sess == nil {
-		defer sb.closeZipCache()
-	}
+	defer sb.releaseZipArchives()
 	defer func() {
 		if sb.allowShell && (sb.shellExecuted || globalJobs.HasRunningJobs()) {
 			sb.invalidateGlobalWorkspaceCommonDirCache()
 			sb.invalidateGlobalGitValidationCache()
+			sb.invalidateGlobalZipCache()
 		}
 	}()
 

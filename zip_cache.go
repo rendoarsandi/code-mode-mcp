@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	maxCachedZipArchives = 8
-	maxZipVerifyDirBytes = 2 * 1024 * 1024
+	maxCachedZipArchives   = 8
+	maxZipVerifyDirBytes   = 2 * 1024 * 1024
+	defaultZipCacheIdleTTL = 5 * time.Minute
 )
 
 func openZipReader(abs string) (*zip.Reader, *os.File, os.FileInfo, error) {
@@ -41,11 +42,54 @@ type cachedZipArchive struct {
 	cdOffset     int64
 	cdCRC        uint32
 	cdVerifiable bool
+	lastUsed     time.Time
 
+	refMu   sync.Mutex
+	refs    int
+	evicted bool
+
+	indexMu    sync.Mutex
+	lookups    int
 	indexed    bool
 	hasNonNorm bool
 	exact      map[string]*zip.File
 	norm       map[string]*zip.File
+}
+
+func (c *cachedZipArchive) acquire() {
+	c.refMu.Lock()
+	c.refs++
+	c.refMu.Unlock()
+}
+
+func (c *cachedZipArchive) release() {
+	c.refMu.Lock()
+	if c.refs > 0 {
+		c.refs--
+	}
+	var f *os.File
+	if c.refs == 0 && c.evicted && c.file != nil {
+		f = c.file
+		c.file = nil
+	}
+	c.refMu.Unlock()
+	if f != nil {
+		_ = f.Close()
+	}
+}
+
+func (c *cachedZipArchive) markEvicted() {
+	c.refMu.Lock()
+	c.evicted = true
+	var f *os.File
+	if c.refs == 0 && c.file != nil {
+		f = c.file
+		c.file = nil
+	}
+	c.refMu.Unlock()
+	if f != nil {
+		_ = f.Close()
+	}
 }
 
 func findZipEOCDInSlice(buf []byte, bufStart int64) (cdOffset, cdSize, eocdOffset int64, ok bool) {
@@ -197,7 +241,25 @@ func normalizeZipEntryName(name string) string {
 	return filepath.ToSlash(strings.TrimPrefix(strings.TrimPrefix(name, "./"), "/"))
 }
 
-func (c *cachedZipArchive) ensureIndex() {
+func linearFindZipEntry(files []*zip.File, entry string) (match *zip.File, sawNonNorm bool) {
+	var normMatch *zip.File
+	q := normalizeZipEntryName(entry)
+	for _, f := range files {
+		fn := normalizeZipEntryName(f.Name)
+		if !sawNonNorm && fn != f.Name {
+			sawNonNorm = true
+		}
+		if f.Name == entry {
+			return f, sawNonNorm
+		}
+		if normMatch == nil && fn == q {
+			normMatch = f
+		}
+	}
+	return normMatch, sawNonNorm
+}
+
+func (c *cachedZipArchive) ensureIndexLocked() {
 	if c.indexed {
 		return
 	}
@@ -214,7 +276,7 @@ func (c *cachedZipArchive) ensureIndex() {
 	c.indexed = true
 }
 
-func (c *cachedZipArchive) ensureNormIndex() {
+func (c *cachedZipArchive) ensureNormIndexLocked() {
 	c.norm = make(map[string]*zip.File, len(c.reader.File))
 	for _, f := range c.reader.File {
 		fn := normalizeZipEntryName(f.Name)
@@ -225,7 +287,21 @@ func (c *cachedZipArchive) ensureNormIndex() {
 }
 
 func (c *cachedZipArchive) findEntry(entry string) *zip.File {
-	c.ensureIndex()
+	c.indexMu.Lock()
+	defer c.indexMu.Unlock()
+
+	if !c.indexed {
+		if c.lookups == 0 {
+			c.lookups = 1
+			match, sawNonNorm := linearFindZipEntry(c.reader.File, entry)
+			if sawNonNorm {
+				c.hasNonNorm = true
+			}
+			return match
+		}
+		c.ensureIndexLocked()
+	}
+
 	if f, ok := c.exact[entry]; ok {
 		return f
 	}
@@ -237,27 +313,44 @@ func (c *cachedZipArchive) findEntry(entry string) *zip.File {
 		return c.exact[q]
 	}
 	if c.norm == nil {
-		c.ensureNormIndex()
+		c.ensureNormIndexLocked()
 	}
 	return c.norm[q]
 }
 
 type zipArchiveCache struct {
+	mu      sync.Mutex
 	maxOpen int
+	idleTTL time.Duration
+	now     func() time.Time
 	entries []*cachedZipArchive // ordered LRU (index 0) -> MRU (last index)
 }
 
+var globalZipArchiveCache = newGlobalZipArchiveCache(maxCachedZipArchives, defaultZipCacheIdleTTL)
+
 func newZipArchiveCache(maxOpen int) *zipArchiveCache {
+	return newGlobalZipArchiveCache(maxOpen, 0)
+}
+
+func newGlobalZipArchiveCache(maxOpen int, idleTTL time.Duration) *zipArchiveCache {
 	if maxOpen <= 0 {
 		maxOpen = maxCachedZipArchives
 	}
 	return &zipArchiveCache{
 		maxOpen: maxOpen,
+		idleTTL: idleTTL,
 		entries: make([]*cachedZipArchive, 0, maxOpen),
 	}
 }
 
-func (c *zipArchiveCache) indexOf(abs string) int {
+func (c *zipArchiveCache) nowTime() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *zipArchiveCache) indexOfLocked(abs string) int {
 	for i, e := range c.entries {
 		if e.abs == abs {
 			return i
@@ -266,7 +359,16 @@ func (c *zipArchiveCache) indexOf(abs string) int {
 	return -1
 }
 
-func (c *zipArchiveCache) promoteToMRU(idx int) *cachedZipArchive {
+func (c *zipArchiveCache) indexOfEntryLocked(target *cachedZipArchive) int {
+	for i, e := range c.entries {
+		if e == target {
+			return i
+		}
+	}
+	return -1
+}
+
+func (c *zipArchiveCache) promoteToMRULocked(idx int) *cachedZipArchive {
 	e := c.entries[idx]
 	last := len(c.entries) - 1
 	if idx != last {
@@ -276,44 +378,100 @@ func (c *zipArchiveCache) promoteToMRU(idx int) *cachedZipArchive {
 	return e
 }
 
-func (c *zipArchiveCache) removeAt(idx int) {
+func (c *zipArchiveCache) removeAtLocked(idx int) {
 	e := c.entries[idx]
-	if e.file != nil {
-		_ = e.file.Close()
-		e.file = nil
-	}
 	copy(c.entries[idx:], c.entries[idx+1:])
 	c.entries[len(c.entries)-1] = nil
 	c.entries = c.entries[:len(c.entries)-1]
+	if e != nil {
+		e.markEvicted()
+	}
+}
+
+func (c *zipArchiveCache) pruneExpiredLocked(now time.Time) {
+	if c.idleTTL <= 0 || len(c.entries) == 0 {
+		return
+	}
+	for i := 0; i < len(c.entries); {
+		e := c.entries[i]
+		if !e.lastUsed.IsZero() && now.Sub(e.lastUsed) >= c.idleTTL {
+			c.removeAtLocked(i)
+			continue
+		}
+		i++
+	}
+}
+
+func isCachedZipFresh(e *cachedZipArchive, abs string) bool {
+	info, err := os.Lstat(abs)
+	fresh := err == nil &&
+		info.Mode().IsRegular() &&
+		os.SameFile(e.info, info) &&
+		info.Size() == e.size &&
+		info.ModTime().Equal(e.modTime) &&
+		e.cdVerifiable
+	if !fresh {
+		return false
+	}
+	crc, ok := crc32FileRange(e.file, e.cdOffset, e.size-e.cdOffset)
+	return ok && crc == e.cdCRC
 }
 
 func (c *zipArchiveCache) get(abs string, verifyDisk bool) (*cachedZipArchive, error) {
-	if idx := c.indexOf(abs); idx >= 0 {
-		e := c.entries[idx]
-		if verifyDisk {
-			info, err := os.Lstat(abs)
-			fresh := err == nil &&
-				info.Mode().IsRegular() &&
-				os.SameFile(e.info, info) &&
-				info.Size() == e.size &&
-				info.ModTime().Equal(e.modTime) &&
-				e.cdVerifiable
-			if fresh {
-				crc, ok := crc32FileRange(e.file, e.cdOffset, e.size-e.cdOffset)
-				fresh = ok && crc == e.cdCRC
-			}
-			if !fresh {
-				c.removeAt(idx)
-			} else {
-				return c.promoteToMRU(idx), nil
-			}
-		} else {
-			return c.promoteToMRU(idx), nil
-		}
-	}
+	return c.getOrAcquire(abs, verifyDisk, false)
+}
 
-	if len(c.entries) >= c.maxOpen {
-		c.removeAt(0)
+func (c *zipArchiveCache) acquire(abs string, verifyDisk bool) (*cachedZipArchive, error) {
+	return c.getOrAcquire(abs, verifyDisk, true)
+}
+
+func (c *zipArchiveCache) getOrAcquire(abs string, verifyDisk bool, refCounted bool) (*cachedZipArchive, error) {
+	now := c.nowTime()
+
+	c.mu.Lock()
+	c.pruneExpiredLocked(now)
+	if idx := c.indexOfLocked(abs); idx >= 0 {
+		e := c.entries[idx]
+		if !verifyDisk {
+			e.lastUsed = now
+			if refCounted {
+				e.acquire()
+			}
+			c.promoteToMRULocked(idx)
+			c.mu.Unlock()
+			return e, nil
+		}
+		// Hold a reference while verifying disk freshness outside c.mu so
+		// concurrent eviction cannot close e.file mid-read.
+		e.acquire()
+		c.mu.Unlock()
+
+		if isCachedZipFresh(e, abs) {
+			verifyNow := c.nowTime()
+			c.mu.Lock()
+			if curIdx := c.indexOfEntryLocked(e); curIdx >= 0 {
+				e.lastUsed = verifyNow
+				c.promoteToMRULocked(curIdx)
+				if !refCounted {
+					e.release()
+				}
+				c.mu.Unlock()
+				return e, nil
+			}
+			c.mu.Unlock()
+			// Entry was concurrently evicted while we were verifying; release
+			// our temporary ref and fall through to open fresh.
+			e.release()
+		} else {
+			c.mu.Lock()
+			if curIdx := c.indexOfEntryLocked(e); curIdx >= 0 {
+				c.removeAtLocked(curIdx)
+			}
+			c.mu.Unlock()
+			e.release()
+		}
+	} else {
+		c.mu.Unlock()
 	}
 
 	zr, f, info, err := openZipReader(abs)
@@ -321,6 +479,7 @@ func (c *zipArchiveCache) get(abs string, verifyDisk bool) (*cachedZipArchive, e
 		return nil, err
 	}
 	cdOffset, cdCRC, cdVerifiable := computeZipDirFingerprint(f, info.Size())
+	openNow := c.nowTime()
 	entry := &cachedZipArchive{
 		abs:          abs,
 		reader:       zr,
@@ -331,59 +490,165 @@ func (c *zipArchiveCache) get(abs string, verifyDisk bool) (*cachedZipArchive, e
 		cdOffset:     cdOffset,
 		cdCRC:        cdCRC,
 		cdVerifiable: cdVerifiable,
+		lastUsed:     openNow,
+	}
+	if refCounted {
+		entry.refs = 1
+	}
+
+	c.mu.Lock()
+	c.pruneExpiredLocked(openNow)
+	if idx := c.indexOfLocked(abs); idx >= 0 {
+		c.removeAtLocked(idx)
+	}
+	for len(c.entries) >= c.maxOpen {
+		c.removeAtLocked(0)
 	}
 	c.entries = append(c.entries, entry)
+	c.mu.Unlock()
 	return entry, nil
 }
 
 func (c *zipArchiveCache) invalidatePath(abs string) {
-	if idx := c.indexOf(abs); idx >= 0 {
-		c.removeAt(idx)
+	if abs == "" {
+		return
 	}
+	cleanAbs := filepath.Clean(abs)
+	c.mu.Lock()
+	if idx := c.indexOfLocked(cleanAbs); idx >= 0 {
+		c.removeAtLocked(idx)
+	} else if cleanAbs != abs {
+		if idx := c.indexOfLocked(abs); idx >= 0 {
+			c.removeAtLocked(idx)
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *zipArchiveCache) invalidateRoot(root string) {
+	if root == "" {
+		return
+	}
+	cleanRoot := filepath.Clean(root)
+	c.mu.Lock()
+	for i := 0; i < len(c.entries); {
+		if safepath.IsWithinRoot(cleanRoot, c.entries[i].abs) {
+			c.removeAtLocked(i)
+			continue
+		}
+		i++
+	}
+	c.mu.Unlock()
 }
 
 func (c *zipArchiveCache) closeAll() {
+	c.mu.Lock()
 	for i, e := range c.entries {
-		if e != nil && e.file != nil {
-			_ = e.file.Close()
-			e.file = nil
-		}
 		c.entries[i] = nil
+		if e != nil {
+			e.markEvicted()
+		}
 	}
 	c.entries = c.entries[:0]
+	c.mu.Unlock()
+}
+
+func (s *sandbox) findHeldZipArchive(abs string) *cachedZipArchive {
+	for _, za := range s.zipHeld {
+		if za.abs == abs {
+			return za
+		}
+	}
+	return nil
+}
+
+func (s *sandbox) releaseHeldZipArchive(abs string) {
+	for i, za := range s.zipHeld {
+		if za.abs == abs {
+			last := len(s.zipHeld) - 1
+			s.zipHeld[i] = s.zipHeld[last]
+			s.zipHeld[last] = nil
+			s.zipHeld = s.zipHeld[:last]
+			za.release()
+			return
+		}
+	}
+}
+
+func (s *sandbox) releaseZipArchives() {
+	for i, za := range s.zipHeld {
+		s.zipHeld[i] = nil
+		if za != nil {
+			za.release()
+		}
+	}
+	s.zipHeld = s.zipHeld[:0]
 }
 
 func (s *sandbox) getZipArchive(abs string) (*cachedZipArchive, error) {
-	if s.zipCache == nil {
-		s.zipCache = newZipArchiveCache(maxCachedZipArchives)
-		if s.session != nil {
+	canTrustIntraTurn := !s.committedDataDisabled && !globalJobs.HasRunningJobs()
+	if s.session != nil || s.zipCache != nil {
+		if s.zipCache == nil {
+			s.zipCache = newZipArchiveCache(maxCachedZipArchives)
 			s.session.zipCache = s.zipCache
 		}
+		verifyDisk := !canTrustIntraTurn || !s.zipVerified[abs]
+		za, err := s.zipCache.get(abs, verifyDisk)
+		if err != nil {
+			return nil, err
+		}
+		if canTrustIntraTurn && !s.zipVerified[abs] {
+			if s.zipVerified == nil {
+				s.zipVerified = make(map[string]bool)
+			}
+			s.zipVerified[abs] = true
+		}
+		return za, nil
 	}
-	verifyDisk := !s.readOnly || !s.zipVerified[abs]
-	za, err := s.zipCache.get(abs, verifyDisk)
+
+	// Stateless turn: acquire a refcounted handle from globalZipArchiveCache.
+	if canTrustIntraTurn {
+		if za := s.findHeldZipArchive(abs); za != nil {
+			return za, nil
+		}
+	} else {
+		s.releaseHeldZipArchive(abs)
+	}
+	za, err := globalZipArchiveCache.acquire(abs, true)
 	if err != nil {
 		return nil, err
 	}
-	if s.readOnly && !s.zipVerified[abs] {
-		if s.zipVerified == nil {
-			s.zipVerified = make(map[string]bool)
-		}
-		s.zipVerified[abs] = true
-	}
+	s.zipHeld = append(s.zipHeld, za)
 	return za, nil
 }
 
 func (s *sandbox) invalidateZipCachePath(abs string) {
 	delete(s.zipVerified, abs)
+	s.releaseHeldZipArchive(abs)
 	if s.zipCache != nil {
 		s.zipCache.invalidatePath(abs)
+	}
+	globalZipArchiveCache.invalidatePath(abs)
+}
+
+func (s *sandbox) invalidateGlobalZipCache() {
+	if s.realRoot == "" && s.root == "" {
+		globalZipArchiveCache.closeAll()
+		return
+	}
+	if s.realRoot != "" {
+		globalZipArchiveCache.invalidateRoot(s.realRoot)
+	}
+	if s.root != "" && s.root != s.realRoot {
+		globalZipArchiveCache.invalidateRoot(s.root)
 	}
 }
 
 func (s *sandbox) closeZipCache() {
 	clear(s.zipVerified)
+	s.releaseZipArchives()
 	if s.zipCache != nil {
 		s.zipCache.closeAll()
 	}
+	s.invalidateGlobalZipCache()
 }

@@ -4,9 +4,12 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 )
 
 func writeTempBytes(t *testing.T, name string, data []byte) (*os.File, int64) {
@@ -312,4 +315,257 @@ func TestResolveZip64EOCD(t *testing.T) {
 			t.Fatalf("expected cdOffU > size to fail")
 		}
 	})
+}
+
+func TestGlobalZipCacheStatelessReuseAndSameSizeOverwrite(t *testing.T) {
+	ws := t.TempDir()
+	zipPath := filepath.Join(ws, "stateless.zip")
+	writeTestZip(t, zipPath, []zipTestEntry{
+		{name: "pkg/ver.txt", data: []byte("turn-1\n")},
+	})
+	realPath, err := filepath.EvalSymlinks(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		globalZipArchiveCache.invalidatePath(realPath)
+	})
+
+	lookupGlobal := func() (*cachedZipArchive, *os.File) {
+		globalZipArchiveCache.mu.Lock()
+		defer globalZipArchiveCache.mu.Unlock()
+		idx := globalZipArchiveCache.indexOfLocked(realPath)
+		if idx < 0 {
+			return nil, nil
+		}
+		e := globalZipArchiveCache.entries[idx]
+		return e, e.file
+	}
+
+	// Stateless turn 1 opens and caches the archive in globalZipArchiveCache.
+	res1 := runCodeExec(ExecRequest{
+		Cwd:      ws,
+		ReadOnly: true,
+		Code:     `zip.read("stateless.zip", "pkg/ver.txt", 1, 1)`,
+	})
+	if res1.Error != "" || res1.Result != "turn-1" {
+		t.Fatalf("turn 1: got result=%v err=%q, want turn-1", res1.Result, res1.Error)
+	}
+
+	entry1, file1 := lookupGlobal()
+	if entry1 == nil || file1 == nil {
+		t.Fatalf("expected archive to be cached in globalZipArchiveCache after stateless turn 1")
+	}
+
+	// Stateless turn 2 on unchanged archive must reuse the exact same *cachedZipArchive and *os.File.
+	res2 := runCodeExec(ExecRequest{
+		Cwd:      ws,
+		ReadOnly: true,
+		Code:     `zip.read("stateless.zip", "pkg/ver.txt", 1, 1)`,
+	})
+	if res2.Error != "" || res2.Result != "turn-1" {
+		t.Fatalf("turn 2: got result=%v err=%q, want turn-1", res2.Result, res2.Error)
+	}
+
+	entry2, file2 := lookupGlobal()
+	if entry2 != entry1 || file2 != file1 {
+		t.Fatalf("expected stateless turn 2 to reuse cached archive (entry1=%p entry2=%p)", entry1, entry2)
+	}
+	if _, err := file1.Stat(); err != nil {
+		t.Fatalf("expected reused file handle to remain open, got err=%v", err)
+	}
+
+	// Overwrite archive in place with the exact same byte size.
+	writeTestZip(t, zipPath, []zipTestEntry{
+		{name: "pkg/ver.txt", data: []byte("turn-2\n")},
+	})
+
+	// Stateless turn 3 must detect the modified Central Directory CRC-32, close file1, reopen, and return turn-2.
+	res3 := runCodeExec(ExecRequest{
+		Cwd:      ws,
+		ReadOnly: true,
+		Code:     `zip.read("stateless.zip", "pkg/ver.txt", 1, 1)`,
+	})
+	if res3.Error != "" || res3.Result != "turn-2" {
+		t.Fatalf("turn 3: got result=%v err=%q, want turn-2", res3.Result, res3.Error)
+	}
+	if _, err := file1.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("expected invalidated handle file1 to be closed, got err=%v", err)
+	}
+	entry3, _ := lookupGlobal()
+	if entry3 == nil || entry3 == entry1 {
+		t.Fatalf("expected new *cachedZipArchive after same-size in-place overwrite")
+	}
+}
+
+func TestZipCacheDeferredFindEntryIndex(t *testing.T) {
+	ws := t.TempDir()
+	zipPath := filepath.Join(ws, "deferred.zip")
+	writeTestZip(t, zipPath, []zipTestEntry{
+		{name: "a.txt", data: []byte("alpha")},
+		{name: "b.txt", data: []byte("beta")},
+		{name: "c.txt", data: []byte("gamma")},
+	})
+
+	cache := newZipArchiveCache(4)
+	defer cache.closeAll()
+
+	za, err := cache.get(zipPath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// First lookup must scan linearly without allocating the exact map.
+	got1 := za.findEntry("b.txt")
+	if got1 == nil || got1.Name != "b.txt" {
+		t.Fatalf("first findEntry(\"b.txt\") = %v, want b.txt", got1)
+	}
+	if za.indexed || za.exact != nil {
+		t.Fatalf("expected first findEntry not to build exact index (indexed=%v exact=%v)", za.indexed, za.exact != nil)
+	}
+
+	// Second lookup builds the exact index map.
+	got2 := za.findEntry("c.txt")
+	if got2 == nil || got2.Name != "c.txt" {
+		t.Fatalf("second findEntry(\"c.txt\") = %v, want c.txt", got2)
+	}
+	if !za.indexed || za.exact == nil {
+		t.Fatalf("expected second findEntry to build exact index (indexed=%v exact=%v)", za.indexed, za.exact != nil)
+	}
+}
+
+func TestZipCacheRefCountSurvivesEvictionUntilRelease(t *testing.T) {
+	ws := t.TempDir()
+	zipPath := filepath.Join(ws, "concurrent.zip")
+	writeTestZip(t, zipPath, []zipTestEntry{
+		{name: "a.txt", data: []byte("hello-refcount\n")},
+		{name: "b.txt", data: []byte("world-refcount\n")},
+	})
+
+	cache := newGlobalZipArchiveCache(2, time.Minute)
+	defer cache.closeAll()
+
+	za, err := cache.acquire(zipPath, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	heldFile := za.file
+
+	// Invalidate while a borrower still holds a reference: file must remain open.
+	cache.invalidatePath(zipPath)
+	if _, err := heldFile.Stat(); err != nil {
+		t.Fatalf("expected file to stay open while referenced, got err=%v", err)
+	}
+
+	// Concurrent reads and findEntry calls on the held handle must succeed race-free.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		za.acquire()
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			defer za.release()
+			name := "a.txt"
+			if idx%2 == 1 {
+				name = "b.txt"
+			}
+			f := za.findEntry(name)
+			if f == nil {
+				t.Errorf("missing entry %s", name)
+				return
+			}
+			data, _, exceeded, err := readZipFileLimited(f, defaultZipMaxReadBytes)
+			if err != nil || exceeded || len(data) == 0 {
+				t.Errorf("read %s failed: len=%d exceeded=%v err=%v", name, len(data), exceeded, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// File must still remain open until the original borrower releases.
+	if _, err := heldFile.Stat(); err != nil {
+		t.Fatalf("expected file to stay open before final release, got err=%v", err)
+	}
+	za.release()
+	if _, err := heldFile.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("expected evicted file to close after final release, got err=%v", err)
+	}
+}
+
+func TestZipCacheIdleTTLExpiration(t *testing.T) {
+	ws := t.TempDir()
+	zipPath := filepath.Join(ws, "ttl.zip")
+	writeTestZip(t, zipPath, []zipTestEntry{
+		{name: "a.txt", data: []byte("ttl-data")},
+	})
+
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	cache := newGlobalZipArchiveCache(4, 10*time.Second)
+	cache.now = func() time.Time { return now }
+	defer cache.closeAll()
+
+	za1, err := cache.acquire(zipPath, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file1 := za1.file
+	za1.release()
+
+	// Advance past idleTTL; next acquire must evict & close file1 and reopen fresh.
+	now = now.Add(15 * time.Second)
+	za2, err := cache.acquire(zipPath, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer za2.release()
+
+	if za2 == za1 {
+		t.Fatalf("expected expired archive to be evicted and reopened")
+	}
+	if _, err := file1.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("expected expired handle file1 to be closed, got err=%v", err)
+	}
+}
+
+func TestGlobalZipCacheInvalidatedOnShellTurnExit(t *testing.T) {
+	ws := t.TempDir()
+	zipPath := filepath.Join(ws, "shell_inv.zip")
+	writeTestZip(t, zipPath, []zipTestEntry{
+		{name: "ver.txt", data: []byte("v1\n")},
+	})
+	realPath, err := filepath.EvalSymlinks(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		globalZipArchiveCache.invalidatePath(realPath)
+	})
+
+	// Prime globalZipArchiveCache in a stateless read-only turn.
+	res1 := runCodeExec(ExecRequest{
+		Cwd:      ws,
+		ReadOnly: true,
+		Code:     `zip.read("shell_inv.zip", "ver.txt", 1, 1)`,
+	})
+	if res1.Error != "" || res1.Result != "v1" {
+		t.Fatalf("prime turn failed: res=%v err=%q", res1.Result, res1.Error)
+	}
+
+	// Execute a shell command in the same workspace; exit cleanup must evict workspace entries.
+	allowShell := true
+	res2 := runCodeExec(ExecRequest{
+		Cwd:        ws,
+		AllowShell: &allowShell,
+		Code:       `sh.run("true").ok`,
+	})
+	if res2.Error != "" || res2.Result != true {
+		t.Fatalf("shell turn failed: res=%v err=%q", res2.Result, res2.Error)
+	}
+
+	globalZipArchiveCache.mu.Lock()
+	idx := globalZipArchiveCache.indexOfLocked(realPath)
+	globalZipArchiveCache.mu.Unlock()
+	if idx >= 0 {
+		t.Fatalf("expected shell-executed turn to invalidate workspace entry in globalZipArchiveCache")
+	}
 }
