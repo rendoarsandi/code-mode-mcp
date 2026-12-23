@@ -511,19 +511,6 @@ func myersBuildResult[T int32 | int](a, midA, midB []string, prefix, aEnd, found
 	return res
 }
 
-// diffStats returns exact added and removed line counts across all hunks.
-func diffStats(oldText, newText string) (added, removed int) {
-	if oldText == newText {
-		return 0, 0
-	}
-	oldBuf, oldLines := splitLinesPooled(oldText)
-	defer putDiffLinesBuf(oldBuf)
-	newBuf, newLines := splitLinesPooled(newText)
-	defer putDiffLinesBuf(newBuf)
-	res := myersLineDiffWithLimit(oldLines, newLines, 0)
-	return res.added, res.removed
-}
-
 // formatDiffStat formats precomputed line counts as a one-line summary like "src/app.js (+2/-1 lines)".
 func formatDiffStat(path string, added, removed int) string {
 	if added == 0 && removed == 0 {
