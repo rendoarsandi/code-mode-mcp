@@ -60,8 +60,12 @@ func (s *sandbox) invalidateDirCachePath(path string) {
 func (s *sandbox) invalidateCommittedData() {
 	s.committedData = nil
 	s.commonDirEntriesDiskCache = nil
+	s.gitDirHeadDiskCache = nil
+	s.lastGitDirProbePath = ""
+	s.lastGitDirProbe = gitDirProbeLookup{}
 	s.gitValidationCache = nil
 	s.invalidateGlobalGitValidationCache()
+	s.invalidateGlobalGitDirProbeCache()
 	s.closeZipCache()
 	s.dirCache.Clear()
 }
@@ -70,9 +74,13 @@ func (s *sandbox) disableCommittedData() {
 	s.committedDataDisabled = true
 	s.committedData = nil
 	s.commonDirEntriesDiskCache = nil
+	s.gitDirHeadDiskCache = nil
+	s.lastGitDirProbePath = ""
+	s.lastGitDirProbe = gitDirProbeLookup{}
 	s.gitValidationCacheDisabled = true
 	s.gitValidationCache = nil
 	s.invalidateGlobalGitValidationCache()
+	s.invalidateGlobalGitDirProbeCache()
 	s.closeZipCache()
 	s.dirCache.Disable()
 }
@@ -319,8 +327,12 @@ func (s *sandbox) revertAll() (int, error) {
 	s.committedCommonDirs = nil
 	s.commonDirDiskCache = nil
 	s.commonDirEntriesDiskCache = nil
+	s.gitDirHeadDiskCache = nil
+	s.lastGitDirProbePath = ""
+	s.lastGitDirProbe = gitDirProbeLookup{}
 	s.workspaceCommonDirs = nil
 	s.invalidateGlobalWorkspaceCommonDirCache()
+	s.invalidateGlobalGitDirProbeCache()
 	s.originals = make(map[string]origFileSnap)
 	s.originalOrder = nil
 	s.absByRel = make(map[string]string)

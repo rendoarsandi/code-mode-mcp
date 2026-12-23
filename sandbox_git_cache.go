@@ -33,6 +33,16 @@ const (
 	maxGlobalGitValidationCacheEntries     = 32
 	maxGlobalGitValidationFingerprintPaths = 4096
 	gitValidationTimestampGuardWindow      = 2 * time.Second
+
+	maxGlobalGitDirProbeCacheEntries = 512
+)
+
+type gitDirNegProbeMask uint8
+
+const (
+	gitDirNegNoCommonDir gitDirNegProbeMask = 1 << iota
+	gitDirNegNoHead
+	gitDirNegNoCommonEntries
 )
 
 type cachedCommonDirRead struct {
@@ -638,6 +648,203 @@ func (c *globalGitValidationCache) reset() {
 
 var globalGitValidation = newGlobalGitValidationCache(maxGlobalGitValidationCacheEntries, gitValidationTimestampGuardWindow)
 
+type gitDirProbeStat struct {
+	mode      fs.FileMode
+	modTime   time.Time
+	dev       uint64
+	ino       uint64
+	hasDevIno bool
+}
+
+func (a gitDirProbeStat) equal(b gitDirProbeStat) bool {
+	if a.mode != b.mode || !a.modTime.Equal(b.modTime) {
+		return false
+	}
+	if a.hasDevIno || b.hasDevIno {
+		if !a.hasDevIno || !b.hasDevIno || a.dev != b.dev || a.ino != b.ino {
+			return false
+		}
+	}
+	return true
+}
+
+func lstatGitProbeDir(cleanDir string) (gitDirProbeStat, bool) {
+	info, err := os.Lstat(cleanDir)
+	if err != nil {
+		return gitDirProbeStat{}, false
+	}
+	mode := info.Mode()
+	if !mode.IsDir() || mode&os.ModeSymlink != 0 {
+		return gitDirProbeStat{}, false
+	}
+	dev, ino, hasDevIno := fileStatDevIno(info)
+	return gitDirProbeStat{
+		mode:      mode,
+		modTime:   info.ModTime(),
+		dev:       dev,
+		ino:       ino,
+		hasDevIno: hasDevIno,
+	}, true
+}
+
+type globalGitDirProbeEntry struct {
+	stat    gitDirProbeStat
+	negMask gitDirNegProbeMask
+}
+
+type gitDirProbeLookup struct {
+	stat      gitDirProbeStat
+	negMask   gitDirNegProbeMask
+	hasStat   bool
+	cacheable bool
+}
+
+type globalGitDirProbeCache struct {
+	mu          sync.Mutex
+	guardWindow time.Duration
+	now         func() time.Time
+	lru         sliceLRUCache[string, globalGitDirProbeEntry]
+	size        atomic.Int32
+	hits        int64
+	misses      int64
+	puts        int64
+}
+
+func newGlobalGitDirProbeCache(capacity int, guardWindow time.Duration) *globalGitDirProbeCache {
+	if capacity <= 0 {
+		capacity = maxGlobalGitDirProbeCacheEntries
+	}
+	return &globalGitDirProbeCache{
+		guardWindow: guardWindow,
+		now:         time.Now,
+		lru:         newSliceLRUCache[string, globalGitDirProbeEntry](capacity),
+	}
+}
+
+func (c *globalGitDirProbeCache) isEmpty() bool {
+	return c.size.Load() == 0
+}
+
+func (c *globalGitDirProbeCache) lookupVerified(cleanDir string) gitDirProbeLookup {
+	if cleanDir == "" {
+		return gitDirProbeLookup{}
+	}
+	stat, ok := lstatGitProbeDir(cleanDir)
+	if !ok {
+		c.invalidateDir(cleanDir)
+		return gitDirProbeLookup{}
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := currentClockTime(c.now)
+	cacheable := !isWithinTimestampGuardWindow(stat.modTime, now, c.guardWindow)
+	if !cacheable {
+		if _, exists := c.lru.getLocked(cleanDir); exists {
+			c.lru.deleteLocked(cleanDir)
+			c.size.Store(int32(c.lru.lenLocked()))
+		}
+		c.misses++
+		return gitDirProbeLookup{stat: stat, hasStat: true, cacheable: false}
+	}
+
+	entry, exists := c.lru.getLocked(cleanDir)
+	if !exists {
+		c.misses++
+		return gitDirProbeLookup{stat: stat, hasStat: true, cacheable: true}
+	}
+	if !entry.stat.equal(stat) {
+		c.lru.deleteLocked(cleanDir)
+		c.size.Store(int32(c.lru.lenLocked()))
+		c.misses++
+		return gitDirProbeLookup{stat: stat, hasStat: true, cacheable: true}
+	}
+	c.lru.moveToBackLocked(cleanDir)
+	c.hits++
+	return gitDirProbeLookup{
+		stat:      stat,
+		negMask:   entry.negMask,
+		hasStat:   true,
+		cacheable: true,
+	}
+}
+
+func (c *globalGitDirProbeCache) recordNegBit(cleanDir string, stat gitDirProbeStat, bit gitDirNegProbeMask) bool {
+	if cleanDir == "" || bit == 0 || !stat.mode.IsDir() || stat.mode&os.ModeSymlink != 0 {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := currentClockTime(c.now)
+	if isWithinTimestampGuardWindow(stat.modTime, now, c.guardWindow) {
+		return false
+	}
+	entry := globalGitDirProbeEntry{stat: stat, negMask: bit}
+	if existing, exists := c.lru.getLocked(cleanDir); exists && existing.stat.equal(stat) {
+		if existing.negMask&bit == bit {
+			c.lru.moveToBackLocked(cleanDir)
+			return false
+		}
+		entry.negMask = existing.negMask | bit
+	}
+	c.lru.putLocked(cleanDir, entry)
+	c.size.Store(int32(c.lru.lenLocked()))
+	c.puts++
+	return true
+}
+
+func (c *globalGitDirProbeCache) invalidateDir(dir string) {
+	if dir == "" || c.isEmpty() {
+		return
+	}
+	cleanDir := filepath.Clean(dir)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.lru.getLocked(cleanDir); ok {
+		c.lru.deleteLocked(cleanDir)
+		c.size.Store(int32(c.lru.lenLocked()))
+	}
+}
+
+func (c *globalGitDirProbeCache) invalidateRoots(roots []string) {
+	if len(roots) == 0 || c.isEmpty() {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lru.lenLocked() == 0 {
+		return
+	}
+	c.lru.deleteFuncLocked(func(k string) bool {
+		for _, r := range roots {
+			if pathsOverlap(r, k) {
+				return true
+			}
+		}
+		return false
+	})
+	c.size.Store(int32(c.lru.lenLocked()))
+}
+
+func (c *globalGitDirProbeCache) stats() (hits, misses, puts int64, size int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.hits, c.misses, c.puts, c.lru.lenLocked()
+}
+
+func (c *globalGitDirProbeCache) reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lru.resetLocked()
+	c.size.Store(0)
+	c.hits = 0
+	c.misses = 0
+	c.puts = 0
+}
+
+var globalGitDirProbes = newGlobalGitDirProbeCache(maxGlobalGitDirProbeCacheEntries, gitValidationTimestampGuardWindow)
+
 func invalidateCanonicalAndCleanRoots(invalidate func(string), dirs ...string) {
 	seen := make([]string, 0, len(dirs)*2)
 	emit := func(p string) {
@@ -788,6 +995,76 @@ func (s *sandbox) invalidateGlobalGitValidationCacheCanonical(canonHintDirs ...s
 	globalGitValidation.invalidateRoots(roots)
 }
 
+func (s *sandbox) globalGitDirProbeCacheAllowed() bool {
+	return !s.committedDataDisabled && !globalJobs.HasRunningJobs()
+}
+
+func (s *sandbox) lookupGlobalGitDirProbe(cleanDir string) gitDirProbeLookup {
+	if s.lastGitDirProbePath == cleanDir {
+		return s.lastGitDirProbe
+	}
+	probe := globalGitDirProbes.lookupVerified(cleanDir)
+	s.lastGitDirProbePath = cleanDir
+	s.lastGitDirProbe = probe
+	return probe
+}
+
+func (s *sandbox) invalidateGlobalGitDirProbeCache(hintDirs ...string) {
+	if globalGitDirProbes.isEmpty() {
+		return
+	}
+	roots := s.collectGlobalGitInvalidationRoots(nil, hintDirs)
+	globalGitDirProbes.invalidateRoots(roots)
+}
+
+func (s *sandbox) invalidateGitDirProbeCachesForPath(cp string, isHead, isSymlink, touchesCommonEntry bool) {
+	s.lastGitDirProbePath = ""
+	s.lastGitDirProbe = gitDirProbeLookup{}
+	dir := filepath.Dir(cp)
+	if isSymlink {
+		s.gitDirHeadDiskCache = nil
+		s.invalidateGlobalGitDirProbeCache(dir, cp)
+		return
+	}
+	if isHead && s.gitDirHeadDiskCache != nil {
+		delete(s.gitDirHeadDiskCache, dir)
+	}
+	if globalGitDirProbes.isEmpty() {
+		return
+	}
+	cleanRealRoot := ""
+	if s.realRoot != "" {
+		cleanRealRoot = filepath.Clean(s.realRoot)
+	}
+	invalidateDirFast := func(d string) {
+		if d == "" {
+			return
+		}
+		if cleanRealRoot != "" && safepath.IsWithinRoot(cleanRealRoot, d) {
+			globalGitDirProbes.invalidateDir(d)
+			return
+		}
+		invalidateCanonicalAndCleanRoots(globalGitDirProbes.invalidateDir, d)
+	}
+	invalidateDirFast(dir)
+	if !touchesCommonEntry {
+		return
+	}
+	for cur := dir; ; {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		seg := filepath.Base(cur)
+		if strings.EqualFold(seg, "objects") ||
+			strings.EqualFold(seg, "refs") ||
+			strings.EqualFold(seg, "reftable") {
+			invalidateDirFast(parent)
+		}
+		cur = parent
+	}
+}
+
 func (s *sandbox) invalidateCommonDirCacheForPath(path string) (lstatChecked bool, isSymlink bool) {
 	return s.invalidateCommonDirCacheForPathWithHint(path, false)
 }
@@ -796,11 +1073,14 @@ func (s *sandbox) invalidateCommonDirCacheForPathWithHint(path string, knownRegu
 	if path == "" {
 		return false, false
 	}
-	if s.commonDirDiskCache == nil && s.commonDirEntriesDiskCache == nil && s.workspaceCommonDirs == nil && globalWorkspaceCommonDirs.isEmpty() {
+	if s.commonDirDiskCache == nil && s.commonDirEntriesDiskCache == nil && s.gitDirHeadDiskCache == nil && s.lastGitDirProbePath == "" && s.workspaceCommonDirs == nil && globalWorkspaceCommonDirs.isEmpty() && globalGitDirProbes.isEmpty() {
 		return knownRegular, false
 	}
 	cp := filepath.Clean(path)
-	shouldInvalidate := strings.EqualFold(filepath.Base(cp), "commondir")
+	base := filepath.Base(cp)
+	isCommonDir := strings.EqualFold(base, "commondir")
+	isHead := !isCommonDir && strings.EqualFold(base, "HEAD")
+	shouldInvalidate := isCommonDir
 	if knownRegular {
 		lstatChecked = true
 	} else if !shouldInvalidate {
@@ -819,8 +1099,12 @@ func (s *sandbox) invalidateCommonDirCacheForPathWithHint(path string, knownRegu
 		s.workspaceCommonDirs = nil
 		s.invalidateGlobalWorkspaceCommonDirCache(filepath.Dir(cp))
 	}
-	if s.commonDirEntriesDiskCache != nil && (isSymlink || pathTouchesGitCommonEntry(cp)) {
+	touchesCommonEntry := pathTouchesGitCommonEntry(cp)
+	if s.commonDirEntriesDiskCache != nil && (isSymlink || touchesCommonEntry) {
 		s.commonDirEntriesDiskCache = nil
+	}
+	if isCommonDir || isHead || isSymlink || touchesCommonEntry {
+		s.invalidateGitDirProbeCachesForPath(cp, isHead, isSymlink, touchesCommonEntry)
 	}
 	return lstatChecked, isSymlink
 }

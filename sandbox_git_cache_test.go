@@ -430,3 +430,343 @@ func TestWalkGitDirContainment(t *testing.T) {
 		}
 	})
 }
+
+func TestGlobalGitDirProbeCache(t *testing.T) {
+	ageDirs := func(t *testing.T, dirs ...string) {
+		t.Helper()
+		old := time.Now().Add(-15 * time.Second)
+		for _, d := range dirs {
+			if err := os.Chtimes(d, old, old); err != nil {
+				t.Fatalf("chtimes %q: %v", d, err)
+			}
+		}
+	}
+
+	t.Run("warm_fresh_sandbox_hooks_useAuth_hits_cache_regression", func(t *testing.T) {
+		globalGitDirProbes.reset()
+		t.Cleanup(globalGitDirProbes.reset)
+
+		ws := t.TempDir()
+		realWS, err := filepath.EvalSymlinks(ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srcDir := filepath.Join(realWS, "src")
+		hooksDir := filepath.Join(srcDir, "hooks")
+		mustMkdirAll(t, hooksDir)
+		ageDirs(t, hooksDir, srcDir, realWS)
+
+		target := filepath.Join(hooksDir, "useAuth.ts")
+
+		// Cold fresh sandbox populates the process-wide stat-verified probe cache.
+		s1 := &sandbox{root: realWS, realRoot: realWS, configuredRoot: realWS, allowShell: false}
+		if err := s1.checkWriteAllowed(target, "src/hooks/useAuth.ts"); err != nil {
+			t.Fatalf("cold checkWriteAllowed failed: %v", err)
+		}
+		hits1, _, puts1, size1 := globalGitDirProbes.stats()
+		if hits1 != 0 || puts1 == 0 || size1 != 3 {
+			t.Fatalf("expected cold check to populate 3 ancestor entries (hits=0 puts>0 size=3), got hits=%d puts=%d size=%d", hits1, puts1, size1)
+		}
+
+		// Warm fresh sandbox must hit the stat-verified cache for all 3 ancestors
+		// (ws/src/hooks, ws/src, ws) with zero new puts, while populating L1 maps.
+		s2 := &sandbox{root: realWS, realRoot: realWS, configuredRoot: realWS, allowShell: false}
+		if err := s2.checkWriteAllowed(target, "src/hooks/useAuth.ts"); err != nil {
+			t.Fatalf("warm checkWriteAllowed failed: %v", err)
+		}
+		hits2, misses2, puts2, size2 := globalGitDirProbes.stats()
+		if hits2 != 3 {
+			t.Fatalf("expected warm fresh sandbox on src/hooks/useAuth.ts to hit globalGitDirProbes 3 times (once per ancestor), got hits=%d misses=%d puts=%d size=%d", hits2, misses2, puts2, size2)
+		}
+		if puts2 != puts1 {
+			t.Fatalf("expected zero new puts on warm hit (puts1=%d puts2=%d)", puts1, puts2)
+		}
+		if cached, ok := s2.commonDirDiskCache[srcDir]; !ok || cached.ok {
+			t.Fatalf("expected L1 commonDirDiskCache[%q] populated with negative entry, got ok=%v val=%+v", srcDir, ok, cached)
+		}
+		if cached, ok := s2.commonDirEntriesDiskCache[srcDir]; !ok || cached {
+			t.Fatalf("expected L1 commonDirEntriesDiskCache[%q] populated with false, got ok=%v val=%v", srcDir, ok, cached)
+		}
+
+		// Repeated check in the same sandbox must hit L1 without touching globalGitDirProbes.
+		if err := s2.checkWriteAllowed(target, "src/hooks/useAuth.ts"); err != nil {
+			t.Fatalf("second checkWriteAllowed in same sandbox failed: %v", err)
+		}
+		hits3, _, _, _ := globalGitDirProbes.stats()
+		if hits3 != hits2 {
+			t.Fatalf("expected L1 maps to absorb repeat check within same sandbox (hits before=%d after=%d)", hits2, hits3)
+		}
+	})
+
+	t.Run("modtime_change_invalidates_and_blocks_bare_repo", func(t *testing.T) {
+		globalGitDirProbes.reset()
+		t.Cleanup(globalGitDirProbes.reset)
+
+		ws := t.TempDir()
+		realWS, err := filepath.EvalSymlinks(ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srcDir := filepath.Join(realWS, "src")
+		hooksDir := filepath.Join(srcDir, "hooks")
+		mustMkdirAll(t, hooksDir)
+		ageDirs(t, hooksDir, srcDir, realWS)
+
+		target := filepath.Join(hooksDir, "pre-commit")
+		s1 := &sandbox{root: realWS, realRoot: realWS, configuredRoot: realWS, allowShell: false}
+		if err := s1.checkWriteAllowed(target, "src/hooks/pre-commit"); err != nil {
+			t.Fatalf("initial checkWriteAllowed failed: %v", err)
+		}
+
+		// External mutation converts srcDir into a bare git repository (changing modTime).
+		mustWriteFile(t, filepath.Join(srcDir, "HEAD"), "ref: refs/heads/main\n")
+		mustMkdirAll(t, filepath.Join(srcDir, "objects"))
+
+		s2 := &sandbox{root: realWS, realRoot: realWS, configuredRoot: realWS, allowShell: false}
+		if err := s2.checkWriteAllowed(target, "src/hooks/pre-commit"); err == nil {
+			t.Fatalf("expected write to hooks/pre-commit to be blocked after external bare repo creation")
+		}
+	})
+
+	t.Run("dev_ino_change_invalidates_even_with_preserved_modtime", func(t *testing.T) {
+		globalGitDirProbes.reset()
+		t.Cleanup(globalGitDirProbes.reset)
+
+		ws := t.TempDir()
+		realWS, err := filepath.EvalSymlinks(ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srcDir := filepath.Join(realWS, "src")
+		hooksDir := filepath.Join(srcDir, "hooks")
+		mustMkdirAll(t, hooksDir)
+		ageDirs(t, hooksDir, srcDir, realWS)
+
+		origInfo, err := os.Lstat(srcDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origMod := origInfo.ModTime()
+
+		target := filepath.Join(hooksDir, "pre-commit")
+		s1 := &sandbox{root: realWS, realRoot: realWS, configuredRoot: realWS, allowShell: false}
+		if err := s1.checkWriteAllowed(target, "src/hooks/pre-commit"); err != nil {
+			t.Fatalf("initial checkWriteAllowed failed: %v", err)
+		}
+
+		// Replace srcDir with a brand-new directory containing HEAD + objects,
+		// and backdate its modTime to match the original directory's modTime.
+		replacement := filepath.Join(realWS, "src-replacement")
+		mustMkdirAll(t, filepath.Join(replacement, "hooks"))
+		mustWriteFile(t, filepath.Join(replacement, "HEAD"), "ref: refs/heads/main\n")
+		mustMkdirAll(t, filepath.Join(replacement, "objects"))
+		if err := os.RemoveAll(srcDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(replacement, srcDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(srcDir, origMod, origMod); err != nil {
+			t.Fatal(err)
+		}
+
+		s2 := &sandbox{root: realWS, realRoot: realWS, configuredRoot: realWS, allowShell: false}
+		if err := s2.checkWriteAllowed(target, "src/hooks/pre-commit"); err == nil {
+			t.Fatalf("expected dev/ino change to invalidate cached probe entry even when modTime is preserved")
+		}
+	})
+
+	t.Run("rejects_directories_within_guard_window", func(t *testing.T) {
+		globalGitDirProbes.reset()
+		t.Cleanup(globalGitDirProbes.reset)
+
+		ws := t.TempDir()
+		realWS, err := filepath.EvalSymlinks(ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srcDir := filepath.Join(realWS, "src")
+		hooksDir := filepath.Join(srcDir, "hooks")
+		mustMkdirAll(t, hooksDir)
+		// Directories were just created (within 2s guard window).
+
+		target := filepath.Join(hooksDir, "useAuth.ts")
+		s1 := &sandbox{root: realWS, realRoot: realWS, configuredRoot: realWS, allowShell: false}
+		if err := s1.checkWriteAllowed(target, "src/hooks/useAuth.ts"); err != nil {
+			t.Fatalf("checkWriteAllowed failed: %v", err)
+		}
+		hits, _, puts, size := globalGitDirProbes.stats()
+		if hits != 0 || puts != 0 || size != 0 {
+			t.Fatalf("expected fresh directories within guard window not to be cached, got hits=%d puts=%d size=%d", hits, puts, size)
+		}
+	})
+
+	t.Run("dangling_symlinks_never_cached", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			linkName string
+			checkBit gitDirNegProbeMask
+		}{
+			{name: "dangling_HEAD", linkName: "HEAD", checkBit: gitDirNegNoHead},
+			{name: "dangling_objects", linkName: "objects", checkBit: gitDirNegNoCommonEntries},
+			{name: "dangling_commondir", linkName: "commondir", checkBit: gitDirNegNoCommonDir},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				globalGitDirProbes.reset()
+				t.Cleanup(globalGitDirProbes.reset)
+
+				ws := t.TempDir()
+				realWS, err := filepath.EvalSymlinks(ws)
+				if err != nil {
+					t.Fatal(err)
+				}
+				srcDir := filepath.Join(realWS, "src")
+				hooksDir := filepath.Join(srcDir, "hooks")
+				mustMkdirAll(t, hooksDir)
+				mustSymlink(t, filepath.Join(realWS, "nonexistent-target"), filepath.Join(srcDir, tc.linkName))
+				ageDirs(t, hooksDir, srcDir, realWS)
+
+				target := filepath.Join(hooksDir, "useAuth.ts")
+				s := &sandbox{root: realWS, realRoot: realWS, configuredRoot: realWS, allowShell: false}
+				if err := s.checkWriteAllowed(target, "src/hooks/useAuth.ts"); err != nil {
+					t.Fatalf("checkWriteAllowed failed: %v", err)
+				}
+
+				globalGitDirProbes.mu.Lock()
+				entry, exists := globalGitDirProbes.lru.getLocked(srcDir)
+				globalGitDirProbes.mu.Unlock()
+				if exists && entry.negMask&tc.checkBit != 0 {
+					t.Fatalf("expected dangling symlink %q not to set negMask bit %v, got mask=%v", tc.linkName, tc.checkBit, entry.negMask)
+				}
+			})
+		}
+	})
+
+	t.Run("bypasses_when_globalJobs_running_or_committedDataDisabled", func(t *testing.T) {
+		globalGitDirProbes.reset()
+		t.Cleanup(globalGitDirProbes.reset)
+
+		ws := t.TempDir()
+		realWS, err := filepath.EvalSymlinks(ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srcDir := filepath.Join(realWS, "src")
+		hooksDir := filepath.Join(srcDir, "hooks")
+		mustMkdirAll(t, hooksDir)
+		ageDirs(t, hooksDir, srcDir, realWS)
+
+		target := filepath.Join(hooksDir, "useAuth.ts")
+		// Warm cache first.
+		sWarm := &sandbox{root: realWS, realRoot: realWS, configuredRoot: realWS, allowShell: false}
+		if err := sWarm.checkWriteAllowed(target, "src/hooks/useAuth.ts"); err != nil {
+			t.Fatalf("warm checkWriteAllowed failed: %v", err)
+		}
+		hitsBefore, missesBefore, putsBefore, _ := globalGitDirProbes.stats()
+
+		// 1. committedDataDisabled must bypass globalGitDirProbes completely.
+		sDisabled := &sandbox{root: realWS, realRoot: realWS, configuredRoot: realWS, allowShell: false, committedDataDisabled: true}
+		if err := sDisabled.checkWriteAllowed(target, "src/hooks/useAuth.ts"); err != nil {
+			t.Fatalf("disabled checkWriteAllowed failed: %v", err)
+		}
+		hitsAfterDisabled, missesAfterDisabled, putsAfterDisabled, _ := globalGitDirProbes.stats()
+		if hitsAfterDisabled != hitsBefore || missesAfterDisabled != missesBefore || putsAfterDisabled != putsBefore {
+			t.Fatalf("expected committedDataDisabled to bypass globalGitDirProbes, stats changed from (%d,%d,%d) to (%d,%d,%d)",
+				hitsBefore, missesBefore, putsBefore, hitsAfterDisabled, missesAfterDisabled, putsAfterDisabled)
+		}
+
+		// 2. Running background job must bypass globalGitDirProbes completely.
+		job, err := globalJobs.Spawn(realWS, "sleep 30", "")
+		if err != nil {
+			t.Fatalf("spawn background job: %v", err)
+		}
+		t.Cleanup(func() {
+			_, _ = globalJobs.Kill(job.id)
+		})
+		if !globalJobs.HasRunningJobs() {
+			t.Fatalf("expected globalJobs.HasRunningJobs() == true")
+		}
+
+		sRunning := &sandbox{root: realWS, realRoot: realWS, configuredRoot: realWS, allowShell: false}
+		if err := sRunning.checkWriteAllowed(target, "src/hooks/useAuth.ts"); err != nil {
+			t.Fatalf("running-jobs checkWriteAllowed failed: %v", err)
+		}
+		hitsAfterJob, missesAfterJob, putsAfterJob, _ := globalGitDirProbes.stats()
+		if hitsAfterJob != hitsBefore || missesAfterJob != missesBefore || putsAfterJob != putsBefore {
+			t.Fatalf("expected running jobs to bypass globalGitDirProbes, stats changed from (%d,%d,%d) to (%d,%d,%d)",
+				hitsBefore, missesBefore, putsBefore, hitsAfterJob, missesAfterJob, putsAfterJob)
+		}
+	})
+
+	t.Run("invalidation_hooks_evict_affected_entries", func(t *testing.T) {
+		globalGitDirProbes.reset()
+		t.Cleanup(globalGitDirProbes.reset)
+
+		ws := t.TempDir()
+		realWS, err := filepath.EvalSymlinks(ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srcDir := filepath.Join(realWS, "src")
+		hooksDir := filepath.Join(srcDir, "hooks")
+		mustMkdirAll(t, hooksDir)
+		ageDirs(t, hooksDir, srcDir, realWS)
+
+		target := filepath.Join(hooksDir, "useAuth.ts")
+		prime := func() *sandbox {
+			s := &sandbox{root: realWS, realRoot: realWS, configuredRoot: realWS, allowShell: false}
+			if err := s.checkWriteAllowed(target, "src/hooks/useAuth.ts"); err != nil {
+				t.Fatalf("prime checkWriteAllowed failed: %v", err)
+			}
+			return s
+		}
+
+		hasCached := func(dir string) bool {
+			globalGitDirProbes.mu.Lock()
+			defer globalGitDirProbes.mu.Unlock()
+			_, ok := globalGitDirProbes.lru.getLocked(dir)
+			return ok
+		}
+
+		// invalidateCommonDirCacheForPathWithHint for HEAD evicts srcDir.
+		s := prime()
+		if !hasCached(srcDir) {
+			t.Fatalf("expected %q cached before invalidation", srcDir)
+		}
+		s.invalidateCommonDirCacheForPathWithHint(filepath.Join(srcDir, "HEAD"), true)
+		if hasCached(srcDir) {
+			t.Fatalf("expected %q evicted after HEAD invalidation", srcDir)
+		}
+
+		// indexCommittedPathWithHint for objects/aa/bb evicts srcDir.
+		s = prime()
+		s.indexCommittedPathWithHint(filepath.Join(srcDir, "objects", "aa", "bb"), true)
+		if hasCached(srcDir) {
+			t.Fatalf("expected %q evicted after objects/aa/bb commit index", srcDir)
+		}
+
+		// invalidateCommittedData evicts workspace entries.
+		s = prime()
+		s.invalidateCommittedData()
+		if _, _, _, size := globalGitDirProbes.stats(); size != 0 {
+			t.Fatalf("expected globalGitDirProbes empty after invalidateCommittedData, got size=%d", size)
+		}
+
+		// disableCommittedData evicts workspace entries.
+		s = prime()
+		s.disableCommittedData()
+		if _, _, _, size := globalGitDirProbes.stats(); size != 0 {
+			t.Fatalf("expected globalGitDirProbes empty after disableCommittedData, got size=%d", size)
+		}
+
+		// revertAll evicts workspace entries.
+		s = prime()
+		if _, err := s.revertAll(); err != nil {
+			t.Fatalf("revertAll failed: %v", err)
+		}
+		if _, _, _, size := globalGitDirProbes.stats(); size != 0 {
+			t.Fatalf("expected globalGitDirProbes empty after revertAll, got size=%d", size)
+		}
+	})
+}
+

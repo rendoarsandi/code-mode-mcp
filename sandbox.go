@@ -126,6 +126,9 @@ type sandbox struct {
 	committedCommonDirs        map[string]bool
 	commonDirDiskCache         map[string]cachedCommonDirRead
 	commonDirEntriesDiskCache  map[string]bool
+	gitDirHeadDiskCache        map[string]bool
+	lastGitDirProbePath        string
+	lastGitDirProbe            gitDirProbeLookup
 	workspaceCommonDirs        *workspaceCommonDirCache
 	workspaceCommonDirScanCap  int
 	netDiffCache               map[string]cachedNetDiff
@@ -639,6 +642,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 		if sb.allowShell && (sb.shellExecuted || globalJobs.HasRunningJobs()) {
 			sb.invalidateGlobalWorkspaceCommonDirCache()
 			sb.invalidateGlobalGitValidationCache()
+			sb.invalidateGlobalGitDirProbeCache()
 		}
 	}()
 

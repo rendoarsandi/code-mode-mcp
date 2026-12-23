@@ -26,15 +26,20 @@ func isGitMetadataPath(rel string) bool {
 	return false
 }
 
-func readBoundedGitCommonDirFile(path string) ([]byte, bool) {
+func readBoundedGitCommonDirFileDetailed(path string) (data []byte, ok bool, notExist bool) {
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
-		return nil, false
+		return nil, false, true
 	}
 	data, err := readBoundedGitConfigFile(context.Background(), path, "", maxGitConfigFileBytes, nil)
 	if err != nil {
-		return nil, false
+		return nil, false, false
 	}
-	return data, true
+	return data, true, false
+}
+
+func readBoundedGitCommonDirFile(path string) ([]byte, bool) {
+	data, ok, _ := readBoundedGitCommonDirFileDetailed(path)
+	return data, ok
 }
 
 func (s *sandbox) readCachedGitCommonDirFile(cleanDir string) ([]byte, bool) {
@@ -43,7 +48,25 @@ func (s *sandbox) readCachedGitCommonDirFile(cleanDir string) ([]byte, bool) {
 			return cached.data, cached.ok
 		}
 	}
-	data, ok := readBoundedGitCommonDirFile(filepath.Join(cleanDir, "commondir"))
+	var probe gitDirProbeLookup
+	globalAllowed := s.globalGitDirProbeCacheAllowed()
+	if globalAllowed {
+		probe = s.lookupGlobalGitDirProbe(cleanDir)
+		if probe.negMask&gitDirNegNoCommonDir != 0 {
+			if s.commonDirDiskCache == nil {
+				s.commonDirDiskCache = make(map[string]cachedCommonDirRead)
+			}
+			s.commonDirDiskCache[cleanDir] = cachedCommonDirRead{}
+			return nil, false
+		}
+	}
+	data, ok, notExist := readBoundedGitCommonDirFileDetailed(filepath.Join(cleanDir, "commondir"))
+	if !ok && notExist && globalAllowed && probe.cacheable && s.globalGitDirProbeCacheAllowed() {
+		globalGitDirProbes.recordNegBit(cleanDir, probe.stat, gitDirNegNoCommonDir)
+		if s.lastGitDirProbePath == cleanDir {
+			s.lastGitDirProbe.negMask |= gitDirNegNoCommonDir
+		}
+	}
 	if s.commonDirDiskCache == nil {
 		s.commonDirDiskCache = make(map[string]cachedCommonDirRead)
 	}
@@ -250,7 +273,9 @@ func (s *sandbox) indexStagedPath(path string, data []byte, isNew bool) {
 func (s *sandbox) indexCommittedPathWithHint(path string, knownRegular bool) {
 	cp := filepath.Clean(path)
 	s.indexGitLayoutPathClean(cp)
-	isCommonDir := strings.EqualFold(filepath.Base(cp), "commondir")
+	base := filepath.Base(cp)
+	isCommonDir := strings.EqualFold(base, "commondir")
+	isHead := !isCommonDir && strings.EqualFold(base, "HEAD")
 	isSymlink := false
 	if !isCommonDir && !knownRegular {
 		if info, err := os.Lstat(cp); err == nil && info.Mode()&os.ModeSymlink != 0 {
@@ -273,8 +298,12 @@ func (s *sandbox) indexCommittedPathWithHint(path string, knownRegular bool) {
 		s.workspaceCommonDirs = nil
 		s.invalidateGlobalWorkspaceCommonDirCache(dir)
 	}
-	if s.commonDirEntriesDiskCache != nil && (isSymlink || pathTouchesGitCommonEntry(cp)) {
+	touchesCommonEntry := pathTouchesGitCommonEntry(cp)
+	if s.commonDirEntriesDiskCache != nil && (isSymlink || touchesCommonEntry) {
 		s.commonDirEntriesDiskCache = nil
+	}
+	if isCommonDir || isHead || isSymlink || touchesCommonEntry {
+		s.invalidateGitDirProbeCachesForPath(cp, isHead, isSymlink, touchesCommonEntry)
 	}
 }
 
@@ -301,6 +330,56 @@ func pathTouchesGitCommonEntry(cp string) bool {
 	}
 }
 
+func dirHasGitHeadOnDiskDetailed(dir string) (hasHead bool, notExist bool) {
+	headPath := filepath.Join(dir, "HEAD")
+	info, err := os.Lstat(headPath)
+	if err != nil {
+		return false, errors.Is(err, os.ErrNotExist)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		sinfo, serr := os.Stat(headPath)
+		return serr == nil && !sinfo.IsDir(), false
+	}
+	return !info.IsDir(), false
+}
+
+func (s *sandbox) dirHasGitHeadOnDiskCached(dir string) bool {
+	cleanDir := filepath.Clean(dir)
+	if s.committedDataDisabled {
+		hasHead, _ := dirHasGitHeadOnDiskDetailed(cleanDir)
+		return hasHead
+	}
+	if s.gitDirHeadDiskCache != nil {
+		if cached, hit := s.gitDirHeadDiskCache[cleanDir]; hit {
+			return cached
+		}
+	}
+	var probe gitDirProbeLookup
+	globalAllowed := s.globalGitDirProbeCacheAllowed()
+	if globalAllowed {
+		probe = s.lookupGlobalGitDirProbe(cleanDir)
+		if probe.negMask&gitDirNegNoHead != 0 {
+			if s.gitDirHeadDiskCache == nil {
+				s.gitDirHeadDiskCache = make(map[string]bool)
+			}
+			s.gitDirHeadDiskCache[cleanDir] = false
+			return false
+		}
+	}
+	hasHead, notExist := dirHasGitHeadOnDiskDetailed(cleanDir)
+	if !hasHead && notExist && globalAllowed && probe.cacheable && s.globalGitDirProbeCacheAllowed() {
+		globalGitDirProbes.recordNegBit(cleanDir, probe.stat, gitDirNegNoHead)
+		if s.lastGitDirProbePath == cleanDir {
+			s.lastGitDirProbe.negMask |= gitDirNegNoHead
+		}
+	}
+	if s.gitDirHeadDiskCache == nil {
+		s.gitDirHeadDiskCache = make(map[string]bool)
+	}
+	s.gitDirHeadDiskCache[cleanDir] = hasHead
+	return hasHead
+}
+
 func (s *sandbox) dirHasGitCommonEntriesOnDiskCached(cleanDir string) bool {
 	if s.committedDataDisabled {
 		return dirHasGitCommonEntriesOnDisk(cleanDir)
@@ -310,7 +389,25 @@ func (s *sandbox) dirHasGitCommonEntriesOnDiskCached(cleanDir string) bool {
 			return cached
 		}
 	}
-	res := dirHasGitCommonEntriesOnDisk(cleanDir)
+	var probe gitDirProbeLookup
+	globalAllowed := s.globalGitDirProbeCacheAllowed()
+	if globalAllowed {
+		probe = s.lookupGlobalGitDirProbe(cleanDir)
+		if probe.negMask&gitDirNegNoCommonEntries != 0 {
+			if s.commonDirEntriesDiskCache == nil {
+				s.commonDirEntriesDiskCache = make(map[string]bool)
+			}
+			s.commonDirEntriesDiskCache[cleanDir] = false
+			return false
+		}
+	}
+	res, allNotExist := dirHasGitCommonEntriesOnDiskDetailed(cleanDir)
+	if !res && allNotExist && globalAllowed && probe.cacheable && s.globalGitDirProbeCacheAllowed() {
+		globalGitDirProbes.recordNegBit(cleanDir, probe.stat, gitDirNegNoCommonEntries)
+		if s.lastGitDirProbePath == cleanDir {
+			s.lastGitDirProbe.negMask |= gitDirNegNoCommonEntries
+		}
+	}
 	if s.commonDirEntriesDiskCache == nil {
 		s.commonDirEntriesDiskCache = make(map[string]bool)
 	}
@@ -318,20 +415,43 @@ func (s *sandbox) dirHasGitCommonEntriesOnDiskCached(cleanDir string) bool {
 	return res
 }
 
+func dirHasGitCommonEntriesOnDiskDetailed(dir string) (hasEntries bool, allNotExist bool) {
+	allNotExist = true
+	for _, entry := range [...]struct {
+		name      string
+		expectDir bool
+	}{
+		{name: "objects", expectDir: true},
+		{name: "refs", expectDir: true},
+		{name: "reftable", expectDir: true},
+		{name: "config", expectDir: false},
+	} {
+		p := filepath.Join(dir, entry.name)
+		info, err := os.Lstat(p)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				allNotExist = false
+			}
+			continue
+		}
+		allNotExist = false
+		if info.Mode()&os.ModeSymlink != 0 {
+			sinfo, serr := os.Stat(p)
+			if serr == nil && sinfo.IsDir() == entry.expectDir {
+				return true, false
+			}
+			continue
+		}
+		if info.IsDir() == entry.expectDir {
+			return true, false
+		}
+	}
+	return false, allNotExist
+}
+
 func dirHasGitCommonEntriesOnDisk(dir string) bool {
-	if info, err := os.Stat(filepath.Join(dir, "objects")); err == nil && info.IsDir() {
-		return true
-	}
-	if info, err := os.Stat(filepath.Join(dir, "refs")); err == nil && info.IsDir() {
-		return true
-	}
-	if info, err := os.Stat(filepath.Join(dir, "reftable")); err == nil && info.IsDir() {
-		return true
-	}
-	if info, err := os.Stat(filepath.Join(dir, "config")); err == nil && !info.IsDir() {
-		return true
-	}
-	return false
+	hasEntries, _ := dirHasGitCommonEntriesOnDiskDetailed(dir)
+	return hasEntries
 }
 
 func resolveGitCommonDirFromBytes(dir string, raw []byte, hasStagedEntries func(commonDir string) bool) (string, bool) {
@@ -469,9 +589,7 @@ func (s *sandbox) isBareGitLayoutForTarget(gitDir, commonDir, target string) boo
 
 	hasHead := stHead || (!hasSlashGit && strings.EqualFold(firstGit, "HEAD"))
 	if !hasHead {
-		if info, err := os.Stat(filepath.Join(gitDir, "HEAD")); err == nil && !info.IsDir() {
-			hasHead = true
-		}
+		hasHead = s.dirHasGitHeadOnDiskCached(gitDir)
 	}
 	if !hasHead {
 		return false
@@ -505,10 +623,7 @@ func (s *sandbox) isDirectBareGitMetadataWrite(dir, target, first string, hasSla
 	// in a later call.
 	if !hasSlash && strings.EqualFold(first, "commondir") {
 		stHead, _, _, _ := s.stagedOrCommittedGitLayout(dir)
-		if stHead {
-			return true
-		}
-		if info, err := os.Stat(filepath.Join(dir, "HEAD")); err == nil && !info.IsDir() {
+		if stHead || s.dirHasGitHeadOnDiskCached(dir) {
 			return true
 		}
 	}
