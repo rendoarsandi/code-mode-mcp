@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"go/parser"
+	"go/scanner"
 	"go/token"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +21,10 @@ const (
 	maxSyntaxCheckFileBytes  = 1024 * 1024     // 1 MiB per file
 	maxSyntaxCheckTotalBytes = 2 * 1024 * 1024 // 2 MiB per turn
 )
+
+// syntaxCheckCandidateHook is an optional test hook invoked when a worker starts
+// checking a candidate in checkEditedFilesSyntaxParallel. Nil in production.
+var syntaxCheckCandidateHook func(rel string)
 
 func isSyntaxCheckEligible(rel string, data []byte) bool {
 	if len(data) == 0 || len(data) > maxSyntaxCheckFileBytes {
@@ -32,50 +39,317 @@ func isSyntaxCheckEligible(rel string, data []byte) bool {
 }
 
 func checkEditedFileSyntax(rel string, data []byte) string {
-	if len(data) == 0 || len(data) > maxSyntaxCheckFileBytes {
+	return checkEditedFileSyntaxCandidate(syntaxCandidate{
+		rel:  rel,
+		data: data,
+	})
+}
+
+func checkEditedFileSyntaxCandidate(c syntaxCandidate) string {
+	if len(c.data) == 0 || len(c.data) > maxSyntaxCheckFileBytes {
 		return ""
 	}
-	ext := strings.ToLower(filepath.Ext(rel))
+	ext := strings.ToLower(filepath.Ext(c.rel))
 	switch ext {
 	case ".go":
-		fset := token.NewFileSet()
-		_, err := parser.ParseFile(fset, rel, data, parser.SkipObjectResolution)
-		if err == nil {
-			return ""
-		}
-		msg := strings.TrimSpace(err.Error())
-		if nl := strings.IndexByte(msg, '\n'); nl >= 0 {
-			msg = msg[:nl]
-		}
-		if len(msg) > 180 {
-			msg = trimUTF8Prefix(msg, 177) + "..."
-		}
-		lower := strings.ToLower(msg)
-		if strings.Contains(lower, "string literal not terminated") || strings.Contains(lower, "newline in string") || strings.Contains(lower, "illegal character") {
-			msg += " (hint: in JS template literals, escape \\n as \\\\n or use String.raw)"
-		}
-		return msg
+		return checkEditedGoSyntax(c)
 	case ".json":
-		if json.Valid(data) {
+		if json.Valid(c.data) {
 			return ""
 		}
 		var sink any
-		if err := json.Unmarshal(data, &sink); err != nil {
+		if err := json.Unmarshal(c.data, &sink); err != nil {
 			msg := strings.TrimSpace(err.Error())
 			if len(msg) > 160 {
 				msg = trimUTF8Prefix(msg, 157) + "..."
 			}
-			return fmt.Sprintf("%s: invalid JSON: %s", rel, msg)
+			return fmt.Sprintf("%s: invalid JSON: %s", c.rel, msg)
 		}
-		return fmt.Sprintf("%s: invalid JSON", rel)
+		return fmt.Sprintf("%s: invalid JSON", c.rel)
 	default:
 		return ""
 	}
 }
 
+func formatGoSyntaxError(err error) string {
+	msg := strings.TrimSpace(err.Error())
+	if nl := strings.IndexByte(msg, '\n'); nl >= 0 {
+		msg = msg[:nl]
+	}
+	if len(msg) > 180 {
+		msg = trimUTF8Prefix(msg, 177) + "..."
+	}
+	lower := strings.ToLower(msg)
+	if strings.Contains(lower, "string literal not terminated") || strings.Contains(lower, "newline in string") || strings.Contains(lower, "illegal character") {
+		msg += " (hint: in JS template literals, escape \\n as \\\\n or use String.raw)"
+	}
+	return msg
+}
+
+func parseAndFormatGoSyntaxError(rel string, src []byte) string {
+	fset := token.NewFileSet()
+	_, err := parser.ParseFile(fset, rel, src, parser.SkipObjectResolution)
+	if err == nil {
+		return ""
+	}
+	return formatGoSyntaxError(err)
+}
+
+type goDeclSpan struct {
+	start int
+	end   int
+}
+
+type goScanSummary struct {
+	file      *token.File
+	pkgStart  int
+	headerEnd int
+	decls     []goDeclSpan
+	ok        bool
+}
+
+// computeChangedByteSpan returns the half-open byte span [start, end) in data
+// that differs from orig, along with the deleted byte count in orig.
+func computeChangedByteSpan(orig, data []byte) (start, end, deleted int) {
+	minLen := min(len(orig), len(data))
+	prefix := 0
+	for prefix < minLen && orig[prefix] == data[prefix] {
+		prefix++
+	}
+	maxSuffix := min(len(orig)-prefix, len(data)-prefix)
+	suffix := 0
+	for suffix < maxSuffix && orig[len(orig)-1-suffix] == data[len(data)-1-suffix] {
+		suffix++
+	}
+	return prefix, len(data) - suffix, len(orig) - prefix - suffix
+}
+
+// scanGoFileStructure runs a single-pass go/scanner check over data to verify
+// token validity, ()[]{} delimiter balance, package/import header bounds, and
+// top-level declaration spans at delimiter depth 0 without building an AST.
+func scanGoFileStructure(rel string, data []byte) goScanSummary {
+	fset := token.NewFileSet()
+	file := fset.AddFile(rel, fset.Base(), len(data))
+
+	var s scanner.Scanner
+	scanErr := false
+	s.Init(file, data, func(_ token.Position, _ string) {
+		scanErr = true
+	}, 0)
+
+	var stackBuf [64]token.Token
+	stack := stackBuf[:0]
+
+	var declBuf [64]goDeclSpan
+	decls := declBuf[:0]
+
+	const (
+		phaseExpectPackage = iota
+		phaseExpectPkgName
+		phaseExpectPkgSemi
+		phaseHeaderOrDecl
+		phaseInImport
+		phaseInDecl
+	)
+
+	phase := phaseExpectPackage
+	seenDecl := false
+	pkgStart := -1
+	headerEnd := -1
+	curDeclStart := -1
+
+	for {
+		pos, tok, lit := s.Scan()
+		if scanErr || tok == token.ILLEGAL {
+			return goScanSummary{ok: false}
+		}
+		if tok == token.EOF {
+			if len(stack) != 0 {
+				return goScanSummary{ok: false}
+			}
+			switch phase {
+			case phaseExpectPackage, phaseExpectPkgName:
+				return goScanSummary{ok: false}
+			case phaseExpectPkgSemi, phaseInImport:
+				headerEnd = len(data)
+			case phaseInDecl:
+				decls = append(decls, goDeclSpan{start: curDeclStart, end: len(data)})
+			}
+			return goScanSummary{
+				file:      file,
+				pkgStart:  pkgStart,
+				headerEnd: headerEnd,
+				decls:     decls,
+				ok:        true,
+			}
+		}
+		if !pos.IsValid() {
+			return goScanSummary{ok: false}
+		}
+
+		depthBefore := len(stack)
+		switch tok {
+		case token.LPAREN:
+			stack = append(stack, token.RPAREN)
+		case token.LBRACK:
+			stack = append(stack, token.RBRACK)
+		case token.LBRACE:
+			stack = append(stack, token.RBRACE)
+		case token.RPAREN, token.RBRACK, token.RBRACE:
+			if len(stack) == 0 || stack[len(stack)-1] != tok {
+				return goScanSummary{ok: false}
+			}
+			stack = stack[:len(stack)-1]
+		}
+
+		if depthBefore != 0 {
+			continue
+		}
+
+		off := file.Offset(pos)
+		switch phase {
+		case phaseExpectPackage:
+			if tok != token.PACKAGE {
+				return goScanSummary{ok: false}
+			}
+			pkgStart = off
+			phase = phaseExpectPkgName
+		case phaseExpectPkgName:
+			if tok != token.IDENT {
+				return goScanSummary{ok: false}
+			}
+			phase = phaseExpectPkgSemi
+		case phaseExpectPkgSemi:
+			if tok != token.SEMICOLON {
+				return goScanSummary{ok: false}
+			}
+			headerEnd = semicolonEndOffset(off, lit, len(data))
+			phase = phaseHeaderOrDecl
+		case phaseHeaderOrDecl:
+			switch tok {
+			case token.IMPORT:
+				if seenDecl {
+					return goScanSummary{ok: false}
+				}
+				phase = phaseInImport
+			case token.FUNC, token.TYPE, token.VAR, token.CONST:
+				seenDecl = true
+				curDeclStart = off
+				phase = phaseInDecl
+			default:
+				return goScanSummary{ok: false}
+			}
+		case phaseInImport:
+			if len(stack) == 0 && tok == token.SEMICOLON {
+				headerEnd = semicolonEndOffset(off, lit, len(data))
+				phase = phaseHeaderOrDecl
+			}
+		case phaseInDecl:
+			if len(stack) == 0 && tok == token.SEMICOLON {
+				endOff := semicolonEndOffset(off, lit, len(data))
+				decls = append(decls, goDeclSpan{start: curDeclStart, end: endOff})
+				curDeclStart = -1
+				phase = phaseHeaderOrDecl
+			}
+		}
+	}
+}
+
+func semicolonEndOffset(off int, lit string, dataLen int) int {
+	end := off
+	if lit == ";" {
+		end++
+	}
+	if end > dataLen {
+		end = dataLen
+	}
+	return end
+}
+
+func checkEditedGoSyntax(c syntaxCandidate) string {
+	// Newly created or previously empty files always use full-file parsing.
+	if !c.origExisted || len(c.orig) == 0 {
+		return parseAndFormatGoSyntaxError(c.rel, c.data)
+	}
+
+	changeStart, changeEnd, deleted := computeChangedByteSpan(c.orig, c.data)
+	if changeEnd-changeStart > len(c.data)/2 || deleted > len(c.orig)/2 {
+		return parseAndFormatGoSyntaxError(c.rel, c.data)
+	}
+
+	summary := scanGoFileStructure(c.rel, c.data)
+	if !summary.ok {
+		return parseAndFormatGoSyntaxError(c.rel, c.data)
+	}
+
+	// If no bytes changed, lexical/balance/structure check suffices.
+	if changeStart == len(c.data) && changeEnd == len(c.data) && deleted == 0 {
+		return ""
+	}
+
+	// Package or import header edits fall back to full-file parsing.
+	touchesHeader := false
+	if changeStart == changeEnd {
+		touchesHeader = summary.pkgStart <= changeStart && changeStart <= summary.headerEnd
+	} else {
+		touchesHeader = changeStart < summary.headerEnd && changeEnd > summary.pkgStart
+	}
+	if touchesHeader {
+		return parseAndFormatGoSyntaxError(c.rel, c.data)
+	}
+
+	// Locate top-level declarations overlapping [changeStart, changeEnd].
+	firstDecl := -1
+	lastDecl := -1
+	for i, d := range summary.decls {
+		if d.end >= changeStart && firstDecl < 0 {
+			firstDecl = i
+		}
+		if d.start <= changeEnd {
+			lastDecl = i
+		} else {
+			break
+		}
+	}
+	if firstDecl < 0 || lastDecl < firstDecl {
+		// Change occurred solely in comments or whitespace outside headers and declarations;
+		// token validity and delimiter balance were already verified by go/scanner.
+		return ""
+	}
+
+	sliceStart := summary.decls[firstDecl].start
+	sliceEnd := summary.decls[lastDecl].end
+	if sliceStart < 0 || sliceEnd > len(c.data) || sliceStart >= sliceEnd {
+		return parseAndFormatGoSyntaxError(c.rel, c.data)
+	}
+	if sliceEnd-sliceStart > len(c.data)/2 {
+		return parseAndFormatGoSyntaxError(c.rel, c.data)
+	}
+
+	startPos := summary.file.Position(summary.file.Pos(sliceStart))
+	if startPos.Line <= 0 || strings.ContainsAny(startPos.Filename, "\r\n") {
+		return parseAndFormatGoSyntaxError(c.rel, c.data)
+	}
+
+	var buf bytes.Buffer
+	buf.Grow(len("package _\n//line ") + len(startPos.Filename) + 24 + (sliceEnd - sliceStart))
+	buf.WriteString("package _\n//line ")
+	buf.WriteString(startPos.Filename)
+	buf.WriteByte(':')
+	buf.WriteString(strconv.Itoa(startPos.Line))
+	buf.WriteByte(':')
+	buf.WriteString(strconv.Itoa(startPos.Column))
+	buf.WriteByte('\n')
+	buf.Write(c.data[sliceStart:sliceEnd])
+
+	return parseAndFormatGoSyntaxError("", buf.Bytes())
+}
+
 type syntaxCandidate struct {
-	rel  string
-	data []byte
+	rel         string
+	orig        []byte
+	origExisted bool
+	data        []byte
 }
 
 func checkEditedFilesSyntaxParallel(candidates []syntaxCandidate) []string {
@@ -86,7 +360,10 @@ func checkEditedFilesSyntaxParallel(candidates []syntaxCandidate) []string {
 	if len(candidates) == 1 || workers <= 1 {
 		var warnings []string
 		for _, c := range candidates {
-			if warn := checkEditedFileSyntax(c.rel, c.data); warn != "" {
+			if hook := syntaxCheckCandidateHook; hook != nil {
+				hook(c.rel)
+			}
+			if warn := checkEditedFileSyntaxCandidate(c); warn != "" {
 				warnings = append(warnings, warn)
 				if len(warnings) >= maxSyntaxCheckWarnings {
 					break
@@ -98,18 +375,28 @@ func checkEditedFilesSyntaxParallel(candidates []syntaxCandidate) []string {
 
 	results := make([]string, len(candidates))
 	var nextIdx atomic.Int64
+	var warnCount atomic.Int64
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for range workers {
 		go func() {
 			defer wg.Done()
 			for {
+				if warnCount.Load() >= maxSyntaxCheckWarnings {
+					return
+				}
 				idx := int(nextIdx.Add(1) - 1)
 				if idx >= len(candidates) {
 					return
 				}
 				c := candidates[idx]
-				results[idx] = checkEditedFileSyntax(c.rel, c.data)
+				if hook := syntaxCheckCandidateHook; hook != nil {
+					hook(c.rel)
+				}
+				if warn := checkEditedFileSyntaxCandidate(c); warn != "" {
+					results[idx] = warn
+					warnCount.Add(1)
+				}
 			}
 		}()
 	}
