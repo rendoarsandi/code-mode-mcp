@@ -1167,3 +1167,265 @@ func BenchmarkGrepMatcher_ExactCommonPrefix_ZeroMatch(b *testing.B) {
 		})
 	}
 }
+
+func TestGrepMatcherLongestLiteralSelection(t *testing.T) {
+	cases := []struct {
+		name              string
+		pattern           string
+		wantPrefix        string
+		wantComplete      bool
+		wantImpossible    bool
+		wantPrefilterLen  int
+		wantPrefilterLit  string
+		wantPrefilterFold bool
+	}{
+		{
+			name:       "comment_short_prefix",
+			pattern:    `//.*NonExistentTarget`,
+			wantPrefix: "NonExistentTarget",
+		},
+		{
+			name:       "if_short_prefix",
+			pattern:    `if .*NonExistentErr`,
+			wantPrefix: "NonExistentErr",
+		},
+		{
+			name:       "func_short_prefix",
+			pattern:    `func .*NonExistentTarget`,
+			wantPrefix: "NonExistentTarget",
+		},
+		{
+			name:       "type_short_prefix",
+			pattern:    `type .*NonExistentConfig`,
+			wantPrefix: "NonExistentConfig",
+		},
+		{
+			name:       "anchored_short_prefix",
+			pattern:    `^func .*NonExistentTarget$`,
+			wantPrefix: "NonExistentTarget",
+		},
+		{
+			name:       "repeated_plus_after_short_prefix",
+			pattern:    `//.*(NonExistentTarget)+`,
+			wantPrefix: "NonExistentTarget",
+		},
+		{
+			name:       "repeated_min2_after_short_prefix",
+			pattern:    `//.*(NonExistentTarget){2,}`,
+			wantPrefix: "NonExistentTarget",
+		},
+		{
+			name:              "foldcase_after_short_prefix",
+			pattern:           `func (?i)NonExistentTarget`,
+			wantPrefix:        "",
+			wantPrefilterLen:  1,
+			wantPrefilterLit:  "tenttarget",
+			wantPrefilterFold: true,
+		},
+		{
+			name:              "foldcase_clean_ascii_after_short_prefix",
+			pattern:           `//.*(?i)UniqueTarget`,
+			wantPrefix:        "",
+			wantPrefilterLen:  1,
+			wantPrefilterLit:  "uniquetarget",
+			wantPrefilterFold: true,
+		},
+		{
+			name:       "foldcase_non_letter_longer_than_prefix",
+			pattern:    `//.*(?i)k123_456`,
+			wantPrefix: "123_456",
+		},
+		{
+			name:       "foldcase_shorter_retains_prefix",
+			pattern:    `func (?i)abc`,
+			wantPrefix: "func ",
+		},
+		{
+			name:       "equal_length_retains_prefix",
+			pattern:    `foo.*bar`,
+			wantPrefix: "foo",
+		},
+		{
+			name:       "alternation_does_not_replace_single_prefix",
+			pattern:    `//.*(AlphaTarget|BetaTarget)`,
+			wantPrefix: "//",
+		},
+		{
+			name:       "alternation_factored_common_prefix",
+			pattern:    `//.*(NonExistentAlpha|NonExistentBeta)`,
+			wantPrefix: "NonExistent",
+		},
+		{
+			name:         "pure_literal_keeps_complete",
+			pattern:      `foo`,
+			wantPrefix:   "foo",
+			wantComplete: true,
+		},
+		{
+			name:           "multiline_prefix_impossible",
+			pattern:        "foo\nbar",
+			wantImpossible: true,
+		},
+		{
+			name:           "multiline_prefix_with_suffix_impossible",
+			pattern:        "foo\nbar.*NonExistentTarget",
+			wantImpossible: true,
+		},
+		{
+			name:       "multiline_suffix_ignored_retains_prefix",
+			pattern:    "func .*NonExistentTarget\nbar",
+			wantPrefix: "func ",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			re := regexp.MustCompile(tc.pattern)
+			m := newGrepMatcher(re)
+			if string(m.prefix) != tc.wantPrefix || m.complete != tc.wantComplete || m.impossible != tc.wantImpossible {
+				t.Fatalf("pattern %q: got prefix=%q complete=%v impossible=%v; want prefix=%q complete=%v impossible=%v",
+					tc.pattern, string(m.prefix), m.complete, m.impossible,
+					tc.wantPrefix, tc.wantComplete, tc.wantImpossible)
+			}
+			if len(m.prefilter) != tc.wantPrefilterLen {
+				t.Fatalf("pattern %q: got prefilter len=%d (%+v); want %d",
+					tc.pattern, len(m.prefilter), m.prefilter, tc.wantPrefilterLen)
+			}
+			if tc.wantPrefilterLen > 0 {
+				if string(m.prefilter[0].needle) != tc.wantPrefilterLit || m.prefilter[0].foldCase != tc.wantPrefilterFold {
+					t.Fatalf("pattern %q: got prefilter[0]={needle:%q foldCase:%v}; want {needle:%q foldCase:%v}",
+						tc.pattern, string(m.prefilter[0].needle), m.prefilter[0].foldCase,
+						tc.wantPrefilterLit, tc.wantPrefilterFold)
+				}
+			}
+		})
+	}
+}
+
+func TestGrepMatcherShortPrefixEquivalence(t *testing.T) {
+	inputs := []struct {
+		name string
+		data string
+	}{
+		{
+			name: "go_like_mixed_lines",
+			data: "package demo\n" +
+				"// ordinary comment\n" +
+				"// hit NonExistentTarget here\n" +
+				"// NONEXISTENTTARGET uppercase\n" +
+				"if err != nil {\n" +
+				"\tif err == NonExistentErr {\n" +
+				"\t\treturn NonExistentErr\n" +
+				"\t}\n" +
+				"}\n" +
+				"func Alpha() {}\n" +
+				"func HandleNonExistentTarget(x int) int {\r\n" +
+				"\t// NonExistentTarget NonExistentTarget repeated\r\n" +
+				"\treturn x\r\n" +
+				"}\n" +
+				"func handle_nonexistenttarget_lower() {}\n" +
+				"type PlainConfig struct{}\n" +
+				"type CustomNonExistentConfig struct{}\n" +
+				"// UniqueTarget and UNIQUETARGET\n" +
+				"// Alpha NonExistentAlpha or NonExistentBeta\n" +
+				"foo\nbar\n",
+		},
+		{name: "empty", data: ""},
+		{name: "no_trailing_newline", data: "func HandleNonExistentTarget()"},
+	}
+
+	patterns := []string{
+		`//.*NonExistentTarget`,
+		`if .*NonExistentErr`,
+		`func .*NonExistentTarget`,
+		`type .*NonExistentConfig`,
+		`//.*(NonExistentTarget)+`,
+		`//.*(NonExistentTarget){2,}`,
+		`func (?i)NonExistentTarget`,
+		`//.*(?i)UniqueTarget`,
+		`^func .*NonExistentTarget`,
+		`(?m)^type .*NonExistentConfig struct\{\}$`,
+		`//.*(NonExistentAlpha|NonExistentBeta)`,
+		"foo\nbar.*NonExistentTarget",
+		"func .*NonExistentTarget\nbar",
+	}
+
+	for _, pat := range patterns {
+		re := regexp.MustCompile(pat)
+		for _, in := range inputs {
+			for _, maxHits := range []int{0, 1, 2} {
+				got := matcherScanLines(re, []byte(in.data), maxHits)
+				want := referenceScanLines(re, []byte(in.data), maxHits)
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("mismatch for pattern=%q input=%s maxHits=%d:\n got: %+v\nwant: %+v",
+						pat, in.name, maxHits, got, want)
+				}
+			}
+		}
+	}
+}
+
+func makeShortPrefixBenchBuffer(lines int) []byte {
+	var b strings.Builder
+	for i := range lines {
+		switch i % 3 {
+		case 0:
+			fmt.Fprintf(&b, "\t// ordinary comment line %04d for short-prefix benchmark\n", i)
+		case 1:
+			fmt.Fprintf(&b, "\tif err := checkWork(%d); err != nil { return err }\n", i)
+		default:
+			fmt.Fprintf(&b, "func HandleItem_%04d(x int) int { return x + %d }\n", i, i)
+		}
+	}
+	return []byte(b.String())
+}
+
+func BenchmarkGrepMatcher_ShortPrefix_ZeroMatch(b *testing.B) {
+	buf := makeShortPrefixBenchBuffer(600)
+	cases := []struct {
+		name    string
+		pattern string
+	}{
+		{name: "comment_short_prefix", pattern: `//.*NonExistentTarget`},
+		{name: "comment_forced_required", pattern: `.*//.*NonExistentTarget`},
+		{name: "if_short_prefix", pattern: `if .*NonExistentErr`},
+		{name: "if_forced_required", pattern: `.*if .*NonExistentErr`},
+		{name: "func_short_prefix", pattern: `func .*NonExistentTarget`},
+		{name: "func_forced_required", pattern: `.*func .*NonExistentTarget`},
+	}
+	for _, tc := range cases {
+		re := regexp.MustCompile(tc.pattern)
+		m := newGrepMatcher(re)
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				hits := 0
+				m.scanLines(buf, func(int, []byte) bool {
+					hits++
+					return true
+				})
+				if hits != 0 {
+					b.Fatalf("expected 0 hits, got %d", hits)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkFsGrep_ShortPrefix_200Files(b *testing.B) {
+	root := makeLargeGoRepo(b, 200)
+	cases := []struct {
+		name string
+		code string
+	}{
+		{name: "comment_short_prefix", code: `fs.grep("//.*NonExistentTarget", "**/*.go");`},
+		{name: "comment_forced_required", code: `fs.grep(".*//.*NonExistentTarget", "**/*.go");`},
+		{name: "func_short_prefix", code: `fs.grep("func .*NonExistentTarget", "**/*.go");`},
+		{name: "func_forced_required", code: `fs.grep(".*func .*NonExistentTarget", "**/*.go");`},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			benchSearchCode(b, root, tc.code)
+		})
+	}
+}

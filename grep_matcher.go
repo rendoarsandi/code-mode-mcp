@@ -95,14 +95,6 @@ func isPureLiteralSyntax(r *syntax.Regexp) bool {
 	}
 }
 
-func isPureLiteralRegexp(expr string) bool {
-	parsed, err := syntax.Parse(expr, syntax.Perl)
-	if err != nil {
-		return false
-	}
-	return isPureLiteralSyntax(parsed)
-}
-
 // extractRequiredLiteralSyntax returns the longest required case-sensitive
 // single-line literal substring from a parsed regexp AST. It only inspects
 // direct literals, capturing groups, and top-level concatenations, never
@@ -491,16 +483,40 @@ func newWordBoundaryMatcher(symbol string) grepMatcher {
 	}
 }
 
-// newGrepMatcher builds a grepMatcher from re by computing re.LiteralPrefix() once.
-// When re.LiteralPrefix() is empty (for example `\bfoo\b`), it first checks for
-// a strict `\b<literal>\b` pattern (enabling direct byte-level word-boundary
-// scanning while keeping complete=false), and otherwise falls back to
-// extracting a required case-sensitive literal substring from top-level
-// concatenations verified with re.Match.
+// newGrepMatcher builds a grepMatcher from re by computing re.LiteralPrefix()
+// once and, for all non-complete patterns, parsing re.String() once with
+// syntax.Parse to select the strongest single-line literal prefilter.
+//
+// If re.LiteralPrefix() contains '\n', the matcher is marked impossible
+// immediately. Pure unanchored literals keep the complete=true fast path.
+// Otherwise, re.LiteralPrefix() serves as the exact single-literal baseline and
+// is upgraded whenever AST extraction finds a strictly longer exact required
+// literal (including from OpPlus/OpRepeat) or a strictly longer single ASCII
+// case-folded literal. Multi-literal alternations are used only when no exact
+// single-literal baseline is available.
 func newGrepMatcher(re *regexp.Regexp) grepMatcher {
 	prefix, complete := re.LiteralPrefix()
-	if prefix == "" {
-		if parsed, err := syntax.Parse(re.String(), syntax.Perl); err == nil {
+	if strings.IndexByte(prefix, '\n') >= 0 {
+		return grepMatcher{re: re, impossible: true}
+	}
+
+	parsed, parseErr := syntax.Parse(re.String(), syntax.Perl)
+	if complete {
+		if prefix != "" && parseErr == nil && isPureLiteralSyntax(parsed) {
+			prefixBytes := []byte(prefix)
+			return grepMatcher{
+				re:           re,
+				prefix:       prefixBytes,
+				prefixAnchor: selectExactAnchor(prefixBytes),
+				complete:     true,
+			}
+		}
+		complete = false
+	}
+
+	bestExact := prefix
+	if parseErr == nil {
+		if prefix == "" {
 			if lit, ok := extractWordBoundaryLiteralSyntax(parsed); ok {
 				prefixBytes := []byte(lit)
 				return grepMatcher{
@@ -511,37 +527,41 @@ func newGrepMatcher(re *regexp.Regexp) grepMatcher {
 					wordBoundary: true,
 				}
 			}
-			if lit := extractRequiredLiteralSyntax(parsed); lit != "" {
-				prefixBytes := []byte(lit)
-				return grepMatcher{
-					re:           re,
-					prefix:       prefixBytes,
-					prefixAnchor: selectExactAnchor(prefixBytes),
-					complete:     false,
-				}
-			}
-			if prefilter := extractPrefilterSyntax(parsed); len(prefilter) > 0 {
+		}
+
+		if lit := extractRequiredLiteralSyntax(parsed); len(lit) > len(bestExact) {
+			bestExact = lit
+		}
+
+		if prefilter := extractPrefilterSyntax(parsed); len(prefilter) > 0 {
+			if bestExact == "" {
 				return grepMatcher{
 					re:        re,
 					prefilter: prefilter,
 				}
 			}
+			if len(prefilter) == 1 && len(prefilter[0].needle) > len(bestExact) {
+				if !prefilter[0].foldCase {
+					bestExact = string(prefilter[0].needle)
+				} else {
+					return grepMatcher{
+						re:        re,
+						prefilter: prefilter,
+					}
+				}
+			}
 		}
-		return grepMatcher{re: re}
 	}
-	if strings.IndexByte(prefix, '\n') >= 0 {
-		return grepMatcher{re: re, impossible: true}
+	if bestExact != "" {
+		prefixBytes := []byte(bestExact)
+		return grepMatcher{
+			re:           re,
+			prefix:       prefixBytes,
+			prefixAnchor: selectExactAnchor(prefixBytes),
+			complete:     false,
+		}
 	}
-	if complete {
-		complete = isPureLiteralRegexp(re.String())
-	}
-	prefixBytes := []byte(prefix)
-	return grepMatcher{
-		re:           re,
-		prefix:       prefixBytes,
-		prefixAnchor: selectExactAnchor(prefixBytes),
-		complete:     complete,
-	}
+	return grepMatcher{re: re}
 }
 
 // equalFoldASCII reports whether a equals lowerNeedle under ASCII-only case
