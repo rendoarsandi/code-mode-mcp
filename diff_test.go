@@ -159,6 +159,19 @@ func referenceDiffStats(oldText, newText string) (added, removed int) {
 	return added, removed
 }
 
+// diffStats returns exact added and removed line counts across all hunks.
+func diffStats(oldText, newText string) (added, removed int) {
+	if oldText == newText {
+		return 0, 0
+	}
+	oldBuf, oldLines := splitLinesPooled(oldText)
+	defer putDiffLinesBuf(oldBuf)
+	newBuf, newLines := splitLinesPooled(newText)
+	defer putDiffLinesBuf(newBuf)
+	res := myersLineDiffWithLimit(oldLines, newLines, 0)
+	return res.added, res.removed
+}
+
 func referenceFormatDiff(mode string, diffBytes *int, rel, oldText, newText string) string {
 	switch mode {
 	case "none":

@@ -1520,17 +1520,17 @@ func TestLineScanRingLookaheadAndBraceClosure(t *testing.T) {
 			t.Fatalf("multiline lookahead mismatch:\ngot:  %+v\nwant: %+v", got, want)
 		}
 
-		// Directly exercise ring.next and ring.at to confirm sequential and lookahead
-		// paths return identical scans without desynchronizing r.scanned.
+		// Directly exercise ring.at with interleaved lookahead to confirm sequential
+		// and lookahead paths return identical scans without desynchronizing r.scanned.
 		var ring lineScanRing
 		ring.init(lines, false, true)
 		var ref lineScanRing
 		ref.init(lines, false, true)
 		for i := range lines {
-			gotScan := ring.next(i)
+			gotScan := ring.at(i)
 			wantScan := ref.at(i)
 			if gotScan != wantScan {
-				t.Fatalf("line %d: ring.next=%+v, ref.at=%+v", i, gotScan, wantScan)
+				t.Fatalf("line %d: ring.at=%+v, ref.at=%+v", i, gotScan, wantScan)
 			}
 			// Trigger lookahead on multiline start lines.
 			if strings.Contains(lines[i], "(") && !strings.Contains(lines[i], ")") {

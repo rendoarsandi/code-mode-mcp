@@ -19,6 +19,8 @@ var newlineByteSlice = []byte{'\n'}
 // byte, and anchor is the index of either a case-invariant byte in needle
 // (preferred, for single-byte SIMD scanning) or the rarest ASCII letter in
 // needle when every byte is an ASCII letter (for dual-byte SIMD scanning).
+// When foldCase is false, anchor is the rarest byte index selected by
+// selectExactAnchor for single-byte SIMD scanning in indexExactAnchored.
 type prefilterLiteral struct {
 	needle   []byte
 	foldCase bool
@@ -31,6 +33,7 @@ type prefilterLiteral struct {
 type grepMatcher struct {
 	re           *regexp.Regexp
 	prefix       []byte
+	prefixAnchor int
 	prefilter    []prefilterLiteral
 	complete     bool
 	impossible   bool
@@ -90,14 +93,6 @@ func isPureLiteralSyntax(r *syntax.Regexp) bool {
 	default:
 		return false
 	}
-}
-
-func isPureLiteralRegexp(expr string) bool {
-	parsed, err := syntax.Parse(expr, syntax.Perl)
-	if err != nil {
-		return false
-	}
-	return isPureLiteralSyntax(parsed)
 }
 
 // extractRequiredLiteralSyntax returns the longest required case-sensitive
@@ -181,9 +176,70 @@ var asciiLetterFreqRank = [26]uint8{
 	0,  // z
 }
 
+// exactByteFreqRank ranks all 256 byte values by approximate frequency in
+// source code and ASCII text (0 = rarest, 255 = most common).
+// Non-ASCII bytes (0x80..0xFF) default to 0 (rarest), followed by control
+// bytes, symbols/punctuation, uppercase letters, digits, rare lowercase
+// letters, common lowercase letters, and whitespace last.
+var exactByteFreqRank = [256]uint8{
+	// Control bytes (excluding \t, \n, \r).
+	0x00: 1, 0x01: 1, 0x02: 1, 0x03: 1, 0x04: 1, 0x05: 1, 0x06: 1, 0x07: 1,
+	0x08: 1, 0x0B: 1, 0x0C: 1, 0x0E: 1, 0x0F: 1, 0x10: 1, 0x11: 1, 0x12: 1,
+	0x13: 1, 0x14: 1, 0x15: 1, 0x16: 1, 0x17: 1, 0x18: 1, 0x19: 1, 0x1A: 1,
+	0x1B: 1, 0x1C: 1, 0x1D: 1, 0x1E: 1, 0x1F: 1, 0x7F: 1,
+
+	// Symbols and punctuation (rarest to most common in code).
+	'~': 10, '`': 11, '@': 12, '^': 13, '$': 14, '?': 15, '\\': 16, '|': 17,
+	'%': 18, '!': 19, '&': 20, '#': 21, '+': 22, '<': 23, '>': 24, '\'': 25,
+	'[': 26, ']': 27, ';': 28, '_': 29, '*': 30, '-': 31, ':': 32, '{': 33,
+	'}': 34, '"': 35, '/': 36, '=': 37, ',': 38, '(': 39, ')': 40, '.': 41,
+
+	// Uppercase ASCII letters (mirroring asciiLetterFreqRank + 50).
+	'Z': 50, 'Q': 51, 'J': 52, 'X': 53, 'K': 54, 'V': 55, 'B': 56, 'Y': 57,
+	'W': 58, 'G': 59, 'P': 60, 'F': 61, 'M': 62, 'U': 63, 'C': 64, 'D': 65,
+	'L': 66, 'H': 67, 'R': 68, 'S': 69, 'N': 70, 'I': 71, 'O': 72, 'A': 73,
+	'T': 74, 'E': 75,
+
+	// ASCII digits.
+	'9': 80, '8': 81, '7': 82, '6': 83, '5': 84, '4': 85, '3': 86, '2': 87,
+	'1': 88, '0': 89,
+
+	// Lowercase ASCII letters (mirroring asciiLetterFreqRank + 100).
+	'z': 100, 'q': 101, 'j': 102, 'x': 103, 'k': 104, 'v': 105, 'b': 106, 'y': 107,
+	'w': 108, 'g': 109, 'p': 110, 'f': 111, 'm': 112, 'u': 113, 'c': 114, 'd': 115,
+	'l': 116, 'h': 117, 'r': 118, 's': 119, 'n': 120, 'i': 121, 'o': 122, 'a': 123,
+	't': 124, 'e': 125,
+
+	// Whitespace (most common).
+	'\r': 250, '\t': 252, '\n': 254, ' ': 255,
+}
+
+// selectExactAnchor returns the earliest index of the rarest byte in needle
+// according to exactByteFreqRank. For empty or 1-byte needles it returns 0.
+func selectExactAnchor(needle []byte) int {
+	if len(needle) <= 1 {
+		return 0
+	}
+	bestIdx := 0
+	bestRank := exactByteFreqRank[needle[0]]
+	if bestRank == 0 {
+		return 0
+	}
+	for i := 1; i < len(needle); i++ {
+		if rank := exactByteFreqRank[needle[i]]; rank < bestRank {
+			bestRank = rank
+			bestIdx = i
+			if bestRank == 0 {
+				break
+			}
+		}
+	}
+	return bestIdx
+}
+
 // makeFoldCasePrefilterLiteral builds a prefilterLiteral from a non-empty
 // lowercase ASCII byte slice. If the slice contains no ASCII letters, foldCase
-// is cleared so scanning can use bytes.Index directly.
+// is cleared so scanning can use indexExactAnchored with a rare-byte anchor.
 func makeFoldCasePrefilterLiteral(lower []byte) prefilterLiteral {
 	hasLetter := false
 	anchor := -1
@@ -204,7 +260,7 @@ func makeFoldCasePrefilterLiteral(lower []byte) prefilterLiteral {
 		}
 	}
 	if !hasLetter {
-		return prefilterLiteral{needle: lower, foldCase: false, anchor: -1}
+		return prefilterLiteral{needle: lower, foldCase: false, anchor: selectExactAnchor(lower)}
 	}
 	if anchor < 0 {
 		anchor = rarestLetterIdx
@@ -300,7 +356,8 @@ func extractPrefilterSyntax(r *syntax.Regexp) []prefilterLiteral {
 		if strings.IndexByte(s, '\n') >= 0 {
 			return nil
 		}
-		return []prefilterLiteral{{needle: []byte(s), foldCase: false, anchor: -1}}
+		needle := []byte(s)
+		return []prefilterLiteral{{needle: needle, foldCase: false, anchor: selectExactAnchor(needle)}}
 	case syntax.OpCapture, syntax.OpPlus:
 		if len(r.Sub) == 1 {
 			return extractPrefilterSyntax(r.Sub[0])
@@ -418,57 +475,93 @@ func newWordBoundaryMatcher(symbol string) grepMatcher {
 	if strings.IndexByte(symbol, '\n') >= 0 {
 		return grepMatcher{impossible: true}
 	}
+	prefix := []byte(symbol)
 	return grepMatcher{
-		prefix:       []byte(symbol),
+		prefix:       prefix,
+		prefixAnchor: selectExactAnchor(prefix),
 		wordBoundary: true,
 	}
 }
 
-// newGrepMatcher builds a grepMatcher from re by computing re.LiteralPrefix() once.
-// When re.LiteralPrefix() is empty (for example `\bfoo\b`), it first checks for
-// a strict `\b<literal>\b` pattern (enabling direct byte-level word-boundary
-// scanning while keeping complete=false), and otherwise falls back to
-// extracting a required case-sensitive literal substring from top-level
-// concatenations verified with re.Match.
+// newGrepMatcher builds a grepMatcher from re by computing re.LiteralPrefix()
+// once and, for all non-complete patterns, parsing re.String() once with
+// syntax.Parse to select the strongest single-line literal prefilter.
+//
+// If re.LiteralPrefix() contains '\n', the matcher is marked impossible
+// immediately. Pure unanchored literals keep the complete=true fast path.
+// Otherwise, re.LiteralPrefix() serves as the exact single-literal baseline and
+// is upgraded whenever AST extraction finds a strictly longer exact required
+// literal (including from OpPlus/OpRepeat) or a strictly longer single ASCII
+// case-folded literal. Multi-literal alternations are used only when no exact
+// single-literal baseline is available.
 func newGrepMatcher(re *regexp.Regexp) grepMatcher {
 	prefix, complete := re.LiteralPrefix()
-	if prefix == "" {
-		if parsed, err := syntax.Parse(re.String(), syntax.Perl); err == nil {
+	if strings.IndexByte(prefix, '\n') >= 0 {
+		return grepMatcher{re: re, impossible: true}
+	}
+
+	parsed, parseErr := syntax.Parse(re.String(), syntax.Perl)
+	if complete {
+		if prefix != "" && parseErr == nil && isPureLiteralSyntax(parsed) {
+			prefixBytes := []byte(prefix)
+			return grepMatcher{
+				re:           re,
+				prefix:       prefixBytes,
+				prefixAnchor: selectExactAnchor(prefixBytes),
+				complete:     true,
+			}
+		}
+		complete = false
+	}
+
+	bestExact := prefix
+	if parseErr == nil {
+		if prefix == "" {
 			if lit, ok := extractWordBoundaryLiteralSyntax(parsed); ok {
+				prefixBytes := []byte(lit)
 				return grepMatcher{
 					re:           re,
-					prefix:       []byte(lit),
+					prefix:       prefixBytes,
+					prefixAnchor: selectExactAnchor(prefixBytes),
 					complete:     false,
 					wordBoundary: true,
 				}
 			}
-			if lit := extractRequiredLiteralSyntax(parsed); lit != "" {
-				return grepMatcher{
-					re:       re,
-					prefix:   []byte(lit),
-					complete: false,
-				}
-			}
-			if prefilter := extractPrefilterSyntax(parsed); len(prefilter) > 0 {
+		}
+
+		if lit := extractRequiredLiteralSyntax(parsed); len(lit) > len(bestExact) {
+			bestExact = lit
+		}
+
+		if prefilter := extractPrefilterSyntax(parsed); len(prefilter) > 0 {
+			if bestExact == "" {
 				return grepMatcher{
 					re:        re,
 					prefilter: prefilter,
 				}
 			}
+			if len(prefilter) == 1 && len(prefilter[0].needle) > len(bestExact) {
+				if !prefilter[0].foldCase {
+					bestExact = string(prefilter[0].needle)
+				} else {
+					return grepMatcher{
+						re:        re,
+						prefilter: prefilter,
+					}
+				}
+			}
 		}
-		return grepMatcher{re: re}
 	}
-	if strings.IndexByte(prefix, '\n') >= 0 {
-		return grepMatcher{re: re, impossible: true}
+	if bestExact != "" {
+		prefixBytes := []byte(bestExact)
+		return grepMatcher{
+			re:           re,
+			prefix:       prefixBytes,
+			prefixAnchor: selectExactAnchor(prefixBytes),
+			complete:     false,
+		}
 	}
-	if complete {
-		complete = isPureLiteralRegexp(re.String())
-	}
-	return grepMatcher{
-		re:       re,
-		prefix:   []byte(prefix),
-		complete: complete,
-	}
+	return grepMatcher{re: re}
 }
 
 // equalFoldASCII reports whether a equals lowerNeedle under ASCII-only case
@@ -555,6 +648,40 @@ func indexFoldASCII(data, lowerNeedle []byte, anchor int) int {
 	return -1
 }
 
+// indexExactAnchored returns the index of the first exact-case occurrence of
+// needle in data, or -1 if not found. For multi-byte needles it scans for the
+// precomputed rare byte needle[anchor] via bytes.IndexByte and verifies
+// candidate positions with bytes.Equal.
+func indexExactAnchored(data, needle []byte, anchor int) int {
+	n := len(needle)
+	if n == 0 {
+		return 0
+	}
+	if len(data) < n {
+		return -1
+	}
+	if n == 1 {
+		return bytes.IndexByte(data, needle[0])
+	}
+	if anchor < 0 || anchor >= n {
+		anchor = 0
+	}
+	limit := len(data) - n
+	target := needle[anchor]
+	for pos := 0; pos <= limit; {
+		rel := bytes.IndexByte(data[pos+anchor:limit+anchor+1], target)
+		if rel < 0 {
+			return -1
+		}
+		idx := pos + rel
+		if bytes.Equal(data[idx:idx+n], needle) {
+			return idx
+		}
+		pos = idx + 1
+	}
+	return -1
+}
+
 // indexPrefilter returns the earliest match offset and matched literal length
 // across m.prefilter in buf, or (-1, 0) if no literal matches.
 func (m grepMatcher) indexPrefilter(buf []byte) (int, int) {
@@ -572,7 +699,7 @@ func (m grepMatcher) indexPrefilter(buf []byte) (int, int) {
 		if lit.foldCase {
 			idx = indexFoldASCII(searchBuf, lit.needle, lit.anchor)
 		} else {
-			idx = bytes.Index(searchBuf, lit.needle)
+			idx = indexExactAnchored(searchBuf, lit.needle, lit.anchor)
 		}
 		if idx >= 0 && (best < 0 || idx < best) {
 			best = idx
@@ -589,9 +716,9 @@ func (m grepMatcher) indexPrefilter(buf []byte) (int, int) {
 // data. Returning false from fn stops scanning immediately.
 //
 // When the regexp has a non-empty literal prefix without '\n', scanLines uses
-// bytes.Index to skip non-matching buffers in a single pass and jump directly
-// between candidate lines. When prefix is empty but prefilter literals were
-// extracted (ASCII case-folded or bounded alternation), it scans for the
+// indexExactAnchored to skip non-matching buffers in a single pass and jump
+// directly between candidate lines. When prefix is empty but prefilter literals
+// were extracted (ASCII case-folded or bounded alternation), it scans for the
 // earliest prefilter literal and verifies candidate lines with m.re.Match.
 // Otherwise it falls back to the per-line re.Match loop without calling
 // whole-buffer re.Match(data).
@@ -678,7 +805,7 @@ func (m grepMatcher) scanLines(data []byte, fn func(lineNum int, lineBytes []byt
 	countedPos := 0
 	lineNum := 1
 	for pos < len(data) {
-		rel := bytes.Index(data[pos:], m.prefix)
+		rel := indexExactAnchored(data[pos:], m.prefix, m.prefixAnchor)
 		if rel < 0 {
 			return
 		}

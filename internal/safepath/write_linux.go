@@ -7,15 +7,45 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
+	"unsafe"
+)
+
+const (
+	// Linux openat2(2) syscall number (unified across Linux architectures since 5.6)
+	// and resolve flags from <linux/openat2.h>.
+	sysOpenat2        = 437
+	resolveNoSymlinks = 0x04
+	resolveBeneath    = 0x08
+)
+
+// openHow matches Linux struct open_how (24 bytes) for openat2(2).
+type openHow struct {
+	flags   uint64
+	mode    uint64
+	resolve uint64
+}
+
+var (
+	// openat2Disabled latches to true if the kernel or seccomp policy rejects
+	// openat2 with ENOSYS or EPERM, routing subsequent operations through
+	// openParentDirAt.
+	openat2Disabled atomic.Bool
+
+	// openat2Call is overridden in unit tests to simulate ENOSYS/EPERM/EAGAIN/EXDEV.
+	openat2Call = openat2WithEINTR
 )
 
 // Root holds a pinned directory file descriptor for a canonical workspace root.
 // All file writes and removals performed through Root traverse path components
-// relative to the pinned root descriptor with O_DIRECTORY|O_NOFOLLOW so
-// concurrent symlink swaps on intermediate directories or leaf files cannot
-// escape the workspace root.
+// relative to the pinned root descriptor with RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS
+// (via openat2 on Linux 5.6+) or O_DIRECTORY|O_NOFOLLOW fallback so concurrent
+// symlink swaps on intermediate directories or leaf files cannot escape the
+// workspace root.
 type Root struct {
 	mu   sync.RWMutex
 	path string
@@ -55,17 +85,21 @@ func (r *Root) Close() error {
 }
 
 // WriteRegularFile writes data to targetAbs relative to the pinned Root.
-// Missing intermediate directories inside the root are created via mkdirat and
-// re-opened with O_DIRECTORY|O_NOFOLLOW. The leaf file is opened with
-// O_WRONLY|O_CREAT|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC (without O_TRUNC), verified
-// to be a regular file via f.Stat(), and only then truncated and written.
+// On Linux 5.6+, it first attempts a single openat2 call with
+// RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS and
+// O_WRONLY|O_CREAT|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC (without O_TRUNC).
+// If parent directories are missing (ENOENT), a concurrent rename race occurs
+// (EAGAIN), or openat2 is unavailable (ENOSYS/EPERM), it falls back to creating
+// missing intermediate directories via mkdirat and re-opening them with
+// O_DIRECTORY|O_NOFOLLOW. The opened leaf is always verified to be a regular
+// file via f.Stat() before truncating and writing.
 // It returns createdParents=true if any intermediate directory was created.
 func (r *Root) WriteRegularFile(targetAbs string, data []byte, perm os.FileMode) (bool, error) {
 	if r == nil {
 		return false, errors.New("safepath: nil root")
 	}
 	cleanTarget := filepath.Clean(targetAbs)
-	dirSegs, leaf, err := splitContainedPath(r.path, cleanTarget)
+	relPath, err := containedRelPath(r.path, cleanTarget)
 	if err != nil {
 		return false, fmt.Errorf("write %s: %w", cleanTarget, err)
 	}
@@ -76,6 +110,35 @@ func (r *Root) WriteRegularFile(targetAbs string, data []byte, perm os.FileMode)
 		return false, fmt.Errorf("write %s: root directory is closed", cleanTarget)
 	}
 
+	flags := syscall.O_WRONLY | syscall.O_CREAT | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
+	mode := uint32(perm.Perm())
+
+	if !openat2Disabled.Load() {
+		how := openHow{
+			flags:   uint64(flags),
+			mode:    uint64(mode),
+			resolve: resolveBeneath | resolveNoSymlinks,
+		}
+		leafFD, openErr := openat2Call(r.fd, relPath, &how)
+		if openErr == nil {
+			f := os.NewFile(uintptr(leafFD), cleanTarget)
+			if err := writeOpenedRegularFile(f, cleanTarget, data); err != nil {
+				return false, err
+			}
+			return false, nil
+		}
+		if shouldDisableOpenat2(r.fd, openErr) {
+			openat2Disabled.Store(true)
+		} else if !errors.Is(openErr, syscall.ENOENT) && !errors.Is(openErr, syscall.EAGAIN) {
+			return false, formatWriteOpenError(cleanTarget, openErr)
+		}
+	}
+
+	dirSegs, leaf, err := splitContainedPath(r.path, cleanTarget)
+	if err != nil {
+		return false, fmt.Errorf("write %s: %w", cleanTarget, err)
+	}
+
 	parentFD, closeParent, createdParents, err := openParentDirAt(r.fd, dirSegs, true)
 	if err != nil {
 		return createdParents, formatWriteOpenError(cleanTarget, err)
@@ -84,8 +147,7 @@ func (r *Root) WriteRegularFile(targetAbs string, data []byte, perm os.FileMode)
 		defer func() { _ = syscall.Close(parentFD) }()
 	}
 
-	flags := syscall.O_WRONLY | syscall.O_CREAT | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
-	leafFD, err := openatWithEINTR(parentFD, leaf, flags, uint32(perm.Perm()))
+	leafFD, err := openatWithEINTR(parentFD, leaf, flags, mode)
 	if err != nil {
 		return createdParents, formatWriteOpenError(cleanTarget, err)
 	}
@@ -97,14 +159,17 @@ func (r *Root) WriteRegularFile(targetAbs string, data []byte, perm os.FileMode)
 	return createdParents, nil
 }
 
-// RemoveFile removes targetAbs relative to the pinned Root using unlinkat after
-// walking all intermediate directories with O_DIRECTORY|O_NOFOLLOW.
+// RemoveFile removes targetAbs relative to the pinned Root using unlinkat.
+// For root-level files it unlinks directly against r.fd; for nested files it
+// opens the parent directory with a single openat2 call
+// (RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS) or falls back to openParentDirAt with
+// O_DIRECTORY|O_NOFOLLOW.
 func (r *Root) RemoveFile(targetAbs string) error {
 	if r == nil {
 		return errors.New("safepath: nil root")
 	}
 	cleanTarget := filepath.Clean(targetAbs)
-	dirSegs, leaf, err := splitContainedPath(r.path, cleanTarget)
+	relPath, err := containedRelPath(r.path, cleanTarget)
 	if err != nil {
 		return fmt.Errorf("remove %s: %w", cleanTarget, err)
 	}
@@ -115,9 +180,35 @@ func (r *Root) RemoveFile(targetAbs string) error {
 		return fmt.Errorf("remove %s: root directory is closed", cleanTarget)
 	}
 
-	parentFD, closeParent, _, err := openParentDirAt(r.fd, dirSegs, false)
-	if err != nil {
-		return &os.PathError{Op: "remove", Path: cleanTarget, Err: err}
+	parentRel, leaf := splitRelParentLeaf(relPath)
+	parentFD := r.fd
+	closeParent := false
+	if parentRel != "" {
+		usedFastPath := false
+		if !openat2Disabled.Load() {
+			how := openHow{
+				flags:   uint64(syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC),
+				resolve: resolveBeneath | resolveNoSymlinks,
+			}
+			fd, openErr := openat2Call(r.fd, parentRel, &how)
+			if openErr == nil {
+				parentFD = fd
+				closeParent = true
+				usedFastPath = true
+			} else if shouldDisableOpenat2(r.fd, openErr) {
+				openat2Disabled.Store(true)
+			} else if !errors.Is(openErr, syscall.EAGAIN) {
+				return &os.PathError{Op: "remove", Path: cleanTarget, Err: openErr}
+			}
+		}
+		if !usedFastPath {
+			dirSegs := strings.Split(parentRel, string(filepath.Separator))
+			var openErr error
+			parentFD, closeParent, _, openErr = openParentDirAt(r.fd, dirSegs, false)
+			if openErr != nil {
+				return &os.PathError{Op: "remove", Path: cleanTarget, Err: openErr}
+			}
+		}
 	}
 	if closeParent {
 		defer func() { _ = syscall.Close(parentFD) }()
@@ -127,6 +218,53 @@ func (r *Root) RemoveFile(targetAbs string) error {
 		return &os.PathError{Op: "remove", Path: cleanTarget, Err: err}
 	}
 	return nil
+}
+
+func shouldDisableOpenat2(rootFD int, openErr error) bool {
+	if errors.Is(openErr, syscall.ENOSYS) {
+		return true
+	}
+	if !errors.Is(openErr, syscall.EPERM) {
+		return false
+	}
+	// Distinguish syscall-level seccomp EPERM from target-specific EPERM
+	// (e.g. immutable file or fs.protected_regular) by probing "." under rootFD.
+	probeHow := openHow{
+		flags:   uint64(syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_CLOEXEC),
+		resolve: resolveBeneath | resolveNoSymlinks,
+	}
+	probeFD, probeErr := openat2Call(rootFD, ".", &probeHow)
+	if probeErr == nil {
+		_ = syscall.Close(probeFD)
+		return false
+	}
+	return errors.Is(probeErr, syscall.ENOSYS) || errors.Is(probeErr, syscall.EPERM)
+}
+
+func openat2WithEINTR(dirfd int, path string, how *openHow) (int, error) {
+	pathPtr, err := syscall.BytePtrFromString(path)
+	if err != nil {
+		return -1, err
+	}
+	for {
+		fd, _, errno := syscall.Syscall6(
+			sysOpenat2,
+			uintptr(dirfd),
+			uintptr(unsafe.Pointer(pathPtr)),
+			uintptr(unsafe.Pointer(how)),
+			unsafe.Sizeof(*how),
+			0,
+			0,
+		)
+		runtime.KeepAlive(pathPtr)
+		runtime.KeepAlive(how)
+		if errno == 0 {
+			return int(fd), nil
+		}
+		if errno != syscall.EINTR {
+			return -1, errno
+		}
+	}
 }
 
 func openParentDirAt(rootFD int, dirSegs []string, createMissing bool) (fd int, closeFD bool, created bool, err error) {

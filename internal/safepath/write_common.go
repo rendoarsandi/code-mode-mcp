@@ -40,20 +40,42 @@ func RemoveFileContained(rootDir, targetAbs string) error {
 	return root.RemoveFile(targetAbs)
 }
 
-func splitContainedPath(rootDir, cleanTarget string) ([]string, string, error) {
+func containedRelPath(rootDir, cleanTarget string) (string, error) {
 	rel, ok := RelWithinRoot(rootDir, cleanTarget)
 	if !ok {
-		return nil, "", fmt.Errorf("path %q escapes workspace root %q", cleanTarget, rootDir)
+		return "", fmt.Errorf("path %q escapes workspace root %q", cleanTarget, rootDir)
 	}
 	if rel == "" || rel == "." {
-		return nil, "", errors.New("is a directory")
+		return "", errors.New("is a directory")
 	}
-	segs := strings.Split(rel, string(filepath.Separator))
-	for _, seg := range segs {
-		if seg == "" || seg == "." || seg == ".." {
-			return nil, "", fmt.Errorf("invalid path segment %q in %q", seg, cleanTarget)
+	const sep = byte(filepath.Separator)
+	segStart := 0
+	for i := 0; i <= len(rel); i++ {
+		if i == len(rel) || rel[i] == sep {
+			seg := rel[segStart:i]
+			if seg == "" || seg == "." || seg == ".." {
+				return "", fmt.Errorf("invalid path segment %q in %q", seg, cleanTarget)
+			}
+			segStart = i + 1
 		}
 	}
+	return rel, nil
+}
+
+func splitRelParentLeaf(rel string) (parentRel, leaf string) {
+	idx := strings.LastIndexByte(rel, byte(filepath.Separator))
+	if idx < 0 {
+		return "", rel
+	}
+	return rel[:idx], rel[idx+1:]
+}
+
+func splitContainedPath(rootDir, cleanTarget string) ([]string, string, error) {
+	rel, err := containedRelPath(rootDir, cleanTarget)
+	if err != nil {
+		return nil, "", err
+	}
+	segs := strings.Split(rel, string(filepath.Separator))
 	return segs[:len(segs)-1], segs[len(segs)-1], nil
 }
 

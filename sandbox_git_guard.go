@@ -74,26 +74,163 @@ func (s *sandbox) readCachedGitCommonDirFile(cleanDir string) ([]byte, bool) {
 	return data, ok
 }
 
-func (s *sandbox) scanWorkspaceCommonDirs(boundaryRoot string) workspaceCommonDirCache {
+func (s *sandbox) resolveWorkspaceCommonDirScanRoot(boundaryRoot string) (string, workspaceCommonDirCache, bool) {
 	scanRoot := boundaryRoot
 	if scanRoot == "" {
 		scanRoot = s.root
 	}
 	if scanRoot == "" {
-		return workspaceCommonDirCache{}
+		return "", workspaceCommonDirCache{}, false
 	}
-	var (
-		canonRoot string
-		err       error
-	)
+	var canonRoot string
 	if gb := s.gitBoundaryRoot(); gb != "" && filepath.Clean(scanRoot) == filepath.Clean(gb) {
 		canonRoot = s.canonicalGitBoundaryRoot()
 	}
 	if canonRoot == "" {
+		var err error
 		canonRoot, err = safepath.ResolveCanonicalPath(scanRoot)
 		if err != nil {
-			return workspaceCommonDirCache{root: filepath.Clean(scanRoot), truncated: true}
+			return "", workspaceCommonDirCache{root: filepath.Clean(scanRoot), truncated: true}, false
 		}
+	}
+	return canonRoot, workspaceCommonDirCache{}, true
+}
+
+type workspaceCommonDirQueueItem struct {
+	dir   string
+	depth int
+}
+
+type workspaceCommonDirScanner struct {
+	canonRoot      string
+	maxEntries     int
+	queue          []workspaceCommonDirQueueItem
+	visitedCanon   map[string]bool
+	seenGitDir     map[string]bool
+	gitDirs        []string
+	visitedEntries int
+	truncated      bool
+}
+
+func newWorkspaceCommonDirScanner(canonRoot string, maxEntries int) *workspaceCommonDirScanner {
+	return &workspaceCommonDirScanner{
+		canonRoot:    canonRoot,
+		maxEntries:   maxEntries,
+		queue:        []workspaceCommonDirQueueItem{{dir: canonRoot, depth: 0}},
+		visitedCanon: map[string]bool{canonRoot: true},
+		seenGitDir:   make(map[string]bool),
+	}
+}
+
+func (sc *workspaceCommonDirScanner) addGitDir(d string) {
+	cd := filepath.Clean(d)
+	if !sc.seenGitDir[cd] {
+		sc.seenGitDir[cd] = true
+		sc.gitDirs = append(sc.gitDirs, cd)
+	}
+}
+
+func (sc *workspaceCommonDirScanner) scan() workspaceCommonDirCache {
+	for len(sc.queue) > 0 && !sc.truncated {
+		item := sc.queue[0]
+		sc.queue = sc.queue[1:]
+		sc.scanDir(item)
+	}
+	return workspaceCommonDirCache{
+		root:      sc.canonRoot,
+		gitDirs:   sc.gitDirs,
+		truncated: sc.truncated,
+	}
+}
+
+func (sc *workspaceCommonDirScanner) scanDir(item workspaceCommonDirQueueItem) {
+	entries, err := os.ReadDir(item.dir)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			sc.truncated = true
+		}
+		return
+	}
+	for _, entry := range entries {
+		sc.visitedEntries++
+		if sc.visitedEntries > sc.maxEntries {
+			sc.truncated = true
+			return
+		}
+		sc.inspectEntry(item, entry)
+	}
+}
+
+func isCommonDirFileEntry(fullPath string, entry fs.DirEntry, isSymlink bool) bool {
+	if !strings.EqualFold(entry.Name(), "commondir") || entry.IsDir() {
+		return false
+	}
+	if !isSymlink {
+		return true
+	}
+	info, err := os.Stat(fullPath)
+	return err != nil || !info.IsDir()
+}
+
+func (sc *workspaceCommonDirScanner) inspectEntry(item workspaceCommonDirQueueItem, entry fs.DirEntry) {
+	fullPath := filepath.Join(item.dir, entry.Name())
+	isSymlink := entry.Type()&fs.ModeSymlink != 0
+
+	if isCommonDirFileEntry(fullPath, entry, isSymlink) {
+		sc.addGitDir(item.dir)
+		return
+	}
+	if isSymlink {
+		sc.inspectSymlink(fullPath, item.depth)
+		return
+	}
+	if entry.IsDir() {
+		sc.enqueueDir(fullPath, item.depth+1)
+	}
+}
+
+func (sc *workspaceCommonDirScanner) inspectSymlink(fullPath string, depth int) {
+	resolved, err := safepath.ResolveCanonicalPath(fullPath)
+	if err != nil {
+		sc.truncated = true
+		return
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			sc.truncated = true
+		}
+		return
+	}
+	if !info.IsDir() {
+		return
+	}
+	// Check whether the symlinked directory itself directly contains a
+	// commondir file so relative commondir targets resolve from the
+	// symlink path as well as any canonical path inside canonRoot.
+	if _, err := os.Lstat(filepath.Join(fullPath, "commondir")); err == nil {
+		sc.addGitDir(fullPath)
+	}
+	if safepath.IsWithinRoot(sc.canonRoot, resolved) && !sc.visitedCanon[resolved] {
+		sc.enqueueDir(resolved, depth+1)
+	}
+}
+
+func (sc *workspaceCommonDirScanner) enqueueDir(dir string, nextDepth int) {
+	if nextDepth > maxWorkspaceCommonDirScanDepth {
+		sc.truncated = true
+		return
+	}
+	if !sc.visitedCanon[dir] {
+		sc.visitedCanon[dir] = true
+		sc.queue = append(sc.queue, workspaceCommonDirQueueItem{dir: dir, depth: nextDepth})
+	}
+}
+
+func (s *sandbox) scanWorkspaceCommonDirs(boundaryRoot string) workspaceCommonDirCache {
+	canonRoot, fallback, ok := s.resolveWorkspaceCommonDirScanRoot(boundaryRoot)
+	if !ok {
+		return fallback
 	}
 	if s.workspaceCommonDirs != nil && s.workspaceCommonDirs.root == canonRoot {
 		return *s.workspaceCommonDirs
@@ -112,109 +249,7 @@ func (s *sandbox) scanWorkspaceCommonDirs(boundaryRoot string) workspaceCommonDi
 		}
 	}
 
-	type dirQueueItem struct {
-		dir   string
-		depth int
-	}
-	queue := []dirQueueItem{{dir: canonRoot, depth: 0}}
-	visitedCanon := map[string]bool{canonRoot: true}
-	seenGitDir := make(map[string]bool)
-	var gitDirs []string
-	addGitDir := func(d string) {
-		cd := filepath.Clean(d)
-		if !seenGitDir[cd] {
-			seenGitDir[cd] = true
-			gitDirs = append(gitDirs, cd)
-		}
-	}
-
-	visitedEntries := 0
-	truncated := false
-	for len(queue) > 0 && !truncated {
-		item := queue[0]
-		queue = queue[1:]
-
-		entries, err := os.ReadDir(item.dir)
-		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				truncated = true
-			}
-			continue
-		}
-		for _, entry := range entries {
-			visitedEntries++
-			if visitedEntries > maxEntries {
-				truncated = true
-				break
-			}
-			name := entry.Name()
-			fullPath := filepath.Join(item.dir, name)
-			isSymlink := entry.Type()&fs.ModeSymlink != 0
-
-			if strings.EqualFold(name, "commondir") {
-				if !entry.IsDir() {
-					if isSymlink {
-						if info, serr := os.Stat(fullPath); serr != nil || !info.IsDir() {
-							addGitDir(item.dir)
-							continue
-						}
-					} else {
-						addGitDir(item.dir)
-						continue
-					}
-				}
-			}
-
-			if isSymlink {
-				resolved, rerr := safepath.ResolveCanonicalPath(fullPath)
-				if rerr != nil {
-					truncated = true
-					continue
-				}
-				info, serr := os.Stat(resolved)
-				if serr != nil {
-					if !errors.Is(serr, os.ErrNotExist) {
-						truncated = true
-					}
-					continue
-				}
-				if info.IsDir() {
-					// Check whether the symlinked directory itself directly contains a
-					// commondir file so relative commondir targets resolve from the
-					// symlink path as well as any canonical path inside canonRoot.
-					if _, lerr := os.Lstat(filepath.Join(fullPath, "commondir")); lerr == nil {
-						addGitDir(fullPath)
-					}
-					if safepath.IsWithinRoot(canonRoot, resolved) && !visitedCanon[resolved] {
-						if item.depth+1 > maxWorkspaceCommonDirScanDepth {
-							truncated = true
-						} else {
-							visitedCanon[resolved] = true
-							queue = append(queue, dirQueueItem{dir: resolved, depth: item.depth + 1})
-						}
-					}
-				}
-				continue
-			}
-
-			if entry.IsDir() {
-				if item.depth+1 > maxWorkspaceCommonDirScanDepth {
-					truncated = true
-					continue
-				}
-				if !visitedCanon[fullPath] {
-					visitedCanon[fullPath] = true
-					queue = append(queue, dirQueueItem{dir: fullPath, depth: item.depth + 1})
-				}
-			}
-		}
-	}
-
-	res := workspaceCommonDirCache{
-		root:      canonRoot,
-		gitDirs:   gitDirs,
-		truncated: truncated,
-	}
+	res := newWorkspaceCommonDirScanner(canonRoot, maxEntries).scan()
 	s.workspaceCommonDirs = &res
 	if globalCacheAllowed && !globalJobs.HasRunningJobs() {
 		globalWorkspaceCommonDirs.put(cacheKey, res)

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"unicode/utf8"
+	"unsafe"
 
 	"code-mode-mcp/internal/safepath"
 
@@ -252,21 +253,103 @@ func countLinesBytes(data []byte) int {
 	return n
 }
 
+// linePrefixCounter formats right-aligned "\n<digits>:" prefixes in place on the stack,
+// avoiding per-line strconv.AppendInt calls for non-negative line numbers.
+type linePrefixCounter struct {
+	buf  [24]byte // right-aligned: buf[pos:] == "\n<digits>:", first line uses buf[pos+1:]
+	pos  int      // index of leading '\n'
+	line int      // current line number
+}
+
+func newLinePrefixCounter(startLine int) linePrefixCounter {
+	var c linePrefixCounter
+	c.line = startLine
+	if startLine >= 0 {
+		c.setNonNegative(startLine)
+	}
+	return c
+}
+
+func (c *linePrefixCounter) setNonNegative(n int) {
+	i := len(c.buf) - 1
+	c.buf[i] = ':'
+	if n == 0 {
+		i--
+		c.buf[i] = '0'
+	} else {
+		for n > 0 {
+			i--
+			c.buf[i] = byte('0' + n%10)
+			n /= 10
+		}
+	}
+	i--
+	c.buf[i] = '\n'
+	c.pos = i
+}
+
+func (c *linePrefixCounter) appendPrefix(out []byte, first bool) []byte {
+	if c.line < 0 {
+		return c.appendNegativePrefix(out, first)
+	}
+	if first {
+		return append(out, c.buf[c.pos+1:]...)
+	}
+	return append(out, c.buf[c.pos:]...)
+}
+
+//go:noinline
+func (c *linePrefixCounter) appendNegativePrefix(out []byte, first bool) []byte {
+	if !first {
+		out = append(out, '\n')
+	}
+	out = strconv.AppendInt(out, int64(c.line), 10)
+	return append(out, ':')
+}
+
+func (c *linePrefixCounter) next() {
+	c.line++
+	if c.line > 0 && c.buf[len(c.buf)-2] < '9' {
+		c.buf[len(c.buf)-2]++
+		return
+	}
+	c.nextSlow()
+}
+
+//go:noinline
+func (c *linePrefixCounter) nextSlow() {
+	if c.line <= 0 {
+		if c.line == 0 {
+			c.setNonNegative(0)
+		}
+		return
+	}
+	for i := len(c.buf) - 2; i > c.pos; i-- {
+		if c.buf[i] < '9' {
+			c.buf[i]++
+			return
+		}
+		c.buf[i] = '0'
+	}
+	c.buf[c.pos] = '1'
+	c.pos--
+	c.buf[c.pos] = '\n'
+}
+
 func formatCompactNumberedBytes(data []byte, startLine int) (string, int) {
 	if len(data) == 0 {
 		return "", 0
 	}
-	lineCount := countLinesBytes(data)
-	prefixEst := intDigits(startLine+lineCount-1) + 1
-	var b strings.Builder
-	b.Grow(len(data) + lineCount*prefixEst)
-	var numBuf [20]byte
-	lineNo := startLine
+	estLines := countLinesBytes(data)
+	prefixEst := max(intDigits(startLine), intDigits(startLine+estLines-1)) + 1
+	if startLine < 0 {
+		prefixEst++
+	}
+	out := make([]byte, 0, len(data)+estLines*prefixEst)
+	counter := newLinePrefixCounter(startLine)
+	lineCount := 0
 	rem := data
 	for len(rem) > 0 {
-		if lineNo > startLine {
-			b.WriteByte('\n')
-		}
 		idx := bytes.IndexByte(rem, '\n')
 		var line []byte
 		if idx >= 0 {
@@ -279,12 +362,12 @@ func formatCompactNumberedBytes(data []byte, startLine int) (string, int) {
 			line = rem
 			rem = nil
 		}
-		b.Write(strconv.AppendInt(numBuf[:0], int64(lineNo), 10))
-		b.WriteByte(':')
-		b.Write(line)
-		lineNo++
+		out = counter.appendPrefix(out, lineCount == 0)
+		out = append(out, line...)
+		counter.next()
+		lineCount++
 	}
-	return b.String(), lineNo - startLine
+	return unsafe.String(unsafe.SliceData(out), len(out)), lineCount
 }
 
 func formatCompactNumberedLines(lines []string, startLine int) string {
@@ -292,22 +375,21 @@ func formatCompactNumberedLines(lines []string, startLine int) string {
 		return ""
 	}
 	total := len(lines) - 1
-	prefixEst := intDigits(startLine+len(lines)-1) + 1
+	prefixEst := max(intDigits(startLine), intDigits(startLine+len(lines)-1)) + 1
+	if startLine < 0 {
+		prefixEst++
+	}
 	for _, ln := range lines {
 		total += len(ln) + prefixEst
 	}
-	var b strings.Builder
-	b.Grow(total)
-	var numBuf [20]byte
+	out := make([]byte, 0, total)
+	counter := newLinePrefixCounter(startLine)
 	for i, ln := range lines {
-		if i > 0 {
-			b.WriteByte('\n')
-		}
-		b.Write(strconv.AppendInt(numBuf[:0], int64(startLine+i), 10))
-		b.WriteByte(':')
-		b.WriteString(ln)
+		out = counter.appendPrefix(out, i == 0)
+		out = append(out, ln...)
+		counter.next()
 	}
-	return b.String()
+	return unsafe.String(unsafe.SliceData(out), len(out))
 }
 
 func readFileWithCapInto(sb *sandbox, abs string, dst []byte, maxBytes int64) ([]byte, []byte, int64, bool, bool, error) {

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"io"
 	"os"
 
@@ -18,10 +17,7 @@ func (s *sandbox) readDiskFileBoundedInto(abs string, dst []byte, maxFileBytes i
 }
 
 func (s *sandbox) readOpenFileBoundedInto(f *os.File, info os.FileInfo, dst []byte, maxFileBytes int64) ([]byte, error) {
-	remaining := int64(maxReadBytesPerExec)
-	if s.ledger != nil {
-		remaining = s.ledger.remainingReadBytes()
-	}
+	remaining := s.remainingReadQuota()
 	if info.Mode().IsRegular() {
 		if maxFileBytes > 0 && info.Size() > maxFileBytes {
 			return nil, errFileTooLarge
@@ -35,67 +31,29 @@ func (s *sandbox) readOpenFileBoundedInto(f *os.File, info os.FileInfo, dst []by
 	if maxFileBytes > 0 && maxFileBytes < readLimit {
 		readLimit = maxFileBytes
 	}
-	maxRead := readLimit + 1
 
-	buf := dst[:0]
+	var (
+		buf       []byte
+		bytesRead int64
+		readErr   error
+	)
 	if info.Mode().IsRegular() && info.Size() > 0 {
-		need := int(info.Size()) + 1
-		if int64(need) > maxRead {
-			need = int(maxRead)
-		}
-		if cap(buf) < need {
-			newCap := max(cap(buf)*2, need)
-			if int64(newCap) > maxRead {
-				newCap = int(maxRead)
-			}
-			buf = make([]byte, 0, newCap)
-		}
+		buf, bytesRead, _, _, readErr = readRegularForScanInto(f, dst[:0], readLimit, info.Size(), false)
+	} else {
+		buf, bytesRead, _, _, readErr = readStreamForScanInto(f, dst[:0], readLimit, 0, false)
 	}
 
-	var readErr error
-	for int64(len(buf)) < maxRead {
-		if len(buf) == cap(buf) {
-			newCap := max(cap(buf)*2, 512)
-			if int64(newCap) > maxRead {
-				newCap = int(maxRead)
-			}
-			next := make([]byte, len(buf), newCap)
-			copy(next, buf)
-			buf = next
-		}
-		avail := cap(buf) - len(buf)
-		rem := maxRead - int64(len(buf))
-		if int64(avail) > rem {
-			avail = int(rem)
-		}
-		n, err := f.Read(buf[len(buf) : len(buf)+avail])
-		if n > 0 {
-			buf = buf[:len(buf)+n]
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			readErr = err
-			break
-		}
-	}
-
-	if s.ledger != nil {
-		if qErr := s.ledger.recordReadBytes(int64(len(buf))); qErr != nil {
-			return nil, qErr
-		}
-	} else if int64(len(buf)) > remaining {
-		return nil, readQuotaExceededError()
+	if qErr := s.chargeReadQuota(bytesRead); qErr != nil {
+		return nil, qErr
 	}
 
 	if readErr != nil {
 		return nil, readErr
 	}
-	if int64(len(buf)) > remaining {
+	if bytesRead > remaining {
 		return nil, readQuotaExceededError()
 	}
-	if maxFileBytes > 0 && int64(len(buf)) > maxFileBytes {
+	if maxFileBytes > 0 && bytesRead > maxFileBytes {
 		return nil, errFileTooLarge
 	}
 	if buf == nil {
@@ -120,10 +78,7 @@ func (s *sandbox) readReaderForScanInto(r io.Reader, size int64, isRegular bool,
 		return buf, 0, false, errFileTooLarge
 	}
 
-	remaining := int64(maxReadBytesPerExec)
-	if s.ledger != nil {
-		remaining = s.ledger.remainingReadBytes()
-	}
+	remaining := s.remainingReadQuota()
 
 	readLimit := remaining
 	if maxFileBytes > 0 && maxFileBytes < readLimit {
@@ -141,12 +96,8 @@ func (s *sandbox) readReaderForScanInto(r io.Reader, size int64, isRegular bool,
 		buf, bytesRead, isBinary, _, readErr = readStreamForScanInto(r, buf, readLimit, 0, true)
 	}
 
-	if s.ledger != nil {
-		if qErr := s.ledger.recordReadBytes(bytesRead); qErr != nil {
-			return buf, bytesRead, false, qErr
-		}
-	} else if bytesRead > remaining {
-		return buf, bytesRead, false, readQuotaExceededError()
+	if qErr := s.chargeReadQuota(bytesRead); qErr != nil {
+		return buf, bytesRead, false, qErr
 	}
 
 	if readErr != nil {

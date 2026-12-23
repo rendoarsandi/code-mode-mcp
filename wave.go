@@ -97,44 +97,71 @@ func runParallelWavesCore(
 	}
 
 	if n <= 4 {
-		var single [1]int
-		for i := range n {
-			if ctx != nil && ctx.Err() != nil {
-				break
-			}
-			single[0] = fn(0, i)
-			if ctx != nil && ctx.Err() != nil {
-				break
-			}
-			if onWaveComplete != nil && onWaveComplete(i, i+1, single[:]) {
-				break
-			}
-		}
+		runWavesSequential(ctx, n, fn, onWaveComplete)
 		return
 	}
 
 	workers := min(max(runtime.NumCPU(), 2), maxWaveWorkers, n)
 
 	if onWaveComplete == nil {
-		var next atomic.Int64
-		var wg sync.WaitGroup
-		wg.Add(workers)
-		for w := range workers {
-			go func(w int) {
-				defer wg.Done()
-				for {
-					i := int(next.Add(1) - 1)
-					if i >= n || (ctx != nil && ctx.Err() != nil) {
-						return
-					}
-					fn(w, i)
-				}
-			}(w)
-		}
-		wg.Wait()
+		runWavesUnbounded(ctx, n, workers, fn)
 		return
 	}
 
+	runWavesBatched(ctx, n, workers, fn, trackCounts, onWaveComplete)
+}
+
+func runWavesSequential(
+	ctx context.Context,
+	n int,
+	fn func(workerIdx, itemIdx int) int,
+	onWaveComplete func(start, end int, waveCounts []int) bool,
+) {
+	var single [1]int
+	for i := range n {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
+		single[0] = fn(0, i)
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
+		if onWaveComplete != nil && onWaveComplete(i, i+1, single[:]) {
+			break
+		}
+	}
+}
+
+func runWavesUnbounded(
+	ctx context.Context,
+	n, workers int,
+	fn func(workerIdx, itemIdx int) int,
+) {
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := range workers {
+		go func(w int) {
+			defer wg.Done()
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= n || (ctx != nil && ctx.Err() != nil) {
+					return
+				}
+				fn(w, i)
+			}
+		}(w)
+	}
+	wg.Wait()
+}
+
+func runWavesBatched(
+	ctx context.Context,
+	n, workers int,
+	fn func(workerIdx, itemIdx int) int,
+	trackCounts bool,
+	onWaveComplete func(start, end int, waveCounts []int) bool,
+) {
 	waveSize := workers
 	maxWaveSize := min(workers*32, n)
 	var counts []int
