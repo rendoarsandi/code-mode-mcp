@@ -328,23 +328,20 @@ func TestCodeExecBoundedArraysAndRecursion(t *testing.T) {
 		}
 	})
 
-	t.Run("fs.grep ignores cyclic object in glob/pattern option without stack overflow", func(t *testing.T) {
-		res := runCodeExec(ExecRequest{
-			Code: `
-				const cyc = {}; cyc.self = cyc;
-				const h1 = fs.grep("hello", { glob: cyc, maxHits: 5 });
-				const h2 = fs.grep("hello", { pattern: cyc, maxHits: 5 });
-				return Array.isArray(h1) && Array.isArray(h2);
-			`,
-			Cwd:       dir,
-			ReadOnly:  true,
-			TimeoutMs: 3000,
-		})
-		if res.Error != "" {
-			t.Fatalf("unexpected error: %s", res.Error)
-		}
-		if res.Result != true {
-			t.Fatalf("result = %#v, want true", res.Result)
+	t.Run("fs.grep rejects cyclic object in glob/pattern option with TypeError without stack overflow", func(t *testing.T) {
+		for _, prop := range []string{"glob", "pattern"} {
+			res := runCodeExec(ExecRequest{
+				Code: `
+					const cyc = {}; cyc.self = cyc;
+					fs.grep("hello", { ` + prop + `: cyc, maxHits: 5 });
+				`,
+				Cwd:       dir,
+				ReadOnly:  true,
+				TimeoutMs: 3000,
+			})
+			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, prop+" option must be a string") {
+				t.Fatalf("expected TypeError for cyclic %s option, got: %q", prop, res.Error)
+			}
 		}
 	})
 }

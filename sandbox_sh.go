@@ -265,10 +265,11 @@ func shCheck(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 }
 
 func execParallelShellCommands(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall, method string, parseStdin func(optsVal goja.Value) string) ([]string, []parallelCmdResult, bool) {
+	sig := method + "(commands, opts?)"
 	if len(call.Arguments) < 1 {
-		panic(vm.NewTypeError(fmt.Sprintf("%s(commands, opts?) requires an array of commands", method)))
+		panic(vm.NewTypeError(fmt.Sprintf("%s requires an array of command strings", sig)))
 	}
-	cmds := extractStringSlice(vm, sb.ctx, call.Arguments[0], method)
+	cmds := requireJSStringArray(vm, sb.ctx, call.Arguments[0], sig)
 	if len(cmds) == 0 {
 		return nil, nil, false
 	}
@@ -299,7 +300,7 @@ func execParallelShellCommands(vm *goja.Runtime, sb *sandbox, call goja.Function
 func shParallel(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	var opts shellRunOpts
 	cmds, rawResults, ok := execParallelShellCommands(vm, sb, call, "sh.parallel", func(optsVal goja.Value) string {
-		opts = parseShellRunOpts(vm, optsVal, "sh.parallel", false, false)
+		opts = parseShellRunOpts(vm, optsVal, "sh.parallel", false, true)
 		return opts.stdin
 	})
 	if !ok {

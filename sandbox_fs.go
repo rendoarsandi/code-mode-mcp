@@ -77,22 +77,33 @@ func buildFSAPI(vm *goja.Runtime, getSB func() *sandbox, readOnly bool) *goja.Ob
 }
 
 func fsGlob(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
+	const sig = "fs.glob(pattern?, optsOrMaxFiles?)"
 	pat := "**/*"
-	if len(call.Arguments) > 0 && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
-		pat = call.Arguments[0].String()
+	if len(call.Arguments) > 0 && !isJSNullish(call.Arguments[0]) {
+		arg0 := call.Arguments[0]
+		if _, isArr := isJSArray(arg0); isArr {
+			panic(vm.NewTypeError(sig + `: first argument must be a glob string, not an array (use brace syntax like "{*.go,*.ts}")`))
+		}
+		s, ok := asJSString(arg0)
+		if !ok {
+			panic(vm.NewTypeError(sig + ": first argument must be a glob string"))
+		}
+		pat = s
 	}
 	maxFiles := 2000
 	var ignore []string
-	if len(call.Arguments) > 1 && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
+	if len(call.Arguments) > 1 && !isJSNullish(call.Arguments[1]) {
 		arg1 := call.Arguments[1]
-		if obj, ok := arg1.(*goja.Object); ok {
+		if obj, ok := isJSPlainObject(arg1); ok {
 			o := jsOpts{obj}
 			if n, ok := o.optPosInt("maxFiles"); ok {
 				maxFiles = n
 			}
 			ignore, _ = o.optStringSlice(vm, sb.ctx, "ignore", "fs.glob")
-		} else if n := int(arg1.ToInteger()); n > 0 {
+		} else if n, ok := asJSPositiveInt(arg1); ok {
 			maxFiles = n
+		} else {
+			panic(vm.NewTypeError(sig + ": second argument must be an options object or positive integer"))
 		}
 	}
 	files, truncated, err := sb.walkFiles(pat, maxFiles, ignore)

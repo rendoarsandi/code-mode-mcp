@@ -713,13 +713,12 @@ func TestShellOptionAndStreamHelpers(t *testing.T) {
 		t.Fatalf("unexpected check/checkAll match counts: %#v", mChk)
 	}
 
-	// 3. sh.parallel options (stdin, grep, head, print header), lenient non-object opts, and stderr filtering
+	// 3. sh.parallel options (stdin, grep, head, print header), strict non-object opts rejection, and stderr filtering
 	resPar := runCodeExec(ExecRequest{
 		Cwd: dir,
 		Code: `
 			var p1 = sh.parallel(["cat", "echo 'only stderr' >&2; exit 2"], { stdin: "ok\nHIT 1\nHIT 2\n", grep: /HIT/, head: 1, print: true });
-			var p2 = sh.parallel(["echo lenient"], "ignored-non-object");
-			({ p1Out: p1[0].stdout, p1Err: p1[1].stderr, p2Out: p2[0].stdout.trim() });
+			({ p1Out: p1[0].stdout, p1Err: p1[1].stderr });
 		`,
 	})
 	if resPar.Error != "" {
@@ -732,11 +731,16 @@ func TestShellOptionAndStreamHelpers(t *testing.T) {
 	if mPar["p1Err"].(string) != "" {
 		t.Fatalf("expected sh.parallel stderr to remain filtered (empty on grep miss), got: %q", mPar["p1Err"])
 	}
-	if mPar["p2Out"].(string) != "lenient" {
-		t.Fatalf("expected lenient sh.parallel handling of non-object opts, got: %+v", mPar)
-	}
 	if !strings.Contains(resPar.Stdout, "[0: cat -> code=0]\n") {
 		t.Fatalf("expected sh.parallel autoPrint header format, got: %q", resPar.Stdout)
+	}
+
+	resParBadOpts := runCodeExec(ExecRequest{
+		Cwd:  dir,
+		Code: `sh.parallel(["echo strict"], "ignored-non-object");`,
+	})
+	if !strings.Contains(resParBadOpts.Error, "TypeError") || !strings.Contains(resParBadOpts.Error, "second argument must be an options object") {
+		t.Fatalf("expected sh.parallel TypeError for non-object opts, got: %+v", resParBadOpts)
 	}
 }
 
