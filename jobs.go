@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -599,11 +598,11 @@ func makeShellResultObject(vm *goja.Runtime, code int, stdout, stderr string, ti
 				s = sv.String()
 			}
 		}
-		var parsed any
-		if err := json.Unmarshal([]byte(s), &parsed); err != nil {
+		val, err := decodeJSONToJSValue(vm, []byte(s))
+		if err != nil {
 			panic(vm.NewGoError(fmt.Errorf("shell result .json() parse error: %w", err)))
 		}
-		return vm.ToValue(parsed)
+		return val
 	})
 	_ = obj.SetPrototype(proto)
 	return obj

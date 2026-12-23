@@ -7714,3 +7714,44 @@ func TestPreviewFSEditTargetBoundedAllocs(t *testing.T) {
 		t.Fatalf("skipped optional applyFSEditSpec allocated %.1f times/op, want <= 2", optAllocs)
 	}
 }
+
+func TestFSJSONNull(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "null.json"), []byte("null"), 0o644); err != nil {
+		t.Fatalf("write null.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "nested.json"), []byte(`{"a":null,"b":[null,3]}`), 0o644); err != nil {
+		t.Fatalf("write nested.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bad.json"), []byte("{bad"), 0o644); err != nil {
+		t.Fatalf("write bad.json: %v", err)
+	}
+
+	res := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `
+var v = fs.json("null.json");
+var nested = fs.json("nested.json");
+var badErr = "";
+try {
+  fs.json("bad.json");
+} catch (e) {
+  badErr = String(e);
+}
+JSON.stringify({
+  isNull: v === null,
+  isUndef: v === undefined,
+  nestedNull: nested.a === null && nested.b[0] === null && nested.b[1] === 3,
+  badErrOk: badErr.indexOf("fs.json: invalid JSON in") !== -1
+});
+`,
+	})
+	if res.Error != "" {
+		t.Fatalf("fs.json() test failed: %s", res.Error)
+	}
+	want := `{"isNull":true,"isUndef":false,"nestedNull":true,"badErrOk":true}`
+	if res.Result != want {
+		t.Fatalf("got %#v, want %s", res.Result, want)
+	}
+}

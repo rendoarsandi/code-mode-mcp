@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -448,14 +447,26 @@ func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, c
 		if enc, ok := o.optString("encoding"); ok {
 			encoding = strings.ToLower(strings.TrimSpace(enc))
 		}
-		if b, ok := o.optString("body"); ok {
+		if bv, ok := o.get("body"); ok {
+			if _, isObj := bv.(*goja.Object); isObj {
+				panic(vm.NewTypeError(sig + ": opts.body must be a string (use JSON.stringify(...) for objects)"))
+			}
+			b, ok := bv.Export().(string)
+			if !ok {
+				panic(vm.NewTypeError(sig + ": opts.body must be a string (use JSON.stringify(...) for objects)"))
+			}
 			reqBody = b
 		}
-		if hv, ok := o.get("headers"); ok && !goja.IsUndefined(hv) && !goja.IsNull(hv) {
-			if hobj, ok := hv.(*goja.Object); ok {
-				for _, k := range hobj.Keys() {
-					headers[k] = formatJSVal(hobj.Get(k))
+		if hv, ok := o.get("headers"); ok {
+			hobj, ok := hv.(*goja.Object)
+			if !ok || hobj.ClassName() != "Object" {
+				panic(vm.NewTypeError(sig + ": opts.headers must be a plain object"))
+			}
+			for _, k := range hobj.Keys() {
+				if strings.TrimSpace(k) == "" {
+					panic(vm.NewTypeError(sig + ": opts.headers contains an empty header name"))
 				}
+				headers[k] = formatJSVal(hobj.Get(k))
 			}
 		}
 	}
@@ -552,24 +563,24 @@ func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, c
 	}
 	rawLen := len(raw)
 	var bodyStr string
-	var jsonFn func() any
+	var jsonFn func() goja.Value
 	if encoding == "base64" {
 		if rawLen > 0 {
 			encoded := make([]byte, base64.StdEncoding.EncodedLen(rawLen))
 			base64.StdEncoding.Encode(encoded, raw)
 			bodyStr = bytesToReadOnlyString(encoded)
 		}
-		jsonFn = func() any {
+		jsonFn = func() goja.Value {
 			panic(vm.NewGoError(errors.New("net.fetch: json() requires utf8 encoding")))
 		}
 	} else {
 		bodyStr = bytesToReadOnlyString(raw)
-		jsonFn = func() any {
-			var out any
-			if err := json.Unmarshal(raw, &out); err != nil {
+		jsonFn = func() goja.Value {
+			val, err := decodeJSONToJSValue(vm, raw)
+			if err != nil {
 				panic(vm.NewGoError(fmt.Errorf("net.fetch: json parse error: %w", err)))
 			}
-			return out
+			return val
 		}
 	}
 

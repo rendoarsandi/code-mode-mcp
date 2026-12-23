@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"regexp"
@@ -278,4 +279,12 @@ func toJSValue(vm *goja.Runtime, v any) goja.Value {
 	default:
 		return vm.ToValue(v)
 	}
+}
+
+func decodeJSONToJSValue(vm *goja.Runtime, data []byte) (goja.Value, error) {
+	var parsed any
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return nil, err
+	}
+	return toJSValue(vm, parsed), nil
 }
