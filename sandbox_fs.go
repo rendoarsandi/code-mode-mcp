@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -156,14 +155,11 @@ func fsJSON(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
-	var parsed any
-	if err := json.Unmarshal(data, &parsed); err != nil {
+	val, err := decodeJSONToJSValue(vm, data)
+	if err != nil {
 		panic(vm.NewGoError(fmt.Errorf("fs.json: invalid JSON in %s: %w", rel, err)))
 	}
-	if parsed == nil {
-		return goja.Null()
-	}
-	return vm.ToValue(parsed)
+	return val
 }
 
 func fsSymbols(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
