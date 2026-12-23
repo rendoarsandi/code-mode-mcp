@@ -1596,3 +1596,222 @@ func BenchmarkFSReadMany(b *testing.B) {
 	}
 }
 
+func TestFormatCompactNumberedFormatters(t *testing.T) {
+	refFormatBytes := func(data []byte, startLine int) (string, int) {
+		if len(data) == 0 {
+			return "", 0
+		}
+		var b strings.Builder
+		lineNo := startLine
+		rem := data
+		for len(rem) > 0 {
+			if lineNo > startLine {
+				b.WriteByte('\n')
+			}
+			idx := bytes.IndexByte(rem, '\n')
+			var line []byte
+			if idx >= 0 {
+				line = rem[:idx]
+				rem = rem[idx+1:]
+				if len(line) > 0 && line[len(line)-1] == '\r' {
+					line = line[:len(line)-1]
+				}
+			} else {
+				line = rem
+				rem = nil
+			}
+			b.WriteString(fmt.Sprintf("%d:", lineNo))
+			b.Write(line)
+			lineNo++
+		}
+		return b.String(), lineNo - startLine
+	}
+
+	refFormatLines := func(lines []string, startLine int) string {
+		if len(lines) == 0 {
+			return ""
+		}
+		var b strings.Builder
+		for i, ln := range lines {
+			if i > 0 {
+				b.WriteByte('\n')
+			}
+			b.WriteString(fmt.Sprintf("%d:%s", startLine+i, ln))
+		}
+		return b.String()
+	}
+
+	t.Run("empty_inputs", func(t *testing.T) {
+		if got, n := formatCompactNumberedBytes(nil, 1); got != "" || n != 0 {
+			t.Fatalf("nil bytes: got (%q, %d), want (\"\", 0)", got, n)
+		}
+		if got, n := formatCompactNumberedBytes([]byte{}, 1); got != "" || n != 0 {
+			t.Fatalf("empty bytes: got (%q, %d), want (\"\", 0)", got, n)
+		}
+		if got := formatCompactNumberedLines(nil, 1); got != "" {
+			t.Fatalf("nil lines: got %q, want \"\"", got)
+		}
+		if got := formatCompactNumberedLines([]string{}, 1); got != "" {
+			t.Fatalf("empty lines: got %q, want \"\"", got)
+		}
+	})
+
+	t.Run("digit_carries", func(t *testing.T) {
+		for _, start := range []int{1, 8, 9, 98, 99, 998, 999, 9998, 9999} {
+			lines := []string{"a", "b", "c", "d", "e"}
+			data := []byte(strings.Join(lines, "\n") + "\n")
+
+			wantText, wantCount := refFormatBytes(data, start)
+			gotText, gotCount := formatCompactNumberedBytes(data, start)
+			if gotText != wantText || gotCount != wantCount {
+				t.Fatalf("bytes start=%d: got (%q, %d), want (%q, %d)", start, gotText, gotCount, wantText, wantCount)
+			}
+
+			wantLines := refFormatLines(lines, start)
+			gotLines := formatCompactNumberedLines(lines, start)
+			if gotLines != wantLines {
+				t.Fatalf("lines start=%d: got %q, want %q", start, gotLines, wantLines)
+			}
+		}
+
+		// Continuous sweep across 1..1005 covering 9->10, 99->100, 999->1000.
+		const nLines = 1005
+		lines := make([]string, nLines)
+		for i := range lines {
+			lines[i] = "x"
+		}
+		data := []byte(strings.Join(lines, "\n") + "\n")
+		wantText, wantCount := refFormatBytes(data, 1)
+		gotText, gotCount := formatCompactNumberedBytes(data, 1)
+		if gotText != wantText || gotCount != wantCount {
+			t.Fatalf("bytes sweep 1..%d mismatch (count=%d want=%d)", nLines, gotCount, wantCount)
+		}
+		wantLines := refFormatLines(lines, 1)
+		gotLines := formatCompactNumberedLines(lines, 1)
+		if gotLines != wantLines {
+			t.Fatalf("lines sweep 1..%d mismatch", nLines)
+		}
+	})
+
+	t.Run("crlf_bare_cr_and_trailing_newlines", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			input     string
+			wantText  string
+			wantCount int
+		}{
+			{"lf_trailing", "alpha\nbeta\n", "1:alpha\n2:beta", 2},
+			{"lf_no_trailing", "alpha\nbeta", "1:alpha\n2:beta", 2},
+			{"crlf_trailing", "alpha\r\nbeta\r\n", "1:alpha\n2:beta", 2},
+			{"crlf_no_trailing", "alpha\r\nbeta", "1:alpha\n2:beta", 2},
+			{"bare_cr_eof", "alpha\r", "1:alpha\r", 1},
+			{"bare_cr_midline", "a\rb\nc\rd\r\n", "1:a\rb\n2:c\rd", 2},
+			{"bare_cr_then_eof_cr", "a\r\nb\r", "1:a\n2:b\r", 2},
+			{"only_lf", "\n", "1:", 1},
+			{"only_crlf", "\r\n", "1:", 1},
+			{"multi_blank_lf", "\n\n\n", "1:\n2:\n3:", 3},
+			{"multi_blank_crlf", "\r\n\r\n", "1:\n2:", 2},
+		}
+		for _, tc := range cases {
+			gotText, gotCount := formatCompactNumberedBytes([]byte(tc.input), 1)
+			if gotText != tc.wantText || gotCount != tc.wantCount {
+				t.Fatalf("%s: got (%q, %d), want (%q, %d)", tc.name, gotText, gotCount, tc.wantText, tc.wantCount)
+			}
+		}
+	})
+
+	t.Run("short_lines_slice_growth", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			data []byte
+		}{
+			{"one_byte_lines", bytes.Repeat([]byte("a\n"), 500)},
+			{"empty_lines", bytes.Repeat([]byte("\n"), 250)},
+		} {
+			wantText, wantCount := refFormatBytes(tc.data, 1)
+			gotText, gotCount := formatCompactNumberedBytes(tc.data, 1)
+			if gotText != wantText || gotCount != wantCount {
+				t.Fatalf("%s: got count=%d len=%d, want count=%d len=%d", tc.name, gotCount, len(gotText), wantCount, len(wantText))
+			}
+		}
+	})
+
+	t.Run("non_positive_start_line", func(t *testing.T) {
+		for _, tc := range []struct {
+			start int
+			count int
+		}{
+			{0, 1},
+			{0, 12},
+			{-1, 1},
+			{-1, 5},
+			{-3, 15},
+			{-12, 25},
+		} {
+			lines := make([]string, tc.count)
+			for i := range lines {
+				lines[i] = fmt.Sprintf("line%d", i)
+			}
+			data := []byte(strings.Join(lines, "\n") + "\n")
+
+			wantText, wantCount := refFormatBytes(data, tc.start)
+			gotText, gotCount := formatCompactNumberedBytes(data, tc.start)
+			if gotText != wantText || gotCount != wantCount {
+				t.Fatalf("bytes start=%d count=%d: got (%q, %d), want (%q, %d)", tc.start, tc.count, gotText, gotCount, wantText, wantCount)
+			}
+
+			wantLines := refFormatLines(lines, tc.start)
+			gotLines := formatCompactNumberedLines(lines, tc.start)
+			if gotLines != wantLines {
+				t.Fatalf("lines start=%d count=%d: got %q, want %q", tc.start, tc.count, gotLines, wantLines)
+			}
+		}
+	})
+}
+
+func BenchmarkFormatCompactNumberedBytes(b *testing.B) {
+	line := "const value = computeMetric(input, offset, threshold);\n" // 55 bytes
+	data51KB := []byte(strings.Repeat(line, 954))                       // ~51.25 KB
+	dataShort := bytes.Repeat([]byte("a\n"), 1000)
+
+	b.Run("51KB_954lines", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(len(data51KB)))
+		for range b.N {
+			s, n := formatCompactNumberedBytes(data51KB, 1)
+			if n != 954 || len(s) == 0 {
+				b.Fatalf("unexpected output: n=%d len=%d", n, len(s))
+			}
+		}
+	})
+
+	b.Run("ShortLines_1000", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(len(dataShort)))
+		for range b.N {
+			s, n := formatCompactNumberedBytes(dataShort, 1)
+			if n != 1000 || len(s) == 0 {
+				b.Fatalf("unexpected output: n=%d len=%d", n, len(s))
+			}
+		}
+	})
+}
+
+func BenchmarkFormatCompactNumberedLines(b *testing.B) {
+	lines := make([]string, 954)
+	var totalBytes int64
+	for i := range lines {
+		lines[i] = "const value = computeMetric(input, offset, threshold);"
+		totalBytes += int64(len(lines[i]) + 1)
+	}
+	b.ReportAllocs()
+	b.SetBytes(totalBytes)
+	b.ResetTimer()
+	for range b.N {
+		s := formatCompactNumberedLines(lines, 1)
+		if len(s) == 0 {
+			b.Fatal("empty output")
+		}
+	}
+}
+
