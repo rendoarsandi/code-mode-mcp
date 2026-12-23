@@ -6,6 +6,7 @@ import (
 	"context"
 	"io"
 	"strings"
+	"sync"
 
 	"code-mode-mcp/internal/safepath"
 
@@ -13,6 +14,12 @@ import (
 )
 
 const readRangeBufSize = 32 * 1024
+
+var readRangeReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, readRangeBufSize)
+	},
+}
 
 type quotaContextReader struct {
 	r      io.Reader
@@ -79,7 +86,12 @@ func streamLineRange(r io.Reader, ctx context.Context, ledger *execLedger, start
 		return nil, nil
 	}
 	qr := &quotaContextReader{r: r, ctx: ctx, ledger: ledger}
-	br := bufio.NewReaderSize(qr, readRangeBufSize)
+	br := readRangeReaderPool.Get().(*bufio.Reader)
+	br.Reset(qr)
+	defer func() {
+		br.Reset(nil)
+		readRangeReaderPool.Put(br)
+	}()
 
 	var lines []string
 	if hasEnd && endLine >= startLine {
