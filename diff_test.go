@@ -1668,5 +1668,139 @@ func TestDiffPoolsConcurrent(t *testing.T) {
 	wg.Wait()
 }
 
+func TestMyersFormatUnifiedDiffMatchesReference(t *testing.T) {
+	// Helper to build two slices with two single-line edits separated by `gap` unchanged lines.
+	makeTwoHunkPair := func(gap int) ([]string, []string) {
+		n := 10 + gap + 10
+		a := makeNumberedLines(n, "ctx")
+		b := append([]string(nil), a...)
+		b[4] = "edit-first"
+		b[4+1+gap] = "edit-second"
+		return a, b
+	}
+
+	// Massive rewrite exceeding myersHardCapD (foundD < 0 via early abort / cap).
+	pfx := makeNumberedLines(5, "pfx")
+	sfx := makeNumberedLines(5, "sfx")
+	rwA := append(append(append([]string(nil), pfx...), makeNumberedLines(900, "old")...), sfx...)
+	rwB := append(append(append([]string(nil), pfx...), makeNumberedLines(1100, "new")...), sfx...)
+
+	// |n - m| > myersHardCapD (immediate fallback before Myers forward).
+	lenDiffA := append(append(append([]string(nil), pfx...), makeNumberedLines(10, "a")...), sfx...)
+	lenDiffB := append(append(append([]string(nil), pfx...), makeNumberedLines(1600, "b")...), sfx...)
+
+	// Multi-hunk edit with >20 changed lines to exercise maxDiffLines truncation across hunks.
+	multiTruncA := makeNumberedLines(120, "base")
+	multiTruncB := append([]string(nil), multiTruncA...)
+	for i := 5; i < 12; i++ {
+		multiTruncB[i] = fmt.Sprintf("h1-%d", i)
+	}
+	for i := 40; i < 48; i++ {
+		multiTruncB[i] = fmt.Sprintf("h2-%d", i)
+	}
+	for i := 80; i < 86; i++ {
+		multiTruncB[i] = fmt.Sprintf("h3-%d", i)
+	}
+
+	// Exact boundary where trailing context immediately follows the maxDiffLines-th change.
+	exactBoundA := makeNumberedLines(30, "line")
+	exactBoundB := append([]string(nil), exactBoundA...)
+	for i := 5; i < 10; i++ { // 5 deletes + 5 inserts = 10 changed lines
+		exactBoundB[i] = fmt.Sprintf("mod-%d", i)
+	}
+
+	gap0A, gap0B := makeTwoHunkPair(0)
+	gap5A, gap5B := makeTwoHunkPair(5)
+	gap6A, gap6B := makeTwoHunkPair(6)
+	gap7A, gap7B := makeTwoHunkPair(7)
+	gap8A, gap8B := makeTwoHunkPair(8)
+
+	cases := []struct {
+		name string
+		a    []string
+		b    []string
+	}{
+		{"nil_nil", nil, nil},
+		{"empty_empty", []string{}, []string{}},
+		{"empty_string_same", []string{""}, []string{""}},
+		{"nil_to_lines", nil, []string{"x", "y", "z"}},
+		{"lines_to_nil", []string{"x", "y", "z"}, nil},
+		{"identical_lines", makeNumberedLines(12, "same"), makeNumberedLines(12, "same")},
+		{"pure_insert_start", []string{"a", "b", "c", "d"}, []string{"i1", "i2", "a", "b", "c", "d"}},
+		{"pure_insert_middle", []string{"a", "b", "c", "d", "e", "f"}, []string{"a", "b", "c", "i1", "i2", "d", "e", "f"}},
+		{"pure_insert_end", []string{"a", "b", "c", "d"}, []string{"a", "b", "c", "d", "i1", "i2"}},
+		{"pure_delete_start", []string{"d1", "d2", "a", "b", "c", "d"}, []string{"a", "b", "c", "d"}},
+		{"pure_delete_middle", []string{"a", "b", "c", "d1", "d2", "d", "e", "f"}, []string{"a", "b", "c", "d", "e", "f"}},
+		{"pure_delete_end", []string{"a", "b", "c", "d", "d1", "d2"}, []string{"a", "b", "c", "d"}},
+		{"adjacent_hunks_gap_0", gap0A, gap0B},
+		{"adjacent_hunks_gap_5", gap5A, gap5B},
+		{"adjacent_hunks_gap_6_merged", gap6A, gap6B},
+		{"adjacent_hunks_gap_7_split", gap7A, gap7B},
+		{"adjacent_hunks_gap_8_split", gap8A, gap8B},
+		{"multi_hunk_truncation", multiTruncA, multiTruncB},
+		{"exact_maxDiffLines_boundary", exactBoundA, exactBoundB},
+		{"massive_rewrite_fallback", rwA, rwB},
+		{"abs_len_diff_fallback", lenDiffA, lenDiffB},
+	}
+
+	maxTraceDs := []int{-1, 0, 25}
+	maxDiffLinesOpts := []int{-1, 0, 10, 20, 60}
+	baseLines := []int{0, 1, 42}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, maxTraceD := range maxTraceDs {
+				refRes := myersLineDiffWithLimit(tc.a, tc.b, maxTraceD)
+				for _, maxDiffLines := range maxDiffLinesOpts {
+					for _, baseLine := range baseLines {
+						got := myersFormatUnifiedDiff("pkg/sample.go", tc.a, tc.b, maxTraceD, maxDiffLines, baseLine)
+						if got.added != refRes.added || got.removed != refRes.removed {
+							t.Fatalf("maxTraceD=%d counts mismatch: got (+%d/-%d), want (+%d/-%d)",
+								maxTraceD, got.added, got.removed, refRes.added, refRes.removed)
+						}
+						if got.hasDiff != refRes.hasOps {
+							t.Fatalf("maxTraceD=%d hasDiff=%v, want hasOps=%v", maxTraceD, got.hasDiff, refRes.hasOps)
+						}
+						if got.hasDiff {
+							want := formatSimpleDiffFromOpsWithOffset("pkg/sample.go", refRes.ops, maxDiffLines, baseLine)
+							if got.diff != want {
+								t.Fatalf("maxTraceD=%d maxDiffLines=%d baseLine=%d diff mismatch:\ngot:\n%s\nwant:\n%s",
+									maxTraceD, maxDiffLines, baseLine, got.diff, want)
+							}
+						} else if got.diff != "" {
+							t.Fatalf("maxTraceD=%d expected empty diff when hasDiff=false, got %q", maxTraceD, got.diff)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestFormatDiffAutoSmallEditDirectHunkAllocs(t *testing.T) {
+	smallOld, smallNew := makeSmallFarApartPair(2000)
+	smallOldBytes, smallNewBytes := []byte(smallOld), []byte(smallNew)
+
+	// Warm up sync.Pools before measuring allocations.
+	_ = (&sandbox{diffMode: "auto"}).formatDiffBytesWithCache("", "app.go", smallOldBytes, smallNewBytes, false)
+
+	res := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			sb := &sandbox{diffMode: "auto"}
+			if d := sb.formatDiffBytesWithCache("", "app.go", smallOldBytes, smallNewBytes, false); d == "" {
+				b.Fatal("empty diff")
+			}
+		}
+	})
+	// Before direct hunk formatting, myersBuildResult allocated ~49 KB/op for []diffOp (~50.6 KB/op total, 13 allocs/op).
+	if bpo := res.AllocedBytesPerOp(); bpo > 4096 {
+		t.Fatalf("formatDiffBytesWithCache(auto, 2000-line small edit) allocated %d B/op, want <= 4096 (O(N+D) []diffOp allocation regressed)", bpo)
+	}
+	if allocs := res.AllocsPerOp(); allocs > 6 {
+		t.Fatalf("formatDiffBytesWithCache(auto, 2000-line small edit) allocated %d allocs/op, want <= 6", allocs)
+	}
+}
+
 
 
