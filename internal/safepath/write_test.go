@@ -197,6 +197,44 @@ func TestWriteCommonHelpers(t *testing.T) {
 		}
 	})
 
+	t.Run("containedRelPath and splitRelParentLeaf validate without allocating", func(t *testing.T) {
+		nested := filepath.Join(realBase, "a", "b", "c.txt")
+		rel, err := containedRelPath(realBase, nested)
+		if err != nil {
+			t.Fatalf("containedRelPath: %v", err)
+		}
+		wantRel := filepath.Join("a", "b", "c.txt")
+		if rel != wantRel {
+			t.Fatalf("containedRelPath = %q, want %q", rel, wantRel)
+		}
+		parentRel, leaf := splitRelParentLeaf(rel)
+		if parentRel != filepath.Join("a", "b") || leaf != "c.txt" {
+			t.Fatalf("splitRelParentLeaf(%q) = (%q, %q)", rel, parentRel, leaf)
+		}
+		rootParent, rootLeaf := splitRelParentLeaf("leaf.txt")
+		if rootParent != "" || rootLeaf != "leaf.txt" {
+			t.Fatalf("splitRelParentLeaf(root leaf) = (%q, %q)", rootParent, rootLeaf)
+		}
+		if _, err := containedRelPath(realBase, realBase); err == nil || !strings.Contains(err.Error(), "is a directory") {
+			t.Fatalf("expected is a directory error for root target, got %v", err)
+		}
+		if _, err := containedRelPath(realBase, filepath.Dir(realBase)); err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+			t.Fatalf("expected escapes workspace root error, got %v", err)
+		}
+		if filepath.Separator == '/' {
+			allocs := testing.AllocsPerRun(100, func() {
+				r, err := containedRelPath(realBase, nested)
+				if err != nil || r == "" {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				_, _ = splitRelParentLeaf(r)
+			})
+			if allocs != 0 {
+				t.Fatalf("containedRelPath + splitRelParentLeaf allocated %.1f times/op, want 0", allocs)
+			}
+		}
+	})
+
 	t.Run("splitContainedPath validates containment and root directory target", func(t *testing.T) {
 		dirs, leaf, err := splitContainedPath(realBase, filepath.Join(realBase, "a", "b", "c.txt"))
 		if err != nil {
