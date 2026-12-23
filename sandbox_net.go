@@ -359,6 +359,50 @@ func sanitizeNetError(err error) error {
 	return err
 }
 
+func readBoundedResponseBody(r io.Reader, limit, contentLength int64) ([]byte, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	var initCap int64
+	if contentLength > 0 {
+		if contentLength >= limit {
+			initCap = limit
+		} else {
+			initCap = contentLength + 1
+		}
+	} else {
+		initCap = min(int64(512), limit)
+	}
+	buf := make([]byte, 0, initCap)
+	for int64(len(buf)) < limit {
+		if len(buf) == cap(buf) {
+			nextCap := int64(cap(buf)) * 2
+			if nextCap < 512 {
+				nextCap = 512
+			}
+			if nextCap > limit {
+				nextCap = limit
+			}
+			grown := make([]byte, len(buf), nextCap)
+			copy(grown, buf)
+			buf = grown
+		}
+		end := cap(buf)
+		if int64(end) > limit {
+			end = int(limit)
+		}
+		n, err := r.Read(buf[len(buf):end])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return buf, nil
+			}
+			return buf, err
+		}
+	}
+	return buf, nil
+}
+
 func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, call goja.FunctionCall) goja.Value {
 	const sig = "net.fetch(url, opts?)"
 	if len(call.Arguments) < 1 {
@@ -461,22 +505,23 @@ func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, c
 		if resp != nil && resp.Request != nil && resp.Request.URL != nil {
 			auditURL = resp.Request.URL.String()
 		}
-		sb.recordAuditNetEvent(auditNetEvent{Method: method, URL: sanitizeAuditURL(auditURL), DurationMs: dur, Error: err.Error()})
+		sb.recordAuditNetEvent(auditNetEvent{Method: method, URL: auditURL, DurationMs: dur, Error: err.Error()})
 		panic(vm.NewGoError(err))
 	}
 	defer resp.Body.Close()
-	auditURL := u.String()
+	finalURL := ""
 	if resp.Request != nil && resp.Request.URL != nil {
-		auditURL = resp.Request.URL.String()
+		finalURL = resp.Request.URL.String()
+	} else {
+		finalURL = u.String()
 	}
-	auditURL = sanitizeAuditURL(auditURL)
 	readLimit := min(int64(maxBytes), remaining)
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, readLimit+1))
+	raw, err := readBoundedResponseBody(resp.Body, readLimit+1, resp.ContentLength)
 	if err != nil {
 		_ = sb.chargeReadQuota(int64(len(raw)))
 		err = sanitizeNetError(err)
 		dur := time.Since(t0).Milliseconds()
-		sb.recordAuditNetEvent(auditNetEvent{Method: method, URL: auditURL, Status: resp.StatusCode, DurationMs: dur, Error: err.Error()})
+		sb.recordAuditNetEvent(auditNetEvent{Method: method, URL: finalURL, Status: resp.StatusCode, DurationMs: dur, Error: err.Error()})
 		panic(vm.NewGoError(err))
 	}
 	truncated := len(raw) > maxBytes
@@ -485,43 +530,50 @@ func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, c
 	}
 	if qErr := sb.chargeReadQuota(int64(len(raw))); qErr != nil {
 		dur := time.Since(t0).Milliseconds()
-		sb.recordAuditNetEvent(auditNetEvent{Method: method, URL: u.String(), Status: resp.StatusCode, Bytes: len(raw), DurationMs: dur, Error: qErr.Error()})
+		sb.recordAuditNetEvent(auditNetEvent{Method: method, URL: finalURL, Status: resp.StatusCode, Bytes: len(raw), DurationMs: dur, Error: qErr.Error()})
 		panic(vm.NewGoError(qErr))
 	}
 	dur := time.Since(t0).Milliseconds()
-	sb.recordAuditNetEvent(auditNetEvent{Method: method, URL: auditURL, Status: resp.StatusCode, Bytes: len(raw), DurationMs: dur})
+	sb.recordAuditNetEvent(auditNetEvent{Method: method, URL: finalURL, Status: resp.StatusCode, Bytes: len(raw), DurationMs: dur})
 
 	respHeaders := make(map[string]string, len(resp.Header))
 	for k, vs := range resp.Header {
 		respHeaders[k] = strings.Join(vs, ", ")
 	}
+	rawLen := len(raw)
 	var bodyStr string
+	var jsonFn func() any
 	if encoding == "base64" {
-		bodyStr = base64.StdEncoding.EncodeToString(raw)
+		if rawLen > 0 {
+			encoded := make([]byte, base64.StdEncoding.EncodedLen(rawLen))
+			base64.StdEncoding.Encode(encoded, raw)
+			bodyStr = bytesToReadOnlyString(encoded)
+		}
+		jsonFn = func() any {
+			panic(vm.NewGoError(errors.New("net.fetch: json() requires utf8 encoding")))
+		}
 	} else {
-		bodyStr = string(raw)
+		bodyStr = bytesToReadOnlyString(raw)
+		jsonFn = func() any {
+			var out any
+			if err := json.Unmarshal(raw, &out); err != nil {
+				panic(vm.NewGoError(fmt.Errorf("net.fetch: json parse error: %w", err)))
+			}
+			return out
+		}
 	}
 
 	return vm.ToValue(map[string]any{
 		"ok":         resp.StatusCode >= 200 && resp.StatusCode < 300,
 		"status":     resp.StatusCode,
 		"statusText": resp.Status,
-		"url":        resp.Request.URL.String(),
+		"url":        finalURL,
 		"method":     method,
 		"headers":    respHeaders,
 		"body":       bodyStr,
 		"truncated":  truncated,
-		"bytes":      len(raw),
+		"bytes":      rawLen,
 		"durationMs": dur,
-		"json": func() any {
-			if encoding != "utf8" {
-				panic(vm.NewGoError(errors.New("net.fetch: json() requires utf8 encoding")))
-			}
-			var out any
-			if err := json.Unmarshal(raw, &out); err != nil {
-				panic(vm.NewGoError(fmt.Errorf("net.fetch: json parse error: %w", err)))
-			}
-			return out
-		},
+		"json":       jsonFn,
 	})
 }
