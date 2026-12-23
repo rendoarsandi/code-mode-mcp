@@ -46,7 +46,7 @@ func CodeExecInputSchema() map[string]any {
 		"properties": map[string]any{
 			"code": map[string]any{
 				"type":        "string",
-				"description": "JS (omit with outputId or files). Read APIs + vars, files, fs.{edit,editLines,write,commit,revert}, net.fetch (opt-in), $, sh.{$,quote,tmpFile,tmpDir,run(cmd,opts?),check(cmd,optsOrRe?),parallel,checkAll,spawn,jobs,wait,kill}. Auto-commits before sh.*; print every sh.check .ok/.code.",
+				"description": "JS (omit with outputId or files). Read APIs + vars, files, fs.{edit(p,t,r,{replaceAll?,wholeWord?}),editLines,write,commit,revert}, net.fetch (opt-in), $, sh.{$,quote,tmpFile,tmpDir,run(cmd,opts?),check(cmd,optsOrRe?),parallel,checkAll,spawn,jobs,wait,kill}. Auto-commits before sh.*; print every sh.check .ok/.code.",
 			},
 			"vars":           map[string]any{"type": "object", "description": "Raw strings exposed as vars.*."},
 			"files":          map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Staged path->content map."},
