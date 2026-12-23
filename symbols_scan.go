@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"path/filepath"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 type symbolInfo struct {
@@ -283,4 +286,110 @@ func extractSymbolsWithText(rel, text string, lines []string) []symbolInfo {
 		return syms
 	}
 	return extractSymbolsFromLinesNonAST(rel, ext, lines)
+}
+
+// matchSmaliDeclLine checks whether line is a Smali .method declaration whose
+// bare name or full name+signature equals baseName, with zero heap allocations.
+func matchSmaliDeclLine(line, baseName string) bool {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, ".method ") && !strings.HasPrefix(trimmed, ".method\t") {
+		return false
+	}
+	decl := trimmed
+	if hash := strings.IndexByte(decl, '#'); hash >= 0 {
+		decl = strings.TrimSpace(decl[:hash])
+	}
+	// Extract the last whitespace-delimited token (equivalent to
+	// fields := strings.Fields(decl); len(fields) >= 2; tok := fields[len(fields)-1])
+	// without allocating a []string slice.
+	end := len(decl)
+	i := end
+	for i > 0 {
+		b := decl[i-1]
+		if b < utf8.RuneSelf {
+			if b == ' ' || b == '\t' || b == '\n' || b == '\v' || b == '\f' || b == '\r' {
+				break
+			}
+			i--
+			continue
+		}
+		r, size := utf8.DecodeLastRuneInString(decl[:i])
+		if unicode.IsSpace(r) {
+			break
+		}
+		i -= size
+	}
+	if i == 0 || i == end {
+		return false
+	}
+	tok := decl[i:end]
+	if tok == baseName {
+		return true
+	}
+	if paren := strings.IndexByte(tok, '('); paren > 0 {
+		return tok[:paren] == baseName
+	}
+	return false
+}
+
+// mayDeclareNonGoSymbol reports whether non-Go source data may contain a
+// declaration of baseBytes for the given file extension. It jumps directly to
+// candidate lines containing baseBytes and runs the exact single-line
+// declaration matcher for ext using a temporary read-only string view that
+// never escapes, allocating 0 bytes on decoy files.
+func mayDeclareNonGoSymbol(ext string, data, baseBytes []byte) bool {
+	if len(baseBytes) == 0 {
+		return true
+	}
+	ext = strings.ToLower(ext)
+	isSmali := ext == ".smali"
+	isPython := ext == ".py" || ext == ".pyi"
+	isJS := !isSmali && !isPython && isJSOrTSExt(ext)
+	isRS := ext == ".rs"
+	baseName := bytesToReadOnlyString(baseBytes)
+
+	n := len(data)
+	for pos := 0; pos < n; {
+		relIdx := bytes.Index(data[pos:], baseBytes)
+		if relIdx < 0 {
+			return false
+		}
+		hit := pos + relIdx
+
+		lineStart := pos
+		if prevNL := bytes.LastIndexByte(data[pos:hit], '\n'); prevNL >= 0 {
+			lineStart = pos + prevNL + 1
+		}
+		searchFrom := hit + len(baseBytes)
+		lineEnd := n
+		if nextNL := bytes.IndexByte(data[searchFrom:], '\n'); nextNL >= 0 {
+			lineEnd = searchFrom + nextNL
+		}
+		if lineEnd < n {
+			pos = lineEnd + 1
+		} else {
+			pos = n
+		}
+
+		lineView := bytesToReadOnlyString(data[lineStart:lineEnd])
+		if isSmali {
+			if matchSmaliDeclLine(lineView, baseName) {
+				return true
+			}
+			continue
+		}
+		if isPython {
+			_, rest, isBlank, isComment := parsePythonLine(lineView)
+			if !isBlank && !isComment {
+				if name, _, ok := matchPythonDecl(rest); ok && name == baseName {
+					return true
+				}
+			}
+			continue
+		}
+		if name, _, _, ok := matchSymbolLine(lineView, isJS, false, isRS); ok && name == baseName {
+			return true
+		}
+	}
+	return false
 }

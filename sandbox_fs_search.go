@@ -199,7 +199,12 @@ func fsFindSymbol(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Va
 		if !bytes.Contains(data, baseBytes) {
 			return 0
 		}
-		if strings.EqualFold(filepath.Ext(rel), ".go") && !mayDeclareGoSymbol(data, baseBytes) {
+		ext := strings.ToLower(filepath.Ext(rel))
+		if ext == ".go" {
+			if !mayDeclareGoSymbol(data, baseBytes) {
+				return 0
+			}
+		} else if !mayDeclareNonGoSymbol(ext, data, baseBytes) {
 			return 0
 		}
 		text := string(data)
