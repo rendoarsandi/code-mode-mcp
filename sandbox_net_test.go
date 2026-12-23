@@ -1,19 +1,27 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/dop251/goja"
 )
 
 func tlsConfigForTestServer(srv *httptest.Server) *tls.Config {
@@ -289,6 +297,303 @@ func TestNetFetchBase64Encoding(t *testing.T) {
 	})
 	if !strings.Contains(jsonErr.Error, "requires utf8 encoding") {
 		t.Fatalf("expected utf8 requirement error, got %q", jsonErr.Error)
+	}
+}
+
+type partialErrReader struct {
+	data []byte
+	pos  int
+	err  error
+}
+
+func (r *partialErrReader) Read(p []byte) (int, error) {
+	if r.pos < len(r.data) {
+		n := copy(p, r.data[r.pos:])
+		r.pos += n
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func TestReadBoundedResponseBody(t *testing.T) {
+	t.Run("exact Content-Length at maxBytes fits EOF probe without realloc", func(t *testing.T) {
+		const maxBytes = 4096
+		payload := bytes.Repeat([]byte("a"), maxBytes)
+		got, err := readBoundedResponseBody(bytes.NewReader(payload), maxBytes+1, int64(len(payload)))
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("payload mismatch: got %d bytes, want %d", len(got), len(payload))
+		}
+		if cap(got) != maxBytes+1 {
+			t.Fatalf("expected cap=%d (no extra growth for EOF probe), got %d", maxBytes+1, cap(got))
+		}
+	})
+
+	t.Run("oversized and hostile Content-Length never allocates past limit", func(t *testing.T) {
+		const limit = 1025
+		payload := bytes.Repeat([]byte("b"), 2000)
+		for _, cl := range []int64{1 << 40, math.MaxInt64, 5000} {
+			got, err := readBoundedResponseBody(bytes.NewReader(payload), limit, cl)
+			if err != nil {
+				t.Fatalf("cl=%d unexpected err: %v", cl, err)
+			}
+			if len(got) != limit {
+				t.Fatalf("cl=%d len=%d, want %d", cl, len(got), limit)
+			}
+			if cap(got) != limit {
+				t.Fatalf("cl=%d cap=%d, want %d", cl, cap(got), limit)
+			}
+		}
+	})
+
+	t.Run("under-reported Content-Length grows up to limit", func(t *testing.T) {
+		payload := bytes.Repeat([]byte("c"), 2048)
+		got, err := readBoundedResponseBody(bytes.NewReader(payload), 4096, 8)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("payload mismatch: got %d bytes, want %d", len(got), len(payload))
+		}
+		if cap(got) > 4096 {
+			t.Fatalf("cap=%d exceeded limit 4096", cap(got))
+		}
+	})
+
+	t.Run("missing chunked Content-Length caps capacity at limit", func(t *testing.T) {
+		const limit = 3000
+		payload := bytes.Repeat([]byte("d"), 2500)
+		got, err := readBoundedResponseBody(bytes.NewReader(payload), limit, -1)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("payload mismatch: got %d bytes, want %d", len(got), len(payload))
+		}
+		if cap(got) > limit {
+			t.Fatalf("cap=%d overshot limit %d", cap(got), limit)
+		}
+	})
+
+	t.Run("empty body", func(t *testing.T) {
+		for _, cl := range []int64{0, -1} {
+			got, err := readBoundedResponseBody(bytes.NewReader(nil), 1024, cl)
+			if err != nil {
+				t.Fatalf("cl=%d unexpected err: %v", cl, err)
+			}
+			if len(got) != 0 {
+				t.Fatalf("cl=%d expected empty slice, got %d bytes", cl, len(got))
+			}
+		}
+	})
+
+	t.Run("partial bytes returned alongside read error", func(t *testing.T) {
+		wantErr := errors.New("connection reset")
+		r := &partialErrReader{data: []byte("partial-data"), err: wantErr}
+		got, err := readBoundedResponseBody(r, 1024, 100)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("expected error %v, got %v", wantErr, err)
+		}
+		if string(got) != "partial-data" {
+			t.Fatalf("expected partial bytes %q, got %q", "partial-data", string(got))
+		}
+	})
+
+	t.Run("non-positive limit", func(t *testing.T) {
+		got, err := readBoundedResponseBody(bytes.NewReader([]byte("abc")), 0, 3)
+		if err != nil || got != nil {
+			t.Fatalf("expected (nil, nil), got (%v, %v)", got, err)
+		}
+	})
+}
+
+func TestNetFetchBodyBufferingAndEdgeCases(t *testing.T) {
+	dir := t.TempDir()
+
+	exactPayload := strings.Repeat("x", 4096)
+	largePayload := strings.Repeat("y", 8192)
+	chunkedPayload := strings.Repeat("z", 6000)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/exact":
+			w.Header().Set("Content-Length", strconv.Itoa(len(exactPayload)))
+			_, _ = w.Write([]byte(exactPayload))
+		case "/large":
+			w.Header().Set("Content-Length", strconv.Itoa(len(largePayload)))
+			_, _ = w.Write([]byte(largePayload))
+		case "/chunked":
+			flusher, ok := w.(http.Flusher)
+			for i := 0; i < len(chunkedPayload); i += 1000 {
+				end := min(i+1000, len(chunkedPayload))
+				_, _ = w.Write([]byte(chunkedPayload[i:end]))
+				if ok {
+					flusher.Flush()
+				}
+			}
+		case "/empty":
+			w.Header().Set("Content-Length", "0")
+			w.WriteHeader(http.StatusOK)
+		case "/json":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"hello":"world","n":42}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	srvURL, _ := url.Parse(srv.URL)
+	policy := &netPolicy{
+		Enabled:             true,
+		AllowHosts:          []string{srvURL.Hostname()},
+		allowPrivateForTest: true,
+	}
+	prev := setGlobalNetPolicy(policy)
+	defer setGlobalNetPolicy(prev)
+
+	// Exact Content-Length == maxBytes (utf8 & base64), no truncation.
+	res := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: fmt.Sprintf(`
+var rUtf8 = net.fetch(%q, { maxBytes: %d });
+var rB64 = net.fetch(%q, { encoding: "base64", maxBytes: %d });
+var rLarge = net.fetch(%q, { maxBytes: 1024 });
+var rChunk = net.fetch(%q, { maxBytes: 8192 });
+var rChunkTrunc = net.fetch(%q, { maxBytes: 1500 });
+var rEmptyUtf8 = net.fetch(%q);
+var rEmptyB64 = net.fetch(%q, { encoding: "base64" });
+var rJson = net.fetch(%q);
+JSON.stringify({
+  exactUtf8Len: rUtf8.body.length,
+  exactUtf8Bytes: rUtf8.bytes,
+  exactUtf8Trunc: rUtf8.truncated,
+  exactB64Len: rB64.body.length,
+  exactB64Bytes: rB64.bytes,
+  exactB64Trunc: rB64.truncated,
+  largeLen: rLarge.body.length,
+  largeBytes: rLarge.bytes,
+  largeTrunc: rLarge.truncated,
+  chunkLen: rChunk.body.length,
+  chunkTrunc: rChunk.truncated,
+  chunkTruncLen: rChunkTrunc.body.length,
+  chunkTruncFlag: rChunkTrunc.truncated,
+  emptyUtf8: rEmptyUtf8.body,
+  emptyUtf8Bytes: rEmptyUtf8.bytes,
+  emptyB64: rEmptyB64.body,
+  emptyB64Bytes: rEmptyB64.bytes,
+  jsonVal: rJson.json().hello
+});
+`, srv.URL+"/exact", len(exactPayload),
+			srv.URL+"/exact", len(exactPayload),
+			srv.URL+"/large",
+			srv.URL+"/chunked",
+			srv.URL+"/chunked",
+			srv.URL+"/empty",
+			srv.URL+"/empty",
+			srv.URL+"/json"),
+	})
+	if res.Error != "" {
+		t.Fatalf("edge case fetches failed: %s", res.Error)
+	}
+	wantB64Len := base64.StdEncoding.EncodedLen(len(exactPayload))
+	gotStr := fmt.Sprint(res.Result)
+	for _, want := range []string{
+		fmt.Sprintf(`"exactUtf8Len":%d`, len(exactPayload)),
+		fmt.Sprintf(`"exactUtf8Bytes":%d`, len(exactPayload)),
+		`"exactUtf8Trunc":false`,
+		fmt.Sprintf(`"exactB64Len":%d`, wantB64Len),
+		fmt.Sprintf(`"exactB64Bytes":%d`, len(exactPayload)),
+		`"exactB64Trunc":false`,
+		`"largeLen":1024`,
+		`"largeBytes":1024`,
+		`"largeTrunc":true`,
+		fmt.Sprintf(`"chunkLen":%d`, len(chunkedPayload)),
+		`"chunkTrunc":false`,
+		`"chunkTruncLen":1500`,
+		`"chunkTruncFlag":true`,
+		`"emptyUtf8":""`,
+		`"emptyUtf8Bytes":0`,
+		`"emptyB64":""`,
+		`"emptyB64Bytes":0`,
+		`"jsonVal":"world"`,
+	} {
+		if !strings.Contains(gotStr, want) {
+			t.Fatalf("missing %s in result: %s", want, gotStr)
+		}
+	}
+
+	// Read quota error when remaining read budget is smaller than response body.
+	ledger := newExecLedger()
+	if err := ledger.recordReadBytes(maxReadBytesPerExec - 16); err != nil {
+		t.Fatal(err)
+	}
+	sb := &sandbox{
+		ctx:    context.Background(),
+		root:   dir,
+		ledger: ledger,
+	}
+	vm := goja.New()
+	bindNetAPIs(vm, func() *sandbox { return sb }, true)
+	_, err := vm.RunString(fmt.Sprintf(`net.fetch(%q)`, srv.URL+"/large"))
+	if err == nil || !strings.Contains(err.Error(), "file read byte quota exceeded") {
+		t.Fatalf("expected read quota exceeded error, got %v", err)
+	}
+	if rem := ledger.remainingReadBytes(); rem != 0 {
+		t.Fatalf("expected remaining read quota to be 0 after overflow, got %d", rem)
+	}
+}
+
+func TestNetFetchBase64AllocationRegression(t *testing.T) {
+	dir := t.TempDir()
+	payload := make([]byte, 256*1024)
+	for i := range payload {
+		payload[i] = byte(i % 256)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/sized" {
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		}
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	srvURL, _ := url.Parse(srv.URL)
+	prev := setGlobalNetPolicy(&netPolicy{
+		Enabled:             true,
+		AllowHosts:          []string{srvURL.Hostname()},
+		allowPrivateForTest: true,
+	})
+	defer setGlobalNetPolicy(prev)
+
+	measureAllocPerFetch := func(path string) uint64 {
+		code := fmt.Sprintf(`net.fetch(%q, { encoding: "base64", maxBytes: %d }).bytes`, srv.URL+path, len(payload))
+		// Warm up connection pool and caches.
+		if res := runCodeExec(ExecRequest{ReadOnly: true, Cwd: dir, Code: code}); res.Error != "" {
+			t.Fatalf("warmup %s failed: %s", path, res.Error)
+		}
+		const runs = 5
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for i := 0; i < runs; i++ {
+			if res := runCodeExec(ExecRequest{ReadOnly: true, Cwd: dir, Code: code}); res.Error != "" {
+				t.Fatalf("fetch %s failed: %s", path, res.Error)
+			}
+		}
+		runtime.ReadMemStats(&after)
+		return (after.TotalAlloc - before.TotalAlloc) / runs
+	}
+
+	// Pre-optimization baseline was ~1,925,000 B/op for a 256 KiB base64 payload.
+	if got := measureAllocPerFetch("/sized"); got > 1_200_000 {
+		t.Fatalf("sized 256 KiB base64 fetch allocated %d B/op, expected <= 1,200,000 B/op", got)
+	}
+	if got := measureAllocPerFetch("/chunked"); got > 1_500_000 {
+		t.Fatalf("chunked 256 KiB base64 fetch allocated %d B/op, expected <= 1,500,000 B/op", got)
 	}
 }
 
