@@ -60,6 +60,9 @@ func buildFSAPI(vm *goja.Runtime, getSB func() *sandbox, readOnly bool) *goja.Ob
 		_ = fsObj.Set("edit", func(call goja.FunctionCall) goja.Value {
 			return fsEdit(vm, getSB(), call)
 		})
+		_ = fsObj.Set("replaceAll", func(call goja.FunctionCall) goja.Value {
+			return fsReplaceAll(vm, getSB(), call)
+		})
 		_ = fsObj.Set("editLines", func(call goja.FunctionCall) goja.Value {
 			return fsEditLines(vm, getSB(), call)
 		})

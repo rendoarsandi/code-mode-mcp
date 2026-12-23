@@ -62,6 +62,7 @@ fs (jailed to cwd):
   findSymbol(name, globOrDir?, opts?) -> definitions ({includeText?})
   callers(sym, globOrDir?, opts?) -> whole-word callers grouped by function
   edit(p, target, rep, opts?) / edit(p, {target,replacement} | [{target,replacement,...}], opts?) -> {ok,changed,occurrences,editsApplied?,file,dryRun,diff?,error?} (opts:{optional?,soft?,replaceAll?,wholeWord?,expectCount?,maxReplacements?}; aliases old/new, find/replace)
+  replaceAll(p, target, rep, opts?) -> same as edit with replaceAll:true default (combine w/ wholeWord:true for renames)
   editLines(p, s, e, rep, opts?) -> {ok,changed,file,dryRun,startLine?,endLine?,diff?,error?} (1-based inclusive range replace; opts:{expectStart?,expectEnd?,soft?})
   write(p, content) / commit() / revert()
 
@@ -74,7 +75,7 @@ Flags & Guardrails:
   -cwd / CODE_MODE_CWD | -workers / CODE_MODE_WORKERS (default 8) | -default-session / CODE_MODE_DEFAULT_SESSION | -audit-log / CODE_MODE_AUDIT_LOG | -allow-fetch / CODE_MODE_ALLOW_FETCH | -fetch-allow-hosts / CODE_MODE_FETCH_ALLOW_HOSTS
   Sticky cwd; atomic:true default; dryRun disables shell; diffMode: auto|stat|compact|full|none; max 40 shell / 40 net / 64MiB read / 64MiB stat scan / 8 jobs; timeout 15s read/90s exec (max 300s).`
 
-const serverInstructions = "Goja ES6 (no top-level await/import; always use fs.*). Multi-pattern: fs.grepMany. Stay <=9600B/call: return objects (no JSON.stringify null,2), fs.readLines(p) (no manual numbering), fs.readMany <=8KB, parallel code_read >8KB. Batch edits+gofmt+tests in 1 code_exec (diffMode:'stat'; {replaceAll:true,wholeWord:true} for renames; compact sh.run/sh.check). Default to run_command only for long/daemon builds and worktree git. Keep answers concise."
+const serverInstructions = "Goja ES6 (no top-level await/import; always use fs.*). Multi-pattern: fs.grepMany. Stay <=9600B/call: return objects (no JSON.stringify null,2), fs.readLines(p) (no manual numbering), fs.readMany <=8KB, parallel code_read >8KB. Batch edits+gofmt+tests in 1 code_exec (diffMode:'stat'; fs.replaceAll for renames; compact sh.run/sh.check). Default to run_command only for long/daemon builds and worktree git. Keep answers concise."
 
 func toolsList() []map[string]any {
 	return []map[string]any{
