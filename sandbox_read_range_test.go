@@ -8,7 +8,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/dop251/goja"
@@ -342,6 +344,212 @@ func TestReadFileRangeQuotaAccounting(t *testing.T) {
 	_, err = streamLineRange(io.LimitReader(multiLineReader, maxReadBytesPerExec+readRangeBufSize), context.Background(), quotaLedger2, 1, 100_000_000, true)
 	if err == nil || !strings.Contains(err.Error(), "file read byte quota exceeded") {
 		t.Fatalf("expected quota exceeded on >64 MiB multi-line stream, got: %v", err)
+	}
+}
+
+type failingReader struct {
+	prefix []byte
+	err    error
+	sent   bool
+}
+
+func (f *failingReader) Read(p []byte) (int, error) {
+	if !f.sent && len(f.prefix) > 0 {
+		f.sent = true
+		n := copy(p, f.prefix)
+		return n, nil
+	}
+	return 0, f.err
+}
+
+func TestStreamLineRangePoolReuseAndErrors(t *testing.T) {
+	longLine := strings.Repeat("Z", readRangeBufSize*2+137)
+
+	// 1. Sequential calls with mixed early-stop, long lines (>32 KiB), CRLF, and empty inputs.
+	seqCases := []struct {
+		name    string
+		input   string
+		start   int
+		end     int
+		hasEnd  bool
+		want    []string
+	}{
+		{
+			name:   "early_stop_leaves_unread_bytes",
+			input:  "alpha\nbeta\ngamma\ndelta\n",
+			start:  1,
+			end:    1,
+			hasEnd: true,
+			want:   []string{"alpha"},
+		},
+		{
+			name:   "subsequent_read_sees_no_stale_data",
+			input:  "one\ntwo\n",
+			start:  1,
+			end:    2,
+			hasEnd: true,
+			want:   []string{"one", "two"},
+		},
+		{
+			name:   "long_line_exceeding_buffer",
+			input:  "hdr\n" + longLine + "\nftr",
+			start:  2,
+			end:    3,
+			hasEnd: true,
+			want:   []string{longLine, "ftr"},
+		},
+		{
+			name:   "empty_input_after_long_line",
+			input:  "",
+			start:  1,
+			end:    5,
+			hasEnd: true,
+			want:   []string{""},
+		},
+		{
+			name:   "crlf_after_empty",
+			input:  "first\r\nsecond\r\n",
+			start:  1,
+			end:    2,
+			hasEnd: true,
+			want:   []string{"first\r", "second\r"},
+		},
+	}
+
+	for _, tc := range seqCases {
+		got, err := streamLineRange(strings.NewReader(tc.input), context.Background(), newExecLedger(), tc.start, tc.end, tc.hasEnd)
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.name, err)
+		}
+		if strings.Join(got, "\n") != strings.Join(tc.want, "\n") || len(got) != len(tc.want) {
+			t.Fatalf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	// 2. Error returns (canceled context, quota exceeded, I/O error) must reset and return
+	//    pooled readers cleanly without poisoning subsequent calls.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := streamLineRange(strings.NewReader("stale1\nstale2\n"), canceledCtx, newExecLedger(), 1, 2, true); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled ctx: got %v, want context.Canceled", err)
+	}
+
+	exhaustedLedger := newExecLedger()
+	exhaustedLedger.fileReadBytes = maxReadBytesPerExec
+	if _, err := streamLineRange(strings.NewReader("quota1\nquota2\n"), context.Background(), exhaustedLedger, 1, 2, true); err == nil || !strings.Contains(err.Error(), "file read byte quota exceeded") {
+		t.Fatalf("quota exceeded: got %v, want quota error", err)
+	}
+
+	ioBoom := errors.New("synthetic io failure")
+	if _, err := streamLineRange(&failingReader{prefix: []byte("partial line"), err: ioBoom}, context.Background(), newExecLedger(), 1, 2, true); !errors.Is(err, ioBoom) {
+		t.Fatalf("io error: got %v, want %v", err, ioBoom)
+	}
+
+	got, err := streamLineRange(strings.NewReader("clean1\nclean2\n"), context.Background(), newExecLedger(), 1, 2, true)
+	if err != nil {
+		t.Fatalf("clean call after errors failed: %v", err)
+	}
+	if len(got) != 2 || got[0] != "clean1" || got[1] != "clean2" {
+		t.Fatalf("clean call after errors: got %q, want [clean1 clean2]", got)
+	}
+}
+
+func TestStreamLineRangePoolConcurrent(t *testing.T) {
+	const (
+		goroutines = 16
+		iterations = 50
+	)
+	longPayload := strings.Repeat("Q", readRangeBufSize+512)
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, goroutines)
+
+	for g := range goroutines {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range iterations {
+				switch (id + i) % 4 {
+				case 0:
+					payload := fmt.Sprintf("g%d-i%d-l1\ng%d-i%d-l2\ng%d-i%d-l3\n", id, i, id, i, id, i)
+					lines, err := streamLineRange(strings.NewReader(payload), context.Background(), newExecLedger(), 1, 2, true)
+					if err != nil {
+						errCh <- fmt.Errorf("g=%d i=%d normal: %w", id, i, err)
+						return
+					}
+					want1 := fmt.Sprintf("g%d-i%d-l1", id, i)
+					want2 := fmt.Sprintf("g%d-i%d-l2", id, i)
+					if len(lines) != 2 || lines[0] != want1 || lines[1] != want2 {
+						errCh <- fmt.Errorf("g=%d i=%d normal: got %q, want [%q %q]", id, i, lines, want1, want2)
+						return
+					}
+				case 1:
+					payload := fmt.Sprintf("hdr-%d-%d\n%s\ntail-%d-%d", id, i, longPayload, id, i)
+					lines, err := streamLineRange(strings.NewReader(payload), context.Background(), newExecLedger(), 2, 3, true)
+					if err != nil {
+						errCh <- fmt.Errorf("g=%d i=%d long: %w", id, i, err)
+						return
+					}
+					wantTail := fmt.Sprintf("tail-%d-%d", id, i)
+					if len(lines) != 2 || lines[0] != longPayload || lines[1] != wantTail {
+						errCh <- fmt.Errorf("g=%d i=%d long: mismatch len=%d", id, i, len(lines))
+						return
+					}
+				case 2:
+					ctx, cancel := context.WithCancel(context.Background())
+					cancel()
+					if _, err := streamLineRange(strings.NewReader("a\nb\n"), ctx, newExecLedger(), 1, 2, true); !errors.Is(err, context.Canceled) {
+						errCh <- fmt.Errorf("g=%d i=%d cancel: got %v, want context.Canceled", id, i, err)
+						return
+					}
+				case 3:
+					ledger := newExecLedger()
+					ledger.fileReadBytes = maxReadBytesPerExec
+					if _, err := streamLineRange(strings.NewReader("a\nb\n"), context.Background(), ledger, 1, 2, true); err == nil || !strings.Contains(err.Error(), "file read byte quota exceeded") {
+						errCh <- fmt.Errorf("g=%d i=%d quota: got %v, want quota error", id, i, err)
+						return
+					}
+				}
+			}
+		}(g)
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
+
+func TestStreamLineRangePoolAvoids32KiBPerCall(t *testing.T) {
+	payload := []byte("line1: alpha\nline2: beta\nline3: gamma\nline4: delta\n")
+	var r bytes.Reader
+	ctx := context.Background()
+
+	// Warm the pool before measuring.
+	r.Reset(payload)
+	if _, err := streamLineRange(&r, ctx, newExecLedger(), 1, 2, true); err != nil {
+		t.Fatalf("warmup failed: %v", err)
+	}
+
+	const calls = 200
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range calls {
+		r.Reset(payload)
+		lines, err := streamLineRange(&r, ctx, newExecLedger(), 1, 2, true)
+		if err != nil {
+			t.Fatalf("streamLineRange failed: %v", err)
+		}
+		if len(lines) != 2 || lines[0] != "line1: alpha" || lines[1] != "line2: beta" {
+			t.Fatalf("unexpected lines: %q", lines)
+		}
+	}
+	runtime.ReadMemStats(&after)
+
+	bytesPerCall := (after.TotalAlloc - before.TotalAlloc) / calls
+	if bytesPerCall >= readRangeBufSize {
+		t.Fatalf("expected pooled streamLineRange to allocate far less than %d B/call, got %d B/call", readRangeBufSize, bytesPerCall)
 	}
 }
 
