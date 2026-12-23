@@ -273,13 +273,13 @@ func shCheck(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	return vm.ToValue(chk.toMap(time.Since(t0).Milliseconds(), ""))
 }
 
-func shParallel(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
+func execParallelShellCommands(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall, method string, parseStdin func(optsVal goja.Value) string) ([]string, []parallelCmdResult, bool) {
 	if len(call.Arguments) < 1 {
-		panic(vm.NewTypeError("sh.parallel(commands, opts?) requires an array of commands"))
+		panic(vm.NewTypeError(fmt.Sprintf("%s(commands, opts?) requires an array of commands", method)))
 	}
-	cmds := extractStringSlice(vm, sb.ctx, call.Arguments[0], "sh.parallel")
+	cmds := extractStringSlice(vm, sb.ctx, call.Arguments[0], method)
 	if len(cmds) == 0 {
-		return vm.ToValue([]any{})
+		return nil, nil, false
 	}
 	if err := sb.ledger.checkShellQuota(len(cmds)); err != nil {
 		panic(vm.NewGoError(err))
@@ -288,7 +288,10 @@ func shParallel(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 	if len(call.Arguments) >= 2 {
 		optsVal = call.Arguments[1]
 	}
-	opts := parseShellRunOpts(vm, optsVal, "sh.parallel", false, false)
+	stdin := ""
+	if parseStdin != nil {
+		stdin = parseStdin(optsVal)
+	}
 	sb.shellExecuted = true
 	if err := sb.commitStaged(); err != nil {
 		panic(vm.NewGoError(err))
@@ -297,8 +300,20 @@ func shParallel(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 	for _, c := range cmds {
 		sb.recordAuditShellCmd(c)
 	}
-	rawResults := runParallelCommands(sb.ctx, sb.root, cmds, opts.stdin)
+	rawResults := runParallelCommands(sb.ctx, sb.root, cmds, stdin)
 	sb.invalidateGlobalGitValidationCache()
+	return cmds, rawResults, true
+}
+
+func shParallel(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
+	var opts shellRunOpts
+	cmds, rawResults, ok := execParallelShellCommands(vm, sb, call, "sh.parallel", func(optsVal goja.Value) string {
+		opts = parseShellRunOpts(vm, optsVal, "sh.parallel", false, false)
+		return opts.stdin
+	})
+	if !ok {
+		return vm.ToValue([]any{})
+	}
 	sb.ledger.recordStep(fmt.Sprintf("sh.parallel(%d cmds)", len(cmds)))
 	outArr := make([]goja.Value, len(rawResults))
 	for i, r := range rawResults {
@@ -318,31 +333,14 @@ func shParallel(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 }
 
 func shCheckAll(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
-	if len(call.Arguments) < 1 {
-		panic(vm.NewTypeError("sh.checkAll(commands, opts?) requires an array of commands"))
-	}
-	cmds := extractStringSlice(vm, sb.ctx, call.Arguments[0], "sh.checkAll")
-	if len(cmds) == 0 {
+	var opts shellCheckOpts
+	cmds, rawResults, ok := execParallelShellCommands(vm, sb, call, "sh.checkAll", func(optsVal goja.Value) string {
+		opts = parseShellCheckOpts(vm, optsVal, "sh.checkAll", false)
+		return opts.stdin
+	})
+	if !ok {
 		return vm.ToValue(map[string]any{"ok": true, "total": 0, "passedCount": 0, "failedCount": 0, "results": []any{}})
 	}
-	if err := sb.ledger.checkShellQuota(len(cmds)); err != nil {
-		panic(vm.NewGoError(err))
-	}
-	var optsVal goja.Value
-	if len(call.Arguments) >= 2 {
-		optsVal = call.Arguments[1]
-	}
-	opts := parseShellCheckOpts(vm, optsVal, "sh.checkAll", false)
-	sb.shellExecuted = true
-	if err := sb.commitStaged(); err != nil {
-		panic(vm.NewGoError(err))
-	}
-	sb.invalidateCommittedData()
-	for _, c := range cmds {
-		sb.recordAuditShellCmd(c)
-	}
-	rawResults := runParallelCommands(sb.ctx, sb.root, cmds, opts.stdin)
-	sb.invalidateGlobalGitValidationCache()
 	results := make([]map[string]any, len(rawResults))
 	passedCount, failedCount := 0, 0
 	for i, r := range rawResults {
