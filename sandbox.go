@@ -668,6 +668,19 @@ func runCodeExec(req ExecRequest) ExecResult {
 	return res
 }
 
+type hostAPIMethod struct {
+	name string
+	val  any
+}
+
+func newHostAPIObject(vm *goja.Runtime, methods ...hostAPIMethod) *goja.Object {
+	obj := vm.NewObject()
+	for _, m := range methods {
+		_ = obj.Set(m.name, m.val)
+	}
+	return obj
+}
+
 func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowShell bool) goja.Value {
 	bindConsoleAPIs(vm, getSB)
 	bindSessionAPIs(vm, getSB)

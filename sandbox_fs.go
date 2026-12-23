@@ -10,75 +10,70 @@ import (
 	"github.com/dop251/goja"
 )
 
-func buildFSAPI(vm *goja.Runtime, getSB func() *sandbox, readOnly bool) map[string]any {
-	fsObj := map[string]any{
-		"glob": func(call goja.FunctionCall) goja.Value {
+func buildFSAPI(vm *goja.Runtime, getSB func() *sandbox, readOnly bool) *goja.Object {
+	fsObj := newHostAPIObject(vm,
+		hostAPIMethod{"glob", func(call goja.FunctionCall) goja.Value {
 			return fsGlob(vm, getSB(), call)
-		},
-		"stat": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"stat", func(call goja.FunctionCall) goja.Value {
 			return fsStat(vm, getSB(), call)
-		},
-		"read": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"read", func(call goja.FunctionCall) goja.Value {
 			return readFileRange(vm, getSB(), call, "fs.read(path, startLine?, endLine?)", false)
-		},
-		"readLines": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"readLines", func(call goja.FunctionCall) goja.Value {
 			return readFileRange(vm, getSB(), call, "fs.readLines(path, startLine?, endLine?)", true)
-		},
-		"json": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"json", func(call goja.FunctionCall) goja.Value {
 			return fsJSON(vm, getSB(), call)
-		},
-		"readSmart": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"readSmart", func(call goja.FunctionCall) goja.Value {
 			return fsReadSmart(vm, getSB(), call)
-		},
-		"symbols": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"symbols", func(call goja.FunctionCall) goja.Value {
 			return fsSymbols(vm, getSB(), call)
-		},
-		"readFn": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"readFn", func(call goja.FunctionCall) goja.Value {
 			return fsReadFn(vm, getSB(), call)
-		},
-		"readFnAt": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"readFnAt", func(call goja.FunctionCall) goja.Value {
 			return fsReadFnAt(vm, getSB(), call)
-		},
-		"readMany": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"readMany", func(call goja.FunctionCall) goja.Value {
 			return fsReadMany(vm, getSB(), call)
-		},
-		"grep": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"grep", func(call goja.FunctionCall) goja.Value {
 			return fsGrep(vm, getSB(), call)
-		},
-		"grepMany": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"grepMany", func(call goja.FunctionCall) goja.Value {
 			return fsGrepMany(vm, getSB(), call)
-		},
-		"grepFn": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"grepFn", func(call goja.FunctionCall) goja.Value {
 			return fsGrepFn(vm, getSB(), call)
-		},
-		"findSymbol": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"findSymbol", func(call goja.FunctionCall) goja.Value {
 			return fsFindSymbol(vm, getSB(), call)
-		},
-		"callers": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"callers", func(call goja.FunctionCall) goja.Value {
 			return fsCallers(vm, getSB(), call)
-		},
-		"edit": func(call goja.FunctionCall) goja.Value {
+		}},
+	)
+	if !readOnly {
+		_ = fsObj.Set("edit", func(call goja.FunctionCall) goja.Value {
 			return fsEdit(vm, getSB(), call)
-		},
-		"editLines": func(call goja.FunctionCall) goja.Value {
+		})
+		_ = fsObj.Set("editLines", func(call goja.FunctionCall) goja.Value {
 			return fsEditLines(vm, getSB(), call)
-		},
-		"write": func(call goja.FunctionCall) goja.Value {
+		})
+		_ = fsObj.Set("write", func(call goja.FunctionCall) goja.Value {
 			return fsWrite(vm, getSB(), call)
-		},
-		"commit": func(call goja.FunctionCall) goja.Value {
+		})
+		_ = fsObj.Set("commit", func(call goja.FunctionCall) goja.Value {
 			return fsCommit(vm, getSB(), call)
-		},
-		"revert": func(call goja.FunctionCall) goja.Value {
+		})
+		_ = fsObj.Set("revert", func(call goja.FunctionCall) goja.Value {
 			return fsRevert(vm, getSB(), call)
-		},
-	}
-	if readOnly {
-		delete(fsObj, "edit")
-		delete(fsObj, "editLines")
-		delete(fsObj, "write")
-		delete(fsObj, "commit")
-		delete(fsObj, "revert")
+		})
 	}
 	return fsObj
 }

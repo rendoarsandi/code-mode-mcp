@@ -7,17 +7,17 @@ import (
 	"github.com/dop251/goja"
 )
 
-func buildGitAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
-	return map[string]any{
-		"status": func(call goja.FunctionCall) goja.Value {
+func buildGitAPI(vm *goja.Runtime, getSB func() *sandbox) *goja.Object {
+	return newHostAPIObject(vm,
+		hostAPIMethod{"status", func(call goja.FunctionCall) goja.Value {
 			sb := getSB()
 			out, err := sb.runGit("status", "--short", "--ignore-submodules=all")
 			if err != nil {
 				panic(vm.NewGoError(err))
 			}
 			return vm.ToValue(strings.TrimSpace(out))
-		},
-		"diff": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"diff", func(call goja.FunctionCall) goja.Value {
 			sb := getSB()
 			statOnly := false
 			staged := false
@@ -51,14 +51,14 @@ func buildGitAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 				args = append(args, "--stat")
 			}
 			return runGitWithPaths(vm, sb, args, paths, maxLines)
-		},
-		"log": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"log", func(call goja.FunctionCall) goja.Value {
 			return gitLog(vm, getSB(), call)
-		},
-		"show": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"show", func(call goja.FunctionCall) goja.Value {
 			return gitShow(vm, getSB(), call)
-		},
-	}
+		}},
+	)
 }
 
 func gitLog(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {

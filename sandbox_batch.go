@@ -159,23 +159,23 @@ func collectSessionVars(vm *goja.Runtime) []map[string]any {
 }
 
 func bindSessionAPIs(vm *goja.Runtime, getSB func() *sandbox) {
-	_ = vm.Set("session", map[string]any{
-		"id": func() string {
+	_ = vm.Set("session", newHostAPIObject(vm,
+		hostAPIMethod{"id", func() string {
 			return getSB().sessionID
-		},
-		"persistent": func() bool {
+		}},
+		hostAPIMethod{"persistent", func() bool {
 			return getSB().session != nil
-		},
-		"evalCount": func() int {
+		}},
+		hostAPIMethod{"evalCount", func() int {
 			if s := getSB().session; s != nil {
 				return s.evalCount
 			}
 			return 0
-		},
-		"vars": func() goja.Value {
+		}},
+		hostAPIMethod{"vars", func() goja.Value {
 			return toJSArrayWithProps(vm, collectSessionVars(vm), nil)
-		},
-		"info": func() map[string]any {
+		}},
+		hostAPIMethod{"info", func() map[string]any {
 			sb := getSB()
 			evalCount := 0
 			if sb.session != nil {
@@ -188,8 +188,8 @@ func bindSessionAPIs(vm *goja.Runtime, getSB func() *sandbox) {
 				"cwd":        sb.root,
 				"vars":       toJSArrayWithProps(vm, collectSessionVars(vm), nil),
 			}
-		},
-	})
+		}},
+	))
 }
 
 type readManySpec struct {

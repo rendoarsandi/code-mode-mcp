@@ -74,18 +74,18 @@ func parseZipReadOpts(vm *goja.Runtime, args []goja.Value, sig string) zipReadOp
 	return opts
 }
 
-func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
-	return map[string]any{
-		"list": func(call goja.FunctionCall) goja.Value {
+func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) *goja.Object {
+	return newHostAPIObject(vm,
+		hostAPIMethod{"list", func(call goja.FunctionCall) goja.Value {
 			return zipList(vm, getSB(), call)
-		},
-		"read": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"read", func(call goja.FunctionCall) goja.Value {
 			return zipRead(vm, getSB(), call)
-		},
-		"grep": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"grep", func(call goja.FunctionCall) goja.Value {
 			return zipGrep(vm, getSB(), call)
-		},
-	}
+		}},
+	)
 }
 
 func zipList(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {

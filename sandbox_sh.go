@@ -31,27 +31,27 @@ func bindShellAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allow
 		_ = vm.Set("$", goja.Undefined())
 	}
 
-	_ = vm.Set("sh", map[string]any{
-		"$": dollarVal,
-		"quote": func(call goja.FunctionCall) goja.Value {
+	_ = vm.Set("sh", newHostAPIObject(vm,
+		hostAPIMethod{"$", dollarVal},
+		hostAPIMethod{"quote", func(call goja.FunctionCall) goja.Value {
 			sb := getSB()
 			if len(call.Arguments) == 0 {
 				return vm.ToValue("''")
 			}
 			return vm.ToValue(shQuoteJSValue(vm, sb.ctx, call.Arguments[0]))
-		},
-		"tmpDir": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"tmpDir", func(call goja.FunctionCall) goja.Value {
 			sb := requireShellAccess(vm, getSB, "sh.tmpDir")
 			dir, err := sb.ensureTmpDir()
 			if err != nil {
 				panic(vm.NewGoError(err))
 			}
 			return vm.ToValue(dir)
-		},
-		"tmpFile": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"tmpFile", func(call goja.FunctionCall) goja.Value {
 			return shTmpFile(vm, requireShellAccess(vm, getSB, "sh.tmpFile"), call)
-		},
-		"run": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"run", func(call goja.FunctionCall) goja.Value {
 			sb := requireShellAccess(vm, getSB, "sh.run")
 			if len(call.Arguments) < 1 {
 				panic(vm.NewTypeError("sh.run(command, opts?) requires command"))
@@ -61,17 +61,17 @@ func bindShellAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allow
 				optsVal = call.Arguments[1]
 			}
 			return runShellWithOpts(vm, sb, call.Arguments[0].String(), optsVal)
-		},
-		"check": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"check", func(call goja.FunctionCall) goja.Value {
 			return shCheck(vm, requireShellAccess(vm, getSB, "sh.check"), call)
-		},
-		"parallel": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"parallel", func(call goja.FunctionCall) goja.Value {
 			return shParallel(vm, requireShellAccess(vm, getSB, "sh.parallel"), call)
-		},
-		"checkAll": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"checkAll", func(call goja.FunctionCall) goja.Value {
 			return shCheckAll(vm, requireShellAccess(vm, getSB, "sh.checkAll"), call)
-		},
-		"spawn": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"spawn", func(call goja.FunctionCall) goja.Value {
 			sb := requireShellAccess(vm, getSB, "sh.spawn")
 			if len(call.Arguments) < 1 {
 				panic(vm.NewTypeError("sh.spawn(command, opts?) requires command"))
@@ -104,12 +104,12 @@ func bindShellAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allow
 				"running": true,
 				"cmd":     cmdStr,
 			})
-		},
-		"jobs": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"jobs", func(call goja.FunctionCall) goja.Value {
 			_ = requireShellAccess(vm, getSB, "sh.jobs")
 			return vm.ToValue(globalJobs.List())
-		},
-		"wait": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"wait", func(call goja.FunctionCall) goja.Value {
 			sb := requireShellAccess(vm, getSB, "sh.wait")
 			if len(call.Arguments) < 1 {
 				panic(vm.NewTypeError("sh.wait(jobId, waitMs?) requires jobId"))
@@ -126,8 +126,8 @@ func bindShellAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allow
 				panic(vm.NewGoError(err))
 			}
 			return vm.ToValue(res)
-		},
-		"kill": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"kill", func(call goja.FunctionCall) goja.Value {
 			sb := requireShellAccess(vm, getSB, "sh.kill")
 			if len(call.Arguments) < 1 {
 				panic(vm.NewTypeError("sh.kill(jobId) requires jobId"))
@@ -140,8 +140,8 @@ func bindShellAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allow
 				panic(vm.NewGoError(err))
 			}
 			return vm.ToValue(res)
-		},
-	})
+		}},
+	))
 	return dollarVal
 }
 
