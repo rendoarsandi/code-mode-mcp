@@ -86,8 +86,6 @@ type cachedZipArchive struct {
 	modTime      time.Time
 	info         os.FileInfo
 	cdOffset     int64
-	cdSize       int64
-	eocdOffset   int64
 	cdCRC        uint32
 	cdVerifiable bool
 
@@ -218,20 +216,20 @@ func crc32FileRange(f *os.File, offset, length int64) (uint32, bool) {
 	return crc, true
 }
 
-func computeZipDirFingerprint(f *os.File, size int64) (cdOffset, cdSize, eocdOffset int64, crc uint32, ok bool) {
-	cdOffset, cdSize, eocdOffset, ok = findZipEOCD(f, size)
+func computeZipDirFingerprint(f *os.File, size int64) (cdOffset int64, crc uint32, ok bool) {
+	cdOffset, cdSize, _, ok := findZipEOCD(f, size)
 	if !ok {
-		return 0, 0, 0, 0, false
+		return 0, 0, false
 	}
 	tailLen := size - cdOffset
 	if tailLen < 0 || tailLen > maxZipVerifyDirBytes || cdSize > maxZipVerifyDirBytes {
-		return cdOffset, cdSize, eocdOffset, 0, false
+		return cdOffset, 0, false
 	}
 	crc, ok = crc32FileRange(f, cdOffset, tailLen)
 	if !ok {
-		return 0, 0, 0, 0, false
+		return 0, 0, false
 	}
-	return cdOffset, cdSize, eocdOffset, crc, true
+	return cdOffset, crc, true
 }
 
 func normalizeZipEntryName(name string) string {
@@ -361,7 +359,7 @@ func (c *zipArchiveCache) get(abs string, verifyDisk bool) (*cachedZipArchive, e
 	if err != nil {
 		return nil, err
 	}
-	cdOffset, cdSize, eocdOffset, cdCRC, cdVerifiable := computeZipDirFingerprint(f, info.Size())
+	cdOffset, cdCRC, cdVerifiable := computeZipDirFingerprint(f, info.Size())
 	entry := &cachedZipArchive{
 		abs:          abs,
 		reader:       zr,
@@ -370,8 +368,6 @@ func (c *zipArchiveCache) get(abs string, verifyDisk bool) (*cachedZipArchive, e
 		modTime:      info.ModTime(),
 		info:         info,
 		cdOffset:     cdOffset,
-		cdSize:       cdSize,
-		eocdOffset:   eocdOffset,
 		cdCRC:        cdCRC,
 		cdVerifiable: cdVerifiable,
 	}

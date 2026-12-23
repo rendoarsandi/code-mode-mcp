@@ -77,7 +77,6 @@ func canLeadRegexBefore(line string, segStart, slashIdx int, inlineComments [][2
 }
 
 const (
-	braceCharOther   uint8 = 0
 	braceCharSpace   uint8 = 1
 	braceCharIdent   uint8 = 2
 	braceCharSpecial uint8 = 3
@@ -361,25 +360,8 @@ func (r *lineScanRing) init(lines []string, isGo, isJS bool) {
 	r.scanned = 0
 }
 
-// next returns the scan for sequential line idx, bypassing ring buffer writes
-// when no prior lookahead has buffered idx.
-func (r *lineScanRing) next(idx int) lineScan {
-	if idx == r.scanned {
-		atCode := r.st.atCodeLevel()
-		opened, delta, pDelta := r.st.scanLine(r.lines[idx])
-		r.scanned = idx + 1
-		return lineScan{
-			atCode:     atCode,
-			opened:     opened,
-			delta:      delta,
-			parenDelta: pDelta,
-		}
-	}
-	return r.at(idx)
-}
-
 // at returns the scan for lookahead line idx, buffering newly scanned lines in
-// r.ring so subsequent sequential next(k) calls reuse them without rescanning.
+// r.ring so subsequent scans reuse them without rescanning.
 func (r *lineScanRing) at(idx int) lineScan {
 	for r.scanned <= idx {
 		atCode := r.st.atCodeLevel()
