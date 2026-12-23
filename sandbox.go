@@ -92,6 +92,7 @@ type ExecResult struct {
 	maxOut               int
 	maxOutClamped        bool
 	resolvedCwd          string
+	resultOutputId       string
 }
 
 type sandbox struct {
@@ -543,6 +544,7 @@ func finalizeExecResult(sb *sandbox, code string, val goja.Value, runErr error, 
 		res.Error = pErr
 	} else if hasVal {
 		res.Result = normalizeExportedResult(unwrapped, 0)
+		cacheTruncatedInlineResult(&res, cfg.sessionID, sb.root)
 	}
 	return res
 }

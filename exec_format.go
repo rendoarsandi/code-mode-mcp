@@ -82,6 +82,50 @@ func writeExecTruncationNotice(b *strings.Builder, res ExecResult) {
 	}
 }
 
+const (
+	inlineMetaReserve   = 16  // "=> " + "\n" + "[1234ms]"
+	inlineTruncOverhead = 144 // "=> " + "\n" + "[result truncated: ...]\n" + "[1234ms]"
+)
+
+func renderInlineResult(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return marshalCompactNoEscape(v)
+}
+
+func cacheTruncatedInlineResult(res *ExecResult, sessionID, root string) {
+	if res.Truncated || res.Result == nil {
+		return
+	}
+	maxInline := res.maxOut
+	if maxInline <= 0 {
+		maxInline = defaultMaxOutByte
+	}
+	used := 0
+	if res.Stdout != "" {
+		used = len(strings.TrimRight(res.Stdout, "\n")) + 1
+	}
+	remain := maxInline - used
+	rendered := renderInlineResult(res.Result)
+	if len(rendered) <= remain-inlineMetaReserve {
+		return
+	}
+	res.resultOutputId = globalOutputCache.put(rendered, sessionID, root)
+}
+
+func formatResultTruncationFooter(res ExecResult, shown, origLen int) string {
+	if res.resultOutputId == "" {
+		return fmt.Sprintf("[result truncated: showed %d/%d bytes — print filtered fields]\n", shown, origLen)
+	}
+	dropped := max(origLen-shown, 0)
+	hintRes := res
+	hintRes.OutputId = res.resultOutputId
+	hintRes.NextOffset = shown
+	return fmt.Sprintf("[result truncated: showed %d/%d bytes (%d dropped) | outputId=%s nextOffset=%d — call %s to continue, or print filtered fields]\n",
+		shown, origLen, dropped, res.resultOutputId, shown, formatOutputContinuationHint(hintRes))
+}
+
 func writeExecInlineResult(b *strings.Builder, res ExecResult) {
 	if res.Result == nil {
 		return
@@ -94,28 +138,25 @@ func writeExecInlineResult(b *strings.Builder, res ExecResult) {
 	if maxInline <= 0 {
 		maxInline = defaultMaxOutByte
 	}
-	const (
-		metaReserve   = 16  // "=> " + "\n" + "[1234ms]"
-		truncOverhead = 144 // "=> " + "\n" + "[result truncated: ...]\n" + "[1234ms]"
-	)
 	remain := maxInline - b.Len()
-	if remain <= metaReserve && len(res.Stdout) > 0 {
+	if remain <= inlineMetaReserve && len(res.Stdout) > 0 {
 		b.WriteString("[result omitted: stdout filled inline budget]\n")
 		return
 	}
-	var rendered string
-	if s, ok := res.Result.(string); ok {
-		rendered = s
-	} else {
-		rendered = marshalCompactNoEscape(res.Result)
-	}
-	if len(rendered) <= remain-metaReserve {
+	rendered := renderInlineResult(res.Result)
+	if len(rendered) <= remain-inlineMetaReserve {
 		b.WriteString("=> ")
 		b.WriteString(rendered)
 		b.WriteByte('\n')
 		return
 	}
-	truncBudget := remain - truncOverhead
+	origLen := len(rendered)
+	overhead := inlineTruncOverhead
+	if res.resultOutputId != "" {
+		maxFooter := formatResultTruncationFooter(res, origLen, origLen)
+		overhead = len(maxFooter) + inlineMetaReserve
+	}
+	truncBudget := remain - overhead
 	if truncBudget < 32 && len(res.Stdout) > 0 {
 		b.WriteString("[result omitted: stdout filled inline budget]\n")
 		return
@@ -123,12 +164,11 @@ func writeExecInlineResult(b *strings.Builder, res ExecResult) {
 	if truncBudget < 16 {
 		truncBudget = 16
 	}
-	origLen := len(rendered)
 	rendered = trimUTF8Prefix(rendered, truncBudget)
 	b.WriteString("=> ")
 	b.WriteString(rendered)
 	b.WriteByte('\n')
-	fmt.Fprintf(b, "[result truncated: showed %d/%d bytes — print filtered fields or increase maxOutputBytes]\n", len(rendered), origLen)
+	b.WriteString(formatResultTruncationFooter(res, len(rendered), origLen))
 }
 
 func writeExecDiagnostics(b *strings.Builder, res ExecResult) {

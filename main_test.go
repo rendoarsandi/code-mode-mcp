@@ -662,15 +662,76 @@ func TestHeadTailTruncationOutputCursorOutBudgetAndResultBound(t *testing.T) {
 		t.Fatalf("unexpected out budget result: %s", bj)
 	}
 
-	// 4. Returning a huge expression directly is bounded in formatExecResult (cannot bypass maxOutputBytes)
+	// 4. Returning a huge expression directly is bounded and paginated via outputId
 	resBig := runCodeExec(ExecRequest{
 		Cwd:        tmp,
 		MaxOutByte: 1200,
 		Code:       `var s = ""; for (var i = 0; i < 400; i++) s += "0123456789"; s;`,
 	})
 	formatted := formatExecResult(resBig)
-	if !strings.Contains(formatted, "[result truncated:") || len(formatted) > 1500 {
+	if !strings.Contains(formatted, "[result truncated:") || len(formatted) > 1200 {
 		t.Fatalf("expected bounded res.Result in formatExecResult, got len=%d:\n%s", len(formatted), formatted[:min(300, len(formatted))])
+	}
+	if resBig.resultOutputId == "" || !strings.Contains(formatted, "outputId="+resBig.resultOutputId) || !strings.Contains(formatted, "nextOffset=") {
+		t.Fatalf("expected outputId continuation hint on truncated return value, got:\n%s", formatted)
+	}
+	firstLine, _, _ := strings.Cut(formatted, "\n")
+	gotFull := strings.TrimPrefix(firstLine, "=> ")
+	offset := len(gotFull)
+	for offset < 4000 {
+		page := runCodeExec(ExecRequest{
+			Cwd:          tmp,
+			ReadOnly:     true,
+			OutputId:     resBig.resultOutputId,
+			OutputOffset: offset,
+			MaxOutByte:   1200,
+		})
+		if page.Error != "" {
+			t.Fatalf("paging truncated return value at offset %d failed: %s", offset, page.Error)
+		}
+		gotFull += page.Stdout
+		if !page.Truncated {
+			break
+		}
+		offset = page.NextOffset
+	}
+	wantFull := strings.Repeat("0123456789", 400)
+	if gotFull != wantFull {
+		t.Fatalf("paged return value mismatch: got len=%d want len=%d", len(gotFull), len(wantFull))
+	}
+
+	// 5. Returning a huge object/array also caches compact JSON for lossless paging
+	resObj := runCodeExec(ExecRequest{
+		Cwd:        tmp,
+		MaxOutByte: 1200,
+		Code:       `var arr = []; for (var i = 0; i < 120; i++) arr.push({ i: i, v: "item_" + i }); ({ items: arr });`,
+	})
+	objFmt := formatExecResult(resObj)
+	if resObj.resultOutputId == "" || !strings.Contains(objFmt, "outputId="+resObj.resultOutputId) || len(objFmt) > 1200 {
+		t.Fatalf("expected bounded paginated JSON return value, got len=%d id=%q:\n%s", len(objFmt), resObj.resultOutputId, objFmt)
+	}
+	firstObjLine, _, _ := strings.Cut(objFmt, "\n")
+	gotJSON := strings.TrimPrefix(firstObjLine, "=> ")
+	off := len(gotJSON)
+	for {
+		page := runCodeExec(ExecRequest{
+			Cwd:          tmp,
+			ReadOnly:     true,
+			OutputId:     resObj.resultOutputId,
+			OutputOffset: off,
+			MaxOutByte:   1200,
+		})
+		if page.Error != "" {
+			t.Fatalf("paging truncated JSON return value at offset %d failed: %s", off, page.Error)
+		}
+		gotJSON += page.Stdout
+		if !page.Truncated {
+			break
+		}
+		off = page.NextOffset
+	}
+	if wantJSON := marshalCompactNoEscape(resObj.Result); gotJSON != wantJSON {
+		t.Fatalf("paged JSON return value mismatch: got len=%d want len=%d", len(gotJSON), len(wantJSON))
 	}
 }
 
