@@ -1497,3 +1497,160 @@ JSON.stringify({
 	}
 }
 
+func TestShCheckNonEnumerableStreams(t *testing.T) {
+	dir := t.TempDir()
+	allowShell := true
+
+	// 1. sh.check with stdout and stderr exposes readable non-enumerable streams without polluting keys/JSON/spread.
+	res := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		AllowShell: &allowShell,
+		Code: `
+var r = sh.check("printf 'out1\\nout2\\n'; printf 'err1\\n' >&2; exit 2");
+var { stdout, stderr, output } = r;
+var keys = Object.keys(r);
+var jsonObj = JSON.parse(JSON.stringify(r));
+var spreadObj = { ...r };
+var empty = sh.check("true");
+({
+	directOut: r.stdout,
+	directErr: r.stderr,
+	directOutput: r.output,
+	directOutputAgain: r.output,
+	destructOut: stdout,
+	destructErr: stderr,
+	destructOutput: output,
+	keysHasStreams: keys.includes("stdout") || keys.includes("stderr") || keys.includes("output"),
+	jsonHasStreams: ("stdout" in jsonObj) || ("stderr" in jsonObj) || ("output" in jsonObj),
+	spreadHasStreams: ("stdout" in spreadObj) || ("stderr" in spreadObj) || ("output" in spreadObj),
+	emptyTailIsArray: Array.isArray(empty.tail),
+	emptyStreamsOk: empty.stdout === "" && empty.stderr === "" && empty.output === "",
+	emptyTailLen: empty.tail.length
+});
+`,
+	})
+	if res.Error != "" {
+		t.Fatalf("sh.check non-enumerable streams test failed: %s", res.Error)
+	}
+	m := res.Result.(map[string]any)
+	wantOut := "out1\nout2\n"
+	wantErr := "err1\n"
+	wantCombined := "out1\nout2\n[stderr]\nerr1\n"
+	if m["directOut"] != wantOut || m["destructOut"] != wantOut {
+		t.Fatalf("stdout mismatch: direct=%q destruct=%q want=%q", m["directOut"], m["destructOut"], wantOut)
+	}
+	if m["directErr"] != wantErr || m["destructErr"] != wantErr {
+		t.Fatalf("stderr mismatch: direct=%q destruct=%q want=%q", m["directErr"], m["destructErr"], wantErr)
+	}
+	if m["directOutput"] != wantCombined || m["directOutputAgain"] != wantCombined || m["destructOutput"] != wantCombined {
+		t.Fatalf("output mismatch: direct=%q again=%q destruct=%q want=%q", m["directOutput"], m["directOutputAgain"], m["destructOutput"], wantCombined)
+	}
+	if m["keysHasStreams"] != false || m["jsonHasStreams"] != false || m["spreadHasStreams"] != false {
+		t.Fatalf("streams leaked into enumerable view: %#v", m)
+	}
+	if m["emptyTailIsArray"] != true || m["emptyStreamsOk"] != true || m["emptyTailLen"] != int64(0) {
+		t.Fatalf("unexpected empty sh.check result: %#v", m)
+	}
+
+	// 2. Direct return of sh.check (even >2KB output) exports zero stream keys.
+	resBig := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		AllowShell: &allowShell,
+		Code:       `sh.check("printf '%02500d\\n' 0; printf 'warn\\n' >&2");`,
+	})
+	if resBig.Error != "" {
+		t.Fatalf("direct big sh.check failed: %s", resBig.Error)
+	}
+	bigMap, ok := resBig.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map[string]any from sh.check, got %T", resBig.Result)
+	}
+	for _, forbidden := range []string{"stdout", "stderr", "output"} {
+		if _, exists := bigMap[forbidden]; exists {
+			t.Fatalf("direct sh.check export leaked key %q: %#v", forbidden, bigMap)
+		}
+	}
+	if outID, _ := bigMap["outputId"].(string); outID == "" {
+		t.Fatalf("expected outputId on >2KB sh.check result, got %#v", bigMap)
+	}
+
+	// 3. Detached sh.check exposes non-enumerable empty streams and omits them from Export().
+	resDet := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		AllowShell: &allowShell,
+		Code: `
+var d = sh.check("sleep 3", { detachAfterMs: 50 });
+var dKeys = Object.keys(d);
+var streamsOk = d.stdout === "" && d.stderr === "" && d.output === "";
+var leaked = dKeys.includes("stdout") || dKeys.includes("stderr") || dKeys.includes("output");
+var killed = sh.kill(d.jobId);
+({ detached: d.detached, running: d.running, streamsOk: streamsOk, leaked: leaked, killed: killed.killed, raw: d });
+`,
+	})
+	if resDet.Error != "" {
+		t.Fatalf("detached sh.check failed: %s", resDet.Error)
+	}
+	dm := resDet.Result.(map[string]any)
+	if dm["detached"] != true || dm["running"] != true || dm["streamsOk"] != true || dm["leaked"] != false {
+		t.Fatalf("unexpected detached sh.check assertions: %#v", dm)
+	}
+	rawDet := dm["raw"].(map[string]any)
+	for _, forbidden := range []string{"stdout", "stderr", "output"} {
+		if _, exists := rawDet[forbidden]; exists {
+			t.Fatalf("detached sh.check export leaked key %q: %#v", forbidden, rawDet)
+		}
+	}
+
+	// 4. sh.checkAll returns a real JS Array whose items have non-enumerable streams and export cleanly.
+	resAll := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		AllowShell: &allowShell,
+		Code: `
+var ca = sh.checkAll(["printf 'a_out\\n'", "printf 'b_out\\n'; printf 'b_err\\n' >&2; exit 3"]);
+({
+	isArray: Array.isArray(ca.results),
+	r0Out: ca.results[0].stdout,
+	r0Err: ca.results[0].stderr,
+	r0Output: ca.results[0].output,
+	r1Out: ca.results[1].stdout,
+	r1Err: ca.results[1].stderr,
+	r1Output: ca.results[1].output,
+	anyKeyLeak: ca.results.some(function(r) {
+		var ks = Object.keys(r);
+		return ks.includes("stdout") || ks.includes("stderr") || ks.includes("output");
+	}),
+	ca: ca
+});
+`,
+	})
+	if resAll.Error != "" {
+		t.Fatalf("sh.checkAll non-enumerable streams failed: %s", resAll.Error)
+	}
+	am := resAll.Result.(map[string]any)
+	if am["isArray"] != true || am["anyKeyLeak"] != false {
+		t.Fatalf("unexpected sh.checkAll array/keys state: %#v", am)
+	}
+	if am["r0Out"] != "a_out\n" || am["r0Err"] != "" || am["r0Output"] != "a_out\n" {
+		t.Fatalf("unexpected sh.checkAll item 0 streams: %#v", am)
+	}
+	if am["r1Out"] != "b_out\n" || am["r1Err"] != "b_err\n" || am["r1Output"] != "b_out\n[stderr]\nb_err\n" {
+		t.Fatalf("unexpected sh.checkAll item 1 streams: %#v", am)
+	}
+	caExport := am["ca"].(map[string]any)
+	caResults, ok := caExport["results"].([]any)
+	if !ok || len(caResults) != 2 {
+		t.Fatalf("expected []any of len 2 in exported sh.checkAll results, got %T %#v", caExport["results"], caExport["results"])
+	}
+	for i, item := range caResults {
+		im, ok := item.(map[string]any)
+		if !ok {
+			t.Fatalf("expected map[string]any for sh.checkAll results[%d], got %T", i, item)
+		}
+		for _, forbidden := range []string{"stdout", "stderr", "output"} {
+			if _, exists := im[forbidden]; exists {
+				t.Fatalf("sh.checkAll results[%d] export leaked key %q: %#v", i, forbidden, im)
+			}
+		}
+	}
+}
+

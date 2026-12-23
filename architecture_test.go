@@ -315,7 +315,8 @@ func TestSyntaxErrorHintAndNodeTestFailMatch(t *testing.T) {
 		t.Fatalf("unexpected error: %s", resChk.Error)
 	}
 	m := resChk.Result.(map[string]any)
-	if m["ok"] != false || m["matchCount"] != 2 {
+	mc, okMC := asInt(m["matchCount"])
+	if m["ok"] != false || !okMC || mc != 2 {
 		t.Fatalf("expected 2 matched failure lines, got: %+v", m)
 	}
 	if len(resChk.FailedChecks) != 1 || !strings.Contains(resChk.FailedChecks[0], "not ok 2 - broken") {

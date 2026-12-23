@@ -87,6 +87,11 @@ func normalizeExportedResult(v any, depth int) any {
 	switch x := v.(type) {
 	case *lazyEditResult:
 		return x.toMap()
+	case goja.Value:
+		if goja.IsUndefined(x) || goja.IsNull(x) {
+			return nil
+		}
+		return normalizeExportedResult(x.Export(), depth+1)
 	case map[string]any:
 		for k, val := range x {
 			if norm := normalizeExportedResult(val, depth+1); norm != nil {

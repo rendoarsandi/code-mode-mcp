@@ -243,25 +243,14 @@ func shCheck(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	}
 	if detached {
 		sb.ledger.recordStep(fmt.Sprintf("sh.check(%q -> detached #%d)", shortStepArg(cmdStr, 40), job.id))
-		return vm.ToValue(map[string]any{
-			"ok":         false,
-			"detached":   true,
-			"running":    true,
-			"jobId":      job.id,
-			"code":       0,
-			"timedOut":   false,
-			"totalLines": 0,
-			"matchCount": 0,
-			"matches":    []string{},
-			"tail":       []string{},
-		})
+		return makeDetachedCheckResultObject(vm, job.id)
 	}
 	chk := distillCheckOutputScoped(sb.sessionID, sb.root, code, stdout, stderr, timedOut, opts.filterRe, opts.maxMatches, opts.tailLines, opts.contextLines)
 	if !chk.OK {
 		sb.ledger.recordFailedCheck(cmdStr, chk.Code, chk.TimedOut, chk.failureSummary(), chk.OutputId)
 	}
 	sb.ledger.recordStep(fmt.Sprintf("sh.check(%q)", shortStepArg(cmdStr, 40)))
-	return vm.ToValue(chk.toMap(time.Since(t0).Milliseconds(), ""))
+	return makeCheckResultObject(vm, chk, time.Since(t0).Milliseconds(), "", stdout, stderr)
 }
 
 func execParallelShellCommands(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall, method string, parseStdin func(optsVal goja.Value) string) ([]string, []parallelCmdResult, bool) {
@@ -333,7 +322,7 @@ func shCheckAll(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 	if !ok {
 		return vm.ToValue(map[string]any{"ok": true, "total": 0, "passedCount": 0, "failedCount": 0, "results": []any{}})
 	}
-	results := make([]map[string]any, len(rawResults))
+	results := make([]any, len(rawResults))
 	passedCount, failedCount := 0, 0
 	for i, r := range rawResults {
 		chk := distillCheckOutputScoped(sb.sessionID, sb.root, r.code, r.stdout, r.stderr, r.timedOut, opts.filterRe, opts.maxMatches, opts.tailLines, opts.contextLines)
@@ -343,7 +332,7 @@ func shCheckAll(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			failedCount++
 			sb.ledger.recordFailedCheck(r.cmd, chk.Code, chk.TimedOut, chk.failureSummary(), chk.OutputId)
 		}
-		results[i] = chk.toMap(r.durationMs, r.cmd)
+		results[i] = makeCheckResultObject(vm, chk, r.durationMs, r.cmd, r.stdout, r.stderr)
 	}
 	sb.ledger.recordStep(fmt.Sprintf("sh.checkAll(%d cmds)", len(cmds)))
 	return vm.ToValue(map[string]any{
@@ -351,6 +340,6 @@ func shCheckAll(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 		"total":       len(results),
 		"passedCount": passedCount,
 		"failedCount": failedCount,
-		"results":     results,
+		"results":     vm.NewArray(results...),
 	})
 }

@@ -233,25 +233,55 @@ type checkResult struct {
 	Bytes      int
 }
 
-func (c checkResult) toMap(durationMs int64, cmdStr string) map[string]any {
-	m := map[string]any{
-		"ok":         c.OK,
-		"code":       c.Code,
-		"timedOut":   c.TimedOut,
-		"totalLines": c.TotalLines,
-		"matchCount": c.MatchCount,
-		"matches":    c.Matches,
-		"tail":       c.Tail,
-		"durationMs": durationMs,
-	}
+func attachNonEnumerableShellStreams(vm *goja.Runtime, obj *goja.Object, stdout, stderr string) {
+	_ = obj.DefineDataProperty("stdout", vm.ToValue(stdout), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
+	_ = obj.DefineDataProperty("stderr", vm.ToValue(stderr), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
+	var combined string
+	var computed bool
+	_ = obj.DefineAccessorProperty("output", vm.ToValue(func(goja.FunctionCall) goja.Value {
+		if !computed {
+			combined = combineStdoutStderr(stdout, stderr)
+			computed = true
+		}
+		return vm.ToValue(combined)
+	}), nil, goja.FLAG_FALSE, goja.FLAG_FALSE)
+}
+
+func makeCheckResultObject(vm *goja.Runtime, c checkResult, durationMs int64, cmdStr, stdout, stderr string) *goja.Object {
+	obj := vm.NewObject()
+	_ = obj.Set("ok", c.OK)
+	_ = obj.Set("code", c.Code)
+	_ = obj.Set("timedOut", c.TimedOut)
+	_ = obj.Set("totalLines", c.TotalLines)
+	_ = obj.Set("matchCount", c.MatchCount)
+	_ = obj.Set("matches", toJSValue(vm, c.Matches))
+	_ = obj.Set("tail", toJSValue(vm, c.Tail))
+	_ = obj.Set("durationMs", durationMs)
 	if c.OutputId != "" {
-		m["outputId"] = c.OutputId
-		m["bytes"] = c.Bytes
+		_ = obj.Set("outputId", c.OutputId)
+		_ = obj.Set("bytes", c.Bytes)
 	}
 	if cmdStr != "" {
-		m["cmd"] = cmdStr
+		_ = obj.Set("cmd", cmdStr)
 	}
-	return m
+	attachNonEnumerableShellStreams(vm, obj, stdout, stderr)
+	return obj
+}
+
+func makeDetachedCheckResultObject(vm *goja.Runtime, jobID int) *goja.Object {
+	obj := vm.NewObject()
+	_ = obj.Set("ok", false)
+	_ = obj.Set("detached", true)
+	_ = obj.Set("running", true)
+	_ = obj.Set("jobId", jobID)
+	_ = obj.Set("code", 0)
+	_ = obj.Set("timedOut", false)
+	_ = obj.Set("totalLines", 0)
+	_ = obj.Set("matchCount", 0)
+	_ = obj.Set("matches", vm.NewArray())
+	_ = obj.Set("tail", vm.NewArray())
+	attachNonEnumerableShellStreams(vm, obj, "", "")
+	return obj
 }
 
 func (c checkResult) failureSummary() string {
