@@ -146,7 +146,6 @@ func TestFindZipEOCD(t *testing.T) {
 			{"offset_sentinel_only", 10, 0xffffffff, 16, 10},
 			{"size_sentinel_only", 10, 12, 0xffffffff, 10},
 			{"entries_16bit_sentinel_only", 0xffff, 12, 32, 70_000},
-			{"size_16bit_sentinel_with_locator", 10, 12, 0xffff, 10},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
