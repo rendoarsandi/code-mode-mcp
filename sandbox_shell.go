@@ -82,8 +82,11 @@ func parseShellRunOpts(vm *goja.Runtime, optsVal goja.Value, label string, allow
 		return opts
 	}
 	obj, ok := optsVal.(*goja.Object)
-	if !ok || obj.ClassName() == "RegExp" {
+	if !ok || obj.ClassName() == "RegExp" || obj.ClassName() == "Array" {
 		if strictObject {
+			if ok && obj.ClassName() == "Array" {
+				panic(vm.NewTypeError(fmt.Sprintf(`%s(command, opts?) takes a single shell command string (e.g. %s("go build ./...")), not an args array`, label, label)))
+			}
 			panic(vm.NewTypeError(fmt.Sprintf("%s(command, opts?): second argument must be an options object", label)))
 		}
 		return opts
@@ -154,6 +157,12 @@ func parseShellCheckOpts(vm *goja.Runtime, optsVal goja.Value, label string, all
 		return opts
 	}
 	if obj, ok := optsVal.(*goja.Object); ok && obj.ClassName() != "RegExp" {
+		if obj.ClassName() == "Array" {
+			if label == "sh.check" {
+				panic(vm.NewTypeError(`sh.check(command, optsOrFilterRegex?) takes a single shell command string (e.g. sh.check("go build ./...")), not an args array`))
+			}
+			panic(vm.NewTypeError(fmt.Sprintf("%s: second argument must be an options object or filter RegExp, not an array", label)))
+		}
 		o := jsOpts{obj}
 		if fv, ok := o.get("filter"); ok {
 			_, opts.filterRe = parseRegexArg(vm, fv, label+" filter")

@@ -1529,3 +1529,45 @@ func TestHandleCodeToolCallReadOnlyIsolation(t *testing.T) {
 		t.Fatalf("expected serverReadDefaultCwd=%q, got %q", resolvedRead, got)
 	}
 }
+
+func TestShellCheckAndRunRejectArgsArrayWithClearHint(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name string
+		code string
+		want string
+	}{
+		{
+			name: "sh.check args array",
+			code: `sh.check("go", ["build", "./..."])`,
+			want: `sh.check(command, optsOrFilterRegex?) takes a single shell command string`,
+		},
+		{
+			name: "sh.run args array",
+			code: `sh.run("go", ["build", "./..."])`,
+			want: `sh.run(command, opts?) takes a single shell command string`,
+		},
+		{
+			name: "sh.checkAll opts array",
+			code: `sh.checkAll(["true"], ["bad"])`,
+			want: `sh.checkAll: second argument must be an options object or filter RegExp, not an array`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := runCodeExec(ExecRequest{
+				Code: tc.code,
+				Cwd:  dir,
+			})
+			if res.Error == "" {
+				t.Fatalf("expected error for %s, got nil", tc.code)
+			}
+			if !strings.Contains(res.Error, tc.want) {
+				t.Fatalf("expected error containing %q, got %q", tc.want, res.Error)
+			}
+			if strings.Contains(res.Error, "first argument must be a string or RegExp") {
+				t.Fatalf("should not leak Array.prototype.filter error: %q", res.Error)
+			}
+		})
+	}
+}
