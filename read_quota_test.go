@@ -376,3 +376,136 @@ func TestStageWriteWithOriginalDoesNotDoubleChargeQuota(t *testing.T) {
 		t.Fatalf("recorded original mismatch")
 	}
 }
+
+func TestZipCentralDirQuotaAccounting(t *testing.T) {
+	ws := t.TempDir()
+	// Create a valid archive with ~120 KiB central directory and a readable entry.
+	zipPath := filepath.Join(ws, "quota_cd.zip")
+	makeCommentedZip(t, zipPath, 10, 12*1024)
+
+	// Normal small archive for verifying regular reads succeed alongside quota enforcement.
+	smallZip := filepath.Join(ws, "small.zip")
+	writeTestZip(t, smallZip, []zipTestEntry{
+		{name: "hello.txt", data: []byte("hello zip\n")},
+	})
+
+	// Measure exact central directory size of quota_cd.zip.
+	f, err := os.Open(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_, cdSize, _, _, ok := findZipEOCD(f, info.Size())
+	_ = f.Close()
+	if !ok || cdSize <= 100*1024 {
+		t.Fatalf("expected valid EOCD with cdSize > 100 KiB, got ok=%v cdSize=%d", ok, cdSize)
+	}
+
+	// 1. Pre-check rejection when remaining budget < cdSize must fail before allocation and preserve remaining budget.
+	sbLow := &sandbox{
+		root:            ws,
+		realRoot:        ws,
+		readOnly:        true,
+		originals:       make(map[string]origFileSnap),
+		absByRel:        make(map[string]string),
+		committedOnDisk: make(map[string]bool),
+		staged:          make(map[string][]byte),
+		ledger:          newExecLedger(),
+	}
+	defer sbLow.closeZipCache()
+	if err := sbLow.ledger.recordReadBytes(maxReadBytesPerExec - 1024); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := sbLow.getZipArchive(zipPath); err == nil || !strings.Contains(err.Error(), "file read byte quota exceeded") {
+		t.Fatalf("expected quota error with 1024B remaining for %dB CD, got: %v", cdSize, err)
+	}
+	if rem := sbLow.ledger.remainingReadBytes(); rem != 1024 {
+		t.Fatalf("expected pre-check rejection to preserve 1024B remaining, got %d", rem)
+	}
+
+	// Small archive with CD < 1024B should still succeed and charge its CD bytes.
+	if _, err := sbLow.getZipArchive(smallZip); err != nil {
+		t.Fatalf("expected small archive to open within 1024B budget, got: %v", err)
+	}
+	if rem := sbLow.ledger.remainingReadBytes(); rem >= 1024 {
+		t.Fatalf("expected small archive cache miss to charge CD bytes, remaining=%d", rem)
+	}
+
+	// 2. Cache miss charges cdSize; subsequent cache hit in same sandbox does not double-charge.
+	sbHit := &sandbox{
+		root:            ws,
+		realRoot:        ws,
+		readOnly:        true,
+		originals:       make(map[string]origFileSnap),
+		absByRel:        make(map[string]string),
+		committedOnDisk: make(map[string]bool),
+		staged:          make(map[string][]byte),
+		ledger:          newExecLedger(),
+	}
+	defer sbHit.closeZipCache()
+
+	if _, err := sbHit.getZipArchive(zipPath); err != nil {
+		t.Fatalf("first getZipArchive failed: %v", err)
+	}
+	chargedAfterMiss := maxReadBytesPerExec - sbHit.ledger.remainingReadBytes()
+	if chargedAfterMiss != cdSize {
+		t.Fatalf("expected cache miss to charge exactly cdSize=%d, got %d", cdSize, chargedAfterMiss)
+	}
+	if _, err := sbHit.getZipArchive(zipPath); err != nil {
+		t.Fatalf("second getZipArchive failed: %v", err)
+	}
+	chargedAfterHit := maxReadBytesPerExec - sbHit.ledger.remainingReadBytes()
+	if chargedAfterHit != cdSize {
+		t.Fatalf("expected cache hit not to double-charge CD bytes, got %d want %d", chargedAfterHit, cdSize)
+	}
+
+	// 3. End-to-end zip.list, zip.read, and zip.grep enforce cumulative execLedger quota across cache misses.
+	// Create a ~1 MiB file to consume most of the 64 MiB read budget via repeated fs.read, leaving < 100 KiB.
+	filler := filepath.Join(ws, "filler.bin")
+	mustWriteBytes(t, filler, make([]byte, 1<<20))
+	for _, tc := range []struct {
+		name string
+		call string
+	}{
+		{"zip.list", `zip.list("quota_cd.zip")`},
+		{"zip.read", `zip.read("quota_cd.zip", "e_00000.txt")`},
+		{"zip.grep", `zip.grep("quota_cd.zip", "hello")`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := runCodeExec(ExecRequest{
+				Cwd:      ws,
+				ReadOnly: true,
+				Code: `
+					for (let i = 0; i < 64; i++) { fs.read("filler.bin"); }
+					` + tc.call + `;
+				`,
+			})
+			if res.Error == "" || !strings.Contains(res.Error, "file read byte quota exceeded") {
+				t.Fatalf("%s: expected file read byte quota exceeded after exhausting budget, got err=%q result=%v", tc.name, res.Error, res.Result)
+			}
+		})
+	}
+
+	// Normal small archive operations succeed cleanly.
+	resOK := runCodeExec(ExecRequest{
+		Cwd:      ws,
+		ReadOnly: true,
+		Code: `({
+			list: zip.list("small.zip").length,
+			read: zip.read("small.zip", "hello.txt"),
+			grep: zip.grep("small.zip", "hello").length,
+		})`,
+	})
+	if resOK.Error != "" {
+		t.Fatalf("normal small zip operations failed: %s", resOK.Error)
+	}
+	m := resOK.Result.(map[string]any)
+	if m["read"] != "hello zip\n" {
+		t.Fatalf("unexpected small zip read: %q", m["read"])
+	}
+}

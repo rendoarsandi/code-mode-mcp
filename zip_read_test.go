@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -207,7 +208,7 @@ func TestZipReadLineRangeQuotaAndLoop(t *testing.T) {
 	zipPath, wantFirst50 := make3MiBLinesZip(t, ws, "big.zip")
 
 	// 1. Direct ledger measurement: lines 1..50 of a 3 MiB entry must charge < 128 KiB.
-	zr, f, _, err := openZipReader(zipPath)
+	zr, f, _, _, _, err := openZipReader(zipPath, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -304,7 +305,7 @@ func TestZipReadForgedHeaderLineSliceAndFull(t *testing.T) {
 			{name: "single.txt", data: bytes.Repeat([]byte("a"), 200*1024)},
 			{name: "multi.txt", data: bytes.Repeat([]byte("0123456789abcde\n"), 12800)},
 		})
-		zr, f, _, err := openZipReader(normalZip)
+		zr, f, _, _, _, err := openZipReader(normalZip, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -400,7 +401,7 @@ func TestZipCacheLazyIndexFirstMatchOrder(t *testing.T) {
 	cache := newZipArchiveCache(4)
 	defer cache.closeAll()
 
-	za, err := cache.get(zipPath, false)
+	za, err := cache.get(zipPath, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -441,28 +442,28 @@ func TestZipCacheLRUEvictionClosesHandles(t *testing.T) {
 
 	// 1. Direct LRU eviction test: verify evicted *os.File is closed and cap is respected.
 	cache := newZipArchiveCache(3)
-	a0, err := cache.get(paths[0], false)
+	a0, err := cache.get(paths[0], false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f0 := a0.file
 
-	a1, err := cache.get(paths[1], false)
+	a1, err := cache.get(paths[1], false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f1 := a1.file
 
-	if _, err := cache.get(paths[2], false); err != nil {
+	if _, err := cache.get(paths[2], false, nil); err != nil {
 		t.Fatal(err)
 	}
 	// Promote paths[0] to MRU so paths[1] becomes LRU.
-	if got, err := cache.get(paths[0], false); err != nil || got != a0 {
+	if got, err := cache.get(paths[0], false, nil); err != nil || got != a0 {
 		t.Fatalf("expected cache hit for paths[0], got %v err=%v", got, err)
 	}
 
 	// Opening paths[3] should evict paths[1] (LRU) and close f1, keeping f0 open.
-	if _, err := cache.get(paths[3], false); err != nil {
+	if _, err := cache.get(paths[3], false, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(cache.entries) != 3 {
@@ -655,7 +656,7 @@ func BenchmarkZipRead_10Reads_2000Entries(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			for _, name := range entryNames {
-				zr, f, _, err := openZipReader(zipPath)
+				zr, f, _, _, _, err := openZipReader(zipPath, nil)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -704,7 +705,7 @@ func BenchmarkZipRead_10Reads_2000Entries(b *testing.B) {
 func BenchmarkZipRead_LineRange_1to50_3MiB(b *testing.B) {
 	dir := b.TempDir()
 	zipPath, _ := make3MiBLinesZip(b, dir, "big.zip")
-	zr, f, _, err := openZipReader(zipPath)
+	zr, f, _, _, _, err := openZipReader(zipPath, nil)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -875,7 +876,7 @@ func TestSessionPoolZipCacheCleanupOnResetAndEviction(t *testing.T) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.zipCache = newZipArchiveCache(maxCachedZipArchives)
-		za, err := s.zipCache.get(zipPath, false)
+		za, err := s.zipCache.get(zipPath, false, nil)
 		if err != nil {
 			t.Fatalf("zipCache.get: %v", err)
 		}
@@ -961,7 +962,7 @@ func TestZipCacheLazySingleMapIndex(t *testing.T) {
 		cache := newZipArchiveCache(4)
 		defer cache.closeAll()
 
-		za, err := cache.get(zipPath, false)
+		za, err := cache.get(zipPath, false, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1023,7 +1024,7 @@ func TestZipCacheLazySingleMapIndex(t *testing.T) {
 		cache := newZipArchiveCache(4)
 		defer cache.closeAll()
 
-		za, err := cache.get(zipPath, false)
+		za, err := cache.get(zipPath, false, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1111,4 +1112,125 @@ func BenchmarkZipRead_MultiTurn_Session_2000Entries(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestZipOpenRejectsOversizedCentralDirectoryBeforeAllocation(t *testing.T) {
+	ws := t.TempDir()
+	// ~9.6 MiB central directory (160 empty entries * 60,000-byte comments), exceeding 8 MiB cap.
+	bigCDZip := filepath.Join(ws, "large_cd.zip")
+	makeCommentedZip(t, bigCDZip, 160, 60_000)
+
+	// Direct openZipReader check: reject before allocation and without consuming ledger budget.
+	ledger := newExecLedger()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, _, _, _, _, err := openZipReader(bigCDZip, ledger)
+	runtime.ReadMemStats(&after)
+
+	if err == nil || !strings.Contains(err.Error(), "zip central directory size") {
+		t.Fatalf("expected central directory size limit error, got: %v", err)
+	}
+	if allocDelta := after.TotalAlloc - before.TotalAlloc; allocDelta > 1<<20 {
+		t.Fatalf("expected pre-allocation rejection (<1MiB alloc), got %d bytes", allocDelta)
+	}
+	if rem := ledger.remainingReadBytes(); rem != maxReadBytesPerExec {
+		t.Fatalf("pre-check rejection should not consume read budget, remaining=%d want=%d", rem, maxReadBytesPerExec)
+	}
+
+	// End-to-end code_read checks across zip.list, zip.read, and zip.grep.
+	for _, code := range []string{
+		`zip.list("large_cd.zip", { maxEntries: 1 })`,
+		`zip.read("large_cd.zip", "e_00000.txt")`,
+		`zip.grep("large_cd.zip", "hello")`,
+	} {
+		res := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: true,
+			Code:     code,
+		})
+		if res.Error == "" || !strings.Contains(res.Error, "zip central directory size") {
+			t.Fatalf("%s: expected central directory size limit error, got err=%q result=%v", code, res.Error, res.Result)
+		}
+	}
+
+	// Spoofed small EOCD entry count (1) with oversized central directory must still be rejected by cdSize cap.
+	spoofPath := filepath.Join(ws, "spoof_entries.zip")
+	raw, err := os.ReadFile(bigCDZip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eocdOff := len(raw) - 22
+	binary.LittleEndian.PutUint16(raw[eocdOff+8:eocdOff+10], 1)
+	binary.LittleEndian.PutUint16(raw[eocdOff+10:eocdOff+12], 1)
+	mustWriteBytes(t, spoofPath, raw)
+	if _, _, _, _, _, err := openZipReader(spoofPath, newExecLedger()); err == nil || !strings.Contains(err.Error(), "zip central directory size") {
+		t.Fatalf("expected oversized CD with spoofed entry count=1 to be rejected, got: %v", err)
+	}
+}
+
+func TestZipOpenRejectsExcessiveEntryCountBeforeAllocation(t *testing.T) {
+	ws := t.TempDir()
+
+	// 1. Real valid ZIP archive with 50,001 empty entries (~2.8 MiB CD, under 8 MiB cdSize cap, over 50,000 entry cap).
+	manyPath := filepath.Join(ws, "many_entries.zip")
+	f, err := os.Create(manyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	for i := 0; i < maxZipCentralDirEntries+1; i++ {
+		if _, err := zw.CreateHeader(&zip.FileHeader{
+			Name:   fmt.Sprintf("f%05d", i),
+			Method: zip.Store,
+		}); err != nil {
+			_ = zw.Close()
+			_ = f.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ledger := newExecLedger()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, _, _, _, _, err = openZipReader(manyPath, ledger)
+	runtime.ReadMemStats(&after)
+
+	if err == nil || !strings.Contains(err.Error(), "zip central directory entry count") {
+		t.Fatalf("expected central directory entry count limit error, got: %v", err)
+	}
+	if allocDelta := after.TotalAlloc - before.TotalAlloc; allocDelta > 1<<20 {
+		t.Fatalf("expected pre-allocation rejection (<1MiB alloc), got %d bytes", allocDelta)
+	}
+	if rem := ledger.remainingReadBytes(); rem != maxReadBytesPerExec {
+		t.Fatalf("pre-check rejection should not consume read budget, remaining=%d", rem)
+	}
+
+	res := runCodeExec(ExecRequest{
+		Cwd:      ws,
+		ReadOnly: true,
+		Code:     `zip.list("many_entries.zip", { maxEntries: 1 })`,
+	})
+	if res.Error == "" || !strings.Contains(res.Error, "zip central directory entry count") {
+		t.Fatalf("expected zip.list entry count limit error, got err=%q result=%v", res.Error, res.Result)
+	}
+
+	// 2. Synthetic ZIP64 EOCD with 16-bit entry sentinel (0xffff) and 70,000 ZIP64 entries.
+	validLocSig := [4]byte{0x50, 0x4b, 0x06, 0x07}
+	validZ64Sig := [4]byte{0x50, 0x4b, 0x06, 0x06}
+	rawZ64, eocdOff := buildSyntheticZip64Image(12, 32, 12, 32, validLocSig, validZ64Sig, nil, nil)
+	binary.LittleEndian.PutUint16(rawZ64[eocdOff+10:eocdOff+12], 0xffff)
+	binary.LittleEndian.PutUint64(rawZ64[64+32:64+40], 70_000)
+	z64Path := filepath.Join(ws, "z64_many.zip")
+	mustWriteBytes(t, z64Path, rawZ64)
+
+	if _, _, _, _, _, err := openZipReader(z64Path, newExecLedger()); err == nil || !strings.Contains(err.Error(), "zip central directory entry count") {
+		t.Fatalf("expected ZIP64 entry count limit error, got: %v", err)
+	}
 }
