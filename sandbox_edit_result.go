@@ -2,11 +2,59 @@ package main
 
 import (
 	"reflect"
+	"sync"
 
 	"github.com/dop251/goja"
 )
 
-var mainExportPkgPath = reflect.TypeFor[lazyEditResult]().PkgPath()
+var (
+	mainExportPkgPath       = reflect.TypeFor[lazyEditResult]().PkgPath()
+	syncLockerType          = reflect.TypeFor[sync.Locker]()
+	copyableMainStructCache sync.Map // map[reflect.Type]bool
+)
+
+// isCopyableMainStruct reports whether t is a package-main struct type that
+// contains no sync primitives or sync.Locker implementations (direct, embedded,
+// nested, or inside fixed-size arrays), making it safe to pass by pointer into
+// Goja and dereference back to a value struct on export without copying locks.
+func isCopyableMainStruct(t reflect.Type) bool {
+	if t == nil || t.Kind() != reflect.Struct || t.PkgPath() != mainExportPkgPath {
+		return false
+	}
+	if cached, ok := copyableMainStructCache.Load(t); ok {
+		return cached.(bool)
+	}
+	safe := !containsSyncPrimitive(t, make(map[reflect.Type]bool))
+	copyableMainStructCache.Store(t, safe)
+	return safe
+}
+
+func containsSyncPrimitive(t reflect.Type, seen map[reflect.Type]bool) bool {
+	if t == nil {
+		return false
+	}
+	if t.PkgPath() == "sync" || t.PkgPath() == "sync/atomic" {
+		return true
+	}
+	if t.Implements(syncLockerType) || reflect.PointerTo(t).Implements(syncLockerType) {
+		return true
+	}
+	switch t.Kind() {
+	case reflect.Array:
+		return containsSyncPrimitive(t.Elem(), seen)
+	case reflect.Struct:
+		if seen[t] {
+			return false
+		}
+		seen[t] = true
+		for i := range t.NumField() {
+			if containsSyncPrimitive(t.Field(i).Type, seen) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // lazyEditResult backs the JS object returned by fs.edit and fs.editLines so that
 // scripts ignoring res.diff pay zero diff-formatting cost while reading res.diff
@@ -91,8 +139,6 @@ func normalizeExportedResult(v any, depth int) any {
 	switch x := v.(type) {
 	case *lazyEditResult:
 		return x.toMap()
-	case jsExportableSlice:
-		return x.exportSlice()
 	case map[string]any:
 		for k, val := range x {
 			if norm := normalizeExportedResult(val, depth+1); norm != nil {
@@ -110,7 +156,7 @@ func normalizeExportedResult(v any, depth int) any {
 	default:
 		if rv := reflect.ValueOf(v); rv.Kind() == reflect.Ptr && !rv.IsNil() {
 			elem := rv.Elem()
-			if elem.Kind() == reflect.Struct && elem.Type().PkgPath() == mainExportPkgPath {
+			if isCopyableMainStruct(elem.Type()) {
 				return elem.Interface()
 			}
 		}

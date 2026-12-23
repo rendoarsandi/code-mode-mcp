@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -6748,6 +6749,133 @@ func TestToJSArrayExportAndFormatExecResult(t *testing.T) {
 			t.Fatalf("unexpected mutated formatted output: %q", formattedMut)
 		}
 	})
+
+	t.Run("cyclic_string_array_export_respects_depth_limit", func(t *testing.T) {
+		vm := goja.New()
+		if err := vm.Set("tags", toJSValue(vm, []string{"a", "b"})); err != nil {
+			t.Fatalf("vm.Set: %v", err)
+		}
+		v, err := vm.RunString(`tags.push(tags); tags;`)
+		if err != nil {
+			t.Fatalf("JS error: %v", err)
+		}
+		got := normalizeExportedResult(v.Export(), 0)
+		arr, ok := got.([]any)
+		if !ok || len(arr) != 3 || arr[0] != "a" || arr[1] != "b" {
+			t.Fatalf("expected 3-element exported cyclic slice, got %T", got)
+		}
+	})
+
+	t.Run("standard_array_invariants_and_object_keys_override", func(t *testing.T) {
+		vm := goja.New()
+		// Override Object.keys to ensure toJSArrayWithProps does not trust JS-visible Object.keys.
+		if _, err := vm.RunString(`Object.keys = () => ["tampered", "data"];`); err != nil {
+			t.Fatalf("override Object.keys: %v", err)
+		}
+		arr := toJSArrayWithProps(vm, []string{"alpha", "beta"}, map[string]any{"truncated": false})
+		if err := vm.Set("arr", arr); err != nil {
+			t.Fatalf("vm.Set arr: %v", err)
+		}
+		if err := vm.Set("tags", toJSValue(vm, []string{"x", "y"})); err != nil {
+			t.Fatalf("vm.Set tags: %v", err)
+		}
+		res, err := vm.RunString(`
+			arr[0] === "alpha" &&
+			arr[1] === "beta" &&
+			arr.truncated === false &&
+			(() => {
+				tags.custom = 123;
+				delete tags[0];
+				const sparseOK = !(0 in tags) && tags.length === 2 && tags.custom === 123;
+				Object.freeze(tags);
+				return sparseOK && Object.isFrozen(tags);
+			})()
+		`)
+		if err != nil {
+			t.Fatalf("JS error: %v", err)
+		}
+		if !res.ToBoolean() {
+			t.Fatalf("expected standard Array invariants and Object.keys tamper resistance to hold")
+		}
+	})
+}
+
+type testCustomLocker struct{}
+
+func (*testCustomLocker) Lock()   {}
+func (*testCustomLocker) Unlock() {}
+
+func TestIsCopyableMainStructAndNonMutexSafety(t *testing.T) {
+	type plainStruct struct {
+		Name string
+		N    int
+	}
+	type directMutexStruct struct {
+		mu   sync.Mutex
+		Name string
+	}
+	type embeddedRWMutexStruct struct {
+		sync.RWMutex
+		Name string
+	}
+	type nestedOnceStruct struct {
+		inner struct {
+			once sync.Once
+		}
+	}
+	type atomicFieldStruct struct {
+		count atomic.Int64
+	}
+	type arrayMutexStruct struct {
+		locks [2]sync.Mutex
+	}
+	type customLockerStruct struct {
+		lock testCustomLocker
+	}
+
+	if !isCopyableMainStruct(reflect.TypeFor[grepManyHit]()) {
+		t.Fatalf("expected grepManyHit to be copyable")
+	}
+	if !isCopyableMainStruct(reflect.TypeFor[grepManyResult]()) {
+		t.Fatalf("expected grepManyResult to be copyable")
+	}
+	if !isCopyableMainStruct(reflect.TypeFor[plainStruct]()) {
+		t.Fatalf("expected plainStruct to be copyable")
+	}
+
+	nonCopyable := []reflect.Type{
+		reflect.TypeFor[directMutexStruct](),
+		reflect.TypeFor[embeddedRWMutexStruct](),
+		reflect.TypeFor[nestedOnceStruct](),
+		reflect.TypeFor[atomicFieldStruct](),
+		reflect.TypeFor[arrayMutexStruct](),
+		reflect.TypeFor[customLockerStruct](),
+		reflect.TypeFor[sandbox](),
+		reflect.TypeFor[time.Time](),
+		reflect.TypeFor[string](),
+	}
+	for _, typ := range nonCopyable {
+		if isCopyableMainStruct(typ) {
+			t.Fatalf("expected %v NOT to be considered a copyable main struct", typ)
+		}
+	}
+
+	// normalizeExportedResult must dereference copyable main structs but keep
+	// pointers to mutex-bearing structs intact without copying them by value.
+	pPlain := &plainStruct{Name: "ok", N: 7}
+	if got := normalizeExportedResult(pPlain, 0); reflect.TypeOf(got) != reflect.TypeFor[plainStruct]() {
+		t.Fatalf("expected plainStruct value, got %T", got)
+	}
+
+	pMutex := &directMutexStruct{Name: "locked"}
+	if got := normalizeExportedResult(pMutex, 0); got != pMutex {
+		t.Fatalf("expected *directMutexStruct pointer to remain undereferenced, got %T", got)
+	}
+
+	pAtomic := &atomicFieldStruct{}
+	if got := normalizeExportedResult(pAtomic, 0); got != pAtomic {
+		t.Fatalf("expected *atomicFieldStruct pointer to remain undereferenced, got %T", got)
+	}
 }
 
 func BenchmarkToJSArrayWithProps_Strings2000(b *testing.B) {
