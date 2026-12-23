@@ -206,8 +206,12 @@ func TestOpenat2FallbackLatchAndErrorHandling(t *testing.T) {
 			if !openat2Disabled.Load() {
 				t.Fatalf("expected openat2Disabled to latch true after %v", latchErrno)
 			}
-			if got := calls.Load(); got != 1 {
-				t.Fatalf("openat2Call invoked %d times, want 1", got)
+			wantCalls := int32(1)
+			if latchErrno == syscall.EPERM {
+				wantCalls = 2 // target call + "." probe
+			}
+			if got := calls.Load(); got != wantCalls {
+				t.Fatalf("openat2Call invoked %d times, want %d", got, wantCalls)
 			}
 
 			// Second write and nested remove must bypass openat2Call completely.
@@ -218,11 +222,56 @@ func TestOpenat2FallbackLatchAndErrorHandling(t *testing.T) {
 			if err := root.RemoveFile(nested); err != nil {
 				t.Fatalf("RemoveFile after latch: %v", err)
 			}
-			if got := calls.Load(); got != 1 {
-				t.Fatalf("openat2Call invoked %d times after latch, want 1", got)
+			if got := calls.Load(); got != wantCalls {
+				t.Fatalf("openat2Call invoked %d times after latch, want %d", got, wantCalls)
 			}
 		})
 	}
+
+	t.Run("target_EPERM_does_not_latch", func(t *testing.T) {
+		prevDisabled := openat2Disabled.Swap(false)
+		prevCall := openat2Call
+		t.Cleanup(func() {
+			openat2Disabled.Store(prevDisabled)
+			openat2Call = prevCall
+		})
+
+		realWS, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, err := OpenRoot(realWS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+
+		var calls atomic.Int32
+		openat2Call = func(dirfd int, path string, how *openHow) (int, error) {
+			calls.Add(1)
+			if path == "." {
+				return openat2WithEINTR(dirfd, path, how)
+			}
+			return -1, syscall.EPERM
+		}
+
+		nested := filepath.Join(realWS, "sub", "immutable.txt")
+		if _, err := root.WriteRegularFile(nested, []byte("x"), 0o644); !errors.Is(err, syscall.EPERM) {
+			t.Fatalf("WriteRegularFile(target EPERM) err = %v, want EPERM", err)
+		}
+		if openat2Disabled.Load() {
+			t.Fatalf("expected target-specific EPERM not to latch openat2Disabled")
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("expected 2 openat2Call invocations (target + probe), got %d", calls.Load())
+		}
+		if err := root.RemoveFile(nested); !errors.Is(err, syscall.EPERM) {
+			t.Fatalf("RemoveFile(target EPERM) err = %v, want EPERM", err)
+		}
+		if openat2Disabled.Load() {
+			t.Fatalf("expected RemoveFile target-specific EPERM not to latch openat2Disabled")
+		}
+	})
 
 	t.Run("RemoveFile_latches_on_ENOSYS", func(t *testing.T) {
 		prevDisabled := openat2Disabled.Swap(false)

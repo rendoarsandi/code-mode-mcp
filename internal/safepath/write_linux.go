@@ -127,7 +127,7 @@ func (r *Root) WriteRegularFile(targetAbs string, data []byte, perm os.FileMode)
 			}
 			return false, nil
 		}
-		if errors.Is(openErr, syscall.ENOSYS) || errors.Is(openErr, syscall.EPERM) {
+		if shouldDisableOpenat2(r.fd, openErr) {
 			openat2Disabled.Store(true)
 		} else if !errors.Is(openErr, syscall.ENOENT) && !errors.Is(openErr, syscall.EAGAIN) {
 			return false, formatWriteOpenError(cleanTarget, openErr)
@@ -195,7 +195,7 @@ func (r *Root) RemoveFile(targetAbs string) error {
 				parentFD = fd
 				closeParent = true
 				usedFastPath = true
-			} else if errors.Is(openErr, syscall.ENOSYS) || errors.Is(openErr, syscall.EPERM) {
+			} else if shouldDisableOpenat2(r.fd, openErr) {
 				openat2Disabled.Store(true)
 			} else if !errors.Is(openErr, syscall.EAGAIN) {
 				return &os.PathError{Op: "remove", Path: cleanTarget, Err: openErr}
@@ -218,6 +218,27 @@ func (r *Root) RemoveFile(targetAbs string) error {
 		return &os.PathError{Op: "remove", Path: cleanTarget, Err: err}
 	}
 	return nil
+}
+
+func shouldDisableOpenat2(rootFD int, openErr error) bool {
+	if errors.Is(openErr, syscall.ENOSYS) {
+		return true
+	}
+	if !errors.Is(openErr, syscall.EPERM) {
+		return false
+	}
+	// Distinguish syscall-level seccomp EPERM from target-specific EPERM
+	// (e.g. immutable file or fs.protected_regular) by probing "." under rootFD.
+	probeHow := openHow{
+		flags:   uint64(syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_CLOEXEC),
+		resolve: resolveBeneath | resolveNoSymlinks,
+	}
+	probeFD, probeErr := openat2Call(rootFD, ".", &probeHow)
+	if probeErr == nil {
+		_ = syscall.Close(probeFD)
+		return false
+	}
+	return errors.Is(probeErr, syscall.ENOSYS) || errors.Is(probeErr, syscall.EPERM)
 }
 
 func openat2WithEINTR(dirfd int, path string, how *openHow) (int, error) {
