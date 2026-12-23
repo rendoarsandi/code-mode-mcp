@@ -1941,3 +1941,311 @@ func TestFSCallers_ExactBoundsLongFunction(t *testing.T) {
 		t.Fatalf("unexpected text fields: noText=%q withTextLen=%d", got.NoText[0].Text, len(got.WithText[0].Text))
 	}
 }
+
+func TestFormatFnResultTextBytes_Parity(t *testing.T) {
+	samples := []struct {
+		name string
+		data string
+	}{
+		{name: "empty", data: ""},
+		{name: "single_no_nl", data: "package main"},
+		{name: "single_with_nl", data: "package main\n"},
+		{name: "multi_no_trailing_nl", data: "line1\nline2\nline3"},
+		{name: "multi_with_trailing_nl", data: "line1\nline2\nline3\n"},
+		{name: "crlf", data: "a\r\nb\r\nc\r\n"},
+		{name: "blank_lines", data: "\n\nfoo\n\n"},
+	}
+
+	ranges := [][2]int{
+		{0, 1},
+		{1, 0},
+		{1, 1},
+		{1, 2},
+		{1, 3},
+		{1, 10},
+		{2, 2},
+		{2, 4},
+		{3, 3},
+		{4, 5},
+		{5, 6},
+	}
+
+	for _, s := range samples {
+		lines := strings.Split(s.data, "\n")
+		data := []byte(s.data)
+		for _, r := range ranges {
+			want := formatFnResultText(lines, r[0], r[1])
+			got := formatFnResultTextBytes(data, r[0], r[1])
+			if got != want {
+				t.Fatalf("%s [%d..%d]:\ngot:  %q\nwant: %q", s.name, r[0], r[1], got, want)
+			}
+		}
+	}
+
+	// Also verify 5-digit line numbers (>= 10000).
+	var big strings.Builder
+	for i := range 10005 {
+		fmt.Fprintf(&big, "line_%05d\n", i+1)
+	}
+	bigStr := big.String()
+	bigLines := strings.Split(bigStr, "\n")
+	bigBytes := []byte(bigStr)
+	for _, r := range [][2]int{{9998, 10003}, {10000, 10006}} {
+		want := formatFnResultText(bigLines, r[0], r[1])
+		got := formatFnResultTextBytes(bigBytes, r[0], r[1])
+		if got != want {
+			t.Fatalf("big [%d..%d]:\ngot:  %q\nwant: %q", r[0], r[1], got, want)
+		}
+	}
+}
+
+func TestZeroCopyAndDeferredFormatting_CallersAndGrepFn(t *testing.T) {
+	root := t.TempDir()
+
+	// Create enough Go files to force worker scratch buffer reuse across files,
+	// plus a malformed Go file (AST fallback), a top-level caller, and non-Go files.
+	for i := range 12 {
+		src := fmt.Sprintf(`package svc
+
+type Worker%02d struct{}
+
+func (w *Worker%02d) Run%02d(x int) int {
+	// MATCH_TOKEN_%02d
+	return TargetOp(x + %d)
+}
+`, i, i, i, i, i)
+		mustWriteFile(t, filepath.Join(root, fmt.Sprintf("a_%02d.go", i)), src)
+	}
+	mustWriteFile(t, filepath.Join(root, "b_toplevel.go"), "package svc\n\nvar _ = TargetOp(42) // MATCH_TOKEN_TOP\n")
+	mustWriteFile(t, filepath.Join(root, "c_malformed.go"), "package broken\nfunc BrokenFn( {\n\t// MATCH_TOKEN_MAL\n\tTargetOp(99)\n}\n")
+	mustWriteFile(t, filepath.Join(root, "d_script.js"), "function jsCaller(x) {\n  // MATCH_TOKEN_JS\n  return TargetOp(x);\n}\n")
+	mustWriteFile(t, filepath.Join(root, "e_py.py"), "def py_caller(x):\n    # MATCH_TOKEN_PY\n    return TargetOp(x)\n")
+	mustWriteFile(t, filepath.Join(root, "f_staged.js"), "// disk placeholder without matches\n")
+
+	// Stage edits (modify an existing Go file and create a new staged JS file) inside
+	// code_exec, then run fs.callers(includeText: true), fs.callers(default), and fs.grepFn
+	// both uncapped and capped (maxCount truncation).
+	res := runCodeExec(ExecRequest{
+		Cwd:    root,
+		DryRun: true,
+		Code: `
+			fs.write("a_00.go", [
+				"package svc",
+				"",
+				"type StagedSvc struct{}",
+				"",
+				"func (s *StagedSvc) StagedRun(x int) int {",
+				"\t// MATCH_TOKEN_STAGED_GO",
+				"\treturn TargetOp(x + 777)",
+				"}",
+				""
+			].join("\n"));
+			fs.write("f_staged.js", [
+				"function stagedJsCaller(v) {",
+				"  // MATCH_TOKEN_STAGED_JS",
+				"  return TargetOp(v);",
+				"}",
+				""
+			].join("\n"));
+
+			var callersAll = fs.callers("TargetOp", "**/*", { includeText: true, maxCallers: 50 });
+			var callersCap = fs.callers("TargetOp", "**/*", { includeText: true, maxCallers: 3 });
+			var callersJSON = JSON.stringify(fs.callers("TargetOp", "b_toplevel.go"));
+			var callersWithTextJSON = JSON.stringify(fs.callers("TargetOp", "a_00.go", { includeText: true }));
+
+			var grepAll = fs.grepFn("MATCH_TOKEN_", "**/*", { maxFns: 30 });
+			var grepCap = fs.grepFn("MATCH_TOKEN_", "**/*", { maxFns: 4 });
+
+			({
+				callersAll: callersAll,
+				callersAllTrunc: callersAll.truncated,
+				callersCap: callersCap,
+				callersCapTrunc: callersCap.truncated,
+				callersJSON: callersJSON,
+				callersWithTextJSON: callersWithTextJSON,
+				grepAll: grepAll,
+				grepAllTrunc: grepAll.truncated,
+				grepCap: grepCap,
+				grepCapTrunc: grepCap.truncated,
+			});
+		`,
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected error: %s", res.Error)
+	}
+
+	type callerOut struct {
+		File      string   `json:"file"`
+		Caller    string   `json:"caller"`
+		Receiver  string   `json:"receiver"`
+		StartLine int      `json:"startLine"`
+		EndLine   int      `json:"endLine"`
+		HitLines  []int    `json:"hitLines"`
+		Snippets  []string `json:"snippets"`
+		Text      string   `json:"text"`
+	}
+	type grepFnOut struct {
+		Found     bool   `json:"found"`
+		File      string `json:"file"`
+		Symbol    string `json:"symbol"`
+		Receiver  string `json:"receiver"`
+		Signature string `json:"signature"`
+		StartLine int    `json:"startLine"`
+		EndLine   int    `json:"endLine"`
+		HitLines  []int  `json:"hitLines"`
+		Truncated bool   `json:"truncated"`
+		Text      string `json:"text"`
+	}
+	var got struct {
+		CallersAll          []callerOut `json:"callersAll"`
+		CallersAllTrunc     bool        `json:"callersAllTrunc"`
+		CallersCap          []callerOut `json:"callersCap"`
+		CallersCapTrunc     bool        `json:"callersCapTrunc"`
+		CallersJSON         string      `json:"callersJSON"`
+		CallersWithTextJSON string      `json:"callersWithTextJSON"`
+		GrepAll             []grepFnOut `json:"grepAll"`
+		GrepAllTrunc        bool        `json:"grepAllTrunc"`
+		GrepCap             []grepFnOut `json:"grepCap"`
+		GrepCapTrunc        bool        `json:"grepCapTrunc"`
+	}
+	raw, err := json.Marshal(res.Result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+
+	// 12 Go files + b_toplevel.go + c_malformed.go + d_script.js + e_py.py + f_staged.js = 17
+	if len(got.CallersAll) != 17 || got.CallersAllTrunc {
+		t.Fatalf("callersAll: got len=%d trunc=%v, want 17 trunc=false", len(got.CallersAll), got.CallersAllTrunc)
+	}
+	if len(got.GrepAll) != 17 || got.GrepAllTrunc {
+		t.Fatalf("grepAll: got len=%d trunc=%v, want 17 trunc=false", len(got.GrepAll), got.GrepAllTrunc)
+	}
+
+	// Verify truncation and deterministic prefix equivalence.
+	if len(got.CallersCap) != 3 || !got.CallersCapTrunc {
+		t.Fatalf("callersCap: got len=%d trunc=%v, want 3 trunc=true", len(got.CallersCap), got.CallersCapTrunc)
+	}
+	for i := range 3 {
+		if got.CallersCap[i].File != got.CallersAll[i].File ||
+			got.CallersCap[i].Caller != got.CallersAll[i].Caller ||
+			got.CallersCap[i].Receiver != got.CallersAll[i].Receiver ||
+			got.CallersCap[i].Text != got.CallersAll[i].Text {
+			t.Fatalf("callersCap[%d] differs from callersAll[%d]:\ncap: %+v\nall: %+v", i, i, got.CallersCap[i], got.CallersAll[i])
+		}
+	}
+	if len(got.GrepCap) != 4 || !got.GrepCapTrunc {
+		t.Fatalf("grepCap: got len=%d trunc=%v, want 4 trunc=true", len(got.GrepCap), got.GrepCapTrunc)
+	}
+	for i := range 4 {
+		if got.GrepCap[i].File != got.GrepAll[i].File ||
+			got.GrepCap[i].Symbol != got.GrepAll[i].Symbol ||
+			got.GrepCap[i].Receiver != got.GrepAll[i].Receiver ||
+			got.GrepCap[i].Text != got.GrepAll[i].Text {
+			t.Fatalf("grepCap[%d] differs from grepAll[%d]:\ncap: %+v\nall: %+v", i, i, got.GrepCap[i], got.GrepAll[i])
+		}
+	}
+
+	// Verify staged Go file (a_00.go) reflects staged content, not disk content.
+	if c0 := got.CallersAll[0]; c0.File != "a_00.go" || c0.Caller != "StagedRun" || c0.Receiver != "*StagedSvc" || !strings.Contains(c0.Text, "TargetOp(x + 777)") {
+		t.Fatalf("staged Go caller mismatch: %+v", c0)
+	}
+	if g0 := got.GrepAll[0]; g0.File != "a_00.go" || g0.Symbol != "StagedRun" || g0.Receiver != "*StagedSvc" || !strings.Contains(g0.Text, "MATCH_TOKEN_STAGED_GO") {
+		t.Fatalf("staged Go grepFn mismatch: %+v", g0)
+	}
+
+	// Verify uncorrupted cloned symbols/receivers across all 11 disk Go files.
+	for i := 1; i < 12; i++ {
+		wantFile := fmt.Sprintf("a_%02d.go", i)
+		wantSym := fmt.Sprintf("Run%02d", i)
+		wantRecv := fmt.Sprintf("*Worker%02d", i)
+		wantNeedle := fmt.Sprintf("MATCH_TOKEN_%02d", i)
+		c := got.CallersAll[i]
+		if c.File != wantFile || c.Caller != wantSym || c.Receiver != wantRecv || !strings.Contains(c.Text, wantNeedle) {
+			t.Fatalf("disk Go caller[%d] mismatch: %+v", i, c)
+		}
+		g := got.GrepAll[i]
+		if g.File != wantFile || g.Symbol != wantSym || g.Receiver != wantRecv || !strings.Contains(g.Text, wantNeedle) {
+			t.Fatalf("disk Go grepFn[%d] mismatch: %+v", i, g)
+		}
+	}
+
+	// Verify top-level, malformed Go, JS, Python, and staged JS entries.
+	if c := got.CallersAll[12]; c.File != "b_toplevel.go" || c.Caller != "<top-level>" || !strings.Contains(c.Text, "TargetOp(42)") {
+		t.Fatalf("top-level caller mismatch: %+v", c)
+	}
+	if c := got.CallersAll[13]; c.File != "c_malformed.go" || c.Caller != "BrokenFn" || !strings.Contains(c.Text, "TargetOp(99)") {
+		t.Fatalf("malformed Go caller mismatch: %+v", c)
+	}
+	if c := got.CallersAll[14]; c.File != "d_script.js" || c.Caller != "jsCaller" || !strings.Contains(c.Text, "MATCH_TOKEN_JS") {
+		t.Fatalf("JS caller mismatch: %+v", c)
+	}
+	if c := got.CallersAll[15]; c.File != "e_py.py" || c.Caller != "py_caller" || !strings.Contains(c.Text, "MATCH_TOKEN_PY") {
+		t.Fatalf("Python caller mismatch: %+v", c)
+	}
+	if c := got.CallersAll[16]; c.File != "f_staged.js" || c.Caller != "stagedJsCaller" || !strings.Contains(c.Text, "MATCH_TOKEN_STAGED_JS") {
+		t.Fatalf("staged JS caller mismatch: %+v", c)
+	}
+	if g := got.GrepAll[16]; g.File != "f_staged.js" || g.Symbol != "stagedJsCaller" || !strings.Contains(g.Text, "MATCH_TOKEN_STAGED_JS") {
+		t.Fatalf("staged JS grepFn mismatch: %+v", g)
+	}
+
+	// Verify JSON.stringify omitempty and no HTML-escaping of "<top-level>".
+	if strings.Contains(got.CallersJSON, `"receiver"`) || strings.Contains(got.CallersJSON, `"text"`) {
+		t.Fatalf("expected empty receiver/text omitted in JSON.stringify: %s", got.CallersJSON)
+	}
+	if !strings.Contains(got.CallersJSON, `"caller":"<top-level>"`) {
+		t.Fatalf("expected unescaped <top-level> in JSON.stringify, got: %s", got.CallersJSON)
+	}
+	if !strings.Contains(got.CallersWithTextJSON, `"receiver":"*StagedSvc"`) || !strings.Contains(got.CallersWithTextJSON, `"text":`) {
+		t.Fatalf("expected receiver and text present in includeText JSON.stringify, got: %s", got.CallersWithTextJSON)
+	}
+}
+
+func TestDeferredFormat_NoDoubleQuotaChargeAndMissingFileSafe(t *testing.T) {
+	root := t.TempDir()
+	content := "package p\n\nfunc Caller() {\n\t// NEEDLE\n\tTarget()\n}\n"
+	p := filepath.Join(root, "a.go")
+	mustWriteFile(t, p, content)
+
+	sb := &sandbox{
+		ctx:    context.Background(),
+		root:   root,
+		staged: make(map[string][]byte),
+		ledger: &execLedger{},
+	}
+
+	entries, _, err := sb.walkEntries("**/*.go", 100, nil)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("walkEntries: len=%d err=%v", len(entries), err)
+	}
+
+	// Pass 1: scan charges quota once.
+	var skipped atomic.Int64
+	data1, scratch, ok, err := sb.readEntryForScan(entries[0], nil, &skipped)
+	if err != nil || !ok || len(data1) != len(content) {
+		t.Fatalf("readEntryForScan: ok=%v len=%d err=%v", ok, len(data1), err)
+	}
+	afterScan := maxReadBytesPerExec - sb.ledger.remainingReadBytes()
+	if afterScan != int64(len(content)) {
+		t.Fatalf("expected charged=%d after scan, got %d", len(content), afterScan)
+	}
+
+	// Pass 2: deferred format re-read must NOT charge quota again.
+	data2, scratch, ok := sb.readEntryForDeferredFormat(entries[0], scratch)
+	if !ok || string(data2) != content {
+		t.Fatalf("readEntryForDeferredFormat: ok=%v data=%q", ok, string(data2))
+	}
+	if afterFormat := maxReadBytesPerExec - sb.ledger.remainingReadBytes(); afterFormat != afterScan {
+		t.Fatalf("readEntryForDeferredFormat double-charged readQuota: before=%d after=%d", afterScan, afterFormat)
+	}
+
+	// Missing file on second read must return ok=false without panicking.
+	missingEntry := walkedFile{rel: "missing.go", abs: filepath.Join(root, "missing.go"), verified: true}
+	dataMissing, _, okMissing := sb.readEntryForDeferredFormat(missingEntry, scratch)
+	if okMissing || dataMissing != nil {
+		t.Fatalf("expected missing file to return ok=false, got ok=%v len=%d", okMissing, len(dataMissing))
+	}
+}

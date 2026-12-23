@@ -9,6 +9,40 @@ import (
 	"github.com/dop251/goja"
 )
 
+type callerEntry struct {
+	File      string   `json:"file"`
+	Caller    string   `json:"caller"`
+	Receiver  string   `json:"receiver,omitempty"`
+	StartLine int      `json:"startLine"`
+	EndLine   int      `json:"endLine"`
+	HitLines  []int    `json:"hitLines"`
+	Snippets  []string `json:"snippets"`
+	Text      string   `json:"text,omitempty"`
+	fileIdx   int
+}
+
+// ToJSON is invoked only by Goja's JSON.stringify (via TagFieldNameMapper
+// mapping ToJSON -> toJSON) so empty receiver/text fields are omitted in JS
+// JSON output while Go encoding/json marshals the struct directly using tags
+// without json.Marshaler/appendCompact overhead.
+func (e *callerEntry) ToJSON() map[string]any {
+	m := map[string]any{
+		"file":      e.File,
+		"caller":    e.Caller,
+		"startLine": e.StartLine,
+		"endLine":   e.EndLine,
+		"hitLines":  e.HitLines,
+		"snippets":  e.Snippets,
+	}
+	if e.Receiver != "" {
+		m["receiver"] = e.Receiver
+	}
+	if e.Text != "" {
+		m["text"] = e.Text
+	}
+	return m
+}
+
 func (s *sandbox) expandSearchDirGlob(pattern string) string {
 	pat := strings.ReplaceAll(strings.TrimSpace(pattern), "\\", "/")
 	if pat == "" || strings.ContainsAny(pat, "*?{") || filepath.IsAbs(pat) || filepath.VolumeName(pat) != "" {
@@ -109,6 +143,7 @@ func fsGrepFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 		HitLines  []int  `json:"hitLines"`
 		Truncated bool   `json:"truncated,omitempty"`
 		Text      string `json:"text"`
+		fileIdx   int
 	}
 	type grepFnKey struct {
 		startLine int
@@ -116,19 +151,39 @@ func fsGrepFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 	}
 	perFile := make([][]*grepFnEntry, len(entries))
 	if _, err := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
-		var lines []string
+		var lineCount int
+		var initialized bool
+		var zeroCopySyms bool
 		var cursor symbolCursor
 		var local []*grepFnEntry
 		var seen map[grepFnKey]*grepFnEntry
 		matcher.scanLines(data, func(lineNum int, _ []byte) bool {
-			if lines == nil {
-				text := string(data)
-				lines = strings.Split(text, "\n")
-				cursor = newSymbolCursor(extractSymbolsWithText(rel, text, lines))
+			if !initialized {
+				initialized = true
+				var syms []symbolInfo
+				isGo := strings.EqualFold(filepath.Ext(rel), ".go")
+				if isGo {
+					if goSyms, ok := extractGoSymbolsFromBytes(rel, data); ok {
+						syms = goSyms
+						lineCount = bytes.Count(data, newlineByteSlice) + 1
+						zeroCopySyms = true
+					}
+				}
+				if !zeroCopySyms {
+					text := string(data)
+					lines := strings.Split(text, "\n")
+					lineCount = len(lines)
+					if isGo {
+						syms = extractSymbolsFromLinesNonAST(rel, ".go", lines)
+					} else {
+						syms = extractSymbolsWithText(rel, text, lines)
+					}
+				}
+				cursor = newSymbolCursor(syms)
 				local = make([]*grepFnEntry, 0, 4)
 				seen = make(map[grepFnKey]*grepFnEntry)
 			}
-			fn := cursor.atMeta(rel, lines, lineNum, opts.maxLines)
+			fn := cursor.atMetaLineCount(rel, lineCount, lineNum, opts.maxLines)
 			key := grepFnKey{startLine: fn.StartLine, endLine: fn.EndLine}
 			if existing, ok := seen[key]; ok {
 				existing.HitLines = append(existing.HitLines, lineNum)
@@ -137,17 +192,31 @@ func fsGrepFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 			if len(local) >= opts.maxCount+1 {
 				return false
 			}
+			storedSymbol := fn.Symbol
+			storedReceiver := fn.Receiver
+			storedSignature := fn.Signature
+			if zeroCopySyms {
+				if storedSymbol != "" {
+					storedSymbol = strings.Clone(storedSymbol)
+				}
+				if storedReceiver != "" {
+					storedReceiver = strings.Clone(storedReceiver)
+				}
+				if storedSignature != "" {
+					storedSignature = strings.Clone(storedSignature)
+				}
+			}
 			entry := &grepFnEntry{
 				Found:     fn.Found,
 				File:      fn.File,
-				Symbol:    fn.Symbol,
-				Receiver:  fn.Receiver,
-				Signature: fn.Signature,
+				Symbol:    storedSymbol,
+				Receiver:  storedReceiver,
+				Signature: storedSignature,
 				StartLine: fn.StartLine,
 				EndLine:   fn.EndLine,
 				HitLines:  []int{lineNum},
 				Truncated: fn.Truncated,
-				Text:      formatFnResultText(lines, fn.StartLine, fn.EndLine),
+				fileIdx:   idx,
 			}
 			seen[key] = entry
 			local = append(local, entry)
@@ -160,6 +229,22 @@ func fsGrepFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 	}
 
 	results, truncated := flattenSearchResults(perFile, opts.maxCount)
+	var fmtScratch []byte
+	for i := 0; i < len(results); {
+		fileIdx := results[i].fileIdx
+		j := i + 1
+		for j < len(results) && results[j].fileIdx == fileIdx {
+			j++
+		}
+		data, nextScratch, ok := sb.readEntryForDeferredFormat(entries[fileIdx], fmtScratch)
+		fmtScratch = nextScratch
+		if ok {
+			for k := i; k < j; k++ {
+				results[k].Text = formatFnResultTextBytes(data, results[k].StartLine, results[k].EndLine)
+			}
+		}
+		i = j
+	}
 	return toJSArrayWithProps(vm, results, map[string]any{"truncated": truncated})
 }
 
@@ -268,16 +353,6 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 		panic(vm.NewGoError(err))
 	}
 
-	type callerEntry struct {
-		File      string   `json:"file"`
-		Caller    string   `json:"caller"`
-		Receiver  string   `json:"receiver,omitempty"`
-		StartLine int      `json:"startLine"`
-		EndLine   int      `json:"endLine"`
-		HitLines  []int    `json:"hitLines"`
-		Snippets  []string `json:"snippets"`
-		Text      string   `json:"text,omitempty"`
-	}
 	type callerKey struct {
 		caller    string
 		startLine int
@@ -299,7 +374,7 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 				initialized = true
 				var syms []symbolInfo
 				isGo := strings.EqualFold(filepath.Ext(rel), ".go")
-				if !opts.includeText && isGo {
+				if isGo {
 					if goSyms, ok := extractGoSymbolsFromBytes(rel, data); ok {
 						syms = goSyms
 						lineCount = bytes.Count(data, newlineByteSlice) + 1
@@ -310,7 +385,7 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 					text := string(data)
 					lines = strings.Split(text, "\n")
 					lineCount = len(lines)
-					if !opts.includeText && isGo {
+					if isGo {
 						syms = extractSymbolsFromLinesNonAST(rel, ".go", lines)
 					} else {
 						syms = extractSymbolsWithText(rel, text, lines)
@@ -380,9 +455,7 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 				EndLine:   fn.EndLine,
 				HitLines:  []int{lineNum},
 				Snippets:  []string{snippet},
-			}
-			if opts.includeText {
-				entry.Text = formatFnResultText(lines, fn.StartLine, fn.EndLine)
+				fileIdx:   idx,
 			}
 			seen[key] = entry
 			local = append(local, entry)
@@ -395,23 +468,23 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 	}
 
 	results, truncated := flattenSearchResults(perFile, opts.maxCount)
-	out := make([]map[string]any, len(results))
-	for i, e := range results {
-		m := map[string]any{
-			"file":      e.File,
-			"caller":    e.Caller,
-			"startLine": e.StartLine,
-			"endLine":   e.EndLine,
-			"hitLines":  e.HitLines,
-			"snippets":  e.Snippets,
+	if opts.includeText {
+		var fmtScratch []byte
+		for i := 0; i < len(results); {
+			fileIdx := results[i].fileIdx
+			j := i + 1
+			for j < len(results) && results[j].fileIdx == fileIdx {
+				j++
+			}
+			data, nextScratch, ok := sb.readEntryForDeferredFormat(entries[fileIdx], fmtScratch)
+			fmtScratch = nextScratch
+			if ok {
+				for k := i; k < j; k++ {
+					results[k].Text = formatFnResultTextBytes(data, results[k].StartLine, results[k].EndLine)
+				}
+			}
+			i = j
 		}
-		if e.Receiver != "" {
-			m["receiver"] = e.Receiver
-		}
-		if opts.includeText && e.Text != "" {
-			m["text"] = e.Text
-		}
-		out[i] = m
 	}
-	return toJSArrayWithProps(vm, out, map[string]any{"truncated": truncated})
+	return toJSArrayWithProps(vm, results, map[string]any{"truncated": truncated})
 }

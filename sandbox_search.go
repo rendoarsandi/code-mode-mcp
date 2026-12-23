@@ -188,6 +188,29 @@ func (sb *sandbox) readEntryForScan(entry walkedFile, scratch []byte, skippedLar
 	return data, scratch, true, nil
 }
 
+func (sb *sandbox) readEntryForDeferredFormat(entry walkedFile, scratch []byte) ([]byte, []byte, bool) {
+	abs := entry.abs
+	if !entry.verified || abs == "" {
+		var err error
+		abs, _, err = sb.resolvePath(entry.rel)
+		if err != nil {
+			return nil, scratch, false
+		}
+	}
+	if stagedData, ok := sb.staged[abs]; ok {
+		if int64(len(stagedData)) > maxScanFileBytes || bytes.IndexByte(stagedData, 0) != -1 {
+			return nil, scratch, false
+		}
+		return stagedData, scratch, true
+	}
+	data, isBinary, err := sb.readDiskFileForDeferredFormatInto(abs, scratch, maxScanFileBytes)
+	scratch = data
+	if err != nil || isBinary {
+		return nil, scratch, false
+	}
+	return data, scratch, true
+}
+
 func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn func(idx int, rel string, data []byte) int) (int, error) {
 	if len(entries) == 0 {
 		return 0, nil

@@ -72,6 +72,47 @@ func (s *sandbox) readDiskFileForScanInto(abs string, dst []byte, maxFileBytes i
 	return s.readReaderForScanInto(f, f.Size(), true, buf, maxFileBytes)
 }
 
+// readDiskFileForDeferredFormatInto re-reads a regular file that was already
+// scanned during the current search call, preserving symlink/FIFO containment
+// and maxFileBytes bounds without double-charging s.readQuota.
+func (s *sandbox) readDiskFileForDeferredFormatInto(abs string, dst []byte, maxFileBytes int64) ([]byte, bool, error) {
+	buf := dst[:0]
+	f, err := safepath.OpenRegularFileRaw(abs)
+	if err != nil {
+		return buf, false, err
+	}
+	defer f.Close()
+
+	size := f.Size()
+	if maxFileBytes > 0 && size > maxFileBytes {
+		return buf, false, errFileTooLarge
+	}
+
+	var (
+		bytesRead int64
+		isBinary  bool
+		readErr   error
+	)
+	if size > 0 {
+		buf, bytesRead, isBinary, _, readErr = readRegularForScanInto(f, buf, maxFileBytes, size, true)
+	} else {
+		buf, bytesRead, isBinary, _, readErr = readStreamForScanInto(f, buf, maxFileBytes, 0, true)
+	}
+	if readErr != nil {
+		return buf, false, readErr
+	}
+	if isBinary {
+		return buf, true, nil
+	}
+	if maxFileBytes > 0 && bytesRead > maxFileBytes {
+		return buf, false, errFileTooLarge
+	}
+	if buf == nil {
+		buf = []byte{}
+	}
+	return buf, false, nil
+}
+
 func (s *sandbox) readReaderForScanInto(r io.Reader, size int64, isRegular bool, dst []byte, maxFileBytes int64) ([]byte, int64, bool, error) {
 	buf := dst[:0]
 	if isRegular && maxFileBytes > 0 && size > maxFileBytes {
