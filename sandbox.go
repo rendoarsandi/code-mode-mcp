@@ -22,8 +22,8 @@ const (
 	defaultReadTimeoutMs = 15000
 	defaultExecTimeoutMs = 90000
 	maxTimeoutMs         = 300000
-	defaultMaxOutByte    = 9000
-	maxOutByteLimit      = 9600
+	defaultMaxOutByte    = 9600
+	maxOutByteLimit      = 10000
 	maxCacheBytes        = 512 * 1024
 	maxCachedOutputs     = 8
 	maxTailPreserveBytes = 2048

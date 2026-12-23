@@ -108,20 +108,30 @@ func parseFSEditOpts(vm *goja.Runtime, v goja.Value, def fsEditOpts) fsEditOpts 
 	return out
 }
 
-func parseFSEditSpecs(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) ([]fsEditSpec, bool) {
+func parseFSEditSpecs(vm *goja.Runtime, sb *sandbox, rel string, call goja.FunctionCall) ([]fsEditSpec, bool) {
 	arg1 := call.Arguments[1]
 	if arg1 != nil && !goja.IsUndefined(arg1) && !goja.IsNull(arg1) {
-		if obj, ok := arg1.(*goja.Object); ok && obj.ClassName() == "Array" {
-			var topOpts goja.Value
-			if len(call.Arguments) >= 3 {
-				topOpts = call.Arguments[2]
+		if obj, ok := arg1.(*goja.Object); ok {
+			if obj.ClassName() == "Array" {
+				var topOpts goja.Value
+				if len(call.Arguments) >= 3 {
+					topOpts = call.Arguments[2]
+				}
+				return parseFSMultiEditSpecs(vm, sb, obj, topOpts), true
 			}
-			return parseFSMultiEditSpecs(vm, sb, obj, topOpts), true
+			if obj.ClassName() == "Object" && len(call.Arguments) <= 3 {
+				var topOpts goja.Value
+				if len(call.Arguments) >= 3 {
+					topOpts = call.Arguments[2]
+				}
+				def := parseFSEditOpts(vm, topOpts, fsEditOpts{})
+				return []fsEditSpec{parseSingleFSEditSpecObject(vm, arg1, def, fmt.Sprintf("fs.edit(%q)", rel))}, false
+			}
 		}
 	}
 
 	if len(call.Arguments) < 3 {
-		panic(vm.NewTypeError("fs.edit(path, target, replacement, opts?) requires at least 3 arguments"))
+		panic(vm.NewTypeError(fmt.Sprintf("fs.edit(%q): expected fs.edit(path, target, replacement, opts?) or fs.edit(path, {target, replacement} | [{target, replacement}], opts?)", rel)))
 	}
 	if call.Arguments[1] == nil || goja.IsUndefined(call.Arguments[1]) || goja.IsNull(call.Arguments[1]) ||
 		call.Arguments[2] == nil || goja.IsUndefined(call.Arguments[2]) || goja.IsNull(call.Arguments[2]) {
@@ -139,6 +149,37 @@ func parseFSEditSpecs(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) ([]
 	return []fsEditSpec{{target: target, replacement: replacement, opts: parseFSEditOpts(vm, optsVal, fsEditOpts{})}}, false
 }
 
+func parseSingleFSEditSpecObject(vm *goja.Runtime, itemVal goja.Value, def fsEditOpts, label string) fsEditSpec {
+	itemObj := itemVal.ToObject(vm)
+	missing := func(v goja.Value) bool { return v == nil || goja.IsUndefined(v) || goja.IsNull(v) }
+	tVal := itemObj.Get("target")
+	if missing(tVal) {
+		tVal = itemObj.Get("old")
+	}
+	if missing(tVal) {
+		tVal = itemObj.Get("find")
+	}
+	rVal := itemObj.Get("replacement")
+	if missing(rVal) {
+		rVal = itemObj.Get("new")
+	}
+	if missing(rVal) {
+		rVal = itemObj.Get("replace")
+	}
+	if missing(tVal) || missing(rVal) {
+		panic(vm.NewTypeError(fmt.Sprintf("%s requires target and replacement", label)))
+	}
+	target := tVal.String()
+	if target == "" {
+		panic(vm.NewTypeError(fmt.Sprintf("%s target cannot be empty", label)))
+	}
+	return fsEditSpec{
+		target:      target,
+		replacement: rVal.String(),
+		opts:        parseFSEditOpts(vm, itemVal, def),
+	}
+}
+
 func parseFSMultiEditSpecs(vm *goja.Runtime, sb *sandbox, obj *goja.Object, topOpts goja.Value) []fsEditSpec {
 	def := parseFSEditOpts(vm, topOpts, fsEditOpts{})
 	n := jsArrayLength(vm, obj, maxJSArrayLen, "fs.edit")
@@ -152,34 +193,7 @@ func parseFSMultiEditSpecs(vm *goja.Runtime, sb *sandbox, obj *goja.Object, topO
 		if itemVal == nil || goja.IsUndefined(itemVal) || goja.IsNull(itemVal) {
 			panic(vm.NewTypeError(fmt.Sprintf("fs.edit edit[%d] must be an object", i)))
 		}
-		itemObj := itemVal.ToObject(vm)
-		missing := func(v goja.Value) bool { return v == nil || goja.IsUndefined(v) || goja.IsNull(v) }
-		tVal := itemObj.Get("target")
-		if missing(tVal) {
-			tVal = itemObj.Get("old")
-		}
-		if missing(tVal) {
-			tVal = itemObj.Get("find")
-		}
-		rVal := itemObj.Get("replacement")
-		if missing(rVal) {
-			rVal = itemObj.Get("new")
-		}
-		if missing(rVal) {
-			rVal = itemObj.Get("replace")
-		}
-		if missing(tVal) || missing(rVal) {
-			panic(vm.NewTypeError(fmt.Sprintf("fs.edit edit[%d] requires target and replacement", i)))
-		}
-		target := tVal.String()
-		if target == "" {
-			panic(vm.NewTypeError(fmt.Sprintf("fs.edit edit[%d] target cannot be empty", i)))
-		}
-		specs = append(specs, fsEditSpec{
-			target:      target,
-			replacement: rVal.String(),
-			opts:        parseFSEditOpts(vm, itemVal, def),
-		})
+		specs = append(specs, parseSingleFSEditSpecObject(vm, itemVal, def, fmt.Sprintf("fs.edit edit[%d]", i)))
 	}
 	return specs
 }
@@ -412,7 +426,7 @@ func fsEdit(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		panic(vm.NewGoError(err))
 	}
 
-	specs, isMulti := parseFSEditSpecs(vm, sb, call)
+	specs, isMulti := parseFSEditSpecs(vm, sb, rel, call)
 
 	_, wasStaged := sb.staged[abs]
 	data, err := sb.readFileBytes(abs)

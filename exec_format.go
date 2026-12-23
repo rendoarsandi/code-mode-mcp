@@ -94,6 +94,36 @@ func renderInlineResult(v any) string {
 	return marshalCompactNoEscape(v)
 }
 
+func compactPrettyJSONString(s string) (string, bool) {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) < 2 || !strings.ContainsRune(trimmed, '\n') {
+		return s, false
+	}
+	first, last := trimmed[0], trimmed[len(trimmed)-1]
+	if !((first == '{' && last == '}') || (first == '[' && last == ']')) {
+		return s, false
+	}
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, []byte(trimmed)); err != nil {
+		return s, false
+	}
+	if buf.Len() >= len(s) {
+		return s, false
+	}
+	return buf.String(), true
+}
+
+func renderInlineResultForBudget(v any, budget int) string {
+	s := renderInlineResult(v)
+	if len(s) <= budget {
+		return s
+	}
+	if compacted, ok := compactPrettyJSONString(s); ok {
+		return compacted
+	}
+	return s
+}
+
 func cacheTruncatedInlineResult(res *ExecResult, sessionID, root string) {
 	if res.Truncated || res.Result == nil {
 		return
@@ -107,7 +137,7 @@ func cacheTruncatedInlineResult(res *ExecResult, sessionID, root string) {
 		used = len(strings.TrimRight(res.Stdout, "\n")) + 1
 	}
 	remain := maxInline - used
-	rendered := renderInlineResult(res.Result)
+	rendered := renderInlineResultForBudget(res.Result, remain-inlineMetaReserve)
 	if len(rendered) <= remain-inlineMetaReserve {
 		return
 	}
@@ -143,7 +173,7 @@ func writeExecInlineResult(b *strings.Builder, res ExecResult) {
 		b.WriteString("[result omitted: stdout filled inline budget]\n")
 		return
 	}
-	rendered := renderInlineResult(res.Result)
+	rendered := renderInlineResultForBudget(res.Result, remain-inlineMetaReserve)
 	if len(rendered) <= remain-inlineMetaReserve {
 		b.WriteString("=> ")
 		b.WriteString(rendered)

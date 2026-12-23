@@ -1351,7 +1351,7 @@ func TestFormatExecResultSections(t *testing.T) {
 			DurationMs:    3,
 		})
 		wantClamp := "hello\n" +
-			"[truncated: showed 50/200 bytes (150 dropped) | maxOutputBytes capped at 9600 | outputId=out_1 nextOffset=50 — call code_read({ outputId: \"out_1\", outputOffset: 50 }) to continue; next time split >8KB full reads into parallel code_read calls in one turn]\n" +
+			"[truncated: showed 50/200 bytes (150 dropped) | maxOutputBytes capped at 10000 | outputId=out_1 nextOffset=50 — call code_read({ outputId: \"out_1\", outputOffset: 50 }) to continue; next time split >8KB full reads into parallel code_read calls in one turn]\n" +
 			"[3ms]"
 		if withNextOffsetAndClamp != wantClamp {
 			t.Fatalf("unexpected clamped truncation output:\ngot:  %q\nwant: %q", withNextOffsetAndClamp, wantClamp)
@@ -1569,5 +1569,58 @@ func TestShellCheckAndRunRejectArgsArrayWithClearHint(t *testing.T) {
 				t.Fatalf("should not leak Array.prototype.filter error: %q", res.Error)
 			}
 		})
+	}
+}
+
+func TestCompactPrettyJSONOverflowAndCallersOmitEmptyFields(t *testing.T) {
+	// 1. Pretty-printed JSON string that overflows inline budget is losslessly compacted instead of truncated.
+	items := make([]map[string]any, 0, 130)
+	for i := range 130 {
+		items = append(items, map[string]any{"file": "pkg/file.go", "caller": "fn", "hitLine": i + 1})
+	}
+	prettyBytes, err := json.MarshalIndent(map[string]any{"items": items}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prettyBytes) <= defaultMaxOutByte {
+		t.Fatalf("expected pretty fixture > %d bytes, got %d", defaultMaxOutByte, len(prettyBytes))
+	}
+	res := ExecResult{
+		Result:     string(prettyBytes),
+		maxOut:     defaultMaxOutByte,
+		DurationMs: 2,
+	}
+	cacheTruncatedInlineResult(&res, "", "")
+	if res.resultOutputId != "" {
+		t.Fatalf("expected compacted JSON to fit without caching outputId, got %q", res.resultOutputId)
+	}
+	formatted := formatExecResult(res)
+	if strings.Contains(formatted, "[result truncated:") {
+		t.Fatalf("expected pretty JSON to auto-compact without truncation, got tail: %q", formatted[max(0, len(formatted)-160):])
+	}
+	if !strings.Contains(formatted, `"hitLine":130`) {
+		t.Fatalf("expected last element preserved after lossless compaction")
+	}
+
+	// 2. fs.callers omits empty receiver/text fields in JS objects so JSON.stringify stays compact.
+	dir := t.TempDir()
+	src := "package p\nfunc Target() {}\nfunc Caller() { Target() }\n"
+	if err := os.WriteFile(filepath.Join(dir, "p.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	callRes := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code:     `JSON.stringify(fs.callers("Target", "**/*.go"))`,
+	})
+	if callRes.Error != "" {
+		t.Fatalf("fs.callers failed: %s", callRes.Error)
+	}
+	got, _ := callRes.Result.(string)
+	if strings.Contains(got, `"receiver"`) || strings.Contains(got, `"text"`) {
+		t.Fatalf("expected empty receiver/text omitted from fs.callers JS output, got: %s", got)
+	}
+	if !strings.Contains(got, `"caller":"Caller"`) || !strings.Contains(got, `"hitLines":[3]`) {
+		t.Fatalf("unexpected fs.callers output: %s", got)
 	}
 }

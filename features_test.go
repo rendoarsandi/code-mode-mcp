@@ -703,7 +703,7 @@ func TestTopLevelReturnAndInlineOutputCap(t *testing.T) {
 		t.Fatalf("expected unreachable print not to run, got stdout %q", res.Stdout)
 	}
 
-	// 2. Requesting maxOutputBytes above maxOutByteLimit (9600) is clamped to prevent MCP spillover
+	// 2. Requesting maxOutputBytes above maxOutByteLimit (10000) is clamped to prevent MCP spillover
 	resCap := runCodeExec(ExecRequest{
 		Code:       "print('A'.repeat(20000));",
 		Cwd:        dir,

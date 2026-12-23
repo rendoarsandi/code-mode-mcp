@@ -6455,6 +6455,18 @@ func TestFSEditMultiAcceptsFindReplaceAliases(t *testing.T) {
 			t.Fatalf("expected %s to reject null/undefined, got %q", expr, r.Error)
 		}
 	}
+	resObj := execNoShell(ws, `fs.edit("a.txt", { target: "ONE", replacement: "TWO" })`)
+	if resObj.Error != "" || string(mustReadFile(t, filepath.Join(ws, "a.txt"))) != "TWO\nBETA\n" {
+		t.Fatalf("expected single-object fs.edit to succeed, err=%q", resObj.Error)
+	}
+	resObjRestore := execNoShell(ws, `fs.edit("a.txt", { find: "TWO", replace: "ONE" })`)
+	if resObjRestore.Error != "" || string(mustReadFile(t, filepath.Join(ws, "a.txt"))) != "ONE\nBETA\n" {
+		t.Fatalf("expected single-object fs.edit find/replace alias to succeed, err=%q", resObjRestore.Error)
+	}
+	resObjBad := execNoShell(ws, `fs.edit("a.txt", { target: "ONE" })`)
+	if resObjBad.Error == "" || !strings.Contains(resObjBad.Error, `fs.edit("a.txt") requires target and replacement`) {
+		t.Fatalf("expected incomplete single-object fs.edit error to name file, got %q", resObjBad.Error)
+	}
 	resDelete := execNoShell(ws, `fs.edit("a.txt", "ONE", "")`)
 	if resDelete.Error != "" || string(mustReadFile(t, filepath.Join(ws, "a.txt"))) != "\nBETA\n" {
 		t.Fatalf("expected empty replacement deletion to succeed, err=%q", resDelete.Error)
@@ -7702,4 +7714,3 @@ func TestPreviewFSEditTargetBoundedAllocs(t *testing.T) {
 		t.Fatalf("skipped optional applyFSEditSpec allocated %.1f times/op, want <= 2", optAllocs)
 	}
 }
-

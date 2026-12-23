@@ -39,7 +39,7 @@ Tools:
   code_exec  -> Read/write/shell with atomic cross-file staging (auto-commits on success or before sh.*).
 
 Globals:
-  print/log/console.{log,info,warn,error}(...) -> capped plain-text stdout (default 9000B, max 9600B, head+tail)
+  print/log/console.{log,info,warn,error}(...) -> capped plain-text stdout (default 9600B, max 10000B, head+tail)
   console.debug(...) / console.{tail,buffer,dropped,clear}() -> 500-line scratch ring buffer (not printed)
   preview(val, maxChars?) / out.{used,limit,remaining,truncated}()
   session.{id,persistent,evalCount,vars,info}() -> active REPL session & bound global names/types
@@ -48,7 +48,7 @@ Globals:
 fs (jailed to cwd):
   glob(pat?, opts?) -> string[] (.truncated; opts:{maxFiles,ignore})
   stat(p) -> {exists,path,isDir,size,lines?}
-  read(p, s?, e?) / readLines(p, s, e) -> string (1-based inclusive; readLines numbered)
+  read(p, s?, e?) / readLines(p, s?, e?) -> string (1-based inclusive; readLines numbered, whole file if s/e omitted)
   readMany(paths, opts?) -> [{path,exists,size?,lines?,startLine?,endLine?,text?,truncated?,error?}] (parallel; path or {path,startLine?,endLine?,numbered?}; opts:{numbered?,startLine?,endLine?,maxBytesPerFile?,optional?})
   json(p) -> parsed JSON
   readSmart(pOrArr, opts?) -> full numbered small files, outlined large files (opts:{maxLines?,maxBytes?,headLines?,tailLines?,symbols?,optional?})
@@ -59,7 +59,7 @@ fs (jailed to cwd):
   grepFn(re, globOrDir?, opts?) -> deduplicated enclosing functions (default maxFns=8)
   findSymbol(name, globOrDir?, opts?) -> definitions ({includeText?})
   callers(sym, globOrDir?, opts?) -> whole-word callers grouped by function
-  edit(p, target, rep, opts?) / edit(p, [{target,replacement,...}], opts?) -> {ok,changed,occurrences,file,dryRun,diff?,error?} (opts:{optional?,soft?,replaceAll?,wholeWord?,expectCount?,maxReplacements?}; aliases old/new, find/replace)
+  edit(p, target, rep, opts?) / edit(p, {target,replacement} | [{target,replacement,...}], opts?) -> {ok,changed,occurrences,file,dryRun,diff?,error?} (opts:{optional?,soft?,replaceAll?,wholeWord?,expectCount?,maxReplacements?}; aliases old/new, find/replace)
   editLines(p, s, e, rep, opts?) -> 1-based inclusive range replace (opts:{expectStart?,expectEnd?,soft?})
   write(p, content) / commit() / revert()
 
@@ -72,7 +72,7 @@ Flags & Guardrails:
   -cwd / CODE_MODE_CWD | -default-session / CODE_MODE_DEFAULT_SESSION | -audit-log / CODE_MODE_AUDIT_LOG | -allow-fetch / -fetch-allow-hosts
   Sticky cwd; atomic:true default; dryRun disables shell; diffMode: auto|stat|compact|full|none; max 40 shell/64MiB read/8 jobs; timeout 15s read/90s exec (max 300s).`
 
-const serverInstructions = "Goja ES6 (no top-level await/import; always use fs.*). Use fs.grepMany(pats,globOrDir,{ignore:['**/*_test.go']}) for multi-pattern searches. Stay <=9000B per call: use fs.readMany only for <=8KB or JS-side filtering; for >8KB of known files, issue parallel code_read calls in the SAME turn (avoid outputId paging). Batch edits atomically in code_exec (diffMode:'stat'). Use run_command for long builds/tests and worktree git. Keep final answers concise (group matches by pattern/file)."
+const serverInstructions = "Goja ES6 (no top-level await/import; always use fs.*). Use fs.grepMany(pats,globOrDir,{ignore:['**/*_test.go']}) for multi-pattern searches. Stay <=9600B per call: return objects directly (no JSON.stringify null,2), use fs.readLines(p) instead of manual numbering, use fs.readMany only for <=8KB or JS-side filtering; for >9KB of known files, issue parallel code_read calls in the SAME turn (avoid outputId paging). Batch edits atomically in code_exec (diffMode:'stat'). Use run_command for long builds/tests and worktree git. Keep final answers concise (group matches by pattern/file)."
 
 func toolsList() []map[string]any {
 	return []map[string]any{
@@ -84,13 +84,13 @@ func toolsList() []map[string]any {
 				"properties": map[string]any{
 					"code": map[string]any{
 						"type":        "string",
-						"description": "JS (omit with outputId). print, log, out.{used,remaining,truncated}, session.{id,persistent,evalCount,vars,info}, fs.{glob,stat,read,readLines,readMany(paths,opts?)->[{path,exists,text,lines,truncated}],json,readSmart,symbols,readFn,readFnAt,grep->[{file,line,text}],grepMany(pats,glob?,opts?)->[{pattern,count,hits:[{file,line,text}]}],grepFn,findSymbol,callers}, git.{status,diff,log,show}, zip.{list,read,grep}.",
+						"description": "JS (omit with outputId). Return objects directly (avoid JSON.stringify null,2). print, log, out.{used,remaining,truncated}, session.{id,persistent,evalCount,vars,info}, fs.{glob,stat,read,readLines(p,s?,e?),readMany(paths,opts?)->[{path,exists,text,lines,truncated}],json,readSmart,symbols,readFn,readFnAt,grep->[{file,line,text}],grepMany(pats,glob?,opts?)->[{pattern,count,hits:[{file,line,text}]}],grepFn,findSymbol,callers}, git.{status,diff,log,show}, zip.{list,read,grep}.",
 					},
 					"cwd":            map[string]any{"type": "string", "description": "Workspace root (sticky)."},
 					"sessionId":      map[string]any{"type": "string", "description": "Persistent VM ID."},
 					"resetSession":   map[string]any{"type": "boolean", "description": "Reset session VM."},
 					"timeoutMs":      map[string]any{"type": "integer", "description": "Default 15000, max 300000."},
-					"maxOutputBytes": map[string]any{"type": "integer", "description": "Default 9000, max 9600."},
+					"maxOutputBytes": map[string]any{"type": "integer", "description": "Default 9600, max 10000."},
 					"outputId":       map[string]any{"type": "string", "description": "Cached output chunk ID."},
 					"outputOffset":   map[string]any{"type": "integer", "description": "Byte offset for outputId."},
 				},
@@ -116,7 +116,7 @@ func toolsList() []map[string]any {
 					"diffMode":       map[string]any{"type": "string", "enum": []string{"auto", "stat", "compact", "full", "none"}, "description": "Use stat/none for low tokens."},
 					"allowShell":     map[string]any{"type": "boolean", "description": "Allow sh.* (default true)."},
 					"timeoutMs":      map[string]any{"type": "integer", "description": "Default 90000, max 300000."},
-					"maxOutputBytes": map[string]any{"type": "integer", "description": "Default 9000, max 9600."},
+					"maxOutputBytes": map[string]any{"type": "integer", "description": "Default 9600, max 10000."},
 				},
 			},
 		},

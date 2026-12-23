@@ -395,5 +395,23 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 	}
 
 	results, truncated := flattenSearchResults(perFile, opts.maxCount)
-	return toJSArrayWithProps(vm, results, map[string]any{"truncated": truncated})
+	out := make([]map[string]any, len(results))
+	for i, e := range results {
+		m := map[string]any{
+			"file":      e.File,
+			"caller":    e.Caller,
+			"startLine": e.StartLine,
+			"endLine":   e.EndLine,
+			"hitLines":  e.HitLines,
+			"snippets":  e.Snippets,
+		}
+		if e.Receiver != "" {
+			m["receiver"] = e.Receiver
+		}
+		if opts.includeText && e.Text != "" {
+			m["text"] = e.Text
+		}
+		out[i] = m
+	}
+	return toJSArrayWithProps(vm, out, map[string]any{"truncated": truncated})
 }
