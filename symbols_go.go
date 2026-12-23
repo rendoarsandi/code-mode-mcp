@@ -1815,6 +1815,9 @@ var (
 		t['\n'] |= goCharLineStop
 		t[';'] |= goCharLineStop
 		t[','] |= goCharLineStop
+		t[')'] |= goCharLineStop
+		t['}'] |= goCharLineStop
+		t['/'] |= goCharLineStop
 		return t
 	}()
 )
@@ -1929,7 +1932,7 @@ func skipGoInlineSpaceAndComments(line []byte, i int) (int, bool) {
 	n := len(line)
 	for i < n {
 		b := line[i]
-		if b == ' ' || b == '\t' {
+		if b == ' ' || b == '\t' || b == '\r' {
 			i++
 			continue
 		}
@@ -2094,45 +2097,30 @@ func matchGoIdentListLine(line []byte, startIdx int, baseName []byte) (matched b
 	return matched, i, false
 }
 
-// isGoNonDeclFollower reports whether the token at line[i:] cannot follow a
-// declared identifier list in a Go const/var/type spec or func continuation.
-func isGoNonDeclFollower(line []byte, i int) bool {
-	if i >= len(line) {
-		return false
-	}
-	b := line[i]
-	switch b {
-	case '.', ':', '"', '`':
-		// Selector (x.Y), short var decl (:=) or label/field (:), import alias ("pkg").
-		return true
-	case '+', '-', '*', '/', '%', '&', '|', '^', '<', '>', '!':
-		// Operators like +=, -=, ==, !=, <=, >=, &&, ||, ++, --, etc.
-		// Exclude '*' (pointer type), '<-' (receive-only chan type), and '/' (comment).
-		if b == '*' {
-			return i+1 < len(line) && line[i+1] == '='
-		}
-		if b == '/' {
-			return i+1 < len(line) && line[i+1] == '='
-		}
-		if b == '<' {
-			return !(i+1 < len(line) && line[i+1] == '-')
-		}
-		return true
-	case '=':
-		// '==' is a comparison, not an assignment/alias '='.
-		return i+1 < len(line) && line[i+1] == '='
-	}
-	return false
-}
+type goParenPrefixKind uint8
+
+const (
+	goParenPrefixNone       goParenPrefixKind = iota // '(' at start of line or immediately after ';'
+	goParenPrefixDeclGroup                           // preceded by const, var, or type
+	goParenPrefixOther                               // preceded by any other token (import, func, call, etc.)
+)
 
 // scanGoLineUnmatchedDelims scans a single Go line left-to-right (skipping
-// comments and string/rune literals) and returns unmatched opening/closing
-// braces and parens on that line, or ambiguous=true if a multi-line comment or
-// raw string crosses the line boundary.
-func scanGoLineUnmatchedDelims(line []byte) (openBrace, closeBrace, openParen, closeParen int, ambiguous bool) {
+// comments and string/rune literals) and returns:
+//   - unmatched opening/closing braces and parens on that line
+//   - parenPrefix: what token immediately preceded the outermost unmatched '('
+//   - lastSemiIdx: byte offset of the last ';' outside strings/comments (-1 if none)
+//   - ambiguous: true if a multi-line comment or raw string crosses the line boundary
+func scanGoLineUnmatchedDelims(line []byte) (openBrace, closeBrace, openParen, closeParen int, parenPrefix goParenPrefixKind, lastSemiIdx int, ambiguous bool) {
 	n := len(line)
+	lastSemiIdx = -1
+	lastTok := goParenPrefixNone
 	for i := 0; i < n; {
 		b := line[i]
+		if b == ' ' || b == '\t' || b == '\r' {
+			i++
+			continue
+		}
 		if b == '/' && i+1 < n {
 			if line[i+1] == '/' {
 				break
@@ -2140,52 +2128,78 @@ func scanGoLineUnmatchedDelims(line []byte) (openBrace, closeBrace, openParen, c
 			if line[i+1] == '*' {
 				end := bytes.Index(line[i+2:], goBlockCommentEnd)
 				if end < 0 {
-					return 0, 0, 0, 0, true
+					return 0, 0, 0, 0, goParenPrefixNone, -1, true
 				}
 				i = i + 2 + end + 2
 				continue
 			}
 		}
 		if b == '*' && i+1 < n && line[i+1] == '/' {
-			return 0, 0, 0, 0, true
+			return 0, 0, 0, 0, goParenPrefixNone, -1, true
 		}
 		if b == '"' || b == '\'' {
 			nextIdx, ok := skipGoQuotedLiteral(line, i)
 			if !ok {
-				return 0, 0, 0, 0, true
+				return 0, 0, 0, 0, goParenPrefixNone, -1, true
 			}
+			lastTok = goParenPrefixOther
 			i = nextIdx
 			continue
 		}
 		if b == '`' {
 			nextIdx, ok := skipGoRawString(line, i)
 			if !ok {
-				return 0, 0, 0, 0, true
+				return 0, 0, 0, 0, goParenPrefixNone, -1, true
 			}
+			lastTok = goParenPrefixOther
 			i = nextIdx
 			continue
 		}
+		if goCharClass[b]&goCharIdentStart != 0 || b >= utf8.RuneSelf {
+			if nextIdx, ok := scanGoIdent(line, i); ok {
+				kw := line[i:nextIdx]
+				if openParen == 0 && (bytes.Equal(kw, goKwConst) || bytes.Equal(kw, goKwVar) || bytes.Equal(kw, goKwType)) {
+					lastTok = goParenPrefixDeclGroup
+				} else {
+					lastTok = goParenPrefixOther
+				}
+				i = nextIdx
+				continue
+			}
+		}
 		switch b {
+		case ';':
+			lastSemiIdx = i
+			lastTok = goParenPrefixNone
 		case '{':
 			openBrace++
+			lastTok = goParenPrefixOther
 		case '}':
 			if openBrace > 0 {
 				openBrace--
 			} else {
 				closeBrace++
 			}
+			lastTok = goParenPrefixOther
 		case '(':
+			if openParen == 0 {
+				parenPrefix = lastTok
+			}
 			openParen++
+			lastTok = goParenPrefixOther
 		case ')':
 			if openParen > 0 {
 				openParen--
 			} else {
 				closeParen++
 			}
+			lastTok = goParenPrefixOther
+		default:
+			lastTok = goParenPrefixOther
 		}
 		i++
 	}
-	return openBrace, closeBrace, openParen, closeParen, false
+	return openBrace, closeBrace, openParen, closeParen, parenPrefix, lastSemiIdx, false
 }
 
 // isInsideGoDeclGroupOrContinuation scans backwards up to a bounded number of
@@ -2214,7 +2228,7 @@ func isInsideGoDeclGroupOrContinuation(data []byte, lineStart int) bool {
 
 		prevLine := data[prevStart:prevEnd]
 		trim := 0
-		for trim < len(prevLine) && (prevLine[trim] == ' ' || prevLine[trim] == '\t') {
+		for trim < len(prevLine) && (prevLine[trim] == ' ' || prevLine[trim] == '\t' || prevLine[trim] == '\r') {
 			trim++
 		}
 		if trim >= len(prevLine) {
@@ -2224,7 +2238,8 @@ func isInsideGoDeclGroupOrContinuation(data []byte, lineStart int) bool {
 			continue
 		}
 
-		ob, cb, op, cp, amb := scanGoLineUnmatchedDelims(prevLine[trim:])
+		trimmed := prevLine[trim:]
+		ob, cb, op, cp, parenPrefix, lastSemiIdx, amb := scanGoLineUnmatchedDelims(trimmed)
 		if amb {
 			return true
 		}
@@ -2232,33 +2247,62 @@ func isInsideGoDeclGroupOrContinuation(data []byte, lineStart int) bool {
 			// Found an enclosing '{' (e.g. func body, struct, interface, composite literal).
 			return false
 		}
-		openBracesNeeded = openBracesNeeded - ob + cb
+		braceAfterOpen := openBracesNeeded - ob
 
-		if openBracesNeeded == 0 && op > openParensNeeded {
-			// Found the enclosing '(' at braceDepth == 0.
-			trimmed := prevLine[trim:]
-			if trimmed[0] == '(' {
-				// Opening '(' on its own line (e.g. "const\n("); conservative true.
+		// Check enclosing '(' at brace depth 0 BEFORE adding cb from any earlier '}' on
+		// the same line (e.g. "func f() {\n\treturn }; var (\n\tTargetVar = 1\n)").
+		if braceAfterOpen == 0 && op > openParensNeeded {
+			if op-openParensNeeded > 1 {
+				// Multiple nested unmatched '(' on the same line; conservative true.
 				return true
 			}
-			if kwEnd, ok := scanGoIdent(trimmed, 0); ok {
-				kw := trimmed[:kwEnd]
-				return bytes.Equal(kw, goKwConst) || bytes.Equal(kw, goKwVar) || bytes.Equal(kw, goKwType)
-			}
-			return false
+			return parenPrefix != goParenPrefixOther
 		}
+
+		// If there is a ';' on prevLine and we are at brace/paren depth 0 after the line,
+		// check the trailing segment after the last ';' BEFORE applying cb/cp from earlier
+		// on the line (e.g. "func f() {\n\treturn }; var\nTargetVar = 1").
+		if braceAfterOpen == 0 && openParensNeeded == 0 && lastSemiIdx >= 0 {
+			segIdx, ok := skipGoInlineSpaceAndComments(trimmed, lastSemiIdx+1)
+			if !ok {
+				return true
+			}
+			if segIdx < len(trimmed) {
+				if kwEnd, ok := scanGoIdent(trimmed, segIdx); ok {
+					kw := trimmed[segIdx:kwEnd]
+					switch {
+					case bytes.Equal(kw, goKwFunc), bytes.Equal(kw, goKwType),
+						bytes.Equal(kw, goKwConst), bytes.Equal(kw, goKwVar):
+						return true
+					}
+				}
+			}
+		}
+
+		openBracesNeeded = braceAfterOpen + cb
 		openParensNeeded = openParensNeeded - op + cp
 
 		if openBracesNeeded == 0 && openParensNeeded == 0 {
-			trimmed := prevLine[trim:]
-			if kwEnd, ok := scanGoIdent(trimmed, 0); ok {
-				kw := trimmed[:kwEnd]
-				switch {
-				case bytes.Equal(kw, goKwFunc), bytes.Equal(kw, goKwType),
-					bytes.Equal(kw, goKwConst), bytes.Equal(kw, goKwVar):
-					return true
-				case bytes.Equal(kw, goKwPackage), bytes.Equal(kw, goKwImport):
-					return false
+			segStart := 0
+			if lastSemiIdx >= 0 {
+				segStart = lastSemiIdx + 1
+			}
+			segIdx, ok := skipGoInlineSpaceAndComments(trimmed, segStart)
+			if !ok {
+				return true
+			}
+			if segIdx < len(trimmed) {
+				if kwEnd, ok := scanGoIdent(trimmed, segIdx); ok {
+					kw := trimmed[segIdx:kwEnd]
+					switch {
+					case bytes.Equal(kw, goKwFunc), bytes.Equal(kw, goKwType),
+						bytes.Equal(kw, goKwConst), bytes.Equal(kw, goKwVar):
+						return true
+					case bytes.Equal(kw, goKwPackage), bytes.Equal(kw, goKwImport):
+						if lastSemiIdx < 0 {
+							return false
+						}
+					}
 				}
 			}
 		}
@@ -2270,22 +2314,27 @@ func isInsideGoDeclGroupOrContinuation(data []byte, lineStart int) bool {
 	return true
 }
 
-// isInsideGoBlockCommentOrRawString checks whether offset hit lies inside a
-// closed /* ... */ block comment or `...` raw string literal in data.
-// When hit is inside such a construct, it returns (true, endOffset, false) so
-// the caller can jump past the construct. On an unclosed comment/raw string
-// containing hit, it returns (false, 0, true) so the caller conservatively
-// returns true.
-func isInsideGoBlockCommentOrRawString(data []byte, hit int) (inside bool, skipTo int, ambiguous bool) {
-	prefix := data[:hit]
-	if bytes.Index(prefix, goBlockCommentStart) < 0 && bytes.IndexByte(prefix, '`') < 0 {
-		return false, 0, false
+// advanceGoLexStateToHit advances the monotonic lexer cursor lexPos up to hit
+// to determine whether hit lies inside a closed /* ... */ block comment, `...`
+// raw string literal, // line comment, or quoted string/rune literal.
+//
+// Invariant: lexPos is always at a normal-code offset <= hit. Because lexPos
+// only moves forward across occurrences in mayDeclareGoSymbol, total lexing
+// work is strictly O(len(data)).
+func advanceGoLexStateToHit(data []byte, lexPos, hit int) (newLexPos int, inside bool, skipTo int, ambiguous bool) {
+	if bytes.Index(data[lexPos:hit], goBlockCommentStart) < 0 && bytes.IndexByte(data[lexPos:hit], '`') < 0 {
+		return lexPos, false, 0, false
 	}
-	for i := 0; i < hit; {
+	i := lexPos
+	n := len(data)
+	for i < hit {
 		b := data[i]
-		if b == '/' && i+1 < len(data) {
+		if b == '/' && i+1 < n {
 			if data[i+1] == '/' {
 				nextIdx, _ := skipGoComment(data, i)
+				if nextIdx > hit {
+					return nextIdx, true, nextIdx, false
+				}
 				i = nextIdx
 				continue
 			}
@@ -2293,9 +2342,9 @@ func isInsideGoBlockCommentOrRawString(data []byte, hit int) (inside bool, skipT
 				nextIdx, ok := skipGoComment(data, i)
 				if nextIdx > hit {
 					if !ok {
-						return false, 0, true
+						return i, false, 0, true
 					}
-					return true, nextIdx, false
+					return nextIdx, true, nextIdx, false
 				}
 				i = nextIdx
 				continue
@@ -2311,6 +2360,9 @@ func isInsideGoBlockCommentOrRawString(data []byte, hit int) (inside bool, skipT
 				}
 				continue
 			}
+			if nextIdx > hit {
+				return nextIdx, true, nextIdx, false
+			}
 			i = nextIdx
 			continue
 		}
@@ -2318,26 +2370,117 @@ func isInsideGoBlockCommentOrRawString(data []byte, hit int) (inside bool, skipT
 			nextIdx, ok := skipGoRawString(data, i)
 			if nextIdx > hit {
 				if !ok {
-					return false, 0, true
+					return i, false, 0, true
 				}
-				return true, nextIdx, false
+				return nextIdx, true, nextIdx, false
 			}
 			i = nextIdx
 			continue
 		}
 		i++
 	}
-	return false, 0, false
+	return hit, false, 0, false
+}
+
+// matchGoCandidateAtStart classifies line[relI:] (where relI <= relHit) to
+// determine whether the occurrence of baseName at relHit may be a top-level
+// Go declaration.
+func matchGoCandidateAtStart(data, line []byte, lineStart, relI, relHit int, baseName []byte, hasComma, hasCloseParen bool) (candidate, unclosedComment bool) {
+	if relI+1 < len(line) && line[relI] == '*' && line[relI+1] == '/' {
+		relI += 2
+	}
+	if relI < len(line) {
+		var ok bool
+		relI, ok = skipGoInlineSpaceAndComments(line, relI)
+		if !ok {
+			return false, true
+		}
+	}
+	if relHit < relI || relI >= len(line) {
+		return false, false
+	}
+
+	// Check multi-line method receiver closing or grouped decl closing anywhere before relHit:
+	// e.g. ") TargetMethod() {}", "r *T) TargetMethod() {}", "(r *T) TargetMethod() {}",
+	// or "const (a = 1) var TargetVar = 2".
+	if hasCloseParen {
+		if rp := bytes.LastIndexByte(line[relI:relHit], ')'); rp >= 0 {
+			afterParen, ok := skipGoInlineSpaceAndComments(line, relI+rp+1)
+			if !ok {
+				return true, false
+			}
+			if afterParen == relHit {
+				return true, false
+			}
+			if afterParen < relHit {
+				if kwEnd, ok := scanGoIdent(line, afterParen); ok {
+					kw := line[afterParen:kwEnd]
+					if bytes.Equal(kw, goKwFunc) || bytes.Equal(kw, goKwType) ||
+						bytes.Equal(kw, goKwConst) || bytes.Equal(kw, goKwVar) {
+						return true, false
+					}
+				}
+			}
+		}
+	}
+
+	if line[relI] == '(' {
+		// Possible "const\n(TargetConst = 1)" or "type\n(TargetType int)" or "func\n(r *T) TargetMethod() {}".
+		// The "(r *T) TargetMethod() {}" case is already handled by hasCloseParen above.
+		matched, _, amb := matchGoIdentListLine(line, relI+1, baseName)
+		if matched || amb {
+			return true, false
+		}
+		return false, false
+	}
+
+	if line[relI] == ')' {
+		// Already checked via hasCloseParen above when ')' < relHit.
+		return false, false
+	}
+
+	if kwEnd, ok := scanGoIdent(line, relI); ok {
+		kw := line[relI:kwEnd]
+		switch {
+		case bytes.Equal(kw, goKwFunc):
+			matched, amb := matchGoFuncHeaderLine(line, kwEnd, baseName)
+			return matched || amb, false
+		case bytes.Equal(kw, goKwType):
+			matched, amb := matchGoTypeHeaderLine(line, kwEnd, baseName)
+			return matched || amb, false
+		case bytes.Equal(kw, goKwConst), bytes.Equal(kw, goKwVar):
+			matched, _, amb := matchGoIdentListLine(line, kwEnd, baseName)
+			return matched || amb, false
+		case isGoStmtKeyword(kw):
+			return false, false
+		case bytes.Equal(kw, goKwPackage), bytes.Equal(kw, goKwImport):
+			return false, false
+		default:
+			// Possible spec inside a grouped const/var/type (...) block or
+			// multi-line declaration continuation.
+			if relI == relHit || hasComma {
+				matched, _, amb := matchGoIdentListLine(line, relI, baseName)
+				if amb {
+					return true, false
+				}
+				if matched {
+					return isInsideGoDeclGroupOrContinuation(data, lineStart), false
+				}
+			}
+		}
+	}
+
+	return false, false
 }
 
 // mayDeclareGoSymbol reports whether Go source data may contain a top-level
 // declaration (func, method, type, const, or var) of baseName. It jumps
 // directly to occurrences of baseName via SIMD bytes.Index, verifies whole-
 // identifier boundaries, and inspects local line context (with bounded
-// backward context checks for grouped specs and lazy block-comment/raw-string
-// verification) with zero heap allocations on decoy files. Whenever local
-// context cannot rule out a declaration, it conservatively returns true so the
-// caller falls through to extractSymbols.
+// backward context checks for grouped specs and O(N) monotonic block-comment /
+// raw-string verification) with zero heap allocations on decoy files. Whenever
+// local context cannot rule out a declaration, it conservatively returns true
+// so the caller falls through to extractSymbols.
 func mayDeclareGoSymbol(data []byte, baseName []byte) bool {
 	if len(baseName) == 0 {
 		return true
@@ -2345,6 +2488,7 @@ func mayDeclareGoSymbol(data []byte, baseName []byte) bool {
 
 	n := len(data)
 	baseLen := len(baseName)
+	lexPos := 0
 	for pos := 0; pos < n; {
 		rel := bytes.Index(data[pos:], baseName)
 		if rel < 0 {
@@ -2384,162 +2528,117 @@ func mayDeclareGoSymbol(data []byte, baseName []byte) bool {
 			}
 		}
 
-		// Single backward pass in L1 cache to find lineStart, ';', and ','.
+		// Single backward pass in L1 cache to find lineStart, ';', ',', ')', and '*/'.
 		lineStart := hit
 		hasSemi := false
 		hasComma := false
+		hasCloseParen := false
+		lastBlockCommentEnd := -1
 		for lineStart > 0 {
 			c := data[lineStart-1]
 			if goCharClass[c]&goCharLineStop != 0 {
 				if c == '\n' {
 					break
 				}
-				if c == ';' {
+				switch c {
+				case ';', '}':
 					hasSemi = true
-				} else {
+				case ',':
 					hasComma = true
+				case ')':
+					hasCloseParen = true
+				case '/':
+					if lastBlockCommentEnd < 0 && lineStart >= 2 && data[lineStart-2] == '*' {
+						lastBlockCommentEnd = lineStart
+					}
 				}
 			}
 			lineStart--
 		}
 
-		// Skip leading spaces/tabs on the line.
+		// Skip leading spaces/tabs/carriage returns on the line.
 		i := lineStart
-		for i < hit && (data[i] == ' ' || data[i] == '\t') {
+		for i < hit && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r') {
 			i++
 		}
 
-		// Fast path: line comment cannot declare baseName.
-		if i+1 < hit && data[i] == '/' && data[i+1] == '/' {
+		// Fast path: line comment cannot declare baseName unless a multi-line
+		// block comment closed later on the same line (e.g. "/*\n// */ func Foo()").
+		if lastBlockCommentEnd < 0 && i+1 < hit && data[i] == '/' && data[i+1] == '/' {
 			pos = end
 			continue
 		}
 
 		// Fast reject: when baseName is not the first token on the line and there is
-		// neither ';' nor ',' before hit, only lines starting with func/type/const/var,
-		// ')' (multi-line receiver close), '/*', or '*/' can declare baseName.
-		if i < hit && !hasSemi && !hasComma {
+		// no ';', ',', ')', or '*/' before hit, only lines starting with func/type/
+		// const/var, '(', '/*', or '*/' can declare baseName.
+		if i < hit && !hasSemi && !hasComma && !hasCloseParen && lastBlockCommentEnd < 0 {
 			switch data[i] {
-			case 'f', 't', 'c', 'v', ')', '/', '*':
+			case 'f', 't', 'c', 'v', '(', '/', '*':
 			default:
 				pos = end
 				continue
 			}
-		}
-
-		// Compute lineEnd lazily only for lines that pass the fast filter.
-		lineEnd := n
-		if nextNL := bytes.IndexByte(data[end:], '\n'); nextNL >= 0 {
-			lineEnd = end + nextNL
-		}
-		trimEnd := lineEnd
-		if trimEnd > lineStart && data[trimEnd-1] == '\r' {
-			trimEnd--
-		}
-		line := data[lineStart:trimEnd]
-		relHit := hit - lineStart
-		relI := i - lineStart
-
-		// Skip leading /* ... */ or closing */ block comment on the line.
-		if relI+1 < len(line) && line[relI] == '*' && line[relI+1] == '/' {
-			relI += 2
-		}
-		if relI < len(line) {
-			var ok bool
-			relI, ok = skipGoInlineSpaceAndComments(line, relI)
-			if !ok {
-				if relHit >= relI {
-					pos = end
-					continue
-				}
-				if inside, skipTo, amb := isInsideGoBlockCommentOrRawString(data, hit); amb {
-					return true
-				} else if inside {
-					pos = skipTo
-					continue
-				}
-				return true
-			}
-		}
-		if relHit < relI {
-			// Match was inside a leading /* ... */ block comment on this line.
-			pos = end
-			continue
-		}
-		if relI >= len(line) {
-			pos = end
-			continue
 		}
 
 		candidate := false
-		if line[relI] == ')' {
-			// Possible multi-line method receiver closing line: ") MethodName(...)".
-			afterParen, ok := skipGoInlineSpaceAndComments(line, relI+1)
-			if !ok {
-				candidate = true
-			} else if afterParen < len(line) {
-				if nextIdx, ok := scanGoIdent(line, afterParen); ok && bytes.Equal(line[afterParen:nextIdx], baseName) {
-					candidate = true
-				}
-			}
-			if !candidate && hasSemi && bytes.IndexByte(line[relI:relHit], ';') >= 0 {
-				candidate = true
-			}
-		} else if kwEnd, ok := scanGoIdent(line, relI); ok {
-			kw := line[relI:kwEnd]
-			switch {
-			case bytes.Equal(kw, goKwFunc):
-				matched, amb := matchGoFuncHeaderLine(line, kwEnd, baseName)
-				if matched || amb || (hasSemi && bytes.IndexByte(line[kwEnd:relHit], ';') >= 0) {
-					candidate = true
-				}
-			case bytes.Equal(kw, goKwType):
-				matched, amb := matchGoTypeHeaderLine(line, kwEnd, baseName)
-				if matched || amb || (hasSemi && bytes.IndexByte(line[kwEnd:relHit], ';') >= 0) {
-					candidate = true
-				}
-			case bytes.Equal(kw, goKwConst), bytes.Equal(kw, goKwVar):
-				matched, _, amb := matchGoIdentListLine(line, kwEnd, baseName)
-				if matched || amb || (hasSemi && bytes.IndexByte(line[kwEnd:relHit], ';') >= 0) {
-					candidate = true
-				}
-			case isGoStmtKeyword(kw):
-				pos = end
-				continue
-			case bytes.Equal(kw, goKwPackage), bytes.Equal(kw, goKwImport):
-				if hasSemi && bytes.IndexByte(line[kwEnd:relHit], ';') >= 0 {
-					candidate = true
-				}
-			default:
-				// Possible spec inside a grouped const/var/type (...) block or
-				// multi-line declaration continuation.
-				if relI == relHit || hasComma {
-					matched, afterList, amb := matchGoIdentListLine(line, relI, baseName)
-					if amb {
-						candidate = true
-					} else if matched {
-						if !isGoNonDeclFollower(line, afterList) {
-							candidate = isInsideGoDeclGroupOrContinuation(data, lineStart)
-						}
-					} else if hasSemi && bytes.IndexByte(line[relI:relHit], ';') >= 0 {
-						candidate = true
-					}
-				} else if hasSemi && bytes.IndexByte(line[relI:relHit], ';') >= 0 {
-					candidate = true
-				}
-			}
-		} else if hasSemi && bytes.IndexByte(line[relI:relHit], ';') >= 0 {
+		if hasSemi {
+			// A semicolon precedes hit on this line (outside a '//' line comment);
+			// conservatively treat as a declaration candidate (e.g. "return }; var X = 1").
 			candidate = true
-		}
+		} else {
+			// Compute lineEnd lazily only for lines that pass the fast filter.
+			lineEnd := n
+			if nextNL := bytes.IndexByte(data[end:], '\n'); nextNL >= 0 {
+				lineEnd = end + nextNL
+			}
+			trimEnd := lineEnd
+			if trimEnd > lineStart && data[trimEnd-1] == '\r' {
+				trimEnd--
+			}
+			line := data[lineStart:trimEnd]
+			relHit := hit - lineStart
+			relI := i - lineStart
 
-		if candidate {
-			if inside, skipTo, amb := isInsideGoBlockCommentOrRawString(data, hit); amb {
-				return true
-			} else if inside {
+			var unclosed bool
+			candidate, unclosed = matchGoCandidateAtStart(data, line, lineStart, relI, relHit, baseName, hasComma, hasCloseParen)
+			if unclosed {
+				newLexPos, inside, skipTo, amb := advanceGoLexStateToHit(data, lexPos, hit)
+				lexPos = newLexPos
+				if amb || !inside {
+					return true
+				}
 				pos = skipTo
 				continue
 			}
-			return true
+			// If a '*/' appeared before hit on this line and the line didn't match from
+			// relI (e.g. "/*\n some text */ func TargetFn() {}" or "/*\n// */ func TargetFn() {}"),
+			// retry classification starting immediately after the closing '*/'.
+			if !candidate && lastBlockCommentEnd >= 0 {
+				relBlockEnd := lastBlockCommentEnd - lineStart
+				if relBlockEnd > relI && relBlockEnd <= relHit {
+					candidate, unclosed = matchGoCandidateAtStart(data, line, lineStart, relBlockEnd, relHit, baseName, hasComma, hasCloseParen)
+					if unclosed {
+						newLexPos, inside, skipTo, amb := advanceGoLexStateToHit(data, lexPos, hit)
+						lexPos = newLexPos
+						if amb || !inside {
+							return true
+						}
+						pos = skipTo
+						continue
+					}
+				}
+			}
+		}
+
+		if candidate {
+			newLexPos, inside, skipTo, amb := advanceGoLexStateToHit(data, lexPos, hit)
+			lexPos = newLexPos
+			if amb || !inside {
+				return true
+			}
+			pos = skipTo
+			continue
 		}
 
 		pos = end

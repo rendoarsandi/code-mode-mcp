@@ -645,6 +645,81 @@ var TargetVar = 1
 			symbol: "TargetFn",
 			src:    "package pkg\n\nfunc /* unclosed TargetFn() {}\n",
 		},
+		{
+			name:   "func newline receiver method",
+			symbol: "TargetMethod",
+			src:    "package pkg\n\ntype T struct{}\n\nfunc\n(r *T) TargetMethod() {}\n",
+		},
+		{
+			name:   "leading block comment before grouped const",
+			symbol: "TargetConst",
+			src:    "package pkg\n\n/* doc */ const (\n\tTargetConst = 1\n)\n",
+		},
+		{
+			name:   "leading block comment before func newline name",
+			symbol: "TargetFn",
+			src:    "package pkg\n\n/* doc */ func\nTargetFn() {}\n",
+		},
+		{
+			name:   "return closing brace semicolon var decl",
+			symbol: "TargetVar",
+			src:    "package pkg\n\nfunc Foo() {\n\treturn }; var TargetVar = 1\n",
+		},
+		{
+			name:   "package semicolon grouped const",
+			symbol: "TargetConst",
+			src:    "package pkg; const (\n\tTargetConst = 1\n)\n",
+		},
+		{
+			name:   "func semicolon grouped var",
+			symbol: "TargetVar",
+			src:    "package pkg\n\nfunc f() {}; var (\n\tTargetVar = 1\n)\n",
+		},
+		{
+			name:   "multiline block comment closing after double slash",
+			symbol: "TargetFn",
+			src:    "package pkg\n\n/*\n// */ func TargetFn() {}\n",
+		},
+		{
+			name:   "multiline block comment closing after text",
+			symbol: "TargetFn",
+			src:    "package pkg\n\n/*\n   end of comment */ func TargetFn() {}\n",
+		},
+		{
+			name:   "multiline receiver closing after receiver type on same line",
+			symbol: "TargetMethod",
+			src:    "package pkg\n\ntype T struct{}\n\nfunc (\n\tr *T) TargetMethod() {}\n",
+		},
+		{
+			name:   "return closing brace semicolon grouped var",
+			symbol: "TargetVar",
+			src:    "package pkg\n\nfunc f() {\n\treturn }; var (\n\tTargetVar = 1\n)\n",
+		},
+		{
+			name:   "return closing brace semicolon multiline var",
+			symbol: "TargetVar",
+			src:    "package pkg\n\nfunc f() {\n\treturn }; var\nTargetVar = 1\n",
+		},
+		{
+			name:   "const newline parenthesized single-line spec",
+			symbol: "TargetConst",
+			src:    "package pkg\n\nconst\n(TargetConst = 1)\n",
+		},
+		{
+			name:   "package semicolon multiline func",
+			symbol: "TargetFn",
+			src:    "package pkg; func\nTargetFn() {}\n",
+		},
+		{
+			name:   "nested slash-star inside inline comment before const group",
+			symbol: "TargetConst",
+			src:    "package pkg\n\nconst /* a /* b */ (\n\tTargetConst = 1\n)\n",
+		},
+		{
+			name:   "short var decl with comma then closing brace semicolon var decl",
+			symbol: "TargetVar",
+			src:    "package pkg\n\nfunc f() {\n\tTargetVar, b := 1, 2; _ = b }; var TargetVar = 3\n",
+		},
 	}
 
 	for _, tc := range cases {
@@ -904,6 +979,165 @@ type (
 	if checkedFiles == 0 || checkedSyms == 0 {
 		t.Fatalf("expected to check repo .go files and symbols, checkedFiles=%d checkedSyms=%d", checkedFiles, checkedSyms)
 	}
+}
+
+func TestMayDeclareGoSymbol_LinearBlockCommentAndRawString(t *testing.T) {
+	// Guard against O(N^2) rescanning when many block comments or raw strings
+	// contain fake declaration-shaped lines for the target symbol.
+	var blockBuf strings.Builder
+	blockBuf.WriteString("package pkg\n\n")
+	for i := range 2000 {
+		fmt.Fprintf(&blockBuf, "/* block %d\nfunc TargetFn() {}\n*/\n", i)
+	}
+	blockData := []byte(blockBuf.String())
+
+	var rawBuf strings.Builder
+	rawBuf.WriteString("package pkg\n\n")
+	for i := range 2000 {
+		fmt.Fprintf(&rawBuf, "var raw%d = `\nfunc TargetFn() {}\n`\n", i)
+	}
+	rawData := []byte(rawBuf.String())
+
+	base := []byte("TargetFn")
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"2000_block_comments", blockData},
+		{"2000_raw_strings", rawData},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if mayDeclareGoSymbol(tc.data, base) {
+				t.Fatalf("mayDeclareGoSymbol returned true on %s decoy", tc.name)
+			}
+			allocs := testing.AllocsPerRun(5, func() {
+				mayDeclareGoSymbolSink = mayDeclareGoSymbol(tc.data, base)
+			})
+			if allocs != 0 {
+				t.Fatalf("mayDeclareGoSymbol allocated %.2f times/op on %s, want 0", allocs, tc.name)
+			}
+		})
+	}
+}
+
+func TestMayDeclareGoSymbol_GrammarMatrixZeroFalseNegatives(t *testing.T) {
+	// Combinatorial valid-Go matrix tested differentially against both go/parser
+	// (extractGoSymbolsAST) and extractGoSymbols.
+	prefixes := []string{
+		"package p\n",
+		"package p; ",
+		"package p\n/* doc */ ",
+		"package p\n/*\n// */ ",
+		"package p\n/*\n end */ ",
+		"package p\nfunc f() {}; ",
+		"package p\nfunc f() {\n\treturn }; ",
+		"package p\nimport \"io\"; ",
+		"package p\ntype S struct{ x int }; ",
+	}
+	decls := []string{
+		"func TargetSym() {}",
+		"func\nTargetSym() {}",
+		"func /* c */ TargetSym() {}",
+		"func (r *S) TargetSym() {}",
+		"func\n(r *S) TargetSym() {}",
+		"func (\n\tr *S) TargetSym() {}",
+		"func (\n\tr *S,\n) TargetSym() {}",
+		"func (\n\tr *S,\n)\nTargetSym() {}",
+		"func\n(r *S)\nTargetSym() {}",
+		"const TargetSym = 1",
+		"const\nTargetSym = 1",
+		"const a, TargetSym = 1, 2",
+		"const a,\n\tTargetSym = 1, 2",
+		"const (TargetSym = 1)",
+		"const\n(TargetSym = 1)",
+		"const (\n\tTargetSym = 1\n)",
+		"const /* a /* b */ (\n\tTargetSym = 1\n)",
+		"const (\n\ta = 1; TargetSym = 2\n)",
+		"var TargetSym = 1",
+		"var\nTargetSym = 1",
+		"var a,\n\tTargetSym = 1, 2",
+		"var (\n\tTargetSym = 1\n)",
+		"var (\n\t/* doc */ TargetSym = 1\n)",
+		"var (\n\t/*\n\tcomment */ TargetSym = 1\n)",
+		"type TargetSym int",
+		"type\nTargetSym int",
+		"type (TargetSym int)",
+		"type\n(TargetSym int)",
+		"type (\n\tTargetSym struct{}\n)",
+	}
+
+	checked := 0
+	for _, pfx := range prefixes {
+		for _, decl := range decls {
+			src := pfx + decl + "\n"
+			astSyms, ok := extractGoSymbolsAST("matrix.go", src)
+			if !ok {
+				continue
+			}
+			scanSyms, okScan := extractGoSymbols("matrix.go", src)
+			if !okScan {
+				t.Fatalf("extractGoSymbols failed on valid Go:\n%s", src)
+			}
+			checked++
+			data := []byte(src)
+			for _, sym := range astSyms {
+				if !mayDeclareGoSymbol(data, []byte(sym.Name)) {
+					t.Fatalf("FALSE NEGATIVE vs go/parser for %s %q:\n%s", sym.Kind, sym.Name, src)
+				}
+			}
+			for _, sym := range scanSyms {
+				if !mayDeclareGoSymbol(data, []byte(sym.Name)) {
+					t.Fatalf("FALSE NEGATIVE vs extractGoSymbols for %s %q:\n%s", sym.Kind, sym.Name, src)
+				}
+			}
+		}
+	}
+	if checked < 200 {
+		t.Fatalf("expected at least 200 valid matrix combinations, checked %d", checked)
+	}
+}
+
+func FuzzMayDeclareGoSymbol_ZeroFalseNegatives(f *testing.F) {
+	seeds := []string{
+		"package p\nfunc TargetFn() {}\n",
+		"package p\ntype T struct{}\nfunc\n(r *T) TargetMethod() {}\n",
+		"package p\n/* doc */ const (\n\tTargetConst = 1\n)\n",
+		"package p\n/* doc */ func\nTargetFn() {}\n",
+		"package p\nfunc Foo() {\n\treturn }; var TargetVar = 1\n",
+		"package p; const (\n\tTargetConst = 1\n)\n",
+		"package p\nfunc f() {}; var (\n\tTargetVar = 1\n)\n",
+		"package p\n/*\n// */ func TargetFn() {}\n",
+		"package p\n/*\n end */ func TargetFn() {}\n",
+		"package p\nfunc (\n\tr *T) TargetMethod() {}\n",
+		"package p\nfunc f() {\n\treturn }; var (\n\tTargetVar = 1\n)\n",
+		"package p\nconst\n(TargetConst = 1)\n",
+		"package p\nconst /* a /* b */ (\n\tTargetConst = 1\n)\n",
+		"package p\nvar a,\n\tTargetVar = 1, 2\n",
+		"package p\ntype (\n\tA struct{ x int }\n\tTargetType = A\n)\n",
+		"package A\nfunc A(){0000}var B 0",
+		"package A\nconst (a = 1)var B = 2\n",
+		"package A\nvar(\nA!)",
+	}
+	for _, s := range seeds {
+		f.Add([]byte(s))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		src := string(data)
+		if astSyms, ok := extractGoSymbolsAST("fuzz.go", src); ok {
+			for _, sym := range astSyms {
+				if !mayDeclareGoSymbol(data, []byte(sym.Name)) {
+					t.Fatalf("FALSE NEGATIVE vs go/parser for %s %q in:\n%q", sym.Kind, sym.Name, src)
+				}
+			}
+		}
+		if scanSyms, ok := extractGoSymbols("fuzz.go", src); ok {
+			for _, sym := range scanSyms {
+				if !mayDeclareGoSymbol(data, []byte(sym.Name)) {
+					t.Fatalf("FALSE NEGATIVE vs extractGoSymbols for %s %q in:\n%q", sym.Kind, sym.Name, src)
+				}
+			}
+		}
+	})
 }
 
 func buildGoDecoyCallerFile(fileIdx int, symbol string, targetBytes int) []byte {
