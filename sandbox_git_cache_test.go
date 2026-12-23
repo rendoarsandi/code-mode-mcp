@@ -430,3 +430,83 @@ func TestWalkGitDirContainment(t *testing.T) {
 		}
 	})
 }
+
+func TestOpenContainedRegularGitConfigFileContainment(t *testing.T) {
+	base := t.TempDir()
+	ws := filepath.Join(base, "ws")
+	outside := filepath.Join(base, "outside")
+	gitDir := filepath.Join(ws, ".git")
+	for _, d := range []string{gitDir, outside} {
+		mustMkdirAll(t, d)
+	}
+	realWS, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realGitDir := filepath.Join(realWS, ".git")
+
+	cfgPath := filepath.Join(realGitDir, "config")
+	mustWriteFile(t, cfgPath, "[core]\n\tbare = false\n")
+
+	outsideCfg := filepath.Join(outside, "outside.cfg")
+	mustWriteFile(t, outsideCfg, "[core]\n\tfsmonitor = evil\n")
+
+	leafLink := filepath.Join(realGitDir, "leaf_link.cfg")
+	mustSymlink(t, outsideCfg, leafLink)
+
+	escapeDir := filepath.Join(realGitDir, "escape_dir")
+	mustSymlink(t, outside, escapeDir)
+	viaIntermediateLink := filepath.Join(escapeDir, "outside.cfg")
+
+	fifoPath := filepath.Join(realGitDir, "pipe.cfg")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Skipf("mkfifo not supported: %v", err)
+	}
+
+	// 1. Legitimate config file opens cleanly with and without boundary.
+	for _, boundary := range []string{realWS, ""} {
+		f, info, err := openContainedRegularGitConfigFile(cfgPath, cfgPath, boundary, maxGitConfigFileBytes, nil)
+		if err != nil {
+			t.Fatalf("openContainedRegularGitConfigFile(valid, boundary=%q): %v", boundary, err)
+		}
+		_ = f.Close()
+		if info == nil || !info.Mode().IsRegular() {
+			t.Fatalf("expected regular FileInfo, got %v", info)
+		}
+	}
+
+	// 2. Leaf symlink rejected with and without boundary.
+	for _, boundary := range []string{realWS, ""} {
+		if f, _, err := openContainedRegularGitConfigFile(leafLink, leafLink, boundary, maxGitConfigFileBytes, nil); err == nil {
+			_ = f.Close()
+			t.Fatalf("openContainedRegularGitConfigFile(leafLink, boundary=%q) unexpectedly succeeded", boundary)
+		}
+	}
+
+	// 3. Intermediate directory symlink rejected when canonicalBoundary is configured.
+	if f, _, err := openContainedRegularGitConfigFile(viaIntermediateLink, viaIntermediateLink, realWS, maxGitConfigFileBytes, nil); err == nil {
+		_ = f.Close()
+		t.Fatalf("openContainedRegularGitConfigFile(viaIntermediateLink) unexpectedly succeeded")
+	}
+
+	// 4. FIFO rejected immediately without blocking.
+	for _, boundary := range []string{realWS, ""} {
+		start := time.Now()
+		if f, _, err := openContainedRegularGitConfigFile(fifoPath, fifoPath, boundary, maxGitConfigFileBytes, nil); err == nil {
+			_ = f.Close()
+			t.Fatalf("openContainedRegularGitConfigFile(fifo, boundary=%q) unexpectedly succeeded", boundary)
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("openContainedRegularGitConfigFile(fifo, boundary=%q) blocked for %v", boundary, elapsed)
+		}
+	}
+
+	// 5. Missing file returns os.ErrNotExist.
+	missing := filepath.Join(realGitDir, "missing.cfg")
+	if f, _, err := openContainedRegularGitConfigFile(missing, missing, realWS, maxGitConfigFileBytes, nil); !errors.Is(err, os.ErrNotExist) {
+		if f != nil {
+			_ = f.Close()
+		}
+		t.Fatalf("openContainedRegularGitConfigFile(missing) err=%v, want os.ErrNotExist", err)
+	}
+}

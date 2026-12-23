@@ -227,8 +227,8 @@ type walkEntriesState[T any] struct {
 	stopped     atomic.Bool
 }
 
-func readWalkDirEntries(abs string) []os.DirEntry {
-	f, err := os.Open(abs)
+func (s *sandbox) readWalkDirEntries(abs string) []os.DirEntry {
+	f, err := s.openDirReadOnly(abs)
 	if err != nil {
 		return nil
 	}
@@ -305,7 +305,7 @@ func (w *walkEntriesState[T]) scanDir(dir walkDirTask, localOut *[]T, childDirs 
 	if w.shouldStop() {
 		return
 	}
-	entries := readWalkDirEntries(dir.abs)
+	entries := w.s.readWalkDirEntries(dir.abs)
 	if len(entries) == 0 {
 		return
 	}

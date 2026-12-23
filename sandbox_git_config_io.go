@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"code-mode-mcp/internal/safepath"
 )
@@ -59,7 +58,7 @@ func resolveContainedGitConfigPath(path, canonicalBoundary string, fp *gitValida
 	return resolved, nil
 }
 
-func openContainedRegularGitConfigFile(path, resolved string, maxFileBytes int64, fp *gitValidationFingerprint) (*os.File, os.FileInfo, error) {
+func openContainedRegularGitConfigFile(path, resolved, canonicalBoundary string, maxFileBytes int64, fp *gitValidationFingerprint) (*os.File, os.FileInfo, error) {
 	linfo, err := os.Lstat(resolved)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -75,7 +74,15 @@ func openContainedRegularGitConfigFile(path, resolved string, maxFileBytes int64
 		return nil, nil, fmt.Errorf("git config file %q exceeds size limit (%d bytes)", path, maxFileBytes)
 	}
 
-	f, err := os.OpenFile(resolved, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	var (
+		f     *os.File
+		finfo os.FileInfo
+	)
+	if canonicalBoundary != "" {
+		f, finfo, err = safepath.OpenRegularFileReadOnlyContained(canonicalBoundary, resolved)
+	} else {
+		f, finfo, err = safepath.OpenRegularFileReadOnly(resolved)
+	}
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			fp.recordAbsent(resolved)
@@ -83,17 +90,11 @@ func openContainedRegularGitConfigFile(path, resolved string, maxFileBytes int64
 		}
 		return nil, nil, fmt.Errorf("failed to open git config path %q: %w", path, err)
 	}
-
-	finfo, err := f.Stat()
-	if err != nil {
-		f.Close()
-		return nil, nil, fmt.Errorf("failed to stat open git config file %q: %w", path, err)
+	if maxFileBytes > 0 && finfo.Size() > maxFileBytes {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("git config file %q exceeds size limit (%d bytes)", path, maxFileBytes)
 	}
-	if !finfo.Mode().IsRegular() {
-		f.Close()
-		return nil, nil, fmt.Errorf("git config path %q is not a regular file", path)
-	}
-	return f, linfo, nil
+	return f, finfo, nil
 }
 
 func readBoundedGitConfigStream(ctx context.Context, r io.Reader, path string, maxFileBytes int64, remainingTotal *int64) ([]byte, error) {
@@ -149,7 +150,7 @@ func readBoundedGitConfigFileWithFingerprint(ctx context.Context, path, canonica
 	if err != nil {
 		return nil, err
 	}
-	f, linfo, err := openContainedRegularGitConfigFile(path, resolved, maxFileBytes, fp)
+	f, linfo, err := openContainedRegularGitConfigFile(path, resolved, canonicalBoundary, maxFileBytes, fp)
 	if err != nil {
 		return nil, err
 	}

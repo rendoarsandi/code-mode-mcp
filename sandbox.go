@@ -621,16 +621,13 @@ func runCodeExec(req ExecRequest) ExecResult {
 
 	vm, scratch, holder := prepareExecSessionVM(sess, configuredRoot, absRoot)
 
-	var pinnedRoot *safepath.Root
-	if !req.ReadOnly {
-		pinnedRoot, err = safepath.OpenRoot(absRoot)
-		if err != nil {
-			res := ExecResult{SessionId: cfg.sessionID, DurationMs: time.Since(start).Milliseconds(), Error: fmt.Sprintf("invalid cwd: %v", err), maxOut: cfg.maxOut, resolvedCwd: absRoot}
-			writeAuditRecord(req, cfg, nil, res)
-			return res
-		}
-		defer func() { _ = pinnedRoot.Close() }()
+	pinnedRoot, err := safepath.OpenRoot(absRoot)
+	if err != nil {
+		res := ExecResult{SessionId: cfg.sessionID, DurationMs: time.Since(start).Milliseconds(), Error: fmt.Sprintf("invalid cwd: %v", err), maxOut: cfg.maxOut, resolvedCwd: absRoot}
+		writeAuditRecord(req, cfg, nil, res)
+		return res
 	}
+	defer func() { _ = pinnedRoot.Close() }()
 
 	sb := newExecSandbox(req, cfg, absRoot, configuredRoot, pinnedRoot, ctx, scratch, sess)
 	defer sb.cleanupTmpDir()

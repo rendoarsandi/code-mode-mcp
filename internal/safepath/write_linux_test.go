@@ -5,6 +5,7 @@ package safepath
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -385,6 +386,311 @@ func TestOpenat2FallbackLatchAndErrorHandling(t *testing.T) {
 		}
 		if err := root.RemoveFile(nested); !errors.Is(err, syscall.EXDEV) {
 			t.Fatalf("RemoveFile(EXDEV) err = %v, want syscall.EXDEV", err)
+		}
+		if openat2Disabled.Load() {
+			t.Fatalf("EXDEV must not latch openat2Disabled")
+		}
+	})
+}
+
+func TestRootOpenReadOnlyAndDirFastPathAndFallback(t *testing.T) {
+	for _, disableOpenat2 := range []bool{false, true} {
+		modeName := "openat2_enabled"
+		if disableOpenat2 {
+			modeName = "openat2_disabled_fallback"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			prevDisabled := openat2Disabled.Swap(disableOpenat2)
+			t.Cleanup(func() { openat2Disabled.Store(prevDisabled) })
+
+			base := t.TempDir()
+			wsDir := filepath.Join(base, "ws")
+			outsideDir := filepath.Join(base, "outside")
+			nestedDir := filepath.Join(wsDir, "d1", "d2")
+			for _, d := range []string{nestedDir, outsideDir} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			realWS, err := filepath.EvalSymlinks(wsDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			outsideFile := filepath.Join(outsideDir, "secret.txt")
+			if err := os.WriteFile(outsideFile, []byte("OUTSIDE_SECRET"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			rootFile := filepath.Join(realWS, "root.txt")
+			if err := os.WriteFile(rootFile, []byte("root-content"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			nestedFile := filepath.Join(realWS, "d1", "d2", "nested.txt")
+			if err := os.WriteFile(nestedFile, []byte("nested-content"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			leafLink := filepath.Join(realWS, "d1", "d2", "leaf_link.txt")
+			if err := os.Symlink(outsideFile, leafLink); err != nil {
+				t.Fatal(err)
+			}
+			dirLink := filepath.Join(realWS, "d1", "escape_dir")
+			if err := os.Symlink(outsideDir, dirLink); err != nil {
+				t.Fatal(err)
+			}
+			fifoPath := filepath.Join(realWS, "d1", "pipe.fifo")
+			if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+				t.Fatalf("mkfifo: %v", err)
+			}
+
+			root, err := OpenRoot(realWS)
+			if err != nil {
+				t.Fatalf("OpenRoot: %v", err)
+			}
+			defer root.Close()
+
+			// 1. Regular files (root and nested) via OpenRegularFileReadOnly and OpenRegularFileRaw.
+			for _, tc := range []struct {
+				path string
+				want string
+			}{
+				{rootFile, "root-content"},
+				{nestedFile, "nested-content"},
+			} {
+				f, info, err := root.OpenRegularFileReadOnly(tc.path)
+				if err != nil {
+					t.Fatalf("OpenRegularFileReadOnly(%q): %v", tc.path, err)
+				}
+				got, err := io.ReadAll(f)
+				_ = f.Close()
+				if err != nil || string(got) != tc.want || info.Size() != int64(len(tc.want)) {
+					t.Fatalf("OpenRegularFileReadOnly(%q) got=%q size=%d err=%v", tc.path, string(got), info.Size(), err)
+				}
+
+				rf, err := root.OpenRegularFileRaw(tc.path)
+				if err != nil {
+					t.Fatalf("OpenRegularFileRaw(%q): %v", tc.path, err)
+				}
+				gotRaw, err := io.ReadAll(rf)
+				_ = rf.Close()
+				if err != nil || string(gotRaw) != tc.want || rf.Size() != int64(len(tc.want)) {
+					t.Fatalf("OpenRegularFileRaw(%q) got=%q size=%d err=%v", tc.path, string(gotRaw), rf.Size(), err)
+				}
+			}
+
+			// 2. OpenDirReadOnly on root itself and nested directory.
+			for _, dirPath := range []string{realWS, filepath.Join(realWS, "d1", "d2")} {
+				df, err := root.OpenDirReadOnly(dirPath)
+				if err != nil {
+					t.Fatalf("OpenDirReadOnly(%q): %v", dirPath, err)
+				}
+				entries, err := df.ReadDir(-1)
+				_ = df.Close()
+				if err != nil || len(entries) == 0 {
+					t.Fatalf("OpenDirReadOnly(%q) ReadDir len=%d err=%v", dirPath, len(entries), err)
+				}
+			}
+
+			// 3. Leaf symlink rejection.
+			if f, _, err := root.OpenRegularFileReadOnly(leafLink); err == nil {
+				_ = f.Close()
+				t.Fatalf("OpenRegularFileReadOnly(leafLink) unexpectedly succeeded")
+			} else if !errors.Is(err, syscall.ELOOP) {
+				t.Fatalf("OpenRegularFileReadOnly(leafLink) err=%v, want ELOOP", err)
+			}
+			if rf, err := root.OpenRegularFileRaw(leafLink); err == nil {
+				_ = rf.Close()
+				t.Fatalf("OpenRegularFileRaw(leafLink) unexpectedly succeeded")
+			} else if !errors.Is(err, syscall.ELOOP) {
+				t.Fatalf("OpenRegularFileRaw(leafLink) err=%v, want ELOOP", err)
+			}
+
+			// 4. Intermediate directory symlink rejection (file read, raw read, dir open).
+			viaDirLink := filepath.Join(dirLink, "secret.txt")
+			if f, _, err := root.OpenRegularFileReadOnly(viaDirLink); err == nil {
+				_ = f.Close()
+				t.Fatalf("OpenRegularFileReadOnly(viaDirLink) unexpectedly succeeded")
+			}
+			if rf, err := root.OpenRegularFileRaw(viaDirLink); err == nil {
+				_ = rf.Close()
+				t.Fatalf("OpenRegularFileRaw(viaDirLink) unexpectedly succeeded")
+			}
+			if df, err := root.OpenDirReadOnly(dirLink); err == nil {
+				_ = df.Close()
+				t.Fatalf("OpenDirReadOnly(dirLink) unexpectedly succeeded")
+			}
+
+			// 5. FIFO rejection without blocking.
+			start := time.Now()
+			if f, _, err := root.OpenRegularFileReadOnly(fifoPath); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+				if f != nil {
+					_ = f.Close()
+				}
+				t.Fatalf("OpenRegularFileReadOnly(fifo) err=%v, want not a regular file", err)
+			}
+			if rf, err := root.OpenRegularFileRaw(fifoPath); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+				if rf != nil {
+					_ = rf.Close()
+				}
+				t.Fatalf("OpenRegularFileRaw(fifo) err=%v, want not a regular file", err)
+			}
+			if time.Since(start) > 500*time.Millisecond {
+				t.Fatalf("FIFO read open blocked")
+			}
+
+			// 6. Directory target rejected by file opens; regular file rejected by dir open.
+			if f, _, err := root.OpenRegularFileReadOnly(realWS); err == nil || !strings.Contains(err.Error(), "is a directory") {
+				if f != nil {
+					_ = f.Close()
+				}
+				t.Fatalf("OpenRegularFileReadOnly(root) err=%v, want is a directory", err)
+			}
+			if rf, err := root.OpenRegularFileRaw(filepath.Join(realWS, "d1")); err == nil || !strings.Contains(err.Error(), "is a directory") {
+				if rf != nil {
+					_ = rf.Close()
+				}
+				t.Fatalf("OpenRegularFileRaw(dir) err=%v, want is a directory", err)
+			}
+			if df, err := root.OpenDirReadOnly(nestedFile); err == nil {
+				_ = df.Close()
+				t.Fatalf("OpenDirReadOnly(regular file) unexpectedly succeeded")
+			}
+
+			// 7. Escape path rejected; missing file returns os.ErrNotExist.
+			if f, _, err := root.OpenRegularFileReadOnly(outsideFile); err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+				if f != nil {
+					_ = f.Close()
+				}
+				t.Fatalf("OpenRegularFileReadOnly(outside) err=%v, want escape error", err)
+			}
+			if f, _, err := root.OpenRegularFileReadOnly(filepath.Join(realWS, "d1", "missing.txt")); !errors.Is(err, os.ErrNotExist) {
+				if f != nil {
+					_ = f.Close()
+				}
+				t.Fatalf("OpenRegularFileReadOnly(missing) err=%v, want os.ErrNotExist", err)
+			}
+		})
+	}
+}
+
+func TestRootOpenReadAndDirFallbackLatchAndErrors(t *testing.T) {
+	for _, latchErrno := range []syscall.Errno{syscall.ENOSYS, syscall.EPERM} {
+		t.Run("read_latches_on_"+latchErrno.Error(), func(t *testing.T) {
+			prevDisabled := openat2Disabled.Swap(false)
+			prevCall := openat2Call
+			t.Cleanup(func() {
+				openat2Disabled.Store(prevDisabled)
+				openat2Call = prevCall
+			})
+
+			var calls atomic.Int32
+			openat2Call = func(dirfd int, path string, how *openHow) (int, error) {
+				calls.Add(1)
+				return -1, latchErrno
+			}
+
+			realWS, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			nested := filepath.Join(realWS, "sub", "a.txt")
+			if err := os.MkdirAll(filepath.Dir(nested), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(nested, []byte("hello"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			root, err := OpenRoot(realWS)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+
+			f, _, err := root.OpenRegularFileReadOnly(nested)
+			if err != nil {
+				t.Fatalf("OpenRegularFileReadOnly(%v fallback): %v", latchErrno, err)
+			}
+			_ = f.Close()
+			if !openat2Disabled.Load() {
+				t.Fatalf("expected openat2Disabled latched true on %v", latchErrno)
+			}
+			wantCalls := int32(1)
+			if latchErrno == syscall.EPERM {
+				wantCalls = 2 // target call + "." probe
+			}
+			if got := calls.Load(); got != wantCalls {
+				t.Fatalf("openat2Call count = %d, want %d", got, wantCalls)
+			}
+
+			// Subsequent raw read and dir open must bypass openat2Call completely.
+			rf, err := root.OpenRegularFileRaw(nested)
+			if err != nil {
+				t.Fatalf("OpenRegularFileRaw after latch: %v", err)
+			}
+			_ = rf.Close()
+			df, err := root.OpenDirReadOnly(filepath.Dir(nested))
+			if err != nil {
+				t.Fatalf("OpenDirReadOnly after latch: %v", err)
+			}
+			_ = df.Close()
+			if got := calls.Load(); got != wantCalls {
+				t.Fatalf("openat2Call count after latch = %d, want %d", got, wantCalls)
+			}
+		})
+	}
+
+	t.Run("EAGAIN_falls_back_and_EXDEV_fails_closed", func(t *testing.T) {
+		prevDisabled := openat2Disabled.Swap(false)
+		prevCall := openat2Call
+		t.Cleanup(func() {
+			openat2Disabled.Store(prevDisabled)
+			openat2Call = prevCall
+		})
+
+		realWS, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		nested := filepath.Join(realWS, "sub", "f.txt")
+		if err := os.MkdirAll(filepath.Dir(nested), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(nested, []byte("ok"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		root, err := OpenRoot(realWS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+
+		openat2Call = func(dirfd int, path string, how *openHow) (int, error) {
+			return -1, syscall.EAGAIN
+		}
+		if rf, err := root.OpenRegularFileRaw(nested); err != nil {
+			t.Fatalf("OpenRegularFileRaw(EAGAIN fallback): %v", err)
+		} else {
+			_ = rf.Close()
+		}
+		if df, err := root.OpenDirReadOnly(filepath.Dir(nested)); err != nil {
+			t.Fatalf("OpenDirReadOnly(EAGAIN fallback): %v", err)
+		} else {
+			_ = df.Close()
+		}
+		if openat2Disabled.Load() {
+			t.Fatalf("EAGAIN must not latch openat2Disabled")
+		}
+
+		openat2Call = func(dirfd int, path string, how *openHow) (int, error) {
+			return -1, syscall.EXDEV
+		}
+		if _, _, err := root.OpenRegularFileReadOnly(nested); !errors.Is(err, syscall.EXDEV) {
+			t.Fatalf("OpenRegularFileReadOnly(EXDEV) err=%v, want EXDEV", err)
+		}
+		if _, err := root.OpenRegularFileRaw(nested); !errors.Is(err, syscall.EXDEV) {
+			t.Fatalf("OpenRegularFileRaw(EXDEV) err=%v, want EXDEV", err)
+		}
+		if _, err := root.OpenDirReadOnly(filepath.Dir(nested)); !errors.Is(err, syscall.EXDEV) {
+			t.Fatalf("OpenDirReadOnly(EXDEV) err=%v, want EXDEV", err)
 		}
 		if openat2Disabled.Load() {
 			t.Fatalf("EXDEV must not latch openat2Disabled")
