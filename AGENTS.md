@@ -3,12 +3,12 @@
 ## Full Code Mode Policy
 - **Default to `code_read({ code, cwd?, maxOutputBytes?, timeoutMs?, outputId?, outputOffset? })`** for all text-file reading, repo discovery/audits, cross-file search (`fs.grep`, `fs.grepFn`, `fs.findSymbol`, `fs.callers`), large files (`fs.readSmart`, `fs.symbols`, `fs.readFn`, `fs.readFnAt`), read-only `git.*`, and `zip.*`:
   - Batch discovery and reads aggressively into **1–2 `code_read` scripts** — never issue sequential 1-file-per-turn `code_read` calls (each extra LLM step re-reads cached prompt context).
-  - Pass `cwd` on the first call (`cwd` is sticky per `sessionId` and across calls afterward). Paginate truncated outputs via `{ outputId, outputOffset }`.
+  - Pass `cwd` on the first call (`cwd` is sticky per `sessionId` and across calls afterward). Use `fs.readMany` for `<=8KB` or JS-side filtering, and split `>8KB` full reads into parallel `code_read` calls in the same turn (paginate truncated outputs via `{ outputId, outputOffset }` only when needed).
 - **Default to `code_exec({ code, cwd?, dryRun?, atomic?, diffMode?, allowShell?, maxOutputBytes?, timeoutMs? })`** for all text-file edits and file creation (`fs.edit`, `fs.editLines`, `fs.write`):
   - Batch related edits across files into a **single atomic `code_exec` call** with `diffMode: "stat"` (or `"none"`) to minimize LLM turns and avoid context bloat.
   - Avoid JS escaping retries by using `fs.editLines(path, start, end, replacement, { expectStart, expectEnd })` or array `.join("\n")` when editing blocks with backticks or nested quotes, and use `dryRun: true` before risky bulk refactors.
 - **Native tools only where Code Mode is not suitable:**
-  - Always use native `run_command` for builds, linters, test suites, dev servers, and shell commands so long-running processes run visibly/asynchronously without blocking inside an MCP call.
+  - Default to native `run_command` for builds, linters, full test suites, dev servers, and worktree git commands so long-running processes run visibly/asynchronously without blocking inside an MCP call; scope `code_exec` `sh.run` / `sh.check` to short, filtered verification scripts or single-turn edit-and-verify loops where output stays compact.
   - Use native `read_file` only for binary/media files (images, PDFs, audio, video), MCP tool schema files, or when `code-mode` MCP is unavailable.
   - Fallback to native `edit_file` / `write_file` only when `code-mode` MCP is unavailable, the file is outside the workspace jail, or a `code_exec` edit hits escaping friction.
 
