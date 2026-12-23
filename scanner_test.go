@@ -880,6 +880,91 @@ func TestReadDiskFileBoundedInto_ReuseLargeAndFIFO(t *testing.T) {
 	}
 }
 
+func TestReadDiskFileBoundedInto_BinaryNilLedgerAndZeroQuota(t *testing.T) {
+	dir := t.TempDir()
+
+	t.Run("binary_payloads_with_nul_bytes", func(t *testing.T) {
+		sb := &sandbox{
+			root:     dir,
+			realRoot: dir,
+			ledger:   newExecLedger(),
+		}
+
+		// Small binary file (exercises readRegularForScanInto fast path with stopOnNul=false).
+		smallBin := []byte("head\x00middle\x00tail")
+		smallPath := filepath.Join(dir, "small.bin")
+		mustWriteBytes(t, smallPath, smallBin)
+		gotSmall, err := sb.readDiskFileBoundedInto(smallPath, nil, maxScanFileBytes)
+		if err != nil {
+			t.Fatalf("small binary read failed: %v", err)
+		}
+		if !bytes.Equal(gotSmall, smallBin) {
+			t.Fatalf("small binary content mismatch: got %q, want %q", gotSmall, smallBin)
+		}
+
+		// Large binary file > scanSmallFileReadMaxBytes (exercises streaming loop with stopOnNul=false).
+		largeBin := bytes.Repeat([]byte("A"), scanSmallFileReadMaxBytes+4096)
+		largeBin[16] = 0x00
+		largeBin[len(largeBin)-17] = 0x00
+		largePath := filepath.Join(dir, "large.bin")
+		mustWriteBytes(t, largePath, largeBin)
+		gotLarge, err := sb.readDiskFileBoundedInto(largePath, nil, maxScanFileBytes)
+		if err != nil {
+			t.Fatalf("large binary read failed: %v", err)
+		}
+		if !bytes.Equal(gotLarge, largeBin) {
+			t.Fatalf("large binary content mismatch: got len=%d, want len=%d", len(gotLarge), len(largeBin))
+		}
+	})
+
+	t.Run("nil_ledger_quota_rejection", func(t *testing.T) {
+		sb := &sandbox{
+			root:     dir,
+			realRoot: dir,
+		}
+
+		okPath := filepath.Join(dir, "nil_ok.txt")
+		mustWriteFile(t, okPath, "ok")
+		got, err := sb.readDiskFileBoundedInto(okPath, nil, 0)
+		if err != nil || string(got) != "ok" {
+			t.Fatalf("nil-ledger small read: got (%q, %v), want (%q, nil)", string(got), err, "ok")
+		}
+
+		overPath := filepath.Join(dir, "nil_over.bin")
+		createSparseFile(t, overPath, maxReadBytesPerExec+1)
+		if _, err := sb.readDiskFileBoundedInto(overPath, nil, 0); !errors.Is(err, errReadQuotaExceeded) {
+			t.Fatalf("nil-ledger oversized read: got %v, want errReadQuotaExceeded", err)
+		}
+	})
+
+	t.Run("empty_file_at_zero_quota", func(t *testing.T) {
+		sb := &sandbox{
+			root:     dir,
+			realRoot: dir,
+			ledger:   newExecLedger(),
+		}
+		if err := sb.ledger.recordReadBytes(maxReadBytesPerExec); err != nil {
+			t.Fatal(err)
+		}
+
+		emptyPath := filepath.Join(dir, "empty_zero.txt")
+		mustWriteFile(t, emptyPath, "")
+		got, err := sb.readDiskFileBoundedInto(emptyPath, nil, maxScanFileBytes)
+		if err != nil {
+			t.Fatalf("empty file at zero quota failed: %v", err)
+		}
+		if got == nil || len(got) != 0 {
+			t.Fatalf("empty file at zero quota: got %#v, want non-nil empty slice", got)
+		}
+
+		nonEmptyPath := filepath.Join(dir, "nonempty_zero.txt")
+		mustWriteFile(t, nonEmptyPath, "x")
+		if _, err := sb.readDiskFileBoundedInto(nonEmptyPath, nil, maxScanFileBytes); !errors.Is(err, errReadQuotaExceeded) {
+			t.Fatalf("non-empty file at zero quota: got %v, want errReadQuotaExceeded", err)
+		}
+	})
+}
+
 func TestCallersEquivalenceAndEdgeCases(t *testing.T) {
 	root := t.TempDir()
 	pkgDir := filepath.Join(root, "pkg")
