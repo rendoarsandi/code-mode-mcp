@@ -27,6 +27,7 @@ type zipEntryInfo struct {
 type zipReadOpts struct {
 	startLine    int
 	endLine      int
+	hasEnd       bool
 	hasLineSlice bool
 	maxBytes     int
 	encoding     string
@@ -38,16 +39,17 @@ func parseZipReadOpts(vm *goja.Runtime, args []goja.Value, sig string) zipReadOp
 		encoding: "utf8",
 	}
 
-	if len(args) >= 3 && !goja.IsUndefined(args[2]) && !goja.IsNull(args[2]) {
+	if len(args) >= 3 && !isJSNilOrUndefined(args[2]) {
 		arg2 := args[2]
-		if obj, ok := arg2.(*goja.Object); ok && obj.ClassName() != "RegExp" {
+		if obj, ok := arg2.(*goja.Object); ok && obj.ClassName() == "Object" {
 			o := jsOpts{obj}
-			if n, ok := o.optInt("startLine"); ok {
+			if n, ok := o.optIntStrict(vm, "startLine", sig); ok {
 				opts.startLine = n
 				opts.hasLineSlice = true
 			}
-			if n, ok := o.optInt("endLine"); ok {
+			if n, ok := o.optIntStrict(vm, "endLine", sig); ok {
 				opts.endLine = n
+				opts.hasEnd = true
 				opts.hasLineSlice = true
 			}
 			if n, ok := o.optPosInt("maxBytes"); ok {
@@ -62,12 +64,17 @@ func parseZipReadOpts(vm *goja.Runtime, args []goja.Value, sig string) zipReadOp
 				}
 			}
 		} else {
-			opts.startLine = int(arg2.ToInteger())
+			n, ok := parseStrictJSInt(arg2)
+			if !ok {
+				panic(vm.NewTypeError(fmt.Sprintf("%s: third argument must be a finite integer startLine or an options object", sig)))
+			}
+			opts.startLine = n
 			opts.hasLineSlice = true
 		}
 	}
-	if len(args) >= 4 && !goja.IsUndefined(args[3]) && !goja.IsNull(args[3]) {
-		opts.endLine = int(args[3].ToInteger())
+	if len(args) >= 4 && !isJSNilOrUndefined(args[3]) {
+		opts.endLine = requireJSInt(vm, args[3], sig, "endLine")
+		opts.hasEnd = true
 		opts.hasLineSlice = true
 	}
 	opts.maxBytes = min(opts.maxBytes, maxZipReadBytesLimit)
@@ -174,11 +181,10 @@ func zipRead(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 
 	if opts.hasLineSlice && (opts.encoding == "utf8" || opts.encoding == "utf-8") {
 		startLine := max(opts.startLine, 1)
-		hasEnd := opts.endLine > 0
-		if hasEnd && startLine > opts.endLine {
+		if opts.hasEnd && startLine > opts.endLine {
 			return vm.ToValue("")
 		}
-		lines, exceeded, err := readZipLineRange(target, sb.ctx, sb.ledger, opts.maxBytes, startLine, opts.endLine, hasEnd)
+		lines, exceeded, err := readZipLineRange(target, sb.ctx, sb.ledger, opts.maxBytes, startLine, opts.endLine, opts.hasEnd)
 		if err != nil {
 			if strings.Contains(err.Error(), "file read byte quota exceeded") {
 				panic(vm.NewGoError(err))
