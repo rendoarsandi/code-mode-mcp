@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -6649,6 +6650,103 @@ func TestToJSValueArrays(t *testing.T) {
 			v[3][1] === "q" &&
 			v[4] === 7
 		`)
+	})
+}
+
+func TestToJSArrayExportAndFormatExecResult(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "sample.go"), []byte("package sample\n\nfunc Hello() string {\n\treturn \"world\"\n}\n"), 0644); err != nil {
+		t.Fatalf("write sample.go: %v", err)
+	}
+
+	t.Run("struct_array_direct_return_exports_and_formats", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			ReadOnly: true,
+			Cwd:      dir,
+			Code:     `fs.grep("Hello")`,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		arr, ok := res.Result.([]any)
+		if !ok || len(arr) != 1 {
+			t.Fatalf("expected 1-element []any result, got %#v", res.Result)
+		}
+		if rv := reflect.ValueOf(arr[0]); rv.Kind() != reflect.Struct {
+			t.Fatalf("expected value struct after normalizeExportedResult, got %T (%v)", arr[0], rv.Kind())
+		}
+
+		formatted := formatExecResult(res)
+		wantJSON := `=> [{"file":"sample.go","line":3,"text":"func Hello() string {"}]`
+		if !strings.Contains(formatted, wantJSON) {
+			t.Fatalf("formatExecResult mismatch:\ngot:  %q\nwant substring: %q", formatted, wantJSON)
+		}
+	})
+
+	t.Run("grepMany_struct_array_direct_return", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			ReadOnly: true,
+			Cwd:      dir,
+			Code:     `fs.grepMany(["Hello"])`,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		arr, ok := res.Result.([]any)
+		if !ok || len(arr) != 1 {
+			t.Fatalf("expected 1-element []any result, got %#v", res.Result)
+		}
+		item, ok := arr[0].(grepManyResult)
+		if !ok {
+			t.Fatalf("expected grepManyResult value struct, got %T", arr[0])
+		}
+		if item.Pattern != "Hello" || item.Count != 1 || len(item.Hits) != 1 {
+			t.Fatalf("unexpected grepManyResult: %+v", item)
+		}
+		formatted := formatExecResult(res)
+		if !strings.Contains(formatted, `"pattern":"Hello"`) || !strings.Contains(formatted, `"file":"sample.go"`) {
+			t.Fatalf("unexpected formatted output: %q", formatted)
+		}
+	})
+
+	t.Run("toJSValue_string_slice_direct_return_and_mutations", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			ReadOnly: true,
+			Cwd:      dir,
+			Vars:     map[string]any{"tags": []string{"alpha", "beta", "gamma"}},
+			Code:     `vars.tags`,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		arr, ok := res.Result.([]any)
+		if !ok || len(arr) != 3 || arr[0] != "alpha" || arr[1] != "beta" || arr[2] != "gamma" {
+			t.Fatalf("expected exported string slice [alpha beta gamma], got %#v", res.Result)
+		}
+		formatted := formatExecResult(res)
+		if !strings.Contains(formatted, `=> ["alpha","beta","gamma"]`) {
+			t.Fatalf("unexpected formatted output: %q", formatted)
+		}
+
+		// Verify JS mutations (mixed types, push, length shrink/grow) preserve full Array semantics.
+		resMut := runCodeExec(ExecRequest{
+			ReadOnly: true,
+			Cwd:      dir,
+			Vars:     map[string]any{"tags": []string{"a", "b"}},
+			Code: `
+				vars.tags[1] = 42;
+				vars.tags.push("c");
+				vars.tags.length = 4;
+				vars.tags;
+			`,
+		})
+		if resMut.Error != "" {
+			t.Fatalf("unexpected mutation error: %s", resMut.Error)
+		}
+		formattedMut := formatExecResult(resMut)
+		if !strings.Contains(formattedMut, `=> ["a",42,"c",null]`) {
+			t.Fatalf("unexpected mutated formatted output: %q", formattedMut)
+		}
 	})
 }
 

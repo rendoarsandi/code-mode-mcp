@@ -1,8 +1,12 @@
 package main
 
 import (
+	"reflect"
+
 	"github.com/dop251/goja"
 )
+
+var mainExportPkgPath = reflect.TypeFor[lazyEditResult]().PkgPath()
 
 // lazyEditResult backs the JS object returned by fs.edit and fs.editLines so that
 // scripts ignoring res.diff pay zero diff-formatting cost while reading res.diff
@@ -87,6 +91,8 @@ func normalizeExportedResult(v any, depth int) any {
 	switch x := v.(type) {
 	case *lazyEditResult:
 		return x.toMap()
+	case jsExportableSlice:
+		return x.exportSlice()
 	case map[string]any:
 		for k, val := range x {
 			if norm := normalizeExportedResult(val, depth+1); norm != nil {
@@ -102,6 +108,12 @@ func normalizeExportedResult(v any, depth int) any {
 		}
 		return x
 	default:
+		if rv := reflect.ValueOf(v); rv.Kind() == reflect.Ptr && !rv.IsNil() {
+			elem := rv.Elem()
+			if elem.Kind() == reflect.Struct && elem.Type().PkgPath() == mainExportPkgPath {
+				return elem.Interface()
+			}
+		}
 		return v
 	}
 }

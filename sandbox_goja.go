@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -224,17 +226,183 @@ func parseRegexArg(vm *goja.Runtime, arg0 goja.Value, fnSig string) (string, *re
 	return rawPattern, re
 }
 
+type jsStringKeys []string
+
+func (k jsStringKeys) Get(string) goja.Value      { return nil }
+func (k jsStringKeys) Set(string, goja.Value) bool { return false }
+func (k jsStringKeys) Has(string) bool            { return false }
+func (k jsStringKeys) Delete(string) bool         { return false }
+func (k jsStringKeys) Keys() []string             { return k }
+
+// newJSStringArray constructs a standard Goja Array populated with strs without
+// intermediate []any boxing or per-element runtime.convTstring allocations by
+// delegating to Goja's built-in Object.keys on a DynamicObject whose Keys()
+// returns strs directly (Goja calls newStringValue + newArrayValues internally).
+func newJSStringArray(vm *goja.Runtime, strs []string) *goja.Object {
+	if objCtor, ok := vm.Get("Object").(*goja.Object); ok && objCtor != nil {
+		if keysFn, ok := goja.AssertFunction(objCtor.Get("keys")); ok {
+			if res, err := keysFn(objCtor, vm.NewDynamicObject(jsStringKeys(strs))); err == nil {
+				if arr, ok := res.(*goja.Object); ok && arr != nil && arr.ClassName() == "Array" {
+					if lenVal := arr.Get("length"); lenVal != nil && lenVal.ToInteger() == int64(len(strs)) {
+						return arr
+					}
+				}
+			}
+		}
+	}
+	// Fallback if Object.keys was overridden or unavailable.
+	vals := make([]any, len(strs))
+	for i, s := range strs {
+		vals[i] = s
+	}
+	return vm.NewArray(vals...)
+}
+
+type jsExportableSlice interface {
+	exportSlice() any
+}
+
+// jsDynamicStringArray backs a Goja Array directly with a []string without eager
+// boxing or intermediate []any allocation. Mutations lazily materialize []goja.Value
+// so arbitrary JS element assignments and length changes preserve full Array semantics.
+type jsDynamicStringArray struct {
+	vm    *goja.Runtime
+	items []string
+	vals  []goja.Value
+}
+
+func (a *jsDynamicStringArray) Len() int {
+	if a.vals != nil {
+		return len(a.vals)
+	}
+	return len(a.items)
+}
+
+func (a *jsDynamicStringArray) Get(idx int) goja.Value {
+	if idx < 0 {
+		return nil
+	}
+	if a.vals != nil {
+		if idx >= len(a.vals) {
+			return nil
+		}
+		return a.vals[idx]
+	}
+	if idx >= len(a.items) {
+		return nil
+	}
+	return a.vm.ToValue(a.items[idx])
+}
+
+func (a *jsDynamicStringArray) materialize(minLen int) {
+	n := len(a.items)
+	if minLen > n {
+		n = minLen
+	}
+	vals := make([]goja.Value, n)
+	for i, s := range a.items {
+		vals[i] = a.vm.ToValue(s)
+	}
+	a.vals = vals
+	a.items = nil
+}
+
+func (a *jsDynamicStringArray) Set(idx int, val goja.Value) bool {
+	if idx < 0 {
+		return false
+	}
+	if a.vals == nil {
+		a.materialize(idx + 1)
+	} else if idx >= len(a.vals) {
+		grown := make([]goja.Value, idx+1)
+		copy(grown, a.vals)
+		a.vals = grown
+	}
+	a.vals[idx] = val
+	return true
+}
+
+func (a *jsDynamicStringArray) SetLen(n int) bool {
+	if n < 0 {
+		return false
+	}
+	if a.vals == nil {
+		if n <= len(a.items) {
+			a.items = a.items[:n]
+			return true
+		}
+		a.materialize(n)
+		return true
+	}
+	if n <= len(a.vals) {
+		clear(a.vals[n:])
+		a.vals = a.vals[:n]
+		return true
+	}
+	grown := make([]goja.Value, n)
+	copy(grown, a.vals)
+	a.vals = grown
+	return true
+}
+
+func (a *jsDynamicStringArray) exportSlice() any {
+	if a.vals == nil {
+		out := make([]any, len(a.items))
+		for i, s := range a.items {
+			out[i] = s
+		}
+		return out
+	}
+	out := make([]any, len(a.vals))
+	for i, v := range a.vals {
+		if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
+			out[i] = nil
+		} else {
+			out[i] = normalizeExportedResult(v.Export(), 0)
+		}
+	}
+	return out
+}
+
+func (a *jsDynamicStringArray) MarshalJSON() ([]byte, error) {
+	if a.vals == nil {
+		return json.Marshal(a.items)
+	}
+	return json.Marshal(a.exportSlice())
+}
+
 func toJSArrayWithProps[T any](vm *goja.Runtime, items []T, props map[string]any) goja.Value {
-	var arr *goja.Object
-	if len(items) == 0 {
-		arr = vm.NewArray()
+	n := len(items)
+	if n == 0 {
+		arr := vm.NewArray()
+		for k, v := range props {
+			_ = arr.DefineDataProperty(k, vm.ToValue(v), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
+		}
+		return arr
+	}
+
+	if strs, ok := any(items).([]string); ok {
+		if len(props) == 0 {
+			return vm.NewDynamicArray(&jsDynamicStringArray{vm: vm, items: strs})
+		}
+		arr := newJSStringArray(vm, strs)
+		for k, v := range props {
+			_ = arr.DefineDataProperty(k, vm.ToValue(v), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
+		}
+		return arr
+	}
+
+	vals := make([]any, n)
+	if reflect.TypeFor[T]().Kind() == reflect.Struct {
+		for i := range items {
+			vals[i] = &items[i]
+		}
 	} else {
-		vals := make([]any, len(items))
 		for i, item := range items {
 			vals[i] = item
 		}
-		arr = vm.NewArray(vals...)
 	}
+	arr := vm.NewArray(vals...)
 	for k, v := range props {
 		_ = arr.DefineDataProperty(k, vm.ToValue(v), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
 	}
@@ -270,11 +438,7 @@ func toJSValue(vm *goja.Runtime, v any) goja.Value {
 		if len(x) == 0 {
 			return vm.NewArray()
 		}
-		vals := make([]any, len(x))
-		for i, item := range x {
-			vals[i] = item
-		}
-		return vm.NewArray(vals...)
+		return vm.NewDynamicArray(&jsDynamicStringArray{vm: vm, items: x})
 	default:
 		return vm.ToValue(v)
 	}
