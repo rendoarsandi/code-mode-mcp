@@ -23,9 +23,9 @@ func buildGitAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 			staged := false
 			maxLines := 0
 			var paths []string
-			if len(call.Arguments) > 0 && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
+			if len(call.Arguments) > 0 && !isJSNullish(call.Arguments[0]) {
 				arg0 := call.Arguments[0]
-				if obj, ok := arg0.(*goja.Object); ok && obj.ClassName() != "RegExp" {
+				if obj, ok := isJSPlainObject(arg0); ok {
 					o := jsOpts{obj}
 					if b, ok := o.optBool("stat"); ok {
 						statOnly = b
@@ -39,8 +39,10 @@ func buildGitAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
 						maxLines = v
 					}
 					paths = extractGitPathsOpt(vm, sb.ctx, o, "git.diff")
+				} else if b, ok := asJSBool(arg0); ok {
+					statOnly = b
 				} else {
-					statOnly = arg0.ToBoolean()
+					panic(vm.NewTypeError(`git.diff(statOrOpts?) expects a boolean or options object (e.g. git.diff({ path: "src/main.go" }) or git.diff(true))`))
 				}
 			}
 			args := []string{"diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"}
@@ -74,54 +76,45 @@ func gitLog(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	maxLines := 0
 	var paths []string
 
-	if len(call.Arguments) > 0 && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
+	if len(call.Arguments) > 0 && !isJSNullish(call.Arguments[0]) {
 		arg0 := call.Arguments[0]
-		if obj, ok := arg0.(*goja.Object); ok {
-			if obj.ClassName() != "RegExp" {
-				o := jsOpts{obj}
-				if v, ok := o.optPosInt("n"); ok {
-					n = v
-				}
-				if b, ok := o.optBool("stat"); ok {
-					stat = b
-				}
-				if b, ok := o.optBool("patch"); ok {
-					patch = b
-				}
-				if b, ok := o.optBool("oneline"); ok {
-					onelineSet = true
-					oneline = b
-				}
-				if s, ok := o.optString("rev"); ok {
-					rev = strings.TrimSpace(s)
-				} else if s, ok := o.optString("ref"); ok {
-					rev = strings.TrimSpace(s)
-				}
-				if s, ok := o.optString("grep"); ok {
-					grepPat = s
-				}
-				if s, ok := o.optString("author"); ok {
-					author = s
-				}
-				if s, ok := o.optString("since"); ok {
-					since = s
-				}
-				if v, ok := o.optPosInt("maxLines"); ok {
-					maxLines = v
-				}
-				paths = extractGitPathsOpt(vm, sb.ctx, o, "git.log")
-			} else {
-				panic(vm.NewTypeError("git.log(optsOrN?) expects an options object or positive integer"))
+		if obj, ok := isJSPlainObject(arg0); ok {
+			o := jsOpts{obj}
+			if v, ok := o.optPosInt("n"); ok {
+				n = v
 			}
+			if b, ok := o.optBool("stat"); ok {
+				stat = b
+			}
+			if b, ok := o.optBool("patch"); ok {
+				patch = b
+			}
+			if b, ok := o.optBool("oneline"); ok {
+				onelineSet = true
+				oneline = b
+			}
+			if s, ok := o.optString("rev"); ok {
+				rev = strings.TrimSpace(s)
+			} else if s, ok := o.optString("ref"); ok {
+				rev = strings.TrimSpace(s)
+			}
+			if s, ok := o.optString("grep"); ok {
+				grepPat = s
+			}
+			if s, ok := o.optString("author"); ok {
+				author = s
+			}
+			if s, ok := o.optString("since"); ok {
+				since = s
+			}
+			if v, ok := o.optPosInt("maxLines"); ok {
+				maxLines = v
+			}
+			paths = extractGitPathsOpt(vm, sb.ctx, o, "git.log")
+		} else if v, ok := asJSPositiveInt(arg0); ok {
+			n = v
 		} else {
-			switch arg0.Export().(type) {
-			case int64, float64, int:
-				if v := int(arg0.ToInteger()); v > 0 {
-					n = v
-				}
-			default:
-				panic(vm.NewTypeError("git.log(optsOrN?) expects an options object or positive integer"))
-			}
+			panic(vm.NewTypeError("git.log(optsOrN?) expects an options object or positive integer"))
 		}
 	}
 	n = min(max(n, 1), 500)
@@ -158,43 +151,70 @@ func gitLog(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 }
 
 func gitShow(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
+	const sig = "git.show(rev?, opts?)"
 	rev := "HEAD"
 	stat := false
 	patchSet := false
 	patch := false
 	maxLines := 0
 	var paths []string
-	var optsVal goja.Value
+	var optsObj *goja.Object
 
-	if len(call.Arguments) >= 1 && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
+	if len(call.Arguments) >= 1 && !isJSNullish(call.Arguments[0]) {
 		arg0 := call.Arguments[0]
-		if obj, ok := arg0.(*goja.Object); ok && obj.ClassName() != "RegExp" {
-			optsVal = arg0
-		} else {
-			r := strings.TrimSpace(arg0.String())
-			if r != "" {
+		if obj, ok := isJSPlainObject(arg0); ok {
+			optsObj = obj
+		} else if s, ok := asJSString(arg0); ok {
+			if r := strings.TrimSpace(s); r != "" {
 				rev = r
 			}
-			if len(call.Arguments) >= 2 && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
-				optsVal = call.Arguments[1]
+			if len(call.Arguments) >= 2 && !isJSNullish(call.Arguments[1]) {
+				obj, ok := isJSPlainObject(call.Arguments[1])
+				if !ok {
+					panic(vm.NewTypeError(sig + ": second argument must be an options object"))
+				}
+				optsObj = obj
 			}
+		} else {
+			panic(vm.NewTypeError(sig + ": first argument must be a revision string or options object"))
 		}
+	} else if len(call.Arguments) >= 2 && !isJSNullish(call.Arguments[1]) {
+		obj, ok := isJSPlainObject(call.Arguments[1])
+		if !ok {
+			panic(vm.NewTypeError(sig + ": second argument must be an options object"))
+		}
+		optsObj = obj
 	}
-	if optsVal != nil {
-		if obj, ok := optsVal.(*goja.Object); ok && obj.ClassName() != "RegExp" {
-			o := jsOpts{obj}
-			if b, ok := o.optBool("stat"); ok {
-				stat = b
+	if optsObj != nil {
+		o := jsOpts{optsObj}
+		if rv, ok := o.get("rev"); ok {
+			s, ok := asJSString(rv)
+			if !ok {
+				panic(vm.NewTypeError(sig + ": rev option must be a string"))
 			}
-			if b, ok := o.optBool("patch"); ok {
-				patchSet = true
-				patch = b
+			if r := strings.TrimSpace(s); r != "" {
+				rev = r
 			}
-			if v, ok := o.optPosInt("maxLines"); ok {
-				maxLines = v
+		} else if rv, ok := o.get("ref"); ok {
+			s, ok := asJSString(rv)
+			if !ok {
+				panic(vm.NewTypeError(sig + ": ref option must be a string"))
 			}
-			paths = extractGitPathsOpt(vm, sb.ctx, o, "git.show")
+			if r := strings.TrimSpace(s); r != "" {
+				rev = r
+			}
 		}
+		if b, ok := o.optBool("stat"); ok {
+			stat = b
+		}
+		if b, ok := o.optBool("patch"); ok {
+			patchSet = true
+			patch = b
+		}
+		if v, ok := o.optPosInt("maxLines"); ok {
+			maxLines = v
+		}
+		paths = extractGitPathsOpt(vm, sb.ctx, o, "git.show")
 	}
 
 	if err := validateGitRef(rev, "git.show"); err != nil {

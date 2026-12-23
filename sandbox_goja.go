@@ -169,6 +169,109 @@ func extractJSStringArray(vm *goja.Runtime, ctx context.Context, obj *goja.Objec
 	return out
 }
 
+func isJSNullish(v goja.Value) bool {
+	return v == nil || goja.IsUndefined(v) || goja.IsNull(v)
+}
+
+func isJSArray(v goja.Value) (*goja.Object, bool) {
+	if isJSNullish(v) {
+		return nil, false
+	}
+	obj, ok := v.(*goja.Object)
+	if !ok || obj.ClassName() != "Array" {
+		return nil, false
+	}
+	return obj, true
+}
+
+func isJSPlainObject(v goja.Value) (*goja.Object, bool) {
+	if isJSNullish(v) {
+		return nil, false
+	}
+	obj, ok := v.(*goja.Object)
+	if !ok {
+		return nil, false
+	}
+	switch obj.ClassName() {
+	case "Array", "RegExp", "Function":
+		return nil, false
+	}
+	return obj, true
+}
+
+func asJSString(v goja.Value) (string, bool) {
+	if isJSNullish(v) {
+		return "", false
+	}
+	if _, isObj := v.(*goja.Object); isObj {
+		return "", false
+	}
+	s, ok := v.Export().(string)
+	return s, ok
+}
+
+func asJSBool(v goja.Value) (bool, bool) {
+	if isJSNullish(v) {
+		return false, false
+	}
+	if _, isObj := v.(*goja.Object); isObj {
+		return false, false
+	}
+	b, ok := v.Export().(bool)
+	return b, ok
+}
+
+func asJSPositiveInt(v goja.Value) (int, bool) {
+	if isJSNullish(v) {
+		return 0, false
+	}
+	if _, isObj := v.(*goja.Object); isObj {
+		return 0, false
+	}
+	switch n := v.Export().(type) {
+	case int64:
+		if n > 0 {
+			return int(n), true
+		}
+	case int:
+		if n > 0 {
+			return n, true
+		}
+	case float64:
+		if !math.IsNaN(n) && !math.IsInf(n, 0) && n > 0 && math.Trunc(n) == n {
+			return int(n), true
+		}
+	}
+	return 0, false
+}
+
+func requireJSArray(vm *goja.Runtime, v goja.Value, fnSig string) *goja.Object {
+	arrObj, ok := isJSArray(v)
+	if !ok {
+		panic(vm.NewTypeError(fnSig + ": first argument must be an array"))
+	}
+	return arrObj
+}
+
+func requireJSStringArray(vm *goja.Runtime, ctx context.Context, v goja.Value, fnSig string) []string {
+	arrObj, ok := isJSArray(v)
+	if !ok {
+		panic(vm.NewTypeError(fnSig + ": first argument must be an array of strings"))
+	}
+	n := jsArrayLength(vm, arrObj, maxJSArrayLen, fnSig)
+	out := make([]string, 0, boundedSliceCap(n))
+	for i := range n {
+		checkJSLoopCtx(vm, ctx, i)
+		item := arrObj.Get(strconv.Itoa(i))
+		s, ok := asJSString(item)
+		if !ok {
+			panic(vm.NewTypeError(fmt.Sprintf("%s: item at index %d must be a string", fnSig, i)))
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
 func extractStringSlice(vm *goja.Runtime, ctx context.Context, v goja.Value, fnSig string) []string {
 	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
 		return nil

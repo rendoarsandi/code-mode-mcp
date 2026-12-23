@@ -64,19 +64,24 @@ type searchCallOpts struct {
 	ignore      []string
 }
 
-func readSearchGlobProp(o jsOpts) (string, bool) {
-	v, ok := o.get("glob")
+func readSearchGlobProp(vm *goja.Runtime, o jsOpts, sig string) (string, bool) {
+	key := "glob"
+	v, ok := o.get(key)
 	if !ok {
-		v, ok = o.get("pattern")
+		key = "pattern"
+		v, ok = o.get(key)
 	}
 	if !ok {
 		return "", false
 	}
-	if _, isObj := v.(*goja.Object); isObj {
-		return "", false
+	if _, isArr := isJSArray(v); isArr {
+		panic(vm.NewTypeError(fmt.Sprintf(`%s: %s option must be a glob string, not an array (use brace syntax like "{*.go,*.ts}")`, sig, key)))
 	}
-	s, ok := v.Export().(string)
-	if !ok || s == "" {
+	s, ok := asJSString(v)
+	if !ok {
+		panic(vm.NewTypeError(fmt.Sprintf("%s: %s option must be a string", sig, key)))
+	}
+	if s == "" {
 		return "", false
 	}
 	return s, true
@@ -84,7 +89,7 @@ func readSearchGlobProp(o jsOpts) (string, bool) {
 
 func applySearchOptsObject(vm *goja.Runtime, ctx context.Context, obj *goja.Object, sig string, maxKeys []string, res *searchCallOpts) {
 	o := jsOpts{obj}
-	if s, ok := readSearchGlobProp(o); ok {
+	if s, ok := readSearchGlobProp(vm, o, sig); ok {
 		res.globPat = s
 		res.hasGlobArg = true
 	}
@@ -106,36 +111,37 @@ func applySearchOptsObject(vm *goja.Runtime, ctx context.Context, obj *goja.Obje
 }
 
 func applySearchSecondArg(vm *goja.Runtime, ctx context.Context, arg1 goja.Value, sig string, maxKeys []string, res *searchCallOpts) {
-	if obj, ok := arg1.(*goja.Object); ok {
-		if obj.ClassName() == "RegExp" {
-			panic(vm.NewTypeError(sig + ": second argument must be a glob string, options object, or max count"))
-		}
+	if _, isArr := isJSArray(arg1); isArr {
+		panic(vm.NewTypeError(sig + `: second argument must be a glob string, options object, or positive integer, not an array (use brace syntax like "{*.go,*.ts}")`))
+	}
+	if obj, ok := isJSPlainObject(arg1); ok {
 		applySearchOptsObject(vm, ctx, obj, sig, maxKeys, res)
 		return
 	}
-	switch exp := arg1.Export().(type) {
-	case string:
-		if exp != "" {
-			res.globPat = exp
+	if s, ok := asJSString(arg1); ok {
+		if s != "" {
+			res.globPat = s
 			res.hasGlobArg = true
 		}
-	case int64, float64, int:
-		if n := int(arg1.ToInteger()); n > 0 {
-			res.maxCount = n
-		}
-	default:
-		panic(vm.NewTypeError(sig + ": second argument must be a glob string, options object, or max count"))
+		return
 	}
+	if n, ok := asJSPositiveInt(arg1); ok {
+		res.maxCount = n
+		return
+	}
+	panic(vm.NewTypeError(sig + ": second argument must be a glob string, options object, or positive integer"))
 }
 
 func applySearchThirdArg(vm *goja.Runtime, ctx context.Context, arg2 goja.Value, sig string, maxKeys []string, res *searchCallOpts) {
-	if obj, ok := arg2.(*goja.Object); ok {
+	if obj, ok := isJSPlainObject(arg2); ok {
 		applySearchOptsObject(vm, ctx, obj, sig, maxKeys, res)
 		return
 	}
-	if n := int(arg2.ToInteger()); n > 0 {
+	if n, ok := asJSPositiveInt(arg2); ok {
 		res.maxCount = n
+		return
 	}
+	panic(vm.NewTypeError(sig + ": third argument must be an options object or positive integer"))
 }
 
 func parseSearchCallOpts(vm *goja.Runtime, ctx context.Context, args []goja.Value, sig string, defaultMax int, maxKeys ...string) searchCallOpts {
