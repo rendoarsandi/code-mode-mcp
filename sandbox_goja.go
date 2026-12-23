@@ -54,12 +54,12 @@ func (o jsOpts) optBoolDefined(key string) (bool, bool) {
 	return v.ToBoolean(), true
 }
 
-func isJSNilOrUndefined(v goja.Value) bool {
+func isJSNullish(v goja.Value) bool {
 	return v == nil || goja.IsUndefined(v) || goja.IsNull(v)
 }
 
 func parseStrictJSInt(v goja.Value) (int, bool) {
-	if isJSNilOrUndefined(v) {
+	if isJSNullish(v) {
 		return 0, false
 	}
 	if _, ok := v.(*goja.Object); ok {
@@ -113,7 +113,7 @@ func requireJSNonNegInt(vm *goja.Runtime, v goja.Value, sig, param string) int {
 }
 
 func optJSNonNegInt(vm *goja.Runtime, v goja.Value, sig, param string) (int, bool) {
-	if isJSNilOrUndefined(v) {
+	if isJSNullish(v) {
 		return 0, false
 	}
 	return requireJSNonNegInt(vm, v, sig, param), true
@@ -144,10 +144,6 @@ func (o jsOpts) optPosInt(key string) (int, bool) {
 		return n, true
 	}
 	return 0, false
-}
-
-func isJSNullish(v goja.Value) bool {
-	return v == nil || goja.IsUndefined(v) || goja.IsNull(v)
 }
 
 func requireJSStringVal(vm *goja.Runtime, v goja.Value, fnSig, param string) string {
@@ -278,10 +274,6 @@ func extractJSStringArray(vm *goja.Runtime, ctx context.Context, obj *goja.Objec
 	return out
 }
 
-func isJSNullish(v goja.Value) bool {
-	return v == nil || goja.IsUndefined(v) || goja.IsNull(v)
-}
-
 func isJSArray(v goja.Value) (*goja.Object, bool) {
 	if isJSNullish(v) {
 		return nil, false
@@ -298,11 +290,7 @@ func isJSPlainObject(v goja.Value) (*goja.Object, bool) {
 		return nil, false
 	}
 	obj, ok := v.(*goja.Object)
-	if !ok {
-		return nil, false
-	}
-	switch obj.ClassName() {
-	case "Array", "RegExp", "Function":
+	if !ok || obj.ClassName() != "Object" {
 		return nil, false
 	}
 	return obj, true
@@ -331,25 +319,8 @@ func asJSBool(v goja.Value) (bool, bool) {
 }
 
 func asJSPositiveInt(v goja.Value) (int, bool) {
-	if isJSNullish(v) {
-		return 0, false
-	}
-	if _, isObj := v.(*goja.Object); isObj {
-		return 0, false
-	}
-	switch n := v.Export().(type) {
-	case int64:
-		if n > 0 {
-			return int(n), true
-		}
-	case int:
-		if n > 0 {
-			return n, true
-		}
-	case float64:
-		if !math.IsNaN(n) && !math.IsInf(n, 0) && n > 0 && math.Trunc(n) == n {
-			return int(n), true
-		}
+	if n, ok := parseStrictJSInt(v); ok && n > 0 {
+		return n, true
 	}
 	return 0, false
 }

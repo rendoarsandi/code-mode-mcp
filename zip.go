@@ -39,7 +39,7 @@ func parseZipReadOpts(vm *goja.Runtime, args []goja.Value, sig string) zipReadOp
 		encoding: "utf8",
 	}
 
-	if len(args) >= 3 && !isJSNilOrUndefined(args[2]) {
+	if len(args) >= 3 && !isJSNullish(args[2]) {
 		arg2 := args[2]
 		if obj, ok := arg2.(*goja.Object); ok && obj.ClassName() == "Object" {
 			o := jsOpts{obj}
@@ -72,7 +72,7 @@ func parseZipReadOpts(vm *goja.Runtime, args []goja.Value, sig string) zipReadOp
 			opts.hasLineSlice = true
 		}
 	}
-	if len(args) >= 4 && !isJSNilOrUndefined(args[3]) {
+	if len(args) >= 4 && !isJSNullish(args[3]) {
 		opts.endLine = requireJSInt(vm, args[3], sig, "endLine")
 		opts.hasEnd = true
 		opts.hasLineSlice = true

@@ -218,6 +218,9 @@ func TestStrictGojaSearchGlobAndBatchArgs(t *testing.T) {
 		{"fs.glob regexp arg1", `fs.glob("*.go", /bad/)`, "fs.glob"},
 		{"fs.glob string arg1", `fs.glob("*.go", "bad")`, "fs.glob"},
 		{"fs.glob zero arg1", `fs.glob("*.go", 0)`, "fs.glob"},
+		{"fs.glob overflow float arg1", `fs.glob("*.go", 1e25)`, "fs.glob"},
+		{"fs.grep boxed String arg1", `fs.grep("foo", new String("*.go"))`, "fs.grep"},
+		{"fs.readMany Date opts", `fs.readMany(["a.go"], new Date())`, "opts must be an options object"},
 		{"fs.readMany plain object", `fs.readMany({ path: "a.go" })`, "first argument must be an array"},
 		{"fs.readMany array opts", `fs.readMany(["a.go"], [])`, "opts must be an options object"},
 		{"fs.readMany regexp opts", `fs.readMany(["a.go"], /a/)`, "opts must be an options object"},
@@ -245,7 +248,7 @@ func TestStrictGojaSearchGlobAndBatchArgs(t *testing.T) {
 		ReadOnly:   true,
 		AllowShell: &allowFalse,
 		Code: `({
-			globbed: fs.glob("{*.go,*.ts}", 10),
+			globbed: fs.glob("{*.go,*.ts}", 10).length,
 			grepped: fs.grep("foo", "{*.go,*.ts}", { maxHits: 10 }).length,
 			readMany: fs.readMany(["a.go"], { numbered: true }).length,
 			grepMany: fs.grepMany(["foo"], "{*.go,*.ts}").length,
@@ -255,7 +258,7 @@ func TestStrictGojaSearchGlobAndBatchArgs(t *testing.T) {
 		t.Fatalf("valid search/glob/batch calls failed: %s", resValid.Error)
 	}
 	m := resValid.Result.(map[string]any)
-	if m["grepped"] != int64(2) || m["readMany"] != int64(1) || m["grepMany"] != int64(1) {
+	if m["globbed"] != int64(2) || m["grepped"] != int64(2) || m["readMany"] != int64(1) || m["grepMany"] != int64(1) {
 		t.Fatalf("unexpected valid search/glob/batch results: %#v", m)
 	}
 }

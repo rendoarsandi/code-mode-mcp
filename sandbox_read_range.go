@@ -168,8 +168,8 @@ func readFileRange(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall, sig st
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
-	hasStart := len(call.Arguments) >= 2 && !isJSNilOrUndefined(call.Arguments[1])
-	hasEnd := len(call.Arguments) >= 3 && !isJSNilOrUndefined(call.Arguments[2])
+	hasStart := len(call.Arguments) >= 2 && !isJSNullish(call.Arguments[1])
+	hasEnd := len(call.Arguments) >= 3 && !isJSNullish(call.Arguments[2])
 	if !numbered && !hasStart && !hasEnd {
 		data, err := sb.readFileBytes(abs)
 		if err != nil {

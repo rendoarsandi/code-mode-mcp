@@ -427,9 +427,9 @@ func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, c
 	encoding := "utf8"
 
 	if len(call.Arguments) >= 2 && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
-		obj, ok := call.Arguments[1].(*goja.Object)
+		obj, ok := isJSPlainObject(call.Arguments[1])
 		if !ok {
-			panic(vm.NewTypeError(sig + ": opts must be an object"))
+			panic(vm.NewTypeError(sig + ": opts must be a plain object"))
 		}
 		o := jsOpts{obj}
 		if m, ok := o.optString("method"); ok {
