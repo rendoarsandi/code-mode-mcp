@@ -85,14 +85,17 @@ func truncatedStdoutFooterReserve(maxOutClamped bool, sessionID, resolvedCwd str
 		reserve += 35 // "[result omitted: stdout truncated]\n"
 	}
 	if sessionID != "" {
-		reserve += len(sessionID)*2 + 28 // ", sessionId: %q" + " | session=%s"
+		// Account for Go %q escaping of backslashes/quotes/control chars in hint + " | session=%s".
+		reserve += len(sessionID)*4 + 28
 	}
 	if resolvedCwd != "" {
-		reserve += len(resolvedCwd) + 16 // ", cwd: %q"
+		// Account for Go %q escaping of backslashes/quotes/control chars in ", cwd: %q".
+		reserve += len(resolvedCwd)*2 + 18
 	}
 	if dryRun {
 		reserve += 14 // " | dryRun=true"
 	}
+	reserve += 48 // slack for meta suffixes such as " | rolledBack=true" and short " | edited=..."
 	return reserve
 }
 
@@ -226,7 +229,7 @@ func resultTruncationFooterMaxLen(outputID string, origLen int, hintSuffix strin
 	var qbuf [128]byte
 	quotedIDLen := len(strconv.AppendQuote(qbuf[:0], outputID))
 	origDigits := decimalLen(origLen)
-	return staticLen + origDigits*4 + 1 + len(outputID) + quotedIDLen + len(hintSuffix)
+	return staticLen + origDigits*5 + len(outputID) + quotedIDLen + len(hintSuffix)
 }
 
 func writeResultTruncationFooter(b *strings.Builder, outputID string, shown, origLen int, hintSuffix string) {

@@ -31,7 +31,7 @@ func openZipReaderWith(abs string, ledger *execLedger, openFn func(string) (*os.
 	if err != nil {
 		return nil, nil, nil, 0, 0, err
 	}
-	cdOffset, cdSize, eocdOffset, cdEntries, ok := findZipEOCD(f, info.Size())
+	cdOffset, cdSize, _, cdEntries, ok := findZipEOCD(f, info.Size())
 	if !ok {
 		_ = f.Close()
 		return nil, nil, nil, 0, 0, zip.ErrFormat

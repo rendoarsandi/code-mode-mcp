@@ -312,11 +312,12 @@ func TestCheckEditedFilesSyntaxParallelEarlyStop(t *testing.T) {
 	}
 
 	var checked atomic.Int64
-	syntaxCheckCandidateHook = func(_ string) {
+	hook := func(_ string) {
 		checked.Add(1)
 	}
+	syntaxCheckCandidateHook.Store(&hook)
 	defer func() {
-		syntaxCheckCandidateHook = nil
+		syntaxCheckCandidateHook.Store(nil)
 	}()
 
 	warnings := checkEditedFilesSyntaxParallel(candidates)

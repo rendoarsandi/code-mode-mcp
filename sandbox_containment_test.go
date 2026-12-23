@@ -1345,13 +1345,23 @@ func TestPinnedRootReadWalkZipContainment(t *testing.T) {
 		t.Fatalf("getZipArchive(%q) unexpectedly succeeded: %+v", viaDirZip, za)
 	}
 
-	// Directory walk helper must reject symlinked directory and return nil.
-	if entries := sb.readWalkDirEntries(escapeDir); len(entries) != 0 {
-		t.Fatalf("readWalkDirEntries(escapeDir) unexpectedly returned %d entries", len(entries))
+	// Directory walk helper must reject symlinked directory and yield no entries.
+	var escapeCount int
+	streamWalkDirEntries(sb, escapeDir, nil, func(_ []byte, _ walkEntryKind) bool {
+		escapeCount++
+		return true
+	})
+	if escapeCount != 0 {
+		t.Fatalf("streamWalkDirEntries(escapeDir) unexpectedly yielded %d entries", escapeCount)
 	}
 	// Legitimate workspace directory walk succeeds via pinnedRoot.
-	if entries := sb.readWalkDirEntries(filepath.Join(realWS, "sub")); len(entries) == 0 {
-		t.Fatalf("readWalkDirEntries(sub) returned no entries")
+	var subCount int
+	streamWalkDirEntries(sb, filepath.Join(realWS, "sub"), nil, func(_ []byte, _ walkEntryKind) bool {
+		subCount++
+		return true
+	})
+	if subCount == 0 {
+		t.Fatalf("streamWalkDirEntries(sub) yielded no entries")
 	}
 }
 

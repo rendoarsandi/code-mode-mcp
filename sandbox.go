@@ -246,7 +246,7 @@ func prepareExecConfig(req ExecRequest) (execConfig, *ExecResult) {
 		maxOut = defaultMaxOutByte
 	}
 	maxOutClamped := maxOut > maxOutByteLimit
-	maxOut = min(maxOut, maxOutByteLimit-maxOutFooterReserve)
+	maxOut = min(maxOut, maxOutByteLimit)
 
 	hasOutputID := strings.TrimSpace(req.OutputId) != ""
 

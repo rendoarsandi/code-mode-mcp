@@ -66,6 +66,25 @@ func TestMaxOutputBytesReservesFooterBudget(t *testing.T) {
 		}
 	}
 
+	t.Run("explicit_10000_allows_9800_untruncated", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Code:       `print("C".repeat(9800));`,
+			Cwd:        dir,
+			ReadOnly:   true,
+			MaxOutByte: 10000,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		if res.Truncated {
+			t.Fatalf("expected 9800 bytes with explicit maxOutputBytes=10000 not to be truncated")
+		}
+		formatted := formatExecResult(res)
+		if len(formatted) > maxOutByteLimit {
+			t.Fatalf("expected formatted output <= %d bytes, got %d", maxOutByteLimit, len(formatted))
+		}
+	})
+
 	t.Run("normal_under_default_cap_unchanged", func(t *testing.T) {
 		res := runCodeExec(ExecRequest{
 			Code:     `print("B".repeat(9500));`,
@@ -197,11 +216,14 @@ func TestResultTruncationFooterMaxLenMatchesActual(t *testing.T) {
 		for _, suffix := range suffixes {
 			var b strings.Builder
 			outputID := "out_0123456789abcdef0123456789abcdef"
-			writeResultTruncationFooter(&b, outputID, origLen, origLen, suffix)
-			got := resultTruncationFooterMaxLen(outputID, origLen, suffix)
-			if got != b.Len() {
-				t.Fatalf("resultTruncationFooterMaxLen(%d, %q) = %d, want exact written length %d (%q)",
-					origLen, suffix, got, b.Len(), b.String())
+			for _, shown := range []int{origLen, origLen / 2} {
+				b.Reset()
+				writeResultTruncationFooter(&b, outputID, shown, origLen, suffix)
+				got := resultTruncationFooterMaxLen(outputID, origLen, suffix)
+				if b.Len() > got {
+					t.Fatalf("resultTruncationFooterMaxLen(%d, shown=%d, %q) = %d < actual %d (%q)",
+						origLen, shown, suffix, got, b.Len(), b.String())
+				}
 			}
 		}
 	}

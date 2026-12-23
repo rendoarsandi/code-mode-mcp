@@ -24,7 +24,7 @@ const (
 
 // syntaxCheckCandidateHook is an optional test hook invoked when a worker starts
 // checking a candidate in checkEditedFilesSyntaxParallel. Nil in production.
-var syntaxCheckCandidateHook func(rel string)
+var syntaxCheckCandidateHook atomic.Pointer[func(rel string)]
 
 func isSyntaxCheckEligible(rel string, data []byte) bool {
 	if len(data) == 0 || len(data) > maxSyntaxCheckFileBytes {
@@ -360,8 +360,8 @@ func checkEditedFilesSyntaxParallel(candidates []syntaxCandidate) []string {
 	if len(candidates) == 1 || workers <= 1 {
 		var warnings []string
 		for _, c := range candidates {
-			if hook := syntaxCheckCandidateHook; hook != nil {
-				hook(c.rel)
+			if hook := syntaxCheckCandidateHook.Load(); hook != nil {
+				(*hook)(c.rel)
 			}
 			if warn := checkEditedFileSyntaxCandidate(c); warn != "" {
 				warnings = append(warnings, warn)
@@ -390,8 +390,8 @@ func checkEditedFilesSyntaxParallel(candidates []syntaxCandidate) []string {
 					return
 				}
 				c := candidates[idx]
-				if hook := syntaxCheckCandidateHook; hook != nil {
-					hook(c.rel)
+				if hook := syntaxCheckCandidateHook.Load(); hook != nil {
+					(*hook)(c.rel)
 				}
 				if warn := checkEditedFileSyntaxCandidate(c); warn != "" {
 					results[idx] = warn
