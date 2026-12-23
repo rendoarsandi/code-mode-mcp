@@ -340,7 +340,12 @@ func formatCompactNumberedBytes(data []byte, startLine int) (string, int) {
 	if len(data) == 0 {
 		return "", 0
 	}
-	out := make([]byte, 0, len(data)+max(len(data)/4, 64))
+	estLines := countLinesBytes(data)
+	prefixEst := max(intDigits(startLine), intDigits(startLine+estLines-1)) + 1
+	if startLine < 0 {
+		prefixEst++
+	}
+	out := make([]byte, 0, len(data)+estLines*prefixEst)
 	counter := newLinePrefixCounter(startLine)
 	lineCount := 0
 	rem := data
