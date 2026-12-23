@@ -69,7 +69,7 @@ net (opt-in via -allow-fetch + -fetch-allow-hosts): fetch(url, opts?) -> {ok,sta
 sh (code_exec): $(cmd) | quote(v) | tmpFile(name,src) | tmpDir() | run(cmd,opts?) | check(cmd,optsOrRe?) | parallel(cmds,opts?) | checkAll(cmds,opts?) | spawn/jobs/wait/kill
 
 Flags & Guardrails:
-  -cwd / CODE_MODE_CWD | -default-session / CODE_MODE_DEFAULT_SESSION | -audit-log / CODE_MODE_AUDIT_LOG | -allow-fetch / -fetch-allow-hosts
+  -cwd / CODE_MODE_CWD | -workers / CODE_MODE_WORKERS | -default-session / CODE_MODE_DEFAULT_SESSION | -audit-log / CODE_MODE_AUDIT_LOG | -allow-fetch / CODE_MODE_ALLOW_FETCH | -fetch-allow-hosts / CODE_MODE_FETCH_ALLOW_HOSTS
   Sticky cwd; atomic:true default; dryRun disables shell; diffMode: auto|stat|compact|full|none; max 40 shell/64MiB read/8 jobs; timeout 15s read/90s exec (max 300s).`
 
 const serverInstructions = "Goja ES6 (no top-level await/import; always use fs.*). Use fs.grepMany(pats,globOrDir,{ignore:['**/*_test.go']}) for multi-pattern searches. Stay <=9600B per call: return objects directly (no JSON.stringify null,2), use fs.readLines(p) instead of manual numbering, use fs.readMany only for <=8KB or JS-side filtering; for >9KB of known files, issue parallel code_read calls in the SAME turn (avoid outputId paging). Batch edits atomically in code_exec (diffMode:'stat'). Use run_command for long builds/tests and worktree git. Keep final answers concise (group matches by pattern/file)."
@@ -84,7 +84,7 @@ func toolsList() []map[string]any {
 				"properties": map[string]any{
 					"code": map[string]any{
 						"type":        "string",
-						"description": "JS (omit with outputId). Return objects directly (avoid JSON.stringify null,2). print, log, out.{used,remaining,truncated}, session.{id,persistent,evalCount,vars,info}, fs.{glob,stat,read,readLines(p,s?,e?),readMany(paths,opts?)->[{path,exists,text,lines,truncated}],json,readSmart,symbols,readFn,readFnAt,grep->[{file,line,text}],grepMany(pats,glob?,opts?)->[{pattern,count,hits:[{file,line,text}]}],grepFn,findSymbol,callers}, git.{status,diff,log,show}, zip.{list,read,grep}.",
+						"description": "JS (omit with outputId). Return objects directly (avoid JSON.stringify null,2). print, log, preview, console.{log,info,warn,error,debug,tail,buffer,dropped,clear}, out.{limit,used,remaining,truncated}, session.{id,persistent,evalCount,vars,info}, fs.{glob,stat,read,readLines(p,s?,e?),readMany(paths,opts?)->[{path,exists,text,lines,truncated}],json,readSmart,symbols,readFn,readFnAt,grep->[{file,line,text}],grepMany(pats,glob?,opts?)->[{pattern,count,hits:[{file,line,text}]}],grepFn,findSymbol,callers}, git.{status,diff,log,show}, zip.{list,read,grep}, net.fetch (opt-in).",
 					},
 					"cwd":            map[string]any{"type": "string", "description": "Workspace root (sticky)."},
 					"sessionId":      map[string]any{"type": "string", "description": "Persistent VM ID."},
