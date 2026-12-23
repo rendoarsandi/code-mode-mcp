@@ -38,7 +38,7 @@ func (c *CanonicalDirCache) SeedRoot(canonicalRoot string) {
 		return
 	}
 	clean := canonicalRoot
-	if !isCleanAbsPath(clean) {
+	if !IsCleanAbsPath(clean) {
 		clean = filepath.Clean(canonicalRoot)
 		if !filepath.IsAbs(clean) {
 			return
@@ -299,14 +299,14 @@ func ResolveCanonicalPathWithCache(realRoot, target string, cache *CanonicalDirC
 		return ResolveCanonicalPath(target)
 	}
 	cleanRoot := realRoot
-	if !isCleanAbsPath(cleanRoot) {
+	if !IsCleanAbsPath(cleanRoot) {
 		cleanRoot = filepath.Clean(realRoot)
 		if !filepath.IsAbs(cleanRoot) {
 			return ResolveCanonicalPath(target)
 		}
 	}
 	cleanTarget := target
-	if !isCleanAbsPath(cleanTarget) {
+	if !IsCleanAbsPath(cleanTarget) {
 		cleanTarget = filepath.Clean(target)
 		if !filepath.IsAbs(cleanTarget) {
 			return ResolveCanonicalPath(target)
@@ -462,20 +462,15 @@ func walkCanonicalSegments(cleanRoot, target, logicalCur, canonCur string, paren
 	return canonCur, nil
 }
 
-// isCleanAbsPath reports whether p is an already-clean POSIX absolute path
-// (filepath.IsAbs(p) && filepath.Clean(p) == p) on POSIX platforms.
-func isCleanAbsPath(p string) bool {
-	if filepath.Separator != '/' || len(p) == 0 || p[0] != '/' {
+// IsCleanRelPath reports whether p is a non-empty, already-clean POSIX relative
+// path (not ".", not "..", no leading/trailing/duplicate slashes, and no "." or
+// ".." segments) on POSIX platforms without allocating.
+func IsCleanRelPath(p string) bool {
+	if filepath.Separator != '/' || len(p) == 0 || p[0] == '/' || p[len(p)-1] == '/' {
 		return false
 	}
-	if len(p) == 1 {
-		return true
-	}
-	if p[len(p)-1] == '/' {
-		return false
-	}
-	segStart := 1
-	for i := 1; i <= len(p); i++ {
+	segStart := 0
+	for i := 0; i <= len(p); i++ {
 		if i == len(p) || p[i] == '/' {
 			segLen := i - segStart
 			if segLen == 0 {
@@ -491,6 +486,19 @@ func isCleanAbsPath(p string) bool {
 		}
 	}
 	return true
+}
+
+// IsCleanAbsPath reports whether p is an already-clean POSIX absolute path
+// (filepath.IsAbs(p) && filepath.Clean(p) == p) on POSIX platforms without
+// allocating.
+func IsCleanAbsPath(p string) bool {
+	if filepath.Separator != '/' || len(p) == 0 || p[0] != '/' {
+		return false
+	}
+	if len(p) == 1 {
+		return true
+	}
+	return IsCleanRelPath(p[1:])
 }
 
 // splitCleanAbs splits a clean non-root POSIX absolute path into its parent
@@ -534,7 +542,7 @@ func joinCleanChild(dir, child string) string {
 // paths while allowing legitimate filenames starting with ".." (such as
 // "..env.local").
 func RelWithinRoot(root, target string) (string, bool) {
-	if isCleanAbsPath(root) && isCleanAbsPath(target) {
+	if IsCleanAbsPath(root) && IsCleanAbsPath(target) {
 		if target == root {
 			return ".", true
 		}

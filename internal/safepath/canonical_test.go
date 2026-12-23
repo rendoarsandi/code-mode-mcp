@@ -640,12 +640,55 @@ func TestCleanPathHelpers(t *testing.T) {
 		{"/a/..", false},
 	}
 	for _, tc := range cleanCases {
-		if got := isCleanAbsPath(tc.path); got != tc.want {
-			t.Errorf("isCleanAbsPath(%q) = %v, want %v", tc.path, got, tc.want)
+		if got := IsCleanAbsPath(tc.path); got != tc.want {
+			t.Errorf("IsCleanAbsPath(%q) = %v, want %v", tc.path, got, tc.want)
 		}
 		if tc.want && (!filepath.IsAbs(tc.path) || filepath.Clean(tc.path) != tc.path) {
-			t.Errorf("isCleanAbsPath(%q) returned true, but filepath.Clean = %q", tc.path, filepath.Clean(tc.path))
+			t.Errorf("IsCleanAbsPath(%q) returned true, but filepath.Clean = %q", tc.path, filepath.Clean(tc.path))
 		}
+	}
+
+	relCases := []struct {
+		path string
+		want bool
+	}{
+		{"a", true},
+		{"a/b/c.go", true},
+		{"..env.local", true},
+		{".git/HEAD", true},
+		{"...", true},
+		{"a/..env.local/.git/...", true},
+		{"", false},
+		{".", false},
+		{"..", false},
+		{"/", false},
+		{"//", false},
+		{"/a", false},
+		{"/a/b", false},
+		{"a/", false},
+		{"a/b/", false},
+		{"a//b", false},
+		{"./a", false},
+		{"../a", false},
+		{"a/./b", false},
+		{"a/../b", false},
+		{"a/.", false},
+		{"a/..", false},
+	}
+	for _, tc := range relCases {
+		if got := IsCleanRelPath(tc.path); got != tc.want {
+			t.Errorf("IsCleanRelPath(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+		if tc.want && (filepath.IsAbs(tc.path) || filepath.Clean(tc.path) != tc.path) {
+			t.Errorf("IsCleanRelPath(%q) returned true, but filepath.Clean = %q", tc.path, filepath.Clean(tc.path))
+		}
+	}
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		_ = IsCleanAbsPath("/workspace/project/main.go")
+		_ = IsCleanRelPath("internal/safepath/canonical.go")
+	}); allocs != 0 {
+		t.Errorf("IsCleanAbsPath/IsCleanRelPath allocated %.1f times/op, want 0", allocs)
 	}
 
 	splitCases := []struct {
