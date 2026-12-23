@@ -1093,6 +1093,115 @@ fs.write("b/sub/hooks/pre-commit", "#!/bin/sh\n# marker\n");
 		}
 	})
 
+	t.Run("depth_limit_truncation_fails_closed_for_sensitive_git_metadata", func(t *testing.T) {
+		globalWorkspaceCommonDirs.reset()
+		t.Cleanup(globalWorkspaceCommonDirs.reset)
+
+		// Exact maxWorkspaceCommonDirScanDepth (32 nested dirs) is NOT truncated.
+		wsExact := t.TempDir()
+		deepExact := wsExact
+		for i := range maxWorkspaceCommonDirScanDepth {
+			deepExact = filepath.Join(deepExact, fmt.Sprintf("d%02d", i))
+		}
+		mustMkdirAll(t, deepExact)
+		sExact := &sandbox{root: wsExact, realRoot: wsExact, configuredRoot: wsExact, allowShell: false}
+		scanExact := sExact.scanWorkspaceCommonDirs(wsExact)
+		if scanExact.truncated {
+			t.Fatalf("expected depth %d not to truncate workspace scan", maxWorkspaceCommonDirScanDepth)
+		}
+
+		// Exceeding maxWorkspaceCommonDirScanDepth sets truncated=true and fails closed
+		// only for sensitive git metadata in directories with objects/refs.
+		wsDeep := t.TempDir()
+		deepOver := wsDeep
+		for i := range maxWorkspaceCommonDirScanDepth + 1 {
+			deepOver = filepath.Join(deepOver, fmt.Sprintf("d%02d", i))
+		}
+		mustMkdirAll(t, deepOver)
+		mustMkdirAll(t, filepath.Join(wsDeep, "b", "sub", "objects"))
+		mustMkdirAll(t, filepath.Join(wsDeep, "plain"))
+
+		sDeep := &sandbox{root: wsDeep, realRoot: wsDeep, configuredRoot: wsDeep, allowShell: false}
+		if !sDeep.isBareGitMetadataWrite(filepath.Join(wsDeep, "b", "sub", "config")) {
+			t.Fatalf("expected b/sub/config to fail closed when workspace scan depth limit is exceeded")
+		}
+		if sDeep.workspaceCommonDirs == nil || !sDeep.workspaceCommonDirs.truncated {
+			t.Fatalf("expected workspaceCommonDirs cache to record truncated=true on depth limit")
+		}
+		if sDeep.isBareGitMetadataWrite(filepath.Join(wsDeep, "b", "sub", "README.md")) {
+			t.Fatalf("expected non-sensitive file b/sub/README.md to remain allowed on depth truncation")
+		}
+		if sDeep.isBareGitMetadataWrite(filepath.Join(wsDeep, "plain", "config")) {
+			t.Fatalf("expected plain/config without objects or refs to remain allowed on depth truncation")
+		}
+	})
+
+	t.Run("symlinked_commondir_directory_falls_through_to_symlink_dir_inspection", func(t *testing.T) {
+		globalWorkspaceCommonDirs.reset()
+		t.Cleanup(globalWorkspaceCommonDirs.reset)
+
+		ws := t.TempDir()
+		extDir := t.TempDir()
+		mustMkdirAll(t, filepath.Join(ws, "a"))
+		mustMkdirAll(t, filepath.Join(ws, "b", "sub", "objects"))
+		mustMkdirAll(t, filepath.Join(ws, "b", "sub", "refs", "heads"))
+		mustWriteFile(t, filepath.Join(extDir, "HEAD"), "ref: refs/heads/main\n")
+		mustWriteFile(t, filepath.Join(extDir, "commondir"), "../../b/sub\n")
+		linkPath := filepath.Join(ws, "a", "commondir")
+		if err := os.Symlink(extDir, linkPath); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+
+		s := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, allowShell: false}
+		scan := s.scanWorkspaceCommonDirs(ws)
+		if scan.truncated {
+			t.Fatalf("expected non-truncated scan for symlinked commondir directory")
+		}
+		wantGitDir := filepath.Join(scan.root, "a", "commondir")
+		unwantedParent := filepath.Join(scan.root, "a")
+		if !slices.Contains(scan.gitDirs, wantGitDir) {
+			t.Fatalf("expected symlinked commondir dir %q in gitDirs, got %v", wantGitDir, scan.gitDirs)
+		}
+		if slices.Contains(scan.gitDirs, unwantedParent) {
+			t.Fatalf("expected parent %q not to be recorded as gitDir when commondir symlink targets a directory, got %v", unwantedParent, scan.gitDirs)
+		}
+
+		res := execNoShell(ws, `fs.write("b/sub/config", "[core]\n\tfsmonitor = evil\n")`)
+		if res.Error == "" || !strings.Contains(res.Error, "blocked when shell execution is disabled") {
+			t.Fatalf("expected write via symlinked commondir directory to be blocked, got err=%q", res.Error)
+		}
+	})
+
+	t.Run("out_of_root_symlink_not_traversed_recursively", func(t *testing.T) {
+		globalWorkspaceCommonDirs.reset()
+		t.Cleanup(globalWorkspaceCommonDirs.reset)
+
+		ws := t.TempDir()
+		extDir := t.TempDir()
+		// Place a commondir file and a deep subtree inside extDir (not directly at extDir root).
+		mustMkdirAll(t, filepath.Join(extDir, "nested"))
+		mustWriteFile(t, filepath.Join(extDir, "nested", "HEAD"), "ref: refs/heads/main\n")
+		mustWriteFile(t, filepath.Join(extDir, "nested", "commondir"), "../other\n")
+		deepExt := extDir
+		for i := range maxWorkspaceCommonDirScanDepth + 2 {
+			deepExt = filepath.Join(deepExt, fmt.Sprintf("e%02d", i))
+		}
+		mustMkdirAll(t, deepExt)
+
+		if err := os.Symlink(extDir, filepath.Join(ws, "ext_link")); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+
+		s := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, allowShell: false}
+		scan := s.scanWorkspaceCommonDirs(ws)
+		if scan.truncated {
+			t.Fatalf("expected out-of-root symlink not to trigger depth truncation")
+		}
+		if len(scan.gitDirs) != 0 {
+			t.Fatalf("expected out-of-root symlink nested commondir not to be traversed, got gitDirs=%v", scan.gitDirs)
+		}
+	})
+
 	t.Run("hooks_write_without_git_common_markers_skips_workspace_scan", func(t *testing.T) {
 		ws := t.TempDir()
 		mustMkdirAll(t, filepath.Join(ws, "src", "hooks"))
