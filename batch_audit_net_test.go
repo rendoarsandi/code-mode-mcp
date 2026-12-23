@@ -234,6 +234,38 @@ res[0].text;
 		t.Fatalf("expected staged edit visible to readMany, err=%q res=%#v", rStaged.Error, rStaged.Result)
 	}
 
+	// Directory path fails via safepath.OpenRegularFileReadOnly and emits no isDir field.
+	if err := os.Mkdir(filepath.Join(dir, "subdir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rDir := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `
+var res = fs.readMany(["subdir"]);
+if ("isDir" in res[0]) throw new Error("unexpected isDir property");
+JSON.stringify(res);
+`,
+	})
+	if rDir.Error != "" {
+		t.Fatalf("readMany dir error: %s", rDir.Error)
+	}
+	var dirGot []readManyResult
+	if err := json.Unmarshal([]byte(rDir.Result.(string)), &dirGot); err != nil {
+		t.Fatalf("unmarshal readMany dir: %v", err)
+	}
+	if len(dirGot) != 1 || dirGot[0].Exists || !strings.Contains(dirGot[0].Error, "is a directory") {
+		t.Fatalf("expected directory error from safepath.OpenRegularFileReadOnly, got %+v", dirGot)
+	}
+	rDirFail := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code:     `fs.readMany(["subdir"], { optional: false })`,
+	})
+	if rDirFail.Error == "" || !strings.Contains(rDirFail.Error, "is a directory") {
+		t.Fatalf("expected directory error with optional:false, got %q", rDirFail.Error)
+	}
+
 	// fs.grepMany single-pass grouped search + mixed object spec.
 	g := runCodeExec(ExecRequest{
 		ReadOnly: true,
@@ -1356,6 +1388,16 @@ func TestReadFileWithCapBinaryQuotaAndSentinel(t *testing.T) {
 	_, _, size, truncated, isBinary, err = readFileWithCapInto(sbSentinel, stagedBinPath, nil, 100)
 	if err != nil || !isBinary || truncated || size != 7 {
 		t.Fatalf("staged binary: err=%v isBinary=%v truncated=%v size=%d", err, isBinary, truncated, size)
+	}
+
+	// 4. Directory path is rejected by safepath.OpenRegularFileReadOnly.
+	subDir := filepath.Join(dir, "subdir")
+	if err := os.Mkdir(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, _, _, err = readFileWithCapInto(newSB(maxReadBytesPerExec), subDir, nil, maxScanFileBytes)
+	if err == nil || !strings.Contains(err.Error(), "is a directory") {
+		t.Fatalf("expected directory error from readFileWithCapInto, got %v", err)
 	}
 }
 

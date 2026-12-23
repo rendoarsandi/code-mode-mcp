@@ -206,7 +206,6 @@ type readManySpec struct {
 type readManyResult struct {
 	Path      string `json:"path"`
 	Exists    bool   `json:"exists"`
-	IsDir     bool   `json:"isDir,omitempty"`
 	Size      int64  `json:"size,omitempty"`
 	Lines     int    `json:"lines,omitempty"`
 	StartLine int    `json:"startLine,omitempty"`
@@ -412,9 +411,6 @@ func readFileWithCapInto(sb *sandbox, abs string, dst []byte, maxBytes int64) ([
 		return nil, dst, 0, false, false, err
 	}
 	defer f.Close()
-	if info.IsDir() {
-		return nil, dst, 0, false, false, errors.New("path is a directory")
-	}
 	size := info.Size()
 	if maxBytes == 0 {
 		return nil, dst, size, size > 0, false, nil
