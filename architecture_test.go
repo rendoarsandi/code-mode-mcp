@@ -153,6 +153,35 @@ func TestShParallelAndCheckAll(t *testing.T) {
 	if len(resCA.FailedChecks) != 1 || !strings.Contains(resCA.FailedChecks[0], "exit 2") {
 		t.Fatalf("expected checkAll failure in ledger, got: %+v", resCA.FailedChecks)
 	}
+
+	// Empty command arrays return empty results immediately without running commands
+	resEmptyP := runCodeExec(ExecRequest{
+		Cwd:  dir,
+		Code: `sh.parallel([]);`,
+	})
+	if resEmptyP.Error != "" {
+		t.Fatalf("sh.parallel([]) error: %s", resEmptyP.Error)
+	}
+	emptyArr, ok := resEmptyP.Result.([]any)
+	if !ok || len(emptyArr) != 0 {
+		t.Fatalf("expected empty slice from sh.parallel([]), got: %#v", resEmptyP.Result)
+	}
+
+	resEmptyCA := runCodeExec(ExecRequest{
+		Cwd:  dir,
+		Code: `sh.checkAll([]);`,
+	})
+	if resEmptyCA.Error != "" {
+		t.Fatalf("sh.checkAll([]) error: %s", resEmptyCA.Error)
+	}
+	emptyMap, ok := resEmptyCA.Result.(map[string]any)
+	if !ok || emptyMap["ok"] != true || emptyMap["total"] != 0 || emptyMap["passedCount"] != 0 || emptyMap["failedCount"] != 0 {
+		t.Fatalf("unexpected sh.checkAll([]) summary: %#v", resEmptyCA.Result)
+	}
+	emptyResults, ok := emptyMap["results"].([]any)
+	if !ok || len(emptyResults) != 0 {
+		t.Fatalf("expected empty results slice from sh.checkAll([]), got: %#v", emptyMap["results"])
+	}
 }
 
 func TestBackgroundJobsAndAutoDetach(t *testing.T) {
@@ -750,7 +779,59 @@ func TestShellCommitStagedOrderingAndGuards(t *testing.T) {
 		t.Fatalf("expected no committed EditedFiles on sh.check option error, got: %v", resCheckOptErr.EditedFiles)
 	}
 
-	// 3. Quota exhaustion in sh.run and sh.check (with detachAfterMs > 0) must not commit staged writes
+	// 2b. Empty command arrays in sh.parallel and sh.checkAll return early before quota/option checks and do not commit staged writes
+	resParallelEmpty := runCodeExec(ExecRequest{
+		Cwd: dir,
+		Code: fmt.Sprintf(`
+			var cmds = [];
+			for (var i = 0; i < %d; i++) cmds.push("true");
+			sh.parallel(cmds);
+			fs.write("staged_parallel_empty.txt", "should not commit");
+			sh.parallel([], { grep: "[" });
+			sh.checkAll([], { filter: "[" });
+			throw new Error("abort after empty parallel");
+		`, maxShellCallsPerExec),
+	})
+	if !strings.Contains(resParallelEmpty.Error, "abort after empty parallel") {
+		t.Fatalf("expected empty sh.parallel/sh.checkAll to return early without quota or option errors, got: %+v", resParallelEmpty)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "staged_parallel_empty.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected staged_parallel_empty.txt not to be committed on empty parallel calls, stat err=%v", err)
+	}
+	if len(resParallelEmpty.EditedFiles) != 0 {
+		t.Fatalf("expected no committed EditedFiles on empty parallel calls, got: %v", resParallelEmpty.EditedFiles)
+	}
+
+	// 2c. Option parsing failure in sh.checkAll and sh.parallel must not commit staged writes
+	for _, tc := range []struct {
+		name     string
+		filename string
+		callCode string
+	}{
+		{"sh.checkAll_invalid_filter", "staged_checkall_opt_err.txt", `sh.checkAll(["echo hi"], { filter: "[" });`},
+		{"sh.parallel_invalid_grep", "staged_parallel_opt_err.txt", `sh.parallel(["echo hi"], { grep: "[" });`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := runCodeExec(ExecRequest{
+				Cwd: dir,
+				Code: fmt.Sprintf(`
+					fs.write(%q, "should not commit");
+					%s
+				`, tc.filename, tc.callCode),
+			})
+			if res.Error == "" {
+				t.Fatalf("expected option parsing error for %s, got none", tc.name)
+			}
+			if _, err := os.Stat(filepath.Join(dir, tc.filename)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected %s not to be committed on option error, stat err=%v", tc.filename, err)
+			}
+			if len(res.EditedFiles) != 0 {
+				t.Fatalf("expected no committed EditedFiles on %s option error, got: %v", tc.name, res.EditedFiles)
+			}
+		})
+	}
+
+	// 3. Quota exhaustion in sh.run, sh.check (with detachAfterMs > 0), sh.parallel, and sh.checkAll must not commit staged writes
 	for _, tc := range []struct {
 		name     string
 		filename string
@@ -758,6 +839,8 @@ func TestShellCommitStagedOrderingAndGuards(t *testing.T) {
 	}{
 		{"sh.run_quota", "staged_run_quota.txt", `sh.run("echo hi", { detachAfterMs: 1000 });`},
 		{"sh.check_quota", "staged_check_quota.txt", `sh.check("echo hi", { detachAfterMs: 1000 });`},
+		{"sh.parallel_quota", "staged_parallel_quota.txt", `sh.parallel(["echo hi"]);`},
+		{"sh.checkAll_quota", "staged_checkall_quota.txt", `sh.checkAll(["echo hi"]);`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res := runCodeExec(ExecRequest{
