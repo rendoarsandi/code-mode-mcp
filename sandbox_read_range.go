@@ -8,8 +8,6 @@ import (
 	"strings"
 	"sync"
 
-	"code-mode-mcp/internal/safepath"
-
 	"github.com/dop251/goja"
 )
 
@@ -153,7 +151,7 @@ func (s *sandbox) readFileLineRange(abs string, startLine, endLine int, hasEnd b
 	if data, ok := s.staged[abs]; ok {
 		return extractLineRangeFromBytes(data, s.ctx, startLine, endLine, hasEnd)
 	}
-	f, _, err := safepath.OpenRegularFileReadOnly(abs)
+	f, _, err := s.openRegularFileReadOnly(abs)
 	if err != nil {
 		return nil, err
 	}
@@ -165,14 +163,14 @@ func (s *sandbox) readFileLineRange(abs string, startLine, endLine int, hasEnd b
 }
 
 func readFileRange(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall, sig string, numbered bool) goja.Value {
-	if len(call.Arguments) < 1 {
-		panic(vm.NewTypeError(sig + " requires path"))
-	}
-	abs, _, err := sb.resolvePath(call.Arguments[0].String())
+	pathArg := requireJSTrimmedStringArg(vm, call, 0, sig, "path")
+	abs, _, err := sb.resolvePath(pathArg)
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
-	if !numbered && (len(call.Arguments) == 1 || (goja.IsUndefined(call.Arguments[1]) && (len(call.Arguments) < 3 || goja.IsUndefined(call.Arguments[2])))) {
+	hasStart := len(call.Arguments) >= 2 && !isJSNullish(call.Arguments[1])
+	hasEnd := len(call.Arguments) >= 3 && !isJSNullish(call.Arguments[2])
+	if !numbered && !hasStart && !hasEnd {
 		data, err := sb.readFileBytes(abs)
 		if err != nil {
 			panic(vm.NewGoError(err))
@@ -180,13 +178,12 @@ func readFileRange(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall, sig st
 		return vm.ToValue(string(data))
 	}
 	startLine := 1
-	if len(call.Arguments) >= 2 && !goja.IsUndefined(call.Arguments[1]) {
-		startLine = int(call.Arguments[1].ToInteger())
+	if hasStart {
+		startLine = requireJSInt(vm, call.Arguments[1], sig, "startLine")
 	}
-	hasEnd := len(call.Arguments) >= 3 && !goja.IsUndefined(call.Arguments[2])
 	endLine := 0
 	if hasEnd {
-		endLine = int(call.Arguments[2].ToInteger())
+		endLine = requireJSInt(vm, call.Arguments[2], sig, "endLine")
 	}
 	startLine = max(startLine, 1)
 	lines, err := sb.readFileLineRange(abs, startLine, endLine, hasEnd)

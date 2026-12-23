@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"runtime"
 	"strconv"
@@ -594,6 +595,332 @@ func TestNetFetchBase64AllocationRegression(t *testing.T) {
 	}
 	if got := measureAllocPerFetch("/chunked"); got > 1_500_000 {
 		t.Fatalf("chunked 256 KiB base64 fetch allocated %d B/op, expected <= 1,500,000 B/op", got)
+	}
+}
+
+func TestIsBlockedIP(t *testing.T) {
+	if !isBlockedIP(netip.Addr{}) {
+		t.Fatal("expected invalid zero netip.Addr to be blocked")
+	}
+
+	blocked := []string{
+		"0.0.0.0",
+		"0.0.0.1",
+		"127.0.0.1",
+		"10.0.0.1",
+		"100.64.0.1",
+		"169.254.169.254",
+		"172.16.0.1",
+		"192.168.1.1",
+		"224.0.0.1",
+		"255.255.255.255",
+		"::",
+		"::1",
+		"::ffff:127.0.0.1",
+		"::ffff:0.0.0.1",
+		"::127.0.0.1",
+		"::ffff:0:127.0.0.1",
+		"64:ff9b::169.254.169.254",
+		"64:ff9b:1::10.0.0.1",
+		"2002:a9fe:a9fe::1",
+		"2001::1",
+		"2001:db8::1",
+		"fec0::1",
+		"fe80::1",
+		"fe80::1%eth0",
+		"2606:2800:220:1:248:1893:25c8:1946%eth0",
+		"100::1",
+		"fc00::1",
+		"ff02::1",
+	}
+	for _, raw := range blocked {
+		addr := netip.MustParseAddr(raw)
+		if !isBlockedIP(addr) {
+			t.Errorf("expected IP %s to be blocked", raw)
+		}
+	}
+
+	allowed := []string{
+		"93.184.216.34",
+		"1.1.1.1",
+		"2606:2800:220:1:248:1893:25c8:1946",
+		"2001:4860:4860::8888",
+	}
+	for _, raw := range allowed {
+		addr := netip.MustParseAddr(raw)
+		if isBlockedIP(addr) {
+			t.Errorf("expected public IP %s to be allowed", raw)
+		}
+	}
+}
+
+func TestNetFetchSSRFGuardBlocksSpecialAndTransitionPrefixes(t *testing.T) {
+	dir := t.TempDir()
+	hosts := []string{
+		"169.254.169.254",
+		"0.0.0.1",
+		"64:ff9b::169.254.169.254",
+		"64:ff9b:1::10.0.0.1",
+		"2002:a9fe:a9fe::1",
+		"::ffff:0:127.0.0.1",
+		"::127.0.0.1",
+		"2001::1",
+		"2001:db8::1",
+		"fec0::1",
+		"100::1",
+	}
+	prev := setGlobalNetPolicy(&netPolicy{
+		Enabled:    true,
+		AllowHosts: hosts,
+	})
+	defer setGlobalNetPolicy(prev)
+
+	for _, host := range hosts {
+		target := "http://" + host + "/"
+		if strings.Contains(host, ":") {
+			target = "http://[" + host + "]/"
+		}
+		res := runCodeExec(ExecRequest{
+			ReadOnly: true,
+			Cwd:      dir,
+			Code:     fmt.Sprintf(`net.fetch(%q, { timeoutMs: 250 })`, target),
+		})
+		if !strings.Contains(res.Error, "SSRF guard") {
+			t.Errorf("expected SSRF guard error for %s, got err=%q res=%#v", target, res.Error, res.Result)
+		}
+}
+}
+
+func TestNetFetchStrictBodyValidation(t *testing.T) {
+	dir := t.TempDir()
+
+	var reqCount atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqCount.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+
+	srvURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse server url: %v", err)
+	}
+
+	prev := setGlobalNetPolicy(&netPolicy{
+		Enabled:             true,
+		AllowHosts:          []string{srvURL.Hostname()},
+		allowPrivateForTest: true,
+	})
+	defer setGlobalNetPolicy(prev)
+
+	invalidBodies := []struct {
+		name string
+		expr string
+	}{
+		{name: "plain_object", expr: `{ a: 1 }`},
+		{name: "array", expr: `[1, 2]`},
+		{name: "number", expr: `123`},
+		{name: "boolean", expr: `true`},
+		{name: "boxed_string", expr: `new String("hi")`},
+	}
+
+	for _, tc := range invalidBodies {
+		t.Run(tc.name, func(t *testing.T) {
+			before := reqCount.Load()
+			res := runCodeExec(ExecRequest{
+				Cwd: dir,
+				Code: fmt.Sprintf(`
+try {
+  net.fetch(%q, { method: "POST", body: %s });
+  "no-error";
+} catch (e) {
+  e.name + ": " + e.message;
+}
+`, srv.URL, tc.expr),
+			})
+			if res.Error != "" {
+				t.Fatalf("unexpected script error: %s", res.Error)
+			}
+			got := fmt.Sprint(res.Result)
+			if !strings.HasPrefix(got, "TypeError: ") || !strings.Contains(got, "body must be a string") || !strings.Contains(got, "JSON.stringify") {
+				t.Fatalf("expected TypeError mentioning body string and JSON.stringify, got %q", got)
+			}
+			if reqCount.Load() != before {
+				t.Fatalf("expected 0 outbound HTTP requests for invalid body %s, got %d", tc.name, reqCount.Load()-before)
+			}
+		})
+	}
+
+	// Valid bodies: undefined, null, empty string, and serialized JSON string.
+	okRes := runCodeExec(ExecRequest{
+		Cwd: dir,
+		Code: fmt.Sprintf(`
+var r1 = net.fetch(%q, { method: "POST", body: undefined });
+var r2 = net.fetch(%q, { method: "POST", body: null });
+var r3 = net.fetch(%q, { method: "POST", body: "" });
+var r4 = net.fetch(%q, { method: "POST", body: JSON.stringify({ a: 1 }) });
+JSON.stringify([r1.body, r2.body, r3.body, r4.body]);
+`, srv.URL, srv.URL, srv.URL, srv.URL),
+	})
+	if okRes.Error != "" {
+		t.Fatalf("valid body fetches failed: %s", okRes.Error)
+	}
+	if okRes.Result != `["","","","{\"a\":1}"]` {
+		t.Fatalf("unexpected valid body results: %#v", okRes.Result)
+	}
+	if reqCount.Load() != 4 {
+		t.Fatalf("expected 4 outbound HTTP requests for valid bodies, got %d", reqCount.Load())
+	}
+}
+
+func TestNetFetchStrictHeadersValidation(t *testing.T) {
+	dir := t.TempDir()
+
+	var reqCount atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqCount.Add(1)
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte(r.Header.Get("X-Test")))
+	}))
+	defer srv.Close()
+
+	srvURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse server url: %v", err)
+	}
+
+	prev := setGlobalNetPolicy(&netPolicy{
+		Enabled:             true,
+		AllowHosts:          []string{srvURL.Hostname()},
+		allowPrivateForTest: true,
+	})
+	defer setGlobalNetPolicy(prev)
+
+	invalidHeaders := []struct {
+		name        string
+		expr        string
+		wantSubstr  string
+	}{
+		{name: "array", expr: `[["X-Test", "1"]]`, wantSubstr: "headers must be a plain object"},
+		{name: "string", expr: `"bad"`, wantSubstr: "headers must be a plain object"},
+		{name: "number", expr: `42`, wantSubstr: "headers must be a plain object"},
+		{name: "boolean", expr: `true`, wantSubstr: "headers must be a plain object"},
+		{name: "function", expr: `function() {}`, wantSubstr: "headers must be a plain object"},
+		{name: "empty_key", expr: `{ "": "1" }`, wantSubstr: "empty header name"},
+		{name: "whitespace_key", expr: `{ "   ": "1" }`, wantSubstr: "empty header name"},
+	}
+
+	for _, tc := range invalidHeaders {
+		t.Run(tc.name, func(t *testing.T) {
+			before := reqCount.Load()
+			res := runCodeExec(ExecRequest{
+				ReadOnly: true,
+				Cwd:      dir,
+				Code: fmt.Sprintf(`
+try {
+  net.fetch(%q, { headers: %s });
+  "no-error";
+} catch (e) {
+  e.name + ": " + e.message;
+}
+`, srv.URL, tc.expr),
+			})
+			if res.Error != "" {
+				t.Fatalf("unexpected script error: %s", res.Error)
+			}
+			got := fmt.Sprint(res.Result)
+			if !strings.HasPrefix(got, "TypeError: ") || !strings.Contains(got, tc.wantSubstr) {
+				t.Fatalf("expected TypeError containing %q, got %q", tc.wantSubstr, got)
+			}
+			if reqCount.Load() != before {
+				t.Fatalf("expected 0 outbound HTTP requests for invalid headers %s, got %d", tc.name, reqCount.Load()-before)
+			}
+		})
+	}
+
+	// Valid headers: plain object, Object.create(null), null, undefined.
+	okRes := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: fmt.Sprintf(`
+var hNullProto = Object.create(null);
+hNullProto["X-Test"] = "proto-null";
+var r1 = net.fetch(%q, { headers: { "X-Test": "plain" } });
+var r2 = net.fetch(%q, { headers: hNullProto });
+var r3 = net.fetch(%q, { headers: null });
+var r4 = net.fetch(%q, { headers: undefined });
+JSON.stringify([r1.body, r2.body, r3.body, r4.body]);
+`, srv.URL, srv.URL, srv.URL, srv.URL),
+	})
+	if okRes.Error != "" {
+		t.Fatalf("valid header fetches failed: %s", okRes.Error)
+	}
+	if okRes.Result != `["plain","proto-null","",""]` {
+		t.Fatalf("unexpected valid header results: %#v", okRes.Result)
+	}
+	if reqCount.Load() != 4 {
+		t.Fatalf("expected 4 outbound HTTP requests for valid headers, got %d", reqCount.Load())
+	}
+}
+
+func TestNetFetchJSONNull(t *testing.T) {
+	dir := t.TempDir()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/null":
+			_, _ = w.Write([]byte("null"))
+		case "/nested":
+			_, _ = w.Write([]byte(`{"a":null,"b":[null,1]}`))
+		case "/bad":
+			_, _ = w.Write([]byte("{not-json"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	srvURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse server url: %v", err)
+	}
+
+	prev := setGlobalNetPolicy(&netPolicy{
+		Enabled:             true,
+		AllowHosts:          []string{srvURL.Hostname()},
+		allowPrivateForTest: true,
+	})
+	defer setGlobalNetPolicy(prev)
+
+	res := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: fmt.Sprintf(`
+var v = net.fetch(%q).json();
+var nested = net.fetch(%q).json();
+var badErr = "";
+try {
+  net.fetch(%q).json();
+} catch (e) {
+  badErr = String(e);
+}
+JSON.stringify({
+  isNull: v === null,
+  isUndef: v === undefined,
+  nestedNull: nested.a === null && nested.b[0] === null && nested.b[1] === 1,
+  badErrOk: badErr.indexOf("net.fetch: json parse error") !== -1
+});
+`, srv.URL+"/null", srv.URL+"/nested", srv.URL+"/bad"),
+	})
+	if res.Error != "" {
+		t.Fatalf("resp.json() test failed: %s", res.Error)
+	}
+	want := `{"isNull":true,"isUndef":false,"nestedNull":true,"badErrOk":true}`
+	if res.Result != want {
+		t.Fatalf("got %#v, want %s", res.Result, want)
 	}
 }
 

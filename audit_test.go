@@ -227,3 +227,52 @@ func TestStdioOutputIdCrossSessionAndAuditProof(t *testing.T) {
 		t.Fatalf("unexpected stdio audit entries: %+v", entries)
 	}
 }
+
+func TestCloseGlobalAuditLogger(t *testing.T) {
+	prevLogger := setGlobalAuditLogger(nil)
+	t.Cleanup(func() {
+		closeGlobalAuditLogger()
+		setGlobalAuditLogger(prevLogger)
+	})
+
+	// Closing when no global logger is set should be a safe no-op.
+	closeGlobalAuditLogger()
+	if getGlobalAuditLogger() != nil {
+		t.Fatalf("expected nil globalAuditLogger after no-op close")
+	}
+
+	auditPath := filepath.Join(t.TempDir(), "close-test.jsonl")
+	logger, err := openAuditLogger(auditPath)
+	if err != nil {
+		t.Fatalf("openAuditLogger: %v", err)
+	}
+	setGlobalAuditLogger(logger)
+	if getGlobalAuditLogger() != logger {
+		t.Fatalf("expected globalAuditLogger to be installed")
+	}
+
+	// Write one entry, then close via closeGlobalAuditLogger.
+	if err := logger.Write(auditEntry{Tool: "code_read", CodeBytes: 4}); err != nil {
+		t.Fatalf("logger.Write: %v", err)
+	}
+	closeGlobalAuditLogger()
+	if getGlobalAuditLogger() != nil {
+		t.Fatalf("expected globalAuditLogger to be nil after closeGlobalAuditLogger")
+	}
+	// Repeated close should remain idempotent and safe.
+	closeGlobalAuditLogger()
+
+	// Underlying file should have been closed and flushed.
+	entries := readAuditEntries(t, auditPath)
+	if len(entries) != 1 || entries[0].Tool != "code_read" {
+		t.Fatalf("unexpected audit entries after closeGlobalAuditLogger: %+v", entries)
+	}
+	// Writing after close is a safe no-op because Close clears l.file.
+	if err := logger.Write(auditEntry{Tool: "code_exec"}); err != nil {
+		t.Fatalf("Write after close should be no-op, got: %v", err)
+	}
+	entriesAfter := readAuditEntries(t, auditPath)
+	if len(entriesAfter) != 1 {
+		t.Fatalf("expected no additional entries written after close, got %d", len(entriesAfter))
+	}
+}

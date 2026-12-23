@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -95,70 +94,55 @@ func readQuotaExceededError() error {
 	return fmt.Errorf("%w (%d MiB max per invocation)", errReadQuotaExceeded, maxReadBytesPerExec/(1024*1024))
 }
 
-func (l *execLedger) remainingReadBytes() int64 {
+func (l *execLedger) remainingByteQuota(field func(*execLedger) *int64, limit int64) int64 {
 	if l == nil {
-		return maxReadBytesPerExec
+		return limit
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	rem := maxReadBytesPerExec - l.fileReadBytes
+	rem := limit - *field(l)
 	if rem < 0 {
 		return 0
 	}
 	return rem
 }
 
-func (l *execLedger) recordReadBytes(n int64) error {
+func (l *execLedger) recordByteQuota(field func(*execLedger) *int64, n, limit int64, exceededErr func() error) error {
 	if n <= 0 {
 		return nil
 	}
 	if l == nil {
-		if n > maxReadBytesPerExec {
-			return readQuotaExceededError()
+		if n > limit {
+			return exceededErr()
 		}
 		return nil
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.fileReadBytes += n
-	if l.fileReadBytes > maxReadBytesPerExec {
-		return readQuotaExceededError()
+	used := field(l)
+	*used += n
+	if *used > limit {
+		return exceededErr()
 	}
 	return nil
+}
+
+func (l *execLedger) remainingReadBytes() int64 {
+	return l.remainingByteQuota(func(l *execLedger) *int64 { return &l.fileReadBytes }, maxReadBytesPerExec)
+}
+
+func (l *execLedger) recordReadBytes(n int64) error {
+	return l.recordByteQuota(func(l *execLedger) *int64 { return &l.fileReadBytes }, n, maxReadBytesPerExec, readQuotaExceededError)
 }
 
 var errStatScanQuotaExceeded = errors.New("stat line-scan byte quota exceeded")
 
 func (l *execLedger) remainingStatScanBytes() int64 {
-	if l == nil {
-		return maxStatScanBytesPerExec
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	rem := maxStatScanBytesPerExec - l.statScanBytes
-	if rem < 0 {
-		return 0
-	}
-	return rem
+	return l.remainingByteQuota(func(l *execLedger) *int64 { return &l.statScanBytes }, maxStatScanBytesPerExec)
 }
 
 func (l *execLedger) recordStatScanBytes(n int64) error {
-	if n <= 0 {
-		return nil
-	}
-	if l == nil {
-		if n > maxStatScanBytesPerExec {
-			return errStatScanQuotaExceeded
-		}
-		return nil
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.statScanBytes += n
-	if l.statScanBytes > maxStatScanBytesPerExec {
-		return errStatScanQuotaExceeded
-	}
-	return nil
+	return l.recordByteQuota(func(l *execLedger) *int64 { return &l.statScanBytes }, n, maxStatScanBytesPerExec, func() error { return errStatScanQuotaExceeded })
 }
 
 func (l *execLedger) recordStep(step string) {
@@ -539,8 +523,9 @@ func shQuoteJSValueBounded(vm *goja.Runtime, ctx context.Context, v goja.Value, 
 }
 
 func buildShellTemplateCommand(vm *goja.Runtime, ctx context.Context, call goja.FunctionCall) string {
+	const sig = "sh.$(command) or sh.$`...`"
 	if len(call.Arguments) == 0 {
-		panic(vm.NewTypeError("sh.$(command) or sh.$`...` requires a command"))
+		panic(vm.NewTypeError(sig + " requires a command"))
 	}
 	arg0 := call.Arguments[0]
 	if arr, ok := arg0.(*goja.Object); ok && arr.ClassName() == "Array" {
@@ -557,7 +542,7 @@ func buildShellTemplateCommand(vm *goja.Runtime, ctx context.Context, call goja.
 		}
 		return b.String()
 	}
-	return arg0.String()
+	return requireJSStringVal(vm, arg0, sig, "command")
 }
 
 func combineStdoutStderr(stdout, stderr string) string {
@@ -614,11 +599,11 @@ func makeShellResultObject(vm *goja.Runtime, code int, stdout, stderr string, ti
 				s = sv.String()
 			}
 		}
-		var parsed any
-		if err := json.Unmarshal([]byte(s), &parsed); err != nil {
+		val, err := decodeJSONToJSValue(vm, []byte(s))
+		if err != nil {
 			panic(vm.NewGoError(fmt.Errorf("shell result .json() parse error: %w", err)))
 		}
-		return vm.ToValue(parsed)
+		return val
 	})
 	_ = obj.SetPrototype(proto)
 	return obj

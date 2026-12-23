@@ -1,0 +1,317 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"maps"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+func execRequestJSONFields(t *testing.T) map[string]reflect.Type {
+	t.Helper()
+	rt := reflect.TypeOf(ExecRequest{})
+	fields := make(map[string]reflect.Type, rt.NumField())
+	for i := 0; i < rt.NumField(); i++ {
+		f := rt.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+		tag := f.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		name, _, _ := strings.Cut(tag, ",")
+		if name == "" {
+			name = f.Name
+		}
+		fields[name] = f.Type
+	}
+	return fields
+}
+
+func toolsByNameFromRPC(t *testing.T) map[string]map[string]any {
+	t.Helper()
+	resp := handleRPCJob(rpcJob{
+		req: rpcRequest{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage(`1`),
+			Method:  "tools/list",
+		},
+	})
+	if resp == nil || resp.Error != nil {
+		t.Fatalf("tools/list RPC failed: %+v", resp)
+	}
+	resMap, ok := resp.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected tools/list result type %T", resp.Result)
+	}
+	tools, ok := resMap["tools"].([]map[string]any)
+	if !ok {
+		t.Fatalf("unexpected tools slice type %T", resMap["tools"])
+	}
+	byName := make(map[string]map[string]any, len(tools))
+	for _, tool := range tools {
+		name, _ := tool["name"].(string)
+		byName[name] = tool
+	}
+	return byName
+}
+
+func TestExecRequestSchemaParity(t *testing.T) {
+	reqFields := execRequestJSONFields(t)
+	tools := toolsByNameFromRPC(t)
+
+	// Internal-only fields set by the server based on the tool name, never exposed in schemas.
+	internalOnly := map[string]bool{
+		"readOnly": true,
+	}
+	// Write/shell-only fields exposed on code_exec but excluded from code_read.
+	writeOnly := map[string]bool{
+		"files":      true,
+		"dryRun":     true,
+		"atomic":     true,
+		"diffMode":   true,
+		"allowShell": true,
+	}
+
+	readTool, ok := tools["code_read"]
+	if !ok {
+		t.Fatalf("tools/list missing code_read")
+	}
+	execTool, ok := tools["code_exec"]
+	if !ok {
+		t.Fatalf("tools/list missing code_exec")
+	}
+
+	readProps := readTool["inputSchema"].(map[string]any)["properties"].(map[string]any)
+	execProps := execTool["inputSchema"].(map[string]any)["properties"].(map[string]any)
+
+	// Every exported JSON field on ExecRequest must be accounted for in code_exec (or internalOnly)
+	// and in code_read (or internalOnly + writeOnly).
+	for field, goType := range reqFields {
+		if internalOnly[field] {
+			if _, exists := execProps[field]; exists {
+				t.Errorf("code_exec schema must not expose internal field %q", field)
+			}
+			if _, exists := readProps[field]; exists {
+				t.Errorf("code_read schema must not expose internal field %q", field)
+			}
+			continue
+		}
+		wantType := expectedSchemaTypeForGoType(t, field, goType)
+		if raw, exists := execProps[field]; !exists {
+			t.Errorf("ExecRequest JSON field %q is missing from code_exec schema (add to internal/mcpschema or explicit exclusion list)", field)
+		} else if prop, ok := raw.(map[string]any); !ok || prop["type"] != wantType {
+			t.Errorf("code_exec schema field %q has type %v, want %q", field, prop["type"], wantType)
+		}
+		if writeOnly[field] {
+			if _, exists := readProps[field]; exists {
+				t.Errorf("code_read schema must not expose write-only field %q", field)
+			}
+		} else {
+			if raw, exists := readProps[field]; !exists {
+				t.Errorf("ExecRequest JSON field %q is missing from code_read schema (add to internal/mcpschema or explicit exclusion list)", field)
+			} else if prop, ok := raw.(map[string]any); !ok || prop["type"] != wantType {
+				t.Errorf("code_read schema field %q has type %v, want %q", field, prop["type"], wantType)
+			}
+		}
+	}
+
+	// Ensure neither schema advertises properties that ExecRequest does not accept.
+	for prop := range readProps {
+		if _, ok := reqFields[prop]; !ok {
+			t.Errorf("code_read schema advertises unknown property %q not present on ExecRequest", prop)
+		}
+	}
+	for prop := range execProps {
+		if _, ok := reqFields[prop]; !ok {
+			t.Errorf("code_exec schema advertises unknown property %q not present on ExecRequest", prop)
+		}
+	}
+
+	// Verify previously omitted parameters and description entries are present.
+	for _, want := range []string{"vars", "timeoutMs", "outputId", "outputOffset"} {
+		if _, exists := readProps[want]; !exists {
+			t.Errorf("code_read schema missing %q", want)
+		}
+		if _, exists := execProps[want]; !exists {
+			t.Errorf("code_exec schema missing %q", want)
+		}
+	}
+
+	readCodeDesc, _ := readProps["code"].(map[string]any)["description"].(string)
+	for _, tok := range []string{"net.fetch", "out.{limit,", "console.*", "preview"} {
+		if !strings.Contains(readCodeDesc, tok) {
+			t.Errorf("code_read code description missing %q: %s", tok, readCodeDesc)
+		}
+	}
+
+	execCodeDesc, _ := execProps["code"].(map[string]any)["description"].(string)
+	for _, tok := range []string{"net.fetch", "outputId"} {
+		if !strings.Contains(execCodeDesc, tok) {
+			t.Errorf("code_exec code description missing %q: %s", tok, execCodeDesc)
+		}
+	}
+}
+
+func TestCodeAPIReferenceContract(t *testing.T) {
+	resp := handleRPCJob(rpcJob{
+		req: rpcRequest{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage(`2`),
+			Method:  "tools/call",
+			Params:  json.RawMessage(`{"name":"code_api","arguments":{}}`),
+		},
+	})
+	if resp == nil || resp.Error != nil {
+		t.Fatalf("code_api RPC failed: %+v", resp)
+	}
+	content := resp.Result.(map[string]any)["content"].([]map[string]any)
+	doc, _ := content[0]["text"].(string)
+
+	requiredTokens := []string{
+		// Worker concurrency flag & default
+		"-workers",
+		"CODE_MODE_WORKERS",
+		fmt.Sprintf("default %d", defaultStdioWorkers),
+		// Guardrail quotas matched against active constants
+		fmt.Sprintf("%d shell", maxShellCallsPerExec),
+		fmt.Sprintf("%d net", maxNetCallsPerExec),
+		fmt.Sprintf("%dMiB read", maxReadBytesPerExec>>20),
+		fmt.Sprintf("%dMiB stat scan", maxStatScanBytesPerExec>>20),
+		fmt.Sprintf("%d jobs", maxConcurrentJobs),
+		// net.fetch options
+		"method?",
+		"headers?",
+		"body?",
+		"timeoutMs?",
+		"maxBytes?",
+		"encoding?",
+		// fs.edit editsApplied
+		"editsApplied?",
+		// fs.editLines return shape
+		"editLines(p, s, e, rep, opts?) -> {ok,changed,file,dryRun,startLine?,endLine?,diff?,error?}",
+		// detached sh.run return shape
+		"{detached,running,ok,jobId,code,stdout,stderr,timedOut,elapsedMs}",
+	}
+
+	for _, tok := range requiredTokens {
+		if !strings.Contains(doc, tok) {
+			t.Errorf("code_api reference missing %q", tok)
+		}
+	}
+}
+
+func expectedSchemaTypeForGoType(t *testing.T, fieldName string, typ reflect.Type) string {
+	t.Helper()
+	if typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
+	switch typ.Kind() {
+	case reflect.String:
+		return "string"
+	case reflect.Int, reflect.Int64, reflect.Int32:
+		return "integer"
+	case reflect.Bool:
+		return "boolean"
+	case reflect.Map:
+		return "object"
+	default:
+		t.Fatalf("unsupported ExecRequest field %q type %s in schema contract test", fieldName, typ)
+		return ""
+	}
+}
+
+func extractMainFlagsAndEnvVars(t *testing.T) (flags []string, envVars []string) {
+	t.Helper()
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "main.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse main.go: %v", err)
+	}
+	flagSet := make(map[string]bool)
+	envSet := make(map[string]bool)
+	flagValueFuncs := map[string]int{
+		"String": 0, "Int": 0, "Int64": 0, "Uint": 0, "Uint64": 0, "Bool": 0, "Float64": 0, "Duration": 0,
+		"StringVar": 1, "IntVar": 1, "Int64Var": 1, "UintVar": 1, "Uint64Var": 1, "BoolVar": 1, "Float64Var": 1, "DurationVar": 1,
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		switch fun := call.Fun.(type) {
+		case *ast.SelectorExpr:
+			if pkgIdent, ok := fun.X.(*ast.Ident); ok {
+				switch pkgIdent.Name {
+				case "flag", "fs":
+					if argIdx, isFlagDef := flagValueFuncs[fun.Sel.Name]; isFlagDef && len(call.Args) > argIdx {
+						if lit, ok := call.Args[argIdx].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+							if name, err := strconv.Unquote(lit.Value); err == nil && name != "" {
+								flagSet["-"+name] = true
+							}
+						}
+					}
+				case "os":
+					if fun.Sel.Name == "Getenv" && len(call.Args) == 1 {
+						if lit, ok := call.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+							if name, err := strconv.Unquote(lit.Value); err == nil && strings.HasPrefix(name, "CODE_MODE_") {
+								envSet[name] = true
+							}
+						}
+					}
+				}
+			}
+		case *ast.Ident:
+			if fun.Name == "getenv" && len(call.Args) == 1 {
+				if lit, ok := call.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					if name, err := strconv.Unquote(lit.Value); err == nil && strings.HasPrefix(name, "CODE_MODE_") {
+						envSet[name] = true
+					}
+				}
+			}
+		}
+		return true
+	})
+	return slices.Sorted(maps.Keys(flagSet)), slices.Sorted(maps.Keys(envSet))
+}
+
+func TestCLIFlagsAndEnvVarsMatchAPIReferenceContract(t *testing.T) {
+	flags, envVars := extractMainFlagsAndEnvVars(t)
+	if len(flags) == 0 || len(envVars) == 0 {
+		t.Fatalf("failed to extract CLI flags (%v) or CODE_MODE_* env vars (%v) from main.go", flags, envVars)
+	}
+	idx := strings.Index(apiReference, "Flags & Guardrails:")
+	if idx < 0 {
+		t.Fatal("apiReference is missing 'Flags & Guardrails:' section")
+	}
+	flagSection := apiReference[idx:]
+	tokens := make(map[string]bool)
+	for _, tok := range strings.FieldsFunc(flagSection, func(r rune) bool {
+		switch r {
+		case ' ', '\t', '\n', '\r', '|', '/', ',', ';', '(', ')', ':':
+			return true
+		default:
+			return false
+		}
+	}) {
+		tokens[tok] = true
+	}
+	for _, f := range flags {
+		if !tokens[f] {
+			t.Errorf("CLI flag %q defined in main.go is missing from apiReference Flags & Guardrails section in mcp_rpc.go", f)
+		}
+	}
+	for _, e := range envVars {
+		if !tokens[e] {
+			t.Errorf("environment variable %q defined in main.go is missing from apiReference Flags & Guardrails section in mcp_rpc.go", e)
+		}
+	}
+}

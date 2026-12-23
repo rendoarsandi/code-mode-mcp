@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"regexp"
@@ -53,12 +54,85 @@ func (o jsOpts) optBoolDefined(key string) (bool, bool) {
 	return v.ToBoolean(), true
 }
 
+func isJSNullish(v goja.Value) bool {
+	return v == nil || goja.IsUndefined(v) || goja.IsNull(v)
+}
+
+func parseStrictJSInt(v goja.Value) (int, bool) {
+	if isJSNullish(v) {
+		return 0, false
+	}
+	if _, ok := v.(*goja.Object); ok {
+		return 0, false
+	}
+	switch n := v.Export().(type) {
+	case int:
+		return n, true
+	case int64:
+		if n < int64(math.MinInt) || n > int64(math.MaxInt) {
+			return 0, false
+		}
+		return int(n), true
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n {
+			return 0, false
+		}
+		if n < float64(math.MinInt) || n >= float64(math.MaxInt) {
+			if n != float64(math.MaxInt) || int64(math.MaxInt) == math.MaxInt64 {
+				return 0, false
+			}
+		}
+		return int(n), true
+	default:
+		return 0, false
+	}
+}
+
+func requireJSInt(vm *goja.Runtime, v goja.Value, sig, param string) int {
+	n, ok := parseStrictJSInt(v)
+	if !ok {
+		panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a finite integer", sig, param)))
+	}
+	return n
+}
+
+func requireJSPosInt(vm *goja.Runtime, v goja.Value, sig, param string) int {
+	n, ok := parseStrictJSInt(v)
+	if !ok || n <= 0 {
+		panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a positive finite integer", sig, param)))
+	}
+	return n
+}
+
+func requireJSNonNegInt(vm *goja.Runtime, v goja.Value, sig, param string) int {
+	n, ok := parseStrictJSInt(v)
+	if !ok || n < 0 {
+		panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a non-negative finite integer", sig, param)))
+	}
+	return n
+}
+
+func optJSNonNegInt(vm *goja.Runtime, v goja.Value, sig, param string) (int, bool) {
+	if isJSNullish(v) {
+		return 0, false
+	}
+	return requireJSNonNegInt(vm, v, sig, param), true
+}
+
 func (o jsOpts) optInt(key string) (int, bool) {
 	v, ok := o.get(key)
 	if !ok {
 		return 0, false
 	}
-	return int(v.ToInteger()), true
+	return parseStrictJSInt(v)
+}
+
+func (o jsOpts) optIntStrict(vm *goja.Runtime, key, sig string) (int, bool) {
+	v, ok := o.get(key)
+	if !ok {
+		return 0, false
+	}
+	return requireJSInt(vm, v, sig, key), true
 }
 
 func (o jsOpts) optPosInt(key string) (int, bool) {
@@ -66,10 +140,41 @@ func (o jsOpts) optPosInt(key string) (int, bool) {
 	if !ok {
 		return 0, false
 	}
-	if n := int(v.ToInteger()); n > 0 {
+	if n, ok := parseStrictJSInt(v); ok && n > 0 {
 		return n, true
 	}
 	return 0, false
+}
+
+func requireJSStringVal(vm *goja.Runtime, v goja.Value, fnSig, param string) string {
+	if isJSNullish(v) {
+		panic(vm.NewTypeError(fmt.Sprintf("%s requires %s", fnSig, param)))
+	}
+	return v.String()
+}
+
+func requireJSStringArg(vm *goja.Runtime, call goja.FunctionCall, idx int, fnSig, param string) string {
+	var v goja.Value
+	if idx >= 0 && idx < len(call.Arguments) {
+		v = call.Arguments[idx]
+	}
+	return requireJSStringVal(vm, v, fnSig, param)
+}
+
+func requireJSTrimmedStringVal(vm *goja.Runtime, v goja.Value, fnSig, param string) string {
+	s := strings.TrimSpace(requireJSStringVal(vm, v, fnSig, param))
+	if s == "" {
+		panic(vm.NewTypeError(fmt.Sprintf("%s: %s cannot be empty", fnSig, param)))
+	}
+	return s
+}
+
+func requireJSTrimmedStringArg(vm *goja.Runtime, call goja.FunctionCall, idx int, fnSig, param string) string {
+	var v goja.Value
+	if idx >= 0 && idx < len(call.Arguments) {
+		v = call.Arguments[idx]
+	}
+	return requireJSTrimmedStringVal(vm, v, fnSig, param)
 }
 
 func (o jsOpts) optStringSlice(vm *goja.Runtime, ctx context.Context, key, fnSig string) ([]string, bool) {
@@ -163,6 +268,84 @@ func extractJSStringArray(vm *goja.Runtime, ctx context.Context, obj *goja.Objec
 			if s == "" {
 				continue
 			}
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func isJSArray(v goja.Value) (*goja.Object, bool) {
+	if isJSNullish(v) {
+		return nil, false
+	}
+	obj, ok := v.(*goja.Object)
+	if !ok || obj.ClassName() != "Array" {
+		return nil, false
+	}
+	return obj, true
+}
+
+func isJSPlainObject(v goja.Value) (*goja.Object, bool) {
+	if isJSNullish(v) {
+		return nil, false
+	}
+	obj, ok := v.(*goja.Object)
+	if !ok || obj.ClassName() != "Object" {
+		return nil, false
+	}
+	return obj, true
+}
+
+func asJSString(v goja.Value) (string, bool) {
+	if isJSNullish(v) {
+		return "", false
+	}
+	if _, isObj := v.(*goja.Object); isObj {
+		return "", false
+	}
+	s, ok := v.Export().(string)
+	return s, ok
+}
+
+func asJSBool(v goja.Value) (bool, bool) {
+	if isJSNullish(v) {
+		return false, false
+	}
+	if _, isObj := v.(*goja.Object); isObj {
+		return false, false
+	}
+	b, ok := v.Export().(bool)
+	return b, ok
+}
+
+func asJSPositiveInt(v goja.Value) (int, bool) {
+	if n, ok := parseStrictJSInt(v); ok && n > 0 {
+		return n, true
+	}
+	return 0, false
+}
+
+func requireJSArray(vm *goja.Runtime, v goja.Value, fnSig string) *goja.Object {
+	arrObj, ok := isJSArray(v)
+	if !ok {
+		panic(vm.NewTypeError(fnSig + ": first argument must be an array"))
+	}
+	return arrObj
+}
+
+func requireJSStringArray(vm *goja.Runtime, ctx context.Context, v goja.Value, fnSig string) []string {
+	arrObj, ok := isJSArray(v)
+	if !ok {
+		panic(vm.NewTypeError(fnSig + ": first argument must be an array of strings"))
+	}
+	n := jsArrayLength(vm, arrObj, maxJSArrayLen, fnSig)
+	out := make([]string, 0, boundedSliceCap(n))
+	for i := range n {
+		checkJSLoopCtx(vm, ctx, i)
+		item := arrObj.Get(strconv.Itoa(i))
+		s, ok := asJSString(item)
+		if !ok {
+			panic(vm.NewTypeError(fmt.Sprintf("%s: item at index %d must be a string", fnSig, i)))
 		}
 		out = append(out, s)
 	}
@@ -278,4 +461,12 @@ func toJSValue(vm *goja.Runtime, v any) goja.Value {
 	default:
 		return vm.ToValue(v)
 	}
+}
+
+func decodeJSONToJSValue(vm *goja.Runtime, data []byte) (goja.Value, error) {
+	var parsed any
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return nil, err
+	}
+	return toJSValue(vm, parsed), nil
 }

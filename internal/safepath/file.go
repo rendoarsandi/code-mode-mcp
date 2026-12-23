@@ -13,6 +13,10 @@ func OpenRegularFileReadOnly(path string) (*os.File, os.FileInfo, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	return verifyOpenedRegularFileReadOnly(f, path)
+}
+
+func verifyOpenedRegularFileReadOnly(f *os.File, path string) (*os.File, os.FileInfo, error) {
 	info, err := f.Stat()
 	if err != nil {
 		_ = f.Close()

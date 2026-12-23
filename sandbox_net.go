@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -35,6 +34,7 @@ const (
 )
 
 var blockedNetPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),       // "this network" (RFC 1122 / RFC 6890)
 	netip.MustParsePrefix("100.64.0.0/10"),   // CGNAT
 	netip.MustParsePrefix("192.0.0.0/24"),    // IETF protocol assignments
 	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
@@ -42,6 +42,15 @@ var blockedNetPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
 	netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3
 	netip.MustParsePrefix("240.0.0.0/4"),     // reserved / broadcast
+	netip.MustParsePrefix("::/96"),           // deprecated IPv4-compatible IPv6
+	netip.MustParsePrefix("::ffff:0:0:0/96"), // SIIT IPv4-translated (RFC 2765)
+	netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 well-known prefix (RFC 6052)
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 local-use prefix (RFC 8215)
+	netip.MustParsePrefix("100::/64"),        // discard-only (RFC 6666)
+	netip.MustParsePrefix("2001::/23"),       // IETF protocol assignments (incl. Teredo 2001::/32)
+	netip.MustParsePrefix("2001:db8::/32"),   // documentation (RFC 3849)
+	netip.MustParsePrefix("2002::/16"),       // 6to4 (RFC 3056)
+	netip.MustParsePrefix("fec0::/10"),       // deprecated site-local (RFC 3879)
 }
 
 type netPolicy struct {
@@ -198,11 +207,11 @@ func isHostAllowed(host string, allowHosts []string) bool {
 }
 
 func isBlockedIP(addr netip.Addr) bool {
-	if !addr.IsValid() {
+	if !addr.IsValid() || addr.Zone() != "" {
 		return true
 	}
 	addr = addr.Unmap()
-	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() || !addr.IsGlobalUnicast() {
 		return true
 	}
 	for _, p := range blockedNetPrefixes {
@@ -339,12 +348,12 @@ func bindNetAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool) {
 		_ = vm.Set("net", goja.Undefined())
 		return
 	}
-	_ = vm.Set("net", map[string]any{
-		"fetch": func(call goja.FunctionCall) goja.Value {
+	_ = vm.Set("net", newHostAPIObject(vm,
+		hostAPIMethod{"fetch", func(call goja.FunctionCall) goja.Value {
 			sb := getSB()
 			return netFetch(vm, sb, policy, readOnly, call)
-		},
-	})
+		}},
+	))
 }
 
 func sanitizeNetError(err error) error {
@@ -405,10 +414,7 @@ func readBoundedResponseBody(r io.Reader, limit, contentLength int64) ([]byte, e
 
 func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, call goja.FunctionCall) goja.Value {
 	const sig = "net.fetch(url, opts?)"
-	if len(call.Arguments) < 1 {
-		panic(vm.NewTypeError(sig + " requires url"))
-	}
-	rawURL := strings.TrimSpace(call.Arguments[0].String())
+	rawURL := requireJSTrimmedStringArg(vm, call, 0, sig, "url")
 	u, err := validateFetchURL(rawURL, policy)
 	if err != nil {
 		panic(vm.NewGoError(sanitizeNetError(err)))
@@ -421,9 +427,9 @@ func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, c
 	encoding := "utf8"
 
 	if len(call.Arguments) >= 2 && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
-		obj, ok := call.Arguments[1].(*goja.Object)
+		obj, ok := isJSPlainObject(call.Arguments[1])
 		if !ok {
-			panic(vm.NewTypeError(sig + ": opts must be an object"))
+			panic(vm.NewTypeError(sig + ": opts must be a plain object"))
 		}
 		o := jsOpts{obj}
 		if m, ok := o.optString("method"); ok {
@@ -438,14 +444,26 @@ func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, c
 		if enc, ok := o.optString("encoding"); ok {
 			encoding = strings.ToLower(strings.TrimSpace(enc))
 		}
-		if b, ok := o.optString("body"); ok {
+		if bv, ok := o.get("body"); ok {
+			if _, isObj := bv.(*goja.Object); isObj {
+				panic(vm.NewTypeError(sig + ": opts.body must be a string (use JSON.stringify(...) for objects)"))
+			}
+			b, ok := bv.Export().(string)
+			if !ok {
+				panic(vm.NewTypeError(sig + ": opts.body must be a string (use JSON.stringify(...) for objects)"))
+			}
 			reqBody = b
 		}
-		if hv, ok := o.get("headers"); ok && !goja.IsUndefined(hv) && !goja.IsNull(hv) {
-			if hobj, ok := hv.(*goja.Object); ok {
-				for _, k := range hobj.Keys() {
-					headers[k] = formatJSVal(hobj.Get(k))
+		if hv, ok := o.get("headers"); ok {
+			hobj, ok := hv.(*goja.Object)
+			if !ok || hobj.ClassName() != "Object" {
+				panic(vm.NewTypeError(sig + ": opts.headers must be a plain object"))
+			}
+			for _, k := range hobj.Keys() {
+				if strings.TrimSpace(k) == "" {
+					panic(vm.NewTypeError(sig + ": opts.headers contains an empty header name"))
 				}
+				headers[k] = formatJSVal(hobj.Get(k))
 			}
 		}
 	}
@@ -542,24 +560,24 @@ func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, c
 	}
 	rawLen := len(raw)
 	var bodyStr string
-	var jsonFn func() any
+	var jsonFn func() goja.Value
 	if encoding == "base64" {
 		if rawLen > 0 {
 			encoded := make([]byte, base64.StdEncoding.EncodedLen(rawLen))
 			base64.StdEncoding.Encode(encoded, raw)
 			bodyStr = bytesToReadOnlyString(encoded)
 		}
-		jsonFn = func() any {
+		jsonFn = func() goja.Value {
 			panic(vm.NewGoError(errors.New("net.fetch: json() requires utf8 encoding")))
 		}
 	} else {
 		bodyStr = bytesToReadOnlyString(raw)
-		jsonFn = func() any {
-			var out any
-			if err := json.Unmarshal(raw, &out); err != nil {
+		jsonFn = func() goja.Value {
+			val, err := decodeJSONToJSValue(vm, raw)
+			if err != nil {
 				panic(vm.NewGoError(fmt.Errorf("net.fetch: json parse error: %w", err)))
 			}
-			return out
+			return val
 		}
 	}
 

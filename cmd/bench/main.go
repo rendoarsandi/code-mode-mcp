@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,32 +14,63 @@ import (
 	"code-mode-mcp/bench"
 )
 
-func main() {
-	if len(os.Args) < 2 {
-		printUsage()
-		os.Exit(1)
-	}
-	sub := os.Args[1]
-	switch sub {
-	case "offline":
-		runOfflineCLI(os.Args[2:])
-	case "mcp":
-		runMCPCLI(os.Args[2:])
-	case "live":
-		runLiveCLI(os.Args[2:])
-	case "worktree":
-		runWorktreeCLI(os.Args[2:])
-	case "-h", "--help", "help":
-		printUsage()
-	default:
-		fmt.Fprintf(os.Stderr, "unknown subcommand %q\n\n", sub)
-		printUsage()
-		os.Exit(1)
+type benchDeps struct {
+	buildOrFindServer        func(repoRoot, serverBin string) (string, func(), error)
+	runOfflineBenchmark      func(serverBin string) (*bench.OfflineReport, error)
+	formatOfflineMarkdown    func(r *bench.OfflineReport) string
+	serveMCP                 func(serverBin, resultsPath string, in io.Reader, out io.Writer) error
+	runLiveSuite             func(ctx context.Context, cfg bench.LiveConfig) ([]bench.LiveRunRecord, error)
+	formatLiveABMarkdown     func(records []bench.LiveRunRecord) string
+	runWorktreeAB            func(ctx context.Context, cfg bench.WorktreeBenchConfig) ([]bench.WorktreeRunResult, error)
+	formatWorktreeABMarkdown func(results []bench.WorktreeRunResult) string
+}
+
+func defaultBenchDeps() benchDeps {
+	return benchDeps{
+		buildOrFindServer:     bench.BuildOrFindServer,
+		runOfflineBenchmark:   bench.RunOfflineBenchmark,
+		formatOfflineMarkdown: bench.FormatOfflineMarkdown,
+		serveMCP: func(serverBin, resultsPath string, in io.Reader, out io.Writer) error {
+			return bench.NewMCPBenchServer(serverBin, resultsPath).ServeStdio(in, out)
+		},
+		runLiveSuite:             bench.RunLiveSuite,
+		formatLiveABMarkdown:     bench.FormatLiveABMarkdown,
+		runWorktreeAB:            bench.RunWorktreeAB,
+		formatWorktreeABMarkdown: bench.FormatWorktreeABMarkdown,
 	}
 }
 
-func printUsage() {
-	fmt.Println(`code-mode-bench — Accuracy & Token Usage Benchmark Suite for code-mode-mcp
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, defaultBenchDeps()))
+}
+
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer, deps benchDeps) int {
+	if len(args) < 1 {
+		printUsage(stdout)
+		return 1
+	}
+	sub := args[0]
+	switch sub {
+	case "offline":
+		return runOfflineCLI(args[1:], stdout, stderr, deps)
+	case "mcp":
+		return runMCPCLI(args[1:], stdin, stdout, stderr, deps)
+	case "live":
+		return runLiveCLI(args[1:], stdout, stderr, deps)
+	case "worktree":
+		return runWorktreeCLI(args[1:], stdout, stderr, deps)
+	case "-h", "--help", "help":
+		printUsage(stdout)
+		return 0
+	default:
+		fmt.Fprintf(stderr, "unknown subcommand %q\n\n", sub)
+		printUsage(stdout)
+		return 1
+	}
+}
+
+func printUsage(w io.Writer) {
+	fmt.Fprintln(w, `code-mode-bench — Accuracy & Token Usage Benchmark Suite for code-mode-mcp
 
 Subcommands:
   offline   Run deterministic offline tool-accuracy & native-vs-code-mode token benchmarks.
@@ -93,61 +125,73 @@ func parseDelimitedFlag(raw, sep string) []string {
 	return out
 }
 
-func runOfflineCLI(args []string) {
-	fs := flag.NewFlagSet("offline", flag.ExitOnError)
+func runOfflineCLI(args []string, stdout, stderr io.Writer, deps benchDeps) int {
+	fs := flag.NewFlagSet("offline", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	serverBin := fs.String("server", "", "Path to prebuilt code-mode-mcp binary (auto-built if empty)")
 	jsonOut := fs.String("json", "", "Optional path to write full JSON benchmark report")
-	_ = fs.Parse(args)
-
-	bin, cleanup, err := bench.BuildOrFindServer(findRepoRoot(), *serverBin)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+	if err := fs.Parse(args); err != nil {
+		return 2
 	}
-	defer cleanup()
 
-	rep, err := bench.RunOfflineBenchmark(bin)
+	bin, cleanup, err := deps.buildOrFindServer(findRepoRoot(), *serverBin)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
 	}
-	fmt.Print(bench.FormatOfflineMarkdown(rep))
+	if cleanup != nil {
+		defer cleanup()
+	}
+
+	rep, err := deps.runOfflineBenchmark(bin)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	fmt.Fprint(stdout, deps.formatOfflineMarkdown(rep))
 
 	if *jsonOut != "" {
 		if err := writeJSONReport(*jsonOut, rep); err != nil {
-			fmt.Fprintf(os.Stderr, "failed writing json report: %v\n", err)
-			os.Exit(1)
+			fmt.Fprintf(stderr, "failed writing json report: %v\n", err)
+			return 1
 		}
-		fmt.Fprintf(os.Stderr, "Wrote JSON report to %s\n", *jsonOut)
+		fmt.Fprintf(stderr, "Wrote JSON report to %s\n", *jsonOut)
 	}
 
 	if rep.AccuracyPassed != rep.AccuracyTotal {
-		os.Exit(2)
+		return 2
 	}
+	return 0
 }
 
-func runMCPCLI(args []string) {
-	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
+func runMCPCLI(args []string, stdin io.Reader, stdout, stderr io.Writer, deps benchDeps) int {
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	serverBin := fs.String("server", "", "Path to prebuilt code-mode-mcp binary (auto-built if empty)")
 	resultsPath := fs.String("results", ".bench-results.json", "Path to persist live A/B run results JSON")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
 
-	bin, cleanup, err := bench.BuildOrFindServer(findRepoRoot(), *serverBin)
+	bin, cleanup, err := deps.buildOrFindServer(findRepoRoot(), *serverBin)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
 	}
-	defer cleanup()
+	if cleanup != nil {
+		defer cleanup()
+	}
 
-	srv := bench.NewMCPBenchServer(bin, *resultsPath)
-	if err := srv.ServeStdio(os.Stdin, os.Stdout); err != nil {
-		fmt.Fprintf(os.Stderr, "mcp server error: %v\n", err)
-		os.Exit(1)
+	if err := deps.serveMCP(bin, *resultsPath, stdin, stdout); err != nil {
+		fmt.Fprintf(stderr, "mcp server error: %v\n", err)
+		return 1
 	}
+	return 0
 }
 
-func runLiveCLI(args []string) {
-	fs := flag.NewFlagSet("live", flag.ExitOnError)
+func runLiveCLI(args []string, stdout, stderr io.Writer, deps benchDeps) int {
+	fs := flag.NewFlagSet("live", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	serverBin := fs.String("server", "", "Path to prebuilt code-mode-mcp binary (auto-built if empty)")
 	provider := fs.String("provider", "mock", "LLM provider: mock (direct API-key providers are disabled; use 'mcp' subcommand)")
 	model := fs.String("model", "mock-deterministic", "Model label for report metadata")
@@ -156,19 +200,23 @@ func runLiveCLI(args []string) {
 	label := fs.String("label", "", "Optional experiment label")
 	maxTurns := fs.Int("max-turns", 20, "Max turns per task")
 	jsonOut := fs.String("json", "", "Optional path to write JSON report")
-	_ = fs.Parse(args)
-
-	bin, cleanup, err := bench.BuildOrFindServer(findRepoRoot(), *serverBin)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+	if err := fs.Parse(args); err != nil {
+		return 2
 	}
-	defer cleanup()
+
+	bin, cleanup, err := deps.buildOrFindServer(findRepoRoot(), *serverBin)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if cleanup != nil {
+		defer cleanup()
+	}
 
 	arms := parseDelimitedFlag(*armsCSV, ",")
 	taskIDs := parseDelimitedFlag(*tasksCSV, ",")
 
-	records, err := bench.RunLiveSuite(context.Background(), bench.LiveConfig{
+	records, err := deps.runLiveSuite(context.Background(), bench.LiveConfig{
 		ServerBin: bin,
 		Provider:  *provider,
 		Model:     *model,
@@ -178,21 +226,23 @@ func runLiveCLI(args []string) {
 		MaxTurns:  *maxTurns,
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "live benchmark error: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "live benchmark error: %v\n", err)
+		return 1
 	}
-	fmt.Print(bench.FormatLiveABMarkdown(records))
+	fmt.Fprint(stdout, deps.formatLiveABMarkdown(records))
 
 	if *jsonOut != "" {
 		if err := writeJSONReport(*jsonOut, records); err != nil {
-			fmt.Fprintf(os.Stderr, "failed writing json report: %v\n", err)
-			os.Exit(1)
+			fmt.Fprintf(stderr, "failed writing json report: %v\n", err)
+			return 1
 		}
 	}
+	return 0
 }
 
-func runWorktreeCLI(args []string) {
-	fs := flag.NewFlagSet("worktree", flag.ExitOnError)
+func runWorktreeCLI(args []string, stdout, stderr io.Writer, deps benchDeps) int {
+	fs := flag.NewFlagSet("worktree", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	repoPath := fs.String("repo", "", "Path to target git repository (required)")
 	gitRef := fs.String("ref", "HEAD", "Git ref/commit/branch to detach worktrees at (default HEAD)")
 	model := fs.String("model", "gemini-4-neon-low", "Model ID for agy CLI (e.g. gemini-4-neon-low)")
@@ -209,32 +259,34 @@ func runWorktreeCLI(args []string) {
 	timeout := fs.Duration("timeout", 5*time.Minute, "Per-arm timeout")
 	patchDir := fs.String("save-patches", "", "Optional directory to save each arm's full git patch and final response")
 	jsonOut := fs.String("json", "", "Optional path to write full JSON results")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
 
 	if strings.TrimSpace(*repoPath) == "" {
-		fmt.Fprintln(os.Stderr, "error: -repo is required")
+		fmt.Fprintln(stderr, "error: -repo is required")
 		fs.Usage()
-		os.Exit(1)
+		return 1
 	}
 	taskPrompt := strings.TrimSpace(*prompt)
 	if *promptFile != "" {
 		raw, err := os.ReadFile(*promptFile)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "error reading -prompt-file: %v\n", err)
-			os.Exit(1)
+			fmt.Fprintf(stderr, "error reading -prompt-file: %v\n", err)
+			return 1
 		}
 		taskPrompt = strings.TrimSpace(string(raw))
 	}
 	if taskPrompt == "" {
-		fmt.Fprintln(os.Stderr, "error: -prompt or -prompt-file is required")
+		fmt.Fprintln(stderr, "error: -prompt or -prompt-file is required")
 		fs.Usage()
-		os.Exit(1)
+		return 1
 	}
 
 	arms := parseDelimitedFlag(*armsCSV, ",")
 	expect := parseDelimitedFlag(*expectCSV, "||")
 
-	results, err := bench.RunWorktreeAB(context.Background(), bench.WorktreeBenchConfig{
+	results, err := deps.runWorktreeAB(context.Background(), bench.WorktreeBenchConfig{
 		RepoPath:         *repoPath,
 		GitRef:           *gitRef,
 		TaskID:           *taskID,
@@ -249,20 +301,21 @@ func runWorktreeCLI(args []string) {
 		AgyBin:           *agyBin,
 		Timeout:          *timeout,
 		PatchDir:         *patchDir,
-		Progress:         os.Stderr,
+		Progress:         stderr,
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "worktree benchmark error: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "worktree benchmark error: %v\n", err)
+		return 1
 	}
 
-	fmt.Print(bench.FormatWorktreeABMarkdown(results))
+	fmt.Fprint(stdout, deps.formatWorktreeABMarkdown(results))
 
 	if *jsonOut != "" {
 		if err := writeJSONReport(*jsonOut, results); err != nil {
-			fmt.Fprintf(os.Stderr, "failed writing json report: %v\n", err)
-			os.Exit(1)
+			fmt.Fprintf(stderr, "failed writing json report: %v\n", err)
+			return 1
 		}
-		fmt.Fprintf(os.Stderr, "Wrote JSON report to %s\n", *jsonOut)
+		fmt.Fprintf(stderr, "Wrote JSON report to %s\n", *jsonOut)
 	}
+	return 0
 }

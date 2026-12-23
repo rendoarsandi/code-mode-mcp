@@ -5,24 +5,48 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
+	"unsafe"
 )
 
+func appendQuoted(b *strings.Builder, s string) {
+	var stack [128]byte
+	b.Write(strconv.AppendQuote(stack[:0], s))
+}
+
+func appendInt(b *strings.Builder, n int64) {
+	var stack [24]byte
+	b.Write(strconv.AppendInt(stack[:0], n, 10))
+}
+
+func decimalLen(n int) int {
+	if n < 0 {
+		return 1 + decimalLen(-n)
+	}
+	d := 1
+	for n >= 10 {
+		n /= 10
+		d++
+	}
+	return d
+}
+
 func marshalCompactNoEscape(v any) string {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
+	var sb strings.Builder
+	enc := json.NewEncoder(&sb)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(v); err != nil {
 		return fmt.Sprintf("%v", v)
 	}
-	return strings.TrimRight(buf.String(), "\n")
+	return strings.TrimRight(sb.String(), "\n")
 }
 
-func formatOutputContinuationHint(res ExecResult) string {
+func formatOutputContinuationHintSuffix(res ExecResult) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "code_read({ outputId: %q, outputOffset: %d", res.OutputId, res.NextOffset)
 	if res.SessionId != "" && res.SessionId != getServerDefaultSession() {
-		fmt.Fprintf(&b, ", sessionId: %q", res.SessionId)
+		b.WriteString(", sessionId: ")
+		appendQuoted(&b, res.SessionId)
 	}
 	if res.resolvedCwd != "" {
 		defaultReadCwd := strings.TrimSpace(getServerReadDefaultCwd())
@@ -35,16 +59,54 @@ func formatOutputContinuationHint(res ExecResult) string {
 			}
 		}
 		if canon, err := resolveCanonicalDir(defaultReadCwd); err != nil || canon != res.resolvedCwd {
-			fmt.Fprintf(&b, ", cwd: %q", res.resolvedCwd)
+			b.WriteString(", cwd: ")
+			appendQuoted(&b, res.resolvedCwd)
 		}
 	}
 	b.WriteString(" })")
 	return b.String()
 }
 
+func formatOutputContinuationHintWithSuffix(outputID string, nextOffset int, suffix string) string {
+	return fmt.Sprintf("code_read({ outputId: %q, outputOffset: %d%s", outputID, nextOffset, suffix)
+}
+
+func formatOutputContinuationHint(res ExecResult) string {
+	return formatOutputContinuationHintWithSuffix(res.OutputId, res.NextOffset, formatOutputContinuationHintSuffix(res))
+}
+
+func truncatedStdoutFooterReserve(maxOutClamped bool, sessionID, resolvedCwd string, hasResult, dryRun bool) int {
+	// Base covers: "\n" after stdout (1) + truncation notice static text/numbers/outputId/base hint (~317) + meta "[999999ms]" (10).
+	reserve := 328
+	if maxOutClamped {
+		reserve += 36 // " | maxOutputBytes capped at 10000"
+	}
+	if hasResult {
+		reserve += 35 // "[result omitted: stdout truncated]\n"
+	}
+	if sessionID != "" {
+		// Account for Go %q escaping of backslashes/quotes/control chars in hint + " | session=%s".
+		reserve += len(sessionID)*4 + 28
+	}
+	if resolvedCwd != "" {
+		// Account for Go %q escaping of backslashes/quotes/control chars in ", cwd: %q".
+		reserve += len(resolvedCwd)*2 + 18
+	}
+	if dryRun {
+		reserve += 14 // " | dryRun=true"
+	}
+	reserve += 48 // slack for meta suffixes such as " | rolledBack=true" and short " | edited=..."
+	return reserve
+}
+
 // formatExecResult renders ExecResult as compact plain text without JSON-escaping stdout/diffs.
 func formatExecResult(res ExecResult) string {
 	var b strings.Builder
+	est := len(res.Stdout) + 64
+	if res.hasRenderedResult {
+		est += len(res.renderedResult)
+	}
+	b.Grow(min(est, maxOutByteLimit))
 	if res.Stdout != "" {
 		b.WriteString(strings.TrimRight(res.Stdout, "\n"))
 		b.WriteByte('\n')
@@ -96,7 +158,7 @@ func renderInlineResult(v any) string {
 
 func compactPrettyJSONString(s string) (string, bool) {
 	trimmed := strings.TrimSpace(s)
-	if len(trimmed) < 2 || !strings.ContainsRune(trimmed, '\n') {
+	if len(trimmed) < 2 || strings.IndexByte(trimmed, '\n') < 0 {
 		return s, false
 	}
 	first, last := trimmed[0], trimmed[len(trimmed)-1]
@@ -104,16 +166,24 @@ func compactPrettyJSONString(s string) (string, bool) {
 		return s, false
 	}
 	var buf bytes.Buffer
-	if err := json.Compact(&buf, []byte(trimmed)); err != nil {
+	buf.Grow(len(trimmed))
+	src := unsafe.Slice(unsafe.StringData(trimmed), len(trimmed))
+	if err := json.Compact(&buf, src); err != nil {
 		return s, false
 	}
 	if buf.Len() >= len(s) {
 		return s, false
 	}
-	return buf.String(), true
+	out := buf.Bytes()
+	return unsafe.String(unsafe.SliceData(out), len(out)), true
 }
 
+var renderInlineResultHook func()
+
 func renderInlineResultForBudget(v any, budget int) string {
+	if renderInlineResultHook != nil {
+		renderInlineResultHook()
+	}
 	s := renderInlineResult(v)
 	if len(s) <= budget {
 		return s
@@ -138,22 +208,56 @@ func cacheTruncatedInlineResult(res *ExecResult, sessionID, root string) {
 	}
 	remain := maxInline - used
 	rendered := renderInlineResultForBudget(res.Result, remain-inlineMetaReserve)
+	res.renderedResult = rendered
+	res.hasRenderedResult = true
 	if len(rendered) <= remain-inlineMetaReserve {
 		return
 	}
 	res.resultOutputId = globalOutputCache.put(rendered, sessionID, root)
 }
 
-func formatResultTruncationFooter(res ExecResult, shown, origLen int) string {
-	if res.resultOutputId == "" {
-		return fmt.Sprintf("[result truncated: showed %d/%d bytes — print filtered fields]\n", shown, origLen)
+func resultTruncationFooterMaxLen(outputID string, origLen int, hintSuffix string) int {
+	// Matches writeResultTruncationFooter with shown=origLen, dropped=0.
+	const staticLen = len("[result truncated: showed ") +
+		len("/") +
+		len(" bytes (") +
+		len(" dropped) | outputId=") +
+		len(" nextOffset=") +
+		len(" — call code_read({ outputId: ") +
+		len(", outputOffset: ") +
+		len(" to continue, or print filtered fields]\n")
+	var qbuf [128]byte
+	quotedIDLen := len(strconv.AppendQuote(qbuf[:0], outputID))
+	origDigits := decimalLen(origLen)
+	return staticLen + origDigits*5 + len(outputID) + quotedIDLen + len(hintSuffix)
+}
+
+func writeResultTruncationFooter(b *strings.Builder, outputID string, shown, origLen int, hintSuffix string) {
+	if outputID == "" {
+		b.WriteString("[result truncated: showed ")
+		appendInt(b, int64(shown))
+		b.WriteByte('/')
+		appendInt(b, int64(origLen))
+		b.WriteString(" bytes — print filtered fields]\n")
+		return
 	}
 	dropped := max(origLen-shown, 0)
-	hintRes := res
-	hintRes.OutputId = res.resultOutputId
-	hintRes.NextOffset = shown
-	return fmt.Sprintf("[result truncated: showed %d/%d bytes (%d dropped) | outputId=%s nextOffset=%d — call %s to continue, or print filtered fields]\n",
-		shown, origLen, dropped, res.resultOutputId, shown, formatOutputContinuationHint(hintRes))
+	b.WriteString("[result truncated: showed ")
+	appendInt(b, int64(shown))
+	b.WriteByte('/')
+	appendInt(b, int64(origLen))
+	b.WriteString(" bytes (")
+	appendInt(b, int64(dropped))
+	b.WriteString(" dropped) | outputId=")
+	b.WriteString(outputID)
+	b.WriteString(" nextOffset=")
+	appendInt(b, int64(shown))
+	b.WriteString(" — call code_read({ outputId: ")
+	appendQuoted(b, outputID)
+	b.WriteString(", outputOffset: ")
+	appendInt(b, int64(shown))
+	b.WriteString(hintSuffix)
+	b.WriteString(" to continue, or print filtered fields]\n")
 }
 
 func writeExecInlineResult(b *strings.Builder, res ExecResult) {
@@ -173,7 +277,12 @@ func writeExecInlineResult(b *strings.Builder, res ExecResult) {
 		b.WriteString("[result omitted: stdout filled inline budget]\n")
 		return
 	}
-	rendered := renderInlineResultForBudget(res.Result, remain-inlineMetaReserve)
+	var rendered string
+	if res.hasRenderedResult {
+		rendered = res.renderedResult
+	} else {
+		rendered = renderInlineResultForBudget(res.Result, remain-inlineMetaReserve)
+	}
 	if len(rendered) <= remain-inlineMetaReserve {
 		b.WriteString("=> ")
 		b.WriteString(rendered)
@@ -182,9 +291,10 @@ func writeExecInlineResult(b *strings.Builder, res ExecResult) {
 	}
 	origLen := len(rendered)
 	overhead := inlineTruncOverhead
+	hintSuffix := ""
 	if res.resultOutputId != "" {
-		maxFooter := formatResultTruncationFooter(res, origLen, origLen)
-		overhead = len(maxFooter) + inlineMetaReserve
+		hintSuffix = formatOutputContinuationHintSuffix(res)
+		overhead = resultTruncationFooterMaxLen(res.resultOutputId, origLen, hintSuffix) + inlineMetaReserve
 	}
 	truncBudget := remain - overhead
 	if truncBudget < 32 && len(res.Stdout) > 0 {
@@ -198,7 +308,7 @@ func writeExecInlineResult(b *strings.Builder, res ExecResult) {
 	b.WriteString("=> ")
 	b.WriteString(rendered)
 	b.WriteByte('\n')
-	b.WriteString(formatResultTruncationFooter(res, len(rendered), origLen))
+	writeResultTruncationFooter(b, res.resultOutputId, len(rendered), origLen, hintSuffix)
 }
 
 func writeExecDiagnostics(b *strings.Builder, res ExecResult) {
@@ -262,20 +372,27 @@ func writeExecError(b *strings.Builder, res ExecResult) {
 }
 
 func writeExecMeta(b *strings.Builder, res ExecResult) {
-	meta := []string{fmt.Sprintf("%dms", res.DurationMs)}
+	b.WriteByte('[')
+	appendInt(b, res.DurationMs)
+	b.WriteString("ms")
 	if res.SessionId != "" {
-		meta = append(meta, "session="+res.SessionId)
+		b.WriteString(" | session=")
+		b.WriteString(res.SessionId)
 	}
 	if res.DryRun {
-		meta = append(meta, "dryRun=true")
+		b.WriteString(" | dryRun=true")
 	}
 	if res.RolledBack {
-		meta = append(meta, "rolledBack=true")
+		b.WriteString(" | rolledBack=true")
 	}
 	if len(res.EditedFiles) > 0 {
-		meta = append(meta, "edited="+strings.Join(res.EditedFiles, ","))
+		b.WriteString(" | edited=")
+		for i, f := range res.EditedFiles {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(f)
+		}
 	}
-	b.WriteByte('[')
-	b.WriteString(strings.Join(meta, " | "))
 	b.WriteByte(']')
 }

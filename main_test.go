@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -1623,4 +1624,270 @@ func TestCompactPrettyJSONOverflowAndCallersOmitEmptyFields(t *testing.T) {
 	if !strings.Contains(got, `"caller":"Caller"`) || !strings.Contains(got, `"hitLines":[3]`) {
 		t.Fatalf("unexpected fs.callers output: %s", got)
 	}
+}
+
+func resetServerGlobalsForTest(t *testing.T) {
+	t.Helper()
+	prevRoot := getConfiguredRoot()
+	prevCwd := getServerDefaultCwd()
+	prevReadCwd := getServerReadDefaultCwd()
+	prevSess := getServerDefaultSession()
+	prevAudit := setGlobalAuditLogger(nil)
+	prevNet := setGlobalNetPolicy(nil)
+
+	setConfiguredRoot("")
+	setServerDefaultCwd("")
+	setServerDefaultSession("")
+
+	t.Cleanup(func() {
+		closeGlobalAuditLogger()
+		closeGlobalNetPolicy()
+		setGlobalAuditLogger(prevAudit)
+		setGlobalNetPolicy(prevNet)
+		setConfiguredRoot(prevRoot)
+		setServerDefaultCwd(prevCwd)
+		if prevReadCwd != prevCwd {
+			setServerReadDefaultCwd(prevReadCwd)
+		}
+		setServerDefaultSession(prevSess)
+	})
+}
+
+func TestRunStartupFlagsEnvPrecedenceAndErrors(t *testing.T) {
+	t.Run("defaults when no flags or env", func(t *testing.T) {
+		resetServerGlobalsForTest(t)
+		var stderr bytes.Buffer
+		var gotWorkers int
+		called := false
+		code := run(
+			nil,
+			strings.NewReader(""),
+			&bytes.Buffer{},
+			&stderr,
+			func(string) string { return "" },
+			func(_ io.Reader, _ io.Writer, workers int) error {
+				called = true
+				gotWorkers = workers
+				if getConfiguredRoot() != "" || getServerDefaultCwd() != "" || getServerDefaultSession() != "" {
+					t.Errorf("expected empty root/cwd/session defaults")
+				}
+				if getGlobalAuditLogger() != nil || getGlobalNetPolicy() != nil {
+					t.Errorf("expected nil audit logger and net policy by default")
+				}
+				return nil
+			},
+		)
+		if code != 0 || !called || gotWorkers != defaultStdioWorkers || stderr.Len() != 0 {
+			t.Fatalf("unexpected result: code=%d called=%v workers=%d stderr=%q", code, called, gotWorkers, stderr.String())
+		}
+	})
+
+	t.Run("help and invalid flags exit 2 matching flag.ExitOnError", func(t *testing.T) {
+		resetServerGlobalsForTest(t)
+		var stderr bytes.Buffer
+		code := run([]string{"-h"}, strings.NewReader(""), &bytes.Buffer{}, &stderr, func(string) string { return "" }, func(io.Reader, io.Writer, int) error {
+			t.Fatal("serve should not be called on -h")
+			return nil
+		})
+		if code != 2 || !strings.Contains(stderr.String(), "Usage of code-mode-mcp:") {
+			t.Fatalf("expected exit 0 with usage, got code=%d stderr=%q", code, stderr.String())
+		}
+
+		stderr.Reset()
+		code = run([]string{"-unknown-flag"}, strings.NewReader(""), &bytes.Buffer{}, &stderr, func(string) string { return "" }, func(io.Reader, io.Writer, int) error {
+			t.Fatal("serve should not be called on invalid flag")
+			return nil
+		})
+		if code != 2 || !strings.Contains(stderr.String(), "flag provided but not defined") {
+			t.Fatalf("expected exit 1 with flag error, got code=%d stderr=%q", code, stderr.String())
+		}
+	})
+
+	t.Run("CLI flags override environment variables and defers clean up globals", func(t *testing.T) {
+		resetServerGlobalsForTest(t)
+		flagDir := t.TempDir()
+		envDir := t.TempDir()
+		flagAudit := filepath.Join(t.TempDir(), "flag-audit.jsonl")
+		envAudit := filepath.Join(t.TempDir(), "env-audit.jsonl")
+		canonFlagDir, err := resolveCanonicalDir(flagDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		env := map[string]string{
+			"CODE_MODE_CWD":               envDir,
+			"CODE_MODE_WORKERS":           "9",
+			"CODE_MODE_DEFAULT_SESSION":   "env-session",
+			"CODE_MODE_AUDIT_LOG":         envAudit,
+			"CODE_MODE_ALLOW_FETCH":       "0",
+			"CODE_MODE_FETCH_ALLOW_HOSTS": "env.example.com",
+		}
+		var stderr bytes.Buffer
+		var gotWorkers int
+		code := run(
+			[]string{
+				"-cwd", flagDir,
+				"-workers", "3",
+				"-default-session", "flag-session",
+				"-audit-log", flagAudit,
+				"-allow-fetch",
+				"-fetch-allow-hosts", "api.example.com, *.github.com",
+			},
+			strings.NewReader(""),
+			&bytes.Buffer{},
+			&stderr,
+			func(k string) string { return env[k] },
+			func(_ io.Reader, _ io.Writer, workers int) error {
+				gotWorkers = workers
+				if getConfiguredRoot() != canonFlagDir || getServerDefaultCwd() != canonFlagDir {
+					t.Errorf("cwd mismatch: root=%q default=%q want=%q", getConfiguredRoot(), getServerDefaultCwd(), canonFlagDir)
+				}
+				if getServerDefaultSession() != "flag-session" {
+					t.Errorf("session = %q, want flag-session", getServerDefaultSession())
+				}
+				if getGlobalAuditLogger() == nil {
+					t.Errorf("expected globalAuditLogger to be installed during serve")
+				}
+				p := getGlobalNetPolicy()
+				if p == nil || !p.Enabled || !slices.Equal(p.AllowHosts, []string{"api.example.com", "*.github.com"}) {
+					t.Errorf("unexpected netPolicy: %+v", p)
+				}
+				return nil
+			},
+		)
+		if code != 0 || gotWorkers != 3 || stderr.Len() != 0 {
+			t.Fatalf("code=%d workers=%d stderr=%q", code, gotWorkers, stderr.String())
+		}
+		if getGlobalAuditLogger() != nil {
+			t.Fatalf("expected closeGlobalAuditLogger defer to clear globalAuditLogger")
+		}
+		if getGlobalNetPolicy() != nil {
+			t.Fatalf("expected closeGlobalNetPolicy defer to clear globalNetPolicy")
+		}
+		if _, err := os.Stat(flagAudit); err != nil {
+			t.Fatalf("expected flag audit file to be created: %v", err)
+		}
+		if _, err := os.Stat(envAudit); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected env audit file not to be created, stat err=%v", err)
+		}
+	})
+
+	t.Run("environment fallbacks apply when flags are omitted", func(t *testing.T) {
+		for _, allowVal := range []string{"1", "true", "yes"} {
+			t.Run("CODE_MODE_ALLOW_FETCH="+allowVal, func(t *testing.T) {
+				resetServerGlobalsForTest(t)
+				envDir := t.TempDir()
+				canonEnvDir, err := resolveCanonicalDir(envDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				envAudit := filepath.Join(t.TempDir(), "env-audit.jsonl")
+				env := map[string]string{
+					"CODE_MODE_CWD":               envDir,
+					"CODE_MODE_WORKERS":           "6",
+					"CODE_MODE_DEFAULT_SESSION":   "env-sess",
+					"CODE_MODE_AUDIT_LOG":         envAudit,
+					"CODE_MODE_ALLOW_FETCH":       allowVal,
+					"CODE_MODE_FETCH_ALLOW_HOSTS": "docs.example.com",
+				}
+				var stderr bytes.Buffer
+				var gotWorkers int
+				code := run(
+					nil,
+					strings.NewReader(""),
+					&bytes.Buffer{},
+					&stderr,
+					func(k string) string { return env[k] },
+					func(_ io.Reader, _ io.Writer, workers int) error {
+						gotWorkers = workers
+						if getConfiguredRoot() != canonEnvDir || getServerDefaultCwd() != canonEnvDir {
+							t.Errorf("cwd mismatch: root=%q default=%q want=%q", getConfiguredRoot(), getServerDefaultCwd(), canonEnvDir)
+						}
+						if getServerDefaultSession() != "env-sess" {
+							t.Errorf("session = %q, want env-sess", getServerDefaultSession())
+						}
+						if getGlobalAuditLogger() == nil {
+							t.Errorf("expected globalAuditLogger to be set from env")
+						}
+						p := getGlobalNetPolicy()
+						if p == nil || !p.Enabled || !slices.Equal(p.AllowHosts, []string{"docs.example.com"}) {
+							t.Errorf("unexpected netPolicy from env: %+v", p)
+						}
+						return nil
+					},
+				)
+				if code != 0 || gotWorkers != 6 || stderr.Len() != 0 {
+					t.Fatalf("code=%d workers=%d stderr=%q", code, gotWorkers, stderr.String())
+				}
+				if getGlobalAuditLogger() != nil || getGlobalNetPolicy() != nil {
+					t.Fatalf("expected deferred cleanup of audit logger and net policy")
+				}
+			})
+		}
+	})
+
+	t.Run("error exits", func(t *testing.T) {
+		missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+		auditDirAsFile := t.TempDir()
+
+		tests := []struct {
+			name       string
+			args       []string
+			env        map[string]string
+			serveErr   error
+			wantStderr string
+		}{
+			{
+				name:       "invalid -workers flag",
+				args:       []string{"-workers", "0"},
+				wantStderr: "code-mode-mcp invalid -workers:",
+			},
+			{
+				name:       "invalid CODE_MODE_WORKERS env",
+				env:        map[string]string{"CODE_MODE_WORKERS": "abc"},
+				wantStderr: "code-mode-mcp invalid CODE_MODE_WORKERS:",
+			},
+			{
+				name:       "invalid -cwd flag",
+				args:       []string{"-cwd", missingDir},
+				wantStderr: "code-mode-mcp invalid -cwd:",
+			},
+			{
+				name:       "invalid CODE_MODE_CWD env",
+				env:        map[string]string{"CODE_MODE_CWD": missingDir},
+				wantStderr: "code-mode-mcp invalid CODE_MODE_CWD:",
+			},
+			{
+				name:       "invalid -audit-log path",
+				args:       []string{"-audit-log", auditDirAsFile},
+				wantStderr: "code-mode-mcp open audit log",
+			},
+			{
+				name:       "stdio server fatal error",
+				serveErr:   errors.New("stdin read failure"),
+				wantStderr: "code-mode-mcp fatal: stdin read failure",
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				resetServerGlobalsForTest(t)
+				var stderr bytes.Buffer
+				code := run(
+					tc.args,
+					strings.NewReader(""),
+					&bytes.Buffer{},
+					&stderr,
+					func(k string) string { return tc.env[k] },
+					func(io.Reader, io.Writer, int) error { return tc.serveErr },
+				)
+				if code != 1 {
+					t.Fatalf("code = %d, want 1 (stderr=%q)", code, stderr.String())
+				}
+				if !strings.Contains(stderr.String(), tc.wantStderr) {
+					t.Errorf("stderr = %q, want substring %q", stderr.String(), tc.wantStderr)
+				}
+			})
+		}
+	})
 }

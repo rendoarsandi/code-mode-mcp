@@ -690,3 +690,197 @@ func TestBoundedBufferRender_ReclaimPastMaxScanBytes(t *testing.T) {
 		t.Fatalf("expected reclaimed highlight late_section.go in output, got:\n%s", out)
 	}
 }
+
+func TestSummarizeOmittedContent_EarlyExitAndLanguages(t *testing.T) {
+	t.Run("early_exit_at_6_unique_sections", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString("=== sec_1.go ===\n")
+		sb.WriteString("=== sec_1.go ===\n") // duplicate should not count toward 6
+		sb.WriteString("diff --git a/sec_2.go b/sec_2.go\n")
+		sb.WriteString("--- sec_3.go ---\n")
+		sb.WriteString("--- a/ignored_diff_header.go\n")
+		sb.WriteString("--- /dev/null\n")
+		sb.WriteString("=== sec_4.go ===\n")
+		sb.WriteString("=== sec_5.go ===\n")
+		sb.WriteString("=== sec_6.go ===\n")
+		sb.WriteString("=== sec_7_should_not_appear.go ===\n")
+		sb.WriteString("func shouldNotAppear() {}\n")
+		// Pad with a large tail so early exit skips scanning the rest of the 256 KiB window.
+		sb.WriteString(strings.Repeat("  999: plain filler line without highlights\n", 4000))
+
+		lines, highlights, firstOff := summarizeOmittedContent(sb.String())
+		if lines != 4011 {
+			t.Fatalf("expected 4011 lines, got %d", lines)
+		}
+		if firstOff != 0 {
+			t.Fatalf("expected firstHighlightOffset=0, got %d", firstOff)
+		}
+		want := []string{
+			"=== sec_1.go ===",
+			"diff --git a/sec_2.go b/sec_2.go",
+			"--- sec_3.go ---",
+			"=== sec_4.go ===",
+			"=== sec_5.go ===",
+			"=== sec_6.go ===",
+		}
+		if len(highlights) != len(want) {
+			t.Fatalf("expected %d highlights, got %d: %v", len(want), len(highlights), highlights)
+		}
+		for i := range want {
+			if highlights[i] != want[i] {
+				t.Fatalf("highlight[%d] = %q, want %q", i, highlights[i], want[i])
+			}
+		}
+	})
+
+	t.Run("go_js_python_rust_diff_and_line_prefixes", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			input string
+			want  []string
+		}{
+			{
+				name: "go_and_line_prefixes",
+				input: strings.Join([]string{
+					"  12: func HandleRequest(w http.ResponseWriter) {",
+					"  1234567: type ServerConfig struct {",
+					"  12345678: func TooManyDigitsIgnored() {",
+					"  123abc: func NonDigitPrefixIgnored() {",
+					"  42: ",
+					"  99: var x = 1",
+				}, "\n") + "\n",
+				want: []string{
+					"func HandleRequest(w http.ResponseWriter)",
+					"type ServerConfig struct",
+				},
+			},
+			{
+				name: "javascript_typescript",
+				input: strings.Join([]string{
+					"function helper(a, b) {",
+					"class Widget {",
+					"export function renderView() {",
+					"export class Store {",
+					"const ignored = 1;",
+				}, "\n") + "\n",
+				want: []string{
+					"function helper(a, b)",
+					"class Widget",
+					"export function renderView()",
+					"export class Store",
+				},
+			},
+			{
+				name: "python_and_rust_and_smali",
+				input: strings.Join([]string{
+					"  10: def compute_score(items):",
+					"  20: pub fn process_batch(n: usize) -> usize {",
+					"  30: .method public run()V",
+					"  40: let ignored = 42;",
+				}, "\n") + "\n",
+				want: []string{
+					"def compute_score(items):",
+					"pub fn process_batch(n: usize) -> usize",
+					".method public run()V",
+				},
+			},
+			{
+				name: "diff_headers_and_decl_priority",
+				input: strings.Join([]string{
+					"diff --git a/foo.go b/foo.go",
+					"--- a/foo.go",
+					"--- /dev/null",
+					"+++ b/foo.go",
+					"--- custom section ---",
+					"func AfterDiff() {",
+				}, "\n") + "\n",
+				want: []string{
+					"diff --git a/foo.go b/foo.go",
+					"--- custom section ---",
+					"func AfterDiff()",
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, got, firstOff := summarizeOmittedContent(tc.input)
+				if firstOff < 0 {
+					t.Fatalf("expected non-negative firstHighlightOffset, got %d", firstOff)
+				}
+				if len(got) != len(tc.want) {
+					t.Fatalf("highlights count mismatch: got %v, want %v", got, tc.want)
+				}
+				for i := range tc.want {
+					if got[i] != tc.want[i] {
+						t.Fatalf("highlight[%d] = %q, want %q", i, got[i], tc.want[i])
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestBoundedBufferRender_BoundaryStraddleAndImmutability(t *testing.T) {
+	t.Run("reclaim_section_straddling_max_scan_boundary", func(t *testing.T) {
+		plainLine := strings.Repeat("p", 63) + "\n" // 64 bytes
+		var probe strings.Builder
+		for probe.Len() < 2000 {
+			probe.WriteString(plainLine)
+		}
+		// limit=2000 => tailBudget=400, maxMarkerBytes=320, headBudget=1278
+		headBytes := len(snapHeadPrefix(probe.String(), 2000-400-320-2))
+		var src strings.Builder
+		// Fill up to 2 bytes before headBytes + omittedMaxScanBytes so "=== straddle.go ==="
+		// starts 2 bytes before omittedMaxScanBytes (only "==" is in pass 1) and completes in the tail window.
+		for src.Len()+len(plainLine) <= headBytes+omittedMaxScanBytes-2 {
+			src.WriteString(plainLine)
+		}
+		padNeed := (headBytes + omittedMaxScanBytes - 2) - src.Len()
+		if padNeed > 0 {
+			src.WriteString(strings.Repeat("q", padNeed-1) + "\n")
+		}
+		src.WriteString("=== straddle.go ===\n")
+		src.WriteString(strings.Repeat(plainLine, 40))
+
+		b := &boundedBuffer{limit: 2000}
+		b.WriteString(src.String())
+		out, truncated, _, shown, nextOff, fullText := b.Render()
+		if !truncated || len(out) > b.limit {
+			t.Fatalf("unexpected render state: truncated=%v len=%d", truncated, len(out))
+		}
+		tailLen := shown - nextOff
+		_, wantHighlights, _ := summarizeOmittedContent(fullText[nextOff : len(fullText)-tailLen])
+		if len(wantHighlights) == 0 || wantHighlights[0] != "=== straddle.go ===" {
+			t.Fatalf("fixture did not expose straddling section: wantHighlights=%v", wantHighlights)
+		}
+		if !strings.Contains(out, "=== straddle.go ===") {
+			t.Fatalf("expected straddling section in output, got:\n%s", out)
+		}
+	})
+
+	t.Run("fullText_and_stdout_immutable_after_subsequent_writes", func(t *testing.T) {
+		b := &boundedBuffer{limit: 100}
+		b.WriteString("hello initial output\n")
+		out1, trunc1, _, _, _, _ := b.Render()
+		if trunc1 || out1 != "hello initial output\n" {
+			t.Fatalf("unexpected first render: trunc=%v out=%q", trunc1, out1)
+		}
+
+		// Write more data (still below maxCacheBytes) to trigger truncation and copy-on-write detachment.
+		b.WriteString(strings.Repeat("more-data-", 30) + "\n")
+		if out1 != "hello initial output\n" {
+			t.Fatalf("first render stdout was mutated by subsequent write: %q", out1)
+		}
+
+		_, trunc2, _, _, _, full2 := b.Render()
+		if !trunc2 {
+			t.Fatalf("expected second render to be truncated")
+		}
+		snapFull2 := strings.Clone(full2)
+		b.WriteString("appended after truncated render\n")
+		if full2 != snapFull2 {
+			t.Fatalf("fullText from Render was mutated by subsequent write")
+		}
+	})
+}

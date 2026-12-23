@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -509,6 +510,400 @@ func myersBuildResult[T int32 | int](a, midA, midB []string, prefix, aEnd, found
 	res.ops = ops
 	res.hasOps = true
 	return res
+}
+
+type myersEdit[T int32 | int] struct {
+	oldIdx T
+	newIdx T
+	kind   diffOpKind
+}
+
+type myersDiffFormatResult struct {
+	diff    string
+	added   int
+	removed int
+	hasDiff bool
+}
+
+// myersFormatUnifiedDiff computes exact added/removed line counts and formats
+// unified diff hunks directly from oldLines (a) and newLines (b) without
+// materializing an O(N+D) []diffOp slice.
+//
+// maxTraceD controls trace recording and formatting:
+//   - maxTraceD < 0: record trace up to myersHardCapD and always format (including fallback).
+//   - maxTraceD == 0: trace-free counting only (never allocates trace or formats).
+//   - maxTraceD > 0: record trace up to min(maxTraceD, maxD) and format only when
+//     total edit distance is <= maxTraceD.
+func myersFormatUnifiedDiff(path string, a, b []string, maxTraceD, maxDiffLines, baseLine int) myersDiffFormatResult {
+	// Trim common prefix and suffix first for speed.
+	prefix := 0
+	for prefix < len(a) && prefix < len(b) && a[prefix] == b[prefix] {
+		prefix++
+	}
+	aEnd, bEnd := len(a), len(b)
+	for aEnd > prefix && bEnd > prefix && a[aEnd-1] == b[bEnd-1] {
+		aEnd--
+		bEnd--
+	}
+
+	midA := a[prefix:aEnd]
+	midB := b[prefix:bEnd]
+	n, m := len(midA), len(midB)
+
+	alwaysFormat := maxTraceD < 0
+	buildFallback := func() myersDiffFormatResult {
+		res := myersDiffFormatResult{added: m, removed: n}
+		if !alwaysFormat {
+			return res
+		}
+		res.diff = formatSingleBlockDiff(path, a, b, prefix, aEnd, bEnd, maxDiffLines, baseLine)
+		res.hasDiff = true
+		return res
+	}
+
+	if n == 0 && m == 0 {
+		return myersDiffFormatResult{hasDiff: alwaysFormat}
+	}
+	if n == 0 {
+		res := myersDiffFormatResult{added: m}
+		if alwaysFormat || (maxTraceD > 0 && m <= maxTraceD) {
+			res.diff = formatSingleBlockDiff(path, a, b, prefix, aEnd, bEnd, maxDiffLines, baseLine)
+			res.hasDiff = true
+		}
+		return res
+	}
+	if m == 0 {
+		res := myersDiffFormatResult{removed: n}
+		if alwaysFormat || (maxTraceD > 0 && n <= maxTraceD) {
+			res.diff = formatSingleBlockDiff(path, a, b, prefix, aEnd, bEnd, maxDiffLines, baseLine)
+			res.hasDiff = true
+		}
+		return res
+	}
+
+	maxD := min(n+m, myersHardCapD)
+	// Exact lower bound: edit distance D >= |n - m|.
+	diffLen := n - m
+	if diffLen < 0 {
+		diffLen = -diffLen
+	}
+	if diffLen > maxD {
+		return buildFallback()
+	}
+
+	traceLimit := maxTraceD
+	if traceLimit < 0 || traceLimit > maxD {
+		traceLimit = maxD
+	}
+	maxEntries := traceLimit * (traceLimit + 1) / 2
+	initTraceCap := 0
+	if traceLimit > 0 {
+		initTraceCap = 64
+		if maxTraceD > 0 {
+			hintD := min(maxTraceD, traceLimit)
+			hintEntries := hintD * (hintD + 1) / 2
+			initTraceCap = max(initTraceCap, hintEntries)
+		}
+		initTraceCap = min(initTraceCap, min(maxEntries, 4096))
+	}
+
+	if len(a) <= math.MaxInt32 && len(b) <= math.MaxInt32 {
+		vLen := 2*maxD + 1
+		vBuf := myersVPool.Get().(*myersInt32Buf)
+		if cap(vBuf.s) < vLen {
+			vBuf.s = make([]int32, vLen)
+		}
+		v := vBuf.s[:vLen]
+		offset := maxD
+		lastD := -1
+		defer func() {
+			if lastD >= 0 {
+				clear(v[offset-lastD : offset+lastD+1])
+			}
+			if cap(vBuf.s) <= myersMaxPooledVCap {
+				myersVPool.Put(vBuf)
+			}
+		}()
+
+		var traceBuf *myersInt32Buf
+		var trace []int32
+		if traceLimit > 0 {
+			traceBuf = myersTracePool.Get().(*myersInt32Buf)
+			if cap(traceBuf.s) < initTraceCap {
+				traceBuf.s = make([]int32, 0, initTraceCap)
+			}
+			trace = traceBuf.s[:0]
+			defer func() {
+				if cap(trace) <= myersMaxPooledTraceCap {
+					traceBuf.s = trace[:0]
+					myersTracePool.Put(traceBuf)
+				}
+			}()
+		}
+
+		var foundD int
+		foundD, lastD, trace = myersForward(midA, midB, maxD, traceLimit, maxEntries, v, trace)
+		if foundD < 0 {
+			return buildFallback()
+		}
+		return myersBuildUnifiedDiff(path, a, b, n, m, prefix, foundD, traceLimit, maxDiffLines, baseLine, alwaysFormat, trace)
+	}
+
+	// Fallback path for len(a) > math.MaxInt32 || len(b) > math.MaxInt32 using int entries.
+	v := make([]int, 2*maxD+1)
+	var trace []int
+	if traceLimit > 0 {
+		trace = make([]int, 0, initTraceCap)
+	}
+	foundD, _, trace := myersForward(midA, midB, maxD, traceLimit, maxEntries, v, trace)
+	if foundD < 0 {
+		return buildFallback()
+	}
+	return myersBuildUnifiedDiff(path, a, b, n, m, prefix, foundD, traceLimit, maxDiffLines, baseLine, alwaysFormat, trace)
+}
+
+func myersBuildUnifiedDiff[T int32 | int](path string, oldLines, newLines []string, n, m, prefix, foundD, traceLimit, maxDiffLines, baseLine int, alwaysFormat bool, trace []T) myersDiffFormatResult {
+	added := (foundD + m - n) / 2
+	removed := (foundD + n - m) / 2
+	res := myersDiffFormatResult{added: added, removed: removed}
+	if !alwaysFormat && foundD > traceLimit {
+		return res
+	}
+	if foundD == 0 {
+		res.hasDiff = true
+		return res
+	}
+
+	// Backtrack only the foundD non-equal edit events in O(D) without allocating opEqual entries.
+	var stackEdits [64]myersEdit[T]
+	var edits []myersEdit[T]
+	if foundD <= len(stackEdits) {
+		edits = stackEdits[:foundD]
+	} else {
+		edits = make([]myersEdit[T], foundD)
+	}
+
+	x, y := n, m
+	for d := foundD; d > 0; d-- {
+		base := d * (d - 1) / 2
+		k := x - y
+		var prevK int
+		var kind diffOpKind
+		if k == -d || (k != d && trace[base+(k-1+d-1)/2] < trace[base+(k+1+d-1)/2]) {
+			prevK = k + 1
+			kind = opInsert
+		} else {
+			prevK = k - 1
+			kind = opDelete
+		}
+		prevX := int(trace[base+(prevK+d-1)/2])
+		prevY := prevX - prevK
+		edits[d-1] = myersEdit[T]{
+			oldIdx: T(prefix + prevX),
+			newIdx: T(prefix + prevY),
+			kind:   kind,
+		}
+		x, y = prevX, prevY
+	}
+
+	res.diff = formatUnifiedDiffFromEdits(path, oldLines, newLines, edits, maxDiffLines, baseLine)
+	res.hasDiff = true
+	return res
+}
+
+func writeDiffFileHeader(b *strings.Builder, path string) {
+	b.WriteString("--- a/")
+	b.WriteString(path)
+	b.WriteString("\n+++ b/")
+	b.WriteString(path)
+	b.WriteByte('\n')
+}
+
+func writeDiffHunkHeader(b *strings.Builder, oStart, oCount, nStart, nCount int) {
+	var buf [64]byte
+	p := append(buf[:0], "@@ -"...)
+	p = strconv.AppendInt(p, int64(oStart), 10)
+	p = append(p, ',')
+	p = strconv.AppendInt(p, int64(oCount), 10)
+	p = append(p, " +"...)
+	p = strconv.AppendInt(p, int64(nStart), 10)
+	p = append(p, ',')
+	p = strconv.AppendInt(p, int64(nCount), 10)
+	p = append(p, " @@\n"...)
+	b.Write(p)
+}
+
+func writeDiffOmittedFooter(b *strings.Builder, omitted int) {
+	var buf [64]byte
+	p := append(buf[:0], "... ("...)
+	p = strconv.AppendInt(p, int64(omitted), 10)
+	p = append(p, " more changed lines omitted)\n"...)
+	b.Write(p)
+}
+
+// formatSingleBlockDiff formats a single contiguous delete/insert block (pure insert,
+// pure delete, or massive-rewrite fallback) directly from oldLines and newLines.
+func formatSingleBlockDiff(path string, oldLines, newLines []string, prefix, aEnd, bEnd, maxDiffLines, baseLine int) string {
+	if aEnd == prefix && bEnd == prefix {
+		return ""
+	}
+	if maxDiffLines <= 0 {
+		maxDiffLines = 60
+	}
+	baseLine = max(baseLine, 1)
+
+	const ctxLines = 3
+	leadCtx := min(prefix, ctxLines)
+	trailCtx := min(len(oldLines)-aEnd, ctxLines)
+	oldStart := prefix - leadCtx
+	newStart := prefix - leadCtx
+	oldEnd := aEnd + trailCtx
+	newEnd := bEnd + trailCtx
+
+	var b strings.Builder
+	b.Grow(128 + 2*len(path))
+	writeDiffFileHeader(&b, path)
+	writeDiffHunkHeader(&b, baseLine+oldStart, oldEnd-oldStart, baseLine+newStart, newEnd-newStart)
+
+	shownChanged := 0
+	omittedChanged := 0
+	for i := oldStart; i < prefix; i++ {
+		b.WriteByte(' ')
+		b.WriteString(oldLines[i])
+		b.WriteByte('\n')
+	}
+	for i := prefix; i < aEnd; i++ {
+		if shownChanged < maxDiffLines {
+			b.WriteByte('-')
+			b.WriteString(oldLines[i])
+			b.WriteByte('\n')
+		} else {
+			omittedChanged++
+		}
+		shownChanged++
+	}
+	for i := prefix; i < bEnd; i++ {
+		if shownChanged < maxDiffLines {
+			b.WriteByte('+')
+			b.WriteString(newLines[i])
+			b.WriteByte('\n')
+		} else {
+			omittedChanged++
+		}
+		shownChanged++
+	}
+	for i := aEnd; i < oldEnd; i++ {
+		if shownChanged <= maxDiffLines {
+			b.WriteByte(' ')
+			b.WriteString(oldLines[i])
+			b.WriteByte('\n')
+		}
+	}
+	if omittedChanged > 0 {
+		writeDiffOmittedFooter(&b, omittedChanged)
+	}
+	return b.String()
+}
+
+// formatUnifiedDiffFromEdits formats sorted non-equal Myers edit events as a compact
+// multi-hunk unified diff directly from oldLines and newLines.
+func formatUnifiedDiffFromEdits[T int32 | int](path string, oldLines, newLines []string, edits []myersEdit[T], maxDiffLines, baseLine int) string {
+	if len(edits) == 0 {
+		return ""
+	}
+	if maxDiffLines <= 0 {
+		maxDiffLines = 60
+	}
+	baseLine = max(baseLine, 1)
+
+	const ctxLines = 3
+	var b strings.Builder
+	b.Grow(256 + 2*len(path))
+	writeDiffFileHeader(&b, path)
+
+	shownChanged := 0
+	omittedChanged := 0
+
+	for hStart := 0; hStart < len(edits); {
+		hEnd := hStart + 1
+		for hEnd < len(edits) {
+			prev := edits[hEnd-1]
+			prevAfterOld := int(prev.oldIdx)
+			if prev.kind == opDelete {
+				prevAfterOld++
+			}
+			if int(edits[hEnd].oldIdx)-prevAfterOld > 2*ctxLines {
+				break
+			}
+			hEnd++
+		}
+
+		first := edits[hStart]
+		last := edits[hEnd-1]
+		leadCtx := min(int(first.oldIdx), ctxLines)
+		oldStart := int(first.oldIdx) - leadCtx
+		newStart := int(first.newIdx) - leadCtx
+
+		lastAfterOld := int(last.oldIdx)
+		lastAfterNew := int(last.newIdx)
+		if last.kind == opDelete {
+			lastAfterOld++
+		} else {
+			lastAfterNew++
+		}
+		trailCtx := min(len(oldLines)-lastAfterOld, ctxLines)
+		oldEnd := lastAfterOld + trailCtx
+		newEnd := lastAfterNew + trailCtx
+
+		writeDiffHunkHeader(&b, baseLine+oldStart, oldEnd-oldStart, baseLine+newStart, newEnd-newStart)
+
+		curOld := oldStart
+		for i := hStart; i < hEnd; i++ {
+			e := edits[i]
+			targetOld := int(e.oldIdx)
+			for ; curOld < targetOld; curOld++ {
+				if shownChanged <= maxDiffLines {
+					b.WriteByte(' ')
+					b.WriteString(oldLines[curOld])
+					b.WriteByte('\n')
+				}
+			}
+			if e.kind == opDelete {
+				if shownChanged < maxDiffLines {
+					b.WriteByte('-')
+					b.WriteString(oldLines[targetOld])
+					b.WriteByte('\n')
+				} else {
+					omittedChanged++
+				}
+				shownChanged++
+				curOld++
+			} else {
+				if shownChanged < maxDiffLines {
+					b.WriteByte('+')
+					b.WriteString(newLines[int(e.newIdx)])
+					b.WriteByte('\n')
+				} else {
+					omittedChanged++
+				}
+				shownChanged++
+			}
+		}
+		for ; curOld < oldEnd; curOld++ {
+			if shownChanged <= maxDiffLines {
+				b.WriteByte(' ')
+				b.WriteString(oldLines[curOld])
+				b.WriteByte('\n')
+			}
+		}
+
+		hStart = hEnd
+	}
+
+	if omittedChanged > 0 {
+		writeDiffOmittedFooter(&b, omittedChanged)
+	}
+	return b.String()
 }
 
 // formatDiffStat formats precomputed line counts as a one-line summary like "src/app.js (+2/-1 lines)".

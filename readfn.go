@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"slices"
 	"strings"
@@ -139,6 +140,68 @@ func formatFnResultText(lines []string, startLine, endLine int) string {
 	}
 	endLine = min(endLine, len(lines))
 	return formatNumberedLines(lines[startLine-1:endLine], startLine)
+}
+
+// formatFnResultTextBytes formats 1-based inclusive line range [startLine, endLine]
+// directly from raw file bytes without copying the whole file to a string or splitting
+// all lines. Output is byte-for-byte identical to formatFnResultText(strings.Split(string(data), "\n"), startLine, endLine).
+func formatFnResultTextBytes(data []byte, startLine, endLine int) string {
+	if startLine < 1 || endLine < startLine {
+		return ""
+	}
+	pos := 0
+	line := 1
+	for line < startLine {
+		nl := bytes.IndexByte(data[pos:], '\n')
+		if nl < 0 {
+			return ""
+		}
+		pos += nl + 1
+		line++
+	}
+	rangeStart := pos
+	actualLines := 1
+	for line < endLine {
+		nl := bytes.IndexByte(data[pos:], '\n')
+		if nl < 0 {
+			pos = len(data)
+			break
+		}
+		pos += nl + 1
+		line++
+		actualLines++
+	}
+	var rangeEnd int
+	if line == endLine {
+		nl := bytes.IndexByte(data[pos:], '\n')
+		if nl < 0 {
+			rangeEnd = len(data)
+		} else {
+			rangeEnd = pos + nl
+		}
+	} else {
+		rangeEnd = len(data)
+	}
+	span := data[rangeStart:rangeEnd]
+	total := len(span) + actualLines*6 + numberedPrefixExtraBytes(startLine, actualLines)
+	var b strings.Builder
+	b.Grow(total)
+	var prefixBuf [24]byte
+	cur := span
+	for i := range actualLines {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.Write(formatLinePrefix(&prefixBuf, startLine+i))
+		nl := bytes.IndexByte(cur, '\n')
+		if nl < 0 {
+			b.Write(cur)
+			break
+		}
+		b.Write(cur[:nl])
+		cur = cur[nl+1:]
+	}
+	return b.String()
 }
 
 func buildFnResult(rel, symbol string, lines []string, defIdx, endIdx, maxLines int, matches []int) readFnResult {

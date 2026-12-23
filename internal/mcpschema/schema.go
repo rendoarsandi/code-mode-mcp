@@ -1,0 +1,89 @@
+package mcpschema
+
+// CodeReadTool returns the canonical MCP tool definition for code_read.
+func CodeReadTool() map[string]any {
+	return map[string]any{
+		"name":        "code_read",
+		"description": "Read-only Goja JS (always use fs.*). Use fs.grepMany for multi-pattern search; for >8KB of files, issue parallel code_read calls in one turn (avoid truncation/paging).",
+		"inputSchema": CodeReadInputSchema(),
+	}
+}
+
+// CodeExecTool returns the canonical MCP tool definition for code_exec.
+func CodeExecTool() map[string]any {
+	return map[string]any{
+		"name":        "code_exec",
+		"description": "Goja JS with atomic cross-file edits (fs.edit/editLines/write) and shell.",
+		"inputSchema": CodeExecInputSchema(),
+	}
+}
+
+// CodeReadInputSchema returns the canonical JSON Schema for code_read arguments.
+func CodeReadInputSchema() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"code": map[string]any{
+				"type":        "string",
+				"description": "JS (omit with outputId). Return objects directly (avoid JSON.stringify null,2). print, log, console.*, preview, vars, out.{limit,used,remaining,truncated}, session.{id,persistent,evalCount,vars,info}, fs.{glob,stat,read,readLines(p,s?,e?),readMany(paths,opts?)->[{path,exists,text,lines,truncated}],json,readSmart,symbols,readFn,readFnAt,grep->[{file,line,text}],grepMany(pats,glob?,opts?)->[{pattern,count,hits:[{file,line,text}]}],grepFn,findSymbol,callers}, git.{status,diff,log,show}, zip.{list,read,grep}, net.fetch (opt-in GET/HEAD).",
+			},
+			"vars":           map[string]any{"type": "object", "description": "Raw strings exposed as vars.*."},
+			"cwd":            map[string]any{"type": "string", "description": "Workspace root (sticky)."},
+			"sessionId":      map[string]any{"type": "string", "description": "Persistent VM ID."},
+			"resetSession":   map[string]any{"type": "boolean", "description": "Reset session VM."},
+			"timeoutMs":      map[string]any{"type": "integer", "description": "Default 15000, max 300000."},
+			"maxOutputBytes": map[string]any{"type": "integer", "description": "Default 9600, max 10000."},
+			"outputId":       map[string]any{"type": "string", "description": "Cached output chunk ID."},
+			"outputOffset":   map[string]any{"type": "integer", "description": "Byte offset for outputId."},
+		},
+	}
+}
+
+// CodeExecInputSchema returns the canonical JSON Schema for code_exec arguments.
+func CodeExecInputSchema() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"code": map[string]any{
+				"type":        "string",
+				"description": "JS (omit with outputId or files). Read APIs + vars, files, fs.{edit,editLines,write,commit,revert}, net.fetch (opt-in), $, sh.{$,quote,tmpFile,tmpDir,run(cmd,opts?),check(cmd,optsOrRe?),parallel,checkAll,spawn,jobs,wait,kill}. Auto-commits before sh.*; print every sh.check .ok/.code.",
+			},
+			"vars":           map[string]any{"type": "object", "description": "Raw strings exposed as vars.*."},
+			"files":          map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Staged path->content map."},
+			"cwd":            map[string]any{"type": "string", "description": "Workspace root (sticky)."},
+			"sessionId":      map[string]any{"type": "string", "description": "Persistent VM ID."},
+			"resetSession":   map[string]any{"type": "boolean", "description": "Reset session VM."},
+			"dryRun":         map[string]any{"type": "boolean", "description": "Preview diffs; disables shell."},
+			"atomic":         map[string]any{"type": "boolean", "description": "Rollback on error (default true)."},
+			"diffMode":       map[string]any{"type": "string", "enum": []string{"auto", "stat", "compact", "full", "none"}, "description": "Use stat/none for low tokens."},
+			"allowShell":     map[string]any{"type": "boolean", "description": "Allow sh.* (default true)."},
+			"timeoutMs":      map[string]any{"type": "integer", "description": "Default 90000, max 300000."},
+			"maxOutputBytes": map[string]any{"type": "integer", "description": "Default 9600, max 10000."},
+			"outputId":       map[string]any{"type": "string", "description": "Cached output chunk ID."},
+			"outputOffset":   map[string]any{"type": "integer", "description": "Byte offset for outputId."},
+		},
+	}
+}
+
+// BenchCodeReadInputSchema derives the bench_code_read schema from CodeReadInputSchema
+// by removing cwd (workspace containment) and adding required runId.
+func BenchCodeReadInputSchema() map[string]any {
+	return deriveBenchInputSchema(CodeReadInputSchema())
+}
+
+// BenchCodeExecInputSchema derives the bench_code_exec schema from CodeExecInputSchema
+// by removing cwd (workspace containment) and adding required runId.
+func BenchCodeExecInputSchema() map[string]any {
+	return deriveBenchInputSchema(CodeExecInputSchema())
+}
+
+func deriveBenchInputSchema(schema map[string]any) map[string]any {
+	props, _ := schema["properties"].(map[string]any)
+	delete(props, "cwd")
+	props["runId"] = map[string]any{
+		"type":        "string",
+		"description": "Active runId returned by bench_start.",
+	}
+	schema["required"] = []string{"runId"}
+	return schema
+}

@@ -40,6 +40,42 @@ func RemoveFileContained(rootDir, targetAbs string) error {
 	return root.RemoveFile(targetAbs)
 }
 
+// OpenRegularFileReadOnlyContained opens rootDir via OpenRoot, opens targetAbs
+// read-only relative to the root without following symlinks or blocking on
+// special files, verifies it is a regular file, and closes the root.
+func OpenRegularFileReadOnlyContained(rootDir, targetAbs string) (*os.File, os.FileInfo, error) {
+	root, err := OpenRoot(rootDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = root.Close() }()
+	return root.OpenRegularFileReadOnly(targetAbs)
+}
+
+// OpenRegularFileRawContained opens rootDir via OpenRoot, opens targetAbs as a
+// raw-FD RegularFile relative to the root without following symlinks or
+// blocking on special files, and closes the root.
+func OpenRegularFileRawContained(rootDir, targetAbs string) (*RegularFile, error) {
+	root, err := OpenRoot(rootDir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	return root.OpenRegularFileRaw(targetAbs)
+}
+
+// OpenDirReadOnlyContained opens rootDir via OpenRoot, opens targetAbs as a
+// directory relative to the root without following symlinks, and closes the
+// root.
+func OpenDirReadOnlyContained(rootDir, targetAbs string) (*os.File, error) {
+	root, err := OpenRoot(rootDir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	return root.OpenDirReadOnly(targetAbs)
+}
+
 func containedRelPath(rootDir, cleanTarget string) (string, error) {
 	rel, ok := RelWithinRoot(rootDir, cleanTarget)
 	if !ok {
@@ -47,6 +83,28 @@ func containedRelPath(rootDir, cleanTarget string) (string, error) {
 	}
 	if rel == "" || rel == "." {
 		return "", errors.New("is a directory")
+	}
+	const sep = byte(filepath.Separator)
+	segStart := 0
+	for i := 0; i <= len(rel); i++ {
+		if i == len(rel) || rel[i] == sep {
+			seg := rel[segStart:i]
+			if seg == "" || seg == "." || seg == ".." {
+				return "", fmt.Errorf("invalid path segment %q in %q", seg, cleanTarget)
+			}
+			segStart = i + 1
+		}
+	}
+	return rel, nil
+}
+
+func containedDirRelPath(rootDir, cleanTarget string) (string, error) {
+	rel, ok := RelWithinRoot(rootDir, cleanTarget)
+	if !ok {
+		return "", fmt.Errorf("path %q escapes workspace root %q", cleanTarget, rootDir)
+	}
+	if rel == "" || rel == "." {
+		return ".", nil
 	}
 	const sep = byte(filepath.Separator)
 	segStart := 0

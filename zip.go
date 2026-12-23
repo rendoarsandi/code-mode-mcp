@@ -27,6 +27,7 @@ type zipEntryInfo struct {
 type zipReadOpts struct {
 	startLine    int
 	endLine      int
+	hasEnd       bool
 	hasLineSlice bool
 	maxBytes     int
 	encoding     string
@@ -38,16 +39,17 @@ func parseZipReadOpts(vm *goja.Runtime, args []goja.Value, sig string) zipReadOp
 		encoding: "utf8",
 	}
 
-	if len(args) >= 3 && !goja.IsUndefined(args[2]) && !goja.IsNull(args[2]) {
+	if len(args) >= 3 && !isJSNullish(args[2]) {
 		arg2 := args[2]
-		if obj, ok := arg2.(*goja.Object); ok && obj.ClassName() != "RegExp" {
+		if obj, ok := arg2.(*goja.Object); ok && obj.ClassName() == "Object" {
 			o := jsOpts{obj}
-			if n, ok := o.optInt("startLine"); ok {
+			if n, ok := o.optIntStrict(vm, "startLine", sig); ok {
 				opts.startLine = n
 				opts.hasLineSlice = true
 			}
-			if n, ok := o.optInt("endLine"); ok {
+			if n, ok := o.optIntStrict(vm, "endLine", sig); ok {
 				opts.endLine = n
+				opts.hasEnd = true
 				opts.hasLineSlice = true
 			}
 			if n, ok := o.optPosInt("maxBytes"); ok {
@@ -62,38 +64,41 @@ func parseZipReadOpts(vm *goja.Runtime, args []goja.Value, sig string) zipReadOp
 				}
 			}
 		} else {
-			opts.startLine = int(arg2.ToInteger())
+			n, ok := parseStrictJSInt(arg2)
+			if !ok {
+				panic(vm.NewTypeError(fmt.Sprintf("%s: third argument must be a finite integer startLine or an options object", sig)))
+			}
+			opts.startLine = n
 			opts.hasLineSlice = true
 		}
 	}
-	if len(args) >= 4 && !goja.IsUndefined(args[3]) && !goja.IsNull(args[3]) {
-		opts.endLine = int(args[3].ToInteger())
+	if len(args) >= 4 && !isJSNullish(args[3]) {
+		opts.endLine = requireJSInt(vm, args[3], sig, "endLine")
+		opts.hasEnd = true
 		opts.hasLineSlice = true
 	}
 	opts.maxBytes = min(opts.maxBytes, maxZipReadBytesLimit)
 	return opts
 }
 
-func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) map[string]any {
-	return map[string]any{
-		"list": func(call goja.FunctionCall) goja.Value {
+func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) *goja.Object {
+	return newHostAPIObject(vm,
+		hostAPIMethod{"list", func(call goja.FunctionCall) goja.Value {
 			return zipList(vm, getSB(), call)
-		},
-		"read": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"read", func(call goja.FunctionCall) goja.Value {
 			return zipRead(vm, getSB(), call)
-		},
-		"grep": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"grep", func(call goja.FunctionCall) goja.Value {
 			return zipGrep(vm, getSB(), call)
-		},
-	}
+		}},
+	)
 }
 
 func zipList(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	const sig = "zip.list(path, globOrOpts?)"
-	if len(call.Arguments) < 1 {
-		panic(vm.NewTypeError(sig + " requires archive path"))
-	}
-	abs, rel, err := sb.resolvePath(call.Arguments[0].String())
+	pathArg := requireJSTrimmedStringArg(vm, call, 0, sig, "archive path")
+	abs, rel, err := sb.resolvePath(pathArg)
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
@@ -142,16 +147,11 @@ func zipList(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 
 func zipRead(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	const sig = "zip.read(path, entry, startLineOrOpts?, endLine?)"
-	if len(call.Arguments) < 2 {
-		panic(vm.NewTypeError(sig + " requires archive path and entry name"))
-	}
-	abs, rel, err := sb.resolvePath(call.Arguments[0].String())
+	pathArg := requireJSTrimmedStringArg(vm, call, 0, sig, "archive path")
+	entryName := requireJSTrimmedStringArg(vm, call, 1, sig, "entry name")
+	abs, rel, err := sb.resolvePath(pathArg)
 	if err != nil {
 		panic(vm.NewGoError(err))
-	}
-	entryName := strings.TrimSpace(call.Arguments[1].String())
-	if entryName == "" {
-		panic(vm.NewTypeError(sig + ": entry name cannot be empty"))
 	}
 
 	opts := parseZipReadOpts(vm, call.Arguments, sig)
@@ -174,11 +174,10 @@ func zipRead(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 
 	if opts.hasLineSlice && (opts.encoding == "utf8" || opts.encoding == "utf-8") {
 		startLine := max(opts.startLine, 1)
-		hasEnd := opts.endLine > 0
-		if hasEnd && startLine > opts.endLine {
+		if opts.hasEnd && startLine > opts.endLine {
 			return vm.ToValue("")
 		}
-		lines, exceeded, err := readZipLineRange(target, sb.ctx, sb.ledger, opts.maxBytes, startLine, opts.endLine, hasEnd)
+		lines, exceeded, err := readZipLineRange(target, sb.ctx, sb.ledger, opts.maxBytes, startLine, opts.endLine, opts.hasEnd)
 		if err != nil {
 			if strings.Contains(err.Error(), "file read byte quota exceeded") {
 				panic(vm.NewGoError(err))
@@ -223,14 +222,15 @@ func zipRead(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 
 func zipGrep(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	const sig = "zip.grep(path, pattern, globOrOpts?, optsOrMaxHits?)"
+	pathArg := requireJSTrimmedStringArg(vm, call, 0, sig, "archive path")
 	if len(call.Arguments) < 2 {
 		panic(vm.NewTypeError(sig + " requires archive path and regex/string pattern"))
 	}
-	abs, rel, err := sb.resolvePath(call.Arguments[0].String())
+	_, re := parseRegexArg(vm, call.Arguments[1], sig)
+	abs, rel, err := sb.resolvePath(pathArg)
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
-	_, re := parseRegexArg(vm, call.Arguments[1], sig)
 
 	// Shift arguments by 1 so parseSearchCallOpts parses globOrOpts and optsOrMaxHits cleanly.
 	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments[1:], sig, 200, "maxHits", "max")

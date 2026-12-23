@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // Root represents a workspace root directory for contained file writes and
@@ -80,6 +81,62 @@ func (r *Root) RemoveFile(targetAbs string) error {
 		return err
 	}
 	return os.Remove(cleanTarget)
+}
+
+// OpenRegularFileReadOnly verifies containment and non-symlink parent
+// directories, then opens targetAbs read-only without following symlinks or
+// blocking on special files.
+func (r *Root) OpenRegularFileReadOnly(targetAbs string) (*os.File, os.FileInfo, error) {
+	if r == nil {
+		return nil, nil, errors.New("safepath: nil root")
+	}
+	cleanTarget := filepath.Clean(targetAbs)
+	dirSegs, _, err := splitContainedPath(r.path, cleanTarget)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read %s: %w", cleanTarget, err)
+	}
+	if _, err := walkParentDirs(r.path, cleanTarget, dirSegs, false, "read"); err != nil {
+		return nil, nil, err
+	}
+	return OpenRegularFileReadOnly(cleanTarget)
+}
+
+// OpenRegularFileRaw verifies containment and non-symlink parent directories,
+// then opens targetAbs as a RegularFile without following symlinks or blocking
+// on special files.
+func (r *Root) OpenRegularFileRaw(targetAbs string) (*RegularFile, error) {
+	if r == nil {
+		return nil, errors.New("safepath: nil root")
+	}
+	cleanTarget := filepath.Clean(targetAbs)
+	dirSegs, _, err := splitContainedPath(r.path, cleanTarget)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", cleanTarget, err)
+	}
+	if _, err := walkParentDirs(r.path, cleanTarget, dirSegs, false, "read"); err != nil {
+		return nil, err
+	}
+	return OpenRegularFileRaw(cleanTarget)
+}
+
+// OpenDirReadOnly verifies containment and non-symlink directories, then opens
+// targetAbs read-only as a directory.
+func (r *Root) OpenDirReadOnly(targetAbs string) (*os.File, error) {
+	if r == nil {
+		return nil, errors.New("safepath: nil root")
+	}
+	cleanTarget := filepath.Clean(targetAbs)
+	relPath, err := containedDirRelPath(r.path, cleanTarget)
+	if err != nil {
+		return nil, fmt.Errorf("open dir %s: %w", cleanTarget, err)
+	}
+	if relPath != "." {
+		dirSegs := strings.Split(relPath, string(filepath.Separator))
+		if _, err := walkParentDirs(r.path, cleanTarget, dirSegs, false, "open dir"); err != nil {
+			return nil, err
+		}
+	}
+	return openDirReadOnlyFallback(cleanTarget)
 }
 
 func walkParentDirs(rootPath, cleanTarget string, dirSegs []string, createMissing bool, op string) (bool, error) {

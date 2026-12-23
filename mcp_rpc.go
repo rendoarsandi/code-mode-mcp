@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+
+	"code-mode-mcp/internal/mcpschema"
 )
 
 const (
@@ -59,67 +61,25 @@ fs (jailed to cwd):
   grepFn(re, globOrDir?, opts?) -> deduplicated enclosing functions (default maxFns=8)
   findSymbol(name, globOrDir?, opts?) -> definitions ({includeText?})
   callers(sym, globOrDir?, opts?) -> whole-word callers grouped by function
-  edit(p, target, rep, opts?) / edit(p, {target,replacement} | [{target,replacement,...}], opts?) -> {ok,changed,occurrences,file,dryRun,diff?,error?} (opts:{optional?,soft?,replaceAll?,wholeWord?,expectCount?,maxReplacements?}; aliases old/new, find/replace)
-  editLines(p, s, e, rep, opts?) -> 1-based inclusive range replace (opts:{expectStart?,expectEnd?,soft?})
+  edit(p, target, rep, opts?) / edit(p, {target,replacement} | [{target,replacement,...}], opts?) -> {ok,changed,occurrences,editsApplied?,file,dryRun,diff?,error?} (opts:{optional?,soft?,replaceAll?,wholeWord?,expectCount?,maxReplacements?}; aliases old/new, find/replace)
+  editLines(p, s, e, rep, opts?) -> {ok,changed,file,dryRun,startLine?,endLine?,diff?,error?} (1-based inclusive range replace; opts:{expectStart?,expectEnd?,soft?})
   write(p, content) / commit() / revert()
 
 git (read-only): status() | diff(statOrOpts?) | log(optsOrN?) | show(rev?, opts?)
 zip (read-only): list(p, globOrOpts?) | read(p, entry, startOrOpts?, end?) | grep(p, re, globOrOpts?, opts?)
-net (opt-in via -allow-fetch + -fetch-allow-hosts): fetch(url, opts?) -> {ok,status,statusText,url,method,headers,body,truncated,bytes,durationMs,json()}
-sh (code_exec): $(cmd) | quote(v) | tmpFile(name,src) | tmpDir() | run(cmd,opts?) | check(cmd,optsOrRe?) | parallel(cmds,opts?) | checkAll(cmds,opts?) | spawn/jobs/wait/kill
+net (opt-in via -allow-fetch + -fetch-allow-hosts): fetch(url, opts?) -> {ok,status,statusText,url,method,headers,body,truncated,bytes,durationMs,json()} (opts:{method?,headers?,body?,timeoutMs?,maxBytes?,encoding?}; read-only allows GET/HEAD)
+sh (code_exec): $(cmd) | quote(v) | tmpFile(name,src) | tmpDir() | run(cmd,opts?) (detached -> {detached,running,ok,jobId,code,stdout,stderr,timedOut,elapsedMs}) | check(cmd,optsOrRe?) | parallel(cmds,opts?) | checkAll(cmds,opts?) | spawn/jobs/wait/kill
 
 Flags & Guardrails:
-  -cwd / CODE_MODE_CWD | -default-session / CODE_MODE_DEFAULT_SESSION | -audit-log / CODE_MODE_AUDIT_LOG | -allow-fetch / -fetch-allow-hosts
-  Sticky cwd; atomic:true default; dryRun disables shell; diffMode: auto|stat|compact|full|none; max 40 shell/64MiB read/8 jobs; timeout 15s read/90s exec (max 300s).`
+  -cwd / CODE_MODE_CWD | -workers / CODE_MODE_WORKERS (default 8) | -default-session / CODE_MODE_DEFAULT_SESSION | -audit-log / CODE_MODE_AUDIT_LOG | -allow-fetch / CODE_MODE_ALLOW_FETCH | -fetch-allow-hosts / CODE_MODE_FETCH_ALLOW_HOSTS
+  Sticky cwd; atomic:true default; dryRun disables shell; diffMode: auto|stat|compact|full|none; max 40 shell / 40 net / 64MiB read / 64MiB stat scan / 8 jobs; timeout 15s read/90s exec (max 300s).`
 
-const serverInstructions = "Goja ES6 (no top-level await/import; always use fs.*). Use fs.grepMany(pats,globOrDir,{ignore:['**/*_test.go']}) for multi-pattern searches. Stay <=9600B per call: return objects directly (no JSON.stringify null,2), use fs.readLines(p) instead of manual numbering, use fs.readMany only for <=8KB or JS-side filtering; for >9KB of known files, issue parallel code_read calls in the SAME turn (avoid outputId paging). Batch edits atomically in code_exec (diffMode:'stat'). Use run_command for long builds/tests and worktree git. Keep final answers concise (group matches by pattern/file)."
+const serverInstructions = "Goja ES6 (no top-level await/import; always use fs.*). Use fs.grepMany(pats,globOrDir,{ignore:['**/*_test.go']}) for multi-pattern search. Stay <=9600B/call: return objects directly (no JSON.stringify null,2), use fs.readLines(p) (no manual numbering), use fs.readMany for <=8KB or JS filtering; for >8KB full files, issue parallel code_read calls in the SAME turn (avoid outputId paging). Batch edits atomically in code_exec (diffMode:'stat'). Default to run_command for builds, linters, full tests, dev servers, and worktree git; scope sh.run/sh.check to short compact checks. Keep answers concise."
 
 func toolsList() []map[string]any {
 	return []map[string]any{
-		{
-			"name":        "code_read",
-			"description": "Read-only Goja JS (always use fs.*). Use fs.grepMany for multi-pattern search; for >8KB of files, issue parallel code_read calls in one turn (avoid truncation/paging).",
-			"inputSchema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"code": map[string]any{
-						"type":        "string",
-						"description": "JS (omit with outputId). Return objects directly (avoid JSON.stringify null,2). print, log, out.{used,remaining,truncated}, session.{id,persistent,evalCount,vars,info}, fs.{glob,stat,read,readLines(p,s?,e?),readMany(paths,opts?)->[{path,exists,text,lines,truncated}],json,readSmart,symbols,readFn,readFnAt,grep->[{file,line,text}],grepMany(pats,glob?,opts?)->[{pattern,count,hits:[{file,line,text}]}],grepFn,findSymbol,callers}, git.{status,diff,log,show}, zip.{list,read,grep}.",
-					},
-					"cwd":            map[string]any{"type": "string", "description": "Workspace root (sticky)."},
-					"sessionId":      map[string]any{"type": "string", "description": "Persistent VM ID."},
-					"resetSession":   map[string]any{"type": "boolean", "description": "Reset session VM."},
-					"timeoutMs":      map[string]any{"type": "integer", "description": "Default 15000, max 300000."},
-					"maxOutputBytes": map[string]any{"type": "integer", "description": "Default 9600, max 10000."},
-					"outputId":       map[string]any{"type": "string", "description": "Cached output chunk ID."},
-					"outputOffset":   map[string]any{"type": "integer", "description": "Byte offset for outputId."},
-				},
-			},
-		},
-		{
-			"name":        "code_exec",
-			"description": "Goja JS with atomic cross-file edits (fs.edit/editLines/write) and shell.",
-			"inputSchema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"code": map[string]any{
-						"type":        "string",
-						"description": "JS (optional if files set). Read APIs + vars, files, fs.{edit,editLines,write,commit,revert}, $, sh.{$,quote,tmpFile,tmpDir,run(cmd,opts?),check(cmd,optsOrRe?),parallel,checkAll,spawn,jobs,wait,kill}. Auto-commits before sh.*; print every sh.check .ok/.code.",
-					},
-					"vars":           map[string]any{"type": "object", "description": "Raw strings exposed as vars.*."},
-					"files":          map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Staged path->content map."},
-					"cwd":            map[string]any{"type": "string", "description": "Workspace root (sticky)."},
-					"sessionId":      map[string]any{"type": "string", "description": "Persistent VM ID."},
-					"resetSession":   map[string]any{"type": "boolean", "description": "Reset session VM."},
-					"dryRun":         map[string]any{"type": "boolean", "description": "Preview diffs; disables shell."},
-					"atomic":         map[string]any{"type": "boolean", "description": "Rollback on error (default true)."},
-					"diffMode":       map[string]any{"type": "string", "enum": []string{"auto", "stat", "compact", "full", "none"}, "description": "Use stat/none for low tokens."},
-					"allowShell":     map[string]any{"type": "boolean", "description": "Allow sh.* (default true)."},
-					"timeoutMs":      map[string]any{"type": "integer", "description": "Default 90000, max 300000."},
-					"maxOutputBytes": map[string]any{"type": "integer", "description": "Default 9600, max 10000."},
-				},
-			},
-		},
+		mcpschema.CodeReadTool(),
+		mcpschema.CodeExecTool(),
 		{
 			"name":        "code_api",
 			"description": "Compact JS helper reference.",

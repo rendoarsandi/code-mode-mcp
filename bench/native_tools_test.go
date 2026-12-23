@@ -1,6 +1,7 @@
 package bench
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -474,5 +475,229 @@ func TestNativeWorkspaceRunCommandOutputCap(t *testing.T) {
 	}
 	if len(largeOut) > maxNativeCommandOutputBytes+256 {
 		t.Fatalf("expected output length <= %d, got %d", maxNativeCommandOutputBytes+256, len(largeOut))
+	}
+}
+
+func TestArgHelpers(t *testing.T) {
+	t.Run("argString", func(t *testing.T) {
+		args := map[string]any{
+			"str":   "hello",
+			"empty": "",
+			"num":   42,
+			"bool":  true,
+			"nil":   nil,
+		}
+		if got := argString(args, "str"); got != "hello" {
+			t.Fatalf("argString(str) = %q, want %q", got, "hello")
+		}
+		if got := argString(args, "empty"); got != "" {
+			t.Fatalf("argString(empty) = %q, want empty", got)
+		}
+		if got := argString(args, "missing"); got != "" {
+			t.Fatalf("argString(missing) = %q, want empty", got)
+		}
+		if got := argString(args, "num"); got != "" {
+			t.Fatalf("argString(num) = %q, want empty", got)
+		}
+		if got := argString(args, "bool"); got != "" {
+			t.Fatalf("argString(bool) = %q, want empty", got)
+		}
+		if got := argString(args, "nil"); got != "" {
+			t.Fatalf("argString(nil) = %q, want empty", got)
+		}
+		if got := argString(nil, "str"); got != "" {
+			t.Fatalf("argString(nil map) = %q, want empty", got)
+		}
+	})
+
+	t.Run("argInt", func(t *testing.T) {
+		args := map[string]any{
+			"float":       float64(7),
+			"floatNeg":    float64(-3),
+			"int":         12,
+			"intNeg":      -5,
+			"jsonNum":     json.Number("99"),
+			"jsonNumNeg":  json.Number("-4"),
+			"jsonFloat":   json.Number("3.14"),
+			"jsonInvalid": json.Number("not-a-number"),
+			"str":         "123",
+			"bool":        true,
+			"nil":         nil,
+		}
+		cases := []struct {
+			key  string
+			want int
+		}{
+			{"float", 7},
+			{"floatNeg", -3},
+			{"int", 12},
+			{"intNeg", -5},
+			{"jsonNum", 99},
+			{"jsonNumNeg", -4},
+			{"jsonFloat", 0},
+			{"jsonInvalid", 0},
+			{"str", 0},
+			{"bool", 0},
+			{"nil", 0},
+			{"missing", 0},
+		}
+		for _, tc := range cases {
+			if got := argInt(args, tc.key); got != tc.want {
+				t.Fatalf("argInt(%q) = %d, want %d", tc.key, got, tc.want)
+			}
+		}
+		if got := argInt(nil, "int"); got != 0 {
+			t.Fatalf("argInt(nil map) = %d, want 0", got)
+		}
+	})
+
+	t.Run("argBool", func(t *testing.T) {
+		args := map[string]any{
+			"trueVal":  true,
+			"falseVal": false,
+			"str":      "true",
+			"num":      1,
+			"nil":      nil,
+		}
+		if got := argBool(args, "trueVal"); !got {
+			t.Fatalf("argBool(trueVal) = false, want true")
+		}
+		if got := argBool(args, "falseVal"); got {
+			t.Fatalf("argBool(falseVal) = true, want false")
+		}
+		if got := argBool(args, "missing"); got {
+			t.Fatalf("argBool(missing) = true, want false")
+		}
+		if got := argBool(args, "str"); got {
+			t.Fatalf("argBool(str) = true, want false")
+		}
+		if got := argBool(args, "num"); got {
+			t.Fatalf("argBool(num) = true, want false")
+		}
+		if got := argBool(args, "nil"); got {
+			t.Fatalf("argBool(nil) = true, want false")
+		}
+		if got := argBool(nil, "trueVal"); got {
+			t.Fatalf("argBool(nil map) = true, want false")
+		}
+	})
+}
+
+func TestNativeWorkspaceDispatch(t *testing.T) {
+	wsDir := t.TempDir()
+	ws, err := NewNativeWorkspace(wsDir)
+	if err != nil {
+		t.Fatalf("NewNativeWorkspace: %v", err)
+	}
+
+	// write_file
+	out, isErr := ws.Dispatch("write_file", map[string]any{
+		"path":    "sample.txt",
+		"content": "alpha\nbeta\ngamma\nalpha\n",
+	})
+	if isErr || !strings.Contains(out, "Wrote sample.txt") {
+		t.Fatalf("Dispatch(write_file) = (%q, %v), want success", out, isErr)
+	}
+
+	// read_file with float64, int, and json.Number line bounds
+	for _, tc := range []struct {
+		name      string
+		startLine any
+		endLine   any
+	}{
+		{"float64", float64(2), float64(3)},
+		{"int", 2, 3},
+		{"json.Number", json.Number("2"), json.Number("3")},
+	} {
+		t.Run("read_file_"+tc.name, func(t *testing.T) {
+			out, isErr := ws.Dispatch("read_file", map[string]any{
+				"path":      "sample.txt",
+				"startLine": tc.startLine,
+				"endLine":   tc.endLine,
+			})
+			if isErr {
+				t.Fatalf("Dispatch(read_file %s) returned error: %s", tc.name, out)
+			}
+			if !strings.Contains(out, "Showing lines 2-3 of 4") || !strings.Contains(out, "2: beta") || !strings.Contains(out, "3: gamma") {
+				t.Fatalf("unexpected Dispatch(read_file %s) output:\n%s", tc.name, out)
+			}
+		})
+	}
+
+	// read_file with wrong-type and non-integer json.Number bounds falls back to full file (0 -> defaults)
+	out, isErr = ws.Dispatch("read_file", map[string]any{
+		"path":      "sample.txt",
+		"startLine": json.Number("bad"),
+		"endLine":   "wrong-type",
+	})
+	if isErr || !strings.Contains(out, "Showing lines 1-4 of 4") {
+		t.Fatalf("Dispatch(read_file fallback) = (%q, %v), want lines 1-4", out, isErr)
+	}
+
+	// grep with int, float64, and json.Number maxHits
+	for _, tc := range []struct {
+		name    string
+		maxHits any
+	}{
+		{"float64", float64(1)},
+		{"int", 1},
+		{"json.Number", json.Number("1")},
+	} {
+		t.Run("grep_"+tc.name, func(t *testing.T) {
+			out, isErr := ws.Dispatch("grep", map[string]any{
+				"pattern": "alpha",
+				"glob":    "*.txt",
+				"maxHits": tc.maxHits,
+			})
+			if isErr {
+				t.Fatalf("Dispatch(grep %s) returned error: %s", tc.name, out)
+			}
+			lines := strings.Split(strings.TrimSpace(out), "\n")
+			if len(lines) != 1 || lines[0] != "sample.txt:1:alpha" {
+				t.Fatalf("Dispatch(grep %s) = %q, want single match on line 1", tc.name, out)
+			}
+		})
+	}
+
+	// edit_file with wrong-type replaceAll behaves as false and rejects non-unique match
+	out, isErr = ws.Dispatch("edit_file", map[string]any{
+		"path":        "sample.txt",
+		"target":      "alpha",
+		"replacement": "ALPHA",
+		"replaceAll":  "true",
+	})
+	if !isErr || !strings.Contains(out, "matched 2 times") {
+		t.Fatalf("Dispatch(edit_file wrong-type replaceAll) = (%q, %v), want non-unique match error", out, isErr)
+	}
+
+	// edit_file with bool replaceAll=true replaces all occurrences
+	out, isErr = ws.Dispatch("edit_file", map[string]any{
+		"path":        "sample.txt",
+		"target":      "alpha",
+		"replacement": "ALPHA",
+		"replaceAll":  true,
+	})
+	if isErr || !strings.Contains(out, "2 replacement(s)") {
+		t.Fatalf("Dispatch(edit_file replaceAll=true) = (%q, %v), want 2 replacements", out, isErr)
+	}
+
+	// glob with nil args map does not panic and lists workspace files
+	out, isErr = ws.Dispatch("glob", nil)
+	if isErr || !strings.Contains(out, "sample.txt") {
+		t.Fatalf("Dispatch(glob, nil) = (%q, %v), want sample.txt", out, isErr)
+	}
+
+	// run_command
+	out, isErr = ws.Dispatch("run_command", map[string]any{
+		"command": "printf 'ok'",
+	})
+	if isErr || out != "exit 0\nok" {
+		t.Fatalf("Dispatch(run_command) = (%q, %v), want exit 0\\nok", out, isErr)
+	}
+
+	// unknown tool with nil args
+	out, isErr = ws.Dispatch("no_such_tool", nil)
+	if !isErr || !strings.Contains(out, "unknown native tool") {
+		t.Fatalf("Dispatch(unknown, nil) = (%q, %v), want unknown tool error", out, isErr)
 	}
 }

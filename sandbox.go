@@ -24,6 +24,7 @@ const (
 	maxTimeoutMs         = 300000
 	defaultMaxOutByte    = 9600
 	maxOutByteLimit      = 10000
+	maxOutFooterReserve  = 400
 	maxCacheBytes        = 512 * 1024
 	maxCachedOutputs     = 8
 	maxTailPreserveBytes = 2048
@@ -89,10 +90,12 @@ type ExecResult struct {
 	SessionId            string       `json:"sessionId,omitempty"`
 	DurationMs           int64        `json:"durationMs"`
 	Error                string       `json:"error,omitempty"`
-	maxOut               int
-	maxOutClamped        bool
-	resolvedCwd          string
-	resultOutputId       string
+	maxOut            int
+	maxOutClamped     bool
+	resolvedCwd       string
+	resultOutputId    string
+	renderedResult    string
+	hasRenderedResult bool
 }
 
 type sandbox struct {
@@ -492,6 +495,13 @@ func stageRequestFiles(sb *sandbox, vm *goja.Runtime, sess *vmSession, req ExecR
 }
 
 func finalizeExecResult(sb *sandbox, code string, val goja.Value, runErr error, cfg execConfig, start time.Time) ExecResult {
+	if sb.out.TotalBytes() > cfg.maxOut {
+		hasResult := runErr == nil && val != nil && !goja.IsUndefined(val) && !goja.IsNull(val)
+		reserve := truncatedStdoutFooterReserve(cfg.maxOutClamped, cfg.sessionID, sb.root, hasResult, sb.dryRun)
+		if maxBudget := maxOutByteLimit - reserve; cfg.maxOut > maxBudget {
+			sb.out.SetLimit(max(maxBudget, 512))
+		}
+	}
 	stdout, truncated, totalBytes, shownBytes, nextOffset, fullText := sb.out.Render()
 	outputId := ""
 	if truncated && fullText != "" {
@@ -622,16 +632,13 @@ func runCodeExec(req ExecRequest) ExecResult {
 
 	vm, scratch, holder := prepareExecSessionVM(sess, configuredRoot, absRoot)
 
-	var pinnedRoot *safepath.Root
-	if !req.ReadOnly {
-		pinnedRoot, err = safepath.OpenRoot(absRoot)
-		if err != nil {
-			res := ExecResult{SessionId: cfg.sessionID, DurationMs: time.Since(start).Milliseconds(), Error: fmt.Sprintf("invalid cwd: %v", err), maxOut: cfg.maxOut, resolvedCwd: absRoot}
-			writeAuditRecord(req, cfg, nil, res)
-			return res
-		}
-		defer func() { _ = pinnedRoot.Close() }()
+	pinnedRoot, err := safepath.OpenRoot(absRoot)
+	if err != nil {
+		res := ExecResult{SessionId: cfg.sessionID, DurationMs: time.Since(start).Milliseconds(), Error: fmt.Sprintf("invalid cwd: %v", err), maxOut: cfg.maxOut, resolvedCwd: absRoot}
+		writeAuditRecord(req, cfg, nil, res)
+		return res
 	}
+	defer func() { _ = pinnedRoot.Close() }()
 
 	sb := newExecSandbox(req, cfg, absRoot, configuredRoot, pinnedRoot, ctx, scratch, sess)
 	defer sb.cleanupTmpDir()
@@ -669,6 +676,19 @@ func runCodeExec(req ExecRequest) ExecResult {
 	res := finalizeExecResult(sb, req.Code, val, runErr, cfg, start)
 	writeAuditRecord(req, cfg, sb, res)
 	return res
+}
+
+type hostAPIMethod struct {
+	name string
+	val  any
+}
+
+func newHostAPIObject(vm *goja.Runtime, methods ...hostAPIMethod) *goja.Object {
+	obj := vm.NewObject()
+	for _, m := range methods {
+		_ = obj.Set(m.name, m.val)
+	}
+	return obj
 }
 
 func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowShell bool) goja.Value {

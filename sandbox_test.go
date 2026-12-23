@@ -7714,3 +7714,355 @@ func TestPreviewFSEditTargetBoundedAllocs(t *testing.T) {
 		t.Fatalf("skipped optional applyFSEditSpec allocated %.1f times/op, want <= 2", optAllocs)
 	}
 }
+
+func TestFSJSONNull(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "null.json"), []byte("null"), 0o644); err != nil {
+		t.Fatalf("write null.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "nested.json"), []byte(`{"a":null,"b":[null,3]}`), 0o644); err != nil {
+		t.Fatalf("write nested.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bad.json"), []byte("{bad"), 0o644); err != nil {
+		t.Fatalf("write bad.json: %v", err)
+	}
+
+	res := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `
+var v = fs.json("null.json");
+var nested = fs.json("nested.json");
+var badErr = "";
+try {
+  fs.json("bad.json");
+} catch (e) {
+  badErr = String(e);
+}
+JSON.stringify({
+  isNull: v === null,
+  isUndef: v === undefined,
+  nestedNull: nested.a === null && nested.b[0] === null && nested.b[1] === 3,
+  badErrOk: badErr.indexOf("fs.json: invalid JSON in") !== -1
+});
+`,
+	})
+	if res.Error != "" {
+		t.Fatalf("fs.json() test failed: %s", res.Error)
+	}
+	want := `{"isNull":true,"isUndef":false,"nestedNull":true,"badErrOk":true}`
+	if res.Result != want {
+		t.Fatalf("got %#v, want %s", res.Result, want)
+	}
+}
+
+func TestStrictIntValidationJSOpts(t *testing.T) {
+	vm := goja.New()
+	val, err := vm.RunString(`({
+		zero: 0,
+		negZero: -0,
+		neg: -5,
+		pos: 12,
+		intFloat: 4.0,
+		frac: 1.5,
+		nanVal: NaN,
+		infVal: Infinity,
+		negInfVal: -Infinity,
+		hugeVal: 1e25,
+		strNum: "3",
+		strBad: "abc",
+		boolTrue: true,
+		boolFalse: false,
+		obj: { a: 1 },
+		arr: [1],
+		boxedNum: new Number(5),
+		nullVal: null,
+		undefVal: undefined
+	})`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := jsOpts{val.ToObject(vm)}
+
+	for k, want := range map[string]int{
+		"zero":     0,
+		"negZero":  0,
+		"neg":      -5,
+		"pos":      12,
+		"intFloat": 4,
+	} {
+		if got, ok := o.optInt(k); !ok || got != want {
+			t.Fatalf("optInt(%q) = (%d, %v), want (%d, true)", k, got, ok, want)
+		}
+		if got, ok := o.optIntStrict(vm, k, "test()"); !ok || got != want {
+			t.Fatalf("optIntStrict(%q) = (%d, %v), want (%d, true)", k, got, ok, want)
+		}
+	}
+
+	for _, k := range []string{"nullVal", "undefVal", "missing"} {
+		if _, ok := o.optInt(k); ok {
+			t.Fatalf("optInt(%q) should return ok=false", k)
+		}
+		if _, ok := o.optIntStrict(vm, k, "test()"); ok {
+			t.Fatalf("optIntStrict(%q) should return ok=false", k)
+		}
+	}
+
+	invalidKeys := []string{"frac", "nanVal", "infVal", "negInfVal", "hugeVal", "strNum", "strBad", "boolTrue", "boolFalse", "obj", "arr", "boxedNum"}
+	for _, k := range invalidKeys {
+		if got, ok := o.optInt(k); ok {
+			t.Fatalf("optInt(%q) = (%d, true), want (0, false)", k, got)
+		}
+		if got, ok := o.optPosInt(k); ok {
+			t.Fatalf("optPosInt(%q) = (%d, true), want (0, false)", k, got)
+		}
+		func() {
+			defer func() {
+				r := recover()
+				if r == nil {
+					t.Fatalf("optIntStrict(%q) did not panic with TypeError", k)
+				}
+				msg := fmt.Sprint(r)
+				if !strings.Contains(msg, "TypeError") || !strings.Contains(msg, k) {
+					t.Fatalf("optIntStrict(%q) panic = %q, want TypeError mentioning %q", k, msg, k)
+				}
+			}()
+			_, _ = o.optIntStrict(vm, k, "test()")
+		}()
+	}
+}
+
+func TestStrictIntValidationFSReadRange(t *testing.T) {
+	ws := t.TempDir()
+	mustWriteFile(t, filepath.Join(ws, "notes.txt"), "line1\nline2\nline3")
+
+	res := runCodeExec(ExecRequest{
+		Cwd:      ws,
+		ReadOnly: true,
+		Code: `({
+			readStartNullEnd: fs.read("notes.txt", 2, null),
+			readNullStartNullEnd: fs.read("notes.txt", null, null),
+			readNullStartEnd: fs.read("notes.txt", null, 2),
+			readStartZeroEnd: fs.read("notes.txt", 1, 0),
+			readLinesStartNullEnd: fs.readLines("notes.txt", 1, null),
+			readLinesNullStartEnd: fs.readLines("notes.txt", null, 2),
+			readLinesStart2NullEnd: fs.readLines("notes.txt", 2, null),
+		})`,
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected error: %s", res.Error)
+	}
+	got := res.Result.(map[string]any)
+	want := map[string]string{
+		"readStartNullEnd":       "line2\nline3",
+		"readNullStartNullEnd":   "line1\nline2\nline3",
+		"readNullStartEnd":       "line1\nline2",
+		"readStartZeroEnd":       "",
+		"readLinesStartNullEnd":  "   1: line1\n   2: line2\n   3: line3",
+		"readLinesNullStartEnd":  "   1: line1\n   2: line2",
+		"readLinesStart2NullEnd": "   2: line2\n   3: line3",
+	}
+	for k, w := range want {
+		if got[k] != w {
+			t.Errorf("%s = %q, want %q", k, got[k], w)
+		}
+	}
+
+	invalidCalls := []string{
+		`fs.read("notes.txt", 1, NaN)`,
+		`fs.read("notes.txt", 1, Infinity)`,
+		`fs.read("notes.txt", 1, -Infinity)`,
+		`fs.read("notes.txt", 1, "2")`,
+		`fs.read("notes.txt", 1, true)`,
+		`fs.read("notes.txt", 1, {})`,
+		`fs.read("notes.txt", 1, [2])`,
+		`fs.read("notes.txt", 1, 2.5)`,
+		`fs.read("notes.txt", NaN, 2)`,
+		`fs.read("notes.txt", "1", 2)`,
+		`fs.read("notes.txt", {}, 2)`,
+		`fs.readLines("notes.txt", 1, NaN)`,
+		`fs.readLines("notes.txt", 1, {})`,
+		`fs.readLines("notes.txt", Infinity, null)`,
+		`fs.readLines("notes.txt", "1", null)`,
+	}
+	for _, code := range invalidCalls {
+		r := runCodeExec(ExecRequest{Cwd: ws, ReadOnly: true, Code: code})
+		if r.Error == "" || !strings.Contains(r.Error, "TypeError") {
+			t.Errorf("%s: got err=%q result=%v, want TypeError", code, r.Error, r.Result)
+		}
+	}
+}
+
+func TestStrictIntValidationZipRead(t *testing.T) {
+	ws := t.TempDir()
+	zipPath := filepath.Join(ws, "sample.zip")
+	writeTestZip(t, zipPath, []zipTestEntry{
+		{name: "notes.txt", data: []byte("line1\nline2\nline3")},
+	})
+
+	res := runCodeExec(ExecRequest{
+		Cwd:      ws,
+		ReadOnly: true,
+		Code: `({
+			posStartNullEnd: zip.read("sample.zip", "notes.txt", 2, null),
+			posNullStartEnd: zip.read("sample.zip", "notes.txt", null, 2),
+			posNullBoth: zip.read("sample.zip", "notes.txt", null, null),
+			objEndZero: zip.read("sample.zip", "notes.txt", { startLine: 1, endLine: 0 }),
+			objOnlyEndZero: zip.read("sample.zip", "notes.txt", { endLine: 0 }),
+			objEndNeg: zip.read("sample.zip", "notes.txt", { startLine: 1, endLine: -1 }),
+			objStartNullEnd: zip.read("sample.zip", "notes.txt", { startLine: 2, endLine: null }),
+		})`,
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected error: %s", res.Error)
+	}
+	got := res.Result.(map[string]any)
+	want := map[string]string{
+		"posStartNullEnd": "line2\nline3",
+		"posNullStartEnd": "line1\nline2",
+		"posNullBoth":     "line1\nline2\nline3",
+		"objEndZero":      "",
+		"objOnlyEndZero":  "",
+		"objEndNeg":       "",
+		"objStartNullEnd": "line2\nline3",
+	}
+	for k, w := range want {
+		if got[k] != w {
+			t.Errorf("%s = %q, want %q", k, got[k], w)
+		}
+	}
+
+	invalidCalls := []string{
+		`zip.read("sample.zip", "notes.txt", "base64")`,
+		`zip.read("sample.zip", "notes.txt", 1, NaN)`,
+		`zip.read("sample.zip", "notes.txt", NaN)`,
+		`zip.read("sample.zip", "notes.txt", Infinity)`,
+		`zip.read("sample.zip", "notes.txt", true)`,
+		`zip.read("sample.zip", "notes.txt", [1, 2])`,
+		`zip.read("sample.zip", "notes.txt", /foo/)`,
+		`zip.read("sample.zip", "notes.txt", 1.5)`,
+		`zip.read("sample.zip", "notes.txt", 1, "2")`,
+		`zip.read("sample.zip", "notes.txt", 1, {})`,
+		`zip.read("sample.zip", "notes.txt", 1, Infinity)`,
+		`zip.read("sample.zip", "notes.txt", { startLine: NaN })`,
+		`zip.read("sample.zip", "notes.txt", { endLine: "2" })`,
+		`zip.read("sample.zip", "notes.txt", { startLine: {} })`,
+		`zip.read("sample.zip", "notes.txt", { endLine: Infinity })`,
+		`zip.read("sample.zip", "notes.txt", { startLine: true })`,
+	}
+	for _, code := range invalidCalls {
+		r := runCodeExec(ExecRequest{Cwd: ws, ReadOnly: true, Code: code})
+		if r.Error == "" || !strings.Contains(r.Error, "TypeError") {
+			t.Errorf("%s: got err=%q result=%v, want TypeError", code, r.Error, r.Result)
+		}
+	}
+}
+
+func TestStrictIntValidationShellJobs(t *testing.T) {
+	ws := t.TempDir()
+	allowShell := true
+
+	// Invalid jobId and waitMs inputs must throw TypeError instead of coercing to 0 ("unknown job id 0").
+	invalidCalls := []string{
+		`sh.wait(null)`,
+		`sh.wait(undefined)`,
+		`sh.wait(0)`,
+		`sh.wait(-1)`,
+		`sh.wait(NaN)`,
+		`sh.wait(Infinity)`,
+		`sh.wait("1")`,
+		`sh.wait({ jobId: 1 })`,
+		`sh.wait(true)`,
+		`sh.wait(1.5)`,
+		`sh.wait(1, NaN)`,
+		`sh.wait(1, Infinity)`,
+		`sh.wait(1, -1)`,
+		`sh.wait(1, "100")`,
+		`sh.wait(1, {})`,
+		`sh.wait(1, true)`,
+		`sh.kill(null)`,
+		`sh.kill(undefined)`,
+		`sh.kill(0)`,
+		`sh.kill(-1)`,
+		`sh.kill(NaN)`,
+		`sh.kill(Infinity)`,
+		`sh.kill("1")`,
+		`sh.kill({ jobId: 1 })`,
+		`sh.kill(true)`,
+		`sh.kill(1.5)`,
+	}
+	for _, code := range invalidCalls {
+		r := runCodeExec(ExecRequest{Cwd: ws, AllowShell: &allowShell, Code: code})
+		if r.Error == "" || !strings.Contains(r.Error, "TypeError") {
+			t.Errorf("%s: got err=%q result=%v, want TypeError", code, r.Error, r.Result)
+		}
+		if strings.Contains(r.Error, "unknown job id") {
+			t.Errorf("%s: unexpectedly reached job lookup: %q", code, r.Error)
+		}
+	}
+
+	// Valid jobId with null, undefined, and 0 waitMs must work properly.
+	res := runCodeExec(ExecRequest{
+		Cwd:        ws,
+		AllowShell: &allowShell,
+		Code: `
+			const j1 = sh.spawn("echo ok1");
+			const r1 = sh.wait(j1.jobId, null);
+			const j2 = sh.spawn("echo ok2");
+			const r2 = sh.wait(j2.jobId, undefined);
+			const j3 = sh.spawn("echo ok3");
+			const r3 = sh.wait(j3.jobId, 0);
+			const r3Done = sh.wait(j3.jobId, 5000);
+			({ c1: r1.code, c2: r2.code, r3Valid: typeof r3.running === "boolean", c3: r3Done.code })
+		`,
+	})
+	if res.Error != "" {
+		t.Fatalf("valid sh.wait with null/undefined/0 waitMs failed: %s", res.Error)
+	}
+	got := res.Result.(map[string]any)
+	if got["c1"] != int64(0) || got["c2"] != int64(0) || got["r3Valid"] != true || got["c3"] != int64(0) {
+		t.Fatalf("unexpected sh.wait results: %+v", got)
+	}
+}
+
+func TestStrictIntValidationShellCheckOpts(t *testing.T) {
+	ws := t.TempDir()
+	allowShell := true
+
+	// Valid zero and null/undefined options.
+	res := runCodeExec(ExecRequest{
+		Cwd:        ws,
+		AllowShell: &allowShell,
+		Code: `({
+			zeros: sh.check("echo ok", { tailLines: 0, contextLines: 0 }),
+			nulls: sh.check("echo ok", { tailLines: null, contextLines: undefined }),
+		})`,
+	})
+	if res.Error != "" {
+		t.Fatalf("valid sh.check opts failed: %s", res.Error)
+	}
+
+	// Invalid non-numeric / non-finite options must throw TypeError naming the option key.
+	cases := []struct {
+		code string
+		key  string
+	}{
+		{`sh.check("echo ok", { tailLines: NaN })`, "tailLines"},
+		{`sh.check("echo ok", { tailLines: Infinity })`, "tailLines"},
+		{`sh.check("echo ok", { tailLines: "3" })`, "tailLines"},
+		{`sh.check("echo ok", { tailLines: {} })`, "tailLines"},
+		{`sh.check("echo ok", { tailLines: true })`, "tailLines"},
+		{`sh.check("echo ok", { tailLines: 1.5 })`, "tailLines"},
+		{`sh.check("echo ok", { contextLines: "abc" })`, "contextLines"},
+		{`sh.check("echo ok", { contextLines: NaN })`, "contextLines"},
+		{`sh.check("echo ok", { contextLines: Infinity })`, "contextLines"},
+		{`sh.check("echo ok", { contextLines: {} })`, "contextLines"},
+	}
+	for _, tc := range cases {
+		r := runCodeExec(ExecRequest{Cwd: ws, AllowShell: &allowShell, Code: tc.code})
+		if r.Error == "" || !strings.Contains(r.Error, "TypeError") || !strings.Contains(r.Error, tc.key) {
+			t.Errorf("%s: got err=%q, want TypeError mentioning %q", tc.code, r.Error, tc.key)
+		}
+	}
+}
+

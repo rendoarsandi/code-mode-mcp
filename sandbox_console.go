@@ -28,8 +28,10 @@ func bindConsoleAPIs(vm *goja.Runtime, getSB func() *sandbox) {
 		sb.scratch.Write(strings.Join(parts, " "))
 		return goja.Undefined()
 	}
-	_ = vm.Set("print", printFn)
-	_ = vm.Set("log", printFn)
+	printVal := vm.ToValue(printFn)
+	debugVal := vm.ToValue(debugFn)
+	_ = vm.Set("print", printVal)
+	_ = vm.Set("log", printVal)
 	_ = vm.Set("preview", func(call goja.FunctionCall) goja.Value {
 		_ = getSB()
 		if len(call.Arguments) == 0 {
@@ -41,51 +43,51 @@ func bindConsoleAPIs(vm *goja.Runtime, getSB func() *sandbox) {
 		}
 		return vm.ToValue(previewJSVal(call.Arguments[0], maxChars))
 	})
-	_ = vm.Set("console", map[string]any{
-		"log":   printFn,
-		"info":  printFn,
-		"warn":  printFn,
-		"error": printFn,
-		"debug": debugFn,
-		"tail": func(call goja.FunctionCall) goja.Value {
+	_ = vm.Set("console", newHostAPIObject(vm,
+		hostAPIMethod{"log", printVal},
+		hostAPIMethod{"info", printVal},
+		hostAPIMethod{"warn", printVal},
+		hostAPIMethod{"error", printVal},
+		hostAPIMethod{"debug", debugVal},
+		hostAPIMethod{"tail", func(call goja.FunctionCall) goja.Value {
 			sb := getSB()
 			n := 20
 			if len(call.Arguments) >= 1 && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
 				n = int(call.Arguments[0].ToInteger())
 			}
 			return vm.ToValue(sb.scratch.Tail(n))
-		},
-		"buffer": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"buffer", func(call goja.FunctionCall) goja.Value {
 			sb := getSB()
 			return vm.ToValue(sb.scratch.Buffer())
-		},
-		"dropped": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"dropped", func(call goja.FunctionCall) goja.Value {
 			sb := getSB()
 			return vm.ToValue(sb.scratch.Dropped())
-		},
-		"clear": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"clear", func(call goja.FunctionCall) goja.Value {
 			sb := getSB()
 			sb.scratch.Clear()
 			return goja.Undefined()
-		},
-	})
-	_ = vm.Set("out", map[string]any{
-		"limit": func(call goja.FunctionCall) goja.Value {
+		}},
+	))
+	_ = vm.Set("out", newHostAPIObject(vm,
+		hostAPIMethod{"limit", func(call goja.FunctionCall) goja.Value {
 			sb := getSB()
 			return vm.ToValue(sb.out.limit)
-		},
-		"used": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"used", func(call goja.FunctionCall) goja.Value {
 			sb := getSB()
 			return vm.ToValue(sb.out.TotalBytes())
-		},
-		"remaining": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"remaining", func(call goja.FunctionCall) goja.Value {
 			sb := getSB()
 			rem := max(sb.out.limit-sb.out.TotalBytes(), 0)
 			return vm.ToValue(rem)
-		},
-		"truncated": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"truncated", func(call goja.FunctionCall) goja.Value {
 			sb := getSB()
 			return vm.ToValue(sb.out.TotalBytes() > sb.out.limit)
-		},
-	})
+		}},
+	))
 }

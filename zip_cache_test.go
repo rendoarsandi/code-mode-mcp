@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -92,12 +94,12 @@ func TestFindZipEOCD(t *testing.T) {
 		}
 
 		f, size := writeTempBytes(t, "std.zip", buf.Bytes())
-		cdOff, cdSize, eocdOff, ok := findZipEOCD(f, size)
+		cdOff, cdSize, eocdOff, cdEntries, ok := findZipEOCD(f, size)
 		if !ok {
 			t.Fatalf("expected standard EOCD to be found")
 		}
-		if cdOff <= 0 || cdSize <= 0 || eocdOff != size-22 || cdOff+cdSize != eocdOff {
-			t.Fatalf("unexpected EOCD geometry: cdOff=%d cdSize=%d eocdOff=%d size=%d", cdOff, cdSize, eocdOff, size)
+		if cdOff <= 0 || cdSize <= 0 || eocdOff != size-22 || cdOff+cdSize != eocdOff || cdEntries != 1 {
+			t.Fatalf("unexpected EOCD geometry: cdOff=%d cdSize=%d eocdOff=%d cdEntries=%d size=%d", cdOff, cdSize, eocdOff, cdEntries, size)
 		}
 	})
 
@@ -121,7 +123,7 @@ func TestFindZipEOCD(t *testing.T) {
 		}
 
 		f, size := writeTempBytes(t, "comment.zip", buf.Bytes())
-		cdOff, cdSize, eocdOff, ok := findZipEOCD(f, size)
+		cdOff, cdSize, eocdOff, cdEntries, ok := findZipEOCD(f, size)
 		if !ok {
 			t.Fatalf("expected EOCD with 2500-byte comment to be found via fallback scan")
 		}
@@ -129,20 +131,23 @@ func TestFindZipEOCD(t *testing.T) {
 		if eocdOff != wantEOCDOff {
 			t.Fatalf("eocdOffset=%d, want %d", eocdOff, wantEOCDOff)
 		}
-		if cdOff <= 0 || cdSize <= 0 || cdOff+cdSize != eocdOff {
-			t.Fatalf("unexpected CD bounds: cdOff=%d cdSize=%d eocdOff=%d", cdOff, cdSize, eocdOff)
+		if cdOff <= 0 || cdSize <= 0 || cdOff+cdSize != eocdOff || cdEntries != 1 {
+			t.Fatalf("unexpected CD bounds: cdOff=%d cdSize=%d eocdOff=%d cdEntries=%d", cdOff, cdSize, eocdOff, cdEntries)
 		}
 	})
 
 	t.Run("valid_zip64_headers", func(t *testing.T) {
 		cases := []struct {
 			name         string
+			eocdEntries  uint16
 			eocdCDOffset uint32
 			eocdCDSize   uint32
+			z64Entries   uint64
 		}{
-			{"both_sentinel", 0xffffffff, 0xffffffff},
-			{"offset_sentinel_only", 0xffffffff, 16},
-			{"size_sentinel_only", 12, 0xffffffff},
+			{"both_sentinel", 0xffff, 0xffffffff, 0xffffffff, 75_000},
+			{"offset_sentinel_only", 10, 0xffffffff, 16, 10},
+			{"size_sentinel_only", 10, 12, 0xffffffff, 10},
+			{"entries_16bit_sentinel_only", 0xffff, 12, 32, 70_000},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -152,28 +157,33 @@ func TestFindZipEOCD(t *testing.T) {
 					validLocSig, validZ64Sig,
 					nil, nil,
 				)
+				// Patch standard EOCD total entries (offset 10..12) and ZIP64 EOCD total entries (offset 32..40).
+				binary.LittleEndian.PutUint16(raw[wantEOCDOff+10:wantEOCDOff+12], tc.eocdEntries)
+				binary.LittleEndian.PutUint64(raw[64+32:64+40], tc.z64Entries)
+
 				f, size := writeTempBytes(t, tc.name+".zip", raw)
-				cdOff, cdSize, eocdOff, ok := findZipEOCD(f, size)
+				cdOff, cdSize, eocdOff, cdEntries, ok := findZipEOCD(f, size)
 				if !ok {
 					t.Fatalf("expected valid ZIP64 EOCD to succeed")
 				}
-				if cdOff != 12 || cdSize != 32 || eocdOff != wantEOCDOff {
-					t.Fatalf("got (cdOff=%d, cdSize=%d, eocdOff=%d), want (12, 32, %d)", cdOff, cdSize, eocdOff, wantEOCDOff)
+				if cdOff != 12 || cdSize != 32 || eocdOff != wantEOCDOff || cdEntries != tc.z64Entries {
+					t.Fatalf("got (cdOff=%d, cdSize=%d, eocdOff=%d, cdEntries=%d), want (12, 32, %d, %d)",
+						cdOff, cdSize, eocdOff, cdEntries, wantEOCDOff, tc.z64Entries)
 				}
 			})
 		}
 	})
 
 	t.Run("invalid_and_oob_cases", func(t *testing.T) {
-		if _, _, _, ok := findZipEOCD(nil, 100); ok {
+		if _, _, _, _, ok := findZipEOCD(nil, 100); ok {
 			t.Fatalf("expected nil file to fail")
 		}
 		shortF, shortSize := writeTempBytes(t, "short.bin", []byte("too short"))
-		if _, _, _, ok := findZipEOCD(shortF, shortSize); ok {
+		if _, _, _, _, ok := findZipEOCD(shortF, shortSize); ok {
 			t.Fatalf("expected file shorter than minEOCDLen to fail")
 		}
 		noSigF, noSigSize := writeTempBytes(t, "nosig.bin", bytes.Repeat([]byte("A"), 128))
-		if _, _, _, ok := findZipEOCD(noSigF, noSigSize); ok {
+		if _, _, _, _, ok := findZipEOCD(noSigF, noSigSize); ok {
 			t.Fatalf("expected file without EOCD signature to fail")
 		}
 
@@ -184,7 +194,7 @@ func TestFindZipEOCD(t *testing.T) {
 		binary.LittleEndian.PutUint32(eoc[12:16], 30) // cdSize
 		binary.LittleEndian.PutUint32(eoc[16:20], 20) // cdOffset -> 20+30=50 > eocdOffset(42)
 		badBoundsF, badBoundsSize := writeTempBytes(t, "oob_std.bin", badBounds)
-		if _, _, _, ok := findZipEOCD(badBoundsF, badBoundsSize); ok {
+		if _, _, _, _, ok := findZipEOCD(badBoundsF, badBoundsSize); ok {
 			t.Fatalf("expected EOCD with cdOffset+cdSize > eocdOffset to fail")
 		}
 
@@ -196,7 +206,7 @@ func TestFindZipEOCD(t *testing.T) {
 			nil, nil,
 		)
 		z64OOBF, z64OOBSize := writeTempBytes(t, "oob_z64.bin", rawZ64OOB)
-		if _, _, _, ok := findZipEOCD(z64OOBF, z64OOBSize); ok {
+		if _, _, _, _, ok := findZipEOCD(z64OOBF, z64OOBSize); ok {
 			t.Fatalf("expected ZIP64 with cdOffset+cdSize > eocdOffset to fail")
 		}
 	})
@@ -213,10 +223,11 @@ func TestResolveZip64EOCD(t *testing.T) {
 			validLocSig, validZ64Sig,
 			nil, nil,
 		)
+		binary.LittleEndian.PutUint64(raw[64+32:64+40], 42)
 		f, size := writeTempBytes(t, "valid_z64.zip", raw)
-		cdOff, cdSize, ok := resolveZip64EOCD(f, size, eocdOff)
-		if !ok || cdOff != 16 || cdSize != 40 {
-			t.Fatalf("got (cdOff=%d, cdSize=%d, ok=%v), want (16, 40, true)", cdOff, cdSize, ok)
+		cdOff, cdSize, cdEntries, ok := resolveZip64EOCD(f, size, eocdOff)
+		if !ok || cdOff != 16 || cdSize != 40 || cdEntries != 42 {
+			t.Fatalf("got (cdOff=%d, cdSize=%d, cdEntries=%d, ok=%v), want (16, 40, 42, true)", cdOff, cdSize, cdEntries, ok)
 		}
 	})
 
@@ -228,7 +239,7 @@ func TestResolveZip64EOCD(t *testing.T) {
 			nil, nil,
 		)
 		f, size := writeTempBytes(t, "bad_loc_sig.zip", raw)
-		if _, _, ok := resolveZip64EOCD(f, size, eocdOff); ok {
+		if _, _, _, ok := resolveZip64EOCD(f, size, eocdOff); ok {
 			t.Fatalf("expected bad ZIP64 locator signature to fail")
 		}
 	})
@@ -241,7 +252,7 @@ func TestResolveZip64EOCD(t *testing.T) {
 			nil, nil,
 		)
 		f, size := writeTempBytes(t, "bad_z64_sig.zip", raw)
-		if _, _, ok := resolveZip64EOCD(f, size, eocdOff); ok {
+		if _, _, _, ok := resolveZip64EOCD(f, size, eocdOff); ok {
 			t.Fatalf("expected bad ZIP64 EOCD signature to fail")
 		}
 	})
@@ -255,13 +266,13 @@ func TestResolveZip64EOCD(t *testing.T) {
 		)
 		f, size := writeTempBytes(t, "base_z64.zip", raw)
 
-		if _, _, ok := resolveZip64EOCD(nil, size, eocdOff); ok {
+		if _, _, _, ok := resolveZip64EOCD(nil, size, eocdOff); ok {
 			t.Fatalf("expected nil file to fail")
 		}
-		if _, _, ok := resolveZip64EOCD(f, -1, eocdOff); ok {
+		if _, _, _, ok := resolveZip64EOCD(f, -1, eocdOff); ok {
 			t.Fatalf("expected negative size to fail")
 		}
-		if _, _, ok := resolveZip64EOCD(f, size, 19); ok {
+		if _, _, _, ok := resolveZip64EOCD(f, size, 19); ok {
 			t.Fatalf("expected eocdOffset < zip64LocatorLen to fail")
 		}
 
@@ -274,7 +285,7 @@ func TestResolveZip64EOCD(t *testing.T) {
 			&pastLoc, nil,
 		)
 		fPast, sizePast := writeTempBytes(t, "z64_off_past_loc.zip", rawPast)
-		if _, _, ok := resolveZip64EOCD(fPast, sizePast, eocdPast); ok {
+		if _, _, _, ok := resolveZip64EOCD(fPast, sizePast, eocdPast); ok {
 			t.Fatalf("expected z64Off past locator start to fail")
 		}
 
@@ -287,7 +298,7 @@ func TestResolveZip64EOCD(t *testing.T) {
 			&overlapLoc, nil,
 		)
 		fOverlap, sizeOverlap := writeTempBytes(t, "z64_overlap_loc.zip", rawOverlap)
-		if _, _, ok := resolveZip64EOCD(fOverlap, sizeOverlap, eocdOverlap); ok {
+		if _, _, _, ok := resolveZip64EOCD(fOverlap, sizeOverlap, eocdOverlap); ok {
 			t.Fatalf("expected z64 record overlapping locator to fail")
 		}
 
@@ -299,7 +310,7 @@ func TestResolveZip64EOCD(t *testing.T) {
 			nil, nil,
 		)
 		fBigSize, sizeBigSize := writeTempBytes(t, "z64_big_cdsize.zip", rawBigSize)
-		if _, _, ok := resolveZip64EOCD(fBigSize, sizeBigSize, eocdBigSize); ok {
+		if _, _, _, ok := resolveZip64EOCD(fBigSize, sizeBigSize, eocdBigSize); ok {
 			t.Fatalf("expected cdSizeU > size to fail")
 		}
 
@@ -311,7 +322,7 @@ func TestResolveZip64EOCD(t *testing.T) {
 			nil, nil,
 		)
 		fBigOff, sizeBigOff := writeTempBytes(t, "z64_big_cdoff.zip", rawBigOff)
-		if _, _, ok := resolveZip64EOCD(fBigOff, sizeBigOff, eocdBigOff); ok {
+		if _, _, _, ok := resolveZip64EOCD(fBigOff, sizeBigOff, eocdBigOff); ok {
 			t.Fatalf("expected cdOffU > size to fail")
 		}
 	})
@@ -410,7 +421,7 @@ func TestZipCacheDeferredFindEntryIndex(t *testing.T) {
 	cache := newZipArchiveCache(4)
 	defer cache.closeAll()
 
-	za, err := cache.get(zipPath, false)
+	za, err := cache.get(zipPath, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -445,7 +456,7 @@ func TestZipCacheRefCountSurvivesEvictionUntilRelease(t *testing.T) {
 	cache := newGlobalZipArchiveCache(2, time.Minute)
 	defer cache.closeAll()
 
-	za, err := cache.acquire(zipPath, true)
+	za, err := cache.acquire(zipPath, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -504,7 +515,7 @@ func TestZipCacheIdleTTLExpiration(t *testing.T) {
 	cache.now = func() time.Time { return now }
 	defer cache.closeAll()
 
-	za1, err := cache.acquire(zipPath, true)
+	za1, err := cache.acquire(zipPath, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -513,7 +524,7 @@ func TestZipCacheIdleTTLExpiration(t *testing.T) {
 
 	// Advance past idleTTL; next acquire must evict & close file1 and reopen fresh.
 	now = now.Add(15 * time.Second)
-	za2, err := cache.acquire(zipPath, true)
+	za2, err := cache.acquire(zipPath, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -567,5 +578,111 @@ func TestGlobalZipCacheInvalidatedOnShellTurnExit(t *testing.T) {
 	globalZipArchiveCache.mu.Unlock()
 	if idx >= 0 {
 		t.Fatalf("expected shell-executed turn to invalidate workspace entry in globalZipArchiveCache")
+	}
+}
+
+func makeCommentedZip(t *testing.T, path string, entryCount, commentLen int) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("create %s: %v", path, err)
+	}
+	zw := zip.NewWriter(f)
+	comment := strings.Repeat("c", commentLen)
+	for i := 0; i < entryCount; i++ {
+		if _, err := zw.CreateHeader(&zip.FileHeader{
+			Name:    fmt.Sprintf("e_%05d.txt", i),
+			Comment: comment,
+			Method:  zip.Store,
+		}); err != nil {
+			_ = zw.Close()
+			_ = f.Close()
+			t.Fatalf("create entry %d: %v", i, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		_ = f.Close()
+		t.Fatalf("close zip writer: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close file: %v", err)
+	}
+}
+
+func TestZipArchiveCacheCDByteBudgetAndVerifiable(t *testing.T) {
+	ws := t.TempDir()
+	// Create 3 archives each with ~60 KiB central directory (3 entries * 20 KiB comments).
+	paths := make([]string, 3)
+	for i := range paths {
+		paths[i] = filepath.Join(ws, fmt.Sprintf("cd_%d.zip", i))
+		makeCommentedZip(t, paths[i], 3, 20*1024)
+	}
+
+	cache := newZipArchiveCache(maxCachedZipArchives)
+	defer cache.closeAll()
+	// Cap total cached CD bytes to 140 KiB: fits 2 archives (~120 KiB), evicts LRU on the 3rd (~180 KiB).
+	cache.maxCDBytes = 140 * 1024
+
+	a0, err := cache.get(paths[0], false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f0 := a0.file
+	if !a0.cdVerifiable || a0.cdSize <= 60*1024 {
+		t.Fatalf("expected verifiable archive with cdSize > 60 KiB, got verifiable=%v cdSize=%d", a0.cdVerifiable, a0.cdSize)
+	}
+
+	a1, err := cache.get(paths[1], false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f1 := a1.file
+	if len(cache.entries) != 2 || cache.totalCDBytes != a0.cdSize+a1.cdSize {
+		t.Fatalf("expected 2 entries and totalCDBytes=%d, got len=%d total=%d", a0.cdSize+a1.cdSize, len(cache.entries), cache.totalCDBytes)
+	}
+
+	a2, err := cache.get(paths[2], false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cache.entries) != 2 {
+		t.Fatalf("expected byte budget eviction to keep 2 entries, got %d", len(cache.entries))
+	}
+	if cache.totalCDBytes > cache.maxCDBytes {
+		t.Fatalf("totalCDBytes=%d exceeds maxCDBytes=%d", cache.totalCDBytes, cache.maxCDBytes)
+	}
+	if _, err := f0.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("expected LRU-evicted f0 to be closed, got %v", err)
+	}
+	if _, err := f1.Stat(); err != nil {
+		t.Fatalf("expected f1 to remain open, got %v", err)
+	}
+	if a2.cdSize <= 0 || !a2.cdVerifiable {
+		t.Fatalf("expected a2 cdVerifiable=true, got cdSize=%d cdVerifiable=%v", a2.cdSize, a2.cdVerifiable)
+	}
+
+	cache.closeAll()
+	if cache.totalCDBytes != 0 {
+		t.Fatalf("expected totalCDBytes=0 after closeAll, got %d", cache.totalCDBytes)
+	}
+
+	// Verify an archive with > 2 MiB CD (previously > old maxZipVerifyDirBytes) is verifiable and reused on verifyDisk.
+	midZip := filepath.Join(ws, "mid_3mib_cd.zip")
+	makeCommentedZip(t, midZip, 55, 50*1024) // ~2.75 MiB CD (under 8 MiB cap)
+	cache2 := newZipArchiveCache(maxCachedZipArchives)
+	defer cache2.closeAll()
+	m1, err := cache2.get(midZip, true, nil)
+	if err != nil {
+		t.Fatalf("expected ~2.75 MiB CD archive to open, got %v", err)
+	}
+	if !m1.cdVerifiable {
+		t.Fatalf("expected accepted ~2.75 MiB CD archive to have cdVerifiable=true")
+	}
+	m2, err := cache2.get(midZip, true, nil)
+	if err != nil {
+		t.Fatalf("second get failed: %v", err)
+	}
+	if m2 != m1 {
+		t.Fatalf("expected verifyDisk cache hit without re-parsing for accepted ~2.75 MiB CD archive")
 	}
 }

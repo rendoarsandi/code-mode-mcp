@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+
+	"code-mode-mcp/internal/mcpschema"
 )
 
 const (
@@ -100,40 +102,12 @@ func (s *MCPBenchServer) toolsList() []map[string]any {
 		{
 			"name":        "bench_code_read",
 			"description": "Execute real code-mode-mcp code_read inside a benchmark run's isolated workspace with automatic token/error telemetry. Allowed in 'hybrid' and 'codemode' arms (blocked in 'native').",
-			"inputSchema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"runId":          map[string]any{"type": "string", "description": "Active runId returned by bench_start."},
-					"code":           map[string]any{"type": "string", "description": "Read-only JS script."},
-					"sessionId":      map[string]any{"type": "string"},
-					"resetSession":   map[string]any{"type": "boolean"},
-					"maxOutputBytes": map[string]any{"type": "integer"},
-					"outputId":       map[string]any{"type": "string"},
-					"outputOffset":   map[string]any{"type": "integer"},
-				},
-				"required": []string{"runId"},
-			},
+			"inputSchema": mcpschema.BenchCodeReadInputSchema(),
 		},
 		{
 			"name":        "bench_code_exec",
 			"description": "Execute real code-mode-mcp code_exec inside a benchmark run's isolated workspace with automatic token/error telemetry. Allowed in 'hybrid' and 'codemode' arms (blocked in 'native').",
-			"inputSchema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"runId":          map[string]any{"type": "string", "description": "Active runId returned by bench_start."},
-					"code":           map[string]any{"type": "string", "description": "JS script to execute (optional when files is provided)."},
-					"vars":           map[string]any{"type": "object", "description": "Optional key/value map exposed as global vars in JS (avoids template-literal escaping)."},
-					"files":          map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Optional map of workspace-relative paths to raw file contents staged atomically before code runs."},
-					"dryRun":         map[string]any{"type": "boolean"},
-					"atomic":         map[string]any{"type": "boolean"},
-					"diffMode":       map[string]any{"type": "string", "enum": []string{"auto", "stat", "compact", "full", "none"}},
-					"allowShell":     map[string]any{"type": "boolean"},
-					"sessionId":      map[string]any{"type": "string"},
-					"resetSession":   map[string]any{"type": "boolean"},
-					"maxOutputBytes": map[string]any{"type": "integer"},
-				},
-				"required": []string{"runId"},
-			},
+			"inputSchema": mcpschema.BenchCodeExecInputSchema(),
 		},
 		{
 			"name":        "bench_submit",
@@ -224,8 +198,14 @@ func argString(args map[string]any, k string) string {
 }
 
 func argInt(args map[string]any, k string) int {
-	if v, ok := args[k].(float64); ok {
+	switch v := args[k].(type) {
+	case float64:
 		return int(v)
+	case int:
+		return v
+	case json.Number:
+		n, _ := v.Int64()
+		return int(n)
 	}
 	return 0
 }

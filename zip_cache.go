@@ -3,6 +3,7 @@ package main
 import (
 	"archive/zip"
 	"encoding/binary"
+	"fmt"
 	"hash/crc32"
 	"os"
 	"path/filepath"
@@ -14,22 +15,54 @@ import (
 )
 
 const (
-	maxCachedZipArchives   = 8
-	maxZipVerifyDirBytes   = 2 * 1024 * 1024
-	defaultZipCacheIdleTTL = 5 * time.Minute
+	maxCachedZipArchives    = 8
+	maxZipCentralDirBytes   = 8 * 1024 * 1024
+	maxZipCentralDirEntries = 50_000
+	maxZipVerifyDirBytes    = maxZipCentralDirBytes + 128*1024 + 65557
+	maxCachedZipDirBytes    = 16 * 1024 * 1024
+	defaultZipCacheIdleTTL  = 5 * time.Minute
 )
 
-func openZipReader(abs string) (*zip.Reader, *os.File, os.FileInfo, error) {
-	f, info, err := safepath.OpenRegularFileReadOnly(abs)
+func openZipReader(abs string, ledger *execLedger) (*zip.Reader, *os.File, os.FileInfo, int64, int64, error) {
+	return openZipReaderWith(abs, ledger, safepath.OpenRegularFileReadOnly)
+}
+
+func openZipReaderWith(abs string, ledger *execLedger, openFn func(string) (*os.File, os.FileInfo, error)) (*zip.Reader, *os.File, os.FileInfo, int64, int64, error) {
+	f, info, err := openFn(abs)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, 0, 0, err
+	}
+	cdOffset, cdSize, _, cdEntries, ok := findZipEOCD(f, info.Size())
+	if !ok {
+		_ = f.Close()
+		return nil, nil, nil, 0, 0, zip.ErrFormat
+	}
+	if cdSize > maxZipCentralDirBytes {
+		_ = f.Close()
+		return nil, nil, nil, 0, 0, fmt.Errorf("zip central directory size (%d bytes) exceeds limit (%d bytes)", cdSize, maxZipCentralDirBytes)
+	}
+	if cdEntries > maxZipCentralDirEntries {
+		_ = f.Close()
+		return nil, nil, nil, 0, 0, fmt.Errorf("zip central directory entry count (%d) exceeds limit (%d)", cdEntries, maxZipCentralDirEntries)
+	}
+	if cdSize > ledger.remainingReadBytes() {
+		_ = f.Close()
+		return nil, nil, nil, 0, 0, readQuotaExceededError()
+	}
+	if err := ledger.recordReadBytes(cdSize); err != nil {
+		_ = f.Close()
+		return nil, nil, nil, 0, 0, err
 	}
 	zr, err := zip.NewReader(f, info.Size())
 	if err != nil {
 		_ = f.Close()
-		return nil, nil, nil, err
+		return nil, nil, nil, 0, 0, err
 	}
-	return zr, f, info, nil
+	if len(zr.File) > maxZipCentralDirEntries {
+		_ = f.Close()
+		return nil, nil, nil, 0, 0, fmt.Errorf("zip central directory entry count (%d) exceeds limit (%d)", len(zr.File), maxZipCentralDirEntries)
+	}
+	return zr, f, info, cdOffset, cdSize, nil
 }
 
 type cachedZipArchive struct {
@@ -40,6 +73,7 @@ type cachedZipArchive struct {
 	modTime      time.Time
 	info         os.FileInfo
 	cdOffset     int64
+	cdSize       int64
 	cdCRC        uint32
 	cdVerifiable bool
 	lastUsed     time.Time
@@ -92,7 +126,7 @@ func (c *cachedZipArchive) markEvicted() {
 	}
 }
 
-func findZipEOCDInSlice(buf []byte, bufStart int64) (cdOffset, cdSize, eocdOffset int64, ok bool) {
+func findZipEOCDInSlice(buf []byte, bufStart int64) (cdOffset, cdSize, eocdOffset int64, cdEntries uint64, ok bool) {
 	const minEOCDLen = 22
 	for i := len(buf) - minEOCDLen; i >= 0; i-- {
 		if buf[i] != 0x50 || buf[i+1] != 0x4b || buf[i+2] != 0x05 || buf[i+3] != 0x06 {
@@ -103,93 +137,112 @@ func findZipEOCDInSlice(buf []byte, bufStart int64) (cdOffset, cdSize, eocdOffse
 			continue
 		}
 		eocdOffset = bufStart + int64(i)
+		cdEntries = uint64(binary.LittleEndian.Uint16(buf[i+10 : i+12]))
 		cdSize = int64(binary.LittleEndian.Uint32(buf[i+12 : i+16]))
 		cdOffset = int64(binary.LittleEndian.Uint32(buf[i+16 : i+20]))
-		return cdOffset, cdSize, eocdOffset, true
+		return cdOffset, cdSize, eocdOffset, cdEntries, true
 	}
-	return 0, 0, 0, false
+	return 0, 0, 0, 0, false
 }
 
-func resolveZip64EOCD(f *os.File, size, eocdOffset int64) (cdOffset, cdSize int64, ok bool) {
+func hasZip64Locator(f *os.File, eocdOffset int64) bool {
+	const zip64LocatorLen = 20
+	if f == nil || eocdOffset < zip64LocatorLen {
+		return false
+	}
+	var sig [4]byte
+	n, err := f.ReadAt(sig[:], eocdOffset-zip64LocatorLen)
+	return err == nil && n == len(sig) && sig[0] == 0x50 && sig[1] == 0x4b && sig[2] == 0x06 && sig[3] == 0x07
+}
+
+func resolveZip64EOCD(f *os.File, size, eocdOffset int64) (cdOffset, cdSize int64, cdEntries uint64, ok bool) {
 	const (
 		zip64LocatorLen = 20
 		zip64EOCDLen    = 56
 	)
 	if f == nil || size < 0 || eocdOffset < zip64LocatorLen {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	var loc [zip64LocatorLen]byte
 	if n, err := f.ReadAt(loc[:], eocdOffset-zip64LocatorLen); err != nil || n != zip64LocatorLen {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	if loc[0] != 0x50 || loc[1] != 0x4b || loc[2] != 0x06 || loc[3] != 0x07 {
-		return 0, 0, false
+		return 0, 0, 0, false
+	}
+	if binary.LittleEndian.Uint32(loc[4:8]) != 0 || binary.LittleEndian.Uint32(loc[16:20]) != 1 {
+		return 0, 0, 0, false
 	}
 	z64OffU := binary.LittleEndian.Uint64(loc[8:16])
 	if z64OffU > uint64(eocdOffset-zip64LocatorLen) {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	z64Off := int64(z64OffU)
 	if z64Off+zip64EOCDLen > eocdOffset-zip64LocatorLen {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	var z64 [zip64EOCDLen]byte
 	if n, err := f.ReadAt(z64[:], z64Off); err != nil || n != zip64EOCDLen {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	if z64[0] != 0x50 || z64[1] != 0x4b || z64[2] != 0x06 || z64[3] != 0x06 {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
+	cdEntries = binary.LittleEndian.Uint64(z64[32:40])
 	cdSizeU := binary.LittleEndian.Uint64(z64[40:48])
 	cdOffU := binary.LittleEndian.Uint64(z64[48:56])
 	if cdSizeU > uint64(size) || cdOffU > uint64(size) {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
-	return int64(cdOffU), int64(cdSizeU), true
+	return int64(cdOffU), int64(cdSizeU), cdEntries, true
 }
 
-func findZipEOCD(f *os.File, size int64) (cdOffset, cdSize, eocdOffset int64, ok bool) {
+func findZipEOCD(f *os.File, size int64) (cdOffset, cdSize, eocdOffset int64, cdEntries uint64, ok bool) {
 	const (
 		minEOCDLen       = 22
 		maxEOCDSearchLen = 65535 + minEOCDLen
 		fastTailLen      = 1024
+		uint16Max        = 0xffff
 		uint32Max        = 0xffffffff
 	)
 	if f == nil || size < minEOCDLen {
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 
 	var tailBuf [fastTailLen]byte
 	tailLen := int(min(size, int64(fastTailLen)))
 	tailStart := size - int64(tailLen)
 	if n, err := f.ReadAt(tailBuf[:tailLen], tailStart); err != nil || n != tailLen {
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
-	cdOffset, cdSize, eocdOffset, ok = findZipEOCDInSlice(tailBuf[:tailLen], tailStart)
+	cdOffset, cdSize, eocdOffset, cdEntries, ok = findZipEOCDInSlice(tailBuf[:tailLen], tailStart)
 	if !ok && size > int64(fastTailLen) {
 		searchLen := int(min(size, int64(maxEOCDSearchLen)))
 		searchStart := size - int64(searchLen)
 		searchBuf := make([]byte, searchLen)
 		if n, err := f.ReadAt(searchBuf, searchStart); err != nil || n != searchLen {
-			return 0, 0, 0, false
+			return 0, 0, 0, 0, false
 		}
-		cdOffset, cdSize, eocdOffset, ok = findZipEOCDInSlice(searchBuf, searchStart)
+		cdOffset, cdSize, eocdOffset, cdEntries, ok = findZipEOCDInSlice(searchBuf, searchStart)
 	}
 	if !ok {
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 
-	if cdSize == uint32Max || cdOffset == uint32Max {
-		cdOffset, cdSize, ok = resolveZip64EOCD(f, size, eocdOffset)
-		if !ok {
-			return 0, 0, 0, false
+	needZip64 := cdSize == uint32Max || cdOffset == uint32Max
+	if needZip64 || (cdEntries == uint16Max && hasZip64Locator(f, eocdOffset)) {
+		z64Off, z64Size, z64Entries, z64OK := resolveZip64EOCD(f, size, eocdOffset)
+		if z64OK {
+			cdOffset, cdSize, cdEntries = z64Off, z64Size, z64Entries
+		} else if needZip64 {
+			return 0, 0, 0, 0, false
 		}
 	}
 
-	if cdOffset < 0 || cdSize < 0 || cdOffset > eocdOffset || cdOffset+cdSize > eocdOffset || eocdOffset >= size {
-		return 0, 0, 0, false
+	if cdOffset < 0 || cdSize < 0 || cdOffset > eocdOffset || cdSize > eocdOffset-cdOffset || eocdOffset >= size {
+		return 0, 0, 0, 0, false
 	}
-	return cdOffset, cdSize, eocdOffset, true
+	return cdOffset, cdSize, eocdOffset, cdEntries, true
 }
 
 var zipVerifyBufPool = sync.Pool{
@@ -221,18 +274,22 @@ func crc32FileRange(f *os.File, offset, length int64) (uint32, bool) {
 	return crc, true
 }
 
-func computeZipDirFingerprint(f *os.File, size int64) (cdOffset int64, crc uint32, ok bool) {
-	cdOffset, cdSize, _, ok := findZipEOCD(f, size)
-	if !ok {
-		return 0, 0, false
-	}
+func computeZipDirFingerprintAt(f *os.File, size, cdOffset, cdSize int64) (uint32, bool) {
 	tailLen := size - cdOffset
 	if tailLen < 0 || tailLen > maxZipVerifyDirBytes || cdSize > maxZipVerifyDirBytes {
-		return cdOffset, 0, false
+		return 0, false
 	}
-	crc, ok = crc32FileRange(f, cdOffset, tailLen)
+	return crc32FileRange(f, cdOffset, tailLen)
+}
+
+func computeZipDirFingerprint(f *os.File, size int64) (cdOffset int64, crc uint32, ok bool) {
+	cdOffset, cdSize, _, _, ok := findZipEOCD(f, size)
 	if !ok {
 		return 0, 0, false
+	}
+	crc, ok = computeZipDirFingerprintAt(f, size, cdOffset, cdSize)
+	if !ok {
+		return cdOffset, 0, false
 	}
 	return cdOffset, crc, true
 }
@@ -319,11 +376,13 @@ func (c *cachedZipArchive) findEntry(entry string) *zip.File {
 }
 
 type zipArchiveCache struct {
-	mu      sync.Mutex
-	maxOpen int
-	idleTTL time.Duration
-	now     func() time.Time
-	entries []*cachedZipArchive // ordered LRU (index 0) -> MRU (last index)
+	mu           sync.Mutex
+	maxOpen      int
+	maxCDBytes   int64
+	totalCDBytes int64
+	idleTTL      time.Duration
+	now          func() time.Time
+	entries      []*cachedZipArchive // ordered LRU (index 0) -> MRU (last index)
 }
 
 var globalZipArchiveCache = newGlobalZipArchiveCache(maxCachedZipArchives, defaultZipCacheIdleTTL)
@@ -337,9 +396,10 @@ func newGlobalZipArchiveCache(maxOpen int, idleTTL time.Duration) *zipArchiveCac
 		maxOpen = maxCachedZipArchives
 	}
 	return &zipArchiveCache{
-		maxOpen: maxOpen,
-		idleTTL: idleTTL,
-		entries: make([]*cachedZipArchive, 0, maxOpen),
+		maxOpen:    maxOpen,
+		maxCDBytes: maxCachedZipDirBytes,
+		idleTTL:    idleTTL,
+		entries:    make([]*cachedZipArchive, 0, maxOpen),
 	}
 }
 
@@ -380,6 +440,12 @@ func (c *zipArchiveCache) promoteToMRULocked(idx int) *cachedZipArchive {
 
 func (c *zipArchiveCache) removeAtLocked(idx int) {
 	e := c.entries[idx]
+	if e != nil && e.cdSize > 0 {
+		c.totalCDBytes -= e.cdSize
+		if c.totalCDBytes < 0 {
+			c.totalCDBytes = 0
+		}
+	}
 	copy(c.entries[idx:], c.entries[idx+1:])
 	c.entries[len(c.entries)-1] = nil
 	c.entries = c.entries[:len(c.entries)-1]
@@ -402,30 +468,47 @@ func (c *zipArchiveCache) pruneExpiredLocked(now time.Time) {
 	}
 }
 
-func isCachedZipFresh(e *cachedZipArchive, abs string) bool {
+func checkCachedZipFresh(e *cachedZipArchive, abs string, ledger *execLedger) (bool, error) {
 	info, err := os.Lstat(abs)
-	fresh := err == nil &&
+	metaFresh := err == nil &&
 		info.Mode().IsRegular() &&
 		os.SameFile(e.info, info) &&
 		info.Size() == e.size &&
 		info.ModTime().Equal(e.modTime) &&
 		e.cdVerifiable
-	if !fresh {
-		return false
+	if !metaFresh {
+		return false, nil
+	}
+	if e.cdSize > ledger.remainingReadBytes() {
+		return false, readQuotaExceededError()
 	}
 	crc, ok := crc32FileRange(e.file, e.cdOffset, e.size-e.cdOffset)
-	return ok && crc == e.cdCRC
+	if !ok || crc != e.cdCRC {
+		return false, nil
+	}
+	if err := ledger.recordReadBytes(e.cdSize); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
-func (c *zipArchiveCache) get(abs string, verifyDisk bool) (*cachedZipArchive, error) {
-	return c.getOrAcquire(abs, verifyDisk, false)
+func (c *zipArchiveCache) get(abs string, verifyDisk bool, ledger *execLedger) (*cachedZipArchive, error) {
+	return c.getWithOpener(abs, verifyDisk, ledger, safepath.OpenRegularFileReadOnly)
 }
 
-func (c *zipArchiveCache) acquire(abs string, verifyDisk bool) (*cachedZipArchive, error) {
-	return c.getOrAcquire(abs, verifyDisk, true)
+func (c *zipArchiveCache) getWithOpener(abs string, verifyDisk bool, ledger *execLedger, openFn func(string) (*os.File, os.FileInfo, error)) (*cachedZipArchive, error) {
+	return c.getOrAcquire(abs, verifyDisk, false, ledger, openFn)
 }
 
-func (c *zipArchiveCache) getOrAcquire(abs string, verifyDisk bool, refCounted bool) (*cachedZipArchive, error) {
+func (c *zipArchiveCache) acquire(abs string, verifyDisk bool, ledger *execLedger) (*cachedZipArchive, error) {
+	return c.acquireWithOpener(abs, verifyDisk, ledger, safepath.OpenRegularFileReadOnly)
+}
+
+func (c *zipArchiveCache) acquireWithOpener(abs string, verifyDisk bool, ledger *execLedger, openFn func(string) (*os.File, os.FileInfo, error)) (*cachedZipArchive, error) {
+	return c.getOrAcquire(abs, verifyDisk, true, ledger, openFn)
+}
+
+func (c *zipArchiveCache) getOrAcquire(abs string, verifyDisk bool, refCounted bool, ledger *execLedger, openFn func(string) (*os.File, os.FileInfo, error)) (*cachedZipArchive, error) {
 	now := c.nowTime()
 
 	c.mu.Lock()
@@ -446,7 +529,12 @@ func (c *zipArchiveCache) getOrAcquire(abs string, verifyDisk bool, refCounted b
 		e.acquire()
 		c.mu.Unlock()
 
-		if isCachedZipFresh(e, abs) {
+		fresh, quotaErr := checkCachedZipFresh(e, abs, ledger)
+		if quotaErr != nil {
+			e.release()
+			return nil, quotaErr
+		}
+		if fresh {
 			verifyNow := c.nowTime()
 			c.mu.Lock()
 			if curIdx := c.indexOfEntryLocked(e); curIdx >= 0 {
@@ -474,11 +562,11 @@ func (c *zipArchiveCache) getOrAcquire(abs string, verifyDisk bool, refCounted b
 		c.mu.Unlock()
 	}
 
-	zr, f, info, err := openZipReader(abs)
+	zr, f, info, cdOffset, cdSize, err := openZipReaderWith(abs, ledger, openFn)
 	if err != nil {
 		return nil, err
 	}
-	cdOffset, cdCRC, cdVerifiable := computeZipDirFingerprint(f, info.Size())
+	cdCRC, cdVerifiable := computeZipDirFingerprintAt(f, info.Size(), cdOffset, cdSize)
 	openNow := c.nowTime()
 	entry := &cachedZipArchive{
 		abs:          abs,
@@ -488,6 +576,7 @@ func (c *zipArchiveCache) getOrAcquire(abs string, verifyDisk bool, refCounted b
 		modTime:      info.ModTime(),
 		info:         info,
 		cdOffset:     cdOffset,
+		cdSize:       cdSize,
 		cdCRC:        cdCRC,
 		cdVerifiable: cdVerifiable,
 		lastUsed:     openNow,
@@ -501,10 +590,11 @@ func (c *zipArchiveCache) getOrAcquire(abs string, verifyDisk bool, refCounted b
 	if idx := c.indexOfLocked(abs); idx >= 0 {
 		c.removeAtLocked(idx)
 	}
-	for len(c.entries) >= c.maxOpen {
+	for len(c.entries) > 0 && (len(c.entries) >= c.maxOpen || (c.maxCDBytes > 0 && c.totalCDBytes+cdSize > c.maxCDBytes)) {
 		c.removeAtLocked(0)
 	}
 	c.entries = append(c.entries, entry)
+	c.totalCDBytes += cdSize
 	c.mu.Unlock()
 	return entry, nil
 }
@@ -550,6 +640,7 @@ func (c *zipArchiveCache) closeAll() {
 		}
 	}
 	c.entries = c.entries[:0]
+	c.totalCDBytes = 0
 	c.mu.Unlock()
 }
 
@@ -593,7 +684,7 @@ func (s *sandbox) getZipArchive(abs string) (*cachedZipArchive, error) {
 			s.session.zipCache = s.zipCache
 		}
 		verifyDisk := !canTrustIntraTurn || !s.zipVerified[abs]
-		za, err := s.zipCache.get(abs, verifyDisk)
+		za, err := s.zipCache.getWithOpener(abs, verifyDisk, s.ledger, s.openRegularFileReadOnly)
 		if err != nil {
 			return nil, err
 		}
@@ -614,7 +705,7 @@ func (s *sandbox) getZipArchive(abs string) (*cachedZipArchive, error) {
 	} else {
 		s.releaseHeldZipArchive(abs)
 	}
-	za, err := globalZipArchiveCache.acquire(abs, true)
+	za, err := globalZipArchiveCache.acquireWithOpener(abs, true, s.ledger, s.openRegularFileReadOnly)
 	if err != nil {
 		return nil, err
 	}

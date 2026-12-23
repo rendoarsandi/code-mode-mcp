@@ -73,8 +73,10 @@ func (s *sandbox) computeNetDiffs(committedOnly bool) (edited []string, diffs []
 			} else {
 				syntaxBytesChecked += len(curBytes)
 				syntaxCandidates = append(syntaxCandidates, syntaxCandidate{
-					rel:  rel,
-					data: curBytes,
+					rel:         rel,
+					orig:        orig.data,
+					origExisted: orig.existed,
+					data:        curBytes,
 				})
 			}
 		}
@@ -165,8 +167,8 @@ func (s *sandbox) formatDiffBytesWithCache(abs, rel string, oldBytes, newBytes [
 		}
 		return formatDiffStat(rel, added, removed)
 	case "compact":
-		ops := myersLineDiff(oldLines, newLines)
-		d := formatSimpleDiffFromOpsWithOffset(rel, ops, 20, baseLine)
+		res := myersFormatUnifiedDiff(rel, oldLines, newLines, -1, 20, baseLine)
+		d := res.diff
 		if canCache {
 			s.putNetDiffCache(abs, cachedNetDiff{
 				rel:         rel,
@@ -177,8 +179,8 @@ func (s *sandbox) formatDiffBytesWithCache(abs, rel string, oldBytes, newBytes [
 		}
 		return d
 	case "full":
-		ops := myersLineDiff(oldLines, newLines)
-		d := formatSimpleDiffFromOpsWithOffset(rel, ops, 60, baseLine)
+		res := myersFormatUnifiedDiff(rel, oldLines, newLines, -1, 60, baseLine)
+		d := res.diff
 		if canCache {
 			s.putNetDiffCache(abs, cachedNetDiff{
 				rel:       rel,
@@ -193,9 +195,9 @@ func (s *sandbox) formatDiffBytesWithCache(abs, rel string, oldBytes, newBytes [
 		if s.diffBytes >= 2600 {
 			maxTraceD = 0
 		}
-		res := myersLineDiffWithLimit(oldLines, newLines, maxTraceD)
-		if res.added+res.removed <= 25 && s.diffBytes < 2600 && res.hasOps {
-			d := formatSimpleDiffFromOpsWithOffset(rel, res.ops, 20, baseLine)
+		res := myersFormatUnifiedDiff(rel, oldLines, newLines, maxTraceD, 20, baseLine)
+		if res.added+res.removed <= 25 && s.diffBytes < 2600 && res.hasDiff {
+			d := res.diff
 			if canCache {
 				s.putNetDiffCache(abs, cachedNetDiff{
 					rel:         rel,

@@ -12,8 +12,6 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
-	"code-mode-mcp/internal/safepath"
-
 	"github.com/dop251/goja"
 )
 
@@ -161,23 +159,23 @@ func collectSessionVars(vm *goja.Runtime) []map[string]any {
 }
 
 func bindSessionAPIs(vm *goja.Runtime, getSB func() *sandbox) {
-	_ = vm.Set("session", map[string]any{
-		"id": func() string {
+	_ = vm.Set("session", newHostAPIObject(vm,
+		hostAPIMethod{"id", func() string {
 			return getSB().sessionID
-		},
-		"persistent": func() bool {
+		}},
+		hostAPIMethod{"persistent", func() bool {
 			return getSB().session != nil
-		},
-		"evalCount": func() int {
+		}},
+		hostAPIMethod{"evalCount", func() int {
 			if s := getSB().session; s != nil {
 				return s.evalCount
 			}
 			return 0
-		},
-		"vars": func() goja.Value {
+		}},
+		hostAPIMethod{"vars", func() goja.Value {
 			return toJSArrayWithProps(vm, collectSessionVars(vm), nil)
-		},
-		"info": func() map[string]any {
+		}},
+		hostAPIMethod{"info", func() map[string]any {
 			sb := getSB()
 			evalCount := 0
 			if sb.session != nil {
@@ -190,8 +188,8 @@ func bindSessionAPIs(vm *goja.Runtime, getSB func() *sandbox) {
 				"cwd":        sb.root,
 				"vars":       toJSArrayWithProps(vm, collectSessionVars(vm), nil),
 			}
-		},
-	})
+		}},
+	))
 }
 
 type readManySpec struct {
@@ -206,7 +204,6 @@ type readManySpec struct {
 type readManyResult struct {
 	Path      string `json:"path"`
 	Exists    bool   `json:"exists"`
-	IsDir     bool   `json:"isDir,omitempty"`
 	Size      int64  `json:"size,omitempty"`
 	Lines     int    `json:"lines,omitempty"`
 	StartLine int    `json:"startLine,omitempty"`
@@ -407,14 +404,11 @@ func readFileWithCapInto(sb *sandbox, abs string, dst []byte, maxBytes int64) ([
 		}
 		return data, dst, size, false, false, nil
 	}
-	f, info, err := safepath.OpenRegularFileReadOnly(abs)
+	f, info, err := sb.openRegularFileReadOnly(abs)
 	if err != nil {
 		return nil, dst, 0, false, false, err
 	}
 	defer f.Close()
-	if info.IsDir() {
-		return nil, dst, 0, false, false, errors.New("path is a directory")
-	}
 	size := info.Size()
 	if maxBytes == 0 {
 		return nil, dst, size, size > 0, false, nil
@@ -443,13 +437,10 @@ func readFileWithCapInto(sb *sandbox, abs string, dst []byte, maxBytes int64) ([
 
 func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	const sig = "fs.readMany(paths, opts?)"
-	if len(call.Arguments) < 1 || goja.IsUndefined(call.Arguments[0]) || goja.IsNull(call.Arguments[0]) {
+	if len(call.Arguments) < 1 || isJSNullish(call.Arguments[0]) {
 		panic(vm.NewTypeError(sig + " requires an array of paths or {path, startLine?, endLine?, numbered?} objects"))
 	}
-	arrObj, ok := call.Arguments[0].(*goja.Object)
-	if !ok {
-		panic(vm.NewTypeError(sig + ": first argument must be an array"))
-	}
+	arrObj := requireJSArray(vm, call.Arguments[0], sig)
 	n := jsArrayLength(vm, arrObj, maxJSArrayLen, sig)
 
 	defaultNumbered := false
@@ -460,8 +451,8 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 	optional := true
 	maxBytes := int64(maxScanFileBytes)
 
-	if len(call.Arguments) >= 2 && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
-		if optsObj, ok := call.Arguments[1].(*goja.Object); ok {
+	if len(call.Arguments) >= 2 && !isJSNullish(call.Arguments[1]) {
+		if optsObj, ok := isJSPlainObject(call.Arguments[1]); ok {
 			o := jsOpts{optsObj}
 			if b, ok := o.optBool("numbered"); ok {
 				defaultNumbered = b
@@ -481,7 +472,7 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 				maxBytes = min(int64(v), int64(maxScanFileBytes))
 			}
 		} else {
-			panic(vm.NewTypeError(sig + ": opts must be an object"))
+			panic(vm.NewTypeError(sig + ": opts must be an options object"))
 		}
 	}
 
@@ -641,13 +632,10 @@ type grepManySpec struct {
 
 func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	const sig = "fs.grepMany(patterns, globOrDir?, opts?)"
-	if len(call.Arguments) < 1 || goja.IsUndefined(call.Arguments[0]) || goja.IsNull(call.Arguments[0]) {
+	if len(call.Arguments) < 1 || isJSNullish(call.Arguments[0]) {
 		panic(vm.NewTypeError(sig + " requires an array of patterns"))
 	}
-	arrObj, ok := call.Arguments[0].(*goja.Object)
-	if !ok {
-		panic(vm.NewTypeError(sig + ": first argument must be an array"))
-	}
+	arrObj := requireJSArray(vm, call.Arguments[0], sig)
 	n := jsArrayLength(vm, arrObj, maxJSArrayLen, sig)
 	if n == 0 {
 		return toJSArrayWithProps(vm, []grepManyResult{}, map[string]any{"totalHits": 0, "truncated": false})
@@ -660,7 +648,7 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 	for i := range n {
 		checkJSLoopCtx(vm, sb.ctx, i)
 		item := arrObj.Get(strconv.Itoa(i))
-		if item == nil || goja.IsUndefined(item) || goja.IsNull(item) {
+		if isJSNullish(item) {
 			continue
 		}
 		spec := grepManySpec{
@@ -669,10 +657,10 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			ignore:  baseOpts.ignore,
 			maxHits: baseOpts.maxCount,
 		}
-		if obj, ok := item.(*goja.Object); ok && obj.ClassName() != "RegExp" {
+		if obj, ok := isJSPlainObject(item); ok {
 			o := jsOpts{obj}
 			patVal, hasPat := o.get("pattern")
-			if !hasPat || goja.IsUndefined(patVal) || goja.IsNull(patVal) {
+			if !hasPat || isJSNullish(patVal) {
 				panic(vm.NewTypeError(fmt.Sprintf("%s: item %d missing pattern", sig, i)))
 			}
 			raw, re := parseRegexArg(vm, patVal, sig)
@@ -681,8 +669,17 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			if name, ok := o.optString("name"); ok {
 				spec.name = name
 			}
-			if g, ok := o.optString("glob"); ok && g != "" {
-				spec.globPat = sb.expandSearchDirGlob(g)
+			if gv, ok := o.get("glob"); ok {
+				if _, isArr := isJSArray(gv); isArr {
+					panic(vm.NewTypeError(fmt.Sprintf(`%s: item %d glob option must be a glob string, not an array (use brace syntax like "{*.go,*.ts}")`, sig, i)))
+				}
+				g, ok := asJSString(gv)
+				if !ok {
+					panic(vm.NewTypeError(fmt.Sprintf("%s: item %d glob option must be a string", sig, i)))
+				}
+				if g != "" {
+					spec.globPat = sb.expandSearchDirGlob(g)
+				}
 			}
 			if ig, ok := o.optStringSlice(vm, sb.ctx, "ignore", sig); ok {
 				spec.ignore = ig

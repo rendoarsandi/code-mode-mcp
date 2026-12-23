@@ -19,3 +19,7 @@ func openWriteLeaf(cleanTarget string, perm os.FileMode) (*os.File, error) {
 	}
 	return f, nil
 }
+
+func openDirReadOnlyFallback(cleanTarget string) (*os.File, error) {
+	return os.OpenFile(cleanTarget, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+}

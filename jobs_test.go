@@ -1463,3 +1463,37 @@ func BenchmarkDistillCheckOutput_10kLinesWithMatches(b *testing.B) {
 	}
 }
 
+func TestShellResultJSONNull(t *testing.T) {
+	dir := t.TempDir()
+	allowShell := true
+	res := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		AllowShell: &allowShell,
+		Code: `
+var rNull = sh.run("printf 'null'");
+var v = rNull.json();
+var rNested = sh.run('printf \'{"a":null,"b":[null,2]}\'');
+var nested = rNested.json();
+var badErr = "";
+try {
+  sh.run("printf '{bad'").json();
+} catch (e) {
+  badErr = String(e);
+}
+JSON.stringify({
+  isNull: v === null,
+  isUndef: v === undefined,
+  nestedNull: nested.a === null && nested.b[0] === null && nested.b[1] === 2,
+  badErrOk: badErr.indexOf("shell result .json() parse error") !== -1
+});
+`,
+	})
+	if res.Error != "" {
+		t.Fatalf("shell result .json() test failed: %s", res.Error)
+	}
+	want := `{"isNull":true,"isUndef":false,"nestedNull":true,"badErrOk":true}`
+	if res.Result != want {
+		t.Fatalf("got %#v, want %s", res.Result, want)
+	}
+}
+

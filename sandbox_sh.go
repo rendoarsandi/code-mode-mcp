@@ -31,51 +31,47 @@ func bindShellAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allow
 		_ = vm.Set("$", goja.Undefined())
 	}
 
-	_ = vm.Set("sh", map[string]any{
-		"$": dollarVal,
-		"quote": func(call goja.FunctionCall) goja.Value {
+	_ = vm.Set("sh", newHostAPIObject(vm,
+		hostAPIMethod{"$", dollarVal},
+		hostAPIMethod{"quote", func(call goja.FunctionCall) goja.Value {
 			sb := getSB()
 			if len(call.Arguments) == 0 {
 				return vm.ToValue("''")
 			}
 			return vm.ToValue(shQuoteJSValue(vm, sb.ctx, call.Arguments[0]))
-		},
-		"tmpDir": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"tmpDir", func(call goja.FunctionCall) goja.Value {
 			sb := requireShellAccess(vm, getSB, "sh.tmpDir")
 			dir, err := sb.ensureTmpDir()
 			if err != nil {
 				panic(vm.NewGoError(err))
 			}
 			return vm.ToValue(dir)
-		},
-		"tmpFile": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"tmpFile", func(call goja.FunctionCall) goja.Value {
 			return shTmpFile(vm, requireShellAccess(vm, getSB, "sh.tmpFile"), call)
-		},
-		"run": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"run", func(call goja.FunctionCall) goja.Value {
 			sb := requireShellAccess(vm, getSB, "sh.run")
-			if len(call.Arguments) < 1 {
-				panic(vm.NewTypeError("sh.run(command, opts?) requires command"))
-			}
+			cmdStr := requireJSStringArg(vm, call, 0, "sh.run(command, opts?)", "command")
 			var optsVal goja.Value
 			if len(call.Arguments) >= 2 {
 				optsVal = call.Arguments[1]
 			}
-			return runShellWithOpts(vm, sb, call.Arguments[0].String(), optsVal)
-		},
-		"check": func(call goja.FunctionCall) goja.Value {
+			return runShellWithOpts(vm, sb, cmdStr, optsVal)
+		}},
+		hostAPIMethod{"check", func(call goja.FunctionCall) goja.Value {
 			return shCheck(vm, requireShellAccess(vm, getSB, "sh.check"), call)
-		},
-		"parallel": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"parallel", func(call goja.FunctionCall) goja.Value {
 			return shParallel(vm, requireShellAccess(vm, getSB, "sh.parallel"), call)
-		},
-		"checkAll": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"checkAll", func(call goja.FunctionCall) goja.Value {
 			return shCheckAll(vm, requireShellAccess(vm, getSB, "sh.checkAll"), call)
-		},
-		"spawn": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"spawn", func(call goja.FunctionCall) goja.Value {
 			sb := requireShellAccess(vm, getSB, "sh.spawn")
-			if len(call.Arguments) < 1 {
-				panic(vm.NewTypeError("sh.spawn(command, opts?) requires command"))
-			}
+			cmdStr := requireJSStringArg(vm, call, 0, "sh.spawn(command, opts?)", "command")
 			if err := sb.ledger.checkShellQuota(1); err != nil {
 				panic(vm.NewGoError(err))
 			}
@@ -92,7 +88,6 @@ func bindShellAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allow
 				panic(vm.NewGoError(err))
 			}
 			sb.disableCommittedData()
-			cmdStr := call.Arguments[0].String()
 			sb.recordAuditShellCmd(cmdStr)
 			job, err := globalJobs.Spawn(sb.root, cmdStr, stdinStr)
 			if err != nil {
@@ -104,20 +99,23 @@ func bindShellAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allow
 				"running": true,
 				"cmd":     cmdStr,
 			})
-		},
-		"jobs": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"jobs", func(call goja.FunctionCall) goja.Value {
 			_ = requireShellAccess(vm, getSB, "sh.jobs")
 			return vm.ToValue(globalJobs.List())
-		},
-		"wait": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"wait", func(call goja.FunctionCall) goja.Value {
 			sb := requireShellAccess(vm, getSB, "sh.wait")
+			const sig = "sh.wait(jobId, waitMs?)"
 			if len(call.Arguments) < 1 {
-				panic(vm.NewTypeError("sh.wait(jobId, waitMs?) requires jobId"))
+				panic(vm.NewTypeError(sig + " requires jobId"))
 			}
-			id := int(call.Arguments[0].ToInteger())
+			id := requireJSPosInt(vm, call.Arguments[0], sig, "jobId")
 			waitMs := 5000
-			if len(call.Arguments) >= 2 && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
-				waitMs = int(call.Arguments[1].ToInteger())
+			if len(call.Arguments) >= 2 {
+				if n, ok := optJSNonNegInt(vm, call.Arguments[1], sig, "waitMs"); ok {
+					waitMs = n
+				}
 			}
 			sb.shellExecuted = true
 			res, err := globalJobs.Wait(sb.ctx, id, waitMs)
@@ -126,13 +124,14 @@ func bindShellAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allow
 				panic(vm.NewGoError(err))
 			}
 			return vm.ToValue(res)
-		},
-		"kill": func(call goja.FunctionCall) goja.Value {
+		}},
+		hostAPIMethod{"kill", func(call goja.FunctionCall) goja.Value {
 			sb := requireShellAccess(vm, getSB, "sh.kill")
+			const sig = "sh.kill(jobId)"
 			if len(call.Arguments) < 1 {
-				panic(vm.NewTypeError("sh.kill(jobId) requires jobId"))
+				panic(vm.NewTypeError(sig + " requires jobId"))
 			}
-			id := int(call.Arguments[0].ToInteger())
+			id := requireJSPosInt(vm, call.Arguments[0], sig, "jobId")
 			sb.shellExecuted = true
 			res, err := globalJobs.Kill(id)
 			sb.invalidateCommittedData()
@@ -140,8 +139,8 @@ func bindShellAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allow
 				panic(vm.NewGoError(err))
 			}
 			return vm.ToValue(res)
-		},
-	})
+		}},
+	))
 	return dollarVal
 }
 
@@ -203,13 +202,9 @@ func runShellWithOpts(vm *goja.Runtime, sb *sandbox, cmdStr string, optsVal goja
 }
 
 func shTmpFile(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
-	if len(call.Arguments) < 2 {
-		panic(vm.NewTypeError("sh.tmpFile(name, content) requires name and content"))
-	}
-	name := strings.TrimSpace(call.Arguments[0].String())
-	if name == "" {
-		panic(vm.NewTypeError("sh.tmpFile: name cannot be empty"))
-	}
+	const sig = "sh.tmpFile(name, content)"
+	name := requireJSTrimmedStringArg(vm, call, 0, sig, "name")
+	content := requireJSStringArg(vm, call, 1, sig, "content")
 	if filepath.IsAbs(name) {
 		panic(vm.NewTypeError("sh.tmpFile: name must be a relative filename, not an absolute path"))
 	}
@@ -225,7 +220,6 @@ func shTmpFile(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 	if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
 		panic(vm.NewGoError(err))
 	}
-	content := call.Arguments[1].String()
 	if err := os.WriteFile(target, []byte(content), 0600); err != nil {
 		panic(vm.NewGoError(err))
 	}
@@ -233,9 +227,7 @@ func shTmpFile(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 }
 
 func shCheck(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
-	if len(call.Arguments) < 1 {
-		panic(vm.NewTypeError("sh.check(command, optsOrFilterRegex?) requires command"))
-	}
+	cmdStr := requireJSStringArg(vm, call, 0, "sh.check(command, optsOrFilterRegex?)", "command")
 	if err := sb.ledger.checkShellQuota(1); err != nil {
 		panic(vm.NewGoError(err))
 	}
@@ -244,7 +236,6 @@ func shCheck(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		optsVal = call.Arguments[1]
 	}
 	opts := parseShellCheckOpts(vm, optsVal, "sh.check", true)
-	cmdStr := call.Arguments[0].String()
 	t0 := time.Now()
 	detached, job, code, stdout, stderr, timedOut, err := sb.execShellWithDetach(cmdStr, opts.stdin, opts.detachAfterMs)
 	if err != nil {
@@ -274,10 +265,11 @@ func shCheck(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 }
 
 func execParallelShellCommands(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall, method string, parseStdin func(optsVal goja.Value) string) ([]string, []parallelCmdResult, bool) {
+	sig := method + "(commands, opts?)"
 	if len(call.Arguments) < 1 {
-		panic(vm.NewTypeError(fmt.Sprintf("%s(commands, opts?) requires an array of commands", method)))
+		panic(vm.NewTypeError(fmt.Sprintf("%s requires an array of command strings", sig)))
 	}
-	cmds := extractStringSlice(vm, sb.ctx, call.Arguments[0], method)
+	cmds := requireJSStringArray(vm, sb.ctx, call.Arguments[0], sig)
 	if len(cmds) == 0 {
 		return nil, nil, false
 	}
@@ -308,7 +300,7 @@ func execParallelShellCommands(vm *goja.Runtime, sb *sandbox, call goja.Function
 func shParallel(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	var opts shellRunOpts
 	cmds, rawResults, ok := execParallelShellCommands(vm, sb, call, "sh.parallel", func(optsVal goja.Value) string {
-		opts = parseShellRunOpts(vm, optsVal, "sh.parallel", false, false)
+		opts = parseShellRunOpts(vm, optsVal, "sh.parallel", false, true)
 		return opts.stdin
 	})
 	if !ok {

@@ -16,12 +16,12 @@ type GradeResult struct {
 // BenchTask defines an end-to-end live benchmark task with an isolated fixture
 // setup and deterministic automated grader.
 type BenchTask struct {
-	ID          string
-	Title       string
-	Category    string
-	WithTaxBug  bool
-	Prompt      string
-	Grade       func(ws *NativeWorkspace, gt *FixtureGroundTruth, finalAnswer string) GradeResult
+	ID         string
+	Title      string
+	Category   string
+	WithTaxBug bool
+	Prompt     string
+	Grade      func(ws *NativeWorkspace, gt *FixtureGroundTruth, finalAnswer string) GradeResult
 }
 
 // DefaultTasks returns the curated end-to-end A/B benchmark suite.
@@ -173,9 +173,8 @@ func ArmPolicyPrompt(arm string) string {
 		return "You are solving a coding task using ONLY standard native tools (read_file, glob, grep, edit_file, write_file, run_command). Be accurate and concise."
 	case "hybrid":
 		return `You are solving a coding task using the Hybrid Code Mode policy:
-- Use native read_file for 1-2 small known files and native edit_file for 1-9 file edits.
-- Use code_read for 3+ files, repo discovery, cross-file grep/grepFn/findSymbol/callers, and large files (fs.readSmart/fs.symbols/fs.readFn); batch discovery into 1-2 scripts.
-- Use code_exec for builds/tests (sh.check, always printing .ok/.code) and 10+ file bulk refactors (diffMode: "stat").
+- Use code_read for 3+ files, repo discovery, cross-file grep/grepFn/findSymbol/callers, and large files (fs.readSmart/fs.symbols/fs.readFn); batch discovery into 1-2 scripts, use fs.readMany for <=8KB or JS filtering, and split >8KB full files into parallel code_read calls in the same turn.
+- Use native read_file for 1-2 small known files, native edit_file/write_file for 1-9 file edits, native run_command for builds/tests, and code_exec (diffMode: "stat") only for 10+ file bulk refactors.
 Be accurate and concise.`
 	case "codemode":
 		return "You are solving a coding task using code_read (read-only JS sandbox) and code_exec (JS sandbox with atomic edits and shell). Batch operations into minimal scripts and keep stdout concise."
