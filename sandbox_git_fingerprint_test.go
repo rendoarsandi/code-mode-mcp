@@ -220,7 +220,16 @@ func TestGitValidationFingerprintVerifyParity(t *testing.T) {
 	t.Run("mode_change_with_restored_mtime", func(t *testing.T) {
 		ws, fp := buildPopulatedRepoFP(t, oldTime)
 		cfgPath := filepath.Join(ws, ".git", "config")
-		if err := os.Chmod(cfgPath, 0600); err != nil {
+		info, err := os.Stat(cfgPath)
+		if err != nil {
+			t.Fatalf("stat config: %v", err)
+		}
+		// Choose a different mode regardless of process umask (e.g. 0077 on Termux).
+		newMode := os.FileMode(0600)
+		if info.Mode().Perm() == 0600 {
+			newMode = 0644
+		}
+		if err := os.Chmod(cfgPath, newMode); err != nil {
 			t.Fatalf("chmod config: %v", err)
 		}
 		agePath(t, cfgPath, oldTime)
