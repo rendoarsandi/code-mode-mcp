@@ -307,7 +307,7 @@ func TestMakeFoldCasePrefilterLiteralAnchorSelection(t *testing.T) {
 		{needle: "nonexistent_err", wantFoldCase: true, wantAnchor: 11},  // '_' case-invariant preferred
 		{needle: "foo bar_baz", wantFoldCase: true, wantAnchor: 7},       // '_' preferred over ' '
 		{needle: "foo bar", wantFoldCase: true, wantAnchor: 3},           // ' ' fallback case-invariant
-		{needle: "123_456", wantFoldCase: false, wantAnchor: -1},         // no letters
+		{needle: "123_456", wantFoldCase: false, wantAnchor: 3},          // no letters: '_' rarest exact anchor
 	}
 	for _, tc := range cases {
 		got := makeFoldCasePrefilterLiteral([]byte(tc.needle))
@@ -354,6 +354,132 @@ func TestIndexFoldASCIIDualIndexByte(t *testing.T) {
 				t.Fatalf("indexFoldASCII(%q, %q, %d) = %d, want %d", tc.data, tc.needle, tc.anchor, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestSelectExactAnchor(t *testing.T) {
+	cases := []struct {
+		needle     string
+		wantAnchor int
+	}{
+		{needle: "", wantAnchor: 0},
+		{needle: "a", wantAnchor: 0},
+		{needle: "nonexistent_err", wantAnchor: 11},  // '_'
+		{needle: "fatal_crash_xyz", wantAnchor: 5},   // first '_'
+		{needle: "newHandlerContext", wantAnchor: 10}, // 'C' rarer than 'H' and lowercase
+		{needle: "nonexistent", wantAnchor: 4},       // 'x'
+		{needle: "aaab", wantAnchor: 3},              // 'b' at end
+		{needle: "123_456", wantAnchor: 3},           // '_' rarer than digits
+		{needle: "a1b2", wantAnchor: 3},              // '2' rarer than '1' and lowercase
+		{needle: "café", wantAnchor: 3},              // UTF-8 non-ASCII byte 0xc3
+		{needle: "  \t\nfoo", wantAnchor: 4},         // 'f' rarer than whitespace
+	}
+	for _, tc := range cases {
+		if got := selectExactAnchor([]byte(tc.needle)); got != tc.wantAnchor {
+			t.Errorf("selectExactAnchor(%q) = %d, want %d", tc.needle, got, tc.wantAnchor)
+		}
+	}
+}
+
+func TestGrepMatcherExactAnchorAssignment(t *testing.T) {
+	// 1. newGrepMatcher: literal prefix path.
+	for _, pat := range []string{`nonexistent_err`, `newHandlerContext`, `^nonexistent_err$`, `(?:foo)?nonexistent_err`} {
+		m := newGrepMatcher(regexp.MustCompile(pat))
+		if len(m.prefix) == 0 {
+			t.Fatalf("pattern %q: expected non-empty prefix", pat)
+		}
+		if m.prefixAnchor <= 0 || m.prefixAnchor >= len(m.prefix) {
+			t.Fatalf("pattern %q: expected non-zero rare-byte prefixAnchor in [1,%d), got %d", pat, len(m.prefix), m.prefixAnchor)
+		}
+		if want := selectExactAnchor(m.prefix); m.prefixAnchor != want {
+			t.Fatalf("pattern %q: prefixAnchor=%d, want %d", pat, m.prefixAnchor, want)
+		}
+	}
+
+	// 2. newGrepMatcher: \b<literal>\b word-boundary path.
+	wbRe := newGrepMatcher(regexp.MustCompile(`\bnonexistent_err\b`))
+	if !wbRe.wordBoundary || wbRe.prefixAnchor != 11 {
+		t.Fatalf(`newGrepMatcher(\bnonexistent_err\b): wordBoundary=%v prefixAnchor=%d, want true, 11`, wbRe.wordBoundary, wbRe.prefixAnchor)
+	}
+
+	// 3. newWordBoundaryMatcher.
+	wbDirect := newWordBoundaryMatcher("nonexistent_err")
+	if !wbDirect.wordBoundary || wbDirect.prefixAnchor != 11 {
+		t.Fatalf(`newWordBoundaryMatcher("nonexistent_err"): wordBoundary=%v prefixAnchor=%d, want true, 11`, wbDirect.wordBoundary, wbDirect.prefixAnchor)
+	}
+
+	// 4. extractPrefilterSyntax: exact-case alternation path.
+	alt := newGrepMatcher(regexp.MustCompile(`nonexistent_err|fatal_crash_xyz`))
+	if len(alt.prefilter) != 2 {
+		t.Fatalf("expected 2 prefilter literals, got %d", len(alt.prefilter))
+	}
+	wantAnchors := []int{11, 5}
+	for i, lit := range alt.prefilter {
+		if lit.foldCase {
+			t.Fatalf("prefilter[%d] (%q): expected foldCase=false", i, string(lit.needle))
+		}
+		if lit.anchor != wantAnchors[i] {
+			t.Fatalf("prefilter[%d] (%q): anchor=%d, want %d", i, string(lit.needle), lit.anchor, wantAnchors[i])
+		}
+	}
+}
+
+func TestIndexExactAnchoredEquivalence(t *testing.T) {
+	cases := []struct {
+		name   string
+		data   string
+		needle string
+		anchor int
+	}{
+		{name: "empty_both", data: "", needle: "", anchor: 0},
+		{name: "empty_needle", data: "abcdef", needle: "", anchor: 0},
+		{name: "empty_data", data: "", needle: "abc", anchor: 1},
+		{name: "shorter_than_needle", data: "ab", needle: "abc", anchor: 2},
+		{name: "single_byte_start", data: "abcdef", needle: "a", anchor: 0},
+		{name: "single_byte_end", data: "abcdef", needle: "f", anchor: 0},
+		{name: "single_byte_miss", data: "abcdef", needle: "z", anchor: 0},
+		{name: "single_byte_oob_anchor", data: "abcdef", needle: "d", anchor: 5},
+		{name: "anchor_at_start", data: "xx_foo_bar", needle: "_bar", anchor: 0},
+		{name: "anchor_at_middle", data: "decoy_decoy nonexistent_err tail", needle: "nonexistent_err", anchor: 11},
+		{name: "anchor_at_end_overlap", data: "aaaaaab", needle: "aaab", anchor: 3},
+		{name: "overlapping_abab", data: "ababababac", needle: "ababac", anchor: 5},
+		{name: "overlapping_repeated_decoys", data: "ab_cd_ef_nonexistent_x_nonexistent_err", needle: "nonexistent_err", anchor: 11},
+		{name: "match_at_start", data: "nonexistent_err rest", needle: "nonexistent_err", anchor: 11},
+		{name: "match_at_end", data: "prefix nonexistent_err", needle: "nonexistent_err", anchor: 11},
+		{name: "zero_match_with_anchor_decoys", data: "___x___y___z___", needle: "nonexistent_err", anchor: 11},
+		{name: "utf8_non_ascii_anchor", data: "ascii café_au_lait café", needle: "café", anchor: 3},
+		{name: "utf8_non_ascii_miss", data: "ascii cafe_au_lait", needle: "café", anchor: 3},
+		{name: "negative_anchor_fallback", data: "zzfoo_barzz", needle: "foo_bar", anchor: -1},
+		{name: "oob_anchor_fallback", data: "zzfoo_barzz", needle: "foo_bar", anchor: 99},
+		{name: "zero_value_anchor", data: "zzfoo_barzz", needle: "foo_bar", anchor: 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data := []byte(tc.data)
+			needle := []byte(tc.needle)
+			want := bytes.Index(data, needle)
+			if got := indexExactAnchored(data, needle, tc.anchor); got != want {
+				t.Fatalf("indexExactAnchored(%q, %q, %d) = %d, want %d", tc.data, tc.needle, tc.anchor, got, want)
+			}
+			// Also verify every valid anchor position produces identical results.
+			for a := 0; a < len(needle); a++ {
+				if got := indexExactAnchored(data, needle, a); got != want {
+					t.Fatalf("indexExactAnchored(%q, %q, %d) = %d, want %d", tc.data, tc.needle, a, got, want)
+				}
+			}
+		})
+	}
+
+	// Verify zero-value grepMatcher{prefix: ...} (prefixAnchor == 0) still works.
+	m := grepMatcher{prefix: []byte("nonexistent_err"), complete: true}
+	var got []int
+	m.scanLines([]byte("line1\nmatch nonexistent_err here\nline3\n"), func(lineNum int, _ []byte) bool {
+		got = append(got, lineNum)
+		return true
+	})
+	if !reflect.DeepEqual(got, []int{2}) {
+		t.Fatalf("zero-value prefixAnchor scanLines = %v, want [2]", got)
 	}
 }
 
@@ -987,6 +1113,45 @@ func BenchmarkGrepMatcher_FoldCaseAndAlternation_ZeroMatch(b *testing.B) {
 	for _, tc := range cases {
 		re := regexp.MustCompile(tc.pattern)
 		m := newGrepMatcher(re)
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				hits := 0
+				m.scanLines(buf, func(int, []byte) bool {
+					hits++
+					return true
+				})
+				if hits != 0 {
+					b.Fatalf("expected 0 hits, got %d", hits)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkGrepMatcher_ExactCommonPrefix_ZeroMatch(b *testing.B) {
+	buf := makeBenchBuffer(400)
+	needle := []byte("nonexistent_err")
+
+	b.Run("bytes_Index_unanchored", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if idx := bytes.Index(buf, needle); idx >= 0 {
+				b.Fatalf("expected -1, got %d", idx)
+			}
+		}
+	})
+
+	cases := []struct {
+		name    string
+		matcher grepMatcher
+	}{
+		{name: "exact_literal", matcher: newGrepMatcher(regexp.MustCompile(`nonexistent_err`))},
+		{name: "exact_word_boundary_regex", matcher: newGrepMatcher(regexp.MustCompile(`\bnonexistent_err\b`))},
+		{name: "exact_word_boundary_direct", matcher: newWordBoundaryMatcher("nonexistent_err")},
+	}
+	for _, tc := range cases {
+		m := tc.matcher
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
