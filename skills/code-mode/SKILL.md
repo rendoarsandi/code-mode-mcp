@@ -2,17 +2,17 @@
 name: code-mode
 description: >-
   Default Code Mode workflow for multi-step tasks (coding, debugging,
-  refactoring, audits, multi-file search, and builds/tests) powered by the
-  `code-mode` MCP (`code_read` / `code_exec`) for batching multi-file searches,
-  audits, reads, and noisy test/build runs into a single sandboxed JS call,
-  and executing atomic edits, large line-range replacements, and edit+verify
-  loops in a single turn (with `diffMode: 'stat'` or `'none'`) to minimize
-  LLM round-trips and tokens.
+  refactoring, audits, and multi-file search) powered by the `code-mode` MCP
+  (`code_read` / `code_exec`) for batching multi-file searches, audits, reads,
+  atomic edits, large line-range replacements, and optional fast, bounded
+  edit+verify checks (with `diffMode: 'stat'` or `'none'`) to minimize LLM
+  round-trips and tokens, while defaulting to native `run_command` for builds,
+  linters, full test suites, dev servers, and worktree git commands.
 ---
 
 # Code Mode
 
-Use this workflow **by default for multi-step tasks** (coding, debugging, refactoring, codebase audits, multi-file discovery, and test/build verification). It replaces sequential, turn-by-turn search/read/test loops with **script-first orchestration** via the `code-mode` MCP server (`code_read` / `code_exec`), including atomic edits and single-turn edit+verify loops via `code_exec`.
+Use this workflow **by default for multi-step tasks** (coding, debugging, refactoring, codebase audits, and multi-file discovery). It replaces sequential, turn-by-turn search/read/edit loops with **script-first orchestration** via the `code-mode` MCP server (`code_read` / `code_exec`) for discovery, reads, and atomic edits. For shell execution, follow the **tiered shell policy**: default to native `run_command` for builds, linters, full test suites, dev servers, and worktree git commands, and scope `code_exec` `sh.run` / `sh.check` to short, filtered verification scripts or optional single-turn edit-and-verify loops where output stays compact.
 
 ## Tool Split
 
@@ -29,7 +29,8 @@ Use this workflow **by default for multi-step tasks** (coding, debugging, refact
 | **Inspecting persistent REPL variables** | **`code_read` / `code_exec` (`session.vars()`, `session.info()`)** | Lists bound user variable names/types without dumping values (enable default persistence with `-default-session` / `CODE_MODE_DEFAULT_SESSION`). |
 | **Large files** or huge `.smali`/generated reference files | **`code_read` (`fs.readSmart`, `fs.symbols`, `fs.readFn`, `fs.grepFn`)** | Outlines or slices only target functions instead of dumping 800-line chunks. |
 | **All text-file edits and file creation (1 or many files)** | **`code_exec` (`fs.edit` / `fs.editLines` / `fs.write`, `diffMode: "stat"` or `"none"`)** | Batches related cross-file edits into 1 atomic turn with rollback on mismatch + `{ wholeWord, expectCount, maxReplacements }` guards + `dryRun: true` previews. |
-| **Builds, linters, test suites, dev servers, and shell commands** | **Native `run_command`** | Runs visibly/asynchronously without blocking inside an MCP call. |
+| **Builds, linters, full test suites, dev servers, and worktree git commands** | **Native `run_command` (default)** | Runs visibly/asynchronously without blocking inside an MCP call. |
+| **Short, filtered verification scripts or fast single-turn edit+verify checks** | **`code_exec` (`sh.run` / `sh.check`, optional)** | Keeps compact, bounded verification output in one turn; never use for long builds, full test suites, or dev servers. |
 | Binary/media attachments (images, PDFs, audio, video) or MCP tool schema files | **Native `read_file`** | `code_read` is text-only; use native `read_file` for non-text media, MCP schemas, or when `code-mode` MCP is unavailable. |
 | Out-of-jail edits, unavailable MCP, or escaping fallback | **Native `edit_file` / `write_file`** | Clean fallback when `code-mode` MCP is unavailable, target is outside workspace jail, or a `code_exec` edit hits escaping friction. |
 | Multi-agent fan-out requiring LLM judgment per item | **`run_workflow`** | See the `run-workflow` skill. |
@@ -38,11 +39,11 @@ Use this workflow **by default for multi-step tasks** (coding, debugging, refact
 
 ## Core Rules
 
-1. **Full Code Mode Policy: `code_read` for Reads, Atomic `code_exec` for Edits, Native `run_command` for Shell/Tests**
+1. **Full Code Mode Policy: `code_read` for Reads, Atomic `code_exec` for Edits, Tiered Shell (`run_command` Default)**
    - Default to `code_read` for all text-file reading, discovery, cross-file `grep`/`grepFn`/`findSymbol`/`callers`, large files (`fs.readSmart`, `fs.symbols`, `fs.readFn`, `fs.readFnAt`), read-only `git.*`, and `zip.*`. `cwd` is sticky per `sessionId` and across calls after the first use.
    - **Batch discovery and reads into 1–2 `code_read` scripts — never issue sequential 1-file-per-turn `code_read` calls** (each extra LLM step re-reads cached prompt context). Use `fs.glob` (not `fs.list`).
    - Default to `code_exec` (`fs.edit`, `fs.editLines`, `fs.write`, `diffMode: "stat"` or `"none"`) for all text-file edits and file creation, batching related cross-file edits into an atomic call. Use unique surrounding context, `fs.editLines(..., { expectStart, expectEnd })`, or array `.join("\n")` to avoid duplicate-match rollbacks or escaping retries — and split huge production + test edits into separate smaller `code_exec` calls (or preview with `dryRun: true`) so one mismatch never forces re-emitting a 50 KB script.
-   - Always use native `run_command` for builds, linters, test suites, dev servers, and shell commands so long-running commands run visibly/asynchronously without blocking inside an MCP call.
+   - **Tiered shell policy:** default to native `run_command` for builds, linters, full test suites, dev servers, and worktree git commands so long-running processes run visibly/asynchronously without blocking inside an MCP call; scope `code_exec` `sh.run` / `sh.check` to short, filtered verification scripts or single-turn edit-and-verify loops where output stays compact.
    - Use native `read_file` only for binary/media files (images, PDFs, audio, video), MCP tool schema files, or when `code-mode` MCP is unavailable; fallback to native `edit_file` / `write_file` only when `code-mode` MCP is unavailable, outside the workspace jail, or after an escaping retry.
 
 2. **Stay Under ~9.6 KB Plain-Text Stdout (Hard Cap 10,000 B — Avoid Host Spillover)**
@@ -63,8 +64,8 @@ Use this workflow **by default for multi-step tasks** (coding, debugging, refact
    - Before editing a function, use `fs.readSmart(path)` (for small files), `fs.readFn(path, symbol)` / `fs.readFnAt(path, line)` (returns the entire enclosing function body with 1-based line numbers + ±2 lines of context), or `fs.readLines(path, start, end)`—never keyhole-slice just 10 lines around a grep hit, which can hide nearby declarations/TDZ or hardcoded constants.
 
 5. **Strict Verification After Edits**
-   - Prefer native `run_command` to run builds, linters, and test suites after edits so long-running processes stay visible/async (include a live smoke test if syntax-only checks like `node --check` can miss `no-undef` bugs).
-   - **If using `sh.check()` inside `code_exec`, never drop return values:** when running multiple checks in one `code_exec` call, always store and print every result (`var b = sh.check(...); var t = sh.check(...); print("build:", b.ok, b.code, "test:", t.ok, t.code)`). Bare `sh.check('npm run build'); sh.check('npm test');` only returns the last expression and silently masks earlier failures.
+   - Default to native `run_command` for builds, linters, full test suites, dev servers, and worktree git commands after edits so long-running processes stay visible/async (include a live smoke test if syntax-only checks like `node --check` can miss `no-undef` bugs).
+   - **When using optional fast, bounded `sh.check()` checks inside `code_exec`, never drop return values:** when running multiple checks in one `code_exec` call, always store and print every result (`var b = sh.check(...); var t = sh.check(...); print("build:", b.ok, b.code, "test:", t.ok, t.code)`). Bare `sh.check('npm run build'); sh.check('npm test');` only returns the last expression and silently masks earlier failures.
 
 ## `code_read` / `code_exec` Quick Patterns
 
@@ -98,8 +99,9 @@ print("xml entries:", xmls.length);
 print(zip.grep("app.jar", /Main-Class|Version/, "META-INF/**"));
 ```
 
-### 4. Filtered Shell Execution & Auto-Cleaned Temp Scripts (`code_exec`)
+### 4. Optional Fast Check: Filtered Shell Execution & Auto-Cleaned Temp Scripts (`code_exec`)
 ```javascript
+// Optional fast-check workflow for short, bounded scripts (default to native run_command for long builds/full test suites):
 var f = sh.tmpFile("Check.java", `
 public class Check {
   public static void main(String[] args) {
@@ -110,24 +112,26 @@ public class Check {
 var r = sh.run(`javac "${f}" && java -cp "${sh.tmpDir()}" Check`, { tail: 20, print: true });
 ```
 
-### 5. Distilled Test & Build Verification
+### 5. Optional Fast Check: Distilled Verification (`code_exec`, compact checks only)
 ```javascript
-var b = sh.check("npm run build");
-var t = sh.check("npm test");
+// Optional fast-check workflow for short, targeted checks (default to native run_command for full builds/test suites):
+var b = sh.check("npm run typecheck");
+var t = sh.check("npm test -- src/config.test.ts");
 print("build ok=" + b.ok + " code=" + b.code + " | test ok=" + t.ok + " code=" + t.code + " fails=" + t.matchCount);
 t.matches.slice(0, 20).forEach(function(l) { print("  " + l); });
 if (!b.ok) print("build tail:\n" + b.tail.join("\n"));
 ```
 
-### 6. Single-Turn Edit + Verify (`code_exec` with `diffMode: "stat"`)
+### 6. Optional Fast Check: Single-Turn Edit + Verify (`code_exec` with `diffMode: "stat"`)
 ```javascript
+// Optional fast-check workflow when verification is quick and output stays compact (default to native run_command for full test suites):
 fs.edit("src/config.ts", "timeout: 5000", "timeout: 15000");
 fs.editLines("src/handler.ts", 42, 68, replacementBlock, {
   expectStart: "export function handle(",
   expectEnd: "}"
 });
 // Staged edits auto-commit before sh.check runs:
-var t = sh.check("npm test");
+var t = sh.check("npm test -- src/handler.test.ts");
 print("test ok=" + t.ok + " code=" + t.code + " fails=" + t.matchCount);
 if (!t.ok) t.matches.slice(0, 20).forEach(l => print("  " + l));
 ```
@@ -152,6 +156,6 @@ print(fs.readSmart(["src/a.ts", "src/b.ts", "src/large.ts"]));
 var g = fs.grepMany([/foo/, /bar/], "{cmd,internal}/**/*.go", { ignore: ["**/*_test.go"] });
 g.forEach(p => { print(`[${p.pattern}] (${p.count})`); p.hits.forEach(h => print(`${h.file}:${h.line}: ${h.text}`)); });
 
-// Parallel multi-file read for <=8KB total or JS-side filtering (for >9KB full files, issue parallel code_read calls in the same turn):
+// Parallel multi-file read for <=8KB total or JS-side filtering (for >8KB full files, issue parallel code_read calls in the same turn):
 var rf = fs.readMany(["a.go", { path: "b.go", startLine: 1, endLine: 60, numbered: true }]);
 ```

@@ -72,7 +72,7 @@ Flags & Guardrails:
   -cwd / CODE_MODE_CWD | -default-session / CODE_MODE_DEFAULT_SESSION | -audit-log / CODE_MODE_AUDIT_LOG | -allow-fetch / -fetch-allow-hosts
   Sticky cwd; atomic:true default; dryRun disables shell; diffMode: auto|stat|compact|full|none; max 40 shell/64MiB read/8 jobs; timeout 15s read/90s exec (max 300s).`
 
-const serverInstructions = "Goja ES6 (no top-level await/import; always use fs.*). Use fs.grepMany(pats,globOrDir,{ignore:['**/*_test.go']}) for multi-pattern searches. Stay <=9600B per call: return objects directly (no JSON.stringify null,2), use fs.readLines(p) instead of manual numbering, use fs.readMany only for <=8KB or JS-side filtering; for >9KB of known files, issue parallel code_read calls in the SAME turn (avoid outputId paging). Batch edits atomically in code_exec (diffMode:'stat'). Use run_command for long builds/tests and worktree git. Keep final answers concise (group matches by pattern/file)."
+const serverInstructions = "Goja ES6 (no top-level await/import; always use fs.*). Use fs.grepMany(pats,globOrDir,{ignore:['**/*_test.go']}) for multi-pattern search. Stay <=9600B/call: return objects directly (no JSON.stringify null,2), use fs.readLines(p), use fs.readMany for <=8KB or JS filtering; for >8KB full files, issue parallel code_read calls in the SAME turn (avoid outputId paging). Batch edits atomically in code_exec (diffMode:'stat'). Default to run_command for builds, linters, full tests, dev servers, and worktree git; scope sh.run/sh.check to short compact checks. Keep answers concise."
 
 func toolsList() []map[string]any {
 	return []map[string]any{
