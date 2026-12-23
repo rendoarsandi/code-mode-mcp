@@ -830,3 +830,201 @@ func BenchmarkPersistentSessionCodeRead(b *testing.B) {
 	}
 }
 
+func TestNativeGojaHostAPINamespaces(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteFile(t, filepath.Join(dir, "sample.txt"), "hello\n")
+
+	prev := setGlobalNetPolicy(&netPolicy{Enabled: true})
+	defer setGlobalNetPolicy(prev)
+
+	allowTrue := true
+	res := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		ReadOnly:   false,
+		AllowShell: &allowTrue,
+		SessionId:  "native-goja-host-apis-" + t.Name(),
+		Code: `
+			var namespaces = {
+				fs: fs,
+				console: console,
+				out: out,
+				session: session,
+				git: git,
+				zip: zip,
+				net: net,
+				sh: sh
+			};
+			var checks = {};
+			var keys = {};
+			for (var name in namespaces) {
+				var obj = namespaces[name];
+				var objKeys = Object.keys(obj);
+				keys[name] = objKeys;
+				var allSame = objKeys.length > 0;
+				for (var i = 0; i < objKeys.length; i++) {
+					var k = objKeys[i];
+					if (typeof obj[k] !== "function" || obj[k] !== obj[k]) {
+						allSame = false;
+						break;
+					}
+				}
+				checks[name] = allSame;
+			}
+			// Verify 100 repeated lookups/calls reuse the same cached function objects.
+			var firstRead = fs.read;
+			var firstLog = console.log;
+			var loopSame = true;
+			for (var n = 0; n < 100; n++) {
+				if (fs.read !== firstRead || console.log !== firstLog) {
+					loopSame = false;
+					break;
+				}
+				fs.read("sample.txt");
+				console.log("iter", n);
+			}
+			({
+				checks: checks,
+				keys: keys,
+				loopSame: loopSame,
+				consoleAliases: console.log === console.info &&
+					console.log === console.warn &&
+					console.log === console.error &&
+					console.log === print &&
+					print === log,
+				dollarAlias: $ === sh.$,
+				sessionVarsCount: session.vars().length
+			});
+		`,
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected error: %s", res.Error)
+	}
+	m := res.Result.(map[string]any)
+	checks := m["checks"].(map[string]any)
+	for _, ns := range []string{"fs", "console", "out", "session", "git", "zip", "net", "sh"} {
+		if checks[ns] != true {
+			t.Fatalf("expected strict reference equality for all methods on %s, got checks=%+v", ns, checks)
+		}
+	}
+	if m["loopSame"] != true {
+		t.Fatalf("expected 100-iteration loop to preserve cached function identity")
+	}
+	if m["consoleAliases"] != true {
+		t.Fatalf("expected console.log/info/warn/error/print/log to share the same function value")
+	}
+	if m["dollarAlias"] != true {
+		t.Fatalf("expected $ === sh.$ when allowShell=true")
+	}
+	// Only user-declared var names (namespaces, checks, keys, obj, objKeys, allSame, i, k, firstRead, firstLog, loopSame, n)
+	// should appear in session.vars(); host globals must remain excluded.
+	varsRes := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		ReadOnly:   false,
+		AllowShell: &allowTrue,
+		Code:       `session.vars().map(function(v) { return v.name; })`,
+	})
+	if varsRes.Error != "" {
+		t.Fatalf("session.vars error: %s", varsRes.Error)
+	}
+	if varsArr, ok := varsRes.Result.([]any); !ok || len(varsArr) != 0 {
+		t.Fatalf("expected empty session.vars() with no user globals, got %#v", varsRes.Result)
+	}
+}
+
+func TestNativeGojaHostAPIPolicyTransitions(t *testing.T) {
+	dir := t.TempDir()
+	sid := "native-goja-policy-" + t.Name()
+
+	prev := setGlobalNetPolicy(nil)
+	defer setGlobalNetPolicy(prev)
+
+	// 1. Read-only mode omits write methods on fs, omits sh/$, and net is undefined when disabled.
+	rRO := runCodeExec(ExecRequest{
+		Cwd:       dir,
+		ReadOnly:  true,
+		SessionId: sid,
+		Code: `({
+			fsReadSame: fs.read === fs.read,
+			hasEdit: Object.keys(fs).indexOf("edit") !== -1,
+			hasEditLines: Object.keys(fs).indexOf("editLines") !== -1,
+			hasWrite: Object.keys(fs).indexOf("write") !== -1,
+			hasCommit: Object.keys(fs).indexOf("commit") !== -1,
+			hasRevert: Object.keys(fs).indexOf("revert") !== -1,
+			shType: typeof sh,
+			dollarType: typeof $,
+			netType: typeof net
+		})`,
+	})
+	if rRO.Error != "" {
+		t.Fatalf("read-only turn failed: %s", rRO.Error)
+	}
+	mRO := rRO.Result.(map[string]any)
+	if mRO["fsReadSame"] != true ||
+		mRO["hasEdit"] != false || mRO["hasEditLines"] != false ||
+		mRO["hasWrite"] != false || mRO["hasCommit"] != false || mRO["hasRevert"] != false ||
+		mRO["shType"] != "undefined" || mRO["dollarType"] != "undefined" || mRO["netType"] != "undefined" {
+		t.Fatalf("unexpected read-only host API state: %+v", mRO)
+	}
+
+	// 2. Read-write turn with allowShell=false and net disabled.
+	allowFalse := false
+	allowTrue := true
+	rRW1 := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		ReadOnly:   false,
+		AllowShell: &allowFalse,
+		SessionId:  sid,
+		Code: `({
+			hasWrite: typeof fs.write === "function" && fs.write === fs.write,
+			dollarType: typeof $,
+			shDollarSame: typeof sh.$ === "function" && sh.$ === sh.$,
+			netType: typeof net
+		})`,
+	})
+	if rRW1.Error != "" {
+		t.Fatalf("rw turn 1 failed: %s", rRW1.Error)
+	}
+	mRW1 := rRW1.Result.(map[string]any)
+	if mRW1["hasWrite"] != true || mRW1["dollarType"] != "undefined" || mRW1["shDollarSame"] != true || mRW1["netType"] != "undefined" {
+		t.Fatalf("unexpected rw turn 1 state: %+v", mRW1)
+	}
+
+	// 3. Toggle allowShell=true and enable net policy on next turn in the same persistent session.
+	setGlobalNetPolicy(&netPolicy{Enabled: true})
+	rRW2 := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		ReadOnly:   false,
+		AllowShell: &allowTrue,
+		SessionId:  sid,
+		Code: `({
+			dollarAlias: $ === sh.$,
+			netFetchSame: typeof net === "object" && typeof net.fetch === "function" && net.fetch === net.fetch,
+			netKeys: Object.keys(net)
+		})`,
+	})
+	if rRW2.Error != "" {
+		t.Fatalf("rw turn 2 failed: %s", rRW2.Error)
+	}
+	mRW2 := rRW2.Result.(map[string]any)
+	if mRW2["dollarAlias"] != true || mRW2["netFetchSame"] != true {
+		t.Fatalf("unexpected rw turn 2 state: %+v", mRW2)
+	}
+
+	// 4. Disable net policy and allowShell=false again on turn 3.
+	setGlobalNetPolicy(nil)
+	rRW3 := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		ReadOnly:   false,
+		AllowShell: &allowFalse,
+		SessionId:  sid,
+		Code:       `({ dollarType: typeof $, netType: typeof net, shQuoteSame: sh.quote === sh.quote })`,
+	})
+	if rRW3.Error != "" {
+		t.Fatalf("rw turn 3 failed: %s", rRW3.Error)
+	}
+	mRW3 := rRW3.Result.(map[string]any)
+	if mRW3["dollarType"] != "undefined" || mRW3["netType"] != "undefined" || mRW3["shQuoteSame"] != true {
+		t.Fatalf("unexpected rw turn 3 state: %+v", mRW3)
+	}
+}
+
