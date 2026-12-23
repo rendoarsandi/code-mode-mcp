@@ -3,7 +3,6 @@ package bench
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
@@ -369,48 +368,23 @@ func (w *NativeWorkspace) RunCommand(command string, timeout time.Duration) (str
 
 // Dispatch executes a native tool by name with JSON arguments (used by live harness).
 func (w *NativeWorkspace) Dispatch(name string, args map[string]any) (string, bool) {
-	strArg := func(k string) string {
-		if v, ok := args[k].(string); ok {
-			return v
-		}
-		return ""
-	}
-	intArg := func(k string) int {
-		switch v := args[k].(type) {
-		case float64:
-			return int(v)
-		case int:
-			return v
-		case json.Number:
-			n, _ := v.Int64()
-			return int(n)
-		}
-		return 0
-	}
-	boolArg := func(k string) bool {
-		if v, ok := args[k].(bool); ok {
-			return v
-		}
-		return false
-	}
-
 	var (
 		out string
 		err error
 	)
 	switch name {
 	case "read_file":
-		out, err = w.ReadFile(strArg("path"), intArg("startLine"), intArg("endLine"))
+		out, err = w.ReadFile(argString(args, "path"), argInt(args, "startLine"), argInt(args, "endLine"))
 	case "glob":
-		out, err = w.Glob(strArg("pattern"))
+		out, err = w.Glob(argString(args, "pattern"))
 	case "grep":
-		out, err = w.Grep(strArg("pattern"), strArg("glob"), intArg("maxHits"))
+		out, err = w.Grep(argString(args, "pattern"), argString(args, "glob"), argInt(args, "maxHits"))
 	case "edit_file":
-		out, err = w.EditFile(strArg("path"), strArg("target"), strArg("replacement"), boolArg("replaceAll"))
+		out, err = w.EditFile(argString(args, "path"), argString(args, "target"), argString(args, "replacement"), argBool(args, "replaceAll"))
 	case "write_file":
-		out, err = w.WriteFile(strArg("path"), strArg("content"))
+		out, err = w.WriteFile(argString(args, "path"), argString(args, "content"))
 	case "run_command":
-		out, err = w.RunCommand(strArg("command"), 45*time.Second)
+		out, err = w.RunCommand(argString(args, "command"), 45*time.Second)
 	default:
 		return fmt.Sprintf("unknown native tool: %s", name), true
 	}
