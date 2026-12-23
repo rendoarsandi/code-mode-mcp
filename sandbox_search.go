@@ -61,6 +61,8 @@ type searchCallOpts struct {
 	maxCount    int
 	maxLines    int
 	includeText bool
+	ignoreCase  bool
+	flags       string
 	ignore      []string
 }
 
@@ -104,6 +106,12 @@ func applySearchOptsObject(vm *goja.Runtime, ctx context.Context, obj *goja.Obje
 	}
 	if b, ok := o.optBool("includeText"); ok {
 		res.includeText = b
+	}
+	if b, ok := o.optBool("ignoreCase"); ok {
+		res.ignoreCase = b
+	}
+	if fl, ok := o.optString("flags"); ok {
+		res.flags = fl
 	}
 	if ig, ok := o.optStringSlice(vm, ctx, "ignore", sig); ok {
 		res.ignore = ig

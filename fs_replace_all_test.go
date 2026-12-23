@@ -79,3 +79,51 @@ func TestFSReplaceAll(t *testing.T) {
 		t.Fatalf("multi file mismatch:\ngot:  %q\nwant: %q", string(got2), want2)
 	}
 }
+
+func TestFSEditAllAliasAndGrepCaseFlags(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "demo.go")
+	mustWriteFile(t, p, "package demo\nfunc Alpha() { Alpha(); alpha() }\n")
+
+	// { all: true } acts as an alias for { replaceAll: true }.
+	res := runCodeExec(ExecRequest{
+		Cwd:      dir,
+		DiffMode: "stat",
+		Code:     `return fs.edit("demo.go", "Alpha", "Beta", { all: true });`,
+	})
+	if res.Error != "" {
+		t.Fatalf("fs.edit with { all: true } failed: %s", res.Error)
+	}
+	m := res.Result.(map[string]any)
+	if m["changed"] != true || m["occurrences"] != int64(2) {
+		t.Fatalf("unexpected { all: true } result: %#v", m)
+	}
+	// Explicit replaceAll: false takes precedence over all: true.
+	prec := runCodeExec(ExecRequest{
+		Cwd:  dir,
+		Code: `fs.edit("demo.go", "Beta", "Gamma", { all: true, replaceAll: false });`,
+	})
+	if !strings.Contains(prec.Error, "matched 2 times") {
+		t.Fatalf("expected replaceAll:false precedence error, got: %q", prec.Error)
+	}
+
+	// fs.grep and fs.grepMany honor ignoreCase and flags: "i".
+	searchRes := runCodeExec(ExecRequest{
+		Cwd:      dir,
+		ReadOnly: true,
+		Code: `({
+			g1: fs.grep("beta", "*.go", { ignoreCase: true }).length,
+			g2: fs.grep("beta", "*.go", { flags: "i" }).length,
+			gm1: fs.grepMany(["beta"], "*.go", { flags: "i" })[0].count,
+			gm2: fs.grepMany([{ pattern: "beta", ignoreCase: true }], "*.go")[0].count,
+			gm3: fs.grepMany([{ pattern: "beta", ignoreCase: false }], "*.go", { ignoreCase: true })[0].count,
+		})`,
+	})
+	if searchRes.Error != "" {
+		t.Fatalf("case-insensitive grep failed: %s", searchRes.Error)
+	}
+	sm := searchRes.Result.(map[string]any)
+	if sm["g1"] != int64(1) || sm["g2"] != int64(1) || sm["gm1"] != int64(1) || sm["gm2"] != int64(1) || sm["gm3"] != int64(0) {
+		t.Fatalf("unexpected grep results: %#v", sm)
+	}
+}

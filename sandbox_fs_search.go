@@ -76,8 +76,9 @@ func fsGrep(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		panic(vm.NewTypeError(sig + " requires a string or RegExp as argument 1"))
 	}
 	rawPattern, re := parseRegexArg(vm, call.Arguments[0], sig)
-	matcher := newGrepMatcher(re)
 	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 200, "maxHits", "max")
+	rawPattern, re = applyRegexOptFlags(vm, rawPattern, re, opts.ignoreCase, opts.flags, sig)
+	matcher := newGrepMatcher(re)
 
 	opts.globPat = sb.expandSearchDirGlob(opts.globPat)
 	entries, _, err := sb.walkEntries(opts.globPat, 2000, opts.ignore)

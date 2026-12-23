@@ -407,6 +407,25 @@ func parseRegexArg(vm *goja.Runtime, arg0 goja.Value, fnSig string) (string, *re
 	return rawPattern, re
 }
 
+func applyRegexOptFlags(vm *goja.Runtime, rawPattern string, re *regexp.Regexp, ignoreCase bool, flags string, fnSig string) (string, *regexp.Regexp) {
+	prefix := ""
+	if ignoreCase || strings.Contains(flags, "i") {
+		prefix += "i"
+	}
+	if strings.Contains(flags, "m") {
+		prefix += "m"
+	}
+	if prefix == "" {
+		return rawPattern, re
+	}
+	prefixed := "(?" + prefix + ")" + rawPattern
+	compiled, err := regexp.Compile(prefixed)
+	if err != nil {
+		panic(vm.NewGoError(fmt.Errorf("%s invalid regex %q: %w", fnSig, prefixed, err)))
+	}
+	return prefixed, compiled
+}
+
 func toJSArrayWithProps[T any](vm *goja.Runtime, items []T, props map[string]any) goja.Value {
 	var arr *goja.Object
 	if len(items) == 0 {

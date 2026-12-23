@@ -94,6 +94,8 @@ func parseFSEditOpts(vm *goja.Runtime, v goja.Value, def fsEditOpts) fsEditOpts 
 	}
 	if b, ok := o.optBoolDefined("replaceAll"); ok {
 		out.replaceAll = b
+	} else if b, ok := o.optBoolDefined("all"); ok {
+		out.replaceAll = b
 	}
 	if b, ok := o.optBoolDefined("wholeWord"); ok {
 		out.wholeWord = b

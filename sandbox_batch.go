@@ -664,6 +664,15 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 				panic(vm.NewTypeError(fmt.Sprintf("%s: item %d missing pattern", sig, i)))
 			}
 			raw, re := parseRegexArg(vm, patVal, sig)
+			itemIC := baseOpts.ignoreCase
+			if b, ok := o.optBoolDefined("ignoreCase"); ok {
+				itemIC = b
+			}
+			itemFlags := baseOpts.flags
+			if fl, ok := o.optString("flags"); ok {
+				itemFlags = fl
+			}
+			raw, re = applyRegexOptFlags(vm, raw, re, itemIC, itemFlags, sig)
 			spec.rawPattern = raw
 			spec.matcher = newGrepMatcher(re)
 			if name, ok := o.optString("name"); ok {
@@ -689,6 +698,7 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			}
 		} else {
 			raw, re := parseRegexArg(vm, item, sig)
+			raw, re = applyRegexOptFlags(vm, raw, re, baseOpts.ignoreCase, baseOpts.flags, sig)
 			spec.rawPattern = raw
 			spec.matcher = newGrepMatcher(re)
 		}
