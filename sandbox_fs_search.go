@@ -172,7 +172,7 @@ func fsFindSymbol(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Va
 	opts.maxCount = min(opts.maxCount, 100)
 
 	opts.globPat = sb.expandSearchDirGlob(opts.globPat)
-	entries, _, err := sb.walkEntriesFiltered(opts.globPat, 2000, opts.ignore, supportsSymbolExtraction)
+	entries, _, err := sb.walkEntriesFilteredView(opts.globPat, 2000, opts.ignore, supportsSymbolExtraction)
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
