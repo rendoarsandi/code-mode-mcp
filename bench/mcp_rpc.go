@@ -224,8 +224,14 @@ func argString(args map[string]any, k string) string {
 }
 
 func argInt(args map[string]any, k string) int {
-	if v, ok := args[k].(float64); ok {
+	switch v := args[k].(type) {
+	case float64:
 		return int(v)
+	case int:
+		return v
+	case json.Number:
+		n, _ := v.Int64()
+		return int(n)
 	}
 	return 0
 }
