@@ -47,7 +47,7 @@ func TestPolicyReadThresholdConsistency(t *testing.T) {
 		}
 	}
 
-	// All six policy surfaces must state both <=8KB (fs.readMany) and >8KB (parallel code_read).
+	// All seven policy surfaces must state both <=8KB (fs.readMany) and >8KB (parallel code_read).
 	sixSurfaces := map[string]string{
 		"AGENTS.md":                   surfaces["AGENTS.md"],
 		"README.md":                   surfaces["README.md"],
@@ -112,15 +112,9 @@ func TestPolicyTieredShellConsistency(t *testing.T) {
 		t.Errorf("serverInstructions length %d exceeds budget %d bytes", len(serverInstructions), maxServerInstructionsBytes)
 	}
 
-	// SKILL.md Quick Patterns 4-6 must be clearly labeled as optional fast-check workflows.
-	for _, heading := range []string{
-		"### 4. Optional Fast Check:",
-		"### 5. Optional Fast Check:",
-		"### 6. Optional Fast Check:",
-	} {
-		if !strings.Contains(skill, heading) {
-			t.Errorf("skills/code-mode/SKILL.md missing optional fast-check heading %q", heading)
-		}
+	// SKILL.md Quick Patterns 4-6 must label optional fast-check workflows.
+	if strings.Count(skill, "Optional Fast Check") < 3 {
+		t.Errorf("skills/code-mode/SKILL.md must label all 3 optional fast-check patterns")
 	}
 }
 

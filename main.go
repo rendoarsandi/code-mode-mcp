@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -119,10 +118,7 @@ func run(
 	allowFetchFlag := fs.Bool("allow-fetch", false, "enable opt-in SSRF-hardened net.fetch (env CODE_MODE_ALLOW_FETCH=1)")
 	fetchHostsFlag := fs.String("fetch-allow-hosts", "", "comma-separated allowlist for net.fetch (env CODE_MODE_FETCH_ALLOW_HOSTS)")
 	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 1
+		return 2
 	}
 
 	workersFlagSet := false

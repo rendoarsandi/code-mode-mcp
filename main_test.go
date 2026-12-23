@@ -1682,14 +1682,14 @@ func TestRunStartupFlagsEnvPrecedenceAndErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("help flag exits 0 and invalid flag exits 1", func(t *testing.T) {
+	t.Run("help and invalid flags exit 2 matching flag.ExitOnError", func(t *testing.T) {
 		resetServerGlobalsForTest(t)
 		var stderr bytes.Buffer
 		code := run([]string{"-h"}, strings.NewReader(""), &bytes.Buffer{}, &stderr, func(string) string { return "" }, func(io.Reader, io.Writer, int) error {
 			t.Fatal("serve should not be called on -h")
 			return nil
 		})
-		if code != 0 || !strings.Contains(stderr.String(), "Usage of code-mode-mcp:") {
+		if code != 2 || !strings.Contains(stderr.String(), "Usage of code-mode-mcp:") {
 			t.Fatalf("expected exit 0 with usage, got code=%d stderr=%q", code, stderr.String())
 		}
 
@@ -1698,7 +1698,7 @@ func TestRunStartupFlagsEnvPrecedenceAndErrors(t *testing.T) {
 			t.Fatal("serve should not be called on invalid flag")
 			return nil
 		})
-		if code != 1 || !strings.Contains(stderr.String(), "flag provided but not defined") {
+		if code != 2 || !strings.Contains(stderr.String(), "flag provided but not defined") {
 			t.Fatalf("expected exit 1 with flag error, got code=%d stderr=%q", code, stderr.String())
 		}
 	})

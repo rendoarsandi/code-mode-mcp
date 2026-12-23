@@ -296,13 +296,13 @@ func TestRunOfflineCLI(t *testing.T) {
 		{
 			name:       "flag parse error",
 			args:       []string{"offline", "-unknown-flag"},
-			wantCode:   1,
+			wantCode:   2,
 			wantStderr: "flag provided but not defined",
 		},
 		{
 			name:       "help flag",
 			args:       []string{"offline", "-h"},
-			wantCode:   0,
+			wantCode:   2,
 			wantStderr: "Usage of offline:",
 		},
 		{
@@ -407,13 +407,13 @@ func TestRunMCPCLI(t *testing.T) {
 		{
 			name:       "flag parse error",
 			args:       []string{"mcp", "-nope"},
-			wantCode:   1,
+			wantCode:   2,
 			wantStderr: "flag provided but not defined",
 		},
 		{
 			name:       "help flag",
 			args:       []string{"mcp", "-h"},
-			wantCode:   0,
+			wantCode:   2,
 			wantStderr: "Usage of mcp:",
 		},
 		{
@@ -514,13 +514,13 @@ func TestRunLiveCLI(t *testing.T) {
 		{
 			name:       "flag parse error",
 			args:       []string{"live", "-max-turns", "not-an-int"},
-			wantCode:   1,
+			wantCode:   2,
 			wantStderr: "invalid value",
 		},
 		{
 			name:       "help flag",
 			args:       []string{"live", "-h"},
-			wantCode:   0,
+			wantCode:   2,
 			wantStderr: "Usage of live:",
 		},
 		{
@@ -687,13 +687,13 @@ func TestRunWorktreeCLI(t *testing.T) {
 		{
 			name:       "flag parse error",
 			args:       []string{"worktree", "-timeout", "not-a-duration"},
-			wantCode:   1,
+			wantCode:   2,
 			wantStderr: "invalid value",
 		},
 		{
 			name:       "help flag",
 			args:       []string{"worktree", "-h"},
-			wantCode:   0,
+			wantCode:   2,
 			wantStderr: "Usage of worktree:",
 		},
 		{

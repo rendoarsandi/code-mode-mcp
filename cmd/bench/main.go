@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -132,10 +131,7 @@ func runOfflineCLI(args []string, stdout, stderr io.Writer, deps benchDeps) int 
 	serverBin := fs.String("server", "", "Path to prebuilt code-mode-mcp binary (auto-built if empty)")
 	jsonOut := fs.String("json", "", "Optional path to write full JSON benchmark report")
 	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 1
+		return 2
 	}
 
 	bin, cleanup, err := deps.buildOrFindServer(findRepoRoot(), *serverBin)
@@ -174,10 +170,7 @@ func runMCPCLI(args []string, stdin io.Reader, stdout, stderr io.Writer, deps be
 	serverBin := fs.String("server", "", "Path to prebuilt code-mode-mcp binary (auto-built if empty)")
 	resultsPath := fs.String("results", ".bench-results.json", "Path to persist live A/B run results JSON")
 	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 1
+		return 2
 	}
 
 	bin, cleanup, err := deps.buildOrFindServer(findRepoRoot(), *serverBin)
@@ -208,10 +201,7 @@ func runLiveCLI(args []string, stdout, stderr io.Writer, deps benchDeps) int {
 	maxTurns := fs.Int("max-turns", 20, "Max turns per task")
 	jsonOut := fs.String("json", "", "Optional path to write JSON report")
 	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 1
+		return 2
 	}
 
 	bin, cleanup, err := deps.buildOrFindServer(findRepoRoot(), *serverBin)
@@ -270,10 +260,7 @@ func runWorktreeCLI(args []string, stdout, stderr io.Writer, deps benchDeps) int
 	patchDir := fs.String("save-patches", "", "Optional directory to save each arm's full git patch and final response")
 	jsonOut := fs.String("json", "", "Optional path to write full JSON results")
 	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 1
+		return 2
 	}
 
 	if strings.TrimSpace(*repoPath) == "" {
