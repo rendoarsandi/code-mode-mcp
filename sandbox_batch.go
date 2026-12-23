@@ -12,8 +12,6 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
-	"code-mode-mcp/internal/safepath"
-
 	"github.com/dop251/goja"
 )
 
@@ -407,7 +405,7 @@ func readFileWithCapInto(sb *sandbox, abs string, dst []byte, maxBytes int64) ([
 		}
 		return data, dst, size, false, false, nil
 	}
-	f, info, err := safepath.OpenRegularFileReadOnly(abs)
+	f, info, err := sb.openRegularFileReadOnly(abs)
 	if err != nil {
 		return nil, dst, 0, false, false, err
 	}

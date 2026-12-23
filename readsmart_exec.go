@@ -11,8 +11,6 @@ import (
 	"runtime"
 	"strings"
 	"sync/atomic"
-
-	"code-mode-mcp/internal/safepath"
 )
 
 const (
@@ -129,7 +127,7 @@ func (s *sandbox) readSmartEntry(abs, rel string, opts readSmartOptions, shareHi
 	if data, ok := s.staged[abs]; ok {
 		return readSmartEntry{Rel: rel, Data: data}, nil
 	}
-	f, info, err := safepath.OpenRegularFileReadOnly(abs)
+	f, info, err := s.openRegularFileReadOnly(abs)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) && opts.Optional {
 			return readSmartEntry{Rel: rel, Missing: true}, nil
@@ -154,7 +152,7 @@ func (s *sandbox) readSmartEntryMetadataOnly(abs, rel string, opts readSmartOpti
 	if data, ok := s.staged[abs]; ok {
 		return readSmartEntry{Rel: rel, Bounded: true, ByteSize: int64(len(data))}, nil
 	}
-	f, info, err := safepath.OpenRegularFileReadOnly(abs)
+	f, info, err := s.openRegularFileReadOnly(abs)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) && opts.Optional {
 			return readSmartEntry{Rel: rel, Missing: true}, nil

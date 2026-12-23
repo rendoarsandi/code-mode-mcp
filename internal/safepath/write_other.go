@@ -27,3 +27,17 @@ func openWriteLeaf(cleanTarget string, perm os.FileMode) (*os.File, error) {
 	}
 	return os.OpenFile(cleanTarget, os.O_WRONLY|os.O_CREATE, perm.Perm())
 }
+
+func openDirReadOnlyFallback(cleanTarget string) (*os.File, error) {
+	fi, err := os.Lstat(cleanTarget)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("open dir %s: refusing to follow symlink", cleanTarget)
+	}
+	if !fi.IsDir() {
+		return nil, fmt.Errorf("open dir %s: not a directory", cleanTarget)
+	}
+	return os.Open(cleanTarget)
+}

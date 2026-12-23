@@ -1,6 +1,8 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -9,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"code-mode-mcp/internal/safepath"
 )
 
 func TestRunCodeExecWorkspaceContainment(t *testing.T) {
@@ -1238,6 +1242,116 @@ func TestOutputIdCacheScopingAndContainment(t *testing.T) {
 		OutputId:       chkID,
 	}); okChk.Error != "" || !strings.Contains(okChk.Stdout, "CHK_CANARY_SECRET") {
 		t.Fatalf("same-session sh.check outputId continuation failed: err=%q stdout=%q", okChk.Error, okChk.Stdout)
+	}
+}
+
+func TestPinnedRootReadWalkZipContainment(t *testing.T) {
+	parent := t.TempDir()
+	ws := filepath.Join(parent, "ws")
+	outside := filepath.Join(parent, "outside")
+	sub := filepath.Join(ws, "sub")
+	for _, d := range []string{sub, outside} {
+		mustMkdirAll(t, d)
+	}
+	realWS, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mustWriteFile(t, filepath.Join(sub, "ok.txt"), "hello\nworld\n")
+	outsideFile := filepath.Join(outside, "secret.txt")
+	mustWriteFile(t, outsideFile, "OUTSIDE_SECRET_LINE\n")
+
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	w, err := zw.Create("inside.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("OUTSIDE_ZIP_SECRET")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	outsideZip := filepath.Join(outside, "secret.zip")
+	if err := os.WriteFile(outsideZip, zipBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Intermediate directory symlink and leaf file symlink inside workspace pointing outside.
+	escapeDir := filepath.Join(realWS, "escape_dir")
+	mustSymlink(t, outside, escapeDir)
+	leafLink := filepath.Join(realWS, "sub", "leaf_link.txt")
+	mustSymlink(t, outsideFile, leafLink)
+
+	// Verify code_read (ReadOnly: true) initializes pinnedRoot and works normally.
+	res := runCodeExec(ExecRequest{
+		Cwd:      realWS,
+		ReadOnly: true,
+		Code:     `fs.read("sub/ok.txt")`,
+	})
+	if res.Error != "" || res.Result != "hello\nworld\n" {
+		t.Fatalf("code_read normal read failed: err=%q res=%v", res.Error, res.Result)
+	}
+
+	pinnedRoot, err := safepath.OpenRoot(realWS)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer pinnedRoot.Close()
+
+	sb := &sandbox{
+		root:       realWS,
+		realRoot:   realWS,
+		pinnedRoot: pinnedRoot,
+		readOnly:   true,
+		ctx:        context.Background(),
+		staged:     make(map[string][]byte),
+		ledger:     newExecLedger(),
+	}
+	defer sb.closeZipCache()
+
+	// Simulate TOCTOU symlink swaps by passing un-re-resolved paths through escape_dir and leaf_link.txt
+	// directly to all sandbox read/stat/smart-read/batch-read/zip/walk entrypoints.
+	viaDirFile := filepath.Join(escapeDir, "secret.txt")
+	viaDirZip := filepath.Join(escapeDir, "secret.zip")
+
+	for _, target := range []string{viaDirFile, leafLink} {
+		if data, err := sb.readDiskFileBoundedInto(target, nil, 0); err == nil {
+			t.Fatalf("readDiskFileBoundedInto(%q) unexpectedly succeeded: %q", target, string(data))
+		}
+		if data, _, _, err := sb.readDiskFileForScanInto(target, nil, 0); err == nil {
+			t.Fatalf("readDiskFileForScanInto(%q) unexpectedly succeeded: %q", target, string(data))
+		}
+		if lines, err := sb.readFileLineRange(target, 1, 5, true); err == nil {
+			t.Fatalf("readFileLineRange(%q) unexpectedly succeeded: %v", target, lines)
+		}
+		if lines, ok := sb.countFileLinesForStat(target, maxStatLineCountBytes); ok {
+			t.Fatalf("countFileLinesForStat(%q) unexpectedly succeeded: lines=%d", target, lines)
+		}
+		if entry, err := sb.readSmartEntry(target, "x.txt", readSmartOptions{MaxBytes: 1024}, 1024); err == nil {
+			t.Fatalf("readSmartEntry(%q) unexpectedly succeeded: %+v", target, entry)
+		}
+		if entry, err := sb.readSmartEntryMetadataOnly(target, "x.txt", readSmartOptions{}); err == nil {
+			t.Fatalf("readSmartEntryMetadataOnly(%q) unexpectedly succeeded: %+v", target, entry)
+		}
+		if data, _, _, _, _, err := readFileWithCapInto(sb, target, nil, 1024); err == nil {
+			t.Fatalf("readFileWithCapInto(%q) unexpectedly succeeded: %q", target, string(data))
+		}
+	}
+
+	if za, err := sb.getZipArchive(viaDirZip); err == nil {
+		t.Fatalf("getZipArchive(%q) unexpectedly succeeded: %+v", viaDirZip, za)
+	}
+
+	// Directory walk helper must reject symlinked directory and return nil.
+	if entries := sb.readWalkDirEntries(escapeDir); len(entries) != 0 {
+		t.Fatalf("readWalkDirEntries(escapeDir) unexpectedly returned %d entries", len(entries))
+	}
+	// Legitimate workspace directory walk succeeds via pinnedRoot.
+	if entries := sb.readWalkDirEntries(filepath.Join(realWS, "sub")); len(entries) == 0 {
+		t.Fatalf("readWalkDirEntries(sub) returned no entries")
 	}
 }
 

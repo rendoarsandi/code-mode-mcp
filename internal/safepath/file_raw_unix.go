@@ -28,8 +28,14 @@ func OpenRegularFileRaw(path string) (*RegularFile, error) {
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
+	return fstatRegularFileRaw(fd, path)
+}
 
-	var st syscall.Stat_t
+func fstatRegularFileRaw(fd int, path string) (*RegularFile, error) {
+	var (
+		st  syscall.Stat_t
+		err error
+	)
 	for {
 		err = syscall.Fstat(fd, &st)
 		if err != syscall.EINTR {

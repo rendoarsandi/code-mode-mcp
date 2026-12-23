@@ -5,8 +5,6 @@ import (
 	"errors"
 	"io"
 	"sync"
-
-	"code-mode-mcp/internal/safepath"
 )
 
 const maxStatLineCountBytes = 2 * 1024 * 1024
@@ -30,7 +28,7 @@ func (s *sandbox) countFileLinesForStat(abs string, maxBytes int64) (int, bool) 
 		return 0, false
 	}
 	remaining := s.ledger.remainingStatScanBytes()
-	f, info, err := safepath.OpenRegularFileReadOnly(abs)
+	f, info, err := s.openRegularFileReadOnly(abs)
 	if err != nil {
 		return 0, false
 	}

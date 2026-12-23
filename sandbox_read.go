@@ -7,8 +7,41 @@ import (
 	"code-mode-mcp/internal/safepath"
 )
 
+func (s *sandbox) openRegularFileReadOnly(abs string) (*os.File, os.FileInfo, error) {
+	if s.pinnedRoot != nil {
+		return s.pinnedRoot.OpenRegularFileReadOnly(abs)
+	}
+	realRoot, err := s.canonicalRoot()
+	if err != nil {
+		return nil, nil, err
+	}
+	return safepath.OpenRegularFileReadOnlyContained(realRoot, abs)
+}
+
+func (s *sandbox) openRegularFileRaw(abs string) (*safepath.RegularFile, error) {
+	if s.pinnedRoot != nil {
+		return s.pinnedRoot.OpenRegularFileRaw(abs)
+	}
+	realRoot, err := s.canonicalRoot()
+	if err != nil {
+		return nil, err
+	}
+	return safepath.OpenRegularFileRawContained(realRoot, abs)
+}
+
+func (s *sandbox) openDirReadOnly(abs string) (*os.File, error) {
+	if s.pinnedRoot != nil {
+		return s.pinnedRoot.OpenDirReadOnly(abs)
+	}
+	realRoot, err := s.canonicalRoot()
+	if err != nil {
+		return nil, err
+	}
+	return safepath.OpenDirReadOnlyContained(realRoot, abs)
+}
+
 func (s *sandbox) readDiskFileBoundedInto(abs string, dst []byte, maxFileBytes int64) ([]byte, error) {
-	f, info, err := safepath.OpenRegularFileReadOnly(abs)
+	f, info, err := s.openRegularFileReadOnly(abs)
 	if err != nil {
 		return nil, err
 	}
@@ -64,7 +97,7 @@ func (s *sandbox) readOpenFileBoundedInto(f *os.File, info os.FileInfo, dst []by
 
 func (s *sandbox) readDiskFileForScanInto(abs string, dst []byte, maxFileBytes int64) ([]byte, int64, bool, error) {
 	buf := dst[:0]
-	f, err := safepath.OpenRegularFileRaw(abs)
+	f, err := s.openRegularFileRaw(abs)
 	if err != nil {
 		return buf, 0, false, err
 	}
