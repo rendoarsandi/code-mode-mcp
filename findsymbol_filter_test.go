@@ -591,39 +591,59 @@ var TargetVar = 1
 			src:    "package pkg\n\nfunc Café() int { return 1 }\n",
 		},
 		{
-			name:   "malformed unclosed block comment",
-			symbol: "TargetFn",
-			src:    "package pkg\n\n/* unclosed comment\nfunc Other() { TargetFn() }\n",
+			name:   "multi-line receiver closing line",
+			symbol: "Start",
+			src:    "package pkg\n\nfunc (\n\ts *Server,\n) Start() error {\n\treturn nil\n}\n",
 		},
 		{
-			name:   "malformed unclosed interpreted string",
-			symbol: "TargetFn",
-			src:    "package pkg\n\nvar s = \"unclosed\nfunc Other() { TargetFn() }\n",
+			name:   "multi-line func keyword continuation",
+			symbol: "Start",
+			src:    "package pkg\n\nfunc\nStart() error {\n\treturn nil\n}\n",
 		},
 		{
-			name:   "malformed unclosed raw string",
-			symbol: "TargetFn",
-			src:    "package pkg\n\nvar s = `unclosed\nfunc Other() { TargetFn() }\n",
+			name:   "multi-line var comma continuation",
+			symbol: "TargetVar",
+			src:    "package pkg\n\nvar first,\n\tTargetVar = 1, 2\n",
 		},
 		{
-			name:   "malformed unclosed rune literal",
-			symbol: "TargetFn",
-			src:    "package pkg\n\nvar r = 'a\nfunc Other() { TargetFn() }\n",
+			name:   "inline block comments around func and name",
+			symbol: "Start",
+			src:    "package pkg\n\n/* lead */ func /* mid */ (s *Server) /* after */ Start() {}\n",
 		},
 		{
-			name:   "malformed unbalanced opening brace",
-			symbol: "TargetFn",
-			src:    "package pkg\n\nfunc Broken() {\n\tTargetFn()\n",
+			name:   "declaration after multi-line block comment closing on same line",
+			symbol: "Start",
+			src:    "package pkg\n\n/*\nmulti-line\n*/ func Start() {}\n",
 		},
 		{
-			name:   "malformed extra closing brace",
-			symbol: "TargetFn",
-			src:    "package pkg\n\nfunc Broken() {\n\tTargetFn()\n}}\n",
+			name:   "semicolon-separated top-level declarations",
+			symbol: "Start",
+			src:    "package pkg; func Other() {}; func Start() {}\n",
 		},
 		{
-			name:   "malformed unclosed paren",
+			name:   "semicolon-separated var declarations on one line",
+			symbol: "TargetVar",
+			src:    "package pkg\n\nvar a = 1; var TargetVar = 2\n",
+		},
+		{
+			name:   "single-line grouped const with semicolon",
+			symbol: "TargetConst",
+			src:    "package pkg\n\nconst ( First = 1; TargetConst = 2 )\n",
+		},
+		{
+			name:   "malformed unclosed block comment before declaration candidate",
 			symbol: "TargetFn",
-			src:    "package pkg\n\nfunc Broken(a int {\n\tTargetFn()\n}\n",
+			src:    "package pkg\n\n/* unclosed comment\nfunc TargetFn() {}\n",
+		},
+		{
+			name:   "malformed unclosed raw string before declaration candidate",
+			symbol: "TargetFn",
+			src:    "package pkg\n\nvar s = `unclosed\nfunc TargetFn() {}\n",
+		},
+		{
+			name:   "malformed unclosed inline comment on func header",
+			symbol: "TargetFn",
+			src:    "package pkg\n\nfunc /* unclosed TargetFn() {}\n",
 		},
 	}
 
@@ -656,6 +676,12 @@ func TestMayDeclareGoSymbol_UTF8AndUnclosedEdgeCases(t *testing.T) {
 			want:   false,
 		},
 		{
+			name:   "utf8 non-ascii start suffix non-match",
+			symbol: "βγ",
+			src:    []byte("package pkg\n\nfunc αβγ() int { return 1 }\n"),
+			want:   false,
+		},
+		{
 			name:   "utf8 ascii start with non-ascii continuation",
 			symbol: "fooÉ1",
 			src:    []byte("package pkg\n\nvar fooÉ1 = 42\n"),
@@ -674,16 +700,16 @@ func TestMayDeclareGoSymbol_UTF8AndUnclosedEdgeCases(t *testing.T) {
 			want:   false,
 		},
 		{
-			name:   "unclosed block comment at EOF",
+			name:   "unclosed block comment at EOF after call-only function",
 			symbol: "TargetFn",
 			src:    []byte("package pkg\n\nfunc Caller() { TargetFn() }\n/*"),
-			want:   true,
+			want:   false,
 		},
 		{
-			name:   "malformed slash-star-slash at EOF",
+			name:   "malformed slash-star-slash at EOF after call-only function",
 			symbol: "TargetFn",
 			src:    []byte("package pkg\n\nfunc Caller() { TargetFn() }\n/*/"),
-			want:   true,
+			want:   false,
 		},
 		{
 			name:   "empty block comment inside body",
@@ -698,10 +724,10 @@ func TestMayDeclareGoSymbol_UTF8AndUnclosedEdgeCases(t *testing.T) {
 			want:   false,
 		},
 		{
-			name:   "unclosed raw string at EOF",
+			name:   "unclosed raw string at EOF after call-only function",
 			symbol: "TargetFn",
 			src:    []byte("package pkg\n\nfunc Caller() { TargetFn() }\n`"),
-			want:   true,
+			want:   false,
 		},
 		{
 			name:   "raw string with braces and empty raw string inside body",
@@ -710,10 +736,10 @@ func TestMayDeclareGoSymbol_UTF8AndUnclosedEdgeCases(t *testing.T) {
 			want:   false,
 		},
 		{
-			name:   "unclosed quoted string with trailing backslash at EOF",
+			name:   "unclosed quoted string with trailing backslash at EOF after call-only function",
 			symbol: "TargetFn",
 			src:    []byte("package pkg\n\nfunc Caller() { TargetFn() }\nvar s = \"abc\\"),
-			want:   true,
+			want:   false,
 		},
 		{
 			name:   "escaped quotes and division operator inside body",
@@ -729,7 +755,154 @@ func TestMayDeclareGoSymbol_UTF8AndUnclosedEdgeCases(t *testing.T) {
 			if got != tc.want {
 				t.Fatalf("mayDeclareGoSymbol(%q) = %v, want %v\nsrc:\n%s", tc.symbol, got, tc.want, tc.src)
 			}
+			// Zero-false-negative invariant: if extractSymbols finds tc.symbol, mayDeclareGoSymbol must return true.
+			for _, s := range extractSymbols("edge.go", string(tc.src)) {
+				if matchesSymbolQuery(s, tc.symbol) && !got {
+					t.Fatalf("FALSE NEGATIVE: extractSymbols found %q, but mayDeclareGoSymbol returned false", tc.symbol)
+				}
+			}
 		})
+	}
+}
+
+func TestMayDeclareGoSymbol_ZeroFalseNegativesProperty(t *testing.T) {
+	// Synthetic corpus covering all Go top-level declaration forms and tricky formatting.
+	var largeConst strings.Builder
+	largeConst.WriteString("package prop\n\nconst (\n")
+	for i := range 200 {
+		fmt.Fprintf(&largeConst, "\tConstItem%03d = %d\n", i, i)
+	}
+	largeConst.WriteString(")\n")
+
+	synthetic := map[string]string{
+		"funcs_and_receivers.go": `package prop
+
+type Box[K comparable, V any] struct{ m map[K]V }
+
+func TopFunc(a int) int { return a }
+func GenericFunc[T any](v T) T { return v }
+func (b Box[K, V]) ValMethod(k K) V { return b.m[k] }
+func (b *Box[K, V]) PtrMethod(k K, v V) { b.m[k] = v }
+func (*Box[K, V]) UnnamedRecv() {}
+func (
+	b *Box[K, V],
+) MultiLineRecv() {}
+func
+NewLineFunc() {}
+func /* inline */ InlineCommentFunc() {}
+func (b *Box[K, V]) /* inline */ InlineCommentMethod() {}
+`,
+		"grouped_and_multiline.go": `package prop
+
+const (
+	Alpha = iota
+	Beta
+	Gamma, Delta = 10, 20
+)
+
+const
+(
+	NextLineParenConst = 42
+)
+
+var (
+	v1 = func() int {
+		return 1
+	}()
+	v2 = foo(
+		1,
+		2,
+	)
+	v3, v4 = 3, 4
+	/* inline */ v5 int
+)
+
+var multiA,
+	multiB = "a", "b"
+
+type (
+	T1 int
+	T2[T any] = []T
+	T3 struct {
+		Field int
+	}
+	T4 interface {
+		Do()
+	}
+)
+`,
+		"raw_strings_comments_semicolons.go": "package prop\n\n" +
+			"const rawBefore = `/* not a real comment`\n" +
+			"func AfterRawString() {}\n" +
+			"const strWithBlock = \"/* not a real comment\"\n" +
+			"func AfterQuotedBlockStart() {}\n" +
+			"/*\nblock comment\n*/ func AfterBlockCommentSameLine() {}\n" +
+			"var s1 = 1; var SemiVar = 2\n" +
+			"func SemiA() {}; func SemiB() {}\n" +
+			"type SemiTypeA int; type SemiTypeB string\n" +
+			"const ( SemiConstA = 1; SemiConstB = 2 )\n" +
+			"var _ = SemiB; func AfterExprSemi() {}\n",
+		"large_const_group.go": largeConst.String(),
+	}
+
+	for name, src := range synthetic {
+		t.Run("synthetic/"+name, func(t *testing.T) {
+			syms, ok := extractGoSymbols(name, src)
+			if !ok {
+				t.Fatalf("extractGoSymbols(%q) failed to parse synthetic fixture", name)
+			}
+			if len(syms) == 0 {
+				t.Fatalf("extractGoSymbols(%q) returned 0 symbols", name)
+			}
+			data := []byte(src)
+			for _, sym := range syms {
+				if !mayDeclareGoSymbol(data, []byte(sym.Name)) {
+					t.Fatalf("FALSE NEGATIVE in %s: extractGoSymbols found %s %q (line %d), but mayDeclareGoSymbol returned false",
+						name, sym.Kind, sym.Name, sym.Line)
+				}
+			}
+		})
+	}
+
+	// Real-codebase property check: every symbol extracted by extractGoSymbols
+	// across all .go files in this repository must return true from mayDeclareGoSymbol.
+	var checkedFiles, checkedSyms int
+	err := filepath.WalkDir(".", func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" || d.Name() == "bin" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(d.Name(), ".go") {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		syms, ok := extractGoSymbols(path, string(data))
+		if !ok {
+			return nil
+		}
+		checkedFiles++
+		for _, sym := range syms {
+			checkedSyms++
+			if !mayDeclareGoSymbol(data, []byte(sym.Name)) {
+				t.Errorf("FALSE NEGATIVE in %s: extractGoSymbols found %s %q (line %d), but mayDeclareGoSymbol returned false",
+					path, sym.Kind, sym.Name, sym.Line)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk repo .go files: %v", err)
+	}
+	if checkedFiles == 0 || checkedSyms == 0 {
+		t.Fatalf("expected to check repo .go files and symbols, checkedFiles=%d checkedSyms=%d", checkedFiles, checkedSyms)
 	}
 }
 
