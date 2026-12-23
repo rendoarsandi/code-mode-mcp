@@ -165,13 +165,7 @@ func fsGrepFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 
 func fsFindSymbol(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	const sig = "fs.findSymbol(name, globOrOpts?, opts?)"
-	if len(call.Arguments) < 1 {
-		panic(vm.NewTypeError(sig + " requires a symbol name as argument 1"))
-	}
-	query := strings.TrimSpace(call.Arguments[0].String())
-	if query == "" {
-		panic(vm.NewTypeError(sig + ": symbol name cannot be empty"))
-	}
+	query := requireJSTrimmedStringArg(vm, call, 0, sig, "symbol name")
 	baseName := extractBaseSymbolName(query)
 	baseBytes := []byte(baseName)
 	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 20, "maxResults", "max")
@@ -249,10 +243,7 @@ func fsFindSymbol(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Va
 
 func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	const sig = "fs.callers(symbol, globOrOpts?, opts?)"
-	if len(call.Arguments) < 1 {
-		panic(vm.NewTypeError(sig + " requires a symbol name as argument 1"))
-	}
-	rawSym := strings.TrimSpace(call.Arguments[0].String())
+	rawSym := requireJSTrimmedStringArg(vm, call, 0, sig, "symbol name")
 	baseName := extractBaseSymbolName(rawSym)
 	if baseName == "" {
 		panic(vm.NewTypeError(sig + ": symbol name cannot be empty"))

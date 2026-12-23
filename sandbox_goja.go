@@ -72,6 +72,41 @@ func (o jsOpts) optPosInt(key string) (int, bool) {
 	return 0, false
 }
 
+func isJSNullish(v goja.Value) bool {
+	return v == nil || goja.IsUndefined(v) || goja.IsNull(v)
+}
+
+func requireJSStringVal(vm *goja.Runtime, v goja.Value, fnSig, param string) string {
+	if isJSNullish(v) {
+		panic(vm.NewTypeError(fmt.Sprintf("%s requires %s", fnSig, param)))
+	}
+	return v.String()
+}
+
+func requireJSStringArg(vm *goja.Runtime, call goja.FunctionCall, idx int, fnSig, param string) string {
+	var v goja.Value
+	if idx >= 0 && idx < len(call.Arguments) {
+		v = call.Arguments[idx]
+	}
+	return requireJSStringVal(vm, v, fnSig, param)
+}
+
+func requireJSTrimmedStringVal(vm *goja.Runtime, v goja.Value, fnSig, param string) string {
+	s := strings.TrimSpace(requireJSStringVal(vm, v, fnSig, param))
+	if s == "" {
+		panic(vm.NewTypeError(fmt.Sprintf("%s: %s cannot be empty", fnSig, param)))
+	}
+	return s
+}
+
+func requireJSTrimmedStringArg(vm *goja.Runtime, call goja.FunctionCall, idx int, fnSig, param string) string {
+	var v goja.Value
+	if idx >= 0 && idx < len(call.Arguments) {
+		v = call.Arguments[idx]
+	}
+	return requireJSTrimmedStringVal(vm, v, fnSig, param)
+}
+
 func (o jsOpts) optStringSlice(vm *goja.Runtime, ctx context.Context, key, fnSig string) ([]string, bool) {
 	v, ok := o.get(key)
 	if !ok {

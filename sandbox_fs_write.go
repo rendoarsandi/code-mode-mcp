@@ -13,20 +13,19 @@ import (
 )
 
 func fsWrite(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
+	const sig = "fs.write(path, content)"
 	if sb.readOnly {
 		panic(vm.NewGoError(errors.New("fs.write is disabled in read-only mode (code_read)")))
 	}
-	if len(call.Arguments) < 2 {
-		panic(vm.NewTypeError("fs.write(path, content) requires 2 arguments"))
-	}
-	abs, rel, err := sb.resolvePath(call.Arguments[0].String())
+	pathArg := requireJSTrimmedStringArg(vm, call, 0, sig, "path")
+	content := requireJSStringArg(vm, call, 1, sig, "content")
+	abs, rel, err := sb.resolvePath(pathArg)
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
 	if err := sb.checkWriteAllowed(abs, rel); err != nil {
 		panic(vm.NewGoError(err))
 	}
-	content := call.Arguments[1].String()
 	if err := sb.stageWriteResolved(abs, rel, []byte(content), nil, false); err != nil {
 		panic(vm.NewGoError(err))
 	}
@@ -133,8 +132,7 @@ func parseFSEditSpecs(vm *goja.Runtime, sb *sandbox, rel string, call goja.Funct
 	if len(call.Arguments) < 3 {
 		panic(vm.NewTypeError(fmt.Sprintf("fs.edit(%q): expected fs.edit(path, target, replacement, opts?) or fs.edit(path, {target, replacement} | [{target, replacement}], opts?)", rel)))
 	}
-	if call.Arguments[1] == nil || goja.IsUndefined(call.Arguments[1]) || goja.IsNull(call.Arguments[1]) ||
-		call.Arguments[2] == nil || goja.IsUndefined(call.Arguments[2]) || goja.IsNull(call.Arguments[2]) {
+	if isJSNullish(call.Arguments[1]) || isJSNullish(call.Arguments[2]) {
 		panic(vm.NewTypeError("fs.edit(path, target, replacement, opts?) requires target and replacement"))
 	}
 	target := call.Arguments[1].String()
@@ -412,13 +410,15 @@ func applySpanReplacementsBytes(data []byte, spans [][2]int, replacement []byte)
 }
 
 func fsEdit(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
+	const sig = "fs.edit(path, target, replacement, opts?)"
 	if sb.readOnly {
 		panic(vm.NewGoError(errors.New("fs.edit is disabled in read-only mode (code_read)")))
 	}
+	pathArg := requireJSTrimmedStringArg(vm, call, 0, sig, "path")
 	if len(call.Arguments) < 2 {
 		panic(vm.NewTypeError("fs.edit(path, target, replacement, opts?) or fs.edit(path, [{target, replacement}], opts?)"))
 	}
-	abs, rel, err := sb.resolvePath(call.Arguments[0].String())
+	abs, rel, err := sb.resolvePath(pathArg)
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
@@ -479,13 +479,16 @@ func fsEdit(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 }
 
 func fsEditLines(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
+	const sig = "fs.editLines(path, startLine, endLine, replacement, opts?)"
 	if sb.readOnly {
 		panic(vm.NewGoError(errors.New("fs.editLines is disabled in read-only mode (code_read)")))
 	}
+	pathArg := requireJSTrimmedStringArg(vm, call, 0, sig, "path")
 	if len(call.Arguments) < 4 {
-		panic(vm.NewTypeError("fs.editLines(path, startLine, endLine, replacement, opts?) requires 4 arguments"))
+		panic(vm.NewTypeError(sig + " requires 4 arguments"))
 	}
-	abs, rel, err := sb.resolvePath(call.Arguments[0].String())
+	replacement := requireJSStringArg(vm, call, 3, sig, "replacement")
+	abs, rel, err := sb.resolvePath(pathArg)
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
@@ -494,7 +497,6 @@ func fsEditLines(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Val
 	}
 	startLine := int(call.Arguments[1].ToInteger())
 	endLine := int(call.Arguments[2].ToInteger())
-	replacement := call.Arguments[3].String()
 
 	expectStart := ""
 	expectEnd := ""

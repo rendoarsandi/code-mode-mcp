@@ -165,10 +165,8 @@ func (s *sandbox) readFileLineRange(abs string, startLine, endLine int, hasEnd b
 }
 
 func readFileRange(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall, sig string, numbered bool) goja.Value {
-	if len(call.Arguments) < 1 {
-		panic(vm.NewTypeError(sig + " requires path"))
-	}
-	abs, _, err := sb.resolvePath(call.Arguments[0].String())
+	pathArg := requireJSTrimmedStringArg(vm, call, 0, sig, "path")
+	abs, _, err := sb.resolvePath(pathArg)
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}

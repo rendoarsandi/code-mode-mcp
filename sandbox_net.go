@@ -405,10 +405,7 @@ func readBoundedResponseBody(r io.Reader, limit, contentLength int64) ([]byte, e
 
 func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, call goja.FunctionCall) goja.Value {
 	const sig = "net.fetch(url, opts?)"
-	if len(call.Arguments) < 1 {
-		panic(vm.NewTypeError(sig + " requires url"))
-	}
-	rawURL := strings.TrimSpace(call.Arguments[0].String())
+	rawURL := requireJSTrimmedStringArg(vm, call, 0, sig, "url")
 	u, err := validateFetchURL(rawURL, policy)
 	if err != nil {
 		panic(vm.NewGoError(sanitizeNetError(err)))
