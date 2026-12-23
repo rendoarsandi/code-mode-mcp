@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"code-mode-mcp/internal/safepath"
 )
 
 func writeTempBytes(t *testing.T, name string, data []byte) (*os.File, int64) {
@@ -684,5 +686,301 @@ func TestZipArchiveCacheCDByteBudgetAndVerifiable(t *testing.T) {
 	}
 	if m2 != m1 {
 		t.Fatalf("expected verifyDisk cache hit without re-parsing for accepted ~2.75 MiB CD archive")
+	}
+}
+
+func TestStatelessZipHeldBoundedLRU(t *testing.T) {
+	ws := t.TempDir()
+	realWS, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinnedRoot, err := safepath.OpenRoot(realWS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pinnedRoot.Close() }()
+
+	const totalArchives = maxCachedZipArchives * 3 // 24 distinct archives > 8-FD cap
+	paths := make([]string, totalArchives)
+	for i := range paths {
+		paths[i] = filepath.Join(realWS, fmt.Sprintf("many_%02d.zip", i))
+		writeTestZip(t, paths[i], []zipTestEntry{
+			{name: "f.txt", data: []byte(fmt.Sprintf("payload-%d\n", i))},
+		})
+	}
+	t.Cleanup(func() {
+		globalZipArchiveCache.invalidateRoot(realWS)
+	})
+
+	sb := &sandbox{
+		root:       realWS,
+		realRoot:   realWS,
+		pinnedRoot: pinnedRoot,
+		readOnly:   true,
+		ledger:     newExecLedger(),
+	}
+	defer sb.releaseZipArchives()
+
+	openedFiles := make([]*os.File, totalArchives)
+	for i, p := range paths {
+		za, err := sb.getZipArchive(p)
+		if err != nil {
+			t.Fatalf("getZipArchive(%d) failed: %v", i, err)
+		}
+		openedFiles[i] = za.file
+		if len(sb.zipHeld) > maxCachedZipArchives {
+			t.Fatalf("after archive %d: len(sb.zipHeld)=%d exceeds cap %d", i, len(sb.zipHeld), maxCachedZipArchives)
+		}
+		if sb.zipHeldCDBytes > maxCachedZipDirBytes {
+			t.Fatalf("after archive %d: sb.zipHeldCDBytes=%d exceeds cap %d", i, sb.zipHeldCDBytes, maxCachedZipDirBytes)
+		}
+	}
+
+	// Evicted early archives must already have their FDs closed BEFORE turn exit.
+	for i := 0; i < totalArchives-maxCachedZipArchives; i++ {
+		if _, err := openedFiles[i].Stat(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("expected evicted archive %d FD to be closed mid-turn, got err=%v", i, err)
+		}
+	}
+	// The most recent maxCachedZipArchives entries remain open while held.
+	for i := totalArchives - maxCachedZipArchives; i < totalArchives; i++ {
+		if _, err := openedFiles[i].Stat(); err != nil {
+			t.Fatalf("expected recent archive %d FD to remain open, got err=%v", i, err)
+		}
+	}
+}
+
+func TestGlobalZipCacheHitRejectsIntermediateDirSymlinkSwap(t *testing.T) {
+	ws := t.TempDir()
+	realWS, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	realOutside, err := filepath.EvalSymlinks(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	subDir := filepath.Join(realWS, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	zipPath := filepath.Join(subDir, "secret.zip")
+	writeTestZip(t, zipPath, []zipTestEntry{
+		{name: "data.txt", data: []byte("top-secret\n")},
+	})
+	t.Cleanup(func() {
+		globalZipArchiveCache.invalidateRoot(realWS)
+	})
+
+	pinnedRoot, err := safepath.OpenRoot(realWS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pinnedRoot.Close() }()
+
+	// Turn 1: prime globalZipArchiveCache with legitimate <ws>/sub/secret.zip.
+	sb1 := &sandbox{
+		root:       realWS,
+		realRoot:   realWS,
+		pinnedRoot: pinnedRoot,
+		readOnly:   true,
+		ledger:     newExecLedger(),
+	}
+	za1, err := sb1.getZipArchive(zipPath)
+	if err != nil {
+		t.Fatalf("prime getZipArchive failed: %v", err)
+	}
+	file1 := za1.file
+	sb1.releaseZipArchives()
+
+	// Move <ws>/sub outside the workspace (preserving the exact same inode!)
+	// and replace <ws>/sub with a symlink pointing outside the workspace.
+	movedSub := filepath.Join(realOutside, "sub")
+	if err := os.Rename(subDir, movedSub); err != nil {
+		t.Fatalf("rename sub outside workspace: %v", err)
+	}
+	if err := os.Symlink(movedSub, subDir); err != nil {
+		t.Fatalf("symlink sub -> outside: %v", err)
+	}
+
+	// Turn 2: cache hit path MUST verify via pinned-root openat2/O_NOFOLLOW,
+	// reject the intermediate directory symlink swap, evict the cached entry, and close file1.
+	sb2 := &sandbox{
+		root:       realWS,
+		realRoot:   realWS,
+		pinnedRoot: pinnedRoot,
+		readOnly:   true,
+		ledger:     newExecLedger(),
+	}
+	defer sb2.releaseZipArchives()
+
+	if za2, err := sb2.getZipArchive(zipPath); err == nil {
+		t.Fatalf("expected cache-hit containment check to reject intermediate dir symlink swap, got %+v", za2)
+	}
+	globalZipArchiveCache.mu.Lock()
+	idx := globalZipArchiveCache.indexOfLocked(zipPath)
+	globalZipArchiveCache.mu.Unlock()
+	if idx >= 0 {
+		t.Fatalf("expected rejected symlink-swapped archive to be evicted from globalZipArchiveCache")
+	}
+	if _, err := file1.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("expected evicted handle file1 to be closed, got err=%v", err)
+	}
+}
+
+func TestZipCacheActiveBackgroundTTLEviction(t *testing.T) {
+	ws := t.TempDir()
+	zipPath := filepath.Join(ws, "active_ttl.zip")
+	writeTestZip(t, zipPath, []zipTestEntry{
+		{name: "a.txt", data: []byte("active-ttl-data")},
+	})
+
+	cache := newGlobalZipArchiveCache(4, 40*time.Millisecond)
+	defer cache.closeAll()
+
+	za, err := cache.acquire(zipPath, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file1 := za.file
+	za.release()
+
+	// Without making any further cache calls, the background timer must evict
+	// the idle entry and close its file descriptor.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := file1.Stat(); errors.Is(err, os.ErrClosed) {
+			cache.mu.Lock()
+			n := len(cache.entries)
+			cache.mu.Unlock()
+			if n != 0 {
+				t.Fatalf("expected 0 entries after active TTL sweep, got %d", n)
+			}
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for active background TTL sweeper to close idle archive FD")
+}
+
+func TestEmptyRootInvalidateDoesNotWipeOtherWorkspaces(t *testing.T) {
+	ws := t.TempDir()
+	realWS, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zipPath := filepath.Join(realWS, "other_ws.zip")
+	writeTestZip(t, zipPath, []zipTestEntry{
+		{name: "k.txt", data: []byte("keep-me\n")},
+	})
+	t.Cleanup(func() {
+		globalZipArchiveCache.invalidateRoot(realWS)
+	})
+
+	res := runCodeExec(ExecRequest{
+		Cwd:      realWS,
+		ReadOnly: true,
+		Code:     `zip.read("other_ws.zip", "k.txt", 1, 1)`,
+	})
+	if res.Error != "" || res.Result != "keep-me" {
+		t.Fatalf("prime failed: res=%v err=%q", res.Result, res.Error)
+	}
+
+	emptySB := &sandbox{}
+	emptySB.invalidateGlobalZipCache()
+	emptySB.closeZipCache()
+
+	globalZipArchiveCache.mu.Lock()
+	idx := globalZipArchiveCache.indexOfLocked(zipPath)
+	var cachedFile *os.File
+	if idx >= 0 {
+		cachedFile = globalZipArchiveCache.entries[idx].file
+	}
+	globalZipArchiveCache.mu.Unlock()
+	if idx < 0 || cachedFile == nil {
+		t.Fatalf("empty-root sandbox invalidation wiped unrelated workspace archive from globalZipArchiveCache")
+	}
+	if _, err := cachedFile.Stat(); err != nil {
+		t.Fatalf("expected unrelated workspace archive FD to remain open, got err=%v", err)
+	}
+}
+
+func TestGlobalZipCacheStatelessHitEnforcesLedgerQuota(t *testing.T) {
+	ws := t.TempDir()
+	realWS, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zipPath := filepath.Join(realWS, "quota_global.zip")
+	makeCommentedZip(t, zipPath, 10, 12*1024) // ~120 KiB CD
+	t.Cleanup(func() {
+		globalZipArchiveCache.invalidateRoot(realWS)
+	})
+
+	pinnedRoot, err := safepath.OpenRoot(realWS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pinnedRoot.Close() }()
+
+	// Turn 1: prime globalZipArchiveCache (cache miss charges cdSize).
+	sb1 := &sandbox{
+		root:       realWS,
+		realRoot:   realWS,
+		pinnedRoot: pinnedRoot,
+		readOnly:   true,
+		ledger:     newExecLedger(),
+	}
+	za1, err := sb1.getZipArchive(zipPath)
+	if err != nil {
+		t.Fatalf("turn 1 getZipArchive failed: %v", err)
+	}
+	cdSize := za1.cdSize
+	if cdSize <= 100*1024 {
+		t.Fatalf("expected cdSize > 100 KiB, got %d", cdSize)
+	}
+	sb1.releaseZipArchives()
+
+	// Turn 2: stateless cache hit with only 1024B remaining must fail quota without evicting entry.
+	sb2 := &sandbox{
+		root:       realWS,
+		realRoot:   realWS,
+		pinnedRoot: pinnedRoot,
+		readOnly:   true,
+		ledger:     newExecLedger(),
+	}
+	defer sb2.releaseZipArchives()
+	if err := sb2.ledger.recordReadBytes(maxReadBytesPerExec - 1024); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sb2.getZipArchive(zipPath); err == nil || !strings.Contains(err.Error(), "file read byte quota exceeded") {
+		t.Fatalf("expected quota error on global cache hit with 1024B remaining, got: %v", err)
+	}
+	if rem := sb2.ledger.remainingReadBytes(); rem != 1024 {
+		t.Fatalf("expected pre-check rejection to preserve 1024B remaining, got %d", rem)
+	}
+
+	// Turn 3: stateless cache hit with sufficient budget reuses za1 and charges cdSize.
+	sb3 := &sandbox{
+		root:       realWS,
+		realRoot:   realWS,
+		pinnedRoot: pinnedRoot,
+		readOnly:   true,
+		ledger:     newExecLedger(),
+	}
+	defer sb3.releaseZipArchives()
+	za3, err := sb3.getZipArchive(zipPath)
+	if err != nil {
+		t.Fatalf("turn 3 getZipArchive failed: %v", err)
+	}
+	if za3 != za1 {
+		t.Fatalf("expected turn 3 to reuse cached entry za1=%p, got za3=%p", za1, za3)
+	}
+	charged := maxReadBytesPerExec - sb3.ledger.remainingReadBytes()
+	if charged != cdSize {
+		t.Fatalf("expected turn 3 global cache hit to charge cdSize=%d, got %d", cdSize, charged)
 	}
 }

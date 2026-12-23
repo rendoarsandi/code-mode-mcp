@@ -140,6 +140,7 @@ type sandbox struct {
 	zipCache                   *zipArchiveCache
 	zipVerified                map[string]bool
 	zipHeld                    []*cachedZipArchive
+	zipHeldCDBytes             int64
 	dirCache                   safepath.CanonicalDirCache
 	resolveHook                func()
 	sessionID                  string
