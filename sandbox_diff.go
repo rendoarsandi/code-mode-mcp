@@ -73,8 +73,10 @@ func (s *sandbox) computeNetDiffs(committedOnly bool) (edited []string, diffs []
 			} else {
 				syntaxBytesChecked += len(curBytes)
 				syntaxCandidates = append(syntaxCandidates, syntaxCandidate{
-					rel:  rel,
-					data: curBytes,
+					rel:         rel,
+					orig:        orig.data,
+					origExisted: orig.existed,
+					data:        curBytes,
 				})
 			}
 		}
