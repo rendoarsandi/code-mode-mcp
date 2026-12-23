@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"os"
-	"strings"
 
 	"github.com/dop251/goja"
 )
@@ -104,10 +103,8 @@ func fsGlob(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 }
 
 func fsStat(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
-	if len(call.Arguments) < 1 {
-		panic(vm.NewTypeError("fs.stat(path) requires path"))
-	}
-	abs, rel, err := sb.resolvePath(call.Arguments[0].String())
+	pathArg := requireJSTrimmedStringArg(vm, call, 0, "fs.stat(path)", "path")
+	abs, rel, err := sb.resolvePath(pathArg)
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
@@ -139,10 +136,8 @@ func fsStat(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 }
 
 func fsJSON(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
-	if len(call.Arguments) < 1 || call.Arguments[0] == nil || goja.IsUndefined(call.Arguments[0]) || goja.IsNull(call.Arguments[0]) {
-		panic(vm.NewTypeError("fs.json(path) requires path"))
-	}
-	abs, rel, err := sb.resolvePath(call.Arguments[0].String())
+	pathArg := requireJSTrimmedStringArg(vm, call, 0, "fs.json(path)", "path")
+	abs, rel, err := sb.resolvePath(pathArg)
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
@@ -158,10 +153,8 @@ func fsJSON(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 }
 
 func fsSymbols(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
-	if len(call.Arguments) < 1 {
-		panic(vm.NewTypeError("fs.symbols(path) requires path"))
-	}
-	abs, rel, err := sb.resolvePath(call.Arguments[0].String())
+	pathArg := requireJSTrimmedStringArg(vm, call, 0, "fs.symbols(path)", "path")
+	abs, rel, err := sb.resolvePath(pathArg)
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
@@ -190,10 +183,12 @@ func fsSymbols(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 }
 
 func fsReadFnAt(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
+	const sig = "fs.readFnAt(path, line, maxLines?)"
+	pathArg := requireJSTrimmedStringArg(vm, call, 0, sig, "path")
 	if len(call.Arguments) < 2 {
-		panic(vm.NewTypeError("fs.readFnAt(path, line, maxLines?) requires path and 1-based line number"))
+		panic(vm.NewTypeError(sig + " requires path and 1-based line number"))
 	}
-	abs, rel, err := sb.resolvePath(call.Arguments[0].String())
+	abs, rel, err := sb.resolvePath(pathArg)
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
@@ -216,7 +211,7 @@ func fsReadFnAt(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 
 func fsReadSmart(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	const sig = "fs.readSmart(pathOrPaths, opts?)"
-	if len(call.Arguments) < 1 || call.Arguments[0] == nil || goja.IsUndefined(call.Arguments[0]) || goja.IsNull(call.Arguments[0]) {
+	if len(call.Arguments) < 1 || isJSNullish(call.Arguments[0]) {
 		panic(vm.NewTypeError(sig + " requires path or string[]"))
 	}
 	var paths []string
@@ -229,10 +224,7 @@ func fsReadSmart(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Val
 			return vm.ToValue("")
 		}
 	} else {
-		p := strings.TrimSpace(arg0.String())
-		if p == "" {
-			panic(vm.NewTypeError(sig + " path cannot be empty"))
-		}
+		p := requireJSTrimmedStringVal(vm, arg0, sig, "path")
 		paths = []string{p}
 	}
 
@@ -285,10 +277,22 @@ func fsReadSmart(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Val
 }
 
 func fsReadFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
-	if len(call.Arguments) < 2 {
-		panic(vm.NewTypeError("fs.readFn(path, symbolOrArray, maxLines?) requires path and symbol(s)"))
+	const sig = "fs.readFn(path, symbolOrArray, maxLines?)"
+	pathArg := requireJSTrimmedStringArg(vm, call, 0, sig, "path")
+	if len(call.Arguments) < 2 || isJSNullish(call.Arguments[1]) {
+		panic(vm.NewTypeError(sig + " requires path and symbol(s)"))
 	}
-	abs, rel, err := sb.resolvePath(call.Arguments[0].String())
+	var symbol string
+	var symNames []string
+	isArray := false
+	arg1 := call.Arguments[1]
+	if obj, ok := arg1.(*goja.Object); ok && obj.ClassName() == "Array" {
+		isArray = true
+		symNames = extractJSStringArray(vm, sb.ctx, obj, "fs.readFn", jsArrayKeepEmpty)
+	} else {
+		symbol = requireJSTrimmedStringVal(vm, arg1, sig, "symbol")
+	}
+	abs, rel, err := sb.resolvePath(pathArg)
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
@@ -302,16 +306,8 @@ func fsReadFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
-	arg1 := call.Arguments[1]
-	if arg1 != nil && !goja.IsUndefined(arg1) && !goja.IsNull(arg1) {
-		if obj, ok := arg1.(*goja.Object); ok && obj.ClassName() == "Array" {
-			names := extractJSStringArray(vm, sb.ctx, obj, "fs.readFn", jsArrayKeepEmpty)
-			return toJSArrayWithProps(vm, extractFunctionsBatch(rel, string(data), names, maxLines), nil)
-		}
-	}
-	symbol := strings.TrimSpace(arg1.String())
-	if symbol == "" {
-		panic(vm.NewTypeError("fs.readFn symbol cannot be empty"))
+	if isArray {
+		return toJSArrayWithProps(vm, extractFunctionsBatch(rel, string(data), symNames, maxLines), nil)
 	}
 	return vm.ToValue(extractFunction(rel, string(data), symbol, maxLines))
 }

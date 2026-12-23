@@ -523,8 +523,9 @@ func shQuoteJSValueBounded(vm *goja.Runtime, ctx context.Context, v goja.Value, 
 }
 
 func buildShellTemplateCommand(vm *goja.Runtime, ctx context.Context, call goja.FunctionCall) string {
+	const sig = "sh.$(command) or sh.$`...`"
 	if len(call.Arguments) == 0 {
-		panic(vm.NewTypeError("sh.$(command) or sh.$`...` requires a command"))
+		panic(vm.NewTypeError(sig + " requires a command"))
 	}
 	arg0 := call.Arguments[0]
 	if arr, ok := arg0.(*goja.Object); ok && arr.ClassName() == "Array" {
@@ -541,7 +542,7 @@ func buildShellTemplateCommand(vm *goja.Runtime, ctx context.Context, call goja.
 		}
 		return b.String()
 	}
-	return arg0.String()
+	return requireJSStringVal(vm, arg0, sig, "command")
 }
 
 func combineStdoutStderr(stdout, stderr string) string {

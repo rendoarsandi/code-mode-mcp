@@ -97,10 +97,8 @@ func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) *goja.Object {
 
 func zipList(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	const sig = "zip.list(path, globOrOpts?)"
-	if len(call.Arguments) < 1 {
-		panic(vm.NewTypeError(sig + " requires archive path"))
-	}
-	abs, rel, err := sb.resolvePath(call.Arguments[0].String())
+	pathArg := requireJSTrimmedStringArg(vm, call, 0, sig, "archive path")
+	abs, rel, err := sb.resolvePath(pathArg)
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
@@ -149,16 +147,11 @@ func zipList(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 
 func zipRead(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	const sig = "zip.read(path, entry, startLineOrOpts?, endLine?)"
-	if len(call.Arguments) < 2 {
-		panic(vm.NewTypeError(sig + " requires archive path and entry name"))
-	}
-	abs, rel, err := sb.resolvePath(call.Arguments[0].String())
+	pathArg := requireJSTrimmedStringArg(vm, call, 0, sig, "archive path")
+	entryName := requireJSTrimmedStringArg(vm, call, 1, sig, "entry name")
+	abs, rel, err := sb.resolvePath(pathArg)
 	if err != nil {
 		panic(vm.NewGoError(err))
-	}
-	entryName := strings.TrimSpace(call.Arguments[1].String())
-	if entryName == "" {
-		panic(vm.NewTypeError(sig + ": entry name cannot be empty"))
 	}
 
 	opts := parseZipReadOpts(vm, call.Arguments, sig)
@@ -229,14 +222,15 @@ func zipRead(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 
 func zipGrep(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	const sig = "zip.grep(path, pattern, globOrOpts?, optsOrMaxHits?)"
+	pathArg := requireJSTrimmedStringArg(vm, call, 0, sig, "archive path")
 	if len(call.Arguments) < 2 {
 		panic(vm.NewTypeError(sig + " requires archive path and regex/string pattern"))
 	}
-	abs, rel, err := sb.resolvePath(call.Arguments[0].String())
+	_, re := parseRegexArg(vm, call.Arguments[1], sig)
+	abs, rel, err := sb.resolvePath(pathArg)
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
-	_, re := parseRegexArg(vm, call.Arguments[1], sig)
 
 	// Shift arguments by 1 so parseSearchCallOpts parses globOrOpts and optsOrMaxHits cleanly.
 	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments[1:], sig, 200, "maxHits", "max")
