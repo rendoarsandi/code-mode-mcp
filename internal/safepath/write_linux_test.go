@@ -1,0 +1,432 @@
+//go:build linux
+
+package safepath
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+	"unsafe"
+)
+
+func TestOpenHowLayout(t *testing.T) {
+	if got := unsafe.Sizeof(openHow{}); got != 24 {
+		t.Fatalf("unsafe.Sizeof(openHow{}) = %d, want 24", got)
+	}
+}
+
+func TestOpenat2FastPathAndForcedFallback(t *testing.T) {
+	for _, disableOpenat2 := range []bool{false, true} {
+		modeName := "openat2_enabled"
+		if disableOpenat2 {
+			modeName = "openat2_disabled_fallback"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			prevDisabled := openat2Disabled.Swap(disableOpenat2)
+			t.Cleanup(func() { openat2Disabled.Store(prevDisabled) })
+
+			base := t.TempDir()
+			wsDir := filepath.Join(base, "ws")
+			outsideDir := filepath.Join(base, "outside")
+			for _, d := range []string{wsDir, outsideDir} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			realWS, err := filepath.EvalSymlinks(wsDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			canaryPath := filepath.Join(outsideDir, "canary.txt")
+			const origCanary = "ORIGINAL_CANARY_CONTENT"
+			if err := os.WriteFile(canaryPath, []byte(origCanary), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			root, err := OpenRoot(realWS)
+			if err != nil {
+				t.Fatalf("OpenRoot: %v", err)
+			}
+			defer root.Close()
+
+			// 1. Missing nested parents -> createdParents=true; subsequent overwrite -> createdParents=false.
+			nestedFile := filepath.Join(realWS, "d1", "d2", "d3", "d4", "file.txt")
+			created, err := root.WriteRegularFile(nestedFile, []byte("initial longer content"), 0o644)
+			if err != nil {
+				t.Fatalf("WriteRegularFile(create nested): %v", err)
+			}
+			if !created {
+				t.Fatalf("expected createdParents=true for missing parents")
+			}
+			created, err = root.WriteRegularFile(nestedFile, []byte("short"), 0o644)
+			if err != nil {
+				t.Fatalf("WriteRegularFile(overwrite nested): %v", err)
+			}
+			if created {
+				t.Fatalf("expected createdParents=false for existing parents")
+			}
+			got, err := os.ReadFile(nestedFile)
+			if err != nil || string(got) != "short" {
+				t.Fatalf("nested content = %q err=%v, want %q", string(got), err, "short")
+			}
+
+			// 2. Root-level write and RemoveFile.
+			rootFile := filepath.Join(realWS, "root.txt")
+			created, err = root.WriteRegularFile(rootFile, []byte("root"), 0o644)
+			if err != nil || created {
+				t.Fatalf("WriteRegularFile(root) = (%v, %v), want (false, nil)", created, err)
+			}
+			if err := root.RemoveFile(rootFile); err != nil {
+				t.Fatalf("RemoveFile(root): %v", err)
+			}
+			if _, err := os.Stat(rootFile); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("root file still exists: err=%v", err)
+			}
+
+			// 3. Nested RemoveFile and missing nested RemoveFile.
+			if err := root.RemoveFile(nestedFile); err != nil {
+				t.Fatalf("RemoveFile(nested): %v", err)
+			}
+			if err := root.RemoveFile(nestedFile); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected os.ErrNotExist on second nested remove, got %v", err)
+			}
+			missingParentFile := filepath.Join(realWS, "no_such_dir", "sub", "file.txt")
+			if err := root.RemoveFile(missingParentFile); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected os.ErrNotExist for missing parent remove, got %v", err)
+			}
+
+			// 4. Leaf symlink rejection.
+			leafLink := filepath.Join(realWS, "d1", "d2", "leaf_link.txt")
+			if err := os.Symlink(canaryPath, leafLink); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := root.WriteRegularFile(leafLink, []byte("BAD"), 0o644); err == nil || !strings.Contains(err.Error(), "refusing to follow symlink") {
+				t.Fatalf("expected symlink refusal on leaf symlink, got %v", err)
+			}
+
+			// 5. Parent directory symlink rejection (write and remove).
+			parentLink := filepath.Join(realWS, "d1", "escape_dir")
+			if err := os.Symlink(outsideDir, parentLink); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := root.WriteRegularFile(filepath.Join(parentLink, "canary.txt"), []byte("BAD"), 0o644); err == nil {
+				t.Fatalf("expected error writing through parent dir symlink, got nil")
+			} else if !disableOpenat2 && (!errors.Is(err, syscall.ELOOP) || !strings.Contains(err.Error(), "refusing to follow symlink")) {
+				t.Fatalf("expected ELOOP symlink refusal with openat2, got %v", err)
+			} else if disableOpenat2 && !errors.Is(err, syscall.ELOOP) && !errors.Is(err, syscall.ENOTDIR) {
+				t.Fatalf("expected ELOOP or ENOTDIR with fallback, got %v", err)
+			}
+			if err := root.RemoveFile(filepath.Join(parentLink, "canary.txt")); err == nil {
+				t.Fatalf("expected error removing through parent symlink")
+			}
+
+			// Verify external canary untouched.
+			gotCanary, err := os.ReadFile(canaryPath)
+			if err != nil || string(gotCanary) != origCanary {
+				t.Fatalf("canary modified: got %q err=%v", string(gotCanary), err)
+			}
+
+			// 6. Directory target rejection.
+			dirTarget := filepath.Join(realWS, "d1", "d2")
+			if _, err := root.WriteRegularFile(dirTarget, []byte("x"), 0o644); err == nil || !strings.Contains(err.Error(), "is a directory") {
+				t.Fatalf("expected is a directory error, got %v", err)
+			}
+
+			// 7. FIFO without reader and with reader.
+			fifoNoReader := filepath.Join(realWS, "d1", "no_reader.fifo")
+			if err := syscall.Mkfifo(fifoNoReader, 0o600); err != nil {
+				t.Fatalf("mkfifo: %v", err)
+			}
+			start := time.Now()
+			if _, err := root.WriteRegularFile(fifoNoReader, []byte("x"), 0o644); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+				t.Fatalf("expected not a regular file error on FIFO (no reader), got %v", err)
+			}
+			if time.Since(start) > 500*time.Millisecond {
+				t.Fatalf("FIFO (no reader) blocked")
+			}
+
+			fifoWithReader := filepath.Join(realWS, "d1", "with_reader.fifo")
+			if err := syscall.Mkfifo(fifoWithReader, 0o600); err != nil {
+				t.Fatalf("mkfifo: %v", err)
+			}
+			reader, err := os.OpenFile(fifoWithReader, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+			if err != nil {
+				t.Fatalf("open fifo reader: %v", err)
+			}
+			defer reader.Close()
+			start = time.Now()
+			if _, err := root.WriteRegularFile(fifoWithReader, []byte("x"), 0o644); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+				t.Fatalf("expected not a regular file error on FIFO (with reader), got %v", err)
+			}
+			if time.Since(start) > 500*time.Millisecond {
+				t.Fatalf("FIFO (with reader) blocked")
+			}
+		})
+	}
+}
+
+func TestOpenat2FallbackLatchAndErrorHandling(t *testing.T) {
+	for _, latchErrno := range []syscall.Errno{syscall.ENOSYS, syscall.EPERM} {
+		t.Run("latches_on_"+latchErrno.Error(), func(t *testing.T) {
+			prevDisabled := openat2Disabled.Swap(false)
+			prevCall := openat2Call
+			t.Cleanup(func() {
+				openat2Disabled.Store(prevDisabled)
+				openat2Call = prevCall
+			})
+
+			var calls atomic.Int32
+			openat2Call = func(dirfd int, path string, how *openHow) (int, error) {
+				calls.Add(1)
+				return -1, latchErrno
+			}
+
+			realWS, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			root, err := OpenRoot(realWS)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+
+			nested := filepath.Join(realWS, "sub", "a.txt")
+			created, err := root.WriteRegularFile(nested, []byte("one"), 0o644)
+			if err != nil || !created {
+				t.Fatalf("first WriteRegularFile = (%v, %v), want (true, nil)", created, err)
+			}
+			if !openat2Disabled.Load() {
+				t.Fatalf("expected openat2Disabled to latch true after %v", latchErrno)
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("openat2Call invoked %d times, want 1", got)
+			}
+
+			// Second write and nested remove must bypass openat2Call completely.
+			created, err = root.WriteRegularFile(nested, []byte("two"), 0o644)
+			if err != nil || created {
+				t.Fatalf("second WriteRegularFile = (%v, %v), want (false, nil)", created, err)
+			}
+			if err := root.RemoveFile(nested); err != nil {
+				t.Fatalf("RemoveFile after latch: %v", err)
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("openat2Call invoked %d times after latch, want 1", got)
+			}
+		})
+	}
+
+	t.Run("RemoveFile_latches_on_ENOSYS", func(t *testing.T) {
+		prevDisabled := openat2Disabled.Swap(false)
+		prevCall := openat2Call
+		t.Cleanup(func() {
+			openat2Disabled.Store(prevDisabled)
+			openat2Call = prevCall
+		})
+
+		realWS, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		nested := filepath.Join(realWS, "sub", "b.txt")
+		if err := os.MkdirAll(filepath.Dir(nested), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(nested, []byte("bye"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		root, err := OpenRoot(realWS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+
+		var calls atomic.Int32
+		openat2Call = func(dirfd int, path string, how *openHow) (int, error) {
+			calls.Add(1)
+			return -1, syscall.ENOSYS
+		}
+
+		if err := root.RemoveFile(nested); err != nil {
+			t.Fatalf("RemoveFile(ENOSYS fallback): %v", err)
+		}
+		if !openat2Disabled.Load() {
+			t.Fatalf("expected openat2Disabled latched true on RemoveFile ENOSYS")
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("expected 1 openat2Call, got %d", calls.Load())
+		}
+	})
+
+	t.Run("EAGAIN_falls_back_without_latching", func(t *testing.T) {
+		prevDisabled := openat2Disabled.Swap(false)
+		prevCall := openat2Call
+		t.Cleanup(func() {
+			openat2Disabled.Store(prevDisabled)
+			openat2Call = prevCall
+		})
+
+		openat2Call = func(dirfd int, path string, how *openHow) (int, error) {
+			return -1, syscall.EAGAIN
+		}
+
+		realWS, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, err := OpenRoot(realWS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+
+		nested := filepath.Join(realWS, "sub", "race.txt")
+		if _, err := root.WriteRegularFile(nested, []byte("ok"), 0o644); err != nil {
+			t.Fatalf("WriteRegularFile(EAGAIN fallback): %v", err)
+		}
+		if openat2Disabled.Load() {
+			t.Fatalf("EAGAIN must not latch openat2Disabled")
+		}
+		if err := root.RemoveFile(nested); err != nil {
+			t.Fatalf("RemoveFile(EAGAIN fallback): %v", err)
+		}
+		if openat2Disabled.Load() {
+			t.Fatalf("EAGAIN on RemoveFile must not latch openat2Disabled")
+		}
+	})
+
+	t.Run("EXDEV_fails_closed_without_fallback_or_latch", func(t *testing.T) {
+		prevDisabled := openat2Disabled.Swap(false)
+		prevCall := openat2Call
+		t.Cleanup(func() {
+			openat2Disabled.Store(prevDisabled)
+			openat2Call = prevCall
+		})
+
+		openat2Call = func(dirfd int, path string, how *openHow) (int, error) {
+			return -1, syscall.EXDEV
+		}
+
+		realWS, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		nested := filepath.Join(realWS, "sub", "exdev.txt")
+		if err := os.MkdirAll(filepath.Dir(nested), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		root, err := OpenRoot(realWS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+
+		if _, err := root.WriteRegularFile(nested, []byte("no"), 0o644); !errors.Is(err, syscall.EXDEV) {
+			t.Fatalf("WriteRegularFile(EXDEV) err = %v, want syscall.EXDEV", err)
+		}
+		if err := root.RemoveFile(nested); !errors.Is(err, syscall.EXDEV) {
+			t.Fatalf("RemoveFile(EXDEV) err = %v, want syscall.EXDEV", err)
+		}
+		if openat2Disabled.Load() {
+			t.Fatalf("EXDEV must not latch openat2Disabled")
+		}
+	})
+}
+
+func BenchmarkRootWriteRegularFile_Depth8(b *testing.B) {
+	realWS, err := filepath.EvalSymlinks(b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	dir := filepath.Join(realWS, "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		b.Fatal(err)
+	}
+	target := filepath.Join(dir, "file.txt")
+	payload := []byte("benchmark payload\n")
+	if err := os.WriteFile(target, payload, 0o644); err != nil {
+		b.Fatal(err)
+	}
+	root, err := OpenRoot(realWS)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer root.Close()
+
+	for _, disable := range []bool{false, true} {
+		name := "openat2"
+		if disable {
+			name = "fallback_openParentDirAt"
+		}
+		b.Run(name, func(b *testing.B) {
+			prev := openat2Disabled.Swap(disable)
+			defer openat2Disabled.Store(prev)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := root.WriteRegularFile(target, payload, 0o644); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkRootRemoveFile_Depth8(b *testing.B) {
+	realWS, err := filepath.EvalSymlinks(b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	dir := filepath.Join(realWS, "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		b.Fatal(err)
+	}
+	root, err := OpenRoot(realWS)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer root.Close()
+
+	for _, disable := range []bool{false, true} {
+		name := "openat2"
+		if disable {
+			name = "fallback_openParentDirAt"
+		}
+		b.Run(name, func(b *testing.B) {
+			prev := openat2Disabled.Swap(disable)
+			defer openat2Disabled.Store(prev)
+			const batch = 64
+			paths := make([]string, batch)
+			for i := range paths {
+				paths[i] = filepath.Join(dir, fmt.Sprintf("f_%d.txt", i))
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				idx := i % batch
+				if idx == 0 {
+					b.StopTimer()
+					for _, p := range paths {
+						if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+							b.Fatal(err)
+						}
+					}
+					b.StartTimer()
+				}
+				if err := root.RemoveFile(paths[idx]); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
