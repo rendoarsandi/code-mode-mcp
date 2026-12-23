@@ -4,19 +4,43 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
 const (
 	readSmartMinWindowBytes = 4096
 	readSmartMaxWindowBytes = 16384
+	maxReadSmartPoolBytes   = 256 * 1024
 )
+
+var readSmartBufPool sync.Pool
+
+func getReadSmartBuf() *[]byte {
+	if p, ok := readSmartBufPool.Get().(*[]byte); ok {
+		*p = (*p)[:0]
+		return p
+	}
+	return new([]byte)
+}
+
+func putReadSmartBuf(p *[]byte) {
+	if p == nil {
+		return
+	}
+	b := *p
+	if cap(b) == 0 || cap(b) > maxReadSmartPoolBytes {
+		*p = nil
+		return
+	}
+	*p = b[:0]
+	readSmartBufPool.Put(p)
+}
 
 func readAtMost(r io.Reader, buf []byte) (int, error) {
 	total := 0
@@ -141,11 +165,23 @@ func (s *sandbox) readSmartEntry(abs, rel string, opts readSmartOptions, shareHi
 		return s.readSmartBoundedFromOpenFile(f, rel, info.Size(), opts, shareHint)
 	}
 
-	data, err := s.readOpenFileBoundedInto(f, info, nil, 0)
+	var (
+		bufPtr *[]byte
+		dst    []byte
+	)
+	if !info.Mode().IsRegular() || info.Size() <= maxReadSmartPoolBytes {
+		bufPtr = getReadSmartBuf()
+		dst = *bufPtr
+	}
+	data, err := s.readOpenFileBoundedInto(f, info, dst, 0)
 	if err != nil {
+		putReadSmartBuf(bufPtr)
 		return readSmartEntry{}, err
 	}
-	return readSmartEntry{Rel: rel, Data: data}, nil
+	if bufPtr != nil {
+		*bufPtr = data
+	}
+	return readSmartEntry{Rel: rel, Data: data, pooledBuf: bufPtr}, nil
 }
 
 func (s *sandbox) readSmartEntryMetadataOnly(abs, rel string, opts readSmartOptions) (readSmartEntry, error) {
@@ -169,7 +205,7 @@ func prepareSmartEntryWithSymbols(entry readSmartEntry, opts readSmartOptions, s
 	}
 	lineCount := bytes.Count(entry.Data, []byte{'\n'}) + 1
 	if lineCount <= opts.MaxLines {
-		hdrLen := len(fmt.Sprintf("=== %s (%d lines, %d bytes) ===\n", entry.Rel, lineCount, len(entry.Data)))
+		hdrLen := readSmartFullHeaderLen(entry.Rel, lineCount, len(entry.Data))
 		fullBytes := hdrLen + numberedLinesByteLen(len(entry.Data), lineCount) + 1
 		if fullBytes <= shareHint {
 			return entry
@@ -257,6 +293,9 @@ func (b *readSmartBatch) flush(upto int) {
 	if b.fitsFull() {
 		return
 	}
+	if b.out.Cap() == 0 && b.opts.MaxBytes > 0 {
+		b.out.Grow(min(b.opts.MaxBytes, 64*1024) + min(len(b.prep)*96, 16*1024))
+	}
 	n := len(b.prep)
 	for b.formattedIdx < upto {
 		p := b.prep[b.formattedIdx]
@@ -266,15 +305,26 @@ func (b *readSmartBatch) flush(upto int) {
 			share := computeReadSmartShare(b.remaining, n, b.formattedIdx)
 			b.remaining -= appendReadSmartSection(&b.out, p, share, b.opts)
 		}
+		b.prep[b.formattedIdx].entry.release()
 		b.prep[b.formattedIdx] = readSmartPrepared{}
 		b.formattedIdx++
 	}
 }
 
+func (b *readSmartBatch) releaseAll() {
+	for i := range b.prep {
+		b.prep[i].entry.release()
+		b.prep[i] = readSmartPrepared{}
+	}
+}
+
 func (b *readSmartBatch) finish() string {
 	if b.fitsFull() {
-		return formatReadSmartFull(b.prep, b.totalFullBytes)
+		out := formatReadSmartFull(b.prep, b.totalFullBytes)
+		b.releaseAll()
+		return out
 	}
+	b.releaseAll()
 	return strings.TrimRight(b.out.String(), "\n")
 }
 
@@ -371,6 +421,11 @@ func (s *sandbox) readSmartWaveRange(
 func (s *sandbox) readSmartParallelWaves(baseCtx context.Context, paths []string, opts readSmartOptions, shareHint int, batch *readSmartBatch) error {
 	n := len(paths)
 	entries := make([]readSmartEntry, n)
+	defer func() {
+		for i := range entries {
+			entries[i].release()
+		}
+	}()
 	errs := make([]error, n)
 	done := make([]bool, n)
 
@@ -428,6 +483,7 @@ func (s *sandbox) readSmartFiles(paths []string, opts readSmartOptions) (string,
 	}
 
 	batch := newReadSmartBatch(n, opts)
+	defer batch.releaseAll()
 	var err error
 	if n <= 4 {
 		err = s.readSmartSequential(baseCtx, paths, opts, shareHint, batch)
