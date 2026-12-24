@@ -9,6 +9,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"code-mode-mcp/internal/safepath"
+
 	"github.com/dop251/goja"
 )
 
@@ -282,21 +284,37 @@ func (h *sandboxHolder) require(vm *goja.Runtime) *sandbox {
 
 // vmSession holds a persistent Goja runtime and its scratch console for stateful multi-turn calls.
 type vmSession struct {
-	mu               sync.Mutex
-	cwd              string
-	cwdSnap          atomic.Pointer[string]
-	vm               *goja.Runtime
-	scratch          *scratchConsole
-	holder           *sandboxHolder
-	zipCache         *zipArchiveCache
-	boundFilesGlobal bool
-	hostAPIsBound    bool
-	boundReadOnly    bool
-	boundAllowShell  bool
-	boundNetEnabled  bool
-	dollarFn         goja.Value
-	lastUsed         time.Time
-	evalCount        int
+	mu                      sync.Mutex
+	cwd                     string
+	cwdSnap                 atomic.Pointer[string]
+	cachedRawConfiguredRoot string
+	cachedConfiguredRoot    string
+	cachedRawCwd            string
+	cachedAbsRoot           string
+	pinnedRoot              *safepath.Root
+	vm                      *goja.Runtime
+	scratch                 *scratchConsole
+	holder                  *sandboxHolder
+	zipCache                *zipArchiveCache
+	boundFilesGlobal        bool
+	hostAPIsBound           bool
+	boundReadOnly           bool
+	boundAllowShell         bool
+	boundNetEnabled         bool
+	dollarFn                goja.Value
+	lastUsed                time.Time
+	evalCount               int
+}
+
+func (s *vmSession) clearPinnedRootLocked() {
+	if s.pinnedRoot != nil {
+		_ = s.pinnedRoot.Close()
+		s.pinnedRoot = nil
+	}
+	s.cachedRawConfiguredRoot = ""
+	s.cachedConfiguredRoot = ""
+	s.cachedRawCwd = ""
+	s.cachedAbsRoot = ""
 }
 
 func (s *vmSession) closeLocked() {
@@ -304,6 +322,7 @@ func (s *vmSession) closeLocked() {
 		s.zipCache.closeAll()
 		s.zipCache = nil
 	}
+	s.clearPinnedRootLocked()
 }
 
 func (s *vmSession) resetLocked(createVM func() *goja.Runtime, now time.Time) {
@@ -370,6 +389,9 @@ func newConfiguredVM() *goja.Runtime {
 }
 
 func (s *vmSession) setCwd(dir string) {
+	if dir != "" && s.cwd == dir && s.cwdSnap.Load() != nil {
+		return
+	}
 	s.cwd = dir
 	if dir == "" {
 		s.cwdSnap.Store(nil)

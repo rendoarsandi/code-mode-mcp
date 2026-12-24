@@ -322,3 +322,85 @@ func TestWriteCommonHelpers(t *testing.T) {
 	})
 
 }
+
+func TestRootVerifyIdentity(t *testing.T) {
+	var nilRoot *Root
+	if nilRoot.VerifyIdentity() {
+		t.Fatalf("expected nil Root.VerifyIdentity() == false")
+	}
+
+	base := t.TempDir()
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+
+	t.Run("unchanged and closed", func(t *testing.T) {
+		dir := filepath.Join(realBase, "unchanged")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		root, err := OpenRoot(dir)
+		if err != nil {
+			t.Fatalf("OpenRoot: %v", err)
+		}
+		if !root.VerifyIdentity() {
+			t.Fatalf("expected VerifyIdentity() == true for unchanged directory")
+		}
+		if err := root.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if root.VerifyIdentity() {
+			t.Fatalf("expected VerifyIdentity() == false after Close()")
+		}
+	})
+
+	t.Run("replaced directory", func(t *testing.T) {
+		dir := filepath.Join(realBase, "replaced")
+		moved := filepath.Join(realBase, "replaced_moved")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		root, err := OpenRoot(dir)
+		if err != nil {
+			t.Fatalf("OpenRoot: %v", err)
+		}
+		defer root.Close()
+
+		if err := os.Rename(dir, moved); err != nil {
+			t.Fatal(err)
+		}
+		if root.VerifyIdentity() {
+			t.Fatalf("expected VerifyIdentity() == false when directory is missing")
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if root.VerifyIdentity() {
+			t.Fatalf("expected VerifyIdentity() == false when directory is replaced by a new directory")
+		}
+	})
+
+	t.Run("replaced by symlink to original directory", func(t *testing.T) {
+		dir := filepath.Join(realBase, "symtarget")
+		moved := filepath.Join(realBase, "symtarget_moved")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		root, err := OpenRoot(dir)
+		if err != nil {
+			t.Fatalf("OpenRoot: %v", err)
+		}
+		defer root.Close()
+
+		if err := os.Rename(dir, moved); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(moved, dir); err != nil {
+			t.Fatal(err)
+		}
+		if root.VerifyIdentity() {
+			t.Fatalf("expected VerifyIdentity() == false when root path becomes a symlink")
+		}
+	})
+}
