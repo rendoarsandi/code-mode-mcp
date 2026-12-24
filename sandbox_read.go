@@ -51,6 +51,17 @@ func (s *sandbox) lstatPath(abs string) (os.FileInfo, error) {
 	return safepath.LstatContained(realRoot, abs)
 }
 
+func (s *sandbox) statRegularFileSize(abs string) (int64, error) {
+	if s.pinnedRoot != nil {
+		return s.pinnedRoot.StatRegularFileSize(abs)
+	}
+	realRoot, err := s.canonicalRoot()
+	if err != nil {
+		return 0, err
+	}
+	return safepath.StatRegularFileSizeContained(realRoot, abs)
+}
+
 func (s *sandbox) readDiskFileBoundedInto(abs string, dst []byte, maxFileBytes int64) ([]byte, error) {
 	f, info, err := s.openRegularFileReadOnly(abs)
 	if err != nil {

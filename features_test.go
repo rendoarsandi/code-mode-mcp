@@ -2499,6 +2499,71 @@ func TestReadSmartParallelContextCancel(t *testing.T) {
 	}
 }
 
+func TestReadSmartMetadataOnlyTailBehavior(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "pkg")
+	mustMkdirAll(t, sub)
+
+	// Create enough early files to exhaust a small MaxBytes budget so tail files
+	// run through the metadata-only wave path.
+	var bigGo strings.Builder
+	bigGo.WriteString("package pkg\n\n")
+	for i := range 30 {
+		fmt.Fprintf(&bigGo, "func Early%02d(x int) int {\n\treturn x + %d\n}\n\n", i, i)
+	}
+	paths := make([]string, 0, 14)
+	for i := range 10 {
+		rel := fmt.Sprintf("pkg/early_%02d.go", i)
+		mustWriteFile(t, filepath.Join(dir, rel), bigGo.String())
+		paths = append(paths, rel)
+	}
+	mustWriteFile(t, filepath.Join(dir, "pkg/tail_reg.go"), "package pkg\n// tail regular\n")
+	mustWriteFile(t, filepath.Join(dir, "pkg/tail_staged.go"), "disk")
+	paths = append(paths, "pkg/tail_reg.go", "pkg/tail_staged.go", "pkg/tail_missing.go")
+
+	newSB := func() *sandbox {
+		sb := &sandbox{
+			root:            dir,
+			realRoot:        dir,
+			originals:       make(map[string]origFileSnap),
+			absByRel:        make(map[string]string),
+			committedOnDisk: make(map[string]bool),
+			staged:          make(map[string][]byte),
+			ledger:          newExecLedger(),
+		}
+		sb.staged[filepath.Join(dir, "pkg/tail_staged.go")] = []byte("staged-overlay-content")
+		return sb
+	}
+
+	// Optional: true reports exact sizes for regular and staged tail files, and omits missing tail file cleanly.
+	out, err := newSB().readSmartFiles(paths, readSmartOptions{MaxBytes: 1200, Symbols: true, Optional: true})
+	if err != nil {
+		t.Fatalf("readSmartFiles(optional tail): %v", err)
+	}
+	wantReg := fmt.Sprintf("=== pkg/tail_reg.go (%d bytes)", len("package pkg\n// tail regular\n"))
+	if !strings.Contains(out, wantReg) {
+		t.Fatalf("output missing %q:\n%s", wantReg, out)
+	}
+	wantStaged := fmt.Sprintf("=== pkg/tail_staged.go (%d bytes)", len("staged-overlay-content"))
+	if !strings.Contains(out, wantStaged) {
+		t.Fatalf("output missing %q:\n%s", wantStaged, out)
+	}
+	if !strings.Contains(out, "=== pkg/tail_missing.go [not found] ===") {
+		t.Fatalf("output missing optional missing marker:\n%s", out)
+	}
+
+	// Optional: false returns os.ErrNotExist for the missing tail file.
+	if _, err := newSB().readSmartFiles(paths, readSmartOptions{MaxBytes: 1200, Symbols: true, Optional: false}); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("readSmartFiles(non-optional missing tail) = %v, want os.ErrNotExist", err)
+	}
+
+	// Directory in tail returns is a directory error.
+	dirPaths := append(append([]string(nil), paths[:11]...), "pkg")
+	if _, err := newSB().readSmartFiles(dirPaths, readSmartOptions{MaxBytes: 1200, Symbols: true, Optional: true}); err == nil || !strings.Contains(err.Error(), "is a directory") {
+		t.Fatalf("readSmartFiles(dir in tail) = %v, want is a directory", err)
+	}
+}
+
 func BenchmarkReadSmartLargeFiles(b *testing.B) {
 	dir := b.TempDir()
 

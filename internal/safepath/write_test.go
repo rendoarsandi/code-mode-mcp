@@ -322,3 +322,87 @@ func TestWriteCommonHelpers(t *testing.T) {
 	})
 
 }
+
+func TestStatRegularFileSizeContained(t *testing.T) {
+	base := t.TempDir()
+	wsDir := filepath.Join(base, "ws")
+	outsideDir := filepath.Join(base, "outside")
+	for _, d := range []string{filepath.Join(wsDir, "sub"), outsideDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	realWS, err := filepath.EvalSymlinks(wsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	canaryPath := filepath.Join(outsideDir, "canary.txt")
+	if err := os.WriteFile(canaryPath, []byte("OUTSIDE"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rootFile := filepath.Join(realWS, "root.txt")
+	if err := os.WriteFile(rootFile, []byte("123456"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nestedFile := filepath.Join(realWS, "sub", "nested.txt")
+	if err := os.WriteFile(nestedFile, []byte("1234567890"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	leafLink := filepath.Join(realWS, "leaf_link.txt")
+	if err := os.Symlink(canaryPath, leafLink); err != nil {
+		t.Fatal(err)
+	}
+	dirLink := filepath.Join(realWS, "dir_link")
+	if err := os.Symlink(outsideDir, dirLink); err != nil {
+		t.Fatal(err)
+	}
+
+	if sz, err := StatRegularFileSizeContained(realWS, rootFile); err != nil || sz != 6 {
+		t.Fatalf("StatRegularFileSizeContained(rootFile) = (%d, %v), want (6, nil)", sz, err)
+	}
+	if sz, err := StatRegularFileSizeContained(realWS, nestedFile); err != nil || sz != 10 {
+		t.Fatalf("StatRegularFileSizeContained(nestedFile) = (%d, %v), want (10, nil)", sz, err)
+	}
+	if _, err := StatRegularFileSizeContained(realWS, filepath.Join(realWS, "missing.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("StatRegularFileSizeContained(missing) = %v, want os.ErrNotExist", err)
+	}
+	if _, err := StatRegularFileSizeContained(realWS, filepath.Join(realWS, "sub")); err == nil || !strings.Contains(err.Error(), "is a directory") {
+		t.Fatalf("StatRegularFileSizeContained(sub dir) = %v, want is a directory", err)
+	}
+	if _, err := StatRegularFileSizeContained(realWS, realWS); err == nil || !strings.Contains(err.Error(), "is a directory") {
+		t.Fatalf("StatRegularFileSizeContained(root dir) = %v, want is a directory", err)
+	}
+	if _, err := StatRegularFileSizeContained(realWS, leafLink); err == nil || !strings.Contains(err.Error(), "refusing to follow symlink") {
+		t.Fatalf("StatRegularFileSizeContained(leafLink) = %v, want refusing to follow symlink", err)
+	}
+	if _, err := StatRegularFileSizeContained(realWS, filepath.Join(dirLink, "canary.txt")); err == nil {
+		t.Fatalf("StatRegularFileSizeContained(dirLink/canary.txt) unexpectedly succeeded")
+	}
+	if _, err := StatRegularFileSizeContained(realWS, canaryPath); err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+		t.Fatalf("StatRegularFileSizeContained(outside) = %v, want escapes workspace root", err)
+	}
+
+	var nilRoot *Root
+	if _, err := nilRoot.StatRegularFileSize(rootFile); err == nil {
+		t.Fatalf("expected error on nil Root")
+	}
+	var nilCache *RegularFileStatCache
+	if _, err := nilCache.StatRegularFileSize(rootFile); err == nil {
+		t.Fatalf("expected error on nil RegularFileStatCache")
+	}
+	if err := nilCache.Close(); err != nil {
+		t.Fatalf("nilCache.Close() = %v, want nil", err)
+	}
+
+	root, err := OpenRoot(realWS)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer root.Close()
+	cache := root.NewRegularFileStatCache()
+	defer cache.Close()
+	if sz, err := cache.StatRegularFileSize(nestedFile); err != nil || sz != 10 {
+		t.Fatalf("cache.StatRegularFileSize(nestedFile) = (%d, %v), want (10, nil)", sz, err)
+	}
+}

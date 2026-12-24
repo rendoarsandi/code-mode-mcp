@@ -1038,3 +1038,271 @@ func TestRootLstatOpenat2FallbackErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestStatRegularFileSizeLinuxFastPathAndFallback(t *testing.T) {
+	for _, disableOpenat2 := range []bool{false, true} {
+		modeName := "openat2_enabled"
+		if disableOpenat2 {
+			modeName = "openat2_disabled_fallback"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			prevDisabled := openat2Disabled.Swap(disableOpenat2)
+			t.Cleanup(func() { openat2Disabled.Store(prevDisabled) })
+
+			base := t.TempDir()
+			wsDir := filepath.Join(base, "ws")
+			outsideDir := filepath.Join(base, "outside")
+			for _, d := range []string{filepath.Join(wsDir, "sub", "deep"), outsideDir} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			realWS, err := filepath.EvalSymlinks(wsDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			canaryPath := filepath.Join(outsideDir, "canary.txt")
+			if err := os.WriteFile(canaryPath, []byte("OUTSIDE_SECRET"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			rootFile := filepath.Join(realWS, "root.txt")
+			if err := os.WriteFile(rootFile, []byte("hello world"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			nestedA := filepath.Join(realWS, "sub", "deep", "a.txt")
+			nestedB := filepath.Join(realWS, "sub", "deep", "b.txt")
+			if err := os.WriteFile(nestedA, []byte("alpha"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(nestedB, []byte("bravo-12345"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			unreadable := filepath.Join(realWS, "sub", "deep", "chmod000.txt")
+			if err := os.WriteFile(unreadable, []byte("secret-bytes"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(unreadable, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(unreadable, 0o644) })
+
+			leafLink := filepath.Join(realWS, "sub", "deep", "leaf_link.txt")
+			if err := os.Symlink(canaryPath, leafLink); err != nil {
+				t.Fatal(err)
+			}
+			parentLink := filepath.Join(realWS, "sub", "escape_dir")
+			if err := os.Symlink(outsideDir, parentLink); err != nil {
+				t.Fatal(err)
+			}
+
+			fifoNoReader := filepath.Join(realWS, "sub", "no_reader.fifo")
+			if err := syscall.Mkfifo(fifoNoReader, 0o600); err != nil {
+				t.Fatalf("mkfifo: %v", err)
+			}
+			fifoWithReader := filepath.Join(realWS, "sub", "with_reader.fifo")
+			if err := syscall.Mkfifo(fifoWithReader, 0o600); err != nil {
+				t.Fatalf("mkfifo: %v", err)
+			}
+			reader, err := os.OpenFile(fifoWithReader, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+			if err != nil {
+				t.Fatalf("open fifo reader: %v", err)
+			}
+			defer reader.Close()
+
+			root, err := OpenRoot(realWS)
+			if err != nil {
+				t.Fatalf("OpenRoot: %v", err)
+			}
+			defer root.Close()
+
+			cache := root.NewRegularFileStatCache()
+			defer cache.Close()
+
+			checkSize := func(name string, fn func(string) (int64, error)) {
+				t.Helper()
+				if sz, err := fn(rootFile); err != nil || sz != 11 {
+					t.Fatalf("%s(rootFile) = (%d, %v), want (11, nil)", name, sz, err)
+				}
+				if sz, err := fn(nestedA); err != nil || sz != 5 {
+					t.Fatalf("%s(nestedA) = (%d, %v), want (5, nil)", name, sz, err)
+				}
+				if sz, err := fn(nestedB); err != nil || sz != 11 {
+					t.Fatalf("%s(nestedB) = (%d, %v), want (11, nil)", name, sz, err)
+				}
+				if sz, err := fn(unreadable); err != nil || sz != 12 {
+					t.Fatalf("%s(unreadable 0000) = (%d, %v), want (12, nil)", name, sz, err)
+				}
+				if _, err := fn(filepath.Join(realWS, "missing.txt")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("%s(missing root) = %v, want os.ErrNotExist", name, err)
+				}
+				if _, err := fn(filepath.Join(realWS, "sub", "deep", "missing.txt")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("%s(missing nested) = %v, want os.ErrNotExist", name, err)
+				}
+				if _, err := fn(filepath.Join(realWS, "no_such_dir", "missing.txt")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("%s(missing parent) = %v, want os.ErrNotExist", name, err)
+				}
+				if _, err := fn(realWS); err == nil || !strings.Contains(err.Error(), "is a directory") {
+					t.Fatalf("%s(root dir) = %v, want is a directory", name, err)
+				}
+				if _, err := fn(filepath.Join(realWS, "sub", "deep")); err == nil || !strings.Contains(err.Error(), "is a directory") {
+					t.Fatalf("%s(subdir) = %v, want is a directory", name, err)
+				}
+				if _, err := fn(leafLink); err == nil || !strings.Contains(err.Error(), "refusing to follow symlink") || !errors.Is(err, syscall.ELOOP) {
+					t.Fatalf("%s(leafLink) = %v, want ELOOP refusing to follow symlink", name, err)
+				}
+				if _, err := fn(filepath.Join(parentLink, "canary.txt")); err == nil {
+					t.Fatalf("%s(parentLink) unexpectedly succeeded", name)
+				} else if !errors.Is(err, syscall.ELOOP) && !errors.Is(err, syscall.ENOTDIR) {
+					t.Fatalf("%s(parentLink) = %v, want ELOOP or ENOTDIR", name, err)
+				}
+				if _, err := fn(filepath.Join(parentLink, "nested", "canary.txt")); err == nil {
+					t.Fatalf("%s(ancestorLink) unexpectedly succeeded", name)
+				} else if !disableOpenat2 && (!errors.Is(err, syscall.ELOOP) || !strings.Contains(err.Error(), "refusing to follow symlink")) {
+					t.Fatalf("%s(ancestorLink) with openat2 = %v, want ELOOP refusing to follow symlink", name, err)
+				} else if disableOpenat2 && !errors.Is(err, syscall.ELOOP) && !errors.Is(err, syscall.ENOTDIR) {
+					t.Fatalf("%s(ancestorLink) with fallback = %v, want ELOOP or ENOTDIR", name, err)
+				}
+
+				for _, fifo := range []string{fifoNoReader, fifoWithReader} {
+					start := time.Now()
+					if _, err := fn(fifo); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+						t.Fatalf("%s(%s) = %v, want not a regular file", name, filepath.Base(fifo), err)
+					}
+					if time.Since(start) > 500*time.Millisecond {
+						t.Fatalf("%s(%s) blocked on FIFO", name, filepath.Base(fifo))
+					}
+				}
+			}
+
+			checkSize("Root.StatRegularFileSize", root.StatRegularFileSize)
+			checkSize("RegularFileStatCache.StatRegularFileSize", cache.StatRegularFileSize)
+
+			// Verify cached sibling stats reuse the pinned parent descriptor (only 1 openat2 call).
+			if !disableOpenat2 {
+				prevCall := openat2Call
+				t.Cleanup(func() { openat2Call = prevCall })
+				var openCalls atomic.Int32
+				openat2Call = func(dirfd int, path string, how *openHow) (int, error) {
+					openCalls.Add(1)
+					return prevCall(dirfd, path, how)
+				}
+
+				freshCache := root.NewRegularFileStatCache()
+				defer freshCache.Close()
+				for _, p := range []string{nestedA, nestedB, nestedA, nestedB} {
+					if _, err := freshCache.StatRegularFileSize(p); err != nil {
+						t.Fatalf("freshCache.StatRegularFileSize(%q): %v", p, err)
+					}
+				}
+				if got := openCalls.Load(); got != 1 {
+					t.Fatalf("openat2Call count for 4 sibling stats = %d, want 1", got)
+				}
+			}
+
+			// Closed cache rejects further stats.
+			if err := cache.Close(); err != nil {
+				t.Fatalf("cache.Close(): %v", err)
+			}
+			if _, err := cache.StatRegularFileSize(nestedA); err == nil || !strings.Contains(err.Error(), "closed") {
+				t.Fatalf("closed cache StatRegularFileSize = %v, want closed error", err)
+			}
+		})
+	}
+}
+
+func TestStatRegularFileSizeOpenat2LatchAndEAGAIN(t *testing.T) {
+	for _, latchErrno := range []syscall.Errno{syscall.ENOSYS, syscall.EPERM} {
+		t.Run("latches_on_"+latchErrno.Error(), func(t *testing.T) {
+			prevDisabled := openat2Disabled.Swap(false)
+			prevCall := openat2Call
+			t.Cleanup(func() {
+				openat2Disabled.Store(prevDisabled)
+				openat2Call = prevCall
+			})
+
+			var calls atomic.Int32
+			openat2Call = func(dirfd int, path string, how *openHow) (int, error) {
+				calls.Add(1)
+				return -1, latchErrno
+			}
+
+			realWS, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(realWS, "sub", "a.txt")
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(target, []byte("hello"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			root, err := OpenRoot(realWS)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+
+			sz, err := root.StatRegularFileSize(target)
+			if err != nil || sz != 5 {
+				t.Fatalf("StatRegularFileSize = (%d, %v), want (5, nil)", sz, err)
+			}
+			if !openat2Disabled.Load() {
+				t.Fatalf("expected openat2Disabled to latch true after %v", latchErrno)
+			}
+			wantCalls := int32(1)
+			if latchErrno == syscall.EPERM {
+				wantCalls = 2 // parent open + "." probe
+			}
+			if got := calls.Load(); got != wantCalls {
+				t.Fatalf("openat2Call count = %d, want %d", got, wantCalls)
+			}
+			if sz, err := root.StatRegularFileSize(target); err != nil || sz != 5 {
+				t.Fatalf("second StatRegularFileSize = (%d, %v), want (5, nil)", sz, err)
+			}
+			if got := calls.Load(); got != wantCalls {
+				t.Fatalf("openat2Call count after latch = %d, want %d", got, wantCalls)
+			}
+		})
+	}
+
+	t.Run("EAGAIN_falls_back_without_latching", func(t *testing.T) {
+		prevDisabled := openat2Disabled.Swap(false)
+		prevCall := openat2Call
+		t.Cleanup(func() {
+			openat2Disabled.Store(prevDisabled)
+			openat2Call = prevCall
+		})
+
+		openat2Call = func(dirfd int, path string, how *openHow) (int, error) {
+			return -1, syscall.EAGAIN
+		}
+
+		realWS, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(realWS, "sub", "a.txt")
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, []byte("abc"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		root, err := OpenRoot(realWS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+
+		sz, err := root.StatRegularFileSize(target)
+		if err != nil || sz != 3 {
+			t.Fatalf("StatRegularFileSize after EAGAIN = (%d, %v), want (3, nil)", sz, err)
+		}
+		if openat2Disabled.Load() {
+			t.Fatalf("EAGAIN must not latch openat2Disabled")
+		}
+	})
+}

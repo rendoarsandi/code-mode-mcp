@@ -87,6 +87,18 @@ func LstatContained(rootDir, targetAbs string) (os.FileInfo, error) {
 	return root.Lstat(targetAbs)
 }
 
+// StatRegularFileSizeContained opens rootDir via OpenRoot, verifies targetAbs
+// is a contained regular file without opening it for reading, returns its byte
+// size, and closes the root.
+func StatRegularFileSizeContained(rootDir, targetAbs string) (int64, error) {
+	root, err := OpenRoot(rootDir)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = root.Close() }()
+	return root.StatRegularFileSize(targetAbs)
+}
+
 func containedRelPath(rootDir, cleanTarget string) (string, error) {
 	rel, ok := RelWithinRoot(rootDir, cleanTarget)
 	if !ok {

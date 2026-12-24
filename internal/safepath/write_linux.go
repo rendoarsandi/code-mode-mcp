@@ -397,6 +397,202 @@ func statOpenedPathFD(fd int, cleanTarget string) (os.FileInfo, error) {
 	return info, nil
 }
 
+const maxCachedStatParentFDs = 64
+
+// StatRegularFileSize stats targetAbs relative to the pinned Root without
+// opening the leaf file, verifies it is a regular file (rejecting directories,
+// symlinks, and special files without blocking), and returns its byte size.
+func (r *Root) StatRegularFileSize(targetAbs string) (int64, error) {
+	if r == nil {
+		return 0, errors.New("safepath: nil root")
+	}
+	cleanTarget := filepath.Clean(targetAbs)
+	relPath, err := containedRelPath(r.path, cleanTarget)
+	if err != nil {
+		return 0, fmt.Errorf("read %s: %w", cleanTarget, err)
+	}
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.fd < 0 {
+		return 0, fmt.Errorf("read %s: root directory is closed", cleanTarget)
+	}
+
+	parentRel, leaf := splitRelParentLeaf(relPath)
+	if parentRel == "" {
+		return statRegularFileSizeAt(r.fd, leaf, cleanTarget)
+	}
+
+	parentFD, err := r.openParentPathFDLocked(parentRel, cleanTarget)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = syscall.Close(parentFD) }()
+	return statRegularFileSizeAt(parentFD, leaf, cleanTarget)
+}
+
+// RegularFileStatCache caches pinned O_PATH parent directory descriptors
+// relative to a Root so repeated StatRegularFileSize calls on sibling files
+// perform only fstatat with zero leaf opens. It is safe for concurrent use;
+// callers must call Close when finished.
+type RegularFileStatCache struct {
+	root   *Root
+	mu     sync.RWMutex
+	closed bool
+	dirs   map[string]int
+}
+
+// NewRegularFileStatCache creates a cache of pinned parent directory
+// descriptors scoped to r. Callers must Close the returned cache before
+// closing r.
+func (r *Root) NewRegularFileStatCache() *RegularFileStatCache {
+	return &RegularFileStatCache{
+		root: r,
+	}
+}
+
+// StatRegularFileSize stats targetAbs relative to the cache's Root, reusing
+// pinned parent directory descriptors when available.
+func (c *RegularFileStatCache) StatRegularFileSize(targetAbs string) (int64, error) {
+	if c == nil || c.root == nil {
+		return 0, errors.New("safepath: nil root")
+	}
+	cleanTarget := filepath.Clean(targetAbs)
+	relPath, err := containedRelPath(c.root.path, cleanTarget)
+	if err != nil {
+		return 0, fmt.Errorf("read %s: %w", cleanTarget, err)
+	}
+
+	parentRel, leaf := splitRelParentLeaf(relPath)
+	if parentRel == "" {
+		c.mu.RLock()
+		closed := c.closed
+		c.mu.RUnlock()
+		if closed {
+			return 0, fmt.Errorf("read %s: stat cache is closed", cleanTarget)
+		}
+		c.root.mu.RLock()
+		defer c.root.mu.RUnlock()
+		if c.root.fd < 0 {
+			return 0, fmt.Errorf("read %s: root directory is closed", cleanTarget)
+		}
+		return statRegularFileSizeAt(c.root.fd, leaf, cleanTarget)
+	}
+
+	c.mu.RLock()
+	if c.closed {
+		c.mu.RUnlock()
+		return 0, fmt.Errorf("read %s: stat cache is closed", cleanTarget)
+	}
+	if parentFD, ok := c.dirs[parentRel]; ok {
+		size, statErr := statRegularFileSizeAt(parentFD, leaf, cleanTarget)
+		c.mu.RUnlock()
+		return size, statErr
+	}
+	c.mu.RUnlock()
+
+	c.root.mu.RLock()
+	if c.root.fd < 0 {
+		c.root.mu.RUnlock()
+		return 0, fmt.Errorf("read %s: root directory is closed", cleanTarget)
+	}
+	parentFD, err := c.root.openParentPathFDLocked(parentRel, cleanTarget)
+	c.root.mu.RUnlock()
+	if err != nil {
+		return 0, err
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		_ = syscall.Close(parentFD)
+		return 0, fmt.Errorf("read %s: stat cache is closed", cleanTarget)
+	}
+	if existingFD, ok := c.dirs[parentRel]; ok {
+		size, statErr := statRegularFileSizeAt(existingFD, leaf, cleanTarget)
+		c.mu.Unlock()
+		_ = syscall.Close(parentFD)
+		return size, statErr
+	}
+	if len(c.dirs) < maxCachedStatParentFDs {
+		if c.dirs == nil {
+			c.dirs = make(map[string]int, 8)
+		}
+		c.dirs[parentRel] = parentFD
+		size, statErr := statRegularFileSizeAt(parentFD, leaf, cleanTarget)
+		c.mu.Unlock()
+		return size, statErr
+	}
+	c.mu.Unlock()
+
+	defer func() { _ = syscall.Close(parentFD) }()
+	return statRegularFileSizeAt(parentFD, leaf, cleanTarget)
+}
+
+// Close releases all cached parent directory descriptors.
+func (c *RegularFileStatCache) Close() error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
+	c.closed = true
+	var firstErr error
+	for k, fd := range c.dirs {
+		if err := syscall.Close(fd); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		delete(c.dirs, k)
+	}
+	c.dirs = nil
+	return firstErr
+}
+
+func (r *Root) openParentPathFDLocked(parentRel, cleanTarget string) (int, error) {
+	if !openat2Disabled.Load() {
+		how := openHow{
+			flags:   uint64(linuxOPath | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC),
+			resolve: resolveBeneath | resolveNoSymlinks,
+		}
+		fd, openErr := openat2Call(r.fd, parentRel, &how)
+		if openErr == nil {
+			return fd, nil
+		}
+		if shouldDisableOpenat2(r.fd, openErr) {
+			openat2Disabled.Store(true)
+		} else if !errors.Is(openErr, syscall.EAGAIN) {
+			return -1, formatReadOpenError(cleanTarget, openErr)
+		}
+	}
+
+	dirSegs := strings.Split(parentRel, string(filepath.Separator))
+	parentFD, _, _, openErr := openParentDirAt(r.fd, dirSegs, false)
+	if openErr != nil {
+		return -1, formatReadOpenError(cleanTarget, openErr)
+	}
+	return parentFD, nil
+}
+
+func statRegularFileSizeAt(dirFD int, leaf, cleanTarget string) (int64, error) {
+	var st syscall.Stat_t
+	if err := fstatatNoFollowWithEINTR(dirFD, leaf, &st); err != nil {
+		return 0, &os.PathError{Op: "stat", Path: cleanTarget, Err: err}
+	}
+	switch st.Mode & syscall.S_IFMT {
+	case syscall.S_IFREG:
+		return int64(st.Size), nil
+	case syscall.S_IFDIR:
+		return 0, fmt.Errorf("read %s: is a directory", cleanTarget)
+	case syscall.S_IFLNK:
+		return 0, fmt.Errorf("read %s: refusing to follow symlink: %w", cleanTarget, syscall.ELOOP)
+	default:
+		return 0, fmt.Errorf("read %s: not a regular file", cleanTarget)
+	}
+}
+
 func (r *Root) openReadOnlyLeafFD(cleanTarget, relPath string) (int, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

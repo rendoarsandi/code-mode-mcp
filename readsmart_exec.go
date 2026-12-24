@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"code-mode-mcp/internal/safepath"
 )
 
 const (
@@ -185,18 +187,29 @@ func (s *sandbox) readSmartEntry(abs, rel string, opts readSmartOptions, shareHi
 }
 
 func (s *sandbox) readSmartEntryMetadataOnly(abs, rel string, opts readSmartOptions) (readSmartEntry, error) {
+	return s.readSmartEntryMetadataOnlyWithCache(abs, rel, opts, nil)
+}
+
+func (s *sandbox) readSmartEntryMetadataOnlyWithCache(abs, rel string, opts readSmartOptions, statCache *safepath.RegularFileStatCache) (readSmartEntry, error) {
 	if data, ok := s.staged[abs]; ok {
 		return readSmartEntry{Rel: rel, Bounded: true, ByteSize: int64(len(data))}, nil
 	}
-	f, info, err := s.openRegularFileReadOnly(abs)
+	var (
+		size int64
+		err  error
+	)
+	if statCache != nil {
+		size, err = statCache.StatRegularFileSize(abs)
+	} else {
+		size, err = s.statRegularFileSize(abs)
+	}
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) && opts.Optional {
 			return readSmartEntry{Rel: rel, Missing: true}, nil
 		}
 		return readSmartEntry{}, err
 	}
-	_ = f.Close()
-	return readSmartEntry{Rel: rel, Bounded: true, ByteSize: info.Size()}, nil
+	return readSmartEntry{Rel: rel, Bounded: true, ByteSize: size}, nil
 }
 
 func prepareSmartEntryWithSymbols(entry readSmartEntry, opts readSmartOptions, shareHint int) readSmartEntry {
@@ -373,6 +386,29 @@ func (s *sandbox) readSmartWaveRange(
 	var firstErr atomic.Int64
 	firstErr.Store(int64(end))
 
+	var statCache *safepath.RegularFileStatCache
+	if metadataOnly {
+		root := s.pinnedRoot
+		var waveRoot *safepath.Root
+		if root == nil {
+			if realRoot, err := s.canonicalRoot(); err == nil {
+				if opened, err := safepath.OpenRoot(realRoot); err == nil {
+					root = opened
+					waveRoot = opened
+				}
+			}
+		}
+		if root != nil {
+			statCache = root.NewRegularFileStatCache()
+			defer func() {
+				_ = statCache.Close()
+				if waveRoot != nil {
+					_ = waveRoot.Close()
+				}
+			}()
+		}
+	}
+
 	runParallelWaves(waveCtx, waveLen, 0, func(_, offset int) int {
 		idx := start + offset
 		if waveCtx.Err() != nil || int64(idx) >= firstErr.Load() {
@@ -382,7 +418,7 @@ func (s *sandbox) readSmartWaveRange(
 		abs, rel, err := s.resolvePath(paths[idx])
 		if err == nil {
 			if metadataOnly {
-				entry, err = s.readSmartEntryMetadataOnly(abs, rel, opts)
+				entry, err = s.readSmartEntryMetadataOnlyWithCache(abs, rel, opts, statCache)
 			} else {
 				entry, err = s.readSmartEntry(abs, rel, opts, shareHint)
 				if err == nil {

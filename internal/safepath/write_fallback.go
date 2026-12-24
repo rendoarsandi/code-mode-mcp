@@ -162,6 +162,61 @@ func (r *Root) Lstat(targetAbs string) (os.FileInfo, error) {
 	return os.Lstat(cleanTarget)
 }
 
+// StatRegularFileSize verifies containment and non-symlink parent directories,
+// stats targetAbs without following symlinks, verifies it is a regular file,
+// and returns its byte size.
+func (r *Root) StatRegularFileSize(targetAbs string) (int64, error) {
+	if r == nil {
+		return 0, errors.New("safepath: nil root")
+	}
+	cleanTarget := filepath.Clean(targetAbs)
+	dirSegs, _, err := splitContainedPath(r.path, cleanTarget)
+	if err != nil {
+		return 0, fmt.Errorf("read %s: %w", cleanTarget, err)
+	}
+	if _, err := walkParentDirs(r.path, cleanTarget, dirSegs, false, "read"); err != nil {
+		return 0, err
+	}
+	info, err := os.Lstat(cleanTarget)
+	if err != nil {
+		return 0, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return 0, fmt.Errorf("read %s: refusing to follow symlink", cleanTarget)
+	}
+	if info.IsDir() {
+		return 0, fmt.Errorf("read %s: is a directory", cleanTarget)
+	}
+	if !info.Mode().IsRegular() {
+		return 0, fmt.Errorf("read %s: not a regular file", cleanTarget)
+	}
+	return info.Size(), nil
+}
+
+// RegularFileStatCache is a lightweight wrapper around Root on non-Linux
+// platforms.
+type RegularFileStatCache struct {
+	root *Root
+}
+
+// NewRegularFileStatCache creates a stat cache scoped to r.
+func (r *Root) NewRegularFileStatCache() *RegularFileStatCache {
+	return &RegularFileStatCache{root: r}
+}
+
+// StatRegularFileSize delegates to the underlying Root.
+func (c *RegularFileStatCache) StatRegularFileSize(targetAbs string) (int64, error) {
+	if c == nil || c.root == nil {
+		return 0, errors.New("safepath: nil root")
+	}
+	return c.root.StatRegularFileSize(targetAbs)
+}
+
+// Close is a no-op on non-Linux fallback platforms.
+func (c *RegularFileStatCache) Close() error {
+	return nil
+}
+
 func walkParentDirs(rootPath, cleanTarget string, dirSegs []string, createMissing bool, op string) (bool, error) {
 	cur := rootPath
 	createdParents := false

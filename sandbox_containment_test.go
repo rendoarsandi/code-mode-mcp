@@ -1341,6 +1341,9 @@ func TestPinnedRootReadWalkZipContainment(t *testing.T) {
 		if entry, err := sb.readSmartEntryMetadataOnly(target, "x.txt", readSmartOptions{}); err == nil {
 			t.Fatalf("readSmartEntryMetadataOnly(%q) unexpectedly succeeded: %+v", target, entry)
 		}
+		if sz, err := sb.statRegularFileSize(target); err == nil {
+			t.Fatalf("statRegularFileSize(%q) unexpectedly succeeded: size=%d", target, sz)
+		}
 		if data, _, _, _, _, err := readFileWithCapInto(sb, target, nil, 1024); err == nil {
 			t.Fatalf("readFileWithCapInto(%q) unexpectedly succeeded: %q", target, string(data))
 		}
@@ -2233,5 +2236,87 @@ func TestGitWhitespaceParserContainmentAndCompat(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestReadSmartMetadataOnlyWaveContainment(t *testing.T) {
+	base := t.TempDir()
+	ws := filepath.Join(base, "ws")
+	outside := filepath.Join(base, "outside")
+	for _, d := range []string{filepath.Join(ws, "sub"), outside} {
+		mustMkdirAll(t, d)
+	}
+	realWS, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mustWriteFile(t, filepath.Join(outside, "secret.txt"), "OUTSIDE_SECRET")
+	mustWriteFile(t, filepath.Join(realWS, "sub", "a.txt"), "alpha")
+	mustWriteFile(t, filepath.Join(realWS, "sub", "b.txt"), "bravo-123")
+	if err := os.Symlink(filepath.Join(outside, "secret.txt"), filepath.Join(realWS, "sub", "leaf_link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(realWS, "escape_dir")); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, withPinnedRoot := range []bool{true, false} {
+		name := "without_pinned_root"
+		if withPinnedRoot {
+			name = "with_pinned_root"
+		}
+		t.Run(name, func(t *testing.T) {
+			var pinned *safepath.Root
+			if withPinnedRoot {
+				var err error
+				pinned, err = safepath.OpenRoot(realWS)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer pinned.Close()
+			}
+			sb := &sandbox{
+				root:            realWS,
+				realRoot:        realWS,
+				pinnedRoot:      pinned,
+				readOnly:        true,
+				ctx:             context.Background(),
+				originals:       make(map[string]origFileSnap),
+				absByRel:        make(map[string]string),
+				committedOnDisk: make(map[string]bool),
+				staged:          make(map[string][]byte),
+				ledger:          newExecLedger(),
+			}
+
+			// Valid sibling files succeed and report exact byte sizes with zero quota charged.
+			validPaths := []string{"sub/a.txt", "sub/b.txt"}
+			entries := make([]readSmartEntry, len(validPaths))
+			errs := make([]error, len(validPaths))
+			done := make([]bool, len(validPaths))
+			if err := sb.readSmartWaveRange(context.Background(), validPaths, readSmartOptions{}, 1024, 0, len(validPaths), true, entries, errs, done); err != nil {
+				t.Fatalf("readSmartWaveRange(valid): %v", err)
+			}
+			if !entries[0].Bounded || entries[0].ByteSize != 5 {
+				t.Fatalf("entries[0] = %+v, want Bounded=true ByteSize=5", entries[0])
+			}
+			if !entries[1].Bounded || entries[1].ByteSize != 9 {
+				t.Fatalf("entries[1] = %+v, want Bounded=true ByteSize=9", entries[1])
+			}
+			if sb.ledger.remainingReadBytes() != maxReadBytesPerExec {
+				t.Fatalf("expected 0 quota bytes charged for metadata-only wave")
+			}
+
+			// Leaf symlink and ancestor symlink must both be rejected.
+			for _, badRel := range []string{"sub/leaf_link.txt", "escape_dir/secret.txt", "sub"} {
+				badPaths := []string{"sub/a.txt", badRel}
+				e := make([]readSmartEntry, len(badPaths))
+				er := make([]error, len(badPaths))
+				dn := make([]bool, len(badPaths))
+				if err := sb.readSmartWaveRange(context.Background(), badPaths, readSmartOptions{}, 1024, 0, len(badPaths), true, e, er, dn); err == nil {
+					t.Fatalf("readSmartWaveRange(%q) unexpectedly succeeded: %+v", badRel, e[1])
+				}
+			}
+		})
+	}
 }
 
