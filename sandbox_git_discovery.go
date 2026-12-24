@@ -80,7 +80,7 @@ func (st *gitDirDiscoveryState) resolveCommonDir(cleanGitDir string) (string, er
 		return "", fmt.Errorf("git commondir %q escapes workspace root %q", resolvedCommon, st.boundary)
 	}
 	if st.fp != nil {
-		st.fp.recordLstat(resolvedCommon)
+		st.fp.recordResolvedPath(commonTarget, resolvedCommon)
 	}
 	return resolvedCommon, nil
 }

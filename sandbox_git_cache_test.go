@@ -510,3 +510,262 @@ func TestOpenContainedRegularGitConfigFileContainment(t *testing.T) {
 		t.Fatalf("openContainedRegularGitConfigFile(missing) err=%v, want os.ErrNotExist", err)
 	}
 }
+
+func TestGlobalGitValidationCacheCommonDirAndAlternatesSymlinkInvalidation(t *testing.T) {
+	advanceCacheClock := func(t *testing.T) {
+		t.Helper()
+		globalGitValidation.mu.Lock()
+		prevNow := globalGitValidation.now
+		globalGitValidation.now = func() time.Time { return time.Now().Add(15 * time.Second) }
+		globalGitValidation.mu.Unlock()
+		t.Cleanup(func() {
+			globalGitValidation.mu.Lock()
+			globalGitValidation.now = prevNow
+			globalGitValidation.mu.Unlock()
+		})
+	}
+
+	setupWorktreeWithCommonDir := func(t *testing.T, ws, commonTargetRel string) {
+		t.Helper()
+		gitDir := filepath.Join(ws, ".git")
+		mustMkdirAll(t, gitDir)
+		mustWriteFile(t, filepath.Join(gitDir, "HEAD"), "ref: refs/heads/main\n")
+		mustWriteFile(t, filepath.Join(gitDir, "commondir"), commonTargetRel+"\n")
+	}
+
+	setupSafeCommonDir := func(t *testing.T, dir string) {
+		t.Helper()
+		mustMkdirAll(t, filepath.Join(dir, "objects"))
+		mustMkdirAll(t, filepath.Join(dir, "refs", "heads"))
+		mustWriteFile(t, filepath.Join(dir, "config"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n")
+	}
+
+	setupRepoWithAlternates := func(t *testing.T, ws string, altLines string) {
+		t.Helper()
+		gitDir := filepath.Join(ws, ".git")
+		mustMkdirAll(t, filepath.Join(gitDir, "objects", "info"))
+		mustMkdirAll(t, filepath.Join(gitDir, "refs", "heads"))
+		mustWriteFile(t, filepath.Join(gitDir, "HEAD"), "ref: refs/heads/main\n")
+		mustWriteFile(t, filepath.Join(gitDir, "config"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n")
+		mustWriteFile(t, filepath.Join(gitDir, "objects", "info", "alternates"), altLines)
+	}
+
+	t.Run("commondir_single_hop_symlink_repointed_outside", func(t *testing.T) {
+		globalGitValidation.reset()
+		t.Cleanup(globalGitValidation.reset)
+		advanceCacheClock(t)
+
+		outside := t.TempDir()
+		ws := t.TempDir()
+
+		safeCommon := filepath.Join(ws, "common-real")
+		setupSafeCommonDir(t, safeCommon)
+		commonLink := filepath.Join(ws, "common-link")
+		mustSymlink(t, "common-real", commonLink)
+		setupWorktreeWithCommonDir(t, ws, "../common-link")
+
+		s1 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
+		if _, err := s1.getValidatedGitConfigOverrides(ws); err != nil {
+			t.Fatalf("initial validation failed: %v", err)
+		}
+		_, _, puts, size := globalGitValidation.stats()
+		if puts != 1 || size != 1 {
+			t.Fatalf("expected cache populated (puts=1 size=1), got puts=%d size=%d", puts, size)
+		}
+
+		if err := os.Remove(commonLink); err != nil {
+			t.Fatalf("remove commonLink: %v", err)
+		}
+		mustSymlink(t, outside, commonLink)
+
+		s2 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
+		_, err := s2.getValidatedGitConfigOverrides(ws)
+		if err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+			t.Fatalf("expected escaping commondir error after repointing symlink, got: %v", err)
+		}
+		hits, misses, _, size := globalGitValidation.stats()
+		if hits != 0 || misses != 2 || size != 0 {
+			t.Fatalf("expected stale cache evicted (hits=0 misses=2 size=0), got hits=%d misses=%d size=%d", hits, misses, size)
+		}
+	})
+
+	t.Run("alternates_single_hop_symlink_repointed_outside", func(t *testing.T) {
+		globalGitValidation.reset()
+		t.Cleanup(globalGitValidation.reset)
+		advanceCacheClock(t)
+
+		outside := t.TempDir()
+		ws := t.TempDir()
+
+		safeAlt := filepath.Join(ws, "alt-objects-real")
+		mustMkdirAll(t, safeAlt)
+		altLink := filepath.Join(ws, "alt-objects-link")
+		mustSymlink(t, "alt-objects-real", altLink)
+		setupRepoWithAlternates(t, ws, "../../alt-objects-link\n")
+
+		s1 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
+		if _, err := s1.getValidatedGitConfigOverrides(ws); err != nil {
+			t.Fatalf("initial validation failed: %v", err)
+		}
+		_, _, puts, size := globalGitValidation.stats()
+		if puts != 1 || size != 1 {
+			t.Fatalf("expected cache populated (puts=1 size=1), got puts=%d size=%d", puts, size)
+		}
+
+		if err := os.Remove(altLink); err != nil {
+			t.Fatalf("remove altLink: %v", err)
+		}
+		mustSymlink(t, outside, altLink)
+
+		s2 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
+		_, err := s2.getValidatedGitConfigOverrides(ws)
+		if err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+			t.Fatalf("expected escaping alternates error after repointing symlink, got: %v", err)
+		}
+		hits, misses, _, size := globalGitValidation.stats()
+		if hits != 0 || misses != 2 || size != 0 {
+			t.Fatalf("expected stale cache evicted (hits=0 misses=2 size=0), got hits=%d misses=%d size=%d", hits, misses, size)
+		}
+	})
+
+	t.Run("alternates_duplicate_canonical_target_second_symlink_repointed_outside", func(t *testing.T) {
+		globalGitValidation.reset()
+		t.Cleanup(globalGitValidation.reset)
+		advanceCacheClock(t)
+
+		outside := t.TempDir()
+		ws := t.TempDir()
+
+		safeAlt := filepath.Join(ws, "alt-objects-real")
+		mustMkdirAll(t, safeAlt)
+		altLinkA := filepath.Join(ws, "alt-link-a")
+		altLinkB := filepath.Join(ws, "alt-link-b")
+		mustSymlink(t, "alt-objects-real", altLinkA)
+		mustSymlink(t, "alt-objects-real", altLinkB)
+		setupRepoWithAlternates(t, ws, "../../alt-link-a\n../../alt-link-b\n")
+
+		s1 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
+		if _, err := s1.getValidatedGitConfigOverrides(ws); err != nil {
+			t.Fatalf("initial validation failed: %v", err)
+		}
+		_, _, puts, size := globalGitValidation.stats()
+		if puts != 1 || size != 1 {
+			t.Fatalf("expected cache populated (puts=1 size=1), got puts=%d size=%d", puts, size)
+		}
+
+		if err := os.Remove(altLinkB); err != nil {
+			t.Fatalf("remove altLinkB: %v", err)
+		}
+		mustSymlink(t, outside, altLinkB)
+
+		s2 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
+		_, err := s2.getValidatedGitConfigOverrides(ws)
+		if err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+			t.Fatalf("expected escaping alternates error after repointing second symlink, got: %v", err)
+		}
+		hits, misses, _, size := globalGitValidation.stats()
+		if hits != 0 || misses != 2 || size != 0 {
+			t.Fatalf("expected stale cache evicted (hits=0 misses=2 size=0), got hits=%d misses=%d size=%d", hits, misses, size)
+		}
+	})
+
+	t.Run("multi_hop_and_intermediate_symlink_chains_fail_closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			setup  func(t *testing.T, ws string)
+			mutate func(t *testing.T, ws, outside string)
+		}{
+			{
+				name: "commondir_two_hop_symlink_chain",
+				setup: func(t *testing.T, ws string) {
+					setupSafeCommonDir(t, filepath.Join(ws, "common-real"))
+					mustSymlink(t, "common-real", filepath.Join(ws, "common-hop2"))
+					mustSymlink(t, "common-hop2", filepath.Join(ws, "common-hop1"))
+					setupWorktreeWithCommonDir(t, ws, "../common-hop1")
+				},
+				mutate: func(t *testing.T, ws, outside string) {
+					hop2 := filepath.Join(ws, "common-hop2")
+					if err := os.Remove(hop2); err != nil {
+						t.Fatalf("remove common-hop2: %v", err)
+					}
+					mustSymlink(t, outside, hop2)
+				},
+			},
+			{
+				name: "commondir_intermediate_symlink_dir",
+				setup: func(t *testing.T, ws string) {
+					setupSafeCommonDir(t, filepath.Join(ws, "real-parent", "common"))
+					mustSymlink(t, "real-parent", filepath.Join(ws, "dir-link"))
+					setupWorktreeWithCommonDir(t, ws, "../dir-link/common")
+				},
+				mutate: func(t *testing.T, ws, outside string) {
+					mustMkdirAll(t, filepath.Join(outside, "common"))
+					dirLink := filepath.Join(ws, "dir-link")
+					if err := os.Remove(dirLink); err != nil {
+						t.Fatalf("remove dir-link: %v", err)
+					}
+					mustSymlink(t, outside, dirLink)
+				},
+			},
+			{
+				name: "alternates_two_hop_symlink_chain",
+				setup: func(t *testing.T, ws string) {
+					mustMkdirAll(t, filepath.Join(ws, "alt-real"))
+					mustSymlink(t, "alt-real", filepath.Join(ws, "alt-hop2"))
+					mustSymlink(t, "alt-hop2", filepath.Join(ws, "alt-hop1"))
+					setupRepoWithAlternates(t, ws, "../../alt-hop1\n")
+				},
+				mutate: func(t *testing.T, ws, outside string) {
+					hop2 := filepath.Join(ws, "alt-hop2")
+					if err := os.Remove(hop2); err != nil {
+						t.Fatalf("remove alt-hop2: %v", err)
+					}
+					mustSymlink(t, outside, hop2)
+				},
+			},
+			{
+				name: "alternates_intermediate_symlink_dir",
+				setup: func(t *testing.T, ws string) {
+					mustMkdirAll(t, filepath.Join(ws, "real-parent", "alt"))
+					mustSymlink(t, "real-parent", filepath.Join(ws, "dir-link"))
+					setupRepoWithAlternates(t, ws, "../../dir-link/alt\n")
+				},
+				mutate: func(t *testing.T, ws, outside string) {
+					mustMkdirAll(t, filepath.Join(outside, "alt"))
+					dirLink := filepath.Join(ws, "dir-link")
+					if err := os.Remove(dirLink); err != nil {
+						t.Fatalf("remove dir-link: %v", err)
+					}
+					mustSymlink(t, outside, dirLink)
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				globalGitValidation.reset()
+				t.Cleanup(globalGitValidation.reset)
+				advanceCacheClock(t)
+
+				outside := t.TempDir()
+				ws := t.TempDir()
+				tc.setup(t, ws)
+
+				s1 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
+				if _, err := s1.getValidatedGitConfigOverrides(ws); err != nil {
+					t.Fatalf("initial validation failed: %v", err)
+				}
+				_, _, puts, size := globalGitValidation.stats()
+				if puts != 0 || size != 0 {
+					t.Fatalf("expected multi-hop/intermediate symlink chain not cached (puts=0 size=0), got puts=%d size=%d", puts, size)
+				}
+
+				tc.mutate(t, ws, outside)
+
+				s2 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
+				_, err := s2.getValidatedGitConfigOverrides(ws)
+				if err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+					t.Fatalf("expected escaping target error after mutating intermediate symlink, got: %v", err)
+				}
+			})
+		}
+	})
+}
