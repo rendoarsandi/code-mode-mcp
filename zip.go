@@ -226,7 +226,7 @@ func zipGrep(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	if len(call.Arguments) < 2 {
 		panic(vm.NewTypeError(sig + " requires archive path and regex/string pattern"))
 	}
-	_, re := parseRegexArg(vm, call.Arguments[1], sig)
+	rawPattern, re := parseRegexArgWithLabel(vm, call.Arguments[1], sig, "pattern")
 	abs, rel, err := sb.resolvePath(pathArg)
 	if err != nil {
 		panic(vm.NewGoError(err))
@@ -234,6 +234,7 @@ func zipGrep(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 
 	// Shift arguments by 1 so parseSearchCallOpts parses globOrOpts and optsOrMaxHits cleanly.
 	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments[1:], sig, 200, "maxHits", "max")
+	_, re = applyRegexOptFlags(vm, rawPattern, re, opts.ignoreCase, opts.flags, sig)
 	includeBinary := false
 	for _, argIdx := range []int{2, 3} {
 		if len(call.Arguments) > argIdx && !goja.IsUndefined(call.Arguments[argIdx]) && !goja.IsNull(call.Arguments[argIdx]) {

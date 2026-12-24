@@ -7705,7 +7705,7 @@ func TestPreviewFSEditTargetBoundedAllocs(t *testing.T) {
 		opts:        fsEditOpts{optional: true},
 	}
 	optAllocs := testing.AllocsPerRun(50, func() {
-		_, _, applied, fail := applyFSEditSpec(haystack, "file.txt", 0, spec, false)
+		_, _, applied, fail := applyFSEditSpec(haystack, "file.txt", 0, spec, false, "fs.edit")
 		if applied || fail != nil {
 			t.Fatalf("expected skipped optional edit, got applied=%v fail=%v", applied, fail)
 		}

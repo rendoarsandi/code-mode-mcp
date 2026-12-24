@@ -21,6 +21,39 @@ type readFnResult struct {
 	Suggestions []string `json:"suggestions,omitempty"`
 }
 
+func (r readFnResult) ToJSON() map[string]any {
+	m := map[string]any{
+		"found":  r.Found,
+		"file":   r.File,
+		"symbol": r.Symbol,
+	}
+	if r.Receiver != "" {
+		m["receiver"] = r.Receiver
+	}
+	if r.Signature != "" {
+		m["signature"] = r.Signature
+	}
+	if r.StartLine != 0 {
+		m["startLine"] = r.StartLine
+	}
+	if r.EndLine != 0 {
+		m["endLine"] = r.EndLine
+	}
+	if r.Truncated {
+		m["truncated"] = true
+	}
+	if r.Text != "" {
+		m["text"] = r.Text
+	}
+	if len(r.Matches) > 0 {
+		m["matches"] = r.Matches
+	}
+	if len(r.Suggestions) > 0 {
+		m["suggestions"] = r.Suggestions
+	}
+	return m
+}
+
 func levenshtein(a, b string) int {
 	ra, rb := []rune(a), []rune(b)
 	if len(ra) == 0 {

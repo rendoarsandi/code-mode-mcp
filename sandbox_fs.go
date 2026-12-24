@@ -206,13 +206,13 @@ func fsReadFnAt(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
-	lineNum := int(call.Arguments[1].ToInteger())
+	lineNum := requireJSInt(vm, call.Arguments[1], sig, "line")
 	if lineNum < 1 {
 		panic(vm.NewTypeError("fs.readFnAt line must be a positive 1-based line number"))
 	}
 	maxLines := 200
-	if len(call.Arguments) >= 3 && !goja.IsUndefined(call.Arguments[2]) {
-		if n := int(call.Arguments[2].ToInteger()); n > 0 {
+	if len(call.Arguments) >= 3 && !isJSNullish(call.Arguments[2]) {
+		if n := requireJSInt(vm, call.Arguments[2], sig, "maxLines"); n > 0 {
 			maxLines = n
 		}
 	}
@@ -259,27 +259,29 @@ func fsReadSmart(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Val
 		Symbols:   true,
 		Optional:  isArray,
 	}
-	if len(call.Arguments) >= 2 && call.Arguments[1] != nil && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
-		if optObj := call.Arguments[1].ToObject(vm); optObj != nil {
-			o := jsOpts{optObj}
-			if n, ok := o.optPosInt("maxLines"); ok {
-				opts.MaxLines = n
-			}
-			if n, ok := o.optPosInt("maxBytes"); ok {
-				opts.MaxBytes = n
-			}
-			if n, ok := o.optPosInt("headLines"); ok {
-				opts.HeadLines = n
-			}
-			if n, ok := o.optPosInt("tailLines"); ok {
-				opts.TailLines = n
-			}
-			if b, ok := o.optBool("symbols"); ok {
-				opts.Symbols = b
-			}
-			if b, ok := o.optBool("optional"); ok {
-				opts.Optional = b
-			}
+	if len(call.Arguments) >= 2 && !isJSNullish(call.Arguments[1]) {
+		optObj, ok := isJSPlainObject(call.Arguments[1])
+		if !ok {
+			panic(vm.NewTypeError(sig + ": opts must be a plain object"))
+		}
+		o := jsOpts{optObj}
+		if n, ok := o.optPosInt("maxLines"); ok {
+			opts.MaxLines = n
+		}
+		if n, ok := o.optPosInt("maxBytes"); ok {
+			opts.MaxBytes = n
+		}
+		if n, ok := o.optPosInt("headLines"); ok {
+			opts.HeadLines = n
+		}
+		if n, ok := o.optPosInt("tailLines"); ok {
+			opts.TailLines = n
+		}
+		if b, ok := o.optBool("symbols"); ok {
+			opts.Symbols = b
+		}
+		if b, ok := o.optBool("optional"); ok {
+			opts.Optional = b
 		}
 	}
 
@@ -311,8 +313,8 @@ func fsReadFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 		panic(vm.NewGoError(err))
 	}
 	maxLines := 200
-	if len(call.Arguments) >= 3 && !goja.IsUndefined(call.Arguments[2]) && !goja.IsNull(call.Arguments[2]) {
-		if n := int(call.Arguments[2].ToInteger()); n > 0 {
+	if len(call.Arguments) >= 3 && !isJSNullish(call.Arguments[2]) {
+		if n := requireJSInt(vm, call.Arguments[2], sig, "maxLines"); n > 0 {
 			maxLines = n
 		}
 	}

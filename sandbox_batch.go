@@ -213,6 +213,35 @@ type readManyResult struct {
 	Error     string `json:"error,omitempty"`
 }
 
+func (r readManyResult) ToJSON() map[string]any {
+	m := map[string]any{
+		"path":   r.Path,
+		"exists": r.Exists,
+	}
+	if r.Size != 0 {
+		m["size"] = r.Size
+	}
+	if r.Lines != 0 {
+		m["lines"] = r.Lines
+	}
+	if r.StartLine != 0 {
+		m["startLine"] = r.StartLine
+	}
+	if r.EndLine != 0 {
+		m["endLine"] = r.EndLine
+	}
+	if r.Text != "" {
+		m["text"] = r.Text
+	}
+	if r.Truncated {
+		m["truncated"] = true
+	}
+	if r.Error != "" {
+		m["error"] = r.Error
+	}
+	return m
+}
+
 func intDigits(n int) int {
 	if n < 0 {
 		n = -n
@@ -620,6 +649,24 @@ type grepManyResult struct {
 	Hits              []grepManyHit `json:"hits"`
 }
 
+func (r grepManyResult) ToJSON() map[string]any {
+	m := map[string]any{
+		"pattern": r.Pattern,
+		"count":   r.Count,
+		"hits":    r.Hits,
+	}
+	if r.Name != "" {
+		m["name"] = r.Name
+	}
+	if r.Truncated {
+		m["truncated"] = true
+	}
+	if r.SkippedLargeFiles != 0 {
+		m["skippedLargeFiles"] = r.SkippedLargeFiles
+	}
+	return m
+}
+
 type grepManySpec struct {
 	origIdx    int
 	rawPattern string
@@ -663,7 +710,7 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			if !hasPat || isJSNullish(patVal) {
 				panic(vm.NewTypeError(fmt.Sprintf("%s: item %d missing pattern", sig, i)))
 			}
-			raw, re := parseRegexArg(vm, patVal, sig)
+			raw, re := parseRegexArgWithLabel(vm, patVal, sig, fmt.Sprintf("item %d pattern", i))
 			itemIC := baseOpts.ignoreCase
 			if b, ok := o.optBoolDefined("ignoreCase"); ok {
 				itemIC = b
@@ -697,7 +744,7 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 				spec.maxHits = mh
 			}
 		} else {
-			raw, re := parseRegexArg(vm, item, sig)
+			raw, re := parseRegexArgWithLabel(vm, item, sig, fmt.Sprintf("item %d", i))
 			raw, re = applyRegexOptFlags(vm, raw, re, baseOpts.ignoreCase, baseOpts.flags, sig)
 			spec.rawPattern = raw
 			spec.matcher = newGrepMatcher(re)

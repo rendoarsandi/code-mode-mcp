@@ -76,11 +76,16 @@ func bindShellAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allow
 				panic(vm.NewGoError(err))
 			}
 			stdinStr := ""
-			if len(call.Arguments) >= 2 && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
-				if obj, ok := call.Arguments[1].(*goja.Object); ok {
-					if s, ok := (jsOpts{obj}).optString("stdin"); ok {
-						stdinStr = s
-					}
+			if len(call.Arguments) >= 2 && !isJSNullish(call.Arguments[1]) {
+				if _, isArr := isJSArray(call.Arguments[1]); isArr {
+					panic(vm.NewTypeError(`sh.spawn(cmd, opts?) takes a single shell command string, not an args array (e.g. sh.spawn("git status"))`))
+				}
+				obj, ok := isJSPlainObject(call.Arguments[1])
+				if !ok {
+					panic(vm.NewTypeError("sh.spawn(cmd, opts?): opts must be a plain object"))
+				}
+				if s, ok := (jsOpts{obj}).optString("stdin"); ok {
+					stdinStr = s
 				}
 			}
 			sb.shellExecuted = true

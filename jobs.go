@@ -725,6 +725,21 @@ type JobSummary struct {
 	Tail      string `json:"tail,omitempty"`
 }
 
+func (j JobSummary) ToJSON() map[string]any {
+	m := map[string]any{
+		"id":        j.ID,
+		"cmd":       j.Cmd,
+		"running":   j.Running,
+		"code":      j.Code,
+		"elapsedMs": j.ElapsedMs,
+		"bytes":     j.Bytes,
+	}
+	if j.Tail != "" {
+		m["tail"] = j.Tail
+	}
+	return m
+}
+
 type cappedSyncBuffer struct {
 	mu      sync.Mutex
 	buf     bytes.Buffer

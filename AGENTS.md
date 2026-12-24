@@ -1,10 +1,10 @@
 # code-mode-mcp — Agent Instructions
 
 ## Full Code Mode Policy
-- **Default to `code_read({ code, cwd?, maxOutputBytes?, timeoutMs?, outputId?, outputOffset? })`** for all text-file reading, repo discovery/audits, cross-file search (`fs.grep`, `fs.grepFn`, `fs.findSymbol`, `fs.callers`), large files (`fs.readSmart`, `fs.symbols`, `fs.readFn`, `fs.readFnAt`), read-only `git.*`, and `zip.*`:
+- **Default to `code_read({ code, cwd?, maxOutputBytes?, timeoutMs?, outputId?, outputOffset? })`** for all text-file reading, repo discovery/audits, cross-file search (`fs.grep`, `fs.grepMany`, `fs.grepFn`, `fs.findSymbol`, `fs.callers`), large files (`fs.readSmart`, `fs.symbols`, `fs.readFn`, `fs.readFnAt`), read-only `git.*`, and `zip.*`:
   - Batch discovery and reads aggressively into **1–2 `code_read` scripts** — never issue sequential 1-file-per-turn `code_read` calls (each extra LLM step re-reads cached prompt context).
   - Pass `cwd` on the first call (`cwd` is sticky per `sessionId` and across calls afterward). Use `fs.readMany` for `<=8KB` or JS-side filtering, and split `>8KB` full reads into parallel `code_read` calls in the same turn (paginate truncated outputs via `{ outputId, outputOffset }` only when needed).
-- **Default to `code_exec({ code, cwd?, dryRun?, atomic?, diffMode?, allowShell?, maxOutputBytes?, timeoutMs? })`** for all text-file edits and file creation (`fs.edit`, `fs.editLines`, `fs.write`):
+- **Default to `code_exec({ code, cwd?, dryRun?, atomic?, diffMode?, allowShell?, maxOutputBytes?, timeoutMs? })`** for all text-file edits and file creation (`fs.edit`, `fs.replaceAll`, `fs.editLines`, `fs.write`):
   - Batch related edits across files into a **single atomic `code_exec` call** with `diffMode: "stat"` (or `"none"`) to minimize LLM turns and avoid context bloat.
   - Avoid JS escaping retries by using `fs.editLines(path, start, end, replacement, { expectStart, expectEnd })` or array `.join("\n")` when editing blocks with backticks or nested quotes, and use `dryRun: true` before risky bulk refactors.
 - **Native tools only where Code Mode is not suitable:**
@@ -15,6 +15,7 @@
 ## Repository Structure
 - Root (`package main`): MCP server (`main.go`), Goja JS sandbox & host APIs (`sandbox.go`, `readfn.go`, `symbols_go.go`, `symbols_scan.go`, `readsmart_format.go`, `diff.go`, `grep_matcher.go`, `sessions.go`, `jobs.go`, `wave.go`, `zip.go`).
 - `internal/safepath/`: Workspace jail & symlink/FIFO containment helpers.
+- `internal/mcpschema/`: Canonical MCP tool schemas shared by server and bench harness.
 - `bench/`: Offline accuracy/token benchmarks (`offline.go`, `fixtures.go`, `tokens.go`), native baseline executor (`native_tools.go`), MCP live A/B harness (`mcp_harness.go`), and automated detached `git worktree` A/B runner (`worktree.go`, `worktree_runner.go`).
 - `cmd/bench/`: CLI entrypoint (`offline`, `mcp`, `live`, `worktree`).
 - `skills/code-mode/SKILL.md`: Bundled global agent skill shipped with the repo (copy to `~/.gemini/skills/code-mode/SKILL.md` or `~/.agents/skills/code-mode/SKILL.md` on install).

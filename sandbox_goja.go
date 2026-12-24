@@ -369,8 +369,16 @@ func extractStringSlice(vm *goja.Runtime, ctx context.Context, v goja.Value, fnS
 }
 
 func parseRegexArg(vm *goja.Runtime, arg0 goja.Value, fnSig string) (string, *regexp.Regexp) {
+	return parseRegexArgLabeled(vm, arg0, fnSig, "argument 1", "first argument")
+}
+
+func parseRegexArgWithLabel(vm *goja.Runtime, arg goja.Value, fnSig, label string) (string, *regexp.Regexp) {
+	return parseRegexArgLabeled(vm, arg, fnSig, label, label)
+}
+
+func parseRegexArgLabeled(vm *goja.Runtime, arg0 goja.Value, fnSig, nullLabel, typeLabel string) (string, *regexp.Regexp) {
 	if arg0 == nil || goja.IsUndefined(arg0) || goja.IsNull(arg0) {
-		panic(vm.NewTypeError(fnSig + " requires a string or RegExp as argument 1"))
+		panic(vm.NewTypeError(fmt.Sprintf("%s requires a string or RegExp as %s", fnSig, nullLabel)))
 	}
 	var rawPattern string
 	if obj, ok := arg0.(*goja.Object); ok {
@@ -393,12 +401,12 @@ func parseRegexArg(vm *goja.Runtime, arg0 goja.Value, fnSig string) (string, *re
 				rawPattern = src
 			}
 		} else {
-			panic(vm.NewTypeError(fnSig + ": first argument must be a string or RegExp"))
+			panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a string or RegExp", fnSig, typeLabel)))
 		}
 	} else if _, ok := arg0.Export().(string); ok {
 		rawPattern = arg0.String()
 	} else {
-		panic(vm.NewTypeError(fnSig + ": first argument must be a string or RegExp"))
+		panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a string or RegExp", fnSig, typeLabel)))
 	}
 	re, err := regexp.Compile(rawPattern)
 	if err != nil {

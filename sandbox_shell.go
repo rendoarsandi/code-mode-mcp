@@ -113,7 +113,7 @@ func parseShellRunOpts(vm *goja.Runtime, optsVal goja.Value, label string, allow
 		}
 	}
 	if gv, ok := o.get("grep"); ok {
-		_, opts.grepRe = parseRegexArg(vm, gv, label+" grep")
+		_, opts.grepRe = parseRegexArgWithLabel(vm, gv, label, "grep option")
 	}
 	if b, ok := o.optBool("print"); ok {
 		opts.autoPrint = b
@@ -171,7 +171,7 @@ func parseShellCheckOpts(vm *goja.Runtime, optsVal goja.Value, label string, all
 	if obj, ok := isJSPlainObject(optsVal); ok {
 		o := jsOpts{obj}
 		if fv, ok := o.get("filter"); ok {
-			_, opts.filterRe = parseRegexArg(vm, fv, label+" filter")
+			_, opts.filterRe = parseRegexArgWithLabel(vm, fv, label, "filter option")
 		}
 		if n, ok := o.optPosInt("maxMatches"); ok {
 			opts.maxMatches = n
@@ -191,7 +191,7 @@ func parseShellCheckOpts(vm *goja.Runtime, optsVal goja.Value, label string, all
 			}
 		}
 	} else {
-		_, opts.filterRe = parseRegexArg(vm, optsVal, label+" filter")
+		_, opts.filterRe = parseRegexArgWithLabel(vm, optsVal, label, "filter argument")
 	}
 	return opts
 }

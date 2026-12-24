@@ -56,20 +56,20 @@ fs (jailed to cwd):
   readSmart(pOrArr, opts?) -> full numbered small files, outlined large files (opts:{maxLines?,maxBytes?,headLines?,tailLines?,symbols?,optional?})
   symbols(p) -> [{name,kind,receiver?,signature?,line,endLine}] (Go AST, .smali, JS/TS/Py/Rust)
   readFn(p, symOrArr, maxLines?) / readFnAt(p, line, maxLines?) -> enclosing symbol body
-  grep(re, globOrDir?, opts?) -> [{file,line,text}] (parallel; .truncated; opts:{glob,maxHits,ignore})
-  grepMany(pats, globOrDir?, opts?) -> [{pattern,name?,count,truncated,skippedLargeFiles?,hits}] (single-pass; str/RegExp or {pattern,name?,glob?,ignore?,maxHits?}; .totalHits/.truncated)
-  grepFn(re, globOrDir?, opts?) -> deduplicated enclosing functions (default maxFns=8)
+  grep(re, globOrDir?, opts?) -> [{file,line,text}] (parallel; .truncated; opts:{glob,maxHits,ignore,ignoreCase?,flags?})
+  grepMany(pats, globOrDir?, opts?) -> [{pattern,name?,count,truncated,skippedLargeFiles?,hits}] (single-pass; str/RegExp or {pattern,name?,glob?,ignore?,ignoreCase?,flags?,maxHits?}; .totalHits/.truncated)
+  grepFn(re, globOrDir?, opts?) -> deduplicated enclosing functions (default maxFns=8; opts:{glob,maxFns,maxLines,ignore,ignoreCase?,flags?})
   findSymbol(name, globOrDir?, opts?) -> definitions ({includeText?})
   callers(sym, globOrDir?, opts?) -> whole-word callers grouped by function
-  edit(p, target, rep, opts?) / edit(p, {target,replacement} | [{target,replacement,...}], opts?) -> {ok,changed,occurrences,editsApplied?,file,dryRun,diff?,error?} (opts:{optional?,soft?,replaceAll?,wholeWord?,expectCount?,maxReplacements?}; aliases old/new, find/replace)
+  edit(p, target, rep, opts?) / edit(p, {target,replacement} | [{target,replacement,...}], opts?) -> {ok,changed,occurrences,editsApplied?,file,dryRun,diff?,error?} (opts:{optional?,soft?,replaceAll?,all?,wholeWord?,expectCount?,maxReplacements?}; aliases old/new, find/replace)
   replaceAll(p, target, rep, opts?) -> same as edit with replaceAll:true default (combine w/ wholeWord:true for renames)
   editLines(p, s, e, rep, opts?) -> {ok,changed,file,dryRun,startLine?,endLine?,diff?,error?} (1-based inclusive range replace; opts:{expectStart?,expectEnd?,soft?})
   write(p, content) / commit() / revert()
 
 git (read-only): status() | diff(statOrOpts?) | log(optsOrN?) | show(rev?, opts?)
-zip (read-only): list(p, globOrOpts?) | read(p, entry, startOrOpts?, end?) | grep(p, re, globOrOpts?, opts?)
+zip (read-only): list(p, globOrOpts?) | read(p, entry, startOrOpts?, end?) | grep(p, re, globOrOpts?, opts?) (opts:{glob,maxHits,ignore,ignoreCase?,flags?,includeBinary?})
 net (opt-in via -allow-fetch + -fetch-allow-hosts): fetch(url, opts?) -> {ok,status,statusText,url,method,headers,body,truncated,bytes,durationMs,json()} (opts:{method?,headers?,body?,timeoutMs?,maxBytes?,encoding?}; read-only allows GET/HEAD)
-sh (code_exec): $(cmd) | quote(v) | tmpFile(name,src) | tmpDir() | run(cmd,opts?) (detached -> {detached,running,ok,jobId,code,stdout,stderr,timedOut,elapsedMs}) | check(cmd,optsOrRe?) | parallel(cmds,opts?) | checkAll(cmds,opts?) | spawn/jobs/wait/kill
+sh (code_exec): $(cmd) | quote(v) | tmpFile(name,src) | tmpDir() | run(cmd,opts?) (detached -> {detached,running,ok,jobId,code,stdout,stderr,timedOut,elapsedMs}) | check(cmd,optsOrRe?) | parallel(cmds,opts?) | checkAll(cmds,opts?) (check/checkAll expose non-enumerable .stdout/.stderr/.output) | spawn/jobs/wait/kill
 
 Flags & Guardrails:
   -cwd / CODE_MODE_CWD | -workers / CODE_MODE_WORKERS (default 8) | -default-session / CODE_MODE_DEFAULT_SESSION | -audit-log / CODE_MODE_AUDIT_LOG | -allow-fetch / CODE_MODE_ALLOW_FETCH | -fetch-allow-hosts / CODE_MODE_FETCH_ALLOW_HOSTS

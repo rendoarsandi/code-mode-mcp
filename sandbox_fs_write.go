@@ -76,14 +76,20 @@ type fsEditSpec struct {
 	opts        fsEditOpts
 }
 
-func parseFSEditOpts(vm *goja.Runtime, v goja.Value, def fsEditOpts) fsEditOpts {
+func rejectRegExpEditTarget(vm *goja.Runtime, v goja.Value, label string) {
+	if obj, ok := v.(*goja.Object); ok && obj.ClassName() == "RegExp" {
+		panic(vm.NewTypeError(label + ": target must be a literal string, not a RegExp (use fs.grep to locate exact text or fs.editLines for line ranges)"))
+	}
+}
+
+func parseFSEditOpts(vm *goja.Runtime, v goja.Value, def fsEditOpts, sig string) fsEditOpts {
 	out := def
-	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
+	if isJSNullish(v) {
 		return out
 	}
-	obj := v.ToObject(vm)
-	if obj == nil {
-		return out
+	obj, ok := isJSPlainObject(v)
+	if !ok {
+		panic(vm.NewTypeError(sig + ": opts must be a plain object"))
 	}
 	o := jsOpts{obj}
 	if b, ok := o.optBoolDefined("optional"); ok {
@@ -125,7 +131,7 @@ func parseFSEditSpecs(vm *goja.Runtime, sb *sandbox, rel string, call goja.Funct
 				if len(call.Arguments) >= 3 {
 					topOpts = call.Arguments[2]
 				}
-				def := parseFSEditOpts(vm, topOpts, baseOpts)
+				def := parseFSEditOpts(vm, topOpts, baseOpts, fnName)
 				return []fsEditSpec{parseSingleFSEditSpecObject(vm, arg1, def, fmt.Sprintf("%s(%q)", fnName, rel))}, false
 			}
 		}
@@ -137,6 +143,7 @@ func parseFSEditSpecs(vm *goja.Runtime, sb *sandbox, rel string, call goja.Funct
 	if isJSNullish(call.Arguments[1]) || isJSNullish(call.Arguments[2]) {
 		panic(vm.NewTypeError(fmt.Sprintf("%s(path, target, replacement, opts?) requires target and replacement", fnName)))
 	}
+	rejectRegExpEditTarget(vm, call.Arguments[1], fnName)
 	target := call.Arguments[1].String()
 	replacement := call.Arguments[2].String()
 	if target == "" {
@@ -146,7 +153,7 @@ func parseFSEditSpecs(vm *goja.Runtime, sb *sandbox, rel string, call goja.Funct
 	if len(call.Arguments) >= 4 {
 		optsVal = call.Arguments[3]
 	}
-	return []fsEditSpec{{target: target, replacement: replacement, opts: parseFSEditOpts(vm, optsVal, baseOpts)}}, false
+	return []fsEditSpec{{target: target, replacement: replacement, opts: parseFSEditOpts(vm, optsVal, baseOpts, fnName)}}, false
 }
 
 func parseSingleFSEditSpecObject(vm *goja.Runtime, itemVal goja.Value, def fsEditOpts, label string) fsEditSpec {
@@ -169,6 +176,7 @@ func parseSingleFSEditSpecObject(vm *goja.Runtime, itemVal goja.Value, def fsEdi
 	if missing(tVal) || missing(rVal) {
 		panic(vm.NewTypeError(fmt.Sprintf("%s requires target and replacement", label)))
 	}
+	rejectRegExpEditTarget(vm, tVal, label)
 	target := tVal.String()
 	if target == "" {
 		panic(vm.NewTypeError(fmt.Sprintf("%s target cannot be empty", label)))
@@ -176,12 +184,12 @@ func parseSingleFSEditSpecObject(vm *goja.Runtime, itemVal goja.Value, def fsEdi
 	return fsEditSpec{
 		target:      target,
 		replacement: rVal.String(),
-		opts:        parseFSEditOpts(vm, itemVal, def),
+		opts:        parseFSEditOpts(vm, itemVal, def, label),
 	}
 }
 
 func parseFSMultiEditSpecs(vm *goja.Runtime, sb *sandbox, obj *goja.Object, topOpts goja.Value, baseOpts fsEditOpts, fnName string) []fsEditSpec {
-	def := parseFSEditOpts(vm, topOpts, baseOpts)
+	def := parseFSEditOpts(vm, topOpts, baseOpts, fnName)
 	n := jsArrayLength(vm, obj, maxJSArrayLen, fnName)
 	if n == 0 {
 		panic(vm.NewTypeError(fnName + " multi-edit array cannot be empty"))
@@ -190,10 +198,10 @@ func parseFSMultiEditSpecs(vm *goja.Runtime, sb *sandbox, obj *goja.Object, topO
 	for i := range n {
 		checkJSLoopCtx(vm, sb.ctx, i)
 		itemVal := obj.Get(strconv.Itoa(i))
-		if itemVal == nil || goja.IsUndefined(itemVal) || goja.IsNull(itemVal) {
-			panic(vm.NewTypeError(fmt.Sprintf("fs.edit edit[%d] must be an object", i)))
+		if _, ok := isJSPlainObject(itemVal); !ok {
+			panic(vm.NewTypeError(fmt.Sprintf("%s edit[%d] must be a plain object", fnName, i)))
 		}
-		specs = append(specs, parseSingleFSEditSpecObject(vm, itemVal, def, fmt.Sprintf("fs.edit edit[%d]", i)))
+		specs = append(specs, parseSingleFSEditSpecObject(vm, itemVal, def, fmt.Sprintf("%s edit[%d]", fnName, i)))
 	}
 	return specs
 }
@@ -254,11 +262,14 @@ func previewFSEditTarget(s string) string {
 	return b.String()
 }
 
-func fsEditErrorPrefix(isMulti bool, idx int) string {
-	if isMulti {
-		return fmt.Sprintf("fs.edit: edit[%d] ", idx)
+func fsEditErrorPrefix(fnName string, isMulti bool, idx int) string {
+	if fnName == "" {
+		fnName = "fs.edit"
 	}
-	return "fs.edit: "
+	if isMulti {
+		return fmt.Sprintf("%s: edit[%d] ", fnName, idx)
+	}
+	return fnName + ": "
 }
 
 func failFSEdit(vm *goja.Runtime, sb *sandbox, rel string, isMulti, soft bool, occ int, msg string) goja.Value {
@@ -309,7 +320,7 @@ func matchLineNumbersHint(data []byte, spans [][2]int) string {
 	return " at lines " + strings.Join(lines, ", ") + suffix
 }
 
-func applyFSEditSpec(curBytes []byte, rel string, idx int, sp fsEditSpec, isMulti bool) ([]byte, int, bool, *fsEditFailure) {
+func applyFSEditSpec(curBytes []byte, rel string, idx int, sp fsEditSpec, isMulti bool, fnName string) ([]byte, int, bool, *fsEditFailure) {
 	spans := findLiteralMatchesBytes(curBytes, []byte(sp.target), sp.opts.wholeWord)
 	count := len(spans)
 	if sp.opts.expectCount > 0 && count != sp.opts.expectCount {
@@ -322,7 +333,7 @@ func applyFSEditSpec(curBytes []byte, rel string, idx int, sp fsEditSpec, isMult
 		return curBytes, 0, false, &fsEditFailure{
 			soft: sp.opts.soft,
 			occ:  count,
-			msg:  fmt.Sprintf("%starget %q expected %d occurrences in %s, found %d%s", fsEditErrorPrefix(isMulti, idx), previewFSEditTarget(sp.target), sp.opts.expectCount, rel, count, hint),
+			msg:  fmt.Sprintf("%starget %q expected %d occurrences in %s, found %d%s", fsEditErrorPrefix(fnName, isMulti, idx), previewFSEditTarget(sp.target), sp.opts.expectCount, rel, count, hint),
 		}
 	}
 	if count == 0 {
@@ -333,21 +344,21 @@ func applyFSEditSpec(curBytes []byte, rel string, idx int, sp fsEditSpec, isMult
 		return curBytes, 0, false, &fsEditFailure{
 			soft: sp.opts.soft,
 			occ:  0,
-			msg:  fmt.Sprintf("%starget %q not found in %s%s (pass { optional: true } to ignore)", fsEditErrorPrefix(isMulti, idx), previewFSEditTarget(sp.target), rel, hint),
+			msg:  fmt.Sprintf("%starget %q not found in %s%s (pass { optional: true } to ignore)", fsEditErrorPrefix(fnName, isMulti, idx), previewFSEditTarget(sp.target), rel, hint),
 		}
 	}
 	if sp.opts.maxReplacements > 0 && count > sp.opts.maxReplacements {
 		return curBytes, 0, false, &fsEditFailure{
 			soft: sp.opts.soft,
 			occ:  count,
-			msg:  fmt.Sprintf("%starget %q matched %d times in %s%s, exceeds maxReplacements=%d", fsEditErrorPrefix(isMulti, idx), previewFSEditTarget(sp.target), count, rel, matchLineNumbersHint(curBytes, spans), sp.opts.maxReplacements),
+			msg:  fmt.Sprintf("%starget %q matched %d times in %s%s, exceeds maxReplacements=%d", fsEditErrorPrefix(fnName, isMulti, idx), previewFSEditTarget(sp.target), count, rel, matchLineNumbersHint(curBytes, spans), sp.opts.maxReplacements),
 		}
 	}
 	if count > 1 && !sp.opts.replaceAll && sp.opts.expectCount == 0 {
 		return curBytes, 0, false, &fsEditFailure{
 			soft: sp.opts.soft,
 			occ:  count,
-			msg:  fmt.Sprintf("%starget %q matched %d times in %s%s (use fs.replaceAll(...), pass { replaceAll: true }, add surrounding context, or use fs.editLines)", fsEditErrorPrefix(isMulti, idx), previewFSEditTarget(sp.target), count, rel, matchLineNumbersHint(curBytes, spans)),
+			msg:  fmt.Sprintf("%starget %q matched %d times in %s%s (use fs.replaceAll(...), pass { replaceAll: true }, add surrounding context, or use fs.editLines)", fsEditErrorPrefix(fnName, isMulti, idx), previewFSEditTarget(sp.target), count, rel, matchLineNumbersHint(curBytes, spans)),
 		}
 	}
 	if sp.opts.replaceAll || sp.opts.expectCount > 0 {
@@ -451,7 +462,7 @@ func fsEditWithDefaults(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall, b
 		var occ int
 		var applied bool
 		var fail *fsEditFailure
-		curBytes, occ, applied, fail = applyFSEditSpec(curBytes, rel, idx, sp, isMulti)
+		curBytes, occ, applied, fail = applyFSEditSpec(curBytes, rel, idx, sp, isMulti, fnName)
 		if fail != nil {
 			return failFSEdit(vm, sb, rel, isMulti, fail.soft, fail.occ, fail.msg)
 		}
@@ -505,24 +516,26 @@ func fsEditLines(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Val
 	if err := sb.checkWriteAllowed(abs, rel); err != nil {
 		panic(vm.NewGoError(err))
 	}
-	startLine := int(call.Arguments[1].ToInteger())
-	endLine := int(call.Arguments[2].ToInteger())
+	startLine := requireJSInt(vm, call.Arguments[1], sig, "startLine")
+	endLine := requireJSInt(vm, call.Arguments[2], sig, "endLine")
 
 	expectStart := ""
 	expectEnd := ""
 	soft := false
-	if len(call.Arguments) >= 5 && !goja.IsUndefined(call.Arguments[4]) && !goja.IsNull(call.Arguments[4]) {
-		if obj := call.Arguments[4].ToObject(vm); obj != nil {
-			o := jsOpts{obj}
-			if s, ok := o.optString("expectStart"); ok {
-				expectStart = s
-			}
-			if s, ok := o.optString("expectEnd"); ok {
-				expectEnd = s
-			}
-			if b, ok := o.optBoolDefined("soft"); ok {
-				soft = b
-			}
+	if len(call.Arguments) >= 5 && !isJSNullish(call.Arguments[4]) {
+		obj, ok := isJSPlainObject(call.Arguments[4])
+		if !ok {
+			panic(vm.NewTypeError(sig + ": opts must be a plain object"))
+		}
+		o := jsOpts{obj}
+		if s, ok := o.optString("expectStart"); ok {
+			expectStart = s
+		}
+		if s, ok := o.optString("expectEnd"); ok {
+			expectEnd = s
+		}
+		if b, ok := o.optBoolDefined("soft"); ok {
+			soft = b
 		}
 	}
 

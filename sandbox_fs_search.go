@@ -116,15 +116,87 @@ func fsGrep(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	return toJSArrayWithProps(vm, hits, props)
 }
 
+type grepFnEntry struct {
+	Found     bool   `json:"found"`
+	File      string `json:"file"`
+	Symbol    string `json:"symbol"`
+	Receiver  string `json:"receiver,omitempty"`
+	Signature string `json:"signature,omitempty"`
+	StartLine int    `json:"startLine"`
+	EndLine   int    `json:"endLine"`
+	HitLines  []int  `json:"hitLines"`
+	Truncated bool   `json:"truncated,omitempty"`
+	Text      string `json:"text"`
+	fileIdx   int
+}
+
+func (e grepFnEntry) ToJSON() map[string]any {
+	m := map[string]any{
+		"found":     e.Found,
+		"file":      e.File,
+		"symbol":    e.Symbol,
+		"startLine": e.StartLine,
+		"endLine":   e.EndLine,
+		"hitLines":  e.HitLines,
+		"text":      e.Text,
+	}
+	if e.Receiver != "" {
+		m["receiver"] = e.Receiver
+	}
+	if e.Signature != "" {
+		m["signature"] = e.Signature
+	}
+	if e.Truncated {
+		m["truncated"] = true
+	}
+	return m
+}
+
+type symHit struct {
+	File      string `json:"file"`
+	Name      string `json:"name"`
+	Kind      string `json:"kind"`
+	Receiver  string `json:"receiver,omitempty"`
+	Signature string `json:"signature,omitempty"`
+	Line      int    `json:"line"`
+	EndLine   int    `json:"endLine"`
+	Truncated bool   `json:"truncated,omitempty"`
+	Text      string `json:"text,omitempty"`
+}
+
+func (h symHit) ToJSON() map[string]any {
+	m := map[string]any{
+		"file":    h.File,
+		"name":    h.Name,
+		"kind":    h.Kind,
+		"line":    h.Line,
+		"endLine": h.EndLine,
+	}
+	if h.Receiver != "" {
+		m["receiver"] = h.Receiver
+	}
+	if h.Signature != "" {
+		m["signature"] = h.Signature
+	}
+	if h.Truncated {
+		m["truncated"] = true
+	}
+	if h.Text != "" {
+		m["text"] = h.Text
+	}
+	return m
+}
+
 func fsGrepFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	const sig = "fs.grepFn(regex, globOrOpts?, optsOrMaxFns?)"
 	if len(call.Arguments) < 1 {
 		panic(vm.NewTypeError(sig + " requires a string or RegExp as argument 1"))
 	}
 	rawPattern, re := parseRegexArg(vm, call.Arguments[0], sig)
-	matcher := newGrepMatcher(re)
 	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 8, "maxFns", "max")
 	opts.maxCount = min(opts.maxCount, 30)
+	rawPattern, re = applyRegexOptFlags(vm, rawPattern, re, opts.ignoreCase, opts.flags, sig)
+	matcher := newGrepMatcher(re)
 
 	opts.globPat = sb.expandSearchDirGlob(opts.globPat)
 	entries, _, err := sb.walkEntries(opts.globPat, 2000, opts.ignore)
@@ -133,19 +205,6 @@ func fsGrepFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 	}
 	checkSwappedGrepArgs(vm, sb, opts, entries, rawPattern, "fs.grepFn", sig)
 
-	type grepFnEntry struct {
-		Found     bool   `json:"found"`
-		File      string `json:"file"`
-		Symbol    string `json:"symbol"`
-		Receiver  string `json:"receiver,omitempty"`
-		Signature string `json:"signature,omitempty"`
-		StartLine int    `json:"startLine"`
-		EndLine   int    `json:"endLine"`
-		HitLines  []int  `json:"hitLines"`
-		Truncated bool   `json:"truncated,omitempty"`
-		Text      string `json:"text"`
-		fileIdx   int
-	}
 	type grepFnKey struct {
 		startLine int
 		endLine   int
@@ -263,17 +322,6 @@ func fsFindSymbol(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Va
 		panic(vm.NewGoError(err))
 	}
 
-	type symHit struct {
-		File      string `json:"file"`
-		Name      string `json:"name"`
-		Kind      string `json:"kind"`
-		Receiver  string `json:"receiver,omitempty"`
-		Signature string `json:"signature,omitempty"`
-		Line      int    `json:"line"`
-		EndLine   int    `json:"endLine"`
-		Truncated bool   `json:"truncated,omitempty"`
-		Text      string `json:"text,omitempty"`
-	}
 	perFile := make([][]symHit, len(entries))
 	if _, err := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
 		if !bytes.Contains(data, baseBytes) {
