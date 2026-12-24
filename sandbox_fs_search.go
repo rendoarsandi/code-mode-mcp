@@ -75,9 +75,7 @@ func fsGrep(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	if len(call.Arguments) < 1 {
 		panic(vm.NewTypeError(sig + " requires a string or RegExp as argument 1"))
 	}
-	rawPattern, re := parseRegexArg(vm, call.Arguments[0], sig)
-	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 200, "maxHits", "max")
-	rawPattern, re = applyRegexOptFlags(vm, rawPattern, re, opts.ignoreCase, opts.flags, sig)
+	rawPattern, re, opts := parseSearchRegexAndOpts(vm, sb.ctx, call.Arguments, sig, "", 200, "maxHits", "max")
 	matcher := newGrepMatcher(re)
 
 	opts.globPat = sb.expandSearchDirGlob(opts.globPat)
@@ -192,10 +190,8 @@ func fsGrepFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 	if len(call.Arguments) < 1 {
 		panic(vm.NewTypeError(sig + " requires a string or RegExp as argument 1"))
 	}
-	rawPattern, re := parseRegexArg(vm, call.Arguments[0], sig)
-	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 8, "maxFns", "max")
+	rawPattern, re, opts := parseSearchRegexAndOpts(vm, sb.ctx, call.Arguments, sig, "", 8, "maxFns", "max")
 	opts.maxCount = min(opts.maxCount, 30)
-	rawPattern, re = applyRegexOptFlags(vm, rawPattern, re, opts.ignoreCase, opts.flags, sig)
 	matcher := newGrepMatcher(re)
 
 	opts.globPat = sb.expandSearchDirGlob(opts.globPat)

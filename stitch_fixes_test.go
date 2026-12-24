@@ -26,6 +26,13 @@ func TestGrepFnAndZipGrepRegexFlags(t *testing.T) {
 	if _, err := w.Write([]byte("Hello AlphaHelper World\n")); err != nil {
 		t.Fatal(err)
 	}
+	wb, err := zw.Create("blob.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wb.Write([]byte("prefix\x00BETA_TOKEN\n")); err != nil {
+		t.Fatal(err)
+	}
 	if err := zw.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -43,6 +50,8 @@ func TestGrepFnAndZipGrepRegexFlags(t *testing.T) {
 			"  zgNone: zip.grep('arc.zip', 'alphahelper').length,\n" +
 			"  zgIC: zip.grep('arc.zip', 'alphahelper', { ignoreCase: true }).length,\n" +
 			"  zgFlag: zip.grep('arc.zip', 'alphahelper', { flags: 'i' }).length,\n" +
+			"  zgBinSkip: zip.grep('arc.zip', 'beta_token', { ignoreCase: true }).length,\n" +
+			"  zgBinInc: zip.grep('arc.zip', 'beta_token', { ignoreCase: true, includeBinary: true }).length,\n" +
 			"})",
 	})
 	if res.Error != "" {
@@ -50,8 +59,18 @@ func TestGrepFnAndZipGrepRegexFlags(t *testing.T) {
 	}
 	m := res.Result.(map[string]any)
 	if m["gfNone"] != int64(0) || m["gfIC"] != int64(1) || m["gfFlag"] != int64(1) ||
-		m["zgNone"] != int64(0) || m["zgIC"] != int64(1) || m["zgFlag"] != int64(1) {
+		m["zgNone"] != int64(0) || m["zgIC"] != int64(1) || m["zgFlag"] != int64(1) ||
+		m["zgBinSkip"] != int64(0) || m["zgBinInc"] != int64(1) {
 		t.Fatalf("unexpected grep flags results: %#v", m)
+	}
+
+	swapRes := runCodeExec(ExecRequest{
+		Cwd:      dir,
+		ReadOnly: true,
+		Code:     `fs.grepFn("sample.go", "AlphaHelper")`,
+	})
+	if !strings.Contains(swapRes.Error, "arguments look swapped") {
+		t.Fatalf("expected swapped-arg error for fs.grepFn, got: %q", swapRes.Error)
 	}
 }
 
@@ -65,12 +84,20 @@ func TestParseRegexArgErrorLabels(t *testing.T) {
 		code       string
 		wantSubstr string
 	}{
-		{"zip.grep pattern", true, "zip.grep('a.zip', 123)", "pattern must be a string or RegExp"},
-		{"fs.grepMany item", true, "fs.grepMany([123], '*.go')", "item 0 must be a string or RegExp"},
-		{"fs.grepMany object pattern", true, "fs.grepMany([{ pattern: 123 }], '*.go')", "item 0 pattern must be a string or RegExp"},
-		{"sh.run grep", false, "sh.run('echo hi', { grep: 123 })", "grep option must be a string or RegExp"},
-		{"sh.check filter option", false, "sh.check('echo hi', { filter: 123 })", "filter option must be a string or RegExp"},
-		{"sh.check filter arg", false, "sh.check('echo hi', 123)", "filter argument must be a string or RegExp"},
+		{"zip.grep pattern number", true, "zip.grep('a.zip', 123)", "pattern must be a string or RegExp"},
+		{"zip.grep pattern undefined", true, "zip.grep('a.zip', undefined)", "requires a string or RegExp as pattern"},
+		{"zip.grep pattern null", true, "zip.grep('a.zip', null)", "requires a string or RegExp as pattern"},
+		{"zip.grep pattern object", true, "zip.grep('a.zip', {})", "pattern must be a string or RegExp"},
+		{"fs.grepMany item number", true, "fs.grepMany([123], '*.go')", "item 0 must be a string or RegExp"},
+		{"fs.grepMany object pattern number", true, "fs.grepMany([{ pattern: 123 }], '*.go')", "item 0 pattern must be a string or RegExp"},
+		{"fs.grepMany object pattern undefined", true, "fs.grepMany([{ pattern: undefined }], '*.go')", "item 0 missing pattern"},
+		{"fs.grepMany object pattern null", true, "fs.grepMany([{ pattern: null }], '*.go')", "item 0 missing pattern"},
+		{"fs.grepMany object pattern object", true, "fs.grepMany([{ pattern: {} }], '*.go')", "item 0 pattern must be a string or RegExp"},
+		{"sh.run grep number", false, "sh.run('echo hi', { grep: 123 })", "grep option must be a string or RegExp"},
+		{"sh.run grep object", false, "sh.run('echo hi', { grep: {} })", "grep option must be a string or RegExp"},
+		{"sh.check filter option number", false, "sh.check('echo hi', { filter: 123 })", "filter option must be a string or RegExp"},
+		{"sh.check filter option object", false, "sh.check('echo hi', { filter: {} })", "filter option must be a string or RegExp"},
+		{"sh.check filter arg number", false, "sh.check('echo hi', 123)", "filter argument must be a string or RegExp"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

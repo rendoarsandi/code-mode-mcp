@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"sync/atomic"
 
@@ -165,6 +166,23 @@ func parseSearchCallOpts(vm *goja.Runtime, ctx context.Context, args []goja.Valu
 		applySearchThirdArg(vm, ctx, args[2], sig, maxKeys, &res)
 	}
 	return res
+}
+
+func parseSearchRegexAndOpts(vm *goja.Runtime, ctx context.Context, args []goja.Value, sig, regexLabel string, defaultMax int, maxKeys ...string) (string, *regexp.Regexp, searchCallOpts) {
+	var arg0 goja.Value
+	if len(args) > 0 {
+		arg0 = args[0]
+	}
+	var rawPattern string
+	var re *regexp.Regexp
+	if regexLabel == "" {
+		rawPattern, re = parseRegexArg(vm, arg0, sig)
+	} else {
+		rawPattern, re = parseRegexArgWithLabel(vm, arg0, sig, regexLabel)
+	}
+	opts := parseSearchCallOpts(vm, ctx, args, sig, defaultMax, maxKeys...)
+	rawPattern, re = applyRegexOptFlags(vm, rawPattern, re, opts.ignoreCase, opts.flags, sig)
+	return rawPattern, re, opts
 }
 
 func (sb *sandbox) readEntryForScan(entry walkedFile, scratch []byte, skippedLarge *atomic.Int64) ([]byte, []byte, bool, error) {
