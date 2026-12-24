@@ -40,6 +40,17 @@ func (s *sandbox) openDirReadOnly(abs string) (*os.File, error) {
 	return safepath.OpenDirReadOnlyContained(realRoot, abs)
 }
 
+func (s *sandbox) lstatPath(abs string) (os.FileInfo, error) {
+	if s.pinnedRoot != nil {
+		return s.pinnedRoot.Lstat(abs)
+	}
+	realRoot, err := s.canonicalRoot()
+	if err != nil {
+		return nil, err
+	}
+	return safepath.LstatContained(realRoot, abs)
+}
+
 func (s *sandbox) readDiskFileBoundedInto(abs string, dst []byte, maxFileBytes int64) ([]byte, error) {
 	f, info, err := s.openRegularFileReadOnly(abs)
 	if err != nil {

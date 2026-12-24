@@ -49,7 +49,7 @@ func flattenSearchResults[T any](perFile [][]T, maxCount int) ([]T, bool) {
 func checkSwappedGrepArgs(vm *goja.Runtime, sb *sandbox, opts searchCallOpts, entries []walkedFile, rawPattern, fnName, sig string) {
 	if opts.hasGlobArg && len(entries) == 0 {
 		if abs0, _, rerr := sb.resolvePath(rawPattern); rerr == nil {
-			if _, serr := os.Stat(abs0); serr == nil {
+			if info, serr := sb.lstatPath(abs0); serr == nil && info.Mode()&os.ModeSymlink == 0 {
 				panic(vm.NewTypeError(fmt.Sprintf("%s: globPattern %q matched 0 files, while first arg %q is an existing path — arguments look swapped; signature is %s", fnName, opts.globPat, rawPattern, sig)))
 			}
 		}

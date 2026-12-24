@@ -8,11 +8,13 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"code-mode-mcp/internal/safepath"
+	"github.com/dop251/goja"
 )
 
 func TestRunCodeExecWorkspaceContainment(t *testing.T) {
@@ -1362,6 +1364,147 @@ func TestPinnedRootReadWalkZipContainment(t *testing.T) {
 	})
 	if subCount == 0 {
 		t.Fatalf("streamWalkDirEntries(sub) yielded no entries")
+	}
+}
+
+func TestFsStatAndSwappedGrepArgsPinnedRootContainment(t *testing.T) {
+	base := t.TempDir()
+	ws := filepath.Join(base, "ws")
+	outside := filepath.Join(base, "outside")
+	for _, d := range []string{filepath.Join(ws, "sub"), outside} {
+		mustMkdirAll(t, d)
+	}
+	mustWriteFile(t, filepath.Join(ws, "sub", "real.txt"), "hello\nworld\n")
+	mustSymlink(t, filepath.Join(ws, "sub", "real.txt"), filepath.Join(ws, "sub", "in_ws_link.txt"))
+	mustWriteFile(t, filepath.Join(outside, "secret.txt"), "TOP_SECRET_HOST_DATA\n")
+
+	realWS, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Valid workspace paths (file, dir, ".", in-workspace symlink) continue working.
+	res := runCodeExec(ExecRequest{
+		Cwd:      realWS,
+		ReadOnly: true,
+		Code: `({
+			root: fs.stat("."),
+			dir: fs.stat("sub"),
+			file: fs.stat("sub/real.txt"),
+			link: fs.stat("sub/in_ws_link.txt"),
+			missing: fs.stat("sub/nope.txt"),
+		})`,
+	})
+	if res.Error != "" {
+		t.Fatalf("fs.stat valid paths error: %s", res.Error)
+	}
+	m, ok := res.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected result type %T", res.Result)
+	}
+	for _, tc := range []struct {
+		key    string
+		exists bool
+		isDir  bool
+	}{
+		{"root", true, true},
+		{"dir", true, true},
+		{"file", true, false},
+		{"link", true, false},
+		{"missing", false, false},
+	} {
+		st, _ := m[tc.key].(map[string]any)
+		if gotExists, _ := st["exists"].(bool); gotExists != tc.exists {
+			t.Fatalf("stat[%s].exists = %v, want %v (full=%v)", tc.key, gotExists, tc.exists, st)
+		}
+		if tc.exists {
+			if gotDir, _ := st["isDir"].(bool); gotDir != tc.isDir {
+				t.Fatalf("stat[%s].isDir = %v, want %v (full=%v)", tc.key, gotDir, tc.isDir, st)
+			}
+		}
+	}
+
+	// 2. Simulate concurrent symlink swap after resolvePath: pinnedRoot must reject
+	// both ancestor symlink swaps and leaf symlink swaps in lstatPath / fsStat / checkSwappedGrepArgs.
+	escapeDir := filepath.Join(realWS, "escape_dir")
+	mustSymlink(t, outside, escapeDir)
+	leafLink := filepath.Join(realWS, "sub", "leaf_escape.txt")
+	mustSymlink(t, filepath.Join(outside, "secret.txt"), leafLink)
+
+	pinned, err := safepath.OpenRoot(realWS)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer pinned.Close()
+
+	sb := &sandbox{
+		ctx:        context.Background(),
+		root:       realWS,
+		realRoot:   realWS,
+		pinnedRoot: pinned,
+		readOnly:   true,
+		staged:     make(map[string][]byte),
+		ledger:     newExecLedger(),
+	}
+	defer sb.closeZipCache()
+
+	// Ancestor symlink swap must error in lstatPath.
+	if info, err := sb.lstatPath(filepath.Join(escapeDir, "secret.txt")); err == nil {
+		t.Fatalf("lstatPath through ancestor symlink unexpectedly succeeded: %+v", info)
+	}
+	// Leaf symlink swap returns ModeSymlink (never follows to outside target).
+	if info, err := sb.lstatPath(leafLink); err == nil && info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("lstatPath on leaf symlink followed target: mode=%v", info.Mode())
+	}
+
+	// Verify checkSwappedGrepArgs still catches valid swapped args in workspace.
+	swapRes := runCodeExec(ExecRequest{
+		Cwd:      realWS,
+		ReadOnly: true,
+		Code:     `fs.grep("sub/real.txt", "NONEXISTENT_GLOB_PATTERN")`,
+	})
+	if swapRes.Error == "" || !strings.Contains(swapRes.Error, "arguments look swapped") {
+		t.Fatalf("expected swapped-args TypeError for valid workspace file, got err=%q res=%v", swapRes.Error, swapRes.Result)
+	}
+
+	if runtime.GOOS != "linux" {
+		return
+	}
+
+	// Simulate workspace root path replaced on disk after pinnedRoot was opened:
+	// fs.stat and checkSwappedGrepArgs must NOT observe outside files via path-based os.Stat.
+	wsMoved := filepath.Join(base, "ws_moved")
+	if err := os.Rename(realWS, wsMoved); err != nil {
+		t.Fatalf("rename ws: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Remove(realWS)
+		_ = os.Rename(wsMoved, realWS)
+	})
+	mustSymlink(t, outside, realWS)
+
+	// Path-based os.Stat(filepath.Join(realWS, "secret.txt")) would succeed on the
+	// swapped symlink, but sb.lstatPath stays pinned to the original workspace FD.
+	swappedSecret := filepath.Join(realWS, "secret.txt")
+	if _, err := os.Stat(swappedSecret); err != nil {
+		t.Fatalf("precondition failed: path-based os.Stat(%q) err=%v", swappedSecret, err)
+	}
+	if info, err := sb.lstatPath(swappedSecret); err == nil {
+		t.Fatalf("sb.lstatPath(%q) leaked swapped external file: %+v", swappedSecret, info)
+	}
+	// checkSwappedGrepArgs must not panic (must not report swapped external file as existing).
+	vm := goja.New()
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("checkSwappedGrepArgs leaked external file via swapped root: %v", r)
+			}
+		}()
+		checkSwappedGrepArgs(vm, sb, searchCallOpts{globPat: "NO_MATCH", hasGlobArg: true}, nil, "secret.txt", "fs.grep", "fs.grep(regex, glob?)")
+	}()
+	// Original workspace file is still visible via pinnedRoot even though realWS on disk was swapped.
+	if info, err := sb.lstatPath(filepath.Join(realWS, "sub", "real.txt")); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("sb.lstatPath(original file) = (%v, %v), want regular file", info, err)
 	}
 }
 

@@ -76,6 +76,17 @@ func OpenDirReadOnlyContained(rootDir, targetAbs string) (*os.File, error) {
 	return root.OpenDirReadOnly(targetAbs)
 }
 
+// LstatContained opens rootDir via OpenRoot, stats targetAbs relative to the
+// root without following symlinks, and closes the root.
+func LstatContained(rootDir, targetAbs string) (os.FileInfo, error) {
+	root, err := OpenRoot(rootDir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	return root.Lstat(targetAbs)
+}
+
 func containedRelPath(rootDir, cleanTarget string) (string, error) {
 	rel, ok := RelWithinRoot(rootDir, cleanTarget)
 	if !ok {

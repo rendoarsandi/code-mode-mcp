@@ -64,7 +64,7 @@ func (s *sandbox) expandSearchDirGlob(pattern string) string {
 	if clean == "." {
 		return "**/*"
 	}
-	if _, isDir := narrowWalkRoot(realRoot, clean, compiledGlobSet{}); isDir {
+	if _, isDir := s.narrowWalkRoot(realRoot, clean, compiledGlobSet{}); isDir {
 		return clean + "/**/*"
 	}
 	return pattern
