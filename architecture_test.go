@@ -975,4 +975,67 @@ func TestDryRunDisablesShellExecution(t *testing.T) {
 		})
 	}
 }
+func TestCheckFailureSummaryPrioritizesTestFailureAnchors(t *testing.T) {
+	dir := t.TempDir()
+	// Earlier passing test logs PANIC:/ERROR, while the real failure is --- FAIL: later.
+	res := runCodeExec(ExecRequest{
+		Cwd: dir,
+		Code: `sh.check("printf 'PANIC: runtime worker failed\\nERROR benign log\\n--- FAIL: TestRealFailure (0.01s)\\n    file_test.go:42: boom\\nFAIL\\nFAIL\\tpkg/cmd\\t1.2s\\n'; exit 1");`,
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected error: %s", res.Error)
+	}
+	if len(res.FailedChecks) != 1 {
+		t.Fatalf("expected 1 failed check, got: %+v", res.FailedChecks)
+	}
+	if !strings.Contains(res.FailedChecks[0], "--- FAIL: TestRealFailure (0.01s)") {
+		t.Fatalf("expected failed check summary to prioritize '--- FAIL:', got: %q", res.FailedChecks[0])
+	}
+
+	// When Matches is filled before the failure line, Tail package-level FAIL still beats incidental PANIC.
+	c := checkResult{
+		Matches: []string{"PANIC: expected panic recovery test", "ERROR benign"},
+		Tail:    []string{"FAIL", "FAIL\tMarket-bot/cmd/realbot\t22.5s"},
+	}
+	if got := c.failureSummary(); got != "FAIL\tMarket-bot/cmd/realbot\t22.5s" {
+		t.Fatalf("expected tail package FAIL summary, got: %q", got)
+	}
+}
+
+func TestShellResultOutAliasIsNonEnumerable(t *testing.T) {
+	dir := t.TempDir()
+	res := runCodeExec(ExecRequest{
+		Cwd: dir,
+		Code: `
+			var c = sh.check("printf 'hello-out\\n'; printf 'hello-err\\n' >&2");
+			var r = sh.run("printf 'run-out\\n'");
+			({
+				checkOutEq: c.out === c.output,
+				checkOut: c.out,
+				checkKeys: Object.keys(c),
+				checkHasOutInJSON: JSON.stringify(c).indexOf('"out"') >= 0,
+				runOutEq: r.out === r.output,
+				runOut: r.out,
+				runHasOutInJSON: JSON.stringify(r).indexOf('"out"') >= 0,
+			});
+		`,
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected error: %s", res.Error)
+	}
+	m := res.Result.(map[string]any)
+	if m["checkOutEq"] != true || !strings.Contains(m["checkOut"].(string), "hello-out") || !strings.Contains(m["checkOut"].(string), "hello-err") {
+		t.Fatalf("unexpected sh.check .out behavior: %+v", m)
+	}
+	if m["checkHasOutInJSON"] != false {
+		t.Fatalf("sh.check .out must stay non-enumerable in JSON.stringify: %+v", m)
+	}
+	if m["runOutEq"] != true || !strings.Contains(m["runOut"].(string), "run-out") {
+		t.Fatalf("unexpected sh.run .out behavior: %+v", m)
+	}
+	if m["runHasOutInJSON"] != false {
+		t.Fatalf("sh.run .out must stay non-enumerable in JSON.stringify: %+v", m)
+	}
+}
+
 

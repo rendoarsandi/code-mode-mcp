@@ -238,13 +238,15 @@ func attachNonEnumerableShellStreams(vm *goja.Runtime, obj *goja.Object, stdout,
 	_ = obj.DefineDataProperty("stderr", vm.ToValue(stderr), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
 	var combined string
 	var computed bool
-	_ = obj.DefineAccessorProperty("output", vm.ToValue(func(goja.FunctionCall) goja.Value {
+	outputGetter := vm.ToValue(func(goja.FunctionCall) goja.Value {
 		if !computed {
 			combined = combineStdoutStderr(stdout, stderr)
 			computed = true
 		}
 		return vm.ToValue(combined)
-	}), nil, goja.FLAG_FALSE, goja.FLAG_FALSE)
+	})
+	_ = obj.DefineAccessorProperty("output", outputGetter, nil, goja.FLAG_FALSE, goja.FLAG_FALSE)
+	_ = obj.DefineAccessorProperty("out", outputGetter, nil, goja.FLAG_FALSE, goja.FLAG_FALSE)
 }
 
 func makeCheckResultObject(vm *goja.Runtime, c checkResult, durationMs int64, cmdStr, stdout, stderr string) *goja.Object {
@@ -284,12 +286,54 @@ func makeDetachedCheckResultObject(vm *goja.Runtime, jobID int) *goja.Object {
 	return obj
 }
 
+func failureSummaryAnchorTier(trimmed string) int {
+	if trimmed == "" {
+		return 0
+	}
+	// Tier 2 (highest): specific test-case or explicit failure banner.
+	if strings.HasPrefix(trimmed, "--- FAIL:") ||
+		strings.HasPrefix(trimmed, "FAIL:") ||
+		strings.HasPrefix(trimmed, "not ok ") ||
+		strings.HasPrefix(trimmed, "FAILED ") ||
+		strings.HasSuffix(trimmed, " ... FAILED") ||
+		strings.HasPrefix(trimmed, "✗ ") ||
+		strings.HasPrefix(trimmed, "✘ ") ||
+		strings.HasPrefix(trimmed, "✖ ") ||
+		strings.HasPrefix(trimmed, "× ") {
+		return 2
+	}
+	// Tier 1: package/file-level failure line (e.g. "FAIL\tpkg/foo" or "FAIL src/a.test.ts"),
+	// excluding bare "FAIL".
+	if (strings.HasPrefix(trimmed, "FAIL\t") || strings.HasPrefix(trimmed, "FAIL ")) && len(trimmed) > 5 {
+		return 1
+	}
+	return 0
+}
+
 func (c checkResult) failureSummary() string {
 	var msg string
-	if len(c.Matches) > 0 {
-		msg = strings.TrimSpace(c.Matches[0])
-	} else if len(c.Tail) > 0 {
-		msg = strings.TrimSpace(c.Tail[len(c.Tail)-1])
+	bestTier := 0
+	for _, list := range [][]string{c.Matches, c.Tail} {
+		for _, raw := range list {
+			trimmed := strings.TrimSpace(raw)
+			if tier := failureSummaryAnchorTier(trimmed); tier > bestTier {
+				bestTier = tier
+				msg = trimmed
+				if bestTier == 2 {
+					break
+				}
+			}
+		}
+		if bestTier == 2 {
+			break
+		}
+	}
+	if msg == "" {
+		if len(c.Matches) > 0 {
+			msg = strings.TrimSpace(c.Matches[0])
+		} else if len(c.Tail) > 0 {
+			msg = strings.TrimSpace(c.Tail[len(c.Tail)-1])
+		}
 	}
 	if len(msg) > 140 {
 		msg = msg[:140] + "..."
@@ -598,6 +642,7 @@ func makeShellResultObject(vm *goja.Runtime, code int, stdout, stderr string, ti
 	_ = obj.Set("timedOut", timedOut)
 	_ = obj.Set("durationMs", durationMs)
 	_ = obj.Set("output", combined)
+	_ = obj.DefineDataProperty("out", vm.ToValue(combined), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
 
 	// Attach helper methods on the prototype so Export() / json.Marshal sees only clean data fields.
 	proto := vm.NewObject()
