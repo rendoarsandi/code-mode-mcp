@@ -1104,21 +1104,27 @@ func buildJobTail(stdout, stderr *cappedSyncBuffer) string {
 }
 
 type bgJob struct {
-	id        int
-	cmd       string
-	startedAt time.Time
-	doneAt    time.Time
-	done      chan struct{}
-	cmdProc   *exec.Cmd
-	cancel    context.CancelFunc
-	stdout    *cappedSyncBuffer
-	stderr    *cappedSyncBuffer
+	id            int
+	sessionID     string
+	canonicalRoot string
+	cmd           string
+	startedAt     time.Time
+	doneAt        time.Time
+	done          chan struct{}
+	cmdProc       *exec.Cmd
+	cancel        context.CancelFunc
+	stdout        *cappedSyncBuffer
+	stderr        *cappedSyncBuffer
 
 	mu                 sync.Mutex
 	running            bool
 	code               int
 	finalSummary       JobSummary
 	finalSummaryCached bool
+}
+
+func (j *bgJob) ownedBy(sessionID, canonicalRoot string) bool {
+	return j.sessionID == sessionID && j.canonicalRoot == canonicalRoot
 }
 
 func (j *bgJob) summary(includeTail bool) JobSummary {
@@ -1236,7 +1242,7 @@ func (m *jobManager) pruneFinishedLocked() {
 	}
 }
 
-func (m *jobManager) Spawn(cwd, command, stdinStr string) (*bgJob, error) {
+func (m *jobManager) Spawn(sessionID, canonicalRoot, command, stdinStr string) (*bgJob, error) {
 	// Phase 1: reserve a concurrency slot and allocate a job ID under m.mu.
 	m.mu.Lock()
 	if len(m.running)+int(m.starting.Load()) >= maxConcurrentJobs {
@@ -1252,7 +1258,7 @@ func (m *jobManager) Spawn(cwd, command, stdinStr string) (*bgJob, error) {
 	// Phase 2: construct and start the child process without holding m.mu.
 	ctx, cancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(ctx, "sh", "-c", command)
-	cmd.Dir = cwd
+	cmd.Dir = canonicalRoot
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if stdinStr != "" {
 		cmd.Stdin = strings.NewReader(stdinStr)
@@ -1274,15 +1280,17 @@ func (m *jobManager) Spawn(cwd, command, stdinStr string) (*bgJob, error) {
 	}
 	m.pruneFinishedLocked()
 	job := &bgJob{
-		id:        id,
-		cmd:       command,
-		startedAt: time.Now(),
-		done:      make(chan struct{}),
-		cmdProc:   cmd,
-		cancel:    cancel,
-		stdout:    outBuf,
-		stderr:    errBuf,
-		running:   true,
+		id:            id,
+		sessionID:     sessionID,
+		canonicalRoot: canonicalRoot,
+		cmd:           command,
+		startedAt:     time.Now(),
+		done:          make(chan struct{}),
+		cmdProc:       cmd,
+		cancel:        cancel,
+		stdout:        outBuf,
+		stderr:        errBuf,
+		running:       true,
 	}
 	m.registerJobLocked(job)
 	m.starting.Add(-1)
@@ -1307,11 +1315,13 @@ func (m *jobManager) Spawn(cwd, command, stdinStr string) (*bgJob, error) {
 	return job, nil
 }
 
-func (m *jobManager) List() []JobSummary {
+func (m *jobManager) List(sessionID, canonicalRoot string) []JobSummary {
 	m.mu.Lock()
 	jobs := make([]*bgJob, 0, len(m.jobs))
 	for _, j := range m.jobs {
-		jobs = append(jobs, j)
+		if j.ownedBy(sessionID, canonicalRoot) {
+			jobs = append(jobs, j)
+		}
 	}
 	m.mu.Unlock()
 
@@ -1328,7 +1338,7 @@ func (m *jobManager) List() []JobSummary {
 	return out
 }
 
-func (m *jobManager) RunningSummaries() []JobSummary {
+func (m *jobManager) RunningSummaries(sessionID, canonicalRoot string) []JobSummary {
 	if m == nil || m.runningCount.Load() == 0 {
 		return nil
 	}
@@ -1337,11 +1347,16 @@ func (m *jobManager) RunningSummaries() []JobSummary {
 		m.mu.Unlock()
 		return nil
 	}
-	jobs := make([]*bgJob, 0, len(m.running))
+	var jobs []*bgJob
 	for _, j := range m.running {
-		jobs = append(jobs, j)
+		if j.ownedBy(sessionID, canonicalRoot) {
+			jobs = append(jobs, j)
+		}
 	}
 	m.mu.Unlock()
+	if len(jobs) == 0 {
+		return nil
+	}
 
 	running := make([]JobSummary, 0, len(jobs))
 	for _, j := range jobs {
@@ -1361,11 +1376,11 @@ func (m *jobManager) RunningSummaries() []JobSummary {
 	return running
 }
 
-func (m *jobManager) Wait(ctx context.Context, id int, waitMs int) (map[string]any, error) {
+func (m *jobManager) Wait(ctx context.Context, sessionID, canonicalRoot string, id int, waitMs int) (map[string]any, error) {
 	m.mu.Lock()
 	job, ok := m.jobs[id]
 	m.mu.Unlock()
-	if !ok {
+	if !ok || !job.ownedBy(sessionID, canonicalRoot) {
 		return nil, fmt.Errorf("unknown job id %d", id)
 	}
 	waitMs = max(waitMs, 0)
@@ -1399,11 +1414,11 @@ func (m *jobManager) Wait(ctx context.Context, id int, waitMs int) (map[string]a
 	}, nil
 }
 
-func (m *jobManager) Kill(id int) (map[string]any, error) {
+func (m *jobManager) Kill(sessionID, canonicalRoot string, id int) (map[string]any, error) {
 	m.mu.Lock()
 	job, ok := m.jobs[id]
 	m.mu.Unlock()
-	if !ok {
+	if !ok || !job.ownedBy(sessionID, canonicalRoot) {
 		return nil, fmt.Errorf("unknown job id %d", id)
 	}
 	job.mu.Lock()
@@ -1440,8 +1455,8 @@ func (m *jobManager) Remove(id int) {
 }
 
 // RunWithDetach runs command and detaches into globalJobs if still running after detachAfterMs.
-func (m *jobManager) RunWithDetach(ctx context.Context, cwd, command, stdinStr string, detachAfterMs int) (detached bool, job *bgJob, code int, stdout, stderr string, timedOut bool, err error) {
-	job, err = m.Spawn(cwd, command, stdinStr)
+func (m *jobManager) RunWithDetach(ctx context.Context, sessionID, canonicalRoot, command, stdinStr string, detachAfterMs int) (detached bool, job *bgJob, code int, stdout, stderr string, timedOut bool, err error) {
+	job, err = m.Spawn(sessionID, canonicalRoot, command, stdinStr)
 	if err != nil {
 		return false, nil, -1, "", "", false, err
 	}
@@ -1460,7 +1475,7 @@ func (m *jobManager) RunWithDetach(ctx context.Context, cwd, command, stdinStr s
 	case <-timer.C:
 		return true, job, 0, job.stdout.String(), job.stderr.String(), false, nil
 	case <-ctx.Done():
-		_, _ = m.Kill(job.id)
+		_, _ = m.Kill(sessionID, canonicalRoot, job.id)
 		outStr := job.stdout.String()
 		errStr := job.stderr.String()
 		m.Remove(job.id)

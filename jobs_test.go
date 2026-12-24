@@ -165,13 +165,13 @@ func TestBuildJobTailEquivalence(t *testing.T) {
 func TestJobManagerRunningSummaries(t *testing.T) {
 	// 1. Empty manager returns nil slice.
 	m := newJobManager()
-	if got := m.RunningSummaries(); got != nil {
+	if got := m.RunningSummaries("", ""); got != nil {
 		t.Fatalf("expected nil for empty manager, got %#v", got)
 	}
 
 	// 2. Manager with only finished jobs returns nil slice.
 	mFinished := makeFinishedJobManagerWith4MiBJobs(4)
-	if got := mFinished.RunningSummaries(); got != nil {
+	if got := mFinished.RunningSummaries("", ""); got != nil {
 		t.Fatalf("expected nil when all jobs finished, got %#v", got)
 	}
 
@@ -205,7 +205,7 @@ func TestJobManagerRunningSummaries(t *testing.T) {
 	addJob(7, false, "cmd-7", "", "err7")
 	addJob(5, true, "cmd-5", "", "warn5\n")
 
-	got := m.RunningSummaries()
+	got := m.RunningSummaries("", "")
 	if len(got) != 3 {
 		t.Fatalf("expected 3 running summaries, got %d: %+v", len(got), got)
 	}
@@ -223,7 +223,7 @@ func TestJobManagerRunningSummaries(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for range 200 {
-			for _, s := range m.RunningSummaries() {
+			for _, s := range m.RunningSummaries("", "") {
 				if !s.Running {
 					t.Errorf("RunningSummaries returned non-running job: %+v", s)
 				}
@@ -236,7 +236,7 @@ func TestJobManagerRunningSummaries(t *testing.T) {
 		close(j.done)
 	}
 	wg.Wait()
-	if after := m.RunningSummaries(); after != nil {
+	if after := m.RunningSummaries("", ""); after != nil {
 		t.Fatalf("expected nil after all jobs completed, got %#v", after)
 	}
 }
@@ -245,11 +245,11 @@ func TestJobManagerListWaitKillAndFormatExecResult(t *testing.T) {
 	m := newJobManager()
 	dir := t.TempDir()
 
-	j1, err := m.Spawn(dir, "printf 'out1\\nout2\\n'; printf 'err1\\n' >&2", "")
+	j1, err := m.Spawn("", dir, "printf 'out1\\nout2\\n'; printf 'err1\\n' >&2", "")
 	if err != nil {
 		t.Fatalf("spawn j1: %v", err)
 	}
-	waitRes, err := m.Wait(context.Background(), j1.id, 3000)
+	waitRes, err := m.Wait(context.Background(), "", dir, j1.id, 3000)
 	if err != nil {
 		t.Fatalf("wait j1: %v", err)
 	}
@@ -260,13 +260,13 @@ func TestJobManagerListWaitKillAndFormatExecResult(t *testing.T) {
 		t.Fatalf("unexpected wait output streams: %+v", waitRes)
 	}
 
-	j2, err := m.Spawn(dir, "sleep 10", "")
+	j2, err := m.Spawn("", dir, "sleep 10", "")
 	if err != nil {
 		t.Fatalf("spawn j2: %v", err)
 	}
-	defer func() { _, _ = m.Kill(j2.id) }()
+	defer func() { _, _ = m.Kill("", dir, j2.id) }()
 
-	list := m.List()
+	list := m.List("", dir)
 	if len(list) != 2 || list[0].ID != j1.id || list[1].ID != j2.id {
 		t.Fatalf("unexpected List order/len: %+v", list)
 	}
@@ -278,7 +278,7 @@ func TestJobManagerListWaitKillAndFormatExecResult(t *testing.T) {
 		t.Fatalf("expected List[1] running: %+v", list[1])
 	}
 
-	running := m.RunningSummaries()
+	running := m.RunningSummaries("", dir)
 	if len(running) != 1 || running[0].ID != j2.id || !running[0].Running || running[0].Tail != "" {
 		t.Fatalf("unexpected RunningSummaries: %+v", running)
 	}
@@ -292,7 +292,7 @@ func TestJobManagerListWaitKillAndFormatExecResult(t *testing.T) {
 		t.Fatalf("formatExecResult missing %q:\n%s", wantSubstr, formatted)
 	}
 
-	killRes, err := m.Kill(j2.id)
+	killRes, err := m.Kill("", dir, j2.id)
 	if err != nil {
 		t.Fatalf("kill j2: %v", err)
 	}
@@ -307,7 +307,7 @@ func TestRetainedJobsAllocationRegression(t *testing.T) {
 	runSumRes := testing.Benchmark(func(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
-			if got := m.RunningSummaries(); got != nil {
+			if got := m.RunningSummaries("", ""); got != nil {
 				b.Fatalf("expected nil, got %d summaries", len(got))
 			}
 		}
@@ -319,7 +319,7 @@ func TestRetainedJobsAllocationRegression(t *testing.T) {
 	listRes := testing.Benchmark(func(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
-			got := m.List()
+			got := m.List("", "")
 			if len(got) != maxRetainedJobs {
 				b.Fatalf("expected %d summaries, got %d", maxRetainedJobs, len(got))
 			}
@@ -336,7 +336,7 @@ func BenchmarkRunningSummaries(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			_ = m.RunningSummaries()
+			_ = m.RunningSummaries("", "")
 		}
 	})
 	b.Run("32FinishedJobs4MiB", func(b *testing.B) {
@@ -344,7 +344,7 @@ func BenchmarkRunningSummaries(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			_ = m.RunningSummaries()
+			_ = m.RunningSummaries("", "")
 		}
 	})
 }
@@ -355,7 +355,7 @@ func BenchmarkJobManagerList(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			_ = m.List()
+			_ = m.List("", "")
 		}
 	})
 	b.Run("32FinishedJobs4MiB", func(b *testing.B) {
@@ -363,7 +363,7 @@ func BenchmarkJobManagerList(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			_ = m.List()
+			_ = m.List("", "")
 		}
 	})
 }
@@ -439,7 +439,7 @@ func BenchmarkHasRunningJobsContentionDuringSpawn(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		sem <- struct{}{}
-		job, err := m.Spawn(dir, "true", "")
+		job, err := m.Spawn("", dir, "true", "")
 		if err != nil {
 			<-sem
 			close(stopCh)
@@ -494,7 +494,7 @@ func BenchmarkSpawnParallelScaling(b *testing.B) {
 					go func(idx int) {
 						defer wg.Done()
 						<-start
-						jobs[idx], errs[idx] = m.Spawn(dir, "true", "")
+						jobs[idx], errs[idx] = m.Spawn("", dir, "true", "")
 					}(w)
 				}
 				b.StartTimer()
@@ -532,8 +532,8 @@ func TestJobManagerSpawnConcurrencyCap(t *testing.T) {
 					return
 				default:
 					_ = m.HasRunningJobs()
-					_ = m.RunningSummaries()
-					_ = m.List()
+					_ = m.RunningSummaries("", dir)
+					_ = m.List("", dir)
 				}
 			}
 		}()
@@ -550,7 +550,7 @@ func TestJobManagerSpawnConcurrencyCap(t *testing.T) {
 		go func(idx int) {
 			defer spawnWG.Done()
 			<-startCh
-			job, err := m.Spawn(dir, "sleep 10", "")
+			job, err := m.Spawn("", dir, "sleep 10", "")
 			results[idx] = result{job: job, err: err}
 		}(i)
 	}
@@ -563,7 +563,7 @@ func TestJobManagerSpawnConcurrencyCap(t *testing.T) {
 	var succeeded []*bgJob
 	defer func() {
 		for _, j := range succeeded {
-			_, _ = m.Kill(j.id)
+			_, _ = m.Kill("", dir, j.id)
 		}
 	}()
 
@@ -607,12 +607,12 @@ func TestJobManagerSpawnConcurrencyCap(t *testing.T) {
 	if !m.HasRunningJobs() {
 		t.Fatalf("expected HasRunningJobs() == true while %d jobs are running", maxConcurrentJobs)
 	}
-	if running := m.RunningSummaries(); len(running) != maxConcurrentJobs {
+	if running := m.RunningSummaries("", dir); len(running) != maxConcurrentJobs {
 		t.Fatalf("expected %d RunningSummaries, got %d", maxConcurrentJobs, len(running))
 	}
 
 	for _, j := range succeeded {
-		if _, err := m.Kill(j.id); err != nil {
+		if _, err := m.Kill("", dir, j.id); err != nil {
 			t.Fatalf("kill job %d: %v", j.id, err)
 		}
 	}
@@ -627,9 +627,9 @@ func TestJobManagerSpawnStartFailureReleasesSlot(t *testing.T) {
 	missingDir := filepath.Join(validDir, "does-not-exist")
 
 	// 1. Single failed Spawn releases m.starting and leaves m.jobs empty.
-	job, err := m.Spawn(missingDir, "true", "")
+	job, err := m.Spawn("", missingDir, "true", "")
 	if err == nil {
-		_, _ = m.Kill(job.id)
+		_, _ = m.Kill("", missingDir, job.id)
 		t.Fatalf("expected error for invalid cwd, got nil")
 	}
 	if !strings.Contains(err.Error(), "failed to start job:") {
@@ -649,10 +649,10 @@ func TestJobManagerSpawnStartFailureReleasesSlot(t *testing.T) {
 	if m.HasRunningJobs() {
 		t.Fatalf("expected HasRunningJobs() == false after failed start")
 	}
-	if got := m.List(); len(got) != 0 {
+	if got := m.List("", missingDir); len(got) != 0 {
 		t.Fatalf("expected empty List() after failed start, got %+v", got)
 	}
-	if got := m.RunningSummaries(); got != nil {
+	if got := m.RunningSummaries("", missingDir); got != nil {
 		t.Fatalf("expected nil RunningSummaries() after failed start, got %+v", got)
 	}
 
@@ -661,22 +661,22 @@ func TestJobManagerSpawnStartFailureReleasesSlot(t *testing.T) {
 	running := make([]*bgJob, 0, maxConcurrentJobs)
 	defer func() {
 		for _, j := range running {
-			_, _ = m.Kill(j.id)
+			_, _ = m.Kill("", validDir, j.id)
 		}
 	}()
 	for i := range maxConcurrentJobs - 1 {
-		j, err := m.Spawn(validDir, "sleep 10", "")
+		j, err := m.Spawn("", validDir, "sleep 10", "")
 		if err != nil {
 			t.Fatalf("spawn filler job %d: %v", i, err)
 		}
 		running = append(running, j)
 	}
 
-	if _, err := m.Spawn(missingDir, "true", ""); err == nil {
+	if _, err := m.Spawn("", missingDir, "true", ""); err == nil {
 		t.Fatalf("expected failed start for missingDir")
 	}
 
-	lastJob, err := m.Spawn(validDir, "sleep 10", "")
+	lastJob, err := m.Spawn("", validDir, "sleep 10", "")
 	if err != nil {
 		t.Fatalf("expected valid Spawn to succeed after failed start released slot, got: %v", err)
 	}
@@ -929,7 +929,7 @@ func TestJobManagerListCachesFinishedSummaryAndTracksLiveJobs(t *testing.T) {
 		t.Fatalf("expected HasRunningJobs() == true while live job is running")
 	}
 
-	firstList := m.List()
+	firstList := m.List("", "")
 	if len(firstList) != 2 {
 		t.Fatalf("expected 2 jobs in List(), got %d", len(firstList))
 	}
@@ -955,7 +955,7 @@ func TestJobManagerListCachesFinishedSummaryAndTracksLiveJobs(t *testing.T) {
 
 	// Append output to live job and verify List() reflects the new output while finished job stays identical.
 	_, _ = liveJob.stdout.Write([]byte("step2\n"))
-	secondList := m.List()
+	secondList := m.List("", "")
 	if secondList[0] != firstList[0] {
 		t.Fatalf("expected identical cached summary for finished job:\nfirst:  %+v\nsecond: %+v", firstList[0], secondList[0])
 	}
@@ -969,12 +969,12 @@ func TestJobManagerListCachesFinishedSummaryAndTracksLiveJobs(t *testing.T) {
 	if m.HasRunningJobs() {
 		t.Fatalf("expected HasRunningJobs() == false after live job finished")
 	}
-	if got := m.RunningSummaries(); got != nil {
+	if got := m.RunningSummaries("", ""); got != nil {
 		t.Fatalf("expected nil RunningSummaries() after live job finished, got %+v", got)
 	}
 
-	thirdList := m.List()
-	fourthList := m.List()
+	thirdList := m.List("", "")
+	fourthList := m.List("", "")
 	if thirdList[1] != fourthList[1] {
 		t.Fatalf("expected identical cached summary after live job finished:\nthird:  %+v\nfourth: %+v", thirdList[1], fourthList[1])
 	}
@@ -1653,4 +1653,361 @@ var ca = sh.checkAll(["printf 'a_out\\n'", "printf 'b_out\\n'; printf 'b_err\\n'
 		}
 	}
 }
+
+func TestJobManagerOwnershipScopingUnit(t *testing.T) {
+	m := newJobManager()
+	ws1 := t.TempDir()
+	ws2 := t.TempDir()
+
+	// Spawn a running job owned by ("sessA", ws1).
+	jobA, err := m.Spawn("sessA", ws1, "printf 'secret-out\\n'; printf 'secret-err\\n' >&2; sleep 10", "")
+	if err != nil {
+		t.Fatalf("spawn jobA: %v", err)
+	}
+	defer func() { _, _ = m.Kill("sessA", ws1, jobA.id) }()
+
+	// Spawn a stateless job owned by ("", ws1).
+	jobStateless, err := m.Spawn("", ws1, "sleep 10", "")
+	if err != nil {
+		t.Fatalf("spawn jobStateless: %v", err)
+	}
+	defer func() { _, _ = m.Kill("", ws1, jobStateless.id) }()
+
+	// Process-wide HasRunningJobs is true.
+	if !m.HasRunningJobs() {
+		t.Fatalf("expected HasRunningJobs() == true while jobs are running")
+	}
+
+	// Owner ("sessA", ws1) sees only jobA.
+	listA := m.List("sessA", ws1)
+	if len(listA) != 1 || listA[0].ID != jobA.id {
+		t.Fatalf("expected List(sessA, ws1) == [%d], got %+v", jobA.id, listA)
+	}
+	runA := m.RunningSummaries("sessA", ws1)
+	if len(runA) != 1 || runA[0].ID != jobA.id {
+		t.Fatalf("expected RunningSummaries(sessA, ws1) == [%d], got %+v", jobA.id, runA)
+	}
+
+	// Stateless caller ("", ws1) sees only jobStateless.
+	listStateless := m.List("", ws1)
+	if len(listStateless) != 1 || listStateless[0].ID != jobStateless.id {
+		t.Fatalf("expected List('', ws1) == [%d], got %+v", jobStateless.id, listStateless)
+	}
+
+	// Cross-session ("sessB", ws1), cross-workspace ("sessA", ws2), and stateless in ws2 ("", ws2)
+	// cannot see, wait on, or kill jobA.
+	wantErr := fmt.Sprintf("unknown job id %d", jobA.id)
+	for _, tc := range []struct {
+		name string
+		sess string
+		root string
+	}{
+		{name: "other_session_same_ws", sess: "sessB", root: ws1},
+		{name: "same_session_other_ws", sess: "sessA", root: ws2},
+		{name: "stateless_same_ws", sess: "", root: ws1},
+		{name: "stateless_other_ws", sess: "", root: ws2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, s := range m.List(tc.sess, tc.root) {
+				if s.ID == jobA.id {
+					t.Fatalf("List(%q, %q) leaked jobA #%d", tc.sess, tc.root, jobA.id)
+				}
+			}
+			for _, s := range m.RunningSummaries(tc.sess, tc.root) {
+				if s.ID == jobA.id {
+					t.Fatalf("RunningSummaries(%q, %q) leaked jobA #%d", tc.sess, tc.root, jobA.id)
+				}
+			}
+			if _, err := m.Wait(context.Background(), tc.sess, tc.root, jobA.id, 50); err == nil || err.Error() != wantErr {
+				t.Fatalf("Wait(%q, %q, %d) err = %v, want %q", tc.sess, tc.root, jobA.id, err, wantErr)
+			}
+			if _, err := m.Kill(tc.sess, tc.root, jobA.id); err == nil || err.Error() != wantErr {
+				t.Fatalf("Kill(%q, %q, %d) err = %v, want %q", tc.sess, tc.root, jobA.id, err, wantErr)
+			}
+		})
+	}
+
+	// Verify jobA is still running after mismatched Kill attempts.
+	runAAfter := m.RunningSummaries("sessA", ws1)
+	if len(runAAfter) != 1 || runAAfter[0].ID != jobA.id || !runAAfter[0].Running {
+		t.Fatalf("expected jobA to remain running after foreign Kill attempts, got %+v", runAAfter)
+	}
+
+	// Missing job ID produces the exact same error format.
+	if _, err := m.Wait(context.Background(), "sessA", ws1, 999999, 50); err == nil || err.Error() != "unknown job id 999999" {
+		t.Fatalf("missing Wait error = %v, want 'unknown job id 999999'", err)
+	}
+	if _, err := m.Kill("sessA", ws1, 999999); err == nil || err.Error() != "unknown job id 999999" {
+		t.Fatalf("missing Kill error = %v, want 'unknown job id 999999'", err)
+	}
+
+	// Owner can kill both jobs; HasRunningJobs returns false afterwards.
+	if _, err := m.Kill("sessA", ws1, jobA.id); err != nil {
+		t.Fatalf("owner kill jobA: %v", err)
+	}
+	if !m.HasRunningJobs() {
+		t.Fatalf("expected HasRunningJobs() == true while stateless job still runs")
+	}
+	if _, err := m.Kill("", ws1, jobStateless.id); err != nil {
+		t.Fatalf("owner kill jobStateless: %v", err)
+	}
+	if m.HasRunningJobs() {
+		t.Fatalf("expected HasRunningJobs() == false after all jobs killed")
+	}
+}
+
+func TestJobManagerGlobalCapAcrossDistinctSessions(t *testing.T) {
+	m := newJobManager()
+	ws := t.TempDir()
+
+	var spawned []*bgJob
+	defer func() {
+		for _, j := range spawned {
+			_, _ = m.Kill(j.sessionID, j.canonicalRoot, j.id)
+		}
+	}()
+
+	for i := range maxConcurrentJobs {
+		sess := fmt.Sprintf("sess-%d", i)
+		j, err := m.Spawn(sess, ws, "sleep 10", "")
+		if err != nil {
+			t.Fatalf("spawn %d (%s): %v", i, sess, err)
+		}
+		spawned = append(spawned, j)
+	}
+
+	if _, err := m.Spawn("sess-overflow", ws, "sleep 10", ""); err == nil || !strings.Contains(err.Error(), "background job cap reached") {
+		t.Fatalf("expected background job cap error across distinct sessions, got: %v", err)
+	}
+}
+
+func TestBackgroundJobIsolationIntegration(t *testing.T) {
+	prev := globalJobs
+	globalJobs = newJobManager()
+	t.Cleanup(func() { globalJobs = prev })
+
+	ws1 := t.TempDir()
+	ws2 := t.TempDir()
+
+	extractJobID := func(t *testing.T, v any) int {
+		t.Helper()
+		switch n := v.(type) {
+		case int:
+			return n
+		case int64:
+			return int(n)
+		case float64:
+			return int(n)
+		default:
+			t.Fatalf("unexpected jobId type %T: %#v", v, v)
+			return 0
+		}
+	}
+
+	t.Run("cross_session_and_cross_workspace_spawn", func(t *testing.T) {
+		rSpawn := runCodeExec(ExecRequest{
+			Cwd:       ws1,
+			SessionId: "sess-a",
+			Code:      `sh.spawn("printf 'hello-a\\n'; printf 'err-a\\n' >&2; sleep 10")`,
+		})
+		if rSpawn.Error != "" {
+			t.Fatalf("sess-a spawn failed: %s", rSpawn.Error)
+		}
+		jobID := extractJobID(t, rSpawn.Result.(map[string]any)["jobId"])
+		t.Cleanup(func() { _, _ = globalJobs.Kill("sess-a", rSpawn.resolvedCwd, jobID) })
+
+		if len(rSpawn.RunningJobs) != 1 || rSpawn.RunningJobs[0].ID != jobID {
+			t.Fatalf("expected sess-a RunningJobs to include #%d, got %+v", jobID, rSpawn.RunningJobs)
+		}
+
+		// Session B in same workspace sees empty sh.jobs(), empty RunningJobs, and gets unknown job id on wait/kill.
+		rB := runCodeExec(ExecRequest{
+			Cwd:       ws1,
+			SessionId: "sess-b",
+			Code: fmt.Sprintf(`
+				var list = sh.jobs();
+				var waitErr = "", killErr = "";
+				try { sh.wait(%d, 50); } catch (e) { waitErr = String(e.message || e); }
+				try { sh.kill(%d); } catch (e) { killErr = String(e.message || e); }
+				({ count: list.length, waitErr: waitErr, killErr: killErr });
+			`, jobID, jobID),
+		})
+		if rB.Error != "" {
+			t.Fatalf("sess-b probe failed: %s", rB.Error)
+		}
+		if len(rB.RunningJobs) != 0 {
+			t.Fatalf("sess-b RunningJobs leaked foreign job: %+v", rB.RunningJobs)
+		}
+		bm := rB.Result.(map[string]any)
+		wantErr := fmt.Sprintf("unknown job id %d", jobID)
+		if fmt.Sprint(bm["count"]) != "0" || !strings.Contains(fmt.Sprint(bm["waitErr"]), wantErr) || !strings.Contains(fmt.Sprint(bm["killErr"]), wantErr) {
+			t.Fatalf("sess-b isolation failed: %+v", bm)
+		}
+
+		// Same session (sess-a) in a different workspace (ws2) cannot see, wait on, or kill ws1's job.
+		rOtherWS := runCodeExec(ExecRequest{
+			Cwd:       ws2,
+			SessionId: "sess-a",
+			Code: fmt.Sprintf(`
+				var list = sh.jobs();
+				var waitErr = "", killErr = "";
+				try { sh.wait(%d, 50); } catch (e) { waitErr = String(e.message || e); }
+				try { sh.kill(%d); } catch (e) { killErr = String(e.message || e); }
+				({ count: list.length, waitErr: waitErr, killErr: killErr });
+			`, jobID, jobID),
+		})
+		if rOtherWS.Error != "" {
+			t.Fatalf("sess-a in ws2 failed: %s", rOtherWS.Error)
+		}
+		if len(rOtherWS.RunningJobs) != 0 {
+			t.Fatalf("sess-a in ws2 RunningJobs leaked ws1 job: %+v", rOtherWS.RunningJobs)
+		}
+		wm := rOtherWS.Result.(map[string]any)
+		if fmt.Sprint(wm["count"]) != "0" || !strings.Contains(fmt.Sprint(wm["waitErr"]), wantErr) || !strings.Contains(fmt.Sprint(wm["killErr"]), wantErr) {
+			t.Fatalf("cross-workspace isolation failed: %+v", wm)
+		}
+
+		// Owning (sess-a, ws1) still sees job running, can read full output via sh.wait, and can kill it.
+		rOwner := runCodeExec(ExecRequest{
+			Cwd:       ws1,
+			SessionId: "sess-a",
+			Code: fmt.Sprintf(`
+				var before = sh.jobs();
+				var waited = null;
+				for (var i = 0; i < 40; i++) {
+					waited = sh.wait(%d, 25);
+					if (waited.stdout === "hello-a\n" && waited.stderr === "err-a\n") break;
+				}
+				var killed = sh.kill(%d);
+				({ count: before.length, wasRunning: killed.wasRunning, stdout: waited.stdout, stderr: waited.stderr });
+			`, jobID, jobID),
+		})
+		if rOwner.Error != "" {
+			t.Fatalf("owner control failed: %s", rOwner.Error)
+		}
+		om := rOwner.Result.(map[string]any)
+		if fmt.Sprint(om["count"]) != "1" || om["wasRunning"] != true || om["stdout"] != "hello-a\n" || om["stderr"] != "err-a\n" {
+			t.Fatalf("unexpected owner result: %+v", om)
+		}
+	})
+
+	t.Run("stateless_isolation", func(t *testing.T) {
+		rSpawn := runCodeExec(ExecRequest{
+			Cwd:  ws1,
+			Code: `sh.spawn("printf 'stateless-ok\\n'; sleep 10")`,
+		})
+		if rSpawn.Error != "" {
+			t.Fatalf("stateless spawn failed: %s", rSpawn.Error)
+		}
+		jobID := extractJobID(t, rSpawn.Result.(map[string]any)["jobId"])
+		t.Cleanup(func() { _, _ = globalJobs.Kill("", rSpawn.resolvedCwd, jobID) })
+
+		// Named session in same ws1 cannot see or kill stateless job.
+		rNamed := runCodeExec(ExecRequest{
+			Cwd:       ws1,
+			SessionId: "named-sess",
+			Code: fmt.Sprintf(`
+				var killErr = "";
+				try { sh.kill(%d); } catch (e) { killErr = String(e.message || e); }
+				({ count: sh.jobs().length, killErr: killErr });
+			`, jobID),
+		})
+		if rNamed.Error != "" {
+			t.Fatalf("named session check failed: %s", rNamed.Error)
+		}
+		if len(rNamed.RunningJobs) != 0 {
+			t.Fatalf("named session leaked stateless RunningJobs: %+v", rNamed.RunningJobs)
+		}
+		nm := rNamed.Result.(map[string]any)
+		if fmt.Sprint(nm["count"]) != "0" || !strings.Contains(fmt.Sprint(nm["killErr"]), fmt.Sprintf("unknown job id %d", jobID)) {
+			t.Fatalf("named session accessed stateless job: %+v", nm)
+		}
+
+		// Stateless call in ws2 cannot see stateless job in ws1.
+		rStatelessWS2 := runCodeExec(ExecRequest{
+			Cwd:  ws2,
+			Code: `sh.jobs().length`,
+		})
+		if rStatelessWS2.Error != "" || fmt.Sprint(rStatelessWS2.Result) != "0" || len(rStatelessWS2.RunningJobs) != 0 {
+			t.Fatalf("stateless ws2 leaked ws1 job: res=%v running=%+v err=%s", rStatelessWS2.Result, rStatelessWS2.RunningJobs, rStatelessWS2.Error)
+		}
+
+		// Another stateless call in ws1 CAN see and kill it.
+		rStatelessWS1 := runCodeExec(ExecRequest{
+			Cwd:  ws1,
+			Code: fmt.Sprintf(`({ count: sh.jobs().length, killed: sh.kill(%d).wasRunning })`, jobID),
+		})
+		if rStatelessWS1.Error != "" {
+			t.Fatalf("stateless ws1 kill failed: %s", rStatelessWS1.Error)
+		}
+		sm := rStatelessWS1.Result.(map[string]any)
+		if fmt.Sprint(sm["count"]) != "1" || sm["killed"] != true {
+			t.Fatalf("expected stateless ws1 to access its own job, got %+v", sm)
+		}
+	})
+
+	t.Run("detached_sh_run_and_sh_check_isolation", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			code string
+		}{
+			{name: "sh.run", code: `sh.run("sleep 10", { detachAfterMs: 50 })`},
+			{name: "sh.check", code: `sh.check("sleep 10", { detachAfterMs: 50 })`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rDet := runCodeExec(ExecRequest{
+					Cwd:       ws1,
+					SessionId: "detach-owner",
+					Code:      tc.code,
+				})
+				if rDet.Error != "" {
+					t.Fatalf("%s detach failed: %s", tc.name, rDet.Error)
+				}
+				dm := rDet.Result.(map[string]any)
+				if dm["detached"] != true {
+					t.Fatalf("expected detached=true, got %+v", dm)
+				}
+				jobID := extractJobID(t, dm["jobId"])
+				t.Cleanup(func() { _, _ = globalJobs.Kill("detach-owner", rDet.resolvedCwd, jobID) })
+
+				// Foreign session cannot see, wait on, or kill detached job.
+				rForeign := runCodeExec(ExecRequest{
+					Cwd:       ws1,
+					SessionId: "detach-other",
+					Code: fmt.Sprintf(`
+						var waitErr = "", killErr = "";
+						try { sh.wait(%d, 50); } catch (e) { waitErr = String(e.message || e); }
+						try { sh.kill(%d); } catch (e) { killErr = String(e.message || e); }
+						({ count: sh.jobs().length, waitErr: waitErr, killErr: killErr });
+					`, jobID, jobID),
+				})
+				if rForeign.Error != "" {
+					t.Fatalf("foreign probe failed: %s", rForeign.Error)
+				}
+				if len(rForeign.RunningJobs) != 0 {
+					t.Fatalf("foreign session saw detached job in RunningJobs: %+v", rForeign.RunningJobs)
+				}
+				fm := rForeign.Result.(map[string]any)
+				wantErr := fmt.Sprintf("unknown job id %d", jobID)
+				if fmt.Sprint(fm["count"]) != "0" || !strings.Contains(fmt.Sprint(fm["waitErr"]), wantErr) || !strings.Contains(fmt.Sprint(fm["killErr"]), wantErr) {
+					t.Fatalf("detached job leaked to foreign session: %+v", fm)
+				}
+
+				// Owner can kill detached job.
+				rKill := runCodeExec(ExecRequest{
+					Cwd:       ws1,
+					SessionId: "detach-owner",
+					Code:      fmt.Sprintf(`sh.kill(%d)`, jobID),
+				})
+				if rKill.Error != "" {
+					t.Fatalf("owner kill detached job failed: %s", rKill.Error)
+				}
+				if rKill.Result.(map[string]any)["wasRunning"] != true {
+					t.Fatalf("expected detached job to still be running when owner killed it: %+v", rKill.Result)
+				}
+			})
+		}
+	})
+}
+
 

@@ -234,7 +234,7 @@ func TestBackgroundJobsAndAutoDetach(t *testing.T) {
 	}
 
 	// Clean up detached job via sh.kill on next turn
-	_, _ = globalJobs.Kill(jobID)
+	_, _ = globalJobs.Kill("", rDetach.resolvedCwd, jobID)
 }
 
 func TestShellTemplatePreviewScratchAndEditHint(t *testing.T) {

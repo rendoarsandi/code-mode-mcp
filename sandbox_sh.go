@@ -94,7 +94,7 @@ func bindShellAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allow
 			}
 			sb.disableCommittedData()
 			sb.recordAuditShellCmd(cmdStr)
-			job, err := globalJobs.Spawn(sb.root, cmdStr, stdinStr)
+			job, err := globalJobs.Spawn(sb.sessionID, sb.root, cmdStr, stdinStr)
 			if err != nil {
 				panic(vm.NewGoError(err))
 			}
@@ -106,8 +106,8 @@ func bindShellAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allow
 			})
 		}},
 		hostAPIMethod{"jobs", func(call goja.FunctionCall) goja.Value {
-			_ = requireShellAccess(vm, getSB, "sh.jobs")
-			return vm.ToValue(globalJobs.List())
+			sb := requireShellAccess(vm, getSB, "sh.jobs")
+			return vm.ToValue(globalJobs.List(sb.sessionID, sb.root))
 		}},
 		hostAPIMethod{"wait", func(call goja.FunctionCall) goja.Value {
 			sb := requireShellAccess(vm, getSB, "sh.wait")
@@ -123,7 +123,7 @@ func bindShellAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allow
 				}
 			}
 			sb.shellExecuted = true
-			res, err := globalJobs.Wait(sb.ctx, id, waitMs)
+			res, err := globalJobs.Wait(sb.ctx, sb.sessionID, sb.root, id, waitMs)
 			sb.invalidateCommittedData()
 			if err != nil {
 				panic(vm.NewGoError(err))
@@ -138,7 +138,7 @@ func bindShellAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allow
 			}
 			id := requireJSPosInt(vm, call.Arguments[0], sig, "jobId")
 			sb.shellExecuted = true
-			res, err := globalJobs.Kill(id)
+			res, err := globalJobs.Kill(sb.sessionID, sb.root, id)
 			sb.invalidateCommittedData()
 			if err != nil {
 				panic(vm.NewGoError(err))
