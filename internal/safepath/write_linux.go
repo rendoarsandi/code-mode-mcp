@@ -21,6 +21,9 @@ const (
 	sysOpenat2        = 437
 	resolveNoSymlinks = 0x04
 	resolveBeneath    = 0x08
+	// Linux O_PATH (010000000) opens a path descriptor without opening the
+	// underlying object (so FIFOs never block and symlinks can be fstat'd with O_NOFOLLOW).
+	linuxOPath = 0x200000
 )
 
 // openHow matches Linux struct open_how (24 bytes) for openat2(2).
@@ -314,6 +317,86 @@ func (r *Root) OpenDirReadOnly(targetAbs string) (*os.File, error) {
 	return os.NewFile(uintptr(dirFD), cleanTarget), nil
 }
 
+// Lstat stats targetAbs relative to the pinned Root without following symlinks
+// and without blocking on FIFOs/special files. On Linux 5.6+, it uses a single
+// openat2 call with O_PATH|O_NOFOLLOW|O_CLOEXEC and
+// RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS, then calls f.Stat() on the descriptor.
+// If openat2 is disabled or returns EAGAIN, it falls back to openParentDirAt
+// and openat with O_PATH|O_NOFOLLOW|O_CLOEXEC.
+func (r *Root) Lstat(targetAbs string) (os.FileInfo, error) {
+	if r == nil {
+		return nil, errors.New("safepath: nil root")
+	}
+	cleanTarget := filepath.Clean(targetAbs)
+	relPath, err := containedDirRelPath(r.path, cleanTarget)
+	if err != nil {
+		return nil, fmt.Errorf("lstat %s: %w", cleanTarget, err)
+	}
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.fd < 0 {
+		return nil, fmt.Errorf("lstat %s: root directory is closed", cleanTarget)
+	}
+
+	const lstatFlags = linuxOPath | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+
+	if !openat2Disabled.Load() {
+		how := openHow{
+			flags:   uint64(lstatFlags),
+			resolve: resolveBeneath | resolveNoSymlinks,
+		}
+		fd, openErr := openat2Call(r.fd, relPath, &how)
+		if openErr == nil {
+			return statOpenedPathFD(fd, cleanTarget)
+		}
+		if shouldDisableOpenat2(r.fd, openErr) {
+			openat2Disabled.Store(true)
+		} else if !errors.Is(openErr, syscall.EAGAIN) {
+			return nil, formatLstatError(cleanTarget, openErr)
+		}
+	}
+
+	if relPath == "." {
+		fd, openErr := openatWithEINTR(r.fd, ".", lstatFlags, 0)
+		if openErr != nil {
+			return nil, formatLstatError(cleanTarget, openErr)
+		}
+		return statOpenedPathFD(fd, cleanTarget)
+	}
+
+	parentRel, leaf := splitRelParentLeaf(relPath)
+	parentFD := r.fd
+	closeParent := false
+	if parentRel != "" {
+		dirSegs := strings.Split(parentRel, string(filepath.Separator))
+		var openErr error
+		parentFD, closeParent, _, openErr = openParentDirAt(r.fd, dirSegs, false)
+		if openErr != nil {
+			return nil, formatLstatError(cleanTarget, openErr)
+		}
+		if closeParent {
+			defer func() { _ = syscall.Close(parentFD) }()
+		}
+	}
+
+	fd, openErr := openatWithEINTR(parentFD, leaf, lstatFlags, 0)
+	if openErr != nil {
+		return nil, formatLstatError(cleanTarget, openErr)
+	}
+	return statOpenedPathFD(fd, cleanTarget)
+}
+
+func statOpenedPathFD(fd int, cleanTarget string) (os.FileInfo, error) {
+	f := os.NewFile(uintptr(fd), cleanTarget)
+	info, err := f.Stat()
+	_ = f.Close()
+	if err != nil {
+		return nil, err
+	}
+	return info, nil
+}
+
 func (r *Root) openReadOnlyLeafFD(cleanTarget, relPath string) (int, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -373,6 +456,13 @@ func formatDirOpenError(path string, err error) error {
 		return fmt.Errorf("open dir %s: refusing to follow symlink: %w", path, err)
 	}
 	return &os.PathError{Op: "open", Path: path, Err: err}
+}
+
+func formatLstatError(path string, err error) error {
+	if errors.Is(err, syscall.ELOOP) {
+		return fmt.Errorf("lstat %s: refusing to follow symlink: %w", path, err)
+	}
+	return &os.PathError{Op: "lstat", Path: path, Err: err}
 }
 
 func shouldDisableOpenat2(rootFD int, openErr error) bool {

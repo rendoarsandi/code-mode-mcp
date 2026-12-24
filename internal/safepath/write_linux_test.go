@@ -785,3 +785,256 @@ func BenchmarkRootRemoveFile_Depth8(b *testing.B) {
 		})
 	}
 }
+
+func TestRootLstatFastPathAndForcedFallback(t *testing.T) {
+	for _, disableOpenat2 := range []bool{false, true} {
+		modeName := "openat2_enabled"
+		if disableOpenat2 {
+			modeName = "openat2_disabled_fallback"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			prevDisabled := openat2Disabled.Swap(disableOpenat2)
+			t.Cleanup(func() { openat2Disabled.Store(prevDisabled) })
+
+			base := t.TempDir()
+			wsDir := filepath.Join(base, "ws")
+			outsideDir := filepath.Join(base, "outside")
+			for _, d := range []string{filepath.Join(wsDir, "sub"), outsideDir} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			realWS, err := filepath.EvalSymlinks(wsDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			regFile := filepath.Join(realWS, "sub", "hello.txt")
+			if err := os.WriteFile(regFile, []byte("hello world"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			outsideFile := filepath.Join(outsideDir, "secret.txt")
+			if err := os.WriteFile(outsideFile, []byte("SECRET"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			leafLink := filepath.Join(realWS, "sub", "leaf_link.txt")
+			if err := os.Symlink(outsideFile, leafLink); err != nil {
+				t.Fatal(err)
+			}
+			parentLink := filepath.Join(realWS, "escape_dir")
+			if err := os.Symlink(outsideDir, parentLink); err != nil {
+				t.Fatal(err)
+			}
+			fifoPath := filepath.Join(realWS, "sub", "pipe.fifo")
+			if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+				t.Fatalf("mkfifo: %v", err)
+			}
+
+			root, err := OpenRoot(realWS)
+			if err != nil {
+				t.Fatalf("OpenRoot: %v", err)
+			}
+			defer root.Close()
+
+			// 1. Workspace root itself (".").
+			rootInfo, err := root.Lstat(realWS)
+			if err != nil || !rootInfo.IsDir() {
+				t.Fatalf("Lstat(root) = (%v, %v), want dir", rootInfo, err)
+			}
+
+			// 2. Subdirectory.
+			subInfo, err := root.Lstat(filepath.Join(realWS, "sub"))
+			if err != nil || !subInfo.IsDir() {
+				t.Fatalf("Lstat(sub) = (%v, %v), want dir", subInfo, err)
+			}
+
+			// 3. Regular file + os.SameFile parity with OpenRegularFileReadOnly.
+			regInfo, err := root.Lstat(regFile)
+			if err != nil || !regInfo.Mode().IsRegular() || regInfo.Size() != int64(len("hello world")) {
+				t.Fatalf("Lstat(regFile) = (%v, %v), want regular len=11", regInfo, err)
+			}
+			f, openInfo, err := root.OpenRegularFileReadOnly(regFile)
+			if err != nil {
+				t.Fatalf("OpenRegularFileReadOnly: %v", err)
+			}
+			_ = f.Close()
+			if !os.SameFile(regInfo, openInfo) {
+				t.Fatalf("os.SameFile(Lstat, OpenRegularFileReadOnly) = false, want true")
+			}
+
+			// 4. LstatContained helper.
+			containedInfo, err := LstatContained(realWS, regFile)
+			if err != nil || !os.SameFile(regInfo, containedInfo) {
+				t.Fatalf("LstatContained = (%v, %v), want same file", containedInfo, err)
+			}
+
+			// 5. Leaf symlink returns ModeSymlink without following target.
+			linkInfo, err := root.Lstat(leafLink)
+			if err != nil {
+				t.Fatalf("Lstat(leafLink) err = %v, want symlink FileInfo", err)
+			}
+			if linkInfo.Mode()&os.ModeSymlink == 0 || linkInfo.Mode().IsRegular() {
+				t.Fatalf("Lstat(leafLink) mode = %v, want ModeSymlink", linkInfo.Mode())
+			}
+
+			// 6. Parent directory symlink is rejected.
+			if _, err := root.Lstat(filepath.Join(parentLink, "secret.txt")); err == nil {
+				t.Fatalf("expected error statting through parent dir symlink")
+			} else if !errors.Is(err, syscall.ELOOP) && !errors.Is(err, syscall.ENOTDIR) {
+				t.Fatalf("expected ELOOP or ENOTDIR for parent dir symlink, got %v", err)
+			}
+
+			// 7. FIFO does not block and reports non-regular mode.
+			start := time.Now()
+			fifoInfo, err := root.Lstat(fifoPath)
+			if err != nil {
+				t.Fatalf("Lstat(fifo): %v", err)
+			}
+			if time.Since(start) > 500*time.Millisecond {
+				t.Fatalf("Lstat(fifo) blocked for %v", time.Since(start))
+			}
+			if fifoInfo.Mode().IsRegular() || fifoInfo.Mode()&os.ModeNamedPipe == 0 {
+				t.Fatalf("Lstat(fifo) mode = %v, want ModeNamedPipe", fifoInfo.Mode())
+			}
+
+			// 8. Missing file returns os.ErrNotExist; outside path is rejected.
+			if _, err := root.Lstat(filepath.Join(realWS, "sub", "missing.txt")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("Lstat(missing) err = %v, want os.ErrNotExist", err)
+			}
+			if _, err := root.Lstat(outsideFile); err == nil {
+				t.Fatalf("Lstat(outsideFile) unexpectedly succeeded")
+			}
+		})
+	}
+}
+
+func TestRootLstatOpenat2FallbackErrors(t *testing.T) {
+	for _, latchErrno := range []syscall.Errno{syscall.ENOSYS, syscall.EPERM} {
+		t.Run("latches_on_"+latchErrno.Error(), func(t *testing.T) {
+			prevDisabled := openat2Disabled.Swap(false)
+			prevCall := openat2Call
+			t.Cleanup(func() {
+				openat2Disabled.Store(prevDisabled)
+				openat2Call = prevCall
+			})
+
+			var calls atomic.Int32
+			openat2Call = func(dirfd int, path string, how *openHow) (int, error) {
+				calls.Add(1)
+				return -1, latchErrno
+			}
+
+			realWS, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(realWS, "a.txt")
+			if err := os.WriteFile(target, []byte("ok"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			root, err := OpenRoot(realWS)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+
+			info, err := root.Lstat(target)
+			if err != nil || !info.Mode().IsRegular() || info.Size() != 2 {
+				t.Fatalf("Lstat fallback after %v = (%v, %v), want regular size 2", latchErrno, info, err)
+			}
+			if !openat2Disabled.Load() {
+				t.Fatalf("expected openat2Disabled to latch true after %v", latchErrno)
+			}
+			wantCalls := int32(1)
+			if latchErrno == syscall.EPERM {
+				wantCalls = 2 // target call + "." probe
+			}
+			if got := calls.Load(); got != wantCalls {
+				t.Fatalf("openat2Call count = %d, want %d", got, wantCalls)
+			}
+
+			// Subsequent Lstat must bypass openat2Call completely.
+			if _, err := root.Lstat(realWS); err != nil {
+				t.Fatalf("second Lstat(root) failed: %v", err)
+			}
+			if got := calls.Load(); got != wantCalls {
+				t.Fatalf("openat2Call count after latch = %d, want %d", got, wantCalls)
+			}
+		})
+	}
+
+	t.Run("target_EPERM_does_not_latch", func(t *testing.T) {
+		prevDisabled := openat2Disabled.Swap(false)
+		prevCall := openat2Call
+		t.Cleanup(func() {
+			openat2Disabled.Store(prevDisabled)
+			openat2Call = prevCall
+		})
+
+		realWS, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(realWS, "a.txt")
+		if err := os.WriteFile(target, []byte("ok"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		root, err := OpenRoot(realWS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+
+		openat2Call = func(dirfd int, path string, how *openHow) (int, error) {
+			if path == "." {
+				return openat2WithEINTR(dirfd, path, how)
+			}
+			return -1, syscall.EPERM
+		}
+
+		if _, err := root.Lstat(target); !errors.Is(err, syscall.EPERM) {
+			t.Fatalf("expected target EPERM, got %v", err)
+		}
+		if openat2Disabled.Load() {
+			t.Fatalf("target-specific EPERM must not latch openat2Disabled")
+		}
+	})
+
+	t.Run("EAGAIN_falls_back_without_latching", func(t *testing.T) {
+		prevDisabled := openat2Disabled.Swap(false)
+		prevCall := openat2Call
+		t.Cleanup(func() {
+			openat2Disabled.Store(prevDisabled)
+			openat2Call = prevCall
+		})
+
+		openat2Call = func(dirfd int, path string, how *openHow) (int, error) {
+			return -1, syscall.EAGAIN
+		}
+
+		realWS, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(realWS, "sub", "a.txt")
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, []byte("ok"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		root, err := OpenRoot(realWS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+
+		info, err := root.Lstat(target)
+		if err != nil || !info.Mode().IsRegular() || info.Size() != 2 {
+			t.Fatalf("Lstat after EAGAIN = (%v, %v), want regular size 2", info, err)
+		}
+		if openat2Disabled.Load() {
+			t.Fatalf("EAGAIN must not latch openat2Disabled")
+		}
+	})
+}

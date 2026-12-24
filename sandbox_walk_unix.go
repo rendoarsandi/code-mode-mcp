@@ -5,8 +5,6 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
-	"io/fs"
-	"os"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -56,26 +54,7 @@ func readWalkDirentWithEINTR(fd int, buf []byte) (int, error) {
 	}
 }
 
-func lstatWalkEntryKind(dirAbs string, nameBytes []byte) (walkEntryKind, bool) {
-	name := unsafe.String(unsafe.SliceData(nameBytes), len(nameBytes))
-	fi, err := os.Lstat(joinAbsChild(dirAbs, name))
-	if err != nil {
-		return 0, false
-	}
-	mode := fi.Mode()
-	switch {
-	case mode&fs.ModeSymlink != 0:
-		return walkEntrySymlink, true
-	case mode.IsDir():
-		return walkEntryDir, true
-	case mode.IsRegular():
-		return walkEntryRegular, true
-	default:
-		return 0, false
-	}
-}
-
-func parseWalkDirents(dirAbs string, buf []byte, yield func(nameBytes []byte, kind walkEntryKind) bool) bool {
+func parseWalkDirents(dirFD int, dirAbs string, buf []byte, yield func(nameBytes []byte, kind walkEntryKind) bool) bool {
 	for off := 0; off < len(buf); {
 		if len(buf)-off < walkDirentNameOffset {
 			return true
@@ -112,7 +91,7 @@ func parseWalkDirents(dirAbs string, buf []byte, yield func(nameBytes []byte, ki
 			kind = walkEntrySymlink
 		case syscall.DT_UNKNOWN:
 			var ok bool
-			kind, ok = lstatWalkEntryKind(dirAbs, nameBytes)
+			kind, ok = lstatWalkEntryKind(dirFD, dirAbs, nameBytes)
 			if !ok {
 				continue
 			}
@@ -154,7 +133,7 @@ func streamWalkDirEntries(s *sandbox, dirAbs string, dirBuf []byte, yield func(n
 		if rerr != nil || n <= 0 {
 			return
 		}
-		if !parseWalkDirents(dirAbs, dirBuf[:n], yield) {
+		if !parseWalkDirents(fd, dirAbs, dirBuf[:n], yield) {
 			return
 		}
 	}

@@ -139,6 +139,29 @@ func (r *Root) OpenDirReadOnly(targetAbs string) (*os.File, error) {
 	return openDirReadOnlyFallback(cleanTarget)
 }
 
+// Lstat verifies containment and non-symlink parent directories, then stats
+// targetAbs without following symlinks.
+func (r *Root) Lstat(targetAbs string) (os.FileInfo, error) {
+	if r == nil {
+		return nil, errors.New("safepath: nil root")
+	}
+	cleanTarget := filepath.Clean(targetAbs)
+	relPath, err := containedDirRelPath(r.path, cleanTarget)
+	if err != nil {
+		return nil, fmt.Errorf("lstat %s: %w", cleanTarget, err)
+	}
+	if relPath != "." {
+		parentRel, _ := splitRelParentLeaf(relPath)
+		if parentRel != "" {
+			dirSegs := strings.Split(parentRel, string(filepath.Separator))
+			if _, err := walkParentDirs(r.path, cleanTarget, dirSegs, false, "lstat"); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return os.Lstat(cleanTarget)
+}
+
 func walkParentDirs(rootPath, cleanTarget string, dirSegs []string, createMissing bool, op string) (bool, error) {
 	cur := rootPath
 	createdParents := false

@@ -354,14 +354,23 @@ func (c *zipArchiveCache) removeAt(idx int) {
 }
 
 func (c *zipArchiveCache) get(abs string, verifyDisk bool, ledger *execLedger) (*cachedZipArchive, error) {
-	return c.getWithOpener(abs, verifyDisk, ledger, safepath.OpenRegularFileReadOnly)
+	return c.getWithOpener(abs, verifyDisk, ledger, safepath.OpenRegularFileReadOnly, os.Lstat)
 }
 
-func (c *zipArchiveCache) getWithOpener(abs string, verifyDisk bool, ledger *execLedger, openFn func(string) (*os.File, os.FileInfo, error)) (*cachedZipArchive, error) {
+func (c *zipArchiveCache) getWithOpener(
+	abs string,
+	verifyDisk bool,
+	ledger *execLedger,
+	openFn func(string) (*os.File, os.FileInfo, error),
+	lstatFn func(string) (os.FileInfo, error),
+) (*cachedZipArchive, error) {
+	if lstatFn == nil {
+		lstatFn = os.Lstat
+	}
 	if idx := c.indexOf(abs); idx >= 0 {
 		e := c.entries[idx]
 		if verifyDisk {
-			info, err := os.Lstat(abs)
+			info, err := lstatFn(abs)
 			fresh := err == nil &&
 				info.Mode().IsRegular() &&
 				os.SameFile(e.info, info) &&
@@ -435,7 +444,7 @@ func (s *sandbox) getZipArchive(abs string) (*cachedZipArchive, error) {
 		}
 	}
 	verifyDisk := !s.readOnly || !s.zipVerified[abs]
-	za, err := s.zipCache.getWithOpener(abs, verifyDisk, s.ledger, s.openRegularFileReadOnly)
+	za, err := s.zipCache.getWithOpener(abs, verifyDisk, s.ledger, s.openRegularFileReadOnly, s.lstatPath)
 	if err != nil {
 		return nil, err
 	}

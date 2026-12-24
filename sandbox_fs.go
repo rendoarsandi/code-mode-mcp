@@ -131,8 +131,8 @@ func fsStat(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 			"lines":  bytes.Count(stagedData, []byte("\n")) + 1,
 		})
 	}
-	info, err := os.Stat(abs)
-	if err != nil {
+	info, err := sb.lstatPath(abs)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 {
 		return vm.ToValue(map[string]any{"exists": false, "path": rel})
 	}
 	res := map[string]any{

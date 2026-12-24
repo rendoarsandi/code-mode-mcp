@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"unsafe"
+
+	"code-mode-mcp/internal/safepath"
 )
 
 func createSymlinkOrSkip(t *testing.T, target, linkPath string) {
@@ -763,16 +765,27 @@ func TestNarrowWalkRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pinned, err := safepath.OpenRoot(realRoot)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer pinned.Close()
+	sb := &sandbox{
+		ctx:        context.Background(),
+		root:       realRoot,
+		realRoot:   realRoot,
+		pinnedRoot: pinned,
+	}
 
 	t.Run("empty_prefix_returns_real_root", func(t *testing.T) {
-		got, ok := narrowWalkRoot(realRoot, "", compiledGlobSet{})
+		got, ok := sb.narrowWalkRoot(realRoot, "", compiledGlobSet{})
 		if !ok || got != realRoot {
 			t.Fatalf("narrowWalkRoot(empty) = (%q, %v), want (%q, true)", got, ok, realRoot)
 		}
 	})
 
 	t.Run("valid_nested_prefix", func(t *testing.T) {
-		got, ok := narrowWalkRoot(realRoot, "pkg/auth", compiledGlobSet{})
+		got, ok := sb.narrowWalkRoot(realRoot, "pkg/auth", compiledGlobSet{})
 		want := filepath.Join(realRoot, "pkg", "auth")
 		if !ok || got != want {
 			t.Fatalf("narrowWalkRoot(pkg/auth) = (%q, %v), want (%q, true)", got, ok, want)
@@ -793,7 +806,7 @@ func TestNarrowWalkRoot(t *testing.T) {
 	} {
 		t.Run("reject_"+tc.name, func(t *testing.T) {
 			ignoreSet := compileGlobSet(tc.ignore)
-			if got, ok := narrowWalkRoot(realRoot, tc.prefix, ignoreSet); ok {
+			if got, ok := sb.narrowWalkRoot(realRoot, tc.prefix, ignoreSet); ok {
 				t.Fatalf("narrowWalkRoot(%q, ignore=%v) = (%q, true), want rejected", tc.prefix, tc.ignore, got)
 			}
 		})
@@ -1601,6 +1614,64 @@ func TestWalkEntriesFiltered_EarlyAllowAndAllowView(t *testing.T) {
 	})
 	if viewAllocs*3 > allowAllocs {
 		t.Fatalf("expected walkEntriesFilteredView (%.0f allocs) to allocate >=3x fewer objects than walkEntriesFiltered (%.0f allocs)", viewAllocs, allowAllocs)
+	}
+}
+
+func TestWalkMetadataChecksUsePinnedRoot(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("pinned root FD survives directory rename only on Linux")
+	}
+	base := t.TempDir()
+	ws := filepath.Join(base, "ws")
+	outside := filepath.Join(base, "outside")
+	mustMkdirAll(t, filepath.Join(ws, "pkg"))
+	mustMkdirAll(t, filepath.Join(outside, "extdir"))
+	mustWriteFile(t, filepath.Join(ws, "pkg", "orig.go"), "package pkg\n")
+	mustWriteFile(t, filepath.Join(outside, "extdir", "secret.go"), "package secret\n")
+
+	realWS, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := safepath.OpenRoot(realWS)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer pinned.Close()
+
+	sb := &sandbox{
+		ctx:        context.Background(),
+		root:       realWS,
+		realRoot:   realWS,
+		pinnedRoot: pinned,
+		readOnly:   true,
+	}
+
+	// Swap workspace directory on disk with a symlink to outside after pinnedRoot is open.
+	wsMoved := filepath.Join(base, "ws_moved")
+	if err := os.Rename(realWS, wsMoved); err != nil {
+		t.Fatalf("rename ws: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Remove(realWS)
+		_ = os.Rename(wsMoved, realWS)
+	})
+	mustSymlink(t, outside, realWS)
+
+	// walkLiteralEntry must NOT see external file through swapped workspace path.
+	if entry, ok := sb.walkLiteralEntry(realWS, "extdir/secret.go", compiledGlobSet{}, nil, nil); ok {
+		t.Fatalf("walkLiteralEntry leaked external file: %+v", entry)
+	}
+	// narrowWalkRoot must NOT accept external directory through swapped workspace path.
+	if got, ok := sb.narrowWalkRoot(realWS, "extdir", compiledGlobSet{}); ok {
+		t.Fatalf("narrowWalkRoot leaked external dir: %q", got)
+	}
+	// Original workspace literal file and static prefix still resolve via pinnedRoot.
+	if entry, ok := sb.walkLiteralEntry(realWS, "pkg/orig.go", compiledGlobSet{}, nil, nil); !ok || entry.rel != "pkg/orig.go" {
+		t.Fatalf("walkLiteralEntry(pkg/orig.go) = (%+v, %v), want ok", entry, ok)
+	}
+	if got, ok := sb.narrowWalkRoot(realWS, "pkg", compiledGlobSet{}); !ok || got != filepath.Join(realWS, "pkg") {
+		t.Fatalf("narrowWalkRoot(pkg) = (%q, %v), want ok", got, ok)
 	}
 }
 

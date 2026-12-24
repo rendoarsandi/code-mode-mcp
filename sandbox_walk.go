@@ -147,7 +147,7 @@ func (s *sandbox) verifyWalkedRegularFile(relSlash, absPath string, mode fs.File
 		if err != nil {
 			return "", false
 		}
-		info, err := os.Stat(resolvedAbs)
+		info, err := s.lstatPath(resolvedAbs)
 		if err != nil || !info.Mode().IsRegular() {
 			return "", false
 		}
@@ -176,13 +176,13 @@ func (s *sandbox) walkLiteralEntry(realRoot, lit string, ignoreGlobs compiledGlo
 			return walkedFile{}, false
 		}
 		cur = filepath.Join(cur, seg)
-		fi, err := os.Lstat(cur)
+		fi, err := s.lstatPath(cur)
 		if err != nil || !fi.IsDir() || fi.Mode()&fs.ModeSymlink != 0 {
 			return walkedFile{}, false
 		}
 	}
 	cur = filepath.Join(cur, segs[len(segs)-1])
-	fi, err := os.Lstat(cur)
+	fi, err := s.lstatPath(cur)
 	if err != nil {
 		return walkedFile{}, false
 	}
@@ -193,7 +193,7 @@ func (s *sandbox) walkLiteralEntry(realRoot, lit string, ignoreGlobs compiledGlo
 	return walkedFile{rel: lit, abs: abs, verified: true}, true
 }
 
-func narrowWalkRoot(realRoot, staticPrefix string, ignoreGlobs compiledGlobSet) (string, bool) {
+func (s *sandbox) narrowWalkRoot(realRoot, staticPrefix string, ignoreGlobs compiledGlobSet) (string, bool) {
 	if staticPrefix == "" {
 		return realRoot, true
 	}
@@ -213,7 +213,7 @@ func narrowWalkRoot(realRoot, staticPrefix string, ignoreGlobs compiledGlobSet) 
 			return "", false
 		}
 		cur = filepath.Join(cur, seg)
-		fi, err := os.Lstat(cur)
+		fi, err := s.lstatPath(cur)
 		if err != nil || !fi.IsDir() || fi.Mode()&fs.ModeSymlink != 0 {
 			return "", false
 		}
@@ -468,7 +468,7 @@ func walkFiltered[T any](
 	}
 
 	// Narrow traversal root when pattern has a static directory prefix.
-	walkRoot, ok := narrowWalkRoot(realRoot, includeGlob.staticPrefix, ignoreGlobs)
+	walkRoot, ok := s.narrowWalkRoot(realRoot, includeGlob.staticPrefix, ignoreGlobs)
 	if !ok {
 		return nil, false, nil
 	}

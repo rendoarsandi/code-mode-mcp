@@ -15,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"code-mode-mcp/internal/safepath"
 )
 
 func referenceZipReadLineSlice(text string, startLine, endLine int, hasEnd bool) string {
@@ -1234,5 +1236,83 @@ func TestZipOpenRejectsExcessiveEntryCountBeforeAllocation(t *testing.T) {
 
 	if _, _, _, _, _, err := openZipReader(z64Path, newExecLedger()); err == nil || !strings.Contains(err.Error(), "zip central directory entry count") {
 		t.Fatalf("expected ZIP64 entry count limit error, got: %v", err)
+	}
+}
+
+func TestZipCacheFreshnessUsesPinnedRootLstat(t *testing.T) {
+	base := t.TempDir()
+	ws := filepath.Join(base, "ws")
+	outside := filepath.Join(base, "outside")
+	mustMkdirAll(t, filepath.Join(ws, "sub"))
+	mustMkdirAll(t, filepath.Join(outside, "sub"))
+
+	wsZipBytes := makeZipBytes(t, []zipTestEntry{{name: "a.txt", data: []byte("workspace-data")}})
+	outsideZipBytes := makeZipBytes(t, []zipTestEntry{{name: "a.txt", data: []byte("outside-secret")}})
+
+	realWS, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsZip := filepath.Join(realWS, "sub", "archive.zip")
+	outsideZip := filepath.Join(outside, "sub", "archive.zip")
+	mustWriteBytes(t, wsZip, wsZipBytes)
+	mustWriteBytes(t, outsideZip, outsideZipBytes)
+
+	pinned, err := safepath.OpenRoot(realWS)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer pinned.Close()
+
+	sb := &sandbox{
+		ctx:        context.Background(),
+		root:       realWS,
+		realRoot:   realWS,
+		pinnedRoot: pinned,
+		readOnly:   false, // force verifyDisk=true on every getZipArchive call
+		staged:     make(map[string][]byte),
+		ledger:     newExecLedger(),
+	}
+	defer sb.closeZipCache()
+
+	// 1. Prime cache and verify subsequent call hits cache via pinnedRoot.Lstat + os.SameFile.
+	za1, err := sb.getZipArchive(wsZip)
+	if err != nil {
+		t.Fatalf("first getZipArchive: %v", err)
+	}
+	za2, err := sb.getZipArchive(wsZip)
+	if err != nil {
+		t.Fatalf("second getZipArchive: %v", err)
+	}
+	if za1 != za2 {
+		t.Fatalf("expected cached zipArchive reuse via pinnedRoot.Lstat + os.SameFile")
+	}
+
+	// 2. Replace the archive with a symlink to outsideZip: freshness check via s.lstatPath
+	// must invalidate the cache entry and reject opening the symlink.
+	if err := os.Remove(wsZip); err != nil {
+		t.Fatal(err)
+	}
+	mustSymlink(t, outsideZip, wsZip)
+	if za3, err := sb.getZipArchive(wsZip); err == nil {
+		t.Fatalf("getZipArchive after leaf symlink swap unexpectedly succeeded: %+v", za3)
+	}
+
+	// 3. Also test ancestor directory symlink swap: restore regular archive, prime cache,
+	// then replace sub/ with a symlink to outside/sub/.
+	if err := os.Remove(wsZip); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteBytes(t, wsZip, wsZipBytes)
+	if _, err := sb.getZipArchive(wsZip); err != nil {
+		t.Fatalf("re-prime getZipArchive: %v", err)
+	}
+	subDir := filepath.Join(realWS, "sub")
+	if err := os.RemoveAll(subDir); err != nil {
+		t.Fatal(err)
+	}
+	mustSymlink(t, filepath.Join(outside, "sub"), subDir)
+	if za4, err := sb.getZipArchive(wsZip); err == nil {
+		t.Fatalf("getZipArchive after ancestor symlink swap unexpectedly succeeded: %+v", za4)
 	}
 }
