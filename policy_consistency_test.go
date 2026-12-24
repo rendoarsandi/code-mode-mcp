@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -149,5 +151,170 @@ func TestBenchmarkHybridArmShellParity(t *testing.T) {
 	armCodemode := bench.ArmPolicyPrompt("codemode")
 	if !strings.Contains(armCodemode, "code_read") || !strings.Contains(armCodemode, "code_exec") {
 		t.Errorf("ArmPolicyPrompt(codemode) must instruct using code_read and code_exec")
+	}
+}
+
+func findLineWithPrefix(content, prefix string) string {
+	for _, line := range strings.Split(content, "\n") {
+		if strings.HasPrefix(line, prefix) {
+			return line
+		}
+	}
+	return ""
+}
+
+func TestDocsCLIFlagsAndHelperCoverage(t *testing.T) {
+	readme := readPolicyFile(t, "README.md")
+	agents := readPolicyFile(t, "AGENTS.md")
+
+	// Every CLI flag and CODE_MODE_* env var defined in main.go must be documented in README.md.
+	flags, envVars := extractMainFlagsAndEnvVars(t)
+	if len(flags) == 0 || len(envVars) == 0 {
+		t.Fatalf("failed to extract CLI flags (%v) or env vars (%v) from main.go", flags, envVars)
+	}
+	for _, f := range flags {
+		if !strings.Contains(readme, f) {
+			t.Errorf("README.md is missing CLI flag %q defined in main.go", f)
+		}
+	}
+	for _, e := range envVars {
+		if !strings.Contains(readme, e) {
+			t.Errorf("README.md is missing environment variable %q defined in main.go", e)
+		}
+	}
+
+	// README.md code_read summary line must cover all read-only helpers and globals.
+	codeReadLine := findLineWithPrefix(readme, "- `code_read`")
+	if codeReadLine == "" {
+		t.Fatal("README.md missing '- `code_read`' summary bullet")
+	}
+	for _, tok := range []string{
+		"fs.readMany",
+		"fs.grepMany",
+		"net.fetch",
+		"GET/HEAD",
+		"preview",
+		"console.*",
+		"session.*",
+		"vars",
+	} {
+		if !strings.Contains(codeReadLine, tok) {
+			t.Errorf("README.md code_read summary missing %q", tok)
+		}
+	}
+
+	// README.md code_exec summary line must document all active guardrails and -workers.
+	codeExecLine := findLineWithPrefix(readme, "- `code_exec`")
+	if codeExecLine == "" {
+		t.Fatal("README.md missing '- `code_exec`' summary bullet")
+	}
+	for _, tok := range []string{
+		fmt.Sprintf("%d shell", maxShellCallsPerExec),
+		fmt.Sprintf("%d net", maxNetCallsPerExec),
+		fmt.Sprintf("%d MiB reads", maxReadBytesPerExec>>20),
+		fmt.Sprintf("%d MiB stat scan", maxStatScanBytesPerExec>>20),
+		fmt.Sprintf("%d concurrent jobs", maxConcurrentJobs),
+		"-workers",
+		"CODE_MODE_WORKERS",
+	} {
+		if !strings.Contains(codeExecLine, tok) {
+			t.Errorf("README.md code_exec summary missing guardrail/flag %q", tok)
+		}
+	}
+
+	// Key helpers must be documented in both AGENTS.md and README.md.
+	for _, helper := range []string{"fs.grepMany", "fs.replaceAll"} {
+		if !strings.Contains(agents, helper) {
+			t.Errorf("AGENTS.md missing key helper %q", helper)
+		}
+		if !strings.Contains(readme, helper) {
+			t.Errorf("README.md missing key helper %q", helper)
+		}
+	}
+}
+
+func TestAgentsPackageAndModuleInventory(t *testing.T) {
+	agents := readPolicyFile(t, "AGENTS.md")
+
+	// Every internal/* and cmd/* package directory must be listed in AGENTS.md.
+	for _, parent := range []string{"internal", "cmd"} {
+		entries, err := os.ReadDir(parent)
+		if err != nil {
+			t.Fatalf("read dir %s: %v", parent, err)
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+				continue
+			}
+			pkgPath := filepath.ToSlash(filepath.Join(parent, entry.Name())) + "/"
+			if !strings.Contains(agents, pkgPath) {
+				t.Errorf("AGENTS.md package inventory missing %q", pkgPath)
+			}
+		}
+	}
+
+	// Core root subsystem files and split bench/ modules must remain documented.
+	for _, mod := range []string{
+		"main.go",
+		"mcp_rpc.go",
+		"stdio_transport.go",
+		"exec_format.go",
+		"audit.go",
+		"glob.go",
+		"sandbox_*.go",
+		"zip_cache.go",
+		"zip_io.go",
+		"offline_accuracy.go",
+		"offline_tokens.go",
+		"offline_report.go",
+		"mcp_handlers.go",
+		"tasks.go",
+		"live.go",
+		"mcpclient.go",
+	} {
+		if !strings.Contains(agents, mod) {
+			t.Errorf("AGENTS.md module inventory missing %q", mod)
+		}
+	}
+}
+
+func TestWorktreeArmPromptSignaturesAndHelpers(t *testing.T) {
+	hybrid := bench.WorktreeArmPrompt("hybrid", "/tmp/wt", "sample task")
+	codemode := bench.WorktreeArmPrompt("codemode", "/tmp/wt", "sample task")
+
+	// Both hybrid and codemode prompts must show optional '?' markers on search and read helpers.
+	optionalSigs := []string{
+		"fs.callers(sym, glob?, {ignore}?)",
+		"fs.grepMany(pats, globOrDir?, opts?)",
+		"fs.readFn(path, symOrArr, maxLines?)",
+		"fs.readFnAt(path, line, maxLines?)",
+		"fs.readSmart(pathOrArr, opts?)",
+		"fs.read(path, start?, end?)",
+	}
+	for name, prompt := range map[string]string{
+		"WorktreeArmPrompt(hybrid)":   hybrid,
+		"WorktreeArmPrompt(codemode)": codemode,
+	} {
+		for _, sig := range optionalSigs {
+			if !strings.Contains(prompt, sig) {
+				t.Errorf("%s missing optional-parameter signature %q", name, sig)
+			}
+		}
+	}
+
+	// Codemode prompt must include fs.callers text?, fs.replaceAll, grep flags, and sh.check non-enumerable outputs.
+	for _, tok := range []string{
+		"text?",
+		"fs.replaceAll",
+		"ignoreCase:true",
+		"flags",
+		"non-enumerable",
+		".stdout",
+		".stderr",
+		".output",
+	} {
+		if !strings.Contains(codemode, tok) {
+			t.Errorf("WorktreeArmPrompt(codemode) missing expected helper detail %q", tok)
+		}
 	}
 }

@@ -13,10 +13,14 @@
   - Fallback to native `edit_file` / `write_file` only when `code-mode` MCP is unavailable, the file is outside the workspace jail, or a `code_exec` edit hits escaping friction.
 
 ## Repository Structure
-- Root (`package main`): MCP server (`main.go`), Goja JS sandbox & host APIs (`sandbox.go`, `readfn.go`, `symbols_go.go`, `symbols_scan.go`, `readsmart_format.go`, `diff.go`, `grep_matcher.go`, `sessions.go`, `jobs.go`, `wave.go`, `zip.go`).
+- Root (`package main`):
+  - MCP server & stdio RPC (`main.go`, `mcp_rpc.go`, `stdio_transport.go`, `exec_format.go`, `audit.go`).
+  - Goja JS sandbox & host APIs (`sandbox.go`, `sandbox_*.go` — FS read/search/write/batch/walk/stat/edit/diff, git containment/guards, net, shell, console, output, Goja helpers).
+  - Symbol/function/smart-read & search engines (`readfn.go`, `readsmart_exec.go`, `readsmart_format.go`, `symbols_*.go`, `grep_matcher.go`, `glob.go`, `scan_reader.go`, `diff.go`).
+  - Runtime infrastructure (`sessions.go`, `jobs.go`, `wave.go`, `zip.go`, `zip_cache.go`, `zip_io.go`).
 - `internal/safepath/`: Workspace jail & symlink/FIFO containment helpers.
 - `internal/mcpschema/`: Canonical MCP tool schemas shared by server and bench harness.
-- `bench/`: Offline accuracy/token benchmarks (`offline.go`, `fixtures.go`, `tokens.go`), native baseline executor (`native_tools.go`), MCP live A/B harness (`mcp_harness.go`), and automated detached `git worktree` A/B runner (`worktree.go`, `worktree_runner.go`).
+- `bench/`: Offline accuracy/token benchmarks (`offline.go`, `offline_accuracy.go`, `offline_tokens.go`, `offline_report.go`, `fixtures.go`, `tokens.go`), native baseline executor (`native_tools.go`), MCP live A/B harness (`mcp_harness.go`, `mcp_rpc.go`, `mcp_handlers.go`, `tasks.go`, `live.go`, `mcpclient.go`), and automated detached `git worktree` A/B runner (`worktree.go`, `worktree_runner.go`).
 - `cmd/bench/`: CLI entrypoint (`offline`, `mcp`, `live`, `worktree`).
 - `skills/code-mode/SKILL.md`: Bundled global agent skill shipped with the repo (copy to `~/.gemini/skills/code-mode/SKILL.md` or `~/.agents/skills/code-mode/SKILL.md` on install).
 
