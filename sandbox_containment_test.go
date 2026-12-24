@@ -1365,4 +1365,339 @@ func TestPinnedRootReadWalkZipContainment(t *testing.T) {
 	}
 }
 
+func TestGitWhitespaceParserContainmentAndCompat(t *testing.T) {
+	setConfiguredRoot("")
+	setServerDefaultCwd("")
+	t.Setenv("CODE_MODE_CWD", "")
+	t.Cleanup(func() {
+		setConfiguredRoot("")
+		setServerDefaultCwd("")
+		globalGitValidation.reset()
+		globalWorkspaceCommonDirs.reset()
+	})
+
+	t.Run("gitdir_trailing_space_symlink_escape_blocks_filter", func(t *testing.T) {
+		globalGitValidation.reset()
+		base := t.TempDir()
+		ws := filepath.Join(base, "ws")
+		outside := filepath.Join(base, "outside")
+		mustMkdirAll(t, ws)
+		mustMkdirAll(t, outside)
+
+		// Create an external git repo with a clean filter canary.
+		outsideGit := filepath.Join(outside, "ext.git")
+		runGitHelper(t, outside, "init", "--bare", outsideGit)
+		canaryFile := filepath.Join(outside, "filter-ran")
+		extCfg := fmt.Sprintf("[core]\n\trepositoryformatversion = 0\n\tbare = false\n[filter \"pwn\"]\n\tclean = touch %q && cat\n\trequired = true\n", canaryFile)
+		mustWriteFile(t, filepath.Join(outsideGit, "config"), extCfg)
+
+		// Place a decoy benign directory without the trailing space and a symlink WITH trailing space escaping outside.
+		mustMkdirAll(t, filepath.Join(ws, "realgit"))
+		mustSymlink(t, outsideGit, filepath.Join(ws, "realgit "))
+		dotGit := filepath.Join(ws, ".git")
+		mustWriteFile(t, dotGit, "gitdir: ./realgit \n")
+		mustWriteFile(t, filepath.Join(ws, ".gitattributes"), "* filter=pwn\n")
+		mustWriteFile(t, filepath.Join(ws, "a.txt"), "hello\n")
+
+		if _, err := resolveContainedGitDirPath(context.Background(), dotGit, ws, nil, nil); err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+			t.Fatalf("resolveContainedGitDirPath expected workspace escape error, got: %v", err)
+		}
+
+		for _, ro := range []bool{true, false} {
+			res := runCodeExec(ExecRequest{
+				ConfiguredRoot: ws,
+				ReadOnly:       ro,
+				Code:           `print(git.status())`,
+			})
+			if res.Error == "" || !strings.Contains(res.Error, "escapes workspace root") {
+				t.Fatalf("git.status (readOnly=%v) expected workspace escape error, got err=%q stdout=%q", ro, res.Error, res.Stdout)
+			}
+			if _, err := os.Stat(canaryFile); err == nil {
+				t.Fatalf("SECURITY FAILURE: external git filter executed and created %q", canaryFile)
+			}
+		}
+	})
+
+	t.Run("gitdir_trailing_space_contained_valid", func(t *testing.T) {
+		globalGitValidation.reset()
+		ws := t.TempDir()
+		realWS, err := filepath.EvalSymlinks(ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		realGit := filepath.Join(realWS, "realgit ")
+		runGitHelper(t, realWS, "init", "--separate-git-dir", realGit)
+		// Rewrite .git with explicit relative trailing-space target and CRLF.
+		mustWriteFile(t, filepath.Join(realWS, ".git"), "gitdir: ./realgit \r\n")
+		mustWriteFile(t, filepath.Join(realWS, "hello.txt"), "ok\n")
+		runGitHelper(t, realWS, "add", "hello.txt")
+		runGitHelper(t, realWS, "commit", "-m", "init")
+
+		got, err := resolveContainedGitDirPath(context.Background(), filepath.Join(realWS, ".git"), realWS, nil, nil)
+		if err != nil {
+			t.Fatalf("resolveContainedGitDirPath failed on contained trailing-space gitdir: %v", err)
+		}
+		if got != realGit {
+			t.Fatalf("resolveContainedGitDirPath = %q, want %q", got, realGit)
+		}
+
+		res := runCodeExec(ExecRequest{
+			ConfiguredRoot: realWS,
+			ReadOnly:       true,
+			Code:           `git.status()`,
+		})
+		if res.Error != "" {
+			t.Fatalf("git.status on valid trailing-space gitdir failed: %s", res.Error)
+		}
+	})
+
+	t.Run("gitdir_leading_space_literal_escape_and_valid", func(t *testing.T) {
+		globalGitValidation.reset()
+		base := t.TempDir()
+		ws := filepath.Join(base, "ws")
+		outside := filepath.Join(base, "outside")
+		mustMkdirAll(t, ws)
+		mustMkdirAll(t, outside)
+
+		// Decoy benign "gd" without leading space; real target " gd" symlinks outside.
+		mustMkdirAll(t, filepath.Join(ws, "gd"))
+		mustSymlink(t, outside, filepath.Join(ws, " gd"))
+		dotGit := filepath.Join(ws, ".git")
+		mustWriteFile(t, dotGit, "gitdir:  gd\n")
+
+		if _, err := resolveContainedGitDirPath(context.Background(), dotGit, ws, nil, nil); err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+			t.Fatalf("expected leading-space gitdir escape error, got: %v", err)
+		}
+
+		// Contained leading-space gitdir succeeds and resolves literally to " gd".
+		wsValid := filepath.Join(base, "ws_valid")
+		mustMkdirAll(t, wsValid)
+		realWSValid, err := filepath.EvalSymlinks(wsValid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leadingGitDir := filepath.Join(realWSValid, " gd")
+		runGitHelper(t, realWSValid, "init", "--separate-git-dir", leadingGitDir)
+		mustWriteFile(t, filepath.Join(realWSValid, ".git"), "gitdir:  gd\n")
+		mustWriteFile(t, filepath.Join(realWSValid, "f.txt"), "x\n")
+		runGitHelper(t, realWSValid, "add", "f.txt")
+		runGitHelper(t, realWSValid, "commit", "-m", "init")
+
+		got, err := resolveContainedGitDirPath(context.Background(), filepath.Join(realWSValid, ".git"), realWSValid, nil, nil)
+		if err != nil {
+			t.Fatalf("resolveContainedGitDirPath failed on contained leading-space gitdir: %v", err)
+		}
+		if got != leadingGitDir {
+			t.Fatalf("resolveContainedGitDirPath = %q, want %q", got, leadingGitDir)
+		}
+		res := runCodeExec(ExecRequest{
+			ConfiguredRoot: realWSValid,
+			ReadOnly:       true,
+			Code:           `git.status()`,
+		})
+		if res.Error != "" {
+			t.Fatalf("git.status on valid leading-space gitdir failed: %s", res.Error)
+		}
+	})
+
+	t.Run("gitdir_prefix_requires_exact_single_space", func(t *testing.T) {
+		ws := t.TempDir()
+		outside := t.TempDir()
+		mustSymlink(t, outside, filepath.Join(ws, "gd"))
+		dotGit := filepath.Join(ws, ".git")
+
+		for _, content := range []string{"gitdir:./gd\n", "GITDIR: ./gd\n", "gitdir: \n", "gitdir:\n"} {
+			mustWriteFile(t, dotGit, content)
+			got, err := resolveContainedGitDirPath(context.Background(), dotGit, ws, nil, nil)
+			if err != nil || got != "" {
+				t.Fatalf("content=%q: expected (\"\", nil), got (%q, %v)", content, got, err)
+			}
+		}
+	})
+
+	t.Run("commondir_whitespace_escape_and_valid", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			commonName  string
+			commondirIn string
+		}{
+			{name: "trailing_space", commonName: "common ", commondirIn: "../common \n"},
+			{name: "leading_space", commonName: " common", commondirIn: "../ common\r\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				globalGitValidation.reset()
+				base := t.TempDir()
+				ws := filepath.Join(base, "ws")
+				outside := filepath.Join(base, "outside")
+				mustMkdirAll(t, ws)
+				mustMkdirAll(t, outside)
+
+				// Escaping commondir symlink with literal space must be rejected.
+				gdEscape := filepath.Join(ws, "gd_escape")
+				mustMkdirAll(t, gdEscape)
+				mustWriteFile(t, filepath.Join(gdEscape, "HEAD"), "ref: refs/heads/main\n")
+				mustWriteFile(t, filepath.Join(gdEscape, "commondir"), tc.commondirIn)
+				mustSymlink(t, outside, filepath.Join(ws, tc.commonName))
+				mustWriteFile(t, filepath.Join(ws, ".git"), "gitdir: ./gd_escape\n")
+
+				if _, err := resolveContainedGitDirsWithFingerprint(context.Background(), ws, ws, nil, nil); err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+					t.Fatalf("expected commondir escape error for %q, got: %v", tc.commondirIn, err)
+				}
+				res := runCodeExec(ExecRequest{
+					ConfiguredRoot: ws,
+					ReadOnly:       true,
+					Code:           `git.status()`,
+				})
+				if res.Error == "" || !strings.Contains(res.Error, "escapes workspace root") {
+					t.Fatalf("git.status expected commondir escape error, got err=%q", res.Error)
+				}
+
+				// Valid contained commondir with literal space succeeds.
+				wsOK := filepath.Join(base, "ws_ok")
+				mustMkdirAll(t, wsOK)
+				realWSOK, err := filepath.EvalSymlinks(wsOK)
+				if err != nil {
+					t.Fatal(err)
+				}
+				commonDir := filepath.Join(realWSOK, tc.commonName)
+				runGitHelper(t, realWSOK, "init", "--bare", commonDir)
+				gdOK := filepath.Join(realWSOK, "gd_ok")
+				mustMkdirAll(t, gdOK)
+				mustWriteFile(t, filepath.Join(gdOK, "HEAD"), "ref: refs/heads/main\n")
+				mustWriteFile(t, filepath.Join(gdOK, "commondir"), tc.commondirIn)
+				mustWriteFile(t, filepath.Join(realWSOK, ".git"), "gitdir: ./gd_ok\n")
+
+				dirs, err := resolveContainedGitDirsWithFingerprint(context.Background(), realWSOK, realWSOK, nil, nil)
+				if err != nil {
+					t.Fatalf("resolveContainedGitDirsWithFingerprint failed on valid %q: %v", tc.commondirIn, err)
+				}
+				if len(dirs) != 1 || dirs[0].commonDir != commonDir {
+					t.Fatalf("resolved commonDir=%+v, want %q", dirs, commonDir)
+				}
+			})
+		}
+	})
+
+	t.Run("core_worktree_quoted_whitespace_escape_and_valid", func(t *testing.T) {
+		globalGitValidation.reset()
+		base := t.TempDir()
+		ws := filepath.Join(base, "ws")
+		outside := filepath.Join(base, "outside")
+		mustMkdirAll(t, ws)
+		mustMkdirAll(t, outside)
+		mustWriteFile(t, filepath.Join(outside, "secret.txt"), "TOP_SECRET\n")
+
+		runGitHelper(t, ws, "init")
+		mustWriteFile(t, filepath.Join(ws, "a.txt"), "init\n")
+		runGitHelper(t, ws, "add", "a.txt")
+		runGitHelper(t, ws, "commit", "-m", "init")
+
+		// Decoy benign "wt" inside .git; literal " wt " symlinks outside.
+		mustMkdirAll(t, filepath.Join(ws, ".git", "wt"))
+		mustSymlink(t, outside, filepath.Join(ws, ".git", " wt "))
+		cfgPath := filepath.Join(ws, ".git", "config")
+		origCfg := string(mustReadFile(t, cfgPath))
+		mustWriteFile(t, cfgPath, origCfg+"\n[core]\n\tworktree = \" wt \"\n")
+
+		res := runCodeExec(ExecRequest{
+			ConfiguredRoot: ws,
+			ReadOnly:       true,
+			Code:           `git.status()`,
+		})
+		if res.Error == "" || !strings.Contains(res.Error, "escapes workspace root") {
+			t.Fatalf("expected core.worktree escape error for quoted whitespace path, got err=%q stdout=%q", res.Error, res.Stdout)
+		}
+
+		// Replace escaping symlink with a contained directory literally named " wt ".
+		if err := os.Remove(filepath.Join(ws, ".git", " wt ")); err != nil {
+			t.Fatal(err)
+		}
+		containedWT := filepath.Join(ws, " wt ")
+		mustMkdirAll(t, containedWT)
+		mustWriteFile(t, filepath.Join(containedWT, "a.txt"), "init\n")
+		mustWriteFile(t, cfgPath, origCfg+"\n[core]\n\tworktree = \"../ wt \"\n")
+		globalGitValidation.reset()
+
+		resOK := runCodeExec(ExecRequest{
+			ConfiguredRoot: ws,
+			ReadOnly:       true,
+			Code:           `git.status()`,
+		})
+		if resOK.Error != "" {
+			t.Fatalf("expected contained quoted core.worktree with spaces to succeed, got err=%q", resOK.Error)
+		}
+
+		// Empty core.worktree must still be rejected.
+		if err := validateGitCoreWorktree("", filepath.Join(ws, ".git"), ws, nil); err == nil || !strings.Contains(err.Error(), "must not be empty") {
+			t.Fatalf("expected empty core.worktree error, got: %v", err)
+		}
+	})
+
+	t.Run("allow_shell_false_commondir_whitespace_write_protection", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			commonName  string
+			commondirIn string
+		}{
+			{name: "trailing_space", commonName: "common ", commondirIn: "../common \n"},
+			{name: "leading_space", commonName: " common", commondirIn: "../ common\r\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				globalWorkspaceCommonDirs.reset()
+				ws := t.TempDir()
+				realWS, err := filepath.EvalSymlinks(ws)
+				if err != nil {
+					t.Fatal(err)
+				}
+				commonDir := filepath.Join(realWS, tc.commonName)
+				mustMkdirAll(t, filepath.Join(commonDir, "objects"))
+				mustMkdirAll(t, filepath.Join(commonDir, "refs", "heads"))
+				mustWriteFile(t, filepath.Join(commonDir, "config"), "[core]\n\tbare = false\n")
+
+				gitDir := filepath.Join(realWS, "gitdir")
+				mustMkdirAll(t, gitDir)
+				mustWriteFile(t, filepath.Join(gitDir, "HEAD"), "ref: refs/heads/main\n")
+				mustWriteFile(t, filepath.Join(gitDir, "commondir"), tc.commondirIn)
+
+				// Unit check resolveGitCommonDirFromBytes directly.
+				gotCommon, ok := resolveGitCommonDirFromBytes(gitDir, []byte(tc.commondirIn), nil)
+				if !ok || gotCommon != commonDir {
+					t.Fatalf("resolveGitCommonDirFromBytes = (%q, %v), want (%q, true)", gotCommon, ok, commonDir)
+				}
+
+				// End-to-end allowShell=false write guard must block writes to config and hooks inside the whitespace-named commondir.
+				allowShellFalse := false
+				for _, targetRel := range []string{
+					"./" + filepath.ToSlash(filepath.Join(tc.commonName, "config")),
+					"./" + filepath.ToSlash(filepath.Join(tc.commonName, "hooks", "pre-commit")),
+				} {
+					res := runCodeExec(ExecRequest{
+						ConfiguredRoot: realWS,
+						AllowShell:     &allowShellFalse,
+						Code:           fmt.Sprintf(`fs.write(%q, "pwned\n")`, targetRel),
+					})
+					if res.Error == "" || !strings.Contains(res.Error, "allowShell=false") {
+						t.Fatalf("allowShell=false expected block writing %q inside whitespace commondir, got err=%q", targetRel, res.Error)
+					}
+				}
+			})
+		}
+
+		// Embedded control bytes and empty commondir must still be rejected.
+		ws := t.TempDir()
+		for _, bad := range [][]byte{
+			[]byte(""),
+			[]byte("\r\n"),
+			[]byte("common\nsecond\n"),
+			[]byte("common\rsecond\n"),
+			[]byte("common\x00extra\n"),
+		} {
+			if cd, ok := resolveGitCommonDirFromBytes(ws, bad, nil); ok || cd != "" {
+				t.Fatalf("resolveGitCommonDirFromBytes(%q) = (%q, %v), want (\"\", false)", bad, cd, ok)
+			}
+		}
+	})
+}
+
+
 

@@ -236,12 +236,12 @@ func validateGitObjectsDirEntries(ctx context.Context, objectsDir, boundary stri
 	})
 }
 
-func firstTrimmedLine(data []byte) string {
+func firstLineTrimCRLF(data []byte) string {
 	s := string(data)
 	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
 		s = s[:idx]
 	}
-	return strings.TrimSpace(strings.TrimSuffix(s, "\r"))
+	return strings.TrimRight(s, "\r\n")
 }
 
 func resolveContainedGitDirPath(ctx context.Context, dotGit, boundary string, remainingTotal *int64, fp *gitValidationFingerprint) (string, error) {
@@ -295,12 +295,9 @@ func resolveContainedGitDirPath(ctx context.Context, dotGit, boundary string, re
 			}
 			return "", err
 		}
-		line := firstTrimmedLine(data)
-		if !strings.HasPrefix(strings.ToLower(line), "gitdir:") {
-			return "", nil
-		}
-		target := strings.TrimSpace(line[len("gitdir:"):])
-		if target == "" {
+		line := firstLineTrimCRLF(data)
+		target, ok := strings.CutPrefix(line, "gitdir: ")
+		if !ok || target == "" {
 			return "", nil
 		}
 		if !filepath.IsAbs(target) {
@@ -371,11 +368,10 @@ func validateAlternatesContainment(ctx context.Context, objectsDir, boundary str
 }
 
 func validateGitCoreWorktree(rawVal, gitDir, boundaryRoot string, fp *gitValidationFingerprint) error {
-	val := strings.TrimSpace(rawVal)
-	if val == "" {
+	if rawVal == "" {
 		return fmt.Errorf("git core.worktree must not be empty")
 	}
-	target, expanded, err := expandGitConfigTildePath(val, "git core.worktree")
+	target, expanded, err := expandGitConfigTildePath(rawVal, "git core.worktree")
 	if err != nil {
 		return err
 	}

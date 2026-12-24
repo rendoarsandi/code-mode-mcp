@@ -65,7 +65,7 @@ func (st *gitDirDiscoveryState) resolveCommonDir(cleanGitDir string) (string, er
 		}
 		return "", err
 	}
-	commonTarget := firstTrimmedLine(commondirBytes)
+	commonTarget := firstLineTrimCRLF(commondirBytes)
 	if commonTarget == "" {
 		return "", nil
 	}
