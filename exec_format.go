@@ -158,11 +158,14 @@ func renderInlineResult(v any) string {
 
 func compactPrettyJSONString(s string) (string, bool) {
 	trimmed := strings.TrimSpace(s)
-	if len(trimmed) < 2 || strings.IndexByte(trimmed, '\n') < 0 {
+	if len(trimmed) < 2 {
 		return s, false
 	}
 	first, last := trimmed[0], trimmed[len(trimmed)-1]
 	if !((first == '{' && last == '}') || (first == '[' && last == ']')) {
+		return s, false
+	}
+	if strings.IndexByte(trimmed, '\n') < 0 {
 		return s, false
 	}
 	var buf bytes.Buffer

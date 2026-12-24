@@ -409,6 +409,15 @@ func (b *boundedBuffer) Render() (stdout string, truncated bool, totalBytes int,
 	if totalBytes <= b.limit && !b.fullOverflow {
 		return fullStr, false, totalBytes, totalBytes, 0, ""
 	}
+	if !b.fullOverflow {
+		if compacted, ok := compactPrettyJSONString(fullStr); ok {
+			fullStr = compacted
+			totalBytes = len(compacted)
+			if totalBytes <= b.limit {
+				return fullStr, false, totalBytes, totalBytes, 0, ""
+			}
+		}
+	}
 	// Preserve exact head-only truncation for small budgets (<512 bytes) where splitting makes no sense.
 	if b.limit < 512 {
 		head := snapHeadPrefix(fullStr, b.limit)

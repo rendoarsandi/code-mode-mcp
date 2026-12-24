@@ -414,3 +414,307 @@ func BenchmarkExecFormatPipeline(b *testing.B) {
 		})
 	}
 }
+
+func TestCompactPrettyJSONString(t *testing.T) {
+	cases := []struct {
+		name        string
+		input       string
+		wantCompact bool
+		wantOut     string
+	}{
+		{
+			name:        "empty",
+			input:       "",
+			wantCompact: false,
+		},
+		{
+			name:        "single_char",
+			input:       "{",
+			wantCompact: false,
+		},
+		{
+			name:        "non_json_multiline",
+			input:       "line 1\nline 2\nline 3\n",
+			wantCompact: false,
+		},
+		{
+			name:        "single_line_json_object",
+			input:       `{"a": 1, "b": 2}`,
+			wantCompact: false,
+		},
+		{
+			name:        "single_line_json_array",
+			input:       `[1, 2, 3]`,
+			wantCompact: false,
+		},
+		{
+			name:        "pretty_object_with_trailing_newline",
+			input:       "{\n  \"a\": 1,\n  \"b\": \"hello\"\n}\n",
+			wantCompact: true,
+			wantOut:     `{"a":1,"b":"hello"}`,
+		},
+		{
+			name:        "pretty_array_with_surrounding_space",
+			input:       "  [\n  1,\n  2,\n  3\n]  \n",
+			wantCompact: true,
+			wantOut:     `[1,2,3]`,
+		},
+		{
+			name:        "malformed_braces",
+			input:       "{\n  not valid json\n}\n",
+			wantCompact: false,
+		},
+		{
+			name:        "malformed_brackets",
+			input:       "[\n  1, 2, ,\n]\n",
+			wantCompact: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := compactPrettyJSONString(tc.input)
+			if ok != tc.wantCompact {
+				t.Fatalf("compactPrettyJSONString() ok = %v, want %v (got=%q)", ok, tc.wantCompact, got)
+			}
+			if tc.wantCompact {
+				if got != tc.wantOut {
+					t.Fatalf("compactPrettyJSONString() = %q, want %q", got, tc.wantOut)
+				}
+			} else if got != tc.input {
+				t.Fatalf("expected original string on false return, got %q", got)
+			}
+		})
+	}
+}
+
+func TestBoundedBufferRenderCompactsPrettyJSON(t *testing.T) {
+	dir := t.TempDir()
+
+	t.Run("print_and_console_log_11kb_pretty_json_fits_inline", func(t *testing.T) {
+		for _, fn := range []string{"print", "console.log"} {
+			t.Run(fn, func(t *testing.T) {
+				code := fmt.Sprintf(`
+					const items = [];
+					for (let i = 0; i < 100; i++) {
+						items.push({ id: i, file: "internal/pkg/service_" + i + ".go", status: "ok", count: i * 2 });
+					}
+					const payload = JSON.stringify({ total: items.length, items }, null, 2);
+					%s(payload);
+				`, fn)
+				res := runCodeExec(ExecRequest{
+					Code:     code,
+					Cwd:      dir,
+					ReadOnly: true,
+				})
+				if res.Error != "" {
+					t.Fatalf("unexpected error: %s", res.Error)
+				}
+				if res.Truncated {
+					t.Fatalf("expected ~11KB pretty JSON (~7.6KB compact) to return untruncated, got totalBytes=%d shownBytes=%d",
+						res.TotalBytes, res.ShownBytes)
+				}
+				if res.OutputId != "" {
+					t.Fatalf("expected empty OutputId when untruncated, got %q", res.OutputId)
+				}
+				if res.NextOffset != 0 {
+					t.Fatalf("expected NextOffset=0 when untruncated, got %d", res.NextOffset)
+				}
+				if res.TotalBytes != len(res.Stdout) || res.ShownBytes != len(res.Stdout) {
+					t.Fatalf("expected TotalBytes (%d) and ShownBytes (%d) to equal len(Stdout) (%d)",
+						res.TotalBytes, res.ShownBytes, len(res.Stdout))
+				}
+				formatted := formatExecResult(res)
+				if len(formatted) > maxOutByteLimit {
+					t.Fatalf("expected formatted response <= %d bytes, got %d", maxOutByteLimit, len(formatted))
+				}
+				var decoded struct {
+					Total int              `json:"total"`
+					Items []map[string]any `json:"items"`
+				}
+				if err := json.Unmarshal([]byte(res.Stdout), &decoded); err != nil {
+					t.Fatalf("expected valid compacted JSON stdout, unmarshal err: %v", err)
+				}
+				if decoded.Total != 100 || len(decoded.Items) != 100 {
+					t.Fatalf("expected 100 items preserved losslessly, got total=%d len=%d", decoded.Total, len(decoded.Items))
+				}
+			})
+		}
+	})
+
+	t.Run("large_pretty_json_compacts_before_truncation_and_cache", func(t *testing.T) {
+		code := `
+			const items = [];
+			for (let i = 0; i < 250; i++) {
+				items.push({ id: i, file: "internal/pkg/service_" + i + ".go", status: "ok", detail: "value_" + i });
+			}
+			print(JSON.stringify({ total: items.length, items }, null, 2));
+		`
+		res := runCodeExec(ExecRequest{
+			Code:      code,
+			Cwd:       dir,
+			ReadOnly:  true,
+			SessionId: "sess-large-pretty",
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		if !res.Truncated {
+			t.Fatalf("expected >20KB pretty JSON that exceeds limit after compaction to truncate")
+		}
+		if res.OutputId == "" {
+			t.Fatalf("expected OutputId to be populated for truncated compacted JSON")
+		}
+		if !strings.Contains(res.Stdout, "bytes omitted") {
+			t.Fatalf("expected head-and-tail truncation marker in stdout")
+		}
+		formatted := formatExecResult(res)
+		if len(formatted) > maxOutByteLimit {
+			t.Fatalf("expected formatted response <= %d bytes, got %d", maxOutByteLimit, len(formatted))
+		}
+
+		canonDir, err := resolveCanonicalDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cached, ok := globalOutputCache.get(res.OutputId, "sess-large-pretty", canonDir)
+		if !ok {
+			t.Fatalf("expected OutputId %q to be cached", res.OutputId)
+		}
+		if strings.Contains(cached, "\n") {
+			t.Fatalf("expected cached fullText to be compacted single-line JSON")
+		}
+		if res.TotalBytes != len(cached) {
+			t.Fatalf("expected TotalBytes (%d) to match compacted cached length (%d)", res.TotalBytes, len(cached))
+		}
+		var decoded struct {
+			Total int              `json:"total"`
+			Items []map[string]any `json:"items"`
+		}
+		if err := json.Unmarshal([]byte(cached), &decoded); err != nil {
+			t.Fatalf("expected cached fullText to be valid JSON: %v", err)
+		}
+		if decoded.Total != 250 || len(decoded.Items) != 250 {
+			t.Fatalf("expected 250 items in cached compacted JSON, got total=%d len=%d", decoded.Total, len(decoded.Items))
+		}
+
+		// Continuation page via outputId should also stay within limit.
+		page := runCodeExec(ExecRequest{
+			Cwd:          dir,
+			ReadOnly:     true,
+			SessionId:    "sess-large-pretty",
+			OutputId:     res.OutputId,
+			OutputOffset: res.NextOffset,
+		})
+		if page.Error != "" {
+			t.Fatalf("unexpected continuation error: %s", page.Error)
+		}
+		if len(formatExecResult(page)) > maxOutByteLimit {
+			t.Fatalf("expected continuation response <= %d bytes", maxOutByteLimit)
+		}
+	})
+
+	t.Run("under_limit_pretty_json_preserves_formatting", func(t *testing.T) {
+		code := `
+			const obj = { greeting: "hello", items: [1, 2, 3], nested: { a: true, b: false } };
+			print(JSON.stringify(obj, null, 2));
+		`
+		res := runCodeExec(ExecRequest{
+			Code:     code,
+			Cwd:      dir,
+			ReadOnly: true,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		if res.Truncated {
+			t.Fatalf("expected small pretty JSON not to truncate")
+		}
+		if !strings.Contains(res.Stdout, "\n  \"greeting\": \"hello\"") {
+			t.Fatalf("expected original indentation and newlines to be preserved, got:\n%s", res.Stdout)
+		}
+	})
+
+	t.Run("malformed_json_falls_back_to_standard_truncation", func(t *testing.T) {
+		for _, pair := range [][2]string{{"{", "}"}, {"[", "]"}} {
+			name := pair[0] + pair[1]
+			t.Run(name, func(t *testing.T) {
+				code := fmt.Sprintf(`print(%q + "\n" + "  invalid: payload,\n".repeat(700) + %q);`, pair[0], pair[1])
+				res := runCodeExec(ExecRequest{
+					Code:     code,
+					Cwd:      dir,
+					ReadOnly: true,
+				})
+				if res.Error != "" {
+					t.Fatalf("unexpected error: %s", res.Error)
+				}
+				if !res.Truncated {
+					t.Fatalf("expected oversized malformed JSON to truncate")
+				}
+				if res.OutputId == "" {
+					t.Fatalf("expected OutputId for truncated malformed JSON")
+				}
+				if !strings.Contains(res.Stdout, "  invalid: payload,") {
+					t.Fatalf("expected original malformed content in truncated output")
+				}
+			})
+		}
+	})
+
+	t.Run("full_overflow_skips_compaction", func(t *testing.T) {
+		buf := &boundedBuffer{limit: defaultMaxOutByte}
+		// Build > 512 KB pretty JSON array.
+		buf.WriteString("[\n")
+		entry := "  {\"k\": \"0123456789abcdef0123456789abcdef\"},\n"
+		for buf.TotalBytes() <= maxCacheBytes {
+			buf.WriteString(entry)
+		}
+		buf.WriteString("  {\"last\": true}\n]\n")
+		if !buf.fullOverflow {
+			t.Fatalf("expected fullOverflow to be true")
+		}
+		origTotal := buf.TotalBytes()
+		stdout, truncated, totalBytes, _, _, _ := buf.Render()
+		if !truncated {
+			t.Fatalf("expected fullOverflow buffer to truncate")
+		}
+		if totalBytes != origTotal {
+			t.Fatalf("expected fullOverflow Render to preserve raw totalBytes %d, got %d", origTotal, totalBytes)
+		}
+		if !strings.Contains(stdout, "\n  {\"k\":") {
+			t.Fatalf("expected fullOverflow buffer to skip JSON compaction")
+		}
+	})
+
+	t.Run("small_budget_head_only_compacts_before_truncation", func(t *testing.T) {
+		prettySmall := "{\n  \"a\": \"1111111111\",\n  \"b\": \"2222222222\",\n  \"c\": \"3333333333\",\n  \"d\": \"4444444444\",\n  \"e\": \"5555555555\"\n}\n"
+		// Compacted is ~91 bytes, pretty is ~125 bytes.
+		bufFit := &boundedBuffer{limit: 100}
+		bufFit.WriteString(prettySmall)
+		stdout, truncated, totalBytes, shownBytes, nextOffset, fullText := bufFit.Render()
+		if truncated {
+			t.Fatalf("expected small-budget pretty JSON that fits after compaction not to truncate")
+		}
+		if strings.Contains(stdout, "\n") {
+			t.Fatalf("expected compacted output, got %q", stdout)
+		}
+		if totalBytes != len(stdout) || shownBytes != len(stdout) || nextOffset != 0 || fullText != "" {
+			t.Fatalf("unexpected metadata: total=%d shown=%d next=%d fullTextLen=%d", totalBytes, shownBytes, nextOffset, len(fullText))
+		}
+
+		// Still overflows 50-byte budget after compaction -> head-only truncation on compacted string.
+		bufOverflow := &boundedBuffer{limit: 50}
+		bufOverflow.WriteString(prettySmall)
+		stdout, truncated, totalBytes, shownBytes, nextOffset, fullText = bufOverflow.Render()
+		if !truncated {
+			t.Fatalf("expected small-budget pretty JSON still exceeding 50 bytes to truncate")
+		}
+		if strings.Contains(stdout, "\n") || strings.Contains(fullText, "\n") {
+			t.Fatalf("expected compacted stdout and fullText, got stdout=%q fullText=%q", stdout, fullText)
+		}
+		if totalBytes != len(fullText) || shownBytes != len(stdout) || nextOffset != len(stdout) {
+			t.Fatalf("unexpected metadata: total=%d shown=%d next=%d", totalBytes, shownBytes, nextOffset)
+		}
+	})
+}
+
