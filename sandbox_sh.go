@@ -107,7 +107,7 @@ func bindShellAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allow
 		}},
 		hostAPIMethod{"jobs", func(call goja.FunctionCall) goja.Value {
 			_ = requireShellAccess(vm, getSB, "sh.jobs")
-			return vm.ToValue(globalJobs.List())
+			return toJSArrayWithProps(vm, globalJobs.List(), nil)
 		}},
 		hostAPIMethod{"wait", func(call goja.FunctionCall) goja.Value {
 			sb := requireShellAccess(vm, getSB, "sh.wait")

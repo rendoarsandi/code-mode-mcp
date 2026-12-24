@@ -6205,20 +6205,20 @@ func TestFSReadFnNullSlotIndexPreservation(t *testing.T) {
 	if len(arr) != 4 {
 		t.Fatalf("expected 4 preserved result slots, got %d: %+v", len(arr), arr)
 	}
-	slot0 := arr[0].(readFnResult)
-	slot1 := arr[1].(readFnResult)
-	slot2 := arr[2].(readFnResult)
-	slot3 := arr[3].(readFnResult)
-	if slot0.Found || slot0.Symbol != "" {
+	slot0 := arr[0].(map[string]any)
+	slot1 := arr[1].(map[string]any)
+	slot2 := arr[2].(map[string]any)
+	slot3 := arr[3].(map[string]any)
+	if found, _ := slot0["found"].(bool); found || slot0["symbol"] != "" {
 		t.Fatalf("expected slot 0 (null) not found with empty symbol, got %+v", slot0)
 	}
-	if !slot1.Found || slot1.Symbol != "Alpha" {
+	if found, _ := slot1["found"].(bool); !found || slot1["symbol"] != "Alpha" {
 		t.Fatalf("expected slot 1 to be Alpha, got %+v", slot1)
 	}
-	if slot2.Found || slot2.Symbol != "" {
+	if found, _ := slot2["found"].(bool); found || slot2["symbol"] != "" {
 		t.Fatalf("expected slot 2 (undefined) not found with empty symbol, got %+v", slot2)
 	}
-	if !slot3.Found || slot3.Symbol != "Beta" {
+	if found, _ := slot3["found"].(bool); !found || slot3["symbol"] != "Beta" {
 		t.Fatalf("expected slot 3 to be Beta, got %+v", slot3)
 	}
 }

@@ -21,28 +21,6 @@ type callerEntry struct {
 	fileIdx   int
 }
 
-// ToJSON is invoked only by Goja's JSON.stringify (via TagFieldNameMapper
-// mapping ToJSON -> toJSON) so empty receiver/text fields are omitted in JS
-// JSON output while Go encoding/json marshals the struct directly using tags
-// without json.Marshaler/appendCompact overhead.
-func (e *callerEntry) ToJSON() map[string]any {
-	m := map[string]any{
-		"file":      e.File,
-		"caller":    e.Caller,
-		"startLine": e.StartLine,
-		"endLine":   e.EndLine,
-		"hitLines":  e.HitLines,
-		"snippets":  e.Snippets,
-	}
-	if e.Receiver != "" {
-		m["receiver"] = e.Receiver
-	}
-	if e.Text != "" {
-		m["text"] = e.Text
-	}
-	return m
-}
-
 func (s *sandbox) expandSearchDirGlob(pattern string) string {
 	pat := strings.ReplaceAll(strings.TrimSpace(pattern), "\\", "/")
 	if pat == "" || strings.ContainsAny(pat, "*?{") || filepath.IsAbs(pat) || filepath.VolumeName(pat) != "" {
@@ -130,28 +108,6 @@ type grepFnEntry struct {
 	fileIdx   int
 }
 
-func (e grepFnEntry) ToJSON() map[string]any {
-	m := map[string]any{
-		"found":     e.Found,
-		"file":      e.File,
-		"symbol":    e.Symbol,
-		"startLine": e.StartLine,
-		"endLine":   e.EndLine,
-		"hitLines":  e.HitLines,
-		"text":      e.Text,
-	}
-	if e.Receiver != "" {
-		m["receiver"] = e.Receiver
-	}
-	if e.Signature != "" {
-		m["signature"] = e.Signature
-	}
-	if e.Truncated {
-		m["truncated"] = true
-	}
-	return m
-}
-
 type symHit struct {
 	File      string `json:"file"`
 	Name      string `json:"name"`
@@ -162,29 +118,6 @@ type symHit struct {
 	EndLine   int    `json:"endLine"`
 	Truncated bool   `json:"truncated,omitempty"`
 	Text      string `json:"text,omitempty"`
-}
-
-func (h symHit) ToJSON() map[string]any {
-	m := map[string]any{
-		"file":    h.File,
-		"name":    h.Name,
-		"kind":    h.Kind,
-		"line":    h.Line,
-		"endLine": h.EndLine,
-	}
-	if h.Receiver != "" {
-		m["receiver"] = h.Receiver
-	}
-	if h.Signature != "" {
-		m["signature"] = h.Signature
-	}
-	if h.Truncated {
-		m["truncated"] = true
-	}
-	if h.Text != "" {
-		m["text"] = h.Text
-	}
-	return m
 }
 
 func fsGrepFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {

@@ -220,7 +220,7 @@ func fsReadFnAt(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
-	return vm.ToValue(extractFunctionAt(rel, string(data), lineNum, maxLines))
+	return toJSJSONValue(vm, extractFunctionAt(rel, string(data), lineNum, maxLines))
 }
 
 func fsReadSmart(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
@@ -325,5 +325,5 @@ func fsReadFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 	if isArray {
 		return toJSArrayWithProps(vm, extractFunctionsBatch(rel, string(data), symNames, maxLines), nil)
 	}
-	return vm.ToValue(extractFunction(rel, string(data), symbol, maxLines))
+	return toJSJSONValue(vm, extractFunction(rel, string(data), symbol, maxLines))
 }
