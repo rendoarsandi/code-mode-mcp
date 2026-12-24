@@ -104,6 +104,13 @@ func requireJSPosInt(vm *goja.Runtime, v goja.Value, sig, param string) int {
 	return n
 }
 
+func optJSPosInt(vm *goja.Runtime, v goja.Value, sig, param string) (int, bool) {
+	if isJSNullish(v) {
+		return 0, false
+	}
+	return requireJSPosInt(vm, v, sig, param), true
+}
+
 func requireJSNonNegInt(vm *goja.Runtime, v goja.Value, sig, param string) int {
 	n, ok := parseStrictJSInt(v)
 	if !ok || n < 0 {
@@ -294,6 +301,36 @@ func isJSPlainObject(v goja.Value) (*goja.Object, bool) {
 		return nil, false
 	}
 	return obj, true
+}
+
+func optJSPlainObject(vm *goja.Runtime, v goja.Value, sig, param string) jsOpts {
+	if isJSNullish(v) {
+		return jsOpts{}
+	}
+	obj, ok := isJSPlainObject(v)
+	if !ok {
+		panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a plain object", sig, param)))
+	}
+	return jsOpts{obj}
+}
+
+func isJSRegExp(v goja.Value) bool {
+	if isJSNullish(v) {
+		return false
+	}
+	obj, ok := v.(*goja.Object)
+	return ok && obj.ClassName() == "RegExp"
+}
+
+func rejectJSRegExp(vm *goja.Runtime, v goja.Value, label, param, hint string) {
+	if !isJSRegExp(v) {
+		return
+	}
+	msg := fmt.Sprintf("%s: %s must be a literal string, not a RegExp", label, param)
+	if hint != "" {
+		msg += " (" + hint + ")"
+	}
+	panic(vm.NewTypeError(msg))
 }
 
 func asJSString(v goja.Value) (string, bool) {

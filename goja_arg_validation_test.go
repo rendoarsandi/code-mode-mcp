@@ -262,3 +262,241 @@ func TestStrictGojaSearchGlobAndBatchArgs(t *testing.T) {
 		t.Fatalf("unexpected valid search/glob/batch results: %#v", m)
 	}
 }
+
+func TestStrictGojaFileWriteReadAndSpawnArgs(t *testing.T) {
+	dir := t.TempDir()
+	const sampleSrc = "package demo\n\nfunc Alpha() int {\n\treturn 1\n}\n\nfunc Beta() int {\n\treturn 2\n}\n"
+	samplePath := filepath.Join(dir, "sample.go")
+	mustWriteFile(t, samplePath, sampleSrc)
+
+	allowFalse := false
+	allowTrue := true
+
+	t.Run("fs.edit and fs.replaceAll strict validation", func(t *testing.T) {
+		rejectCases := []struct {
+			name      string
+			code      string
+			wantTexts []string
+		}{
+			{"edit positional regexp", `fs.edit("sample.go", /Alpha/g, "Gamma")`, []string{"TypeError", "fs.edit", "RegExp"}},
+			{"replaceAll positional regexp", `fs.replaceAll("sample.go", /Alpha/g, "Gamma")`, []string{"TypeError", "fs.replaceAll", "RegExp"}},
+			{"edit object regexp target", `fs.edit("sample.go", { target: /Alpha/, replacement: "Gamma" })`, []string{"TypeError", "fs.edit", "RegExp"}},
+			{"replaceAll object regexp old", `fs.replaceAll("sample.go", { old: /Alpha/g, new: "Gamma" })`, []string{"TypeError", "fs.replaceAll", "RegExp"}},
+			{"edit multi regexp find", `fs.edit("sample.go", [{ find: /Alpha/, replace: "Gamma" }])`, []string{"TypeError", "fs.edit", "RegExp"}},
+			{"replaceAll multi regexp target", `fs.replaceAll("sample.go", [{ target: /Alpha/, replacement: "Gamma" }])`, []string{"TypeError", "fs.replaceAll", "RegExp"}},
+			{"edit positional bool opts", `fs.edit("sample.go", "Alpha", "Gamma", true)`, []string{"TypeError", "fs.edit", "plain object"}},
+			{"edit positional number opts", `fs.edit("sample.go", "Alpha", "Gamma", 1)`, []string{"TypeError", "fs.edit", "plain object"}},
+			{"edit positional array opts", `fs.edit("sample.go", "Alpha", "Gamma", [])`, []string{"TypeError", "fs.edit", "plain object"}},
+			{"edit positional regexp opts", `fs.edit("sample.go", "Alpha", "Gamma", /x/)`, []string{"TypeError", "fs.edit", "plain object"}},
+			{"edit positional func opts", `fs.edit("sample.go", "Alpha", "Gamma", function() {})`, []string{"TypeError", "fs.edit", "plain object"}},
+			{"edit object bad topOpts", `fs.edit("sample.go", { target: "Alpha", replacement: "Gamma" }, "bad")`, []string{"TypeError", "fs.edit", "plain object"}},
+			{"replaceAll multi bad topOpts", `fs.replaceAll("sample.go", [{ target: "Alpha", replacement: "Gamma" }], 42)`, []string{"TypeError", "fs.replaceAll", "plain object"}},
+			{"replaceAll multi non-plain string", `fs.replaceAll("sample.go", ["bad"])`, []string{"TypeError", "fs.replaceAll edit[0]", "plain object"}},
+			{"replaceAll multi non-plain array", `fs.replaceAll("sample.go", [["Alpha", "Gamma"]])`, []string{"TypeError", "fs.replaceAll edit[0]", "plain object"}},
+			{"replaceAll multi non-plain regexp", `fs.replaceAll("sample.go", [/Alpha/])`, []string{"TypeError", "fs.replaceAll edit[0]", "plain object"}},
+			{"replaceAll multi non-plain null", `fs.replaceAll("sample.go", [null])`, []string{"TypeError", "fs.replaceAll edit[0]", "plain object"}},
+			{"replaceAll empty multi array", `fs.replaceAll("sample.go", [])`, []string{"TypeError", "fs.replaceAll"}},
+		}
+		for _, tc := range rejectCases {
+			t.Run(tc.name, func(t *testing.T) {
+				res := runCodeExec(ExecRequest{
+					Cwd:        dir,
+					AllowShell: &allowFalse,
+					Code:       tc.code,
+				})
+				for _, want := range tc.wantTexts {
+					if !strings.Contains(res.Error, want) {
+						t.Fatalf("%s: expected error containing %q, got: %q", tc.code, want, res.Error)
+					}
+				}
+				if got := string(mustReadFile(t, samplePath)); got != sampleSrc {
+					t.Fatalf("%s: file was unexpectedly modified: %q", tc.code, got)
+				}
+			})
+		}
+
+		// fs.replaceAll runtime error prefixes must name fs.replaceAll, not fs.edit.
+		for _, tc := range []struct {
+			name string
+			code string
+			want string
+		}{
+			{"single unmatched", `fs.replaceAll("sample.go", "Missing", "X")`, "fs.replaceAll:"},
+			{"multi unmatched", `fs.replaceAll("sample.go", [{ target: "Missing", replacement: "X" }])`, "fs.replaceAll: edit[0]"},
+		} {
+			t.Run("prefix_"+tc.name, func(t *testing.T) {
+				res := runCodeExec(ExecRequest{
+					Cwd:        dir,
+					AllowShell: &allowFalse,
+					Code:       tc.code,
+				})
+				if !strings.Contains(res.Error, tc.want) || strings.Contains(res.Error, "fs.edit:") {
+					t.Fatalf("%s: expected error prefixed with %q (not fs.edit:), got: %q", tc.code, tc.want, res.Error)
+				}
+			})
+		}
+	})
+
+	t.Run("fs.editLines strict validation", func(t *testing.T) {
+		rejectCases := []struct {
+			name     string
+			code     string
+			wantText string
+		}{
+			{"NaN startLine", `fs.editLines("sample.go", NaN, 2, "x")`, "startLine"},
+			{"Infinity startLine", `fs.editLines("sample.go", Infinity, 2, "x")`, "startLine"},
+			{"string startLine", `fs.editLines("sample.go", "1", 2, "x")`, "startLine"},
+			{"float startLine", `fs.editLines("sample.go", 1.9, 2, "x")`, "startLine"},
+			{"zero startLine", `fs.editLines("sample.go", 0, 2, "x")`, "startLine"},
+			{"negative startLine", `fs.editLines("sample.go", -1, 2, "x")`, "startLine"},
+			{"null startLine", `fs.editLines("sample.go", null, 2, "x")`, "startLine"},
+			{"object startLine", `fs.editLines("sample.go", {}, 2, "x")`, "startLine"},
+			{"NaN endLine", `fs.editLines("sample.go", 1, NaN, "x")`, "endLine"},
+			{"string endLine", `fs.editLines("sample.go", 1, "2", "x")`, "endLine"},
+			{"float endLine", `fs.editLines("sample.go", 1, 2.5, "x")`, "endLine"},
+			{"zero endLine", `fs.editLines("sample.go", 1, 0, "x")`, "endLine"},
+			{"negative endLine", `fs.editLines("sample.go", 1, -2, "x")`, "endLine"},
+			{"bool opts", `fs.editLines("sample.go", 1, 1, "x", true)`, "plain object"},
+			{"number opts", `fs.editLines("sample.go", 1, 1, "x", 10)`, "plain object"},
+			{"string opts", `fs.editLines("sample.go", 1, 1, "x", "bad")`, "plain object"},
+			{"array opts", `fs.editLines("sample.go", 1, 1, "x", [])`, "plain object"},
+			{"regexp opts", `fs.editLines("sample.go", 1, 1, "x", /x/)`, "plain object"},
+			{"function opts", `fs.editLines("sample.go", 1, 1, "x", function() {})`, "plain object"},
+		}
+		for _, tc := range rejectCases {
+			t.Run(tc.name, func(t *testing.T) {
+				res := runCodeExec(ExecRequest{
+					Cwd:        dir,
+					AllowShell: &allowFalse,
+					Code:       tc.code,
+				})
+				if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, "fs.editLines") || !strings.Contains(res.Error, tc.wantText) {
+					t.Fatalf("%s: expected TypeError naming fs.editLines and %q, got: %q", tc.code, tc.wantText, res.Error)
+				}
+				if got := string(mustReadFile(t, samplePath)); got != sampleSrc {
+					t.Fatalf("%s: file was unexpectedly modified: %q", tc.code, got)
+				}
+			})
+		}
+	})
+
+	t.Run("fs.readSmart, fs.readFnAt, and fs.readFn strict validation", func(t *testing.T) {
+		rejectCases := []struct {
+			name     string
+			code     string
+			wantFn   string
+			wantText string
+		}{
+			{"readSmart number opts", `fs.readSmart("sample.go", 100)`, "fs.readSmart", "plain object"},
+			{"readSmart bool opts", `fs.readSmart("sample.go", true)`, "fs.readSmart", "plain object"},
+			{"readSmart string opts", `fs.readSmart("sample.go", "bad")`, "fs.readSmart", "plain object"},
+			{"readSmart array opts", `fs.readSmart("sample.go", [])`, "fs.readSmart", "plain object"},
+			{"readSmart regexp opts", `fs.readSmart("sample.go", /a/)`, "fs.readSmart", "plain object"},
+			{"readSmart function opts", `fs.readSmart("sample.go", function() {})`, "fs.readSmart", "plain object"},
+			{"readFnAt NaN line", `fs.readFnAt("sample.go", NaN)`, "fs.readFnAt", "line"},
+			{"readFnAt string line", `fs.readFnAt("sample.go", "3")`, "fs.readFnAt", "line"},
+			{"readFnAt float line", `fs.readFnAt("sample.go", 3.5)`, "fs.readFnAt", "line"},
+			{"readFnAt zero line", `fs.readFnAt("sample.go", 0)`, "fs.readFnAt", "line"},
+			{"readFnAt negative line", `fs.readFnAt("sample.go", -1)`, "fs.readFnAt", "line"},
+			{"readFnAt null line", `fs.readFnAt("sample.go", null)`, "fs.readFnAt", "line"},
+			{"readFnAt NaN maxLines", `fs.readFnAt("sample.go", 3, NaN)`, "fs.readFnAt", "maxLines"},
+			{"readFnAt string maxLines", `fs.readFnAt("sample.go", 3, "10")`, "fs.readFnAt", "maxLines"},
+			{"readFnAt float maxLines", `fs.readFnAt("sample.go", 3, 1.9)`, "fs.readFnAt", "maxLines"},
+			{"readFnAt zero maxLines", `fs.readFnAt("sample.go", 3, 0)`, "fs.readFnAt", "maxLines"},
+			{"readFnAt negative maxLines", `fs.readFnAt("sample.go", 3, -5)`, "fs.readFnAt", "maxLines"},
+			{"readFnAt object maxLines", `fs.readFnAt("sample.go", 3, {})`, "fs.readFnAt", "maxLines"},
+			{"readFn NaN maxLines", `fs.readFn("sample.go", "Alpha", NaN)`, "fs.readFn", "maxLines"},
+			{"readFn string maxLines", `fs.readFn("sample.go", "Alpha", "10")`, "fs.readFn", "maxLines"},
+			{"readFn float maxLines", `fs.readFn("sample.go", "Alpha", 2.5)`, "fs.readFn", "maxLines"},
+			{"readFn zero maxLines", `fs.readFn("sample.go", "Alpha", 0)`, "fs.readFn", "maxLines"},
+			{"readFn negative maxLines", `fs.readFn("sample.go", "Alpha", -1)`, "fs.readFn", "maxLines"},
+			{"readFn array maxLines", `fs.readFn("sample.go", "Alpha", [10])`, "fs.readFn", "maxLines"},
+		}
+		for _, tc := range rejectCases {
+			t.Run(tc.name, func(t *testing.T) {
+				res := runCodeExec(ExecRequest{
+					Cwd:        dir,
+					ReadOnly:   true,
+					AllowShell: &allowFalse,
+					Code:       tc.code,
+				})
+				if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, tc.wantFn) || !strings.Contains(res.Error, tc.wantText) {
+					t.Fatalf("%s: expected TypeError naming %s and %q, got: %q", tc.code, tc.wantFn, tc.wantText, res.Error)
+				}
+			})
+		}
+	})
+
+	t.Run("sh.spawn strict validation without spawning jobs", func(t *testing.T) {
+		rejectCases := []struct {
+			name     string
+			code     string
+			wantText string
+		}{
+			{"args array", `sh.spawn("go", ["build", "./..."])`, "not an args array"},
+			{"string opts", `sh.spawn("echo hi", "bad")`, "plain object"},
+			{"number opts", `sh.spawn("echo hi", 123)`, "plain object"},
+			{"bool opts", `sh.spawn("echo hi", true)`, "plain object"},
+			{"regexp opts", `sh.spawn("echo hi", /hi/)`, "plain object"},
+			{"function opts", `sh.spawn("echo hi", function() {})`, "plain object"},
+		}
+		for _, tc := range rejectCases {
+			t.Run(tc.name, func(t *testing.T) {
+				before := len(globalJobs.List())
+				res := runCodeExec(ExecRequest{
+					Cwd:        dir,
+					AllowShell: &allowTrue,
+					Code:       tc.code,
+				})
+				if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, "sh.spawn") || !strings.Contains(res.Error, tc.wantText) {
+					t.Fatalf("%s: expected TypeError naming sh.spawn and %q, got: %q", tc.code, tc.wantText, res.Error)
+				}
+				after := len(globalJobs.List())
+				if after != before {
+					t.Fatalf("%s: expected no job spawned (before=%d, after=%d)", tc.code, before, after)
+				}
+			})
+		}
+	})
+
+	t.Run("valid null and undefined optional arguments accepted", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:        dir,
+			AllowShell: &allowTrue,
+			Code: `
+				var rs1 = fs.readSmart("sample.go", null);
+				var rs2 = fs.readSmart("sample.go", undefined);
+				var rf1 = fs.readFn("sample.go", "Alpha", null);
+				var rf2 = fs.readFn("sample.go", "Alpha", undefined);
+				var rfa1 = fs.readFnAt("sample.go", 3, null);
+				var rfa2 = fs.readFnAt("sample.go", 3, undefined);
+				var e1 = fs.edit("sample.go", "return 1", "return 1", null);
+				var e2 = fs.edit("sample.go", "return 1", "return 1", undefined);
+				var r1 = fs.replaceAll("sample.go", "return 2", "return 2", null);
+				var r2 = fs.replaceAll("sample.go", "return 2", "return 2", undefined);
+				var el1 = fs.editLines("sample.go", 1, 1, "package demo", null);
+				var el2 = fs.editLines("sample.go", 1, 1, "package demo", undefined);
+				var j1 = sh.spawn("true", null);
+				var j2 = sh.spawn("true", undefined);
+				sh.wait(j1.jobId, 2000);
+				sh.wait(j2.jobId, 2000);
+				({
+					rsOk: rs1.length > 0 && rs2.length > 0,
+					rfOk: rf1.found && rf2.found,
+					rfaOk: rfa1.found && rfa2.found,
+					editOk: e1.ok && e2.ok && r1.ok && r2.ok && el1.ok && el2.ok,
+					spawnOk: j1.jobId > 0 && j2.jobId > 0,
+				});
+			`,
+		})
+		if res.Error != "" {
+			t.Fatalf("valid null/undefined optional args failed: %s", res.Error)
+		}
+		m := res.Result.(map[string]any)
+		for _, k := range []string{"rsOk", "rfOk", "rfaOk", "editOk", "spawnOk"} {
+			if m[k] != true {
+				t.Fatalf("expected %s=true, got %#v", k, m)
+			}
+		}
+	})
+}
