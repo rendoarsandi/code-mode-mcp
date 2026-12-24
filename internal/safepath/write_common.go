@@ -137,6 +137,34 @@ func splitContainedPath(rootDir, cleanTarget string) ([]string, string, error) {
 	return segs[:len(segs)-1], segs[len(segs)-1], nil
 }
 
+type postTruncateWriteError struct {
+	err error
+}
+
+func (e *postTruncateWriteError) Error() string {
+	return e.err.Error()
+}
+
+func (e *postTruncateWriteError) Unwrap() error {
+	return e.err
+}
+
+// WrapPostTruncateWriteError marks err as having occurred after the target
+// regular file was truncated in place.
+func WrapPostTruncateWriteError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &postTruncateWriteError{err: err}
+}
+
+// IsWriteAfterTruncate reports whether err occurred after the target regular
+// file was truncated in place (for example, during Write or Close).
+func IsWriteAfterTruncate(err error) bool {
+	var target *postTruncateWriteError
+	return errors.As(err, &target)
+}
+
 // writeOpenedRegularFile verifies that f refers to a regular file (not a
 // directory or special file), truncates it, writes data checking for short
 // writes, and closes f. It always closes f before returning.
@@ -163,12 +191,15 @@ func writeOpenedRegularFile(f *os.File, cleanTarget string, data []byte) error {
 		n, err := f.Write(data)
 		if err != nil {
 			_ = f.Close()
-			return err
+			return WrapPostTruncateWriteError(err)
 		}
 		if n != len(data) {
 			_ = f.Close()
-			return io.ErrShortWrite
+			return WrapPostTruncateWriteError(io.ErrShortWrite)
 		}
 	}
-	return f.Close()
+	if err := f.Close(); err != nil {
+		return WrapPostTruncateWriteError(err)
+	}
+	return nil
 }
