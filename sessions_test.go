@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
+	"unsafe"
 
 	"github.com/dop251/goja"
 )
@@ -433,6 +435,193 @@ func TestSessionPoolResetClearsBindingState(t *testing.T) {
 	if s2.hostAPIsBound || s2.boundReadOnly || s2.boundAllowShell || s2.dollarFn != nil || s2.boundFilesGlobal {
 		t.Fatalf("expected all binding flags and dollarFn to be cleared after reset, got hostAPIsBound=%v boundReadOnly=%v boundAllowShell=%v dollarFn=%v boundFilesGlobal=%v",
 			s2.hostAPIsBound, s2.boundReadOnly, s2.boundAllowShell, s2.dollarFn, s2.boundFilesGlobal)
+	}
+}
+
+func stringSharesBacking(sub, parent string) bool {
+	if len(sub) == 0 || len(parent) == 0 {
+		return false
+	}
+	subPtr := uintptr(unsafe.Pointer(unsafe.StringData(sub)))
+	parentStart := uintptr(unsafe.Pointer(unsafe.StringData(parent)))
+	parentEnd := parentStart + uintptr(len(parent))
+	return subPtr >= parentStart && subPtr < parentEnd
+}
+
+func TestScratchConsolePerLineAndUTF8Trim(t *testing.T) {
+	sc := newScratchConsoleWithLimits(5, 10, 10)
+
+	// 8 ASCII bytes + 4-byte emoji + trailing bytes -> must trim cleanly at 8 bytes.
+	payload := "abcdefgh😀trailing"
+	sc.Write(payload)
+
+	got := sc.Buffer()
+	if got != "abcdefgh" {
+		t.Fatalf("Buffer() = %q, want %q", got, "abcdefgh")
+	}
+	if !utf8.ValidString(got) {
+		t.Fatalf("Buffer() is not valid UTF-8")
+	}
+	if sc.Dropped() != 0 {
+		t.Fatalf("Dropped() = %d, want 0", sc.Dropped())
+	}
+	if sc.totalBytes != len("abcdefgh") || sc.count != 1 {
+		t.Fatalf("expected totalBytes=%d count=1, got totalBytes=%d count=%d", len("abcdefgh"), sc.totalBytes, sc.count)
+	}
+	if stringSharesBacking(sc.lines[0], payload) {
+		t.Fatalf("expected trimmed line to be cloned off oversized payload backing array")
+	}
+
+	// Single line equal to per-line cap (and total cap) must be retained as 1 line.
+	exact := strings.Repeat("k", 10)
+	sc.Write(exact)
+	if got := sc.Buffer(); got != exact {
+		t.Fatalf("Buffer() = %q, want %q", got, exact)
+	}
+	if sc.count != 1 || sc.totalBytes != 10 || sc.Dropped() != 1 {
+		t.Fatalf("unexpected state after exact-cap line: count=%d totalBytes=%d dropped=%d", sc.count, sc.totalBytes, sc.Dropped())
+	}
+}
+
+func TestScratchConsoleTotalBytesEvictionAndWraparound(t *testing.T) {
+	sc := newScratchConsoleWithLimits(5, 16, 25)
+
+	// Push 3 lines of 10 bytes each before reaching maxLines=5.
+	// Line 1 (10B) + Line 2 (10B) = 20B <= 25B; Line 3 pushes total to 30B -> evicts Line 1.
+	sc.Write("aaaaaaaaaa")
+	sc.Write("bbbbbbbbbb")
+	sc.Write("cccccccccc")
+
+	if got := sc.Buffer(); got != "bbbbbbbbbb\ncccccccccc" {
+		t.Fatalf("Buffer() = %q, want %q", got, "bbbbbbbbbb\ncccccccccc")
+	}
+	if sc.Dropped() != 1 || sc.count != 2 || sc.totalBytes != 20 {
+		t.Fatalf("unexpected state: dropped=%d count=%d totalBytes=%d", sc.Dropped(), sc.count, sc.totalBytes)
+	}
+	if sc.lines[0] != "" {
+		t.Fatalf("expected evicted slot 0 to be cleared to empty string, got %q", sc.lines[0])
+	}
+
+	// Push more lines so len(sc.lines) hits maxLines=5 and wraps around.
+	sc.Write("dddddddddd") // evicts b
+	sc.Write("eeeeeeeeee") // evicts c (len(lines) == 5)
+	sc.Write("ffffffffff") // wraps to index 0, evicts d
+	sc.Write("gggggggggg") // wraps to index 1, evicts e
+
+	want := "ffffffffff\ngggggggggg"
+	if got := sc.Buffer(); got != want {
+		t.Fatalf("Buffer() after wraparound = %q, want %q", got, want)
+	}
+	if got := sc.Tail(1); got != "gggggggggg" {
+		t.Fatalf("Tail(1) = %q, want %q", got, "gggggggggg")
+	}
+	if got := sc.Tail(2); got != want {
+		t.Fatalf("Tail(2) = %q, want %q", got, want)
+	}
+	if sc.Dropped() != 5 || sc.count != 2 || sc.totalBytes != 20 {
+		t.Fatalf("unexpected wrapped state: dropped=%d count=%d totalBytes=%d", sc.Dropped(), sc.count, sc.totalBytes)
+	}
+	// Verify all inactive ring slots are cleared to "".
+	active := make(map[int]bool, sc.count)
+	for i := range sc.count {
+		active[(sc.head+i)%len(sc.lines)] = true
+	}
+	for i, slot := range sc.lines {
+		if !active[i] && slot != "" {
+			t.Fatalf("inactive slot %d not cleared: %q", i, slot)
+		}
+	}
+
+	// A single 16B line evicts both 10B lines? 10+16=26 > 25, so f is evicted (10+16=26>25 -> g also evicted!).
+	// Wait: f(10)+g(10)+h(16)=36 -> evict f -> g(10)+h(16)=26 > 25 -> evict g -> h(16) <= 25.
+	sc.Write(strings.Repeat("h", 16))
+	if got := sc.Buffer(); got != strings.Repeat("h", 16) {
+		t.Fatalf("Buffer() after multi-evict = %q, want %q", got, strings.Repeat("h", 16))
+	}
+	if sc.Dropped() != 7 || sc.count != 1 || sc.totalBytes != 16 {
+		t.Fatalf("unexpected state after multi-evict: dropped=%d count=%d totalBytes=%d", sc.Dropped(), sc.count, sc.totalBytes)
+	}
+}
+
+func TestScratchConsoleBulkWriteByteCapAndDetachedSubstrings(t *testing.T) {
+	sc := newScratchConsoleWithLimits(4, 12, 20)
+	sc.Write("old-1")
+	sc.Write("old-2")
+
+	// 6 lines (>= maxLines=4). Last 4 are:
+	//   "line3-aaaa" (10B)
+	//   "line4-bbbb" (10B)
+	//   "line5-ccc😀xx" (9B + 4B emoji = 13B > 12B -> trimmed to 9B: "line5-ccc")
+	//   "line6-dddd" (10B)
+	// From end: "line6-dddd" (10B) + "line5-ccc" (9B) = 19B <= 20B; adding "line4-bbbb" (10B) = 29B > 20B -> stop!
+	payload := strings.Join([]string{
+		"line1-drop",
+		"line2-drop",
+		"line3-aaaa",
+		"line4-bbbb",
+		"line5-ccc😀xx",
+		"line6-dddd",
+	}, "\n")
+	sc.Write(payload)
+
+	want := "line5-ccc\nline6-dddd"
+	if got := sc.Buffer(); got != want {
+		t.Fatalf("Buffer() = %q, want %q", got, want)
+	}
+	// prevCount (2) + lineCount (6) - keptCount (2) = 6 dropped.
+	if sc.Dropped() != 6 || sc.count != 2 || sc.totalBytes != 19 {
+		t.Fatalf("unexpected bulk state: dropped=%d count=%d totalBytes=%d", sc.Dropped(), sc.count, sc.totalBytes)
+	}
+	for i := range sc.count {
+		line := sc.lines[(sc.head+i)%len(sc.lines)]
+		if !utf8.ValidString(line) {
+			t.Fatalf("line %d is not valid UTF-8: %q", i, line)
+		}
+		if stringSharesBacking(line, payload) {
+			t.Fatalf("bulk Write retained line %d shares backing array with input payload", i)
+		}
+	}
+
+	// Non-bulk multi-line Write (lineCount < maxLines) must also detach substrings from input.
+	sc2 := newScratchConsoleWithLimits(5, 16, 64)
+	multi := "alpha\nbeta\ngamma"
+	sc2.Write(multi)
+	if got := sc2.Buffer(); got != multi {
+		t.Fatalf("Buffer() = %q, want %q", got, multi)
+	}
+	for i := range sc2.count {
+		if stringSharesBacking(sc2.lines[i], multi) {
+			t.Fatalf("non-bulk multi-line Write retained line %d shares backing array with input", i)
+		}
+	}
+}
+
+func TestScratchConsoleClearResetsByteTracking(t *testing.T) {
+	sc := newScratchConsoleWithLimits(5, 16, 20)
+	sc.Write("aaaaaaaaaa")
+	sc.Write("bbbbbbbbbb")
+	sc.Write("cccccccccc") // triggers byte-cap eviction
+
+	if sc.totalBytes == 0 || sc.count == 0 || sc.dropped == 0 {
+		t.Fatalf("expected non-zero tracking before Clear: totalBytes=%d count=%d dropped=%d", sc.totalBytes, sc.count, sc.dropped)
+	}
+
+	sc.Clear()
+	if sc.count != 0 || sc.totalBytes != 0 || sc.head != 0 || sc.dropped != 0 {
+		t.Fatalf("expected Clear to reset counters, got count=%d totalBytes=%d head=%d dropped=%d",
+			sc.count, sc.totalBytes, sc.head, sc.dropped)
+	}
+	if got := sc.Buffer(); got != "" {
+		t.Fatalf("Buffer() after Clear = %q, want empty", got)
+	}
+	// Reuse after Clear should track bytes accurately from 0.
+	sc.Write("1234567890")
+	sc.Write("abcdefghij")
+	if sc.count != 2 || sc.totalBytes != 20 || sc.Dropped() != 0 {
+		t.Fatalf("unexpected state after post-Clear reuse: count=%d totalBytes=%d dropped=%d", sc.count, sc.totalBytes, sc.Dropped())
+	}
+	if got := sc.Buffer(); got != "1234567890\nabcdefghij" {
+		t.Fatalf("Buffer() after post-Clear reuse = %q", got)
 	}
 }
 

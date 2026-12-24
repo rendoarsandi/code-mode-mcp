@@ -13,27 +13,69 @@ import (
 )
 
 const (
-	defaultSessionMax      = 16
-	defaultSessionIdleTTL  = 30 * time.Minute
-	defaultScratchMaxLines = 500
+	defaultSessionMax          = 16
+	defaultSessionIdleTTL      = 30 * time.Minute
+	defaultScratchMaxLines     = 500
+	defaultScratchMaxLineBytes = 16 * 1024
+	defaultScratchMaxBytes     = 256 * 1024
 )
 
 // scratchConsole stores recent debug/log output in a bounded ring buffer without bloating tool stdout.
 type scratchConsole struct {
-	mu       sync.Mutex
-	maxLines int
-	lines    []string
-	head     int // index of oldest line when len(lines) == maxLines; 0 while growing
-	dropped  int
+	mu           sync.Mutex
+	maxLines     int
+	maxLineBytes int
+	maxBytes     int
+	lines        []string
+	head         int // index of oldest active line in lines
+	count        int // number of active lines stored in lines
+	totalBytes   int // sum of len(line) across active lines
+	dropped      int
 }
 
 func newScratchConsole(maxLines int) *scratchConsole {
+	return newScratchConsoleWithLimits(maxLines, defaultScratchMaxLineBytes, defaultScratchMaxBytes)
+}
+
+func newScratchConsoleWithLimits(maxLines, maxLineBytes, maxBytes int) *scratchConsole {
 	if maxLines <= 0 {
 		maxLines = defaultScratchMaxLines
 	}
-	return &scratchConsole{
-		maxLines: maxLines,
+	if maxLineBytes <= 0 {
+		maxLineBytes = defaultScratchMaxLineBytes
 	}
+	if maxBytes <= 0 {
+		maxBytes = defaultScratchMaxBytes
+	}
+	return &scratchConsole{
+		maxLines:     maxLines,
+		maxLineBytes: maxLineBytes,
+		maxBytes:     maxBytes,
+	}
+}
+
+func (c *scratchConsole) clampLine(line string, forceClone bool) string {
+	if len(line) > c.maxLineBytes {
+		return strings.Clone(trimUTF8Prefix(line, c.maxLineBytes))
+	}
+	if forceClone && len(line) > 0 {
+		return strings.Clone(line)
+	}
+	return line
+}
+
+func (c *scratchConsole) evictOldestLocked() {
+	if c.count == 0 {
+		return
+	}
+	c.totalBytes -= len(c.lines[c.head])
+	c.lines[c.head] = ""
+	c.head++
+	if c.head == len(c.lines) {
+		c.head = 0
+	}
+	c.count--
+	c.dropped++
 }
 
 func (c *scratchConsole) pushLocked(line string) {
@@ -42,14 +84,20 @@ func (c *scratchConsole) pushLocked(line string) {
 	}
 	if len(c.lines) < c.maxLines {
 		c.lines = append(c.lines, line)
-		return
+		c.count++
+		c.totalBytes += len(line)
+	} else {
+		if c.count == c.maxLines {
+			c.evictOldestLocked()
+		}
+		idx := (c.head + c.count) % len(c.lines)
+		c.lines[idx] = line
+		c.count++
+		c.totalBytes += len(line)
 	}
-	c.lines[c.head] = line
-	c.head++
-	if c.head == c.maxLines {
-		c.head = 0
+	for c.count > 1 && c.totalBytes > c.maxBytes {
+		c.evictOldestLocked()
 	}
-	c.dropped++
 }
 
 func (c *scratchConsole) Write(text string) {
@@ -60,13 +108,14 @@ func (c *scratchConsole) Write(text string) {
 
 	// Fast path for single-line inputs (including newline-only inputs trimmed to "").
 	if strings.IndexByte(trimmed, '\n') < 0 {
+		line := c.clampLine(trimmed, len(text)-len(trimmed) > 2)
 		c.mu.Lock()
-		c.pushLocked(trimmed)
+		c.pushLocked(line)
 		c.mu.Unlock()
 		return
 	}
 
-	// Count lines outside the lock. c.maxLines is immutable after construction.
+	// Count lines outside the lock. c.maxLines, c.maxLineBytes, and c.maxBytes are immutable after construction.
 	lineCount := strings.Count(trimmed, "\n") + 1
 	if lineCount >= c.maxLines {
 		start := 0
@@ -84,25 +133,50 @@ func (c *scratchConsole) Write(text string) {
 		}
 		tail := trimmed[start:]
 
-		c.mu.Lock()
-		prevLen := len(c.lines)
-		if cap(c.lines) < c.maxLines {
-			c.lines = make([]string, c.maxLines)
-		} else {
-			c.lines = c.lines[:c.maxLines]
+		// Walk backwards from the end of tail to keep only the newest lines that fit in c.maxBytes
+		// (always keeping at least the final clamped line).
+		keptCount := 0
+		keptBytes := 0
+		keepStart := len(tail)
+		end := len(tail)
+		for {
+			idx := strings.LastIndexByte(tail[:end], '\n')
+			raw := tail[idx+1 : end]
+			lineLen := len(trimUTF8Prefix(raw, c.maxLineBytes))
+			if keptCount > 0 && keptBytes+lineLen > c.maxBytes {
+				break
+			}
+			keptBytes += lineLen
+			keptCount++
+			keepStart = idx + 1
+			if idx < 0 {
+				break
+			}
+			end = idx
 		}
-		rest := tail
-		for i := range c.maxLines {
+
+		c.mu.Lock()
+		prevCount := c.count
+		clear(c.lines)
+		if cap(c.lines) < keptCount {
+			c.lines = make([]string, keptCount, min(c.maxLines, max(keptCount, 64)))
+		} else {
+			c.lines = c.lines[:keptCount]
+		}
+		rest := tail[keepStart:]
+		for i := range keptCount {
 			if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
-				c.lines[i] = rest[:nl]
+				c.lines[i] = c.clampLine(rest[:nl], true)
 				rest = rest[nl+1:]
 			} else {
-				c.lines[i] = rest
+				c.lines[i] = c.clampLine(rest, true)
 				break
 			}
 		}
 		c.head = 0
-		c.dropped += prevLen + lineCount - c.maxLines
+		c.count = keptCount
+		c.totalBytes = keptBytes
+		c.dropped += prevCount + lineCount - keptCount
 		c.mu.Unlock()
 		return
 	}
@@ -112,27 +186,28 @@ func (c *scratchConsole) Write(text string) {
 	for {
 		nl := strings.IndexByte(rest, '\n')
 		if nl < 0 {
-			c.pushLocked(rest)
+			c.pushLocked(c.clampLine(rest, true))
 			break
 		}
-		c.pushLocked(rest[:nl])
+		c.pushLocked(c.clampLine(rest[:nl], true))
 		rest = rest[nl+1:]
 	}
 	c.mu.Unlock()
 }
 
 func (c *scratchConsole) joinLastLocked(n int) string {
-	total := len(c.lines)
+	total := c.count
 	if total == 0 || n <= 0 {
 		return ""
 	}
 	n = min(n, total)
-	startIdx := (c.head + total - n) % total
+	ringLen := len(c.lines)
+	startIdx := (c.head + total - n) % ringLen
 	if n == 1 {
 		return c.lines[startIdx]
 	}
 
-	firstLen := min(n, total-startIdx)
+	firstLen := min(n, ringLen-startIdx)
 	secondLen := n - firstLen
 
 	size := n - 1
@@ -170,7 +245,7 @@ func (c *scratchConsole) Tail(n int) string {
 func (c *scratchConsole) Buffer() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.joinLastLocked(len(c.lines))
+	return c.joinLastLocked(c.count)
 }
 
 func (c *scratchConsole) Dropped() int {
@@ -185,6 +260,8 @@ func (c *scratchConsole) Clear() {
 	clear(c.lines)
 	c.lines = c.lines[:0]
 	c.head = 0
+	c.count = 0
+	c.totalBytes = 0
 	c.dropped = 0
 }
 

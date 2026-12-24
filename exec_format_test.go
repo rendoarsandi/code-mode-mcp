@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
+	"unsafe"
 )
 
 func TestMaxOutputBytesReservesFooterBudget(t *testing.T) {
@@ -226,6 +229,97 @@ func TestResultTruncationFooterMaxLenMatchesActual(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestOutputCacheCapsAndClonesOversizedPayload(t *testing.T) {
+	cache := newOutputCache(4)
+
+	// Place a 4-byte UTF-8 rune straddling maxCacheBytes (starts at maxCacheBytes-2).
+	prefix := strings.Repeat("a", maxCacheBytes-2)
+	payload := prefix + "😀" + strings.Repeat("z", 4096)
+
+	id := cache.put(payload, "sess-a", "/ws/a")
+	got, ok := cache.get(id, "sess-a", "/ws/a")
+	if !ok {
+		t.Fatalf("expected cache hit for matching session and workspace")
+	}
+	if len(got) > maxCacheBytes {
+		t.Fatalf("cached entry length = %d, want <= %d", len(got), maxCacheBytes)
+	}
+	if !utf8.ValidString(got) {
+		t.Fatalf("cached entry is not valid UTF-8")
+	}
+	if got != prefix {
+		t.Fatalf("cached entry length = %d, want exact UTF-8-safe prefix of length %d", len(got), len(prefix))
+	}
+	if unsafe.StringData(got) == unsafe.StringData(payload) {
+		t.Fatalf("expected cached entry to be cloned off the oversized backing array")
+	}
+
+	// Verify (sessionID, canonicalRoot) isolation remains intact.
+	if _, ok := cache.get(id, "sess-b", "/ws/a"); ok {
+		t.Fatalf("expected cache miss for different sessionID")
+	}
+	if _, ok := cache.get(id, "sess-a", "/ws/b"); ok {
+		t.Fatalf("expected cache miss for different canonicalRoot")
+	}
+}
+
+func TestCacheTruncatedInlineResultCapsGlobalCacheAndPreservesOriginalLen(t *testing.T) {
+	dir := t.TempDir()
+	prefix := strings.Repeat("x", maxCacheBytes-1)
+	oversized := prefix + "🚀" + strings.Repeat("y", 8192)
+
+	res := ExecResult{
+		Result:      oversized,
+		DurationMs:  3,
+		maxOut:      defaultMaxOutByte,
+		resolvedCwd: dir,
+	}
+	cacheTruncatedInlineResult(&res, "oversize-inline-sess", dir)
+	if res.resultOutputId == "" {
+		t.Fatalf("expected resultOutputId to be populated for oversized inline result")
+	}
+
+	formatted := formatExecResult(res)
+	wantOrigLen := fmt.Sprintf("/%d bytes", len(oversized))
+	if !strings.Contains(formatted, wantOrigLen) {
+		t.Fatalf("expected formatted inline truncation notice to report original length %q, got tail: %q",
+			wantOrigLen, formatted[max(0, len(formatted)-300):])
+	}
+
+	cached, ok := globalOutputCache.get(res.resultOutputId, "oversize-inline-sess", dir)
+	if !ok {
+		t.Fatalf("expected oversized inline result to be stored in globalOutputCache")
+	}
+	if len(cached) > maxCacheBytes {
+		t.Fatalf("cached inline result length = %d, want <= %d", len(cached), maxCacheBytes)
+	}
+	if !utf8.ValidString(cached) {
+		t.Fatalf("cached inline result is not valid UTF-8")
+	}
+	if cached != prefix {
+		t.Fatalf("cached inline result len = %d, want %d", len(cached), len(prefix))
+	}
+	if unsafe.StringData(cached) == unsafe.StringData(oversized) {
+		t.Fatalf("expected cached inline result to detach from original oversized backing array")
+	}
+
+	served := serveCachedOutput(
+		ExecRequest{OutputId: res.resultOutputId, OutputOffset: 0},
+		execConfig{sessionID: "oversize-inline-sess", maxOut: 1024},
+		dir,
+		time.Now(),
+	)
+	if served.Error != "" {
+		t.Fatalf("unexpected serveCachedOutput error: %s", served.Error)
+	}
+	if served.TotalBytes != len(cached) {
+		t.Fatalf("serveCachedOutput TotalBytes = %d, want bounded cached length %d", served.TotalBytes, len(cached))
+	}
+	if !served.Truncated || served.ShownBytes == 0 {
+		t.Fatalf("expected paginated chunk from bounded cached output, got truncated=%v shown=%d", served.Truncated, served.ShownBytes)
 	}
 }
 
