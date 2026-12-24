@@ -24,6 +24,11 @@ const (
 	// Linux O_PATH (010000000) opens a path descriptor without opening the
 	// underlying object (so FIFOs never block and symlinks can be fstat'd with O_NOFOLLOW).
 	linuxOPath = 0x200000
+
+	openReadOnlyLeafFlags = syscall.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
+	openDirReadOnlyFlags  = syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+	openLstatFlags        = linuxOPath | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+	openProbeDirFlags     = syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_CLOEXEC
 )
 
 // openHow matches Linux struct open_how (24 bytes) for openat2(2).
@@ -41,6 +46,25 @@ var (
 
 	// openat2Call is overridden in unit tests to simulate ENOSYS/EPERM/EAGAIN/EXDEV.
 	openat2Call = openat2WithEINTR
+
+	// Immutable package-level openHow values for constant flag combinations so
+	// taking their address never escapes to the heap through openat2Call.
+	openHowReadOnlyLeaf = openHow{
+		flags:   uint64(openReadOnlyLeafFlags),
+		resolve: resolveBeneath | resolveNoSymlinks,
+	}
+	openHowDirReadOnly = openHow{
+		flags:   uint64(openDirReadOnlyFlags),
+		resolve: resolveBeneath | resolveNoSymlinks,
+	}
+	openHowLstat = openHow{
+		flags:   uint64(openLstatFlags),
+		resolve: resolveBeneath | resolveNoSymlinks,
+	}
+	openHowProbeDir = openHow{
+		flags:   uint64(openProbeDirFlags),
+		resolve: resolveBeneath | resolveNoSymlinks,
+	}
 )
 
 // Root holds a pinned directory file descriptor for a canonical workspace root.
@@ -189,11 +213,7 @@ func (r *Root) RemoveFile(targetAbs string) error {
 	if parentRel != "" {
 		usedFastPath := false
 		if !openat2Disabled.Load() {
-			how := openHow{
-				flags:   uint64(syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC),
-				resolve: resolveBeneath | resolveNoSymlinks,
-			}
-			fd, openErr := openat2Call(r.fd, parentRel, &how)
+			fd, openErr := openat2Call(r.fd, parentRel, &openHowDirReadOnly)
 			if openErr == nil {
 				parentFD = fd
 				closeParent = true
@@ -263,6 +283,62 @@ func (r *Root) OpenRegularFileRaw(targetAbs string) (*RegularFile, error) {
 	return fstatRegularFileRaw(leafFD, cleanTarget)
 }
 
+// OpenRegularFileScanRel opens a validated clean relative path read-only
+// relative to the pinned Root without following symlinks and without blocking
+// on FIFOs/special files, verifies via fstat that the opened descriptor refers
+// to a regular file, and returns a stack-allocated ScanFile handle.
+func (r *Root) OpenRegularFileScanRel(relPath string) (ScanFile, error) {
+	if r == nil {
+		return ScanFile{}, errors.New("safepath: nil root")
+	}
+	rel, err := validateCleanRelPath(relPath, false)
+	if err != nil {
+		return ScanFile{}, fmt.Errorf("read %s: %w", relPath, err)
+	}
+	leafFD, err := r.openReadOnlyLeafFD(rel, rel)
+	if err != nil {
+		return ScanFile{}, err
+	}
+	return fstatScanFile(leafFD, rel)
+}
+
+// OpenRegularFileScan opens targetAbs read-only relative to the pinned Root
+// without following symlinks and without blocking on FIFOs/special files,
+// verifies via fstat that the opened descriptor refers to a regular file, and
+// returns a stack-allocated ScanFile handle.
+func (r *Root) OpenRegularFileScan(targetAbs string) (ScanFile, error) {
+	if r == nil {
+		return ScanFile{}, errors.New("safepath: nil root")
+	}
+	cleanTarget := filepath.Clean(targetAbs)
+	relPath, err := containedRelPath(r.path, cleanTarget)
+	if err != nil {
+		return ScanFile{}, fmt.Errorf("read %s: %w", cleanTarget, err)
+	}
+	leafFD, err := r.openReadOnlyLeafFD(cleanTarget, relPath)
+	if err != nil {
+		return ScanFile{}, err
+	}
+	return fstatScanFile(leafFD, cleanTarget)
+}
+
+// OpenDirRawRel opens a validated clean relative directory path (or "" / "."
+// for the root itself) relative to the pinned Root using
+// openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS) with
+// O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC, or falls back to step-by-step
+// openParentDirAt. It returns the raw OS directory file descriptor without
+// wrapping it in an *os.File; the caller must close the returned fd.
+func (r *Root) OpenDirRawRel(relPath string) (int, error) {
+	if r == nil {
+		return -1, errors.New("safepath: nil root")
+	}
+	rel, err := validateCleanRelPath(relPath, true)
+	if err != nil {
+		return -1, fmt.Errorf("open dir %s: %w", relPath, err)
+	}
+	return r.openDirFD(rel, rel)
+}
+
 // OpenDirReadOnly opens targetAbs as a directory relative to the pinned Root
 // using openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS) with
 // O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC, or falls back to step-by-step
@@ -276,45 +352,46 @@ func (r *Root) OpenDirReadOnly(targetAbs string) (*os.File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open dir %s: %w", cleanTarget, err)
 	}
+	dirFD, err := r.openDirFD(cleanTarget, relPath)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(dirFD), cleanTarget), nil
+}
 
+func (r *Root) openDirFD(displayPath, relPath string) (int, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if r.fd < 0 {
-		return nil, fmt.Errorf("open dir %s: root directory is closed", cleanTarget)
+		return -1, fmt.Errorf("open dir %s: root directory is closed", displayPath)
 	}
 
-	const dirFlags = syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
-
 	if !openat2Disabled.Load() {
-		how := openHow{
-			flags:   uint64(dirFlags),
-			resolve: resolveBeneath | resolveNoSymlinks,
-		}
-		dirFD, openErr := openat2Call(r.fd, relPath, &how)
+		dirFD, openErr := openat2Call(r.fd, relPath, &openHowDirReadOnly)
 		if openErr == nil {
-			return os.NewFile(uintptr(dirFD), cleanTarget), nil
+			return dirFD, nil
 		}
 		if shouldDisableOpenat2(r.fd, openErr) {
 			openat2Disabled.Store(true)
 		} else if !errors.Is(openErr, syscall.EAGAIN) {
-			return nil, formatDirOpenError(cleanTarget, openErr)
+			return -1, formatDirOpenError(displayPath, openErr)
 		}
 	}
 
 	if relPath == "." {
-		dirFD, openErr := openatWithEINTR(r.fd, ".", dirFlags, 0)
+		dirFD, openErr := openatWithEINTR(r.fd, ".", openDirReadOnlyFlags, 0)
 		if openErr != nil {
-			return nil, formatDirOpenError(cleanTarget, openErr)
+			return -1, formatDirOpenError(displayPath, openErr)
 		}
-		return os.NewFile(uintptr(dirFD), cleanTarget), nil
+		return dirFD, nil
 	}
 
 	dirSegs := strings.Split(relPath, string(filepath.Separator))
 	dirFD, _, _, openErr := openParentDirAt(r.fd, dirSegs, false)
 	if openErr != nil {
-		return nil, formatDirOpenError(cleanTarget, openErr)
+		return -1, formatDirOpenError(displayPath, openErr)
 	}
-	return os.NewFile(uintptr(dirFD), cleanTarget), nil
+	return dirFD, nil
 }
 
 // Lstat stats targetAbs relative to the pinned Root without following symlinks
@@ -339,14 +416,8 @@ func (r *Root) Lstat(targetAbs string) (os.FileInfo, error) {
 		return nil, fmt.Errorf("lstat %s: root directory is closed", cleanTarget)
 	}
 
-	const lstatFlags = linuxOPath | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
-
 	if !openat2Disabled.Load() {
-		how := openHow{
-			flags:   uint64(lstatFlags),
-			resolve: resolveBeneath | resolveNoSymlinks,
-		}
-		fd, openErr := openat2Call(r.fd, relPath, &how)
+		fd, openErr := openat2Call(r.fd, relPath, &openHowLstat)
 		if openErr == nil {
 			return statOpenedPathFD(fd, cleanTarget)
 		}
@@ -358,7 +429,7 @@ func (r *Root) Lstat(targetAbs string) (os.FileInfo, error) {
 	}
 
 	if relPath == "." {
-		fd, openErr := openatWithEINTR(r.fd, ".", lstatFlags, 0)
+		fd, openErr := openatWithEINTR(r.fd, ".", openLstatFlags, 0)
 		if openErr != nil {
 			return nil, formatLstatError(cleanTarget, openErr)
 		}
@@ -380,7 +451,7 @@ func (r *Root) Lstat(targetAbs string) (os.FileInfo, error) {
 		}
 	}
 
-	fd, openErr := openatWithEINTR(parentFD, leaf, lstatFlags, 0)
+	fd, openErr := openatWithEINTR(parentFD, leaf, openLstatFlags, 0)
 	if openErr != nil {
 		return nil, formatLstatError(cleanTarget, openErr)
 	}
@@ -404,14 +475,8 @@ func (r *Root) openReadOnlyLeafFD(cleanTarget, relPath string) (int, error) {
 		return -1, fmt.Errorf("read %s: root directory is closed", cleanTarget)
 	}
 
-	const flags = syscall.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
-
 	if !openat2Disabled.Load() {
-		how := openHow{
-			flags:   uint64(flags),
-			resolve: resolveBeneath | resolveNoSymlinks,
-		}
-		leafFD, openErr := openat2Call(r.fd, relPath, &how)
+		leafFD, openErr := openat2Call(r.fd, relPath, &openHowReadOnlyLeaf)
 		if openErr == nil {
 			return leafFD, nil
 		}
@@ -437,7 +502,7 @@ func (r *Root) openReadOnlyLeafFD(cleanTarget, relPath string) (int, error) {
 		}
 	}
 
-	leafFD, err := openatWithEINTR(parentFD, leaf, flags, 0)
+	leafFD, err := openatWithEINTR(parentFD, leaf, openReadOnlyLeafFlags, 0)
 	if err != nil {
 		return -1, formatReadOpenError(cleanTarget, err)
 	}
@@ -474,11 +539,7 @@ func shouldDisableOpenat2(rootFD int, openErr error) bool {
 	}
 	// Distinguish syscall-level seccomp EPERM from target-specific EPERM
 	// (e.g. immutable file or fs.protected_regular) by probing "." under rootFD.
-	probeHow := openHow{
-		flags:   uint64(syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_CLOEXEC),
-		resolve: resolveBeneath | resolveNoSymlinks,
-	}
-	probeFD, probeErr := openat2Call(rootFD, ".", &probeHow)
+	probeFD, probeErr := openat2Call(rootFD, ".", &openHowProbeDir)
 	if probeErr == nil {
 		_ = syscall.Close(probeFD)
 		return false
@@ -487,9 +548,21 @@ func shouldDisableOpenat2(rootFD int, openErr error) bool {
 }
 
 func openat2WithEINTR(dirfd int, path string, how *openHow) (int, error) {
-	pathPtr, err := syscall.BytePtrFromString(path)
-	if err != nil {
-		return -1, err
+	if strings.IndexByte(path, 0) >= 0 {
+		return -1, syscall.EINVAL
+	}
+	var stackBuf [512]byte
+	var pathPtr *byte
+	if len(path) < len(stackBuf) {
+		copy(stackBuf[:], path)
+		stackBuf[len(path)] = 0
+		pathPtr = &stackBuf[0]
+	} else {
+		var err error
+		pathPtr, err = syscall.BytePtrFromString(path)
+		if err != nil {
+			return -1, err
+		}
 	}
 	for {
 		fd, _, errno := syscall.Syscall6(

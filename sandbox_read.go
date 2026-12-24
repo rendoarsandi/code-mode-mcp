@@ -29,6 +29,17 @@ func (s *sandbox) openRegularFileRaw(abs string) (*safepath.RegularFile, error) 
 	return safepath.OpenRegularFileRawContained(realRoot, abs)
 }
 
+func (s *sandbox) openRegularFileScan(abs string) (safepath.ScanFile, error) {
+	if s.pinnedRoot != nil {
+		return s.pinnedRoot.OpenRegularFileScan(abs)
+	}
+	realRoot, err := s.canonicalRoot()
+	if err != nil {
+		return safepath.ScanFile{}, err
+	}
+	return safepath.OpenRegularFileScanContained(realRoot, abs)
+}
+
 func (s *sandbox) openDirReadOnly(abs string) (*os.File, error) {
 	if s.pinnedRoot != nil {
 		return s.pinnedRoot.OpenDirReadOnly(abs)
@@ -114,6 +125,58 @@ func (s *sandbox) readBoundedInto(r io.Reader, size int64, isRegular bool, dst [
 	return buf, bytesRead, false, nil
 }
 
+func (s *sandbox) readScanFileBoundedInto(f *safepath.ScanFile, dst []byte, maxFileBytes int64, chargeQuota bool) ([]byte, int64, bool, error) {
+	buf := dst[:0]
+	size := f.Size()
+	if maxFileBytes > 0 && size > maxFileBytes {
+		return buf, 0, false, errFileTooLarge
+	}
+
+	var remaining int64
+	readLimit := maxFileBytes
+	if chargeQuota {
+		remaining = s.remainingReadQuota()
+		readLimit = remaining
+		if maxFileBytes > 0 && maxFileBytes < readLimit {
+			readLimit = maxFileBytes
+		}
+	}
+
+	var (
+		bytesRead int64
+		isBinary  bool
+		readErr   error
+	)
+	if size > 0 {
+		buf, bytesRead, isBinary, _, readErr = readScanFileForScanInto(f, buf, readLimit, size, true, true)
+	} else {
+		buf, bytesRead, isBinary, _, readErr = readScanFileForScanInto(f, buf, readLimit, 0, false, true)
+	}
+
+	if chargeQuota {
+		if qErr := s.chargeReadQuota(bytesRead); qErr != nil {
+			return buf, bytesRead, false, qErr
+		}
+	}
+
+	if readErr != nil {
+		return buf, bytesRead, false, readErr
+	}
+	if isBinary {
+		return buf, bytesRead, true, nil
+	}
+	if chargeQuota && bytesRead > remaining {
+		return buf, bytesRead, false, readQuotaExceededError()
+	}
+	if maxFileBytes > 0 && bytesRead > maxFileBytes {
+		return buf, bytesRead, false, errFileTooLarge
+	}
+	if buf == nil {
+		buf = []byte{}
+	}
+	return buf, bytesRead, false, nil
+}
+
 func (s *sandbox) readOpenFileBoundedInto(f *os.File, info os.FileInfo, dst []byte, maxFileBytes int64) ([]byte, error) {
 	buf, _, _, err := s.readBoundedInto(f, info.Size(), info.Mode().IsRegular(), dst, maxFileBytes, false, true, true)
 	if err != nil {
@@ -124,12 +187,22 @@ func (s *sandbox) readOpenFileBoundedInto(f *os.File, info os.FileInfo, dst []by
 
 func (s *sandbox) readDiskFileForScanInto(abs string, dst []byte, maxFileBytes int64) ([]byte, int64, bool, error) {
 	buf := dst[:0]
-	f, err := s.openRegularFileRaw(abs)
+	f, err := s.openRegularFileScan(abs)
 	if err != nil {
 		return buf, 0, false, err
 	}
 	defer f.Close()
-	return s.readReaderForScanInto(f, f.Size(), true, buf, maxFileBytes)
+	return s.readScanFileBoundedInto(&f, buf, maxFileBytes, true)
+}
+
+func (s *sandbox) readDiskFileForScanRelInto(rel string, dst []byte, maxFileBytes int64) ([]byte, int64, bool, error) {
+	buf := dst[:0]
+	f, err := s.pinnedRoot.OpenRegularFileScanRel(rel)
+	if err != nil {
+		return buf, 0, false, err
+	}
+	defer f.Close()
+	return s.readScanFileBoundedInto(&f, buf, maxFileBytes, true)
 }
 
 func (s *sandbox) readReaderForScanInto(r io.Reader, size int64, isRegular bool, dst []byte, maxFileBytes int64) ([]byte, int64, bool, error) {
@@ -141,12 +214,25 @@ func (s *sandbox) readReaderForScanInto(r io.Reader, size int64, isRegular bool,
 // and maxFileBytes bounds without double-charging s.readQuota.
 func (s *sandbox) readDiskFileForDeferredFormatInto(abs string, dst []byte, maxFileBytes int64) ([]byte, bool, error) {
 	buf := dst[:0]
-	f, err := s.openRegularFileRaw(abs)
+	f, err := s.openRegularFileScan(abs)
 	if err != nil {
 		return buf, false, err
 	}
 	defer f.Close()
-	buf, _, isBinary, readErr := s.readBoundedInto(f, f.Size(), true, buf, maxFileBytes, true, false, false)
+	buf, _, isBinary, readErr := s.readScanFileBoundedInto(&f, buf, maxFileBytes, false)
+	return buf, isBinary, readErr
+}
+
+// readDiskFileForDeferredFormatRelInto re-reads a regular file by validated
+// relative path against s.pinnedRoot without double-charging s.readQuota.
+func (s *sandbox) readDiskFileForDeferredFormatRelInto(rel string, dst []byte, maxFileBytes int64) ([]byte, bool, error) {
+	buf := dst[:0]
+	f, err := s.pinnedRoot.OpenRegularFileScanRel(rel)
+	if err != nil {
+		return buf, false, err
+	}
+	defer f.Close()
+	buf, _, isBinary, readErr := s.readScanFileBoundedInto(&f, buf, maxFileBytes, false)
 	return buf, isBinary, readErr
 }
 

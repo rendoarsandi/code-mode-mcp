@@ -3,9 +3,39 @@
 package safepath
 
 import (
+	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 )
+
+// OpenDirRawRel validates relPath, verifies non-symlink directories, and opens
+// the directory returning a raw OS file descriptor on non-Linux Unix platforms.
+func (r *Root) OpenDirRawRel(relPath string) (int, error) {
+	if r == nil {
+		return -1, errors.New("safepath: nil root")
+	}
+	rel, err := validateCleanRelPath(relPath, true)
+	if err != nil {
+		return -1, fmt.Errorf("open dir %s: %w", relPath, err)
+	}
+	cleanTarget := r.path
+	if rel != "." {
+		nativeRel := filepath.FromSlash(rel)
+		cleanTarget = filepath.Join(r.path, nativeRel)
+		dirSegs := strings.Split(nativeRel, string(filepath.Separator))
+		if _, err := walkParentDirs(r.path, cleanTarget, dirSegs, false, "open dir"); err != nil {
+			return -1, err
+		}
+	}
+	fd, err := openWithEINTR(cleanTarget, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, &os.PathError{Op: "open", Path: cleanTarget, Err: err}
+	}
+	return fd, nil
+}
 
 // openWriteLeaf opens cleanTarget for writing without following symlinks and
 // without blocking on FIFOs/special files (and without O_TRUNC).

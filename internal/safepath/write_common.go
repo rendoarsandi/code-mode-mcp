@@ -64,6 +64,18 @@ func OpenRegularFileRawContained(rootDir, targetAbs string) (*RegularFile, error
 	return root.OpenRegularFileRaw(targetAbs)
 }
 
+// OpenRegularFileScanContained opens rootDir via OpenRoot, opens targetAbs as a
+// stack-allocatable ScanFile relative to the root without following symlinks or
+// blocking on special files, and closes the root.
+func OpenRegularFileScanContained(rootDir, targetAbs string) (ScanFile, error) {
+	root, err := OpenRoot(rootDir)
+	if err != nil {
+		return ScanFile{}, err
+	}
+	defer func() { _ = root.Close() }()
+	return root.OpenRegularFileScan(targetAbs)
+}
+
 // OpenDirReadOnlyContained opens rootDir via OpenRoot, opens targetAbs as a
 // directory relative to the root without following symlinks, and closes the
 // root.
@@ -126,6 +138,32 @@ func containedDirRelPath(rootDir, cleanTarget string) (string, error) {
 				return "", fmt.Errorf("invalid path segment %q in %q", seg, cleanTarget)
 			}
 			segStart = i + 1
+		}
+	}
+	return rel, nil
+}
+
+func validateCleanRelPath(rel string, allowDot bool) (string, error) {
+	if rel == "" || rel == "." {
+		if allowDot {
+			return ".", nil
+		}
+		return "", errors.New("is a directory")
+	}
+	if filepath.IsAbs(rel) {
+		return "", fmt.Errorf("path %q must be relative", rel)
+	}
+	const sep = byte(filepath.Separator)
+	segStart := 0
+	for i := 0; i <= len(rel); i++ {
+		if i == len(rel) || rel[i] == sep || (sep != '/' && rel[i] == '/') {
+			seg := rel[segStart:i]
+			if seg == "" || seg == "." || seg == ".." {
+				return "", fmt.Errorf("invalid path segment %q in %q", seg, rel)
+			}
+			segStart = i + 1
+		} else if rel[i] == 0 {
+			return "", fmt.Errorf("invalid NUL byte in %q", rel)
 		}
 	}
 	return rel, nil

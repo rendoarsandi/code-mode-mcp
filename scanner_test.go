@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+
+	"code-mode-mcp/internal/safepath"
 )
 
 // makeLargeGoRepo creates a synthetic Go repository with numFiles files (~12 KB each).
@@ -2249,3 +2251,82 @@ func TestDeferredFormat_NoDoubleQuotaChargeAndMissingFileSafe(t *testing.T) {
 		t.Fatalf("expected missing file to return ok=false, got ok=%v len=%d", okMissing, len(dataMissing))
 	}
 }
+
+func TestReadDiskFileForScanRelInto_ZeroAllocsAndPinnedRootParity(t *testing.T) {
+	root := t.TempDir()
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkgDir := filepath.Join(realRoot, "pkg")
+	mustMkdirAll(t, pkgDir)
+	diskContent := "package pkg\nfunc Hello() string { return \"disk\" }\n"
+	diskPath := filepath.Join(pkgDir, "file.go")
+	mustWriteFile(t, diskPath, diskContent)
+	mustSymlink(t, diskPath, filepath.Join(pkgDir, "link.go"))
+
+	pinnedRoot, err := safepath.OpenRoot(realRoot)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer pinnedRoot.Close()
+
+	sb := &sandbox{
+		ctx:        context.Background(),
+		root:       realRoot,
+		realRoot:   realRoot,
+		pinnedRoot: pinnedRoot,
+		staged:     make(map[string][]byte),
+		ledger:     newExecLedger(),
+	}
+
+	// 1. With pinnedRoot != nil, walkEntries leaves abs empty for regular files
+	// and populates abs for resolved in-workspace symlinks.
+	entries, _, err := sb.walkEntries("**/*.go", 100, nil)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("walkEntries = (%+v, %v), want 2 entries", entries, err)
+	}
+	byRel := make(map[string]walkedFile, len(entries))
+	for _, e := range entries {
+		byRel[e.rel] = e
+	}
+	if byRel["pkg/file.go"].abs != "" {
+		t.Fatalf("regular file abs = %q, want empty when pinnedRoot != nil", byRel["pkg/file.go"].abs)
+	}
+	if byRel["pkg/link.go"].abs != diskPath {
+		t.Fatalf("symlink file abs = %q, want %q", byRel["pkg/link.go"].abs, diskPath)
+	}
+
+	// 2. Zero heap allocations per file open-and-read on the relative-path scan
+	// fast path with a reused scratch buffer.
+	scratch := make([]byte, 0, 4096)
+	allocs := testing.AllocsPerRun(50, func() {
+		var isBin bool
+		var rerr error
+		scratch, _, isBin, rerr = sb.readDiskFileForScanRelInto("pkg/file.go", scratch, maxScanFileBytes)
+		if rerr != nil || isBin || string(scratch) != diskContent {
+			t.Fatalf("readDiskFileForScanRelInto = (%q, bin=%v, err=%v)", string(scratch), isBin, rerr)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("readDiskFileForScanRelInto allocated %.2f allocs/run, want 0", allocs)
+	}
+
+	// 3. Staged edits still override disk reads for both regular (abs=="") and symlink entries.
+	stagedContent := "package pkg\nfunc Hello() string { return \"staged\" }\n"
+	sb.staged[diskPath] = []byte(stagedContent)
+	var skipped atomic.Int64
+	for _, rel := range []string{"pkg/file.go", "pkg/link.go"} {
+		data, nextScratch, ok, rerr := sb.readEntryForScan(byRel[rel], scratch, &skipped)
+		scratch = nextScratch
+		if rerr != nil || !ok || string(data) != stagedContent {
+			t.Fatalf("readEntryForScan(%q) with staged edit = (%q, ok=%v, err=%v), want %q", rel, string(data), ok, rerr, stagedContent)
+		}
+		defData, nextScratch, defOK := sb.readEntryForDeferredFormat(byRel[rel], scratch)
+		scratch = nextScratch
+		if !defOK || string(defData) != stagedContent {
+			t.Fatalf("readEntryForDeferredFormat(%q) with staged edit = (%q, ok=%v), want %q", rel, string(defData), defOK, stagedContent)
+		}
+	}
+}
+

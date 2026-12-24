@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync/atomic"
@@ -206,6 +207,35 @@ func parseSearchRegexAndOpts(vm *goja.Runtime, ctx context.Context, args []goja.
 }
 
 func (sb *sandbox) readEntryForScan(entry walkedFile, scratch []byte, skippedLarge *atomic.Int64) ([]byte, []byte, bool, error) {
+	if entry.verified && entry.abs == "" && sb.pinnedRoot != nil {
+		if len(sb.staged) > 0 {
+			abs := filepath.Join(sb.pinnedRoot.Path(), filepath.FromSlash(entry.rel))
+			if stagedData, ok := sb.staged[abs]; ok {
+				if int64(len(stagedData)) > maxScanFileBytes {
+					skippedLarge.Add(1)
+					return nil, scratch, false, nil
+				}
+				if bytes.IndexByte(stagedData, 0) != -1 {
+					return nil, scratch, false, nil
+				}
+				return stagedData, scratch, true, nil
+			}
+		}
+		data, _, isBinary, err := sb.readDiskFileForScanRelInto(entry.rel, scratch, maxScanFileBytes)
+		scratch = data
+		if err != nil {
+			if errors.Is(err, errFileTooLarge) {
+				skippedLarge.Add(1)
+			} else if errors.Is(err, errReadQuotaExceeded) {
+				return nil, scratch, false, err
+			}
+			return nil, scratch, false, nil
+		}
+		if isBinary {
+			return nil, scratch, false, nil
+		}
+		return data, scratch, true, nil
+	}
 	abs := entry.abs
 	if !entry.verified || abs == "" {
 		var err error
@@ -214,15 +244,17 @@ func (sb *sandbox) readEntryForScan(entry walkedFile, scratch []byte, skippedLar
 			return nil, scratch, false, nil
 		}
 	}
-	if stagedData, ok := sb.staged[abs]; ok {
-		if int64(len(stagedData)) > maxScanFileBytes {
-			skippedLarge.Add(1)
-			return nil, scratch, false, nil
+	if len(sb.staged) > 0 {
+		if stagedData, ok := sb.staged[abs]; ok {
+			if int64(len(stagedData)) > maxScanFileBytes {
+				skippedLarge.Add(1)
+				return nil, scratch, false, nil
+			}
+			if bytes.IndexByte(stagedData, 0) != -1 {
+				return nil, scratch, false, nil
+			}
+			return stagedData, scratch, true, nil
 		}
-		if bytes.IndexByte(stagedData, 0) != -1 {
-			return nil, scratch, false, nil
-		}
-		return stagedData, scratch, true, nil
 	}
 	data, _, isBinary, err := sb.readDiskFileForScanInto(abs, scratch, maxScanFileBytes)
 	scratch = data
@@ -241,6 +273,23 @@ func (sb *sandbox) readEntryForScan(entry walkedFile, scratch []byte, skippedLar
 }
 
 func (sb *sandbox) readEntryForDeferredFormat(entry walkedFile, scratch []byte) ([]byte, []byte, bool) {
+	if entry.verified && entry.abs == "" && sb.pinnedRoot != nil {
+		if len(sb.staged) > 0 {
+			abs := filepath.Join(sb.pinnedRoot.Path(), filepath.FromSlash(entry.rel))
+			if stagedData, ok := sb.staged[abs]; ok {
+				if int64(len(stagedData)) > maxScanFileBytes || bytes.IndexByte(stagedData, 0) != -1 {
+					return nil, scratch, false
+				}
+				return stagedData, scratch, true
+			}
+		}
+		data, isBinary, err := sb.readDiskFileForDeferredFormatRelInto(entry.rel, scratch, maxScanFileBytes)
+		scratch = data
+		if err != nil || isBinary {
+			return nil, scratch, false
+		}
+		return data, scratch, true
+	}
 	abs := entry.abs
 	if !entry.verified || abs == "" {
 		var err error
@@ -249,11 +298,13 @@ func (sb *sandbox) readEntryForDeferredFormat(entry walkedFile, scratch []byte) 
 			return nil, scratch, false
 		}
 	}
-	if stagedData, ok := sb.staged[abs]; ok {
-		if int64(len(stagedData)) > maxScanFileBytes || bytes.IndexByte(stagedData, 0) != -1 {
-			return nil, scratch, false
+	if len(sb.staged) > 0 {
+		if stagedData, ok := sb.staged[abs]; ok {
+			if int64(len(stagedData)) > maxScanFileBytes || bytes.IndexByte(stagedData, 0) != -1 {
+				return nil, scratch, false
+			}
+			return stagedData, scratch, true
 		}
-		return stagedData, scratch, true
 	}
 	data, isBinary, err := sb.readDiskFileForDeferredFormatInto(abs, scratch, maxScanFileBytes)
 	scratch = data

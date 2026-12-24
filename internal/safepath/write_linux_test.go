@@ -1038,3 +1038,249 @@ func TestRootLstatOpenat2FallbackErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestRootOpenRegularFileScanRelAndDirRawRel(t *testing.T) {
+	for _, disableOpenat2 := range []bool{false, true} {
+		modeName := "openat2_enabled"
+		if disableOpenat2 {
+			modeName = "openat2_disabled_fallback"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			prevDisabled := openat2Disabled.Swap(disableOpenat2)
+			t.Cleanup(func() { openat2Disabled.Store(prevDisabled) })
+
+			base := t.TempDir()
+			wsDir := filepath.Join(base, "ws")
+			outsideDir := filepath.Join(base, "outside")
+			nestedDir := filepath.Join(wsDir, "d1", "d2")
+			for _, d := range []string{nestedDir, outsideDir} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			realWS, err := filepath.EvalSymlinks(wsDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			outsideFile := filepath.Join(outsideDir, "secret.txt")
+			if err := os.WriteFile(outsideFile, []byte("OUTSIDE"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(realWS, "root.txt"), []byte("root-data"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(realWS, "d1", "d2", "nested.txt"), []byte("nested-data"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outsideFile, filepath.Join(realWS, "d1", "d2", "leaf_link.txt")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outsideDir, filepath.Join(realWS, "d1", "escape_dir")); err != nil {
+				t.Fatal(err)
+			}
+			fifoPath := filepath.Join(realWS, "d1", "pipe.fifo")
+			if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+				t.Fatalf("mkfifo: %v", err)
+			}
+
+			// Long path >= 512 bytes to exercise BytePtrFromString fallback in openat2WithEINTR.
+			longSegs := make([]string, 0, 12)
+			for i := 0; i < 11; i++ {
+				longSegs = append(longSegs, strings.Repeat(fmt.Sprintf("%c", 'a'+i), 50))
+			}
+			longDirRel := strings.Join(longSegs, "/")
+			longFileRel := longDirRel + "/long.txt"
+			if len(longFileRel) < 512 {
+				t.Fatalf("expected longFileRel len >= 512, got %d", len(longFileRel))
+			}
+			if err := os.MkdirAll(filepath.Join(realWS, filepath.FromSlash(longDirRel)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(realWS, filepath.FromSlash(longFileRel)), []byte("long-ok"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			root, err := OpenRoot(realWS)
+			if err != nil {
+				t.Fatalf("OpenRoot: %v", err)
+			}
+			defer root.Close()
+
+			// Zero-value ScanFile must be safely closed.
+			var zero ScanFile
+			if err := zero.Close(); err != nil {
+				t.Fatalf("zero.Close() = %v", err)
+			}
+			if _, err := zero.Read(make([]byte, 4)); !errors.Is(err, os.ErrClosed) {
+				t.Fatalf("zero.Read() err = %v, want os.ErrClosed", err)
+			}
+
+			// 1. Valid relative files (root, nested, and >=512B path).
+			scratch := make([]byte, 64)
+			for _, tc := range []struct {
+				rel  string
+				want string
+			}{
+				{"root.txt", "root-data"},
+				{"d1/d2/nested.txt", "nested-data"},
+				{longFileRel, "long-ok"},
+			} {
+				sf, err := root.OpenRegularFileScanRel(tc.rel)
+				if err != nil {
+					t.Fatalf("OpenRegularFileScanRel(%q): %v", tc.rel, err)
+				}
+				if sf.Size() != int64(len(tc.want)) {
+					_ = sf.Close()
+					t.Fatalf("Size(%q) = %d, want %d", tc.rel, sf.Size(), len(tc.want))
+				}
+				n, rerr := sf.Read(scratch)
+				if rerr != nil || string(scratch[:n]) != tc.want {
+					_ = sf.Close()
+					t.Fatalf("Read(%q) = (%q, %v), want (%q, nil)", tc.rel, string(scratch[:n]), rerr, tc.want)
+				}
+				if _, eofErr := sf.Read(scratch); !errors.Is(eofErr, io.EOF) {
+					_ = sf.Close()
+					t.Fatalf("second Read(%q) err = %v, want io.EOF", tc.rel, eofErr)
+				}
+				if err := sf.Close(); err != nil {
+					t.Fatalf("Close(%q): %v", tc.rel, err)
+				}
+				// Idempotent close & read-after-close.
+				if err := sf.Close(); err != nil {
+					t.Fatalf("second Close(%q): %v", tc.rel, err)
+				}
+				if _, err := sf.Read(scratch); !errors.Is(err, os.ErrClosed) {
+					t.Fatalf("Read after close(%q) err = %v, want os.ErrClosed", tc.rel, err)
+				}
+			}
+
+			// 2. Reject invalid relative paths, symlinks, FIFOs, and directories.
+			for _, badRel := range []string{
+				"",
+				".",
+				"..",
+				"../outside/secret.txt",
+				"d1/../root.txt",
+				"/etc/passwd",
+				"d1//d2/nested.txt",
+				"d1/./d2/nested.txt",
+				"root.txt\x00",
+				"d1/d2/leaf_link.txt",
+				"d1/escape_dir/secret.txt",
+				"d1/d2",
+			} {
+				if sf, err := root.OpenRegularFileScanRel(badRel); err == nil {
+					_ = sf.Close()
+					t.Fatalf("OpenRegularFileScanRel(%q) unexpectedly succeeded", badRel)
+				}
+			}
+
+			start := time.Now()
+			if sf, err := root.OpenRegularFileScanRel("d1/pipe.fifo"); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+				_ = sf.Close()
+				t.Fatalf("OpenRegularFileScanRel(fifo) err = %v, want not a regular file", err)
+			}
+			if time.Since(start) > 500*time.Millisecond {
+				t.Fatalf("OpenRegularFileScanRel(fifo) blocked")
+			}
+
+			// 3. OpenDirRawRel on root ("" and "."), nested dir, and long dir.
+			dirBuf := make([]byte, 4096)
+			for _, relDir := range []string{"", ".", "d1/d2", longDirRel} {
+				fd, err := root.OpenDirRawRel(relDir)
+				if err != nil {
+					t.Fatalf("OpenDirRawRel(%q): %v", relDir, err)
+				}
+				n, rerr := syscall.ReadDirent(fd, dirBuf)
+				_ = syscall.Close(fd)
+				if rerr != nil || n <= 0 {
+					t.Fatalf("ReadDirent(%q) = (%d, %v), want >0", relDir, n, rerr)
+				}
+			}
+
+			// 4. OpenDirRawRel rejects symlink dir, regular file, and invalid paths.
+			for _, badDir := range []string{
+				"..",
+				"d1/..",
+				"/tmp",
+				"d1//d2",
+				"d1/escape_dir",
+				"d1/d2/nested.txt",
+				"d1\x00",
+			} {
+				if fd, err := root.OpenDirRawRel(badDir); err == nil {
+					_ = syscall.Close(fd)
+					t.Fatalf("OpenDirRawRel(%q) unexpectedly succeeded", badDir)
+				}
+			}
+		})
+	}
+}
+
+func TestRootScanRelAndDirRawRelZeroAllocs(t *testing.T) {
+	prevDisabled := openat2Disabled.Swap(false)
+	t.Cleanup(func() { openat2Disabled.Store(prevDisabled) })
+
+	realWS, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	nestedDir := filepath.Join(realWS, "d1", "d2")
+	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("package main\nfunc main() {}\n")
+	if err := os.WriteFile(filepath.Join(nestedDir, "nested.go"), payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	root, err := OpenRoot(realWS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	// Warm up once to verify openat2 is supported on this kernel.
+	sf, err := root.OpenRegularFileScanRel("d1/d2/nested.go")
+	if err != nil {
+		t.Fatalf("warmup OpenRegularFileScanRel: %v", err)
+	}
+	_ = sf.Close()
+	if openat2Disabled.Load() {
+		t.Skip("openat2 is unavailable in this environment")
+	}
+
+	scratch := make([]byte, 128)
+	fileAllocs := testing.AllocsPerRun(50, func() {
+		f, err := root.OpenRegularFileScanRel("d1/d2/nested.go")
+		if err != nil {
+			t.Fatalf("OpenRegularFileScanRel: %v", err)
+		}
+		n, rerr := f.Read(scratch)
+		if rerr != nil || n != len(payload) {
+			_ = f.Close()
+			t.Fatalf("Read = (%d, %v), want (%d, nil)", n, rerr, len(payload))
+		}
+		if cerr := f.Close(); cerr != nil {
+			t.Fatalf("Close: %v", cerr)
+		}
+	})
+	if fileAllocs != 0 {
+		t.Fatalf("OpenRegularFileScanRel + Read + Close allocated %.2f allocs/run, want 0", fileAllocs)
+	}
+
+	dirAllocs := testing.AllocsPerRun(50, func() {
+		fd, err := root.OpenDirRawRel("d1/d2")
+		if err != nil {
+			t.Fatalf("OpenDirRawRel: %v", err)
+		}
+		if cerr := syscall.Close(fd); cerr != nil {
+			t.Fatalf("Close dir fd: %v", cerr)
+		}
+	})
+	if dirAllocs != 0 {
+		t.Fatalf("OpenDirRawRel + Close allocated %.2f allocs/run, want 0", dirAllocs)
+	}
+}
+

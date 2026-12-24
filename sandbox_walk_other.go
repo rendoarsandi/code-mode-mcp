@@ -14,6 +14,10 @@ func acquireWalkDirBuf() *[]byte {
 
 func releaseWalkDirBuf(_ *[]byte) {}
 
+func streamWalkDirEntriesRel(s *sandbox, dirAbs, _ string, dirBuf []byte, yield func(nameBytes []byte, kind walkEntryKind) bool) {
+	streamWalkDirEntries(s, dirAbs, dirBuf, yield)
+}
+
 func streamWalkDirEntries(s *sandbox, dirAbs string, _ []byte, yield func(nameBytes []byte, kind walkEntryKind) bool) {
 	var (
 		f   *os.File

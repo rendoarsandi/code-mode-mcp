@@ -318,7 +318,7 @@ func (w *walkEntriesState[T]) scanDir(dir walkDirTask, localOut *[]T, childDirs 
 	}
 	prefixLen := len(buf)
 
-	streamWalkDirEntries(w.s, dir.abs, dirBuf, func(nameBytes []byte, kind walkEntryKind) bool {
+	streamWalkDirEntriesRel(w.s, dir.abs, dir.rel, dirBuf, func(nameBytes []byte, kind walkEntryKind) bool {
 		if w.shouldStop() {
 			return false
 		}
@@ -559,7 +559,7 @@ func (s *sandbox) walkEntriesFiltered(pattern string, maxFiles int, ignore []str
 		ignore,
 		nil,
 		allow,
-		true,
+		s.pinnedRoot == nil,
 		func(rel, abs string) walkedFile {
 			return walkedFile{rel: rel, abs: abs, verified: true}
 		},
@@ -582,7 +582,7 @@ func (s *sandbox) walkEntriesFilteredView(pattern string, maxFiles int, ignore [
 		ignore,
 		allowView,
 		nil,
-		true,
+		s.pinnedRoot == nil,
 		func(rel, abs string) walkedFile {
 			return walkedFile{rel: rel, abs: abs, verified: true}
 		},

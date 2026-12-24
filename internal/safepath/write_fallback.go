@@ -119,6 +119,45 @@ func (r *Root) OpenRegularFileRaw(targetAbs string) (*RegularFile, error) {
 	return OpenRegularFileRaw(cleanTarget)
 }
 
+// OpenRegularFileScanRel validates relPath, verifies non-symlink parent
+// directories, and opens the file as a ScanFile on non-Linux platforms.
+func (r *Root) OpenRegularFileScanRel(relPath string) (ScanFile, error) {
+	if r == nil {
+		return ScanFile{}, errors.New("safepath: nil root")
+	}
+	rel, err := validateCleanRelPath(relPath, false)
+	if err != nil {
+		return ScanFile{}, fmt.Errorf("read %s: %w", relPath, err)
+	}
+	nativeRel := filepath.FromSlash(rel)
+	cleanTarget := filepath.Join(r.path, nativeRel)
+	parentRel, _ := splitRelParentLeaf(nativeRel)
+	if parentRel != "" {
+		dirSegs := strings.Split(parentRel, string(filepath.Separator))
+		if _, err := walkParentDirs(r.path, cleanTarget, dirSegs, false, "read"); err != nil {
+			return ScanFile{}, err
+		}
+	}
+	return OpenScanFile(cleanTarget)
+}
+
+// OpenRegularFileScan verifies containment and non-symlink parent directories,
+// then opens targetAbs as a ScanFile on non-Linux platforms.
+func (r *Root) OpenRegularFileScan(targetAbs string) (ScanFile, error) {
+	if r == nil {
+		return ScanFile{}, errors.New("safepath: nil root")
+	}
+	cleanTarget := filepath.Clean(targetAbs)
+	dirSegs, _, err := splitContainedPath(r.path, cleanTarget)
+	if err != nil {
+		return ScanFile{}, fmt.Errorf("read %s: %w", cleanTarget, err)
+	}
+	if _, err := walkParentDirs(r.path, cleanTarget, dirSegs, false, "read"); err != nil {
+		return ScanFile{}, err
+	}
+	return OpenScanFile(cleanTarget)
+}
+
 // OpenDirReadOnly verifies containment and non-symlink directories, then opens
 // targetAbs read-only as a directory.
 func (r *Root) OpenDirReadOnly(targetAbs string) (*os.File, error) {

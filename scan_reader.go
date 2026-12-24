@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"io"
+
+	"code-mode-mcp/internal/safepath"
 )
 
 const (
@@ -128,6 +130,118 @@ func readForScanInto(r io.Reader, dst []byte, maxBytes int64, sizeHint int64, ex
 		}
 
 		n, readErr := r.Read(buf[len(buf) : len(buf)+avail])
+		if n > 0 {
+			prevLen := len(buf)
+			buf = buf[:prevLen+n]
+			if stopOnNul {
+				checkEnd := min(int64(len(buf)), maxBytes)
+				if checkEnd > int64(prevLen) && bytes.IndexByte(buf[prevLen:int(checkEnd)], 0) != -1 {
+					return buf, int64(len(buf)), true, false, nil
+				}
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return buf, int64(len(buf)), false, false, readErr
+		}
+	}
+
+	bytesRead := int64(len(buf))
+	return buf, bytesRead, false, bytesRead > maxBytes, nil
+}
+
+// readScanFileForScanInto is the concrete *safepath.ScanFile specialization of
+// readForScanInto so the caller's stack-allocated ScanFile does not escape
+// through an io.Reader interface or generic dictionary.
+func readScanFileForScanInto(f *safepath.ScanFile, dst []byte, maxBytes int64, sizeHint int64, exactRegular bool, stopOnNul bool) ([]byte, int64, bool, bool, error) {
+	maxBytes = max(maxBytes, 0)
+	buf := dst[:0]
+	maxRead := maxBytes + 1
+	sniffLimit := min(int64(scanStreamSniffBytes), maxRead)
+
+	if exactRegular && sizeHint > 0 && sizeHint <= scanSmallFileReadMaxBytes && sizeHint <= maxBytes {
+		needCap := sizeHint + 1
+		if int64(cap(buf)) < needCap {
+			buf = make([]byte, 0, int(needCap))
+		}
+		n, readErr := f.Read(buf[:int(needCap)])
+		if n > 0 {
+			buf = buf[:n]
+			if stopOnNul {
+				checkEnd := min(int64(n), maxBytes)
+				if checkEnd > 0 && bytes.IndexByte(buf[:int(checkEnd)], 0) != -1 {
+					return buf, int64(n), true, false, nil
+				}
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return buf, int64(len(buf)), false, false, nil
+			}
+			return buf, int64(len(buf)), false, false, readErr
+		}
+		if int64(n) == sizeHint {
+			return buf, int64(n), false, false, nil
+		}
+	}
+
+	initCap := sniffLimit
+	if sizeHint > 0 && maxBytes > 0 && (!stopOnNul || sizeHint <= scanSmallFileReadMaxBytes) {
+		hint := min(sizeHint, maxBytes, int64(scanStreamMaxHintBytes))
+		if hint < maxRead {
+			hint++
+		}
+		initCap = max(initCap, hint)
+	}
+	if int64(cap(buf)) < initCap {
+		next := make([]byte, len(buf), int(initCap))
+		copy(next, buf)
+		buf = next
+	}
+
+	grewPastSniff := !stopOnNul || int64(len(buf)) >= sniffLimit
+	for int64(len(buf)) < maxRead {
+		if stopOnNul && !grewPastSniff && int64(len(buf)) >= sniffLimit {
+			grewPastSniff = true
+			if sizeHint > 0 {
+				hint := min(sizeHint, maxBytes, int64(scanStreamMaxHintBytes))
+				if hint < maxRead {
+					hint++
+				}
+				if int64(cap(buf)) < hint {
+					next := make([]byte, len(buf), int(hint))
+					copy(next, buf)
+					buf = next
+				}
+			}
+		}
+
+		if len(buf) == cap(buf) {
+			newCap := min(max(int64(cap(buf))*2, 512), maxRead)
+			next := make([]byte, len(buf), int(newCap))
+			copy(next, buf)
+			buf = next
+		}
+
+		avail := cap(buf) - len(buf)
+		rem := maxRead - int64(len(buf))
+		if int64(avail) > rem {
+			avail = int(rem)
+		}
+		if stopOnNul {
+			if !grewPastSniff {
+				sniffRem := sniffLimit - int64(len(buf))
+				if int64(avail) > sniffRem {
+					avail = int(sniffRem)
+				}
+			} else {
+				avail = min(avail, scanStreamChunkBytes)
+			}
+		}
+
+		n, readErr := f.Read(buf[len(buf) : len(buf)+avail])
 		if n > 0 {
 			prevLen := len(buf)
 			buf = buf[:prevLen+n]

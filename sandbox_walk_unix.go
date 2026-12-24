@@ -124,6 +124,23 @@ func streamWalkDirEntries(s *sandbox, dirAbs string, dirBuf []byte, yield func(n
 		}
 		defer func() { _ = syscall.Close(fd) }()
 	}
+	streamWalkDirFD(fd, dirAbs, dirBuf, yield)
+}
+
+func streamWalkDirEntriesRel(s *sandbox, dirAbs, dirRel string, dirBuf []byte, yield func(nameBytes []byte, kind walkEntryKind) bool) {
+	if s != nil && s.pinnedRoot != nil {
+		fd, err := s.pinnedRoot.OpenDirRawRel(dirRel)
+		if err != nil {
+			return
+		}
+		defer func() { _ = syscall.Close(fd) }()
+		streamWalkDirFD(fd, dirAbs, dirBuf, yield)
+		return
+	}
+	streamWalkDirEntries(s, dirAbs, dirBuf, yield)
+}
+
+func streamWalkDirFD(fd int, dirAbs string, dirBuf []byte, yield func(nameBytes []byte, kind walkEntryKind) bool) {
 
 	if len(dirBuf) == 0 {
 		dirBuf = make([]byte, walkDirentBufSize)
