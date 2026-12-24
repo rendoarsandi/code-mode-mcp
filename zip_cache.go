@@ -207,9 +207,12 @@ var zipVerifyBufPool = sync.Pool{
 	},
 }
 
-func crc32FileRange(f *os.File, offset, length int64) (uint32, bool) {
+func crc32FileRange(f *os.File, offset, length int64, ledger *execLedger) (uint32, bool, error) {
 	if f == nil || offset < 0 || length < 0 {
-		return 0, false
+		return 0, false, nil
+	}
+	if length > ledger.remainingReadBytes() {
+		return 0, false, readQuotaExceededError()
 	}
 	bufPtr := zipVerifyBufPool.Get().(*[8192]byte)
 	defer zipVerifyBufPool.Put(bufPtr)
@@ -220,30 +223,42 @@ func crc32FileRange(f *os.File, offset, length int64) (uint32, bool) {
 	for remaining > 0 {
 		chunk := int(min(remaining, int64(len(buf))))
 		n, err := f.ReadAt(buf[:chunk], off)
+		if n > 0 {
+			if qErr := ledger.recordReadBytes(int64(n)); qErr != nil {
+				return 0, false, qErr
+			}
+		}
 		if err != nil || n != chunk {
-			return 0, false
+			return 0, false, nil
 		}
 		crc = crc32.Update(crc, crc32.IEEETable, buf[:n])
 		off += int64(n)
 		remaining -= int64(n)
 	}
-	return crc, true
+	return crc, true, nil
 }
 
-func computeZipDirFingerprintAt(f *os.File, size, cdOffset, cdSize int64) (uint32, bool) {
+func computeZipDirFingerprintAt(f *os.File, size, cdOffset, cdSize int64, ledger *execLedger) (uint32, bool) {
 	tailLen := size - cdOffset
 	if tailLen < 0 || tailLen > maxZipVerifyDirBytes || cdSize > maxZipVerifyDirBytes {
 		return 0, false
 	}
-	return crc32FileRange(f, cdOffset, tailLen)
+	if tailLen > ledger.remainingReadBytes() {
+		return 0, false
+	}
+	crc, ok, err := crc32FileRange(f, cdOffset, tailLen, ledger)
+	if err != nil || !ok {
+		return 0, false
+	}
+	return crc, true
 }
 
-func computeZipDirFingerprint(f *os.File, size int64) (cdOffset int64, crc uint32, ok bool) {
+func computeZipDirFingerprint(f *os.File, size int64, ledger *execLedger) (cdOffset int64, crc uint32, ok bool) {
 	cdOffset, cdSize, _, _, ok := findZipEOCD(f, size)
 	if !ok {
 		return 0, 0, false
 	}
-	crc, ok = computeZipDirFingerprintAt(f, size, cdOffset, cdSize)
+	crc, ok = computeZipDirFingerprintAt(f, size, cdOffset, cdSize, ledger)
 	if !ok {
 		return cdOffset, 0, false
 	}
@@ -369,7 +384,10 @@ func (c *zipArchiveCache) getWithOpener(abs string, verifyDisk bool, ledger *exe
 				info.ModTime().Equal(e.modTime) &&
 				e.cdVerifiable
 			if fresh {
-				crc, ok := crc32FileRange(e.file, e.cdOffset, e.size-e.cdOffset)
+				crc, ok, qErr := crc32FileRange(e.file, e.cdOffset, e.size-e.cdOffset, ledger)
+				if qErr != nil {
+					return nil, qErr
+				}
 				fresh = ok && crc == e.cdCRC
 			}
 			if !fresh {
@@ -386,7 +404,7 @@ func (c *zipArchiveCache) getWithOpener(abs string, verifyDisk bool, ledger *exe
 	if err != nil {
 		return nil, err
 	}
-	cdCRC, cdVerifiable := computeZipDirFingerprintAt(f, info.Size(), cdOffset, cdSize)
+	cdCRC, cdVerifiable := computeZipDirFingerprintAt(f, info.Size(), cdOffset, cdSize, ledger)
 
 	for len(c.entries) > 0 && (len(c.entries) >= c.maxOpen || (c.maxCDBytes > 0 && c.totalCDBytes+cdSize > c.maxCDBytes)) {
 		c.removeAt(0)
