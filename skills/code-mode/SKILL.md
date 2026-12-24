@@ -42,7 +42,7 @@ Use this workflow **by default for multi-step tasks** (coding, debugging, refact
 1. **Full Code Mode Policy: `code_read` for Reads, Atomic `code_exec` for Edits, Tiered Shell (`run_command` Default)**
    - Default to `code_read` for all text-file reading, discovery, cross-file `grep`/`grepFn`/`findSymbol`/`callers`, large files (`fs.readSmart`, `fs.symbols`, `fs.readFn`, `fs.readFnAt`), read-only `git.*`, and `zip.*`. `cwd` is sticky per `sessionId` and across calls after the first use.
    - **Batch discovery and reads into 1–2 `code_read` scripts — never issue sequential 1-file-per-turn `code_read` calls** (each extra LLM step re-reads cached prompt context). Use `fs.glob` (not `fs.list`).
-   - Default to `code_exec` (`fs.edit`, `fs.editLines`, `fs.write`, `diffMode: "stat"` or `"none"`) for all text-file edits and file creation, batching related cross-file edits into an atomic call. Use unique surrounding context, `fs.editLines(..., { expectStart, expectEnd })`, or array `.join("\n")` to avoid duplicate-match rollbacks or escaping retries — and split huge production + test edits into separate smaller `code_exec` calls (or preview with `dryRun: true`) so one mismatch never forces re-emitting a 50 KB script.
+   - Default to `code_exec` (`fs.edit`, `fs.replaceAll`, `fs.editLines`, `fs.write`, `diffMode: "stat"` or `"none"`) for all text-file edits and file creation, batching related cross-file edits into an atomic call. Use unique surrounding context, `fs.editLines(..., { expectStart, expectEnd })`, or array `.join("\n")` to avoid duplicate-match rollbacks or escaping retries — and split huge production + test edits into separate smaller `code_exec` calls (or preview with `dryRun: true`) so one mismatch never forces re-emitting a 50 KB script.
    - **Tiered shell policy:** default to native `run_command` for builds, linters, full test suites, dev servers, and worktree git commands so long-running processes run visibly/asynchronously without blocking inside an MCP call; scope `code_exec` `sh.run` / `sh.check` to short, filtered verification scripts or single-turn edit-and-verify loops where output stays compact.
    - Use native `read_file` only for binary/media files (images, PDFs, audio, video), MCP tool schema files, or when `code-mode` MCP is unavailable; fallback to native `edit_file` / `write_file` only when `code-mode` MCP is unavailable, outside the workspace jail, or after an escaping retry.
 
@@ -54,7 +54,7 @@ Use this workflow **by default for multi-step tasks** (coding, debugging, refact
    - Use `diffMode: "stat"` or `"none"` when running scripted edits.
 
 3. **Write Clean Sync Goja JS (Template Literals, `sh.tmpFile`, & Built-In Filters)**
-   - **Goja ES6:** supports `Promise`/`Promise.all` and `async`/`await` inside `async` functions (settling synchronously with no event loop/timers), but no top-level `await` or `import`/`export`; prefer Go-parallel `fs.readMany`, `fs.grepMany`, `sh.parallel`, and `sh.checkAll`. Always call `fs.*` (no bare `grep`/`read` globals). `fs.grep(re, globOrDir?, { ignore: ['**/*_test.go'], maxHits? })` accepts bare directory paths (e.g. `"cmd/realbot"`, `"."`) and returns `[{file,line,text}]` (use `h.file`, not `h.path`). `fs.readLines(p, s?, e?)` returns a **numbered string** (whole file when `s`/`e` are omitted). `fs.edit` supports `(p, target, rep, opts?)`, `(p, { target, replacement }, opts?)`, and `(p, [{ target, replacement }], opts?)` (with `old`/`new` and `find`/`replace` aliases). `sh.check(cmdString, optsOrRe?)` takes a single shell command string, never an args array. In linked/detached git worktrees, use `run_command` for `git status`/`git diff` (`.git` metadata lives outside the worktree).
+   - **Goja ES6:** supports `Promise`/`Promise.all` and `async`/`await` inside `async` functions (settling synchronously with no event loop/timers), but no top-level `await` or `import`/`export`; prefer Go-parallel `fs.readMany`, `fs.grepMany`, `sh.parallel`, and `sh.checkAll`. Always call `fs.*` (no bare `grep`/`read` globals). `fs.grep(re, globOrDir?, { ignore: ['**/*_test.go'], ignoreCase?, flags?, maxHits? })` accepts bare directory paths (e.g. `"cmd/realbot"`, `"."`) and returns `[{file,line,text}]` (use `h.file`, not `h.path`). `fs.readLines(p, s?, e?)` returns a **numbered string** (whole file when `s`/`e` are omitted). `fs.edit` supports `(p, target, rep, opts?)`, `(p, { target, replacement }, opts?)`, and `(p, [{ target, replacement }], opts?)` (with `old`/`new` and `find`/`replace` aliases, plus `{ all: true }` as an alias for `replaceAll: true`; or use `fs.replaceAll(p, target, rep, opts?)`). `sh.check(cmdString, optsOrRe?)` takes a single shell command string, never an args array. In linked/detached git worktrees, use `run_command` for `git status`/`git diff` (`.git` metadata lives outside the worktree).
    - For Go files (full of `` `json:"..."` `` struct tags), Markdown, or TS/JS blocks with backticks/`${...}`, pass raw text via `code_exec`'s top-level `vars: { a: "..." }` + `fs.write("path/to/file.go", vars.a)` (avoids `/` in JSON map keys) or `files: { "path.go": "..." }` (auto-staged atomically with `dryRun`/`diffMode` support; rejects paths with literal `"` or control chars) instead of escaping template literals.
    - Goja also supports ES6 **template literals** (`` `...` ``) and `String.raw` (`` String.raw`...` ``) for inline snippets.
    - When running a temporary Python/Java/shell script in `code_exec`, pass it via `sh.run("python3 -", { stdin: src, head: 30, print: true })` or `var f = sh.tmpFile("Check.java", src)` (auto-cleaned `$TMPDIR` dir—works on Termux without `/tmp` permission errors) instead of escaping quotes in bash.
@@ -65,7 +65,7 @@ Use this workflow **by default for multi-step tasks** (coding, debugging, refact
 
 5. **Strict Verification After Edits**
    - Default to native `run_command` for builds, linters, full test suites, dev servers, and worktree git commands after edits so long-running processes stay visible/async (include a live smoke test if syntax-only checks like `node --check` can miss `no-undef` bugs).
-   - **When using optional fast, bounded `sh.check()` checks inside `code_exec`, store and print every result** (`var b = sh.check(...); var t = sh.check(...); print("build:", b.ok, b.code, "test:", t.ok, t.code)`). Failed checks are automatically recorded in the failed-check ledger and surfaced in annotations, and `sh.check`/`sh.checkAll` results also expose non-enumerable `.stdout`, `.stderr`, and `.output`.
+   - **When using optional fast, bounded `sh.check()` checks inside `code_exec`, store and print every result to keep summaries clear** (`var b = sh.check(...); var t = sh.check(...); print("build:", b.ok, b.code, "test:", t.ok, t.code)`). Failed checks are automatically recorded in the failed-check ledger and always surfaced in annotations, and `sh.check`/`sh.checkAll` results also expose non-enumerable `.stdout`, `.stderr`, and lazy `.output`.
 
 ## `code_read` / `code_exec` Quick Patterns
 
@@ -115,6 +115,7 @@ var r = sh.run(`javac "${f}" && java -cp "${sh.tmpDir()}" Check`, { tail: 20, pr
 ### 5. Optional Fast Check: Distilled Verification (`code_exec`, compact checks only)
 ```javascript
 // Optional fast-check workflow for short, targeted checks (default to native run_command for full builds/test suites):
+// Note: sh.check/sh.checkAll results also expose non-enumerable .stdout, .stderr, and lazy .output when raw streams are needed.
 var b = sh.check("npm run typecheck");
 var t = sh.check("npm test -- src/config.test.ts");
 print("build ok=" + b.ok + " code=" + b.code + " | test ok=" + t.ok + " code=" + t.code + " fails=" + t.matchCount);
@@ -141,7 +142,7 @@ if (!t.ok) t.matches.slice(0, 20).forEach(l => print("  " + l));
 var files = fs.glob("src/**/*.ts", { ignore: ["**/*.d.ts"] });
 var touched = 0;
 files.forEach(function(f) {
-  var r = fs.edit(f, "oldSymbol", "newSymbol", { optional: true, replaceAll: true, wholeWord: true, maxReplacements: 20 });
+  var r = fs.replaceAll(f, "oldSymbol", "newSymbol", { optional: true, wholeWord: true, maxReplacements: 20 });
   if (r.changed) touched++;
 });
 print("would modify " + touched + " files");
@@ -152,8 +153,8 @@ print("would modify " + touched + " files");
 // Small files print with full 1-based line numbers; large files auto-outline within budget:
 print(fs.readSmart(["src/a.ts", "src/b.ts", "src/large.ts"]));
 
-// Single-pass multi-pattern grep -> [{ pattern, count, truncated, hits: [{ file, line, text }] }]
-var g = fs.grepMany([/foo/, /bar/], "{cmd,internal}/**/*.go", { ignore: ["**/*_test.go"] });
+// Single-pass multi-pattern grep (supports { ignoreCase, flags }) -> [{ pattern, count, truncated, hits: [{ file, line, text }] }]
+var g = fs.grepMany([/foo/, "bar"], "{cmd,internal}/**/*.go", { ignore: ["**/*_test.go"], ignoreCase: true });
 g.forEach(p => { print(`[${p.pattern}] (${p.count})`); p.hits.forEach(h => print(`${h.file}:${h.line}: ${h.text}`)); });
 
 // Parallel multi-file read for <=8KB total or JS-side filtering (for >8KB full files, issue parallel code_read calls in the same turn):
