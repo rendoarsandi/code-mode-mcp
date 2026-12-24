@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -154,6 +155,31 @@ func (q *rpcJobQueue) Abort() {
 	q.mu.Unlock()
 }
 
+var handleRPCJobHook func(job rpcJob)
+
+func handleRPCJobSafe(job rpcJob) (resp *rpcResponse) {
+	defer func() {
+		if r := recover(); r != nil {
+			if len(job.req.ID) == 0 {
+				resp = nil
+				return
+			}
+			resp = &rpcResponse{
+				JSONRPC: "2.0",
+				ID:      job.req.ID,
+				Error: &rpcError{
+					Code:    -32603,
+					Message: fmt.Sprintf("internal error: %v", r),
+				},
+			}
+		}
+	}()
+	if handleRPCJobHook != nil {
+		handleRPCJobHook(job)
+	}
+	return handleRPCJob(job)
+}
+
 func serveStdio(r io.Reader, w io.Writer) error {
 	return serveStdioWithWorkers(r, w, defaultStdioWorkers)
 }
@@ -182,7 +208,7 @@ func serveStdioWithWorkers(r io.Reader, w io.Writer, workers int) error {
 					queue.Abort()
 					return
 				}
-				if resp := handleRPCJob(job); resp != nil {
+				if resp := handleRPCJobSafe(job); resp != nil {
 					if err := sw.Write(resp); err != nil {
 						return
 					}
@@ -224,7 +250,7 @@ func serveStdioWithWorkers(r io.Reader, w io.Writer, workers int) error {
 			}
 			continue
 		}
-		if resp := handleRPCJob(job); resp != nil {
+		if resp := handleRPCJobSafe(job); resp != nil {
 			if err := sw.Write(resp); err != nil {
 				break
 			}

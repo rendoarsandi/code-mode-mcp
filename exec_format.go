@@ -37,7 +37,7 @@ func marshalCompactNoEscape(v any) string {
 	enc := json.NewEncoder(&sb)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(v); err != nil {
-		return fmt.Sprintf("%v", v)
+		return fmt.Sprintf("[unserializable %T]", v)
 	}
 	return strings.TrimRight(sb.String(), "\n")
 }
