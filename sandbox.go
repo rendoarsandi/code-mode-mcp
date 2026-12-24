@@ -493,7 +493,7 @@ func stageRequestFiles(sb *sandbox, vm *goja.Runtime, sess *vmSession, req ExecR
 	return nil
 }
 
-func finalizeExecResult(sb *sandbox, code string, val goja.Value, runErr error, cfg execConfig, start time.Time) ExecResult {
+func finalizeExecResult(sb *sandbox, vm *goja.Runtime, code string, val goja.Value, runErr error, cfg execConfig, start time.Time) ExecResult {
 	if sb.out.TotalBytes() > cfg.maxOut {
 		hasResult := runErr == nil && val != nil && !goja.IsUndefined(val) && !goja.IsNull(val)
 		reserve := truncatedStdoutFooterReserve(cfg.maxOutClamped, cfg.sessionID, sb.root, hasResult, sb.dryRun)
@@ -550,10 +550,22 @@ func finalizeExecResult(sb *sandbox, code string, val goja.Value, runErr error, 
 	res.Diffs = diffs
 	res.SyntaxWarnings = sb.syntaxWarnings
 	res.DurationMs = time.Since(start).Milliseconds()
-	if unwrapped, pErr, hasVal := unwrapGojaPromiseResult(val, sb.readOnly); pErr != "" {
+	var (
+		unwrapped any
+		pErr      string
+		hasVal    bool
+	)
+	if exportErr := tryGoja(vm, func() {
+		unwrapped, pErr, hasVal = unwrapGojaPromiseResultWithVM(nil, val, sb.readOnly)
+		if pErr == "" && hasVal {
+			res.Result = normalizeExportedResult(unwrapped, 0)
+		}
+	}); exportErr != nil {
+		res.Result = nil
+		res.Error = appendJSModeHint(code, exportErr.Error(), sb.readOnly, sb.session != nil)
+	} else if pErr != "" {
 		res.Error = pErr
 	} else if hasVal {
-		res.Result = normalizeExportedResult(unwrapped, 0)
 		cacheTruncatedInlineResult(&res, cfg.sessionID, sb.root)
 	}
 	return res
@@ -599,7 +611,9 @@ func compileAndStageExec(sb *sandbox, vm *goja.Runtime, sess *vmSession, req Exe
 	return prog, nil
 }
 
-func runCodeExec(req ExecRequest) ExecResult {
+var runCodeExecTestHook func(req ExecRequest)
+
+func runCodeExec(req ExecRequest) (res ExecResult) {
 	start := time.Now()
 	cfg, early := prepareExecConfig(req)
 	if early != nil {
@@ -658,6 +672,33 @@ func runCodeExec(req ExecRequest) ExecResult {
 
 	holder.set(sb)
 	defer holder.set(nil)
+
+	defer func() {
+		if r := recover(); r != nil {
+			if sess != nil {
+				sess.resetLocked(globalSessionPool.createVM, time.Now())
+			}
+			rolledBack := sb.atomic && !sb.dryRun && len(sb.stagedOrder) > 0
+			res = ExecResult{
+				DryRun:               sb.dryRun,
+				RolledBack:           rolledBack,
+				CompletedBeforeError: sb.ledger.snapshotSteps(),
+				SessionId:            cfg.sessionID,
+				DurationMs:           time.Since(start).Milliseconds(),
+				Error:                fmt.Sprintf("internal panic during execution: %v", r),
+				maxOut:               cfg.maxOut,
+				maxOutClamped:        cfg.maxOutClamped,
+				resolvedCwd:          sb.root,
+			}
+			attachCommittedDiffs(sb, &res)
+			writeAuditRecord(req, cfg, sb, res)
+		}
+	}()
+
+	if runCodeExecTestHook != nil {
+		runCodeExecTestHook(req)
+	}
+
 	bindExecHostAPIs(vm, sess, holder, sb)
 	bindExecGlobals(vm, req, sess)
 
@@ -673,7 +714,7 @@ func runCodeExec(req ExecRequest) ExecResult {
 	if prog != nil {
 		val, runErr = vm.RunProgram(prog)
 	}
-	res := finalizeExecResult(sb, req.Code, val, runErr, cfg, start)
+	res = finalizeExecResult(sb, vm, req.Code, val, runErr, cfg, start)
 	writeAuditRecord(req, cfg, sb, res)
 	return res
 }

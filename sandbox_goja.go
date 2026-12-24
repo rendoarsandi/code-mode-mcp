@@ -58,6 +58,32 @@ func isJSNullish(v goja.Value) bool {
 	return v == nil || goja.IsUndefined(v) || goja.IsNull(v)
 }
 
+// tryGoja executes fn inside a Goja exception and interrupt boundary.
+// Use this when invoking Goja operations (Export, Get, String, etc.) outside vm.RunProgram.
+// Unrelated Go panics are re-panicked so they are not silently swallowed.
+func tryGoja(vm *goja.Runtime, fn func()) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			switch e := r.(type) {
+			case *goja.Exception:
+				err = e
+			case *goja.InterruptedError:
+				err = e
+			default:
+				panic(r)
+			}
+		}
+	}()
+	if vm != nil {
+		if exc := vm.Try(fn); exc != nil {
+			return exc
+		}
+		return nil
+	}
+	fn()
+	return nil
+}
+
 func parseStrictJSInt(v goja.Value) (int, bool) {
 	if isJSNullish(v) {
 		return 0, false
@@ -383,9 +409,13 @@ func parseRegexArgLabeled(vm *goja.Runtime, arg0 goja.Value, fnSig, nullLabel, t
 	var rawPattern string
 	if obj, ok := arg0.(*goja.Object); ok {
 		if obj.ClassName() == "RegExp" {
-			src := obj.Get("source").String()
+			srcVal := obj.Get("source")
+			if isJSNullish(srcVal) {
+				panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a valid RegExp with a source property", fnSig, typeLabel)))
+			}
+			src := srcVal.String()
 			flags := ""
-			if fv := obj.Get("flags"); fv != nil && !goja.IsUndefined(fv) {
+			if fv := obj.Get("flags"); !isJSNullish(fv) {
 				flags = fv.String()
 			}
 			prefix := ""

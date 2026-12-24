@@ -75,32 +75,47 @@ func appendJSModeHint(code, errText string, readOnly, persistent bool) string {
 }
 
 func unwrapGojaPromiseResult(val goja.Value, readOnly bool) (unwrapped any, errText string, hasValue bool) {
+	return unwrapGojaPromiseResultWithVM(nil, val, readOnly)
+}
+
+func unwrapGojaPromiseResultWithVM(vm *goja.Runtime, val goja.Value, readOnly bool) (unwrapped any, errText string, hasValue bool) {
 	if val == nil || goja.IsUndefined(val) || goja.IsNull(val) {
 		return nil, "", false
 	}
-	p, ok := val.Export().(*goja.Promise)
-	if !ok {
-		return val.Export(), "", true
+	if err := tryGoja(vm, func() {
+		exported := val.Export()
+		p, ok := exported.(*goja.Promise)
+		if !ok {
+			unwrapped = exported
+			hasValue = true
+			return
+		}
+		switch p.State() {
+		case goja.PromiseStateFulfilled:
+			resVal := p.Result()
+			if resVal == nil || goja.IsUndefined(resVal) || goja.IsNull(resVal) {
+				return
+			}
+			unwrapped = resVal.Export()
+			hasValue = true
+		case goja.PromiseStateRejected:
+			reason := formatJSVal(p.Result())
+			if reason == "" {
+				reason = "rejected Promise"
+			}
+			errText = "Promise rejected: " + reason
+		default:
+			if readOnly {
+				unwrapped = "[pending Promise: Goja has no async event loop — use sync fs.readMany(paths) or fs.grepMany(patterns, globOrDir) instead]"
+			} else {
+				unwrapped = "[pending Promise: Goja has no async event loop — use sync fs.readMany(paths), fs.grepMany(patterns, globOrDir), sh.parallel(cmds), or sh.checkAll(cmds) instead]"
+			}
+			hasValue = true
+		}
+	}); err != nil {
+		return nil, err.Error(), false
 	}
-	switch p.State() {
-	case goja.PromiseStateFulfilled:
-		resVal := p.Result()
-		if resVal == nil || goja.IsUndefined(resVal) || goja.IsNull(resVal) {
-			return nil, "", false
-		}
-		return resVal.Export(), "", true
-	case goja.PromiseStateRejected:
-		reason := formatJSVal(p.Result())
-		if reason == "" {
-			reason = "rejected Promise"
-		}
-		return nil, "Promise rejected: " + reason, false
-	default:
-		if readOnly {
-			return "[pending Promise: Goja has no async event loop — use sync fs.readMany(paths) or fs.grepMany(patterns, globOrDir) instead]", "", true
-		}
-		return "[pending Promise: Goja has no async event loop — use sync fs.readMany(paths), fs.grepMany(patterns, globOrDir), sh.parallel(cmds), or sh.checkAll(cmds) instead]", "", true
-	}
+	return unwrapped, errText, hasValue
 }
 
 func collectSessionVars(vm *goja.Runtime) []map[string]any {

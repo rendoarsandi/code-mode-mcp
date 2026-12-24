@@ -234,6 +234,25 @@ func (s *vmSession) closeLocked() {
 	}
 }
 
+func (s *vmSession) resetLocked(createVM func() *goja.Runtime, now time.Time) {
+	s.closeLocked()
+	s.setCwd("")
+	s.vm = createVM()
+	s.scratch = newScratchConsole(defaultScratchMaxLines)
+	if s.holder != nil {
+		s.holder.set(nil)
+	}
+	s.holder = &sandboxHolder{}
+	s.boundFilesGlobal = false
+	s.hostAPIsBound = false
+	s.boundReadOnly = false
+	s.boundAllowShell = false
+	s.boundNetEnabled = false
+	s.dollarFn = nil
+	s.evalCount = 0
+	s.lastUsed = now
+}
+
 func (s *vmSession) close() {
 	s.mu.Lock()
 	s.closeLocked()
@@ -358,22 +377,7 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 		if reset {
 			// Wait until any in-flight call on this session finishes without holding p.mu.
 			existing.mu.Lock()
-			existing.closeLocked()
-			existing.setCwd("")
-			existing.vm = p.createVM()
-			existing.scratch = newScratchConsole(defaultScratchMaxLines)
-			if existing.holder != nil {
-				existing.holder.set(nil)
-			}
-			existing.holder = &sandboxHolder{}
-			existing.boundFilesGlobal = false
-			existing.hostAPIsBound = false
-			existing.boundReadOnly = false
-			existing.boundAllowShell = false
-			existing.boundNetEnabled = false
-			existing.dollarFn = nil
-			existing.evalCount = 0
-			existing.lastUsed = now
+			existing.resetLocked(p.createVM, now)
 			existing.mu.Unlock()
 		}
 		return existing

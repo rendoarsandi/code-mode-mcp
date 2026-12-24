@@ -1,6 +1,9 @@
 package main
 
 import (
+	"reflect"
+	"unsafe"
+
 	"github.com/dop251/goja"
 )
 
@@ -36,7 +39,36 @@ func (r *lazyEditResult) diffString() string {
 	return r.cachedDiff
 }
 
-func (r *lazyEditResult) toMap() map[string]any {
+type exportVisitKind uint8
+
+const (
+	exportVisitMap exportVisitKind = iota + 1
+	exportVisitSlice
+	exportVisitLazyEdit
+)
+
+type exportVisitKey struct {
+	kind   exportVisitKind
+	ptr    uintptr
+	length int
+}
+
+const maxNormalizeDepth = 16
+
+func (r *lazyEditResult) toMap() (map[string]any, error) {
+	var out map[string]any
+	if err := tryGoja(r.vm, func() {
+		seen := map[exportVisitKey]struct{}{
+			{kind: exportVisitLazyEdit, ptr: uintptr(unsafe.Pointer(r))}: {},
+		}
+		out = r.toMapNormalized(0, seen)
+	}); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (r *lazyEditResult) toMapNormalized(depth int, seen map[exportVisitKey]struct{}) map[string]any {
 	out := make(map[string]any, 8+len(r.extra))
 	if r.deleted == nil || !r.deleted["ok"] {
 		out["ok"] = true
@@ -71,42 +103,101 @@ func (r *lazyEditResult) toMap() map[string]any {
 		}
 	}
 	for k, v := range r.extra {
-		if v == nil || goja.IsUndefined(v) {
+		if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
 			out[k] = nil
 		} else {
-			out[k] = normalizeExportedResult(v.Export(), 0)
+			out[k] = normalizeExportedResultSeen(v.Export(), depth+1, seen)
 		}
 	}
 	return out
 }
 
 func normalizeExportedResult(v any, depth int) any {
-	if depth > 16 || v == nil {
-		return v
+	return normalizeExportedResultSeen(v, depth, nil)
+}
+
+func normalizeExportedResultSeen(v any, depth int, seen map[exportVisitKey]struct{}) any {
+	if v == nil {
+		return nil
 	}
 	switch x := v.(type) {
 	case *lazyEditResult:
-		return x.toMap()
+		if x == nil {
+			return nil
+		}
+		key := exportVisitKey{kind: exportVisitLazyEdit, ptr: uintptr(unsafe.Pointer(x))}
+		if _, active := seen[key]; active {
+			return "[Circular]"
+		}
+		if depth > maxNormalizeDepth {
+			return "[MaxDepth]"
+		}
+		if seen == nil {
+			seen = make(map[exportVisitKey]struct{})
+		}
+		seen[key] = struct{}{}
+		defer delete(seen, key)
+		return x.toMapNormalized(depth, seen)
 	case goja.Value:
 		if goja.IsUndefined(x) || goja.IsNull(x) {
 			return nil
 		}
-		return normalizeExportedResult(x.Export(), depth+1)
+		if depth > maxNormalizeDepth {
+			return "[MaxDepth]"
+		}
+		return normalizeExportedResultSeen(x.Export(), depth+1, seen)
 	case map[string]any:
-		for k, val := range x {
-			if norm := normalizeExportedResult(val, depth+1); norm != nil {
-				x[k] = norm
+		if len(x) > 0 {
+			key := exportVisitKey{kind: exportVisitMap, ptr: reflect.ValueOf(x).Pointer()}
+			if _, active := seen[key]; active {
+				return "[Circular]"
 			}
+			if depth > maxNormalizeDepth {
+				return "[MaxDepth]"
+			}
+			if seen == nil {
+				seen = make(map[exportVisitKey]struct{})
+			}
+			seen[key] = struct{}{}
+			defer delete(seen, key)
+			out := make(map[string]any, len(x))
+			for k, val := range x {
+				out[k] = normalizeExportedResultSeen(val, depth+1, seen)
+			}
+			return out
+		}
+		if depth > maxNormalizeDepth {
+			return "[MaxDepth]"
 		}
 		return x
 	case []any:
-		for i, val := range x {
-			if norm := normalizeExportedResult(val, depth+1); norm != nil {
-				x[i] = norm
+		if len(x) > 0 {
+			key := exportVisitKey{kind: exportVisitSlice, ptr: reflect.ValueOf(x).Pointer(), length: len(x)}
+			if _, active := seen[key]; active {
+				return "[Circular]"
 			}
+			if depth > maxNormalizeDepth {
+				return "[MaxDepth]"
+			}
+			if seen == nil {
+				seen = make(map[exportVisitKey]struct{})
+			}
+			seen[key] = struct{}{}
+			defer delete(seen, key)
+			out := make([]any, len(x))
+			for i, val := range x {
+				out[i] = normalizeExportedResultSeen(val, depth+1, seen)
+			}
+			return out
+		}
+		if depth > maxNormalizeDepth {
+			return "[MaxDepth]"
 		}
 		return x
 	default:
+		if depth > maxNormalizeDepth {
+			return "[MaxDepth]"
+		}
 		return v
 	}
 }
