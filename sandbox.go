@@ -509,7 +509,7 @@ func finalizeExecResult(sb *sandbox, code string, val goja.Value, runErr error, 
 	failedChecks := sb.ledger.formatFailedChecks()
 	var runningJobs []JobSummary
 	if !sb.readOnly && sb.allowShell {
-		runningJobs = globalJobs.RunningSummaries()
+		runningJobs = globalJobs.RunningSummaries(sb.sessionID, sb.root)
 	}
 
 	res := ExecResult{

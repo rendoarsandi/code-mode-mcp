@@ -216,7 +216,7 @@ func (s *sandbox) execShellWithDetach(cmdStr, stdinStr string, detachAfterMs int
 			return false, nil, -1, "", "", false, err
 		}
 		s.invalidateCommittedData()
-		detached, job, code, stdout, stderr, timedOut, err = globalJobs.RunWithDetach(s.ctx, s.root, cmdStr, stdinStr, detachAfterMs)
+		detached, job, code, stdout, stderr, timedOut, err = globalJobs.RunWithDetach(s.ctx, s.sessionID, s.root, cmdStr, stdinStr, detachAfterMs)
 		if detached {
 			s.disableCommittedData()
 		} else {

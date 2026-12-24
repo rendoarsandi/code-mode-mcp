@@ -4865,12 +4865,12 @@ func TestWorkspaceCommonDirCacheGuardedByRunningJobs(t *testing.T) {
 	}
 
 	// Start a background job directly via globalJobs.
-	job, err := globalJobs.Spawn(ws, "sleep 30", "")
+	job, err := globalJobs.Spawn("", ws, "sleep 30", "")
 	if err != nil {
 		t.Fatalf("spawn background job failed: %v", err)
 	}
 	t.Cleanup(func() {
-		_, _ = globalJobs.Kill(job.id)
+		_, _ = globalJobs.Kill("", ws, job.id)
 		<-job.done
 	})
 
@@ -4997,7 +4997,7 @@ func TestDefaultCodeExecShellMethodsInvalidateGlobalCaches(t *testing.T) {
 			t.Fatalf("expected numeric jobId from sh.spawn, got %v", res.Result)
 		}
 		t.Cleanup(func() {
-			_, _ = globalJobs.Kill(jobID)
+			_, _ = globalJobs.Kill("", res.resolvedCwd, jobID)
 			globalJobs.mu.Lock()
 			j := globalJobs.jobs[jobID]
 			globalJobs.mu.Unlock()
@@ -5009,7 +5009,7 @@ func TestDefaultCodeExecShellMethodsInvalidateGlobalCaches(t *testing.T) {
 	})
 
 	t.Run("sh.wait", func(t *testing.T) {
-		job, err := globalJobs.Spawn(ws, "true", "")
+		job, err := globalJobs.Spawn("", ws, "true", "")
 		if err != nil {
 			t.Fatalf("spawn job for sh.wait failed: %v", err)
 		}
@@ -5029,7 +5029,7 @@ func TestDefaultCodeExecShellMethodsInvalidateGlobalCaches(t *testing.T) {
 	})
 
 	t.Run("sh.kill", func(t *testing.T) {
-		job, err := globalJobs.Spawn(ws, "true", "")
+		job, err := globalJobs.Spawn("", ws, "true", "")
 		if err != nil {
 			t.Fatalf("spawn job for sh.kill failed: %v", err)
 		}
@@ -5650,12 +5650,12 @@ func TestGlobalGitValidationCacheBackgroundJobBypass(t *testing.T) {
 		t.Fatalf("expected hits=0 puts=1, got hits=%d puts=%d", hitsBefore, putsBefore)
 	}
 
-	job, err := globalJobs.Spawn(ws, "sleep 5", "")
+	job, err := globalJobs.Spawn("", ws, "sleep 5", "")
 	if err != nil {
 		t.Fatalf("spawn background job failed: %v", err)
 	}
 	t.Cleanup(func() {
-		_, _ = globalJobs.Kill(job.id)
+		_, _ = globalJobs.Kill("", ws, job.id)
 	})
 
 	if !globalJobs.HasRunningJobs() {
@@ -5672,7 +5672,7 @@ func TestGlobalGitValidationCacheBackgroundJobBypass(t *testing.T) {
 			hitsBefore, putsBefore, hitsDuring, putsDuring)
 	}
 
-	if _, err := globalJobs.Kill(job.id); err != nil {
+	if _, err := globalJobs.Kill("", ws, job.id); err != nil {
 		t.Fatalf("kill background job failed: %v", err)
 	}
 	if globalJobs.HasRunningJobs() {
