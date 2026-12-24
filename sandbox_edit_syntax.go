@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"go/parser"
-	"go/scanner"
 	"go/token"
 	"path/filepath"
 	"runtime"
@@ -13,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 )
 
 const (
@@ -96,12 +96,12 @@ func parseAndFormatGoSyntaxError(rel string, src []byte) string {
 }
 
 type goDeclSpan struct {
-	start int
-	end   int
+	start     int
+	end       int
+	startLine int
 }
 
 type goScanSummary struct {
-	file      *token.File
 	pkgStart  int
 	headerEnd int
 	decls     []goDeclSpan
@@ -124,23 +124,25 @@ func computeChangedByteSpan(orig, data []byte) (start, end, deleted int) {
 	return prefix, len(data) - suffix, len(orig) - prefix - suffix
 }
 
-// scanGoFileStructure runs a single-pass go/scanner check over data to verify
-// token validity, ()[]{} delimiter balance, package/import header bounds, and
-// top-level declaration spans at delimiter depth 0 without building an AST.
-func scanGoFileStructure(rel string, data []byte) goScanSummary {
-	fset := token.NewFileSet()
-	file := fset.AddFile(rel, fset.Base(), len(data))
+// scanGoFileStructure runs a single-pass zero-allocation Go lexer check over
+// data to verify token validity, ()[]{} delimiter balance, package/import
+// header bounds, and top-level declaration spans at delimiter depth 0 without
+// building an AST or allocating token strings.
+func scanGoFileStructure(data []byte, declBuf []goDeclSpan) goScanSummary {
+	if len(data) == 0 {
+		return goScanSummary{ok: false}
+	}
 
-	var s scanner.Scanner
-	scanErr := false
-	s.Init(file, data, func(_ token.Position, _ string) {
-		scanErr = true
-	}, 0)
+	var g goDeclScanner
+	g.src = unsafe.String(unsafe.SliceData(data), len(data))
+	g.line = 1
+	if bytes.HasPrefix(data, []byte{0xef, 0xbb, 0xbf}) {
+		g.off = 3
+	}
 
 	var stackBuf [64]token.Token
 	stack := stackBuf[:0]
 
-	var declBuf [64]goDeclSpan
 	decls := declBuf[:0]
 
 	const (
@@ -157,12 +159,14 @@ func scanGoFileStructure(rel string, data []byte) goScanSummary {
 	pkgStart := -1
 	headerEnd := -1
 	curDeclStart := -1
+	curDeclLine := 0
 
 	for {
-		pos, tok, lit := s.Scan()
-		if scanErr || tok == token.ILLEGAL {
+		g.next()
+		if g.hadErr || g.tok == token.ILLEGAL {
 			return goScanSummary{ok: false}
 		}
+		tok := g.tok
 		if tok == token.EOF {
 			if len(stack) != 0 {
 				return goScanSummary{ok: false}
@@ -173,18 +177,14 @@ func scanGoFileStructure(rel string, data []byte) goScanSummary {
 			case phaseExpectPkgSemi, phaseInImport:
 				headerEnd = len(data)
 			case phaseInDecl:
-				decls = append(decls, goDeclSpan{start: curDeclStart, end: len(data)})
+				decls = append(decls, goDeclSpan{start: curDeclStart, end: len(data), startLine: curDeclLine})
 			}
 			return goScanSummary{
-				file:      file,
 				pkgStart:  pkgStart,
 				headerEnd: headerEnd,
 				decls:     decls,
 				ok:        true,
 			}
-		}
-		if !pos.IsValid() {
-			return goScanSummary{ok: false}
 		}
 
 		depthBefore := len(stack)
@@ -206,7 +206,7 @@ func scanGoFileStructure(rel string, data []byte) goScanSummary {
 			continue
 		}
 
-		off := file.Offset(pos)
+		off := g.tokStart
 		switch phase {
 		case phaseExpectPackage:
 			if tok != token.PACKAGE {
@@ -223,7 +223,7 @@ func scanGoFileStructure(rel string, data []byte) goScanSummary {
 			if tok != token.SEMICOLON {
 				return goScanSummary{ok: false}
 			}
-			headerEnd = semicolonEndOffset(off, lit, len(data))
+			headerEnd = semicolonEndOffset(off, data)
 			phase = phaseHeaderOrDecl
 		case phaseHeaderOrDecl:
 			switch tok {
@@ -235,33 +235,35 @@ func scanGoFileStructure(rel string, data []byte) goScanSummary {
 			case token.FUNC, token.TYPE, token.VAR, token.CONST:
 				seenDecl = true
 				curDeclStart = off
+				curDeclLine = g.tokLine
 				phase = phaseInDecl
 			default:
 				return goScanSummary{ok: false}
 			}
 		case phaseInImport:
 			if len(stack) == 0 && tok == token.SEMICOLON {
-				headerEnd = semicolonEndOffset(off, lit, len(data))
+				headerEnd = semicolonEndOffset(off, data)
 				phase = phaseHeaderOrDecl
 			}
 		case phaseInDecl:
 			if len(stack) == 0 && tok == token.SEMICOLON {
-				endOff := semicolonEndOffset(off, lit, len(data))
-				decls = append(decls, goDeclSpan{start: curDeclStart, end: endOff})
+				endOff := semicolonEndOffset(off, data)
+				decls = append(decls, goDeclSpan{start: curDeclStart, end: endOff, startLine: curDeclLine})
 				curDeclStart = -1
+				curDeclLine = 0
 				phase = phaseHeaderOrDecl
 			}
 		}
 	}
 }
 
-func semicolonEndOffset(off int, lit string, dataLen int) int {
+func semicolonEndOffset(off int, data []byte) int {
 	end := off
-	if lit == ";" {
+	if off < len(data) && data[off] == ';' {
 		end++
 	}
-	if end > dataLen {
-		end = dataLen
+	if end > len(data) {
+		end = len(data)
 	}
 	return end
 }
@@ -277,7 +279,8 @@ func checkEditedGoSyntax(c syntaxCandidate) string {
 		return parseAndFormatGoSyntaxError(c.rel, c.data)
 	}
 
-	summary := scanGoFileStructure(c.rel, c.data)
+	var declBuf [64]goDeclSpan
+	summary := scanGoFileStructure(c.data, declBuf[:0])
 	if !summary.ok {
 		return parseAndFormatGoSyntaxError(c.rel, c.data)
 	}
@@ -326,19 +329,20 @@ func checkEditedGoSyntax(c syntaxCandidate) string {
 		return parseAndFormatGoSyntaxError(c.rel, c.data)
 	}
 
-	startPos := summary.file.Position(summary.file.Pos(sliceStart))
-	if startPos.Line <= 0 || strings.ContainsAny(startPos.Filename, "\r\n") {
+	startLine := summary.decls[firstDecl].startLine
+	startCol := sliceStart - (bytes.LastIndexByte(c.data[:sliceStart], '\n') + 1) + 1
+	if startLine <= 0 || strings.ContainsAny(c.rel, "\r\n") {
 		return parseAndFormatGoSyntaxError(c.rel, c.data)
 	}
 
 	var buf bytes.Buffer
-	buf.Grow(len("package _\n//line ") + len(startPos.Filename) + 24 + (sliceEnd - sliceStart))
+	buf.Grow(len("package _\n//line ") + len(c.rel) + 24 + (sliceEnd - sliceStart))
 	buf.WriteString("package _\n//line ")
-	buf.WriteString(startPos.Filename)
+	buf.WriteString(c.rel)
 	buf.WriteByte(':')
-	buf.WriteString(strconv.Itoa(startPos.Line))
+	buf.WriteString(strconv.Itoa(startLine))
 	buf.WriteByte(':')
-	buf.WriteString(strconv.Itoa(startPos.Column))
+	buf.WriteString(strconv.Itoa(startCol))
 	buf.WriteByte('\n')
 	buf.Write(c.data[sliceStart:sliceEnd])
 
