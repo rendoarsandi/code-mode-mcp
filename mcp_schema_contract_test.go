@@ -153,8 +153,13 @@ func TestExecRequestSchemaParity(t *testing.T) {
 		}
 	}
 
+	execToolDesc, _ := execTool["description"].(string)
+	if !strings.Contains(execToolDesc, "replaceAll") {
+		t.Errorf("code_exec tool description missing %q: %s", "replaceAll", execToolDesc)
+	}
+
 	execCodeDesc, _ := execProps["code"].(map[string]any)["description"].(string)
-	for _, tok := range []string{"net.fetch", "outputId"} {
+	for _, tok := range []string{"net.fetch", "outputId", "replaceAll"} {
 		if !strings.Contains(execCodeDesc, tok) {
 			t.Errorf("code_exec code description missing %q: %s", tok, execCodeDesc)
 		}
@@ -194,12 +199,21 @@ func TestCodeAPIReferenceContract(t *testing.T) {
 		"timeoutMs?",
 		"maxBytes?",
 		"encoding?",
-		// fs.edit editsApplied
+		// fs.grep / fs.grepMany options
+		"ignoreCase?",
+		"flags?",
+		// fs.edit editsApplied, all alias, and fs.replaceAll helper
 		"editsApplied?",
+		"all?",
+		"replaceAll(",
 		// fs.editLines return shape
 		"editLines(p, s, e, rep, opts?) -> {ok,changed,file,dryRun,startLine?,endLine?,diff?,error?}",
 		// detached sh.run return shape
 		"{detached,running,ok,jobId,code,stdout,stderr,timedOut,elapsedMs}",
+		// non-enumerable sh.check / sh.checkAll stream properties
+		".stdout",
+		".stderr",
+		".output",
 	}
 
 	for _, tok := range requiredTokens {

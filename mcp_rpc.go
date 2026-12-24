@@ -69,7 +69,7 @@ fs (jailed to cwd):
 git (read-only): status() | diff(statOrOpts?) | log(optsOrN?) | show(rev?, opts?)
 zip (read-only): list(p, globOrOpts?) | read(p, entry, startOrOpts?, end?) | grep(p, re, globOrOpts?, opts?) (opts:{glob,maxHits,ignore,ignoreCase?,flags?,includeBinary?})
 net (opt-in via -allow-fetch + -fetch-allow-hosts): fetch(url, opts?) -> {ok,status,statusText,url,method,headers,body,truncated,bytes,durationMs,json()} (opts:{method?,headers?,body?,timeoutMs?,maxBytes?,encoding?}; read-only allows GET/HEAD)
-sh (code_exec): $(cmd) | quote(v) | tmpFile(name,src) | tmpDir() | run(cmd,opts?) (detached -> {detached,running,ok,jobId,code,stdout,stderr,timedOut,elapsedMs}) | check(cmd,optsOrRe?) | parallel(cmds,opts?) | checkAll(cmds,opts?) (check/checkAll expose non-enumerable .stdout/.stderr/.output) | spawn/jobs/wait/kill
+sh (code_exec): $(cmd) | quote(v) | tmpFile(name,src) | tmpDir() | run(cmd,opts?) (detached -> {detached,running,ok,jobId,code,stdout,stderr,timedOut,elapsedMs}) | check(cmd,optsOrRe?) | parallel(cmds,opts?) | checkAll(cmds,opts?) (check/checkAll expose non-enumerable .stdout/.stderr and lazy .output) | spawn/jobs/wait/kill
 
 Flags & Guardrails:
   -cwd / CODE_MODE_CWD | -workers / CODE_MODE_WORKERS (default 8) | -default-session / CODE_MODE_DEFAULT_SESSION | -audit-log / CODE_MODE_AUDIT_LOG | -allow-fetch / CODE_MODE_ALLOW_FETCH | -fetch-allow-hosts / CODE_MODE_FETCH_ALLOW_HOSTS
