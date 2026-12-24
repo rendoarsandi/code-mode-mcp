@@ -79,10 +79,19 @@ type fsEditSpec struct {
 const fsEditRegExpHint = "use fs.grep to locate exact text or fs.editLines for line ranges"
 
 func parseFSEditOpts(vm *goja.Runtime, v goja.Value, def fsEditOpts, sig string) fsEditOpts {
+	return parseFSEditOptsWithSpec(vm, v, def, sig, false)
+}
+
+func parseFSEditOptsWithSpec(vm *goja.Runtime, v goja.Value, def fsEditOpts, sig string, allowSpecKeys bool) fsEditOpts {
 	out := def
 	o := optJSPlainObject(vm, v, sig, "opts")
 	if o.obj == nil {
 		return out
+	}
+	if allowSpecKeys {
+		o.rejectUnknown(vm, sig, "target", "old", "find", "replacement", "new", "replace", "optional", "soft", "replaceAll", "all", "wholeWord", "expectCount", "maxReplacements")
+	} else {
+		o.rejectUnknown(vm, sig, "optional", "soft", "replaceAll", "all", "wholeWord", "expectCount", "maxReplacements")
 	}
 	if b, ok := o.optBoolDefined("optional"); ok {
 		out.optional = b
@@ -179,7 +188,7 @@ func parseSingleFSEditSpecObject(vm *goja.Runtime, itemVal goja.Value, def fsEdi
 	return fsEditSpec{
 		target:      target,
 		replacement: rVal.String(),
-		opts:        parseFSEditOpts(vm, itemVal, def, label),
+		opts:        parseFSEditOptsWithSpec(vm, itemVal, def, label, true),
 	}
 }
 
@@ -522,6 +531,7 @@ func fsEditLines(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Val
 		optsVal = call.Arguments[4]
 	}
 	if o := optJSPlainObject(vm, optsVal, sig, "opts"); o.obj != nil {
+		o.rejectUnknown(vm, sig, "expectStart", "expectEnd", "soft")
 		if s, ok := o.optString("expectStart"); ok {
 			expectStart = s
 		}

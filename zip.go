@@ -43,6 +43,7 @@ func parseZipReadOpts(vm *goja.Runtime, args []goja.Value, sig string) zipReadOp
 		arg2 := args[2]
 		if obj, ok := arg2.(*goja.Object); ok && obj.ClassName() == "Object" {
 			o := jsOpts{obj}
+			o.rejectUnknown(vm, sig, "startLine", "endLine", "maxBytes", "encoding")
 			if n, ok := o.optIntStrict(vm, "startLine", sig); ok {
 				opts.startLine = n
 				opts.hasLineSlice = true
@@ -103,7 +104,7 @@ func zipList(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		panic(vm.NewGoError(err))
 	}
 
-	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, defaultZipMaxEntries, "maxEntries", "max")
+	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, defaultZipMaxEntries, zipListOptSpec)
 	opts.maxCount = min(opts.maxCount, maxZipMaxEntries)
 
 	za, err := sb.getZipArchive(abs)
@@ -227,21 +228,12 @@ func zipGrep(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		panic(vm.NewTypeError(sig + " requires archive path and regex/string pattern"))
 	}
 	// Shift arguments by 1 so parseSearchRegexAndOpts parses pattern, globOrOpts, and optsOrMaxHits cleanly.
-	_, re, opts := parseSearchRegexAndOpts(vm, sb.ctx, call.Arguments[1:], sig, "pattern", 200, "maxHits", "max")
+	_, re, opts := parseSearchRegexAndOpts(vm, sb.ctx, call.Arguments[1:], sig, "pattern", 200, zipGrepOptSpec)
 	abs, rel, err := sb.resolvePath(pathArg)
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
-	includeBinary := false
-	for _, argIdx := range []int{2, 3} {
-		if len(call.Arguments) > argIdx && !goja.IsUndefined(call.Arguments[argIdx]) && !goja.IsNull(call.Arguments[argIdx]) {
-			if obj, ok := call.Arguments[argIdx].(*goja.Object); ok && obj.ClassName() != "RegExp" {
-				if b, ok := (jsOpts{obj}).optBool("includeBinary"); ok {
-					includeBinary = b
-				}
-			}
-		}
-	}
+	includeBinary := opts.includeBinary
 
 	za, err := sb.getZipArchive(abs)
 	if err != nil {

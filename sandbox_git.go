@@ -27,6 +27,7 @@ func buildGitAPI(vm *goja.Runtime, getSB func() *sandbox) *goja.Object {
 				arg0 := call.Arguments[0]
 				if obj, ok := isJSPlainObject(arg0); ok {
 					o := jsOpts{obj}
+					o.rejectUnknown(vm, "git.diff(statOrOpts?)", "stat", "staged", "cached", "maxLines", "path", "paths")
 					if b, ok := o.optBool("stat"); ok {
 						statOnly = b
 					}
@@ -80,8 +81,12 @@ func gitLog(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		arg0 := call.Arguments[0]
 		if obj, ok := isJSPlainObject(arg0); ok {
 			o := jsOpts{obj}
-			if v, ok := o.optPosInt("n"); ok {
-				n = v
+			o.rejectUnknown(vm, "git.log(optsOrN?)", "n", "maxCount", "limit", "count", "stat", "patch", "oneline", "rev", "ref", "grep", "author", "since", "maxLines", "path", "paths")
+			for _, key := range []string{"n", "maxCount", "limit", "count"} {
+				if v, ok := o.optPosInt(key); ok {
+					n = v
+					break
+				}
 			}
 			if b, ok := o.optBool("stat"); ok {
 				stat = b
@@ -187,6 +192,7 @@ func gitShow(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	}
 	if optsObj != nil {
 		o := jsOpts{optsObj}
+		o.rejectUnknown(vm, sig, "rev", "ref", "stat", "patch", "maxLines", "path", "paths")
 		if rv, ok := o.get("rev"); ok {
 			s, ok := asJSString(rv)
 			if !ok {

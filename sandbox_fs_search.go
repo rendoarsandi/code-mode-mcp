@@ -75,7 +75,7 @@ func fsGrep(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	if len(call.Arguments) < 1 {
 		panic(vm.NewTypeError(sig + " requires a string or RegExp as argument 1"))
 	}
-	rawPattern, re, opts := parseSearchRegexAndOpts(vm, sb.ctx, call.Arguments, sig, "", 200, "maxHits", "max")
+	rawPattern, re, opts := parseSearchRegexAndOpts(vm, sb.ctx, call.Arguments, sig, "", 200, grepOptSpec)
 	matcher := newGrepMatcher(re)
 
 	opts.globPat = sb.expandSearchDirGlob(opts.globPat)
@@ -190,7 +190,7 @@ func fsGrepFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 	if len(call.Arguments) < 1 {
 		panic(vm.NewTypeError(sig + " requires a string or RegExp as argument 1"))
 	}
-	rawPattern, re, opts := parseSearchRegexAndOpts(vm, sb.ctx, call.Arguments, sig, "", 8, "maxFns", "max")
+	rawPattern, re, opts := parseSearchRegexAndOpts(vm, sb.ctx, call.Arguments, sig, "", 8, grepFnOptSpec)
 	opts.maxCount = min(opts.maxCount, 30)
 	matcher := newGrepMatcher(re)
 
@@ -309,7 +309,7 @@ func fsFindSymbol(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Va
 	query := requireJSTrimmedStringArg(vm, call, 0, sig, "symbol name")
 	baseName := extractBaseSymbolName(query)
 	baseBytes := []byte(baseName)
-	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 20, "maxResults", "max")
+	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 20, findSymbolOptSpec)
 	opts.maxCount = min(opts.maxCount, 100)
 
 	opts.globPat = sb.expandSearchDirGlob(opts.globPat)
@@ -380,7 +380,7 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 	}
 	matcher := newWordBoundaryMatcher(baseName)
 	matcher.skipComments = true
-	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 30, "maxCallers", "max")
+	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 30, callersOptSpec)
 	opts.maxCount = min(opts.maxCount, 100)
 
 	opts.globPat = sb.expandSearchDirGlob(opts.globPat)

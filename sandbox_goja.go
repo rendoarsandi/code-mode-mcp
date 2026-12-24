@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -41,6 +42,35 @@ func (o jsOpts) optBool(key string) (bool, bool) {
 		return false, false
 	}
 	return v.ToBoolean(), true
+}
+
+func (o jsOpts) rejectUnknown(vm *goja.Runtime, sig string, allowed ...string) {
+	if o.obj == nil {
+		return
+	}
+	keys := o.obj.Keys()
+	if len(keys) == 0 {
+		return
+	}
+	var unknown []string
+	for _, k := range keys {
+		if !slices.Contains(allowed, k) {
+			unknown = append(unknown, k)
+		}
+	}
+	if len(unknown) == 0 {
+		return
+	}
+	slices.Sort(unknown)
+	quoted := make([]string, len(unknown))
+	for i, k := range unknown {
+		quoted[i] = strconv.Quote(k)
+	}
+	noun := "option"
+	if len(unknown) > 1 {
+		noun = "options"
+	}
+	panic(vm.NewTypeError(fmt.Sprintf("%s: unknown %s %s (valid: %s)", sig, noun, strings.Join(quoted, ", "), strings.Join(allowed, ", "))))
 }
 
 func (o jsOpts) optBoolDefined(key string) (bool, bool) {

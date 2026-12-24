@@ -25,7 +25,7 @@ func CodeReadInputSchema() map[string]any {
 		"properties": map[string]any{
 			"code": map[string]any{
 				"type":        "string",
-				"description": "JS (omit with outputId). Return objects directly (avoid JSON.stringify null,2). print, log, console.*, preview, vars, out.{limit,used,remaining,truncated}, session.{id,persistent,evalCount,vars,info}, fs.{glob,stat,read,readLines(p,s?,e?),readMany(paths,opts?)->[{path,exists,text,lines,truncated}],json,readSmart,symbols,readFn,readFnAt,grep->[{file,line,text}],grepMany(pats,glob?,opts?)->[{pattern,count,hits:[{file,line,text}]}],grepFn,findSymbol,callers}, git.{status,diff,log,show}, zip.{list,read,grep}, net.fetch (opt-in GET/HEAD).",
+				"description": "JS (omit with outputId). Return objects directly (avoid JSON.stringify null,2). print, log, console.*, preview, vars, out.{limit,used,remaining,truncated}, session.{id,persistent,evalCount,vars,info}, fs.{glob,exists,stat,read,readLines(p,s?,e?),readMany(paths,opts?)->[{path,exists,text,lines,truncated}],json,readSmart,symbols,readFn,readFnAt,grep->[{file,line,text}],grepMany(pats,glob?,opts?)->[{pattern,count,hits:[{file,line,text}]}],grepFn,findSymbol,callers}, git.{status,diff,log,show}, zip.{list,read,grep}, net.fetch (opt-in GET/HEAD).",
 			},
 			"vars":           map[string]any{"type": "object", "description": "Raw strings exposed as vars.*."},
 			"cwd":            map[string]any{"type": "string", "description": "Workspace root (sticky)."},

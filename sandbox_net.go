@@ -432,6 +432,7 @@ func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, c
 			panic(vm.NewTypeError(sig + ": opts must be a plain object"))
 		}
 		o := jsOpts{obj}
+		o.rejectUnknown(vm, sig, "method", "timeoutMs", "maxBytes", "encoding", "body", "headers")
 		if m, ok := o.optString("method"); ok {
 			method = strings.ToUpper(strings.TrimSpace(m))
 		}

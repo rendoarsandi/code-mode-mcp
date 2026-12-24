@@ -498,6 +498,7 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 	if len(call.Arguments) >= 2 && !isJSNullish(call.Arguments[1]) {
 		if optsObj, ok := isJSPlainObject(call.Arguments[1]); ok {
 			o := jsOpts{optsObj}
+			o.rejectUnknown(vm, sig, "numbered", "optional", "startLine", "endLine", "maxBytesPerFile")
 			if b, ok := o.optBool("numbered"); ok {
 				defaultNumbered = b
 			}
@@ -536,6 +537,7 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 		}
 		if obj, ok := item.(*goja.Object); ok {
 			o := jsOpts{obj}
+			o.rejectUnknown(vm, fmt.Sprintf("%s item %d", sig, i), "path", "startLine", "endLine", "numbered")
 			p, ok := o.optString("path")
 			if !ok || strings.TrimSpace(p) == "" {
 				panic(vm.NewTypeError(fmt.Sprintf("%s: item %d missing non-empty path", sig, i)))
@@ -703,7 +705,7 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 		return toJSArrayWithProps(vm, []grepManyResult{}, map[string]any{"totalHits": 0, "truncated": false})
 	}
 
-	baseOpts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 50, "maxHitsPerPattern", "maxHits", "max")
+	baseOpts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 50, grepManyOptSpec)
 	baseGlob := sb.expandSearchDirGlob(baseOpts.globPat)
 
 	specs := make([]grepManySpec, 0, n)
@@ -721,6 +723,7 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 		}
 		if obj, ok := isJSPlainObject(item); ok {
 			o := jsOpts{obj}
+			o.rejectUnknown(vm, fmt.Sprintf("%s item %d", sig, i), "pattern", "name", "glob", "ignore", "ignoreCase", "flags", "maxHits")
 			patVal, hasPat := o.get("pattern")
 			if !hasPat || isJSNullish(patVal) {
 				panic(vm.NewTypeError(fmt.Sprintf("%s: item %d missing pattern", sig, i)))

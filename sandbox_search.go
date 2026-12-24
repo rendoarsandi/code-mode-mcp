@@ -57,15 +57,31 @@ func checkSwappedGrepArgs(vm *goja.Runtime, sb *sandbox, opts searchCallOpts, en
 }
 
 type searchCallOpts struct {
-	globPat     string
-	hasGlobArg  bool
-	maxCount    int
-	maxLines    int
-	includeText bool
-	ignoreCase  bool
-	flags       string
-	ignore      []string
+	globPat       string
+	hasGlobArg    bool
+	maxCount      int
+	maxLines      int
+	includeText   bool
+	ignoreCase    bool
+	flags         string
+	ignore        []string
+	includeBinary bool
 }
+
+type searchOptSpec struct {
+	maxKeys []string
+	allowed []string
+}
+
+var (
+	grepOptSpec       = searchOptSpec{maxKeys: []string{"maxHits", "max"}, allowed: []string{"glob", "pattern", "maxHits", "max", "ignore", "ignoreCase", "flags"}}
+	grepManyOptSpec   = searchOptSpec{maxKeys: []string{"maxHitsPerPattern", "maxHits", "max"}, allowed: []string{"glob", "pattern", "maxHitsPerPattern", "maxHits", "max", "ignore", "ignoreCase", "flags"}}
+	grepFnOptSpec     = searchOptSpec{maxKeys: []string{"maxFns", "max"}, allowed: []string{"glob", "pattern", "maxFns", "max", "maxLines", "ignore", "ignoreCase", "flags"}}
+	findSymbolOptSpec = searchOptSpec{maxKeys: []string{"maxResults", "max"}, allowed: []string{"glob", "pattern", "maxResults", "max", "maxLines", "includeText", "ignore"}}
+	callersOptSpec    = searchOptSpec{maxKeys: []string{"maxCallers", "max"}, allowed: []string{"glob", "pattern", "maxCallers", "max", "maxLines", "includeText", "ignore"}}
+	zipListOptSpec    = searchOptSpec{maxKeys: []string{"maxEntries", "max"}, allowed: []string{"glob", "pattern", "maxEntries", "max", "ignore"}}
+	zipGrepOptSpec    = searchOptSpec{maxKeys: []string{"maxHits", "max"}, allowed: []string{"glob", "pattern", "maxHits", "max", "ignore", "ignoreCase", "flags", "includeBinary"}}
+)
 
 func readSearchGlobProp(vm *goja.Runtime, o jsOpts, sig string) (string, bool) {
 	key := "glob"
@@ -90,13 +106,14 @@ func readSearchGlobProp(vm *goja.Runtime, o jsOpts, sig string) (string, bool) {
 	return s, true
 }
 
-func applySearchOptsObject(vm *goja.Runtime, ctx context.Context, obj *goja.Object, sig string, maxKeys []string, res *searchCallOpts) {
+func applySearchOptsObject(vm *goja.Runtime, ctx context.Context, obj *goja.Object, sig string, spec searchOptSpec, res *searchCallOpts) {
 	o := jsOpts{obj}
+	o.rejectUnknown(vm, sig, spec.allowed...)
 	if s, ok := readSearchGlobProp(vm, o, sig); ok {
 		res.globPat = s
 		res.hasGlobArg = true
 	}
-	for _, k := range maxKeys {
+	for _, k := range spec.maxKeys {
 		if n, ok := o.optPosInt(k); ok {
 			res.maxCount = n
 			break
@@ -117,14 +134,17 @@ func applySearchOptsObject(vm *goja.Runtime, ctx context.Context, obj *goja.Obje
 	if ig, ok := o.optStringSlice(vm, ctx, "ignore", sig); ok {
 		res.ignore = ig
 	}
+	if b, ok := o.optBool("includeBinary"); ok {
+		res.includeBinary = b
+	}
 }
 
-func applySearchSecondArg(vm *goja.Runtime, ctx context.Context, arg1 goja.Value, sig string, maxKeys []string, res *searchCallOpts) {
+func applySearchSecondArg(vm *goja.Runtime, ctx context.Context, arg1 goja.Value, sig string, spec searchOptSpec, res *searchCallOpts) {
 	if _, isArr := isJSArray(arg1); isArr {
 		panic(vm.NewTypeError(sig + `: second argument must be a glob string, options object, or positive integer, not an array (use brace syntax like "{*.go,*.ts}")`))
 	}
 	if obj, ok := isJSPlainObject(arg1); ok {
-		applySearchOptsObject(vm, ctx, obj, sig, maxKeys, res)
+		applySearchOptsObject(vm, ctx, obj, sig, spec, res)
 		return
 	}
 	if s, ok := asJSString(arg1); ok {
@@ -141,9 +161,9 @@ func applySearchSecondArg(vm *goja.Runtime, ctx context.Context, arg1 goja.Value
 	panic(vm.NewTypeError(sig + ": second argument must be a glob string, options object, or positive integer"))
 }
 
-func applySearchThirdArg(vm *goja.Runtime, ctx context.Context, arg2 goja.Value, sig string, maxKeys []string, res *searchCallOpts) {
+func applySearchThirdArg(vm *goja.Runtime, ctx context.Context, arg2 goja.Value, sig string, spec searchOptSpec, res *searchCallOpts) {
 	if obj, ok := isJSPlainObject(arg2); ok {
-		applySearchOptsObject(vm, ctx, obj, sig, maxKeys, res)
+		applySearchOptsObject(vm, ctx, obj, sig, spec, res)
 		return
 	}
 	if n, ok := asJSPositiveInt(arg2); ok {
@@ -153,22 +173,22 @@ func applySearchThirdArg(vm *goja.Runtime, ctx context.Context, arg2 goja.Value,
 	panic(vm.NewTypeError(sig + ": third argument must be an options object or positive integer"))
 }
 
-func parseSearchCallOpts(vm *goja.Runtime, ctx context.Context, args []goja.Value, sig string, defaultMax int, maxKeys ...string) searchCallOpts {
+func parseSearchCallOpts(vm *goja.Runtime, ctx context.Context, args []goja.Value, sig string, defaultMax int, spec searchOptSpec) searchCallOpts {
 	res := searchCallOpts{
 		globPat:  "**/*",
 		maxCount: defaultMax,
 		maxLines: 200,
 	}
 	if len(args) >= 2 && !goja.IsUndefined(args[1]) && !goja.IsNull(args[1]) {
-		applySearchSecondArg(vm, ctx, args[1], sig, maxKeys, &res)
+		applySearchSecondArg(vm, ctx, args[1], sig, spec, &res)
 	}
 	if len(args) >= 3 && !goja.IsUndefined(args[2]) && !goja.IsNull(args[2]) {
-		applySearchThirdArg(vm, ctx, args[2], sig, maxKeys, &res)
+		applySearchThirdArg(vm, ctx, args[2], sig, spec, &res)
 	}
 	return res
 }
 
-func parseSearchRegexAndOpts(vm *goja.Runtime, ctx context.Context, args []goja.Value, sig, regexLabel string, defaultMax int, maxKeys ...string) (string, *regexp.Regexp, searchCallOpts) {
+func parseSearchRegexAndOpts(vm *goja.Runtime, ctx context.Context, args []goja.Value, sig, regexLabel string, defaultMax int, spec searchOptSpec) (string, *regexp.Regexp, searchCallOpts) {
 	var arg0 goja.Value
 	if len(args) > 0 {
 		arg0 = args[0]
@@ -180,7 +200,7 @@ func parseSearchRegexAndOpts(vm *goja.Runtime, ctx context.Context, args []goja.
 	} else {
 		rawPattern, re = parseRegexArgWithLabel(vm, arg0, sig, regexLabel)
 	}
-	opts := parseSearchCallOpts(vm, ctx, args, sig, defaultMax, maxKeys...)
+	opts := parseSearchCallOpts(vm, ctx, args, sig, defaultMax, spec)
 	rawPattern, re = applyRegexOptFlags(vm, rawPattern, re, opts.ignoreCase, opts.flags, sig)
 	return rawPattern, re, opts
 }

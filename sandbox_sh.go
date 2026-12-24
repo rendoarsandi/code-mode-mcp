@@ -79,6 +79,7 @@ func bindShellAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allow
 					panic(vm.NewTypeError(`sh.spawn(command, opts?) takes a single shell command string (e.g. sh.spawn("go build ./...")), not an args array`))
 				}
 				o := optJSPlainObject(vm, call.Arguments[1], sig, "opts")
+				o.rejectUnknown(vm, sig, "stdin")
 				if s, ok := o.optString("stdin"); ok {
 					stdinStr = s
 				}

@@ -49,7 +49,7 @@ Globals:
 
 fs (jailed to cwd):
   glob(pat?, opts?) -> string[] (.truncated; opts:{maxFiles,ignore})
-  stat(p) -> {exists,path,isDir,size,lines?}
+  exists(p) -> boolean | stat(p) -> {exists,path,isDir,size,lines?}
   read(p, s?, e?) / readLines(p, s?, e?) -> string (1-based inclusive; readLines numbered, whole file if s/e omitted)
   readMany(paths, opts?) -> [{path,exists,size?,lines?,startLine?,endLine?,text?,truncated?,error?}] (parallel; path or {path,startLine?,endLine?,numbered?}; opts:{numbered?,startLine?,endLine?,maxBytesPerFile?,optional?})
   json(p) -> parsed JSON
@@ -66,7 +66,7 @@ fs (jailed to cwd):
   editLines(p, s, e, rep, opts?) -> {ok,changed,file,dryRun,startLine?,endLine?,diff?,error?} (1-based inclusive range replace; opts:{expectStart?,expectEnd?,soft?})
   write(p, content) / commit() / revert()
 
-git (read-only): status() | diff(statOrOpts?) | log(optsOrN?) | show(rev?, opts?)
+git (read-only): status() | diff(statOrOpts?) ({stat,staged/cached,maxLines,path/paths}) | log(optsOrN?) ({n/maxCount/limit/count,stat,patch,oneline,rev/ref,grep,author,since,maxLines,path/paths}) | show(rev?, opts?) ({rev/ref,stat,patch,maxLines,path/paths})
 zip (read-only): list(p, globOrOpts?) | read(p, entry, startOrOpts?, end?) | grep(p, re, globOrOpts?, opts?) (opts:{glob,maxHits,ignore,ignoreCase?,flags?,includeBinary?})
 net (opt-in via -allow-fetch + -fetch-allow-hosts): fetch(url, opts?) -> {ok,status,statusText,url,method,headers,body,truncated,bytes,durationMs,json()} (opts:{method?,headers?,body?,timeoutMs?,maxBytes?,encoding?}; read-only allows GET/HEAD)
 sh (code_exec): $(cmd) | quote(v) | tmpFile(name,src) | tmpDir() | run(cmd,opts?) (detached -> {detached,running,ok,jobId,code,stdout,stderr,timedOut,elapsedMs}) | check(cmd,optsOrRe?) | parallel(cmds,opts?) | checkAll(cmds,opts?) (check/checkAll expose non-enumerable .stdout/.stderr and lazy .output) | spawn/jobs/wait/kill

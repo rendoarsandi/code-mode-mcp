@@ -1,6 +1,9 @@
 package main
 
 import (
+	"archive/zip"
+	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -500,4 +503,204 @@ func TestStrictGojaFileWriteReadAndSpawnArgs(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestFSExists(t *testing.T) {
+	ws := t.TempDir()
+	mustWriteFile(t, filepath.Join(ws, "present.txt"), "hello\n")
+	if err := os.MkdirAll(filepath.Join(ws, "subdir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	mustWriteFile(t, filepath.Join(outside, "secret.txt"), "secret\n")
+	hasInLink := os.Symlink(filepath.Join(ws, "present.txt"), filepath.Join(ws, "in_link.txt")) == nil
+	hasDangling := os.Symlink(filepath.Join(ws, "does_not_exist.txt"), filepath.Join(ws, "dangling.txt")) == nil
+	hasOutLink := os.Symlink(filepath.Join(outside, "secret.txt"), filepath.Join(ws, "out_link.txt")) == nil
+
+	for _, readOnly := range []bool{true, false} {
+		res := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: readOnly,
+			Code: `({
+				file: fs.exists("present.txt"),
+				dir: fs.exists("subdir"),
+				missing: fs.exists("nope.txt"),
+				inLink: fs.exists("in_link.txt"),
+				inLinkMatchesStat: fs.exists("in_link.txt") === fs.stat("in_link.txt").exists,
+				dangling: fs.exists("dangling.txt"),
+				danglingMatchesStat: fs.exists("dangling.txt") === fs.stat("dangling.txt").exists,
+			})`,
+		})
+		if res.Error != "" {
+			t.Fatalf("fs.exists (readOnly=%v) failed: %s", readOnly, res.Error)
+		}
+		m := res.Result.(map[string]any)
+		if m["file"] != true || m["dir"] != true || m["missing"] != false {
+			t.Fatalf("unexpected fs.exists result (readOnly=%v): %#v", readOnly, m)
+		}
+		if hasInLink && (m["inLink"] != true || m["inLinkMatchesStat"] != true) {
+			t.Fatalf("expected in-workspace symlink fs.exists=true matching fs.stat (readOnly=%v), got %#v", readOnly, m)
+		}
+		if hasDangling && (m["dangling"] != false || m["danglingMatchesStat"] != true) {
+			t.Fatalf("expected dangling symlink fs.exists=false matching fs.stat (readOnly=%v), got %#v", readOnly, m)
+		}
+	}
+	if hasOutLink {
+		r := runCodeExec(ExecRequest{Cwd: ws, ReadOnly: true, Code: `fs.exists("out_link.txt")`})
+		if r.Error == "" || !strings.Contains(r.Error, "escapes") {
+			t.Fatalf("expected escaping symlink error, got: %q", r.Error)
+		}
+	}
+
+	// Staged (uncommitted) files are visible to fs.exists in code_exec.
+	resStaged := runCodeExec(ExecRequest{
+		Cwd:    ws,
+		DryRun: true,
+		Code: `
+			var before = fs.exists("staged.txt");
+			fs.write("staged.txt", "draft\n");
+			var after = fs.exists("staged.txt");
+			({ before: before, after: after });
+		`,
+	})
+	if resStaged.Error != "" {
+		t.Fatalf("staged fs.exists failed: %s", resStaged.Error)
+	}
+	mStaged := resStaged.Result.(map[string]any)
+	if mStaged["before"] != false || mStaged["after"] != true {
+		t.Fatalf("unexpected staged fs.exists result: %#v", mStaged)
+	}
+
+	// Containment and argument validation match fs.stat.
+	for _, tc := range []struct {
+		name string
+		code string
+		want string
+	}{
+		{"escape", `fs.exists("../outside.txt")`, "escapes"},
+		{"empty", `fs.exists("   ")`, "TypeError"},
+		{"null", `fs.exists(null)`, "TypeError"},
+		{"undefined", `fs.exists(undefined)`, "TypeError"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := runCodeExec(ExecRequest{Cwd: ws, ReadOnly: true, Code: tc.code})
+			if r.Error == "" || !strings.Contains(r.Error, tc.want) {
+				t.Fatalf("expected error containing %q for %s, got: %q", tc.want, tc.code, r.Error)
+			}
+		})
+	}
+}
+
+func TestGitLogCountAliasesAndUnknownOptionRejection(t *testing.T) {
+	dir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(cmd.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	mustWriteFile(t, filepath.Join(dir, "sample.go"), "package demo\n\nfunc Alpha() int { return 1 }\nfunc Beta() int { return Alpha() }\n")
+	runGit("add", "sample.go")
+	runGit("commit", "-m", "COMMIT_ONE")
+	mustWriteFile(t, filepath.Join(dir, "sample.go"), "package demo\n\nfunc Alpha() int { return 2 }\nfunc Beta() int { return Alpha() }\n")
+	runGit("add", "sample.go")
+	runGit("commit", "-m", "COMMIT_TWO")
+	mustWriteFile(t, filepath.Join(dir, "sample.go"), "package demo\n\nfunc Alpha() int { return 3 }\nfunc Beta() int { return Alpha() }\n")
+	runGit("add", "sample.go")
+	runGit("commit", "-m", "COMMIT_THREE")
+
+	// Create a minimal zip archive for zip.* option validation checks.
+	zf, err := os.Create(filepath.Join(dir, "bundle.zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(zf)
+	w, err := zw.Create("a.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w.Write([]byte("hello zip\n"))
+	_ = zw.Close()
+	_ = zf.Close()
+
+	// 1. git.log accepts maxCount, limit, and count aliases (with n taking precedence).
+	resAlias := runCodeExec(ExecRequest{
+		Cwd:      dir,
+		ReadOnly: true,
+		Code: `({
+			maxCount: git.log({ maxCount: 1 }),
+			limit: git.log({ limit: 1 }),
+			count: git.log({ count: 2 }),
+			nPrecedence: git.log({ n: 1, maxCount: 3 }),
+			zipIncBin: zip.grep("bundle.zip", "hello", { includeBinary: true }).length,
+		})`,
+	})
+	if resAlias.Error != "" {
+		t.Fatalf("git.log aliases / zip.grep includeBinary failed: %s", resAlias.Error)
+	}
+	m := resAlias.Result.(map[string]any)
+	for _, k := range []string{"maxCount", "limit", "nPrecedence"} {
+		s, _ := m[k].(string)
+		if !strings.Contains(s, "COMMIT_THREE") || strings.Contains(s, "COMMIT_TWO") {
+			t.Fatalf("expected %s to return 1 commit (COMMIT_THREE only), got: %q", k, s)
+		}
+	}
+	if s, _ := m["count"].(string); !strings.Contains(s, "COMMIT_THREE") || !strings.Contains(s, "COMMIT_TWO") || strings.Contains(s, "COMMIT_ONE") {
+		t.Fatalf("expected count:2 to return 2 commits, got: %q", s)
+	}
+	if fmt.Sprint(m["zipIncBin"]) != "1" {
+		t.Fatalf("expected zip.grep includeBinary to match 1 hit, got %#v", m["zipIncBin"])
+	}
+
+	// 2. Unknown options throw TypeError naming the unknown key(s) and valid keys.
+	allowShell := true
+	cases := []struct {
+		name     string
+		code     string
+		readOnly bool
+		wantKey  string
+	}{
+		{"git.log single unknown", `git.log({ bogus: 5 })`, true, `"bogus"`},
+		{"git.log multi unknown sorted", `git.log({ zeta: 1, alpha: 2 })`, true, `unknown options "alpha", "zeta"`},
+		{"git.diff unknown", `git.diff({ bogus: true })`, true, `"bogus"`},
+		{"git.show unknown", `git.show({ bogus: true })`, true, `"bogus"`},
+		{"fs.glob unknown", `fs.glob("*", { limit: 5 })`, true, `"limit"`},
+		{"fs.readSmart unknown", `fs.readSmart("sample.go", { bogus: 1 })`, true, `"bogus"`},
+		{"fs.readMany opts unknown", `fs.readMany(["sample.go"], { bogus: true })`, true, `"bogus"`},
+		{"fs.readMany item unknown", `fs.readMany([{ path: "sample.go", bogus: 1 }])`, true, `"bogus"`},
+		{"fs.grep unknown", `fs.grep("Alpha", { bogus: 1 })`, true, `"bogus"`},
+		{"fs.grepFn unknown", `fs.grepFn("Alpha", { bogus: 1 })`, true, `"bogus"`},
+		{"fs.findSymbol unknown", `fs.findSymbol("Alpha", { bogus: 1 })`, true, `"bogus"`},
+		{"fs.callers unknown", `fs.callers("Alpha", { bogus: 1 })`, true, `"bogus"`},
+		{"fs.grepMany opts unknown", `fs.grepMany(["Alpha"], { bogus: 1 })`, true, `"bogus"`},
+		{"fs.grepMany item unknown", `fs.grepMany([{ pattern: "Alpha", bogus: 1 }])`, true, `"bogus"`},
+		{"zip.list unknown", `zip.list("bundle.zip", { bogus: 1 })`, true, `"bogus"`},
+		{"zip.read unknown", `zip.read("bundle.zip", "a.txt", { bogus: 1 })`, true, `"bogus"`},
+		{"zip.grep unknown", `zip.grep("bundle.zip", "hello", { bogus: 1 })`, true, `"bogus"`},
+		{"fs.edit opts unknown", `fs.edit("sample.go", "return 3", "return 3", { bogus: true })`, false, `"bogus"`},
+		{"fs.edit spec unknown", `fs.edit("sample.go", { target: "return 3", replacement: "return 3", bogus: true })`, false, `"bogus"`},
+		{"fs.editLines opts unknown", `fs.editLines("sample.go", 1, 1, "package demo", { bogus: true })`, false, `"bogus"`},
+		{"sh.run unknown", `sh.run("echo hi", { autoPrint: false })`, false, `"autoPrint"`},
+		{"sh.parallel detachAfterMs rejected", `sh.parallel(["echo hi"], { detachAfterMs: 100 })`, false, `"detachAfterMs"`},
+		{"sh.check unknown", `sh.check("echo hi", { bogus: 1 })`, false, `"bogus"`},
+		{"sh.checkAll detachAfterMs rejected", `sh.checkAll(["echo hi"], { detachAfterMs: 100 })`, false, `"detachAfterMs"`},
+		{"sh.spawn unknown", `sh.spawn("true", { bogus: 1 })`, false, `"bogus"`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := runCodeExec(ExecRequest{Cwd: dir, ReadOnly: tc.readOnly, AllowShell: &allowShell, Code: tc.code})
+			if r.Error == "" || !strings.Contains(r.Error, "TypeError") || !strings.Contains(r.Error, tc.wantKey) || !strings.Contains(r.Error, "valid:") {
+				t.Fatalf("expected TypeError mentioning %s and valid keys for %s, got: %q", tc.wantKey, tc.code, r.Error)
+			}
+		})
+	}
 }

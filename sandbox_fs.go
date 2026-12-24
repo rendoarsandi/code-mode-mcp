@@ -13,6 +13,9 @@ func buildFSAPI(vm *goja.Runtime, getSB func() *sandbox, readOnly bool) *goja.Ob
 		hostAPIMethod{"glob", func(call goja.FunctionCall) goja.Value {
 			return fsGlob(vm, getSB(), call)
 		}},
+		hostAPIMethod{"exists", func(call goja.FunctionCall) goja.Value {
+			return fsExists(vm, getSB(), call)
+		}},
 		hostAPIMethod{"stat", func(call goja.FunctionCall) goja.Value {
 			return fsStat(vm, getSB(), call)
 		}},
@@ -99,6 +102,7 @@ func fsGlob(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		arg1 := call.Arguments[1]
 		if obj, ok := isJSPlainObject(arg1); ok {
 			o := jsOpts{obj}
+			o.rejectUnknown(vm, sig, "maxFiles", "ignore")
 			if n, ok := o.optPosInt("maxFiles"); ok {
 				maxFiles = n
 			}
@@ -114,6 +118,22 @@ func fsGlob(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		panic(vm.NewGoError(err))
 	}
 	return toJSArrayWithProps(vm, files, map[string]any{"truncated": truncated})
+}
+
+func fsExists(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
+	pathArg := requireJSTrimmedStringArg(vm, call, 0, "fs.exists(path)", "path")
+	abs, _, err := sb.resolvePath(pathArg)
+	if err != nil {
+		panic(vm.NewGoError(err))
+	}
+	if _, ok := sb.staged[abs]; ok {
+		return vm.ToValue(true)
+	}
+	info, err := sb.lstatPath(abs)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 {
+		return vm.ToValue(false)
+	}
+	return vm.ToValue(true)
 }
 
 func fsStat(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
@@ -261,6 +281,7 @@ func fsReadSmart(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Val
 		optsVal = call.Arguments[1]
 	}
 	if o := optJSPlainObject(vm, optsVal, sig, "opts"); o.obj != nil {
+		o.rejectUnknown(vm, sig, "maxLines", "maxBytes", "headLines", "tailLines", "symbols", "optional")
 		if n, ok := o.optPosInt("maxLines"); ok {
 			opts.MaxLines = n
 		}

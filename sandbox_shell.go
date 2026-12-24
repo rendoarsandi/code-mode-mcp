@@ -98,6 +98,11 @@ func parseShellRunOpts(vm *goja.Runtime, optsVal goja.Value, label string, allow
 		return opts
 	}
 	o := jsOpts{obj}
+	if allowDetach {
+		o.rejectUnknown(vm, label, "stdin", "head", "tail", "detachAfterMs", "grep", "print")
+	} else {
+		o.rejectUnknown(vm, label, "stdin", "head", "tail", "grep", "print")
+	}
 	if s, ok := o.optString("stdin"); ok {
 		opts.stdin = s
 	}
@@ -170,6 +175,11 @@ func parseShellCheckOpts(vm *goja.Runtime, optsVal goja.Value, label string, all
 	}
 	if obj, ok := isJSPlainObject(optsVal); ok {
 		o := jsOpts{obj}
+		if allowDetach {
+			o.rejectUnknown(vm, label, "filter", "maxMatches", "tailLines", "contextLines", "stdin", "detachAfterMs")
+		} else {
+			o.rejectUnknown(vm, label, "filter", "maxMatches", "tailLines", "contextLines", "stdin")
+		}
 		if fv, ok := o.get("filter"); ok {
 			_, opts.filterRe = parseRegexArgWithLabel(vm, fv, label, "filter option")
 		}

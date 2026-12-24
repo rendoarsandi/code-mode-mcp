@@ -169,9 +169,9 @@ func TestRejectNullUndefinedShellBindings(t *testing.T) {
 					try { fn(); } catch (e) { if (e.name === "TypeError") errs++; }
 				}
 			}
-			var r = sh.run("echo quota_ok", { autoPrint: false });
+			var r = sh.run("echo quota_ok", { print: false });
 			var t = sh.$`+"`echo ${'tmpl_ok'}`"+`;
-			var c = sh.run({ toString() { return "echo coerced_ok"; } }, { autoPrint: false });
+			var c = sh.run({ toString() { return "echo coerced_ok"; } }, { print: false });
 			JSON.stringify({ errs: errs, run: r.stdout.trim(), tmpl: t.stdout.trim(), coerced: c.stdout.trim() });
 		`, maxShellCallsPerExec+2)
 		res := runCodeExec(ExecRequest{
