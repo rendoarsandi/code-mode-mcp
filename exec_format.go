@@ -75,47 +75,606 @@ func formatOutputContinuationHint(res ExecResult) string {
 	return formatOutputContinuationHintWithSuffix(res.OutputId, res.NextOffset, formatOutputContinuationHintSuffix(res))
 }
 
-func truncatedStdoutFooterReserve(maxOutClamped bool, sessionID, resolvedCwd string, hasResult, dryRun bool) int {
-	// Base covers: "\n" after stdout (1) + truncation notice static text/numbers/outputId/base hint (~317) + meta "[999999ms]" (10).
-	reserve := 328
+const (
+	maxMetaEditedBytes         = 256
+	maxMetaEditedBytesWithStat = 96
+	maxMetaTotalBytes          = 512
+	inlinePrefixSuffixLen      = len("=> ") + len("\n")
+)
+
+func stdoutTruncationNoticeMaxLen(totalBytes int, maxOutClamped bool, sessionID, resolvedCwd string) int {
+	// Matches writeExecTruncationNotice with outputId of length 36 ("out_" + 32 hex chars) and worst-case digit counts.
+	const (
+		outputIDLen       = 36
+		quotedOutputIDLen = 38 // "out_<32 hex>"
+		staticLen         = len("[truncated: showed / bytes ( dropped) | outputId= nextOffset= — call code_read({ outputId: , outputOffset:  to continue; next time split >8KB full reads into parallel code_read calls in one turn]\n")
+	)
+	digits := decimalLen(max(totalBytes, 0))
+	n := staticLen + digits*5 + outputIDLen + quotedOutputIDLen
 	if maxOutClamped {
-		reserve += 36 // " | maxOutputBytes capped at 10000"
+		n += len(" | maxOutputBytes capped at ") + decimalLen(maxOutByteLimit)
 	}
+	hintSuffix := formatOutputContinuationHintSuffix(ExecResult{
+		SessionId:   sessionID,
+		resolvedCwd: resolvedCwd,
+	})
+	n += len(hintSuffix)
+	return n
+}
+
+func truncatedStdoutFooterReserve(maxOutClamped bool, sessionID, resolvedCwd string, hasResult, dryRun bool) int {
+	reserve := 1 + stdoutTruncationNoticeMaxLen(maxCacheBytes, maxOutClamped, sessionID, resolvedCwd)
 	if hasResult {
-		reserve += 35 // "[result omitted: stdout truncated]\n"
+		reserve += len("[result omitted: stdout truncated]\n")
 	}
-	if sessionID != "" {
-		// Account for Go %q escaping of backslashes/quotes/control chars in hint + " | session=%s".
-		reserve += len(sessionID)*4 + 28
-	}
-	if resolvedCwd != "" {
-		// Account for Go %q escaping of backslashes/quotes/control chars in ", cwd: %q".
-		reserve += len(resolvedCwd)*2 + 18
-	}
-	if dryRun {
-		reserve += 14 // " | dryRun=true"
-	}
-	reserve += 48 // slack for meta suffixes such as " | rolledBack=true" and short " | edited=..."
+	meta := formatExecMeta(ExecResult{
+		DurationMs: 999999,
+		SessionId:  sessionID,
+		DryRun:     dryRun,
+	})
+	reserve += len(meta)
 	return reserve
 }
 
-// formatExecResult renders ExecResult as compact plain text without JSON-escaping stdout/diffs.
-func formatExecResult(res ExecResult) string {
-	var b strings.Builder
-	est := len(res.Stdout) + 64
-	if res.hasRenderedResult {
-		est += len(res.renderedResult)
+func diffsHaveStatLines(diffs []string) bool {
+	for _, d := range diffs {
+		trimmed := strings.TrimRight(d, "\n")
+		if strings.IndexByte(trimmed, '\n') < 0 && strings.HasSuffix(trimmed, " lines)") && strings.Contains(trimmed, " (+") {
+			return true
+		}
 	}
-	b.Grow(min(est, maxOutByteLimit))
-	if res.Stdout != "" {
-		b.WriteString(strings.TrimRight(res.Stdout, "\n"))
+	return false
+}
+
+func formatExecMeta(res ExecResult) string {
+	var b strings.Builder
+	writeExecMeta(&b, res)
+	return b.String()
+}
+
+func writeExecMeta(b *strings.Builder, res ExecResult) {
+	startLen := b.Len()
+	b.WriteByte('[')
+	appendInt(b, res.DurationMs)
+	b.WriteString("ms")
+	if res.SessionId != "" {
+		b.WriteString(" | session=")
+		sess := res.SessionId
+		const maxSessionMetaBytes = 128
+		if len(sess) > maxSessionMetaBytes {
+			sess = trimUTF8Prefix(sess, maxSessionMetaBytes-3) + "..."
+		}
+		b.WriteString(sess)
+	}
+	if res.DryRun {
+		b.WriteString(" | dryRun=true")
+	}
+	if res.RolledBack {
+		b.WriteString(" | rolledBack=true")
+	}
+	if len(res.EditedFiles) > 0 {
+		b.WriteString(" | edited=")
+		maxEdited := maxMetaEditedBytes
+		if len(res.EditedFiles) > 3 && diffsHaveStatLines(res.Diffs) {
+			maxEdited = maxMetaEditedBytesWithStat
+		}
+		// Keep total metadata footer bounded within maxMetaTotalBytes.
+		if remainMeta := maxMetaTotalBytes - (b.Len() - startLen) - 1; remainMeta < maxEdited {
+			maxEdited = max(remainMeta, 24)
+		}
+		writeCappedEditedList(b, res.EditedFiles, maxEdited)
+	}
+	b.WriteByte(']')
+}
+
+func writeCappedEditedList(b *strings.Builder, files []string, maxBytes int) {
+	if len(files) == 0 {
+		return
+	}
+	used := 0
+	shown := 0
+	for i, f := range files {
+		sepLen := 0
+		if shown > 0 {
+			sepLen = 1 // ","
+		}
+		remAfter := len(files) - i - 1
+		moreSuffixLen := 0
+		if remAfter > 0 {
+			// " (+N more)"
+			moreSuffixLen = len(" (+") + decimalLen(remAfter) + len(" more)")
+		}
+		if used+sepLen+len(f)+moreSuffixLen > maxBytes {
+			if shown == 0 {
+				if len(files) == 1 {
+					if maxBytes >= 8 {
+						b.WriteString(trimUTF8Prefix(f, maxBytes-3))
+						b.WriteString("...")
+					} else {
+						b.WriteString("1 file")
+					}
+				} else {
+					appendInt(b, int64(len(files)))
+					b.WriteString(" files")
+				}
+				return
+			}
+			rem := len(files) - shown
+			b.WriteString(" (+")
+			appendInt(b, int64(rem))
+			b.WriteString(" more)")
+			return
+		}
+		if shown > 0 {
+			b.WriteByte(',')
+			used++
+		}
+		b.WriteString(f)
+		used += len(f)
+		shown++
+	}
+}
+
+func errorTruncationFooterMaxLen(outputID string, origLen int, hintSuffix string) int {
+	if outputID == "" {
+		return len("[error truncated: showed / bytes]\n") + decimalLen(origLen)*2
+	}
+	const staticLen = len("[error truncated: showed / bytes ( dropped) | outputId= nextOffset= — call code_read({ outputId: , outputOffset:  to read full error]\n")
+	var qbuf [128]byte
+	quotedIDLen := len(strconv.AppendQuote(qbuf[:0], outputID))
+	origDigits := decimalLen(origLen)
+	return staticLen + origDigits*5 + len(outputID) + quotedIDLen + len(hintSuffix)
+}
+
+func writeErrorTruncationFooter(b *strings.Builder, outputID string, shown, origLen int, hintSuffix string) {
+	if outputID == "" {
+		b.WriteString("[error truncated: showed ")
+		appendInt(b, int64(shown))
+		b.WriteByte('/')
+		appendInt(b, int64(origLen))
+		b.WriteString(" bytes]\n")
+		return
+	}
+	dropped := max(origLen-shown, 0)
+	b.WriteString("[error truncated: showed ")
+	appendInt(b, int64(shown))
+	b.WriteByte('/')
+	appendInt(b, int64(origLen))
+	b.WriteString(" bytes (")
+	appendInt(b, int64(dropped))
+	b.WriteString(" dropped) | outputId=")
+	b.WriteString(outputID)
+	b.WriteString(" nextOffset=")
+	appendInt(b, int64(shown))
+	b.WriteString(" — call code_read({ outputId: ")
+	appendQuoted(b, outputID)
+	b.WriteString(", outputOffset: ")
+	appendInt(b, int64(shown))
+	b.WriteString(hintSuffix)
+	b.WriteString(" to read full error]\n")
+}
+
+func renderExecErrorBudgeted(res ExecResult, budget int) string {
+	if res.Error == "" || budget <= 0 {
+		return ""
+	}
+	var prefix strings.Builder
+	if len(res.CompletedBeforeError) > 0 {
+		steps := res.CompletedBeforeError
+		const maxShown = 8
+		var summary string
+		if len(steps) > maxShown {
+			summary = strings.Join(steps[:maxShown], ", ") + fmt.Sprintf(" (+%d more)", len(steps)-maxShown)
+		} else {
+			summary = strings.Join(steps, ", ")
+		}
+		if res.RolledBack {
+			fmt.Fprintf(&prefix, "[rolled back before error (no files changed): %s]\n", summary)
+		} else {
+			fmt.Fprintf(&prefix, "[completed before error: %s]\n", summary)
+		}
+	}
+	var hint string
+	if strings.Contains(res.Error, "Object has no member 'list'") {
+		hint = "[hint: use fs.glob(pattern, { ignore? }) to list files]\n"
+	}
+	errTrimmed := strings.TrimRight(res.Error, "\n")
+	const header = "--- error ---\n"
+
+	// Fast path: full error block fits within budget.
+	fullLen := prefix.Len() + len(header) + len(errTrimmed) + 1 + len(hint)
+	if fullLen <= budget {
+		var b strings.Builder
+		b.Grow(fullLen)
+		b.WriteString(prefix.String())
+		b.WriteString(header)
+		b.WriteString(errTrimmed)
+		b.WriteByte('\n')
+		b.WriteString(hint)
+		return b.String()
+	}
+
+	// Budgeted path: keep prefix (capped if huge), header, truncated UTF-8 error text, and continuation footer.
+	var b strings.Builder
+	b.Grow(budget)
+	prefixStr := prefix.String()
+	if len(prefixStr) > budget/4 {
+		prefixStr = ""
+	}
+	b.WriteString(prefixStr)
+	rem := budget - b.Len()
+	if rem < len(header)+2 {
+		return b.String()
+	}
+	b.WriteString(header)
+	rem -= len(header)
+
+	hintSuffix := ""
+	if res.errorOutputId != "" {
+		hintSuffix = formatOutputContinuationHintSuffix(res)
+	}
+	footerMax := errorTruncationFooterMaxLen(res.errorOutputId, len(errTrimmed), hintSuffix)
+	includeHint := hint != "" && rem-footerMax-len(hint) >= 32
+	if includeHint {
+		rem -= len(hint)
+	}
+	textBudget := rem - footerMax - 1 // -1 for "\n" after errTrimmed
+	if textBudget > 0 {
+		shownText := trimUTF8Prefix(errTrimmed, textBudget)
+		b.WriteString(shownText)
+		b.WriteByte('\n')
+		writeErrorTruncationFooter(&b, res.errorOutputId, len(shownText), len(errTrimmed), hintSuffix)
+		if includeHint {
+			b.WriteString(hint)
+		}
+		return b.String()
+	}
+	// Extreme tight budget: fit raw UTF-8 prefix without verbose footer.
+	if rem > 1 {
+		b.WriteString(trimUTF8Prefix(errTrimmed, rem-1))
 		b.WriteByte('\n')
 	}
-	writeExecTruncationNotice(&b, res)
-	writeExecInlineResult(&b, res)
-	writeExecDiagnostics(&b, res)
-	writeExecError(&b, res)
-	writeExecMeta(&b, res)
+	return b.String()
+}
+
+func cacheOversizedError(res *ExecResult, sessionID, root string, errorBudget int) {
+	if res.Error == "" || res.errorOutputId != "" {
+		return
+	}
+	errTrimmed := strings.TrimRight(res.Error, "\n")
+	if len(errTrimmed)+len("--- error ---\n")+1 <= errorBudget {
+		return
+	}
+	res.errorOutputId = globalOutputCache.put(errTrimmed, sessionID, root)
+}
+
+func renderExecDiagnosticsBudgeted(res ExecResult, budget int) string {
+	if budget <= 0 || (len(res.SyntaxWarnings) == 0 && len(res.FailedChecks) == 0 && len(res.RunningJobs) == 0) {
+		return ""
+	}
+	var b strings.Builder
+	if len(res.SyntaxWarnings) > 0 {
+		writeBudgetedBulletSection(&b, fmt.Sprintf("[SYNTAX WARNINGS (%d) — fix before running tests:]\n", len(res.SyntaxWarnings)), res.SyntaxWarnings, budget-b.Len())
+	}
+	if len(res.FailedChecks) > 0 {
+		writeBudgetedBulletSection(&b, fmt.Sprintf("[FAILED CHECKS (%d) — do NOT ignore:]\n", len(res.FailedChecks)), res.FailedChecks, budget-b.Len())
+	}
+	if len(res.RunningJobs) > 0 && budget-b.Len() >= 24 {
+		writeBudgetedRunningJobs(&b, res.RunningJobs, budget-b.Len())
+	}
+	return b.String()
+}
+
+func writeBudgetedBulletSection(b *strings.Builder, header string, items []string, budget int) {
+	if len(items) == 0 || budget < len(header)+8 {
+		return
+	}
+	b.WriteString(header)
+	rem := budget - len(header)
+	for i, item := range items {
+		lineLen := 4 + len(item) + 1 // "  - " + item + "\n"
+		remAfter := len(items) - i - 1
+		moreReserve := 0
+		if remAfter > 0 {
+			moreReserve = len("  - ... (+ more)\n") + decimalLen(remAfter)
+		}
+		if lineLen+moreReserve <= rem {
+			b.WriteString("  - ")
+			b.WriteString(item)
+			b.WriteByte('\n')
+			rem -= lineLen
+			continue
+		}
+		if i == 0 && rem > 16 {
+			// Fit truncated first item plus remaining count if any.
+			availItem := rem - 5 - moreReserve - 3 // "  - " + "\n" + "..."
+			if availItem > 8 {
+				b.WriteString("  - ")
+				b.WriteString(trimUTF8Prefix(item, availItem))
+				b.WriteString("...\n")
+				rem -= 5 + len(trimUTF8Prefix(item, availItem)) + 3
+				if remAfter > 0 {
+					moreLine := fmt.Sprintf("  - ... (+%d more)\n", remAfter)
+					if len(moreLine) <= rem {
+						b.WriteString(moreLine)
+					}
+				}
+				return
+			}
+		}
+		moreLine := fmt.Sprintf("  - ... (+%d more)\n", len(items)-i)
+		if len(moreLine) <= rem {
+			b.WriteString(moreLine)
+		}
+		return
+	}
+}
+
+func writeBudgetedRunningJobs(b *strings.Builder, jobs []JobSummary, budget int) {
+	const prefix = "[running jobs: "
+	const suffix = "]\n"
+	if budget < len(prefix)+len(suffix)+4 {
+		return
+	}
+	var line strings.Builder
+	line.WriteString(prefix)
+	avail := budget - len(prefix) - len(suffix)
+	used := 0
+	shown := 0
+	for i, j := range jobs {
+		part := fmt.Sprintf("#%d %q (%dms)", j.ID, j.Cmd, j.ElapsedMs)
+		sepLen := 0
+		if shown > 0 {
+			sepLen = 2 // ", "
+		}
+		remAfter := len(jobs) - i - 1
+		moreReserve := 0
+		if remAfter > 0 {
+			moreReserve = len(" (+ more)") + decimalLen(remAfter)
+		}
+		if used+sepLen+len(part)+moreReserve > avail {
+			if shown == 0 {
+				note := fmt.Sprintf("%d running", len(jobs))
+				if len(note) <= avail {
+					line.WriteString(note)
+				} else {
+					return
+				}
+			} else {
+				fmt.Fprintf(&line, " (+%d more)", len(jobs)-shown)
+			}
+			line.WriteString(suffix)
+			b.WriteString(line.String())
+			return
+		}
+		if shown > 0 {
+			line.WriteString(", ")
+			used += 2
+		}
+		line.WriteString(part)
+		used += len(part)
+		shown++
+	}
+	line.WriteString(suffix)
+	b.WriteString(line.String())
+}
+
+func renderExecDiffsBudgeted(diffs []string, budget int) string {
+	if len(diffs) == 0 || budget <= 0 {
+		return ""
+	}
+	const header = "--- diffs ---\n"
+	if budget < len(header)+4 {
+		return ""
+	}
+	// Fast path: check if all diffs fit as-is.
+	total := len(header)
+	for _, d := range diffs {
+		total += len(strings.TrimRight(d, "\n")) + 1
+	}
+	if total <= budget {
+		var b strings.Builder
+		b.Grow(total)
+		b.WriteString(header)
+		for _, d := range diffs {
+			b.WriteString(strings.TrimRight(d, "\n"))
+			b.WriteByte('\n')
+		}
+		return b.String()
+	}
+
+	// Budgeted fallback (for direct formatExecResult calls or over-budget diffs).
+	var b strings.Builder
+	b.Grow(budget)
+	b.WriteString(header)
+	rem := budget - len(header)
+	omitted := 0
+	for i, d := range diffs {
+		trimmed := strings.TrimRight(d, "\n")
+		entryLen := len(trimmed) + 1
+		remAfter := len(diffs) - i - 1
+		moreReserve := 0
+		if remAfter > 0 {
+			moreReserve = len("... (+ more edited files omitted from diffs)\n") + decimalLen(remAfter+1)
+		}
+		if entryLen+moreReserve <= rem {
+			b.WriteString(trimmed)
+			b.WriteByte('\n')
+			rem -= entryLen
+			continue
+		}
+		if i == 0 && rem > 32 {
+			// Fit trimmed prefix of the first diff entry.
+			cut := rem - moreReserve - len("\n... [diff truncated]\n")
+			if cut > 16 {
+				b.WriteString(trimUTF8Prefix(trimmed, cut))
+				b.WriteString("\n... [diff truncated]\n")
+				rem = budget - b.Len()
+				omitted = remAfter
+				break
+			}
+		}
+		omitted = len(diffs) - i
+		break
+	}
+	if omitted > 0 {
+		note := fmt.Sprintf("... (+%d more edited files omitted from diffs)\n", omitted)
+		if len(note) <= budget-b.Len() {
+			b.WriteString(note)
+		}
+	}
+	return b.String()
+}
+
+func renderExecStdoutBudgeted(res ExecResult, budget int) string {
+	if budget <= 0 {
+		return ""
+	}
+	var notice strings.Builder
+	writeExecTruncationNotice(&notice, res)
+	noticeStr := notice.String()
+
+	trimmedStdout := ""
+	if res.Stdout != "" {
+		trimmedStdout = strings.TrimRight(res.Stdout, "\n")
+	}
+
+	fullLen := len(noticeStr)
+	if res.Stdout != "" {
+		fullLen += len(trimmedStdout) + 1
+	}
+	if fullLen <= budget {
+		var b strings.Builder
+		b.Grow(fullLen)
+		if res.Stdout != "" {
+			b.WriteString(trimmedStdout)
+			b.WriteByte('\n')
+		}
+		b.WriteString(noticeStr)
+		return b.String()
+	}
+
+	// Stdout + notice exceeded remaining envelope budget: trim stdout cleanly at UTF-8 boundary.
+	if res.Stdout == "" {
+		if len(noticeStr) <= budget {
+			return noticeStr
+		}
+		return ""
+	}
+	if !res.Truncated {
+		origTotal := res.TotalBytes
+		if origTotal <= 0 {
+			origTotal = len(res.Stdout)
+		}
+		// Compute a compact truncation notice that fits inside budget.
+		shortNotice := fmt.Sprintf("[truncated: showed %d/%d bytes]\n", origTotal, origTotal)
+		if len(shortNotice) >= budget {
+			if budget > 1 {
+				return trimUTF8Prefix(trimmedStdout, budget-1) + "\n"
+			}
+			return ""
+		}
+		stdoutBudget := budget - len(shortNotice) - 1
+		shown := snapHeadPrefix(trimmedStdout, stdoutBudget)
+		shown = strings.TrimRight(shown, "\n")
+		actualNotice := fmt.Sprintf("[truncated: showed %d/%d bytes]\n", len(shown), origTotal)
+		var b strings.Builder
+		b.Grow(len(shown) + 1 + len(actualNotice))
+		if len(shown) > 0 {
+			b.WriteString(shown)
+			b.WriteByte('\n')
+		}
+		b.WriteString(actualNotice)
+		return b.String()
+	}
+	if len(noticeStr) >= budget {
+		if budget > 1 {
+			return trimUTF8Prefix(trimmedStdout, budget-1) + "\n"
+		}
+		return ""
+	}
+	stdoutBudget := budget - len(noticeStr) - 1
+	shown := snapHeadPrefix(trimmedStdout, stdoutBudget)
+	shown = strings.TrimRight(shown, "\n")
+	var b strings.Builder
+	b.Grow(len(shown) + 1 + len(noticeStr))
+	if len(shown) > 0 {
+		b.WriteString(shown)
+		b.WriteByte('\n')
+	}
+	b.WriteString(noticeStr)
+	return b.String()
+}
+
+// formatExecResult renders ExecResult as compact plain text without JSON-escaping stdout/diffs,
+// enforcing a unified priority-budgeted envelope capped at maxOutByteLimit (10,000 bytes).
+func formatExecResult(res ExecResult) string {
+	// Priority 1: Exact metadata footer.
+	meta := formatExecMeta(res)
+	remain := max(maxOutByteLimit-len(meta), 0)
+
+	// Priority 2: Critical sections (Error + Diagnostics).
+	diagReserve := 0
+	if len(res.SyntaxWarnings) > 0 || len(res.FailedChecks) > 0 || len(res.RunningJobs) > 0 {
+		diagReserve = min(remain/3, 1500)
+	}
+	errBudget := remain
+	if res.Error != "" && diagReserve > 0 {
+		errBudget = remain - diagReserve
+	}
+	errorBlock := renderExecErrorBudgeted(res, errBudget)
+	remain -= len(errorBlock)
+
+	diagBlock := renderExecDiagnosticsBudgeted(res, remain)
+	remain -= len(diagBlock)
+
+	// Priority 3: Diffs (capped if both huge stdout and huge diffs are passed directly).
+	diffsBudget := remain
+	if res.Stdout != "" && len(res.Diffs) > 0 {
+		// If stdout + diffs both fit in remain, diffs take their full natural size;
+		// only split if combined size would overflow remain.
+		stdoutNatural := len(strings.TrimRight(res.Stdout, "\n")) + 1
+		diffsNatural := len("--- diffs ---\n")
+		for _, d := range res.Diffs {
+			diffsNatural += len(strings.TrimRight(d, "\n")) + 1
+		}
+		if stdoutNatural+diffsNatural > remain {
+			diffsBudget = min(diffsNatural, max(remain/2, min(remain, 1500)))
+		}
+	}
+	diffsBlock := renderExecDiffsBudgeted(res.Diffs, diffsBudget)
+	remain -= len(diffsBlock)
+
+	// Priority 4: Stdout + truncation notice.
+	stdoutBlock := renderExecStdoutBudgeted(res, remain)
+	remain -= len(stdoutBlock)
+
+	// Priority 5: Inline return value using exact remaining envelope & maxOut budget.
+	tailReserved := len(diffsBlock) + len(diagBlock) + len(errorBlock) + len(meta)
+	inlineBlock := renderExecInlineResultBudgeted(res, len(stdoutBlock), tailReserved, remain)
+
+	var b strings.Builder
+	totalLen := len(stdoutBlock) + len(inlineBlock) + len(diffsBlock) + len(diagBlock) + len(errorBlock) + len(meta)
+	b.Grow(min(totalLen, maxOutByteLimit))
+	b.WriteString(stdoutBlock)
+	b.WriteString(inlineBlock)
+	b.WriteString(diffsBlock)
+	b.WriteString(diagBlock)
+	b.WriteString(errorBlock)
+	b.WriteString(meta)
+
+	// Final hard length invariant: never exceed maxOutByteLimit.
+	if b.Len() > maxOutByteLimit {
+		bodyMax := max(maxOutByteLimit-len(meta), 0)
+		out := b.String()
+		body := out[:len(out)-len(meta)]
+		if bodyMax > 1 {
+			body = trimUTF8Prefix(body, bodyMax-1) + "\n"
+		} else {
+			body = ""
+		}
+		return body + meta
+	}
 	return b.String()
 }
 
@@ -143,11 +702,6 @@ func writeExecTruncationNotice(b *strings.Builder, res ExecResult) {
 			shown, res.TotalBytes, dropped)
 	}
 }
-
-const (
-	inlineMetaReserve   = 16  // "=> " + "\n" + "[1234ms]"
-	inlineTruncOverhead = 144 // "=> " + "\n" + "[result truncated: ...]\n" + "[1234ms]"
-)
 
 func renderInlineResult(v any) string {
 	if s, ok := v.(string); ok {
@@ -194,29 +748,55 @@ func renderInlineResultForBudget(v any, budget int) string {
 	return s
 }
 
-func cacheTruncatedInlineResult(res *ExecResult, sessionID, root string) {
-	if res.Truncated || res.Result == nil {
-		return
-	}
+func inlineResultAvailableBytes(res ExecResult, stdoutBlockLen, tailReserved, envelopeRemain int) int {
 	maxInline := res.maxOut
 	if maxInline <= 0 {
 		maxInline = defaultMaxOutByte
 	}
-	used := 0
-	if res.Stdout != "" {
-		used = len(strings.TrimRight(res.Stdout, "\n")) + 1
+	avail := min(maxInline-stdoutBlockLen-tailReserved, envelopeRemain)
+	return max(avail, 0)
+}
+
+func cacheTruncatedInlineResult(res *ExecResult, sessionID, root string) {
+	if res.Truncated || res.Result == nil {
+		return
 	}
-	remain := maxInline - used
-	rendered := renderInlineResultForBudget(res.Result, remain-inlineMetaReserve)
+	meta := formatExecMeta(*res)
+	remain := max(maxOutByteLimit-len(meta), 0)
+	diagReserve := 0
+	if len(res.SyntaxWarnings) > 0 || len(res.FailedChecks) > 0 || len(res.RunningJobs) > 0 {
+		diagReserve = min(remain/3, 1500)
+	}
+	errBudget := remain
+	if res.Error != "" && diagReserve > 0 {
+		errBudget = remain - diagReserve
+	}
+	errorBlock := renderExecErrorBudgeted(*res, errBudget)
+	remain -= len(errorBlock)
+	diagBlock := renderExecDiagnosticsBudgeted(*res, remain)
+	remain -= len(diagBlock)
+	diffsBlock := renderExecDiffsBudgeted(res.Diffs, remain)
+	remain -= len(diffsBlock)
+	stdoutBlock := renderExecStdoutBudgeted(*res, remain)
+	remain -= len(stdoutBlock)
+
+	tailReserved := len(diffsBlock) + len(diagBlock) + len(errorBlock) + len(meta)
+	avail := inlineResultAvailableBytes(*res, len(stdoutBlock), tailReserved, remain)
+	valBudget := max(avail-inlinePrefixSuffixLen, 0)
+
+	rendered := renderInlineResultForBudget(res.Result, valBudget)
 	res.renderedResult = rendered
 	res.hasRenderedResult = true
-	if len(rendered) <= remain-inlineMetaReserve {
+	if len(rendered) <= valBudget {
 		return
 	}
 	res.resultOutputId = globalOutputCache.put(rendered, sessionID, root)
 }
 
 func resultTruncationFooterMaxLen(outputID string, origLen int, hintSuffix string) int {
+	if outputID == "" {
+		return len("[result truncated: showed / bytes — print filtered fields]\n") + decimalLen(origLen)*2
+	}
 	// Matches writeResultTruncationFooter with shown=origLen, dropped=0.
 	const staticLen = len("[result truncated: showed ") +
 		len("/") +
@@ -260,139 +840,65 @@ func writeResultTruncationFooter(b *strings.Builder, outputID string, shown, ori
 	b.WriteString(" to continue, or print filtered fields]\n")
 }
 
-func writeExecInlineResult(b *strings.Builder, res ExecResult) {
+func renderExecInlineResultBudgeted(res ExecResult, stdoutBlockLen, tailReserved, envelopeRemain int) string {
 	if res.Result == nil {
-		return
+		return ""
 	}
 	if res.Truncated {
-		b.WriteString("[result omitted: stdout truncated]\n")
-		return
+		const notice = "[result omitted: stdout truncated]\n"
+		if len(notice) <= envelopeRemain {
+			return notice
+		}
+		return ""
 	}
-	maxInline := res.maxOut
-	if maxInline <= 0 {
-		maxInline = defaultMaxOutByte
-	}
-	remain := maxInline - b.Len()
-	if remain <= inlineMetaReserve && len(res.Stdout) > 0 {
-		b.WriteString("[result omitted: stdout filled inline budget]\n")
-		return
+	avail := inlineResultAvailableBytes(res, stdoutBlockLen, tailReserved, envelopeRemain)
+	valBudget := avail - inlinePrefixSuffixLen
+	const omittedNotice = "[result omitted: stdout filled inline budget]\n"
+	if valBudget <= 0 && len(res.Stdout) > 0 {
+		if len(omittedNotice) <= envelopeRemain {
+			return omittedNotice
+		}
+		return ""
 	}
 	var rendered string
 	if res.hasRenderedResult {
 		rendered = res.renderedResult
 	} else {
-		rendered = renderInlineResultForBudget(res.Result, remain-inlineMetaReserve)
+		rendered = renderInlineResultForBudget(res.Result, max(valBudget, 0))
 	}
-	if len(rendered) <= remain-inlineMetaReserve {
+	if len(rendered) <= valBudget {
+		var b strings.Builder
+		b.Grow(inlinePrefixSuffixLen + len(rendered))
 		b.WriteString("=> ")
 		b.WriteString(rendered)
 		b.WriteByte('\n')
-		return
+		return b.String()
 	}
 	origLen := len(rendered)
-	overhead := inlineTruncOverhead
 	hintSuffix := ""
 	if res.resultOutputId != "" {
 		hintSuffix = formatOutputContinuationHintSuffix(res)
-		overhead = resultTruncationFooterMaxLen(res.resultOutputId, origLen, hintSuffix) + inlineMetaReserve
 	}
-	truncBudget := remain - overhead
+	footerLen := resultTruncationFooterMaxLen(res.resultOutputId, origLen, hintSuffix)
+	truncBudget := avail - inlinePrefixSuffixLen - footerLen
 	if truncBudget < 32 && len(res.Stdout) > 0 {
-		b.WriteString("[result omitted: stdout filled inline budget]\n")
-		return
+		if len(omittedNotice) <= envelopeRemain {
+			return omittedNotice
+		}
+		return ""
 	}
-	if truncBudget < 16 {
-		truncBudget = 16
+	if truncBudget <= 0 {
+		if len(omittedNotice) <= envelopeRemain {
+			return omittedNotice
+		}
+		return ""
 	}
-	rendered = trimUTF8Prefix(rendered, truncBudget)
+	shown := trimUTF8Prefix(rendered, truncBudget)
+	var b strings.Builder
+	b.Grow(inlinePrefixSuffixLen + len(shown) + footerLen)
 	b.WriteString("=> ")
-	b.WriteString(rendered)
+	b.WriteString(shown)
 	b.WriteByte('\n')
-	writeResultTruncationFooter(b, res.resultOutputId, len(rendered), origLen, hintSuffix)
-}
-
-func writeExecDiagnostics(b *strings.Builder, res ExecResult) {
-	if len(res.Diffs) > 0 {
-		b.WriteString("--- diffs ---\n")
-		for _, d := range res.Diffs {
-			b.WriteString(strings.TrimRight(d, "\n"))
-			b.WriteByte('\n')
-		}
-	}
-	if len(res.SyntaxWarnings) > 0 {
-		fmt.Fprintf(b, "[SYNTAX WARNINGS (%d) — fix before running tests:]\n", len(res.SyntaxWarnings))
-		for _, sw := range res.SyntaxWarnings {
-			b.WriteString("  - ")
-			b.WriteString(sw)
-			b.WriteByte('\n')
-		}
-	}
-	if len(res.FailedChecks) > 0 {
-		fmt.Fprintf(b, "[FAILED CHECKS (%d) — do NOT ignore:]\n", len(res.FailedChecks))
-		for _, fc := range res.FailedChecks {
-			b.WriteString("  - ")
-			b.WriteString(fc)
-			b.WriteByte('\n')
-		}
-	}
-	if len(res.RunningJobs) > 0 {
-		parts := make([]string, 0, len(res.RunningJobs))
-		for _, j := range res.RunningJobs {
-			parts = append(parts, fmt.Sprintf("#%d %q (%dms)", j.ID, j.Cmd, j.ElapsedMs))
-		}
-		fmt.Fprintf(b, "[running jobs: %s]\n", strings.Join(parts, ", "))
-	}
-}
-
-func writeExecError(b *strings.Builder, res ExecResult) {
-	if res.Error == "" {
-		return
-	}
-	if len(res.CompletedBeforeError) > 0 {
-		steps := res.CompletedBeforeError
-		const maxShown = 8
-		var summary string
-		if len(steps) > maxShown {
-			summary = strings.Join(steps[:maxShown], ", ") + fmt.Sprintf(" (+%d more)", len(steps)-maxShown)
-		} else {
-			summary = strings.Join(steps, ", ")
-		}
-		if res.RolledBack {
-			fmt.Fprintf(b, "[rolled back before error (no files changed): %s]\n", summary)
-		} else {
-			fmt.Fprintf(b, "[completed before error: %s]\n", summary)
-		}
-	}
-	b.WriteString("--- error ---\n")
-	b.WriteString(strings.TrimRight(res.Error, "\n"))
-	b.WriteByte('\n')
-	if strings.Contains(res.Error, "Object has no member 'list'") {
-		b.WriteString("[hint: use fs.glob(pattern, { ignore? }) to list files]\n")
-	}
-}
-
-func writeExecMeta(b *strings.Builder, res ExecResult) {
-	b.WriteByte('[')
-	appendInt(b, res.DurationMs)
-	b.WriteString("ms")
-	if res.SessionId != "" {
-		b.WriteString(" | session=")
-		b.WriteString(res.SessionId)
-	}
-	if res.DryRun {
-		b.WriteString(" | dryRun=true")
-	}
-	if res.RolledBack {
-		b.WriteString(" | rolledBack=true")
-	}
-	if len(res.EditedFiles) > 0 {
-		b.WriteString(" | edited=")
-		for i, f := range res.EditedFiles {
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			b.WriteString(f)
-		}
-	}
-	b.WriteByte(']')
+	writeResultTruncationFooter(&b, res.resultOutputId, len(shown), origLen, hintSuffix)
+	return b.String()
 }

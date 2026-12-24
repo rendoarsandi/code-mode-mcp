@@ -530,7 +530,16 @@ func serveCachedOutput(req ExecRequest, cfg execConfig, canonicalRoot string, st
 		offset++
 	}
 	rest := full[offset:]
-	if len(rest) <= cfg.maxOut {
+	durationMs := time.Since(start).Milliseconds()
+	metaLen := len(formatExecMeta(ExecResult{
+		SessionId:  cfg.sessionID,
+		DurationMs: durationMs,
+	}))
+	nonTruncLen := metaLen
+	if rest != "" {
+		nonTruncLen += len(strings.TrimRight(rest, "\n")) + 1
+	}
+	if len(rest) <= cfg.maxOut && nonTruncLen <= maxOutByteLimit {
 		return ExecResult{
 			Stdout:        rest,
 			Truncated:     false,
@@ -539,18 +548,19 @@ func serveCachedOutput(req ExecRequest, cfg execConfig, canonicalRoot string, st
 			OutputId:      id,
 			OutputOffset:  offset,
 			SessionId:     cfg.sessionID,
-			DurationMs:    time.Since(start).Milliseconds(),
+			DurationMs:    durationMs,
 			maxOut:        cfg.maxOut,
 			maxOutClamped: cfg.maxOutClamped,
 			resolvedCwd:   canonicalRoot,
 		}
 	}
-	chunkLimit := cfg.maxOut
-	reserve := truncatedStdoutFooterReserve(cfg.maxOutClamped, cfg.sessionID, canonicalRoot, false, false)
-	if maxBudget := maxOutByteLimit - reserve; chunkLimit > maxBudget {
-		chunkLimit = max(maxBudget, 512)
-	}
+	truncNoticeLen := stdoutTruncationNoticeMaxLen(len(full), cfg.maxOutClamped, cfg.sessionID, canonicalRoot)
+	chunkLimit := min(cfg.maxOut, max(maxOutByteLimit-1-truncNoticeLen-metaLen, 1))
 	chunk := snapHeadPrefix(rest, chunkLimit)
+	if len(chunk) == 0 && len(rest) > 0 {
+		_, size := utf8.DecodeRuneInString(rest)
+		chunk = rest[:size]
+	}
 	return ExecResult{
 		Stdout:        chunk,
 		Truncated:     true,
@@ -560,7 +570,7 @@ func serveCachedOutput(req ExecRequest, cfg execConfig, canonicalRoot string, st
 		OutputOffset:  offset,
 		NextOffset:    offset + len(chunk),
 		SessionId:     cfg.sessionID,
-		DurationMs:    time.Since(start).Milliseconds(),
+		DurationMs:    durationMs,
 		maxOut:        cfg.maxOut,
 		maxOutClamped: cfg.maxOutClamped,
 		resolvedCwd:   canonicalRoot,

@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -410,6 +412,425 @@ func BenchmarkExecFormatPipeline(b *testing.B) {
 				if !strings.Contains(benchFormattedSink, "=> ") {
 					b.Fatalf("expected rendered result prefix")
 				}
+			}
+		})
+	}
+}
+
+func seedMultiFileWorkspace(t *testing.T, count int, linesPerFile int, pathPrefix string) string {
+	t.Helper()
+	dir := t.TempDir()
+	var content strings.Builder
+	for i := 1; i <= linesPerFile; i++ {
+		fmt.Fprintf(&content, "line %03d: original payload value for file content verification %03d\n", i, i)
+	}
+	baseText := content.String()
+	for i := 1; i <= count; i++ {
+		rel := fmt.Sprintf("%sfile_%02d.txt", pathPrefix, i)
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(baseText), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func TestUnifiedEnvelopeAssemblerOverflowProbes(t *testing.T) {
+	t.Run("probe_A_15_file_dryRun_edit", func(t *testing.T) {
+		dir := seedMultiFileWorkspace(t, 15, 25, "pkg/service_")
+		code := `
+for (let i = 1; i <= 15; i++) {
+  const name = "pkg/service_file_" + String(i).padStart(2, "0") + ".txt";
+  fs.edit(name, [
+    { find: "line 005: original payload value for file content verification 005", replace: "line 005: updated payload value for file content verification 005" },
+    { find: "line 015: original payload value for file content verification 015", replace: "line 015: updated payload value for file content verification 015" },
+    { find: "line 022: original payload value for file content verification 022", replace: "line 022: updated payload value for file content verification 022" },
+  ]);
+}
+`
+		res := runCodeExec(ExecRequest{
+			Code:      code,
+			Cwd:       dir,
+			DryRun:    true,
+			SessionId: "probe-dryrun-sess",
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		if len(res.EditedFiles) != 15 {
+			t.Fatalf("expected 15 edited files, got %d", len(res.EditedFiles))
+		}
+		formatted := formatExecResult(res)
+		if len(formatted) > maxOutByteLimit {
+			t.Fatalf("probe A exceeded %d bytes: got %d bytes", maxOutByteLimit, len(formatted))
+		}
+		if !utf8.ValidString(formatted) {
+			t.Fatalf("probe A produced invalid UTF-8")
+		}
+		if !strings.Contains(formatted, "dryRun=true") {
+			t.Fatalf("expected dryRun=true in metadata footer")
+		}
+		// Every edited file must be reported in diffs (unified or stat) OR an explicit omitted count must be shown.
+		hasOmitted := strings.Contains(formatted, "omitted from diffs")
+		if !hasOmitted {
+			for i := 1; i <= 15; i++ {
+				want := fmt.Sprintf("pkg/service_file_%02d.txt", i)
+				if !strings.Contains(formatted, want) {
+					t.Fatalf("expected edited file %q to be reported in diffs when no omitted count is shown", want)
+				}
+			}
+		}
+	})
+
+	t.Run("probe_B_10_file_auto_diff_with_large_stdout", func(t *testing.T) {
+		dir := seedMultiFileWorkspace(t, 10, 20, "src/mod_")
+		code := `
+for (let i = 1; i <= 10; i++) {
+  const name = "src/mod_file_" + String(i).padStart(2, "0") + ".txt";
+  fs.edit(name, "line 005: original payload value for file content verification 005", "line 005: changed value " + i);
+}
+print("S".repeat(9200));
+`
+		res := runCodeExec(ExecRequest{
+			Code:      code,
+			Cwd:       dir,
+			DiffMode:  "auto",
+			SessionId: "probe-auto-sess",
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		formatted := formatExecResult(res)
+		if len(formatted) > maxOutByteLimit {
+			t.Fatalf("probe B exceeded %d bytes: got %d bytes", maxOutByteLimit, len(formatted))
+		}
+		if !strings.Contains(formatted, "--- diffs ---") {
+			t.Fatalf("expected --- diffs --- section to remain visible alongside large stdout")
+		}
+		if !strings.Contains(formatted, "session=probe-auto-sess") {
+			t.Fatalf("expected session metadata footer to remain visible")
+		}
+	})
+
+	t.Run("probe_C_full_diff_mode_degrades_gracefully", func(t *testing.T) {
+		dir := seedMultiFileWorkspace(t, 12, 40, "internal/handler_")
+		code := `
+for (let i = 1; i <= 12; i++) {
+  const name = "internal/handler_file_" + String(i).padStart(2, "0") + ".txt";
+  const cur = fs.read(name);
+  fs.write(name, cur.replaceAll("original payload value", "rewritten payload value " + i));
+}
+`
+		res := runCodeExec(ExecRequest{
+			Code:     code,
+			Cwd:      dir,
+			DiffMode: "full",
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		formatted := formatExecResult(res)
+		if len(formatted) > maxOutByteLimit {
+			t.Fatalf("probe C (full diff) exceeded %d bytes: got %d bytes", maxOutByteLimit, len(formatted))
+		}
+		if !strings.Contains(formatted, "--- diffs ---") {
+			t.Fatalf("expected --- diffs --- section in full diff mode")
+		}
+		if !strings.Contains(formatted, "lines)") && !strings.Contains(formatted, "omitted from diffs") {
+			t.Fatalf("expected full diff mode to degrade to stat lines or omitted count under budget")
+		}
+	})
+
+	t.Run("probe_D_50_file_stat_diff_and_capped_edited_footer", func(t *testing.T) {
+		dir := seedMultiFileWorkspace(t, 50, 5, "very/deeply/nested/workspace/package/subpkg/")
+		code := `
+for (let i = 1; i <= 50; i++) {
+  const name = "very/deeply/nested/workspace/package/subpkg/file_" + String(i).padStart(2, "0") + ".txt";
+  fs.edit(name, "line 001: original", "line 001: modified");
+}
+`
+		res := runCodeExec(ExecRequest{
+			Code:      code,
+			Cwd:       dir,
+			DiffMode:  "stat",
+			SessionId: "probe-stat-50",
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		if len(res.EditedFiles) != 50 {
+			t.Fatalf("expected 50 edited files, got %d", len(res.EditedFiles))
+		}
+		formatted := formatExecResult(res)
+		if len(formatted) > maxOutByteLimit {
+			t.Fatalf("probe D (50-file stat) exceeded %d bytes: got %d bytes", maxOutByteLimit, len(formatted))
+		}
+		if !strings.Contains(formatted, "omitted from diffs") {
+			t.Fatalf("expected omitted files summary for 50-file stat edit")
+		}
+		if !strings.Contains(formatted, "more)]") && !strings.Contains(formatted, "files]") {
+			t.Fatalf("expected metadata edited= list to be capped with (+N more) or file count, got tail: %q",
+				formatted[max(0, len(formatted)-200):])
+		}
+	})
+
+	t.Run("probe_E_9000B_stdout_plus_2000B_error", func(t *testing.T) {
+		dir := t.TempDir()
+		code := `
+print("L".repeat(9000));
+throw new Error("ERR_START_" + "E".repeat(1980) + "_ERR_END");
+`
+		res := runCodeExec(ExecRequest{
+			Code:      code,
+			Cwd:       dir,
+			ReadOnly:  true,
+			SessionId: "probe-err-sess",
+		})
+		if res.Error == "" {
+			t.Fatalf("expected runtime error")
+		}
+		formatted := formatExecResult(res)
+		if len(formatted) > maxOutByteLimit {
+			t.Fatalf("probe E exceeded %d bytes: got %d bytes", maxOutByteLimit, len(formatted))
+		}
+		if !strings.Contains(formatted, "ERR_START_") || !strings.Contains(formatted, "_ERR_END") {
+			t.Fatalf("expected full 2,000-byte error message to remain visible")
+		}
+		if !strings.Contains(formatted, "session=probe-err-sess") {
+			t.Fatalf("expected metadata footer to remain visible")
+		}
+		if !res.Truncated || res.OutputId == "" {
+			t.Fatalf("expected stdout to be truncated and cached under outputId, got truncated=%v outputId=%q", res.Truncated, res.OutputId)
+		}
+	})
+
+	t.Run("probe_F_oversized_15000B_utf8_error_cached_and_scoped", func(t *testing.T) {
+		dir := t.TempDir()
+		code := `throw new Error("BOOM_" + "🚀".repeat(4000) + "_TAIL");`
+		res := runCodeExec(ExecRequest{
+			Code:      code,
+			Cwd:       dir,
+			ReadOnly:  true,
+			SessionId: "probe-big-err",
+		})
+		if res.Error == "" {
+			t.Fatalf("expected runtime error")
+		}
+		formatted := formatExecResult(res)
+		if len(formatted) > maxOutByteLimit {
+			t.Fatalf("probe F exceeded %d bytes: got %d bytes", maxOutByteLimit, len(formatted))
+		}
+		if !utf8.ValidString(formatted) {
+			t.Fatalf("probe F produced invalid UTF-8")
+		}
+		if !strings.Contains(formatted, "[error truncated:") {
+			t.Fatalf("expected error truncation notice in output")
+		}
+		if res.errorOutputId == "" {
+			t.Fatalf("expected oversized error to be cached in globalOutputCache")
+		}
+		// Verify session & canonicalRoot scoping of cached error.
+		if _, ok := globalOutputCache.get(res.errorOutputId, "wrong-session", res.resolvedCwd); ok {
+			t.Fatalf("cached error leaked across sessionID")
+		}
+		if _, ok := globalOutputCache.get(res.errorOutputId, "probe-big-err", "/other/root"); ok {
+			t.Fatalf("cached error leaked across canonicalRoot")
+		}
+		cachedErr, ok := globalOutputCache.get(res.errorOutputId, "probe-big-err", res.resolvedCwd)
+		if !ok || !strings.Contains(cachedErr, "_TAIL") {
+			t.Fatalf("expected full cached error to be retrievable in same session/root")
+		}
+	})
+
+	t.Run("probe_G_non_truncated_stdout_10000_with_sessionId_and_inline_pretty_json", func(t *testing.T) {
+		dir := t.TempDir()
+		// 9,990 bytes stdout + maxOutputBytes=10000 + sessionId must not overflow 10,000 bytes.
+		res := runCodeExec(ExecRequest{
+			Code:       `print("N".repeat(9990));`,
+			Cwd:        dir,
+			ReadOnly:   true,
+			MaxOutByte: 10000,
+			SessionId:  "probe-exact-10k-session",
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		formatted := formatExecResult(res)
+		if len(formatted) > maxOutByteLimit {
+			t.Fatalf("probe G (9990B stdout + sessionId) exceeded %d bytes: got %d bytes", maxOutByteLimit, len(formatted))
+		}
+		if !res.Truncated || res.OutputId == "" {
+			t.Fatalf("expected 9990B stdout + sessionId at maxOutputBytes=10000 to truncate cleanly with outputId")
+		}
+
+		// Inline pretty JSON return value with sessionId still compacts before truncating and stays <= 10,000 bytes.
+		prettyItems := make([]map[string]any, 0, 180)
+		for i := range 180 {
+			prettyItems = append(prettyItems, map[string]any{"file": "pkg/f.go", "line": i + 1, "name": "fn"})
+		}
+		prettyBytes, err := json.MarshalIndent(map[string]any{"items": prettyItems}, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(prettyBytes) <= maxOutByteLimit {
+			t.Fatalf("expected test fixture pretty JSON > %d bytes, got %d", maxOutByteLimit, len(prettyBytes))
+		}
+		inlineRes := ExecResult{
+			Result:      string(prettyBytes),
+			SessionId:   "probe-inline-json-session",
+			EditedFiles: []string{"a.go", "b.go"},
+			DurationMs:  15,
+			maxOut:      maxOutByteLimit,
+			resolvedCwd: dir,
+		}
+		cacheTruncatedInlineResult(&inlineRes, inlineRes.SessionId, dir)
+		inlineFormatted := formatExecResult(inlineRes)
+		if len(inlineFormatted) > maxOutByteLimit {
+			t.Fatalf("probe G (inline pretty JSON) exceeded %d bytes: got %d bytes", maxOutByteLimit, len(inlineFormatted))
+		}
+		if strings.Contains(inlineFormatted, "\n  \"items\"") {
+			t.Fatalf("expected pretty-printed JSON return value to compact before truncating")
+		}
+	})
+
+	t.Run("probe_H_cached_output_pagination_intermediate_and_final_9996B_page", func(t *testing.T) {
+		dir := t.TempDir()
+		canonDir, err := resolveCanonicalDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sessionID := "probe-pagination-session"
+		// Build a payload whose remaining tail after an intermediate page is 9,996 bytes.
+		fullPayload := strings.Repeat("A", 12000) + strings.Repeat("Z", 9996)
+		outID := globalOutputCache.put(fullPayload, sessionID, canonDir)
+
+		// 1. Intermediate page at offset 0 with maxOutputBytes=10000 and sessionId.
+		inter := runCodeExec(ExecRequest{
+			Cwd:          dir,
+			ReadOnly:     true,
+			OutputId:     outID,
+			OutputOffset: 0,
+			MaxOutByte:   10000,
+			SessionId:    sessionID,
+		})
+		if inter.Error != "" {
+			t.Fatalf("intermediate page error: %s", inter.Error)
+		}
+		interFormatted := formatExecResult(inter)
+		if len(interFormatted) > maxOutByteLimit {
+			t.Fatalf("probe H intermediate page exceeded %d bytes: got %d bytes", maxOutByteLimit, len(interFormatted))
+		}
+
+		// 2. Final 9,996-byte slice at offset 12000 with maxOutputBytes=10000 and sessionId.
+		var reassembled strings.Builder
+		offset := 12000
+		pages := 0
+		for {
+			pages++
+			if pages > 4 {
+				t.Fatalf("too many pagination steps for 9,996-byte tail")
+			}
+			page := runCodeExec(ExecRequest{
+				Cwd:          dir,
+				ReadOnly:     true,
+				OutputId:     outID,
+				OutputOffset: offset,
+				MaxOutByte:   10000,
+				SessionId:    sessionID,
+			})
+			if page.Error != "" {
+				t.Fatalf("page %d error: %s", pages, page.Error)
+			}
+			pf := formatExecResult(page)
+			if len(pf) > maxOutByteLimit {
+				t.Fatalf("probe H tail page %d exceeded %d bytes: got %d bytes", pages, maxOutByteLimit, len(pf))
+			}
+			reassembled.WriteString(page.Stdout)
+			if !page.Truncated {
+				break
+			}
+			if page.NextOffset <= offset {
+				t.Fatalf("pagination did not advance: nextOffset=%d <= offset=%d", page.NextOffset, offset)
+			}
+			offset = page.NextOffset
+		}
+		if reassembled.String() != fullPayload[12000:] {
+			t.Fatalf("reassembled tail mismatch: got %d bytes, want %d bytes", reassembled.Len(), len(fullPayload[12000:]))
+		}
+	})
+}
+
+func TestUnifiedEnvelopeAssemblerFinalInvariant(t *testing.T) {
+	warnings := make([]string, 50)
+	checks := make([]string, 50)
+	jobs := make([]JobSummary, 20)
+	edited := make([]string, 100)
+	diffs := make([]string, 25)
+	for i := range warnings {
+		warnings[i] = fmt.Sprintf("pkg/file_%02d.go:%d: syntax warning %s", i, i+1, strings.Repeat("w", 80))
+		checks[i] = fmt.Sprintf("go test ./pkg/p%02d (exit 1): %s", i, strings.Repeat("c", 80))
+	}
+	for i := range jobs {
+		jobs[i] = JobSummary{ID: i + 1, Cmd: "long-running-cmd-" + strings.Repeat("j", 40), ElapsedMs: int64(i * 100)}
+	}
+	for i := range edited {
+		edited[i] = fmt.Sprintf("internal/very/long/path/component/file_%03d.go", i)
+	}
+	for i := range diffs {
+		diffs[i] = fmt.Sprintf("--- a/file_%02d.go\n+++ b/file_%02d.go\n@@ -1,5 +1,5 @@\n-%s\n+%s\n",
+			i, i, strings.Repeat("old", 150), strings.Repeat("new", 150))
+	}
+
+	cases := []struct {
+		name string
+		res  ExecResult
+	}{
+		{
+			name: "all_sections_oversized_with_utf8",
+			res: ExecResult{
+				Stdout:               strings.Repeat("日本語テスト", 3000),
+				Result:               strings.Repeat("R", 15000),
+				Diffs:                diffs,
+				SyntaxWarnings:       warnings,
+				FailedChecks:         checks,
+				RunningJobs:          jobs,
+				CompletedBeforeError: []string{"s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10"},
+				RolledBack:           true,
+				DryRun:               true,
+				EditedFiles:          edited,
+				SessionId:            strings.Repeat("sess-", 50),
+				DurationMs:           123456,
+				Error:                strings.Repeat("🔥error ", 2000),
+				maxOut:               maxOutByteLimit,
+			},
+		},
+		{
+			name: "oversized_single_diff_and_stdout",
+			res: ExecResult{
+				Stdout:      strings.Repeat("X", 12000),
+				Diffs:       []string{strings.Repeat("D", 15000)},
+				EditedFiles: []string{"huge.go"},
+				SessionId:   "s1",
+				DurationMs:  9,
+				maxOut:      maxOutByteLimit,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			formatted := formatExecResult(tc.res)
+			if len(formatted) > maxOutByteLimit {
+				t.Fatalf("final invariant violated: len=%d > %d", len(formatted), maxOutByteLimit)
+			}
+			if !utf8.ValidString(formatted) {
+				t.Fatalf("formatted output is not valid UTF-8")
+			}
+			if !strings.HasSuffix(formatted, "]") {
+				t.Fatalf("expected metadata footer at end of formatted output, got tail: %q", formatted[max(0, len(formatted)-80):])
 			}
 		})
 	}
