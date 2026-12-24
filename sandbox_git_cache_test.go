@@ -769,3 +769,71 @@ func TestGlobalGitValidationCacheCommonDirAndAlternatesSymlinkInvalidation(t *te
 		}
 	})
 }
+
+func TestGlobalGitValidationCacheWhitespacePathInvalidation(t *testing.T) {
+	ageFile := func(t *testing.T, p string) {
+		t.Helper()
+		old := time.Now().Add(-15 * time.Second)
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatalf("chtimes %q: %v", p, err)
+		}
+	}
+
+	globalGitValidation.reset()
+	t.Cleanup(globalGitValidation.reset)
+
+	base := t.TempDir()
+	ws := filepath.Join(base, "ws")
+	outside := filepath.Join(base, "outside")
+	mustMkdirAll(t, ws)
+	mustMkdirAll(t, outside)
+
+	realWS, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Set up a valid repo whose .git pointer and commondir both have trailing spaces.
+	gitDir := filepath.Join(realWS, "realgit ")
+	commonDir := filepath.Join(realWS, "common ")
+	mustMkdirAll(t, gitDir)
+	mustMkdirAll(t, filepath.Join(commonDir, "objects"))
+	mustMkdirAll(t, filepath.Join(commonDir, "refs", "heads"))
+
+	dotGit := filepath.Join(realWS, ".git")
+	headPath := filepath.Join(gitDir, "HEAD")
+	commonFile := filepath.Join(gitDir, "commondir")
+	commonCfg := filepath.Join(commonDir, "config")
+
+	mustWriteFile(t, dotGit, "gitdir: ./realgit \n")
+	mustWriteFile(t, headPath, "ref: refs/heads/main\n")
+	mustWriteFile(t, commonFile, "../common \n")
+	mustWriteFile(t, commonCfg, "[core]\n\trepositoryformatversion = 0\n\tbare = false\n")
+
+	for _, p := range []string{dotGit, headPath, commonFile, commonCfg, gitDir, commonDir, filepath.Join(commonDir, "objects"), filepath.Join(commonDir, "refs"), filepath.Join(commonDir, "refs", "heads"), realWS} {
+		ageFile(t, p)
+	}
+
+	s1 := &sandbox{root: realWS, realRoot: realWS, configuredRoot: realWS, ctx: context.Background()}
+	if _, err := s1.getValidatedGitConfigOverrides(realWS); err != nil {
+		t.Fatalf("initial validation failed: %v", err)
+	}
+	_, _, puts, size := globalGitValidation.stats()
+	if puts != 1 || size != 1 {
+		t.Fatalf("expected cache populated (puts=1, size=1), got puts=%d size=%d", puts, size)
+	}
+
+	// Mutate config inside the trailing-space commondir to point core.worktree outside the workspace.
+	mustWriteFile(t, commonCfg, fmt.Sprintf("[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = %q\n", outside))
+
+	s2 := &sandbox{root: realWS, realRoot: realWS, configuredRoot: realWS, ctx: context.Background()}
+	_, err = s2.getValidatedGitConfigOverrides(realWS)
+	if err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+		t.Fatalf("expected escaping worktree error after mutating whitespace commondir config, got: %v", err)
+	}
+	hits, misses, _, size := globalGitValidation.stats()
+	if hits != 0 || misses != 2 || size != 0 {
+		t.Fatalf("expected stale cache evicted (hits=0 misses=2 size=0), got hits=%d misses=%d size=%d", hits, misses, size)
+	}
+}
+

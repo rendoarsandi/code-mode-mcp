@@ -370,7 +370,7 @@ func dirHasGitCommonEntriesOnDisk(dir string) bool {
 }
 
 func resolveGitCommonDirFromBytes(dir string, raw []byte, hasStagedEntries func(commonDir string) bool) (string, bool) {
-	commonRel := strings.TrimSpace(string(raw))
+	commonRel := strings.TrimRight(string(raw), "\r\n")
 	if commonRel == "" || strings.ContainsAny(commonRel, "\x00\n\r") {
 		return "", false
 	}

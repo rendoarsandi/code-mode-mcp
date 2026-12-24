@@ -795,7 +795,7 @@ func TestBareGitCommondirMetadataWritesBlocked(t *testing.T) {
 		mustMkdirAll(t, filepath.Join(ws, "common", "objects"))
 		mustMkdirAll(t, filepath.Join(ws, "common", "refs", "heads"))
 		mustWriteFile(t, filepath.Join(ws, "worktree", "HEAD"), "ref: refs/heads/main\n")
-		mustWriteFile(t, filepath.Join(ws, "worktree", "commondir"), "../common  \r\n")
+		mustWriteFile(t, filepath.Join(ws, "worktree", "commondir"), "../common\r\n")
 
 		for _, target := range []string{"worktree/commondir", "worktree/config.worktree", "common/config", "common/hooks/pre-commit"} {
 			res := execNoShell(ws, fmt.Sprintf(`fs.write(%q, "injected\n")`, target))
