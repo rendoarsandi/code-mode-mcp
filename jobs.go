@@ -527,11 +527,7 @@ func distillCheckOutputScoped(sessionID, canonicalRoot string, code int, stdout,
 	ok := code == 0 && !timedOut
 	outId := ""
 	if len(combined) > 0 && (!ok || len(combined) > 2048) {
-		toCache := combined
-		if len(toCache) > maxCacheBytes {
-			toCache = trimUTF8Prefix(toCache, maxCacheBytes)
-		}
-		outId = globalOutputCache.put(toCache, sessionID, canonicalRoot)
+		outId = globalOutputCache.put(combined, sessionID, canonicalRoot)
 	}
 	return checkResult{
 		OK:         ok,

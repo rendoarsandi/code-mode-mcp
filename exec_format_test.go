@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
+	"unsafe"
 )
 
 func TestMaxOutputBytesReservesFooterBudget(t *testing.T) {
@@ -226,6 +229,117 @@ func TestResultTruncationFooterMaxLenMatchesActual(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestOutputCacheCapsAndClonesOversizedPayloads(t *testing.T) {
+	cache := newOutputCache(4)
+
+	t.Run("ascii_capped_and_detached_with_isolation", func(t *testing.T) {
+		payload := strings.Repeat("A", maxCacheBytes) + strings.Repeat("B", 64*1024)
+		id := cache.put(payload, "sess-1", "/ws/one")
+
+		got, ok := cache.get(id, "sess-1", "/ws/one")
+		if !ok {
+			t.Fatalf("expected cached entry %q to be found", id)
+		}
+		if len(got) != maxCacheBytes {
+			t.Fatalf("cached length = %d, want %d", len(got), maxCacheBytes)
+		}
+		if got != payload[:maxCacheBytes] {
+			t.Fatalf("cached prefix mismatch")
+		}
+		if unsafe.StringData(got) == unsafe.StringData(payload) {
+			t.Fatalf("expected cached string to be cloned and detached from oversized backing array")
+		}
+
+		// Preserve (sessionID, canonicalRoot) isolation.
+		if _, ok := cache.get(id, "sess-other", "/ws/one"); ok {
+			t.Fatalf("expected different sessionID not to access cached entry")
+		}
+		if _, ok := cache.get(id, "sess-1", "/ws/other"); ok {
+			t.Fatalf("expected different canonicalRoot not to access cached entry")
+		}
+	})
+
+	t.Run("multibyte_utf8_boundary_preserved", func(t *testing.T) {
+		// Place a 4-byte rune straddling maxCacheBytes.
+		payload := strings.Repeat("x", maxCacheBytes-1) + "🚀" + strings.Repeat("y", 4096)
+		id := cache.put(payload, "sess-utf8", "/ws/utf8")
+
+		got, ok := cache.get(id, "sess-utf8", "/ws/utf8")
+		if !ok {
+			t.Fatalf("expected cached entry %q to be found", id)
+		}
+		if len(got) != maxCacheBytes-1 {
+			t.Fatalf("cached length = %d, want %d", len(got), maxCacheBytes-1)
+		}
+		if !utf8.ValidString(got) {
+			t.Fatalf("expected cached string to be valid UTF-8")
+		}
+		if unsafe.StringData(got) == unsafe.StringData(payload) {
+			t.Fatalf("expected UTF-8 trimmed cached string to be detached from oversized backing array")
+		}
+	})
+}
+
+func TestCacheTruncatedInlineResultCapsCacheAndPreservesOrigLen(t *testing.T) {
+	dir := t.TempDir()
+	origPayload := strings.Repeat("R", maxCacheBytes-1) + "🚀" + strings.Repeat("Z", 32*1024)
+	origLen := len(origPayload)
+
+	res := ExecResult{
+		Result:      origPayload,
+		DurationMs:  5,
+		maxOut:      defaultMaxOutByte,
+		resolvedCwd: dir,
+	}
+	cacheTruncatedInlineResult(&res, "sess-inline-cap", dir)
+	if res.resultOutputId == "" {
+		t.Fatalf("expected oversized inline result to populate resultOutputId")
+	}
+
+	formatted := formatExecResult(res)
+	wantLenNote := fmt.Sprintf("/%d bytes", origLen)
+	if !strings.Contains(formatted, wantLenNote) {
+		t.Fatalf("expected formatted inline truncation notice to report original length %q, got tail: %q",
+			wantLenNote, formatted[max(0, len(formatted)-300):])
+	}
+
+	cached, ok := globalOutputCache.get(res.resultOutputId, "sess-inline-cap", dir)
+	if !ok {
+		t.Fatalf("expected resultOutputId %q in globalOutputCache", res.resultOutputId)
+	}
+	if len(cached) != maxCacheBytes-1 {
+		t.Fatalf("cached length = %d, want %d", len(cached), maxCacheBytes-1)
+	}
+	if !utf8.ValidString(cached) {
+		t.Fatalf("expected cached inline result to be valid UTF-8")
+	}
+	if unsafe.StringData(cached) == unsafe.StringData(res.renderedResult) {
+		t.Fatalf("expected cached inline result to be detached from renderedResult backing array")
+	}
+
+	// serveCachedOutput should paginate the bounded cached prefix cleanly.
+	cfg := execConfig{
+		sessionID: "sess-inline-cap",
+		maxOut:    defaultMaxOutByte,
+	}
+	page := serveCachedOutput(ExecRequest{
+		OutputId:     res.resultOutputId,
+		OutputOffset: len(cached) - 100,
+	}, cfg, dir, time.Now())
+	if page.Error != "" {
+		t.Fatalf("unexpected serveCachedOutput error: %s", page.Error)
+	}
+	if page.TotalBytes != len(cached) {
+		t.Fatalf("serveCachedOutput TotalBytes = %d, want %d", page.TotalBytes, len(cached))
+	}
+	if page.Truncated {
+		t.Fatalf("expected final slice of cached output not to be truncated")
+	}
+	if len(page.Stdout) != 100 {
+		t.Fatalf("expected 100 bytes in final slice, got %d", len(page.Stdout))
 	}
 }
 

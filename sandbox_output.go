@@ -42,6 +42,9 @@ func generateOutputID() string {
 }
 
 func (c *outputCache) put(full, sessionID, canonicalRoot string) string {
+	if len(full) > maxCacheBytes {
+		full = strings.Clone(trimUTF8Prefix(full, maxCacheBytes))
+	}
 	id := generateOutputID()
 	c.mu.Lock()
 	defer c.mu.Unlock()
