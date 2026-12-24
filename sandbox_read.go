@@ -122,6 +122,28 @@ func (s *sandbox) readOpenFileBoundedInto(f *os.File, info os.FileInfo, dst []by
 	return buf, nil
 }
 
+// readOpenFileUnchargedBounded reads an already-opened file into a pre-sized
+// buffer bounded by maxFileBytes without charging s.ledger read quota.
+func (s *sandbox) readOpenFileUnchargedBounded(f *os.File, info os.FileInfo, maxFileBytes int64) ([]byte, error) {
+	if maxFileBytes <= 0 {
+		maxFileBytes = maxPreBatchSnapshotBytes
+	}
+	size := info.Size()
+	isRegular := info.Mode().IsRegular()
+	if isRegular && size > maxFileBytes {
+		return nil, errFileTooLarge
+	}
+	var dst []byte
+	if isRegular && size > 0 {
+		dst = make([]byte, 0, int(size+1))
+	}
+	buf, _, _, err := s.readBoundedInto(f, size, isRegular, dst, maxFileBytes, false, false, false)
+	if err != nil {
+		return nil, err
+	}
+	return buf, nil
+}
+
 func (s *sandbox) readDiskFileForScanInto(abs string, dst []byte, maxFileBytes int64) ([]byte, int64, bool, error) {
 	buf := dst[:0]
 	f, err := s.openRegularFileRaw(abs)

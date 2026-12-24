@@ -3,12 +3,13 @@ package main
 import (
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 
 	"code-mode-mcp/internal/safepath"
 )
+
+const maxPreBatchSnapshotBytes int64 = maxReadBytesPerExec
 
 type origFileSnap struct {
 	existed bool
@@ -265,11 +266,21 @@ type stagedCommitEntry struct {
 	pre         preBatchFileState
 }
 
+func (s *sandbox) maxPreBatchSnapshotLimit() int64 {
+	if s.preBatchSnapshotMaxBytes > 0 {
+		return s.preBatchSnapshotMaxBytes
+	}
+	return maxPreBatchSnapshotBytes
+}
+
 func (s *sandbox) readPreBatchSnapshot(origAbs, resolvedAbs string, prevCommitted []byte, hasPrevCommitted bool) (existed bool, readable bool, data []byte) {
-	f, _, err := s.openRegularFileReadOnly(resolvedAbs)
+	if s.preBatchDiskReadHook != nil {
+		s.preBatchDiskReadHook(resolvedAbs)
+	}
+	f, info, err := s.openRegularFileReadOnly(resolvedAbs)
 	if err == nil {
 		defer f.Close()
-		buf, rerr := io.ReadAll(f)
+		buf, rerr := s.readOpenFileUnchargedBounded(f, info, s.maxPreBatchSnapshotLimit())
 		if rerr == nil {
 			return true, true, buf
 		}
@@ -411,7 +422,25 @@ func (s *sandbox) commitStaged() error {
 		if !s.committedDataDisabled && s.committedData != nil {
 			prevCommitted, hasPrevCommitted = s.committedData[abs]
 		}
-		existed, readable, preData := s.readPreBatchSnapshot(abs, resolvedAbs, prevCommitted, hasPrevCommitted)
+		wasCommitted := s.committedOnDisk[abs]
+		var (
+			existed  bool
+			readable bool
+			preData  []byte
+		)
+		samePath := resolvedAbs == abs || filepath.Clean(resolvedAbs) == filepath.Clean(abs)
+		inMemoryFresh := samePath && !s.committedDataDisabled && !globalJobs.HasRunningJobs()
+		if inMemoryFresh && hasPrevCommitted {
+			existed, readable, preData = true, true, prevCommitted
+		} else if inMemoryFresh && !wasCommitted && !s.shellExecuted {
+			if orig, ok := s.originals[abs]; ok {
+				existed, readable, preData = orig.existed, true, orig.data
+			} else {
+				existed, readable, preData = s.readPreBatchSnapshot(abs, resolvedAbs, prevCommitted, hasPrevCommitted)
+			}
+		} else {
+			existed, readable, preData = s.readPreBatchSnapshot(abs, resolvedAbs, prevCommitted, hasPrevCommitted)
+		}
 		entries = append(entries, stagedCommitEntry{
 			origAbs:     abs,
 			resolvedAbs: resolvedAbs,
@@ -421,7 +450,7 @@ func (s *sandbox) commitStaged() error {
 				existed:        existed,
 				readable:       readable,
 				data:           preData,
-				wasCommitted:   s.committedOnDisk[abs],
+				wasCommitted:   wasCommitted,
 				hasCommitted:   hasPrevCommitted,
 				committedBytes: prevCommitted,
 			},

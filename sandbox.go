@@ -142,6 +142,8 @@ type sandbox struct {
 	dirCache                   safepath.CanonicalDirCache
 	resolveHook                func()
 	writeResolvedHook          func(resolvedAbs string, data []byte, write func() error) error
+	preBatchDiskReadHook       func(resolvedAbs string)
+	preBatchSnapshotMaxBytes   int64
 	rollbackFailed             bool
 	sessionID                  string
 	session                    *vmSession
