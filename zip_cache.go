@@ -5,10 +5,12 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"code-mode-mcp/internal/safepath"
@@ -18,9 +20,64 @@ const (
 	maxCachedZipArchives    = 8
 	maxZipCentralDirBytes   = 8 * 1024 * 1024
 	maxZipCentralDirEntries = 50_000
-	maxZipVerifyDirBytes    = maxZipCentralDirBytes + 128*1024 + 65557
+	maxZipInitOverheadBytes = 128 * 1024
+	maxZipVerifyDirBytes    = maxZipCentralDirBytes + maxZipInitOverheadBytes + 65557
 	maxCachedZipDirBytes    = 16 * 1024 * 1024
 )
+
+type boundedZipInitReader struct {
+	r          io.ReaderAt
+	active     atomic.Bool
+	maxCDBytes int64
+	maxQuota   int64
+	bytesRead  int64
+	limitErr   error
+}
+
+func newBoundedZipInitReader(r io.ReaderAt, maxCDBytes, maxQuota int64) *boundedZipInitReader {
+	br := &boundedZipInitReader{
+		r:          r,
+		maxCDBytes: maxCDBytes,
+		maxQuota:   maxQuota,
+	}
+	br.active.Store(true)
+	return br
+}
+
+func (b *boundedZipInitReader) disable() {
+	b.active.Store(false)
+}
+
+func (b *boundedZipInitReader) ReadAt(p []byte, off int64) (int, error) {
+	if !b.active.Load() {
+		return b.r.ReadAt(p, off)
+	}
+	if b.limitErr != nil {
+		return 0, b.limitErr
+	}
+	maxAllowed := min(b.maxCDBytes, b.maxQuota)
+	rem := maxAllowed - b.bytesRead
+	if rem < 0 {
+		rem = 0
+	}
+	readBuf := p
+	if int64(len(readBuf)) > rem+1 {
+		readBuf = readBuf[:rem+1]
+	}
+	n, err := b.r.ReadAt(readBuf, off)
+	if n > 0 {
+		b.bytesRead += int64(n)
+		if b.bytesRead > b.maxCDBytes {
+			b.limitErr = fmt.Errorf("zip central directory size (%d bytes read) exceeds limit (%d bytes)", b.bytesRead, maxZipCentralDirBytes)
+			return 0, b.limitErr
+		}
+		if b.bytesRead > b.maxQuota {
+			b.limitErr = readQuotaExceededError()
+			return 0, b.limitErr
+		}
+	}
+	return n, err
+}
 
 func openZipReader(abs string, ledger *execLedger) (*zip.Reader, *os.File, os.FileInfo, int64, int64, error) {
 	return openZipReaderWith(abs, ledger, safepath.OpenRegularFileReadOnly)
@@ -44,24 +101,40 @@ func openZipReaderWith(abs string, ledger *execLedger, openFn func(string) (*os.
 		_ = f.Close()
 		return nil, nil, nil, 0, 0, fmt.Errorf("zip central directory entry count (%d) exceeds limit (%d)", cdEntries, maxZipCentralDirEntries)
 	}
-	if cdSize > ledger.remainingReadBytes() {
+	remQuota := ledger.remainingReadBytes()
+	if cdSize > remQuota {
 		_ = f.Close()
 		return nil, nil, nil, 0, 0, readQuotaExceededError()
 	}
-	if err := ledger.recordReadBytes(cdSize); err != nil {
-		_ = f.Close()
-		return nil, nil, nil, 0, 0, err
+	br := newBoundedZipInitReader(f, maxZipCentralDirBytes+maxZipInitOverheadBytes, remQuota)
+	zr, err := zip.NewReader(br, info.Size())
+	br.disable()
+	bytesRead := br.bytesRead
+	var quotaErr error
+	if bytesRead > 0 {
+		quotaErr = ledger.recordReadBytes(bytesRead)
 	}
-	zr, err := zip.NewReader(f, info.Size())
+	if br.limitErr != nil {
+		_ = f.Close()
+		return nil, nil, nil, 0, 0, br.limitErr
+	}
 	if err != nil {
 		_ = f.Close()
+		if quotaErr != nil {
+			return nil, nil, nil, 0, 0, quotaErr
+		}
 		return nil, nil, nil, 0, 0, err
+	}
+	if quotaErr != nil {
+		_ = f.Close()
+		return nil, nil, nil, 0, 0, quotaErr
 	}
 	if len(zr.File) > maxZipCentralDirEntries {
 		_ = f.Close()
 		return nil, nil, nil, 0, 0, fmt.Errorf("zip central directory entry count (%d) exceeds limit (%d)", len(zr.File), maxZipCentralDirEntries)
 	}
-	return zr, f, info, cdOffset, cdSize, nil
+	accountedBytes := max(bytesRead, cdSize)
+	return zr, f, info, cdOffset, accountedBytes, nil
 }
 
 type cachedZipArchive struct {
@@ -186,7 +259,7 @@ func findZipEOCD(f *os.File, size int64) (cdOffset, cdSize, eocdOffset int64, cd
 	}
 
 	needZip64 := cdSize == uint32Max || cdOffset == uint32Max
-	if needZip64 || (cdEntries == uint16Max && hasZip64Locator(f, eocdOffset)) {
+	if needZip64 || ((cdEntries == uint16Max || cdSize == uint16Max) && hasZip64Locator(f, eocdOffset)) {
 		z64Off, z64Size, z64Entries, z64OK := resolveZip64EOCD(f, size, eocdOffset)
 		if z64OK {
 			cdOffset, cdSize, cdEntries = z64Off, z64Size, z64Entries

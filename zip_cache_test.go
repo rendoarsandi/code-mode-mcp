@@ -145,6 +145,7 @@ func TestFindZipEOCD(t *testing.T) {
 			{"both_sentinel", 0xffff, 0xffffffff, 0xffffffff, 75_000},
 			{"offset_sentinel_only", 10, 0xffffffff, 16, 10},
 			{"size_sentinel_only", 10, 12, 0xffffffff, 10},
+			{"size_16bit_sentinel_only", 10, 12, 0xffff, 10},
 			{"entries_16bit_sentinel_only", 0xffff, 12, 32, 70_000},
 		}
 		for _, tc := range cases {
@@ -170,6 +171,31 @@ func TestFindZipEOCD(t *testing.T) {
 				}
 			})
 		}
+
+		// Valid non-ZIP64 archive with cdSize == 0xffff and NO ZIP64 locator must preserve standard EOCD.
+		t.Run("size_16bit_without_locator_preserves_standard_eocd", func(t *testing.T) {
+			const (
+				cdOffVal  = 16
+				cdSizeVal = 0xffff
+				eocdLen   = 22
+			)
+			raw := make([]byte, cdOffVal+cdSizeVal+eocdLen)
+			eoc := raw[cdOffVal+cdSizeVal:]
+			copy(eoc[0:4], []byte{0x50, 0x4b, 0x05, 0x06})
+			binary.LittleEndian.PutUint16(eoc[10:12], 5)
+			binary.LittleEndian.PutUint32(eoc[12:16], cdSizeVal)
+			binary.LittleEndian.PutUint32(eoc[16:20], cdOffVal)
+
+			f, size := writeTempBytes(t, "non_zip64_ffff_cdsize.zip", raw)
+			cdOff, cdSize, eocdOff, cdEntries, ok := findZipEOCD(f, size)
+			if !ok {
+				t.Fatalf("expected non-ZIP64 archive with cdSize=0xffff and no locator to succeed")
+			}
+			if cdOff != cdOffVal || cdSize != cdSizeVal || eocdOff != cdOffVal+cdSizeVal || cdEntries != 5 {
+				t.Fatalf("got (cdOff=%d, cdSize=%d, eocdOff=%d, cdEntries=%d), want (%d, %d, %d, 5)",
+					cdOff, cdSize, eocdOff, cdEntries, cdOffVal, cdSizeVal, cdOffVal+cdSizeVal)
+			}
+		})
 	})
 
 	t.Run("invalid_and_oob_cases", func(t *testing.T) {
@@ -429,5 +455,71 @@ func TestZipArchiveCacheCDByteBudgetAndVerifiable(t *testing.T) {
 	}
 	if m2 != m1 {
 		t.Fatalf("expected verifyDisk cache hit without re-parsing for accepted ~2.75 MiB CD archive")
+	}
+}
+
+func TestZipArchiveCacheForgedEOCDUsesActualBytesAndEvicts(t *testing.T) {
+	ws := t.TempDir()
+	// Create 3 archives each with ~60 KiB real CD, then forge EOCD cdSize=46 on each.
+	paths := make([]string, 3)
+	for i := range paths {
+		paths[i] = filepath.Join(ws, fmt.Sprintf("forged_cd_%d.zip", i))
+		makeCommentedZip(t, paths[i], 3, 20*1024)
+		raw, err := os.ReadFile(paths[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		eocdOff := len(raw) - 22
+		binary.LittleEndian.PutUint32(raw[eocdOff+12:eocdOff+16], 46)
+		if err := os.WriteFile(paths[i], raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cache := newZipArchiveCache(maxCachedZipArchives)
+	defer cache.closeAll()
+	// Budget 200 KiB: fits 2 archives (~83 KiB actual init bytes each, including baseOffset probe),
+	// must evict LRU on the 3rd even though EOCD claims 46B.
+	cache.maxCDBytes = 200 * 1024
+
+	a0, err := cache.get(paths[0], true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f0 := a0.file
+	if a0.cdSize < 60*1024 {
+		t.Fatalf("expected cached archive to record actual init bytes >= 60 KiB (not forged 46), got %d", a0.cdSize)
+	}
+	if !a0.cdVerifiable {
+		t.Fatalf("expected forged-cdSize archive within verify bounds to remain cdVerifiable=true")
+	}
+
+	a1, err := cache.get(paths[1], true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f1 := a1.file
+	if len(cache.entries) != 2 || cache.totalCDBytes != a0.cdSize+a1.cdSize {
+		t.Fatalf("expected 2 entries and totalCDBytes=%d, got len=%d total=%d", a0.cdSize+a1.cdSize, len(cache.entries), cache.totalCDBytes)
+	}
+
+	a2, err := cache.get(paths[2], true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cache.entries) != 2 {
+		t.Fatalf("expected byte budget eviction to keep 2 entries, got %d", len(cache.entries))
+	}
+	if cache.totalCDBytes > cache.maxCDBytes {
+		t.Fatalf("totalCDBytes=%d exceeds maxCDBytes=%d", cache.totalCDBytes, cache.maxCDBytes)
+	}
+	if _, err := f0.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("expected LRU-evicted f0 to be closed, got %v", err)
+	}
+	if _, err := f1.Stat(); err != nil {
+		t.Fatalf("expected f1 to remain open, got %v", err)
+	}
+	if a2.cdSize < 60*1024 {
+		t.Fatalf("expected a2 actual bytes >= 60 KiB, got %d", a2.cdSize)
 	}
 }
