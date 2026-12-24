@@ -1584,3 +1584,69 @@ export function afterClose() {
 	})
 }
 
+func TestExtractSymbolsInto_MatchesUnpooledAndReusesScratch(t *testing.T) {
+	scratch := make([]symbolInfo, 0, 128)
+
+	// 1. Go scan + bytes
+	goSrc := "package p\n\ntype S struct{}\n\nfunc (s *S) Run() {\n\treturn\n}\n"
+	wantGo, wantOK := extractGoSymbolsScan(goSrc)
+	gotGo, gotOK := extractGoSymbolsScanInto(goSrc, scratch)
+	if !wantOK || !gotOK || !reflect.DeepEqual(gotGo, wantGo) {
+		t.Fatalf("extractGoSymbolsScanInto mismatch: ok=%v/%v got=%+v want=%+v", gotOK, wantOK, gotGo, wantGo)
+	}
+	if cap(gotGo) != 128 {
+		t.Fatalf("expected extractGoSymbolsScanInto to reuse scratch cap 128, got %d", cap(gotGo))
+	}
+
+	gotBytes, bytesOK := extractGoSymbolsFromBytesInto("p.go", []byte(goSrc), scratch)
+	if !bytesOK || !reflect.DeepEqual(gotBytes, wantGo) || cap(gotBytes) != 128 {
+		t.Fatalf("extractGoSymbolsFromBytesInto mismatch: ok=%v cap=%d got=%+v", bytesOK, cap(gotBytes), gotBytes)
+	}
+	clear(gotBytes)
+
+	// Failure path clears partially written elements in scratch.
+	badGo := "package p\nfunc Good() {}\nfunc Broken( {\n"
+	if res, ok := extractGoSymbolsScanInto(badGo, scratch); ok || res != nil {
+		t.Fatalf("expected malformed Go to fail, got ok=%v res=%+v", ok, res)
+	}
+	for i, s := range scratch[:cap(scratch)] {
+		if s.Name != "" || s.Kind != "" || s.Receiver != "" || s.Signature != "" {
+			t.Fatalf("scratch[%d] retained stale header after failed Go scan: %+v", i, s)
+		}
+	}
+
+	// 2. Brace (TypeScript)
+	tsSrc := buildTSClassSource(10)
+	tsLines := strings.Split(tsSrc, "\n")
+	wantTS := extractSymbolsWithText("svc.ts", "", tsLines)
+	gotTS := extractSymbolsWithTextInto("svc.ts", "", tsLines, scratch)
+	if !reflect.DeepEqual(gotTS, wantTS) || cap(gotTS) != 128 {
+		t.Fatalf("extractSymbolsWithTextInto TS mismatch: cap=%d len=%d/%d", cap(gotTS), len(gotTS), len(wantTS))
+	}
+
+	// 3. Python
+	pyLines := []string{"class Worker:", "    def run(self):", "        return 1"}
+	wantPy := extractSymbolsFromLinesNonAST("w.py", ".py", pyLines)
+	gotPy := extractSymbolsFromLinesNonASTInto("w.py", ".py", pyLines, scratch)
+	if !reflect.DeepEqual(gotPy, wantPy) || cap(gotPy) != 128 {
+		t.Fatalf("extractSymbolsFromLinesNonASTInto Python mismatch: cap=%d got=%+v want=%+v", cap(gotPy), gotPy, wantPy)
+	}
+}
+
+func BenchmarkExtractSymbols_TS200Files_Scratch(b *testing.B) {
+	src := buildTSClassSource(60) // ~1023 lines
+	files := make([][]string, 200)
+	for i := range files {
+		files[i] = strings.Split(src, "\n")
+	}
+	var scratch []symbolInfo
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for j, lines := range files {
+			scratch = extractSymbolsWithTextInto(fmt.Sprintf("src/service_%d.ts", j), "", lines, scratch)
+			clear(scratch)
+		}
+	}
+}
+

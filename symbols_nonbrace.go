@@ -3,7 +3,14 @@ package main
 import "strings"
 
 func extractSmaliSymbols(lines []string) []symbolInfo {
+	return extractSmaliSymbolsInto(lines, nil)
+}
+
+func extractSmaliSymbolsInto(lines []string, dst []symbolInfo) []symbolInfo {
 	var out []symbolInfo
+	if cap(dst) > 0 {
+		out = dst[:0]
+	}
 	for i := 0; i < len(lines); i++ {
 		trimmed := strings.TrimSpace(lines[i])
 		if !strings.HasPrefix(trimmed, ".method ") && !strings.HasPrefix(trimmed, ".method\t") {
@@ -143,7 +150,14 @@ func matchPythonDecl(rest string) (name, kind string, ok bool) {
 }
 
 func extractPythonSymbols(lines []string) []symbolInfo {
+	return extractPythonSymbolsInto(lines, nil)
+}
+
+func extractPythonSymbolsInto(lines []string, dst []symbolInfo) []symbolInfo {
 	var out []symbolInfo
+	if cap(dst) > 0 {
+		out = dst[:0]
+	}
 	var stackBuf [16]pyOpenSym
 	stack := stackBuf[:0]
 	lastNonBlank := -1

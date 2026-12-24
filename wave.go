@@ -8,11 +8,15 @@ import (
 )
 
 const (
-	maxWaveWorkers          = 8
-	maxRetainedScratchBytes = 256 * 1024
+	maxWaveWorkers           = 8
+	maxRetainedScratchBytes  = 256 * 1024
+	maxRetainedSymbolScratch = 256
 )
 
-var scanScratchPool sync.Pool
+var (
+	scanScratchPool   sync.Pool
+	symbolScratchPool sync.Pool
+)
 
 func getScanScratch() *[]byte {
 	if p, ok := scanScratchPool.Get().(*[]byte); ok {
@@ -33,6 +37,31 @@ func putScanScratch(p *[]byte) {
 	}
 	*p = b[:0]
 	scanScratchPool.Put(p)
+}
+
+func getSymbolScratch() *[]symbolInfo {
+	if p, ok := symbolScratchPool.Get().(*[]symbolInfo); ok {
+		*p = (*p)[:0]
+		return p
+	}
+	return new([]symbolInfo)
+}
+
+func putSymbolScratch(p *[]symbolInfo) {
+	if p == nil {
+		return
+	}
+	s := *p
+	if cap(s) == 0 || cap(s) > maxRetainedSymbolScratch {
+		if cap(s) > 0 {
+			clear(s[:cap(s)])
+		}
+		*p = nil
+		return
+	}
+	clear(s[:cap(s)])
+	*p = s[:0]
+	symbolScratchPool.Put(p)
 }
 
 type waveWork struct {
@@ -275,11 +304,41 @@ func runParallelScanUntil(
 	}, onWaveComplete)
 }
 
+// runParallelScanWithSymbols extends runParallelScan with a worker-local
+// pooled []symbolInfo scratch slice (capped at maxRetainedSymbolScratch and
+// cleared via clear() before reuse/return so stale string headers never retain
+// old file buffers).
+func runParallelScanWithSymbols(
+	ctx context.Context,
+	n, maxCount int,
+	fn func(idx int, scratch []byte, symScratch []symbolInfo) (count int, nextScratch []byte, nextSymScratch []symbolInfo, stopErr error),
+) error {
+	target := 0
+	if maxCount > 0 {
+		target = maxCount + 1
+	}
+	return runParallelScanWithScratch(ctx, n, target, true, fn, nil)
+}
+
 func runParallelScanCore(
 	ctx context.Context,
 	n int,
 	target int,
 	fn func(idx int, scratch []byte) (count int, nextScratch []byte, stopErr error),
+	onWaveComplete func(start, end int) bool,
+) error {
+	return runParallelScanWithScratch(ctx, n, target, false, func(idx int, scratch []byte, _ []symbolInfo) (int, []byte, []symbolInfo, error) {
+		count, nextScratch, err := fn(idx, scratch)
+		return count, nextScratch, nil, err
+	}, onWaveComplete)
+}
+
+func runParallelScanWithScratch(
+	ctx context.Context,
+	n int,
+	target int,
+	useSymbols bool,
+	fn func(idx int, scratch []byte, symScratch []symbolInfo) (count int, nextScratch []byte, nextSymScratch []symbolInfo, stopErr error),
 	onWaveComplete func(start, end int) bool,
 ) error {
 	if n <= 0 {
@@ -303,11 +362,20 @@ func runParallelScanCore(
 	}
 
 	var scratches [maxWaveWorkers]*[]byte
+	var symScratches [maxWaveWorkers]*[]symbolInfo
 	defer func() {
 		for i := range scratches {
 			if scratches[i] != nil {
 				putScanScratch(scratches[i])
 				scratches[i] = nil
+			}
+		}
+		if useSymbols {
+			for i := range symScratches {
+				if symScratches[i] != nil {
+					putSymbolScratch(symScratches[i])
+					symScratches[i] = nil
+				}
 			}
 		}
 	}()
@@ -321,11 +389,34 @@ func runParallelScanCore(
 			sp = getScanScratch()
 			scratches[w] = sp
 		}
-		count, nextScratch, err := fn(idx, (*sp)[:0])
+		var symIn []symbolInfo
+		var symPtr *[]symbolInfo
+		if useSymbols {
+			symPtr = symScratches[w]
+			if symPtr == nil {
+				symPtr = getSymbolScratch()
+				symScratches[w] = symPtr
+			}
+			symIn = (*symPtr)[:0]
+		}
+		count, nextScratch, nextSymScratch, err := fn(idx, (*sp)[:0], symIn)
 		if cap(nextScratch) <= maxRetainedScratchBytes {
 			*sp = nextScratch[:0]
 		} else {
 			*sp = nil
+		}
+		if useSymbols {
+			if cap(nextSymScratch) > 0 {
+				clear(nextSymScratch)
+				if cap(nextSymScratch) <= maxRetainedSymbolScratch {
+					*symPtr = nextSymScratch[:0]
+				} else {
+					*symPtr = nil
+				}
+			} else if len(*symPtr) > 0 {
+				clear(*symPtr)
+				*symPtr = (*symPtr)[:0]
+			}
 		}
 		if err != nil {
 			recordStopErr(err)

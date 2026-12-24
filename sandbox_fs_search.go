@@ -9,6 +9,8 @@ import (
 	"github.com/dop251/goja"
 )
 
+const lazySeenMapThreshold = 8
+
 type callerEntry struct {
 	File      string   `json:"file"`
 	Caller    string   `json:"caller"`
@@ -206,7 +208,7 @@ func fsGrepFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 		endLine   int
 	}
 	perFile := make([][]*grepFnEntry, len(entries))
-	if _, err := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
+	if _, err := sb.scanEntriesParallelWithSymbols(entries, opts.maxCount, func(idx int, rel string, data []byte, symScratch []symbolInfo) (int, []symbolInfo) {
 		var lineCount int
 		var initialized bool
 		var zeroCopySyms bool
@@ -219,8 +221,9 @@ func fsGrepFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 				var syms []symbolInfo
 				isGo := strings.EqualFold(filepath.Ext(rel), ".go")
 				if isGo {
-					if goSyms, ok := extractGoSymbolsFromBytes(rel, data); ok {
+					if goSyms, ok := extractGoSymbolsFromBytesInto(rel, data, symScratch); ok {
 						syms = goSyms
+						symScratch = goSyms
 						lineCount = bytes.Count(data, newlineByteSlice) + 1
 						zeroCopySyms = true
 					}
@@ -230,18 +233,34 @@ func fsGrepFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 					lines := strings.Split(text, "\n")
 					lineCount = len(lines)
 					if isGo {
-						syms = extractSymbolsFromLinesNonAST(rel, ".go", lines)
+						syms = extractSymbolsFromLinesNonASTInto(rel, ".go", lines, symScratch)
 					} else {
-						syms = extractSymbolsWithText(rel, text, lines)
+						syms = extractSymbolsWithTextInto(rel, text, lines, symScratch)
 					}
+					symScratch = syms
 				}
 				cursor = newSymbolCursor(syms)
 				local = make([]*grepFnEntry, 0, 4)
-				seen = make(map[grepFnKey]*grepFnEntry)
 			}
 			fn := cursor.atMetaLineCount(rel, lineCount, lineNum, opts.maxLines)
 			key := grepFnKey{startLine: fn.StartLine, endLine: fn.EndLine}
-			if existing, ok := seen[key]; ok {
+			var existing *grepFnEntry
+			if n := len(local); n > 0 {
+				if last := local[n-1]; last.StartLine == fn.StartLine && last.EndLine == fn.EndLine {
+					existing = last
+				} else if seen != nil {
+					existing = seen[key]
+				} else {
+					for i := n - 2; i >= 0; i-- {
+						cand := local[i]
+						if cand.StartLine == fn.StartLine && cand.EndLine == fn.EndLine {
+							existing = cand
+							break
+						}
+					}
+				}
+			}
+			if existing != nil {
 				existing.HitLines = append(existing.HitLines, lineNum)
 				return true
 			}
@@ -262,6 +281,8 @@ func fsGrepFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 					storedSignature = strings.Clone(storedSignature)
 				}
 			}
+			hitLines := make([]int, 1, 4)
+			hitLines[0] = lineNum
 			entry := &grepFnEntry{
 				Found:     fn.Found,
 				File:      fn.File,
@@ -270,16 +291,23 @@ func fsGrepFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 				Signature: storedSignature,
 				StartLine: fn.StartLine,
 				EndLine:   fn.EndLine,
-				HitLines:  []int{lineNum},
+				HitLines:  hitLines,
 				Truncated: fn.Truncated,
 				fileIdx:   idx,
 			}
-			seen[key] = entry
 			local = append(local, entry)
+			if seen != nil {
+				seen[key] = entry
+			} else if len(local) > lazySeenMapThreshold {
+				seen = make(map[grepFnKey]*grepFnEntry, len(local)*2)
+				for _, e := range local {
+					seen[grepFnKey{startLine: e.StartLine, endLine: e.EndLine}] = e
+				}
+			}
 			return true
 		})
 		perFile[idx] = local
-		return len(local)
+		return len(local), symScratch
 	}); err != nil {
 		panic(vm.NewGoError(err))
 	}
@@ -319,20 +347,20 @@ func fsFindSymbol(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Va
 	}
 
 	perFile := make([][]symHit, len(entries))
-	if _, err := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
+	if _, err := sb.scanEntriesParallelWithSymbols(entries, opts.maxCount, func(idx int, rel string, data []byte, symScratch []symbolInfo) (int, []symbolInfo) {
 		if !bytes.Contains(data, baseBytes) {
-			return 0
+			return 0, symScratch
 		}
 		ext := strings.ToLower(filepath.Ext(rel))
 		if ext == ".go" {
 			if !mayDeclareGoSymbol(data, baseBytes) {
-				return 0
+				return 0, symScratch
 			}
 		} else if !mayDeclareNonGoSymbol(ext, data, baseBytes) {
-			return 0
+			return 0, symScratch
 		}
 		text := string(data)
-		syms := extractSymbols(rel, text)
+		syms := extractSymbolsInto(rel, text, symScratch)
 		var lines []string
 		var local []symHit
 		for _, sym := range syms {
@@ -362,7 +390,7 @@ func fsFindSymbol(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Va
 			}
 		}
 		perFile[idx] = local
-		return len(local)
+		return len(local), syms
 	}); err != nil {
 		panic(vm.NewGoError(err))
 	}
@@ -395,7 +423,7 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 		endLine   int
 	}
 	perFile := make([][]*callerEntry, len(entries))
-	if _, err := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
+	if _, err := sb.scanEntriesParallelWithSymbols(entries, opts.maxCount, func(idx int, rel string, data []byte, symScratch []symbolInfo) (int, []symbolInfo) {
 		var lines []string
 		var lineCount int
 		var initialized bool
@@ -411,8 +439,9 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 				var syms []symbolInfo
 				isGo := strings.EqualFold(filepath.Ext(rel), ".go")
 				if isGo {
-					if goSyms, ok := extractGoSymbolsFromBytes(rel, data); ok {
+					if goSyms, ok := extractGoSymbolsFromBytesInto(rel, data, symScratch); ok {
 						syms = goSyms
+						symScratch = goSyms
 						lineCount = bytes.Count(data, newlineByteSlice) + 1
 						zeroCopySyms = true
 					}
@@ -422,10 +451,11 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 					lines = strings.Split(text, "\n")
 					lineCount = len(lines)
 					if isGo {
-						syms = extractSymbolsFromLinesNonAST(rel, ".go", lines)
+						syms = extractSymbolsFromLinesNonASTInto(rel, ".go", lines, symScratch)
 					} else {
-						syms = extractSymbolsWithText(rel, text, lines)
+						syms = extractSymbolsWithTextInto(rel, text, lines, symScratch)
 					}
+					symScratch = syms
 				}
 				cursor = newSymbolCursor(syms)
 				for _, s := range syms {
@@ -437,7 +467,6 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 					}
 				}
 				local = make([]*callerEntry, 0, 4)
-				seen = make(map[callerKey]*callerEntry)
 			}
 			if defLines[lineNum] {
 				return true
@@ -452,8 +481,23 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 			if !fn.Found || callerName == "" {
 				callerName = "<top-level>"
 			}
-			key := callerKey{caller: callerName, startLine: fn.StartLine, endLine: fn.EndLine}
-			if existing, ok := seen[key]; ok {
+			var existing *callerEntry
+			if n := len(local); n > 0 {
+				if last := local[n-1]; last.StartLine == fn.StartLine && last.EndLine == fn.EndLine && last.Caller == callerName {
+					existing = last
+				} else if seen != nil {
+					existing = seen[callerKey{caller: callerName, startLine: fn.StartLine, endLine: fn.EndLine}]
+				} else {
+					for i := n - 2; i >= 0; i-- {
+						cand := local[i]
+						if cand.StartLine == fn.StartLine && cand.EndLine == fn.EndLine && cand.Caller == callerName {
+							existing = cand
+							break
+						}
+					}
+				}
+			}
+			if existing != nil {
 				existing.HitLines = append(existing.HitLines, lineNum)
 				if len(existing.Snippets) < 3 {
 					if zeroCopySyms {
@@ -483,22 +527,33 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 			} else {
 				snippet = formatCallerSnippet(lines[lineNum-1])
 			}
+			hitLines := make([]int, 1, 4)
+			hitLines[0] = lineNum
+			snippets := make([]string, 1, 3)
+			snippets[0] = snippet
 			entry := &callerEntry{
 				File:      rel,
 				Caller:    storedCaller,
 				Receiver:  storedReceiver,
 				StartLine: fn.StartLine,
 				EndLine:   fn.EndLine,
-				HitLines:  []int{lineNum},
-				Snippets:  []string{snippet},
+				HitLines:  hitLines,
+				Snippets:  snippets,
 				fileIdx:   idx,
 			}
-			seen[key] = entry
 			local = append(local, entry)
+			if seen != nil {
+				seen[callerKey{caller: storedCaller, startLine: fn.StartLine, endLine: fn.EndLine}] = entry
+			} else if len(local) > lazySeenMapThreshold {
+				seen = make(map[callerKey]*callerEntry, len(local)*2)
+				for _, e := range local {
+					seen[callerKey{caller: e.Caller, startLine: e.StartLine, endLine: e.EndLine}] = e
+				}
+			}
 			return true
 		})
 		perFile[idx] = local
-		return len(local)
+		return len(local), symScratch
 	}); err != nil {
 		panic(vm.NewGoError(err))
 	}

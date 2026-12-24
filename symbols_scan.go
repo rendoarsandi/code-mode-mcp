@@ -40,8 +40,8 @@ func symbolSliceCapHint(lineCount, linesPerSym int) int {
 	if hint < 8 {
 		return 8
 	}
-	if hint > 256 {
-		return 256
+	if hint > 64 {
+		return 64
 	}
 	return hint
 }
@@ -114,7 +114,14 @@ func advancePendingBraceSyms(
 }
 
 func extractBraceSymbols(ext string, lines []string) []symbolInfo {
+	return extractBraceSymbolsInto(ext, lines, nil)
+}
+
+func extractBraceSymbolsInto(ext string, lines []string, dst []symbolInfo) []symbolInfo {
 	if len(lines) == 0 {
+		if cap(dst) > 0 {
+			return dst[:0]
+		}
 		return nil
 	}
 	isJS := isJSOrTSExt(ext)
@@ -125,6 +132,9 @@ func extractBraceSymbols(ext string, lines []string) []symbolInfo {
 	ring.init(lines, isGo, isJS)
 
 	var out []symbolInfo
+	if cap(dst) > 0 {
+		out = dst[:0]
+	}
 	var braceStackBuf [32]openBraceSym
 	braceStack := braceStackBuf[:0]
 	var pendingBuf [8]pendingBraceSym
@@ -244,48 +254,70 @@ func supportsSymbolExtraction(rel string) bool {
 // tryExtractGoSymbols attempts Go symbol extraction when ext is ".go",
 // falling back to joining lines only when text is empty.
 func tryExtractGoSymbols(rel, ext, text string, lines []string) ([]symbolInfo, bool) {
+	return tryExtractGoSymbolsInto(rel, ext, text, lines, nil)
+}
+
+func tryExtractGoSymbolsInto(rel, ext, text string, lines []string, dst []symbolInfo) ([]symbolInfo, bool) {
 	if ext != ".go" {
 		return nil, false
 	}
 	if text == "" && len(lines) > 0 {
 		text = strings.Join(lines, "\n")
 	}
-	return extractGoSymbols(rel, text)
+	return extractGoSymbolsInto(rel, text, dst)
 }
 
 func extractSymbolsFromLinesNonAST(rel, ext string, lines []string) []symbolInfo {
+	return extractSymbolsFromLinesNonASTInto(rel, ext, lines, nil)
+}
+
+func extractSymbolsFromLinesNonASTInto(rel, ext string, lines []string, dst []symbolInfo) []symbolInfo {
 	if ext == ".smali" {
-		return extractSmaliSymbols(lines)
+		return extractSmaliSymbolsInto(lines, dst)
 	}
 	if ext == ".py" || ext == ".pyi" {
-		return extractPythonSymbols(lines)
+		return extractPythonSymbolsInto(lines, dst)
 	}
 	if !supportsSymbolExtraction(rel) {
+		if cap(dst) > 0 {
+			return dst[:0]
+		}
 		return nil
 	}
-	return extractBraceSymbols(ext, lines)
+	return extractBraceSymbolsInto(ext, lines, dst)
 }
 
 // extractSymbols returns all top-level and nested symbol declarations with 1-based line ranges,
 // skipping matches inside multi-line block comments and template/raw strings.
 func extractSymbols(rel, text string) []symbolInfo {
+	return extractSymbolsInto(rel, text, nil)
+}
+
+func extractSymbolsInto(rel, text string, dst []symbolInfo) []symbolInfo {
 	if !supportsSymbolExtraction(rel) {
+		if cap(dst) > 0 {
+			return dst[:0]
+		}
 		return nil
 	}
 	ext := strings.ToLower(filepath.Ext(rel))
-	if syms, ok := tryExtractGoSymbols(rel, ext, text, nil); ok {
+	if syms, ok := tryExtractGoSymbolsInto(rel, ext, text, nil, dst); ok {
 		return syms
 	}
 	lines := strings.Split(text, "\n")
-	return extractSymbolsFromLinesNonAST(rel, ext, lines)
+	return extractSymbolsFromLinesNonASTInto(rel, ext, lines, dst)
 }
 
 func extractSymbolsWithText(rel, text string, lines []string) []symbolInfo {
+	return extractSymbolsWithTextInto(rel, text, lines, nil)
+}
+
+func extractSymbolsWithTextInto(rel, text string, lines []string, dst []symbolInfo) []symbolInfo {
 	ext := strings.ToLower(filepath.Ext(rel))
-	if syms, ok := tryExtractGoSymbols(rel, ext, text, lines); ok {
+	if syms, ok := tryExtractGoSymbolsInto(rel, ext, text, lines, dst); ok {
 		return syms
 	}
-	return extractSymbolsFromLinesNonAST(rel, ext, lines)
+	return extractSymbolsFromLinesNonASTInto(rel, ext, lines, dst)
 }
 
 // matchSmaliDeclLine checks whether line is a Smali .method declaration whose
