@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"code-mode-mcp/internal/safepath"
 )
@@ -21,6 +22,36 @@ const (
 	maxGitMetadataEntries       = 131072
 	gitMetadataReadDirBatchSize = 256
 )
+
+type gitEntryCounter struct {
+	seq    *int
+	shared *atomic.Int64
+}
+
+func (c gitEntryCounter) active() bool {
+	return c.shared != nil || c.seq != nil
+}
+
+func (c gitEntryCounter) load() int {
+	if c.shared != nil {
+		return int(c.shared.Load())
+	}
+	if c.seq != nil {
+		return *c.seq
+	}
+	return 0
+}
+
+func (c gitEntryCounter) add(delta int) int {
+	if c.shared != nil {
+		return int(c.shared.Add(int64(delta)))
+	}
+	if c.seq != nil {
+		*c.seq += delta
+		return *c.seq
+	}
+	return 0
+}
 
 var gitMetadataEntryNames = []string{
 	"HEAD", "index", "packed-refs", "FETCH_HEAD", "ORIG_HEAD",
@@ -37,6 +68,10 @@ func isGitLooseObjectFanoutDir(name string) bool {
 }
 
 func walkDirEntriesUnsorted(ctx context.Context, dirPath, label string, visitedEntries *int, maxEntries int, fn func(fs.DirEntry) error) error {
+	return walkDirEntriesUnsortedWithCounter(ctx, dirPath, label, gitEntryCounter{seq: visitedEntries}, maxEntries, fn)
+}
+
+func walkDirEntriesUnsortedWithCounter(ctx context.Context, dirPath, label string, counter gitEntryCounter, maxEntries int, fn func(fs.DirEntry) error) error {
 	f, err := os.Open(dirPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -54,8 +89,8 @@ func walkDirEntriesUnsorted(ctx context.Context, dirPath, label string, visitedE
 			}
 		}
 		batchSize := gitMetadataReadDirBatchSize
-		if visitedEntries != nil && maxEntries > 0 {
-			remaining := maxEntries - *visitedEntries
+		if counter.active() && maxEntries > 0 {
+			remaining := maxEntries - counter.load()
 			if remaining < 0 {
 				return fmt.Errorf("%s entry count exceeds limit (%d) at %q", label, maxEntries, dirPath)
 			}
@@ -82,7 +117,7 @@ func walkDirEntriesUnsorted(ctx context.Context, dirPath, label string, visitedE
 		if maxEntries > 0 && seenInDir > maxEntries {
 			return fmt.Errorf("%s entry count exceeds limit (%d) at %q", label, maxEntries, dirPath)
 		}
-		if visitedEntries != nil && maxEntries > 0 && *visitedEntries+len(entries) > maxEntries {
+		if counter.active() && maxEntries > 0 && counter.load()+len(entries) > maxEntries {
 			return fmt.Errorf("%s entry count exceeds limit (%d) at %q", label, maxEntries, dirPath)
 		}
 		for _, entry := range entries {
@@ -97,7 +132,14 @@ func walkDirEntriesUnsorted(ctx context.Context, dirPath, label string, visitedE
 }
 
 func walkGitDirContainment(ctx context.Context, dirPath, boundary, label string, nextDepth, maxDepth int, visitedEntries *int, maxEntries int, visitedDirs map[string]bool, fp *gitValidationFingerprint) error {
+	return walkGitDirContainmentWithState(ctx, dirPath, boundary, label, nextDepth, maxDepth, gitEntryCounter{seq: visitedEntries}, maxEntries, nil, visitedDirs, fp)
+}
+
+func walkGitDirContainmentWithState(ctx context.Context, dirPath, boundary, label string, nextDepth, maxDepth int, counter gitEntryCounter, maxEntries int, baseVisitedDirs, visitedDirs map[string]bool, fp *gitValidationFingerprint) error {
 	cleanDir := filepath.Clean(dirPath)
+	if baseVisitedDirs != nil && baseVisitedDirs[cleanDir] {
+		return nil
+	}
 	if visitedDirs != nil {
 		if visitedDirs[cleanDir] {
 			return nil
@@ -110,13 +152,17 @@ func walkGitDirContainment(ctx context.Context, dirPath, boundary, label string,
 	if fp != nil {
 		fp.recordLstat(cleanDir)
 	}
-	return scanGitContainmentDirEntries(ctx, cleanDir, label, visitedEntries, maxEntries, func(name string, knownType fs.FileMode) error {
+	return scanGitContainmentDirEntriesWithCounter(ctx, cleanDir, label, counter, maxEntries, func(name string, knownType fs.FileMode) error {
 		child := filepath.Join(cleanDir, name)
-		return validateGitPathContainmentWithType(ctx, child, knownType, boundary, label, nextDepth, maxDepth, visitedEntries, maxEntries, visitedDirs, fp)
+		return validateGitPathContainmentWithState(ctx, child, knownType, boundary, label, nextDepth, maxDepth, counter, maxEntries, baseVisitedDirs, visitedDirs, fp)
 	})
 }
 
 func validateGitPathContainmentWithType(ctx context.Context, targetPath string, knownType fs.FileMode, boundary, label string, depth, maxDepth int, visitedEntries *int, maxEntries int, visitedDirs map[string]bool, fp *gitValidationFingerprint) error {
+	return validateGitPathContainmentWithState(ctx, targetPath, knownType, boundary, label, depth, maxDepth, gitEntryCounter{seq: visitedEntries}, maxEntries, nil, visitedDirs, fp)
+}
+
+func validateGitPathContainmentWithState(ctx context.Context, targetPath string, knownType fs.FileMode, boundary, label string, depth, maxDepth int, counter gitEntryCounter, maxEntries int, baseVisitedDirs, visitedDirs map[string]bool, fp *gitValidationFingerprint) error {
 	if boundary == "" {
 		return nil
 	}
@@ -125,9 +171,9 @@ func validateGitPathContainmentWithType(ctx context.Context, targetPath string, 
 			return err
 		}
 	}
-	if visitedEntries != nil {
-		*visitedEntries++
-		if maxEntries > 0 && *visitedEntries > maxEntries {
+	if counter.active() {
+		total := counter.add(1)
+		if maxEntries > 0 && total > maxEntries {
 			return fmt.Errorf("%s entry count exceeds limit (%d) at %q", label, maxEntries, targetPath)
 		}
 	}
@@ -169,7 +215,7 @@ func validateGitPathContainmentWithType(ctx context.Context, targetPath string, 
 			return fmt.Errorf("failed to stat %s target %q: %w", label, resolved, serr)
 		}
 		if targetInfo.IsDir() {
-			return walkGitDirContainment(ctx, resolved, boundary, label, depth+1, maxDepth, visitedEntries, maxEntries, visitedDirs, fp)
+			return walkGitDirContainmentWithState(ctx, resolved, boundary, label, depth+1, maxDepth, counter, maxEntries, baseVisitedDirs, visitedDirs, fp)
 		}
 		return nil
 	}
@@ -178,7 +224,7 @@ func validateGitPathContainmentWithType(ctx context.Context, targetPath string, 
 		if fp != nil && linfo != nil {
 			fp.recordDir(targetPath, linfo)
 		}
-		return walkGitDirContainment(ctx, targetPath, boundary, label, depth+1, maxDepth, visitedEntries, maxEntries, visitedDirs, fp)
+		return walkGitDirContainmentWithState(ctx, targetPath, boundary, label, depth+1, maxDepth, counter, maxEntries, baseVisitedDirs, visitedDirs, fp)
 	}
 	return nil
 }
@@ -197,6 +243,10 @@ func validateGitMetadataContainment(ctx context.Context, dir, boundary string, v
 }
 
 func validateGitObjectsDirEntries(ctx context.Context, objectsDir, boundary string, visitedEntries *int, visitedDirs map[string]bool, fp *gitValidationFingerprint) error {
+	return validateGitObjectsDirEntriesWithLimit(ctx, objectsDir, boundary, visitedEntries, maxGitMetadataEntries, visitedDirs, fp)
+}
+
+func validateGitObjectsDirEntriesPortable(ctx context.Context, objectsDir, boundary string, visitedEntries *int, maxEntries int, visitedDirs map[string]bool, fp *gitValidationFingerprint) error {
 	if boundary == "" || objectsDir == "" {
 		return nil
 	}
@@ -221,7 +271,7 @@ func validateGitObjectsDirEntries(ctx context.Context, objectsDir, boundary stri
 	if fp != nil {
 		fp.recordLstat(objectsDir)
 	}
-	return walkDirEntriesUnsorted(ctx, objectsDir, "git objects", visitedEntries, maxGitMetadataEntries, func(entry fs.DirEntry) error {
+	return walkDirEntriesUnsorted(ctx, objectsDir, "git objects", visitedEntries, maxEntries, func(entry fs.DirEntry) error {
 		name := entry.Name()
 		if name != "pack" && name != "info" && !isGitLooseObjectFanoutDir(name) {
 			return nil
@@ -232,7 +282,7 @@ func validateGitObjectsDirEntries(ctx context.Context, objectsDir, boundary stri
 		if typ&fs.ModeDir != 0 || typ&fs.ModeSymlink != 0 {
 			childKnownType = typ
 		}
-		return validateGitPathContainmentWithType(ctx, childPath, childKnownType, boundary, "git objects path", 0, maxGitMetadataWalkDepth, visitedEntries, maxGitMetadataEntries, visitedDirs, fp)
+		return validateGitPathContainmentWithType(ctx, childPath, childKnownType, boundary, "git objects path", 0, maxGitMetadataWalkDepth, visitedEntries, maxEntries, visitedDirs, fp)
 	})
 }
 

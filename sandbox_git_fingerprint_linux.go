@@ -3,7 +3,6 @@
 package main
 
 import (
-	"io/fs"
 	"runtime"
 	"syscall"
 	"time"
@@ -56,47 +55,6 @@ func fstatatNoFollowNul(dirfd int, pathNul []byte, st *syscall.Stat_t) syscall.E
 		}
 		return errno
 	}
-}
-
-func fstatWithEINTR(fd int, st *syscall.Stat_t) error {
-	for {
-		err := syscall.Fstat(fd, st)
-		if err != syscall.EINTR {
-			return err
-		}
-	}
-}
-
-// fileModeFromStat converts Linux stat_t.Mode bits into fs.FileMode matching
-// Go's os/stat_linux.go:fillFileStatFromSys.
-func fileModeFromStat(rawMode uint32) fs.FileMode {
-	mode := fs.FileMode(rawMode & 0777)
-	switch rawMode & syscall.S_IFMT {
-	case syscall.S_IFBLK:
-		mode |= fs.ModeDevice
-	case syscall.S_IFCHR:
-		mode |= fs.ModeDevice | fs.ModeCharDevice
-	case syscall.S_IFDIR:
-		mode |= fs.ModeDir
-	case syscall.S_IFIFO:
-		mode |= fs.ModeNamedPipe
-	case syscall.S_IFLNK:
-		mode |= fs.ModeSymlink
-	case syscall.S_IFREG:
-		// regular file
-	case syscall.S_IFSOCK:
-		mode |= fs.ModeSocket
-	}
-	if rawMode&syscall.S_ISGID != 0 {
-		mode |= fs.ModeSetgid
-	}
-	if rawMode&syscall.S_ISUID != 0 {
-		mode |= fs.ModeSetuid
-	}
-	if rawMode&syscall.S_ISVTX != 0 {
-		mode |= fs.ModeSticky
-	}
-	return mode
 }
 
 func verifyStatEntry(entry *gitFingerprintEntry, st *syscall.Stat_t, errno syscall.Errno, now time.Time, guardWindow time.Duration) bool {
