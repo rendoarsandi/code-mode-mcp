@@ -70,23 +70,21 @@ func bindShellAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allow
 			return shCheckAll(vm, requireShellAccess(vm, getSB, "sh.checkAll"), call)
 		}},
 		hostAPIMethod{"spawn", func(call goja.FunctionCall) goja.Value {
+			const sig = "sh.spawn(command, opts?)"
 			sb := requireShellAccess(vm, getSB, "sh.spawn")
-			cmdStr := requireJSStringArg(vm, call, 0, "sh.spawn(command, opts?)", "command")
-			if err := sb.ledger.checkShellQuota(1); err != nil {
-				panic(vm.NewGoError(err))
-			}
+			cmdStr := requireJSStringArg(vm, call, 0, sig, "command")
 			stdinStr := ""
 			if len(call.Arguments) >= 2 && !isJSNullish(call.Arguments[1]) {
 				if _, isArr := isJSArray(call.Arguments[1]); isArr {
-					panic(vm.NewTypeError(`sh.spawn(cmd, opts?) takes a single shell command string, not an args array (e.g. sh.spawn("git status"))`))
+					panic(vm.NewTypeError(`sh.spawn(command, opts?) takes a single shell command string (e.g. sh.spawn("go build ./...")), not an args array`))
 				}
-				obj, ok := isJSPlainObject(call.Arguments[1])
-				if !ok {
-					panic(vm.NewTypeError("sh.spawn(cmd, opts?): opts must be a plain object"))
-				}
-				if s, ok := (jsOpts{obj}).optString("stdin"); ok {
+				o := optJSPlainObject(vm, call.Arguments[1], sig, "opts")
+				if s, ok := o.optString("stdin"); ok {
 					stdinStr = s
 				}
+			}
+			if err := sb.ledger.checkShellQuota(1); err != nil {
+				panic(vm.NewGoError(err))
 			}
 			sb.shellExecuted = true
 			if err := sb.commitStaged(); err != nil {

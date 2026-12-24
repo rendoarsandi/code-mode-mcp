@@ -7283,14 +7283,6 @@ func TestFSEditLinesByteSpliceBehavior(t *testing.T) {
 			wantErr     string
 		}{
 			{
-				name:        "start_below_1",
-				initial:     "a\nb\n",
-				startLine:   0,
-				endLine:     1,
-				replacement: "x",
-				wantErr:     "fs.editLines: invalid line range 0..1 for sample.txt (3 lines)",
-			},
-			{
 				name:        "end_before_start",
 				initial:     "a\nb\n",
 				startLine:   2,

@@ -76,22 +76,14 @@ type fsEditSpec struct {
 	opts        fsEditOpts
 }
 
-func rejectRegExpEditTarget(vm *goja.Runtime, v goja.Value, label string) {
-	if obj, ok := v.(*goja.Object); ok && obj.ClassName() == "RegExp" {
-		panic(vm.NewTypeError(label + ": target must be a literal string, not a RegExp (use fs.grep to locate exact text or fs.editLines for line ranges)"))
-	}
-}
+const fsEditRegExpHint = "use fs.grep to locate exact text or fs.editLines for line ranges"
 
 func parseFSEditOpts(vm *goja.Runtime, v goja.Value, def fsEditOpts, sig string) fsEditOpts {
 	out := def
-	if isJSNullish(v) {
+	o := optJSPlainObject(vm, v, sig, "opts")
+	if o.obj == nil {
 		return out
 	}
-	obj, ok := isJSPlainObject(v)
-	if !ok {
-		panic(vm.NewTypeError(sig + ": opts must be a plain object"))
-	}
-	o := jsOpts{obj}
 	if b, ok := o.optBoolDefined("optional"); ok {
 		out.optional = b
 	}
@@ -143,7 +135,7 @@ func parseFSEditSpecs(vm *goja.Runtime, sb *sandbox, rel string, call goja.Funct
 	if isJSNullish(call.Arguments[1]) || isJSNullish(call.Arguments[2]) {
 		panic(vm.NewTypeError(fmt.Sprintf("%s(path, target, replacement, opts?) requires target and replacement", fnName)))
 	}
-	rejectRegExpEditTarget(vm, call.Arguments[1], fnName)
+	rejectJSRegExp(vm, call.Arguments[1], fnName, "target", fsEditRegExpHint)
 	target := call.Arguments[1].String()
 	replacement := call.Arguments[2].String()
 	if target == "" {
@@ -157,7 +149,10 @@ func parseFSEditSpecs(vm *goja.Runtime, sb *sandbox, rel string, call goja.Funct
 }
 
 func parseSingleFSEditSpecObject(vm *goja.Runtime, itemVal goja.Value, def fsEditOpts, label string) fsEditSpec {
-	itemObj := itemVal.ToObject(vm)
+	itemObj, ok := isJSPlainObject(itemVal)
+	if !ok {
+		panic(vm.NewTypeError(label + " must be a plain object"))
+	}
 	missing := func(v goja.Value) bool { return v == nil || goja.IsUndefined(v) || goja.IsNull(v) }
 	tVal := itemObj.Get("target")
 	if missing(tVal) {
@@ -176,7 +171,7 @@ func parseSingleFSEditSpecObject(vm *goja.Runtime, itemVal goja.Value, def fsEdi
 	if missing(tVal) || missing(rVal) {
 		panic(vm.NewTypeError(fmt.Sprintf("%s requires target and replacement", label)))
 	}
-	rejectRegExpEditTarget(vm, tVal, label)
+	rejectJSRegExp(vm, tVal, label, "target", fsEditRegExpHint)
 	target := tVal.String()
 	if target == "" {
 		panic(vm.NewTypeError(fmt.Sprintf("%s target cannot be empty", label)))
@@ -516,18 +511,17 @@ func fsEditLines(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Val
 	if err := sb.checkWriteAllowed(abs, rel); err != nil {
 		panic(vm.NewGoError(err))
 	}
-	startLine := requireJSInt(vm, call.Arguments[1], sig, "startLine")
-	endLine := requireJSInt(vm, call.Arguments[2], sig, "endLine")
+	startLine := requireJSPosInt(vm, call.Arguments[1], sig, "startLine")
+	endLine := requireJSPosInt(vm, call.Arguments[2], sig, "endLine")
 
 	expectStart := ""
 	expectEnd := ""
 	soft := false
-	if len(call.Arguments) >= 5 && !isJSNullish(call.Arguments[4]) {
-		obj, ok := isJSPlainObject(call.Arguments[4])
-		if !ok {
-			panic(vm.NewTypeError(sig + ": opts must be a plain object"))
-		}
-		o := jsOpts{obj}
+	var optsVal goja.Value
+	if len(call.Arguments) >= 5 {
+		optsVal = call.Arguments[4]
+	}
+	if o := optJSPlainObject(vm, optsVal, sig, "opts"); o.obj != nil {
 		if s, ok := o.optString("expectStart"); ok {
 			expectStart = s
 		}

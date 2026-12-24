@@ -206,13 +206,10 @@ func fsReadFnAt(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
-	lineNum := requireJSInt(vm, call.Arguments[1], sig, "line")
-	if lineNum < 1 {
-		panic(vm.NewTypeError("fs.readFnAt line must be a positive 1-based line number"))
-	}
+	lineNum := requireJSPosInt(vm, call.Arguments[1], sig, "line")
 	maxLines := 200
-	if len(call.Arguments) >= 3 && !isJSNullish(call.Arguments[2]) {
-		if n := requireJSInt(vm, call.Arguments[2], sig, "maxLines"); n > 0 {
+	if len(call.Arguments) >= 3 {
+		if n, ok := optJSPosInt(vm, call.Arguments[2], sig, "maxLines"); ok {
 			maxLines = n
 		}
 	}
@@ -259,12 +256,11 @@ func fsReadSmart(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Val
 		Symbols:   true,
 		Optional:  isArray,
 	}
-	if len(call.Arguments) >= 2 && !isJSNullish(call.Arguments[1]) {
-		optObj, ok := isJSPlainObject(call.Arguments[1])
-		if !ok {
-			panic(vm.NewTypeError(sig + ": opts must be a plain object"))
-		}
-		o := jsOpts{optObj}
+	var optsVal goja.Value
+	if len(call.Arguments) >= 2 {
+		optsVal = call.Arguments[1]
+	}
+	if o := optJSPlainObject(vm, optsVal, sig, "opts"); o.obj != nil {
 		if n, ok := o.optPosInt("maxLines"); ok {
 			opts.MaxLines = n
 		}
@@ -313,8 +309,8 @@ func fsReadFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 		panic(vm.NewGoError(err))
 	}
 	maxLines := 200
-	if len(call.Arguments) >= 3 && !isJSNullish(call.Arguments[2]) {
-		if n := requireJSInt(vm, call.Arguments[2], sig, "maxLines"); n > 0 {
+	if len(call.Arguments) >= 3 {
+		if n, ok := optJSPosInt(vm, call.Arguments[2], sig, "maxLines"); ok {
 			maxLines = n
 		}
 	}
