@@ -141,6 +141,8 @@ type sandbox struct {
 	zipVerified                map[string]bool
 	dirCache                   safepath.CanonicalDirCache
 	resolveHook                func()
+	writeResolvedHook          func(resolvedAbs string, data []byte, write func() error) error
+	rollbackFailed             bool
 	sessionID                  string
 	session                    *vmSession
 	auditMu                    sync.Mutex
@@ -530,7 +532,7 @@ func finalizeExecResult(sb *sandbox, vm *goja.Runtime, code string, val goja.Val
 
 	if runErr != nil {
 		errText := appendJSModeHint(code, runErr.Error(), sb.readOnly, sb.session != nil)
-		res.RolledBack = sb.atomic && !sb.dryRun && len(sb.stagedOrder) > 0
+		res.RolledBack = sb.atomic && !sb.dryRun && len(sb.stagedOrder) > 0 && !sb.rollbackFailed
 		res.CompletedBeforeError = sb.ledger.snapshotSteps()
 		res.DurationMs = time.Since(start).Milliseconds()
 		res.Error = errText
@@ -539,9 +541,11 @@ func finalizeExecResult(sb *sandbox, vm *goja.Runtime, code string, val goja.Val
 	}
 
 	if commitErr := sb.commitStaged(); commitErr != nil {
+		res.RolledBack = sb.atomic && !sb.dryRun && !isCommitRollbackFailed(commitErr) && !sb.rollbackFailed
 		res.CompletedBeforeError = sb.ledger.snapshotSteps()
 		res.DurationMs = time.Since(start).Milliseconds()
 		res.Error = "atomic commit failed: " + commitErr.Error()
+		attachCommittedDiffs(sb, &res)
 		return res
 	}
 
@@ -678,7 +682,7 @@ func runCodeExec(req ExecRequest) (res ExecResult) {
 			if sess != nil {
 				sess.resetLocked(globalSessionPool.createVM, time.Now())
 			}
-			rolledBack := sb.atomic && !sb.dryRun && len(sb.stagedOrder) > 0
+			rolledBack := sb.atomic && !sb.dryRun && len(sb.stagedOrder) > 0 && !sb.rollbackFailed
 			res = ExecResult{
 				DryRun:               sb.dryRun,
 				RolledBack:           rolledBack,

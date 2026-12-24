@@ -440,9 +440,10 @@ func TestStrictGojaFileWriteReadAndSpawnArgs(t *testing.T) {
 			{"regexp opts", `sh.spawn("echo hi", /hi/)`, "plain object"},
 			{"function opts", `sh.spawn("echo hi", function() {})`, "plain object"},
 		}
+		canonDir, _ := resolveCanonicalDir(dir)
 		for _, tc := range rejectCases {
 			t.Run(tc.name, func(t *testing.T) {
-				before := len(globalJobs.List())
+				before := len(globalJobs.List("", canonDir))
 				res := runCodeExec(ExecRequest{
 					Cwd:        dir,
 					AllowShell: &allowTrue,
@@ -451,7 +452,7 @@ func TestStrictGojaFileWriteReadAndSpawnArgs(t *testing.T) {
 				if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, "sh.spawn") || !strings.Contains(res.Error, tc.wantText) {
 					t.Fatalf("%s: expected TypeError naming sh.spawn and %q, got: %q", tc.code, tc.wantText, res.Error)
 				}
-				after := len(globalJobs.List())
+				after := len(globalJobs.List("", canonDir))
 				if after != before {
 					t.Fatalf("%s: expected no job spawned (before=%d, after=%d)", tc.code, before, after)
 				}

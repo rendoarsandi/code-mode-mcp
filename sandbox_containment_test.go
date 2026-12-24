@@ -4,11 +4,14 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1506,6 +1509,396 @@ func TestFsStatAndSwappedGrepArgsPinnedRootContainment(t *testing.T) {
 	if info, err := sb.lstatPath(filepath.Join(realWS, "sub", "real.txt")); err != nil || !info.Mode().IsRegular() {
 		t.Fatalf("sb.lstatPath(original file) = (%v, %v), want regular file", info, err)
 	}
+}
+
+func TestCommitRollbackAndTruthfulDiffs(t *testing.T) {
+	t.Run("multi_file_atomic_edit_reverts_existing_file_on_readonly_failure", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0444 does not block root writes")
+		}
+		wsDir := t.TempDir()
+		writablePath := filepath.Join(wsDir, "a.txt")
+		readonlyPath := filepath.Join(wsDir, "ro.txt")
+		mustWriteFile(t, writablePath, "original-a\n")
+		mustWriteFile(t, readonlyPath, "original-ro\n")
+		if err := os.Chmod(readonlyPath, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(readonlyPath, 0o644) })
+
+		allowShell := false
+		atomic := true
+		res := runCodeExec(ExecRequest{
+			ConfiguredRoot: wsDir,
+			Cwd:            wsDir,
+			AllowShell:     &allowShell,
+			Atomic:         &atomic,
+			Code: `
+				fs.write("a.txt", "updated-a\n");
+				fs.write("ro.txt", "updated-ro\n");
+			`,
+		})
+		if res.Error == "" {
+			t.Fatalf("expected atomic commit failure on read-only file, got nil error")
+		}
+		if !res.RolledBack {
+			t.Fatalf("expected RolledBack=true after clean rollback, got %+v", res)
+		}
+		if len(res.EditedFiles) != 0 || len(res.Diffs) != 0 {
+			t.Fatalf("expected empty EditedFiles and Diffs after clean rollback, got edited=%v diffs=%v", res.EditedFiles, res.Diffs)
+		}
+		gotA, err := os.ReadFile(writablePath)
+		if err != nil || string(gotA) != "original-a\n" {
+			t.Fatalf("a.txt was not rolled back: got=%q err=%v", string(gotA), err)
+		}
+		gotRO, err := os.ReadFile(readonlyPath)
+		if err != nil || string(gotRO) != "original-ro\n" {
+			t.Fatalf("ro.txt changed unexpectedly: got=%q err=%v", string(gotRO), err)
+		}
+	})
+
+	t.Run("multi_file_atomic_edit_removes_new_file_on_failure", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0444 does not block root writes")
+		}
+		wsDir := t.TempDir()
+		readonlyPath := filepath.Join(wsDir, "ro.txt")
+		mustWriteFile(t, readonlyPath, "original-ro\n")
+		if err := os.Chmod(readonlyPath, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(readonlyPath, 0o644) })
+
+		allowShell := false
+		atomic := true
+		res := runCodeExec(ExecRequest{
+			ConfiguredRoot: wsDir,
+			Cwd:            wsDir,
+			AllowShell:     &allowShell,
+			Atomic:         &atomic,
+			Code: `
+				fs.write("brand_new.txt", "created-in-batch\n");
+				fs.write("ro.txt", "updated-ro\n");
+			`,
+		})
+		if res.Error == "" {
+			t.Fatalf("expected atomic commit failure, got nil error")
+		}
+		if !res.RolledBack {
+			t.Fatalf("expected RolledBack=true after removing new file, got %+v", res)
+		}
+		if len(res.EditedFiles) != 0 || len(res.Diffs) != 0 {
+			t.Fatalf("expected empty EditedFiles and Diffs, got edited=%v diffs=%v", res.EditedFiles, res.Diffs)
+		}
+		if _, err := os.Stat(filepath.Join(wsDir, "brand_new.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected brand_new.txt to be removed on rollback, stat err=%v", err)
+		}
+	})
+
+	t.Run("post_truncation_failure_restores_failing_entry_and_earlier_files", func(t *testing.T) {
+		wsDir := t.TempDir()
+		realWS, err := filepath.EvalSymlinks(wsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pinnedRoot, err := safepath.OpenRoot(realWS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = pinnedRoot.Close() }()
+
+		fileA := filepath.Join(realWS, "a.txt")
+		fileB := filepath.Join(realWS, "b.txt")
+		mustWriteFile(t, fileA, "orig-a\n")
+		mustWriteFile(t, fileB, "orig-b\n")
+
+		sb := newExecSandbox(
+			ExecRequest{Cwd: realWS},
+			execConfig{maxOut: defaultMaxOutByte, timeoutMs: defaultExecTimeoutMs, atomic: true},
+			realWS,
+			realWS,
+			pinnedRoot,
+			context.Background(),
+			newScratchConsole(defaultScratchMaxLines),
+			nil,
+		)
+		sb.writeResolvedHook = func(resolvedAbs string, data []byte, write func() error) error {
+			if filepath.Clean(resolvedAbs) == filepath.Clean(fileB) && string(data) == "new-b\n" {
+				// Simulate truncation followed by short write on entry k.
+				if err := os.WriteFile(fileB, []byte("part"), 0o644); err != nil {
+					return err
+				}
+				return safepath.WrapPostTruncateWriteError(io.ErrShortWrite)
+			}
+			return write()
+		}
+
+		absA, relA, err := sb.resolvePath("a.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		absB, relB, err := sb.resolvePath("b.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sb.stageWriteResolved(absA, relA, []byte("new-a\n"), nil, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := sb.stageWriteResolved(absB, relB, []byte("new-b\n"), nil, false); err != nil {
+			t.Fatal(err)
+		}
+
+		res := finalizeExecResult(sb, nil, "", nil, nil, execConfig{maxOut: defaultMaxOutByte, atomic: true}, time.Now())
+		if res.Error == "" || !strings.Contains(res.Error, io.ErrShortWrite.Error()) {
+			t.Fatalf("expected short write error, got %+v", res)
+		}
+		if !res.RolledBack {
+			t.Fatalf("expected RolledBack=true after restoring post-truncation entry, got %+v", res)
+		}
+		if len(res.EditedFiles) != 0 || len(res.Diffs) != 0 {
+			t.Fatalf("expected empty EditedFiles and Diffs, got edited=%v diffs=%v", res.EditedFiles, res.Diffs)
+		}
+		gotA, err := os.ReadFile(fileA)
+		if err != nil || string(gotA) != "orig-a\n" {
+			t.Fatalf("a.txt not restored: got=%q err=%v", string(gotA), err)
+		}
+		gotB, err := os.ReadFile(fileB)
+		if err != nil || string(gotB) != "orig-b\n" {
+			t.Fatalf("b.txt not restored after post-truncation failure: got=%q err=%v", string(gotB), err)
+		}
+	})
+
+	t.Run("partial_rollback_failure_sets_rolledBack_false_and_reports_unrecovered_diff", func(t *testing.T) {
+		base := t.TempDir()
+		wsDir := filepath.Join(base, "ws")
+		outsideDir := filepath.Join(base, "outside")
+		mustMkdirAll(t, filepath.Join(wsDir, "dir"))
+		mustMkdirAll(t, outsideDir)
+		realWS, err := filepath.EvalSymlinks(wsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pinnedRoot, err := safepath.OpenRoot(realWS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = pinnedRoot.Close() }()
+
+		fileA := filepath.Join(realWS, "dir", "a.txt")
+		fileB := filepath.Join(realWS, "b.txt")
+		outsideCanary := filepath.Join(outsideDir, "a.txt")
+		mustWriteFile(t, fileA, "orig-a\n")
+		mustWriteFile(t, fileB, "orig-b\n")
+		mustWriteFile(t, outsideCanary, "OUTSIDE_ORIG\n")
+
+		sb := newExecSandbox(
+			ExecRequest{Cwd: realWS},
+			execConfig{maxOut: defaultMaxOutByte, timeoutMs: defaultExecTimeoutMs, atomic: true},
+			realWS,
+			realWS,
+			pinnedRoot,
+			context.Background(),
+			newScratchConsole(defaultScratchMaxLines),
+			nil,
+		)
+		sb.writeResolvedHook = func(resolvedAbs string, data []byte, write func() error) error {
+			if filepath.Clean(resolvedAbs) == filepath.Clean(fileB) {
+				// Swap dir to a symlink pointing outside workspace before failing fileB,
+				// forcing rollback of dir/a.txt to be rejected by safepath containment.
+				if err := os.RemoveAll(filepath.Join(realWS, "dir")); err != nil {
+					return err
+				}
+				if err := os.Symlink(outsideDir, filepath.Join(realWS, "dir")); err != nil {
+					return err
+				}
+				return errors.New("simulated write failure on b.txt")
+			}
+			return write()
+		}
+
+		absA, relA, err := sb.resolvePath("dir/a.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		absB, relB, err := sb.resolvePath("b.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sb.stageWriteResolved(absA, relA, []byte("modified-a\n"), nil, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := sb.stageWriteResolved(absB, relB, []byte("modified-b\n"), nil, false); err != nil {
+			t.Fatal(err)
+		}
+
+		res := finalizeExecResult(sb, nil, "", nil, nil, execConfig{maxOut: defaultMaxOutByte, atomic: true}, time.Now())
+		if res.RolledBack {
+			t.Fatalf("expected RolledBack=false when rollback fails, got %+v", res)
+		}
+		if !strings.Contains(res.Error, "simulated write failure on b.txt") || !strings.Contains(res.Error, "rollback failed") {
+			t.Fatalf("expected both commit and rollback errors in Error, got %q", res.Error)
+		}
+		if !slices.Contains(res.EditedFiles, "dir/a.txt") {
+			t.Fatalf("expected unrecovered file dir/a.txt in EditedFiles, got %v", res.EditedFiles)
+		}
+		if len(res.Diffs) == 0 {
+			t.Fatalf("expected non-empty Diffs for unrecovered file, got %v", res.Diffs)
+		}
+		// Verify safepath containment prevented writing to outside symlink target during rollback.
+		gotOutside, err := os.ReadFile(outsideCanary)
+		if err != nil || string(gotOutside) != "OUTSIDE_ORIG\n" {
+			t.Fatalf("outside canary was modified during rollback! got=%q err=%v", string(gotOutside), err)
+		}
+	})
+
+	t.Run("failed_fs_commit_preserves_earlier_committed_batch", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0444 does not block root writes")
+		}
+		wsDir := t.TempDir()
+		fileA := filepath.Join(wsDir, "a.txt")
+		fileRO := filepath.Join(wsDir, "ro.txt")
+		mustWriteFile(t, fileA, "v0\n")
+		mustWriteFile(t, fileRO, "ro-orig\n")
+		if err := os.Chmod(fileRO, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(fileRO, 0o644) })
+
+		allowShell := false
+		atomic := true
+		res := runCodeExec(ExecRequest{
+			ConfiguredRoot: wsDir,
+			Cwd:            wsDir,
+			AllowShell:     &allowShell,
+			Atomic:         &atomic,
+			Code: `
+				// Batch 1: edit a.txt and create b.txt, then commit.
+				fs.write("a.txt", "v1\n");
+				fs.write("b.txt", "b-v1\n");
+				fs.commit();
+
+				// Batch 2: re-edit a.txt, create c.txt, then fail on ro.txt.
+				fs.write("a.txt", "v2\n");
+				fs.write("c.txt", "c-v2\n");
+				fs.write("ro.txt", "ro-v2\n");
+				fs.commit();
+			`,
+		})
+		if res.Error == "" {
+			t.Fatalf("expected second fs.commit to fail, got nil error")
+		}
+		if !res.RolledBack {
+			t.Fatalf("expected RolledBack=true for cleanly reverted second batch, got %+v", res)
+		}
+		// Batch 1 files must be preserved with their Batch 1 content.
+		gotA, err := os.ReadFile(fileA)
+		if err != nil || string(gotA) != "v1\n" {
+			t.Fatalf("a.txt should be restored to Batch 1 content v1, got=%q err=%v", string(gotA), err)
+		}
+		gotB, err := os.ReadFile(filepath.Join(wsDir, "b.txt"))
+		if err != nil || string(gotB) != "b-v1\n" {
+			t.Fatalf("b.txt from Batch 1 should remain on disk, got=%q err=%v", string(gotB), err)
+		}
+		// Batch 2 newly created file must be removed.
+		if _, err := os.Stat(filepath.Join(wsDir, "c.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("c.txt from failed Batch 2 should be removed, stat err=%v", err)
+		}
+		// EditedFiles and Diffs must report Batch 1 committed files (a.txt, b.txt) and NOT c.txt or ro.txt.
+		if !slices.Contains(res.EditedFiles, "a.txt") || !slices.Contains(res.EditedFiles, "b.txt") {
+			t.Fatalf("expected Batch 1 files a.txt and b.txt in EditedFiles, got %v", res.EditedFiles)
+		}
+		if slices.Contains(res.EditedFiles, "c.txt") || slices.Contains(res.EditedFiles, "ro.txt") {
+			t.Fatalf("did not expect failed Batch 2 files in EditedFiles, got %v", res.EditedFiles)
+		}
+		if len(res.Diffs) < 2 {
+			t.Fatalf("expected diffs for Batch 1 committed files, got %v", res.Diffs)
+		}
+	})
+
+	t.Run("failed_shell_auto_commit_reverts_only_failed_batch", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0444 does not block root writes")
+		}
+		wsDir := t.TempDir()
+		fileA := filepath.Join(wsDir, "a.txt")
+		fileRO := filepath.Join(wsDir, "ro.txt")
+		mustWriteFile(t, fileA, "v0\n")
+		mustWriteFile(t, fileRO, "ro-orig\n")
+		if err := os.Chmod(fileRO, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(fileRO, 0o644) })
+
+		allowShell := true
+		atomic := true
+		res := runCodeExec(ExecRequest{
+			ConfiguredRoot: wsDir,
+			Cwd:            wsDir,
+			AllowShell:     &allowShell,
+			Atomic:         &atomic,
+			Code: `
+				fs.write("a.txt", "v1\n");
+				fs.commit();
+
+				fs.write("a.txt", "v2\n");
+				fs.write("temp.txt", "tmp\n");
+				fs.write("ro.txt", "fail\n");
+				sh.run("echo should-not-run");
+			`,
+		})
+		if res.Error == "" {
+			t.Fatalf("expected sh.run auto-commit to fail, got nil error")
+		}
+		if strings.Contains(res.Stdout, "should-not-run") {
+			t.Fatalf("shell command should not have executed after commit failure, stdout=%q", res.Stdout)
+		}
+		if !res.RolledBack {
+			t.Fatalf("expected RolledBack=true, got %+v", res)
+		}
+		gotA, err := os.ReadFile(fileA)
+		if err != nil || string(gotA) != "v1\n" {
+			t.Fatalf("a.txt should remain at Batch 1 content v1, got=%q err=%v", string(gotA), err)
+		}
+		if _, err := os.Stat(filepath.Join(wsDir, "temp.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("temp.txt should have been removed on rollback, stat err=%v", err)
+		}
+		if !slices.Equal(res.EditedFiles, []string{"a.txt"}) {
+			t.Fatalf("expected EditedFiles=[a.txt], got %v", res.EditedFiles)
+		}
+	})
+
+	t.Run("inplace_write_in_readonly_parent_dir_still_works", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0555 does not restrict root")
+		}
+		wsDir := t.TempDir()
+		roDir := filepath.Join(wsDir, "rodir")
+		mustMkdirAll(t, roDir)
+		target := filepath.Join(roDir, "writable.txt")
+		mustWriteFile(t, target, "before\n")
+		if err := os.Chmod(roDir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roDir, 0o755) })
+
+		allowShell := false
+		atomic := true
+		res := runCodeExec(ExecRequest{
+			ConfiguredRoot: wsDir,
+			Cwd:            wsDir,
+			AllowShell:     &allowShell,
+			Atomic:         &atomic,
+			Code:           `fs.write("rodir/writable.txt", "after\n");`,
+		})
+		if res.Error != "" {
+			t.Fatalf("expected in-place write in read-only parent dir to succeed, got %+v", res)
+		}
+		got, err := os.ReadFile(target)
+		if err != nil || string(got) != "after\n" {
+			t.Fatalf("unexpected content: got=%q err=%v", string(got), err)
+		}
+	})
 }
 
 

@@ -281,5 +281,44 @@ func TestWriteCommonHelpers(t *testing.T) {
 		}
 	})
 
+	t.Run("IsWriteAfterTruncate distinguishes pre- and post-truncation errors", func(t *testing.T) {
+		subDir := filepath.Join(realBase, "dir_pre_trunc")
+		if err := os.Mkdir(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		dirFile, err := os.Open(subDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeOpenedRegularFile(dirFile, subDir, []byte("x")); err == nil || IsWriteAfterTruncate(err) {
+			t.Fatalf("expected non-post-truncate error for directory, got %v (afterTruncate=%v)", err, IsWriteAfterTruncate(err))
+		}
+
+		// Writing to a read-only fd fails before truncation (f.Truncate fails with EINVAL/EBADF).
+		roPath := filepath.Join(realBase, "ro_trunc_test.txt")
+		if err := os.WriteFile(roPath, []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		roFile, err := os.Open(roPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeOpenedRegularFile(roFile, roPath, []byte("fail")); err == nil || IsWriteAfterTruncate(err) {
+			t.Fatalf("expected non-post-truncate error for read-only fd, got %v (afterTruncate=%v)", err, IsWriteAfterTruncate(err))
+		}
+
+		// Post-truncation wrapped errors preserve Unwrap and report IsWriteAfterTruncate == true.
+		baseErr := errors.New("simulated short write")
+		wrapped := WrapPostTruncateWriteError(baseErr)
+		if !IsWriteAfterTruncate(wrapped) {
+			t.Fatalf("expected IsWriteAfterTruncate(wrapped) == true")
+		}
+		if !errors.Is(wrapped, baseErr) {
+			t.Fatalf("expected errors.Is(wrapped, baseErr) == true")
+		}
+		if WrapPostTruncateWriteError(nil) != nil {
+			t.Fatalf("expected WrapPostTruncateWriteError(nil) == nil")
+		}
+	})
 
 }
