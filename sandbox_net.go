@@ -348,12 +348,12 @@ func bindNetAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool) {
 		_ = vm.Set("net", goja.Undefined())
 		return
 	}
-	_ = vm.Set("net", newHostAPIObject(vm,
-		hostAPIMethod{"fetch", func(call goja.FunctionCall) goja.Value {
-			sb := getSB()
-			return netFetch(vm, sb, policy, readOnly, call)
+	desc := newHostAPIDescriptor(
+		hostAPIMethodEntry{"fetch", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+			return netFetch(vm, getSB(), policy, readOnly, call)
 		}},
-	))
+	)
+	_ = vm.Set("net", newLazyHostAPI(vm, getSB, desc))
 }
 
 func sanitizeNetError(err error) error {

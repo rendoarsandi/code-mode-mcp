@@ -295,6 +295,7 @@ type vmSession struct {
 	boundAllowShell  bool
 	boundNetEnabled  bool
 	dollarFn         goja.Value
+	shAPI            *lazyHostAPI
 	lastUsed         time.Time
 	evalCount        int
 }
@@ -321,6 +322,7 @@ func (s *vmSession) resetLocked(createVM func() *goja.Runtime, now time.Time) {
 	s.boundAllowShell = false
 	s.boundNetEnabled = false
 	s.dollarFn = nil
+	s.shAPI = nil
 	s.evalCount = 0
 	s.lastUsed = now
 }

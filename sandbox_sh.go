@@ -11,141 +11,142 @@ import (
 	"github.com/dop251/goja"
 )
 
-func bindShellAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowShell bool) goja.Value {
+var shDescriptor = newHostAPIDescriptor(
+	hostAPIMethodEntry{"$", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		sb := requireShellAccess(vm, getSB, "sh.$")
+		cmdStr := buildShellTemplateCommand(vm, sb.ctx, call)
+		return runShellWithOpts(vm, sb, cmdStr, nil)
+	}},
+	hostAPIMethodEntry{"quote", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		sb := getSB()
+		if len(call.Arguments) == 0 {
+			return vm.ToValue("''")
+		}
+		return vm.ToValue(shQuoteJSValue(vm, sb.ctx, call.Arguments[0]))
+	}},
+	hostAPIMethodEntry{"tmpDir", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		sb := requireShellAccess(vm, getSB, "sh.tmpDir")
+		dir, err := sb.ensureTmpDir()
+		if err != nil {
+			panic(vm.NewGoError(err))
+		}
+		return vm.ToValue(dir)
+	}},
+	hostAPIMethodEntry{"tmpFile", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return shTmpFile(vm, requireShellAccess(vm, getSB, "sh.tmpFile"), call)
+	}},
+	hostAPIMethodEntry{"run", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		sb := requireShellAccess(vm, getSB, "sh.run")
+		cmdStr := requireJSStringArg(vm, call, 0, "sh.run(command, opts?)", "command")
+		var optsVal goja.Value
+		if len(call.Arguments) >= 2 {
+			optsVal = call.Arguments[1]
+		}
+		return runShellWithOpts(vm, sb, cmdStr, optsVal)
+	}},
+	hostAPIMethodEntry{"check", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return shCheck(vm, requireShellAccess(vm, getSB, "sh.check"), call)
+	}},
+	hostAPIMethodEntry{"parallel", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return shParallel(vm, requireShellAccess(vm, getSB, "sh.parallel"), call)
+	}},
+	hostAPIMethodEntry{"checkAll", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return shCheckAll(vm, requireShellAccess(vm, getSB, "sh.checkAll"), call)
+	}},
+	hostAPIMethodEntry{"spawn", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		const sig = "sh.spawn(command, opts?)"
+		sb := requireShellAccess(vm, getSB, "sh.spawn")
+		cmdStr := requireJSStringArg(vm, call, 0, sig, "command")
+		stdinStr := ""
+		if len(call.Arguments) >= 2 && !isJSNullish(call.Arguments[1]) {
+			if _, isArr := isJSArray(call.Arguments[1]); isArr {
+				panic(vm.NewTypeError(`sh.spawn(command, opts?) takes a single shell command string (e.g. sh.spawn("go build ./...")), not an args array`))
+			}
+			o := optJSPlainObject(vm, call.Arguments[1], sig, "opts")
+			o.rejectUnknown(vm, sig, "stdin")
+			if s, ok := o.optString("stdin"); ok {
+				stdinStr = s
+			}
+		}
+		if err := sb.ledger.checkShellQuota(1); err != nil {
+			panic(vm.NewGoError(err))
+		}
+		sb.shellExecuted = true
+		if err := sb.commitStaged(); err != nil {
+			panic(vm.NewGoError(err))
+		}
+		sb.disableCommittedData()
+		sb.recordAuditShellCmd(cmdStr)
+		job, err := globalJobs.Spawn(sb.sessionID, sb.root, cmdStr, stdinStr)
+		if err != nil {
+			panic(vm.NewGoError(err))
+		}
+		sb.ledger.recordStep(fmt.Sprintf("sh.spawn(%q)", shortStepArg(cmdStr, 40)))
+		return vm.ToValue(map[string]any{
+			"jobId":   job.id,
+			"running": true,
+			"cmd":     cmdStr,
+		})
+	}},
+	hostAPIMethodEntry{"jobs", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		sb := requireShellAccess(vm, getSB, "sh.jobs")
+		return vm.ToValue(globalJobs.List(sb.sessionID, sb.root))
+	}},
+	hostAPIMethodEntry{"wait", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		sb := requireShellAccess(vm, getSB, "sh.wait")
+		const sig = "sh.wait(jobId, waitMs?)"
+		if len(call.Arguments) < 1 {
+			panic(vm.NewTypeError(sig + " requires jobId"))
+		}
+		id := requireJSPosInt(vm, call.Arguments[0], sig, "jobId")
+		waitMs := 5000
+		if len(call.Arguments) >= 2 {
+			if n, ok := optJSNonNegInt(vm, call.Arguments[1], sig, "waitMs"); ok {
+				waitMs = n
+			}
+		}
+		sb.shellExecuted = true
+		res, err := globalJobs.Wait(sb.ctx, sb.sessionID, sb.root, id, waitMs)
+		sb.invalidateCommittedData()
+		if err != nil {
+			panic(vm.NewGoError(err))
+		}
+		return vm.ToValue(res)
+	}},
+	hostAPIMethodEntry{"kill", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		sb := requireShellAccess(vm, getSB, "sh.kill")
+		const sig = "sh.kill(jobId)"
+		if len(call.Arguments) < 1 {
+			panic(vm.NewTypeError(sig + " requires jobId"))
+		}
+		id := requireJSPosInt(vm, call.Arguments[0], sig, "jobId")
+		sb.shellExecuted = true
+		res, err := globalJobs.Kill(sb.sessionID, sb.root, id)
+		sb.invalidateCommittedData()
+		if err != nil {
+			panic(vm.NewGoError(err))
+		}
+		return vm.ToValue(res)
+	}},
+)
+
+func bindShellAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowShell bool) (goja.Value, *lazyHostAPI) {
 	// sh API (omitted entirely in read-only code_read mode)
 	if readOnly {
 		_ = vm.Set("sh", goja.Undefined())
 		_ = vm.Set("$", goja.Undefined())
-		return nil
+		return nil, nil
 	}
 
-	dollarFn := func(call goja.FunctionCall) goja.Value {
-		sb := requireShellAccess(vm, getSB, "sh.$")
-		cmdStr := buildShellTemplateCommand(vm, sb.ctx, call)
-		return runShellWithOpts(vm, sb, cmdStr, nil)
-	}
-	dollarVal := vm.ToValue(dollarFn)
+	shObj, shAPI := newLazyHostAPIPair(vm, getSB, shDescriptor)
+	_ = vm.Set("sh", shObj)
 	if allowShell {
+		dollarVal := shAPI.getNative("$")
 		_ = vm.Set("$", dollarVal)
-	} else {
-		_ = vm.Set("$", goja.Undefined())
+		return dollarVal, shAPI
 	}
-
-	_ = vm.Set("sh", newHostAPIObject(vm,
-		hostAPIMethod{"$", dollarVal},
-		hostAPIMethod{"quote", func(call goja.FunctionCall) goja.Value {
-			sb := getSB()
-			if len(call.Arguments) == 0 {
-				return vm.ToValue("''")
-			}
-			return vm.ToValue(shQuoteJSValue(vm, sb.ctx, call.Arguments[0]))
-		}},
-		hostAPIMethod{"tmpDir", func(call goja.FunctionCall) goja.Value {
-			sb := requireShellAccess(vm, getSB, "sh.tmpDir")
-			dir, err := sb.ensureTmpDir()
-			if err != nil {
-				panic(vm.NewGoError(err))
-			}
-			return vm.ToValue(dir)
-		}},
-		hostAPIMethod{"tmpFile", func(call goja.FunctionCall) goja.Value {
-			return shTmpFile(vm, requireShellAccess(vm, getSB, "sh.tmpFile"), call)
-		}},
-		hostAPIMethod{"run", func(call goja.FunctionCall) goja.Value {
-			sb := requireShellAccess(vm, getSB, "sh.run")
-			cmdStr := requireJSStringArg(vm, call, 0, "sh.run(command, opts?)", "command")
-			var optsVal goja.Value
-			if len(call.Arguments) >= 2 {
-				optsVal = call.Arguments[1]
-			}
-			return runShellWithOpts(vm, sb, cmdStr, optsVal)
-		}},
-		hostAPIMethod{"check", func(call goja.FunctionCall) goja.Value {
-			return shCheck(vm, requireShellAccess(vm, getSB, "sh.check"), call)
-		}},
-		hostAPIMethod{"parallel", func(call goja.FunctionCall) goja.Value {
-			return shParallel(vm, requireShellAccess(vm, getSB, "sh.parallel"), call)
-		}},
-		hostAPIMethod{"checkAll", func(call goja.FunctionCall) goja.Value {
-			return shCheckAll(vm, requireShellAccess(vm, getSB, "sh.checkAll"), call)
-		}},
-		hostAPIMethod{"spawn", func(call goja.FunctionCall) goja.Value {
-			const sig = "sh.spawn(command, opts?)"
-			sb := requireShellAccess(vm, getSB, "sh.spawn")
-			cmdStr := requireJSStringArg(vm, call, 0, sig, "command")
-			stdinStr := ""
-			if len(call.Arguments) >= 2 && !isJSNullish(call.Arguments[1]) {
-				if _, isArr := isJSArray(call.Arguments[1]); isArr {
-					panic(vm.NewTypeError(`sh.spawn(command, opts?) takes a single shell command string (e.g. sh.spawn("go build ./...")), not an args array`))
-				}
-				o := optJSPlainObject(vm, call.Arguments[1], sig, "opts")
-				o.rejectUnknown(vm, sig, "stdin")
-				if s, ok := o.optString("stdin"); ok {
-					stdinStr = s
-				}
-			}
-			if err := sb.ledger.checkShellQuota(1); err != nil {
-				panic(vm.NewGoError(err))
-			}
-			sb.shellExecuted = true
-			if err := sb.commitStaged(); err != nil {
-				panic(vm.NewGoError(err))
-			}
-			sb.disableCommittedData()
-			sb.recordAuditShellCmd(cmdStr)
-			job, err := globalJobs.Spawn(sb.sessionID, sb.root, cmdStr, stdinStr)
-			if err != nil {
-				panic(vm.NewGoError(err))
-			}
-			sb.ledger.recordStep(fmt.Sprintf("sh.spawn(%q)", shortStepArg(cmdStr, 40)))
-			return vm.ToValue(map[string]any{
-				"jobId":   job.id,
-				"running": true,
-				"cmd":     cmdStr,
-			})
-		}},
-		hostAPIMethod{"jobs", func(call goja.FunctionCall) goja.Value {
-			sb := requireShellAccess(vm, getSB, "sh.jobs")
-			return vm.ToValue(globalJobs.List(sb.sessionID, sb.root))
-		}},
-		hostAPIMethod{"wait", func(call goja.FunctionCall) goja.Value {
-			sb := requireShellAccess(vm, getSB, "sh.wait")
-			const sig = "sh.wait(jobId, waitMs?)"
-			if len(call.Arguments) < 1 {
-				panic(vm.NewTypeError(sig + " requires jobId"))
-			}
-			id := requireJSPosInt(vm, call.Arguments[0], sig, "jobId")
-			waitMs := 5000
-			if len(call.Arguments) >= 2 {
-				if n, ok := optJSNonNegInt(vm, call.Arguments[1], sig, "waitMs"); ok {
-					waitMs = n
-				}
-			}
-			sb.shellExecuted = true
-			res, err := globalJobs.Wait(sb.ctx, sb.sessionID, sb.root, id, waitMs)
-			sb.invalidateCommittedData()
-			if err != nil {
-				panic(vm.NewGoError(err))
-			}
-			return vm.ToValue(res)
-		}},
-		hostAPIMethod{"kill", func(call goja.FunctionCall) goja.Value {
-			sb := requireShellAccess(vm, getSB, "sh.kill")
-			const sig = "sh.kill(jobId)"
-			if len(call.Arguments) < 1 {
-				panic(vm.NewTypeError(sig + " requires jobId"))
-			}
-			id := requireJSPosInt(vm, call.Arguments[0], sig, "jobId")
-			sb.shellExecuted = true
-			res, err := globalJobs.Kill(sb.sessionID, sb.root, id)
-			sb.invalidateCommittedData()
-			if err != nil {
-				panic(vm.NewGoError(err))
-			}
-			return vm.ToValue(res)
-		}},
-	))
-	return dollarVal
+	_ = vm.Set("$", goja.Undefined())
+	return nil, shAPI
 }
 
 func requireShellAccess(vm *goja.Runtime, getSB func() *sandbox, method string) *sandbox {
