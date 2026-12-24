@@ -546,7 +546,7 @@ func serveCachedOutput(req ExecRequest, cfg execConfig, canonicalRoot string, st
 		}
 	}
 	chunkLimit := cfg.maxOut
-	reserve := truncatedStdoutFooterReserve(cfg.maxOutClamped, cfg.sessionID, canonicalRoot, false, false)
+	reserve := truncatedStdoutFooterReserve(cfg.maxOutClamped, cfg.sessionID, canonicalRoot, false, false, false)
 	if maxBudget := maxOutByteLimit - reserve; chunkLimit > maxBudget {
 		chunkLimit = max(maxBudget, 512)
 	}
