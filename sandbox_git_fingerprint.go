@@ -194,6 +194,53 @@ func (fp *gitValidationFingerprint) recordLstat(path string) {
 	fp.recordPathInfo(cleanPath, info)
 }
 
+// recordResolvedPath fingerprints rawPath together with its resolved canonicalPath.
+// When rawPath has no symlinks (cleanRaw == cleanCanon), it records only cleanRaw.
+// When rawPath is a direct single-hop leaf symlink whose parent directory and target
+// are both canonical, it records both the symlink itself and cleanCanon. Multi-hop
+// symlink chains, intermediate symlink directories, or TOCTOU mismatches fail closed
+// by marking the fingerprint uncacheable.
+func (fp *gitValidationFingerprint) recordResolvedPath(rawPath, canonicalPath string) {
+	if fp == nil || fp.overflow || rawPath == "" {
+		return
+	}
+	if canonicalPath == "" {
+		fp.markUncacheable()
+		return
+	}
+	cleanRaw := filepath.Clean(rawPath)
+	cleanCanon := filepath.Clean(canonicalPath)
+	if cleanRaw == cleanCanon {
+		fp.recordLstat(cleanRaw)
+		return
+	}
+	parent := filepath.Dir(cleanRaw)
+	parentCanon, err := filepath.EvalSymlinks(parent)
+	if err != nil || parentCanon != parent {
+		fp.markUncacheable()
+		return
+	}
+	info, err := os.Lstat(cleanRaw)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		fp.markUncacheable()
+		return
+	}
+	linkDest, err := os.Readlink(cleanRaw)
+	if err != nil {
+		fp.markUncacheable()
+		return
+	}
+	if !filepath.IsAbs(linkDest) {
+		linkDest = filepath.Join(parent, linkDest)
+	}
+	if filepath.Clean(linkDest) != cleanCanon {
+		fp.markUncacheable()
+		return
+	}
+	fp.recordPathInfo(cleanRaw, info)
+	fp.recordLstat(cleanCanon)
+}
+
 func (fp *gitValidationFingerprint) recordAbsent(path string) {
 	if fp == nil || fp.overflow || path == "" {
 		return

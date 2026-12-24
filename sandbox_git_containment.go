@@ -363,6 +363,9 @@ func validateAlternatesContainment(ctx context.Context, objectsDir, boundary str
 		if !safepath.IsWithinRoot(boundary, resolvedTarget) {
 			return fmt.Errorf("git alternate object directory %q escapes workspace root %q", resolvedTarget, boundary)
 		}
+		if fp != nil {
+			fp.recordResolvedPath(target, resolvedTarget)
+		}
 		if err := validateAlternatesContainment(ctx, resolvedTarget, boundary, remainingTotal, visited, visitedEntries, visitedDirs, depth+1, fp); err != nil {
 			return err
 		}
