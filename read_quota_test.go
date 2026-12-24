@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -453,15 +454,62 @@ func TestZipCentralDirQuotaAccounting(t *testing.T) {
 		t.Fatalf("first getZipArchive failed: %v", err)
 	}
 	chargedAfterMiss := maxReadBytesPerExec - sbHit.ledger.remainingReadBytes()
-	if chargedAfterMiss != cdSize {
-		t.Fatalf("expected cache miss to charge exactly cdSize=%d, got %d", cdSize, chargedAfterMiss)
+	if chargedAfterMiss < cdSize || chargedAfterMiss > cdSize+maxZipInitOverheadBytes {
+		t.Fatalf("expected cache miss to charge actual init bytes in [%d, %d], got %d", cdSize, cdSize+maxZipInitOverheadBytes, chargedAfterMiss)
 	}
 	if _, err := sbHit.getZipArchive(zipPath); err != nil {
 		t.Fatalf("second getZipArchive failed: %v", err)
 	}
 	chargedAfterHit := maxReadBytesPerExec - sbHit.ledger.remainingReadBytes()
-	if chargedAfterHit != cdSize {
-		t.Fatalf("expected cache hit not to double-charge CD bytes, got %d want %d", chargedAfterHit, cdSize)
+	if chargedAfterHit != chargedAfterMiss {
+		t.Fatalf("expected cache hit not to double-charge CD bytes, got %d want %d", chargedAfterHit, chargedAfterMiss)
+	}
+
+	// 2b. Forged EOCD claiming cdSize=46 for a ~120 KiB CD must charge actual bytes read and enforce remaining quota.
+	forgedPath := filepath.Join(ws, "forged_quota_cd.zip")
+	rawQuotaZip, err := os.ReadFile(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgedEOCDOff := len(rawQuotaZip) - 22
+	binary.LittleEndian.PutUint32(rawQuotaZip[forgedEOCDOff+12:forgedEOCDOff+16], 46)
+	mustWriteBytes(t, forgedPath, rawQuotaZip)
+
+	sbForgedOK := &sandbox{
+		root:            ws,
+		realRoot:        ws,
+		readOnly:        true,
+		originals:       make(map[string]origFileSnap),
+		absByRel:        make(map[string]string),
+		committedOnDisk: make(map[string]bool),
+		staged:          make(map[string][]byte),
+		ledger:          newExecLedger(),
+	}
+	defer sbForgedOK.closeZipCache()
+	if _, err := sbForgedOK.getZipArchive(forgedPath); err != nil {
+		t.Fatalf("expected under-limit forged EOCD archive to open, got: %v", err)
+	}
+	forgedCharged := maxReadBytesPerExec - sbForgedOK.ledger.remainingReadBytes()
+	if forgedCharged < cdSize {
+		t.Fatalf("expected forged EOCD archive to charge actual init bytes >= %d (not forged 46), got %d", cdSize, forgedCharged)
+	}
+
+	sbForgedLow := &sandbox{
+		root:            ws,
+		realRoot:        ws,
+		readOnly:        true,
+		originals:       make(map[string]origFileSnap),
+		absByRel:        make(map[string]string),
+		committedOnDisk: make(map[string]bool),
+		staged:          make(map[string][]byte),
+		ledger:          newExecLedger(),
+	}
+	defer sbForgedLow.closeZipCache()
+	if err := sbForgedLow.ledger.recordReadBytes(maxReadBytesPerExec - 16*1024); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sbForgedLow.getZipArchive(forgedPath); err == nil || !strings.Contains(err.Error(), "file read byte quota exceeded") {
+		t.Fatalf("expected forged EOCD archive to fail quota check during init with 16 KiB remaining, got: %v", err)
 	}
 
 	// 3. End-to-end zip.list, zip.read, and zip.grep enforce cumulative execLedger quota across cache misses.

@@ -1316,3 +1316,132 @@ func TestZipCacheFreshnessUsesPinnedRootLstat(t *testing.T) {
 		t.Fatalf("getZipArchive after ancestor symlink swap unexpectedly succeeded: %+v", za4)
 	}
 }
+
+func TestZipOpenRejectsForgedEOCDCentralDirectoryDifferential(t *testing.T) {
+	ws := t.TempDir()
+
+	// 1. Crafted ~10.03 MiB central directory (175 entries * 60,000-byte comments) with forged EOCD cdSize=46.
+	// Go archive/zip resets baseOffset=0 when it finds a valid CD header at cdOffset and reads past cdSize.
+	bigForgedPath := filepath.Join(ws, "forged_10mib_cd.zip")
+	makeCommentedZip(t, bigForgedPath, 175, 60_000)
+	rawBig, err := os.ReadFile(bigForgedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eocdOff := len(rawBig) - 22
+	binary.LittleEndian.PutUint32(rawBig[eocdOff+12:eocdOff+16], 46)
+	mustWriteBytes(t, bigForgedPath, rawBig)
+
+	// Verify file handle is closed on error and archive is not cached.
+	var openedFile *os.File
+	cache := newZipArchiveCache(maxCachedZipArchives)
+	defer cache.closeAll()
+	ledger := newExecLedger()
+	_, err = cache.getWithOpener(bigForgedPath, false, ledger, func(p string) (*os.File, os.FileInfo, error) {
+		f, err := os.Open(p)
+		if err != nil {
+			return nil, nil, err
+		}
+		info, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			return nil, nil, err
+		}
+		openedFile = f
+		return f, info, nil
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "zip central directory size") {
+		t.Fatalf("expected central directory size error for forged 10 MiB CD, got: %v", err)
+	}
+	if len(cache.entries) != 0 || cache.totalCDBytes != 0 {
+		t.Fatalf("expected rejected forged archive not to be cached, entries=%d totalCDBytes=%d", len(cache.entries), cache.totalCDBytes)
+	}
+	if openedFile == nil {
+		t.Fatalf("expected opener to be invoked")
+	}
+	if _, statErr := openedFile.Stat(); !errors.Is(statErr, os.ErrClosed) {
+		t.Fatalf("expected file handle to be closed on rejection, got: %v", statErr)
+	}
+	charged := maxReadBytesPerExec - ledger.remainingReadBytes()
+	if charged <= maxZipCentralDirBytes || charged > maxZipCentralDirBytes+maxZipInitOverheadBytes+1 {
+		t.Fatalf("expected abort right after crossing init limit, charged=%d", charged)
+	}
+
+	// End-to-end code_read checks reject forged 10 MiB CD across zip.list, zip.read, and zip.grep.
+	for _, code := range []string{
+		`zip.list("forged_10mib_cd.zip", { maxEntries: 1 })`,
+		`zip.read("forged_10mib_cd.zip", "e_00000.txt")`,
+		`zip.grep("forged_10mib_cd.zip", "hello")`,
+	} {
+		res := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: true,
+			Code:     code,
+		})
+		if res.Error == "" || !strings.Contains(res.Error, "zip central directory size") {
+			t.Fatalf("%s: expected central directory size error, got err=%q result=%v", code, res.Error, res.Result)
+		}
+	}
+
+	// 2. Synthetic ZIP64 archive with cdSize == 0xffff sentinel + ZIP64 locator reporting > 8 MiB CD
+	// must be rejected at pre-check without consuming read budget.
+	validLocSig := [4]byte{0x50, 0x4b, 0x06, 0x07}
+	validZ64Sig := [4]byte{0x50, 0x4b, 0x06, 0x06}
+	const bigZ64CDSize = uint64(maxZipCentralDirBytes + 1024)
+	z64Raw, z64EOCDOff := buildSyntheticZip64Image(0, bigZ64CDSize, 0, 0xffff, validLocSig, validZ64Sig, nil, nil)
+	// Pad file so resolveZip64EOCD's cdSizeU <= size check passes and triggers findZipEOCD pre-check.
+	padLen := int(bigZ64CDSize) + 128
+	fullZ64 := make([]byte, padLen+len(z64Raw))
+	copy(fullZ64[padLen:], z64Raw)
+	// Patch ZIP64 locator offset to point to padded ZIP64 EOCD record (padLen + 64).
+	locStart := padLen + int(z64EOCDOff) - 20
+	binary.LittleEndian.PutUint64(fullZ64[locStart+8:locStart+16], uint64(padLen+64))
+	z64Path := filepath.Join(ws, "z64_ffff_oversized.zip")
+	mustWriteBytes(t, z64Path, fullZ64)
+
+	z64Ledger := newExecLedger()
+	if _, _, _, _, _, err := openZipReader(z64Path, z64Ledger); err == nil || !strings.Contains(err.Error(), "zip central directory size") {
+		t.Fatalf("expected ZIP64 0xffff cdSize sentinel oversized archive to be rejected, got: %v", err)
+	}
+	if rem := z64Ledger.remainingReadBytes(); rem != maxReadBytesPerExec {
+		t.Fatalf("expected ZIP64 pre-check rejection to consume 0 read budget, remaining=%d", rem)
+	}
+
+	// 3. Under-limit archive with forged cdSize=46 opens cleanly, caches accurately, and allows
+	// subsequent zip.read and zip.grep calls after boundedZipInitReader switches to pass-through mode.
+	smallForgedPath := filepath.Join(ws, "forged_small_ok.zip")
+	writeTestZip(t, smallForgedPath, []zipTestEntry{
+		{name: "a.txt", data: []byte("alpha line\nmatch-here\n")},
+		{name: "b.txt", data: []byte("beta content\n")},
+	})
+	rawSmall, err := os.ReadFile(smallForgedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	smallEOCDOff := len(rawSmall) - 22
+	binary.LittleEndian.PutUint32(rawSmall[smallEOCDOff+12:smallEOCDOff+16], 46)
+	mustWriteBytes(t, smallForgedPath, rawSmall)
+
+	sessID := "test-zip-passthrough-after-init"
+	t.Cleanup(func() {
+		globalSessionPool.acquire(sessID, true, true)
+	})
+	resOK := runCodeExec(ExecRequest{
+		Cwd:       ws,
+		ReadOnly:  true,
+		SessionId: sessID,
+		Code: `({
+			list: zip.list("forged_small_ok.zip").length,
+			readA: zip.read("forged_small_ok.zip", "a.txt"),
+			readB: zip.read("forged_small_ok.zip", "b.txt"),
+			grep: zip.grep("forged_small_ok.zip", "match-here").length,
+		})`,
+	})
+	if resOK.Error != "" {
+		t.Fatalf("expected under-limit forged archive read/grep after init to succeed, got err=%q", resOK.Error)
+	}
+	m := resOK.Result.(map[string]any)
+	if m["readA"] != "alpha line\nmatch-here\n" || m["readB"] != "beta content\n" {
+		t.Fatalf("unexpected entry contents: %#v", m)
+	}
+}
