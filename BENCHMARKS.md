@@ -34,7 +34,53 @@ Executed on **`Poly-Bot`** (`c0bd11e6`) comparing `native` vs. `codemode` **befo
 
 *(After vs. Before: `-6.9%` total prompt, `-11.2%` cache read, `12 -> 11` steps, `9 -> 8` calls, `-11.8%` wall time; interactive sessions loading `SKILL.md` additionally save ~3,300 tokens on Turn 1.)*
 
-## 3. Live A/B Results — `gemini-helium-high` (`high`, v3)
+## 3. Live 3-Arm A/B Results — `gemini-helium-medium` (`medium`, Native vs. Code Mode vs. Hybrid)
+
+Fresh Low → High refactor suite on **`Poly-Bot`** (`c0bd11e6`) using `code-mode-mcp` (`da486d7`).
+
+**9/9 PASS** (`score = 1.00`, `100%` arm compliant).
+
+| Task | Arm | Steps | Calls (Nat/CM) | Uncached In | Cache Read | Total Prompt | Out (Think) | Billed (1:0:1) | W(1:0.1:1) | W(1:0.25:1) | Time |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **T1 Low** (`polybot-low-slug-helpers`: 2 files, helper extraction + tests) | `native` | 6 | 7 (7/0) | 58,657* | 85,978* | 144,635 | 5,696 (1,577) | 64,353* | 72,951* | 85,848* | 47.3s |
+| **T1 Low** (`polybot-low-slug-helpers`) | **`codemode`** | **4** | **4 (0/4)** | **32,693** | **68,116** | **100,809** | **5,067** (2,012) | **37,760** | **44,572** | **54,789** | **31.9s** |
+| **T1 Low** (`polybot-low-slug-helpers`) | `hybrid` | 6 | 6 (5/1) | 34,444 | 111,700 | 146,144 | 5,204 (2,000) | 39,648 | 50,818 | 67,573 | 48.0s |
+| **T2 Med** (`polybot-med-timeframe-rename`: 9 files / 4 pkgs + tests) | `native` | 6 | 20 (20/0) | 34,490 | 111,629 | 146,119 | 4,390 (790) | 38,880 | 50,043 | 66,787 | 69.1s |
+| **T2 Med** (`polybot-med-timeframe-rename`) | **`codemode`** | **3** | **2 (0/2)** | **25,638** | **39,095** | **64,733** | **3,052** (1,271) | **28,690** | **32,600** | **38,464** | **61.1s** |
+| **T2 Med** (`polybot-med-timeframe-rename`) | `hybrid` | 7 | 15 (12/3) | 33,672 | 135,898 | 169,570 | 4,759 (1,289) | 38,431 | 52,021 | 72,406 | 79.2s |
+| **T3 High** (`polybot-high-lockdatadir`: 16 files / 6 pkgs + build tags + `cmd/AGENTS.md`) | `native` | 6 | 19 (19/0) | 31,488 | 103,768 | 135,256 | 3,994 (1,301) | 35,482 | 45,859 | 61,424 | 84.9s |
+| **T3 High** (`polybot-high-lockdatadir`) | **`codemode`** | **4** | **3 (0/3)** | **25,922** | **60,011** | **85,933** | **3,143** (1,272) | **29,065** | **35,066** | **44,068** | **65.3s** |
+| **T3 High** (`polybot-high-lockdatadir`) | `hybrid` | 7 | 6 (3/3) | 34,798 | 121,726 | 156,524 | 3,413 (1,104) | 38,211 | 50,384 | 68,642 | 69.8s |
+| **TOTAL (3 tasks)** | `native` (raw) | 18 | 46 (46/0) | 124,635 | 301,375 | 426,010 | 14,080 (3,668) | 138,715 | 168,852 | 214,059 | 201.4s |
+| **TOTAL (3 tasks)** | `native` (cache-norm†) | 18 | 46 (46/0) | 98,463 | 327,547 | 426,010 | 14,080 (3,668) | 112,543 | 145,298 | 194,430 | 201.4s |
+| **TOTAL (3 tasks)** | **`codemode`** | **11 (-38.9%)** | **9 (0/9)** | **84,253 (-14.4%†)** | **167,222 (-48.9%†)** | **251,475 (-41.0%)** | **11,262 (-20.0%)** | **95,515 (-15.1%†)** | **112,237 (-22.8%†)** | **137,320 (-29.4%†)** | **158.3s (-21.4%)** |
+| **TOTAL (3 tasks)** | `hybrid` | 20 (+11.1%) | 27 (20/7) | 102,914 (+4.5%†) | 369,324 (+12.8%†) | 472,238 (+10.9%) | 13,376 (-5.0%) | 116,290 (+3.3%†) | 153,222 (+5.5%†) | 208,621 (+7.3%†) | 197.0s (-2.2%) |
+| **T2 + T3 only** *(no cache miss)* | `native` | 12 | 39 (39/0) | 65,978 | 215,397 | 281,375 | 8,384 | 74,362 | 95,902 | 128,211 | 154.1s |
+| **T2 + T3 only** *(no cache miss)* | **`codemode`** | **7** | **5 (0/5)** | **51,560 (-21.9%)** | **99,106 (-54.0%)** | **150,666 (-46.5%)** | **6,195 (-26.1%)** | **57,755 (-22.3%)** | **67,666 (-29.4%)** | **82,532 (-35.6%)** | **126.4s (-18.0%)** |
+| **T2 + T3 only** *(no cache miss)* | `hybrid` | 14 | 21 (15/6) | 68,470 (+3.8%) | 257,624 (+19.6%) | 326,094 (+15.9%) | 8,172 (-2.5%) | 76,642 (+3.1%) | 102,404 (+6.8%) | 141,048 (+10.0%) | 149.0s (-3.3%) |
+
+`* / †` Only `T1 native` step 11 experienced a provider prompt-cache eviction (`in=28,221, cache=0`); shifting `26,172` tokens (matching step 13's `cache=26,172`) to cache read yields the `†` comparison. All T2 and T3 runs had zero cache misses.
+
+### Real Gemini 4 / Gemini Helium Pricing Re-Score
+
+Global standard paid rates (`ai.google.dev` / Vertex AI) share a **`1 : 0.05 : 5`** ratio across Gemini 4 tiers (Hydrogen/Helium `$1.50 / $0.075 / $7.50` per 1M, Neon `$3.00 / $0.15 / $15.00`, Carbon `$4.00 / $0.20 / $20.00`) — implicit caching only, **95% cache-read discount (`0.05x`)**, and output/thinking at **`5x`** input. Starting **January 12, 2027**, cache writes move to **`1.25x`** base input (default 5-minute TTL, opt-out via `cache_control`) while cache reads stay `0.05x`.
+
+| Slice | Pricing (`In/Write : CacheRead : Out`) | `native` | `codemode` | `hybrid` |
+|---|---|---:|---:|---:|
+| **All 3 tasks (raw)** | Current `1 : 0.05 : 5` | $0.3152 | **$0.2234 (-29.1%)** | $0.2824 (-10.4%) |
+| **All 3 tasks (T1 cache-norm†)** | Current `1 : 0.05 : 5` | $0.2779 | **$0.2234 (-19.6%)** | $0.2824 (+1.6%) |
+| **T2 + T3 only** *(no cache miss)* | Current `1 : 0.05 : 5` | $0.1780 | **$0.1312 (-26.3%)** | $0.1833 (+3.0%) |
+| **All 3 tasks (T1 cache-norm†)** | Jan 12, 2027 `1.25 : 0.05 : 5`‡ | $0.3148 | **$0.2550 (-19.0%)** | $0.3210 (+2.0%) |
+| **T2 + T3 only** *(no cache miss)* | Jan 12, 2027 `1.25 : 0.05 : 5`‡ | $0.2027 | **$0.1506 (-25.7%)** | $0.2090 (+3.1%) |
+
+`‡` Upper bound treating all uncached input as cache writes, since `agy` stream-json does not separate cache-write vs. non-cached input tokens.
+
+### Tool-Call & Diff Audit
+- **`codemode`:** **0/9** failed calls, errors, truncations, or retries. On T3, `fs.replaceAll(..., { wholeWord: true })` preserved `TestLockDataDirTightensPermissiveDirectory` (14 changed lines in `lock_unix_test.go`), while `native` and `hybrid` also renamed the test function (16 lines).
+- **`hybrid`:** 1 failed `code_read` call on T1 (`script:` instead of `code:`, retried on the next step); T2 and T3 also spent Turn 1 reading `code_read.json` / `code_exec.json` schemas, and T2 followed the 1–9 file `edit_file` cutoff instead of batching in `code_exec`.
+- **`native`:** 1 `run_command` exit code `1` (empty output) on T1.
+
+## 4. Live A/B Results — `gemini-helium-high` (`high`, v3)
 
 Latest run after `sh.check` args-array guard, lossless `json.Compact` overflow compaction, `fs.callers` empty-field omission, single-object `fs.edit(path, { target, replacement }, opts?)`, `readLines(p, s?, e?)` docs, and the `9600/10000` B output cap.
 
@@ -53,7 +99,7 @@ Latest run after `sh.check` args-array guard, lossless `json.Compact` overflow c
 
 *(Weighted cost columns apply cache-read weights of `0.1x` and `0.25x` relative to uncached input and output tokens; `Billed (1:0:1)` is `Uncached In + Out`.)*
 
-## 4. Iteration Progression Across Runs (3-Task Combined `codemode` vs `native`)
+## 5. Iteration Progression Across Runs (3-Task Combined `codemode` vs `native`)
 
 | Run | Model / Effort | Changes Tested | Steps (Nat -> CM) | Calls (Nat -> CM) | Total Prompt Delta | Uncached In Delta | Billed (1:0:1) Delta | W(1:0.1:1) Delta | W(1:0.25:1) Delta | Time Delta |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -66,13 +112,14 @@ Latest run after `sh.check` args-array guard, lossless `json.Compact` overflow c
 - Before adding the compact API hint to `hybrid` in `bench/worktree_runner.go`, `hybrid` spent Step 1 reading `SKILL.md` and MCP tool schemas (`+20.4%` prompt / `+2.2%` billed vs `native` on XHigh).
 - With the API hint added (v1 `gemini-helium-high`), `hybrid` flipped to **`-14.7%` prompt / `-16.2%` billed / `-15.7%` W(1:0.1:1) / `-12.7%` time** across the 3 tasks (`18` steps vs `17`, `15` calls vs `49`).
 
-## 5. Key Empirical Findings
+## 6. Key Empirical Findings
 
 1. **Host (`agy`) `call_mcp_tool` inline cap is ~10 KB:** Probing `echo_size` via a temporary stdio MCP server showed `10,000 B` arrives inline while `11,000 B` (and `12K / 13.5K / 15K / 16K / 24K / 32K / 46K`) spill to disk (`output.txt`), unlike native `read_file` (46,080 B). Setting `defaultMaxOutByte = 9600` / `maxOutByteLimit = 10000` maximizes inline capacity while reserving 400 B for truncation/meta footers.
 2. **Task-size crossover:** On tiny 1-file tasks (`Task 1`), `native` and `codemode` are effectively tied (`+1.2%` billed / `-3.6%` wall time in v3) once pretty-JSON overflow, empty caller fields, and 2-arg `fs.edit` retries are eliminated. On cross-package audits (`Task 2`) and 10+ file refactors (`Task 3`), `codemode` cuts total prompt tokens by **53–75%** and tool calls by **4–8.5x**.
 3. **Cache hit % vs total cost:** Headline cache hit % can look lower on `codemode` (e.g., `59%` vs `72%` on Task 2) purely because Step 1 is always uncached (~16–16.5 KB cold prefix); Step 2+ consistently hits ~99–100% of the prior turn's prefix. Fewer turns beat a higher cache hit % on every cost metric.
+4. **Hardcoded sensitivity weights vs. Gemini 4 pricing:** `code-mode-bench` prints `Billed (1:0:1)`, `W(1:0.1:1)`, and `W(1:0.25:1)` because `agy` stream-json emits raw token counts only. Against Gemini 4's actual `1 : 0.05 : 5` rate, `0.1x` overstates cache reads slightly while `1x` output understates the real `5x` output multiplier; the net real-dollar savings (`-19.6%` cache-norm / `-26.3%` T2+T3) land between `Billed (1:0:1)` and `W(1:0.1:1)`.
 
-## 6. Reproduce
+## 7. Reproduce
 
 ```bash
 go build -o bin/code-mode-mcp .
@@ -87,7 +134,7 @@ go build -o bin/code-mode-bench ./cmd/bench
   -ref HEAD \
   -model gemini-helium-high \
   -effort high \
-  -arms native,codemode \
+  -arms native,codemode,hybrid \
   -prompt "Audit all production callers of ..." \
   -verify "go test ./..."
 ```
