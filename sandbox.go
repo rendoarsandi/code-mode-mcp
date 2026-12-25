@@ -528,15 +528,20 @@ func stageRequestFiles(sb *sandbox, vm *goja.Runtime, sess *vmSession, req ExecR
 		sess.boundFilesGlobal = true
 	}
 	for _, relPath := range filePaths {
-		data := []byte(req.Files[relPath])
+		raw := req.Files[relPath]
 		abs, rel, resolveErr := sb.resolvePath(relPath)
 		var stageErr error
 		if resolveErr != nil {
 			stageErr = resolveErr
-		} else if allowErr := sb.checkWriteAllowedData(abs, rel, data); allowErr != nil {
-			stageErr = allowErr
-		} else if wErr := sb.stageWriteResolved(abs, rel, data, nil, false); wErr != nil {
-			stageErr = wErr
+		} else if int64(len(raw)) > sb.ledger.remainingWriteBytes() {
+			stageErr = writeQuotaExceededError()
+		} else {
+			data := []byte(raw)
+			if allowErr := sb.checkWriteAllowedData(abs, rel, data); allowErr != nil {
+				stageErr = allowErr
+			} else if wErr := sb.stageWriteResolved(abs, rel, data, nil, false); wErr != nil {
+				stageErr = wErr
+			}
 		}
 		if stageErr != nil {
 			rolledBack := sb.atomic && !sb.dryRun && len(sb.stagedOrder) > 0

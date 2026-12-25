@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -26,6 +27,9 @@ func fsWrite(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	}
 	if err := sb.checkWriteAllowed(abs, rel); err != nil {
 		panic(vm.NewGoError(err))
+	}
+	if int64(len(content)) > sb.ledger.remainingWriteBytes() {
+		panic(vm.NewGoError(writeQuotaExceededError()))
 	}
 	if err := sb.stageWriteResolved(abs, rel, []byte(content), nil, false); err != nil {
 		panic(vm.NewGoError(err))
@@ -299,6 +303,7 @@ type fsEditFailure struct {
 	soft bool
 	occ  int
 	msg  string
+	err  error
 }
 
 func matchLineNumbersHint(data []byte, spans [][2]int) string {
@@ -326,6 +331,10 @@ func matchLineNumbersHint(data []byte, spans [][2]int) string {
 }
 
 func applyFSEditSpec(curBytes []byte, rel string, idx int, sp fsEditSpec, isMulti bool, fnName string) ([]byte, int, bool, *fsEditFailure) {
+	return applyFSEditSpecBounded(curBytes, rel, idx, sp, isMulti, fnName, maxWriteBytesPerExec)
+}
+
+func applyFSEditSpecBounded(curBytes []byte, rel string, idx int, sp fsEditSpec, isMulti bool, fnName string, maxBytes int64) ([]byte, int, bool, *fsEditFailure) {
 	spans := findLiteralMatchesBytes(curBytes, []byte(sp.target), sp.opts.wholeWord)
 	count := len(spans)
 	if sp.opts.expectCount > 0 && count != sp.opts.expectCount {
@@ -366,10 +375,26 @@ func applyFSEditSpec(curBytes []byte, rel string, idx int, sp fsEditSpec, isMult
 			msg:  fmt.Sprintf("%starget %q matched %d times in %s%s (use fs.replaceAll(...), pass { replaceAll: true }, add surrounding context, or use fs.editLines)", fsEditErrorPrefix(fnName, isMulti, idx), previewFSEditTarget(sp.target), count, rel, matchLineNumbersHint(curBytes, spans)),
 		}
 	}
+	var (
+		out []byte
+		err error
+		occ int
+	)
 	if sp.opts.replaceAll || sp.opts.expectCount > 0 {
-		return applySpanReplacementsBytes(curBytes, spans, []byte(sp.replacement)), count, true, nil
+		out, err = applySpanReplacementsBytes(curBytes, spans, []byte(sp.replacement), maxBytes)
+		occ = count
+	} else {
+		out, err = applySpanReplacementsBytes(curBytes, spans[:1], []byte(sp.replacement), maxBytes)
+		occ = 1
 	}
-	return applySpanReplacementsBytes(curBytes, spans[:1], []byte(sp.replacement)), 1, true, nil
+	if err != nil {
+		return curBytes, 0, false, &fsEditFailure{
+			soft: false,
+			msg:  err.Error(),
+			err:  err,
+		}
+	}
+	return out, occ, true, nil
 }
 
 func isIdentRune(r rune) bool {
@@ -411,12 +436,23 @@ func findLiteralMatchesBytes(data, target []byte, wholeWord bool) [][2]int {
 	return spans
 }
 
-func applySpanReplacementsBytes(data []byte, spans [][2]int, replacement []byte) []byte {
-	outLen := len(data)
+func applySpanReplacementsBytes(data []byte, spans [][2]int, replacement []byte, maxBytes int64) ([]byte, error) {
+	outLen := int64(len(data))
+	repLen := int64(len(replacement))
 	for _, sp := range spans {
-		outLen += len(replacement) - (sp[1] - sp[0])
+		delta := repLen - int64(sp[1]-sp[0])
+		if delta > 0 && outLen > math.MaxInt64-delta {
+			return nil, writeQuotaExceededError()
+		}
+		if delta < 0 && outLen < math.MinInt64-delta {
+			return nil, writeQuotaExceededError()
+		}
+		outLen += delta
 	}
-	out := make([]byte, 0, outLen)
+	if outLen < 0 || outLen > maxBytes || outLen > int64(math.MaxInt) {
+		return nil, writeQuotaExceededError()
+	}
+	out := make([]byte, 0, int(outLen))
 	last := 0
 	for _, sp := range spans {
 		out = append(out, data[last:sp[0]]...)
@@ -424,7 +460,7 @@ func applySpanReplacementsBytes(data []byte, spans [][2]int, replacement []byte)
 		last = sp[1]
 	}
 	out = append(out, data[last:]...)
-	return out
+	return out, nil
 }
 
 func fsEdit(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
@@ -495,6 +531,7 @@ func fsReplaceAllMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goj
 	prepared := make([]preparedReplaceAllEdit, 0, min(len(paths), 16))
 	var softErrs []map[string]any
 	seenAbs := make(map[string]struct{}, len(paths))
+	batchBudget := sb.ledger.remainingWriteBytes()
 
 	// Phase 1: resolve, check write policy, read, and validate all specs before staging any write.
 	for i, pathArg := range paths {
@@ -545,7 +582,7 @@ func fsReplaceAllMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goj
 		for idx, sp := range specs {
 			var occ int
 			var applied bool
-			curBytes, occ, applied, fileFail = applyFSEditSpec(curBytes, rel, idx, sp, isMulti, fnName)
+			curBytes, occ, applied, fileFail = applyFSEditSpecBounded(curBytes, rel, idx, sp, isMulti, fnName, batchBudget)
 			if fileFail != nil {
 				break
 			}
@@ -555,6 +592,9 @@ func fsReplaceAllMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goj
 			}
 		}
 		if fileFail != nil {
+			if fileFail.err != nil {
+				panic(vm.NewGoError(fileFail.err))
+			}
 			if fileFail.soft {
 				softErrs = append(softErrs, map[string]any{"file": rel, "occurrences": fileFail.occ, "error": fileFail.msg})
 				continue
@@ -564,6 +604,10 @@ func fsReplaceAllMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goj
 		if editsApplied == 0 || bytes.Equal(curBytes, data) {
 			continue
 		}
+		if int64(len(curBytes)) > batchBudget {
+			panic(vm.NewGoError(writeQuotaExceededError()))
+		}
+		batchBudget -= int64(len(curBytes))
 		prepared = append(prepared, preparedReplaceAllEdit{
 			abs:      abs,
 			rel:      rel,
@@ -634,12 +678,16 @@ func fsEditWithDefaults(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall, b
 	totalOcc := 0
 	editsApplied := 0
 
+	remainingBudget := sb.ledger.remainingWriteBytes()
 	for idx, sp := range specs {
 		var occ int
 		var applied bool
 		var fail *fsEditFailure
-		curBytes, occ, applied, fail = applyFSEditSpec(curBytes, rel, idx, sp, isMulti, fnName)
+		curBytes, occ, applied, fail = applyFSEditSpecBounded(curBytes, rel, idx, sp, isMulti, fnName, remainingBudget)
 		if fail != nil {
+			if fail.err != nil {
+				panic(vm.NewGoError(fail.err))
+			}
 			return failFSEdit(vm, sb, rel, isMulti, fail.soft, fail.occ, fail.msg)
 		}
 		if applied {
@@ -761,7 +809,16 @@ func fsEditLines(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Val
 	if len(replacement) == spliceEnd-spliceStart && string(data[spliceStart:spliceEnd]) == replacement {
 		return vm.ToValue(map[string]any{"ok": true, "changed": false, "file": rel, "dryRun": sb.dryRun})
 	}
-	newBytes := make([]byte, spliceStart+len(replacement)+(len(data)-spliceEnd))
+	prefixSuffixLen := int64(spliceStart) + int64(len(data)-spliceEnd)
+	repLen := int64(len(replacement))
+	if repLen > math.MaxInt64-prefixSuffixLen {
+		panic(vm.NewGoError(writeQuotaExceededError()))
+	}
+	outLen := prefixSuffixLen + repLen
+	if outLen > sb.ledger.remainingWriteBytes() || outLen > int64(math.MaxInt) {
+		panic(vm.NewGoError(writeQuotaExceededError()))
+	}
+	newBytes := make([]byte, int(outLen))
 	n := copy(newBytes, data[:spliceStart])
 	n += copy(newBytes[n:], replacement)
 	copy(newBytes[n:], data[spliceEnd:])
