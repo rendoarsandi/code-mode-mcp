@@ -131,7 +131,17 @@ func formatExecMeta(res ExecResult) string {
 	return b.String()
 }
 
+func execMetaLen(res ExecResult, compactEdited bool) int {
+	var b strings.Builder
+	writeExecMetaWithCompact(&b, res, compactEdited)
+	return b.Len()
+}
+
 func writeExecMeta(b *strings.Builder, res ExecResult) {
+	writeExecMetaWithCompact(b, res, len(res.Diffs) > 0)
+}
+
+func writeExecMetaWithCompact(b *strings.Builder, res ExecResult, compactEdited bool) {
 	startLen := b.Len()
 	b.WriteByte('[')
 	appendInt(b, res.DurationMs)
@@ -153,7 +163,7 @@ func writeExecMeta(b *strings.Builder, res ExecResult) {
 	}
 	if len(res.EditedFiles) > 0 {
 		b.WriteString(" | edited=")
-		if len(res.Diffs) > 0 {
+		if compactEdited || len(res.Diffs) > 0 {
 			writeEditedFileCount(b, len(res.EditedFiles))
 		} else {
 			maxEdited := maxEditedFooterBytes
@@ -536,6 +546,12 @@ func renderExecStdoutBudgeted(res ExecResult, budget int) string {
 		if len(noticeStr) <= budget {
 			return noticeStr
 		}
+		if res.Truncated {
+			compact := formatCompactTruncationNotice(res, 0)
+			if len(compact) <= budget {
+				return compact
+			}
+		}
 		return ""
 	}
 	if !res.Truncated {
@@ -564,23 +580,81 @@ func renderExecStdoutBudgeted(res ExecResult, budget int) string {
 		b.WriteString(actualNotice)
 		return b.String()
 	}
-	if len(noticeStr) >= budget {
-		if budget > 1 {
-			return trimUTF8Prefix(trimmedStdout, budget-1) + "\n"
+
+	buildFullNotice := func(shown string) string {
+		adjusted := res
+		adjusted.Stdout = shown
+		adjusted.ShownBytes = len(shown)
+		if res.OutputId != "" || res.NextOffset > 0 {
+			adjusted.NextOffset = adjustedNextOffset(res, len(shown))
 		}
-		return ""
+		var nb strings.Builder
+		writeExecTruncationNotice(&nb, adjusted)
+		return nb.String()
 	}
-	stdoutBudget := budget - len(noticeStr) - 1
-	shown := snapHeadPrefix(trimmedStdout, stdoutBudget)
-	shown = strings.TrimRight(shown, "\n")
-	var b strings.Builder
-	b.Grow(len(shown) + 1 + len(noticeStr))
-	if len(shown) > 0 {
-		b.WriteString(shown)
-		b.WriteByte('\n')
+	if out, ok := renderTruncatedStdoutWithNotice(trimmedStdout, budget, buildFullNotice, len(noticeStr)); ok {
+		return out
 	}
-	b.WriteString(noticeStr)
-	return b.String()
+
+	initialCompact := formatCompactTruncationNotice(res, 0)
+	if out, ok := renderTruncatedStdoutWithNotice(trimmedStdout, budget, func(shown string) string {
+		return formatCompactTruncationNotice(res, len(shown))
+	}, len(initialCompact)); ok {
+		return out
+	}
+
+	if budget > 1 {
+		return trimUTF8Prefix(trimmedStdout, budget-1) + "\n"
+	}
+	return ""
+}
+
+func adjustedNextOffset(res ExecResult, shownLen int) int {
+	nextOff := res.OutputOffset + shownLen
+	if res.NextOffset > 0 && nextOff > res.NextOffset {
+		nextOff = res.NextOffset
+	}
+	return nextOff
+}
+
+func formatCompactTruncationNotice(res ExecResult, shownLen int) string {
+	if res.OutputId != "" {
+		return fmt.Sprintf("[truncated | outputId=%s nextOffset=%d]\n", res.OutputId, adjustedNextOffset(res, shownLen))
+	}
+	total := res.TotalBytes
+	if total <= 0 {
+		total = len(res.Stdout)
+	}
+	return fmt.Sprintf("[truncated: showed %d/%d bytes]\n", shownLen, total)
+}
+
+func renderTruncatedStdoutWithNotice(trimmedStdout string, budget int, buildNotice func(shown string) string, initialNoticeLen int) (string, bool) {
+	curNoticeLen := initialNoticeLen
+	for range 2 {
+		stdoutBudget := budget - curNoticeLen - 1
+		shown := ""
+		if stdoutBudget > 0 {
+			shown = snapHeadPrefix(trimmedStdout, stdoutBudget)
+			shown = strings.TrimRight(shown, "\n")
+		}
+		notice := buildNotice(shown)
+		needed := len(notice)
+		if len(shown) > 0 {
+			needed += len(shown) + 1
+		}
+		if needed <= budget {
+			var b strings.Builder
+			b.Grow(needed)
+			if len(shown) > 0 {
+				b.WriteString(shown)
+				b.WriteByte('\n')
+			}
+			b.WriteString(notice)
+			return b.String(), true
+		}
+		curNoticeLen = len(notice)
+	}
+	return "", false
 }
 
 func execDiffsNaturalLen(diffs []string) int {

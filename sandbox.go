@@ -596,10 +596,32 @@ func finalizeExecResult(sb *sandbox, vm *goja.Runtime, code string, val goja.Val
 		res.SyntaxWarnings = sb.syntaxWarnings
 		changes = scanned
 	}
+	var hasVal bool
+	if res.Error == "" {
+		var (
+			unwrapped any
+			pErr      string
+		)
+		if exportErr := tryGoja(vm, func() {
+			unwrapped, pErr, hasVal = unwrapGojaPromiseResultWithVM(nil, val, sb.readOnly)
+			if pErr == "" && hasVal {
+				res.Result = normalizeExportedResult(unwrapped, 0)
+			}
+		}); exportErr != nil {
+			res.Result = nil
+			hasVal = false
+			res.Error = appendJSModeHint(code, exportErr.Error(), sb.readOnly, sb.session != nil)
+		} else if pErr != "" {
+			res.Result = nil
+			hasVal = false
+			res.Error = pErr
+		}
+	}
+
 	res.DurationMs = time.Since(start).Milliseconds()
 
 	// Priority 1 & 2: Reserve exact metadata footer + critical error & diagnostics first.
-	metaBytes := len(formatExecMeta(res))
+	metaBytes := execMetaLen(res, false)
 	remain := max(maxOutByteLimit-metaBytes, 0)
 	diagReserve := 0
 	if len(res.SyntaxWarnings) > 0 || len(res.FailedChecks) > 0 || len(res.RunningJobs) > 0 {
@@ -618,12 +640,15 @@ func finalizeExecResult(sb *sandbox, vm *goja.Runtime, code string, val goja.Val
 	// Reserve a modest diff floor when edits occurred so large stdout does not starve diff summaries.
 	diffFloor := 0
 	if sb.diffMode != "none" && len(changes) > 0 && remain > 0 {
+		// Diffs will render, so writeExecMeta collapses EditedFiles to a compact file count.
+		metaBytes = execMetaLen(res, true)
+		remain = max(maxOutByteLimit-metaBytes-errLen-diagLen, 0)
 		diffFloor = min(len(changes)*48+64, min(remain/3, 1500))
 		diffFloor = min(diffFloor, remain)
 	}
 
 	// Finalize stdout with exact accounting on both non-truncated and truncated paths.
-	hasResult := res.Error == "" && val != nil && !goja.IsUndefined(val) && !goja.IsNull(val)
+	hasResult := res.Error == "" && hasVal && res.Result != nil
 	stdoutTotal := sb.out.TotalBytes()
 	maxNonTruncStdout := min(cfg.maxOut, max(remain-diffFloor-1, 0))
 	if stdoutTotal > maxNonTruncStdout {
@@ -657,30 +682,10 @@ func finalizeExecResult(sb *sandbox, vm *goja.Runtime, code string, val goja.Val
 		return res
 	}
 
-	// Priority 5: Export inline result and memoize/cache using exact remaining budget.
-	var (
-		unwrapped any
-		pErr      string
-		hasVal    bool
-	)
-	if exportErr := tryGoja(vm, func() {
-		unwrapped, pErr, hasVal = unwrapGojaPromiseResultWithVM(nil, val, sb.readOnly)
-		if pErr == "" && hasVal {
-			res.Result = normalizeExportedResult(unwrapped, 0)
-		}
-	}); exportErr != nil {
-		res.Result = nil
-		res.Error = appendJSModeHint(code, exportErr.Error(), sb.readOnly, sb.session != nil)
-		cacheOversizedError(&res, cfg.sessionID, sb.root, max(maxOutByteLimit-metaBytes, 0))
-	} else if pErr != "" {
-		res.Error = pErr
-		cacheOversizedError(&res, cfg.sessionID, sb.root, max(maxOutByteLimit-metaBytes, 0))
-	} else if hasVal {
+	// Priority 5: Memoize/cache inline result using exact remaining budget.
+	if hasVal && res.Result != nil {
 		diffsLen := execDiffsNaturalLen(res.Diffs)
-		finalMetaBytes := metaBytes
-		if len(res.Diffs) > 0 {
-			finalMetaBytes = len(formatExecMeta(res))
-		}
+		finalMetaBytes := len(formatExecMeta(res))
 		tailReserved := diffsLen + diagLen + errLen + finalMetaBytes
 		envelopeRemain := max(maxOutByteLimit-stdoutBlockLen-tailReserved, 0)
 		cacheTruncatedInlineResultWithBudgets(&res, cfg.sessionID, sb.root, stdoutBlockLen, tailReserved, envelopeRemain)
