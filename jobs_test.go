@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -2035,5 +2036,287 @@ func TestBackgroundJobIsolationIntegration(t *testing.T) {
 		}
 	})
 }
+
+func waitForPIDFile(t *testing.T, path string, timeout time.Duration) int {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if data, err := os.ReadFile(path); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+				return pid
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for pid file %s", path)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestJobManagerKillDetachedGrandchildReleasesSlot(t *testing.T) {
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid not available")
+	}
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "detached.pid")
+	t.Cleanup(func() {
+		if data, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	})
+
+	m := newJobManager()
+	t.Cleanup(m.KillAll)
+
+	job, err := m.Spawn("sess-detached", dir, "setsid sleep 15 </dev/null & echo $! > detached.pid; wait", "")
+	if err != nil {
+		t.Fatalf("Spawn failed: %v", err)
+	}
+	// Wait until the detached grandchild has started and written its PID.
+	_ = waitForPIDFile(t, pidFile, 2*time.Second)
+
+	t0 := time.Now()
+	res, err := m.Kill("sess-detached", dir, job.id)
+	elapsed := time.Since(t0)
+	if err != nil {
+		t.Fatalf("Kill failed: %v", err)
+	}
+	if res["wasRunning"] != true {
+		t.Fatalf("expected wasRunning=true, got %+v", res)
+	}
+	if res["running"] != false {
+		t.Fatalf("expected running=false after Kill, got %+v (elapsed=%v)", res, elapsed)
+	}
+	if elapsed >= 3*time.Second {
+		t.Fatalf("expected Kill to release slot within 3s, took %v", elapsed)
+	}
+
+	m.mu.Lock()
+	runningLen := len(m.running)
+	m.mu.Unlock()
+	if runningLen != 0 || m.HasRunningJobs() {
+		t.Fatalf("expected 0 running jobs after Kill, got len(m.running)=%d HasRunningJobs=%v", runningLen, m.HasRunningJobs())
+	}
+
+	// Verify a new job can immediately use the freed slot.
+	nextJob, err := m.Spawn("sess-detached", dir, "printf ok", "")
+	if err != nil {
+		t.Fatalf("Spawn after Kill failed: %v", err)
+	}
+	select {
+	case <-nextJob.done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("follow-up job did not finish promptly")
+	}
+}
+
+func TestJobManagerTTLExpiryReleasesSlot(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "child.pid")
+
+	m := newJobManager()
+	m.maxLifetime = 300 * time.Millisecond
+	t.Cleanup(m.KillAll)
+
+	job, err := m.Spawn("sess-ttl", dir, "sleep 15 & echo $! > child.pid; wait", "")
+	if err != nil {
+		t.Fatalf("Spawn failed: %v", err)
+	}
+	childPID := waitForPIDFile(t, pidFile, 2*time.Second)
+
+	select {
+	case <-job.done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected job.done to close automatically after TTL expiry")
+	}
+
+	m.mu.Lock()
+	runningLen := len(m.running)
+	m.mu.Unlock()
+	if runningLen != 0 || m.HasRunningJobs() {
+		t.Fatalf("expected 0 running jobs after TTL expiry, got len(m.running)=%d HasRunningJobs=%v", runningLen, m.HasRunningJobs())
+	}
+	waitForPIDDead(t, childPID, 1*time.Second)
+
+	// Verify the freed slot can be reused.
+	nextJob, err := m.Spawn("sess-ttl", dir, "printf ttl-ok", "")
+	if err != nil {
+		t.Fatalf("Spawn after TTL expiry failed: %v", err)
+	}
+	select {
+	case <-nextJob.done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("follow-up job did not finish promptly")
+	}
+}
+
+func TestRunShutdownKillsActiveJobs(t *testing.T) {
+	prev := globalJobs
+	globalJobs = newJobManager()
+	t.Cleanup(func() {
+		globalJobs.KillAll()
+		globalJobs = prev
+	})
+
+	dir := t.TempDir()
+	pidFile1 := filepath.Join(dir, "child1.pid")
+	pidFile2 := filepath.Join(dir, "child2.pid")
+
+	job1, err := globalJobs.Spawn("sess-shutdown", dir, "sleep 15 & echo $! > child1.pid; wait", "")
+	if err != nil {
+		t.Fatalf("Spawn job1 failed: %v", err)
+	}
+	job2, err := globalJobs.Spawn("", dir, "sleep 15 & echo $! > child2.pid; wait", "")
+	if err != nil {
+		t.Fatalf("Spawn job2 failed: %v", err)
+	}
+	pid1 := waitForPIDFile(t, pidFile1, 2*time.Second)
+	pid2 := waitForPIDFile(t, pidFile2, 2*time.Second)
+
+	code := run(
+		nil,
+		strings.NewReader(""),
+		io.Discard,
+		io.Discard,
+		func(string) string { return "" },
+		func(io.Reader, io.Writer, int) error { return nil },
+	)
+	if code != 0 {
+		t.Fatalf("expected run() exit code 0, got %d", code)
+	}
+
+	select {
+	case <-job1.done:
+	default:
+		t.Fatalf("expected job1.done to be closed after run() returned")
+	}
+	select {
+	case <-job2.done:
+	default:
+		t.Fatalf("expected job2.done to be closed after run() returned")
+	}
+	if globalJobs.HasRunningJobs() {
+		t.Fatalf("expected no running jobs after run() shutdown")
+	}
+	waitForPIDDead(t, pid1, 1*time.Second)
+	waitForPIDDead(t, pid2, 1*time.Second)
+}
+
+func TestSessionResetAndEvictionKillsSessionJobs(t *testing.T) {
+	prev := globalJobs
+	globalJobs = newJobManager()
+	t.Cleanup(func() {
+		globalJobs.KillAll()
+		globalJobs = prev
+	})
+
+	t.Run("resetSession", func(t *testing.T) {
+		ws := t.TempDir()
+		pidFileA := filepath.Join(ws, "a.pid")
+		pidFileB := filepath.Join(ws, "b.pid")
+
+		rA := runCodeExec(ExecRequest{
+			Cwd:       ws,
+			SessionId: "sess-reset-a",
+			Code:      `sh.spawn("sleep 15 & echo $! > a.pid; wait")`,
+		})
+		if rA.Error != "" {
+			t.Fatalf("spawn sess-reset-a failed: %s", rA.Error)
+		}
+		rB := runCodeExec(ExecRequest{
+			Cwd:       ws,
+			SessionId: "sess-reset-b",
+			Code:      `sh.spawn("sleep 15 & echo $! > b.pid; wait")`,
+		})
+		if rB.Error != "" {
+			t.Fatalf("spawn sess-reset-b failed: %s", rB.Error)
+		}
+		jobIDB, err := strconv.Atoi(fmt.Sprint(rB.Result.(map[string]any)["jobId"]))
+		if err != nil || jobIDB <= 0 {
+			t.Fatalf("unexpected jobId for sess-reset-b: %v (%v)", rB.Result, err)
+		}
+		t.Cleanup(func() { _, _ = globalJobs.Kill("sess-reset-b", rB.resolvedCwd, jobIDB) })
+
+		pidA := waitForPIDFile(t, pidFileA, 2*time.Second)
+		_ = waitForPIDFile(t, pidFileB, 2*time.Second)
+
+		// Resetting sess-reset-a should terminate sess-reset-a's job only.
+		rReset := runCodeExec(ExecRequest{
+			Cwd:          ws,
+			SessionId:    "sess-reset-a",
+			ResetSession: true,
+			Code:         `sh.jobs().filter(j => j.running).length`,
+		})
+		if rReset.Error != "" {
+			t.Fatalf("reset sess-reset-a failed: %s", rReset.Error)
+		}
+		if fmt.Sprint(rReset.Result) != "0" {
+			t.Fatalf("expected 0 running jobs in sess-reset-a after reset, got %v", rReset.Result)
+		}
+		waitForPIDDead(t, pidA, 1*time.Second)
+
+		// sess-reset-b's job must still be running.
+		if runningB := globalJobs.RunningSummaries("sess-reset-b", rB.resolvedCwd); len(runningB) != 1 {
+			t.Fatalf("expected sess-reset-b job to remain running, got %+v", runningB)
+		}
+
+		// Resetting a read-only code_read session with the same sessionId must NOT kill sess-reset-b's job.
+		rReadReset := runCodeExec(ExecRequest{
+			Cwd:          ws,
+			SessionId:    "sess-reset-b",
+			ReadOnly:     true,
+			ResetSession: true,
+			Code:         `1 + 1`,
+		})
+		if rReadReset.Error != "" {
+			t.Fatalf("read-only reset failed: %s", rReadReset.Error)
+		}
+		if runningB := globalJobs.RunningSummaries("sess-reset-b", rB.resolvedCwd); len(runningB) != 1 {
+			t.Fatalf("expected read-only reset not to kill rw session job, got %+v", runningB)
+		}
+	})
+
+	t.Run("eviction", func(t *testing.T) {
+		ws := t.TempDir()
+		pidEvictFile := filepath.Join(ws, "evict.pid")
+		pidKeepFile := filepath.Join(ws, "keep.pid")
+
+		pool := newSessionPool(1, time.Hour)
+		t.Cleanup(pool.closeAll)
+
+		_ = pool.acquire("sess-evict", false, false)
+		jobEvict, err := globalJobs.Spawn("sess-evict", ws, "sleep 15 & echo $! > evict.pid; wait", "")
+		if err != nil {
+			t.Fatalf("Spawn sess-evict failed: %v", err)
+		}
+		jobKeep, err := globalJobs.Spawn("sess-keep", ws, "sleep 15 & echo $! > keep.pid; wait", "")
+		if err != nil {
+			t.Fatalf("Spawn sess-keep failed: %v", err)
+		}
+		t.Cleanup(func() { _, _ = globalJobs.Kill("sess-keep", ws, jobKeep.id) })
+
+		pidEvict := waitForPIDFile(t, pidEvictFile, 2*time.Second)
+		_ = waitForPIDFile(t, pidKeepFile, 2*time.Second)
+
+		// Acquiring another session when maxSessions=1 evicts sess-evict and kills its jobs.
+		_ = pool.acquire("sess-other", false, false)
+
+		select {
+		case <-jobEvict.done:
+		default:
+			t.Fatalf("expected evicted session's job.done to be closed")
+		}
+		waitForPIDDead(t, pidEvict, 1*time.Second)
+
+		// Unrelated session's job must remain running.
+		if runningKeep := globalJobs.RunningSummaries("sess-keep", ws); len(runningKeep) != 1 {
+			t.Fatalf("expected sess-keep job to remain running after sess-evict eviction, got %+v", runningKeep)
+		}
+	})
+}
+
 
 

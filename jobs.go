@@ -32,9 +32,11 @@ const (
 	maxJobOutputBytes    = 2 << 20  // 2 MiB per job stream
 	maxGitStderrBytes    = 64 << 10 // 64 KiB for git stderr messages
 	maxParallelWorkers   = 8
-	jobTailMaxLines      = 8
-	jobTailMaxBytes      = 300
-	shellCmdWaitDelay    = 2 * time.Second
+	jobTailMaxLines       = 8
+	jobTailMaxBytes       = 300
+	shellCmdWaitDelay     = 2 * time.Second
+	defaultJobMaxLifetime = 30 * time.Minute
+	jobKillWaitTimeout    = shellCmdWaitDelay + 500*time.Millisecond
 )
 
 type failedCheckEntry struct {
@@ -1193,6 +1195,7 @@ type jobManager struct {
 	seq          int
 	starting     atomic.Int64
 	runningCount atomic.Int64
+	maxLifetime  time.Duration // optional override for tests; defaults to defaultJobMaxLifetime when <= 0
 	jobs         map[int]*bgJob
 	running      map[int]*bgJob
 }
@@ -1269,13 +1272,29 @@ func (m *jobManager) Spawn(sessionID, canonicalRoot, command, stdinStr string) (
 	m.pruneFinishedLocked()
 	m.seq++
 	id := m.seq
+	lifetime := m.maxLifetime
+	if lifetime <= 0 {
+		lifetime = defaultJobMaxLifetime
+	}
 	m.mu.Unlock()
 
 	// Phase 2: construct and start the child process without holding m.mu.
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), lifetime)
 	cmd := exec.CommandContext(ctx, "sh", "-c", command)
 	cmd.Dir = canonicalRoot
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil || cmd.Process.Pid <= 0 {
+			return nil
+		}
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
+			if killErr := cmd.Process.Kill(); killErr != nil && !errors.Is(killErr, os.ErrProcessDone) && !errors.Is(killErr, syscall.ESRCH) {
+				return killErr
+			}
+		}
+		return nil
+	}
+	cmd.WaitDelay = shellCmdWaitDelay
 	if stdinStr != "" {
 		cmd.Stdin = strings.NewReader(stdinStr)
 	}
@@ -1442,14 +1461,18 @@ func (m *jobManager) Kill(sessionID, canonicalRoot string, id int) (map[string]a
 	proc := job.cmdProc.Process
 	job.mu.Unlock()
 
-	if wasRunning && proc != nil {
-		if err := syscall.Kill(-proc.Pid, syscall.SIGKILL); err != nil {
-			_ = proc.Kill()
+	if wasRunning {
+		if proc != nil && proc.Pid > 0 {
+			if err := syscall.Kill(-proc.Pid, syscall.SIGKILL); err != nil {
+				_ = proc.Kill()
+			}
 		}
 		job.cancel()
+		timer := time.NewTimer(jobKillWaitTimeout)
+		defer timer.Stop()
 		select {
 		case <-job.done:
-		case <-time.After(1500 * time.Millisecond):
+		case <-timer.C:
 		}
 	}
 	sum := job.summary(false)
@@ -1460,6 +1483,69 @@ func (m *jobManager) Kill(sessionID, canonicalRoot string, id int) (map[string]a
 		"running":    sum.Running,
 		"code":       sum.Code,
 	}, nil
+}
+
+func killJobs(jobs []*bgJob) {
+	if len(jobs) == 0 {
+		return
+	}
+	active := make([]*bgJob, 0, len(jobs))
+	for _, job := range jobs {
+		job.mu.Lock()
+		wasRunning := job.running
+		proc := job.cmdProc.Process
+		job.mu.Unlock()
+		if !wasRunning {
+			continue
+		}
+		if proc != nil && proc.Pid > 0 {
+			if err := syscall.Kill(-proc.Pid, syscall.SIGKILL); err != nil {
+				_ = proc.Kill()
+			}
+		}
+		job.cancel()
+		active = append(active, job)
+	}
+	if len(active) == 0 {
+		return
+	}
+	timer := time.NewTimer(jobKillWaitTimeout)
+	defer timer.Stop()
+	for _, job := range active {
+		select {
+		case <-job.done:
+		case <-timer.C:
+			return
+		}
+	}
+}
+
+func (m *jobManager) KillAll() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	jobs := make([]*bgJob, 0, len(m.running))
+	for _, j := range m.running {
+		jobs = append(jobs, j)
+	}
+	m.mu.Unlock()
+	killJobs(jobs)
+}
+
+func (m *jobManager) KillBySession(sessionID string) {
+	if m == nil || sessionID == "" || m.runningCount.Load() == 0 {
+		return
+	}
+	m.mu.Lock()
+	var jobs []*bgJob
+	for _, j := range m.running {
+		if j.sessionID == sessionID {
+			jobs = append(jobs, j)
+		}
+	}
+	m.mu.Unlock()
+	killJobs(jobs)
 }
 
 func (m *jobManager) Remove(id int) {
