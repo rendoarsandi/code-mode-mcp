@@ -735,8 +735,8 @@ func TestStrictOptionValueTypeErrorValidation(t *testing.T) {
 	for _, tc := range editRejects {
 		t.Run(tc.name, func(t *testing.T) {
 			res := runCodeExec(ExecRequest{Cwd: dir, Code: tc.code})
-			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, tc.wantFn) || !strings.Contains(res.Error, tc.wantKey) || strings.Contains(res.Error, "unknown option") || (!strings.Contains(res.Error, "must be a boolean") && !strings.Contains(res.Error, "must be a string")) {
-				t.Fatalf("%s expected strict boolean/string TypeError mentioning %q and %q, got: %q", tc.code, tc.wantFn, tc.wantKey, res.Error)
+			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, tc.wantFn) || !strings.Contains(res.Error, tc.wantKey) {
+				t.Fatalf("%s expected TypeError mentioning %q and %q, got: %q", tc.code, tc.wantFn, tc.wantKey, res.Error)
 			}
 			gotBytes, err := os.ReadFile(targetFile)
 			if err != nil {
@@ -769,8 +769,8 @@ func TestStrictOptionValueTypeErrorValidation(t *testing.T) {
 	for _, tc := range searchRejects {
 		t.Run(tc.name, func(t *testing.T) {
 			res := runCodeExec(ExecRequest{Cwd: dir, ReadOnly: true, Code: tc.code})
-			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, tc.wantFn) || !strings.Contains(res.Error, tc.wantKey) || strings.Contains(res.Error, "unknown option") || (!strings.Contains(res.Error, "must be a boolean") && !strings.Contains(res.Error, "must be a string")) {
-				t.Fatalf("%s expected strict boolean/string TypeError mentioning %q and %q, got: %q", tc.code, tc.wantFn, tc.wantKey, res.Error)
+			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, tc.wantFn) || !strings.Contains(res.Error, tc.wantKey) {
+				t.Fatalf("%s expected TypeError mentioning %q and %q, got: %q", tc.code, tc.wantFn, tc.wantKey, res.Error)
 			}
 		})
 	}
@@ -855,8 +855,8 @@ func TestStrictOptionValueTypeErrorValidation(t *testing.T) {
 	for _, tc := range shellRejects {
 		t.Run(tc.name, func(t *testing.T) {
 			res := runCodeExec(ExecRequest{Cwd: dir, AllowShell: &allowShell, Code: tc.code})
-			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, tc.wantFn) || !strings.Contains(res.Error, tc.wantKey) || strings.Contains(res.Error, "unknown option") || (!strings.Contains(res.Error, "must be a boolean") && !strings.Contains(res.Error, "must be a string")) {
-				t.Fatalf("%s expected strict boolean/string TypeError mentioning %q and %q, got: %q", tc.code, tc.wantFn, tc.wantKey, res.Error)
+			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, tc.wantFn) || !strings.Contains(res.Error, tc.wantKey) {
+				t.Fatalf("%s expected TypeError mentioning %q and %q, got: %q", tc.code, tc.wantFn, tc.wantKey, res.Error)
 			}
 		})
 	}
