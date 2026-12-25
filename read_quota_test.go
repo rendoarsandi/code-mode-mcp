@@ -401,14 +401,14 @@ func TestZipCentralDirQuotaAccounting(t *testing.T) {
 		_ = f.Close()
 		t.Fatal(err)
 	}
-	cdOffset, cdSize, _, _, ok := findZipEOCD(f, info.Size())
+	cdOffset, cdSize, _, _, ok, err := findZipEOCD(f, info.Size(), nil)
 	_ = f.Close()
-	if !ok || cdSize <= 100*1024 {
-		t.Fatalf("expected valid EOCD with cdSize > 100 KiB, got ok=%v cdSize=%d", ok, cdSize)
+	if err != nil || !ok || cdSize <= 100*1024 {
+		t.Fatalf("expected valid EOCD with cdSize > 100 KiB, got ok=%v cdSize=%d err=%v", ok, cdSize, err)
 	}
 	tailLen := info.Size() - cdOffset
 
-	// 1. Pre-check rejection when remaining budget < cdSize must fail before allocation and preserve remaining budget.
+	// 1. Pre-check rejection when remaining budget < cdSize must fail before CD allocation and charge only the 1024B EOCD probe.
 	sbLow := &sandbox{
 		root:            ws,
 		realRoot:        ws,
@@ -420,18 +420,18 @@ func TestZipCentralDirQuotaAccounting(t *testing.T) {
 		ledger:          newExecLedger(),
 	}
 	defer sbLow.closeZipCache()
-	if err := sbLow.ledger.recordReadBytes(maxReadBytesPerExec - 1024); err != nil {
+	if err := sbLow.ledger.recordReadBytes(maxReadBytesPerExec - 2048); err != nil {
 		t.Fatal(err)
 	}
 
 	if _, err := sbLow.getZipArchive(zipPath); err == nil || !strings.Contains(err.Error(), "file read byte quota exceeded") {
-		t.Fatalf("expected quota error with 1024B remaining for %dB CD, got: %v", cdSize, err)
+		t.Fatalf("expected quota error with 2048B remaining for %dB CD, got: %v", cdSize, err)
 	}
 	if rem := sbLow.ledger.remainingReadBytes(); rem != 1024 {
-		t.Fatalf("expected pre-check rejection to preserve 1024B remaining, got %d", rem)
+		t.Fatalf("expected pre-check rejection to charge 1024B EOCD probe and leave 1024B remaining, got %d", rem)
 	}
 
-	// Small archive with CD < 1024B should still succeed and charge its CD bytes.
+	// Small archive with EOCD + CD + fingerprint < 1024B should still succeed and charge its bytes.
 	if _, err := sbLow.getZipArchive(smallZip); err != nil {
 		t.Fatalf("expected small archive to open within 1024B budget, got: %v", err)
 	}
@@ -576,10 +576,10 @@ func TestZipCacheVerifyDiskQuotaAccounting(t *testing.T) {
 		_ = f.Close()
 		t.Fatal(err)
 	}
-	cdOffset, cdSize, _, _, ok := findZipEOCD(f, info.Size())
+	cdOffset, cdSize, _, _, ok, err := findZipEOCD(f, info.Size(), nil)
 	_ = f.Close()
-	if !ok || cdSize <= 100*1024 {
-		t.Fatalf("expected valid EOCD with cdSize > 100 KiB, got ok=%v cdSize=%d", ok, cdSize)
+	if err != nil || !ok || cdSize <= 100*1024 {
+		t.Fatalf("expected valid EOCD with cdSize > 100 KiB, got ok=%v cdSize=%d err=%v", ok, cdSize, err)
 	}
 	tailLen := info.Size() - cdOffset
 
@@ -722,4 +722,62 @@ func TestZipCacheVerifyDiskQuotaAccounting(t *testing.T) {
 			t.Fatalf("expected write-mode repeated zip.list to hit file read byte quota exceeded, got err=%q result=%v", res.Error, res.Result)
 		}
 	})
+}
+
+func TestZipFailedNonZipProbeQuotaEnforcement(t *testing.T) {
+	ws := t.TempDir()
+	nonZipPath := filepath.Join(ws, "nonzip.bin")
+	nonZipData := make([]byte, 66*1024)
+	for i := range nonZipData {
+		nonZipData[i] = 'X'
+	}
+	mustWriteBytes(t, nonZipPath, nonZipData)
+
+	for _, tc := range []struct {
+		name string
+		call string
+	}{
+		{"zip.list", `zip.list("nonzip.bin")`},
+		{"zip.read", `zip.read("nonzip.bin", "a.txt")`},
+		{"zip.grep", `zip.grep("nonzip.bin", "needle")`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := runCodeExec(ExecRequest{
+				Cwd:      ws,
+				ReadOnly: true,
+				Code: `
+					let hitAt = -1;
+					let hitErr = "";
+					for (let i = 0; i < 2000; i++) {
+						try {
+							` + tc.call + `;
+						} catch (e) {
+							const msg = String(e);
+							if (msg.includes("file read byte quota exceeded")) {
+								hitAt = i;
+								hitErr = msg;
+								break;
+							}
+						}
+					}
+					({ hitAt, hitErr });
+				`,
+			})
+			if res.Error != "" {
+				t.Fatalf("%s: unexpected top-level error: %s", tc.name, res.Error)
+			}
+			m := res.Result.(map[string]any)
+			hitAt, ok := m["hitAt"].(int64)
+			if !ok {
+				if f, fok := m["hitAt"].(float64); fok {
+					hitAt = int64(f)
+					ok = true
+				}
+			}
+			// Each failed probe reads 1024 + 65557 = 66581 bytes, so 64 MiB allows ~1007 full probes.
+			if !ok || hitAt <= 0 || hitAt > 1024 {
+				t.Fatalf("%s: expected quota error within 1024 iterations, got hitAt=%v err=%v", tc.name, m["hitAt"], m["hitErr"])
+			}
+		})
+	}
 }

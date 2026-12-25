@@ -1137,8 +1137,8 @@ func TestZipOpenRejectsOversizedCentralDirectoryBeforeAllocation(t *testing.T) {
 	if allocDelta := after.TotalAlloc - before.TotalAlloc; allocDelta > 2<<20 {
 		t.Fatalf("expected pre-allocation rejection (<1MiB alloc), got %d bytes", allocDelta)
 	}
-	if rem := ledger.remainingReadBytes(); rem != maxReadBytesPerExec {
-		t.Fatalf("pre-check rejection should not consume read budget, remaining=%d want=%d", rem, maxReadBytesPerExec)
+	if rem := ledger.remainingReadBytes(); rem != maxReadBytesPerExec-1024 {
+		t.Fatalf("pre-check rejection should charge only the 1024B EOCD probe, remaining=%d want=%d", rem, maxReadBytesPerExec-1024)
 	}
 
 	// End-to-end code_read checks across zip.list, zip.read, and zip.grep.
@@ -1212,8 +1212,8 @@ func TestZipOpenRejectsExcessiveEntryCountBeforeAllocation(t *testing.T) {
 	if allocDelta := after.TotalAlloc - before.TotalAlloc; allocDelta > 2<<20 {
 		t.Fatalf("expected pre-allocation rejection (<1MiB alloc), got %d bytes", allocDelta)
 	}
-	if rem := ledger.remainingReadBytes(); rem != maxReadBytesPerExec {
-		t.Fatalf("pre-check rejection should not consume read budget, remaining=%d", rem)
+	if rem := ledger.remainingReadBytes(); rem != maxReadBytesPerExec-1024 {
+		t.Fatalf("pre-check rejection should charge only the 1024B EOCD probe, remaining=%d want=%d", rem, maxReadBytesPerExec-1024)
 	}
 
 	res := runCodeExec(ExecRequest{
@@ -1363,7 +1363,7 @@ func TestZipOpenRejectsForgedEOCDCentralDirectoryDifferential(t *testing.T) {
 		t.Fatalf("expected file handle to be closed on rejection, got: %v", statErr)
 	}
 	charged := maxReadBytesPerExec - ledger.remainingReadBytes()
-	if charged <= maxZipCentralDirBytes || charged > maxZipCentralDirBytes+maxZipInitOverheadBytes+1 {
+	if charged <= maxZipCentralDirBytes || charged > maxZipCentralDirBytes+maxZipInitOverheadBytes+1024+1 {
 		t.Fatalf("expected abort right after crossing init limit, charged=%d", charged)
 	}
 
@@ -1403,8 +1403,9 @@ func TestZipOpenRejectsForgedEOCDCentralDirectoryDifferential(t *testing.T) {
 	if _, _, _, _, _, err := openZipReader(z64Path, z64Ledger); err == nil || !strings.Contains(err.Error(), "zip central directory size") {
 		t.Fatalf("expected ZIP64 0xffff cdSize sentinel oversized archive to be rejected, got: %v", err)
 	}
-	if rem := z64Ledger.remainingReadBytes(); rem != maxReadBytesPerExec {
-		t.Fatalf("expected ZIP64 pre-check rejection to consume 0 read budget, remaining=%d", rem)
+	const wantZ64ProbeBytes = 1024 + 4 + 20 + 56
+	if rem := z64Ledger.remainingReadBytes(); rem != maxReadBytesPerExec-wantZ64ProbeBytes {
+		t.Fatalf("expected ZIP64 pre-check rejection to charge only %dB EOCD/ZIP64 probe, remaining=%d want=%d", wantZ64ProbeBytes, rem, maxReadBytesPerExec-wantZ64ProbeBytes)
 	}
 
 	// 3. Under-limit archive with forged cdSize=46 opens cleanly, caches accurately, and allows
@@ -1504,8 +1505,8 @@ func TestZipOpenRejectsEmbeddedEOCDAndOutOfOrderZip64BeforeAllocation(t *testing
 	if allocDelta := after.TotalAlloc - before.TotalAlloc; allocDelta > 2<<20 {
 		t.Fatalf("expected pre-allocation rejection (<2 MiB alloc), got %d bytes", allocDelta)
 	}
-	if rem := embedLedger.remainingReadBytes(); rem != maxReadBytesPerExec {
-		t.Fatalf("expected 0 read quota charged on pre-validation rejection, remaining=%d", rem)
+	if charged := maxReadBytesPerExec - embedLedger.remainingReadBytes(); charged <= 0 || charged > 1024 {
+		t.Fatalf("expected only bounded EOCD probe bytes charged on pre-validation rejection, charged=%d", charged)
 	}
 	if len(embedCache.entries) != 0 || embedCache.totalCDBytes != 0 {
 		t.Fatalf("expected rejected archive not to be cached, entries=%d totalCDBytes=%d", len(embedCache.entries), embedCache.totalCDBytes)
@@ -1596,8 +1597,8 @@ func TestZipOpenRejectsEmbeddedEOCDAndOutOfOrderZip64BeforeAllocation(t *testing
 	if allocDelta := after.TotalAlloc - before.TotalAlloc; allocDelta > 2<<20 {
 		t.Fatalf("expected pre-allocation rejection (<2 MiB alloc), got %d bytes", allocDelta)
 	}
-	if rem := oooLedger.remainingReadBytes(); rem != maxReadBytesPerExec {
-		t.Fatalf("expected 0 read quota charged on ZIP64 pre-validation rejection, remaining=%d", rem)
+	if charged := maxReadBytesPerExec - oooLedger.remainingReadBytes(); charged <= 0 || charged > 1024+24 {
+		t.Fatalf("expected only bounded EOCD/locator probe bytes charged on ZIP64 pre-validation rejection, charged=%d", charged)
 	}
 	if len(oooCache.entries) != 0 || oooCache.totalCDBytes != 0 {
 		t.Fatalf("expected rejected ZIP64 archive not to be cached, entries=%d totalCDBytes=%d", len(oooCache.entries), oooCache.totalCDBytes)
