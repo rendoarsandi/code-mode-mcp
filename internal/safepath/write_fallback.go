@@ -8,12 +8,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // Root represents a workspace root directory for contained file writes and
 // removals on non-Linux platforms.
 type Root struct {
+	mu   sync.RWMutex
 	path string
+	info os.FileInfo
 }
 
 // OpenRoot validates that rootDir is an absolute path to an existing directory.
@@ -29,11 +32,40 @@ func OpenRoot(rootDir string) (*Root, error) {
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
 		return nil, fmt.Errorf("safepath: root %q is not a directory", cleanRoot)
 	}
-	return &Root{path: cleanRoot}, nil
+	return &Root{path: cleanRoot, info: fi}, nil
 }
 
-// Close is a no-op on non-Linux fallback platforms.
+// VerifyIdentity checks whether r.path still resolves to a non-symlink
+// directory with the same identity recorded at OpenRoot time.
+func (r *Root) VerifyIdentity() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	info := r.info
+	path := r.path
+	r.mu.RUnlock()
+	if info == nil || path == "" {
+		return false
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return false
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return false
+	}
+	return os.SameFile(info, fi)
+}
+
+// Close invalidates the fallback root handle.
 func (r *Root) Close() error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	r.info = nil
+	r.mu.Unlock()
 	return nil
 }
 

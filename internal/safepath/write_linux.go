@@ -23,7 +23,8 @@ const (
 	resolveBeneath    = 0x08
 	// Linux O_PATH (010000000) opens a path descriptor without opening the
 	// underlying object (so FIFOs never block and symlinks can be fstat'd with O_NOFOLLOW).
-	linuxOPath = 0x200000
+	linuxOPath   = 0x200000
+	linuxAtFDCWD = -100
 )
 
 // openHow matches Linux struct open_how (24 bytes) for openat2(2).
@@ -53,6 +54,8 @@ type Root struct {
 	mu   sync.RWMutex
 	path string
 	fd   int
+	dev  uint64
+	ino  uint64
 }
 
 // OpenRoot opens rootDir as a pinned directory descriptor without following
@@ -66,10 +69,58 @@ func OpenRoot(rootDir string) (*Root, error) {
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: cleanRoot, Err: err}
 	}
+	var st syscall.Stat_t
+	if err := fstatWithEINTR(fd, &st); err != nil {
+		_ = syscall.Close(fd)
+		return nil, &os.PathError{Op: "fstat", Path: cleanRoot, Err: err}
+	}
 	return &Root{
 		path: cleanRoot,
 		fd:   fd,
+		dev:  uint64(st.Dev),
+		ino:  uint64(st.Ino),
 	}, nil
+}
+
+// VerifyIdentity checks whether r.path still resolves without symlinks to the
+// same directory pinned by this Root. It returns false if r is nil, closed,
+// missing, replaced by a symlink or different directory, or if an ancestor
+// component became a symlink (when openat2 is available).
+func (r *Root) VerifyIdentity() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.fd < 0 || r.path == "" {
+		return false
+	}
+
+	var st syscall.Stat_t
+	if !openat2Disabled.Load() {
+		how := openHow{
+			flags:   uint64(linuxOPath | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC),
+			resolve: resolveNoSymlinks,
+		}
+		probeFD, err := openat2Call(linuxAtFDCWD, r.path, &how)
+		if err == nil {
+			fstatErr := fstatWithEINTR(probeFD, &st)
+			_ = syscall.Close(probeFD)
+			if fstatErr != nil {
+				return false
+			}
+			return st.Mode&syscall.S_IFMT == syscall.S_IFDIR && uint64(st.Dev) == r.dev && uint64(st.Ino) == r.ino
+		}
+		if !shouldDisableOpenat2(r.fd, err) {
+			return false
+		}
+		openat2Disabled.Store(true)
+	}
+
+	if err := lstatWithEINTR(r.path, &st); err != nil {
+		return false
+	}
+	return st.Mode&syscall.S_IFMT == syscall.S_IFDIR && uint64(st.Dev) == r.dev && uint64(st.Ino) == r.ino
 }
 
 // Close releases the pinned root directory file descriptor.
@@ -575,6 +626,24 @@ func mkdiratWithEINTR(dirfd int, path string, mode uint32) error {
 func unlinkatWithEINTR(dirfd int, path string) error {
 	for {
 		err := syscall.Unlinkat(dirfd, path)
+		if err != syscall.EINTR {
+			return err
+		}
+	}
+}
+
+func fstatWithEINTR(fd int, st *syscall.Stat_t) error {
+	for {
+		err := syscall.Fstat(fd, st)
+		if err != syscall.EINTR {
+			return err
+		}
+	}
+}
+
+func lstatWithEINTR(path string, st *syscall.Stat_t) error {
+	for {
+		err := syscall.Lstat(path, st)
 		if err != syscall.EINTR {
 			return err
 		}

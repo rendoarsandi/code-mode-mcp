@@ -1038,3 +1038,69 @@ func TestRootLstatOpenat2FallbackErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestRootVerifyIdentityLinuxOpenat2AndFallback(t *testing.T) {
+	for _, disableOpenat2 := range []bool{false, true} {
+		name := "openat2_enabled"
+		if disableOpenat2 {
+			name = "openat2_disabled_fallback"
+		}
+		t.Run(name, func(t *testing.T) {
+			prevDisabled := openat2Disabled.Swap(disableOpenat2)
+			t.Cleanup(func() { openat2Disabled.Store(prevDisabled) })
+
+			realBase, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			ancestor := filepath.Join(realBase, "a")
+			target := filepath.Join(ancestor, "b")
+			outside := filepath.Join(realBase, "outside")
+			for _, d := range []string{target, outside} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			root, err := OpenRoot(target)
+			if err != nil {
+				t.Fatalf("OpenRoot: %v", err)
+			}
+			defer root.Close()
+
+			if !root.VerifyIdentity() {
+				t.Fatalf("expected VerifyIdentity() == true before mutation")
+			}
+
+			// Replace ancestor with a symlink to outside while moving b into outside/b (preserving inode).
+			movedB := filepath.Join(outside, "b")
+			if err := os.Rename(target, movedB); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(ancestor); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outside, ancestor); err != nil {
+				t.Fatal(err)
+			}
+
+			if !disableOpenat2 {
+				// openat2 with RESOLVE_NO_SYMLINKS catches ancestor symlink swaps even when inode is preserved.
+				if root.VerifyIdentity() {
+					t.Fatalf("expected VerifyIdentity() == false when ancestor becomes a symlink under openat2")
+				}
+			}
+
+			// Replacing outside/b with a fresh directory must fail under both openat2 and fallback.
+			if err := os.Remove(movedB); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(movedB, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if root.VerifyIdentity() {
+				t.Fatalf("expected VerifyIdentity() == false when target inode changes")
+			}
+		})
+	}
+}

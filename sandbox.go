@@ -219,7 +219,7 @@ func resolveCanonicalDir(dir string) (string, error) {
 	return filepath.Clean(real), nil
 }
 
-func resolveActiveConfiguredRoot(req ExecRequest) (string, error) {
+func rawActiveConfiguredRoot(req ExecRequest) string {
 	raw := strings.TrimSpace(req.ConfiguredRoot)
 	if raw == "" {
 		raw = strings.TrimSpace(getConfiguredRoot())
@@ -227,6 +227,11 @@ func resolveActiveConfiguredRoot(req ExecRequest) (string, error) {
 	if raw == "" {
 		raw = strings.TrimSpace(os.Getenv("CODE_MODE_CWD"))
 	}
+	return raw
+}
+
+func resolveActiveConfiguredRoot(req ExecRequest) (string, error) {
+	raw := rawActiveConfiguredRoot(req)
 	if raw == "" {
 		return "", nil
 	}
@@ -335,6 +340,44 @@ func resolveExecWorkspaceRoot(req ExecRequest, stickyCwd string) (string, string
 		return "", "", fmt.Errorf("cwd %q escapes configured workspace root %q", root, configuredRoot)
 	}
 	return absRoot, configuredRoot, nil
+}
+
+// resolveSessionPinnedWorkspaceRoot resolves and pins the workspace root for a
+// persistent session (caller must hold sess.mu). On warm unchanged turns where
+// the configured root matches, cwd is empty or matches the cached canonical
+// root, and the pinned directory still passes VerifyIdentity, it reuses the
+// cached canonical roots and *safepath.Root without walking symlinks or
+// reopening the directory.
+func resolveSessionPinnedWorkspaceRoot(req ExecRequest, sess *vmSession) (string, string, *safepath.Root, error) {
+	rawCfg := rawActiveConfiguredRoot(req)
+	rawCwd := strings.TrimSpace(req.Cwd)
+
+	if sess.pinnedRoot != nil &&
+		sess.cachedAbsRoot != "" &&
+		sess.cwd == sess.cachedAbsRoot &&
+		rawCfg == sess.cachedRawConfiguredRoot &&
+		(rawCfg == "" || rawCfg == sess.cachedConfiguredRoot) &&
+		(rawCwd == "" || rawCwd == sess.cachedAbsRoot) &&
+		sess.pinnedRoot.VerifyIdentity() {
+		return sess.cachedAbsRoot, sess.cachedConfiguredRoot, sess.pinnedRoot, nil
+	}
+
+	sess.clearPinnedRootLocked()
+
+	absRoot, configuredRoot, err := resolveExecWorkspaceRoot(req, sess.cwd)
+	if err != nil {
+		return "", "", nil, err
+	}
+	pinnedRoot, err := safepath.OpenRoot(absRoot)
+	if err != nil {
+		return absRoot, configuredRoot, nil, fmt.Errorf("invalid cwd: %v", err)
+	}
+	sess.cachedRawConfiguredRoot = rawCfg
+	sess.cachedConfiguredRoot = configuredRoot
+	sess.cachedRawCwd = rawCwd
+	sess.cachedAbsRoot = absRoot
+	sess.pinnedRoot = pinnedRoot
+	return absRoot, configuredRoot, pinnedRoot, nil
 }
 
 func prepareExecSessionVM(sess *vmSession, configuredRoot, absRoot string) (*goja.Runtime, *scratchConsole, *sandboxHolder) {
@@ -634,34 +677,43 @@ func runCodeExec(req ExecRequest) (res ExecResult) {
 		return serveOutputIDRequest(req, cfg, start)
 	}
 
-	var sess *vmSession
-	var stickyCwd string
+	var (
+		sess           *vmSession
+		absRoot        string
+		configuredRoot string
+		pinnedRoot     *safepath.Root
+		err            error
+	)
 	if cfg.sessionID != "" {
 		sess = globalSessionPool.acquire(cfg.sessionID, req.ReadOnly, req.ResetSession)
 		sess.mu.Lock()
 		defer sess.mu.Unlock()
-		stickyCwd = sess.cwd
-	}
-
-	absRoot, configuredRoot, err := resolveExecWorkspaceRoot(req, stickyCwd)
-	if err != nil {
-		res := ExecResult{SessionId: cfg.sessionID, DurationMs: time.Since(start).Milliseconds(), Error: err.Error(), maxOut: cfg.maxOut}
-		writeAuditRecord(req, cfg, nil, res)
-		return res
+		absRoot, configuredRoot, pinnedRoot, err = resolveSessionPinnedWorkspaceRoot(req, sess)
+		if err != nil {
+			res := ExecResult{SessionId: cfg.sessionID, DurationMs: time.Since(start).Milliseconds(), Error: err.Error(), maxOut: cfg.maxOut, resolvedCwd: absRoot}
+			writeAuditRecord(req, cfg, nil, res)
+			return res
+		}
+	} else {
+		absRoot, configuredRoot, err = resolveExecWorkspaceRoot(req, "")
+		if err != nil {
+			res := ExecResult{SessionId: cfg.sessionID, DurationMs: time.Since(start).Milliseconds(), Error: err.Error(), maxOut: cfg.maxOut}
+			writeAuditRecord(req, cfg, nil, res)
+			return res
+		}
+		pinnedRoot, err = safepath.OpenRoot(absRoot)
+		if err != nil {
+			res := ExecResult{SessionId: cfg.sessionID, DurationMs: time.Since(start).Milliseconds(), Error: fmt.Sprintf("invalid cwd: %v", err), maxOut: cfg.maxOut, resolvedCwd: absRoot}
+			writeAuditRecord(req, cfg, nil, res)
+			return res
+		}
+		defer func() { _ = pinnedRoot.Close() }()
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.timeoutMs)*time.Millisecond)
 	defer cancel()
 
 	vm, scratch, holder := prepareExecSessionVM(sess, configuredRoot, absRoot)
-
-	pinnedRoot, err := safepath.OpenRoot(absRoot)
-	if err != nil {
-		res := ExecResult{SessionId: cfg.sessionID, DurationMs: time.Since(start).Milliseconds(), Error: fmt.Sprintf("invalid cwd: %v", err), maxOut: cfg.maxOut, resolvedCwd: absRoot}
-		writeAuditRecord(req, cfg, nil, res)
-		return res
-	}
-	defer func() { _ = pinnedRoot.Close() }()
 
 	sb := newExecSandbox(req, cfg, absRoot, configuredRoot, pinnedRoot, ctx, scratch, sess)
 	defer sb.cleanupTmpDir()
@@ -672,6 +724,9 @@ func runCodeExec(req ExecRequest) (res ExecResult) {
 		if sb.allowShell && (sb.shellExecuted || globalJobs.HasRunningJobs()) {
 			sb.invalidateGlobalWorkspaceCommonDirCache()
 			sb.invalidateGlobalGitValidationCache()
+		}
+		if sess != nil && (sb.shellExecuted || globalJobs.HasRunningJobs()) {
+			sess.clearPinnedRootLocked()
 		}
 	}()
 
@@ -686,7 +741,9 @@ func runCodeExec(req ExecRequest) (res ExecResult) {
 	defer func() {
 		if r := recover(); r != nil {
 			if sess != nil {
-				sess.resetLocked(globalSessionPool.createVM, time.Now())
+				// Reset after attachCommittedDiffs finishes so sb.pinnedRoot
+				// (which aliases sess.pinnedRoot) stays open for disk diff reads.
+				defer sess.resetLocked(globalSessionPool.createVM, time.Now())
 			}
 			rolledBack := sb.atomic && !sb.dryRun && len(sb.stagedOrder) > 0 && !sb.rollbackFailed
 			res = ExecResult{
