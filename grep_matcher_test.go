@@ -1429,3 +1429,154 @@ func BenchmarkFsGrep_ShortPrefix_200Files(b *testing.B) {
 		})
 	}
 }
+
+func TestGrepMatcherMultibyteAlternationPrefilterSelection(t *testing.T) {
+	cases := []struct {
+		name           string
+		pattern        string
+		wantPrefix     string
+		wantPrefilters []string
+		wantFoldCase   bool
+	}{
+		{
+			name:           "call_alternation_suffixed_paren",
+			pattern:        `(handleRequest|processEvent|dispatchJob)\(`,
+			wantPrefilters: []string{"handleRequest", "processEvent", "dispatchJob"},
+		},
+		{
+			name:           "comment_tags_suffixed_colon",
+			pattern:        `(TODO|FIXME|HACK):`,
+			wantPrefilters: []string{"TODO", "FIXME", "HACK"},
+		},
+		{
+			name:           "comment_tags_prefixed_colon",
+			pattern:        `:(TODO|FIXME|HACK)`,
+			wantPrefilters: []string{"TODO", "FIXME", "HACK"},
+		},
+		{
+			name:           "foldcase_alternation_suffixed_paren",
+			pattern:        `(?i)(createUser|deleteUser)\(`,
+			wantPrefilters: []string{"createu", "deleteu"},
+			wantFoldCase:   true,
+		},
+		{
+			name:       "single_byte_alternation_keeps_single_exact",
+			pattern:    `(a|b)x`,
+			wantPrefix: "x",
+		},
+		{
+			name:       "mixed_single_and_multibyte_alternation_keeps_single_exact",
+			pattern:    `(a|bb)x`,
+			wantPrefix: "x",
+		},
+		{
+			name:       "multibyte_exact_prefix_beats_alternation",
+			pattern:    `func (handleRequest|processEvent|dispatchJob)\(`,
+			wantPrefix: "func ",
+		},
+		{
+			name:       "two_byte_exact_prefix_beats_alternation",
+			pattern:    `//.*(TODO|FIXME|HACK):`,
+			wantPrefix: "//",
+		},
+		{
+			name:       "alternation_over_cap_falls_back_to_single_exact",
+			pattern:    `(aa01|bb02|cc03|dd04|ee05|ff06|gg07|hh08|ii09|jj10|kk11|ll12|mm13|nn14|oo15|pp16|qq17):`,
+			wantPrefix: ":",
+		},
+	}
+
+	inputs := []struct {
+		name string
+		data string
+	}{
+		{
+			name: "go_like_mixed_lines",
+			data: "package demo\n" +
+				"\t// ordinary line with (parens) and :colons:\n" +
+				"\thandleRequest(ctx)\n" +
+				"\thandleRequest // missing paren\n" +
+				"\tprocessEvent(ev)\r\n" +
+				"\tdispatchJob(job)\n" +
+				"\t// TODO: fix this\n" +
+				"\t// FIXME: edge case\r\n" +
+				"\t// HACK: temporary\n" +
+				"\t// label:TODO and :FIXME and :HACK\n" +
+				"\t// TODO without colon\n" +
+				"\tCreateUser(req)\n" +
+				"\tDELETEUSER(id)\r\n" +
+				"\tcreateu\u017fer(u)\n" +
+				"\tdeleteUser // missing paren\n" +
+				"\tax bx cx bbx\n" +
+				"\tfunc handleRequest(ctx context.Context) {}\n" +
+				"\tqq17: matched\n",
+		},
+		{name: "empty", data: ""},
+		{name: "no_trailing_newline", data: "dispatchJob(x)"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			re := regexp.MustCompile(tc.pattern)
+			m := newGrepMatcher(re)
+			if string(m.prefix) != tc.wantPrefix {
+				t.Fatalf("pattern %q: got prefix=%q (prefilter=%+v), want prefix=%q",
+					tc.pattern, string(m.prefix), m.prefilter, tc.wantPrefix)
+			}
+			if len(m.prefilter) != len(tc.wantPrefilters) {
+				t.Fatalf("pattern %q: got prefilter len=%d (%+v), want %d (%v)",
+					tc.pattern, len(m.prefilter), m.prefilter, len(tc.wantPrefilters), tc.wantPrefilters)
+			}
+			for i, wantLit := range tc.wantPrefilters {
+				if string(m.prefilter[i].needle) != wantLit || m.prefilter[i].foldCase != tc.wantFoldCase {
+					t.Fatalf("pattern %q: prefilter[%d]={needle:%q foldCase:%v}, want {needle:%q foldCase:%v}",
+						tc.pattern, i, string(m.prefilter[i].needle), m.prefilter[i].foldCase, wantLit, tc.wantFoldCase)
+				}
+			}
+
+			for _, in := range inputs {
+				for _, maxHits := range []int{0, 1, 2} {
+					got := matcherScanLines(re, []byte(in.data), maxHits)
+					want := referenceScanLines(re, []byte(in.data), maxHits)
+					if !reflect.DeepEqual(got, want) {
+						t.Fatalf("mismatch for pattern=%q input=%s maxHits=%d:\n got: %+v\nwant: %+v",
+							tc.pattern, in.name, maxHits, got, want)
+					}
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkGrepMatcher_PunctuationAlternation_ZeroMatch(b *testing.B) {
+	buf := makeShortPrefixBenchBuffer(8000) // ~512 KiB Go buffer with '(' and ':' on most lines
+	cases := []struct {
+		name    string
+		pattern string
+	}{
+		{name: "call_alt_paren", pattern: `(handleRequest|processEvent|dispatchJob)\(`},
+		{name: "call_alt_no_paren", pattern: `(handleRequest|processEvent|dispatchJob)`},
+		{name: "tags_alt_colon", pattern: `(TODO|FIXME|HACK):`},
+		{name: "tags_alt_no_colon", pattern: `(TODO|FIXME|HACK)`},
+		{name: "foldcase_alt_paren", pattern: `(?i)(createUser|deleteUser)\(`},
+		{name: "foldcase_alt_no_paren", pattern: `(?i)(createUser|deleteUser)`},
+	}
+	for _, tc := range cases {
+		re := regexp.MustCompile(tc.pattern)
+		m := newGrepMatcher(re)
+		b.Run(tc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(buf)))
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				hits := 0
+				m.scanLines(buf, func(int, []byte) bool {
+					hits++
+					return true
+				})
+				if hits != 0 {
+					b.Fatalf("expected 0 hits, got %d", hits)
+				}
+			}
+		})
+	}
+}
