@@ -996,6 +996,19 @@ func renderExecInlineResultBudgeted(res ExecResult, stdoutBlockLen, tailReserved
 	if res.resultOutputId != "" {
 		hintSuffix = formatOutputContinuationHintSuffix(res)
 	}
+	if m, ok := res.Result.(map[string]any); ok && len(m) >= 2 {
+		compactFooterLen := compactedResultFooterMaxLen(res.resultOutputId, origLen, len(m), hintSuffix)
+		compactBudget := avail - inlinePrefixSuffixLen - compactFooterLen
+		if compacted, ok := compactInlineObjectForBudget(m, compactBudget); ok {
+			var b strings.Builder
+			b.Grow(inlinePrefixSuffixLen + len(compacted) + compactFooterLen)
+			b.WriteString("=> ")
+			b.WriteString(compacted)
+			b.WriteByte('\n')
+			writeCompactedResultFooter(&b, res.resultOutputId, len(compacted), origLen, len(m), hintSuffix)
+			return b.String()
+		}
+	}
 	footerLen := resultTruncationFooterMaxLen(res.resultOutputId, origLen, hintSuffix)
 	truncBudget := avail - inlinePrefixSuffixLen - footerLen
 	if truncBudget < 32 && len(res.Stdout) > 0 {

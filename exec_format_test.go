@@ -1665,3 +1665,148 @@ func TestFinalizeExecResultRejectedPromiseAndDiffMetaBudget(t *testing.T) {
 		}
 	})
 }
+func TestCompactInlineObjectPreservesAllKeysAndCachesFullJSON(t *testing.T) {
+	dir := t.TempDir()
+	exactHits := make([]map[string]any, 0, 70)
+	for i := range 70 {
+		exactHits = append(exactHits, map[string]any{
+			"file": fmt.Sprintf("internal/account/file_%02d.go", i%21),
+			"line": i*10 + 1,
+			"text": fmt.Sprintf("func (t *DailyPerformanceTracker) Method%02d(ctx context.Context) error {", i),
+		})
+	}
+	subOnlyHits := make([]map[string]any, 0, 75)
+	for i := range 75 {
+		subOnlyHits = append(subOnlyHits, map[string]any{
+			"file": fmt.Sprintf("internal/account/test_%02d_test.go", i%15),
+			"line": i*12 + 5,
+			"text": `tracker := NewDailyPerformanceTracker("Paper", dir, nil, "")`,
+		})
+	}
+	exactFiles := make([]string, 0, 21)
+	for i := range 21 {
+		exactFiles = append(exactFiles, fmt.Sprintf("internal/account/file_%02d.go", i))
+	}
+	result := map[string]any{
+		"collisionHits": map[string]any{"pattern": "DailyStatsTracker", "count": 0, "hits": []any{}},
+		"exactCount":    70,
+		"exactFiles":    exactFiles,
+		"exactHits":     exactHits,
+		"lowerHits":     map[string]any{"pattern": "dailyPerformanceTracker", "count": 0, "hits": []any{}},
+		"nonGo":         []any{map[string]any{"pattern": "DailyPerformanceTracker", "count": 0, "hits": []any{}}},
+		"subCount":      145,
+		"subOnlyHits":   subOnlyHits,
+	}
+
+	res := ExecResult{
+		Result:      result,
+		DurationMs:  12,
+		maxOut:      defaultMaxOutByte,
+		resolvedCwd: dir,
+	}
+	cacheTruncatedInlineResult(&res, "sess-compact-obj", dir)
+	if res.resultOutputId == "" {
+		t.Fatalf("expected oversized multi-key object to cache full JSON in resultOutputId")
+	}
+	formatted := formatExecResult(res)
+	if len(formatted) > maxOutByteLimit {
+		t.Fatalf("formatted output exceeded %d bytes: got %d", maxOutByteLimit, len(formatted))
+	}
+	if !strings.Contains(formatted, "(all 8 keys preserved)") || !strings.Contains(formatted, "outputOffset: 0") {
+		t.Fatalf("expected compacted footer preserving all 8 keys and outputOffset: 0, got tail:\n%s", formatted[max(0, len(formatted)-300):])
+	}
+
+	firstLine, _, _ := strings.Cut(formatted, "\n")
+	jsonBody := strings.TrimPrefix(firstLine, "=> ")
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(jsonBody), &parsed); err != nil {
+		t.Fatalf("compacted inline object must be valid JSON: %v\n%s", err, jsonBody)
+	}
+	for _, k := range []string{"collisionHits", "exactCount", "exactFiles", "exactHits", "lowerHits", "nonGo", "subCount", "subOnlyHits"} {
+		if _, ok := parsed[k]; !ok {
+			t.Fatalf("compacted JSON missing top-level key %q", k)
+		}
+	}
+	if parsed["exactCount"] != float64(70) || parsed["subCount"] != float64(145) {
+		t.Fatalf("expected scalar counts intact, got exactCount=%v subCount=%v", parsed["exactCount"], parsed["subCount"])
+	}
+	if gotFiles, ok := parsed["exactFiles"].([]any); !ok || len(gotFiles) != 21 {
+		t.Fatalf("expected all 21 exactFiles preserved intact, got %#v", parsed["exactFiles"])
+	}
+	// Full raw JSON must still be retrievable from cache starting at offset 0.
+	cached, ok := globalOutputCache.get(res.resultOutputId, "sess-compact-obj", dir)
+	if !ok {
+		t.Fatalf("expected cached raw JSON for %q", res.resultOutputId)
+	}
+	if want := marshalCompactNoEscape(result); cached != want {
+		t.Fatalf("cached raw JSON mismatch: got len=%d want len=%d", len(cached), len(want))
+	}
+
+	// Also verify huge string field alongside small fields preserves small fields intact.
+	strObj := map[string]any{
+		"bigFile": strings.Repeat("line with \"quotes\" and \n newlines\n", 600),
+		"ok":      true,
+		"count":   42,
+		"summary": "all checks passed",
+	}
+	resStr := ExecResult{Result: strObj, DurationMs: 5, maxOut: defaultMaxOutByte, resolvedCwd: dir}
+	cacheTruncatedInlineResult(&resStr, "sess-compact-str", dir)
+	fmtStr := formatExecResult(resStr)
+	if len(fmtStr) > maxOutByteLimit {
+		t.Fatalf("compacted string-field output exceeded %d bytes: got %d", maxOutByteLimit, len(fmtStr))
+	}
+	lineStr, _, _ := strings.Cut(fmtStr, "\n")
+	var parsedStr map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(lineStr, "=> ")), &parsedStr); err != nil {
+		t.Fatalf("compacted string-field object must be valid JSON: %v", err)
+	}
+	if parsedStr["ok"] != true || parsedStr["count"] != float64(42) || parsedStr["summary"] != "all checks passed" {
+		t.Fatalf("expected sibling small fields intact, got %#v", parsedStr)
+	}
+	if big, _ := parsedStr["bigFile"].(string); !strings.Contains(big, "... (+") {
+		t.Fatalf("expected bigFile to be trimmed with omitted byte suffix, got len=%d", len(big))
+	}
+}
+
+func TestFSGrepNonEnumerableHitsAndCountAlias(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "sample.go"), []byte("package demo\nconst A = Foo\nconst B = Foo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `
+const g = fs.grep("Foo", "*.go");
+({
+  isArr: Array.isArray(g),
+  len: g.length,
+  count: g.count,
+  sameRef: g.hits === g,
+  filtered: g.hits.filter(h => h.line === 3).length,
+  keys: Object.keys(g),
+  json: JSON.stringify(g),
+  direct: g,
+});
+`,
+	})
+	if res.Error != "" {
+		t.Fatalf("fs.grep hits/count alias failed: %s", res.Error)
+	}
+	m := res.Result.(map[string]any)
+	if m["isArr"] != true || m["len"] != int64(2) || m["count"] != int64(2) || m["sameRef"] != true || m["filtered"] != int64(1) {
+		t.Fatalf("unexpected fs.grep alias properties: %#v", m)
+	}
+	jsonStr, _ := m["json"].(string)
+	if strings.Contains(jsonStr, "hits") || strings.Contains(jsonStr, "count") {
+		t.Fatalf("JSON.stringify(fs.grep(...)) must not include non-enumerable hits/count: %s", jsonStr)
+	}
+	// Returning fs.grep directly must also export cleanly without circularity issues.
+	directRes := runCodeExec(ExecRequest{ReadOnly: true, Cwd: dir, Code: `fs.grep("Foo", "*.go")`})
+	if directRes.Error != "" {
+		t.Fatalf("returning fs.grep directly failed: %s", directRes.Error)
+	}
+	if directSlice, ok := directRes.Result.([]any); !ok || len(directSlice) != 2 {
+		t.Fatalf("expected direct fs.grep return to export 2-item slice, got %#v", directRes.Result)
+	}
+}

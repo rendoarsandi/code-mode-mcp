@@ -113,7 +113,7 @@ func fsGrep(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	if skippedLarge > 0 {
 		props["skippedLargeFiles"] = skippedLarge
 	}
-	return toJSArrayWithProps(vm, hits, props)
+	return toJSGrepArray(vm, hits, props)
 }
 
 type grepFnEntry struct {

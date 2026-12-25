@@ -543,7 +543,7 @@ func applyRegexOptFlags(vm *goja.Runtime, rawPattern string, re *regexp.Regexp, 
 	return prefixed, compiled
 }
 
-func toJSArrayWithProps[T any](vm *goja.Runtime, items []T, props map[string]any) goja.Value {
+func toJSArrayObjWithProps[T any](vm *goja.Runtime, items []T, props map[string]any) *goja.Object {
 	var arr *goja.Object
 	if len(items) == 0 {
 		arr = vm.NewArray()
@@ -557,6 +557,20 @@ func toJSArrayWithProps[T any](vm *goja.Runtime, items []T, props map[string]any
 	for k, v := range props {
 		_ = arr.DefineDataProperty(k, vm.ToValue(v), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
 	}
+	return arr
+}
+
+func toJSArrayWithProps[T any](vm *goja.Runtime, items []T, props map[string]any) goja.Value {
+	return toJSArrayObjWithProps(vm, items, props)
+}
+
+// toJSGrepArray wraps grep hits as a JS Array with non-enumerable .hits (self-alias) and .count
+// so callers mixing up fs.grep (flat Array) and fs.grepMany ({count, hits}) work seamlessly
+// without changing JSON.stringify or array iteration.
+func toJSGrepArray[T any](vm *goja.Runtime, items []T, props map[string]any) goja.Value {
+	arr := toJSArrayObjWithProps(vm, items, props)
+	_ = arr.DefineDataProperty("count", vm.ToValue(len(items)), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
+	_ = arr.DefineDataProperty("hits", arr, goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
 	return arr
 }
 

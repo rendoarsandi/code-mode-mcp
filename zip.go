@@ -257,5 +257,5 @@ func zipGrep(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	if skippedBinary > 0 {
 		props["skippedBinaryEntries"] = skippedBinary
 	}
-	return toJSArrayWithProps(vm, hits, props)
+	return toJSGrepArray(vm, hits, props)
 }
