@@ -1427,3 +1427,437 @@ func TestBuiltinAllocLimitsJoinCycleSparseAndTypedArrayFrom(t *testing.T) {
 		}
 	})
 }
+
+func TestTypedArrayBoundedMaterializationReadAndExec(t *testing.T) {
+	dir := t.TempDir()
+
+	for _, readOnly := range []bool{true, false} {
+		mode := "code_exec"
+		if readOnly {
+			mode = "code_read"
+		}
+
+		t.Run(mode+"/ctor_length_getter_toctou", func(t *testing.T) {
+			res := runCodeExec(ExecRequest{
+				Cwd:       dir,
+				ReadOnly:  readOnly,
+				TimeoutMs: 2000,
+				Code: `
+					let f64Reads = 0;
+					const f64Obj = { 0: 42.5, get length() { return ++f64Reads === 1 ? 1 : 3 * 1024 * 1024; } };
+					const f64Arr = new Float64Array(f64Obj);
+
+					let u8Reads = 0;
+					const u8Obj = { 0: 7, get length() { return ++u8Reads === 1 ? 1 : 17 * 1024 * 1024; } };
+					const u8Arr = new Uint8Array(u8Obj);
+
+					let bigReads = 0;
+					let bigErr = null;
+					try {
+						new Float64Array({ get length() { bigReads++; return 3 * 1024 * 1024; } });
+					} catch (e) {
+						bigErr = { isRange: e instanceof RangeError, msg: String(e) };
+					}
+
+					({
+						f64Reads,
+						f64Len: f64Arr.length,
+						f64Bytes: f64Arr.byteLength,
+						f64Val0: f64Arr[0],
+						u8Reads,
+						u8Len: u8Arr.length,
+						u8Bytes: u8Arr.byteLength,
+						u8Val0: u8Arr[0],
+						bigReads,
+						bigErr,
+					});
+				`,
+			})
+			if res.Error != "" {
+				t.Fatalf("unexpected error: %s", res.Error)
+			}
+			m := res.Result.(map[string]any)
+			if m["f64Reads"] != int64(1) || m["f64Len"] != int64(1) || m["f64Bytes"] != int64(8) || m["f64Val0"] != float64(42.5) {
+				t.Fatalf("Float64Array TOCTOU check failed: %+v", m)
+			}
+			if m["u8Reads"] != int64(1) || m["u8Len"] != int64(1) || m["u8Bytes"] != int64(1) || m["u8Val0"] != int64(7) {
+				t.Fatalf("Uint8Array TOCTOU check failed: %+v", m)
+			}
+			bigErr, ok := m["bigErr"].(map[string]any)
+			if !ok || m["bigReads"] != int64(1) || bigErr["isRange"] != true || !strings.Contains(fmt.Sprint(bigErr["msg"]), "Float64Array") {
+				t.Fatalf("expected RangeError on oversized getter first read, got: %+v", m)
+			}
+		})
+
+		t.Run(mode+"/ctor_and_from_oversized_iterable_stop_immediately", func(t *testing.T) {
+			res := runCodeExec(ExecRequest{
+				Cwd:       dir,
+				ReadOnly:  readOnly,
+				TimeoutMs: 60000,
+				Code: fmt.Sprintf(`
+					function makeIterable(total) {
+						const state = { yielded: 0, closed: false };
+						const step = { value: 1, done: false };
+						const doneStep = { value: undefined, done: true };
+						const it = {
+							[Symbol.iterator]() {
+								let i = 0;
+								return {
+									next() {
+										if (i < total) {
+											i++;
+											state.yielded++;
+											return step;
+										}
+										return doneStep;
+									},
+									return() {
+										state.closed = true;
+										return doneStep;
+									}
+								};
+							}
+						};
+						return { it, state };
+					}
+
+					const ctorCase = makeIterable(2200000);
+					let ctorErr = null;
+					try {
+						new Float64Array(ctorCase.it);
+					} catch (e) {
+						ctorErr = { isRange: e instanceof RangeError, msg: String(e) };
+					}
+
+					const fromCase = makeIterable(2200000);
+					let fromErr = null;
+					try {
+						Float64Array.from(fromCase.it);
+					} catch (e) {
+						fromErr = { isRange: e instanceof RangeError, msg: String(e) };
+					}
+
+					({
+						wantStop: %d,
+						ctorYielded: ctorCase.state.yielded,
+						ctorClosed: ctorCase.state.closed,
+						ctorErr,
+						fromYielded: fromCase.state.yielded,
+						fromClosed: fromCase.state.closed,
+						fromErr,
+					});
+				`, defaultMaxJSAllocBytes/16+1),
+			})
+			if res.Error != "" {
+				t.Fatalf("unexpected error: %s", res.Error)
+			}
+			m := res.Result.(map[string]any)
+			wantStop := int64(defaultMaxJSAllocBytes/16 + 1)
+			if m["ctorYielded"] != wantStop || m["ctorClosed"] != true {
+				t.Fatalf("expected ctor iterable to stop at %d and close iterator, got: %+v", wantStop, m)
+			}
+			ctorErr, _ := m["ctorErr"].(map[string]any)
+			if ctorErr["isRange"] != true || !strings.Contains(fmt.Sprint(ctorErr["msg"]), "Float64Array") {
+				t.Fatalf("expected RangeError for ctor iterable, got: %+v", ctorErr)
+			}
+			if m["fromYielded"] != wantStop || m["fromClosed"] != true {
+				t.Fatalf("expected Float64Array.from iterable to stop at %d and close iterator, got: %+v", wantStop, m)
+			}
+			fromErr, _ := m["fromErr"].(map[string]any)
+			if fromErr["isRange"] != true || !strings.Contains(fmt.Sprint(fromErr["msg"]), "Float64Array.from") {
+				t.Fatalf("expected RangeError for Float64Array.from iterable, got: %+v", fromErr)
+			}
+		})
+
+		t.Run(mode+"/bytes_per_element_spoofing_blocked", func(t *testing.T) {
+			res := runCodeExec(ExecRequest{
+				Cwd:       dir,
+				ReadOnly:  readOnly,
+				TimeoutMs: 30000,
+				Code: `
+					class SpoofedFloat64 extends Float64Array {}
+					Object.defineProperty(SpoofedFloat64, "BYTES_PER_ELEMENT", { value: 1 });
+
+					let subArrayLikeErr = null;
+					try {
+						SpoofedFloat64.from({ length: 2 * 1024 * 1024 + 1 });
+					} catch (e) {
+						subArrayLikeErr = { isRange: e instanceof RangeError, msg: String(e) };
+					}
+
+					let subYielded = 0;
+					let subClosed = false;
+					let subIterErr = null;
+					const step = { value: 1, done: false };
+					const doneStep = { value: undefined, done: true };
+					try {
+						SpoofedFloat64.from({
+							[Symbol.iterator]() {
+								let i = 0;
+								return {
+									next() {
+										if (i < 2200000) {
+											i++;
+											subYielded++;
+											return step;
+										}
+										return doneStep;
+									},
+									return() {
+										subClosed = true;
+										return doneStep;
+									}
+								};
+							}
+						});
+					} catch (e) {
+						subIterErr = { isRange: e instanceof RangeError, msg: String(e) };
+					}
+
+					function CustomCtor(n) { return new Float64Array(n); }
+					CustomCtor.BYTES_PER_ELEMENT = 1;
+					let customErr = null;
+					try {
+						Uint8Array.from.call(CustomCtor, { length: 2 * 1024 * 1024 + 1 });
+					} catch (e) {
+						customErr = { isRange: e instanceof RangeError, msg: String(e) };
+					}
+
+					({ subArrayLikeErr, subYielded, subClosed, subIterErr, customErr });
+				`,
+			})
+			if res.Error != "" {
+				t.Fatalf("unexpected error: %s", res.Error)
+			}
+			m := res.Result.(map[string]any)
+			if errMap, _ := m["subArrayLikeErr"].(map[string]any); errMap["isRange"] != true {
+				t.Fatalf("expected RangeError for spoofed subclass array-like, got: %+v", m)
+			}
+			wantIterStop := int64(defaultMaxJSAllocBytes/16 + 1)
+			if m["subYielded"] != wantIterStop || m["subClosed"] != true {
+				t.Fatalf("expected spoofed subclass iterable to stop at %d and close, got: %+v", wantIterStop, m)
+			}
+			if errMap, _ := m["subIterErr"].(map[string]any); errMap["isRange"] != true {
+				t.Fatalf("expected RangeError for spoofed subclass iterable, got: %+v", m)
+			}
+			if errMap, _ := m["customErr"].(map[string]any); errMap["isRange"] != true {
+				t.Fatalf("expected RangeError for unknown ctor with spoofed BYTES_PER_ELEMENT, got: %+v", m)
+			}
+		})
+
+		t.Run(mode+"/legitimate_typedarray_iterable_arraylike_subclass_and_bigint", func(t *testing.T) {
+			res := runCodeExec(ExecRequest{
+				Cwd:       dir,
+				ReadOnly:  readOnly,
+				TimeoutMs: 2000,
+				Code: `
+					function assert(cond, msg) {
+						if (!cond) throw new Error("assertion failed: " + msg);
+					}
+					function assertThrows(fn, errType, msg) {
+						let threw = false;
+						try { fn(); } catch (e) {
+							threw = true;
+							if (errType && !(e instanceof errType)) {
+								throw new Error("wrong error type for " + msg + ": " + e);
+							}
+						}
+						if (!threw) throw new Error("expected throw: " + msg);
+					}
+
+					// Constructor from array, array-like, iterable, ArrayBuffer view, and TypedArray
+					const a1 = new Float64Array([1.5, 2.5, 3.5]);
+					assert(a1.length === 3 && a1[0] === 1.5 && a1[2] === 3.5, "ctor from array");
+
+					const a2 = new Float64Array({ length: 3, 0: 10, 1: 20, 2: 30 });
+					assert(a2.length === 3 && a2[0] === 10 && a2[2] === 30, "ctor from array-like");
+
+					const iter3 = {
+						[Symbol.iterator]() {
+							const vals = [7, 8, 9];
+							let i = 0;
+							return {
+								next() {
+									return i < vals.length ? { value: vals[i++], done: false } : { value: undefined, done: true };
+								}
+							};
+						}
+					};
+					const a3 = new Uint8Array(iter3);
+					assert(a3.length === 3 && a3[0] === 7 && a3[2] === 9, "ctor from iterable");
+
+					const ab = new ArrayBuffer(24);
+					const view = new Float64Array(ab, 8, 2);
+					view[0] = 3.25;
+					assert(view.buffer === ab && view.byteOffset === 8 && view.length === 2 && view[0] === 3.25, "ArrayBuffer view");
+
+					const fromTA = new Float64Array(new Uint8Array([4, 5, 6]));
+					assert(fromTA.length === 3 && fromTA[0] === 4 && fromTA[2] === 6, "ctor from TypedArray");
+
+					// TypedArray.from with iterable, array-like, string, mapFn, and thisArg
+					const f1 = Float64Array.from(iter3, function(v, idx) { return v * this.mult + idx; }, { mult: 10 });
+					assert(f1.length === 3 && f1[0] === 70 && f1[1] === 81 && f1[2] === 92, "from iterable + mapFn + thisArg");
+
+					const f2 = Uint8Array.from({ length: 3, 0: 2, 1: 4, 2: 6 }, function(v, idx) { return v + idx; });
+					assert(f2.length === 3 && f2[0] === 2 && f2[1] === 5 && f2[2] === 8, "from array-like + mapFn");
+
+					const f3 = Uint8Array.from("123");
+					assert(f3.length === 3 && f3[0] === 1 && f3[1] === 2 && f3[2] === 3, "from string");
+
+					// Subclass preservation
+					class SubF64 extends Float64Array {}
+					const s1 = new SubF64([11, 22]);
+					assert(s1 instanceof SubF64 && s1 instanceof Float64Array && s1.length === 2 && s1[1] === 22, "subclass ctor");
+					const s2 = SubF64.from(iter3, x => x * 2);
+					assert(s2 instanceof SubF64 && s2 instanceof Float64Array && s2.length === 3 && s2[2] === 18, "subclass from");
+
+					// BigInt64Array / BigUint64Array element coercion & mixing TypeError
+					const bi1 = new BigInt64Array([1n, -2n, 3n]);
+					assert(bi1.length === 3 && bi1[0] === 1n && bi1[1] === -2n && bi1[2] === 3n, "BigInt64Array from array");
+
+					const bu1 = BigUint64Array.from([1, 2, 3], x => BigInt(x) * 10n);
+					assert(bu1.length === 3 && bu1[0] === 10n && bu1[2] === 30n, "BigUint64Array.from with mapFn");
+
+					assertThrows(function() { new BigInt64Array([1]); }, TypeError, "BigInt64Array rejects number");
+					assertThrows(function() { new Float64Array([1n]); }, TypeError, "Float64Array rejects BigInt");
+					assertThrows(function() { new Float64Array(new BigInt64Array(2)); }, TypeError, "Float64Array rejects BigInt64Array");
+
+					true;
+				`,
+			})
+			if res.Error != "" || res.Result != true {
+				t.Fatalf("legitimate TypedArray checks failed (mode=%s): err=%q res=%#v", mode, res.Error, res.Result)
+			}
+		})
+	}
+}
+
+func TestTypedArrayBoundedMaterializationUint8IterableAndDeadline(t *testing.T) {
+	// Deterministic small-cap test for Uint8Array exact boundary and maxElems+1 cutoff.
+	vm := goja.New()
+	installBuiltinAllocLimits(vm, 64)
+
+	val, err := vm.RunString(`
+		function makeIter(total) {
+			const state = { yielded: 0, closed: false };
+			const it = {
+				[Symbol.iterator]() {
+					let i = 0;
+					return {
+						next() {
+							if (i < total) {
+								i++;
+								state.yielded++;
+								return { value: i & 0xff, done: false };
+							}
+							return { value: undefined, done: true };
+						},
+						return() {
+							state.closed = true;
+							return { value: undefined, done: true };
+						}
+					};
+				}
+			};
+			return { it, state };
+		}
+
+		const exactCtor = new Uint8Array(makeIter(64).it);
+		const exactFrom = Uint8Array.from(makeIter(64).it);
+
+		const overCtor = makeIter(1000);
+		let overCtorErr = null;
+		try {
+			new Uint8Array(overCtor.it);
+		} catch (e) {
+			overCtorErr = e instanceof RangeError;
+		}
+
+		const overFrom = makeIter(1000);
+		let overFromErr = null;
+		try {
+			Uint8Array.from(overFrom.it);
+		} catch (e) {
+			overFromErr = e instanceof RangeError;
+		}
+
+		({
+			exactCtorLen: exactCtor.length,
+			exactFromLen: exactFrom.length,
+			overCtorYielded: overCtor.state.yielded,
+			overCtorClosed: overCtor.state.closed,
+			overCtorErr,
+			overFromYielded: overFrom.state.yielded,
+			overFromClosed: overFrom.state.closed,
+			overFromErr,
+		});
+	`)
+	if err != nil {
+		t.Fatalf("small-cap Uint8Array iterable test failed: %v", err)
+	}
+	m := val.Export().(map[string]any)
+	if m["exactCtorLen"] != int64(64) || m["exactFromLen"] != int64(64) {
+		t.Fatalf("expected exact 64-element Uint8Array to succeed, got: %+v", m)
+	}
+	if m["overCtorYielded"] != int64(65) || m["overCtorClosed"] != true || m["overCtorErr"] != true {
+		t.Fatalf("expected Uint8Array ctor to stop at 65 and close iterator, got: %+v", m)
+	}
+	if m["overFromYielded"] != int64(65) || m["overFromClosed"] != true || m["overFromErr"] != true {
+		t.Fatalf("expected Uint8Array.from to stop at 65 and close iterator, got: %+v", m)
+	}
+
+	// Verify infinite iterable respects timeoutMs via checkActiveVMDeadline.
+	dir := t.TempDir()
+	start := time.Now()
+	res := runCodeExec(ExecRequest{
+		Cwd:       dir,
+		ReadOnly:  true,
+		TimeoutMs: 100,
+		Code: `
+			const inf = {
+				[Symbol.iterator]() {
+					return { next() { return { value: 1, done: false }; } };
+				}
+			};
+			new Uint8Array(inf);
+		`,
+	})
+	elapsed := time.Since(start)
+	if res.Error == "" || !strings.Contains(res.Error, "timeout") {
+		t.Fatalf("expected timeout on infinite Uint8Array iterable, got err=%q res=%#v", res.Error, res.Result)
+	}
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("infinite iterable ignored timeoutMs: took %v", elapsed)
+	}
+}
+
+func TestTypedArrayFromNonCtorAndNullProtoErrors(t *testing.T) {
+	dir := t.TempDir()
+	res := runCodeExec(ExecRequest{
+		Cwd:      dir,
+		ReadOnly: true,
+		Code: `
+			let consumed = 0;
+			const bigIter = { [Symbol.iterator]() { return { next() { consumed++; return { value: 1, done: false }; } }; } };
+			let nonCtorErr = "";
+			try { Uint8Array.from.call({}, bigIter); } catch (e) { nonCtorErr = e.name + ": " + e.message; }
+			let nullProtoErr = "";
+			try { Uint8Array.from.call(Object.create(null), [1]); } catch (e) { nullProtoErr = e.name + ": " + e.message; }
+			let nullProtoMapErr = "";
+			try { Uint8Array.from([1], Object.create(null)); } catch (e) { nullProtoMapErr = e.name + ": " + e.message; }
+			({ consumed, nonCtorErr, nullProtoErr, nullProtoMapErr });
+		`,
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected error: %s", res.Error)
+	}
+	m := res.Result.(map[string]any)
+	if m["consumed"] != int64(0) {
+		t.Fatalf("non-constructor this consumed %v items before TypeError", m["consumed"])
+	}
+	for _, key := range []string{"nonCtorErr", "nullProtoErr", "nullProtoMapErr"} {
+		if s := fmt.Sprint(m[key]); !strings.HasPrefix(s, "TypeError:") || strings.Contains(s, "Cannot convert object to primitive") {
+			t.Fatalf("%s = %q, want clean TypeError", key, s)
+		}
+	}
+}
