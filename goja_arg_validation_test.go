@@ -735,8 +735,8 @@ func TestStrictOptionValueTypeErrorValidation(t *testing.T) {
 	for _, tc := range editRejects {
 		t.Run(tc.name, func(t *testing.T) {
 			res := runCodeExec(ExecRequest{Cwd: dir, Code: tc.code})
-			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, tc.wantFn) || !strings.Contains(res.Error, tc.wantKey) {
-				t.Fatalf("%s expected TypeError mentioning %q and %q, got: %q", tc.code, tc.wantFn, tc.wantKey, res.Error)
+			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, tc.wantFn) || !strings.Contains(res.Error, tc.wantKey) || strings.Contains(res.Error, "unknown option") || (!strings.Contains(res.Error, "must be a boolean") && !strings.Contains(res.Error, "must be a string")) {
+				t.Fatalf("%s expected strict boolean/string TypeError mentioning %q and %q, got: %q", tc.code, tc.wantFn, tc.wantKey, res.Error)
 			}
 			gotBytes, err := os.ReadFile(targetFile)
 			if err != nil {
@@ -769,8 +769,8 @@ func TestStrictOptionValueTypeErrorValidation(t *testing.T) {
 	for _, tc := range searchRejects {
 		t.Run(tc.name, func(t *testing.T) {
 			res := runCodeExec(ExecRequest{Cwd: dir, ReadOnly: true, Code: tc.code})
-			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, tc.wantFn) || !strings.Contains(res.Error, tc.wantKey) {
-				t.Fatalf("%s expected TypeError mentioning %q and %q, got: %q", tc.code, tc.wantFn, tc.wantKey, res.Error)
+			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, tc.wantFn) || !strings.Contains(res.Error, tc.wantKey) || strings.Contains(res.Error, "unknown option") || (!strings.Contains(res.Error, "must be a boolean") && !strings.Contains(res.Error, "must be a string")) {
+				t.Fatalf("%s expected strict boolean/string TypeError mentioning %q and %q, got: %q", tc.code, tc.wantFn, tc.wantKey, res.Error)
 			}
 		})
 	}
@@ -855,9 +855,174 @@ func TestStrictOptionValueTypeErrorValidation(t *testing.T) {
 	for _, tc := range shellRejects {
 		t.Run(tc.name, func(t *testing.T) {
 			res := runCodeExec(ExecRequest{Cwd: dir, AllowShell: &allowShell, Code: tc.code})
-			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, tc.wantFn) || !strings.Contains(res.Error, tc.wantKey) {
-				t.Fatalf("%s expected TypeError mentioning %q and %q, got: %q", tc.code, tc.wantFn, tc.wantKey, res.Error)
+			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, tc.wantFn) || !strings.Contains(res.Error, tc.wantKey) || strings.Contains(res.Error, "unknown option") || (!strings.Contains(res.Error, "must be a boolean") && !strings.Contains(res.Error, "must be a string")) {
+				t.Fatalf("%s expected strict boolean/string TypeError mentioning %q and %q, got: %q", tc.code, tc.wantFn, tc.wantKey, res.Error)
 			}
 		})
+	}
+}
+
+func TestStrictOptBoolOptStringAndStringArrayValidation(t *testing.T) {
+	dir := t.TempDir()
+	const initialContent = "package demo\n\nfunc Alpha() int {\n\treturn 1\n}\n\nconst A = Foo\nconst B = Foo\n"
+	targetFile := filepath.Join(dir, "sample.go")
+	mustWriteFile(t, targetFile, initialContent)
+
+	// 1. Stringified booleans and non-string options on fs.edit / fs.editLines must throw TypeError
+	// and leave the target file completely untouched on disk.
+	writeRejects := []struct {
+		name    string
+		code    string
+		wantFn  string
+		wantKey string
+	}{
+		{"fs.edit replaceAll string false", `fs.edit("sample.go", "Foo", "Bar", { replaceAll: "false" })`, "fs.edit", "replaceAll"},
+		{"fs.edit all string false", `fs.edit("sample.go", "Foo", "Bar", { all: "false" })`, "fs.edit", "all"},
+		{"fs.edit wholeWord string false", `fs.edit("sample.go", "Foo", "Bar", { wholeWord: "false" })`, "fs.edit", "wholeWord"},
+		{"fs.edit optional number", `fs.edit("sample.go", "Foo", "Bar", { optional: 1 })`, "fs.edit", "optional"},
+		{"fs.edit soft string false", `fs.edit("sample.go", "Foo", "Bar", { soft: "false" })`, "fs.edit", "soft"},
+		{"fs.editLines soft string false", `fs.editLines("sample.go", 1, 1, "package demo", { soft: "false" })`, "fs.editLines", "soft"},
+		{"fs.editLines expectStart number", `fs.editLines("sample.go", 1, 1, "package demo", { expectStart: 123 })`, "fs.editLines", "expectStart"},
+		{"fs.editLines expectEnd object", `fs.editLines("sample.go", 1, 1, "package demo", { expectEnd: {} })`, "fs.editLines", "expectEnd"},
+	}
+	for _, tc := range writeRejects {
+		t.Run(tc.name, func(t *testing.T) {
+			res := runCodeExec(ExecRequest{Cwd: dir, Code: tc.code})
+			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, tc.wantFn) || !strings.Contains(res.Error, tc.wantKey) || strings.Contains(res.Error, "unknown option") || (!strings.Contains(res.Error, "must be a boolean") && !strings.Contains(res.Error, "must be a string")) {
+				t.Fatalf("%s expected strict boolean/string TypeError mentioning %q and %q, got: %q", tc.code, tc.wantFn, tc.wantKey, res.Error)
+			}
+			gotBytes, err := os.ReadFile(targetFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(gotBytes) != initialContent {
+				t.Fatalf("%s mutated target file on disk: got %q, want %q", tc.code, string(gotBytes), initialContent)
+			}
+		})
+	}
+
+	// 2. Read-only fs.* and search option type rejections.
+	readRejects := []struct {
+		name    string
+		code    string
+		wantFn  string
+		wantKey string
+	}{
+		{"fs.list recursive string false", `fs.list(".", { recursive: "false" })`, "fs.list", "recursive"},
+		{"fs.readSmart symbols string false", `fs.readSmart("sample.go", { symbols: "false" })`, "fs.readSmart", "symbols"},
+		{"fs.readSmart optional number", `fs.readSmart("sample.go", { optional: 0 })`, "fs.readSmart", "optional"},
+		{"fs.readMany numbered string false", `fs.readMany(["sample.go"], { numbered: "false" })`, "fs.readMany", "numbered"},
+		{"fs.readMany optional string false", `fs.readMany(["sample.go"], { optional: "false" })`, "fs.readMany", "optional"},
+		{"fs.readMany item path number", `fs.readMany([{ path: 123 }])`, "fs.readMany", "path"},
+		{"fs.readMany item numbered string", `fs.readMany([{ path: "sample.go", numbered: "false" }])`, "fs.readMany", "numbered"},
+		{"fs.grep ignoreCase string false", `fs.grep("Foo", { ignoreCase: "false" })`, "fs.grep", "ignoreCase"},
+		{"fs.grep caseInsensitive number", `fs.grep("Foo", { caseInsensitive: 1 })`, "fs.grep", "caseInsensitive"},
+		{"fs.findSymbol includeText string false", `fs.findSymbol("Foo", { includeText: "false" })`, "fs.findSymbol", "includeText"},
+		{"zip.grep includeBinary string false", `zip.grep("a.zip", "Foo", { includeBinary: "false" })`, "zip.grep", "includeBinary"},
+		{"zip.read encoding number", `zip.read("a.zip", "x.txt", { encoding: 123 })`, "zip.read", "encoding"},
+		{"fs.grep flags number", `fs.grep("Foo", { flags: 123 })`, "fs.grep", "flags"},
+		{"fs.grepMany item ignoreCase string", `fs.grepMany([{ pattern: "Foo", ignoreCase: "false" }])`, "fs.grepMany", "ignoreCase"},
+		{"fs.grepMany item flags number", `fs.grepMany([{ pattern: "Foo", flags: 123 }])`, "fs.grepMany", "flags"},
+		{"fs.grepMany item name object", `fs.grepMany([{ pattern: "Foo", name: {} }])`, "fs.grepMany", "name"},
+	}
+	for _, tc := range readRejects {
+		t.Run(tc.name, func(t *testing.T) {
+			res := runCodeExec(ExecRequest{Cwd: dir, ReadOnly: true, Code: tc.code})
+			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, tc.wantFn) || !strings.Contains(res.Error, tc.wantKey) || strings.Contains(res.Error, "unknown option") || (!strings.Contains(res.Error, "must be a boolean") && !strings.Contains(res.Error, "must be a string")) {
+				t.Fatalf("%s expected strict boolean/string TypeError mentioning %q and %q, got: %q", tc.code, tc.wantFn, tc.wantKey, res.Error)
+			}
+		})
+	}
+
+	// 3. git.* option type rejections (must fail with TypeError before spawning git).
+	gitRejects := []struct {
+		name    string
+		code    string
+		wantFn  string
+		wantKey string
+	}{
+		{"git.diff stat string false", `git.diff({ stat: "false" })`, "git.diff", "stat"},
+		{"git.diff staged string false", `git.diff({ staged: "false" })`, "git.diff", "staged"},
+		{"git.diff cached number", `git.diff({ cached: 1 })`, "git.diff", "cached"},
+		{"git.log rev number", `git.log({ rev: 123 })`, "git.log", "rev"},
+		{"git.log ref object", `git.log({ ref: {} })`, "git.log", "ref"},
+		{"git.log grep number", `git.log({ grep: 123 })`, "git.log", "grep"},
+		{"git.log author boolean", `git.log({ author: true })`, "git.log", "author"},
+		{"git.log since number", `git.log({ since: 2026 })`, "git.log", "since"},
+		{"git.log stat string false", `git.log({ stat: "false" })`, "git.log", "stat"},
+		{"git.log patch string false", `git.log({ patch: "false" })`, "git.log", "patch"},
+		{"git.log oneline string false", `git.log({ oneline: "false" })`, "git.log", "oneline"},
+		{"git.show rev number", `git.show({ rev: 123 })`, "git.show", "rev"},
+		{"git.show ref array", `git.show({ ref: ["HEAD"] })`, "git.show", "ref"},
+		{"git.show stat string false", `git.show({ stat: "false" })`, "git.show", "stat"},
+		{"git.show patch string false", `git.show({ patch: "false" })`, "git.show", "patch"},
+	}
+	for _, tc := range gitRejects {
+		t.Run(tc.name, func(t *testing.T) {
+			res := runCodeExec(ExecRequest{Cwd: dir, ReadOnly: true, Code: tc.code})
+			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, tc.wantFn) || !strings.Contains(res.Error, tc.wantKey) || strings.Contains(res.Error, "unknown option") || (!strings.Contains(res.Error, "must be a boolean") && !strings.Contains(res.Error, "must be a string")) {
+				t.Fatalf("%s expected strict boolean/string TypeError mentioning %q and %q, got: %q", tc.code, tc.wantFn, tc.wantKey, res.Error)
+			}
+		})
+	}
+
+	// 4. sh.* option type rejections.
+	allowShell := true
+	shellRejects := []struct {
+		name    string
+		code    string
+		wantFn  string
+		wantKey string
+	}{
+		{"sh.run stdin number", `sh.run("echo ok", { stdin: 123 })`, "sh.run", "stdin"},
+		{"sh.run print string false", `sh.run("echo ok", { print: "false" })`, "sh.run", "print"},
+		{"sh.check stdin object", `sh.check("echo ok", { stdin: {} })`, "sh.check", "stdin"},
+		{"sh.spawn stdin number", `sh.spawn("echo ok", { stdin: 123 })`, "sh.spawn", "stdin"},
+	}
+	for _, tc := range shellRejects {
+		t.Run(tc.name, func(t *testing.T) {
+			res := runCodeExec(ExecRequest{Cwd: dir, AllowShell: &allowShell, Code: tc.code})
+			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, tc.wantFn) || !strings.Contains(res.Error, tc.wantKey) || strings.Contains(res.Error, "unknown option") || (!strings.Contains(res.Error, "must be a boolean") && !strings.Contains(res.Error, "must be a string")) {
+				t.Fatalf("%s expected strict boolean/string TypeError mentioning %q and %q, got: %q", tc.code, tc.wantFn, tc.wantKey, res.Error)
+			}
+		})
+	}
+
+	// 5. Non-string array elements in fs.readMany, fs.readSmart, and fs.readFn must throw TypeError
+	// naming the function and offending index, while null/undefined placeholders remain allowed.
+	arrayRejects := []struct {
+		name    string
+		code    string
+		wantFn  string
+		wantIdx string
+	}{
+		{"fs.readMany object without path", `fs.readMany(["sample.go", {}])`, "fs.readMany", "1"},
+		{"fs.readMany number element", `fs.readMany([null, "sample.go", 123])`, "fs.readMany", "2"},
+		{"fs.readSmart object element", `fs.readSmart(["sample.go", {}])`, "fs.readSmart", "1"},
+		{"fs.readSmart number element", `fs.readSmart([null, undefined, 123])`, "fs.readSmart", "2"},
+		{"fs.readFn object element", `fs.readFn("sample.go", ["Alpha", {}])`, "fs.readFn", "1"},
+		{"fs.readFn number element", `fs.readFn("sample.go", [null, undefined, 123])`, "fs.readFn", "2"},
+	}
+	for _, tc := range arrayRejects {
+		t.Run(tc.name, func(t *testing.T) {
+			res := runCodeExec(ExecRequest{Cwd: dir, ReadOnly: true, Code: tc.code})
+			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, tc.wantFn) || !strings.Contains(res.Error, tc.wantIdx) {
+				t.Fatalf("%s expected TypeError mentioning %q and index %q, got: %q", tc.code, tc.wantFn, tc.wantIdx, res.Error)
+			}
+		})
+	}
+
+	// Verify null and undefined array elements still succeed in fs.readMany, fs.readSmart, and fs.readFn.
+	resNullish := runCodeExec(ExecRequest{
+		Cwd:      dir,
+		ReadOnly: true,
+		Code: `({
+			many: fs.readMany([null, "sample.go", undefined]).length,
+			smart: fs.readSmart([null, "sample.go", undefined]).indexOf("Alpha") >= 0,
+			fnLen: fs.readFn("sample.go", [null, "Alpha", undefined]).length,
+		})`,
+	})
+	if resNullish.Error != "" {
+		t.Fatalf("expected null/undefined array elements to remain valid, got: %s", resNullish.Error)
 	}
 }

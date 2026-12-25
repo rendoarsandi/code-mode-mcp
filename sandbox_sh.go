@@ -64,7 +64,7 @@ var shDescriptor = newHostAPIDescriptor(
 			}
 			o := optJSPlainObject(vm, call.Arguments[1], sig, "opts")
 			o.rejectUnknown(vm, sig, "stdin")
-			if s, ok := o.optString("stdin"); ok {
+			if s, ok := o.optString(vm, "stdin", sig); ok {
 				stdinStr = s
 			}
 		}

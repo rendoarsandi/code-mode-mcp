@@ -28,20 +28,28 @@ func (o jsOpts) get(key string) (goja.Value, bool) {
 	return v, true
 }
 
-func (o jsOpts) optString(key string) (string, bool) {
+func (o jsOpts) optString(vm *goja.Runtime, key, sig string) (string, bool) {
 	v, ok := o.get(key)
 	if !ok {
 		return "", false
 	}
-	return v.String(), true
+	s, ok := asJSString(v)
+	if !ok {
+		panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a string", sig, key)))
+	}
+	return s, true
 }
 
-func (o jsOpts) optBool(key string) (bool, bool) {
+func (o jsOpts) optBool(vm *goja.Runtime, key, sig string) (bool, bool) {
 	v, ok := o.get(key)
 	if !ok {
 		return false, false
 	}
-	return v.ToBoolean(), true
+	b, ok := asJSBool(v)
+	if !ok {
+		panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a boolean", sig, key)))
+	}
+	return b, true
 }
 
 func (o jsOpts) rejectUnknown(vm *goja.Runtime, sig string, allowed ...string) {
@@ -319,7 +327,10 @@ func extractJSStringArray(vm *goja.Runtime, ctx context.Context, obj *goja.Objec
 			}
 			continue
 		}
-		s := item.String()
+		s, ok := asJSString(item)
+		if !ok {
+			panic(vm.NewTypeError(fmt.Sprintf("%s: item at index %d must be a string", fnSig, i)))
+		}
 		if mode == jsArrayTrimSkipBlank {
 			s = strings.TrimSpace(s)
 			if s == "" {

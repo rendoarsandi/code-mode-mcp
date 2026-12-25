@@ -27,12 +27,12 @@ var gitDescriptor = newHostAPIDescriptor(
 			if obj, ok := isJSPlainObject(arg0); ok {
 				o := jsOpts{obj}
 				o.rejectUnknown(vm, "git.diff(statOrOpts?)", "stat", "staged", "cached", "maxLines", "path", "paths")
-				if b, ok := o.optBool("stat"); ok {
+				if b, ok := o.optBool(vm, "stat", "git.diff(statOrOpts?)"); ok {
 					statOnly = b
 				}
-				if b, ok := o.optBool("staged"); ok {
+				if b, ok := o.optBool(vm, "staged", "git.diff(statOrOpts?)"); ok {
 					staged = b
-				} else if b, ok := o.optBool("cached"); ok {
+				} else if b, ok := o.optBool(vm, "cached", "git.diff(statOrOpts?)"); ok {
 					staged = b
 				}
 				if v, ok := o.optPosInt(vm, "maxLines", "git.diff(statOrOpts?)"); ok {
@@ -90,28 +90,28 @@ func gitLog(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 					break
 				}
 			}
-			if b, ok := o.optBool("stat"); ok {
+			if b, ok := o.optBool(vm, "stat", "git.log(optsOrN?)"); ok {
 				stat = b
 			}
-			if b, ok := o.optBool("patch"); ok {
+			if b, ok := o.optBool(vm, "patch", "git.log(optsOrN?)"); ok {
 				patch = b
 			}
-			if b, ok := o.optBool("oneline"); ok {
+			if b, ok := o.optBool(vm, "oneline", "git.log(optsOrN?)"); ok {
 				onelineSet = true
 				oneline = b
 			}
-			if s, ok := o.optString("rev"); ok {
+			if s, ok := o.optString(vm, "rev", "git.log(optsOrN?)"); ok {
 				rev = strings.TrimSpace(s)
-			} else if s, ok := o.optString("ref"); ok {
+			} else if s, ok := o.optString(vm, "ref", "git.log(optsOrN?)"); ok {
 				rev = strings.TrimSpace(s)
 			}
-			if s, ok := o.optString("grep"); ok {
+			if s, ok := o.optString(vm, "grep", "git.log(optsOrN?)"); ok {
 				grepPat = s
 			}
-			if s, ok := o.optString("author"); ok {
+			if s, ok := o.optString(vm, "author", "git.log(optsOrN?)"); ok {
 				author = s
 			}
-			if s, ok := o.optString("since"); ok {
+			if s, ok := o.optString(vm, "since", "git.log(optsOrN?)"); ok {
 				since = s
 			}
 			if v, ok := o.optPosInt(vm, "maxLines", "git.log(optsOrN?)"); ok {
@@ -195,27 +195,19 @@ func gitShow(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	if optsObj != nil {
 		o := jsOpts{optsObj}
 		o.rejectUnknown(vm, sig, "rev", "ref", "stat", "patch", "maxLines", "path", "paths")
-		if rv, ok := o.get("rev"); ok {
-			s, ok := asJSString(rv)
-			if !ok {
-				panic(vm.NewTypeError(sig + ": rev option must be a string"))
-			}
+		if s, ok := o.optString(vm, "rev", sig); ok {
 			if r := strings.TrimSpace(s); r != "" {
 				rev = r
 			}
-		} else if rv, ok := o.get("ref"); ok {
-			s, ok := asJSString(rv)
-			if !ok {
-				panic(vm.NewTypeError(sig + ": ref option must be a string"))
-			}
+		} else if s, ok := o.optString(vm, "ref", sig); ok {
 			if r := strings.TrimSpace(s); r != "" {
 				rev = r
 			}
 		}
-		if b, ok := o.optBool("stat"); ok {
+		if b, ok := o.optBool(vm, "stat", sig); ok {
 			stat = b
 		}
-		if b, ok := o.optBool("patch"); ok {
+		if b, ok := o.optBool(vm, "patch", sig); ok {
 			patchSet = true
 			patch = b
 		}

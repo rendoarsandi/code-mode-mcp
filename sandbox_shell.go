@@ -103,7 +103,7 @@ func parseShellRunOpts(vm *goja.Runtime, optsVal goja.Value, label string, allow
 	} else {
 		o.rejectUnknown(vm, label, "stdin", "head", "headLines", "tail", "tailLines", "grep", "filter", "print")
 	}
-	if s, ok := o.optString("stdin"); ok {
+	if s, ok := o.optString(vm, "stdin", label); ok {
 		opts.stdin = s
 	}
 	if n, ok := o.optPosInt(vm, "head", label); ok {
@@ -126,7 +126,7 @@ func parseShellRunOpts(vm *goja.Runtime, optsVal goja.Value, label string, allow
 	} else if fv, ok := o.get("filter"); ok {
 		_, opts.grepRe = parseRegexArgWithLabel(vm, fv, label, "filter option")
 	}
-	if b, ok := o.optBool("print"); ok {
+	if b, ok := o.optBool(vm, "print", label); ok {
 		opts.autoPrint = b
 	}
 	return opts
@@ -207,7 +207,7 @@ func parseShellCheckOpts(vm *goja.Runtime, optsVal goja.Value, label string, all
 		} else if n, ok := o.optNonNegInt(vm, "context", label); ok {
 			opts.contextLines = n
 		}
-		if s, ok := o.optString("stdin"); ok {
+		if s, ok := o.optString(vm, "stdin", label); ok {
 			opts.stdin = s
 		}
 		if allowDetach {
