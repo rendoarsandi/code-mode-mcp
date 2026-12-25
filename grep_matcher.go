@@ -302,17 +302,26 @@ func extractFoldCaseASCIILiteral(runes []rune) (prefilterLiteral, bool) {
 }
 
 // prefilterBetter reports whether candidate is a better prefilter than current.
-// It prefers fewer literals, then longer minimum needle length, then fewer
-// fold-case entries, then larger total needle length.
+// It prefers any multi-byte prefilter (minimum needle length >= 2) over a
+// 1-byte prefilter, then fewer literals, then longer minimum needle length,
+// then fewer fold-case entries, then larger total needle length.
 func prefilterBetter(candidate, current []prefilterLiteral) bool {
+	if len(candidate) == 0 {
+		return false
+	}
 	if len(current) == 0 {
-		return len(candidate) > 0
+		return true
+	}
+	candMin, candFold, candTotal := prefilterStats(candidate)
+	curMin, curFold, curTotal := prefilterStats(current)
+	candMulti := candMin >= 2
+	curMulti := curMin >= 2
+	if candMulti != curMulti {
+		return candMulti
 	}
 	if len(candidate) != len(current) {
 		return len(candidate) < len(current)
 	}
-	candMin, candFold, candTotal := prefilterStats(candidate)
-	curMin, curFold, curTotal := prefilterStats(current)
 	if candMin != curMin {
 		return candMin > curMin
 	}
@@ -491,9 +500,11 @@ func newWordBoundaryMatcher(symbol string) grepMatcher {
 // immediately. Pure unanchored literals keep the complete=true fast path.
 // Otherwise, re.LiteralPrefix() serves as the exact single-literal baseline and
 // is upgraded whenever AST extraction finds a strictly longer exact required
-// literal (including from OpPlus/OpRepeat) or a strictly longer single ASCII
-// case-folded literal. Multi-literal alternations are used only when no exact
-// single-literal baseline is available.
+// literal (including from OpPlus/OpRepeat), or when extractPrefilterSyntax
+// produces a prefilter that beats the exact baseline under prefilterBetter
+// (including multi-byte alternations overriding a 1-byte exact literal, or a
+// strictly longer single ASCII case-folded literal). Multi-byte exact baselines
+// continue to outrank multi-literal alternations.
 func newGrepMatcher(re *regexp.Regexp) grepMatcher {
 	prefix, complete := re.LiteralPrefix()
 	if strings.IndexByte(prefix, '\n') >= 0 {
@@ -540,8 +551,9 @@ func newGrepMatcher(re *regexp.Regexp) grepMatcher {
 					prefilter: prefilter,
 				}
 			}
-			if len(prefilter) == 1 && len(prefilter[0].needle) > len(bestExact) {
-				if !prefilter[0].foldCase {
+			exactCandidate := []prefilterLiteral{{needle: []byte(bestExact)}}
+			if prefilterBetter(prefilter, exactCandidate) {
+				if len(prefilter) == 1 && !prefilter[0].foldCase {
 					bestExact = string(prefilter[0].needle)
 				} else {
 					return grepMatcher{
