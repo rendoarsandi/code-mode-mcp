@@ -86,7 +86,7 @@ func TestExtractStringSliceContextCanceled(t *testing.T) {
 		defer func() {
 			panicked = recover()
 		}()
-		_ = extractStringSlice(vm, ctx, arrVal, "test.fn")
+		_ = extractStringSlice(vm, ctx, arrVal, "test.fn", "items")
 	}()
 	if panicked == nil {
 		t.Fatal("expected context cancellation panic, got none")

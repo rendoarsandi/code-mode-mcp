@@ -6010,8 +6010,11 @@ func TestJSOptsNullUndefinedAndZeroHandling(t *testing.T) {
 	if _, ok := empty.optInt("k"); ok {
 		t.Fatal("nil jsOpts.optInt should return ok=false")
 	}
-	if _, ok := empty.optPosInt("k"); ok {
+	if _, ok := empty.optPosInt(nil, "k", "test"); ok {
 		t.Fatal("nil jsOpts.optPosInt should return ok=false")
+	}
+	if _, ok := empty.optNonNegInt(nil, "k", "test"); ok {
+		t.Fatal("nil jsOpts.optNonNegInt should return ok=false")
 	}
 	if _, ok := empty.optStringSlice(nil, context.Background(), "k", "test"); ok {
 		t.Fatal("nil jsOpts.optStringSlice should return ok=false")
@@ -6020,6 +6023,7 @@ func TestJSOptsNullUndefinedAndZeroHandling(t *testing.T) {
 	vm := goja.New()
 	val, err := vm.RunString(`({
 		str: "hello",
+		emptyStr: "",
 		nullVal: null,
 		undefVal: undefined,
 		zero: 0,
@@ -6027,12 +6031,29 @@ func TestJSOptsNullUndefinedAndZeroHandling(t *testing.T) {
 		pos: 7,
 		boolTrue: true,
 		boolFalse: false,
-		arr: ["a", null, undefined, "b"]
+		arr: ["a", null, undefined, "b"],
+		badArr: ["a", 123],
+		reVal: /foo/
 	})`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	o := jsOpts{val.ToObject(vm)}
+
+	assertTypeErrorPanic := func(label, wantKey string, fn func()) {
+		t.Helper()
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Fatalf("%s did not panic with TypeError", label)
+			}
+			msg := fmt.Sprint(r)
+			if !strings.Contains(msg, "TypeError") || !strings.Contains(msg, wantKey) {
+				t.Fatalf("%s panic = %q, want TypeError mentioning %q", label, msg, wantKey)
+			}
+		}()
+		fn()
+	}
 
 	if s, ok := o.optString("str"); !ok || s != "hello" {
 		t.Fatalf("optString(str) = (%q, %v), want (\"hello\", true)", s, ok)
@@ -6047,10 +6068,13 @@ func TestJSOptsNullUndefinedAndZeroHandling(t *testing.T) {
 		if _, ok := o.optInt(k); ok {
 			t.Fatalf("optInt(%q) should return ok=false", k)
 		}
-		if _, ok := o.optPosInt(k); ok {
+		if _, ok := o.optPosInt(vm, k, "test()"); ok {
 			t.Fatalf("optPosInt(%q) should return ok=false", k)
 		}
-		if _, ok := o.optStringSlice(vm, context.Background(), k, "test"); ok {
+		if _, ok := o.optNonNegInt(vm, k, "test()"); ok {
+			t.Fatalf("optNonNegInt(%q) should return ok=false", k)
+		}
+		if _, ok := o.optStringSlice(vm, context.Background(), k, "test()"); ok {
 			t.Fatalf("optStringSlice(%q) should return ok=false", k)
 		}
 	}
@@ -6069,28 +6093,40 @@ func TestJSOptsNullUndefinedAndZeroHandling(t *testing.T) {
 		t.Fatalf("optBoolDefined(boolTrue) = (%v, %v), want (true, true)", b, ok)
 	}
 
-	// optInt accepts 0 and negatives; optPosInt requires > 0.
+	// optInt accepts 0 and negatives; optPosInt requires > 0; optNonNegInt requires >= 0.
 	if n, ok := o.optInt("zero"); !ok || n != 0 {
 		t.Fatalf("optInt(zero) = (%d, %v), want (0, true)", n, ok)
 	}
 	if n, ok := o.optInt("neg"); !ok || n != -3 {
 		t.Fatalf("optInt(neg) = (%d, %v), want (-3, true)", n, ok)
 	}
-	if _, ok := o.optPosInt("zero"); ok {
-		t.Fatal("optPosInt(zero) should return ok=false")
-	}
-	if _, ok := o.optPosInt("neg"); ok {
-		t.Fatal("optPosInt(neg) should return ok=false")
-	}
-	if n, ok := o.optPosInt("pos"); !ok || n != 7 {
+	assertTypeErrorPanic("optPosInt(zero)", "zero", func() { _, _ = o.optPosInt(vm, "zero", "test()") })
+	assertTypeErrorPanic("optPosInt(neg)", "neg", func() { _, _ = o.optPosInt(vm, "neg", "test()") })
+	if n, ok := o.optPosInt(vm, "pos", "test()"); !ok || n != 7 {
 		t.Fatalf("optPosInt(pos) = (%d, %v), want (7, true)", n, ok)
 	}
+	if n, ok := o.optNonNegInt(vm, "zero", "test()"); !ok || n != 0 {
+		t.Fatalf("optNonNegInt(zero) = (%d, %v), want (0, true)", n, ok)
+	}
+	if n, ok := o.optNonNegInt(vm, "pos", "test()"); !ok || n != 7 {
+		t.Fatalf("optNonNegInt(pos) = (%d, %v), want (7, true)", n, ok)
+	}
+	assertTypeErrorPanic("optNonNegInt(neg)", "neg", func() { _, _ = o.optNonNegInt(vm, "neg", "test()") })
 
-	if got, ok := o.optStringSlice(vm, context.Background(), "arr", "test"); !ok || !slices.Equal(got, []string{"a", "b"}) {
+	if got, ok := o.optStringSlice(vm, context.Background(), "arr", "test()"); !ok || !slices.Equal(got, []string{"a", "b"}) {
 		t.Fatalf("optStringSlice(arr) = (%v, %v), want ([a b], true)", got, ok)
 	}
+	if got, ok := o.optStringSlice(vm, context.Background(), "str", "test()"); !ok || !slices.Equal(got, []string{"hello"}) {
+		t.Fatalf("optStringSlice(str) = (%v, %v), want ([hello], true)", got, ok)
+	}
+	if got, ok := o.optStringSlice(vm, context.Background(), "emptyStr", "test()"); !ok || len(got) != 0 {
+		t.Fatalf("optStringSlice(emptyStr) = (%v, %v), want (nil/empty, true)", got, ok)
+	}
+	assertTypeErrorPanic("optStringSlice(pos)", "pos", func() { _, _ = o.optStringSlice(vm, context.Background(), "pos", "test()") })
+	assertTypeErrorPanic("optStringSlice(reVal)", "reVal", func() { _, _ = o.optStringSlice(vm, context.Background(), "reVal", "test()") })
+	assertTypeErrorPanic("optStringSlice(badArr)", "badArr", func() { _, _ = o.optStringSlice(vm, context.Background(), "badArr", "test()") })
 
-	// parseShellCheckOpts must allow zero for tailLines and contextLines, and ignore null/undefined.
+	// parseShellCheckOpts must allow zero for tailLines, contextLines, and detachAfterMs, and ignore null/undefined.
 	chkVal, err := vm.RunString(`({ tailLines: 0, contextLines: 0, maxMatches: null, stdin: undefined, detachAfterMs: 0 })`)
 	if err != nil {
 		t.Fatal(err)
@@ -6101,6 +6137,16 @@ func TestJSOptsNullUndefinedAndZeroHandling(t *testing.T) {
 	}
 	if chkOpts.maxMatches != 50 || chkOpts.stdin != "" || chkOpts.detachAfterMs != 0 {
 		t.Fatalf("unexpected defaults after null/undefined/zero opts: %+v", chkOpts)
+	}
+	// Negative values for tailLines, contextLines, and detachAfterMs must throw TypeError.
+	for _, key := range []string{"tailLines", "contextLines", "detachAfterMs"} {
+		badVal, err := vm.RunString(fmt.Sprintf(`({ %s: -1 })`, key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertTypeErrorPanic("parseShellCheckOpts("+key+": -1)", key, func() {
+			_ = parseShellCheckOpts(vm, badVal, "sh.check", true)
+		})
 	}
 }
 
@@ -7805,22 +7851,28 @@ func TestStrictIntValidationJSOpts(t *testing.T) {
 		if got, ok := o.optInt(k); ok {
 			t.Fatalf("optInt(%q) = (%d, true), want (0, false)", k, got)
 		}
-		if got, ok := o.optPosInt(k); ok {
-			t.Fatalf("optPosInt(%q) = (%d, true), want (0, false)", k, got)
-		}
-		func() {
-			defer func() {
-				r := recover()
-				if r == nil {
-					t.Fatalf("optIntStrict(%q) did not panic with TypeError", k)
-				}
-				msg := fmt.Sprint(r)
-				if !strings.Contains(msg, "TypeError") || !strings.Contains(msg, k) {
-					t.Fatalf("optIntStrict(%q) panic = %q, want TypeError mentioning %q", k, msg, k)
-				}
+		for _, tc := range []struct {
+			name string
+			fn   func()
+		}{
+			{"optIntStrict", func() { _, _ = o.optIntStrict(vm, k, "test()") }},
+			{"optPosInt", func() { _, _ = o.optPosInt(vm, k, "test()") }},
+			{"optNonNegInt", func() { _, _ = o.optNonNegInt(vm, k, "test()") }},
+		} {
+			func() {
+				defer func() {
+					r := recover()
+					if r == nil {
+						t.Fatalf("%s(%q) did not panic with TypeError", tc.name, k)
+					}
+					msg := fmt.Sprint(r)
+					if !strings.Contains(msg, "TypeError") || !strings.Contains(msg, k) {
+						t.Fatalf("%s(%q) panic = %q, want TypeError mentioning %q", tc.name, k, msg, k)
+					}
+				}()
+				tc.fn()
 			}()
-			_, _ = o.optIntStrict(vm, k, "test()")
-		}()
+		}
 	}
 }
 

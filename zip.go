@@ -53,7 +53,7 @@ func parseZipReadOpts(vm *goja.Runtime, args []goja.Value, sig string) zipReadOp
 				opts.hasEnd = true
 				opts.hasLineSlice = true
 			}
-			if n, ok := o.optPosInt("maxBytes"); ok {
+			if n, ok := o.optPosInt(vm, "maxBytes", sig); ok {
 				opts.maxBytes = n
 			}
 			if s, ok := o.optString("encoding"); ok {

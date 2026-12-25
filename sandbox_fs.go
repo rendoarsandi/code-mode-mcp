@@ -108,10 +108,10 @@ func fsGlob(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		if obj, ok := isJSPlainObject(arg1); ok {
 			o := jsOpts{obj}
 			o.rejectUnknown(vm, sig, "maxFiles", "ignore")
-			if n, ok := o.optPosInt("maxFiles"); ok {
+			if n, ok := o.optPosInt(vm, "maxFiles", sig); ok {
 				maxFiles = n
 			}
-			ignore, _ = o.optStringSlice(vm, sb.ctx, "ignore", "fs.glob")
+			ignore, _ = o.optStringSlice(vm, sb.ctx, "ignore", sig)
 		} else if n, ok := asJSPositiveInt(arg1); ok {
 			maxFiles = n
 		} else {
@@ -287,16 +287,16 @@ func fsReadSmart(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Val
 	}
 	if o := optJSPlainObject(vm, optsVal, sig, "opts"); o.obj != nil {
 		o.rejectUnknown(vm, sig, "maxLines", "maxBytes", "headLines", "tailLines", "symbols", "optional")
-		if n, ok := o.optPosInt("maxLines"); ok {
+		if n, ok := o.optPosInt(vm, "maxLines", sig); ok {
 			opts.MaxLines = n
 		}
-		if n, ok := o.optPosInt("maxBytes"); ok {
+		if n, ok := o.optPosInt(vm, "maxBytes", sig); ok {
 			opts.MaxBytes = n
 		}
-		if n, ok := o.optPosInt("headLines"); ok {
+		if n, ok := o.optPosInt(vm, "headLines", sig); ok {
 			opts.HeadLines = n
 		}
-		if n, ok := o.optPosInt("tailLines"); ok {
+		if n, ok := o.optPosInt(vm, "tailLines", sig); ok {
 			opts.TailLines = n
 		}
 		if b, ok := o.optBool("symbols"); ok {

@@ -114,12 +114,12 @@ func applySearchOptsObject(vm *goja.Runtime, ctx context.Context, obj *goja.Obje
 		res.hasGlobArg = true
 	}
 	for _, k := range spec.maxKeys {
-		if n, ok := o.optPosInt(k); ok {
+		if n, ok := o.optPosInt(vm, k, sig); ok {
 			res.maxCount = n
 			break
 		}
 	}
-	if n, ok := o.optPosInt("maxLines"); ok {
+	if n, ok := o.optPosInt(vm, "maxLines", sig); ok {
 		res.maxLines = n
 	}
 	if b, ok := o.optBool("includeText"); ok {

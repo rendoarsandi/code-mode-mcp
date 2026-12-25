@@ -35,7 +35,7 @@ var gitDescriptor = newHostAPIDescriptor(
 				} else if b, ok := o.optBool("cached"); ok {
 					staged = b
 				}
-				if v, ok := o.optPosInt("maxLines"); ok {
+				if v, ok := o.optPosInt(vm, "maxLines", "git.diff(statOrOpts?)"); ok {
 					maxLines = v
 				}
 				paths = extractGitPathsOpt(vm, sb.ctx, o, "git.diff")
@@ -85,7 +85,7 @@ func gitLog(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 			o := jsOpts{obj}
 			o.rejectUnknown(vm, "git.log(optsOrN?)", "n", "maxCount", "limit", "count", "stat", "patch", "oneline", "rev", "ref", "grep", "author", "since", "maxLines", "path", "paths")
 			for _, key := range []string{"n", "maxCount", "limit", "count"} {
-				if v, ok := o.optPosInt(key); ok {
+				if v, ok := o.optPosInt(vm, key, "git.log(optsOrN?)"); ok {
 					n = v
 					break
 				}
@@ -114,7 +114,7 @@ func gitLog(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 			if s, ok := o.optString("since"); ok {
 				since = s
 			}
-			if v, ok := o.optPosInt("maxLines"); ok {
+			if v, ok := o.optPosInt(vm, "maxLines", "git.log(optsOrN?)"); ok {
 				maxLines = v
 			}
 			paths = extractGitPathsOpt(vm, sb.ctx, o, "git.log")
@@ -219,7 +219,7 @@ func gitShow(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 			patchSet = true
 			patch = b
 		}
-		if v, ok := o.optPosInt("maxLines"); ok {
+		if v, ok := o.optPosInt(vm, "maxLines", sig); ok {
 			maxLines = v
 		}
 		paths = extractGitPathsOpt(vm, sb.ctx, o, "git.show")

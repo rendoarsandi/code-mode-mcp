@@ -507,15 +507,15 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			if b, ok := o.optBool("optional"); ok {
 				optional = b
 			}
-			if v, ok := o.optPosInt("startLine"); ok {
+			if v, ok := o.optPosInt(vm, "startLine", sig); ok {
 				defaultStart = v
 				defaultHasStart = true
 			}
-			if v, ok := o.optPosInt("endLine"); ok {
+			if v, ok := o.optPosInt(vm, "endLine", sig); ok {
 				defaultEnd = v
 				defaultHasEnd = true
 			}
-			if v, ok := o.optPosInt("maxBytesPerFile"); ok {
+			if v, ok := o.optPosInt(vm, "maxBytesPerFile", sig); ok {
 				maxBytes = min(int64(v), int64(maxScanFileBytes))
 			}
 		} else {
@@ -539,17 +539,18 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 		}
 		if obj, ok := item.(*goja.Object); ok {
 			o := jsOpts{obj}
-			o.rejectUnknown(vm, fmt.Sprintf("%s item %d", sig, i), "path", "startLine", "endLine", "numbered")
+			itemSig := fmt.Sprintf("%s item %d", sig, i)
+			o.rejectUnknown(vm, itemSig, "path", "startLine", "endLine", "numbered")
 			p, ok := o.optString("path")
 			if !ok || strings.TrimSpace(p) == "" {
 				panic(vm.NewTypeError(fmt.Sprintf("%s: item %d missing non-empty path", sig, i)))
 			}
 			spec.path = p
-			if v, ok := o.optPosInt("startLine"); ok {
+			if v, ok := o.optPosInt(vm, "startLine", itemSig); ok {
 				spec.startLine = v
 				spec.hasStart = true
 			}
-			if v, ok := o.optPosInt("endLine"); ok {
+			if v, ok := o.optPosInt(vm, "endLine", itemSig); ok {
 				spec.endLine = v
 				spec.hasEnd = true
 			}
@@ -757,10 +758,11 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 					spec.globPat = sb.expandSearchDirGlob(g)
 				}
 			}
-			if ig, ok := o.optStringSlice(vm, sb.ctx, "ignore", sig); ok {
+			itemSig := fmt.Sprintf("%s item %d", sig, i)
+			if ig, ok := o.optStringSlice(vm, sb.ctx, "ignore", itemSig); ok {
 				spec.ignore = ig
 			}
-			if mh, ok := o.optPosInt("maxHits"); ok {
+			if mh, ok := o.optPosInt(vm, "maxHits", itemSig); ok {
 				spec.maxHits = mh
 			}
 		} else {

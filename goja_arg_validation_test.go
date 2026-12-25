@@ -704,3 +704,159 @@ func TestGitLogCountAliasesAndUnknownOptionRejection(t *testing.T) {
 		})
 	}
 }
+
+func TestStrictOptionValueTypeErrorValidation(t *testing.T) {
+	dir := t.TempDir()
+	const initialContent = "package demo\n\nconst A = Foo\nconst B = Foo\nconst C = Foo\n"
+	targetFile := filepath.Join(dir, "sample.go")
+	mustWriteFile(t, targetFile, initialContent)
+
+	// 1. fs.edit and fs.replaceAll must reject invalid expectCount / maxReplacements with TypeError
+	// and leave the target file untouched on disk.
+	editRejects := []struct {
+		name    string
+		code    string
+		wantFn  string
+		wantKey string
+	}{
+		{"fs.edit maxReplacements string", `fs.edit("sample.go", "Foo", "Bar", { replaceAll: true, maxReplacements: "1" })`, "fs.edit", "maxReplacements"},
+		{"fs.edit maxReplacements zero", `fs.edit("sample.go", "Foo", "Bar", { replaceAll: true, maxReplacements: 0 })`, "fs.edit", "maxReplacements"},
+		{"fs.edit maxReplacements neg", `fs.edit("sample.go", "Foo", "Bar", { replaceAll: true, maxReplacements: -1 })`, "fs.edit", "maxReplacements"},
+		{"fs.edit maxReplacements float", `fs.edit("sample.go", "Foo", "Bar", { replaceAll: true, maxReplacements: 1.5 })`, "fs.edit", "maxReplacements"},
+		{"fs.edit maxReplacements NaN", `fs.edit("sample.go", "Foo", "Bar", { replaceAll: true, maxReplacements: NaN })`, "fs.edit", "maxReplacements"},
+		{"fs.edit expectCount zero", `fs.edit("sample.go", "Foo", "Bar", { replaceAll: true, expectCount: 0 })`, "fs.edit", "expectCount"},
+		{"fs.edit expectCount string", `fs.edit("sample.go", "Foo", "Bar", { replaceAll: true, expectCount: "1" })`, "fs.edit", "expectCount"},
+		{"fs.edit spec object maxReplacements zero", `fs.edit("sample.go", { target: "Foo", replacement: "Bar", replaceAll: true, maxReplacements: 0 })`, "fs.edit", "maxReplacements"},
+		{"fs.replaceAll single maxReplacements string", `fs.replaceAll("sample.go", "Foo", "Bar", { maxReplacements: "1" })`, "fs.replaceAll", "maxReplacements"},
+		{"fs.replaceAll single expectCount zero", `fs.replaceAll("sample.go", "Foo", "Bar", { expectCount: 0 })`, "fs.replaceAll", "expectCount"},
+		{"fs.replaceAll multi-file maxReplacements zero", `fs.replaceAll(["sample.go"], "Foo", "Bar", { maxReplacements: 0 })`, "fs.replaceAll", "maxReplacements"},
+	}
+	for _, tc := range editRejects {
+		t.Run(tc.name, func(t *testing.T) {
+			res := runCodeExec(ExecRequest{Cwd: dir, Code: tc.code})
+			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, tc.wantFn) || !strings.Contains(res.Error, tc.wantKey) {
+				t.Fatalf("%s expected TypeError mentioning %q and %q, got: %q", tc.code, tc.wantFn, tc.wantKey, res.Error)
+			}
+			gotBytes, err := os.ReadFile(targetFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(gotBytes) != initialContent {
+				t.Fatalf("%s mutated target file on disk: got %q, want %q", tc.code, string(gotBytes), initialContent)
+			}
+		})
+	}
+
+	// 2. fs.grep and fs.glob must reject invalid numeric and string-slice options with TypeError.
+	searchRejects := []struct {
+		name    string
+		code    string
+		wantFn  string
+		wantKey string
+	}{
+		{"fs.grep maxHits zero", `fs.grep("Foo", { maxHits: 0 })`, "fs.grep", "maxHits"},
+		{"fs.grep maxHits string", `fs.grep("Foo", { maxHits: "1" })`, "fs.grep", "maxHits"},
+		{"fs.grep maxLines zero", `fs.grep("Foo", { maxLines: 0 })`, "fs.grep", "maxLines"},
+		{"fs.grep ignore number", `fs.grep("Foo", { ignore: 123 })`, "fs.grep", "ignore"},
+		{"fs.grep ignore regexp", `fs.grep("Foo", { ignore: /foo/ })`, "fs.grep", "ignore"},
+		{"fs.grep ignore bad array element", `fs.grep("Foo", { ignore: ["ok", 123] })`, "fs.grep", "ignore"},
+		{"fs.glob maxFiles zero", `fs.glob("*.go", { maxFiles: 0 })`, "fs.glob", "maxFiles"},
+		{"fs.glob maxFiles string", `fs.glob("*.go", { maxFiles: "5" })`, "fs.glob", "maxFiles"},
+		{"fs.glob ignore number", `fs.glob("*.go", { ignore: 123 })`, "fs.glob", "ignore"},
+		{"fs.glob ignore bad array element", `fs.glob("*.go", { ignore: [false] })`, "fs.glob", "ignore"},
+	}
+	for _, tc := range searchRejects {
+		t.Run(tc.name, func(t *testing.T) {
+			res := runCodeExec(ExecRequest{Cwd: dir, ReadOnly: true, Code: tc.code})
+			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, tc.wantFn) || !strings.Contains(res.Error, tc.wantKey) {
+				t.Fatalf("%s expected TypeError mentioning %q and %q, got: %q", tc.code, tc.wantFn, tc.wantKey, res.Error)
+			}
+		})
+	}
+
+	// 3. git.diff, git.log, git.show must reject invalid path/paths and numeric options with TypeError.
+	if _, err := exec.LookPath("git"); err == nil {
+		runGit := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", args...)
+			cmd.Dir = dir
+			cmd.Env = append(cmd.Environ(),
+				"GIT_AUTHOR_NAME=Test",
+				"GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=Test",
+				"GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+			}
+		}
+		runGit("init")
+		runGit("add", "sample.go")
+		runGit("commit", "-m", "INIT")
+
+		gitRejects := []struct {
+			name    string
+			code    string
+			wantFn  string
+			wantKey string
+		}{
+			{"git.diff path number", `git.diff({ path: 123 })`, "git.diff", "path"},
+			{"git.diff paths regexp", `git.diff({ paths: /foo/ })`, "git.diff", "paths"},
+			{"git.diff maxLines zero", `git.diff({ maxLines: 0 })`, "git.diff", "maxLines"},
+			{"git.log path number", `git.log({ path: 123 })`, "git.log", "path"},
+			{"git.log paths regexp", `git.log({ paths: /foo/ })`, "git.log", "paths"},
+			{"git.log paths bad elem", `git.log({ paths: ["sample.go", 42] })`, "git.log", "paths"},
+			{"git.log n zero", `git.log({ n: 0 })`, "git.log", "n"},
+			{"git.log limit string", `git.log({ limit: "2" })`, "git.log", "limit"},
+			{"git.show path number", `git.show({ path: 123 })`, "git.show", "path"},
+			{"git.show paths regexp", `git.show({ paths: /foo/ })`, "git.show", "paths"},
+			{"git.show maxLines zero", `git.show({ maxLines: 0 })`, "git.show", "maxLines"},
+		}
+		for _, tc := range gitRejects {
+			t.Run(tc.name, func(t *testing.T) {
+				res := runCodeExec(ExecRequest{Cwd: dir, ReadOnly: true, Code: tc.code})
+				if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, tc.wantFn) || !strings.Contains(res.Error, tc.wantKey) {
+					t.Fatalf("%s expected TypeError mentioning %q and %q, got: %q", tc.code, tc.wantFn, tc.wantKey, res.Error)
+				}
+			})
+		}
+	}
+
+	// 4. sh.check and sh.run accept 0 for non-negative options and reject negatives/strings with TypeError.
+	allowShell := true
+	resShellZero := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		AllowShell: &allowShell,
+		Code: `({
+			chk: sh.check("echo ok", { tailLines: 0, contextLines: 0, detachAfterMs: 0 }).ok,
+			run: sh.run("echo ok", { detachAfterMs: 0 }).ok,
+		})`,
+	})
+	if resShellZero.Error != "" {
+		t.Fatalf("expected sh.check/sh.run with zero non-negative options to succeed, got: %s", resShellZero.Error)
+	}
+	shellRejects := []struct {
+		name    string
+		code    string
+		wantFn  string
+		wantKey string
+	}{
+		{"sh.check tailLines neg", `sh.check("echo ok", { tailLines: -1 })`, "sh.check", "tailLines"},
+		{"sh.check tailLines string", `sh.check("echo ok", { tailLines: "0" })`, "sh.check", "tailLines"},
+		{"sh.check contextLines neg", `sh.check("echo ok", { contextLines: -1 })`, "sh.check", "contextLines"},
+		{"sh.check detachAfterMs neg", `sh.check("echo ok", { detachAfterMs: -1 })`, "sh.check", "detachAfterMs"},
+		{"sh.check detachAfterMs string", `sh.check("echo ok", { detachAfterMs: "100" })`, "sh.check", "detachAfterMs"},
+		{"sh.check maxMatches zero", `sh.check("echo ok", { maxMatches: 0 })`, "sh.check", "maxMatches"},
+		{"sh.run detachAfterMs neg", `sh.run("echo ok", { detachAfterMs: -1 })`, "sh.run", "detachAfterMs"},
+		{"sh.run detachAfterMs string", `sh.run("echo ok", { detachAfterMs: "0" })`, "sh.run", "detachAfterMs"},
+		{"sh.run head zero", `sh.run("echo ok", { head: 0 })`, "sh.run", "head"},
+	}
+	for _, tc := range shellRejects {
+		t.Run(tc.name, func(t *testing.T) {
+			res := runCodeExec(ExecRequest{Cwd: dir, AllowShell: &allowShell, Code: tc.code})
+			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, tc.wantFn) || !strings.Contains(res.Error, tc.wantKey) {
+				t.Fatalf("%s expected TypeError mentioning %q and %q, got: %q", tc.code, tc.wantFn, tc.wantKey, res.Error)
+			}
+		})
+	}
+}
