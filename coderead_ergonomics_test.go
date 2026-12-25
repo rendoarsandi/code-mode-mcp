@@ -254,6 +254,98 @@ func TestCodeReadErgonomics(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("findSymbol_and_callers_swapped_args_guard", func(t *testing.T) {
+		swappedCases := []struct {
+			name       string
+			code       string
+			wantSubstr string
+		}{
+			{
+				name:       "findSymbol_positional",
+				code:       `fs.findSymbol("a.go", "Alpha")`,
+				wantSubstr: `fs.findSymbol: globPattern "Alpha" matched 0 files, while first arg "a.go" is an existing path — arguments look swapped; signature is fs.findSymbol(name, globOrOpts?, opts?)`,
+			},
+			{
+				name:       "findSymbol_object_glob",
+				code:       `fs.findSymbol("a.go", { glob: "Alpha" })`,
+				wantSubstr: `fs.findSymbol: globPattern "Alpha" matched 0 files, while first arg "a.go" is an existing path — arguments look swapped; signature is fs.findSymbol(name, globOrOpts?, opts?)`,
+			},
+			{
+				name:       "callers_positional",
+				code:       `fs.callers("a.go", "Beta")`,
+				wantSubstr: `fs.callers: globPattern "Beta" matched 0 files, while first arg "a.go" is an existing path — arguments look swapped; signature is fs.callers(symbol, globOrOpts?, opts?)`,
+			},
+			{
+				name:       "callers_object_glob",
+				code:       `fs.callers("a.go", { path: "Beta" })`,
+				wantSubstr: `fs.callers: globPattern "Beta" matched 0 files, while first arg "a.go" is an existing path — arguments look swapped; signature is fs.callers(symbol, globOrOpts?, opts?)`,
+			},
+		}
+		for _, tc := range swappedCases {
+			t.Run(tc.name, func(t *testing.T) {
+				res := runCodeExec(ExecRequest{
+					Cwd:      ws,
+					ReadOnly: true,
+					Code:     tc.code,
+				})
+				if res.Error == "" {
+					t.Fatalf("%s: expected TypeError, got nil error (result=%#v)", tc.code, res.Result)
+				}
+				if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, tc.wantSubstr) {
+					t.Fatalf("%s: expected TypeError containing %q, got %q", tc.code, tc.wantSubstr, res.Error)
+				}
+			})
+		}
+
+		// Valid calls, zero-hit searches on matching globs, and symlink paths keep their current behavior.
+		symWs := t.TempDir()
+		if err := os.WriteFile(filepath.Join(symWs, "a.go"), []byte("package demo\n\nfunc Alpha() int {\n\treturn Beta()\n}\n\nfunc Beta() int {\n\treturn 42\n}\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		outside := t.TempDir()
+		if err := os.WriteFile(filepath.Join(outside, "outside.go"), []byte("package out\n\nfunc Secret() {}\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(outside, "outside.go"), filepath.Join(symWs, "link.go")); err != nil {
+			t.Fatal(err)
+		}
+
+		res := runCodeExec(ExecRequest{
+			Cwd:      symWs,
+			ReadOnly: true,
+			Code: `
+				return {
+					findValid: fs.findSymbol("Alpha", "a.go").length,
+					findNoGlob: fs.findSymbol("Alpha").length,
+					findZeroHit: fs.findSymbol("NoSuchSymbol", "a.go").length,
+					findSymlink: fs.findSymbol("link.go", "Secret").length,
+					callersValid: fs.callers("Beta", "a.go").length,
+					callersNoGlob: fs.callers("Beta").length,
+					callersZeroHit: fs.callers("NoSuchSymbol", "a.go").length,
+					callersSymlink: fs.callers("link.go", "Secret").length,
+				};
+			`,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error for valid/zero-hit/symlink cases: %s", res.Error)
+		}
+		m := res.Result.(map[string]any)
+		for k, want := range map[string]int64{
+			"findValid":      1,
+			"findNoGlob":     1,
+			"findZeroHit":    0,
+			"findSymlink":    0,
+			"callersValid":   1,
+			"callersNoGlob":  1,
+			"callersZeroHit": 0,
+			"callersSymlink": 0,
+		} {
+			if got, ok := m[k].(int64); !ok || got != want {
+				t.Errorf("%s = %#v, want %d", k, m[k], want)
+			}
+		}
+	})
 }
 
 func fmtSprint(v any) string {

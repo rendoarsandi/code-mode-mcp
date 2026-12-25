@@ -45,7 +45,7 @@ func flattenSearchResults[T any](perFile [][]T, maxCount int) ([]T, bool) {
 	return results, false
 }
 
-// checkSwappedGrepArgs catches swapped (filePath, regex) arguments instead of silently returning [].
+// checkSwappedGrepArgs catches swapped (filePath, patternOrSymbol) arguments in grep and symbol searches instead of silently returning [].
 func checkSwappedGrepArgs(vm *goja.Runtime, sb *sandbox, opts searchCallOpts, entries []walkedFile, rawPattern, fnName, sig string) {
 	if opts.hasGlobArg && len(entries) == 0 {
 		if abs0, _, rerr := sb.resolvePath(rawPattern); rerr == nil {
