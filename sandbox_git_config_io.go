@@ -51,9 +51,7 @@ func resolveContainedGitConfigPath(path, canonicalBoundary string, fp *gitValida
 		return "", fmt.Errorf("git config path %q escapes workspace root %q", path, canonicalBoundary)
 	}
 	if fp != nil {
-		if cleanPath := filepath.Clean(path); cleanPath != resolved {
-			fp.recordLstat(cleanPath)
-		}
+		fp.recordResolvedPath(path, resolved)
 	}
 	return resolved, nil
 }

@@ -147,19 +147,15 @@ func validateGitPathContainmentWithType(ctx context.Context, targetPath string, 
 	}
 
 	if mode&os.ModeSymlink != 0 {
-		if fp != nil {
-			if linfo != nil {
-				fp.recordPathInfo(targetPath, linfo)
-			} else {
-				fp.recordLstat(targetPath)
-			}
-		}
 		resolved, rerr := safepath.ResolveCanonicalPath(targetPath)
 		if rerr != nil {
 			return fmt.Errorf("failed to resolve %s %q: %w", label, targetPath, rerr)
 		}
 		if !safepath.IsWithinRoot(boundary, resolved) {
 			return fmt.Errorf("%s %q escapes workspace root %q", label, resolved, boundary)
+		}
+		if fp != nil {
+			fp.recordResolvedPath(targetPath, resolved)
 		}
 		targetInfo, serr := os.Stat(resolved)
 		if serr != nil {
@@ -279,9 +275,6 @@ func resolveContainedGitDirPath(ctx context.Context, dotGit, boundary string, re
 			return "", fmt.Errorf("failed to stat git directory %q: %w", resolved, err)
 		}
 		if info.IsDir() {
-			if fp != nil {
-				fp.recordDir(resolved, info)
-			}
 			return resolved, nil
 		}
 		if !info.Mode().IsRegular() {
@@ -399,10 +392,7 @@ func validateGitCoreWorktree(rawVal, gitDir, boundaryRoot string, fp *gitValidat
 		return fmt.Errorf("git core.worktree %q escapes workspace root", rawVal)
 	}
 	if fp != nil {
-		fp.recordLstat(target)
-		if cleanTarget := filepath.Clean(target); cleanTarget != resolved {
-			fp.recordLstat(resolved)
-		}
+		fp.recordResolvedPath(target, resolved)
 	}
 	return nil
 }
@@ -412,8 +402,7 @@ func validateGitObjectsContainment(ctx context.Context, dir, boundary string, re
 		return nil
 	}
 	objectsPath := filepath.Join(dir, "objects")
-	linfo, err := os.Lstat(objectsPath)
-	if err != nil {
+	if _, err := os.Lstat(objectsPath); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if fp != nil {
 				fp.recordAbsent(objectsPath)
@@ -422,15 +411,15 @@ func validateGitObjectsContainment(ctx context.Context, dir, boundary string, re
 		}
 		return fmt.Errorf("failed to stat git objects directory %q: %w", objectsPath, err)
 	}
-	if fp != nil {
-		fp.recordPathInfo(objectsPath, linfo)
-	}
 	resolvedObjects, err := safepath.ResolveCanonicalPath(objectsPath)
 	if err != nil {
 		return fmt.Errorf("failed to resolve git objects directory %q: %w", objectsPath, err)
 	}
 	if !safepath.IsWithinRoot(boundary, resolvedObjects) {
 		return fmt.Errorf("git objects directory %q escapes workspace root %q", resolvedObjects, boundary)
+	}
+	if fp != nil {
+		fp.recordResolvedPath(objectsPath, resolvedObjects)
 	}
 	return validateAlternatesContainment(ctx, resolvedObjects, boundary, remainingTotal, visited, visitedEntries, visitedDirs, 0, fp)
 }

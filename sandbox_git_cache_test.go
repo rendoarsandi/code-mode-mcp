@@ -993,3 +993,384 @@ func TestGlobalGitValidationCacheSymlinkedGitFileInvalidation(t *testing.T) {
 	})
 }
 
+
+func TestGlobalGitValidationCacheFiveSitesSymlinkInvalidation(t *testing.T) {
+	advanceCacheClock := func(t *testing.T) {
+		t.Helper()
+		globalGitValidation.mu.Lock()
+		prevNow := globalGitValidation.now
+		globalGitValidation.now = func() time.Time { return time.Now().Add(15 * time.Second) }
+		globalGitValidation.mu.Unlock()
+		t.Cleanup(func() {
+			globalGitValidation.mu.Lock()
+			globalGitValidation.now = prevNow
+			globalGitValidation.mu.Unlock()
+		})
+	}
+
+	canonicalTempDir := func(t *testing.T) string {
+		t.Helper()
+		dir := t.TempDir()
+		realDir, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			t.Fatalf("eval symlinks %q: %v", dir, err)
+		}
+		return realDir
+	}
+
+	setupBaseRepo := func(t *testing.T, gitDir string) {
+		t.Helper()
+		mustMkdirAll(t, filepath.Join(gitDir, "objects"))
+		mustMkdirAll(t, filepath.Join(gitDir, "refs", "heads"))
+		mustWriteFile(t, filepath.Join(gitDir, "HEAD"), "ref: refs/heads/main\n")
+		mustWriteFile(t, filepath.Join(gitDir, "config"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n")
+	}
+
+	repointSymlink := func(t *testing.T, linkPath, target string) {
+		t.Helper()
+		if err := os.Remove(linkPath); err != nil {
+			t.Fatalf("remove %q: %v", linkPath, err)
+		}
+		mustSymlink(t, target, linkPath)
+	}
+
+	t.Run("multi_hop_and_intermediate_symlink_chains_fail_closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			setup  func(t *testing.T, ws string)
+			mutate func(t *testing.T, ws, outside string)
+		}{
+			{
+				name: "git_config_two_hop_symlink_chain",
+				setup: func(t *testing.T, ws string) {
+					gitDir := filepath.Join(ws, ".git")
+					setupBaseRepo(t, gitDir)
+					if err := os.Remove(filepath.Join(gitDir, "config")); err != nil {
+						t.Fatalf("remove config: %v", err)
+					}
+					mustWriteFile(t, filepath.Join(ws, "cfg-real"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n")
+					mustSymlink(t, "cfg-real", filepath.Join(ws, "cfg-hop2"))
+					mustSymlink(t, "../cfg-hop2", filepath.Join(gitDir, "config"))
+				},
+				mutate: func(t *testing.T, ws, outside string) {
+					evilCfg := filepath.Join(outside, "evil.cfg")
+					mustWriteFile(t, evilCfg, "[core]\n\trepositoryformatversion = 0\n")
+					repointSymlink(t, filepath.Join(ws, "cfg-hop2"), evilCfg)
+				},
+			},
+			{
+				name: "include_path_two_hop_symlink_chain",
+				setup: func(t *testing.T, ws string) {
+					gitDir := filepath.Join(ws, ".git")
+					setupBaseRepo(t, gitDir)
+					mustWriteFile(t, filepath.Join(ws, "inc-real.cfg"), "[user]\n\tname = test\n")
+					mustSymlink(t, "inc-real.cfg", filepath.Join(ws, "inc-hop2.cfg"))
+					mustSymlink(t, "inc-hop2.cfg", filepath.Join(ws, "inc-hop1.cfg"))
+					mustWriteFile(t, filepath.Join(gitDir, "config"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[include]\n\tpath = ../inc-hop1.cfg\n")
+				},
+				mutate: func(t *testing.T, ws, outside string) {
+					evilCfg := filepath.Join(outside, "evil.cfg")
+					mustWriteFile(t, evilCfg, "[user]\n\tname = evil\n")
+					repointSymlink(t, filepath.Join(ws, "inc-hop2.cfg"), evilCfg)
+				},
+			},
+			{
+				name: "include_path_intermediate_symlink_dir",
+				setup: func(t *testing.T, ws string) {
+					gitDir := filepath.Join(ws, ".git")
+					setupBaseRepo(t, gitDir)
+					mustMkdirAll(t, filepath.Join(ws, "real-parent"))
+					mustWriteFile(t, filepath.Join(ws, "real-parent", "extra.cfg"), "[user]\n\tname = test\n")
+					mustSymlink(t, "real-parent", filepath.Join(ws, "dir-link"))
+					mustWriteFile(t, filepath.Join(gitDir, "config"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[include]\n\tpath = ../dir-link/extra.cfg\n")
+				},
+				mutate: func(t *testing.T, ws, outside string) {
+					mustWriteFile(t, filepath.Join(outside, "extra.cfg"), "[user]\n\tname = evil\n")
+					repointSymlink(t, filepath.Join(ws, "dir-link"), outside)
+				},
+			},
+			{
+				name: "git_refs_two_hop_symlink_chain",
+				setup: func(t *testing.T, ws string) {
+					gitDir := filepath.Join(ws, ".git")
+					setupBaseRepo(t, gitDir)
+					if err := os.RemoveAll(filepath.Join(gitDir, "refs")); err != nil {
+						t.Fatalf("remove refs: %v", err)
+					}
+					mustMkdirAll(t, filepath.Join(ws, "refs-real", "heads"))
+					mustSymlink(t, "refs-real", filepath.Join(ws, "refs-hop2"))
+					mustSymlink(t, "../refs-hop2", filepath.Join(gitDir, "refs"))
+				},
+				mutate: func(t *testing.T, ws, outside string) {
+					mustMkdirAll(t, filepath.Join(outside, "heads"))
+					repointSymlink(t, filepath.Join(ws, "refs-hop2"), outside)
+				},
+			},
+			{
+				name: "git_refs_intermediate_symlink_dir",
+				setup: func(t *testing.T, ws string) {
+					gitDir := filepath.Join(ws, ".git")
+					setupBaseRepo(t, gitDir)
+					if err := os.RemoveAll(filepath.Join(gitDir, "refs", "heads")); err != nil {
+						t.Fatalf("remove refs/heads: %v", err)
+					}
+					mustMkdirAll(t, filepath.Join(ws, "real-parent", "heads"))
+					mustSymlink(t, "real-parent", filepath.Join(ws, "dir-link"))
+					mustSymlink(t, "../../dir-link/heads", filepath.Join(gitDir, "refs", "heads"))
+				},
+				mutate: func(t *testing.T, ws, outside string) {
+					mustMkdirAll(t, filepath.Join(outside, "heads"))
+					repointSymlink(t, filepath.Join(ws, "dir-link"), outside)
+				},
+			},
+			{
+				name: "dot_git_two_hop_symlink_chain",
+				setup: func(t *testing.T, ws string) {
+					setupBaseRepo(t, filepath.Join(ws, "git-real"))
+					mustSymlink(t, "git-real", filepath.Join(ws, "git-hop2"))
+					mustSymlink(t, "git-hop2", filepath.Join(ws, ".git"))
+				},
+				mutate: func(t *testing.T, ws, outside string) {
+					repointSymlink(t, filepath.Join(ws, "git-hop2"), outside)
+				},
+			},
+			{
+				name: "gitdir_file_intermediate_symlink_dir",
+				setup: func(t *testing.T, ws string) {
+					setupBaseRepo(t, filepath.Join(ws, "real-parent", "gitdir"))
+					mustSymlink(t, "real-parent", filepath.Join(ws, "dir-link"))
+					mustWriteFile(t, filepath.Join(ws, ".git"), "gitdir: dir-link/gitdir\n")
+				},
+				mutate: func(t *testing.T, ws, outside string) {
+					mustMkdirAll(t, filepath.Join(outside, "gitdir"))
+					repointSymlink(t, filepath.Join(ws, "dir-link"), outside)
+				},
+			},
+			{
+				name: "core_worktree_two_hop_symlink_chain",
+				setup: func(t *testing.T, ws string) {
+					gitDir := filepath.Join(ws, ".git")
+					setupBaseRepo(t, gitDir)
+					mustMkdirAll(t, filepath.Join(ws, "wt-real"))
+					mustSymlink(t, "wt-real", filepath.Join(ws, "wt-hop2"))
+					mustSymlink(t, "wt-hop2", filepath.Join(ws, "wt-hop1"))
+					mustWriteFile(t, filepath.Join(gitDir, "config"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = ../wt-hop1\n")
+				},
+				mutate: func(t *testing.T, ws, outside string) {
+					repointSymlink(t, filepath.Join(ws, "wt-hop2"), outside)
+				},
+			},
+			{
+				name: "core_worktree_intermediate_symlink_dir",
+				setup: func(t *testing.T, ws string) {
+					gitDir := filepath.Join(ws, ".git")
+					setupBaseRepo(t, gitDir)
+					mustMkdirAll(t, filepath.Join(ws, "real-parent", "wt"))
+					mustSymlink(t, "real-parent", filepath.Join(ws, "dir-link"))
+					mustWriteFile(t, filepath.Join(gitDir, "config"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = ../dir-link/wt\n")
+				},
+				mutate: func(t *testing.T, ws, outside string) {
+					mustMkdirAll(t, filepath.Join(outside, "wt"))
+					repointSymlink(t, filepath.Join(ws, "dir-link"), outside)
+				},
+			},
+			{
+				name: "git_objects_two_hop_symlink_chain",
+				setup: func(t *testing.T, ws string) {
+					gitDir := filepath.Join(ws, ".git")
+					setupBaseRepo(t, gitDir)
+					if err := os.RemoveAll(filepath.Join(gitDir, "objects")); err != nil {
+						t.Fatalf("remove objects: %v", err)
+					}
+					mustMkdirAll(t, filepath.Join(ws, "obj-real"))
+					mustSymlink(t, "obj-real", filepath.Join(ws, "obj-hop2"))
+					mustSymlink(t, "../obj-hop2", filepath.Join(gitDir, "objects"))
+				},
+				mutate: func(t *testing.T, ws, outside string) {
+					repointSymlink(t, filepath.Join(ws, "obj-hop2"), outside)
+				},
+			},
+			{
+				name: "git_objects_intermediate_symlink_dir",
+				setup: func(t *testing.T, ws string) {
+					gitDir := filepath.Join(ws, ".git")
+					setupBaseRepo(t, gitDir)
+					if err := os.RemoveAll(filepath.Join(gitDir, "objects")); err != nil {
+						t.Fatalf("remove objects: %v", err)
+					}
+					mustMkdirAll(t, filepath.Join(ws, "real-parent", "objects"))
+					mustSymlink(t, "real-parent", filepath.Join(ws, "dir-link"))
+					mustSymlink(t, "../dir-link/objects", filepath.Join(gitDir, "objects"))
+				},
+				mutate: func(t *testing.T, ws, outside string) {
+					mustMkdirAll(t, filepath.Join(outside, "objects"))
+					repointSymlink(t, filepath.Join(ws, "dir-link"), outside)
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				globalGitValidation.reset()
+				t.Cleanup(globalGitValidation.reset)
+				advanceCacheClock(t)
+
+				outside := canonicalTempDir(t)
+				ws := canonicalTempDir(t)
+				tc.setup(t, ws)
+
+				s1 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
+				if _, err := s1.getValidatedGitConfigOverrides(ws); err != nil {
+					t.Fatalf("initial validation failed: %v", err)
+				}
+				_, _, puts, size := globalGitValidation.stats()
+				if puts != 0 || size != 0 {
+					t.Fatalf("expected multi-hop/intermediate symlink chain not cached (puts=0 size=0), got puts=%d size=%d", puts, size)
+				}
+
+				tc.mutate(t, ws, outside)
+
+				s2 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
+				_, err := s2.getValidatedGitConfigOverrides(ws)
+				if err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+					t.Fatalf("expected escaping target error after mutating intermediate symlink, got: %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("single_hop_leaf_symlinks_cache_and_invalidate", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			setup  func(t *testing.T, ws string)
+			mutate func(t *testing.T, ws, outside string)
+		}{
+			{
+				name: "git_config_single_hop_symlink",
+				setup: func(t *testing.T, ws string) {
+					gitDir := filepath.Join(ws, ".git")
+					setupBaseRepo(t, gitDir)
+					if err := os.Remove(filepath.Join(gitDir, "config")); err != nil {
+						t.Fatalf("remove config: %v", err)
+					}
+					mustWriteFile(t, filepath.Join(ws, "cfg-real"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n")
+					mustSymlink(t, "../cfg-real", filepath.Join(gitDir, "config"))
+				},
+				mutate: func(t *testing.T, ws, outside string) {
+					evilCfg := filepath.Join(outside, "evil.cfg")
+					mustWriteFile(t, evilCfg, "[core]\n\trepositoryformatversion = 0\n")
+					repointSymlink(t, filepath.Join(ws, ".git", "config"), evilCfg)
+				},
+			},
+			{
+				name: "include_path_single_hop_symlink",
+				setup: func(t *testing.T, ws string) {
+					gitDir := filepath.Join(ws, ".git")
+					setupBaseRepo(t, gitDir)
+					mustWriteFile(t, filepath.Join(ws, "inc-real.cfg"), "[user]\n\tname = test\n")
+					mustSymlink(t, "inc-real.cfg", filepath.Join(ws, "inc-link.cfg"))
+					mustWriteFile(t, filepath.Join(gitDir, "config"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[include]\n\tpath = ../inc-link.cfg\n")
+				},
+				mutate: func(t *testing.T, ws, outside string) {
+					evilCfg := filepath.Join(outside, "evil.cfg")
+					mustWriteFile(t, evilCfg, "[user]\n\tname = evil\n")
+					repointSymlink(t, filepath.Join(ws, "inc-link.cfg"), evilCfg)
+				},
+			},
+			{
+				name: "git_refs_single_hop_symlink",
+				setup: func(t *testing.T, ws string) {
+					gitDir := filepath.Join(ws, ".git")
+					setupBaseRepo(t, gitDir)
+					if err := os.RemoveAll(filepath.Join(gitDir, "refs")); err != nil {
+						t.Fatalf("remove refs: %v", err)
+					}
+					mustMkdirAll(t, filepath.Join(ws, "refs-real", "heads"))
+					mustSymlink(t, "../refs-real", filepath.Join(gitDir, "refs"))
+				},
+				mutate: func(t *testing.T, ws, outside string) {
+					mustMkdirAll(t, filepath.Join(outside, "heads"))
+					repointSymlink(t, filepath.Join(ws, ".git", "refs"), outside)
+				},
+			},
+			{
+				name: "dot_git_single_hop_symlink",
+				setup: func(t *testing.T, ws string) {
+					setupBaseRepo(t, filepath.Join(ws, "git-real"))
+					mustSymlink(t, "git-real", filepath.Join(ws, ".git"))
+				},
+				mutate: func(t *testing.T, ws, outside string) {
+					repointSymlink(t, filepath.Join(ws, ".git"), outside)
+				},
+			},
+			{
+				name: "core_worktree_single_hop_symlink",
+				setup: func(t *testing.T, ws string) {
+					gitDir := filepath.Join(ws, ".git")
+					setupBaseRepo(t, gitDir)
+					mustMkdirAll(t, filepath.Join(ws, "wt-real"))
+					mustSymlink(t, "wt-real", filepath.Join(ws, "wt-link"))
+					mustWriteFile(t, filepath.Join(gitDir, "config"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = ../wt-link\n")
+				},
+				mutate: func(t *testing.T, ws, outside string) {
+					repointSymlink(t, filepath.Join(ws, "wt-link"), outside)
+				},
+			},
+			{
+				name: "git_objects_single_hop_symlink",
+				setup: func(t *testing.T, ws string) {
+					gitDir := filepath.Join(ws, ".git")
+					setupBaseRepo(t, gitDir)
+					if err := os.RemoveAll(filepath.Join(gitDir, "objects")); err != nil {
+						t.Fatalf("remove objects: %v", err)
+					}
+					mustMkdirAll(t, filepath.Join(ws, "obj-real"))
+					mustSymlink(t, "../obj-real", filepath.Join(gitDir, "objects"))
+				},
+				mutate: func(t *testing.T, ws, outside string) {
+					repointSymlink(t, filepath.Join(ws, ".git", "objects"), outside)
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				globalGitValidation.reset()
+				t.Cleanup(globalGitValidation.reset)
+				advanceCacheClock(t)
+
+				outside := canonicalTempDir(t)
+				ws := canonicalTempDir(t)
+				tc.setup(t, ws)
+
+				s1 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
+				if _, err := s1.getValidatedGitConfigOverrides(ws); err != nil {
+					t.Fatalf("initial validation failed: %v", err)
+				}
+				_, _, puts, size := globalGitValidation.stats()
+				if puts != 1 || size != 1 {
+					t.Fatalf("expected single-hop symlink cached (puts=1 size=1), got puts=%d size=%d", puts, size)
+				}
+
+				sHit := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
+				if _, err := sHit.getValidatedGitConfigOverrides(ws); err != nil {
+					t.Fatalf("cached validation failed: %v", err)
+				}
+				hits, _, _, _ := globalGitValidation.stats()
+				if hits != 1 {
+					t.Fatalf("expected cache hit (hits=1), got hits=%d", hits)
+				}
+
+				tc.mutate(t, ws, outside)
+
+				s2 := &sandbox{root: ws, realRoot: ws, configuredRoot: ws, ctx: context.Background()}
+				_, err := s2.getValidatedGitConfigOverrides(ws)
+				if err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+					t.Fatalf("expected escaping target error after repointing single-hop symlink, got: %v", err)
+				}
+				hits, misses, _, size := globalGitValidation.stats()
+				if hits != 1 || misses != 2 || size != 0 {
+					t.Fatalf("expected stale cache evicted (hits=1 misses=2 size=0), got hits=%d misses=%d size=%d", hits, misses, size)
+				}
+			})
+		}
+	})
+}
+
+
