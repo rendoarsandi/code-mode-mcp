@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -2230,6 +2231,163 @@ func TestGitWhitespaceParserContainmentAndCompat(t *testing.T) {
 		} {
 			if cd, ok := resolveGitCommonDirFromBytes(ws, bad, nil); ok || cd != "" {
 				t.Fatalf("resolveGitCommonDirFromBytes(%q) = (%q, %v), want (\"\", false)", bad, cd, ok)
+			}
+		}
+	})
+}
+
+func TestRunCodeExecGitFileReadingConfigDirectivesNeutralized(t *testing.T) {
+	setConfiguredRoot("")
+	setServerDefaultCwd("")
+	t.Setenv("CODE_MODE_CWD", "")
+	t.Cleanup(func() {
+		setConfiguredRoot("")
+		setServerDefaultCwd("")
+	})
+
+	initRepo := func(t *testing.T) (wsDir, outsideDir string) {
+		t.Helper()
+		base := t.TempDir()
+		wsDir = filepath.Join(base, "ws")
+		outsideDir = filepath.Join(base, "outside")
+		for _, d := range []string{wsDir, outsideDir} {
+			mustMkdirAll(t, d)
+		}
+		runGitHelper(t, wsDir, "init")
+		mustWriteFile(t, filepath.Join(wsDir, ".gitignore"), "local_ignored.txt\n")
+		mustWriteFile(t, filepath.Join(wsDir, "a_file.txt"), "a v1\n")
+		mustWriteFile(t, filepath.Join(wsDir, "z_file.txt"), "z v1\n")
+		runGitHelper(t, wsDir, "add", ".gitignore", "a_file.txt", "z_file.txt")
+		runGitHelper(t, wsDir, "commit", "-m", "initial")
+
+		// Modify tracked files for git.diff and create untracked files for git.status.
+		mustWriteFile(t, filepath.Join(wsDir, "a_file.txt"), "a v2\n")
+		mustWriteFile(t, filepath.Join(wsDir, "z_file.txt"), "z v2\n")
+		mustWriteFile(t, filepath.Join(wsDir, "untracked_should_appear.txt"), "visible\n")
+		mustWriteFile(t, filepath.Join(wsDir, "local_ignored.txt"), "ignored\n")
+		return wsDir, outsideDir
+	}
+
+	t.Run("external_files_ignored", func(t *testing.T) {
+		wsDir, outsideDir := initRepo(t)
+		extExcludes := filepath.Join(outsideDir, "excludes")
+		extOrder := filepath.Join(outsideDir, "order")
+		extMailmap := filepath.Join(outsideDir, "mailmap")
+		mustWriteFile(t, extExcludes, "untracked_should_appear.txt\n")
+		mustWriteFile(t, extOrder, "z_file.txt\na_file.txt\n")
+		mustWriteFile(t, extMailmap, "External Mapped <mapped@example.com> <test@example.com>\n")
+
+		runGitHelper(t, wsDir, "config", "core.excludesFile", extExcludes)
+		runGitHelper(t, wsDir, "config", "diff.orderFile", extOrder)
+		runGitHelper(t, wsDir, "config", "mailmap.file", extMailmap)
+		runGitHelper(t, wsDir, "config", "log.mailmap", "true")
+
+		for _, ro := range []bool{true, false} {
+			// git.status must ignore external core.excludesFile while still honoring repo .gitignore.
+			statusRes := runCodeExec(ExecRequest{
+				ConfiguredRoot: wsDir,
+				ReadOnly:       ro,
+				Code:           `return git.status();`,
+			})
+			if statusRes.Error != "" {
+				t.Fatalf("git.status (readOnly=%v) failed: %s", ro, statusRes.Error)
+			}
+			statusOut, _ := statusRes.Result.(string)
+			if !strings.Contains(statusOut, "untracked_should_appear.txt") {
+				t.Fatalf("git.status (readOnly=%v): external core.excludesFile was applied; got %q", ro, statusOut)
+			}
+			if strings.Contains(statusOut, "local_ignored.txt") {
+				t.Fatalf("git.status (readOnly=%v): repo-local .gitignore was not honored; got %q", ro, statusOut)
+			}
+
+			// git.diff, git.log({ patch: true }), and git.show("HEAD") must ignore external diff.orderFile.
+			for _, tc := range []struct {
+				name string
+				code string
+			}{
+				{name: "git.diff", code: `return git.diff();`},
+				{name: "git.log_patch", code: `return git.log({ n: 1, oneline: false, patch: true });`},
+				{name: "git.show", code: `return git.show("HEAD");`},
+			} {
+				res := runCodeExec(ExecRequest{
+					ConfiguredRoot: wsDir,
+					ReadOnly:       ro,
+					Code:           tc.code,
+				})
+				if res.Error != "" {
+					t.Fatalf("%s (readOnly=%v) failed: %s", tc.name, ro, res.Error)
+				}
+				out, _ := res.Result.(string)
+				aIdx := strings.Index(out, "a_file.txt")
+				zIdx := strings.Index(out, "z_file.txt")
+				if aIdx < 0 || zIdx < 0 || aIdx > zIdx {
+					t.Fatalf("%s (readOnly=%v): expected a_file.txt before z_file.txt (external diff.orderFile ignored), got:\n%s", tc.name, ro, out)
+				}
+			}
+
+			// git.log and git.show must ignore external mailmap.file and log.mailmap=true.
+			for _, tc := range []struct {
+				name string
+				code string
+			}{
+				{name: "git.log", code: `return git.log({ n: 1, oneline: false });`},
+				{name: "git.show", code: `return git.show("HEAD");`},
+			} {
+				res := runCodeExec(ExecRequest{
+					ConfiguredRoot: wsDir,
+					ReadOnly:       ro,
+					Code:           tc.code,
+				})
+				if res.Error != "" {
+					t.Fatalf("%s (readOnly=%v) failed: %s", tc.name, ro, res.Error)
+				}
+				out, _ := res.Result.(string)
+				if strings.Contains(out, "External Mapped") || strings.Contains(out, "mapped@example.com") {
+					t.Fatalf("%s (readOnly=%v): external mailmap.file was applied:\n%s", tc.name, ro, out)
+				}
+				if !strings.Contains(out, "Tester <test@example.com>") {
+					t.Fatalf("%s (readOnly=%v): expected original author in output, got:\n%s", tc.name, ro, out)
+				}
+			}
+		}
+	})
+
+	t.Run("external_fifo_does_not_hang", func(t *testing.T) {
+		wsDir, outsideDir := initRepo(t)
+		fifoPath := filepath.Join(outsideDir, "trap.fifo")
+		if err := syscall.Mkfifo(fifoPath, 0600); err != nil {
+			t.Skipf("mkfifo not supported: %v", err)
+		}
+
+		runGitHelper(t, wsDir, "config", "core.excludesFile", fifoPath)
+		runGitHelper(t, wsDir, "config", "diff.orderFile", fifoPath)
+		runGitHelper(t, wsDir, "config", "mailmap.file", fifoPath)
+		runGitHelper(t, wsDir, "config", "log.mailmap", "true")
+
+		gitCalls := []struct {
+			name string
+			code string
+		}{
+			{name: "git.status", code: `return git.status();`},
+			{name: "git.diff", code: `return git.diff();`},
+			{name: "git.log", code: `return git.log({ n: 1, oneline: false, patch: true });`},
+			{name: "git.show", code: `return git.show("HEAD");`},
+		}
+		for _, ro := range []bool{true, false} {
+			for _, gc := range gitCalls {
+				start := time.Now()
+				res := runCodeExec(ExecRequest{
+					ConfiguredRoot: wsDir,
+					ReadOnly:       ro,
+					TimeoutMs:      3000,
+					Code:           gc.code,
+				})
+				if res.Error != "" {
+					t.Fatalf("%s (readOnly=%v) with external FIFO failed: %s", gc.name, ro, res.Error)
+				}
+				if elapsed := time.Since(start); elapsed > 2*time.Second {
+					t.Fatalf("%s (readOnly=%v) with external FIFO took too long (%v)", gc.name, ro, elapsed)
+				}
 			}
 		}
 	})
