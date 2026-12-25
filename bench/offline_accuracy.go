@@ -2,8 +2,11 @@ package bench
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 func benchGoSymbolsAccuracy(mcp *MCPClient, gt *FixtureGroundTruth) AccuracyMetric {
@@ -269,5 +272,139 @@ print(JSON.stringify({ ok: r.ok, changed: r.changed }));
 	scoreBoolChecks(&m, checks)
 	m.Duration = time.Since(start).Milliseconds()
 	m.Details = fmt.Sprintf("%d/%d edit safety & rollback checks passed", m.TruePos, len(checks))
+	return m
+}
+
+func benchHighFanoutSearchAndReplaceAccuracy(serverBin string) AccuracyMetric {
+	start := time.Now()
+	m := AccuracyMetric{Name: "high-fanout (grepMany>=70, callers>=35, replaceAll[])", Category: "high-fanout"}
+
+	gt, cleanup, err := CreateHighFanoutFixtureRepo()
+	if err != nil {
+		m.Details = "fixture error: " + err.Error()
+		return m
+	}
+	defer cleanup()
+
+	mcp, err := StartMCPClient(serverBin, gt.RootDir)
+	if err != nil {
+		m.Details = "start mcp: " + err.Error()
+		return m
+	}
+	defer mcp.Close()
+
+	// 1. Default fs.grepMany (no maxHits override) + default fs.callers (no maxCallers override).
+	readRes, err := mcp.CallTool("code_read", map[string]any{
+		"code": `
+const gm = fs.grepMany(["\\bNormalizeVenue\\b", "\\bCanonicalizeVenue\\b"], "**/*.go");
+const callers = fs.callers("NormalizeVenue", "**/*.go");
+const files = [...new Set(gm[0].hits.map(h => h.file))].sort();
+print(JSON.stringify({
+  grepCount: gm[0].count,
+  grepTruncated: !!gm[0].truncated,
+  canonicalCount: gm[1].count,
+  callerCount: callers.length,
+  callersTruncated: !!callers.truncated,
+  fileCount: files.length,
+}));
+`,
+	})
+	var readObj struct {
+		GrepCount        int  `json:"grepCount"`
+		GrepTruncated    bool `json:"grepTruncated"`
+		CanonicalCount   int  `json:"canonicalCount"`
+		CallerCount      int  `json:"callerCount"`
+		CallersTruncated bool `json:"callersTruncated"`
+		FileCount        int  `json:"fileCount"`
+	}
+	readOK := err == nil && !readRes.IsError && len(readRes.Text) <= 10000 && parseJSONFromCodeOutput(readRes.Text, &readObj) == nil
+
+	// 2. Multi-file fs.replaceAll(paths, old, new, { wholeWord: true }) + sh.check("go test ./...").
+	execRes, err2 := mcp.CallTool("code_exec", map[string]any{
+		"diffMode": "stat",
+		"code": `
+const files = fs.glob("**/*.go");
+const rep = fs.replaceAll(files, "NormalizeVenue", "CanonicalizeVenue", { wholeWord: true });
+const chk = sh.check("go test ./...");
+const rem = fs.grep("\\bNormalizeVenue\\b", "**/*.go").length;
+const decoys = fs.grep("\\bNormalizeVenueExtra\\b", "**/*.go").length;
+print(JSON.stringify({
+  ok: rep.ok,
+  filesChanged: rep.filesChanged,
+  totalOcc: rep.totalOccurrences,
+  testOk: chk.ok,
+  rem,
+  decoys,
+}));
+`,
+	})
+	var execObj struct {
+		OK           bool `json:"ok"`
+		FilesChanged int  `json:"filesChanged"`
+		TotalOcc     int  `json:"totalOcc"`
+		TestOK       bool `json:"testOk"`
+		Rem          int  `json:"rem"`
+		Decoys       int  `json:"decoys"`
+	}
+	execOK := err2 == nil && !execRes.IsError && len(execRes.Text) <= 10000 &&
+		strings.Contains(execRes.Text, fmt.Sprintf("edited=%d files]", gt.MatchingFiles))
+	if execOK {
+		// Parse the first JSON line printed before `--- diffs ---`.
+		firstLine := strings.SplitN(strings.TrimSpace(execRes.Text), "\n", 2)[0]
+		execOK = parseJSONFromCodeOutput(firstLine, &execObj) == nil
+	}
+
+	checks := []bool{
+		readOK && readObj.GrepCount == gt.ExpectedGrepHits && !readObj.GrepTruncated && readObj.CanonicalCount == 0,
+		readOK && readObj.CallerCount == gt.ExpectedCallers && !readObj.CallersTruncated && readObj.FileCount == gt.MatchingFiles,
+		execOK && execObj.OK && execObj.FilesChanged == gt.MatchingFiles && execObj.TotalOcc == gt.ExpectedGrepHits,
+		execOK && execObj.TestOK && execObj.Rem == 0 && execObj.Decoys == gt.ExpectedDecoyHits,
+	}
+	scoreBoolChecks(&m, checks)
+	m.Duration = time.Since(start).Milliseconds()
+	m.Details = fmt.Sprintf("%d/%d high-fanout checks passed (grep=%d/%d, callers=%d/%d, renamed=%d files, len=%dB)",
+		m.TruePos, len(checks), readObj.GrepCount, gt.ExpectedGrepHits, readObj.CallerCount, gt.ExpectedCallers, execObj.FilesChanged, len(execRes.Text))
+	return m
+}
+
+func benchEnvelopeAndCompactionAccuracy(mcp *MCPClient) AccuracyMetric {
+	start := time.Now()
+	m := AccuracyMetric{Name: "envelope & compaction (pretty-JSON + <=10KB hard cap)", Category: "envelope"}
+
+	// 1. ~11KB pretty-printed JSON compacts inline without truncation or outputId paging.
+	resCompact, err1 := mcp.CallTool("code_read", map[string]any{
+		"code": `
+const arr = [];
+for (let i = 0; i < 120; i++) arr.push({ id: i, name: "item_" + i, ok: true });
+print(JSON.stringify(arr, null, 2));
+`,
+	})
+	compactOK := err1 == nil && !resCompact.IsError &&
+		len(resCompact.Text) <= 10000 &&
+		!strings.Contains(resCompact.Text, "outputId=") &&
+		strings.Contains(resCompact.Text, `"item_119"`) &&
+		utf8.ValidString(resCompact.Text)
+
+	// 2. Huge stdout + huge error stays strictly <= 10,000 bytes, valid UTF-8, with metadata footer.
+	resOverflow, err2 := mcp.CallTool("code_read", map[string]any{
+		"code": `
+print("L".repeat(9500));
+throw new Error("ERR_HEAD_" + "E".repeat(4000) + "_ERR_TAIL");
+`,
+	})
+	overflowOK := err2 == nil && resOverflow.IsError &&
+		len(resOverflow.Text) <= 10000 &&
+		utf8.ValidString(resOverflow.Text) &&
+		strings.Contains(resOverflow.Text, "ERR_HEAD_") &&
+		strings.HasSuffix(strings.TrimSpace(resOverflow.Text), "]")
+
+	// 3. Unused temp sanity check so os/filepath remain used even if refactored later.
+	_, _ = os.Stat(filepath.Clean("."))
+
+	checks := []bool{compactOK, overflowOK}
+	scoreBoolChecks(&m, checks)
+	m.Duration = time.Since(start).Milliseconds()
+	m.Details = fmt.Sprintf("%d/%d envelope checks passed (compactLen=%dB, overflowLen=%dB)",
+		m.TruePos, len(checks), len(resCompact.Text), len(resOverflow.Text))
 	return m
 }

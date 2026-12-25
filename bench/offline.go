@@ -107,6 +107,8 @@ func RunOfflineBenchmark(serverBin string) (*OfflineReport, error) {
 		benchCallersAccuracy(mcp, gt),
 		benchGrepFnAccuracy(mcp, gt),
 		benchAtomicEditAndGuardsAccuracy(mcp, native),
+		benchHighFanoutSearchAndReplaceAccuracy(serverBin),
+		benchEnvelopeAndCompactionAccuracy(mcp),
 	)
 
 	var sumF1 float64
@@ -129,6 +131,7 @@ func RunOfflineBenchmark(serverBin string) (*OfflineReport, error) {
 		benchTokCallerAudit(mcp, native),
 		benchTokGrepFnAudit(mcp, native),
 		benchTokBulkRefactor12(serverBin),
+		benchTokHighFanoutRename35(serverBin),
 		benchTokNoisyTestCheck(mcp, native),
 		benchTokSingleSmallFileControl(mcp, native),
 	)

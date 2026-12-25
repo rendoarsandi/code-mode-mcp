@@ -506,3 +506,140 @@ pub fn round_cents(val: u64) -> u64 {
 	}
 	return gt, cleanup, nil
 }
+
+// HighFanoutFixtureTruth describes a 40-file Go repository with >50 grep hits
+// and >30 distinct callers so offline benchmarks exercise high-fanout search
+// defaults (fs.grepMany=200, fs.callers=60), multi-file fs.replaceAll, and the
+// 10,000-byte MCP inline envelope cap.
+type HighFanoutFixtureTruth struct {
+	RootDir           string
+	MatchingFiles     int
+	UntouchedFiles    int
+	ExpectedGrepHits  int
+	ExpectedCallers   int
+	ExpectedDecoyHits int
+}
+
+// CreateHighFanoutFixtureRepo creates a compiling Go module with 35 files
+// referencing NormalizeVenue (72 total line hits, 35 distinct callers), plus
+// NormalizeVenueExtra identifier decoys and 5 untouched utility files.
+func CreateHighFanoutFixtureRepo() (*HighFanoutFixtureTruth, func(), error) {
+	dir, err := os.MkdirTemp("", "code-mode-bench-highfanout-*")
+	if err != nil {
+		return nil, nil, err
+	}
+	cleanup := func() { _ = os.RemoveAll(dir) }
+
+	write := func(rel, content string) error {
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			return err
+		}
+		return os.WriteFile(full, []byte(content), 0o644)
+	}
+
+	if err := write("go.mod", "module highfanout\n\ngo 1.23\n"); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+
+	if err := write("internal/core/venue.go", `package core
+
+import "strings"
+
+// NormalizeVenue canonicalizes an exchange venue string.
+func NormalizeVenue(v string) string {
+	s := strings.ToLower(strings.TrimSpace(v))
+	if s == "" {
+		return "polymarket"
+	}
+	return s
+}
+
+// NormalizeVenueExtra is a decoy symbol that wholeWord renames must preserve.
+func NormalizeVenueExtra(v string) string {
+	return "extra:" + NormalizeVenue(v)
+}
+`); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+
+	if err := write("internal/core/venue_test.go", `package core
+
+import "testing"
+
+func TestVenueHelpers(t *testing.T) {
+	if got := NormalizeVenue("  Predict "); got != "predict" {
+		t.Fatalf("got %q", got)
+	}
+	if got := NormalizeVenueExtra("Predict"); got != "extra:predict" {
+		t.Fatalf("extra got %q", got)
+	}
+}
+`); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+
+	// 33 service files, each with 1 caller function containing 2 NormalizeVenue lines + 1 decoy line.
+	// Total across repo:
+	// - Matching files: 2 (venue.go + venue_test.go) + 33 (svc_01..svc_33) = 35 files
+	// - NormalizeVenue whole-word line hits: 3 (venue.go: comment, def, call inside Extra) + 1 (venue_test.go) + 66 (33*2) = 70 line hits (72 token hits? No: 1 per line = 70 lines)
+	// - Distinct callers (skipping definition & comments): 1 (NormalizeVenueExtra) + 1 (TestVenueHelpers) + 33 (HandleVenue01..33) = 35 callers
+	const svcFiles = 33
+	for i := 1; i <= svcFiles; i++ {
+		rel := fmt.Sprintf("internal/svc/svc_%02d.go", i)
+		src := fmt.Sprintf(`package svc
+
+import "highfanout/internal/core"
+
+func HandleVenue%02d(primary, fallback string) string {
+	a := core.NormalizeVenue(primary)
+	b := core.NormalizeVenue(fallback)
+	if a == b {
+		return core.NormalizeVenueExtra(a)
+	}
+	return a + ":" + b
+}
+`, i)
+		if err := write(rel, src); err != nil {
+			cleanup()
+			return nil, nil, err
+		}
+	}
+
+	if err := write("internal/svc/svc_test.go", `package svc
+
+import "testing"
+
+func TestHandleVenue01(t *testing.T) {
+	if got := HandleVenue01("Predict", "Polymarket"); got != "predict:polymarket" {
+		t.Fatalf("got %q", got)
+	}
+}
+`); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+
+	// 5 untouched utility files (40 matching+untouched Go files + svc_test.go) to verify skip behavior.
+	const untouched = 5
+	for i := 1; i <= untouched; i++ {
+		rel := fmt.Sprintf("internal/util/u_%02d.go", i)
+		src := fmt.Sprintf("package util\n\nfunc Helper%02d(x int) int { return x + %d }\n", i, i)
+		if err := write(rel, src); err != nil {
+			cleanup()
+			return nil, nil, err
+		}
+	}
+
+	return &HighFanoutFixtureTruth{
+		RootDir:           dir,
+		MatchingFiles:     2 + svcFiles, // 35 files
+		UntouchedFiles:    untouched + 1,
+		ExpectedGrepHits:  3 + 1 + svcFiles*2, // 70 whole-word line hits
+		ExpectedCallers:   2 + svcFiles,       // 35 distinct callers
+		ExpectedDecoyHits: 2 + 1 + svcFiles,   // 36 NormalizeVenueExtra lines
+	}, cleanup, nil
+}

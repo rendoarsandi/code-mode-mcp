@@ -305,3 +305,111 @@ func benchTokSingleSmallFileControl(mcp *MCPClient, native *NativeWorkspace) Tok
 		},
 	})
 }
+
+type multiTurnTokenScenarioSpec struct {
+	Name              string
+	Category          string
+	RecommendedWinner string
+	Notes             string
+	CMCalls           []struct {
+		ToolName string
+		ToolArgs map[string]any
+	}
+	NativeTurns [][]ToolExchange
+	Verify      func([]ToolCallResult) bool
+}
+
+func runMultiTurnTokenScenario(mcp *MCPClient, spec multiTurnTokenScenarioSpec) TokenScenarioMetric {
+	results := make([]ToolCallResult, 0, len(spec.CMCalls))
+	cmTurns := make([][]ToolExchange, 0, len(spec.CMCalls))
+	for _, c := range spec.CMCalls {
+		res, _ := mcp.CallTool(c.ToolName, c.ToolArgs)
+		argsJSON, _ := json.Marshal(c.ToolArgs)
+		results = append(results, res)
+		cmTurns = append(cmTurns, []ToolExchange{
+			{ToolName: c.ToolName, ArgsJSON: string(argsJSON), Output: res.Text},
+		})
+	}
+	accurate := spec.Verify != nil && spec.Verify(results)
+	return buildTokenScenarioMetric(spec.Name, spec.Category, spec.RecommendedWinner, spec.Notes, accurate, spec.NativeTurns, cmTurns)
+}
+
+func benchTokHighFanoutRename35(serverBin string) TokenScenarioMetric {
+	// Realistic Native baseline (4 turns, mirroring real Helium XHigh native runs):
+	// Turn 1: run_command grep across repo
+	// Turn 2: read_file on core definition + 1 sample caller
+	// Turn 3: run_command shell bulk rename + remaining-reference grep
+	// Turn 4: run_command go test ./...
+	gtNat, cleanNat, _ := CreateHighFanoutFixtureRepo()
+	defer cleanNat()
+	natWS, _ := NewNativeWorkspace(gtNat.RootDir)
+
+	grepCmd := `grep -rn "\bNormalizeVenue\b" . --include="*.go"`
+	grepOut, _ := natWS.RunCommand(grepCmd, 15*time.Second)
+	defOut, _ := natWS.ReadFile("internal/core/venue.go", 0, 0)
+	sampleOut, _ := natWS.ReadFile("internal/svc/svc_01.go", 0, 0)
+	sedCmd := `python3 -c 'import glob, re
+for p in glob.glob("**/*.go", recursive=True):
+    s = open(p).read()
+    n = re.sub(r"\bNormalizeVenue\b", "CanonicalizeVenue", s)
+    if n != s: open(p, "w").write(n)
+' && ! grep -rn "\bNormalizeVenue\b" . --include="*.go"`
+	sedOut, _ := natWS.RunCommand(sedCmd, 15*time.Second)
+	testOut, _ := natWS.RunCommand("go test ./...", 45*time.Second)
+
+	nativeTurns := [][]ToolExchange{
+		{{ToolName: "run_command", ArgsJSON: fmt.Sprintf(`{"command":%q}`, grepCmd), Output: grepOut}},
+		{
+			{ToolName: "read_file", ArgsJSON: `{"path":"internal/core/venue.go"}`, Output: defOut},
+			{ToolName: "read_file", ArgsJSON: `{"path":"internal/svc/svc_01.go"}`, Output: sampleOut},
+		},
+		{{ToolName: "run_command", ArgsJSON: fmt.Sprintf(`{"command":%q}`, sedCmd), Output: sedOut}},
+		{{ToolName: "run_command", ArgsJSON: `{"command":"go test ./..."}`, Output: testOut}},
+	}
+
+	// Code Mode: realistic 2-turn workflow (1 code_read discovery + 1 code_exec replaceAll + sh.check).
+	gtCM, cleanCM, _ := CreateHighFanoutFixtureRepo()
+	defer cleanCM()
+	mcp, _ := StartMCPClient(serverBin, gtCM.RootDir)
+	defer mcp.Close()
+
+	readCode := `const gm = fs.grepMany(["\\bNormalizeVenue\\b", "\\bCanonicalizeVenue\\b"], "**/*.go");
+const files = [...new Set(gm[0].hits.map(h => h.file))].sort();
+return { hits: gm[0].count, truncated: !!gm[0].truncated, files, def: fs.readLines("internal/core/venue.go") };`
+
+	execCode := `const hits = fs.grep("\\bNormalizeVenue\\b", "**/*.go");
+const files = [...new Set(hits.map(h => h.file))].sort();
+const rep = fs.replaceAll(files, "NormalizeVenue", "CanonicalizeVenue", { wholeWord: true });
+const chk = sh.check("go test ./...");
+return { changed: rep.filesChanged, occ: rep.totalOccurrences, ok: chk.ok, code: chk.code };`
+
+	return runMultiTurnTokenScenario(mcp, multiTurnTokenScenarioSpec{
+		Name:              "High-fanout 35-file rename (vs native shell)",
+		Category:          "refactor-high",
+		RecommendedWinner: "code_mode",
+		Notes:             "2-turn CM (grepMany + multi-file replaceAll + sh.check) vs realistic 4-turn native shell rename",
+		CMCalls: []struct {
+			ToolName string
+			ToolArgs map[string]any
+		}{
+			{ToolName: "code_read", ToolArgs: map[string]any{"code": readCode}},
+			{ToolName: "code_exec", ToolArgs: map[string]any{"code": execCode, "diffMode": "stat"}},
+		},
+		NativeTurns: nativeTurns,
+		Verify: func(results []ToolCallResult) bool {
+			if len(results) != 2 {
+				return false
+			}
+			for _, r := range results {
+				if r.IsError || len(r.Text) > 10000 {
+					return false
+				}
+			}
+			cmWS, _ := NewNativeWorkspace(gtCM.RootDir)
+			tOut, _ := cmWS.RunCommand("go test ./...", 45*time.Second)
+			remOut, _ := cmWS.Grep(`\bNormalizeVenue\b`, "**/*.go", 10)
+			decoyOut, _ := cmWS.Grep(`\bNormalizeVenueExtra\b`, "**/*.go", 50)
+			return strings.HasPrefix(tOut, "exit 0") && remOut == "(no matches)" && strings.Contains(decoyOut, "venue.go")
+		},
+	})
+}
