@@ -136,17 +136,23 @@ func TestFindZipEOCD(t *testing.T) {
 
 	t.Run("valid_zip64_headers", func(t *testing.T) {
 		cases := []struct {
-			name         string
-			eocdEntries  uint16
-			eocdCDOffset uint32
-			eocdCDSize   uint32
-			z64Entries   uint64
+			name            string
+			eocdDiskNbr     uint16
+			eocdDirDiskNbr  uint16
+			eocdDiskRecords uint16
+			eocdEntries     uint16
+			eocdCDOffset    uint32
+			eocdCDSize      uint32
+			z64Entries      uint64
 		}{
-			{"both_sentinel", 0xffff, 0xffffffff, 0xffffffff, 75_000},
-			{"offset_sentinel_only", 10, 0xffffffff, 16, 10},
-			{"size_sentinel_only", 10, 12, 0xffffffff, 10},
-			{"size_16bit_sentinel_only", 10, 12, 0xffff, 10},
-			{"entries_16bit_sentinel_only", 0xffff, 12, 32, 70_000},
+			{"both_sentinel", 0, 0, 0, 0xffff, 0xffffffff, 0xffffffff, 75_000},
+			{"offset_sentinel_only", 0, 0, 0, 10, 0xffffffff, 16, 10},
+			{"size_sentinel_only", 0, 0, 0, 10, 12, 0xffffffff, 10},
+			{"size_16bit_sentinel_only", 0, 0, 0, 10, 12, 0xffff, 10},
+			{"entries_16bit_sentinel_only", 0, 0, 0, 0xffff, 12, 32, 70_000},
+			{"disk_nbr_sentinel_only", 0xffff, 0, 0, 10, 12, 32, 65_000},
+			{"dir_disk_nbr_sentinel_only", 0, 0xffff, 0, 10, 12, 32, 65_001},
+			{"disk_records_sentinel_only", 0, 0, 0xffff, 10, 12, 32, 65_002},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -156,7 +162,10 @@ func TestFindZipEOCD(t *testing.T) {
 					validLocSig, validZ64Sig,
 					nil, nil,
 				)
-				// Patch standard EOCD total entries (offset 10..12) and ZIP64 EOCD total entries (offset 32..40).
+				// Patch standard EOCD 16-bit sentinel fields and ZIP64 EOCD total entries (offset 32..40).
+				binary.LittleEndian.PutUint16(raw[wantEOCDOff+4:wantEOCDOff+6], tc.eocdDiskNbr)
+				binary.LittleEndian.PutUint16(raw[wantEOCDOff+6:wantEOCDOff+8], tc.eocdDirDiskNbr)
+				binary.LittleEndian.PutUint16(raw[wantEOCDOff+8:wantEOCDOff+10], tc.eocdDiskRecords)
 				binary.LittleEndian.PutUint16(raw[wantEOCDOff+10:wantEOCDOff+12], tc.eocdEntries)
 				binary.LittleEndian.PutUint64(raw[64+32:64+40], tc.z64Entries)
 
@@ -196,6 +205,147 @@ func TestFindZipEOCD(t *testing.T) {
 					cdOff, cdSize, eocdOff, cdEntries, cdOffVal, cdSizeVal, cdOffVal+cdSizeVal)
 			}
 		})
+	})
+
+	t.Run("trailing_bytes_and_embedded_eocd_alignment", func(t *testing.T) {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		w, err := zw.Create("hello.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte("world")); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.SetComment("legit-comment"); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		baseBytes := buf.Bytes()
+		origEOCDOff := int64(len(baseBytes) - 22 - len("legit-comment"))
+		origCDOff := int64(binary.LittleEndian.Uint32(baseBytes[origEOCDOff+16 : origEOCDOff+20]))
+		origCDSize := int64(binary.LittleEndian.Uint32(baseBytes[origEOCDOff+12 : origEOCDOff+16]))
+
+		// 1. Valid archive with trailing bytes after its EOCD comment must be accepted with the same cdOffset.
+		withTrailing := append(append([]byte(nil), baseBytes...), []byte("TRAILING-BYTES-1234")...)
+		fTrail, sizeTrail := writeTempBytes(t, "trailing.zip", withTrailing)
+		cdOff, cdSize, eocdOff, cdEntries, ok := findZipEOCD(fTrail, sizeTrail)
+		if !ok {
+			t.Fatalf("expected archive with trailing bytes after comment to succeed")
+		}
+		if cdOff != origCDOff || cdSize != origCDSize || eocdOff != origEOCDOff || cdEntries != 1 {
+			t.Fatalf("got (cdOff=%d, cdSize=%d, eocdOff=%d, cdEntries=%d), want (%d, %d, %d, 1)",
+				cdOff, cdSize, eocdOff, cdEntries, origCDOff, origCDSize, origEOCDOff)
+		}
+
+		// 2. Outer EOCD comment containing an inner EOCD with inflated cdEntries and trailing bytes:
+		// findZipEOCD must select the inner EOCD, matching archive/zip.findSignatureInBlock.
+		innerEOCD := make([]byte, 22)
+		copy(innerEOCD[0:4], []byte{0x50, 0x4b, 0x05, 0x06})
+		binary.LittleEndian.PutUint16(innerEOCD[8:10], 60_000)
+		binary.LittleEndian.PutUint16(innerEOCD[10:12], 60_000)
+		binary.LittleEndian.PutUint32(innerEOCD[12:16], uint32(origCDSize))
+		binary.LittleEndian.PutUint32(innerEOCD[16:20], uint32(origCDOff))
+		binary.LittleEndian.PutUint16(innerEOCD[20:22], 0) // 0-byte inner comment; followed by trailing bytes
+
+		outerComment := append(append([]byte("prefix"), innerEOCD...), []byte("trailing")...)
+		var outerBuf bytes.Buffer
+		outerBuf.Write(baseBytes[:origEOCDOff+20])
+		var outerCommentLen [2]byte
+		binary.LittleEndian.PutUint16(outerCommentLen[:], uint16(len(outerComment)))
+		outerBuf.Write(outerCommentLen[:])
+		outerBuf.Write(outerComment)
+
+		wantInnerOff := origEOCDOff + 22 + int64(len("prefix"))
+		fEmbed, sizeEmbed := writeTempBytes(t, "embedded_eocd.zip", outerBuf.Bytes())
+		cdOff, cdSize, eocdOff, cdEntries, ok = findZipEOCD(fEmbed, sizeEmbed)
+		if !ok {
+			t.Fatalf("expected embedded EOCD with trailing bytes to be selected")
+		}
+		if eocdOff != wantInnerOff || cdEntries != 60_000 {
+			t.Fatalf("got (eocdOff=%d, cdEntries=%d), want (%d, 60000)", eocdOff, cdEntries, wantInnerOff)
+		}
+
+		// 3. Outer EOCD comment containing a truncated inner EOCD (commentLen past EOF) must fail closed,
+		// matching archive/zip.findSignatureInBlock returning -1.
+		truncInner := make([]byte, 22)
+		copy(truncInner[0:4], []byte{0x50, 0x4b, 0x05, 0x06})
+		binary.LittleEndian.PutUint16(truncInner[20:22], 500) // exceeds remaining bytes before EOF
+		var truncBuf bytes.Buffer
+		truncBuf.Write(baseBytes[:origEOCDOff+20])
+		var truncOuterLen [2]byte
+		binary.LittleEndian.PutUint16(truncOuterLen[:], uint16(len(truncInner)))
+		truncBuf.Write(truncOuterLen[:])
+		truncBuf.Write(truncInner)
+
+		fTrunc, sizeTrunc := writeTempBytes(t, "truncated_inner_eocd.zip", truncBuf.Bytes())
+		if _, _, _, _, ok := findZipEOCD(fTrunc, sizeTrunc); ok {
+			t.Fatalf("expected truncated inner EOCD comment to fail closed")
+		}
+	})
+
+	t.Run("fail_closed_on_invalid_zip64_locator", func(t *testing.T) {
+		sentinels := []struct {
+			name        string
+			patchOffset int64
+			val16       uint16
+			val32       uint32
+			is32        bool
+		}{
+			{"cdSize_0xffff", 12, 0, 0xffff, true},
+			{"cdEntries_0xffff", 10, 0xffff, 0, false},
+			{"diskNbr_0xffff", 4, 0xffff, 0, false},
+			{"dirDiskNbr_0xffff", 6, 0xffff, 0, false},
+			{"diskRecords_0xffff", 8, 0xffff, 0, false},
+		}
+		for _, tc := range sentinels {
+			t.Run(tc.name+"_z64_in_comment", func(t *testing.T) {
+				// Place a valid-looking ZIP64 EOCD inside the standard EOCD comment (after eocdOffset+22),
+				// and point the ZIP64 locator at eocdOffset-20 to it.
+				z64Record := make([]byte, 56)
+				copy(z64Record[0:4], validZ64Sig[:])
+				binary.LittleEndian.PutUint64(z64Record[4:12], 56-12)
+				binary.LittleEndian.PutUint64(z64Record[32:40], 500_000_000)
+				binary.LittleEndian.PutUint64(z64Record[40:48], 32)
+				binary.LittleEndian.PutUint64(z64Record[48:56], 0)
+
+				// Ensure file is large enough so standard EOCD values (cdOff=0, cdSize=0xffff) would otherwise pass bounds.
+				const prefixLen = 0x10000
+				const locLen = 20
+				const eocdLen = 22
+				eocdOff := prefixLen + locLen
+				z64InCommentOff := uint64(eocdOff + eocdLen)
+
+				raw := make([]byte, eocdOff+eocdLen+len(z64Record))
+				// Locator at eocdOff - 20 pointing into the EOCD comment.
+				loc := raw[eocdOff-locLen : eocdOff]
+				copy(loc[0:4], validLocSig[:])
+				binary.LittleEndian.PutUint32(loc[4:8], 0)
+				binary.LittleEndian.PutUint64(loc[8:16], z64InCommentOff)
+				binary.LittleEndian.PutUint32(loc[16:20], 1)
+
+				// Standard EOCD
+				eoc := raw[eocdOff : eocdOff+eocdLen]
+				copy(eoc[0:4], []byte{0x50, 0x4b, 0x05, 0x06})
+				binary.LittleEndian.PutUint16(eoc[10:12], 1)
+				binary.LittleEndian.PutUint32(eoc[12:16], 32)
+				binary.LittleEndian.PutUint32(eoc[16:20], 0)
+				binary.LittleEndian.PutUint16(eoc[20:22], uint16(len(z64Record)))
+				if tc.is32 {
+					binary.LittleEndian.PutUint32(eoc[tc.patchOffset:tc.patchOffset+4], tc.val32)
+				} else {
+					binary.LittleEndian.PutUint16(eoc[tc.patchOffset:tc.patchOffset+2], tc.val16)
+				}
+				copy(raw[eocdOff+eocdLen:], z64Record)
+
+				f, size := writeTempBytes(t, tc.name+"_in_comment.zip", raw)
+				if _, _, _, _, ok := findZipEOCD(f, size); ok {
+					t.Fatalf("expected %s with out-of-order ZIP64 locator pointing into comment to fail closed", tc.name)
+				}
+			})
+		}
 	})
 
 	t.Run("invalid_and_oob_cases", func(t *testing.T) {

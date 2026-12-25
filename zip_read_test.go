@@ -1445,3 +1445,281 @@ func TestZipOpenRejectsForgedEOCDCentralDirectoryDifferential(t *testing.T) {
 		t.Fatalf("unexpected entry contents: %#v", m)
 	}
 }
+
+func TestZipOpenRejectsEmbeddedEOCDAndOutOfOrderZip64BeforeAllocation(t *testing.T) {
+	ws := t.TempDir()
+
+	// 1. Archive with an outer EOCD comment containing an embedded inner EOCD with inflated
+	// cdEntries (60,000 > maxZipCentralDirEntries) and trailing bytes.
+	baseZip := makeZipBytes(t, []zipTestEntry{
+		{name: "hello.txt", data: []byte("hello world\n")},
+	})
+	origEOCDOff := len(baseZip) - 22
+	origCDSize := binary.LittleEndian.Uint32(baseZip[origEOCDOff+12 : origEOCDOff+16])
+	origCDOff := binary.LittleEndian.Uint32(baseZip[origEOCDOff+16 : origEOCDOff+20])
+
+	innerEOCD := make([]byte, 22)
+	copy(innerEOCD[0:4], []byte{0x50, 0x4b, 0x05, 0x06})
+	binary.LittleEndian.PutUint16(innerEOCD[8:10], 60_000)
+	binary.LittleEndian.PutUint16(innerEOCD[10:12], 60_000)
+	binary.LittleEndian.PutUint32(innerEOCD[12:16], origCDSize)
+	binary.LittleEndian.PutUint32(innerEOCD[16:20], origCDOff)
+	binary.LittleEndian.PutUint16(innerEOCD[20:22], 0)
+
+	outerComment := append(append([]byte("pad"), innerEOCD...), []byte("trail")...)
+	var embedBuf bytes.Buffer
+	embedBuf.Write(baseZip[:origEOCDOff+20])
+	var commentLenBuf [2]byte
+	binary.LittleEndian.PutUint16(commentLenBuf[:], uint16(len(outerComment)))
+	embedBuf.Write(commentLenBuf[:])
+	embedBuf.Write(outerComment)
+
+	embedPath := filepath.Join(ws, "embedded_eocd_inflated.zip")
+	mustWriteBytes(t, embedPath, embedBuf.Bytes())
+
+	var openedEmbed *os.File
+	embedCache := newZipArchiveCache(maxCachedZipArchives)
+	defer embedCache.closeAll()
+	embedLedger := newExecLedger()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := embedCache.getWithOpener(embedPath, false, embedLedger, func(p string) (*os.File, os.FileInfo, error) {
+		f, err := os.Open(p)
+		if err != nil {
+			return nil, nil, err
+		}
+		info, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			return nil, nil, err
+		}
+		openedEmbed = f
+		return f, info, nil
+	}, nil)
+	runtime.ReadMemStats(&after)
+
+	if err == nil || !strings.Contains(err.Error(), "zip central directory entry count") {
+		t.Fatalf("expected embedded EOCD inflated entry count error, got: %v", err)
+	}
+	if allocDelta := after.TotalAlloc - before.TotalAlloc; allocDelta > 2<<20 {
+		t.Fatalf("expected pre-allocation rejection (<2 MiB alloc), got %d bytes", allocDelta)
+	}
+	if rem := embedLedger.remainingReadBytes(); rem != maxReadBytesPerExec {
+		t.Fatalf("expected 0 read quota charged on pre-validation rejection, remaining=%d", rem)
+	}
+	if len(embedCache.entries) != 0 || embedCache.totalCDBytes != 0 {
+		t.Fatalf("expected rejected archive not to be cached, entries=%d totalCDBytes=%d", len(embedCache.entries), embedCache.totalCDBytes)
+	}
+	if openedEmbed == nil {
+		t.Fatalf("expected opener to be invoked")
+	}
+	if _, statErr := openedEmbed.Stat(); !errors.Is(statErr, os.ErrClosed) {
+		t.Fatalf("expected file handle to be closed on rejection, got: %v", statErr)
+	}
+
+	for _, code := range []string{
+		`zip.list("embedded_eocd_inflated.zip", { maxEntries: 1 })`,
+		`zip.read("embedded_eocd_inflated.zip", "hello.txt")`,
+		`zip.grep("embedded_eocd_inflated.zip", "hello")`,
+	} {
+		res := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: true,
+			Code:     code,
+		})
+		if res.Error == "" || !strings.Contains(res.Error, "zip central directory entry count") {
+			t.Fatalf("%s: expected central directory entry count error, got err=%q result=%v", code, res.Error, res.Result)
+		}
+	}
+
+	// 2. Archive with cdSize == 0xffff and a ZIP64 locator at eocdOffset-20 pointing to a
+	// forged ZIP64 EOCD inside the EOCD comment with 500,000,000 directoryRecords.
+	// Must fail pre-validation with zip.ErrFormat before zip.NewReader runs.
+	validLocSig := [4]byte{0x50, 0x4b, 0x06, 0x07}
+	validZ64Sig := [4]byte{0x50, 0x4b, 0x06, 0x06}
+	z64InComment := make([]byte, 56)
+	copy(z64InComment[0:4], validZ64Sig[:])
+	binary.LittleEndian.PutUint64(z64InComment[4:12], 56-12)
+	binary.LittleEndian.PutUint64(z64InComment[32:40], 500_000_000) // would preallocate ~4 GiB in zip.NewReader
+	binary.LittleEndian.PutUint64(z64InComment[40:48], uint64(origCDSize))
+	binary.LittleEndian.PutUint64(z64InComment[48:56], uint64(origCDOff))
+
+	const prefixPad = 0x10000
+	const locLen = 20
+	const eocdLen = 22
+	z64EOCDOff := prefixPad + locLen
+	z64CommentOff := uint64(z64EOCDOff + eocdLen)
+
+	oooRaw := make([]byte, z64EOCDOff+eocdLen+len(z64InComment))
+	copy(oooRaw, baseZip[:origEOCDOff])
+	loc := oooRaw[z64EOCDOff-locLen : z64EOCDOff]
+	copy(loc[0:4], validLocSig[:])
+	binary.LittleEndian.PutUint32(loc[4:8], 0)
+	binary.LittleEndian.PutUint64(loc[8:16], z64CommentOff)
+	binary.LittleEndian.PutUint32(loc[16:20], 1)
+
+	eoc := oooRaw[z64EOCDOff : z64EOCDOff+eocdLen]
+	copy(eoc[0:4], []byte{0x50, 0x4b, 0x05, 0x06})
+	binary.LittleEndian.PutUint16(eoc[8:10], 1)
+	binary.LittleEndian.PutUint16(eoc[10:12], 1)
+	binary.LittleEndian.PutUint32(eoc[12:16], 0xffff)
+	binary.LittleEndian.PutUint32(eoc[16:20], origCDOff)
+	binary.LittleEndian.PutUint16(eoc[20:22], uint16(len(z64InComment)))
+	copy(oooRaw[z64EOCDOff+eocdLen:], z64InComment)
+
+	oooPath := filepath.Join(ws, "z64_in_comment.zip")
+	mustWriteBytes(t, oooPath, oooRaw)
+
+	var openedOOO *os.File
+	oooCache := newZipArchiveCache(maxCachedZipArchives)
+	defer oooCache.closeAll()
+	oooLedger := newExecLedger()
+	runtime.ReadMemStats(&before)
+	_, err = oooCache.getWithOpener(oooPath, false, oooLedger, func(p string) (*os.File, os.FileInfo, error) {
+		f, err := os.Open(p)
+		if err != nil {
+			return nil, nil, err
+		}
+		info, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			return nil, nil, err
+		}
+		openedOOO = f
+		return f, info, nil
+	}, nil)
+	runtime.ReadMemStats(&after)
+
+	if !errors.Is(err, zip.ErrFormat) {
+		t.Fatalf("expected zip.ErrFormat for out-of-order ZIP64 locator in comment, got: %v", err)
+	}
+	if allocDelta := after.TotalAlloc - before.TotalAlloc; allocDelta > 2<<20 {
+		t.Fatalf("expected pre-allocation rejection (<2 MiB alloc), got %d bytes", allocDelta)
+	}
+	if rem := oooLedger.remainingReadBytes(); rem != maxReadBytesPerExec {
+		t.Fatalf("expected 0 read quota charged on ZIP64 pre-validation rejection, remaining=%d", rem)
+	}
+	if len(oooCache.entries) != 0 || oooCache.totalCDBytes != 0 {
+		t.Fatalf("expected rejected ZIP64 archive not to be cached, entries=%d totalCDBytes=%d", len(oooCache.entries), oooCache.totalCDBytes)
+	}
+	if openedOOO == nil {
+		t.Fatalf("expected opener to be invoked")
+	}
+	if _, statErr := openedOOO.Stat(); !errors.Is(statErr, os.ErrClosed) {
+		t.Fatalf("expected file handle to be closed on ZIP64 rejection, got: %v", statErr)
+	}
+
+	for _, code := range []string{
+		`zip.list("z64_in_comment.zip", { maxEntries: 1 })`,
+		`zip.read("z64_in_comment.zip", "hello.txt")`,
+		`zip.grep("z64_in_comment.zip", "hello")`,
+	} {
+		res := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: true,
+			Code:     code,
+		})
+		if res.Error == "" || !strings.Contains(res.Error, zip.ErrFormat.Error()) {
+			t.Fatalf("%s: expected zip.ErrFormat error, got err=%q result=%v", code, res.Error, res.Result)
+		}
+	}
+}
+
+func TestZipCacheTrailingBytesFingerprintParity(t *testing.T) {
+	ws := t.TempDir()
+
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create("note.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("signed payload\nmatch-token\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.SetComment("archive-comment"); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	baseBytes := buf.Bytes()
+	eocdOff := len(baseBytes) - 22 - len("archive-comment")
+	wantCDOff := int64(binary.LittleEndian.Uint32(baseBytes[eocdOff+16 : eocdOff+20]))
+	withTrailing := append(append([]byte(nil), baseBytes...), []byte("SIGNATURE-TRAILER-BYTES")...)
+
+	trailPath := filepath.Join(ws, "trailing_valid.zip")
+	mustWriteBytes(t, trailPath, withTrailing)
+
+	cache := newZipArchiveCache(maxCachedZipArchives)
+	defer cache.closeAll()
+	ledger := newExecLedger()
+
+	za1, err := cache.get(trailPath, true, ledger)
+	if err != nil {
+		t.Fatalf("expected valid archive with trailing bytes to open cleanly, got: %v", err)
+	}
+	if za1.cdOffset != wantCDOff {
+		t.Fatalf("cached cdOffset=%d, want %d", za1.cdOffset, wantCDOff)
+	}
+	if !za1.cdVerifiable {
+		t.Fatalf("expected cdVerifiable=true for valid archive with trailing bytes")
+	}
+
+	// Second lookup with verifyDisk=true must hit the cache via CRC-32 verification of [cdOffset..EOF].
+	za2, err := cache.get(trailPath, true, ledger)
+	if err != nil {
+		t.Fatalf("second cache.get failed: %v", err)
+	}
+	if za2 != za1 {
+		t.Fatalf("expected verifyDisk cache hit for unchanged archive with trailing bytes")
+	}
+
+	// End-to-end zip.list, zip.read, and zip.grep must succeed on the trailing-bytes archive.
+	res := runCodeExec(ExecRequest{
+		Cwd:      ws,
+		ReadOnly: true,
+		Code: `({
+			list: zip.list("trailing_valid.zip").length,
+			read: zip.read("trailing_valid.zip", "note.txt"),
+			grep: zip.grep("trailing_valid.zip", "match-token").length,
+		})`,
+	})
+	if res.Error != "" {
+		t.Fatalf("expected zip operations on trailing-bytes archive to succeed, got err=%q", res.Error)
+	}
+	m := res.Result.(map[string]any)
+	if m["read"] != "signed payload\nmatch-token\n" {
+		t.Fatalf("unexpected read result: %#v", m)
+	}
+
+	// Mutating a byte inside the trailing signature (same inode, same size, preserved modTime)
+	// must invalidate the cache entry because computeZipDirFingerprintAt hashes [cdOffset..EOF].
+	origInfo, err := os.Stat(trailPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fMut, err := os.OpenFile(trailPath, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fMut.WriteAt([]byte("X"), int64(len(withTrailing)-1)); err != nil {
+		_ = fMut.Close()
+		t.Fatal(err)
+	}
+	if err := fMut.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(trailPath, origInfo.ModTime(), origInfo.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+
+	za3, err := cache.get(trailPath, true, ledger)
+	if err != nil {
+		t.Fatalf("cache.get after in-place mutation failed: %v", err)
+	}
+	if za3 == za1 {
+		t.Fatalf("expected CRC-32 fingerprint check to invalidate cache after in-place modification")
+	}
+}
