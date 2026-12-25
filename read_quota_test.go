@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 )
 
@@ -114,9 +113,7 @@ func TestReadFileBytesRejectsOversizedBeforeAllocation(t *testing.T) {
 func TestReadFileBytesBoundedOnNonRegularFIFO(t *testing.T) {
 	dir := t.TempDir()
 	fifoPath := filepath.Join(dir, "stream.fifo")
-	if err := syscall.Mkfifo(fifoPath, 0600); err != nil {
-		t.Skipf("mkfifo not supported: %v", err)
-	}
+	mustMkfifoOrSkip(t, fifoPath, 0600)
 
 	sb := &sandbox{
 		root:            dir,
@@ -257,17 +254,17 @@ func TestReadSmartBoundedQuotaAndFIFO(t *testing.T) {
 	}
 
 	// Non-regular FIFO must be rejected immediately without blocking or charging quota.
-	fifoPath := filepath.Join(dir, "stream.fifo")
-	if err := syscall.Mkfifo(fifoPath, 0600); err != nil {
-		t.Skipf("mkfifo not supported: %v", err)
-	}
-	sbFIFO := newSB(4096)
-	if _, err := sbFIFO.readSmartFiles([]string{"stream.fifo"}, readSmartOptions{MaxBytes: 8200, Symbols: true}); err == nil || !strings.Contains(err.Error(), "not a regular file") {
-		t.Fatalf("expected non-regular file error on FIFO, got: %v", err)
-	}
-	if got := sbFIFO.ledger.remainingReadBytes(); got != 4096 {
-		t.Fatalf("expected remaining budget 4096 after rejected FIFO, got %d", got)
-	}
+	t.Run("fifo_rejected_without_charging_quota", func(t *testing.T) {
+		fifoPath := filepath.Join(dir, "stream.fifo")
+		mustMkfifoOrSkip(t, fifoPath, 0600)
+		sbFIFO := newSB(4096)
+		if _, err := sbFIFO.readSmartFiles([]string{"stream.fifo"}, readSmartOptions{MaxBytes: 8200, Symbols: true}); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("expected non-regular file error on FIFO, got: %v", err)
+		}
+		if got := sbFIFO.ledger.remainingReadBytes(); got != 4096 {
+			t.Fatalf("expected remaining budget 4096 after rejected FIFO, got %d", got)
+		}
+	})
 }
 
 func TestCodeExecWriteOversizedFileQuota(t *testing.T) {

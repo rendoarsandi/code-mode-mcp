@@ -11,7 +11,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 )
 
@@ -867,17 +866,17 @@ func TestReadDiskFileBoundedInto_ReuseLargeAndFIFO(t *testing.T) {
 	}
 
 	// Non-regular FIFO with no writer is rejected immediately without blocking or charging quota.
-	fifoPath := filepath.Join(dir, "stream.fifo")
-	if err := syscall.Mkfifo(fifoPath, 0600); err != nil {
-		t.Skipf("mkfifo not supported: %v", err)
-	}
-	_, err = sb.readDiskFileBoundedInto(fifoPath, nil, 1024)
-	if err == nil || !strings.Contains(err.Error(), "not a regular file") {
-		t.Fatalf("expected non-regular file error for FIFO, got %v", err)
-	}
-	if sb.ledger.remainingReadBytes() != remBefore {
-		t.Fatalf("rejected FIFO should not consume read quota")
-	}
+	t.Run("fifo_rejected_without_charging_quota", func(t *testing.T) {
+		fifoPath := filepath.Join(dir, "stream.fifo")
+		mustMkfifoOrSkip(t, fifoPath, 0600)
+		_, err := sb.readDiskFileBoundedInto(fifoPath, nil, 1024)
+		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("expected non-regular file error for FIFO, got %v", err)
+		}
+		if sb.ledger.remainingReadBytes() != remBefore {
+			t.Fatalf("rejected FIFO should not consume read quota")
+		}
+	})
 }
 
 func TestReadDiskFileBoundedInto_BinaryNilLedgerAndZeroQuota(t *testing.T) {
@@ -1299,9 +1298,7 @@ func TestReadDiskFileForScanInto(t *testing.T) {
 
 	t.Run("fifo_rejected_without_charging_quota", func(t *testing.T) {
 		fifoPath := filepath.Join(dir, "scan.fifo")
-		if err := syscall.Mkfifo(fifoPath, 0600); err != nil {
-			t.Skipf("mkfifo not supported: %v", err)
-		}
+		mustMkfifoOrSkip(t, fifoPath, 0600)
 		sb := newSB()
 		remBefore := sb.ledger.remainingReadBytes()
 		_, bytesRead, isBinary, err := sb.readDiskFileForScanInto(fifoPath, nil, maxScanFileBytes)

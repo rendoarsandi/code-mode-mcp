@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -368,9 +367,7 @@ func TestWalkGitDirContainment(t *testing.T) {
 		mustMkdirAll(t, dir)
 		mustWriteFile(t, filepath.Join(dir, "reg1"), "x\n")
 		fifoPath := filepath.Join(dir, "pipe1")
-		if err := syscall.Mkfifo(fifoPath, 0600); err != nil {
-			t.Skipf("mkfifo not supported: %v", err)
-		}
+		mustMkfifoOrSkip(t, fifoPath, 0600)
 
 		var callbackTypes []fs.FileMode
 		visitedEntries := 0
@@ -458,11 +455,6 @@ func TestOpenContainedRegularGitConfigFileContainment(t *testing.T) {
 	mustSymlink(t, outside, escapeDir)
 	viaIntermediateLink := filepath.Join(escapeDir, "outside.cfg")
 
-	fifoPath := filepath.Join(realGitDir, "pipe.cfg")
-	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
-		t.Skipf("mkfifo not supported: %v", err)
-	}
-
 	// 1. Legitimate config file opens cleanly with and without boundary.
 	for _, boundary := range []string{realWS, ""} {
 		f, info, err := openContainedRegularGitConfigFile(cfgPath, cfgPath, boundary, maxGitConfigFileBytes, nil)
@@ -490,16 +482,20 @@ func TestOpenContainedRegularGitConfigFileContainment(t *testing.T) {
 	}
 
 	// 4. FIFO rejected immediately without blocking.
-	for _, boundary := range []string{realWS, ""} {
-		start := time.Now()
-		if f, _, err := openContainedRegularGitConfigFile(fifoPath, fifoPath, boundary, maxGitConfigFileBytes, nil); err == nil {
-			_ = f.Close()
-			t.Fatalf("openContainedRegularGitConfigFile(fifo, boundary=%q) unexpectedly succeeded", boundary)
+	t.Run("fifo_rejected_without_blocking", func(t *testing.T) {
+		fifoPath := filepath.Join(realGitDir, "pipe.cfg")
+		mustMkfifoOrSkip(t, fifoPath, 0o600)
+		for _, boundary := range []string{realWS, ""} {
+			start := time.Now()
+			if f, _, err := openContainedRegularGitConfigFile(fifoPath, fifoPath, boundary, maxGitConfigFileBytes, nil); err == nil {
+				_ = f.Close()
+				t.Fatalf("openContainedRegularGitConfigFile(fifo, boundary=%q) unexpectedly succeeded", boundary)
+			}
+			if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+				t.Fatalf("openContainedRegularGitConfigFile(fifo, boundary=%q) blocked for %v", boundary, elapsed)
+			}
 		}
-		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-			t.Fatalf("openContainedRegularGitConfigFile(fifo, boundary=%q) blocked for %v", boundary, elapsed)
-		}
-	}
+	})
 
 	// 5. Missing file returns os.ErrNotExist.
 	missing := filepath.Join(realGitDir, "missing.cfg")

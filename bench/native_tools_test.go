@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -292,9 +291,7 @@ func TestNativeWorkspaceDirectStructWithSymlinkedRoot(t *testing.T) {
 func TestNativeWorkspaceFIFOAndNonRegularGuards(t *testing.T) {
 	wsDir := t.TempDir()
 	fifoPath := filepath.Join(wsDir, "pipe.fifo")
-	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
-		t.Skipf("mkfifo not supported: %v", err)
-	}
+	mustMkfifoOrSkip(t, fifoPath, 0o600)
 	regPath := filepath.Join(wsDir, "regular.txt")
 	if err := os.WriteFile(regPath, []byte("hello regular\nsecond line\n"), 0o644); err != nil {
 		t.Fatalf("write regular.txt: %v", err)

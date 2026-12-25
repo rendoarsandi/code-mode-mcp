@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -2923,9 +2922,7 @@ func TestGitConfigBoundedRegularFileReadsFailClosed(t *testing.T) {
 	t.Run("include_fifo_in_workspace_fails_fast", func(t *testing.T) {
 		repo := initRepo(t)
 		fifoPath := filepath.Join(repo, ".git", "inert-fifo")
-		if err := syscall.Mkfifo(fifoPath, 0600); err != nil {
-			t.Fatalf("mkfifo failed: %v", err)
-		}
+		mustMkfifoOrSkip(t, fifoPath, 0600)
 		appendInclude(t, repo, "inert-fifo")
 
 		start := time.Now()
@@ -3060,9 +3057,7 @@ func TestGitConfigBoundedRegularFileReadsFailClosed(t *testing.T) {
 	t.Run("commondir_fifo_fails_closed", func(t *testing.T) {
 		repo := initRepo(t)
 		commondirPath := filepath.Join(repo, ".git", "commondir")
-		if err := syscall.Mkfifo(commondirPath, 0600); err != nil {
-			t.Fatalf("mkfifo failed: %v", err)
-		}
+		mustMkfifoOrSkip(t, commondirPath, 0600)
 
 		start := time.Now()
 		res := runCodeExec(ExecRequest{
@@ -3083,9 +3078,7 @@ func TestGitConfigBoundedRegularFileReadsFailClosed(t *testing.T) {
 	t.Run("dotgit_pointer_fifo_fails_closed", func(t *testing.T) {
 		ws := t.TempDir()
 		dotGit := filepath.Join(ws, ".git")
-		if err := syscall.Mkfifo(dotGit, 0600); err != nil {
-			t.Fatalf("mkfifo failed: %v", err)
-		}
+		mustMkfifoOrSkip(t, dotGit, 0600)
 
 		start := time.Now()
 		res := runCodeExec(ExecRequest{

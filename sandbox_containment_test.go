@@ -13,7 +13,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -2527,9 +2526,7 @@ func TestRunCodeExecGitFileReadingConfigDirectivesNeutralized(t *testing.T) {
 	t.Run("external_fifo_does_not_hang", func(t *testing.T) {
 		wsDir, outsideDir := initRepo(t)
 		fifoPath := filepath.Join(outsideDir, "trap.fifo")
-		if err := syscall.Mkfifo(fifoPath, 0600); err != nil {
-			t.Skipf("mkfifo not supported: %v", err)
-		}
+		mustMkfifoOrSkip(t, fifoPath, 0600)
 
 		runGitHelper(t, wsDir, "config", "core.excludesFile", fifoPath)
 		runGitHelper(t, wsDir, "config", "diff.orderFile", fifoPath)
