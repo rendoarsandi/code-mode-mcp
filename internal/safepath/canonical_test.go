@@ -1,6 +1,7 @@
 package safepath
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -924,4 +925,325 @@ func TestCanonicalDirCacheSeedRootResetOnClearDisableInvalidate(t *testing.T) {
 	if cache.SeededRoot() != "" {
 		t.Fatalf("expected SeedRoot on disabled cache to be no-op, got %q", cache.SeededRoot())
 	}
+}
+
+func TestResolveCanonicalPathWithinRootBoundsAndErrors(t *testing.T) {
+	base := t.TempDir()
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(base): %v", err)
+	}
+
+	ws := filepath.Join(realBase, "ws")
+	nested := filepath.Join(ws, "a", "b")
+	outside := filepath.Join(realBase, "outside")
+	outsideUnreadable := filepath.Join(outside, "unreadable")
+	insideUnreadable := filepath.Join(ws, "unreadable")
+	for _, d := range []string{ws, nested, outside, outsideUnreadable, insideUnreadable} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", d, err)
+		}
+	}
+
+	insideFile := filepath.Join(ws, "regular.txt")
+	nestedFile := filepath.Join(nested, "leaf.txt")
+	outsideFile := filepath.Join(outside, "secret.txt")
+	for _, f := range []string{insideFile, nestedFile, outsideFile} {
+		if err := os.WriteFile(f, []byte("ok\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile(%q): %v", f, err)
+		}
+	}
+
+	if err := os.Chmod(outsideUnreadable, 0o000); err != nil {
+		t.Fatalf("Chmod outsideUnreadable: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(outsideUnreadable, 0o755) })
+	if err := os.Chmod(insideUnreadable, 0o000); err != nil {
+		t.Fatalf("Chmod insideUnreadable: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(insideUnreadable, 0o755) })
+
+	// Outside symlink loop (must never be probed).
+	outLoop1 := filepath.Join(outside, "loop1")
+	outLoop2 := filepath.Join(outside, "loop2")
+	if err := os.Symlink(outLoop2, outLoop1); err != nil {
+		t.Fatalf("Symlink outLoop1: %v", err)
+	}
+	if err := os.Symlink(outLoop1, outLoop2); err != nil {
+		t.Fatalf("Symlink outLoop2: %v", err)
+	}
+
+	// In-workspace symlink loop.
+	inLoop1 := filepath.Join(ws, "in_loop1")
+	inLoop2 := filepath.Join(ws, "in_loop2")
+	if err := os.Symlink(inLoop2, inLoop1); err != nil {
+		t.Fatalf("Symlink inLoop1: %v", err)
+	}
+	if err := os.Symlink(inLoop1, inLoop2); err != nil {
+		t.Fatalf("Symlink inLoop2: %v", err)
+	}
+
+	// Valid in-workspace symlinks.
+	inDirLink := filepath.Join(ws, "in_dir_link")
+	inFileLink := filepath.Join(ws, "in_file_link")
+	inRootLink := filepath.Join(ws, "in_root_link")
+	inDangling := filepath.Join(ws, "in_dangling")
+	for _, s := range []struct{ target, link string }{
+		{nested, inDirLink},
+		{insideFile, inFileLink},
+		{ws, inRootLink},
+		{filepath.Join("missing", "leaf.txt"), inDangling},
+	} {
+		if err := os.Symlink(s.target, s.link); err != nil {
+			t.Fatalf("Symlink(%q -> %q): %v", s.link, s.target, err)
+		}
+	}
+
+	// Escaping symlinks inside workspace.
+	outFileLink := filepath.Join(ws, "out_file_link")
+	outDirLink := filepath.Join(ws, "out_dir_link")
+	outUnreadableLink := filepath.Join(ws, "out_unreadable_link")
+	outLoopLink := filepath.Join(ws, "out_loop_link")
+	outDanglingRel := filepath.Join(ws, "out_dangling_rel")
+	hopOut := filepath.Join(ws, "a", "hop_out")
+	twoHopEscape := filepath.Join(ws, "two_hop_escape")
+	for _, s := range []struct{ target, link string }{
+		{outsideFile, outFileLink},
+		{outside, outDirLink},
+		{outsideUnreadable, outUnreadableLink},
+		{outLoop1, outLoopLink},
+		{filepath.Join("..", "outside", "future.txt"), outDanglingRel},
+		{filepath.Join("..", "..", "outside", "secret.txt"), hopOut},
+		{filepath.Join("a", "hop_out"), twoHopEscape},
+	} {
+		if err := os.Symlink(s.target, s.link); err != nil {
+			t.Fatalf("Symlink(%q -> %q): %v", s.link, s.target, err)
+		}
+	}
+
+	newCaches := func() []struct {
+		name  string
+		cache *CanonicalDirCache
+	} {
+		seeded := &CanonicalDirCache{}
+		seeded.SeedRoot(ws)
+		disabled := &CanonicalDirCache{}
+		disabled.Disable()
+		return []struct {
+			name  string
+			cache *CanonicalDirCache
+		}{
+			{"nil_cache", nil},
+			{"warm_cache", &CanonicalDirCache{}},
+			{"seeded_cache", seeded},
+			{"disabled_cache", disabled},
+		}
+	}
+
+	escapeTargets := []struct {
+		name   string
+		target string
+	}{
+		{"outside existing file", outsideFile},
+		{"outside file with child", filepath.Join(outsideFile, "child")},
+		{"outside unreadable dir child", filepath.Join(outsideUnreadable, "child")},
+		{"outside missing path", filepath.Join(outside, "missing", "x")},
+		{"parent of root", filepath.Dir(ws)},
+		{"relative target", "relative/path"},
+		{"symlink to outside file", outFileLink},
+		{"symlink to outside file with child", filepath.Join(outFileLink, "child")},
+		{"symlink to outside dir child", filepath.Join(outDirLink, "secret.txt")},
+		{"symlink to outside unreadable dir child", filepath.Join(outUnreadableLink, "child")},
+		{"symlink to outside loop", outLoopLink},
+		{"symlink to outside loop with child", filepath.Join(outLoopLink, "child")},
+		{"dangling relative escape symlink", outDanglingRel},
+		{"dangling relative escape symlink with child", filepath.Join(outDanglingRel, "sub")},
+		{"two-hop escaping symlink", twoHopEscape},
+	}
+
+	for _, cm := range newCaches() {
+		t.Run("escapes/"+cm.name, func(t *testing.T) {
+			for _, tc := range escapeTargets {
+				got, err := ResolveCanonicalPathWithinRootWithCache(ws, tc.target, cm.cache)
+				if !errors.Is(err, ErrPathEscapesRoot) {
+					t.Errorf("%s (%q): got (%q, %v), want ErrPathEscapesRoot", tc.name, tc.target, got, err)
+				}
+			}
+		})
+	}
+
+	validTargets := []struct {
+		name   string
+		target string
+		want   string
+	}{
+		{"root itself", ws, ws},
+		{"regular file", insideFile, insideFile},
+		{"nested file", nestedFile, nestedFile},
+		{"missing nested suffix", filepath.Join(nested, "new", "file.txt"), filepath.Join(nested, "new", "file.txt")},
+		{"in-root dir symlink child", filepath.Join(inDirLink, "leaf.txt"), nestedFile},
+		{"in-root dir symlink missing child", filepath.Join(inDirLink, "future.txt"), filepath.Join(nested, "future.txt")},
+		{"in-root file symlink", inFileLink, insideFile},
+		{"in-root symlink to root child", filepath.Join(inRootLink, "regular.txt"), insideFile},
+		{"in-root symlink to root leaf", inRootLink, ws},
+		{"in-root dangling symlink", inDangling, filepath.Join(ws, "missing", "leaf.txt")},
+		{"in-root dangling symlink with suffix", filepath.Join(inDangling, "child"), filepath.Join(ws, "missing", "leaf.txt", "child")},
+	}
+
+	for _, cm := range newCaches() {
+		t.Run("valid/"+cm.name, func(t *testing.T) {
+			for _, tc := range validTargets {
+				got, err := ResolveCanonicalPathWithinRootWithCache(ws, tc.target, cm.cache)
+				if err != nil {
+					t.Errorf("%s (%q): unexpected error: %v", tc.name, tc.target, err)
+					continue
+				}
+				if got != tc.want {
+					t.Errorf("%s (%q): got %q, want %q", tc.name, tc.target, got, tc.want)
+				}
+			}
+		})
+	}
+
+	// Legitimate in-workspace errors must be preserved (not masked as ErrPathEscapesRoot).
+	for _, cm := range newCaches() {
+		t.Run("in_workspace_errors/"+cm.name, func(t *testing.T) {
+			for _, p := range []string{
+				filepath.Join(insideFile, "child"),
+				filepath.Join(inFileLink, "child"),
+			} {
+				_, err := ResolveCanonicalPathWithinRootWithCache(ws, p, cm.cache)
+				if err == nil {
+					t.Errorf("expected ENOTDIR error for %q, got nil", p)
+				} else if errors.Is(err, ErrPathEscapesRoot) {
+					t.Errorf("in-workspace ENOTDIR %q should not be ErrPathEscapesRoot: %v", p, err)
+				}
+			}
+			for _, p := range []string{inLoop1, filepath.Join(inLoop1, "sub")} {
+				_, err := ResolveCanonicalPathWithinRootWithCache(ws, p, cm.cache)
+				if err == nil || !strings.Contains(err.Error(), "too many levels of symbolic links") {
+					t.Errorf("expected hop-limit error for %q, got: %v", p, err)
+				}
+				if errors.Is(err, ErrPathEscapesRoot) {
+					t.Errorf("in-workspace loop %q should not be ErrPathEscapesRoot: %v", p, err)
+				}
+			}
+			if os.Geteuid() != 0 {
+				_, err := ResolveCanonicalPathWithinRootWithCache(ws, filepath.Join(insideUnreadable, "child"), cm.cache)
+				if err == nil || !errors.Is(err, os.ErrPermission) {
+					t.Errorf("expected in-workspace EACCES error, got: %v", err)
+				}
+				if errors.Is(err, ErrPathEscapesRoot) {
+					t.Errorf("in-workspace EACCES should not be ErrPathEscapesRoot: %v", err)
+				}
+			}
+		})
+	}
+
+	// SeedRoot fast path must not allocate backing map on root-level lookups or escaping leaf symlinks.
+	t.Run("seed_root_zero_map_alloc_on_leaf_escape", func(t *testing.T) {
+		var c CanonicalDirCache
+		c.SeedRoot(ws)
+		if _, err := ResolveCanonicalPathWithinRootWithCache(ws, insideFile, &c); err != nil {
+			t.Fatalf("insideFile: %v", err)
+		}
+		if _, err := ResolveCanonicalPathWithinRootWithCache(ws, outFileLink, &c); !errors.Is(err, ErrPathEscapesRoot) {
+			t.Fatalf("outFileLink: got %v, want ErrPathEscapesRoot", err)
+		}
+		if c.entries != nil || c.Len() != 0 {
+			t.Fatalf("expected nil backing map after root-level lookups, got len=%d", c.Len())
+		}
+	})
+
+	// Hop limit boundary: maxSymlinkHops succeeds, maxSymlinkHops+1 fails.
+	t.Run("hop_limit_boundary", func(t *testing.T) {
+		makeChain := func(count int) (string, string, string) {
+			dir := t.TempDir()
+			realDir, err := filepath.EvalSymlinks(dir)
+			if err != nil {
+				t.Fatalf("EvalSymlinks: %v", err)
+			}
+			finalName := "final_missing.txt"
+			for i := count - 1; i >= 0; i-- {
+				linkPath := filepath.Join(realDir, fmt.Sprintf("link_%02d", i))
+				next := finalName
+				if i < count-1 {
+					next = fmt.Sprintf("link_%02d", i+1)
+				}
+				if err := os.Symlink(next, linkPath); err != nil {
+					t.Fatalf("Symlink: %v", err)
+				}
+			}
+			return realDir, filepath.Join(realDir, "link_00"), filepath.Join(realDir, finalName)
+		}
+		r1, start1, want1 := makeChain(maxSymlinkHops)
+		got1, err := ResolveCanonicalPathWithinRoot(r1, start1)
+		if err != nil || got1 != want1 {
+			t.Fatalf("at maxSymlinkHops (%d): got (%q, %v), want (%q, nil)", maxSymlinkHops, got1, err, want1)
+		}
+		r2, start2, _ := makeChain(maxSymlinkHops + 1)
+		if got2, err := ResolveCanonicalPathWithinRoot(r2, start2); err == nil || !strings.Contains(err.Error(), "too many levels of symbolic links") {
+			t.Fatalf("at maxSymlinkHops+1: got (%q, %v), want hop limit error", got2, err)
+		}
+	})
+
+	t.Run("posix_symlink_dotdot_resolution_and_escape", func(t *testing.T) {
+		// Ensure symlink targets containing "symlink/.." resolve the intermediate
+		// symlink BEFORE applying ".." (matching POSIX EvalSymlinks semantics).
+		abc := filepath.Join(ws, "posix", "a", "b", "c")
+		if err := os.MkdirAll(abc, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		wantTarget := filepath.Join(ws, "posix", "a", "b", "d.txt")
+		if err := os.WriteFile(wantTarget, []byte("from-ab\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		decoyTarget := filepath.Join(ws, "d.txt")
+		if err := os.WriteFile(decoyTarget, []byte("decoy\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		subLink := filepath.Join(ws, "sub_to_abc")
+		if err := os.Symlink(filepath.Join("posix", "a", "b", "c"), subLink); err != nil {
+			t.Fatalf("Symlink sub_to_abc: %v", err)
+		}
+		linkDotDot := filepath.Join(ws, "link_via_sub_dotdot")
+		if err := os.Symlink("sub_to_abc/../d.txt", linkDotDot); err != nil {
+			t.Fatalf("Symlink link_via_sub_dotdot: %v", err)
+		}
+
+		got, err := ResolveCanonicalPathWithinRoot(ws, linkDotDot)
+		if err != nil {
+			t.Fatalf("ResolveCanonicalPathWithinRoot(link_via_sub_dotdot): %v", err)
+		}
+		if got != wantTarget {
+			t.Fatalf("got %q, want %q (must not lexically collapse sub_to_abc/..)", got, wantTarget)
+		}
+
+		// Escape attempt: deep/to_root -> ws, deep/escape -> to_root/../outside/secret.txt.
+		// Lexical filepath.Join would collapse to_root/.. into deep/outside/secret.txt (inside ws);
+		// POSIX resolution follows to_root -> ws then ".." escapes ws and MUST return ErrPathEscapesRoot.
+		deepDir := filepath.Join(ws, "deep")
+		if err := os.MkdirAll(deepDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll deep: %v", err)
+		}
+		if err := os.Symlink(ws, filepath.Join(deepDir, "to_root")); err != nil {
+			t.Fatalf("Symlink to_root: %v", err)
+		}
+		escapeViaRootLink := filepath.Join(deepDir, "escape_via_root")
+		if err := os.Symlink("to_root/../outside/secret.txt", escapeViaRootLink); err != nil {
+			t.Fatalf("Symlink escape_via_root: %v", err)
+		}
+		if got, err := ResolveCanonicalPathWithinRoot(ws, escapeViaRootLink); !errors.Is(err, ErrPathEscapesRoot) {
+			t.Fatalf("expected ErrPathEscapesRoot for escape_via_root, got (%q, %v)", got, err)
+		}
+
+		// Dangling symlink with ".." escaping root after a missing component must also return ErrPathEscapesRoot.
+		danglingEscape := filepath.Join(deepDir, "dangling_escape")
+		if err := os.Symlink("no_such_dir/../../../outside/secret.txt", danglingEscape); err != nil {
+			t.Fatalf("Symlink dangling_escape: %v", err)
+		}
+		if got, err := ResolveCanonicalPathWithinRoot(ws, danglingEscape); !errors.Is(err, ErrPathEscapesRoot) {
+			t.Fatalf("expected ErrPathEscapesRoot for dangling_escape, got (%q, %v)", got, err)
+		}
+	})
 }

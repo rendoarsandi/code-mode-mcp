@@ -35,24 +35,6 @@ func (s *sandbox) resolvePath(rel string) (string, string, error) {
 	if rel == "" {
 		rel = "."
 	}
-	var target string
-	if filepath.IsAbs(rel) {
-		if safepath.IsCleanAbsPath(rel) {
-			target = rel
-		} else {
-			target = filepath.Clean(rel)
-		}
-	} else if rel == "." && safepath.IsCleanAbsPath(s.root) {
-		target = s.root
-	} else if safepath.IsCleanAbsPath(s.root) && safepath.IsCleanRelPath(rel) {
-		if s.root == "/" {
-			target = "/" + rel
-		} else {
-			target = s.root + "/" + rel
-		}
-	} else {
-		target = filepath.Join(s.root, rel)
-	}
 	// Resolve symlinks on root (using cached realRoot when already canonicalized) and fail closed.
 	realRoot := s.realRoot
 	if realRoot == "" {
@@ -62,8 +44,57 @@ func (s *sandbox) resolvePath(rel string) (string, string, error) {
 			return "", "", fmt.Errorf("failed to resolve workspace root %q: %w", s.root, err)
 		}
 	}
-	checkPath, err := safepath.ResolveCanonicalPathWithCache(realRoot, target, &s.dirCache)
+	if !safepath.IsCleanAbsPath(realRoot) {
+		realRoot = filepath.Clean(realRoot)
+	}
+	cleanRoot := s.root
+	if !safepath.IsCleanAbsPath(cleanRoot) {
+		cleanRoot = filepath.Clean(s.root)
+	}
+
+	var target string
+	if rel == "." {
+		target = realRoot
+	} else if !filepath.IsAbs(rel) && safepath.IsCleanRelPath(rel) && safepath.IsCleanAbsPath(realRoot) {
+		if realRoot == "/" {
+			target = "/" + rel
+		} else {
+			target = realRoot + "/" + rel
+		}
+	} else {
+		if filepath.IsAbs(rel) {
+			if safepath.IsCleanAbsPath(rel) {
+				target = rel
+			} else {
+				target = filepath.Clean(rel)
+			}
+		} else {
+			target = filepath.Join(cleanRoot, rel)
+		}
+		// Lexical containment pre-check before any host filesystem syscall.
+		// Rewrite valid targets rooted under a symlinked s.root to realRoot
+		// so canonical directory caching remains active.
+		if !safepath.IsWithinRoot(realRoot, target) {
+			if cleanRoot == realRoot {
+				return "", "", fmt.Errorf("path %q escapes workspace root %q", rel, s.root)
+			}
+			relFromRoot, ok := safepath.RelWithinRoot(cleanRoot, target)
+			if !ok {
+				return "", "", fmt.Errorf("path %q escapes workspace root %q", rel, s.root)
+			}
+			if relFromRoot == "." {
+				target = realRoot
+			} else {
+				target = filepath.Join(realRoot, relFromRoot)
+			}
+		}
+	}
+
+	checkPath, err := safepath.ResolveCanonicalPathWithinRootWithCache(realRoot, target, &s.dirCache)
 	if err != nil {
+		if errors.Is(err, safepath.ErrPathEscapesRoot) {
+			return "", "", fmt.Errorf("path %q escapes workspace root %q", rel, s.root)
+		}
 		return "", "", fmt.Errorf("failed to resolve path %q: %w", rel, err)
 	}
 
