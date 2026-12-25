@@ -1417,7 +1417,7 @@ func TestFormatExecResultSections(t *testing.T) {
 			"[FAILED CHECKS (1) — do NOT ignore:]",
 			"  - go test ./... (exit 1)",
 			`[running jobs: #7 "sleep 5" (120ms)]`,
-			"[42ms | session=sess-1 | dryRun=true | rolledBack=true | edited=a.go,b.go]",
+			"[42ms | session=sess-1 | dryRun=true | rolledBack=true | edited=2 files]",
 		}, "\n")
 		if got != want {
 			t.Fatalf("unexpected diagnostics/meta output:\ngot:\n%s\nwant:\n%s", got, want)

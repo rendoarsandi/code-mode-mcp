@@ -343,6 +343,177 @@ func TestCacheTruncatedInlineResultCapsCacheAndPreservesOrigLen(t *testing.T) {
 	}
 }
 
+func TestWriteExecMetaEditedFilesDiffAwareAndBounded(t *testing.T) {
+	t.Run("diffs_present_single_file", func(t *testing.T) {
+		got := formatExecResult(ExecResult{
+			Diffs:       []string{"a.go (+1 -1)"},
+			EditedFiles: []string{"a.go"},
+			DurationMs:  5,
+		})
+		if !strings.HasSuffix(got, "\n[5ms | edited=1 file]") {
+			t.Fatalf("expected singular file count footer, got:\n%s", got)
+		}
+	})
+
+	t.Run("diffs_present_14_files_emits_count", func(t *testing.T) {
+		edited := make([]string, 14)
+		diffs := make([]string, 14)
+		for i := range 14 {
+			edited[i] = fmt.Sprintf("internal/service/module_%02d/handler.go", i+1)
+			diffs[i] = fmt.Sprintf("%s (+2 -2)", edited[i])
+		}
+		got := formatExecResult(ExecResult{
+			Stdout:      "Updated 14 files",
+			Diffs:       diffs,
+			EditedFiles: edited,
+			DurationMs:  8,
+		})
+		if !strings.HasSuffix(got, "\n[8ms | edited=14 files]") {
+			t.Fatalf("expected count summary footer, got:\n%s", got)
+		}
+		if strings.Contains(got[strings.LastIndex(got, "\n"):], "handler.go") {
+			t.Fatalf("did not expect repeated file paths in footer when diffs are present:\n%s", got)
+		}
+	})
+
+	t.Run("diff_none_two_files_lists_paths", func(t *testing.T) {
+		got := formatExecResult(ExecResult{
+			EditedFiles: []string{"a.go", "b.go"},
+			DurationMs:  3,
+		})
+		want := "[3ms | edited=a.go,b.go]"
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("diff_none_exact_path_cap_no_suffix", func(t *testing.T) {
+		edited := make([]string, maxEditedFooterPaths)
+		for i := range maxEditedFooterPaths {
+			edited[i] = fmt.Sprintf("f%d.go", i+1)
+		}
+		got := formatExecResult(ExecResult{
+			EditedFiles: edited,
+			DurationMs:  4,
+		})
+		want := "[4ms | edited=f1.go,f2.go,f3.go,f4.go,f5.go,f6.go,f7.go,f8.go]"
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("diff_none_50_files_caps_at_8_paths", func(t *testing.T) {
+		edited := make([]string, 50)
+		for i := range 50 {
+			edited[i] = fmt.Sprintf("f%02d.go", i+1)
+		}
+		got := formatExecResult(ExecResult{
+			EditedFiles: edited,
+			DurationMs:  6,
+		})
+		want := "[6ms | edited=f01.go,f02.go,f03.go,f04.go,f05.go,f06.go,f07.go,f08.go (+42 more)]"
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("diff_none_byte_cap_before_path_cap", func(t *testing.T) {
+		// Each path is 80 bytes: 3 paths + 2 commas = 242 <= 256; 4th path would reach 323 > 256.
+		edited := make([]string, 6)
+		for i := range 6 {
+			edited[i] = fmt.Sprintf("pkg/%s_%02d.go", strings.Repeat("x", 70), i+1)
+		}
+		got := formatExecResult(ExecResult{
+			EditedFiles: edited,
+			DurationMs:  7,
+		})
+		want := fmt.Sprintf("[7ms | edited=%s,%s,%s (+3 more)]", edited[0], edited[1], edited[2])
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("diff_none_first_path_exceeds_byte_cap_falls_back_to_count", func(t *testing.T) {
+		longPath := strings.Repeat("a", maxEditedFooterBytes+1)
+		gotSingle := formatExecResult(ExecResult{
+			EditedFiles: []string{longPath},
+			DurationMs:  2,
+		})
+		if gotSingle != "[2ms | edited=1 file]" {
+			t.Fatalf("single oversized path: got %q, want %q", gotSingle, "[2ms | edited=1 file]")
+		}
+
+		gotMulti := formatExecResult(ExecResult{
+			EditedFiles: []string{longPath, "b.go", "c.go"},
+			DurationMs:  2,
+		})
+		if gotMulti != "[2ms | edited=3 files]" {
+			t.Fatalf("multi oversized path: got %q, want %q", gotMulti, "[2ms | edited=3 files]")
+		}
+	})
+
+	t.Run("50_file_stat_edit_with_7500_stdout_stays_under_cap", func(t *testing.T) {
+		dir := t.TempDir()
+		code := `for (let i = 1; i <= 50; i++) {
+  const name = "pkg/module_" + String(i).padStart(2, "0") + "/handler_service.go";
+  fs.write(name, "package mod\nconst Value = " + i + "\n");
+}
+print("X".repeat(7500));`
+		res := runCodeExec(ExecRequest{
+			Code:     code,
+			Cwd:      dir,
+			DiffMode: "stat",
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		if len(res.EditedFiles) != 50 {
+			t.Fatalf("expected 50 EditedFiles, got %d", len(res.EditedFiles))
+		}
+		formatted := formatExecResult(res)
+		if len(formatted) >= maxOutByteLimit {
+			t.Fatalf("expected 50-file stat edit with 7500B stdout to stay under %d bytes, got %d bytes",
+				maxOutByteLimit, len(formatted))
+		}
+		if !strings.Contains(formatted, "edited=50 files]") {
+			t.Fatalf("expected footer to contain edited=50 files], got tail: %q", formatted[max(0, len(formatted)-200):])
+		}
+	})
+
+	t.Run("truncated_stdout_with_diff_none_50_files_stays_under_cap", func(t *testing.T) {
+		dir := t.TempDir()
+		code := `for (let i = 1; i <= 50; i++) {
+  const name = "pkg/very_long_directory_name_" + String(i).padStart(2, "0") + "/handler_service.go";
+  fs.write(name, "package mod\nconst Value = " + i + "\n");
+}
+print("Y".repeat(20000));`
+		res := runCodeExec(ExecRequest{
+			Code:       code,
+			Cwd:        dir,
+			DiffMode:   "none",
+			MaxOutByte: maxOutByteLimit,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		if len(res.EditedFiles) != 50 {
+			t.Fatalf("expected full 50 paths in ExecResult.EditedFiles, got %d", len(res.EditedFiles))
+		}
+		if !res.Truncated {
+			t.Fatalf("expected stdout to be truncated")
+		}
+		formatted := formatExecResult(res)
+		if len(formatted) > maxOutByteLimit {
+			t.Fatalf("expected truncated diffMode=none 50-file edit to stay <= %d bytes, got %d bytes\ntail: %q",
+				maxOutByteLimit, len(formatted), formatted[max(0, len(formatted)-400):])
+		}
+		if !strings.Contains(formatted, " (+") || !strings.Contains(formatted, " more)]") {
+			t.Fatalf("expected bounded (+N more) footer for diffMode=none 50-file edit, got tail: %q",
+				formatted[max(0, len(formatted)-400):])
+		}
+	})
+}
+
 func buildBenchObject(approxBytes int) map[string]any {
 	items := make([]map[string]any, 0, approxBytes/80)
 	for i := 0; i*85 < approxBytes; i++ {

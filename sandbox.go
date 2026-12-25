@@ -498,7 +498,8 @@ func stageRequestFiles(sb *sandbox, vm *goja.Runtime, sess *vmSession, req ExecR
 func finalizeExecResult(sb *sandbox, vm *goja.Runtime, code string, val goja.Value, runErr error, cfg execConfig, start time.Time) ExecResult {
 	if sb.out.TotalBytes() > cfg.maxOut {
 		hasResult := runErr == nil && val != nil && !goja.IsUndefined(val) && !goja.IsNull(val)
-		reserve := truncatedStdoutFooterReserve(cfg.maxOutClamped, cfg.sessionID, sb.root, hasResult, sb.dryRun)
+		editedNoDiff := sb.diffMode == "none" && len(sb.originalOrder) > 0
+		reserve := truncatedStdoutFooterReserve(cfg.maxOutClamped, cfg.sessionID, sb.root, hasResult, sb.dryRun, editedNoDiff)
 		if maxBudget := maxOutByteLimit - reserve; cfg.maxOut > maxBudget {
 			sb.out.SetLimit(max(maxBudget, 512))
 		}

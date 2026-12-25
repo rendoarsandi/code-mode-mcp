@@ -75,7 +75,12 @@ func formatOutputContinuationHint(res ExecResult) string {
 	return formatOutputContinuationHintWithSuffix(res.OutputId, res.NextOffset, formatOutputContinuationHintSuffix(res))
 }
 
-func truncatedStdoutFooterReserve(maxOutClamped bool, sessionID, resolvedCwd string, hasResult, dryRun bool) int {
+const (
+	maxEditedFooterPaths = 8
+	maxEditedFooterBytes = 256
+)
+
+func truncatedStdoutFooterReserve(maxOutClamped bool, sessionID, resolvedCwd string, hasResult, dryRun, editedNoDiff bool) int {
 	// Base covers: "\n" after stdout (1) + truncation notice static text/numbers/outputId/base hint (~317) + meta "[999999ms]" (10).
 	reserve := 328
 	if maxOutClamped {
@@ -94,6 +99,10 @@ func truncatedStdoutFooterReserve(maxOutClamped bool, sessionID, resolvedCwd str
 	}
 	if dryRun {
 		reserve += 14 // " | dryRun=true"
+	}
+	if editedNoDiff {
+		// Cover bounded path list (up to maxEditedFooterBytes) plus " | edited=" and " (+N more)".
+		reserve += maxEditedFooterBytes + 24
 	}
 	reserve += 48 // slack for meta suffixes such as " | rolledBack=true" and short " | edited=..."
 	return reserve
@@ -374,6 +383,15 @@ func writeExecError(b *strings.Builder, res ExecResult) {
 	}
 }
 
+func writeEditedFileCount(b *strings.Builder, n int) {
+	appendInt(b, int64(n))
+	if n == 1 {
+		b.WriteString(" file")
+	} else {
+		b.WriteString(" files")
+	}
+}
+
 func writeExecMeta(b *strings.Builder, res ExecResult) {
 	b.WriteByte('[')
 	appendInt(b, res.DurationMs)
@@ -390,11 +408,36 @@ func writeExecMeta(b *strings.Builder, res ExecResult) {
 	}
 	if len(res.EditedFiles) > 0 {
 		b.WriteString(" | edited=")
-		for i, f := range res.EditedFiles {
-			if i > 0 {
-				b.WriteByte(',')
+		if len(res.Diffs) > 0 {
+			writeEditedFileCount(b, len(res.EditedFiles))
+		} else {
+			shown := 0
+			usedBytes := 0
+			for _, f := range res.EditedFiles {
+				if shown >= maxEditedFooterPaths {
+					break
+				}
+				addBytes := len(f)
+				if shown > 0 {
+					addBytes++ // comma separator
+				}
+				if usedBytes+addBytes > maxEditedFooterBytes {
+					break
+				}
+				if shown > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteString(f)
+				usedBytes += addBytes
+				shown++
 			}
-			b.WriteString(f)
+			if shown == 0 {
+				writeEditedFileCount(b, len(res.EditedFiles))
+			} else if shown < len(res.EditedFiles) {
+				b.WriteString(" (+")
+				appendInt(b, int64(len(res.EditedFiles)-shown))
+				b.WriteString(" more)")
+			}
 		}
 	}
 	b.WriteByte(']')
