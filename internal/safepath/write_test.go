@@ -404,3 +404,111 @@ func TestRootVerifyIdentity(t *testing.T) {
 		}
 	})
 }
+
+func TestRootClosedRejectsAllIO(t *testing.T) {
+	realWS, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	filePath := filepath.Join(realWS, "file.txt")
+	if err := os.WriteFile(filePath, []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	subDir := filepath.Join(realWS, "sub")
+	if err := os.Mkdir(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	root, err := OpenRoot(realWS)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	if err := root.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	checkClosedErr := func(op string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s on closed root succeeded, want root directory is closed", op)
+		}
+		if !strings.Contains(err.Error(), "root directory is closed") {
+			t.Fatalf("%s on closed root err = %v, want substring %q", op, err, "root directory is closed")
+		}
+	}
+
+	_, err = root.WriteRegularFile(filePath, []byte("overwritten"), 0o644)
+	checkClosedErr("WriteRegularFile", err)
+
+	err = root.RemoveFile(filePath)
+	checkClosedErr("RemoveFile", err)
+
+	if f, _, rerr := root.OpenRegularFileReadOnly(filePath); f != nil {
+		_ = f.Close()
+		t.Fatalf("OpenRegularFileReadOnly on closed root returned non-nil file")
+	} else {
+		checkClosedErr("OpenRegularFileReadOnly", rerr)
+	}
+
+	if rf, rerr := root.OpenRegularFileRaw(filePath); rf != nil {
+		_ = rf.Close()
+		t.Fatalf("OpenRegularFileRaw on closed root returned non-nil file")
+	} else {
+		checkClosedErr("OpenRegularFileRaw", rerr)
+	}
+
+	if df, derr := root.OpenDirReadOnly(subDir); df != nil {
+		_ = df.Close()
+		t.Fatalf("OpenDirReadOnly on closed root returned non-nil dir")
+	} else {
+		checkClosedErr("OpenDirReadOnly", derr)
+	}
+
+	_, err = root.Lstat(filePath)
+	checkClosedErr("Lstat", err)
+
+	// Verify file was neither modified nor deleted.
+	got, err := os.ReadFile(filePath)
+	if err != nil || string(got) != "original" {
+		t.Fatalf("file after closed-root ops = %q err=%v, want %q", string(got), err, "original")
+	}
+}
+
+func TestRootRemoveFileRejectsDirectories(t *testing.T) {
+	realWS, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyDir := filepath.Join(realWS, "empty_dir")
+	if err := os.Mkdir(emptyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nonEmptyDir := filepath.Join(realWS, "nonempty_dir")
+	if err := os.Mkdir(nonEmptyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	childFile := filepath.Join(nonEmptyDir, "child.txt")
+	if err := os.WriteFile(childFile, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	root, err := OpenRoot(realWS)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer root.Close()
+
+	if err := root.RemoveFile(emptyDir); err == nil {
+		t.Fatalf("RemoveFile(emptyDir) succeeded, want directory rejection error")
+	}
+	if fi, err := os.Lstat(emptyDir); err != nil || !fi.IsDir() {
+		t.Fatalf("emptyDir was modified or removed: fi=%v err=%v", fi, err)
+	}
+
+	if err := root.RemoveFile(nonEmptyDir); err == nil {
+		t.Fatalf("RemoveFile(nonEmptyDir) succeeded, want directory rejection error")
+	}
+	if _, err := os.Lstat(childFile); err != nil {
+		t.Fatalf("childFile inside nonEmptyDir missing: %v", err)
+	}
+}
