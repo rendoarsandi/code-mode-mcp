@@ -94,6 +94,7 @@ type ExecResult struct {
 	maxOutClamped     bool
 	resolvedCwd       string
 	resultOutputId    string
+	errorOutputId     string
 	renderedResult    string
 	hasRenderedResult bool
 }
@@ -482,10 +483,25 @@ func bindExecGlobals(vm *goja.Runtime, req ExecRequest, sess *vmSession) {
 
 func attachCommittedDiffs(sb *sandbox, res *ExecResult) {
 	if len(sb.committedOnDisk) > 0 {
-		edited, diffs := sb.computeNetDiffs(true)
+		edited, changes := sb.scanEditedFiles(true)
 		res.EditedFiles = edited
-		res.Diffs = diffs
 		res.SyntaxWarnings = sb.syntaxWarnings
+		metaLen := len(formatExecMeta(*res))
+		remain := max(maxOutByteLimit-metaLen, 0)
+		diagReserve := 0
+		if len(res.SyntaxWarnings) > 0 || len(res.FailedChecks) > 0 || len(res.RunningJobs) > 0 {
+			diagReserve = min(remain/3, 1500)
+		}
+		errBudget := remain
+		if res.Error != "" && diagReserve > 0 {
+			errBudget = remain - diagReserve
+		}
+		cacheOversizedError(res, sb.sessionID, sb.root, errBudget)
+		remain -= len(renderExecErrorBudgeted(*res, errBudget))
+		remain -= len(renderExecDiagnosticsBudgeted(*res, remain))
+		if remain > 0 {
+			res.Diffs = sb.formatScannedDiffs(changes, remain)
+		}
 	}
 }
 
@@ -544,19 +560,6 @@ func stageRequestFiles(sb *sandbox, vm *goja.Runtime, sess *vmSession, req ExecR
 }
 
 func finalizeExecResult(sb *sandbox, vm *goja.Runtime, code string, val goja.Value, runErr error, cfg execConfig, start time.Time) ExecResult {
-	if sb.out.TotalBytes() > cfg.maxOut {
-		hasResult := runErr == nil && val != nil && !goja.IsUndefined(val) && !goja.IsNull(val)
-		editedNoDiff := sb.diffMode == "none" && len(sb.originalOrder) > 0
-		reserve := truncatedStdoutFooterReserve(cfg.maxOutClamped, cfg.sessionID, sb.root, hasResult, sb.dryRun, editedNoDiff)
-		if maxBudget := maxOutByteLimit - reserve; cfg.maxOut > maxBudget {
-			sb.out.SetLimit(max(maxBudget, 512))
-		}
-	}
-	stdout, truncated, totalBytes, shownBytes, nextOffset, fullText := sb.out.Render()
-	outputId := ""
-	if truncated && fullText != "" {
-		outputId = globalOutputCache.put(fullText, cfg.sessionID, sb.root)
-	}
 	failedChecks := sb.ledger.formatFailedChecks()
 	var runningJobs []JobSummary
 	if !sb.readOnly && sb.allowShell {
@@ -564,45 +567,97 @@ func finalizeExecResult(sb *sandbox, vm *goja.Runtime, code string, val goja.Val
 	}
 
 	res := ExecResult{
-		Stdout:       stdout,
-		Truncated:    truncated,
-		TotalBytes:   totalBytes,
-		ShownBytes:   shownBytes,
-		OutputId:     outputId,
-		NextOffset:   nextOffset,
-		DryRun:       sb.dryRun,
-		FailedChecks: failedChecks,
-		RunningJobs:  runningJobs,
-		SessionId:    cfg.sessionID,
+		DryRun:        sb.dryRun,
+		FailedChecks:  failedChecks,
+		RunningJobs:   runningJobs,
+		SessionId:     cfg.sessionID,
 		maxOut:        cfg.maxOut,
 		maxOutClamped: cfg.maxOutClamped,
 		resolvedCwd:   sb.root,
 	}
 
+	committedOnly := false
 	if runErr != nil {
-		errText := appendJSModeHint(code, runErr.Error(), sb.readOnly, sb.session != nil)
 		res.RolledBack = sb.atomic && !sb.dryRun && len(sb.stagedOrder) > 0 && !sb.rollbackFailed
 		res.CompletedBeforeError = sb.ledger.snapshotSteps()
-		res.DurationMs = time.Since(start).Milliseconds()
-		res.Error = errText
-		attachCommittedDiffs(sb, &res)
-		return res
-	}
-
-	if commitErr := sb.commitStaged(); commitErr != nil {
+		res.Error = appendJSModeHint(code, runErr.Error(), sb.readOnly, sb.session != nil)
+		committedOnly = true
+	} else if commitErr := sb.commitStaged(); commitErr != nil {
 		res.RolledBack = sb.atomic && !sb.dryRun && !isCommitRollbackFailed(commitErr) && !sb.rollbackFailed
 		res.CompletedBeforeError = sb.ledger.snapshotSteps()
-		res.DurationMs = time.Since(start).Milliseconds()
 		res.Error = "atomic commit failed: " + commitErr.Error()
-		attachCommittedDiffs(sb, &res)
+		committedOnly = true
+	}
+
+	var changes []editedFileChange
+	if !committedOnly || len(sb.committedOnDisk) > 0 {
+		edited, scanned := sb.scanEditedFiles(committedOnly)
+		res.EditedFiles = edited
+		res.SyntaxWarnings = sb.syntaxWarnings
+		changes = scanned
+	}
+	res.DurationMs = time.Since(start).Milliseconds()
+
+	// Priority 1 & 2: Reserve exact metadata footer + critical error & diagnostics first.
+	metaBytes := len(formatExecMeta(res))
+	remain := max(maxOutByteLimit-metaBytes, 0)
+	diagReserve := 0
+	if len(res.SyntaxWarnings) > 0 || len(res.FailedChecks) > 0 || len(res.RunningJobs) > 0 {
+		diagReserve = min(remain/3, 1500)
+	}
+	errBudget := remain
+	if res.Error != "" && diagReserve > 0 {
+		errBudget = remain - diagReserve
+	}
+	cacheOversizedError(&res, cfg.sessionID, sb.root, errBudget)
+	errLen := len(renderExecErrorBudgeted(res, errBudget))
+	remain -= errLen
+	diagLen := len(renderExecDiagnosticsBudgeted(res, remain))
+	remain -= diagLen
+
+	// Reserve a modest diff floor when edits occurred so large stdout does not starve diff summaries.
+	diffFloor := 0
+	if sb.diffMode != "none" && len(changes) > 0 && remain > 0 {
+		diffFloor = min(len(changes)*48+64, min(remain/3, 1500))
+		diffFloor = min(diffFloor, remain)
+	}
+
+	// Finalize stdout with exact accounting on both non-truncated and truncated paths.
+	hasResult := res.Error == "" && val != nil && !goja.IsUndefined(val) && !goja.IsNull(val)
+	stdoutTotal := sb.out.TotalBytes()
+	maxNonTruncStdout := min(cfg.maxOut, max(remain-diffFloor-1, 0))
+	if stdoutTotal > maxNonTruncStdout {
+		truncOverhead := stdoutTruncationNoticeMaxLen(stdoutTotal, cfg.maxOutClamped, cfg.sessionID, sb.root) + 1
+		if hasResult {
+			truncOverhead += len("[result omitted: stdout truncated]\n")
+		}
+		truncLimit := min(cfg.maxOut, max(remain-diffFloor-truncOverhead, 0))
+		sb.out.SetLimit(truncLimit)
+	}
+	stdout, truncated, totalBytes, shownBytes, nextOffset, fullText := sb.out.Render()
+	outputId := ""
+	if truncated && fullText != "" {
+		outputId = globalOutputCache.put(fullText, cfg.sessionID, sb.root)
+	}
+	res.Stdout = stdout
+	res.Truncated = truncated
+	res.TotalBytes = totalBytes
+	res.ShownBytes = shownBytes
+	res.OutputId = outputId
+	res.NextOffset = nextOffset
+
+	// Priority 3: Format diffs within exact remaining envelope budget.
+	stdoutBlockLen := execStdoutBlockLen(res, remain)
+	diffBudget := max(remain-stdoutBlockLen, 0)
+	if len(changes) > 0 && sb.diffMode != "none" && diffBudget > 0 {
+		res.Diffs = sb.formatScannedDiffs(changes, diffBudget)
+	}
+
+	if res.Error != "" {
 		return res
 	}
 
-	edited, diffs := sb.computeNetDiffs(false)
-	res.EditedFiles = edited
-	res.Diffs = diffs
-	res.SyntaxWarnings = sb.syntaxWarnings
-	res.DurationMs = time.Since(start).Milliseconds()
+	// Priority 5: Export inline result and memoize/cache using exact remaining budget.
 	var (
 		unwrapped any
 		pErr      string
@@ -616,10 +671,19 @@ func finalizeExecResult(sb *sandbox, vm *goja.Runtime, code string, val goja.Val
 	}); exportErr != nil {
 		res.Result = nil
 		res.Error = appendJSModeHint(code, exportErr.Error(), sb.readOnly, sb.session != nil)
+		cacheOversizedError(&res, cfg.sessionID, sb.root, max(maxOutByteLimit-metaBytes, 0))
 	} else if pErr != "" {
 		res.Error = pErr
+		cacheOversizedError(&res, cfg.sessionID, sb.root, max(maxOutByteLimit-metaBytes, 0))
 	} else if hasVal {
-		cacheTruncatedInlineResult(&res, cfg.sessionID, sb.root)
+		diffsLen := execDiffsNaturalLen(res.Diffs)
+		finalMetaBytes := metaBytes
+		if len(res.Diffs) > 0 {
+			finalMetaBytes = len(formatExecMeta(res))
+		}
+		tailReserved := diffsLen + diagLen + errLen + finalMetaBytes
+		envelopeRemain := max(maxOutByteLimit-stdoutBlockLen-tailReserved, 0)
+		cacheTruncatedInlineResultWithBudgets(&res, cfg.sessionID, sb.root, stdoutBlockLen, tailReserved, envelopeRemain)
 	}
 	return res
 }
