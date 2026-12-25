@@ -25,6 +25,7 @@ const (
 	maxShellCallsPerExec    = 40
 	maxNetCallsPerExec      = 40
 	maxReadBytesPerExec     = 64 << 20 // 64 MiB per invocation
+	maxWriteBytesPerExec    = 64 << 20 // 64 MiB per invocation
 	maxStatScanBytesPerExec = 64 << 20 // 64 MiB per invocation for fs.stat line counting
 	maxConcurrentJobs       = 8
 	maxRetainedJobs      = 32
@@ -44,12 +45,13 @@ type failedCheckEntry struct {
 	OutputId string
 }
 
-// execLedger tracks per-invocation shell/net/read quotas, completed mutating/shell steps, and any failed sh.check / sh.checkAll checks.
+// execLedger tracks per-invocation shell/net/read/write quotas, completed mutating/shell steps, and any failed sh.check / sh.checkAll checks.
 type execLedger struct {
 	mu             sync.Mutex
 	shellCalls     int
 	netCalls       int
 	fileReadBytes  int64
+	fileWriteBytes int64
 	statScanBytes  int64
 	failedChecks   []failedCheckEntry
 	completedSteps []string
@@ -133,6 +135,20 @@ func (l *execLedger) remainingReadBytes() int64 {
 
 func (l *execLedger) recordReadBytes(n int64) error {
 	return l.recordByteQuota(func(l *execLedger) *int64 { return &l.fileReadBytes }, n, maxReadBytesPerExec, readQuotaExceededError)
+}
+
+var errWriteQuotaExceeded = errors.New("file write byte quota exceeded")
+
+func writeQuotaExceededError() error {
+	return fmt.Errorf("%w (%d MiB max per invocation)", errWriteQuotaExceeded, maxWriteBytesPerExec/(1024*1024))
+}
+
+func (l *execLedger) remainingWriteBytes() int64 {
+	return l.remainingByteQuota(func(l *execLedger) *int64 { return &l.fileWriteBytes }, maxWriteBytesPerExec)
+}
+
+func (l *execLedger) recordWriteBytes(n int64) error {
+	return l.recordByteQuota(func(l *execLedger) *int64 { return &l.fileWriteBytes }, n, maxWriteBytesPerExec, writeQuotaExceededError)
 }
 
 var errStatScanQuotaExceeded = errors.New("stat line-scan byte quota exceeded")

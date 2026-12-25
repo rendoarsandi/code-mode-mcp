@@ -189,6 +189,13 @@ func (s *sandbox) removeResolvedFile(resolvedAbs string) error {
 // abs has not been recorded yet, avoiding a redundant disk read and copy.
 // Callers must pass a fresh, unmutated data slice.
 func (s *sandbox) stageWriteResolved(abs, rel string, data []byte, origData []byte, hasOrig bool) error {
+	writeLen := int64(len(data))
+	if writeLen > s.ledger.remainingWriteBytes() {
+		return writeQuotaExceededError()
+	}
+	if err := s.ledger.recordWriteBytes(writeLen); err != nil {
+		return err
+	}
 	if _, exists := s.originals[abs]; !exists {
 		if hasOrig {
 			s.originals[abs] = origFileSnap{existed: true, data: origData}
