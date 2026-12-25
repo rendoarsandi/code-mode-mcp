@@ -79,17 +79,6 @@ func (s *sandbox) disableCommittedData() {
 	s.dirCache.Disable()
 }
 
-func (s *sandbox) writeContainedFile(abs string, data []byte) error {
-	resolvedAbs, resolvedRel, err := s.resolvePath(abs)
-	if err != nil {
-		return err
-	}
-	if err := s.checkWriteAllowedData(resolvedAbs, resolvedRel, data); err != nil {
-		return err
-	}
-	return s.writeResolvedFile(resolvedAbs, data)
-}
-
 func (s *sandbox) invalidateGitValidationForWrittenPath(resolvedAbs string, data []byte, lstatChecked, isSymlink bool) {
 	if s.gitValidationCache == nil && globalGitValidation.isEmpty() {
 		return
@@ -499,28 +488,29 @@ func (s *sandbox) revertAll() (int, error) {
 			}
 			orig := s.originals[abs]
 			if orig.existed {
-				if err := s.writeContainedFile(abs, orig.data); err != nil && firstErr == nil {
-					firstErr = err
-				}
-			} else {
-				resolvedAbs, resolvedRel, rerr := s.resolvePath(abs)
-				if rerr != nil {
+				if err := s.checkWriteAllowedData(abs, rel, orig.data); err != nil {
 					if firstErr == nil {
-						firstErr = rerr
+						firstErr = err
 					}
 					continue
 				}
-				if cerr := s.checkWriteAllowed(resolvedAbs, resolvedRel); cerr != nil {
+				if err := s.writeResolvedFile(abs, orig.data); err != nil && firstErr == nil {
+					firstErr = err
+				}
+			} else {
+				if cerr := s.checkWriteAllowed(abs, rel); cerr != nil {
 					if firstErr == nil {
 						firstErr = cerr
 					}
 					continue
 				}
-				if err := s.removeResolvedFile(resolvedAbs); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
-					firstErr = err
+				if err := s.removeResolvedFile(abs); err != nil && !errors.Is(err, os.ErrNotExist) {
+					if firstErr == nil {
+						firstErr = err
+					}
 				} else {
-					s.invalidateDirCachePath(resolvedAbs)
-					s.invalidateCommonDirCacheForPath(resolvedAbs)
+					s.invalidateDirCachePath(abs)
+					s.invalidateCommonDirCacheForPath(abs)
 				}
 			}
 		}

@@ -279,8 +279,8 @@ func TestRevertAllReverifiesContainment(t *testing.T) {
 	mustSymlink(t, outside, filepath.Join(workspace, "dir"))
 
 	_, err = sb.revertAll()
-	if err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
-		t.Fatalf("expected revertAll to reject swapped symlink escape, got: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "refusing to follow symlink") {
+		t.Fatalf("expected revertAll to reject swapped symlink via pinnedRoot, got: %v", err)
 	}
 	got, err := os.ReadFile(outsideTarget)
 	if err != nil || string(got) != "OUTSIDE_ORIG" {
