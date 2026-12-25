@@ -242,15 +242,11 @@ func renderExecErrorBudgeted(res ExecResult, budget int) string {
 			fmt.Fprintf(&prefix, "[completed before error: %s]\n", summary)
 		}
 	}
-	var hint string
-	if strings.Contains(res.Error, "Object has no member 'list'") {
-		hint = "[hint: use fs.glob(pattern, { ignore? }) to list files]\n"
-	}
 	errTrimmed := strings.TrimRight(res.Error, "\n")
 	const header = "--- error ---\n"
 
 	// Fast path: full error block fits within budget.
-	fullLen := prefix.Len() + len(header) + len(errTrimmed) + 1 + len(hint)
+	fullLen := prefix.Len() + len(header) + len(errTrimmed) + 1
 	if fullLen <= budget {
 		var b strings.Builder
 		b.Grow(fullLen)
@@ -258,7 +254,6 @@ func renderExecErrorBudgeted(res ExecResult, budget int) string {
 		b.WriteString(header)
 		b.WriteString(errTrimmed)
 		b.WriteByte('\n')
-		b.WriteString(hint)
 		return b.String()
 	}
 
@@ -282,19 +277,12 @@ func renderExecErrorBudgeted(res ExecResult, budget int) string {
 		hintSuffix = formatOutputContinuationHintSuffix(res)
 	}
 	footerMax := errorTruncationFooterMaxLen(res.errorOutputId, len(errTrimmed), hintSuffix)
-	includeHint := hint != "" && rem-footerMax-len(hint) >= 32
-	if includeHint {
-		rem -= len(hint)
-	}
 	textBudget := rem - footerMax - 1 // -1 for "\n" after errTrimmed
 	if textBudget > 0 {
 		shownText := trimUTF8Prefix(errTrimmed, textBudget)
 		b.WriteString(shownText)
 		b.WriteByte('\n')
 		writeErrorTruncationFooter(&b, res.errorOutputId, len(shownText), len(errTrimmed), hintSuffix)
-		if includeHint {
-			b.WriteString(hint)
-		}
 		return b.String()
 	}
 	// Extreme tight budget: fit raw UTF-8 prefix without verbose footer.
