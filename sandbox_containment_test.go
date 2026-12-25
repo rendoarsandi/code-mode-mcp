@@ -964,6 +964,178 @@ func TestRevertAllPinnedRootRejectsParentSymlinkSwap(t *testing.T) {
 	}
 }
 
+func TestRevertAllPinnedRootInWorkspaceSymlinkSwaps(t *testing.T) {
+	newPinnedSandbox := func(t *testing.T, realWS string) *sandbox {
+		t.Helper()
+		pinned, err := safepath.OpenRoot(realWS)
+		if err != nil {
+			t.Fatalf("OpenRoot: %v", err)
+		}
+		t.Cleanup(func() { _ = pinned.Close() })
+		return &sandbox{
+			root:            realWS,
+			realRoot:        realWS,
+			pinnedRoot:      pinned,
+			ctx:             context.Background(),
+			originals:       make(map[string]origFileSnap),
+			absByRel:        make(map[string]string),
+			committedOnDisk: make(map[string]bool),
+			staged:          make(map[string][]byte),
+			ledger:          newExecLedger(),
+		}
+	}
+
+	t.Run("existing_file_leaf_swapped_to_in_workspace_target", func(t *testing.T) {
+		wsDir := t.TempDir()
+		realWS, err := filepath.EvalSymlinks(wsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustMkdirAll(t, filepath.Join(realWS, "dir"))
+		origFile := filepath.Join(realWS, "dir", "edited.txt")
+		victimFile := filepath.Join(realWS, "victim.txt")
+		mustWriteFile(t, origFile, "ORIGINAL_CONTENT")
+		mustWriteFile(t, victimFile, "VICTIM_CONTENT")
+
+		sb := newPinnedSandbox(t, realWS)
+		abs, rel, err := sb.resolvePath("dir/edited.txt")
+		if err != nil {
+			t.Fatalf("resolvePath: %v", err)
+		}
+		if err := sb.stageWrite(abs, rel, []byte("EDITED_CONTENT")); err != nil {
+			t.Fatalf("stageWrite: %v", err)
+		}
+
+		// Replace committed file with an in-workspace symlink to victim.txt.
+		if err := os.Remove(origFile); err != nil {
+			t.Fatal(err)
+		}
+		mustSymlink(t, victimFile, origFile)
+
+		_, rerr := sb.revertAll()
+		if rerr == nil || !strings.Contains(rerr.Error(), "refusing to follow symlink") {
+			t.Fatalf("expected revertAll to reject leaf symlink swap, got: %v", rerr)
+		}
+		gotVictim, err := os.ReadFile(victimFile)
+		if err != nil || string(gotVictim) != "VICTIM_CONTENT" {
+			t.Fatalf("SECURITY FAILURE: in-workspace victim overwritten via leaf symlink swap! got=%q err=%v", string(gotVictim), err)
+		}
+	})
+
+	t.Run("existing_file_parent_swapped_to_in_workspace_dir", func(t *testing.T) {
+		wsDir := t.TempDir()
+		realWS, err := filepath.EvalSymlinks(wsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustMkdirAll(t, filepath.Join(realWS, "dir"))
+		mustMkdirAll(t, filepath.Join(realWS, "other"))
+		origFile := filepath.Join(realWS, "dir", "edited.txt")
+		victimFile := filepath.Join(realWS, "other", "edited.txt")
+		mustWriteFile(t, origFile, "ORIGINAL_CONTENT")
+		mustWriteFile(t, victimFile, "VICTIM_CONTENT")
+
+		sb := newPinnedSandbox(t, realWS)
+		abs, rel, err := sb.resolvePath("dir/edited.txt")
+		if err != nil {
+			t.Fatalf("resolvePath: %v", err)
+		}
+		if err := sb.stageWrite(abs, rel, []byte("EDITED_CONTENT")); err != nil {
+			t.Fatalf("stageWrite: %v", err)
+		}
+
+		// Replace parent dir with an in-workspace symlink to other/.
+		if err := os.RemoveAll(filepath.Join(realWS, "dir")); err != nil {
+			t.Fatal(err)
+		}
+		mustSymlink(t, filepath.Join(realWS, "other"), filepath.Join(realWS, "dir"))
+
+		_, rerr := sb.revertAll()
+		if rerr == nil || !strings.Contains(rerr.Error(), "refusing to follow symlink") {
+			t.Fatalf("expected revertAll to reject parent symlink swap, got: %v", rerr)
+		}
+		gotVictim, err := os.ReadFile(victimFile)
+		if err != nil || string(gotVictim) != "VICTIM_CONTENT" {
+			t.Fatalf("SECURITY FAILURE: in-workspace victim overwritten via parent symlink swap! got=%q err=%v", string(gotVictim), err)
+		}
+	})
+
+	t.Run("created_file_leaf_swapped_to_in_workspace_target", func(t *testing.T) {
+		wsDir := t.TempDir()
+		realWS, err := filepath.EvalSymlinks(wsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustMkdirAll(t, filepath.Join(realWS, "dir"))
+		createdFile := filepath.Join(realWS, "dir", "created.txt")
+		victimFile := filepath.Join(realWS, "victim.txt")
+		mustWriteFile(t, victimFile, "VICTIM_CONTENT")
+
+		sb := newPinnedSandbox(t, realWS)
+		abs, rel, err := sb.resolvePath("dir/created.txt")
+		if err != nil {
+			t.Fatalf("resolvePath: %v", err)
+		}
+		if err := sb.stageWrite(abs, rel, []byte("NEW_CONTENT")); err != nil {
+			t.Fatalf("stageWrite: %v", err)
+		}
+
+		// Replace newly created file with an in-workspace symlink to victim.txt.
+		if err := os.Remove(createdFile); err != nil {
+			t.Fatal(err)
+		}
+		mustSymlink(t, victimFile, createdFile)
+
+		_, rerr := sb.revertAll()
+		if rerr != nil {
+			t.Fatalf("expected revertAll to unlink only the symlink entry, got error: %v", rerr)
+		}
+		if _, err := os.Lstat(createdFile); !os.IsNotExist(err) {
+			t.Fatalf("expected symlink entry %q to be removed, lstat err=%v", createdFile, err)
+		}
+		gotVictim, err := os.ReadFile(victimFile)
+		if err != nil || string(gotVictim) != "VICTIM_CONTENT" {
+			t.Fatalf("SECURITY FAILURE: in-workspace victim deleted or altered via leaf symlink swap! got=%q err=%v", string(gotVictim), err)
+		}
+	})
+
+	t.Run("created_file_parent_swapped_to_in_workspace_dir", func(t *testing.T) {
+		wsDir := t.TempDir()
+		realWS, err := filepath.EvalSymlinks(wsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustMkdirAll(t, filepath.Join(realWS, "dir"))
+		mustMkdirAll(t, filepath.Join(realWS, "other"))
+		victimFile := filepath.Join(realWS, "other", "created.txt")
+		mustWriteFile(t, victimFile, "VICTIM_CONTENT")
+
+		sb := newPinnedSandbox(t, realWS)
+		abs, rel, err := sb.resolvePath("dir/created.txt")
+		if err != nil {
+			t.Fatalf("resolvePath: %v", err)
+		}
+		if err := sb.stageWrite(abs, rel, []byte("NEW_CONTENT")); err != nil {
+			t.Fatalf("stageWrite: %v", err)
+		}
+
+		// Replace parent dir with an in-workspace symlink to other/.
+		if err := os.RemoveAll(filepath.Join(realWS, "dir")); err != nil {
+			t.Fatal(err)
+		}
+		mustSymlink(t, filepath.Join(realWS, "other"), filepath.Join(realWS, "dir"))
+
+		_, rerr := sb.revertAll()
+		if rerr == nil {
+			t.Fatalf("expected revertAll to reject parent symlink swap for created file")
+		}
+		gotVictim, err := os.ReadFile(victimFile)
+		if err != nil || string(gotVictim) != "VICTIM_CONTENT" {
+			t.Fatalf("SECURITY FAILURE: in-workspace victim deleted or altered via parent symlink swap! got=%q err=%v", string(gotVictim), err)
+		}
+	})
+}
+
 func isOpaqueOutputID(id string) bool {
 	if !strings.HasPrefix(id, "out_") {
 		return false
