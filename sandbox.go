@@ -803,8 +803,12 @@ func runCodeExec(req ExecRequest) (res ExecResult) {
 		}
 	}()
 
+	timeoutMsg := fmt.Sprintf("execution timeout exceeded (%dms; pass timeoutMs up to %d for slower builds/tests)", cfg.timeoutMs, maxTimeoutMs)
+	setActiveVMRegExpBudget(vm, ctx, timeoutMsg)
+	defer clearActiveVMRegExpBudget(vm)
+
 	timer := time.AfterFunc(sb.timeout, func() {
-		vm.Interrupt(fmt.Sprintf("execution timeout exceeded (%dms; pass timeoutMs up to %d for slower builds/tests)", cfg.timeoutMs, maxTimeoutMs))
+		vm.Interrupt(timeoutMsg)
 	})
 	defer timer.Stop()
 

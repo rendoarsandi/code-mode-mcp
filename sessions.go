@@ -387,6 +387,7 @@ func sessionPoolKey(id string, readOnly bool) string {
 func newConfiguredVM() *goja.Runtime {
 	vm := goja.New()
 	vm.SetFieldNameMapper(goja.TagFieldNameMapper("json", true))
+	installRegExpGuard(vm)
 	return vm
 }
 
