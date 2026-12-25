@@ -517,3 +517,89 @@ func TestGojaSyntaxErrorShowsOffendingLineSnippet(t *testing.T) {
 		t.Fatalf("unexpected code_read syntax error output:\n%s", roSyn.Error)
 	}
 }
+
+func TestCodeExecFilesArrayFormAndNullRejection(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. Canonical array form [{path, content}] avoids '/' in JSON object keys and handles Go backticks cleanly.
+	goSrc := "package server\n\nimport \"strings\"\n\nfunc hasQuote(s string) bool {\n\treturn strings.HasSuffix(s, `\"`)\n}\n"
+	args := map[string]any{
+		"cwd":      tmp,
+		"diffMode": "stat",
+		"files": []map[string]any{
+			{"path": "internal/server/budget_test.go", "content": goSrc},
+		},
+		"code": `print("len=" + files["internal/server/budget_test.go"].length);`,
+	}
+	paramsB, _ := json.Marshal(map[string]any{"name": "code_exec", "arguments": args})
+	resp := handleRPCJob(rpcJob{req: rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("10"), Method: "tools/call", Params: paramsB}})
+	if resp == nil || resp.Error != nil {
+		t.Fatalf("unexpected RPC error for array files: %+v", resp)
+	}
+	resMap := resp.Result.(map[string]any)
+	if isErr, _ := resMap["isError"].(bool); isErr {
+		t.Fatalf("expected array files success, got: %+v", resMap)
+	}
+	got, err := os.ReadFile(filepath.Join(tmp, "internal/server/budget_test.go"))
+	if err != nil || string(got) != goSrc {
+		t.Fatalf("array files write mismatch: err=%v got=%q", err, string(got))
+	}
+
+	// 2. Legacy map form with null value (serializer placeholder bug) must fail loudly and write NOTHING.
+	nullTmp := t.TempDir()
+	nullParams := []byte(`{"name":"code_exec","arguments":{"cwd":` + string(mustJSONBytes(t, nullTmp)) + `,"files":{"internal_placeholder":null},"code":"return { ok: true };"}}`)
+	nullResp := handleRPCJob(rpcJob{req: rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("11"), Method: "tools/call", Params: nullParams}})
+	if nullResp == nil || nullResp.Error == nil {
+		t.Fatalf("expected RPC invalid-arguments error for null files value, got: %+v", nullResp)
+	}
+	if !strings.Contains(nullResp.Error.Message, "value is null") || !strings.Contains(nullResp.Error.Message, "vars") {
+		t.Fatalf("expected actionable null error with vars/array hint, got: %q", nullResp.Error.Message)
+	}
+	if entries, err := os.ReadDir(nullTmp); err != nil || len(entries) != 0 {
+		t.Fatalf("null files value must not create placeholder files on disk, err=%v entries=%v", err, entries)
+	}
+
+	// 3. Array form rejects duplicate paths and null content.
+	dupParams := []byte(`{"name":"code_exec","arguments":{"cwd":` + string(mustJSONBytes(t, nullTmp)) + `,"files":[{"path":"a.go","content":"package a\n"},{"path":"a.go","content":"package b\n"}]}}`)
+	dupResp := handleRPCJob(rpcJob{req: rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("12"), Method: "tools/call", Params: dupParams}})
+	if dupResp == nil || dupResp.Error == nil || !strings.Contains(dupResp.Error.Message, "duplicate path") {
+		t.Fatalf("expected duplicate path error, got: %+v", dupResp)
+	}
+
+	nullArrParams := []byte(`{"name":"code_exec","arguments":{"cwd":` + string(mustJSONBytes(t, nullTmp)) + `,"files":[{"path":"a.go","content":null}]}}`)
+	nullArrResp := handleRPCJob(rpcJob{req: rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("13"), Method: "tools/call", Params: nullArrParams}})
+	if nullArrResp == nil || nullArrResp.Error == nil || !strings.Contains(nullArrResp.Error.Message, "content") {
+		t.Fatalf("expected null content error, got: %+v", nullArrResp)
+	}
+}
+
+func TestGrepMaxMatchesAliases(t *testing.T) {
+	tmp := t.TempDir()
+	mustWriteFile(t, filepath.Join(tmp, "a.go"), "package a\n// hit 1\n// hit 2\n// hit 3\n")
+
+	res := runCodeExec(ExecRequest{
+		Cwd:      tmp,
+		ReadOnly: true,
+		Code: `
+			var g1 = fs.grep("hit", ".", { maxMatches: 2 });
+			var g2 = fs.grepMany(["hit"], ".", { maxMatchesPerPattern: 2 });
+			return { g1: g1.length, g2: g2[0].hits.length, g2Trunc: g2[0].truncated };
+		`,
+	})
+	if res.Error != "" {
+		t.Fatalf("expected maxMatches/maxMatchesPerPattern aliases to work, got: %s", res.Error)
+	}
+	m, ok := res.Result.(map[string]any)
+	if !ok || m["g1"] != int64(2) || m["g2"] != int64(2) || m["g2Trunc"] != true {
+		t.Fatalf("unexpected grep alias result: %#v", res.Result)
+	}
+}
+
+func mustJSONBytes(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal json: %v", err)
+	}
+	return b
+}

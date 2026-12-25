@@ -49,7 +49,18 @@ func CodeExecInputSchema() map[string]any {
 				"description": "JS (omit with outputId or files). Read APIs + vars, files, fs.{edit,replaceAll(pathOrPaths,old,new,{wholeWord?}),editLines,write,commit,revert}, net.fetch (opt-in), $, sh.{$,quote,tmpFile,tmpDir,run(cmd,opts?),check(cmd,optsOrRe?),parallel,checkAll,spawn,jobs,wait,kill}. Auto-commits before sh.*; print every sh.check .ok/.code.",
 			},
 			"vars":           map[string]any{"type": "object", "description": "JSON values exposed as vars.*."},
-			"files":          map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Staged path->content map."},
+			"files": map[string]any{
+				"type":        "array",
+				"description": "Staged raw files [{path,content}] (preferred over JS template literals for Go/backtick/multiline files; avoids JSON escaping traps).",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"path":    map[string]any{"type": "string", "description": "Workspace-relative file path."},
+						"content": map[string]any{"type": "string", "description": "Verbatim raw file text."},
+					},
+					"required": []string{"path", "content"},
+				},
+			},
 			"cwd":            map[string]any{"type": "string", "description": "Workspace root (sticky)."},
 			"sessionId":      map[string]any{"type": "string", "description": "Persistent VM ID."},
 			"resetSession":   map[string]any{"type": "boolean", "description": "Reset session VM."},

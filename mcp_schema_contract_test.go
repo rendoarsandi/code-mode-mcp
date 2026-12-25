@@ -456,6 +456,9 @@ func TestPolicySignaturesMatchSchemasContract(t *testing.T) {
 
 func expectedSchemaTypeForGoType(t *testing.T, fieldName string, typ reflect.Type) string {
 	t.Helper()
+	if fieldName == "files" {
+		return "array"
+	}
 	if typ.Kind() == reflect.Pointer {
 		typ = typ.Elem()
 	}

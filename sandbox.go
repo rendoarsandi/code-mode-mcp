@@ -53,7 +53,7 @@ var defaultCheckFailRe = regexp.MustCompile(`(?i)(FAIL|ERROR|ERR!|ERR_ASSERTION|
 type ExecRequest struct {
 	Code           string            `json:"code"`
 	Vars           map[string]any    `json:"vars,omitempty"`
-	Files          map[string]string `json:"files,omitempty"`
+	Files          StagedFiles       `json:"files,omitempty"`
 	Cwd            string            `json:"cwd"`
 	FallbackCwd    string            `json:"-"`
 	ConfiguredRoot string            `json:"-"`

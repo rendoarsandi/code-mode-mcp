@@ -68,7 +68,7 @@ func appendJSModeHint(code, errText string, readOnly, persistent bool) string {
 		} else if readOnly {
 			errText += "\n[hint: Goja runs synchronous ES6 — avoid top-level await, import/export, and check backtick/template escaping]"
 		} else {
-			errText += "\n[hint: Goja runs synchronous ES6 — avoid top-level await, import/export, and check backtick/template escaping (or pass raw text via vars/files)]"
+			errText += "\n[hint: Goja runs synchronous ES6 — avoid top-level await/import/export and JS template literals for Go/backtick text; pass raw text via files: [{path,content}] or vars + fs.write]"
 		}
 	}
 	return errText

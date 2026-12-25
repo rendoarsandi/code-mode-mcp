@@ -81,7 +81,7 @@ func formatGoSyntaxError(err error) string {
 	}
 	lower := strings.ToLower(msg)
 	if strings.Contains(lower, "string literal not terminated") || strings.Contains(lower, "newline in string") || strings.Contains(lower, "illegal character") {
-		msg += " (hint: in JS template literals, escape \\n as \\\\n or use String.raw)"
+		msg += " (hint: pass raw Go/backtick text via files: [{path,content}] or vars + fs.write — JS template literals unescape \\n and String.raw breaks on backticks)"
 	}
 	return msg
 }

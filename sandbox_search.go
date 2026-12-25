@@ -74,8 +74,8 @@ type searchOptSpec struct {
 }
 
 var (
-	grepOptSpec       = searchOptSpec{maxKeys: []string{"maxHits", "max"}, allowed: []string{"glob", "pattern", "maxHits", "max", "ignore", "ignoreCase", "flags"}}
-	grepManyOptSpec   = searchOptSpec{maxKeys: []string{"maxHitsPerPattern", "maxHits", "max"}, allowed: []string{"glob", "pattern", "maxHitsPerPattern", "maxHits", "max", "ignore", "ignoreCase", "flags"}}
+	grepOptSpec       = searchOptSpec{maxKeys: []string{"maxHits", "maxMatches", "max"}, allowed: []string{"glob", "pattern", "maxHits", "maxMatches", "max", "ignore", "ignoreCase", "flags"}}
+	grepManyOptSpec   = searchOptSpec{maxKeys: []string{"maxHitsPerPattern", "maxMatchesPerPattern", "maxHits", "maxMatches", "max"}, allowed: []string{"glob", "pattern", "maxHitsPerPattern", "maxMatchesPerPattern", "maxHits", "maxMatches", "max", "ignore", "ignoreCase", "flags"}}
 	grepFnOptSpec     = searchOptSpec{maxKeys: []string{"maxFns", "max"}, allowed: []string{"glob", "pattern", "maxFns", "max", "maxLines", "ignore", "ignoreCase", "flags"}}
 	findSymbolOptSpec = searchOptSpec{maxKeys: []string{"maxResults", "max"}, allowed: []string{"glob", "pattern", "maxResults", "max", "maxLines", "includeText", "ignore"}}
 	callersOptSpec    = searchOptSpec{maxKeys: []string{"maxCallers", "max"}, allowed: []string{"glob", "pattern", "maxCallers", "max", "maxLines", "includeText", "ignore"}}
