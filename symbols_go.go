@@ -1943,15 +1943,223 @@ func scanGoIdent(data []byte, i int) (int, bool) {
 	return i, true
 }
 
+func isGoIdentBoundaryBefore(data []byte, hit int) bool {
+	if hit == 0 {
+		return true
+	}
+	prev := data[hit-1]
+	if prev < utf8.RuneSelf {
+		return goCharClass[prev]&goCharIdentCont == 0
+	}
+	r, size := utf8.DecodeLastRune(data[:hit])
+	if r == utf8.RuneError && size == 1 {
+		return true
+	}
+	return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+}
+
+func isGoIdentBoundaryAfter(data []byte, hitEnd int) bool {
+	if hitEnd >= len(data) {
+		return true
+	}
+	next := data[hitEnd]
+	if next < utf8.RuneSelf {
+		return goCharClass[next]&goCharIdentCont == 0
+	}
+	_, isCont := isGoIdentContinue(data, hitEnd)
+	return !isCont
+}
+
+func endsWithGoWordAt(data []byte, end int, kw []byte) bool {
+	kwStart := end - len(kw)
+	if kwStart < 0 {
+		return false
+	}
+	return bytes.Equal(data[kwStart:end], kw) && isGoIdentBoundaryBefore(data, kwStart)
+}
+
+func trimTrailingGoHSpaceLine(data []byte, end int) int {
+	for end > 0 {
+		c := data[end-1]
+		if c == ' ' || c == '\t' || c == '\r' {
+			end--
+			continue
+		}
+		break
+	}
+	return end
+}
+
+// linePrefixExcludesHit reports whether data[lineStart:hit] proves that hit
+// lies inside a line comment, block comment, or interpreted string/rune literal.
+// If a backtick or block-comment terminator ("*/") appears anywhere in
+// data[lineStart:hit], the line could be exiting a multi-line raw string or
+// block comment, so we conservatively return false.
+func linePrefixExcludesHit(data []byte, lineStart, hit int) bool {
+	prefix := data[lineStart:hit]
+	if bytes.IndexByte(prefix, '`') >= 0 || bytes.Index(prefix, goBlockCommentEnd) >= 0 {
+		return false
+	}
+	for j := lineStart; j < hit; {
+		c := data[j]
+		switch c {
+		case '/':
+			if j+1 < hit {
+				next := data[j+1]
+				if next == '/' || next == '*' {
+					// Since neither '`' nor "*/" appears in data[lineStart:hit],
+					// an unquoted "//" or "/*" means hit is definitely inside a
+					// comment (or still inside a prior multi-line comment/raw string).
+					return true
+				}
+			}
+			j++
+		case '"', '\'':
+			quote := c
+			j++
+			closed := false
+			for j < hit {
+				qc := data[j]
+				if qc == '\\' {
+					j += 2
+					continue
+				}
+				if qc == quote {
+					j++
+					closed = true
+					break
+				}
+				j++
+			}
+			if !closed {
+				return true
+			}
+		default:
+			j++
+		}
+	}
+	return false
+}
+
+// isPlausibleGoDeclCandidate checks the enclosing line around a whole-identifier
+// match data[hit:hitEnd] and returns false when local syntax rules out a
+// top-level Go declaration (func, method, type, const, or var).
+func isPlausibleGoDeclCandidate(data []byte, hit, hitEnd int) bool {
+	// Reject selector references (Name.X), short var decls (Name :=),
+	// composite literal keys (Name: val), and labels (Name:).
+	n := len(data)
+	for j := hitEnd; j < n; j++ {
+		c := data[j]
+		if c == ' ' || c == '\t' {
+			continue
+		}
+		if c == '.' || c == ':' {
+			return false
+		}
+		break
+	}
+
+	end := trimTrailingGoHSpaceLine(data, hit)
+	if end == 0 || data[end-1] == '\n' {
+		// Start of line (possibly indented): valid for grouped var/const/type
+		// entries, continuation of comma lists, or multiline func/method headers.
+		return true
+	}
+
+	prev := data[end-1]
+	plausible := false
+	switch prev {
+	case ',', ')', ';':
+		// Comma-separated var/const lists, method receiver ")", or ";" separator.
+		plausible = true
+	case '/':
+		// Inline block comment "/* ... */" immediately before the identifier.
+		plausible = end >= 2 && data[end-2] == '*'
+	case 'c':
+		plausible = endsWithGoWordAt(data, end, goKwFunc)
+	case 'e':
+		plausible = endsWithGoWordAt(data, end, goKwType)
+	case 't':
+		plausible = endsWithGoWordAt(data, end, goKwConst)
+	case 'r':
+		plausible = endsWithGoWordAt(data, end, goKwVar)
+	case '(':
+		// Single-line grouped declaration: var (Name ...), const (Name ...),
+		// type (Name ...), or start-of-line "(Name ...)" after keyword on prior line.
+		beforeParen := trimTrailingGoHSpaceLine(data, end-1)
+		if beforeParen == 0 || data[beforeParen-1] == '\n' {
+			plausible = true
+		} else {
+			switch data[beforeParen-1] {
+			case ';':
+				plausible = true
+			case '/':
+				plausible = beforeParen >= 2 && data[beforeParen-2] == '*'
+			case 'r':
+				plausible = endsWithGoWordAt(data, beforeParen, goKwVar)
+			case 't':
+				plausible = endsWithGoWordAt(data, beforeParen, goKwConst)
+			case 'e':
+				plausible = endsWithGoWordAt(data, beforeParen, goKwType)
+			}
+		}
+	}
+	if !plausible {
+		return false
+	}
+
+	lineStart := 0
+	if prevNL := bytes.LastIndexByte(data[:end], '\n'); prevNL >= 0 {
+		lineStart = prevNL + 1
+	}
+	return !linePrefixExcludesHit(data, lineStart, hit)
+}
+
+// findLastGoDeclCandidate jumps between occurrences of baseName with bytes.Index
+// and returns the end offset of the last plausible top-level declaration
+// candidate, or 0 if no plausible candidate exists.
+func findLastGoDeclCandidate(data, baseName []byte) int {
+	n := len(data)
+	baseLen := len(baseName)
+	lastEnd := 0
+
+	for pos := 0; pos < n; {
+		relIdx := bytes.Index(data[pos:], baseName)
+		if relIdx < 0 {
+			break
+		}
+		hit := pos + relIdx
+		hitEnd := hit + baseLen
+		pos = hitEnd
+
+		if !isGoIdentBoundaryBefore(data, hit) || !isGoIdentBoundaryAfter(data, hitEnd) {
+			continue
+		}
+
+		if isPlausibleGoDeclCandidate(data, hit, hitEnd) {
+			lastEnd = hitEnd
+		}
+	}
+	return lastEnd
+}
+
 // mayDeclareGoSymbol reports whether Go source data may contain a top-level
-// declaration (func, method, type, const, or var) of baseName. It scans data
-// directly with zero allocations, skipping comments, string/rune literals, and
-// brace-delimited bodies (braceDepth > 0). On any lexical or structural
-// anomaly (unclosed comment/literal, unbalanced braces or top-level parens),
-// it conservatively returns true so the caller falls through to extractSymbols.
+// declaration (func, method, type, const, or var) of baseName. It first jumps
+// between occurrences of baseName using bytes.Index to locate the last plausible
+// declaration candidate, then runs a zero-allocation structural scan bounded to
+// that offset, skipping comments, string/rune literals, and brace-delimited
+// bodies (braceDepth > 0). On any lexical or structural anomaly encountered
+// before the last candidate (unclosed comment/literal, extra closing brace or
+// top-level paren), it conservatively returns true so the caller falls through
+// to extractSymbols.
 func mayDeclareGoSymbol(data []byte, baseName []byte) bool {
 	if len(baseName) == 0 {
 		return true
+	}
+
+	limit := findLastGoDeclCandidate(data, baseName)
+	if limit == 0 {
+		return false
 	}
 
 	const (
@@ -1967,12 +2175,22 @@ func mayDeclareGoSymbol(data []byte, baseName []byte) bool {
 	parenDepth := 0
 	state := goDeclNone
 
-	for i := 0; i < n; {
+	for i := 0; i < limit; {
 		if braceDepth > 0 {
-			for i < n && goCharClass[data[i]]&goCharBodySpecial == 0 {
+			for i+8 <= limit {
+				chunk := data[i : i+8 : i+8]
+				if (goCharClass[chunk[0]]|goCharClass[chunk[1]]|
+					goCharClass[chunk[2]]|goCharClass[chunk[3]]|
+					goCharClass[chunk[4]]|goCharClass[chunk[5]]|
+					goCharClass[chunk[6]]|goCharClass[chunk[7]])&goCharBodySpecial != 0 {
+					break
+				}
+				i += 8
+			}
+			for i < limit && goCharClass[data[i]]&goCharBodySpecial == 0 {
 				i++
 			}
-			if i >= n {
+			if i >= limit {
 				break
 			}
 		}
@@ -2096,8 +2314,5 @@ func mayDeclareGoSymbol(data []byte, baseName []byte) bool {
 		i++
 	}
 
-	if braceDepth != 0 || parenDepth != 0 {
-		return true
-	}
 	return false
 }

@@ -591,39 +591,69 @@ var TargetVar = 1
 			src:    "package pkg\n\nfunc Café() int { return 1 }\n",
 		},
 		{
-			name:   "malformed unclosed block comment",
-			symbol: "TargetFn",
-			src:    "package pkg\n\n/* unclosed comment\nfunc Other() { TargetFn() }\n",
+			name:   "multiline func receiver",
+			symbol: "Start",
+			src:    "package pkg\n\nfunc (\n\ts *Server,\n) Start() error {\n\treturn nil\n}\n",
 		},
 		{
-			name:   "malformed unclosed interpreted string",
-			symbol: "TargetFn",
-			src:    "package pkg\n\nvar s = \"unclosed\nfunc Other() { TargetFn() }\n",
+			name:   "multiline func receiver with newline before method name",
+			symbol: "Start",
+			src:    "package pkg\n\nfunc (s *Server)\n\tStart() error {\n\treturn nil\n}\n",
 		},
 		{
-			name:   "malformed unclosed raw string",
+			name:   "semicolon-separated declarations",
 			symbol: "TargetFn",
-			src:    "package pkg\n\nvar s = `unclosed\nfunc Other() { TargetFn() }\n",
+			src:    "package pkg; var a = 1; func TargetFn() {}\n",
 		},
 		{
-			name:   "malformed unclosed rune literal",
+			name:   "inline block comment before symbol name",
 			symbol: "TargetFn",
-			src:    "package pkg\n\nvar r = 'a\nfunc Other() { TargetFn() }\n",
+			src:    "package pkg\n\nfunc /* inline */ TargetFn() {}\n",
 		},
 		{
-			name:   "malformed unbalanced opening brace",
-			symbol: "TargetFn",
-			src:    "package pkg\n\nfunc Broken() {\n\tTargetFn()\n",
+			name:   "single-line grouped decl",
+			symbol: "TargetVar",
+			src:    "package pkg\n\nvar (TargetVar = 1)\n",
 		},
 		{
-			name:   "malformed extra closing brace",
-			symbol: "TargetFn",
-			src:    "package pkg\n\nfunc Broken() {\n\tTargetFn()\n}}\n",
+			name:   "raw string closing on same line as declaration",
+			symbol: "TargetVar",
+			src:    "package pkg\n\nvar s = `hello\n\"`; var x = \"a\"; var TargetVar = 1\n",
 		},
 		{
-			name:   "malformed unclosed paren",
+			name:   "decoy literal and declaration on same line",
+			symbol: "TargetVar",
+			src:    "package pkg\n\nvar a = \"TargetVar\"; var TargetVar = 1\n",
+		},
+		{
+			name:   "malformed unclosed block comment before candidate",
 			symbol: "TargetFn",
-			src:    "package pkg\n\nfunc Broken(a int {\n\tTargetFn()\n}\n",
+			src:    "package pkg\n\n/* unclosed comment\ntype S struct {\n\tTargetFn int\n}\n",
+		},
+		{
+			name:   "malformed unclosed interpreted string before candidate",
+			symbol: "TargetFn",
+			src:    "package pkg\n\nvar s = \"unclosed\ntype S struct {\n\tTargetFn int\n}\n",
+		},
+		{
+			name:   "malformed unclosed raw string before candidate",
+			symbol: "TargetFn",
+			src:    "package pkg\n\nvar s = `unclosed\ntype S struct {\n\tTargetFn int\n}\n",
+		},
+		{
+			name:   "malformed unclosed rune literal before candidate",
+			symbol: "TargetFn",
+			src:    "package pkg\n\nvar r = 'a\ntype S struct {\n\tTargetFn int\n}\n",
+		},
+		{
+			name:   "malformed extra closing brace before candidate",
+			symbol: "TargetFn",
+			src:    "package pkg\n\nfunc Broken() {}}\ntype S struct {\n\tTargetFn int\n}\n",
+		},
+		{
+			name:   "malformed extra closing paren before candidate",
+			symbol: "TargetFn",
+			src:    "package pkg\n\nvar x = (1))\ntype S struct {\n\tTargetFn int\n}\n",
 		},
 	}
 
@@ -674,16 +704,16 @@ func TestMayDeclareGoSymbol_UTF8AndUnclosedEdgeCases(t *testing.T) {
 			want:   false,
 		},
 		{
-			name:   "unclosed block comment at EOF",
+			name:   "unclosed block comment at EOF after last candidate",
 			symbol: "TargetFn",
 			src:    []byte("package pkg\n\nfunc Caller() { TargetFn() }\n/*"),
-			want:   true,
+			want:   false,
 		},
 		{
-			name:   "malformed slash-star-slash at EOF",
+			name:   "malformed slash-star-slash at EOF after last candidate",
 			symbol: "TargetFn",
 			src:    []byte("package pkg\n\nfunc Caller() { TargetFn() }\n/*/"),
-			want:   true,
+			want:   false,
 		},
 		{
 			name:   "empty block comment inside body",
@@ -698,10 +728,10 @@ func TestMayDeclareGoSymbol_UTF8AndUnclosedEdgeCases(t *testing.T) {
 			want:   false,
 		},
 		{
-			name:   "unclosed raw string at EOF",
+			name:   "unclosed raw string at EOF after last candidate",
 			symbol: "TargetFn",
 			src:    []byte("package pkg\n\nfunc Caller() { TargetFn() }\n`"),
-			want:   true,
+			want:   false,
 		},
 		{
 			name:   "raw string with braces and empty raw string inside body",
@@ -710,10 +740,34 @@ func TestMayDeclareGoSymbol_UTF8AndUnclosedEdgeCases(t *testing.T) {
 			want:   false,
 		},
 		{
-			name:   "unclosed quoted string with trailing backslash at EOF",
+			name:   "unclosed quoted string with trailing backslash at EOF after last candidate",
 			symbol: "TargetFn",
 			src:    []byte("package pkg\n\nfunc Caller() { TargetFn() }\nvar s = \"abc\\"),
-			want:   true,
+			want:   false,
+		},
+		{
+			name:   "unbalanced opening brace after last candidate",
+			symbol: "TargetFn",
+			src:    []byte("package pkg\n\nfunc Broken() {\n\tTargetFn()\n"),
+			want:   false,
+		},
+		{
+			name:   "extra closing brace after last candidate",
+			symbol: "TargetFn",
+			src:    []byte("package pkg\n\nfunc Broken() {\n\tTargetFn()\n}}\n"),
+			want:   false,
+		},
+		{
+			name:   "unclosed paren after last candidate",
+			symbol: "TargetFn",
+			src:    []byte("package pkg\n\nfunc Broken(a int {\n\tTargetFn()\n}\n"),
+			want:   false,
+		},
+		{
+			name:   "unclosed block comment after plausible struct field candidate",
+			symbol: "TargetFn",
+			src:    []byte("package pkg\n\ntype S struct {\n\tTargetFn int\n}\n/*"),
+			want:   false,
 		},
 		{
 			name:   "escaped quotes and division operator inside body",
@@ -874,6 +928,65 @@ func TestFindSymbol_GoPrefilterSkipsCallerAST(t *testing.T) {
 	if bm.AllocedBytesPerOp() > maxBytesPerOp {
 		t.Fatalf("fs.findSymbol allocated %d bytes/op across 60 decoy Go caller files (limit %d); prefilter may be bypassed", bm.AllocedBytesPerOp(), maxBytesPerOp)
 	}
+}
+
+func BenchmarkMayDeclareGoSymbol(b *testing.B) {
+	base := []byte("TargetSymbol")
+
+	b.Run("48KiB_DecoyCaller", func(b *testing.B) {
+		data := buildGoDecoyCallerFile(0, "TargetSymbol", 48*1024)
+		if mayDeclareGoSymbol(data, base) {
+			b.Fatalf("expected false on decoy caller file")
+		}
+		b.SetBytes(int64(len(data)))
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			mayDeclareGoSymbolSink = mayDeclareGoSymbol(data, base)
+		}
+	})
+
+	b.Run("48KiB_CallsOnly", func(b *testing.B) {
+		var sb strings.Builder
+		sb.WriteString("package callers\n\n")
+		for fnIdx := 0; sb.Len() < 48*1024; fnIdx++ {
+			fmt.Fprintf(&sb, "func DecoyCaller_%03d(n int) int {\n", fnIdx)
+			fmt.Fprintf(&sb, "\t// Call TargetSymbol inside body\n")
+			fmt.Fprintf(&sb, "\tmsg := \"calling TargetSymbol\"\n")
+			fmt.Fprintf(&sb, "\tacc := len(msg) + n\n")
+			fmt.Fprintf(&sb, "\tif acc > 0 {\n\t\tacc += TargetSymbol(acc)\n\t}\n")
+			fmt.Fprintf(&sb, "\treturn acc\n}\n\n")
+		}
+		data := []byte(sb.String())
+		if mayDeclareGoSymbol(data, base) {
+			b.Fatalf("expected false on calls-only decoy file")
+		}
+		b.SetBytes(int64(len(data)))
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			mayDeclareGoSymbolSink = mayDeclareGoSymbol(data, base)
+		}
+	})
+
+	b.Run("48KiB_LateStructField", func(b *testing.B) {
+		var sb strings.Builder
+		sb.WriteString("package callers\n\n")
+		for fnIdx := 0; sb.Len() < 48*1024; fnIdx++ {
+			fmt.Fprintf(&sb, "func DecoyCaller_%03d(n int) int {\n", fnIdx)
+			fmt.Fprintf(&sb, "\tacc := n + 1\n")
+			fmt.Fprintf(&sb, "\tif acc > 0 {\n\t\tacc += TargetSymbol(acc)\n\t}\n")
+			fmt.Fprintf(&sb, "\treturn acc\n}\n\n")
+		}
+		sb.WriteString("type LateStruct struct {\n\tTargetSymbol int\n}\n")
+		data := []byte(sb.String())
+		if mayDeclareGoSymbol(data, base) {
+			b.Fatalf("expected false on late-struct-field decoy file")
+		}
+		b.SetBytes(int64(len(data)))
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			mayDeclareGoSymbolSink = mayDeclareGoSymbol(data, base)
+		}
+	})
 }
 
 func BenchmarkFindSymbol_GoDecoys(b *testing.B) {
