@@ -581,13 +581,17 @@ func toJSValue(vm *goja.Runtime, v any) goja.Value {
 	case map[string]any:
 		obj := vm.NewObject()
 		for k, val := range x {
-			_ = obj.Set(k, toJSValue(vm, val))
+			if err := obj.DefineDataProperty(k, toJSValue(vm, val), goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE); err != nil {
+				panic(vm.NewGoError(err))
+			}
 		}
 		return obj
 	case map[string]string:
 		obj := vm.NewObject()
 		for k, val := range x {
-			_ = obj.Set(k, val)
+			if err := obj.DefineDataProperty(k, vm.ToValue(val), goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE); err != nil {
+				panic(vm.NewGoError(err))
+			}
 		}
 		return obj
 	case []any:

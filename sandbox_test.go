@@ -6739,6 +6739,89 @@ func TestToJSValueArrays(t *testing.T) {
 			v[4] === 7
 		`)
 	})
+
+	t.Run("map_any_proto_own_data_property_and_standard_methods", func(t *testing.T) {
+		vm := goja.New()
+		in := map[string]any{
+			"__proto__": map[string]any{"injected": 123},
+			"k":         "val",
+		}
+		runAssert(t, vm, toJSValue(vm, in), `
+			Object.getPrototypeOf(v) === Object.prototype &&
+			Object.prototype.hasOwnProperty.call(v, "__proto__") === true &&
+			v["__proto__"].injected === 123 &&
+			v.injected === undefined &&
+			v.hasOwnProperty("k") === true &&
+			v.k === "val" &&
+			v.toString() === "[object Object]" &&
+			Object.keys(v).sort().join(",") === "__proto__,k" &&
+			JSON.stringify(v).indexOf('"__proto__":{"injected":123}') !== -1 &&
+			(() => {
+				const d = Object.getOwnPropertyDescriptor(v, "__proto__");
+				return d && d.writable === true && d.configurable === true && d.enumerable === true;
+			})() &&
+			(() => {
+				v.k = "updated";
+				return v.k === "updated" && delete v.k && !v.hasOwnProperty("k");
+			})()
+		`)
+	})
+
+	t.Run("map_string_proto_and_throwing_setter", func(t *testing.T) {
+		vm := goja.New()
+		if _, err := vm.RunString(`
+			Object.defineProperty(Object.prototype, "secret", {
+				set() { throw new Error("setter boom"); },
+				configurable: true
+			});
+			Object.defineProperty(Object.prototype, "readonlyKey", {
+				get() { return "from-proto"; },
+				configurable: true
+			});
+		`); err != nil {
+			t.Fatalf("install prototype accessors: %v", err)
+		}
+		in := map[string]string{
+			"__proto__":   "raw-proto-value",
+			"secret":      "kept",
+			"readonlyKey": "own-value",
+		}
+		runAssert(t, vm, toJSValue(vm, in), `
+			Object.getPrototypeOf(v) === Object.prototype &&
+			Object.prototype.hasOwnProperty.call(v, "__proto__") === true &&
+			v["__proto__"] === "raw-proto-value" &&
+			Object.prototype.hasOwnProperty.call(v, "secret") === true &&
+			v.secret === "kept" &&
+			Object.prototype.hasOwnProperty.call(v, "readonlyKey") === true &&
+			v.readonlyKey === "own-value" &&
+			(() => {
+				const d = Object.getOwnPropertyDescriptor(v, "secret");
+				return d && d.writable === true && d.configurable === true && d.enumerable === true;
+			})()
+		`)
+	})
+
+	t.Run("map_any_bypasses_throwing_setter_on_object_prototype", func(t *testing.T) {
+		vm := goja.New()
+		if _, err := vm.RunString(`
+			Object.defineProperty(Object.prototype, "trap", {
+				set() { throw new Error("setter boom"); },
+				configurable: true
+			});
+		`); err != nil {
+			t.Fatalf("install prototype setter: %v", err)
+		}
+		in := map[string]any{
+			"trap":   "ok",
+			"nested": map[string]any{"trap": 99},
+		}
+		runAssert(t, vm, toJSValue(vm, in), `
+			Object.prototype.hasOwnProperty.call(v, "trap") === true &&
+			v.trap === "ok" &&
+			Object.prototype.hasOwnProperty.call(v.nested, "trap") === true &&
+			v.nested.trap === 99
+		`)
+	})
 }
 
 func BenchmarkToJSArrayWithProps_Strings2000(b *testing.B) {
@@ -7834,6 +7917,110 @@ JSON.stringify({
 	want := `{"isNull":true,"isUndef":false,"nestedNull":true,"badErrOk":true}`
 	if res.Result != want {
 		t.Fatalf("got %#v, want %s", res.Result, want)
+	}
+}
+
+func TestFSJSONProtoOwnProperty(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "proto.json"), []byte(`{"__proto__":{"injected":123},"ok":true}`), 0o644); err != nil {
+		t.Fatalf("write proto.json: %v", err)
+	}
+
+	res := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `
+var obj = fs.json("proto.json");
+JSON.stringify({
+  sameProto: Object.getPrototypeOf(obj) === Object.prototype,
+  ownProto: Object.prototype.hasOwnProperty.call(obj, "__proto__"),
+  injectedUndef: obj.injected === undefined,
+  nestedInjected: obj["__proto__"].injected,
+  ok: obj.ok,
+  hasOwnOk: obj.hasOwnProperty("ok"),
+  keys: Object.keys(obj).sort().join(",")
+});
+`,
+	})
+	if res.Error != "" {
+		t.Fatalf("fs.json() __proto__ test failed: %s", res.Error)
+	}
+	want := `{"sameProto":true,"ownProto":true,"injectedUndef":true,"nestedInjected":123,"ok":true,"hasOwnOk":true,"keys":"__proto__,ok"}`
+	if res.Result != want {
+		t.Fatalf("got %#v, want %s", res.Result, want)
+	}
+}
+
+func TestPersistentSessionPrototypeSetterDoesNotDropKeys(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "data.json"), []byte(`{"trap":"from-json","readonlyKey":"json-own","__proto__":{"p":1}}`), 0o644); err != nil {
+		t.Fatalf("write data.json: %v", err)
+	}
+	sessionID := fmt.Sprintf("proto-setter-session-%d", time.Now().UnixNano())
+
+	// Turn 1: install throwing setters and a read-only accessor on Object.prototype.
+	res1 := runCodeExec(ExecRequest{
+		Cwd:       dir,
+		SessionId: sessionID,
+		Code: `
+Object.defineProperty(Object.prototype, "trap", {
+  set() { throw new Error("trap setter boom"); },
+  configurable: true
+});
+Object.defineProperty(Object.prototype, "out.txt", {
+  set() { throw new Error("file setter boom"); },
+  configurable: true
+});
+Object.defineProperty(Object.prototype, "readonlyKey", {
+  get() { return "from-proto"; },
+  configurable: true
+});
+"turn1-ok";
+`,
+	})
+	if res1.Error != "" {
+		t.Fatalf("turn 1 failed: %s", res1.Error)
+	}
+
+	// Turn 2: pass vars, files, and read fs.json() in the same persistent session.
+	res2 := runCodeExec(ExecRequest{
+		Cwd:       dir,
+		SessionId: sessionID,
+		Vars: map[string]any{
+			"trap":        "var-kept",
+			"readonlyKey": "var-own",
+			"__proto__":   map[string]any{"injected": 42},
+		},
+		Files: map[string]string{
+			"out.txt": "hello-file",
+		},
+		Code: `
+var j = fs.json("data.json");
+JSON.stringify({
+  varTrap: vars.trap,
+  varTrapOwn: Object.prototype.hasOwnProperty.call(vars, "trap"),
+  varReadonly: vars.readonlyKey,
+  varSameProto: Object.getPrototypeOf(vars) === Object.prototype,
+  varOwnProto: Object.prototype.hasOwnProperty.call(vars, "__proto__"),
+  varInjectedUndef: vars.injected === undefined,
+  fileVal: files["out.txt"],
+  fileOwn: Object.prototype.hasOwnProperty.call(files, "out.txt"),
+  fileSameProto: Object.getPrototypeOf(files) === Object.prototype,
+  jsonTrap: j.trap,
+  jsonTrapOwn: Object.prototype.hasOwnProperty.call(j, "trap"),
+  jsonReadonly: j.readonlyKey,
+  jsonSameProto: Object.getPrototypeOf(j) === Object.prototype,
+  jsonOwnProto: Object.prototype.hasOwnProperty.call(j, "__proto__"),
+  jsonPUndef: j.p === undefined
+});
+`,
+	})
+	if res2.Error != "" {
+		t.Fatalf("turn 2 failed: %s", res2.Error)
+	}
+	want := `{"varTrap":"var-kept","varTrapOwn":true,"varReadonly":"var-own","varSameProto":true,"varOwnProto":true,"varInjectedUndef":true,"fileVal":"hello-file","fileOwn":true,"fileSameProto":true,"jsonTrap":"from-json","jsonTrapOwn":true,"jsonReadonly":"json-own","jsonSameProto":true,"jsonOwnProto":true,"jsonPUndef":true}`
+	if res2.Result != want {
+		t.Fatalf("got %#v, want %s", res2.Result, want)
 	}
 }
 
