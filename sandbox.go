@@ -58,7 +58,7 @@ type ExecRequest struct {
 	FallbackCwd    string            `json:"-"`
 	ConfiguredRoot string            `json:"-"`
 	DryRun         bool              `json:"dryRun"`
-	ReadOnly       bool              `json:"readOnly"`
+	ReadOnly       bool              `json:"-"`
 	Atomic         *bool             `json:"atomic"`
 	DiffMode       string            `json:"diffMode"`
 	AllowShell     *bool             `json:"allowShell"`

@@ -935,6 +935,113 @@ func TestDecodeRPCJobSinglePassAndFallbackEdgeCases(t *testing.T) {
 		}
 	})
 
+	t.Run("code_exec_ignores_read_only_true_on_single_pass_and_fallback", func(t *testing.T) {
+		argsJSON := fmt.Sprintf(
+			`{"cwd":%s,"readOnly":true,"code":"({ hasSh: typeof sh !== 'undefined', hasWrite: typeof fs.write !== 'undefined' })"}`,
+			mustJSON(tmp),
+		)
+
+		// Single-pass decode path (decodeRPCJob -> handleRPCJob).
+		line := []byte(fmt.Sprintf(
+			`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"code_exec","arguments":%s}}`,
+			argsJSON,
+		))
+		job, dispatch, err := decodeRPCJob(line)
+		if err != nil || !dispatch || !job.hasExecReq {
+			t.Fatalf("expected single-pass dispatch, got err=%v dispatch=%v hasExecReq=%v", err, dispatch, job.hasExecReq)
+		}
+		if job.execReq.ReadOnly {
+			t.Fatalf("expected single-pass decode to ignore readOnly=true on ExecRequest")
+		}
+		resp := handleRPCJob(job)
+		if resp == nil || resp.Error != nil {
+			t.Fatalf("unexpected RPC error on single-pass code_exec: %+v", resp)
+		}
+		resMap := resp.Result.(map[string]any)
+		if resMap["isError"] != false {
+			t.Fatalf("expected isError=false on single-pass code_exec, got %+v", resMap)
+		}
+		text := resMap["content"].([]map[string]any)[0]["text"].(string)
+		if !strings.Contains(text, `"hasSh":true`) || !strings.Contains(text, `"hasWrite":true`) {
+			t.Fatalf("expected read-write bindings on single-pass code_exec, got %s", text)
+		}
+
+		// Fallback decode path (handleCodeToolCall).
+		fbResp := handleCodeToolCall(json.RawMessage(`9`), json.RawMessage(argsJSON), false)
+		if fbResp == nil || fbResp.Error != nil {
+			t.Fatalf("unexpected RPC error on fallback code_exec: %+v", fbResp)
+		}
+		fbResMap := fbResp.Result.(map[string]any)
+		if fbResMap["isError"] != false {
+			t.Fatalf("expected isError=false on fallback code_exec, got %+v", fbResMap)
+		}
+		fbText := fbResMap["content"].([]map[string]any)[0]["text"].(string)
+		if !strings.Contains(fbText, `"hasSh":true`) || !strings.Contains(fbText, `"hasWrite":true`) {
+			t.Fatalf("expected read-write bindings on fallback code_exec, got %s", fbText)
+		}
+	})
+
+	t.Run("code_exec_with_read_only_true_isolated_from_code_read_session", func(t *testing.T) {
+		sid := fmt.Sprintf("ro-iso-%d", time.Now().UnixNano())
+		callTool := func(id int, toolName, args string) string {
+			t.Helper()
+			line := []byte(fmt.Sprintf(
+				`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":%s,"arguments":%s}}`,
+				id, mustJSON(toolName), args,
+			))
+			job, dispatch, err := decodeRPCJob(line)
+			if err != nil || !dispatch || !job.hasExecReq {
+				t.Fatalf("expected single-pass dispatch for %s, got err=%v dispatch=%v hasExecReq=%v", toolName, err, dispatch, job.hasExecReq)
+			}
+			resp := handleRPCJob(job)
+			if resp == nil || resp.Error != nil {
+				t.Fatalf("unexpected RPC error for %s: %+v", toolName, resp)
+			}
+			resMap := resp.Result.(map[string]any)
+			if resMap["isError"] != false {
+				t.Fatalf("expected isError=false for %s, got %+v", toolName, resMap)
+			}
+			return resMap["content"].([]map[string]any)[0]["text"].(string)
+		}
+
+		// 1. Seed a persistent global in the code_read (ro:) VM session.
+		callTool(10, "code_read", fmt.Sprintf(
+			`{"cwd":%s,"sessionId":%s,"code":"globalThis.__roSentinel = 'from-code-read'; globalThis.__roSentinel"}`,
+			mustJSON(tmp), mustJSON(sid),
+		))
+
+		// 2. Call code_exec with readOnly=true and the same sessionId; it must use the RW pool
+		// and must not see the code_read session global.
+		execText := callTool(11, "code_exec", fmt.Sprintf(
+			`{"cwd":%s,"sessionId":%s,"readOnly":true,"code":"globalThis.__rwSentinel = 'from-code-exec'; ({ roType: typeof globalThis.__roSentinel, rwVal: globalThis.__rwSentinel, hasWrite: typeof fs.write !== 'undefined', hasSh: typeof sh !== 'undefined' })"}`,
+			mustJSON(tmp), mustJSON(sid),
+		))
+		if !strings.Contains(execText, `"roType":"undefined"`) ||
+			!strings.Contains(execText, `"rwVal":"from-code-exec"`) ||
+			!strings.Contains(execText, `"hasWrite":true`) ||
+			!strings.Contains(execText, `"hasSh":true`) {
+			t.Fatalf("expected isolated read-write session for code_exec with readOnly=true, got %s", execText)
+		}
+
+		// 3. Resetting via code_exec with readOnly=true must reset only the RW session, not the ro: session.
+		resetText := callTool(12, "code_exec", fmt.Sprintf(
+			`{"cwd":%s,"sessionId":%s,"readOnly":true,"resetSession":true,"code":"({ rwType: typeof globalThis.__rwSentinel })"}`,
+			mustJSON(tmp), mustJSON(sid),
+		))
+		if !strings.Contains(resetText, `"rwType":"undefined"`) {
+			t.Fatalf("expected code_exec resetSession to reset RW session, got %s", resetText)
+		}
+
+		// 4. Verify the code_read (ro:) session global is still intact and never saw __rwSentinel.
+		readText := callTool(13, "code_read", fmt.Sprintf(
+			`{"cwd":%s,"sessionId":%s,"code":"({ roVal: globalThis.__roSentinel, rwType: typeof globalThis.__rwSentinel })"}`,
+			mustJSON(tmp), mustJSON(sid),
+		))
+		if !strings.Contains(readText, `"roVal":"from-code-read"`) || !strings.Contains(readText, `"rwType":"undefined"`) {
+			t.Fatalf("expected code_read session global to remain intact and isolated, got %s", readText)
+		}
+	})
+
 	t.Run("error_codes_and_fallback_classification", func(t *testing.T) {
 		cases := []struct {
 			name        string

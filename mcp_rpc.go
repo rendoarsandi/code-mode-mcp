@@ -277,9 +277,9 @@ func handleCodeToolCall(reqID json.RawMessage, rawArgs json.RawMessage, readOnly
 
 func handleDecodedCodeToolCall(reqID json.RawMessage, execReq ExecRequest, readOnly bool) *rpcResponse {
 	execReq.ConfiguredRoot = getConfiguredRoot()
+	execReq.ReadOnly = readOnly
 	if readOnly {
 		allowFalse := false
-		execReq.ReadOnly = true
 		execReq.DryRun = false
 		execReq.AllowShell = &allowFalse
 		execReq.FallbackCwd = getServerReadDefaultCwd()
