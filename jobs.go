@@ -24,6 +24,7 @@ import (
 const (
 	maxShellCallsPerExec    = 40
 	maxNetCallsPerExec      = 40
+	maxTmpFilesPerExec      = 256
 	maxReadBytesPerExec     = 64 << 20 // 64 MiB per invocation
 	maxWriteBytesPerExec    = 64 << 20 // 64 MiB per invocation
 	maxStatScanBytesPerExec = 64 << 20 // 64 MiB per invocation for fs.stat line counting
@@ -52,6 +53,7 @@ type execLedger struct {
 	mu             sync.Mutex
 	shellCalls     int
 	netCalls       int
+	tmpFiles       int
 	fileReadBytes  int64
 	fileWriteBytes int64
 	statScanBytes  int64
@@ -89,6 +91,27 @@ func (l *execLedger) checkNetQuota(n int) error {
 		return fmt.Errorf("net call quota exceeded (%d + %d > %d max per invocation)", l.netCalls, n, maxNetCallsPerExec)
 	}
 	l.netCalls += n
+	return nil
+}
+
+var errTmpFileQuotaExceeded = errors.New("temp file count quota exceeded")
+
+func (l *execLedger) checkTmpFileQuota(n int) error {
+	if n <= 0 {
+		return nil
+	}
+	if l == nil {
+		if n > maxTmpFilesPerExec {
+			return fmt.Errorf("%w (0 + %d > %d max per invocation)", errTmpFileQuotaExceeded, n, maxTmpFilesPerExec)
+		}
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if n > maxTmpFilesPerExec-l.tmpFiles {
+		return fmt.Errorf("%w (%d + %d > %d max per invocation)", errTmpFileQuotaExceeded, l.tmpFiles, n, maxTmpFilesPerExec)
+	}
+	l.tmpFiles += n
 	return nil
 }
 

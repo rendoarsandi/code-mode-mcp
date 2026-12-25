@@ -213,11 +213,25 @@ func shTmpFile(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 	if filepath.IsAbs(name) {
 		panic(vm.NewTypeError("sh.tmpFile: name must be a relative filename, not an absolute path"))
 	}
+	cleanName := filepath.Clean(name)
+	if cleanName == "." || cleanName == ".." || strings.HasPrefix(cleanName, ".."+string(filepath.Separator)) || filepath.IsAbs(cleanName) || filepath.VolumeName(cleanName) != "" {
+		panic(vm.NewGoError(fmt.Errorf("sh.tmpFile: filename %q escapes temp directory", name)))
+	}
+	writeLen := int64(len(content))
+	if writeLen > sb.ledger.remainingWriteBytes() {
+		panic(vm.NewGoError(writeQuotaExceededError()))
+	}
+	if err := sb.ledger.checkTmpFileQuota(1); err != nil {
+		panic(vm.NewGoError(err))
+	}
+	if err := sb.ledger.recordWriteBytes(writeLen); err != nil {
+		panic(vm.NewGoError(err))
+	}
 	dir, err := sb.ensureTmpDir()
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
-	target := filepath.Clean(filepath.Join(dir, name))
+	target := filepath.Clean(filepath.Join(dir, cleanName))
 	rel, err := filepath.Rel(dir, target)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || rel == "." {
 		panic(vm.NewGoError(fmt.Errorf("sh.tmpFile: filename %q escapes temp directory", name)))
