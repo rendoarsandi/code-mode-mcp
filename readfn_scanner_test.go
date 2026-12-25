@@ -1650,3 +1650,325 @@ func BenchmarkExtractSymbols_TS200Files_Scratch(b *testing.B) {
 	}
 }
 
+func TestExtractSymbolsFromBytesInto_ParityAcrossLanguagesAndEdges(t *testing.T) {
+	smaliSrc := strings.Join([]string{
+		".class public Lcom/example/Foo;",
+		".super Ljava/lang/Object;",
+		".method public constructor <init>()V",
+		"    invoke-direct {p0}, Ljava/lang/Object;-><init>()V",
+		"    return-void",
+		".end method",
+		".method private static helper(I)Ljava/lang/String; # trailing comment",
+		"    const-string v0, \"ok\"",
+		"    return-object v0",
+		".method public unclosedFollowup(II)I",
+		"    add-int v0, p1, p2",
+		"    return v0",
+	}, "\n")
+
+	rustSrc := strings.Join([]string{
+		"pub struct Engine {",
+		"    count: usize,",
+		"}",
+		"",
+		"impl Engine {",
+		"    pub fn new(count: usize) -> Self {",
+		"        Self { count }",
+		"    }",
+		"    pub async fn run(&self) -> usize {",
+		"        self.count",
+		"    }",
+		"}",
+		"",
+		"pub trait Runner {",
+		"    fn step(&mut self);",
+		"}",
+	}, "\n")
+
+	tsMultiline := strings.Join([]string{
+		"export class Service {",
+		"  async compute(",
+		"    a: number,",
+		"    b: number",
+		"  ): Promise<number> {",
+		"    const re = /foo\\{bar\\}/g;",
+		"    const tpl = `value ${a + b}`;",
+		"    return a + b;",
+		"  }",
+		"  nextLineBrace(",
+		"    x: string",
+		"  )",
+		"  {",
+		"    return x;",
+		"  }",
+		"  callOnly(",
+		"    y: string",
+		"  );",
+		"}",
+		"const arrowOne = (x: number) => x + 1;",
+		"export function unclosedAtEOF(z: number) {",
+		"  return z;",
+	}, "\n")
+
+	cases := []struct {
+		name string
+		rel  string
+		src  string
+	}{
+		{"ts_class", "src/service.ts", buildTSClassSource(12)},
+		{"ts_multiline_unclosed_no_nl", "src/multi.ts", tsMultiline},
+		{"ts_multiline_unclosed_with_nl", "src/multi.ts", tsMultiline + "\n"},
+		{"ts_crlf", "src/crlf.ts", strings.ReplaceAll(tsMultiline, "\n", "\r\n") + "\r\n"},
+		{"js_mjs", "src/mod.mjs", "export function alpha(a) {\n  return a;\n}\nconst beta = (x) => {\n  return x * 2;\n};\n"},
+		{"py_class", "pkg/proc.py", buildPyClassSource(20)},
+		{"pyi_stub_no_nl", "pkg/stub.pyi", "class Api:\n    def fetch(self, url: str) -> bytes:\n        ...\n\nasync def run() -> None:\n    pass"},
+		{"py_crlf", "pkg/crlf.py", "class C:\r\n    def m(self):\r\n        return 1\r\n"},
+		{"rust", "src/lib.rs", rustSrc},
+		{"smali_no_nl", "app/Foo.smali", smaliSrc},
+		{"smali_with_nl", "app/Foo.smali", smaliSrc + "\n"},
+		{"go_valid", "pkg/p.go", "package p\n\ntype S struct{}\n\nfunc (s *S) Run() {\n\t_ = 1\n}\n"},
+		{"go_malformed_fallback", "pkg/bad.go", "package p\nfunc Good() {\n\treturn\n}\nfunc Broken( {\n"},
+		{"empty_ts", "src/empty.ts", ""},
+		{"empty_py", "pkg/empty.py", ""},
+		{"empty_smali", "app/empty.smali", ""},
+		{"single_nl_ts", "src/nl.ts", "\n"},
+		{"unsupported_json", "data/config.json", `{"a": 1}`},
+	}
+
+	var scratch []symbolInfo
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := strings.Split(tc.src, "\n")
+			want := extractSymbolsWithText(tc.rel, tc.src, lines)
+			got := extractSymbolsFromBytesInto(tc.rel, []byte(tc.src), nil)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("extractSymbolsFromBytesInto(%s) mismatch:\ngot:  %+v\nwant: %+v", tc.rel, got, want)
+			}
+			scratch = extractSymbolsFromBytesInto(tc.rel, []byte(tc.src), scratch)
+			if len(scratch) != len(want) || (len(want) > 0 && !reflect.DeepEqual(scratch, want)) {
+				t.Fatalf("extractSymbolsFromBytesInto(%s, scratch) mismatch:\ngot:  %+v\nwant: %+v", tc.rel, scratch, want)
+			}
+			clear(scratch)
+		})
+	}
+}
+
+func TestExtractSymbolsFromBytesInto_ZeroAllocsSteadyState(t *testing.T) {
+	tsData := []byte(buildTSClassSource(60))
+	pyData := []byte(buildPyClassSource(120))
+	var smaliSB strings.Builder
+	for i := range 60 {
+		fmt.Fprintf(&smaliSB, ".method public static fn%03d(I)I\n    return p0\n.end method\n\n", i)
+	}
+	smaliData := []byte(smaliSB.String())
+
+	cases := []struct {
+		name string
+		rel  string
+		data []byte
+	}{
+		{"ts", "src/service.ts", tsData},
+		{"py", "pkg/processor.py", pyData},
+		{"smali", "app/Service.smali", smaliData},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scratch := make([]symbolInfo, 0, 512)
+			// Warm up once to verify non-empty extraction.
+			scratch = extractSymbolsFromBytesInto(tc.rel, tc.data, scratch)
+			if len(scratch) == 0 {
+				t.Fatalf("expected non-empty symbols for %s", tc.rel)
+			}
+			clear(scratch)
+			allocs := testing.AllocsPerRun(50, func() {
+				scratch = extractSymbolsFromBytesInto(tc.rel, tc.data, scratch)
+				clear(scratch)
+			})
+			if allocs != 0 {
+				t.Fatalf("extractSymbolsFromBytesInto(%s) allocated %.1f times/run, want 0", tc.rel, allocs)
+			}
+		})
+	}
+}
+
+func TestByteSymbolHelpers_DoNotAliasMutableBuffers(t *testing.T) {
+	// Direct readfn.go byte helpers must clone Name, Receiver, Signature, Suggestions, and Text.
+	tsBuf := []byte("export class Alpha {\n  computeTotal(x: number) {\n    return x + 1;\n  }\n}\n")
+	fnRes := extractFunctionBytes("src/a.ts", tsBuf, "computeTotal", 50)
+	atRes := extractFunctionAtBytes("src/a.ts", tsBuf, 3, 50)
+	missRes := extractFunctionBytes("src/a.ts", tsBuf, "computeTotl", 50)
+	batchRes := extractFunctionsBatchBytes("src/a.ts", tsBuf, []string{"Alpha", "computeTotal"}, 50)
+
+	smaliBuf := []byte(".method public calcSum(II)I\n    add-int v0, p1, p2\n    return v0\n.end method\n")
+	smaliRes := extractFunctionBytes("app/A.smali", smaliBuf, "calcSum", 50)
+
+	goBuf := []byte("package p\n\ntype Svc struct{}\n\nfunc (s *Svc) Handle() int {\n\treturn 42\n}\n")
+	goRes := extractFunctionBytes("pkg/p.go", goBuf, "Handle", 50)
+
+	// Overwrite every source buffer with 'X' to prove no returned string aliases them.
+	for i := range tsBuf {
+		tsBuf[i] = 'X'
+	}
+	for i := range smaliBuf {
+		smaliBuf[i] = 'X'
+	}
+	for i := range goBuf {
+		goBuf[i] = 'X'
+	}
+
+	if !fnRes.Found || fnRes.Symbol != "computeTotal" || !strings.Contains(fnRes.Text, "computeTotal") {
+		t.Fatalf("extractFunctionBytes aliased source buffer: %+v", fnRes)
+	}
+	if !atRes.Found || atRes.Symbol != "computeTotal" || !strings.Contains(atRes.Text, "return x + 1;") {
+		t.Fatalf("extractFunctionAtBytes aliased source buffer: %+v", atRes)
+	}
+	if missRes.Found || len(missRes.Suggestions) == 0 || missRes.Suggestions[0] != "computeTotal" {
+		t.Fatalf("extractFunctionBytes suggestions aliased source buffer: %+v", missRes)
+	}
+	if len(batchRes) != 2 || batchRes[0].Symbol != "Alpha" || batchRes[1].Symbol != "computeTotal" {
+		t.Fatalf("extractFunctionsBatchBytes aliased source buffer: %+v", batchRes)
+	}
+	if !smaliRes.Found || smaliRes.Symbol != "calcSum" || smaliRes.Signature != "(II)I" {
+		t.Fatalf("extractFunctionBytes(smali) aliased source buffer: %+v", smaliRes)
+	}
+	if !goRes.Found || goRes.Symbol != "Handle" || goRes.Receiver != "*Svc" {
+		t.Fatalf("extractFunctionBytes(go) aliased source buffer: %+v", goRes)
+	}
+
+	// End-to-end sandbox mutation check: staged file edited after fs.symbols / fs.readFn / fs.readFnAt / fs.findSymbol / fs.grepFn / fs.callers.
+	dir := t.TempDir()
+	mustWriteFile(t, filepath.Join(dir, "svc.ts"), "export function targetFn(x: number) {\n  return x + 1;\n}\nexport function callerFn() {\n  return targetFn(5);\n}\n")
+	res := execNoShell(dir, `
+		const syms = fs.symbols("svc.ts");
+		const found = fs.findSymbol("targetFn", { includeText: true });
+		const gfn = fs.grepFn("return x", "**/*.ts");
+		const callers = fs.callers("targetFn", "**/*.ts");
+		const rfn = fs.readFn("svc.ts", "targetFn");
+		const rfnAt = fs.readFnAt("svc.ts", 2);
+		fs.write("svc.ts", "export function overwritten() { return 0; }\n");
+		console.log(JSON.stringify({
+			sym0: syms[0].name,
+			found0: found[0].name,
+			foundText: found[0].text.includes("targetFn"),
+			gfn0: gfn[0].symbol,
+			caller0: callers[0].caller,
+			rfnSym: rfn.symbol,
+			rfnAtSym: rfnAt.symbol,
+		}));
+	`)
+	if res.Error != "" {
+		t.Fatalf("sandbox test failed: %s", res.Error)
+	}
+	wantSub := `"sym0":"targetFn","found0":"targetFn","foundText":true,"gfn0":"targetFn","caller0":"callerFn","rfnSym":"targetFn","rfnAtSym":"targetFn"`
+	if !strings.Contains(res.Stdout, wantSub) {
+		t.Fatalf("unexpected sandbox output:\ngot:  %s\nwant substring: %s", res.Stdout, wantSub)
+	}
+}
+
+func build48KiBSource(lang string) []byte {
+	var sb strings.Builder
+	switch lang {
+	case "go":
+		sb.WriteString("package benchpkg\n\n")
+		for i := 0; sb.Len() < 48*1024; i++ {
+			fmt.Fprintf(&sb, "func ProcessItem%03d(a, b int) int {\n\tx := a + b + %d\n\tif x > 100 {\n\t\treturn targetHelper(x)\n\t}\n\treturn x * 2\n}\n\n", i, i)
+		}
+	case "ts":
+		sb.WriteString("export class BenchmarkService {\n")
+		for i := 0; sb.Len() < 48*1024; i++ {
+			fmt.Fprintf(&sb, "  processItem%03d(a: number, b: number): number {\n    const x = a + b + %d;\n    if (x > 100) {\n      return targetHelper(x);\n    }\n    return x * 2;\n  }\n\n", i, i)
+		}
+		sb.WriteString("}\n")
+	case "py":
+		sb.WriteString("class BenchmarkService:\n")
+		for i := 0; sb.Len() < 48*1024; i++ {
+			fmt.Fprintf(&sb, "    def process_item_%03d(self, a: int, b: int) -> int:\n        x = a + b + %d\n        if x > 100:\n            return target_helper(x)\n        return x * 2\n\n", i, i)
+		}
+	}
+	return []byte(sb.String())
+}
+
+func BenchmarkExtractSymbolsFromBytes_48KiB(b *testing.B) {
+	cases := []struct {
+		name string
+		rel  string
+		data []byte
+	}{
+		{"Go", "bench.go", build48KiBSource("go")},
+		{"TS", "bench.ts", build48KiBSource("ts")},
+		{"Py", "bench.py", build48KiBSource("py")},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			var scratch []symbolInfo
+			scratch = extractSymbolsFromBytesInto(tc.rel, tc.data, scratch)
+			clear(scratch)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				scratch = extractSymbolsFromBytesInto(tc.rel, tc.data, scratch)
+				clear(scratch)
+			}
+		})
+	}
+}
+
+func BenchmarkEndToEnd_20x48KiB_ReadSmartAndCallers(b *testing.B) {
+	for _, lang := range []struct {
+		name string
+		ext  string
+		call string
+	}{
+		{"Go", ".go", "targetHelper"},
+		{"TS", ".ts", "targetHelper"},
+	} {
+		dir := b.TempDir()
+		src := build48KiBSource(strings.ToLower(lang.name))
+		paths := make([]string, 20)
+		for i := range 20 {
+			rel := fmt.Sprintf("file_%02d%s", i, lang.ext)
+			paths[i] = rel
+			mustWriteBytes(b, filepath.Join(dir, rel), src)
+		}
+
+		b.Run("ReadSmart_"+lang.name, func(b *testing.B) {
+			realRoot, err := filepath.EvalSymlinks(dir)
+			if err != nil {
+				realRoot = dir
+			}
+			sb := &sandbox{
+				root:            dir,
+				realRoot:        realRoot,
+				originals:       make(map[string]origFileSnap),
+				absByRel:        make(map[string]string),
+				committedOnDisk: make(map[string]bool),
+				staged:          make(map[string][]byte),
+			}
+			opts := normalizeReadSmartOptions(readSmartOptions{MaxBytes: 12000, Symbols: true})
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				sb.ledger = newExecLedger()
+				out, err := sb.readSmartFiles(paths, opts)
+				if err != nil || len(out) == 0 {
+					b.Fatalf("readSmartFiles failed: err=%v len=%d", err, len(out))
+				}
+			}
+		})
+
+		b.Run("Callers_"+lang.name, func(b *testing.B) {
+			code := fmt.Sprintf(`fs.callers(%q, "**/*%s");`, lang.call, lang.ext)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				res := execNoShell(dir, code)
+				if res.Error != "" {
+					b.Fatalf("callers failed: %s", res.Error)
+				}
+			}
+		})
+	}
+}
+
+

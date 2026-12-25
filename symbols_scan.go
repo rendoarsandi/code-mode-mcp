@@ -4,9 +4,17 @@ import (
 	"bytes"
 	"path/filepath"
 	"strings"
-	"unicode"
-	"unicode/utf8"
+	"unsafe"
 )
+
+// stringToReadOnlyBytes returns a zero-copy read-only byte slice view over s.
+// Callers must never mutate the returned slice.
+func stringToReadOnlyBytes(s string) []byte {
+	if len(s) == 0 {
+		return nil
+	}
+	return unsafe.Slice(unsafe.StringData(s), len(s))
+}
 
 type symbolInfo struct {
 	Name      string `json:"name"`
@@ -120,12 +128,24 @@ func extractBraceSymbolsInto(ext string, lines []string, dst []symbolInfo) []sym
 		}
 		return nil
 	}
+	var ring lineScanRing
+	ring.init(lines, ext == ".go", isJSOrTSExt(ext))
+	return extractBraceSymbolsFromRing(ext, &ring, symbolSliceCapHint(len(lines), 16), dst)
+}
+
+// extractBraceSymbolsFromBytesInto scans brace-delimited symbols directly over
+// raw file bytes without copying string(data) or splitting lines. Returned
+// symbol strings may alias data.
+func extractBraceSymbolsFromBytesInto(ext string, data []byte, dst []symbolInfo) []symbolInfo {
+	var ring lineScanRing
+	ring.initBytes(data, ext == ".go", isJSOrTSExt(ext))
+	return extractBraceSymbolsFromRing(ext, &ring, symbolSliceCapHint(len(data)/40+1, 16), dst)
+}
+
+func extractBraceSymbolsFromRing(ext string, ring *lineScanRing, capHint int, dst []symbolInfo) []symbolInfo {
 	isJS := isJSOrTSExt(ext)
 	isGo := ext == ".go"
 	isRS := ext == ".rs"
-
-	var ring lineScanRing
-	ring.init(lines, isGo, isJS)
 
 	var out []symbolInfo
 	if cap(dst) > 0 {
@@ -138,10 +158,17 @@ func extractBraceSymbolsInto(ext string, lines []string, dst []symbolInfo) []sym
 
 	cumBrace := 0
 	cumParen := 0
+	lineCount := 0
 
-	for i, line := range lines {
+	for i := 0; ; i++ {
+		var line string
 		var sc lineScan
 		if i == ring.scanned {
+			var ok bool
+			line, ok = ring.nextRawLine()
+			if !ok {
+				break
+			}
 			atCode := !ring.st.inBlockComment && !ring.st.inBacktick
 			opened, delta, pDelta := ring.st.scanLine(line)
 			ring.scanned = i + 1
@@ -152,8 +179,14 @@ func extractBraceSymbolsInto(ext string, lines []string, dst []symbolInfo) []sym
 				parenDelta: pDelta,
 			}
 		} else {
-			sc = ring.at(i)
+			ent, ok := ring.entryAt(i)
+			if !ok {
+				break
+			}
+			line = ent.line
+			sc = ent.scan
 		}
+		lineCount = i + 1
 		prevBrace := cumBrace
 		prevParen := cumParen
 		cumBrace += sc.delta
@@ -178,12 +211,12 @@ func extractBraceSymbolsInto(ext string, lines []string, dst []symbolInfo) []sym
 		if !ok {
 			continue
 		}
-		if isMultiline && !looksLikeMultilineMethod(lines, &ring, i, sc) {
+		if isMultiline && !looksLikeMultilineMethod(ring, i, line, sc) {
 			continue
 		}
 
 		if out == nil {
-			out = make([]symbolInfo, 0, symbolSliceCapHint(len(lines), 16))
+			out = make([]symbolInfo, 0, capHint)
 		}
 		symIdx := len(out)
 		out = append(out, symbolInfo{
@@ -215,7 +248,7 @@ func extractBraceSymbolsInto(ext string, lines []string, dst []symbolInfo) []sym
 	}
 
 	// Any symbol still open at EOF ends on the last line of the file.
-	eofLine := len(lines)
+	eofLine := lineCount
 	for _, open := range braceStack {
 		out[open.symIdx].EndLine = eofLine
 	}
@@ -279,13 +312,12 @@ func extractSymbolsFromLinesNonASTInto(rel, ext string, lines []string, dst []sy
 	return extractBraceSymbolsInto(ext, lines, dst)
 }
 
-// extractSymbols returns all top-level and nested symbol declarations with 1-based line ranges,
-// skipping matches inside multi-line block comments and template/raw strings.
-func extractSymbols(rel, text string) []symbolInfo {
-	return extractSymbolsInto(rel, text, nil)
-}
-
-func extractSymbolsInto(rel, text string, dst []symbolInfo) []symbolInfo {
+// extractSymbolsFromBytesInto extracts symbol declarations directly from raw
+// file bytes across Go, Python, Smali, and brace-delimited languages without
+// copying string(data) or splitting lines. Returned Name/Receiver/Signature
+// strings may alias data; callers must clone retained fields with strings.Clone
+// whenever symbols outlive a pooled or mutable byte buffer.
+func extractSymbolsFromBytesInto(rel string, data []byte, dst []symbolInfo) []symbolInfo {
 	if !supportsSymbolExtraction(rel) {
 		if cap(dst) > 0 {
 			return dst[:0]
@@ -293,11 +325,29 @@ func extractSymbolsInto(rel, text string, dst []symbolInfo) []symbolInfo {
 		return nil
 	}
 	ext := strings.ToLower(filepath.Ext(rel))
-	if syms, ok := tryExtractGoSymbolsInto(rel, ext, text, nil, dst); ok {
-		return syms
+	if ext == ".go" {
+		if syms, ok := extractGoSymbolsFromBytesInto(rel, data, dst); ok {
+			return syms
+		}
+		return extractBraceSymbolsFromBytesInto(".go", data, dst)
 	}
-	lines := strings.Split(text, "\n")
-	return extractSymbolsFromLinesNonASTInto(rel, ext, lines, dst)
+	if ext == ".smali" {
+		return extractSmaliSymbolsFromBytesInto(data, dst)
+	}
+	if ext == ".py" || ext == ".pyi" {
+		return extractPythonSymbolsFromBytesInto(data, dst)
+	}
+	return extractBraceSymbolsFromBytesInto(ext, data, dst)
+}
+
+// extractSymbols returns all top-level and nested symbol declarations with 1-based line ranges,
+// skipping matches inside multi-line block comments and template/raw strings.
+func extractSymbols(rel, text string) []symbolInfo {
+	return extractSymbolsInto(rel, text, nil)
+}
+
+func extractSymbolsInto(rel, text string, dst []symbolInfo) []symbolInfo {
+	return extractSymbolsFromBytesInto(rel, stringToReadOnlyBytes(text), dst)
 }
 
 func extractSymbolsWithText(rel, text string, lines []string) []symbolInfo {
@@ -323,30 +373,10 @@ func matchSmaliDeclLine(line, baseName string) bool {
 	if hash := strings.IndexByte(decl, '#'); hash >= 0 {
 		decl = strings.TrimSpace(decl[:hash])
 	}
-	// Extract the last whitespace-delimited token (equivalent to
-	// fields := strings.Fields(decl); len(fields) >= 2; tok := fields[len(fields)-1])
-	// without allocating a []string slice.
-	end := len(decl)
-	i := end
-	for i > 0 {
-		b := decl[i-1]
-		if b < utf8.RuneSelf {
-			if b == ' ' || b == '\t' || b == '\n' || b == '\v' || b == '\f' || b == '\r' {
-				break
-			}
-			i--
-			continue
-		}
-		r, size := utf8.DecodeLastRuneInString(decl[:i])
-		if unicode.IsSpace(r) {
-			break
-		}
-		i -= size
-	}
-	if i == 0 || i == end {
+	tok, ok := smaliMethodToken(decl)
+	if !ok {
 		return false
 	}
-	tok := decl[i:end]
 	if tok == baseName {
 		return true
 	}
