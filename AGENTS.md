@@ -1,10 +1,10 @@
 # code-mode-mcp — Agent Instructions
 
 ## Full Code Mode Policy
-- **Default to `code_read({ code, cwd?, maxOutputBytes?, timeoutMs?, outputId?, outputOffset? })`** for all text-file reading, repo discovery/audits, cross-file search (`fs.grep`, `fs.grepMany`, `fs.grepFn`, `fs.findSymbol`, `fs.callers`), large files (`fs.readSmart`, `fs.symbols`, `fs.readFn`, `fs.readFnAt`), read-only `git.*`, and `zip.*`:
+- **Default to `code_read({ code?, vars?, cwd?, sessionId?, resetSession?, maxOutputBytes?, timeoutMs?, outputId?, outputOffset? })`** for all text-file reading, repo discovery/audits, cross-file search (`fs.grep`, `fs.grepMany`, `fs.grepFn`, `fs.findSymbol`, `fs.callers`), large files (`fs.readSmart`, `fs.symbols`, `fs.readFn`, `fs.readFnAt`), read-only `git.*`, and `zip.*`:
   - Batch discovery and reads aggressively into **1–2 `code_read` scripts** — never issue sequential 1-file-per-turn `code_read` calls (each extra LLM step re-reads cached prompt context).
   - Pass `cwd` on the first call (`cwd` is sticky per `sessionId` and across calls afterward). Use `fs.readMany` for `<=8KB` or JS-side filtering, and split `>8KB` full reads into parallel `code_read` calls in the same turn (paginate truncated outputs via `{ outputId, outputOffset }` only when needed).
-- **Default to `code_exec({ code, cwd?, dryRun?, atomic?, diffMode?, allowShell?, maxOutputBytes?, timeoutMs? })`** for all text-file edits and file creation (`fs.edit`, `fs.replaceAll`, `fs.editLines`, `fs.write`):
+- **Default to `code_exec({ code?, vars?, files?, cwd?, sessionId?, resetSession?, dryRun?, atomic?, diffMode?, allowShell?, maxOutputBytes?, timeoutMs?, outputId?, outputOffset? })`** for all text-file edits and file creation (`fs.edit`, `fs.replaceAll`, `fs.editLines`, `fs.write`):
   - Batch related edits across files into a **single atomic `code_exec` call** with `diffMode: "stat"` (or `"none"`) to minimize LLM turns and avoid context bloat.
   - Avoid JS escaping retries by using `fs.editLines(path, start, end, replacement, { expectStart, expectEnd })` or array `.join("\n")` when editing blocks with backticks or nested quotes, and use `dryRun: true` before risky bulk refactors.
 - **Native tools only where Code Mode is not suitable:**

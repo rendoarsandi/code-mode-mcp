@@ -45,7 +45,7 @@ Globals:
   console.debug(...) / console.{tail,buffer,dropped,clear}() -> 500-line scratch ring buffer (not printed)
   preview(val, maxChars?) / out.{used,limit,remaining,truncated}()
   session.{id,persistent,evalCount,vars,info}() -> active REPL session & bound global names/types
-  vars -> raw string map; files -> {relPath:content} map (code_exec, auto-staged)
+  vars -> JSON value map; files -> {relPath:content} map (code_exec, auto-staged)
 
 fs (jailed to cwd):
   glob(pat?, opts?) -> string[] (.truncated; opts:{maxFiles,ignore})
