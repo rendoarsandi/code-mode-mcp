@@ -788,6 +788,9 @@ func renderInlineResult(v any) string {
 	if m, ok := v.(map[string]any); ok && shouldRenderMultilineMap(m) {
 		return renderMultilineMapFull(m)
 	}
+	if items, ok := extractMultilineSliceItems(v); ok {
+		return renderMultilineSliceFull(items)
+	}
 	return marshalCompactNoEscape(v)
 }
 
@@ -966,7 +969,7 @@ func renderExecInlineResultBudgeted(res ExecResult, stdoutBlockLen, tailReserved
 	if res.resultOutputId != "" {
 		hintSuffix = formatOutputContinuationHintSuffix(res)
 	}
-	if m, ok := res.Result.(map[string]any); ok && len(m) >= 2 {
+	if m, ok := res.Result.(map[string]any); ok && len(m) >= 1 {
 		compactFooterLen := compactedResultFooterMaxLen(res.resultOutputId, origLen, len(m), hintSuffix)
 		compactBudget := avail - inlinePrefixSuffixLen - compactFooterLen
 		var compacted string
@@ -983,6 +986,27 @@ func renderExecInlineResultBudgeted(res ExecResult, stdoutBlockLen, tailReserved
 			b.WriteString(compacted)
 			b.WriteByte('\n')
 			writeCompactedResultFooter(&b, res.resultOutputId, len(compacted), origLen, len(m), hintSuffix)
+			return b.String()
+		}
+	} else if rv, ok := isCompactableSlice(res.Result); ok {
+		totalItems := rv.Len()
+		compactFooterLen := compactedSliceFooterMaxLen(res.resultOutputId, origLen, totalItems, hintSuffix)
+		compactBudget := avail - inlinePrefixSuffixLen - compactFooterLen
+		var compacted string
+		var shownItems int
+		var okCompact bool
+		if items, isML := extractMultilineSliceItems(res.Result); isML {
+			compacted, shownItems, okCompact = compactMultilineSliceForBudget(items, compactBudget)
+		} else {
+			compacted, shownItems, okCompact = compactTopLevelJSONSliceForBudget(rv, compactBudget)
+		}
+		if okCompact {
+			var b strings.Builder
+			b.Grow(inlinePrefixSuffixLen + len(compacted) + compactFooterLen)
+			b.WriteString("=> ")
+			b.WriteString(compacted)
+			b.WriteByte('\n')
+			writeCompactedSliceFooter(&b, res.resultOutputId, len(compacted), origLen, shownItems, totalItems, hintSuffix)
 			return b.String()
 		}
 	}

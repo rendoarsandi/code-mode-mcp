@@ -717,19 +717,26 @@ func TestHeadTailTruncationOutputCursorOutBudgetAndResultBound(t *testing.T) {
 		t.Fatalf("paged return value mismatch: got len=%d want len=%d", len(gotFull), len(wantFull))
 	}
 
-	// 5. Returning a huge object/array also caches compact JSON for lossless paging
+	// 5. Returning a huge single-key object compacts cleanly and caches full JSON for lossless paging from offset 0
 	resObj := runCodeExec(ExecRequest{
 		Cwd:        tmp,
 		MaxOutByte: 1200,
 		Code:       `var arr = []; for (var i = 0; i < 120; i++) arr.push({ i: i, v: "item_" + i }); ({ items: arr });`,
 	})
 	objFmt := formatExecResult(resObj)
-	if resObj.resultOutputId == "" || !strings.Contains(objFmt, `outputId: "`+resObj.resultOutputId+`"`) || len(objFmt) > 1200 {
-		t.Fatalf("expected bounded paginated JSON return value, got len=%d id=%q:\n%s", len(objFmt), resObj.resultOutputId, objFmt)
+	if resObj.resultOutputId == "" || !strings.Contains(objFmt, `outputId: "`+resObj.resultOutputId+`"`) || !strings.Contains(objFmt, "outputOffset: 0") || len(objFmt) > 1200 {
+		t.Fatalf("expected bounded compacted JSON return value with outputOffset: 0, got len=%d id=%q:\n%s", len(objFmt), resObj.resultOutputId, objFmt)
 	}
 	firstObjLine, _, _ := strings.Cut(objFmt, "\n")
-	gotJSON := strings.TrimPrefix(firstObjLine, "=> ")
-	off := len(gotJSON)
+	var compactedObj map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(firstObjLine, "=> ")), &compactedObj); err != nil {
+		t.Fatalf("expected compacted single-key object to be valid JSON: %v\n%s", err, firstObjLine)
+	}
+	if _, ok := compactedObj["items"]; !ok {
+		t.Fatalf("expected compacted single-key object to preserve 'items' key, got: %#v", compactedObj)
+	}
+	gotJSON := ""
+	off := 0
 	for {
 		page := runCodeExec(ExecRequest{
 			Cwd:          tmp,
@@ -739,7 +746,7 @@ func TestHeadTailTruncationOutputCursorOutBudgetAndResultBound(t *testing.T) {
 			MaxOutByte:   1200,
 		})
 		if page.Error != "" {
-			t.Fatalf("paging truncated JSON return value at offset %d failed: %s", off, page.Error)
+			t.Fatalf("paging cached JSON return value at offset %d failed: %s", off, page.Error)
 		}
 		gotJSON += page.Stdout
 		if !page.Truncated {
