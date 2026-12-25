@@ -345,6 +345,7 @@ func fsFindSymbol(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Va
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
+	checkSwappedGrepArgs(vm, sb, opts, entries, query, "fs.findSymbol", sig)
 
 	perFile := make([][]symHit, len(entries))
 	if _, err := sb.scanEntriesParallelWithSymbols(entries, opts.maxCount, func(idx int, rel string, data []byte, symScratch []symbolInfo) (int, []symbolInfo) {
@@ -416,6 +417,7 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
+	checkSwappedGrepArgs(vm, sb, opts, entries, rawSym, "fs.callers", sig)
 
 	type callerKey struct {
 		caller    string
