@@ -48,7 +48,7 @@ Globals:
   vars -> JSON value map; files -> [{path,content}] array (or {relPath:content} map) (code_exec, auto-staged; use for Go/backtick raw text)
 
 fs (jailed to cwd):
-  glob(pat?, opts?) -> string[] (.truncated; opts:{maxFiles,ignore})
+  glob(patOrDir?, opts?) -> string[] (.truncated; opts:{maxFiles/max/limit,ignore}) | list(dir?, opts?) -> immediate entries (.truncated; trailing / on dirs; opts:{recursive?,maxFiles/max/limit?,ignore?})
   exists(p) -> boolean | stat(p) -> {exists,path,isDir,size,lines?}
   read(p, s?, e?) / readLines(p, s?, e?) -> string (1-based inclusive; readLines numbered, whole file if s/e omitted)
   readMany(paths, opts?) -> [{path,exists,size?,lines?,startLine?,endLine?,text?,truncated?,error?}] (parallel; path or {path,startLine?,endLine?,numbered?}; opts:{numbered?,startLine?,endLine?,maxBytesPerFile?,optional?})
@@ -75,7 +75,7 @@ Flags & Guardrails:
   -cwd / CODE_MODE_CWD | -workers / CODE_MODE_WORKERS (default 8) | -default-session / CODE_MODE_DEFAULT_SESSION | -audit-log / CODE_MODE_AUDIT_LOG | -allow-fetch / CODE_MODE_ALLOW_FETCH | -fetch-allow-hosts / CODE_MODE_FETCH_ALLOW_HOSTS
   Sticky cwd; atomic:true default; dryRun disables shell; diffMode: auto|stat|compact|full|none; strict opts validation (unknown option keys throw TypeError listing valid keys); max 40 shell / 40 net / 64MiB read / 64MiB stat scan / 8 jobs; timeout 15s read/90s exec (max 300s).`
 
-const serverInstructions = "Goja ES6 (no top-level await/import; always use fs.*; use fs.glob, not fs.list). Multi-pattern: fs.grepMany. Stay <=9600B/call: return objects (no JSON.stringify null,2), fs.readLines(p) (no manual numbering), fs.readMany <=8KB, parallel code_read >8KB. Pass Go/backtick/multiline files via files:[{path,content}] or vars + fs.write (never JS template literals/String.raw). Batch edits+gofmt+tests in 1 code_exec (diffMode:'stat'; fs.replaceAll for renames; compact sh.run/sh.check). Default to run_command only for long/daemon builds and worktree git. Keep answers concise."
+const serverInstructions = "Goja ES6 (no top-level await/import; always use fs.*). Multi-pattern: fs.grepMany. Stay <=9600B/call: return objects (no JSON.stringify null,2), fs.readLines(p) (no manual numbering), fs.readMany <=8KB, parallel code_read >8KB. Pass Go/backtick/multiline files via files:[{path,content}] or vars + fs.write (never JS template literals/String.raw). Batch edits+gofmt+tests in 1 code_exec (diffMode:'stat'; fs.replaceAll for renames; compact sh.run/sh.check). Default to run_command only for long/daemon builds and worktree git. Keep answers concise."
 
 func toolsList() []map[string]any {
 	return []map[string]any{

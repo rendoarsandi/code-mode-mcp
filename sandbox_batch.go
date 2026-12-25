@@ -500,7 +500,7 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 	if len(call.Arguments) >= 2 && !isJSNullish(call.Arguments[1]) {
 		if optsObj, ok := isJSPlainObject(call.Arguments[1]); ok {
 			o := jsOpts{optsObj}
-			o.rejectUnknown(vm, sig, "numbered", "optional", "startLine", "endLine", "maxBytesPerFile")
+			o.rejectUnknown(vm, sig, "numbered", "optional", "startLine", "start", "endLine", "end", "maxBytesPerFile", "maxBytes")
 			if b, ok := o.optBool("numbered"); ok {
 				defaultNumbered = b
 			}
@@ -510,12 +510,20 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			if v, ok := o.optPosInt(vm, "startLine", sig); ok {
 				defaultStart = v
 				defaultHasStart = true
+			} else if v, ok := o.optPosInt(vm, "start", sig); ok {
+				defaultStart = v
+				defaultHasStart = true
 			}
 			if v, ok := o.optPosInt(vm, "endLine", sig); ok {
 				defaultEnd = v
 				defaultHasEnd = true
+			} else if v, ok := o.optPosInt(vm, "end", sig); ok {
+				defaultEnd = v
+				defaultHasEnd = true
 			}
 			if v, ok := o.optPosInt(vm, "maxBytesPerFile", sig); ok {
+				maxBytes = min(int64(v), int64(maxScanFileBytes))
+			} else if v, ok := o.optPosInt(vm, "maxBytes", sig); ok {
 				maxBytes = min(int64(v), int64(maxScanFileBytes))
 			}
 		} else {
@@ -540,7 +548,7 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 		if obj, ok := isJSPlainObject(item); ok {
 			o := jsOpts{obj}
 			itemSig := fmt.Sprintf("%s item %d", sig, i)
-			o.rejectUnknown(vm, itemSig, "path", "startLine", "endLine", "numbered")
+			o.rejectUnknown(vm, itemSig, "path", "startLine", "start", "endLine", "end", "numbered")
 			p, ok := o.optString("path")
 			if !ok || strings.TrimSpace(p) == "" {
 				panic(vm.NewTypeError(fmt.Sprintf("%s: item %d missing non-empty path", sig, i)))
@@ -549,8 +557,14 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			if v, ok := o.optPosInt(vm, "startLine", itemSig); ok {
 				spec.startLine = v
 				spec.hasStart = true
+			} else if v, ok := o.optPosInt(vm, "start", itemSig); ok {
+				spec.startLine = v
+				spec.hasStart = true
 			}
 			if v, ok := o.optPosInt(vm, "endLine", itemSig); ok {
+				spec.endLine = v
+				spec.hasEnd = true
+			} else if v, ok := o.optPosInt(vm, "end", itemSig); ok {
 				spec.endLine = v
 				spec.hasEnd = true
 			}
@@ -701,16 +715,28 @@ type grepManySpec struct {
 
 func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	const sig = "fs.grepMany(patterns, globOrDir?, opts?)"
-	if len(call.Arguments) < 1 || isJSNullish(call.Arguments[0]) {
+	args := call.Arguments
+	if len(args) < 1 || isJSNullish(args[0]) {
 		panic(vm.NewTypeError(sig + " requires an array of patterns"))
 	}
-	arrObj := requireJSArray(vm, call.Arguments[0], sig)
+	// Unambiguously accept swapped (globOrDir, patterns, opts?) when arg0 is a string and arg1 is an array.
+	if len(args) >= 2 && !isJSNullish(args[1]) {
+		if _, isStr := asJSString(args[0]); isStr {
+			if _, isArr := isJSArray(args[1]); isArr {
+				reordered := make([]goja.Value, len(args))
+				copy(reordered, args)
+				reordered[0], reordered[1] = args[1], args[0]
+				args = reordered
+			}
+		}
+	}
+	arrObj := requireJSArray(vm, args[0], sig)
 	n := jsArrayLength(vm, arrObj, maxJSArrayLen, sig)
 	if n == 0 {
 		return toJSArrayWithProps(vm, []grepManyResult{}, map[string]any{"totalHits": 0, "truncated": false})
 	}
 
-	baseOpts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 200, grepManyOptSpec)
+	baseOpts := parseSearchCallOpts(vm, sb.ctx, args, sig, 200, grepManyOptSpec)
 	baseGlob := sb.expandSearchDirGlob(baseOpts.globPat)
 
 	specs := make([]grepManySpec, 0, n)
@@ -728,7 +754,8 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 		}
 		if obj, ok := isJSPlainObject(item); ok {
 			o := jsOpts{obj}
-			o.rejectUnknown(vm, fmt.Sprintf("%s item %d", sig, i), "pattern", "name", "glob", "ignore", "ignoreCase", "flags", "maxHits", "max")
+			itemSig := fmt.Sprintf("%s item %d", sig, i)
+			o.rejectUnknown(vm, itemSig, "pattern", "name", "glob", "dir", "path", "ignore", "ignoreCase", "caseInsensitive", "flags", "maxHits", "maxMatches", "limit", "max")
 			patVal, hasPat := o.get("pattern")
 			if !hasPat || isJSNullish(patVal) {
 				panic(vm.NewTypeError(fmt.Sprintf("%s: item %d missing pattern", sig, i)))
@@ -736,6 +763,8 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			raw, re := parseRegexArgWithLabel(vm, patVal, sig, fmt.Sprintf("item %d pattern", i))
 			itemIC := baseOpts.ignoreCase
 			if b, ok := o.optBool("ignoreCase"); ok {
+				itemIC = b
+			} else if b, ok := o.optBool("caseInsensitive"); ok {
 				itemIC = b
 			}
 			itemFlags := baseOpts.flags
@@ -748,26 +777,29 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			if name, ok := o.optString("name"); ok {
 				spec.name = name
 			}
-			if gv, ok := o.get("glob"); ok {
-				if _, isArr := isJSArray(gv); isArr {
-					panic(vm.NewTypeError(fmt.Sprintf(`%s: item %d glob option must be a glob string, not an array (use brace syntax like "{*.go,*.ts}")`, sig, i)))
-				}
-				g, ok := asJSString(gv)
-				if !ok {
-					panic(vm.NewTypeError(fmt.Sprintf("%s: item %d glob option must be a string", sig, i)))
-				}
-				if g != "" {
-					spec.globPat = sb.expandSearchDirGlob(g)
+			for _, gKey := range []string{"glob", "dir", "path"} {
+				if gv, ok := o.get(gKey); ok {
+					if _, isArr := isJSArray(gv); isArr {
+						panic(vm.NewTypeError(fmt.Sprintf(`%s: item %d %s option must be a glob string, not an array (use brace syntax like "{*.go,*.ts}")`, sig, i, gKey)))
+					}
+					g, ok := asJSString(gv)
+					if !ok {
+						panic(vm.NewTypeError(fmt.Sprintf("%s: item %d %s option must be a string", sig, i, gKey)))
+					}
+					if g != "" {
+						spec.globPat = sb.expandSearchDirGlob(g)
+					}
+					break
 				}
 			}
-			itemSig := fmt.Sprintf("%s item %d", sig, i)
 			if ig, ok := o.optStringSlice(vm, sb.ctx, "ignore", itemSig); ok {
 				spec.ignore = ig
 			}
-			if mh, ok := o.optPosInt(vm, "maxHits", itemSig); ok {
-				spec.maxHits = mh
-			} else if mh, ok := o.optPosInt(vm, "max", itemSig); ok {
-				spec.maxHits = mh
+			for _, mk := range []string{"maxHits", "maxMatches", "limit", "max"} {
+				if mh, ok := o.optPosInt(vm, mk, itemSig); ok {
+					spec.maxHits = mh
+					break
+				}
 			}
 		} else {
 			raw, re := parseRegexArgWithLabel(vm, item, sig, fmt.Sprintf("item %d", i))

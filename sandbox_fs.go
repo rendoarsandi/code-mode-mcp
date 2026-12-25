@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/dop251/goja"
 )
@@ -11,6 +14,9 @@ import (
 var fsReadOnlyDescriptor = newHostAPIDescriptor(
 	hostAPIMethodEntry{"glob", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
 		return fsGlob(vm, getSB(), call)
+	}},
+	hostAPIMethodEntry{"list", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return fsList(vm, getSB(), call)
 	}},
 	hostAPIMethodEntry{"exists", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
 		return fsExists(vm, getSB(), call)
@@ -107,9 +113,12 @@ func fsGlob(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		arg1 := call.Arguments[1]
 		if obj, ok := isJSPlainObject(arg1); ok {
 			o := jsOpts{obj}
-			o.rejectUnknown(vm, sig, "maxFiles", "ignore")
-			if n, ok := o.optPosInt(vm, "maxFiles", sig); ok {
-				maxFiles = n
+			o.rejectUnknown(vm, sig, "maxFiles", "max", "limit", "maxResults", "ignore")
+			for _, mk := range []string{"maxFiles", "max", "limit", "maxResults"} {
+				if n, ok := o.optPosInt(vm, mk, sig); ok {
+					maxFiles = n
+					break
+				}
 			}
 			ignore, _ = o.optStringSlice(vm, sb.ctx, "ignore", sig)
 		} else if n, ok := asJSPositiveInt(arg1); ok {
@@ -118,11 +127,144 @@ func fsGlob(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 			panic(vm.NewTypeError(sig + ": second argument must be an options object or positive integer"))
 		}
 	}
+	pat = sb.expandSearchDirGlob(pat)
 	files, truncated, err := sb.walkFiles(pat, maxFiles, ignore)
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
 	return toJSArrayWithProps(vm, files, map[string]any{"truncated": truncated})
+}
+
+func fsList(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
+	const sig = "fs.list(dir?, optsOrMaxFiles?)"
+	dirArg := "."
+	if len(call.Arguments) > 0 && !isJSNullish(call.Arguments[0]) {
+		arg0 := call.Arguments[0]
+		if _, isArr := isJSArray(arg0); isArr {
+			panic(vm.NewTypeError(sig + ": first argument must be a directory path string"))
+		}
+		s, ok := asJSString(arg0)
+		if !ok {
+			panic(vm.NewTypeError(sig + ": first argument must be a directory path string"))
+		}
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			dirArg = trimmed
+		}
+	}
+	maxFiles := 2000
+	recursive := false
+	var ignore []string
+	if len(call.Arguments) > 1 && !isJSNullish(call.Arguments[1]) {
+		arg1 := call.Arguments[1]
+		if obj, ok := isJSPlainObject(arg1); ok {
+			o := jsOpts{obj}
+			o.rejectUnknown(vm, sig, "recursive", "maxFiles", "max", "limit", "maxResults", "ignore")
+			if b, ok := o.optBool("recursive"); ok {
+				recursive = b
+			}
+			for _, mk := range []string{"maxFiles", "max", "limit", "maxResults"} {
+				if n, ok := o.optPosInt(vm, mk, sig); ok {
+					maxFiles = n
+					break
+				}
+			}
+			ignore, _ = o.optStringSlice(vm, sb.ctx, "ignore", sig)
+		} else if n, ok := asJSPositiveInt(arg1); ok {
+			maxFiles = n
+		} else {
+			panic(vm.NewTypeError(sig + ": second argument must be an options object or positive integer"))
+		}
+	}
+	abs, rel, err := sb.resolvePath(dirArg)
+	if err != nil {
+		panic(vm.NewGoError(err))
+	}
+	if recursive {
+		pat := "**/*"
+		if rel != "." && rel != "" {
+			pat = rel + "/**/*"
+		}
+		files, truncated, err := sb.walkFiles(pat, maxFiles, ignore)
+		if err != nil {
+			panic(vm.NewGoError(err))
+		}
+		return toJSArrayWithProps(vm, files, map[string]any{"truncated": truncated})
+	}
+	f, err := sb.openDirReadOnly(abs)
+	if err != nil {
+		panic(vm.NewGoError(err))
+	}
+	defer f.Close()
+	dirEntries, err := f.ReadDir(-1)
+	if err != nil {
+		panic(vm.NewGoError(err))
+	}
+	ignoreGlobs := compileGlobSet(ignore)
+	seen := make(map[string]struct{}, len(dirEntries))
+	out := make([]string, 0, min(len(dirEntries), maxFiles))
+	addEntry := func(name string, isDir bool) {
+		entryRel := name
+		if rel != "." && rel != "" {
+			entryRel = rel + "/" + name
+		}
+		if ignoreGlobs.matchNormalized(entryRel) || (isDir && ignoreGlobs.shouldSkipDirNormalized(entryRel)) || (entryRel != name && ignoreGlobs.matchNormalized(name)) {
+			return
+		}
+		display := entryRel
+		if isDir {
+			display += "/"
+		}
+		if _, dup := seen[display]; dup {
+			return
+		}
+		seen[display] = struct{}{}
+		out = append(out, display)
+	}
+	for i, de := range dirEntries {
+		checkJSLoopCtx(vm, sb.ctx, i)
+		name := de.Name()
+		typ := de.Type()
+		if typ&os.ModeSymlink != 0 {
+			continue
+		}
+		var isDir, isReg bool
+		if typ == 0 {
+			info, lerr := sb.lstatPath(joinAbsChild(abs, name))
+			if lerr != nil || info.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
+			isDir = info.IsDir()
+			isReg = info.Mode().IsRegular()
+		} else {
+			isDir = de.IsDir()
+			isReg = typ.IsRegular()
+		}
+		if !isDir && !isReg {
+			continue
+		}
+		addEntry(name, isDir)
+	}
+	for stagedAbs := range sb.staged {
+		relFromDir, rerr := filepath.Rel(abs, stagedAbs)
+		if rerr != nil || relFromDir == "." || strings.HasPrefix(relFromDir, "..") {
+			continue
+		}
+		relFromDir = filepath.ToSlash(relFromDir)
+		if first, _, hasSlash := strings.Cut(relFromDir, "/"); hasSlash {
+			if first != "" && first != "." && first != ".." {
+				addEntry(first, true)
+			}
+		} else {
+			addEntry(relFromDir, false)
+		}
+	}
+	slices.Sort(out)
+	truncated := false
+	if len(out) > maxFiles {
+		out = out[:maxFiles]
+		truncated = true
+	}
+	return toJSArrayWithProps(vm, out, map[string]any{"truncated": truncated})
 }
 
 func fsExists(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {

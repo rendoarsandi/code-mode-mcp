@@ -74,21 +74,26 @@ type searchOptSpec struct {
 }
 
 var (
-	grepOptSpec       = searchOptSpec{maxKeys: []string{"maxHits", "maxMatches", "max"}, allowed: []string{"glob", "pattern", "maxHits", "maxMatches", "max", "ignore", "ignoreCase", "flags"}}
-	grepManyOptSpec   = searchOptSpec{maxKeys: []string{"maxHitsPerPattern", "maxMatchesPerPattern", "maxHits", "maxMatches", "max"}, allowed: []string{"glob", "pattern", "maxHitsPerPattern", "maxMatchesPerPattern", "maxHits", "maxMatches", "max", "ignore", "ignoreCase", "flags"}}
-	grepFnOptSpec     = searchOptSpec{maxKeys: []string{"maxFns", "max"}, allowed: []string{"glob", "pattern", "maxFns", "max", "maxLines", "ignore", "ignoreCase", "flags"}}
-	findSymbolOptSpec = searchOptSpec{maxKeys: []string{"maxResults", "max"}, allowed: []string{"glob", "pattern", "maxResults", "max", "maxLines", "includeText", "ignore"}}
-	callersOptSpec    = searchOptSpec{maxKeys: []string{"maxCallers", "max"}, allowed: []string{"glob", "pattern", "maxCallers", "max", "maxLines", "includeText", "ignore"}}
-	zipListOptSpec    = searchOptSpec{maxKeys: []string{"maxEntries", "max"}, allowed: []string{"glob", "pattern", "maxEntries", "max", "ignore"}}
-	zipGrepOptSpec    = searchOptSpec{maxKeys: []string{"maxHits", "max"}, allowed: []string{"glob", "pattern", "maxHits", "max", "ignore", "ignoreCase", "flags", "includeBinary"}}
+	grepOptSpec       = searchOptSpec{maxKeys: []string{"maxHits", "maxMatches", "limit", "max"}, allowed: []string{"glob", "pattern", "dir", "path", "maxHits", "maxMatches", "limit", "max", "ignore", "ignoreCase", "caseInsensitive", "flags"}}
+	grepManyOptSpec   = searchOptSpec{maxKeys: []string{"maxHitsPerPattern", "maxMatchesPerPattern", "maxPerPattern", "maxHits", "maxMatches", "limit", "max"}, allowed: []string{"glob", "pattern", "dir", "path", "maxHitsPerPattern", "maxMatchesPerPattern", "maxPerPattern", "maxHits", "maxMatches", "limit", "max", "ignore", "ignoreCase", "caseInsensitive", "flags"}}
+	grepFnOptSpec     = searchOptSpec{maxKeys: []string{"maxFns", "maxHits", "maxMatches", "maxResults", "limit", "max"}, allowed: []string{"glob", "pattern", "dir", "path", "maxFns", "maxHits", "maxMatches", "maxResults", "limit", "max", "maxLines", "ignore", "ignoreCase", "caseInsensitive", "flags"}}
+	findSymbolOptSpec = searchOptSpec{maxKeys: []string{"maxResults", "maxHits", "limit", "max"}, allowed: []string{"glob", "pattern", "dir", "path", "maxResults", "maxHits", "limit", "max", "maxLines", "includeText", "ignore"}}
+	callersOptSpec    = searchOptSpec{maxKeys: []string{"maxCallers", "maxResults", "maxHits", "limit", "max"}, allowed: []string{"glob", "pattern", "dir", "path", "maxCallers", "maxResults", "maxHits", "limit", "max", "maxLines", "includeText", "ignore"}}
+	zipListOptSpec    = searchOptSpec{maxKeys: []string{"maxEntries", "maxFiles", "limit", "max"}, allowed: []string{"glob", "pattern", "maxEntries", "maxFiles", "limit", "max", "ignore"}}
+	zipGrepOptSpec    = searchOptSpec{maxKeys: []string{"maxHits", "maxMatches", "limit", "max"}, allowed: []string{"glob", "pattern", "maxHits", "maxMatches", "limit", "max", "ignore", "ignoreCase", "caseInsensitive", "flags", "includeBinary"}}
 )
 
 func readSearchGlobProp(vm *goja.Runtime, o jsOpts, sig string) (string, bool) {
-	key := "glob"
-	v, ok := o.get(key)
-	if !ok {
-		key = "pattern"
-		v, ok = o.get(key)
+	var (
+		key string
+		v   goja.Value
+		ok  bool
+	)
+	for _, candidate := range []string{"glob", "pattern", "dir", "path"} {
+		if v, ok = o.get(candidate); ok {
+			key = candidate
+			break
+		}
 	}
 	if !ok {
 		return "", false
@@ -126,6 +131,8 @@ func applySearchOptsObject(vm *goja.Runtime, ctx context.Context, obj *goja.Obje
 		res.includeText = b
 	}
 	if b, ok := o.optBool("ignoreCase"); ok {
+		res.ignoreCase = b
+	} else if b, ok := o.optBool("caseInsensitive"); ok {
 		res.ignoreCase = b
 	}
 	if fl, ok := o.optString("flags"); ok {

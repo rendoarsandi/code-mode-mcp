@@ -1,0 +1,283 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestCodeReadErgonomics(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ws, "sub", "deep"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite := func(rel, body string) {
+		t.Helper()
+		full := filepath.Join(ws, filepath.FromSlash(rel))
+		if err := os.WriteFile(full, []byte(body), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite("a.go", "package demo\n\nfunc Alpha() int {\n\treturn Beta()\n}\n\nfunc Beta() int {\n\treturn 42\n}\n")
+	mustWrite("sub/b.go", "package sub\n\nfunc Gamma() int {\n\treturn 7\n}\n")
+	mustWrite("sub/deep/c.txt", "line1\nline2\nline3\nline4\n")
+	mustWrite("notes.md", "Alpha beta GAMMA\n")
+
+	t.Run("grepMany_swapped_args_and_option_aliases", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: true,
+			Code: `
+				const swapped = fs.grepMany("sub", ["Gamma", "line2"], { maxPerPattern: 1 });
+				const swappedDot = fs.grepMany(".", ["Alpha", "Gamma"], { limit: 1, caseInsensitive: true });
+				const withDirOpt = fs.grepMany(["Gamma", "Alpha"], { dir: "sub", maxPerPattern: 5 });
+				const withItemAliases = fs.grepMany([
+					{ pattern: "gamma", dir: "sub", caseInsensitive: true, maxMatches: 1 },
+					{ pattern: "line", path: "sub/deep", limit: 2 }
+				]);
+				return {
+					swappedCounts: swapped.map(r => r.count),
+					swappedDotCounts: swappedDot.map(r => r.count),
+					withDirCounts: withDirOpt.map(r => r.count),
+					itemCounts: withItemAliases.map(r => r.count),
+				};
+			`,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		m := res.Result.(map[string]any)
+		for k, want := range map[string]string{
+			"swappedCounts":    "[1 1]",
+			"swappedDotCounts": "[1 1]",
+			"withDirCounts":    "[1 0]",
+			"itemCounts":       "[1 2]",
+		} {
+			if got := fmtSprint(m[k]); got != want {
+				t.Errorf("%s = %s, want %s", k, got, want)
+			}
+		}
+	})
+
+	t.Run("search_option_aliases_across_read_apis", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: true,
+			Code: `
+				return {
+					grepLimit: fs.grep("gamma", { dir: "sub", caseInsensitive: true, limit: 1 }).length,
+					grepFnLimit: fs.grepFn("return", { path: "a.go", limit: 1 }).length,
+					findSymLimit: fs.findSymbol("Alpha", { dir: ".", limit: 1 }).length,
+					callersLimit: fs.callers("Beta", { dir: ".", maxResults: 1 }).length,
+					globLimit: fs.glob("**/*", { limit: 2 }).length,
+					globMax: fs.glob(".", { max: 3 }).length,
+					globSubDir: fs.glob("sub"),
+					readManyAliases: fs.readMany([
+						{ path: "sub/deep/c.txt", start: 2, end: 3 }
+					], { numbered: true, maxBytes: 4096 })[0].text,
+				};
+			`,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		m := res.Result.(map[string]any)
+		if m["grepLimit"] != int64(1) || m["grepFnLimit"] != int64(1) || m["findSymLimit"] != int64(1) || m["callersLimit"] != int64(1) {
+			t.Fatalf("unexpected search alias counts: %#v", m)
+		}
+		if m["globLimit"] != int64(2) || m["globMax"] != int64(3) {
+			t.Fatalf("unexpected glob alias counts: %#v", m)
+		}
+		subFiles := toStringSlice(m["globSubDir"])
+		wantSub := []string{"sub/b.go", "sub/deep/c.txt"}
+		if !slices.Equal(subFiles, wantSub) {
+			t.Fatalf("fs.glob('sub') = %v, want %v", subFiles, wantSub)
+		}
+		if got, _ := m["readManyAliases"].(string); !strings.Contains(got, "2:line2") || !strings.Contains(got, "3:line3") || strings.Contains(got, "line4") {
+			t.Fatalf("unexpected readManyAliases: %q", got)
+		}
+	})
+
+	t.Run("fs_list_shallow_recursive_ignore_and_containment", func(t *testing.T) {
+		outside := t.TempDir()
+		if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("secret"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Symlink(filepath.Join(outside, "secret.txt"), filepath.Join(ws, "escape_link.txt"))
+		_ = os.Symlink(outside, filepath.Join(ws, "escape_dir"))
+
+		res := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: true,
+			Code: `
+				const root = fs.list(".");
+				const rootNoArg = fs.list();
+				const sub = fs.list("sub");
+				const capped = fs.list(".", { limit: 2 });
+				const ignored = fs.list(".", { ignore: ["*.md"] });
+				const rec = fs.list("sub", { recursive: true });
+				return {
+					root,
+					rootNoArg,
+					sub,
+					capped,
+					cappedTrunc: capped.truncated,
+					ignored,
+					rec,
+				};
+			`,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		m := res.Result.(map[string]any)
+		wantRoot := []string{"a.go", "notes.md", "sub/"}
+		if got := toStringSlice(m["root"]); !slices.Equal(got, wantRoot) {
+			t.Fatalf("fs.list('.') = %v, want %v (symlinks must be excluded)", got, wantRoot)
+		}
+		if got := toStringSlice(m["rootNoArg"]); !slices.Equal(got, wantRoot) {
+			t.Fatalf("fs.list() = %v, want %v", got, wantRoot)
+		}
+		wantSub := []string{"sub/b.go", "sub/deep/"}
+		if got := toStringSlice(m["sub"]); !slices.Equal(got, wantSub) {
+			t.Fatalf("fs.list('sub') = %v, want %v", got, wantSub)
+		}
+		if got := toStringSlice(m["capped"]); len(got) != 2 || m["cappedTrunc"] != true {
+			t.Fatalf("fs.list capped = %v (truncated=%v), want len 2 & truncated=true", got, m["cappedTrunc"])
+		}
+		if got := toStringSlice(m["ignored"]); !slices.Equal(got, []string{"a.go", "sub/"}) {
+			t.Fatalf("fs.list ignored = %v", got)
+		}
+		if got := toStringSlice(m["rec"]); !slices.Equal(got, []string{"sub/b.go", "sub/deep/c.txt"}) {
+			t.Fatalf("fs.list recursive = %v", got)
+		}
+
+		// Containment: escaping root or traversing symlink dir must fail.
+		for _, bad := range []string{`fs.list("..")`, `fs.list("escape_dir")`, `fs.list("a.go")`} {
+			r := runCodeExec(ExecRequest{Cwd: ws, ReadOnly: true, Code: bad})
+			if r.Error == "" {
+				t.Errorf("%s: expected error, got result %#v", bad, r.Result)
+			}
+		}
+	})
+
+	t.Run("fs_list_sees_staged_files_in_code_exec", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:    ws,
+			DryRun: true,
+			Code: `
+				fs.write("staged.txt", "hi");
+				fs.write("newdir/nested.txt", "yo");
+				return fs.list(".");
+			`,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		got := toStringSlice(res.Result)
+		for _, want := range []string{"staged.txt", "newdir/"} {
+			if !slices.Contains(got, want) {
+				t.Errorf("fs.list('.') in code_exec missing staged entry %q in %v", want, got)
+			}
+		}
+	})
+
+	t.Run("fs_read_and_readLines_object_range", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: true,
+			Code: `
+				return {
+					r1: fs.read("sub/deep/c.txt", { start: 2, end: 3 }),
+					r2: fs.readLines("sub/deep/c.txt", { startLine: 2, endLine: 3 }),
+					r3: fs.read("sub/deep/c.txt", {}),
+				};
+			`,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		m := res.Result.(map[string]any)
+		if m["r1"] != "line2\nline3" {
+			t.Errorf("r1 = %q, want %q", m["r1"], "line2\nline3")
+		}
+		if m["r2"] != "   2: line2\n   3: line3" {
+			t.Errorf("r2 = %q", m["r2"])
+		}
+		if m["r3"] != "line1\nline2\nline3\nline4\n" {
+			t.Errorf("r3 = %q", m["r3"])
+		}
+
+		// Unknown key or mixing object with 3rd arg must still throw TypeError.
+		for _, bad := range []string{
+			`fs.read("sub/deep/c.txt", { bogus: 1 })`,
+			`fs.readLines("sub/deep/c.txt", { start: 1 }, 2)`,
+		} {
+			r := runCodeExec(ExecRequest{Cwd: ws, ReadOnly: true, Code: bad})
+			if r.Error == "" || !strings.Contains(r.Error, "TypeError") {
+				t.Errorf("%s: expected TypeError, got err=%q res=%#v", bad, r.Error, r.Result)
+			}
+		}
+	})
+}
+
+func fmtSprint(v any) string {
+	switch s := v.(type) {
+	case []any:
+		parts := make([]string, len(s))
+		for i, item := range s {
+			parts[i] = fmtSprint(item)
+		}
+		return "[" + strings.Join(parts, " ") + "]"
+	default:
+		return strings.TrimSpace(toStringAny(v))
+	}
+}
+
+func toStringAny(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case int64:
+		return strconvItoa64(x)
+	case int:
+		return strconvItoa64(int64(x))
+	default:
+		return ""
+	}
+}
+
+func strconvItoa64(n int64) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
+}
+
+func toStringSlice(v any) []string {
+	raw, _ := v.([]any)
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		if s, ok := item.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}

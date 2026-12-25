@@ -168,22 +168,49 @@ func readFileRange(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall, sig st
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
-	hasStart := len(call.Arguments) >= 2 && !isJSNullish(call.Arguments[1])
-	hasEnd := len(call.Arguments) >= 3 && !isJSNullish(call.Arguments[2])
+	hasStart := false
+	hasEnd := false
+	startLine := 1
+	endLine := 0
+	if len(call.Arguments) >= 2 && !isJSNullish(call.Arguments[1]) {
+		if optsObj, ok := isJSPlainObject(call.Arguments[1]); ok {
+			if len(call.Arguments) >= 3 && !isJSNullish(call.Arguments[2]) {
+				panic(vm.NewTypeError(sig + ": cannot pass a third argument when second argument is an options object"))
+			}
+			o := jsOpts{optsObj}
+			o.rejectUnknown(vm, sig, "startLine", "start", "endLine", "end")
+			if v, ok := o.optIntStrict(vm, "startLine", sig); ok {
+				startLine = v
+				hasStart = true
+			} else if v, ok := o.optIntStrict(vm, "start", sig); ok {
+				startLine = v
+				hasStart = true
+			}
+			if v, ok := o.optIntStrict(vm, "endLine", sig); ok {
+				endLine = v
+				hasEnd = true
+			} else if v, ok := o.optIntStrict(vm, "end", sig); ok {
+				endLine = v
+				hasEnd = true
+			}
+		} else {
+			startLine = requireJSInt(vm, call.Arguments[1], sig, "startLine")
+			hasStart = true
+			if len(call.Arguments) >= 3 && !isJSNullish(call.Arguments[2]) {
+				endLine = requireJSInt(vm, call.Arguments[2], sig, "endLine")
+				hasEnd = true
+			}
+		}
+	} else if len(call.Arguments) >= 3 && !isJSNullish(call.Arguments[2]) {
+		endLine = requireJSInt(vm, call.Arguments[2], sig, "endLine")
+		hasEnd = true
+	}
 	if !numbered && !hasStart && !hasEnd {
 		data, err := sb.readFileBytes(abs)
 		if err != nil {
 			panic(vm.NewGoError(err))
 		}
 		return vm.ToValue(string(data))
-	}
-	startLine := 1
-	if hasStart {
-		startLine = requireJSInt(vm, call.Arguments[1], sig, "startLine")
-	}
-	endLine := 0
-	if hasEnd {
-		endLine = requireJSInt(vm, call.Arguments[2], sig, "endLine")
 	}
 	startLine = max(startLine, 1)
 	lines, err := sb.readFileLineRange(abs, startLine, endLine, hasEnd)
