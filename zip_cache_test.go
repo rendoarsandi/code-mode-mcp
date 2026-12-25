@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"testing"
 )
@@ -92,9 +94,9 @@ func TestFindZipEOCD(t *testing.T) {
 		}
 
 		f, size := writeTempBytes(t, "std.zip", buf.Bytes())
-		cdOff, cdSize, eocdOff, cdEntries, ok := findZipEOCD(f, size)
-		if !ok {
-			t.Fatalf("expected standard EOCD to be found")
+		cdOff, cdSize, eocdOff, cdEntries, ok, err := findZipEOCD(f, size, nil)
+		if err != nil || !ok {
+			t.Fatalf("expected standard EOCD to be found, ok=%v err=%v", ok, err)
 		}
 		if cdOff <= 0 || cdSize <= 0 || eocdOff != size-22 || cdOff+cdSize != eocdOff || cdEntries != 1 {
 			t.Fatalf("unexpected EOCD geometry: cdOff=%d cdSize=%d eocdOff=%d cdEntries=%d size=%d", cdOff, cdSize, eocdOff, cdEntries, size)
@@ -121,9 +123,9 @@ func TestFindZipEOCD(t *testing.T) {
 		}
 
 		f, size := writeTempBytes(t, "comment.zip", buf.Bytes())
-		cdOff, cdSize, eocdOff, cdEntries, ok := findZipEOCD(f, size)
-		if !ok {
-			t.Fatalf("expected EOCD with 2500-byte comment to be found via fallback scan")
+		cdOff, cdSize, eocdOff, cdEntries, ok, err := findZipEOCD(f, size, nil)
+		if err != nil || !ok {
+			t.Fatalf("expected EOCD with 2500-byte comment to be found via fallback scan, ok=%v err=%v", ok, err)
 		}
 		wantEOCDOff := size - 22 - int64(len(comment))
 		if eocdOff != wantEOCDOff {
@@ -161,9 +163,9 @@ func TestFindZipEOCD(t *testing.T) {
 				binary.LittleEndian.PutUint64(raw[64+32:64+40], tc.z64Entries)
 
 				f, size := writeTempBytes(t, tc.name+".zip", raw)
-				cdOff, cdSize, eocdOff, cdEntries, ok := findZipEOCD(f, size)
-				if !ok {
-					t.Fatalf("expected valid ZIP64 EOCD to succeed")
+				cdOff, cdSize, eocdOff, cdEntries, ok, err := findZipEOCD(f, size, nil)
+				if err != nil || !ok {
+					t.Fatalf("expected valid ZIP64 EOCD to succeed, ok=%v err=%v", ok, err)
 				}
 				if cdOff != 12 || cdSize != 32 || eocdOff != wantEOCDOff || cdEntries != tc.z64Entries {
 					t.Fatalf("got (cdOff=%d, cdSize=%d, eocdOff=%d, cdEntries=%d), want (12, 32, %d, %d)",
@@ -187,9 +189,9 @@ func TestFindZipEOCD(t *testing.T) {
 			binary.LittleEndian.PutUint32(eoc[16:20], cdOffVal)
 
 			f, size := writeTempBytes(t, "non_zip64_ffff_cdsize.zip", raw)
-			cdOff, cdSize, eocdOff, cdEntries, ok := findZipEOCD(f, size)
-			if !ok {
-				t.Fatalf("expected non-ZIP64 archive with cdSize=0xffff and no locator to succeed")
+			cdOff, cdSize, eocdOff, cdEntries, ok, err := findZipEOCD(f, size, nil)
+			if err != nil || !ok {
+				t.Fatalf("expected non-ZIP64 archive with cdSize=0xffff and no locator to succeed, ok=%v err=%v", ok, err)
 			}
 			if cdOff != cdOffVal || cdSize != cdSizeVal || eocdOff != cdOffVal+cdSizeVal || cdEntries != 5 {
 				t.Fatalf("got (cdOff=%d, cdSize=%d, eocdOff=%d, cdEntries=%d), want (%d, %d, %d, 5)",
@@ -199,16 +201,16 @@ func TestFindZipEOCD(t *testing.T) {
 	})
 
 	t.Run("invalid_and_oob_cases", func(t *testing.T) {
-		if _, _, _, _, ok := findZipEOCD(nil, 100); ok {
-			t.Fatalf("expected nil file to fail")
+		if _, _, _, _, ok, err := findZipEOCD(nil, 100, nil); ok || err != nil {
+			t.Fatalf("expected nil file to fail without error, ok=%v err=%v", ok, err)
 		}
 		shortF, shortSize := writeTempBytes(t, "short.bin", []byte("too short"))
-		if _, _, _, _, ok := findZipEOCD(shortF, shortSize); ok {
-			t.Fatalf("expected file shorter than minEOCDLen to fail")
+		if _, _, _, _, ok, err := findZipEOCD(shortF, shortSize, nil); ok || err != nil {
+			t.Fatalf("expected file shorter than minEOCDLen to fail without error, ok=%v err=%v", ok, err)
 		}
 		noSigF, noSigSize := writeTempBytes(t, "nosig.bin", bytes.Repeat([]byte("A"), 128))
-		if _, _, _, _, ok := findZipEOCD(noSigF, noSigSize); ok {
-			t.Fatalf("expected file without EOCD signature to fail")
+		if _, _, _, _, ok, err := findZipEOCD(noSigF, noSigSize, nil); ok || err != nil {
+			t.Fatalf("expected file without EOCD signature to fail without error, ok=%v err=%v", ok, err)
 		}
 
 		// Standard EOCD whose cdOffset + cdSize exceeds eocdOffset.
@@ -218,8 +220,8 @@ func TestFindZipEOCD(t *testing.T) {
 		binary.LittleEndian.PutUint32(eoc[12:16], 30) // cdSize
 		binary.LittleEndian.PutUint32(eoc[16:20], 20) // cdOffset -> 20+30=50 > eocdOffset(42)
 		badBoundsF, badBoundsSize := writeTempBytes(t, "oob_std.bin", badBounds)
-		if _, _, _, _, ok := findZipEOCD(badBoundsF, badBoundsSize); ok {
-			t.Fatalf("expected EOCD with cdOffset+cdSize > eocdOffset to fail")
+		if _, _, _, _, ok, err := findZipEOCD(badBoundsF, badBoundsSize, nil); ok || err != nil {
+			t.Fatalf("expected EOCD with cdOffset+cdSize > eocdOffset to fail without error, ok=%v err=%v", ok, err)
 		}
 
 		// ZIP64 with cdOffset+cdSize > eocdOffset (passes resolveZip64EOCD size check, caught by findZipEOCD bounds check).
@@ -230,8 +232,8 @@ func TestFindZipEOCD(t *testing.T) {
 			nil, nil,
 		)
 		z64OOBF, z64OOBSize := writeTempBytes(t, "oob_z64.bin", rawZ64OOB)
-		if _, _, _, _, ok := findZipEOCD(z64OOBF, z64OOBSize); ok {
-			t.Fatalf("expected ZIP64 with cdOffset+cdSize > eocdOffset to fail")
+		if _, _, _, _, ok, err := findZipEOCD(z64OOBF, z64OOBSize, nil); ok || err != nil {
+			t.Fatalf("expected ZIP64 with cdOffset+cdSize > eocdOffset to fail without error, ok=%v err=%v", ok, err)
 		}
 	})
 }
@@ -249,9 +251,9 @@ func TestResolveZip64EOCD(t *testing.T) {
 		)
 		binary.LittleEndian.PutUint64(raw[64+32:64+40], 42)
 		f, size := writeTempBytes(t, "valid_z64.zip", raw)
-		cdOff, cdSize, cdEntries, ok := resolveZip64EOCD(f, size, eocdOff)
-		if !ok || cdOff != 16 || cdSize != 40 || cdEntries != 42 {
-			t.Fatalf("got (cdOff=%d, cdSize=%d, cdEntries=%d, ok=%v), want (16, 40, 42, true)", cdOff, cdSize, cdEntries, ok)
+		cdOff, cdSize, cdEntries, ok, err := resolveZip64EOCD(f, size, eocdOff, nil)
+		if err != nil || !ok || cdOff != 16 || cdSize != 40 || cdEntries != 42 {
+			t.Fatalf("got (cdOff=%d, cdSize=%d, cdEntries=%d, ok=%v, err=%v), want (16, 40, 42, true, nil)", cdOff, cdSize, cdEntries, ok, err)
 		}
 	})
 
@@ -263,8 +265,8 @@ func TestResolveZip64EOCD(t *testing.T) {
 			nil, nil,
 		)
 		f, size := writeTempBytes(t, "bad_loc_sig.zip", raw)
-		if _, _, _, ok := resolveZip64EOCD(f, size, eocdOff); ok {
-			t.Fatalf("expected bad ZIP64 locator signature to fail")
+		if _, _, _, ok, err := resolveZip64EOCD(f, size, eocdOff, nil); ok || err != nil {
+			t.Fatalf("expected bad ZIP64 locator signature to fail without error, ok=%v err=%v", ok, err)
 		}
 	})
 
@@ -276,8 +278,8 @@ func TestResolveZip64EOCD(t *testing.T) {
 			nil, nil,
 		)
 		f, size := writeTempBytes(t, "bad_z64_sig.zip", raw)
-		if _, _, _, ok := resolveZip64EOCD(f, size, eocdOff); ok {
-			t.Fatalf("expected bad ZIP64 EOCD signature to fail")
+		if _, _, _, ok, err := resolveZip64EOCD(f, size, eocdOff, nil); ok || err != nil {
+			t.Fatalf("expected bad ZIP64 EOCD signature to fail without error, ok=%v err=%v", ok, err)
 		}
 	})
 
@@ -290,14 +292,14 @@ func TestResolveZip64EOCD(t *testing.T) {
 		)
 		f, size := writeTempBytes(t, "base_z64.zip", raw)
 
-		if _, _, _, ok := resolveZip64EOCD(nil, size, eocdOff); ok {
-			t.Fatalf("expected nil file to fail")
+		if _, _, _, ok, err := resolveZip64EOCD(nil, size, eocdOff, nil); ok || err != nil {
+			t.Fatalf("expected nil file to fail without error, ok=%v err=%v", ok, err)
 		}
-		if _, _, _, ok := resolveZip64EOCD(f, -1, eocdOff); ok {
-			t.Fatalf("expected negative size to fail")
+		if _, _, _, ok, err := resolveZip64EOCD(f, -1, eocdOff, nil); ok || err != nil {
+			t.Fatalf("expected negative size to fail without error, ok=%v err=%v", ok, err)
 		}
-		if _, _, _, ok := resolveZip64EOCD(f, size, 19); ok {
-			t.Fatalf("expected eocdOffset < zip64LocatorLen to fail")
+		if _, _, _, ok, err := resolveZip64EOCD(f, size, 19, nil); ok || err != nil {
+			t.Fatalf("expected eocdOffset < zip64LocatorLen to fail without error, ok=%v err=%v", ok, err)
 		}
 
 		// z64OffU > eocdOffset - zip64LocatorLen
@@ -309,8 +311,8 @@ func TestResolveZip64EOCD(t *testing.T) {
 			&pastLoc, nil,
 		)
 		fPast, sizePast := writeTempBytes(t, "z64_off_past_loc.zip", rawPast)
-		if _, _, _, ok := resolveZip64EOCD(fPast, sizePast, eocdPast); ok {
-			t.Fatalf("expected z64Off past locator start to fail")
+		if _, _, _, ok, err := resolveZip64EOCD(fPast, sizePast, eocdPast, nil); ok || err != nil {
+			t.Fatalf("expected z64Off past locator start to fail without error, ok=%v err=%v", ok, err)
 		}
 
 		// z64Off + zip64EOCDLen > eocdOffset - zip64LocatorLen
@@ -322,8 +324,8 @@ func TestResolveZip64EOCD(t *testing.T) {
 			&overlapLoc, nil,
 		)
 		fOverlap, sizeOverlap := writeTempBytes(t, "z64_overlap_loc.zip", rawOverlap)
-		if _, _, _, ok := resolveZip64EOCD(fOverlap, sizeOverlap, eocdOverlap); ok {
-			t.Fatalf("expected z64 record overlapping locator to fail")
+		if _, _, _, ok, err := resolveZip64EOCD(fOverlap, sizeOverlap, eocdOverlap, nil); ok || err != nil {
+			t.Fatalf("expected z64 record overlapping locator to fail without error, ok=%v err=%v", ok, err)
 		}
 
 		// cdSizeU > size
@@ -334,8 +336,8 @@ func TestResolveZip64EOCD(t *testing.T) {
 			nil, nil,
 		)
 		fBigSize, sizeBigSize := writeTempBytes(t, "z64_big_cdsize.zip", rawBigSize)
-		if _, _, _, ok := resolveZip64EOCD(fBigSize, sizeBigSize, eocdBigSize); ok {
-			t.Fatalf("expected cdSizeU > size to fail")
+		if _, _, _, ok, err := resolveZip64EOCD(fBigSize, sizeBigSize, eocdBigSize, nil); ok || err != nil {
+			t.Fatalf("expected cdSizeU > size to fail without error, ok=%v err=%v", ok, err)
 		}
 
 		// cdOffU > size
@@ -346,10 +348,178 @@ func TestResolveZip64EOCD(t *testing.T) {
 			nil, nil,
 		)
 		fBigOff, sizeBigOff := writeTempBytes(t, "z64_big_cdoff.zip", rawBigOff)
-		if _, _, _, ok := resolveZip64EOCD(fBigOff, sizeBigOff, eocdBigOff); ok {
-			t.Fatalf("expected cdOffU > size to fail")
+		if _, _, _, ok, err := resolveZip64EOCD(fBigOff, sizeBigOff, eocdBigOff, nil); ok || err != nil {
+			t.Fatalf("expected cdOffU > size to fail without error, ok=%v err=%v", ok, err)
 		}
 	})
+}
+
+func TestFindZipEOCDQuotaAccountingAndRejection(t *testing.T) {
+	t.Run("non_zip_charges_tail_and_fallback", func(t *testing.T) {
+		f, size := writeTempBytes(t, "nonzip.bin", bytes.Repeat([]byte("X"), 66*1024))
+
+		ledger := newExecLedger()
+		_, _, _, _, ok, err := findZipEOCD(f, size, ledger)
+		if err != nil || ok {
+			t.Fatalf("expected non-ZIP to return ok=false err=nil, got ok=%v err=%v", ok, err)
+		}
+		wantCharged := int64(1024 + maxZipEOCDSearchLen)
+		if got := maxReadBytesPerExec - ledger.remainingReadBytes(); got != wantCharged {
+			t.Fatalf("charged=%d, want %d", got, wantCharged)
+		}
+
+		// Reject before fast-tail ReadAt when remaining budget < 1024.
+		lowTail := newExecLedger()
+		if err := lowTail.recordReadBytes(maxReadBytesPerExec - 1023); err != nil {
+			t.Fatal(err)
+		}
+		_, _, _, _, ok, err = findZipEOCD(f, size, lowTail)
+		if !errors.Is(err, errReadQuotaExceeded) || ok {
+			t.Fatalf("expected errReadQuotaExceeded before fast-tail read, got ok=%v err=%v", ok, err)
+		}
+		if rem := lowTail.remainingReadBytes(); rem != 1023 {
+			t.Fatalf("expected pre-read rejection to preserve 1023 remaining bytes, got %d", rem)
+		}
+
+		// Charge fast-tail (1024B), then reject before fallback ReadAt when remaining < maxZipEOCDSearchLen.
+		lowFallback := newExecLedger()
+		if err := lowFallback.recordReadBytes(maxReadBytesPerExec - 2000); err != nil {
+			t.Fatal(err)
+		}
+		_, _, _, _, ok, err = findZipEOCD(f, size, lowFallback)
+		if !errors.Is(err, errReadQuotaExceeded) || ok {
+			t.Fatalf("expected errReadQuotaExceeded before fallback read, got ok=%v err=%v", ok, err)
+		}
+		if rem := lowFallback.remainingReadBytes(); rem != 2000-1024 {
+			t.Fatalf("expected remaining=%d after fast-tail charge + fallback pre-check rejection, got %d", 2000-1024, rem)
+		}
+	})
+
+	t.Run("zip64_probe_charges_and_rejects_before_each_read", func(t *testing.T) {
+		validLocSig := [4]byte{0x50, 0x4b, 0x06, 0x07}
+		validZ64Sig := [4]byte{0x50, 0x4b, 0x06, 0x06}
+		raw, wantEOCDOff := buildSyntheticZip64Image(12, 32, 12, 32, validLocSig, validZ64Sig, nil, nil)
+		binary.LittleEndian.PutUint16(raw[wantEOCDOff+10:wantEOCDOff+12], 0xffff)
+		binary.LittleEndian.PutUint64(raw[64+32:64+40], 70_000)
+
+		f, size := writeTempBytes(t, "z64_quota.zip", raw)
+		tailRead := min(size, int64(1024))
+
+		// Full budget charges tail + 4 (hasZip64Locator) + 20 (locator) + 56 (ZIP64 EOCD).
+		full := newExecLedger()
+		cdOff, cdSize, eocdOff, cdEntries, ok, err := findZipEOCD(f, size, full)
+		if err != nil || !ok || cdOff != 12 || cdSize != 32 || eocdOff != wantEOCDOff || cdEntries != 70_000 {
+			t.Fatalf("unexpected ZIP64 result: cdOff=%d cdSize=%d eocdOff=%d cdEntries=%d ok=%v err=%v", cdOff, cdSize, eocdOff, cdEntries, ok, err)
+		}
+		if got, want := maxReadBytesPerExec-full.remainingReadBytes(), tailRead+4+20+56; got != want {
+			t.Fatalf("ZIP64 probe charged %d bytes, want %d", got, want)
+		}
+
+		// 1 byte short of hasZip64Locator (4B): charges tail only, preserves 3B.
+		shortLocCheck := newExecLedger()
+		if err := shortLocCheck.recordReadBytes(maxReadBytesPerExec - (tailRead + 3)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, _, _, err := findZipEOCD(f, size, shortLocCheck); !errors.Is(err, errReadQuotaExceeded) {
+			t.Fatalf("expected quota error before hasZip64Locator read, got %v", err)
+		}
+		if rem := shortLocCheck.remainingReadBytes(); rem != 3 {
+			t.Fatalf("remaining=%d, want 3", rem)
+		}
+
+		// 1 byte short of resolveZip64EOCD locator read (20B): charges tail+4, preserves 19B.
+		shortLoc := newExecLedger()
+		if err := shortLoc.recordReadBytes(maxReadBytesPerExec - (tailRead + 4 + 19)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, _, _, err := findZipEOCD(f, size, shortLoc); !errors.Is(err, errReadQuotaExceeded) {
+			t.Fatalf("expected quota error before ZIP64 locator read, got %v", err)
+		}
+		if rem := shortLoc.remainingReadBytes(); rem != 19 {
+			t.Fatalf("remaining=%d, want 19", rem)
+		}
+
+		// 1 byte short of resolveZip64EOCD record read (56B): charges tail+4+20, preserves 55B.
+		shortRec := newExecLedger()
+		if err := shortRec.recordReadBytes(maxReadBytesPerExec - (tailRead + 4 + 20 + 55)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, _, _, err := findZipEOCD(f, size, shortRec); !errors.Is(err, errReadQuotaExceeded) {
+			t.Fatalf("expected quota error before ZIP64 EOCD read, got %v", err)
+		}
+		if rem := shortRec.remainingReadBytes(); rem != 55 {
+			t.Fatalf("remaining=%d, want 55", rem)
+		}
+	})
+
+	t.Run("openZipReaderWith_returns_quota_error_not_ErrFormat", func(t *testing.T) {
+		ws := t.TempDir()
+		p := filepath.Join(ws, "nonzip.bin")
+		if err := os.WriteFile(p, bytes.Repeat([]byte("Z"), 66*1024), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ledger := newExecLedger()
+		if err := ledger.recordReadBytes(maxReadBytesPerExec - 512); err != nil {
+			t.Fatal(err)
+		}
+		_, _, _, _, _, err := openZipReader(p, ledger)
+		if !errors.Is(err, errReadQuotaExceeded) {
+			t.Fatalf("expected errReadQuotaExceeded from openZipReader, got %v", err)
+		}
+		if errors.Is(err, zip.ErrFormat) {
+			t.Fatalf("expected quota error rather than zip.ErrFormat")
+		}
+		if rem := ledger.remainingReadBytes(); rem != 512 {
+			t.Fatalf("expected 512 remaining bytes preserved, got %d", rem)
+		}
+	})
+}
+
+func TestFindZipEOCDFallbackBufferPoolReuse(t *testing.T) {
+	f, size := writeTempBytes(t, "nonzip_pool.bin", bytes.Repeat([]byte("P"), 66*1024))
+
+	// Warm up pool with one fallback scan.
+	if _, _, _, _, ok, err := findZipEOCD(f, size, nil); ok || err != nil {
+		t.Fatalf("warmup failed: ok=%v err=%v", ok, err)
+	}
+
+	raceEnabled := false
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		for _, s := range bi.Settings {
+			if s.Key == "-race" && s.Value == "true" {
+				raceEnabled = true
+				break
+			}
+		}
+	}
+
+	if !raceEnabled {
+		allocs := testing.AllocsPerRun(50, func() {
+			_, _, _, _, ok, err := findZipEOCD(f, size, nil)
+			if ok || err != nil {
+				t.Fatalf("unexpected result: ok=%v err=%v", ok, err)
+			}
+		})
+		if allocs > 0 {
+			t.Fatalf("expected 0 heap allocations per steady-state fallback EOCD scan, got %.2f", allocs)
+		}
+		return
+	}
+
+	// Under -race, Go's sync.Pool intentionally drops a fraction of items and instruments stack buffers,
+	// so verify total allocations over 50 scans stay well below unpooled 50 * 65,557 bytes.
+	const runs = 50
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range runs {
+		if _, _, _, _, ok, err := findZipEOCD(f, size, nil); ok || err != nil {
+			t.Fatalf("unexpected result: ok=%v err=%v", ok, err)
+		}
+	}
+	runtime.ReadMemStats(&after)
+	if delta := after.TotalAlloc - before.TotalAlloc; delta >= uint64(runs*maxZipEOCDSearchLen) {
+		t.Fatalf("expected pooled fallback scans under -race to allocate < %d bytes, got %d", runs*maxZipEOCDSearchLen, delta)
+	}
 }
 
 func makeCommentedZip(t *testing.T, path string, entryCount, commentLen int) {

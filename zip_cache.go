@@ -21,7 +21,8 @@ const (
 	maxZipCentralDirBytes   = 8 * 1024 * 1024
 	maxZipCentralDirEntries = 50_000
 	maxZipInitOverheadBytes = 128 * 1024
-	maxZipVerifyDirBytes    = maxZipCentralDirBytes + maxZipInitOverheadBytes + 65557
+	maxZipEOCDSearchLen     = 65535 + 22
+	maxZipVerifyDirBytes    = maxZipCentralDirBytes + maxZipInitOverheadBytes + maxZipEOCDSearchLen
 	maxCachedZipDirBytes    = 16 * 1024 * 1024
 )
 
@@ -88,7 +89,11 @@ func openZipReaderWith(abs string, ledger *execLedger, openFn func(string) (*os.
 	if err != nil {
 		return nil, nil, nil, 0, 0, err
 	}
-	cdOffset, cdSize, _, cdEntries, ok := findZipEOCD(f, info.Size())
+	cdOffset, cdSize, _, cdEntries, ok, err := findZipEOCD(f, info.Size(), ledger)
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, nil, 0, 0, err
+	}
 	if !ok {
 		_ = f.Close()
 		return nil, nil, nil, 0, 0, zip.ErrFormat
@@ -174,104 +179,144 @@ func findZipEOCDInSlice(buf []byte, bufStart int64) (cdOffset, cdSize, eocdOffse
 	return 0, 0, 0, 0, false
 }
 
-func hasZip64Locator(f *os.File, eocdOffset int64) bool {
-	const zip64LocatorLen = 20
-	if f == nil || eocdOffset < zip64LocatorLen {
-		return false
-	}
-	var sig [4]byte
-	n, err := f.ReadAt(sig[:], eocdOffset-zip64LocatorLen)
-	return err == nil && n == len(sig) && sig[0] == 0x50 && sig[1] == 0x4b && sig[2] == 0x06 && sig[3] == 0x07
+var zipEOCDFallbackBufPool = sync.Pool{
+	New: func() any {
+		return new([maxZipEOCDSearchLen]byte)
+	},
 }
 
-func resolveZip64EOCD(f *os.File, size, eocdOffset int64) (cdOffset, cdSize int64, cdEntries uint64, ok bool) {
+func readAtWithQuota(f *os.File, buf []byte, off int64, ledger *execLedger) (bool, error) {
+	if int64(len(buf)) > ledger.remainingReadBytes() {
+		return false, readQuotaExceededError()
+	}
+	n, err := f.ReadAt(buf, off)
+	if n > 0 {
+		if qErr := ledger.recordReadBytes(int64(n)); qErr != nil {
+			return false, qErr
+		}
+	}
+	if err != nil || n != len(buf) {
+		return false, nil
+	}
+	return true, nil
+}
+
+func hasZip64Locator(f *os.File, eocdOffset int64, ledger *execLedger) (bool, error) {
+	const zip64LocatorLen = 20
+	if f == nil || eocdOffset < zip64LocatorLen {
+		return false, nil
+	}
+	var sig [4]byte
+	ok, err := readAtWithQuota(f, sig[:], eocdOffset-zip64LocatorLen, ledger)
+	if err != nil || !ok {
+		return false, err
+	}
+	return sig[0] == 0x50 && sig[1] == 0x4b && sig[2] == 0x06 && sig[3] == 0x07, nil
+}
+
+func resolveZip64EOCD(f *os.File, size, eocdOffset int64, ledger *execLedger) (cdOffset, cdSize int64, cdEntries uint64, ok bool, err error) {
 	const (
 		zip64LocatorLen = 20
 		zip64EOCDLen    = 56
 	)
 	if f == nil || size < 0 || eocdOffset < zip64LocatorLen {
-		return 0, 0, 0, false
+		return 0, 0, 0, false, nil
 	}
 	var loc [zip64LocatorLen]byte
-	if n, err := f.ReadAt(loc[:], eocdOffset-zip64LocatorLen); err != nil || n != zip64LocatorLen {
-		return 0, 0, 0, false
+	if readOK, qErr := readAtWithQuota(f, loc[:], eocdOffset-zip64LocatorLen, ledger); qErr != nil || !readOK {
+		return 0, 0, 0, false, qErr
 	}
 	if loc[0] != 0x50 || loc[1] != 0x4b || loc[2] != 0x06 || loc[3] != 0x07 {
-		return 0, 0, 0, false
+		return 0, 0, 0, false, nil
 	}
 	if binary.LittleEndian.Uint32(loc[4:8]) != 0 || binary.LittleEndian.Uint32(loc[16:20]) != 1 {
-		return 0, 0, 0, false
+		return 0, 0, 0, false, nil
 	}
 	z64OffU := binary.LittleEndian.Uint64(loc[8:16])
 	if z64OffU > uint64(eocdOffset-zip64LocatorLen) {
-		return 0, 0, 0, false
+		return 0, 0, 0, false, nil
 	}
 	z64Off := int64(z64OffU)
 	if z64Off+zip64EOCDLen > eocdOffset-zip64LocatorLen {
-		return 0, 0, 0, false
+		return 0, 0, 0, false, nil
 	}
 	var z64 [zip64EOCDLen]byte
-	if n, err := f.ReadAt(z64[:], z64Off); err != nil || n != zip64EOCDLen {
-		return 0, 0, 0, false
+	if readOK, qErr := readAtWithQuota(f, z64[:], z64Off, ledger); qErr != nil || !readOK {
+		return 0, 0, 0, false, qErr
 	}
 	if z64[0] != 0x50 || z64[1] != 0x4b || z64[2] != 0x06 || z64[3] != 0x06 {
-		return 0, 0, 0, false
+		return 0, 0, 0, false, nil
 	}
 	cdEntries = binary.LittleEndian.Uint64(z64[32:40])
 	cdSizeU := binary.LittleEndian.Uint64(z64[40:48])
 	cdOffU := binary.LittleEndian.Uint64(z64[48:56])
 	if cdSizeU > uint64(size) || cdOffU > uint64(size) {
-		return 0, 0, 0, false
+		return 0, 0, 0, false, nil
 	}
-	return int64(cdOffU), int64(cdSizeU), cdEntries, true
+	return int64(cdOffU), int64(cdSizeU), cdEntries, true, nil
 }
 
-func findZipEOCD(f *os.File, size int64) (cdOffset, cdSize, eocdOffset int64, cdEntries uint64, ok bool) {
+func findZipEOCD(f *os.File, size int64, ledger *execLedger) (cdOffset, cdSize, eocdOffset int64, cdEntries uint64, ok bool, err error) {
 	const (
-		minEOCDLen       = 22
-		maxEOCDSearchLen = 65535 + minEOCDLen
-		fastTailLen      = 1024
-		uint16Max        = 0xffff
-		uint32Max        = 0xffffffff
+		minEOCDLen  = 22
+		fastTailLen = 1024
+		uint16Max   = 0xffff
+		uint32Max   = 0xffffffff
 	)
 	if f == nil || size < minEOCDLen {
-		return 0, 0, 0, 0, false
+		return 0, 0, 0, 0, false, nil
 	}
 
 	var tailBuf [fastTailLen]byte
 	tailLen := int(min(size, int64(fastTailLen)))
 	tailStart := size - int64(tailLen)
-	if n, err := f.ReadAt(tailBuf[:tailLen], tailStart); err != nil || n != tailLen {
-		return 0, 0, 0, 0, false
+	if readOK, qErr := readAtWithQuota(f, tailBuf[:tailLen], tailStart, ledger); qErr != nil || !readOK {
+		return 0, 0, 0, 0, false, qErr
 	}
 	cdOffset, cdSize, eocdOffset, cdEntries, ok = findZipEOCDInSlice(tailBuf[:tailLen], tailStart)
 	if !ok && size > int64(fastTailLen) {
-		searchLen := int(min(size, int64(maxEOCDSearchLen)))
+		searchLen := int(min(size, int64(maxZipEOCDSearchLen)))
+		if int64(searchLen) > ledger.remainingReadBytes() {
+			return 0, 0, 0, 0, false, readQuotaExceededError()
+		}
 		searchStart := size - int64(searchLen)
-		searchBuf := make([]byte, searchLen)
-		if n, err := f.ReadAt(searchBuf, searchStart); err != nil || n != searchLen {
-			return 0, 0, 0, 0, false
+		bufPtr := zipEOCDFallbackBufPool.Get().(*[maxZipEOCDSearchLen]byte)
+		defer zipEOCDFallbackBufPool.Put(bufPtr)
+		searchBuf := bufPtr[:searchLen]
+		if readOK, qErr := readAtWithQuota(f, searchBuf, searchStart, ledger); qErr != nil || !readOK {
+			return 0, 0, 0, 0, false, qErr
 		}
 		cdOffset, cdSize, eocdOffset, cdEntries, ok = findZipEOCDInSlice(searchBuf, searchStart)
 	}
 	if !ok {
-		return 0, 0, 0, 0, false
+		return 0, 0, 0, 0, false, nil
 	}
 
 	needZip64 := cdSize == uint32Max || cdOffset == uint32Max
-	if needZip64 || ((cdEntries == uint16Max || cdSize == uint16Max) && hasZip64Locator(f, eocdOffset)) {
-		z64Off, z64Size, z64Entries, z64OK := resolveZip64EOCD(f, size, eocdOffset)
+	checkZip64 := needZip64
+	if !checkZip64 && (cdEntries == uint16Max || cdSize == uint16Max) {
+		var qErr error
+		checkZip64, qErr = hasZip64Locator(f, eocdOffset, ledger)
+		if qErr != nil {
+			return 0, 0, 0, 0, false, qErr
+		}
+	}
+	if checkZip64 {
+		z64Off, z64Size, z64Entries, z64OK, qErr := resolveZip64EOCD(f, size, eocdOffset, ledger)
+		if qErr != nil {
+			return 0, 0, 0, 0, false, qErr
+		}
 		if z64OK {
 			cdOffset, cdSize, cdEntries = z64Off, z64Size, z64Entries
 		} else if needZip64 {
-			return 0, 0, 0, 0, false
+			return 0, 0, 0, 0, false, nil
 		}
 	}
 
 	if cdOffset < 0 || cdSize < 0 || cdOffset > eocdOffset || cdSize > eocdOffset-cdOffset || eocdOffset >= size {
-		return 0, 0, 0, 0, false
+		return 0, 0, 0, 0, false, nil
 	}
-	return cdOffset, cdSize, eocdOffset, cdEntries, true
+	return cdOffset, cdSize, eocdOffset, cdEntries, true, nil
 }
 
 var zipVerifyBufPool = sync.Pool{
