@@ -31,6 +31,16 @@ var (
 	// vm.RunProgram(interruptTriggerProg) after vm.Interrupt(msg) produces a genuine
 	// uncatchable *goja.InterruptedError that unwinds try/catch and Go loops alike.
 	interruptTriggerProg = goja.MustCompile("<regexp-timeout>", "0", false)
+	regExpGuardInitProg  = goja.MustCompile("<regexp-guard-init>", `({
+		source: Object.getOwnPropertyDescriptor(RegExp.prototype, "source").get,
+		global: Object.getOwnPropertyDescriptor(RegExp.prototype, "global").get,
+		ignoreCase: Object.getOwnPropertyDescriptor(RegExp.prototype, "ignoreCase").get,
+		multiline: Object.getOwnPropertyDescriptor(RegExp.prototype, "multiline").get,
+		dotAll: Object.getOwnPropertyDescriptor(RegExp.prototype, "dotAll").get,
+		unicode: Object.getOwnPropertyDescriptor(RegExp.prototype, "unicode").get,
+		sticky: Object.getOwnPropertyDescriptor(RegExp.prototype, "sticky").get,
+		iterProto: Object.getPrototypeOf(/(?:)/g[Symbol.matchAll]("")),
+	})`, false)
 
 	activeVMRegExpBudgetsMu sync.RWMutex
 	activeVMRegExpBudgets   = make(map[*goja.Runtime]vmRegExpBudget)
@@ -177,22 +187,25 @@ func installRegExpGuard(vm *goja.Runtime) {
 	if !ok {
 		return
 	}
-	origSourceGetter := mustGetOwnGetter(vm, regExpProto, "source")
-	origGlobalGetter := mustGetOwnGetter(vm, regExpProto, "global")
-	origIgnoreGetter := mustGetOwnGetter(vm, regExpProto, "ignoreCase")
-	origMultiGetter := mustGetOwnGetter(vm, regExpProto, "multiline")
-	origDotAllGetter := mustGetOwnGetter(vm, regExpProto, "dotAll")
-	origUniGetter := mustGetOwnGetter(vm, regExpProto, "unicode")
-	origStickyGetter := mustGetOwnGetter(vm, regExpProto, "sticky")
+	initVal, err := vm.RunProgram(regExpGuardInitProg)
+	if err != nil {
+		return
+	}
+	initObj, ok := initVal.(*goja.Object)
+	if !ok {
+		return
+	}
+	origSourceGetter, _ := goja.AssertFunction(initObj.Get("source"))
+	origGlobalGetter, _ := goja.AssertFunction(initObj.Get("global"))
+	origIgnoreGetter, _ := goja.AssertFunction(initObj.Get("ignoreCase"))
+	origMultiGetter, _ := goja.AssertFunction(initObj.Get("multiline"))
+	origDotAllGetter, _ := goja.AssertFunction(initObj.Get("dotAll"))
+	origUniGetter, _ := goja.AssertFunction(initObj.Get("unicode"))
+	origStickyGetter, _ := goja.AssertFunction(initObj.Get("sticky"))
+	iterProto, _ := initObj.Get("iterProto").(*goja.Object)
 
 	origSymReplace, _ := goja.AssertFunction(regExpProto.GetSymbol(goja.SymReplace))
 	origSymSplit, _ := goja.AssertFunction(regExpProto.GetSymbol(goja.SymSplit))
-
-	// Capture RegExpStringIteratorPrototype before replacing Symbol.matchAll.
-	var iterProto *goja.Object
-	if v, err := vm.RunString(`Object.getPrototypeOf(/(?:)/g[Symbol.matchAll](""))`); err == nil {
-		iterProto, _ = v.(*goja.Object)
-	}
 
 	g := &regExpGuard{
 		vm:               vm,
@@ -229,14 +242,6 @@ func installRegExpGuard(vm *goja.Runtime) {
 	}
 }
 
-func mustGetOwnGetter(vm *goja.Runtime, obj *goja.Object, prop string) goja.Callable {
-	v, err := vm.RunString(`Object.getOwnPropertyDescriptor(RegExp.prototype, "` + prop + `").get`)
-	if err != nil {
-		return nil
-	}
-	fn, _ := goja.AssertFunction(v)
-	return fn
-}
 
 func (g *regExpGuard) interruptTimeout(timeoutMsg string) {
 	if timeoutMsg == "" {

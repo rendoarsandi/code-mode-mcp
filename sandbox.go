@@ -807,10 +807,12 @@ func runCodeExec(req ExecRequest) (res ExecResult) {
 	setActiveVMRegExpBudget(vm, ctx, timeoutMsg)
 	defer clearActiveVMRegExpBudget(vm)
 
-	timer := time.AfterFunc(sb.timeout, func() {
-		vm.Interrupt(timeoutMsg)
+	stopInterrupt := context.AfterFunc(ctx, func() {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			vm.Interrupt(timeoutMsg)
+		}
 	})
-	defer timer.Stop()
+	defer stopInterrupt()
 
 	holder.set(sb)
 	defer holder.set(nil)
@@ -857,6 +859,9 @@ func runCodeExec(req ExecRequest) (res ExecResult) {
 	)
 	if prog != nil {
 		val, runErr = vm.RunProgram(prog)
+		if runErr == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			runErr = errors.New(timeoutMsg)
+		}
 	}
 	res = finalizeExecResult(sb, vm, req.Code, val, runErr, cfg, start)
 	writeAuditRecord(req, cfg, sb, res)
