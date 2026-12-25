@@ -7,6 +7,7 @@ import (
 	"go/parser"
 	"go/token"
 	"maps"
+	"os"
 	"reflect"
 	"slices"
 	"strconv"
@@ -199,21 +200,36 @@ func TestCodeAPIReferenceContract(t *testing.T) {
 		"timeoutMs?",
 		"maxBytes?",
 		"encoding?",
-		// fs.grep / fs.grepMany options
+		// fs.grep / fs.grepMany / fs.findSymbol / fs.callers options & defaults
 		"ignoreCase?",
 		"flags?",
-		// fs.edit editsApplied, all alias, and fs.replaceAll helper
+		"maxHits=200",
+		"maxHitsPerPattern?",
+		"maxResults=20",
+		"maxCallers=60",
+		"includeText?",
+		// zip.list / zip.read options
+		"maxEntries?",
+		"startLine?",
+		"endLine?",
+		// fs.edit editsApplied, all alias, and multi-file fs.replaceAll helper
 		"editsApplied?",
 		"all?",
-		"replaceAll(",
+		"replaceAll(pathOrPaths,",
+		"filesScanned",
+		"filesChanged",
+		"totalOccurrences",
 		// fs.editLines return shape
 		"editLines(p, s, e, rep, opts?) -> {ok,changed,file,dryRun,startLine?,endLine?,diff?,error?}",
 		// detached sh.run return shape
 		"{detached,running,ok,jobId,code,stdout,stderr,timedOut,elapsedMs}",
-		// non-enumerable sh.check / sh.checkAll stream properties
+		// non-enumerable sh.run / sh.check / sh.checkAll stream properties
 		".stdout",
 		".stderr",
 		".output",
+		".out",
+		// strict unknown-option validation
+		"TypeError",
 	}
 
 	for _, tok := range requiredTokens {
@@ -221,6 +237,131 @@ func TestCodeAPIReferenceContract(t *testing.T) {
 			t.Errorf("code_api reference missing %q", tok)
 		}
 	}
+
+	// Every method registered on the host API descriptors must appear in both apiReference and README.md.
+	readmeBytes, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatalf("read README.md: %v", err)
+	}
+	readme := string(readmeBytes)
+
+	globalsSection := extractAPIReferenceSection(t, doc, "Globals:", "fs (jailed to cwd):")
+	fsSection := extractAPIReferenceSection(t, doc, "fs (jailed to cwd):", "git (read-only):")
+	gitSection := extractAPIReferenceSection(t, doc, "git (read-only):", "zip (read-only):")
+	zipSection := extractAPIReferenceSection(t, doc, "zip (read-only):", "net (")
+	shSection := extractAPIReferenceSection(t, doc, "sh (code_exec):", "Flags & Guardrails:")
+
+	descriptorChecks := []struct {
+		ns          string
+		desc        *hostAPIDescriptor
+		apiSection  string
+		apiQualified bool
+	}{
+		{"fs", fsReadWriteDescriptor, fsSection, false},
+		{"git", gitDescriptor, gitSection, false},
+		{"zip", zipDescriptor, zipSection, false},
+		{"sh", shDescriptor, shSection, false},
+		{"console", consoleDescriptor, globalsSection, true},
+		{"out", outDescriptor, globalsSection, true},
+		{"session", sessionDescriptor, globalsSection, true},
+	}
+
+	for _, check := range descriptorChecks {
+		if len(check.desc.names) == 0 {
+			t.Fatalf("%s descriptor has no registered methods", check.ns)
+		}
+		for _, method := range check.desc.names {
+			var inAPI bool
+			if check.apiQualified {
+				inAPI = docHasNamespaceMethod(check.apiSection, check.ns, method)
+			} else {
+				inAPI = sectionHasMethodToken(check.apiSection, method)
+			}
+			if !inAPI {
+				t.Errorf("registered method %s.%s is missing from apiReference in mcp_rpc.go", check.ns, method)
+			}
+			if !docHasNamespaceMethod(readme, check.ns, method) {
+				t.Errorf("registered method %s.%s is missing from README.md", check.ns, method)
+			}
+		}
+	}
+}
+
+func extractAPIReferenceSection(t *testing.T, doc, startMarker, endMarker string) string {
+	t.Helper()
+	start := strings.Index(doc, startMarker)
+	if start < 0 {
+		t.Fatalf("apiReference missing section marker %q", startMarker)
+	}
+	rest := doc[start:]
+	if endMarker == "" {
+		return rest
+	}
+	end := strings.Index(rest, endMarker)
+	if end < 0 {
+		t.Fatalf("apiReference missing end marker %q after %q", endMarker, startMarker)
+	}
+	return rest[:end]
+}
+
+func sectionHasMethodToken(section, method string) bool {
+	for _, tok := range strings.FieldsFunc(section, func(r rune) bool {
+		switch r {
+		case ' ', '\t', '\n', '\r', '(', ')', '/', '|', ',', '{', '}', '.', ':':
+			return true
+		default:
+			return false
+		}
+	}) {
+		if tok == method {
+			return true
+		}
+	}
+	return false
+}
+
+func isJSIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+func docHasNamespaceMethod(doc, ns, method string) bool {
+	direct := ns + "." + method
+	for off := 0; off < len(doc); {
+		idx := strings.Index(doc[off:], direct)
+		if idx < 0 {
+			break
+		}
+		pos := off + idx
+		leftOK := pos == 0 || !isJSIdentByte(doc[pos-1])
+		end := pos + len(direct)
+		rightOK := end == len(doc) || !isJSIdentByte(doc[end])
+		if leftOK && rightOK {
+			return true
+		}
+		off = pos + 1
+	}
+
+	bracePrefix := ns + ".{"
+	for off := 0; off < len(doc); {
+		idx := strings.Index(doc[off:], bracePrefix)
+		if idx < 0 {
+			break
+		}
+		pos := off + idx
+		leftOK := pos == 0 || !isJSIdentByte(doc[pos-1])
+		if leftOK {
+			start := pos + len(bracePrefix)
+			if closeIdx := strings.IndexByte(doc[start:], '}'); closeIdx >= 0 {
+				for _, part := range strings.Split(doc[start:start+closeIdx], ",") {
+					if strings.TrimSpace(part) == method {
+						return true
+					}
+				}
+			}
+		}
+		off = pos + 1
+	}
+	return false
 }
 
 func expectedSchemaTypeForGoType(t *testing.T, fieldName string, typ reflect.Type) string {

@@ -57,23 +57,23 @@ fs (jailed to cwd):
   symbols(p) -> [{name,kind,receiver?,signature?,line,endLine}] (Go AST, .smali, JS/TS/Py/Rust)
   readFn(p, symOrArr, maxLines?) / readFnAt(p, line, maxLines?) -> enclosing symbol body
   grep(re, globOrDir?, opts?) -> [{file,line,text}] (parallel; .truncated; opts:{glob,maxHits,ignore,ignoreCase?,flags?})
-  grepMany(pats, globOrDir?, opts?) -> [{pattern,name?,count,truncated,skippedLargeFiles?,hits}] (single-pass; str/RegExp or {pattern,name?,glob?,ignore?,ignoreCase?,flags?,maxHits?}; .totalHits/.truncated)
+  grepMany(pats, globOrDir?, opts?) -> [{pattern,name?,count,truncated,skippedLargeFiles?,hits}] (single-pass; default maxHits=200; str/RegExp or {pattern,name?,glob?,ignore?,ignoreCase?,flags?,maxHits?}; opts:{glob?,pattern?,maxHitsPerPattern?,maxHits?,max?,ignore?,ignoreCase?,flags?}; .totalHits/.truncated)
   grepFn(re, globOrDir?, opts?) -> deduplicated enclosing functions (default maxFns=8; opts:{glob,maxFns,maxLines,ignore,ignoreCase?,flags?})
-  findSymbol(name, globOrDir?, opts?) -> definitions ({includeText?})
-  callers(sym, globOrDir?, opts?) -> whole-word callers grouped by function
+  findSymbol(name, globOrDir?, opts?) -> definitions (default maxResults=20, cap 100; opts:{glob?,pattern?,maxResults?,max?,maxLines?,includeText?,ignore?})
+  callers(sym, globOrDir?, opts?) -> whole-word callers grouped by function (default maxCallers=60, cap 100; opts:{glob?,pattern?,maxCallers?,max?,maxLines?,includeText?,ignore?})
   edit(p, target, rep, opts?) / edit(p, {target,replacement} | [{target,replacement,...}], opts?) -> {ok,changed,occurrences,editsApplied?,file,dryRun,diff?,error?} (opts:{optional?,soft?,replaceAll?,all?,wholeWord?,expectCount?,maxReplacements?}; aliases old/new, find/replace)
-  replaceAll(p, target, rep, opts?) -> same as edit with replaceAll:true default (combine w/ wholeWord:true for renames)
+  replaceAll(pathOrPaths, target, rep, opts?) -> single path: same as edit (replaceAll:true); path array: defaults {replaceAll:true,optional:true} -> {ok,changed,dryRun,filesScanned,filesChanged,totalOccurrences,files,errors?} (combine w/ wholeWord:true for renames)
   editLines(p, s, e, rep, opts?) -> {ok,changed,file,dryRun,startLine?,endLine?,diff?,error?} (1-based inclusive range replace; opts:{expectStart?,expectEnd?,soft?})
   write(p, content) / commit() / revert()
 
 git (read-only): status() | diff(statOrOpts?) ({stat,staged/cached,maxLines,path/paths}) | log(optsOrN?) ({n/maxCount/limit/count,stat,patch,oneline,rev/ref,grep,author,since,maxLines,path/paths}) | show(rev?, opts?) ({rev/ref,stat,patch,maxLines,path/paths})
-zip (read-only): list(p, globOrOpts?) | read(p, entry, startOrOpts?, end?) | grep(p, re, globOrOpts?, opts?) (opts:{glob,maxHits,ignore,ignoreCase?,flags?,includeBinary?})
+zip (read-only): list(p, globOrOpts?) (opts:{glob?,pattern?,maxEntries?,max?,ignore?}) | read(p, entry, startOrOpts?, end?) (opts:{startLine?,endLine?,maxBytes?,encoding?}) | grep(p, re, globOrOpts?, opts?) (opts:{glob,maxHits,ignore,ignoreCase?,flags?,includeBinary?})
 net (opt-in via -allow-fetch + -fetch-allow-hosts): fetch(url, opts?) -> {ok,status,statusText,url,method,headers,body,truncated,bytes,durationMs,json()} (opts:{method?,headers?,body?,timeoutMs?,maxBytes?,encoding?}; read-only allows GET/HEAD)
-sh (code_exec): $(cmd) | quote(v) | tmpFile(name,src) | tmpDir() | run(cmd,opts?) (detached -> {detached,running,ok,jobId,code,stdout,stderr,timedOut,elapsedMs}) | check(cmd,optsOrRe?) | parallel(cmds,opts?) | checkAll(cmds,opts?) (check/checkAll expose non-enumerable .stdout/.stderr and lazy .output) | spawn/jobs/wait/kill
+sh (code_exec): $(cmd) | quote(v) | tmpFile(name,src) | tmpDir() | run(cmd,opts?) (exposes non-enumerable .out alias for .output; detached -> {detached,running,ok,jobId,code,stdout,stderr,timedOut,elapsedMs}) | check(cmd,optsOrRe?) | parallel(cmds,opts?) | checkAll(cmds,opts?) (check/checkAll expose non-enumerable .stdout/.stderr and lazy .output/.out) | spawn/jobs/wait/kill
 
 Flags & Guardrails:
   -cwd / CODE_MODE_CWD | -workers / CODE_MODE_WORKERS (default 8) | -default-session / CODE_MODE_DEFAULT_SESSION | -audit-log / CODE_MODE_AUDIT_LOG | -allow-fetch / CODE_MODE_ALLOW_FETCH | -fetch-allow-hosts / CODE_MODE_FETCH_ALLOW_HOSTS
-  Sticky cwd; atomic:true default; dryRun disables shell; diffMode: auto|stat|compact|full|none; max 40 shell / 40 net / 64MiB read / 64MiB stat scan / 8 jobs; timeout 15s read/90s exec (max 300s).`
+  Sticky cwd; atomic:true default; dryRun disables shell; diffMode: auto|stat|compact|full|none; strict opts validation (unknown option keys throw TypeError listing valid keys); max 40 shell / 40 net / 64MiB read / 64MiB stat scan / 8 jobs; timeout 15s read/90s exec (max 300s).`
 
 const serverInstructions = "Goja ES6 (no top-level await/import; always use fs.*). Multi-pattern: fs.grepMany. Stay <=9600B/call: return objects (no JSON.stringify null,2), fs.readLines(p) (no manual numbering), fs.readMany <=8KB, parallel code_read >8KB. Batch edits+gofmt+tests in 1 code_exec (diffMode:'stat'; fs.replaceAll for renames; compact sh.run/sh.check). Default to run_command only for long/daemon builds and worktree git. Keep answers concise."
 

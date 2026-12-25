@@ -296,9 +296,10 @@ func TestWorktreeArmPromptSignaturesAndHelpers(t *testing.T) {
 	hybrid := bench.WorktreeArmPrompt("hybrid", "/tmp/wt", "sample task")
 	codemode := bench.WorktreeArmPrompt("codemode", "/tmp/wt", "sample task")
 
-	// Both hybrid and codemode prompts must show optional '?' markers on search and read helpers.
+	// Both hybrid and codemode prompts must show fs.exists and optional '?' markers on search and read helpers.
 	optionalSigs := []string{
-		"fs.callers(sym, glob?, {ignore}?)",
+		"fs.exists(path)",
+		"fs.callers(sym, glob?, opts?)",
 		"fs.grepMany(pats, globOrDir?, opts?)",
 		"fs.readFn(path, symOrArr, maxLines?)",
 		"fs.readFnAt(path, line, maxLines?)",
@@ -326,9 +327,69 @@ func TestWorktreeArmPromptSignaturesAndHelpers(t *testing.T) {
 		".stdout",
 		".stderr",
 		".output",
+		".out",
 	} {
 		if !strings.Contains(codemode, tok) {
 			t.Errorf("WorktreeArmPrompt(codemode) missing expected helper detail %q", tok)
 		}
+	}
+}
+
+func TestDocSurfacesRuntimeParity(t *testing.T) {
+	readme := readPolicyFile(t, "README.md")
+	skill := readPolicyFile(t, "skills/code-mode/SKILL.md")
+	hybrid := bench.WorktreeArmPrompt("hybrid", "/tmp/wt", "sample task")
+	codemode := bench.WorktreeArmPrompt("codemode", "/tmp/wt", "sample task")
+
+	// Multi-file fs.replaceAll signature, array optional:true default, and batch return shape.
+	for name, content := range map[string]string{
+		"apiReference":              apiReference,
+		"README.md":                 readme,
+		"skills/code-mode/SKILL.md": skill,
+	} {
+		for _, tok := range []string{
+			"replaceAll(pathOrPaths,",
+			"filesScanned",
+			"filesChanged",
+			"totalOccurrences",
+			"TypeError",
+			".out",
+		} {
+			if !strings.Contains(content, tok) {
+				t.Errorf("%s missing runtime-parity token %q", name, tok)
+			}
+		}
+		if !strings.Contains(content, "optional: true") && !strings.Contains(content, "optional:true") {
+			t.Errorf("%s missing array-mode optional:true default for fs.replaceAll", name)
+		}
+	}
+
+	// SKILL.md Quick Pattern 7 must use single-call batch fs.replaceAll(files, ...) instead of a per-file loop.
+	if !strings.Contains(skill, "fs.replaceAll(files,") {
+		t.Errorf("skills/code-mode/SKILL.md Quick Pattern 7 must use batch fs.replaceAll(files, ...)")
+	}
+	if strings.Contains(skill, "fs.replaceAll(f,") {
+		t.Errorf("skills/code-mode/SKILL.md must not teach per-file loop fs.replaceAll(f, ...) in Quick Pattern 7")
+	}
+
+	// fs.exists must be documented across all helper/prompt surfaces.
+	for name, content := range map[string]string{
+		"README.md":                   readme,
+		"skills/code-mode/SKILL.md":   skill,
+		"WorktreeArmPrompt(hybrid)":   hybrid,
+		"WorktreeArmPrompt(codemode)": codemode,
+	} {
+		if !strings.Contains(content, "fs.exists(path)") {
+			t.Errorf("%s missing fs.exists(path)", name)
+		}
+	}
+
+	// README.md git.show must include rev/ref and path/paths options.
+	gitShowLine := findLineWithPrefix(readme, "  - `git.status()`")
+	if gitShowLine == "" {
+		t.Fatal("README.md missing git helper bullet")
+	}
+	if !strings.Contains(gitShowLine, "`git.show(rev?, opts?)` (`{ rev/ref, stat, patch, path/paths, maxLines }`)") {
+		t.Errorf("README.md git.show options out of sync with sandbox_git.go: %s", gitShowLine)
 	}
 }
