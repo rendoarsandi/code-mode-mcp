@@ -1,15 +1,59 @@
 package main
 
-import "strings"
+import (
+	"bytes"
+	"strings"
+)
 
 // braceScanState tracks multi-line lexical state (block comments, backtick strings/template literals,
 // and JS regex literals) so braces inside comments/strings/regexes never corrupt block boundaries.
 type braceScanState struct {
-	isGo           bool
-	isJS           bool
-	inBlockComment bool
-	inBacktick     bool
-	tplExprDepths  []int // nested `${ ... }` brace depths inside JS template literals
+	isGo            bool
+	isJS            bool
+	inBlockComment  bool
+	inBacktick      bool
+	tplExprLen      int
+	tplExprBuf      [4]int
+	tplExprOverflow []int // nested `${ ... }` brace depths beyond inline capacity 4
+}
+
+func (st *braceScanState) hasTplExpr() bool {
+	return st.tplExprLen > 0
+}
+
+func (st *braceScanState) pushTplExpr() {
+	if st.tplExprLen < len(st.tplExprBuf) {
+		st.tplExprBuf[st.tplExprLen] = 1
+		st.tplExprLen++
+		return
+	}
+	st.tplExprOverflow = append(st.tplExprOverflow, 1)
+}
+
+func (st *braceScanState) incTplExpr() {
+	if n := len(st.tplExprOverflow); n > 0 {
+		st.tplExprOverflow[n-1]++
+		return
+	}
+	st.tplExprBuf[st.tplExprLen-1]++
+}
+
+func (st *braceScanState) decTplExpr() bool {
+	if n := len(st.tplExprOverflow); n > 0 {
+		st.tplExprOverflow[n-1]--
+		if st.tplExprOverflow[n-1] == 0 {
+			st.tplExprOverflow = st.tplExprOverflow[:n-1]
+			return true
+		}
+		return false
+	}
+	top := st.tplExprLen - 1
+	st.tplExprBuf[top]--
+	if st.tplExprBuf[top] == 0 {
+		st.tplExprLen = top
+		return true
+	}
+	return false
 }
 
 func isJSOrTSExt(ext string) bool {
@@ -180,7 +224,7 @@ func (st *braceScanState) scanBacktick(line string, i int) (int, byte) {
 		if st.isJS && c == '$' && i+1 < n && line[i+1] == '{' {
 			// Enter JS template interpolation expression; braces inside are real code.
 			st.inBacktick = false
-			st.tplExprDepths = append(st.tplExprDepths, 1)
+			st.pushTplExpr()
 			return i + 2, '{'
 		}
 		i++
@@ -239,13 +283,10 @@ func (st *braceScanState) scanSlashToken(line string, i, segStart int, inlineCom
 }
 
 func (st *braceScanState) scanCloseBrace(line string, i, segStart int) (nextI, nextSegStart, delta int) {
-	if len(st.tplExprDepths) == 0 {
+	if !st.hasTplExpr() {
 		return i + 1, segStart, -1
 	}
-	top := len(st.tplExprDepths) - 1
-	st.tplExprDepths[top]--
-	if st.tplExprDepths[top] == 0 {
-		st.tplExprDepths = st.tplExprDepths[:top]
+	if st.decTplExpr() {
 		st.inBacktick = true
 		nextI, _ = st.scanBacktick(line, i+1)
 		if !st.inBacktick {
@@ -313,15 +354,15 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 			parenDelta--
 			i++
 		case '{':
-			if len(st.tplExprDepths) > 0 {
-				st.tplExprDepths[len(st.tplExprDepths)-1]++
+			if st.hasTplExpr() {
+				st.incTplExpr()
 			} else {
 				opened++
 				delta++
 			}
 			i++
 		case '}':
-			if len(st.tplExprDepths) == 0 {
+			if !st.hasTplExpr() {
 				delta--
 				i++
 			} else {
@@ -341,17 +382,28 @@ type lineScan struct {
 	parenDelta int
 }
 
+type lineScanEntry struct {
+	scan lineScan
+	line string
+}
+
 // lineScanRing streams lexical scans on demand into a fixed stack-allocated
 // 16-entry ring buffer, supporting up to 15 lines of lookahead without
-// allocating a per-file []lineScan slice.
+// allocating a per-file []lineScan or []string slice.
 type lineScanRing struct {
-	lines   []string
+	data    []byte
+	pos     int
+	eof     bool
+	lines   []string // non-nil only when initialized from pre-split []string
 	st      braceScanState
-	ring    [16]lineScan
+	ring    [16]lineScanEntry
 	scanned int
 }
 
 func (r *lineScanRing) init(lines []string, isGo, isJS bool) {
+	r.data = nil
+	r.pos = 0
+	r.eof = len(lines) == 0
 	r.lines = lines
 	r.st = braceScanState{
 		isGo: isGo,
@@ -360,35 +412,95 @@ func (r *lineScanRing) init(lines []string, isGo, isJS bool) {
 	r.scanned = 0
 }
 
-// at returns the scan for lookahead line idx, buffering newly scanned lines in
-// r.ring so subsequent scans reuse them without rescanning.
-func (r *lineScanRing) at(idx int) lineScan {
+func (r *lineScanRing) initBytes(data []byte, isGo, isJS bool) {
+	r.data = data
+	r.pos = 0
+	r.eof = false
+	r.lines = nil
+	r.st = braceScanState{
+		isGo: isGo,
+		isJS: isJS,
+	}
+	r.scanned = 0
+}
+
+// nextRawLine advances the underlying line source by one line and returns a
+// read-only string view and ok=true, or ("", false) after all lines have been
+// consumed. In byte mode, line boundaries match strings.Split(string(data), "\n").
+func (r *lineScanRing) nextRawLine() (string, bool) {
+	if r.lines != nil {
+		if r.scanned >= len(r.lines) {
+			r.eof = true
+			return "", false
+		}
+		return r.lines[r.scanned], true
+	}
+	if r.eof {
+		return "", false
+	}
+	nl := bytes.IndexByte(r.data[r.pos:], '\n')
+	if nl < 0 {
+		line := bytesToReadOnlyString(r.data[r.pos:])
+		r.pos = len(r.data)
+		r.eof = true
+		return line, true
+	}
+	line := bytesToReadOnlyString(r.data[r.pos : r.pos+nl])
+	r.pos += nl + 1
+	return line, true
+}
+
+// entryAt returns the scan and read-only line view for lookahead line idx,
+// buffering newly scanned lines in r.ring so subsequent scans reuse them
+// without rescanning. Returns (zero, false) when idx is past EOF.
+func (r *lineScanRing) entryAt(idx int) (lineScanEntry, bool) {
 	for r.scanned <= idx {
+		line, ok := r.nextRawLine()
+		if !ok {
+			return lineScanEntry{}, false
+		}
 		atCode := r.st.atCodeLevel()
-		opened, delta, pDelta := r.st.scanLine(r.lines[r.scanned])
-		r.ring[r.scanned&15] = lineScan{
-			atCode:     atCode,
-			opened:     opened,
-			delta:      delta,
-			parenDelta: pDelta,
+		opened, delta, pDelta := r.st.scanLine(line)
+		r.ring[r.scanned&15] = lineScanEntry{
+			scan: lineScan{
+				atCode:     atCode,
+				opened:     opened,
+				delta:      delta,
+				parenDelta: pDelta,
+			},
+			line: line,
 		}
 		r.scanned++
 	}
-	return r.ring[idx&15]
+	return r.ring[idx&15], true
+}
+
+// at returns the scan for lookahead line idx, buffering newly scanned lines in
+// r.ring so subsequent scans reuse them without rescanning.
+func (r *lineScanRing) at(idx int) lineScan {
+	ent, _ := r.entryAt(idx)
+	return ent.scan
 }
 
 // looksLikeMultilineMethod peeks ahead from a line matching `name(` using the
 // streaming line scan ring to verify that the matching `)` is followed by `{`
 // (optionally with a `: ReturnType` annotation) rather than `;`/`,`/`.`.
-func looksLikeMultilineMethod(lines []string, ring *lineScanRing, startIdx int, startScan lineScan) bool {
+func looksLikeMultilineMethod(ring *lineScanRing, startIdx int, startLine string, startScan lineScan) bool {
 	parenDepth := 0
-	maxLook := min(startIdx+15, len(lines))
+	maxLook := startIdx + 15
 	for i := startIdx; i < maxLook; i++ {
 		var sc lineScan
+		var line string
 		if i == startIdx {
 			sc = startScan
+			line = startLine
 		} else {
-			sc = ring.at(i)
+			ent, ok := ring.entryAt(i)
+			if !ok {
+				return false
+			}
+			sc = ent.scan
+			line = ent.line
 		}
 		parenDepth += sc.parenDelta
 		if parenDepth <= 0 {
@@ -396,12 +508,14 @@ func looksLikeMultilineMethod(lines []string, ring *lineScanRing, startIdx int, 
 				return true
 			}
 			// Check the text after the final `)` on this line, or `{` on the immediate next line.
-			trimmed := strings.TrimSpace(lines[i])
+			trimmed := strings.TrimSpace(line)
 			if strings.HasSuffix(trimmed, ";") || strings.HasSuffix(trimmed, ",") {
 				return false
 			}
-			if i+1 < maxLook && strings.HasPrefix(strings.TrimSpace(lines[i+1]), "{") {
-				return true
+			if i+1 < maxLook {
+				if nextEnt, ok := ring.entryAt(i + 1); ok && strings.HasPrefix(strings.TrimSpace(nextEnt.line), "{") {
+					return true
+				}
 			}
 			return false
 		}

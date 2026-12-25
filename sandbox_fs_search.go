@@ -211,34 +211,15 @@ func fsGrepFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 	if _, err := sb.scanEntriesParallelWithSymbols(entries, opts.maxCount, func(idx int, rel string, data []byte, symScratch []symbolInfo) (int, []symbolInfo) {
 		var lineCount int
 		var initialized bool
-		var zeroCopySyms bool
 		var cursor symbolCursor
 		var local []*grepFnEntry
 		var seen map[grepFnKey]*grepFnEntry
 		matcher.scanLines(data, func(lineNum int, _ []byte) bool {
 			if !initialized {
 				initialized = true
-				var syms []symbolInfo
-				isGo := strings.EqualFold(filepath.Ext(rel), ".go")
-				if isGo {
-					if goSyms, ok := extractGoSymbolsFromBytesInto(rel, data, symScratch); ok {
-						syms = goSyms
-						symScratch = goSyms
-						lineCount = bytes.Count(data, newlineByteSlice) + 1
-						zeroCopySyms = true
-					}
-				}
-				if !zeroCopySyms {
-					text := string(data)
-					lines := strings.Split(text, "\n")
-					lineCount = len(lines)
-					if isGo {
-						syms = extractSymbolsFromLinesNonASTInto(rel, ".go", lines, symScratch)
-					} else {
-						syms = extractSymbolsWithTextInto(rel, text, lines, symScratch)
-					}
-					symScratch = syms
-				}
+				syms := extractSymbolsFromBytesInto(rel, data, symScratch)
+				symScratch = syms
+				lineCount = bytes.Count(data, newlineByteSlice) + 1
 				cursor = newSymbolCursor(syms)
 				local = make([]*grepFnEntry, 0, 4)
 			}
@@ -267,20 +248,9 @@ func fsGrepFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 			if len(local) >= opts.maxCount+1 {
 				return false
 			}
-			storedSymbol := fn.Symbol
-			storedReceiver := fn.Receiver
-			storedSignature := fn.Signature
-			if zeroCopySyms {
-				if storedSymbol != "" {
-					storedSymbol = strings.Clone(storedSymbol)
-				}
-				if storedReceiver != "" {
-					storedReceiver = strings.Clone(storedReceiver)
-				}
-				if storedSignature != "" {
-					storedSignature = strings.Clone(storedSignature)
-				}
-			}
+			storedSymbol := strings.Clone(fn.Symbol)
+			storedReceiver := strings.Clone(fn.Receiver)
+			storedSignature := strings.Clone(fn.Signature)
 			hitLines := make([]int, 1, 4)
 			hitLines[0] = lineNum
 			entry := &grepFnEntry{
@@ -359,9 +329,8 @@ func fsFindSymbol(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Va
 		} else if !mayDeclareNonGoSymbol(ext, data, baseBytes) {
 			return 0, symScratch
 		}
-		text := string(data)
-		syms := extractSymbolsInto(rel, text, symScratch)
-		var lines []string
+		syms := extractSymbolsFromBytesInto(rel, data, symScratch)
+		lineCount := 0
 		var local []symHit
 		for _, sym := range syms {
 			if !matchesSymbolQuery(sym, query) {
@@ -369,19 +338,19 @@ func fsFindSymbol(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Va
 			}
 			h := symHit{
 				File:      rel,
-				Name:      sym.Name,
+				Name:      strings.Clone(sym.Name),
 				Kind:      sym.Kind,
-				Receiver:  sym.Receiver,
-				Signature: sym.Signature,
+				Receiver:  strings.Clone(sym.Receiver),
+				Signature: strings.Clone(sym.Signature),
 				Line:      sym.Line,
 				EndLine:   sym.EndLine,
 			}
 			if opts.includeText {
-				if lines == nil {
-					lines = strings.Split(text, "\n")
+				if lineCount == 0 {
+					lineCount = bytes.Count(data, newlineByteSlice) + 1
 				}
-				fn := buildFnResult(rel, sym.Name, lines, sym.Line-1, sym.EndLine-1, opts.maxLines, nil)
-				h.Text = fn.Text
+				fn := buildFnResultMeta(rel, h.Name, lineCount, sym.Line-1, sym.EndLine-1, opts.maxLines, nil)
+				h.Text = formatFnResultTextBytes(data, fn.StartLine, fn.EndLine)
 				h.Truncated = fn.Truncated
 			}
 			local = append(local, h)
@@ -424,10 +393,8 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 	}
 	perFile := make([][]*callerEntry, len(entries))
 	if _, err := sb.scanEntriesParallelWithSymbols(entries, opts.maxCount, func(idx int, rel string, data []byte, symScratch []symbolInfo) (int, []symbolInfo) {
-		var lines []string
 		var lineCount int
 		var initialized bool
-		var zeroCopySyms bool
 		var cursor symbolCursor
 		var defLines map[int]bool
 		var local []*callerEntry
@@ -436,27 +403,9 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 		matcher.scanLines(data, func(lineNum int, lineBytes []byte) bool {
 			if !initialized {
 				initialized = true
-				var syms []symbolInfo
-				isGo := strings.EqualFold(filepath.Ext(rel), ".go")
-				if isGo {
-					if goSyms, ok := extractGoSymbolsFromBytesInto(rel, data, symScratch); ok {
-						syms = goSyms
-						symScratch = goSyms
-						lineCount = bytes.Count(data, newlineByteSlice) + 1
-						zeroCopySyms = true
-					}
-				}
-				if !zeroCopySyms {
-					text := string(data)
-					lines = strings.Split(text, "\n")
-					lineCount = len(lines)
-					if isGo {
-						syms = extractSymbolsFromLinesNonASTInto(rel, ".go", lines, symScratch)
-					} else {
-						syms = extractSymbolsWithTextInto(rel, text, lines, symScratch)
-					}
-					symScratch = syms
-				}
+				syms := extractSymbolsFromBytesInto(rel, data, symScratch)
+				symScratch = syms
+				lineCount = bytes.Count(data, newlineByteSlice) + 1
 				cursor = newSymbolCursor(syms)
 				for _, s := range syms {
 					if s.Name == baseName {
@@ -500,11 +449,7 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 			if existing != nil {
 				existing.HitLines = append(existing.HitLines, lineNum)
 				if len(existing.Snippets) < 3 {
-					if zeroCopySyms {
-						existing.Snippets = append(existing.Snippets, formatCallerSnippetBytes(lineBytes))
-					} else {
-						existing.Snippets = append(existing.Snippets, formatCallerSnippet(lines[lineNum-1]))
-					}
+					existing.Snippets = append(existing.Snippets, formatCallerSnippetBytes(lineBytes))
 				}
 				return true
 			}
@@ -512,21 +457,11 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 				return false
 			}
 			storedCaller := callerName
-			storedReceiver := fn.Receiver
-			if zeroCopySyms {
-				if callerName != "<top-level>" {
-					storedCaller = strings.Clone(callerName)
-				}
-				if storedReceiver != "" {
-					storedReceiver = strings.Clone(storedReceiver)
-				}
+			if callerName != "<top-level>" {
+				storedCaller = strings.Clone(callerName)
 			}
-			var snippet string
-			if zeroCopySyms {
-				snippet = formatCallerSnippetBytes(lineBytes)
-			} else {
-				snippet = formatCallerSnippet(lines[lineNum-1])
-			}
+			storedReceiver := strings.Clone(fn.Receiver)
+			snippet := formatCallerSnippetBytes(lineBytes)
 			hitLines := make([]int, 1, 4)
 			hitLines[0] = lineNum
 			snippets := make([]string, 1, 3)

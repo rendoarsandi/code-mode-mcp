@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -615,29 +614,13 @@ func appendReadSmartSection(b *strings.Builder, p readSmartPrepared, share int, 
 	}
 
 	if opts.Symbols && supportsSymbolExtraction(p.entry.Rel) {
-		var text string
-		lines := p.entry.Lines
 		syms := p.entry.Symbols
 		symsReady := p.entry.SymbolsReady
 		if !symsReady {
-			if strings.EqualFold(filepath.Ext(p.entry.Rel), ".go") {
-				if goSyms, ok := extractGoSymbolsFromBytes(p.entry.Rel, p.entry.Data); ok {
-					syms = goSyms
-					symsReady = true
-				} else {
-					text = string(p.entry.Data)
-					lines = strings.Split(text, "\n")
-					syms = extractSymbolsFromLinesNonAST(p.entry.Rel, ".go", lines)
-					symsReady = true
-				}
-			} else {
-				text = string(p.entry.Data)
-				if lines == nil {
-					lines = strings.Split(text, "\n")
-				}
-			}
+			syms = extractSymbolsFromBytesInto(p.entry.Rel, p.entry.Data, nil)
+			symsReady = true
 		}
-		return appendReadSmartOutlineWithSymbolsFrom(b, p.entry.Rel, text, p.entry.Data, lines, p.lineCount, syms, symsReady, len(p.entry.Data), share, opts)
+		return appendReadSmartOutlineWithSymbolsFrom(b, p.entry.Rel, "", p.entry.Data, p.entry.Lines, p.lineCount, syms, symsReady, len(p.entry.Data), share, opts)
 	}
 	return appendReadSmartOutlineFromBytes(b, p.entry.Rel, p.entry.Data, p.lineCount, share, opts)
 }

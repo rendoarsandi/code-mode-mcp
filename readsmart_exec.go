@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -211,23 +210,7 @@ func prepareSmartEntryWithSymbols(entry readSmartEntry, opts readSmartOptions, s
 			return entry
 		}
 	}
-	if strings.EqualFold(filepath.Ext(entry.Rel), ".go") {
-		if syms, ok := extractGoSymbolsFromBytes(entry.Rel, entry.Data); ok {
-			entry.Symbols = syms
-			entry.SymbolsReady = true
-			return entry
-		}
-		text := string(entry.Data)
-		lines := strings.Split(text, "\n")
-		entry.Lines = lines
-		entry.Symbols = extractSymbolsFromLinesNonAST(entry.Rel, ".go", lines)
-		entry.SymbolsReady = true
-		return entry
-	}
-	text := string(entry.Data)
-	lines := strings.Split(text, "\n")
-	entry.Lines = lines
-	entry.Symbols = extractSymbolsWithText(entry.Rel, text, lines)
+	entry.Symbols = extractSymbolsFromBytesInto(entry.Rel, entry.Data, nil)
 	entry.SymbolsReady = true
 	return entry
 }

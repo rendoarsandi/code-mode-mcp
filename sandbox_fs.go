@@ -366,20 +366,20 @@ func fsSymbols(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
-	syms := extractSymbols(rel, string(data))
+	syms := extractSymbolsFromBytesInto(rel, data, nil)
 	out := make([]map[string]any, len(syms))
 	for i, sym := range syms {
 		entry := map[string]any{
-			"name":    sym.Name,
+			"name":    strings.Clone(sym.Name),
 			"kind":    sym.Kind,
 			"line":    sym.Line,
 			"endLine": sym.EndLine,
 		}
 		if sym.Receiver != "" {
-			entry["receiver"] = sym.Receiver
+			entry["receiver"] = strings.Clone(sym.Receiver)
 		}
 		if sym.Signature != "" {
-			entry["signature"] = sym.Signature
+			entry["signature"] = strings.Clone(sym.Signature)
 		}
 		out[i] = entry
 	}
@@ -407,7 +407,7 @@ func fsReadFnAt(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
-	return vm.ToValue(extractFunctionAt(rel, string(data), lineNum, maxLines))
+	return vm.ToValue(extractFunctionAtBytes(rel, data, lineNum, maxLines))
 }
 
 func fsReadSmart(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
@@ -510,7 +510,7 @@ func fsReadFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 		panic(vm.NewGoError(err))
 	}
 	if isArray {
-		return toJSArrayWithProps(vm, extractFunctionsBatch(rel, string(data), symNames, maxLines), nil)
+		return toJSArrayWithProps(vm, extractFunctionsBatchBytes(rel, data, symNames, maxLines), nil)
 	}
-	return vm.ToValue(extractFunction(rel, string(data), symbol, maxLines))
+	return vm.ToValue(extractFunctionBytes(rel, data, symbol, maxLines))
 }

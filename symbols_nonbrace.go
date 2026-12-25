@@ -1,6 +1,38 @@
 package main
 
-import "strings"
+import (
+	"bytes"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// smaliMethodToken extracts the last whitespace-delimited token from a
+// trimmed Smali .method declaration (equivalent to fields := strings.Fields(decl);
+// len(fields) >= 2; fields[len(fields)-1]) without allocating a []string slice.
+func smaliMethodToken(decl string) (string, bool) {
+	end := len(decl)
+	i := end
+	for i > 0 {
+		b := decl[i-1]
+		if b < utf8.RuneSelf {
+			if b == ' ' || b == '\t' || b == '\n' || b == '\v' || b == '\f' || b == '\r' {
+				break
+			}
+			i--
+			continue
+		}
+		r, size := utf8.DecodeLastRuneInString(decl[:i])
+		if unicode.IsSpace(r) {
+			break
+		}
+		i -= size
+	}
+	if i == 0 || i == end {
+		return "", false
+	}
+	return decl[i:end], true
+}
 
 func extractSmaliSymbols(lines []string) []symbolInfo {
 	return extractSmaliSymbolsInto(lines, nil)
@@ -20,11 +52,10 @@ func extractSmaliSymbolsInto(lines []string, dst []symbolInfo) []symbolInfo {
 		if hash := strings.IndexByte(decl, '#'); hash >= 0 {
 			decl = strings.TrimSpace(decl[:hash])
 		}
-		fields := strings.Fields(decl)
-		if len(fields) < 2 {
+		tok, ok := smaliMethodToken(decl)
+		if !ok {
 			continue
 		}
-		tok := fields[len(fields)-1]
 		name := tok
 		sig := ""
 		if paren := strings.IndexByte(tok, '('); paren > 0 {
@@ -51,6 +82,77 @@ func extractSmaliSymbolsInto(lines []string, dst []symbolInfo) []symbolInfo {
 			EndLine:   endIdx + 1,
 		})
 		i = endIdx
+	}
+	return out
+}
+
+// extractSmaliSymbolsFromBytesInto scans Smali .method blocks directly over
+// raw file bytes without splitting lines. Returned Name/Signature strings may
+// alias data.
+func extractSmaliSymbolsFromBytesInto(data []byte, dst []symbolInfo) []symbolInfo {
+	var out []symbolInfo
+	if cap(dst) > 0 {
+		out = dst[:0]
+	}
+	openSymIdx := -1
+	lineCount := 0
+	pos := 0
+	eof := false
+	for i := 0; !eof; i++ {
+		var line string
+		nl := bytes.IndexByte(data[pos:], '\n')
+		if nl < 0 {
+			line = bytesToReadOnlyString(data[pos:])
+			eof = true
+		} else {
+			line = bytesToReadOnlyString(data[pos : pos+nl])
+			pos += nl + 1
+		}
+		lineCount = i + 1
+
+		trimmed := strings.TrimSpace(line)
+		if openSymIdx >= 0 {
+			if trimmed == ".end method" || strings.HasPrefix(trimmed, ".end method ") || strings.HasPrefix(trimmed, ".end method\t") || strings.HasPrefix(trimmed, ".end method#") {
+				out[openSymIdx].EndLine = i + 1
+				openSymIdx = -1
+				continue
+			}
+			if strings.HasPrefix(trimmed, ".method ") || strings.HasPrefix(trimmed, ".method\t") {
+				out[openSymIdx].EndLine = i
+				openSymIdx = -1
+			} else {
+				continue
+			}
+		}
+
+		if !strings.HasPrefix(trimmed, ".method ") && !strings.HasPrefix(trimmed, ".method\t") {
+			continue
+		}
+		decl := trimmed
+		if hash := strings.IndexByte(decl, '#'); hash >= 0 {
+			decl = strings.TrimSpace(decl[:hash])
+		}
+		tok, ok := smaliMethodToken(decl)
+		if !ok {
+			continue
+		}
+		name := tok
+		sig := ""
+		if paren := strings.IndexByte(tok, '('); paren > 0 {
+			name = tok[:paren]
+			sig = tok[paren:]
+		}
+		openSymIdx = len(out)
+		out = append(out, symbolInfo{
+			Name:      name,
+			Kind:      "method",
+			Signature: sig,
+			Line:      i + 1,
+			EndLine:   i + 1,
+		})
+	}
+	if openSymIdx >= 0 {
+		out[openSymIdx].EndLine = lineCount
 	}
 	return out
 }
@@ -174,6 +276,65 @@ func extractPythonSymbolsInto(lines []string, dst []symbolInfo) []symbolInfo {
 		if name, kind, matched := matchPythonDecl(rest); matched {
 			if out == nil {
 				out = make([]symbolInfo, 0, symbolSliceCapHint(len(lines), 8))
+			}
+			symIdx := len(out)
+			out = append(out, symbolInfo{
+				Name:    name,
+				Kind:    kind,
+				Line:    i + 1,
+				EndLine: i + 1,
+			})
+			stack = append(stack, pyOpenSym{
+				symIdx:     symIdx,
+				defIdx:     i,
+				baseIndent: indent,
+			})
+		}
+	}
+
+	closePythonSymbols(stack, out, 0, lastNonBlank, true)
+	return out
+}
+
+// extractPythonSymbolsFromBytesInto scans Python def/class declarations
+// directly over raw file bytes without splitting lines. Returned Name strings
+// may alias data.
+func extractPythonSymbolsFromBytesInto(data []byte, dst []symbolInfo) []symbolInfo {
+	var out []symbolInfo
+	if cap(dst) > 0 {
+		out = dst[:0]
+	}
+	var stackBuf [16]pyOpenSym
+	stack := stackBuf[:0]
+	lastNonBlank := -1
+
+	pos := 0
+	eof := false
+	for i := 0; !eof; i++ {
+		var line string
+		nl := bytes.IndexByte(data[pos:], '\n')
+		if nl < 0 {
+			line = bytesToReadOnlyString(data[pos:])
+			eof = true
+		} else {
+			line = bytesToReadOnlyString(data[pos : pos+nl])
+			pos += nl + 1
+		}
+		indent, rest, isBlank, isComment := parsePythonLine(line)
+		if isBlank {
+			continue
+		}
+		if isComment {
+			lastNonBlank = i
+			continue
+		}
+
+		stack = closePythonSymbols(stack, out, indent, lastNonBlank, false)
+		lastNonBlank = i
+
+		if name, kind, matched := matchPythonDecl(rest); matched {
+			if out == nil {
+				out = make([]symbolInfo, 0, symbolSliceCapHint(len(data)/40+1, 8))
 			}
 			symIdx := len(out)
 			out = append(out, symbolInfo{
