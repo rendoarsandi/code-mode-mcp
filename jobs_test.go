@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -17,7 +16,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -713,22 +711,6 @@ func readPIDFile(t *testing.T, path string) int {
 	return pid
 }
 
-func waitForPIDDead(t *testing.T, pid int, timeout time.Duration) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for {
-		err := syscall.Kill(pid, 0)
-		if errors.Is(err, syscall.ESRCH) {
-			return
-		}
-		if time.Now().After(deadline) {
-			_ = syscall.Kill(pid, syscall.SIGKILL)
-			t.Fatalf("expected child pid %d to be terminated, but it is still alive (err=%v)", pid, err)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
 func TestRunShellCmdRawTimeoutKillsProcessGroup(t *testing.T) {
 	dir := t.TempDir()
 
@@ -769,8 +751,7 @@ func TestRunShellCmdRawWaitDelayWithDetachedDescendant(t *testing.T) {
 	t.Cleanup(func() {
 		if data, err := os.ReadFile(pidFile); err == nil {
 			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
-				_ = syscall.Kill(-pid, syscall.SIGKILL)
-				_ = syscall.Kill(pid, syscall.SIGKILL)
+				killTestPIDAndGroup(pid)
 			}
 		}
 	})
@@ -2062,8 +2043,7 @@ func TestJobManagerKillDetachedGrandchildReleasesSlot(t *testing.T) {
 	t.Cleanup(func() {
 		if data, err := os.ReadFile(pidFile); err == nil {
 			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
-				_ = syscall.Kill(-pid, syscall.SIGKILL)
-				_ = syscall.Kill(pid, syscall.SIGKILL)
+				killTestPIDAndGroup(pid)
 			}
 		}
 	})

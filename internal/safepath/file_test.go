@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -102,9 +101,7 @@ func TestOpenRegularFileReadOnly(t *testing.T) {
 
 	t.Run("FIFO returns without blocking and reports not a regular file", func(t *testing.T) {
 		fifoPath := filepath.Join(dir, "test.fifo")
-		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
-			t.Skipf("mkfifo not supported: %v", err)
-		}
+		mustMkfifoOrSkip(t, fifoPath, 0o600)
 
 		start := time.Now()
 		f, info, err := OpenRegularFileReadOnly(fifoPath)
@@ -253,9 +250,7 @@ func TestOpenRegularFileRaw(t *testing.T) {
 
 	t.Run("FIFO returns without blocking and reports not a regular file", func(t *testing.T) {
 		fifoPath := filepath.Join(dir, "test_raw.fifo")
-		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
-			t.Skipf("mkfifo not supported: %v", err)
-		}
+		mustMkfifoOrSkip(t, fifoPath, 0o600)
 
 		start := time.Now()
 		f, err := OpenRegularFileRaw(fifoPath)

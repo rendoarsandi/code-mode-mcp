@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -73,17 +72,6 @@ func newGitValidationFingerprint(maxPaths int) *gitValidationFingerprint {
 		seen:     make(map[string]struct{}, 64),
 		maxPaths: maxPaths,
 	}
-}
-
-func fileStatDevIno(info fs.FileInfo) (dev uint64, ino uint64, ok bool) {
-	if info == nil {
-		return 0, 0, false
-	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || st == nil {
-		return 0, 0, false
-	}
-	return uint64(st.Dev), uint64(st.Ino), true
 }
 
 func isWithinTimestampGuardWindow(modTime, now time.Time, window time.Duration) bool {

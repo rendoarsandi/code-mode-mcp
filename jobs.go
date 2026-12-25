@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"regexp"
 	"slices"
@@ -13,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -724,18 +722,7 @@ func makeShellResultObject(vm *goja.Runtime, code int, stdout, stderr string, ti
 func runShellCmdRaw(ctx context.Context, cwd, cmdStr, stdinStr string) (code int, stdout, stderr string, timedOut bool) {
 	cmd := exec.CommandContext(ctx, "sh", "-c", cmdStr)
 	cmd.Dir = cwd
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process == nil || cmd.Process.Pid <= 0 {
-			return nil
-		}
-		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
-			if killErr := cmd.Process.Kill(); killErr != nil && !errors.Is(killErr, os.ErrProcessDone) && !errors.Is(killErr, syscall.ESRCH) {
-				return killErr
-			}
-		}
-		return nil
-	}
+	configureJobProcessGroup(cmd)
 	cmd.WaitDelay = shellCmdWaitDelay
 	if stdinStr != "" {
 		cmd.Stdin = strings.NewReader(stdinStr)
@@ -1305,18 +1292,7 @@ func (m *jobManager) Spawn(sessionID, canonicalRoot, command, stdinStr string) (
 	ctx, cancel := context.WithTimeout(context.Background(), lifetime)
 	cmd := exec.CommandContext(ctx, "sh", "-c", command)
 	cmd.Dir = canonicalRoot
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process == nil || cmd.Process.Pid <= 0 {
-			return nil
-		}
-		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
-			if killErr := cmd.Process.Kill(); killErr != nil && !errors.Is(killErr, os.ErrProcessDone) && !errors.Is(killErr, syscall.ESRCH) {
-				return killErr
-			}
-		}
-		return nil
-	}
+	configureJobProcessGroup(cmd)
 	cmd.WaitDelay = shellCmdWaitDelay
 	if stdinStr != "" {
 		cmd.Stdin = strings.NewReader(stdinStr)
@@ -1485,11 +1461,7 @@ func (m *jobManager) Kill(sessionID, canonicalRoot string, id int) (map[string]a
 	job.mu.Unlock()
 
 	if wasRunning {
-		if proc != nil && proc.Pid > 0 {
-			if err := syscall.Kill(-proc.Pid, syscall.SIGKILL); err != nil {
-				_ = proc.Kill()
-			}
-		}
+		_ = killJobProcessTree(proc)
 		job.cancel()
 		timer := time.NewTimer(jobKillWaitTimeout)
 		defer timer.Stop()
@@ -1521,11 +1493,7 @@ func killJobs(jobs []*bgJob) {
 		if !wasRunning {
 			continue
 		}
-		if proc != nil && proc.Pid > 0 {
-			if err := syscall.Kill(-proc.Pid, syscall.SIGKILL); err != nil {
-				_ = proc.Kill()
-			}
-		}
+		_ = killJobProcessTree(proc)
 		job.cancel()
 		active = append(active, job)
 	}
