@@ -155,23 +155,37 @@ type cachedZipArchive struct {
 	norm       map[string]*zip.File
 }
 
-func findZipEOCDInSlice(buf []byte, bufStart int64) (cdOffset, cdSize, eocdOffset int64, cdEntries uint64, ok bool) {
+type zipEOCDRecord struct {
+	cdOffset    int64
+	cdSize      int64
+	eocdOffset  int64
+	cdEntries   uint64
+	diskNbr     uint16
+	dirDiskNbr  uint16
+	diskRecords uint16
+}
+
+func findZipEOCDInSlice(buf []byte, bufStart int64) (zipEOCDRecord, bool) {
 	const minEOCDLen = 22
 	for i := len(buf) - minEOCDLen; i >= 0; i-- {
 		if buf[i] != 0x50 || buf[i+1] != 0x4b || buf[i+2] != 0x05 || buf[i+3] != 0x06 {
 			continue
 		}
 		commentLen := int(binary.LittleEndian.Uint16(buf[i+20 : i+22]))
-		if i+minEOCDLen+commentLen != len(buf) {
-			continue
+		if i+minEOCDLen+commentLen > len(buf) {
+			return zipEOCDRecord{}, false
 		}
-		eocdOffset = bufStart + int64(i)
-		cdEntries = uint64(binary.LittleEndian.Uint16(buf[i+10 : i+12]))
-		cdSize = int64(binary.LittleEndian.Uint32(buf[i+12 : i+16]))
-		cdOffset = int64(binary.LittleEndian.Uint32(buf[i+16 : i+20]))
-		return cdOffset, cdSize, eocdOffset, cdEntries, true
+		return zipEOCDRecord{
+			cdOffset:    int64(binary.LittleEndian.Uint32(buf[i+16 : i+20])),
+			cdSize:      int64(binary.LittleEndian.Uint32(buf[i+12 : i+16])),
+			eocdOffset:  bufStart + int64(i),
+			cdEntries:   uint64(binary.LittleEndian.Uint16(buf[i+10 : i+12])),
+			diskNbr:     binary.LittleEndian.Uint16(buf[i+4 : i+6]),
+			dirDiskNbr:  binary.LittleEndian.Uint16(buf[i+6 : i+8]),
+			diskRecords: binary.LittleEndian.Uint16(buf[i+8 : i+10]),
+		}, true
 	}
-	return 0, 0, 0, 0, false
+	return zipEOCDRecord{}, false
 }
 
 func hasZip64Locator(f *os.File, eocdOffset int64) bool {
@@ -244,34 +258,38 @@ func findZipEOCD(f *os.File, size int64) (cdOffset, cdSize, eocdOffset int64, cd
 	if n, err := f.ReadAt(tailBuf[:tailLen], tailStart); err != nil || n != tailLen {
 		return 0, 0, 0, 0, false
 	}
-	cdOffset, cdSize, eocdOffset, cdEntries, ok = findZipEOCDInSlice(tailBuf[:tailLen], tailStart)
-	if !ok && size > int64(fastTailLen) {
+	eocd, found := findZipEOCDInSlice(tailBuf[:tailLen], tailStart)
+	if !found && size > int64(fastTailLen) {
 		searchLen := int(min(size, int64(maxEOCDSearchLen)))
 		searchStart := size - int64(searchLen)
 		searchBuf := make([]byte, searchLen)
 		if n, err := f.ReadAt(searchBuf, searchStart); err != nil || n != searchLen {
 			return 0, 0, 0, 0, false
 		}
-		cdOffset, cdSize, eocdOffset, cdEntries, ok = findZipEOCDInSlice(searchBuf, searchStart)
+		eocd, found = findZipEOCDInSlice(searchBuf, searchStart)
 	}
-	if !ok {
+	if !found {
 		return 0, 0, 0, 0, false
 	}
 
-	needZip64 := cdSize == uint32Max || cdOffset == uint32Max
-	if needZip64 || ((cdEntries == uint16Max || cdSize == uint16Max) && hasZip64Locator(f, eocdOffset)) {
-		z64Off, z64Size, z64Entries, z64OK := resolveZip64EOCD(f, size, eocdOffset)
-		if z64OK {
-			cdOffset, cdSize, cdEntries = z64Off, z64Size, z64Entries
-		} else if needZip64 {
+	needZip64 := eocd.cdSize == uint32Max || eocd.cdOffset == uint32Max
+	maybeZip64 := eocd.diskNbr == uint16Max ||
+		eocd.dirDiskNbr == uint16Max ||
+		eocd.diskRecords == uint16Max ||
+		eocd.cdEntries == uint16Max ||
+		eocd.cdSize == uint16Max
+	if needZip64 || (maybeZip64 && hasZip64Locator(f, eocd.eocdOffset)) {
+		z64Off, z64Size, z64Entries, z64OK := resolveZip64EOCD(f, size, eocd.eocdOffset)
+		if !z64OK {
 			return 0, 0, 0, 0, false
 		}
+		eocd.cdOffset, eocd.cdSize, eocd.cdEntries = z64Off, z64Size, z64Entries
 	}
 
-	if cdOffset < 0 || cdSize < 0 || cdOffset > eocdOffset || cdSize > eocdOffset-cdOffset || eocdOffset >= size {
+	if eocd.cdOffset < 0 || eocd.cdSize < 0 || eocd.cdOffset > eocd.eocdOffset || eocd.cdSize > eocd.eocdOffset-eocd.cdOffset || eocd.eocdOffset >= size {
 		return 0, 0, 0, 0, false
 	}
-	return cdOffset, cdSize, eocdOffset, cdEntries, true
+	return eocd.cdOffset, eocd.cdSize, eocd.eocdOffset, eocd.cdEntries, true
 }
 
 var zipVerifyBufPool = sync.Pool{
