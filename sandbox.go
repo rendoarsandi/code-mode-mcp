@@ -380,7 +380,7 @@ func resolveSessionPinnedWorkspaceRoot(req ExecRequest, sess *vmSession) (string
 	return absRoot, configuredRoot, pinnedRoot, nil
 }
 
-func prepareExecSessionVM(sess *vmSession, configuredRoot, absRoot string) (*goja.Runtime, *scratchConsole, *sandboxHolder) {
+func prepareExecSessionVM(sess *vmSession, configuredRoot, absRoot string) (*goja.Runtime, *vmRegExpBudget, *scratchConsole, *sandboxHolder) {
 	if sess != nil {
 		if configuredRoot == "" || safepath.IsWithinRoot(configuredRoot, absRoot) {
 			sess.setCwd(absRoot)
@@ -392,9 +392,10 @@ func prepareExecSessionVM(sess *vmSession, configuredRoot, absRoot string) (*goj
 		if sess.holder == nil {
 			sess.holder = &sandboxHolder{}
 		}
-		return vm, sess.scratch, sess.holder
+		return vm, sess.budget, sess.scratch, sess.holder
 	}
-	return newConfiguredVM(), newScratchConsole(defaultScratchMaxLines), &sandboxHolder{}
+	vm, budget := newConfiguredVMWithBudget()
+	return vm, budget, newScratchConsole(defaultScratchMaxLines), &sandboxHolder{}
 }
 
 func newExecSandbox(req ExecRequest, cfg execConfig, absRoot, configuredRoot string, pinnedRoot *safepath.Root, ctx context.Context, scratch *scratchConsole, sess *vmSession) *sandbox {
@@ -786,7 +787,7 @@ func runCodeExec(req ExecRequest) (res ExecResult) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.timeoutMs)*time.Millisecond)
 	defer cancel()
 
-	vm, scratch, holder := prepareExecSessionVM(sess, configuredRoot, absRoot)
+	vm, budget, scratch, holder := prepareExecSessionVM(sess, configuredRoot, absRoot)
 
 	sb := newExecSandbox(req, cfg, absRoot, configuredRoot, pinnedRoot, ctx, scratch, sess)
 	defer sb.cleanupTmpDir()
@@ -804,15 +805,22 @@ func runCodeExec(req ExecRequest) (res ExecResult) {
 	}()
 
 	timeoutMsg := fmt.Sprintf("execution timeout exceeded (%dms; pass timeoutMs up to %d for slower builds/tests)", cfg.timeoutMs, maxTimeoutMs)
-	setActiveVMRegExpBudget(vm, ctx, timeoutMsg)
-	defer clearActiveVMRegExpBudget(vm)
+	budget.set(ctx, timeoutMsg)
+	defer budget.clear()
 
+	afterDone := make(chan struct{})
 	stopInterrupt := context.AfterFunc(ctx, func() {
+		defer close(afterDone)
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			budget.markExpired()
 			vm.Interrupt(timeoutMsg)
 		}
 	})
-	defer stopInterrupt()
+	defer func() {
+		if !stopInterrupt() {
+			<-afterDone
+		}
+	}()
 
 	holder.set(sb)
 	defer holder.set(nil)
@@ -822,7 +830,7 @@ func runCodeExec(req ExecRequest) (res ExecResult) {
 			if sess != nil {
 				// Reset after attachCommittedDiffs finishes so sb.pinnedRoot
 				// (which aliases sess.pinnedRoot) stays open for disk diff reads.
-				defer sess.resetLocked(globalSessionPool.createVM, time.Now())
+				defer sess.resetLocked(globalSessionPool.createVMWithBudget, time.Now())
 			}
 			rolledBack := sb.atomic && !sb.dryRun && len(sb.stagedOrder) > 0 && !sb.rollbackFailed
 			res = ExecResult{

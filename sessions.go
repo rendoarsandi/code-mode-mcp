@@ -294,6 +294,7 @@ type vmSession struct {
 	cachedAbsRoot           string
 	pinnedRoot              *safepath.Root
 	vm                      *goja.Runtime
+	budget                  *vmRegExpBudget
 	scratch                 *scratchConsole
 	holder                  *sandboxHolder
 	zipCache                *zipArchiveCache
@@ -326,10 +327,10 @@ func (s *vmSession) closeLocked() {
 	s.clearPinnedRootLocked()
 }
 
-func (s *vmSession) resetLocked(createVM func() *goja.Runtime, now time.Time) {
+func (s *vmSession) resetLocked(createVM func() (*goja.Runtime, *vmRegExpBudget), now time.Time) {
 	s.closeLocked()
 	s.setCwd("")
-	s.vm = createVM()
+	s.vm, s.budget = createVM()
 	s.scratch = newScratchConsole(defaultScratchMaxLines)
 	if s.holder != nil {
 		s.holder.set(nil)
@@ -360,11 +361,11 @@ type sessionPool struct {
 	newVM       func() *goja.Runtime // optional override for tests; defaults to newConfiguredVM
 }
 
-func (p *sessionPool) createVM() *goja.Runtime {
+func (p *sessionPool) createVMWithBudget() (*goja.Runtime, *vmRegExpBudget) {
 	if p.newVM != nil {
-		return p.newVM()
+		return p.newVM(), nil
 	}
-	return newConfiguredVM()
+	return newConfiguredVMWithBudget()
 }
 
 var globalSessionPool = newSessionPool(defaultSessionMax, defaultSessionIdleTTL)
@@ -384,11 +385,17 @@ func sessionPoolKey(id string, readOnly bool) string {
 	return "rw:" + id
 }
 
-func newConfiguredVM() *goja.Runtime {
+func newConfiguredVMWithBudget() (*goja.Runtime, *vmRegExpBudget) {
 	vm := goja.New()
 	vm.SetFieldNameMapper(goja.TagFieldNameMapper("json", true))
-	installRegExpGuard(vm)
-	installBuiltinAllocLimits(vm, defaultMaxJSAllocBytes)
+	budget := newVMRegExpBudget()
+	installRegExpGuard(vm, budget)
+	installBuiltinAllocLimits(vm, defaultMaxJSAllocBytes, budget)
+	return vm, budget
+}
+
+func newConfiguredVM() *goja.Runtime {
+	vm, _ := newConfiguredVMWithBudget()
 	return vm
 }
 
@@ -485,7 +492,7 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 		if reset {
 			// Wait until any in-flight call on this session finishes without holding p.mu.
 			existing.mu.Lock()
-			existing.resetLocked(p.createVM, now)
+			existing.resetLocked(p.createVMWithBudget, now)
 			existing.mu.Unlock()
 		}
 		return existing
@@ -528,7 +535,7 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 	p.sessions[key] = sess
 	p.mu.Unlock()
 
-	sess.vm = p.createVM()
+	sess.vm, sess.budget = p.createVMWithBudget()
 	sess.scratch = newScratchConsole(defaultScratchMaxLines)
 	sess.holder = &sandboxHolder{}
 	return sess

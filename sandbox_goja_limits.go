@@ -41,7 +41,7 @@ var standardTypedArrays = []typedArraySpec{
 // installBuiltinAllocLimits wraps allocation-heavy Goja builtins with
 // pre-allocation byte caps so a single JS call cannot exhaust process memory
 // or bypass timeoutMs inside native Go code.
-func installBuiltinAllocLimits(vm *goja.Runtime, maxBytes int64) {
+func installBuiltinAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegExpBudget) {
 	if vm == nil || maxBytes <= 0 {
 		return
 	}
@@ -56,7 +56,7 @@ func installBuiltinAllocLimits(vm *goja.Runtime, maxBytes int64) {
 	}
 
 	wrapStringProtoAllocBuiltins(vm, rangeErrorCtor, maxBytes)
-	wrapArrayProtoJoin(vm, rangeErrorCtor, maxBytes)
+	wrapArrayProtoJoin(vm, rangeErrorCtor, maxBytes, budget)
 	wrapArrayBufferCtor(vm, rangeErrorCtor, reflectConstruct, maxBytes)
 	wrapTypedArrayFrom(vm, rangeErrorCtor, maxBytes)
 	for _, spec := range standardTypedArrays {
@@ -251,7 +251,7 @@ func wrapStringProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, m
 	wrapPad("padEnd", "String.prototype.padEnd")
 }
 
-func wrapArrayProtoJoin(vm *goja.Runtime, rangeErrorCtor goja.Value, maxBytes int64) {
+func wrapArrayProtoJoin(vm *goja.Runtime, rangeErrorCtor goja.Value, maxBytes int64, budget *vmRegExpBudget) {
 	arrCtor := vm.Get("Array")
 	if arrCtor == nil || goja.IsUndefined(arrCtor) {
 		return
@@ -312,7 +312,7 @@ func wrapArrayProtoJoin(vm *goja.Runtime, rangeErrorCtor goja.Value, maxBytes in
 		var totalUTF16 int64
 		for i := int64(0); i < l; i++ {
 			if i&4095 == 0 {
-				checkActiveVMDeadline(vm)
+				budget.checkDeadline(vm)
 			}
 			if i > 0 && sepUTF8 > 0 {
 				if sepUTF8 > maxBytes-totalUTF8 {
