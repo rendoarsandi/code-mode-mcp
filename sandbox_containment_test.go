@@ -2235,3 +2235,200 @@ func TestGitWhitespaceParserContainmentAndCompat(t *testing.T) {
 	})
 }
 
+func TestResolvePathLexicalPrecheckAndHostOracleClosure(t *testing.T) {
+	setConfiguredRoot("")
+	setServerDefaultCwd("")
+	t.Cleanup(func() {
+		setConfiguredRoot("")
+		setServerDefaultCwd("")
+	})
+
+	base := t.TempDir()
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(base): %v", err)
+	}
+
+	realWS := filepath.Join(realBase, "real_ws")
+	subDir := filepath.Join(realWS, "sub")
+	outside := filepath.Join(realBase, "outside")
+	outsideUnreadable := filepath.Join(outside, "restricted")
+	for _, d := range []string{realWS, subDir, outside, outsideUnreadable} {
+		mustMkdirAll(t, d)
+	}
+
+	mustWriteFile(t, filepath.Join(realWS, "inside.txt"), "inside\n")
+	mustWriteFile(t, filepath.Join(subDir, "nested.txt"), "nested\n")
+	outsideFile := filepath.Join(outside, "secret.txt")
+	mustWriteFile(t, outsideFile, "SECRET\n")
+
+	if err := os.Chmod(outsideUnreadable, 0o000); err != nil {
+		t.Fatalf("Chmod outsideUnreadable: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(outsideUnreadable, 0o755) })
+
+	// Outside symlink loop (must never be probed).
+	outLoop1 := filepath.Join(outside, "loop1")
+	outLoop2 := filepath.Join(outside, "loop2")
+	mustSymlink(t, outLoop2, outLoop1)
+	mustSymlink(t, outLoop1, outLoop2)
+
+	// Symlinked workspace root.
+	symWS := filepath.Join(realBase, "sym_ws")
+	mustSymlink(t, realWS, symWS)
+
+	// Valid in-workspace symlink and escaping symlinks.
+	mustSymlink(t, subDir, filepath.Join(realWS, "in_dir_link"))
+	mustSymlink(t, outsideFile, filepath.Join(realWS, "out_file_link"))
+	mustSymlink(t, outsideUnreadable, filepath.Join(realWS, "out_unreadable_link"))
+	mustSymlink(t, outLoop1, filepath.Join(realWS, "out_loop_link"))
+	mustSymlink(t, filepath.Join("..", "outside", "secret.txt"), filepath.Join(realWS, "out_rel_escape"))
+
+	assertUniformContainmentErr := func(t *testing.T, label, probe, root, gotErr string) {
+		t.Helper()
+		want := fmt.Sprintf("path %q escapes workspace root %q", probe, root)
+		if !strings.Contains(gotErr, want) {
+			t.Fatalf("%s (%q): expected uniform containment error containing %q, got %q", label, probe, want, gotErr)
+		}
+		for _, leaked := range []string{"not a directory", "permission denied", "too many levels of symbolic links", "failed to resolve path"} {
+			if strings.Contains(strings.ToLower(gotErr), leaked) {
+				t.Fatalf("%s (%q): leaked raw OS/resolver detail %q in error %q", label, probe, leaked, gotErr)
+			}
+		}
+	}
+
+	t.Run("out_of_root_probes_uniform_across_fs_apis", func(t *testing.T) {
+		probes := []string{
+			outsideFile,
+			filepath.Join(outsideFile, "x"),
+			filepath.Join(outsideUnreadable, "x"),
+			filepath.Join(outside, "missing", "x"),
+			filepath.Join("..", "outside", "secret.txt"),
+			filepath.Join("..", "outside", "secret.txt", "x"),
+			"/etc/passwd",
+			"/etc/passwd/x",
+			"/root/x",
+			"../../etc/passwd/x",
+		}
+
+		apis := []struct {
+			name     string
+			readOnly bool
+			code     func(p string) string
+		}{
+			{"fs.exists", true, func(p string) string { return fmt.Sprintf(`fs.exists(%q)`, p) }},
+			{"fs.stat", true, func(p string) string { return fmt.Sprintf(`fs.stat(%q)`, p) }},
+			{"fs.read", true, func(p string) string { return fmt.Sprintf(`fs.read(%q)`, p) }},
+			{"fs.write", false, func(p string) string { return fmt.Sprintf(`fs.write(%q, "x")`, p) }},
+		}
+
+		for _, api := range apis {
+			for _, probe := range probes {
+				res := runCodeExec(ExecRequest{
+					ConfiguredRoot: realWS,
+					Cwd:            realWS,
+					ReadOnly:       api.readOnly,
+					Code:           api.code(probe),
+				})
+				assertUniformContainmentErr(t, api.name, probe, realWS, res.Error)
+			}
+		}
+	})
+
+	t.Run("in_workspace_escaping_symlinks_uniform_across_fs_apis", func(t *testing.T) {
+		probes := []string{
+			"out_file_link",
+			"out_file_link/x",
+			"out_unreadable_link/x",
+			"out_loop_link",
+			"out_loop_link/x",
+			"out_rel_escape",
+			"out_rel_escape/x",
+		}
+
+		apis := []struct {
+			name     string
+			readOnly bool
+			code     func(p string) string
+		}{
+			{"fs.exists", true, func(p string) string { return fmt.Sprintf(`fs.exists(%q)`, p) }},
+			{"fs.stat", true, func(p string) string { return fmt.Sprintf(`fs.stat(%q)`, p) }},
+			{"fs.read", true, func(p string) string { return fmt.Sprintf(`fs.read(%q)`, p) }},
+			{"fs.write", false, func(p string) string { return fmt.Sprintf(`fs.write(%q, "x")`, p) }},
+		}
+
+		for _, api := range apis {
+			for _, probe := range probes {
+				res := runCodeExec(ExecRequest{
+					ConfiguredRoot: realWS,
+					Cwd:            realWS,
+					ReadOnly:       api.readOnly,
+					Code:           api.code(probe),
+				})
+				assertUniformContainmentErr(t, api.name, probe, realWS, res.Error)
+			}
+		}
+
+		// Verify escaping symlinks remain uniformly blocked even when dirCache is disabled.
+		sb := &sandbox{root: realWS, realRoot: realWS}
+		sb.dirCache.Disable()
+		for _, probe := range probes {
+			_, _, err := sb.resolvePath(probe)
+			if err == nil {
+				t.Fatalf("disabled cache resolvePath(%q): expected error, got nil", probe)
+			}
+			assertUniformContainmentErr(t, "disabled_cache.resolvePath", probe, realWS, err.Error())
+		}
+	})
+
+	t.Run("symlinked_workspace_root_abs_paths_and_dircache", func(t *testing.T) {
+		sb := &sandbox{root: symWS, realRoot: realWS}
+		wantNested := filepath.Join(realWS, "sub", "nested.txt")
+
+		for _, p := range []string{
+			filepath.Join(symWS, "sub", "nested.txt"),
+			filepath.Join(realWS, "sub", "nested.txt"),
+			"in_dir_link/nested.txt",
+		} {
+			abs, rel, err := sb.resolvePath(p)
+			if err != nil {
+				t.Fatalf("resolvePath(%q) unexpected error: %v", p, err)
+			}
+			if abs != wantNested || rel != "sub/nested.txt" {
+				t.Fatalf("resolvePath(%q) = (%q, %q), want (%q, %q)", p, abs, rel, wantNested, "sub/nested.txt")
+			}
+		}
+		if sb.dirCache.Len() == 0 {
+			t.Fatal("expected symlinked workspace root lookups to populate dirCache")
+		}
+
+		// Exact root via symlinked root and canonical root.
+		for _, p := range []string{symWS, realWS, "."} {
+			abs, rel, err := sb.resolvePath(p)
+			if err != nil || abs != realWS || rel != "." {
+				t.Fatalf("resolvePath(%q) = (%q, %q, %v), want (%q, \".\", nil)", p, abs, rel, err, realWS)
+			}
+		}
+
+		// Out-of-root paths under symlinked root still return uniform containment error.
+		for _, p := range []string{outsideFile, filepath.Join(outsideFile, "x"), "../outside/secret.txt"} {
+			_, _, err := sb.resolvePath(p)
+			if err == nil {
+				t.Fatalf("expected error for %q under symlinked root", p)
+			}
+			assertUniformContainmentErr(t, "symWS.resolvePath", p, symWS, err.Error())
+		}
+	})
+
+	t.Run("in_workspace_enotdir_preserved", func(t *testing.T) {
+		sb := &sandbox{root: realWS, realRoot: realWS}
+		_, _, err := sb.resolvePath("inside.txt/child")
+		if err == nil {
+			t.Fatal("expected ENOTDIR error for inside.txt/child, got nil")
+		}
+		if strings.Contains(err.Error(), "escapes workspace root") {
+			t.Fatalf("legitimate in-workspace ENOTDIR should not be masked as escape: %v", err)
+		}
+	})
+}
+
