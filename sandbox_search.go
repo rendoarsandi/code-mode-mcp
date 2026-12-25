@@ -279,6 +279,27 @@ func (sb *sandbox) scanEntriesParallel(entries []walkedFile, maxCount int, fn fu
 	return int(skippedLarge.Load()), err
 }
 
+func (sb *sandbox) scanEntriesParallelWithSymbols(
+	entries []walkedFile,
+	maxCount int,
+	fn func(idx int, rel string, data []byte, symScratch []symbolInfo) (int, []symbolInfo),
+) (int, error) {
+	if len(entries) == 0 {
+		return 0, nil
+	}
+
+	var skippedLarge atomic.Int64
+	err := runParallelScanWithSymbols(sb.ctx, len(entries), maxCount, func(idx int, scratch []byte, symScratch []symbolInfo) (int, []byte, []symbolInfo, error) {
+		data, nextScratch, ok, stopErr := sb.readEntryForScan(entries[idx], scratch, &skippedLarge)
+		if !ok || stopErr != nil {
+			return 0, nextScratch, symScratch, stopErr
+		}
+		count, nextSymScratch := fn(idx, entries[idx].rel, data, symScratch)
+		return count, nextScratch, nextSymScratch, nil
+	})
+	return int(skippedLarge.Load()), err
+}
+
 func (sb *sandbox) scanEntriesParallelUntil(entries []walkedFile, fn func(idx int, rel string, data []byte), onWaveComplete func(start, end int) bool) (int, error) {
 	if len(entries) == 0 {
 		return 0, nil

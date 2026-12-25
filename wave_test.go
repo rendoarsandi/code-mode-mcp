@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"runtime"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -741,6 +742,88 @@ func TestRunParallelScanUntil(t *testing.T) {
 		}
 		if got := called.Load(); got == 0 || got >= 10000 {
 			t.Fatalf("expected parent cancel to halt early, called %d/10000", got)
+		}
+	})
+}
+
+func TestRunParallelScanWithSymbols_ReuseClearAndCapDrop(t *testing.T) {
+	t.Run("reuses_and_clears_stale_headers", func(t *testing.T) {
+		var sawReused atomic.Bool
+		var sawStale atomic.Bool
+		err := runParallelScanWithSymbols(context.Background(), 32, 0, func(idx int, scratch []byte, symScratch []symbolInfo) (int, []byte, []symbolInfo, error) {
+			if cap(symScratch) > 0 {
+				sawReused.Store(true)
+				// Inspect full capacity to verify previous worker call cleared stale strings.
+				full := symScratch[:cap(symScratch)]
+				for _, s := range full {
+					if s.Name != "" || s.Kind != "" || s.Receiver != "" || s.Signature != "" {
+						sawStale.Store(true)
+						break
+					}
+				}
+			}
+			symScratch = append(symScratch, symbolInfo{
+				Name:      "Sym",
+				Kind:      "func",
+				Receiver:  "*Svc",
+				Signature: "()",
+				Line:      idx + 1,
+				EndLine:   idx + 5,
+			})
+			return 1, scratch, symScratch, nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !sawReused.Load() {
+			t.Fatal("expected worker symbol scratch buffer to be reused across items")
+		}
+		if sawStale.Load() {
+			t.Fatal("detected stale non-zero symbolInfo string header in reused scratch buffer")
+		}
+	})
+
+	t.Run("drops_oversized_symbol_scratch", func(t *testing.T) {
+		var sawOversizedRetained atomic.Bool
+		// Sequential n <= 4 runs on worker 0 so item 1 sees the buffer left by item 0.
+		err := runParallelScanWithSymbols(context.Background(), 2, 0, func(idx int, scratch []byte, symScratch []symbolInfo) (int, []byte, []symbolInfo, error) {
+			if idx == 0 {
+				big := make([]symbolInfo, maxRetainedSymbolScratch+32)
+				big[0].Name = "Oversized"
+				return 1, scratch, big, nil
+			}
+			if cap(symScratch) > maxRetainedSymbolScratch {
+				sawOversizedRetained.Store(true)
+			}
+			return 1, scratch, symScratch, nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if sawOversizedRetained.Load() {
+			t.Fatalf("oversized symbol scratch (> %d) was retained across items", maxRetainedSymbolScratch)
+		}
+	})
+
+	t.Run("concurrent_calls_race_free", func(t *testing.T) {
+		var wg sync.WaitGroup
+		errCh := make(chan error, 4)
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errCh <- runParallelScanWithSymbols(context.Background(), 64, 0, func(idx int, scratch []byte, symScratch []symbolInfo) (int, []byte, []symbolInfo, error) {
+					symScratch = append(symScratch, symbolInfo{Name: "F", Kind: "func", Line: idx + 1, EndLine: idx + 2})
+					return 1, scratch, symScratch, nil
+				})
+			}()
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			if err != nil {
+				t.Fatalf("concurrent runParallelScanWithSymbols failed: %v", err)
+			}
 		}
 	})
 }

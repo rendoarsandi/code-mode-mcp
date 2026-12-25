@@ -2249,3 +2249,152 @@ func TestDeferredFormat_NoDoubleQuotaChargeAndMissingFileSafe(t *testing.T) {
 		t.Fatalf("expected missing file to return ok=false, got ok=%v len=%d", okMissing, len(dataMissing))
 	}
 }
+
+func TestCallers_LazySeenMapNestedClosuresAndIncludeText(t *testing.T) {
+	root := t.TempDir()
+
+	// 1. Go file with 12 distinct callers (> lazySeenMapThreshold=8):
+	//    - single-hit callers
+	//    - multi-hit caller with 4 hits (verifying HitLines keeps all 4 while Snippets caps at 3)
+	var goSrc strings.Builder
+	goSrc.WriteString("package callers\n\nfunc Target() {}\n\n")
+	for i := range 12 {
+		if i == 0 {
+			goSrc.WriteString("func SingleHit() {\n\tTarget()\n}\n\n")
+		} else if i == 1 {
+			goSrc.WriteString("func MultiHit() {\n\tTarget()\n\tTarget()\n\tTarget()\n\tTarget()\n}\n\n")
+		} else {
+			fmt.Fprintf(&goSrc, "func Caller%02d() {\n\t// GREP_NEEDLE\n\tTarget()\n}\n\n", i)
+		}
+	}
+	mustWriteFile(t, filepath.Join(root, "many.go"), goSrc.String())
+
+	// 2. TypeScript file with nested closures that revisit an outer caller,
+	//    plus >8 distinct callers to exercise lazy map promotion on non-Go files.
+	var tsSrc strings.Builder
+	tsSrc.WriteString("export function outerRevisit() {\n")
+	tsSrc.WriteString("  Target(1);\n")
+	tsSrc.WriteString("  const inner = () => {\n")
+	tsSrc.WriteString("    Target(2);\n")
+	tsSrc.WriteString("  };\n")
+	tsSrc.WriteString("  Target(3);\n")
+	tsSrc.WriteString("  return inner;\n")
+	tsSrc.WriteString("}\n\n")
+	for i := range 10 {
+		fmt.Fprintf(&tsSrc, "export function tsCaller%02d() {\n  // GREP_NEEDLE\n  Target(%d);\n}\n\n", i, i+10)
+	}
+	mustWriteFile(t, filepath.Join(root, "nested.ts"), tsSrc.String())
+
+	res := runCodeExec(ExecRequest{
+		Cwd:    root,
+		DryRun: true,
+		Code: `
+			var goDefault = fs.callers("Target", "many.go", { maxCallers: 30 });
+			var goWithText = fs.callers("Target", "many.go", { maxCallers: 30, includeText: true });
+			var tsDefault = fs.callers("Target", "nested.ts", { maxCallers: 30 });
+			var tsWithText = fs.callers("Target", "nested.ts", { maxCallers: 30, includeText: true });
+			var grepGo = fs.grepFn("GREP_NEEDLE", "many.go", { maxFns: 20 });
+			var grepTS = fs.grepFn("GREP_NEEDLE", "nested.ts", { maxFns: 20 });
+			({
+				goDefault: goDefault,
+				goWithText: goWithText,
+				tsDefault: tsDefault,
+				tsWithText: tsWithText,
+				grepGo: grepGo,
+				grepTS: grepTS,
+			});
+		`,
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected error: %s", res.Error)
+	}
+
+	type callerOut struct {
+		File      string   `json:"file"`
+		Caller    string   `json:"caller"`
+		StartLine int      `json:"startLine"`
+		EndLine   int      `json:"endLine"`
+		HitLines  []int    `json:"hitLines"`
+		Snippets  []string `json:"snippets"`
+		Text      string   `json:"text"`
+	}
+	type grepFnOut struct {
+		Symbol   string `json:"symbol"`
+		HitLines []int  `json:"hitLines"`
+	}
+	var got struct {
+		GoDefault  []callerOut `json:"goDefault"`
+		GoWithText []callerOut `json:"goWithText"`
+		TSDefault  []callerOut `json:"tsDefault"`
+		TSWithText []callerOut `json:"tsWithText"`
+		GrepGo     []grepFnOut `json:"grepGo"`
+		GrepTS     []grepFnOut `json:"grepTS"`
+	}
+	raw, err := json.Marshal(res.Result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify 12 Go callers (> 8 threshold).
+	if len(got.GoDefault) != 12 || len(got.GoWithText) != 12 {
+		t.Fatalf("Go callers count mismatch: default=%d withText=%d, want 12", len(got.GoDefault), len(got.GoWithText))
+	}
+	if got.GoDefault[0].Caller != "SingleHit" || len(got.GoDefault[0].HitLines) != 1 || len(got.GoDefault[0].Snippets) != 1 {
+		t.Fatalf("SingleHit mismatch: %+v", got.GoDefault[0])
+	}
+	if got.GoDefault[1].Caller != "MultiHit" || len(got.GoDefault[1].HitLines) != 4 || len(got.GoDefault[1].Snippets) != 3 {
+		t.Fatalf("MultiHit mismatch (want 4 hitLines, 3 snippets): %+v", got.GoDefault[1])
+	}
+	// Exact bounds when includeText=false vs ±2 context padding when includeText=true.
+	if got.GoDefault[0].Text != "" {
+		t.Fatalf("expected empty text for includeText=false, got %q", got.GoDefault[0].Text)
+	}
+	if got.GoDefault[0].StartLine != 5 || got.GoDefault[0].EndLine != 7 {
+		t.Fatalf("SingleHit exact bounds mismatch: got %d..%d, want 5..7", got.GoDefault[0].StartLine, got.GoDefault[0].EndLine)
+	}
+	if got.GoWithText[0].Text == "" || got.GoWithText[0].StartLine != 3 || got.GoWithText[0].EndLine != 9 {
+		t.Fatalf("SingleHit includeText bounds/text mismatch: %+v", got.GoWithText[0])
+	}
+	if !slices.Equal(got.GoDefault[1].HitLines, got.GoWithText[1].HitLines) || !slices.Equal(got.GoDefault[1].Snippets, got.GoWithText[1].Snippets) {
+		t.Fatalf("MultiHit hitLines/snippets differ between includeText modes:\ndefault:  %+v\nwithText: %+v", got.GoDefault[1], got.GoWithText[1])
+	}
+	for i := 2; i < 12; i++ {
+		wantName := fmt.Sprintf("Caller%02d", i)
+		if got.GoDefault[i].Caller != wantName || got.GoWithText[i].Caller != wantName {
+			t.Fatalf("Go caller[%d] mismatch: default=%q withText=%q want=%q", i, got.GoDefault[i].Caller, got.GoWithText[i].Caller, wantName)
+		}
+	}
+
+	// Verify TS nested closure revisiting outerRevisit + 10 extra callers (12 total > 8 threshold).
+	if len(got.TSDefault) != 12 || len(got.TSWithText) != 12 {
+		t.Fatalf("TS callers count mismatch: default=%d withText=%d, want 12", len(got.TSDefault), len(got.TSWithText))
+	}
+	outer := got.TSDefault[0]
+	if outer.Caller != "outerRevisit" || !slices.Equal(outer.HitLines, []int{2, 6}) || len(outer.Snippets) != 2 {
+		t.Fatalf("outerRevisit mismatch (expected hits at lines 2 and 6): %+v", outer)
+	}
+	inner := got.TSDefault[1]
+	if inner.Caller != "inner" || !slices.Equal(inner.HitLines, []int{4}) || len(inner.Snippets) != 1 {
+		t.Fatalf("inner closure mismatch (expected hit at line 4): %+v", inner)
+	}
+	if !slices.Equal(got.TSWithText[0].HitLines, []int{2, 6}) || got.TSWithText[0].Text == "" {
+		t.Fatalf("outerRevisit includeText mismatch: %+v", got.TSWithText[0])
+	}
+	for i := range 10 {
+		wantName := fmt.Sprintf("tsCaller%02d", i)
+		if got.TSDefault[i+2].Caller != wantName {
+			t.Fatalf("TS caller[%d] mismatch: got %q want %q", i+2, got.TSDefault[i+2].Caller, wantName)
+		}
+	}
+
+	// Verify fs.grepFn also handles >8 distinct functions in one file.
+	if len(got.GrepGo) != 10 {
+		t.Fatalf("grepGo len=%d, want 10", len(got.GrepGo))
+	}
+	if len(got.GrepTS) != 10 {
+		t.Fatalf("grepTS len=%d, want 10", len(got.GrepTS))
+	}
+}

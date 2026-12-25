@@ -1682,6 +1682,14 @@ func (g *goDeclScanner) parseValueDecl(kind string, out *[]symbolInfo) bool {
 // delimiter, or unsupported/malformed syntax so callers can fall back to
 // extractGoSymbolsAST.
 func extractGoSymbolsScan(src string) ([]symbolInfo, bool) {
+	return extractGoSymbolsScanInto(src, nil)
+}
+
+// extractGoSymbolsScanInto is the scratch-reusing variant of extractGoSymbolsScan.
+// When dst has capacity, symbols are appended into dst[:0] instead of allocating
+// a fresh slice. On failure it clears any partially written elements and returns
+// (nil, false).
+func extractGoSymbolsScanInto(src string, dst []symbolInfo) ([]symbolInfo, bool) {
 	var g goDeclScanner
 	g.src = src
 	g.line = 1
@@ -1705,53 +1713,65 @@ func extractGoSymbolsScan(src string) ([]symbolInfo, bool) {
 	}
 
 	var out []symbolInfo
+	if cap(dst) > 0 {
+		out = dst[:0]
+	}
 	allocOut := func() {
 		if out == nil {
-			out = make([]symbolInfo, 0, min(max(len(src)/104, 8), 64))
+			out = make([]symbolInfo, 0, min(max(len(src)/160, 8), 32))
 		}
+	}
+	fail := func() ([]symbolInfo, bool) {
+		if len(out) > 0 {
+			clear(out)
+		}
+		return nil, false
 	}
 	seenNonImport := false
 	for g.tok != token.EOF {
 		if g.hadErr {
-			return nil, false
+			return fail()
 		}
 		switch g.tok {
 		case token.IMPORT:
 			if seenNonImport || !g.skipImportDecl() {
-				return nil, false
+				return fail()
 			}
 		case token.FUNC:
 			seenNonImport = true
 			allocOut()
 			if !g.parseFuncDecl(&out) {
-				return nil, false
+				return fail()
 			}
 		case token.TYPE:
 			seenNonImport = true
 			allocOut()
 			if !g.parseTypeDecl(&out) {
-				return nil, false
+				return fail()
 			}
 		case token.CONST:
 			seenNonImport = true
 			allocOut()
 			if !g.parseValueDecl("const", &out) {
-				return nil, false
+				return fail()
 			}
 		case token.VAR:
 			seenNonImport = true
 			allocOut()
 			if !g.parseValueDecl("var", &out) {
-				return nil, false
+				return fail()
 			}
 		default:
-			return nil, false
+			return fail()
 		}
 	}
 	if g.hadErr {
-		return nil, false
+		return fail()
 	}
 	if len(out) == 0 {
+		if cap(dst) > 0 {
+			return out, true
+		}
 		return nil, true
 	}
 
@@ -1765,7 +1785,11 @@ func extractGoSymbolsScan(src string) ([]symbolInfo, bool) {
 }
 
 func extractGoSymbols(rel, src string) ([]symbolInfo, bool) {
-	if syms, ok := extractGoSymbolsScan(src); ok {
+	return extractGoSymbolsInto(rel, src, nil)
+}
+
+func extractGoSymbolsInto(rel, src string, dst []symbolInfo) ([]symbolInfo, bool) {
+	if syms, ok := extractGoSymbolsScanInto(src, dst); ok {
 		return syms, true
 	}
 	return extractGoSymbolsAST(rel, src)
@@ -1775,10 +1799,16 @@ func extractGoSymbols(rel, src string) ([]symbolInfo, bool) {
 // string view over data. Returned symbol strings may alias data, so callers
 // must keep data immutable until any needed symbol text is copied out.
 func extractGoSymbolsFromBytes(rel string, data []byte) ([]symbolInfo, bool) {
+	return extractGoSymbolsFromBytesInto(rel, data, nil)
+}
+
+// extractGoSymbolsFromBytesInto is the scratch-reusing variant of
+// extractGoSymbolsFromBytes. Returned symbol strings may alias data.
+func extractGoSymbolsFromBytesInto(rel string, data []byte, dst []symbolInfo) ([]symbolInfo, bool) {
 	if len(data) == 0 {
-		return extractGoSymbols(rel, "")
+		return extractGoSymbolsInto(rel, "", dst)
 	}
-	return extractGoSymbols(rel, unsafe.String(unsafe.SliceData(data), len(data)))
+	return extractGoSymbolsInto(rel, unsafe.String(unsafe.SliceData(data), len(data)), dst)
 }
 
 const (
