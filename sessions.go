@@ -289,7 +289,6 @@ type vmSession struct {
 	cwdSnap                 atomic.Pointer[string]
 	cachedRawConfiguredRoot string
 	cachedConfiguredRoot    string
-	cachedRawCwd            string
 	cachedAbsRoot           string
 	pinnedRoot              *safepath.Root
 	vm                      *goja.Runtime
@@ -314,7 +313,6 @@ func (s *vmSession) clearPinnedRootLocked() {
 	}
 	s.cachedRawConfiguredRoot = ""
 	s.cachedConfiguredRoot = ""
-	s.cachedRawCwd = ""
 	s.cachedAbsRoot = ""
 }
 

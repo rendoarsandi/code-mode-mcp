@@ -326,18 +326,6 @@ func computeZipDirFingerprintAt(f *os.File, size, cdOffset, cdSize int64, ledger
 	return crc, true
 }
 
-func computeZipDirFingerprint(f *os.File, size int64, ledger *execLedger) (cdOffset int64, crc uint32, ok bool) {
-	cdOffset, cdSize, _, _, ok := findZipEOCD(f, size)
-	if !ok {
-		return 0, 0, false
-	}
-	crc, ok = computeZipDirFingerprintAt(f, size, cdOffset, cdSize, ledger)
-	if !ok {
-		return cdOffset, 0, false
-	}
-	return cdOffset, crc, true
-}
-
 func normalizeZipEntryName(name string) string {
 	return filepath.ToSlash(strings.TrimPrefix(strings.TrimPrefix(name, "./"), "/"))
 }

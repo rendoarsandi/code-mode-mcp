@@ -102,20 +102,6 @@ func stdoutTruncationNoticeMaxLen(totalBytes int, maxOutClamped bool, sessionID,
 	return n
 }
 
-func truncatedStdoutFooterReserve(maxOutClamped bool, sessionID, resolvedCwd string, hasResult, dryRun bool) int {
-	reserve := 1 + stdoutTruncationNoticeMaxLen(maxCacheBytes, maxOutClamped, sessionID, resolvedCwd)
-	if hasResult {
-		reserve += len("[result omitted: stdout truncated]\n")
-	}
-	meta := formatExecMeta(ExecResult{
-		DurationMs: 999999,
-		SessionId:  sessionID,
-		DryRun:     dryRun,
-	})
-	reserve += len(meta)
-	return reserve
-}
-
 func writeEditedFileCount(b *strings.Builder, n int) {
 	appendInt(b, int64(n))
 	if n == 1 {
