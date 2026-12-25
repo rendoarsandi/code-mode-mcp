@@ -436,7 +436,7 @@ func TestZipCentralDirQuotaAccounting(t *testing.T) {
 		t.Fatalf("expected small archive cache miss to charge CD bytes, remaining=%d", rem)
 	}
 
-	// 2. Cache miss charges cdSize + tailLen (CD parse + fingerprint); subsequent read-only cache hit in same sandbox does not double-charge.
+	// 2. Single-pass cache miss charges tailLen + EOCD probe (1x central directory); subsequent read-only cache hit in same sandbox does not double-charge.
 	sbHit := &sandbox{
 		root:            ws,
 		realRoot:        ws,
@@ -452,11 +452,11 @@ func TestZipCentralDirQuotaAccounting(t *testing.T) {
 	if _, err := sbHit.getZipArchive(zipPath); err != nil {
 		t.Fatalf("first getZipArchive failed: %v", err)
 	}
-	wantMinMiss := cdSize + tailLen
-	wantMaxMiss := cdSize + maxZipInitOverheadBytes + tailLen
+	wantMinMiss := tailLen
+	wantMaxMiss := tailLen + maxZipInitOverheadBytes
 	chargedAfterMiss := maxReadBytesPerExec - sbHit.ledger.remainingReadBytes()
 	if chargedAfterMiss < wantMinMiss || chargedAfterMiss > wantMaxMiss {
-		t.Fatalf("expected cache miss to charge init+tail bytes in [%d, %d], got %d", wantMinMiss, wantMaxMiss, chargedAfterMiss)
+		t.Fatalf("expected single-pass cache miss to charge tail+probe bytes in [%d, %d], got %d", wantMinMiss, wantMaxMiss, chargedAfterMiss)
 	}
 	if _, err := sbHit.getZipArchive(zipPath); err != nil {
 		t.Fatalf("second getZipArchive failed: %v", err)
@@ -491,8 +491,8 @@ func TestZipCentralDirQuotaAccounting(t *testing.T) {
 		t.Fatalf("expected under-limit forged EOCD archive to open, got: %v", err)
 	}
 	forgedCharged := maxReadBytesPerExec - sbForgedOK.ledger.remainingReadBytes()
-	if forgedCharged < cdSize+tailLen {
-		t.Fatalf("expected forged EOCD archive to charge actual init+tail bytes >= %d (not forged 46), got %d", cdSize+tailLen, forgedCharged)
+	if forgedCharged < tailLen {
+		t.Fatalf("expected forged EOCD archive to charge actual tail bytes >= %d (not forged 46), got %d", tailLen, forgedCharged)
 	}
 
 	sbForgedLow := &sandbox{
@@ -593,7 +593,7 @@ func TestZipCacheVerifyDiskQuotaAccounting(t *testing.T) {
 		}
 		defer sb.closeZipCache()
 
-		// Cache miss: charges actual init bytes + tailLen.
+		// Cache miss: single-pass tail read + EOCD probe.
 		za1, err := sb.getZipArchive(zipPath)
 		if err != nil {
 			t.Fatalf("cache miss getZipArchive failed: %v", err)
@@ -602,21 +602,34 @@ func TestZipCacheVerifyDiskQuotaAccounting(t *testing.T) {
 			t.Fatalf("expected cdVerifiable=true on full-budget cache miss")
 		}
 		gotMiss := maxReadBytesPerExec - sb.ledger.remainingReadBytes()
-		if gotMiss < cdSize+tailLen || gotMiss > cdSize+maxZipInitOverheadBytes+tailLen {
-			t.Fatalf("cache miss charged %d bytes, want in [%d, %d]", gotMiss, cdSize+tailLen, cdSize+maxZipInitOverheadBytes+tailLen)
+		if gotMiss < tailLen || gotMiss > tailLen+maxZipInitOverheadBytes {
+			t.Fatalf("cache miss charged %d bytes, want in [%d, %d]", gotMiss, tailLen, tailLen+maxZipInitOverheadBytes)
 		}
 
-		// Write-mode cache hit: verifyDisk is true, reuses entry and charges tailLen.
+		// Clean write-mode cache hit: metadata-only verification reuses entry and charges 0 bytes.
+		zaClean, err := sb.getZipArchive(zipPath)
+		if err != nil {
+			t.Fatalf("clean write-mode cache hit getZipArchive failed: %v", err)
+		}
+		if zaClean != za1 {
+			t.Fatalf("expected clean write-mode cache hit to reuse cached entry")
+		}
+		if gotClean := maxReadBytesPerExec - sb.ledger.remainingReadBytes(); gotClean != gotMiss {
+			t.Fatalf("clean write-mode cache hit total charged %d bytes, want %d (0 extra)", gotClean, gotMiss)
+		}
+
+		// After shell execution, write-mode cache hit runs full CRC32 verification and charges tailLen.
+		sb.shellExecuted = true
 		za2, err := sb.getZipArchive(zipPath)
 		if err != nil {
-			t.Fatalf("write-mode cache hit getZipArchive failed: %v", err)
+			t.Fatalf("shell-executed write-mode cache hit getZipArchive failed: %v", err)
 		}
 		if za2 != za1 {
-			t.Fatalf("expected write-mode verifyDisk cache hit to reuse cached entry")
+			t.Fatalf("expected shell-executed write-mode verify hit to reuse cached entry")
 		}
 		gotHit := maxReadBytesPerExec - sb.ledger.remainingReadBytes()
 		if gotHit != gotMiss+tailLen {
-			t.Fatalf("write-mode cache hit total charged %d bytes, want %d", gotHit, gotMiss+tailLen)
+			t.Fatalf("shell-executed write-mode cache hit total charged %d bytes, want %d", gotHit, gotMiss+tailLen)
 		}
 
 		// Drain remaining budget to less than tailLen: pre-check must reject without reading or evicting entry.
@@ -625,7 +638,7 @@ func TestZipCacheVerifyDiskQuotaAccounting(t *testing.T) {
 			t.Fatal(err)
 		}
 		if _, err := sb.getZipArchive(zipPath); !errors.Is(err, errReadQuotaExceeded) {
-			t.Fatalf("expected errReadQuotaExceeded on low-budget verifyDisk hit, got: %v", err)
+			t.Fatalf("expected errReadQuotaExceeded on low-budget full-verify hit, got: %v", err)
 		}
 		if rem := sb.ledger.remainingReadBytes(); rem != remTarget {
 			t.Fatalf("expected pre-check rejection to preserve %d remaining bytes, got %d", remTarget, rem)
@@ -634,10 +647,10 @@ func TestZipCacheVerifyDiskQuotaAccounting(t *testing.T) {
 			t.Fatalf("expected cached entry to remain intact after quota error")
 		}
 		if _, err := za1.file.Stat(); err != nil {
-			t.Fatalf("expected cached file handle to remain open after quota error, got: %v", err)
+			t.Fatalf("expected cached file handle to remain open after quota error, got %v", err)
 		}
 
-		// With a fresh ledger, the preserved cached entry is still reusable on verifyDisk.
+		// With a fresh ledger, the preserved cached entry is still reusable on full verification.
 		sb.ledger = newExecLedger()
 		za3, err := sb.getZipArchive(zipPath)
 		if err != nil {
@@ -647,11 +660,43 @@ func TestZipCacheVerifyDiskQuotaAccounting(t *testing.T) {
 			t.Fatalf("expected preserved cached entry to be reused on fresh ledger")
 		}
 		if charged := maxReadBytesPerExec - sb.ledger.remainingReadBytes(); charged != tailLen {
-			t.Fatalf("expected fresh-ledger verifyDisk hit to charge tailLen=%d, got %d", tailLen, charged)
+			t.Fatalf("expected fresh-ledger full-verify hit to charge tailLen=%d, got %d", tailLen, charged)
 		}
 	})
 
 	t.Run("low_budget_cache_miss_skips_fingerprint_and_falls_back", func(t *testing.T) {
+		// Insert a 32 KiB gap between the central directory and EOCD (EOCD remains at EOF-22):
+		// findZipEOCD finds EOCD in the 1 KiB fast tail, unbuffered zip.NewReader reads ~cdSize+baseOffset probe,
+		// while tailLen = info.Size() - cdOffset = cdSize + 32 KiB + 22 exceeds the tight budget.
+		rawBase, err := os.ReadFile(zipPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		eocdPos := len(rawBase) - 22
+		gap := make([]byte, 32*1024)
+		gapped := make([]byte, 0, len(rawBase)+len(gap))
+		gapped = append(gapped, rawBase[:eocdPos]...)
+		gapped = append(gapped, gap...)
+		gapped = append(gapped, rawBase[eocdPos:]...)
+		gappedPath := filepath.Join(ws, "verify_quota_gapped.zip")
+		mustWriteBytes(t, gappedPath, gapped)
+
+		tf, err := os.Open(gappedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tInfo, err := tf.Stat()
+		if err != nil {
+			_ = tf.Close()
+			t.Fatal(err)
+		}
+		tCDOff, tCDSize, _, _, tOK, err := findZipEOCD(tf, tInfo.Size(), nil)
+		_ = tf.Close()
+		if err != nil || !tOK {
+			t.Fatalf("findZipEOCD on gapped archive failed: ok=%v err=%v", tOK, err)
+		}
+		tTailLen := tInfo.Size() - tCDOff
+
 		sb := &sandbox{
 			root:            ws,
 			realRoot:        ws,
@@ -664,27 +709,29 @@ func TestZipCacheVerifyDiskQuotaAccounting(t *testing.T) {
 		}
 		defer sb.closeZipCache()
 
-		// Leave enough budget for init reads (~cdSize + 1 KiB) + slack, but less than init + tailLen.
-		const slack = int64(8192)
-		if err := sb.ledger.recordReadBytes(maxReadBytesPerExec - (cdSize + slack)); err != nil {
+		// Leave enough budget for EOCD probe (1 KiB) + unbuffered init (~tCDSize + baseOffset probe),
+		// but less than EOCD probe + tTailLen so openZipReaderWith falls back to unbuffered init.
+		const slack = int64(24 * 1024)
+		if err := sb.ledger.recordReadBytes(maxReadBytesPerExec - (tCDSize + slack)); err != nil {
 			t.Fatal(err)
 		}
 
-		za1, err := sb.getZipArchive(zipPath)
+		za1, err := sb.getZipArchive(gappedPath)
 		if err != nil {
 			t.Fatalf("low-budget cache miss should still open archive, got: %v", err)
 		}
 		if za1.cdVerifiable {
 			t.Fatalf("expected cdVerifiable=false when remaining budget < tailLen")
 		}
-		if rem := sb.ledger.remainingReadBytes(); rem <= 0 || rem >= tailLen {
-			t.Fatalf("expected remaining budget in (0, tailLen=%d) without fingerprint charge, got %d", tailLen, rem)
+		if rem := sb.ledger.remainingReadBytes(); rem <= 0 || rem >= tTailLen {
+			t.Fatalf("expected remaining budget in (0, tailLen=%d) without tail buffer charge, got %d", tTailLen, rem)
 		}
 		f1 := za1.file
 
-		// Subsequent verifyDisk call with fresh ledger sees cdVerifiable=false, evicts za1, and reopens.
+		// Subsequent getZipArchive with fresh ledger sees !zipVerified (since cdVerifiable=false),
+		// runs full verification, evicts za1, and reopens with single-pass tail buffer.
 		sb.ledger = newExecLedger()
-		za2, err := sb.getZipArchive(zipPath)
+		za2, err := sb.getZipArchive(gappedPath)
 		if err != nil {
 			t.Fatalf("fallback reopen failed: %v", err)
 		}
@@ -695,28 +742,47 @@ func TestZipCacheVerifyDiskQuotaAccounting(t *testing.T) {
 			t.Fatalf("expected reopened entry with full budget to have cdVerifiable=true")
 		}
 		if _, err := f1.Stat(); !errors.Is(err, os.ErrClosed) {
-			t.Fatalf("expected evicted entry file handle to be closed, got: %v", err)
+			t.Fatalf("expected evicted entry file handle to be closed, got %v", err)
 		}
-		if charged := maxReadBytesPerExec - sb.ledger.remainingReadBytes(); charged < cdSize+tailLen || charged > cdSize+maxZipInitOverheadBytes+tailLen {
-			t.Fatalf("expected fallback reopen to charge init+tailLen in [%d, %d], got %d", cdSize+tailLen, cdSize+maxZipInitOverheadBytes+tailLen, charged)
+		if charged := maxReadBytesPerExec - sb.ledger.remainingReadBytes(); charged < tTailLen || charged > tTailLen+maxZipInitOverheadBytes {
+			t.Fatalf("expected fallback reopen to charge tailLen+probe in [%d, %d], got %d", tTailLen, tTailLen+maxZipInitOverheadBytes, charged)
 		}
 	})
 
 	t.Run("write_mode_code_exec_enforces_cumulative_verify_quota", func(t *testing.T) {
-		// Each write-mode zip.list verifies ~120 KiB tail; after consuming ~63.8 MiB via filler reads,
-		// repeated zip.list calls on the cached archive must hit the 64 MiB read quota.
+		// In a clean code_exec turn (no shell execution), repeated zip.list calls use metadata-only
+		// verification on warm hits and do not charge extra read quota.
 		filler := filepath.Join(ws, "filler_verify.bin")
 		mustWriteBytes(t, filler, make([]byte, 1<<20))
-		res := runCodeExec(ExecRequest{
+		resClean := runCodeExec(ExecRequest{
 			Cwd:      ws,
 			ReadOnly: false,
 			Code: `
 				for (let i = 0; i < 63; i++) { fs.read("filler_verify.bin"); }
+				let count = 0;
+				for (let i = 0; i < 20; i++) { count = zip.list("verify_quota.zip").length; }
+				count;
+			`,
+		})
+		if resClean.Error != "" {
+			t.Fatalf("expected clean write-mode repeated zip.list to succeed without CRC32 re-reads, got err=%q", resClean.Error)
+		}
+
+		// After shell execution, each write-mode zip.list runs full CRC32 verification (~120 KiB tail);
+		// after consuming ~63 MiB via filler reads, repeated zip.list calls must hit the 64 MiB read quota.
+		allowShell := true
+		resDirty := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			ReadOnly:   false,
+			AllowShell: &allowShell,
+			Code: `
+				for (let i = 0; i < 63; i++) { fs.read("filler_verify.bin"); }
+				sh.run("true");
 				for (let i = 0; i < 20; i++) { zip.list("verify_quota.zip"); }
 			`,
 		})
-		if res.Error == "" || !strings.Contains(res.Error, "file read byte quota exceeded") {
-			t.Fatalf("expected write-mode repeated zip.list to hit file read byte quota exceeded, got err=%q result=%v", res.Error, res.Result)
+		if resDirty.Error == "" || !strings.Contains(resDirty.Error, "file read byte quota exceeded") {
+			t.Fatalf("expected shell-executed write-mode repeated zip.list to hit file read byte quota exceeded, got err=%q result=%v", resDirty.Error, resDirty.Result)
 		}
 	})
 }

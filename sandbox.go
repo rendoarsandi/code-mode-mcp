@@ -112,6 +112,7 @@ type sandbox struct {
 	syntaxWarnings             []string
 	allowShell                 bool
 	shellExecuted              bool
+	hadRunningJobs             bool
 	timeout                    time.Duration
 	out                        *boundedBuffer
 	originals                  map[string]origFileSnap
@@ -428,6 +429,7 @@ func newExecSandbox(req ExecRequest, cfg execConfig, absRoot, configuredRoot str
 		sb.zipCache = sess.zipCache
 	}
 	if globalJobs.HasRunningJobs() {
+		sb.hadRunningJobs = true
 		sb.dirCache.Disable()
 	} else if absRoot != "" {
 		sb.dirCache.SeedRoot(absRoot)
