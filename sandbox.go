@@ -398,9 +398,9 @@ func bindExecHostAPIs(vm *goja.Runtime, sess *vmSession, holder *sandboxHolder, 
 		netEnabled = true
 	}
 	if sess == nil {
-		bindHostAPIs(vm, func() *sandbox { return holder.require(vm) }, sb.readOnly, sb.allowShell)
+		bindHostAPIsInternal(vm, func() *sandbox { return holder.require(vm) }, sb.readOnly, sb.allowShell)
 	} else if !sess.hostAPIsBound || sess.boundReadOnly != sb.readOnly {
-		sess.dollarFn = bindHostAPIs(vm, func() *sandbox { return holder.require(vm) }, sb.readOnly, sb.allowShell)
+		sess.dollarFn, sess.shAPI = bindHostAPIsInternal(vm, func() *sandbox { return holder.require(vm) }, sb.readOnly, sb.allowShell)
 		sess.hostAPIsBound = true
 		sess.boundReadOnly = sb.readOnly
 		sess.boundAllowShell = sb.allowShell
@@ -408,6 +408,9 @@ func bindExecHostAPIs(vm *goja.Runtime, sess *vmSession, holder *sandboxHolder, 
 	} else {
 		if !sb.readOnly && sess.boundAllowShell != sb.allowShell {
 			if sb.allowShell {
+				if sess.dollarFn == nil && sess.shAPI != nil {
+					sess.dollarFn = sess.shAPI.getNative("$")
+				}
 				_ = vm.Set("$", sess.dollarFn)
 			} else {
 				_ = vm.Set("$", goja.Undefined())
@@ -726,20 +729,12 @@ func runCodeExec(req ExecRequest) (res ExecResult) {
 	return res
 }
 
-type hostAPIMethod struct {
-	name string
-	val  any
-}
-
-func newHostAPIObject(vm *goja.Runtime, methods ...hostAPIMethod) *goja.Object {
-	obj := vm.NewObject()
-	for _, m := range methods {
-		_ = obj.Set(m.name, m.val)
-	}
-	return obj
-}
-
 func bindHostAPIs(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowShell bool) goja.Value {
+	dollarVal, _ := bindHostAPIsInternal(vm, getSB, readOnly, allowShell)
+	return dollarVal
+}
+
+func bindHostAPIsInternal(vm *goja.Runtime, getSB func() *sandbox, readOnly bool, allowShell bool) (goja.Value, *lazyHostAPI) {
 	bindConsoleAPIs(vm, getSB)
 	bindSessionAPIs(vm, getSB)
 	bindNetAPIs(vm, getSB, readOnly)

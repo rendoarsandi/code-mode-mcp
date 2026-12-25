@@ -82,18 +82,20 @@ func parseZipReadOpts(vm *goja.Runtime, args []goja.Value, sig string) zipReadOp
 	return opts
 }
 
+var zipDescriptor = newHostAPIDescriptor(
+	hostAPIMethodEntry{"list", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return zipList(vm, getSB(), call)
+	}},
+	hostAPIMethodEntry{"read", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return zipRead(vm, getSB(), call)
+	}},
+	hostAPIMethodEntry{"grep", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return zipGrep(vm, getSB(), call)
+	}},
+)
+
 func buildZipAPI(vm *goja.Runtime, getSB func() *sandbox) *goja.Object {
-	return newHostAPIObject(vm,
-		hostAPIMethod{"list", func(call goja.FunctionCall) goja.Value {
-			return zipList(vm, getSB(), call)
-		}},
-		hostAPIMethod{"read", func(call goja.FunctionCall) goja.Value {
-			return zipRead(vm, getSB(), call)
-		}},
-		hostAPIMethod{"grep", func(call goja.FunctionCall) goja.Value {
-			return zipGrep(vm, getSB(), call)
-		}},
-	)
+	return newLazyHostAPI(vm, getSB, zipDescriptor)
 }
 
 func zipList(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {

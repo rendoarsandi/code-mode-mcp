@@ -173,38 +173,40 @@ func collectSessionVars(vm *goja.Runtime) []map[string]any {
 	return vars
 }
 
+var sessionDescriptor = newHostAPIDescriptor(
+	hostAPIMethodEntry{"id", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return vm.ToValue(getSB().sessionID)
+	}},
+	hostAPIMethodEntry{"persistent", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return vm.ToValue(getSB().session != nil)
+	}},
+	hostAPIMethodEntry{"evalCount", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		if s := getSB().session; s != nil {
+			return vm.ToValue(s.evalCount)
+		}
+		return vm.ToValue(0)
+	}},
+	hostAPIMethodEntry{"vars", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return toJSArrayWithProps(vm, collectSessionVars(vm), nil)
+	}},
+	hostAPIMethodEntry{"info", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		sb := getSB()
+		evalCount := 0
+		if sb.session != nil {
+			evalCount = sb.session.evalCount
+		}
+		return vm.ToValue(map[string]any{
+			"id":         sb.sessionID,
+			"persistent": sb.session != nil,
+			"evalCount":  evalCount,
+			"cwd":        sb.root,
+			"vars":       toJSArrayWithProps(vm, collectSessionVars(vm), nil),
+		})
+	}},
+)
+
 func bindSessionAPIs(vm *goja.Runtime, getSB func() *sandbox) {
-	_ = vm.Set("session", newHostAPIObject(vm,
-		hostAPIMethod{"id", func() string {
-			return getSB().sessionID
-		}},
-		hostAPIMethod{"persistent", func() bool {
-			return getSB().session != nil
-		}},
-		hostAPIMethod{"evalCount", func() int {
-			if s := getSB().session; s != nil {
-				return s.evalCount
-			}
-			return 0
-		}},
-		hostAPIMethod{"vars", func() goja.Value {
-			return toJSArrayWithProps(vm, collectSessionVars(vm), nil)
-		}},
-		hostAPIMethod{"info", func() map[string]any {
-			sb := getSB()
-			evalCount := 0
-			if sb.session != nil {
-				evalCount = sb.session.evalCount
-			}
-			return map[string]any{
-				"id":         sb.sessionID,
-				"persistent": sb.session != nil,
-				"evalCount":  evalCount,
-				"cwd":        sb.root,
-				"vars":       toJSArrayWithProps(vm, collectSessionVars(vm), nil),
-			}
-		}},
-	))
+	_ = vm.Set("session", newLazyHostAPI(vm, getSB, sessionDescriptor))
 }
 
 type readManySpec struct {

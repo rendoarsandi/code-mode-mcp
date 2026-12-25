@@ -8,78 +8,83 @@ import (
 	"github.com/dop251/goja"
 )
 
+var fsReadOnlyDescriptor = newHostAPIDescriptor(
+	hostAPIMethodEntry{"glob", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return fsGlob(vm, getSB(), call)
+	}},
+	hostAPIMethodEntry{"exists", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return fsExists(vm, getSB(), call)
+	}},
+	hostAPIMethodEntry{"stat", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return fsStat(vm, getSB(), call)
+	}},
+	hostAPIMethodEntry{"read", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return readFileRange(vm, getSB(), call, "fs.read(path, startLine?, endLine?)", false)
+	}},
+	hostAPIMethodEntry{"readLines", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return readFileRange(vm, getSB(), call, "fs.readLines(path, startLine?, endLine?)", true)
+	}},
+	hostAPIMethodEntry{"json", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return fsJSON(vm, getSB(), call)
+	}},
+	hostAPIMethodEntry{"readSmart", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return fsReadSmart(vm, getSB(), call)
+	}},
+	hostAPIMethodEntry{"symbols", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return fsSymbols(vm, getSB(), call)
+	}},
+	hostAPIMethodEntry{"readFn", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return fsReadFn(vm, getSB(), call)
+	}},
+	hostAPIMethodEntry{"readFnAt", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return fsReadFnAt(vm, getSB(), call)
+	}},
+	hostAPIMethodEntry{"readMany", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return fsReadMany(vm, getSB(), call)
+	}},
+	hostAPIMethodEntry{"grep", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return fsGrep(vm, getSB(), call)
+	}},
+	hostAPIMethodEntry{"grepMany", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return fsGrepMany(vm, getSB(), call)
+	}},
+	hostAPIMethodEntry{"grepFn", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return fsGrepFn(vm, getSB(), call)
+	}},
+	hostAPIMethodEntry{"findSymbol", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return fsFindSymbol(vm, getSB(), call)
+	}},
+	hostAPIMethodEntry{"callers", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return fsCallers(vm, getSB(), call)
+	}},
+)
+
+var fsReadWriteDescriptor = extendHostAPIDescriptor(fsReadOnlyDescriptor,
+	hostAPIMethodEntry{"edit", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return fsEdit(vm, getSB(), call)
+	}},
+	hostAPIMethodEntry{"replaceAll", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return fsReplaceAll(vm, getSB(), call)
+	}},
+	hostAPIMethodEntry{"editLines", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return fsEditLines(vm, getSB(), call)
+	}},
+	hostAPIMethodEntry{"write", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return fsWrite(vm, getSB(), call)
+	}},
+	hostAPIMethodEntry{"commit", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return fsCommit(vm, getSB(), call)
+	}},
+	hostAPIMethodEntry{"revert", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return fsRevert(vm, getSB(), call)
+	}},
+)
+
 func buildFSAPI(vm *goja.Runtime, getSB func() *sandbox, readOnly bool) *goja.Object {
-	fsObj := newHostAPIObject(vm,
-		hostAPIMethod{"glob", func(call goja.FunctionCall) goja.Value {
-			return fsGlob(vm, getSB(), call)
-		}},
-		hostAPIMethod{"exists", func(call goja.FunctionCall) goja.Value {
-			return fsExists(vm, getSB(), call)
-		}},
-		hostAPIMethod{"stat", func(call goja.FunctionCall) goja.Value {
-			return fsStat(vm, getSB(), call)
-		}},
-		hostAPIMethod{"read", func(call goja.FunctionCall) goja.Value {
-			return readFileRange(vm, getSB(), call, "fs.read(path, startLine?, endLine?)", false)
-		}},
-		hostAPIMethod{"readLines", func(call goja.FunctionCall) goja.Value {
-			return readFileRange(vm, getSB(), call, "fs.readLines(path, startLine?, endLine?)", true)
-		}},
-		hostAPIMethod{"json", func(call goja.FunctionCall) goja.Value {
-			return fsJSON(vm, getSB(), call)
-		}},
-		hostAPIMethod{"readSmart", func(call goja.FunctionCall) goja.Value {
-			return fsReadSmart(vm, getSB(), call)
-		}},
-		hostAPIMethod{"symbols", func(call goja.FunctionCall) goja.Value {
-			return fsSymbols(vm, getSB(), call)
-		}},
-		hostAPIMethod{"readFn", func(call goja.FunctionCall) goja.Value {
-			return fsReadFn(vm, getSB(), call)
-		}},
-		hostAPIMethod{"readFnAt", func(call goja.FunctionCall) goja.Value {
-			return fsReadFnAt(vm, getSB(), call)
-		}},
-		hostAPIMethod{"readMany", func(call goja.FunctionCall) goja.Value {
-			return fsReadMany(vm, getSB(), call)
-		}},
-		hostAPIMethod{"grep", func(call goja.FunctionCall) goja.Value {
-			return fsGrep(vm, getSB(), call)
-		}},
-		hostAPIMethod{"grepMany", func(call goja.FunctionCall) goja.Value {
-			return fsGrepMany(vm, getSB(), call)
-		}},
-		hostAPIMethod{"grepFn", func(call goja.FunctionCall) goja.Value {
-			return fsGrepFn(vm, getSB(), call)
-		}},
-		hostAPIMethod{"findSymbol", func(call goja.FunctionCall) goja.Value {
-			return fsFindSymbol(vm, getSB(), call)
-		}},
-		hostAPIMethod{"callers", func(call goja.FunctionCall) goja.Value {
-			return fsCallers(vm, getSB(), call)
-		}},
-	)
-	if !readOnly {
-		_ = fsObj.Set("edit", func(call goja.FunctionCall) goja.Value {
-			return fsEdit(vm, getSB(), call)
-		})
-		_ = fsObj.Set("replaceAll", func(call goja.FunctionCall) goja.Value {
-			return fsReplaceAll(vm, getSB(), call)
-		})
-		_ = fsObj.Set("editLines", func(call goja.FunctionCall) goja.Value {
-			return fsEditLines(vm, getSB(), call)
-		})
-		_ = fsObj.Set("write", func(call goja.FunctionCall) goja.Value {
-			return fsWrite(vm, getSB(), call)
-		})
-		_ = fsObj.Set("commit", func(call goja.FunctionCall) goja.Value {
-			return fsCommit(vm, getSB(), call)
-		})
-		_ = fsObj.Set("revert", func(call goja.FunctionCall) goja.Value {
-			return fsRevert(vm, getSB(), call)
-		})
+	if readOnly {
+		return newLazyHostAPI(vm, getSB, fsReadOnlyDescriptor)
 	}
-	return fsObj
+	return newLazyHostAPI(vm, getSB, fsReadWriteDescriptor)
 }
 
 func fsGlob(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {

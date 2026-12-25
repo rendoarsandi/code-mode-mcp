@@ -7,61 +7,63 @@ import (
 	"github.com/dop251/goja"
 )
 
-func buildGitAPI(vm *goja.Runtime, getSB func() *sandbox) *goja.Object {
-	return newHostAPIObject(vm,
-		hostAPIMethod{"status", func(call goja.FunctionCall) goja.Value {
-			sb := getSB()
-			out, err := sb.runGit("status", "--short", "--ignore-submodules=all")
-			if err != nil {
-				panic(vm.NewGoError(err))
-			}
-			return vm.ToValue(strings.TrimSpace(out))
-		}},
-		hostAPIMethod{"diff", func(call goja.FunctionCall) goja.Value {
-			sb := getSB()
-			statOnly := false
-			staged := false
-			maxLines := 0
-			var paths []string
-			if len(call.Arguments) > 0 && !isJSNullish(call.Arguments[0]) {
-				arg0 := call.Arguments[0]
-				if obj, ok := isJSPlainObject(arg0); ok {
-					o := jsOpts{obj}
-					o.rejectUnknown(vm, "git.diff(statOrOpts?)", "stat", "staged", "cached", "maxLines", "path", "paths")
-					if b, ok := o.optBool("stat"); ok {
-						statOnly = b
-					}
-					if b, ok := o.optBool("staged"); ok {
-						staged = b
-					} else if b, ok := o.optBool("cached"); ok {
-						staged = b
-					}
-					if v, ok := o.optPosInt("maxLines"); ok {
-						maxLines = v
-					}
-					paths = extractGitPathsOpt(vm, sb.ctx, o, "git.diff")
-				} else if b, ok := asJSBool(arg0); ok {
+var gitDescriptor = newHostAPIDescriptor(
+	hostAPIMethodEntry{"status", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		sb := getSB()
+		out, err := sb.runGit("status", "--short", "--ignore-submodules=all")
+		if err != nil {
+			panic(vm.NewGoError(err))
+		}
+		return vm.ToValue(strings.TrimSpace(out))
+	}},
+	hostAPIMethodEntry{"diff", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		sb := getSB()
+		statOnly := false
+		staged := false
+		maxLines := 0
+		var paths []string
+		if len(call.Arguments) > 0 && !isJSNullish(call.Arguments[0]) {
+			arg0 := call.Arguments[0]
+			if obj, ok := isJSPlainObject(arg0); ok {
+				o := jsOpts{obj}
+				o.rejectUnknown(vm, "git.diff(statOrOpts?)", "stat", "staged", "cached", "maxLines", "path", "paths")
+				if b, ok := o.optBool("stat"); ok {
 					statOnly = b
-				} else {
-					panic(vm.NewTypeError(`git.diff(statOrOpts?) expects a boolean or options object (e.g. git.diff({ path: "src/main.go" }) or git.diff(true))`))
 				}
+				if b, ok := o.optBool("staged"); ok {
+					staged = b
+				} else if b, ok := o.optBool("cached"); ok {
+					staged = b
+				}
+				if v, ok := o.optPosInt("maxLines"); ok {
+					maxLines = v
+				}
+				paths = extractGitPathsOpt(vm, sb.ctx, o, "git.diff")
+			} else if b, ok := asJSBool(arg0); ok {
+				statOnly = b
+			} else {
+				panic(vm.NewTypeError(`git.diff(statOrOpts?) expects a boolean or options object (e.g. git.diff({ path: "src/main.go" }) or git.diff(true))`))
 			}
-			args := []string{"diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"}
-			if staged {
-				args = append(args, "--cached")
-			}
-			if statOnly {
-				args = append(args, "--stat")
-			}
-			return runGitWithPaths(vm, sb, args, paths, maxLines)
-		}},
-		hostAPIMethod{"log", func(call goja.FunctionCall) goja.Value {
-			return gitLog(vm, getSB(), call)
-		}},
-		hostAPIMethod{"show", func(call goja.FunctionCall) goja.Value {
-			return gitShow(vm, getSB(), call)
-		}},
-	)
+		}
+		args := []string{"diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"}
+		if staged {
+			args = append(args, "--cached")
+		}
+		if statOnly {
+			args = append(args, "--stat")
+		}
+		return runGitWithPaths(vm, sb, args, paths, maxLines)
+	}},
+	hostAPIMethodEntry{"log", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return gitLog(vm, getSB(), call)
+	}},
+	hostAPIMethodEntry{"show", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return gitShow(vm, getSB(), call)
+	}},
+)
+
+func buildGitAPI(vm *goja.Runtime, getSB func() *sandbox) *goja.Object {
+	return newLazyHostAPI(vm, getSB, gitDescriptor)
 }
 
 func gitLog(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
