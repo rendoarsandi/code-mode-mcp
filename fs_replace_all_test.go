@@ -127,3 +127,80 @@ func TestFSEditAllAliasAndGrepCaseFlags(t *testing.T) {
 		t.Fatalf("unexpected grep results: %#v", sm)
 	}
 }
+
+func TestFSReplaceAllManyAndGrepManyDefault200(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 60; i++ {
+		p := filepath.Join(dir, "pkg", "f"+string(rune('a'+(i-1)/26))+string(rune('a'+(i-1)%26))+".go")
+		content := "package pkg\n// OldSym comment\nfunc use() { OldSym(); OldSymExtra() }\n"
+		if i > 55 {
+			content = "package pkg\nfunc untouched() {}\n"
+		}
+		mustWriteFile(t, p, content)
+	}
+
+	// 1. fs.grepMany default maxHitsPerPattern (200) returns all 110 hits without truncating at 50.
+	gmRes := runCodeExec(ExecRequest{
+		Cwd:      dir,
+		ReadOnly: true,
+		Code: `
+const gm = fs.grepMany(["OldSym", "NewSym"], "**/*.go");
+return { count: gm[0].count, truncated: !!gm[0].truncated, newCount: gm[1].count };
+`,
+	})
+	if gmRes.Error != "" {
+		t.Fatalf("grepMany failed: %s", gmRes.Error)
+	}
+	gmMap := gmRes.Result.(map[string]any)
+	if gmMap["count"] != int64(110) || gmMap["truncated"] != false {
+		t.Fatalf("expected 110 untruncated grepMany hits, got %#v", gmMap)
+	}
+
+	// 2. fs.replaceAll(pathsArray, old, new, { wholeWord: true }) renames all 55 matching files in one call,
+	// skips the 5 untouched files, preserves OldSymExtra, and reports compact footer edited=55 files.
+	repRes := runCodeExec(ExecRequest{
+		Cwd:      dir,
+		DiffMode: "stat",
+		Code: `
+const files = fs.glob("**/*.go");
+return fs.replaceAll(files, "OldSym", "NewSym", { wholeWord: true });
+`,
+	})
+	if repRes.Error != "" {
+		t.Fatalf("multi-file fs.replaceAll failed: %s", repRes.Error)
+	}
+	m := repRes.Result.(map[string]any)
+	if m["ok"] != true || m["filesScanned"] != 60 || m["filesChanged"] != 55 || m["totalOccurrences"] != 110 {
+		t.Fatalf("unexpected multi-file replaceAll result: %#v", m)
+	}
+	if len(repRes.EditedFiles) != 55 {
+		t.Fatalf("expected 55 edited files, got %d", len(repRes.EditedFiles))
+	}
+	formatted := formatExecResult(repRes)
+	if !strings.Contains(formatted, "edited=55 files]") {
+		t.Fatalf("expected diff-aware footer edited=55 files], got tail: %q", formatted[max(0, len(formatted)-120):])
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "pkg", "faa.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got), "NewSym()") || !strings.Contains(string(got), "OldSymExtra()") {
+		t.Fatalf("expected wholeWord preservation, got:\n%s", string(got))
+	}
+
+	// 3. Explicit { optional: false } rolls back atomically when a file has no match.
+	strictRes := runCodeExec(ExecRequest{
+		Cwd:  dir,
+		Code: `fs.replaceAll(["pkg/faa.go", "pkg/fcd.go"], "NewSym", "FinalSym", { optional: false });`,
+	})
+	if strictRes.Error == "" || !strictRes.RolledBack {
+		t.Fatalf("expected strict multi-file replaceAll error with rollback, got err=%q rolledBack=%v", strictRes.Error, strictRes.RolledBack)
+	}
+	gotAfter, _ := os.ReadFile(filepath.Join(dir, "pkg", "faa.go"))
+	if strings.Contains(string(gotAfter), "FinalSym") {
+		t.Fatalf("expected rollback to keep NewSym in faa.go, got:\n%s", string(gotAfter))
+	}
+}

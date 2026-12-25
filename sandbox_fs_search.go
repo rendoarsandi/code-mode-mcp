@@ -408,7 +408,7 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 	}
 	matcher := newWordBoundaryMatcher(baseName)
 	matcher.skipComments = true
-	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 30, callersOptSpec)
+	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 60, callersOptSpec)
 	opts.maxCount = min(opts.maxCount, 100)
 
 	opts.globPat = sb.expandSearchDirGlob(opts.globPat)

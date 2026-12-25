@@ -431,7 +431,138 @@ func fsEdit(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 }
 
 func fsReplaceAll(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
+	if len(call.Arguments) >= 1 && !isJSNullish(call.Arguments[0]) {
+		if _, isArr := isJSArray(call.Arguments[0]); isArr {
+			return fsReplaceAllMany(vm, sb, call)
+		}
+	}
 	return fsEditWithDefaults(vm, sb, call, fsEditOpts{replaceAll: true}, "fs.replaceAll")
+}
+
+func fsReplaceAllMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
+	const fnName = "fs.replaceAll"
+	const sig = fnName + "(paths, target, replacement, opts?)"
+	if sb.readOnly {
+		panic(vm.NewGoError(errors.New("fs.replaceAll is disabled in read-only mode (code_read)")))
+	}
+	if len(call.Arguments) < 2 {
+		panic(vm.NewTypeError(sig + " or fs.replaceAll(paths, [{target, replacement}], opts?)"))
+	}
+	arrObj := requireJSArray(vm, call.Arguments[0], sig)
+	n := jsArrayLength(vm, arrObj, maxJSArrayLen, sig)
+	paths := make([]string, 0, n)
+	seen := make(map[string]struct{}, n)
+	for i := range n {
+		checkJSLoopCtx(vm, sb.ctx, i)
+		v := arrObj.Get(strconv.Itoa(i))
+		p, ok := asJSString(v)
+		if !ok || strings.TrimSpace(p) == "" {
+			panic(vm.NewTypeError(fmt.Sprintf("%s: paths[%d] must be a non-empty string", sig, i)))
+		}
+		p = strings.TrimSpace(p)
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		paths = append(paths, p)
+	}
+
+	specs, isMulti := parseFSEditSpecs(vm, sb, "<batch>", call, fsEditOpts{replaceAll: true, optional: true}, fnName)
+	canFastSkip := true
+	for _, sp := range specs {
+		if !sp.opts.optional || sp.opts.expectCount > 0 {
+			canFastSkip = false
+			break
+		}
+	}
+
+	changedFiles := make([]map[string]any, 0, min(len(paths), 16))
+	var softErrs []map[string]any
+	totalOcc := 0
+	seenAbs := make(map[string]struct{}, len(paths))
+
+	for i, pathArg := range paths {
+		checkJSLoopCtx(vm, sb.ctx, i)
+		abs, rel, err := sb.resolvePath(pathArg)
+		if err != nil {
+			panic(vm.NewGoError(err))
+		}
+		if _, dup := seenAbs[abs]; dup {
+			continue
+		}
+		seenAbs[abs] = struct{}{}
+		if err := sb.checkWriteAllowed(abs, rel); err != nil {
+			panic(vm.NewGoError(err))
+		}
+		_, wasStaged := sb.staged[abs]
+		data, err := sb.readFileBytes(abs)
+		if err != nil {
+			panic(vm.NewGoError(err))
+		}
+		if canFastSkip {
+			anyMatch := false
+			for _, sp := range specs {
+				if bytes.Contains(data, []byte(sp.target)) {
+					anyMatch = true
+					break
+				}
+			}
+			if !anyMatch {
+				continue
+			}
+		}
+		curBytes := data
+		fileOcc := 0
+		editsApplied := 0
+		var fileFail *fsEditFailure
+		for idx, sp := range specs {
+			var occ int
+			var applied bool
+			curBytes, occ, applied, fileFail = applyFSEditSpec(curBytes, rel, idx, sp, isMulti, fnName)
+			if fileFail != nil {
+				break
+			}
+			if applied {
+				fileOcc += occ
+				editsApplied++
+			}
+		}
+		if fileFail != nil {
+			if fileFail.soft {
+				softErrs = append(softErrs, map[string]any{"file": rel, "occurrences": fileFail.occ, "error": fileFail.msg})
+				continue
+			}
+			panic(vm.NewGoError(errors.New(fileFail.msg)))
+		}
+		if editsApplied == 0 || bytes.Equal(curBytes, data) {
+			continue
+		}
+		if err := sb.stageWriteResolved(abs, rel, curBytes, data, !wasStaged); err != nil {
+			panic(vm.NewGoError(err))
+		}
+		totalOcc += fileOcc
+		changedFiles = append(changedFiles, map[string]any{
+			"file":        rel,
+			"occurrences": fileOcc,
+		})
+	}
+
+	if len(changedFiles) > 0 {
+		sb.ledger.recordStep(fmt.Sprintf("fs.replaceAll(%d files)", len(changedFiles)))
+	}
+	out := map[string]any{
+		"ok":               len(softErrs) == 0,
+		"changed":          len(changedFiles) > 0,
+		"dryRun":           sb.dryRun,
+		"filesScanned":     len(seenAbs),
+		"filesChanged":     len(changedFiles),
+		"totalOccurrences": totalOcc,
+		"files":            changedFiles,
+	}
+	if len(softErrs) > 0 {
+		out["errors"] = softErrs
+	}
+	return vm.ToValue(out)
 }
 
 func fsEditWithDefaults(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall, baseOpts fsEditOpts, fnName string) goja.Value {
