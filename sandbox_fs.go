@@ -168,7 +168,7 @@ func fsList(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		if obj, ok := isJSPlainObject(arg1); ok {
 			o := jsOpts{obj}
 			o.rejectUnknown(vm, sig, "recursive", "maxFiles", "max", "limit", "maxResults", "maxDepth", "depth", "ignore")
-			if b, ok := o.optBool("recursive"); ok {
+			if b, ok := o.optBool(vm, "recursive", sig); ok {
 				recursive = b
 				hasRecursive = true
 			}
@@ -464,10 +464,10 @@ func fsReadSmart(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Val
 		if n, ok := o.optPosInt(vm, "tailLines", sig); ok {
 			opts.TailLines = n
 		}
-		if b, ok := o.optBool("symbols"); ok {
+		if b, ok := o.optBool(vm, "symbols", sig); ok {
 			opts.Symbols = b
 		}
-		if b, ok := o.optBool("optional"); ok {
+		if b, ok := o.optBool(vm, "optional", sig); ok {
 			opts.Optional = b
 		}
 	}

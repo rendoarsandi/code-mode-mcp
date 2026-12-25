@@ -5998,10 +5998,10 @@ func TestJSOptsNullUndefinedAndZeroHandling(t *testing.T) {
 	if _, ok := empty.get("k"); ok {
 		t.Fatal("nil jsOpts.get should return ok=false")
 	}
-	if _, ok := empty.optString("k"); ok {
+	if _, ok := empty.optString(nil, "k", "test"); ok {
 		t.Fatal("nil jsOpts.optString should return ok=false")
 	}
-	if _, ok := empty.optBool("k"); ok {
+	if _, ok := empty.optBool(nil, "k", "test"); ok {
 		t.Fatal("nil jsOpts.optBool should return ok=false")
 	}
 	if _, ok := empty.optInt("k"); ok {
@@ -6021,6 +6021,7 @@ func TestJSOptsNullUndefinedAndZeroHandling(t *testing.T) {
 	val, err := vm.RunString(`({
 		str: "hello",
 		emptyStr: "",
+		strFalse: "false",
 		nullVal: null,
 		undefVal: undefined,
 		zero: 0,
@@ -6028,6 +6029,8 @@ func TestJSOptsNullUndefinedAndZeroHandling(t *testing.T) {
 		pos: 7,
 		boolTrue: true,
 		boolFalse: false,
+		boxedStr: new String("hi"),
+		boxedBool: new Boolean(false),
 		arr: ["a", null, undefined, "b"],
 		badArr: ["a", 123],
 		reVal: /foo/
@@ -6052,14 +6055,17 @@ func TestJSOptsNullUndefinedAndZeroHandling(t *testing.T) {
 		fn()
 	}
 
-	if s, ok := o.optString("str"); !ok || s != "hello" {
+	if s, ok := o.optString(vm, "str", "test()"); !ok || s != "hello" {
 		t.Fatalf("optString(str) = (%q, %v), want (\"hello\", true)", s, ok)
 	}
+	assertTypeErrorPanic("optString(pos)", "pos", func() { _, _ = o.optString(vm, "pos", "test()") })
+	assertTypeErrorPanic("optString(boolTrue)", "boolTrue", func() { _, _ = o.optString(vm, "boolTrue", "test()") })
+	assertTypeErrorPanic("optString(boxedStr)", "boxedStr", func() { _, _ = o.optString(vm, "boxedStr", "test()") })
 	for _, k := range []string{"nullVal", "undefVal", "missing"} {
-		if _, ok := o.optString(k); ok {
+		if _, ok := o.optString(vm, k, "test()"); ok {
 			t.Fatalf("optString(%q) should return ok=false", k)
 		}
-		if _, ok := o.optBool(k); ok {
+		if _, ok := o.optBool(vm, k, "test()"); ok {
 			t.Fatalf("optBool(%q) should return ok=false", k)
 		}
 		if _, ok := o.optInt(k); ok {
@@ -6076,13 +6082,17 @@ func TestJSOptsNullUndefinedAndZeroHandling(t *testing.T) {
 		}
 	}
 
-	// optBool treats explicit true/false as set (ok=true), while null/undefined/missing return ok=false.
-	if b, ok := o.optBool("boolTrue"); !ok || !b {
+	// optBool treats explicit true/false as set (ok=true), while null/undefined/missing return ok=false,
+	// and non-boolean values (including stringified booleans) panic with TypeError.
+	if b, ok := o.optBool(vm, "boolTrue", "test()"); !ok || !b {
 		t.Fatalf("optBool(boolTrue) = (%v, %v), want (true, true)", b, ok)
 	}
-	if b, ok := o.optBool("boolFalse"); !ok || b {
+	if b, ok := o.optBool(vm, "boolFalse", "test()"); !ok || b {
 		t.Fatalf("optBool(boolFalse) = (%v, %v), want (false, true)", b, ok)
 	}
+	assertTypeErrorPanic("optBool(strFalse)", "strFalse", func() { _, _ = o.optBool(vm, "strFalse", "test()") })
+	assertTypeErrorPanic("optBool(pos)", "pos", func() { _, _ = o.optBool(vm, "pos", "test()") })
+	assertTypeErrorPanic("optBool(boxedBool)", "boxedBool", func() { _, _ = o.optBool(vm, "boxedBool", "test()") })
 
 	// optInt accepts 0 and negatives; optPosInt requires > 0; optNonNegInt requires >= 0.
 	if n, ok := o.optInt("zero"); !ok || n != 0 {

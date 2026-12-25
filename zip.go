@@ -63,7 +63,7 @@ func parseZipReadOpts(vm *goja.Runtime, args []goja.Value, sig string) zipReadOp
 			if n, ok := o.optPosInt(vm, "maxBytes", sig); ok {
 				opts.maxBytes = n
 			}
-			if s, ok := o.optString("encoding"); ok {
+			if s, ok := o.optString(vm, "encoding", sig); ok {
 				enc := strings.ToLower(strings.TrimSpace(s))
 				if enc == "base64" || enc == "hex" || enc == "utf8" || enc == "utf-8" {
 					opts.encoding = enc

@@ -98,18 +98,18 @@ func parseFSEditOptsWithSpec(vm *goja.Runtime, v goja.Value, def fsEditOpts, sig
 	} else {
 		o.rejectUnknown(vm, sig, "optional", "soft", "replaceAll", "all", "wholeWord", "expectCount", "maxReplacements")
 	}
-	if b, ok := o.optBool("optional"); ok {
+	if b, ok := o.optBool(vm, "optional", sig); ok {
 		out.optional = b
 	}
-	if b, ok := o.optBool("soft"); ok {
+	if b, ok := o.optBool(vm, "soft", sig); ok {
 		out.soft = b
 	}
-	if b, ok := o.optBool("replaceAll"); ok {
+	if b, ok := o.optBool(vm, "replaceAll", sig); ok {
 		out.replaceAll = b
-	} else if b, ok := o.optBool("all"); ok {
+	} else if b, ok := o.optBool(vm, "all", sig); ok {
 		out.replaceAll = b
 	}
-	if b, ok := o.optBool("wholeWord"); ok {
+	if b, ok := o.optBool(vm, "wholeWord", sig); ok {
 		out.wholeWord = b
 	}
 	if n, ok := o.optPosInt(vm, "expectCount", sig); ok {
@@ -752,13 +752,13 @@ func fsEditLines(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Val
 	}
 	if o := optJSPlainObject(vm, optsVal, sig, "opts"); o.obj != nil {
 		o.rejectUnknown(vm, sig, "expectStart", "expectEnd", "soft")
-		if s, ok := o.optString("expectStart"); ok {
+		if s, ok := o.optString(vm, "expectStart", sig); ok {
 			expectStart = s
 		}
-		if s, ok := o.optString("expectEnd"); ok {
+		if s, ok := o.optString(vm, "expectEnd", sig); ok {
 			expectEnd = s
 		}
-		if b, ok := o.optBool("soft"); ok {
+		if b, ok := o.optBool(vm, "soft", sig); ok {
 			soft = b
 		}
 	}

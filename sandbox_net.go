@@ -433,7 +433,7 @@ func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, c
 		}
 		o := jsOpts{obj}
 		o.rejectUnknown(vm, sig, "method", "timeoutMs", "maxBytes", "encoding", "body", "headers")
-		if m, ok := o.optString("method"); ok {
+		if m, ok := o.optString(vm, "method", sig); ok {
 			method = strings.ToUpper(strings.TrimSpace(m))
 		}
 		if timeoutMsOpt, ok := o.optPosInt(vm, "timeoutMs", sig); ok {
@@ -442,7 +442,7 @@ func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, c
 		if maxBytesOpt, ok := o.optPosInt(vm, "maxBytes", sig); ok {
 			maxBytes = maxBytesOpt
 		}
-		if enc, ok := o.optString("encoding"); ok {
+		if enc, ok := o.optString(vm, "encoding", sig); ok {
 			encoding = strings.ToLower(strings.TrimSpace(enc))
 		}
 		if bv, ok := o.get("body"); ok {

@@ -127,21 +127,21 @@ func applySearchOptsObject(vm *goja.Runtime, ctx context.Context, obj *goja.Obje
 	if n, ok := o.optPosInt(vm, "maxLines", sig); ok {
 		res.maxLines = n
 	}
-	if b, ok := o.optBool("includeText"); ok {
+	if b, ok := o.optBool(vm, "includeText", sig); ok {
 		res.includeText = b
 	}
-	if b, ok := o.optBool("ignoreCase"); ok {
+	if b, ok := o.optBool(vm, "ignoreCase", sig); ok {
 		res.ignoreCase = b
-	} else if b, ok := o.optBool("caseInsensitive"); ok {
+	} else if b, ok := o.optBool(vm, "caseInsensitive", sig); ok {
 		res.ignoreCase = b
 	}
-	if fl, ok := o.optString("flags"); ok {
+	if fl, ok := o.optString(vm, "flags", sig); ok {
 		res.flags = fl
 	}
 	if ig, ok := o.optStringSlice(vm, ctx, "ignore", sig); ok {
 		res.ignore = ig
 	}
-	if b, ok := o.optBool("includeBinary"); ok {
+	if b, ok := o.optBool(vm, "includeBinary", sig); ok {
 		res.includeBinary = b
 	}
 }

@@ -501,10 +501,10 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 		if optsObj, ok := isJSPlainObject(call.Arguments[1]); ok {
 			o := jsOpts{optsObj}
 			o.rejectUnknown(vm, sig, "numbered", "optional", "startLine", "start", "endLine", "end", "maxBytesPerFile", "maxBytes")
-			if b, ok := o.optBool("numbered"); ok {
+			if b, ok := o.optBool(vm, "numbered", sig); ok {
 				defaultNumbered = b
 			}
-			if b, ok := o.optBool("optional"); ok {
+			if b, ok := o.optBool(vm, "optional", sig); ok {
 				optional = b
 			}
 			if v, ok := o.optPosInt(vm, "startLine", sig); ok {
@@ -549,7 +549,7 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			o := jsOpts{obj}
 			itemSig := fmt.Sprintf("%s item %d", sig, i)
 			o.rejectUnknown(vm, itemSig, "path", "startLine", "start", "endLine", "end", "numbered")
-			p, ok := o.optString("path")
+			p, ok := o.optString(vm, "path", itemSig)
 			if !ok || strings.TrimSpace(p) == "" {
 				panic(vm.NewTypeError(fmt.Sprintf("%s: item %d missing non-empty path", sig, i)))
 			}
@@ -568,7 +568,7 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 				spec.endLine = v
 				spec.hasEnd = true
 			}
-			if b, ok := o.optBool("numbered"); ok {
+			if b, ok := o.optBool(vm, "numbered", itemSig); ok {
 				spec.numbered = b
 			}
 		} else if s, ok := asJSString(item); ok {
@@ -762,19 +762,19 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			}
 			raw, re := parseRegexArgWithLabel(vm, patVal, sig, fmt.Sprintf("item %d pattern", i))
 			itemIC := baseOpts.ignoreCase
-			if b, ok := o.optBool("ignoreCase"); ok {
+			if b, ok := o.optBool(vm, "ignoreCase", itemSig); ok {
 				itemIC = b
-			} else if b, ok := o.optBool("caseInsensitive"); ok {
+			} else if b, ok := o.optBool(vm, "caseInsensitive", itemSig); ok {
 				itemIC = b
 			}
 			itemFlags := baseOpts.flags
-			if fl, ok := o.optString("flags"); ok {
+			if fl, ok := o.optString(vm, "flags", itemSig); ok {
 				itemFlags = fl
 			}
 			raw, re = applyRegexOptFlags(vm, raw, re, itemIC, itemFlags, sig)
 			spec.rawPattern = raw
 			spec.matcher = newGrepMatcher(re)
-			if name, ok := o.optString("name"); ok {
+			if name, ok := o.optString(vm, "name", itemSig); ok {
 				spec.name = name
 			}
 			for _, gKey := range []string{"glob", "dir", "path"} {
