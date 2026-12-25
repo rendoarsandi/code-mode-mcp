@@ -537,7 +537,7 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			hasEnd:    defaultHasEnd,
 			numbered:  defaultNumbered,
 		}
-		if obj, ok := item.(*goja.Object); ok {
+		if obj, ok := isJSPlainObject(item); ok {
 			o := jsOpts{obj}
 			o.rejectUnknown(vm, fmt.Sprintf("%s item %d", sig, i), "path", "startLine", "endLine", "numbered")
 			p, ok := o.optString("path")
@@ -556,12 +556,14 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			if b, ok := o.optBool("numbered"); ok {
 				spec.numbered = b
 			}
-		} else {
-			p := strings.TrimSpace(item.String())
+		} else if s, ok := asJSString(item); ok {
+			p := strings.TrimSpace(s)
 			if p == "" {
 				continue
 			}
 			spec.path = p
+		} else {
+			panic(vm.NewTypeError(fmt.Sprintf("%s: item %d must be a path string or options object", sig, i)))
 		}
 		specs = append(specs, spec)
 	}
@@ -725,7 +727,7 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 		}
 		if obj, ok := isJSPlainObject(item); ok {
 			o := jsOpts{obj}
-			o.rejectUnknown(vm, fmt.Sprintf("%s item %d", sig, i), "pattern", "name", "glob", "ignore", "ignoreCase", "flags", "maxHits")
+			o.rejectUnknown(vm, fmt.Sprintf("%s item %d", sig, i), "pattern", "name", "glob", "ignore", "ignoreCase", "flags", "maxHits", "max")
 			patVal, hasPat := o.get("pattern")
 			if !hasPat || isJSNullish(patVal) {
 				panic(vm.NewTypeError(fmt.Sprintf("%s: item %d missing pattern", sig, i)))
@@ -761,6 +763,8 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 				spec.ignore = ig
 			}
 			if mh, ok := o.optPosInt("maxHits"); ok {
+				spec.maxHits = mh
+			} else if mh, ok := o.optPosInt("max"); ok {
 				spec.maxHits = mh
 			}
 		} else {
