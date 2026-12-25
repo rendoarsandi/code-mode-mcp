@@ -285,6 +285,8 @@ func (h *sandboxHolder) require(vm *goja.Runtime) *sandbox {
 // vmSession holds a persistent Goja runtime and its scratch console for stateful multi-turn calls.
 type vmSession struct {
 	mu                      sync.Mutex
+	id                      string
+	readOnly                bool
 	cwd                     string
 	cwdSnap                 atomic.Pointer[string]
 	cachedRawConfiguredRoot string
@@ -438,10 +440,20 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 	key := sessionPoolKey(id, readOnly)
 	now := time.Now()
 
+	killSessionID := ""
+	if reset && !readOnly && id != "" {
+		killSessionID = id
+	}
 	var evicted []*vmSession
 	defer func() {
 		for _, s := range evicted {
 			s.close()
+			if !s.readOnly && s.id != "" {
+				globalJobs.KillBySession(s.id)
+			}
+		}
+		if killSessionID != "" {
+			globalJobs.KillBySession(killSessionID)
 		}
 	}()
 
@@ -505,6 +517,8 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 	// so VM and scratchConsole initialization runs concurrently across distinct sessions
 	// while any concurrent caller on the same key serializes on sess.mu.
 	sess := &vmSession{
+		id:       id,
+		readOnly: readOnly,
 		lastUsed: now,
 	}
 	sess.mu.Lock()
@@ -528,6 +542,9 @@ func (p *sessionPool) closeAll() {
 	p.mu.Unlock()
 	for _, s := range sessions {
 		s.close()
+		if !s.readOnly && s.id != "" {
+			globalJobs.KillBySession(s.id)
+		}
 	}
 }
 

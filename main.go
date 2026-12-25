@@ -188,6 +188,7 @@ func run(
 	}
 
 	defer globalSessionPool.closeAll()
+	defer globalJobs.KillAll()
 	if err := serve(stdin, stdout, workers); err != nil {
 		fmt.Fprintf(stderr, "code-mode-mcp fatal: %v\n", err)
 		return 1
