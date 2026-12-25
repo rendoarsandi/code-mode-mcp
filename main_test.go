@@ -147,8 +147,11 @@ func TestEditStrictnessMultiEditAndPerHunkDiff(t *testing.T) {
 	if !strings.Contains(rbRendered, "[rolled back before error (no files changed):") {
 		t.Fatalf("expected honest rolled-back label, got:\n%s", rbRendered)
 	}
-	if !strings.Contains(rbRendered, "fs.glob") {
-		t.Fatalf("expected fs.glob hint for fs.list typo, got:\n%s", rbRendered)
+	if !strings.Contains(rbRendered, "TypeError: Object has no member 'list'") {
+		t.Fatalf("expected raw missing-member error, got:\n%s", rbRendered)
+	}
+	if strings.Contains(rbRendered, "fs.glob") {
+		t.Fatalf("did not expect obsolete fs.glob hint for missing 'list' member, got:\n%s", rbRendered)
 	}
 
 	// 4. Ambiguous succeeds with { replaceAll: true } AND reports exact per-hunk (+2/-2 lines), NOT (+151/-151)!
@@ -1437,7 +1440,7 @@ func TestFormatExecResultSections(t *testing.T) {
 		}
 	})
 
-	t.Run("error_rollback_summary_and_list_hint", func(t *testing.T) {
+	t.Run("error_rollback_summary_omits_stale_list_hint", func(t *testing.T) {
 		steps := []string{"s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10"}
 		rolledBack := formatExecResult(ExecResult{
 			CompletedBeforeError: steps,
@@ -1449,7 +1452,6 @@ func TestFormatExecResultSections(t *testing.T) {
 			"[rolled back before error (no files changed): s1, s2, s3, s4, s5, s6, s7, s8 (+2 more)]",
 			"--- error ---",
 			"TypeError: Object has no member 'list'",
-			"[hint: use fs.glob(pattern, { ignore? }) to list files]",
 			"[9ms | rolledBack=true]",
 		}, "\n")
 		if rolledBack != wantRolledBack {

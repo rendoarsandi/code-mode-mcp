@@ -296,8 +296,10 @@ func TestWorktreeArmPromptSignaturesAndHelpers(t *testing.T) {
 	hybrid := bench.WorktreeArmPrompt("hybrid", "/tmp/wt", "sample task")
 	codemode := bench.WorktreeArmPrompt("codemode", "/tmp/wt", "sample task")
 
-	// Both hybrid and codemode prompts must show fs.exists and optional '?' markers on search and read helpers.
+	// Both hybrid and codemode prompts must show fs.glob, fs.list, fs.exists, and optional '?' markers on search and read helpers.
 	optionalSigs := []string{
+		"fs.glob(pat?, opts?)",
+		"fs.list(dir?, opts?)",
 		"fs.exists(path)",
 		"fs.callers(sym, glob?, opts?)",
 		"fs.grepMany(pats, globOrDir?, opts?)",
@@ -310,6 +312,9 @@ func TestWorktreeArmPromptSignaturesAndHelpers(t *testing.T) {
 		"WorktreeArmPrompt(hybrid)":   hybrid,
 		"WorktreeArmPrompt(codemode)": codemode,
 	} {
+		if strings.Contains(prompt, "not fs.list") {
+			t.Errorf("%s must not tell agents to avoid fs.list", name)
+		}
 		for _, sig := range optionalSigs {
 			if !strings.Contains(prompt, sig) {
 				t.Errorf("%s missing optional-parameter signature %q", name, sig)
