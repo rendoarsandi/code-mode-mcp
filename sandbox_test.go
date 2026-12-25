@@ -8340,3 +8340,235 @@ func TestStrictIntValidationShellCheckOpts(t *testing.T) {
 	}
 }
 
+func TestParseShellOptsAliasesAndPrecedence(t *testing.T) {
+	vm := goja.New()
+	assertTypeError := func(name, wantSub string, fn func()) {
+		t.Helper()
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Fatalf("%s: expected TypeError panic, got nil", name)
+			}
+			msg := fmt.Sprint(r)
+			if !strings.Contains(msg, "TypeError") || (wantSub != "" && !strings.Contains(msg, wantSub)) {
+				t.Fatalf("%s: got panic %q, want TypeError containing %q", name, msg, wantSub)
+			}
+		}()
+		fn()
+	}
+
+	// parseShellRunOpts: aliases work.
+	runAliasVal, err := vm.RunString(`({ headLines: 2, tailLines: 3, filter: /ERR/ })`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runAlias := parseShellRunOpts(vm, runAliasVal, "sh.run", true, true)
+	if runAlias.head != 2 || runAlias.tail != 3 || runAlias.grepRe == nil || !runAlias.grepRe.MatchString("ERR") {
+		t.Fatalf("parseShellRunOpts aliases: got %+v", runAlias)
+	}
+
+	// parseShellRunOpts: canonical keys take precedence over aliases.
+	runPrecVal, err := vm.RunString(`({ head: 1, headLines: 9, tail: 2, tailLines: 8, grep: /CANON/, filter: /ALIAS/ })`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runPrec := parseShellRunOpts(vm, runPrecVal, "sh.run", true, true)
+	if runPrec.head != 1 || runPrec.tail != 2 || runPrec.grepRe == nil || !runPrec.grepRe.MatchString("CANON") || runPrec.grepRe.MatchString("ALIAS") {
+		t.Fatalf("parseShellRunOpts canonical precedence: got %+v", runPrec)
+	}
+
+	// parseShellRunOpts: detachAfterMs remains restricted to allowDetach=true.
+	detachVal, err := vm.RunString(`({ detachAfterMs: 100 })`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := parseShellRunOpts(vm, detachVal, "sh.run", true, true); got.detachAfterMs != 100 {
+		t.Fatalf("parseShellRunOpts allowDetach=true: got detachAfterMs=%d, want 100", got.detachAfterMs)
+	}
+	assertTypeError("sh.parallel detachAfterMs", "unknown option", func() {
+		_ = parseShellRunOpts(vm, detachVal, "sh.parallel", false, true)
+	})
+
+	// parseShellCheckOpts: aliases work including zero for tail/context.
+	chkAliasVal, err := vm.RunString(`({ tail: 0, context: 0, grep: /FAIL/, maxHits: 7 })`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chkAlias := parseShellCheckOpts(vm, chkAliasVal, "sh.check", true)
+	if chkAlias.tailLines != 0 || chkAlias.contextLines != 0 || chkAlias.maxMatches != 7 || chkAlias.filterRe == nil || !chkAlias.filterRe.MatchString("FAIL") {
+		t.Fatalf("parseShellCheckOpts aliases: got %+v", chkAlias)
+	}
+
+	// parseShellCheckOpts: all limit aliases work.
+	for _, key := range []string{"maxHits", "maxResults", "limit", "max"} {
+		v, err := vm.RunString(fmt.Sprintf(`({ %s: 4 })`, key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := parseShellCheckOpts(vm, v, "sh.check", true)
+		if got.maxMatches != 4 {
+			t.Fatalf("parseShellCheckOpts(%s: 4): got maxMatches=%d, want 4", key, got.maxMatches)
+		}
+	}
+
+	// parseShellCheckOpts: canonical keys take precedence (including 0 for tailLines/contextLines).
+	chkPrecVal, err := vm.RunString(`({ tailLines: 0, tail: 5, contextLines: 0, context: 4, filter: /CANON/, grep: /ALIAS/, maxMatches: 3, maxHits: 9, maxResults: 10, limit: 11, max: 12 })`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chkPrec := parseShellCheckOpts(vm, chkPrecVal, "sh.check", true)
+	if chkPrec.tailLines != 0 || chkPrec.contextLines != 0 || chkPrec.maxMatches != 3 || chkPrec.filterRe == nil || !chkPrec.filterRe.MatchString("CANON") || chkPrec.filterRe.MatchString("ALIAS") {
+		t.Fatalf("parseShellCheckOpts canonical precedence: got %+v", chkPrec)
+	}
+
+	// parseShellCheckOpts: negative values for tail/context throw TypeError; detachAfterMs rejected when allowDetach=false.
+	for _, key := range []string{"tail", "context"} {
+		badVal, err := vm.RunString(fmt.Sprintf(`({ %s: -1 })`, key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertTypeError("parseShellCheckOpts("+key+": -1)", key, func() {
+			_ = parseShellCheckOpts(vm, badVal, "sh.check", true)
+		})
+	}
+	assertTypeError("sh.checkAll detachAfterMs", "unknown option", func() {
+		_ = parseShellCheckOpts(vm, detachVal, "sh.checkAll", false)
+	})
+}
+
+func TestHarmonizedSiblingOptionAliasesEndToEnd(t *testing.T) {
+	ws := t.TempDir()
+	mustWriteFile(t, filepath.Join(ws, "sample.go"), `package sample
+
+func TargetSym() int { return 1 }
+func TargetSymAlt() int { return 2 }
+
+func CallOne() int { return TargetSym() }
+func CallTwo() int { return TargetSym() }
+func CallThree() int { return TargetSym() }
+`)
+	mustWriteFile(t, filepath.Join(ws, "hits.txt"), "needle 1\nneedle 2\nneedle 3\nneedle 4\n")
+	createTestZip(t, filepath.Join(ws, "archive.zip"), map[string]string{
+		"a.txt": "needle a1\nneedle a2\nneedle a3\n",
+		"b.txt": "needle b1\nneedle b2\n",
+		"c.txt": "other\n",
+	})
+
+	// Search and archive helpers accept harmonized maxResults / maxMatches aliases.
+	readRes := runCodeExec(ExecRequest{
+		Cwd:      ws,
+		ReadOnly: true,
+		Code: `({
+			grep: fs.grep("needle", "hits.txt", { maxResults: 2 }).length,
+			grepManyTop: fs.grepMany(["needle"], "hits.txt", { maxResults: 2 })[0].hits.length,
+			grepManyItem: fs.grepMany([{ pattern: "needle", maxResults: 1 }], "hits.txt")[0].hits.length,
+			findSym: fs.findSymbol("TargetSym", "*.go", { maxMatches: 1 }).length,
+			callers: fs.callers("TargetSym", "*.go", { maxMatches: 2 }).length,
+			zipList: zip.list("archive.zip", { maxResults: 2 }).length,
+			zipGrep: zip.grep("archive.zip", "needle", { maxResults: 2 }).length,
+		})`,
+	})
+	if readRes.Error != "" {
+		t.Fatalf("harmonized search/zip option aliases failed: %s", readRes.Error)
+	}
+	gotRead := readRes.Result.(map[string]any)
+	wantRead := map[string]int64{
+		"grep":         2,
+		"grepManyTop":  2,
+		"grepManyItem": 1,
+		"findSym":      1,
+		"callers":      2,
+		"zipList":      2,
+		"zipGrep":      2,
+	}
+	for k, want := range wantRead {
+		if gotRead[k] != want {
+			t.Errorf("%s = %v, want %d", k, gotRead[k], want)
+		}
+	}
+
+	// Shell helpers accept harmonized aliases across sh.run, sh.parallel, sh.check, and sh.checkAll.
+	allowShell := true
+	execRes := runCodeExec(ExecRequest{
+		Cwd:        ws,
+		AllowShell: &allowShell,
+		Code: `
+			const runHead = sh.run("printf 'l1\\nl2\\nl3\\nl4\\n'", { headLines: 1 });
+			const runTail = sh.run("printf 'l1\\nl2\\nl3\\nl4\\n'", { tailLines: 1 });
+			const runFilter = sh.run("printf 'ok\\nMATCH_A\\nMATCH_B\\n'", { filter: /MATCH_/, tailLines: 1 });
+			const par = sh.parallel(["printf 'a1\\na2\\na3\\n'"], { tailLines: 1, filter: /a/ });
+			const chk1 = sh.check("printf 'ok\\nERR 1\\nERR 2\\nERR 3\\n'; exit 1", { grep: /ERR/, maxHits: 1, tail: 1, context: 0 });
+			const chk2 = sh.check("printf 'ok\\nERR 1\\nERR 2\\n'; exit 1", { grep: /ERR/, maxResults: 1, tail: 0, context: 0 });
+			const chk3 = sh.check("printf 'ok\\nERR 1\\nERR 2\\n'; exit 1", { grep: /ERR/, limit: 1, tail: 0, context: 0 });
+			const chk4 = sh.check("printf 'ok\\nERR 1\\nERR 2\\n'; exit 1", { grep: /ERR/, max: 1, tail: 0, context: 0 });
+			const chkAll = sh.checkAll(["printf 'ok\\nERR 1\\nERR 2\\n'; exit 1"], { grep: /ERR/, maxResults: 1, tail: 1, context: 0 });
+			({
+				runHead: runHead.stdout,
+				runTail: runTail.stdout,
+				runFilter: runFilter.stdout,
+				parTail: par[0].stdout,
+				chk1Matches: chk1.matches.length,
+				chk1Tail: chk1.tail.length,
+				chk2Matches: chk2.matches.length,
+				chk2Tail: chk2.tail ? chk2.tail.length : 0,
+				chk3Matches: chk3.matches.length,
+				chk4Matches: chk4.matches.length,
+				chkAllMatches: chkAll.results[0].matches.length,
+				chkAllTail: chkAll.results[0].tail.length,
+			})
+		`,
+	})
+	if execRes.Error != "" {
+		t.Fatalf("harmonized shell option aliases failed: %s", execRes.Error)
+	}
+	gotExec := execRes.Result.(map[string]any)
+	if !strings.Contains(fmt.Sprint(gotExec["runHead"]), "l1") || strings.Contains(fmt.Sprint(gotExec["runHead"]), "l2") {
+		t.Errorf("sh.run headLines failed: %q", gotExec["runHead"])
+	}
+	if !strings.Contains(fmt.Sprint(gotExec["runTail"]), "l4") || strings.Contains(fmt.Sprint(gotExec["runTail"]), "l1") {
+		t.Errorf("sh.run tailLines failed: %q", gotExec["runTail"])
+	}
+	if !strings.Contains(fmt.Sprint(gotExec["runFilter"]), "MATCH_B") || strings.Contains(fmt.Sprint(gotExec["runFilter"]), "ok") {
+		t.Errorf("sh.run filter+tailLines failed: %q", gotExec["runFilter"])
+	}
+	if !strings.Contains(fmt.Sprint(gotExec["parTail"]), "a3") || strings.Contains(fmt.Sprint(gotExec["parTail"]), "a1") {
+		t.Errorf("sh.parallel tailLines+filter failed: %q", gotExec["parTail"])
+	}
+	for _, k := range []string{"chk1Matches", "chk1Tail", "chk2Matches", "chk3Matches", "chk4Matches", "chkAllMatches", "chkAllTail"} {
+		if gotExec[k] != int64(1) {
+			t.Errorf("%s = %v, want 1", k, gotExec[k])
+		}
+	}
+	if gotExec["chk2Tail"] != int64(0) {
+		t.Errorf("chk2Tail = %v, want 0", gotExec["chk2Tail"])
+	}
+
+	// Unknown option keys must still throw TypeError listing valid keys.
+	badCases := []struct {
+		readOnly bool
+		code     string
+	}{
+		{true, `fs.grep("needle", "hits.txt", { bogusOpt: 1 })`},
+		{true, `fs.grepMany(["needle"], "hits.txt", { bogusOpt: 1 })`},
+		{true, `fs.grepMany([{ pattern: "needle", bogusOpt: 1 }], "hits.txt")`},
+		{true, `fs.findSymbol("TargetSym", "*.go", { bogusOpt: 1 })`},
+		{true, `fs.callers("TargetSym", "*.go", { bogusOpt: 1 })`},
+		{true, `zip.list("archive.zip", { bogusOpt: 1 })`},
+		{true, `zip.grep("archive.zip", "needle", { bogusOpt: 1 })`},
+		{false, `sh.run("echo ok", { bogusOpt: 1 })`},
+		{false, `sh.parallel(["echo ok"], { bogusOpt: 1 })`},
+		{false, `sh.check("echo ok", { bogusOpt: 1 })`},
+		{false, `sh.checkAll(["echo ok"], { bogusOpt: 1 })`},
+	}
+	for _, tc := range badCases {
+		var r ExecResult
+		if tc.readOnly {
+			r = runCodeExec(ExecRequest{Cwd: ws, ReadOnly: true, Code: tc.code})
+		} else {
+			r = runCodeExec(ExecRequest{Cwd: ws, AllowShell: &allowShell, Code: tc.code})
+		}
+		if r.Error == "" || !strings.Contains(r.Error, "TypeError") || !strings.Contains(r.Error, "unknown option") || !strings.Contains(r.Error, "valid:") {
+			t.Errorf("%s: got err=%q, want TypeError unknown option listing valid keys", tc.code, r.Error)
+		}
+	}
+}

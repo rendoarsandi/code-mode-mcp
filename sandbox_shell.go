@@ -99,17 +99,21 @@ func parseShellRunOpts(vm *goja.Runtime, optsVal goja.Value, label string, allow
 	}
 	o := jsOpts{obj}
 	if allowDetach {
-		o.rejectUnknown(vm, label, "stdin", "head", "tail", "detachAfterMs", "grep", "print")
+		o.rejectUnknown(vm, label, "stdin", "head", "headLines", "tail", "tailLines", "detachAfterMs", "grep", "filter", "print")
 	} else {
-		o.rejectUnknown(vm, label, "stdin", "head", "tail", "grep", "print")
+		o.rejectUnknown(vm, label, "stdin", "head", "headLines", "tail", "tailLines", "grep", "filter", "print")
 	}
 	if s, ok := o.optString("stdin"); ok {
 		opts.stdin = s
 	}
 	if n, ok := o.optPosInt(vm, "head", label); ok {
 		opts.head = n
+	} else if n, ok := o.optPosInt(vm, "headLines", label); ok {
+		opts.head = n
 	}
 	if n, ok := o.optPosInt(vm, "tail", label); ok {
+		opts.tail = n
+	} else if n, ok := o.optPosInt(vm, "tailLines", label); ok {
 		opts.tail = n
 	}
 	if allowDetach {
@@ -119,6 +123,8 @@ func parseShellRunOpts(vm *goja.Runtime, optsVal goja.Value, label string, allow
 	}
 	if gv, ok := o.get("grep"); ok {
 		_, opts.grepRe = parseRegexArgWithLabel(vm, gv, label, "grep option")
+	} else if fv, ok := o.get("filter"); ok {
+		_, opts.grepRe = parseRegexArgWithLabel(vm, fv, label, "filter option")
 	}
 	if b, ok := o.optBool("print"); ok {
 		opts.autoPrint = b
@@ -176,20 +182,29 @@ func parseShellCheckOpts(vm *goja.Runtime, optsVal goja.Value, label string, all
 	if obj, ok := isJSPlainObject(optsVal); ok {
 		o := jsOpts{obj}
 		if allowDetach {
-			o.rejectUnknown(vm, label, "filter", "maxMatches", "tailLines", "contextLines", "stdin", "detachAfterMs")
+			o.rejectUnknown(vm, label, "filter", "grep", "maxMatches", "maxHits", "maxResults", "limit", "max", "tailLines", "tail", "contextLines", "context", "stdin", "detachAfterMs")
 		} else {
-			o.rejectUnknown(vm, label, "filter", "maxMatches", "tailLines", "contextLines", "stdin")
+			o.rejectUnknown(vm, label, "filter", "grep", "maxMatches", "maxHits", "maxResults", "limit", "max", "tailLines", "tail", "contextLines", "context", "stdin")
 		}
 		if fv, ok := o.get("filter"); ok {
 			_, opts.filterRe = parseRegexArgWithLabel(vm, fv, label, "filter option")
+		} else if gv, ok := o.get("grep"); ok {
+			_, opts.filterRe = parseRegexArgWithLabel(vm, gv, label, "grep option")
 		}
-		if n, ok := o.optPosInt(vm, "maxMatches", label); ok {
-			opts.maxMatches = n
+		for _, key := range []string{"maxMatches", "maxHits", "maxResults", "limit", "max"} {
+			if n, ok := o.optPosInt(vm, key, label); ok {
+				opts.maxMatches = n
+				break
+			}
 		}
 		if n, ok := o.optNonNegInt(vm, "tailLines", label); ok {
 			opts.tailLines = n
+		} else if n, ok := o.optNonNegInt(vm, "tail", label); ok {
+			opts.tailLines = n
 		}
 		if n, ok := o.optNonNegInt(vm, "contextLines", label); ok {
+			opts.contextLines = n
+		} else if n, ok := o.optNonNegInt(vm, "context", label); ok {
 			opts.contextLines = n
 		}
 		if s, ok := o.optString("stdin"); ok {
