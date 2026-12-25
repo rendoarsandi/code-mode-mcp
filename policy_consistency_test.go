@@ -49,17 +49,18 @@ func TestPolicyReadThresholdConsistency(t *testing.T) {
 		}
 	}
 
-	// All seven policy surfaces must state both <=8KB (fs.readMany) and >8KB (parallel code_read).
-	sixSurfaces := map[string]string{
+	// All eight policy surfaces must state both <=8KB (fs.readMany) and >8KB (parallel code_read).
+	policySurfaces := map[string]string{
 		"AGENTS.md":                   surfaces["AGENTS.md"],
 		"README.md":                   surfaces["README.md"],
 		"skills/code-mode/SKILL.md":   surfaces["skills/code-mode/SKILL.md"],
 		"serverInstructions":          surfaces["serverInstructions"],
 		"ArmPolicyPrompt(hybrid)":     surfaces["ArmPolicyPrompt(hybrid)"],
+		"ArmPolicyPrompt(codemode)":   surfaces["ArmPolicyPrompt(codemode)"],
 		"WorktreeArmPrompt(hybrid)":   surfaces["WorktreeArmPrompt(hybrid)"],
 		"WorktreeArmPrompt(codemode)": surfaces["WorktreeArmPrompt(codemode)"],
 	}
-	for name, content := range sixSurfaces {
+	for name, content := range policySurfaces {
 		if !strings.Contains(content, "<=8KB") {
 			t.Errorf("%s must state <=8KB threshold for fs.readMany", name)
 		}
@@ -396,5 +397,85 @@ func TestDocSurfacesRuntimeParity(t *testing.T) {
 	}
 	if !strings.Contains(gitShowLine, "`git.show(rev?, opts?)` (`{ rev/ref, stat, patch, path/paths, maxLines }`)") {
 		t.Errorf("README.md git.show options out of sync with sandbox_git.go: %s", gitShowLine)
+	}
+}
+
+func TestPolicyStagingAndAPIContractConsistency(t *testing.T) {
+	agents := readPolicyFile(t, "AGENTS.md")
+	readme := readPolicyFile(t, "README.md")
+	skill := readPolicyFile(t, "skills/code-mode/SKILL.md")
+	armCodemode := bench.ArmPolicyPrompt("codemode")
+	wtCodemode := bench.WorktreeArmPrompt("codemode", "/tmp/wt", "sample task")
+
+	// All Code Mode policy surfaces must document files:[{path,content}] and vars + fs.write staging
+	// for Go, backtick, and multiline files.
+	stagingSurfaces := map[string]string{
+		"AGENTS.md":                   agents,
+		"README.md":                   readme,
+		"skills/code-mode/SKILL.md":   skill,
+		"serverInstructions":          serverInstructions,
+		"ArmPolicyPrompt(codemode)":   armCodemode,
+		"WorktreeArmPrompt(codemode)": wtCodemode,
+	}
+	for name, content := range stagingSurfaces {
+		if !strings.Contains(content, "files: [{path,content}]") && !strings.Contains(content, "files:[{path,content}]") {
+			t.Errorf("%s must document files: [{path,content}] staging", name)
+		}
+		if !strings.Contains(content, "vars") || !strings.Contains(content, "fs.write") {
+			t.Errorf("%s must document vars with fs.write staging", name)
+		}
+		lower := strings.ToLower(content)
+		for _, kind := range []string{"go", "backtick", "multiline"} {
+			if !strings.Contains(lower, kind) {
+				t.Errorf("%s staging guidance must mention %q files", name, kind)
+			}
+		}
+	}
+
+	// ArmPolicyPrompt("codemode") must stay aligned with core Code Mode helpers and diffMode default.
+	for _, tok := range []string{
+		"fs.readMany",
+		"fs.grepMany",
+		"fs.replaceAll",
+		`diffMode: "stat"`,
+	} {
+		if !strings.Contains(armCodemode, tok) {
+			t.Errorf("ArmPolicyPrompt(codemode) missing required policy token %q", tok)
+		}
+	}
+
+	// README.md must document maxDepth/depth on fs.glob and fs.list, with fs.list nested under code_exec.
+	globLine := findLineWithPrefix(readme, "  - `fs.glob(")
+	if globLine == "" {
+		t.Fatal("README.md missing nested '  - `fs.glob(' bullet")
+	}
+	if !strings.Contains(globLine, "maxDepth/depth") {
+		t.Errorf("README.md fs.glob bullet missing maxDepth/depth option: %s", globLine)
+	}
+	if topLevelList := findLineWithPrefix(readme, "- `fs.list("); topLevelList != "" {
+		t.Errorf("README.md fs.list bullet must be indented with two leading spaces under code_exec, got top-level: %s", topLevelList)
+	}
+	listLine := findLineWithPrefix(readme, "  - `fs.list(")
+	if listLine == "" {
+		t.Fatal("README.md missing nested '  - `fs.list(' bullet")
+	}
+	if !strings.Contains(listLine, "maxDepth/depth") {
+		t.Errorf("README.md fs.list bullet missing maxDepth/depth option: %s", listLine)
+	}
+
+	// apiReference must document {startLine/start, endLine/end} object-range reads and diffMode stat default.
+	readLine := findLineWithPrefix(apiReference, "  read(")
+	if readLine == "" {
+		t.Fatal("apiReference missing '  read(' line")
+	}
+	if !strings.Contains(readLine, "readLines(") || !strings.Contains(readLine, "{startLine/start, endLine/end}") {
+		t.Errorf("apiReference read/readLines line must document {startLine/start, endLine/end} object-range arguments: %s", readLine)
+	}
+	guardrailsLine := findLineWithPrefix(apiReference, "  Sticky cwd;")
+	if guardrailsLine == "" {
+		t.Fatal("apiReference missing Flags & Guardrails summary line")
+	}
+	if !strings.Contains(guardrailsLine, "default stat") || !strings.Contains(guardrailsLine, "dryRun: compact") {
+		t.Errorf("apiReference Flags & Guardrails must state diffMode default stat and dryRun: compact: %s", guardrailsLine)
 	}
 }

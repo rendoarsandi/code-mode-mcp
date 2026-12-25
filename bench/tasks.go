@@ -177,7 +177,10 @@ func ArmPolicyPrompt(arm string) string {
 - Use native read_file for 1-2 small known files, native edit_file/write_file for 1-9 file edits, native run_command for builds/tests, and code_exec (diffMode: "stat") only for 10+ file bulk refactors.
 Be accurate and concise.`
 	case "codemode":
-		return "You are solving a coding task using code_read (read-only JS sandbox) and code_exec (JS sandbox with atomic edits and shell). Batch operations into minimal scripts and keep stdout concise."
+		return `You are solving a coding task using the Code Mode policy (code_read for read-only discovery/reads, code_exec for atomic edits and shell):
+- Batch discovery and search (fs.grepMany, fs.grepFn, fs.findSymbol, fs.callers, fs.readSmart, fs.readFn) into 1-2 code_read scripts; use fs.readMany for <=8KB or JS filtering, and split >8KB full files into parallel code_read calls in the same turn.
+- Batch edits into code_exec with diffMode: "stat", using fs.replaceAll for renames/multi-file replacements and passing Go/backtick/multiline files via files: [{path,content}] or vars + fs.write.
+Be accurate and concise.`
 	default:
 		return "Solve the task accurately and concisely using the available tools."
 	}
