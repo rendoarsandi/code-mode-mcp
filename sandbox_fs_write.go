@@ -520,69 +520,120 @@ func fsReplaceAllMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goj
 		}
 	}
 
-	type preparedReplaceAllEdit struct {
-		abs      string
-		rel      string
+	var targetBytes [][]byte
+	if canFastSkip {
+		targetBytes = make([][]byte, len(specs))
+		for i, sp := range specs {
+			targetBytes[i] = []byte(sp.target)
+		}
+	}
+
+	type resolvedReplaceAllPath struct {
+		abs string
+		rel string
+		err error
+	}
+	resolved := make([]resolvedReplaceAllPath, len(paths))
+	runParallelWaves(sb.ctx, len(paths), 0, func(_, idx int) int {
+		abs, rel, err := sb.resolvePath(paths[idx])
+		resolved[idx] = resolvedReplaceAllPath{abs: abs, rel: rel, err: err}
+		return 0
+	})
+	checkJSLoopCtx(vm, sb.ctx, 0)
+
+	// Pre-flight policy gate: check first resolution error, deduplicate canonical
+	// paths, and verify write permissions sequentially on the main goroutine
+	// before any worker reads from disk.
+	type replaceAllCandidate struct {
+		abs string
+		rel string
+	}
+	candidates := make([]replaceAllCandidate, 0, len(paths))
+	seenAbs := make(map[string]struct{}, len(paths))
+	for i, r := range resolved {
+		checkJSLoopCtx(vm, sb.ctx, i)
+		if r.err != nil {
+			panic(vm.NewGoError(r.err))
+		}
+		if _, dup := seenAbs[r.abs]; dup {
+			continue
+		}
+		seenAbs[r.abs] = struct{}{}
+		if err := sb.checkWriteAllowed(r.abs, r.rel); err != nil {
+			panic(vm.NewGoError(err))
+		}
+		candidates = append(candidates, replaceAllCandidate{abs: r.abs, rel: r.rel})
+	}
+
+	type replaceAllScanResult struct {
+		changed  bool
 		curBytes []byte
 		origData []byte
 		hasOrig  bool
 		fileOcc  int
+		softErr  map[string]any
+		fatalErr error
 	}
-	prepared := make([]preparedReplaceAllEdit, 0, min(len(paths), 16))
-	var softErrs []map[string]any
-	seenAbs := make(map[string]struct{}, len(paths))
-	batchBudget := sb.ledger.remainingWriteBytes()
+	initialBudget := sb.ledger.remainingWriteBytes()
+	results := make([]replaceAllScanResult, len(candidates))
 
-	// Phase 1: resolve, check write policy, read, and validate all specs before staging any write.
-	for i, pathArg := range paths {
-		checkJSLoopCtx(vm, sb.ctx, i)
-		abs, rel, err := sb.resolvePath(pathArg)
-		if err != nil {
-			panic(vm.NewGoError(err))
-		}
-		if _, dup := seenAbs[abs]; dup {
-			continue
-		}
-		seenAbs[abs] = struct{}{}
-		if err := sb.checkWriteAllowed(abs, rel); err != nil {
-			panic(vm.NewGoError(err))
-		}
-		_, wasStaged := sb.staged[abs]
-		data, err := sb.readFileBytes(abs)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				if allOptional {
-					continue
+	// Phase 1: scan approved candidates in parallel with per-worker pooled
+	// buffers, cloning origData only for files that pass canFastSkip (or when
+	// canFastSkip is false) and storing outcomes in pre-allocated result slots.
+	_ = runParallelScan(sb.ctx, len(candidates), 0, func(idx int, scratch []byte) (int, []byte, error) {
+		cand := candidates[idx]
+		stagedData, wasStaged := sb.staged[cand.abs]
+		var data []byte
+		nextScratch := scratch
+		if wasStaged {
+			data = stagedData
+		} else {
+			var err error
+			nextScratch, err = sb.readDiskFileRawBoundedInto(cand.abs, scratch, 0)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					if allOptional {
+						return 0, nextScratch, nil
+					}
+					msg := fmt.Sprintf("%s: file not found: %s", fnName, cand.rel)
+					if missingSoft {
+						results[idx].softErr = map[string]any{"file": cand.rel, "occurrences": 0, "error": msg}
+						return 0, nextScratch, nil
+					}
+					results[idx].fatalErr = errors.New(msg)
+					return 0, nextScratch, nil
 				}
-				msg := fmt.Sprintf("%s: file not found: %s", fnName, rel)
-				if missingSoft {
-					softErrs = append(softErrs, map[string]any{"file": rel, "occurrences": 0, "error": msg})
-					continue
-				}
-				panic(vm.NewGoError(errors.New(msg)))
+				results[idx].fatalErr = err
+				return 0, nextScratch, nil
 			}
-			panic(vm.NewGoError(err))
+			data = nextScratch
 		}
 		if canFastSkip {
 			anyMatch := false
-			for _, sp := range specs {
-				if bytes.Contains(data, []byte(sp.target)) {
+			for _, tb := range targetBytes {
+				if bytes.Contains(data, tb) {
 					anyMatch = true
 					break
 				}
 			}
 			if !anyMatch {
-				continue
+				return 0, nextScratch, nil
 			}
 		}
-		curBytes := data
+
+		origData := data
+		if !wasStaged {
+			origData = make([]byte, len(data))
+			copy(origData, data)
+		}
+		curBytes := origData
 		fileOcc := 0
 		editsApplied := 0
 		var fileFail *fsEditFailure
-		for idx, sp := range specs {
+		for specIdx, sp := range specs {
 			var occ int
 			var applied bool
-			curBytes, occ, applied, fileFail = applyFSEditSpecBounded(curBytes, rel, idx, sp, isMulti, fnName, batchBudget)
+			curBytes, occ, applied, fileFail = applyFSEditSpecBounded(curBytes, cand.rel, specIdx, sp, isMulti, fnName, initialBudget)
 			if fileFail != nil {
 				break
 			}
@@ -593,28 +644,66 @@ func fsReplaceAllMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goj
 		}
 		if fileFail != nil {
 			if fileFail.err != nil {
-				panic(vm.NewGoError(fileFail.err))
+				results[idx].fatalErr = fileFail.err
+				return 0, nextScratch, nil
 			}
 			if fileFail.soft {
-				softErrs = append(softErrs, map[string]any{"file": rel, "occurrences": fileFail.occ, "error": fileFail.msg})
-				continue
+				results[idx].softErr = map[string]any{"file": cand.rel, "occurrences": fileFail.occ, "error": fileFail.msg}
+				return 0, nextScratch, nil
 			}
-			panic(vm.NewGoError(errors.New(fileFail.msg)))
+			results[idx].fatalErr = errors.New(fileFail.msg)
+			return 0, nextScratch, nil
 		}
-		if editsApplied == 0 || bytes.Equal(curBytes, data) {
-			continue
+		if editsApplied == 0 || bytes.Equal(curBytes, origData) {
+			return 0, nextScratch, nil
 		}
-		if int64(len(curBytes)) > batchBudget {
-			panic(vm.NewGoError(writeQuotaExceededError()))
-		}
-		batchBudget -= int64(len(curBytes))
-		prepared = append(prepared, preparedReplaceAllEdit{
-			abs:      abs,
-			rel:      rel,
+		results[idx] = replaceAllScanResult{
+			changed:  true,
 			curBytes: curBytes,
-			origData: data,
+			origData: origData,
 			hasOrig:  !wasStaged,
 			fileOcc:  fileOcc,
+		}
+		return 1, nextScratch, nil
+	})
+	checkJSLoopCtx(vm, sb.ctx, 0)
+
+	type preparedReplaceAllEdit struct {
+		abs      string
+		rel      string
+		curBytes []byte
+		origData []byte
+		hasOrig  bool
+		fileOcc  int
+	}
+	prepared := make([]preparedReplaceAllEdit, 0, min(len(candidates), 16))
+	var softErrs []map[string]any
+	batchBudget := initialBudget
+
+	// Merge scan results sequentially in input order on the main goroutine.
+	for i := range results {
+		res := &results[i]
+		if res.fatalErr != nil {
+			panic(vm.NewGoError(res.fatalErr))
+		}
+		if res.softErr != nil {
+			softErrs = append(softErrs, res.softErr)
+			continue
+		}
+		if !res.changed {
+			continue
+		}
+		if int64(len(res.curBytes)) > batchBudget {
+			panic(vm.NewGoError(writeQuotaExceededError()))
+		}
+		batchBudget -= int64(len(res.curBytes))
+		prepared = append(prepared, preparedReplaceAllEdit{
+			abs:      candidates[i].abs,
+			rel:      candidates[i].rel,
+			curBytes: res.curBytes,
+			origData: res.origData,
+			hasOrig:  res.hasOrig,
+			fileOcc:  res.fileOcc,
 		})
 	}
 

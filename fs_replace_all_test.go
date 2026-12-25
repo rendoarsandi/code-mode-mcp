@@ -362,3 +362,272 @@ func TestFSReplaceAllNullOptsAndTrailingUndefinedObjectSpec(t *testing.T) {
 		t.Fatalf("expected ignoreCase:null to inherit top-level ignoreCase:true, got err=%q res=%#v", grepRes.Error, grepRes.Result)
 	}
 }
+
+func TestFSReplaceAllManyParallelDeterminismAndBufferIsolation(t *testing.T) {
+	dir := t.TempDir()
+	pkgDir := filepath.Join(dir, "pkg")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create 20 files with unique content so any scratch buffer aliasing
+	// across workers corrupts either staged output or original snapshots.
+	paths := make([]string, 0, 24)
+	for i := range 20 {
+		name := "file_" + string(rune('a'+i)) + ".go"
+		rel := "pkg/" + name
+		var content string
+		if i%2 == 0 {
+			content = "package pkg\n// unique-" + name + "\nfunc Fn" + string(rune('A'+i)) + "() { TargetSym(); TargetSymKeep() }\n"
+		} else {
+			content = "package pkg\n// untouched-" + name + "\nfunc Other" + string(rune('A'+i)) + "() {}\n"
+		}
+		mustWriteFile(t, filepath.Join(dir, filepath.FromSlash(rel)), content)
+		paths = append(paths, rel)
+	}
+	// Include a duplicate canonical path and two missing files in the middle/end.
+	paths = append(paths, "./pkg/file_a.go", "pkg/missing_1.go", "pkg/missing_2.go")
+
+	// 1. Mix of in-memory staged file (file_b.go), disk matching files, disk non-matching
+	//    files, canonical duplicate, and soft missing files preserves exact input order.
+	res := runCodeExec(ExecRequest{
+		Cwd:      dir,
+		DiffMode: "full",
+		Vars:     map[string]any{"paths": paths},
+		Code: `
+fs.write("pkg/file_b.go", "package pkg\n// staged-file_b.go\nfunc StagedB() { TargetSym() }\n");
+return fs.replaceAll(vars.paths, "TargetSym", "RenamedSym", { wholeWord: true, optional: false, soft: true });
+`,
+	})
+	if res.Error != "" {
+		t.Fatalf("parallel replaceAll failed: %s", res.Error)
+	}
+	m := res.Result.(map[string]any)
+	// 20 unique existing files + 2 unique missing files = 22 scanned (./pkg/file_a.go deduped).
+	if m["filesScanned"] != 22 {
+		t.Fatalf("expected filesScanned=22, got %#v", m["filesScanned"])
+	}
+	if m["filesChanged"] != 11 {
+		t.Fatalf("expected filesChanged=11 (10 even + 1 staged odd), got %#v", m["filesChanged"])
+	}
+	if m["totalOccurrences"] != 11 {
+		t.Fatalf("expected totalOccurrences=11, got %#v", m["totalOccurrences"])
+	}
+	if m["ok"] != false {
+		t.Fatalf("expected ok=false due to soft errors on untouched/missing files, got %#v", m["ok"])
+	}
+
+	changedFiles := m["files"].([]map[string]any)
+	wantChanged := []string{
+		"pkg/file_a.go", "pkg/file_b.go", "pkg/file_c.go", "pkg/file_e.go",
+		"pkg/file_g.go", "pkg/file_i.go", "pkg/file_k.go", "pkg/file_m.go",
+		"pkg/file_o.go", "pkg/file_q.go", "pkg/file_s.go",
+	}
+	if len(changedFiles) != len(wantChanged) {
+		t.Fatalf("changedFiles len=%d, want %d: %#v", len(changedFiles), len(wantChanged), changedFiles)
+	}
+	for i, want := range wantChanged {
+		if changedFiles[i]["file"] != want {
+			t.Fatalf("changedFiles[%d]=%v, want %s", i, changedFiles[i]["file"], want)
+		}
+	}
+
+	softErrs := m["errors"].([]map[string]any)
+	// 9 untouched odd files (d,f,h,j,l,n,p,r,t) + 2 missing files = 11 soft errors in input order.
+	wantErrFiles := []string{
+		"pkg/file_d.go", "pkg/file_f.go", "pkg/file_h.go", "pkg/file_j.go",
+		"pkg/file_l.go", "pkg/file_n.go", "pkg/file_p.go", "pkg/file_r.go",
+		"pkg/file_t.go", "pkg/missing_1.go", "pkg/missing_2.go",
+	}
+	if len(softErrs) != len(wantErrFiles) {
+		t.Fatalf("softErrs len=%d, want %d: %#v", len(softErrs), len(wantErrFiles), softErrs)
+	}
+	for i, want := range wantErrFiles {
+		if softErrs[i]["file"] != want {
+			t.Fatalf("softErrs[%d]=%v, want %s", i, softErrs[i]["file"], want)
+		}
+	}
+
+	// Verify every modified file on disk has its own intact unique marker and replacement,
+	// and diff output preserves each file's unique original line (proving no scratch aliasing).
+	for i := 0; i < 20; i += 2 {
+		name := "file_" + string(rune('a'+i)) + ".go"
+		gotBytes, err := os.ReadFile(filepath.Join(pkgDir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(gotBytes)
+		if !strings.Contains(got, "// unique-"+name) || !strings.Contains(got, "RenamedSym()") || !strings.Contains(got, "TargetSymKeep()") {
+			t.Fatalf("file %s corrupted or missing replacement:\n%s", name, got)
+		}
+	}
+	allDiffs := strings.Join(res.Diffs, "\n")
+	if !strings.Contains(allDiffs, "-func FnA() { TargetSym(); TargetSymKeep() }") || !strings.Contains(allDiffs, "+func FnA() { RenamedSym(); TargetSymKeep() }") {
+		t.Fatalf("expected intact diff for file_a.go, got:\n%s", allDiffs)
+	}
+	if !strings.Contains(allDiffs, "-func FnS() { TargetSym(); TargetSymKeep() }") || !strings.Contains(allDiffs, "+func FnS() { RenamedSym(); TargetSymKeep() }") {
+		t.Fatalf("expected intact diff for file_s.go, got:\n%s", allDiffs)
+	}
+
+	// 2. First fatal error in input order is deterministic across repeated parallel runs.
+	fatalPaths := []string{
+		"pkg/file_a.go", "pkg/file_c.go", "pkg/first_missing.go",
+		"pkg/file_e.go", "pkg/file_g.go", "pkg/file_i.go",
+		"pkg/file_k.go", "pkg/second_missing.go", "pkg/file_m.go",
+	}
+	for range 5 {
+		fRes := runCodeExec(ExecRequest{
+			Cwd:  dir,
+			Vars: map[string]any{"paths": fatalPaths},
+			Code: `fs.replaceAll(vars.paths, "RenamedSym", "FinalSym", { optional: false });`,
+		})
+		if !strings.Contains(fRes.Error, "pkg/first_missing.go") {
+			t.Fatalf("expected first fatal error for pkg/first_missing.go, got: %q", fRes.Error)
+		}
+		if len(fRes.EditedFiles) != 0 {
+			t.Fatalf("expected zero edited files on fatal error, got %v", fRes.EditedFiles)
+		}
+	}
+}
+
+func TestFSReplaceAllManyPreFlightPolicyGateBlocksBeforeDiskRead(t *testing.T) {
+	dir := t.TempDir()
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	mustWriteFile(t, outsideFile, "secret\n")
+
+	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteFile(t, filepath.Join(dir, ".git", "config"), "[core]\n\trepositoryformatversion = 0\n")
+
+	// Place an oversized (>maxReadBytesPerExec) sparse file at index 0 alongside 9 normal
+	// files (len(paths) > 4 triggers parallel mode). If any worker attempted to read before
+	// the pre-flight policy gate, it would hit read quota exceeded instead of the policy error.
+	createSparseFile(t, filepath.Join(dir, "f0.go"), 80<<20)
+	basePaths := make([]string, 0, 11)
+	basePaths = append(basePaths, "f0.go")
+	for i := 1; i < 10; i++ {
+		rel := "f" + string(rune('0'+i)) + ".go"
+		mustWriteFile(t, filepath.Join(dir, rel), "package demo\n// Target\n"+strings.Repeat("x", 4096)+"\n")
+		basePaths = append(basePaths, rel)
+	}
+
+	allowShell := false
+
+	// 1. Blocked Git metadata path at the end of the batch must be rejected by the
+	//    pre-flight gate BEFORE any worker reads f0.go..f9.go.
+	gitPaths := append(append([]string(nil), basePaths...), ".git/config")
+	resGit := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		AllowShell: &allowShell,
+		Vars:       map[string]any{"paths": gitPaths},
+		Code: `
+let errMsg = "";
+try {
+	fs.replaceAll(vars.paths, "Target", "Replaced");
+} catch (e) {
+	errMsg = String(e);
+}
+return { errMsg };
+`,
+	})
+	if resGit.Error != "" {
+		t.Fatalf("unexpected outer error: %s", resGit.Error)
+	}
+	gitMap := resGit.Result.(map[string]any)
+	if !strings.Contains(gitMap["errMsg"].(string), "allowShell=false") {
+		t.Fatalf("expected allowShell=false rejection for .git/config, got %q", gitMap["errMsg"])
+	}
+	if len(resGit.EditedFiles) != 0 {
+		t.Fatalf("expected zero edited files when .git/config is blocked, got %v", resGit.EditedFiles)
+	}
+
+	// 2. Escaping symlink at the end of the batch must also be rejected before any disk read.
+	escapeLink := filepath.Join(dir, "escape.go")
+	if err := os.Symlink(outsideFile, escapeLink); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	escapePaths := append(append([]string(nil), basePaths...), "escape.go")
+	resEscape := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		AllowShell: &allowShell,
+		Vars:       map[string]any{"paths": escapePaths},
+		Code:       `fs.replaceAll(vars.paths, "Target", "Replaced");`,
+	})
+	if !strings.Contains(resEscape.Error, "escapes workspace root") {
+		t.Fatalf("expected workspace escape error before disk read, got %q", resEscape.Error)
+	}
+	if len(resEscape.EditedFiles) != 0 {
+		t.Fatalf("expected zero edited files on escaping symlink, got %v", resEscape.EditedFiles)
+	}
+}
+
+func setupFSReplaceAllManyBenchRepo(b *testing.B, fileCount, matchCount int) (string, []string) {
+	b.Helper()
+	dir := b.TempDir()
+	pkgDir := filepath.Join(dir, "pkg")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		b.Fatal(err)
+	}
+	filler := strings.Repeat("// filler comment line for realistic ~20KB Go source file size\n", 300)
+	paths := make([]string, 0, fileCount)
+	for i := range fileCount {
+		subDir := filepath.Join(pkgDir, "mod"+string(rune('a'+(i/50))))
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			b.Fatal(err)
+		}
+		name := "f" + string(rune('a'+(i/26)%26)) + string(rune('a'+i%26)) + "_" + string(rune('0'+i%10)) + ".go"
+		rel := filepath.ToSlash(filepath.Join("pkg", "mod"+string(rune('a'+(i/50))), name))
+		body := "package mod\n\n" + filler + "\nfunc helper() {}\n"
+		if i < matchCount {
+			body = "package mod\n\n" + filler + "\nfunc use() { LegacyTargetSymbol(); LegacyTargetSymbolExtra() }\n"
+		}
+		if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(rel)), []byte(body), 0o644); err != nil {
+			b.Fatal(err)
+		}
+		paths = append(paths, rel)
+	}
+	return dir, paths
+}
+
+func BenchmarkCat1_FSReplaceAllMany_PreResolvedPaths(b *testing.B) {
+	dir, paths := setupFSReplaceAllManyBenchRepo(b, 400, 10)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		var code string
+		if i%2 == 0 {
+			code = `return fs.replaceAll(vars.paths, "LegacyTargetSymbol", "ModernTargetSymbol", { wholeWord: true });`
+		} else {
+			code = `return fs.replaceAll(vars.paths, "ModernTargetSymbol", "LegacyTargetSymbol", { wholeWord: true });`
+		}
+		res := runCodeExec(ExecRequest{
+			Cwd:      dir,
+			DiffMode: "none",
+			Vars:     map[string]any{"paths": paths},
+			Code:     code,
+		})
+		if res.Error != "" {
+			b.Fatalf("replaceAll failed: %s", res.Error)
+		}
+	}
+}
+
+func BenchmarkCat1_FSReplaceAllMany_DryRun(b *testing.B) {
+	dir, paths := setupFSReplaceAllManyBenchRepo(b, 400, 10)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		res := runCodeExec(ExecRequest{
+			Cwd:      dir,
+			DryRun:   true,
+			DiffMode: "none",
+			Vars:     map[string]any{"paths": paths},
+			Code:     `return fs.replaceAll(vars.paths, "LegacyTargetSymbol", "ModernTargetSymbol", { wholeWord: true });`,
+		})
+		if res.Error != "" {
+			b.Fatalf("replaceAll dryRun failed: %s", res.Error)
+		}
+	}
+}
