@@ -1735,7 +1735,7 @@ func TestTypedArrayBoundedMaterializationReadAndExec(t *testing.T) {
 func TestTypedArrayBoundedMaterializationUint8IterableAndDeadline(t *testing.T) {
 	// Deterministic small-cap test for Uint8Array exact boundary and maxElems+1 cutoff.
 	vm := goja.New()
-	installBuiltinAllocLimits(vm, 64)
+	installBuiltinAllocLimits(vm, 64, nil)
 
 	val, err := vm.RunString(`
 		function makeIter(total) {

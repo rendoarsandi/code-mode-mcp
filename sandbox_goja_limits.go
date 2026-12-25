@@ -142,7 +142,7 @@ func (m *typedArrayRuntimeMeta) resolveElemSizeAndName(thisObj *goja.Object) (in
 // installBuiltinAllocLimits wraps allocation-heavy Goja builtins with
 // pre-allocation byte caps so a single JS call cannot exhaust process memory
 // or bypass timeoutMs inside native Go code.
-func installBuiltinAllocLimits(vm *goja.Runtime, maxBytes int64) {
+func installBuiltinAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegExpBudget) {
 	if vm == nil || maxBytes <= 0 {
 		return
 	}
@@ -158,11 +158,11 @@ func installBuiltinAllocLimits(vm *goja.Runtime, maxBytes int64) {
 	taMeta := captureTypedArrayMeta(vm)
 
 	wrapStringProtoAllocBuiltins(vm, rangeErrorCtor, maxBytes)
-	wrapArrayProtoJoin(vm, rangeErrorCtor, maxBytes)
+	wrapArrayProtoJoin(vm, rangeErrorCtor, maxBytes, budget)
 	wrapArrayBufferCtor(vm, rangeErrorCtor, reflectConstruct, maxBytes)
-	wrapTypedArrayFrom(vm, rangeErrorCtor, taMeta, maxBytes)
+	wrapTypedArrayFrom(vm, rangeErrorCtor, taMeta, maxBytes, budget)
 	for _, spec := range standardTypedArrays {
-		wrapTypedArrayCtor(vm, rangeErrorCtor, reflectConstruct, taMeta, spec.name, spec.elemSize, maxBytes)
+		wrapTypedArrayCtor(vm, rangeErrorCtor, reflectConstruct, taMeta, spec.name, spec.elemSize, maxBytes, budget)
 	}
 }
 
@@ -353,7 +353,7 @@ func wrapStringProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, m
 	wrapPad("padEnd", "String.prototype.padEnd")
 }
 
-func wrapArrayProtoJoin(vm *goja.Runtime, rangeErrorCtor goja.Value, maxBytes int64) {
+func wrapArrayProtoJoin(vm *goja.Runtime, rangeErrorCtor goja.Value, maxBytes int64, budget *vmRegExpBudget) {
 	arrCtor := vm.Get("Array")
 	if arrCtor == nil || goja.IsUndefined(arrCtor) {
 		return
@@ -414,7 +414,7 @@ func wrapArrayProtoJoin(vm *goja.Runtime, rangeErrorCtor goja.Value, maxBytes in
 		var totalUTF16 int64
 		for i := int64(0); i < l; i++ {
 			if i&4095 == 0 {
-				checkActiveVMDeadline(vm)
+				budget.checkDeadline(vm)
 			}
 			if i > 0 && sepUTF8 > 0 {
 				if sepUTF8 > maxBytes-totalUTF8 {
@@ -597,7 +597,7 @@ func getJSIteratorMethod(vm *goja.Runtime, srcObj *goja.Object) (goja.Callable, 
 	return iterFn, iterObj
 }
 
-func materializeBoundedIterable(vm *goja.Runtime, rangeErrorCtor goja.Value, builtin string, srcObj *goja.Object, iterFn goja.Callable, maxElems, maxBytes int64) []goja.Value {
+func materializeBoundedIterable(vm *goja.Runtime, rangeErrorCtor goja.Value, builtin string, srcObj *goja.Object, iterFn goja.Callable, maxElems, maxBytes int64, budget *vmRegExpBudget) []goja.Value {
 	iterVal, err := iterFn(srcObj)
 	if err != nil {
 		rethrowGojaErr(vm, err)
@@ -618,7 +618,7 @@ func materializeBoundedIterable(vm *goja.Runtime, rangeErrorCtor goja.Value, bui
 	var values []goja.Value
 	for step := int64(0); ; step++ {
 		if step&4095 == 0 {
-			checkActiveVMDeadline(vm)
+			budget.checkDeadline(vm)
 		}
 		stepVal, err := nextFn(iterObj)
 		if err != nil {
@@ -645,10 +645,10 @@ func materializeBoundedIterable(vm *goja.Runtime, rangeErrorCtor goja.Value, bui
 	return values
 }
 
-func populateTypedArrayFromSlice(vm *goja.Runtime, taObj *goja.Object, values []goja.Value, mapFc goja.Callable, thisArg goja.Value) {
+func populateTypedArrayFromSlice(vm *goja.Runtime, taObj *goja.Object, values []goja.Value, mapFc goja.Callable, thisArg goja.Value, budget *vmRegExpBudget) {
 	for i, val := range values {
 		if i&4095 == 0 {
-			checkActiveVMDeadline(vm)
+			budget.checkDeadline(vm)
 		}
 		if val == nil {
 			val = goja.Undefined()
@@ -666,10 +666,10 @@ func populateTypedArrayFromSlice(vm *goja.Runtime, taObj *goja.Object, values []
 	}
 }
 
-func populateTypedArrayFromArrayLike(vm *goja.Runtime, taObj, srcObj *goja.Object, length int64, mapFc goja.Callable, thisArg goja.Value) {
+func populateTypedArrayFromArrayLike(vm *goja.Runtime, taObj, srcObj *goja.Object, length int64, mapFc goja.Callable, thisArg goja.Value, budget *vmRegExpBudget) {
 	for i := int64(0); i < length; i++ {
 		if i&4095 == 0 {
-			checkActiveVMDeadline(vm)
+			budget.checkDeadline(vm)
 		}
 		idxKey := strconv.FormatInt(i, 10)
 		val := srcObj.Get(idxKey)
@@ -716,6 +716,7 @@ func materializeTypedArrayObject(
 	maxElems, maxBytes int64,
 	mapFc goja.Callable,
 	thisArg goja.Value,
+	budget *vmRegExpBudget,
 	alloc func(length int64) *goja.Object,
 ) *goja.Object {
 	if iterFn, iterObj := getJSIteratorMethod(vm, srcObj); iterFn != nil {
@@ -725,9 +726,9 @@ func materializeTypedArrayObject(
 				throwAllocRangeError(vm, rangeErrorCtor, builtin, maxBytes)
 			}
 		}
-		values := materializeBoundedIterable(vm, rangeErrorCtor, builtin, srcObj, iterFn, maxElems, maxBytes)
+		values := materializeBoundedIterable(vm, rangeErrorCtor, builtin, srcObj, iterFn, maxElems, maxBytes, budget)
 		taObj := alloc(int64(len(values)))
-		populateTypedArrayFromSlice(vm, taObj, values, mapFc, thisArg)
+		populateTypedArrayFromSlice(vm, taObj, values, mapFc, thisArg, budget)
 		return taObj
 	}
 
@@ -736,11 +737,11 @@ func materializeTypedArrayObject(
 		throwAllocRangeError(vm, rangeErrorCtor, builtin, maxBytes)
 	}
 	taObj := alloc(length)
-	populateTypedArrayFromArrayLike(vm, taObj, srcObj, length, mapFc, thisArg)
+	populateTypedArrayFromArrayLike(vm, taObj, srcObj, length, mapFc, thisArg, budget)
 	return taObj
 }
 
-func wrapTypedArrayFrom(vm *goja.Runtime, rangeErrorCtor goja.Value, taMeta *typedArrayRuntimeMeta, maxBytes int64) {
+func wrapTypedArrayFrom(vm *goja.Runtime, rangeErrorCtor goja.Value, taMeta *typedArrayRuntimeMeta, maxBytes int64, budget *vmRegExpBudget) {
 	u8Val := vm.Get("Uint8Array")
 	if u8Val == nil || goja.IsUndefined(u8Val) {
 		return
@@ -801,7 +802,7 @@ func wrapTypedArrayFrom(vm *goja.Runtime, rangeErrorCtor goja.Value, taMeta *typ
 		}
 
 		return materializeTypedArrayObject(
-			vm, rangeErrorCtor, taMeta, builtinName, srcObj, maxElems, maxBytes, mapFc, thisArg,
+			vm, rangeErrorCtor, taMeta, builtinName, srcObj, maxElems, maxBytes, mapFc, thisArg, budget,
 			func(length int64) *goja.Object {
 				return createTypedArrayFromCtor(vm, thisObj, taMeta, length)
 			},
@@ -809,7 +810,7 @@ func wrapTypedArrayFrom(vm *goja.Runtime, rangeErrorCtor goja.Value, taMeta *typ
 	}))
 }
 
-func wrapTypedArrayCtor(vm *goja.Runtime, rangeErrorCtor goja.Value, reflectConstruct goja.Callable, taMeta *typedArrayRuntimeMeta, name string, elemSize, maxBytes int64) {
+func wrapTypedArrayCtor(vm *goja.Runtime, rangeErrorCtor goja.Value, reflectConstruct goja.Callable, taMeta *typedArrayRuntimeMeta, name string, elemSize, maxBytes int64, budget *vmRegExpBudget) {
 	origVal := vm.Get(name)
 	if origVal == nil || goja.IsUndefined(origVal) {
 		return
@@ -843,7 +844,7 @@ func wrapTypedArrayCtor(vm *goja.Runtime, rangeErrorCtor goja.Value, reflectCons
 					}
 					// All other objects (arrays, array-likes, iterables, proxies) go through bounded materialization.
 					return materializeTypedArrayObject(
-						vm, rangeErrorCtor, taMeta, name, argObj, maxElems, maxBytes, nil, goja.Undefined(),
+						vm, rangeErrorCtor, taMeta, name, argObj, maxElems, maxBytes, nil, goja.Undefined(), budget,
 						func(length int64) *goja.Object {
 							return constructWithTarget(vm, reflectConstruct, target, proxyObj, newTarget, []goja.Value{vm.ToValue(length)})
 						},

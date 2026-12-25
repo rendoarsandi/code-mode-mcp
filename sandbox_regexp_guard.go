@@ -6,7 +6,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -41,9 +41,6 @@ var (
 		sticky: Object.getOwnPropertyDescriptor(RegExp.prototype, "sticky").get,
 		iterProto: Object.getPrototypeOf(/(?:)/g[Symbol.matchAll]("")),
 	})`, false)
-
-	activeVMRegExpBudgetsMu sync.RWMutex
-	activeVMRegExpBudgets   = make(map[*goja.Runtime]vmRegExpBudget)
 )
 
 func init() {
@@ -64,40 +61,66 @@ type cachedRegExpTarget struct {
 	posMap   []int
 }
 
+// vmRegExpBudget is a per-VM execution deadline and scratch cache handle shared
+// between regExpGuard, installBuiltinAllocLimits, and vmSession/runCodeExec.
+// Only expired is accessed concurrently (written by the context.AfterFunc timer
+// goroutine and read atomically on the VM execution goroutine); all other fields
+// are owned exclusively by the VM execution goroutine.
 type vmRegExpBudget struct {
+	expired     atomic.Bool
 	ctx         context.Context
 	timeoutMsg  string
-	targetCache *cachedRegExpTarget
+	targetCache cachedRegExpTarget
+	guard       *regExpGuard
 }
 
-func setActiveVMRegExpBudget(vm *goja.Runtime, ctx context.Context, timeoutMsg string) {
-	if vm == nil {
-		return
-	}
-	activeVMRegExpBudgetsMu.Lock()
-	activeVMRegExpBudgets[vm] = vmRegExpBudget{
-		ctx:         ctx,
-		timeoutMsg:  timeoutMsg,
-		targetCache: &cachedRegExpTarget{},
-	}
-	activeVMRegExpBudgetsMu.Unlock()
+func newVMRegExpBudget() *vmRegExpBudget {
+	return &vmRegExpBudget{}
 }
 
-func checkActiveVMDeadline(vm *goja.Runtime) {
-	b, ok := getActiveVMRegExpBudget(vm)
-	if !ok || b.ctx == nil {
+func (b *vmRegExpBudget) set(ctx context.Context, timeoutMsg string) {
+	if b == nil {
 		return
 	}
-	expired := b.ctx.Err() != nil
-	if !expired {
-		if deadline, hasDeadline := b.ctx.Deadline(); hasDeadline && time.Until(deadline) <= 0 {
+	b.ctx = ctx
+	b.timeoutMsg = timeoutMsg
+	b.targetCache = cachedRegExpTarget{}
+	expired := false
+	if ctx != nil {
+		if ctx.Err() != nil {
+			expired = true
+		} else if deadline, hasDeadline := ctx.Deadline(); hasDeadline && time.Until(deadline) <= 0 {
 			expired = true
 		}
 	}
-	if !expired {
+	b.expired.Store(expired)
+}
+
+func (b *vmRegExpBudget) markExpired() {
+	if b == nil {
 		return
 	}
-	msg := b.timeoutMsg
+	b.expired.Store(true)
+}
+
+func (b *vmRegExpBudget) clear() {
+	if b == nil {
+		return
+	}
+	b.ctx = nil
+	b.timeoutMsg = ""
+	b.targetCache = cachedRegExpTarget{}
+	b.expired.Store(false)
+	if b.guard != nil && len(b.guard.receiverCache) > 0 {
+		clear(b.guard.receiverCache)
+	}
+}
+
+func (b *vmRegExpBudget) interruptTimeout(vm *goja.Runtime) {
+	msg := ""
+	if b != nil {
+		msg = b.timeoutMsg
+	}
 	if msg == "" {
 		msg = "execution timeout exceeded"
 	}
@@ -108,23 +131,11 @@ func checkActiveVMDeadline(vm *goja.Runtime) {
 	panic(vm.NewGoError(context.DeadlineExceeded))
 }
 
-func clearActiveVMRegExpBudget(vm *goja.Runtime) {
-	if vm == nil {
+func (b *vmRegExpBudget) checkDeadline(vm *goja.Runtime) {
+	if b == nil || !b.expired.Load() {
 		return
 	}
-	activeVMRegExpBudgetsMu.Lock()
-	delete(activeVMRegExpBudgets, vm)
-	activeVMRegExpBudgetsMu.Unlock()
-}
-
-func getActiveVMRegExpBudget(vm *goja.Runtime) (vmRegExpBudget, bool) {
-	if vm == nil {
-		return vmRegExpBudget{}, false
-	}
-	activeVMRegExpBudgetsMu.RLock()
-	b, ok := activeVMRegExpBudgets[vm]
-	activeVMRegExpBudgetsMu.RUnlock()
-	return b, ok
+	b.interruptTimeout(vm)
 }
 
 type regExpCacheKey struct {
@@ -143,12 +154,20 @@ type compiledRegExpEntry struct {
 	err   error
 }
 
+type cachedRegExpReceiver struct {
+	key   regExpCacheKey
+	entry *compiledRegExpEntry
+}
+
 type regExpGuard struct {
 	vm               *goja.Runtime
+	budget           *vmRegExpBudget
 	regExpCtor       *goja.Object
 	regExpProto      *goja.Object
 	iterProto        *goja.Object
 	origExec         goja.Callable
+	origTest         goja.Callable
+	origCompile      goja.Callable
 	origSourceGetter goja.Callable
 	origGlobalGetter goja.Callable
 	origIgnoreGetter goja.Callable
@@ -158,7 +177,9 @@ type regExpGuard struct {
 	origStickyGetter goja.Callable
 	origSymReplace   goja.Callable
 	origSymSplit     goja.Callable
+	jsExecObj        *goja.Object
 	cache            map[regExpCacheKey]*compiledRegExpEntry
+	receiverCache    map[*goja.Object]cachedRegExpReceiver
 }
 
 // installRegExpGuard wraps Goja's built-in RegExp execution entry points on vm
@@ -169,7 +190,7 @@ type regExpGuard struct {
 //     bound to the active sandbox execution deadline.
 //  3. User scripts cannot restore unguarded built-in regex methods or crash Goja via
 //     tampered/null-prototype RegExp receivers.
-func installRegExpGuard(vm *goja.Runtime) {
+func installRegExpGuard(vm *goja.Runtime, budget *vmRegExpBudget) {
 	if vm == nil {
 		return
 	}
@@ -187,6 +208,7 @@ func installRegExpGuard(vm *goja.Runtime) {
 	if !ok {
 		return
 	}
+	origTest, _ := goja.AssertFunction(regExpProto.Get("test"))
 	initVal, err := vm.RunProgram(regExpGuardInitProg)
 	if err != nil {
 		return
@@ -204,15 +226,19 @@ func installRegExpGuard(vm *goja.Runtime) {
 	origStickyGetter, _ := goja.AssertFunction(initObj.Get("sticky"))
 	iterProto, _ := initObj.Get("iterProto").(*goja.Object)
 
+	origCompile, _ := goja.AssertFunction(regExpProto.Get("compile"))
 	origSymReplace, _ := goja.AssertFunction(regExpProto.GetSymbol(goja.SymReplace))
 	origSymSplit, _ := goja.AssertFunction(regExpProto.GetSymbol(goja.SymSplit))
 
 	g := &regExpGuard{
 		vm:               vm,
+		budget:           budget,
 		regExpCtor:       regExpCtor,
 		regExpProto:      regExpProto,
 		iterProto:        iterProto,
 		origExec:         origExec,
+		origTest:         origTest,
+		origCompile:      origCompile,
 		origSourceGetter: origSourceGetter,
 		origGlobalGetter: origGlobalGetter,
 		origIgnoreGetter: origIgnoreGetter,
@@ -223,14 +249,24 @@ func installRegExpGuard(vm *goja.Runtime) {
 		origSymReplace:   origSymReplace,
 		origSymSplit:     origSymSplit,
 		cache:            make(map[regExpCacheKey]*compiledRegExpEntry),
+		receiverCache:    make(map[*goja.Object]cachedRegExpReceiver),
+	}
+	if budget != nil {
+		budget.guard = g
 	}
 
 	// Replacing RegExp.prototype.exec triggers Goja's guardedObject check on
 	// RegExp.prototype, permanently invalidating stdRegexpProto so Symbol.match,
 	// Symbol.search, Symbol.replace, and Symbol.split all route through exec.
-	_ = regExpProto.DefineDataProperty("exec", vm.ToValue(g.jsExec), goja.FLAG_TRUE, goja.FLAG_FALSE, goja.FLAG_TRUE)
+	jsExecVal := vm.ToValue(g.jsExec)
+	g.jsExecObj, _ = jsExecVal.(*goja.Object)
+	_ = regExpProto.DefineDataProperty("exec", jsExecVal, goja.FLAG_TRUE, goja.FLAG_FALSE, goja.FLAG_TRUE)
 	_ = regExpProto.DefineDataProperty("test", vm.ToValue(g.jsTest), goja.FLAG_TRUE, goja.FLAG_FALSE, goja.FLAG_TRUE)
 	_ = regExpProto.DefineDataPropertySymbol(goja.SymMatchAll, vm.ToValue(g.jsMatchAll), goja.FLAG_TRUE, goja.FLAG_FALSE, goja.FLAG_TRUE)
+
+	if origCompile != nil {
+		_ = regExpProto.DefineDataProperty("compile", vm.ToValue(g.jsCompile), goja.FLAG_TRUE, goja.FLAG_FALSE, goja.FLAG_TRUE)
+	}
 
 	// Wrap Symbol.replace and Symbol.split to prevent Goja's generic paths from
 	// nil-dereferencing when a script deletes or nulls out exec.
@@ -242,6 +278,19 @@ func installRegExpGuard(vm *goja.Runtime) {
 	}
 }
 
+func (g *regExpGuard) jsCompile(call goja.FunctionCall) goja.Value {
+	if thisObj, ok := call.This.(*goja.Object); ok {
+		delete(g.receiverCache, thisObj)
+	}
+	res, err := g.origCompile(call.This, call.Arguments...)
+	if err != nil {
+		panic(err)
+	}
+	if thisObj, ok := call.This.(*goja.Object); ok {
+		delete(g.receiverCache, thisObj)
+	}
+	return res
+}
 
 func (g *regExpGuard) interruptTimeout(timeoutMsg string) {
 	if timeoutMsg == "" {
@@ -255,12 +304,12 @@ func (g *regExpGuard) interruptTimeout(timeoutMsg string) {
 }
 
 func (g *regExpGuard) remainingBudget() (time.Duration, context.Context, string) {
-	b, ok := getActiveVMRegExpBudget(g.vm)
-	if !ok || b.ctx == nil {
+	b := g.budget
+	if b == nil || b.ctx == nil {
 		return defaultDirectVMRegExpTimeout, nil, ""
 	}
-	if b.ctx.Err() != nil {
-		g.interruptTimeout(b.timeoutMsg)
+	if b.expired.Load() || b.ctx.Err() != nil {
+		b.interruptTimeout(g.vm)
 	}
 	deadline, hasDeadline := b.ctx.Deadline()
 	if !hasDeadline {
@@ -268,7 +317,7 @@ func (g *regExpGuard) remainingBudget() (time.Duration, context.Context, string)
 	}
 	rem := time.Until(deadline)
 	if rem <= 0 {
-		g.interruptTimeout(b.timeoutMsg)
+		b.interruptTimeout(g.vm)
 	}
 	if rem < time.Millisecond {
 		rem = time.Millisecond
@@ -277,16 +326,7 @@ func (g *regExpGuard) remainingBudget() (time.Duration, context.Context, string)
 }
 
 func (g *regExpGuard) checkDeadline() {
-	b, ok := getActiveVMRegExpBudget(g.vm)
-	if !ok || b.ctx == nil {
-		return
-	}
-	if b.ctx.Err() != nil {
-		g.interruptTimeout(b.timeoutMsg)
-	}
-	if deadline, hasDeadline := b.ctx.Deadline(); hasDeadline && time.Until(deadline) <= 0 {
-		g.interruptTimeout(b.timeoutMsg)
-	}
+	g.budget.checkDeadline(g.vm)
 }
 
 func (g *regExpGuard) callGetter(fn goja.Callable, thisObj *goja.Object) goja.Value {
@@ -410,29 +450,87 @@ func setLastIndex(obj *goja.Object, idx int64) {
 	}
 }
 
+func (g *regExpGuard) resolveReceiver(thisObj *goja.Object) cachedRegExpReceiver {
+	if cached, ok := g.receiverCache[thisObj]; ok {
+		return cached
+	}
+	key := g.readRegExpKey(thisObj)
+	entry := g.lookupOrCompile(key)
+	if len(g.receiverCache) >= maxRegExpGuardCacheEntries {
+		clear(g.receiverCache)
+	}
+	cached := cachedRegExpReceiver{key: key, entry: entry}
+	g.receiverCache[thisObj] = cached
+	return cached
+}
+
 func (g *regExpGuard) execBuiltin(thisObj *goja.Object, targetVal goja.Value) goja.Value {
 	g.checkDeadline()
-	key := g.readRegExpKey(thisObj)
-	targetStr := targetVal.String()
-	targetJSVal := g.vm.ToValue(targetStr)
+	cached := g.resolveReceiver(thisObj)
+
+	if targetVal == nil {
+		targetVal = goja.Undefined()
+	}
+	targetJSVal := targetVal
+	if _, targetIsObj := targetVal.(*goja.Object); targetIsObj {
+		targetJSVal = targetVal.ToString()
+		// ToString may have run user code (e.g. a custom toString() that called
+		// RegExp.prototype.compile); re-resolve in case thisObj was invalidated.
+		cached = g.resolveReceiver(thisObj)
+	}
+	key := cached.key
+	entry := cached.entry
+
+	// Fast path: RE2-compatible pattern starting at index 0 executes purely in Go's
+	// linear-time regexp engine via Goja's native exec.
+	if entry.isRE2 {
+		// Always read lastIndex before calling origExec: Goja's execRegexp
+		// unconditionally coerces lastIndex (even for non-global/non-sticky regexes),
+		// so an object lastIndex.valueOf() could call re.compile() with a ReDoS pattern
+		// or observe double coercion if passed through to origExec.
+		lastIdxVal := thisObj.Get("lastIndex")
+		if _, isObj := lastIdxVal.(*goja.Object); isObj {
+			rawLastIndex := jsToLength(lastIdxVal)
+			cached = g.resolveReceiver(thisObj)
+			key = cached.key
+			entry = cached.entry
+			start := int64(0)
+			if key.global || key.sticky {
+				start = rawLastIndex
+			}
+			rx2 := g.ensureRegexp2(key, entry)
+			if rx2 == nil {
+				panic(g.vm.NewGoError(entry.err))
+			}
+			return g.execWithRegexp2(thisObj, key, rx2, targetJSVal.String(), targetJSVal.ToString(), start)
+		}
+		if (!key.global && !key.sticky) || jsToLength(lastIdxVal) == 0 {
+			res, err := g.origExec(thisObj, targetJSVal)
+			if err != nil {
+				panic(err)
+			}
+			g.checkDeadline()
+			return res
+		}
+		start := jsToLength(lastIdxVal)
+		rx2 := g.ensureRegexp2(key, entry)
+		if rx2 == nil {
+			panic(g.vm.NewGoError(entry.err))
+		}
+		return g.execWithRegexp2(thisObj, key, rx2, targetJSVal.String(), targetJSVal.ToString(), start)
+	}
 
 	// Per ES 21.2.5.2.2 RegExpBuiltinExec, always coerce lastIndex before matching.
-	rawLastIndex := jsToLength(thisObj.Get("lastIndex"))
+	lastIdxVal := thisObj.Get("lastIndex")
+	rawLastIndex := jsToLength(lastIdxVal)
+	if _, isObj := lastIdxVal.(*goja.Object); isObj {
+		cached = g.resolveReceiver(thisObj)
+		key = cached.key
+		entry = cached.entry
+	}
 	start := int64(0)
 	if key.global || key.sticky {
 		start = rawLastIndex
-	}
-
-	entry := g.lookupOrCompile(key)
-	// Fast path: RE2-compatible pattern starting at index 0 executes purely in Go's
-	// linear-time regexp engine via Goja's native exec.
-	if entry.isRE2 && start == 0 {
-		res, err := g.origExec(thisObj, targetJSVal)
-		if err != nil {
-			panic(err)
-		}
-		g.checkDeadline()
-		return res
 	}
 
 	// Guarded regexp2 path: covers all non-RE2 patterns AND start > 0 calls where
@@ -442,7 +540,61 @@ func (g *regExpGuard) execBuiltin(thisObj *goja.Object, targetVal goja.Value) go
 		panic(g.vm.NewGoError(entry.err))
 	}
 
-	return g.execWithRegexp2(thisObj, key, rx2, targetStr, targetJSVal, start)
+	return g.execWithRegexp2(thisObj, key, rx2, targetJSVal.String(), targetJSVal.ToString(), start)
+}
+
+func (g *regExpGuard) testBuiltin(thisObj *goja.Object, targetVal goja.Value) goja.Value {
+	g.checkDeadline()
+	cached := g.resolveReceiver(thisObj)
+
+	if targetVal == nil {
+		targetVal = goja.Undefined()
+	}
+	targetJSVal := targetVal
+	if _, targetIsObj := targetVal.(*goja.Object); targetIsObj {
+		targetJSVal = targetVal.ToString()
+		cached = g.resolveReceiver(thisObj)
+	}
+	key := cached.key
+	entry := cached.entry
+
+	if entry.isRE2 && g.origTest != nil {
+		lastIdxVal := thisObj.Get("lastIndex")
+		if _, isObj := lastIdxVal.(*goja.Object); isObj {
+			rawLastIndex := jsToLength(lastIdxVal)
+			cached = g.resolveReceiver(thisObj)
+			key = cached.key
+			entry = cached.entry
+			start := int64(0)
+			if key.global || key.sticky {
+				start = rawLastIndex
+			}
+			rx2 := g.ensureRegexp2(key, entry)
+			if rx2 == nil {
+				panic(g.vm.NewGoError(entry.err))
+			}
+			res := g.execWithRegexp2(thisObj, key, rx2, targetJSVal.String(), targetJSVal.ToString(), start)
+			return g.vm.ToValue(res != nil && !goja.IsNull(res))
+		}
+		if (!key.global && !key.sticky) || jsToLength(lastIdxVal) == 0 {
+			res, err := g.origTest(thisObj, targetJSVal)
+			if err != nil {
+				panic(err)
+			}
+			g.checkDeadline()
+			return res
+		}
+		start := jsToLength(lastIdxVal)
+		rx2 := g.ensureRegexp2(key, entry)
+		if rx2 == nil {
+			panic(g.vm.NewGoError(entry.err))
+		}
+		res := g.execWithRegexp2(thisObj, key, rx2, targetJSVal.String(), targetJSVal.ToString(), start)
+		return g.vm.ToValue(res != nil && !goja.IsNull(res))
+	}
+
+	res := g.execBuiltin(thisObj, targetJSVal)
+	return g.vm.ToValue(res != nil && !goja.IsNull(res))
 }
 
 func prepareRegExpTarget(cache *cachedRegExpTarget, targetStr string, unicode bool) (ascii bool, utf16Len int, runes []rune, u16 []uint16, posMap []int) {
@@ -495,8 +647,8 @@ func prepareRegExpTarget(cache *cachedRegExpTarget, targetStr string, unicode bo
 
 func (g *regExpGuard) execWithRegexp2(thisObj *goja.Object, key regExpCacheKey, rx2 *regexp2.Regexp, targetStr string, targetJSVal goja.Value, start int64) goja.Value {
 	var targetCache *cachedRegExpTarget
-	if b, ok := getActiveVMRegExpBudget(g.vm); ok {
-		targetCache = b.targetCache
+	if g.budget != nil && g.budget.ctx != nil {
+		targetCache = &g.budget.targetCache
 	}
 	ascii, utf16Len, runes, u16, posMap := prepareRegExpTarget(targetCache, targetStr, key.unicode)
 
@@ -591,8 +743,11 @@ func (g *regExpGuard) jsExec(call goja.FunctionCall) goja.Value {
 }
 
 func (g *regExpGuard) regExpExecAbstract(rxObj *goja.Object, targetVal goja.Value) goja.Value {
-	g.checkDeadline()
 	execVal := rxObj.Get("exec")
+	if execObj, ok := execVal.(*goja.Object); ok && execObj == g.jsExecObj {
+		return g.execBuiltin(rxObj, targetVal)
+	}
+	g.checkDeadline()
 	if execFn, ok := goja.AssertFunction(execVal); ok {
 		res, err := execFn(rxObj, targetVal)
 		if err != nil {
@@ -616,8 +771,29 @@ func (g *regExpGuard) jsTest(call goja.FunctionCall) goja.Value {
 	if !ok {
 		panic(g.vm.NewTypeError("Method RegExp.prototype.test called on incompatible receiver"))
 	}
-	targetVal := g.vm.ToValue(call.Argument(0).String())
-	res := g.regExpExecAbstract(thisObj, targetVal)
+	arg0 := call.Argument(0)
+	if _, targetIsObj := arg0.(*goja.Object); targetIsObj {
+		arg0 = arg0.ToString()
+	}
+	execVal := thisObj.Get("exec")
+	if execObj, ok := execVal.(*goja.Object); ok && execObj == g.jsExecObj {
+		return g.testBuiltin(thisObj, arg0)
+	}
+	execFn, ok := goja.AssertFunction(execVal)
+	if !ok {
+		return g.testBuiltin(thisObj, arg0)
+	}
+	g.checkDeadline()
+	targetVal := arg0.ToString()
+	res, err := execFn(thisObj, targetVal)
+	if err != nil {
+		panic(err)
+	}
+	if res != nil && !goja.IsNull(res) {
+		if _, isObj := res.(*goja.Object); !isObj {
+			panic(g.vm.NewTypeError("RegExp exec method returned something other than an Object or null"))
+		}
+	}
 	return g.vm.ToValue(res != nil && !goja.IsNull(res))
 }
 

@@ -295,6 +295,7 @@ type vmSession struct {
 	cachedAbsRoot           string
 	pinnedRoot              *safepath.Root
 	vm                      *goja.Runtime
+	budget                  *vmRegExpBudget
 	scratch                 *scratchConsole
 	holder                  *sandboxHolder
 	zipCache                *zipArchiveCache
@@ -327,10 +328,10 @@ func (s *vmSession) closeLocked() {
 	s.clearPinnedRootLocked()
 }
 
-func (s *vmSession) resetLocked(createVM func() *goja.Runtime, now time.Time) {
+func (s *vmSession) resetLocked(createVM func() (*goja.Runtime, *vmRegExpBudget), now time.Time) {
 	s.closeLocked()
 	s.setCwd("")
-	s.vm = createVM()
+	s.vm, s.budget = createVM()
 	s.scratch = newScratchConsole(defaultScratchMaxLines)
 	if s.holder != nil {
 		s.holder.set(nil)
@@ -361,11 +362,11 @@ type sessionPool struct {
 	newVM       func() *goja.Runtime // optional override for tests; defaults to newConfiguredVM
 }
 
-func (p *sessionPool) createVM() *goja.Runtime {
+func (p *sessionPool) createVMWithBudget() (*goja.Runtime, *vmRegExpBudget) {
 	if p.newVM != nil {
-		return p.newVM()
+		return p.newVM(), nil
 	}
-	return newConfiguredVM()
+	return newConfiguredVMWithBudget()
 }
 
 var globalSessionPool = newSessionPool(defaultSessionMax, defaultSessionIdleTTL)
@@ -385,11 +386,17 @@ func sessionPoolKey(id string, readOnly bool) string {
 	return "rw:" + id
 }
 
-func newConfiguredVM() *goja.Runtime {
+func newConfiguredVMWithBudget() (*goja.Runtime, *vmRegExpBudget) {
 	vm := goja.New()
 	vm.SetFieldNameMapper(goja.TagFieldNameMapper("json", true))
-	installRegExpGuard(vm)
-	installBuiltinAllocLimits(vm, defaultMaxJSAllocBytes)
+	budget := newVMRegExpBudget()
+	installRegExpGuard(vm, budget)
+	installBuiltinAllocLimits(vm, defaultMaxJSAllocBytes, budget)
+	return vm, budget
+}
+
+func newConfiguredVM() *goja.Runtime {
+	vm, _ := newConfiguredVMWithBudget()
 	return vm
 }
 
@@ -397,11 +404,16 @@ func newConfiguredVM() *goja.Runtime {
 // for stateless code_read/code_exec turns. VMs are never returned to this pool
 // after execution; a single lazily-started background worker replenishes slots
 // off the request critical path.
+type pooledCleanVM struct {
+	vm     *goja.Runtime
+	budget *vmRegExpBudget
+}
+
 type cleanVMPool struct {
 	capacity int
-	newVM    func() *goja.Runtime // optional override for tests; defaults to newConfiguredVM
+	newVM    func() *goja.Runtime // optional override for tests; defaults to newConfiguredVMWithBudget
 
-	vms     chan *goja.Runtime
+	vms     chan pooledCleanVM
 	notify  chan struct{}
 	running atomic.Bool
 
@@ -419,17 +431,18 @@ func newCleanVMPool(capacity int) *cleanVMPool {
 		capacity: capacity,
 	}
 	if capacity > 0 {
-		p.vms = make(chan *goja.Runtime, capacity)
+		p.vms = make(chan pooledCleanVM, capacity)
 		p.notify = make(chan struct{}, 1)
 	}
 	return p
 }
 
-func (p *cleanVMPool) createVM() *goja.Runtime {
+func (p *cleanVMPool) createVMWithBudget() pooledCleanVM {
 	if p.newVM != nil {
-		return p.newVM()
+		return pooledCleanVM{vm: p.newVM()}
 	}
-	return newConfiguredVM()
+	vm, budget := newConfiguredVMWithBudget()
+	return pooledCleanVM{vm: vm, budget: budget}
 }
 
 func (p *cleanVMPool) start() {
@@ -470,7 +483,7 @@ func (p *cleanVMPool) refillLoop(stopCh <-chan struct{}, doneCh chan struct{}) {
 				return
 			default:
 			}
-			vm := p.createVM()
+			entry := p.createVMWithBudget()
 			select {
 			case <-stopCh:
 				return
@@ -479,7 +492,7 @@ func (p *cleanVMPool) refillLoop(stopCh <-chan struct{}, doneCh chan struct{}) {
 			select {
 			case <-stopCh:
 				return
-			case p.vms <- vm:
+			case p.vms <- entry:
 			}
 		}
 		select {
@@ -504,17 +517,24 @@ func (p *cleanVMPool) acquire() *goja.Runtime {
 // refiller on first use, letting callers defer triggerRefill until turn end so
 // background VM construction does not contend with the active request.
 func (p *cleanVMPool) acquireWithoutNotify() *goja.Runtime {
+	vm, _ := p.acquireWithBudgetWithoutNotify()
+	return vm
+}
+
+func (p *cleanVMPool) acquireWithBudgetWithoutNotify() (*goja.Runtime, *vmRegExpBudget) {
 	if p.capacity <= 0 {
-		return p.createVM()
+		entry := p.createVMWithBudget()
+		return entry.vm, entry.budget
 	}
 	if !p.running.Load() {
 		p.start()
 	}
 	select {
-	case vm := <-p.vms:
-		return vm
+	case entry := <-p.vms:
+		return entry.vm, entry.budget
 	default:
-		return p.createVM()
+		entry := p.createVMWithBudget()
+		return entry.vm, entry.budget
 	}
 }
 
@@ -666,7 +686,7 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 		if reset {
 			// Wait until any in-flight call on this session finishes without holding p.mu.
 			existing.mu.Lock()
-			existing.resetLocked(p.createVM, now)
+			existing.resetLocked(p.createVMWithBudget, now)
 			existing.mu.Unlock()
 		}
 		return existing
@@ -709,7 +729,7 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 	p.sessions[key] = sess
 	p.mu.Unlock()
 
-	sess.vm = p.createVM()
+	sess.vm, sess.budget = p.createVMWithBudget()
 	sess.scratch = newScratchConsole(defaultScratchMaxLines)
 	sess.holder = &sandboxHolder{}
 	return sess
