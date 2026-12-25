@@ -1058,7 +1058,7 @@ func TestBuiltinAllocLimitsRejectOversizedReadAndExec(t *testing.T) {
 	resCatch := runCodeExec(ExecRequest{
 		Cwd:       tmp,
 		ReadOnly:  true,
-		TimeoutMs: 50,
+		TimeoutMs: 10000,
 		Code: `
 			var checks = [];
 			var fns = [
@@ -1067,7 +1067,16 @@ func TestBuiltinAllocLimitsRejectOversizedReadAndExec(t *testing.T) {
 				function() { "a".padEnd(1e9, "x"); },
 				function() { new Array(1e7).join("aaaa"); },
 				function() { new ArrayBuffer(1e9); },
-				function() { new Uint8Array(1e9); }
+				function() { new Uint8Array(1e9); },
+				function() { const s = "a".repeat(8192); s.replaceAll("a", "b".repeat(4096)); },
+				function() { const s = "a".repeat(8192); s.replace(/a/g, "b".repeat(4096)); },
+				function() { new Uint8Array(1024 * 1024).join("x".repeat(32)); },
+				function() { let o = {a: "x".repeat(1024)}; for (let i = 0; i < 15; i++) o = {x: o, y: o}; JSON.stringify(o); },
+				function() { const s = "a".repeat(8 * 1024 * 1024); s.concat(s, s); },
+				function() { new Array(2 * 1024 * 1024).fill(1); },
+				function() { "a".repeat(2 * 1024 * 1024).split(""); },
+				function() { const b = new Array(512 * 1024).fill(1); b.concat(b, b, b); },
+				function() { const r = new Array(1024).fill(1); new Array(2048).fill(r).flat(); }
 			];
 			for (var i = 0; i < fns.length; i++) {
 				try {
@@ -1099,6 +1108,16 @@ func TestBuiltinAllocLimitsBypassResistance(t *testing.T) {
 		{name: "overwrite_repeat", code: `String.prototype.repeat = function() { return "bypassed"; }; "a".repeat(1e9)`},
 		{name: "overwrite_ArrayBuffer", code: `ArrayBuffer = function() { return {}; }; new ArrayBuffer(1e9)`},
 		{name: "overwrite_Uint8Array", code: `Uint8Array = function() { return {}; }; new Uint8Array(1e9)`},
+		{name: "delete_replaceAll", code: `delete String.prototype.replaceAll; const s = "a".repeat(8192); s.replaceAll("a", "b".repeat(4096))`},
+		{name: "overwrite_replace", code: `String.prototype.replace = function() { return "bypassed"; }; const s = "a".repeat(8192); s.replace(/a/g, "b".repeat(4096))`},
+		{name: "overwrite_RegExp_Symbol_replace", code: `RegExp.prototype[Symbol.replace] = function() { return "bypassed"; }; const s = "a".repeat(8192); s.replace(/a/g, "b".repeat(4096))`},
+		{name: "delete_TypedArray_join", code: `delete Object.getPrototypeOf(Uint8Array.prototype).join; new Uint8Array(1024 * 1024).join("x".repeat(32))`},
+		{name: "overwrite_JSON_stringify", code: `JSON.stringify = function() { return "bypassed"; }; let o = {a: "x".repeat(1024)}; for (let i = 0; i < 15; i++) o = {x: o, y: o}; JSON.stringify(o)`},
+		{name: "delete_String_concat", code: `delete String.prototype.concat; const s = "a".repeat(8 * 1024 * 1024); s.concat(s, s)`},
+		{name: "overwrite_Array_fill", code: `Array.prototype.fill = function() { return []; }; new Array(2 * 1024 * 1024).fill(1)`},
+		{name: "delete_String_split", code: `delete String.prototype.split; "a".repeat(2 * 1024 * 1024).split("")`},
+		{name: "overwrite_Array_concat", code: `Array.prototype.concat = function() { return []; }; const b = new Array(512 * 1024).fill(1); b.concat(b, b, b)`},
+		{name: "overwrite_Array_flat", code: `Array.prototype.flat = function() { return []; }; const r = new Array(1024).fill(1); new Array(2048).fill(r).flat()`},
 	}
 
 	for _, tc := range bypassCases {
@@ -1106,7 +1125,7 @@ func TestBuiltinAllocLimitsBypassResistance(t *testing.T) {
 			res := runCodeExec(ExecRequest{
 				Cwd:       tmp,
 				ReadOnly:  true,
-				TimeoutMs: 50,
+				TimeoutMs: 2000,
 				Code:      tc.code,
 			})
 			if !strings.Contains(res.Error, "RangeError") {
@@ -1190,6 +1209,68 @@ func TestBuiltinAllocLimitsValidInputsAndEdgeCases(t *testing.T) {
 				assert(bu64.length === 2 && bu64.byteLength === 16, "BigUint64Array");
 				assertThrows(function() { Uint8Array(4); }, TypeError, "Uint8Array without new");
 
+				// %TypedArray%.prototype.join
+				assert(new Uint8Array([1, 2, 3]).join("-") === "1-2-3", "Uint8Array.join");
+				assert(new Int32Array([10, -20]).join() === "10,-20", "Int32Array.join default");
+				assert(new Uint8Array(0).join(",") === "", "Uint8Array.join empty");
+				assertThrows(function() { Object.getPrototypeOf(Uint8Array.prototype).join.call({}); }, TypeError, "TypedArray.join non-typedarray");
+
+				// String.prototype.concat
+				assert("hello".concat(" ", "world", "!") === "hello world!", "String.concat");
+				assert("abc".concat() === "abc", "String.concat no args");
+				assert("a".concat(1, null, undefined) === "a1nullundefined", "String.concat coerce");
+
+				// String.prototype.replace & replaceAll & RegExp[Symbol.replace]
+				assert("foo bar foo".replace("foo", "baz") === "baz bar foo", "String.replace literal");
+				assert("foo bar foo".replaceAll("foo", "baz") === "baz bar baz", "String.replaceAll literal");
+				assert("abc".replaceAll("", "-") === "-a-b-c-", "String.replaceAll empty search");
+				assert("foo bar".replace("bar", "[$&|$\x60|$'|$$]") === "foo [bar|foo ||$]", "String.replace $ patterns");
+				assert("a1 b2".replace(/([a-z])(\d)/g, "$2$1") === "1a 2b", "RegExp.replace capture groups");
+				assert("a1 b2".replace(/([a-z])(\d)/g, function(m, c, d, idx) { return c.toUpperCase() + d + "@" + idx; }) === "A1@0 B2@3", "RegExp.replace function");
+				assert("foo".replace("o", function(m, idx) { return m.toUpperCase() + idx; }) === "fO1o", "String.replace function");
+				assertThrows(function() { "abc".replaceAll(/a/, "b"); }, TypeError, "replaceAll non-global regex");
+
+				// String.prototype.split & RegExp[Symbol.split]
+				assert(JSON.stringify("a,b,c".split(",")) === '["a","b","c"]', "String.split comma");
+				assert(JSON.stringify("a,b,c".split(",", 2)) === '["a","b"]', "String.split limit");
+				assert(JSON.stringify("a,b,c".split(",", 0)) === '[]', "String.split limit 0");
+				assert(JSON.stringify("abc".split("")) === '["a","b","c"]', "String.split empty");
+				assert(JSON.stringify("".split(",")) === '[""]', "String.split empty str non-empty sep");
+				assert(JSON.stringify("".split("")) === '[]', "String.split empty str empty sep");
+				assert(JSON.stringify("a1b2c".split(/(\d)/)) === '["a","1","b","2","c"]', "RegExp.split capturing group");
+				assert(JSON.stringify("a1b2c".split(/\d/, 2)) === '["a","b"]', "RegExp.split limit");
+
+				// Array.prototype.fill
+				assert(JSON.stringify([1, 2, 3, 4].fill(0, 1, 3)) === "[1,0,0,4]", "Array.fill range");
+				assert(JSON.stringify([1, 2, 3].fill(9, -2)) === "[1,9,9]", "Array.fill negative start");
+				assert(JSON.stringify([1, 2, 3].fill(9, 2, 1)) === "[1,2,3]", "Array.fill empty range");
+
+				// Array.prototype.concat
+				assert(JSON.stringify([1, 2].concat([3, 4], 5)) === "[1,2,3,4,5]", "Array.concat basic");
+				var nonSpread = [3, 4];
+				nonSpread[Symbol.isConcatSpreadable] = false;
+				assert(JSON.stringify([1].concat(nonSpread)) === "[1,[3,4]]", "Array.concat non-spreadable");
+				var sparseConcat = [1, , 3].concat([4]);
+				assert(sparseConcat.length === 4 && !(1 in sparseConcat) && sparseConcat[3] === 4, "Array.concat sparse hole");
+
+				// Array.prototype.flat
+				assert(JSON.stringify([1, [2, [3, [4]]]].flat()) === "[1,2,[3,[4]]]", "Array.flat default depth");
+				assert(JSON.stringify([1, [2, [3, [4]]]].flat(2)) === "[1,2,3,[4]]", "Array.flat depth 2");
+				assert(JSON.stringify([1, [2, [3, [4]]]].flat(Infinity)) === "[1,2,3,4]", "Array.flat Infinity");
+				assert(JSON.stringify([1, , [2, , 3]].flat()) === "[1,2,3]", "Array.flat skips holes");
+
+				// JSON.stringify
+				assert(JSON.stringify({ a: 1, b: "x\n\"y", c: [true, false, null, undefined, NaN, Infinity, -0] }) === '{"a":1,"b":"x\\n\\"y","c":[true,false,null,null,null,null,0]}', "JSON.stringify primitives");
+				assert(JSON.stringify(undefined) === undefined, "JSON.stringify undefined");
+				assert(JSON.stringify({ a: 1, b: 2, c: 3 }, ["c", "a"]) === '{"c":3,"a":1}', "JSON.stringify array replacer");
+				assert(JSON.stringify({ a: 1, b: 2 }, function(k, v) { return k === "b" ? undefined : v; }) === '{"a":1}', "JSON.stringify fn replacer");
+				assert(JSON.stringify({ a: 1 }, null, 2) === '{\n  "a": 1\n}', "JSON.stringify space number");
+				assert(JSON.stringify({ a: 1 }, null, "\t") === '{\n\t"a": 1\n}', "JSON.stringify space string");
+				assert(JSON.stringify({ toJSON: function() { return { ok: true }; } }) === '{"ok":true}', "JSON.stringify toJSON");
+				assert(JSON.stringify([new Number(5), new String("hi"), new Boolean(false)]) === '[5,"hi",false]', "JSON.stringify boxed primitives");
+				assertThrows(function() { var cyc = {}; cyc.self = cyc; JSON.stringify(cyc); }, TypeError, "JSON.stringify circular");
+				assertThrows(function() { JSON.stringify(1n); }, TypeError, "JSON.stringify BigInt");
+
 				({ hasSh: typeof sh, hasDollar: typeof $, hasWrite: typeof fs.write });
 			`,
 		})
@@ -1224,12 +1305,25 @@ func TestBuiltinAllocLimitsPersistentSessionRecovery(t *testing.T) {
 			t.Fatalf("turn 1 failed (readOnly=%v): %+v", readOnly, r1)
 		}
 
-		for _, badCode := range []string{`"a".repeat(1e9)`, `new Uint8Array(1e9)`, `new Array(1e7).join("aaaa")`} {
+		for _, badCode := range []string{
+			`"a".repeat(1e9)`,
+			`new Uint8Array(1e9)`,
+			`new Array(1e7).join("aaaa")`,
+			`(() => { const s = "a".repeat(8192); return s.replaceAll("a", "b".repeat(4096)); })()`,
+			`(() => { const s = "a".repeat(8192); return s.replace(/a/g, "b".repeat(4096)); })()`,
+			`new Uint8Array(1024 * 1024).join("x".repeat(32))`,
+			`(() => { let o = {a: "x".repeat(1024)}; for (let i = 0; i < 15; i++) o = {x: o, y: o}; return JSON.stringify(o); })()`,
+			`(() => { const s = "a".repeat(8 * 1024 * 1024); return s.concat(s, s); })()`,
+			`new Array(2 * 1024 * 1024).fill(1)`,
+			`"a".repeat(2 * 1024 * 1024).split("")`,
+			`(() => { const b = new Array(512 * 1024).fill(1); return b.concat(b, b, b); })()`,
+			`(() => { const r = new Array(1024).fill(1); return new Array(2048).fill(r).flat(); })()`,
+		} {
 			rBad := runCodeExec(ExecRequest{
 				Cwd:       tmp,
 				ReadOnly:  readOnly,
 				SessionId: sessID,
-				TimeoutMs: 50,
+				TimeoutMs: 2000,
 				Code:      badCode,
 			})
 			if !strings.Contains(rBad.Error, "RangeError") {
@@ -1426,4 +1520,114 @@ func TestBuiltinAllocLimitsJoinCycleSparseAndTypedArrayFrom(t *testing.T) {
 			t.Fatalf("expected RangeError for Uint8Array.from oversized array-like, got err=%q res=%#v", res.Error, res.Result)
 		}
 	})
+}
+
+func TestBuiltinAllocLimitsRemainingNineBuiltins(t *testing.T) {
+	tmp := t.TempDir()
+
+	cases := []struct {
+		name        string
+		code        string
+		wantBuiltin string
+	}{
+		{name: "Bypass1_String.replaceAll", code: `const s = "a".repeat(8192); s.replaceAll("a", "b".repeat(4096))`, wantBuiltin: "String.prototype.replaceAll"},
+		{name: "Bypass2_String.replace_regexp", code: `const s = "a".repeat(8192); s.replace(/a/g, "b".repeat(4096))`, wantBuiltin: "RegExp.prototype[Symbol.replace]"},
+		{name: "Bypass2b_String.replace_dollar", code: `const s = "a".repeat(4 * 1024 * 1024); s.replace("a", "$'".repeat(5))`, wantBuiltin: "String.prototype.replace"},
+		{name: "Bypass3_TypedArray.join", code: `new Uint8Array(1024 * 1024).join("x".repeat(32))`, wantBuiltin: "TypedArray.prototype.join"},
+		{name: "Bypass4_JSON.stringify_dag", code: `let o = {a: "x".repeat(1024)}; for (let i = 0; i < 15; i++) o = {x: o, y: o}; JSON.stringify(o)`, wantBuiltin: "JSON.stringify"},
+		{name: "Bypass5_String.concat", code: `const s = "a".repeat(8 * 1024 * 1024); s.concat(s, s)`, wantBuiltin: "String.prototype.concat"},
+		{name: "Bypass6_Array.fill", code: `new Array(2 * 1024 * 1024).fill(1)`, wantBuiltin: "Array.prototype.fill"},
+		{name: "Bypass7_String.split", code: `"a".repeat(2 * 1024 * 1024).split("")`, wantBuiltin: "String.prototype.split"},
+		{name: "Bypass7b_RegExp.split", code: `("a".repeat(4096) + ",").repeat(1500).split(/(?=(a{4096}))(?=(a{4096}))(?=(a{4096}))a{4096},/)`, wantBuiltin: "RegExp.prototype[Symbol.split]"},
+		{name: "Bypass8_Array.concat", code: `const b = new Array(512 * 1024).fill(1); b.concat(b, b, b)`, wantBuiltin: "Array.prototype.concat"},
+		{name: "Bypass9_Array.flat", code: `const r = new Array(1024).fill(1); new Array(2048).fill(r).flat()`, wantBuiltin: "Array.prototype.flat"},
+		{name: "Bypass9b_Array.flat_cyclic", code: `const a = []; a.push(a); a.flat(Infinity)`, wantBuiltin: "Array.prototype.flat"},
+	}
+
+	limitStr := fmt.Sprintf("%d", defaultMaxJSAllocBytes)
+
+	for _, readOnly := range []bool{true, false} {
+		mode := "code_exec"
+		if readOnly {
+			mode = "code_read"
+		}
+		for _, tc := range cases {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				res := runCodeExec(ExecRequest{
+					Cwd:       tmp,
+					ReadOnly:  readOnly,
+					TimeoutMs: 5000,
+					Code:      tc.code,
+				})
+				if res.Error == "" {
+					t.Fatalf("expected RangeError for %s, got result: %#v", tc.code, res.Result)
+				}
+				if !strings.Contains(res.Error, "RangeError") {
+					t.Fatalf("expected RangeError in ExecResult.Error, got: %s", res.Error)
+				}
+				if !strings.Contains(res.Error, tc.wantBuiltin) {
+					t.Fatalf("expected builtin name %q in error, got: %s", tc.wantBuiltin, res.Error)
+				}
+				if !strings.Contains(res.Error, limitStr) {
+					t.Fatalf("expected byte limit %q in error, got: %s", limitStr, res.Error)
+				}
+			})
+		}
+	}
+}
+
+func TestBuiltinAllocLimitsTimeoutAndSessionRecovery(t *testing.T) {
+	tmp := t.TempDir()
+
+	for _, readOnly := range []bool{true, false} {
+		mode := "code_exec"
+		if readOnly {
+			mode = "code_read"
+		}
+		t.Run(mode, func(t *testing.T) {
+			sessID := fmt.Sprintf("builtin-timeout-recover-%s", mode)
+
+			r1 := runCodeExec(ExecRequest{
+				Cwd:       tmp,
+				ReadOnly:  readOnly,
+				SessionId: sessID,
+				Code:      `var tag = "alive"; tag;`,
+			})
+			if r1.Error != "" || r1.Result != "alive" {
+				t.Fatalf("setup turn failed: %+v", r1)
+			}
+
+			// Long-running sparse Array.prototype.flat must honor timeoutMs promptly.
+			start := time.Now()
+			rTimeout := runCodeExec(ExecRequest{
+				Cwd:       tmp,
+				ReadOnly:  readOnly,
+				SessionId: sessID,
+				TimeoutMs: 100,
+				Code:      `new Array(1e9).flat()`,
+			})
+			elapsed := time.Since(start)
+			if rTimeout.Error == "" || !strings.Contains(rTimeout.Error, "timeout") {
+				t.Fatalf("expected timeout on sparse Array.flat, got: %+v", rTimeout)
+			}
+			if elapsed > 1500*time.Millisecond {
+				t.Fatalf("sparse Array.flat ignored timeoutMs: took %v", elapsed)
+			}
+
+			// Persistent session must remain healthy and retain state after timeout.
+			r2 := runCodeExec(ExecRequest{
+				Cwd:       tmp,
+				ReadOnly:  readOnly,
+				SessionId: sessID,
+				Code:      `({ tag: tag, joined: new Uint8Array([7, 8]).join(":"), flat: [[1], [2]].flat() })`,
+			})
+			if r2.Error != "" {
+				t.Fatalf("session failed to recover after timeout: %+v", r2)
+			}
+			m := r2.Result.(map[string]any)
+			if m["tag"] != "alive" || m["joined"] != "7:8" {
+				t.Fatalf("unexpected recovery state: %+v", m)
+			}
+		})
+	}
 }
