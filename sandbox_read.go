@@ -60,6 +60,17 @@ func (s *sandbox) readDiskFileBoundedInto(abs string, dst []byte, maxFileBytes i
 	return s.readOpenFileBoundedInto(f, info, dst, maxFileBytes)
 }
 
+func (s *sandbox) readDiskFileRawBoundedInto(abs string, dst []byte, maxFileBytes int64) ([]byte, error) {
+	buf := dst[:0]
+	f, err := s.openRegularFileRaw(abs)
+	if err != nil {
+		return buf, err
+	}
+	defer f.Close()
+	buf, _, _, err = s.readBoundedInto(f, f.Size(), true, buf, maxFileBytes, false, true, true)
+	return buf, err
+}
+
 func (s *sandbox) readBoundedInto(r io.Reader, size int64, isRegular bool, dst []byte, maxFileBytes int64, stopOnNUL, precheckQuota, chargeQuota bool) ([]byte, int64, bool, error) {
 	buf := dst[:0]
 	if isRegular && maxFileBytes > 0 && size > maxFileBytes {
