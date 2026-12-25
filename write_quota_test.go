@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -530,6 +532,337 @@ func TestWriteQuotaNilLedgerAndRollbackCompatibility(t *testing.T) {
 		gotB, _ := os.ReadFile(fileB)
 		if string(gotA) != "orig-a" || string(gotB) != "orig-b" {
 			t.Fatalf("expected rollback to restore orig-a/orig-b, got %q / %q", string(gotA), string(gotB))
+		}
+	})
+}
+
+func TestExecLedgerTmpFileQuota(t *testing.T) {
+	l := newExecLedger()
+	if err := l.checkTmpFileQuota(0); err != nil {
+		t.Fatalf("checkTmpFileQuota(0) failed: %v", err)
+	}
+	if err := l.checkTmpFileQuota(-1); err != nil {
+		t.Fatalf("checkTmpFileQuota(-1) failed: %v", err)
+	}
+	if err := l.checkTmpFileQuota(maxTmpFilesPerExec); err != nil {
+		t.Fatalf("checkTmpFileQuota(max) failed: %v", err)
+	}
+	if err := l.checkTmpFileQuota(1); !errors.Is(err, errTmpFileQuotaExceeded) {
+		t.Fatalf("expected errTmpFileQuotaExceeded on max+1, got: %v", err)
+	}
+
+	var nilLedger *execLedger
+	if err := nilLedger.checkTmpFileQuota(maxTmpFilesPerExec); err != nil {
+		t.Fatalf("nil checkTmpFileQuota(max) failed: %v", err)
+	}
+	if err := nilLedger.checkTmpFileQuota(maxTmpFilesPerExec + 1); !errors.Is(err, errTmpFileQuotaExceeded) {
+		t.Fatalf("nil checkTmpFileQuota(max+1) expected errTmpFileQuotaExceeded, got: %v", err)
+	}
+}
+
+func TestShTmpFileWriteQuotaAndCountCap(t *testing.T) {
+	newTmpFileVM := func(sb *sandbox) *goja.Runtime {
+		vm := goja.New()
+		shObj := vm.NewObject()
+		_ = shObj.Set("tmpFile", func(call goja.FunctionCall) goja.Value {
+			return shTmpFile(vm, sb, call)
+		})
+		_ = vm.Set("sh", shObj)
+		return vm
+	}
+
+	t.Run("repeated sh.tmpFile enforces 64 MiB cap and preserves remaining budget", func(t *testing.T) {
+		tmpBase := t.TempDir()
+		t.Setenv("TMPDIR", tmpBase)
+		dir := t.TempDir()
+
+		sb := &sandbox{
+			ctx:        context.Background(),
+			root:       dir,
+			realRoot:   dir,
+			allowShell: true,
+			ledger:     newExecLedger(),
+		}
+		defer sb.cleanupTmpDir()
+
+		vm := newTmpFileVM(sb)
+		if err := vm.Set("chunk15", strings.Repeat("a", 15<<20)); err != nil {
+			t.Fatal(err)
+		}
+		if err := vm.Set("chunk8", strings.Repeat("b", 8<<20)); err != nil {
+			t.Fatal(err)
+		}
+		if err := vm.Set("chunk1", strings.Repeat("c", 1<<20)); err != nil {
+			t.Fatal(err)
+		}
+
+		v, err := vm.RunString(`
+			for (let i = 0; i < 4; i++) {
+				sh.tmpFile("chunk_" + i + ".txt", chunk15);
+			}
+			let errMsg = "";
+			try {
+				sh.tmpFile("overflow.txt", chunk8);
+			} catch (e) {
+				errMsg = String(e);
+			}
+			const okPath = sh.tmpFile("ok_after.txt", chunk1);
+			JSON.stringify({ errMsg, okPath });
+		`)
+		if err != nil {
+			t.Fatalf("unexpected JS error: %v", err)
+		}
+		var out struct {
+			ErrMsg string `json:"errMsg"`
+			OkPath string `json:"okPath"`
+		}
+		if err := json.Unmarshal([]byte(v.String()), &out); err != nil {
+			t.Fatalf("unmarshal result: %v", err)
+		}
+		if !strings.Contains(out.ErrMsg, errWriteQuotaExceeded.Error()) {
+			t.Fatalf("expected write quota error, got: %q", out.ErrMsg)
+		}
+		if _, err := os.Stat(filepath.Join(sb.tmpDir, "overflow.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("overflow.txt should not exist on disk, stat err=%v", err)
+		}
+		if info, err := os.Stat(out.OkPath); err != nil || info.Size() != 1<<20 {
+			t.Fatalf("ok_after.txt should be 1MiB after pre-check preserved budget, err=%v info=%v", err, info)
+		}
+		if got, want := sb.ledger.remainingWriteBytes(), int64(3<<20); got != want {
+			t.Fatalf("remainingWriteBytes = %d, want %d", got, want)
+		}
+	})
+
+	t.Run("rejected first sh.tmpFile does not create tmpDir or consume quotas", func(t *testing.T) {
+		t.Setenv("TMPDIR", t.TempDir())
+		dir := t.TempDir()
+
+		sb := &sandbox{
+			ctx:        context.Background(),
+			root:       dir,
+			realRoot:   dir,
+			allowShell: true,
+			ledger:     newExecLedger(),
+		}
+		defer sb.cleanupTmpDir()
+		if err := sb.ledger.recordWriteBytes(maxWriteBytesPerExec - 1024); err != nil {
+			t.Fatal(err)
+		}
+
+		vm := newTmpFileVM(sb)
+		_, err := vm.RunString(`sh.tmpFile("sub/too_big.txt", "x".repeat(2048))`)
+		if err == nil || !strings.Contains(err.Error(), errWriteQuotaExceeded.Error()) {
+			t.Fatalf("expected write quota error, got: %v", err)
+		}
+		if sb.tmpDir != "" {
+			t.Fatalf("rejected sh.tmpFile should not have created tmpDir, got %q", sb.tmpDir)
+		}
+		if got := sb.ledger.remainingWriteBytes(); got != 1024 {
+			t.Fatalf("remainingWriteBytes = %d, want 1024", got)
+		}
+		if sb.ledger.tmpFiles != 0 {
+			t.Fatalf("rejected byte-quota write consumed tmpFiles count: got %d, want 0", sb.ledger.tmpFiles)
+		}
+	})
+
+	t.Run("fs.write and sh.tmpFile share 64 MiB execLedger budget", func(t *testing.T) {
+		t.Setenv("TMPDIR", t.TempDir())
+		dir := t.TempDir()
+		res := runCodeExec(ExecRequest{
+			Cwd:      dir,
+			DiffMode: "none",
+			Code: `
+				const chunk15 = "a".repeat(15 * 1024 * 1024);
+				const chunk8 = "b".repeat(8 * 1024 * 1024);
+				const chunk1 = "c".repeat(1 * 1024 * 1024);
+				for (let i = 0; i < 4; i++) {
+					fs.write("ws_" + i + ".txt", chunk15);
+				}
+				let tmpErr = "";
+				try {
+					sh.tmpFile("overflow_tmp.txt", chunk8);
+				} catch (e) {
+					tmpErr = String(e);
+				}
+				const okTmp = sh.tmpFile("ok_tmp.txt", chunk1);
+				let wsErr = "";
+				try {
+					fs.write("overflow_ws.txt", chunk8);
+				} catch (e) {
+					wsErr = String(e);
+				}
+				fs.write("ok_ws.txt", chunk1);
+				JSON.stringify({ tmpErr, wsErr, okTmpNonEmpty: okTmp.length > 0 });
+			`,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		got, _ := res.Result.(string)
+		var out struct {
+			TmpErr        string `json:"tmpErr"`
+			WsErr         string `json:"wsErr"`
+			OkTmpNonEmpty bool   `json:"okTmpNonEmpty"`
+		}
+		if err := json.Unmarshal([]byte(got), &out); err != nil {
+			t.Fatalf("unmarshal result %q: %v", got, err)
+		}
+		if !strings.Contains(out.TmpErr, errWriteQuotaExceeded.Error()) {
+			t.Fatalf("expected sh.tmpFile write quota error, got: %q", out.TmpErr)
+		}
+		if !strings.Contains(out.WsErr, errWriteQuotaExceeded.Error()) {
+			t.Fatalf("expected fs.write write quota error, got: %q", out.WsErr)
+		}
+		if !out.OkTmpNonEmpty {
+			t.Fatalf("expected ok_tmp.txt path to be non-empty")
+		}
+		if _, err := os.Stat(filepath.Join(dir, "overflow_ws.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("overflow_ws.txt should not exist on disk, stat err=%v", err)
+		}
+		if info, err := os.Stat(filepath.Join(dir, "ok_ws.txt")); err != nil || info.Size() != 1<<20 {
+			t.Fatalf("ok_ws.txt should be 1MiB, err=%v info=%v", err, info)
+		}
+	})
+
+	t.Run("empty-file loop hits maxTmpFilesPerExec cap", func(t *testing.T) {
+		t.Setenv("TMPDIR", t.TempDir())
+		dir := t.TempDir()
+
+		sb := &sandbox{
+			ctx:        context.Background(),
+			root:       dir,
+			realRoot:   dir,
+			allowShell: true,
+			ledger:     newExecLedger(),
+		}
+		defer sb.cleanupTmpDir()
+
+		vm := newTmpFileVM(sb)
+		v, err := vm.RunString(fmt.Sprintf(`
+			for (let i = 0; i < %d; i++) {
+				sh.tmpFile("empty_" + i + ".txt", "");
+			}
+			let errMsg = "";
+			try {
+				sh.tmpFile("overflow_empty.txt", "");
+			} catch (e) {
+				errMsg = String(e);
+			}
+			errMsg;
+		`, maxTmpFilesPerExec))
+		if err != nil {
+			t.Fatalf("unexpected JS error: %v", err)
+		}
+		if !strings.Contains(v.String(), errTmpFileQuotaExceeded.Error()) {
+			t.Fatalf("expected %q, got %q", errTmpFileQuotaExceeded.Error(), v.String())
+		}
+		if _, err := os.Stat(filepath.Join(sb.tmpDir, "overflow_empty.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("overflow_empty.txt should not exist on disk, stat err=%v", err)
+		}
+		if got := sb.ledger.remainingWriteBytes(); got != maxWriteBytesPerExec {
+			t.Fatalf("0-byte tmpFiles should not consume write byte budget: remaining=%d, want %d", got, maxWriteBytesPerExec)
+		}
+	})
+
+	t.Run("overwriting same temp filename still charges write budget", func(t *testing.T) {
+		t.Setenv("TMPDIR", t.TempDir())
+		dir := t.TempDir()
+
+		sb := &sandbox{
+			ctx:        context.Background(),
+			root:       dir,
+			realRoot:   dir,
+			allowShell: true,
+			ledger:     newExecLedger(),
+		}
+		defer sb.cleanupTmpDir()
+
+		vm := newTmpFileVM(sb)
+		if err := vm.Set("chunk15", strings.Repeat("a", 15<<20)); err != nil {
+			t.Fatal(err)
+		}
+		if err := vm.Set("chunk8", strings.Repeat("b", 8<<20)); err != nil {
+			t.Fatal(err)
+		}
+
+		v, err := vm.RunString(`
+			for (let i = 0; i < 4; i++) {
+				sh.tmpFile("same.txt", chunk15);
+			}
+			let errMsg = "";
+			try {
+				sh.tmpFile("same.txt", chunk8);
+			} catch (e) {
+				errMsg = String(e);
+			}
+			errMsg;
+		`)
+		if err != nil {
+			t.Fatalf("unexpected JS error: %v", err)
+		}
+		if !strings.Contains(v.String(), errWriteQuotaExceeded.Error()) {
+			t.Fatalf("expected write quota error on overwrite, got: %q", v.String())
+		}
+		if info, err := os.Stat(filepath.Join(sb.tmpDir, "same.txt")); err != nil || info.Size() != 15<<20 {
+			t.Fatalf("same.txt should remain 15MiB after rejected overwrite, err=%v info=%v", err, info)
+		}
+		if got, want := sb.ledger.remainingWriteBytes(), int64(4<<20); got != want {
+			t.Fatalf("remainingWriteBytes = %d, want %d", got, want)
+		}
+	})
+
+	t.Run("nil ledger rejects oversized sh.tmpFile without creating tmpDir", func(t *testing.T) {
+		t.Setenv("TMPDIR", t.TempDir())
+		dir := t.TempDir()
+
+		sb := &sandbox{
+			ctx:        context.Background(),
+			root:       dir,
+			realRoot:   dir,
+			allowShell: true,
+			ledger:     nil,
+		}
+		defer sb.cleanupTmpDir()
+
+		vm := newTmpFileVM(sb)
+		if err := vm.Set("oversized", strings.Repeat("x", maxWriteBytesPerExec+1)); err != nil {
+			t.Fatal(err)
+		}
+		_, err := vm.RunString(`sh.tmpFile("huge.txt", oversized)`)
+		if err == nil || !strings.Contains(err.Error(), errWriteQuotaExceeded.Error()) {
+			t.Fatalf("expected write quota error for nil ledger >64MiB, got: %v", err)
+		}
+		if sb.tmpDir != "" {
+			t.Fatalf("rejected nil-ledger sh.tmpFile should not create tmpDir, got %q", sb.tmpDir)
+		}
+	})
+
+	t.Run("escaping path fails before charging quota or creating tmpDir", func(t *testing.T) {
+		t.Setenv("TMPDIR", t.TempDir())
+		dir := t.TempDir()
+
+		sb := &sandbox{
+			ctx:        context.Background(),
+			root:       dir,
+			realRoot:   dir,
+			allowShell: true,
+			ledger:     newExecLedger(),
+		}
+		defer sb.cleanupTmpDir()
+
+		vm := newTmpFileVM(sb)
+		_, err := vm.RunString(`sh.tmpFile("../escape.txt", "payload")`)
+		if err == nil || !strings.Contains(err.Error(), "escapes temp directory") {
+			t.Fatalf("expected path escape error, got: %v", err)
+		}
+		if sb.tmpDir != "" {
+			t.Fatalf("escaping sh.tmpFile should not create tmpDir, got %q", sb.tmpDir)
+		}
+		if got := sb.ledger.remainingWriteBytes(); got != maxWriteBytesPerExec {
+			t.Fatalf("escaping sh.tmpFile consumed write bytes: remaining=%d, want %d", got, maxWriteBytesPerExec)
+		}
+		if sb.ledger.tmpFiles != 0 {
+			t.Fatalf("escaping sh.tmpFile consumed tmpFiles count: got %d, want 0", sb.ledger.tmpFiles)
 		}
 	})
 }
