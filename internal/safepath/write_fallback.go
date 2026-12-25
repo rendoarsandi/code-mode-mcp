@@ -173,27 +173,35 @@ func (r *Root) OpenRegularFileRaw(targetAbs string) (*RegularFile, error) {
 	return OpenRegularFileRaw(cleanTarget)
 }
 
+func (r *Root) validateDirTargetLocked(targetAbs string) (string, error) {
+	cleanTarget := filepath.Clean(targetAbs)
+	relPath, err := containedDirRelPath(r.path, cleanTarget)
+	if err != nil {
+		return "", fmt.Errorf("open dir %s: %w", cleanTarget, err)
+	}
+	if r.info == nil {
+		return "", fmt.Errorf("open dir %s: root directory is closed", cleanTarget)
+	}
+	if relPath != "." {
+		dirSegs := strings.Split(relPath, string(filepath.Separator))
+		if _, err := walkParentDirs(r.path, cleanTarget, dirSegs, false, "open dir"); err != nil {
+			return "", err
+		}
+	}
+	return cleanTarget, nil
+}
+
 // OpenDirReadOnly verifies containment and non-symlink directories, then opens
 // targetAbs read-only as a directory.
 func (r *Root) OpenDirReadOnly(targetAbs string) (*os.File, error) {
 	if r == nil {
 		return nil, errors.New("safepath: nil root")
 	}
-	cleanTarget := filepath.Clean(targetAbs)
-	relPath, err := containedDirRelPath(r.path, cleanTarget)
-	if err != nil {
-		return nil, fmt.Errorf("open dir %s: %w", cleanTarget, err)
-	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if r.info == nil {
-		return nil, fmt.Errorf("open dir %s: root directory is closed", cleanTarget)
-	}
-	if relPath != "." {
-		dirSegs := strings.Split(relPath, string(filepath.Separator))
-		if _, err := walkParentDirs(r.path, cleanTarget, dirSegs, false, "open dir"); err != nil {
-			return nil, err
-		}
+	cleanTarget, err := r.validateDirTargetLocked(targetAbs)
+	if err != nil {
+		return nil, err
 	}
 	return openDirReadOnlyFallback(cleanTarget)
 }

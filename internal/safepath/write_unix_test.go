@@ -200,3 +200,29 @@ func TestUnixLeafSymlinkErrorFormatting(t *testing.T) {
 		t.Fatalf("root.OpenDirReadOnly(dirLink) err = %v, want ELOOP or ENOTDIR", err)
 	}
 }
+
+func TestOpenDirRawClosedRootAndFIFO(t *testing.T) {
+	realWS, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := OpenRoot(realWS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fifoPath := filepath.Join(realWS, "pipe.fifo")
+	mustMkfifoOrSkip(t, fifoPath, 0o600)
+	if fd, err := root.OpenDirRaw(fifoPath); err == nil {
+		_ = syscall.Close(fd)
+		t.Fatalf("OpenDirRaw(fifo) unexpectedly succeeded")
+	}
+	if err := root.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if fd, err := root.OpenDirRaw(realWS); err == nil {
+		_ = syscall.Close(fd)
+		t.Fatalf("OpenDirRaw on closed root unexpectedly succeeded")
+	} else if !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("OpenDirRaw on closed root err = %v, want closed-root error", err)
+	}
+}

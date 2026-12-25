@@ -3,6 +3,7 @@
 package safepath
 
 import (
+	"errors"
 	"os"
 	"syscall"
 )
@@ -44,4 +45,24 @@ func openDirReadOnlyFallback(cleanTarget string) (*os.File, error) {
 		return nil, formatDirOpenError(cleanTarget, err)
 	}
 	return f, nil
+}
+
+// OpenDirRaw verifies containment and non-symlink directories, then opens
+// targetAbs as a raw directory file descriptor without following symlinks.
+func (r *Root) OpenDirRaw(targetAbs string) (int, error) {
+	if r == nil {
+		return -1, errors.New("safepath: nil root")
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	cleanTarget, err := r.validateDirTargetLocked(targetAbs)
+	if err != nil {
+		return -1, err
+	}
+	const dirFlags = syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+	fd, openErr := openWithEINTR(cleanTarget, dirFlags, 0)
+	if openErr != nil {
+		return -1, formatDirOpenError(cleanTarget, openErr)
+	}
+	return fd, nil
 }
