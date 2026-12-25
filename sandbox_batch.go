@@ -755,7 +755,7 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 		if obj, ok := isJSPlainObject(item); ok {
 			o := jsOpts{obj}
 			itemSig := fmt.Sprintf("%s item %d", sig, i)
-			o.rejectUnknown(vm, itemSig, "pattern", "name", "glob", "dir", "path", "ignore", "ignoreCase", "caseInsensitive", "flags", "maxHits", "maxMatches", "limit", "max")
+			o.rejectUnknown(vm, itemSig, "pattern", "name", "glob", "dir", "path", "ignore", "ignoreCase", "caseInsensitive", "flags", "maxHits", "maxMatches", "maxResults", "limit", "max")
 			patVal, hasPat := o.get("pattern")
 			if !hasPat || isJSNullish(patVal) {
 				panic(vm.NewTypeError(fmt.Sprintf("%s: item %d missing pattern", sig, i)))
@@ -795,7 +795,7 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			if ig, ok := o.optStringSlice(vm, sb.ctx, "ignore", itemSig); ok {
 				spec.ignore = ig
 			}
-			for _, mk := range []string{"maxHits", "maxMatches", "limit", "max"} {
+			for _, mk := range []string{"maxHits", "maxMatches", "maxResults", "limit", "max"} {
 				if mh, ok := o.optPosInt(vm, mk, itemSig); ok {
 					spec.maxHits = mh
 					break
