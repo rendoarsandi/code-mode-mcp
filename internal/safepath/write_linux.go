@@ -495,20 +495,6 @@ func (r *Root) openReadOnlyLeafFD(cleanTarget, relPath string) (int, error) {
 	return leafFD, nil
 }
 
-func formatReadOpenError(path string, err error) error {
-	if errors.Is(err, syscall.ELOOP) {
-		return fmt.Errorf("read %s: refusing to follow symlink: %w", path, err)
-	}
-	return &os.PathError{Op: "open", Path: path, Err: err}
-}
-
-func formatDirOpenError(path string, err error) error {
-	if errors.Is(err, syscall.ELOOP) {
-		return fmt.Errorf("open dir %s: refusing to follow symlink: %w", path, err)
-	}
-	return &os.PathError{Op: "open", Path: path, Err: err}
-}
-
 func formatLstatError(path string, err error) error {
 	if errors.Is(err, syscall.ELOOP) {
 		return fmt.Errorf("lstat %s: refusing to follow symlink: %w", path, err)

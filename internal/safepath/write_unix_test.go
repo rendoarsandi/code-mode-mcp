@@ -81,3 +81,122 @@ func TestMapUnixWriteOpenError(t *testing.T) {
 		t.Fatalf("expected unmapped EACCES, got (%v, %v)", mapped, ok)
 	}
 }
+
+func TestFormatReadAndDirOpenError(t *testing.T) {
+	pathErrELOOP := &os.PathError{Op: "open", Path: "/tmp/link", Err: syscall.ELOOP}
+	pathErrENOENT := &os.PathError{Op: "open", Path: "/tmp/missing", Err: syscall.ENOENT}
+
+	for _, tc := range []struct {
+		name     string
+		fn       func(string, error) error
+		wantOp   string
+	}{
+		{"read", formatReadOpenError, "read /tmp/link: refusing to follow symlink"},
+		{"dir", formatDirOpenError, "open dir /tmp/link: refusing to follow symlink"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, inErr := range []error{syscall.ELOOP, pathErrELOOP} {
+				got := tc.fn("/tmp/link", inErr)
+				if got == nil || !strings.Contains(got.Error(), tc.wantOp) || !errors.Is(got, syscall.ELOOP) {
+					t.Fatalf("format(%v) = %v, want %q wrapping ELOOP", inErr, got, tc.wantOp)
+				}
+			}
+
+			gotRaw := tc.fn("/tmp/missing", syscall.ENOENT)
+			if !errors.Is(gotRaw, os.ErrNotExist) {
+				t.Fatalf("format(ENOENT) = %v, want os.ErrNotExist", gotRaw)
+			}
+
+			gotPathErr := tc.fn("/tmp/missing", pathErrENOENT)
+			if !errors.Is(gotPathErr, os.ErrNotExist) {
+				t.Fatalf("format(PathError ENOENT) = %v, want os.ErrNotExist", gotPathErr)
+			}
+			if strings.Count(gotPathErr.Error(), "open /tmp/missing:") != 1 {
+				t.Fatalf("format(PathError ENOENT) double-wrapped PathError: %q", gotPathErr.Error())
+			}
+		})
+	}
+}
+
+func TestUnixLeafSymlinkErrorFormatting(t *testing.T) {
+	realWS, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	regFile := filepath.Join(realWS, "regular.txt")
+	if err := os.WriteFile(regFile, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	subDir := filepath.Join(realWS, "subdir")
+	if err := os.Mkdir(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fileLink := filepath.Join(realWS, "file_link.txt")
+	if err := os.Symlink(regFile, fileLink); err != nil {
+		t.Fatal(err)
+	}
+	dirLink := filepath.Join(realWS, "dir_link")
+	if err := os.Symlink(subDir, dirLink); err != nil {
+		t.Fatal(err)
+	}
+
+	checkSymlinkErr := func(label string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s unexpectedly succeeded on leaf symlink", label)
+		}
+		if !strings.Contains(err.Error(), "refusing to follow symlink") {
+			t.Fatalf("%s err = %v, want substring %q", label, err, "refusing to follow symlink")
+		}
+		if !errors.Is(err, syscall.ELOOP) {
+			t.Fatalf("%s err = %v, want syscall.ELOOP", label, err)
+		}
+	}
+
+	if f, _, err := OpenRegularFileReadOnly(fileLink); f != nil {
+		_ = f.Close()
+		t.Fatalf("OpenRegularFileReadOnly(fileLink) returned non-nil file")
+	} else {
+		checkSymlinkErr("OpenRegularFileReadOnly", err)
+	}
+
+	if rf, err := OpenRegularFileRaw(fileLink); rf != nil {
+		_ = rf.Close()
+		t.Fatalf("OpenRegularFileRaw(fileLink) returned non-nil file")
+	} else {
+		checkSymlinkErr("OpenRegularFileRaw", err)
+	}
+
+	root, err := OpenRoot(realWS)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer root.Close()
+
+	if f, _, err := root.OpenRegularFileReadOnly(fileLink); f != nil {
+		_ = f.Close()
+		t.Fatalf("root.OpenRegularFileReadOnly(fileLink) returned non-nil file")
+	} else {
+		checkSymlinkErr("root.OpenRegularFileReadOnly", err)
+	}
+
+	if rf, err := root.OpenRegularFileRaw(fileLink); rf != nil {
+		_ = rf.Close()
+		t.Fatalf("root.OpenRegularFileRaw(fileLink) returned non-nil file")
+	} else {
+		checkSymlinkErr("root.OpenRegularFileRaw", err)
+	}
+
+	if df, err := root.OpenDirReadOnly(dirLink); df != nil {
+		_ = df.Close()
+		t.Fatalf("root.OpenDirReadOnly(dirLink) returned non-nil dir")
+	} else if err == nil {
+		t.Fatalf("root.OpenDirReadOnly(dirLink) unexpectedly succeeded")
+	} else if errors.Is(err, syscall.ELOOP) {
+		checkSymlinkErr("root.OpenDirReadOnly", err)
+	} else if !errors.Is(err, syscall.ENOTDIR) {
+		// On Linux without openat2 (e.g. seccomp fallback to openat with
+		// O_DIRECTORY|O_NOFOLLOW), the kernel returns ENOTDIR for a leaf symlink.
+		t.Fatalf("root.OpenDirReadOnly(dirLink) err = %v, want ELOOP or ENOTDIR", err)
+	}
+}

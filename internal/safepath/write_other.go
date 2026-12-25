@@ -28,6 +28,17 @@ func openWriteLeaf(cleanTarget string, perm os.FileMode) (*os.File, error) {
 	return os.OpenFile(cleanTarget, os.O_WRONLY|os.O_CREATE, perm.Perm())
 }
 
+func removeFileLeaf(cleanTarget string) error {
+	fi, err := os.Lstat(cleanTarget)
+	if err != nil {
+		return err
+	}
+	if fi.IsDir() {
+		return fmt.Errorf("remove %s: is a directory", cleanTarget)
+	}
+	return os.Remove(cleanTarget)
+}
+
 func openDirReadOnlyFallback(cleanTarget string) (*os.File, error) {
 	fi, err := os.Lstat(cleanTarget)
 	if err != nil {

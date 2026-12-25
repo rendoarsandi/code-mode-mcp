@@ -26,7 +26,7 @@ type RegularFile struct {
 func OpenRegularFileRaw(path string) (*RegularFile, error) {
 	fd, err := openWithEINTR(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+		return nil, formatReadOpenError(path, err)
 	}
 	return fstatRegularFileRaw(fd, path)
 }
@@ -119,7 +119,11 @@ func (r *RegularFile) Close() error {
 }
 
 func openReadOnlyFile(path string) (*os.File, error) {
-	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, formatReadOpenError(path, err)
+	}
+	return f, nil
 }
 
 func openWithEINTR(path string, mode int, perm uint32) (int, error) {

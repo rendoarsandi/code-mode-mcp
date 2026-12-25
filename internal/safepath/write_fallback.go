@@ -82,6 +82,12 @@ func (r *Root) WriteRegularFile(targetAbs string, data []byte, perm os.FileMode)
 		return false, fmt.Errorf("write %s: %w", cleanTarget, err)
 	}
 
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.info == nil {
+		return false, fmt.Errorf("write %s: root directory is closed", cleanTarget)
+	}
+
 	createdParents, err := walkParentDirs(r.path, cleanTarget, dirSegs, true, "write")
 	if err != nil {
 		return createdParents, err
@@ -109,10 +115,16 @@ func (r *Root) RemoveFile(targetAbs string) error {
 		return fmt.Errorf("remove %s: %w", cleanTarget, err)
 	}
 
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.info == nil {
+		return fmt.Errorf("remove %s: root directory is closed", cleanTarget)
+	}
+
 	if _, err := walkParentDirs(r.path, cleanTarget, dirSegs, false, "remove"); err != nil {
 		return err
 	}
-	return os.Remove(cleanTarget)
+	return removeFileLeaf(cleanTarget)
 }
 
 // OpenRegularFileReadOnly verifies containment and non-symlink parent
@@ -126,6 +138,11 @@ func (r *Root) OpenRegularFileReadOnly(targetAbs string) (*os.File, os.FileInfo,
 	dirSegs, _, err := splitContainedPath(r.path, cleanTarget)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read %s: %w", cleanTarget, err)
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.info == nil {
+		return nil, nil, fmt.Errorf("read %s: root directory is closed", cleanTarget)
 	}
 	if _, err := walkParentDirs(r.path, cleanTarget, dirSegs, false, "read"); err != nil {
 		return nil, nil, err
@@ -145,6 +162,11 @@ func (r *Root) OpenRegularFileRaw(targetAbs string) (*RegularFile, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", cleanTarget, err)
 	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.info == nil {
+		return nil, fmt.Errorf("read %s: root directory is closed", cleanTarget)
+	}
 	if _, err := walkParentDirs(r.path, cleanTarget, dirSegs, false, "read"); err != nil {
 		return nil, err
 	}
@@ -161,6 +183,11 @@ func (r *Root) OpenDirReadOnly(targetAbs string) (*os.File, error) {
 	relPath, err := containedDirRelPath(r.path, cleanTarget)
 	if err != nil {
 		return nil, fmt.Errorf("open dir %s: %w", cleanTarget, err)
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.info == nil {
+		return nil, fmt.Errorf("open dir %s: root directory is closed", cleanTarget)
 	}
 	if relPath != "." {
 		dirSegs := strings.Split(relPath, string(filepath.Separator))
@@ -181,6 +208,11 @@ func (r *Root) Lstat(targetAbs string) (os.FileInfo, error) {
 	relPath, err := containedDirRelPath(r.path, cleanTarget)
 	if err != nil {
 		return nil, fmt.Errorf("lstat %s: %w", cleanTarget, err)
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.info == nil {
+		return nil, fmt.Errorf("lstat %s: root directory is closed", cleanTarget)
 	}
 	if relPath != "." {
 		parentRel, _ := splitRelParentLeaf(relPath)

@@ -20,6 +20,28 @@ func openWriteLeaf(cleanTarget string, perm os.FileMode) (*os.File, error) {
 	return f, nil
 }
 
+func removeFileLeaf(cleanTarget string) error {
+	for {
+		err := syscall.Unlink(cleanTarget)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err == nil {
+			return nil
+		}
+		if err == syscall.EPERM {
+			if fi, statErr := os.Lstat(cleanTarget); statErr == nil && fi.IsDir() {
+				return &os.PathError{Op: "remove", Path: cleanTarget, Err: syscall.EISDIR}
+			}
+		}
+		return &os.PathError{Op: "remove", Path: cleanTarget, Err: err}
+	}
+}
+
 func openDirReadOnlyFallback(cleanTarget string) (*os.File, error) {
-	return os.OpenFile(cleanTarget, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	f, err := os.OpenFile(cleanTarget, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, formatDirOpenError(cleanTarget, err)
+	}
+	return f, nil
 }
