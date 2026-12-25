@@ -375,7 +375,6 @@ func resolveSessionPinnedWorkspaceRoot(req ExecRequest, sess *vmSession) (string
 	}
 	sess.cachedRawConfiguredRoot = rawCfg
 	sess.cachedConfiguredRoot = configuredRoot
-	sess.cachedRawCwd = rawCwd
 	sess.cachedAbsRoot = absRoot
 	sess.pinnedRoot = pinnedRoot
 	return absRoot, configuredRoot, pinnedRoot, nil

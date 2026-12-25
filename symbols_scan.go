@@ -113,10 +113,6 @@ func advancePendingBraceSyms(
 	return pending[:w], braceStack
 }
 
-func extractBraceSymbols(ext string, lines []string) []symbolInfo {
-	return extractBraceSymbolsInto(ext, lines, nil)
-}
-
 func extractBraceSymbolsInto(ext string, lines []string, dst []symbolInfo) []symbolInfo {
 	if len(lines) == 0 {
 		if cap(dst) > 0 {
@@ -251,12 +247,8 @@ func supportsSymbolExtraction(rel string) bool {
 	}
 }
 
-// tryExtractGoSymbols attempts Go symbol extraction when ext is ".go",
+// tryExtractGoSymbolsInto attempts Go symbol extraction when ext is ".go",
 // falling back to joining lines only when text is empty.
-func tryExtractGoSymbols(rel, ext, text string, lines []string) ([]symbolInfo, bool) {
-	return tryExtractGoSymbolsInto(rel, ext, text, lines, nil)
-}
-
 func tryExtractGoSymbolsInto(rel, ext, text string, lines []string, dst []symbolInfo) ([]symbolInfo, bool) {
 	if ext != ".go" {
 		return nil, false

@@ -1784,10 +1784,6 @@ func extractGoSymbolsScanInto(src string, dst []symbolInfo) ([]symbolInfo, bool)
 	return out, true
 }
 
-func extractGoSymbols(rel, src string) ([]symbolInfo, bool) {
-	return extractGoSymbolsInto(rel, src, nil)
-}
-
 func extractGoSymbolsInto(rel, src string, dst []symbolInfo) ([]symbolInfo, bool) {
 	if syms, ok := extractGoSymbolsScanInto(src, dst); ok {
 		return syms, true

@@ -149,10 +149,6 @@ func matchPythonDecl(rest string) (name, kind string, ok bool) {
 	return "", "", false
 }
 
-func extractPythonSymbols(lines []string) []symbolInfo {
-	return extractPythonSymbolsInto(lines, nil)
-}
-
 func extractPythonSymbolsInto(lines []string, dst []symbolInfo) []symbolInfo {
 	var out []symbolInfo
 	if cap(dst) > 0 {
