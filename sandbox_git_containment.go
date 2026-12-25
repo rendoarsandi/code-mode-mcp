@@ -252,9 +252,6 @@ func resolveContainedGitDirPath(ctx context.Context, dotGit, boundary string, re
 				return "", err
 			}
 		}
-		if fp != nil {
-			fp.recordLstat(cur)
-		}
 		resolved, err := safepath.ResolveCanonicalPath(cur)
 		if err != nil {
 			return "", fmt.Errorf("failed to resolve git directory %q: %w", cur, err)
@@ -266,6 +263,9 @@ func resolveContainedGitDirPath(ctx context.Context, dotGit, boundary string, re
 				hint = " (linked/detached git worktree stores metadata outside the worktree; use run_command for git status/diff)"
 			}
 			return "", fmt.Errorf("git directory %q escapes workspace root %q%s", resolved, boundary, hint)
+		}
+		if fp != nil {
+			fp.recordResolvedPath(cur, resolved)
 		}
 
 		info, err := os.Lstat(resolved)
@@ -301,7 +301,14 @@ func resolveContainedGitDirPath(ctx context.Context, dotGit, boundary string, re
 			return "", nil
 		}
 		if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(resolved), target)
+			parentDir, perr := safepath.ResolveCanonicalPath(filepath.Dir(cur))
+			if perr != nil {
+				return "", fmt.Errorf("failed to resolve git directory parent %q: %w", filepath.Dir(cur), perr)
+			}
+			if boundary != "" && !safepath.IsWithinRoot(boundary, parentDir) {
+				return "", fmt.Errorf("git directory %q escapes workspace root %q", parentDir, boundary)
+			}
+			target = filepath.Join(parentDir, target)
 		}
 		cur = filepath.Clean(target)
 	}
