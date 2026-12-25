@@ -837,3 +837,159 @@ func TestGlobalGitValidationCacheWhitespacePathInvalidation(t *testing.T) {
 	}
 }
 
+func TestGlobalGitValidationCacheSymlinkedGitFileInvalidation(t *testing.T) {
+	advanceCacheClock := func(t *testing.T) {
+		t.Helper()
+		globalGitValidation.mu.Lock()
+		prevNow := globalGitValidation.now
+		globalGitValidation.now = func() time.Time { return time.Now().Add(15 * time.Second) }
+		globalGitValidation.mu.Unlock()
+		t.Cleanup(func() {
+			globalGitValidation.mu.Lock()
+			globalGitValidation.now = prevNow
+			globalGitValidation.mu.Unlock()
+		})
+	}
+
+	setupContainedGitDir := func(t *testing.T, ws string) {
+		t.Helper()
+		realGit := filepath.Join(ws, "realgit")
+		mustMkdirAll(t, filepath.Join(realGit, "objects"))
+		mustMkdirAll(t, filepath.Join(realGit, "refs", "heads"))
+		mustWriteFile(t, filepath.Join(realGit, "HEAD"), "ref: refs/heads/main\n")
+		mustWriteFile(t, filepath.Join(realGit, "config"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n")
+	}
+
+	t.Run("single_hop_symlinked_gitfile_retarget_invalidates_cache", func(t *testing.T) {
+		globalGitValidation.reset()
+		t.Cleanup(globalGitValidation.reset)
+		advanceCacheClock(t)
+
+		base := t.TempDir()
+		ws := filepath.Join(base, "ws")
+		outside := filepath.Join(base, "outside-repo")
+		mustMkdirAll(t, ws)
+		mustMkdirAll(t, filepath.Join(outside, ".git"))
+		realWS, err := filepath.EvalSymlinks(ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		setupContainedGitDir(t, realWS)
+		mustMkdirAll(t, filepath.Join(realWS, "a", "b"))
+		mustWriteFile(t, filepath.Join(realWS, "a", "b", "ptr"), "gitdir: ./realgit\n")
+		mustWriteFile(t, filepath.Join(realWS, "a", "b", "escape_ptr"), "gitdir: ../outside-repo/.git\n")
+		dotGit := filepath.Join(realWS, ".git")
+		mustSymlink(t, filepath.Join("a", "b", "ptr"), dotGit)
+
+		s1 := &sandbox{root: realWS, realRoot: realWS, configuredRoot: realWS, ctx: context.Background()}
+		if _, err := s1.getValidatedGitConfigOverrides(realWS); err != nil {
+			t.Fatalf("initial validation failed: %v", err)
+		}
+		_, _, puts, size := globalGitValidation.stats()
+		if puts != 1 || size != 1 {
+			t.Fatalf("expected single-hop symlinked .git cached (puts=1 size=1), got puts=%d size=%d", puts, size)
+		}
+
+		// Retarget .git symlink to a pointer file escaping the workspace.
+		if err := os.Remove(dotGit); err != nil {
+			t.Fatalf("remove .git symlink: %v", err)
+		}
+		mustSymlink(t, filepath.Join("a", "b", "escape_ptr"), dotGit)
+
+		s2 := &sandbox{root: realWS, realRoot: realWS, configuredRoot: realWS, ctx: context.Background()}
+		_, err = s2.getValidatedGitConfigOverrides(realWS)
+		if err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+			t.Fatalf("expected escaping gitdir error after retargeting .git symlink, got: %v", err)
+		}
+		hits, misses, _, size := globalGitValidation.stats()
+		if hits != 0 || misses != 2 || size != 0 {
+			t.Fatalf("expected stale cache evicted (hits=0 misses=2 size=0), got hits=%d misses=%d size=%d", hits, misses, size)
+		}
+	})
+
+	t.Run("multi_hop_and_intermediate_symlink_gitdir_not_cached", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			setup  func(t *testing.T, ws string)
+			mutate func(t *testing.T, ws, outside string)
+		}{
+			{
+				name: "two_hop_dotgit_symlink_chain",
+				setup: func(t *testing.T, ws string) {
+					setupContainedGitDir(t, ws)
+					mustMkdirAll(t, filepath.Join(ws, "a", "b"))
+					mustWriteFile(t, filepath.Join(ws, "a", "b", "ptr"), "gitdir: ./realgit\n")
+					mustWriteFile(t, filepath.Join(ws, "a", "b", "escape_ptr"), "gitdir: ../outside-repo/.git\n")
+					mustSymlink(t, filepath.Join("a", "b", "ptr"), filepath.Join(ws, "hop2"))
+					mustSymlink(t, "hop2", filepath.Join(ws, ".git"))
+				},
+				mutate: func(t *testing.T, ws, _ string) {
+					hop2 := filepath.Join(ws, "hop2")
+					if err := os.Remove(hop2); err != nil {
+						t.Fatalf("remove hop2: %v", err)
+					}
+					mustSymlink(t, filepath.Join("a", "b", "escape_ptr"), hop2)
+				},
+			},
+			{
+				name: "intermediate_symlink_dir_in_gitdir_chain",
+				setup: func(t *testing.T, ws string) {
+					setupContainedGitDir(t, ws)
+					mustMkdirAll(t, filepath.Join(ws, "real-dir"))
+					mustWriteFile(t, filepath.Join(ws, "real-dir", "ptr"), "gitdir: ../realgit\n")
+					mustSymlink(t, "real-dir", filepath.Join(ws, "dir-link"))
+					mustWriteFile(t, filepath.Join(ws, ".git"), "gitdir: dir-link/ptr\n")
+				},
+				mutate: func(t *testing.T, ws, outside string) {
+					mustWriteFile(t, filepath.Join(outside, "ptr"), "gitdir: .git\n")
+					dirLink := filepath.Join(ws, "dir-link")
+					if err := os.Remove(dirLink); err != nil {
+						t.Fatalf("remove dir-link: %v", err)
+					}
+					mustSymlink(t, outside, dirLink)
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				globalGitValidation.reset()
+				t.Cleanup(globalGitValidation.reset)
+				advanceCacheClock(t)
+
+				base := t.TempDir()
+				ws := filepath.Join(base, "ws")
+				outside := filepath.Join(base, "outside-repo")
+				mustMkdirAll(t, ws)
+				mustMkdirAll(t, filepath.Join(outside, ".git"))
+				realWS, err := filepath.EvalSymlinks(ws)
+				if err != nil {
+					t.Fatal(err)
+				}
+				realOutside, err := filepath.EvalSymlinks(outside)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				tc.setup(t, realWS)
+
+				s1 := &sandbox{root: realWS, realRoot: realWS, configuredRoot: realWS, ctx: context.Background()}
+				if _, err := s1.getValidatedGitConfigOverrides(realWS); err != nil {
+					t.Fatalf("initial validation failed: %v", err)
+				}
+				_, _, puts, size := globalGitValidation.stats()
+				if puts != 0 || size != 0 {
+					t.Fatalf("expected multi-hop/intermediate symlink chain not cached (puts=0 size=0), got puts=%d size=%d", puts, size)
+				}
+
+				tc.mutate(t, realWS, realOutside)
+
+				s2 := &sandbox{root: realWS, realRoot: realWS, configuredRoot: realWS, ctx: context.Background()}
+				_, err = s2.getValidatedGitConfigOverrides(realWS)
+				if err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+					t.Fatalf("expected escaping gitdir error after mutating intermediate symlink, got: %v", err)
+				}
+			})
+		}
+	})
+}
+

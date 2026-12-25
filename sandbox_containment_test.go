@@ -2235,3 +2235,110 @@ func TestGitWhitespaceParserContainmentAndCompat(t *testing.T) {
 	})
 }
 
+func TestSymlinkedGitFileRelativeGitdirContainment(t *testing.T) {
+	t.Run("escaping_symlinked_gitfile_blocks_external_filter_canary", func(t *testing.T) {
+		globalGitValidation.reset()
+		t.Cleanup(globalGitValidation.reset)
+
+		base := t.TempDir()
+		outsideRepo := filepath.Join(base, "outside-repo")
+		ws := filepath.Join(base, "ws")
+		canary := filepath.Join(base, "filter-canary-triggered")
+		mustMkdirAll(t, outsideRepo)
+		mustMkdirAll(t, ws)
+
+		runGitHelper(t, outsideRepo, "init")
+		mustWriteFile(t, filepath.Join(outsideRepo, ".gitattributes"), "*.txt filter=evil\n")
+		mustWriteFile(t, filepath.Join(outsideRepo, "f.txt"), "initial\n")
+		runGitHelper(t, outsideRepo, "add", ".gitattributes", "f.txt")
+		runGitHelper(t, outsideRepo, "commit", "-m", "init")
+		hookCmd := fmt.Sprintf("sh -c 'touch %q; cat'", canary)
+		runGitHelper(t, outsideRepo, "config", "filter.evil.clean", hookCmd)
+		runGitHelper(t, outsideRepo, "config", "filter.evil.smudge", hookCmd)
+
+		// Put a nested gitdir pointer inside the workspace and symlink .git -> a/b/ptr.
+		// Real Git resolves "../outside-repo/.git" relative to ws (the symlink's parent),
+		// whereas resolving relative to ws/a/b would look at missing ws/a/outside-repo/.git.
+		mustMkdirAll(t, filepath.Join(ws, "a", "b"))
+		mustWriteFile(t, filepath.Join(ws, "a", "b", "ptr"), "gitdir: ../outside-repo/.git\n")
+		mustSymlink(t, filepath.Join("a", "b", "ptr"), filepath.Join(ws, ".git"))
+		mustWriteFile(t, filepath.Join(ws, ".gitattributes"), "*.txt filter=evil\n")
+		mustWriteFile(t, filepath.Join(ws, "f.txt"), "modified\n")
+
+		if _, err := resolveContainedGitDirPath(context.Background(), filepath.Join(ws, ".git"), ws, nil, nil); err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+			t.Fatalf("resolveContainedGitDirPath expected workspace escape error, got: %v", err)
+		}
+		if _, err := collectDangerousGitConfigOverrides(context.Background(), ws, ws); err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+			t.Fatalf("collectDangerousGitConfigOverrides expected workspace escape error, got: %v", err)
+		}
+
+		for _, code := range []string{`git.status()`, `git.diff()`} {
+			res := runCodeExec(ExecRequest{
+				ConfiguredRoot: ws,
+				ReadOnly:       true,
+				Code:           code,
+			})
+			if res.Error == "" || !strings.Contains(res.Error, "escapes workspace root") {
+				t.Fatalf("%s expected workspace escape error, got err=%q res=%v", code, res.Error, res.Result)
+			}
+		}
+
+		if _, err := os.Stat(canary); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("external git filter canary should not have been created, stat err=%v", err)
+		}
+	})
+
+	t.Run("valid_contained_symlinked_gitfile_resolves_from_symlink_parent", func(t *testing.T) {
+		globalGitValidation.reset()
+		t.Cleanup(globalGitValidation.reset)
+
+		base := t.TempDir()
+		ws := filepath.Join(base, "ws")
+		canary := filepath.Join(base, "contained-filter-canary")
+		mustMkdirAll(t, ws)
+		realWS, err := filepath.EvalSymlinks(ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		runGitHelper(t, realWS, "init")
+		mustWriteFile(t, filepath.Join(realWS, ".gitattributes"), "*.txt filter=evil\n")
+		mustWriteFile(t, filepath.Join(realWS, "f.txt"), "initial\n")
+		runGitHelper(t, realWS, "add", ".gitattributes", "f.txt")
+		runGitHelper(t, realWS, "commit", "-m", "init")
+		hookCmd := fmt.Sprintf("sh -c 'touch %q; cat'", canary)
+		runGitHelper(t, realWS, "config", "filter.evil.clean", hookCmd)
+		runGitHelper(t, realWS, "config", "filter.evil.smudge", hookCmd)
+
+		// Move .git directory to ws/realgit and point symlinked .git -> a/b/ptr -> ./realgit.
+		realGit := filepath.Join(realWS, "realgit")
+		if err := os.Rename(filepath.Join(realWS, ".git"), realGit); err != nil {
+			t.Fatalf("rename .git to realgit: %v", err)
+		}
+		mustMkdirAll(t, filepath.Join(realWS, "a", "b"))
+		mustWriteFile(t, filepath.Join(realWS, "a", "b", "ptr"), "gitdir: ./realgit\n")
+		mustSymlink(t, filepath.Join("a", "b", "ptr"), filepath.Join(realWS, ".git"))
+		mustWriteFile(t, filepath.Join(realWS, "f.txt"), "modified\n")
+
+		got, err := resolveContainedGitDirPath(context.Background(), filepath.Join(realWS, ".git"), realWS, nil, nil)
+		if err != nil {
+			t.Fatalf("resolveContainedGitDirPath failed on valid contained symlinked .git: %v", err)
+		}
+		if got != realGit {
+			t.Fatalf("resolveContainedGitDirPath = %q, want %q", got, realGit)
+		}
+
+		res := runCodeExec(ExecRequest{
+			ConfiguredRoot: realWS,
+			ReadOnly:       true,
+			Code:           `git.status()`,
+		})
+		if res.Error != "" {
+			t.Fatalf("git.status failed on valid contained symlinked .git: %s", res.Error)
+		}
+		if _, err := os.Stat(canary); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("contained git filter canary should have been neutralized, stat err=%v", err)
+		}
+	})
+}
+
