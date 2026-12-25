@@ -108,22 +108,19 @@ func parseWalkDirents(dirFD int, dirAbs string, buf []byte, yield func(nameBytes
 }
 
 func streamWalkDirEntries(s *sandbox, dirAbs string, dirBuf []byte, yield func(nameBytes []byte, kind walkEntryKind) bool) {
-	var fd int
+	var (
+		fd  int
+		err error
+	)
 	if s != nil {
-		f, err := s.openDirReadOnly(dirAbs)
-		if err != nil {
-			return
-		}
-		defer func() { _ = f.Close() }()
-		fd = int(f.Fd())
+		fd, err = s.openDirRaw(dirAbs)
 	} else {
-		var err error
 		fd, err = openWalkDirWithEINTR(dirAbs)
-		if err != nil {
-			return
-		}
-		defer func() { _ = syscall.Close(fd) }()
 	}
+	if err != nil {
+		return
+	}
+	defer func() { _ = syscall.Close(fd) }()
 
 	if len(dirBuf) == 0 {
 		dirBuf = make([]byte, walkDirentBufSize)

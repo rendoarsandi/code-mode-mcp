@@ -122,6 +122,18 @@ func openReadOnlyFile(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 }
 
+// OpenDirRawContained opens rootDir via OpenRoot, opens targetAbs as a raw
+// directory file descriptor relative to the root without following symlinks,
+// and closes the root.
+func OpenDirRawContained(rootDir, targetAbs string) (int, error) {
+	root, err := OpenRoot(rootDir)
+	if err != nil {
+		return -1, err
+	}
+	defer func() { _ = root.Close() }()
+	return root.OpenDirRaw(targetAbs)
+}
+
 func openWithEINTR(path string, mode int, perm uint32) (int, error) {
 	for {
 		fd, err := syscall.Open(path, mode, perm)

@@ -477,7 +477,7 @@ func TestRootOpenReadOnlyAndDirFastPathAndFallback(t *testing.T) {
 				}
 			}
 
-			// 2. OpenDirReadOnly on root itself and nested directory.
+			// 2. OpenDirReadOnly, OpenDirRaw, and OpenDirRawContained on root itself and nested directory.
 			for _, dirPath := range []string{realWS, filepath.Join(realWS, "d1", "d2")} {
 				df, err := root.OpenDirReadOnly(dirPath)
 				if err != nil {
@@ -487,6 +487,33 @@ func TestRootOpenReadOnlyAndDirFastPathAndFallback(t *testing.T) {
 				_ = df.Close()
 				if err != nil || len(entries) == 0 {
 					t.Fatalf("OpenDirReadOnly(%q) ReadDir len=%d err=%v", dirPath, len(entries), err)
+				}
+
+				for _, tc := range []struct {
+					name string
+					open func() (int, error)
+				}{
+					{"OpenDirRaw", func() (int, error) { return root.OpenDirRaw(dirPath) }},
+					{"OpenDirRawContained", func() (int, error) { return OpenDirRawContained(realWS, dirPath) }},
+				} {
+					fd, err := tc.open()
+					if err != nil {
+						t.Fatalf("%s(%q): %v", tc.name, dirPath, err)
+					}
+					var st syscall.Stat_t
+					fstatErr := syscall.Fstat(fd, &st)
+					buf := make([]byte, 4096)
+					n, readErr := syscall.ReadDirent(fd, buf)
+					closeErr := syscall.Close(fd)
+					if fstatErr != nil || st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+						t.Fatalf("%s(%q) fstat mode=%#x err=%v, want S_IFDIR", tc.name, dirPath, st.Mode, fstatErr)
+					}
+					if readErr != nil || n <= 0 {
+						t.Fatalf("%s(%q) ReadDirent n=%d err=%v, want >0", tc.name, dirPath, n, readErr)
+					}
+					if closeErr != nil {
+						t.Fatalf("%s(%q) Close: %v", tc.name, dirPath, closeErr)
+					}
 				}
 			}
 
@@ -514,9 +541,42 @@ func TestRootOpenReadOnlyAndDirFastPathAndFallback(t *testing.T) {
 				_ = rf.Close()
 				t.Fatalf("OpenRegularFileRaw(viaDirLink) unexpectedly succeeded")
 			}
+			var dirReadOnlyLinkErr error
 			if df, err := root.OpenDirReadOnly(dirLink); err == nil {
 				_ = df.Close()
 				t.Fatalf("OpenDirReadOnly(dirLink) unexpectedly succeeded")
+			} else {
+				dirReadOnlyLinkErr = err
+			}
+			if fd, err := root.OpenDirRaw(dirLink); err == nil {
+				_ = syscall.Close(fd)
+				t.Fatalf("OpenDirRaw(dirLink) unexpectedly succeeded")
+			} else if (!errors.Is(err, syscall.ELOOP) && !errors.Is(err, syscall.ENOTDIR)) || err.Error() != dirReadOnlyLinkErr.Error() {
+				t.Fatalf("OpenDirRaw(dirLink) err=%q, want ELOOP/ENOTDIR matching OpenDirReadOnly %q", err, dirReadOnlyLinkErr)
+			}
+
+			// Intermediate symlink directory: openat2(RESOLVE_NO_SYMLINKS) returns ELOOP with "refusing to follow symlink".
+			outsideSub := filepath.Join(outsideDir, "sub")
+			if err := os.MkdirAll(outsideSub, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			viaDirLinkSub := filepath.Join(dirLink, "sub")
+			var dirReadOnlyViaLinkErr error
+			if df, err := root.OpenDirReadOnly(viaDirLinkSub); err == nil {
+				_ = df.Close()
+				t.Fatalf("OpenDirReadOnly(viaDirLinkSub) unexpectedly succeeded")
+			} else {
+				dirReadOnlyViaLinkErr = err
+			}
+			if fd, err := root.OpenDirRaw(viaDirLinkSub); err == nil {
+				_ = syscall.Close(fd)
+				t.Fatalf("OpenDirRaw(viaDirLinkSub) unexpectedly succeeded")
+			} else if err.Error() != dirReadOnlyViaLinkErr.Error() {
+				t.Fatalf("OpenDirRaw(viaDirLinkSub) err=%q, want exact match with OpenDirReadOnly %q", err, dirReadOnlyViaLinkErr)
+			} else if !disableOpenat2 && (!errors.Is(err, syscall.ELOOP) || !strings.Contains(err.Error(), "refusing to follow symlink")) {
+				t.Fatalf("OpenDirRaw(viaDirLinkSub) with openat2 err=%q, want ELOOP refusing to follow symlink", err)
+			} else if disableOpenat2 && !errors.Is(err, syscall.ELOOP) && !errors.Is(err, syscall.ENOTDIR) {
+				t.Fatalf("OpenDirRaw(viaDirLinkSub) with fallback err=%q, want ELOOP or ENOTDIR", err)
 			}
 
 			// 5. FIFO rejection without blocking.
@@ -554,6 +614,12 @@ func TestRootOpenReadOnlyAndDirFastPathAndFallback(t *testing.T) {
 				_ = df.Close()
 				t.Fatalf("OpenDirReadOnly(regular file) unexpectedly succeeded")
 			}
+			if fd, err := root.OpenDirRaw(nestedFile); err == nil {
+				_ = syscall.Close(fd)
+				t.Fatalf("OpenDirRaw(regular file) unexpectedly succeeded")
+			} else if !errors.Is(err, syscall.ENOTDIR) {
+				t.Fatalf("OpenDirRaw(regular file) err=%v, want ENOTDIR", err)
+			}
 
 			// 7. Escape path rejected; missing file returns os.ErrNotExist.
 			if f, _, err := root.OpenRegularFileReadOnly(outsideFile); err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
@@ -561,6 +627,19 @@ func TestRootOpenReadOnlyAndDirFastPathAndFallback(t *testing.T) {
 					_ = f.Close()
 				}
 				t.Fatalf("OpenRegularFileReadOnly(outside) err=%v, want escape error", err)
+			}
+			if fd, err := root.OpenDirRaw(outsideDir); err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+				if err == nil {
+					_ = syscall.Close(fd)
+				}
+				t.Fatalf("OpenDirRaw(outsideDir) err=%v, want escape error", err)
+			}
+			var nilRoot *Root
+			if fd, err := nilRoot.OpenDirRaw(realWS); err == nil || fd != -1 {
+				if err == nil {
+					_ = syscall.Close(fd)
+				}
+				t.Fatalf("nilRoot.OpenDirRaw = (%d, %v), want (-1, error)", fd, err)
 			}
 			if f, _, err := root.OpenRegularFileReadOnly(filepath.Join(realWS, "d1", "missing.txt")); !errors.Is(err, os.ErrNotExist) {
 				if f != nil {
@@ -632,6 +711,64 @@ func TestRootOpenReadAndDirFallbackLatchAndErrors(t *testing.T) {
 				t.Fatalf("OpenDirReadOnly after latch: %v", err)
 			}
 			_ = df.Close()
+			dirFD, err := root.OpenDirRaw(filepath.Dir(nested))
+			if err != nil {
+				t.Fatalf("OpenDirRaw after latch: %v", err)
+			}
+			_ = syscall.Close(dirFD)
+			if got := calls.Load(); got != wantCalls {
+				t.Fatalf("openat2Call count after latch = %d, want %d", got, wantCalls)
+			}
+		})
+
+		t.Run("open_dir_raw_latches_on_"+latchErrno.Error(), func(t *testing.T) {
+			prevDisabled := openat2Disabled.Swap(false)
+			prevCall := openat2Call
+			t.Cleanup(func() {
+				openat2Disabled.Store(prevDisabled)
+				openat2Call = prevCall
+			})
+
+			var calls atomic.Int32
+			openat2Call = func(dirfd int, path string, how *openHow) (int, error) {
+				calls.Add(1)
+				return -1, latchErrno
+			}
+
+			realWS, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			subDir := filepath.Join(realWS, "sub")
+			if err := os.MkdirAll(subDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			root, err := OpenRoot(realWS)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+
+			fd, err := root.OpenDirRaw(subDir)
+			if err != nil {
+				t.Fatalf("OpenDirRaw(%v fallback): %v", latchErrno, err)
+			}
+			_ = syscall.Close(fd)
+			if !openat2Disabled.Load() {
+				t.Fatalf("expected openat2Disabled latched true on %v", latchErrno)
+			}
+			wantCalls := int32(1)
+			if latchErrno == syscall.EPERM {
+				wantCalls = 2 // target call + "." probe
+			}
+			if got := calls.Load(); got != wantCalls {
+				t.Fatalf("openat2Call count = %d, want %d", got, wantCalls)
+			}
+			fd2, err := root.OpenDirRaw(realWS)
+			if err != nil {
+				t.Fatalf("OpenDirRaw(root) after latch: %v", err)
+			}
+			_ = syscall.Close(fd2)
 			if got := calls.Load(); got != wantCalls {
 				t.Fatalf("openat2Call count after latch = %d, want %d", got, wantCalls)
 			}
@@ -676,6 +813,11 @@ func TestRootOpenReadAndDirFallbackLatchAndErrors(t *testing.T) {
 		} else {
 			_ = df.Close()
 		}
+		if fd, err := root.OpenDirRaw(filepath.Dir(nested)); err != nil {
+			t.Fatalf("OpenDirRaw(EAGAIN fallback): %v", err)
+		} else {
+			_ = syscall.Close(fd)
+		}
 		if openat2Disabled.Load() {
 			t.Fatalf("EAGAIN must not latch openat2Disabled")
 		}
@@ -691,6 +833,12 @@ func TestRootOpenReadAndDirFallbackLatchAndErrors(t *testing.T) {
 		}
 		if _, err := root.OpenDirReadOnly(filepath.Dir(nested)); !errors.Is(err, syscall.EXDEV) {
 			t.Fatalf("OpenDirReadOnly(EXDEV) err=%v, want EXDEV", err)
+		}
+		if fd, err := root.OpenDirRaw(filepath.Dir(nested)); !errors.Is(err, syscall.EXDEV) || fd != -1 {
+			if err == nil {
+				_ = syscall.Close(fd)
+			}
+			t.Fatalf("OpenDirRaw(EXDEV) = (%d, %v), want (-1, EXDEV)", fd, err)
 		}
 		if openat2Disabled.Load() {
 			t.Fatalf("EXDEV must not latch openat2Disabled")

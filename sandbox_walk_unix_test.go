@@ -3,12 +3,15 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"os"
 	"path/filepath"
 	"runtime"
 	"syscall"
 	"testing"
+
+	"code-mode-mcp/internal/safepath"
 )
 
 func appendSyntheticDirent(buf []byte, ino uint64, dtype uint8, name string) []byte {
@@ -159,5 +162,70 @@ func TestParseWalkDirents_DTUnknownUsesPinnedDirFD(t *testing.T) {
 	}
 	if _, leaked := got["outside.go"]; leaked {
 		t.Fatalf("outside.go unexpectedly resolved through swapped path: %v", got)
+	}
+}
+
+func TestStreamWalkDirEntries_PinnedRootAndEarlyStop(t *testing.T) {
+	base := t.TempDir()
+	wsDir := filepath.Join(base, "ws")
+	outsideDir := filepath.Join(base, "outside")
+	subDir := filepath.Join(wsDir, "sub")
+	mustMkdirAll(t, subDir)
+	mustMkdirAll(t, outsideDir)
+	mustWriteFile(t, filepath.Join(subDir, "a.go"), "package sub\n")
+	mustWriteFile(t, filepath.Join(subDir, "b.go"), "package sub\n")
+	mustWriteFile(t, filepath.Join(outsideDir, "secret.go"), "package outside\n")
+
+	realWS, err := filepath.EvalSymlinks(wsDir)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	realSub := filepath.Join(realWS, "sub")
+	linkDir := filepath.Join(realWS, "escape_dir")
+	mustSymlink(t, outsideDir, linkDir)
+
+	pinned, err := safepath.OpenRoot(realWS)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer pinned.Close()
+
+	sb := &sandbox{
+		ctx:        context.Background(),
+		root:       wsDir,
+		realRoot:   realWS,
+		pinnedRoot: pinned,
+	}
+
+	bufPtr := acquireWalkDirBuf()
+	defer releaseWalkDirBuf(bufPtr)
+
+	got := make(map[string]walkEntryKind)
+	streamWalkDirEntries(sb, realSub, *bufPtr, func(nameBytes []byte, kind walkEntryKind) bool {
+		got[string(nameBytes)] = kind
+		return true
+	})
+	if len(got) != 2 || got["a.go"] != walkEntryRegular || got["b.go"] != walkEntryRegular {
+		t.Fatalf("streamWalkDirEntries(pinned) got=%v, want a.go and b.go", got)
+	}
+
+	// Early stop when yield returns false must halt immediately without leaking FDs.
+	seen := 0
+	streamWalkDirEntries(sb, realSub, *bufPtr, func(_ []byte, _ walkEntryKind) bool {
+		seen++
+		return false
+	})
+	if seen != 1 {
+		t.Fatalf("early stop yielded %d entries, want 1", seen)
+	}
+
+	// Symlink directory must be rejected silently by streamWalkDirEntries.
+	leaked := 0
+	streamWalkDirEntries(sb, linkDir, *bufPtr, func(_ []byte, _ walkEntryKind) bool {
+		leaked++
+		return true
+	})
+	if leaked != 0 {
+		t.Fatalf("streamWalkDirEntries(symlink dir) yielded %d entries, want 0", leaked)
 	}
 }

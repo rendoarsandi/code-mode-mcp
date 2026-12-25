@@ -319,19 +319,39 @@ func (r *Root) OpenRegularFileRaw(targetAbs string) (*RegularFile, error) {
 // O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC, or falls back to step-by-step
 // openParentDirAt with O_DIRECTORY|O_NOFOLLOW.
 func (r *Root) OpenDirReadOnly(targetAbs string) (*os.File, error) {
+	dirFD, cleanTarget, err := r.openDirReadOnlyFD(targetAbs)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(dirFD), cleanTarget), nil
+}
+
+// OpenDirRaw opens targetAbs as a raw directory file descriptor relative to the
+// pinned Root using openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS) with
+// O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC, or falls back to step-by-step
+// openParentDirAt with O_DIRECTORY|O_NOFOLLOW.
+func (r *Root) OpenDirRaw(targetAbs string) (int, error) {
+	dirFD, _, err := r.openDirReadOnlyFD(targetAbs)
+	if err != nil {
+		return -1, err
+	}
+	return dirFD, nil
+}
+
+func (r *Root) openDirReadOnlyFD(targetAbs string) (int, string, error) {
 	if r == nil {
-		return nil, errors.New("safepath: nil root")
+		return -1, "", errors.New("safepath: nil root")
 	}
 	cleanTarget := filepath.Clean(targetAbs)
 	relPath, err := containedDirRelPath(r.path, cleanTarget)
 	if err != nil {
-		return nil, fmt.Errorf("open dir %s: %w", cleanTarget, err)
+		return -1, "", fmt.Errorf("open dir %s: %w", cleanTarget, err)
 	}
 
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if r.fd < 0 {
-		return nil, fmt.Errorf("open dir %s: root directory is closed", cleanTarget)
+		return -1, "", fmt.Errorf("open dir %s: root directory is closed", cleanTarget)
 	}
 
 	const dirFlags = syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
@@ -343,29 +363,29 @@ func (r *Root) OpenDirReadOnly(targetAbs string) (*os.File, error) {
 		}
 		dirFD, openErr := openat2Call(r.fd, relPath, &how)
 		if openErr == nil {
-			return os.NewFile(uintptr(dirFD), cleanTarget), nil
+			return dirFD, cleanTarget, nil
 		}
 		if shouldDisableOpenat2(r.fd, openErr) {
 			openat2Disabled.Store(true)
 		} else if !errors.Is(openErr, syscall.EAGAIN) {
-			return nil, formatDirOpenError(cleanTarget, openErr)
+			return -1, "", formatDirOpenError(cleanTarget, openErr)
 		}
 	}
 
 	if relPath == "." {
 		dirFD, openErr := openatWithEINTR(r.fd, ".", dirFlags, 0)
 		if openErr != nil {
-			return nil, formatDirOpenError(cleanTarget, openErr)
+			return -1, "", formatDirOpenError(cleanTarget, openErr)
 		}
-		return os.NewFile(uintptr(dirFD), cleanTarget), nil
+		return dirFD, cleanTarget, nil
 	}
 
 	dirSegs := strings.Split(relPath, string(filepath.Separator))
 	dirFD, _, _, openErr := openParentDirAt(r.fd, dirSegs, false)
 	if openErr != nil {
-		return nil, formatDirOpenError(cleanTarget, openErr)
+		return -1, "", formatDirOpenError(cleanTarget, openErr)
 	}
-	return os.NewFile(uintptr(dirFD), cleanTarget), nil
+	return dirFD, cleanTarget, nil
 }
 
 // Lstat stats targetAbs relative to the pinned Root without following symlinks
@@ -498,13 +518,6 @@ func (r *Root) openReadOnlyLeafFD(cleanTarget, relPath string) (int, error) {
 func formatReadOpenError(path string, err error) error {
 	if errors.Is(err, syscall.ELOOP) {
 		return fmt.Errorf("read %s: refusing to follow symlink: %w", path, err)
-	}
-	return &os.PathError{Op: "open", Path: path, Err: err}
-}
-
-func formatDirOpenError(path string, err error) error {
-	if errors.Is(err, syscall.ELOOP) {
-		return fmt.Errorf("open dir %s: refusing to follow symlink: %w", path, err)
 	}
 	return &os.PathError{Op: "open", Path: path, Err: err}
 }

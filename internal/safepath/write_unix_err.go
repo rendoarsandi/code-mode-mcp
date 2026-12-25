@@ -5,6 +5,7 @@ package safepath
 import (
 	"errors"
 	"fmt"
+	"os"
 	"syscall"
 )
 
@@ -23,4 +24,11 @@ func mapUnixWriteOpenError(path string, err error) (error, bool) {
 		return fmt.Errorf("write %s: refusing to follow symlink: %w", path, err), true
 	}
 	return nil, false
+}
+
+func formatDirOpenError(path string, err error) error {
+	if errors.Is(err, syscall.ELOOP) {
+		return fmt.Errorf("open dir %s: refusing to follow symlink: %w", path, err)
+	}
+	return &os.PathError{Op: "open", Path: path, Err: err}
 }

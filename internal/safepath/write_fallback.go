@@ -151,22 +151,30 @@ func (r *Root) OpenRegularFileRaw(targetAbs string) (*RegularFile, error) {
 	return OpenRegularFileRaw(cleanTarget)
 }
 
-// OpenDirReadOnly verifies containment and non-symlink directories, then opens
-// targetAbs read-only as a directory.
-func (r *Root) OpenDirReadOnly(targetAbs string) (*os.File, error) {
+func (r *Root) validateDirTarget(targetAbs string) (string, error) {
 	if r == nil {
-		return nil, errors.New("safepath: nil root")
+		return "", errors.New("safepath: nil root")
 	}
 	cleanTarget := filepath.Clean(targetAbs)
 	relPath, err := containedDirRelPath(r.path, cleanTarget)
 	if err != nil {
-		return nil, fmt.Errorf("open dir %s: %w", cleanTarget, err)
+		return "", fmt.Errorf("open dir %s: %w", cleanTarget, err)
 	}
 	if relPath != "." {
 		dirSegs := strings.Split(relPath, string(filepath.Separator))
 		if _, err := walkParentDirs(r.path, cleanTarget, dirSegs, false, "open dir"); err != nil {
-			return nil, err
+			return "", err
 		}
+	}
+	return cleanTarget, nil
+}
+
+// OpenDirReadOnly verifies containment and non-symlink directories, then opens
+// targetAbs read-only as a directory.
+func (r *Root) OpenDirReadOnly(targetAbs string) (*os.File, error) {
+	cleanTarget, err := r.validateDirTarget(targetAbs)
+	if err != nil {
+		return nil, err
 	}
 	return openDirReadOnlyFallback(cleanTarget)
 }
