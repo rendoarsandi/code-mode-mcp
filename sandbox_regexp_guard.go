@@ -43,9 +43,21 @@ func init() {
 	regexp2.SetTimeoutCheckPeriod(10 * time.Millisecond)
 }
 
+type cachedRegExpTarget struct {
+	valid    bool
+	str      string
+	unicode  bool
+	ascii    bool
+	utf16Len int
+	runes    []rune
+	u16      []uint16
+	posMap   []int
+}
+
 type vmRegExpBudget struct {
-	ctx        context.Context
-	timeoutMsg string
+	ctx         context.Context
+	timeoutMsg  string
+	targetCache *cachedRegExpTarget
 }
 
 func setActiveVMRegExpBudget(vm *goja.Runtime, ctx context.Context, timeoutMsg string) {
@@ -54,10 +66,36 @@ func setActiveVMRegExpBudget(vm *goja.Runtime, ctx context.Context, timeoutMsg s
 	}
 	activeVMRegExpBudgetsMu.Lock()
 	activeVMRegExpBudgets[vm] = vmRegExpBudget{
-		ctx:        ctx,
-		timeoutMsg: timeoutMsg,
+		ctx:         ctx,
+		timeoutMsg:  timeoutMsg,
+		targetCache: &cachedRegExpTarget{},
 	}
 	activeVMRegExpBudgetsMu.Unlock()
+}
+
+func checkActiveVMDeadline(vm *goja.Runtime) {
+	b, ok := getActiveVMRegExpBudget(vm)
+	if !ok || b.ctx == nil {
+		return
+	}
+	expired := b.ctx.Err() != nil
+	if !expired {
+		if deadline, hasDeadline := b.ctx.Deadline(); hasDeadline && time.Until(deadline) <= 0 {
+			expired = true
+		}
+	}
+	if !expired {
+		return
+	}
+	msg := b.timeoutMsg
+	if msg == "" {
+		msg = "execution timeout exceeded"
+	}
+	vm.Interrupt(msg)
+	if _, err := vm.RunProgram(interruptTriggerProg); err != nil {
+		panic(err)
+	}
+	panic(vm.NewGoError(context.DeadlineExceeded))
 }
 
 func clearActiveVMRegExpBudget(vm *goja.Runtime) {
@@ -314,6 +352,11 @@ func (g *regExpGuard) ensureRegexp2(key regExpCacheKey, entry *compiledRegExpEnt
 	if key.unicode {
 		opts |= regexp2.Unicode
 	}
+	// Anchor sticky (/y) patterns at startPos with \G so regexp2 never scans
+	// or backtracks past lastIndex.
+	if key.sticky {
+		patternStr = `\G(?:` + patternStr + `)`
+	}
 	rx, err := regexp2.Compile(patternStr, opts)
 	entry.rx2 = rx
 	entry.err = err
@@ -397,21 +440,24 @@ func (g *regExpGuard) execBuiltin(thisObj *goja.Object, targetVal goja.Value) go
 	return g.execWithRegexp2(thisObj, key, rx2, targetStr, targetJSVal, start)
 }
 
-func (g *regExpGuard) execWithRegexp2(thisObj *goja.Object, key regExpCacheKey, rx2 *regexp2.Regexp, targetStr string, targetJSVal goja.Value, start int64) goja.Value {
-	ascii := isASCIIString(targetStr)
-
-	var (
-		utf16Len int
-		runes    []rune
-		u16      []uint16
-		posMap   []int
-	)
-
+func prepareRegExpTarget(cache *cachedRegExpTarget, targetStr string, unicode bool) (ascii bool, utf16Len int, runes []rune, u16 []uint16, posMap []int) {
+	if cache != nil && cache.valid && cache.unicode == unicode && cache.str == targetStr {
+		return cache.ascii, cache.utf16Len, cache.runes, cache.u16, cache.posMap
+	}
+	ascii = isASCIIString(targetStr)
 	if ascii {
 		utf16Len = len(targetStr)
-	} else if !key.unicode {
+		runes = make([]rune, len(targetStr))
+		for i := 0; i < len(targetStr); i++ {
+			runes[i] = rune(targetStr[i])
+		}
+	} else if !unicode {
 		u16 = utf16.Encode([]rune(targetStr))
 		utf16Len = len(u16)
+		runes = make([]rune, len(u16))
+		for i, cu := range u16 {
+			runes[i] = rune(cu)
+		}
 	} else {
 		runes = []rune(targetStr)
 		posMap = make([]int, len(runes)+1)
@@ -427,6 +473,27 @@ func (g *regExpGuard) execWithRegexp2(thisObj *goja.Object, key regExpCacheKey, 
 		posMap[len(runes)] = off
 		utf16Len = off
 	}
+	if cache != nil {
+		*cache = cachedRegExpTarget{
+			valid:    true,
+			str:      targetStr,
+			unicode:  unicode,
+			ascii:    ascii,
+			utf16Len: utf16Len,
+			runes:    runes,
+			u16:      u16,
+			posMap:   posMap,
+		}
+	}
+	return ascii, utf16Len, runes, u16, posMap
+}
+
+func (g *regExpGuard) execWithRegexp2(thisObj *goja.Object, key regExpCacheKey, rx2 *regexp2.Regexp, targetStr string, targetJSVal goja.Value, start int64) goja.Value {
+	var targetCache *cachedRegExpTarget
+	if b, ok := getActiveVMRegExpBudget(g.vm); ok {
+		targetCache = b.targetCache
+	}
+	ascii, utf16Len, runes, u16, posMap := prepareRegExpTarget(targetCache, targetStr, key.unicode)
 
 	if start < 0 || start > int64(utf16Len) {
 		if key.global || key.sticky {
@@ -440,17 +507,7 @@ func (g *regExpGuard) execWithRegexp2(thisObj *goja.Object, key regExpCacheKey, 
 		splitPair bool
 		savedRune rune
 	)
-	if ascii {
-		runes = make([]rune, len(targetStr))
-		for i := 0; i < len(targetStr); i++ {
-			runes[i] = rune(targetStr[i])
-		}
-		startPos = int(start)
-	} else if !key.unicode {
-		runes = make([]rune, len(u16))
-		for i, cu := range u16 {
-			runes[i] = rune(cu)
-		}
+	if ascii || !key.unicode {
 		startPos = int(start)
 	} else {
 		startPos, splitPair = posMapReverseIndex(posMap, int(start))

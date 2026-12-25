@@ -388,6 +388,7 @@ func newConfiguredVM() *goja.Runtime {
 	vm := goja.New()
 	vm.SetFieldNameMapper(goja.TagFieldNameMapper("json", true))
 	installRegExpGuard(vm)
+	installBuiltinAllocLimits(vm, defaultMaxJSAllocBytes)
 	return vm
 }
 
