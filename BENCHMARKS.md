@@ -6,10 +6,10 @@ Every arm runs on a fresh detached git worktree pinned to the exact same commit 
 
 ## 1. Deterministic Offline Accuracy Suite (`./bin/code-mode-bench offline`)
 
-- **Tool Accuracy:** **8/8 PASS** (`avg F1 = 1.000`)
+- **Tool Accuracy:** **10/10 PASS** (`avg F1 = 1.000`)
   - `fs.symbols` (Go AST: 33/33, TS/Py/Rust/Smali: 13/13)
-  - `fs.readFn`, `fs.readFnAt`, `fs.findSymbol`, `fs.callers` (decoy/comment filtering: tp=4, fp=0, fn=0), `fs.grepFn`, and `fs.edit` atomic rollback
-- **Simulated Target Scenarios:** **93.3%** payload token savings (`28,289 -> 1,886` est. tokens) | **83.3%** cumulative multi-turn prompt savings (`101,666 -> 16,990` est. tokens)
+  - `fs.readFn`, `fs.readFnAt`, `fs.findSymbol`, `fs.callers` (decoy/comment filtering: tp=4, fp=0, fn=0), `fs.grepFn`, `fs.edit` atomic rollback, high-fanout (`grepMany>=70`, `callers>=35`, `replaceAll[]`), and envelope compaction (pretty-JSON + `<=10KB` hard cap)
+- **Simulated Target Scenarios:** **91.0%** payload token savings (`30,469 -> 2,731` est. tokens) | **80.7%** cumulative multi-turn prompt savings (`116,477 -> 22,467` est. tokens)
 
 ## 2. Live A/B Results — `gemini-helium-high` (`high`, v3)
 

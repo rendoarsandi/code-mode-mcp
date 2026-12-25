@@ -7,11 +7,15 @@ import (
 	"go/parser"
 	"go/token"
 	"maps"
+	"os"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+
+	"code-mode-mcp/internal/mcpschema"
 )
 
 func execRequestJSONFields(t *testing.T) map[string]reflect.Type {
@@ -164,6 +168,19 @@ func TestExecRequestSchemaParity(t *testing.T) {
 			t.Errorf("code_exec code description missing %q: %s", tok, execCodeDesc)
 		}
 	}
+
+	for toolName, props := range map[string]map[string]any{
+		"code_read": readProps,
+		"code_exec": execProps,
+	} {
+		varsDesc, _ := props["vars"].(map[string]any)["description"].(string)
+		if !strings.Contains(varsDesc, "JSON values") {
+			t.Errorf("%s vars description must mention JSON values, got %q", toolName, varsDesc)
+		}
+		if strings.Contains(strings.ToLower(varsDesc), "raw string") {
+			t.Errorf("%s vars description must not describe vars as raw strings, got %q", toolName, varsDesc)
+		}
+	}
 }
 
 func TestCodeAPIReferenceContract(t *testing.T) {
@@ -214,11 +231,85 @@ func TestCodeAPIReferenceContract(t *testing.T) {
 		".stdout",
 		".stderr",
 		".output",
+		// vars accepts arbitrary JSON values
+		"vars -> JSON value map",
 	}
 
 	for _, tok := range requiredTokens {
 		if !strings.Contains(doc, tok) {
 			t.Errorf("code_api reference missing %q", tok)
+		}
+	}
+	if strings.Contains(strings.ToLower(doc), "raw string") {
+		t.Errorf("code_api reference must not describe vars as raw strings")
+	}
+}
+
+func parsePolicySignatureParams(t *testing.T, docName, content, toolName string) map[string]bool {
+	t.Helper()
+	re := regexp.MustCompile(`Default to ` + "`" + regexp.QuoteMeta(toolName) + `\(\{\s*([^}]+)\s*\}\)` + "`")
+	matches := re.FindStringSubmatch(content)
+	if len(matches) != 2 {
+		t.Fatalf("%s missing Full Code Mode Policy signature for %s", docName, toolName)
+	}
+	params := make(map[string]bool)
+	for _, raw := range strings.Split(matches[1], ",") {
+		tok := strings.TrimSpace(raw)
+		if tok == "" {
+			continue
+		}
+		optional := strings.HasSuffix(tok, "?")
+		name := strings.TrimSuffix(tok, "?")
+		if name == "" {
+			t.Fatalf("%s %s policy signature has malformed parameter %q", docName, toolName, tok)
+		}
+		if _, dup := params[name]; dup {
+			t.Errorf("%s %s policy signature lists duplicate parameter %q", docName, toolName, name)
+		}
+		params[name] = optional
+	}
+	return params
+}
+
+func TestPolicySignaturesMatchSchemasContract(t *testing.T) {
+	schemas := map[string]map[string]any{
+		"code_read": mcpschema.CodeReadInputSchema(),
+		"code_exec": mcpschema.CodeExecInputSchema(),
+	}
+
+	for _, docName := range []string{"README.md", "AGENTS.md"} {
+		raw, err := os.ReadFile(docName)
+		if err != nil {
+			t.Fatalf("read %s: %v", docName, err)
+		}
+		content := string(raw)
+
+		for toolName, schema := range schemas {
+			props, _ := schema["properties"].(map[string]any)
+			requiredSet := make(map[string]bool)
+			if reqs, ok := schema["required"].([]string); ok {
+				for _, r := range reqs {
+					requiredSet[r] = true
+				}
+			}
+
+			params := parsePolicySignatureParams(t, docName, content, toolName)
+			for prop := range props {
+				optional, ok := params[prop]
+				if !ok {
+					t.Errorf("%s %s policy signature is missing schema property %q", docName, toolName, prop)
+					continue
+				}
+				wantOptional := !requiredSet[prop]
+				if optional != wantOptional {
+					t.Errorf("%s %s policy signature parameter %q optional=%v, want %v", docName, toolName, prop, optional, wantOptional)
+				}
+			}
+			for param := range params {
+				if _, ok := props[param]; !ok {
+					t.Errorf("%s %s policy signature advertises unknown property %q not in schema", docName, toolName, param)
+				}
+			}
 		}
 	}
 }
