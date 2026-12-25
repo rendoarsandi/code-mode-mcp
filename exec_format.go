@@ -33,13 +33,7 @@ func decimalLen(n int) int {
 }
 
 func marshalCompactNoEscape(v any) string {
-	var sb strings.Builder
-	enc := json.NewEncoder(&sb)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return fmt.Sprintf("[unserializable %T]", v)
-	}
-	return strings.TrimRight(sb.String(), "\n")
+	return marshalCompactNoEscapeDirect(v)
 }
 
 func formatOutputContinuationHintSuffix(res ExecResult) string {

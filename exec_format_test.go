@@ -3,8 +3,10 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -1834,3 +1836,214 @@ const g = fs.grep("Foo", "*.go");
 		t.Fatalf("expected direct fs.grep return to export 2-item slice, got %#v", directRes.Result)
 	}
 }
+
+func refMarshalCompactNoEscape(v any) string {
+	var sb strings.Builder
+	enc := json.NewEncoder(&sb)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return fmt.Sprintf("[unserializable %T]", v)
+	}
+	return strings.TrimRight(sb.String(), "\n")
+}
+
+type testCustomMarshaler struct {
+	Tag string
+}
+
+func (c testCustomMarshaler) MarshalJSON() ([]byte, error) {
+	return []byte(`{"custom":"` + c.Tag + `"}`), nil
+}
+
+func TestMarshalCompactNoEscapeDifferentialParity(t *testing.T) {
+	// Build a string containing every ASCII control byte 0x00..0x1f plus 0x7f.
+	var ctrlBuf strings.Builder
+	for b := range 0x20 {
+		ctrlBuf.WriteByte(byte(b))
+	}
+	ctrlBuf.WriteByte(0x7f)
+
+	sharedLeaf := map[string]any{"v": 42, "tag": "shared"}
+	sharedSlice := []any{"x", 1, true}
+
+	type fallbackStruct struct {
+		A int    `json:"a"`
+		B string `json:"b"`
+	}
+
+	var nilAnySlice []any
+	var nilMapSlice []map[string]any
+	var nilStrSlice []string
+	var nilMap map[string]any
+
+	cases := []struct {
+		name string
+		val  any
+	}{
+		{name: "nil", val: nil},
+		{name: "bool_true", val: true},
+		{name: "bool_false", val: false},
+		{name: "int_zero", val: 0},
+		{name: "int_neg", val: -42},
+		{name: "int64_max", val: int64(math.MaxInt64)},
+		{name: "int64_min", val: int64(math.MinInt64)},
+		{name: "uint64_max", val: uint64(math.MaxUint64)},
+		{name: "int32", val: int32(-123456)},
+		{name: "uint32", val: uint32(123456)},
+		{name: "float64_zero", val: 0.0},
+		{name: "float64_neg_zero", val: math.Copysign(0, -1)},
+		{name: "float64_normal", val: 3.141592653589793},
+		{name: "float64_small_e_minus_9", val: 1e-9},
+		{name: "float64_small_e_minus_7", val: 1.25e-7},
+		{name: "float64_boundary_e_minus_6", val: 1e-6},
+		{name: "float64_large_e20", val: 1e20},
+		{name: "float64_boundary_e21", val: 1e21},
+		{name: "float64_large_neg", val: -9.87654321e25},
+		{name: "float32_small", val: float32(1e-7)},
+		{name: "float32_normal", val: float32(1.5)},
+		{name: "float64_nan", val: math.NaN()},
+		{name: "float64_pos_inf", val: math.Inf(1)},
+		{name: "float64_neg_inf", val: math.Inf(-1)},
+		{name: "float32_nan", val: float32(math.NaN())},
+		{name: "string_empty", val: ""},
+		{name: "string_quotes_backslashes", val: `say "hi" \ path\to\file`},
+		{name: "string_control_bytes", val: ctrlBuf.String()},
+		{name: "string_html_chars", val: `<script>a & b > c</script>`},
+		{name: "string_line_separators", val: "before\u2028middle\u2029after"},
+		{name: "string_invalid_utf8", val: "ok\xff\xfe\x80end"},
+		{name: "string_multibyte_utf8", val: "héllo 🚀 日本語"},
+		{name: "nil_any_slice", val: nilAnySlice},
+		{name: "empty_any_slice", val: []any{}},
+		{name: "nil_map_slice", val: nilMapSlice},
+		{name: "empty_map_slice", val: []map[string]any{}},
+		{name: "nil_str_slice", val: nilStrSlice},
+		{name: "empty_str_slice", val: []string{}},
+		{name: "str_slice", val: []string{"a<b", "c\nd", "\u2028"}},
+		{name: "nil_map", val: nilMap},
+		{name: "empty_map", val: map[string]any{}},
+		{
+			name: "nested_unsorted_map_and_slices",
+			val: map[string]any{
+				"z":      1,
+				"a":      []any{nil, true, false, -0.0, "a\"b\\c\n\t<>&\u2028\u2029\xff", map[string]any{"k2": 2, "k1": 1}},
+				"m":      []map[string]any{{"b": 2, "a": 1}, nil, {}},
+				"shared": []any{sharedLeaf, sharedLeaf, sharedSlice, sharedSlice},
+				"many": map[string]any{
+					"k19": 19, "k02": 2, "k15": 15, "k01": 1, "k18": 18, "k03": 3,
+					"k17": 17, "k04": 4, "k16": 16, "k05": 5, "k14": 14, "k06": 6,
+					"k13": 13, "k07": 7, "k12": 12, "k08": 8, "k11": 11, "k09": 9,
+					"k10": 10, "k00": 0,
+				},
+			},
+		},
+		{name: "nested_nan_in_map", val: map[string]any{"ok": 1, "bad": math.NaN()}},
+		{name: "nested_inf_in_slice", val: []any{1, math.Inf(-1)}},
+		{name: "fallback_struct", val: fallbackStruct{A: 7, B: "<hi>"}},
+		{name: "fallback_time", val: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)},
+		{name: "fallback_custom_marshaler", val: map[string]any{"c": testCustomMarshaler{Tag: "ok"}}},
+		{name: "fallback_unserializable_chan", val: make(chan int)},
+		{name: "fallback_nested_chan", val: map[string]any{"ch": make(chan int)}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := marshalCompactNoEscape(tc.val)
+			want := refMarshalCompactNoEscape(tc.val)
+			if got != want {
+				t.Fatalf("parity mismatch for %s:\n got: %q\nwant: %q", tc.name, got, want)
+			}
+		})
+	}
+}
+
+func TestMarshalCompactNoEscapeCyclesAndPointers(t *testing.T) {
+	// Verify unsafe pointer extraction matches reflect.Value.Pointer() on this Go toolchain.
+	m := map[string]any{"a": 1}
+	gotMapPtr := *(*uintptr)(unsafe.Pointer(&m))
+	if wantMapPtr := reflect.ValueOf(m).Pointer(); gotMapPtr != wantMapPtr {
+		t.Fatalf("map pointer mismatch: got %#x, want %#x", gotMapPtr, wantMapPtr)
+	}
+	s := []any{1}
+	gotSlicePtr := uintptr(unsafe.Pointer(unsafe.SliceData(s)))
+	if wantSlicePtr := reflect.ValueOf(s).Pointer(); gotSlicePtr != wantSlicePtr {
+		t.Fatalf("slice pointer mismatch: got %#x, want %#x", gotSlicePtr, wantSlicePtr)
+	}
+
+	// Direct map cycle.
+	cm := map[string]any{}
+	cm["self"] = cm
+	if got := marshalCompactNoEscape(cm); got != "[unserializable map[string]interface {}]" {
+		t.Fatalf("cyclic map: got %q", got)
+	}
+
+	// Direct slice cycle.
+	cs := make([]any, 1)
+	cs[0] = cs
+	if got := marshalCompactNoEscape(cs); got != "[unserializable []interface {}]" {
+		t.Fatalf("cyclic slice: got %q", got)
+	}
+
+	// Indirect map -> slice -> map cycle.
+	im := map[string]any{}
+	is := []any{im}
+	im["list"] = is
+	if got := marshalCompactNoEscape(im); got != "[unserializable map[string]interface {}]" {
+		t.Fatalf("indirect map cycle: got %q", got)
+	}
+	if got := marshalCompactNoEscape(is); got != "[unserializable []interface {}]" {
+		t.Fatalf("indirect slice cycle: got %q", got)
+	}
+}
+
+func TestMarshalCompactNoEscapeBoundedAndPoolCap(t *testing.T) {
+	obj := map[string]any{"a": 1, "b": "hello", "c": []any{1, 2, 3}}
+	full := marshalCompactNoEscape(obj)
+
+	if got, ok := marshalCompactNoEscapeBounded(obj, len(full)); !ok || got != full {
+		t.Fatalf("exact budget: got (%q, %v), want (%q, true)", got, ok, full)
+	}
+	if got, ok := marshalCompactNoEscapeBounded(obj, len(full)-1); ok || got != "" {
+		t.Fatalf("budget len-1: got (%q, %v), want (\"\", false)", got, ok)
+	}
+	if got, ok := marshalCompactNoEscapeBounded(obj, 0); ok || got != "" {
+		t.Fatalf("budget 0: got (%q, %v), want (\"\", false)", got, ok)
+	}
+	if got, ok := marshalCompactNoEscapeBounded(math.NaN(), 100); !ok || got != "[unserializable float64]" {
+		t.Fatalf("bounded unserializable: got (%q, %v)", got, ok)
+	}
+	if got, ok := marshalCompactNoEscapeBounded(math.NaN(), 5); ok || got != "" {
+		t.Fatalf("bounded unserializable tight budget: got (%q, %v)", got, ok)
+	}
+
+	// Verify pool discards buffers larger than compactJSONPoolMaxBufCap.
+	e := getCompactJSONEncoder(0)
+	e.buf.Grow(compactJSONPoolMaxBufCap + 4096)
+	if e.buf.Cap() <= compactJSONPoolMaxBufCap {
+		t.Fatalf("expected buffer cap > %d, got %d", compactJSONPoolMaxBufCap, e.buf.Cap())
+	}
+	putCompactJSONEncoder(e)
+	e2 := getCompactJSONEncoder(0)
+	defer putCompactJSONEncoder(e2)
+	if e2.buf.Cap() > compactJSONPoolMaxBufCap {
+		t.Fatalf("expected oversized buffer to be discarded from pool, got cap=%d", e2.buf.Cap())
+	}
+}
+
+func TestCompactJSONAnySliceFastPath(t *testing.T) {
+	items := make([]any, 200)
+	for i := range items {
+		items[i] = map[string]any{"id": i, "name": fmt.Sprintf("item_%03d", i)}
+	}
+	out := compactJSONValueToBudget(items, 400, 0)
+	if len(out) > 400 {
+		t.Fatalf("compacted []any exceeded budget: len=%d > 400", len(out))
+	}
+	var parsed []any
+	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+		t.Fatalf("compacted []any must be valid JSON: %v\nout=%s", err, out)
+	}
+	if len(parsed) < 3 {
+		t.Fatalf("expected head, marker, and tail elements, got %d items: %s", len(parsed), out)
+	}
+}
+

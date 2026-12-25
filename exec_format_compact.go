@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -54,11 +55,16 @@ func compactInlineObjectDepth(m map[string]any, budget, depth int) (string, bool
 	entries := make([]fieldEntry, len(keys))
 	for i, k := range keys {
 		v := m[k]
-		if s, ok := v.(string); ok && len(s) > availVals {
-			entries[i] = fieldEntry{idx: i, naturalSize: len(s) + 2}
+		minSize := estimateMinJSONSize(v)
+		if minSize > availVals {
+			entries[i] = fieldEntry{idx: i, naturalSize: minSize}
 			continue
 		}
-		enc := marshalCompactNoEscape(v)
+		enc, ok := marshalCompactNoEscapeBounded(v, availVals)
+		if !ok {
+			entries[i] = fieldEntry{idx: i, naturalSize: max(minSize, availVals+1)}
+			continue
+		}
 		entries[i] = fieldEntry{
 			idx:         i,
 			naturalSize: len(enc),
@@ -143,6 +149,10 @@ func compactJSONValueToBudget(v any, limit, depth int) string {
 			return summary
 		}
 		return `"..."`
+	case []any:
+		return compactJSONAnySliceToBudget(x, limit, depth)
+	case []map[string]any:
+		return compactJSONMapSliceToBudget(x, limit, depth)
 	}
 	rv := reflect.ValueOf(v)
 	if rv.IsValid() && rv.Kind() == reflect.Slice {
@@ -199,14 +209,47 @@ func compactJSONStringToBudget(s string, limit int) string {
 	return `"..."`
 }
 
+func compactJSONAnySliceToBudget(s []any, limit, depth int) string {
+	return compactJSONSliceWithEncoder(len(s), limit, depth,
+		func(e *compactJSONEncoder, idx int) error {
+			return e.encodeValue(s[idx])
+		},
+		func(idx int) any {
+			return s[idx]
+		},
+	)
+}
+
+func compactJSONMapSliceToBudget(s []map[string]any, limit, depth int) string {
+	return compactJSONSliceWithEncoder(len(s), limit, depth,
+		func(e *compactJSONEncoder, idx int) error {
+			return e.encodeMap(s[idx])
+		},
+		func(idx int) any {
+			return s[idx]
+		},
+	)
+}
+
 func compactJSONSliceToBudget(rv reflect.Value, limit, depth int) string {
-	n := rv.Len()
+	return compactJSONSliceWithEncoder(rv.Len(), limit, depth,
+		func(e *compactJSONEncoder, idx int) error {
+			return e.encodeValue(rv.Index(idx).Interface())
+		},
+		func(idx int) any {
+			return rv.Index(idx).Interface()
+		},
+	)
+}
+
+func compactJSONSliceWithEncoder(n, limit, depth int, encodeElem func(*compactJSONEncoder, int) error, getElem func(int) any) string {
 	if n == 0 {
 		return "[]"
 	}
-	markerWorst := marshalCompactNoEscape(fmt.Sprintf("... (+%d more items)", n))
+	// Exact length of `"... (+<n> more items)"`
+	markerWorstLen := len(`"... (+ more items)"`) + decimalLen(n)
 	// Need at least "[" + marker + "]"
-	if limit < len(markerWorst)+2 {
+	if limit < markerWorstLen+2 {
 		summary := marshalCompactNoEscape(fmt.Sprintf("[%d items]", n))
 		if len(summary) <= limit {
 			return summary
@@ -214,7 +257,7 @@ func compactJSONSliceToBudget(rv reflect.Value, limit, depth int) string {
 		return `"..."`
 	}
 
-	avail := limit - 2 - len(markerWorst) - 2 // brackets + marker + up to 2 commas
+	avail := limit - 2 - markerWorstLen - 2 // brackets + marker + up to 2 commas
 	if avail <= 0 {
 		return "[" + marshalCompactNoEscape(fmt.Sprintf("... (+%d items)", n)) + "]"
 	}
@@ -224,71 +267,132 @@ func compactJSONSliceToBudget(rv reflect.Value, limit, depth int) string {
 		headBudget = (avail * 7) / 10
 	}
 
-	head := make([]string, 0, min(n, 32))
+	type byteRange struct {
+		start int
+		end   int
+	}
+
+	e := getCompactJSONEncoder(0)
+	defer putCompactJSONEncoder(e)
+
+	headBuf := make([]byte, 0, min(headBudget, 2048))
+	headRanges := make([]byteRange, 0, min(n, 32))
 	headUsed := 0
 	for i := range n {
-		elemVal := rv.Index(i).Interface()
-		elem := marshalCompactNoEscape(elemVal)
 		sep := 0
-		if len(head) > 0 {
+		if len(headRanges) > 0 {
 			sep = 1
 		}
-		if len(head) == 0 && len(elem) > headBudget && depth < maxCompactObjectDepth {
-			elem = compactJSONValueToBudget(elemVal, headBudget, depth+1)
-		}
-		if headUsed+sep+len(elem) > headBudget {
+		elemBudget := headBudget - headUsed - sep
+		if elemBudget <= 0 {
 			break
 		}
-		head = append(head, elem)
-		headUsed += sep + len(elem)
+		e.buf.Reset()
+		e.kvs = e.kvs[:0]
+		e.active = e.active[:0]
+		e.limit = elemBudget
+		err := encodeElem(e, i)
+		if err == nil && e.buf.Len() <= elemBudget {
+			start := len(headBuf)
+			headBuf = append(headBuf, e.buf.Bytes()...)
+			headRanges = append(headRanges, byteRange{start: start, end: len(headBuf)})
+			headUsed += sep + (len(headBuf) - start)
+			continue
+		}
+		if err != nil && !errors.Is(err, errCompactJSONBudgetExceeded) {
+			msg := fmt.Sprintf("[unserializable %T]", getElem(i))
+			if len(msg) > elemBudget {
+				break
+			}
+			start := len(headBuf)
+			headBuf = append(headBuf, msg...)
+			headRanges = append(headRanges, byteRange{start: start, end: len(headBuf)})
+			headUsed += sep + len(msg)
+			continue
+		}
+		if len(headRanges) == 0 && depth < maxCompactObjectDepth {
+			comp := compactJSONValueToBudget(getElem(i), headBudget, depth+1)
+			if len(comp) <= headBudget {
+				start := len(headBuf)
+				headBuf = append(headBuf, comp...)
+				headRanges = append(headRanges, byteRange{start: start, end: len(headBuf)})
+				headUsed += len(comp)
+				continue
+			}
+		}
+		break
 	}
 
 	tailBudget := avail - headUsed
-	tail := make([]string, 0, min(n-len(head), 16))
+	tailBuf := make([]byte, 0, min(max(tailBudget, 0), 1024))
+	tailRanges := make([]byteRange, 0, min(n-len(headRanges), 16))
 	tailUsed := 0
-	if tailBudget > 0 && len(head) < n {
-		for j := n - 1; j >= len(head); j-- {
-			elemVal := rv.Index(j).Interface()
-			elem := marshalCompactNoEscape(elemVal)
+	if tailBudget > 0 && len(headRanges) < n {
+		for j := n - 1; j >= len(headRanges); j-- {
 			sep := 0
-			if len(tail) > 0 {
+			if len(tailRanges) > 0 {
 				sep = 1
 			}
-			if tailUsed+sep+len(elem) > tailBudget {
+			elemBudget := tailBudget - tailUsed - sep
+			if elemBudget <= 0 {
 				break
 			}
-			tail = append(tail, elem)
-			tailUsed += sep + len(elem)
+			e.buf.Reset()
+			e.kvs = e.kvs[:0]
+			e.active = e.active[:0]
+			e.limit = elemBudget
+			err := encodeElem(e, j)
+			if err == nil && e.buf.Len() <= elemBudget {
+				start := len(tailBuf)
+				tailBuf = append(tailBuf, e.buf.Bytes()...)
+				tailRanges = append(tailRanges, byteRange{start: start, end: len(tailBuf)})
+				tailUsed += sep + (len(tailBuf) - start)
+				continue
+			}
+			if err != nil && !errors.Is(err, errCompactJSONBudgetExceeded) {
+				msg := fmt.Sprintf("[unserializable %T]", getElem(j))
+				if len(msg) > elemBudget {
+					break
+				}
+				start := len(tailBuf)
+				tailBuf = append(tailBuf, msg...)
+				tailRanges = append(tailRanges, byteRange{start: start, end: len(tailBuf)})
+				tailUsed += sep + len(msg)
+				continue
+			}
+			break
 		}
-		slices.Reverse(tail)
+		slices.Reverse(tailRanges)
 	}
 
 	assemble := func() string {
-		omitted := n - len(head) - len(tail)
+		omitted := n - len(headRanges) - len(tailRanges)
 		var b strings.Builder
-		b.Grow(min(limit, headUsed+tailUsed+len(markerWorst)+8))
+		b.Grow(min(limit, headUsed+tailUsed+markerWorstLen+8))
 		b.WriteByte('[')
 		first := true
-		for _, item := range head {
+		for _, r := range headRanges {
 			if !first {
 				b.WriteByte(',')
 			}
 			first = false
-			b.WriteString(item)
+			b.Write(headBuf[r.start:r.end])
 		}
 		if omitted > 0 {
 			if !first {
 				b.WriteByte(',')
 			}
 			first = false
-			b.WriteString(marshalCompactNoEscape(fmt.Sprintf("... (+%d more items)", omitted)))
+			b.WriteString(`"... (+`)
+			appendInt(&b, int64(omitted))
+			b.WriteString(` more items)"`)
 		}
-		for _, item := range tail {
+		for _, r := range tailRanges {
 			if !first {
 				b.WriteByte(',')
 			}
 			first = false
-			b.WriteString(item)
+			b.Write(tailBuf[r.start:r.end])
 		}
 		b.WriteByte(']')
 		return b.String()
@@ -296,10 +400,10 @@ func compactJSONSliceToBudget(rv reflect.Value, limit, depth int) string {
 
 	out := assemble()
 	for len(out) > limit {
-		if len(tail) > 0 {
-			tail = tail[1:]
-		} else if len(head) > 0 {
-			head = head[:len(head)-1]
+		if len(tailRanges) > 0 {
+			tailRanges = tailRanges[1:]
+		} else if len(headRanges) > 0 {
+			headRanges = headRanges[:len(headRanges)-1]
 		} else {
 			return "[" + marshalCompactNoEscape(fmt.Sprintf("... (+%d items)", n)) + "]"
 		}
@@ -397,6 +501,7 @@ func compactMultilineMapForBudget(m map[string]any, budget int) (string, bool) {
 		isMultiline bool
 		rawStr      string
 		fullText    string
+		hasFull     bool
 		naturalSize int
 	}
 	entries := make([]secEntry, len(keys))
@@ -406,16 +511,58 @@ func compactMultilineMapForBudget(m map[string]any, budget int) (string, bool) {
 		return "", false
 	}
 	for i, k := range keys {
-		fullText, isML := formatMultilineMapEntry(k, m[k])
-		raw := ""
-		if isML {
-			raw, _ = m[k].(string)
+		v := m[k]
+		if s, ok := v.(string); ok && strings.ContainsRune(s, '\n') {
+			trimmed := strings.TrimRight(s, "\n")
+			natSize := len(k) + len(trimmed) + 9 // "=== " + k + " ===\n" + trimmed
+			if natSize > avail {
+				entries[i] = secEntry{
+					idx:         i,
+					isMultiline: true,
+					rawStr:      s,
+					naturalSize: natSize,
+				}
+				continue
+			}
+			var b strings.Builder
+			b.Grow(natSize)
+			b.WriteString("=== ")
+			b.WriteString(k)
+			b.WriteString(" ===\n")
+			b.WriteString(trimmed)
+			entries[i] = secEntry{
+				idx:         i,
+				isMultiline: true,
+				rawStr:      s,
+				fullText:    b.String(),
+				hasFull:     true,
+				naturalSize: natSize,
+			}
+			continue
 		}
+		prefixLen := len(k) + 2 // k + ": "
+		valAvail := avail - prefixLen
+		minSize := estimateMinJSONSize(v)
+		if valAvail <= 0 || minSize > valAvail {
+			entries[i] = secEntry{
+				idx:         i,
+				naturalSize: max(prefixLen+minSize, avail+1),
+			}
+			continue
+		}
+		enc, ok := marshalCompactNoEscapeBounded(v, valAvail)
+		if !ok {
+			entries[i] = secEntry{
+				idx:         i,
+				naturalSize: max(prefixLen+minSize, avail+1),
+			}
+			continue
+		}
+		fullText := k + ": " + enc
 		entries[i] = secEntry{
 			idx:         i,
-			isMultiline: isML,
-			rawStr:      raw,
 			fullText:    fullText,
+			hasFull:     true,
 			naturalSize: len(fullText),
 		}
 	}
@@ -437,7 +584,7 @@ func compactMultilineMapForBudget(m map[string]any, budget int) (string, bool) {
 	oversized := make([]int, 0, len(keys))
 	for _, idx := range order {
 		fairShare := rem / left
-		if entries[idx].naturalSize <= fairShare {
+		if entries[idx].hasFull && entries[idx].naturalSize <= fairShare {
 			rendered[idx] = entries[idx].fullText
 			rem -= entries[idx].naturalSize
 			left--
