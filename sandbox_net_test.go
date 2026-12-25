@@ -924,6 +924,48 @@ JSON.stringify({
 	}
 }
 
+func TestNetFetchJSONProtoOwnProperty(t *testing.T) {
+	dir := t.TempDir()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"__proto__":{"injected":123},"ok":true}`))
+	}))
+	defer srv.Close()
+
+	srvURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse server URL: %v", err)
+	}
+	prev := setGlobalNetPolicy(&netPolicy{
+		Enabled:             true,
+		AllowHosts:          []string{srvURL.Hostname()},
+		allowPrivateForTest: true,
+	})
+	defer setGlobalNetPolicy(prev)
+
+	res := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: fmt.Sprintf(`
+var obj = net.fetch(%q).json();
+JSON.stringify({
+  sameProto: Object.getPrototypeOf(obj) === Object.prototype,
+  ownProto: Object.prototype.hasOwnProperty.call(obj, "__proto__"),
+  injectedUndef: obj.injected === undefined,
+  nestedInjected: obj["__proto__"].injected,
+  ok: obj.ok
+});
+`, srv.URL),
+	})
+	if res.Error != "" {
+		t.Fatalf("net.fetch().json() __proto__ test failed: %s", res.Error)
+	}
+	want := `{"sameProto":true,"ownProto":true,"injectedUndef":true,"nestedInjected":123,"ok":true}`
+	if res.Result != want {
+		t.Fatalf("got %#v, want %s", res.Result, want)
+	}
+}
+
 func BenchmarkBuildSafeHTTPClientLoopbackHTTPS20(b *testing.B) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"ok":true}`))

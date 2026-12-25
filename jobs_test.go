@@ -1497,6 +1497,32 @@ JSON.stringify({
 	}
 }
 
+func TestShellResultJSONProtoOwnProperty(t *testing.T) {
+	dir := t.TempDir()
+	allowShell := true
+	res := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		AllowShell: &allowShell,
+		Code: `
+var obj = sh.run('printf \'{"__proto__":{"injected":123},"ok":true}\'').json();
+JSON.stringify({
+  sameProto: Object.getPrototypeOf(obj) === Object.prototype,
+  ownProto: Object.prototype.hasOwnProperty.call(obj, "__proto__"),
+  injectedUndef: obj.injected === undefined,
+  nestedInjected: obj["__proto__"].injected,
+  ok: obj.ok
+});
+`,
+	})
+	if res.Error != "" {
+		t.Fatalf("shell result .json() __proto__ test failed: %s", res.Error)
+	}
+	want := `{"sameProto":true,"ownProto":true,"injectedUndef":true,"nestedInjected":123,"ok":true}`
+	if res.Result != want {
+		t.Fatalf("got %#v, want %s", res.Result, want)
+	}
+}
+
 func TestShCheckNonEnumerableStreams(t *testing.T) {
 	dir := t.TempDir()
 	allowShell := true
