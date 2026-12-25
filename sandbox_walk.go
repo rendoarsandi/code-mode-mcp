@@ -436,6 +436,7 @@ func walkFiltered[T any](
 	pattern string,
 	maxFiles int,
 	ignore []string,
+	maxDepth int,
 	allowView func(relView string) bool,
 	allow func(rel string) bool,
 	needAbs bool,
@@ -478,6 +479,10 @@ func walkFiltered[T any](
 	if absRelStart > 0 && realRoot[absRelStart-1] != filepath.Separator {
 		absRelStart++
 	}
+	effectiveDepth := includeGlob.maxDepth
+	if maxDepth > 0 && (effectiveDepth <= 0 || maxDepth < effectiveDepth) {
+		effectiveDepth = maxDepth
+	}
 	state := walkEntriesState[T]{
 		s:           s,
 		ctx:         s.ctx,
@@ -488,7 +493,7 @@ func walkFiltered[T any](
 		makeItem:    makeItem,
 		needAbs:     needAbs,
 		hasDirPrune: ignoreGlobs.hasDirPruning(),
-		maxDepth:    includeGlob.maxDepth,
+		maxDepth:    effectiveDepth,
 		absRelStart: absRelStart,
 		maxFiles:    maxFiles,
 	}
@@ -557,6 +562,7 @@ func (s *sandbox) walkEntriesFiltered(pattern string, maxFiles int, ignore []str
 		pattern,
 		maxFiles,
 		ignore,
+		0,
 		nil,
 		allow,
 		true,
@@ -580,6 +586,7 @@ func (s *sandbox) walkEntriesFilteredView(pattern string, maxFiles int, ignore [
 		pattern,
 		maxFiles,
 		ignore,
+		0,
 		allowView,
 		nil,
 		true,
@@ -595,11 +602,16 @@ func (s *sandbox) walkEntriesFilteredView(pattern string, maxFiles int, ignore [
 }
 
 func (s *sandbox) walkFiles(pattern string, maxFiles int, ignore []string) ([]string, bool, error) {
+	return s.walkFilesWithDepth(pattern, maxFiles, ignore, 0)
+}
+
+func (s *sandbox) walkFilesWithDepth(pattern string, maxFiles int, ignore []string, maxDepth int) ([]string, bool, error) {
 	return walkFiltered(
 		s,
 		pattern,
 		maxFiles,
 		ignore,
+		maxDepth,
 		nil,
 		nil,
 		false,

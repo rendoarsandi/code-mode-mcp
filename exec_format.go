@@ -85,12 +85,11 @@ const (
 func stdoutTruncationNoticeMaxLen(totalBytes int, maxOutClamped bool, sessionID, resolvedCwd string) int {
 	// Matches writeExecTruncationNotice with outputId of length 36 ("out_" + 32 hex chars) and worst-case digit counts.
 	const (
-		outputIDLen       = 36
 		quotedOutputIDLen = 38 // "out_<32 hex>"
-		staticLen         = len("[truncated: showed / bytes ( dropped) | outputId= nextOffset= — call code_read({ outputId: , outputOffset:  to continue; next time split >8KB full reads into parallel code_read calls in one turn]\n")
+		staticLen         = len("[truncated: showed / bytes ( dropped) | next: code_read({ outputId: , outputOffset: ]\n")
 	)
 	digits := decimalLen(max(totalBytes, 0))
-	n := staticLen + digits*5 + outputIDLen + quotedOutputIDLen
+	n := staticLen + digits*4 + quotedOutputIDLen
 	if maxOutClamped {
 		n += len(" | maxOutputBytes capped at ") + decimalLen(maxOutByteLimit)
 	}
@@ -192,11 +191,11 @@ func errorTruncationFooterMaxLen(outputID string, origLen int, hintSuffix string
 	if outputID == "" {
 		return len("[error truncated: showed / bytes]\n") + decimalLen(origLen)*2
 	}
-	const staticLen = len("[error truncated: showed / bytes ( dropped) | outputId= nextOffset= — call code_read({ outputId: , outputOffset:  to read full error]\n")
+	const staticLen = len("[error truncated: showed / bytes ( dropped) | full: code_read({ outputId: , outputOffset: ]\n")
 	var qbuf [128]byte
 	quotedIDLen := len(strconv.AppendQuote(qbuf[:0], outputID))
 	origDigits := decimalLen(origLen)
-	return staticLen + origDigits*5 + len(outputID) + quotedIDLen + len(hintSuffix)
+	return staticLen + origDigits*4 + quotedIDLen + len(hintSuffix)
 }
 
 func writeErrorTruncationFooter(b *strings.Builder, outputID string, shown, origLen int, hintSuffix string) {
@@ -215,16 +214,12 @@ func writeErrorTruncationFooter(b *strings.Builder, outputID string, shown, orig
 	appendInt(b, int64(origLen))
 	b.WriteString(" bytes (")
 	appendInt(b, int64(dropped))
-	b.WriteString(" dropped) | outputId=")
-	b.WriteString(outputID)
-	b.WriteString(" nextOffset=")
-	appendInt(b, int64(shown))
-	b.WriteString(" — call code_read({ outputId: ")
+	b.WriteString(" dropped) | full: code_read({ outputId: ")
 	appendQuoted(b, outputID)
 	b.WriteString(", outputOffset: ")
 	appendInt(b, int64(shown))
 	b.WriteString(hintSuffix)
-	b.WriteString(" to read full error]\n")
+	b.WriteString("]\n")
 }
 
 func renderExecErrorBudgeted(res ExecResult, budget int) string {
@@ -795,21 +790,21 @@ func writeExecTruncationNotice(b *strings.Builder, res ExecResult) {
 	if res.maxOutClamped {
 		clampNote = fmt.Sprintf(" | maxOutputBytes capped at %d", maxOutByteLimit)
 	}
-	if res.OutputId != "" && res.NextOffset > 0 {
-		fmt.Fprintf(b, "[truncated: showed %d/%d bytes (%d dropped)%s | outputId=%s nextOffset=%d — call %s to continue; next time split >8KB full reads into parallel code_read calls in one turn]\n",
-			shown, res.TotalBytes, dropped, clampNote, res.OutputId, res.NextOffset, formatOutputContinuationHint(res))
-	} else if res.OutputId != "" {
-		fmt.Fprintf(b, "[truncated: showed %d/%d bytes (%d dropped) | outputId=%s — call %s to read more, or use fs.readSmart / fs.symbols / fs.readFn / fs.readLines(path, start, end)]\n",
-			shown, res.TotalBytes, dropped, res.OutputId, formatOutputContinuationHint(res))
+	if res.OutputId != "" {
+		fmt.Fprintf(b, "[truncated: showed %d/%d bytes (%d dropped)%s | next: %s]\n",
+			shown, res.TotalBytes, dropped, clampNote, formatOutputContinuationHint(res))
 	} else {
-		fmt.Fprintf(b, "[truncated: showed %d/%d bytes (%d dropped) — narrow output, or use fs.readSmart / fs.symbols / fs.readFn / fs.readLines(path, start, end)]\n",
-			shown, res.TotalBytes, dropped)
+		fmt.Fprintf(b, "[truncated: showed %d/%d bytes (%d dropped)%s]\n",
+			shown, res.TotalBytes, dropped, clampNote)
 	}
 }
 
 func renderInlineResult(v any) string {
 	if s, ok := v.(string); ok {
 		return s
+	}
+	if m, ok := v.(map[string]any); ok && shouldRenderMultilineMap(m) {
+		return renderMultilineMapFull(m)
 	}
 	return marshalCompactNoEscape(v)
 }
@@ -912,21 +907,18 @@ func cacheTruncatedInlineResult(res *ExecResult, sessionID, root string) {
 
 func resultTruncationFooterMaxLen(outputID string, origLen int, hintSuffix string) int {
 	if outputID == "" {
-		return len("[result truncated: showed / bytes — print filtered fields]\n") + decimalLen(origLen)*2
+		return len("[result truncated: showed / bytes]\n") + decimalLen(origLen)*2
 	}
-	// Matches writeResultTruncationFooter with shown=origLen, dropped=0.
 	const staticLen = len("[result truncated: showed ") +
 		len("/") +
 		len(" bytes (") +
-		len(" dropped) | outputId=") +
-		len(" nextOffset=") +
-		len(" — call code_read({ outputId: ") +
+		len(" dropped) | next: code_read({ outputId: ") +
 		len(", outputOffset: ") +
-		len(" to continue, or print filtered fields]\n")
+		len("]\n")
 	var qbuf [128]byte
 	quotedIDLen := len(strconv.AppendQuote(qbuf[:0], outputID))
 	origDigits := decimalLen(origLen)
-	return staticLen + origDigits*5 + len(outputID) + quotedIDLen + len(hintSuffix)
+	return staticLen + origDigits*4 + quotedIDLen + len(hintSuffix)
 }
 
 func writeResultTruncationFooter(b *strings.Builder, outputID string, shown, origLen int, hintSuffix string) {
@@ -935,7 +927,7 @@ func writeResultTruncationFooter(b *strings.Builder, outputID string, shown, ori
 		appendInt(b, int64(shown))
 		b.WriteByte('/')
 		appendInt(b, int64(origLen))
-		b.WriteString(" bytes — print filtered fields]\n")
+		b.WriteString(" bytes]\n")
 		return
 	}
 	dropped := max(origLen-shown, 0)
@@ -945,16 +937,12 @@ func writeResultTruncationFooter(b *strings.Builder, outputID string, shown, ori
 	appendInt(b, int64(origLen))
 	b.WriteString(" bytes (")
 	appendInt(b, int64(dropped))
-	b.WriteString(" dropped) | outputId=")
-	b.WriteString(outputID)
-	b.WriteString(" nextOffset=")
-	appendInt(b, int64(shown))
-	b.WriteString(" — call code_read({ outputId: ")
+	b.WriteString(" dropped) | next: code_read({ outputId: ")
 	appendQuoted(b, outputID)
 	b.WriteString(", outputOffset: ")
 	appendInt(b, int64(shown))
 	b.WriteString(hintSuffix)
-	b.WriteString(" to continue, or print filtered fields]\n")
+	b.WriteString("]\n")
 }
 
 func renderExecInlineResultBudgeted(res ExecResult, stdoutBlockLen, tailReserved, envelopeRemain int) string {
@@ -999,7 +987,14 @@ func renderExecInlineResultBudgeted(res ExecResult, stdoutBlockLen, tailReserved
 	if m, ok := res.Result.(map[string]any); ok && len(m) >= 2 {
 		compactFooterLen := compactedResultFooterMaxLen(res.resultOutputId, origLen, len(m), hintSuffix)
 		compactBudget := avail - inlinePrefixSuffixLen - compactFooterLen
-		if compacted, ok := compactInlineObjectForBudget(m, compactBudget); ok {
+		var compacted string
+		var okCompact bool
+		if shouldRenderMultilineMap(m) {
+			compacted, okCompact = compactMultilineMapForBudget(m, compactBudget)
+		} else {
+			compacted, okCompact = compactInlineObjectForBudget(m, compactBudget)
+		}
+		if okCompact {
 			var b strings.Builder
 			b.Grow(inlinePrefixSuffixLen + len(compacted) + compactFooterLen)
 			b.WriteString("=> ")

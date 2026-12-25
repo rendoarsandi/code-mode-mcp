@@ -9,9 +9,32 @@ Every arm runs on a fresh detached git worktree pinned to the exact same commit 
 - **Tool Accuracy:** **10/10 PASS** (`avg F1 = 1.000`)
   - `fs.symbols` (Go AST: 33/33, TS/Py/Rust/Smali: 13/13)
   - `fs.readFn`, `fs.readFnAt`, `fs.findSymbol`, `fs.callers` (decoy/comment filtering: tp=4, fp=0, fn=0), `fs.grepFn`, `fs.edit` atomic rollback, high-fanout (`grepMany>=70`, `callers>=35`, `replaceAll[]`), and envelope compaction (pretty-JSON + `<=10KB` hard cap)
-- **Simulated Target Scenarios:** **91.0%** payload token savings (`30,469 -> 2,731` est. tokens) | **80.7%** cumulative multi-turn prompt savings (`116,477 -> 22,467` est. tokens)
+- **Simulated Target Scenarios:** **91.3%** payload token savings (`30,469 -> 2,660` est. tokens) | **80.8%** cumulative multi-turn prompt savings (`116,477 -> 22,365` est. tokens)
 
-## 2. Live A/B Results — `gemini-helium-high` (`high`, v3)
+## 2. Live A/B Results — `gemini-helium-medium` (`medium`, Low → High Refactor Suite)
+
+Executed on **`Poly-Bot`** (`c0bd11e6`) comparing `native` vs. `codemode` **before** (`46cea38`) and **after** compact `<n>: ` line prefixes, unescaped plain-text multiline map rendering, default `diffMode: "stat"`, `fs.list`/`fs.glob` `maxDepth`, deduplicated truncation footers, and slimmed `SKILL.md` (16.5 KB -> 3.4 KB).
+
+**9/9 PASS** (`score = 1.00`, `100%` arm compliant, zero tool errors).
+
+| Task | Arm | Steps | Calls | Uncached In | Cache Read | Total Prompt | Out (Think) | Billed (1:0:1) | W(1:0.1:1) | W(1:0.25:1) | Time |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **T1 Low** (`polybot-low-levels`: `levels.go` helpers + tests) | `native` | 5 | 6 | 29,469 | 89,313 | 118,782 | **3,295** (487) | **32,764** | 41,695 | 55,092 | **50.2s** |
+| **T1 Low** (`polybot-low-levels`) | `codemode` (before) | 4 | **3** | **28,503** | 66,836 | **95,339** | 4,711 (777) | 33,214 | **39,898** | **49,923** | 52.2s |
+| **T1 Low** (`polybot-low-levels`) | `codemode` (after) | 4 | **3** | 29,814 | **66,192** | 96,006 | 7,380 (1,333) | 37,194 | 43,813 | 53,742 | 52.6s |
+| **T2 Med** (`polybot-med-redemption-mode`: 9-file rename + test) | `native` | 7 | 15 | 36,719 | 115,553 | 152,272 | 3,269 (666) | 39,988 | 51,543 | 68,876 | 63.4s |
+| **T2 Med** (`polybot-med-redemption-mode`) | `codemode` (before) | 5 | 4 | **28,894** | 81,694 | 110,588 | 2,802 (687) | 31,696 | 39,865 | 52,120 | 62.4s |
+| **T2 Med** (`polybot-med-redemption-mode`) | **`codemode` (after)** | **4** | **3** | 28,982 | **60,614** | **89,596 (-41.2%)** | **2,504** (558) | **31,486 (-21.3%)** | **37,547 (-27.2%)** | **46,640 (-32.3%)** | **50.5s (-20.3%)** |
+| **T3 High** (`polybot-high-exchange-rename`: 29-file rename + build/test) | `native` | 6 | 4 | 31,037 | 97,808 | 128,845 | 2,828 (563) | 33,865 | 43,646 | 58,317 | 69.1s |
+| **T3 High** (`polybot-high-exchange-rename`) | `codemode` (before) | **3** | **2** | **25,637** | **39,647** | **65,284 (-49.3%)** | **2,767** (520) | **28,404 (-16.1%)** | **32,369 (-25.8%)** | **38,316 (-34.3%)** | 65.2s |
+| **T3 High** (`polybot-high-exchange-rename`) | **`codemode` (after)** | **3** | **2** | 26,628 | 40,234 | 66,862 (-48.1%) | 3,526 (805) | 30,154 (-11.0%) | 34,177 (-21.7%) | 40,212 (-31.0%) | **55.5s (-19.7%)** |
+| **TOTAL (3 tasks)** | `native` | 18 | 25 | 97,225 | 302,674 | 399,899 | **9,392** | 106,617 | 136,884 | 182,286 | 182.8s |
+| **TOTAL (3 tasks)** | `codemode` (before) | 12 | 9 | **83,034 (-14.6%)** | 188,177 (-37.8%) | 271,211 (-32.2%) | 10,280 | **93,314 (-12.5%)** | **112,132 (-18.1%)** | **140,358 (-23.0%)** | 179.8s (-1.6%) |
+| **TOTAL (3 tasks)** | **`codemode` (after)** | **11** | **8** | 85,424 (-12.1%) | **167,040 (-44.8%)** | **252,464 (-36.9%)** | 13,410 | 98,834 (-7.3%) | 115,538 (-15.6%) | 140,594 (-22.9%) | **158.6s (-13.2%)** |
+
+*(After vs. Before: `-6.9%` total prompt, `-11.2%` cache read, `12 -> 11` steps, `9 -> 8` calls, `-11.8%` wall time; interactive sessions loading `SKILL.md` additionally save ~3,300 tokens on Turn 1.)*
+
+## 3. Live A/B Results — `gemini-helium-high` (`high`, v3)
 
 Latest run after `sh.check` args-array guard, lossless `json.Compact` overflow compaction, `fs.callers` empty-field omission, single-object `fs.edit(path, { target, replacement }, opts?)`, `readLines(p, s?, e?)` docs, and the `9600/10000` B output cap.
 
@@ -30,7 +53,7 @@ Latest run after `sh.check` args-array guard, lossless `json.Compact` overflow c
 
 *(Weighted cost columns apply cache-read weights of `0.1x` and `0.25x` relative to uncached input and output tokens; `Billed (1:0:1)` is `Uncached In + Out`.)*
 
-## 3. Iteration Progression Across Runs (3-Task Combined `codemode` vs `native`)
+## 4. Iteration Progression Across Runs (3-Task Combined `codemode` vs `native`)
 
 | Run | Model / Effort | Changes Tested | Steps (Nat -> CM) | Calls (Nat -> CM) | Total Prompt Delta | Uncached In Delta | Billed (1:0:1) Delta | W(1:0.1:1) Delta | W(1:0.25:1) Delta | Time Delta |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -43,13 +66,13 @@ Latest run after `sh.check` args-array guard, lossless `json.Compact` overflow c
 - Before adding the compact API hint to `hybrid` in `bench/worktree_runner.go`, `hybrid` spent Step 1 reading `SKILL.md` and MCP tool schemas (`+20.4%` prompt / `+2.2%` billed vs `native` on XHigh).
 - With the API hint added (v1 `gemini-helium-high`), `hybrid` flipped to **`-14.7%` prompt / `-16.2%` billed / `-15.7%` W(1:0.1:1) / `-12.7%` time** across the 3 tasks (`18` steps vs `17`, `15` calls vs `49`).
 
-## 4. Key Empirical Findings
+## 5. Key Empirical Findings
 
 1. **Host (`agy`) `call_mcp_tool` inline cap is ~10 KB:** Probing `echo_size` via a temporary stdio MCP server showed `10,000 B` arrives inline while `11,000 B` (and `12K / 13.5K / 15K / 16K / 24K / 32K / 46K`) spill to disk (`output.txt`), unlike native `read_file` (46,080 B). Setting `defaultMaxOutByte = 9600` / `maxOutByteLimit = 10000` maximizes inline capacity while reserving 400 B for truncation/meta footers.
 2. **Task-size crossover:** On tiny 1-file tasks (`Task 1`), `native` and `codemode` are effectively tied (`+1.2%` billed / `-3.6%` wall time in v3) once pretty-JSON overflow, empty caller fields, and 2-arg `fs.edit` retries are eliminated. On cross-package audits (`Task 2`) and 10+ file refactors (`Task 3`), `codemode` cuts total prompt tokens by **53–75%** and tool calls by **4–8.5x**.
 3. **Cache hit % vs total cost:** Headline cache hit % can look lower on `codemode` (e.g., `59%` vs `72%` on Task 2) purely because Step 1 is always uncached (~16–16.5 KB cold prefix); Step 2+ consistently hits ~99–100% of the prior turn's prefix. Fewer turns beat a higher cache hit % on every cost metric.
 
-## 5. Reproduce
+## 6. Reproduce
 
 ```bash
 go build -o bin/code-mode-mcp .

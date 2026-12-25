@@ -203,11 +203,44 @@ func TestCodeReadErgonomics(t *testing.T) {
 		if m["r1"] != "line2\nline3" {
 			t.Errorf("r1 = %q, want %q", m["r1"], "line2\nline3")
 		}
-		if m["r2"] != "   2: line2\n   3: line3" {
+		if m["r2"] != "2: line2\n3: line3" {
 			t.Errorf("r2 = %q", m["r2"])
 		}
 		if m["r3"] != "line1\nline2\nline3\nline4\n" {
 			t.Errorf("r3 = %q", m["r3"])
+		}
+
+		// fs.list and fs.glob support maxDepth/depth pruning (auto-enabling recursive walk on fs.list when maxDepth > 1).
+		resDepth := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: true,
+			Code: `
+				({
+					listD1: fs.list(".", { recursive: true, maxDepth: 1 }),
+					listD2: fs.list(".", { maxDepth: 2 }),
+					listSubD1: fs.list("sub", { recursive: true, depth: 1 }),
+					globD2: fs.glob("**/*.txt", { maxDepth: 2 }),
+				});
+			`,
+		})
+		if resDepth.Error != "" {
+			t.Fatalf("maxDepth error: %s", resDepth.Error)
+		}
+		dm := resDepth.Result.(map[string]any)
+		for _, k := range []string{"listD1", "listD2", "listSubD1", "globD2"} {
+			if _, ok := dm[k].([]any); !ok {
+				t.Fatalf("expected slice for %s, got %#v", k, dm[k])
+			}
+		}
+		for _, item := range dm["listD2"].([]any) {
+			if s, _ := item.(string); strings.Contains(s, "sub/deep/c.txt") {
+				t.Fatalf("listD2 should prune depth-3 file sub/deep/c.txt, got %#v", dm["listD2"])
+			}
+		}
+		for _, item := range dm["globD2"].([]any) {
+			if s, _ := item.(string); strings.Contains(s, "sub/deep/c.txt") {
+				t.Fatalf("globD2 should prune depth-3 file sub/deep/c.txt, got %#v", dm["globD2"])
+			}
 		}
 
 		// Unknown key or mixing object with 3rd arg must still throw TypeError.

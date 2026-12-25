@@ -108,15 +108,22 @@ func fsGlob(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		pat = s
 	}
 	maxFiles := 2000
+	maxDepth := 0
 	var ignore []string
 	if len(call.Arguments) > 1 && !isJSNullish(call.Arguments[1]) {
 		arg1 := call.Arguments[1]
 		if obj, ok := isJSPlainObject(arg1); ok {
 			o := jsOpts{obj}
-			o.rejectUnknown(vm, sig, "maxFiles", "max", "limit", "maxResults", "ignore")
+			o.rejectUnknown(vm, sig, "maxFiles", "max", "limit", "maxResults", "maxDepth", "depth", "ignore")
 			for _, mk := range []string{"maxFiles", "max", "limit", "maxResults"} {
 				if n, ok := o.optPosInt(vm, mk, sig); ok {
 					maxFiles = n
+					break
+				}
+			}
+			for _, dk := range []string{"maxDepth", "depth"} {
+				if n, ok := o.optPosInt(vm, dk, sig); ok {
+					maxDepth = n
 					break
 				}
 			}
@@ -128,7 +135,7 @@ func fsGlob(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		}
 	}
 	pat = sb.expandSearchDirGlob(pat)
-	files, truncated, err := sb.walkFiles(pat, maxFiles, ignore)
+	files, truncated, err := sb.walkFilesWithDepth(pat, maxFiles, ignore, maxDepth)
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
@@ -153,18 +160,27 @@ func fsList(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	}
 	maxFiles := 2000
 	recursive := false
+	hasRecursive := false
+	maxDepth := 0
 	var ignore []string
 	if len(call.Arguments) > 1 && !isJSNullish(call.Arguments[1]) {
 		arg1 := call.Arguments[1]
 		if obj, ok := isJSPlainObject(arg1); ok {
 			o := jsOpts{obj}
-			o.rejectUnknown(vm, sig, "recursive", "maxFiles", "max", "limit", "maxResults", "ignore")
+			o.rejectUnknown(vm, sig, "recursive", "maxFiles", "max", "limit", "maxResults", "maxDepth", "depth", "ignore")
 			if b, ok := o.optBool("recursive"); ok {
 				recursive = b
+				hasRecursive = true
 			}
 			for _, mk := range []string{"maxFiles", "max", "limit", "maxResults"} {
 				if n, ok := o.optPosInt(vm, mk, sig); ok {
 					maxFiles = n
+					break
+				}
+			}
+			for _, dk := range []string{"maxDepth", "depth"} {
+				if n, ok := o.optPosInt(vm, dk, sig); ok {
+					maxDepth = n
 					break
 				}
 			}
@@ -175,16 +191,23 @@ func fsList(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 			panic(vm.NewTypeError(sig + ": second argument must be an options object or positive integer"))
 		}
 	}
+	if maxDepth > 1 && !hasRecursive {
+		recursive = true
+	}
 	abs, rel, err := sb.resolvePath(dirArg)
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
-	if recursive {
+	if recursive && maxDepth != 1 {
 		pat := "**/*"
+		absDepth := maxDepth
 		if rel != "." && rel != "" {
 			pat = rel + "/**/*"
+			if absDepth > 0 {
+				absDepth += strings.Count(rel, "/") + 1
+			}
 		}
-		files, truncated, err := sb.walkFiles(pat, maxFiles, ignore)
+		files, truncated, err := sb.walkFilesWithDepth(pat, maxFiles, ignore, absDepth)
 		if err != nil {
 			panic(vm.NewGoError(err))
 		}

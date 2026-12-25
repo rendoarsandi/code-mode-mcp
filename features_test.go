@@ -758,7 +758,7 @@ func TestReadSmart(t *testing.T) {
 		t.Fatalf("r1 error: %s", r1.Error)
 	}
 	s1, _ := r1.Result.(string)
-	if !strings.Contains(s1, "=== small.go (") || strings.Contains(s1, "[outline") || !strings.Contains(s1, "   3: func Hello() string {") {
+	if !strings.Contains(s1, "=== small.go (") || strings.Contains(s1, "[outline") || !strings.Contains(s1, "3: func Hello() string {") {
 		t.Fatalf("expected full numbered output for small.go, got:\n%s", s1)
 	}
 
@@ -1499,7 +1499,7 @@ func TestFormatReadSmartOutlineBudgetBoundaries(t *testing.T) {
 		if gotBytes80 != gotSyms80 {
 			t.Fatalf("FromBytes vs WithSymbols mismatch at 80 bytes:\nbytes=%q\nsyms=%q", gotBytes80, gotSyms80)
 		}
-		if !strings.Contains(gotBytes80, "--- tail (17..20) ---\n") || !strings.Contains(gotBytes80, "  17: item line 17 payload\n") {
+		if !strings.Contains(gotBytes80, "--- tail (17..20) ---\n") || !strings.Contains(gotBytes80, "17: item line 17 payload\n") {
 			t.Fatalf("expected numbered tail at 80 remaining bytes, got %q", gotBytes80)
 		}
 
@@ -1507,7 +1507,7 @@ func TestFormatReadSmartOutlineBudgetBoundaries(t *testing.T) {
 		if !strings.Contains(gotBounded80, "--- tail (last 4 lines) ---\n") {
 			t.Fatalf("expected bounded tail banner at 80 remaining bytes, got %q", gotBounded80)
 		}
-		if !strings.Contains(gotBounded80, "item line 17 payload\n") || strings.Contains(gotBounded80, "  17: item line 17 payload\n") {
+		if !strings.Contains(gotBounded80, "item line 17 payload\n") || strings.Contains(gotBounded80, "17: item line 17 payload\n") {
 			t.Fatalf("expected unnumbered bounded tail lines at 80 remaining bytes, got %q", gotBounded80)
 		}
 	})
@@ -1518,9 +1518,9 @@ func TestFormatReadSmartOutlineBudgetBoundaries(t *testing.T) {
 		got := formatReadSmartBoundedOutline("huge.log", 123456, headLines, tailLines, 500, readSmartOptions{HeadLines: 3, TailLines: 2})
 		want := "=== huge.log (123456 bytes) [outline — use fs.readFn/fs.readLines] ===\n" +
 			"--- head (1..3) ---\n" +
-			"   1: alpha\n" +
-			"   2: beta\n" +
-			"   3: gamma\n" +
+			"1: alpha\n" +
+			"2: beta\n" +
+			"3: gamma\n" +
 			"--- tail (last 2 lines) ---\n" +
 			"omega-2\n" +
 			"omega-3\n"
@@ -1556,14 +1556,14 @@ func TestReadSmartStrconvFormattingParity(t *testing.T) {
 		}
 		var b strings.Builder
 		for i, l := range lines {
-			fmt.Fprintf(&b, "%4d: %s\n", startLine+i, l)
+			fmt.Fprintf(&b, "%d: %s\n", startLine+i, l)
 		}
 		return strings.TrimSuffix(b.String(), "\n")
 	}
 
 	refAppendBounded := func(b *strings.Builder, lines []string, startLine, maxBytes int) {
 		for i, line := range lines {
-			lineStr := fmt.Sprintf("%4d: %s\n", startLine+i, line)
+			lineStr := fmt.Sprintf("%d: %s\n", startLine+i, line)
 			if maxBytes > 0 && b.Len()+len(lineStr) > maxBytes {
 				break
 			}
@@ -1578,8 +1578,8 @@ func TestReadSmartStrconvFormattingParity(t *testing.T) {
 		if got := formatNumberedLines([]string{}, 1); got != "" {
 			t.Fatalf("formatNumberedLines([], 1) = %q, want empty", got)
 		}
-		if got := formatNumberedLines([]string{""}, 1); got != "   1: " {
-			t.Fatalf("formatNumberedLines([\"\"], 1) = %q, want %q", got, "   1: ")
+		if got := formatNumberedLines([]string{""}, 1); got != "1: " {
+			t.Fatalf("formatNumberedLines([\"\"], 1) = %q, want %q", got, "1: ")
 		}
 
 		sampleLines := []string{"first", "", "third\twith\ttabs", "fourth — unicode", "fifth"}
@@ -1604,9 +1604,9 @@ func TestReadSmartStrconvFormattingParity(t *testing.T) {
 		sampleLines := []string{"alpha", "beta-line", "gamma", "delta-line", "epsilon"}
 		startLines := []int{1, 998, 9998, 99998, 123456}
 		for _, start := range startLines {
-			firstLine := fmt.Sprintf("%4d: %s\n", start, sampleLines[0])
-			secondLine := fmt.Sprintf("%4d: %s\n", start+1, sampleLines[1])
-			thirdLine := fmt.Sprintf("%4d: %s\n", start+2, sampleLines[2])
+			firstLine := fmt.Sprintf("%d: %s\n", start, sampleLines[0])
+			secondLine := fmt.Sprintf("%d: %s\n", start+1, sampleLines[1])
+			thirdLine := fmt.Sprintf("%d: %s\n", start+2, sampleLines[2])
 
 			// Test with and without pre-existing prefix in the builder.
 			for _, prefix := range []string{"", "--- head ---\n"} {

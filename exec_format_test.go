@@ -1334,8 +1334,8 @@ func TestRenderExecStdoutBudgetedReTrim(t *testing.T) {
 		notice := got[idx+1:]
 		wantShown := len(emittedStdout)
 		wantDropped := res.TotalBytes - wantShown
-		wantPrefix := fmt.Sprintf("[truncated: showed %d/%d bytes (%d dropped) | outputId=%s nextOffset=%d — call code_read({ outputId: %q, outputOffset: %d",
-			wantShown, res.TotalBytes, wantDropped, outID, wantShown, outID, wantShown)
+		wantPrefix := fmt.Sprintf("[truncated: showed %d/%d bytes (%d dropped) | next: code_read({ outputId: %q, outputOffset: %d",
+			wantShown, res.TotalBytes, wantDropped, outID, wantShown)
 		if !strings.HasPrefix(notice, wantPrefix) {
 			t.Fatalf("notice mismatch:\ngot:  %q\nwant prefix: %q", notice, wantPrefix)
 		}
@@ -1362,7 +1362,7 @@ func TestRenderExecStdoutBudgetedReTrim(t *testing.T) {
 		}
 		wantShown := idx
 		wantNext := res.OutputOffset + wantShown
-		wantFragment := fmt.Sprintf("showed %d/%d bytes (%d dropped) | outputId=%s nextOffset=%d",
+		wantFragment := fmt.Sprintf("showed %d/%d bytes (%d dropped) | next: code_read({ outputId: %q, outputOffset: %d",
 			wantShown, res.TotalBytes, res.TotalBytes-wantShown, outID, wantNext)
 		if !strings.Contains(got, wantFragment) {
 			t.Fatalf("expected notice containing %q, got:\n%s", wantFragment, got)
@@ -1439,8 +1439,8 @@ func TestRenderExecStdoutBudgetedReTrim(t *testing.T) {
 			NextOffset:   1100,
 		}
 
-		// Budget smaller than full notice (~240B) but large enough for stdout + compact notice.
-		budgetWithStdout := 140
+		// Budget smaller than full notice (~125B) but large enough for stdout + compact notice.
+		budgetWithStdout := 100
 		gotWithStdout := renderExecStdoutBudgeted(res, budgetWithStdout)
 		if len(gotWithStdout) > budgetWithStdout {
 			t.Fatalf("compact output exceeded budget %d: got %d", budgetWithStdout, len(gotWithStdout))
@@ -1506,7 +1506,7 @@ func TestRenderExecStdoutBudgetedReTrim(t *testing.T) {
 		if idx <= len(head) {
 			t.Fatalf("expected emitted stdout > len(head)=%d, got %d\n%s", len(head), idx, gotPastHead)
 		}
-		wantPastHead := fmt.Sprintf("showed %d/%d bytes (%d dropped) | outputId=%s nextOffset=%d",
+		wantPastHead := fmt.Sprintf("showed %d/%d bytes (%d dropped) | next: code_read({ outputId: %q, outputOffset: %d",
 			idx, res.TotalBytes, res.TotalBytes-idx, outID, len(head))
 		if !strings.Contains(gotPastHead, wantPastHead) {
 			t.Fatalf("expected clamped nextOffset=%d in notice (%q), got:\n%s", len(head), wantPastHead, gotPastHead)
@@ -1523,7 +1523,7 @@ func TestRenderExecStdoutBudgetedReTrim(t *testing.T) {
 		if idx2 <= 0 || idx2 >= len(head) {
 			t.Fatalf("expected 0 < emitted stdout < len(head)=%d, got %d\n%s", len(head), idx2, gotBeforeHead)
 		}
-		wantBeforeHead := fmt.Sprintf("showed %d/%d bytes (%d dropped) | outputId=%s nextOffset=%d",
+		wantBeforeHead := fmt.Sprintf("showed %d/%d bytes (%d dropped) | next: code_read({ outputId: %q, outputOffset: %d",
 			idx2, res.TotalBytes, res.TotalBytes-idx2, outID, idx2)
 		if !strings.Contains(gotBeforeHead, wantBeforeHead) {
 			t.Fatalf("expected shrunk nextOffset=%d in notice (%q), got:\n%s", idx2, wantBeforeHead, gotBeforeHead)
@@ -1559,7 +1559,7 @@ func TestFinalizeExecResultRejectedPromiseAndDiffMetaBudget(t *testing.T) {
 		}
 		// Because res.Error was finalized before stdout sizing, formatExecResult should not need to shrink
 		// res.ShownBytes / res.NextOffset from what finalizeExecResult computed.
-		wantNotice := fmt.Sprintf("showed %d/%d bytes (%d dropped) | outputId=%s nextOffset=%d",
+		wantNotice := fmt.Sprintf("showed %d/%d bytes (%d dropped) | next: code_read({ outputId: %q, outputOffset: %d",
 			res.ShownBytes, res.TotalBytes, res.TotalBytes-res.ShownBytes, res.OutputId, res.NextOffset)
 		if !strings.Contains(formatted, wantNotice) {
 			t.Fatalf("expected formatted notice to match finalized offsets (%q), got tail:\n%s",
@@ -1742,9 +1742,35 @@ func TestCompactInlineObjectPreservesAllKeysAndCachesFullJSON(t *testing.T) {
 		t.Fatalf("cached raw JSON mismatch: got len=%d want len=%d", len(cached), len(want))
 	}
 
-	// Also verify huge string field alongside small fields preserves small fields intact.
+	// Verify huge single-line string field alongside small fields compacts as valid JSON.
+	singleLineObj := map[string]any{
+		"bigBlob": strings.Repeat("token_with_\"quotes\"_and_payload ", 600),
+		"ok":      true,
+		"count":   42,
+		"summary": "all checks passed",
+	}
+	resSingle := ExecResult{Result: singleLineObj, DurationMs: 5, maxOut: defaultMaxOutByte, resolvedCwd: dir}
+	cacheTruncatedInlineResult(&resSingle, "sess-compact-single", dir)
+	fmtSingle := formatExecResult(resSingle)
+	if len(fmtSingle) > maxOutByteLimit {
+		t.Fatalf("compacted single-line string-field output exceeded %d bytes: got %d", maxOutByteLimit, len(fmtSingle))
+	}
+	lineSingle, _, _ := strings.Cut(fmtSingle, "\n")
+	var parsedSingle map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(lineSingle, "=> ")), &parsedSingle); err != nil {
+		t.Fatalf("compacted single-line string-field object must be valid JSON: %v", err)
+	}
+	if parsedSingle["ok"] != true || parsedSingle["count"] != float64(42) || parsedSingle["summary"] != "all checks passed" {
+		t.Fatalf("expected sibling small fields intact, got %#v", parsedSingle)
+	}
+	if big, _ := parsedSingle["bigBlob"].(string); !strings.Contains(big, "... (+") {
+		t.Fatalf("expected bigBlob to be trimmed with omitted byte suffix, got len=%d", len(big))
+	}
+
+	// Verify huge multiline string field alongside small fields renders unescaped plain-text sections,
+	// preserves all sibling fields intact, and caches full unescaped text.
 	strObj := map[string]any{
-		"bigFile": strings.Repeat("line with \"quotes\" and \n newlines\n", 600),
+		"bigFile": strings.Repeat("line with \"quotes\" and\ttabs\n", 600),
 		"ok":      true,
 		"count":   42,
 		"summary": "all checks passed",
@@ -1753,18 +1779,16 @@ func TestCompactInlineObjectPreservesAllKeysAndCachesFullJSON(t *testing.T) {
 	cacheTruncatedInlineResult(&resStr, "sess-compact-str", dir)
 	fmtStr := formatExecResult(resStr)
 	if len(fmtStr) > maxOutByteLimit {
-		t.Fatalf("compacted string-field output exceeded %d bytes: got %d", maxOutByteLimit, len(fmtStr))
+		t.Fatalf("compacted multiline-field output exceeded %d bytes: got %d", maxOutByteLimit, len(fmtStr))
 	}
-	lineStr, _, _ := strings.Cut(fmtStr, "\n")
-	var parsedStr map[string]any
-	if err := json.Unmarshal([]byte(strings.TrimPrefix(lineStr, "=> ")), &parsedStr); err != nil {
-		t.Fatalf("compacted string-field object must be valid JSON: %v", err)
+	for _, want := range []string{"=== bigFile ===\nline with \"quotes\" and\ttabs\n", "ok: true\n", "count: 42\n", "summary: \"all checks passed\"", "... (+", "(all 4 keys preserved)"} {
+		if !strings.Contains(fmtStr, want) {
+			t.Fatalf("expected %q in multiline section output, got:\n%s", want, fmtStr[:min(600, len(fmtStr))])
+		}
 	}
-	if parsedStr["ok"] != true || parsedStr["count"] != float64(42) || parsedStr["summary"] != "all checks passed" {
-		t.Fatalf("expected sibling small fields intact, got %#v", parsedStr)
-	}
-	if big, _ := parsedStr["bigFile"].(string); !strings.Contains(big, "... (+") {
-		t.Fatalf("expected bigFile to be trimmed with omitted byte suffix, got len=%d", len(big))
+	cachedML, ok := globalOutputCache.get(resStr.resultOutputId, "sess-compact-str", dir)
+	if !ok || !strings.Contains(cachedML, "=== bigFile ===\n") {
+		t.Fatalf("expected full unescaped multiline rendering in cache, got ok=%v len=%d", ok, len(cachedML))
 	}
 }
 

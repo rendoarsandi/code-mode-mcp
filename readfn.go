@@ -216,7 +216,7 @@ func formatFnResultTextBytes(data []byte, startLine, endLine int) string {
 		rangeEnd = len(data)
 	}
 	span := data[rangeStart:rangeEnd]
-	total := len(span) + actualLines*6 + numberedPrefixExtraBytes(startLine, actualLines)
+	total := len(span) + numberedLinePrefixBytes(startLine, actualLines)
 	var b strings.Builder
 	b.Grow(total)
 	var prefixBuf [24]byte

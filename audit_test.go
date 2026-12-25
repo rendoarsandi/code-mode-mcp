@@ -199,7 +199,7 @@ func TestStdioOutputIdCrossSessionAndAuditProof(t *testing.T) {
 	if err := serveStdio(strings.NewReader(req1), &out1); err != nil {
 		t.Fatal(err)
 	}
-	idRe := regexp.MustCompile(`outputId=(out_[0-9a-f]{32})`)
+	idRe := regexp.MustCompile(`outputId:\s*\\?"(out_[0-9a-f]{32})\\?"`)
 	m := idRe.FindStringSubmatch(out1.String())
 	if len(m) != 2 {
 		t.Fatalf("expected opaque outputId in code_exec response, got: %s", out1.String())

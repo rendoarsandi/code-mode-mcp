@@ -181,7 +181,7 @@ func normalizeDiffMode(raw string, dryRun bool) string {
 		if dryRun {
 			return "compact"
 		}
-		return "auto"
+		return "stat"
 	}
 }
 

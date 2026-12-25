@@ -46,7 +46,7 @@ func TestCodeExecGlobGrepReadEditAndDryRun(t *testing.T) {
 		t.Fatalf("dryRun modified disk!")
 	}
 
-	// 2. Real edit (defaults to diffMode="auto" -> compact ±3-line unified diff for small edits!)
+	// 2. Real edit defaults to diffMode="stat" (low-token one-line summary)
 	res2 := runCodeExec(ExecRequest{
 		Cwd:  tmp,
 		Code: `fs.edit("src/app.js", "const a = 1;", "const a = 99;");`,
@@ -54,19 +54,32 @@ func TestCodeExecGlobGrepReadEditAndDryRun(t *testing.T) {
 	if res2.Error != "" {
 		t.Fatalf("unexpected error: %s", res2.Error)
 	}
-	if len(res2.Diffs) != 1 || !strings.Contains(res2.Diffs[0], "+const a = 99;") || !strings.Contains(res2.Diffs[0], " // TODO fix bug") {
-		t.Fatalf("expected auto compact diff with surrounding context, got: %#v", res2.Diffs)
+	if len(res2.Diffs) != 1 || res2.Diffs[0] != "src/app.js (+1/-1 lines)" {
+		t.Fatalf("expected default stat diff, got: %#v", res2.Diffs)
 	}
 	disk2, _ := os.ReadFile(filepath.Join(tmp, "src", "app.js"))
 	if !strings.Contains(string(disk2), "const a = 99;") {
 		t.Fatalf("real edit did not persist: %s", string(disk2))
 	}
 
+	// 2b. Explicit diffMode="auto" returns compact ±3-line unified diff for small edits
+	resAuto := runCodeExec(ExecRequest{
+		Cwd:      tmp,
+		DiffMode: "auto",
+		Code:     `fs.edit("src/app.js", "const a = 99;", "const a = 97;");`,
+	})
+	if resAuto.Error != "" {
+		t.Fatalf("unexpected error: %s", resAuto.Error)
+	}
+	if len(resAuto.Diffs) != 1 || !strings.Contains(resAuto.Diffs[0], "+const a = 97;") || !strings.Contains(resAuto.Diffs[0], " // TODO fix bug") {
+		t.Fatalf("expected auto compact diff with surrounding context, got: %#v", resAuto.Diffs)
+	}
+
 	// 3. Explicit diffMode="stat" returns one-line summary
 	resStat := runCodeExec(ExecRequest{
 		Cwd:      tmp,
 		DiffMode: "stat",
-		Code:     `fs.edit("src/app.js", "const a = 99;", "const a = 98;");`,
+		Code:     `fs.edit("src/app.js", "const a = 97;", "const a = 98;");`,
 	})
 	if resStat.Error != "" || len(resStat.Diffs) != 1 || resStat.Diffs[0] != "src/app.js (+1/-1 lines)" {
 		t.Fatalf("expected stat diff, got err=%q diffs=%#v", resStat.Error, resStat.Diffs)
@@ -247,7 +260,7 @@ def next_fn():
 	if resFn.Error != "" {
 		t.Fatalf("readFn JS failed: %s", resFn.Error)
 	}
-	if !strings.Contains(resFn.Stdout, "   2: function syncCoopLobby") || !strings.Contains(resFn.Stdout, "   8: }") {
+	if !strings.Contains(resFn.Stdout, "2: function syncCoopLobby") || !strings.Contains(resFn.Stdout, "8: }") {
 		t.Fatalf("expected full JS function body, got:\n%s", resFn.Stdout)
 	}
 
@@ -259,7 +272,7 @@ def next_fn():
 	if resPy.Error != "" {
 		t.Fatalf("readFn Python failed: %s", resPy.Error)
 	}
-	if !strings.Contains(resPy.Stdout, "   1: def helper(x):") || !strings.Contains(resPy.Stdout, "   4:     return 0") {
+	if !strings.Contains(resPy.Stdout, "1: def helper(x):") || !strings.Contains(resPy.Stdout, "4:     return 0") {
 		t.Fatalf("expected full Python function body, got:\n%s", resPy.Stdout)
 	}
 
@@ -532,7 +545,7 @@ function helper(a, b) {
 	if !strings.Contains(atJSON, `"found":true`) || !strings.Contains(atJSON, `"symbol":"buildMesh"`) {
 		t.Fatalf("expected enclosing method buildMesh, got: %s", atJSON)
 	}
-	if !strings.Contains(resAt.Stdout, "  10:   buildMesh(cx, cz) {") || !strings.Contains(resAt.Stdout, "  16:   }") {
+	if !strings.Contains(resAt.Stdout, "10:   buildMesh(cx, cz) {") || !strings.Contains(resAt.Stdout, "16:   }") {
 		t.Fatalf("expected full buildMesh body, got:\n%s", resAt.Stdout)
 	}
 
@@ -673,7 +686,7 @@ func TestHeadTailTruncationOutputCursorOutBudgetAndResultBound(t *testing.T) {
 	if !strings.Contains(formatted, "[result truncated:") || len(formatted) > 1200 {
 		t.Fatalf("expected bounded res.Result in formatExecResult, got len=%d:\n%s", len(formatted), formatted[:min(300, len(formatted))])
 	}
-	if resBig.resultOutputId == "" || !strings.Contains(formatted, "outputId="+resBig.resultOutputId) || !strings.Contains(formatted, "nextOffset=") {
+	if resBig.resultOutputId == "" || !strings.Contains(formatted, `outputId: "`+resBig.resultOutputId+`"`) || !strings.Contains(formatted, "outputOffset:") {
 		t.Fatalf("expected outputId continuation hint on truncated return value, got:\n%s", formatted)
 	}
 	firstLine, _, _ := strings.Cut(formatted, "\n")
@@ -708,7 +721,7 @@ func TestHeadTailTruncationOutputCursorOutBudgetAndResultBound(t *testing.T) {
 		Code:       `var arr = []; for (var i = 0; i < 120; i++) arr.push({ i: i, v: "item_" + i }); ({ items: arr });`,
 	})
 	objFmt := formatExecResult(resObj)
-	if resObj.resultOutputId == "" || !strings.Contains(objFmt, "outputId="+resObj.resultOutputId) || len(objFmt) > 1200 {
+	if resObj.resultOutputId == "" || !strings.Contains(objFmt, `outputId: "`+resObj.resultOutputId+`"`) || len(objFmt) > 1200 {
 		t.Fatalf("expected bounded paginated JSON return value, got len=%d id=%q:\n%s", len(objFmt), resObj.resultOutputId, objFmt)
 	}
 	firstObjLine, _, _ := strings.Cut(objFmt, "\n")
@@ -1313,7 +1326,7 @@ func TestFormatExecResultTruncatedStdoutDoesNotSpillResult(t *testing.T) {
 		t.Fatalf("expected omitted-truncated notice when stdout already truncated, got tail: %q", formatted[max(0, len(formatted)-160):])
 	}
 	omitted := formatExecResult(ExecResult{
-		Stdout:     strings.Repeat("y", defaultMaxOutByte-100),
+		Stdout:     strings.Repeat("y", defaultMaxOutByte-20),
 		Result:     strings.Repeat("z", 200),
 		DurationMs: 5,
 	})
@@ -1352,7 +1365,7 @@ func TestFormatExecResultSections(t *testing.T) {
 			DurationMs:    3,
 		})
 		wantClamp := "hello\n" +
-			"[truncated: showed 50/200 bytes (150 dropped) | maxOutputBytes capped at 10000 | outputId=out_1 nextOffset=50 — call code_read({ outputId: \"out_1\", outputOffset: 50 }) to continue; next time split >8KB full reads into parallel code_read calls in one turn]\n" +
+			"[truncated: showed 50/200 bytes (150 dropped) | maxOutputBytes capped at 10000 | next: code_read({ outputId: \"out_1\", outputOffset: 50 })]\n" +
 			"[3ms]"
 		if withNextOffsetAndClamp != wantClamp {
 			t.Fatalf("unexpected clamped truncation output:\ngot:  %q\nwant: %q", withNextOffsetAndClamp, wantClamp)
@@ -1368,7 +1381,7 @@ func TestFormatExecResultSections(t *testing.T) {
 			DurationMs: 4,
 		})
 		wantIDOnly := "abcd\n" +
-			"[truncated: showed 4/100 bytes (96 dropped) | outputId=out_2 — call code_read({ outputId: \"out_2\", outputOffset: 0 }) to read more, or use fs.readSmart / fs.symbols / fs.readFn / fs.readLines(path, start, end)]\n" +
+			"[truncated: showed 4/100 bytes (96 dropped) | next: code_read({ outputId: \"out_2\", outputOffset: 0 })]\n" +
 			"[4ms]"
 		if withOutputIDOnly != wantIDOnly {
 			t.Fatalf("unexpected outputId-only truncation output:\ngot:  %q\nwant: %q", withOutputIDOnly, wantIDOnly)
@@ -1382,7 +1395,7 @@ func TestFormatExecResultSections(t *testing.T) {
 			DurationMs: 5,
 		})
 		wantNoID := "xy\n" +
-			"[truncated: showed 2/20 bytes (18 dropped) — narrow output, or use fs.readSmart / fs.symbols / fs.readFn / fs.readLines(path, start, end)]\n" +
+			"[truncated: showed 2/20 bytes (18 dropped)]\n" +
 			"[5ms]"
 		if withoutOutputID != wantNoID {
 			t.Fatalf("unexpected no-outputId truncation output:\ngot:  %q\nwant: %q", withoutOutputID, wantNoID)

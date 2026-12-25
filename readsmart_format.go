@@ -55,22 +55,42 @@ func writeReadSmartMissingHeader(b *strings.Builder, rel string) {
 	b.WriteString(" [not found] ===\n")
 }
 
-// numberedPrefixExtraBytes returns the total extra width beyond 4 digits for
-// "%4d" line numbers in [startLine, startLine+lineCount-1].
-func numberedPrefixExtraBytes(startLine, lineCount int) int {
+// numberedLinePrefixBytes returns the exact byte length of compact "<n>: "
+// line prefixes for [startLine, startLine+lineCount-1].
+func numberedLinePrefixBytes(startLine, lineCount int) int {
 	if lineCount <= 0 {
 		return 0
 	}
 	endLine := startLine + lineCount - 1
-	extra := 0
-	for threshold := 10000; threshold <= endLine; threshold *= 10 {
-		first := max(startLine, threshold)
-		extra += endLine - first + 1
-		if threshold > endLine/10 {
+	total := lineCount * 2 // ": " per line
+	if startLine <= 0 {
+		for n := startLine; n <= endLine && n <= 0; n++ {
+			total += decimalIntLen(n)
+		}
+		if endLine <= 0 {
+			return total
+		}
+		startLine = 1
+	}
+	digits := 1
+	lo := 1
+	for lo <= endLine {
+		hi := lo*10 - 1
+		if hi < lo { // int overflow guard
+			hi = endLine
+		}
+		segLo := max(startLine, lo)
+		segHi := min(endLine, hi)
+		if segLo <= segHi {
+			total += (segHi - segLo + 1) * digits
+		}
+		if hi >= endLine {
 			break
 		}
+		lo *= 10
+		digits++
 	}
-	return extra
+	return total
 }
 
 // numberedLinesByteLen returns the exact byte length of formatNumberedLines(lines, 1)
@@ -79,21 +99,13 @@ func numberedLinesByteLen(dataLen, lineCount int) int {
 	if lineCount <= 0 {
 		return 0
 	}
-	return dataLen + lineCount*6 + numberedPrefixExtraBytes(1, lineCount)
+	return dataLen + numberedLinePrefixBytes(1, lineCount)
 }
 
-// formatLinePrefix formats a 4-column right-aligned line number followed by ": "
+// formatLinePrefix formats a compact unpadded line number followed by ": "
 // into the caller-supplied stack buffer without heap allocation.
 func formatLinePrefix(buf *[24]byte, lineNum int) []byte {
 	num := strconv.AppendInt(buf[:0], int64(lineNum), 10)
-	if len(num) < 4 {
-		pad := 4 - len(num)
-		copy(buf[pad:pad+len(num)], num)
-		for i := range pad {
-			buf[i] = ' '
-		}
-		num = buf[:4]
-	}
 	return append(num, ':', ' ')
 }
 
@@ -112,7 +124,7 @@ func formatNumberedLines(lines []string, startLine int) string {
 	if len(lines) == 0 {
 		return ""
 	}
-	total := len(lines)*7 - 1 + numberedPrefixExtraBytes(startLine, len(lines))
+	total := len(lines) - 1 + numberedLinePrefixBytes(startLine, len(lines))
 	for _, l := range lines {
 		total += len(l)
 	}

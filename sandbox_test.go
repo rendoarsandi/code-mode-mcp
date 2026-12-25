@@ -2386,10 +2386,10 @@ func TestReadAndReadLinesClampingEdgeCases(t *testing.T) {
 		"invertedRead":     "",
 		"pastEndRead":      "",
 		"onlyEndRead":      "line1\nline2",
-		"fullNumbered":     "   1: line1\n   2: line2\n   3: line3",
-		"clampedNumbered":  "   1: line1\n   2: line2",
+		"fullNumbered":     "1: line1\n2: line2\n3: line3",
+		"clampedNumbered":  "1: line1\n2: line2",
 		"invertedNumbered": "",
-		"sliceNumbered":    "   2: line2\n   3: line3",
+		"sliceNumbered":    "2: line2\n3: line3",
 	}
 	for k, want := range checks {
 		val, _ := got[k].(string)
@@ -8132,9 +8132,9 @@ func TestStrictIntValidationFSReadRange(t *testing.T) {
 		"readNullStartNullEnd":   "line1\nline2\nline3",
 		"readNullStartEnd":       "line1\nline2",
 		"readStartZeroEnd":       "",
-		"readLinesStartNullEnd":  "   1: line1\n   2: line2\n   3: line3",
-		"readLinesNullStartEnd":  "   1: line1\n   2: line2",
-		"readLinesStart2NullEnd": "   2: line2\n   3: line3",
+		"readLinesStartNullEnd":  "1: line1\n2: line2\n3: line3",
+		"readLinesNullStartEnd":  "1: line1\n2: line2",
+		"readLinesStart2NullEnd": "2: line2\n3: line3",
 	}
 	for k, w := range want {
 		if got[k] != w {

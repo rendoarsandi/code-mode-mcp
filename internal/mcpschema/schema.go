@@ -66,7 +66,7 @@ func CodeExecInputSchema() map[string]any {
 			"resetSession":   map[string]any{"type": "boolean", "description": "Reset session VM."},
 			"dryRun":         map[string]any{"type": "boolean", "description": "Preview diffs; disables shell."},
 			"atomic":         map[string]any{"type": "boolean", "description": "Rollback on error (default true)."},
-			"diffMode":       map[string]any{"type": "string", "enum": []string{"auto", "stat", "compact", "full", "none"}, "description": "Use stat/none for low tokens."},
+			"diffMode":       map[string]any{"type": "string", "enum": []string{"auto", "stat", "compact", "full", "none"}, "description": "Default stat (dryRun: compact)."},
 			"allowShell":     map[string]any{"type": "boolean", "description": "Allow sh.* (default true)."},
 			"timeoutMs":      map[string]any{"type": "integer", "description": "Default 90000, max 300000."},
 			"maxOutputBytes": map[string]any{"type": "integer", "description": "Default 9600, max 10000."},

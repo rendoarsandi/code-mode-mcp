@@ -308,21 +308,188 @@ func compactJSONSliceToBudget(rv reflect.Value, limit, depth int) string {
 	return out
 }
 
+// shouldRenderMultilineMap returns true when m is a map containing multiline
+// text blobs (such as file contents returned via { a: fs.readLines(...), b: ... })
+// where plain-text section rendering avoids JSON escaping (\n, \t, \") overhead.
+func shouldRenderMultilineMap(m map[string]any) bool {
+	if len(m) == 0 {
+		return false
+	}
+	multilineBytes := 0
+	for _, v := range m {
+		if s, ok := v.(string); ok && strings.ContainsRune(s, '\n') {
+			multilineBytes += len(s)
+		}
+	}
+	return multilineBytes >= 120
+}
+
+func formatMultilineMapEntry(k string, v any) (string, bool) {
+	if s, ok := v.(string); ok && strings.ContainsRune(s, '\n') {
+		trimmed := strings.TrimRight(s, "\n")
+		var b strings.Builder
+		b.Grow(len(k) + len(trimmed) + 9)
+		b.WriteString("=== ")
+		b.WriteString(k)
+		b.WriteString(" ===\n")
+		b.WriteString(trimmed)
+		return b.String(), true
+	}
+	return k + ": " + marshalCompactNoEscape(v), false
+}
+
+func renderMultilineMapFull(m map[string]any) string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	var b strings.Builder
+	for i, k := range keys {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		entry, _ := formatMultilineMapEntry(k, m[k])
+		b.WriteString(entry)
+	}
+	return b.String()
+}
+
+func trimPlainMultilineString(s string, limit int) string {
+	trimmed := strings.TrimRight(s, "\n")
+	if len(trimmed) <= limit {
+		return trimmed
+	}
+	if limit <= 8 {
+		return trimUTF8Prefix(trimmed, max(limit, 0))
+	}
+	suffixWorst := fmt.Sprintf("\n... (+%d bytes)", len(trimmed))
+	if limit <= len(suffixWorst)+4 {
+		return trimUTF8Prefix(trimmed, max(limit-3, 0)) + "..."
+	}
+	avail := limit - len(suffixWorst)
+	prefix := trimUTF8Prefix(trimmed, avail)
+	if nl := strings.LastIndexByte(prefix, '\n'); nl > avail/2 {
+		prefix = prefix[:nl]
+	}
+	omitted := max(len(trimmed)-len(prefix), 1)
+	out := prefix + fmt.Sprintf("\n... (+%d bytes)", omitted)
+	if len(out) > limit {
+		prefix = trimUTF8Prefix(prefix, max(len(prefix)-(len(out)-limit), 0))
+		omitted = max(len(trimmed)-len(prefix), 1)
+		out = prefix + fmt.Sprintf("\n... (+%d bytes)", omitted)
+	}
+	return out
+}
+
+func compactMultilineMapForBudget(m map[string]any, budget int) (string, bool) {
+	if len(m) < 2 || budget < 64 {
+		return "", false
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	type secEntry struct {
+		idx         int
+		isMultiline bool
+		rawStr      string
+		fullText    string
+		naturalSize int
+	}
+	entries := make([]secEntry, len(keys))
+	sepBytes := len(keys) - 1
+	avail := budget - sepBytes
+	if avail < len(keys)*8 {
+		return "", false
+	}
+	for i, k := range keys {
+		fullText, isML := formatMultilineMapEntry(k, m[k])
+		raw := ""
+		if isML {
+			raw, _ = m[k].(string)
+		}
+		entries[i] = secEntry{
+			idx:         i,
+			isMultiline: isML,
+			rawStr:      raw,
+			fullText:    fullText,
+			naturalSize: len(fullText),
+		}
+	}
+
+	order := make([]int, len(keys))
+	for i := range keys {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		if entries[a].naturalSize != entries[b].naturalSize {
+			return entries[a].naturalSize - entries[b].naturalSize
+		}
+		return a - b
+	})
+
+	rendered := make([]string, len(keys))
+	rem := avail
+	left := len(keys)
+	oversized := make([]int, 0, len(keys))
+	for _, idx := range order {
+		fairShare := rem / left
+		if entries[idx].naturalSize <= fairShare {
+			rendered[idx] = entries[idx].fullText
+			rem -= entries[idx].naturalSize
+			left--
+			continue
+		}
+		oversized = append(oversized, idx)
+	}
+
+	if len(oversized) > 0 {
+		for j, idx := range oversized {
+			share := rem / (len(oversized) - j)
+			k := keys[idx]
+			var part string
+			if entries[idx].isMultiline {
+				hdr := "=== " + k + " ===\n"
+				bodyLimit := max(share-len(hdr), 0)
+				if bodyLimit > 0 {
+					part = hdr + trimPlainMultilineString(entries[idx].rawStr, bodyLimit)
+				} else {
+					part = trimUTF8Prefix(hdr, share)
+				}
+			} else {
+				prefix := k + ": "
+				valLimit := max(share-len(prefix), 4)
+				part = prefix + compactJSONValueToBudget(m[k], valLimit, 1)
+			}
+			rendered[idx] = part
+			rem -= len(part)
+		}
+	}
+
+	out := strings.Join(rendered, "\n")
+	if len(out) > budget {
+		return "", false
+	}
+	return out, true
+}
+
 func compactedResultFooterMaxLen(outputID string, origLen, keyCount int, hintSuffix string) int {
 	if outputID == "" {
-		return len("[result truncated: showed / bytes (all  keys preserved) — print filtered fields]\n") +
+		return len("[result truncated: showed / bytes (all  keys preserved)]\n") +
 			decimalLen(origLen)*2 + decimalLen(keyCount)
 	}
 	const staticLen = len("[result truncated: showed ") +
 		len("/") +
 		len(" bytes (all ") +
-		len(" keys preserved) | outputId=") +
-		len(" — call code_read({ outputId: ") +
+		len(" keys preserved) | full: code_read({ outputId: ") +
 		len(", outputOffset: 0") +
-		len(" for full raw JSON]\n")
+		len("]\n")
 	var qbuf [128]byte
 	quotedIDLen := len(strconv.AppendQuote(qbuf[:0], outputID))
-	return staticLen + decimalLen(origLen)*2 + decimalLen(keyCount) + len(outputID) + quotedIDLen + len(hintSuffix)
+	return staticLen + decimalLen(origLen)*2 + decimalLen(keyCount) + quotedIDLen + len(hintSuffix)
 }
 
 func writeCompactedResultFooter(b *strings.Builder, outputID string, shown, origLen, keyCount int, hintSuffix string) {
@@ -333,7 +500,7 @@ func writeCompactedResultFooter(b *strings.Builder, outputID string, shown, orig
 		appendInt(b, int64(origLen))
 		b.WriteString(" bytes (all ")
 		appendInt(b, int64(keyCount))
-		b.WriteString(" keys preserved) — print filtered fields]\n")
+		b.WriteString(" keys preserved)]\n")
 		return
 	}
 	b.WriteString("[result truncated: showed ")
@@ -342,11 +509,9 @@ func writeCompactedResultFooter(b *strings.Builder, outputID string, shown, orig
 	appendInt(b, int64(origLen))
 	b.WriteString(" bytes (all ")
 	appendInt(b, int64(keyCount))
-	b.WriteString(" keys preserved) | outputId=")
-	b.WriteString(outputID)
-	b.WriteString(" — call code_read({ outputId: ")
+	b.WriteString(" keys preserved) | full: code_read({ outputId: ")
 	appendQuoted(b, outputID)
 	b.WriteString(", outputOffset: 0")
 	b.WriteString(hintSuffix)
-	b.WriteString(" for full raw JSON]\n")
+	b.WriteString("]\n")
 }

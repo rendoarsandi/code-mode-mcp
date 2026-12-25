@@ -207,7 +207,7 @@ func TestReadFileRangeStagedAndErrors(t *testing.T) {
 	if m["unnumbered"] != "first\r\nsecond\r" {
 		t.Fatalf("staged unnumbered: got %q, want %q", m["unnumbered"], "first\r\nsecond\r")
 	}
-	if m["numbered"] != "   2: second\r\n   3: third\r\n   4: " {
+	if m["numbered"] != "2: second\r\n3: third\r\n4: " {
 		t.Fatalf("staged numbered: got %q", m["numbered"])
 	}
 	if m["inverted"] != "" {
