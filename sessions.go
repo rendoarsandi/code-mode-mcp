@@ -20,6 +20,7 @@ const (
 	defaultScratchMaxLines     = 500
 	defaultScratchMaxLineBytes = 16 * 1024
 	defaultScratchMaxBytes     = 256 * 1024
+	defaultCleanVMPoolSize     = 6
 )
 
 // scratchConsole stores recent debug/log output in a bounded ring buffer without bloating tool stdout.
@@ -390,6 +391,186 @@ func newConfiguredVM() *goja.Runtime {
 	installRegExpGuard(vm)
 	installBuiltinAllocLimits(vm, defaultMaxJSAllocBytes)
 	return vm
+}
+
+// cleanVMPool maintains a small bounded buffer of fresh, pre-hardened Goja VMs
+// for stateless code_read/code_exec turns. VMs are never returned to this pool
+// after execution; a single lazily-started background worker replenishes slots
+// off the request critical path.
+type cleanVMPool struct {
+	capacity int
+	newVM    func() *goja.Runtime // optional override for tests; defaults to newConfiguredVM
+
+	vms     chan *goja.Runtime
+	notify  chan struct{}
+	running atomic.Bool
+
+	mu       sync.Mutex
+	started  bool
+	stopping bool
+	stopCh   chan struct{}
+	doneCh   chan struct{}
+}
+
+var globalCleanVMPool = newCleanVMPool(defaultCleanVMPoolSize)
+
+func newCleanVMPool(capacity int) *cleanVMPool {
+	p := &cleanVMPool{
+		capacity: capacity,
+	}
+	if capacity > 0 {
+		p.vms = make(chan *goja.Runtime, capacity)
+		p.notify = make(chan struct{}, 1)
+	}
+	return p
+}
+
+func (p *cleanVMPool) createVM() *goja.Runtime {
+	if p.newVM != nil {
+		return p.newVM()
+	}
+	return newConfiguredVM()
+}
+
+func (p *cleanVMPool) start() {
+	if p.capacity <= 0 {
+		return
+	}
+	p.mu.Lock()
+	if p.started || p.stopping {
+		p.mu.Unlock()
+		return
+	}
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	p.stopCh = stopCh
+	p.doneCh = doneCh
+	p.started = true
+	p.running.Store(true)
+	go p.refillLoop(stopCh, doneCh)
+	p.mu.Unlock()
+}
+
+func (p *cleanVMPool) triggerRefill() {
+	if p.notify == nil {
+		return
+	}
+	select {
+	case p.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (p *cleanVMPool) refillLoop(stopCh <-chan struct{}, doneCh chan struct{}) {
+	defer close(doneCh)
+	for {
+		for len(p.vms) < p.capacity {
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
+			vm := p.createVM()
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
+			select {
+			case <-stopCh:
+				return
+			case p.vms <- vm:
+			}
+		}
+		select {
+		case <-stopCh:
+			return
+		case <-p.notify:
+		}
+	}
+}
+
+// acquire returns a fresh, pre-hardened Goja runtime without blocking and
+// signals the background refiller immediately.
+// When the pool is empty, it falls back immediately to synchronous creation.
+func (p *cleanVMPool) acquire() *goja.Runtime {
+	vm := p.acquireWithoutNotify()
+	p.triggerRefill()
+	return vm
+}
+
+// acquireWithoutNotify pops a fresh, pre-hardened Goja runtime without blocking
+// (falling back synchronously when empty) and lazily starts the background
+// refiller on first use, letting callers defer triggerRefill until turn end so
+// background VM construction does not contend with the active request.
+func (p *cleanVMPool) acquireWithoutNotify() *goja.Runtime {
+	if p.capacity <= 0 {
+		return p.createVM()
+	}
+	if !p.running.Load() {
+		p.start()
+	}
+	select {
+	case vm := <-p.vms:
+		return vm
+	default:
+		return p.createVM()
+	}
+}
+
+func (p *cleanVMPool) drainBuffered() {
+	if p.vms == nil {
+		return
+	}
+	for {
+		select {
+		case <-p.vms:
+		default:
+			return
+		}
+	}
+}
+
+func (p *cleanVMPool) len() int {
+	if p.vms == nil {
+		return 0
+	}
+	return len(p.vms)
+}
+
+// close stops the background refiller goroutine (if running), waits for it to
+// exit, and drains any idle buffered VMs so tests and server exit leak zero
+// goroutines or heap. Subsequent acquire calls lazily restart the refiller.
+func (p *cleanVMPool) close() {
+	p.mu.Lock()
+	if !p.started {
+		if p.stopping {
+			doneCh := p.doneCh
+			p.mu.Unlock()
+			<-doneCh
+			p.drainBuffered()
+			return
+		}
+		p.mu.Unlock()
+		p.drainBuffered()
+		return
+	}
+	stopCh := p.stopCh
+	doneCh := p.doneCh
+	p.started = false
+	p.stopping = true
+	p.running.Store(false)
+	close(stopCh)
+	p.mu.Unlock()
+
+	<-doneCh
+	p.drainBuffered()
+
+	p.mu.Lock()
+	p.stopping = false
+	p.stopCh = nil
+	p.doneCh = nil
+	p.mu.Unlock()
 }
 
 func (s *vmSession) setCwd(dir string) {

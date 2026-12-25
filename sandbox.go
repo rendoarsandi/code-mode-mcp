@@ -394,7 +394,7 @@ func prepareExecSessionVM(sess *vmSession, configuredRoot, absRoot string) (*goj
 		}
 		return vm, sess.scratch, sess.holder
 	}
-	return newConfiguredVM(), newScratchConsole(defaultScratchMaxLines), &sandboxHolder{}
+	return globalCleanVMPool.acquireWithoutNotify(), newScratchConsole(defaultScratchMaxLines), &sandboxHolder{}
 }
 
 func newExecSandbox(req ExecRequest, cfg execConfig, absRoot, configuredRoot string, pinnedRoot *safepath.Root, ctx context.Context, scratch *scratchConsole, sess *vmSession) *sandbox {
@@ -787,6 +787,9 @@ func runCodeExec(req ExecRequest) (res ExecResult) {
 	defer cancel()
 
 	vm, scratch, holder := prepareExecSessionVM(sess, configuredRoot, absRoot)
+	if sess == nil {
+		defer globalCleanVMPool.triggerRefill()
+	}
 
 	sb := newExecSandbox(req, cfg, absRoot, configuredRoot, pinnedRoot, ctx, scratch, sess)
 	defer sb.cleanupTmpDir()

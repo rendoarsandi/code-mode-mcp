@@ -187,6 +187,7 @@ func run(
 		defer closeGlobalNetPolicy()
 	}
 
+	defer globalCleanVMPool.close()
 	defer globalSessionPool.closeAll()
 	defer globalJobs.KillAll()
 	if err := serve(stdin, stdout, workers); err != nil {
