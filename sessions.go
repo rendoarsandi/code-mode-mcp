@@ -385,6 +385,7 @@ func sessionPoolKey(id string, readOnly bool) string {
 func newConfiguredVM() *goja.Runtime {
 	vm := goja.New()
 	vm.SetFieldNameMapper(goja.TagFieldNameMapper("json", true))
+	installBuiltinAllocLimits(vm, defaultMaxJSAllocBytes)
 	return vm
 }
 
