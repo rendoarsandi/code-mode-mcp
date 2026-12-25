@@ -1308,3 +1308,360 @@ func TestUnifiedEnvelopeAssemblerFinalInvariant(t *testing.T) {
 		})
 	}
 }
+
+func TestRenderExecStdoutBudgetedReTrim(t *testing.T) {
+	const outID = "out_0123456789abcdef0123456789abcdef"
+
+	t.Run("recomputes_shown_dropped_and_nextOffset_on_retrim", func(t *testing.T) {
+		res := ExecResult{
+			Stdout:     strings.Repeat("a", 2000),
+			Truncated:  true,
+			TotalBytes: 5000,
+			ShownBytes: 2000,
+			OutputId:   outID,
+			NextOffset: 2000,
+		}
+		budget := 600
+		got := renderExecStdoutBudgeted(res, budget)
+		if len(got) > budget {
+			t.Fatalf("re-trimmed output exceeded budget %d: got %d bytes\n%s", budget, len(got), got)
+		}
+		idx := strings.Index(got, "\n[truncated:")
+		if idx <= 0 {
+			t.Fatalf("expected trimmed stdout followed by truncation notice, got:\n%s", got)
+		}
+		emittedStdout := got[:idx]
+		notice := got[idx+1:]
+		wantShown := len(emittedStdout)
+		wantDropped := res.TotalBytes - wantShown
+		wantPrefix := fmt.Sprintf("[truncated: showed %d/%d bytes (%d dropped) | outputId=%s nextOffset=%d — call code_read({ outputId: %q, outputOffset: %d",
+			wantShown, res.TotalBytes, wantDropped, outID, wantShown, outID, wantShown)
+		if !strings.HasPrefix(notice, wantPrefix) {
+			t.Fatalf("notice mismatch:\ngot:  %q\nwant prefix: %q", notice, wantPrefix)
+		}
+	})
+
+	t.Run("preserves_nonzero_outputOffset_on_retrim", func(t *testing.T) {
+		res := ExecResult{
+			Stdout:       strings.Repeat("b", 1500),
+			Truncated:    true,
+			TotalBytes:   12000,
+			ShownBytes:   1500,
+			OutputId:     outID,
+			OutputOffset: 5000,
+			NextOffset:   6500,
+		}
+		budget := 550
+		got := renderExecStdoutBudgeted(res, budget)
+		if len(got) > budget {
+			t.Fatalf("re-trimmed output exceeded budget %d: got %d bytes", budget, len(got))
+		}
+		idx := strings.Index(got, "\n[truncated:")
+		if idx <= 0 {
+			t.Fatalf("expected trimmed stdout followed by truncation notice, got:\n%s", got)
+		}
+		wantShown := idx
+		wantNext := res.OutputOffset + wantShown
+		wantFragment := fmt.Sprintf("showed %d/%d bytes (%d dropped) | outputId=%s nextOffset=%d",
+			wantShown, res.TotalBytes, res.TotalBytes-wantShown, outID, wantNext)
+		if !strings.Contains(got, wantFragment) {
+			t.Fatalf("expected notice containing %q, got:\n%s", wantFragment, got)
+		}
+		wantHint := fmt.Sprintf("outputOffset: %d", wantNext)
+		if !strings.Contains(got, wantHint) {
+			t.Fatalf("expected continuation hint containing %q, got:\n%s", wantHint, got)
+		}
+	})
+
+	t.Run("two_pass_converges_when_dropped_digit_width_grows", func(t *testing.T) {
+		// Original dropped = 100 (3 digits); after re-trimming to ~40 bytes, dropped = 1000+ (4 digits).
+		res := ExecResult{
+			Stdout:     strings.Repeat("d", 950),
+			Truncated:  true,
+			TotalBytes: 1050,
+			ShownBytes: 950,
+			OutputId:   outID,
+			NextOffset: 950,
+		}
+		var origNotice strings.Builder
+		writeExecTruncationNotice(&origNotice, res)
+		// Choose a tight budget where pass 1 leaves ~50 bytes so dropped jumps from 3 to 4 digits.
+		for delta := 1; delta <= 80; delta++ {
+			budget := origNotice.Len() + delta
+			got := renderExecStdoutBudgeted(res, budget)
+			if len(got) > budget {
+				t.Fatalf("delta=%d: output len %d exceeded budget %d\n%s", delta, len(got), budget, got)
+			}
+			if !utf8.ValidString(got) {
+				t.Fatalf("delta=%d: invalid UTF-8 output", delta)
+			}
+		}
+	})
+
+	t.Run("zero_stdout_bytes_fit_does_not_fallback_to_untrimmed_len", func(t *testing.T) {
+		res := ExecResult{
+			Stdout:     strings.Repeat("z", 1200),
+			Truncated:  true,
+			TotalBytes: 5000,
+			ShownBytes: 1200,
+			OutputId:   outID,
+			NextOffset: 1200,
+		}
+		zeroRes := res
+		zeroRes.Stdout = ""
+		zeroRes.ShownBytes = 0
+		zeroRes.NextOffset = 0
+		var zeroNotice strings.Builder
+		writeExecTruncationNotice(&zeroNotice, zeroRes)
+
+		// Budget equals exact zero-stdout full notice length: zero stdout bytes fit.
+		budget := zeroNotice.Len()
+		got := renderExecStdoutBudgeted(res, budget)
+		if len(got) > budget {
+			t.Fatalf("output len %d exceeded budget %d", len(got), budget)
+		}
+		if !strings.Contains(got, "showed 0/5000 bytes (5000 dropped)") {
+			t.Fatalf("expected showed 0/5000 bytes (5000 dropped), got:\n%s", got)
+		}
+		if !strings.Contains(got, "outputOffset: 0") {
+			t.Fatalf("expected outputOffset: 0, got:\n%s", got)
+		}
+	})
+
+	t.Run("tight_budget_compact_fallback_and_raw_trim", func(t *testing.T) {
+		res := ExecResult{
+			Stdout:       strings.Repeat("x", 1000),
+			Truncated:    true,
+			TotalBytes:   4000,
+			ShownBytes:   1000,
+			OutputId:     outID,
+			OutputOffset: 100,
+			NextOffset:   1100,
+		}
+
+		// Budget smaller than full notice (~240B) but large enough for stdout + compact notice.
+		budgetWithStdout := 140
+		gotWithStdout := renderExecStdoutBudgeted(res, budgetWithStdout)
+		if len(gotWithStdout) > budgetWithStdout {
+			t.Fatalf("compact output exceeded budget %d: got %d", budgetWithStdout, len(gotWithStdout))
+		}
+		idx := strings.Index(gotWithStdout, "\n[truncated | outputId=")
+		if idx <= 0 {
+			t.Fatalf("expected partial stdout + compact notice, got %q", gotWithStdout)
+		}
+		wantNext := res.OutputOffset + idx
+		wantCompact := fmt.Sprintf("[truncated | outputId=%s nextOffset=%d]\n", outID, wantNext)
+		if gotWithStdout[idx+1:] != wantCompact {
+			t.Fatalf("compact notice mismatch:\ngot:  %q\nwant: %q", gotWithStdout[idx+1:], wantCompact)
+		}
+
+		// Budget only large enough for compact notice with zero stdout bytes.
+		minCompact := fmt.Sprintf("[truncated | outputId=%s nextOffset=%d]\n", outID, res.OutputOffset)
+		gotNoticeOnly := renderExecStdoutBudgeted(res, len(minCompact))
+		if gotNoticeOnly != minCompact {
+			t.Fatalf("notice-only compact fallback mismatch:\ngot:  %q\nwant: %q", gotNoticeOnly, minCompact)
+		}
+
+		// Budget smaller than even compact notice falls back to raw UTF-8 prefix trim.
+		tinyBudget := 20
+		gotTiny := renderExecStdoutBudgeted(res, tinyBudget)
+		if len(gotTiny) > tinyBudget {
+			t.Fatalf("tiny fallback exceeded budget %d: got %d", tinyBudget, len(gotTiny))
+		}
+		if gotTiny != strings.Repeat("x", tinyBudget-1)+"\n" {
+			t.Fatalf("unexpected tiny fallback: %q", gotTiny)
+		}
+
+		// Empty stdout with truncated flag also uses compact fallback when full notice doesn't fit.
+		emptyRes := res
+		emptyRes.Stdout = ""
+		emptyRes.ShownBytes = 0
+		gotEmptyCompact := renderExecStdoutBudgeted(emptyRes, len(minCompact))
+		if gotEmptyCompact != minCompact {
+			t.Fatalf("empty-stdout compact fallback mismatch:\ngot:  %q\nwant: %q", gotEmptyCompact, minCompact)
+		}
+	})
+
+	t.Run("head_plus_tail_retrim_clamps_nextOffset_to_head_len", func(t *testing.T) {
+		head := strings.Repeat("H", 400)
+		marker := "... [omitted 8000 bytes] ..."
+		tail := strings.Repeat("T", 400)
+		res := ExecResult{
+			Stdout:     head + "\n" + marker + "\n" + tail,
+			Truncated:  true,
+			TotalBytes: 8800,
+			ShownBytes: len(head) + len(tail),
+			OutputId:   outID,
+			NextOffset: len(head), // head-plus-tail sets NextOffset = len(head)
+		}
+
+		// Case 1: Re-trimmed stdout is longer than len(head) (extends into marker/tail):
+		// NextOffset must stay clamped at len(head) = 400 so pagination never skips the omitted middle.
+		budgetPastHead := 820
+		gotPastHead := renderExecStdoutBudgeted(res, budgetPastHead)
+		if len(gotPastHead) > budgetPastHead {
+			t.Fatalf("past-head output exceeded budget %d: got %d", budgetPastHead, len(gotPastHead))
+		}
+		idx := strings.Index(gotPastHead, "\n[truncated:")
+		if idx <= len(head) {
+			t.Fatalf("expected emitted stdout > len(head)=%d, got %d\n%s", len(head), idx, gotPastHead)
+		}
+		wantPastHead := fmt.Sprintf("showed %d/%d bytes (%d dropped) | outputId=%s nextOffset=%d",
+			idx, res.TotalBytes, res.TotalBytes-idx, outID, len(head))
+		if !strings.Contains(gotPastHead, wantPastHead) {
+			t.Fatalf("expected clamped nextOffset=%d in notice (%q), got:\n%s", len(head), wantPastHead, gotPastHead)
+		}
+
+		// Case 2: Re-trimmed stdout is shorter than len(head):
+		// NextOffset must shrink to len(shown) so pagination resumes right after the shown prefix of head.
+		budgetBeforeHead := 450
+		gotBeforeHead := renderExecStdoutBudgeted(res, budgetBeforeHead)
+		if len(gotBeforeHead) > budgetBeforeHead {
+			t.Fatalf("before-head output exceeded budget %d: got %d", budgetBeforeHead, len(gotBeforeHead))
+		}
+		idx2 := strings.Index(gotBeforeHead, "\n[truncated:")
+		if idx2 <= 0 || idx2 >= len(head) {
+			t.Fatalf("expected 0 < emitted stdout < len(head)=%d, got %d\n%s", len(head), idx2, gotBeforeHead)
+		}
+		wantBeforeHead := fmt.Sprintf("showed %d/%d bytes (%d dropped) | outputId=%s nextOffset=%d",
+			idx2, res.TotalBytes, res.TotalBytes-idx2, outID, idx2)
+		if !strings.Contains(gotBeforeHead, wantBeforeHead) {
+			t.Fatalf("expected shrunk nextOffset=%d in notice (%q), got:\n%s", idx2, wantBeforeHead, gotBeforeHead)
+		}
+	})
+}
+
+func TestFinalizeExecResultRejectedPromiseAndDiffMetaBudget(t *testing.T) {
+	t.Run("rejected_promise_with_large_stdout_sizes_before_truncation", func(t *testing.T) {
+		dir := t.TempDir()
+		code := `
+			for (let i = 0; i < 400; i++) {
+				print("line-" + String(i).padStart(4, "0") + ":" + "x".repeat(40));
+			}
+			return Promise.reject(new Error("async failure: " + "E".repeat(400)));
+		`
+		res := runCodeExec(ExecRequest{
+			Code:       code,
+			Cwd:        dir,
+			ReadOnly:   true,
+			MaxOutByte: maxOutByteLimit,
+		})
+		if !strings.Contains(res.Error, "Promise rejected:") {
+			t.Fatalf("expected rejected promise error, got %q", res.Error)
+		}
+		if !res.Truncated || res.OutputId == "" || res.NextOffset <= 0 {
+			t.Fatalf("expected truncated stdout with outputId and nextOffset, got truncated=%v id=%q nextOffset=%d",
+				res.Truncated, res.OutputId, res.NextOffset)
+		}
+		formatted := formatExecResult(res)
+		if len(formatted) > maxOutByteLimit {
+			t.Fatalf("formatted output exceeded %d bytes: got %d", maxOutByteLimit, len(formatted))
+		}
+		// Because res.Error was finalized before stdout sizing, formatExecResult should not need to shrink
+		// res.ShownBytes / res.NextOffset from what finalizeExecResult computed.
+		wantNotice := fmt.Sprintf("showed %d/%d bytes (%d dropped) | outputId=%s nextOffset=%d",
+			res.ShownBytes, res.TotalBytes, res.TotalBytes-res.ShownBytes, res.OutputId, res.NextOffset)
+		if !strings.Contains(formatted, wantNotice) {
+			t.Fatalf("expected formatted notice to match finalized offsets (%q), got tail:\n%s",
+				wantNotice, formatted[max(0, len(formatted)-700):])
+		}
+		if !strings.Contains(formatted, "--- error ---\nPromise rejected:") {
+			t.Fatalf("expected error block in formatted output, got tail:\n%s", formatted[max(0, len(formatted)-700):])
+		}
+
+		// Continuation via code_read at res.NextOffset must succeed and stay within envelope.
+		nextPage := runCodeExec(ExecRequest{
+			Cwd:          dir,
+			ReadOnly:     true,
+			OutputId:     res.OutputId,
+			OutputOffset: res.NextOffset,
+			MaxOutByte:   maxOutByteLimit,
+		})
+		if nextPage.Error != "" {
+			t.Fatalf("continuation page failed: %s", nextPage.Error)
+		}
+		if len(formatExecResult(nextPage)) > maxOutByteLimit {
+			t.Fatalf("continuation page exceeded %d bytes", maxOutByteLimit)
+		}
+	})
+
+	t.Run("resolved_undefined_and_null_promises_do_not_reserve_result_omission", func(t *testing.T) {
+		dir := t.TempDir()
+		for _, expr := range []string{"Promise.resolve(undefined)", "Promise.resolve(null)"} {
+			res := runCodeExec(ExecRequest{
+				Code:       `print("A".repeat(15000)); return ` + expr + `;`,
+				Cwd:        dir,
+				ReadOnly:   true,
+				MaxOutByte: maxOutByteLimit,
+			})
+			if res.Error != "" {
+				t.Fatalf("%s: unexpected error: %s", expr, res.Error)
+			}
+			if res.Result != nil {
+				t.Fatalf("%s: expected nil Result, got %#v", expr, res.Result)
+			}
+			formatted := formatExecResult(res)
+			if len(formatted) > maxOutByteLimit {
+				t.Fatalf("%s: exceeded %d bytes: got %d", expr, maxOutByteLimit, len(formatted))
+			}
+			if strings.Contains(formatted, "[result omitted:") {
+				t.Fatalf("%s: did not expect result omitted notice", expr)
+			}
+		}
+	})
+
+	t.Run("diff_present_metadata_budget_uses_compact_edited_count", func(t *testing.T) {
+		dir := t.TempDir()
+		// Create 6 files with long paths so verbose metadata (~240B) is much larger than compact ("6 files").
+		var script strings.Builder
+		for i := range 6 {
+			rel := fmt.Sprintf("internal/subsystem/component_long_dir_%02d/implementation_file_%02d.txt", i, i)
+			abs := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(abs, []byte("before\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			fmt.Fprintf(&script, "fs.write(%q, \"after\\n\");\n", rel)
+		}
+		// Print stdout that fits when compact metadata is used, verifying no over-reservation.
+		script.WriteString(`print("S".repeat(9000));`)
+
+		res := runCodeExec(ExecRequest{
+			Code:       script.String(),
+			Cwd:        dir,
+			DiffMode:   "stat",
+			MaxOutByte: maxOutByteLimit,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		if len(res.EditedFiles) != 6 {
+			t.Fatalf("expected 6 edited files, got %d", len(res.EditedFiles))
+		}
+		if len(res.Diffs) == 0 {
+			t.Fatalf("expected non-empty diffs")
+		}
+		verboseMetaLen := execMetaLen(ExecResult{
+			DurationMs:  res.DurationMs,
+			SessionId:   res.SessionId,
+			EditedFiles: res.EditedFiles,
+		}, false)
+		compactMetaLen := execMetaLen(res, true)
+		if verboseMetaLen-compactMetaLen < 150 {
+			t.Fatalf("expected verbose meta (%d) to exceed compact meta (%d) by at least 150 bytes", verboseMetaLen, compactMetaLen)
+		}
+
+		formatted := formatExecResult(res)
+		if len(formatted) > maxOutByteLimit {
+			t.Fatalf("formatted output exceeded %d bytes: got %d", maxOutByteLimit, len(formatted))
+		}
+		if !strings.Contains(formatted, "| edited=6 files]") {
+			t.Fatalf("expected compact edited=6 files footer, got tail: %q", formatted[max(0, len(formatted)-120):])
+		}
+		if res.Truncated {
+			t.Fatalf("expected 9000B stdout + stat diffs + compact meta to fit without truncation")
+		}
+	})
+}
