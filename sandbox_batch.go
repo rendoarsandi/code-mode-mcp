@@ -732,7 +732,7 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			}
 			raw, re := parseRegexArgWithLabel(vm, patVal, sig, fmt.Sprintf("item %d pattern", i))
 			itemIC := baseOpts.ignoreCase
-			if b, ok := o.optBoolDefined("ignoreCase"); ok {
+			if b, ok := o.optBool("ignoreCase"); ok {
 				itemIC = b
 			}
 			itemFlags := baseOpts.flags

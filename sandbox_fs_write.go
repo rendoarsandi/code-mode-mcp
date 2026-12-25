@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"unicode"
@@ -93,18 +94,18 @@ func parseFSEditOptsWithSpec(vm *goja.Runtime, v goja.Value, def fsEditOpts, sig
 	} else {
 		o.rejectUnknown(vm, sig, "optional", "soft", "replaceAll", "all", "wholeWord", "expectCount", "maxReplacements")
 	}
-	if b, ok := o.optBoolDefined("optional"); ok {
+	if b, ok := o.optBool("optional"); ok {
 		out.optional = b
 	}
-	if b, ok := o.optBoolDefined("soft"); ok {
+	if b, ok := o.optBool("soft"); ok {
 		out.soft = b
 	}
-	if b, ok := o.optBoolDefined("replaceAll"); ok {
+	if b, ok := o.optBool("replaceAll"); ok {
 		out.replaceAll = b
-	} else if b, ok := o.optBoolDefined("all"); ok {
+	} else if b, ok := o.optBool("all"); ok {
 		out.replaceAll = b
 	}
-	if b, ok := o.optBoolDefined("wholeWord"); ok {
+	if b, ok := o.optBool("wholeWord"); ok {
 		out.wholeWord = b
 	}
 	if n, ok := o.optPosInt("expectCount"); ok {
@@ -127,7 +128,7 @@ func parseFSEditSpecs(vm *goja.Runtime, sb *sandbox, rel string, call goja.Funct
 				}
 				return parseFSMultiEditSpecs(vm, sb, obj, topOpts, baseOpts, fnName), true
 			}
-			if obj.ClassName() == "Object" && len(call.Arguments) <= 3 {
+			if obj.ClassName() == "Object" {
 				var topOpts goja.Value
 				if len(call.Arguments) >= 3 {
 					topOpts = call.Arguments[2]
@@ -469,18 +470,33 @@ func fsReplaceAllMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goj
 
 	specs, isMulti := parseFSEditSpecs(vm, sb, "<batch>", call, fsEditOpts{replaceAll: true, optional: true}, fnName)
 	canFastSkip := true
+	allOptional := true
+	missingSoft := true
 	for _, sp := range specs {
 		if !sp.opts.optional || sp.opts.expectCount > 0 {
 			canFastSkip = false
-			break
+		}
+		if !sp.opts.optional {
+			allOptional = false
+			if !sp.opts.soft {
+				missingSoft = false
+			}
 		}
 	}
 
-	changedFiles := make([]map[string]any, 0, min(len(paths), 16))
+	type preparedReplaceAllEdit struct {
+		abs      string
+		rel      string
+		curBytes []byte
+		origData []byte
+		hasOrig  bool
+		fileOcc  int
+	}
+	prepared := make([]preparedReplaceAllEdit, 0, min(len(paths), 16))
 	var softErrs []map[string]any
-	totalOcc := 0
 	seenAbs := make(map[string]struct{}, len(paths))
 
+	// Phase 1: resolve, check write policy, read, and validate all specs before staging any write.
 	for i, pathArg := range paths {
 		checkJSLoopCtx(vm, sb.ctx, i)
 		abs, rel, err := sb.resolvePath(pathArg)
@@ -497,6 +513,17 @@ func fsReplaceAllMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goj
 		_, wasStaged := sb.staged[abs]
 		data, err := sb.readFileBytes(abs)
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				if allOptional {
+					continue
+				}
+				msg := fmt.Sprintf("%s: file not found: %s", fnName, rel)
+				if missingSoft {
+					softErrs = append(softErrs, map[string]any{"file": rel, "occurrences": 0, "error": msg})
+					continue
+				}
+				panic(vm.NewGoError(errors.New(msg)))
+			}
 			panic(vm.NewGoError(err))
 		}
 		if canFastSkip {
@@ -537,13 +564,27 @@ func fsReplaceAllMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goj
 		if editsApplied == 0 || bytes.Equal(curBytes, data) {
 			continue
 		}
-		if err := sb.stageWriteResolved(abs, rel, curBytes, data, !wasStaged); err != nil {
+		prepared = append(prepared, preparedReplaceAllEdit{
+			abs:      abs,
+			rel:      rel,
+			curBytes: curBytes,
+			origData: data,
+			hasOrig:  !wasStaged,
+			fileOcc:  fileOcc,
+		})
+	}
+
+	// Phase 2: stage all validated edits.
+	changedFiles := make([]map[string]any, 0, len(prepared))
+	totalOcc := 0
+	for _, edit := range prepared {
+		if err := sb.stageWriteResolved(edit.abs, edit.rel, edit.curBytes, edit.origData, edit.hasOrig); err != nil {
 			panic(vm.NewGoError(err))
 		}
-		totalOcc += fileOcc
+		totalOcc += edit.fileOcc
 		changedFiles = append(changedFiles, map[string]any{
-			"file":        rel,
-			"occurrences": fileOcc,
+			"file":        edit.rel,
+			"occurrences": edit.fileOcc,
 		})
 	}
 
@@ -669,7 +710,7 @@ func fsEditLines(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Val
 		if s, ok := o.optString("expectEnd"); ok {
 			expectEnd = s
 		}
-		if b, ok := o.optBoolDefined("soft"); ok {
+		if b, ok := o.optBool("soft"); ok {
 			soft = b
 		}
 	}

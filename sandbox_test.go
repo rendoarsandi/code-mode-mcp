@@ -6004,9 +6004,6 @@ func TestJSOptsNullUndefinedAndZeroHandling(t *testing.T) {
 	if _, ok := empty.optBool("k"); ok {
 		t.Fatal("nil jsOpts.optBool should return ok=false")
 	}
-	if _, ok := empty.optBoolDefined("k"); ok {
-		t.Fatal("nil jsOpts.optBoolDefined should return ok=false")
-	}
 	if _, ok := empty.optInt("k"); ok {
 		t.Fatal("nil jsOpts.optInt should return ok=false")
 	}
@@ -6055,18 +6052,12 @@ func TestJSOptsNullUndefinedAndZeroHandling(t *testing.T) {
 		}
 	}
 
-	// optBoolDefined treats null as false (ok=true), while undefined/missing remain ok=false.
-	if b, ok := o.optBoolDefined("nullVal"); !ok || b {
-		t.Fatalf("optBoolDefined(nullVal) = (%v, %v), want (false, true)", b, ok)
+	// optBool treats explicit true/false as set (ok=true), while null/undefined/missing return ok=false.
+	if b, ok := o.optBool("boolTrue"); !ok || !b {
+		t.Fatalf("optBool(boolTrue) = (%v, %v), want (true, true)", b, ok)
 	}
-	if _, ok := o.optBoolDefined("undefVal"); ok {
-		t.Fatal("optBoolDefined(undefVal) should return ok=false")
-	}
-	if _, ok := o.optBoolDefined("missing"); ok {
-		t.Fatal("optBoolDefined(missing) should return ok=false")
-	}
-	if b, ok := o.optBoolDefined("boolTrue"); !ok || !b {
-		t.Fatalf("optBoolDefined(boolTrue) = (%v, %v), want (true, true)", b, ok)
+	if b, ok := o.optBool("boolFalse"); !ok || b {
+		t.Fatalf("optBool(boolFalse) = (%v, %v), want (false, true)", b, ok)
 	}
 
 	// optInt accepts 0 and negatives; optPosInt requires > 0.
@@ -6109,37 +6100,56 @@ func TestFSEditMultiEditNullBoolOverrides(t *testing.T) {
 	filePath := filepath.Join(ws, "sample.txt")
 	mustWriteFile(t, filePath, "alpha\nbeta\n")
 
-	// Top-level defaults set optional:true and soft:true; item overrides optional:null (=> false)
-	// so missing target fails instead of being skipped, while still returning a soft error object.
-	res := runCodeExec(ExecRequest{
+	// Top-level defaults set optional:true and soft:true; item optional:null inherits optional:true
+	// so missing target is skipped cleanly.
+	resInherit := runCodeExec(ExecRequest{
 		Cwd: ws,
 		Code: `fs.edit("sample.txt", [
 			{ target: "MISSING", replacement: "X", optional: null }
 		], { optional: true, soft: true })`,
 	})
-	if res.Error != "" {
-		t.Fatalf("expected soft failure object, got runtime error: %s", res.Error)
+	if resInherit.Error != "" {
+		t.Fatalf("expected optional:null to inherit optional:true, got runtime error: %s", resInherit.Error)
 	}
-	m, ok := res.Result.(map[string]any)
+	mInherit, ok := resInherit.Result.(map[string]any)
 	if !ok {
-		t.Fatalf("expected map result, got %T", res.Result)
+		t.Fatalf("expected map result, got %T", resInherit.Result)
 	}
-	if okVal, _ := m["ok"].(bool); okVal {
-		t.Fatalf("expected optional:null to override inherited optional:true and fail, got %+v", m)
+	if okVal, _ := mInherit["ok"].(bool); !okVal {
+		t.Fatalf("expected optional:null to inherit optional:true and succeed, got %+v", mInherit)
 	}
 
-	// Item overrides both optional:null and soft:null (=> false), so missing target throws.
+	// Explicit optional:false overrides optional:true while soft:null inherits soft:true,
+	// returning a soft failure object.
+	resSoft := runCodeExec(ExecRequest{
+		Cwd: ws,
+		Code: `fs.edit("sample.txt", [
+			{ target: "MISSING", replacement: "X", optional: false, soft: null }
+		], { optional: true, soft: true })`,
+	})
+	if resSoft.Error != "" {
+		t.Fatalf("expected soft failure object, got runtime error: %s", resSoft.Error)
+	}
+	mSoft, ok := resSoft.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map result, got %T", resSoft.Result)
+	}
+	if okVal, _ := mSoft["ok"].(bool); okVal {
+		t.Fatalf("expected explicit optional:false to override inherited optional:true and fail, got %+v", mSoft)
+	}
+
+	// Explicit optional:false and soft:false override defaults, so missing target throws.
 	resThrow := runCodeExec(ExecRequest{
 		Cwd: ws,
 		Code: `fs.edit("sample.txt", [
-			{ target: "MISSING", replacement: "X", optional: null, soft: null }
+			{ target: "MISSING", replacement: "X", optional: false, soft: false }
 		], { optional: true, soft: true })`,
 	})
 	if resThrow.Error == "" || !strings.Contains(resThrow.Error, "not found") {
-		t.Fatalf("expected thrown error when optional:null and soft:null override defaults, got err=%q result=%v", resThrow.Error, resThrow.Result)
+		t.Fatalf("expected thrown error when optional:false and soft:false override defaults, got err=%q result=%v", resThrow.Error, resThrow.Result)
 	}
 
-	// fs.editLines with soft:null must throw rather than returning a soft error object.
+	// fs.editLines with soft:null inherits default soft:false and throws on expectStart mismatch.
 	resLines := runCodeExec(ExecRequest{
 		Cwd: ws,
 		Code: `fs.editLines("sample.txt", 1, 1, "gamma", {
@@ -6227,18 +6237,21 @@ func TestFSEditMultiNullBooleanOverrides(t *testing.T) {
 	ws := t.TempDir()
 	path := filepath.Join(ws, "sample.txt")
 
-	// 1. optional: top-level true, item null overrides to false (fails on missing target),
-	//    while undefined inherits true (skips missing target).
+	// 1. optional: top-level true; both undefined and null inherit true (skip missing target),
+	//    while explicit false overrides to false (fails on missing target).
 	mustWriteFile(t, path, "alpha\nbeta\n")
 	res := runCodeExec(ExecRequest{
 		Cwd: ws,
 		Code: `({
-			inherited: fs.edit("sample.txt", [
+			inheritedUndef: fs.edit("sample.txt", [
 				{ target: "missing", replacement: "x", optional: undefined },
 				{ target: "alpha", replacement: "ALPHA" }
 			], { optional: true }),
-			overridden: fs.edit("sample.txt", [
+			inheritedNull: fs.edit("sample.txt", [
 				{ target: "missing", replacement: "x", optional: null }
+			], { optional: true, soft: true }),
+			overriddenFalse: fs.edit("sample.txt", [
+				{ target: "missing", replacement: "x", optional: false }
 			], { optional: true, soft: true })
 		})`,
 	})
@@ -6246,40 +6259,59 @@ func TestFSEditMultiNullBooleanOverrides(t *testing.T) {
 		t.Fatalf("unexpected error: %s", res.Error)
 	}
 	m := res.Result.(map[string]any)
-	inherited := m["inherited"].(map[string]any)
-	if inherited["ok"] != true || inherited["changed"] != true {
-		t.Fatalf("expected inherited optional=true to succeed, got %+v", inherited)
+	inheritedUndef := m["inheritedUndef"].(map[string]any)
+	if inheritedUndef["ok"] != true || inheritedUndef["changed"] != true {
+		t.Fatalf("expected optional:undefined to inherit true and succeed, got %+v", inheritedUndef)
 	}
-	overridden := m["overridden"].(map[string]any)
+	inheritedNull := m["inheritedNull"].(map[string]any)
+	if inheritedNull["ok"] != true || inheritedNull["changed"] != false {
+		t.Fatalf("expected optional:null to inherit true and succeed without changes, got %+v", inheritedNull)
+	}
+	overridden := m["overriddenFalse"].(map[string]any)
 	if overridden["ok"] != false || overridden["changed"] != false {
-		t.Fatalf("expected item optional:null to override top-level optional:true and fail, got %+v", overridden)
+		t.Fatalf("expected explicit optional:false to override top-level optional:true and fail, got %+v", overridden)
 	}
 	if errMsg, _ := overridden["error"].(string); !strings.Contains(errMsg, "not found") {
-		t.Fatalf("expected not found error for optional:null override, got %q", errMsg)
+		t.Fatalf("expected not found error for optional:false override, got %q", errMsg)
 	}
 
-	// 2. soft: top-level true, item null overrides to false (throws instead of returning soft error).
+	// 2. soft: top-level true; item null inherits true (returns soft error), while explicit false throws.
 	res = runCodeExec(ExecRequest{
 		Cwd: ws,
 		Code: `fs.edit("sample.txt", [
 			{ target: "missing", replacement: "x", soft: null }
 		], { soft: true })`,
 	})
+	if res.Error != "" {
+		t.Fatalf("expected soft:null to inherit soft:true and return soft error, got runtime error=%q", res.Error)
+	}
+	if sm, ok := res.Result.(map[string]any); !ok || sm["ok"] != false {
+		t.Fatalf("expected soft failure object for soft:null, got %+v", res.Result)
+	}
+	res = runCodeExec(ExecRequest{
+		Cwd: ws,
+		Code: `fs.edit("sample.txt", [
+			{ target: "missing", replacement: "x", soft: false }
+		], { soft: true })`,
+	})
 	if !strings.Contains(res.Error, "not found") {
-		t.Fatalf("expected hard throw when soft:null overrides soft:true, got error=%q result=%+v", res.Error, res.Result)
+		t.Fatalf("expected hard throw when explicit soft:false overrides soft:true, got error=%q result=%+v", res.Error, res.Result)
 	}
 
-	// 3. replaceAll: top-level true, item null overrides to false (fails on multiple matches),
-	//    while undefined inherits true (replaces all matches).
+	// 3. replaceAll: top-level true; both undefined and null inherit true (replace all matches),
+	//    while explicit false overrides to false (fails on multiple matches).
 	mustWriteFile(t, path, "dup dup\nkeep keep\n")
 	res = runCodeExec(ExecRequest{
 		Cwd: ws,
 		Code: `({
-			overridden: fs.edit("sample.txt", [
-				{ target: "dup", replacement: "ONE", replaceAll: null }
+			overriddenFalse: fs.edit("sample.txt", [
+				{ target: "dup", replacement: "ONE", replaceAll: false }
 			], { replaceAll: true, soft: true }),
-			inherited: fs.edit("sample.txt", [
-				{ target: "dup", replacement: "ALL", replaceAll: undefined }
+			inheritedNull: fs.edit("sample.txt", [
+				{ target: "dup", replacement: "ALL", replaceAll: null }
+			], { replaceAll: true }),
+			inheritedUndef: fs.edit("sample.txt", [
+				{ target: "keep", replacement: "KEEP", replaceAll: undefined }
 			], { replaceAll: true })
 		})`,
 	})
@@ -6287,26 +6319,33 @@ func TestFSEditMultiNullBooleanOverrides(t *testing.T) {
 		t.Fatalf("unexpected error: %s", res.Error)
 	}
 	m = res.Result.(map[string]any)
-	overridden = m["overridden"].(map[string]any)
+	overridden = m["overriddenFalse"].(map[string]any)
 	if overridden["ok"] != false || !strings.Contains(overridden["error"].(string), "matched 2 times") {
-		t.Fatalf("expected replaceAll:null to fail on ambiguity, got %+v", overridden)
+		t.Fatalf("expected replaceAll:false to fail on ambiguity, got %+v", overridden)
 	}
-	inherited = m["inherited"].(map[string]any)
-	if inherited["ok"] != true || inherited["occurrences"] != int64(2) {
-		t.Fatalf("expected replaceAll:undefined to inherit true and replace 2 occurrences, got %+v", inherited)
+	inheritedNull = m["inheritedNull"].(map[string]any)
+	if inheritedNull["ok"] != true || inheritedNull["occurrences"] != int64(2) {
+		t.Fatalf("expected replaceAll:null to inherit true and replace 2 occurrences, got %+v", inheritedNull)
+	}
+	inheritedUndef = m["inheritedUndef"].(map[string]any)
+	if inheritedUndef["ok"] != true || inheritedUndef["occurrences"] != int64(2) {
+		t.Fatalf("expected replaceAll:undefined to inherit true and replace 2 occurrences, got %+v", inheritedUndef)
 	}
 
-	// 4. wholeWord: top-level true, item null overrides to false (matches substring "foo" inside "foobar"),
-	//    while undefined inherits true (only matches whole word).
+	// 4. wholeWord: top-level true; both undefined and null inherit true (only match whole word),
+	//    while explicit false overrides to false (matches substring "foo" inside "foobar").
 	mustWriteFile(t, path, "foobar\n")
 	res = runCodeExec(ExecRequest{
 		Cwd: ws,
 		Code: `({
-			inherited: fs.edit("sample.txt", [
+			inheritedUndef: fs.edit("sample.txt", [
 				{ target: "foo", replacement: "baz", wholeWord: undefined }
 			], { wholeWord: true, soft: true }),
-			overridden: fs.edit("sample.txt", [
+			inheritedNull: fs.edit("sample.txt", [
 				{ target: "foo", replacement: "baz", wholeWord: null }
+			], { wholeWord: true, soft: true }),
+			overriddenFalse: fs.edit("sample.txt", [
+				{ target: "foo", replacement: "baz", wholeWord: false }
 			], { wholeWord: true })
 		})`,
 	})
@@ -6314,13 +6353,17 @@ func TestFSEditMultiNullBooleanOverrides(t *testing.T) {
 		t.Fatalf("unexpected error: %s", res.Error)
 	}
 	m = res.Result.(map[string]any)
-	inherited = m["inherited"].(map[string]any)
-	if inherited["ok"] != false {
-		t.Fatalf("expected wholeWord:undefined to inherit true and not match substring, got %+v", inherited)
+	inheritedUndef = m["inheritedUndef"].(map[string]any)
+	if inheritedUndef["ok"] != false {
+		t.Fatalf("expected wholeWord:undefined to inherit true and not match substring, got %+v", inheritedUndef)
 	}
-	overridden = m["overridden"].(map[string]any)
+	inheritedNull = m["inheritedNull"].(map[string]any)
+	if inheritedNull["ok"] != false {
+		t.Fatalf("expected wholeWord:null to inherit true and not match substring, got %+v", inheritedNull)
+	}
+	overridden = m["overriddenFalse"].(map[string]any)
 	if overridden["ok"] != true || overridden["changed"] != true {
-		t.Fatalf("expected wholeWord:null to override true and match substring, got %+v", overridden)
+		t.Fatalf("expected explicit wholeWord:false to override true and match substring, got %+v", overridden)
 	}
 	got := mustReadFile(t, path)
 	if string(got) != "bazbar\n" {

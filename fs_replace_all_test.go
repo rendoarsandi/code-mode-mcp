@@ -191,16 +191,174 @@ return fs.replaceAll(files, "OldSym", "NewSym", { wholeWord: true });
 		t.Fatalf("expected wholeWord preservation, got:\n%s", string(got))
 	}
 
-	// 3. Explicit { optional: false } rolls back atomically when a file has no match.
+	// 3. Explicit { optional: false } aborts before staging any writes when a later file has no match.
 	strictRes := runCodeExec(ExecRequest{
 		Cwd:  dir,
 		Code: `fs.replaceAll(["pkg/faa.go", "pkg/fcd.go"], "NewSym", "FinalSym", { optional: false });`,
 	})
-	if strictRes.Error == "" || !strictRes.RolledBack {
-		t.Fatalf("expected strict multi-file replaceAll error with rollback, got err=%q rolledBack=%v", strictRes.Error, strictRes.RolledBack)
+	if strictRes.Error == "" || len(strictRes.EditedFiles) != 0 {
+		t.Fatalf("expected strict multi-file replaceAll error with zero staged edits, got err=%q edited=%v", strictRes.Error, strictRes.EditedFiles)
 	}
 	gotAfter, _ := os.ReadFile(filepath.Join(dir, "pkg", "faa.go"))
 	if strings.Contains(string(gotAfter), "FinalSym") {
-		t.Fatalf("expected rollback to keep NewSym in faa.go, got:\n%s", string(gotAfter))
+		t.Fatalf("expected prepare-phase abort to keep NewSym in faa.go, got:\n%s", string(gotAfter))
+	}
+}
+
+func TestFSReplaceAllManyAtomicPrepareAndMissingFiles(t *testing.T) {
+	dir := t.TempDir()
+	aPath := filepath.Join(dir, "a.go")
+	bPath := filepath.Join(dir, "b.go")
+	mustWriteFile(t, aPath, "package demo\nfunc Old() {}\n")
+	mustWriteFile(t, bPath, "package demo\nfunc Other() {}\n")
+
+	// 1. Caught mid-batch failure leaves zero staged writes (a.go must NOT be modified on disk or in sandbox).
+	caughtRes := runCodeExec(ExecRequest{
+		Cwd: dir,
+		Code: `
+let caught = "";
+try {
+	fs.replaceAll(["a.go", "b.go"], "Old", "New", { optional: false });
+} catch (e) {
+	caught = String(e);
+}
+return { caught, afterA: fs.read("a.go") };
+`,
+	})
+	if caughtRes.Error != "" {
+		t.Fatalf("unexpected error: %s", caughtRes.Error)
+	}
+	if len(caughtRes.EditedFiles) != 0 {
+		t.Fatalf("expected zero edited files after caught mid-batch failure, got %v", caughtRes.EditedFiles)
+	}
+	cm := caughtRes.Result.(map[string]any)
+	if !strings.Contains(cm["caught"].(string), "not found") {
+		t.Fatalf("expected caught not-found error, got %q", cm["caught"])
+	}
+	if !strings.Contains(cm["afterA"].(string), "func Old()") {
+		t.Fatalf("expected a.go to remain unstaged after caught error, got %q", cm["afterA"])
+	}
+	if diskA, _ := os.ReadFile(aPath); !strings.Contains(string(diskA), "func Old()") {
+		t.Fatalf("expected a.go on disk to remain untouched, got %q", string(diskA))
+	}
+
+	// 2. Missing file with { optional: false } throws workspace-relative error (no host path leak)
+	//    and stages nothing even when caught in JS.
+	missStrict := runCodeExec(ExecRequest{
+		Cwd: dir,
+		Code: `
+let caught = "";
+try {
+	fs.replaceAll(["a.go", "sub/missing.go"], "Old", "New", { optional: false });
+} catch (e) {
+	caught = String(e);
+}
+return { caught, afterA: fs.read("a.go") };
+`,
+	})
+	if missStrict.Error != "" {
+		t.Fatalf("unexpected error: %s", missStrict.Error)
+	}
+	if len(missStrict.EditedFiles) != 0 {
+		t.Fatalf("expected zero edited files after caught missing-file error, got %v", missStrict.EditedFiles)
+	}
+	msm := missStrict.Result.(map[string]any)
+	caughtMsg := msm["caught"].(string)
+	if !strings.Contains(caughtMsg, "sub/missing.go") || strings.Contains(caughtMsg, dir) {
+		t.Fatalf("expected workspace-relative missing-file error without host path %q, got %q", dir, caughtMsg)
+	}
+	if !strings.Contains(msm["afterA"].(string), "func Old()") {
+		t.Fatalf("expected a.go to remain unstaged after caught missing-file error, got %q", msm["afterA"])
+	}
+
+	// 3. Missing file with { optional: false, soft: true } records soft error without host path leak
+	//    and still applies valid edits.
+	missSoft := runCodeExec(ExecRequest{
+		Cwd:    dir,
+		DryRun: true,
+		Code:   `return fs.replaceAll(["a.go", "sub/missing.go"], "Old", "New", { optional: false, soft: true });`,
+	})
+	if missSoft.Error != "" {
+		t.Fatalf("unexpected error in soft missing-file mode: %s", missSoft.Error)
+	}
+	softMap := missSoft.Result.(map[string]any)
+	if softMap["ok"] != false || softMap["filesChanged"] != 1 {
+		t.Fatalf("unexpected soft missing-file result: %#v", softMap)
+	}
+	softErrs, ok := softMap["errors"].([]map[string]any)
+	if !ok || len(softErrs) != 1 {
+		t.Fatalf("expected 1 soft error, got %#v", softMap["errors"])
+	}
+	softErrMsg, _ := softErrs[0]["error"].(string)
+	if softErrs[0]["file"] != "sub/missing.go" || !strings.Contains(softErrMsg, "sub/missing.go") || strings.Contains(softErrMsg, dir) {
+		t.Fatalf("expected relative-path soft error without host path %q, got %#v", dir, softErrs[0])
+	}
+
+	// 4. Default multi-file mode (optional: true) skips missing files cleanly.
+	missOpt := runCodeExec(ExecRequest{
+		Cwd:  dir,
+		Code: `return fs.replaceAll(["a.go", "sub/missing.go"], "Old", "New");`,
+	})
+	if missOpt.Error != "" {
+		t.Fatalf("expected default optional:true to skip missing file, got error: %s", missOpt.Error)
+	}
+	optMap := missOpt.Result.(map[string]any)
+	if optMap["ok"] != true || optMap["filesChanged"] != 1 || optMap["totalOccurrences"] != 1 {
+		t.Fatalf("unexpected optional missing-file result: %#v", optMap)
+	}
+	if diskA, _ := os.ReadFile(aPath); !strings.Contains(string(diskA), "func New()") {
+		t.Fatalf("expected a.go to be updated to New, got %q", string(diskA))
+	}
+}
+
+func TestFSReplaceAllNullOptsAndTrailingUndefinedObjectSpec(t *testing.T) {
+	dir := t.TempDir()
+	aPath := filepath.Join(dir, "a.go")
+	bPath := filepath.Join(dir, "b.go")
+	mustWriteFile(t, aPath, "package demo\nfunc Alpha() { Alpha() }\n")
+	mustWriteFile(t, bPath, "package demo\nfunc Beta() {}\n")
+
+	// 1. { optional: null } preserves fs.replaceAll multi-file default optional: true.
+	nullOptRes := runCodeExec(ExecRequest{
+		Cwd:  dir,
+		Code: `return fs.replaceAll(["a.go", "b.go", "missing.go"], "Alpha", "Gamma", { optional: null });`,
+	})
+	if nullOptRes.Error != "" {
+		t.Fatalf("expected { optional: null } to preserve default optional:true, got error: %s", nullOptRes.Error)
+	}
+	nm := nullOptRes.Result.(map[string]any)
+	if nm["ok"] != true || nm["filesChanged"] != 1 || nm["totalOccurrences"] != 2 {
+		t.Fatalf("unexpected result with { optional: null }: %#v", nm)
+	}
+
+	// 2. Plain object edit spec with a trailing undefined 4th argument does not coerce to "[object Object]".
+	undefArgRes := runCodeExec(ExecRequest{
+		Cwd: dir,
+		Code: `({
+			singleEdit: fs.edit("b.go", { target: "Beta", replacement: "Delta" }, undefined, undefined),
+			singleReplaceAll: fs.replaceAll("a.go", { old: "Gamma", new: "Epsilon" }, { wholeWord: true }, undefined),
+			batchReplaceAll: fs.replaceAll(["a.go", "b.go"], { find: "Epsilon", replace: "Zeta" }, undefined, undefined),
+		})`,
+	})
+	if undefArgRes.Error != "" {
+		t.Fatalf("object spec with trailing undefined 4th arg failed: %s", undefArgRes.Error)
+	}
+	gotA, _ := os.ReadFile(aPath)
+	gotB, _ := os.ReadFile(bPath)
+	if !strings.Contains(string(gotA), "func Zeta() { Zeta() }") {
+		t.Fatalf("expected a.go to contain Zeta, got %q", string(gotA))
+	}
+	if !strings.Contains(string(gotB), "func Delta()") {
+		t.Fatalf("expected b.go to contain Delta, got %q", string(gotB))
+	}
+
+	// 3. fs.grepMany item { ignoreCase: null } inherits top-level ignoreCase: true.
+	grepRes := runCodeExec(ExecRequest{
+		Cwd:      dir,
+		ReadOnly: true,
+		Code:     `fs.grepMany([{ pattern: "zeta", ignoreCase: null }], "*.go", { ignoreCase: true })[0].count`,
+	})
+	if grepRes.Error != "" || grepRes.Result != int64(1) {
+		t.Fatalf("expected ignoreCase:null to inherit top-level ignoreCase:true, got err=%q res=%#v", grepRes.Error, grepRes.Result)
 	}
 }

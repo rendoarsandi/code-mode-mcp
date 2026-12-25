@@ -73,17 +73,6 @@ func (o jsOpts) rejectUnknown(vm *goja.Runtime, sig string, allowed ...string) {
 	panic(vm.NewTypeError(fmt.Sprintf("%s: unknown %s %s (valid: %s)", sig, noun, strings.Join(quoted, ", "), strings.Join(allowed, ", "))))
 }
 
-func (o jsOpts) optBoolDefined(key string) (bool, bool) {
-	if o.obj == nil {
-		return false, false
-	}
-	v := o.obj.Get(key)
-	if v == nil || goja.IsUndefined(v) {
-		return false, false
-	}
-	return v.ToBoolean(), true
-}
-
 func isJSNullish(v goja.Value) bool {
 	return v == nil || goja.IsUndefined(v) || goja.IsNull(v)
 }
