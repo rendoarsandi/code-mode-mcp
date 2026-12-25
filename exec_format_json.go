@@ -23,6 +23,20 @@ const (
 var (
 	errCompactJSONBudgetExceeded = errors.New("compact json budget exceeded")
 	errCompactJSONUnserializable = errors.New("compact json unserializable")
+	// compactJSONInvalidUTF8Replacement matches the host Go version's
+	// encoding/json encoder output for invalid UTF-8 bytes with EscapeHTML(false).
+	compactJSONInvalidUTF8Replacement = func() string {
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode("\xff"); err == nil {
+			b := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+			if len(b) >= 2 && b[0] == '"' && b[len(b)-1] == '"' {
+				return string(b[1 : len(b)-1])
+			}
+		}
+		return `\ufffd`
+	}()
 )
 
 type activeContainer struct {
@@ -297,7 +311,7 @@ func (e *compactJSONEncoder) encodeString(s string) error {
 			if start < i {
 				e.buf.WriteString(s[start:i])
 			}
-			e.buf.WriteString(`\ufffd`)
+			e.buf.WriteString(compactJSONInvalidUTF8Replacement)
 			if e.overLimit() {
 				return errCompactJSONBudgetExceeded
 			}
