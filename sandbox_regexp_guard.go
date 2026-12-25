@@ -178,6 +178,8 @@ type regExpGuard struct {
 	origSymReplace   goja.Callable
 	origSymSplit     goja.Callable
 	jsExecObj        *goja.Object
+	rangeErrorCtor   goja.Value
+	maxBytes         int64
 	cache            map[regExpCacheKey]*compiledRegExpEntry
 	receiverCache    map[*goja.Object]cachedRegExpReceiver
 }
@@ -248,6 +250,8 @@ func installRegExpGuard(vm *goja.Runtime, budget *vmRegExpBudget) {
 		origStickyGetter: origStickyGetter,
 		origSymReplace:   origSymReplace,
 		origSymSplit:     origSymSplit,
+		rangeErrorCtor:   vm.Get("RangeError"),
+		maxBytes:         defaultMaxJSAllocBytes,
 		cache:            make(map[regExpCacheKey]*compiledRegExpEntry),
 		receiverCache:    make(map[*goja.Object]cachedRegExpReceiver),
 	}
@@ -268,13 +272,14 @@ func installRegExpGuard(vm *goja.Runtime, budget *vmRegExpBudget) {
 		_ = regExpProto.DefineDataProperty("compile", vm.ToValue(g.jsCompile), goja.FLAG_TRUE, goja.FLAG_FALSE, goja.FLAG_TRUE)
 	}
 
-	// Wrap Symbol.replace and Symbol.split to prevent Goja's generic paths from
-	// nil-dereferencing when a script deletes or nulls out exec.
+	// Wrap and harden Symbol.replace and Symbol.split to prevent Goja's generic
+	// paths from nil-dereferencing when a script deletes or nulls out exec, and
+	// to bound replacement/split output size against defaultMaxJSAllocBytes.
 	if origSymReplace != nil {
-		_ = regExpProto.DefineDataPropertySymbol(goja.SymReplace, vm.ToValue(g.jsSymbolReplace), goja.FLAG_TRUE, goja.FLAG_FALSE, goja.FLAG_TRUE)
+		_ = regExpProto.DefineDataPropertySymbol(goja.SymReplace, vm.ToValue(g.jsSymbolReplace), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
 	}
 	if origSymSplit != nil {
-		_ = regExpProto.DefineDataPropertySymbol(goja.SymSplit, vm.ToValue(g.jsSymbolSplit), goja.FLAG_TRUE, goja.FLAG_FALSE, goja.FLAG_TRUE)
+		_ = regExpProto.DefineDataPropertySymbol(goja.SymSplit, vm.ToValue(g.jsSymbolSplit), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
 	}
 }
 
@@ -886,6 +891,90 @@ func (g *regExpGuard) jsMatchAll(call goja.FunctionCall) goja.Value {
 	return iter
 }
 
+type jsStringUTF16View struct {
+	str          string
+	ascii        bool
+	utf16Len     int
+	u16Loaded    bool
+	u16          []uint16
+	lastUTF16Pos int
+	lastByteOff  int
+}
+
+func newJSStringUTF16View(s string) jsStringUTF16View {
+	u16Len, nonASCII := stringUTF16Stats(s)
+	return jsStringUTF16View{str: s, ascii: !nonASCII, utf16Len: int(u16Len)}
+}
+
+func (v *jsStringUTF16View) ensureU16() {
+	if v.ascii || v.u16Loaded {
+		return
+	}
+	v.u16 = utf16.Encode([]rune(v.str))
+	v.u16Loaded = true
+}
+
+func (v *jsStringUTF16View) slice(start, end int) string {
+	if start < 0 {
+		start = 0
+	}
+	if end > v.utf16Len {
+		end = v.utf16Len
+	}
+	if start >= end {
+		return ""
+	}
+	if v.ascii {
+		return v.str[start:end]
+	}
+	v.ensureU16()
+	return string(utf16.Decode(v.u16[start:end]))
+}
+
+func (v *jsStringUTF16View) advance(pos int64, unicode bool) int64 {
+	next := pos + 1
+	if !unicode || v.ascii || pos < 0 || next >= int64(v.utf16Len) {
+		return next
+	}
+	v.ensureU16()
+	first := v.u16[pos]
+	second := v.u16[next]
+	if first >= 0xD800 && first <= 0xDBFF && second >= 0xDC00 && second <= 0xDFFF {
+		return next + 1
+	}
+	return next
+}
+
+func (v *jsStringUTF16View) byteOffset(utf16Pos int) int {
+	if utf16Pos <= 0 {
+		return 0
+	}
+	if v.ascii {
+		if utf16Pos >= len(v.str) {
+			return len(v.str)
+		}
+		return utf16Pos
+	}
+	u16Idx := 0
+	byteOff := 0
+	if utf16Pos >= v.lastUTF16Pos {
+		u16Idx = v.lastUTF16Pos
+		byteOff = v.lastByteOff
+	}
+	for byteOff < len(v.str) && u16Idx < utf16Pos {
+		r, sz := utf8.DecodeRuneInString(v.str[byteOff:])
+		if r > 0xFFFF {
+			u16Idx += 2
+		} else {
+			u16Idx++
+		}
+		byteOff += sz
+	}
+	v.lastUTF16Pos = u16Idx
+	v.lastByteOff = byteOff
+	return byteOff
+}
+
 func (g *regExpGuard) jsSymbolReplace(call goja.FunctionCall) goja.Value {
 	g.checkDeadline()
 	thisObj, ok := call.This.(*goja.Object)
@@ -895,11 +984,164 @@ func (g *regExpGuard) jsSymbolReplace(call goja.FunctionCall) goja.Value {
 	if _, ok := goja.AssertFunction(thisObj.Get("exec")); !ok {
 		panic(g.vm.NewTypeError("exec is not a function"))
 	}
-	res, err := g.origSymReplace(thisObj, call.Arguments...)
-	if err != nil {
-		panic(err)
+
+	str := jsToStringChecked(g.vm, call.Argument(0))
+	strVal := g.vm.ToValue(str)
+	replaceVal := call.Argument(1)
+	replaceFn, functionalReplace := goja.AssertFunction(replaceVal)
+	var replaceStr string
+	var repBytes, repUTF16 int64
+	var repNonASCII, hasDollar bool
+	if !functionalReplace {
+		replaceStr = jsToStringChecked(g.vm, replaceVal)
+		hasDollar = strings.ContainsRune(replaceStr, '$')
+		repBytes, repUTF16, repNonASCII = jsStringAllocBytes(replaceStr)
 	}
-	return res
+
+	global := thisObj.Get("global").ToBoolean()
+	fullUnicode := false
+	if global {
+		fullUnicode = thisObj.Get("unicode").ToBoolean()
+		setLastIndex(thisObj, 0)
+	}
+
+	view := newJSStringUTF16View(str)
+	maxBytes := g.maxBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxJSAllocBytes
+	}
+	maxMatches := maxJSElems(maxBytes)
+
+	var results []*goja.Object
+	var bufferedMatchBytes int64
+	for {
+		if len(results)&1023 == 0 {
+			g.checkDeadline()
+		}
+		res := g.regExpExecAbstract(thisObj, strVal)
+		if res == nil || goja.IsNull(res) {
+			break
+		}
+		resObj := res.ToObject(g.vm)
+		results = append(results, resObj)
+		nCaps := toJSLength(resObj.Get("length"))
+		if nCaps < 1 {
+			nCaps = 1
+		}
+		bufferedMatchBytes += 256 + nCaps*32
+		if int64(len(results)) > maxMatches || bufferedMatchBytes > maxBytes {
+			throwAllocRangeError(g.vm, g.rangeErrorCtor, "RegExp.prototype[Symbol.replace]", maxBytes)
+		}
+		if !functionalReplace && !hasDollar {
+			nMatches := int64(len(results))
+			if repBytes > 0 && nMatches > maxBytes/repBytes {
+				throwAllocRangeError(g.vm, g.rangeErrorCtor, "RegExp.prototype[Symbol.replace]", maxBytes)
+			}
+			if (repNonASCII || !view.ascii) && repUTF16 > 0 && nMatches > (maxBytes/2)/repUTF16 {
+				throwAllocRangeError(g.vm, g.rangeErrorCtor, "RegExp.prototype[Symbol.replace]", maxBytes)
+			}
+		}
+		if !global {
+			break
+		}
+		m0 := resObj.Get("0")
+		matchStr := ""
+		if m0 != nil && !goja.IsUndefined(m0) {
+			matchStr = jsToStringChecked(g.vm, m0)
+		}
+		if len(matchStr) == 0 {
+			thisIdx := jsToLength(thisObj.Get("lastIndex"))
+			setLastIndex(thisObj, view.advance(thisIdx, fullUnicode))
+		}
+	}
+
+	if len(results) == 0 {
+		return strVal
+	}
+
+	b := newBoundedStringBuilder(g.vm, g.rangeErrorCtor, "RegExp.prototype[Symbol.replace]", maxBytes)
+	nextSourcePos := 0
+	for i, resObj := range results {
+		if i&1023 == 0 {
+			g.checkDeadline()
+		}
+		nCaptures := toJSLength(resObj.Get("length")) - 1
+		if nCaptures < 0 {
+			nCaptures = 0
+		}
+		matched := jsToStringChecked(g.vm, resObj.Get("0"))
+		posRaw, posInf := toJSIntegerOrInfinity(resObj.Get("index"))
+		var pos int
+		if posInf < 0 || posRaw < 0 {
+			pos = 0
+		} else if posInf > 0 || posRaw > int64(view.utf16Len) {
+			pos = view.utf16Len
+		} else {
+			pos = int(posRaw)
+		}
+
+		var captures []goja.Value
+		if nCaptures > 0 {
+			if nCaptures > maxMatches {
+				throwAllocRangeError(g.vm, g.rangeErrorCtor, "RegExp.prototype[Symbol.replace]", maxBytes)
+			}
+			captures = make([]goja.Value, int(nCaptures))
+			for n := int64(1); n <= nCaptures; n++ {
+				capV := resObj.Get(intKey(n))
+				if capV != nil && !goja.IsUndefined(capV) {
+					capV = g.vm.ToValue(jsToStringChecked(g.vm, capV))
+				}
+				captures[n-1] = capV
+			}
+		}
+		namedCaptures := resObj.Get("groups")
+
+		if pos >= nextSourcePos {
+			b.writeString(view.slice(nextSourcePos, pos))
+			if functionalReplace {
+				args := make([]goja.Value, 0, 3+len(captures)+1)
+				args = append(args, g.vm.ToValue(matched))
+				args = append(args, captures...)
+				args = append(args, g.vm.ToValue(pos), strVal)
+				if namedCaptures != nil && !goja.IsUndefined(namedCaptures) {
+					args = append(args, namedCaptures)
+				}
+				repVal, err := replaceFn(goja.Undefined(), args...)
+				if err != nil {
+					rethrowGojaErr(g.vm, err)
+				}
+				b.writeString(jsToStringChecked(g.vm, repVal))
+			} else {
+				if namedCaptures != nil && !goja.IsUndefined(namedCaptures) {
+					namedCaptures = namedCaptures.ToObject(g.vm)
+				}
+				if !hasDollar {
+					b.writeString(replaceStr)
+				} else {
+					expandReplacementTemplate(b, replaceStr, matched, str, view.byteOffset(pos), captures, namedCaptures)
+				}
+			}
+			matchedU16, _ := stringUTF16Stats(matched)
+			nextSourcePos = pos + int(matchedU16)
+		} else if functionalReplace {
+			// Per ES spec, replacer function is still invoked even if pos < nextSourcePos.
+			args := make([]goja.Value, 0, 3+len(captures)+1)
+			args = append(args, g.vm.ToValue(matched))
+			args = append(args, captures...)
+			args = append(args, g.vm.ToValue(pos), strVal)
+			if namedCaptures != nil && !goja.IsUndefined(namedCaptures) {
+				args = append(args, namedCaptures)
+			}
+			if _, err := replaceFn(goja.Undefined(), args...); err != nil {
+				rethrowGojaErr(g.vm, err)
+			}
+		}
+	}
+
+	if nextSourcePos < view.utf16Len {
+		b.writeString(view.slice(nextSourcePos, view.utf16Len))
+	}
+	return g.vm.ToValue(b.String())
 }
 
 func (g *regExpGuard) jsSymbolSplit(call goja.FunctionCall) goja.Value {
@@ -911,16 +1153,122 @@ func (g *regExpGuard) jsSymbolSplit(call goja.FunctionCall) goja.Value {
 	// Goja's stdSplitterGeneric creates a splitter via SpeciesConstructor (defaulting
 	// to RegExp) and calls toMethod(splitter.exec) without a nil check. Guard against
 	// a deleted/null RegExp.prototype.exec when using the default constructor.
-	if species := g.resolveSpeciesCtor(thisObj); species == g.regExpCtor {
+	species := g.resolveSpeciesCtor(thisObj)
+	if species == g.regExpCtor {
 		if _, ok := goja.AssertFunction(g.regExpProto.Get("exec")); !ok {
 			panic(g.vm.NewTypeError("exec is not a function"))
 		}
 	}
-	res, err := g.origSymSplit(thisObj, call.Arguments...)
-	if err != nil {
-		panic(err)
+
+	str := jsToStringChecked(g.vm, call.Argument(0))
+	strVal := g.vm.ToValue(str)
+	flagsVal := thisObj.Get("flags")
+	flags := ""
+	if flagsVal != nil && !goja.IsUndefined(flagsVal) {
+		flags = jsToStringChecked(g.vm, flagsVal)
 	}
-	return res
+	unicodeMatching := strings.ContainsRune(flags, 'u')
+	newFlags := flags
+	if !strings.ContainsRune(flags, 'y') {
+		newFlags += "y"
+	}
+
+	splitter, err := g.vm.New(species, thisObj, g.vm.ToValue(newFlags))
+	if err != nil {
+		rethrowGojaErr(g.vm, err)
+	}
+
+	lim := uint32(math.MaxUint32)
+	if limArg := call.Argument(1); limArg != nil && !goja.IsUndefined(limArg) {
+		lim = toJSUint32(limArg)
+	}
+	if lim == 0 {
+		return g.vm.NewArray()
+	}
+
+	view := newJSStringUTF16View(str)
+	if view.utf16Len == 0 {
+		z := g.regExpExecAbstract(splitter, strVal)
+		if z != nil && !goja.IsNull(z) {
+			return g.vm.NewArray()
+		}
+		return g.vm.NewArray("")
+	}
+
+	maxBytes := g.maxBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxJSAllocBytes
+	}
+	maxElems := maxJSElems(maxBytes)
+
+	var elems []any
+	var totalBytes int64
+	appendElem := func(v any, strBytes int64) bool {
+		if int64(len(elems)) >= maxElems {
+			throwAllocRangeError(g.vm, g.rangeErrorCtor, "RegExp.prototype[Symbol.split]", maxBytes)
+		}
+		totalBytes += strBytes
+		if totalBytes > maxBytes {
+			throwAllocRangeError(g.vm, g.rangeErrorCtor, "RegExp.prototype[Symbol.split]", maxBytes)
+		}
+		elems = append(elems, v)
+		return uint32(len(elems)) >= lim
+	}
+
+	p := int64(0)
+	q := int64(0)
+	size := int64(view.utf16Len)
+	iter := 0
+	for q < size {
+		if iter&1023 == 0 {
+			g.checkDeadline()
+		}
+		iter++
+		setLastIndex(splitter, q)
+		z := g.regExpExecAbstract(splitter, strVal)
+		if z == nil || goja.IsNull(z) {
+			q = view.advance(q, unicodeMatching)
+			continue
+		}
+		e := jsToLength(splitter.Get("lastIndex"))
+		if e > size {
+			e = size
+		}
+		if e == p {
+			q = view.advance(q, unicodeMatching)
+			continue
+		}
+		part := view.slice(int(p), int(q))
+		if appendElem(part, int64(len(part))) {
+			return g.vm.NewArray(elems...)
+		}
+		p = e
+		zObj := z.ToObject(g.vm)
+		nCaptures := toJSLength(zObj.Get("length")) - 1
+		if nCaptures < 0 {
+			nCaptures = 0
+		}
+		for i := int64(1); i <= nCaptures; i++ {
+			if i&1023 == 0 {
+				g.checkDeadline()
+			}
+			nextCap := zObj.Get(intKey(i))
+			var capBytes int64
+			if nextCap != nil && !goja.IsUndefined(nextCap) {
+				if cs, ok := nextCap.Export().(string); ok {
+					capBytes = int64(len(cs))
+				}
+			}
+			if appendElem(nextCap, capBytes) {
+				return g.vm.NewArray(elems...)
+			}
+		}
+		q = p
+	}
+
+	tail := view.slice(int(p), int(size))
+	appendElem(tail, int64(len(tail)))
+	return g.vm.NewArray(elems...)
 }
 
 func isASCIIString(s string) bool {

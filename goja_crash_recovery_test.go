@@ -1861,3 +1861,155 @@ func TestTypedArrayFromNonCtorAndNullProtoErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestBuiltinAllocLimitsRemainingNineBuiltins(t *testing.T) {
+	tmp := t.TempDir()
+
+	cases := []struct {
+		name        string
+		code        string
+		wantBuiltin string
+	}{
+		{name: "Bypass1_String.replaceAll", code: `const s = "a".repeat(8192); s.replaceAll("a", "b".repeat(4096))`, wantBuiltin: "String.prototype.replaceAll"},
+		{name: "Bypass2_String.replace_regexp", code: `const s = "a".repeat(8192); s.replace(/a/g, "b".repeat(4096))`, wantBuiltin: "RegExp.prototype[Symbol.replace]"},
+		{name: "Bypass2b_String.replace_dollar", code: `const s = "a".repeat(4 * 1024 * 1024); s.replace("a", "$'".repeat(5))`, wantBuiltin: "String.prototype.replace"},
+		{name: "Bypass3_TypedArray.join", code: `new Uint8Array(1024 * 1024).join("x".repeat(32))`, wantBuiltin: "TypedArray.prototype.join"},
+		{name: "Bypass4_JSON.stringify_dag", code: `let o = {a: "x".repeat(1024)}; for (let i = 0; i < 15; i++) o = {x: o, y: o}; JSON.stringify(o)`, wantBuiltin: "JSON.stringify"},
+		{name: "Bypass5_String.concat", code: `const s = "a".repeat(8 * 1024 * 1024); s.concat(s, s)`, wantBuiltin: "String.prototype.concat"},
+		{name: "Bypass6_Array.fill", code: `new Array(2 * 1024 * 1024).fill(1)`, wantBuiltin: "Array.prototype.fill"},
+		{name: "Bypass7_String.split", code: `"a".repeat(2 * 1024 * 1024).split("")`, wantBuiltin: "String.prototype.split"},
+		{name: "Bypass7b_RegExp.split", code: `("a".repeat(4096) + ",").repeat(1500).split(/(?=(a{4096}))(?=(a{4096}))(?=(a{4096}))a{4096},/)`, wantBuiltin: "RegExp.prototype[Symbol.split]"},
+		{name: "Bypass8_Array.concat", code: `const b = new Array(512 * 1024).fill(1); b.concat(b, b, b)`, wantBuiltin: "Array.prototype.concat"},
+		{name: "Bypass9_Array.flat", code: `const r = new Array(1024).fill(1); new Array(2048).fill(r).flat()`, wantBuiltin: "Array.prototype.flat"},
+		{name: "Bypass9b_Array.flat_cyclic", code: `const a = []; a.push(a); a.flat(Infinity)`, wantBuiltin: "Array.prototype.flat"},
+	}
+
+	limitStr := fmt.Sprintf("%d", defaultMaxJSAllocBytes)
+
+	for _, readOnly := range []bool{true, false} {
+		mode := "code_exec"
+		if readOnly {
+			mode = "code_read"
+		}
+		for _, tc := range cases {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				res := runCodeExec(ExecRequest{
+					Cwd:       tmp,
+					ReadOnly:  readOnly,
+					TimeoutMs: 5000,
+					Code:      tc.code,
+				})
+				if res.Error == "" {
+					t.Fatalf("expected RangeError for %s, got result: %#v", tc.code, res.Result)
+				}
+				if !strings.Contains(res.Error, "RangeError") {
+					t.Fatalf("expected RangeError in ExecResult.Error, got: %s", res.Error)
+				}
+				if !strings.Contains(res.Error, tc.wantBuiltin) {
+					t.Fatalf("expected builtin name %q in error, got: %s", tc.wantBuiltin, res.Error)
+				}
+				if !strings.Contains(res.Error, limitStr) {
+					t.Fatalf("expected byte limit %q in error, got: %s", limitStr, res.Error)
+				}
+			})
+		}
+	}
+}
+
+func TestBuiltinAllocLimitsTimeoutAndSessionRecovery(t *testing.T) {
+	tmp := t.TempDir()
+
+	for _, readOnly := range []bool{true, false} {
+		mode := "code_exec"
+		if readOnly {
+			mode = "code_read"
+		}
+		t.Run(mode, func(t *testing.T) {
+			sessID := fmt.Sprintf("builtin-timeout-recover-%s", mode)
+
+			r1 := runCodeExec(ExecRequest{
+				Cwd:       tmp,
+				ReadOnly:  readOnly,
+				SessionId: sessID,
+				Code:      `var tag = "alive"; tag;`,
+			})
+			if r1.Error != "" || r1.Result != "alive" {
+				t.Fatalf("setup turn failed: %+v", r1)
+			}
+
+			// Long-running sparse Array.prototype.flat must honor timeoutMs promptly.
+			start := time.Now()
+			rTimeout := runCodeExec(ExecRequest{
+				Cwd:       tmp,
+				ReadOnly:  readOnly,
+				SessionId: sessID,
+				TimeoutMs: 100,
+				Code:      `new Array(1e9).flat()`,
+			})
+			elapsed := time.Since(start)
+			if rTimeout.Error == "" || !strings.Contains(rTimeout.Error, "timeout") {
+				t.Fatalf("expected timeout on sparse Array.flat, got: %+v", rTimeout)
+			}
+			if elapsed > 1500*time.Millisecond {
+				t.Fatalf("sparse Array.flat ignored timeoutMs: took %v", elapsed)
+			}
+
+			// Persistent session must remain healthy and retain state after timeout.
+			r2 := runCodeExec(ExecRequest{
+				Cwd:       tmp,
+				ReadOnly:  readOnly,
+				SessionId: sessID,
+				Code:      `({ tag: tag, joined: new Uint8Array([7, 8]).join(":"), flat: [[1], [2]].flat() })`,
+			})
+			if r2.Error != "" {
+				t.Fatalf("session failed to recover after timeout: %+v", r2)
+			}
+			m := r2.Result.(map[string]any)
+			if m["tag"] != "alive" || m["joined"] != "7:8" {
+				t.Fatalf("unexpected recovery state: %+v", m)
+			}
+		})
+	}
+}
+
+func TestBuiltinAllocLimitsHardeningRegressions(t *testing.T) {
+	dir := t.TempDir()
+	// 1. Infinite replacer recursion in JSON.stringify must throw RangeError, never stack-overflow Go.
+	resDepth := runCodeExec(ExecRequest{
+		Cwd:       dir,
+		ReadOnly:  true,
+		TimeoutMs: 5000,
+		Code:      `JSON.stringify({}, () => ({ a: 1 }))`,
+	})
+	if !strings.Contains(resDepth.Error, "RangeError") {
+		t.Fatalf("expected RangeError for recursive JSON.stringify replacer, got: %+v", resDepth)
+	}
+
+	// 2. Proxy([1,2]), emoji surrogate preservation, Array.fill single length read, and concat/flat HasProperty-before-Get.
+	resES := runCodeExec(ExecRequest{
+		Cwd:      dir,
+		ReadOnly: true,
+		Code: `
+			const proxyJson = JSON.stringify(new Proxy([1, 2], {}));
+			const emojiRoundTrip = "😀".split("").join("") === "😀";
+			const emojiRep = "😀".replaceAll("", "-").length === 5 && !"😀".replaceAll("", "-").includes("\uFFFD");
+			let fillLenReads = 0;
+			const fillTarget = { get length() { fillLenReads++; return fillLenReads === 1 ? 3 : 0; } };
+			Array.prototype.fill.call(fillTarget, 7);
+			let holeGets = 0;
+			const sparseProxy = new Proxy({ length: 2, 0: 1 }, {
+				has(t, k) { return k in t; },
+				get(t, k) { if (k === "1") holeGets++; return t[k]; }
+			});
+			Array.prototype.flat.call(sparseProxy);
+			({ proxyJson, emojiRoundTrip, emojiRep, fillLenReads, fill0: fillTarget[0], fill2: fillTarget[2], holeGets });
+		`,
+	})
+	if resES.Error != "" {
+		t.Fatalf("unexpected ES regression error: %s", resES.Error)
+	}
+	m := resES.Result.(map[string]any)
+	if m["proxyJson"] != "[1,2]" || m["emojiRoundTrip"] != true || m["emojiRep"] != true || m["fillLenReads"] != int64(1) || m["fill0"] != int64(7) || m["fill2"] != int64(7) || m["holeGets"] != int64(0) {
+		t.Fatalf("unexpected ES regression result: %+v", m)
+	}
+}

@@ -3,21 +3,54 @@ package main
 import (
 	"fmt"
 	"math"
+	"math/big"
 	"reflect"
 	"strconv"
 	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/dop251/goja"
 )
 
 // defaultMaxJSAllocBytes caps any single native allocation inside wrapped Goja
-// builtins (String.prototype.repeat/padStart/padEnd, Array.prototype.join,
+// builtins (String.prototype.repeat/padStart/padEnd/concat/replace/replaceAll/split,
+// Array.prototype.join/fill/concat/flat, %TypedArray%.prototype.join, JSON.stringify,
 // ArrayBuffer, and TypedArray constructors) to 16 MiB, well below the 64 MiB
 // execLedger read quota.
 const defaultMaxJSAllocBytes int64 = 16 * 1024 * 1024
 
-var gojaArrayBufferType = reflect.TypeOf(goja.ArrayBuffer{})
+// maxFlatRecursionDepth caps recursive nesting depth in Array.prototype.flat so
+// cyclic arrays (e.g. a = []; a.push(a); a.flat(Infinity)) fail cleanly with
+// RangeError instead of exhausting the Go call stack.
+const maxFlatRecursionDepth = 512
+
+var (
+	gojaArrayBufferType = reflect.TypeOf(goja.ArrayBuffer{})
+	bigIntPtrType       = reflect.TypeOf((*big.Int)(nil))
+	smallIntKeys        = func() [4096]string {
+		var keys [4096]string
+		for i := range keys {
+			keys[i] = strconv.Itoa(i)
+		}
+		return keys
+	}()
+)
+
+func intKey(i int64) string {
+	if i >= 0 && i < int64(len(smallIntKeys)) {
+		return smallIntKeys[i]
+	}
+	return strconv.FormatInt(i, 10)
+}
+
+func maxJSElems(maxBytes int64) int64 {
+	elems := maxBytes / 16
+	if elems < 1 {
+		return 1
+	}
+	return elems
+}
 
 type typedArraySpec struct {
 	name     string
@@ -157,8 +190,11 @@ func installBuiltinAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegEx
 	}
 	taMeta := captureTypedArrayMeta(vm)
 
-	wrapStringProtoAllocBuiltins(vm, rangeErrorCtor, maxBytes)
+	wrapStringProtoAllocBuiltins(vm, rangeErrorCtor, maxBytes, budget)
 	wrapArrayProtoJoin(vm, rangeErrorCtor, maxBytes, budget)
+	wrapArrayProtoAllocBuiltins(vm, rangeErrorCtor, maxBytes, budget)
+	wrapTypedArrayProtoJoin(vm, rangeErrorCtor, taMeta, maxBytes, budget)
+	wrapJSONStringify(vm, rangeErrorCtor, maxBytes, budget)
 	wrapArrayBufferCtor(vm, rangeErrorCtor, reflectConstruct, maxBytes)
 	wrapTypedArrayFrom(vm, rangeErrorCtor, taMeta, maxBytes, budget)
 	for _, spec := range standardTypedArrays {
@@ -205,10 +241,20 @@ func toJSLength(v goja.Value) int64 {
 }
 
 func stringUTF16Stats(s string) (utf16Len int64, nonASCII bool) {
-	for i := 0; i < len(s); i++ {
-		if s[i] >= utf8.RuneSelf {
+	i := 0
+	for i+8 <= len(s) {
+		if (s[i]|s[i+1]|s[i+2]|s[i+3]|s[i+4]|s[i+5]|s[i+6]|s[i+7])&0x80 != 0 {
 			nonASCII = true
 			break
+		}
+		i += 8
+	}
+	if !nonASCII {
+		for ; i < len(s); i++ {
+			if s[i] >= utf8.RuneSelf {
+				nonASCII = true
+				break
+			}
 		}
 	}
 	if !nonASCII {
@@ -238,7 +284,336 @@ func defineHardenedProp(obj *goja.Object, name string, val goja.Value) {
 	_ = obj.DefineDataProperty(name, val, goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
 }
 
-func wrapStringProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, maxBytes int64) {
+const boundedBuilderSlabSize = 64 * 1024
+
+type boundedStringBuilder struct {
+	vm             *goja.Runtime
+	rangeErrorCtor goja.Value
+	builtin        string
+	maxBytes       int64
+	slabs          [][]byte
+	cur            []byte
+	totalUTF8      int64
+	checkedUTF8    int64
+	checkedSlabIdx int
+	checkedSlabOff int
+	totalUTF16     int64
+	hasNonASCII    bool
+}
+
+func newBoundedStringBuilder(vm *goja.Runtime, rangeErrorCtor goja.Value, builtin string, maxBytes int64) *boundedStringBuilder {
+	return &boundedStringBuilder{
+		vm:             vm,
+		rangeErrorCtor: rangeErrorCtor,
+		builtin:        builtin,
+		maxBytes:       maxBytes,
+	}
+}
+
+func (b *boundedStringBuilder) flushSlab(minCap int) {
+	if len(b.cur) > 0 {
+		b.slabs = append(b.slabs, b.cur)
+	}
+	sz := boundedBuilderSlabSize
+	if minCap > sz {
+		sz = minCap
+	}
+	b.cur = make([]byte, 0, sz)
+}
+
+func (b *boundedStringBuilder) writeString(s string) {
+	if len(s) == 0 {
+		return
+	}
+	n := int64(len(s))
+	if n > b.maxBytes-b.totalUTF8 {
+		throwAllocRangeError(b.vm, b.rangeErrorCtor, b.builtin, b.maxBytes)
+	}
+	b.totalUTF8 += n
+	if b.cur == nil {
+		capSz := len(s)
+		if capSz < 256 {
+			capSz = 256
+		}
+		b.cur = make([]byte, 0, capSz)
+	} else if len(b.cur)+len(s) > cap(b.cur) {
+		b.flushSlab(len(s))
+	}
+	b.cur = append(b.cur, s...)
+	// For any valid UTF-8 string, utf16Len <= len(s), so utf16Bytes = 2*utf16Len <= 2*totalUTF8.
+	// Thus UTF-16 representation can only exceed maxBytes when totalUTF8 > maxBytes/2.
+	if b.totalUTF8 > b.maxBytes/2 {
+		b.checkUTF16Bound()
+	}
+}
+
+func (b *boundedStringBuilder) writeASCIIByte(c byte) {
+	if 1 > b.maxBytes-b.totalUTF8 {
+		throwAllocRangeError(b.vm, b.rangeErrorCtor, b.builtin, b.maxBytes)
+	}
+	b.totalUTF8++
+	if b.cur == nil {
+		b.cur = make([]byte, 0, 256)
+	} else if len(b.cur) >= cap(b.cur) {
+		b.flushSlab(boundedBuilderSlabSize)
+	}
+	b.cur = append(b.cur, c)
+	if b.totalUTF8 > b.maxBytes/2 {
+		if b.checkedUTF8 == b.totalUTF8-1 {
+			b.checkedUTF8 = b.totalUTF8
+			b.checkedSlabIdx = len(b.slabs)
+			b.checkedSlabOff = len(b.cur)
+			b.totalUTF16++
+			if b.hasNonASCII && b.totalUTF16 > b.maxBytes/2 {
+				throwAllocRangeError(b.vm, b.rangeErrorCtor, b.builtin, b.maxBytes)
+			}
+		} else {
+			b.checkUTF16Bound()
+		}
+	}
+}
+
+func bytesUTF16Stats(b []byte) (utf16Len int64, nonASCII bool) {
+	for i := 0; i < len(b); i++ {
+		if b[i] >= utf8.RuneSelf {
+			nonASCII = true
+			break
+		}
+	}
+	if !nonASCII {
+		return int64(len(b)), false
+	}
+	var units int64
+	for len(b) > 0 {
+		r, sz := utf8.DecodeRune(b)
+		if r > 0xFFFF {
+			units += 2
+		} else {
+			units++
+		}
+		b = b[sz:]
+	}
+	return units, true
+}
+
+func (b *boundedStringBuilder) checkUTF16Bound() {
+	scanChunk := func(chunk []byte) {
+		if len(chunk) == 0 {
+			return
+		}
+		u16, nonASCII := bytesUTF16Stats(chunk)
+		if nonASCII {
+			b.hasNonASCII = true
+		}
+		b.totalUTF16 += u16
+		b.checkedUTF8 += int64(len(chunk))
+		if b.hasNonASCII && b.totalUTF16 > b.maxBytes/2 {
+			throwAllocRangeError(b.vm, b.rangeErrorCtor, b.builtin, b.maxBytes)
+		}
+	}
+	for b.checkedSlabIdx < len(b.slabs) {
+		slab := b.slabs[b.checkedSlabIdx]
+		scanChunk(slab[b.checkedSlabOff:])
+		b.checkedSlabIdx++
+		b.checkedSlabOff = 0
+	}
+	if b.checkedSlabOff < len(b.cur) {
+		scanChunk(b.cur[b.checkedSlabOff:])
+		b.checkedSlabOff = len(b.cur)
+	}
+}
+
+func (b *boundedStringBuilder) String() string {
+	if b.totalUTF8 == 0 {
+		return ""
+	}
+	if len(b.slabs) == 0 {
+		return string(b.cur)
+	}
+	var sb strings.Builder
+	sb.Grow(int(b.totalUTF8))
+	for _, slab := range b.slabs {
+		sb.Write(slab)
+	}
+	sb.Write(b.cur)
+	return sb.String()
+}
+
+func toJSIntegerOrInfinity(v goja.Value) (val int64, inf int) {
+	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
+		return 0, 0
+	}
+	f := v.ToFloat()
+	if math.IsNaN(f) || f == 0 {
+		return 0, 0
+	}
+	if math.IsInf(f, 1) {
+		return 0, 1
+	}
+	if math.IsInf(f, -1) {
+		return 0, -1
+	}
+	t := math.Trunc(f)
+	if t >= float64(maxJSSafeInt) {
+		return maxJSSafeInt, 0
+	}
+	if t <= -float64(maxJSSafeInt) {
+		return -maxJSSafeInt, 0
+	}
+	return int64(t), 0
+}
+
+func toJSUint32(v goja.Value) uint32 {
+	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
+		return 0
+	}
+	f := v.ToFloat()
+	if math.IsNaN(f) || math.IsInf(f, 0) || f == 0 {
+		return 0
+	}
+	t := math.Mod(math.Trunc(f), 4294967296.0)
+	if t < 0 {
+		t += 4294967296.0
+	}
+	return uint32(t)
+}
+
+func getSymbolMethod(vm *goja.Runtime, v goja.Value, sym *goja.Symbol) (goja.Callable, bool) {
+	if isJSNullish(v) {
+		return nil, false
+	}
+	m := v.ToObject(vm).GetSymbol(sym)
+	if isJSNullish(m) {
+		return nil, false
+	}
+	fn, ok := goja.AssertFunction(m)
+	if !ok {
+		panic(vm.NewTypeError("Property is not a function"))
+	}
+	return fn, true
+}
+
+func isRegExpObject(v goja.Value) bool {
+	obj, ok := v.(*goja.Object)
+	if !ok {
+		return false
+	}
+	matcher := obj.GetSymbol(goja.SymMatch)
+	if matcher != nil && !goja.IsUndefined(matcher) {
+		return matcher.ToBoolean()
+	}
+	return obj.ClassName() == "RegExp"
+}
+
+// expandReplacementTemplate implements ES GetSubstitution writing directly into
+// a boundedStringBuilder so $-substitution expansion cannot bypass maxBytes.
+func expandReplacementTemplate(
+	b *boundedStringBuilder,
+	template string,
+	matched string,
+	str string,
+	posByte int,
+	captures []goja.Value,
+	namedCaptures goja.Value,
+) {
+	if !strings.ContainsRune(template, '$') {
+		b.writeString(template)
+		return
+	}
+	n := len(template)
+	i := 0
+	for i < n {
+		dollar := strings.IndexByte(template[i:], '$')
+		if dollar < 0 {
+			b.writeString(template[i:])
+			return
+		}
+		if dollar > 0 {
+			b.writeString(template[i : i+dollar])
+		}
+		i += dollar
+		if i+1 >= n {
+			b.writeASCIIByte('$')
+			return
+		}
+		next := template[i+1]
+		switch next {
+		case '$':
+			b.writeASCIIByte('$')
+			i += 2
+		case '&':
+			b.writeString(matched)
+			i += 2
+		case '`':
+			if posByte > 0 {
+				if posByte > len(str) {
+					posByte = len(str)
+				}
+				b.writeString(str[:posByte])
+			}
+			i += 2
+		case '\'':
+			tailPos := posByte + len(matched)
+			if tailPos < len(str) {
+				b.writeString(str[tailPos:])
+			}
+			i += 2
+		case '<':
+			if namedCaptures == nil || goja.IsUndefined(namedCaptures) {
+				b.writeString("$<")
+				i += 2
+				continue
+			}
+			closeIdx := strings.IndexByte(template[i+2:], '>')
+			if closeIdx < 0 {
+				b.writeString("$<")
+				i += 2
+				continue
+			}
+			groupName := template[i+2 : i+2+closeIdx]
+			if groupVal := namedCaptures.ToObject(b.vm).Get(groupName); groupVal != nil && !goja.IsUndefined(groupVal) {
+				b.writeString(jsToStringChecked(b.vm, groupVal))
+			}
+			i += 2 + closeIdx + 1
+		default:
+			if len(captures) > 0 && next >= '0' && next <= '9' {
+				d1 := int(next - '0')
+				consumed := 2
+				idx := d1
+				if i+2 < n && template[i+2] >= '0' && template[i+2] <= '9' {
+					d2 := d1*10 + int(template[i+2]-'0')
+					if d2 >= 1 && d2 <= len(captures) {
+						idx = d2
+						consumed = 3
+					}
+				}
+				if idx >= 1 && idx <= len(captures) {
+					capVal := captures[idx-1]
+					if capVal != nil && !goja.IsUndefined(capVal) {
+						b.writeString(jsToStringChecked(b.vm, capVal))
+					}
+					i += consumed
+					continue
+				}
+			}
+			b.writeASCIIByte('$')
+			i++
+		}
+	}
+}
+
+func byteOffsetToUTF16Pos(s string, byteOff int) int {
+	if byteOff <= 0 {
+		return 0
+	}
+	if byteOff > len(s) {
+		byteOff = len(s)
+	}
+	u16, _ := stringUTF16Stats(s[:byteOff])
+	return int(u16)
+}
+
+func wrapStringProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, maxBytes int64, budget *vmRegExpBudget) {
 	strCtor := vm.Get("String")
 	if strCtor == nil || goja.IsUndefined(strCtor) {
 		return
@@ -351,6 +726,425 @@ func wrapStringProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, m
 
 	wrapPad("padStart", "String.prototype.padStart")
 	wrapPad("padEnd", "String.prototype.padEnd")
+
+	if origConcat, ok := goja.AssertFunction(strProto.Get("concat")); ok {
+		defineHardenedProp(strProto, "concat", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if isJSNullish(call.This) {
+				res, err := origConcat(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			s := jsToStringChecked(vm, call.This)
+			if len(call.Arguments) == 0 {
+				return vm.ToValue(s)
+			}
+			totalUTF8 := int64(len(s))
+			if totalUTF8 > maxBytes {
+				throwAllocRangeError(vm, rangeErrorCtor, "String.prototype.concat", maxBytes)
+			}
+			parts := make([]string, len(call.Arguments))
+			for i, arg := range call.Arguments {
+				if i&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				as := jsToStringChecked(vm, arg)
+				n := int64(len(as))
+				if n > maxBytes-totalUTF8 {
+					throwAllocRangeError(vm, rangeErrorCtor, "String.prototype.concat", maxBytes)
+				}
+				totalUTF8 += n
+				parts[i] = as
+			}
+			if totalUTF8 > maxBytes/2 {
+				totalUTF16, hasNonASCII := stringUTF16Stats(s)
+				for i, p := range parts {
+					if i&4095 == 0 {
+						budget.checkDeadline(vm)
+					}
+					u16, nonASCII := stringUTF16Stats(p)
+					if nonASCII {
+						hasNonASCII = true
+					}
+					totalUTF16 += u16
+					if hasNonASCII && totalUTF16 > maxBytes/2 {
+						throwAllocRangeError(vm, rangeErrorCtor, "String.prototype.concat", maxBytes)
+					}
+				}
+			}
+			var sb strings.Builder
+			sb.Grow(int(totalUTF8))
+			sb.WriteString(s)
+			for i, p := range parts {
+				if i&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				sb.WriteString(p)
+			}
+			return vm.ToValue(sb.String())
+		}))
+	}
+
+	if origReplace, ok := goja.AssertFunction(strProto.Get("replace")); ok {
+		defineHardenedProp(strProto, "replace", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if isJSNullish(call.This) {
+				res, err := origReplace(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			searchVal := call.Argument(0)
+			replaceVal := call.Argument(1)
+			if replacer, ok := getSymbolMethod(vm, searchVal, goja.SymReplace); ok {
+				res, err := replacer(searchVal, call.This, replaceVal)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			str := jsToStringChecked(vm, call.This)
+			searchStr := jsToStringChecked(vm, searchVal)
+			fn, isFunc := goja.AssertFunction(replaceVal)
+			var replaceStr string
+			if !isFunc {
+				replaceStr = jsToStringChecked(vm, replaceVal)
+			}
+
+			idx := strings.Index(str, searchStr)
+			if idx < 0 {
+				return vm.ToValue(str)
+			}
+			b := newBoundedStringBuilder(vm, rangeErrorCtor, "String.prototype.replace", maxBytes)
+			b.writeString(str[:idx])
+			if isFunc {
+				posUTF16 := byteOffsetToUTF16Pos(str, idx)
+				repVal, err := fn(goja.Undefined(), vm.ToValue(searchStr), vm.ToValue(posUTF16), vm.ToValue(str))
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				b.writeString(jsToStringChecked(vm, repVal))
+			} else {
+				expandReplacementTemplate(b, replaceStr, searchStr, str, idx, nil, nil)
+			}
+			b.writeString(str[idx+len(searchStr):])
+			return vm.ToValue(b.String())
+		}))
+	}
+
+	if origReplaceAll, ok := goja.AssertFunction(strProto.Get("replaceAll")); ok {
+		defineHardenedProp(strProto, "replaceAll", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if isJSNullish(call.This) {
+				res, err := origReplaceAll(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			searchVal := call.Argument(0)
+			replaceVal := call.Argument(1)
+			if !isJSNullish(searchVal) {
+				if isRegExpObject(searchVal) {
+					flagsVal := searchVal.ToObject(vm).Get("flags")
+					if isJSNullish(flagsVal) {
+						panic(vm.NewTypeError("String.prototype.replaceAll called with a non-global RegExp argument"))
+					}
+					if !strings.ContainsRune(jsToStringChecked(vm, flagsVal), 'g') {
+						panic(vm.NewTypeError("String.prototype.replaceAll called with a non-global RegExp argument"))
+					}
+				}
+				if replacer, ok := getSymbolMethod(vm, searchVal, goja.SymReplace); ok {
+					res, err := replacer(searchVal, call.This, replaceVal)
+					if err != nil {
+						rethrowGojaErr(vm, err)
+					}
+					return res
+				}
+			}
+
+			str := jsToStringChecked(vm, call.This)
+			searchStr := jsToStringChecked(vm, searchVal)
+			fn, isFunc := goja.AssertFunction(replaceVal)
+			var replaceStr string
+			if !isFunc {
+				replaceStr = jsToStringChecked(vm, replaceVal)
+			}
+
+			if len(searchStr) == 0 && !isFunc && int64(len(str)) <= 4096 && int64(len(replaceStr)) <= 4096 && int64(len(str)+1)*int64(len(replaceStr))+int64(len(str)) <= maxBytes {
+				res, err := origReplaceAll(vm.ToValue(str), vm.ToValue(""), vm.ToValue(replaceStr))
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			b := newBoundedStringBuilder(vm, rangeErrorCtor, "String.prototype.replaceAll", maxBytes)
+			if len(searchStr) == 0 {
+				strUTF16, nonASCII := stringUTF16Stats(str)
+				matches := strUTF16 + 1
+				if !isFunc && !strings.ContainsRune(replaceStr, '$') {
+					repBytes, repUTF16, repNonASCII := jsStringAllocBytes(replaceStr)
+					if repBytes > 0 && matches > maxBytes/repBytes {
+						throwAllocRangeError(vm, rangeErrorCtor, "String.prototype.replaceAll", maxBytes)
+					}
+					if (nonASCII || repNonASCII) && repUTF16 > 0 && matches > (maxBytes/2)/repUTF16 {
+						throwAllocRangeError(vm, rangeErrorCtor, "String.prototype.replaceAll", maxBytes)
+					}
+				}
+				emitRep := func(bytePos, utf16Pos int) {
+					if isFunc {
+						repVal, err := fn(goja.Undefined(), vm.ToValue(""), vm.ToValue(utf16Pos), vm.ToValue(str))
+						if err != nil {
+							rethrowGojaErr(vm, err)
+						}
+						b.writeString(jsToStringChecked(vm, repVal))
+					} else {
+						expandReplacementTemplate(b, replaceStr, "", str, bytePos, nil, nil)
+					}
+				}
+				if !nonASCII {
+					for i := 0; i <= len(str); i++ {
+						if i&1023 == 0 {
+							budget.checkDeadline(vm)
+						}
+						emitRep(i, i)
+						if i < len(str) {
+							b.writeASCIIByte(str[i])
+						}
+					}
+				} else {
+					utf16Pos := 0
+					bytePos := 0
+					for _, r := range str {
+						if utf16Pos&1023 == 0 {
+							budget.checkDeadline(vm)
+						}
+						if r > 0xFFFF {
+							r1, r2 := utf16.EncodeRune(r)
+							emitRep(bytePos, utf16Pos)
+							b.writeString(string(utf16.Decode([]uint16{uint16(r1)})))
+							utf16Pos++
+							emitRep(bytePos, utf16Pos)
+							b.writeString(string(utf16.Decode([]uint16{uint16(r2)})))
+							utf16Pos++
+						} else {
+							emitRep(bytePos, utf16Pos)
+							b.writeString(string(r))
+							utf16Pos++
+						}
+						bytePos += utf8.RuneLen(r)
+					}
+					emitRep(len(str), utf16Pos)
+				}
+				return vm.ToValue(b.String())
+			}
+
+			// Fast pre-check for literal non-empty string replacements without $-substitutions.
+			if !isFunc && !strings.ContainsRune(replaceStr, '$') {
+				count := int64(strings.Count(str, searchStr))
+				if count == 0 {
+					return vm.ToValue(str)
+				}
+				outUTF8 := int64(len(str)) + count*(int64(len(replaceStr))-int64(len(searchStr)))
+				if outUTF8 > maxBytes {
+					throwAllocRangeError(vm, rangeErrorCtor, "String.prototype.replaceAll", maxBytes)
+				}
+				strU16, strNonASCII := stringUTF16Stats(str)
+				repU16, repNonASCII := stringUTF16Stats(replaceStr)
+				if strNonASCII || repNonASCII {
+					searchU16, _ := stringUTF16Stats(searchStr)
+					outU16 := strU16 + count*(repU16-searchU16)
+					if outU16 > maxBytes/2 {
+						throwAllocRangeError(vm, rangeErrorCtor, "String.prototype.replaceAll", maxBytes)
+					}
+				}
+			}
+
+			pos := 0
+			lastBytePos := 0
+			lastUTF16Pos := int64(0)
+			iter := 0
+			for {
+				if iter&1023 == 0 {
+					budget.checkDeadline(vm)
+				}
+				iter++
+				rel := strings.Index(str[pos:], searchStr)
+				if rel < 0 {
+					b.writeString(str[pos:])
+					break
+				}
+				matchByte := pos + rel
+				b.writeString(str[pos:matchByte])
+				if isFunc {
+					if matchByte > lastBytePos {
+						deltaU16, _ := stringUTF16Stats(str[lastBytePos:matchByte])
+						lastUTF16Pos += deltaU16
+						lastBytePos = matchByte
+					}
+					repVal, err := fn(goja.Undefined(), vm.ToValue(searchStr), vm.ToValue(lastUTF16Pos), vm.ToValue(str))
+					if err != nil {
+						rethrowGojaErr(vm, err)
+					}
+					b.writeString(jsToStringChecked(vm, repVal))
+				} else {
+					expandReplacementTemplate(b, replaceStr, searchStr, str, matchByte, nil, nil)
+				}
+				pos = matchByte + len(searchStr)
+			}
+			return vm.ToValue(b.String())
+		}))
+	}
+
+	if origSplit, ok := goja.AssertFunction(strProto.Get("split")); ok {
+		maxElems := maxJSElems(maxBytes)
+		defineHardenedProp(strProto, "split", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if isJSNullish(call.This) {
+				res, err := origSplit(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			sepVal := call.Argument(0)
+			limVal := call.Argument(1)
+			if splitter, ok := getSymbolMethod(vm, sepVal, goja.SymSplit); ok {
+				res, err := splitter(sepVal, call.This, limVal)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			str := jsToStringChecked(vm, call.This)
+			lim := uint32(math.MaxUint32)
+			if limVal != nil && !goja.IsUndefined(limVal) {
+				lim = toJSUint32(limVal)
+			}
+			if sepVal == nil || goja.IsUndefined(sepVal) {
+				if lim == 0 {
+					return vm.NewArray()
+				}
+				return vm.NewArray(str)
+			}
+			sep := jsToStringChecked(vm, sepVal)
+			if lim == 0 {
+				return vm.NewArray()
+			}
+			if len(sep) == 0 {
+				// Fast pre-check: for any UTF-8 string, utf16Len >= len(str)/3 (and <= len(str)).
+				if int64(lim) > maxElems && int64(len(str))/3 > maxElems {
+					throwAllocRangeError(vm, rangeErrorCtor, "String.prototype.split", maxBytes)
+				}
+				if int64(lim) > maxElems && int64(len(str)) > maxElems {
+					// Count UTF-16 units with early exit once maxElems is exceeded.
+					var units int64
+					for i := 0; i < len(str); {
+						if str[i] < utf8.RuneSelf {
+							units++
+							i++
+						} else {
+							r, sz := utf8.DecodeRuneInString(str[i:])
+							if r > 0xFFFF {
+								units += 2
+							} else {
+								units++
+							}
+							i += sz
+						}
+						if units > maxElems {
+							throwAllocRangeError(vm, rangeErrorCtor, "String.prototype.split", maxBytes)
+						}
+					}
+				}
+				if int64(len(str)) <= 16384 && int64(len(str)) <= maxElems {
+					res, err := origSplit(vm.ToValue(str), vm.ToValue(""), vm.ToValue(lim))
+					if err != nil {
+						rethrowGojaErr(vm, err)
+					}
+					return res
+				}
+				if len(str) == 0 {
+					return vm.NewArray()
+				}
+				// Stream up to min(lim, maxElems) code units lazily without allocating []rune/[]uint16 for the whole string.
+				var elems []any
+				var count int64
+				for bi := 0; bi < len(str) && count < int64(lim); {
+					if count&4095 == 0 {
+						budget.checkDeadline(vm)
+					}
+					if str[bi] < utf8.RuneSelf {
+						if count >= maxElems {
+							throwAllocRangeError(vm, rangeErrorCtor, "String.prototype.split", maxBytes)
+						}
+						elems = append(elems, str[bi:bi+1])
+						count++
+						bi++
+					} else {
+						r, sz := utf8.DecodeRuneInString(str[bi:])
+						if r > 0xFFFF {
+							r1, r2 := utf16.EncodeRune(r)
+							if count >= maxElems {
+								throwAllocRangeError(vm, rangeErrorCtor, "String.prototype.split", maxBytes)
+							}
+							elems = append(elems, string(utf16.Decode([]uint16{uint16(r1)})))
+							count++
+							if count < int64(lim) {
+								if count >= maxElems {
+									throwAllocRangeError(vm, rangeErrorCtor, "String.prototype.split", maxBytes)
+								}
+								elems = append(elems, string(utf16.Decode([]uint16{uint16(r2)})))
+								count++
+							}
+						} else {
+							if count >= maxElems {
+								throwAllocRangeError(vm, rangeErrorCtor, "String.prototype.split", maxBytes)
+							}
+							elems = append(elems, str[bi:bi+sz])
+							count++
+						}
+						bi += sz
+					}
+				}
+				return vm.NewArray(elems...)
+			}
+			if len(str) == 0 {
+				return vm.NewArray("")
+			}
+			var elems []any
+			var totalBytes int64
+			pos := 0
+			iter := 0
+			for {
+				if iter&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				iter++
+				rel := strings.Index(str[pos:], sep)
+				var part string
+				done := false
+				if rel < 0 {
+					part = str[pos:]
+					done = true
+				} else {
+					part = str[pos : pos+rel]
+					pos += rel + len(sep)
+				}
+				if int64(len(elems)) >= maxElems {
+					throwAllocRangeError(vm, rangeErrorCtor, "String.prototype.split", maxBytes)
+				}
+				totalBytes += int64(len(part))
+				if totalBytes > maxBytes {
+					throwAllocRangeError(vm, rangeErrorCtor, "String.prototype.split", maxBytes)
+				}
+				elems = append(elems, part)
+				if uint32(len(elems)) >= lim || done {
+					break
+				}
+			}
+			return vm.NewArray(elems...)
+		}))
+	}
 }
 
 func wrapArrayProtoJoin(vm *goja.Runtime, rangeErrorCtor goja.Value, maxBytes int64, budget *vmRegExpBudget) {
@@ -404,54 +1198,808 @@ func wrapArrayProtoJoin(vm *goja.Runtime, rangeErrorCtor goja.Value, maxBytes in
 		}
 
 		sepUTF16, sepNonASCII := stringUTF16Stats(sep)
-		hasNonASCII := l > 1 && sepUTF8 > 0 && sepNonASCII
-		if hasNonASCII && l > 1 && sepUTF16 > 0 && l-1 > (maxBytes/2)/sepUTF16 {
+		if sepNonASCII && l > 1 && sepUTF16 > 0 && l-1 > (maxBytes/2)/sepUTF16 {
 			throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.join", maxBytes)
 		}
 
-		var sb strings.Builder
-		var totalUTF8 int64
-		var totalUTF16 int64
+		b := newBoundedStringBuilder(vm, rangeErrorCtor, "Array.prototype.join", maxBytes)
 		for i := int64(0); i < l; i++ {
 			if i&4095 == 0 {
 				budget.checkDeadline(vm)
 			}
 			if i > 0 && sepUTF8 > 0 {
-				if sepUTF8 > maxBytes-totalUTF8 {
-					throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.join", maxBytes)
-				}
-				totalUTF8 += sepUTF8
-				totalUTF16 += sepUTF16
-				if hasNonASCII && totalUTF16 > maxBytes/2 {
-					throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.join", maxBytes)
-				}
-				sb.WriteString(sep)
+				b.writeString(sep)
 			}
-			el := o.Get(strconv.FormatInt(i, 10))
+			el := o.Get(intKey(i))
 			if el == nil || goja.IsUndefined(el) || goja.IsNull(el) {
 				continue
 			}
-			es := jsToStringChecked(vm, el)
-			if len(es) == 0 {
-				continue
-			}
-			if int64(len(es)) > maxBytes-totalUTF8 {
-				throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.join", maxBytes)
-			}
-			u16, nonASCII := stringUTF16Stats(es)
-			if nonASCII {
-				hasNonASCII = true
-			}
-			totalUTF8 += int64(len(es))
-			totalUTF16 += u16
-			if hasNonASCII && totalUTF16 > maxBytes/2 {
-				throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.join", maxBytes)
-			}
-			sb.WriteString(es)
+			b.writeString(jsToStringChecked(vm, el))
 		}
 
-		return vm.ToValue(sb.String())
+		return vm.ToValue(b.String())
 	}))
+}
+
+func isArrayValue(isArrayFn goja.Callable, v goja.Value) bool {
+	if isArrayFn == nil || v == nil {
+		return false
+	}
+	res, err := isArrayFn(goja.Undefined(), v)
+	if err != nil {
+		return false
+	}
+	return res.ToBoolean()
+}
+
+func hasJSProperty(vm *goja.Runtime, reflectHas goja.Callable, obj *goja.Object, key string) bool {
+	if reflectHas != nil {
+		res, err := reflectHas(goja.Undefined(), obj, vm.ToValue(key))
+		if err != nil {
+			rethrowGojaErr(vm, err)
+		}
+		return res.ToBoolean()
+	}
+	return obj.Get(key) != nil
+}
+
+func arraySpeciesCreate(vm *goja.Runtime, origArrayCtor goja.Value, isArrayFn goja.Callable, origObj *goja.Object) *goja.Object {
+	if !isArrayValue(isArrayFn, origObj) {
+		return vm.NewArray()
+	}
+	ctor := origObj.Get("constructor")
+	if ctor == nil || goja.IsUndefined(ctor) || ctor == origArrayCtor {
+		return vm.NewArray()
+	}
+	if ctorObj, ok := ctor.(*goja.Object); ok {
+		species := ctorObj.GetSymbol(goja.SymSpecies)
+		if species == nil || goja.IsUndefined(species) || goja.IsNull(species) || species == origArrayCtor {
+			return vm.NewArray()
+		}
+		res, err := vm.New(species, vm.ToValue(0))
+		if err != nil {
+			rethrowGojaErr(vm, err)
+		}
+		return res
+	}
+	if !goja.IsUndefined(ctor) {
+		panic(vm.NewTypeError("constructor is not an object"))
+	}
+	return vm.NewArray()
+}
+
+func clampRelativeIndex(idx int64, inf int, length int64) int64 {
+	if inf < 0 {
+		return 0
+	}
+	if inf > 0 {
+		return length
+	}
+	if idx < 0 {
+		res := length + idx
+		if res < 0 {
+			return 0
+		}
+		return res
+	}
+	if idx > length {
+		return length
+	}
+	return idx
+}
+
+func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, maxBytes int64, budget *vmRegExpBudget) {
+	arrCtor := vm.Get("Array")
+	if arrCtor == nil || goja.IsUndefined(arrCtor) {
+		return
+	}
+	arrCtorObj := arrCtor.ToObject(vm)
+	isArrayFn, _ := goja.AssertFunction(arrCtorObj.Get("isArray"))
+	var reflectHas goja.Callable
+	if reflectObj := vm.Get("Reflect"); reflectObj != nil && !goja.IsUndefined(reflectObj) {
+		reflectHas, _ = goja.AssertFunction(reflectObj.ToObject(vm).Get("has"))
+	}
+	arrProtoVal := arrCtorObj.Get("prototype")
+	if arrProtoVal == nil || goja.IsUndefined(arrProtoVal) {
+		return
+	}
+	arrProto := arrProtoVal.ToObject(vm)
+	maxElems := maxJSElems(maxBytes)
+
+	if origFill, ok := goja.AssertFunction(arrProto.Get("fill")); ok {
+		defineHardenedProp(arrProto, "fill", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if isJSNullish(call.This) {
+				res, err := origFill(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			o := call.This.ToObject(vm)
+			l := toJSLength(o.Get("length"))
+
+			var k int64
+			if len(call.Arguments) > 1 && call.Arguments[1] != nil && !goja.IsUndefined(call.Arguments[1]) {
+				relStart, inf := toJSIntegerOrInfinity(call.Arguments[1])
+				k = clampRelativeIndex(relStart, inf, l)
+			}
+			final := l
+			if len(call.Arguments) > 2 && call.Arguments[2] != nil && !goja.IsUndefined(call.Arguments[2]) {
+				relEnd, inf := toJSIntegerOrInfinity(call.Arguments[2])
+				final = clampRelativeIndex(relEnd, inf, l)
+			}
+			if k >= final {
+				return o
+			}
+			if final-k > maxElems {
+				throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.fill", maxBytes)
+			}
+
+			val := call.Argument(0)
+			for cur := k; cur < final; cur++ {
+				if (cur-k)&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				if err := o.Set(intKey(cur), val); err != nil {
+					rethrowGojaErr(vm, err)
+				}
+			}
+			return o
+		}))
+	}
+
+	if origConcat, ok := goja.AssertFunction(arrProto.Get("concat")); ok {
+		isConcatSpreadable := func(v goja.Value) (*goja.Object, bool) {
+			obj, ok := v.(*goja.Object)
+			if !ok {
+				return nil, false
+			}
+			sp := obj.GetSymbol(goja.SymIsConcatSpreadable)
+			if sp != nil && !goja.IsUndefined(sp) {
+				return obj, sp.ToBoolean()
+			}
+			return obj, isArrayValue(isArrayFn, obj)
+		}
+
+		defineHardenedProp(arrProto, "concat", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if isJSNullish(call.This) {
+				res, err := origConcat(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			o := call.This.ToObject(vm)
+			res := arraySpeciesCreate(vm, arrCtor, isArrayFn, o)
+			var n int64
+			appendItem := func(v goja.Value) {
+				obj, spread := isConcatSpreadable(v)
+				if !spread {
+					if 1 > maxElems-n {
+						throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.concat", maxBytes)
+					}
+					if err := res.DefineDataProperty(intKey(n), v, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE); err != nil {
+						rethrowGojaErr(vm, err)
+					}
+					n++
+					return
+				}
+				l := toJSLength(obj.Get("length"))
+				if l > maxElems-n {
+					throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.concat", maxBytes)
+				}
+				for k := int64(0); k < l; k++ {
+					if k&4095 == 0 {
+						budget.checkDeadline(vm)
+					}
+					p := intKey(k)
+					if hasJSProperty(vm, reflectHas, obj, p) {
+						sub := obj.Get(p)
+						if err := res.DefineDataProperty(intKey(n), sub, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE); err != nil {
+							rethrowGojaErr(vm, err)
+						}
+					}
+					n++
+				}
+			}
+			appendItem(o)
+			for i, arg := range call.Arguments {
+				if i&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				appendItem(arg)
+			}
+			if err := res.Set("length", n); err != nil {
+				rethrowGojaErr(vm, err)
+			}
+			return res
+		}))
+	}
+
+	if origFlat, ok := goja.AssertFunction(arrProto.Get("flat")); ok {
+		defineHardenedProp(arrProto, "flat", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if isJSNullish(call.This) {
+				res, err := origFlat(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			o := call.This.ToObject(vm)
+			sourceLen := toJSLength(o.Get("length"))
+
+			depthNum := int64(1)
+			if len(call.Arguments) > 0 && call.Arguments[0] != nil && !goja.IsUndefined(call.Arguments[0]) {
+				d, inf := toJSIntegerOrInfinity(call.Arguments[0])
+				if inf > 0 {
+					depthNum = math.MaxInt64
+				} else if inf < 0 || d < 0 {
+					depthNum = 0
+				} else {
+					depthNum = d
+				}
+			}
+
+			// Fast-path plain Array species into a Go []any slice to avoid per-element
+			// JS property definition overhead on valid medium arrays.
+			resObj := arraySpeciesCreate(vm, arrCtor, isArrayFn, o)
+			usePlainSlice := resObj.ClassName() == "Array" && resObj.Get("constructor") == arrCtor
+			var plainElems []any
+			var targetIndex int64
+			var ticks int64
+
+			var flatten func(source *goja.Object, sLen, depth int64, recDepth int)
+			flatten = func(source *goja.Object, sLen, depth int64, recDepth int) {
+				if recDepth > maxFlatRecursionDepth {
+					throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.flat", maxBytes)
+				}
+				for i := int64(0); i < sLen; i++ {
+					if ticks&4095 == 0 {
+						budget.checkDeadline(vm)
+					}
+					ticks++
+					p := intKey(i)
+					if !hasJSProperty(vm, reflectHas, source, p) {
+						continue
+					}
+					el := source.Get(p)
+					if depth > 0 && isArrayValue(isArrayFn, el) {
+						subObj := el.ToObject(vm)
+						subLen := toJSLength(subObj.Get("length"))
+						flatten(subObj, subLen, depth-1, recDepth+1)
+					} else {
+						if targetIndex >= maxElems {
+							throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.flat", maxBytes)
+						}
+						if usePlainSlice {
+							plainElems = append(plainElems, el)
+						} else {
+							if err := resObj.DefineDataProperty(intKey(targetIndex), el, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE); err != nil {
+								rethrowGojaErr(vm, err)
+							}
+						}
+						targetIndex++
+					}
+				}
+			}
+
+			flatten(o, sourceLen, depthNum, 0)
+			if usePlainSlice {
+				return vm.NewArray(plainElems...)
+			}
+			return resObj
+		}))
+	}
+}
+
+func wrapTypedArrayProtoJoin(vm *goja.Runtime, rangeErrorCtor goja.Value, taMeta *typedArrayRuntimeMeta, maxBytes int64, budget *vmRegExpBudget) {
+	u8Val := vm.Get("Uint8Array")
+	if u8Val == nil || goja.IsUndefined(u8Val) {
+		return
+	}
+	u8ProtoVal := u8Val.ToObject(vm).Get("prototype")
+	if u8ProtoVal == nil || goja.IsUndefined(u8ProtoVal) {
+		return
+	}
+	taProto := u8ProtoVal.ToObject(vm).Prototype()
+	if taProto == nil {
+		return
+	}
+	origJoin, ok := goja.AssertFunction(taProto.Get("join"))
+	if !ok {
+		return
+	}
+
+	var lengthGetter goja.Callable
+	if taMeta != nil {
+		lengthGetter = taMeta.lengthGetter
+	}
+
+	defineHardenedProp(taProto, "join", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		if isJSNullish(call.This) {
+			res, err := origJoin(call.This, call.Arguments...)
+			if err != nil {
+				rethrowGojaErr(vm, err)
+			}
+			return res
+		}
+		o := call.This.ToObject(vm)
+		var l int64
+		if lengthGetter != nil {
+			lv, err := lengthGetter(call.This)
+			if err != nil {
+				rethrowGojaErr(vm, err)
+			}
+			l = toJSLength(lv)
+		} else {
+			l = toJSLength(o.Get("length"))
+		}
+
+		sep := ","
+		if len(call.Arguments) > 0 && call.Arguments[0] != nil && !goja.IsUndefined(call.Arguments[0]) {
+			sep = jsToStringChecked(vm, call.Arguments[0])
+		}
+		if l == 0 {
+			return vm.ToValue("")
+		}
+
+		// Every TypedArray element stringifies to at least 1 ASCII byte (e.g. "0").
+		sepUTF8 := int64(len(sep))
+		if l > maxBytes {
+			throwAllocRangeError(vm, rangeErrorCtor, "TypedArray.prototype.join", maxBytes)
+		}
+		if l > 1 && sepUTF8 > 0 && l-1 > (maxBytes-l)/sepUTF8 {
+			throwAllocRangeError(vm, rangeErrorCtor, "TypedArray.prototype.join", maxBytes)
+		}
+		sepUTF16, sepNonASCII := stringUTF16Stats(sep)
+		if sepNonASCII && l > 1 && sepUTF16 > 0 && (l > maxBytes/2 || l-1 > (maxBytes/2-l)/sepUTF16) {
+			throwAllocRangeError(vm, rangeErrorCtor, "TypedArray.prototype.join", maxBytes)
+		}
+
+		b := newBoundedStringBuilder(vm, rangeErrorCtor, "TypedArray.prototype.join", maxBytes)
+		for i := int64(0); i < l; i++ {
+			if i&4095 == 0 {
+				budget.checkDeadline(vm)
+			}
+			if i > 0 && sepUTF8 > 0 {
+				b.writeString(sep)
+			}
+			el := o.Get(intKey(i))
+			if el == nil || goja.IsUndefined(el) || goja.IsNull(el) {
+				continue
+			}
+			b.writeString(jsToStringChecked(vm, el))
+		}
+		return vm.ToValue(b.String())
+	}))
+}
+
+func wrapJSONStringify(vm *goja.Runtime, rangeErrorCtor goja.Value, maxBytes int64, budget *vmRegExpBudget) {
+	jsonVal := vm.Get("JSON")
+	if jsonVal == nil || goja.IsUndefined(jsonVal) {
+		return
+	}
+	jsonObj := jsonVal.ToObject(vm)
+	if _, ok := goja.AssertFunction(jsonObj.Get("stringify")); !ok {
+		return
+	}
+
+	var isArrayFn goja.Callable
+	if arrCtor := vm.Get("Array"); arrCtor != nil && !goja.IsUndefined(arrCtor) {
+		isArrayFn, _ = goja.AssertFunction(arrCtor.ToObject(vm).Get("isArray"))
+	}
+	var boolValueOfFn goja.Callable
+	if boolCtor := vm.Get("Boolean"); boolCtor != nil && !goja.IsUndefined(boolCtor) {
+		if proto := boolCtor.ToObject(vm).Get("prototype"); proto != nil && !goja.IsUndefined(proto) {
+			boolValueOfFn, _ = goja.AssertFunction(proto.ToObject(vm).Get("valueOf"))
+		}
+	}
+
+	defineHardenedProp(jsonObj, "stringify", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		rootVal := call.Argument(0)
+		replacerVal := call.Argument(1)
+		spaceVal := call.Argument(2)
+
+		var replacerFn goja.Callable
+		var propertyList []string
+		hasPropertyList := false
+		if replacerVal != nil && !goja.IsUndefined(replacerVal) && !goja.IsNull(replacerVal) {
+			if fn, ok := goja.AssertFunction(replacerVal); ok {
+				replacerFn = fn
+			} else if isArrayValue(isArrayFn, replacerVal) {
+				hasPropertyList = true
+				repObj := replacerVal.ToObject(vm)
+				l := toJSLength(repObj.Get("length"))
+				maxElems := maxJSElems(maxBytes)
+				if l > maxElems {
+					throwAllocRangeError(vm, rangeErrorCtor, "JSON.stringify", maxBytes)
+				}
+				seen := make(map[string]struct{})
+				var propBytes int64
+				for i := int64(0); i < l; i++ {
+					if i&4095 == 0 {
+						budget.checkDeadline(vm)
+					}
+					v := repObj.Get(intKey(i))
+					if isJSNullish(v) {
+						continue
+					}
+					var item string
+					okItem := false
+					if vObj, isObj := v.(*goja.Object); isObj {
+						cn := vObj.ClassName()
+						if cn == "String" || cn == "Number" {
+							item = jsToStringChecked(vm, v)
+							okItem = true
+						}
+					} else {
+						switch v.Export().(type) {
+						case string, int64, float64, int:
+							item = v.String()
+							okItem = true
+						}
+					}
+					if okItem {
+						if _, dup := seen[item]; !dup {
+							propBytes += int64(len(item)) + 16
+							if propBytes > maxBytes {
+								throwAllocRangeError(vm, rangeErrorCtor, "JSON.stringify", maxBytes)
+							}
+							seen[item] = struct{}{}
+							propertyList = append(propertyList, item)
+						}
+					}
+				}
+			}
+		}
+
+		gap := ""
+		if spaceVal != nil && !goja.IsUndefined(spaceVal) && !goja.IsNull(spaceVal) {
+			if spObj, isObj := spaceVal.(*goja.Object); isObj {
+				switch spObj.ClassName() {
+				case "Number":
+					spaceVal = vm.ToValue(spObj.ToFloat())
+				case "String":
+					spaceVal = vm.ToValue(jsToStringChecked(vm, spObj))
+				}
+			}
+			switch spaceVal.Export().(type) {
+			case int64, float64, int:
+				n, inf := toJSIntegerOrInfinity(spaceVal)
+				if inf > 0 || n > 10 {
+					n = 10
+				} else if inf < 0 || n < 0 {
+					n = 0
+				}
+				if n > 0 {
+					gap = strings.Repeat(" ", int(n))
+				}
+			case string:
+				s := spaceVal.String()
+				u16 := utf16.Encode([]rune(s))
+				if len(u16) > 10 {
+					gap = string(utf16.Decode(u16[:10]))
+				} else {
+					gap = s
+				}
+			}
+		}
+
+		s := &jsonStringifier{
+			vm:              vm,
+			budget:          budget,
+			rangeErrorCtor:  rangeErrorCtor,
+			maxBytes:        maxBytes,
+			isArrayFn:       isArrayFn,
+			boolValueOfFn:   boolValueOfFn,
+			replacerFn:      replacerFn,
+			propertyList:    propertyList,
+			hasPropertyList: hasPropertyList,
+			gap:             gap,
+			b:               newBoundedStringBuilder(vm, rangeErrorCtor, "JSON.stringify", maxBytes),
+			activeStack:     make(map[*goja.Object]struct{}),
+		}
+
+		wrapper := vm.NewObject()
+		_ = wrapper.Set("", rootVal)
+		if !s.serializeProperty("", wrapper, "") {
+			return goja.Undefined()
+		}
+		return vm.ToValue(s.b.String())
+	}))
+}
+
+const maxJSONStringifyDepth = 512
+
+type jsonStringifier struct {
+	vm              *goja.Runtime
+	budget          *vmRegExpBudget
+	rangeErrorCtor  goja.Value
+	depth           int
+	maxBytes        int64
+	isArrayFn       goja.Callable
+	boolValueOfFn   goja.Callable
+	replacerFn      goja.Callable
+	propertyList    []string
+	hasPropertyList bool
+	gap             string
+	b               *boundedStringBuilder
+	activeStack     map[*goja.Object]struct{}
+	ticks           int64
+}
+
+func (s *jsonStringifier) isBigInt(v goja.Value) bool {
+	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
+		return false
+	}
+	return v.ExportType() == bigIntPtrType
+}
+
+func (s *jsonStringifier) writeQuotedString(str string) {
+	s.b.writeASCIIByte('"')
+	start := 0
+	for i := 0; i < len(str); {
+		c := str[i]
+		if c >= 0x20 && c != '"' && c != '\\' && c < utf8.RuneSelf {
+			i++
+			continue
+		}
+		if c >= utf8.RuneSelf {
+			_, size := utf8.DecodeRuneInString(str[i:])
+			i += size
+			continue
+		}
+		if i > start {
+			s.b.writeString(str[start:i])
+		}
+		switch c {
+		case '"':
+			s.b.writeString(`\"`)
+		case '\\':
+			s.b.writeString(`\\`)
+		case '\b':
+			s.b.writeString(`\b`)
+		case '\f':
+			s.b.writeString(`\f`)
+		case '\n':
+			s.b.writeString(`\n`)
+		case '\r':
+			s.b.writeString(`\r`)
+		case '\t':
+			s.b.writeString(`\t`)
+		default:
+			const hex = "0123456789abcdef"
+			s.b.writeString(`\u00`)
+			s.b.writeASCIIByte(hex[c>>4])
+			s.b.writeASCIIByte(hex[c&0x0f])
+		}
+		i++
+		start = i
+	}
+	if start < len(str) {
+		s.b.writeString(str[start:])
+	}
+	s.b.writeASCIIByte('"')
+}
+
+func (s *jsonStringifier) resolveValue(key string, holder *goja.Object) goja.Value {
+	val := holder.Get(key)
+	if val != nil && !goja.IsUndefined(val) && !goja.IsNull(val) {
+		if _, isObj := val.(*goja.Object); isObj || s.isBigInt(val) {
+			toJSON := val.ToObject(s.vm).Get("toJSON")
+			if toJSONFn, ok := goja.AssertFunction(toJSON); ok {
+				res, err := toJSONFn(val, s.vm.ToValue(key))
+				if err != nil {
+					rethrowGojaErr(s.vm, err)
+				}
+				val = res
+			}
+		}
+	}
+	if s.replacerFn != nil {
+		res, err := s.replacerFn(holder, s.vm.ToValue(key), val)
+		if err != nil {
+			rethrowGojaErr(s.vm, err)
+		}
+		val = res
+	}
+	if valObj, isObj := val.(*goja.Object); isObj {
+		switch valObj.ClassName() {
+		case "Number":
+			val = s.vm.ToValue(valObj.ToFloat())
+		case "String":
+			val = s.vm.ToValue(jsToStringChecked(s.vm, valObj))
+		case "Boolean":
+			if s.boolValueOfFn != nil {
+				res, err := s.boolValueOfFn(valObj)
+				if err != nil {
+					rethrowGojaErr(s.vm, err)
+				}
+				val = res
+			}
+		}
+	}
+	return val
+}
+
+func (s *jsonStringifier) serializeProperty(key string, holder *goja.Object, indent string) bool {
+	if s.ticks&1023 == 0 {
+		s.budget.checkDeadline(s.vm)
+	}
+	s.ticks++
+
+	val := s.resolveValue(key, holder)
+	return s.serializeResolved(val, indent)
+}
+
+func (s *jsonStringifier) serializeResolved(val goja.Value, indent string) bool {
+	if val == nil || goja.IsUndefined(val) {
+		return false
+	}
+	if goja.IsNull(val) {
+		s.b.writeString("null")
+		return true
+	}
+	if _, isSym := val.(*goja.Symbol); isSym {
+		return false
+	}
+	if _, isFunc := goja.AssertFunction(val); isFunc {
+		return false
+	}
+	if s.isBigInt(val) {
+		panic(s.vm.NewTypeError("Do not know how to serialize a BigInt"))
+	}
+	if valObj, isObj := val.(*goja.Object); isObj {
+		if _, active := s.activeStack[valObj]; active {
+			panic(s.vm.NewTypeError("Converting circular structure to JSON"))
+		}
+		if s.depth >= maxJSONStringifyDepth {
+			throwAllocRangeError(s.vm, s.rangeErrorCtor, "JSON.stringify", s.maxBytes)
+		}
+		s.depth++
+		defer func() { s.depth-- }()
+		s.activeStack[valObj] = struct{}{}
+		defer delete(s.activeStack, valObj)
+
+		cn := valObj.ClassName()
+		if cn == "Array" || isArrayValue(s.isArrayFn, valObj) {
+			s.serializeArray(valObj, indent)
+		} else {
+			s.serializeObject(valObj, indent)
+		}
+		return true
+	}
+
+	switch exp := val.Export().(type) {
+	case bool:
+		if exp {
+			s.b.writeString("true")
+		} else {
+			s.b.writeString("false")
+		}
+		return true
+	case string:
+		s.writeQuotedString(exp)
+		return true
+	case int64:
+		s.b.writeString(strconv.FormatInt(exp, 10))
+		return true
+	case float64:
+		if math.IsNaN(exp) || math.IsInf(exp, 0) {
+			s.b.writeString("null")
+		} else if exp == 0 {
+			s.b.writeASCIIByte('0')
+		} else {
+			s.b.writeString(val.String())
+		}
+		return true
+	default:
+		// Fallback for any other primitive representation.
+		s.b.writeString(val.String())
+		return true
+	}
+}
+
+func (s *jsonStringifier) serializeArray(arr *goja.Object, indent string) {
+	l := toJSLength(arr.Get("length"))
+	if l == 0 {
+		s.b.writeString("[]")
+		return
+	}
+	if l > s.maxBytes {
+		throwAllocRangeError(s.vm, s.rangeErrorCtor, "JSON.stringify", s.maxBytes)
+	}
+	stepback := indent
+	nextIndent := indent + s.gap
+	s.b.writeASCIIByte('[')
+	if s.gap != "" {
+		s.b.writeASCIIByte('\n')
+	}
+	for i := int64(0); i < l; i++ {
+		if i > 0 {
+			s.b.writeASCIIByte(',')
+			if s.gap != "" {
+				s.b.writeASCIIByte('\n')
+			}
+		}
+		if s.gap != "" {
+			s.b.writeString(nextIndent)
+		}
+		if !s.serializeProperty(intKey(i), arr, nextIndent) {
+			s.b.writeString("null")
+		}
+	}
+	if s.gap != "" {
+		s.b.writeASCIIByte('\n')
+		s.b.writeString(stepback)
+	}
+	s.b.writeASCIIByte(']')
+}
+
+func (s *jsonStringifier) serializeObject(obj *goja.Object, indent string) {
+	var keys []string
+	if s.hasPropertyList {
+		keys = s.propertyList
+	} else {
+		keys = obj.Keys()
+		if int64(len(keys)) > maxJSElems(s.maxBytes) {
+			throwAllocRangeError(s.vm, s.rangeErrorCtor, "JSON.stringify", s.maxBytes)
+		}
+	}
+
+	stepback := indent
+	nextIndent := indent + s.gap
+	wroteAny := false
+
+	for _, k := range keys {
+		if s.ticks&1023 == 0 {
+			s.budget.checkDeadline(s.vm)
+		}
+		s.ticks++
+
+		val := s.resolveValue(k, obj)
+		if val == nil || goja.IsUndefined(val) {
+			continue
+		}
+		if _, isSym := val.(*goja.Symbol); isSym {
+			continue
+		}
+		if _, isFunc := goja.AssertFunction(val); isFunc {
+			continue
+		}
+
+		if !wroteAny {
+			s.b.writeASCIIByte('{')
+			if s.gap != "" {
+				s.b.writeASCIIByte('\n')
+			}
+			wroteAny = true
+		} else {
+			s.b.writeASCIIByte(',')
+			if s.gap != "" {
+				s.b.writeASCIIByte('\n')
+			}
+		}
+		if s.gap != "" {
+			s.b.writeString(nextIndent)
+		}
+		s.writeQuotedString(k)
+		s.b.writeASCIIByte(':')
+		if s.gap != "" {
+			s.b.writeASCIIByte(' ')
+		}
+		s.serializeResolved(val, nextIndent)
+	}
+
+	if !wroteAny {
+		s.b.writeString("{}")
+		return
+	}
+	if s.gap != "" {
+		s.b.writeASCIIByte('\n')
+		s.b.writeString(stepback)
+	}
+	s.b.writeASCIIByte('}')
 }
 
 func constructWithTarget(vm *goja.Runtime, reflectConstruct goja.Callable, target, proxyObj, newTarget *goja.Object, args []goja.Value) *goja.Object {
