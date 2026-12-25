@@ -305,6 +305,126 @@ JSON.stringify({ totalHits: hits.totalHits, truncated: hits.truncated, items: hi
 	}
 }
 
+func TestReadManyItemValidationAndGrepManyMaxAlias(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"a.go": "package a\n// HIT 1\n// HIT 2\n// HIT 3\n// HIT 4\n",
+		"b.go": "package b\n// HIT 5\n",
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// fs.readMany must reject non-plain objects and non-string primitives with TypeError naming sig and index.
+	invalidItems := []struct {
+		name      string
+		code      string
+		wantIndex string
+	}{
+		{name: "array", code: `fs.readMany([["a.go"]])`, wantIndex: "item 0"},
+		{name: "regexp", code: `fs.readMany(["a.go", /a\.go/])`, wantIndex: "item 1"},
+		{name: "number", code: `fs.readMany([123])`, wantIndex: "item 0"},
+		{name: "boolean_true", code: `fs.readMany(["a.go", true])`, wantIndex: "item 1"},
+		{name: "boolean_false", code: `fs.readMany([false])`, wantIndex: "item 0"},
+	}
+	for _, tc := range invalidItems {
+		t.Run("readMany_reject_"+tc.name, func(t *testing.T) {
+			res := runCodeExec(ExecRequest{
+				ReadOnly: true,
+				Cwd:      dir,
+				Code:     tc.code,
+			})
+			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, "fs.readMany(paths, opts?)") || !strings.Contains(res.Error, tc.wantIndex) {
+				t.Fatalf("%s expected TypeError naming fs.readMany and %s, got: %q", tc.code, tc.wantIndex, res.Error)
+			}
+		})
+	}
+
+	// fs.readMany still skips null, undefined, and whitespace-only strings while reading valid strings and plain objects.
+	rValid := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `
+var res = fs.readMany([null, undefined, "   ", "a.go", { path: "b.go", startLine: 1, endLine: 2 }]);
+JSON.stringify(res);
+`,
+	})
+	if rValid.Error != "" {
+		t.Fatalf("readMany valid items with skips failed: %s", rValid.Error)
+	}
+	var validGot []readManyResult
+	if err := json.Unmarshal([]byte(rValid.Result.(string)), &validGot); err != nil {
+		t.Fatalf("unmarshal readMany valid: %v", err)
+	}
+	if len(validGot) != 2 || validGot[0].Path != "a.go" || validGot[1].Path != "b.go" {
+		t.Fatalf("unexpected valid readMany results: %+v", validGot)
+	}
+
+	// fs.grepMany honors per-item max alias, gives maxHits precedence over max, and keeps base maxCount for nullish max.
+	rGrep := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `
+var hits = fs.grepMany([
+  { pattern: "HIT", name: "max_only", max: 2 },
+  { pattern: "HIT", name: "maxHits_precedence", maxHits: 1, max: 4 },
+  { pattern: "HIT", name: "max_null_fallback", max: null }
+], "*.go", { max: 3 });
+JSON.stringify({ totalHits: hits.totalHits, truncated: hits.truncated, items: hits });
+`,
+	})
+	if rGrep.Error != "" {
+		t.Fatalf("grepMany per-item max alias error: %s", rGrep.Error)
+	}
+	var gm struct {
+		TotalHits int              `json:"totalHits"`
+		Truncated bool             `json:"truncated"`
+		Items     []grepManyResult `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(rGrep.Result.(string)), &gm); err != nil {
+		t.Fatalf("unmarshal grepMany max alias: %v", err)
+	}
+	if len(gm.Items) != 3 {
+		t.Fatalf("expected 3 grepMany items, got %d", len(gm.Items))
+	}
+	wantCounts := []struct {
+		name  string
+		count int
+		trunc bool
+	}{
+		{name: "max_only", count: 2, trunc: true},
+		{name: "maxHits_precedence", count: 1, trunc: true},
+		{name: "max_null_fallback", count: 3, trunc: true},
+	}
+	for i, want := range wantCounts {
+		got := gm.Items[i]
+		if got.Name != want.name || got.Count != want.count || got.Truncated != want.trunc {
+			t.Fatalf("item %d (%s): got {name:%q count:%d truncated:%v}, want {name:%q count:%d truncated:%v}",
+				i, want.name, got.Name, got.Count, got.Truncated, want.name, want.count, want.trunc)
+		}
+	}
+
+	// Invalid non-nullish per-item max values must throw TypeError (strict optPosInt validation).
+	for _, tc := range []struct {
+		name string
+		code string
+	}{
+		{name: "zero", code: `fs.grepMany([{ pattern: "HIT", max: 0 }], "*.go")`},
+		{name: "negative", code: `fs.grepMany([{ pattern: "HIT", max: -2 }], "*.go")`},
+		{name: "float", code: `fs.grepMany([{ pattern: "HIT", max: 1.5 }], "*.go")`},
+		{name: "string", code: `fs.grepMany([{ pattern: "HIT", max: "2" }], "*.go")`},
+	} {
+		t.Run("grepMany_reject_max_"+tc.name, func(t *testing.T) {
+			res := runCodeExec(ExecRequest{ReadOnly: true, Cwd: dir, Code: tc.code})
+			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, "fs.grepMany") || !strings.Contains(res.Error, "max") {
+				t.Fatalf("%s expected TypeError naming fs.grepMany and max, got: %q", tc.code, res.Error)
+			}
+		})
+	}
+}
+
 func TestAsyncAwaitHintsAndPromiseUnwrap(t *testing.T) {
 	dir := t.TempDir()
 
