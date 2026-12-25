@@ -108,10 +108,10 @@ func parseFSEditOptsWithSpec(vm *goja.Runtime, v goja.Value, def fsEditOpts, sig
 	if b, ok := o.optBool("wholeWord"); ok {
 		out.wholeWord = b
 	}
-	if n, ok := o.optPosInt("expectCount"); ok {
+	if n, ok := o.optPosInt(vm, "expectCount", sig); ok {
 		out.expectCount = n
 	}
-	if n, ok := o.optPosInt("maxReplacements"); ok {
+	if n, ok := o.optPosInt(vm, "maxReplacements", sig); ok {
 		out.maxReplacements = n
 	}
 	return out

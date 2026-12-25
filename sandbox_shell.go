@@ -106,14 +106,14 @@ func parseShellRunOpts(vm *goja.Runtime, optsVal goja.Value, label string, allow
 	if s, ok := o.optString("stdin"); ok {
 		opts.stdin = s
 	}
-	if n, ok := o.optPosInt("head"); ok {
+	if n, ok := o.optPosInt(vm, "head", label); ok {
 		opts.head = n
 	}
-	if n, ok := o.optPosInt("tail"); ok {
+	if n, ok := o.optPosInt(vm, "tail", label); ok {
 		opts.tail = n
 	}
 	if allowDetach {
-		if n, ok := o.optPosInt("detachAfterMs"); ok {
+		if n, ok := o.optNonNegInt(vm, "detachAfterMs", label); ok {
 			opts.detachAfterMs = n
 		}
 	}
@@ -183,20 +183,20 @@ func parseShellCheckOpts(vm *goja.Runtime, optsVal goja.Value, label string, all
 		if fv, ok := o.get("filter"); ok {
 			_, opts.filterRe = parseRegexArgWithLabel(vm, fv, label, "filter option")
 		}
-		if n, ok := o.optPosInt("maxMatches"); ok {
+		if n, ok := o.optPosInt(vm, "maxMatches", label); ok {
 			opts.maxMatches = n
 		}
-		if n, ok := o.optIntStrict(vm, "tailLines", label); ok && n >= 0 {
+		if n, ok := o.optNonNegInt(vm, "tailLines", label); ok {
 			opts.tailLines = n
 		}
-		if n, ok := o.optIntStrict(vm, "contextLines", label); ok && n >= 0 {
+		if n, ok := o.optNonNegInt(vm, "contextLines", label); ok {
 			opts.contextLines = n
 		}
 		if s, ok := o.optString("stdin"); ok {
 			opts.stdin = s
 		}
 		if allowDetach {
-			if n, ok := o.optPosInt("detachAfterMs"); ok {
+			if n, ok := o.optNonNegInt(vm, "detachAfterMs", label); ok {
 				opts.detachAfterMs = n
 			}
 		}

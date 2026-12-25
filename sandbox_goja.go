@@ -187,15 +187,20 @@ func (o jsOpts) optIntStrict(vm *goja.Runtime, key, sig string) (int, bool) {
 	return requireJSInt(vm, v, sig, key), true
 }
 
-func (o jsOpts) optPosInt(key string) (int, bool) {
+func (o jsOpts) optPosInt(vm *goja.Runtime, key, sig string) (int, bool) {
 	v, ok := o.get(key)
 	if !ok {
 		return 0, false
 	}
-	if n, ok := parseStrictJSInt(v); ok && n > 0 {
-		return n, true
+	return requireJSPosInt(vm, v, sig, key), true
+}
+
+func (o jsOpts) optNonNegInt(vm *goja.Runtime, key, sig string) (int, bool) {
+	v, ok := o.get(key)
+	if !ok {
+		return 0, false
 	}
-	return 0, false
+	return requireJSNonNegInt(vm, v, sig, key), true
 }
 
 func requireJSStringVal(vm *goja.Runtime, v goja.Value, fnSig, param string) string {
@@ -234,7 +239,7 @@ func (o jsOpts) optStringSlice(vm *goja.Runtime, ctx context.Context, key, fnSig
 	if !ok {
 		return nil, false
 	}
-	return extractStringSlice(vm, ctx, v, fnSig), true
+	return extractStringSlice(vm, ctx, v, fnSig, key), true
 }
 
 func formatJSVal(v goja.Value) string {
@@ -434,20 +439,38 @@ func requireJSStringArray(vm *goja.Runtime, ctx context.Context, v goja.Value, f
 	return out
 }
 
-func extractStringSlice(vm *goja.Runtime, ctx context.Context, v goja.Value, fnSig string) []string {
-	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
+func extractStringSlice(vm *goja.Runtime, ctx context.Context, v goja.Value, fnSig, param string) []string {
+	if isJSNullish(v) {
 		return nil
 	}
-	if obj, ok := v.(*goja.Object); ok {
-		if obj.ClassName() == "Array" {
-			return extractJSStringArray(vm, ctx, obj, fnSig, jsArraySkipNull)
+	label := param
+	if label == "" {
+		label = "value"
+	}
+	if arrObj, ok := isJSArray(v); ok {
+		n := jsArrayLength(vm, arrObj, maxJSArrayLen, fnSig)
+		out := make([]string, 0, boundedSliceCap(n))
+		for i := range n {
+			checkJSLoopCtx(vm, ctx, i)
+			item := arrObj.Get(strconv.Itoa(i))
+			if isJSNullish(item) {
+				continue
+			}
+			s, ok := asJSString(item)
+			if !ok {
+				panic(vm.NewTypeError(fmt.Sprintf("%s: %s[%d] must be a string", fnSig, label, i)))
+			}
+			out = append(out, s)
 		}
-		return nil
+		return out
 	}
-	if s, ok := v.Export().(string); ok && s != "" {
+	if s, ok := asJSString(v); ok {
+		if s == "" {
+			return nil
+		}
 		return []string{s}
 	}
-	return nil
+	panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a string or array of strings", fnSig, label)))
 }
 
 func parseRegexArg(vm *goja.Runtime, arg0 goja.Value, fnSig string) (string, *regexp.Regexp) {
