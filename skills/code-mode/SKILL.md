@@ -54,7 +54,7 @@ Use this workflow **by default for multi-step tasks** (coding, debugging, refact
    - Use `diffMode: "stat"` or `"none"` when running scripted edits.
 
 3. **Write Clean Sync Goja JS (Template Literals, `sh.tmpFile`, & Built-In Filters)**
-   - **Goja ES6:** supports `Promise`/`Promise.all` and `async`/`await` inside `async` functions (settling synchronously with no event loop/timers), but no top-level `await` or `import`/`export`; prefer Go-parallel `fs.readMany`, `fs.grepMany`, `sh.parallel`, and `sh.checkAll`. Always call `fs.*` (no bare `grep`/`read` globals). `fs.grep(re, globOrDir?, { ignore: ['**/*_test.go'], ignoreCase?, flags?, maxHits? })` accepts bare directory paths (e.g. `"cmd/realbot"`, `"."`) and returns `[{file,line,text}]` (use `h.file`, not `h.path`). `fs.readLines(p, s?, e?)` returns a **numbered string** (whole file when `s`/`e` are omitted). `fs.edit` supports `(p, target, rep, opts?)`, `(p, { target, replacement }, opts?)`, and `(p, [{ target, replacement }], opts?)` (with `old`/`new` and `find`/`replace` aliases, plus `{ all: true }` as an alias for `replaceAll: true`; or use `fs.replaceAll(p, target, rep, opts?)`). `sh.check(cmdString, optsOrRe?)` takes a single shell command string, never an args array. In linked/detached git worktrees, use `run_command` for `git status`/`git diff` (`.git` metadata lives outside the worktree).
+   - **Goja ES6:** supports `Promise`/`Promise.all` and `async`/`await` inside `async` functions (settling synchronously with no event loop/timers), but no top-level `await` or `import`/`export`; prefer Go-parallel `fs.readMany`, `fs.grepMany`, `sh.parallel`, and `sh.checkAll`. Always call `fs.*` (no bare `grep`/`read` globals). Use `fs.exists(path)` to check file/dir existence. `fs.grep(re, globOrDir?, { ignore: ['**/*_test.go'], ignoreCase?, flags?, maxHits? })` accepts bare directory paths (e.g. `"cmd/realbot"`, `"."`) and returns `[{file,line,text}]` (use `h.file`, not `h.path`). `fs.readLines(p, s?, e?)` returns a **numbered string** (whole file when `s`/`e` are omitted). `fs.edit` supports `(p, target, rep, opts?)`, `(p, { target, replacement }, opts?)`, and `(p, [{ target, replacement }], opts?)` (with `old`/`new` and `find`/`replace` aliases, plus `{ all: true }` as an alias for `replaceAll: true`; or use `fs.replaceAll(pathOrPaths, target, rep, opts?)`, which accepts a single path or path array, defaulting `{ replaceAll: true, optional: true }` for arrays and returning `{ ok, changed, dryRun, filesScanned, filesChanged, totalOccurrences, files, errors? }`). `sh.check(cmdString, optsOrRe?)` takes a single shell command string, never an args array. Host helpers validate `opts` objects strictly and throw a `TypeError` on unknown option keys (listing valid keys). In linked/detached git worktrees, use `run_command` for `git status`/`git diff` (`.git` metadata lives outside the worktree).
    - For Go files (full of `` `json:"..."` `` struct tags), Markdown, or TS/JS blocks with backticks/`${...}`, pass raw text via `code_exec`'s top-level `vars: { a: "..." }` + `fs.write("path/to/file.go", vars.a)` (avoids `/` in JSON map keys) or `files: { "path.go": "..." }` (auto-staged atomically with `dryRun`/`diffMode` support; rejects paths with literal `"` or control chars) instead of escaping template literals.
    - Goja also supports ES6 **template literals** (`` `...` ``) and `String.raw` (`` String.raw`...` ``) for inline snippets.
    - When running a temporary Python/Java/shell script in `code_exec`, pass it via `sh.run("python3 -", { stdin: src, head: 30, print: true })` or `var f = sh.tmpFile("Check.java", src)` (auto-cleaned `$TMPDIR` dir—works on Termux without `/tmp` permission errors) instead of escaping quotes in bash.
@@ -65,7 +65,7 @@ Use this workflow **by default for multi-step tasks** (coding, debugging, refact
 
 5. **Strict Verification After Edits**
    - Default to native `run_command` for builds, linters, full test suites, dev servers, and worktree git commands after edits so long-running processes stay visible/async (include a live smoke test if syntax-only checks like `node --check` can miss `no-undef` bugs).
-   - **When using optional fast, bounded `sh.check()` checks inside `code_exec`, store and print every result to keep summaries clear** (`var b = sh.check(...); var t = sh.check(...); print("build:", b.ok, b.code, "test:", t.ok, t.code)`). Failed checks are automatically recorded in the failed-check ledger and always surfaced in annotations, and `sh.check`/`sh.checkAll` results also expose non-enumerable `.stdout`, `.stderr`, and lazy `.output`.
+   - **When using optional fast, bounded `sh.check()` checks inside `code_exec`, store and print every result to keep summaries clear** (`var b = sh.check(...); var t = sh.check(...); print("build:", b.ok, b.code, "test:", t.ok, t.code)`). Failed checks are automatically recorded in the failed-check ledger and always surfaced in annotations, `sh.check`/`sh.checkAll` results also expose non-enumerable `.stdout`, `.stderr`, and lazy `.output`/`.out`, and `sh.run` results expose non-enumerable `.out` as an alias for `.output`.
 
 ## `code_read` / `code_exec` Quick Patterns
 
@@ -115,7 +115,7 @@ var r = sh.run(`javac "${f}" && java -cp "${sh.tmpDir()}" Check`, { tail: 20, pr
 ### 5. Optional Fast Check: Distilled Verification (`code_exec`, compact checks only)
 ```javascript
 // Optional fast-check workflow for short, targeted checks (default to native run_command for full builds/test suites):
-// Note: sh.check/sh.checkAll results also expose non-enumerable .stdout, .stderr, and lazy .output when raw streams are needed.
+// Note: sh.check/sh.checkAll results also expose non-enumerable .stdout, .stderr, and lazy .output/.out (and sh.run exposes non-enumerable .out) when raw streams are needed.
 var b = sh.check("npm run typecheck");
 var t = sh.check("npm test -- src/config.test.ts");
 print("build ok=" + b.ok + " code=" + b.code + " | test ok=" + t.ok + " code=" + t.code + " fails=" + t.matchCount);
@@ -140,12 +140,9 @@ if (!t.ok) t.matches.slice(0, 20).forEach(l => print("  " + l));
 ### 7. Dry-Run Bulk Refactor Preview
 ```javascript
 var files = fs.glob("src/**/*.ts", { ignore: ["**/*.d.ts"] });
-var touched = 0;
-files.forEach(function(f) {
-  var r = fs.replaceAll(f, "oldSymbol", "newSymbol", { optional: true, wholeWord: true, maxReplacements: 20 });
-  if (r.changed) touched++;
-});
-print("would modify " + touched + " files");
+// Array mode defaults optional:true (skips non-matching files) and returns a batch summary:
+var r = fs.replaceAll(files, "oldSymbol", "newSymbol", { wholeWord: true, maxReplacements: 20 });
+print("would modify " + r.filesChanged + "/" + r.filesScanned + " files (" + r.totalOccurrences + " occurrences)");
 ```
 
 ### 8. Smart Read & Single-Pass Batch Search/Read
