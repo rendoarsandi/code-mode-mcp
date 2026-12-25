@@ -3,6 +3,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"testing"
+	"time"
 )
 
 func writeTempBytes(t *testing.T, name string, data []byte) (*os.File, int64) {
@@ -842,4 +844,354 @@ func TestZipArchiveCacheForgedEOCDUsesActualBytesAndEvicts(t *testing.T) {
 	if a2.cdSize < 60*1024 {
 		t.Fatalf("expected a2 actual bytes >= 60 KiB, got %d", a2.cdSize)
 	}
+}
+
+func TestBoundedZipInitReaderClearsTailBufOnDisable(t *testing.T) {
+	ws := t.TempDir()
+	zipPath := filepath.Join(ws, "tail_release.zip")
+	makeCommentedZip(t, zipPath, 5, 1024)
+
+	f, err := os.Open(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cdOffset, _, _, _, ok, err := findZipEOCD(f, info.Size(), nil)
+	if err != nil || !ok {
+		t.Fatalf("findZipEOCD failed: ok=%v err=%v", ok, err)
+	}
+	tailBuf := make([]byte, info.Size()-cdOffset)
+	if _, err := f.ReadAt(tailBuf, cdOffset); err != nil {
+		t.Fatal(err)
+	}
+
+	br := newBoundedZipInitReader(f, maxZipCentralDirBytes+maxZipInitOverheadBytes, maxReadBytesPerExec, cdOffset, tailBuf)
+	zr, err := zip.NewReader(br, info.Size())
+	if err != nil {
+		t.Fatalf("zip.NewReader failed: %v", err)
+	}
+	br.disable()
+	if br.tailBuf != nil {
+		t.Fatalf("expected boundedZipInitReader.disable() to clear tailBuf reference")
+	}
+	if br.diskBytesRead != 0 {
+		t.Fatalf("expected 0 disk bytes read during in-memory tail init, got %d", br.diskBytesRead)
+	}
+	// Entry payload reads must continue working directly via *os.File after disable().
+	if len(zr.File) != 5 {
+		t.Fatalf("expected 5 entries, got %d", len(zr.File))
+	}
+	rc, err := zr.File[0].Open()
+	if err != nil {
+		t.Fatalf("entry open after disable failed: %v", err)
+	}
+	_ = rc.Close()
+}
+
+func TestZipCacheCRC32GatingOnShellAndBackgroundJobs(t *testing.T) {
+	ws := t.TempDir()
+	zipPath := filepath.Join(ws, "mutate_inplace.zip")
+	writeTestZip(t, zipPath, []zipTestEntry{
+		{name: "note.txt", data: []byte("aaaa")},
+	})
+	rawOrig, err := os.ReadFile(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a second valid ZIP with identical file size by replacing the payload ("aaaa" -> "bbbb")
+	// and updating the entry CRC32 in both the local header and central directory.
+	var bufB bytes.Buffer
+	zw := zip.NewWriter(&bufB)
+	w, err := zw.CreateHeader(&zip.FileHeader{Name: "note.txt", Method: zip.Store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("bbbb")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rawAlt := bufB.Bytes()
+
+	// Ensure same-size archive image by rewriting rawOrig with Store method too.
+	var bufA bytes.Buffer
+	zwA := zip.NewWriter(&bufA)
+	wA, err := zwA.CreateHeader(&zip.FileHeader{Name: "note.txt", Method: zip.Store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wA.Write([]byte("aaaa")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zwA.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rawOrig = bufA.Bytes()
+	if len(rawOrig) != len(rawAlt) {
+		t.Fatalf("expected identical archive sizes, got %d vs %d", len(rawOrig), len(rawAlt))
+	}
+	mustWriteBytes(t, zipPath, rawOrig)
+
+	overwriteInPlaceSameSizeAndMtime := func(t *testing.T, data []byte) {
+		t.Helper()
+		origInfo, err := os.Stat(zipPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.OpenFile(zipPath, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteAt(data, 0); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(zipPath, origInfo.ModTime(), origInfo.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("shell_executed_triggers_crc32_eviction", func(t *testing.T) {
+		mustWriteBytes(t, zipPath, rawOrig)
+		sb := &sandbox{
+			ctx:        context.Background(),
+			root:       ws,
+			realRoot:   ws,
+			readOnly:   false,
+			staged:     make(map[string][]byte),
+			ledger:     newExecLedger(),
+		}
+		defer sb.closeZipCache()
+
+		za1, err := sb.getZipArchive(zipPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Clean warm hit charges 0 bytes and reuses cached entry.
+		beforeClean := sb.ledger.remainingReadBytes()
+		zaClean, err := sb.getZipArchive(zipPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if zaClean != za1 {
+			t.Fatalf("expected clean warm hit to reuse cached archive")
+		}
+		if sb.ledger.remainingReadBytes() != beforeClean {
+			t.Fatalf("expected clean warm hit to charge 0 ledger bytes")
+		}
+
+		// Simulate sh.run / sh.check in-place overwrite with same size & mtime.
+		overwriteInPlaceSameSizeAndMtime(t, rawAlt)
+		sb.shellExecuted = true
+
+		za2, err := sb.getZipArchive(zipPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if za2 == za1 {
+			t.Fatalf("expected shellExecuted=true to run crc32FileRange and evict stale cache entry")
+		}
+	})
+
+	t.Run("running_background_job_triggers_crc32_eviction", func(t *testing.T) {
+		mustWriteBytes(t, zipPath, rawOrig)
+		sb := &sandbox{
+			ctx:      context.Background(),
+			root:     ws,
+			realRoot: ws,
+			readOnly: false,
+			staged:   make(map[string][]byte),
+			ledger:   newExecLedger(),
+		}
+		defer sb.closeZipCache()
+
+		za1, err := sb.getZipArchive(zipPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Start a real detached background job in globalJobs while sb.shellExecuted remains false.
+		detached, job, _, _, _, _, jerr := globalJobs.RunWithDetach(context.Background(), "test-zip-bg-job", ws, "sleep 10", "", 20)
+		if jerr != nil || !detached || job == nil {
+			t.Fatalf("failed to start background job: detached=%v job=%v err=%v", detached, job, jerr)
+		}
+		t.Cleanup(func() {
+			_, _ = globalJobs.Kill("test-zip-bg-job", ws, job.id)
+			globalJobs.Remove(job.id)
+		})
+		if !globalJobs.HasRunningJobs() {
+			t.Fatalf("expected globalJobs.HasRunningJobs() to be true")
+		}
+
+		overwriteInPlaceSameSizeAndMtime(t, rawAlt)
+		za2, err := sb.getZipArchive(zipPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if za2 == za1 {
+			t.Fatalf("expected active background job to run crc32FileRange and evict stale cache entry")
+		}
+	})
+
+	t.Run("revert_removing_new_archive_invalidates_zip_cache", func(t *testing.T) {
+		newZipRel := "reverted_new.zip"
+		newZipAbs := filepath.Join(ws, newZipRel)
+		sb := &sandbox{
+			ctx:             context.Background(),
+			root:            ws,
+			realRoot:        ws,
+			readOnly:        false,
+			originals:       map[string]origFileSnap{newZipAbs: {existed: false}},
+			originalOrder:   []string{newZipRel},
+			absByRel:        map[string]string{newZipRel: newZipAbs},
+			committedOnDisk: map[string]bool{newZipAbs: true},
+			staged:          make(map[string][]byte),
+			ledger:          newExecLedger(),
+		}
+		defer sb.closeZipCache()
+
+		mustWriteBytes(t, newZipAbs, rawOrig)
+		if _, err := sb.getZipArchive(newZipAbs); err != nil {
+			t.Fatalf("getZipArchive on newly created archive failed: %v", err)
+		}
+		if len(sb.zipCache.entries) != 1 || !sb.zipVerified[newZipAbs] {
+			t.Fatalf("expected archive to be cached and verified before revert")
+		}
+		if _, err := sb.revertAll(); err != nil {
+			t.Fatalf("revertAll failed: %v", err)
+		}
+		if len(sb.zipCache.entries) != 0 {
+			t.Fatalf("expected revertAll file removal to evict zip cache entry, got %d", len(sb.zipCache.entries))
+		}
+		if sb.zipVerified[newZipAbs] {
+			t.Fatalf("expected revertAll file removal to clear zipVerified entry")
+		}
+	})
+}
+
+func make10000EntryBenchmarkZip(b *testing.B, path string) int64 {
+	b.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	for i := 0; i < 10_000; i++ {
+		w, err := zw.CreateHeader(&zip.FileHeader{
+			Name:   fmt.Sprintf("pkg/mod_%03d/file_%05d.go", i/100, i),
+			Method: zip.Store,
+		})
+		if err != nil {
+			_ = zw.Close()
+			_ = f.Close()
+			b.Fatal(err)
+		}
+		if _, err := fmt.Fprintf(w, "package mod\nconst ID = %d\n", i); err != nil {
+			_ = zw.Close()
+			_ = f.Close()
+			b.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		_ = f.Close()
+		b.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		b.Fatal(err)
+	}
+	rf, err := os.Open(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer rf.Close()
+	info, err := rf.Stat()
+	if err != nil {
+		b.Fatal(err)
+	}
+	_, cdSize, _, _, ok, err := findZipEOCD(rf, info.Size(), nil)
+	if err != nil || !ok {
+		b.Fatalf("findZipEOCD failed: ok=%v err=%v", ok, err)
+	}
+	return cdSize
+}
+
+func BenchmarkCat2_ZipCache_10000Entries(b *testing.B) {
+	ws := b.TempDir()
+	zipPath := filepath.Join(ws, "large_10k.zip")
+	cdSize := make10000EntryBenchmarkZip(b, zipPath)
+
+	b.Run("cold_open_quota_check", func(b *testing.B) {
+		var totalLedgerBytes int64
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			cache := newZipArchiveCache(maxCachedZipArchives)
+			ledger := newExecLedger()
+			za, err := cache.get(zipPath, true, ledger)
+			if err != nil {
+				cache.closeAll()
+				b.Fatal(err)
+			}
+			if !za.cdVerifiable {
+				cache.closeAll()
+				b.Fatalf("expected cdVerifiable=true")
+			}
+			totalLedgerBytes += maxReadBytesPerExec - ledger.remainingReadBytes()
+			cache.closeAll()
+		}
+		b.StopTimer()
+		avgBytes := float64(totalLedgerBytes) / float64(b.N)
+		b.ReportMetric(avgBytes, "ledger-bytes/op")
+		b.ReportMetric(avgBytes/float64(cdSize), "cd-ratio")
+	})
+
+	runWarm10Reads := func(b *testing.B, readOnly bool) {
+		sessID := fmt.Sprintf("bench-zip-10k-%v-%d", readOnly, time.Now().UnixNano())
+		defer globalSessionPool.closeAll()
+		// Prime session cache.
+		prime := runCodeExec(ExecRequest{
+			Cwd:       ws,
+			SessionId: sessID,
+			ReadOnly:  readOnly,
+			Code:      `zip.read("large_10k.zip", "pkg/mod_000/file_00000.go")`,
+		})
+		if prime.Error != "" {
+			b.Fatalf("prime failed: %s", prime.Error)
+		}
+		code := `(() => {
+			let total = 0;
+			for (let i = 0; i < 10; i++) {
+				total += zip.read("large_10k.zip", "pkg/mod_000/file_0000" + i + ".go").length;
+			}
+			return total;
+		})()`
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res := runCodeExec(ExecRequest{
+				Cwd:       ws,
+				SessionId: sessID,
+				ReadOnly:  readOnly,
+				Code:      code,
+			})
+			if res.Error != "" {
+				b.Fatalf("warm read failed: %s", res.Error)
+			}
+		}
+	}
+
+	b.Run("code_read_10reads_warm_session", func(b *testing.B) {
+		runWarm10Reads(b, true)
+	})
+
+	b.Run("code_exec_10reads_warm_session", func(b *testing.B) {
+		runWarm10Reads(b, false)
+	})
 }

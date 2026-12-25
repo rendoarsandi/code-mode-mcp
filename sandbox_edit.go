@@ -518,6 +518,7 @@ func (s *sandbox) revertAll() (int, error) {
 				} else {
 					s.invalidateDirCachePath(abs)
 					s.invalidateCommonDirCacheForPath(abs)
+					s.invalidateZipCachePath(abs)
 				}
 			}
 		}

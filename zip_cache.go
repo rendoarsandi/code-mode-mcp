@@ -27,19 +27,24 @@ const (
 )
 
 type boundedZipInitReader struct {
-	r          io.ReaderAt
-	active     atomic.Bool
-	maxCDBytes int64
-	maxQuota   int64
-	bytesRead  int64
-	limitErr   error
+	r              io.ReaderAt
+	active         atomic.Bool
+	maxCDBytes     int64
+	maxQuota       int64
+	totalBytesRead int64
+	diskBytesRead  int64
+	tailStart      int64
+	tailBuf        []byte
+	limitErr       error
 }
 
-func newBoundedZipInitReader(r io.ReaderAt, maxCDBytes, maxQuota int64) *boundedZipInitReader {
+func newBoundedZipInitReader(r io.ReaderAt, maxCDBytes, maxQuota, tailStart int64, tailBuf []byte) *boundedZipInitReader {
 	br := &boundedZipInitReader{
 		r:          r,
 		maxCDBytes: maxCDBytes,
 		maxQuota:   maxQuota,
+		tailStart:  tailStart,
+		tailBuf:    tailBuf,
 	}
 	br.active.Store(true)
 	return br
@@ -47,6 +52,7 @@ func newBoundedZipInitReader(r io.ReaderAt, maxCDBytes, maxQuota int64) *bounded
 
 func (b *boundedZipInitReader) disable() {
 	b.active.Store(false)
+	b.tailBuf = nil
 }
 
 func (b *boundedZipInitReader) ReadAt(p []byte, off int64) (int, error) {
@@ -56,23 +62,47 @@ func (b *boundedZipInitReader) ReadAt(p []byte, off int64) (int, error) {
 	if b.limitErr != nil {
 		return 0, b.limitErr
 	}
-	maxAllowed := min(b.maxCDBytes, b.maxQuota)
-	rem := maxAllowed - b.bytesRead
-	if rem < 0 {
-		rem = 0
+	remCD := b.maxCDBytes - b.totalBytesRead
+	if remCD < 0 {
+		remCD = 0
 	}
+	if b.tailBuf != nil && off >= b.tailStart {
+		tailEnd := b.tailStart + int64(len(b.tailBuf))
+		if off >= tailEnd {
+			return 0, io.EOF
+		}
+		avail := tailEnd - off
+		toCopy := min(int64(len(p)), avail)
+		if toCopy > remCD {
+			b.totalBytesRead += remCD + 1
+			b.limitErr = fmt.Errorf("zip central directory size (%d bytes read) exceeds limit (%d bytes)", b.totalBytesRead, maxZipCentralDirBytes)
+			return 0, b.limitErr
+		}
+		n := copy(p[:toCopy], b.tailBuf[off-b.tailStart:])
+		b.totalBytesRead += int64(n)
+		if int64(n) < int64(len(p)) {
+			return n, io.EOF
+		}
+		return n, nil
+	}
+	remQuota := b.maxQuota - b.diskBytesRead
+	if remQuota < 0 {
+		remQuota = 0
+	}
+	rem := min(remCD, remQuota)
 	readBuf := p
 	if int64(len(readBuf)) > rem+1 {
 		readBuf = readBuf[:rem+1]
 	}
 	n, err := b.r.ReadAt(readBuf, off)
 	if n > 0 {
-		b.bytesRead += int64(n)
-		if b.bytesRead > b.maxCDBytes {
-			b.limitErr = fmt.Errorf("zip central directory size (%d bytes read) exceeds limit (%d bytes)", b.bytesRead, maxZipCentralDirBytes)
+		b.totalBytesRead += int64(n)
+		b.diskBytesRead += int64(n)
+		if b.totalBytesRead > b.maxCDBytes {
+			b.limitErr = fmt.Errorf("zip central directory size (%d bytes read) exceeds limit (%d bytes)", b.totalBytesRead, maxZipCentralDirBytes)
 			return 0, b.limitErr
 		}
-		if b.bytesRead > b.maxQuota {
+		if b.diskBytesRead > b.maxQuota {
 			b.limitErr = readQuotaExceededError()
 			return 0, b.limitErr
 		}
@@ -81,65 +111,95 @@ func (b *boundedZipInitReader) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func openZipReader(abs string, ledger *execLedger) (*zip.Reader, *os.File, os.FileInfo, int64, int64, error) {
-	return openZipReaderWith(abs, ledger, safepath.OpenRegularFileReadOnly)
+	zr, f, info, cdOffset, accountedBytes, _, _, err := openZipReaderWith(abs, ledger, safepath.OpenRegularFileReadOnly)
+	return zr, f, info, cdOffset, accountedBytes, err
 }
 
-func openZipReaderWith(abs string, ledger *execLedger, openFn func(string) (*os.File, os.FileInfo, error)) (*zip.Reader, *os.File, os.FileInfo, int64, int64, error) {
+func openZipReaderWith(abs string, ledger *execLedger, openFn func(string) (*os.File, os.FileInfo, error)) (*zip.Reader, *os.File, os.FileInfo, int64, int64, uint32, bool, error) {
 	f, info, err := openFn(abs)
 	if err != nil {
-		return nil, nil, nil, 0, 0, err
+		return nil, nil, nil, 0, 0, 0, false, err
 	}
 	cdOffset, cdSize, _, cdEntries, ok, err := findZipEOCD(f, info.Size(), ledger)
 	if err != nil {
 		_ = f.Close()
-		return nil, nil, nil, 0, 0, err
+		return nil, nil, nil, 0, 0, 0, false, err
 	}
 	if !ok {
 		_ = f.Close()
-		return nil, nil, nil, 0, 0, zip.ErrFormat
+		return nil, nil, nil, 0, 0, 0, false, zip.ErrFormat
 	}
 	if cdSize > maxZipCentralDirBytes {
 		_ = f.Close()
-		return nil, nil, nil, 0, 0, fmt.Errorf("zip central directory size (%d bytes) exceeds limit (%d bytes)", cdSize, maxZipCentralDirBytes)
+		return nil, nil, nil, 0, 0, 0, false, fmt.Errorf("zip central directory size (%d bytes) exceeds limit (%d bytes)", cdSize, maxZipCentralDirBytes)
 	}
 	if cdEntries > maxZipCentralDirEntries {
 		_ = f.Close()
-		return nil, nil, nil, 0, 0, fmt.Errorf("zip central directory entry count (%d) exceeds limit (%d)", cdEntries, maxZipCentralDirEntries)
+		return nil, nil, nil, 0, 0, 0, false, fmt.Errorf("zip central directory entry count (%d) exceeds limit (%d)", cdEntries, maxZipCentralDirEntries)
 	}
 	remQuota := ledger.remainingReadBytes()
 	if cdSize > remQuota {
 		_ = f.Close()
-		return nil, nil, nil, 0, 0, readQuotaExceededError()
+		return nil, nil, nil, 0, 0, 0, false, readQuotaExceededError()
 	}
-	br := newBoundedZipInitReader(f, maxZipCentralDirBytes+maxZipInitOverheadBytes, remQuota)
+
+	var (
+		tailBuf      []byte
+		cdCRC        uint32
+		cdVerifiable bool
+	)
+	tailLen := info.Size() - cdOffset
+	if tailLen > 0 && tailLen <= maxZipVerifyDirBytes && tailLen <= remQuota {
+		tailBuf = make([]byte, tailLen)
+		n, readErr := f.ReadAt(tailBuf, cdOffset)
+		if n > 0 {
+			if qErr := ledger.recordReadBytes(int64(n)); qErr != nil {
+				_ = f.Close()
+				return nil, nil, nil, 0, 0, 0, false, qErr
+			}
+		}
+		if readErr != nil {
+			_ = f.Close()
+			return nil, nil, nil, 0, 0, 0, false, readErr
+		}
+		if int64(n) != tailLen {
+			_ = f.Close()
+			return nil, nil, nil, 0, 0, 0, false, io.ErrUnexpectedEOF
+		}
+		cdCRC = crc32.ChecksumIEEE(tailBuf)
+		cdVerifiable = true
+		remQuota = ledger.remainingReadBytes()
+	}
+
+	br := newBoundedZipInitReader(f, maxZipCentralDirBytes+maxZipInitOverheadBytes, remQuota, cdOffset, tailBuf)
 	zr, err := zip.NewReader(br, info.Size())
 	br.disable()
-	bytesRead := br.bytesRead
+	diskBytesRead := br.diskBytesRead
 	var quotaErr error
-	if bytesRead > 0 {
-		quotaErr = ledger.recordReadBytes(bytesRead)
+	if diskBytesRead > 0 {
+		quotaErr = ledger.recordReadBytes(diskBytesRead)
 	}
 	if br.limitErr != nil {
 		_ = f.Close()
-		return nil, nil, nil, 0, 0, br.limitErr
+		return nil, nil, nil, 0, 0, 0, false, br.limitErr
 	}
 	if err != nil {
 		_ = f.Close()
 		if quotaErr != nil {
-			return nil, nil, nil, 0, 0, quotaErr
+			return nil, nil, nil, 0, 0, 0, false, quotaErr
 		}
-		return nil, nil, nil, 0, 0, err
+		return nil, nil, nil, 0, 0, 0, false, err
 	}
 	if quotaErr != nil {
 		_ = f.Close()
-		return nil, nil, nil, 0, 0, quotaErr
+		return nil, nil, nil, 0, 0, 0, false, quotaErr
 	}
 	if len(zr.File) > maxZipCentralDirEntries {
 		_ = f.Close()
-		return nil, nil, nil, 0, 0, fmt.Errorf("zip central directory entry count (%d) exceeds limit (%d)", len(zr.File), maxZipCentralDirEntries)
+		return nil, nil, nil, 0, 0, 0, false, fmt.Errorf("zip central directory entry count (%d) exceeds limit (%d)", len(zr.File), maxZipCentralDirEntries)
 	}
-	accountedBytes := max(bytesRead, cdSize)
-	return zr, f, info, cdOffset, accountedBytes, nil
+	accountedBytes := max(br.totalBytesRead, cdSize)
+	return zr, f, info, cdOffset, accountedBytes, cdCRC, cdVerifiable, nil
 }
 
 type cachedZipArchive struct {
@@ -339,7 +399,7 @@ func findZipEOCD(f *os.File, size int64, ledger *execLedger) (cdOffset, cdSize, 
 
 var zipVerifyBufPool = sync.Pool{
 	New: func() any {
-		return new([8192]byte)
+		return new([64 * 1024]byte)
 	},
 }
 
@@ -350,7 +410,7 @@ func crc32FileRange(f *os.File, offset, length int64, ledger *execLedger) (uint3
 	if length > ledger.remainingReadBytes() {
 		return 0, false, readQuotaExceededError()
 	}
-	bufPtr := zipVerifyBufPool.Get().(*[8192]byte)
+	bufPtr := zipVerifyBufPool.Get().(*[64 * 1024]byte)
 	defer zipVerifyBufPool.Put(bufPtr)
 	buf := bufPtr[:]
 	var crc uint32
@@ -372,21 +432,6 @@ func crc32FileRange(f *os.File, offset, length int64, ledger *execLedger) (uint3
 		remaining -= int64(n)
 	}
 	return crc, true, nil
-}
-
-func computeZipDirFingerprintAt(f *os.File, size, cdOffset, cdSize int64, ledger *execLedger) (uint32, bool) {
-	tailLen := size - cdOffset
-	if tailLen < 0 || tailLen > maxZipVerifyDirBytes || cdSize > maxZipVerifyDirBytes {
-		return 0, false
-	}
-	if tailLen > ledger.remainingReadBytes() {
-		return 0, false
-	}
-	crc, ok, err := crc32FileRange(f, cdOffset, tailLen, ledger)
-	if err != nil || !ok {
-		return 0, false
-	}
-	return crc, true
 }
 
 func normalizeZipEntryName(name string) string {
@@ -492,6 +537,14 @@ func (c *zipArchiveCache) removeAt(idx int) {
 	c.entries = c.entries[:len(c.entries)-1]
 }
 
+type zipVerifyMode uint8
+
+const (
+	zipVerifyNone zipVerifyMode = iota
+	zipVerifyMeta
+	zipVerifyFull
+)
+
 func (c *zipArchiveCache) get(abs string, verifyDisk bool, ledger *execLedger) (*cachedZipArchive, error) {
 	return c.getWithOpener(abs, verifyDisk, ledger, safepath.OpenRegularFileReadOnly, os.Lstat)
 }
@@ -503,41 +556,57 @@ func (c *zipArchiveCache) getWithOpener(
 	openFn func(string) (*os.File, os.FileInfo, error),
 	lstatFn func(string) (os.FileInfo, error),
 ) (*cachedZipArchive, error) {
+	mode := zipVerifyNone
+	if verifyDisk {
+		mode = zipVerifyFull
+	}
+	return c.getWithMode(abs, mode, ledger, openFn, lstatFn)
+}
+
+func (c *zipArchiveCache) getWithMode(
+	abs string,
+	mode zipVerifyMode,
+	ledger *execLedger,
+	openFn func(string) (*os.File, os.FileInfo, error),
+	lstatFn func(string) (os.FileInfo, error),
+) (*cachedZipArchive, error) {
 	if lstatFn == nil {
 		lstatFn = os.Lstat
 	}
 	if idx := c.indexOf(abs); idx >= 0 {
 		e := c.entries[idx]
-		if verifyDisk {
+		switch mode {
+		case zipVerifyNone:
+			return c.promoteToMRU(idx), nil
+		case zipVerifyMeta, zipVerifyFull:
 			info, err := lstatFn(abs)
 			fresh := err == nil &&
 				info.Mode().IsRegular() &&
 				os.SameFile(e.info, info) &&
 				info.Size() == e.size &&
-				info.ModTime().Equal(e.modTime) &&
-				e.cdVerifiable
-			if fresh {
-				crc, ok, qErr := crc32FileRange(e.file, e.cdOffset, e.size-e.cdOffset, ledger)
-				if qErr != nil {
-					return nil, qErr
+				info.ModTime().Equal(e.modTime)
+			if fresh && mode == zipVerifyFull {
+				fresh = e.cdVerifiable
+				if fresh {
+					crc, ok, qErr := crc32FileRange(e.file, e.cdOffset, e.size-e.cdOffset, ledger)
+					if qErr != nil {
+						return nil, qErr
+					}
+					fresh = ok && crc == e.cdCRC
 				}
-				fresh = ok && crc == e.cdCRC
 			}
 			if !fresh {
 				c.removeAt(idx)
 			} else {
 				return c.promoteToMRU(idx), nil
 			}
-		} else {
-			return c.promoteToMRU(idx), nil
 		}
 	}
 
-	zr, f, info, cdOffset, cdSize, err := openZipReaderWith(abs, ledger, openFn)
+	zr, f, info, cdOffset, cdSize, cdCRC, cdVerifiable, err := openZipReaderWith(abs, ledger, openFn)
 	if err != nil {
 		return nil, err
 	}
-	cdCRC, cdVerifiable := computeZipDirFingerprintAt(f, info.Size(), cdOffset, cdSize, ledger)
 
 	for len(c.entries) > 0 && (len(c.entries) >= c.maxOpen || (c.maxCDBytes > 0 && c.totalCDBytes+cdSize > c.maxCDBytes)) {
 		c.removeAt(0)
@@ -585,12 +654,22 @@ func (s *sandbox) getZipArchive(abs string) (*cachedZipArchive, error) {
 			s.session.zipCache = s.zipCache
 		}
 	}
-	verifyDisk := !s.readOnly || !s.zipVerified[abs]
-	za, err := s.zipCache.getWithOpener(abs, verifyDisk, s.ledger, s.openRegularFileReadOnly, s.lstatPath)
+	var mode zipVerifyMode
+	switch {
+	case !s.zipVerified[abs]:
+		mode = zipVerifyFull
+	case s.readOnly:
+		mode = zipVerifyNone
+	case s.shellExecuted || globalJobs.HasRunningJobs():
+		mode = zipVerifyFull
+	default:
+		mode = zipVerifyMeta
+	}
+	za, err := s.zipCache.getWithMode(abs, mode, s.ledger, s.openRegularFileReadOnly, s.lstatPath)
 	if err != nil {
 		return nil, err
 	}
-	if s.readOnly && !s.zipVerified[abs] {
+	if !s.zipVerified[abs] && (s.readOnly || za.cdVerifiable) {
 		if s.zipVerified == nil {
 			s.zipVerified = make(map[string]bool)
 		}
