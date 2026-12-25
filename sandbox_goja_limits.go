@@ -38,6 +38,107 @@ var standardTypedArrays = []typedArraySpec{
 	{name: "BigUint64Array", elemSize: 8},
 }
 
+const maxStandardTypedArrayElemSize int64 = 8
+
+type typedArrayRuntimeMeta struct {
+	elemSizes    map[*goja.Object]int64
+	ctorNames    map[*goja.Object]string
+	lengthGetter goja.Callable
+	origIterObj  *goja.Object
+}
+
+func captureTypedArrayMeta(vm *goja.Runtime) *typedArrayRuntimeMeta {
+	meta := &typedArrayRuntimeMeta{
+		elemSizes: make(map[*goja.Object]int64, len(standardTypedArrays)*3),
+		ctorNames: make(map[*goja.Object]string, len(standardTypedArrays)*2),
+	}
+
+	if u8Val := vm.Get("Uint8Array"); u8Val != nil && !goja.IsUndefined(u8Val) {
+		if taCtor := u8Val.ToObject(vm).Prototype(); taCtor != nil {
+			if taProtoVal := taCtor.Get("prototype"); taProtoVal != nil && !goja.IsUndefined(taProtoVal) {
+				taProtoObj := taProtoVal.ToObject(vm)
+				if iterVal := taProtoObj.GetSymbol(goja.SymIterator); iterVal != nil {
+					if iterObj, ok := iterVal.(*goja.Object); ok {
+						meta.origIterObj = iterObj
+					}
+				}
+				if objCtorVal := vm.Get("Object"); objCtorVal != nil && !goja.IsUndefined(objCtorVal) {
+					objCtor := objCtorVal.ToObject(vm)
+					if getDesc, ok := goja.AssertFunction(objCtor.Get("getOwnPropertyDescriptor")); ok {
+						if descVal, err := getDesc(objCtor, taProtoObj, vm.ToValue("length")); err == nil && descVal != nil && !goja.IsUndefined(descVal) && !goja.IsNull(descVal) {
+							if getter, ok := goja.AssertFunction(descVal.ToObject(vm).Get("get")); ok {
+								meta.lengthGetter = getter
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	for _, spec := range standardTypedArrays {
+		origVal := vm.Get(spec.name)
+		if origVal == nil || goja.IsUndefined(origVal) {
+			continue
+		}
+		origObj := origVal.ToObject(vm)
+		meta.elemSizes[origObj] = spec.elemSize
+		meta.ctorNames[origObj] = spec.name
+		if protoVal := origObj.Get("prototype"); protoVal != nil && !goja.IsUndefined(protoVal) && !goja.IsNull(protoVal) {
+			meta.elemSizes[protoVal.ToObject(vm)] = spec.elemSize
+		}
+	}
+
+	return meta
+}
+
+func (m *typedArrayRuntimeMeta) nativeTypedArrayLength(obj *goja.Object) (int64, bool) {
+	if m == nil || m.lengthGetter == nil || obj == nil {
+		return 0, false
+	}
+	v, err := m.lengthGetter(obj)
+	if err != nil {
+		return 0, false
+	}
+	return toJSLength(v), true
+}
+
+func (m *typedArrayRuntimeMeta) resolveElemSizeAndName(thisObj *goja.Object) (int64, string) {
+	builtinName := "TypedArray.from"
+	if thisObj == nil {
+		return maxStandardTypedArrayElemSize, builtinName
+	}
+
+	if m != nil {
+		if name, ok := m.ctorNames[thisObj]; ok && name != "" {
+			builtinName = name + ".from"
+		}
+		// Walk the constructor's [[Prototype]] chain first (handles intrinsic ctors & ES6 subclasses).
+		for cur, depth := thisObj, 0; cur != nil && depth < 64; cur, depth = cur.Prototype(), depth+1 {
+			if elemSize, ok := m.elemSizes[cur]; ok {
+				if builtinName == "TypedArray.from" {
+					if name, ok := m.ctorNames[cur]; ok && name != "" {
+						builtinName = name + ".from"
+					}
+				}
+				return elemSize, builtinName
+			}
+		}
+		// Fall back to walking thisObj.prototype's [[Prototype]] chain.
+		if protoVal := thisObj.Get("prototype"); protoVal != nil {
+			if protoObj, ok := protoVal.(*goja.Object); ok {
+				for cur, depth := protoObj, 0; cur != nil && depth < 64; cur, depth = cur.Prototype(), depth+1 {
+					if elemSize, ok := m.elemSizes[cur]; ok {
+						return elemSize, builtinName
+					}
+				}
+			}
+		}
+	}
+
+	return maxStandardTypedArrayElemSize, builtinName
+}
+
 // installBuiltinAllocLimits wraps allocation-heavy Goja builtins with
 // pre-allocation byte caps so a single JS call cannot exhaust process memory
 // or bypass timeoutMs inside native Go code.
@@ -54,13 +155,14 @@ func installBuiltinAllocLimits(vm *goja.Runtime, maxBytes int64) {
 			reflectConstruct = rc
 		}
 	}
+	taMeta := captureTypedArrayMeta(vm)
 
 	wrapStringProtoAllocBuiltins(vm, rangeErrorCtor, maxBytes)
 	wrapArrayProtoJoin(vm, rangeErrorCtor, maxBytes)
 	wrapArrayBufferCtor(vm, rangeErrorCtor, reflectConstruct, maxBytes)
-	wrapTypedArrayFrom(vm, rangeErrorCtor, maxBytes)
+	wrapTypedArrayFrom(vm, rangeErrorCtor, taMeta, maxBytes)
 	for _, spec := range standardTypedArrays {
-		wrapTypedArrayCtor(vm, rangeErrorCtor, reflectConstruct, spec.name, spec.elemSize, maxBytes)
+		wrapTypedArrayCtor(vm, rangeErrorCtor, reflectConstruct, taMeta, spec.name, spec.elemSize, maxBytes)
 	}
 }
 
@@ -444,7 +546,181 @@ func wrapArrayBufferCtor(vm *goja.Runtime, rangeErrorCtor goja.Value, reflectCon
 	}
 }
 
-func wrapTypedArrayFrom(vm *goja.Runtime, rangeErrorCtor goja.Value, maxBytes int64) {
+func closeJSIterator(vm *goja.Runtime, iterObj *goja.Object) {
+	if iterObj == nil {
+		return
+	}
+	err := tryGoja(vm, func() {
+		retVal := iterObj.Get("return")
+		if isJSNullish(retVal) {
+			return
+		}
+		if retFn, ok := goja.AssertFunction(retVal); ok {
+			if _, callErr := retFn(iterObj); callErr != nil {
+				if intr, ok := callErr.(*goja.InterruptedError); ok {
+					panic(intr)
+				}
+			}
+		}
+	})
+	if intr, ok := err.(*goja.InterruptedError); ok {
+		panic(intr)
+	}
+}
+
+func getJSIteratorMethod(vm *goja.Runtime, srcObj *goja.Object) (goja.Callable, *goja.Object) {
+	iterVal := srcObj.GetSymbol(goja.SymIterator)
+	if isJSNullish(iterVal) {
+		return nil, nil
+	}
+	iterFn, ok := goja.AssertFunction(iterVal)
+	if !ok {
+		panic(vm.NewTypeError("%s is not a function", iterVal.String()))
+	}
+	iterObj, _ := iterVal.(*goja.Object)
+	return iterFn, iterObj
+}
+
+func materializeBoundedIterable(vm *goja.Runtime, rangeErrorCtor goja.Value, builtin string, srcObj *goja.Object, iterFn goja.Callable, maxElems, maxBytes int64) []goja.Value {
+	iterVal, err := iterFn(srcObj)
+	if err != nil {
+		rethrowGojaErr(vm, err)
+	}
+	iterObj, ok := iterVal.(*goja.Object)
+	if !ok {
+		panic(vm.NewTypeError("Result of the Symbol.iterator method is not an object"))
+	}
+	nextFn, ok := goja.AssertFunction(iterObj.Get("next"))
+	if !ok {
+		panic(vm.NewTypeError("iterator.next is not a function"))
+	}
+
+	var values []goja.Value
+	for step := int64(0); ; step++ {
+		if step&4095 == 0 {
+			checkActiveVMDeadline(vm)
+		}
+		stepVal, err := nextFn(iterObj)
+		if err != nil {
+			rethrowGojaErr(vm, err)
+		}
+		stepObj, ok := stepVal.(*goja.Object)
+		if !ok {
+			panic(vm.NewTypeError("Iterator result is not an object"))
+		}
+		doneVal := stepObj.Get("done")
+		if doneVal != nil && doneVal.ToBoolean() {
+			break
+		}
+		if int64(len(values)) >= maxElems {
+			closeJSIterator(vm, iterObj)
+			throwAllocRangeError(vm, rangeErrorCtor, builtin, maxBytes)
+		}
+		val := stepObj.Get("value")
+		if val == nil {
+			val = goja.Undefined()
+		}
+		values = append(values, val)
+	}
+	return values
+}
+
+func populateTypedArrayFromSlice(vm *goja.Runtime, taObj *goja.Object, values []goja.Value, mapFc goja.Callable, thisArg goja.Value) {
+	for i, val := range values {
+		if i&4095 == 0 {
+			checkActiveVMDeadline(vm)
+		}
+		if val == nil {
+			val = goja.Undefined()
+		}
+		if mapFc != nil {
+			mapped, err := mapFc(thisArg, val, vm.ToValue(int64(i)))
+			if err != nil {
+				rethrowGojaErr(vm, err)
+			}
+			val = mapped
+		}
+		if err := taObj.Set(strconv.FormatInt(int64(i), 10), val); err != nil {
+			rethrowGojaErr(vm, err)
+		}
+	}
+}
+
+func populateTypedArrayFromArrayLike(vm *goja.Runtime, taObj, srcObj *goja.Object, length int64, mapFc goja.Callable, thisArg goja.Value) {
+	for i := int64(0); i < length; i++ {
+		if i&4095 == 0 {
+			checkActiveVMDeadline(vm)
+		}
+		idxKey := strconv.FormatInt(i, 10)
+		val := srcObj.Get(idxKey)
+		if val == nil {
+			val = goja.Undefined()
+		}
+		if mapFc != nil {
+			mapped, err := mapFc(thisArg, val, vm.ToValue(i))
+			if err != nil {
+				rethrowGojaErr(vm, err)
+			}
+			val = mapped
+		}
+		if err := taObj.Set(idxKey, val); err != nil {
+			rethrowGojaErr(vm, err)
+		}
+	}
+}
+
+func createTypedArrayFromCtor(vm *goja.Runtime, ctorObj *goja.Object, taMeta *typedArrayRuntimeMeta, length int64) *goja.Object {
+	taObj, err := vm.New(ctorObj, vm.ToValue(length))
+	if err != nil {
+		rethrowGojaErr(vm, err)
+	}
+	if taObj == nil {
+		panic(vm.NewTypeError("Invalid TypedArray"))
+	}
+	taLen, isTA := taMeta.nativeTypedArrayLength(taObj)
+	if !isTA {
+		panic(vm.NewTypeError("Invalid TypedArray: %s", taObj.String()))
+	}
+	if taLen < length {
+		panic(vm.NewTypeError("Derived TypedArray constructor created an array which was too small"))
+	}
+	return taObj
+}
+
+func materializeTypedArrayObject(
+	vm *goja.Runtime,
+	rangeErrorCtor goja.Value,
+	taMeta *typedArrayRuntimeMeta,
+	builtin string,
+	srcObj *goja.Object,
+	maxElems, maxBytes int64,
+	mapFc goja.Callable,
+	thisArg goja.Value,
+	alloc func(length int64) *goja.Object,
+) *goja.Object {
+	if iterFn, iterObj := getJSIteratorMethod(vm, srcObj); iterFn != nil {
+		// Fast-reject native TypedArrays with unmodified intrinsic iterator before iterating.
+		if taMeta != nil && iterObj != nil && iterObj == taMeta.origIterObj {
+			if taLen, isTA := taMeta.nativeTypedArrayLength(srcObj); isTA && taLen > maxElems {
+				throwAllocRangeError(vm, rangeErrorCtor, builtin, maxBytes)
+			}
+		}
+		values := materializeBoundedIterable(vm, rangeErrorCtor, builtin, srcObj, iterFn, maxElems, maxBytes)
+		taObj := alloc(int64(len(values)))
+		populateTypedArrayFromSlice(vm, taObj, values, mapFc, thisArg)
+		return taObj
+	}
+
+	length := toJSLength(srcObj.Get("length"))
+	if length > maxElems {
+		throwAllocRangeError(vm, rangeErrorCtor, builtin, maxBytes)
+	}
+	taObj := alloc(length)
+	populateTypedArrayFromArrayLike(vm, taObj, srcObj, length, mapFc, thisArg)
+	return taObj
+}
+
+func wrapTypedArrayFrom(vm *goja.Runtime, rangeErrorCtor goja.Value, taMeta *typedArrayRuntimeMeta, maxBytes int64) {
 	u8Val := vm.Get("Uint8Array")
 	if u8Val == nil || goja.IsUndefined(u8Val) {
 		return
@@ -458,35 +734,42 @@ func wrapTypedArrayFrom(vm *goja.Runtime, rangeErrorCtor goja.Value, maxBytes in
 		return
 	}
 	defineHardenedProp(taProto, "from", vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		if len(call.Arguments) > 0 && call.Arguments[0] != nil && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
-			var elemSize int64 = 1
-			builtinName := "TypedArray.from"
-			if call.This != nil && !goja.IsUndefined(call.This) && !goja.IsNull(call.This) {
-				thisObj := call.This.ToObject(vm)
-				if bpe := toJSLength(thisObj.Get("BYTES_PER_ELEMENT")); bpe > 0 {
-					elemSize = bpe
-				}
-				if nameVal := thisObj.Get("name"); nameVal != nil && !goja.IsUndefined(nameVal) && !goja.IsNull(nameVal) {
-					if n := nameVal.String(); n != "" {
-						builtinName = n + ".from"
-					}
-				}
+		if isJSNullish(call.This) || len(call.Arguments) == 0 || isJSNullish(call.Arguments[0]) {
+			res, err := origFrom(call.This, call.Arguments...)
+			if err != nil {
+				rethrowGojaErr(vm, err)
 			}
-			maxElems := maxBytes / elemSize
-			srcObj := call.Arguments[0].ToObject(vm)
-			if length := toJSLength(srcObj.Get("length")); length > maxElems {
-				throwAllocRangeError(vm, rangeErrorCtor, builtinName, maxBytes)
+			return res
+		}
+
+		thisObj := call.This.ToObject(vm)
+		var mapFc goja.Callable
+		if mapArg := call.Argument(1); mapArg != nil && !goja.IsUndefined(mapArg) {
+			fn, ok := goja.AssertFunction(mapArg)
+			if !ok {
+				panic(vm.NewTypeError("%s is not a function", mapArg.String()))
 			}
+			mapFc = fn
 		}
-		res, err := origFrom(call.This, call.Arguments...)
-		if err != nil {
-			rethrowGojaErr(vm, err)
+		thisArg := call.Argument(2)
+		if thisArg == nil {
+			thisArg = goja.Undefined()
 		}
-		return res
+
+		srcObj := call.Arguments[0].ToObject(vm)
+		elemSize, builtinName := taMeta.resolveElemSizeAndName(thisObj)
+		maxElems := maxBytes / elemSize
+
+		return materializeTypedArrayObject(
+			vm, rangeErrorCtor, taMeta, builtinName, srcObj, maxElems, maxBytes, mapFc, thisArg,
+			func(length int64) *goja.Object {
+				return createTypedArrayFromCtor(vm, thisObj, taMeta, length)
+			},
+		)
 	}))
 }
 
-func wrapTypedArrayCtor(vm *goja.Runtime, rangeErrorCtor goja.Value, reflectConstruct goja.Callable, name string, elemSize, maxBytes int64) {
+func wrapTypedArrayCtor(vm *goja.Runtime, rangeErrorCtor goja.Value, reflectConstruct goja.Callable, taMeta *typedArrayRuntimeMeta, name string, elemSize, maxBytes int64) {
 	origVal := vm.Get(name)
 	if origVal == nil || goja.IsUndefined(origVal) {
 		return
@@ -507,19 +790,29 @@ func wrapTypedArrayCtor(vm *goja.Runtime, rangeErrorCtor goja.Value, reflectCons
 			args := argumentsList
 			if len(args) > 0 && args[0] != nil && !goja.IsUndefined(args[0]) {
 				if argObj, isObj := args[0].(*goja.Object); isObj {
-					// A TypedArray view over an existing ArrayBuffer does not allocate a new backing buffer.
-					if argObj.ExportType() != gojaArrayBufferType {
-						length := toJSLength(argObj.Get("length"))
-						if length > maxElems {
+					// Fast path 1: TypedArray view over an existing ArrayBuffer allocates no backing buffer.
+					if argObj.ExportType() == gojaArrayBufferType {
+						return constructWithTarget(vm, reflectConstruct, target, proxyObj, newTarget, args)
+					}
+					// Fast path 2: Native TypedArray has an immutable internal length and preserves BigInt mixing checks.
+					if taLen, isTA := taMeta.nativeTypedArrayLength(argObj); isTA {
+						if taLen > maxElems {
 							throwAllocRangeError(vm, rangeErrorCtor, name, maxBytes)
 						}
+						return constructWithTarget(vm, reflectConstruct, target, proxyObj, newTarget, args)
 					}
-				} else {
-					if coerced, replaced := validateByteLengthArg(vm, rangeErrorCtor, name, args[0], elemSize, maxBytes); replaced {
-						args = make([]goja.Value, len(argumentsList))
-						copy(args, argumentsList)
-						args[0] = coerced
-					}
+					// All other objects (arrays, array-likes, iterables, proxies) go through bounded materialization.
+					return materializeTypedArrayObject(
+						vm, rangeErrorCtor, taMeta, name, argObj, maxElems, maxBytes, nil, goja.Undefined(),
+						func(length int64) *goja.Object {
+							return constructWithTarget(vm, reflectConstruct, target, proxyObj, newTarget, []goja.Value{vm.ToValue(length)})
+						},
+					)
+				}
+				if coerced, replaced := validateByteLengthArg(vm, rangeErrorCtor, name, args[0], elemSize, maxBytes); replaced {
+					args = make([]goja.Value, len(argumentsList))
+					copy(args, argumentsList)
+					args[0] = coerced
 				}
 			}
 			return constructWithTarget(vm, reflectConstruct, target, proxyObj, newTarget, args)
@@ -527,6 +820,11 @@ func wrapTypedArrayCtor(vm *goja.Runtime, rangeErrorCtor goja.Value, reflectCons
 	})
 	proxyVal := vm.ToValue(proxy)
 	proxyObj = proxyVal.ToObject(vm)
+
+	if taMeta != nil {
+		taMeta.elemSizes[proxyObj] = elemSize
+		taMeta.ctorNames[proxyObj] = name
+	}
 
 	defineHardenedProp(vm.GlobalObject(), name, proxyVal)
 	if protoVal := origObj.Get("prototype"); protoVal != nil && !goja.IsUndefined(protoVal) {
