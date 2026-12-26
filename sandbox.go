@@ -57,6 +57,7 @@ type ExecRequest struct {
 	Cwd            string            `json:"cwd"`
 	FallbackCwd    string            `json:"-"`
 	ConfiguredRoot string            `json:"-"`
+	RequireCwd     bool              `json:"-"`
 	DryRun         bool              `json:"dryRun"`
 	ReadOnly       bool              `json:"-"`
 	Atomic         *bool             `json:"atomic"`
@@ -324,6 +325,9 @@ func resolveExecWorkspaceRoot(req ExecRequest, stickyCwd string) (string, string
 		root = configuredRoot
 	}
 	if root == "" {
+		if req.RequireCwd {
+			return "", "", errors.New("cwd is required (pass cwd on every call, pass a sessionId whose cwd was already set, or start the server with -cwd / CODE_MODE_CWD)")
+		}
 		if wd, err := os.Getwd(); err == nil {
 			root = wd
 		}
@@ -353,10 +357,16 @@ func resolveExecWorkspaceRoot(req ExecRequest, stickyCwd string) (string, string
 func resolveSessionPinnedWorkspaceRoot(req ExecRequest, sess *vmSession) (string, string, *safepath.Root, error) {
 	rawCfg := rawActiveConfiguredRoot(req)
 	rawCwd := strings.TrimSpace(req.Cwd)
+	stickyCwd := sess.cwd
+	if !req.ResetSession && (stickyCwd == "" || stickyCwd == sess.cachedAbsRoot) {
+		if shared := globalSessionPool.getSessionCwd(sess.id); shared != "" {
+			stickyCwd = shared
+		}
+	}
 
 	if sess.pinnedRoot != nil &&
 		sess.cachedAbsRoot != "" &&
-		sess.cwd == sess.cachedAbsRoot &&
+		stickyCwd == sess.cachedAbsRoot &&
 		rawCfg == sess.cachedRawConfiguredRoot &&
 		(rawCfg == "" || rawCfg == sess.cachedConfiguredRoot) &&
 		(rawCwd == "" || rawCwd == sess.cachedAbsRoot) &&
@@ -366,7 +376,7 @@ func resolveSessionPinnedWorkspaceRoot(req ExecRequest, sess *vmSession) (string
 
 	sess.clearPinnedRootLocked()
 
-	absRoot, configuredRoot, err := resolveExecWorkspaceRoot(req, sess.cwd)
+	absRoot, configuredRoot, err := resolveExecWorkspaceRoot(req, stickyCwd)
 	if err != nil {
 		return "", "", nil, err
 	}
@@ -385,6 +395,7 @@ func prepareExecSessionVM(sess *vmSession, configuredRoot, absRoot string) (*goj
 	if sess != nil {
 		if configuredRoot == "" || safepath.IsWithinRoot(configuredRoot, absRoot) {
 			sess.setCwd(absRoot)
+			globalSessionPool.setSessionCwd(sess.id, absRoot)
 		}
 		sess.lastUsed = time.Now()
 		sess.evalCount++

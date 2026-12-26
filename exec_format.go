@@ -43,16 +43,20 @@ func formatOutputContinuationHintSuffix(res ExecResult) string {
 		appendQuoted(&b, res.SessionId)
 	}
 	if res.resolvedCwd != "" {
-		defaultReadCwd := strings.TrimSpace(getServerReadDefaultCwd())
-		if defaultReadCwd == "" {
-			defaultReadCwd = strings.TrimSpace(getConfiguredRoot())
+		var implicitCwd string
+		if res.SessionId != "" {
+			implicitCwd = strings.TrimSpace(globalSessionPool.peekCwd(res.SessionId, true))
 		}
-		if defaultReadCwd == "" {
-			if wd, err := os.Getwd(); err == nil {
-				defaultReadCwd = wd
-			}
+		if implicitCwd == "" {
+			implicitCwd = strings.TrimSpace(getConfiguredRoot())
 		}
-		if canon, err := resolveCanonicalDir(defaultReadCwd); err != nil || canon != res.resolvedCwd {
+		if implicitCwd == "" {
+			implicitCwd = strings.TrimSpace(os.Getenv("CODE_MODE_CWD"))
+		}
+		if implicitCwd == "" {
+			b.WriteString(", cwd: ")
+			appendQuoted(&b, res.resolvedCwd)
+		} else if canon, err := resolveCanonicalDir(implicitCwd); err != nil || canon != res.resolvedCwd {
 			b.WriteString(", cwd: ")
 			appendQuoted(&b, res.resolvedCwd)
 		}

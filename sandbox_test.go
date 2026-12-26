@@ -3099,10 +3099,8 @@ func TestGitConfigBoundedRegularFileReadsFailClosed(t *testing.T) {
 
 func TestGitMetadataContainmentBlocksEscapes(t *testing.T) {
 	setConfiguredRoot("")
-	setServerDefaultCwd("")
 	t.Cleanup(func() {
 		setConfiguredRoot("")
-		setServerDefaultCwd("")
 	})
 	t.Setenv("CODE_MODE_CWD", "")
 
@@ -3234,10 +3232,8 @@ func TestGitMetadataContainmentBlocksEscapes(t *testing.T) {
 
 func TestGitMetadataContainmentAllowsValidWorkspaces(t *testing.T) {
 	setConfiguredRoot("")
-	setServerDefaultCwd("")
 	t.Cleanup(func() {
 		setConfiguredRoot("")
-		setServerDefaultCwd("")
 	})
 	t.Setenv("CODE_MODE_CWD", "")
 
@@ -3323,10 +3319,8 @@ func TestGitMetadataContainmentAllowsValidWorkspaces(t *testing.T) {
 
 func TestGitInternalMetadataSymlinkContainment(t *testing.T) {
 	setConfiguredRoot("")
-	setServerDefaultCwd("")
 	t.Cleanup(func() {
 		setConfiguredRoot("")
-		setServerDefaultCwd("")
 	})
 	t.Setenv("CODE_MODE_CWD", "")
 
@@ -3536,10 +3530,8 @@ func TestGitInternalMetadataSymlinkContainment(t *testing.T) {
 
 func TestGitReftableMetadataSymlinkContainment(t *testing.T) {
 	setConfiguredRoot("")
-	setServerDefaultCwd("")
 	t.Cleanup(func() {
 		setConfiguredRoot("")
-		setServerDefaultCwd("")
 	})
 	t.Setenv("CODE_MODE_CWD", "")
 

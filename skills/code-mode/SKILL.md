@@ -23,7 +23,7 @@ Batch discovery, reads, and atomic cross-file edits via `code-mode` MCP (`code_r
 
 ## Core Rules
 
-1. **Batch aggressively:** combine discovery + targeted reads into 1–2 `code_read` turns (never 1 file per turn). `cwd` is sticky after the first call.
+1. **Batch aggressively:** combine discovery + targeted reads into 1–2 `code_read` turns (never 1 file per turn). Pass `cwd` on every call (or pass a per-conversation `sessionId`, where `cwd` is sticky across `code_read`/`code_exec`).
 2. **Stay `<=9600B` per call (10KB host cap):** return objects directly (no `JSON.stringify(..., null, 2)` — multiline maps auto-render as plain sections). Use `fs.readMany` for `<=8KB`; for `>8KB` of full files, split into parallel `code_read` calls in the **same turn** (or paginate via `code_read({ outputId, outputOffset })`).
 3. **Goja ES6 & strict options:** no top-level `await`/`import`/timers; always call `fs.*`. Unknown option keys throw a `TypeError` listing valid keys. `sh.check(cmdString, optsOrRe?)` takes a single command string (not an args array); `sh.check`/`sh.checkAll` expose non-enumerable `.stdout`/`.stderr`/`.output`/`.out` and `sh.run` exposes `.out`.
 4. **Batch renames:** `fs.replaceAll(files, old, new, { wholeWord: true })` accepts a path array (defaults `optional:true`), returning `{ ok, changed, dryRun, filesScanned, filesChanged, totalOccurrences, files, errors? }`.

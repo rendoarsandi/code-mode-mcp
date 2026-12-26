@@ -471,7 +471,7 @@ func TestPolicyStagingAndAPIContractConsistency(t *testing.T) {
 	if !strings.Contains(readLine, "readLines(") || !strings.Contains(readLine, "{startLine/start, endLine/end}") {
 		t.Errorf("apiReference read/readLines line must document {startLine/start, endLine/end} object-range arguments: %s", readLine)
 	}
-	guardrailsLine := findLineWithPrefix(apiReference, "  Sticky cwd;")
+	guardrailsLine := findLineWithPrefix(apiReference, "  Explicit cwd required unless -cwd or sessionId")
 	if guardrailsLine == "" {
 		t.Fatal("apiReference missing Flags & Guardrails summary line")
 	}

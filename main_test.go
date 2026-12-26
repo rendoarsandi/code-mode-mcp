@@ -362,11 +362,12 @@ func TestGlobBraceExpansion(t *testing.T) {
 }
 
 func TestMCPStdioHandshakeAndCall(t *testing.T) {
+	dir := t.TempDir()
 	input := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
 		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"code_exec","arguments":{"code":"print('hello mcp'); 2 + 2"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"code_exec","arguments":{"cwd":` + mustJSON(dir) + `,"code":"print('hello mcp'); 2 + 2"}}}`,
 	}, "\n") + "\n"
 
 	var out bytes.Buffer
@@ -442,7 +443,6 @@ func TestCrossFileAtomicRollbackAndCommit(t *testing.T) {
 }
 
 func TestCodeReadToolAndEditLines(t *testing.T) {
-	t.Cleanup(func() { setServerDefaultCwd("") })
 	tmp := t.TempDir()
 	fp := filepath.Join(tmp, "tpl.js")
 	_ = os.WriteFile(fp, []byte("const title = 'hi';\nconst msg = `hello ${name}\\nworld`;\nconst end = true;\n"), 0644)
@@ -593,7 +593,6 @@ function helper(a, b) {
 	}
 
 	// 6. MCP stdio response uses plain text without \u003c / \u003e / \u0026 escaping & includes initialize instructions
-	t.Cleanup(func() { setServerDefaultCwd("") })
 	input := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"code_read","arguments":{"cwd":` + mustJSON(tmp) + `,"code":"print('if (a < b && c > d) {}');"}}}`,
@@ -1116,10 +1115,8 @@ export const helper = () => 42;
 
 func TestMCPStickyDefaultCwd(t *testing.T) {
 	setConfiguredRoot("")
-	setServerDefaultCwd("")
 	t.Cleanup(func() {
 		setConfiguredRoot("")
-		setServerDefaultCwd("")
 	})
 
 	dir1 := t.TempDir()
@@ -1137,7 +1134,6 @@ func TestMCPStickyDefaultCwd(t *testing.T) {
 	// 1. CODE_MODE_CWD acts as both default and enforced workspace boundary
 	t.Run("enforced_code_mode_cwd", func(t *testing.T) {
 		setConfiguredRoot("")
-		setServerDefaultCwd("")
 		t.Setenv("CODE_MODE_CWD", dirEnv)
 
 		traversal := filepath.Join(dirEnv, "..", filepath.Base(dir1))
@@ -1181,10 +1177,9 @@ func TestMCPStickyDefaultCwd(t *testing.T) {
 		}
 	})
 
-	// 2. Unconfined mode: code_read sticky cwd is isolated from code_exec default cwd
-	t.Run("unconfined_read_isolated_from_exec", func(t *testing.T) {
+	// 2. Unconfined stateless calls: no process-global sticky cwd; omitting cwd fails fast.
+	t.Run("unconfined_stateless_requires_explicit_cwd", func(t *testing.T) {
 		setConfiguredRoot("")
-		setServerDefaultCwd("")
 		t.Setenv("CODE_MODE_CWD", "")
 
 		inR, inW := io.Pipe()
@@ -1210,7 +1205,7 @@ func TestMCPStickyDefaultCwd(t *testing.T) {
 			return parseRPCResponsesByID(t, strings.Join(lines, "\n"))
 		}
 
-		// Turn 1: set sticky cwd independently for code_exec (dir2) and code_read (dir1)
+		// Turn 1: explicit cwd succeeds for both code_exec and code_read
 		turn1 := strings.Join([]string{
 			`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"code_exec","arguments":{"cwd":` + mustJSON(dir2) + `,"code":"fs.read('where.txt')"}}}`,
 			`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"code_read","arguments":{"cwd":` + mustJSON(dir1) + `,"code":"fs.read('where.txt')"}}}`,
@@ -1223,7 +1218,7 @@ func TestMCPStickyDefaultCwd(t *testing.T) {
 			t.Fatalf("expected dir2 for code_exec and dir1 for code_read, got:\n%s\n%s", resp1["10"], resp1["11"])
 		}
 
-		// Turn 2: omit cwd on both tools and verify each inherits its own sticky cwd
+		// Turn 2: omitting cwd without sessionId or -cwd fails fast instead of reading global/process cwd
 		turn2 := strings.Join([]string{
 			`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"code_exec","arguments":{"code":"fs.read('where.txt')"}}}`,
 			`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"code_read","arguments":{"code":"fs.read('where.txt')"}}}`,
@@ -1237,11 +1232,104 @@ func TestMCPStickyDefaultCwd(t *testing.T) {
 		if err := <-srvDone; err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(resp2["12"], "from-dir2") {
-			t.Fatalf("expected code_exec omitting cwd to remain on dir2 (not poisoned by code_read), got: %s", resp2["12"])
+		for _, id := range []string{"12", "13"} {
+			if !strings.Contains(resp2[id], `"isError":true`) || !strings.Contains(resp2[id], "cwd is required") {
+				t.Fatalf("expected id=%s omitting cwd to fail fast with cwd is required, got: %s", id, resp2[id])
+			}
 		}
-		if !strings.Contains(resp2["13"], "from-dir1") {
-			t.Fatalf("expected code_read omitting cwd to retain its own sticky dir1, got: %s", resp2["13"])
+	})
+
+	// 3. Per-sessionId sticky cwd is shared across code_read and code_exec and isolated across sessions.
+	t.Run("session_sticky_cwd_shared_across_read_and_exec_isolated_per_session", func(t *testing.T) {
+		setConfiguredRoot("")
+		t.Setenv("CODE_MODE_CWD", "")
+		sidA := "conv-a-" + t.Name()
+		sidB := "conv-b-" + t.Name()
+
+		inR, inW := io.Pipe()
+		outR, outW := io.Pipe()
+		srvDone := make(chan error, 1)
+		go func() {
+			err := serveStdio(inR, outW)
+			_ = outW.Close()
+			srvDone <- err
+		}()
+
+		scanner := bufio.NewScanner(outR)
+		scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		readResponses := func(count int) map[string]string {
+			t.Helper()
+			var lines []string
+			for i := range count {
+				if !scanner.Scan() {
+					t.Fatalf("expected %d responses, got %d (err=%v)", count, i, scanner.Err())
+				}
+				lines = append(lines, scanner.Text())
+			}
+			return parseRPCResponsesByID(t, strings.Join(lines, "\n"))
+		}
+
+		// Turn 1: conv-a sets cwd via code_read (dir1); conv-b sets cwd via code_exec (dir2).
+		turn1 := strings.Join([]string{
+			`{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"code_read","arguments":{"sessionId":` + mustJSON(sidA) + `,"cwd":` + mustJSON(dir1) + `,"code":"fs.read('where.txt')"}}}`,
+			`{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"code_exec","arguments":{"sessionId":` + mustJSON(sidB) + `,"cwd":` + mustJSON(dir2) + `,"code":"fs.read('where.txt')"}}}`,
+		}, "\n") + "\n"
+		if _, err := io.WriteString(inW, turn1); err != nil {
+			t.Fatal(err)
+		}
+		resp1 := readResponses(2)
+		if !strings.Contains(resp1["20"], "from-dir1") || !strings.Contains(resp1["21"], "from-dir2") {
+			t.Fatalf("turn1 mismatch:\n%s\n%s", resp1["20"], resp1["21"])
+		}
+
+		// Turn 2: conv-a calls code_exec omitting cwd -> inherits dir1 from its code_read; conv-b calls code_read omitting cwd -> inherits dir2 from its code_exec.
+		turn2 := strings.Join([]string{
+			`{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"code_exec","arguments":{"sessionId":` + mustJSON(sidA) + `,"code":"fs.read('where.txt')"}}}`,
+			`{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"code_read","arguments":{"sessionId":` + mustJSON(sidB) + `,"code":"fs.read('where.txt')"}}}`,
+		}, "\n") + "\n"
+		if _, err := io.WriteString(inW, turn2); err != nil {
+			t.Fatal(err)
+		}
+		resp2 := readResponses(2)
+		if !strings.Contains(resp2["22"], "from-dir1") || strings.Contains(resp2["22"], `"isError":true`) {
+			t.Fatalf("expected conv-a code_exec to inherit dir1 from conv-a code_read, got: %s", resp2["22"])
+		}
+		if !strings.Contains(resp2["23"], "from-dir2") || strings.Contains(resp2["23"], `"isError":true`) {
+			t.Fatalf("expected conv-b code_read to inherit dir2 from conv-b code_exec, got: %s", resp2["23"])
+		}
+
+		// Turn 3: conv-a updates cwd via code_read to dir2; conv-a code_exec omitting cwd switches to dir2.
+		turn3 := `{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"code_read","arguments":{"sessionId":` + mustJSON(sidA) + `,"cwd":` + mustJSON(dir2) + `,"code":"fs.read('where.txt')"}}}` + "\n"
+		if _, err := io.WriteString(inW, turn3); err != nil {
+			t.Fatal(err)
+		}
+		resp3 := readResponses(1)
+		if !strings.Contains(resp3["24"], "from-dir2") {
+			t.Fatalf("expected conv-a switch to dir2, got: %s", resp3["24"])
+		}
+
+		turn4 := `{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"code_exec","arguments":{"sessionId":` + mustJSON(sidA) + `,"code":"fs.read('where.txt')"}}}` + "\n"
+		if _, err := io.WriteString(inW, turn4); err != nil {
+			t.Fatal(err)
+		}
+		resp4 := readResponses(1)
+		if !strings.Contains(resp4["25"], "from-dir2") || strings.Contains(resp4["25"], `"isError":true`) {
+			t.Fatalf("expected conv-a code_exec to observe updated dir2, got: %s", resp4["25"])
+		}
+
+		// Turn 5: resetSession clears sticky cwd so omitting cwd fails fast.
+		turn5 := `{"jsonrpc":"2.0","id":26,"method":"tools/call","params":{"name":"code_read","arguments":{"sessionId":` + mustJSON(sidA) + `,"resetSession":true,"code":"fs.read('where.txt')"}}}` + "\n"
+		if _, err := io.WriteString(inW, turn5); err != nil {
+			t.Fatal(err)
+		}
+		_ = inW.Close()
+		resp5 := readResponses(1)
+		_ = outR.Close()
+		if err := <-srvDone; err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(resp5["26"], `"isError":true`) || !strings.Contains(resp5["26"], "cwd is required") {
+			t.Fatalf("expected resetSession without cwd to clear sticky cwd and fail fast, got: %s", resp5["26"])
 		}
 	})
 }
@@ -1260,10 +1348,8 @@ func TestMCPConfiguredRootContainment(t *testing.T) {
 		t.Fatal(err)
 	}
 	setConfiguredRoot(resolvedAllowed)
-	setServerDefaultCwd(resolvedAllowed)
 	t.Cleanup(func() {
 		setConfiguredRoot("")
-		setServerDefaultCwd("")
 	})
 
 	input := strings.Join([]string{
@@ -1485,12 +1571,8 @@ func TestFormatExecResultSections(t *testing.T) {
 
 func TestHandleCodeToolCallReadOnlyIsolation(t *testing.T) {
 	setConfiguredRoot("")
-	setServerDefaultCwd("")
-	setServerReadDefaultCwd("")
 	t.Cleanup(func() {
 		setConfiguredRoot("")
-		setServerDefaultCwd("")
-		setServerReadDefaultCwd("")
 	})
 
 	dirExec := t.TempDir()
@@ -1536,20 +1618,23 @@ func TestHandleCodeToolCallReadOnlyIsolation(t *testing.T) {
 		t.Fatalf("expected code_read to overwrite caller dryRun=true, got: %s", text)
 	}
 
-	// Verify serverDefaultCwd remained dirExec while serverReadDefaultCwd updated to dirRead.
-	resolvedExec, err := resolveCanonicalDir(dirExec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resolvedRead, err := resolveCanonicalDir(dirRead)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := getServerDefaultCwd(); got != resolvedExec {
-		t.Fatalf("expected serverDefaultCwd=%q, got %q", resolvedExec, got)
-	}
-	if got := getServerReadDefaultCwd(); got != resolvedRead {
-		t.Fatalf("expected serverReadDefaultCwd=%q, got %q", resolvedRead, got)
+	// Verify neither code_exec nor code_read persists a process-global cwd for subsequent stateless calls.
+	for _, tc := range []struct {
+		name     string
+		readOnly bool
+	}{
+		{"code_exec", false},
+		{"code_read", true},
+	} {
+		resp := handleCodeToolCall(json.RawMessage(`4`), json.RawMessage(`{"code":"fs.read('file.txt')"}`), tc.readOnly)
+		if resp == nil || resp.Error != nil {
+			t.Fatalf("expected tool error result for %s, got: %#v", tc.name, resp)
+		}
+		resMap := resp.Result.(map[string]any)
+		respText := resMap["content"].([]map[string]any)[0]["text"].(string)
+		if resMap["isError"] != true || !strings.Contains(respText, "cwd is required") {
+			t.Fatalf("expected stateless %s without cwd to fail fast, got: %s", tc.name, respText)
+		}
 	}
 }
 
@@ -1651,14 +1736,11 @@ func TestCompactPrettyJSONOverflowAndCallersOmitEmptyFields(t *testing.T) {
 func resetServerGlobalsForTest(t *testing.T) {
 	t.Helper()
 	prevRoot := getConfiguredRoot()
-	prevCwd := getServerDefaultCwd()
-	prevReadCwd := getServerReadDefaultCwd()
 	prevSess := getServerDefaultSession()
 	prevAudit := setGlobalAuditLogger(nil)
 	prevNet := setGlobalNetPolicy(nil)
 
 	setConfiguredRoot("")
-	setServerDefaultCwd("")
 	setServerDefaultSession("")
 
 	t.Cleanup(func() {
@@ -1667,10 +1749,6 @@ func resetServerGlobalsForTest(t *testing.T) {
 		setGlobalAuditLogger(prevAudit)
 		setGlobalNetPolicy(prevNet)
 		setConfiguredRoot(prevRoot)
-		setServerDefaultCwd(prevCwd)
-		if prevReadCwd != prevCwd {
-			setServerReadDefaultCwd(prevReadCwd)
-		}
 		setServerDefaultSession(prevSess)
 	})
 }
@@ -1690,7 +1768,7 @@ func TestRunStartupFlagsEnvPrecedenceAndErrors(t *testing.T) {
 			func(_ io.Reader, _ io.Writer, workers int) error {
 				called = true
 				gotWorkers = workers
-				if getConfiguredRoot() != "" || getServerDefaultCwd() != "" || getServerDefaultSession() != "" {
+				if getConfiguredRoot() != "" || getServerDefaultSession() != "" {
 					t.Errorf("expected empty root/cwd/session defaults")
 				}
 				if getGlobalAuditLogger() != nil || getGlobalNetPolicy() != nil {
@@ -1761,8 +1839,8 @@ func TestRunStartupFlagsEnvPrecedenceAndErrors(t *testing.T) {
 			func(k string) string { return env[k] },
 			func(_ io.Reader, _ io.Writer, workers int) error {
 				gotWorkers = workers
-				if getConfiguredRoot() != canonFlagDir || getServerDefaultCwd() != canonFlagDir {
-					t.Errorf("cwd mismatch: root=%q default=%q want=%q", getConfiguredRoot(), getServerDefaultCwd(), canonFlagDir)
+				if getConfiguredRoot() != canonFlagDir {
+					t.Errorf("cwd mismatch: root=%q want=%q", getConfiguredRoot(), canonFlagDir)
 				}
 				if getServerDefaultSession() != "flag-session" {
 					t.Errorf("session = %q, want flag-session", getServerDefaultSession())
@@ -1822,8 +1900,8 @@ func TestRunStartupFlagsEnvPrecedenceAndErrors(t *testing.T) {
 					func(k string) string { return env[k] },
 					func(_ io.Reader, _ io.Writer, workers int) error {
 						gotWorkers = workers
-						if getConfiguredRoot() != canonEnvDir || getServerDefaultCwd() != canonEnvDir {
-							t.Errorf("cwd mismatch: root=%q default=%q want=%q", getConfiguredRoot(), getServerDefaultCwd(), canonEnvDir)
+						if getConfiguredRoot() != canonEnvDir {
+							t.Errorf("cwd mismatch: root=%q want=%q", getConfiguredRoot(), canonEnvDir)
 						}
 						if getServerDefaultSession() != "env-sess" {
 							t.Errorf("session = %q, want env-sess", getServerDefaultSession())

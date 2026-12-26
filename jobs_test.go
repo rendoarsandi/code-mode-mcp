@@ -808,7 +808,6 @@ func TestRunParallelCommandsTimeoutKillsProcessGroups(t *testing.T) {
 }
 
 func TestStdioWorkerUnblocksAfterShellTimeout(t *testing.T) {
-	t.Cleanup(func() { setServerDefaultCwd("") })
 	tmp := t.TempDir()
 
 	inR, inW, err := os.Pipe()

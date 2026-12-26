@@ -11,23 +11,21 @@ import (
 )
 
 var (
-	serverDefaultCwdMu   sync.RWMutex
-	serverDefaultCwd     string
-	serverReadDefaultCwd string
+	serverConfigMu       sync.RWMutex
 	serverConfiguredRoot string
 	serverDefaultSession string
 )
 
 func getServerDefaultSession() string {
-	serverDefaultCwdMu.RLock()
-	defer serverDefaultCwdMu.RUnlock()
+	serverConfigMu.RLock()
+	defer serverConfigMu.RUnlock()
 	return serverDefaultSession
 }
 
 func setServerDefaultSession(id string) {
-	serverDefaultCwdMu.Lock()
+	serverConfigMu.Lock()
 	serverDefaultSession = strings.TrimSpace(id)
-	serverDefaultCwdMu.Unlock()
+	serverConfigMu.Unlock()
 }
 
 func resolveEffectiveSessionID(raw string) string {
@@ -37,46 +35,16 @@ func resolveEffectiveSessionID(raw string) string {
 	return getServerDefaultSession()
 }
 
-func getServerDefaultCwd() string {
-	serverDefaultCwdMu.RLock()
-	defer serverDefaultCwdMu.RUnlock()
-	return serverDefaultCwd
-}
-
-func setServerDefaultCwd(dir string) {
-	serverDefaultCwdMu.Lock()
-	serverDefaultCwd = dir
-	if dir == "" {
-		serverReadDefaultCwd = ""
-	}
-	serverDefaultCwdMu.Unlock()
-}
-
-func getServerReadDefaultCwd() string {
-	serverDefaultCwdMu.RLock()
-	defer serverDefaultCwdMu.RUnlock()
-	if serverReadDefaultCwd != "" {
-		return serverReadDefaultCwd
-	}
-	return serverDefaultCwd
-}
-
-func setServerReadDefaultCwd(dir string) {
-	serverDefaultCwdMu.Lock()
-	serverReadDefaultCwd = dir
-	serverDefaultCwdMu.Unlock()
-}
-
 func getConfiguredRoot() string {
-	serverDefaultCwdMu.RLock()
-	defer serverDefaultCwdMu.RUnlock()
+	serverConfigMu.RLock()
+	defer serverConfigMu.RUnlock()
 	return serverConfiguredRoot
 }
 
 func setConfiguredRoot(dir string) {
-	serverDefaultCwdMu.Lock()
+	serverConfigMu.Lock()
 	serverConfiguredRoot = dir
-	serverDefaultCwdMu.Unlock()
+	serverConfigMu.Unlock()
 }
 
 func resolveStdioWorkers(flagVal int, flagSet bool, envVal string) (int, error) {
@@ -146,7 +114,6 @@ func run(
 			return 1
 		}
 		setConfiguredRoot(resolved)
-		setServerDefaultCwd(resolved)
 	}
 	defaultSession := strings.TrimSpace(*defaultSessionFlag)
 	if defaultSession == "" {

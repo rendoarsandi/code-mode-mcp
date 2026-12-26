@@ -75,14 +75,20 @@ func TestExecRequestSchemaParity(t *testing.T) {
 	// Internal-only fields set by the server based on the tool name, never exposed in schemas.
 	internalOnly := map[string]bool{}
 	var decodedReq ExecRequest
-	if err := json.Unmarshal([]byte(`{"readOnly":true}`), &decodedReq); err != nil {
-		t.Fatalf("unexpected error unmarshaling ExecRequest with readOnly: %v", err)
+	if err := json.Unmarshal([]byte(`{"readOnly":true,"requireCwd":true}`), &decodedReq); err != nil {
+		t.Fatalf("unexpected error unmarshaling ExecRequest with internal fields: %v", err)
 	}
 	if decodedReq.ReadOnly {
 		t.Fatalf("ExecRequest.ReadOnly must ignore JSON wire input, got ReadOnly=true")
 	}
+	if decodedReq.RequireCwd {
+		t.Fatalf("ExecRequest.RequireCwd must ignore JSON wire input, got RequireCwd=true")
+	}
 	if _, exposed := reqFields["readOnly"]; exposed {
 		t.Fatalf("ExecRequest must not expose readOnly as a JSON field")
+	}
+	if _, exposed := reqFields["requireCwd"]; exposed {
+		t.Fatalf("ExecRequest must not expose requireCwd as a JSON field")
 	}
 	// Write/shell-only fields exposed on code_exec but excluded from code_read.
 	writeOnly := map[string]bool{

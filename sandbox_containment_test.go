@@ -22,10 +22,8 @@ import (
 
 func TestRunCodeExecWorkspaceContainment(t *testing.T) {
 	setConfiguredRoot("")
-	setServerDefaultCwd("")
 	t.Cleanup(func() {
 		setConfiguredRoot("")
-		setServerDefaultCwd("")
 	})
 
 	parent := t.TempDir()
@@ -108,10 +106,8 @@ func TestRunCodeExecWorkspaceContainment(t *testing.T) {
 
 func TestRunCodeExecSessionCwdContainment(t *testing.T) {
 	setConfiguredRoot("")
-	setServerDefaultCwd("")
 	t.Cleanup(func() {
 		setConfiguredRoot("")
-		setServerDefaultCwd("")
 	})
 
 	parent := t.TempDir()
@@ -181,7 +177,6 @@ func TestRunCodeExecSessionCwdContainment(t *testing.T) {
 
 func TestRunCodeExecUnconfinedBackwardCompat(t *testing.T) {
 	setConfiguredRoot("")
-	setServerDefaultCwd("")
 	t.Setenv("CODE_MODE_CWD", "")
 
 	dir1 := t.TempDir()
@@ -201,10 +196,8 @@ func TestRunCodeExecUnconfinedBackwardCompat(t *testing.T) {
 
 func TestRunCodeExecGitCeilingContainment(t *testing.T) {
 	setConfiguredRoot("")
-	setServerDefaultCwd("")
 	t.Cleanup(func() {
 		setConfiguredRoot("")
-		setServerDefaultCwd("")
 	})
 
 	parentRepo := t.TempDir()
@@ -288,10 +281,8 @@ func TestRunCodeExecGitCeilingContainment(t *testing.T) {
 
 func TestRunCodeExecGitAllowedInsideWorkspaceRoot(t *testing.T) {
 	setConfiguredRoot("")
-	setServerDefaultCwd("")
 	t.Cleanup(func() {
 		setConfiguredRoot("")
-		setServerDefaultCwd("")
 	})
 
 	// Case 1: Repository rooted AT configuredRoot, queried from root and from a nested subdirectory.
@@ -412,11 +403,9 @@ func TestFindGitConfigPathsAndGitSafeEnvCeiling(t *testing.T) {
 
 func TestRunCodeExecGitCoreWorktreeContainment(t *testing.T) {
 	setConfiguredRoot("")
-	setServerDefaultCwd("")
 	t.Setenv("CODE_MODE_CWD", "")
 	t.Cleanup(func() {
 		setConfiguredRoot("")
-		setServerDefaultCwd("")
 	})
 
 	const canarySecret = "INERT_CANARY_CORE_WORKTREE_42a9c1"
@@ -1155,14 +1144,11 @@ func isOpaqueOutputID(id string) bool {
 
 func TestOutputIdCacheScopingAndContainment(t *testing.T) {
 	prevRoot := getConfiguredRoot()
-	prevCwd := getServerDefaultCwd()
 	prevSess := getServerDefaultSession()
 	setConfiguredRoot("")
-	setServerDefaultCwd("")
 	setServerDefaultSession("")
 	t.Cleanup(func() {
 		setConfiguredRoot(prevRoot)
-		setServerDefaultCwd(prevCwd)
 		setServerDefaultSession(prevSess)
 	})
 
@@ -1391,17 +1377,14 @@ func TestOutputIdCacheScopingAndContainment(t *testing.T) {
 	if createdRO {
 		t.Fatalf("outputId continuation unexpectedly allocated ro session %q", roKey)
 	}
-	// Hint omits default sessionId/cwd and includes non-default values.
+	// Hint omits default sessionId/cwd when matched by configuredRoot or session cwd, and includes explicit cwd otherwise.
 	prevDefSess := getServerDefaultSession()
-	prevDefCwd := getServerDefaultCwd()
-	prevReadCwd := getServerReadDefaultCwd()
+	prevHintRoot := getConfiguredRoot()
 	setServerDefaultSession("default-s")
-	setServerDefaultCwd(wsA)
-	setServerReadDefaultCwd(wsA)
+	setConfiguredRoot(wsA)
 	t.Cleanup(func() {
 		setServerDefaultSession(prevDefSess)
-		setServerDefaultCwd(prevDefCwd)
-		setServerReadDefaultCwd(prevReadCwd)
+		setConfiguredRoot(prevHintRoot)
 	})
 	canonA, _ := resolveCanonicalDir(wsA)
 	canonB, _ := resolveCanonicalDir(wsB)
@@ -1410,6 +1393,11 @@ func TestOutputIdCacheScopingAndContainment(t *testing.T) {
 	}
 	if got := formatOutputContinuationHint(ExecResult{OutputId: "out_x", NextOffset: 10, SessionId: "custom-s", resolvedCwd: canonB}); !strings.Contains(got, `sessionId: "custom-s"`) || !strings.Contains(got, fmt.Sprintf(`cwd: %q`, canonB)) {
 		t.Fatalf("non-default hint missing sessionId/cwd: %s", got)
+	}
+	// Without configuredRoot or session cwd, continuation hint must always include explicit cwd.
+	setConfiguredRoot("")
+	if got := formatOutputContinuationHint(ExecResult{OutputId: "out_x", NextOffset: 10, resolvedCwd: canonA}); !strings.Contains(got, fmt.Sprintf(`cwd: %q`, canonA)) {
+		t.Fatalf("stateless hint without configuredRoot missing cwd: %s", got)
 	}
 	if okChk := runCodeExec(ExecRequest{
 		ConfiguredRoot: allowed,
@@ -2075,11 +2063,9 @@ func TestCommitRollbackAndTruthfulDiffs(t *testing.T) {
 
 func TestGitWhitespaceParserContainmentAndCompat(t *testing.T) {
 	setConfiguredRoot("")
-	setServerDefaultCwd("")
 	t.Setenv("CODE_MODE_CWD", "")
 	t.Cleanup(func() {
 		setConfiguredRoot("")
-		setServerDefaultCwd("")
 		globalGitValidation.reset()
 		globalWorkspaceCommonDirs.reset()
 	})
@@ -2409,11 +2395,9 @@ func TestGitWhitespaceParserContainmentAndCompat(t *testing.T) {
 
 func TestRunCodeExecGitFileReadingConfigDirectivesNeutralized(t *testing.T) {
 	setConfiguredRoot("")
-	setServerDefaultCwd("")
 	t.Setenv("CODE_MODE_CWD", "")
 	t.Cleanup(func() {
 		setConfiguredRoot("")
-		setServerDefaultCwd("")
 	})
 
 	initRepo := func(t *testing.T) (wsDir, outsideDir string) {
@@ -2671,10 +2655,8 @@ func TestSymlinkedGitFileRelativeGitdirContainment(t *testing.T) {
 
 func TestResolvePathLexicalPrecheckAndHostOracleClosure(t *testing.T) {
 	setConfiguredRoot("")
-	setServerDefaultCwd("")
 	t.Cleanup(func() {
 		setConfiguredRoot("")
-		setServerDefaultCwd("")
 	})
 
 	base := t.TempDir()

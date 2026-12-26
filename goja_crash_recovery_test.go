@@ -446,7 +446,6 @@ func TestRunCodeExecPanicRecoveryAndSessionReset(t *testing.T) {
 
 func TestStdioWorkerPanicRecoveryAndConcurrentSessions(t *testing.T) {
 	t.Cleanup(func() {
-		setServerDefaultCwd("")
 		handleRPCJobHook = nil
 	})
 	tmp := t.TempDir()
@@ -904,7 +903,6 @@ out;
 
 func TestStdioWorkersStayResponsiveAfterEightConcurrentBacktrackingRegExps(t *testing.T) {
 	t.Cleanup(func() {
-		setServerDefaultCwd("")
 	})
 	tmp := t.TempDir()
 	mustWriteFile(t, filepath.Join(tmp, "ok.txt"), "workers-healthy\n")
@@ -1255,7 +1253,6 @@ func TestBuiltinAllocLimitsPersistentSessionRecovery(t *testing.T) {
 
 func TestStdioWorkerConcurrentBuiltinAllocLimits(t *testing.T) {
 	t.Cleanup(func() {
-		setServerDefaultCwd("")
 	})
 	tmp := t.TempDir()
 	mustWriteFile(t, filepath.Join(tmp, "ok.txt"), "stdio-alive\n")

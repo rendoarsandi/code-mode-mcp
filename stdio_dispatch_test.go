@@ -16,7 +16,6 @@ import (
 )
 
 func TestStdioFastPathAndReadDoNotBlockBehindSlowExec(t *testing.T) {
-	t.Cleanup(func() { setServerDefaultCwd("") })
 	tmp := t.TempDir()
 	mustWriteFile(t, filepath.Join(tmp, "note.txt"), "fast-read-ok\n")
 
@@ -95,7 +94,6 @@ func TestStdioFastPathAndReadDoNotBlockBehindSlowExec(t *testing.T) {
 }
 
 func TestStdioFastPathControlMethodsWhenWorkerPoolSaturated(t *testing.T) {
-	t.Cleanup(func() { setServerDefaultCwd("") })
 	tmp := t.TempDir()
 
 	inR, inW, err := os.Pipe()
@@ -167,7 +165,6 @@ func TestStdioFastPathControlMethodsWhenWorkerPoolSaturated(t *testing.T) {
 }
 
 func TestStdioBatchConcurrentExec(t *testing.T) {
-	t.Cleanup(func() { setServerDefaultCwd("") })
 	tmp := t.TempDir()
 
 	inR, inW, err := os.Pipe()
@@ -224,7 +221,6 @@ func TestStdioBatchConcurrentExec(t *testing.T) {
 }
 
 func TestStdioConcurrentWriterSafety(t *testing.T) {
-	t.Cleanup(func() { setServerDefaultCwd("") })
 	tmp := t.TempDir()
 	mustWriteFile(t, filepath.Join(tmp, "f.txt"), "payload\n")
 
@@ -264,7 +260,6 @@ func TestStdioConcurrentWriterSafety(t *testing.T) {
 }
 
 func TestStdioSessionResetDoesNotBlockUnrelatedSession(t *testing.T) {
-	t.Cleanup(func() { setServerDefaultCwd("") })
 	tmp := t.TempDir()
 	busySess := fmt.Sprintf("busy-%d", time.Now().UnixNano())
 	otherSess := fmt.Sprintf("other-%d", time.Now().UnixNano())
@@ -368,7 +363,6 @@ func (fw *failingWriter) Write(p []byte) (int, error) {
 }
 
 func TestStdioFatalWriteErrorDrainsAndReturnsFirstError(t *testing.T) {
-	t.Cleanup(func() { setServerDefaultCwd("") })
 	tmp := t.TempDir()
 
 	errBoom := errors.New("broken stdout pipe")
@@ -429,7 +423,6 @@ func TestResolveStdioWorkers(t *testing.T) {
 func BenchmarkStdioHOLPingAndRead(b *testing.B) {
 	tmp := b.TempDir()
 	mustWriteFile(b, filepath.Join(tmp, "hello.txt"), "hello world\n")
-	b.Cleanup(func() { setServerDefaultCwd("") })
 
 	var totalPingMs, totalReadMs float64
 
@@ -500,7 +493,6 @@ func BenchmarkStdioHOLPingAndRead(b *testing.B) {
 
 func BenchmarkStdioBatch4x150ms(b *testing.B) {
 	tmp := b.TempDir()
-	b.Cleanup(func() { setServerDefaultCwd("") })
 
 	var totalWallMs float64
 
@@ -555,7 +547,6 @@ func BenchmarkStdioBatch4x150ms(b *testing.B) {
 }
 
 func TestStdioPingDoesNotStallBehindMultipleSlowRequestsWithOneWorker(t *testing.T) {
-	t.Cleanup(func() { setServerDefaultCwd("") })
 	tmp := t.TempDir()
 
 	inR, inW, err := os.Pipe()
@@ -722,7 +713,6 @@ func TestSyncResponseWriterErrLockFreeDuringSlowWrite(t *testing.T) {
 }
 
 func TestStdioBoundedQueueOverflowReturnsBusyWithoutStallingPing(t *testing.T) {
-	t.Cleanup(func() { setServerDefaultCwd("") })
 	tmp := t.TempDir()
 
 	inR, inW, err := os.Pipe()
@@ -824,8 +814,6 @@ func TestStdioBoundedQueueOverflowReturnsBusyWithoutStallingPing(t *testing.T) {
 func TestDecodeRPCJobSinglePassAndFallbackEdgeCases(t *testing.T) {
 	t.Cleanup(func() {
 		setConfiguredRoot("")
-		setServerDefaultCwd("")
-		setServerReadDefaultCwd("")
 	})
 	tmp := t.TempDir()
 	mustWriteFile(t, filepath.Join(tmp, "sample.txt"), "hello-single-pass")

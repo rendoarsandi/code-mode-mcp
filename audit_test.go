@@ -34,14 +34,11 @@ func readAuditEntries(t *testing.T, auditPath string) []auditEntry {
 
 func TestAuditLogOutputIdContinuationAllowedAndDenied(t *testing.T) {
 	prevRoot := getConfiguredRoot()
-	prevCwd := getServerDefaultCwd()
 	prevSess := getServerDefaultSession()
 	setConfiguredRoot("")
-	setServerDefaultCwd("")
 	setServerDefaultSession("")
 	t.Cleanup(func() {
 		setConfiguredRoot(prevRoot)
-		setServerDefaultCwd(prevCwd)
 		setServerDefaultSession(prevSess)
 	})
 
@@ -159,11 +156,9 @@ func TestAuditLogOutputIdContinuationAllowedAndDenied(t *testing.T) {
 
 func TestStdioOutputIdCrossSessionAndAuditProof(t *testing.T) {
 	prevRoot := getConfiguredRoot()
-	prevCwd := getServerDefaultCwd()
 	prevSess := getServerDefaultSession()
 	t.Cleanup(func() {
 		setConfiguredRoot(prevRoot)
-		setServerDefaultCwd(prevCwd)
 		setServerDefaultSession(prevSess)
 	})
 
@@ -179,7 +174,6 @@ func TestStdioOutputIdCrossSessionAndAuditProof(t *testing.T) {
 		t.Fatal(err)
 	}
 	setConfiguredRoot(canonAllowed)
-	setServerDefaultCwd(canonAllowed)
 	setServerDefaultSession("")
 
 	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"strings"
 
 	"code-mode-mcp/internal/mcpschema"
 )
@@ -73,7 +72,7 @@ sh (code_exec): $(cmd) | quote(v) | tmpFile(name,src) | tmpDir() | run(cmd,opts?
 
 Flags & Guardrails:
   -cwd / CODE_MODE_CWD | -workers / CODE_MODE_WORKERS (default 8) | -default-session / CODE_MODE_DEFAULT_SESSION | -audit-log / CODE_MODE_AUDIT_LOG | -allow-fetch / CODE_MODE_ALLOW_FETCH | -fetch-allow-hosts / CODE_MODE_FETCH_ALLOW_HOSTS
-  Sticky cwd; atomic:true default; dryRun disables shell; diffMode: auto|stat|compact|full|none (default stat, dryRun: compact); strict opts validation (unknown option keys throw TypeError listing valid keys); max 40 shell / 40 net / 64MiB read / 64MiB stat scan / 8 jobs; timeout 15s read/90s exec (max 300s).`
+  Explicit cwd required unless -cwd or sessionId (sticky per sessionId across code_read/code_exec); atomic:true default; dryRun disables shell; diffMode: auto|stat|compact|full|none (default stat, dryRun: compact); strict opts validation (unknown option keys throw TypeError listing valid keys); max 40 shell / 40 net / 64MiB read / 64MiB stat scan / 8 jobs; timeout 15s read/90s exec (max 300s).`
 
 const serverInstructions = "Goja ES6 (no top-level await/import; always use fs.*). Multi-pattern: fs.grepMany. Stay <=9600B/call: return objects (no JSON.stringify null,2), fs.readLines(p) (no manual numbering), fs.readMany <=8KB, parallel code_read >8KB. Pass Go/backtick/multiline files via files:[{path,content}] or vars + fs.write (never JS template literals/String.raw). Batch edits+gofmt+tests in 1 code_exec (default diffMode:'stat'; fs.replaceAll for renames; compact sh.run/sh.check). Default to run_command only for long/daemon builds and worktree git. Keep answers concise."
 
@@ -278,22 +277,13 @@ func handleCodeToolCall(reqID json.RawMessage, rawArgs json.RawMessage, readOnly
 func handleDecodedCodeToolCall(reqID json.RawMessage, execReq ExecRequest, readOnly bool) *rpcResponse {
 	execReq.ConfiguredRoot = getConfiguredRoot()
 	execReq.ReadOnly = readOnly
+	execReq.RequireCwd = true
 	if readOnly {
 		allowFalse := false
 		execReq.DryRun = false
 		execReq.AllowShell = &allowFalse
-		execReq.FallbackCwd = getServerReadDefaultCwd()
-	} else {
-		execReq.FallbackCwd = getServerDefaultCwd()
 	}
 	execRes := runCodeExec(execReq)
-	if strings.TrimSpace(execReq.Cwd) != "" && execRes.resolvedCwd != "" {
-		if readOnly {
-			setServerReadDefaultCwd(execRes.resolvedCwd)
-		} else {
-			setServerDefaultCwd(execRes.resolvedCwd)
-		}
-	}
 	isErr := execRes.Error != ""
 	return &rpcResponse{
 		JSONRPC: "2.0",

@@ -359,6 +359,7 @@ type sessionPool struct {
 	maxSessions int
 	idleTTL     time.Duration
 	sessions    map[string]*vmSession
+	sessionCwds map[string]string // logical sessionId -> sticky canonical cwd shared across ro/rw VMs
 	newVM       func() *goja.Runtime // optional override for tests; defaults to newConfiguredVM
 }
 
@@ -376,6 +377,7 @@ func newSessionPool(maxSessions int, idleTTL time.Duration) *sessionPool {
 		maxSessions: maxSessions,
 		idleTTL:     idleTTL,
 		sessions:    make(map[string]*vmSession),
+		sessionCwds: make(map[string]string),
 	}
 }
 
@@ -613,28 +615,67 @@ func (s *vmSession) getCwdSnap() string {
 	return ""
 }
 
+func (p *sessionPool) getSessionCwd(id string) string {
+	if id == "" {
+		return ""
+	}
+	p.mu.Lock()
+	cwd := p.sessionCwds[id]
+	p.mu.Unlock()
+	return cwd
+}
+
+func (p *sessionPool) setSessionCwd(id, dir string) {
+	if id == "" {
+		return
+	}
+	p.mu.Lock()
+	if dir == "" {
+		delete(p.sessionCwds, id)
+	} else {
+		if p.sessionCwds == nil {
+			p.sessionCwds = make(map[string]string)
+		}
+		p.sessionCwds[id] = dir
+	}
+	p.mu.Unlock()
+}
+
+func (p *sessionPool) pruneSessionCwdLocked(id string) {
+	if id == "" {
+		return
+	}
+	if _, hasRO := p.sessions[sessionPoolKey(id, true)]; hasRO {
+		return
+	}
+	if _, hasRW := p.sessions[sessionPoolKey(id, false)]; hasRW {
+		return
+	}
+	delete(p.sessionCwds, id)
+}
+
 // peekCwd returns the sticky cwd for a session without creating, evicting,
-// resetting, or locking the session VM. When readOnly is true and no read-only
-// session cwd is present, it falls back to the matching read-write session so
-// code_read({ outputId, sessionId }) can continue a code_exec output.
+// resetting, or locking the session VM. Sticky cwd is shared across code_read
+// and code_exec for the same logical sessionId.
 func (p *sessionPool) peekCwd(id string, readOnly bool) string {
 	if id == "" {
 		return ""
 	}
 	p.mu.Lock()
+	shared := p.sessionCwds[id]
 	s := p.sessions[sessionPoolKey(id, readOnly)]
-	var fallback *vmSession
-	if readOnly {
-		fallback = p.sessions[sessionPoolKey(id, false)]
-	}
+	sibling := p.sessions[sessionPoolKey(id, !readOnly)]
 	p.mu.Unlock()
+	if shared != "" {
+		return shared
+	}
 	if s != nil {
 		if cwd := s.getCwdSnap(); cwd != "" {
 			return cwd
 		}
 	}
-	if fallback != nil {
-		return fallback.getCwdSnap()
+	if sibling != nil {
+		return sibling.getCwdSnap()
 	}
 	return ""
 }
@@ -672,9 +713,14 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 			s.mu.Unlock()
 			if expired {
 				delete(p.sessions, k)
+				p.pruneSessionCwdLocked(s.id)
 				evicted = append(evicted, s)
 			}
 		}
+	}
+
+	if reset && id != "" {
+		delete(p.sessionCwds, id)
 	}
 
 	if existing, ok := p.sessions[key]; ok {
@@ -713,6 +759,7 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 			break
 		}
 		delete(p.sessions, oldestKey)
+		p.pruneSessionCwdLocked(oldestSess.id)
 		evicted = append(evicted, oldestSess)
 	}
 
@@ -742,6 +789,7 @@ func (p *sessionPool) closeAll() {
 		sessions = append(sessions, s)
 		delete(p.sessions, k)
 	}
+	clear(p.sessionCwds)
 	p.mu.Unlock()
 	for _, s := range sessions {
 		s.close()
