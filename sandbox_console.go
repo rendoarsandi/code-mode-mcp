@@ -23,8 +23,10 @@ var consoleDescriptor = newHostAPIDescriptor(
 	hostAPIMethodEntry{"tail", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
 		sb := getSB()
 		n := 20
-		if len(call.Arguments) >= 1 && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
-			n = int(call.Arguments[0].ToInteger())
+		if len(call.Arguments) >= 1 {
+			if parsed, ok := optJSPosInt(vm, call.Arguments[0], "console.tail(n?)", "n"); ok {
+				n = parsed
+			}
 		}
 		return vm.ToValue(sb.scratch.Tail(n))
 	}},
@@ -84,8 +86,10 @@ func bindConsoleAPIs(vm *goja.Runtime, getSB func() *sandbox) {
 			return vm.ToValue("")
 		}
 		maxChars := 200
-		if len(call.Arguments) >= 2 && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
-			maxChars = int(call.Arguments[1].ToInteger())
+		if len(call.Arguments) >= 2 {
+			if parsed, ok := optJSPosInt(vm, call.Arguments[1], "preview(val, maxChars?)", "maxChars"); ok {
+				maxChars = parsed
+			}
 		}
 		return vm.ToValue(previewJSVal(call.Arguments[0], maxChars))
 	})

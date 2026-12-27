@@ -464,7 +464,11 @@ func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, c
 				if strings.TrimSpace(k) == "" {
 					panic(vm.NewTypeError(sig + ": opts.headers contains an empty header name"))
 				}
-				headers[k] = formatJSVal(hobj.Get(k))
+				v, ok := asJSString(hobj.Get(k))
+				if !ok {
+					panic(vm.NewTypeError(fmt.Sprintf("%s: opts.headers[%q] must be a string", sig, k)))
+				}
+				headers[k] = v
 			}
 		}
 	}

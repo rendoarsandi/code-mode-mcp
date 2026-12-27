@@ -810,6 +810,13 @@ func TestNetFetchStrictHeadersValidation(t *testing.T) {
 		{name: "function", expr: `function() {}`, wantSubstr: "headers must be a plain object"},
 		{name: "empty_key", expr: `{ "": "1" }`, wantSubstr: "empty header name"},
 		{name: "whitespace_key", expr: `{ "   ": "1" }`, wantSubstr: "empty header name"},
+		{name: "value_undefined", expr: `{ "X-Test": undefined }`, wantSubstr: `net.fetch(url, opts?): opts.headers["X-Test"] must be a string`},
+		{name: "value_null", expr: `{ "X-Test": null }`, wantSubstr: `net.fetch(url, opts?): opts.headers["X-Test"] must be a string`},
+		{name: "value_object", expr: `{ "X-Test": { a: 1 } }`, wantSubstr: `net.fetch(url, opts?): opts.headers["X-Test"] must be a string`},
+		{name: "value_array", expr: `{ "X-Test": ["a"] }`, wantSubstr: `net.fetch(url, opts?): opts.headers["X-Test"] must be a string`},
+		{name: "value_number", expr: `{ "X-Test": 123 }`, wantSubstr: `net.fetch(url, opts?): opts.headers["X-Test"] must be a string`},
+		{name: "value_boolean", expr: `{ "X-Test": true }`, wantSubstr: `net.fetch(url, opts?): opts.headers["X-Test"] must be a string`},
+		{name: "value_boxed_string", expr: `{ "X-Test": new String("abc") }`, wantSubstr: `net.fetch(url, opts?): opts.headers["X-Test"] must be a string`},
 	}
 
 	for _, tc := range invalidHeaders {
@@ -840,7 +847,7 @@ try {
 		})
 	}
 
-	// Valid headers: plain object, Object.create(null), null, undefined.
+	// Valid headers: plain object, empty string value, Object.create(null), null, undefined.
 	okRes := runCodeExec(ExecRequest{
 		ReadOnly: true,
 		Cwd:      dir,
@@ -848,20 +855,21 @@ try {
 var hNullProto = Object.create(null);
 hNullProto["X-Test"] = "proto-null";
 var r1 = net.fetch(%q, { headers: { "X-Test": "plain" } });
-var r2 = net.fetch(%q, { headers: hNullProto });
-var r3 = net.fetch(%q, { headers: null });
-var r4 = net.fetch(%q, { headers: undefined });
-JSON.stringify([r1.body, r2.body, r3.body, r4.body]);
-`, srv.URL, srv.URL, srv.URL, srv.URL),
+var r2 = net.fetch(%q, { headers: { "X-Test": "" } });
+var r3 = net.fetch(%q, { headers: hNullProto });
+var r4 = net.fetch(%q, { headers: null });
+var r5 = net.fetch(%q, { headers: undefined });
+JSON.stringify([r1.body, r2.body, r3.body, r4.body, r5.body]);
+`, srv.URL, srv.URL, srv.URL, srv.URL, srv.URL),
 	})
 	if okRes.Error != "" {
 		t.Fatalf("valid header fetches failed: %s", okRes.Error)
 	}
-	if okRes.Result != `["plain","proto-null","",""]` {
+	if okRes.Result != `["plain","","proto-null","",""]` {
 		t.Fatalf("unexpected valid header results: %#v", okRes.Result)
 	}
-	if reqCount.Load() != 4 {
-		t.Fatalf("expected 4 outbound HTTP requests for valid headers, got %d", reqCount.Load())
+	if reqCount.Load() != 5 {
+		t.Fatalf("expected 5 outbound HTTP requests for valid headers, got %d", reqCount.Load())
 	}
 }
 

@@ -1026,3 +1026,101 @@ func TestStrictOptBoolOptStringAndStringArrayValidation(t *testing.T) {
 		t.Fatalf("expected null/undefined array elements to remain valid, got: %s", resNullish.Error)
 	}
 }
+
+func TestStrictConsoleTailAndPreviewLimits(t *testing.T) {
+	dir := t.TempDir()
+
+	invalidLimits := []struct {
+		name string
+		expr string
+	}{
+		{"zero", `0`},
+		{"negative", `-1`},
+		{"float", `1.5`},
+		{"NaN", `NaN`},
+		{"Infinity", `Infinity`},
+		{"string", `"5"`},
+		{"object", `{}`},
+		{"array", `[5]`},
+		{"boolean", `true`},
+		{"boxed_number", `new Number(5)`},
+	}
+
+	for _, tc := range invalidLimits {
+		t.Run("console.tail_"+tc.name, func(t *testing.T) {
+			res := runCodeExec(ExecRequest{
+				Cwd:      dir,
+				ReadOnly: true,
+				Code:     `console.tail(` + tc.expr + `);`,
+			})
+			wantSubstr := "console.tail(n?): n must be a positive finite integer"
+			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, wantSubstr) {
+				t.Fatalf("console.tail(%s) expected TypeError containing %q, got: %q", tc.expr, wantSubstr, res.Error)
+			}
+		})
+
+		t.Run("preview_"+tc.name, func(t *testing.T) {
+			res := runCodeExec(ExecRequest{
+				Cwd:      dir,
+				ReadOnly: true,
+				Code:     `preview("hello world", ` + tc.expr + `);`,
+			})
+			wantSubstr := "preview(val, maxChars?): maxChars must be a positive finite integer"
+			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, wantSubstr) {
+				t.Fatalf("preview(%s) expected TypeError containing %q, got: %q", tc.expr, wantSubstr, res.Error)
+			}
+		})
+	}
+
+	// Verify omitted, undefined, null, and positive integer limits preserve expected behavior.
+	resValid := runCodeExec(ExecRequest{
+		Cwd:      dir,
+		ReadOnly: true,
+		Code: `
+			for (var i = 1; i <= 25; i++) {
+				console.debug("line-" + i);
+			}
+			var longStr = "x".repeat(250);
+			({
+				tailOmitted: console.tail().split("\n").length,
+				tailUndefined: console.tail(undefined).split("\n").length,
+				tailNull: console.tail(null).split("\n").length,
+				tailPos: console.tail(3),
+				previewNoArgs: preview(),
+				previewOmitted: preview(longStr),
+				previewUndefined: preview(longStr, undefined),
+				previewNull: preview(longStr, null),
+				previewPos: preview(longStr, 30),
+				previewClampedLow: preview(longStr, 5),
+			});
+		`,
+	})
+	if resValid.Error != "" {
+		t.Fatalf("valid console.tail / preview calls failed: %s", resValid.Error)
+	}
+	m := resValid.Result.(map[string]any)
+	for _, k := range []string{"tailOmitted", "tailUndefined", "tailNull"} {
+		if m[k] != int64(20) {
+			t.Fatalf("expected %s=20, got %#v", k, m[k])
+		}
+	}
+	if m["tailPos"] != "line-23\nline-24\nline-25" {
+		t.Fatalf("unexpected console.tail(3) result: %#v", m["tailPos"])
+	}
+	if m["previewNoArgs"] != "" {
+		t.Fatalf("expected preview() to return empty string, got %#v", m["previewNoArgs"])
+	}
+	wantDefaultPreview := strings.Repeat("x", 200) + "... [+50 chars]"
+	for _, k := range []string{"previewOmitted", "previewUndefined", "previewNull"} {
+		if m[k] != wantDefaultPreview {
+			t.Fatalf("expected %s=%q, got %#v", k, wantDefaultPreview, m[k])
+		}
+	}
+	if want30 := strings.Repeat("x", 30) + "... [+220 chars]"; m["previewPos"] != want30 {
+		t.Fatalf("expected preview(longStr, 30)=%q, got %#v", want30, m["previewPos"])
+	}
+	if want20 := strings.Repeat("x", 20) + "... [+230 chars]"; m["previewClampedLow"] != want20 {
+		t.Fatalf("expected preview(longStr, 5) clamped to 20=%q, got %#v", want20, m["previewClampedLow"])
+	}
+}
+
