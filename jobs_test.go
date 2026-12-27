@@ -255,8 +255,11 @@ func TestJobManagerListWaitKillAndFormatExecResult(t *testing.T) {
 	if waitRes["done"] != true || waitRes["running"] != false || waitRes["ok"] != true || waitRes["code"] != 0 {
 		t.Fatalf("unexpected wait result: %+v", waitRes)
 	}
-	if waitRes["stdout"] != "out1\nout2\n" || waitRes["stderr"] != "err1\n" || waitRes["output"] != "out1\nout2\n[stderr]\nerr1\n" {
+	if waitRes["stdout"] != "out1\nout2\n" || waitRes["stderr"] != "err1\n" {
 		t.Fatalf("unexpected wait output streams: %+v", waitRes)
+	}
+	if _, hasOutput := waitRes["output"]; hasOutput {
+		t.Fatalf("jobManager.Wait should omit enumerable output key (exposed lazily on JS object): %+v", waitRes)
 	}
 
 	j2, err := m.Spawn("", dir, "sleep 10", "")
@@ -1658,6 +1661,213 @@ var ca = sh.checkAll(["printf 'a_out\\n'", "printf 'b_out\\n'; printf 'b_err\\n'
 				t.Fatalf("sh.checkAll results[%d] export leaked key %q: %#v", i, forbidden, im)
 			}
 		}
+	}
+}
+
+func TestShellResultLazyNonEnumerableOutputAndInlineBudget(t *testing.T) {
+	dir := t.TempDir()
+	allowShell := true
+
+	// 1. sh.run, sh.$, sh.parallel, and sh.wait keep stdout/stderr enumerable and expose output/out as lazy non-enumerable getters.
+	res := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		AllowShell: &allowShell,
+		Code: `
+var r = sh.run("printf 'run1\\nrun2\\n'; printf 'rerr\\n' >&2");
+var tCmd = sh.$("printf '{\"k\":42}\\n'");
+var p = sh.parallel([
+	"printf 'p1\\n'; printf 'pe1\\n' >&2",
+	"printf '{\"ok\":true}\\n'"
+]);
+var j = sh.spawn("printf 'w1\\nw2\\n'; printf 'werr\\n' >&2");
+var w = sh.wait(j.jobId, 3000);
+
+function inspect(obj) {
+	var { output, out } = obj;
+	var keys = Object.keys(obj);
+	var jsonObj = JSON.parse(JSON.stringify(obj));
+	var spreadObj = { ...obj };
+	var descOutput = Object.getOwnPropertyDescriptor(obj, "output");
+	var descOut = Object.getOwnPropertyDescriptor(obj, "out");
+	return {
+		stdout: obj.stdout,
+		stderr: obj.stderr,
+		directOutput: obj.output,
+		directOutputAgain: obj.output,
+		directOut: obj.out,
+		destructOutput: output,
+		destructOut: out,
+		keysHasStdout: keys.includes("stdout"),
+		keysHasStderr: keys.includes("stderr"),
+		keysHasOutput: keys.includes("output"),
+		keysHasOut: keys.includes("out"),
+		jsonHasStdout: "stdout" in jsonObj,
+		jsonHasStderr: "stderr" in jsonObj,
+		jsonHasOutput: "output" in jsonObj,
+		jsonHasOut: "out" in jsonObj,
+		spreadHasStdout: "stdout" in spreadObj,
+		spreadHasStderr: "stderr" in spreadObj,
+		spreadHasOutput: "output" in spreadObj,
+		spreadHasOut: "out" in spreadObj,
+		outputIsGetter: typeof (descOutput && descOutput.get) === "function" && descOutput.enumerable === false,
+		outIsGetter: typeof (descOut && descOut.get) === "function" && descOut.enumerable === false
+	};
+}
+
+({
+	run: inspect(r),
+	dollar: inspect(tCmd),
+	par0: inspect(p[0]),
+	par1: inspect(p[1]),
+	wait: inspect(w),
+	runText: r.text(),
+	runLines: r.lines(),
+	dollarJson: tCmd.json(),
+	par1Json: p[1].json(),
+	rawRun: r,
+	rawPar: p,
+	rawWait: w
+});
+`,
+	})
+	if res.Error != "" {
+		t.Fatalf("lazy non-enumerable shell output test failed: %s", res.Error)
+	}
+	m := res.Result.(map[string]any)
+
+	checkInspected := func(label string, wantOut, wantErr, wantCombined string) {
+		t.Helper()
+		im := m[label].(map[string]any)
+		if im["stdout"] != wantOut || im["stderr"] != wantErr {
+			t.Fatalf("%s streams mismatch: got stdout=%q stderr=%q, want %q / %q", label, im["stdout"], im["stderr"], wantOut, wantErr)
+		}
+		if im["directOutput"] != wantCombined || im["directOutputAgain"] != wantCombined || im["directOut"] != wantCombined || im["destructOutput"] != wantCombined || im["destructOut"] != wantCombined {
+			t.Fatalf("%s output/out mismatch: %#v (want %q)", label, im, wantCombined)
+		}
+		if im["keysHasStdout"] != true || im["keysHasStderr"] != true || im["jsonHasStdout"] != true || im["jsonHasStderr"] != true || im["spreadHasStdout"] != true || im["spreadHasStderr"] != true {
+			t.Fatalf("%s missing enumerable stdout/stderr: %#v", label, im)
+		}
+		if im["keysHasOutput"] != false || im["keysHasOut"] != false || im["jsonHasOutput"] != false || im["jsonHasOut"] != false || im["spreadHasOutput"] != false || im["spreadHasOut"] != false {
+			t.Fatalf("%s leaked output/out into enumerable view: %#v", label, im)
+		}
+		if im["outputIsGetter"] != true || im["outIsGetter"] != true {
+			t.Fatalf("%s output/out must be non-enumerable getters: %#v", label, im)
+		}
+	}
+	checkInspected("run", "run1\nrun2\n", "rerr\n", "run1\nrun2\n[stderr]\nrerr\n")
+	checkInspected("dollar", "{\"k\":42}\n", "", "{\"k\":42}\n")
+	checkInspected("par0", "p1\n", "pe1\n", "p1\n[stderr]\npe1\n")
+	checkInspected("par1", "{\"ok\":true}\n", "", "{\"ok\":true}\n")
+	checkInspected("wait", "w1\nw2\n", "werr\n", "w1\nw2\n[stderr]\nwerr\n")
+
+	if m["runText"] != "run1\nrun2\n" {
+		t.Fatalf("sh.run .text() mismatch: %#v", m["runText"])
+	}
+	if dj := m["dollarJson"].(map[string]any); dj["k"] != int64(42) {
+		t.Fatalf("sh.$ .json() mismatch: %#v", dj)
+	}
+	if pj := m["par1Json"].(map[string]any); pj["ok"] != true {
+		t.Fatalf("sh.parallel[1] .json() mismatch: %#v", pj)
+	}
+
+	rawRun := m["rawRun"].(map[string]any)
+	for _, forbidden := range []string{"output", "out"} {
+		if _, exists := rawRun[forbidden]; exists {
+			t.Fatalf("exported sh.run leaked key %q: %#v", forbidden, rawRun)
+		}
+	}
+	rawWait := m["rawWait"].(map[string]any)
+	for _, forbidden := range []string{"output", "out"} {
+		if _, exists := rawWait[forbidden]; exists {
+			t.Fatalf("exported sh.wait leaked key %q: %#v", forbidden, rawWait)
+		}
+	}
+	parJSON, err := json.Marshal(m["rawPar"])
+	if err != nil {
+		t.Fatalf("marshal exported sh.parallel: %v", err)
+	}
+	var parItems []map[string]any
+	if err := json.Unmarshal(parJSON, &parItems); err != nil {
+		t.Fatalf("unmarshal exported sh.parallel: %v", err)
+	}
+	for i, im := range parItems {
+		for _, forbidden := range []string{"output", "out"} {
+			if _, exists := im[forbidden]; exists {
+				t.Fatalf("exported sh.parallel[%d] leaked key %q: %#v", i, forbidden, im)
+			}
+		}
+	}
+
+	// 2. Payload size & inline budget regressions matching deterministic stdio measurements.
+	// 40-line sh.run stdout (40 * 47 = 1,880 bytes) serializes under 2,050 bytes with no === output === block.
+	run40 := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		AllowShell: &allowShell,
+		Code:       `sh.run("awk 'BEGIN{for(i=1;i<=40;i++) printf \"line-%03d: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n\", i}'")`,
+	})
+	if run40.Error != "" {
+		t.Fatalf("40-line sh.run failed: %s", run40.Error)
+	}
+	fmtRun40 := formatExecResult(run40)
+	if len(fmtRun40) >= 2050 {
+		t.Fatalf("40-line sh.run formatted length = %d, want < 2050", len(fmtRun40))
+	}
+	if strings.Contains(fmtRun40, "=== output ===") {
+		t.Fatalf("40-line sh.run must not contain duplicate === output === section")
+	}
+
+	// 40-line sh.wait stdout (1,880 bytes) serializes under 2,050 bytes with no === output === block.
+	wait40 := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		AllowShell: &allowShell,
+		Code:       `var j = sh.spawn("awk 'BEGIN{for(i=1;i<=40;i++) printf \"line-%03d: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n\", i}'"); sh.wait(j.jobId, 3000)`,
+	})
+	if wait40.Error != "" {
+		t.Fatalf("40-line sh.wait failed: %s", wait40.Error)
+	}
+	fmtWait40 := formatExecResult(wait40)
+	if len(fmtWait40) >= 2050 {
+		t.Fatalf("40-line sh.wait formatted length = %d, want < 2050", len(fmtWait40))
+	}
+	if strings.Contains(fmtWait40, "=== output ===") {
+		t.Fatalf("40-line sh.wait must not contain duplicate === output === section")
+	}
+
+	// 110-line sh.run stdout (110 * 47 = 5,170 bytes) fits inline without outputId truncation or === output === section.
+	run110 := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		AllowShell: &allowShell,
+		Code:       `sh.run("awk 'BEGIN{for(i=1;i<=110;i++) printf \"line-%03d: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n\", i}'")`,
+	})
+	if run110.Error != "" {
+		t.Fatalf("110-line sh.run failed: %s", run110.Error)
+	}
+	fmtRun110 := formatExecResult(run110)
+	if strings.Contains(fmtRun110, "outputId") {
+		t.Fatalf("110-line sh.run (5,170B stdout) unexpectedly triggered outputId truncation: len=%d", len(fmtRun110))
+	}
+	if strings.Contains(fmtRun110, "=== output ===") {
+		t.Fatalf("110-line sh.run must not contain duplicate === output === section")
+	}
+
+	// Two parallel 40-line sh.parallel commands (2 * 40 * 44 = 3,520 bytes) serialize under 3,900 bytes.
+	par40 := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		AllowShell: &allowShell,
+		Code: `sh.parallel([
+			"awk 'BEGIN{for(i=1;i<=40;i++) printf \"cmd1-%03d: yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\n\", i}'",
+			"awk 'BEGIN{for(i=1;i<=40;i++) printf \"cmd2-%03d: zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\\n\", i}'"
+		])`,
+	})
+	if par40.Error != "" {
+		t.Fatalf("two 40-line sh.parallel commands failed: %s", par40.Error)
+	}
+	fmtPar40 := formatExecResult(par40)
+	if len(fmtPar40) >= 3900 {
+		t.Fatalf("two 40-line sh.parallel formatted length = %d, want < 3900", len(fmtPar40))
+	}
+	if strings.Contains(fmtPar40, `"output":`) {
+		t.Fatalf("sh.parallel response must not serialize duplicate output key")
 	}
 }
 

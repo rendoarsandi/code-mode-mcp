@@ -258,7 +258,8 @@ func TestCodeAPIReferenceContract(t *testing.T) {
 		"check(cmd,optsOrRe?) (opts:{stdin?,filter?,maxMatches?,tailLines?,contextLines?,detachAfterMs?})",
 		"parallel(cmds,opts?) (opts:{stdin?,head?,tail?,grep?,print?})",
 		"checkAll(cmds,opts?) (opts:{stdin?,filter?,maxMatches?,tailLines?,contextLines?}",
-		// non-enumerable sh.run / sh.check / sh.checkAll stream properties
+		// non-enumerable sh.run / sh.parallel / sh.wait / sh.check / sh.checkAll stream properties
+		"run/parallel/wait expose lazy non-enumerable .output/.out",
 		".stdout",
 		".stderr",
 		".output",

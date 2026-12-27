@@ -111,7 +111,7 @@ var shDescriptor = newHostAPIDescriptor(
 		if err != nil {
 			panic(vm.NewGoError(err))
 		}
-		return vm.ToValue(res)
+		return makeWaitResultObject(vm, res)
 	}},
 	hostAPIMethodEntry{"kill", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
 		sb := requireShellAccess(vm, getSB, "sh.kill")
