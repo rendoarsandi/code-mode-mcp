@@ -939,3 +939,251 @@ func TestRegExpGuard_LastIndexValueOfCompileBypassAndSingleExecGet(t *testing.T)
 		t.Fatalf("expected single Get(exec) in RegExp.prototype.test, got %+v", m)
 	}
 }
+
+func TestRegExpGuard_UTF16View_EnsureU16(t *testing.T) {
+	t.Run("ASCII string skips UTF-16 encoding", func(t *testing.T) {
+		v := newJSStringUTF16View("hello")
+		v.ensureU16()
+		if !v.ascii || v.u16Loaded || len(v.u16) != 0 {
+			t.Fatalf("expected ASCII view to skip ensureU16, got ascii=%v loaded=%v len=%d", v.ascii, v.u16Loaded, len(v.u16))
+		}
+	})
+
+	t.Run("BMP non-ASCII lazy loads and is idempotent", func(t *testing.T) {
+		v := newJSStringUTF16View("café日本語")
+		if v.ascii || v.u16Loaded {
+			t.Fatalf("expected non-ASCII view to defer UTF-16 loading")
+		}
+		v.ensureU16()
+		if !v.u16Loaded || len(v.u16) != 7 {
+			t.Fatalf("expected 7 UTF-16 code units, got loaded=%v len=%d", v.u16Loaded, len(v.u16))
+		}
+		firstSlicePtr := &v.u16[0]
+		v.ensureU16()
+		if &v.u16[0] != firstSlicePtr {
+			t.Fatalf("expected second ensureU16 call to be a no-op")
+		}
+	})
+
+	t.Run("astral surrogate pairs encode to two UTF-16 code units each", func(t *testing.T) {
+		v := newJSStringUTF16View("a😀b🚀")
+		v.ensureU16()
+		if !v.u16Loaded || len(v.u16) != 6 {
+			t.Fatalf("expected 6 UTF-16 code units for a😀b🚀, got loaded=%v len=%d", v.u16Loaded, len(v.u16))
+		}
+		if v.u16[1] != 0xD83D || v.u16[2] != 0xDE00 || v.u16[4] != 0xD83D || v.u16[5] != 0xDE80 {
+			t.Fatalf("unexpected UTF-16 surrogate encoding: %X", v.u16)
+		}
+	})
+}
+
+func TestRegExpGuard_UTF16View_Advance(t *testing.T) {
+	cases := []struct {
+		name    string
+		s       string
+		pos     int64
+		unicode bool
+		want    int64
+	}{
+		{name: "ASCII non-unicode", s: "abc", pos: 0, unicode: false, want: 1},
+		{name: "ASCII unicode", s: "abc", pos: 1, unicode: true, want: 2},
+		{name: "BMP non-ASCII unicode", s: "café", pos: 3, unicode: true, want: 4},
+		{name: "astral non-unicode advances by 1", s: "😀a", pos: 0, unicode: false, want: 1},
+		{name: "astral high surrogate unicode advances by 2", s: "😀a", pos: 0, unicode: true, want: 2},
+		{name: "astral mid-string high surrogate unicode advances by 2", s: "a😀b", pos: 1, unicode: true, want: 3},
+		{name: "astral low surrogate unicode advances by 1", s: "😀a", pos: 1, unicode: true, want: 2},
+		{name: "last code unit unicode advances by 1", s: "😀", pos: 1, unicode: true, want: 2},
+		{name: "past end unicode advances by 1", s: "😀", pos: 2, unicode: true, want: 3},
+		{name: "negative pos unicode advances by 1", s: "😀a", pos: -1, unicode: true, want: 0},
+		{name: "lone surrogate rune advances by 1", s: string(rune(0xD800)) + "a", pos: 0, unicode: true, want: 1},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v := newJSStringUTF16View(tc.s)
+			if got := v.advance(tc.pos, tc.unicode); got != tc.want {
+				t.Fatalf("view(%q).advance(%d, %v) = %d, want %d", tc.s, tc.pos, tc.unicode, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRegExpGuard_UTF16View_ByteOffset(t *testing.T) {
+	t.Run("ASCII offsets including <=0 and past end", func(t *testing.T) {
+		v := newJSStringUTF16View("hello")
+		for _, tc := range []struct {
+			pos  int
+			want int
+		}{
+			{-2, 0},
+			{0, 0},
+			{2, 2},
+			{5, 5},
+			{99, 5},
+		} {
+			if got := v.byteOffset(tc.pos); got != tc.want {
+				t.Fatalf("ASCII byteOffset(%d) = %d, want %d", tc.pos, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("BMP CJK monotonic forward and backward cache reset", func(t *testing.T) {
+		s := "café日本語"
+		// c(1) a(1) f(1) é(2) 日(3) 本(3) 語(3) -> total 14 bytes, 7 UTF-16 units
+		v := newJSStringUTF16View(s)
+		queries := []struct {
+			pos  int
+			want int
+		}{
+			{0, 0},
+			{3, 3},   // before é
+			{4, 5},   // after é
+			{6, 11},  // after 日本
+			{7, 14},  // end
+			{99, 14}, // past end
+			{4, 5},   // backward reset
+			{5, 8},   // forward from reset
+		}
+		for _, q := range queries {
+			if got := v.byteOffset(q.pos); got != q.want {
+				t.Fatalf("BMP byteOffset(%d) = %d, want %d", q.pos, got, q.want)
+			}
+		}
+	})
+
+	t.Run("astral emoji forward, backward, and past-end offsets", func(t *testing.T) {
+		s := "a😀b🚀c"
+		// a(1) 😀(4, 2 u16) b(1) 🚀(4, 2 u16) c(1) -> total 11 bytes, 7 UTF-16 units
+		v := newJSStringUTF16View(s)
+		queries := []struct {
+			pos  int
+			want int
+		}{
+			{-1, 0},
+			{0, 0},
+			{1, 1},   // start of 😀
+			{3, 5},   // start of b (after 😀)
+			{4, 6},   // start of 🚀
+			{6, 10},  // start of c (after 🚀)
+			{7, 11},  // end
+			{20, 11}, // past end
+			{1, 1},   // backward reset to start of 😀
+			{3, 5},   // forward again
+		}
+		for _, q := range queries {
+			if got := v.byteOffset(q.pos); got != q.want {
+				t.Fatalf("astral byteOffset(%d) = %d, want %d", q.pos, got, q.want)
+			}
+		}
+	})
+}
+
+func TestRegExpGuard_SymbolReplaceAndSplitUnicode(t *testing.T) {
+	vm, budget := newConfiguredVMWithBudget()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	budget.set(ctx, "timeout")
+	defer budget.clear()
+
+	rawVM := goja.New()
+
+	cases := []struct {
+		name string
+		expr string
+	}{
+		{
+			name: "Symbol.replace global unicode on emoji and CJK with template escapes",
+			expr: `"a😀b日本語c🚀d".replace(/(?<sym>😀|🚀|日本)/gu, "[$$:$&:$` + "`" + `:$':$<sym>]")`,
+		},
+		{
+			name: "Symbol.replace global unicode with functional replacer on emoji and CJK",
+			expr: `
+				(() => {
+					const log = [];
+					const out = "😀日本語🚀".replace(/(😀|🚀)/gu, (m, g1, off) => {
+						log.push(g1 + "@" + off);
+						return "*";
+					});
+					return out + "|" + log.join(",");
+				})()
+			`,
+		},
+		{
+			name: "Symbol.replace zero-length global /gu skips surrogate pairs",
+			expr: `"😀a🚀".replace(/(?:)/gu, "|")`,
+		},
+		{
+			name: "Symbol.replace zero-length global /g steps through UTF-16 code units",
+			expr: `
+				(() => {
+					const offs = [];
+					"😀a🚀".replace(/(?:)/g, (m, off) => { offs.push(off); return ""; });
+					return offs.join(",");
+				})()
+			`,
+		},
+		{
+			name: "Symbol.replace lone UTF-16 surrogates with /g and /gu",
+			expr: `
+				(() => {
+					const s = "\uD83Da\uDE00";
+					const gOffs = [];
+					const guOffs = [];
+					s.replace(/(?:)/g, (m, off) => { gOffs.push(off); return ""; });
+					s.replace(/(?:)/gu, (m, off) => { guOffs.push(off); return ""; });
+					return gOffs.join(",") + "|" + guOffs.join(",");
+				})()
+			`,
+		},
+		{
+			name: "Symbol.split global/unicode on emoji and CJK with captures and limits",
+			expr: `
+				JSON.stringify([
+					"😀a日本語b🚀c".split(/(😀|🚀)/u),
+					"😀a日本語b🚀c".split(/(😀|🚀)/u, 3),
+					"😀a日本語b🚀c".split(/日本/u, 0),
+					"😀a日本語b🚀c".split(/日本/u, -1),
+					"".split(/a/u),
+					"".split(/(?:)/u)
+				])
+			`,
+		},
+		{
+			name: "Symbol.split zero-length /(?:)/u keeps surrogate pairs intact",
+			expr: `JSON.stringify("😀a🚀日本".split(/(?:)/u))`,
+		},
+		{
+			name: "Symbol.split zero-length /(?:)/ non-unicode splits code units",
+			expr: `JSON.stringify("a😀b".split(/(?:)/).map(s => s.length))`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, gotErr := vm.RunString(tc.expr)
+			want, wantErr := rawVM.RunString(tc.expr)
+			if gotErr != nil || wantErr != nil {
+				t.Fatalf("error mismatch for %s:\n  guarded err: %v\n  raw err:     %v", tc.name, gotErr, wantErr)
+			}
+			if got.String() != want.String() {
+				t.Fatalf("parity mismatch for %s:\n  guarded: %q\n  raw:     %q", tc.name, got.String(), want.String())
+			}
+		})
+	}
+
+	t.Run("Symbol.split lone UTF-16 surrogates with /u terminates and preserves element boundaries", func(t *testing.T) {
+		got, err := vm.RunString(`
+			(() => {
+				const parts = "\uD83Da\uDE00".split(/(?:)/u);
+				return JSON.stringify({ len: parts.length, mid: parts[1] });
+			})()
+		`)
+		if err != nil {
+			t.Fatalf("unexpected error splitting lone surrogates: %v", err)
+		}
+		if got.String() != `{"len":3,"mid":"a"}` {
+			t.Fatalf("unexpected lone surrogate split result: %s", got.String())
+		}
+	})
+}
+
