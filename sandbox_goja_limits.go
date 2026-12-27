@@ -186,6 +186,74 @@ func (m *typedArrayRuntimeMeta) resolveElemSizeAndName(thisObj *goja.Object) (in
 	return maxStandardTypedArrayElemSize, builtinName
 }
 
+// installBaselineAllocLimits installs the mandatory baseline allocation caps
+// (String.prototype and Array.prototype) without eagerly materializing unused
+// intrinsics such as JSON, ArrayBuffer, TypedArrays, or Reflect.
+func lazyTAMetaGetter(budget *vmRegExpBudget) func() *typedArrayRuntimeMeta {
+	return func() *typedArrayRuntimeMeta {
+		if budget != nil {
+			return budget.taMeta
+		}
+		return nil
+	}
+}
+
+func installBaselineAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegExpBudget) {
+	if vm == nil || maxBytes <= 0 {
+		return
+	}
+	rangeErrorCtor := budget.ensureRangeErrorCtor(vm)
+	getTAMeta := lazyTAMetaGetter(budget)
+	wrapStringProtoAllocBuiltins(vm, rangeErrorCtor, maxBytes, budget)
+	wrapStringStaticConstructors(vm, rangeErrorCtor, maxBytes, budget)
+	wrapArrayProtoJoin(vm, rangeErrorCtor, maxBytes, budget)
+	wrapArrayFrom(vm, rangeErrorCtor, getTAMeta, maxBytes, budget)
+	wrapArrayProtoAllocBuiltins(vm, rangeErrorCtor, maxBytes, budget)
+	wrapGlobalURIEncodeBuiltins(vm, rangeErrorCtor, maxBytes, budget)
+	wrapFunctionProtoApply(vm, rangeErrorCtor, getTAMeta, maxBytes, budget)
+}
+
+// installJSONAllocLimits installs the JSON.stringify allocation cap on demand.
+func installJSONAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegExpBudget) {
+	if vm == nil || maxBytes <= 0 {
+		return
+	}
+	rangeErrorCtor := budget.ensureRangeErrorCtor(vm)
+	wrapJSONStringify(vm, rangeErrorCtor, maxBytes, budget)
+}
+
+// installTypedArrayAllocLimits installs the %TypedArray%.prototype.join,
+// ArrayBuffer, %TypedArray%.from, and all 11 standardTypedArrays constructor
+// allocation caps on demand.
+func installTypedArrayAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegExpBudget) {
+	if vm == nil || maxBytes <= 0 {
+		return
+	}
+	rangeErrorCtor := budget.ensureRangeErrorCtor(vm)
+	reflectConstruct := budget.ensureReflectConstruct(vm)
+	taMeta := captureTypedArrayMeta(vm)
+	if budget != nil {
+		budget.taMeta = taMeta
+	}
+	wrapTypedArrayProtoJoin(vm, rangeErrorCtor, taMeta, maxBytes, budget)
+	wrapArrayBufferCtor(vm, rangeErrorCtor, reflectConstruct, maxBytes)
+	wrapTypedArrayFrom(vm, rangeErrorCtor, taMeta, maxBytes, budget)
+	for _, spec := range standardTypedArrays {
+		wrapTypedArrayCtor(vm, rangeErrorCtor, reflectConstruct, taMeta, spec.name, spec.elemSize, maxBytes, budget)
+	}
+}
+
+// installReflectAllocLimits installs Reflect.apply and Reflect.construct
+// allocation caps on demand while reusing the unwrapped intrinsic Reflect.construct.
+func installReflectAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegExpBudget) {
+	if vm == nil || maxBytes <= 0 {
+		return
+	}
+	rangeErrorCtor := budget.ensureRangeErrorCtor(vm)
+	reflectConstruct := budget.ensureReflectConstruct(vm)
+	wrapReflectApplyAndConstruct(vm, rangeErrorCtor, reflectConstruct, lazyTAMetaGetter(budget), maxBytes, budget)
+}
+
 // installBuiltinAllocLimits wraps allocation-heavy Goja builtins with
 // pre-allocation byte caps so a single JS call cannot exhaust process memory
 // or bypass timeoutMs inside native Go code.
@@ -193,31 +261,14 @@ func installBuiltinAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegEx
 	if vm == nil || maxBytes <= 0 {
 		return
 	}
-
-	// Capture intrinsics in closures before any user script runs.
-	rangeErrorCtor := vm.Get("RangeError")
-	var reflectConstruct goja.Callable
-	if reflectObj := vm.Get("Reflect"); reflectObj != nil && !goja.IsUndefined(reflectObj) {
-		if rc, ok := goja.AssertFunction(reflectObj.ToObject(vm).Get("construct")); ok {
-			reflectConstruct = rc
-		}
+	if budget == nil {
+		budget = newVMRegExpBudget()
+		budget.maxAllocBytes = maxBytes
 	}
-	taMeta := captureTypedArrayMeta(vm)
-
-	wrapStringProtoAllocBuiltins(vm, rangeErrorCtor, maxBytes, budget)
-	wrapStringStaticConstructors(vm, rangeErrorCtor, maxBytes, budget)
-	wrapArrayProtoJoin(vm, rangeErrorCtor, maxBytes, budget)
-	wrapArrayFrom(vm, rangeErrorCtor, taMeta, maxBytes, budget)
-	wrapArrayProtoAllocBuiltins(vm, rangeErrorCtor, maxBytes, budget)
-	wrapTypedArrayProtoJoin(vm, rangeErrorCtor, taMeta, maxBytes, budget)
-	wrapJSONStringify(vm, rangeErrorCtor, maxBytes, budget)
-	wrapGlobalURIEncodeBuiltins(vm, rangeErrorCtor, maxBytes, budget)
-	wrapArrayBufferCtor(vm, rangeErrorCtor, reflectConstruct, maxBytes)
-	wrapTypedArrayFrom(vm, rangeErrorCtor, taMeta, maxBytes, budget)
-	for _, spec := range standardTypedArrays {
-		wrapTypedArrayCtor(vm, rangeErrorCtor, reflectConstruct, taMeta, spec.name, spec.elemSize, maxBytes, budget)
-	}
-	wrapApplyAndReflectBuiltins(vm, rangeErrorCtor, reflectConstruct, taMeta, maxBytes, budget)
+	installBaselineAllocLimits(vm, maxBytes, budget)
+	installJSONAllocLimits(vm, maxBytes, budget)
+	installTypedArrayAllocLimits(vm, maxBytes, budget)
+	installReflectAllocLimits(vm, maxBytes, budget)
 }
 
 func throwAllocRangeError(vm *goja.Runtime, rangeErrorCtor goja.Value, builtin string, maxBytes int64) {
@@ -1347,7 +1398,7 @@ func compareUTF16(a, b string) int {
 	return 0
 }
 
-func wrapArrayFrom(vm *goja.Runtime, rangeErrorCtor goja.Value, taMeta *typedArrayRuntimeMeta, maxBytes int64, budget *vmRegExpBudget) {
+func wrapArrayFrom(vm *goja.Runtime, rangeErrorCtor goja.Value, getTAMeta func() *typedArrayRuntimeMeta, maxBytes int64, budget *vmRegExpBudget) {
 	arrCtor := vm.Get("Array")
 	if arrCtor == nil || goja.IsUndefined(arrCtor) {
 		return
@@ -1403,7 +1454,7 @@ func wrapArrayFrom(vm *goja.Runtime, rangeErrorCtor goja.Value, taMeta *typedArr
 					throwAllocRangeError(vm, rangeErrorCtor, "Array.from", maxBytes)
 				}
 			}
-			if taMeta != nil && iterObj != nil && iterObj == taMeta.origIterObj {
+			if taMeta := getTAMeta(); taMeta != nil && iterObj != nil && iterObj == taMeta.origIterObj {
 				if taLen, isTA := taMeta.nativeTypedArrayLength(srcObj); isTA && taLen > maxElems {
 					throwAllocRangeError(vm, rangeErrorCtor, "Array.from", maxBytes)
 				}
@@ -1567,9 +1618,22 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 	}
 	arrCtorObj := arrCtor.ToObject(vm)
 	isArrayFn, _ := goja.AssertFunction(arrCtorObj.Get("isArray"))
-	var reflectHas goja.Callable
-	if reflectObj := vm.Get("Reflect"); reflectObj != nil && !goja.IsUndefined(reflectObj) {
-		reflectHas, _ = goja.AssertFunction(reflectObj.ToObject(vm).Get("has"))
+	// Defer Reflect.has lookup so baseline VM init does not eagerly materialize
+	// Reflect. ensureHardening pre-populates budget.reflectHas whenever a script
+	// references Reflect or dynamic global access, so tampering cannot occur.
+	var localReflectHas goja.Callable
+	var localReflectHasDone bool
+	getReflectHas := func() goja.Callable {
+		if budget != nil {
+			return budget.ensureReflectHas(vm)
+		}
+		if !localReflectHasDone {
+			localReflectHasDone = true
+			if reflectObj := vm.Get("Reflect"); reflectObj != nil && !goja.IsUndefined(reflectObj) {
+				localReflectHas, _ = goja.AssertFunction(reflectObj.ToObject(vm).Get("has"))
+			}
+		}
+		return localReflectHas
 	}
 	arrProtoVal := arrCtorObj.Get("prototype")
 	if arrProtoVal == nil || goja.IsUndefined(arrProtoVal) {
@@ -1643,6 +1707,7 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 			}
 			o := call.This.ToObject(vm)
 			res := arraySpeciesCreate(vm, arrCtor, isArrayFn, o)
+			reflectHas := getReflectHas()
 			var n int64
 			appendItem := func(v goja.Value) {
 				obj, spread := isConcatSpreadable(v)
@@ -1715,6 +1780,7 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 			// Fast-path plain Array species into a Go []any slice to avoid per-element
 			// JS property definition overhead on valid medium arrays.
 			resObj := arraySpeciesCreate(vm, arrCtor, isArrayFn, o)
+			reflectHas := getReflectHas()
 			usePlainSlice := resObj.ClassName() == "Array" && resObj.Get("constructor") == arrCtor
 			var plainElems []any
 			var targetIndex int64
@@ -1772,6 +1838,7 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 				}
 				return res
 			}
+			reflectHas := getReflectHas()
 			o := call.This.ToObject(vm)
 			l := toJSLength(o.Get("length"))
 
@@ -1824,6 +1891,7 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 				}
 				return res
 			}
+			reflectHas := getReflectHas()
 			o := call.This.ToObject(vm)
 			l := toJSLength(o.Get("length"))
 
@@ -1944,6 +2012,7 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 				}
 				return res
 			}
+			reflectHas := getReflectHas()
 			o := call.This.ToObject(vm)
 			l := toJSLength(o.Get("length"))
 			cb, ok := goja.AssertFunction(call.Argument(0))
@@ -1994,6 +2063,7 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 				}
 				return res
 			}
+			reflectHas := getReflectHas()
 			o := call.This.ToObject(vm)
 			sourceLen := toJSLength(o.Get("length"))
 			cb, ok := goja.AssertFunction(call.Argument(0))
@@ -2086,6 +2156,7 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 				}
 				return res
 			}
+			reflectHas := getReflectHas()
 			o := call.This.ToObject(vm)
 			l := toJSLength(o.Get("length"))
 			cb, ok := goja.AssertFunction(call.Argument(0))
@@ -2145,6 +2216,7 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 				}
 				return res
 			}
+			reflectHas := getReflectHas()
 			o := call.This.ToObject(vm)
 			l := toJSLength(o.Get("length"))
 
@@ -2212,6 +2284,7 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 				}
 				return res
 			}
+			reflectHas := getReflectHas()
 			o := call.This.ToObject(vm)
 			l := toJSLength(o.Get("length"))
 			if l > maxElems {
@@ -2275,6 +2348,7 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 				}
 				return res
 			}
+			reflectHas := getReflectHas()
 			var cmpFn goja.Callable
 			if len(call.Arguments) > 0 && call.Arguments[0] != nil && !goja.IsUndefined(call.Arguments[0]) {
 				fn, ok := goja.AssertFunction(call.Arguments[0])
@@ -3465,16 +3539,14 @@ func createBoundedArgList(
 	return args
 }
 
-func wrapApplyAndReflectBuiltins(
+func wrapFunctionProtoApply(
 	vm *goja.Runtime,
 	rangeErrorCtor goja.Value,
-	origReflectConstruct goja.Callable,
-	taMeta *typedArrayRuntimeMeta,
+	getTAMeta func() *typedArrayRuntimeMeta,
 	maxBytes int64,
 	budget *vmRegExpBudget,
 ) {
 	maxArgs := maxApplyArgs(maxBytes)
-
 	if fnCtor := vm.Get("Function"); fnCtor != nil && !goja.IsUndefined(fnCtor) {
 		if fnProtoVal := fnCtor.ToObject(vm).Get("prototype"); fnProtoVal != nil && !goja.IsUndefined(fnProtoVal) {
 			fnProto := fnProtoVal.ToObject(vm)
@@ -3499,7 +3571,7 @@ func wrapApplyAndReflectBuiltins(
 						}
 						return res
 					}
-					args := createBoundedArgList(vm, rangeErrorCtor, taMeta, "Function.prototype.apply", argObj, maxArgs, maxBytes, budget)
+					args := createBoundedArgList(vm, rangeErrorCtor, getTAMeta(), "Function.prototype.apply", argObj, maxArgs, maxBytes, budget)
 					res, err := fn(call.Argument(0), args...)
 					if err != nil {
 						rethrowGojaErr(vm, err)
@@ -3509,7 +3581,17 @@ func wrapApplyAndReflectBuiltins(
 			}
 		}
 	}
+}
 
+func wrapReflectApplyAndConstruct(
+	vm *goja.Runtime,
+	rangeErrorCtor goja.Value,
+	origReflectConstruct goja.Callable,
+	getTAMeta func() *typedArrayRuntimeMeta,
+	maxBytes int64,
+	budget *vmRegExpBudget,
+) {
+	maxArgs := maxApplyArgs(maxBytes)
 	reflectVal := vm.Get("Reflect")
 	if reflectVal == nil || goja.IsUndefined(reflectVal) {
 		return
@@ -3534,7 +3616,7 @@ func wrapApplyAndReflectBuiltins(
 				}
 				return res
 			}
-			args := createBoundedArgList(vm, rangeErrorCtor, taMeta, "Reflect.apply", argObj, maxArgs, maxBytes, budget)
+			args := createBoundedArgList(vm, rangeErrorCtor, getTAMeta(), "Reflect.apply", argObj, maxArgs, maxBytes, budget)
 			res, err := targetFn(call.Argument(1), args...)
 			if err != nil {
 				rethrowGojaErr(vm, err)
@@ -3577,7 +3659,7 @@ func wrapApplyAndReflectBuiltins(
 				}
 				return res
 			}
-			args := createBoundedArgList(vm, rangeErrorCtor, taMeta, "Reflect.construct", argObj, maxArgs, maxBytes, budget)
+			args := createBoundedArgList(vm, rangeErrorCtor, getTAMeta(), "Reflect.construct", argObj, maxArgs, maxBytes, budget)
 			if !hasNewTarget {
 				obj, err := vm.New(call.Arguments[0], args...)
 				if err != nil {
