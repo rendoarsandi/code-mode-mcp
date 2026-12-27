@@ -3,14 +3,20 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"compress/flate"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -847,5 +853,439 @@ func TestZipGrepNullUndefinedIncludeBinary(t *testing.T) {
 	gotTrue := runZipGrepJS(t, ws, true, `"bin.zip", "NEEDLE", "**/*", { includeBinary: true }`)
 	if len(gotTrue.Hits) != 2 || gotTrue.SkippedBinaryEntries != 0 {
 		t.Fatalf("includeBinary:true expected 2 hits and 0 skipped binary, got hits=%d skipped=%d", len(gotTrue.Hits), gotTrue.SkippedBinaryEntries)
+	}
+}
+
+type countingReaderAt struct {
+	r     io.ReaderAt
+	reads atomic.Int64
+}
+
+func (c *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	c.reads.Add(1)
+	return c.r.ReadAt(p, off)
+}
+
+func rawDeflateBytes(tb testing.TB, plain []byte) []byte {
+	tb.Helper()
+	var buf bytes.Buffer
+	fw, err := flate.NewWriter(&buf, flate.DefaultCompression)
+	if err != nil {
+		tb.Fatalf("flate.NewWriter: %v", err)
+	}
+	if _, err := fw.Write(plain); err != nil {
+		tb.Fatalf("flate write: %v", err)
+	}
+	if err := fw.Close(); err != nil {
+		tb.Fatalf("flate close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestZipGrepCachedOffsetsZeroRepeatLocalHeaderReads(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "cached_offsets.zip")
+
+	entries := make([]zipTestEntry, 0, 20)
+	for i := range 20 {
+		entries = append(entries, zipTestEntry{
+			name: fmt.Sprintf("pkg/file_%02d.txt", i),
+			data: fmt.Appendf(nil, "header %02d\nNEEDLE_TOKEN_%02d\nfooter\n", i, i),
+		})
+	}
+	writeTestZip(t, zipPath, entries)
+
+	f, err := os.Open(zipPath)
+	if err != nil {
+		t.Fatalf("open zip file: %v", err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatalf("stat zip file: %v", err)
+	}
+
+	counter := &countingReaderAt{r: f}
+	zr, err := zip.NewReader(counter, info.Size())
+	if err != nil {
+		t.Fatalf("zip.NewReader: %v", err)
+	}
+	za := &cachedZipArchive{
+		abs:    zipPath,
+		reader: zr,
+		file:   f,
+		size:   info.Size(),
+	}
+
+	// Reset counter after central directory parsing so only local-header DataOffset() reads are counted.
+	counter.reads.Store(0)
+
+	re := regexp.MustCompile("NEEDLE_TOKEN_")
+	includeGlob := compileGlob("**/*")
+	ignoreGlobs := compileGlobSet(nil)
+
+	hits1, trunc1, _, _, err := grepZipArchiveWithCache(context.Background(), nil, zr, za, re, includeGlob, ignoreGlobs, 200, false)
+	if err != nil {
+		t.Fatalf("first scan failed: %v", err)
+	}
+	if trunc1 || len(hits1) != 20 {
+		t.Fatalf("first scan: len(hits)=%d truncated=%v, want 20/false", len(hits1), trunc1)
+	}
+	firstScanHeaderReads := counter.reads.Load()
+	if firstScanHeaderReads != 20 {
+		t.Fatalf("expected 20 local-header reads on first scan, got %d", firstScanHeaderReads)
+	}
+	for i, zf := range zr.File {
+		wantOff, err := zf.DataOffset()
+		if err != nil {
+			t.Fatalf("DataOffset(%d): %v", i, err)
+		}
+		if gotOff := za.dataOffsets[i].Load(); gotOff != wantOff {
+			t.Fatalf("cached dataOffsets[%d]=%d, want %d", i, gotOff, wantOff)
+		}
+	}
+
+	// Reset counter; subsequent scans must perform zero additional local-header ReadAt calls.
+	counter.reads.Store(0)
+	for pass := range 3 {
+		hits, trunc, _, _, err := grepZipArchiveWithCache(context.Background(), nil, zr, za, re, includeGlob, ignoreGlobs, 200, false)
+		if err != nil {
+			t.Fatalf("repeat scan %d failed: %v", pass, err)
+		}
+		if trunc || len(hits) != 20 {
+			t.Fatalf("repeat scan %d: len(hits)=%d truncated=%v, want 20/false", pass, len(hits), trunc)
+		}
+		if got := counter.reads.Load(); got != 0 {
+			t.Fatalf("repeat scan %d performed %d local-header reads, want 0", pass, got)
+		}
+	}
+}
+
+func TestReadZipFileForGrepIntoCachedParity(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "parity.zip")
+
+	storePlain := []byte("store line 1\nNEEDLE store\n")
+	deflatePlain := []byte("deflate line 1\nNEEDLE deflate\n" + strings.Repeat("padding ", 64) + "\n")
+	earlyBin := append([]byte{'B', 'I', 'N', 0x00}, bytes.Repeat([]byte("X"), 32*1024)...)
+	oversizedText := bytes.Repeat([]byte("Z"), 512)
+	corruptStorePlain := []byte("corrupt store payload\nNEEDLE corrupt\n")
+	corruptDeflatePlain := []byte("corrupt deflate payload\nNEEDLE corrupt\n")
+	corruptDDPlain := []byte("corrupt data descriptor payload\nNEEDLE dd\n")
+
+	var rawBuf bytes.Buffer
+	zw := zip.NewWriter(&rawBuf)
+
+	// 1. zip.Store without data descriptor (Flags&0x8 == 0)
+	if w, err := zw.CreateRaw(&zip.FileHeader{
+		Name:               "store_nodd.txt",
+		Method:             zip.Store,
+		Flags:              0,
+		CRC32:              crc32.ChecksumIEEE(storePlain),
+		CompressedSize64:   uint64(len(storePlain)),
+		UncompressedSize64: uint64(len(storePlain)),
+	}); err != nil {
+		t.Fatalf("CreateRaw store_nodd: %v", err)
+	} else if _, err := w.Write(storePlain); err != nil {
+		t.Fatalf("write store_nodd: %v", err)
+	}
+
+	// 2. zip.Store with data descriptor (Flags&0x8 != 0)
+	if w, err := zw.CreateHeader(&zip.FileHeader{
+		Name:   "store_dd.txt",
+		Method: zip.Store,
+	}); err != nil {
+		t.Fatalf("CreateHeader store_dd: %v", err)
+	} else if _, err := w.Write(storePlain); err != nil {
+		t.Fatalf("write store_dd: %v", err)
+	}
+
+	// 3. zip.Deflate without data descriptor (Flags&0x8 == 0)
+	deflateComp := rawDeflateBytes(t, deflatePlain)
+	if w, err := zw.CreateRaw(&zip.FileHeader{
+		Name:               "deflate_nodd.txt",
+		Method:             zip.Deflate,
+		Flags:              0,
+		CRC32:              crc32.ChecksumIEEE(deflatePlain),
+		CompressedSize64:   uint64(len(deflateComp)),
+		UncompressedSize64: uint64(len(deflatePlain)),
+	}); err != nil {
+		t.Fatalf("CreateRaw deflate_nodd: %v", err)
+	} else if _, err := w.Write(deflateComp); err != nil {
+		t.Fatalf("write deflate_nodd: %v", err)
+	}
+
+	// 4. zip.Deflate with data descriptor (Flags&0x8 != 0)
+	if w, err := zw.Create("deflate_dd.txt"); err != nil {
+		t.Fatalf("Create deflate_dd: %v", err)
+	} else if _, err := w.Write(deflatePlain); err != nil {
+		t.Fatalf("write deflate_dd: %v", err)
+	}
+
+	// 5. Empty entries (Store no-DD and Deflate DD)
+	if _, err := zw.CreateRaw(&zip.FileHeader{
+		Name:   "empty_store.txt",
+		Method: zip.Store,
+		Flags:  0,
+	}); err != nil {
+		t.Fatalf("CreateRaw empty_store: %v", err)
+	}
+	if _, err := zw.Create("empty_deflate.txt"); err != nil {
+		t.Fatalf("Create empty_deflate: %v", err)
+	}
+
+	// 6. Binary entry (Deflate)
+	if w, err := zw.Create("early_bin.dat"); err != nil {
+		t.Fatalf("Create early_bin: %v", err)
+	} else if _, err := w.Write(earlyBin); err != nil {
+		t.Fatalf("write early_bin: %v", err)
+	}
+
+	// 7. Oversized entry (for maxBytes=256)
+	if w, err := zw.Create("oversized.txt"); err != nil {
+		t.Fatalf("Create oversized: %v", err)
+	} else if _, err := w.Write(oversizedText); err != nil {
+		t.Fatalf("write oversized: %v", err)
+	}
+
+	// 8. Corrupted CRC-32 Store entry (Flags&0x8 == 0)
+	if w, err := zw.CreateRaw(&zip.FileHeader{
+		Name:               "corrupt_store.txt",
+		Method:             zip.Store,
+		Flags:              0,
+		CRC32:              crc32.ChecksumIEEE(corruptStorePlain) ^ 0xffffffff,
+		CompressedSize64:   uint64(len(corruptStorePlain)),
+		UncompressedSize64: uint64(len(corruptStorePlain)),
+	}); err != nil {
+		t.Fatalf("CreateRaw corrupt_store: %v", err)
+	} else if _, err := w.Write(corruptStorePlain); err != nil {
+		t.Fatalf("write corrupt_store: %v", err)
+	}
+
+	// 9. Corrupted CRC-32 Deflate entry (Flags&0x8 == 0)
+	corruptDeflateComp := rawDeflateBytes(t, corruptDeflatePlain)
+	if w, err := zw.CreateRaw(&zip.FileHeader{
+		Name:               "corrupt_deflate.txt",
+		Method:             zip.Deflate,
+		Flags:              0,
+		CRC32:              crc32.ChecksumIEEE(corruptDeflatePlain) ^ 0xffffffff,
+		CompressedSize64:   uint64(len(corruptDeflateComp)),
+		UncompressedSize64: uint64(len(corruptDeflatePlain)),
+	}); err != nil {
+		t.Fatalf("CreateRaw corrupt_deflate: %v", err)
+	} else if _, err := w.Write(corruptDeflateComp); err != nil {
+		t.Fatalf("write corrupt_deflate: %v", err)
+	}
+
+	// 10. Data-descriptor entry whose trailing data descriptor CRC will be corrupted on disk.
+	if w, err := zw.CreateHeader(&zip.FileHeader{
+		Name:   "corrupt_dd.txt",
+		Method: zip.Store,
+	}); err != nil {
+		t.Fatalf("CreateHeader corrupt_dd: %v", err)
+	} else if _, err := w.Write(corruptDDPlain); err != nil {
+		t.Fatalf("write corrupt_dd: %v", err)
+	}
+
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close zip writer: %v", err)
+	}
+
+	// Corrupt the data descriptor CRC for corrupt_dd.txt without touching its payload or CD CRC.
+	zipBytes := rawBuf.Bytes()
+	tmpZR, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	if err != nil {
+		t.Fatalf("inspect zip: %v", err)
+	}
+	for _, zf := range tmpZR.File {
+		if zf.Name == "corrupt_dd.txt" {
+			off, err := zf.DataOffset()
+			if err != nil {
+				t.Fatalf("DataOffset corrupt_dd: %v", err)
+			}
+			ddOff := off + int64(zf.CompressedSize64)
+			// Go's zip.Writer writes 4-byte signature 0x08074b50 followed by 4-byte CRC32.
+			if binary.LittleEndian.Uint32(zipBytes[ddOff:ddOff+4]) == 0x08074b50 {
+				zipBytes[ddOff+4] ^= 0xff
+			} else {
+				zipBytes[ddOff] ^= 0xff
+			}
+		}
+	}
+
+	if err := os.WriteFile(zipPath, zipBytes, 0o600); err != nil {
+		t.Fatalf("write parity.zip: %v", err)
+	}
+
+	cache := newZipArchiveCache(4)
+	defer cache.closeAll()
+	za, err := cache.get(zipPath, false, nil)
+	if err != nil {
+		t.Fatalf("cache.get: %v", err)
+	}
+
+	indexByName := make(map[string]int, len(za.reader.File))
+	for i, zf := range za.reader.File {
+		indexByName[zf.Name] = i
+	}
+
+	cases := []struct {
+		name        string
+		maxBytes    int
+		stopOnNul   bool
+		wantErr     error
+		wantBinary  bool
+		wantExceed  bool
+	}{
+		{name: "store_nodd.txt", maxBytes: defaultZipMaxReadBytes, stopOnNul: true},
+		{name: "store_dd.txt", maxBytes: defaultZipMaxReadBytes, stopOnNul: true},
+		{name: "deflate_nodd.txt", maxBytes: defaultZipMaxReadBytes, stopOnNul: true},
+		{name: "deflate_dd.txt", maxBytes: defaultZipMaxReadBytes, stopOnNul: true},
+		{name: "empty_store.txt", maxBytes: defaultZipMaxReadBytes, stopOnNul: true},
+		{name: "empty_deflate.txt", maxBytes: defaultZipMaxReadBytes, stopOnNul: true},
+		{name: "early_bin.dat", maxBytes: defaultZipMaxReadBytes, stopOnNul: true, wantBinary: true},
+		{name: "early_bin.dat", maxBytes: defaultZipMaxReadBytes, stopOnNul: false},
+		{name: "oversized.txt", maxBytes: 256, stopOnNul: true, wantExceed: true},
+		{name: "corrupt_store.txt", maxBytes: defaultZipMaxReadBytes, stopOnNul: true, wantErr: zip.ErrChecksum},
+		{name: "corrupt_deflate.txt", maxBytes: defaultZipMaxReadBytes, stopOnNul: true, wantErr: zip.ErrChecksum},
+		{name: "corrupt_dd.txt", maxBytes: defaultZipMaxReadBytes, stopOnNul: true, wantErr: zip.ErrChecksum},
+	}
+
+	for _, tc := range cases {
+		label := fmt.Sprintf("%s/stopOnNul=%v/max=%d", tc.name, tc.stopOnNul, tc.maxBytes)
+		t.Run(label, func(t *testing.T) {
+			idx := indexByName[tc.name]
+			zf := za.reader.File[idx]
+
+			wantData, wantRead, wantBin, wantExc, wantErr := readZipFileForGrepInto(zf, nil, tc.maxBytes, tc.stopOnNul)
+			gotData, gotRead, gotBin, gotExc, gotErr := readZipFileForGrepIntoCached(za, idx, zf, nil, tc.maxBytes, tc.stopOnNul)
+
+			if tc.wantErr != nil {
+				if !errors.Is(gotErr, tc.wantErr) {
+					t.Fatalf("direct path err=%v, want %v (f.Open err=%v)", gotErr, tc.wantErr, wantErr)
+				}
+				if !errors.Is(wantErr, tc.wantErr) {
+					t.Fatalf("f.Open err=%v, want %v", wantErr, tc.wantErr)
+				}
+				return
+			}
+			if gotErr != nil || wantErr != nil {
+				t.Fatalf("unexpected err: direct=%v open=%v", gotErr, wantErr)
+			}
+			if gotBin != tc.wantBinary || gotBin != wantBin {
+				t.Fatalf("isBinary: direct=%v open=%v want=%v", gotBin, wantBin, tc.wantBinary)
+			}
+			if gotExc != tc.wantExceed || gotExc != wantExc {
+				t.Fatalf("exceeded: direct=%v open=%v want=%v", gotExc, wantExc, tc.wantExceed)
+			}
+			if gotRead != wantRead {
+				t.Fatalf("bytesRead: direct=%d open=%d", gotRead, wantRead)
+			}
+			if !bytes.Equal(gotData, wantData) {
+				t.Fatalf("data mismatch: direct len=%d open len=%d", len(gotData), len(wantData))
+			}
+		})
+	}
+
+	// Verify grepZipArchiveWithCache skips corrupted entries and matches valid entries identically to grepZipArchive.
+	re := regexp.MustCompile("NEEDLE")
+	wantHits, wantTrunc, wantLarge, wantBin, err := grepZipArchive(context.Background(), nil, za.reader, re, compileGlob("**/*"), compileGlobSet(nil), 200, false)
+	if err != nil {
+		t.Fatalf("grepZipArchive: %v", err)
+	}
+	gotHits, gotTrunc, gotLarge, gotBin, err := grepZipArchiveWithCache(context.Background(), nil, za.reader, za, re, compileGlob("**/*"), compileGlobSet(nil), 200, false)
+	if err != nil {
+		t.Fatalf("grepZipArchiveWithCache: %v", err)
+	}
+	if gotTrunc != wantTrunc || gotLarge != wantLarge || gotBin != wantBin || len(gotHits) != len(wantHits) {
+		t.Fatalf("summary mismatch: got=(hits=%d trunc=%v large=%d bin=%d) want=(hits=%d trunc=%v large=%d bin=%d)",
+			len(gotHits), gotTrunc, gotLarge, gotBin, len(wantHits), wantTrunc, wantLarge, wantBin)
+	}
+	for i := range wantHits {
+		if gotHits[i] != wantHits[i] {
+			t.Fatalf("hit[%d]=%+v, want %+v", i, gotHits[i], wantHits[i])
+		}
+	}
+}
+
+func TestZipGrepCachedOffsetsInvalidationAndConcurrency(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "concurrent.zip")
+
+	var v1Entries []zipTestEntry
+	for i := range 32 {
+		v1Entries = append(v1Entries, zipTestEntry{
+			name: fmt.Sprintf("src/f_%02d.txt", i),
+			data: fmt.Appendf(nil, "version 1\nTOKEN_V1_%02d\n", i),
+		})
+	}
+	writeTestZip(t, zipPath, v1Entries)
+
+	cache := newZipArchiveCache(4)
+	defer cache.closeAll()
+
+	za1, err := cache.get(zipPath, false, nil)
+	if err != nil {
+		t.Fatalf("cache.get v1: %v", err)
+	}
+
+	// Hammer the same cachedZipArchive concurrently from multiple goroutines to test
+	// race-free lazy offset initialization and reader pooling.
+	reV1 := regexp.MustCompile("TOKEN_V1_")
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 4 {
+				hits, trunc, _, _, err := grepZipArchiveWithCache(context.Background(), nil, za1.reader, za1, reV1, compileGlob("**/*"), compileGlobSet(nil), 200, false)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if trunc || len(hits) != 32 {
+					errCh <- fmt.Errorf("got len(hits)=%d trunc=%v, want 32/false", len(hits), trunc)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent scan error: %v", err)
+	}
+
+	// Overwrite archive with different layout/offsets and invalidate cache; verify fresh offsets are used.
+	var v2Entries []zipTestEntry
+	v2Entries = append(v2Entries, zipTestEntry{
+		name: "prefix_padding.txt",
+		data: bytes.Repeat([]byte("P"), 4096),
+	})
+	for i := range 10 {
+		v2Entries = append(v2Entries, zipTestEntry{
+			name: fmt.Sprintf("src/f_%02d.txt", i),
+			data: fmt.Appendf(nil, "version 2\nTOKEN_V2_%02d\n", i),
+		})
+	}
+	writeTestZip(t, zipPath, v2Entries)
+	cache.invalidatePath(zipPath)
+
+	za2, err := cache.get(zipPath, false, nil)
+	if err != nil {
+		t.Fatalf("cache.get v2: %v", err)
+	}
+	if za2 == za1 {
+		t.Fatalf("expected new cachedZipArchive after invalidation")
+	}
+
+	reV2 := regexp.MustCompile("TOKEN_V2_")
+	hits, trunc, _, _, err := grepZipArchiveWithCache(context.Background(), nil, za2.reader, za2, reV2, compileGlob("**/*"), compileGlobSet(nil), 200, false)
+	if err != nil {
+		t.Fatalf("scan v2: %v", err)
+	}
+	if trunc || len(hits) != 10 {
+		t.Fatalf("v2 scan: len(hits)=%d trunc=%v, want 10/false", len(hits), trunc)
 	}
 }
