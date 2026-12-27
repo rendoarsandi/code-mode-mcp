@@ -2560,3 +2560,279 @@ func TestArrayFromAndProtoLegitimateSemanticsAndRecovery(t *testing.T) {
 	}
 }
 
+
+func TestBuiltinAllocLimitsApplyReflectAndStringConstructors(t *testing.T) {
+	dir := t.TempDir()
+	limitStr := fmt.Sprintf("%d", defaultMaxJSAllocBytes)
+
+	oversizedCases := []struct {
+		name        string
+		code        string
+		timeoutMs   int
+		wantBuiltin string
+	}{
+		{
+			name:        "Function.prototype.apply_array_like",
+			code:        `(function(){ return arguments.length; }).apply(null, {length: 3000000})`,
+			timeoutMs:   500,
+			wantBuiltin: "Function.prototype.apply",
+		},
+		{
+			name:        "Reflect.apply_array_like",
+			code:        `Reflect.apply(function(){ return arguments.length; }, null, {length: 2500000})`,
+			timeoutMs:   500,
+			wantBuiltin: "Reflect.apply",
+		},
+		{
+			name:        "Reflect.construct_array_like",
+			code:        `Reflect.construct(function(){ this.n = arguments.length; }, {length: 2500000}).n`,
+			timeoutMs:   500,
+			wantBuiltin: "Reflect.construct",
+		},
+		{
+			name:        "String.fromCharCode.apply_typed_array",
+			code:        `String.fromCharCode.apply(null, new Uint8Array(5000000)).length`,
+			timeoutMs:   500,
+			wantBuiltin: "Function.prototype.apply",
+		},
+		{
+			name:        "String.fromCodePoint.apply_typed_array",
+			code:        `String.fromCodePoint.apply(null, new Uint16Array(2500000).fill(0x20AC)).length`,
+			timeoutMs:   500,
+			wantBuiltin: "Function.prototype.apply",
+		},
+		{
+			name:        "Array.of.apply_array_like",
+			code:        `Array.of.apply(Array, {length: 2500000}).length`,
+			timeoutMs:   500,
+			wantBuiltin: "Function.prototype.apply",
+		},
+		{
+			name:        "Reflect.apply_typed_array",
+			code:        `Reflect.apply(function(){ return arguments.length; }, null, new Uint8Array(200000))`,
+			timeoutMs:   500,
+			wantBuiltin: "Reflect.apply",
+		},
+		{
+			name:        "Reflect.construct_typed_array",
+			code:        `Reflect.construct(function(){ this.n = arguments.length; }, new Uint8Array(200000)).n`,
+			timeoutMs:   500,
+			wantBuiltin: "Reflect.construct",
+		},
+		{
+			name:        "apply_shadowed_length_on_typed_array",
+			code:        `const ta = new Uint8Array(1); Object.defineProperty(ta, "length", { value: 3000000 }); (function(){ return arguments.length; }).apply(null, ta)`,
+			timeoutMs:   500,
+			wantBuiltin: "Function.prototype.apply",
+		},
+		{
+			name:        "apply_infinity_length",
+			code:        `(function(){ return arguments.length; }).apply(null, {length: Infinity})`,
+			timeoutMs:   500,
+			wantBuiltin: "Function.prototype.apply",
+		},
+	}
+
+	for _, readOnly := range []bool{true, false} {
+		mode := "code_exec"
+		if readOnly {
+			mode = "code_read"
+		}
+		for _, tc := range oversizedCases {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				start := time.Now()
+				res := runCodeExec(ExecRequest{
+					Cwd:       dir,
+					ReadOnly:  readOnly,
+					TimeoutMs: tc.timeoutMs,
+					Code:      tc.code,
+				})
+				elapsed := time.Since(start)
+				if res.Error == "" {
+					t.Fatalf("expected RangeError for %s, got result: %#v", tc.name, res.Result)
+				}
+				if !strings.Contains(res.Error, "RangeError") {
+					t.Fatalf("expected RangeError for %s, got: %s", tc.name, res.Error)
+				}
+				if !strings.Contains(res.Error, tc.wantBuiltin) {
+					t.Fatalf("expected builtin %q in error for %s, got: %s", tc.wantBuiltin, tc.name, res.Error)
+				}
+				if !strings.Contains(res.Error, limitStr) {
+					t.Fatalf("expected limit %q in error for %s, got: %s", limitStr, tc.name, res.Error)
+				}
+				if elapsed > time.Duration(tc.timeoutMs)*time.Millisecond {
+					t.Fatalf("%s overran timeoutMs (%dms): took %v", tc.name, tc.timeoutMs, elapsed)
+				}
+			})
+		}
+
+		t.Run(mode+"/legitimate_semantics_and_edge_cases", func(t *testing.T) {
+			res := runCodeExec(ExecRequest{
+				Cwd:       dir,
+				ReadOnly:  readOnly,
+				TimeoutMs: 2000,
+				Code: `
+					function assert(cond, msg) {
+						if (!cond) throw new Error("assertion failed: " + msg);
+					}
+					function assertThrows(fn, errType, msg) {
+						let threw = false;
+						try { fn(); } catch (e) {
+							threw = true;
+							if (errType && !(e instanceof errType)) {
+								throw new Error("wrong error type for " + msg + ": " + e);
+							}
+						}
+						if (!threw) throw new Error("expected throw: " + msg);
+					}
+
+					// Function.prototype.apply: omitted, null, undefined, array, array-like, TypedArray
+					function sum(a, b) { return (this ? this.base : 0) + (a || 0) + (b || 0); }
+					assert(sum.apply({ base: 10 }) === 10, "apply omitted argArray");
+					assert(sum.apply({ base: 10 }, null) === 10, "apply null argArray");
+					assert(sum.apply({ base: 10 }, undefined) === 10, "apply undefined argArray");
+					assert(sum.apply({ base: 10 }, [3, 4]) === 17, "apply array");
+					assert(sum.apply({ base: 10 }, { length: 2, 0: 5, 1: 6 }) === 21, "apply array-like");
+					assert(sum.apply({ base: 10 }, new Uint8Array([7, 8])) === 25, "apply TypedArray");
+					assert(sum.apply({ base: 10 }, { length: NaN }) === 10, "apply NaN length");
+					assert(sum.apply({ base: 10 }, { length: -5 }) === 10, "apply negative length");
+
+					// Primitives and non-callable this must throw TypeError
+					assertThrows(() => sum.apply(null, 123), TypeError, "apply number argArray");
+					assertThrows(() => sum.apply(null, "abc"), TypeError, "apply string argArray");
+					assertThrows(() => Function.prototype.apply.call({}, null, { length: 3000000 }), TypeError, "apply non-callable this");
+assertThrows(() => Function.prototype.apply.call({}, null, { length: 200000000 }), TypeError, "apply non-callable this huge length");
+assertThrows(() => Function.prototype.apply.call({}, null, new Uint8Array(2000000)), TypeError, "apply non-callable this typed array");
+
+					// Malicious TOCTOU length getter must be read only once
+					let applyReads = 0;
+					const applyArg = { 0: 9, get length() { return ++applyReads === 1 ? 1 : 3000000; } };
+					assert(sum.apply({ base: 1 }, applyArg) === 10 && applyReads === 1, "apply TOCTOU single length read");
+
+					// Reflect.apply
+					assert(Reflect.apply(sum, { base: 20 }, [1, 2]) === 23, "Reflect.apply normal");
+					let raReads = 0;
+					const raArg = { 0: 4, get length() { return ++raReads === 1 ? 1 : 3000000; } };
+					assert(Reflect.apply(sum, { base: 20 }, raArg) === 24 && raReads === 1, "Reflect.apply TOCTOU single length read");
+					assertThrows(() => Reflect.apply({}, null, []), TypeError, "Reflect.apply non-callable target");
+					assertThrows(() => Reflect.apply(sum, null, null), TypeError, "Reflect.apply null argList");
+					assertThrows(() => Reflect.apply(sum, null, undefined), TypeError, "Reflect.apply undefined argList");
+					assertThrows(() => Reflect.apply(sum, null, 42), TypeError, "Reflect.apply primitive argList");
+
+					// Reflect.construct with and without newTarget
+					function Base(x, y) {
+						this.total = x + y;
+						this.nt = new.target;
+					}
+					function Sub() {}
+					const c1 = Reflect.construct(Base, [3, 5]);
+					assert(c1 instanceof Base && c1.total === 8 && c1.nt === Base, "Reflect.construct 2 args");
+					const c2 = Reflect.construct(Base, [4, 6], Sub);
+					assert(c2 instanceof Sub && !(c2 instanceof Base) && c2.total === 10 && c2.nt === Sub, "Reflect.construct newTarget");
+
+					let rcReads = 0;
+					const rcArg = { 0: 7, 1: 8, get length() { return ++rcReads === 1 ? 2 : 3000000; } };
+					const c3 = Reflect.construct(Base, rcArg, Sub);
+					assert(c3 instanceof Sub && c3.total === 15 && rcReads === 1, "Reflect.construct TOCTOU single length read");
+
+					assertThrows(() => Reflect.construct({}, []), TypeError, "Reflect.construct non-ctor target");
+					assertThrows(() => Reflect.construct(Base, [], undefined), TypeError, "Reflect.construct undefined newTarget");
+					assertThrows(() => Reflect.construct(Base, [], {}), TypeError, "Reflect.construct non-ctor newTarget");
+					assertThrows(() => Reflect.construct(Base, null), TypeError, "Reflect.construct null argList");
+
+					// Internal constructWithTarget for ArrayBuffer / TypedArray subclasses still works
+					class SubBuf extends ArrayBuffer {}
+					const sb = new SubBuf(16);
+					assert(sb instanceof SubBuf && sb instanceof ArrayBuffer && sb.byteLength === 16, "SubBuf subclass");
+					class SubU8 extends Uint8Array {}
+					const su = new SubU8([1, 2, 3]);
+					assert(su instanceof SubU8 && su instanceof Uint8Array && su.length === 3 && su[2] === 3, "SubU8 subclass");
+
+					// String.fromCharCode and String.fromCodePoint valid usage
+					assert(String.fromCharCode() === "", "fromCharCode empty");
+					assert(String.fromCharCode(65, 66, 0x20AC) === "AB€", "fromCharCode BMP");
+					assert(String.fromCodePoint() === "", "fromCodePoint empty");
+					assert(String.fromCodePoint(65, 0x20AC, 0x1F600) === "A€😀", "fromCodePoint emoji");
+					assertThrows(() => String.fromCodePoint(-1), RangeError, "fromCodePoint negative");
+					assertThrows(() => String.fromCodePoint(0x110000), RangeError, "fromCodePoint out of range");
+
+					true;
+				`,
+			})
+			if res.Error != "" || res.Result != true {
+				t.Fatalf("legitimate apply/Reflect/String checks failed (mode=%s): err=%q res=%#v", mode, res.Error, res.Result)
+			}
+		})
+	}
+}
+
+func TestStringStaticConstructorsExactByteCap(t *testing.T) {
+	vm := goja.New()
+	installBuiltinAllocLimits(vm, 64, nil)
+
+	val, err := vm.RunString(`
+		function assert(cond, msg) {
+			if (!cond) throw new Error("assertion failed: " + msg);
+		}
+		function assertRangeErr(fn, wantSubstr, msg) {
+			let err = null;
+			try { fn(); } catch (e) { err = e; }
+			if (!(err instanceof RangeError)) {
+				throw new Error("expected RangeError for " + msg + ", got: " + err);
+			}
+			if (wantSubstr && !String(err).includes(wantSubstr)) {
+				throw new Error("expected " + wantSubstr + " in error for " + msg + ", got: " + err);
+			}
+		}
+
+		// Build direct call arguments (not via .apply, which has maxApplyArgs(64) = 4).
+		function callDirect(fnName, count, codeVal) {
+			let args = "";
+			for (let i = 0; i < count; i++) {
+				if (i > 0) args += ",";
+				args += String(codeVal);
+			}
+			return eval(fnName + "(" + args + ")");
+		}
+
+		// String.fromCharCode: 64 ASCII bytes fits, 65 exceeds
+		assert(callDirect("String.fromCharCode", 64, 65).length === 64, "fromCharCode 64 ASCII");
+		assertRangeErr(() => callDirect("String.fromCharCode", 65, 65), "String.fromCharCode", "fromCharCode 65 ASCII");
+
+		// String.fromCharCode: 32 Latin-1 chars (64 bytes UTF-8 & UTF-16) fits, 33 exceeds
+		assert(callDirect("String.fromCharCode", 32, 0xE9).length === 32, "fromCharCode 32 Latin-1");
+		assertRangeErr(() => callDirect("String.fromCharCode", 33, 0xE9), "String.fromCharCode", "fromCharCode 33 Latin-1");
+
+		// String.fromCharCode: 21 Euro signs (63 bytes UTF-8) fits, 22 (66 bytes UTF-8) exceeds
+		assert(callDirect("String.fromCharCode", 21, 0x20AC).length === 21, "fromCharCode 21 Euro");
+		assertRangeErr(() => callDirect("String.fromCharCode", 22, 0x20AC), "String.fromCharCode", "fromCharCode 22 Euro");
+
+		// Side-effecting valueOf near threshold must be invoked only once per arg
+		let calls = 0;
+		const mk = () => ({ valueOf() { calls++; return 65; } });
+		const objs = [];
+		for (let i = 0; i < 30; i++) objs.push(mk());
+		const s = String.fromCharCode(
+			objs[0], objs[1], objs[2], objs[3], objs[4], objs[5], objs[6], objs[7], objs[8], objs[9],
+			objs[10], objs[11], objs[12], objs[13], objs[14], objs[15], objs[16], objs[17], objs[18], objs[19],
+			objs[20], objs[21], objs[22], objs[23], objs[24], objs[25], objs[26], objs[27], objs[28], objs[29]
+		);
+		assert(s.length === 30 && calls === 30, "fromCharCode valueOf called once per arg");
+
+		// String.fromCodePoint: 64 ASCII fits, 65 exceeds
+		assert(callDirect("String.fromCodePoint", 64, 65).length === 64, "fromCodePoint 64 ASCII");
+		assertRangeErr(() => callDirect("String.fromCodePoint", 65, 65), "String.fromCodePoint", "fromCodePoint 65 ASCII");
+
+		// String.fromCodePoint: 16 emoji (64 bytes UTF-8 & UTF-16) fits, 17 exceeds
+		assert(callDirect("String.fromCodePoint", 16, 0x1F600).length === 32, "fromCodePoint 16 emoji");
+		assertRangeErr(() => callDirect("String.fromCodePoint", 17, 0x1F600), "String.fromCodePoint", "fromCodePoint 17 emoji");
+
+		// Invalid code point near threshold still throws RangeError
+		assertRangeErr(() => callDirect("String.fromCodePoint", 20, -1), "Invalid code point", "fromCodePoint invalid");
+
+		true;
+	`)
+	if err != nil || val.Export() != true {
+		t.Fatalf("String static constructor boundary test failed: err=%v val=%v", err, val)
+	}
+}

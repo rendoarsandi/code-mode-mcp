@@ -24,6 +24,12 @@ import (
 // and TypedArray constructors) to 16 MiB, well below the 64 MiB execLedger read quota.
 const defaultMaxJSAllocBytes int64 = 16 * 1024 * 1024
 
+// maxJSApplyArgs caps the argument list length accepted by Function.prototype.apply,
+// Reflect.apply, and Reflect.construct so []goja.Value expansion stays well within
+// defaultMaxJSAllocBytes and completes in milliseconds (matching V8/SpiderMonkey
+// practical call-frame limits).
+const maxJSApplyArgs int64 = 131072
+
 // maxFlatRecursionDepth caps recursive nesting depth in Array.prototype.flat so
 // cyclic arrays (e.g. a = []; a.push(a); a.flat(Infinity)) fail cleanly with
 // RangeError instead of exhausting the Go call stack.
@@ -54,6 +60,10 @@ func maxJSElems(maxBytes int64) int64 {
 		return 1
 	}
 	return elems
+}
+
+func maxApplyArgs(maxBytes int64) int64 {
+	return min(maxJSElems(maxBytes), maxJSApplyArgs)
 }
 
 type typedArraySpec struct {
@@ -195,6 +205,7 @@ func installBuiltinAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegEx
 	taMeta := captureTypedArrayMeta(vm)
 
 	wrapStringProtoAllocBuiltins(vm, rangeErrorCtor, maxBytes, budget)
+	wrapStringStaticConstructors(vm, rangeErrorCtor, maxBytes, budget)
 	wrapArrayProtoJoin(vm, rangeErrorCtor, maxBytes, budget)
 	wrapArrayFrom(vm, rangeErrorCtor, taMeta, maxBytes, budget)
 	wrapArrayProtoAllocBuiltins(vm, rangeErrorCtor, maxBytes, budget)
@@ -206,6 +217,7 @@ func installBuiltinAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegEx
 	for _, spec := range standardTypedArrays {
 		wrapTypedArrayCtor(vm, rangeErrorCtor, reflectConstruct, taMeta, spec.name, spec.elemSize, maxBytes, budget)
 	}
+	wrapApplyAndReflectBuiltins(vm, rangeErrorCtor, reflectConstruct, taMeta, maxBytes, budget)
 }
 
 func throwAllocRangeError(vm *goja.Runtime, rangeErrorCtor goja.Value, builtin string, maxBytes int64) {
@@ -2156,7 +2168,7 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 			if l-to < count {
 				count = l - to
 			}
-			if l > maxElems || count > maxElems {
+			if count > maxElems {
 				throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.copyWithin", maxBytes)
 			}
 			if count <= 0 {
@@ -3408,6 +3420,299 @@ func wrapGlobalURIEncodeBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 			strVal := jsToStringValueChecked(vm, call.Argument(0))
 			checkEscapeEncodedAllocLimit(vm, rangeErrorCtor, strVal.String(), maxBytes, budget)
 			res, err := origEscape(goja.Undefined(), strVal)
+			if err != nil {
+				rethrowGojaErr(vm, err)
+			}
+			return res
+		}))
+	}
+}
+
+func createBoundedArgList(
+	vm *goja.Runtime,
+	rangeErrorCtor goja.Value,
+	taMeta *typedArrayRuntimeMeta,
+	builtin string,
+	argObj *goja.Object,
+	maxArgs, maxBytes int64,
+	budget *vmRegExpBudget,
+) []goja.Value {
+	if taLen, isTA := taMeta.nativeTypedArrayLength(argObj); isTA && taLen > maxArgs {
+		throwAllocRangeError(vm, rangeErrorCtor, builtin, maxBytes)
+	}
+
+	// Read length once to prevent TOCTOU from mutating getters.
+	length := toJSLength(argObj.Get("length"))
+	budget.checkDeadline(vm)
+	if length > maxArgs {
+		throwAllocRangeError(vm, rangeErrorCtor, builtin, maxBytes)
+	}
+	if length == 0 {
+		return nil
+	}
+
+	args := make([]goja.Value, int(length))
+	for i := int64(0); i < length; i++ {
+		if i&4095 == 0 {
+			budget.checkDeadline(vm)
+		}
+		v := argObj.Get(intKey(i))
+		if v == nil {
+			v = goja.Undefined()
+		}
+		args[i] = v
+	}
+	return args
+}
+
+func wrapApplyAndReflectBuiltins(
+	vm *goja.Runtime,
+	rangeErrorCtor goja.Value,
+	origReflectConstruct goja.Callable,
+	taMeta *typedArrayRuntimeMeta,
+	maxBytes int64,
+	budget *vmRegExpBudget,
+) {
+	maxArgs := maxApplyArgs(maxBytes)
+
+	if fnCtor := vm.Get("Function"); fnCtor != nil && !goja.IsUndefined(fnCtor) {
+		if fnProtoVal := fnCtor.ToObject(vm).Get("prototype"); fnProtoVal != nil && !goja.IsUndefined(fnProtoVal) {
+			fnProto := fnProtoVal.ToObject(vm)
+			if origApply, ok := goja.AssertFunction(fnProto.Get("apply")); ok {
+				defineHardenedProp(fnProto, "apply", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+					fn, isCallable := goja.AssertFunction(call.This)
+					if !isCallable {
+						panic(vm.NewTypeError("Function.prototype.apply was called on non-callable receiver"))
+					}
+					if len(call.Arguments) < 2 || isJSNullish(call.Arguments[1]) {
+						res, err := origApply(call.This, call.Arguments...)
+						if err != nil {
+							rethrowGojaErr(vm, err)
+						}
+						return res
+					}
+					argObj, isObj := call.Arguments[1].(*goja.Object)
+					if !isObj {
+						res, err := origApply(call.This, call.Arguments...)
+						if err != nil {
+							rethrowGojaErr(vm, err)
+						}
+						return res
+					}
+					args := createBoundedArgList(vm, rangeErrorCtor, taMeta, "Function.prototype.apply", argObj, maxArgs, maxBytes, budget)
+					res, err := fn(call.Argument(0), args...)
+					if err != nil {
+						rethrowGojaErr(vm, err)
+					}
+					return res
+				}))
+			}
+		}
+	}
+
+	reflectVal := vm.Get("Reflect")
+	if reflectVal == nil || goja.IsUndefined(reflectVal) {
+		return
+	}
+	reflectObj := reflectVal.ToObject(vm)
+
+	if origReflectApply, ok := goja.AssertFunction(reflectObj.Get("apply")); ok {
+		defineHardenedProp(reflectObj, "apply", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			targetFn, isCallable := goja.AssertFunction(call.Argument(0))
+			if !isCallable || len(call.Arguments) < 3 {
+				res, err := origReflectApply(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			argObj, isObj := call.Arguments[2].(*goja.Object)
+			if !isObj {
+				res, err := origReflectApply(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			args := createBoundedArgList(vm, rangeErrorCtor, taMeta, "Reflect.apply", argObj, maxArgs, maxBytes, budget)
+			res, err := targetFn(call.Argument(1), args...)
+			if err != nil {
+				rethrowGojaErr(vm, err)
+			}
+			return res
+		}))
+	}
+
+	if origReflectConstruct != nil {
+		defineHardenedProp(reflectObj, "construct", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if _, isCtor := goja.AssertConstructor(call.Argument(0)); !isCtor {
+				res, err := origReflectConstruct(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			hasNewTarget := len(call.Arguments) >= 3
+			if hasNewTarget {
+				if _, isNewTargetCtor := goja.AssertConstructor(call.Arguments[2]); !isNewTargetCtor {
+					res, err := origReflectConstruct(call.This, call.Arguments...)
+					if err != nil {
+						rethrowGojaErr(vm, err)
+					}
+					return res
+				}
+			}
+			if len(call.Arguments) < 2 {
+				res, err := origReflectConstruct(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			argObj, isObj := call.Arguments[1].(*goja.Object)
+			if !isObj {
+				res, err := origReflectConstruct(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			args := createBoundedArgList(vm, rangeErrorCtor, taMeta, "Reflect.construct", argObj, maxArgs, maxBytes, budget)
+			if !hasNewTarget {
+				obj, err := vm.New(call.Arguments[0], args...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return obj
+			}
+			anyArgs := make([]any, len(args))
+			for i, a := range args {
+				anyArgs[i] = a
+			}
+			res, err := origReflectConstruct(goja.Undefined(), call.Arguments[0], vm.NewArray(anyArgs...), call.Arguments[2])
+			if err != nil {
+				rethrowGojaErr(vm, err)
+			}
+			return res
+		}))
+	}
+}
+
+func wrapStringStaticConstructors(vm *goja.Runtime, rangeErrorCtor goja.Value, maxBytes int64, budget *vmRegExpBudget) {
+	strVal := vm.Get("String")
+	if strVal == nil || goja.IsUndefined(strVal) {
+		return
+	}
+	strCtor := strVal.ToObject(vm)
+
+	if origFromCharCode, ok := goja.AssertFunction(strCtor.Get("fromCharCode")); ok {
+		defineHardenedProp(strCtor, "fromCharCode", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			n := int64(len(call.Arguments))
+			if n > maxBytes {
+				throwAllocRangeError(vm, rangeErrorCtor, "String.fromCharCode", maxBytes)
+			}
+			if n <= maxBytes/3 {
+				res, err := origFromCharCode(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+
+			coerced := make([]goja.Value, len(call.Arguments))
+			var totalUTF8 int64
+			var prevHighSurrogate bool
+			for i, arg := range call.Arguments {
+				if i&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				u := uint16(toJSUint32(arg))
+				if u >= 0x80 && n*2 > maxBytes {
+					throwAllocRangeError(vm, rangeErrorCtor, "String.fromCharCode", maxBytes)
+				}
+				switch {
+				case u < 0x80:
+					totalUTF8++
+					prevHighSurrogate = false
+				case u < 0x800:
+					totalUTF8 += 2
+					prevHighSurrogate = false
+				case prevHighSurrogate && u >= 0xDC00 && u <= 0xDFFF:
+					// Valid surrogate pair encodes to 4 UTF-8 bytes total (3 already counted for high surrogate).
+					totalUTF8++
+					prevHighSurrogate = false
+				default:
+					totalUTF8 += 3
+					prevHighSurrogate = u >= 0xD800 && u <= 0xDBFF
+				}
+				if totalUTF8 > maxBytes {
+					throwAllocRangeError(vm, rangeErrorCtor, "String.fromCharCode", maxBytes)
+				}
+				coerced[i] = vm.ToValue(int64(u))
+			}
+			res, err := origFromCharCode(call.This, coerced...)
+			if err != nil {
+				rethrowGojaErr(vm, err)
+			}
+			return res
+		}))
+	}
+
+	if origFromCodePoint, ok := goja.AssertFunction(strCtor.Get("fromCodePoint")); ok {
+		defineHardenedProp(strCtor, "fromCodePoint", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			n := int64(len(call.Arguments))
+			if n > maxBytes {
+				throwAllocRangeError(vm, rangeErrorCtor, "String.fromCodePoint", maxBytes)
+			}
+			if n <= maxBytes/4 {
+				res, err := origFromCodePoint(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+
+			coerced := make([]goja.Value, len(call.Arguments))
+			var totalUTF8 int64
+			var totalUTF16 int64
+			var nonASCII bool
+			for i, arg := range call.Arguments {
+				if i&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				f := arg.ToFloat()
+				if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > 0x10FFFF || math.Trunc(f) != f {
+					res, err := origFromCodePoint(call.This, vm.ToValue(f))
+					if err != nil {
+						rethrowGojaErr(vm, err)
+					}
+					return res
+				}
+				cp := rune(f)
+				switch {
+				case cp < 0x80:
+					totalUTF8++
+					totalUTF16++
+				case cp < 0x800:
+					nonASCII = true
+					totalUTF8 += 2
+					totalUTF16++
+				case cp <= 0xFFFF:
+					nonASCII = true
+					totalUTF8 += 3
+					totalUTF16++
+				default:
+					nonASCII = true
+					totalUTF8 += 4
+					totalUTF16 += 2
+				}
+				rem := n - int64(i) - 1
+				if totalUTF8 > maxBytes || (nonASCII && (totalUTF16+rem)*2 > maxBytes) {
+					throwAllocRangeError(vm, rangeErrorCtor, "String.fromCodePoint", maxBytes)
+				}
+				coerced[i] = vm.ToValue(int64(cp))
+			}
+			res, err := origFromCodePoint(call.This, coerced...)
 			if err != nil {
 				rethrowGojaErr(vm, err)
 			}
