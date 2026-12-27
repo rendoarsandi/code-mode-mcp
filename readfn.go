@@ -283,7 +283,10 @@ func extractFunctionAtBytes(rel string, data []byte, lineNum, maxLines int) read
 	if lineNum < 1 || lineNum > lineCount {
 		return readFnResult{Found: false, File: rel}
 	}
-	syms := extractSymbolsFromBytesInto(rel, data, nil)
+	symPtr := getSymbolScratch()
+	defer putSymbolScratch(symPtr)
+	syms := extractSymbolsFromBytesInto(rel, data, *symPtr)
+	*symPtr = syms
 	bestIdx := -1
 	bestSpan := lineCount + 1
 	for i, sym := range syms {
@@ -526,7 +529,10 @@ func extractFunction(rel, text, symbol string, maxLines int) readFnResult {
 // extractFunctionBytes is the byte-slice variant of extractFunction.
 func extractFunctionBytes(rel string, data []byte, symbol string, maxLines int) readFnResult {
 	lineCount := bytes.Count(data, []byte{'\n'}) + 1
-	syms := extractSymbolsFromBytesInto(rel, data, nil)
+	symPtr := getSymbolScratch()
+	defer putSymbolScratch(symPtr)
+	syms := extractSymbolsFromBytesInto(rel, data, *symPtr)
+	*symPtr = syms
 	return extractFunctionWithSymbolsBytes(rel, data, lineCount, syms, symbol, maxLines)
 }
 
@@ -538,7 +544,10 @@ func extractFunctionsBatch(rel, text string, symbols []string, maxLines int) []r
 // extractFunctionsBatchBytes is the byte-slice variant of extractFunctionsBatch.
 func extractFunctionsBatchBytes(rel string, data []byte, symbols []string, maxLines int) []readFnResult {
 	lineCount := bytes.Count(data, []byte{'\n'}) + 1
-	syms := extractSymbolsFromBytesInto(rel, data, nil)
+	symPtr := getSymbolScratch()
+	defer putSymbolScratch(symPtr)
+	syms := extractSymbolsFromBytesInto(rel, data, *symPtr)
+	*symPtr = syms
 	out := make([]readFnResult, len(symbols))
 	for i, sym := range symbols {
 		trimmed := strings.TrimSpace(sym)

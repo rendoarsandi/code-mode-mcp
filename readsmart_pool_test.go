@@ -265,4 +265,106 @@ func TestReadSmartPoolStagedErrorAndCancelSafety(t *testing.T) {
 		}
 		pooledEntry.release() // second release must be a safe no-op
 	})
+
+	t.Run("pooled_symbols_release_disk_staged_and_idempotent", func(t *testing.T) {
+		sb := newSB(context.Background())
+		opts := normalizeReadSmartOptions(readSmartOptions{Symbols: true, MaxBytes: 1600})
+
+		// Disk entry with pooled symbols: release returns both pooledSyms and pooledBuf and clears fields.
+		diskAbs := filepath.Join(dir, "disk_00.go")
+		diskEntry, err := sb.readSmartEntry(diskAbs, "disk_00.go", opts, 400)
+		if err != nil {
+			t.Fatalf("readSmartEntry(disk_00.go) failed: %v", err)
+		}
+		diskEntry = prepareSmartEntryWithSymbols(diskEntry, opts, 400)
+		if diskEntry.pooledBuf == nil {
+			t.Fatalf("expected disk entry to have pooledBuf")
+		}
+		if diskEntry.pooledSyms == nil || !diskEntry.SymbolsReady || len(diskEntry.Symbols) == 0 {
+			t.Fatalf("expected disk entry to have pooledSyms and extracted symbols, got ready=%v len=%d", diskEntry.SymbolsReady, len(diskEntry.Symbols))
+		}
+		if diskEntry.LineCount <= 0 {
+			t.Fatalf("expected prepareSmartEntryWithSymbols to cache LineCount, got %d", diskEntry.LineCount)
+		}
+		diskSymPtr := diskEntry.pooledSyms
+		diskEntry.release()
+		if diskEntry.pooledSyms != nil || diskEntry.Symbols != nil || diskEntry.SymbolsReady || diskEntry.pooledBuf != nil || diskEntry.Data != nil {
+			t.Fatalf("release() on disk entry did not clear pooled fields")
+		}
+		if len(*diskSymPtr) != 0 {
+			t.Fatalf("expected putSymbolScratch to reset pooled slice length to 0, got %d", len(*diskSymPtr))
+		}
+		// Double release must be an idempotent no-op.
+		diskEntry.release()
+
+		// Staged entry with pooled symbols: release returns pooledSyms independently of nil pooledBuf and keeps staged data intact.
+		stagedEntry, err := sb.readSmartEntry(stagedLargeAbs, "staged_large.go", opts, 400)
+		if err != nil {
+			t.Fatalf("readSmartEntry(staged_large.go) failed: %v", err)
+		}
+		stagedEntry = prepareSmartEntryWithSymbols(stagedEntry, opts, 400)
+		if stagedEntry.pooledBuf != nil {
+			t.Fatalf("staged entry unexpectedly attached pooledBuf")
+		}
+		if stagedEntry.pooledSyms == nil || !stagedEntry.SymbolsReady || len(stagedEntry.Symbols) == 0 {
+			t.Fatalf("expected staged entry to have pooledSyms and extracted symbols, got ready=%v len=%d", stagedEntry.SymbolsReady, len(stagedEntry.Symbols))
+		}
+		stagedSymPtr := stagedEntry.pooledSyms
+		stagedEntry.release()
+		if stagedEntry.pooledSyms != nil || stagedEntry.Symbols != nil || stagedEntry.SymbolsReady {
+			t.Fatalf("release() on staged entry did not clear pooledSyms/Symbols/SymbolsReady")
+		}
+		if len(*stagedSymPtr) != 0 {
+			t.Fatalf("expected putSymbolScratch to reset staged pooled slice length to 0, got %d", len(*stagedSymPtr))
+		}
+		if !bytes.Equal(stagedEntry.Data, stagedLargeCopy) || !bytes.Equal(stagedLargeContent, stagedLargeCopy) {
+			t.Fatalf("release() mutated staged buffer")
+		}
+		// Double release on staged entry must be an idempotent no-op.
+		stagedEntry.release()
+		if !bytes.Equal(stagedEntry.Data, stagedLargeCopy) || !bytes.Equal(stagedLargeContent, stagedLargeCopy) {
+			t.Fatalf("second release() mutated staged buffer")
+		}
+	})
+}
+
+func TestAppendNumberedLinesFromBytesParity(t *testing.T) {
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{name: "nil", data: nil},
+		{name: "empty", data: []byte{}},
+		{name: "single_line", data: []byte("package main")},
+		{name: "single_line_trailing_newline", data: []byte("package main\n")},
+		{name: "only_newline", data: []byte("\n")},
+		{name: "multiple_newlines", data: []byte("\n\n\n")},
+		{name: "multi_line_no_trailing", data: []byte("line1\nline2\nline3")},
+		{name: "multi_line_trailing", data: []byte("line1\nline2\nline3\n")},
+		{name: "crlf_lines", data: []byte("a\r\nb\r\nc\r\n")},
+		{name: "ten_plus_lines", data: []byte("1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11")},
+	}
+
+	for _, startLine := range []int{1, 9, 100} {
+		for _, tc := range cases {
+			var want, got strings.Builder
+			lines := strings.Split(string(tc.data), "\n")
+			appendNumberedLines(&want, lines, startLine)
+			appendNumberedLinesFromBytes(&got, tc.data, startLine)
+			if got.String() != want.String() {
+				t.Fatalf("case=%s startLine=%d mismatch:\ngot:  %q\nwant: %q", tc.name, startLine, got.String(), want.String())
+			}
+		}
+	}
+
+	// Verify prepareReadSmartEntry reuses cached LineCount when positive.
+	entry := readSmartEntry{
+		Rel:       "cached.go",
+		Data:      []byte("a\nb\nc\n"),
+		LineCount: 4,
+	}
+	pe, _ := prepareReadSmartEntry(entry, normalizeReadSmartOptions(readSmartOptions{}))
+	if pe.lineCount != 4 {
+		t.Fatalf("prepareReadSmartEntry lineCount = %d, want 4", pe.lineCount)
+	}
 }

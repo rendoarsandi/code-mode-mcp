@@ -119,6 +119,26 @@ func appendNumberedLines(b *strings.Builder, lines []string, startLine int) {
 	}
 }
 
+func appendNumberedLinesFromBytes(b *strings.Builder, data []byte, startLine int) {
+	var buf [24]byte
+	lineNum := startLine
+	start := 0
+	for {
+		if lineNum > startLine {
+			b.WriteByte('\n')
+		}
+		b.Write(formatLinePrefix(&buf, lineNum))
+		idx := bytes.IndexByte(data[start:], '\n')
+		if idx < 0 {
+			b.Write(data[start:])
+			return
+		}
+		b.Write(data[start : start+idx])
+		start += idx + 1
+		lineNum++
+	}
+}
+
 func formatNumberedLines(lines []string, startLine int) string {
 	if len(lines) == 0 {
 		return ""
@@ -152,11 +172,19 @@ type readSmartEntry struct {
 	HeadLines    []string
 	TailLines    []string
 	Lines        []string
+	LineCount    int
 	Symbols      []symbolInfo
+	pooledSyms   *[]symbolInfo
 	SymbolsReady bool
 }
 
 func (e *readSmartEntry) release() {
+	if e.pooledSyms != nil {
+		putSymbolScratch(e.pooledSyms)
+		e.pooledSyms = nil
+		e.Symbols = nil
+		e.SymbolsReady = false
+	}
 	if e.pooledBuf != nil {
 		putReadSmartBuf(e.pooledBuf)
 		e.pooledBuf = nil
@@ -547,7 +575,10 @@ func prepareReadSmartEntry(e readSmartEntry, opts readSmartOptions) (readSmartPr
 	if e.Bounded {
 		return readSmartPrepared{entry: e, isSmall: false}, 0
 	}
-	lineCount := bytes.Count(e.Data, []byte{'\n'}) + 1
+	lineCount := e.LineCount
+	if lineCount <= 0 {
+		lineCount = bytes.Count(e.Data, []byte{'\n'}) + 1
+	}
 	hdrLen := readSmartFullHeaderLen(e.Rel, lineCount, len(e.Data))
 	bodyLen := numberedLinesByteLen(len(e.Data), lineCount)
 	small := lineCount <= opts.MaxLines
@@ -584,11 +615,11 @@ func formatReadSmartFull(prep []readSmartPrepared, totalFullBytes int) string {
 			continue
 		}
 		writeReadSmartFullHeader(&b, p.entry.Rel, p.lineCount, len(p.entry.Data))
-		lines := p.entry.Lines
-		if lines == nil {
-			lines = strings.Split(string(p.entry.Data), "\n")
+		if p.entry.Lines != nil {
+			appendNumberedLines(&b, p.entry.Lines, 1)
+		} else {
+			appendNumberedLinesFromBytes(&b, p.entry.Data, 1)
 		}
-		appendNumberedLines(&b, lines, 1)
 		b.WriteByte('\n')
 	}
 	return strings.TrimRight(b.String(), "\n")
@@ -603,12 +634,12 @@ func appendReadSmartSection(b *strings.Builder, p readSmartPrepared, share int, 
 		return appendReadSmartBoundedOutline(b, p.entry.Rel, p.entry.ByteSize, p.entry.HeadLines, p.entry.TailLines, share, opts)
 	}
 	if p.isSmall && p.fullHeaderLen+p.fullBodyLen+1 <= share {
-		lines := p.entry.Lines
-		if lines == nil {
-			lines = strings.Split(string(p.entry.Data), "\n")
-		}
 		writeReadSmartFullHeader(b, p.entry.Rel, p.lineCount, len(p.entry.Data))
-		appendNumberedLines(b, lines, 1)
+		if p.entry.Lines != nil {
+			appendNumberedLines(b, p.entry.Lines, 1)
+		} else {
+			appendNumberedLinesFromBytes(b, p.entry.Data, 1)
+		}
 		b.WriteByte('\n')
 		return p.fullHeaderLen + p.fullBodyLen + 1
 	}
@@ -617,7 +648,10 @@ func appendReadSmartSection(b *strings.Builder, p readSmartPrepared, share int, 
 		syms := p.entry.Symbols
 		symsReady := p.entry.SymbolsReady
 		if !symsReady {
-			syms = extractSymbolsFromBytesInto(p.entry.Rel, p.entry.Data, nil)
+			symPtr := getSymbolScratch()
+			defer putSymbolScratch(symPtr)
+			syms = extractSymbolsFromBytesInto(p.entry.Rel, p.entry.Data, *symPtr)
+			*symPtr = syms
 			symsReady = true
 		}
 		return appendReadSmartOutlineWithSymbolsFrom(b, p.entry.Rel, "", p.entry.Data, p.entry.Lines, p.lineCount, syms, symsReady, len(p.entry.Data), share, opts)
