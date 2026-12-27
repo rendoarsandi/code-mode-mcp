@@ -199,6 +199,19 @@ func TestUnixLeafSymlinkErrorFormatting(t *testing.T) {
 		// O_DIRECTORY|O_NOFOLLOW), the kernel returns ENOTDIR for a leaf symlink.
 		t.Fatalf("root.OpenDirReadOnly(dirLink) err = %v, want ELOOP or ENOTDIR", err)
 	}
+
+	if fd, err := root.OpenDirRaw(dirLink); fd >= 0 {
+		_ = syscall.Close(fd)
+		t.Fatalf("root.OpenDirRaw(dirLink) returned valid fd %d", fd)
+	} else if err == nil {
+		t.Fatalf("root.OpenDirRaw(dirLink) unexpectedly succeeded")
+	} else if errors.Is(err, syscall.ELOOP) {
+		checkSymlinkErr("root.OpenDirRaw", err)
+	} else if !errors.Is(err, syscall.ENOTDIR) {
+		// On Linux without openat2 (e.g. seccomp fallback to openat with
+		// O_DIRECTORY|O_NOFOLLOW), the kernel returns ENOTDIR for a leaf symlink.
+		t.Fatalf("root.OpenDirRaw(dirLink) err = %v, want ELOOP or ENOTDIR", err)
+	}
 }
 
 func TestOpenDirRawClosedRootAndFIFO(t *testing.T) {
