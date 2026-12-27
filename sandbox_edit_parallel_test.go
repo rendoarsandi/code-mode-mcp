@@ -284,3 +284,42 @@ func TestCommitStagedDuplicateCanonicalPathFallsBackToSequential(t *testing.T) {
 		t.Fatalf("target.txt = %q err=%v, want %q", string(got), err, "second-write-wins\n")
 	}
 }
+
+func TestCommitStagedParentChildConflictFallsBackSequentially(t *testing.T) {
+	wsDir := t.TempDir()
+	realWS, err := filepath.EvalSymlinks(wsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb := newTestAtomicSandbox(t, realWS)
+	for i := range 5 {
+		rel := fmt.Sprintf("ok_%d.txt", i)
+		abs, r, err := sb.resolvePath(rel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sb.stageWriteResolved(abs, r, []byte("ok\n"), nil, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	absFoo, relFoo, err := sb.resolvePath("conflict_node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sb.stageWriteResolved(absFoo, relFoo, []byte("file\n"), nil, false); err != nil {
+		t.Fatal(err)
+	}
+	absChild, relChild, err := sb.resolvePath("conflict_node/child.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sb.stageWriteResolved(absChild, relChild, []byte("child\n"), nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := sb.commitStaged(); err == nil {
+		t.Fatalf("expected parent/child staged commit to fail")
+	}
+	if _, err := os.Stat(filepath.Join(realWS, "conflict_node")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected rollback to leave no conflict_node file or empty dir, err=%v", err)
+	}
+}

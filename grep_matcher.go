@@ -247,16 +247,6 @@ func selectExactAnchor(needle []byte) int {
 	return bestIdx
 }
 
-// foldByteFreqRank ranks a lowercase ASCII needle byte for secondary anchor
-// selection, using asciiLetterFreqRank for ASCII letters ('a'..'z') and
-// exactByteFreqRank for case-invariant bytes.
-func foldByteFreqRank(b byte) uint8 {
-	if b >= 'a' && b <= 'z' {
-		return 100 + asciiLetterFreqRank[b-'a']
-	}
-	return exactByteFreqRank[b]
-}
-
 // selectFoldSecondaryAnchor returns the rarest byte index in lower distinct
 // from anchor, preferring a byte value different from lower[anchor] when one
 // exists. For needles of length <= 1 it returns anchor.
@@ -278,7 +268,7 @@ func selectFoldSecondaryAnchor(lower []byte, anchor int) int {
 			}
 			continue
 		}
-		rank := foldByteFreqRank(b)
+		rank := exactByteFreqRank[b]
 		if bestDiffIdx < 0 || rank < bestDiffRank {
 			bestDiffRank = rank
 			bestDiffIdx = i

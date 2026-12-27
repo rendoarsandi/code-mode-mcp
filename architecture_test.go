@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1044,11 +1045,17 @@ func TestShellResultOutAliasIsNonEnumerable(t *testing.T) {
 	if m["checkHasOutInJSON"] != false || m["checkHasOutputInJSON"] != false {
 		t.Fatalf("sh.check .out/.output must stay non-enumerable in JSON.stringify: %+v", m)
 	}
+	if ck, ok := m["checkKeys"].([]any); !ok || slices.Contains(ck, any("out")) || slices.Contains(ck, any("output")) {
+		t.Fatalf("sh.check Object.keys must omit .out/.output: %+v", m["checkKeys"])
+	}
 	if m["runOutEq"] != true || !strings.Contains(m["runOut"].(string), "run-out") || !strings.Contains(m["runOut"].(string), "run-err") {
 		t.Fatalf("unexpected sh.run .out behavior: %+v", m)
 	}
 	if m["runHasOutInJSON"] != false || m["runHasOutputInJSON"] != false {
 		t.Fatalf("sh.run .out/.output must stay non-enumerable in JSON.stringify: %+v", m)
+	}
+	if rk, ok := m["runKeys"].([]any); !ok || slices.Contains(rk, any("out")) || slices.Contains(rk, any("output")) {
+		t.Fatalf("sh.run Object.keys must omit .out/.output: %+v", m["runKeys"])
 	}
 	if m["parOutEq"] != true || !strings.Contains(m["parOut"].(string), "par-out") || !strings.Contains(m["parOut"].(string), "par-err") {
 		t.Fatalf("unexpected sh.parallel .out behavior: %+v", m)

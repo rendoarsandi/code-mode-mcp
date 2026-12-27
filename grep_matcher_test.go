@@ -367,6 +367,8 @@ func TestIndexFoldASCIIDualIndexByte(t *testing.T) {
 		{name: "repeated_letter_needle_xxa_decoys", data: strings.Repeat("xXx", 12) + "XxA", needle: "xxa", anchor: 0, want: 36},
 		{name: "mixed_case_decoys_same_word_order", data: "c....uC....UcrEaTeU", needle: "createu", anchor: 6, want: 12},
 		{name: "mycroft_borrow_adjacent_xor_one", data: "utUTutUT" + pad(24) + "CrEaTeU", needle: "createu", anchor: 6, want: 32},
+		{name: "non_letter_primary_decoy_rejection", data: "x_b_a" + pad(27) + "_aB", needle: "_ab", anchor: 0, want: 32},
+		{name: "secondary_after_anchor_32byte_boundary", data: pad(30) + "aX" + pad(5) + "aXb", needle: "axb", anchor: 0, want: 37},
 		{name: "high_bit_bytes_no_false_fold", data: pad(32) + "\xe3reat\xf5" + "CrEaTeU", needle: "createu", anchor: 6, want: 38},
 	}
 
@@ -398,6 +400,12 @@ func TestIndexFoldASCIIDualIndexByte(t *testing.T) {
 			if gotAt != wantAt {
 				t.Fatalf("prefixLen=%d: indexFoldASCIIAnchored(_, \"a@b\", 0, 1) = %d, want %d", prefixLen, gotAt, wantAt)
 			}
+		}
+
+		// Borrow FP surviving secondary mask intersection must be rejected by equalFoldASCII.
+		borrowData := []byte("xxabcb" + pad(26) + "aCb")
+		if got := indexFoldASCIIAnchored(borrowData, []byte("acb"), 2, 0); got != 32 {
+			t.Fatalf("mycroft borrow FP: got %d, want 32", got)
 		}
 
 		// Invalid secondaryAnchor (negative, OOB, or equal to anchor) is safely normalized.

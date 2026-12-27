@@ -346,6 +346,10 @@ func (s *sandbox) rollbackCommitEntry(e stagedCommitEntry, markUnknownOnFail boo
 		}
 		s.committedOnDisk[e.origAbs] = true
 		delete(s.committedData, e.origAbs)
+		s.invalidateDirCachePath(e.resolvedAbs)
+		s.invalidateCommonDirCacheForPath(e.resolvedAbs)
+		s.invalidateZipCachePath(e.resolvedAbs)
+		s.invalidateGitValidationForWrittenPath(e.resolvedAbs, nil, false, false)
 	}
 	if e.pre.existed {
 		if !e.pre.readable {
@@ -519,6 +523,21 @@ func (s *sandbox) commitStaged() error {
 	}
 	if !s.committedDataDisabled && s.committedData == nil {
 		s.committedData = make(map[string][]byte, len(entries))
+	}
+
+	if !hasDuplicateResolved && seenResolved != nil {
+		for p := range seenResolved {
+			for d := filepath.Dir(p); d != p; d = filepath.Dir(d) {
+				if _, conflict := seenResolved[d]; conflict {
+					hasDuplicateResolved = true
+					break
+				}
+				p = d
+			}
+			if hasDuplicateResolved {
+				break
+			}
+		}
 	}
 
 	if len(entries) > 4 && !hasDuplicateResolved && noHooks {
