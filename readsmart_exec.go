@@ -203,6 +203,7 @@ func prepareSmartEntryWithSymbols(entry readSmartEntry, opts readSmartOptions, s
 		return entry
 	}
 	lineCount := bytes.Count(entry.Data, []byte{'\n'}) + 1
+	entry.LineCount = lineCount
 	if lineCount <= opts.MaxLines {
 		hdrLen := readSmartFullHeaderLen(entry.Rel, lineCount, len(entry.Data))
 		fullBytes := hdrLen + numberedLinesByteLen(len(entry.Data), lineCount) + 1
@@ -210,7 +211,11 @@ func prepareSmartEntryWithSymbols(entry readSmartEntry, opts readSmartOptions, s
 			return entry
 		}
 	}
-	entry.Symbols = extractSymbolsFromBytesInto(entry.Rel, entry.Data, nil)
+	symPtr := getSymbolScratch()
+	syms := extractSymbolsFromBytesInto(entry.Rel, entry.Data, *symPtr)
+	*symPtr = syms
+	entry.Symbols = syms
+	entry.pooledSyms = symPtr
 	entry.SymbolsReady = true
 	return entry
 }

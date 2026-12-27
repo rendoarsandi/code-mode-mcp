@@ -10,7 +10,7 @@ import (
 const (
 	maxWaveWorkers           = 8
 	maxRetainedScratchBytes  = 256 * 1024
-	maxRetainedSymbolScratch = 256
+	maxRetainedSymbolScratch = 2048
 )
 
 var (
