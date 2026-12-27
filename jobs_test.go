@@ -1353,7 +1353,7 @@ func TestMatchDefaultCheckFailEquivalence(t *testing.T) {
 		"✓ passed",
 		"✓ passed with FAIL",
 		"✓ passed with unicode é and no error token",
-		"not o\u212a 1",         // Unicode Kelvin sign folds to 'k'
+		"not o\u212a 1",           // Unicode Kelvin sign folds to 'k'
 		"err_a\u017f\u017fertion", // Unicode long s folds to 's'
 		"panic without colon",
 		"fatal without colon",
@@ -2507,5 +2507,426 @@ func TestSessionResetAndEvictionKillsSessionJobs(t *testing.T) {
 	})
 }
 
+func registerTestPruneJob(m *jobManager, id int, running bool, doneAt time.Time) *bgJob {
+	doneCh := make(chan struct{})
+	if !running {
+		close(doneCh)
+	}
+	j := &bgJob{
+		id:        id,
+		cmd:       fmt.Sprintf("job-%d", id),
+		startedAt: doneAt.Add(-time.Second),
+		done:      doneCh,
+		stdout:    makeCappedBuf(""),
+		stderr:    makeCappedBuf(""),
+		running:   running,
+	}
+	if !running {
+		j.doneAt = doneAt
+	}
+	m.mu.Lock()
+	m.registerJobLocked(j)
+	m.mu.Unlock()
+	return j
+}
 
+func TestPruneFinishedLockedEviction(t *testing.T) {
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 
+	t.Run("below_cap_unchanged", func(t *testing.T) {
+		m := newJobManager()
+		for i := 1; i < maxRetainedJobs; i++ {
+			registerTestPruneJob(m, i, false, base.Add(time.Duration(i)*time.Second))
+		}
+
+		m.mu.Lock()
+		m.pruneFinishedLocked()
+		gotLen := len(m.jobs)
+		m.mu.Unlock()
+
+		if gotLen != maxRetainedJobs-1 {
+			t.Fatalf("expected %d jobs unchanged below cap, got %d", maxRetainedJobs-1, gotLen)
+		}
+		for i := 1; i < maxRetainedJobs; i++ {
+			if _, ok := m.jobs[i]; !ok {
+				t.Fatalf("expected job %d to remain when below cap", i)
+			}
+		}
+	})
+
+	t.Run("at_cap_evicts_earliest_doneAt_out_of_id_order", func(t *testing.T) {
+		m := newJobManager()
+		// Assign doneAt out of job-ID order: ID 17 is earliest, ID 1 is much later.
+		const oldestID = 17
+		for i := 1; i <= maxRetainedJobs; i++ {
+			offset := time.Duration(i+10) * time.Second
+			if i == oldestID {
+				offset = 0
+			}
+			registerTestPruneJob(m, i, false, base.Add(offset))
+		}
+
+		m.mu.Lock()
+		m.pruneFinishedLocked()
+		gotLen := len(m.jobs)
+		_, oldestExists := m.jobs[oldestID]
+		_, id1Exists := m.jobs[1]
+		m.mu.Unlock()
+
+		if gotLen != maxRetainedJobs-1 {
+			t.Fatalf("expected %d jobs after pruning at cap, got %d", maxRetainedJobs-1, gotLen)
+		}
+		if oldestExists {
+			t.Fatalf("expected earliest doneAt job %d to be evicted", oldestID)
+		}
+		if !id1Exists {
+			t.Fatalf("expected lower-ID newer job 1 to remain")
+		}
+	})
+
+	t.Run("above_cap_evicts_multiple_in_doneAt_order", func(t *testing.T) {
+		m := newJobManager()
+		total := maxRetainedJobs + 3
+		// Make 4 non-sequential IDs the earliest doneAt values so 4 jobs must be evicted.
+		earliestIDs := map[int]time.Duration{
+			25: 1 * time.Second,
+			4:  2 * time.Second,
+			33: 3 * time.Second,
+			12: 4 * time.Second,
+		}
+		for i := 1; i <= total; i++ {
+			offset, isEarly := earliestIDs[i]
+			if !isEarly {
+				offset = time.Duration(100+i) * time.Second
+			}
+			registerTestPruneJob(m, i, false, base.Add(offset))
+		}
+
+		m.mu.Lock()
+		m.pruneFinishedLocked()
+		gotLen := len(m.jobs)
+		m.mu.Unlock()
+
+		if gotLen != maxRetainedJobs-1 {
+			t.Fatalf("expected %d jobs after pruning above cap, got %d", maxRetainedJobs-1, gotLen)
+		}
+		for id := range earliestIDs {
+			if _, ok := m.jobs[id]; ok {
+				t.Fatalf("expected earliest finished job %d to be evicted", id)
+			}
+		}
+		for i := 1; i <= total; i++ {
+			if _, isEarly := earliestIDs[i]; isEarly {
+				continue
+			}
+			if _, ok := m.jobs[i]; !ok {
+				t.Fatalf("expected newer finished job %d to remain", i)
+			}
+		}
+	})
+
+	t.Run("equal_doneAt_timestamps", func(t *testing.T) {
+		m := newJobManager()
+		total := maxRetainedJobs + 2 // must evict 3 jobs to reach maxRetainedJobs - 1
+		strictlyOldestID := 29
+		tiedIDs := map[int]bool{3: true, 11: true, 19: true, 27: true}
+
+		for i := 1; i <= total; i++ {
+			var doneAt time.Time
+			switch {
+			case i == strictlyOldestID:
+				doneAt = base
+			case tiedIDs[i]:
+				doneAt = base.Add(10 * time.Second)
+			default:
+				doneAt = base.Add(time.Duration(100+i) * time.Second)
+			}
+			registerTestPruneJob(m, i, false, doneAt)
+		}
+
+		m.mu.Lock()
+		m.pruneFinishedLocked()
+		gotLen := len(m.jobs)
+		m.mu.Unlock()
+
+		if gotLen != maxRetainedJobs-1 {
+			t.Fatalf("expected %d jobs after pruning with tied doneAt, got %d", maxRetainedJobs-1, gotLen)
+		}
+		if _, ok := m.jobs[strictlyOldestID]; ok {
+			t.Fatalf("expected strictly oldest job %d to be evicted", strictlyOldestID)
+		}
+		tiedEvicted := 0
+		for id := range tiedIDs {
+			if _, ok := m.jobs[id]; !ok {
+				tiedEvicted++
+			}
+		}
+		if tiedEvicted != 2 {
+			t.Fatalf("expected exactly 2 of the 4 tied jobs to be evicted, got %d", tiedEvicted)
+		}
+		for i := 1; i <= total; i++ {
+			if i == strictlyOldestID || tiedIDs[i] {
+				continue
+			}
+			if _, ok := m.jobs[i]; !ok {
+				t.Fatalf("expected strictly newer job %d to remain", i)
+			}
+		}
+	})
+}
+
+func TestPruneFinishedLockedPreservesRunningJobs(t *testing.T) {
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("mixed_running_and_finished", func(t *testing.T) {
+		m := newJobManager()
+		runningIDs := map[int]bool{1: true, 2: true, 5: true, 10: true, 20: true}
+		oldestFinishedID := 24
+
+		for i := 1; i <= maxRetainedJobs; i++ {
+			if runningIDs[i] {
+				// Running jobs have zero doneAt (which is Before any non-zero time) and must still be skipped.
+				registerTestPruneJob(m, i, true, base)
+				continue
+			}
+			offset := time.Duration(50+i) * time.Second
+			if i == oldestFinishedID {
+				offset = 5 * time.Second
+			}
+			registerTestPruneJob(m, i, false, base.Add(offset))
+		}
+
+		m.mu.Lock()
+		m.pruneFinishedLocked()
+		gotLen := len(m.jobs)
+		m.mu.Unlock()
+
+		if gotLen != maxRetainedJobs-1 {
+			t.Fatalf("expected %d jobs after pruning mixed map, got %d", maxRetainedJobs-1, gotLen)
+		}
+		for id := range runningIDs {
+			if _, ok := m.jobs[id]; !ok {
+				t.Fatalf("expected running job %d to be preserved", id)
+			}
+		}
+		if _, ok := m.jobs[oldestFinishedID]; ok {
+			t.Fatalf("expected oldest finished job %d to be evicted", oldestFinishedID)
+		}
+	})
+
+	t.Run("all_running_exits_without_eviction", func(t *testing.T) {
+		m := newJobManager()
+		for i := 1; i <= maxRetainedJobs; i++ {
+			registerTestPruneJob(m, i, true, base.Add(time.Duration(i)*time.Second))
+		}
+
+		m.mu.Lock()
+		m.pruneFinishedLocked()
+		gotLen := len(m.jobs)
+		m.mu.Unlock()
+
+		if gotLen != maxRetainedJobs {
+			t.Fatalf("expected all %d running jobs to remain without eviction, got %d", maxRetainedJobs, gotLen)
+		}
+		for i := 1; i <= maxRetainedJobs; i++ {
+			if _, ok := m.jobs[i]; !ok {
+				t.Fatalf("expected running job %d to remain", i)
+			}
+		}
+	})
+
+	t.Run("above_cap_stops_when_only_running_remain", func(t *testing.T) {
+		m := newJobManager()
+		runningCount := maxRetainedJobs + 1
+		for i := 1; i <= runningCount; i++ {
+			registerTestPruneJob(m, i, true, base.Add(time.Duration(i)*time.Second))
+		}
+		finishedID1 := runningCount + 1
+		finishedID2 := runningCount + 2
+		registerTestPruneJob(m, finishedID1, false, base.Add(1*time.Second))
+		registerTestPruneJob(m, finishedID2, false, base.Add(2*time.Second))
+
+		m.mu.Lock()
+		m.pruneFinishedLocked()
+		gotLen := len(m.jobs)
+		m.mu.Unlock()
+
+		if gotLen != runningCount {
+			t.Fatalf("expected %d running jobs to remain after evicting all finished jobs, got %d", runningCount, gotLen)
+		}
+		if _, ok := m.jobs[finishedID1]; ok {
+			t.Fatalf("expected finished job %d to be evicted", finishedID1)
+		}
+		if _, ok := m.jobs[finishedID2]; ok {
+			t.Fatalf("expected finished job %d to be evicted", finishedID2)
+		}
+	})
+}
+
+func TestSpawnPrunesOldestFinishedJob(t *testing.T) {
+	m := newJobManager()
+	dir := t.TempDir()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	const oldestID = 19
+	const secondOldestID = 7
+	for i := 1; i <= maxRetainedJobs; i++ {
+		offset := time.Duration(100+i) * time.Second
+		switch i {
+		case oldestID:
+			offset = 1 * time.Second
+		case secondOldestID:
+			offset = 2 * time.Second
+		}
+		registerTestPruneJob(m, i, false, base.Add(offset))
+	}
+	m.mu.Lock()
+	m.seq = maxRetainedJobs
+	m.mu.Unlock()
+
+	j1, err := m.Spawn("", dir, "true", "")
+	if err != nil {
+		t.Fatalf("Spawn 1 failed: %v", err)
+	}
+	select {
+	case <-j1.done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for spawned job %d", j1.id)
+	}
+
+	m.mu.Lock()
+	gotLen := len(m.jobs)
+	_, hasOldest := m.jobs[oldestID]
+	_, hasSecondOldest := m.jobs[secondOldestID]
+	_, hasSpawned1 := m.jobs[j1.id]
+	m.mu.Unlock()
+
+	if gotLen != maxRetainedJobs {
+		t.Fatalf("expected len(m.jobs) == %d after Spawn 1, got %d", maxRetainedJobs, gotLen)
+	}
+	if hasOldest {
+		t.Fatalf("expected oldest finished job %d to be evicted by Spawn 1", oldestID)
+	}
+	if !hasSecondOldest {
+		t.Fatalf("expected second-oldest finished job %d to remain after Spawn 1", secondOldestID)
+	}
+	if !hasSpawned1 {
+		t.Fatalf("expected spawned job %d to be retained in m.jobs", j1.id)
+	}
+
+	j2, err := m.Spawn("", dir, "true", "")
+	if err != nil {
+		t.Fatalf("Spawn 2 failed: %v", err)
+	}
+	select {
+	case <-j2.done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for spawned job %d", j2.id)
+	}
+
+	m.mu.Lock()
+	gotLen2 := len(m.jobs)
+	_, hasSecondOldestAfter2 := m.jobs[secondOldestID]
+	_, hasSpawned2 := m.jobs[j2.id]
+	m.mu.Unlock()
+
+	if gotLen2 != maxRetainedJobs {
+		t.Fatalf("expected len(m.jobs) == %d after Spawn 2, got %d", maxRetainedJobs, gotLen2)
+	}
+	if hasSecondOldestAfter2 {
+		t.Fatalf("expected second-oldest finished job %d to be evicted by Spawn 2", secondOldestID)
+	}
+	if !hasSpawned2 {
+		t.Fatalf("expected spawned job %d to be retained in m.jobs", j2.id)
+	}
+}
+
+func TestPruneFinishedLockedConcurrentMarkJobFinishedRace(t *testing.T) {
+	m := newJobManager()
+	base := time.Now().Add(-time.Hour)
+
+	// Pre-fill finished jobs so m.jobs starts at maxRetainedJobs.
+	nextID := 1
+	for range maxRetainedJobs {
+		registerTestPruneJob(m, nextID, false, base.Add(time.Duration(nextID)*time.Millisecond))
+		nextID++
+	}
+
+	// Register a batch of running jobs that worker goroutines will finish concurrently.
+	const numWorkers = 4
+	const jobsPerWorker = 40
+	workerJobs := make([][]*bgJob, numWorkers)
+	for w := range numWorkers {
+		workerJobs[w] = make([]*bgJob, jobsPerWorker)
+		for i := range jobsPerWorker {
+			j := registerTestPruneJob(m, nextID, true, base)
+			workerJobs[w][i] = j
+			nextID++
+		}
+	}
+
+	stopPruner := make(chan struct{})
+	var prunerWG sync.WaitGroup
+	prunerWG.Add(1)
+	go func() {
+		defer prunerWG.Done()
+		extraID := nextID + 1000
+		for {
+			select {
+			case <-stopPruner:
+				return
+			default:
+			}
+			m.mu.Lock()
+			if len(m.jobs) < maxRetainedJobs {
+				doneCh := make(chan struct{})
+				close(doneCh)
+				m.registerJobLocked(&bgJob{
+					id:        extraID,
+					cmd:       "filler",
+					startedAt: base,
+					doneAt:    time.Now(),
+					done:      doneCh,
+					stdout:    makeCappedBuf(""),
+					stderr:    makeCappedBuf(""),
+					running:   false,
+				})
+				extraID++
+			}
+			m.pruneFinishedLocked()
+			m.mu.Unlock()
+		}
+	}()
+
+	var finishWG sync.WaitGroup
+	for w := range numWorkers {
+		finishWG.Add(1)
+		go func(jobs []*bgJob) {
+			defer finishWG.Done()
+			for idx, j := range jobs {
+				m.markJobFinished(j, 0, base.Add(time.Duration(idx+1)*time.Second))
+				close(j.done)
+			}
+		}(workerJobs[w])
+	}
+
+	finishWG.Wait()
+	close(stopPruner)
+	prunerWG.Wait()
+
+	m.mu.Lock()
+	m.pruneFinishedLocked()
+	gotJobs := len(m.jobs)
+	gotRunning := len(m.running)
+	m.mu.Unlock()
+
+	if gotRunning != 0 {
+		t.Fatalf("expected 0 running entries in m.running after all finishers complete, got %d", gotRunning)
+	}
+	if rc := m.runningCount.Load(); rc != 0 {
+		t.Fatalf("expected runningCount == 0 after all finishers complete, got %d", rc)
+	}
+	if gotJobs != maxRetainedJobs-1 {
+		t.Fatalf("expected %d retained jobs after final prune, got %d", maxRetainedJobs-1, gotJobs)
+	}
+}
