@@ -272,9 +272,7 @@ type checkResult struct {
 	Bytes      int
 }
 
-func attachNonEnumerableShellStreams(vm *goja.Runtime, obj *goja.Object, stdout, stderr string) {
-	_ = obj.DefineDataProperty("stdout", vm.ToValue(stdout), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
-	_ = obj.DefineDataProperty("stderr", vm.ToValue(stderr), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
+func attachLazyShellOutputAccessors(vm *goja.Runtime, obj *goja.Object, stdout, stderr string) {
 	var combined string
 	var computed bool
 	outputGetter := vm.ToValue(func(goja.FunctionCall) goja.Value {
@@ -286,6 +284,12 @@ func attachNonEnumerableShellStreams(vm *goja.Runtime, obj *goja.Object, stdout,
 	})
 	_ = obj.DefineAccessorProperty("output", outputGetter, nil, goja.FLAG_FALSE, goja.FLAG_FALSE)
 	_ = obj.DefineAccessorProperty("out", outputGetter, nil, goja.FLAG_FALSE, goja.FLAG_FALSE)
+}
+
+func attachNonEnumerableShellStreams(vm *goja.Runtime, obj *goja.Object, stdout, stderr string) {
+	_ = obj.DefineDataProperty("stdout", vm.ToValue(stdout), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
+	_ = obj.DefineDataProperty("stderr", vm.ToValue(stderr), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
+	attachLazyShellOutputAccessors(vm, obj, stdout, stderr)
 }
 
 func makeCheckResultObject(vm *goja.Runtime, c checkResult, durationMs int64, cmdStr, stdout, stderr string) *goja.Object {
@@ -668,7 +672,6 @@ func combineStdoutStderr(stdout, stderr string) string {
 }
 
 func makeShellResultObject(vm *goja.Runtime, code int, stdout, stderr string, timedOut bool, durationMs int64) goja.Value {
-	combined := combineStdoutStderr(stdout, stderr)
 	obj := vm.NewObject()
 	_ = obj.Set("ok", code == 0 && !timedOut)
 	_ = obj.Set("code", code)
@@ -676,8 +679,7 @@ func makeShellResultObject(vm *goja.Runtime, code int, stdout, stderr string, ti
 	_ = obj.Set("stderr", stderr)
 	_ = obj.Set("timedOut", timedOut)
 	_ = obj.Set("durationMs", durationMs)
-	_ = obj.Set("output", combined)
-	_ = obj.DefineDataProperty("out", vm.ToValue(combined), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
+	attachLazyShellOutputAccessors(vm, obj, stdout, stderr)
 
 	// Attach helper methods on the prototype so Export() / json.Marshal sees only clean data fields.
 	proto := vm.NewObject()
@@ -1444,8 +1446,23 @@ func (m *jobManager) Wait(ctx context.Context, sessionID, canonicalRoot string, 
 		"elapsedMs": sum.ElapsedMs,
 		"stdout":    outStr,
 		"stderr":    errStr,
-		"output":    combineStdoutStderr(outStr, errStr),
 	}, nil
+}
+
+func makeWaitResultObject(vm *goja.Runtime, res map[string]any) *goja.Object {
+	obj := vm.NewObject()
+	_ = obj.Set("jobId", res["jobId"])
+	_ = obj.Set("done", res["done"])
+	_ = obj.Set("running", res["running"])
+	_ = obj.Set("ok", res["ok"])
+	_ = obj.Set("code", res["code"])
+	_ = obj.Set("elapsedMs", res["elapsedMs"])
+	stdout, _ := res["stdout"].(string)
+	stderr, _ := res["stderr"].(string)
+	_ = obj.Set("stdout", stdout)
+	_ = obj.Set("stderr", stderr)
+	attachLazyShellOutputAccessors(vm, obj, stdout, stderr)
+	return obj
 }
 
 func (m *jobManager) Kill(sessionID, canonicalRoot string, id int) (map[string]any, error) {

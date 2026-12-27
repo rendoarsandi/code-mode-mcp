@@ -1008,15 +1008,29 @@ func TestShellResultOutAliasIsNonEnumerable(t *testing.T) {
 		Cwd: dir,
 		Code: `
 			var c = sh.check("printf 'hello-out\\n'; printf 'hello-err\\n' >&2");
-			var r = sh.run("printf 'run-out\\n'");
+			var r = sh.run("printf 'run-out\\n'; printf 'run-err\\n' >&2");
+			var p = sh.parallel(["printf 'par-out\\n'; printf 'par-err\\n' >&2"])[0];
+			var j = sh.spawn("printf 'wait-out\\n'; printf 'wait-err\\n' >&2");
+			var w = sh.wait(j.jobId, 3000);
 			({
 				checkOutEq: c.out === c.output,
 				checkOut: c.out,
 				checkKeys: Object.keys(c),
 				checkHasOutInJSON: JSON.stringify(c).indexOf('"out"') >= 0,
+				checkHasOutputInJSON: JSON.stringify(c).indexOf('"output"') >= 0,
 				runOutEq: r.out === r.output,
 				runOut: r.out,
+				runKeys: Object.keys(r),
 				runHasOutInJSON: JSON.stringify(r).indexOf('"out"') >= 0,
+				runHasOutputInJSON: JSON.stringify(r).indexOf('"output"') >= 0,
+				parOutEq: p.out === p.output,
+				parOut: p.out,
+				parHasOutInJSON: JSON.stringify(p).indexOf('"out"') >= 0,
+				parHasOutputInJSON: JSON.stringify(p).indexOf('"output"') >= 0,
+				waitOutEq: w.out === w.output,
+				waitOut: w.out,
+				waitHasOutInJSON: JSON.stringify(w).indexOf('"out"') >= 0,
+				waitHasOutputInJSON: JSON.stringify(w).indexOf('"output"') >= 0,
 			});
 		`,
 	})
@@ -1027,14 +1041,26 @@ func TestShellResultOutAliasIsNonEnumerable(t *testing.T) {
 	if m["checkOutEq"] != true || !strings.Contains(m["checkOut"].(string), "hello-out") || !strings.Contains(m["checkOut"].(string), "hello-err") {
 		t.Fatalf("unexpected sh.check .out behavior: %+v", m)
 	}
-	if m["checkHasOutInJSON"] != false {
-		t.Fatalf("sh.check .out must stay non-enumerable in JSON.stringify: %+v", m)
+	if m["checkHasOutInJSON"] != false || m["checkHasOutputInJSON"] != false {
+		t.Fatalf("sh.check .out/.output must stay non-enumerable in JSON.stringify: %+v", m)
 	}
-	if m["runOutEq"] != true || !strings.Contains(m["runOut"].(string), "run-out") {
+	if m["runOutEq"] != true || !strings.Contains(m["runOut"].(string), "run-out") || !strings.Contains(m["runOut"].(string), "run-err") {
 		t.Fatalf("unexpected sh.run .out behavior: %+v", m)
 	}
-	if m["runHasOutInJSON"] != false {
-		t.Fatalf("sh.run .out must stay non-enumerable in JSON.stringify: %+v", m)
+	if m["runHasOutInJSON"] != false || m["runHasOutputInJSON"] != false {
+		t.Fatalf("sh.run .out/.output must stay non-enumerable in JSON.stringify: %+v", m)
+	}
+	if m["parOutEq"] != true || !strings.Contains(m["parOut"].(string), "par-out") || !strings.Contains(m["parOut"].(string), "par-err") {
+		t.Fatalf("unexpected sh.parallel .out behavior: %+v", m)
+	}
+	if m["parHasOutInJSON"] != false || m["parHasOutputInJSON"] != false {
+		t.Fatalf("sh.parallel .out/.output must stay non-enumerable in JSON.stringify: %+v", m)
+	}
+	if m["waitOutEq"] != true || !strings.Contains(m["waitOut"].(string), "wait-out") || !strings.Contains(m["waitOut"].(string), "wait-err") {
+		t.Fatalf("unexpected sh.wait .out behavior: %+v", m)
+	}
+	if m["waitHasOutInJSON"] != false || m["waitHasOutputInJSON"] != false {
+		t.Fatalf("sh.wait .out/.output must stay non-enumerable in JSON.stringify: %+v", m)
 	}
 }
 
