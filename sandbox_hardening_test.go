@@ -131,7 +131,7 @@ func TestScanASTHardening(t *testing.T) {
 		{
 			name: "destructuring_shorthand_from_globalThis",
 			code: `const { Uint8Array } = globalThis; Uint8Array`,
-			want: hardeningTypedArray,
+			want: hardeningAll,
 		},
 		{
 			name: "destructuring_computed_key_fails_closed",
