@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -2476,3 +2477,191 @@ func TestExecFormatMultilineSlicePreservesExtraKeysAndZeroFields(t *testing.T) {
 		t.Fatalf("unexpected omitempty zero field in rendered output:\n%s", zeroRendered)
 	}
 }
+
+func TestCompactPrettyJSONStringParityWithStdlib(t *testing.T) {
+	deepValid := strings.Repeat("[", 80) + "1" + strings.Repeat("]", 80)
+	deepTooDeep := strings.Repeat("[", maxJSONNestingDepth+5) + "1" + strings.Repeat("]", maxJSONNestingDepth+5)
+
+	inputs := []string{
+		// Valid pretty-printed JSON objects and arrays
+		"{\n  \"a\": 1,\n  \"b\": true,\n  \"c\": false,\n  \"d\": null\n}\n",
+		"[\n  0,\n  -0,\n  123,\n  -456,\n  0.5,\n  -0.125,\n  1e10,\n  1E-10,\n  1e+0,\n  0e0,\n  123.456e-7\n]",
+		"{\n  \"escapes\": \"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041\\u2028\\u2029\\uD83D\\uDE00\",\n  \"html\": \"<tag>&amp;</tag>\",\n  \"utf8\": \"héllo 世界 🚀\"\n}",
+		"{\n  \"emptyObj\": {},\n  \"emptyArr\": [],\n  \"nested\": [\n    {\n      \"k\": [\n        1,\n        2\n      ]\n    }\n  ]\n}",
+		"\t\r\n{\r\n\t\"k\"\t:\t\"v\"\r\n}\r\n ",
+		"{\n  \"deep\": " + deepValid + "\n}",
+		// Malformed JSON inputs (must be rejected identically to json.Compact)
+		"{\n  \"a\": 1,\n}",
+		"[\n  1,\n  2,\n]",
+		"[\n  01\n]",
+		"[\n  -01\n]",
+		"[\n  +1\n]",
+		"[\n  1.\n]",
+		"[\n  1e\n]",
+		"[\n  1e+\n]",
+		"[\n  1E-\n]",
+		"[\n  -\n]",
+		"[\n  .5\n]",
+		"{\n  \"a\": \"bad\x00ctrl\"\n}",
+		"{\n  \"a\": \"bad\nnewline\"\n}",
+		"{\n  \"a\": \"bad\ttab\"\n}",
+		"{\n  \"a\": \"bad\x1fctrl\"\n}",
+		"{\n  \"a\": \"\\x\"\n}",
+		"{\n  \"a\": \"\\a\"\n}",
+		"{\n  \"a\": \"\\u123\"\n}",
+		"{\n  \"a\": \"\\u123g\"\n}",
+		"{\n  \"a\": \"unterminated\n}",
+		"{\n  1: 2\n}",
+		"{\n  a: 1\n}",
+		"{\n  \"a\" 1\n}",
+		"{\n  \"a\": 1\n]",
+		"[\n  1\n}",
+		"{\n  \"a\": 1\n} {\n  \"b\": 2\n}",
+		"[\n  1\n] trailing",
+		"[\n  tru\n]",
+		"[\n  fals\n]",
+		"[\n  nul\n]",
+		"[\n  True\n]",
+		"[\n  1 2\n]",
+		"{\n  \"a\": 1 \"b\": 2\n}",
+		"{\n  \"a\":\n}",
+		"[\n  ,1\n]",
+		"{\n  \"deep\": " + deepTooDeep + "\n}",
+	}
+
+	for i, in := range inputs {
+		t.Run(fmt.Sprintf("case_%02d", i), func(t *testing.T) {
+			trimmed := strings.TrimSpace(in)
+			var stdBuf bytes.Buffer
+			stdErr := json.Compact(&stdBuf, []byte(trimmed))
+
+			gotBuf, gotOK := appendCompactJSON(nil, trimmed)
+			if (stdErr == nil) != gotOK {
+				t.Fatalf("appendCompactJSON validity mismatch for %q: got ok=%v, stdlib err=%v", in, gotOK, stdErr)
+			}
+			if gotOK && string(gotBuf) != stdBuf.String() {
+				t.Fatalf("appendCompactJSON output mismatch for %q:\ngot:  %q\nwant: %q", in, string(gotBuf), stdBuf.String())
+			}
+
+			gotStr, okStr := compactPrettyJSONString(in)
+			wantCompact := stdErr == nil && stdBuf.Len() < len(in) && strings.IndexByte(trimmed, '\n') >= 0
+			if okStr != wantCompact {
+				t.Fatalf("compactPrettyJSONString ok mismatch for %q: got=%v, want=%v", in, okStr, wantCompact)
+			}
+			if wantCompact {
+				if gotStr != stdBuf.String() {
+					t.Fatalf("compactPrettyJSONString output mismatch for %q:\ngot:  %q\nwant: %q", in, gotStr, stdBuf.String())
+				}
+			} else if gotStr != in {
+				t.Fatalf("compactPrettyJSONString must return original string on false")
+			}
+		})
+	}
+
+	// Verify pooled scanner buffer reuse does not alias or mutate previously returned strings.
+	firstIn := "{\n  \"alpha\": \"aaaaaaaaaa\",\n  \"beta\": 12345\n}\n"
+	secondIn := "{\n  \"omega\": \"zzzzzzzzzz\",\n  \"gamma\": 99999\n}\n"
+	firstOut, ok1 := compactPrettyJSONString(firstIn)
+	if !ok1 || firstOut != `{"alpha":"aaaaaaaaaa","beta":12345}` {
+		t.Fatalf("unexpected firstOut: (%q, %v)", firstOut, ok1)
+	}
+	secondOut, ok2 := compactPrettyJSONString(secondIn)
+	if !ok2 || secondOut != `{"omega":"zzzzzzzzzz","gamma":99999}` {
+		t.Fatalf("unexpected secondOut: (%q, %v)", secondOut, ok2)
+	}
+	if firstOut != `{"alpha":"aaaaaaaaaa","beta":12345}` {
+		t.Fatalf("firstOut was mutated by subsequent pooled compaction: %q", firstOut)
+	}
+}
+
+func FuzzCompactPrettyJSONString(f *testing.F) {
+	seeds := []string{
+		"{\n  \"a\": 1,\n  \"b\": [true, false, null, -0.25e+2]\n}",
+		"[\n  \"hello\\nworld\",\n  \"\\u0041\\u2028\"\n]",
+		"{\n  \"bad\": 01\n}",
+		"{\n  \"a\": 1,\n}",
+		"[\n  1, 2\n] extra",
+		"{\n  \"k\": \"unclosed\n}",
+	}
+	for _, s := range seeds {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, input string) {
+		var stdBuf bytes.Buffer
+		stdErr := json.Compact(&stdBuf, []byte(input))
+		gotBuf, gotOK := appendCompactJSON(nil, input)
+		if (stdErr == nil) != gotOK {
+			t.Fatalf("validity mismatch for %q: got ok=%v, stdlib err=%v", input, gotOK, stdErr)
+		}
+		if gotOK && string(gotBuf) != stdBuf.String() {
+			t.Fatalf("output mismatch for %q: got %q, want %q", input, string(gotBuf), stdBuf.String())
+		}
+	})
+}
+
+func TestCompactInlineObjectForBudgetWithSpansParity(t *testing.T) {
+	cases := []struct {
+		name   string
+		obj    map[string]any
+		budget int
+	}{
+		{
+			name:   "bench_64kb_object",
+			obj:    buildBenchObject(64 * 1024),
+			budget: 8800,
+		},
+		{
+			name: "multi_oversized_rollover",
+			obj: map[string]any{
+				"small":   42,
+				"flag":    true,
+				"bigA":    strings.Repeat("a", 5000),
+				"bigB":    strings.Repeat("b", 4000),
+				"bigList": buildBenchObject(16 * 1024)["items"],
+				"esc\"k":  "value <tag>&\u2028",
+			},
+			budget: 1200,
+		},
+		{
+			name: "many_keys_over_stack_threshold",
+			obj: func() map[string]any {
+				m := make(map[string]any, 24)
+				for i := range 24 {
+					k := fmt.Sprintf("key_%02d", i)
+					if i%7 == 0 {
+						m[k] = strings.Repeat("x", 1200)
+					} else {
+						m[k] = i
+					}
+				}
+				return m
+			}(),
+			budget: 900,
+		},
+		{
+			name: "tight_budget_rejects",
+			obj: map[string]any{
+				"long_key_name_one": strings.Repeat("a", 200),
+				"long_key_name_two": strings.Repeat("b", 200),
+			},
+			budget: 40,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rendered, spans := marshalCompactMapWithSpans(tc.obj, tc.budget)
+			wantOut, wantOK := compactInlineObjectForBudget(tc.obj, tc.budget)
+			gotOut, gotOK := compactInlineObjectForBudgetWithSpans(tc.obj, tc.budget, rendered, spans)
+			if gotOK != wantOK || gotOut != wantOut {
+				t.Fatalf("parity mismatch:\ngot:  (%q, %v)\nwant: (%q, %v)", gotOut, gotOK, wantOut, wantOK)
+			}
+			if gotOK && len(gotOut) > 0 && len(rendered) > 0 {
+				if unsafe.StringData(gotOut) == unsafe.StringData(rendered) {
+					t.Fatalf("compacted output must not alias rendered backing array")
+				}
+			}
+		})
+	}
+}
+
