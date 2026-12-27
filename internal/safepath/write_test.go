@@ -512,3 +512,96 @@ func TestRootRemoveFileRejectsDirectories(t *testing.T) {
 		t.Fatalf("childFile inside nonEmptyDir missing: %v", err)
 	}
 }
+
+func TestRootOpenDirReadOnly(t *testing.T) {
+	base := t.TempDir()
+	wsDir := filepath.Join(base, "ws")
+	outsideDir := filepath.Join(base, "outside")
+	outsideChild := filepath.Join(outsideDir, "child")
+	for _, d := range []string{wsDir, outsideChild} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	realWS, err := filepath.EvalSymlinks(wsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subDir := filepath.Join(realWS, "sub")
+	if err := os.Mkdir(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	regFile := filepath.Join(realWS, "regular.txt")
+	if err := os.WriteFile(regFile, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dirLink := filepath.Join(realWS, "dir_link")
+	if err := os.Symlink(outsideDir, dirLink); err != nil {
+		t.Fatal(err)
+	}
+	nestedLink := filepath.Join(subDir, "nested_link")
+	if err := os.Symlink(outsideDir, nestedLink); err != nil {
+		t.Fatal(err)
+	}
+
+	root, err := OpenRoot(realWS)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer root.Close()
+
+	t.Run("opens root and nested directory", func(t *testing.T) {
+		for _, target := range []string{realWS, subDir} {
+			df, err := root.OpenDirReadOnly(target)
+			if err != nil {
+				t.Fatalf("OpenDirReadOnly(%q): %v", target, err)
+			}
+			_ = df.Close()
+		}
+	})
+
+	t.Run("rejects leaf symlink", func(t *testing.T) {
+		for _, target := range []string{dirLink, dirLink + string(filepath.Separator), nestedLink} {
+			df, err := root.OpenDirReadOnly(target)
+			if df != nil {
+				_ = df.Close()
+				t.Fatalf("OpenDirReadOnly(%q) returned non-nil dir", target)
+			}
+			if err == nil {
+				t.Fatalf("OpenDirReadOnly(%q) unexpectedly succeeded", target)
+			}
+			if strings.Contains(err.Error(), "parent ") {
+				t.Fatalf("OpenDirReadOnly(%q) returned misleading parent error: %v", target, err)
+			}
+		}
+	})
+
+	t.Run("rejects regular file", func(t *testing.T) {
+		df, err := root.OpenDirReadOnly(regFile)
+		if df != nil {
+			_ = df.Close()
+			t.Fatalf("OpenDirReadOnly(regFile) returned non-nil dir")
+		}
+		if err == nil {
+			t.Fatalf("OpenDirReadOnly(regFile) unexpectedly succeeded")
+		}
+		if !strings.Contains(err.Error(), "not a directory") {
+			t.Fatalf("OpenDirReadOnly(regFile) err = %v, want substring %q", err, "not a directory")
+		}
+		if strings.Contains(err.Error(), "parent ") {
+			t.Fatalf("OpenDirReadOnly(regFile) returned misleading parent error: %v", err)
+		}
+	})
+
+	t.Run("rejects path through parent symlink", func(t *testing.T) {
+		target := filepath.Join(dirLink, "child")
+		df, err := root.OpenDirReadOnly(target)
+		if df != nil {
+			_ = df.Close()
+			t.Fatalf("OpenDirReadOnly(%q) returned non-nil dir", target)
+		}
+		if err == nil {
+			t.Fatalf("OpenDirReadOnly(%q) unexpectedly succeeded", target)
+		}
+	})
+}

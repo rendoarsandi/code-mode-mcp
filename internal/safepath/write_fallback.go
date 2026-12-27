@@ -183,9 +183,12 @@ func (r *Root) validateDirTargetLocked(targetAbs string) (string, error) {
 		return "", fmt.Errorf("open dir %s: root directory is closed", cleanTarget)
 	}
 	if relPath != "." {
-		dirSegs := strings.Split(relPath, string(filepath.Separator))
-		if _, err := walkParentDirs(r.path, cleanTarget, dirSegs, false, "open dir"); err != nil {
-			return "", err
+		parentRel, _ := splitRelParentLeaf(relPath)
+		if parentRel != "" {
+			dirSegs := strings.Split(parentRel, string(filepath.Separator))
+			if _, err := walkParentDirs(r.path, cleanTarget, dirSegs, false, "open dir"); err != nil {
+				return "", err
+			}
 		}
 	}
 	return cleanTarget, nil
