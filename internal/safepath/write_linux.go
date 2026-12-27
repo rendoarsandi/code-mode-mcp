@@ -5,6 +5,7 @@ package safepath
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -42,6 +43,12 @@ var (
 
 	// openat2Call is overridden in unit tests to simulate ENOSYS/EPERM/EAGAIN/EXDEV.
 	openat2Call = openat2WithEINTR
+
+	// Raw-FD write hooks overridden in unit tests to simulate EINTR, partial writes,
+	// ftruncate failures, write errors, and close errors.
+	ftruncateFDCall = ftruncateWithEINTR
+	writeFDCall     = syscall.Write
+	closeFDCall     = syscall.Close
 )
 
 // Root holds a pinned directory file descriptor for a canonical workspace root.
@@ -146,7 +153,7 @@ func (r *Root) Close() error {
 // (EAGAIN), or openat2 is unavailable (ENOSYS/EPERM), it falls back to creating
 // missing intermediate directories via mkdirat and re-opening them with
 // O_DIRECTORY|O_NOFOLLOW. The opened leaf is always verified to be a regular
-// file via f.Stat() before truncating and writing.
+// file via fstat before truncating and writing directly through the raw FD.
 // It returns createdParents=true if any intermediate directory was created.
 func (r *Root) WriteRegularFile(targetAbs string, data []byte, perm os.FileMode) (bool, error) {
 	if r == nil {
@@ -175,8 +182,7 @@ func (r *Root) WriteRegularFile(targetAbs string, data []byte, perm os.FileMode)
 		}
 		leafFD, openErr := openat2Call(r.fd, relPath, &how)
 		if openErr == nil {
-			f := os.NewFile(uintptr(leafFD), cleanTarget)
-			if err := writeOpenedRegularFile(f, cleanTarget, data); err != nil {
+			if err := writeOpenedRegularFileFD(leafFD, cleanTarget, data); err != nil {
 				return false, err
 			}
 			return false, nil
@@ -206,11 +212,58 @@ func (r *Root) WriteRegularFile(targetAbs string, data []byte, perm os.FileMode)
 		return createdParents, formatWriteOpenError(cleanTarget, err)
 	}
 
-	f := os.NewFile(uintptr(leafFD), cleanTarget)
-	if err := writeOpenedRegularFile(f, cleanTarget, data); err != nil {
+	if err := writeOpenedRegularFileFD(leafFD, cleanTarget, data); err != nil {
 		return createdParents, err
 	}
 	return createdParents, nil
+}
+
+// writeOpenedRegularFileFD verifies via fstat that fd refers to a regular file
+// (not a directory or special file), truncates it to zero bytes, writes all of
+// data handling partial writes and EINTR, and closes fd without allocating an
+// *os.File wrapper. It always closes fd before returning.
+func writeOpenedRegularFileFD(fd int, cleanTarget string, data []byte) error {
+	var st syscall.Stat_t
+	if err := fstatWithEINTR(fd, &st); err != nil {
+		_ = closeFDCall(fd)
+		return &os.PathError{Op: "stat", Path: cleanTarget, Err: err}
+	}
+	switch st.Mode & syscall.S_IFMT {
+	case syscall.S_IFDIR:
+		_ = closeFDCall(fd)
+		return fmt.Errorf("write %s: is a directory", cleanTarget)
+	case syscall.S_IFREG:
+		// Regular file.
+	default:
+		_ = closeFDCall(fd)
+		return fmt.Errorf("write %s: not a regular file", cleanTarget)
+	}
+
+	if err := ftruncateFDCall(fd, 0); err != nil {
+		_ = closeFDCall(fd)
+		return &os.PathError{Op: "truncate", Path: cleanTarget, Err: err}
+	}
+
+	for len(data) > 0 {
+		n, err := writeFDCall(fd, data)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			_ = closeFDCall(fd)
+			return WrapPostTruncateWriteError(&os.PathError{Op: "write", Path: cleanTarget, Err: err})
+		}
+		if n <= 0 {
+			_ = closeFDCall(fd)
+			return WrapPostTruncateWriteError(&os.PathError{Op: "write", Path: cleanTarget, Err: io.ErrShortWrite})
+		}
+		data = data[n:]
+	}
+
+	if err := closeFDCall(fd); err != nil {
+		return WrapPostTruncateWriteError(&os.PathError{Op: "close", Path: cleanTarget, Err: err})
+	}
+	return nil
 }
 
 // RemoveFile removes targetAbs relative to the pinned Root using unlinkat.
@@ -641,6 +694,15 @@ func unlinkatWithEINTR(dirfd int, path string) error {
 func fstatWithEINTR(fd int, st *syscall.Stat_t) error {
 	for {
 		err := syscall.Fstat(fd, st)
+		if err != syscall.EINTR {
+			return err
+		}
+	}
+}
+
+func ftruncateWithEINTR(fd int, length int64) error {
+	for {
+		err := syscall.Ftruncate(fd, length)
 		if err != syscall.EINTR {
 			return err
 		}
