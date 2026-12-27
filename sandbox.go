@@ -98,6 +98,7 @@ type ExecResult struct {
 	resultOutputId    string
 	errorOutputId     string
 	renderedResult    string
+	renderedMapFields []renderedMapFieldSpan
 	hasRenderedResult bool
 }
 

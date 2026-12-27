@@ -21,6 +21,136 @@ func compactInlineObjectForBudget(m map[string]any, budget int) (string, bool) {
 	return compactInlineObjectDepth(m, budget, 0)
 }
 
+// compactInlineObjectForBudgetWithSpans reuses pre-encoded sorted top-level key
+// and value byte spans from rendered when available, avoiding redundant key
+// sorting, key encoding, and bounded serialization of small or oversized fields.
+func compactInlineObjectForBudgetWithSpans(m map[string]any, budget int, rendered string, spans []renderedMapFieldSpan) (string, bool) {
+	if len(m) == 0 || budget < 64 {
+		return "", false
+	}
+	if len(spans) != len(m) {
+		return compactInlineObjectDepth(m, budget, 0)
+	}
+
+	n := len(spans)
+	wrapperBytes := 2 // '{' + '}'
+	if n > 1 {
+		wrapperBytes += n - 1 // ',' separators
+	}
+	for i := range spans {
+		wrapperBytes += spans[i].keyEnd - spans[i].keyStart
+	}
+	availVals := budget - wrapperBytes
+	if availVals < n*5 {
+		return "", false
+	}
+
+	type fieldEntry struct {
+		naturalSize int
+		naturalJSON string
+		hasNatural  bool
+	}
+	var stackEntries [16]fieldEntry
+	var entries []fieldEntry
+	if n <= len(stackEntries) {
+		entries = stackEntries[:n]
+	} else {
+		entries = make([]fieldEntry, n)
+	}
+	for i := range spans {
+		valLen := spans[i].valEnd - spans[i].valStart
+		if valLen <= availVals {
+			entries[i] = fieldEntry{
+				naturalSize: valLen,
+				naturalJSON: rendered[spans[i].valStart:spans[i].valEnd],
+				hasNatural:  true,
+			}
+			continue
+		}
+		minSize := estimateMinJSONSize(m[spans[i].key])
+		entries[i] = fieldEntry{
+			naturalSize: max(minSize, availVals+1),
+		}
+	}
+
+	var stackOrder [16]int
+	var order []int
+	if n <= len(stackOrder) {
+		order = stackOrder[:n]
+	} else {
+		order = make([]int, n)
+	}
+	for i := range n {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		if entries[a].naturalSize != entries[b].naturalSize {
+			return entries[a].naturalSize - entries[b].naturalSize
+		}
+		return a - b
+	})
+
+	var stackRenderedVals [16]string
+	var renderedVals []string
+	if n <= len(stackRenderedVals) {
+		renderedVals = stackRenderedVals[:n]
+	} else {
+		renderedVals = make([]string, n)
+	}
+	var stackOversized [16]int
+	var oversized []int
+	if n <= len(stackOversized) {
+		oversized = stackOversized[:0]
+	} else {
+		oversized = make([]int, 0, n)
+	}
+
+	rem := availVals
+	left := n
+	for _, idx := range order {
+		fairShare := rem / left
+		if entries[idx].hasNatural && entries[idx].naturalSize <= fairShare {
+			renderedVals[idx] = entries[idx].naturalJSON
+			rem -= entries[idx].naturalSize
+			left--
+		} else {
+			oversized = append(oversized, idx)
+		}
+	}
+
+	if len(oversized) > 0 {
+		remLeft := len(oversized)
+		for _, idx := range oversized {
+			share := rem / remLeft
+			comp := compactJSONValueToBudget(m[spans[idx].key], share, 1)
+			renderedVals[idx] = comp
+			rem -= len(comp)
+			remLeft--
+		}
+	}
+
+	totalLen := wrapperBytes
+	for i := range renderedVals {
+		totalLen += len(renderedVals[i])
+	}
+	if totalLen > budget {
+		return "", false
+	}
+
+	var b strings.Builder
+	b.Grow(totalLen)
+	b.WriteByte('{')
+	for i := range spans {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(rendered[spans[i].keyStart:spans[i].keyEnd])
+		b.WriteString(renderedVals[i])
+	}
+	b.WriteByte('}')
+	return b.String(), true
+}
+
 func compactInlineObjectDepth(m map[string]any, budget, depth int) (string, bool) {
 	if len(m) == 0 || budget < 8 {
 		return "", false

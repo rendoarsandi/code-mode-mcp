@@ -1,13 +1,10 @@
 package main
 
 import (
-	"bytes"
-	"encoding/json"
 	"fmt"
 	"os"
 	"strconv"
 	"strings"
-	"unsafe"
 )
 
 func appendQuoted(b *strings.Builder, s string) {
@@ -672,27 +669,37 @@ func formatExecResult(res ExecResult) string {
 		diffsLen := execDiffsNaturalLen(res.Diffs)
 		if stdoutBlockLen+diffsLen <= remain {
 			tailReserved := diffsLen + len(meta)
-			inlineBlock := renderExecInlineResultBudgeted(res, stdoutBlockLen, tailReserved, remain-stdoutBlockLen-diffsLen)
-			totalLen := stdoutBlockLen + len(inlineBlock) + diffsLen + len(meta)
-			if totalLen <= maxOutByteLimit {
-				var b strings.Builder
-				b.Grow(totalLen)
-				if res.Stdout != "" {
-					b.WriteString(trimmedStdout)
+			envelopeRemain := remain - stdoutBlockLen - diffsLen
+			avail := inlineResultAvailableBytes(res, stdoutBlockLen, tailReserved, envelopeRemain)
+			estInline := 0
+			if res.Result != nil {
+				if res.Truncated {
+					estInline = len("[result omitted: stdout truncated]\n")
+				} else if res.hasRenderedResult && len(res.renderedResult)+inlinePrefixSuffixLen <= avail {
+					estInline = len(res.renderedResult) + inlinePrefixSuffixLen
+				} else {
+					estInline = avail
+				}
+			}
+			var b strings.Builder
+			b.Grow(min(stdoutBlockLen+estInline+diffsLen+len(meta), maxOutByteLimit))
+			if res.Stdout != "" {
+				b.WriteString(trimmedStdout)
+				b.WriteByte('\n')
+			}
+			if notice.Len() > 0 {
+				b.WriteString(notice.String())
+			}
+			writeExecInlineResultBudgeted(&b, res, stdoutBlockLen, tailReserved, envelopeRemain)
+			if len(res.Diffs) > 0 {
+				b.WriteString("--- diffs ---\n")
+				for _, d := range res.Diffs {
+					b.WriteString(strings.TrimRight(d, "\n"))
 					b.WriteByte('\n')
 				}
-				if notice.Len() > 0 {
-					b.WriteString(notice.String())
-				}
-				b.WriteString(inlineBlock)
-				if len(res.Diffs) > 0 {
-					b.WriteString("--- diffs ---\n")
-					for _, d := range res.Diffs {
-						b.WriteString(strings.TrimRight(d, "\n"))
-						b.WriteByte('\n')
-					}
-				}
-				b.WriteString(meta)
+			}
+			b.WriteString(meta)
+			if b.Len() <= maxOutByteLimit {
 				return b.String()
 			}
 		}
@@ -798,6 +805,22 @@ func renderInlineResult(v any) string {
 	return marshalCompactNoEscape(v)
 }
 
+func renderInlineResultWithSpans(v any, budget int) (string, []renderedMapFieldSpan) {
+	if s, ok := v.(string); ok {
+		return s, nil
+	}
+	if m, ok := v.(map[string]any); ok {
+		if shouldRenderMultilineMap(m) {
+			return renderMultilineMapFull(m), nil
+		}
+		return marshalCompactMapWithSpans(m, budget)
+	}
+	if items, ok := extractMultilineSliceItems(v); ok {
+		return renderMultilineSliceFull(items), nil
+	}
+	return marshalCompactNoEscape(v), nil
+}
+
 func compactPrettyJSONString(s string) (string, bool) {
 	trimmed := strings.TrimSpace(s)
 	if len(trimmed) < 2 {
@@ -810,33 +833,35 @@ func compactPrettyJSONString(s string) (string, bool) {
 	if strings.IndexByte(trimmed, '\n') < 0 {
 		return s, false
 	}
-	var buf bytes.Buffer
-	buf.Grow(len(trimmed))
-	src := unsafe.Slice(unsafe.StringData(trimmed), len(trimmed))
-	if err := json.Compact(&buf, src); err != nil {
+	bp := getCompactJSONScannerBuf(len(trimmed))
+	defer putCompactJSONScannerBuf(bp)
+	out, ok := appendCompactJSON((*bp)[:0], trimmed)
+	*bp = out
+	if !ok || len(out) >= len(s) {
 		return s, false
 	}
-	if buf.Len() >= len(s) {
-		return s, false
-	}
-	out := buf.Bytes()
-	return unsafe.String(unsafe.SliceData(out), len(out)), true
+	return string(out), true
 }
 
 var renderInlineResultHook func()
 
 func renderInlineResultForBudget(v any, budget int) string {
+	s, _ := renderInlineResultForBudgetWithSpans(v, budget)
+	return s
+}
+
+func renderInlineResultForBudgetWithSpans(v any, budget int) (string, []renderedMapFieldSpan) {
 	if renderInlineResultHook != nil {
 		renderInlineResultHook()
 	}
-	s := renderInlineResult(v)
+	s, spans := renderInlineResultWithSpans(v, budget)
 	if len(s) <= budget {
-		return s
+		return s, spans
 	}
 	if compacted, ok := compactPrettyJSONString(s); ok {
-		return compacted
+		return compacted, nil
 	}
-	return s
+	return s, spans
 }
 
 func inlineResultAvailableBytes(res ExecResult, stdoutBlockLen, tailReserved, envelopeRemain int) int {
@@ -855,8 +880,9 @@ func cacheTruncatedInlineResultWithBudgets(res *ExecResult, sessionID, root stri
 	avail := inlineResultAvailableBytes(*res, stdoutBlockLen, tailReserved, envelopeRemain)
 	valBudget := max(avail-inlinePrefixSuffixLen, 0)
 
-	rendered := renderInlineResultForBudget(res.Result, valBudget)
+	rendered, spans := renderInlineResultForBudgetWithSpans(res.Result, valBudget)
 	res.renderedResult = rendered
+	res.renderedMapFields = spans
 	res.hasRenderedResult = true
 	if len(rendered) <= valBudget {
 		return
@@ -935,38 +961,47 @@ func writeResultTruncationFooter(b *strings.Builder, outputID string, shown, ori
 }
 
 func renderExecInlineResultBudgeted(res ExecResult, stdoutBlockLen, tailReserved, envelopeRemain int) string {
+	var b strings.Builder
+	writeExecInlineResultBudgeted(&b, res, stdoutBlockLen, tailReserved, envelopeRemain)
+	return b.String()
+}
+
+func writeExecInlineResultBudgeted(b *strings.Builder, res ExecResult, stdoutBlockLen, tailReserved, envelopeRemain int) {
 	if res.Result == nil {
-		return ""
+		return
 	}
 	if res.Truncated {
 		const notice = "[result omitted: stdout truncated]\n"
 		if len(notice) <= envelopeRemain {
-			return notice
+			b.WriteString(notice)
 		}
-		return ""
+		return
 	}
 	avail := inlineResultAvailableBytes(res, stdoutBlockLen, tailReserved, envelopeRemain)
 	valBudget := avail - inlinePrefixSuffixLen
 	const omittedNotice = "[result omitted: stdout filled inline budget]\n"
 	if valBudget <= 0 && len(res.Stdout) > 0 {
 		if len(omittedNotice) <= envelopeRemain {
-			return omittedNotice
+			b.WriteString(omittedNotice)
 		}
-		return ""
+		return
 	}
 	var rendered string
+	var mapSpans []renderedMapFieldSpan
 	if res.hasRenderedResult {
 		rendered = res.renderedResult
+		mapSpans = res.renderedMapFields
 	} else {
-		rendered = renderInlineResultForBudget(res.Result, max(valBudget, 0))
+		rendered, mapSpans = renderInlineResultForBudgetWithSpans(res.Result, max(valBudget, 0))
 	}
 	if len(rendered) <= valBudget {
-		var b strings.Builder
-		b.Grow(inlinePrefixSuffixLen + len(rendered))
+		if b.Len() == 0 {
+			b.Grow(inlinePrefixSuffixLen + len(rendered))
+		}
 		b.WriteString("=> ")
 		b.WriteString(rendered)
 		b.WriteByte('\n')
-		return b.String()
+		return
 	}
 	origLen := len(rendered)
 	hintSuffix := ""
@@ -981,16 +1016,17 @@ func renderExecInlineResultBudgeted(res ExecResult, stdoutBlockLen, tailReserved
 		if shouldRenderMultilineMap(m) {
 			compacted, okCompact = compactMultilineMapForBudget(m, compactBudget)
 		} else {
-			compacted, okCompact = compactInlineObjectForBudget(m, compactBudget)
+			compacted, okCompact = compactInlineObjectForBudgetWithSpans(m, compactBudget, rendered, mapSpans)
 		}
 		if okCompact {
-			var b strings.Builder
-			b.Grow(inlinePrefixSuffixLen + len(compacted) + compactFooterLen)
+			if b.Len() == 0 {
+				b.Grow(inlinePrefixSuffixLen + len(compacted) + compactFooterLen)
+			}
 			b.WriteString("=> ")
 			b.WriteString(compacted)
 			b.WriteByte('\n')
-			writeCompactedResultFooter(&b, res.resultOutputId, len(compacted), origLen, len(m), hintSuffix)
-			return b.String()
+			writeCompactedResultFooter(b, res.resultOutputId, len(compacted), origLen, len(m), hintSuffix)
+			return
 		}
 	} else if rv, ok := isCompactableSlice(res.Result); ok {
 		totalItems := rv.Len()
@@ -1005,35 +1041,36 @@ func renderExecInlineResultBudgeted(res ExecResult, stdoutBlockLen, tailReserved
 			compacted, shownItems, okCompact = compactTopLevelJSONSliceForBudget(rv, compactBudget)
 		}
 		if okCompact {
-			var b strings.Builder
-			b.Grow(inlinePrefixSuffixLen + len(compacted) + compactFooterLen)
+			if b.Len() == 0 {
+				b.Grow(inlinePrefixSuffixLen + len(compacted) + compactFooterLen)
+			}
 			b.WriteString("=> ")
 			b.WriteString(compacted)
 			b.WriteByte('\n')
-			writeCompactedSliceFooter(&b, res.resultOutputId, len(compacted), origLen, shownItems, totalItems, hintSuffix)
-			return b.String()
+			writeCompactedSliceFooter(b, res.resultOutputId, len(compacted), origLen, shownItems, totalItems, hintSuffix)
+			return
 		}
 	}
 	footerLen := resultTruncationFooterMaxLen(res.resultOutputId, origLen, hintSuffix)
 	truncBudget := avail - inlinePrefixSuffixLen - footerLen
 	if truncBudget < 32 && len(res.Stdout) > 0 {
 		if len(omittedNotice) <= envelopeRemain {
-			return omittedNotice
+			b.WriteString(omittedNotice)
 		}
-		return ""
+		return
 	}
 	if truncBudget <= 0 {
 		if len(omittedNotice) <= envelopeRemain {
-			return omittedNotice
+			b.WriteString(omittedNotice)
 		}
-		return ""
+		return
 	}
 	shown := trimUTF8Prefix(rendered, truncBudget)
-	var b strings.Builder
-	b.Grow(inlinePrefixSuffixLen + len(shown) + footerLen)
+	if b.Len() == 0 {
+		b.Grow(inlinePrefixSuffixLen + len(shown) + footerLen)
+	}
 	b.WriteString("=> ")
 	b.WriteString(shown)
 	b.WriteByte('\n')
-	writeResultTruncationFooter(&b, res.resultOutputId, len(shown), origLen, hintSuffix)
-	return b.String()
+	writeResultTruncationFooter(b, res.resultOutputId, len(shown), origLen, hintSuffix)
 }
