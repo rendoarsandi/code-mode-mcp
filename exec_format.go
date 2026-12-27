@@ -18,12 +18,16 @@ func appendInt(b *strings.Builder, n int64) {
 }
 
 func decimalLen(n int) int {
-	if n < 0 {
-		return 1 + decimalLen(-n)
-	}
+	var u uint64
 	d := 1
-	for n >= 10 {
-		n /= 10
+	if n < 0 {
+		d = 2
+		u = uint64(-n)
+	} else {
+		u = uint64(n)
+	}
+	for u >= 10 {
+		u /= 10
 		d++
 	}
 	return d
@@ -678,7 +682,7 @@ func formatExecResult(res ExecResult) string {
 				} else if res.hasRenderedResult && len(res.renderedResult)+inlinePrefixSuffixLen <= avail {
 					estInline = len(res.renderedResult) + inlinePrefixSuffixLen
 				} else {
-					estInline = avail
+					estInline = min(avail, 512)
 				}
 			}
 			var b strings.Builder
@@ -802,6 +806,9 @@ func renderInlineResult(v any) string {
 	if items, ok := extractMultilineSliceItems(v); ok {
 		return renderMultilineSliceFull(items)
 	}
+	if ss, ok := extractSearchSlice(v); ok {
+		return renderSearchSliceFull(ss)
+	}
 	return marshalCompactNoEscape(v)
 }
 
@@ -817,6 +824,9 @@ func renderInlineResultWithSpans(v any, budget int) (string, []renderedMapFieldS
 	}
 	if items, ok := extractMultilineSliceItems(v); ok {
 		return renderMultilineSliceFull(items), nil
+	}
+	if ss, ok := extractSearchSlice(v); ok {
+		return renderSearchSliceFull(ss), nil
 	}
 	return marshalCompactNoEscape(v), nil
 }
@@ -836,8 +846,11 @@ func compactPrettyJSONString(s string) (string, bool) {
 	bp := getCompactJSONScannerBuf(len(trimmed))
 	defer putCompactJSONScannerBuf(bp)
 	out, ok := appendCompactJSON((*bp)[:0], trimmed)
+	if !ok {
+		return s, false
+	}
 	*bp = out
-	if !ok || len(out) >= len(s) {
+	if len(out) >= len(s) {
 		return s, false
 	}
 	return string(out), true
@@ -1034,9 +1047,12 @@ func writeExecInlineResultBudgeted(b *strings.Builder, res ExecResult, stdoutBlo
 		compactBudget := avail - inlinePrefixSuffixLen - compactFooterLen
 		var compacted string
 		var shownItems int
+		var itemTruncated bool
 		var okCompact bool
 		if items, isML := extractMultilineSliceItems(res.Result); isML {
 			compacted, shownItems, okCompact = compactMultilineSliceForBudget(items, compactBudget)
+		} else if ss, isSearch := extractSearchSlice(res.Result); isSearch {
+			compacted, shownItems, itemTruncated, okCompact = compactSearchSliceForBudget(ss, compactBudget)
 		} else {
 			compacted, shownItems, okCompact = compactTopLevelJSONSliceForBudget(rv, compactBudget)
 		}
@@ -1047,7 +1063,7 @@ func writeExecInlineResultBudgeted(b *strings.Builder, res ExecResult, stdoutBlo
 			b.WriteString("=> ")
 			b.WriteString(compacted)
 			b.WriteByte('\n')
-			writeCompactedSliceFooter(b, res.resultOutputId, len(compacted), origLen, shownItems, totalItems, hintSuffix)
+			writeCompactedSliceFooter(b, res.resultOutputId, len(compacted), origLen, shownItems, totalItems, itemTruncated, hintSuffix)
 			return
 		}
 	}

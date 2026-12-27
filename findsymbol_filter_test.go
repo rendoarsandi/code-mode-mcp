@@ -1116,7 +1116,7 @@ func TestMayDeclareNonGoSymbol_UnitCases(t *testing.T) {
 		{"java_class", ".java", "TargetClass", "class TargetClass {\n}\n", true},
 		{"java_interface", ".java", "TargetIface", "interface TargetIface {\n}\n", true},
 		{"java_method", ".java", "targetMethod", "class A {\n    public targetMethod(int x) {\n        return x;\n    }\n}\n", true},
-		{"java_receiver_paren_same_line_decoy", ".java", "Target", "func (r *Target) Target() {}\n", true},
+		{"java_receiver_paren_same_line_match", ".java", "Target", "func (r *Target) Target() {}\n", true},
 		{"cpp_decoy", ".cpp", "TargetClass", "#include \"TargetClass.hpp\"\nvoid run() { TargetClass c; }\n", false},
 		{"cpp_class", ".cpp", "TargetClass", "class TargetClass {\npublic:\n    int v;\n};\n", true},
 		{"cpp_method", ".cpp", "targetMethod", "class A {\n    targetMethod(int x) {\n        return x;\n    }\n};\n", true},

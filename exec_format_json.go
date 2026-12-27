@@ -650,8 +650,9 @@ var compactJSONScannerBufPool = sync.Pool{
 
 func getCompactJSONScannerBuf(hint int) *[]byte {
 	bp := compactJSONScannerBufPool.Get().(*[]byte)
-	if hint > cap(*bp) && hint <= compactJSONPoolMaxBufCap {
-		*bp = make([]byte, 0, hint)
+	prealloc := min(hint, 64*1024)
+	if prealloc > cap(*bp) {
+		*bp = make([]byte, 0, prealloc)
 	} else {
 		*bp = (*bp)[:0]
 	}
@@ -670,7 +671,7 @@ func isJSONHexDigit(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
-// appendCompactJSON validates src as strict RFC 8259 JSON and appends its
+// appendCompactJSON validates src matching encoding/json.Compact (including nesting depth <= 10000) and appends its
 // whitespace-compacted byte representation to dst in a single pass.
 func appendCompactJSON(dst []byte, src string) ([]byte, bool) {
 	const (
