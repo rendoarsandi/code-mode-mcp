@@ -6470,13 +6470,13 @@ func TestFSWriteCommitRevertReadOnlyGuards(t *testing.T) {
 	res := runCodeExec(ExecRequest{
 		Cwd:      ws,
 		ReadOnly: true,
-		Code:     `({ write: typeof fs.write, commit: typeof fs.commit, revert: typeof fs.revert })`,
+		Code:     `({ write: typeof fs.write, append: typeof fs.append, commit: typeof fs.commit, revert: typeof fs.revert })`,
 	})
 	if res.Error != "" {
 		t.Fatalf("unexpected error: %s", res.Error)
 	}
 	m := res.Result.(map[string]any)
-	for _, k := range []string{"write", "commit", "revert"} {
+	for _, k := range []string{"write", "append", "commit", "revert"} {
 		if m[k] != "undefined" {
 			t.Fatalf("expected fs.%s to be undefined in read-only mode, got %v", k, m[k])
 		}
@@ -6491,6 +6491,7 @@ func TestFSWriteCommitRevertReadOnlyGuards(t *testing.T) {
 		wantErr string
 	}{
 		{name: "write", fn: fsWrite, wantErr: "fs.write is disabled in read-only mode (code_read)"},
+		{name: "append", fn: fsAppend, wantErr: "fs.append is disabled in read-only mode (code_read)"},
 		{name: "commit", fn: fsCommit, wantErr: "fs.commit is disabled in read-only mode (code_read)"},
 		{name: "revert", fn: fsRevert, wantErr: "fs.revert is disabled in read-only mode (code_read)"},
 	}

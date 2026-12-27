@@ -82,8 +82,8 @@ Examples:
   go run ./cmd/bench offline
   go run ./cmd/bench offline -json bench-offline.json
   go run ./cmd/bench mcp -server ./bin/code-mode-mcp -results .bench-results.json
-  go run ./cmd/bench live -provider mock -arms native,hybrid
-  go run ./cmd/bench worktree -repo /path/to/repo -model gemini-4-neon-low -effort low -arms native,hybrid -prompt "..." -verify "go test ./..."`)
+  go run ./cmd/bench live -provider mock -arms native,codemode
+  go run ./cmd/bench worktree -repo /path/to/repo -model gemini-4-neon-low -effort low -arms native,codemode -prompt "..." -verify "go test ./..."`)
 }
 
 func findRepoRoot() string {
@@ -195,7 +195,7 @@ func runLiveCLI(args []string, stdout, stderr io.Writer, deps benchDeps) int {
 	serverBin := fs.String("server", "", "Path to prebuilt code-mode-mcp binary (auto-built if empty)")
 	provider := fs.String("provider", "mock", "LLM provider: mock (direct API-key providers are disabled; use 'mcp' subcommand)")
 	model := fs.String("model", "mock-deterministic", "Model label for report metadata")
-	armsCSV := fs.String("arms", "native,hybrid", "Comma-separated arms: native,hybrid,codemode")
+	armsCSV := fs.String("arms", "native,codemode", "Comma-separated arms: native,codemode")
 	tasksCSV := fs.String("tasks", "", "Optional comma-separated task IDs (default: all)")
 	label := fs.String("label", "", "Optional experiment label")
 	maxTurns := fs.Int("max-turns", 20, "Max turns per task")
@@ -247,7 +247,7 @@ func runWorktreeCLI(args []string, stdout, stderr io.Writer, deps benchDeps) int
 	gitRef := fs.String("ref", "HEAD", "Git ref/commit/branch to detach worktrees at (default HEAD)")
 	model := fs.String("model", "gemini-4-neon-low", "Model ID for agy CLI (e.g. gemini-4-neon-low)")
 	effort := fs.String("effort", "low", "Reasoning effort for agy CLI (none|low|medium|high|xhigh|max)")
-	armsCSV := fs.String("arms", "native,hybrid", "Comma-separated arms: native,hybrid,codemode")
+	armsCSV := fs.String("arms", "native,codemode", "Comma-separated arms: native,codemode")
 	taskID := fs.String("task-id", "worktree-task", "Task identifier for reporting")
 	taskTitle := fs.String("task-title", "", "Optional human-readable task title")
 	prompt := fs.String("prompt", "", "Task prompt text (or use -prompt-file)")

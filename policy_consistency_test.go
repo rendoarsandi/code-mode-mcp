@@ -35,10 +35,8 @@ func TestPolicyReadThresholdConsistency(t *testing.T) {
 		"serverInstructions":          serverInstructions,
 		"toolsList()":                 string(toolsJSON),
 		"ArmPolicyPrompt(native)":     bench.ArmPolicyPrompt("native"),
-		"ArmPolicyPrompt(hybrid)":     bench.ArmPolicyPrompt("hybrid"),
 		"ArmPolicyPrompt(codemode)":   bench.ArmPolicyPrompt("codemode"),
 		"WorktreeArmPrompt(native)":   bench.WorktreeArmPrompt("native", "/tmp/wt", "task"),
-		"WorktreeArmPrompt(hybrid)":   bench.WorktreeArmPrompt("hybrid", "/tmp/wt", "task"),
 		"WorktreeArmPrompt(codemode)": bench.WorktreeArmPrompt("codemode", "/tmp/wt", "task"),
 	}
 
@@ -49,15 +47,13 @@ func TestPolicyReadThresholdConsistency(t *testing.T) {
 		}
 	}
 
-	// All eight policy surfaces must state both <=8KB (fs.readMany) and >8KB (parallel code_read).
+	// All six policy surfaces must state both <=8KB (fs.readMany) and >8KB (parallel code_read).
 	policySurfaces := map[string]string{
 		"AGENTS.md":                   surfaces["AGENTS.md"],
 		"README.md":                   surfaces["README.md"],
 		"skills/code-mode/SKILL.md":   surfaces["skills/code-mode/SKILL.md"],
 		"serverInstructions":          surfaces["serverInstructions"],
-		"ArmPolicyPrompt(hybrid)":     surfaces["ArmPolicyPrompt(hybrid)"],
 		"ArmPolicyPrompt(codemode)":   surfaces["ArmPolicyPrompt(codemode)"],
-		"WorktreeArmPrompt(hybrid)":   surfaces["WorktreeArmPrompt(hybrid)"],
 		"WorktreeArmPrompt(codemode)": surfaces["WorktreeArmPrompt(codemode)"],
 	}
 	for name, content := range policySurfaces {
@@ -135,27 +131,7 @@ func TestPolicyTieredShellConsistency(t *testing.T) {
 	}
 }
 
-func TestBenchmarkHybridArmShellParity(t *testing.T) {
-	armHybrid := bench.ArmPolicyPrompt("hybrid")
-	wtHybrid := bench.WorktreeArmPrompt("hybrid", "/tmp/wt", "sample task")
-
-	for name, prompt := range map[string]string{
-		"ArmPolicyPrompt(hybrid)":   armHybrid,
-		"WorktreeArmPrompt(hybrid)": wtHybrid,
-	} {
-		if !strings.Contains(prompt, "run_command") {
-			t.Errorf("%s must mandate native run_command for builds/tests", name)
-		}
-		if strings.Contains(prompt, "sh.check") {
-			t.Errorf("%s must not reference sh.check; hybrid arm assigns builds/tests to native run_command", name)
-		}
-		for _, want := range []string{"read_file", "1-2", "edit_file", "1-9", "code_exec", "10+"} {
-			if !strings.Contains(prompt, want) {
-				t.Errorf("%s missing expected hybrid rule token %q", name, want)
-			}
-		}
-	}
-
+func TestBenchmarkCodemodeArmParity(t *testing.T) {
 	// Pure codemode arm in worktree_runner.go must continue using sh.check.
 	wtCodemode := bench.WorktreeArmPrompt("codemode", "/tmp/wt", "sample task")
 	if !strings.Contains(wtCodemode, "sh.check") {
@@ -294,10 +270,9 @@ func TestAgentsPackageAndModuleInventory(t *testing.T) {
 }
 
 func TestWorktreeArmPromptSignaturesAndHelpers(t *testing.T) {
-	hybrid := bench.WorktreeArmPrompt("hybrid", "/tmp/wt", "sample task")
 	codemode := bench.WorktreeArmPrompt("codemode", "/tmp/wt", "sample task")
 
-	// Both hybrid and codemode prompts must show fs.glob, fs.list, fs.exists, and optional '?' markers on search and read helpers.
+	// Codemode prompt must show fs.glob, fs.list, fs.exists, and optional '?' markers on search and read helpers.
 	optionalSigs := []string{
 		"fs.glob(pat?, opts?)",
 		"fs.list(dir?, opts?)",
@@ -310,7 +285,6 @@ func TestWorktreeArmPromptSignaturesAndHelpers(t *testing.T) {
 		"fs.read(path, start?, end?)",
 	}
 	for name, prompt := range map[string]string{
-		"WorktreeArmPrompt(hybrid)":   hybrid,
 		"WorktreeArmPrompt(codemode)": codemode,
 	} {
 		if strings.Contains(prompt, "not fs.list") {
@@ -344,7 +318,6 @@ func TestWorktreeArmPromptSignaturesAndHelpers(t *testing.T) {
 func TestDocSurfacesRuntimeParity(t *testing.T) {
 	readme := readPolicyFile(t, "README.md")
 	skill := readPolicyFile(t, "skills/code-mode/SKILL.md")
-	hybrid := bench.WorktreeArmPrompt("hybrid", "/tmp/wt", "sample task")
 	codemode := bench.WorktreeArmPrompt("codemode", "/tmp/wt", "sample task")
 
 	// Multi-file fs.replaceAll signature, array optional:true default, and batch return shape.
@@ -382,7 +355,6 @@ func TestDocSurfacesRuntimeParity(t *testing.T) {
 	for name, content := range map[string]string{
 		"README.md":                   readme,
 		"skills/code-mode/SKILL.md":   skill,
-		"WorktreeArmPrompt(hybrid)":   hybrid,
 		"WorktreeArmPrompt(codemode)": codemode,
 	} {
 		if !strings.Contains(content, "fs.exists(path)") {

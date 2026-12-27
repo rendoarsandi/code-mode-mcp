@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -37,6 +38,57 @@ func fsWrite(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	}
 	sb.ledger.recordStep(fmt.Sprintf("fs.write(%q)", rel))
 	return vm.ToValue(map[string]any{"written": !sb.dryRun, "dryRun": sb.dryRun, "file": rel, "bytes": len(content)})
+}
+
+func fsAppend(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
+	const sig = "fs.append(path, content)"
+	if sb.readOnly {
+		panic(vm.NewGoError(errors.New("fs.append is disabled in read-only mode (code_read)")))
+	}
+	pathArg := requireJSTrimmedStringArg(vm, call, 0, sig, "path")
+	content := requireJSStringArg(vm, call, 1, sig, "content")
+	abs, rel, err := sb.resolvePath(pathArg)
+	if err != nil {
+		panic(vm.NewGoError(err))
+	}
+	if err := sb.checkWriteAllowed(abs, rel); err != nil {
+		panic(vm.NewGoError(err))
+	}
+	_, wasStaged := sb.staged[abs]
+	existing, err := sb.readFileBytes(abs)
+	existed := true
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			panic(vm.NewGoError(err))
+		}
+		existed = false
+		existing = nil
+	}
+	if len(content) == 0 && existed {
+		return vm.ToValue(map[string]any{"ok": true, "changed": false, "written": false, "dryRun": sb.dryRun, "file": rel, "bytes": len(existing), "appended": 0})
+	}
+	existLen := int64(len(existing))
+	addLen := int64(len(content))
+	if addLen > math.MaxInt64-existLen {
+		panic(vm.NewGoError(writeQuotaExceededError()))
+	}
+	outLen := existLen + addLen
+	if outLen > sb.ledger.remainingWriteBytes() || outLen > int64(math.MaxInt) {
+		panic(vm.NewGoError(writeQuotaExceededError()))
+	}
+	newBytes := make([]byte, int(outLen))
+	n := copy(newBytes, existing)
+	copy(newBytes[n:], content)
+	hasOrig := !wasStaged && existed
+	var orig []byte
+	if hasOrig {
+		orig = existing
+	}
+	if err := sb.stageWriteResolved(abs, rel, newBytes, orig, hasOrig); err != nil {
+		panic(vm.NewGoError(err))
+	}
+	sb.ledger.recordStep(fmt.Sprintf("fs.append(%q)", rel))
+	return vm.ToValue(map[string]any{"ok": true, "changed": true, "written": !sb.dryRun, "dryRun": sb.dryRun, "file": rel, "bytes": len(newBytes), "appended": len(content)})
 }
 
 func fsCommit(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
@@ -978,4 +1030,143 @@ func findLineRangeBounds(data []byte, startLine, endLine int) (startOff, startEn
 		pos = lineEnd + 1
 		line++
 	}
+}
+
+func stageRequestEdits(sb *sandbox, req ExecRequest, cfg execConfig, start time.Time) *ExecResult {
+	if len(req.Edits) == 0 {
+		return nil
+	}
+	fail := func(idx int, errMsg string) *ExecResult {
+		rolledBack := sb.atomic && !sb.dryRun && len(sb.stagedOrder) > 0
+		res := ExecResult{
+			DryRun:               sb.dryRun,
+			RolledBack:           rolledBack,
+			CompletedBeforeError: sb.ledger.snapshotSteps(),
+			SessionId:            cfg.sessionID,
+			DurationMs:           time.Since(start).Milliseconds(),
+			Error:                fmt.Sprintf("edits[%d]: %s", idx, errMsg),
+			maxOut:               cfg.maxOut,
+			resolvedCwd:          sb.root,
+		}
+		attachCommittedDiffs(sb, &res)
+		return &res
+	}
+
+	for i, ed := range req.Edits {
+		if sb.ctx != nil && sb.ctx.Err() != nil {
+			return fail(i, sb.ctx.Err().Error())
+		}
+		abs, rel, err := sb.resolvePath(ed.Path)
+		if err != nil {
+			return fail(i, err.Error())
+		}
+		if err := sb.checkWriteAllowed(abs, rel); err != nil {
+			return fail(i, err.Error())
+		}
+		_, wasStaged := sb.staged[abs]
+		data, err := sb.readFileBytes(abs)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) && ed.Optional {
+				continue
+			}
+			if ed.Soft {
+				sb.ledger.recordStep(fmt.Sprintf("edits[%d] skipped(%q)", i, rel))
+				continue
+			}
+			return fail(i, err.Error())
+		}
+		if ed.StartLine > 0 {
+			startOff, startEnd, endOff, endEnd, ok := findLineRangeBounds(data, ed.StartLine, ed.EndLine)
+			if !ok {
+				totalLines := bytes.Count(data, []byte{'\n'}) + 1
+				msg := fmt.Sprintf("invalid line range %d..%d for %s (%d lines)", ed.StartLine, ed.EndLine, rel, totalLines)
+				if ed.Soft {
+					sb.ledger.recordStep(fmt.Sprintf("edits[%d] skipped(%q)", i, rel))
+					continue
+				}
+				return fail(i, msg)
+			}
+			if ed.ExpectStart != "" && !bytes.Contains(data[startOff:startEnd], []byte(ed.ExpectStart)) {
+				msg := fmt.Sprintf("line %d in %s does not contain expectStart %q (got %q)", ed.StartLine, rel, ed.ExpectStart, string(bytes.TrimSpace(data[startOff:startEnd])))
+				if ed.Soft {
+					sb.ledger.recordStep(fmt.Sprintf("edits[%d] skipped(%q)", i, rel))
+					continue
+				}
+				return fail(i, msg)
+			}
+			if ed.ExpectEnd != "" && !bytes.Contains(data[endOff:endEnd], []byte(ed.ExpectEnd)) {
+				msg := fmt.Sprintf("line %d in %s does not contain expectEnd %q (got %q)", ed.EndLine, rel, ed.ExpectEnd, string(bytes.TrimSpace(data[endOff:endEnd])))
+				if ed.Soft {
+					sb.ledger.recordStep(fmt.Sprintf("edits[%d] skipped(%q)", i, rel))
+					continue
+				}
+				return fail(i, msg)
+			}
+			spliceStart, spliceEnd := startOff, endEnd
+			if ed.Replacement == "" {
+				switch {
+				case endEnd < len(data):
+					spliceEnd = endEnd + 1
+				case startOff > 0:
+					spliceStart = startOff - 1
+				default:
+					spliceStart = 0
+					spliceEnd = len(data)
+				}
+			}
+			if len(ed.Replacement) == spliceEnd-spliceStart && string(data[spliceStart:spliceEnd]) == ed.Replacement {
+				continue
+			}
+			prefixSuffixLen := int64(spliceStart) + int64(len(data)-spliceEnd)
+			repLen := int64(len(ed.Replacement))
+			if repLen > math.MaxInt64-prefixSuffixLen {
+				return fail(i, writeQuotaExceededError().Error())
+			}
+			outLen := prefixSuffixLen + repLen
+			if outLen > sb.ledger.remainingWriteBytes() || outLen > int64(math.MaxInt) {
+				return fail(i, writeQuotaExceededError().Error())
+			}
+			newBytes := make([]byte, int(outLen))
+			n := copy(newBytes, data[:spliceStart])
+			n += copy(newBytes[n:], ed.Replacement)
+			copy(newBytes[n:], data[spliceEnd:])
+			if err := sb.stageWriteResolved(abs, rel, newBytes, data, !wasStaged); err != nil {
+				return fail(i, err.Error())
+			}
+			sb.ledger.recordStep(fmt.Sprintf("edits[%d](%q)", i, rel))
+			continue
+		}
+
+		spec := fsEditSpec{
+			target:      ed.Target,
+			replacement: ed.Replacement,
+			opts: fsEditOpts{
+				optional:        ed.Optional,
+				soft:            ed.Soft,
+				replaceAll:      ed.ReplaceAll,
+				wholeWord:       ed.WholeWord,
+				expectCount:     ed.ExpectCount,
+				maxReplacements: ed.MaxReplacements,
+			},
+		}
+		newBytes, _, applied, editFail := applyFSEditSpecBounded(data, rel, i, spec, true, "edits", sb.ledger.remainingWriteBytes())
+		if editFail != nil {
+			if editFail.err != nil {
+				return fail(i, editFail.err.Error())
+			}
+			if editFail.soft {
+				sb.ledger.recordStep(fmt.Sprintf("edits[%d] skipped(%q)", i, rel))
+				continue
+			}
+			return fail(i, editFail.msg)
+		}
+		if !applied {
+			continue
+		}
+		if err := sb.stageWriteResolved(abs, rel, newBytes, data, !wasStaged); err != nil {
+			return fail(i, err.Error())
+		}
+		sb.ledger.recordStep(fmt.Sprintf("edits[%d](%q)", i, rel))
+	}
+	return nil
 }

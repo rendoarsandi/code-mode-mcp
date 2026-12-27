@@ -78,6 +78,9 @@ var fsReadWriteDescriptor = extendHostAPIDescriptor(fsReadOnlyDescriptor,
 	hostAPIMethodEntry{"write", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
 		return fsWrite(vm, getSB(), call)
 	}},
+	hostAPIMethodEntry{"append", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		return fsAppend(vm, getSB(), call)
+	}},
 	hostAPIMethodEntry{"commit", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
 		return fsCommit(vm, getSB(), call)
 	}},

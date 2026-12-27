@@ -93,6 +93,7 @@ func TestExecRequestSchemaParity(t *testing.T) {
 	// Write/shell-only fields exposed on code_exec but excluded from code_read.
 	writeOnly := map[string]bool{
 		"files":      true,
+		"edits":      true,
 		"dryRun":     true,
 		"atomic":     true,
 		"diffMode":   true,
@@ -490,6 +491,8 @@ func expectedSchemaTypeForGoType(t *testing.T, fieldName string, typ reflect.Typ
 		return "boolean"
 	case reflect.Map:
 		return "object"
+	case reflect.Slice:
+		return "array"
 	default:
 		t.Fatalf("unsupported ExecRequest field %q type %s in schema contract test", fieldName, typ)
 		return ""

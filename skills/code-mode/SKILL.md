@@ -17,7 +17,7 @@ Batch discovery, reads, and atomic cross-file edits via `code-mode` MCP (`code_r
 ## Tool Split
 
 - **`code_read` (default for all text reads/search/git/zip):** `fs.glob(pat?, {maxFiles?,maxDepth?,ignore?})`, `fs.list(dir?, {recursive?,maxDepth?,maxFiles?,ignore?})`, `fs.exists(path)`, `fs.stat(p)`, `fs.read(p,s?,e?)`, `fs.readLines(p,s?,e?)`, `fs.readMany(paths,opts?)` (`<=8KB` or JS filtering), `fs.readSmart(pOrArr,opts?)`, `fs.symbols(p)`, `fs.readFn(p,symOrArr,maxLines?)`, `fs.readFnAt(p,line,maxLines?)`, `fs.grep(re,globOrDir?,opts?)`, `fs.grepMany(pats,globOrDir?,opts?)`, `fs.grepFn`, `fs.findSymbol`, `fs.callers`, `git.{status,diff,log,show}`, `zip.{list,read,grep}`.
-- **`code_exec` (default for all text edits/writes):** atomic `fs.edit` / `fs.replaceAll(pathOrPaths, target, rep, opts?)` / `fs.editLines` / `fs.write` (defaults to `diffMode: "stat"`; `dryRun: true` previews `"compact"` diffs). Pass Go/backtick/multiline files via top-level `files: [{path,content}]` or `vars` + `fs.write` — never JS template literals/`String.raw`.
+- **`code_exec` (default for all text edits/writes):** prefer flat JS `code` (`fs.edit`, `fs.editLines`, `fs.append` for adding tests/code at EOF, `fs.replaceAll(pathOrPaths, target, rep, opts?)`, `fs.write`; defaults to `diffMode: "stat"`, `dryRun: true` previews `"compact"` diffs). Use `files: [{path,content}]` or `vars` + `fs.write` for Go/backtick/multiline files (never JS template literals/`String.raw`), or optional top-level `edits: [{path,target,replacement,...}]` for short exact edits.
 - **Tiered shell:** default to native `run_command` for long builds, linters, full test suites, dev servers, and worktree git commands; use `code_exec` `sh.run` / `sh.check` for short, bounded verification or single-turn edit+verify loops.
 - **Native fallback:** `read_file` only for binary/media or MCP schemas; `edit_file`/`write_file` only if MCP is unavailable or out-of-jail.
 
@@ -32,4 +32,4 @@ Batch discovery, reads, and atomic cross-file edits via `code-mode` MCP (`code_r
 
 - **Optional Fast Check — Temp Script:** `var f = sh.tmpFile("Check.java", src); sh.run(\`javac "${f}"\`, { tail: 20, print: true });`
 - **Optional Fast Check — Distilled Verify:** `var t = sh.check("go test ./pkg/..."); print("ok=" + t.ok + " code=" + t.code);`
-- **Optional Fast Check — Edit + Verify:** `fs.replaceAll(files, "old", "new", { wholeWord: true }); var t = sh.check("go test ./..."); print(t.ok, t.code);`
+- **Optional Fast Check — Edit + Verify:** `var files = [...new Set(fs.grep("\\bOld\\b", ".", {maxHits:1000}).map(h => h.file))]; var r = fs.replaceAll(files, "Old", "New", { wholeWord: true }); var t = sh.check("go test ./..."); return { n: r.filesChanged, occ: r.totalOccurrences, ok: t.ok, code: t.code };`

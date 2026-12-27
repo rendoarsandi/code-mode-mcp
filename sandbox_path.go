@@ -121,6 +121,188 @@ func validateFilesMapPath(relPath string) error {
 	return nil
 }
 
+// StagedEdit describes a single declarative edit applied via top-level code_exec `edits`.
+// Supports exact/replaceAll/wholeWord target-replacement matching (aliases old/new,
+// find/replace, all) or 1-based inclusive line-range replacement via startLine/endLine.
+type StagedEdit struct {
+	Path            string `json:"path"`
+	Target          string `json:"target,omitempty"`
+	Replacement     string `json:"replacement"`
+	ReplaceAll      bool   `json:"replaceAll,omitempty"`
+	WholeWord       bool   `json:"wholeWord,omitempty"`
+	Optional        bool   `json:"optional,omitempty"`
+	Soft            bool   `json:"soft,omitempty"`
+	ExpectCount     int    `json:"expectCount,omitempty"`
+	MaxReplacements int    `json:"maxReplacements,omitempty"`
+	StartLine       int    `json:"startLine,omitempty"`
+	EndLine         int    `json:"endLine,omitempty"`
+	ExpectStart     string `json:"expectStart,omitempty"`
+	ExpectEnd       string `json:"expectEnd,omitempty"`
+}
+
+// UnmarshalJSON strictly decodes a StagedEdit object, rejecting unknown fields
+// and non-string/null required values so malformed edits never silently no-op.
+func (e *StagedEdit) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New(`expected {"path","target","replacement"} or {"path","startLine","endLine","replacement"} object`)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err != nil {
+		return fmt.Errorf("invalid edit object: %w", err)
+	}
+	validKeys := map[string]bool{
+		"path": true, "target": true, "old": true, "find": true,
+		"replacement": true, "new": true, "replace": true,
+		"replaceAll": true, "all": true, "wholeWord": true,
+		"optional": true, "soft": true,
+		"expectCount": true, "maxReplacements": true,
+		"startLine": true, "endLine": true,
+		"expectStart": true, "expectEnd": true,
+	}
+	for _, k := range slices.Sorted(maps.Keys(fields)) {
+		if !validKeys[k] {
+			return fmt.Errorf("unknown field %q", k)
+		}
+	}
+	var out StagedEdit
+	readStr := func(keys ...string) (string, bool, error) {
+		for _, k := range keys {
+			raw, ok := fields[k]
+			if !ok {
+				continue
+			}
+			rt := bytes.TrimSpace(raw)
+			if bytes.Equal(rt, []byte("null")) {
+				return "", false, fmt.Errorf("field %q must not be null", k)
+			}
+			var s string
+			if err := json.Unmarshal(rt, &s); err != nil {
+				return "", false, fmt.Errorf("field %q must be a string (%w)", k, err)
+			}
+			return s, true, nil
+		}
+		return "", false, nil
+	}
+	readBool := func(keys ...string) (bool, error) {
+		for _, k := range keys {
+			raw, ok := fields[k]
+			if !ok {
+				continue
+			}
+			rt := bytes.TrimSpace(raw)
+			var b bool
+			if err := json.Unmarshal(rt, &b); err != nil {
+				return false, fmt.Errorf("field %q must be a boolean (%w)", k, err)
+			}
+			return b, nil
+		}
+		return false, nil
+	}
+	readInt := func(key string) (int, bool, error) {
+		raw, ok := fields[key]
+		if !ok {
+			return 0, false, nil
+		}
+		rt := bytes.TrimSpace(raw)
+		var n int
+		if err := json.Unmarshal(rt, &n); err != nil {
+			return 0, false, fmt.Errorf("field %q must be an integer (%w)", key, err)
+		}
+		return n, true, nil
+	}
+
+	p, hasPath, err := readStr("path")
+	if err != nil {
+		return err
+	}
+	if !hasPath || strings.TrimSpace(p) == "" {
+		return errors.New(`missing non-empty string field "path"`)
+	}
+	if err := validateFilesMapPath(p); err != nil {
+		return err
+	}
+	out.Path = strings.TrimSpace(p)
+
+	rep, hasRep, err := readStr("replacement", "new", "replace")
+	if err != nil {
+		return err
+	}
+	if !hasRep {
+		return errors.New(`missing non-null string field "replacement"`)
+	}
+	out.Replacement = rep
+
+	tgt, hasTgt, err := readStr("target", "old", "find")
+	if err != nil {
+		return err
+	}
+	sl, hasSL, err := readInt("startLine")
+	if err != nil {
+		return err
+	}
+	el, hasEL, err := readInt("endLine")
+	if err != nil {
+		return err
+	}
+	if hasSL || hasEL {
+		if hasTgt {
+			return errors.New("cannot combine target with startLine/endLine")
+		}
+		if !hasSL || !hasEL || sl < 1 || el < sl {
+			return errors.New("startLine and endLine must satisfy 1 <= startLine <= endLine")
+		}
+		out.StartLine = sl
+		out.EndLine = el
+	} else {
+		if !hasTgt || tgt == "" {
+			return errors.New(`missing non-empty string field "target" (or specify startLine/endLine)`)
+		}
+		out.Target = tgt
+	}
+
+	if out.ReplaceAll, err = readBool("replaceAll", "all"); err != nil {
+		return err
+	}
+	if out.WholeWord, err = readBool("wholeWord"); err != nil {
+		return err
+	}
+	if out.Optional, err = readBool("optional"); err != nil {
+		return err
+	}
+	if out.Soft, err = readBool("soft"); err != nil {
+		return err
+	}
+	if n, ok, err := readInt("expectCount"); err != nil {
+		return err
+	} else if ok {
+		if n < 0 {
+			return errors.New("expectCount must be >= 0")
+		}
+		out.ExpectCount = n
+	}
+	if n, ok, err := readInt("maxReplacements"); err != nil {
+		return err
+	} else if ok {
+		if n < 0 {
+			return errors.New("maxReplacements must be >= 0")
+		}
+		out.MaxReplacements = n
+	}
+	if s, _, err := readStr("expectStart"); err != nil {
+		return err
+	} else {
+		out.ExpectStart = s
+	}
+	if s, _, err := readStr("expectEnd"); err != nil {
+		return err
+	} else {
+		out.ExpectEnd = s
+	}
+	*e = out
+	return nil
+}
+
 func (s *sandbox) resolvePath(rel string) (string, string, error) {
 	if s.resolveHook != nil {
 		s.resolveHook()

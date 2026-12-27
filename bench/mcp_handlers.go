@@ -52,7 +52,7 @@ func (s *MCPBenchServer) handleBenchListTasks() map[string]any {
 		})
 	}
 	payload := map[string]any{
-		"arms":        []string{"native", "hybrid", "codemode"},
+		"arms":        []string{"native", "codemode"},
 		"tasks":       list,
 		"fairnessTip": "For true blind A/B testing without cross-arm memory contamination, run each (taskId, arm) in a separate fresh subagent that calls bench_start -> bench_* -> bench_submit, then call bench_report from the coordinator.",
 	}
@@ -131,7 +131,7 @@ func (s *MCPBenchServer) initRunWorkspace(repoPath, gitRef, arm string, withTaxB
 		return nil, "failed to init workspace: " + err.Error()
 	}
 	var mcpClient *MCPClient
-	if arm == "hybrid" || arm == "codemode" {
+	if arm == "codemode" {
 		mcpClient, err = StartMCPClient(s.ServerBin, wsRoot)
 		if err != nil {
 			cleanup()
@@ -151,8 +151,8 @@ func (s *MCPBenchServer) handleBenchStart(args map[string]any) map[string]any {
 	taskID := argString(args, "taskId")
 	arm := argString(args, "arm")
 	repoPath := strings.TrimSpace(argString(args, "repoPath"))
-	if arm != "native" && arm != "hybrid" && arm != "codemode" {
-		return textResult(fmt.Sprintf("invalid arm %q (must be native, hybrid, or codemode)", arm), true)
+	if arm != "native" && arm != "codemode" {
+		return textResult(fmt.Sprintf("invalid arm %q (must be native or codemode)", arm), true)
 	}
 
 	task, errText := buildBenchTask(taskID, repoPath, args)
@@ -200,10 +200,7 @@ func (s *MCPBenchServer) handleBenchStart(args map[string]any) map[string]any {
 	s.mu.Unlock()
 
 	allowed := []string{"bench_native", "bench_submit"}
-	switch arm {
-	case "hybrid":
-		allowed = []string{"bench_native", "bench_code_read", "bench_code_exec", "bench_submit"}
-	case "codemode":
+	if arm == "codemode" {
 		allowed = []string{"bench_code_read", "bench_code_exec", "bench_submit"}
 	}
 

@@ -54,6 +54,7 @@ type ExecRequest struct {
 	Code           string            `json:"code"`
 	Vars           map[string]any    `json:"vars,omitempty"`
 	Files          StagedFiles       `json:"files,omitempty"`
+	Edits          []StagedEdit      `json:"edits,omitempty"`
 	Cwd            string            `json:"cwd"`
 	FallbackCwd    string            `json:"-"`
 	ConfiguredRoot string            `json:"-"`
@@ -266,10 +267,14 @@ func prepareExecConfig(req ExecRequest) (execConfig, *ExecResult) {
 		res := ExecResult{Error: "files parameter is disabled in read-only mode (code_read)", DurationMs: 0, maxOut: maxOut}
 		return execConfig{}, &res
 	}
+	if req.ReadOnly && len(req.Edits) > 0 {
+		res := ExecResult{Error: "edits parameter is disabled in read-only mode (code_read)", DurationMs: 0, maxOut: maxOut}
+		return execConfig{}, &res
+	}
 
 	hasCode := strings.TrimSpace(req.Code) != ""
-	if !hasOutputID && !hasCode && len(req.Files) == 0 {
-		msg := "code or files is required (or pass outputId to read a cached chunk)"
+	if !hasOutputID && !hasCode && len(req.Files) == 0 && len(req.Edits) == 0 {
+		msg := "code, files, or edits is required (or pass outputId to read a cached chunk)"
 		if req.ReadOnly {
 			msg = "code is required (or pass outputId to read a cached chunk)"
 		}
@@ -747,6 +752,10 @@ func compileAndStageExec(sb *sandbox, vm *goja.Runtime, sess *vmSession, req Exe
 	if stageRes := stageRequestFiles(sb, vm, sess, req, cfg, start); stageRes != nil {
 		writeAuditRecord(req, cfg, sb, *stageRes)
 		return nil, stageRes
+	}
+	if editRes := stageRequestEdits(sb, req, cfg, start); editRes != nil {
+		writeAuditRecord(req, cfg, sb, *editRes)
+		return nil, editRes
 	}
 	return prog, nil
 }

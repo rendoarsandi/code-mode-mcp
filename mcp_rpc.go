@@ -44,7 +44,7 @@ Globals:
   console.debug(...) / console.{tail,buffer,dropped,clear}() -> 500-line scratch ring buffer (not printed)
   preview(val, maxChars?) / out.{used,limit,remaining,truncated}()
   session.{id,persistent,evalCount,vars,info}() -> active REPL session & bound global names/types
-  vars -> JSON value map; files -> [{path,content}] array (or {relPath:content} map) (code_exec, auto-staged; use for Go/backtick raw text)
+  vars -> JSON value map; files -> [{path,content}] (new/raw files); edits -> [{path,target,replacement,...} | {path,startLine,endLine,replacement,...}] (declarative atomic edits, no JS escaping)
 
 fs (jailed to cwd):
   glob(patOrDir?, opts?) -> string[] (.truncated; opts:{maxFiles/max/limit,maxDepth/depth,ignore}) | list(dir?, opts?) -> immediate entries (.truncated; trailing / on dirs; opts:{recursive?,maxFiles/max/limit?,maxDepth/depth?,ignore?})
@@ -63,7 +63,7 @@ fs (jailed to cwd):
   edit(p, target, rep, opts?) / edit(p, {target,replacement} | [{target,replacement,...}], opts?) -> {ok,changed,occurrences,editsApplied?,file,dryRun,diff?,error?} (opts:{optional?,soft?,replaceAll?,all?,wholeWord?,expectCount?,maxReplacements?}; aliases old/new, find/replace)
   replaceAll(pathOrPaths, target, rep, opts?) -> single path: same as edit (replaceAll:true); path array: defaults {replaceAll:true,optional:true} -> {ok,changed,dryRun,filesScanned,filesChanged,totalOccurrences,files,errors?} (combine w/ wholeWord:true for renames)
   editLines(p, s, e, rep, opts?) -> {ok,changed,file,dryRun,startLine?,endLine?,diff?,error?} (1-based inclusive range replace; opts:{expectStart?,expectEnd?,soft?})
-  write(p, content) / commit() / revert()
+  write(p, content) / append(p, content) / commit() / revert()
 
 git (read-only): status() | diff(statOrOpts?) ({stat,staged/cached,maxLines,path/paths}) | log(optsOrN?) ({n/maxCount/limit/count,stat,patch,oneline,rev/ref,grep,author,since,maxLines,path/paths}) | show(rev?, opts?) ({rev/ref,stat,patch,maxLines,path/paths})
 zip (read-only): list(p, globOrOpts?) (opts:{glob?,pattern?,maxEntries?,max?,ignore?}) | read(p, entry, startOrOpts?, end?) (opts:{startLine?,endLine?,maxBytes?,encoding?}) | grep(p, re, globOrOpts?, opts?) (opts:{glob,maxHits,ignore,ignoreCase?,flags?,includeBinary?})
@@ -74,7 +74,7 @@ Flags & Guardrails:
   -cwd / CODE_MODE_CWD | -workers / CODE_MODE_WORKERS (default 8) | -default-session / CODE_MODE_DEFAULT_SESSION | -audit-log / CODE_MODE_AUDIT_LOG | -allow-fetch / CODE_MODE_ALLOW_FETCH | -fetch-allow-hosts / CODE_MODE_FETCH_ALLOW_HOSTS
   Explicit cwd required unless -cwd or sessionId (sticky per sessionId across code_read/code_exec); atomic:true default; dryRun disables shell; diffMode: auto|stat|compact|full|none (default stat, dryRun: compact); strict opts validation (unknown option keys throw TypeError listing valid keys); max 40 shell / 40 net / 64MiB read / 64MiB stat scan / 8 jobs; timeout 15s read/90s exec (max 300s).`
 
-const serverInstructions = "Goja ES6 (no top-level await/import; always use fs.*). Multi-pattern: fs.grepMany. Stay <=9600B/call: return objects (no JSON.stringify null,2), fs.readLines(p) (no manual numbering), fs.readMany <=8KB, parallel code_read >8KB. Pass Go/backtick/multiline files via files:[{path,content}] or vars + fs.write (never JS template literals/String.raw). Batch edits+gofmt+tests in 1 code_exec (default diffMode:'stat'; fs.replaceAll for renames; compact sh.run/sh.check). Default to run_command only for long/daemon builds and worktree git. Keep answers concise."
+const serverInstructions = "Goja ES6 (no await/import; use fs.*). Search: fs.grepMany. Stay <=9600B/call: return objects (no JSON.stringify null,2), fs.readLines(p), fs.readMany <=8KB, parallel code_read >8KB. code_exec (diffMode:'stat'): prefer flat code with fs.edit/editLines/append/replaceAll + sh.run/sh.check; use files:[{path,content}] or vars+fs.write for Go/backtick/multiline files (or short edits:[]). Default to run_command for builds/linters/full tests/dev servers/worktree git. Keep answers concise."
 
 func toolsList() []map[string]any {
 	return []map[string]any{
