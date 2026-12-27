@@ -284,8 +284,7 @@ print(JSON.stringify({ ok: r.ok, code: r.code, tail: r.tail }));`, noisyCmd)
 }
 
 func benchTokSingleSmallFileControl(mcp *MCPClient, native *NativeWorkspace) TokenScenarioMetric {
-	// Control case: reading 1 known tiny file (config.go). Native should win or tie on output tokens,
-	// validating the Hybrid Threshold Policy ("use native read_file for 1-2 known small files").
+	// Control case: reading 1 known tiny file (config.go). Native should win or tie on output tokens.
 	natOut, _ := native.ReadFile("internal/config/config.go", 0, 0)
 	nativeTurns := [][]ToolExchange{
 		{{ToolName: "read_file", ArgsJSON: `{"path":"internal/config/config.go"}`, Output: natOut}},
@@ -296,7 +295,7 @@ func benchTokSingleSmallFileControl(mcp *MCPClient, native *NativeWorkspace) Tok
 		Name:              "Control: 1 known tiny file (18 LOC)",
 		Category:          "control",
 		RecommendedWinner: "native",
-		Notes:             "Control case validating Hybrid Policy (native is simpler/cheaper for 1 tiny file)",
+		Notes:             "Control case (native is simpler/cheaper for 1 tiny file)",
 		ToolName:          "code_read",
 		ToolArgs:          map[string]any{"code": cmCode},
 		NativeTurns:       nativeTurns,

@@ -103,32 +103,33 @@ func TestParseAgyStreamJSONAndArmCompliance(t *testing.T) {
 		`warning: non-json stderr/stdout noise line`,
 		`{"event":"init","conversation_id":"conv-123","init":{"model":"gemini-4-neon-low","cwd":"/tmp/wt"}}`,
 		`{"event":"step_update","step_update":{"conversation_id":"conv-123","step_index":1,"state":"DONE","step_type":"agent_response","duration_seconds":2.1,"usage":{"input_tokens":10000,"output_tokens":150,"thinking_tokens":100,"cache_read_tokens":0,"total_tokens":10150}}}`,
-		`{"event":"step_update","step_update":{"conversation_id":"conv-123","step_index":2,"state":"DONE","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"code-mode","ToolName":"code_read"}}}}`,
-		`{"event":"step_update","step_update":{"conversation_id":"conv-123","step_index":3,"state":"DONE","step_type":"tool","tool_name":"edit_file","tool_info":{"name":"edit_file"}}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-123","step_index":2,"state":"DONE","step_type":"tool","duration_seconds":0.3,"tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"code-mode","ToolName":"code_read"}}}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-123","step_index":3,"state":"DONE","step_type":"tool","duration_seconds":0.2,"tool_name":"edit_file","tool_info":{"name":"edit_file"}}}`,
 		`{"event":"step_update","step_update":{"conversation_id":"conv-123","step_index":4,"state":"DONE","step_type":"agent_response","duration_seconds":1.4,"usage":{"input_tokens":2000,"output_tokens":50,"thinking_tokens":20,"cache_read_tokens":9500,"total_tokens":2050}}}`,
 		`{"event":"result","result":{"conversation_id":"conv-123","status":"SUCCESS","response":"fixed","duration_seconds":4.2,"num_turns":1,"usage":{"input_tokens":12000,"output_tokens":200,"thinking_tokens":120,"cache_read_tokens":9500,"total_tokens":12200}}}`,
 	}, "\n")
 
-	mHybrid, err := ParseAgyStreamJSON([]byte(ndjson), "hybrid")
-	if err != nil {
-		t.Fatalf("ParseAgyStreamJSON(hybrid): %v", err)
-	}
-	if mHybrid.ConversationID != "conv-123" || mHybrid.ReportedModel != "gemini-4-neon-low" {
-		t.Fatalf("unexpected metadata: %+v", mHybrid)
-	}
-	if mHybrid.LLMSteps != 2 || mHybrid.ToolCalls != 2 || mHybrid.CodeModeToolCalls != 1 || mHybrid.NativeToolCalls != 1 {
-		t.Fatalf("unexpected step/tool counts: %+v", mHybrid)
-	}
-	if mHybrid.InputTokens != 12000 || mHybrid.CacheReadTokens != 9500 || mHybrid.TotalPromptTokens != 21500 || mHybrid.OutputTokens != 200 || mHybrid.ThinkingTokens != 120 {
-		t.Fatalf("unexpected token counts: %+v", mHybrid)
-	}
-	if len(mHybrid.ArmViolations) != 0 {
-		t.Fatalf("expected 0 violations in hybrid arm, got %v", mHybrid.ArmViolations)
-	}
-
 	mNative, err := ParseAgyStreamJSON([]byte(ndjson), "native")
 	if err != nil {
 		t.Fatalf("ParseAgyStreamJSON(native): %v", err)
+	}
+	if mNative.ConversationID != "conv-123" || mNative.ReportedModel != "gemini-4-neon-low" {
+		t.Fatalf("unexpected metadata: %+v", mNative)
+	}
+	if mNative.LLMSteps != 2 || mNative.ToolCalls != 2 || mNative.CodeModeToolCalls != 1 || mNative.NativeToolCalls != 1 {
+		t.Fatalf("unexpected step/tool counts: %+v", mNative)
+	}
+	if mNative.InputTokens != 12000 || mNative.CacheReadTokens != 9500 || mNative.TotalPromptTokens != 21500 || mNative.OutputTokens != 200 || mNative.ThinkingTokens != 120 {
+		t.Fatalf("unexpected token counts: %+v", mNative)
+	}
+	if mNative.AgentDurationSeconds < 3.49 || mNative.AgentDurationSeconds > 3.51 {
+		t.Fatalf("unexpected AgentDurationSeconds: %v", mNative.AgentDurationSeconds)
+	}
+	if mNative.ToolDurationSeconds < 0.49 || mNative.ToolDurationSeconds > 0.51 {
+		t.Fatalf("unexpected ToolDurationSeconds: %v", mNative.ToolDurationSeconds)
+	}
+	if mNative.CodeModeToolDurationSeconds < 0.29 || mNative.CodeModeToolDurationSeconds > 0.31 || mNative.NativeToolDurationSeconds < 0.19 || mNative.NativeToolDurationSeconds > 0.21 {
+		t.Fatalf("unexpected split tool durations: cm=%v nat=%v", mNative.CodeModeToolDurationSeconds, mNative.NativeToolDurationSeconds)
 	}
 	if len(mNative.ArmViolations) != 1 {
 		t.Fatalf("expected 1 violation when native arm calls code-mode, got %v", mNative.ArmViolations)
@@ -162,7 +163,7 @@ func TestParseAgyStreamJSONEdgeCases(t *testing.T) {
 		`{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":100,"output_tokens":20}}}`,
 	}, "\n")
 
-	m, err := ParseAgyStreamJSON([]byte(ndjson), "hybrid")
+	m, err := ParseAgyStreamJSON([]byte(ndjson), "codemode")
 	if err != nil {
 		t.Fatalf("ParseAgyStreamJSON: %v", err)
 	}
@@ -203,7 +204,7 @@ func TestStreamProgressTeeLiveOutputOrderAndEdgeCases(t *testing.T) {
 	tee := &streamProgressTee{
 		dst:      &dst,
 		progress: &prog,
-		prefix:   "[1/2] arm=hybrid",
+		prefix:   "[1/2] arm=codemode",
 		started:  time.Now(),
 	}
 
@@ -221,11 +222,11 @@ func TestStreamProgressTeeLiveOutputOrderAndEdgeCases(t *testing.T) {
 
 	gotLines := strings.Split(strings.TrimSpace(prog.String()), "\n")
 	wantPrefixes := []string{
-		"[1/2] arm=hybrid step=1 done (",
-		"[1/2] arm=hybrid tool=read_file (",
-		"[1/2] arm=hybrid tool=mcp:code_read (",
-		"[1/2] arm=hybrid tool=call_mcp_tool (",
-		"[1/2] arm=hybrid step=2 done (",
+		"[1/2] arm=codemode step=1 done (",
+		"[1/2] arm=codemode tool=read_file (",
+		"[1/2] arm=codemode tool=mcp:code_read (",
+		"[1/2] arm=codemode tool=call_mcp_tool (",
+		"[1/2] arm=codemode step=2 done (",
 	}
 	if len(gotLines) != len(wantPrefixes) {
 		t.Fatalf("got %d progress lines, want %d:\n%s", len(gotLines), len(wantPrefixes), prog.String())
@@ -275,7 +276,7 @@ echo '{"event":"result","result":{"conversation_id":"conv-mock","status":"SUCCES
 		Prompt:           "Update hello.txt",
 		VerifyCmd:        `grep -q "updated" hello.txt`,
 		ExpectSubstrings: []string{"updated"},
-		Arms:             []string{"native", "hybrid"},
+		Arms:             []string{"native", "codemode"},
 		Model:            "gemini-4-neon-low",
 		Effort:           "low",
 		AgyBin:           fakeAgy,
@@ -310,11 +311,20 @@ echo '{"event":"result","result":{"conversation_id":"conv-mock","status":"SUCCES
 
 	md := FormatWorktreeABMarkdown(results)
 	if !strings.Contains(md, "Git Worktree Live A/B Benchmark Report") ||
-		!strings.Contains(md, "hybrid vs. native") ||
-		!strings.Contains(md, "Weighted (1:0.1:1)") ||
-		!strings.Contains(md, "Weighted (1:0.25:1)") ||
+		!strings.Contains(md, "codemode vs. native") ||
+		!strings.Contains(md, "Billed (1:0.05:1)") ||
+		!strings.Contains(md, "Gemini 4 (1:0.05:5)") ||
+		!strings.Contains(md, "Agy Time (Agent/Tool)") ||
 		!strings.Contains(md, "Cache Read (Hit%)") {
 		t.Fatalf("unexpected markdown report:\n%s", md)
+	}
+	// Hybrid arm must be rejected.
+	if _, err := RunWorktreeAB(context.Background(), WorktreeBenchConfig{
+		RepoPath: repo,
+		Prompt:   "test",
+		Arms:     []string{"hybrid"},
+	}); err == nil {
+		t.Fatalf("expected hybrid arm to be rejected")
 	}
 }
 

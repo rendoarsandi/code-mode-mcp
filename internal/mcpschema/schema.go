@@ -13,7 +13,7 @@ func CodeReadTool() map[string]any {
 func CodeExecTool() map[string]any {
 	return map[string]any{
 		"name":        "code_exec",
-		"description": "Goja JS with atomic cross-file edits (fs.edit/replaceAll/editLines/write) and shell.",
+		"description": "Goja JS with atomic cross-file edits (declarative edits[], files[], fs.edit/replaceAll/editLines/write) and shell.",
 		"inputSchema": CodeExecInputSchema(),
 	}
 }
@@ -46,9 +46,32 @@ func CodeExecInputSchema() map[string]any {
 		"properties": map[string]any{
 			"code": map[string]any{
 				"type":        "string",
-				"description": "JS (omit with outputId or files). Read APIs + vars, files, fs.{edit,replaceAll(pathOrPaths,old,new,{wholeWord?}),editLines,write,commit,revert}, net.fetch (opt-in), $, sh.{$,quote,tmpFile,tmpDir,run(cmd,opts?),check(cmd,optsOrRe?),parallel,checkAll,spawn,jobs,wait,kill}. Auto-commits before sh.*; print every sh.check .ok/.code.",
+				"description": "JS (omit with outputId, files, or edits). Read APIs + vars, files, fs.{edit,replaceAll(pathOrPaths,old,new,{wholeWord?}),editLines,write,append,commit,revert}, net.fetch (opt-in), $, sh.{$,quote,tmpFile,tmpDir,run(cmd,opts?),check(cmd,optsOrRe?),parallel,checkAll,spawn,jobs,wait,kill}. Auto-commits before sh.*; print every sh.check .ok/.code.",
 			},
 			"vars": map[string]any{"type": "object", "description": "JSON values exposed as vars.*."},
+			"edits": map[string]any{
+				"type":        "array",
+				"description": "Atomic edits [{path,target,replacement,...}] or [{path,startLine,endLine,replacement,...}]. No JS escaping.",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"path":            map[string]any{"type": "string"},
+						"target":          map[string]any{"type": "string", "description": "Exact match (aliases: old, find)."},
+						"replacement":     map[string]any{"type": "string", "description": "Aliases: new, replace."},
+						"replaceAll":      map[string]any{"type": "boolean", "description": "Alias: all."},
+						"wholeWord":       map[string]any{"type": "boolean"},
+						"optional":        map[string]any{"type": "boolean"},
+						"soft":            map[string]any{"type": "boolean"},
+						"expectCount":     map[string]any{"type": "integer"},
+						"maxReplacements": map[string]any{"type": "integer"},
+						"startLine":       map[string]any{"type": "integer"},
+						"endLine":         map[string]any{"type": "integer"},
+						"expectStart":     map[string]any{"type": "string"},
+						"expectEnd":       map[string]any{"type": "string"},
+					},
+					"required": []string{"path", "replacement"},
+				},
+			},
 			"files": map[string]any{
 				"type":        "array",
 				"description": "Staged raw files [{path,content}] (preferred over JS template literals for Go/backtick/multiline files; avoids JSON escaping traps).",

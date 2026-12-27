@@ -117,9 +117,46 @@ Latest run after `sh.check` args-array guard, lossless `json.Compact` overflow c
 1. **Host (`agy`) `call_mcp_tool` inline cap is ~10 KB:** Probing `echo_size` via a temporary stdio MCP server showed `10,000 B` arrives inline while `11,000 B` (and `12K / 13.5K / 15K / 16K / 24K / 32K / 46K`) spill to disk (`output.txt`), unlike native `read_file` (46,080 B). Setting `defaultMaxOutByte = 9600` / `maxOutByteLimit = 10000` maximizes inline capacity while reserving 400 B for truncation/meta footers.
 2. **Task-size crossover:** On tiny 1-file tasks (`Task 1`), `native` and `codemode` are effectively tied (`+1.2%` billed / `-3.6%` wall time in v3) once pretty-JSON overflow, empty caller fields, and 2-arg `fs.edit` retries are eliminated. On cross-package audits (`Task 2`) and 10+ file refactors (`Task 3`), `codemode` cuts total prompt tokens by **53–75%** and tool calls by **4–8.5x**.
 3. **Cache hit % vs total cost:** Headline cache hit % can look lower on `codemode` (e.g., `59%` vs `72%` on Task 2) purely because Step 1 is always uncached (~16–16.5 KB cold prefix); Step 2+ consistently hits ~99–100% of the prior turn's prefix. Fewer turns beat a higher cache hit % on every cost metric.
-4. **Hardcoded sensitivity weights vs. Gemini 4 pricing:** `code-mode-bench` prints `Billed (1:0:1)`, `W(1:0.1:1)`, and `W(1:0.25:1)` because `agy` stream-json emits raw token counts only. Against Gemini 4's actual `1 : 0.05 : 5` rate, `0.1x` overstates cache reads slightly while `1x` output understates the real `5x` output multiplier; the net real-dollar savings (`-19.6%` cache-norm / `-26.3%` T2+T3) land between `Billed (1:0:1)` and `W(1:0.1:1)`.
+4. **Hardcoded sensitivity weights vs. Gemini 4 pricing:** Historical Sections 2–5 used `Billed (1:0:1)`, `W(1:0.1:1)`, and `W(1:0.25:1)`. Starting with Section 7, `code-mode-bench` reports `Raw (1:0:1)`, `Billed (1:0.05:1)` (95% cache-read discount), and `Gemini 4 (1:0.05:5)` (95% cache-read discount + `5x` output) directly.
 
-## 7. Reproduce
+## 7. Live `n=3` A/B Results — `gemini-helium-medium` (`medium`, Pure `native` vs. `codemode`)
+
+Executed on **`Poly-Bot`** (`7bf46efe11`) after removing the `hybrid` arm, adding atomic `fs.append`, keeping declarative `edits[]` optional while steering `code_exec` back to flat JS `code` (eliminating silent `2x` tool-call regeneration on untyped `call_mcp_tool.Arguments`), inlining `code_read`/`code_exec` signatures in `WorktreeArmPrompt`, returning compact bulk-rename summaries, and updating `code-mode-bench` pricing columns to **`Raw (1:0:1)`**, **`Billed (1:0.05:1)`** (95% cache-read discount), and **`Gemini 4 (1:0.05:5)`** (95% cache-read discount + `5x` output). Also tracks `Agy Time (Agent/Tool)` and `Harness` time separately.
+
+**18/18 PASS** (`score = 1.00`, `100%` arm compliant, zero tool errors, 3/3 trios won on every headline metric).
+
+### Per-Task Means & Spread (`n=3` runs per task)
+
+| Task | Arm | Steps | Calls | Uncached In | Cache Read | Total Prompt | Out (Think) | Raw (1:0:1) | Billed (1:0.05:1) | Gemini 4 (1:0.05:5) | Agy Time (Agent/Tool) | Total |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Low** (`polybot-low-fee-guard`) | `native` | 4 | 6 | 30,844 | 69,394 | 100,237 | 5,247 (1,670) | 36,090 | 39,560 | 60,547 | 38.3s (26.0/11.8) | 41.4s |
+| **Low** (`polybot-low-fee-guard`) | **`codemode`** | **3 (-25.0%)** | **3 (-47.1%)** | **28,694 (-7.0%)** | **43,755 (-36.9%)** | **72,449 (-27.7%)** | **4,982 (-5.0%)** (1,751) | **33,677 (-6.7%)** | **35,864 (-9.3%)** | **55,794 (-7.9%)** | **32.8s (-14.3%)** (21.6/4.5) | **35.9s (-13.4%)** |
+| **Med** (`polybot-med-taker-fee-rename`, 12 files / 4 pkgs) | `native` | 5 | 6 | 29,406 | 67,310 | 96,716 | 2,697 (728) | 32,103 | 35,469 | 46,257 | 48.4s (17.6/36.3) | 55.6s |
+| **Med** (`polybot-med-taker-fee-rename`) | **`codemode`** | **2 (-57.1%)** | **1 (-84.2%)** | **22,009 (-25.2%)** | **16,992 (-74.8%)** | **39,001 (-59.7%)** | **787 (-70.8%)** (441) | **22,796 (-29.0%)** | **23,646 (-33.3%)** | **26,795 (-42.1%)** | **41.1s (-15.1%)** (9.8/24.1) | **49.0s (-11.9%)** |
+| **High** (`polybot-high-fee-curve-rename`, 27 files / 6 pkgs) | `native` | 6 | 4 | 31,963 | 96,942 | 128,905 | 2,368 (729) | 34,330 | 39,177 | 48,648 | 48.3s (19.3/23.6) | 55.5s |
+| **High** (`polybot-high-fee-curve-rename`) | **`codemode`** | **2 (-64.7%)** | **1 (-72.7%)** | **21,515 (-32.7%)** | **17,688 (-81.8%)** | **39,204 (-69.6%)** | **833 (-64.8%)** (469) | **22,348 (-34.9%)** | **23,233 (-40.7%)** | **26,565 (-45.4%)** | **38.4s (-20.5%)** (6.6/24.4) | **47.6s (-14.3%)** |
+
+### Combined 3-Task Suite (`n=3` trios, Mean / Median / Range)
+
+| Metric | `native` (mean/trio) | `codemode` (mean/trio) | Mean Delta | Median Delta | Range (3 trios) |
+|---|---:|---:|---:|---:|---:|
+| **LLM Steps** | 14 | 7 | **-51.2%** | -53.3% | `-53.3% .. -46.2%` |
+| **Tool Calls** | 16 | 5 | **-68.1%** | -58.3% | `-79.2% .. -54.5%` |
+| **Total Prompt** | 325,858 | 150,654 | **-53.8%** | -56.1% | `-56.3% .. -48.0%` |
+| **Uncached In** | 92,213 | 72,218 | **-21.7%** | -23.3% | `-23.9% .. -17.6%` |
+| **Cache Read** | 233,646 | 78,435 | **-66.4%** | -68.3% | `-68.6% .. -61.4%` |
+| **Output (incl. think)** | 10,311 | 6,603 | **-36.0%** | -32.9% | `-44.9% .. -28.3%` |
+| **Raw (`1:0:1`)** | 102,524 | 78,821 | **-23.1%** | -24.2% | `-26.3% .. -18.7%` |
+| **Billed (`1:0.05:1`)** | 114,206 | 82,743 | **-27.5%** | **-29.0%** | `-30.7% .. -22.6%` |
+| **Gemini 4 (`1:0.05:5`)** | 155,452 | 109,153 | **-29.8%** | **-29.9%** | `-34.7% .. -24.1%` |
+| **Est. USD/trio** *(Helium `$1.50/$0.075/$7.50`)* | $0.2332 | $0.1637 | **-29.8%** | **-29.9%** | `-34.7% .. -24.1%` |
+| **Agy Wall Time** | 135.1s | 112.4s | **-16.8%** | -14.2% | `-25.6% .. -9.9%` |
+| *— Agent / Tool* | 62.9s / 71.7s | 37.9s / 53.0s | **-39.6% / -26.1%** | -38.6% / -13.9% | — |
+| **Total (incl. harness)** | 152.6s | 132.5s | **-13.2%** | -10.2% | `-21.6% .. -7.1%` |
+
+*(Only two single-run outliers across all 18 runs: `low-1` `Gemini 4` `+3.5%` from `+19.4%` output variance, and `med-1` `Agy Time` `+3.1%` from a `13.3s` final step vs. `~2.6s` on runs 2–3. Per-run ranges for `Billed (1:0.05:1)`: Low `-4.2%..-13.3%`, Med `-27.4%..-39.2%`, High `-37.3%..-43.9%`. Per-run ranges for `Gemini 4 (1:0.05:5)`: Low `+3.5%..-14.8%`, Med `-35.6%..-51.5%`, High `-42.7%..-47.2%`.)*
+
+## 8. Reproduce
 
 ```bash
 go build -o bin/code-mode-mcp .
@@ -134,7 +171,7 @@ go build -o bin/code-mode-bench ./cmd/bench
   -ref HEAD \
   -model gemini-helium-high \
   -effort high \
-  -arms native,codemode,hybrid \
+  -arms native,codemode \
   -prompt "Audit all production callers of ..." \
   -verify "go test ./..."
 ```

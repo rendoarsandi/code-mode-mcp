@@ -43,8 +43,12 @@ type AgyStreamMetrics struct {
 	ReportedModel     string   `json:"reportedModel,omitempty"`
 	Status            string   `json:"status"`
 	Response          string   `json:"-"`
-	DurationSeconds   float64  `json:"durationSeconds"`
-	NumTurns          int      `json:"numTurns"`
+	DurationSeconds             float64  `json:"durationSeconds"`
+	AgentDurationSeconds        float64  `json:"agentDurationSeconds,omitempty"`
+	ToolDurationSeconds         float64  `json:"toolDurationSeconds,omitempty"`
+	CodeModeToolDurationSeconds float64  `json:"codeModeToolDurationSeconds,omitempty"`
+	NativeToolDurationSeconds   float64  `json:"nativeToolDurationSeconds,omitempty"`
+	NumTurns                    int      `json:"numTurns"`
 	LLMSteps          int      `json:"llmSteps"`
 	InputTokens       int      `json:"inputTokens"`
 	CacheReadTokens   int      `json:"cacheReadTokens"`
@@ -74,6 +78,8 @@ type WorktreeRunResult struct {
 	StartedAt          string           `json:"startedAt"`
 	CompletedAt        string           `json:"completedAt"`
 	DurationMs         int64            `json:"durationMs"`
+	AgyWallMs          int64            `json:"agyWallMs,omitempty"`
+	HarnessMs          int64            `json:"harnessMs,omitempty"`
 	ArmCompliant       bool             `json:"armCompliant"`
 	Metrics            AgyStreamMetrics `json:"metrics"`
 	Grade              GradeResult      `json:"grade"`
@@ -98,24 +104,17 @@ STRICT RULES:
 - Solve the task using ONLY standard native tools (read_file, view_file, grep_search, find_by_name, list_dir, edit_file, replace_file_content, multi_replace_file_content, write_file, write_to_file, run_command).
 - Work strictly inside this isolated git worktree directory: %s
 - Do not modify files outside %s.`, worktreeDir, worktreeDir)
-	case "hybrid":
-		policy = fmt.Sprintf(`BENCHMARK ARM: HYBRID CODE MODE
-STRICT RULES:
-- Use code-mode MCP code_read (passing cwd: %q on first call; Goja ES6 — always call fs.*, no top-level await/import) for 3+ files, repo discovery/audits, cross-file grep/grepFn/findSymbol/callers, large files (fs.readSmart/fs.symbols/fs.readFn), and read-only git inspection; batch discovery into 1-2 scripts with compact file:line output (stay <=9600B stdout to avoid truncation; use fs.readMany only for <=8KB or JS filtering, and split >8KB full files into parallel code_read calls in the SAME turn).
-- Core code_read APIs: fs.glob(pat?, opts?), fs.list(dir?, opts?), fs.exists(path), fs.callers(sym, glob?, opts?), fs.findSymbol(sym, glob?, opts?), fs.grepFn(re, glob?, opts?), fs.grepMany(pats, globOrDir?, opts?), fs.symbols(path), fs.readFn(path, symOrArr, maxLines?), fs.readFnAt(path, line, maxLines?), fs.readLines(path, start?, end?) (numbers whole file if start/end omitted), fs.readSmart(pathOrArr, opts?), fs.read(path, start?, end?). Return objects directly (no JSON.stringify null,2).
-- Use native read_file only for 1-2 small known files, native edit_file/write_file for 1-9 file edits, native run_command for builds/tests, and code_exec (diffMode:'stat') only for 10+ file bulk refactors.
-- Work strictly inside this isolated git worktree directory: %s
-- Do not modify files outside %s.`, worktreeDir, worktreeDir, worktreeDir)
 	case "codemode":
 		policy = fmt.Sprintf(`BENCHMARK ARM: CODE MODE
 STRICT RULES:
-- Use code-mode MCP (pass cwd: %q on first call; Goja ES6 — always call fs.*, no top-level await/import).
-- Do NOT use native file-reading/search/editing tools (read_file, view_file, grep_search, find_by_name, list_dir, edit_file, write_file).
-- Core code_read APIs (prefer built-in AST/scanner helpers over hand-rolling regex parsers): fs.glob(pat?, opts?), fs.list(dir?, opts?), fs.exists(path), fs.callers(sym, glob?, opts?) (->[{file,caller,receiver?,startLine,endLine,hitLines,snippets,text?}]), fs.findSymbol(sym, glob?, opts?), fs.grepFn(re, glob?, opts?), fs.grepMany(pats, globOrDir?, opts?) (->[{pattern,count,hits:[{file,line,text}]}]; grep/grepMany/grepFn support {ignore,ignoreCase:true,flags}), fs.symbols(path), fs.readFn(path, symOrArr, maxLines?), fs.readFnAt(path, line, maxLines?), fs.readLines(path, start?, end?) (numbered string; omit start/end for whole file — never hand-number), fs.readSmart(pathOrArr, opts?), fs.read(path, start?, end?) (string).
-- fs.callers already skips comments/definitions and returns exact enclosing startLine..endLine, hitLines, and snippets — do not duplicate it with fs.grepMany on the same symbols. Return objects directly (never JSON.stringify(..., null, 2)). Keep each call <=9600B: use fs.readMany only for <=8KB or JS filtering; for >8KB of known full files, send parallel code_read calls in the SAME turn (each gets ~9.6KB; avoid outputId paging). Batch discovery + targeted fs.readLines/fs.readFn reads into 1 turn when possible.
-- Apply edits with code_exec (diffMode:'stat'), passing new Go/backtick/multiline files via files:[{path,content}] or vars + fs.write (never JS template literals/String.raw), using unique surrounding context, fs.replaceAll(pathOrPaths, old, new, {wholeWord:true}) for single- or multi-file renames (accepts an array of paths and skips non-matching files by default), or fs.editLines so edits match cleanly. For cross-file renames/refactors, batch discovery into 1 code_read (fs.grep/fs.grepMany default 200 hits), then run fs.replaceAll(paths, old, new, {wholeWord:true}) + sh.check(verifyCmd) together in ONE code_exec (diffMode:'stat') turn (sh.* auto-commits staged edits). For complex 40KB+ hand-written edits, split production + test edits (or preview with dryRun:true). Verify with sh.check(cmdString, optsOrRe?) (single shell command string, not an args array; exposes non-enumerable .stdout/.stderr/.output/.out; print every .ok/.code; do not re-run the same tests in run_command once passed). Note: linked/detached worktrees store .git outside the worktree, so use run_command if you need git status/diff.
-- Work strictly inside this isolated git worktree directory: %s
-- Do not modify files outside %s.`, worktreeDir, worktreeDir, worktreeDir)
+- Call MCP server "code-mode" directly via call_mcp_tool (do NOT read_file schema JSONs):
+  code_read({code, cwd, sessionId?, vars?, maxOutputBytes?, outputId?, outputOffset?})
+  code_exec({code, cwd, sessionId?, diffMode?, vars?, files?, edits?, dryRun?, atomic?, timeoutMs?})
+  Pass cwd: %q and sessionId: "bench" on first call (sticky cwd/warm VM). Goja ES6 — fs.*, no await/import. Do NOT use native file read/search/edit tools.
+- Reads (<=9600B/call; return objects, never JSON.stringify null,2): for 2+ known full files (>8KB combined), issue parallel code_read calls (1 file/call) in the SAME turn; use fs.readMany only for <=8KB. APIs: fs.glob(pat?, opts?), fs.list(dir?, opts?), fs.exists(path), fs.callers(sym, glob?, opts?) (->[{file,caller,receiver?,startLine,endLine,hitLines,snippets,text?}]), fs.findSymbol(sym, glob?, opts?), fs.grepFn(re, glob?, opts?), fs.grepMany(pats, globOrDir?, opts?) ({ignore,ignoreCase:true,flags}), fs.symbols(path), fs.readFn(path, symOrArr, maxLines?), fs.readFnAt(path, line, maxLines?), fs.readLines(path, start?, end?), fs.readSmart(pathOrArr, opts?), fs.read(path, start?, end?).
+- Whole-word renames: skip discovery code_read; run grep + fs.replaceAll + sh.check in ONE code_exec (diffMode:'stat') returning ONLY compact counts (not the file array): var f=[...new Set(fs.grep("\\bOld\\b",".",{maxHits:1000}).map(h=>h.file))]; var r=fs.replaceAll(f,"Old","New",{wholeWord:true}); var t=sh.check(verifyCmd); return {n:r.filesChanged,occ:r.totalOccurrences,left:fs.grep("\\bOld\\b",".",{maxHits:20}).length,ok:t.ok,code:t.code}; Summarize counts and verification concisely without listing every changed file.
+- Edits in code_exec (diffMode:'stat'): prefer flat code Arguments using fs.edit, fs.editLines, fs.append(path, content) (to append tests/code at EOF without repeating target lines), fs.replaceAll + sh.check(cmdString, optsOrRe?) together (auto-commits; non-enumerable .stdout/.stderr/.output/.out; print .ok/.code). Avoid large nested edits[]/vars blobs in Arguments unless content has raw backticks/interpolation, where files:[{path,content}] or vars + fs.write handles Go/backtick/multiline files cleanly. Do NOT follow passing code_exec with redundant run_command git status/diff or re-run passing tests unless asked.
+- Work strictly inside %s; do not modify files outside %s.`, worktreeDir, worktreeDir, worktreeDir)
 	default:
 		policy = fmt.Sprintf("Work strictly inside this isolated git worktree directory: %s", worktreeDir)
 	}
@@ -170,6 +169,7 @@ type agyDecodedStep struct {
 	IsMCP             bool
 	MCPServerName     string
 	MCPToolName       string
+	DurationSeconds   float64
 	Usage             *agyUsagePayload
 }
 
@@ -191,6 +191,7 @@ func (d *agyStreamDecoder) decodeLine(line []byte) (agyStreamEnvelope, agyDecode
 		step.StepIndex = su.StepIndex
 		if su.StepType == "agent_response" && su.State == "DONE" {
 			step.AgentResponseDone = true
+			step.DurationSeconds = su.DurationSeconds
 			step.Usage = su.Usage
 		}
 		if su.StepType == "tool" && su.State == "DONE" {
@@ -200,6 +201,7 @@ func (d *agyStreamDecoder) decodeLine(line []byte) (agyStreamEnvelope, agyDecode
 			if !d.seenTool[su.StepIndex] {
 				d.seenTool[su.StepIndex] = true
 				step.ToolDone = true
+				step.DurationSeconds = su.DurationSeconds
 				toolName := su.ToolName
 				if toolName == "" && su.ToolInfo != nil {
 					toolName = su.ToolInfo.Name
@@ -264,6 +266,7 @@ func ParseAgyStreamJSON(raw []byte, arm string) (AgyStreamMetrics, error) {
 		}
 		if step.AgentResponseDone {
 			m.LLMSteps++
+			m.AgentDurationSeconds += step.DurationSeconds
 			if step.Usage != nil {
 				stepInput += step.Usage.InputTokens
 				stepCache += step.Usage.CacheReadTokens
@@ -274,11 +277,13 @@ func ParseAgyStreamJSON(raw []byte, arm string) (AgyStreamMetrics, error) {
 		}
 		if step.ToolDone {
 			m.ToolCalls++
+			m.ToolDurationSeconds += step.DurationSeconds
 			if step.IsMCP {
 				label := "mcp:" + step.MCPServerName + "/" + step.MCPToolName
 				m.ToolNames = append(m.ToolNames, label)
 				if step.MCPServerName == "code-mode" || step.MCPToolName == "code_read" || step.MCPToolName == "code_exec" || step.MCPToolName == "code_api" {
 					m.CodeModeToolCalls++
+					m.CodeModeToolDurationSeconds += step.DurationSeconds
 					if arm == "native" {
 						m.ArmViolations = append(m.ArmViolations, fmt.Sprintf("step %d called %s in native arm", step.StepIndex, label))
 					}
@@ -290,6 +295,7 @@ func ParseAgyStreamJSON(raw []byte, arm string) (AgyStreamMetrics, error) {
 				}
 			} else {
 				m.NativeToolCalls++
+				m.NativeToolDurationSeconds += step.DurationSeconds
 				m.ToolNames = append(m.ToolNames, step.ToolName)
 				if arm == "codemode" && nativeFileToolsDisallowedInPureCodeMode[step.ToolName] {
 					m.ArmViolations = append(m.ArmViolations, fmt.Sprintf("step %d called native tool %s in codemode arm", step.StepIndex, step.ToolName))
@@ -347,11 +353,11 @@ func RunWorktreeAB(ctx context.Context, cfg WorktreeBenchConfig) ([]WorktreeRunR
 		return nil, fmt.Errorf("Prompt is required")
 	}
 	if len(cfg.Arms) == 0 {
-		cfg.Arms = []string{"native", "hybrid"}
+		cfg.Arms = []string{"native", "codemode"}
 	}
 	for _, arm := range cfg.Arms {
-		if arm != "native" && arm != "hybrid" && arm != "codemode" {
-			return nil, fmt.Errorf("invalid arm %q (must be native, hybrid, or codemode)", arm)
+		if arm != "native" && arm != "codemode" {
+			return nil, fmt.Errorf("invalid arm %q (must be native or codemode)", arm)
 		}
 	}
 	if strings.TrimSpace(cfg.TaskID) == "" {
@@ -389,12 +395,17 @@ func RunWorktreeAB(ctx context.Context, cfg WorktreeBenchConfig) ([]WorktreeRunR
 			if res.Grade.Passed {
 				status = "PASS"
 			}
-			fmt.Fprintf(cfg.Progress, "[%d/%d] finished arm=%s %s (score=%.2f compliant=%v) steps=%d calls=%d uncached_in=%d cache_read=%d out=%d think=%d billed=%d time=%.1fs\n",
+			fmt.Fprintf(cfg.Progress, "[%d/%d] finished arm=%s %s (score=%.2f compliant=%v) steps=%d calls=%d uncached_in=%d cache_read=%d out=%d think=%d billed=%d agy=%.1fs (agent=%.1fs tool=%.1fs) harness=%.1fs total=%.1fs\n",
 				i+1, len(cfg.Arms), arm, status, res.Grade.Score, res.ArmCompliant,
 				res.Metrics.LLMSteps, res.Metrics.ToolCalls,
 				res.Metrics.InputTokens, res.Metrics.CacheReadTokens,
 				res.Metrics.OutputTokens, res.Metrics.ThinkingTokens,
-				res.Metrics.TotalBilledTokens, float64(res.DurationMs)/1000.0)
+				res.Metrics.TotalBilledTokens,
+				float64(res.AgyWallMs)/1000.0,
+				res.Metrics.AgentDurationSeconds,
+				res.Metrics.ToolDurationSeconds,
+				float64(res.HarnessMs)/1000.0,
+				float64(res.DurationMs)/1000.0)
 		}
 		results = append(results, res)
 	}
@@ -457,7 +468,9 @@ func runSingleWorktreeArm(ctx context.Context, cfg WorktreeBenchConfig, repoRoot
 	}
 	cmd.Stderr = &stderr
 
+	agyStarted := time.Now()
 	runErr := cmd.Run()
+	rec.AgyWallMs = time.Since(agyStarted).Milliseconds()
 	metrics, parseErr := ParseAgyStreamJSON(stdout.Bytes(), arm)
 	rec.Metrics = metrics
 	rec.ArmCompliant = len(metrics.ArmViolations) == 0
@@ -496,6 +509,7 @@ func runSingleWorktreeArm(ctx context.Context, cfg WorktreeBenchConfig, repoRoot
 	}
 	rec.CompletedAt = time.Now().UTC().Format(time.RFC3339)
 	rec.DurationMs = time.Since(started).Milliseconds()
+	rec.HarnessMs = max(rec.DurationMs-rec.AgyWallMs, 0)
 	return rec
 }
 
@@ -523,8 +537,8 @@ func FormatWorktreeABMarkdown(results []WorktreeRunResult) string {
 	fmt.Fprintf(&b, "- **Model:** `%s` | **Reasoning Effort:** `%s`\n\n", first.Model, first.Effort)
 
 	b.WriteString("## Arm Comparison (Exact Model-Billed Tokens)\n\n")
-	b.WriteString("| Arm | Pass | Compliant | LLM Steps | Calls (Nat/CM) | Uncached In | Cache Read (Hit%) | Total Prompt | Output (Think/Resp) | Billed (1:0:1) | Weighted (1:0.1:1) | Weighted (1:0.25:1) | Time |\n")
-	b.WriteString("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
+	b.WriteString("| Arm | Pass | Compliant | LLM Steps | Calls (Nat/CM) | Uncached In | Cache Read (Hit%) | Total Prompt | Output (Think/Resp) | Raw (1:0:1) | Billed (1:0.05:1) | Gemini 4 (1:0.05:5) | Agy Time (Agent/Tool) | Harness | Total |\n")
+	b.WriteString("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
 
 	byArm := map[string]WorktreeRunResult{}
 	for _, r := range results {
@@ -542,15 +556,25 @@ func FormatWorktreeABMarkdown(results []WorktreeRunResult) string {
 			hitPct = 100.0 * float64(r.Metrics.CacheReadTokens) / float64(r.Metrics.TotalPromptTokens)
 		}
 		respOut := max(r.Metrics.OutputTokens-r.Metrics.ThinkingTokens, 0)
-		w01 := float64(r.Metrics.InputTokens) + 0.1*float64(r.Metrics.CacheReadTokens) + float64(r.Metrics.OutputTokens)
-		w025 := float64(r.Metrics.InputTokens) + 0.25*float64(r.Metrics.CacheReadTokens) + float64(r.Metrics.OutputTokens)
-		fmt.Fprintf(&b, "| %s | %s (%.2f) | %s | %d | %d (%d/%d) | %d | %d (%.1f%%) | %d | %d (%d/%d) | %d | %.0f | %.0f | %.1fs |\n",
+		b95 := float64(r.Metrics.InputTokens) + 0.05*float64(r.Metrics.CacheReadTokens) + float64(r.Metrics.OutputTokens)
+		g4 := float64(r.Metrics.InputTokens) + 0.05*float64(r.Metrics.CacheReadTokens) + 5.0*float64(r.Metrics.OutputTokens)
+		agyMs := r.AgyWallMs
+		if agyMs == 0 && r.Metrics.DurationSeconds > 0 {
+			agyMs = int64(r.Metrics.DurationSeconds * 1000.0)
+		}
+		harnessMs := r.HarnessMs
+		if harnessMs == 0 && r.DurationMs > agyMs {
+			harnessMs = r.DurationMs - agyMs
+		}
+		fmt.Fprintf(&b, "| %s | %s (%.2f) | %s | %d | %d (%d/%d) | %d | %d (%.1f%%) | %d | %d (%d/%d) | %d | %.0f | %.0f | %.1fs (%.1f/%.1f) | %.1fs | %.1fs |\n",
 			r.Arm, pass, r.Grade.Score, comp,
 			r.Metrics.LLMSteps,
 			r.Metrics.ToolCalls, r.Metrics.NativeToolCalls, r.Metrics.CodeModeToolCalls,
 			r.Metrics.InputTokens, r.Metrics.CacheReadTokens, hitPct, r.Metrics.TotalPromptTokens,
 			r.Metrics.OutputTokens, r.Metrics.ThinkingTokens, respOut, r.Metrics.TotalBilledTokens,
-			w01, w025,
+			b95, g4,
+			float64(agyMs)/1000.0, r.Metrics.AgentDurationSeconds, r.Metrics.ToolDurationSeconds,
+			float64(harnessMs)/1000.0,
 			float64(r.DurationMs)/1000.0,
 		)
 	}
@@ -568,12 +592,20 @@ func FormatWorktreeABMarkdown(results []WorktreeRunResult) string {
 
 	if nat, ok := byArm["native"]; ok {
 		b.WriteString("\n## Delta vs. Native Baseline (`−` = saved, `+` = more)\n")
-		natW01 := float64(nat.Metrics.InputTokens) + 0.1*float64(nat.Metrics.CacheReadTokens) + float64(nat.Metrics.OutputTokens)
-		natW025 := float64(nat.Metrics.InputTokens) + 0.25*float64(nat.Metrics.CacheReadTokens) + float64(nat.Metrics.OutputTokens)
-		for _, other := range []string{"hybrid", "codemode"} {
+		natB95 := float64(nat.Metrics.InputTokens) + 0.05*float64(nat.Metrics.CacheReadTokens) + float64(nat.Metrics.OutputTokens)
+		natG4 := float64(nat.Metrics.InputTokens) + 0.05*float64(nat.Metrics.CacheReadTokens) + 5.0*float64(nat.Metrics.OutputTokens)
+		for _, other := range []string{"codemode"} {
 			if oth, ok2 := byArm[other]; ok2 {
-				othW01 := float64(oth.Metrics.InputTokens) + 0.1*float64(oth.Metrics.CacheReadTokens) + float64(oth.Metrics.OutputTokens)
-				othW025 := float64(oth.Metrics.InputTokens) + 0.25*float64(oth.Metrics.CacheReadTokens) + float64(oth.Metrics.OutputTokens)
+				othB95 := float64(oth.Metrics.InputTokens) + 0.05*float64(oth.Metrics.CacheReadTokens) + float64(oth.Metrics.OutputTokens)
+				othG4 := float64(oth.Metrics.InputTokens) + 0.05*float64(oth.Metrics.CacheReadTokens) + 5.0*float64(oth.Metrics.OutputTokens)
+				natAgy := float64(nat.AgyWallMs) / 1000.0
+				if natAgy == 0 {
+					natAgy = nat.Metrics.DurationSeconds
+				}
+				othAgy := float64(oth.AgyWallMs) / 1000.0
+				if othAgy == 0 {
+					othAgy = oth.Metrics.DurationSeconds
+				}
 				fmt.Fprintf(&b, "\n- **%s vs. native:**\n", other)
 				fmt.Fprintf(&b, "  - Total Prompt Tokens (Input+Cache): %s (`%d -> %d`)\n",
 					fmtDelta(float64(nat.Metrics.TotalPromptTokens), float64(oth.Metrics.TotalPromptTokens)),
@@ -590,16 +622,20 @@ func FormatWorktreeABMarkdown(results []WorktreeRunResult) string {
 				fmt.Fprintf(&b, "  - Thinking Tokens: %s (`%d -> %d`)\n",
 					fmtDelta(float64(nat.Metrics.ThinkingTokens), float64(oth.Metrics.ThinkingTokens)),
 					nat.Metrics.ThinkingTokens, oth.Metrics.ThinkingTokens)
-				fmt.Fprintf(&b, "  - Billed Total (1:0:1, Uncached In + Out): %s (`%d -> %d`)\n",
+				fmt.Fprintf(&b, "  - Raw Total (1:0:1, Uncached In + Out): %s (`%d -> %d`)\n",
 					fmtDelta(float64(nat.Metrics.TotalBilledTokens), float64(oth.Metrics.TotalBilledTokens)),
 					nat.Metrics.TotalBilledTokens, oth.Metrics.TotalBilledTokens)
-				fmt.Fprintf(&b, "  - Weighted Cost (1:0.1:1): %s (`%.0f -> %.0f`)\n",
-					fmtDelta(natW01, othW01), natW01, othW01)
-				fmt.Fprintf(&b, "  - Weighted Cost (1:0.25:1): %s (`%.0f -> %.0f`)\n",
-					fmtDelta(natW025, othW025), natW025, othW025)
-				fmt.Fprintf(&b, "  - LLM Steps / Tool Calls: **`%d -> %d` steps** | **`%d -> %d` calls** | **Time: `%.1fs -> %.1fs`**\n",
+				fmt.Fprintf(&b, "  - Billed Total (1:0.05:1, 95%% cache discount): %s (`%.0f -> %.0f`)\n",
+					fmtDelta(natB95, othB95), natB95, othB95)
+				fmt.Fprintf(&b, "  - Gemini 4 Cost Ratio (1:0.05:5, 95%% cache discount + 5x out): %s (`%.0f -> %.0f`)\n",
+					fmtDelta(natG4, othG4), natG4, othG4)
+				fmt.Fprintf(&b, "  - LLM Steps / Tool Calls: **`%d -> %d` steps** | **`%d -> %d` calls**\n",
 					nat.Metrics.LLMSteps, oth.Metrics.LLMSteps,
-					nat.Metrics.ToolCalls, oth.Metrics.ToolCalls,
+					nat.Metrics.ToolCalls, oth.Metrics.ToolCalls)
+				fmt.Fprintf(&b, "  - Agy Wall Time: %s (`%.1fs -> %.1fs`) | Agent: %s (`%.1fs -> %.1fs`) | Tool: %s (`%.1fs -> %.1fs`) | Total (incl. harness): `%.1fs -> %.1fs`\n",
+					fmtDelta(natAgy, othAgy), natAgy, othAgy,
+					fmtDelta(nat.Metrics.AgentDurationSeconds, oth.Metrics.AgentDurationSeconds), nat.Metrics.AgentDurationSeconds, oth.Metrics.AgentDurationSeconds,
+					fmtDelta(nat.Metrics.ToolDurationSeconds, oth.Metrics.ToolDurationSeconds), nat.Metrics.ToolDurationSeconds, oth.Metrics.ToolDurationSeconds,
 					float64(nat.DurationMs)/1000.0, float64(oth.DurationMs)/1000.0)
 			}
 		}
@@ -665,13 +701,21 @@ func (w *streamProgressTee) emitLine(line []byte) {
 	elapsed := time.Since(w.started).Seconds()
 	if step.AgentResponseDone {
 		w.steps++
-		fmt.Fprintf(w.progress, "%s step=%d done (%.1fs)\n", w.prefix, w.steps, elapsed)
+		if step.DurationSeconds > 0 {
+			fmt.Fprintf(w.progress, "%s step=%d done (dur=%.1fs, elapsed=%.1fs)\n", w.prefix, w.steps, step.DurationSeconds, elapsed)
+		} else {
+			fmt.Fprintf(w.progress, "%s step=%d done (%.1fs)\n", w.prefix, w.steps, elapsed)
+		}
 	}
 	if step.ToolDone {
 		name := step.ToolName
 		if step.IsMCP && step.MCPToolName != "" {
 			name = "mcp:" + step.MCPToolName
 		}
-		fmt.Fprintf(w.progress, "%s tool=%s (%.1fs)\n", w.prefix, name, elapsed)
+		if step.DurationSeconds > 0 {
+			fmt.Fprintf(w.progress, "%s tool=%s (dur=%.1fs, elapsed=%.1fs)\n", w.prefix, name, step.DurationSeconds, elapsed)
+		} else {
+			fmt.Fprintf(w.progress, "%s tool=%s (%.1fs)\n", w.prefix, name, elapsed)
+		}
 	}
 }

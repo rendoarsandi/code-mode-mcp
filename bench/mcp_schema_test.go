@@ -77,7 +77,7 @@ func TestBenchMCPToolSchemaParity(t *testing.T) {
 	assertMatchesCanonical(
 		"bench_code_read",
 		mcpschema.CodeReadInputSchema(),
-		[]string{"cwd", "readOnly", "files", "dryRun", "atomic", "diffMode", "allowShell"},
+		[]string{"cwd", "readOnly", "files", "edits", "dryRun", "atomic", "diffMode", "allowShell"},
 	)
 	assertMatchesCanonical(
 		"bench_code_exec",

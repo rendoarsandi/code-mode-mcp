@@ -64,7 +64,7 @@ func TestLiveRunnerWithMockProvider(t *testing.T) {
 		ServerBin: bin,
 		Provider:  "mock",
 		Model:     "mock-deterministic",
-		Arms:      []string{"native", "hybrid"},
+		Arms:      []string{"native", "codemode"},
 	})
 	if err != nil {
 		t.Fatalf("RunLiveSuite(mock) failed: %v", err)
@@ -74,19 +74,19 @@ func TestLiveRunnerWithMockProvider(t *testing.T) {
 	if len(records) != len(DefaultTasks())*2 {
 		t.Fatalf("expected %d records, got %d", len(DefaultTasks())*2, len(records))
 	}
-	var natTok, hybTok int
+	var natTok, cmTok int
 	for _, r := range records {
 		if !r.Grade.Passed {
 			t.Errorf("mock run failed grading: task=%s arm=%s details=%s", r.TaskID, r.Arm, r.Grade.Details)
 		}
 		if r.Arm == "native" {
 			natTok += r.CumulativeEstTokens
-		} else if r.Arm == "hybrid" {
-			hybTok += r.CumulativeEstTokens
+		} else if r.Arm == "codemode" {
+			cmTok += r.CumulativeEstTokens
 		}
 	}
-	if hybTok >= natTok {
-		t.Errorf("expected hybrid cumulative tokens (%d) < native (%d)", hybTok, natTok)
+	if cmTok >= natTok {
+		t.Errorf("expected codemode cumulative tokens (%d) < native (%d)", cmTok, natTok)
 	}
 }
 
@@ -166,34 +166,34 @@ func TestMCPBenchServerLiveABFlow(t *testing.T) {
 		t.Fatalf("bench_submit native failed: err=%v txt=%s", subNatErr, subNatTxt)
 	}
 
-	// 3. Arm B (hybrid) on audit-callers via bench_code_read
-	startHybTxt, isErr := toolCall("bench_start", map[string]any{"taskId": "audit-callers", "arm": "hybrid", "label": "ci-test"})
+	// 3. Arm B (codemode) on audit-callers via bench_code_read
+	startCMTxt, isErr := toolCall("bench_start", map[string]any{"taskId": "audit-callers", "arm": "codemode", "label": "ci-test"})
 	if isErr {
-		t.Fatalf("bench_start hybrid failed: %s", startHybTxt)
+		t.Fatalf("bench_start codemode failed: %s", startCMTxt)
 	}
-	var startHyb struct {
+	var startCM struct {
 		RunID string `json:"runId"`
 	}
-	_ = json.Unmarshal([]byte(startHybTxt), &startHyb)
+	_ = json.Unmarshal([]byte(startCMTxt), &startCM)
 
 	cmTxt, cmErr := toolCall("bench_code_read", map[string]any{
-		"runId": startHyb.RunID,
+		"runId": startCM.RunID,
 		"code":  `print(JSON.stringify(fs.callers("ChargePayment", "**/*.go").map(c => c.file + ":" + c.caller)));`,
 	})
 	if cmErr || !strings.Contains(cmTxt, "HandleManualCapture") {
 		t.Fatalf("bench_code_read failed: err=%v txt=%s", cmErr, cmTxt)
 	}
-	subHybTxt, subHybErr := toolCall("bench_submit", map[string]any{
-		"runId":  startHyb.RunID,
+	subCMTxt, subCMErr := toolCall("bench_submit", map[string]any{
+		"runId":  startCM.RunID,
 		"answer": cmTxt,
 	})
-	if subHybErr || !strings.Contains(subHybTxt, `"passed": true`) {
-		t.Fatalf("bench_submit hybrid failed: err=%v txt=%s", subHybErr, subHybTxt)
+	if subCMErr || !strings.Contains(subCMTxt, `"passed": true`) {
+		t.Fatalf("bench_submit codemode failed: err=%v txt=%s", subCMErr, subCMTxt)
 	}
 
 	// 4. Generate side-by-side A/B report & verify persistence to disk
 	repTxt, repErr := toolCall("bench_report", map[string]any{"label": "ci-test"})
-	if repErr || !strings.Contains(repTxt, "hybrid vs. native") {
+	if repErr || !strings.Contains(repTxt, "codemode vs. native") {
 		t.Fatalf("bench_report unexpected: err=%v txt=%s", repErr, repTxt)
 	}
 	if _, err := os.Stat(resultsFile); err != nil {
@@ -638,7 +638,7 @@ func TestMCPBenchServerIdleRunExpiration(t *testing.T) {
 
 	// Advance another 15m (total 35m): run2 is expired (>=30m idle), run1 is still active (15m idle).
 	advance(15 * time.Minute)
-	run3ID, run3Dir := startRun("hybrid")
+	run3ID, run3Dir := startRun("codemode")
 	if run3ID == "" {
 		t.Fatalf("expected run3 to start after reaping idle run2")
 	}
@@ -657,7 +657,7 @@ func TestMCPBenchServerIdleRunExpiration(t *testing.T) {
 		t.Fatalf("expected reaped run2ID to be rejected, got err=%v txt=%s", expiredErr, expiredTxt)
 	}
 
-	// Refresh run3 via bench_code_exec and bench_native.
+	// Refresh run3 via bench_code_exec and bench_code_read.
 	advance(20 * time.Minute)
 	execTxt, execErr := callBenchTool(t, srv, "bench_code_exec", map[string]any{
 		"runId":  run3ID,
@@ -667,19 +667,26 @@ func TestMCPBenchServerIdleRunExpiration(t *testing.T) {
 	if execErr || !strings.Contains(execTxt, "exec-alive") {
 		t.Fatalf("bench_code_exec failed: err=%v txt=%s", execErr, execTxt)
 	}
-	natTxt, natErr := callBenchTool(t, srv, "bench_native", map[string]any{
+	read3Txt, read3Err := callBenchTool(t, srv, "bench_code_read", map[string]any{
 		"runId": run3ID,
-		"tool":  "glob",
-		"args":  map[string]any{"pattern": "*.go"},
+		"code":  `print("read-alive")`,
 	})
-	if natErr {
-		t.Fatalf("bench_native failed: %s", natTxt)
+	if read3Err || !strings.Contains(read3Txt, "read-alive") {
+		t.Fatalf("bench_code_read failed: %s", read3Txt)
 	}
 
 	// At this point run1 has been idle for 35m (>=30m TTL) while run3 was just active.
 	run4ID, _ := startRun("native")
 	if run4ID == "" {
 		t.Fatalf("expected run4 to start after reaping idle run1")
+	}
+	natTxt, natErr := callBenchTool(t, srv, "bench_native", map[string]any{
+		"runId": run4ID,
+		"tool":  "glob",
+		"args":  map[string]any{"pattern": "*.go"},
+	})
+	if natErr {
+		t.Fatalf("bench_native failed: %s", natTxt)
 	}
 	if _, err := os.Stat(run1Dir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected expired run1 fixture dir %s to be cleaned up, stat err=%v", run1Dir, err)

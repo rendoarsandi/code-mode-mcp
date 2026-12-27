@@ -39,12 +39,11 @@ type benchRPCErr struct {
 
 const benchServerInstructions = `Live & Offline A/B Benchmark MCP Server for code-mode-mcp (no external LLM API key required).
 Workflow for a fair Live A/B Benchmark:
-1. Call bench_list_tasks to inspect available tasks and arms (native, hybrid, codemode).
+1. Call bench_list_tasks to inspect available tasks and arms (native, codemode).
 2. For unbiased A/B runs, spawn fresh subagents (one per task+arm) so memory of the fixture repo does not leak between arms.
 3. Each arm calls bench_start({ taskId, arm, label?, model? }) -> receives isolated runId + task prompt.
 4. Solve the task using ONLY the allowed instrumented tools for that arm:
    - native arm: bench_native({ runId, tool, args }) ONLY (code-mode tools are blocked).
-   - hybrid arm: bench_native AND bench_code_read / bench_code_exec following the Hybrid Policy.
    - codemode arm: bench_code_read / bench_code_exec ONLY.
 5. Call bench_submit({ runId, answer }) to run automated ground-truth / go test grading and record telemetry.
 6. Call bench_report({ label? }) to get the side-by-side accuracy & token comparison table.
@@ -64,7 +63,7 @@ func (s *MCPBenchServer) toolsList() []map[string]any {
 		},
 		{
 			"name":        "bench_list_tasks",
-			"description": "List available live A/B benchmark tasks, arms (native, hybrid, codemode), and fair A/B execution instructions.",
+			"description": "List available live A/B benchmark tasks, arms (native, codemode), and fair A/B execution instructions.",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 		},
 		{
@@ -74,7 +73,7 @@ func (s *MCPBenchServer) toolsList() []map[string]any {
 				"type": "object",
 				"properties": map[string]any{
 					"taskId":           map[string]any{"type": "string", "description": "Task ID from bench_list_tasks (or custom task ID when repoPath is set)."},
-					"arm":              map[string]any{"type": "string", "enum": []string{"native", "hybrid", "codemode"}, "description": "Benchmark arm controlling which tools are permitted."},
+					"arm":              map[string]any{"type": "string", "enum": []string{"native", "codemode"}, "description": "Benchmark arm controlling which tools are permitted."},
 					"label":            map[string]any{"type": "string", "description": "Optional experiment label to group A/B runs in bench_report."},
 					"model":            map[string]any{"type": "string", "description": "Optional model name label for reporting."},
 					"repoPath":         map[string]any{"type": "string", "description": "Optional path to a real git repository. When set, creates an isolated detached git worktree at gitRef instead of the synthetic fixture."},
@@ -88,7 +87,7 @@ func (s *MCPBenchServer) toolsList() []map[string]any {
 		},
 		{
 			"name":        "bench_native",
-			"description": "Execute an instrumented native baseline tool (read_file, glob, grep, edit_file, write_file, run_command) inside a benchmark run's isolated workspace. Allowed in 'native' and 'hybrid' arms.",
+			"description": "Execute an instrumented native baseline tool (read_file, glob, grep, edit_file, write_file, run_command) inside a benchmark run's isolated workspace. Allowed in 'native' arm.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -101,12 +100,12 @@ func (s *MCPBenchServer) toolsList() []map[string]any {
 		},
 		{
 			"name":        "bench_code_read",
-			"description": "Execute real code-mode-mcp code_read inside a benchmark run's isolated workspace with automatic token/error telemetry. Allowed in 'hybrid' and 'codemode' arms (blocked in 'native').",
+			"description": "Execute real code-mode-mcp code_read inside a benchmark run's isolated workspace with automatic token/error telemetry. Allowed in 'codemode' arm (blocked in 'native').",
 			"inputSchema": mcpschema.BenchCodeReadInputSchema(),
 		},
 		{
 			"name":        "bench_code_exec",
-			"description": "Execute real code-mode-mcp code_exec inside a benchmark run's isolated workspace with automatic token/error telemetry. Allowed in 'hybrid' and 'codemode' arms (blocked in 'native').",
+			"description": "Execute real code-mode-mcp code_exec inside a benchmark run's isolated workspace with automatic token/error telemetry. Allowed in 'codemode' arm (blocked in 'native').",
 			"inputSchema": mcpschema.BenchCodeExecInputSchema(),
 		},
 		{

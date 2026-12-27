@@ -62,7 +62,7 @@ type LiveRunRecord struct {
 	Model               string      `json:"model,omitempty"`
 	TaskID              string      `json:"taskId"`
 	TaskTitle           string      `json:"taskTitle"`
-	Arm                 string      `json:"arm"` // "native", "hybrid", "codemode"
+	Arm                 string      `json:"arm"` // "native", "codemode"
 	StartedAt           string      `json:"startedAt"`
 	CompletedAt         string      `json:"completedAt"`
 	DurationMs          int64       `json:"durationMs"`
@@ -98,7 +98,12 @@ type LiveConfig struct {
 // RunLiveSuite runs the selected tasks across the requested arms using an LLMClient.
 func RunLiveSuite(ctx context.Context, cfg LiveConfig) ([]LiveRunRecord, error) {
 	if len(cfg.Arms) == 0 {
-		cfg.Arms = []string{"native", "hybrid"}
+		cfg.Arms = []string{"native", "codemode"}
+	}
+	for _, arm := range cfg.Arms {
+		if arm != "native" && arm != "codemode" {
+			return nil, fmt.Errorf("invalid arm %q (must be native or codemode)", arm)
+		}
 	}
 	if cfg.MaxTurns <= 0 {
 		cfg.MaxTurns = 20
@@ -151,7 +156,7 @@ func runSingleLiveTask(ctx context.Context, cfg LiveConfig, client LLMClient, ta
 	}
 
 	var mcpClient *MCPClient
-	if arm == "hybrid" || arm == "codemode" {
+	if arm == "codemode" {
 		mcpClient, err = StartMCPClient(cfg.ServerBin, gt.RootDir)
 		if err != nil {
 			return LiveRunRecord{}, err
@@ -270,10 +275,10 @@ func runSingleLiveTask(ctx context.Context, cfg LiveConfig, client LLMClient, ta
 
 func buildArmTools(arm string, mcpClient *MCPClient) ([]ToolDef, error) {
 	var tools []ToolDef
-	if arm == "native" || arm == "hybrid" {
+	if arm == "native" {
 		tools = append(tools, NativeToolSchemas()...)
 	}
-	if (arm == "hybrid" || arm == "codemode") && mcpClient != nil {
+	if arm == "codemode" && mcpClient != nil {
 		rawTools, err := mcpClient.ListTools()
 		if err != nil {
 			return nil, err
@@ -355,7 +360,7 @@ func (m *mockAgentClient) Chat(_ context.Context, msgs []LLMMessage, _ []ToolDef
 	for _, msg := range msgs {
 		inTok += EstimateTokens(msg.Content)
 	}
-	useCM := m.arm == "hybrid" || m.arm == "codemode"
+	useCM := m.arm == "codemode"
 	var resp LLMResponse
 
 	switch m.taskID {
@@ -393,33 +398,12 @@ func (m *mockAgentClient) Chat(_ context.Context, msgs []LLMMessage, _ []ToolDef
 					Args: map[string]any{"code": `print(fs.readFn("internal/orders/service.go", "ComputeTaxCents").text);`},
 				}}
 			case 2:
-				if m.arm == "hybrid" {
-					// Hybrid policy: use native edit_file for 1-file edit!
-					resp.ToolCalls = []ToolCall{{
-						ID: "tc_2", Name: "edit_file",
-						Args: map[string]any{
-							"path":        "internal/orders/service.go",
-							"target":      "return (subtotalCents * int64(s.cfg.TaxBasisPoints)) / 1000",
-							"replacement": "return (subtotalCents * int64(s.cfg.TaxBasisPoints)) / 10000",
-						},
-					}}
-				} else {
-					resp.ToolCalls = []ToolCall{{
-						ID: "tc_2", Name: "code_exec",
-						Args: map[string]any{
-							"code": `fs.edit("internal/orders/service.go", "return (subtotalCents * int64(s.cfg.TaxBasisPoints)) / 1000", "return (subtotalCents * int64(s.cfg.TaxBasisPoints)) / 10000"); const r = sh.check("go test ./..."); print(JSON.stringify({ok: r.ok, code: r.code}));`,
-						},
-					}}
-				}
-			case 3:
-				if m.arm == "hybrid" {
-					resp.ToolCalls = []ToolCall{{
-						ID: "tc_3", Name: "code_exec",
-						Args: map[string]any{"code": `const r = sh.check("go test ./..."); print(JSON.stringify({ok: r.ok, code: r.code}));`},
-					}}
-				} else {
-					resp.Content = "Fixed ComputeTaxCents divisor from 1000 to 10000; go test ./... passes."
-				}
+				resp.ToolCalls = []ToolCall{{
+					ID: "tc_2", Name: "code_exec",
+					Args: map[string]any{
+						"code": `fs.edit("internal/orders/service.go", "return (subtotalCents * int64(s.cfg.TaxBasisPoints)) / 1000", "return (subtotalCents * int64(s.cfg.TaxBasisPoints)) / 10000"); const r = sh.check("go test ./..."); print(JSON.stringify({ok: r.ok, code: r.code}));`,
+					},
+				}}
 			default:
 				resp.Content = "Fixed ComputeTaxCents divisor from 1000 to 10000; go test ./... passes."
 			}
@@ -586,9 +570,9 @@ func FormatLiveABMarkdown(records []LiveRunRecord) string {
 			a.Calls, a.Errors, a.ArgTok, a.ResTok, a.CumTok, exactStr, a.DurationMs)
 	}
 
-	// Highlight A/B delta when native and hybrid/codemode are both present.
+	// Highlight A/B delta when native and codemode are both present.
 	if nat, ok := byArm["native"]; ok {
-		for _, otherArm := range []string{"hybrid", "codemode"} {
+		for _, otherArm := range []string{"codemode"} {
 			if oth, ok2 := byArm[otherArm]; ok2 && nat.Runs > 0 {
 				b.WriteString(fmt.Sprintf("\n**%s vs. native:** Payload tokens **%+.1f%%** | Cumulative prompt tokens **%+.1f%%** | Tool calls **%d -> %d**\n",
 					otherArm,

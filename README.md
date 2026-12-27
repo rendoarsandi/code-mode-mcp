@@ -28,7 +28,7 @@ Instead of making dozens of sequential tool calls (`read_file`, `grep`, `edit_fi
   - `fs.edit(path, target, replacement, opts?)` / `fs.edit(path, { target, replacement }, opts?)` / `fs.edit(path, [{ target, replacement }], opts?)` (strict unique match by default with closest-match line hints on miss; `{ optional, soft, replaceAll, all, wholeWord, expectCount, maxReplacements }` — `{ soft: true }` returns `{ ok: false, changed: false, occurrences, file, error }` without throwing; atomic multi-edit, consolidated net-per-file Myers diff with `diffMode: "auto" | "stat" | "compact" | "full" | "none"`, and `dryRun`)
   - `fs.replaceAll(pathOrPaths, target, replacement, opts?)` (single path: same as `fs.edit` with `replaceAll: true` default; path array: defaults `{ replaceAll: true, optional: true }` so non-matching files are skipped and returns `{ ok, changed, dryRun, filesScanned, filesChanged, totalOccurrences, files, errors? }`; combine with `wholeWord: true` for identifier renames)
   - `fs.editLines(path, startLine, endLine, replacement, opts?)` (1-indexed inclusive line-range replacement with `{ expectStart, expectEnd, soft }` guards)
-  - `fs.write(path, content)` / `fs.commit()` / `fs.revert()` (restores all touched files back to pre-script disk state even after `sh.run()` auto-commit)
+  - `fs.write(path, content)` / `fs.append(path, content)` / `fs.commit()` / `fs.revert()` (restores all touched files back to pre-script disk state even after `sh.run()` auto-commit)
   - `git.status()` / `git.diff(statOrOpts?)` / `git.log(optsOrN?)` (`{ n/maxCount/limit/count, stat, patch, oneline, rev/ref, path/paths, grep, author, since, maxLines }`) / `git.show(rev?, opts?)` (`{ rev/ref, stat, patch, path/paths, maxLines }`)
   - `zip.list(path, globOrOpts?)` / `zip.read(path, entry, startOrOpts?, endLine?)` / `zip.grep(path, regex, globOrOpts?, opts?)` (Go-native read-only APK/JAR/ZIP inspection; `zip.grep` supports `{ glob, maxHits, ignore, ignoreCase, flags, includeBinary }`)
   - `sh.$` / global `$` tagged template (`$`cmd ${arg}`` auto single-quotes `${arg}`, `{raw: s}` unquoted) & `sh.quote(val)`
@@ -88,7 +88,7 @@ mkdir -p ~/.agents/skills/code-mode && cp skills/code-mode/SKILL.md ~/.agents/sk
   - **Default to `code_read({ code?, vars?, cwd?, sessionId?, resetSession?, maxOutputBytes?, timeoutMs?, outputId?, outputOffset? })`** for **all text-file reading, repo discovery/audits, search (`grep`/`grepFn`/`findSymbol`/`callers`), large files (`fs.readSmart`/`fs.symbols`/`fs.readFn`/`fs.readFnAt`), read-only `git.*`, and `zip.*`**:
     - **Batch aggressively into 1–2 `code_read` scripts** — never issue sequential 1-file-per-turn `code_read` calls (each extra LLM step re-reads cached prompt context).
     - Pass `cwd` on every call (or pass a per-conversation `sessionId` with `cwd` on the first call — `cwd` is sticky per `sessionId` across `code_read`/`code_exec`, or pin a default via `-cwd`/`CODE_MODE_CWD`). Stay within `<=9600B` per call (`10000B` hard cap): return objects directly (avoid `JSON.stringify(..., null, 2)`), use `fs.readLines(path, start?, end?)` instead of hand-numbered loops, use `fs.callers` without duplicating via `fs.grepMany`, use `fs.readMany` for `<=8KB` or JS-side filtering, and split `>8KB` full reads into parallel `code_read` calls in the same turn (paginate via `{ outputId, outputOffset }` only when needed).
-  - **Default to `code_exec({ code?, vars?, files?, cwd?, sessionId?, resetSession?, dryRun?, atomic?, diffMode?, allowShell?, maxOutputBytes?, timeoutMs?, outputId?, outputOffset? })`** for **all text-file edits and file creation** (`fs.edit`, `fs.replaceAll`, `fs.editLines`, `fs.write`):
+  - **Default to `code_exec({ code?, vars?, files?, edits?, cwd?, sessionId?, resetSession?, dryRun?, atomic?, diffMode?, allowShell?, maxOutputBytes?, timeoutMs?, outputId?, outputOffset? })`** for **all text-file edits and file creation** (`fs.edit`, `fs.replaceAll`, `fs.editLines`, `fs.write`, `fs.append`):
     - **Batch related edits across files into a single atomic `code_exec` call** with `diffMode: "stat"` (or `"none"`) to minimize LLM steps and avoid context bloat.
     - `fs.edit` supports `(path, target, replacement, opts?)`, `(path, { target, replacement }, opts?)`, and `(path, [{ target, replacement }], opts?)` (with `old`/`new` and `find`/`replace` aliases). Pass Go, backtick, or multiline files via top-level `files: [{path,content}]` or `vars` with `fs.write` (never JS template literals/`String.raw`), use `fs.editLines(path, start, end, replacement, { expectStart, expectEnd })` or array `.join("\n")` for blocks with backticks/nested quotes, `dryRun: true` before risky bulk refactors, and `sh.check(cmdString, optsOrRe?)` (single command string, never an args array) only for short, filtered verification scripts or fast edit-and-verify loops where output stays compact.
   - **Use native tools only where Code Mode is not suitable:**
@@ -133,14 +133,14 @@ Instead of calling an external LLM API, run `code-mode-bench mcp` as an MCP serv
 
 **Exposed MCP tools:**
 - `bench_offline` — Run the deterministic offline accuracy + token suite.
-- `bench_list_tasks` — List graded A/B tasks (`audit-callers`, `bugfix-large-file`, `bulk-refactor-12`, `multi-lang-trace`) and arms (`native`, `hybrid`, `codemode`).
+- `bench_list_tasks` — List graded A/B tasks (`audit-callers`, `bugfix-large-file`, `bulk-refactor-12`, `multi-lang-trace`) and arms (`native`, `codemode`).
 - `bench_start` — Create an isolated temp fixture repo for `(taskId, arm)` and return `runId` + task prompt.
 - `bench_native` — Instrumented native baseline tools (`read_file`, `glob`, `grep`, `edit_file`, `write_file`, `run_command`); blocked in `codemode` arm.
 - `bench_code_read` / `bench_code_exec` — Instrumented proxies to the real `code-mode-mcp` binary jailed to `runId`'s workspace; blocked in `native` arm.
 - `bench_submit` — Run automated ground-truth / `go test ./...` grading, persist telemetry (calls, errors/retries, arg/payload/cumulative tokens, latency), and clean up.
 - `bench_report` — Render a side-by-side Markdown or JSON A/B comparison across all submitted runs.
 
-> **Fairness tip:** To prevent cross-arm memory contamination, run Arm A (`native`) and Arm B (`hybrid`) in separate fresh subagents, then call `bench_report` from the coordinator.
+> **Fairness tip:** To prevent cross-arm memory contamination, run Arm A (`native`) and Arm B (`codemode`) in separate fresh subagents, then call `bench_report` from the coordinator.
 
 ### 3. Automated Git Worktree Live A/B Runner (Real Repos via `agy` CLI)
 Creates a fresh detached temporary `git worktree` at the exact same pinned commit SHA for every arm, runs `agy --output-format stream-json` with the exact same `--model` and `--effort`, parses exact model-billed tokens (`input`, `cache_read`, `output`, `thinking`, `total`) and arm compliance, runs `-verify`, and removes/prunes every temp worktree automatically:
@@ -151,7 +151,7 @@ Creates a fresh detached temporary `git worktree` at the exact same pinned commi
   -ref HEAD \
   -model gemini-4-neon-low \
   -effort low \
-  -arms native,hybrid,codemode \
+  -arms native,codemode \
   -prompt "Audit callers and add helper + unit tests" \
   -verify "go test ./..." \
   -json worktree-ab.json
@@ -163,5 +163,5 @@ Creates a fresh detached temporary `git worktree` at the exact same pinned commi
 Deterministic mock dry-run of the live A/B loop:
 
 ```bash
-./bin/code-mode-bench live -provider mock -arms native,hybrid
+./bin/code-mode-bench live -provider mock -arms native,codemode
 ```

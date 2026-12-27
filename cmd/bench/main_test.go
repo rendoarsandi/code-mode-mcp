@@ -25,7 +25,7 @@ func TestWriteJSONReport(t *testing.T) {
 		}{
 			Name:   "offline",
 			Passed: 3,
-			Arms:   []string{"native", "hybrid"},
+			Arms:   []string{"native", "codemode"},
 		}
 
 		if err := writeJSONReport(outPath, payload); err != nil {
@@ -37,7 +37,7 @@ func TestWriteJSONReport(t *testing.T) {
 			t.Fatalf("os.ReadFile() unexpected error: %v", err)
 		}
 
-		want := "{\n  \"name\": \"offline\",\n  \"passed\": 3,\n  \"arms\": [\n    \"native\",\n    \"hybrid\"\n  ]\n}"
+		want := "{\n  \"name\": \"offline\",\n  \"passed\": 3,\n  \"arms\": [\n    \"native\",\n    \"codemode\"\n  ]\n}"
 		if string(got) != want {
 			t.Errorf("written JSON mismatch:\ngot:\n%s\nwant:\n%s", string(got), want)
 		}
@@ -93,9 +93,9 @@ func TestParseDelimitedFlag(t *testing.T) {
 		},
 		{
 			name: "comma list with spaces and blanks",
-			raw:  " native, , hybrid ,  codemode , ",
+			raw:  " native, , codemode , ",
 			sep:  ",",
-			want: []string{"native", "hybrid", "codemode"},
+			want: []string{"native", "codemode"},
 		},
 		{
 			name: "pipe-delimited list with spaces and blanks",
@@ -637,7 +637,7 @@ func TestRunWorktreeCLI(t *testing.T) {
 				"-ref", "main",
 				"-model", "m1",
 				"-effort", "high",
-				"-arms", "native,hybrid",
+				"-arms", "native,codemode",
 				"-task-id", "wt-1",
 				"-task-title", "Title",
 				"-prompt", "  inline prompt  ",
@@ -757,7 +757,7 @@ func TestRunWorktreeCLI(t *testing.T) {
 					gotCfg.AgyBin != "/bin/agy" ||
 					gotCfg.Timeout != 2*time.Minute ||
 					gotCfg.PatchDir != "/patches" ||
-					!reflect.DeepEqual(gotCfg.Arms, []string{"native", "hybrid"}) ||
+					!reflect.DeepEqual(gotCfg.Arms, []string{"native", "codemode"}) ||
 					!reflect.DeepEqual(gotCfg.ExpectSubstrings, []string{"alpha", "beta"}) ||
 					!strings.Contains(stderr.String(), "progress-tick") {
 					t.Errorf("unexpected WorktreeBenchConfig: %+v (stderr=%q)", gotCfg, stderr.String())
