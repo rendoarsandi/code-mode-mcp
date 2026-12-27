@@ -2010,3 +2010,178 @@ func TestBuiltinAllocLimitsHardeningRegressions(t *testing.T) {
 		t.Fatalf("unexpected ES regression result: %+v", m)
 	}
 }
+
+func TestBuiltinAllocLimitsURIEncodeAndEscape(t *testing.T) {
+	tmp := t.TempDir()
+	limitStr := fmt.Sprintf("%d", defaultMaxJSAllocBytes)
+
+	oversizedCases := []struct {
+		name        string
+		code        string
+		wantBuiltin string
+	}{
+		{
+			name:        "encodeURIComponent_euro_expansion",
+			code:        `encodeURIComponent('€'.repeat(2 * 1024 * 1024))`,
+			wantBuiltin: "encodeURIComponent",
+		},
+		{
+			name:        "encodeURI_euro_expansion",
+			code:        `encodeURI('€'.repeat(2 * 1024 * 1024))`,
+			wantBuiltin: "encodeURI",
+		},
+		{
+			name:        "escape_euro_expansion",
+			code:        `escape('€'.repeat(3 * 1024 * 1024))`,
+			wantBuiltin: "escape",
+		},
+		{
+			name:        "escape_astral_emoji_expansion",
+			code:        `escape('😀'.repeat(1500000))`,
+			wantBuiltin: "escape",
+		},
+		{
+			name:        "encodeURIComponent_chained_loop",
+			code:        `let s = '%'.repeat(4 * 1024 * 1024); for (let i = 0; i < 4; i++) s = encodeURIComponent(s); s.length`,
+			wantBuiltin: "encodeURIComponent",
+		},
+	}
+
+	for _, readOnly := range []bool{true, false} {
+		mode := "code_exec"
+		if readOnly {
+			mode = "code_read"
+		}
+		for _, tc := range oversizedCases {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				res := runCodeExec(ExecRequest{
+					Cwd:       tmp,
+					ReadOnly:  readOnly,
+					TimeoutMs: 5000,
+					Code:      tc.code,
+				})
+				if res.Error == "" {
+					t.Fatalf("expected RangeError for %s, got result: %#v", tc.code, res.Result)
+				}
+				if !strings.Contains(res.Error, "RangeError") {
+					t.Fatalf("expected RangeError in ExecResult.Error, got: %s", res.Error)
+				}
+				if !strings.Contains(res.Error, tc.wantBuiltin) {
+					t.Fatalf("expected builtin name %q in error, got: %s", tc.wantBuiltin, res.Error)
+				}
+				if !strings.Contains(res.Error, limitStr) {
+					t.Fatalf("expected byte limit %q in error, got: %s", limitStr, res.Error)
+				}
+			})
+		}
+	}
+
+	// Verify bypass resistance (hardened global properties cannot be deleted or overwritten)
+	// and genuine instanceof RangeError even if global RangeError is shadowed.
+	bypassCases := []struct {
+		name string
+		code string
+	}{
+		{name: "delete_encodeURIComponent", code: `delete globalThis.encodeURIComponent; encodeURIComponent('€'.repeat(2 * 1024 * 1024))`},
+		{name: "overwrite_encodeURIComponent", code: `globalThis.encodeURIComponent = function() { return "bypassed"; }; encodeURIComponent('€'.repeat(2 * 1024 * 1024))`},
+		{name: "delete_encodeURI", code: `delete globalThis.encodeURI; encodeURI('€'.repeat(2 * 1024 * 1024))`},
+		{name: "overwrite_encodeURI", code: `globalThis.encodeURI = function() { return "bypassed"; }; encodeURI('€'.repeat(2 * 1024 * 1024))`},
+		{name: "delete_escape", code: `delete globalThis.escape; escape('€'.repeat(3 * 1024 * 1024))`},
+		{name: "overwrite_escape", code: `globalThis.escape = function() { return "bypassed"; }; escape('€'.repeat(3 * 1024 * 1024))`},
+		{name: "shadowed_RangeError", code: `RangeError = null; encodeURIComponent('€'.repeat(2 * 1024 * 1024))`},
+	}
+	for _, tc := range bypassCases {
+		t.Run("bypass/"+tc.name, func(t *testing.T) {
+			res := runCodeExec(ExecRequest{
+				Cwd:       tmp,
+				ReadOnly:  true,
+				TimeoutMs: 5000,
+				Code:      tc.code,
+			})
+			if !strings.Contains(res.Error, "RangeError") || !strings.Contains(res.Error, limitStr) {
+				t.Fatalf("expected RangeError with limit %s for %s, got err=%q res=%#v", limitStr, tc.name, res.Error, res.Result)
+			}
+		})
+	}
+
+	// Verify ECMAScript semantics: valid encodings, lone-surrogate URIError / %uXXXX,
+	// Symbol TypeError, single ToString evaluation, and catchable instanceof RangeError.
+	for _, readOnly := range []bool{true, false} {
+		mode := "code_exec"
+		if readOnly {
+			mode = "code_read"
+		}
+		t.Run(mode+"/valid_and_edge_cases", func(t *testing.T) {
+			res := runCodeExec(ExecRequest{
+				Cwd:       tmp,
+				ReadOnly:  readOnly,
+				TimeoutMs: 5000,
+				Code: `
+					function assert(cond, msg) {
+						if (!cond) throw new Error("assertion failed: " + msg);
+					}
+					function assertThrows(fn, errType, msg) {
+						var threw = false;
+						try { fn(); } catch (e) {
+							threw = true;
+							if (errType && !(e instanceof errType)) {
+								throw new Error("wrong error type for " + msg + ": " + e);
+							}
+						}
+						if (!threw) throw new Error("expected throw: " + msg);
+					}
+
+					// Valid encodings
+					assert(encodeURIComponent() === "undefined", "encodeURIComponent()");
+					assert(encodeURI() === "undefined", "encodeURI()");
+					assert(escape() === "undefined", "escape()");
+					assert(encodeURIComponent("hello world?a=1&b=€#x") === "hello%20world%3Fa%3D1%26b%3D%E2%82%AC%23x", "encodeURIComponent basic");
+					assert(encodeURI("https://example.com/a b?q=€#frag") === "https://example.com/a%20b?q=%E2%82%AC#frag", "encodeURI basic");
+					assert(encodeURIComponent("😀") === "%F0%9F%98%80", "encodeURIComponent astral");
+					assert(encodeURI("😀") === "%F0%9F%98%80", "encodeURI astral");
+					assert(escape("abc@*_+-./ !é€😀") === "abc@*_+-./%20%21%E9%u20AC%uD83D%uDE00", "escape mixed");
+
+					// Lone surrogates: URIError for encodeURI/encodeURIComponent, %uXXXX for escape
+					assertThrows(function() { encodeURIComponent("\uD800"); }, URIError, "encodeURIComponent lone high surrogate");
+					assertThrows(function() { encodeURIComponent("\uDC00"); }, URIError, "encodeURIComponent lone low surrogate");
+					assertThrows(function() { encodeURI("\uD800"); }, URIError, "encodeURI lone high surrogate");
+					assertThrows(function() { encodeURI("\uDC00"); }, URIError, "encodeURI lone low surrogate");
+					assert(escape("\uD800") === "%uD800", "escape lone high surrogate");
+					assert(escape("\uDC00") === "%uDC00", "escape lone low surrogate");
+
+					// Symbol TypeError (direct and via toPrimitive)
+					assertThrows(function() { encodeURIComponent(Symbol("x")); }, TypeError, "encodeURIComponent Symbol");
+					assertThrows(function() { encodeURI(Symbol("x")); }, TypeError, "encodeURI Symbol");
+					assertThrows(function() { escape(Symbol("x")); }, TypeError, "escape Symbol");
+					var symObj = { [Symbol.toPrimitive]() { return Symbol("y"); } };
+					assertThrows(function() { encodeURIComponent(symObj); }, TypeError, "encodeURIComponent toPrimitive Symbol");
+					assertThrows(function() { encodeURI(symObj); }, TypeError, "encodeURI toPrimitive Symbol");
+					assertThrows(function() { escape(symObj); }, TypeError, "escape toPrimitive Symbol");
+
+					// Single ToString evaluation (mutating getter cannot change value between check and encode)
+					var calls1 = 0;
+					var o1 = { toString() { calls1++; return calls1 === 1 ? "a€" : "€".repeat(2 * 1024 * 1024); } };
+					assert(encodeURIComponent(o1) === "a%E2%82%AC" && calls1 === 1, "encodeURIComponent single ToString");
+
+					var calls2 = 0;
+					var o2 = { toString() { calls2++; return calls2 === 1 ? "a/€" : "€".repeat(2 * 1024 * 1024); } };
+					assert(encodeURI(o2) === "a/%E2%82%AC" && calls2 === 1, "encodeURI single ToString");
+
+					var calls3 = 0;
+					var o3 = { toString() { calls3++; return calls3 === 1 ? "a€" : "€".repeat(3 * 1024 * 1024); } };
+					assert(escape(o3) === "a%u20AC" && calls3 === 1, "escape single ToString");
+
+					// Catchable instanceof RangeError
+					assertThrows(function() { encodeURIComponent("€".repeat(2 * 1024 * 1024)); }, RangeError, "catch encodeURIComponent RangeError");
+					assertThrows(function() { encodeURI("€".repeat(2 * 1024 * 1024)); }, RangeError, "catch encodeURI RangeError");
+					assertThrows(function() { escape("€".repeat(3 * 1024 * 1024)); }, RangeError, "catch escape RangeError");
+
+					true;
+				`,
+			})
+			if res.Error != "" || res.Result != true {
+				t.Fatalf("valid/edge cases failed (%s): err=%q res=%#v", mode, res.Error, res.Result)
+			}
+		})
+	}
+}
