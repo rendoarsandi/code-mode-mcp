@@ -252,7 +252,7 @@ func zipGrep(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 
 	includeGlob := compileGlob(opts.globPat)
 	ignoreGlobs := compileGlobSet(opts.ignore)
-	hits, truncated, skippedLarge, skippedBinary, err := grepZipArchive(sb.ctx, sb.ledger, zr, re, includeGlob, ignoreGlobs, opts.maxCount, includeBinary)
+	hits, truncated, skippedLarge, skippedBinary, err := grepZipArchiveWithCache(sb.ctx, sb.ledger, zr, za, re, includeGlob, ignoreGlobs, opts.maxCount, includeBinary)
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}

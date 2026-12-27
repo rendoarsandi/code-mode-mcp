@@ -218,6 +218,9 @@ type cachedZipArchive struct {
 	hasNonNorm bool
 	exact      map[string]*zip.File
 	norm       map[string]*zip.File
+
+	dataOffsetsOnce sync.Once
+	dataOffsets     []atomic.Int64
 }
 
 type zipEOCDRecord struct {
@@ -481,6 +484,43 @@ func (c *cachedZipArchive) findEntry(entry string) *zip.File {
 		c.ensureNormIndex()
 	}
 	return c.norm[q]
+}
+
+func (c *cachedZipArchive) ensureDataOffsets() {
+	if c == nil {
+		return
+	}
+	c.dataOffsetsOnce.Do(func() {
+		if c.reader == nil || len(c.reader.File) == 0 {
+			return
+		}
+		offsets := make([]atomic.Int64, len(c.reader.File))
+		for i := range offsets {
+			offsets[i].Store(-1)
+		}
+		c.dataOffsets = offsets
+	})
+}
+
+func (c *cachedZipArchive) entryDataOffset(fileIdx int, f *zip.File) (int64, error) {
+	if c == nil || f == nil {
+		return -1, io.ErrUnexpectedEOF
+	}
+	c.ensureDataOffsets()
+	if fileIdx < 0 || fileIdx >= len(c.dataOffsets) {
+		return f.DataOffset()
+	}
+	if off := c.dataOffsets[fileIdx].Load(); off >= 0 {
+		return off, nil
+	}
+	off, err := f.DataOffset()
+	if err != nil {
+		return -1, err
+	}
+	if off >= 0 {
+		c.dataOffsets[fileIdx].Store(off)
+	}
+	return off, nil
 }
 
 type zipArchiveCache struct {
