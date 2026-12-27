@@ -203,8 +203,8 @@ func parseFSEditSpecs(vm *goja.Runtime, sb *sandbox, rel string, call goja.Funct
 		panic(vm.NewTypeError(fmt.Sprintf("%s(path, target, replacement, opts?) requires target and replacement", fnName)))
 	}
 	rejectJSRegExp(vm, call.Arguments[1], fnName, "target", fsEditRegExpHint)
-	target := call.Arguments[1].String()
-	replacement := call.Arguments[2].String()
+	target := requireJSStringVal(vm, call.Arguments[1], fnName, "target")
+	replacement := requireJSStringVal(vm, call.Arguments[2], fnName, "replacement")
 	if target == "" {
 		panic(vm.NewTypeError(fnName + " target cannot be empty"))
 	}
@@ -239,13 +239,14 @@ func parseSingleFSEditSpecObject(vm *goja.Runtime, itemVal goja.Value, def fsEdi
 		panic(vm.NewTypeError(fmt.Sprintf("%s requires target and replacement", label)))
 	}
 	rejectJSRegExp(vm, tVal, label, "target", fsEditRegExpHint)
-	target := tVal.String()
+	target := requireJSStringVal(vm, tVal, label, "target")
 	if target == "" {
 		panic(vm.NewTypeError(fmt.Sprintf("%s target cannot be empty", label)))
 	}
+	replacement := requireJSStringVal(vm, rVal, label, "replacement")
 	return fsEditSpec{
 		target:      target,
-		replacement: rVal.String(),
+		replacement: replacement,
 		opts:        parseFSEditOptsWithSpec(vm, itemVal, def, label, true),
 	}
 }
