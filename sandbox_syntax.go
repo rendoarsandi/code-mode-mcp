@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/dop251/goja"
+	"github.com/dop251/goja/ast"
 )
 
 var (
@@ -141,11 +142,30 @@ func formatGojaSyntaxErrorForSession(code string, err error, lineOffset int, rea
 	return errText
 }
 
-func compileScript(code string) (prog *goja.Program, lineOffset int, err error) {
-	prog, err = goja.Compile("", code, false)
-	if err != nil && strings.Contains(err.Error(), "Illegal return statement") {
-		prog, err = goja.Compile("", "(function(){\n"+code+"\n})()", false)
-		return prog, 1, err
+func parseAndCompileScript(src string) (*goja.Program, *ast.Program, error) {
+	astProg, err := goja.Parse("", src)
+	if err != nil {
+		return nil, nil, err
 	}
-	return prog, 0, err
+	prog, err := goja.CompileAST(astProg, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	return prog, astProg, nil
+}
+
+func compileScript(code string) (prog *goja.Program, lineOffset int, hardening vmHardeningFlags, err error) {
+	var astProg *ast.Program
+	prog, astProg, err = parseAndCompileScript(code)
+	if err != nil && strings.Contains(err.Error(), "Illegal return statement") {
+		prog, astProg, err = parseAndCompileScript("(function(){\n" + code + "\n})()")
+		if err != nil {
+			return nil, 1, 0, err
+		}
+		return prog, 1, scanASTHardening(astProg), nil
+	}
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return prog, 0, scanASTHardening(astProg), nil
 }

@@ -367,7 +367,7 @@ func (p *sessionPool) createVMWithBudget() (*goja.Runtime, *vmRegExpBudget) {
 	if p.newVM != nil {
 		return p.newVM(), nil
 	}
-	return newConfiguredVMWithBudget()
+	return newBaselineVMWithBudget()
 }
 
 var globalSessionPool = newSessionPool(defaultSessionMax, defaultSessionIdleTTL)
@@ -388,12 +388,23 @@ func sessionPoolKey(id string, readOnly bool) string {
 	return "rw:" + id
 }
 
-func newConfiguredVMWithBudget() (*goja.Runtime, *vmRegExpBudget) {
+// newBaselineVMWithBudget constructs a fresh Goja runtime with mandatory
+// baseline hardening (String.prototype and Array.prototype allocation caps).
+// Optional hardening groups (JSON, TypedArray/ArrayBuffer, RegExp) are loaded
+// on demand by ensureHardening before script execution.
+func newBaselineVMWithBudget() (*goja.Runtime, *vmRegExpBudget) {
 	vm := goja.New()
 	vm.SetFieldNameMapper(goja.TagFieldNameMapper("json", true))
 	budget := newVMRegExpBudget()
-	installRegExpGuard(vm, budget)
-	installBuiltinAllocLimits(vm, defaultMaxJSAllocBytes, budget)
+	budget.maxAllocBytes = defaultMaxJSAllocBytes
+	installBaselineAllocLimits(vm, defaultMaxJSAllocBytes, budget)
+	budget.baselineDone = true
+	return vm, budget
+}
+
+func newConfiguredVMWithBudget() (*goja.Runtime, *vmRegExpBudget) {
+	vm, budget := newBaselineVMWithBudget()
+	ensureHardening(vm, budget, hardeningAll)
 	return vm, budget
 }
 
@@ -443,7 +454,7 @@ func (p *cleanVMPool) createVMWithBudget() pooledCleanVM {
 	if p.newVM != nil {
 		return pooledCleanVM{vm: p.newVM()}
 	}
-	vm, budget := newConfiguredVMWithBudget()
+	vm, budget := newBaselineVMWithBudget()
 	return pooledCleanVM{vm: vm, budget: budget}
 }
 

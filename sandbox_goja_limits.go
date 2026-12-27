@@ -172,16 +172,36 @@ func (m *typedArrayRuntimeMeta) resolveElemSizeAndName(thisObj *goja.Object) (in
 	return maxStandardTypedArrayElemSize, builtinName
 }
 
-// installBuiltinAllocLimits wraps allocation-heavy Goja builtins with
-// pre-allocation byte caps so a single JS call cannot exhaust process memory
-// or bypass timeoutMs inside native Go code.
-func installBuiltinAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegExpBudget) {
+// installBaselineAllocLimits installs the mandatory baseline allocation caps
+// (String.prototype and Array.prototype) without eagerly materializing unused
+// intrinsics such as JSON, ArrayBuffer, TypedArrays, or Reflect.
+func installBaselineAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegExpBudget) {
 	if vm == nil || maxBytes <= 0 {
 		return
 	}
+	rangeErrorCtor := budget.ensureRangeErrorCtor(vm)
+	wrapStringProtoAllocBuiltins(vm, rangeErrorCtor, maxBytes, budget)
+	wrapArrayProtoJoin(vm, rangeErrorCtor, maxBytes, budget)
+	wrapArrayProtoAllocBuiltins(vm, rangeErrorCtor, maxBytes, budget)
+}
 
-	// Capture intrinsics in closures before any user script runs.
-	rangeErrorCtor := vm.Get("RangeError")
+// installJSONAllocLimits installs the JSON.stringify allocation cap on demand.
+func installJSONAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegExpBudget) {
+	if vm == nil || maxBytes <= 0 {
+		return
+	}
+	rangeErrorCtor := budget.ensureRangeErrorCtor(vm)
+	wrapJSONStringify(vm, rangeErrorCtor, maxBytes, budget)
+}
+
+// installTypedArrayAllocLimits installs the %TypedArray%.prototype.join,
+// ArrayBuffer, %TypedArray%.from, and all 11 standardTypedArrays constructor
+// allocation caps on demand.
+func installTypedArrayAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegExpBudget) {
+	if vm == nil || maxBytes <= 0 {
+		return
+	}
+	rangeErrorCtor := budget.ensureRangeErrorCtor(vm)
 	var reflectConstruct goja.Callable
 	if reflectObj := vm.Get("Reflect"); reflectObj != nil && !goja.IsUndefined(reflectObj) {
 		if rc, ok := goja.AssertFunction(reflectObj.ToObject(vm).Get("construct")); ok {
@@ -190,16 +210,24 @@ func installBuiltinAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegEx
 	}
 	taMeta := captureTypedArrayMeta(vm)
 
-	wrapStringProtoAllocBuiltins(vm, rangeErrorCtor, maxBytes, budget)
-	wrapArrayProtoJoin(vm, rangeErrorCtor, maxBytes, budget)
-	wrapArrayProtoAllocBuiltins(vm, rangeErrorCtor, maxBytes, budget)
 	wrapTypedArrayProtoJoin(vm, rangeErrorCtor, taMeta, maxBytes, budget)
-	wrapJSONStringify(vm, rangeErrorCtor, maxBytes, budget)
 	wrapArrayBufferCtor(vm, rangeErrorCtor, reflectConstruct, maxBytes)
 	wrapTypedArrayFrom(vm, rangeErrorCtor, taMeta, maxBytes, budget)
 	for _, spec := range standardTypedArrays {
 		wrapTypedArrayCtor(vm, rangeErrorCtor, reflectConstruct, taMeta, spec.name, spec.elemSize, maxBytes, budget)
 	}
+}
+
+// installBuiltinAllocLimits wraps allocation-heavy Goja builtins with
+// pre-allocation byte caps so a single JS call cannot exhaust process memory
+// or bypass timeoutMs inside native Go code.
+func installBuiltinAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegExpBudget) {
+	if vm == nil || maxBytes <= 0 {
+		return
+	}
+	installBaselineAllocLimits(vm, maxBytes, budget)
+	installJSONAllocLimits(vm, maxBytes, budget)
+	installTypedArrayAllocLimits(vm, maxBytes, budget)
 }
 
 func throwAllocRangeError(vm *goja.Runtime, rangeErrorCtor goja.Value, builtin string, maxBytes int64) {
@@ -1295,9 +1323,22 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 	}
 	arrCtorObj := arrCtor.ToObject(vm)
 	isArrayFn, _ := goja.AssertFunction(arrCtorObj.Get("isArray"))
-	var reflectHas goja.Callable
-	if reflectObj := vm.Get("Reflect"); reflectObj != nil && !goja.IsUndefined(reflectObj) {
-		reflectHas, _ = goja.AssertFunction(reflectObj.ToObject(vm).Get("has"))
+	// Defer Reflect.has lookup so baseline VM init does not eagerly materialize
+	// Reflect. ensureHardening pre-populates budget.reflectHas whenever a script
+	// references Reflect or dynamic global access, so tampering cannot occur.
+	var localReflectHas goja.Callable
+	var localReflectHasDone bool
+	getReflectHas := func() goja.Callable {
+		if budget != nil {
+			return budget.ensureReflectHas(vm)
+		}
+		if !localReflectHasDone {
+			localReflectHasDone = true
+			if reflectObj := vm.Get("Reflect"); reflectObj != nil && !goja.IsUndefined(reflectObj) {
+				localReflectHas, _ = goja.AssertFunction(reflectObj.ToObject(vm).Get("has"))
+			}
+		}
+		return localReflectHas
 	}
 	arrProtoVal := arrCtorObj.Get("prototype")
 	if arrProtoVal == nil || goja.IsUndefined(arrProtoVal) {
@@ -1371,6 +1412,7 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 			}
 			o := call.This.ToObject(vm)
 			res := arraySpeciesCreate(vm, arrCtor, isArrayFn, o)
+			reflectHas := getReflectHas()
 			var n int64
 			appendItem := func(v goja.Value) {
 				obj, spread := isConcatSpreadable(v)
@@ -1443,6 +1485,7 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 			// Fast-path plain Array species into a Go []any slice to avoid per-element
 			// JS property definition overhead on valid medium arrays.
 			resObj := arraySpeciesCreate(vm, arrCtor, isArrayFn, o)
+			reflectHas := getReflectHas()
 			usePlainSlice := resObj.ClassName() == "Array" && resObj.Get("constructor") == arrCtor
 			var plainElems []any
 			var targetIndex int64

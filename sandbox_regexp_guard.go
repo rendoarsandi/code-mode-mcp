@@ -31,16 +31,6 @@ var (
 	// vm.RunProgram(interruptTriggerProg) after vm.Interrupt(msg) produces a genuine
 	// uncatchable *goja.InterruptedError that unwinds try/catch and Go loops alike.
 	interruptTriggerProg = goja.MustCompile("<regexp-timeout>", "0", false)
-	regExpGuardInitProg  = goja.MustCompile("<regexp-guard-init>", `({
-		source: Object.getOwnPropertyDescriptor(RegExp.prototype, "source").get,
-		global: Object.getOwnPropertyDescriptor(RegExp.prototype, "global").get,
-		ignoreCase: Object.getOwnPropertyDescriptor(RegExp.prototype, "ignoreCase").get,
-		multiline: Object.getOwnPropertyDescriptor(RegExp.prototype, "multiline").get,
-		dotAll: Object.getOwnPropertyDescriptor(RegExp.prototype, "dotAll").get,
-		unicode: Object.getOwnPropertyDescriptor(RegExp.prototype, "unicode").get,
-		sticky: Object.getOwnPropertyDescriptor(RegExp.prototype, "sticky").get,
-		iterProto: Object.getPrototypeOf(/(?:)/g[Symbol.matchAll]("")),
-	})`, false)
 )
 
 func init() {
@@ -72,10 +62,60 @@ type vmRegExpBudget struct {
 	timeoutMsg  string
 	targetCache cachedRegExpTarget
 	guard       *regExpGuard
+
+	// Demand-driven per-VM hardening state (owned exclusively by the VM goroutine).
+	maxAllocBytes  int64
+	baselineDone   bool
+	jsonDone       bool
+	typedArrayDone bool
+	regExpDone     bool
+	rangeErrorCtor goja.Value
+	reflectHas     goja.Callable
+	reflectHasDone bool
 }
 
 func newVMRegExpBudget() *vmRegExpBudget {
 	return &vmRegExpBudget{}
+}
+
+func (b *vmRegExpBudget) allocLimit() int64 {
+	if b != nil && b.maxAllocBytes > 0 {
+		return b.maxAllocBytes
+	}
+	return defaultMaxJSAllocBytes
+}
+
+func (b *vmRegExpBudget) ensureRangeErrorCtor(vm *goja.Runtime) goja.Value {
+	if vm == nil {
+		return nil
+	}
+	if b != nil {
+		if b.rangeErrorCtor != nil {
+			return b.rangeErrorCtor
+		}
+		v := vm.Get("RangeError")
+		b.rangeErrorCtor = v
+		return v
+	}
+	return vm.Get("RangeError")
+}
+
+func (b *vmRegExpBudget) ensureReflectHas(vm *goja.Runtime) goja.Callable {
+	if vm == nil {
+		return nil
+	}
+	if b != nil && b.reflectHasDone {
+		return b.reflectHas
+	}
+	var fn goja.Callable
+	if reflectObj := vm.Get("Reflect"); reflectObj != nil && !goja.IsUndefined(reflectObj) {
+		fn, _ = goja.AssertFunction(reflectObj.ToObject(vm).Get("has"))
+	}
+	if b != nil {
+		b.reflectHas = fn
+		b.reflectHasDone = true
+	}
+	return fn
 }
 
 func (b *vmRegExpBudget) set(ctx context.Context, timeoutMsg string) {
@@ -160,28 +200,30 @@ type cachedRegExpReceiver struct {
 }
 
 type regExpGuard struct {
-	vm               *goja.Runtime
-	budget           *vmRegExpBudget
-	regExpCtor       *goja.Object
-	regExpProto      *goja.Object
-	iterProto        *goja.Object
-	origExec         goja.Callable
-	origTest         goja.Callable
-	origCompile      goja.Callable
-	origSourceGetter goja.Callable
-	origGlobalGetter goja.Callable
-	origIgnoreGetter goja.Callable
-	origMultiGetter  goja.Callable
-	origDotAllGetter goja.Callable
-	origUniGetter    goja.Callable
-	origStickyGetter goja.Callable
-	origSymReplace   goja.Callable
-	origSymSplit     goja.Callable
-	jsExecObj        *goja.Object
-	rangeErrorCtor   goja.Value
-	maxBytes         int64
-	cache            map[regExpCacheKey]*compiledRegExpEntry
-	receiverCache    map[*goja.Object]cachedRegExpReceiver
+	vm                *goja.Runtime
+	budget            *vmRegExpBudget
+	regExpCtor        *goja.Object
+	regExpProto       *goja.Object
+	iterProto         *goja.Object
+	iterProtoResolved bool
+	origExec          goja.Callable
+	origTest          goja.Callable
+	origCompile       goja.Callable
+	origSourceGetter  goja.Callable
+	origGlobalGetter  goja.Callable
+	origIgnoreGetter  goja.Callable
+	origMultiGetter   goja.Callable
+	origDotAllGetter  goja.Callable
+	origUniGetter     goja.Callable
+	origStickyGetter  goja.Callable
+	origSymMatchAll   goja.Callable
+	origSymReplace    goja.Callable
+	origSymSplit      goja.Callable
+	jsExecObj         *goja.Object
+	rangeErrorCtor    goja.Value
+	maxBytes          int64
+	cache             map[regExpCacheKey]*compiledRegExpEntry
+	receiverCache     map[*goja.Object]cachedRegExpReceiver
 }
 
 // installRegExpGuard wraps Goja's built-in RegExp execution entry points on vm
@@ -211,24 +253,34 @@ func installRegExpGuard(vm *goja.Runtime, budget *vmRegExpBudget) {
 		return
 	}
 	origTest, _ := goja.AssertFunction(regExpProto.Get("test"))
-	initVal, err := vm.RunProgram(regExpGuardInitProg)
-	if err != nil {
-		return
-	}
-	initObj, ok := initVal.(*goja.Object)
+
+	objCtorVal := vm.Get("Object")
+	objCtor, ok := objCtorVal.(*goja.Object)
 	if !ok {
 		return
 	}
-	origSourceGetter, _ := goja.AssertFunction(initObj.Get("source"))
-	origGlobalGetter, _ := goja.AssertFunction(initObj.Get("global"))
-	origIgnoreGetter, _ := goja.AssertFunction(initObj.Get("ignoreCase"))
-	origMultiGetter, _ := goja.AssertFunction(initObj.Get("multiline"))
-	origDotAllGetter, _ := goja.AssertFunction(initObj.Get("dotAll"))
-	origUniGetter, _ := goja.AssertFunction(initObj.Get("unicode"))
-	origStickyGetter, _ := goja.AssertFunction(initObj.Get("sticky"))
-	iterProto, _ := initObj.Get("iterProto").(*goja.Object)
+	getDesc, ok := goja.AssertFunction(objCtor.Get("getOwnPropertyDescriptor"))
+	if !ok {
+		return
+	}
+	getProtoGetter := func(prop string) goja.Callable {
+		descVal, err := getDesc(objCtor, regExpProto, vm.ToValue(prop))
+		if err != nil || descVal == nil || goja.IsUndefined(descVal) || goja.IsNull(descVal) {
+			return nil
+		}
+		getter, _ := goja.AssertFunction(descVal.ToObject(vm).Get("get"))
+		return getter
+	}
+	origSourceGetter := getProtoGetter("source")
+	origGlobalGetter := getProtoGetter("global")
+	origIgnoreGetter := getProtoGetter("ignoreCase")
+	origMultiGetter := getProtoGetter("multiline")
+	origDotAllGetter := getProtoGetter("dotAll")
+	origUniGetter := getProtoGetter("unicode")
+	origStickyGetter := getProtoGetter("sticky")
 
 	origCompile, _ := goja.AssertFunction(regExpProto.Get("compile"))
+	origSymMatchAll, _ := goja.AssertFunction(regExpProto.GetSymbol(goja.SymMatchAll))
 	origSymReplace, _ := goja.AssertFunction(regExpProto.GetSymbol(goja.SymReplace))
 	origSymSplit, _ := goja.AssertFunction(regExpProto.GetSymbol(goja.SymSplit))
 
@@ -237,7 +289,6 @@ func installRegExpGuard(vm *goja.Runtime, budget *vmRegExpBudget) {
 		budget:           budget,
 		regExpCtor:       regExpCtor,
 		regExpProto:      regExpProto,
-		iterProto:        iterProto,
 		origExec:         origExec,
 		origTest:         origTest,
 		origCompile:      origCompile,
@@ -248,9 +299,10 @@ func installRegExpGuard(vm *goja.Runtime, budget *vmRegExpBudget) {
 		origDotAllGetter: origDotAllGetter,
 		origUniGetter:    origUniGetter,
 		origStickyGetter: origStickyGetter,
+		origSymMatchAll:  origSymMatchAll,
 		origSymReplace:   origSymReplace,
 		origSymSplit:     origSymSplit,
-		rangeErrorCtor:   vm.Get("RangeError"),
+		rangeErrorCtor:   budget.ensureRangeErrorCtor(vm),
 		maxBytes:         defaultMaxJSAllocBytes,
 		cache:            make(map[regExpCacheKey]*compiledRegExpEntry),
 		receiverCache:    make(map[*goja.Object]cachedRegExpReceiver),
@@ -818,6 +870,34 @@ func (g *regExpGuard) resolveSpeciesCtor(rxObj *goja.Object) goja.Value {
 	return species
 }
 
+func (g *regExpGuard) resolveIterProto() *goja.Object {
+	if g.iterProtoResolved {
+		return g.iterProto
+	}
+	g.iterProtoResolved = true
+	if g.origSymMatchAll == nil || g.regExpCtor == nil {
+		return nil
+	}
+	dummyRx, err := g.vm.New(g.regExpCtor, g.vm.ToValue("(?:)"), g.vm.ToValue("g"))
+	if err != nil || dummyRx == nil {
+		return nil
+	}
+	// Shadow flags, constructor, and lastIndex as own data properties so
+	// user tampering on RegExp.prototype or RegExp[Symbol.species] cannot
+	// interfere with obtaining %RegExpStringIteratorPrototype%.
+	_ = dummyRx.DefineDataProperty("flags", g.vm.ToValue("g"), goja.FLAG_TRUE, goja.FLAG_FALSE, goja.FLAG_TRUE)
+	_ = dummyRx.DefineDataProperty("constructor", goja.Undefined(), goja.FLAG_TRUE, goja.FLAG_FALSE, goja.FLAG_TRUE)
+	_ = dummyRx.DefineDataProperty("lastIndex", g.vm.ToValue(0), goja.FLAG_TRUE, goja.FLAG_FALSE, goja.FLAG_TRUE)
+	sampleIter, err := g.origSymMatchAll(dummyRx, g.vm.ToValue(""))
+	if err != nil || sampleIter == nil {
+		return nil
+	}
+	if sampleObj, ok := sampleIter.(*goja.Object); ok {
+		g.iterProto = sampleObj.Prototype()
+	}
+	return g.iterProto
+}
+
 func (g *regExpGuard) jsMatchAll(call goja.FunctionCall) goja.Value {
 	thisObj, ok := call.This.(*goja.Object)
 	if !ok {
@@ -844,8 +924,8 @@ func (g *regExpGuard) jsMatchAll(call goja.FunctionCall) goja.Value {
 	done := false
 
 	var iter *goja.Object
-	if g.iterProto != nil {
-		iter = g.vm.CreateObject(g.iterProto)
+	if iterProto := g.resolveIterProto(); iterProto != nil {
+		iter = g.vm.CreateObject(iterProto)
 	} else {
 		iter = g.vm.NewObject()
 	}

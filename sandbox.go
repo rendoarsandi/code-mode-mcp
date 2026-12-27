@@ -724,12 +724,15 @@ func serveOutputIDRequest(req ExecRequest, cfg execConfig, start time.Time) Exec
 	return res
 }
 
-func compileAndStageExec(sb *sandbox, vm *goja.Runtime, sess *vmSession, req ExecRequest, cfg execConfig, start time.Time) (*goja.Program, *ExecResult) {
-	var prog *goja.Program
+func compileAndStageExec(sb *sandbox, vm *goja.Runtime, sess *vmSession, req ExecRequest, cfg execConfig, start time.Time) (*goja.Program, vmHardeningFlags, *ExecResult) {
+	var (
+		prog      *goja.Program
+		hardening vmHardeningFlags
+	)
 	if cfg.hasCode {
 		var lineOffset int
 		var compileErr error
-		prog, lineOffset, compileErr = compileScript(req.Code)
+		prog, lineOffset, hardening, compileErr = compileScript(req.Code)
 		if compileErr != nil {
 			res := ExecResult{
 				DryRun:      sb.dryRun,
@@ -740,15 +743,15 @@ func compileAndStageExec(sb *sandbox, vm *goja.Runtime, sess *vmSession, req Exe
 				resolvedCwd: sb.root,
 			}
 			writeAuditRecord(req, cfg, sb, res)
-			return nil, &res
+			return nil, 0, &res
 		}
 	}
 
 	if stageRes := stageRequestFiles(sb, vm, sess, req, cfg, start); stageRes != nil {
 		writeAuditRecord(req, cfg, sb, *stageRes)
-		return nil, stageRes
+		return nil, 0, stageRes
 	}
-	return prog, nil
+	return prog, hardening, nil
 }
 
 var runCodeExecTestHook func(req ExecRequest)
@@ -872,7 +875,7 @@ func runCodeExec(req ExecRequest) (res ExecResult) {
 	bindExecHostAPIs(vm, sess, holder, sb)
 	bindExecGlobals(vm, req, sess)
 
-	prog, earlyRes := compileAndStageExec(sb, vm, sess, req, cfg, start)
+	prog, neededHardening, earlyRes := compileAndStageExec(sb, vm, sess, req, cfg, start)
 	if earlyRes != nil {
 		return *earlyRes
 	}
@@ -882,6 +885,7 @@ func runCodeExec(req ExecRequest) (res ExecResult) {
 		runErr error
 	)
 	if prog != nil {
+		ensureHardening(vm, budget, neededHardening)
 		val, runErr = vm.RunProgram(prog)
 		if runErr == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			runErr = errors.New(timeoutMsg)
