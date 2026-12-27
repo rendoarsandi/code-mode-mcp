@@ -1082,13 +1082,24 @@ func TestMayDeclareNonGoSymbol_UnitCases(t *testing.T) {
 		{"ts_multiline_method", ".ts", "TargetSymbol", "class Svc {\n  public TargetSymbol(\n    a: number,\n  ): number {\n    return a;\n  }\n}\n", true},
 		{"ts_crlf_decl", ".ts", "TargetSymbol", "import { x } from './a';\r\nexport function TargetSymbol() {\r\n  return 1;\r\n}\r\n", true},
 		{"js_object_method", ".js", "TargetSymbol", "const obj = {\n  TargetSymbol: function() { return 1; }\n};\n", true},
+		{"js_generator_no_space", ".js", "TargetSymbol", "function*TargetSymbol() { yield 1; }\n", true},
+		{"ts_export_generator_space", ".ts", "TargetSymbol", "export function * TargetSymbol() { yield 1; }\n", true},
+		{"ts_export_async_generator", ".ts", "TargetSymbol", "export async function*TargetSymbol() { yield 1; }\n", true},
+		{"ts_export_adjacent_function", ".ts", "TargetSymbol", "export functionTargetSymbol() { return 1; }\n", true},
+		{"ts_method_no_modifier_sol", ".ts", "TargetSymbol", "TargetSymbol(x: number) {\n  return x;\n}\n", true},
+		{"ts_same_line_decoy_no_midline_false_pos", ".ts", "TargetSymbol", "const x = TargetSymbol; export function TargetSymbol() {}\n", false},
+		{"ts_decoy_substr_prefix", ".ts", "TargetSymbol", "export function myTargetSymbol() {}\n", false},
+		{"ts_decoy_substr_suffix", ".ts", "TargetSymbol", "export function TargetSymbol2() {}\n", false},
 		{"js_decoy_comment_only", ".js", "TargetSymbol", "// TargetSymbol is called below\nfoo(TargetSymbol);\n", false},
 
 		// Python decoys vs declarations.
 		{"py_decoy_import_and_call", ".py", "target_sym", "from mod import target_sym\n# def target_sym():\ndef caller():\n    return target_sym()\n", false},
 		{"py_def", ".py", "target_sym", "def target_sym(x):\n    return x\n", true},
 		{"py_async_def", ".py", "target_sym", "    async def target_sym(self, x):\n        return x\n", true},
+		{"py_async_def_tabs", ".py", "target_sym", "\tasync\tdef\ttarget_sym(self, x):\n\t\treturn x\n", true},
 		{"py_class", ".py", "TargetClass", "class TargetClass(Base):\n    pass\n", true},
+		{"py_class_eof", ".py", "TargetClass", "class TargetClass", true},
+		{"py_decoy_substr_suffix", ".py", "target_sym", "def target_sym_extra():\n    pass\n", false},
 		{"pyi_def_crlf", ".pyi", "target_sym", "def other() -> None: ...\r\ndef target_sym(x: int) -> int: ...\r\n", true},
 
 		// Rust decoys vs declarations.
@@ -1096,6 +1107,8 @@ func TestMayDeclareNonGoSymbol_UnitCases(t *testing.T) {
 		{"rs_fn", ".rs", "target_fn", "fn target_fn(x: i32) -> i32 { x }\n", true},
 		{"rs_pub_fn", ".rs", "target_fn", "pub async fn target_fn(x: i32) -> i32 { x }\n", true},
 		{"rs_pub_crate_fn", ".rs", "target_fn", "pub(crate) fn target_fn() {}\n", true},
+		{"rs_pub_in_same_line_decoy_before_decl", ".rs", "target_fn", "pub(in target_fn) fn target_fn() {}\n", true},
+		{"rs_pub_async_unsafe_fn", ".rs", "target_fn", "pub async unsafe fn target_fn() {}\n", true},
 		{"rs_unsafe_fn", ".rs", "target_fn", "unsafe fn target_fn() {}\n", true},
 
 		// Java / C++ decoys vs declarations.
@@ -1103,6 +1116,7 @@ func TestMayDeclareNonGoSymbol_UnitCases(t *testing.T) {
 		{"java_class", ".java", "TargetClass", "class TargetClass {\n}\n", true},
 		{"java_interface", ".java", "TargetIface", "interface TargetIface {\n}\n", true},
 		{"java_method", ".java", "targetMethod", "class A {\n    public targetMethod(int x) {\n        return x;\n    }\n}\n", true},
+		{"java_receiver_paren_same_line_decoy", ".java", "Target", "func (r *Target) Target() {}\n", true},
 		{"cpp_decoy", ".cpp", "TargetClass", "#include \"TargetClass.hpp\"\nvoid run() { TargetClass c; }\n", false},
 		{"cpp_class", ".cpp", "TargetClass", "class TargetClass {\npublic:\n    int v;\n};\n", true},
 		{"cpp_method", ".cpp", "targetMethod", "class A {\n    targetMethod(int x) {\n        return x;\n    }\n};\n", true},
@@ -1113,14 +1127,24 @@ func TestMayDeclareNonGoSymbol_UnitCases(t *testing.T) {
 		{"smali_bare_name", ".smali", "targetMethod", ".method public static targetMethod(I)V\n    return-void\n.end method\n", true},
 		{"smali_full_sig", ".smali", "targetMethod(I)V", ".method public static targetMethod(I)V\n    return-void\n.end method\n", true},
 		{"smali_tab_and_comment", ".smali", "targetMethod(I)V", ".method\tprivate targetMethod(I)V # inline comment\r\n    return-void\r\n.end method\r\n", true},
+		{"smali_unicode_ws", ".smali", "targetMethod", ".method public\u00a0targetMethod(I)V\n    return-void\n.end method\n", true},
+		{"smali_sig_hash_adjacent", ".smali", "targetMethod(I)V", ".method public targetMethod(I)V#comment\n    return-void\n.end method\n", true},
 		{"smali_wrong_sig", ".smali", "targetMethod(J)V", ".method public static targetMethod(I)V\n    return-void\n.end method\n", false},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := mayDeclareNonGoSymbol(tc.ext, []byte(tc.src), []byte(tc.sym))
+			data := []byte(tc.src)
+			base := []byte(tc.sym)
+			got := mayDeclareNonGoSymbol(tc.ext, data, base)
 			if got != tc.want {
 				t.Fatalf("mayDeclareNonGoSymbol(%q, src, %q) = %v, want %v\nsrc:\n%s", tc.ext, tc.sym, got, tc.want, tc.src)
+			}
+			anchor := selectExactAnchor(base)
+			firstHit := indexExactAnchored(data, base, anchor)
+			gotAnchored := mayDeclareNonGoSymbolAnchored(tc.ext, data, base, anchor, firstHit)
+			if gotAnchored != tc.want {
+				t.Fatalf("mayDeclareNonGoSymbolAnchored(%q, src, %q, %d, %d) = %v, want %v", tc.ext, tc.sym, anchor, firstHit, gotAnchored, tc.want)
 			}
 			if tc.sym != "" {
 				syms := extractSymbols("file"+tc.ext, tc.src)
@@ -1136,6 +1160,20 @@ func TestMayDeclareNonGoSymbol_UnitCases(t *testing.T) {
 				}
 			}
 		})
+	}
+
+	// Empty baseBytes must return true conservatively even if firstHit < 0.
+	if !mayDeclareGoSymbolAnchored([]byte("package p\n"), nil, 0, -1) {
+		t.Fatalf("mayDeclareGoSymbolAnchored with empty baseName should return true")
+	}
+	if !mayDeclareNonGoSymbolAnchored(".ts", []byte("const x = 1;\n"), nil, 0, -1) {
+		t.Fatalf("mayDeclareNonGoSymbolAnchored with empty baseBytes should return true")
+	}
+	if mayDeclareGoSymbolAnchored([]byte("package p\n"), []byte("Missing"), 0, -1) {
+		t.Fatalf("mayDeclareGoSymbolAnchored with firstHit < 0 should return false")
+	}
+	if mayDeclareNonGoSymbolAnchored(".ts", []byte("const x = 1;\n"), []byte("Missing"), 0, -1) {
+		t.Fatalf("mayDeclareNonGoSymbolAnchored with firstHit < 0 should return false")
 	}
 }
 
@@ -1155,6 +1193,11 @@ func TestMayDeclareNonGoSymbol_ZeroAllocs(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			base := []byte(tc.sym)
+			anchor := selectExactAnchor(base)
+			firstHit := indexExactAnchored(tc.data, base, anchor)
+			if firstHit < 0 {
+				t.Fatalf("expected decoy file for %q to contain %q", tc.ext, tc.sym)
+			}
 			if mayDeclareNonGoSymbol(tc.ext, tc.data, base) {
 				t.Fatalf("expected mayDeclareNonGoSymbol(%q) to return false on decoy file", tc.ext)
 			}
@@ -1163,6 +1206,12 @@ func TestMayDeclareNonGoSymbol_ZeroAllocs(t *testing.T) {
 			})
 			if allocs != 0 {
 				t.Fatalf("mayDeclareNonGoSymbol(%q) allocated %.2f times/op, want 0", tc.ext, allocs)
+			}
+			anchoredAllocs := testing.AllocsPerRun(50, func() {
+				mayDeclareNonGoSymbolSink = mayDeclareNonGoSymbolAnchored(tc.ext, tc.data, base, anchor, firstHit)
+			})
+			if anchoredAllocs != 0 {
+				t.Fatalf("mayDeclareNonGoSymbolAnchored(%q) allocated %.2f times/op, want 0", tc.ext, anchoredAllocs)
 			}
 		})
 	}

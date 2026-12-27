@@ -386,14 +386,126 @@ func matchSmaliDeclLine(line, baseName string) bool {
 	return false
 }
 
+func isLineSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\f'
+}
+
+func isBraceDeclPrefixKeyword(tok string) bool {
+	switch tok {
+	case "function", "const", "let", "var", "class", "interface",
+		"fn", "func", "type", "def",
+		"public", "private", "protected", "static", "readonly",
+		"override", "abstract", "async", "get", "set":
+		return true
+	}
+	return false
+}
+
+// mayBePythonDeclHit cheaply checks whether data[hit:hitEnd] can be the symbol
+// name in a Python `def` or `class` declaration (matching matchPythonDecl in
+// symbols_nonbrace.go) before slicing the enclosing line.
+func mayBePythonDeclHit(data []byte, hit, hitEnd int) bool {
+	if hit == 0 {
+		return false
+	}
+	if hitEnd < len(data) && asciiCharFlags[data[hitEnd]]&asciiFlagIdentPart != 0 {
+		return false
+	}
+	if !isLineSpace(data[hit-1]) {
+		return false
+	}
+	i := hit - 2
+	for i >= 0 && isLineSpace(data[i]) {
+		i--
+	}
+	end := i + 1
+	if end >= 3 && data[end-3] == 'd' && data[end-2] == 'e' && data[end-1] == 'f' {
+		return end == 3 || isASCIIWhitespace(data[end-4])
+	}
+	if end >= 5 && data[end-5] == 'c' && data[end-4] == 'l' && data[end-3] == 'a' && data[end-2] == 's' && data[end-1] == 's' {
+		return end == 5 || isASCIIWhitespace(data[end-6])
+	}
+	return false
+}
+
+// mayBeSmaliDeclHit cheaply checks whether data[hit:hitEnd] can be the method
+// name or full signature in a Smali `.method` declaration (matching
+// matchSmaliDeclLine) before slicing the enclosing line.
+func mayBeSmaliDeclHit(data []byte, hit, hitEnd int) bool {
+	if hit == 0 {
+		return false
+	}
+	prev := data[hit-1]
+	if prev < 0x80 && prev != ' ' && prev != '\t' && prev != '\v' && prev != '\f' && prev != '\r' {
+		return false
+	}
+	if hitEnd < len(data) {
+		next := data[hitEnd]
+		if next < 0x80 && next != '(' && next != '#' && next != ' ' && next != '\t' && next != '\n' && next != '\r' && next != '\v' && next != '\f' {
+			return false
+		}
+	}
+	return true
+}
+
+// mayBeBraceDeclHit cheaply checks whether data[hit:hitEnd] can be the declared
+// symbol name in matchSymbolLine(line, isJS, false, isRS) before slicing the
+// enclosing line.
+func mayBeBraceDeclHit(data []byte, hit, hitEnd int, isRS bool) bool {
+	if hitEnd < len(data) && asciiCharFlags[data[hitEnd]]&asciiFlagIdentPart != 0 {
+		return false
+	}
+	if hit > 0 && asciiCharFlags[data[hit-1]]&asciiFlagIdentPart != 0 {
+		// matchExportSymbolLine/matchAsyncSymbolLine/matchDefaultSymbolLine allow
+		// parseFunctionDeclFromFunction with no whitespace after "function".
+		return !isRS && hit >= 8 &&
+			bytesToReadOnlyString(data[hit-8:hit]) == "function" &&
+			(hit == 8 || isASCIIWhitespace(data[hit-9]))
+	}
+	i := hit - 1
+	for i >= 0 && isLineSpace(data[i]) {
+		i--
+	}
+	if i < 0 || data[i] == '\n' || data[i] == '*' || data[i] == ')' {
+		return true
+	}
+	if asciiCharFlags[data[i]]&asciiFlagIdentPart == 0 {
+		return false
+	}
+	tokEnd := i + 1
+	for i > 0 && asciiCharFlags[data[i-1]]&asciiFlagIdentPart != 0 {
+		i--
+	}
+	if i > 0 && !isASCIIWhitespace(data[i-1]) {
+		return false
+	}
+	return isBraceDeclPrefixKeyword(bytesToReadOnlyString(data[i:tokEnd]))
+}
+
 // mayDeclareNonGoSymbol reports whether non-Go source data may contain a
 // declaration of baseBytes for the given file extension. It jumps directly to
-// candidate lines containing baseBytes and runs the exact single-line
-// declaration matcher for ext using a temporary read-only string view that
-// never escapes, allocating 0 bytes on decoy files.
+// candidate lines containing baseBytes using indexExactAnchored, rejects decoy
+// hits with cheap boundary and prefix guards before slicing lines, and runs the
+// exact single-line declaration matcher for ext using a temporary read-only
+// string view that never escapes, allocating 0 bytes on decoy files.
 func mayDeclareNonGoSymbol(ext string, data, baseBytes []byte) bool {
 	if len(baseBytes) == 0 {
 		return true
+	}
+	anchor := selectExactAnchor(baseBytes)
+	firstHit := indexExactAnchored(data, baseBytes, anchor)
+	if firstHit < 0 {
+		return false
+	}
+	return mayDeclareNonGoSymbolAnchored(ext, data, baseBytes, anchor, firstHit)
+}
+
+func mayDeclareNonGoSymbolAnchored(ext string, data, baseBytes []byte, anchor, firstHit int) bool {
+	if len(baseBytes) == 0 {
+		return true
+	}
+	if firstHit < 0 {
+		return false
 	}
 	ext = strings.ToLower(ext)
 	isSmali := ext == ".smali"
@@ -403,47 +515,63 @@ func mayDeclareNonGoSymbol(ext string, data, baseBytes []byte) bool {
 	baseName := bytesToReadOnlyString(baseBytes)
 
 	n := len(data)
-	for pos := 0; pos < n; {
-		relIdx := bytes.Index(data[pos:], baseBytes)
-		if relIdx < 0 {
-			return false
-		}
-		hit := pos + relIdx
-
-		lineStart := pos
-		if prevNL := bytes.LastIndexByte(data[pos:hit], '\n'); prevNL >= 0 {
-			lineStart = pos + prevNL + 1
-		}
-		searchFrom := hit + len(baseBytes)
-		lineEnd := n
-		if nextNL := bytes.IndexByte(data[searchFrom:], '\n'); nextNL >= 0 {
-			lineEnd = searchFrom + nextNL
-		}
-		if lineEnd < n {
-			pos = lineEnd + 1
-		} else {
-			pos = n
-		}
-
-		lineView := bytesToReadOnlyString(data[lineStart:lineEnd])
+	baseLen := len(baseBytes)
+	lastLineStart := 0
+	for hit := firstHit; hit >= 0 && hit < n; {
+		hitEnd := hit + baseLen
+		var plausible bool
 		if isSmali {
-			if matchSmaliDeclLine(lineView, baseName) {
-				return true
-			}
-			continue
+			plausible = mayBeSmaliDeclHit(data, hit, hitEnd)
+		} else if isPython {
+			plausible = mayBePythonDeclHit(data, hit, hitEnd)
+		} else {
+			plausible = mayBeBraceDeclHit(data, hit, hitEnd, isRS)
 		}
-		if isPython {
-			_, rest, isBlank, isComment := parsePythonLine(lineView)
-			if !isBlank && !isComment {
-				if name, _, ok := matchPythonDecl(rest); ok && name == baseName {
+
+		var nextPos int
+		if plausible {
+			lineStart := lastLineStart
+			if prevNL := bytes.LastIndexByte(data[lastLineStart:hit], '\n'); prevNL >= 0 {
+				lineStart = lastLineStart + prevNL + 1
+			}
+			lineEnd := n
+			if nextNL := bytes.IndexByte(data[hitEnd:], '\n'); nextNL >= 0 {
+				lineEnd = hitEnd + nextNL
+			}
+			lineView := bytesToReadOnlyString(data[lineStart:lineEnd])
+			if isSmali {
+				if matchSmaliDeclLine(lineView, baseName) {
+					return true
+				}
+			} else if isPython {
+				_, rest, isBlank, isComment := parsePythonLine(lineView)
+				if !isBlank && !isComment {
+					if name, _, ok := matchPythonDecl(rest); ok && name == baseName {
+						return true
+					}
+				}
+			} else {
+				if name, _, _, ok := matchSymbolLine(lineView, isJS, false, isRS); ok && name == baseName {
 					return true
 				}
 			}
-			continue
+			if lineEnd >= n {
+				return false
+			}
+			nextPos = lineEnd + 1
+			lastLineStart = nextPos
+		} else {
+			nextPos = hitEnd
 		}
-		if name, _, _, ok := matchSymbolLine(lineView, isJS, false, isRS); ok && name == baseName {
-			return true
+
+		if nextPos >= n {
+			return false
 		}
+		relIdx := indexExactAnchored(data[nextPos:], baseBytes, anchor)
+		if relIdx < 0 {
+			return false
+		}
+		hit = nextPos + relIdx
 	}
 	return false
 }

@@ -2115,49 +2115,75 @@ func isPlausibleGoDeclCandidate(data []byte, hit, hitEnd int) bool {
 	return !linePrefixExcludesHit(data, lineStart, hit)
 }
 
-// findLastGoDeclCandidate jumps between occurrences of baseName with bytes.Index
-// and returns the end offset of the last plausible top-level declaration
-// candidate, or 0 if no plausible candidate exists.
+// findLastGoDeclCandidate jumps between occurrences of baseName with
+// indexExactAnchored and returns the end offset of the last plausible top-level
+// declaration candidate, or 0 if no plausible candidate exists.
 func findLastGoDeclCandidate(data, baseName []byte) int {
+	if len(baseName) == 0 {
+		return 0
+	}
+	anchor := selectExactAnchor(baseName)
+	firstHit := indexExactAnchored(data, baseName, anchor)
+	if firstHit < 0 {
+		return 0
+	}
+	return findLastGoDeclCandidateAnchored(data, baseName, anchor, firstHit)
+}
+
+func findLastGoDeclCandidateAnchored(data, baseName []byte, anchor, firstHit int) int {
 	n := len(data)
 	baseLen := len(baseName)
 	lastEnd := 0
 
-	for pos := 0; pos < n; {
-		relIdx := bytes.Index(data[pos:], baseName)
+	for hit := firstHit; hit >= 0 && hit < n; {
+		hitEnd := hit + baseLen
+		if isGoIdentBoundaryBefore(data, hit) && isGoIdentBoundaryAfter(data, hitEnd) {
+			if isPlausibleGoDeclCandidate(data, hit, hitEnd) {
+				lastEnd = hitEnd
+			}
+		}
+		if hitEnd >= n {
+			break
+		}
+		relIdx := indexExactAnchored(data[hitEnd:], baseName, anchor)
 		if relIdx < 0 {
 			break
 		}
-		hit := pos + relIdx
-		hitEnd := hit + baseLen
-		pos = hitEnd
-
-		if !isGoIdentBoundaryBefore(data, hit) || !isGoIdentBoundaryAfter(data, hitEnd) {
-			continue
-		}
-
-		if isPlausibleGoDeclCandidate(data, hit, hitEnd) {
-			lastEnd = hitEnd
-		}
+		hit = hitEnd + relIdx
 	}
 	return lastEnd
 }
 
 // mayDeclareGoSymbol reports whether Go source data may contain a top-level
 // declaration (func, method, type, const, or var) of baseName. It first jumps
-// between occurrences of baseName using bytes.Index to locate the last plausible
-// declaration candidate, then runs a zero-allocation structural scan bounded to
-// that offset, skipping comments, string/rune literals, and brace-delimited
-// bodies (braceDepth > 0). On any lexical or structural anomaly encountered
-// before the last candidate (unclosed comment/literal, extra closing brace or
-// top-level paren), it conservatively returns true so the caller falls through
-// to extractSymbols.
+// between occurrences of baseName using indexExactAnchored to locate the last
+// plausible declaration candidate, then runs a zero-allocation structural scan
+// bounded to that offset, skipping comments, string/rune literals, and
+// brace-delimited bodies (braceDepth > 0). On any lexical or structural anomaly
+// encountered before the last candidate (unclosed comment/literal, extra closing
+// brace or top-level paren), it conservatively returns true so the caller falls
+// through to extractSymbols.
 func mayDeclareGoSymbol(data []byte, baseName []byte) bool {
 	if len(baseName) == 0 {
 		return true
 	}
+	anchor := selectExactAnchor(baseName)
+	firstHit := indexExactAnchored(data, baseName, anchor)
+	if firstHit < 0 {
+		return false
+	}
+	return mayDeclareGoSymbolAnchored(data, baseName, anchor, firstHit)
+}
 
-	limit := findLastGoDeclCandidate(data, baseName)
+func mayDeclareGoSymbolAnchored(data, baseName []byte, anchor, firstHit int) bool {
+	if len(baseName) == 0 {
+		return true
+	}
+	if firstHit < 0 {
+		return false
+	}
+
+	limit := findLastGoDeclCandidateAnchored(data, baseName, anchor, firstHit)
 	if limit == 0 {
 		return false
 	}
