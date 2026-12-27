@@ -2185,3 +2185,378 @@ func TestBuiltinAllocLimitsURIEncodeAndEscape(t *testing.T) {
 		})
 	}
 }
+
+func TestArrayFromAndProtoAllocLimitsExploitsAndTimeout(t *testing.T) {
+	tmp := t.TempDir()
+	limitStr := fmt.Sprintf("%d", defaultMaxJSAllocBytes)
+
+	cases := []struct {
+		name        string
+		code        string
+		wantBuiltin string
+	}{
+		{name: "Array.from_arraylike", code: `Array.from({length: 2500000}).length`, wantBuiltin: "Array.from"},
+		{name: "Array.from_sparse_array", code: `const a = []; a[2500000] = 1; Array.from(a).length`, wantBuiltin: "Array.from"},
+		{name: "Array.prototype.slice", code: `Array.prototype.slice.call({length: 2500000}).length`, wantBuiltin: "Array.prototype.slice"},
+		{name: "Array.prototype.splice_delete", code: `const a = []; a[2500000] = 1; a.splice(0, 2500000).length`, wantBuiltin: "Array.prototype.splice"},
+		{name: "Array.prototype.splice_shift", code: `const a = []; a[2500000] = 1; a.splice(0, 1).length`, wantBuiltin: "Array.prototype.splice"},
+		{name: "Array.prototype.map", code: `const a = []; a[2500000] = 1; a.map(x => x).length`, wantBuiltin: "Array.prototype.map"},
+		{name: "Array.prototype.flatMap_sparse", code: `const a = []; a[2500000] = 1; a.flatMap(x => [x]).length`, wantBuiltin: "Array.prototype.flatMap"},
+		{name: "Array.prototype.flatMap_expand", code: `const chunk = new Array(1025).fill(1); new Array(1024).fill(0).flatMap(() => chunk).length`, wantBuiltin: "Array.prototype.flatMap"},
+		{name: "Array.prototype.filter", code: `const a = []; a[2500000] = 1; a.filter(() => true).length`, wantBuiltin: "Array.prototype.filter"},
+		{name: "Array.prototype.copyWithin", code: `const a = []; a[2500000] = 1; a.copyWithin(0, 1, 2500000); a.length`, wantBuiltin: "Array.prototype.copyWithin"},
+		{name: "Array.prototype.reverse", code: `const a = []; a[2500000] = 1; a.reverse(); a.length`, wantBuiltin: "Array.prototype.reverse"},
+		{name: "Array.prototype.sort", code: `const a = []; a[2500000] = 1; a.sort(); a.length`, wantBuiltin: "Array.prototype.sort"},
+	}
+
+	for _, readOnly := range []bool{true, false} {
+		mode := "code_exec"
+		if readOnly {
+			mode = "code_read"
+		}
+		for _, tc := range cases {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				res := runCodeExec(ExecRequest{
+					Cwd:       tmp,
+					ReadOnly:  readOnly,
+					TimeoutMs: 5000,
+					Code:      tc.code,
+				})
+				if res.Error == "" {
+					t.Fatalf("expected RangeError for %s, got result: %#v", tc.code, res.Result)
+				}
+				if !strings.Contains(res.Error, "RangeError") {
+					t.Fatalf("expected RangeError in ExecResult.Error, got: %s", res.Error)
+				}
+				if !strings.Contains(res.Error, tc.wantBuiltin) {
+					t.Fatalf("expected builtin name %q in error, got: %s", tc.wantBuiltin, res.Error)
+				}
+				if !strings.Contains(res.Error, limitStr) {
+					t.Fatalf("expected byte limit %q in error, got: %s", limitStr, res.Error)
+				}
+			})
+		}
+
+		t.Run(mode+"/Array.from_5M_timeout500_fails_fast", func(t *testing.T) {
+			start := time.Now()
+			res := runCodeExec(ExecRequest{
+				Cwd:       tmp,
+				ReadOnly:  readOnly,
+				TimeoutMs: 500,
+				Code:      `Array.from({length: 5000000}).length`,
+			})
+			elapsed := time.Since(start)
+			if !strings.Contains(res.Error, "RangeError") || !strings.Contains(res.Error, "Array.from") {
+				t.Fatalf("expected RangeError for Array.from(5M), got err=%q res=%#v", res.Error, res.Result)
+			}
+			if elapsed > 1000*time.Millisecond {
+				t.Fatalf("Array.from(5M) did not fail fast: took %v", elapsed)
+			}
+		})
+
+		t.Run(mode+"/Array.from_infinite_iterable_timeout", func(t *testing.T) {
+			start := time.Now()
+			res := runCodeExec(ExecRequest{
+				Cwd:       tmp,
+				ReadOnly:  readOnly,
+				TimeoutMs: 100,
+				Code: `
+					const inf = {
+						[Symbol.iterator]() {
+							return { next() { return { value: 1, done: false }; } };
+						}
+					};
+					Array.from(inf);
+				`,
+			})
+			elapsed := time.Since(start)
+			if res.Error == "" || (!strings.Contains(res.Error, "timeout") && !strings.Contains(res.Error, "RangeError")) {
+				t.Fatalf("expected timeout or RangeError on infinite Array.from iterable, got err=%q res=%#v", res.Error, res.Result)
+			}
+			if elapsed > 1500*time.Millisecond {
+				t.Fatalf("infinite Array.from iterable ignored timeoutMs: took %v", elapsed)
+			}
+		})
+
+		t.Run(mode+"/hardening_non_configurable_non_writable", func(t *testing.T) {
+			res := runCodeExec(ExecRequest{
+				Cwd:       tmp,
+				ReadOnly:  readOnly,
+				TimeoutMs: 5000,
+				Code: `
+					delete Array.from;
+					Array.from = function() { return []; };
+					delete Array.prototype.slice;
+					Array.prototype.slice = function() { return []; };
+					delete Array.prototype.sort;
+					Array.prototype.sort = function() { return this; };
+					const results = [];
+					for (const fn of [
+						() => Array.from({length: 2500000}),
+						() => Array.prototype.slice.call({length: 2500000}),
+						() => { const a = []; a[2500000] = 1; a.sort(); },
+					]) {
+						try { fn(); results.push(false); } catch (e) { results.push(e instanceof RangeError); }
+					}
+					results.every(Boolean);
+				`,
+			})
+			if res.Error != "" || res.Result != true {
+				t.Fatalf("hardening check failed (mode=%s): err=%q res=%#v", mode, res.Error, res.Result)
+			}
+		})
+	}
+}
+
+func TestArrayFromAndProtoSmallCapUnitBoundaries(t *testing.T) {
+	// Deterministic small-cap unit test: 256 bytes => maxJSElems = 16.
+	vm := goja.New()
+	installBuiltinAllocLimits(vm, 256, nil)
+
+	val, err := vm.RunString(`
+		function makeIter(total) {
+			const state = { yielded: 0, closed: false };
+			const it = {
+				[Symbol.iterator]() {
+					let i = 0;
+					return {
+						next() {
+							if (i < total) {
+								i++;
+								state.yielded++;
+								return { value: i, done: false };
+							}
+							return { value: undefined, done: true };
+						},
+						return() {
+							state.closed = true;
+							return { value: undefined, done: true };
+						}
+					};
+				}
+			};
+			return { it, state };
+		}
+
+		const exactIter = Array.from(makeIter(16).it);
+		const overIter = makeIter(100);
+		let overIterErr = false;
+		try { Array.from(overIter.it); } catch (e) { overIterErr = e instanceof RangeError; }
+
+		const mapThrowIter = makeIter(10);
+		let mapThrowErr = false;
+		try {
+			Array.from(mapThrowIter.it, (v, i) => { if (i === 2) throw new Error("boom"); return v; });
+		} catch (e) {
+			mapThrowErr = e.message === "boom";
+		}
+
+		const exactArrLike = Array.from({ length: 16 });
+		let overArrLikeErr = false;
+		try { Array.from({ length: 17 }); } catch (e) { overArrLikeErr = e instanceof RangeError; }
+
+		const exactFlatMap = [1, 2, 3, 4].flatMap(() => [1, 2, 3, 4]);
+		let overFlatMapErr = false;
+		try { [1, 2, 3, 4, 5].flatMap(() => [1, 2, 3, 4]); } catch (e) { overFlatMapErr = e instanceof RangeError; }
+
+		let overSliceErr = false;
+		try { Array.prototype.slice.call({ length: 17 }); } catch (e) { overSliceErr = e instanceof RangeError; }
+		const okSliceSubrange = Array.prototype.slice.call({ length: 100, 90: "x" }, 90, 95);
+
+		({
+			exactIterLen: exactIter.length,
+			overIterYielded: overIter.state.yielded,
+			overIterClosed: overIter.state.closed,
+			overIterErr,
+			mapThrowClosed: mapThrowIter.state.closed,
+			mapThrowErr,
+			exactArrLikeLen: exactArrLike.length,
+			overArrLikeErr,
+			exactFlatMapLen: exactFlatMap.length,
+			overFlatMapErr,
+			overSliceErr,
+			okSliceSubrangeLen: okSliceSubrange.length,
+			okSliceSubrange0: okSliceSubrange[0],
+		});
+	`)
+	if err != nil {
+		t.Fatalf("small-cap unit test failed: %v", err)
+	}
+	m := val.Export().(map[string]any)
+	if m["exactIterLen"] != int64(16) || m["overIterYielded"] != int64(17) || m["overIterClosed"] != true || m["overIterErr"] != true {
+		t.Fatalf("unexpected iterable boundary behavior: %+v", m)
+	}
+	if m["mapThrowClosed"] != true || m["mapThrowErr"] != true {
+		t.Fatalf("expected Array.from to close iterator when mapFn throws: %+v", m)
+	}
+	if m["exactArrLikeLen"] != int64(16) || m["overArrLikeErr"] != true {
+		t.Fatalf("unexpected array-like boundary behavior: %+v", m)
+	}
+	if m["exactFlatMapLen"] != int64(16) || m["overFlatMapErr"] != true {
+		t.Fatalf("unexpected flatMap boundary behavior: %+v", m)
+	}
+	if m["overSliceErr"] != true || m["okSliceSubrangeLen"] != int64(5) || m["okSliceSubrange0"] != "x" {
+		t.Fatalf("unexpected slice boundary behavior: %+v", m)
+	}
+}
+
+func TestArrayFromAndProtoLegitimateSemanticsAndRecovery(t *testing.T) {
+	tmp := t.TempDir()
+
+	for _, readOnly := range []bool{true, false} {
+		mode := "code_exec"
+		if readOnly {
+			mode = "code_read"
+		}
+		t.Run(mode, func(t *testing.T) {
+			sessID := fmt.Sprintf("array-proto-semantics-%s", mode)
+			res := runCodeExec(ExecRequest{
+				Cwd:       tmp,
+				ReadOnly:  readOnly,
+				SessionId: sessID,
+				TimeoutMs: 5000,
+				Code: `
+					function assert(cond, msg) {
+						if (!cond) throw new Error("assertion failed: " + msg);
+					}
+					function assertThrows(fn, errType, msg) {
+						let threw = false;
+						try { fn(); } catch (e) {
+							threw = true;
+							if (errType && !(e instanceof errType)) {
+								throw new Error("wrong error type for " + msg + ": " + e);
+							}
+						}
+						if (!threw) throw new Error("expected throw: " + msg);
+					}
+
+					// 1. Array.from: iterables, Set, Map, string/emoji, array-like, mapFn, thisArg, custom ctor, detached
+					assert(JSON.stringify(Array.from([1, 2, 3])) === "[1,2,3]", "from array");
+					assert(JSON.stringify(Array.from(new Set([10, 20, 10]))) === "[10,20]", "from Set");
+					assert(JSON.stringify(Array.from(new Map([["a", 1], ["b", 2]]))) === '[["a",1],["b",2]]', "from Map");
+					const emojiArr = Array.from("😀a");
+					assert(emojiArr.length === 2 && emojiArr[0] === "😀" && emojiArr[1] === "a", "from emoji string");
+					const mapped = Array.from({ length: 3, 0: 2, 1: 4, 2: 6 }, function(v, i) { return v * this.m + i; }, { m: 10 });
+					assert(JSON.stringify(mapped) === "[20,41,62]", "from array-like + mapFn + thisArg");
+					const denseHoles = Array.from({ length: 2 });
+					assert(denseHoles.length === 2 && (0 in denseHoles) && denseHoles[0] === undefined, "from array-like defines undefined");
+					const detachedFrom = Array.from;
+					assert(JSON.stringify(detachedFrom([4, 5])) === "[4,5]", "detached Array.from");
+
+					function CustomCtor(len) { this.lenArg = len; }
+					const cIter = Array.from.call(CustomCtor, new Set([7, 8]));
+					assert(cIter instanceof CustomCtor && cIter.lenArg === undefined && cIter.length === 2 && cIter[1] === 8, "from custom ctor iterable");
+					const cLike = Array.from.call(CustomCtor, { length: 2, 0: "a", 1: "b" });
+					assert(cLike instanceof CustomCtor && cLike.lenArg === 2 && cLike.length === 2 && cLike[1] === "b", "from custom ctor array-like");
+
+					assertThrows(() => Array.from(), TypeError, "from no args");
+					assertThrows(() => Array.from(null), TypeError, "from null");
+					assertThrows(() => Array.from([1], 123), TypeError, "from non-fn mapFn");
+
+					// 2. Symbol.species subclass
+					class SubArr extends Array {}
+					const sub = new SubArr(1, 2, 3, 4);
+					const subSliced = sub.slice(-3, -1);
+					assert(subSliced instanceof SubArr && JSON.stringify(subSliced) === "[2,3]", "slice species + negative");
+					const subMapped = sub.map(x => x * 2);
+					assert(subMapped instanceof SubArr && JSON.stringify(subMapped) === "[2,4,6,8]", "map species");
+					const subFiltered = sub.filter(x => x % 2 === 0);
+					assert(subFiltered instanceof SubArr && JSON.stringify(subFiltered) === "[2,4]", "filter species");
+					const subFlatMapped = sub.flatMap(x => x % 2 === 0 ? [x, x * 10] : []);
+					assert(subFlatMapped instanceof SubArr && JSON.stringify(subFlatMapped) === "[2,20,4,40]", "flatMap species");
+
+					// 3. slice sparse preservation
+					const sp = [1, , 3];
+					const spSlice = sp.slice();
+					assert(spSlice.length === 3 && spSlice[0] === 1 && !(1 in spSlice) && spSlice[2] === 3, "slice preserves holes");
+
+					// 4. splice: negative start, delete, insert, species, sparse
+					const sp2 = new SubArr(1, 2, 3, 4);
+					const removed = sp2.splice(-2, 1, 99, 100);
+					assert(removed instanceof SubArr && JSON.stringify(removed) === "[3]", "splice removed species");
+					assert(JSON.stringify(sp2) === "[1,2,99,100,4]", "splice mutated");
+					const sp3 = [1, 2, 3];
+					assert(JSON.stringify(sp3.splice(1)) === "[2,3]" && JSON.stringify(sp3) === "[1]", "splice 1 arg");
+					const sp4 = [1, 2, 3];
+					assert(JSON.stringify(sp4.splice()) === "[]" && JSON.stringify(sp4) === "[1,2,3]", "splice 0 args");
+
+					// 5. map / filter / flatMap sparse holes & thisArg
+					const holey = [1, , 3];
+					const holeyMap = holey.map(function(x) { return x + this.d; }, { d: 10 });
+					assert(holeyMap.length === 3 && holeyMap[0] === 11 && !(1 in holeyMap) && holeyMap[2] === 13, "map holes + thisArg");
+					const holeyFilter = holey.filter(() => true);
+					assert(JSON.stringify(holeyFilter) === "[1,3]", "filter skips holes");
+					const holeyFM = holey.flatMap(x => [x, x + 1]);
+					assert(JSON.stringify(holeyFM) === "[1,2,3,4]", "flatMap skips holes");
+
+					// 6. copyWithin: negative indices, overlapping forward/backward, sparse
+					assert(JSON.stringify([1, 2, 3, 4, 5].copyWithin(-2, -3, -1)) === "[1,2,3,3,4]", "copyWithin negative");
+					assert(JSON.stringify([1, 2, 3, 4, 5].copyWithin(1, 0, 3)) === "[1,1,2,3,5]", "copyWithin overlap backward");
+					const cwSparse = [1, , 3, 4];
+					cwSparse.copyWithin(0, 1, 3);
+					assert(!(0 in cwSparse) && cwSparse[1] === 3 && cwSparse[2] === 3 && cwSparse[3] === 4, "copyWithin preserves holes");
+
+					// 7. reverse: dense, sparse, array-like
+					assert(JSON.stringify([1, 2, 3, 4].reverse()) === "[4,3,2,1]", "reverse dense");
+					const revSparse = [1, , 3];
+					revSparse.reverse();
+					assert(revSparse[0] === 3 && !(1 in revSparse) && revSparse[2] === 1, "reverse sparse");
+					const revLike = { length: 3, 0: "a", 2: "c" };
+					Array.prototype.reverse.call(revLike);
+					assert(revLike[0] === "c" && !(1 in revLike) && revLike[2] === "a", "reverse array-like");
+
+					// 8. sort: default lexicographic, custom comparator, stability, undefined vs holes
+					assert(JSON.stringify([10, 2, 1, 20].sort()) === "[1,10,2,20]", "sort default lex");
+					assert(JSON.stringify([10, 2, 1, 20].sort((a, b) => a - b)) === "[1,2,10,20]", "sort numeric");
+					const stab = [{ k: 1, v: "a" }, { k: 2, v: "b" }, { k: 1, v: "c" }, { k: 2, v: "d" }];
+					stab.sort((a, b) => a.k - b.k);
+					assert(stab.map(x => x.v).join("") === "acbd", "sort stability");
+					const sortSparse = [3, undefined, 1, , 2];
+					sortSparse.sort();
+					assert(sortSparse[0] === 1 && sortSparse[1] === 2 && sortSparse[2] === 3 && (3 in sortSparse) && sortSparse[3] === undefined && !(4 in sortSparse), "sort undefined before holes");
+					assertThrows(() => [1, 2].sort(123), TypeError, "sort invalid comparefn");
+
+					// 9. null / undefined receivers throw TypeError
+					for (const name of ["slice", "splice", "map", "flatMap", "filter", "copyWithin", "reverse", "sort"]) {
+						assertThrows(() => Array.prototype[name].call(null, () => true), TypeError, name + " null");
+						assertThrows(() => Array.prototype[name].call(undefined, () => true), TypeError, name + " undefined");
+					}
+
+					var sessionOk = "alive";
+					sessionOk;
+				`,
+			})
+			if res.Error != "" || res.Result != "alive" {
+				t.Fatalf("legitimate semantics check failed (mode=%s): err=%q res=%#v", mode, res.Error, res.Result)
+			}
+
+			// Trigger RangeError and verify persistent session recovers cleanly.
+			rBad := runCodeExec(ExecRequest{
+				Cwd:       tmp,
+				ReadOnly:  readOnly,
+				SessionId: sessID,
+				TimeoutMs: 500,
+				Code:      `Array.from({length: 5000000})`,
+			})
+			if !strings.Contains(rBad.Error, "RangeError") {
+				t.Fatalf("expected RangeError, got: %+v", rBad)
+			}
+
+			rRecover := runCodeExec(ExecRequest{
+				Cwd:       tmp,
+				ReadOnly:  readOnly,
+				SessionId: sessID,
+				TimeoutMs: 5000,
+				Code:      `({ sessionOk, arr: Array.from([1, 2, 3]).map(x => x * 10) })`,
+			})
+			if rRecover.Error != "" {
+				t.Fatalf("session recovery failed (mode=%s): %+v", mode, rRecover)
+			}
+			m := rRecover.Result.(map[string]any)
+			if m["sessionOk"] != "alive" {
+				t.Fatalf("unexpected recovered state: %+v", m)
+			}
+		})
+	}
+}
+
