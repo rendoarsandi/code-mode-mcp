@@ -211,9 +211,58 @@ func (o jsOpts) optNonNegInt(vm *goja.Runtime, key, sig string) (int, bool) {
 	return requireJSNonNegInt(vm, v, sig, key), true
 }
 
+func hasCustomCallableToString(vm *goja.Runtime, obj *goja.Object) bool {
+	if obj == nil {
+		return false
+	}
+	toStringVal := obj.Get("toString")
+	if isJSNullish(toStringVal) {
+		return false
+	}
+	if _, callable := goja.AssertFunction(toStringVal); !callable {
+		return false
+	}
+	if vm != nil {
+		if proto := vm.NewObject().Prototype(); proto != nil {
+			if defaultToString := proto.Get("toString"); !isJSNullish(defaultToString) && toStringVal.StrictEquals(defaultToString) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func requireJSStringVal(vm *goja.Runtime, v goja.Value, fnSig, param string) string {
 	if isJSNullish(v) {
 		panic(vm.NewTypeError(fmt.Sprintf("%s requires %s", fnSig, param)))
+	}
+	obj, isObj := v.(*goja.Object)
+	if !isObj {
+		return v.String()
+	}
+	switch obj.ClassName() {
+	case "Array":
+		switch param {
+		case "command":
+			panic(vm.NewTypeError(fmt.Sprintf("%s takes a single shell command string, not an args array", fnSig)))
+		case "content", "replacement":
+			panic(vm.NewTypeError(fmt.Sprintf(`%s: %s must be a string, not an array (use .join("\n") for line arrays)`, fnSig, param)))
+		default:
+			panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a string, not an array", fnSig, param)))
+		}
+	case "RegExp":
+		panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a string, not a RegExp", fnSig, param)))
+	}
+	if _, isFunc := goja.AssertFunction(v); isFunc || obj.ClassName() == "Function" {
+		panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a string, not a function", fnSig, param)))
+	}
+	if !hasCustomCallableToString(vm, obj) {
+		switch param {
+		case "content", "replacement":
+			panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a string, not an object (use JSON.stringify(...) for objects)", fnSig, param)))
+		default:
+			panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a string, not an object", fnSig, param)))
+		}
 	}
 	return v.String()
 }

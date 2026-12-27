@@ -326,3 +326,251 @@ func TestRejectNullUndefinedZipAndNetBindings(t *testing.T) {
 		}
 	})
 }
+
+func TestRejectUnsafeCoercionsShellBindings(t *testing.T) {
+	ws := t.TempDir()
+	allowShell := true
+
+	cases := []struct {
+		name       string
+		callExpr   string
+		wantSubstr string
+	}{
+		{name: "sh.run array", callExpr: `sh.run(["echo", "hi"])`, wantSubstr: "single shell command string"},
+		{name: "sh.check array", callExpr: `sh.check(["echo", "hi"])`, wantSubstr: "single shell command string"},
+		{name: "sh.spawn array", callExpr: `sh.spawn(["echo", "hi"])`, wantSubstr: "single shell command string"},
+		{name: "sh.run plain object", callExpr: `sh.run({ cmd: "echo hi" })`, wantSubstr: "must be a string, not an object"},
+		{name: "sh.check plain object", callExpr: `sh.check({ cmd: "echo hi" })`, wantSubstr: "must be a string, not an object"},
+		{name: "sh.spawn plain object", callExpr: `sh.spawn({ cmd: "echo hi" })`, wantSubstr: "must be a string, not an object"},
+		{name: "sh.$ plain object", callExpr: `sh.$({ cmd: "echo hi" })`, wantSubstr: "must be a string, not an object"},
+		{name: "sh.run null-proto object", callExpr: `sh.run(Object.create(null))`, wantSubstr: "must be a string, not an object"},
+		{name: "sh.run non-callable toString", callExpr: `sh.run({ toString: 123 })`, wantSubstr: "must be a string, not an object"},
+		{name: "sh.run function", callExpr: `sh.run(function() { return "echo hi"; })`, wantSubstr: "must be a string, not a function"},
+		{name: "sh.run regexp", callExpr: `sh.run(/echo hi/)`, wantSubstr: "must be a string, not a RegExp"},
+		{name: "sh.tmpFile array name", callExpr: `sh.tmpFile(["a.txt"], "hi")`, wantSubstr: "must be a string, not an array"},
+		{name: "sh.tmpFile object content", callExpr: `sh.tmpFile("a.txt", { port: 8080 })`, wantSubstr: "JSON.stringify(...)"},
+		{name: "sh.tmpFile array content", callExpr: `sh.tmpFile("a.txt", ["lineA", "lineB"])`, wantSubstr: `.join("\n")`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stagedName := "staged_unsafe_" + strings.ReplaceAll(tc.name, " ", "_") + ".txt"
+			code := fmt.Sprintf(`
+				fs.write(%q, "pending");
+				var caught = null;
+				try {
+					%s;
+				} catch (e) {
+					caught = e.name + ": " + e.message;
+				}
+				var rev = fs.revert();
+				({ caught: caught, reverted: rev.reverted });
+			`, stagedName, tc.callExpr)
+			res := runCodeExec(ExecRequest{
+				Cwd:        ws,
+				AllowShell: &allowShell,
+				Code:       code,
+			})
+			if res.Error != "" {
+				t.Fatalf("%s: unexpected script error: %s", tc.name, res.Error)
+			}
+			m, ok := res.Result.(map[string]any)
+			if !ok {
+				t.Fatalf("%s: expected map result, got %#v", tc.name, res.Result)
+			}
+			caught := fmt.Sprint(m["caught"])
+			if !strings.Contains(caught, "TypeError") || !strings.Contains(caught, tc.wantSubstr) {
+				t.Fatalf("%s: expected TypeError containing %q, got %q", tc.name, tc.wantSubstr, caught)
+			}
+			if m["reverted"] != int64(1) {
+				t.Fatalf("%s: expected staged write to remain uncommitted and be reverted, got %#v", tc.name, m)
+			}
+			if _, err := os.Stat(filepath.Join(ws, stagedName)); err == nil {
+				t.Fatalf("%s: staged file %q was unexpectedly committed to disk", tc.name, stagedName)
+			}
+		})
+	}
+
+	t.Run("zero shell quota spent on array and object commands", func(t *testing.T) {
+		code := fmt.Sprintf(`
+			var errs = 0;
+			for (var i = 0; i < %d; i++) {
+				for (var fn of [
+					function() { sh.run(["echo", "hi"]); },
+					function() { sh.check(["echo", "hi"]); },
+					function() { sh.spawn(["echo", "hi"]); },
+					function() { sh.run({ cmd: "echo hi" }); },
+					function() { sh.check(Object.create(null)); },
+					function() { sh.spawn(function() {}); }
+				]) {
+					try { fn(); } catch (e) { if (e.name === "TypeError") errs++; }
+				}
+			}
+			var r = sh.run("echo unsafe_quota_ok", { print: false });
+			JSON.stringify({ errs: errs, run: r.stdout.trim() });
+		`, maxShellCallsPerExec+2)
+		res := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &allowShell,
+			Code:       code,
+		})
+		if res.Error != "" {
+			t.Fatalf("expected valid shell call after unsafe rejections to succeed, got error: %s", res.Error)
+		}
+		wantErrs := (maxShellCallsPerExec + 2) * 6
+		out := fmt.Sprint(res.Result)
+		if !strings.Contains(out, fmt.Sprintf(`"errs":%d`, wantErrs)) {
+			t.Fatalf("expected %d TypeErrors, got %s", wantErrs, out)
+		}
+		if !strings.Contains(out, `"run":"unsafe_quota_ok"`) {
+			t.Fatalf("unexpected shell output: %s", out)
+		}
+	})
+}
+
+func TestRejectUnsafeCoercionsFSWriteAndEditBindings(t *testing.T) {
+	ws := t.TempDir()
+	orig := "line1\nold\nline3\n"
+	mustWriteFile(t, filepath.Join(ws, "a.go"), orig)
+
+	cases := []struct {
+		name       string
+		code       string
+		wantSubstr string
+	}{
+		{name: "fs.write object content", code: `fs.write("cfg.json", { port: 8080 })`, wantSubstr: "JSON.stringify(...)"},
+		{name: "fs.write array content", code: `fs.write("cfg.json", ["lineA", "lineB"])`, wantSubstr: `.join("\n")`},
+		{name: "fs.write null-proto content", code: `fs.write("cfg.json", Object.create(null))`, wantSubstr: "JSON.stringify(...)"},
+		{name: "fs.write function content", code: `fs.write("cfg.json", function() {})`, wantSubstr: "must be a string, not a function"},
+		{name: "fs.write regexp content", code: `fs.write("cfg.json", /abc/)`, wantSubstr: "must be a string, not a RegExp"},
+		{name: "fs.write array path", code: `fs.write(["cfg.json"], "ok")`, wantSubstr: "must be a string, not an array"},
+		{name: "fs.write object path", code: `fs.write({ path: "cfg.json" }, "ok")`, wantSubstr: "must be a string, not an object"},
+		{name: "fs.append object content", code: `fs.append("a.go", { port: 8080 })`, wantSubstr: "JSON.stringify(...)"},
+		{name: "fs.append array content", code: `fs.append("a.go", ["lineA", "lineB"])`, wantSubstr: `.join("\n")`},
+
+		{name: "fs.edit object replacement", code: `fs.edit("a.go", "old", { port: 8080 })`, wantSubstr: "JSON.stringify(...)"},
+		{name: "fs.edit array replacement", code: `fs.edit("a.go", "old", ["lineA", "lineB"])`, wantSubstr: `.join("\n")`},
+		{name: "fs.edit null-proto replacement", code: `fs.edit("a.go", "old", Object.create(null))`, wantSubstr: "JSON.stringify(...)"},
+		{name: "fs.edit function replacement", code: `fs.edit("a.go", "old", function() {})`, wantSubstr: "must be a string, not a function"},
+		{name: "fs.edit regexp replacement", code: `fs.edit("a.go", "old", /new/)`, wantSubstr: "must be a string, not a RegExp"},
+		{name: "fs.edit regexp target keeps hint", code: `fs.edit("a.go", /old/, "new")`, wantSubstr: fsEditRegExpHint},
+		{name: "fs.edit function target", code: `fs.edit("a.go", function() {}, "new")`, wantSubstr: "must be a string, not a function"},
+		{name: "fs.edit spec object replacement", code: `fs.edit("a.go", { target: "old", replacement: { port: 8080 } })`, wantSubstr: "JSON.stringify(...)"},
+		{name: "fs.edit spec array replacement", code: `fs.edit("a.go", { target: "old", replacement: ["lineA", "lineB"] })`, wantSubstr: `.join("\n")`},
+		{name: "fs.edit spec array target", code: `fs.edit("a.go", { target: ["old"], replacement: "new" })`, wantSubstr: "must be a string, not an array"},
+		{name: "fs.edit spec object target", code: `fs.edit("a.go", { target: { a: 1 }, replacement: "new" })`, wantSubstr: "must be a string, not an object"},
+		{name: "fs.edit spec regexp target keeps hint", code: `fs.edit("a.go", { target: /old/, replacement: "new" })`, wantSubstr: fsEditRegExpHint},
+		{name: "fs.edit multi-edit array replacement", code: `fs.edit("a.go", [{ target: "old", replacement: ["lineA", "lineB"] }])`, wantSubstr: `.join("\n")`},
+		{name: "fs.replaceAll object replacement", code: `fs.replaceAll("a.go", "old", { port: 8080 })`, wantSubstr: "JSON.stringify(...)"},
+		{name: "fs.replaceAll spec array replacement", code: `fs.replaceAll("a.go", { target: "old", replacement: ["lineA", "lineB"] })`, wantSubstr: `.join("\n")`},
+
+		{name: "fs.editLines array replacement", code: `fs.editLines("a.go", 1, 2, ["lineA", "lineB"])`, wantSubstr: `.join("\n")`},
+		{name: "fs.editLines object replacement", code: `fs.editLines("a.go", 1, 2, { port: 8080 })`, wantSubstr: "JSON.stringify(...)"},
+		{name: "fs.editLines null-proto replacement", code: `fs.editLines("a.go", 1, 2, Object.create(null))`, wantSubstr: "JSON.stringify(...)"},
+		{name: "fs.editLines function replacement", code: `fs.editLines("a.go", 1, 2, function() {})`, wantSubstr: "must be a string, not a function"},
+		{name: "fs.editLines regexp replacement", code: `fs.editLines("a.go", 1, 2, /x/)`, wantSubstr: "must be a string, not a RegExp"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := execNoShell(ws, tc.code)
+			assertTypeErrorResult(t, tc.name, res, tc.wantSubstr)
+			if len(res.EditedFiles) != 0 {
+				t.Fatalf("%s: expected zero files changed, got %v", tc.name, res.EditedFiles)
+			}
+			if _, err := os.Stat(filepath.Join(ws, "cfg.json")); err == nil {
+				t.Fatalf("%s: unexpected cfg.json created on disk", tc.name)
+			}
+			if got := string(mustReadFile(t, filepath.Join(ws, "a.go"))); got != orig {
+				t.Fatalf("%s: a.go was modified: %q", tc.name, got)
+			}
+		})
+	}
+
+	t.Run("rejected plain object has no side effects and valid coercions still work", func(t *testing.T) {
+		res := execNoShell(ws, `
+			var valueOfCalls = 0;
+			var plain = { port: 8080, valueOf() { valueOfCalls++; return "side_effect"; } };
+			var threw = false;
+			try {
+				fs.write("never.json", plain);
+			} catch (e) {
+				threw = e.name === "TypeError";
+			}
+			var nullProtoWithToString = Object.assign(Object.create(null), { toString() { return "nullproto.txt"; } });
+			fs.write(nullProtoWithToString, true);
+			fs.edit("a.go", { target: "old", replacement: { toString() { return "updated"; } } });
+			fs.edit("a.go", [{ target: "line3", replacement: 99 }]);
+			JSON.stringify({ threw: threw, valueOfCalls: valueOfCalls, keys: Object.keys(plain).sort() });
+		`)
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		out := fmt.Sprint(res.Result)
+		if !strings.Contains(out, `"threw":true`) || !strings.Contains(out, `"valueOfCalls":0`) {
+			t.Fatalf("expected TypeError without invoking valueOf(), got %s", out)
+		}
+		if got := string(mustReadFile(t, filepath.Join(ws, "nullproto.txt"))); got != "true" {
+			t.Fatalf("nullproto.txt = %q, want %q", got, "true")
+		}
+		if got := string(mustReadFile(t, filepath.Join(ws, "a.go"))); got != "line1\nupdated\n99\n" {
+			t.Fatalf("a.go = %q, want %q", got, "line1\nupdated\n99\n")
+		}
+	})
+}
+
+func TestRejectUnsafeCoercionsFSReadZipAndNetBindings(t *testing.T) {
+	ws := t.TempDir()
+	mustWriteFile(t, filepath.Join(ws, "a.go"), "package a\nfunc Hello() {}\n")
+	zipPath := filepath.Join(ws, "arc.zip")
+	writeTestZip(t, zipPath, []zipTestEntry{
+		{name: "hello.txt", data: []byte("hello world\n")},
+	})
+
+	prevPolicy := setGlobalNetPolicy(&netPolicy{
+		Enabled:    true,
+		AllowHosts: []string{"example.com"},
+	})
+	defer setGlobalNetPolicy(prevPolicy)
+
+	cases := []struct {
+		name       string
+		code       string
+		wantSubstr string
+	}{
+		{name: "fs.read array", code: `fs.read(["a.go", "b.go"])`, wantSubstr: "must be a string, not an array"},
+		{name: "fs.read plain object", code: `fs.read({ path: "a.go" })`, wantSubstr: "must be a string, not an object"},
+		{name: "fs.read null-proto", code: `fs.read(Object.create(null))`, wantSubstr: "must be a string, not an object"},
+		{name: "fs.read function", code: `fs.read(function() {})`, wantSubstr: "must be a string, not a function"},
+		{name: "fs.read regexp", code: `fs.read(/a\.go/)`, wantSubstr: "must be a string, not a RegExp"},
+		{name: "fs.readLines array", code: `fs.readLines(["a.go"])`, wantSubstr: "must be a string, not an array"},
+		{name: "fs.stat array", code: `fs.stat(["a.go"])`, wantSubstr: "must be a string, not an array"},
+		{name: "fs.exists array", code: `fs.exists(["a.go"])`, wantSubstr: "must be a string, not an array"},
+		{name: "fs.json array", code: `fs.json(["a.go"])`, wantSubstr: "must be a string, not an array"},
+		{name: "fs.symbols array", code: `fs.symbols(["a.go"])`, wantSubstr: "must be a string, not an array"},
+		{name: "fs.readFn array path", code: `fs.readFn(["a.go"], "Hello")`, wantSubstr: "must be a string, not an array"},
+		{name: "fs.readFnAt array path", code: `fs.readFnAt(["a.go"], 1)`, wantSubstr: "must be a string, not an array"},
+		{name: "fs.findSymbol array", code: `fs.findSymbol(["Hello"])`, wantSubstr: "must be a string, not an array"},
+		{name: "fs.callers array", code: `fs.callers(["Hello"])`, wantSubstr: "must be a string, not an array"},
+		{name: "zip.read array path", code: `zip.read(["arc.zip"], "hello.txt")`, wantSubstr: "must be a string, not an array"},
+		{name: "zip.read array entry", code: `zip.read("arc.zip", ["hello.txt"])`, wantSubstr: "must be a string, not an array"},
+		{name: "zip.list array path", code: `zip.list(["arc.zip"])`, wantSubstr: "must be a string, not an array"},
+		{name: "zip.grep array path", code: `zip.grep(["arc.zip"], "hello")`, wantSubstr: "must be a string, not an array"},
+		{name: "net.fetch array url", code: `net.fetch(["https://example.com"])`, wantSubstr: "must be a string, not an array"},
+		{name: "net.fetch object url", code: `net.fetch({ url: "https://example.com" })`, wantSubstr: "must be a string, not an object"},
+		{name: "net.fetch null-proto url", code: `net.fetch(Object.create(null))`, wantSubstr: "must be a string, not an object"},
+		{name: "net.fetch function url", code: `net.fetch(function() {})`, wantSubstr: "must be a string, not a function"},
+		{name: "net.fetch regexp url", code: `net.fetch(/example/)`, wantSubstr: "must be a string, not a RegExp"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := runCodeExec(ExecRequest{
+				ReadOnly: true,
+				Cwd:      ws,
+				Code:     tc.code,
+			})
+			assertTypeErrorResult(t, tc.name, res, tc.wantSubstr)
+		})
+	}
+}
