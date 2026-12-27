@@ -77,6 +77,94 @@ func TestPolicyReadThresholdConsistency(t *testing.T) {
 	}
 }
 
+func TestPolicyCwdScopingConsistency(t *testing.T) {
+	agents := readPolicyFile(t, "AGENTS.md")
+	readme := readPolicyFile(t, "README.md")
+	skill := readPolicyFile(t, "skills/code-mode/SKILL.md")
+	wtCodemode := bench.WorktreeArmPrompt("codemode", "/tmp/wt", "task")
+
+	toolsJSON, err := json.Marshal(toolsList())
+	if err != nil {
+		t.Fatalf("marshal toolsList: %v", err)
+	}
+
+	allSurfaces := map[string]string{
+		"AGENTS.md":                   agents,
+		"README.md":                   readme,
+		"skills/code-mode/SKILL.md":   skill,
+		"toolsList()":                 string(toolsJSON),
+		"apiReference":                apiReference,
+		"WorktreeArmPrompt(codemode)": wtCodemode,
+	}
+
+	// Reject stale first-call-only or unqualified sticky cwd phrasing that omits sessionId.
+	for name, content := range allSurfaces {
+		for idx, line := range strings.Split(content, "\n") {
+			lower := strings.ToLower(line)
+			if !strings.Contains(lower, "cwd") {
+				continue
+			}
+			if strings.Contains(lower, "first call") && !strings.Contains(lower, "sessionid") {
+				t.Errorf("%s:%d mentions cwd on first call without sessionId: %s", name, idx+1, strings.TrimSpace(line))
+			}
+			if strings.Contains(lower, "sticky cwd") && !strings.Contains(lower, "sessionid") {
+				t.Errorf("%s:%d mentions sticky cwd without sessionId: %s", name, idx+1, strings.TrimSpace(line))
+			}
+		}
+	}
+
+	// Docs must require cwd on every/each call or per-sessionId sticky cwd.
+	for name, content := range map[string]string{
+		"AGENTS.md":                 agents,
+		"README.md":                 readme,
+		"skills/code-mode/SKILL.md": skill,
+	} {
+		lower := strings.ToLower(content)
+		if !strings.Contains(lower, "on every call") && !strings.Contains(lower, "on each call") {
+			t.Errorf("%s must require passing cwd on every/each call", name)
+		}
+		if !strings.Contains(content, "sessionId") || !strings.Contains(lower, "sticky") {
+			t.Errorf("%s must document per-sessionId sticky cwd scoping", name)
+		}
+	}
+
+	// toolsList() code_read and code_exec cwd schemas must state sticky per sessionId and required otherwise.
+	for _, toolName := range []string{"code_read", "code_exec"} {
+		var cwdDesc string
+		for _, tool := range toolsList() {
+			if tool["name"] != toolName {
+				continue
+			}
+			schema, _ := tool["inputSchema"].(map[string]any)
+			props, _ := schema["properties"].(map[string]any)
+			cwdProp, _ := props["cwd"].(map[string]any)
+			cwdDesc, _ = cwdProp["description"].(string)
+		}
+		lower := strings.ToLower(cwdDesc)
+		if !strings.Contains(lower, "sticky") || !strings.Contains(cwdDesc, "sessionId") || !strings.Contains(lower, "required") {
+			t.Errorf("toolsList() %s cwd description must state sticky per sessionId and required otherwise, got %q", toolName, cwdDesc)
+		}
+	}
+
+	// apiReference must require explicit cwd unless -cwd or sessionId (sticky per sessionId).
+	lowerAPI := strings.ToLower(apiReference)
+	if !strings.Contains(lowerAPI, "explicit cwd required") || !strings.Contains(apiReference, "sticky per sessionId") {
+		t.Errorf("apiReference must document explicit cwd requirement and sticky per sessionId rule")
+	}
+
+	// WorktreeArmPrompt(codemode) must quote cwd and require per-call cwd or reusing sessionId.
+	if !strings.Contains(wtCodemode, `cwd: "/tmp/wt"`) {
+		t.Errorf("WorktreeArmPrompt(codemode) must include quoted cwd path")
+	}
+	lowerWT := strings.ToLower(wtCodemode)
+	if !strings.Contains(lowerWT, "on every call") {
+		t.Errorf("WorktreeArmPrompt(codemode) must instruct passing cwd on every call")
+	}
+	if !strings.Contains(wtCodemode, "sessionId") || !strings.Contains(lowerWT, "sticky") {
+		t.Errorf("WorktreeArmPrompt(codemode) must document reusing sessionId for sticky cwd")
+	}
+}
+
 func TestPolicyTieredShellConsistency(t *testing.T) {
 	skill := readPolicyFile(t, "skills/code-mode/SKILL.md")
 	readme := readPolicyFile(t, "README.md")
