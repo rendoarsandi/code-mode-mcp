@@ -94,6 +94,30 @@ func (fp *gitValidationFingerprint) markUncacheable() {
 	fp.fastPathDisabled = false
 }
 
+func (fp *gitValidationFingerprint) hasSeen(path string) bool {
+	if fp == nil || fp.overflow || path == "" {
+		return false
+	}
+	_, exists := fp.seen[filepath.Clean(path)]
+	return exists
+}
+
+func (fp *gitValidationFingerprint) merge(other *gitValidationFingerprint) {
+	if fp == nil || fp.overflow || other == nil {
+		return
+	}
+	if other.overflow {
+		fp.markUncacheable()
+		return
+	}
+	for _, entry := range other.entries {
+		fp.addEntry(entry)
+		if fp.overflow {
+			return
+		}
+	}
+}
+
 func (fp *gitValidationFingerprint) addEntry(entry gitFingerprintEntry) {
 	if fp == nil || fp.overflow || entry.path == "" {
 		return
