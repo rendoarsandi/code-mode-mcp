@@ -420,3 +420,43 @@ func TestWorktreeFullPatchIncludesUntrackedFiles(t *testing.T) {
 		t.Fatalf("expected untracked file in patch, got:\n%s", patch)
 	}
 }
+
+func TestWorktreeArmPrompt(t *testing.T) {
+	wtDir := "/tmp/my worktree/repo"
+	task := "  Fix the bug in foo.go  "
+
+	native := WorktreeArmPrompt("native", wtDir, task)
+	for _, want := range []string{
+		"ARM: NATIVE",
+		"Do NOT call code-mode MCP",
+		"Work strictly inside this isolated git worktree directory: " + wtDir,
+		"Do not modify files outside " + wtDir + ".",
+		"\nTASK:\nFix the bug in foo.go\n",
+	} {
+		if !strings.Contains(native, want) {
+			t.Errorf("WorktreeArmPrompt(native) missing %q", want)
+		}
+	}
+
+	codemode := WorktreeArmPrompt("codemode", wtDir, task)
+	for _, want := range []string{
+		"BENCHMARK ARM: CODE MODE",
+		`Pass cwd: "/tmp/my worktree/repo" on every call (or on first call while reusing sessionId: "bench" for sticky cwd/warm VM).`,
+		"<=8KB",
+		">8KB",
+		"Work strictly inside " + wtDir + "; do not modify files outside " + wtDir + ".",
+		"\nTASK:\nFix the bug in foo.go\n",
+	} {
+		if !strings.Contains(codemode, want) {
+			t.Errorf("WorktreeArmPrompt(codemode) missing %q", want)
+		}
+	}
+
+	fallback := WorktreeArmPrompt("unknown", wtDir, task)
+	if !strings.Contains(fallback, "Work strictly inside this isolated git worktree directory: "+wtDir) {
+		t.Errorf("WorktreeArmPrompt(unknown) missing fallback worktree restriction: %q", fallback)
+	}
+	if !strings.Contains(fallback, "\nTASK:\nFix the bug in foo.go\n") {
+		t.Errorf("WorktreeArmPrompt(unknown) missing trimmed task prompt: %q", fallback)
+	}
+}
