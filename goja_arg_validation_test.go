@@ -1124,3 +1124,179 @@ func TestStrictConsoleTailAndPreviewLimits(t *testing.T) {
 	}
 }
 
+func TestHostOptionAliasesAndZipReadArity(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteFile(t, filepath.Join(dir, "sample.txt"), "line1\nline2\nline3\n")
+
+	// 1. fs.editLines accepts optional as an alias for soft, prefers soft when both are passed,
+	// and validates both option types.
+	t.Run("fs.editLines_optional_alias", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:    dir,
+			DryRun: true,
+			Code: `({
+				optMismatch: fs.editLines("sample.txt", 1, 1, "changed", { expectStart: "NOPE", optional: true }),
+				softWinsTrue: fs.editLines("sample.txt", 1, 1, "changed", { expectStart: "NOPE", soft: true, optional: false }),
+				optRange: fs.editLines("sample.txt", 10, 12, "changed", { optional: true }),
+			})`,
+		})
+		if res.Error != "" {
+			t.Fatalf("fs.editLines optional alias failed: %s", res.Error)
+		}
+		m := res.Result.(map[string]any)
+		for _, k := range []string{"optMismatch", "softWinsTrue", "optRange"} {
+			entry, ok := m[k].(map[string]any)
+			if !ok || entry["ok"] != false || entry["changed"] != false {
+				t.Fatalf("expected %s to return soft failure object, got %#v", k, m[k])
+			}
+		}
+
+		// Canonical soft:false takes precedence over optional:true (must throw).
+		resSoftFalse := runCodeExec(ExecRequest{
+			Cwd:    dir,
+			DryRun: true,
+			Code:   `fs.editLines("sample.txt", 1, 1, "changed", { expectStart: "NOPE", soft: false, optional: true })`,
+		})
+		if !strings.Contains(resSoftFalse.Error, "expectStart") {
+			t.Fatalf("expected soft:false to override optional:true and throw expectStart error, got: %q", resSoftFalse.Error)
+		}
+
+		// Invalid optional type must throw TypeError even when soft is also provided.
+		for _, tc := range []struct {
+			name string
+			code string
+		}{
+			{"optional_string", `fs.editLines("sample.txt", 1, 1, "changed", { optional: "true" })`},
+			{"soft_and_bad_optional", `fs.editLines("sample.txt", 1, 1, "changed", { soft: true, optional: "true" })`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				r := runCodeExec(ExecRequest{Cwd: dir, DryRun: true, Code: tc.code})
+				if !strings.Contains(r.Error, "TypeError") || !strings.Contains(r.Error, "optional") || !strings.Contains(r.Error, "must be a boolean") {
+					t.Fatalf("%s expected TypeError for optional boolean, got: %q", tc.code, r.Error)
+				}
+			})
+		}
+	})
+
+	// 2. git.log accepts max alias, prefers canonical count keys, clamps to 500, and validates types.
+	t.Run("git.log_max_alias", func(t *testing.T) {
+		if _, err := exec.LookPath("git"); err != nil {
+			t.Skip("git binary not available")
+		}
+		repo := t.TempDir()
+		runGit := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", args...)
+			cmd.Dir = repo
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v failed: %v\n%s", args, err, out)
+			}
+		}
+		runGit("init")
+		runGit("config", "user.email", "test@example.com")
+		runGit("config", "user.name", "Test User")
+		mustWriteFile(t, filepath.Join(repo, "a.txt"), "v1\n")
+		runGit("add", "a.txt")
+		runGit("commit", "-m", "LOG_ONE")
+		mustWriteFile(t, filepath.Join(repo, "a.txt"), "v2\n")
+		runGit("add", "a.txt")
+		runGit("commit", "-m", "LOG_TWO")
+		mustWriteFile(t, filepath.Join(repo, "a.txt"), "v3\n")
+		runGit("add", "a.txt")
+		runGit("commit", "-m", "LOG_THREE")
+
+		res := runCodeExec(ExecRequest{
+			Cwd:      repo,
+			ReadOnly: true,
+			Code: `({
+				maxOne: git.log({ max: 1 }),
+				maxTwo: git.log({ max: 2 }),
+				nWins: git.log({ n: 1, max: 3 }),
+				clamped: git.log({ max: 9999 }),
+			})`,
+		})
+		if res.Error != "" {
+			t.Fatalf("git.log max alias failed: %s", res.Error)
+		}
+		m := res.Result.(map[string]any)
+		for _, k := range []string{"maxOne", "nWins"} {
+			s, _ := m[k].(string)
+			if !strings.Contains(s, "LOG_THREE") || strings.Contains(s, "LOG_TWO") {
+				t.Fatalf("expected %s to return 1 commit (LOG_THREE), got: %q", k, s)
+			}
+		}
+		if s, _ := m["maxTwo"].(string); !strings.Contains(s, "LOG_THREE") || !strings.Contains(s, "LOG_TWO") || strings.Contains(s, "LOG_ONE") {
+			t.Fatalf("expected max:2 to return 2 commits, got: %q", s)
+		}
+		if s, _ := m["clamped"].(string); !strings.Contains(s, "LOG_THREE") || !strings.Contains(s, "LOG_ONE") {
+			t.Fatalf("expected clamped max:9999 to return all 3 commits, got: %q", s)
+		}
+
+		for _, tc := range []struct {
+			name string
+			code string
+		}{
+			{"max_string", `git.log({ max: "5" })`},
+			{"max_zero", `git.log({ max: 0 })`},
+			{"n_and_bad_max", `git.log({ n: 1, max: "5" })`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				r := runCodeExec(ExecRequest{Cwd: repo, ReadOnly: true, Code: tc.code})
+				if !strings.Contains(r.Error, "TypeError") || !strings.Contains(r.Error, "max") {
+					t.Fatalf("%s expected TypeError mentioning max, got: %q", tc.code, r.Error)
+				}
+			})
+		}
+	})
+
+	// 3. zip.read rejects a non-nullish 4th positional argument when the 3rd argument is an options object,
+	// while treating null/undefined as omitted.
+	t.Run("zip.read_fourth_arg_with_opts_object", func(t *testing.T) {
+		zf, err := os.Create(filepath.Join(dir, "arity.zip"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := zip.NewWriter(zf)
+		w, err := zw.Create("lines.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.Write([]byte("one\ntwo\nthree\nfour\n"))
+		_ = zw.Close()
+		_ = zf.Close()
+
+		for _, tc := range []struct {
+			name string
+			code string
+		}{
+			{"opts_with_int_4th", `zip.read("arity.zip", "lines.txt", { startLine: 1 }, 2)`},
+			{"opts_with_zero_4th", `zip.read("arity.zip", "lines.txt", { startLine: 1, endLine: 2 }, 0)`},
+			{"opts_with_string_4th", `zip.read("arity.zip", "lines.txt", { encoding: "utf8" }, "2")`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				r := runCodeExec(ExecRequest{Cwd: dir, ReadOnly: true, Code: tc.code})
+				if !strings.Contains(r.Error, "TypeError") || !strings.Contains(r.Error, "fourth argument") {
+					t.Fatalf("%s expected TypeError mentioning fourth argument, got: %q", tc.code, r.Error)
+				}
+			})
+		}
+
+		resValid := runCodeExec(ExecRequest{
+			Cwd:      dir,
+			ReadOnly: true,
+			Code: `({
+				nullFourth: zip.read("arity.zip", "lines.txt", { startLine: 1, endLine: 2 }, null),
+				undefFourth: zip.read("arity.zip", "lines.txt", { startLine: 2, endLine: 3 }, undefined),
+				positional: zip.read("arity.zip", "lines.txt", 1, 2),
+				nullStartEnd: zip.read("arity.zip", "lines.txt", undefined, 2),
+			})`,
+		})
+		if resValid.Error != "" {
+			t.Fatalf("expected null/undefined 4th arg and positional zip.read to succeed, got: %s", resValid.Error)
+		}
+		m := resValid.Result.(map[string]any)
+		if m["nullFourth"] != "one\ntwo" || m["undefFourth"] != "two\nthree" || m["positional"] != "one\ntwo" || m["nullStartEnd"] != "one\ntwo" {
+			t.Fatalf("unexpected zip.read results: %#v", m)
+		}
+	})
+}

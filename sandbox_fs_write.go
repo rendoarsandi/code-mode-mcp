@@ -911,15 +911,19 @@ func fsEditLines(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Val
 		optsVal = call.Arguments[4]
 	}
 	if o := optJSPlainObject(vm, optsVal, sig, "opts"); o.obj != nil {
-		o.rejectUnknown(vm, sig, "expectStart", "expectEnd", "soft")
+		o.rejectUnknown(vm, sig, "expectStart", "expectEnd", "soft", "optional")
 		if s, ok := o.optString(vm, "expectStart", sig); ok {
 			expectStart = s
 		}
 		if s, ok := o.optString(vm, "expectEnd", sig); ok {
 			expectEnd = s
 		}
-		if b, ok := o.optBool(vm, "soft", sig); ok {
-			soft = b
+		softVal, hasSoft := o.optBool(vm, "soft", sig)
+		optVal, hasOptional := o.optBool(vm, "optional", sig)
+		if hasSoft {
+			soft = softVal
+		} else if hasOptional {
+			soft = optVal
 		}
 	}
 

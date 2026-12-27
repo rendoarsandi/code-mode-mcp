@@ -41,22 +41,29 @@ func parseZipReadOpts(vm *goja.Runtime, args []goja.Value, sig string) zipReadOp
 
 	if len(args) >= 3 && !isJSNullish(args[2]) {
 		arg2 := args[2]
-		if obj, ok := arg2.(*goja.Object); ok && obj.ClassName() == "Object" {
+		if obj, ok := isJSPlainObject(arg2); ok {
+			if len(args) >= 4 && !isJSNullish(args[3]) {
+				panic(vm.NewTypeError(sig + ": cannot pass a fourth argument when third argument is an options object"))
+			}
 			o := jsOpts{obj}
 			o.rejectUnknown(vm, sig, "startLine", "start", "endLine", "end", "maxBytes", "encoding")
-			if n, ok := o.optIntStrict(vm, "startLine", sig); ok {
-				opts.startLine = n
+			startLineVal, hasStartLine := o.optIntStrict(vm, "startLine", sig)
+			startVal, hasStart := o.optIntStrict(vm, "start", sig)
+			if hasStartLine {
+				opts.startLine = startLineVal
 				opts.hasLineSlice = true
-			} else if n, ok := o.optIntStrict(vm, "start", sig); ok {
-				opts.startLine = n
+			} else if hasStart {
+				opts.startLine = startVal
 				opts.hasLineSlice = true
 			}
-			if n, ok := o.optIntStrict(vm, "endLine", sig); ok {
-				opts.endLine = n
+			endLineVal, hasEndLine := o.optIntStrict(vm, "endLine", sig)
+			endVal, hasEnd := o.optIntStrict(vm, "end", sig)
+			if hasEndLine {
+				opts.endLine = endLineVal
 				opts.hasEnd = true
 				opts.hasLineSlice = true
-			} else if n, ok := o.optIntStrict(vm, "end", sig); ok {
-				opts.endLine = n
+			} else if hasEnd {
+				opts.endLine = endVal
 				opts.hasEnd = true
 				opts.hasLineSlice = true
 			}
@@ -78,12 +85,19 @@ func parseZipReadOpts(vm *goja.Runtime, args []goja.Value, sig string) zipReadOp
 			}
 			opts.startLine = n
 			opts.hasLineSlice = true
+			if len(args) >= 4 && !isJSNullish(args[3]) {
+				opts.endLine = requireJSInt(vm, args[3], sig, "endLine")
+				opts.hasEnd = true
+				opts.hasLineSlice = true
+			}
 		}
-	}
-	if len(args) >= 4 && !isJSNullish(args[3]) {
+	} else if len(args) >= 4 && !isJSNullish(args[3]) {
 		opts.endLine = requireJSInt(vm, args[3], sig, "endLine")
 		opts.hasEnd = true
 		opts.hasLineSlice = true
+	}
+	if opts.hasLineSlice && (opts.encoding == "base64" || opts.encoding == "hex") {
+		panic(vm.NewTypeError(fmt.Sprintf("%s: line slicing (startLine/endLine) is not supported with %q encoding", sig, opts.encoding)))
 	}
 	opts.maxBytes = min(opts.maxBytes, maxZipReadBytesLimit)
 	return opts

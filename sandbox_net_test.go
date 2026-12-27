@@ -1084,3 +1084,91 @@ func BenchmarkNetFetchBase64(b *testing.B) {
 		}
 	}
 }
+
+func TestNetFetchTimeoutAliasValidation(t *testing.T) {
+	dir := t.TempDir()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/fast":
+			_, _ = w.Write([]byte("ok"))
+		case "/slow":
+			select {
+			case <-time.After(250 * time.Millisecond):
+				_, _ = w.Write([]byte("slow-ok"))
+			case <-r.Context().Done():
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	srvURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse server url: %v", err)
+	}
+
+	prev := setGlobalNetPolicy(&netPolicy{
+		Enabled:             true,
+		AllowHosts:          []string{srvURL.Hostname()},
+		allowPrivateForTest: true,
+	})
+	defer setGlobalNetPolicy(prev)
+
+	// 1. timeout alias is accepted and clamped cleanly when exceeding maxNetTimeoutMs.
+	resOK := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: fmt.Sprintf(`({
+			normal: net.fetch(%q, { timeout: 5000 }).body,
+			clamped: net.fetch(%q, { timeout: 9999999 }).body,
+			canonicalWinsFast: net.fetch(%q, { timeoutMs: 5000, timeout: 40 }).body,
+		})`, srv.URL+"/fast", srv.URL+"/fast", srv.URL+"/slow"),
+	})
+	if resOK.Error != "" {
+		t.Fatalf("expected timeout alias fetches to succeed, got: %s", resOK.Error)
+	}
+	m := resOK.Result.(map[string]any)
+	if m["normal"] != "ok" || m["clamped"] != "ok" || m["canonicalWinsFast"] != "slow-ok" {
+		t.Fatalf("unexpected fetch results: %#v", m)
+	}
+
+	// 2. timeout alias enforces request timeout on a slow endpoint.
+	resSlow := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code:     fmt.Sprintf(`net.fetch(%q, { timeout: 50 })`, srv.URL+"/slow"),
+	})
+	if resSlow.Error == "" {
+		t.Fatalf("expected net.fetch with { timeout: 50 } to time out, got result=%#v", resSlow.Result)
+	}
+
+	// 3. Canonical timeoutMs takes precedence over timeout when both are provided.
+	resCanonicalTimeout := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code:     fmt.Sprintf(`net.fetch(%q, { timeoutMs: 50, timeout: 5000 })`, srv.URL+"/slow"),
+	})
+	if resCanonicalTimeout.Error == "" {
+		t.Fatalf("expected { timeoutMs: 50, timeout: 5000 } to prefer timeoutMs and time out, got result=%#v", resCanonicalTimeout.Result)
+	}
+
+	// 4. Invalid timeout types throw TypeError both standalone and alongside valid timeoutMs.
+	for _, tc := range []struct {
+		name string
+		code string
+	}{
+		{"timeout_string", fmt.Sprintf(`net.fetch(%q, { timeout: "5000" })`, srv.URL+"/fast")},
+		{"timeout_zero", fmt.Sprintf(`net.fetch(%q, { timeout: 0 })`, srv.URL+"/fast")},
+		{"timeout_neg", fmt.Sprintf(`net.fetch(%q, { timeout: -10 })`, srv.URL+"/fast")},
+		{"timeoutMs_and_bad_timeout", fmt.Sprintf(`net.fetch(%q, { timeoutMs: 5000, timeout: "5000" })`, srv.URL+"/fast")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := runCodeExec(ExecRequest{ReadOnly: true, Cwd: dir, Code: tc.code})
+			if !strings.Contains(r.Error, "TypeError") || !strings.Contains(r.Error, "timeout") {
+				t.Fatalf("%s expected TypeError mentioning timeout, got: %q", tc.code, r.Error)
+			}
+		})
+	}
+}
