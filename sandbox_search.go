@@ -13,14 +13,6 @@ import (
 	"github.com/dop251/goja"
 )
 
-func formatCallerSnippet(line string) string {
-	snip := strings.TrimSpace(line)
-	if len(snip) > 160 {
-		return snip[:160] + "..."
-	}
-	return snip
-}
-
 func formatCallerSnippetBytes(line []byte) string {
 	snip := bytes.TrimSpace(line)
 	if len(snip) > 160 {

@@ -24,7 +24,6 @@ const (
 	maxTimeoutMs         = 300000
 	defaultMaxOutByte    = 9600
 	maxOutByteLimit      = 10000
-	maxOutFooterReserve  = 400
 	maxCacheBytes        = 512 * 1024
 	maxCachedOutputs     = 8
 	maxTailPreserveBytes = 2048

@@ -237,12 +237,6 @@ func formatFnResultTextBytes(data []byte, startLine, endLine int) string {
 	return b.String()
 }
 
-func buildFnResult(rel, symbol string, lines []string, defIdx, endIdx, maxLines int, matches []int) readFnResult {
-	res := buildFnResultMeta(rel, symbol, len(lines), defIdx, endIdx, maxLines, matches)
-	res.Text = formatFnResultText(lines, res.StartLine, res.EndLine)
-	return res
-}
-
 func matchesSymbolQuery(sym symbolInfo, query string) bool {
 	if sym.Name == query {
 		return true
@@ -270,13 +264,8 @@ func isBetterEnclosingSymbol(syms []symbolInfo, bestIdx, bestSpan int, cand symb
 	return bestIdx < 0 || span < bestSpan || (span == bestSpan && syms[bestIdx].Kind == "class" && cand.Kind != "class")
 }
 
-// extractFunctionAt finds the innermost enclosing function/method/class containing 1-based lineNum.
+// extractFunctionAtBytes finds the innermost enclosing function/method/class containing 1-based lineNum.
 // If lineNum is top-level (not inside any symbol), Found is false and Text contains ±15 lines around lineNum.
-func extractFunctionAt(rel, text string, lineNum, maxLines int) readFnResult {
-	return extractFunctionAtBytes(rel, stringToReadOnlyBytes(text), lineNum, maxLines)
-}
-
-// extractFunctionAtBytes is the byte-slice variant of extractFunctionAt.
 // Retained symbol strings are cloned so the returned result never aliases data.
 func extractFunctionAtBytes(rel string, data []byte, lineNum, maxLines int) readFnResult {
 	lineCount := bytes.Count(data, []byte{'\n'}) + 1
@@ -440,42 +429,6 @@ func extractFunctionAtWithSymbols(rel string, lines []string, syms []symbolInfo,
 	return res
 }
 
-// extractFunctionWithSymbols locates a symbol definition using pre-parsed lines and symbols.
-func extractFunctionWithSymbols(rel string, lines []string, syms []symbolInfo, symbol string, maxLines int) readFnResult {
-	var matchedSyms []symbolInfo
-	var matchLines []int
-	for _, sym := range syms {
-		if matchesSymbolQuery(sym, symbol) {
-			matchedSyms = append(matchedSyms, sym)
-			matchLines = append(matchLines, sym.Line)
-		}
-	}
-
-	if len(matchedSyms) == 0 {
-		return readFnResult{
-			Found:       false,
-			File:        rel,
-			Symbol:      symbol,
-			Suggestions: suggestFromSymbols(syms, symbol, 5),
-		}
-	}
-
-	// Prefer non-method declarations (function/func/def/class/type/interface/fn) if multiple match,
-	// otherwise pick the first match and expose all line numbers in Matches.
-	chosen := matchedSyms[0]
-	for _, sym := range matchedSyms {
-		if sym.Kind != "method" {
-			chosen = sym
-			break
-		}
-	}
-
-	res := buildFnResult(rel, chosen.Name, lines, chosen.Line-1, chosen.EndLine-1, maxLines, matchLines)
-	res.Receiver = chosen.Receiver
-	res.Signature = chosen.Signature
-	return res
-}
-
 // extractFunctionWithSymbolsBytes locates a symbol definition using raw bytes
 // and pre-extracted symbols. Retained symbol and suggestion strings are cloned
 // so the returned result never aliases data.
@@ -519,14 +472,9 @@ func extractFunctionWithSymbolsBytes(rel string, data []byte, lineCount int, sym
 	return res
 }
 
-// extractFunction locates a function/method/class definition by symbol name and returns
+// extractFunctionBytes locates a function/method/class definition by symbol name and returns
 // its full body with 1-based line numbers so callers never miss surrounding lines.
 // If multiple symbols share the name, Matches lists all 1-based definition line numbers.
-func extractFunction(rel, text, symbol string, maxLines int) readFnResult {
-	return extractFunctionBytes(rel, stringToReadOnlyBytes(text), symbol, maxLines)
-}
-
-// extractFunctionBytes is the byte-slice variant of extractFunction.
 func extractFunctionBytes(rel string, data []byte, symbol string, maxLines int) readFnResult {
 	lineCount := bytes.Count(data, []byte{'\n'}) + 1
 	symPtr := getSymbolScratch()
@@ -536,12 +484,7 @@ func extractFunctionBytes(rel string, data []byte, symbol string, maxLines int) 
 	return extractFunctionWithSymbolsBytes(rel, data, lineCount, syms, symbol, maxLines)
 }
 
-// extractFunctionsBatch resolves an ordered list of symbol names in a single parse pass.
-func extractFunctionsBatch(rel, text string, symbols []string, maxLines int) []readFnResult {
-	return extractFunctionsBatchBytes(rel, stringToReadOnlyBytes(text), symbols, maxLines)
-}
-
-// extractFunctionsBatchBytes is the byte-slice variant of extractFunctionsBatch.
+// extractFunctionsBatchBytes resolves an ordered list of symbol names in a single parse pass.
 func extractFunctionsBatchBytes(rel string, data []byte, symbols []string, maxLines int) []readFnResult {
 	lineCount := bytes.Count(data, []byte{'\n'}) + 1
 	symPtr := getSymbolScratch()

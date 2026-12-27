@@ -38,13 +38,6 @@ func isSyntaxCheckEligible(rel string, data []byte) bool {
 	}
 }
 
-func checkEditedFileSyntax(rel string, data []byte) string {
-	return checkEditedFileSyntaxCandidate(syntaxCandidate{
-		rel:  rel,
-		data: data,
-	})
-}
-
 func checkEditedFileSyntaxCandidate(c syntaxCandidate) string {
 	if len(c.data) == 0 || len(c.data) > maxSyntaxCheckFileBytes {
 		return ""
