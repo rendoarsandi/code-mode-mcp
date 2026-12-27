@@ -1252,3 +1252,196 @@ func TestRootVerifyIdentityLinuxOpenat2AndFallback(t *testing.T) {
 		})
 	}
 }
+
+func TestWriteOpenedRegularFileFD(t *testing.T) {
+	t.Run("rejects_directory_and_closes_fd", func(t *testing.T) {
+		dir := t.TempDir()
+		fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = writeOpenedRegularFileFD(fd, dir, []byte("nope"))
+		if err == nil || !strings.Contains(err.Error(), "is a directory") {
+			t.Fatalf("expected is a directory error, got %v", err)
+		}
+		if IsWriteAfterTruncate(err) {
+			t.Fatalf("directory rejection must not set IsWriteAfterTruncate: %v", err)
+		}
+		if closeErr := syscall.Close(fd); !errors.Is(closeErr, syscall.EBADF) {
+			t.Fatalf("expected fd to be closed, got close err=%v", closeErr)
+		}
+	})
+
+	t.Run("rejects_fifo_and_closes_fd", func(t *testing.T) {
+		dir := t.TempDir()
+		fifoPath := filepath.Join(dir, "pipe.fifo")
+		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		reader, err := os.OpenFile(fifoPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reader.Close()
+
+		fd, err := syscall.Open(fifoPath, syscall.O_WRONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = writeOpenedRegularFileFD(fd, fifoPath, []byte("nope"))
+		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("expected not a regular file error, got %v", err)
+		}
+		if IsWriteAfterTruncate(err) {
+			t.Fatalf("FIFO rejection must not set IsWriteAfterTruncate: %v", err)
+		}
+		if closeErr := syscall.Close(fd); !errors.Is(closeErr, syscall.EBADF) {
+			t.Fatalf("expected fd to be closed, got close err=%v", closeErr)
+		}
+	})
+
+	t.Run("zero_byte_write_truncates_existing_file", func(t *testing.T) {
+		for _, disableOpenat2 := range []bool{false, true} {
+			prevDisabled := openat2Disabled.Swap(disableOpenat2)
+			t.Cleanup(func() { openat2Disabled.Store(prevDisabled) })
+
+			realWS, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			root, err := OpenRoot(realWS)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+
+			target := filepath.Join(realWS, "zero.txt")
+			if _, err := root.WriteRegularFile(target, []byte("non-empty content"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := root.WriteRegularFile(target, nil, 0o644); err != nil {
+				t.Fatalf("zero-byte write (disableOpenat2=%v): %v", disableOpenat2, err)
+			}
+			got, err := os.ReadFile(target)
+			if err != nil || len(got) != 0 {
+				t.Fatalf("expected empty file, got %q err=%v", string(got), err)
+			}
+		}
+	})
+
+	t.Run("partial_writes_and_EINTR_retry", func(t *testing.T) {
+		prevWrite := writeFDCall
+		t.Cleanup(func() { writeFDCall = prevWrite })
+
+		var calls int
+		writeFDCall = func(fd int, p []byte) (int, error) {
+			calls++
+			if calls == 1 {
+				return -1, syscall.EINTR
+			}
+			chunk := p
+			if len(chunk) > 3 {
+				chunk = chunk[:3]
+			}
+			return syscall.Write(fd, chunk)
+		}
+
+		realWS, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, err := OpenRoot(realWS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+
+		target := filepath.Join(realWS, "partial.txt")
+		want := "hello-partial-write-loop!"
+		if _, err := root.WriteRegularFile(target, []byte(want), 0o644); err != nil {
+			t.Fatalf("WriteRegularFile: %v", err)
+		}
+		got, err := os.ReadFile(target)
+		if err != nil || string(got) != want {
+			t.Fatalf("got %q err=%v, want %q", string(got), err, want)
+		}
+		if calls < 5 {
+			t.Fatalf("expected multiple partial write calls + EINTR retry, got %d", calls)
+		}
+	})
+
+	t.Run("post_truncate_error_wrapping", func(t *testing.T) {
+		realWS, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, err := OpenRoot(realWS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+
+		target := filepath.Join(realWS, "err.txt")
+
+		// 1. ftruncate failure is NOT post-truncate.
+		prevTrunc := ftruncateFDCall
+		ftruncateFDCall = func(fd int, length int64) error { return syscall.EIO }
+		_, err = root.WriteRegularFile(target, []byte("abc"), 0o644)
+		ftruncateFDCall = prevTrunc
+		if !errors.Is(err, syscall.EIO) || IsWriteAfterTruncate(err) {
+			t.Fatalf("ftruncate error: got %v (afterTruncate=%v), want EIO with afterTruncate=false", err, IsWriteAfterTruncate(err))
+		}
+
+		// 2. Write error IS post-truncate.
+		prevWrite := writeFDCall
+		writeFDCall = func(fd int, p []byte) (int, error) { return -1, syscall.ENOSPC }
+		_, err = root.WriteRegularFile(target, []byte("abc"), 0o644)
+		writeFDCall = prevWrite
+		if !errors.Is(err, syscall.ENOSPC) || !IsWriteAfterTruncate(err) {
+			t.Fatalf("write error: got %v (afterTruncate=%v), want ENOSPC with afterTruncate=true", err, IsWriteAfterTruncate(err))
+		}
+
+		// 3. Zero-byte return from write wraps io.ErrShortWrite as post-truncate.
+		writeFDCall = func(fd int, p []byte) (int, error) { return 0, nil }
+		_, err = root.WriteRegularFile(target, []byte("abc"), 0o644)
+		writeFDCall = prevWrite
+		if !errors.Is(err, io.ErrShortWrite) || !IsWriteAfterTruncate(err) {
+			t.Fatalf("short write error: got %v (afterTruncate=%v), want ErrShortWrite with afterTruncate=true", err, IsWriteAfterTruncate(err))
+		}
+
+		// 4. Close error IS post-truncate.
+		prevClose := closeFDCall
+		closeFDCall = func(fd int) error {
+			_ = syscall.Close(fd)
+			return syscall.EIO
+		}
+		_, err = root.WriteRegularFile(target, []byte("abc"), 0o644)
+		closeFDCall = prevClose
+		if !errors.Is(err, syscall.EIO) || !IsWriteAfterTruncate(err) {
+			t.Fatalf("close error: got %v (afterTruncate=%v), want EIO with afterTruncate=true", err, IsWriteAfterTruncate(err))
+		}
+	})
+
+	t.Run("zero_allocations_in_writeOpenedRegularFileFD", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "alloc.txt")
+		if err := os.WriteFile(target, []byte("seed"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		payload := []byte("0123456789abcdef")
+		flags := syscall.O_WRONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
+		allocs := testing.AllocsPerRun(50, func() {
+			fd, err := syscall.Open(target, flags, 0o644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := writeOpenedRegularFileFD(fd, target, payload); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if allocs > 1 {
+			t.Fatalf("writeOpenedRegularFileFD + syscall.Open allocated %.1f objects/run, want <= 1 (path conversion only, zero *os.File/Stat allocs)", allocs)
+		}
+	})
+}
+

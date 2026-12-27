@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sync"
+	"sync/atomic"
 
 	"code-mode-mcp/internal/safepath"
 )
@@ -314,6 +317,60 @@ func (s *sandbox) restorePreBatchTracking(origAbs string, pre preBatchFileState)
 	}
 }
 
+type stagedWriteOutcome struct {
+	attempted      bool
+	succeeded      bool
+	createdParents bool
+	err            error
+}
+
+func (s *sandbox) recordCommittedEntry(entry stagedCommitEntry) {
+	s.committedOnDisk[entry.origAbs] = true
+	s.indexCommittedPathWithHint(entry.origAbs, filepath.Clean(entry.origAbs) == filepath.Clean(entry.resolvedAbs))
+	if entry.resolvedAbs != entry.origAbs {
+		s.indexCommittedPathWithHint(entry.resolvedAbs, true)
+	}
+	if !s.committedDataDisabled {
+		s.committedData[entry.origAbs] = entry.data
+	}
+}
+
+func (s *sandbox) rollbackCommitEntry(e stagedCommitEntry, markUnknownOnFail bool) error {
+	delete(s.netDiffCache, e.origAbs)
+	markFailed := func() {
+		if !markUnknownOnFail {
+			return
+		}
+		if s.committedOnDisk == nil {
+			s.committedOnDisk = make(map[string]bool)
+		}
+		s.committedOnDisk[e.origAbs] = true
+		delete(s.committedData, e.origAbs)
+	}
+	if e.pre.existed {
+		if !e.pre.readable {
+			markFailed()
+			return fmt.Errorf("rollback %s: pre-batch content unavailable", e.resolvedRel)
+		}
+		if rerr := s.writeResolvedFile(e.resolvedAbs, e.pre.data); rerr != nil {
+			markFailed()
+			return fmt.Errorf("rollback %s: %w", e.resolvedRel, rerr)
+		}
+		s.restorePreBatchTracking(e.origAbs, e.pre)
+		return nil
+	}
+	if rerr := s.removeResolvedFile(e.resolvedAbs); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		markFailed()
+		return fmt.Errorf("rollback %s: %w", e.resolvedRel, rerr)
+	}
+	s.invalidateDirCachePath(e.resolvedAbs)
+	s.invalidateCommonDirCacheForPath(e.resolvedAbs)
+	s.invalidateZipCachePath(e.resolvedAbs)
+	s.invalidateGitValidationForWrittenPath(e.resolvedAbs, nil, false, false)
+	s.restorePreBatchTracking(e.origAbs, e.pre)
+	return nil
+}
+
 func (s *sandbox) rollbackCommitBatch(entries []stagedCommitEntry, failedIdx int, writeErr error) error {
 	s.dirCache.Clear()
 	var rbErrs []error
@@ -321,68 +378,37 @@ func (s *sandbox) rollbackCommitBatch(entries []stagedCommitEntry, failedIdx int
 	// If the failing entry was truncated in place before failing, restore or
 	// remove it so no partial write remains on disk.
 	if safepath.IsWriteAfterTruncate(writeErr) {
-		failed := entries[failedIdx]
-		delete(s.netDiffCache, failed.origAbs)
-		if failed.pre.existed {
-			if !failed.pre.readable {
-				rbErrs = append(rbErrs, fmt.Errorf("rollback %s: pre-batch content unavailable", failed.resolvedRel))
-				if s.committedOnDisk == nil {
-					s.committedOnDisk = make(map[string]bool)
-				}
-				s.committedOnDisk[failed.origAbs] = true
-				delete(s.committedData, failed.origAbs)
-			} else if rerr := s.writeResolvedFile(failed.resolvedAbs, failed.pre.data); rerr != nil {
-				rbErrs = append(rbErrs, fmt.Errorf("rollback %s: %w", failed.resolvedRel, rerr))
-				if s.committedOnDisk == nil {
-					s.committedOnDisk = make(map[string]bool)
-				}
-				s.committedOnDisk[failed.origAbs] = true
-				delete(s.committedData, failed.origAbs)
-			} else {
-				s.restorePreBatchTracking(failed.origAbs, failed.pre)
-			}
-		} else {
-			if rerr := s.removeResolvedFile(failed.resolvedAbs); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-				rbErrs = append(rbErrs, fmt.Errorf("rollback %s: %w", failed.resolvedRel, rerr))
-				if s.committedOnDisk == nil {
-					s.committedOnDisk = make(map[string]bool)
-				}
-				s.committedOnDisk[failed.origAbs] = true
-				delete(s.committedData, failed.origAbs)
-			} else {
-				s.invalidateDirCachePath(failed.resolvedAbs)
-				s.invalidateCommonDirCacheForPath(failed.resolvedAbs)
-				s.invalidateZipCachePath(failed.resolvedAbs)
-				s.invalidateGitValidationForWrittenPath(failed.resolvedAbs, nil, false, false)
-				s.restorePreBatchTracking(failed.origAbs, failed.pre)
-			}
+		if rerr := s.rollbackCommitEntry(entries[failedIdx], true); rerr != nil {
+			rbErrs = append(rbErrs, rerr)
 		}
 	}
 
 	// Revert all earlier files written in this batch in reverse order.
 	for i := failedIdx - 1; i >= 0; i-- {
-		e := entries[i]
-		delete(s.netDiffCache, e.origAbs)
-		if e.pre.existed {
-			if !e.pre.readable {
-				rbErrs = append(rbErrs, fmt.Errorf("rollback %s: pre-batch content unavailable", e.resolvedRel))
-				continue
+		if rerr := s.rollbackCommitEntry(entries[i], false); rerr != nil {
+			rbErrs = append(rbErrs, rerr)
+		}
+	}
+
+	return errors.Join(rbErrs...)
+}
+
+func (s *sandbox) rollbackCommitOutcomes(entries []stagedCommitEntry, outcomes []stagedWriteOutcome) error {
+	s.dirCache.Clear()
+	var rbErrs []error
+
+	// Revert every entry that succeeded or was truncated before failing in
+	// deterministic reverse index order.
+	for i := len(entries) - 1; i >= 0; i-- {
+		o := outcomes[i]
+		if o.succeeded {
+			if rerr := s.rollbackCommitEntry(entries[i], false); rerr != nil {
+				rbErrs = append(rbErrs, rerr)
 			}
-			if rerr := s.writeResolvedFile(e.resolvedAbs, e.pre.data); rerr != nil {
-				rbErrs = append(rbErrs, fmt.Errorf("rollback %s: %w", e.resolvedRel, rerr))
-				continue
+		} else if safepath.IsWriteAfterTruncate(o.err) {
+			if rerr := s.rollbackCommitEntry(entries[i], true); rerr != nil {
+				rbErrs = append(rbErrs, rerr)
 			}
-			s.restorePreBatchTracking(e.origAbs, e.pre)
-		} else {
-			if rerr := s.removeResolvedFile(e.resolvedAbs); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-				rbErrs = append(rbErrs, fmt.Errorf("rollback %s: %w", e.resolvedRel, rerr))
-				continue
-			}
-			s.invalidateDirCachePath(e.resolvedAbs)
-			s.invalidateCommonDirCacheForPath(e.resolvedAbs)
-			s.invalidateZipCachePath(e.resolvedAbs)
-			s.invalidateGitValidationForWrittenPath(e.resolvedAbs, nil, false, false)
-			s.restorePreBatchTracking(e.origAbs, e.pre)
 		}
 	}
 
@@ -396,20 +422,59 @@ func (s *sandbox) commitStaged() error {
 	// Clear cached parent directories before re-verifying staged paths so any
 	// external directory-to-symlink swap between stage and commit is caught.
 	s.dirCache.Clear()
-	entries := make([]stagedCommitEntry, 0, len(s.stagedOrder))
-	// Pre-flight validate all staged paths before writing anything to disk
-	// so atomic commits cannot partially materialize a bare Git repository.
-	for _, abs := range s.stagedOrder {
-		resolvedAbs, resolvedRel, err := s.resolvePath(abs)
-		if err != nil {
-			return &commitBatchError{commitErr: err}
+
+	n := len(s.stagedOrder)
+	noHooks := s.writeResolvedHook == nil && s.preBatchDiskReadHook == nil
+	type resolvedStagedPath struct {
+		abs string
+		rel string
+		err error
+	}
+	resolved := make([]resolvedStagedPath, n)
+	if n > 4 && noHooks && s.resolveHook == nil {
+		runParallelWaves(nil, n, 0, func(_, idx int) int {
+			rAbs, rRel, err := s.resolvePath(s.stagedOrder[idx])
+			resolved[idx] = resolvedStagedPath{abs: rAbs, rel: rRel, err: err}
+			return 0
+		})
+	} else {
+		for idx, abs := range s.stagedOrder {
+			rAbs, rRel, err := s.resolvePath(abs)
+			resolved[idx] = resolvedStagedPath{abs: rAbs, rel: rRel, err: err}
 		}
+	}
+
+	entries := make([]stagedCommitEntry, 0, n)
+	hasDuplicateResolved := false
+	var seenResolved map[string]struct{}
+	if n > 4 && noHooks {
+		seenResolved = make(map[string]struct{}, n)
+	}
+	hasRunningJobs := globalJobs.HasRunningJobs()
+
+	// Pre-flight validate all staged paths sequentially on the coordinator
+	// goroutine before writing anything to disk so atomic commits cannot
+	// partially materialize a bare Git repository.
+	for i, abs := range s.stagedOrder {
+		r := resolved[i]
+		if r.err != nil {
+			return &commitBatchError{commitErr: r.err}
+		}
+		resolvedAbs, resolvedRel := r.abs, r.rel
 		data := s.staged[abs]
 		if resolvedAbs != abs {
 			s.indexStagedPath(resolvedAbs, data, true)
 		}
 		if err := s.checkWriteAllowedData(resolvedAbs, resolvedRel, data); err != nil {
 			return &commitBatchError{commitErr: err}
+		}
+		if seenResolved != nil {
+			cleanResolved := filepath.Clean(resolvedAbs)
+			if _, dup := seenResolved[cleanResolved]; dup {
+				hasDuplicateResolved = true
+			} else {
+				seenResolved[cleanResolved] = struct{}{}
+			}
 		}
 		var (
 			prevCommitted    []byte
@@ -425,7 +490,7 @@ func (s *sandbox) commitStaged() error {
 			preData  []byte
 		)
 		samePath := resolvedAbs == abs || filepath.Clean(resolvedAbs) == filepath.Clean(abs)
-		inMemoryFresh := samePath && !s.committedDataDisabled && !globalJobs.HasRunningJobs()
+		inMemoryFresh := samePath && !s.committedDataDisabled && !hasRunningJobs
 		if inMemoryFresh && hasPrevCommitted {
 			existed, readable, preData = true, true, prevCommitted
 		} else if inMemoryFresh && !wasCommitted && !s.shellExecuted {
@@ -455,26 +520,104 @@ func (s *sandbox) commitStaged() error {
 	if !s.committedDataDisabled && s.committedData == nil {
 		s.committedData = make(map[string][]byte, len(entries))
 	}
-	for k, entry := range entries {
-		if err := s.writeResolvedFile(entry.resolvedAbs, entry.data); err != nil {
-			rbErr := s.rollbackCommitBatch(entries, k, err)
+
+	if len(entries) > 4 && !hasDuplicateResolved && noHooks {
+		var realRoot string
+		if s.pinnedRoot == nil {
+			var rerr error
+			realRoot, rerr = s.canonicalRoot()
+			if rerr != nil {
+				return &commitBatchError{commitErr: rerr}
+			}
+		}
+
+		outcomes := make([]stagedWriteOutcome, len(entries))
+		var aborted atomic.Bool
+		var next atomic.Int64
+		workers := min(max(runtime.NumCPU(), 2), maxWaveWorkers, len(entries))
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for {
+					if aborted.Load() {
+						return
+					}
+					idx := int(next.Add(1) - 1)
+					if idx >= len(entries) || aborted.Load() {
+						return
+					}
+					entry := entries[idx]
+					var (
+						createdParents bool
+						err            error
+					)
+					if s.pinnedRoot != nil {
+						createdParents, err = s.pinnedRoot.WriteRegularFile(entry.resolvedAbs, entry.data, 0644)
+					} else {
+						createdParents, err = safepath.WriteRegularFileContained(realRoot, entry.resolvedAbs, entry.data, 0644)
+					}
+					outcomes[idx] = stagedWriteOutcome{
+						attempted:      true,
+						succeeded:      err == nil,
+						createdParents: createdParents,
+						err:            err,
+					}
+					if err != nil {
+						aborted.Store(true)
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+
+		firstErrIdx := -1
+		for i, o := range outcomes {
+			if o.createdParents {
+				s.invalidateDirCachePath(filepath.Dir(entries[i].resolvedAbs))
+			}
+			if o.err != nil && firstErrIdx < 0 {
+				firstErrIdx = i
+			}
+		}
+		if firstErrIdx >= 0 {
+			for i, o := range outcomes {
+				if o.succeeded {
+					s.afterWriteResolvedFileWithHint(entries[i].resolvedAbs, entries[i].data, true)
+					s.recordCommittedEntry(entries[i])
+				}
+			}
+			rbErr := s.rollbackCommitOutcomes(entries, outcomes)
 			if rbErr != nil {
 				s.rollbackFailed = true
 			}
 			return &commitBatchError{
-				commitErr:   err,
+				commitErr:   outcomes[firstErrIdx].err,
 				rollbackErr: rbErr,
 			}
 		}
-		s.committedOnDisk[entry.origAbs] = true
-		s.indexCommittedPathWithHint(entry.origAbs, filepath.Clean(entry.origAbs) == filepath.Clean(entry.resolvedAbs))
-		if entry.resolvedAbs != entry.origAbs {
-			s.indexCommittedPathWithHint(entry.resolvedAbs, true)
+		for _, entry := range entries {
+			s.afterWriteResolvedFileWithHint(entry.resolvedAbs, entry.data, true)
+			s.recordCommittedEntry(entry)
 		}
-		if !s.committedDataDisabled {
-			s.committedData[entry.origAbs] = entry.data
+	} else {
+		for k, entry := range entries {
+			if err := s.writeResolvedFile(entry.resolvedAbs, entry.data); err != nil {
+				rbErr := s.rollbackCommitBatch(entries, k, err)
+				if rbErr != nil {
+					s.rollbackFailed = true
+				}
+				return &commitBatchError{
+					commitErr:   err,
+					rollbackErr: rbErr,
+				}
+			}
+			s.recordCommittedEntry(entry)
 		}
 	}
+
 	s.staged = make(map[string][]byte)
 	s.stagedOrder = nil
 	s.stagedCommonDirs = nil
