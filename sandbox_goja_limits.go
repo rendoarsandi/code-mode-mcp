@@ -16,8 +16,8 @@ import (
 // defaultMaxJSAllocBytes caps any single native allocation inside wrapped Goja
 // builtins (String.prototype.repeat/padStart/padEnd/concat/replace/replaceAll/split,
 // Array.prototype.join/fill/concat/flat, %TypedArray%.prototype.join, JSON.stringify,
-// ArrayBuffer, and TypedArray constructors) to 16 MiB, well below the 64 MiB
-// execLedger read quota.
+// encodeURIComponent, encodeURI, escape, ArrayBuffer, and TypedArray constructors)
+// to 16 MiB, well below the 64 MiB execLedger read quota.
 const defaultMaxJSAllocBytes int64 = 16 * 1024 * 1024
 
 // maxFlatRecursionDepth caps recursive nesting depth in Array.prototype.flat so
@@ -195,6 +195,7 @@ func installBuiltinAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegEx
 	wrapArrayProtoAllocBuiltins(vm, rangeErrorCtor, maxBytes, budget)
 	wrapTypedArrayProtoJoin(vm, rangeErrorCtor, taMeta, maxBytes, budget)
 	wrapJSONStringify(vm, rangeErrorCtor, maxBytes, budget)
+	wrapGlobalURIEncodeBuiltins(vm, rangeErrorCtor, maxBytes, budget)
 	wrapArrayBufferCtor(vm, rangeErrorCtor, reflectConstruct, maxBytes)
 	wrapTypedArrayFrom(vm, rangeErrorCtor, taMeta, maxBytes, budget)
 	for _, spec := range standardTypedArrays {
@@ -224,6 +225,23 @@ func jsToStringChecked(vm *goja.Runtime, v goja.Value) string {
 		panic(vm.NewTypeError("Cannot convert a Symbol value to a string"))
 	}
 	return v.String()
+}
+
+// jsToStringValueChecked coerces v to a JS primitive String value once,
+// rejecting Symbol values (including objects whose toPrimitive yields a Symbol)
+// with TypeError while preserving lone UTF-16 surrogates in the returned value.
+func jsToStringValueChecked(vm *goja.Runtime, v goja.Value) goja.Value {
+	if v == nil {
+		v = goja.Undefined()
+	}
+	if _, isSym := v.(*goja.Symbol); isSym {
+		panic(vm.NewTypeError("Cannot convert a Symbol value to a string"))
+	}
+	strVal := v.ToString()
+	if _, isSym := strVal.(*goja.Symbol); isSym {
+		panic(vm.NewTypeError("Cannot convert a Symbol value to a string"))
+	}
+	return strVal
 }
 
 func toJSLength(v goja.Value) int64 {
@@ -2418,5 +2436,139 @@ func wrapTypedArrayCtor(vm *goja.Runtime, rangeErrorCtor goja.Value, reflectCons
 	defineHardenedProp(vm.GlobalObject(), name, proxyVal)
 	if protoVal := origObj.Get("prototype"); protoVal != nil && !goja.IsUndefined(protoVal) {
 		defineHardenedProp(protoVal.ToObject(vm), "constructor", proxyVal)
+	}
+}
+
+var (
+	uriComponentUnescapedTable = func() [256]bool {
+		var t [256]bool
+		for _, c := range "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.!~*'()" {
+			t[c] = true
+		}
+		return t
+	}()
+	uriFullUnescapedTable = func() [256]bool {
+		t := uriComponentUnescapedTable
+		for _, c := range ";/?:@&=+$,#" {
+			t[c] = true
+		}
+		return t
+	}()
+	escapeUnescapedTable = func() [256]bool {
+		var t [256]bool
+		for _, c := range "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789@*_+-./" {
+			t[c] = true
+		}
+		return t
+	}()
+)
+
+func checkURIEncodedAllocLimit(
+	vm *goja.Runtime,
+	rangeErrorCtor goja.Value,
+	builtin string,
+	s string,
+	unescaped *[256]bool,
+	maxBytes int64,
+	budget *vmRegExpBudget,
+) {
+	var total int64
+	var step int
+	for i := 0; i < len(s); {
+		if step&4095 == 0 {
+			budget.checkDeadline(vm)
+		}
+		step++
+		b := s[i]
+		if b < utf8.RuneSelf {
+			if unescaped[b] {
+				total++
+			} else {
+				total += 3
+			}
+			i++
+		} else {
+			_, sz := utf8.DecodeRuneInString(s[i:])
+			total += int64(sz) * 3
+			i += sz
+		}
+		if total > maxBytes {
+			throwAllocRangeError(vm, rangeErrorCtor, builtin, maxBytes)
+		}
+	}
+}
+
+func checkEscapeEncodedAllocLimit(
+	vm *goja.Runtime,
+	rangeErrorCtor goja.Value,
+	s string,
+	maxBytes int64,
+	budget *vmRegExpBudget,
+) {
+	var total int64
+	var step int
+	for i := 0; i < len(s); {
+		if step&4095 == 0 {
+			budget.checkDeadline(vm)
+		}
+		step++
+		b := s[i]
+		if b < utf8.RuneSelf {
+			if escapeUnescapedTable[b] {
+				total++
+			} else {
+				total += 3
+			}
+			i++
+		} else {
+			r, sz := utf8.DecodeRuneInString(s[i:])
+			if r <= 0xFF {
+				total += 3
+			} else if r <= 0xFFFF {
+				total += 6
+			} else {
+				// Astral code points (> 0xFFFF) encode as two UTF-16 surrogate units (%uXXXX%uXXXX).
+				total += 12
+			}
+			i += sz
+		}
+		if total > maxBytes {
+			throwAllocRangeError(vm, rangeErrorCtor, "escape", maxBytes)
+		}
+	}
+}
+
+func wrapGlobalURIEncodeBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, maxBytes int64, budget *vmRegExpBudget) {
+	globalObj := vm.GlobalObject()
+
+	wrapURI := func(name string, unescaped *[256]bool) {
+		origFn, ok := goja.AssertFunction(globalObj.Get(name))
+		if !ok {
+			return
+		}
+		defineHardenedProp(globalObj, name, vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			strVal := jsToStringValueChecked(vm, call.Argument(0))
+			checkURIEncodedAllocLimit(vm, rangeErrorCtor, name, strVal.String(), unescaped, maxBytes, budget)
+			res, err := origFn(goja.Undefined(), strVal)
+			if err != nil {
+				rethrowGojaErr(vm, err)
+			}
+			return res
+		}))
+	}
+
+	wrapURI("encodeURIComponent", &uriComponentUnescapedTable)
+	wrapURI("encodeURI", &uriFullUnescapedTable)
+
+	if origEscape, ok := goja.AssertFunction(globalObj.Get("escape")); ok {
+		defineHardenedProp(globalObj, "escape", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			strVal := jsToStringValueChecked(vm, call.Argument(0))
+			checkEscapeEncodedAllocLimit(vm, rangeErrorCtor, strVal.String(), maxBytes, budget)
+			res, err := origEscape(goja.Undefined(), strVal)
+			if err != nil {
+				rethrowGojaErr(vm, err)
+			}
+			return res
+		}))
 	}
 }
