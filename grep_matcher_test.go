@@ -294,31 +294,40 @@ func TestGrepMatcherPrefilterEquivalence(t *testing.T) {
 
 func TestMakeFoldCasePrefilterLiteralAnchorSelection(t *testing.T) {
 	cases := []struct {
-		needle       string
-		wantFoldCase bool
-		wantAnchor   int
+		needle              string
+		wantFoldCase        bool
+		wantAnchor          int
+		wantSecondaryAnchor int
 	}{
-		{needle: "nonexi", wantFoldCase: true, wantAnchor: 4},            // 'x' is rarest
-		{needle: "handler", wantFoldCase: true, wantAnchor: 3},           // 'd' is rarest among h,a,n,d,l,e,r
-		{needle: "quiz", wantFoldCase: true, wantAnchor: 3},              // 'z' is rarest
-		{needle: "a", wantFoldCase: true, wantAnchor: 0},                 // single letter
-		{needle: "ab", wantFoldCase: true, wantAnchor: 1},                // 'b' rarer than 'a'
-		{needle: "ba", wantFoldCase: true, wantAnchor: 0},                // 'b' rarer than 'a'
-		{needle: "nonexistent_err", wantFoldCase: true, wantAnchor: 11},  // '_' case-invariant preferred
-		{needle: "foo bar_baz", wantFoldCase: true, wantAnchor: 7},       // '_' preferred over ' '
-		{needle: "foo bar", wantFoldCase: true, wantAnchor: 3},           // ' ' fallback case-invariant
-		{needle: "123_456", wantFoldCase: false, wantAnchor: 3},          // no letters: '_' rarest exact anchor
+		{needle: "nonexi", wantFoldCase: true, wantAnchor: 4, wantSecondaryAnchor: 0},          // 'x' rarest, 'n' next rarest
+		{needle: "handler", wantFoldCase: true, wantAnchor: 3, wantSecondaryAnchor: 4},         // 'd' rarest, 'l' next rarest
+		{needle: "quiz", wantFoldCase: true, wantAnchor: 3, wantSecondaryAnchor: 0},            // 'z' rarest, 'q' next rarest
+		{needle: "a", wantFoldCase: true, wantAnchor: 0, wantSecondaryAnchor: 0},               // single letter: secondary == anchor
+		{needle: "ab", wantFoldCase: true, wantAnchor: 1, wantSecondaryAnchor: 0},              // 'b' rarer than 'a'
+		{needle: "ba", wantFoldCase: true, wantAnchor: 0, wantSecondaryAnchor: 1},              // 'b' rarer than 'a'
+		{needle: "aa", wantFoldCase: true, wantAnchor: 0, wantSecondaryAnchor: 1},              // repeated letter fallback
+		{needle: "uuu", wantFoldCase: true, wantAnchor: 0, wantSecondaryAnchor: 1},             // all identical letters fallback
+		{needle: "xxa", wantFoldCase: true, wantAnchor: 0, wantSecondaryAnchor: 2},             // prefers distinct byte 'a' over duplicate 'x'
+		{needle: "createu", wantFoldCase: true, wantAnchor: 6, wantSecondaryAnchor: 0},         // 'u' rarest, 'c' next rarest
+		{needle: "deleteu", wantFoldCase: true, wantAnchor: 6, wantSecondaryAnchor: 0},         // 'u' rarest, 'd' next rarest
+		{needle: "nonexistent_err", wantFoldCase: true, wantAnchor: 11, wantSecondaryAnchor: 4}, // '_' primary, 'x' secondary
+		{needle: "foo bar_baz", wantFoldCase: true, wantAnchor: 7, wantSecondaryAnchor: 10},    // '_' primary, 'z' secondary
+		{needle: "foo bar", wantFoldCase: true, wantAnchor: 3, wantSecondaryAnchor: 4},         // ' ' primary, 'b' secondary
+		{needle: "a_b_c", wantFoldCase: true, wantAnchor: 1, wantSecondaryAnchor: 2},           // prefers distinct 'b' over duplicate '_'
+		{needle: "a_1_b", wantFoldCase: true, wantAnchor: 1, wantSecondaryAnchor: 2},           // digit '1' rarer than letters via exactByteFreqRank
+		{needle: "123_456", wantFoldCase: false, wantAnchor: 3, wantSecondaryAnchor: 0},        // no letters: '_' rarest exact anchor
 	}
 	for _, tc := range cases {
 		got := makeFoldCasePrefilterLiteral([]byte(tc.needle))
-		if got.foldCase != tc.wantFoldCase || got.anchor != tc.wantAnchor {
-			t.Errorf("makeFoldCasePrefilterLiteral(%q) = {foldCase:%v anchor:%d}, want {foldCase:%v anchor:%d}",
-				tc.needle, got.foldCase, got.anchor, tc.wantFoldCase, tc.wantAnchor)
+		if got.foldCase != tc.wantFoldCase || got.anchor != tc.wantAnchor || got.secondaryAnchor != tc.wantSecondaryAnchor {
+			t.Errorf("makeFoldCasePrefilterLiteral(%q) = {foldCase:%v anchor:%d secondaryAnchor:%d}, want {foldCase:%v anchor:%d secondaryAnchor:%d}",
+				tc.needle, got.foldCase, got.anchor, got.secondaryAnchor, tc.wantFoldCase, tc.wantAnchor, tc.wantSecondaryAnchor)
 		}
 	}
 }
 
 func TestIndexFoldASCIIDualIndexByte(t *testing.T) {
+	pad := func(n int) string { return strings.Repeat(".", n) }
 	cases := []struct {
 		name   string
 		data   string
@@ -331,6 +340,10 @@ func TestIndexFoldASCIIDualIndexByte(t *testing.T) {
 		{name: "single_letter_lower_before_upper", data: "xxaxxA", needle: "a", anchor: 0, want: 2},
 		{name: "single_letter_end", data: "bcdefA", needle: "a", anchor: 0, want: 5},
 		{name: "single_letter_zero_match", data: "bcdefg", needle: "a", anchor: 0, want: -1},
+		{name: "single_letter_8byte_boundary", data: pad(7) + "A" + pad(8), needle: "a", anchor: 0, want: 7},
+		{name: "single_letter_32byte_boundary", data: pad(31) + "a" + pad(8), needle: "a", anchor: 0, want: 31},
+		{name: "single_letter_after_32byte_in_8byte", data: pad(35) + "A" + pad(10), needle: "a", anchor: 0, want: 35},
+		{name: "single_letter_short_tail", data: pad(40) + "A", needle: "a", anchor: 0, want: 40},
 		{name: "two_letter_start", data: "Abcd", needle: "ab", anchor: 1, want: 0},
 		{name: "two_letter_end", data: "xxxaB", needle: "ab", anchor: 1, want: 3},
 		{name: "two_letter_decoys_upper_then_lower", data: "xBxbxBxAbxab", needle: "ab", anchor: 1, want: 7},
@@ -345,6 +358,16 @@ func TestIndexFoldASCIIDualIndexByte(t *testing.T) {
 		{name: "anchor_oob_guard", data: "zzFoOzz", needle: "foo", anchor: 99, want: 2},
 		{name: "empty_needle", data: "abc", needle: "", anchor: 0, want: 0},
 		{name: "data_shorter_than_needle", data: "ab", needle: "abc", anchor: 1, want: -1},
+		{name: "exact_length_match_under_8", data: "CrEaT", needle: "creat", anchor: 0, want: 0},
+		{name: "cross_8byte_boundary", data: pad(6) + "CrEaTeU" + pad(10), needle: "createu", anchor: 6, want: 6},
+		{name: "cross_32byte_boundary", data: pad(29) + "DeLeTeU" + pad(12), needle: "deleteu", anchor: 6, want: 29},
+		{name: "match_in_short_tail_after_32bytes", data: pad(41) + "CrEaTeU", needle: "createu", anchor: 6, want: 41},
+		{name: "repeated_letter_needle_aa", data: pad(30) + "a.A.aA" + pad(5), needle: "aa", anchor: 0, want: 34},
+		{name: "repeated_letter_needle_aaa", data: pad(10) + "aAa" + pad(10), needle: "aaa", anchor: 0, want: 10},
+		{name: "repeated_letter_needle_xxa_decoys", data: strings.Repeat("xXx", 12) + "XxA", needle: "xxa", anchor: 0, want: 36},
+		{name: "mixed_case_decoys_same_word_order", data: "c....uC....UcrEaTeU", needle: "createu", anchor: 6, want: 12},
+		{name: "mycroft_borrow_adjacent_xor_one", data: "utUTutUT" + pad(24) + "CrEaTeU", needle: "createu", anchor: 6, want: 32},
+		{name: "high_bit_bytes_no_false_fold", data: pad(32) + "\xe3reat\xf5" + "CrEaTeU", needle: "createu", anchor: 6, want: 38},
 	}
 
 	for _, tc := range cases {
@@ -355,6 +378,63 @@ func TestIndexFoldASCIIDualIndexByte(t *testing.T) {
 			}
 		})
 	}
+
+	// Verify direct indexFoldASCIIAnchored calls when a letter primary anchor is
+	// paired with a non-letter secondary anchor (exact secondary mask, no 0x20 fold).
+	t.Run("direct_non_letter_secondary_exact", func(t *testing.T) {
+		// '_' (0x5f) | 0x20 == 0x7f; '@' (0x40) | 0x20 == '`' (0x60).
+		// Decoys with 0x7f or '`' must NOT match when secondaryAnchor is non-letter.
+		for _, prefixLen := range []int{0, 5, 13, 31, 35, 42} {
+			buf := pad(prefixLen) + "a\x7fb" + "A\x7fB" + "A_b"
+			got := indexFoldASCIIAnchored([]byte(buf), []byte("a_b"), 0, 1)
+			want := prefixLen + 6
+			if got != want {
+				t.Fatalf("prefixLen=%d: indexFoldASCIIAnchored(_, \"a_b\", 0, 1) = %d, want %d", prefixLen, got, want)
+			}
+
+			bufAt := pad(prefixLen) + "a`b" + "A`B" + "a@B"
+			gotAt := indexFoldASCIIAnchored([]byte(bufAt), []byte("a@b"), 0, 1)
+			wantAt := prefixLen + 6
+			if gotAt != wantAt {
+				t.Fatalf("prefixLen=%d: indexFoldASCIIAnchored(_, \"a@b\", 0, 1) = %d, want %d", prefixLen, gotAt, wantAt)
+			}
+		}
+
+		// Invalid secondaryAnchor (negative, OOB, or equal to anchor) is safely normalized.
+		for _, badSec := range []int{-1, 0, 99} {
+			got := indexFoldASCIIAnchored([]byte(pad(33)+"CrEaTeU"), []byte("createu"), 6, badSec)
+			if got != 33 {
+				t.Fatalf("badSec=%d: got %d, want 33", badSec, got)
+			}
+		}
+	})
+
+	// Verify Unicode fold-case patterns containing 's'/'S' (U+017F) and 'k'/'K'
+	// (U+212A) stay identical to Go regexp with SWAR prefiltering active.
+	t.Run("unicode_foldcase_s_and_k_equivalence", func(t *testing.T) {
+		data := []byte(
+			pad(40) + "\n" +
+				"\treturn createUser(ctx) // ascii mixed\n" +
+				"\treturn CREATEU\u017fER(ctx) // long-s fold\n" +
+				"\treturn deleteu\u017fer(ctx) // long-s fold alt\n" +
+				"\treturn chec\u212a\u212aey(ctx) // kelvin-k fold\n" +
+				"\treturn LOO\u212aUPKEY(ctx) // kelvin-k fold alt\n" +
+				"\treturn ordinaryFunc(ctx) // no match\n",
+		)
+		for _, pat := range []string{
+			`(?i)(createUser|deleteUser)\(`,
+			`(?i)(checkKey|lookupKey)\(`,
+			`(?i)kelvin`,
+			`(?i)sample`,
+		} {
+			re := regexp.MustCompile(pat)
+			got := matcherScanLines(re, data, 0)
+			want := referenceScanLines(re, data, 0)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("pattern %q mismatch:\n got: %+v\nwant: %+v", pat, got, want)
+			}
+		}
+	})
 }
 
 func TestSelectExactAnchor(t *testing.T) {
