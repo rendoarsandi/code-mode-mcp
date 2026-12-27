@@ -144,3 +144,83 @@ func TestParseLinuxGitContainmentDirents_InvalidRecords(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateGitObjectsChildLinux_ELOOPAndENOTDIRFallback(t *testing.T) {
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "secret.txt")
+	mustWriteFile(t, outsideFile, "secret\n")
+
+	ws := t.TempDir()
+	objectsDir := filepath.Join(ws, ".git", "objects")
+	mustMkdirAll(t, objectsDir)
+
+	// Escaping symlink fanout dir (triggers ELOOP when openat is called with O_NOFOLLOW).
+	mustSymlink(t, outside, filepath.Join(objectsDir, "aa"))
+
+	// In-workspace symlinked dir containing an escaping file symlink.
+	realSub := filepath.Join(ws, "real_bb")
+	mustMkdirAll(t, realSub)
+	mustSymlink(t, outsideFile, filepath.Join(realSub, "escape_obj"))
+	mustSymlink(t, realSub, filepath.Join(objectsDir, "bb"))
+
+	// Regular file with fanout name (triggers ENOTDIR when openat is called with O_DIRECTORY).
+	mustWriteFile(t, filepath.Join(objectsDir, "cc"), "not-a-dir\n")
+
+	objectsFD, err := openDirNoFollowWithEINTR(objectsDir)
+	if err != nil {
+		t.Fatalf("openDirNoFollowWithEINTR failed: %v", err)
+	}
+	defer func() { _ = syscall.Close(objectsFD) }()
+
+	t.Run("eloop_escaping_symlink_fanout", func(t *testing.T) {
+		visited := 0
+		state := gitContainmentWalkState{
+			visitedEntries: &visited,
+			maxEntries:     maxGitMetadataEntries,
+			visitedDirs:    map[string]bool{},
+		}
+		// Pass knownType=fs.ModeDir to force the openat(..., O_NOFOLLOW) path and trigger ELOOP.
+		err := validateGitObjectsChildLinux(context.Background(), objectsFD, objectsDir, gitObjectsChildTask{
+			name:      "aa",
+			knownType: fs.ModeDir,
+		}, ws, &state, nil)
+		if err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+			t.Fatalf("expected escaping symlink error via ELOOP fallback, got: %v", err)
+		}
+	})
+
+	t.Run("eloop_in_workspace_symlink_with_nested_escape", func(t *testing.T) {
+		visited := 0
+		state := gitContainmentWalkState{
+			visitedEntries: &visited,
+			maxEntries:     maxGitMetadataEntries,
+			visitedDirs:    map[string]bool{},
+		}
+		err := validateGitObjectsChildLinux(context.Background(), objectsFD, objectsDir, gitObjectsChildTask{
+			name:      "bb",
+			knownType: fs.ModeDir,
+		}, ws, &state, nil)
+		if err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+			t.Fatalf("expected nested escaping symlink error via ELOOP fallback, got: %v", err)
+		}
+	})
+
+	t.Run("enotdir_regular_file_fallback", func(t *testing.T) {
+		visited := 0
+		state := gitContainmentWalkState{
+			visitedEntries: &visited,
+			maxEntries:     maxGitMetadataEntries,
+			visitedDirs:    map[string]bool{},
+		}
+		err := validateGitObjectsChildLinux(context.Background(), objectsFD, objectsDir, gitObjectsChildTask{
+			name:      "cc",
+			knownType: fs.ModeDir,
+		}, ws, &state, nil)
+		if err != nil {
+			t.Fatalf("expected ENOTDIR fallback on regular file to succeed, got: %v", err)
+		}
+		if visited != 1 {
+			t.Fatalf("expected visited=1 for regular file fallback, got %d", visited)
+		}
+	})
+}

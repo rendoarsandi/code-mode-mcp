@@ -428,6 +428,165 @@ func TestWalkGitDirContainment(t *testing.T) {
 	})
 }
 
+func TestValidateGitObjectsDirEntries_ConcurrentFanout(t *testing.T) {
+	t.Run("escaping_file_symlink_inside_fanout", func(t *testing.T) {
+		outside := t.TempDir()
+		outsideFile := filepath.Join(outside, "secret.txt")
+		mustWriteFile(t, outsideFile, "secret\n")
+
+		ws := t.TempDir()
+		objectsDir := filepath.Join(ws, ".git", "objects")
+		for i := range 32 {
+			fanout := filepath.Join(objectsDir, fmt.Sprintf("%02x", i))
+			mustMkdirAll(t, fanout)
+			mustWriteFile(t, filepath.Join(fanout, "111111"), "obj\n")
+		}
+		mustSymlink(t, outsideFile, filepath.Join(objectsDir, "1a", "222222"))
+
+		visitedEntries := 0
+		err := validateGitObjectsDirEntries(context.Background(), objectsDir, ws, &visitedEntries, map[string]bool{}, nil)
+		if err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+			t.Fatalf("expected escaping symlink error, got: %v", err)
+		}
+	})
+
+	t.Run("escaping_symlinked_fanout_dir", func(t *testing.T) {
+		outside := t.TempDir()
+		mustWriteFile(t, filepath.Join(outside, "obj"), "outside\n")
+
+		ws := t.TempDir()
+		objectsDir := filepath.Join(ws, ".git", "objects")
+		for i := range 32 {
+			if i == 0x1b {
+				continue
+			}
+			fanout := filepath.Join(objectsDir, fmt.Sprintf("%02x", i))
+			mustMkdirAll(t, fanout)
+			mustWriteFile(t, filepath.Join(fanout, "111111"), "obj\n")
+		}
+		mustSymlink(t, outside, filepath.Join(objectsDir, "1b"))
+
+		visitedEntries := 0
+		err := validateGitObjectsDirEntries(context.Background(), objectsDir, ws, &visitedEntries, map[string]bool{}, nil)
+		if err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+			t.Fatalf("expected escaping symlinked fanout dir error, got: %v", err)
+		}
+	})
+
+	t.Run("max_entries_enforced_across_workers", func(t *testing.T) {
+		ws := t.TempDir()
+		objectsDir := filepath.Join(ws, ".git", "objects")
+		const numFanout = 32
+		const filesPerFanout = 10
+		for i := range numFanout {
+			fanout := filepath.Join(objectsDir, fmt.Sprintf("%02x", i))
+			mustMkdirAll(t, fanout)
+			for j := range filesPerFanout {
+				mustWriteFile(t, filepath.Join(fanout, fmt.Sprintf("obj%02d", j)), "x\n")
+			}
+		}
+
+		// 32 fanout dirs + 320 regular files = 352 total entries.
+		const expectedTotal = numFanout + numFanout*filesPerFanout
+
+		visitedEntries := 0
+		err := validateGitObjectsDirEntriesWithLimit(context.Background(), objectsDir, ws, &visitedEntries, 100, map[string]bool{}, nil)
+		if err == nil || !strings.Contains(err.Error(), "entry count exceeds limit (100)") {
+			t.Fatalf("expected entry count limit error, got: %v", err)
+		}
+
+		visitedEntries = 0
+		err = validateGitObjectsDirEntriesWithLimit(context.Background(), objectsDir, ws, &visitedEntries, expectedTotal, map[string]bool{}, nil)
+		if err != nil {
+			t.Fatalf("expected exact limit (%d) to succeed, got: %v", expectedTotal, err)
+		}
+		if visitedEntries != expectedTotal {
+			t.Fatalf("expected visitedEntries=%d, got %d", expectedTotal, visitedEntries)
+		}
+	})
+
+	t.Run("cacheable_fingerprint_matches_serial_validity", func(t *testing.T) {
+		ws := t.TempDir()
+		objectsDir := filepath.Join(ws, ".git", "objects")
+		oldTime := time.Now().Add(-10 * time.Second)
+
+		dirs := []string{
+			filepath.Join(objectsDir, "pack"),
+			filepath.Join(objectsDir, "info"),
+		}
+		for i := range 32 {
+			dirs = append(dirs, filepath.Join(objectsDir, fmt.Sprintf("%02x", i)))
+		}
+		for _, d := range dirs {
+			mustMkdirAll(t, d)
+			f := filepath.Join(d, "obj0")
+			mustWriteFile(t, f, "data\n")
+			if err := os.Chtimes(f, oldTime, oldTime); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(d, oldTime, oldTime); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Chtimes(objectsDir, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+
+		visitedEntries := 0
+		fp := newGitValidationFingerprint(maxGlobalGitValidationFingerprintPaths)
+		if err := validateGitObjectsDirEntries(context.Background(), objectsDir, ws, &visitedEntries, map[string]bool{}, fp); err != nil {
+			t.Fatalf("validateGitObjectsDirEntries failed: %v", err)
+		}
+		if fp.overflow {
+			t.Fatalf("expected non-overflow fingerprint")
+		}
+		fp.finalize()
+		now := time.Now()
+		if !fp.cacheable(now, gitValidationTimestampGuardWindow) {
+			t.Fatalf("expected fingerprint to be cacheable")
+		}
+		if !fp.verify(now, gitValidationTimestampGuardWindow) {
+			t.Fatalf("expected finalized fingerprint to verify cleanly")
+		}
+		if !fp.hasSeen(objectsDir) {
+			t.Fatalf("expected objectsDir to be recorded in fingerprint")
+		}
+		for _, d := range dirs {
+			if !fp.hasSeen(d) {
+				t.Fatalf("expected %q to be recorded in fingerprint", d)
+			}
+		}
+
+		// Mutating a fanout directory must invalidate the cached fingerprint.
+		mutatedDir := filepath.Join(objectsDir, "0f")
+		mustWriteFile(t, filepath.Join(mutatedDir, "new_obj"), "new\n")
+		if fp.verify(time.Now().Add(5*time.Second), gitValidationTimestampGuardWindow) {
+			t.Fatalf("expected fingerprint verification to fail after fanout dir mutation")
+		}
+	})
+
+	t.Run("fingerprint_overflow_marks_uncacheable", func(t *testing.T) {
+		ws := t.TempDir()
+		objectsDir := filepath.Join(ws, ".git", "objects")
+		for i := range 32 {
+			fanout := filepath.Join(objectsDir, fmt.Sprintf("%02x", i))
+			mustMkdirAll(t, fanout)
+		}
+
+		visitedEntries := 0
+		fp := newGitValidationFingerprint(10)
+		if err := validateGitObjectsDirEntries(context.Background(), objectsDir, ws, &visitedEntries, map[string]bool{}, fp); err != nil {
+			t.Fatalf("validateGitObjectsDirEntries failed: %v", err)
+		}
+		if !fp.overflow {
+			t.Fatalf("expected fingerprint overflow when maxPaths=10 and 33 dirs scanned")
+		}
+		if fp.cacheable(time.Now().Add(10*time.Second), gitValidationTimestampGuardWindow) {
+			t.Fatalf("expected overflowed fingerprint to be uncacheable")
+		}
+	})
+}
+
 func TestOpenContainedRegularGitConfigFileContainment(t *testing.T) {
 	base := t.TempDir()
 	ws := filepath.Join(base, "ws")
