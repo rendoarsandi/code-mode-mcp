@@ -83,11 +83,12 @@ func gitLog(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		arg0 := call.Arguments[0]
 		if obj, ok := isJSPlainObject(arg0); ok {
 			o := jsOpts{obj}
-			o.rejectUnknown(vm, "git.log(optsOrN?)", "n", "maxCount", "limit", "count", "stat", "patch", "oneline", "rev", "ref", "grep", "author", "since", "maxLines", "path", "paths")
-			for _, key := range []string{"n", "maxCount", "limit", "count"} {
-				if v, ok := o.optPosInt(vm, key, "git.log(optsOrN?)"); ok {
+			o.rejectUnknown(vm, "git.log(optsOrN?)", "n", "maxCount", "limit", "count", "max", "stat", "patch", "oneline", "rev", "ref", "grep", "author", "since", "maxLines", "path", "paths")
+			nSet := false
+			for _, key := range []string{"n", "maxCount", "limit", "count", "max"} {
+				if v, ok := o.optPosInt(vm, key, "git.log(optsOrN?)"); ok && !nSet {
 					n = v
-					break
+					nSet = true
 				}
 			}
 			if b, ok := o.optBool(vm, "stat", "git.log(optsOrN?)"); ok {

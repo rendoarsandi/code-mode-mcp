@@ -156,15 +156,16 @@ func TestZipReadLineRangeParityWithStringsSplit(t *testing.T) {
 		})
 	}
 
-	// Verify base64 and hex encodings keep full-entry reads even if startLine/endLine are passed.
+	// Verify base64 and hex encodings read full entries when no line bounds are passed,
+	// and throw TypeError when line bounds are combined with binary encodings.
 	t.Run("binary_encodings_full_entry", func(t *testing.T) {
 		raw := "alpha\r\nbeta\r\ngamma\r\n"
 		res := runCodeExec(ExecRequest{
 			Cwd:      ws,
 			ReadOnly: true,
 			Code: `({
-				b64: zip.read("parity.zip", "crlf_with_trailing.txt", { startLine: 1, endLine: 1, encoding: "base64" }),
-				hex: zip.read("parity.zip", "crlf_with_trailing.txt", { startLine: 1, endLine: 1, encoding: "hex" }),
+				b64: zip.read("parity.zip", "crlf_with_trailing.txt", { encoding: "base64" }),
+				hex: zip.read("parity.zip", "crlf_with_trailing.txt", { encoding: "hex" }),
 				full: zip.read("parity.zip", "crlf_with_trailing.txt"),
 			})`,
 		})
@@ -180,6 +181,29 @@ func TestZipReadLineRangeParityWithStringsSplit(t *testing.T) {
 		}
 		if m["full"] != raw {
 			t.Fatalf("full mismatch: got %q, want %q", m["full"], raw)
+		}
+
+		rejectCases := []struct {
+			name string
+			code string
+			enc  string
+		}{
+			{"base64_startLine_endLine", `zip.read("parity.zip", "crlf_with_trailing.txt", { startLine: 1, endLine: 1, encoding: "base64" })`, "base64"},
+			{"hex_startLine_endLine", `zip.read("parity.zip", "crlf_with_trailing.txt", { startLine: 1, endLine: 1, encoding: "hex" })`, "hex"},
+			{"base64_start_alias", `zip.read("parity.zip", "crlf_with_trailing.txt", { start: 1, encoding: "base64" })`, "base64"},
+			{"hex_end_alias", `zip.read("parity.zip", "crlf_with_trailing.txt", { end: 2, encoding: "hex" })`, "hex"},
+		}
+		for _, tc := range rejectCases {
+			t.Run(tc.name, func(t *testing.T) {
+				r := runCodeExec(ExecRequest{
+					Cwd:      ws,
+					ReadOnly: true,
+					Code:     tc.code,
+				})
+				if !strings.Contains(r.Error, "TypeError") || !strings.Contains(r.Error, tc.enc) {
+					t.Fatalf("%s expected TypeError mentioning %q, got: %q", tc.code, tc.enc, r.Error)
+				}
+			})
 		}
 	})
 }

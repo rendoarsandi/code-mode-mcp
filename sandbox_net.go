@@ -432,12 +432,16 @@ func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, c
 			panic(vm.NewTypeError(sig + ": opts must be a plain object"))
 		}
 		o := jsOpts{obj}
-		o.rejectUnknown(vm, sig, "method", "timeoutMs", "maxBytes", "encoding", "body", "headers")
+		o.rejectUnknown(vm, sig, "method", "timeoutMs", "timeout", "maxBytes", "encoding", "body", "headers")
 		if m, ok := o.optString(vm, "method", sig); ok {
 			method = strings.ToUpper(strings.TrimSpace(m))
 		}
-		if timeoutMsOpt, ok := o.optPosInt(vm, "timeoutMs", sig); ok {
+		timeoutMsOpt, hasTimeoutMs := o.optPosInt(vm, "timeoutMs", sig)
+		timeoutOpt, hasTimeout := o.optPosInt(vm, "timeout", sig)
+		if hasTimeoutMs {
 			timeoutMs = timeoutMsOpt
+		} else if hasTimeout {
+			timeoutMs = timeoutOpt
 		}
 		if maxBytesOpt, ok := o.optPosInt(vm, "maxBytes", sig); ok {
 			maxBytes = maxBytesOpt
