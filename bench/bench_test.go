@@ -840,3 +840,180 @@ func TestCreateFixtureRepoModuleWorkers(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPBenchServerStartSlotRollback(t *testing.T) {
+	missingBin := filepath.Join(t.TempDir(), "missing-code-mode-mcp")
+	srv := NewMCPBenchServer(missingBin, "")
+	srv.maxActiveRuns = 1
+	defer srv.Close()
+
+	assertCleanSlots := func(step string) {
+		t.Helper()
+		srv.mu.Lock()
+		active := len(srv.activeRuns)
+		pending := srv.pendingRuns
+		srv.mu.Unlock()
+		if active != 0 || pending != 0 {
+			t.Fatalf("%s: expected activeRuns=0 and pendingRuns=0, got active=%d pending=%d", step, active, pending)
+		}
+	}
+
+	// 1. Trigger initRunWorkspace failure via non-git repoPath.
+	nonGitDir := t.TempDir()
+	txt, isErr := callBenchTool(t, srv, "bench_start", map[string]any{
+		"taskId":   "worktree-fail",
+		"arm":      "native",
+		"repoPath": nonGitDir,
+		"prompt":   "inspect repository",
+	})
+	if !isErr || !strings.Contains(txt, "failed to create temp git worktree:") {
+		t.Fatalf("expected worktree error with isError=true, got isErr=%v txt=%q", isErr, txt)
+	}
+	assertCleanSlots("after non-git repoPath failure")
+
+	// 2. Trigger initRunWorkspace failure via invalid ServerBin on codemode arm.
+	// Repeat past maxActiveRuns (1) to ensure repeated failures never leak capacity.
+	for i := range 2 {
+		txt, isErr = callBenchTool(t, srv, "bench_start", map[string]any{
+			"taskId": "audit-callers",
+			"arm":    "codemode",
+		})
+		if !isErr || !strings.Contains(txt, "failed to start code-mode-mcp:") {
+			t.Fatalf("codemode failure #%d: expected subprocess error with isError=true, got isErr=%v txt=%q", i+1, isErr, txt)
+		}
+		assertCleanSlots(fmt.Sprintf("after invalid ServerBin failure #%d", i+1))
+	}
+
+	// 3. A subsequent valid bench_start must succeed because no slot was leaked.
+	startTxt, startErr := callBenchTool(t, srv, "bench_start", map[string]any{
+		"taskId": "audit-callers",
+		"arm":    "native",
+	})
+	if startErr {
+		t.Fatalf("expected valid bench_start after failed starts to succeed, got: %s", startTxt)
+	}
+	var started struct {
+		RunID string `json:"runId"`
+	}
+	if err := json.Unmarshal([]byte(startTxt), &started); err != nil || started.RunID == "" {
+		t.Fatalf("decode valid bench_start: err=%v txt=%s", err, startTxt)
+	}
+	srv.mu.Lock()
+	active, pending := len(srv.activeRuns), srv.pendingRuns
+	srv.mu.Unlock()
+	if active != 1 || pending != 0 {
+		t.Fatalf("expected activeRuns=1 and pendingRuns=0 after valid start, got active=%d pending=%d", active, pending)
+	}
+
+	subTxt, subErr := callBenchTool(t, srv, "bench_submit", map[string]any{
+		"runId":  started.RunID,
+		"answer": "done",
+	})
+	if subErr {
+		t.Fatalf("bench_submit failed: %s", subTxt)
+	}
+	assertCleanSlots("after bench_submit")
+
+	// 4. Calling releaseRunSlot when pendingRuns is already 0 must not underflow.
+	srv.releaseRunSlot()
+	assertCleanSlots("after direct releaseRunSlot at zero")
+}
+
+func TestMCPBenchServerListTasks(t *testing.T) {
+	srv := NewMCPBenchServer("", "")
+	defer srv.Close()
+
+	txt, isErr := callBenchTool(t, srv, "bench_list_tasks", map[string]any{})
+	if isErr {
+		t.Fatalf("bench_list_tasks returned unexpected error: %s", txt)
+	}
+
+	var payload struct {
+		Arms  []string `json:"arms"`
+		Tasks []struct {
+			ID       string `json:"id"`
+			Title    string `json:"title"`
+			Category string `json:"category"`
+		} `json:"tasks"`
+		FairnessTip string `json:"fairnessTip"`
+	}
+	if err := json.Unmarshal([]byte(txt), &payload); err != nil {
+		t.Fatalf("decode bench_list_tasks JSON: %v\nraw:\n%s", err, txt)
+	}
+
+	wantArms := []string{"native", "codemode"}
+	if len(payload.Arms) != len(wantArms) {
+		t.Fatalf("expected arms %v, got %v", wantArms, payload.Arms)
+	}
+	for i, want := range wantArms {
+		if payload.Arms[i] != want {
+			t.Fatalf("expected arm[%d]=%q, got %q (all=%v)", i, want, payload.Arms[i], payload.Arms)
+		}
+	}
+
+	wantTasks := DefaultTasks()
+	if len(payload.Tasks) != len(wantTasks) {
+		t.Fatalf("expected %d tasks, got %d", len(wantTasks), len(payload.Tasks))
+	}
+	for i, want := range wantTasks {
+		got := payload.Tasks[i]
+		if got.ID != want.ID || got.Title != want.Title || got.Category != want.Category {
+			t.Errorf("task[%d] mismatch: got %+v, want id=%q title=%q category=%q", i, got, want.ID, want.Title, want.Category)
+		}
+	}
+
+	if strings.TrimSpace(payload.FairnessTip) == "" {
+		t.Fatalf("expected non-empty fairnessTip")
+	}
+}
+
+func TestMCPBenchServerBenchOffline(t *testing.T) {
+	// 1. Invalid ServerBin returns isError=true with "offline benchmark error:" prefix.
+	badSrv := NewMCPBenchServer(filepath.Join(t.TempDir(), "missing-code-mode-mcp"), "")
+	defer badSrv.Close()
+
+	errTxt, isErr := callBenchTool(t, badSrv, "bench_offline", map[string]any{})
+	if !isErr {
+		t.Fatalf("expected bench_offline with invalid ServerBin to return isError=true, got: %s", errTxt)
+	}
+	if !strings.HasPrefix(errTxt, "offline benchmark error:") {
+		t.Fatalf("expected error prefix %q, got: %q", "offline benchmark error:", errTxt)
+	}
+
+	// 2. Valid ServerBin: default Markdown output and case-insensitive JSON output.
+	bin := testServerBinary(t)
+	srv := NewMCPBenchServer(bin, "")
+	defer srv.Close()
+
+	mdTxt, mdErr := callBenchTool(t, srv, "bench_offline", map[string]any{})
+	if mdErr {
+		t.Fatalf("bench_offline (default markdown) failed: %s", mdTxt)
+	}
+	for _, snippet := range []string{
+		"# code-mode-mcp Offline Benchmark Report",
+		"## 1. Tool Accuracy",
+		"## 2. Token Efficiency",
+	} {
+		if !strings.Contains(mdTxt, snippet) {
+			t.Errorf("expected markdown output to contain %q, got:\n%s", snippet, mdTxt)
+		}
+	}
+
+	jsonTxt, jsonErr := callBenchTool(t, srv, "bench_offline", map[string]any{"format": "JSON"})
+	if jsonErr {
+		t.Fatalf("bench_offline (format=JSON) failed: %s", jsonTxt)
+	}
+	var rep OfflineReport
+	if err := json.Unmarshal([]byte(jsonTxt), &rep); err != nil {
+		t.Fatalf("decode OfflineReport JSON: %v\nraw:\n%s", err, jsonTxt)
+	}
+	if rep.GeneratedAt == "" {
+		t.Errorf("expected non-empty GeneratedAt in OfflineReport")
+	}
+	if rep.AccuracyTotal == 0 || rep.AccuracyPassed != rep.AccuracyTotal || len(rep.Accuracy) != rep.AccuracyTotal {
+		t.Errorf("unexpected accuracy summary: passed=%d total=%d len=%d", rep.AccuracyPassed, rep.AccuracyTotal, len(rep.Accuracy))
+	}
+	if len(rep.TokenScenarios) == 0 {
+		t.Errorf("expected non-empty TokenScenarios in OfflineReport")
+	}
+}
