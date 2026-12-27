@@ -5,7 +5,9 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -223,4 +225,27 @@ func TestValidateGitObjectsChildLinux_ELOOPAndENOTDIRFallback(t *testing.T) {
 			t.Fatalf("expected visited=1 for regular file fallback, got %d", visited)
 		}
 	})
+}
+
+func TestScanGitContainmentDirEntriesState_ELOOPFailsClosed(t *testing.T) {
+	outside := t.TempDir()
+	mustWriteFile(t, filepath.Join(outside, "secret.txt"), "secret\n")
+	ws := t.TempDir()
+	link := filepath.Join(ws, "sub")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	visited := 0
+	state := gitContainmentWalkState{visitedEntries: &visited, maxEntries: 10}
+	fp := newGitValidationFingerprint(64)
+	err := scanGitContainmentDirEntriesState(context.Background(), link, "git objects path", &state, fp, func(string, fs.FileMode) error {
+		t.Fatalf("callback must not run for uncontained symlink dir")
+		return nil
+	})
+	if err == nil || (!errors.Is(err, syscall.ELOOP) && !errors.Is(err, syscall.ENOTDIR)) {
+		t.Fatalf("expected ELOOP or ENOTDIR error, got %v", err)
+	}
+	if !fp.overflow {
+		t.Fatalf("expected fingerprint to be marked uncacheable on ELOOP")
+	}
 }

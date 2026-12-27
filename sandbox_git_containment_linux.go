@@ -34,15 +34,6 @@ var gitContainmentGetdentsBufPool = sync.Pool{
 	},
 }
 
-func openDirWithEINTR(dirPath string) (int, error) {
-	for {
-		fd, err := syscall.Open(dirPath, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
-		if err != syscall.EINTR {
-			return fd, err
-		}
-	}
-}
-
 func openDirNoFollowWithEINTR(dirPath string) (int, error) {
 	for {
 		fd, err := syscall.Open(dirPath, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
@@ -141,7 +132,6 @@ func scanGitContainmentDirEntriesState(ctx context.Context, dirPath, label strin
 		}
 	}
 	fd, err := openDirNoFollowWithEINTR(dirPath)
-	followedSymlink := false
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) {
 			if fp != nil {
@@ -149,32 +139,17 @@ func scanGitContainmentDirEntriesState(ctx context.Context, dirPath, label strin
 			}
 			return nil
 		}
-		if errors.Is(err, syscall.ELOOP) {
-			fd, err = openDirWithEINTR(dirPath)
-			if err != nil {
-				if errors.Is(err, syscall.ENOENT) {
-					if fp != nil {
-						fp.recordAbsent(dirPath)
-					}
-					return nil
-				}
-				return fmt.Errorf("failed to read %s directory %q: %w", label, dirPath, err)
-			}
-			followedSymlink = true
-		} else {
-			return fmt.Errorf("failed to read %s directory %q: %w", label, dirPath, err)
+		if (errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR)) && fp != nil {
+			fp.markUncacheable()
 		}
+		return fmt.Errorf("failed to read %s directory %q: %w", label, dirPath, err)
 	}
 	defer func() { _ = syscall.Close(fd) }()
 
 	if fp != nil && !fp.overflow && !fp.hasSeen(dirPath) {
-		if followedSymlink {
-			fp.recordLstat(dirPath)
-		} else {
-			var st syscall.Stat_t
-			if serr := fstatWithEINTR(fd, &st); serr == nil {
-				fp.recordDirStat(dirPath, &st)
-			}
+		var st syscall.Stat_t
+		if serr := fstatWithEINTR(fd, &st); serr == nil {
+			fp.recordDirStat(dirPath, &st)
 		}
 	}
 

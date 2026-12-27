@@ -507,7 +507,7 @@ func (c *cachedZipArchive) entryDataOffset(fileIdx int, f *zip.File) (int64, err
 		return -1, io.ErrUnexpectedEOF
 	}
 	c.ensureDataOffsets()
-	if fileIdx < 0 || fileIdx >= len(c.dataOffsets) {
+	if fileIdx < 0 || fileIdx >= len(c.dataOffsets) || c.reader == nil || fileIdx >= len(c.reader.File) || c.reader.File[fileIdx] != f {
 		return f.DataOffset()
 	}
 	if off := c.dataOffsets[fileIdx].Load(); off >= 0 {

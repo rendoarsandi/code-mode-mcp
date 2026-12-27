@@ -202,6 +202,9 @@ func grepZipArchiveWithCache(
 		return []zipGrepHit{}, entryCapTruncated, trailingHeaderSkipped, 0, nil
 	}
 
+	if za != nil && za.reader != zr {
+		za = nil
+	}
 	if za != nil {
 		za.ensureDataOffsets()
 	}
@@ -429,7 +432,6 @@ func readZipFileDirectForGrepInto(r io.ReaderAt, dataOffset, compSize int64, f *
 		if resetErr := d.fr.(flate.Resetter).Reset(d.br, nil); resetErr != nil {
 			d.sr.r = nil
 			d.br.Reset(nil)
-			zipGrepDeflateReaderPool.Put(d)
 			return buf, 0, false, false, resetErr
 		}
 		defer func() {
@@ -452,7 +454,13 @@ func readZipFileDirectForGrepInto(r io.ReaderAt, dataOffset, compSize int64, f *
 		return data, bytesRead, isBinary, exceeded, err
 	}
 
-	if uint64(len(data)) != f.UncompressedSize64 || crc32.ChecksumIEEE(data) != f.CRC32 {
+	if uint64(len(data)) > f.UncompressedSize64 {
+		return data, bytesRead, false, false, zip.ErrFormat
+	}
+	if uint64(len(data)) < f.UncompressedSize64 {
+		return data, bytesRead, false, false, io.ErrUnexpectedEOF
+	}
+	if (f.Flags&0x8 != 0 || f.CRC32 != 0) && crc32.ChecksumIEEE(data) != f.CRC32 {
 		return data, bytesRead, false, false, zip.ErrChecksum
 	}
 	if f.Flags&0x8 != 0 {

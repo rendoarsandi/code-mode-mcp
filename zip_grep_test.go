@@ -1077,6 +1077,21 @@ func TestReadZipFileForGrepIntoCachedParity(t *testing.T) {
 		t.Fatalf("write corrupt_deflate: %v", err)
 	}
 
+	// 9b. Valid Store entry with Flags&0x8 == 0 and CRC32 == 0 (stdlib skips header CRC check).
+	zeroCRCPlain := []byte("zero crc NEEDLE payload\n")
+	if w, err := zw.CreateRaw(&zip.FileHeader{
+		Name:               "zero_crc_nodd.txt",
+		Method:             zip.Store,
+		Flags:              0,
+		CRC32:              0,
+		CompressedSize64:   uint64(len(zeroCRCPlain)),
+		UncompressedSize64: uint64(len(zeroCRCPlain)),
+	}); err != nil {
+		t.Fatalf("CreateRaw zero_crc_nodd: %v", err)
+	} else if _, err := w.Write(zeroCRCPlain); err != nil {
+		t.Fatalf("write zero_crc_nodd: %v", err)
+	}
+
 	// 10. Data-descriptor entry whose trailing data descriptor CRC will be corrupted on disk.
 	if w, err := zw.CreateHeader(&zip.FileHeader{
 		Name:   "corrupt_dd.txt",
@@ -1141,6 +1156,7 @@ func TestReadZipFileForGrepIntoCachedParity(t *testing.T) {
 		{name: "store_dd.txt", maxBytes: defaultZipMaxReadBytes, stopOnNul: true},
 		{name: "deflate_nodd.txt", maxBytes: defaultZipMaxReadBytes, stopOnNul: true},
 		{name: "deflate_dd.txt", maxBytes: defaultZipMaxReadBytes, stopOnNul: true},
+		{name: "zero_crc_nodd.txt", maxBytes: defaultZipMaxReadBytes, stopOnNul: true},
 		{name: "empty_store.txt", maxBytes: defaultZipMaxReadBytes, stopOnNul: true},
 		{name: "empty_deflate.txt", maxBytes: defaultZipMaxReadBytes, stopOnNul: true},
 		{name: "early_bin.dat", maxBytes: defaultZipMaxReadBytes, stopOnNul: true, wantBinary: true},
