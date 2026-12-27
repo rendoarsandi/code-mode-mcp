@@ -795,6 +795,9 @@ func renderInlineResult(v any) string {
 	if items, ok := extractMultilineSliceItems(v); ok {
 		return renderMultilineSliceFull(items)
 	}
+	if ss, ok := extractSearchSlice(v); ok {
+		return renderSearchSliceFull(ss)
+	}
 	return marshalCompactNoEscape(v)
 }
 
@@ -1001,6 +1004,8 @@ func renderExecInlineResultBudgeted(res ExecResult, stdoutBlockLen, tailReserved
 		var okCompact bool
 		if items, isML := extractMultilineSliceItems(res.Result); isML {
 			compacted, shownItems, okCompact = compactMultilineSliceForBudget(items, compactBudget)
+		} else if ss, isSearch := extractSearchSlice(res.Result); isSearch {
+			compacted, shownItems, okCompact = compactSearchSliceForBudget(ss, compactBudget)
 		} else {
 			compacted, shownItems, okCompact = compactTopLevelJSONSliceForBudget(rv, compactBudget)
 		}

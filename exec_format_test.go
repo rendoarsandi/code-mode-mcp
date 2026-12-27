@@ -2231,9 +2231,9 @@ func TestExecFormatTypedSlicesAndNonMultilinePreservation(t *testing.T) {
 		t.Fatalf("expected custom map metadata preserved in header, got:\n%s", mapOut)
 	}
 
-	// Non-multiline slices and <120B multiline slices must remain valid compact JSON.
+	// Generic non-multiline slices and <120B multiline slices must remain valid compact JSON.
 	nonMLCases := []any{
-		[]map[string]any{{"file": "a.go", "line": 10, "text": "single line hit"}},
+		[]map[string]any{{"id": 1, "label": "single line hit"}},
 		[]readManyResult{{Path: "tiny.go", Exists: true, Text: "a\nb\n"}},
 		[]string{"a.go", "b.go", "c.go"},
 		[]int{1, 2, 3, 4},
@@ -2320,29 +2320,27 @@ func TestExecFormatOversizedMultilineSliceCompactionAndCaching(t *testing.T) {
 
 func TestExecFormatOversizedNonMultilineSliceCompactionAndCaching(t *testing.T) {
 	dir := t.TempDir()
-	var sb strings.Builder
-	sb.WriteString("package demo\n")
-	for i := range 220 {
-		fmt.Fprintf(&sb, "const TargetMatch_%03d = \"some_long_identifier_value_%03d_for_grep_overflow\"\n", i, i)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "many_hits.go"), []byte(sb.String()), 0o644); err != nil {
-		t.Fatal(err)
-	}
 
 	res := runCodeExec(ExecRequest{
 		ReadOnly: true,
 		Cwd:      dir,
-		Code:     `fs.grep("TargetMatch_", "*.go", { maxHits: 250 })`,
+		Code: `
+			var out = [];
+			for (var i = 0; i < 220; i++) {
+				out.push({ id: i + 1, label: "item_" + i, payload: "some_long_identifier_value_" + i + "_for_json_slice_overflow" });
+			}
+			out
+		`,
 	})
 	if res.Error != "" {
-		t.Fatalf("fs.grep failed: %s", res.Error)
+		t.Fatalf("generic slice script failed: %s", res.Error)
 	}
 	if res.resultOutputId == "" {
-		t.Fatalf("expected oversized fs.grep slice to cache full JSON in resultOutputId")
+		t.Fatalf("expected oversized generic slice to cache full JSON in resultOutputId")
 	}
 	formatted := formatExecResult(res)
 	if len(formatted) > maxOutByteLimit {
-		t.Fatalf("compacted fs.grep output exceeded %d bytes: got %d", maxOutByteLimit, len(formatted))
+		t.Fatalf("compacted generic slice output exceeded %d bytes: got %d", maxOutByteLimit, len(formatted))
 	}
 	if !strings.Contains(formatted, "items shown)") || !strings.Contains(formatted, "outputOffset: 0") {
 		t.Fatalf("expected slice compaction footer with items shown and outputOffset: 0, tail:\n%s", formatted[max(0, len(formatted)-300):])
@@ -2351,7 +2349,7 @@ func TestExecFormatOversizedNonMultilineSliceCompactionAndCaching(t *testing.T) 
 	jsonBody := strings.TrimPrefix(firstLine, "=> ")
 	var parsed []any
 	if err := json.Unmarshal([]byte(jsonBody), &parsed); err != nil {
-		t.Fatalf("compacted top-level fs.grep slice must be valid JSON array: %v\n%s", err, jsonBody[:min(300, len(jsonBody))])
+		t.Fatalf("compacted top-level generic slice must be valid JSON array: %v\n%s", err, jsonBody[:min(300, len(jsonBody))])
 	}
 	if len(parsed) < 3 {
 		t.Fatalf("expected head + omitted marker + tail items, got len=%d", len(parsed))
@@ -2367,15 +2365,103 @@ func TestExecFormatOversizedNonMultilineSliceCompactionAndCaching(t *testing.T) 
 		t.Fatalf("expected '... (+N more items)' marker in compacted JSON slice, got: %#v", parsed)
 	}
 	// Head and tail items must both be present.
-	firstHit, _ := parsed[0].(map[string]any)
-	lastHit, _ := parsed[len(parsed)-1].(map[string]any)
-	if firstHit["line"] != float64(2) || lastHit["line"] != float64(221) {
-		t.Fatalf("expected head line=2 and tail line=221, got head=%v tail=%v", firstHit["line"], lastHit["line"])
+	firstItem, _ := parsed[0].(map[string]any)
+	lastItem, _ := parsed[len(parsed)-1].(map[string]any)
+	if firstItem["id"] != float64(1) || lastItem["id"] != float64(220) {
+		t.Fatalf("expected head id=1 and tail id=220, got head=%v tail=%v", firstItem["id"], lastItem["id"])
 	}
 	// Full JSON must be cached under outputId.
 	cached, ok := globalOutputCache.get(res.resultOutputId, res.SessionId, dir)
 	if !ok || cached != marshalCompactNoEscape(res.Result) {
 		t.Fatalf("expected full compact JSON in cache, ok=%v len=%d", ok, len(cached))
+	}
+}
+
+func TestExecFormatOversizedSearchSliceCompactionAndCaching(t *testing.T) {
+	dir := t.TempDir()
+	var sb strings.Builder
+	sb.WriteString("package demo\n")
+	for i := range 260 {
+		fmt.Fprintf(&sb, "const TargetMatch_%03d = \"some_long_identifier_value_%03d_for_grep_overflow\"\n", i, i)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "many_hits.go"), []byte(sb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code:     `fs.grep("TargetMatch_", "*.go", { maxHits: 260 })`,
+	})
+	if res.Error != "" {
+		t.Fatalf("fs.grep failed: %s", res.Error)
+	}
+	if res.resultOutputId == "" {
+		t.Fatalf("expected oversized fs.grep slice to cache full plain text in resultOutputId")
+	}
+	formatted := formatExecResult(res)
+	if len(formatted) > maxOutByteLimit {
+		t.Fatalf("compacted fs.grep output exceeded %d bytes: got %d", maxOutByteLimit, len(formatted))
+	}
+	for _, want := range []string{"=> many_hits.go:\n2: const TargetMatch_000", "... (+", " more items)\nmany_hits.go:\n", "261: const TargetMatch_259", "items shown)", "outputOffset: 0"} {
+		if !strings.Contains(formatted, want) {
+			t.Fatalf("expected %q in compacted fs.grep plain-text output, got:\nhead:\n%s\ntail:\n%s",
+				want, formatted[:min(400, len(formatted))], formatted[max(0, len(formatted)-400):])
+		}
+	}
+	cached, ok := globalOutputCache.get(res.resultOutputId, res.SessionId, dir)
+	if !ok || cached != renderInlineResult(res.Result) {
+		t.Fatalf("expected full plain-text rendering in cache, ok=%v len=%d", ok, len(cached))
+	}
+	if !strings.HasPrefix(cached, "many_hits.go:\n2: ") || !strings.Contains(cached, "261: const TargetMatch_259") {
+		t.Fatalf("expected full cached plain-text output to contain first and last hits")
+	}
+
+	// Also verify oversized fs.symbols, fs.grepMany, and fs.callers compact within budget.
+	syms := make([]map[string]any, 260)
+	for i := range syms {
+		syms[i] = map[string]any{
+			"name":      fmt.Sprintf("HandleOperation_%03d", i),
+			"kind":      "func",
+			"line":      i*10 + 1,
+			"endLine":   i*10 + 8,
+			"signature": fmt.Sprintf("func HandleOperation_%03d(ctx context.Context, req *Request) error", i),
+		}
+	}
+	resSyms := ExecResult{Result: syms, DurationMs: 3, maxOut: defaultMaxOutByte, resolvedCwd: dir}
+	cacheTruncatedInlineResult(&resSyms, "sess-syms", dir)
+	fmtSyms := formatExecResult(resSyms)
+	if len(fmtSyms) > maxOutByteLimit {
+		t.Fatalf("compacted fs.symbols exceeded %d bytes: got %d", maxOutByteLimit, len(fmtSyms))
+	}
+	for _, want := range []string{"func HandleOperation_000 L1-8:", "... (+", " more items)\n", "func HandleOperation_259 L2591-2598:", "items shown)"} {
+		if !strings.Contains(fmtSyms, want) {
+			t.Fatalf("expected %q in compacted fs.symbols output", want)
+		}
+	}
+
+	callers := make([]*callerEntry, 180)
+	for i := range callers {
+		callers[i] = &callerEntry{
+			File:      fmt.Sprintf("pkg/svc_%03d.go", i),
+			Caller:    fmt.Sprintf("RunWorker_%03d", i),
+			Receiver:  "(*Service)",
+			StartLine: 10,
+			EndLine:   40,
+			HitLines:  []int{15, 22},
+			Snippets:  []string{fmt.Sprintf("s.targetCall(%03d, \"long_payload_string_for_compaction\")", i)},
+		}
+	}
+	resCallers := ExecResult{Result: callers, DurationMs: 3, maxOut: defaultMaxOutByte, resolvedCwd: dir}
+	cacheTruncatedInlineResult(&resCallers, "sess-callers", dir)
+	fmtCallers := formatExecResult(resCallers)
+	if len(fmtCallers) > maxOutByteLimit {
+		t.Fatalf("compacted fs.callers exceeded %d bytes: got %d", maxOutByteLimit, len(fmtCallers))
+	}
+	for _, want := range []string{"pkg/svc_000.go:(*Service).RunWorker_000 L10-40 hits=15,22", "... (+", " more items)\n", "pkg/svc_179.go:(*Service).RunWorker_179 L10-40 hits=15,22", "items shown)"} {
+		if !strings.Contains(fmtCallers, want) {
+			t.Fatalf("expected %q in compacted fs.callers output", want)
+		}
 	}
 }
 
@@ -2474,5 +2560,221 @@ func TestExecFormatMultilineSlicePreservesExtraKeysAndZeroFields(t *testing.T) {
 	}
 	if strings.Contains(zeroRendered, "skip=") {
 		t.Fatalf("unexpected omitempty zero field in rendered output:\n%s", zeroRendered)
+	}
+}
+
+func TestExecFormatSearchSlicesPlainTextAndSavings(t *testing.T) {
+	// 1. Typed Go slices for grep, grepMany, callers (includeText=false), findSymbol (includeText=false), and symbols.
+	grepTyped := []grepHit{
+		{File: "a.go", Line: 10, Text: "fmt.Println(x)"},
+		{File: "a.go", Line: 25, Text: "fmt.Println(y)"},
+		{File: "b.go", Line: 4, Text: "fmt.Println(z)"},
+	}
+	wantGrep := "a.go:\n10: fmt.Println(x)\n25: fmt.Println(y)\nb.go:\n4: fmt.Println(z)"
+	if got := renderInlineResult(grepTyped); got != wantGrep {
+		t.Fatalf("[]grepHit mismatch:\ngot:\n%s\nwant:\n%s", got, wantGrep)
+	}
+
+	grepManyTyped := []grepManyResult{
+		{
+			Pattern:           "Println",
+			Name:              "logs",
+			Count:             2,
+			Truncated:         true,
+			SkippedLargeFiles: 3,
+			Hits: []grepManyHit{
+				{File: "a.go", Line: 10, Text: "fmt.Println(x)"},
+				{File: "a.go", Line: 25, Text: "fmt.Println(y)"},
+			},
+		},
+		{
+			Pattern: "Missing",
+			Count:   0,
+			Hits:    []grepManyHit{},
+		},
+	}
+	wantGrepMany := "=== logs (Println) (2 hits, truncated, skippedLargeFiles=3) ===\na.go:\n10: fmt.Println(x)\n25: fmt.Println(y)\n=== Missing (0 hits) ==="
+	if got := renderInlineResult(grepManyTyped); got != wantGrepMany {
+		t.Fatalf("[]grepManyResult mismatch:\ngot:\n%s\nwant:\n%s", got, wantGrepMany)
+	}
+
+	callersTyped := []*callerEntry{
+		{
+			File:      "svc.go",
+			Caller:    "Run",
+			Receiver:  "(*Svc)",
+			StartLine: 10,
+			EndLine:   30,
+			HitLines:  []int{14, 22},
+			Snippets:  []string{"doWork(a)", "doWork(b)"},
+		},
+	}
+	wantCallers := "svc.go:(*Svc).Run L10-30 hits=14,22\n  doWork(a)\n  doWork(b)"
+	if got := renderInlineResult(callersTyped); got != wantCallers {
+		t.Fatalf("[]*callerEntry mismatch:\ngot:\n%s\nwant:\n%s", got, wantCallers)
+	}
+
+	findSymTyped := []symHit{
+		{
+			File:      "svc.go",
+			Name:      "Run",
+			Kind:      "method",
+			Receiver:  "(*Svc)",
+			Signature: "func (s *Svc) Run() error",
+			Line:      10,
+			EndLine:   30,
+		},
+	}
+	wantFindSym := "svc.go:L10-30 method (*Svc).Run: func (s *Svc) Run() error"
+	if got := renderInlineResult(findSymTyped); got != wantFindSym {
+		t.Fatalf("[]symHit mismatch:\ngot:\n%s\nwant:\n%s", got, wantFindSym)
+	}
+
+	// 2. End-to-end JS execution (direct return and .slice()) + byte-size reduction targets against this repo.
+	repoDir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// fs.symbols("exec_format.go") must drop to <= 1700 bytes.
+	resSyms := runCodeExec(ExecRequest{ReadOnly: true, Cwd: repoDir, Code: `fs.symbols("exec_format.go")`})
+	if resSyms.Error != "" {
+		t.Fatalf("fs.symbols failed: %s", resSyms.Error)
+	}
+	symsPlain := renderInlineResult(resSyms.Result)
+	symsJSON := marshalCompactNoEscape(resSyms.Result)
+	if len(symsPlain) > 1700 {
+		t.Fatalf("fs.symbols(\"exec_format.go\") rendered %d bytes (json=%d), want <= 1700", len(symsPlain), len(symsJSON))
+	}
+	if !strings.Contains(symsPlain, "func renderInlineResult ") {
+		t.Fatalf("expected renderInlineResult symbol in plain output:\n%s", symsPlain[:min(400, len(symsPlain))])
+	}
+	// Sliced fs.symbols (exported as []any of map[string]any) must also render as plain text.
+	resSymsSlice := runCodeExec(ExecRequest{ReadOnly: true, Cwd: repoDir, Code: `fs.symbols("exec_format.go").slice(0, 5)`})
+	if resSymsSlice.Error != "" {
+		t.Fatalf("fs.symbols.slice failed: %s", resSymsSlice.Error)
+	}
+	if slicedOut := renderInlineResult(resSymsSlice.Result); strings.HasPrefix(slicedOut, "[") {
+		t.Fatalf("expected sliced fs.symbols to render as plain text, got:\n%s", slicedOut)
+	}
+
+	// fs.grep file-grouped output cuts response bytes by >= 40% on multi-hit files.
+	resGrep := runCodeExec(ExecRequest{ReadOnly: true, Cwd: repoDir, Code: `fs.grep("strings\\.Builder", "exec_format*.go", { maxHits: 50 })`})
+	if resGrep.Error != "" {
+		t.Fatalf("fs.grep failed: %s", resGrep.Error)
+	}
+	grepPlain := renderInlineResult(resGrep.Result)
+	grepJSON := marshalCompactNoEscape(resGrep.Result)
+	grepSavings := float64(len(grepJSON)-len(grepPlain)) / float64(len(grepJSON))
+	if grepSavings < 0.40 {
+		t.Fatalf("expected fs.grep >= 40%% byte savings, got %.1f%% (plain=%d, json=%d)", grepSavings*100, len(grepPlain), len(grepJSON))
+	}
+
+	// fs.grepMany cuts response bytes by >= 25%.
+	resGrepMany := runCodeExec(ExecRequest{ReadOnly: true, Cwd: repoDir, Code: `fs.grepMany(["strings\\.Builder", "marshalCompactNoEscape"], "exec_format*.go", { maxHits: 20 })`})
+	if resGrepMany.Error != "" {
+		t.Fatalf("fs.grepMany failed: %s", resGrepMany.Error)
+	}
+	gmPlain := renderInlineResult(resGrepMany.Result)
+	gmJSON := marshalCompactNoEscape(resGrepMany.Result)
+	gmSavings := float64(len(gmJSON)-len(gmPlain)) / float64(len(gmJSON))
+	if gmSavings < 0.25 {
+		t.Fatalf("expected fs.grepMany >= 25%% byte savings, got %.1f%% (plain=%d, json=%d)", gmSavings*100, len(gmPlain), len(gmJSON))
+	}
+
+	// fs.callers (includeText: false) cuts response bytes by >= 25%.
+	resCallers := runCodeExec(ExecRequest{ReadOnly: true, Cwd: repoDir, Code: `fs.callers("marshalCompactNoEscape", "exec_format*.go")`})
+	if resCallers.Error != "" {
+		t.Fatalf("fs.callers failed: %s", resCallers.Error)
+	}
+	callersPlain := renderInlineResult(resCallers.Result)
+	callersJSON := marshalCompactNoEscape(resCallers.Result)
+	callersSavings := float64(len(callersJSON)-len(callersPlain)) / float64(len(callersJSON))
+	if callersSavings < 0.25 {
+		t.Fatalf("expected fs.callers >= 25%% byte savings, got %.1f%% (plain=%d, json=%d)", callersSavings*100, len(callersPlain), len(callersJSON))
+	}
+
+	// fs.callers with includeText: true still routes through multiline slice renderer.
+	resCallersText := runCodeExec(ExecRequest{ReadOnly: true, Cwd: repoDir, Code: `fs.callers("renderInlineResult", "exec_format.go", { includeText: true })`})
+	if resCallersText.Error != "" {
+		t.Fatalf("fs.callers includeText failed: %s", resCallersText.Error)
+	}
+	if out := renderInlineResult(resCallersText.Result); !strings.HasPrefix(out, "=== exec_format.go:") {
+		t.Fatalf("expected fs.callers includeText:true to route through renderMultilineSliceFull, got:\n%s", out[:min(200, len(out))])
+	}
+
+	// fs.findSymbol (includeText: false) cuts response bytes by >= 25%.
+	resFindSym := runCodeExec(ExecRequest{ReadOnly: true, Cwd: repoDir, Code: `fs.findSymbol("renderInlineResult", "exec_format*.go")`})
+	if resFindSym.Error != "" {
+		t.Fatalf("fs.findSymbol failed: %s", resFindSym.Error)
+	}
+	fsPlain := renderInlineResult(resFindSym.Result)
+	fsJSON := marshalCompactNoEscape(resFindSym.Result)
+	fsSavings := float64(len(fsJSON)-len(fsPlain)) / float64(len(fsJSON))
+	if fsSavings < 0.25 {
+		t.Fatalf("expected fs.findSymbol >= 25%% byte savings, got %.1f%% (plain=%d, json=%d)", fsSavings*100, len(fsPlain), len(fsJSON))
+	}
+
+	// fs.findSymbol with includeText: true still routes through multiline slice renderer.
+	resFindSymText := runCodeExec(ExecRequest{ReadOnly: true, Cwd: repoDir, Code: `fs.findSymbol("renderInlineResult", "exec_format.go", { includeText: true })`})
+	if resFindSymText.Error != "" {
+		t.Fatalf("fs.findSymbol includeText failed: %s", resFindSymText.Error)
+	}
+	if out := renderInlineResult(resFindSymText.Result); !strings.HasPrefix(out, "=== exec_format.go:renderInlineResult ") {
+		t.Fatalf("expected fs.findSymbol includeText:true to route through renderMultilineSliceFull, got:\n%s", out[:min(200, len(out))])
+	}
+}
+
+func TestExecFormatSearchSliceLosslessJSONFallback(t *testing.T) {
+	cases := []struct {
+		name string
+		val  any
+	}{
+		{
+			name: "grep_extra_key",
+			val:  []map[string]any{{"file": "a.go", "line": 10, "text": "hit", "custom": "keep-me"}},
+		},
+		{
+			name: "symbol_extra_key",
+			val:  []map[string]any{{"name": "Foo", "kind": "func", "line": 1, "endLine": 5, "exported": true}},
+		},
+		{
+			name: "grepMany_extra_key",
+			val:  []map[string]any{{"pattern": "foo", "count": 0, "hits": []any{}, "tag": "extra"}},
+		},
+		{
+			name: "caller_extra_key",
+			val:  []map[string]any{{"file": "a.go", "caller": "Run", "startLine": 1, "endLine": 5, "hitLines": []int{2}, "snippets": []string{"x()"}, "score": 99}},
+		},
+		{
+			name: "findSymbol_extra_key",
+			val:  []map[string]any{{"file": "a.go", "name": "Foo", "kind": "func", "line": 1, "endLine": 5, "note": "extra"}},
+		},
+		{
+			name: "non_integer_line_float",
+			val:  []map[string]any{{"file": "a.go", "line": 10.5, "text": "hit"}},
+		},
+		{
+			name: "caller_short_nonempty_text",
+			val:  []*callerEntry{{File: "a.go", Caller: "Run", StartLine: 1, EndLine: 2, HitLines: []int{1}, Snippets: []string{"x()"}, Text: "short text"}},
+		},
+		{
+			name: "findSymbol_short_nonempty_text",
+			val:  []symHit{{File: "a.go", Name: "Foo", Kind: "func", Line: 1, EndLine: 2, Text: "func Foo() {}"}},
+		},
+		{
+			name: "heterogeneous_slice",
+			val:  []any{grepHit{File: "a.go", Line: 1, Text: "ok"}, map[string]any{"other": 1}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := renderInlineResult(tc.val)
+			want := marshalCompactNoEscape(tc.val)
+			if got != want {
+				t.Fatalf("expected lossless JSON fallback:\ngot:  %s\nwant: %s", got, want)
+			}
+		})
 	}
 }

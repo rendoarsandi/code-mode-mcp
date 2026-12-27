@@ -1467,3 +1467,1331 @@ func writeCompactedSliceFooter(b *strings.Builder, outputID string, shown, origL
 	b.WriteString(hintSuffix)
 	b.WriteString("]\n")
 }
+
+type searchSliceKind uint8
+
+const (
+	searchSliceNone searchSliceKind = iota
+	searchSliceSymbols
+	searchSliceGrep
+	searchSliceGrepMany
+	searchSliceCallers
+	searchSliceFindSymbol
+)
+
+type searchSymbolItem struct {
+	Name      string
+	Kind      string
+	Receiver  string
+	Signature string
+	Line      int
+	EndLine   int
+}
+
+type searchSlice struct {
+	kind       searchSliceKind
+	symbols    []searchSymbolItem
+	grep       []grepHit
+	grepMany   []grepManyResult
+	callers    []callerEntry
+	findSymbol []symHit
+}
+
+func extractExactIntFromAny(v any) (int, bool) {
+	switch x := v.(type) {
+	case int:
+		return x, true
+	case int64:
+		return int(x), true
+	case int32:
+		return int(x), true
+	case float64:
+		if float64(int(x)) == x {
+			return int(x), true
+		}
+		return 0, false
+	case float32:
+		if float32(int(x)) == x {
+			return int(x), true
+		}
+		return 0, false
+	default:
+		return 0, false
+	}
+}
+
+func extractExactIntSliceFromAny(v any) ([]int, bool) {
+	switch x := v.(type) {
+	case []int:
+		return x, true
+	case []any:
+		nums := make([]int, len(x))
+		for i, elem := range x {
+			n, ok := extractExactIntFromAny(elem)
+			if !ok {
+				return nil, false
+			}
+			nums[i] = n
+		}
+		return nums, true
+	default:
+		return nil, false
+	}
+}
+
+func extractExactStringSliceFromAny(v any) ([]string, bool) {
+	switch x := v.(type) {
+	case []string:
+		return x, true
+	case []any:
+		strs := make([]string, len(x))
+		for i, elem := range x {
+			s, ok := elem.(string)
+			if !ok {
+				return nil, false
+			}
+			strs[i] = s
+		}
+		return strs, true
+	default:
+		return nil, false
+	}
+}
+
+func extractSymbolMapItem(m map[string]any) (searchSymbolItem, bool) {
+	if m == nil || len(m) < 4 || len(m) > 6 {
+		return searchSymbolItem{}, false
+	}
+	var item searchSymbolItem
+	var hasName, hasKind, hasLine, hasEndLine bool
+	for k, v := range m {
+		switch k {
+		case "name":
+			s, ok := v.(string)
+			if !ok {
+				return searchSymbolItem{}, false
+			}
+			item.Name = s
+			hasName = true
+		case "kind":
+			s, ok := v.(string)
+			if !ok {
+				return searchSymbolItem{}, false
+			}
+			item.Kind = s
+			hasKind = true
+		case "line":
+			n, ok := extractExactIntFromAny(v)
+			if !ok {
+				return searchSymbolItem{}, false
+			}
+			item.Line = n
+			hasLine = true
+		case "endLine":
+			n, ok := extractExactIntFromAny(v)
+			if !ok {
+				return searchSymbolItem{}, false
+			}
+			item.EndLine = n
+			hasEndLine = true
+		case "receiver":
+			s, ok := v.(string)
+			if !ok {
+				return searchSymbolItem{}, false
+			}
+			item.Receiver = s
+		case "signature":
+			s, ok := v.(string)
+			if !ok {
+				return searchSymbolItem{}, false
+			}
+			item.Signature = s
+		default:
+			return searchSymbolItem{}, false
+		}
+	}
+	if !hasName || !hasKind || !hasLine || !hasEndLine {
+		return searchSymbolItem{}, false
+	}
+	return item, true
+}
+
+func extractGrepMapItem(m map[string]any) (grepHit, bool) {
+	if len(m) != 3 {
+		return grepHit{}, false
+	}
+	file, okFile := m["file"].(string)
+	line, okLine := extractExactIntFromAny(m["line"])
+	text, okText := m["text"].(string)
+	if !okFile || !okLine || !okText || strings.ContainsRune(text, '\n') {
+		return grepHit{}, false
+	}
+	return grepHit{File: file, Line: line, Text: text}, true
+}
+
+func extractGrepManyHitsFromAny(v any) ([]grepManyHit, bool) {
+	switch x := v.(type) {
+	case nil:
+		return nil, true
+	case []grepManyHit:
+		for i := range x {
+			if strings.ContainsRune(x[i].Text, '\n') {
+				return nil, false
+			}
+		}
+		return x, true
+	case []grepHit:
+		out := make([]grepManyHit, len(x))
+		for i := range x {
+			if strings.ContainsRune(x[i].Text, '\n') {
+				return nil, false
+			}
+			out[i] = grepManyHit{File: x[i].File, Line: x[i].Line, Text: x[i].Text}
+		}
+		return out, true
+	case []map[string]any:
+		out := make([]grepManyHit, len(x))
+		for i, m := range x {
+			h, ok := extractGrepMapItem(m)
+			if !ok {
+				return nil, false
+			}
+			out[i] = grepManyHit{File: h.File, Line: h.Line, Text: h.Text}
+		}
+		return out, true
+	case []any:
+		out := make([]grepManyHit, len(x))
+		for i, elem := range x {
+			switch h := elem.(type) {
+			case grepManyHit:
+				if strings.ContainsRune(h.Text, '\n') {
+					return nil, false
+				}
+				out[i] = h
+			case *grepManyHit:
+				if h == nil || strings.ContainsRune(h.Text, '\n') {
+					return nil, false
+				}
+				out[i] = *h
+			case grepHit:
+				if strings.ContainsRune(h.Text, '\n') {
+					return nil, false
+				}
+				out[i] = grepManyHit{File: h.File, Line: h.Line, Text: h.Text}
+			case *grepHit:
+				if h == nil || strings.ContainsRune(h.Text, '\n') {
+					return nil, false
+				}
+				out[i] = grepManyHit{File: h.File, Line: h.Line, Text: h.Text}
+			case map[string]any:
+				gh, ok := extractGrepMapItem(h)
+				if !ok {
+					return nil, false
+				}
+				out[i] = grepManyHit{File: gh.File, Line: gh.Line, Text: gh.Text}
+			default:
+				return nil, false
+			}
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+func extractGrepManyMapItem(m map[string]any) (grepManyResult, bool) {
+	if m == nil || len(m) < 3 || len(m) > 6 {
+		return grepManyResult{}, false
+	}
+	var r grepManyResult
+	var hasPattern, hasCount, hasHits bool
+	for k, v := range m {
+		switch k {
+		case "pattern":
+			s, ok := v.(string)
+			if !ok {
+				return grepManyResult{}, false
+			}
+			r.Pattern = s
+			hasPattern = true
+		case "name":
+			s, ok := v.(string)
+			if !ok {
+				return grepManyResult{}, false
+			}
+			r.Name = s
+		case "count":
+			n, ok := extractExactIntFromAny(v)
+			if !ok {
+				return grepManyResult{}, false
+			}
+			r.Count = n
+			hasCount = true
+		case "truncated":
+			b, ok := v.(bool)
+			if !ok {
+				return grepManyResult{}, false
+			}
+			r.Truncated = b
+		case "skippedLargeFiles":
+			n, ok := extractExactIntFromAny(v)
+			if !ok {
+				return grepManyResult{}, false
+			}
+			r.SkippedLargeFiles = n
+		case "hits":
+			hits, ok := extractGrepManyHitsFromAny(v)
+			if !ok {
+				return grepManyResult{}, false
+			}
+			r.Hits = hits
+			hasHits = true
+		default:
+			return grepManyResult{}, false
+		}
+	}
+	if !hasPattern || !hasCount || !hasHits {
+		return grepManyResult{}, false
+	}
+	return r, true
+}
+
+func extractCallerMapItem(m map[string]any) (callerEntry, bool) {
+	if m == nil || len(m) < 6 || len(m) > 8 {
+		return callerEntry{}, false
+	}
+	var c callerEntry
+	var hasFile, hasCaller, hasStart, hasEnd, hasHitLines, hasSnippets bool
+	for k, v := range m {
+		switch k {
+		case "file":
+			s, ok := v.(string)
+			if !ok {
+				return callerEntry{}, false
+			}
+			c.File = s
+			hasFile = true
+		case "caller":
+			s, ok := v.(string)
+			if !ok {
+				return callerEntry{}, false
+			}
+			c.Caller = s
+			hasCaller = true
+		case "receiver":
+			s, ok := v.(string)
+			if !ok {
+				return callerEntry{}, false
+			}
+			c.Receiver = s
+		case "startLine":
+			n, ok := extractExactIntFromAny(v)
+			if !ok {
+				return callerEntry{}, false
+			}
+			c.StartLine = n
+			hasStart = true
+		case "endLine":
+			n, ok := extractExactIntFromAny(v)
+			if !ok {
+				return callerEntry{}, false
+			}
+			c.EndLine = n
+			hasEnd = true
+		case "hitLines":
+			hl, ok := extractExactIntSliceFromAny(v)
+			if !ok {
+				return callerEntry{}, false
+			}
+			c.HitLines = hl
+			hasHitLines = true
+		case "snippets":
+			sn, ok := extractExactStringSliceFromAny(v)
+			if !ok {
+				return callerEntry{}, false
+			}
+			c.Snippets = sn
+			hasSnippets = true
+		case "text":
+			s, ok := v.(string)
+			if !ok || s != "" {
+				return callerEntry{}, false
+			}
+		default:
+			return callerEntry{}, false
+		}
+	}
+	if !hasFile || !hasCaller || !hasStart || !hasEnd || !hasHitLines || !hasSnippets {
+		return callerEntry{}, false
+	}
+	return c, true
+}
+
+func extractFindSymbolMapItem(m map[string]any) (symHit, bool) {
+	if m == nil || len(m) < 5 || len(m) > 9 {
+		return symHit{}, false
+	}
+	var h symHit
+	var hasFile, hasName, hasKind, hasLine, hasEndLine bool
+	for k, v := range m {
+		switch k {
+		case "file":
+			s, ok := v.(string)
+			if !ok {
+				return symHit{}, false
+			}
+			h.File = s
+			hasFile = true
+		case "name":
+			s, ok := v.(string)
+			if !ok {
+				return symHit{}, false
+			}
+			h.Name = s
+			hasName = true
+		case "kind":
+			s, ok := v.(string)
+			if !ok {
+				return symHit{}, false
+			}
+			h.Kind = s
+			hasKind = true
+		case "receiver":
+			s, ok := v.(string)
+			if !ok {
+				return symHit{}, false
+			}
+			h.Receiver = s
+		case "signature":
+			s, ok := v.(string)
+			if !ok {
+				return symHit{}, false
+			}
+			h.Signature = s
+		case "line":
+			n, ok := extractExactIntFromAny(v)
+			if !ok {
+				return symHit{}, false
+			}
+			h.Line = n
+			hasLine = true
+		case "endLine":
+			n, ok := extractExactIntFromAny(v)
+			if !ok {
+				return symHit{}, false
+			}
+			h.EndLine = n
+			hasEndLine = true
+		case "truncated":
+			b, ok := v.(bool)
+			if !ok {
+				return symHit{}, false
+			}
+			h.Truncated = b
+		case "text":
+			s, ok := v.(string)
+			if !ok || s != "" {
+				return symHit{}, false
+			}
+		default:
+			return symHit{}, false
+		}
+	}
+	if !hasFile || !hasName || !hasKind || !hasLine || !hasEndLine {
+		return symHit{}, false
+	}
+	return h, true
+}
+
+func detectMapSearchSliceKind(m map[string]any) searchSliceKind {
+	if m == nil {
+		return searchSliceNone
+	}
+	if _, ok := m["pattern"]; ok {
+		return searchSliceGrepMany
+	}
+	if _, ok := m["caller"]; ok {
+		return searchSliceCallers
+	}
+	if _, ok := m["file"]; ok {
+		if _, hasKind := m["kind"]; hasKind {
+			return searchSliceFindSymbol
+		}
+		if _, hasText := m["text"]; hasText {
+			return searchSliceGrep
+		}
+		return searchSliceNone
+	}
+	if _, hasKind := m["kind"]; hasKind {
+		return searchSliceSymbols
+	}
+	return searchSliceNone
+}
+
+func extractSearchSliceFromMaps(maps []map[string]any) (searchSlice, bool) {
+	if len(maps) == 0 {
+		return searchSlice{}, false
+	}
+	switch detectMapSearchSliceKind(maps[0]) {
+	case searchSliceSymbols:
+		out := make([]searchSymbolItem, len(maps))
+		for i, m := range maps {
+			item, ok := extractSymbolMapItem(m)
+			if !ok {
+				return searchSlice{}, false
+			}
+			out[i] = item
+		}
+		return searchSlice{kind: searchSliceSymbols, symbols: out}, true
+	case searchSliceGrep:
+		out := make([]grepHit, len(maps))
+		for i, m := range maps {
+			item, ok := extractGrepMapItem(m)
+			if !ok {
+				return searchSlice{}, false
+			}
+			out[i] = item
+		}
+		return searchSlice{kind: searchSliceGrep, grep: out}, true
+	case searchSliceGrepMany:
+		out := make([]grepManyResult, len(maps))
+		for i, m := range maps {
+			item, ok := extractGrepManyMapItem(m)
+			if !ok {
+				return searchSlice{}, false
+			}
+			out[i] = item
+		}
+		return searchSlice{kind: searchSliceGrepMany, grepMany: out}, true
+	case searchSliceCallers:
+		out := make([]callerEntry, len(maps))
+		for i, m := range maps {
+			item, ok := extractCallerMapItem(m)
+			if !ok {
+				return searchSlice{}, false
+			}
+			out[i] = item
+		}
+		return searchSlice{kind: searchSliceCallers, callers: out}, true
+	case searchSliceFindSymbol:
+		out := make([]symHit, len(maps))
+		for i, m := range maps {
+			item, ok := extractFindSymbolMapItem(m)
+			if !ok {
+				return searchSlice{}, false
+			}
+			out[i] = item
+		}
+		return searchSlice{kind: searchSliceFindSymbol, findSymbol: out}, true
+	default:
+		return searchSlice{}, false
+	}
+}
+
+func extractSearchSlice(v any) (searchSlice, bool) {
+	if v == nil {
+		return searchSlice{}, false
+	}
+	switch s := v.(type) {
+	case []grepHit:
+		if len(s) == 0 {
+			return searchSlice{}, false
+		}
+		for i := range s {
+			if strings.ContainsRune(s[i].Text, '\n') {
+				return searchSlice{}, false
+			}
+		}
+		return searchSlice{kind: searchSliceGrep, grep: s}, true
+	case []*grepHit:
+		if len(s) == 0 {
+			return searchSlice{}, false
+		}
+		out := make([]grepHit, len(s))
+		for i, h := range s {
+			if h == nil || strings.ContainsRune(h.Text, '\n') {
+				return searchSlice{}, false
+			}
+			out[i] = *h
+		}
+		return searchSlice{kind: searchSliceGrep, grep: out}, true
+	case []grepManyResult:
+		if len(s) == 0 {
+			return searchSlice{}, false
+		}
+		for i := range s {
+			for j := range s[i].Hits {
+				if strings.ContainsRune(s[i].Hits[j].Text, '\n') {
+					return searchSlice{}, false
+				}
+			}
+		}
+		return searchSlice{kind: searchSliceGrepMany, grepMany: s}, true
+	case []*grepManyResult:
+		if len(s) == 0 {
+			return searchSlice{}, false
+		}
+		out := make([]grepManyResult, len(s))
+		for i, r := range s {
+			if r == nil {
+				return searchSlice{}, false
+			}
+			for j := range r.Hits {
+				if strings.ContainsRune(r.Hits[j].Text, '\n') {
+					return searchSlice{}, false
+				}
+			}
+			out[i] = *r
+		}
+		return searchSlice{kind: searchSliceGrepMany, grepMany: out}, true
+	case []*callerEntry:
+		if len(s) == 0 {
+			return searchSlice{}, false
+		}
+		out := make([]callerEntry, len(s))
+		for i, c := range s {
+			if c == nil || c.Text != "" {
+				return searchSlice{}, false
+			}
+			out[i] = *c
+		}
+		return searchSlice{kind: searchSliceCallers, callers: out}, true
+	case []callerEntry:
+		if len(s) == 0 {
+			return searchSlice{}, false
+		}
+		for i := range s {
+			if s[i].Text != "" {
+				return searchSlice{}, false
+			}
+		}
+		return searchSlice{kind: searchSliceCallers, callers: s}, true
+	case []symHit:
+		if len(s) == 0 {
+			return searchSlice{}, false
+		}
+		for i := range s {
+			if s[i].Text != "" {
+				return searchSlice{}, false
+			}
+		}
+		return searchSlice{kind: searchSliceFindSymbol, findSymbol: s}, true
+	case []*symHit:
+		if len(s) == 0 {
+			return searchSlice{}, false
+		}
+		out := make([]symHit, len(s))
+		for i, h := range s {
+			if h == nil || h.Text != "" {
+				return searchSlice{}, false
+			}
+			out[i] = *h
+		}
+		return searchSlice{kind: searchSliceFindSymbol, findSymbol: out}, true
+	case []map[string]any:
+		return extractSearchSliceFromMaps(s)
+	case []any:
+		if len(s) == 0 {
+			return searchSlice{}, false
+		}
+		switch first := s[0].(type) {
+		case grepHit, *grepHit:
+			out := make([]grepHit, len(s))
+			for i, elem := range s {
+				switch h := elem.(type) {
+				case grepHit:
+					if strings.ContainsRune(h.Text, '\n') {
+						return searchSlice{}, false
+					}
+					out[i] = h
+				case *grepHit:
+					if h == nil || strings.ContainsRune(h.Text, '\n') {
+						return searchSlice{}, false
+					}
+					out[i] = *h
+				case map[string]any:
+					gh, ok := extractGrepMapItem(h)
+					if !ok {
+						return searchSlice{}, false
+					}
+					out[i] = gh
+				default:
+					return searchSlice{}, false
+				}
+			}
+			return searchSlice{kind: searchSliceGrep, grep: out}, true
+		case grepManyResult, *grepManyResult:
+			out := make([]grepManyResult, len(s))
+			for i, elem := range s {
+				switch r := elem.(type) {
+				case grepManyResult:
+					for j := range r.Hits {
+						if strings.ContainsRune(r.Hits[j].Text, '\n') {
+							return searchSlice{}, false
+						}
+					}
+					out[i] = r
+				case *grepManyResult:
+					if r == nil {
+						return searchSlice{}, false
+					}
+					for j := range r.Hits {
+						if strings.ContainsRune(r.Hits[j].Text, '\n') {
+							return searchSlice{}, false
+						}
+					}
+					out[i] = *r
+				case map[string]any:
+					gm, ok := extractGrepManyMapItem(r)
+					if !ok {
+						return searchSlice{}, false
+					}
+					out[i] = gm
+				default:
+					return searchSlice{}, false
+				}
+			}
+			return searchSlice{kind: searchSliceGrepMany, grepMany: out}, true
+		case *callerEntry, callerEntry:
+			out := make([]callerEntry, len(s))
+			for i, elem := range s {
+				switch c := elem.(type) {
+				case *callerEntry:
+					if c == nil || c.Text != "" {
+						return searchSlice{}, false
+					}
+					out[i] = *c
+				case callerEntry:
+					if c.Text != "" {
+						return searchSlice{}, false
+					}
+					out[i] = c
+				case map[string]any:
+					ce, ok := extractCallerMapItem(c)
+					if !ok {
+						return searchSlice{}, false
+					}
+					out[i] = ce
+				default:
+					return searchSlice{}, false
+				}
+			}
+			return searchSlice{kind: searchSliceCallers, callers: out}, true
+		case symHit, *symHit:
+			out := make([]symHit, len(s))
+			for i, elem := range s {
+				switch h := elem.(type) {
+				case symHit:
+					if h.Text != "" {
+						return searchSlice{}, false
+					}
+					out[i] = h
+				case *symHit:
+					if h == nil || h.Text != "" {
+						return searchSlice{}, false
+					}
+					out[i] = *h
+				case map[string]any:
+					sh, ok := extractFindSymbolMapItem(h)
+					if !ok {
+						return searchSlice{}, false
+					}
+					out[i] = sh
+				default:
+					return searchSlice{}, false
+				}
+			}
+			return searchSlice{kind: searchSliceFindSymbol, findSymbol: out}, true
+		case map[string]any:
+			switch detectMapSearchSliceKind(first) {
+			case searchSliceSymbols:
+				out := make([]searchSymbolItem, len(s))
+				for i, elem := range s {
+					m, ok := elem.(map[string]any)
+					if !ok {
+						return searchSlice{}, false
+					}
+					item, ok := extractSymbolMapItem(m)
+					if !ok {
+						return searchSlice{}, false
+					}
+					out[i] = item
+				}
+				return searchSlice{kind: searchSliceSymbols, symbols: out}, true
+			case searchSliceGrep:
+				out := make([]grepHit, len(s))
+				for i, elem := range s {
+					switch h := elem.(type) {
+					case map[string]any:
+						gh, ok := extractGrepMapItem(h)
+						if !ok {
+							return searchSlice{}, false
+						}
+						out[i] = gh
+					case grepHit:
+						if strings.ContainsRune(h.Text, '\n') {
+							return searchSlice{}, false
+						}
+						out[i] = h
+					case *grepHit:
+						if h == nil || strings.ContainsRune(h.Text, '\n') {
+							return searchSlice{}, false
+						}
+						out[i] = *h
+					default:
+						return searchSlice{}, false
+					}
+				}
+				return searchSlice{kind: searchSliceGrep, grep: out}, true
+			case searchSliceGrepMany:
+				out := make([]grepManyResult, len(s))
+				for i, elem := range s {
+					switch r := elem.(type) {
+					case map[string]any:
+						gm, ok := extractGrepManyMapItem(r)
+						if !ok {
+							return searchSlice{}, false
+						}
+						out[i] = gm
+					case grepManyResult:
+						for j := range r.Hits {
+							if strings.ContainsRune(r.Hits[j].Text, '\n') {
+								return searchSlice{}, false
+							}
+						}
+						out[i] = r
+					case *grepManyResult:
+						if r == nil {
+							return searchSlice{}, false
+						}
+						for j := range r.Hits {
+							if strings.ContainsRune(r.Hits[j].Text, '\n') {
+								return searchSlice{}, false
+							}
+						}
+						out[i] = *r
+					default:
+						return searchSlice{}, false
+					}
+				}
+				return searchSlice{kind: searchSliceGrepMany, grepMany: out}, true
+			case searchSliceCallers:
+				out := make([]callerEntry, len(s))
+				for i, elem := range s {
+					switch c := elem.(type) {
+					case map[string]any:
+						ce, ok := extractCallerMapItem(c)
+						if !ok {
+							return searchSlice{}, false
+						}
+						out[i] = ce
+					case *callerEntry:
+						if c == nil || c.Text != "" {
+							return searchSlice{}, false
+						}
+						out[i] = *c
+					case callerEntry:
+						if c.Text != "" {
+							return searchSlice{}, false
+						}
+						out[i] = c
+					default:
+						return searchSlice{}, false
+					}
+				}
+				return searchSlice{kind: searchSliceCallers, callers: out}, true
+			case searchSliceFindSymbol:
+				out := make([]symHit, len(s))
+				for i, elem := range s {
+					switch h := elem.(type) {
+					case map[string]any:
+						sh, ok := extractFindSymbolMapItem(h)
+						if !ok {
+							return searchSlice{}, false
+						}
+						out[i] = sh
+					case symHit:
+						if h.Text != "" {
+							return searchSlice{}, false
+						}
+						out[i] = h
+					case *symHit:
+						if h == nil || h.Text != "" {
+							return searchSlice{}, false
+						}
+						out[i] = *h
+					default:
+						return searchSlice{}, false
+					}
+				}
+				return searchSlice{kind: searchSliceFindSymbol, findSymbol: out}, true
+			default:
+				return searchSlice{}, false
+			}
+		default:
+			return searchSlice{}, false
+		}
+	default:
+		return searchSlice{}, false
+	}
+}
+
+func writeSearchLineRange(b *strings.Builder, start, end int) bool {
+	if start > 0 && end > 0 && end != start {
+		b.WriteByte('L')
+		appendInt(b, int64(start))
+		b.WriteByte('-')
+		appendInt(b, int64(end))
+		return true
+	}
+	if start > 0 {
+		b.WriteByte('L')
+		appendInt(b, int64(start))
+		return true
+	}
+	if end > 0 {
+		b.WriteByte('L')
+		appendInt(b, int64(end))
+		return true
+	}
+	return false
+}
+
+func writeSearchSymName(b *strings.Builder, receiver, name string) {
+	if receiver != "" {
+		if name == "" {
+			b.WriteString(receiver)
+			return
+		}
+		if !strings.Contains(name, receiver) {
+			b.WriteString(receiver)
+			b.WriteByte('.')
+		}
+	}
+	b.WriteString(name)
+}
+
+func writeSearchSymbolItem(b *strings.Builder, sym searchSymbolItem) {
+	b.WriteString(sym.Kind)
+	b.WriteByte(' ')
+	writeSearchSymName(b, sym.Receiver, sym.Name)
+	if sym.Line > 0 || sym.EndLine > 0 {
+		b.WriteByte(' ')
+		writeSearchLineRange(b, sym.Line, sym.EndLine)
+	}
+	if sym.Signature != "" {
+		b.WriteString(": ")
+		b.WriteString(sym.Signature)
+	}
+}
+
+func writeGrepHitsGrouped(b *strings.Builder, hits []grepHit) {
+	lastFile := ""
+	hasLast := false
+	for _, h := range hits {
+		if !hasLast || h.File != lastFile {
+			if hasLast {
+				b.WriteByte('\n')
+			}
+			b.WriteString(h.File)
+			b.WriteString(":\n")
+			lastFile = h.File
+			hasLast = true
+		} else {
+			b.WriteByte('\n')
+		}
+		appendInt(b, int64(h.Line))
+		b.WriteString(": ")
+		b.WriteString(h.Text)
+	}
+}
+
+func writeGrepManyHitsGrouped(b *strings.Builder, hits []grepManyHit) {
+	lastFile := ""
+	hasLast := false
+	for _, h := range hits {
+		if !hasLast || h.File != lastFile {
+			if hasLast {
+				b.WriteByte('\n')
+			}
+			b.WriteString(h.File)
+			b.WriteString(":\n")
+			lastFile = h.File
+			hasLast = true
+		} else {
+			b.WriteByte('\n')
+		}
+		appendInt(b, int64(h.Line))
+		b.WriteString(": ")
+		b.WriteString(h.Text)
+	}
+}
+
+func writeGrepManyItem(b *strings.Builder, r grepManyResult) {
+	b.WriteString("=== ")
+	if r.Name != "" {
+		b.WriteString(r.Name)
+		b.WriteString(" (")
+		b.WriteString(r.Pattern)
+		b.WriteByte(')')
+	} else {
+		b.WriteString(r.Pattern)
+	}
+	b.WriteString(" (")
+	appendInt(b, int64(r.Count))
+	if r.Count == 1 {
+		b.WriteString(" hit")
+	} else {
+		b.WriteString(" hits")
+	}
+	if r.Truncated {
+		b.WriteString(", truncated")
+	}
+	if r.SkippedLargeFiles > 0 {
+		b.WriteString(", skippedLargeFiles=")
+		appendInt(b, int64(r.SkippedLargeFiles))
+	}
+	b.WriteString(") ===")
+	if len(r.Hits) > 0 {
+		b.WriteByte('\n')
+		writeGrepManyHitsGrouped(b, r.Hits)
+	}
+}
+
+func writeCallerItem(b *strings.Builder, c callerEntry, idx int) {
+	b.WriteString(formatFileSymbolLabel(c.File, c.Receiver, c.Caller, idx))
+	if c.StartLine > 0 && c.EndLine > 0 {
+		b.WriteString(" L")
+		appendInt(b, int64(c.StartLine))
+		b.WriteByte('-')
+		appendInt(b, int64(c.EndLine))
+	}
+	if len(c.HitLines) > 0 {
+		b.WriteString(" hits=")
+		b.WriteString(formatCompactIntList(c.HitLines))
+	}
+	for _, sn := range c.Snippets {
+		b.WriteString("\n  ")
+		b.WriteString(sn)
+	}
+}
+
+func writeFindSymbolItem(b *strings.Builder, h symHit) {
+	b.WriteString(h.File)
+	if h.Line > 0 || h.EndLine > 0 {
+		b.WriteByte(':')
+		writeSearchLineRange(b, h.Line, h.EndLine)
+	}
+	b.WriteByte(' ')
+	b.WriteString(h.Kind)
+	b.WriteByte(' ')
+	writeSearchSymName(b, h.Receiver, h.Name)
+	if h.Truncated {
+		b.WriteString(" [truncated]")
+	}
+	if h.Signature != "" {
+		b.WriteString(": ")
+		b.WriteString(h.Signature)
+	}
+}
+
+func renderSearchSliceFull(s searchSlice) string {
+	var b strings.Builder
+	switch s.kind {
+	case searchSliceSymbols:
+		b.Grow(len(s.symbols) * 48)
+		for i, sym := range s.symbols {
+			if i > 0 {
+				b.WriteByte('\n')
+			}
+			writeSearchSymbolItem(&b, sym)
+		}
+	case searchSliceGrep:
+		b.Grow(len(s.grep) * 48)
+		writeGrepHitsGrouped(&b, s.grep)
+	case searchSliceGrepMany:
+		b.Grow(len(s.grepMany) * 96)
+		for i, r := range s.grepMany {
+			if i > 0 {
+				b.WriteByte('\n')
+			}
+			writeGrepManyItem(&b, r)
+		}
+	case searchSliceCallers:
+		b.Grow(len(s.callers) * 96)
+		for i, c := range s.callers {
+			if i > 0 {
+				b.WriteByte('\n')
+			}
+			writeCallerItem(&b, c, i)
+		}
+	case searchSliceFindSymbol:
+		b.Grow(len(s.findSymbol) * 64)
+		for i, h := range s.findSymbol {
+			if i > 0 {
+				b.WriteByte('\n')
+			}
+			writeFindSymbolItem(&b, h)
+		}
+	}
+	return b.String()
+}
+
+func compactGrepSliceForBudget(hits []grepHit, budget int) (string, int, bool) {
+	n := len(hits)
+	if n == 0 || budget < 32 {
+		return "", 0, false
+	}
+	if n == 1 {
+		var b strings.Builder
+		writeGrepHitsGrouped(&b, hits)
+		out := b.String()
+		if len(out) <= budget {
+			return out, 1, true
+		}
+		trimmed := trimPlainMultilineString(out, budget)
+		if len(trimmed) <= budget {
+			return trimmed, 1, true
+		}
+		return "", 0, false
+	}
+
+	markerWorstLen := len("\n... (+ more items)\n") + decimalLen(n)
+	if budget <= markerWorstLen+16 {
+		return "", 0, false
+	}
+	avail := budget - markerWorstLen
+	headBudget := avail
+	if avail >= 160 && n >= 4 {
+		headBudget = (avail * 7) / 10
+	}
+
+	headCount := 0
+	headUsed := 0
+	lastHeadFile := ""
+	for i := range n {
+		h := hits[i]
+		lineLen := decimalLen(h.Line) + 2 + len(h.Text)
+		cost := 0
+		if headCount == 0 {
+			cost = len(h.File) + 2 + lineLen
+		} else if h.File != lastHeadFile {
+			cost = 1 + len(h.File) + 2 + lineLen
+		} else {
+			cost = 1 + lineLen
+		}
+		if headUsed+cost > headBudget {
+			break
+		}
+		headUsed += cost
+		headCount++
+		lastHeadFile = h.File
+	}
+
+	tailBudget := avail - headUsed
+	tailCount := 0
+	tailUsed := 0
+	nextTailFile := ""
+	for i := n - 1; i >= headCount; i-- {
+		h := hits[i]
+		lineLen := decimalLen(h.Line) + 2 + len(h.Text)
+		cost := 0
+		if tailCount == 0 {
+			cost = len(h.File) + 2 + lineLen
+		} else if h.File == nextTailFile {
+			cost = 1 + lineLen
+		} else {
+			cost = len(h.File) + 2 + lineLen + 1
+		}
+		if tailUsed+cost > tailBudget {
+			break
+		}
+		tailUsed += cost
+		tailCount++
+		nextTailFile = h.File
+	}
+
+	if headCount == 0 && tailCount == 0 {
+		return "", 0, false
+	}
+	omitted := n - headCount - tailCount
+	if omitted <= 0 {
+		var b strings.Builder
+		writeGrepHitsGrouped(&b, hits)
+		out := b.String()
+		if len(out) <= budget {
+			return out, n, true
+		}
+		return "", 0, false
+	}
+
+	var b strings.Builder
+	b.Grow(min(budget, headUsed+tailUsed+markerWorstLen))
+	if headCount > 0 {
+		writeGrepHitsGrouped(&b, hits[:headCount])
+		b.WriteByte('\n')
+	}
+	b.WriteString("... (+")
+	appendInt(&b, int64(omitted))
+	b.WriteString(" more items)")
+	if tailCount > 0 {
+		b.WriteByte('\n')
+		writeGrepHitsGrouped(&b, hits[n-tailCount:])
+	}
+	out := b.String()
+	if len(out) > budget {
+		return "", 0, false
+	}
+	return out, headCount + tailCount, true
+}
+
+func compactPlainBlocksForBudget(n, budget int, renderItem func(int) string) (string, int, bool) {
+	if n == 0 || budget < 32 {
+		return "", 0, false
+	}
+	if n == 1 {
+		item0 := renderItem(0)
+		if len(item0) <= budget {
+			return item0, 1, true
+		}
+		trimmed := trimPlainMultilineString(item0, budget)
+		if len(trimmed) <= budget {
+			return trimmed, 1, true
+		}
+		return "", 0, false
+	}
+
+	markerWorstLen := len("\n... (+ more items)\n") + decimalLen(n)
+	if budget <= markerWorstLen+16 {
+		return "", 0, false
+	}
+	avail := budget - markerWorstLen
+	headBudget := avail
+	if avail >= 160 && n >= 4 {
+		headBudget = (avail * 7) / 10
+	}
+
+	headParts := make([]string, 0, min(n, 32))
+	headUsed := 0
+	for i := range n {
+		item := renderItem(i)
+		sep := 0
+		if len(headParts) > 0 {
+			sep = 1
+		}
+		if headUsed+sep+len(item) <= headBudget {
+			headParts = append(headParts, item)
+			headUsed += sep + len(item)
+			continue
+		}
+		if len(headParts) == 0 {
+			trimmed := trimPlainMultilineString(item, headBudget)
+			if len(trimmed) > 0 && len(trimmed) <= headBudget {
+				headParts = append(headParts, trimmed)
+				headUsed = len(trimmed)
+			}
+		}
+		break
+	}
+	headCount := len(headParts)
+
+	tailBudget := avail - headUsed
+	tailPartsRev := make([]string, 0, min(n-headCount, 16))
+	tailUsed := 0
+	for i := n - 1; i >= headCount; i-- {
+		item := renderItem(i)
+		sep := 0
+		if len(tailPartsRev) > 0 {
+			sep = 1
+		}
+		if tailUsed+sep+len(item) > tailBudget {
+			break
+		}
+		tailPartsRev = append(tailPartsRev, item)
+		tailUsed += sep + len(item)
+	}
+	tailCount := len(tailPartsRev)
+
+	if headCount == 0 && tailCount == 0 {
+		return "", 0, false
+	}
+	omitted := n - headCount - tailCount
+	if omitted <= 0 {
+		var b strings.Builder
+		b.Grow(headUsed + tailUsed + 1)
+		for i, p := range headParts {
+			if i > 0 {
+				b.WriteByte('\n')
+			}
+			b.WriteString(p)
+		}
+		for i := tailCount - 1; i >= 0; i-- {
+			if b.Len() > 0 {
+				b.WriteByte('\n')
+			}
+			b.WriteString(tailPartsRev[i])
+		}
+		out := b.String()
+		if len(out) <= budget {
+			return out, n, true
+		}
+		return "", 0, false
+	}
+
+	var b strings.Builder
+	b.Grow(min(budget, headUsed+tailUsed+markerWorstLen))
+	for i, p := range headParts {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(p)
+	}
+	if headCount > 0 {
+		b.WriteByte('\n')
+	}
+	b.WriteString("... (+")
+	appendInt(&b, int64(omitted))
+	b.WriteString(" more items)")
+	for i := tailCount - 1; i >= 0; i-- {
+		b.WriteByte('\n')
+		b.WriteString(tailPartsRev[i])
+	}
+	out := b.String()
+	if len(out) > budget {
+		return "", 0, false
+	}
+	return out, headCount + tailCount, true
+}
+
+func compactSearchSliceForBudget(s searchSlice, budget int) (string, int, bool) {
+	switch s.kind {
+	case searchSliceGrep:
+		return compactGrepSliceForBudget(s.grep, budget)
+	case searchSliceSymbols:
+		return compactPlainBlocksForBudget(len(s.symbols), budget, func(i int) string {
+			var b strings.Builder
+			writeSearchSymbolItem(&b, s.symbols[i])
+			return b.String()
+		})
+	case searchSliceGrepMany:
+		return compactPlainBlocksForBudget(len(s.grepMany), budget, func(i int) string {
+			var b strings.Builder
+			writeGrepManyItem(&b, s.grepMany[i])
+			return b.String()
+		})
+	case searchSliceCallers:
+		return compactPlainBlocksForBudget(len(s.callers), budget, func(i int) string {
+			var b strings.Builder
+			writeCallerItem(&b, s.callers[i], i)
+			return b.String()
+		})
+	case searchSliceFindSymbol:
+		return compactPlainBlocksForBudget(len(s.findSymbol), budget, func(i int) string {
+			var b strings.Builder
+			writeFindSymbolItem(&b, s.findSymbol[i])
+			return b.String()
+		})
+	default:
+		return "", 0, false
+	}
+}

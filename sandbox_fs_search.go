@@ -72,6 +72,12 @@ func (s *sandbox) expandSearchDirGlob(pattern string) string {
 	return pattern
 }
 
+type grepHit struct {
+	File string `json:"file"`
+	Line int    `json:"line"`
+	Text string `json:"text"`
+}
+
 func fsGrep(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	const sig = "fs.grep(regex, globOrOpts?, optsOrMaxHits?)"
 	if len(call.Arguments) < 1 {
@@ -86,20 +92,15 @@ func fsGrep(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		panic(vm.NewGoError(err))
 	}
 	checkSwappedGrepArgs(vm, sb, opts, entries, rawPattern, "fs.grep", sig)
-	type hit struct {
-		File string `json:"file"`
-		Line int    `json:"line"`
-		Text string `json:"text"`
-	}
-	perFile := make([][]hit, len(entries))
+	perFile := make([][]grepHit, len(entries))
 	skippedLarge, err := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
-		var local []hit
+		var local []grepHit
 		matcher.scanLines(data, func(lineNum int, lineBytes []byte) bool {
 			trimmed := strings.TrimSpace(string(lineBytes))
 			if len(trimmed) > 200 {
 				trimmed = trimmed[:200] + "..."
 			}
-			local = append(local, hit{File: rel, Line: lineNum, Text: trimmed})
+			local = append(local, grepHit{File: rel, Line: lineNum, Text: trimmed})
 			return len(local) < opts.maxCount+1
 		})
 		perFile[idx] = local
