@@ -1793,7 +1793,7 @@ func TestFSCallers_ZeroCopyPooledBufferSafety(t *testing.T) {
 		mustWriteFile(t, p, b.String())
 	}
 
-	// Malformed .go file that triggers extractGoSymbolsFromBytes -> false fallback.
+	// Malformed .go file that triggers extractGoSymbolsFromBytesInto -> false fallback.
 	malformed := "package broken\nfunc BrokenCaller( {\n\tTargetWork(999)\n}\n"
 	mustWriteFile(t, filepath.Join(root, "z_malformed.go"), malformed)
 

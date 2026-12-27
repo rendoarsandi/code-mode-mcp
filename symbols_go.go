@@ -1791,15 +1791,9 @@ func extractGoSymbolsInto(rel, src string, dst []symbolInfo) ([]symbolInfo, bool
 	return extractGoSymbolsAST(rel, src)
 }
 
-// extractGoSymbolsFromBytes extracts Go symbols using a temporary zero-copy
-// string view over data. Returned symbol strings may alias data, so callers
-// must keep data immutable until any needed symbol text is copied out.
-func extractGoSymbolsFromBytes(rel string, data []byte) ([]symbolInfo, bool) {
-	return extractGoSymbolsFromBytesInto(rel, data, nil)
-}
-
-// extractGoSymbolsFromBytesInto is the scratch-reusing variant of
-// extractGoSymbolsFromBytes. Returned symbol strings may alias data.
+// extractGoSymbolsFromBytesInto extracts Go symbols into dst using a temporary
+// zero-copy string view over data. Returned symbol strings may alias data, so
+// callers must keep data immutable until any needed symbol text is copied out.
 func extractGoSymbolsFromBytesInto(rel string, data []byte, dst []symbolInfo) ([]symbolInfo, bool) {
 	if len(data) == 0 {
 		return extractGoSymbolsInto(rel, "", dst)
