@@ -154,23 +154,39 @@ func (r *Root) OpenRegularFileReadOnly(targetAbs string) (*os.File, os.FileInfo,
 // then opens targetAbs as a RegularFile without following symlinks or blocking
 // on special files.
 func (r *Root) OpenRegularFileRaw(targetAbs string) (*RegularFile, error) {
+	rf := new(RegularFile)
+	if err := r.OpenRegularFileRawInto(targetAbs, rf); err != nil {
+		return nil, err
+	}
+	return rf, nil
+}
+
+// OpenRegularFileRawInto verifies containment and non-symlink parent
+// directories, then opens targetAbs into dst without following symlinks or
+// blocking on special files. On entry or error, dst is initialized to a closed
+// sentinel state so dst.Close remains safe and idempotent.
+func (r *Root) OpenRegularFileRawInto(targetAbs string, dst *RegularFile) error {
+	if dst == nil {
+		return errors.New("safepath: nil regular file destination")
+	}
+	dst.resetClosed()
 	if r == nil {
-		return nil, errors.New("safepath: nil root")
+		return errors.New("safepath: nil root")
 	}
 	cleanTarget := filepath.Clean(targetAbs)
 	dirSegs, _, err := splitContainedPath(r.path, cleanTarget)
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", cleanTarget, err)
+		return fmt.Errorf("read %s: %w", cleanTarget, err)
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if r.info == nil {
-		return nil, fmt.Errorf("read %s: root directory is closed", cleanTarget)
+		return fmt.Errorf("read %s: root directory is closed", cleanTarget)
 	}
 	if _, err := walkParentDirs(r.path, cleanTarget, dirSegs, false, "read"); err != nil {
-		return nil, err
+		return err
 	}
-	return OpenRegularFileRaw(cleanTarget)
+	return OpenRegularFileRawInto(cleanTarget, dst)
 }
 
 func (r *Root) validateDirTargetLocked(targetAbs string) (string, error) {

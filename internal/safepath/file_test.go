@@ -315,4 +315,53 @@ func TestOpenRegularFileRaw(t *testing.T) {
 			t.Fatalf("f2 content = %q, want %q", string(got), wantContent)
 		}
 	})
+
+	t.Run("OpenRegularFileRawInto and OpenRegularFileRawContainedInto", func(t *testing.T) {
+		var rf RegularFile
+		if err := OpenRegularFileRawInto(regularPath, &rf); err != nil {
+			t.Fatalf("OpenRegularFileRawInto: %v", err)
+		}
+		got, err := io.ReadAll(&rf)
+		if err != nil || string(got) != wantContent {
+			_ = rf.Close()
+			t.Fatalf("ReadAll = (%q, %v), want (%q, nil)", string(got), err, wantContent)
+		}
+		if err := rf.Close(); err != nil {
+			t.Fatalf("first Close: %v", err)
+		}
+		if err := rf.Close(); err != nil {
+			t.Fatalf("second Close: %v", err)
+		}
+
+		// Failed open leaves dst in closed sentinel state.
+		var failedRF RegularFile
+		if err := OpenRegularFileRawInto(filepath.Join(dir, "missing_into.txt"), &failedRF); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("OpenRegularFileRawInto(missing) err = %v, want os.ErrNotExist", err)
+		}
+		if err := failedRF.Close(); err != nil {
+			t.Fatalf("Close after failed open: %v", err)
+		}
+		var b [8]byte
+		if _, err := failedRF.Read(b[:]); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("Read after failed open = %v, want os.ErrClosed", err)
+		}
+
+		if err := OpenRegularFileRawInto(regularPath, nil); err == nil {
+			t.Fatalf("expected error on nil dst")
+		}
+
+		realDir, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var containedRF RegularFile
+		if err := OpenRegularFileRawContainedInto(realDir, filepath.Join(realDir, filepath.Base(regularPath)), &containedRF); err != nil {
+			t.Fatalf("OpenRegularFileRawContainedInto: %v", err)
+		}
+		defer containedRF.Close()
+		got2, err := io.ReadAll(&containedRF)
+		if err != nil || string(got2) != wantContent {
+			t.Fatalf("ReadAll(contained) = (%q, %v), want (%q, nil)", string(got2), err, wantContent)
+		}
+	})
 }

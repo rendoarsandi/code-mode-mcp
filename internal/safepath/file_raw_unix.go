@@ -3,6 +3,7 @@
 package safepath
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -20,18 +21,41 @@ type RegularFile struct {
 	path string
 }
 
+func (r *RegularFile) resetClosed() {
+	r.fd.Store(-1)
+	r.size = 0
+	r.path = ""
+}
+
 // OpenRegularFileRaw opens path read-only without following symlinks and
 // without blocking on FIFOs/special files, verifies via fstat that the opened
 // descriptor refers to a regular file, and returns a raw-FD RegularFile handle.
 func OpenRegularFileRaw(path string) (*RegularFile, error) {
-	fd, err := openWithEINTR(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, formatReadOpenError(path, err)
+	rf := new(RegularFile)
+	if err := OpenRegularFileRawInto(path, rf); err != nil {
+		return nil, err
 	}
-	return fstatRegularFileRaw(fd, path)
+	return rf, nil
 }
 
-func fstatRegularFileRaw(fd int, path string) (*RegularFile, error) {
+// OpenRegularFileRawInto opens path read-only without following symlinks and
+// without blocking on FIFOs/special files, verifies via fstat that the opened
+// descriptor refers to a regular file, and populates dst in place.
+// On entry or error, dst is initialized to a closed sentinel state so dst.Close
+// remains safe and idempotent.
+func OpenRegularFileRawInto(path string, dst *RegularFile) error {
+	if dst == nil {
+		return errors.New("safepath: nil regular file destination")
+	}
+	dst.resetClosed()
+	fd, err := openWithEINTR(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return formatReadOpenError(path, err)
+	}
+	return fstatRegularFileRawInto(fd, path, dst)
+}
+
+func fstatRegularFileRawInto(fd int, path string, dst *RegularFile) error {
 	var (
 		st  syscall.Stat_t
 		err error
@@ -44,26 +68,24 @@ func fstatRegularFileRaw(fd int, path string) (*RegularFile, error) {
 	}
 	if err != nil {
 		_ = syscall.Close(fd)
-		return nil, &os.PathError{Op: "stat", Path: path, Err: err}
+		return &os.PathError{Op: "stat", Path: path, Err: err}
 	}
 
 	switch st.Mode & syscall.S_IFMT {
 	case syscall.S_IFDIR:
 		_ = syscall.Close(fd)
-		return nil, fmt.Errorf("read %s: is a directory", path)
+		return fmt.Errorf("read %s: is a directory", path)
 	case syscall.S_IFREG:
 		// Regular file: keep descriptor open.
 	default:
 		_ = syscall.Close(fd)
-		return nil, fmt.Errorf("read %s: not a regular file", path)
+		return fmt.Errorf("read %s: not a regular file", path)
 	}
 
-	rf := &RegularFile{
-		size: int64(st.Size),
-		path: path,
-	}
-	rf.fd.Store(int64(fd))
-	return rf, nil
+	dst.size = int64(st.Size)
+	dst.path = path
+	dst.fd.Store(int64(fd))
+	return nil
 }
 
 // Read reads up to len(p) bytes from the underlying file descriptor, retrying

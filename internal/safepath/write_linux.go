@@ -49,6 +49,29 @@ var (
 	ftruncateFDCall = ftruncateWithEINTR
 	writeFDCall     = syscall.Write
 	closeFDCall     = syscall.Close
+
+	// Read-only openHow templates for constant openat2Call flag sets so passing
+	// their address through the mutable openat2Call hook never escapes to the heap.
+	openHowVerifyIdentity = openHow{
+		flags:   uint64(linuxOPath | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC),
+		resolve: resolveNoSymlinks,
+	}
+	openHowDirReadOnly = openHow{
+		flags:   uint64(syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC),
+		resolve: resolveBeneath | resolveNoSymlinks,
+	}
+	openHowLstat = openHow{
+		flags:   uint64(linuxOPath | syscall.O_NOFOLLOW | syscall.O_CLOEXEC),
+		resolve: resolveBeneath | resolveNoSymlinks,
+	}
+	openHowReadOnlyLeaf = openHow{
+		flags:   uint64(syscall.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC),
+		resolve: resolveBeneath | resolveNoSymlinks,
+	}
+	openHowProbeDir = openHow{
+		flags:   uint64(syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_CLOEXEC),
+		resolve: resolveBeneath | resolveNoSymlinks,
+	}
 )
 
 // Root holds a pinned directory file descriptor for a canonical workspace root.
@@ -105,11 +128,7 @@ func (r *Root) VerifyIdentity() bool {
 
 	var st syscall.Stat_t
 	if !openat2Disabled.Load() {
-		how := openHow{
-			flags:   uint64(linuxOPath | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC),
-			resolve: resolveNoSymlinks,
-		}
-		probeFD, err := openat2Call(linuxAtFDCWD, r.path, &how)
+		probeFD, err := openat2Call(linuxAtFDCWD, r.path, &openHowVerifyIdentity)
 		if err == nil {
 			fstatErr := fstatWithEINTR(probeFD, &st)
 			_ = syscall.Close(probeFD)
@@ -293,11 +312,7 @@ func (r *Root) RemoveFile(targetAbs string) error {
 	if parentRel != "" {
 		usedFastPath := false
 		if !openat2Disabled.Load() {
-			how := openHow{
-				flags:   uint64(syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC),
-				resolve: resolveBeneath | resolveNoSymlinks,
-			}
-			fd, openErr := openat2Call(r.fd, parentRel, &how)
+			fd, openErr := openat2Call(r.fd, parentRel, &openHowDirReadOnly)
 			if openErr == nil {
 				parentFD = fd
 				closeParent = true
@@ -352,19 +367,37 @@ func (r *Root) OpenRegularFileReadOnly(targetAbs string) (*os.File, os.FileInfo,
 // verifies via fstat that the opened descriptor refers to a regular file, and
 // returns a raw-FD RegularFile handle.
 func (r *Root) OpenRegularFileRaw(targetAbs string) (*RegularFile, error) {
+	rf := new(RegularFile)
+	if err := r.OpenRegularFileRawInto(targetAbs, rf); err != nil {
+		return nil, err
+	}
+	return rf, nil
+}
+
+// OpenRegularFileRawInto opens targetAbs read-only relative to the pinned Root
+// without following symlinks and without blocking on FIFOs/special files,
+// verifies via fstat that the opened descriptor refers to a regular file, and
+// populates dst in place without allocating a RegularFile on the heap.
+// On entry or error, dst is initialized to a closed sentinel state so dst.Close
+// remains safe and idempotent.
+func (r *Root) OpenRegularFileRawInto(targetAbs string, dst *RegularFile) error {
+	if dst == nil {
+		return errors.New("safepath: nil regular file destination")
+	}
+	dst.resetClosed()
 	if r == nil {
-		return nil, errors.New("safepath: nil root")
+		return errors.New("safepath: nil root")
 	}
 	cleanTarget := filepath.Clean(targetAbs)
 	relPath, err := containedRelPath(r.path, cleanTarget)
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", cleanTarget, err)
+		return fmt.Errorf("read %s: %w", cleanTarget, err)
 	}
 	leafFD, err := r.openReadOnlyLeafFD(cleanTarget, relPath)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return fstatRegularFileRaw(leafFD, cleanTarget)
+	return fstatRegularFileRawInto(leafFD, cleanTarget, dst)
 }
 
 // OpenDirReadOnly opens targetAbs as a directory relative to the pinned Root
@@ -410,11 +443,7 @@ func (r *Root) openDirReadOnlyFD(targetAbs string) (int, string, error) {
 	const dirFlags = syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
 
 	if !openat2Disabled.Load() {
-		how := openHow{
-			flags:   uint64(dirFlags),
-			resolve: resolveBeneath | resolveNoSymlinks,
-		}
-		dirFD, openErr := openat2Call(r.fd, relPath, &how)
+		dirFD, openErr := openat2Call(r.fd, relPath, &openHowDirReadOnly)
 		if openErr == nil {
 			return dirFD, cleanTarget, nil
 		}
@@ -466,11 +495,7 @@ func (r *Root) Lstat(targetAbs string) (os.FileInfo, error) {
 	const lstatFlags = linuxOPath | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
 
 	if !openat2Disabled.Load() {
-		how := openHow{
-			flags:   uint64(lstatFlags),
-			resolve: resolveBeneath | resolveNoSymlinks,
-		}
-		fd, openErr := openat2Call(r.fd, relPath, &how)
+		fd, openErr := openat2Call(r.fd, relPath, &openHowLstat)
 		if openErr == nil {
 			return statOpenedPathFD(fd, cleanTarget)
 		}
@@ -531,11 +556,7 @@ func (r *Root) openReadOnlyLeafFD(cleanTarget, relPath string) (int, error) {
 	const flags = syscall.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
 
 	if !openat2Disabled.Load() {
-		how := openHow{
-			flags:   uint64(flags),
-			resolve: resolveBeneath | resolveNoSymlinks,
-		}
-		leafFD, openErr := openat2Call(r.fd, relPath, &how)
+		leafFD, openErr := openat2Call(r.fd, relPath, &openHowReadOnlyLeaf)
 		if openErr == nil {
 			return leafFD, nil
 		}
@@ -584,11 +605,7 @@ func shouldDisableOpenat2(rootFD int, openErr error) bool {
 	}
 	// Distinguish syscall-level seccomp EPERM from target-specific EPERM
 	// (e.g. immutable file or fs.protected_regular) by probing "." under rootFD.
-	probeHow := openHow{
-		flags:   uint64(syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_CLOEXEC),
-		resolve: resolveBeneath | resolveNoSymlinks,
-	}
-	probeFD, probeErr := openat2Call(rootFD, ".", &probeHow)
+	probeFD, probeErr := openat2Call(rootFD, ".", &openHowProbeDir)
 	if probeErr == nil {
 		_ = syscall.Close(probeFD)
 		return false
@@ -597,9 +614,22 @@ func shouldDisableOpenat2(rootFD int, openErr error) bool {
 }
 
 func openat2WithEINTR(dirfd int, path string, how *openHow) (int, error) {
-	pathPtr, err := syscall.BytePtrFromString(path)
-	if err != nil {
-		return -1, err
+	var (
+		pathPtr  *byte
+		stackBuf [256]byte
+	)
+	if len(path) < len(stackBuf) {
+		if strings.IndexByte(path, 0) >= 0 {
+			return -1, syscall.EINVAL
+		}
+		copy(stackBuf[:], path)
+		pathPtr = &stackBuf[0]
+	} else {
+		var err error
+		pathPtr, err = syscall.BytePtrFromString(path)
+		if err != nil {
+			return -1, err
+		}
 	}
 	for {
 		fd, _, errno := syscall.Syscall6(
