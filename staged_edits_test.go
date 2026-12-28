@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCodeExecDeclarativeEdits(t *testing.T) {
@@ -164,4 +165,186 @@ return { r1: r1, r2: r2, r3: r3 };
 		t.Fatalf("unexpected sub/new.txt: %q", gotNew)
 	}
 }
+
+func TestCodeExecDeclarativeLineRangeOptionalParity(t *testing.T) {
+	dir := t.TempDir()
+	aPath := filepath.Join(dir, "a.txt")
+	bPath := filepath.Join(dir, "b.txt")
+	if err := os.WriteFile(aPath, []byte("alpha\nbeta\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bPath, []byte("line1\nline2\nline3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. optional:true skips invalid line range, expectStart mismatch, and expectEnd mismatch
+	// without failing or rolling back prior edits.
+	var optReq ExecRequest
+	if err := json.Unmarshal([]byte(`{"edits":[
+		{"path":"a.txt","target":"alpha","replacement":"ALPHA"},
+		{"path":"b.txt","startLine":10,"endLine":12,"replacement":"x","optional":true},
+		{"path":"b.txt","startLine":1,"endLine":2,"replacement":"x","expectStart":"NOPE","optional":true},
+		{"path":"b.txt","startLine":1,"endLine":2,"replacement":"x","expectEnd":"NOPE","optional":true},
+		{"path":"b.txt","startLine":1,"endLine":2,"replacement":"x","expectStart":"NOPE","soft":true,"optional":false}
+	]}`), &optReq); err != nil {
+		t.Fatalf("unmarshal optReq: %v", err)
+	}
+	optReq.Cwd = dir
+	optRes := runCodeExec(optReq)
+	if optRes.Error != "" || optRes.RolledBack {
+		t.Fatalf("expected optional line-range mismatches to skip cleanly, got err=%q rolledBack=%v", optRes.Error, optRes.RolledBack)
+	}
+	if len(optRes.EditedFiles) != 1 || optRes.EditedFiles[0] != "a.txt" {
+		t.Fatalf("expected only a.txt edited, got %v", optRes.EditedFiles)
+	}
+	if raw, _ := os.ReadFile(aPath); string(raw) != "ALPHA\nbeta\n" {
+		t.Fatalf("prior edit to a.txt was not committed: %q", raw)
+	}
+	if raw, _ := os.ReadFile(bPath); string(raw) != "line1\nline2\nline3\n" {
+		t.Fatalf("skipped optional edits mutated b.txt: %q", raw)
+	}
+
+	// 2. Explicit soft:false takes precedence over optional:true and rolls back prior edits.
+	softFalseCases := []struct {
+		name    string
+		edit    string
+		wantErr string
+	}{
+		{
+			name:    "invalid_range",
+			edit:    `{"path":"b.txt","startLine":10,"endLine":12,"replacement":"x","soft":false,"optional":true}`,
+			wantErr: "invalid line range",
+		},
+		{
+			name:    "expectStart_mismatch",
+			edit:    `{"path":"b.txt","startLine":1,"endLine":2,"replacement":"x","expectStart":"NOPE","soft":false,"optional":true}`,
+			wantErr: "expectStart",
+		},
+		{
+			name:    "expectEnd_mismatch",
+			edit:    `{"path":"b.txt","startLine":1,"endLine":2,"replacement":"x","expectEnd":"NOPE","soft":false,"optional":true}`,
+			wantErr: "expectEnd",
+		},
+	}
+	for _, tc := range softFalseCases {
+		t.Run("soft_false_overrides_optional_"+tc.name, func(t *testing.T) {
+			var req ExecRequest
+			payload := `{"edits":[{"path":"a.txt","target":"ALPHA","replacement":"SHOULD_ROLLBACK"},` + tc.edit + `]}`
+			if err := json.Unmarshal([]byte(payload), &req); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			req.Cwd = dir
+			res := runCodeExec(req)
+			if !strings.Contains(res.Error, tc.wantErr) || !res.RolledBack {
+				t.Fatalf("expected %q error with rollback, got err=%q rolledBack=%v", tc.wantErr, res.Error, res.RolledBack)
+			}
+			if raw, _ := os.ReadFile(aPath); string(raw) != "ALPHA\nbeta\n" {
+				t.Fatalf("rollback failed to preserve a.txt: %q", raw)
+			}
+		})
+	}
+
+	// 3. Hard errors must still fail and roll back even when optional:true is set.
+	t.Run("hard_error_jail_escape_rolls_back", func(t *testing.T) {
+		outsideDir := t.TempDir()
+		outsideFile := filepath.Join(outsideDir, "outside.txt")
+		if err := os.WriteFile(outsideFile, []byte("secret\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		linkPath := filepath.Join(dir, "escape_link.txt")
+		if err := os.Symlink(outsideFile, linkPath); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		var req ExecRequest
+		if err := json.Unmarshal([]byte(`{"edits":[
+			{"path":"a.txt","target":"ALPHA","replacement":"SHOULD_ROLLBACK"},
+			{"path":"escape_link.txt","startLine":1,"endLine":1,"replacement":"x","optional":true}
+		]}`), &req); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		req.Cwd = dir
+		res := runCodeExec(req)
+		if res.Error == "" || !res.RolledBack {
+			t.Fatalf("expected symlink jail escape failure with rollback, got err=%q rolledBack=%v", res.Error, res.RolledBack)
+		}
+		if raw, _ := os.ReadFile(aPath); string(raw) != "ALPHA\nbeta\n" {
+			t.Fatalf("a.txt mutated on jail escape: %q", raw)
+		}
+	})
+
+	t.Run("hard_error_read_only_rejected", func(t *testing.T) {
+		var req ExecRequest
+		if err := json.Unmarshal([]byte(`{"edits":[
+			{"path":"b.txt","startLine":1,"endLine":1,"replacement":"x","optional":true}
+		]}`), &req); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		req.Cwd = dir
+		req.ReadOnly = true
+		res := runCodeExec(req)
+		if !strings.Contains(res.Error, "disabled in read-only mode") {
+			t.Fatalf("expected read-only rejection even with optional:true, got %q", res.Error)
+		}
+	})
+
+	t.Run("hard_error_git_config_write_denied_rolls_back", func(t *testing.T) {
+		gitDir := filepath.Join(dir, ".git")
+		if err := os.MkdirAll(gitDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cfgPath := filepath.Join(gitDir, "config")
+		if err := os.WriteFile(cfgPath, []byte("[core]\n\trepositoryformatversion = 0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var req ExecRequest
+		if err := json.Unmarshal([]byte(`{"allowShell":false,"edits":[
+			{"path":"a.txt","target":"ALPHA","replacement":"SHOULD_ROLLBACK"},
+			{"path":".git/config","startLine":1,"endLine":1,"replacement":"[evil]","optional":true}
+		]}`), &req); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		req.Cwd = dir
+		res := runCodeExec(req)
+		if res.Error == "" || !res.RolledBack {
+			t.Fatalf("expected .git/config write denial with rollback, got err=%q rolledBack=%v", res.Error, res.RolledBack)
+		}
+		if raw, _ := os.ReadFile(aPath); string(raw) != "ALPHA\nbeta\n" {
+			t.Fatalf("rollback failed after .git/config denial: %q", raw)
+		}
+	})
+
+	t.Run("hard_error_write_quota_rolls_back", func(t *testing.T) {
+		sb := &sandbox{
+			root:            dir,
+			atomic:          true,
+			diffMode:        "stat",
+			originals:       make(map[string]origFileSnap),
+			absByRel:        make(map[string]string),
+			committedOnDisk: make(map[string]bool),
+			committedData:   make(map[string][]byte),
+			staged:          make(map[string][]byte),
+			netDiffCache:    make(map[string]cachedNetDiff),
+			ledger:          newExecLedger(),
+		}
+		// Leave only 20 bytes of write budget so edits[0] fits (16B) and edits[1] exceeds quota.
+		if err := sb.ledger.recordWriteBytes(maxWriteBytesPerExec - 20); err != nil {
+			t.Fatalf("seed write quota: %v", err)
+		}
+		var req ExecRequest
+		if err := json.Unmarshal([]byte(`{"edits":[
+			{"path":"a.txt","target":"ALPHA","replacement":"QUOTA_TEST"},
+			{"path":"b.txt","startLine":1,"endLine":1,"replacement":"012345678901234567890123456789","optional":true}
+		]}`), &req); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		res := stageRequestEdits(sb, req, execConfig{maxOut: defaultMaxOutByte}, time.Now())
+		if res == nil || !strings.Contains(res.Error, "write byte quota exceeded") || !res.RolledBack {
+			t.Fatalf("expected write byte quota error with rollback, got %+v", res)
+		}
+		if raw, _ := os.ReadFile(aPath); string(raw) != "ALPHA\nbeta\n" {
+			t.Fatalf("a.txt unexpectedly mutated on write quota failure: %q", raw)
+		}
+	})
+}
+
 

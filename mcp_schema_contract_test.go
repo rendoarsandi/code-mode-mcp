@@ -232,6 +232,7 @@ func TestCodeAPIReferenceContract(t *testing.T) {
 		"headers?",
 		"body?",
 		"timeoutMs?",
+		"timeout?",
 		"maxBytes?",
 		"encoding?",
 		// fs.grep / fs.grepMany / fs.findSymbol / fs.callers options & defaults
@@ -244,8 +245,9 @@ func TestCodeAPIReferenceContract(t *testing.T) {
 		"includeText?",
 		// zip.list / zip.read options
 		"maxEntries?",
-		"startLine?",
-		"endLine?",
+		"read(p, entry, startOrOpts?, end?) (opts:{startLine?,start?,endLine?,end?,maxBytes?,encoding?})",
+		// git.log count aliases
+		"log(optsOrN?) ({n/maxCount/limit/count/max,",
 		// fs.edit editsApplied, all alias, and multi-file fs.replaceAll helper
 		"editsApplied?",
 		"all?",
@@ -253,8 +255,9 @@ func TestCodeAPIReferenceContract(t *testing.T) {
 		"filesScanned",
 		"filesChanged",
 		"totalOccurrences",
-		// fs.editLines return shape
+		// fs.editLines return shape and options
 		"editLines(p, s, e, rep, opts?) -> {ok,changed,file,dryRun,startLine?,endLine?,diff?,error?}",
+		"opts:{expectStart?,expectEnd?,soft?,optional?}",
 		// detached sh.run return shape
 		"{detached,running,ok,jobId,code,stdout,stderr,timedOut,elapsedMs}",
 		// canonical shell helper option keys
@@ -289,6 +292,15 @@ func TestCodeAPIReferenceContract(t *testing.T) {
 		t.Fatalf("read README.md: %v", err)
 	}
 	readme := string(readmeBytes)
+
+	for _, tok := range []string{
+		"{ expectStart, expectEnd, soft, optional }",
+		"n/maxCount/limit/count/max",
+	} {
+		if !strings.Contains(readme, tok) {
+			t.Errorf("README.md missing option alias token %q", tok)
+		}
+	}
 
 	globalsSection := extractAPIReferenceSection(t, doc, "Globals:", "fs (jailed to cwd):")
 	fsSection := extractAPIReferenceSection(t, doc, "fs (jailed to cwd):", "git (read-only):")

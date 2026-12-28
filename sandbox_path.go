@@ -132,6 +132,7 @@ type StagedEdit struct {
 	WholeWord       bool   `json:"wholeWord,omitempty"`
 	Optional        bool   `json:"optional,omitempty"`
 	Soft            bool   `json:"soft,omitempty"`
+	hasSoft         bool
 	ExpectCount     int    `json:"expectCount,omitempty"`
 	MaxReplacements int    `json:"maxReplacements,omitempty"`
 	StartLine       int    `json:"startLine,omitempty"`
@@ -269,6 +270,9 @@ func (e *StagedEdit) UnmarshalJSON(data []byte) error {
 	}
 	if out.Optional, err = readBool("optional"); err != nil {
 		return err
+	}
+	if _, ok := fields["soft"]; ok {
+		out.hasSoft = true
 	}
 	if out.Soft, err = readBool("soft"); err != nil {
 		return err
