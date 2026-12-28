@@ -16,8 +16,11 @@ import (
 )
 
 var (
-	asyncAwaitSyntaxRe = regexp.MustCompile(`(?m)(^|[^\w$])(async\s+(function\b|\(|[A-Za-z_$][\w$]*\s*=>)|await\s+[^\s;])`)
-	promiseComboRe     = regexp.MustCompile(`\bPromise\.(all|allSettled|race|any)\b`)
+	asyncAwaitSyntaxRe       = regexp.MustCompile(`(?m)(^|[^\w$])(async\s+(function\b|\(|[A-Za-z_$][\w$]*\s*=>)|await\s+[^\s;])`)
+	promiseComboRe           = regexp.MustCompile(`\bPromise\.(all|allSettled|race|any)\b`)
+	missingMemberTypeErrRe   = regexp.MustCompile(`TypeError: Object has no member '([^']+)'`)
+	readPropOfUndefTypeErrRe = regexp.MustCompile(`TypeError: Cannot read property '([^']+)' of undefined`)
+	dollarInvokeRe           = regexp.MustCompile("(^|[^\\w$.])\\$\\s*(\\(|`)")
 )
 
 var hostReservedGlobals = map[string]bool{
@@ -54,7 +57,76 @@ func getBaselineJSGlobals() map[string]bool {
 	return baselineGlobalsMap
 }
 
-func appendJSModeHint(code, errText string, readOnly, persistent bool) string {
+func isJSModeIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+func skipASCIIWhitespace(s string, i int) int {
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+		i++
+	}
+	return i
+}
+
+// codeReferencesMember checks whether JS source code contains a member access
+// on a standalone identifier obj (e.g. fs.write, fs?.write, fs["write"], sh.$).
+func codeReferencesMember(code, obj, member string) bool {
+	if obj == "" || member == "" {
+		return false
+	}
+	for start := 0; start < len(code); {
+		idx := strings.Index(code[start:], obj)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		start = pos + 1
+		if pos > 0 && (isJSModeIdentByte(code[pos-1]) || code[pos-1] == '.') {
+			continue
+		}
+		i := skipASCIIWhitespace(code, pos+len(obj))
+		if i >= len(code) {
+			return false
+		}
+		if code[i] == '.' || (code[i] == '?' && i+1 < len(code) && code[i+1] == '.') {
+			if code[i] == '?' {
+				i += 2
+			} else {
+				i++
+			}
+			i = skipASCIIWhitespace(code, i)
+			if strings.HasPrefix(code[i:], member) {
+				end := i + len(member)
+				if end == len(code) || !isJSModeIdentByte(code[end]) {
+					return true
+				}
+			}
+			continue
+		}
+		if code[i] == '[' {
+			i = skipASCIIWhitespace(code, i+1)
+			if i >= len(code) || (code[i] != '\'' && code[i] != '"') {
+				continue
+			}
+			quote := code[i]
+			i++
+			if !strings.HasPrefix(code[i:], member) {
+				continue
+			}
+			i += len(member)
+			if i >= len(code) || code[i] != quote {
+				continue
+			}
+			i = skipASCIIWhitespace(code, i+1)
+			if i < len(code) && code[i] == ']' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func appendJSModeHint(code, errText string, readOnly, allowShell, persistent bool) string {
 	if persistent && strings.Contains(errText, "has already been declared") {
 		errText += "\n[hint: persistent session keeps top-level let/const bindings across turns; use var for reusable names or pass resetSession: true]"
 	}
@@ -69,6 +141,23 @@ func appendJSModeHint(code, errText string, readOnly, persistent bool) string {
 			errText += "\n[hint: Goja runs synchronous ES6 — avoid top-level await, import/export, and check backtick/template escaping]"
 		} else {
 			errText += "\n[hint: Goja runs synchronous ES6 — avoid top-level await/import/export and JS template literals for Go/backtick text; pass raw text via files: [{path,content}] or vars + fs.write]"
+		}
+	}
+	if strings.Contains(errText, "TypeError") {
+		if readOnly {
+			if m := missingMemberTypeErrRe.FindStringSubmatch(errText); len(m) == 2 && fsWriteOnlyMethods[m[1]] && codeReferencesMember(code, "fs", m[1]) {
+				errText += fmt.Sprintf("\n[hint: fs.%s is unavailable in read-only code_read; use code_exec for file edits/writes]", m[1])
+			} else if m := readPropOfUndefTypeErrRe.FindStringSubmatch(errText); len(m) == 2 {
+				if _, ok := shDescriptor.methods[m[1]]; ok && codeReferencesMember(code, "sh", m[1]) {
+					errText += "\n[hint: code_read omits sh and $ (read-only); use code_exec with allowShell: true for shell commands]"
+				}
+			} else if strings.Contains(errText, "TypeError: Value is not an object: undefined") && dollarInvokeRe.MatchString(code) {
+				errText += "\n[hint: code_read omits sh and $ (read-only); use code_exec with allowShell: true for shell commands]"
+			}
+		} else if !allowShell {
+			if strings.Contains(errText, "TypeError: Value is not an object: undefined") && dollarInvokeRe.MatchString(code) {
+				errText += "\n[hint: $ is unavailable when allowShell is false; pass allowShell: true to code_exec]"
+			}
 		}
 	}
 	return errText

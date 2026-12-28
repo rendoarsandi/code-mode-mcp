@@ -89,6 +89,18 @@ var fsReadWriteDescriptor = extendHostAPIDescriptor(fsReadOnlyDescriptor,
 	}},
 )
 
+var fsWriteOnlyMethods = diffHostAPIDescriptorMethods(fsReadWriteDescriptor, fsReadOnlyDescriptor)
+
+func diffHostAPIDescriptorMethods(full, base *hostAPIDescriptor) map[string]bool {
+	out := make(map[string]bool)
+	for _, name := range full.names {
+		if _, ok := base.methods[name]; !ok {
+			out[name] = true
+		}
+	}
+	return out
+}
+
 func buildFSAPI(vm *goja.Runtime, getSB func() *sandbox, readOnly bool) *goja.Object {
 	if readOnly {
 		return newLazyHostAPI(vm, getSB, fsReadOnlyDescriptor)
