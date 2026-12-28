@@ -784,6 +784,9 @@ func TestCommitStagedSymlinkSwapTOCTOU(t *testing.T) {
 		targetPath := filepath.Join(wsDir, "target.txt")
 		mustWriteFile(t, targetPath, "initial\n")
 		pad0Path := filepath.Join(wsDir, "pad_000.txt")
+		// target.txt is index 400; with <=8 parallel workers, if pad_350.txt does
+		// not exist yet after os.Rename returns, target.txt has not been claimed yet.
+		pad350Path := filepath.Join(wsDir, "pad_350.txt")
 
 		stopSwap := make(chan struct{})
 		swapDone := make(chan bool, 1)
@@ -798,7 +801,8 @@ func TestCommitStagedSymlinkSwapTOCTOU(t *testing.T) {
 				}
 				if _, err := os.Stat(pad0Path); err == nil {
 					if err := os.Rename(stagedLink, targetPath); err == nil {
-						swapDone <- true
+						_, err350 := os.Stat(pad350Path)
+						swapDone <- os.IsNotExist(err350)
 						return
 					}
 				}
