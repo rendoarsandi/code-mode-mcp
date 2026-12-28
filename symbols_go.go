@@ -2109,21 +2109,9 @@ func isPlausibleGoDeclCandidate(data []byte, hit, hitEnd int) bool {
 	return !linePrefixExcludesHit(data, lineStart, hit)
 }
 
-// findLastGoDeclCandidate jumps between occurrences of baseName with
-// indexExactAnchored and returns the end offset of the last plausible top-level
-// declaration candidate, or 0 if no plausible candidate exists.
-func findLastGoDeclCandidate(data, baseName []byte) int {
-	if len(baseName) == 0 {
-		return 0
-	}
-	anchor := selectExactAnchor(baseName)
-	firstHit := indexExactAnchored(data, baseName, anchor)
-	if firstHit < 0 {
-		return 0
-	}
-	return findLastGoDeclCandidateAnchored(data, baseName, anchor, firstHit)
-}
-
+// findLastGoDeclCandidateAnchored jumps between occurrences of baseName
+// starting at firstHit using anchor and returns the end offset of the last
+// plausible top-level declaration candidate, or 0 if none exists.
 func findLastGoDeclCandidateAnchored(data, baseName []byte, anchor, firstHit int) int {
 	n := len(data)
 	baseLen := len(baseName)
