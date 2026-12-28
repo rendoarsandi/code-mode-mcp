@@ -52,12 +52,16 @@ func (s *sandbox) lstatPath(abs string) (os.FileInfo, error) {
 }
 
 func (s *sandbox) readDiskFileBoundedInto(abs string, dst []byte, maxFileBytes int64) ([]byte, error) {
-	f, info, err := s.openRegularFileReadOnly(abs)
+	f, err := s.openRegularFileRaw(abs)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	return s.readOpenFileBoundedInto(f, info, dst, maxFileBytes)
+	buf, _, _, err := s.readBoundedInto(f, f.Size(), true, dst, maxFileBytes, false, true, true)
+	if err != nil {
+		return nil, err
+	}
+	return buf, nil
 }
 
 func (s *sandbox) readDiskFileRawBoundedInto(abs string, dst []byte, maxFileBytes int64) ([]byte, error) {
@@ -133,14 +137,10 @@ func (s *sandbox) readOpenFileBoundedInto(f *os.File, info os.FileInfo, dst []by
 	return buf, nil
 }
 
-// readOpenFileUnchargedBounded reads an already-opened file into a pre-sized
-// buffer bounded by maxFileBytes without charging s.ledger read quota.
-func (s *sandbox) readOpenFileUnchargedBounded(f *os.File, info os.FileInfo, maxFileBytes int64) ([]byte, error) {
+func (s *sandbox) readReaderUnchargedBounded(r io.Reader, size int64, isRegular bool, maxFileBytes int64) ([]byte, error) {
 	if maxFileBytes <= 0 {
 		maxFileBytes = maxPreBatchSnapshotBytes
 	}
-	size := info.Size()
-	isRegular := info.Mode().IsRegular()
 	if isRegular && size > maxFileBytes {
 		return nil, errFileTooLarge
 	}
@@ -148,11 +148,23 @@ func (s *sandbox) readOpenFileUnchargedBounded(f *os.File, info os.FileInfo, max
 	if isRegular && size > 0 {
 		dst = make([]byte, 0, int(size+1))
 	}
-	buf, _, _, err := s.readBoundedInto(f, size, isRegular, dst, maxFileBytes, false, false, false)
+	buf, _, _, err := s.readBoundedInto(r, size, isRegular, dst, maxFileBytes, false, false, false)
 	if err != nil {
 		return nil, err
 	}
 	return buf, nil
+}
+
+// readOpenFileUnchargedBounded reads an already-opened file into a pre-sized
+// buffer bounded by maxFileBytes without charging s.ledger read quota.
+func (s *sandbox) readOpenFileUnchargedBounded(f *os.File, info os.FileInfo, maxFileBytes int64) ([]byte, error) {
+	return s.readReaderUnchargedBounded(f, info.Size(), info.Mode().IsRegular(), maxFileBytes)
+}
+
+// readRawFileUnchargedBounded reads an already-opened raw regular file into a
+// pre-sized buffer bounded by maxFileBytes without charging s.ledger read quota.
+func (s *sandbox) readRawFileUnchargedBounded(f *safepath.RegularFile, maxFileBytes int64) ([]byte, error) {
+	return s.readReaderUnchargedBounded(f, f.Size(), true, maxFileBytes)
 }
 
 func (s *sandbox) readDiskFileForScanInto(abs string, dst []byte, maxFileBytes int64) ([]byte, int64, bool, error) {

@@ -525,49 +525,58 @@ func formatCompactNumberedLines(lines []string, startLine int) string {
 }
 
 func readFileWithCapInto(sb *sandbox, abs string, dst []byte, maxBytes int64) ([]byte, []byte, int64, bool, bool, error) {
+	data, nextDst, _, size, truncated, isBinary, err := readFileWithCap(sb, abs, dst, maxBytes)
+	return data, nextDst, size, truncated, isBinary, err
+}
+
+func readFileWithCap(sb *sandbox, abs string, dst []byte, maxBytes int64) (data []byte, nextDst []byte, owned bool, size int64, truncated bool, isBinary bool, err error) {
 	maxBytes = max(maxBytes, 0)
-	if data, ok := sb.staged[abs]; ok {
-		size := int64(len(data))
+	if staged, ok := sb.staged[abs]; ok {
+		size = int64(len(staged))
 		if size > maxBytes {
-			if bytes.IndexByte(data[:maxBytes], 0) != -1 {
-				return nil, dst, size, false, true, nil
+			if bytes.IndexByte(staged[:maxBytes], 0) != -1 {
+				return nil, dst, false, size, false, true, nil
 			}
-			return trimUTF8PrefixBytes(data, int(maxBytes)), dst, size, true, false, nil
+			return trimUTF8PrefixBytes(staged, int(maxBytes)), dst, false, size, true, false, nil
 		}
-		if bytes.IndexByte(data, 0) != -1 {
-			return nil, dst, size, false, true, nil
+		if bytes.IndexByte(staged, 0) != -1 {
+			return nil, dst, false, size, false, true, nil
 		}
-		return data, dst, size, false, false, nil
+		return staged, dst, false, size, false, false, nil
 	}
-	f, info, err := sb.openRegularFileReadOnly(abs)
+	f, err := sb.openRegularFileRaw(abs)
 	if err != nil {
-		return nil, dst, 0, false, false, err
+		return nil, dst, false, 0, false, false, err
 	}
 	defer f.Close()
-	size := info.Size()
+	size = f.Size()
 	if maxBytes == 0 {
-		return nil, dst, size, size > 0, false, nil
+		return nil, dst, false, size, size > 0, false, nil
 	}
 	remaining := sb.remainingReadQuota()
 	want := min(size, maxBytes)
 	if remaining < want {
-		return nil, dst, size, false, false, readQuotaExceededError()
+		return nil, dst, false, size, false, false, readQuotaExceededError()
 	}
+	// When dst == nil, readRegularForScanInto allocates a fresh, non-pooled
+	// slice that is safe for zero-copy unsafe.String conversion if never
+	// returned to a worker scratch pool.
+	freshOwned := dst == nil
 	buf, bytesRead, isBinary, exceeded, err := readRegularForScanInto(f, dst[:0], maxBytes, size, true)
 	charge := min(bytesRead, maxBytes)
 	if qErr := sb.chargeReadQuota(charge); qErr != nil {
-		return nil, buf, size, false, false, qErr
+		return nil, buf, false, size, false, false, qErr
 	}
 	if err != nil {
-		return nil, buf, size, false, false, err
+		return nil, buf, false, size, false, false, err
 	}
 	if isBinary {
-		return nil, buf, size, false, true, nil
+		return nil, buf, false, size, false, true, nil
 	}
 	if exceeded {
-		return trimUTF8PrefixBytes(buf, int(maxBytes)), buf, size, true, false, nil
+		return trimUTF8PrefixBytes(buf, int(maxBytes)), buf, freshOwned, size, true, false, nil
 	}
-	return buf, buf, size, false, false, nil
+	return buf, buf, freshOwned, size, false, false, nil
 }
 
 func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
@@ -706,7 +715,20 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			return 1, scratch, nil
 		}
 
-		data, nextScratch, size, truncated, isBinary, err := readFileWithCapInto(sb, abs, scratch, maxBytes)
+		var (
+			data        []byte
+			nextScratch []byte
+			owned       bool
+			size        int64
+			truncated   bool
+			isBinary    bool
+		)
+		if spec.numbered {
+			data, nextScratch, _, size, truncated, isBinary, err = readFileWithCap(sb, abs, scratch, maxBytes)
+		} else {
+			data, _, owned, size, truncated, isBinary, err = readFileWithCap(sb, abs, nil, maxBytes)
+			nextScratch = scratch
+		}
 		if err != nil {
 			results[idx] = readManyResult{Path: rel, Exists: false, Error: err.Error()}
 			if errors.Is(err, errReadQuotaExceeded) || !optional {
@@ -725,7 +747,11 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 				text, lineCount = formatCompactNumberedBytes(data, 1)
 			} else {
 				lineCount = countLinesBytes(data)
-				text = string(data)
+				if owned {
+					text = unsafe.String(unsafe.SliceData(data), len(data))
+				} else {
+					text = string(data)
+				}
 			}
 		}
 		results[idx] = readManyResult{

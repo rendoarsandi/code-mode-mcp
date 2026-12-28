@@ -316,3 +316,70 @@ func TestOpenRegularFileRaw(t *testing.T) {
 		}
 	})
 }
+
+func TestRegularFileSeek(t *testing.T) {
+	var _ io.ReadSeekCloser = (*RegularFile)(nil)
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "seek.txt")
+	content := "0123456789abcdefghij"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	f, err := OpenRegularFileRaw(path)
+	if err != nil {
+		t.Fatalf("OpenRegularFileRaw: %v", err)
+	}
+	defer f.Close()
+
+	// io.SeekStart
+	pos, err := f.Seek(10, io.SeekStart)
+	if err != nil || pos != 10 {
+		t.Fatalf("Seek(10, SeekStart) = (%d, %v), want (10, nil)", pos, err)
+	}
+	buf := make([]byte, 4)
+	n, err := f.Read(buf)
+	if err != nil || n != 4 || string(buf) != "abcd" {
+		t.Fatalf("Read after SeekStart = (%d, %q, %v), want (4, %q, nil)", n, string(buf), err, "abcd")
+	}
+
+	// io.SeekCurrent (currently at 14, seek -2 -> 12)
+	pos, err = f.Seek(-2, io.SeekCurrent)
+	if err != nil || pos != 12 {
+		t.Fatalf("Seek(-2, SeekCurrent) = (%d, %v), want (12, nil)", pos, err)
+	}
+	n, err = f.Read(buf)
+	if err != nil || n != 4 || string(buf) != "cdef" {
+		t.Fatalf("Read after SeekCurrent = (%d, %q, %v), want (4, %q, nil)", n, string(buf), err, "cdef")
+	}
+
+	// io.SeekEnd (len 20, seek -5 -> 15)
+	pos, err = f.Seek(-5, io.SeekEnd)
+	if err != nil || pos != 15 {
+		t.Fatalf("Seek(-5, SeekEnd) = (%d, %v), want (15, nil)", pos, err)
+	}
+	rest, err := io.ReadAll(f)
+	if err != nil || string(rest) != "fghij" {
+		t.Fatalf("ReadAll after SeekEnd = (%q, %v), want (%q, nil)", string(rest), err, "fghij")
+	}
+
+	// Negative resulting offset must return an error.
+	if _, err := f.Seek(-1, io.SeekStart); err == nil {
+		t.Fatalf("Seek(-1, SeekStart) unexpectedly succeeded")
+	}
+
+	// Closed handle returns os.ErrClosed.
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := f.Seek(0, io.SeekStart); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("Seek after Close error = %v, want os.ErrClosed", err)
+	}
+
+	// Nil handle returns os.ErrClosed.
+	var nilFile *RegularFile
+	if _, err := nilFile.Seek(0, io.SeekStart); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("Seek on nil RegularFile error = %v, want os.ErrClosed", err)
+	}
+}

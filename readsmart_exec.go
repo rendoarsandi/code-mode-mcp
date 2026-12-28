@@ -61,7 +61,7 @@ func readAtMost(r io.Reader, buf []byte) (int, error) {
 	return total, nil
 }
 
-func (s *sandbox) readSmartBoundedFromOpenFile(f *os.File, rel string, fileSize int64, opts readSmartOptions, shareHint int) (readSmartEntry, error) {
+func (s *sandbox) readSmartBoundedFromOpenFile(f io.ReadSeeker, rel string, fileSize int64, opts readSmartOptions, shareHint int) (readSmartEntry, error) {
 	budget := shareHint
 	if budget <= 0 || budget > opts.MaxBytes {
 		budget = opts.MaxBytes
@@ -150,7 +150,7 @@ func (s *sandbox) readSmartEntry(abs, rel string, opts readSmartOptions, shareHi
 	if data, ok := s.staged[abs]; ok {
 		return readSmartEntry{Rel: rel, Data: data}, nil
 	}
-	f, info, err := s.openRegularFileReadOnly(abs)
+	f, err := s.openRegularFileRaw(abs)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) && opts.Optional {
 			return readSmartEntry{Rel: rel, Missing: true}, nil
@@ -159,20 +159,21 @@ func (s *sandbox) readSmartEntry(abs, rel string, opts readSmartOptions, shareHi
 	}
 	defer f.Close()
 
+	size := f.Size()
 	needsSymbols := opts.Symbols && supportsSymbolExtraction(rel)
-	if !needsSymbols && info.Size() > int64(opts.MaxBytes) {
-		return s.readSmartBoundedFromOpenFile(f, rel, info.Size(), opts, shareHint)
+	if !needsSymbols && size > int64(opts.MaxBytes) {
+		return s.readSmartBoundedFromOpenFile(f, rel, size, opts, shareHint)
 	}
 
 	var (
 		bufPtr *[]byte
 		dst    []byte
 	)
-	if !info.Mode().IsRegular() || info.Size() <= maxReadSmartPoolBytes {
+	if size <= maxReadSmartPoolBytes {
 		bufPtr = getReadSmartBuf()
 		dst = *bufPtr
 	}
-	data, err := s.readOpenFileBoundedInto(f, info, dst, 0)
+	data, _, _, err := s.readBoundedInto(f, size, true, dst, 0, false, true, true)
 	if err != nil {
 		putReadSmartBuf(bufPtr)
 		return readSmartEntry{}, err
@@ -187,15 +188,16 @@ func (s *sandbox) readSmartEntryMetadataOnly(abs, rel string, opts readSmartOpti
 	if data, ok := s.staged[abs]; ok {
 		return readSmartEntry{Rel: rel, Bounded: true, ByteSize: int64(len(data))}, nil
 	}
-	f, info, err := s.openRegularFileReadOnly(abs)
+	f, err := s.openRegularFileRaw(abs)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) && opts.Optional {
 			return readSmartEntry{Rel: rel, Missing: true}, nil
 		}
 		return readSmartEntry{}, err
 	}
+	size := f.Size()
 	_ = f.Close()
-	return readSmartEntry{Rel: rel, Bounded: true, ByteSize: info.Size()}, nil
+	return readSmartEntry{Rel: rel, Bounded: true, ByteSize: size}, nil
 }
 
 func prepareSmartEntryWithSymbols(entry readSmartEntry, opts readSmartOptions, shareHint int) readSmartEntry {
