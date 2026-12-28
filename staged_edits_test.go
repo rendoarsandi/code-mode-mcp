@@ -347,4 +347,49 @@ func TestCodeExecDeclarativeLineRangeOptionalParity(t *testing.T) {
 	})
 }
 
+func TestCodeExecDeclarativeMultiLineRangeSameFileAdjustsLineShifts(t *testing.T) {
+	ws := t.TempDir()
+	orig := "L1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nL9\nL10\n"
+	if err := os.WriteFile(filepath.Join(ws, "doc.txt"), []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Top-to-bottom edits with shrinking (2->1 lines), expanding (1->3 lines), and deletion (2->0 lines).
+	var edits []StagedEdit
+	raw := `[
+		{"path":"doc.txt","startLine":2,"endLine":3,"expectStart":"L2","expectEnd":"L3","replacement":"L2_3"},
+		{"path":"doc.txt","startLine":5,"endLine":5,"expectStart":"L5","replacement":"L5a\nL5b\nL5c"},
+		{"path":"doc.txt","startLine":8,"endLine":9,"expectStart":"L8","expectEnd":"L9","replacement":""}
+	]`
+	if err := json.Unmarshal([]byte(raw), &edits); err != nil {
+		t.Fatalf("unmarshal edits: %v", err)
+	}
+	res := runCodeExec(ExecRequest{Cwd: ws, Edits: edits})
+	if res.Error != "" {
+		t.Fatalf("multi-range edits failed: %s", res.Error)
+	}
+	gotBytes, err := os.ReadFile(filepath.Join(ws, "doc.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "L1\nL2_3\nL4\nL5a\nL5b\nL5c\nL6\nL7\nL10\n"
+	if string(gotBytes) != want {
+		t.Fatalf("got:\n%q\nwant:\n%q", string(gotBytes), want)
+	}
 
+	// Overlapping line ranges on the same file must fail closed and roll back atomically.
+	var badEdits []StagedEdit
+	if err := json.Unmarshal([]byte(`[
+		{"path":"doc.txt","startLine":1,"endLine":3,"replacement":"X"},
+		{"path":"doc.txt","startLine":3,"endLine":4,"replacement":"Y"}
+	]`), &badEdits); err != nil {
+		t.Fatal(err)
+	}
+	badRes := runCodeExec(ExecRequest{Cwd: ws, Edits: badEdits})
+	if !strings.Contains(badRes.Error, "overlaps earlier edits[0]") {
+		t.Fatalf("expected overlap error, got: %q", badRes.Error)
+	}
+	afterBytes, _ := os.ReadFile(filepath.Join(ws, "doc.txt"))
+	if string(afterBytes) != want {
+		t.Fatalf("expected rollback to preserve file contents")
+	}
+}

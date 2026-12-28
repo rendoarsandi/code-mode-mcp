@@ -20,18 +20,22 @@ var gitDescriptor = newHostAPIDescriptor(
 		sb := getSB()
 		statOnly := false
 		staged := false
+		rev := ""
 		maxLines := 0
 		var paths []string
 		if len(call.Arguments) > 0 && !isJSNullish(call.Arguments[0]) {
 			arg0 := call.Arguments[0]
 			if obj, ok := isJSPlainObject(arg0); ok {
 				o := jsOpts{obj}
-				o.rejectUnknown(vm, "git.diff(statOrOpts?)", "stat", "staged", "cached", "maxLines", "path", "paths")
+				o.rejectUnknown(vm, "git.diff(statOrOpts?)", "stat", "staged", "cached", "rev", "ref", "maxLines", "path", "paths")
 				if b, ok := o.optBool(vm, "stat", "git.diff(statOrOpts?)"); ok {
 					statOnly = b
 				}
 				if b, ok := o.optBoolAlias(vm, "git.diff(statOrOpts?)", "staged", "cached"); ok {
 					staged = b
+				}
+				if s, ok := o.optStringAlias(vm, "git.diff(statOrOpts?)", "rev", "ref"); ok {
+					rev = strings.TrimSpace(s)
 				}
 				if v, ok := o.optPosInt(vm, "maxLines", "git.diff(statOrOpts?)"); ok {
 					maxLines = v
@@ -40,7 +44,7 @@ var gitDescriptor = newHostAPIDescriptor(
 			} else if b, ok := asJSBool(arg0); ok {
 				statOnly = b
 			} else {
-				panic(vm.NewTypeError(`git.diff(statOrOpts?) expects a boolean or options object (e.g. git.diff({ path: "src/main.go" }) or git.diff(true))`))
+				panic(vm.NewTypeError(`git.diff(statOrOpts?) expects a boolean or options object (e.g. git.diff({ path: "src/main.go" }), git.diff({ rev: "HEAD~1..HEAD" }), or git.diff(true))`))
 			}
 		}
 		args := []string{"diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"}
@@ -49,6 +53,15 @@ var gitDescriptor = newHostAPIDescriptor(
 		}
 		if statOnly {
 			args = append(args, "--stat")
+		}
+		if rev != "" {
+			if err := validateGitRef(rev, "git.diff"); err != nil {
+				panic(vm.NewGoError(err))
+			}
+			args = append(args, rev)
+			if len(paths) == 0 {
+				args = append(args, "--")
+			}
 		}
 		return runGitWithPaths(vm, sb, args, paths, maxLines)
 	}},

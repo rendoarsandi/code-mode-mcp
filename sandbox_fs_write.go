@@ -1042,6 +1042,14 @@ func stageRequestEdits(sb *sandbox, req ExecRequest, cfg execConfig, start time.
 		return &res
 	}
 
+	type appliedLineRange struct {
+		origStart int
+		origEnd   int
+		delta     int
+		editIdx   int
+	}
+	var appliedRanges map[string][]appliedLineRange
+
 	for i, ed := range req.Edits {
 		if sb.ctx != nil && sb.ctx.Err() != nil {
 			return fail(i, sb.ctx.Err().Error())
@@ -1067,7 +1075,29 @@ func stageRequestEdits(sb *sandbox, req ExecRequest, cfg execConfig, start time.
 		}
 		if ed.StartLine > 0 {
 			softLineRange := ed.Soft || (ed.Optional && !ed.hasSoft)
-			startOff, startEnd, endOff, endEnd, ok := findLineRangeBounds(data, ed.StartLine, ed.EndLine)
+			shift := 0
+			var overlap *appliedLineRange
+			for j := range appliedRanges[abs] {
+				r := &appliedRanges[abs][j]
+				if ed.StartLine <= r.origEnd && ed.EndLine >= r.origStart {
+					overlap = r
+					break
+				}
+				if r.origEnd < ed.StartLine {
+					shift += r.delta
+				}
+			}
+			if overlap != nil {
+				msg := fmt.Sprintf("line range %d..%d for %s overlaps earlier edits[%d] (%d..%d)", ed.StartLine, ed.EndLine, rel, overlap.editIdx, overlap.origStart, overlap.origEnd)
+				if softLineRange {
+					sb.ledger.recordStep(fmt.Sprintf("edits[%d] skipped(%q)", i, rel))
+					continue
+				}
+				return fail(i, msg)
+			}
+			effStart := ed.StartLine + shift
+			effEnd := ed.EndLine + shift
+			startOff, startEnd, endOff, endEnd, ok := findLineRangeBounds(data, effStart, effEnd)
 			if !ok {
 				totalLines := bytes.Count(data, []byte{'\n'}) + 1
 				msg := fmt.Sprintf("invalid line range %d..%d for %s (%d lines)", ed.StartLine, ed.EndLine, rel, totalLines)
@@ -1124,6 +1154,16 @@ func stageRequestEdits(sb *sandbox, req ExecRequest, cfg execConfig, start time.
 			if err := sb.stageWriteResolved(abs, rel, newBytes, data, !wasStaged); err != nil {
 				return fail(i, err.Error())
 			}
+			if appliedRanges == nil {
+				appliedRanges = make(map[string][]appliedLineRange)
+			}
+			delta := bytes.Count(newBytes, []byte{'\n'}) - bytes.Count(data, []byte{'\n'})
+			appliedRanges[abs] = append(appliedRanges[abs], appliedLineRange{
+				origStart: ed.StartLine,
+				origEnd:   ed.EndLine,
+				delta:     delta,
+				editIdx:   i,
+			})
 			sb.ledger.recordStep(fmt.Sprintf("edits[%d](%q)", i, rel))
 			continue
 		}
@@ -1156,6 +1196,9 @@ func stageRequestEdits(sb *sandbox, req ExecRequest, cfg execConfig, start time.
 		}
 		if err := sb.stageWriteResolved(abs, rel, newBytes, data, !wasStaged); err != nil {
 			return fail(i, err.Error())
+		}
+		if appliedRanges != nil {
+			delete(appliedRanges, abs)
 		}
 		sb.ledger.recordStep(fmt.Sprintf("edits[%d](%q)", i, rel))
 	}

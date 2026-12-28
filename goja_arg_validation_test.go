@@ -1609,3 +1609,54 @@ func TestStagedEditUnmarshalJSONAliasValidation(t *testing.T) {
 		}
 	})
 }
+
+func TestGitDiffRevAndRefOption(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available")
+	}
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test User")
+	mustWriteFile(t, filepath.Join(repo, "a.txt"), "v1\n")
+	runGit("add", "a.txt")
+	runGit("commit", "-m", "c1")
+	mustWriteFile(t, filepath.Join(repo, "a.txt"), "v2\n")
+	runGit("add", "a.txt")
+	runGit("commit", "-m", "c2")
+
+	res := runCodeExec(ExecRequest{
+		Cwd:      repo,
+		ReadOnly: true,
+		Code:     `({ byRev: git.diff({ rev: "HEAD~1..HEAD", path: "a.txt" }), byRefStat: git.diff({ ref: "HEAD~1..HEAD", stat: true }) })`,
+	})
+	if res.Error != "" {
+		t.Fatalf("git.diff rev/ref failed: %s", res.Error)
+	}
+	m := res.Result.(map[string]any)
+	if byRev, _ := m["byRev"].(string); !strings.Contains(byRev, "-v1") || !strings.Contains(byRev, "+v2") {
+		t.Fatalf("unexpected rev diff: %q", byRev)
+	}
+	if byRefStat, _ := m["byRefStat"].(string); !strings.Contains(byRefStat, "a.txt") {
+		t.Fatalf("unexpected ref stat diff: %q", byRefStat)
+	}
+
+	// Leading dash flag injection and malformed sibling alias must be rejected.
+	for _, tc := range []struct{ code, wantSub string }{
+		{`git.diff({ rev: "--no-index" })`, "cannot start with '-'"},
+		{`git.diff({ rev: "HEAD~1..HEAD", ref: 123 })`, "ref"},
+	} {
+		bad := runCodeExec(ExecRequest{Cwd: repo, ReadOnly: true, Code: tc.code})
+		if bad.Error == "" || !strings.Contains(bad.Error, tc.wantSub) {
+			t.Fatalf("%s: expected error containing %q, got %q", tc.code, tc.wantSub, bad.Error)
+		}
+	}
+}
