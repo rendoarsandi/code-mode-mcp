@@ -13,7 +13,7 @@ func CodeReadTool() map[string]any {
 func CodeExecTool() map[string]any {
 	return map[string]any{
 		"name":        "code_exec",
-		"description": "Goja JS with atomic cross-file edits (declarative edits[], files[], fs.edit/replaceAll/editLines/write) and shell.",
+		"description": "Goja JS with atomic cross-file edits (declarative edits[], files[], fs.edit/replaceAll/editLines/write/append) and shell.",
 		"inputSchema": CodeExecInputSchema(),
 	}
 }

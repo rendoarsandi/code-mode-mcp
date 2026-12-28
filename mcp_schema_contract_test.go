@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"code-mode-mcp/bench"
 	"code-mode-mcp/internal/mcpschema"
 )
 
@@ -173,8 +174,10 @@ func TestExecRequestSchemaParity(t *testing.T) {
 	}
 
 	execToolDesc, _ := execTool["description"].(string)
-	if !strings.Contains(execToolDesc, "replaceAll") {
-		t.Errorf("code_exec tool description missing %q: %s", "replaceAll", execToolDesc)
+	for _, tok := range []string{"replaceAll", "append"} {
+		if !strings.Contains(execToolDesc, tok) {
+			t.Errorf("code_exec tool description missing %q: %s", tok, execToolDesc)
+		}
 	}
 
 	execCodeDesc, _ := execProps["code"].(map[string]any)["description"].(string)
@@ -406,15 +409,14 @@ func docHasNamespaceMethod(doc, ns, method string) bool {
 	return false
 }
 
-func parsePolicySignatureParams(t *testing.T, docName, content, toolName string) map[string]bool {
+func parseSignatureParams(t *testing.T, docName, content, toolName string, re *regexp.Regexp) map[string]bool {
 	t.Helper()
-	re := regexp.MustCompile(`Default to ` + "`" + regexp.QuoteMeta(toolName) + `\(\{\s*([^}]+)\s*\}\)` + "`")
-	matches := re.FindStringSubmatch(content)
-	if len(matches) != 2 {
-		t.Fatalf("%s missing Full Code Mode Policy signature for %s", docName, toolName)
+	allMatches := re.FindAllStringSubmatch(content, -1)
+	if len(allMatches) != 1 || len(allMatches[0]) != 2 {
+		t.Fatalf("%s expected exactly 1 signature match for %s, got %d", docName, toolName, len(allMatches))
 	}
 	params := make(map[string]bool)
-	for _, raw := range strings.Split(matches[1], ",") {
+	for _, raw := range strings.Split(allMatches[0][1], ",") {
 		tok := strings.TrimSpace(raw)
 		if tok == "" {
 			continue
@@ -422,14 +424,26 @@ func parsePolicySignatureParams(t *testing.T, docName, content, toolName string)
 		optional := strings.HasSuffix(tok, "?")
 		name := strings.TrimSuffix(tok, "?")
 		if name == "" {
-			t.Fatalf("%s %s policy signature has malformed parameter %q", docName, toolName, tok)
+			t.Fatalf("%s %s signature has malformed parameter %q", docName, toolName, tok)
 		}
 		if _, dup := params[name]; dup {
-			t.Errorf("%s %s policy signature lists duplicate parameter %q", docName, toolName, name)
+			t.Errorf("%s %s signature lists duplicate parameter %q", docName, toolName, name)
 		}
 		params[name] = optional
 	}
 	return params
+}
+
+func parsePolicySignatureParams(t *testing.T, docName, content, toolName string) map[string]bool {
+	t.Helper()
+	re := regexp.MustCompile(`Default to ` + "`" + regexp.QuoteMeta(toolName) + `\(\{\s*([^}]+)\s*\}\)` + "`")
+	return parseSignatureParams(t, docName, content, toolName, re)
+}
+
+func parseWorktreeSignatureParams(t *testing.T, docName, content, toolName string) map[string]bool {
+	t.Helper()
+	re := regexp.MustCompile(`(?m)^[ \t]+` + regexp.QuoteMeta(toolName) + `\(\{\s*([^}]+)\s*\}\)[ \t]*$`)
+	return parseSignatureParams(t, docName, content, toolName, re)
 }
 
 func TestPolicySignaturesMatchSchemasContract(t *testing.T) {
@@ -438,13 +452,31 @@ func TestPolicySignaturesMatchSchemasContract(t *testing.T) {
 		"code_exec": mcpschema.CodeExecInputSchema(),
 	}
 
+	type sigSource struct {
+		name    string
+		content string
+		parse   func(t *testing.T, docName, content, toolName string) map[string]bool
+	}
+
+	var sources []sigSource
 	for _, docName := range []string{"README.md", "AGENTS.md"} {
 		raw, err := os.ReadFile(docName)
 		if err != nil {
 			t.Fatalf("read %s: %v", docName, err)
 		}
-		content := string(raw)
+		sources = append(sources, sigSource{
+			name:    docName,
+			content: string(raw),
+			parse:   parsePolicySignatureParams,
+		})
+	}
+	sources = append(sources, sigSource{
+		name:    "WorktreeArmPrompt(codemode)",
+		content: bench.WorktreeArmPrompt("codemode", "/workspace/wt", "task"),
+		parse:   parseWorktreeSignatureParams,
+	})
 
+	for _, src := range sources {
 		for toolName, schema := range schemas {
 			props, _ := schema["properties"].(map[string]any)
 			requiredSet := make(map[string]bool)
@@ -454,21 +486,21 @@ func TestPolicySignaturesMatchSchemasContract(t *testing.T) {
 				}
 			}
 
-			params := parsePolicySignatureParams(t, docName, content, toolName)
+			params := src.parse(t, src.name, src.content, toolName)
 			for prop := range props {
 				optional, ok := params[prop]
 				if !ok {
-					t.Errorf("%s %s policy signature is missing schema property %q", docName, toolName, prop)
+					t.Errorf("%s %s signature is missing schema property %q", src.name, toolName, prop)
 					continue
 				}
 				wantOptional := !requiredSet[prop]
 				if optional != wantOptional {
-					t.Errorf("%s %s policy signature parameter %q optional=%v, want %v", docName, toolName, prop, optional, wantOptional)
+					t.Errorf("%s %s signature parameter %q optional=%v, want %v", src.name, toolName, prop, optional, wantOptional)
 				}
 			}
 			for param := range params {
 				if _, ok := props[param]; !ok {
-					t.Errorf("%s %s policy signature advertises unknown property %q not in schema", docName, toolName, param)
+					t.Errorf("%s %s signature advertises unknown property %q not in schema", src.name, toolName, param)
 				}
 			}
 		}
