@@ -5,6 +5,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/dop251/goja/ast"
+	"github.com/dop251/goja/unistring"
 )
 
 func TestScanASTHardening(t *testing.T) {
@@ -143,6 +146,371 @@ func TestScanASTHardening(t *testing.T) {
 			code: `return /abc/.test("abc")`,
 			want: hardeningRegExp,
 		},
+		// ES6 scanClass: FieldDefinition, MethodDefinition, ClassStaticBlock, ClassLiteral expressions.
+		{
+			name: "class_field_benign",
+			code: `class C { x = 1; static y = "ok"; }`,
+			want: 0,
+		},
+		{
+			name: "class_field_json",
+			code: `class C { x = JSON.stringify({ a: 1 }); }`,
+			want: hardeningJSON,
+		},
+		{
+			name: "class_field_typed_array",
+			code: `class C { static buf = new Uint8Array(8); }`,
+			want: hardeningTypedArray,
+		},
+		{
+			name: "class_field_regexp",
+			code: `class C { re = /foo/; }`,
+			want: hardeningRegExp,
+		},
+		{
+			name: "class_field_fail_closed",
+			code: `class C { x = eval("1"); }`,
+			want: hardeningAll,
+		},
+		{
+			name: "class_field_computed_key_json",
+			code: `class C { [JSON.stringify("k")] = 1; }`,
+			want: hardeningJSON,
+		},
+		{
+			name: "class_method_benign",
+			code: `class C { m(a) { return a + 1; } get v() { return 1; } set v(x) {} }`,
+			want: 0,
+		},
+		{
+			name: "class_method_json",
+			code: `class C { m() { return JSON.stringify(1); } }`,
+			want: hardeningJSON,
+		},
+		{
+			name: "class_method_typed_array",
+			code: `class C { m() { return new ArrayBuffer(8); } }`,
+			want: hardeningTypedArray,
+		},
+		{
+			name: "class_method_regexp",
+			code: `class C { m(s) { return /abc/.test(s); } }`,
+			want: hardeningRegExp,
+		},
+		{
+			name: "class_method_fail_closed",
+			code: `class C { m() { return Reflect.get(this, "x"); } }`,
+			want: hardeningAll,
+		},
+		{
+			name: "class_method_computed_key_typed_array",
+			code: `class C { [new Uint8Array(1).length]() { return 1; } }`,
+			want: hardeningTypedArray,
+		},
+		{
+			name: "class_static_block_benign",
+			code: `class C { static { const x = 1 + 2; } }`,
+			want: 0,
+		},
+		{
+			name: "class_static_block_json",
+			code: `class C { static { JSON.stringify({ a: 1 }); } }`,
+			want: hardeningJSON,
+		},
+		{
+			name: "class_static_block_typed_array",
+			code: `class C { static { new Uint8Array(4); } }`,
+			want: hardeningTypedArray,
+		},
+		{
+			name: "class_static_block_regexp",
+			code: `class C { static { /a+/.test("aa"); } }`,
+			want: hardeningRegExp,
+		},
+		{
+			name: "class_static_block_fail_closed",
+			code: `class C { static { eval("1"); } }`,
+			want: hardeningAll,
+		},
+		{
+			name: "class_expr_benign",
+			code: `const C = class { x = 1; m() { return this.x; } static { const y = 2; } }; C`,
+			want: 0,
+		},
+		{
+			name: "class_expr_json",
+			code: `const C = class { m() { return JSON.stringify(1); } }; C`,
+			want: hardeningJSON,
+		},
+		{
+			name: "class_expr_typed_array",
+			code: `const C = class { x = new Int32Array(2); }; C`,
+			want: hardeningTypedArray,
+		},
+		{
+			name: "class_expr_regexp",
+			code: `const C = class { static { /x/.test("x"); } }; C`,
+			want: hardeningRegExp,
+		},
+		{
+			name: "class_expr_fail_closed",
+			code: `const C = class { m() { return eval("1"); } }; C`,
+			want: hardeningAll,
+		},
+		// ES6 scanProperty: ObjectPattern identifier/string/numeric keys and SpreadElement.
+		{
+			name: "object_pattern_identifier_key_benign",
+			code: `const { foo: x } = obj; x`,
+			want: 0,
+		},
+		{
+			name: "object_pattern_identifier_key_json",
+			code: `const { JSON: j } = obj; j`,
+			want: hardeningJSON,
+		},
+		{
+			name: "object_pattern_identifier_key_typed_array",
+			code: `const { Uint8Array: U } = obj; U`,
+			want: hardeningTypedArray,
+		},
+		{
+			name: "object_pattern_identifier_key_regexp",
+			code: `const { RegExp: R } = obj; R`,
+			want: hardeningRegExp,
+		},
+		{
+			name: "object_pattern_identifier_key_fail_closed",
+			code: `const { eval: e } = obj; e`,
+			want: hardeningAll,
+		},
+		{
+			name: "object_pattern_string_key_benign",
+			code: `const { "foo": x } = obj; x`,
+			want: 0,
+		},
+		{
+			name: "object_pattern_string_key_json",
+			code: `const { "JSON": j } = obj; j`,
+			want: hardeningJSON,
+		},
+		{
+			name: "object_pattern_string_key_typed_array",
+			code: `const { "ArrayBuffer": AB } = obj; AB`,
+			want: hardeningTypedArray,
+		},
+		{
+			name: "object_pattern_string_key_regexp",
+			code: `const { "RegExp": R } = obj; R`,
+			want: hardeningRegExp,
+		},
+		{
+			name: "object_pattern_string_key_fail_closed",
+			code: `const { "constructor": c } = obj; c`,
+			want: hardeningAll,
+		},
+		{
+			name: "object_pattern_numeric_key_benign",
+			code: `const { 0: first } = arr; first`,
+			want: 0,
+		},
+		{
+			name: "object_pattern_numeric_key_guarded_default",
+			code: `const { 0: first = JSON.stringify(1) } = arr; first`,
+			want: hardeningJSON,
+		},
+		{
+			name: "object_literal_spread_benign",
+			code: `const o = { ...a, b: 1 }; o`,
+			want: 0,
+		},
+		{
+			name: "object_literal_spread_json",
+			code: `const o = { ...JSON.parse("{}") }; o`,
+			want: hardeningJSON,
+		},
+		{
+			name: "object_literal_spread_typed_array",
+			code: `const o = { ...new Uint8Array(2) }; o`,
+			want: hardeningTypedArray,
+		},
+		{
+			name: "object_pattern_rest_benign",
+			code: `const { a, ...rest } = obj; rest`,
+			want: 0,
+		},
+		{
+			name: "object_pattern_rest_guarded",
+			code: `let JSON; ({ a, ...JSON } = obj);`,
+			want: hardeningJSON,
+		},
+		// ES6 scanStmt & scanExpr: do-while, switch, try-finally, labelled, sequence,
+		// array pattern rest, optional chaining, private dot, yield, meta property,
+		// for-init expression, for-into expression.
+		{
+			name: "do_while_benign",
+			code: `let i = 0; do { i++; } while (i < 3); i`,
+			want: 0,
+		},
+		{
+			name: "do_while_guarded_body",
+			code: `let i = 0; do { JSON.stringify(i); i++; } while (i < 1);`,
+			want: hardeningJSON,
+		},
+		{
+			name: "do_while_guarded_test",
+			code: `let i = 0; do { i++; } while (/a/.test("b"));`,
+			want: hardeningRegExp,
+		},
+		{
+			name: "switch_benign",
+			code: `let r = 0; switch (x) { case 1: r = 1; break; default: r = 2; } r`,
+			want: 0,
+		},
+		{
+			name: "switch_guarded_case_test",
+			code: `switch (x) { case /a/.test("a"): break; default: break; }`,
+			want: hardeningRegExp,
+		},
+		{
+			name: "switch_guarded_consequent",
+			code: `switch (x) { case 1: JSON.stringify(1); break; default: break; }`,
+			want: hardeningJSON,
+		},
+		{
+			name: "switch_early_exit_fail_closed",
+			code: `switch (x) { case 1: eval("1"); break; case 2: JSON.stringify(2); break; }`,
+			want: hardeningAll,
+		},
+		{
+			name: "try_finally_benign",
+			code: `let x = 0; try { x = 1; } catch (e) { x = 2; } finally { x = 3; } x`,
+			want: 0,
+		},
+		{
+			name: "try_finally_guarded",
+			code: `try { 1; } finally { JSON.stringify(1); }`,
+			want: hardeningJSON,
+		},
+		{
+			name: "labelled_stmt_benign",
+			code: `outer: for (let i = 0; i < 2; i++) { break outer; }`,
+			want: 0,
+		},
+		{
+			name: "labelled_stmt_guarded",
+			code: `outer: { new Uint8Array(4); break outer; }`,
+			want: hardeningTypedArray,
+		},
+		{
+			name: "sequence_expr_benign",
+			code: `const x = (1, 2, 3); x`,
+			want: 0,
+		},
+		{
+			name: "sequence_expr_guarded",
+			code: `const x = (1, JSON.stringify(2)); x`,
+			want: hardeningJSON,
+		},
+		{
+			name: "array_pattern_rest_benign",
+			code: `const [a, ...rest] = arr; a`,
+			want: 0,
+		},
+		{
+			name: "array_pattern_rest_guarded_default",
+			code: `const [a = new Uint8Array(4), ...rest] = arr; a`,
+			want: hardeningTypedArray,
+		},
+		{
+			name: "array_pattern_rest_guarded_target",
+			code: `let JSON; [a, ...JSON] = arr;`,
+			want: hardeningJSON,
+		},
+		{
+			name: "optional_chain_benign",
+			code: `const x = obj?.a?.b; const y = fn?.(1); x`,
+			want: 0,
+		},
+		{
+			name: "optional_chain_guarded_json",
+			code: `const x = JSON?.stringify(1); x`,
+			want: hardeningJSON,
+		},
+		{
+			name: "optional_chain_guarded_regexp",
+			code: `const x = s?.match("a+"); x`,
+			want: hardeningRegExp,
+		},
+		{
+			name: "optional_chain_guarded_arg",
+			code: `const x = obj?.f?.(new Uint8Array(4)); x`,
+			want: hardeningTypedArray,
+		},
+		{
+			name: "private_dot_expr_benign",
+			code: `class C { #x = 1; get() { return this.#x; } }`,
+			want: 0,
+		},
+		{
+			name: "private_dot_expr_guarded",
+			code: `class C { #x = 1; get() { return (JSON.stringify(1), this).#x; } }`,
+			want: hardeningJSON,
+		},
+		{
+			name: "yield_expr_benign",
+			code: `function* g() { yield 1; }`,
+			want: 0,
+		},
+		{
+			name: "yield_expr_guarded",
+			code: `function* g() { yield new Uint8Array(4); }`,
+			want: hardeningTypedArray,
+		},
+		{
+			name: "meta_property_benign",
+			code: `function F() { return new.target; }`,
+			want: 0,
+		},
+		{
+			name: "for_loop_init_expr_benign",
+			code: `let i; for (i = 0; i < 3; i++) {}`,
+			want: 0,
+		},
+		{
+			name: "for_loop_init_expr_guarded",
+			code: `let i; for (i = JSON.stringify(1); false; ) {}`,
+			want: hardeningJSON,
+		},
+		{
+			name: "for_into_expr_benign",
+			code: `let x; for (x of [1, 2]) {}`,
+			want: 0,
+		},
+		{
+			name: "for_into_expr_guarded",
+			code: `let x; for (x of [new Uint8Array(4)]) {}`,
+			want: hardeningTypedArray,
+		},
+		{
+			name: "for_into_expr_target_guarded",
+			code: `for (JSON.x of [1]) {}`,
+			want: hardeningJSON,
+		},
+		{
+			name: "for_init_nil_and_var_and_for_in",
+			code: `for (; false; ) {} for (var i = 0; i < 1; i++) {} for (const k in obj) {} for (var m in obj) {}`,
+			want: 0,
+		},
+		{
+			name: "if_while_throw_conditional_arrow_template_spread_benign",
+			code: `const f = (x) => x ? [1, ...a] : ` + "`v=${x}`" + `; const g = () => { if (a) { while (false) {} } else { throw 1; } }; f(1)`,
+			want: 0,
+		},
+		{
+			name: "object_literal_early_exit_fail_closed",
+			code: `({ a: eval("1"), b: JSON.stringify(2) })`,
+			want: hardeningAll,
+		},
 	}
 
 	for _, tc := range tests {
@@ -156,6 +524,217 @@ func TestScanASTHardening(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Fatalf("compileScript(%q) hardening = %04b, want %04b", tc.code, got, tc.want)
+			}
+		})
+	}
+}
+
+type (
+	unknownASTStatement   struct{ ast.Statement }
+	unknownASTExpression  struct{ ast.Expression }
+	unknownASTClassElem   struct{ ast.ClassElement }
+	unknownASTForInit     struct{ ast.ForLoopInitializer }
+	unknownASTForInto     struct{ ast.ForInto }
+	unknownASTProperty    struct{ ast.Property }
+	unknownASTConciseBody struct{ ast.ConciseBody }
+)
+
+func TestScanASTHardeningSyntheticFailClosed(t *testing.T) {
+	ident := func(name string) *ast.Identifier {
+		return &ast.Identifier{Name: unistring.String(name)}
+	}
+	prog := func(stmts ...ast.Statement) *ast.Program {
+		return &ast.Program{Body: stmts}
+	}
+	exprStmt := func(e ast.Expression) ast.Statement {
+		return &ast.ExpressionStatement{Expression: e}
+	}
+
+	tests := []struct {
+		name string
+		prog *ast.Program
+		want vmHardeningFlags
+	}{
+		{
+			name: "nil_program_fails_closed",
+			prog: nil,
+			want: hardeningAll,
+		},
+		{
+			name: "bad_statement_fails_closed",
+			prog: prog(&ast.BadStatement{}),
+			want: hardeningAll,
+		},
+		{
+			name: "bad_expression_fails_closed",
+			prog: prog(exprStmt(&ast.BadExpression{})),
+			want: hardeningAll,
+		},
+		{
+			name: "unknown_statement_fails_closed",
+			prog: prog(&unknownASTStatement{}),
+			want: hardeningAll,
+		},
+		{
+			name: "unknown_expression_fails_closed",
+			prog: prog(exprStmt(&unknownASTExpression{})),
+			want: hardeningAll,
+		},
+		{
+			name: "unknown_class_element_fails_closed",
+			prog: prog(&ast.ClassDeclaration{
+				Class: &ast.ClassLiteral{
+					Body: []ast.ClassElement{nil, &unknownASTClassElem{}},
+				},
+			}),
+			want: hardeningAll,
+		},
+		{
+			name: "class_body_early_exit_after_fail_closed",
+			prog: prog(&ast.ClassDeclaration{
+				Class: &ast.ClassLiteral{
+					Body: []ast.ClassElement{
+						&ast.FieldDefinition{Key: ident("a"), Initializer: ident("eval")},
+						&ast.FieldDefinition{Key: ident("b"), Initializer: ident("JSON")},
+					},
+				},
+			}),
+			want: hardeningAll,
+		},
+		{
+			name: "unknown_for_init_fails_closed",
+			prog: prog(&ast.ForStatement{
+				Initializer: &unknownASTForInit{},
+			}),
+			want: hardeningAll,
+		},
+		{
+			name: "unknown_for_into_fails_closed",
+			prog: prog(&ast.ForOfStatement{
+				Into: &unknownASTForInto{},
+			}),
+			want: hardeningAll,
+		},
+		{
+			name: "unknown_property_in_object_literal_fails_closed",
+			prog: prog(exprStmt(&ast.ObjectLiteral{
+				Value: []ast.Property{&unknownASTProperty{}},
+			})),
+			want: hardeningAll,
+		},
+		{
+			name: "unknown_property_in_object_pattern_fails_closed",
+			prog: prog(exprStmt(&ast.ObjectPattern{
+				Properties: []ast.Property{
+					&ast.PropertyKeyed{Key: ident("eval"), Value: ident("x")},
+					&ast.PropertyKeyed{Key: ident("a"), Value: ident("b")},
+				},
+			})),
+			want: hardeningAll,
+		},
+		{
+			name: "unknown_property_in_object_pattern_default_fails_closed",
+			prog: prog(exprStmt(&ast.ObjectPattern{
+				Properties: []ast.Property{nil, &unknownASTProperty{}},
+			})),
+			want: hardeningAll,
+		},
+		{
+			name: "unknown_arrow_concise_body_fails_closed",
+			prog: prog(exprStmt(&ast.ArrowFunctionLiteral{
+				Body: &unknownASTConciseBody{},
+			})),
+			want: hardeningAll,
+		},
+		{
+			name: "synthetic_object_pattern_identifier_key_json",
+			prog: prog(exprStmt(&ast.ObjectPattern{
+				Properties: []ast.Property{
+					&ast.PropertyKeyed{Key: ident("JSON"), Value: ident("j")},
+				},
+			})),
+			want: hardeningJSON,
+		},
+		{
+			name: "synthetic_case_statement_guarded",
+			prog: prog(&ast.CaseStatement{
+				Test:       ident("JSON"),
+				Consequent: []ast.Statement{exprStmt(ident("x"))},
+			}),
+			want: hardeningJSON,
+		},
+		{
+			name: "synthetic_catch_statement_guarded",
+			prog: prog(&ast.CatchStatement{
+				Parameter: ident("e"),
+				Body:      &ast.BlockStatement{List: []ast.Statement{exprStmt(ident("Uint8Array"))}},
+			}),
+			want: hardeningTypedArray,
+		},
+		{
+			name: "synthetic_switch_with_nil_case_benign",
+			prog: prog(&ast.SwitchStatement{
+				Discriminant: ident("x"),
+				Body:         []*ast.CaseStatement{nil},
+			}),
+			want: 0,
+		},
+		{
+			name: "synthetic_property_keyed_expr_guarded",
+			prog: prog(exprStmt(&ast.PropertyKeyed{
+				Key:   ident("a"),
+				Value: ident("JSON"),
+			})),
+			want: hardeningJSON,
+		},
+		{
+			name: "synthetic_property_short_expr_guarded",
+			prog: prog(exprStmt(&ast.PropertyShort{
+				Name: *ident("RegExp"),
+			})),
+			want: hardeningRegExp,
+		},
+		{
+			name: "synthetic_binding_expr_guarded",
+			prog: prog(exprStmt(&ast.Binding{
+				Target:      ident("x"),
+				Initializer: ident("ArrayBuffer"),
+			})),
+			want: hardeningTypedArray,
+		},
+		{
+			name: "synthetic_meta_property_guarded",
+			prog: prog(exprStmt(&ast.MetaProperty{
+				Meta:     ident("new"),
+				Property: ident("JSON"),
+			})),
+			want: hardeningJSON,
+		},
+		{
+			name: "synthetic_await_expr_guarded",
+			prog: prog(exprStmt(&ast.AwaitExpression{
+				Argument: ident("JSON"),
+			})),
+			want: hardeningJSON,
+		},
+		{
+			name: "synthetic_nil_children_safe",
+			prog: prog(
+				&ast.ClassDeclaration{Class: nil},
+				&ast.FunctionDeclaration{Function: nil},
+				&ast.ForOfStatement{Into: nil},
+				&ast.VariableStatement{List: []*ast.Binding{nil}},
+				exprStmt(&ast.ArrowFunctionLiteral{ParameterList: nil, Body: nil}),
+			),
+			want: 0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := scanASTHardening(tc.prog)
+			if got != tc.want {
+				t.Fatalf("scanASTHardening(%s) = %04b, want %04b", tc.name, got, tc.want)
 			}
 		})
 	}
@@ -215,6 +794,41 @@ func TestASTGatedHardeningEnforcesAllocAndReDoS(t *testing.T) {
 				name:        "dynamic_Object_getOwnPropertyDescriptor_ArrayBuffer",
 				code:        `const C = Object.getOwnPropertyDescriptor(globalThis, "ArrayBuffer").value; new C(17 * 1024 * 1024)`,
 				wantBuiltin: "ArrayBuffer",
+			},
+			{
+				name:        "es6_class_static_block_Uint8Array",
+				code:        `class C { static { new Uint8Array(17 * 1024 * 1024); } }`,
+				wantBuiltin: "Uint8Array",
+			},
+			{
+				name:        "es6_class_field_initializer_ArrayBuffer",
+				code:        `class C { buf = new ArrayBuffer(17 * 1024 * 1024); } new C()`,
+				wantBuiltin: "ArrayBuffer",
+			},
+			{
+				name:        "es6_destructuring_object_pattern_Uint8Array",
+				code:        `const { "Uint8Array": U } = globalThis; new U(17 * 1024 * 1024)`,
+				wantBuiltin: "Uint8Array",
+			},
+			{
+				name:        "es6_destructuring_default_initializer_Uint8Array",
+				code:        `const { buf = new Uint8Array(17 * 1024 * 1024) } = {}; buf`,
+				wantBuiltin: "Uint8Array",
+			},
+			{
+				name:        "es6_switch_Uint8Array",
+				code:        `switch (1) { case 1: new Uint8Array(17 * 1024 * 1024); break; }`,
+				wantBuiltin: "Uint8Array",
+			},
+			{
+				name:        "es6_try_finally_ArrayBuffer",
+				code:        `try { 1; } finally { new ArrayBuffer(17 * 1024 * 1024); }`,
+				wantBuiltin: "ArrayBuffer",
+			},
+			{
+				name:        "es6_optional_chain_JSON_stringify",
+				code:        `const s = "a".repeat(1024 * 1024); JSON?.stringify([s,s,s,s,s,s,s,s,s,s,s,s,s,s,s,s,s])`,
+				wantBuiltin: "JSON.stringify",
 			},
 		}
 
@@ -287,6 +901,34 @@ func TestASTGatedHardeningEnforcesAllocAndReDoS(t *testing.T) {
 			{
 				name: "Reflect_get_RegExp",
 				code: `const R = Reflect.get(globalThis, "RegExp"); new R("(a+)+(?=b)").test("a".repeat(32) + "!")`,
+			},
+			{
+				name: "es6_class_static_block_redos",
+				code: `class C { static { /(a+)+(?=b)/.test("a".repeat(32) + "!"); } }`,
+			},
+			{
+				name: "es6_class_field_initializer_redos",
+				code: `class C { hit = /(a+)+(?=b)/.test("a".repeat(32) + "!"); } new C()`,
+			},
+			{
+				name: "es6_destructuring_object_pattern_redos",
+				code: `const { "RegExp": R } = globalThis; new R("(a+)+(?=b)").test("a".repeat(32) + "!")`,
+			},
+			{
+				name: "es6_destructuring_array_default_redos",
+				code: `const [hit = /(a+)+(?=b)/.test("a".repeat(32) + "!")] = []; hit`,
+			},
+			{
+				name: "es6_switch_redos",
+				code: `switch (1) { case 1: /(a+)+(?=b)/.test("a".repeat(32) + "!"); break; }`,
+			},
+			{
+				name: "es6_try_finally_redos",
+				code: `try { 1; } finally { /(a+)+(?=b)/.test("a".repeat(32) + "!"); }`,
+			},
+			{
+				name: "es6_optional_chain_match_redos",
+				code: `const s = "a".repeat(32) + "!"; s?.match?.("(a+)+(?=b)")`,
 			},
 		}
 

@@ -103,7 +103,7 @@ func classifyHardeningName(name string) vmHardeningFlags {
 // AST nodes and dynamic property accesses fail closed to hardeningAll.
 func scanASTHardening(prog *ast.Program) vmHardeningFlags {
 	if prog == nil {
-		return 0
+		return hardeningAll
 	}
 	s := astHardeningScanner{}
 	for _, stmt := range prog.Body {
