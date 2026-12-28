@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"context"
 	"math"
 	"strings"
@@ -1061,4 +1062,406 @@ func TestGojaLimits_ArrayProtoRemainingBuiltins(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestGojaLimits_ArrayCopyMethodsParity(t *testing.T) {
+	wrappedVM, _ := newAllocLimitedVM(t, defaultMaxJSAllocBytes)
+	rawVM := goja.New()
+
+	cases := []struct {
+		name string
+		expr string
+	}{
+		{
+			name: "toReversed non-mutating and dense sparse conversion",
+			expr: `
+				(() => {
+					const a = [1, , 3];
+					const r = a.toReversed();
+					return [
+						a.length, 1 in a, a[0], a[2],
+						r.length, 0 in r, 1 in r, 2 in r,
+						r[0], String(r[1]), r[2],
+						r !== a, Array.isArray(r)
+					].join("|");
+				})()
+			`,
+		},
+		{
+			name: "toReversed array-like and subclass returns plain Array",
+			expr: `
+				(() => {
+					class Sub extends Array {
+						static get [Symbol.species]() { return Sub; }
+					}
+					const sub = new Sub("x", "y");
+					const r1 = sub.toReversed();
+					const r2 = Array.prototype.toReversed.call({ 0: "a", 2: "c", length: 3 });
+					return [
+						Array.isArray(r1), !(r1 instanceof Sub), r1.join(","),
+						r2.length, 1 in r2, r2.map(v => String(v)).join(",")
+					].join("|");
+				})()
+			`,
+		},
+		{
+			name: "toSorted default lexicographical, undefined/holes at end, non-mutating",
+			expr: `
+				(() => {
+					const a = [10, undefined, 2, , 1];
+					const s = a.toSorted();
+					return [
+						a[0], a[2], 3 in a,
+						s.length, 3 in s, 4 in s,
+						s.map(v => String(v)).join(","),
+						s !== a
+					].join("|");
+				})()
+			`,
+		},
+		{
+			name: "toSorted custom comparator stability and skips undefined",
+			expr: `
+				(() => {
+					const calls = [];
+					const a = [
+						{ k: 2, id: "a" },
+						undefined,
+						{ k: 1, id: "b" },
+						{ k: 2, id: "c" },
+						{ k: 1, id: "d" }
+					];
+					const s = a.toSorted((x, y) => {
+						calls.push(x.id + ":" + y.id);
+						return x.k - y.k;
+					});
+					const hasUndefCall = calls.some(c => c.includes("undefined"));
+					return [
+						hasUndefCall,
+						s.slice(0, 4).map(o => o.id).join(","),
+						s[4] === undefined, 4 in s,
+						a[0].id
+					].join("|");
+				})()
+			`,
+		},
+		{
+			name: "toSorted length 0 and 1 return new plain Array",
+			expr: `
+				(() => {
+					const empty = [];
+					const one = [42];
+					const se = empty.toSorted();
+					const so = one.toSorted();
+					const sparseOne = Array.prototype.toSorted.call({ length: 1 });
+					return [
+						se !== empty, se.length,
+						so !== one, so[0],
+						sparseOne.length, 0 in sparseOne, String(sparseOne[0])
+					].join("|");
+				})()
+			`,
+		},
+		{
+			name: "toSpliced various arg counts, negative/clamped bounds, dense output, non-mutating",
+			expr: `
+				(() => {
+					const a = [1, , 3, 4];
+					const r0 = a.toSpliced();
+					const r1 = a.toSpliced(2);
+					const r2 = a.toSpliced(1, 2, "x", "y", "z");
+					const r3 = a.toSpliced(-2, 1, 99);
+					const r4 = a.toSpliced(-100, -5, "head");
+					const r5 = a.toSpliced(100, Infinity, "tail");
+					const r6 = a.toSpliced(1, undefined, "ins");
+					const r7 = Array.prototype.toSpliced.call({ 0: "a", 2: "c", length: 3 }, 1, 1, "b");
+					return [
+						1 in a, a.length,
+						r0 !== a, 1 in r0, r0.map(String).join(","),
+						r1.map(String).join(","),
+						r2.map(String).join(","),
+						r3.map(String).join(","),
+						r4.map(String).join(","),
+						r5.map(String).join(","),
+						r6.map(String).join(","),
+						r7.join(",")
+					].join("|");
+				})()
+			`,
+		},
+		{
+			name: "with positive/negative/fractional/NaN/undefined index, dense output, skips getter at target",
+			expr: `
+				(() => {
+					const a = [10, , 30];
+					const w1 = a.with(0, 99);
+					const w2 = a.with(-1, 77);
+					const w3 = a.with(1.9, 55);
+					const w4 = a.with(NaN, 11);
+					const w5 = a.with(undefined, 22);
+					let readIdx1 = false;
+					const obj = {
+						length: 3,
+						0: "a",
+						get 1() { readIdx1 = true; return "boom"; },
+						2: "c"
+					};
+					const w6 = Array.prototype.with.call(obj, 1, "B");
+					return [
+						1 in a, a[0],
+						1 in w1, w1.map(String).join(","),
+						w2.map(String).join(","),
+						w3.map(String).join(","),
+						w4.map(String).join(","),
+						w5.map(String).join(","),
+						readIdx1, w6.join(",")
+					].join("|");
+				})()
+			`,
+		},
+	}
+
+	for _, tc := range cases {
+		assertParityString(t, wrappedVM, rawVM, tc.name, tc.expr)
+	}
+
+	errorCases := []struct {
+		name    string
+		expr    string
+		wantErr string
+	}{
+		{name: "toReversed null this", expr: `Array.prototype.toReversed.call(null)`, wantErr: "TypeError"},
+		{name: "toReversed undefined this", expr: `Array.prototype.toReversed.call(undefined)`, wantErr: "TypeError"},
+		{name: "toSorted null this", expr: `Array.prototype.toSorted.call(null)`, wantErr: "TypeError"},
+		{name: "toSorted undefined this", expr: `Array.prototype.toSorted.call(undefined)`, wantErr: "TypeError"},
+		{name: "toSorted non-callable comparator", expr: `[1, 2].toSorted(123)`, wantErr: "TypeError"},
+		{name: "toSorted null comparator", expr: `[1, 2].toSorted(null)`, wantErr: "TypeError"},
+		{name: "toSpliced null this", expr: `Array.prototype.toSpliced.call(null, 0, 0)`, wantErr: "TypeError"},
+		{name: "toSpliced undefined this", expr: `Array.prototype.toSpliced.call(undefined, 0, 0)`, wantErr: "TypeError"},
+		{name: "with null this", expr: `Array.prototype.with.call(null, 0, 1)`, wantErr: "TypeError"},
+		{name: "with undefined this", expr: `Array.prototype.with.call(undefined, 0, 1)`, wantErr: "TypeError"},
+		{name: "with index equal to length", expr: `[1, 2].with(2, 9)`, wantErr: "RangeError"},
+		{name: "with index below -length", expr: `[1, 2].with(-3, 9)`, wantErr: "RangeError"},
+		{name: "with +Infinity index", expr: `[1, 2].with(Infinity, 9)`, wantErr: "RangeError"},
+		{name: "with -Infinity index", expr: `[1, 2].with(-Infinity, 9)`, wantErr: "RangeError"},
+		{name: "with empty array index 0", expr: `[].with(0, 1)`, wantErr: "RangeError"},
+	}
+
+	for _, tc := range errorCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, gotErr := wrappedVM.RunString(tc.expr)
+			_, wantErr := rawVM.RunString(tc.expr)
+			if gotErr == nil || !strings.Contains(gotErr.Error(), tc.wantErr) {
+				t.Fatalf("expected %s from wrapped VM for %s, got: %v", tc.wantErr, tc.name, gotErr)
+			}
+			if wantErr == nil || !strings.Contains(wantErr.Error(), tc.wantErr) {
+				t.Fatalf("expected %s from raw VM for %s, got: %v", tc.wantErr, tc.name, wantErr)
+			}
+		})
+	}
+}
+
+func TestGojaLimits_ArrayCopyMethodsSmallCapBoundaries(t *testing.T) {
+	// 256 bytes => maxJSElems = 16.
+	tightVM, _ := newAllocLimitedVM(t, 256)
+
+	okCases := []struct {
+		name string
+		expr string
+		want string
+	}{
+		{name: "toReversed exact cap 16", expr: `Array.prototype.toReversed.call({ length: 16, 0: "a" }).length`, want: "16"},
+		{name: "toSorted exact cap 16", expr: `Array.prototype.toSorted.call({ length: 16, 0: "a" }).length`, want: "16"},
+		{name: "toSpliced exact cap 16", expr: `Array.prototype.toSpliced.call({ length: 14 }, 0, 0, 1, 2).length`, want: "16"},
+		{name: "with exact cap 16", expr: `Array.prototype.with.call({ length: 16 }, 15, "z")[15]`, want: "z"},
+	}
+	for _, tc := range okCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := tightVM.RunString(tc.expr)
+			if err != nil {
+				t.Fatalf("unexpected error for %s: %v", tc.name, err)
+			}
+			if got.String() != tc.want {
+				t.Fatalf("%s = %q, want %q", tc.name, got.String(), tc.want)
+			}
+		})
+	}
+
+	rejectCases := []struct {
+		name        string
+		expr        string
+		wantBuiltin string
+	}{
+		{name: "toReversed over cap 17", expr: `Array.prototype.toReversed.call({ length: 17 })`, wantBuiltin: "Array.prototype.toReversed"},
+		{name: "toSorted over cap 17", expr: `Array.prototype.toSorted.call({ length: 17 })`, wantBuiltin: "Array.prototype.toSorted"},
+		{name: "toSpliced source length over cap 17", expr: `Array.prototype.toSpliced.call({ length: 17 }, 0, 17)`, wantBuiltin: "Array.prototype.toSpliced"},
+		{name: "toSpliced newLen overflow 15+2=17", expr: `Array.prototype.toSpliced.call({ length: 15 }, 0, 0, 1, 2)`, wantBuiltin: "Array.prototype.toSpliced"},
+		{name: "with over cap 17", expr: `Array.prototype.with.call({ length: 17 }, 0, 1)`, wantBuiltin: "Array.prototype.with"},
+	}
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := tightVM.RunString(tc.expr)
+			if err == nil || !strings.Contains(err.Error(), "RangeError") || !strings.Contains(err.Error(), tc.wantBuiltin) {
+				t.Fatalf("expected RangeError(%s) for %s, got: %v", tc.wantBuiltin, tc.name, err)
+			}
+		})
+	}
+}
+
+func TestGojaLimits_ArrayCopyMethodsSandboxAndTimeout(t *testing.T) {
+	tmp := t.TempDir()
+	limitStr := fmt.Sprintf("%d", defaultMaxJSAllocBytes)
+
+	allocCases := []struct {
+		name        string
+		code        string
+		wantBuiltin string
+	}{
+		{name: "toReversed_2M", code: `return Array.prototype.toReversed.call({length: 2000000}).length;`, wantBuiltin: "Array.prototype.toReversed"},
+		{name: "toSorted_2M", code: `return Array.prototype.toSorted.call({length: 2000000}).length;`, wantBuiltin: "Array.prototype.toSorted"},
+		{name: "toSpliced_2M", code: `return Array.prototype.toSpliced.call({length: 2000000}, 0, 0).length;`, wantBuiltin: "Array.prototype.toSpliced"},
+		{name: "with_2M", code: `return Array.prototype.with.call({length: 2000000}, 0, 1).length;`, wantBuiltin: "Array.prototype.with"},
+	}
+
+	for _, readOnly := range []bool{true, false} {
+		mode := "code_exec"
+		if readOnly {
+			mode = "code_read"
+		}
+		for _, tc := range allocCases {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				start := time.Now()
+				res := runCodeExec(ExecRequest{
+					Cwd:       tmp,
+					ReadOnly:  readOnly,
+					TimeoutMs: 5000,
+					Code:      tc.code,
+				})
+				elapsed := time.Since(start)
+				if res.Error == "" || !strings.Contains(res.Error, "RangeError") || !strings.Contains(res.Error, tc.wantBuiltin) || !strings.Contains(res.Error, limitStr) {
+					t.Fatalf("expected RangeError(%s, %s), got err=%q res=%#v", tc.wantBuiltin, limitStr, res.Error, res.Result)
+				}
+				if elapsed > 1000*time.Millisecond {
+					t.Fatalf("%s did not fail fast: took %v", tc.name, elapsed)
+				}
+			})
+		}
+
+		t.Run(mode+"/toReversed_5M_timeout300_fails_fast", func(t *testing.T) {
+			start := time.Now()
+			res := runCodeExec(ExecRequest{
+				Cwd:       tmp,
+				ReadOnly:  readOnly,
+				TimeoutMs: 300,
+				Code:      `return Array.prototype.toReversed.call({length: 5000000}).length;`,
+			})
+			elapsed := time.Since(start)
+			if !strings.Contains(res.Error, "RangeError") || !strings.Contains(res.Error, "Array.prototype.toReversed") {
+				t.Fatalf("expected RangeError for toReversed(5M), got err=%q res=%#v", res.Error, res.Result)
+			}
+			if elapsed > 500*time.Millisecond {
+				t.Fatalf("toReversed(5M) did not fail fast: took %v", elapsed)
+			}
+		})
+
+		t.Run(mode+"/hardening_non_configurable_non_writable", func(t *testing.T) {
+			res := runCodeExec(ExecRequest{
+				Cwd:       tmp,
+				ReadOnly:  readOnly,
+				TimeoutMs: 5000,
+				Code: `
+					for (const name of ["toReversed", "toSorted", "toSpliced", "with"]) {
+						delete Array.prototype[name];
+						Array.prototype[name] = function() { return []; };
+					}
+					const results = [];
+					for (const fn of [
+						() => Array.prototype.toReversed.call({length: 2000000}),
+						() => Array.prototype.toSorted.call({length: 2000000}),
+						() => Array.prototype.toSpliced.call({length: 2000000}, 0, 0),
+						() => Array.prototype.with.call({length: 2000000}, 0, 1),
+					]) {
+						try { fn(); results.push(false); } catch (e) { results.push(e instanceof RangeError); }
+					}
+					return results.every(Boolean);
+				`,
+			})
+			if res.Error != "" || res.Result != true {
+				t.Fatalf("hardening check failed (mode=%s): err=%q res=%#v", mode, res.Error, res.Result)
+			}
+		})
+	}
+
+	// Verify deadline checks abort large valid inputs within timeoutMs and
+	// that a persistent session recovers cleanly afterwards.
+	timeoutCases := []struct {
+		name string
+		code string
+	}{
+		{
+			name: "toReversed",
+			code: `
+				const arr = new Array(500000);
+				for (let i = 0; i < 100; i++) arr.toReversed();
+				return "done";
+			`,
+		},
+		{
+			name: "toSorted",
+			code: `
+				const arr = new Array(500000);
+				for (let i = 0; i < 100; i++) arr.toSorted();
+				return "done";
+			`,
+		},
+		{
+			name: "toSpliced",
+			code: `
+				const arr = new Array(500000);
+				for (let i = 0; i < 100; i++) arr.toSpliced(0, 0);
+				return "done";
+			`,
+		},
+		{
+			name: "with",
+			code: `
+				const arr = new Array(500000);
+				for (let i = 0; i < 100; i++) arr.with(0, 1);
+				return "done";
+			`,
+		},
+	}
+
+	for _, tc := range timeoutCases {
+		t.Run("timeout_and_session_recovery/"+tc.name, func(t *testing.T) {
+			sessID := fmt.Sprintf("es2023-copy-timeout-%s-%d", tc.name, time.Now().UnixNano())
+			start := time.Now()
+			res := runCodeExec(ExecRequest{
+				Cwd:       tmp,
+				ReadOnly:  true,
+				SessionId: sessID,
+				TimeoutMs: 80,
+				Code:      tc.code,
+			})
+			elapsed := time.Since(start)
+			if res.Error == "" || !strings.Contains(strings.ToLower(res.Error), "timeout") {
+				t.Fatalf("expected timeout error for %s, got err=%q res=%#v", tc.name, res.Error, res.Result)
+			}
+			if elapsed > 2000*time.Millisecond {
+				t.Fatalf("%s ignored timeoutMs: took %v", tc.name, elapsed)
+			}
+
+			// Verify persistent session recovers cleanly after vm.ClearInterrupt.
+			okRes := runCodeExec(ExecRequest{
+				Cwd:       tmp,
+				ReadOnly:  true,
+				SessionId: sessID,
+				TimeoutMs: 2000,
+				Code:      `return [3, 1, 2].toSorted().join(",");`,
+			})
+			if okRes.Error != "" || okRes.Result != "1,2,3" {
+				t.Fatalf("session did not recover cleanly after %s timeout: err=%q res=%#v", tc.name, okRes.Error, okRes.Result)
+			}
+		})
+	}
 }
