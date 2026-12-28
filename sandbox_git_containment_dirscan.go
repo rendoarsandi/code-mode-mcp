@@ -234,6 +234,9 @@ func validateGitObjectsDirEntriesWithLimitAndOpen(
 			f, err = openDir(cleanObjects)
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {
+					if fp != nil {
+						fp.recordAbsent(cleanObjects)
+					}
 					return nil
 				}
 				if isGitContainmentDirNotDirError(err) {
