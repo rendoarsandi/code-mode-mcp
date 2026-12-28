@@ -64,9 +64,15 @@ type vmRegExpBudget struct {
 	guard       *regExpGuard
 
 	// Demand-driven per-VM hardening state (owned exclusively by the VM goroutine).
-	maxAllocBytes  int64
-	baselineDone   bool
-	jsonDone       bool
+	maxAllocBytes        int64
+	stringProtoDone      bool
+	stringStaticDone     bool
+	arrayJoinDone        bool
+	arrayFromDone        bool
+	arrayProtoDone       bool
+	uriEncodeDone        bool
+	functionApplyDone    bool
+	jsonDone             bool
 	typedArrayDone       bool
 	regExpDone           bool
 	reflectDone          bool

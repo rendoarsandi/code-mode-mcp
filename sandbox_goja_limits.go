@@ -211,6 +211,15 @@ func installBaselineAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegE
 	wrapArrayProtoAllocBuiltins(vm, rangeErrorCtor, maxBytes, budget)
 	wrapGlobalURIEncodeBuiltins(vm, rangeErrorCtor, maxBytes, budget)
 	wrapFunctionProtoApply(vm, rangeErrorCtor, getTAMeta, maxBytes, budget)
+	if budget != nil {
+		budget.stringProtoDone = true
+		budget.stringStaticDone = true
+		budget.arrayJoinDone = true
+		budget.arrayFromDone = true
+		budget.arrayProtoDone = true
+		budget.uriEncodeDone = true
+		budget.functionApplyDone = true
+	}
 }
 
 // installJSONAllocLimits installs the JSON.stringify allocation cap on demand.
