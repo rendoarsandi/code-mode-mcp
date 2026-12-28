@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"math/big"
@@ -12,17 +13,20 @@ import (
 	"unicode/utf8"
 
 	"github.com/dop251/goja"
+	"golang.org/x/text/cases"
+	"golang.org/x/text/language"
+	"golang.org/x/text/transform"
+	"golang.org/x/text/unicode/norm"
 )
 
 // defaultMaxJSAllocBytes caps any single native allocation inside wrapped Goja
-// builtins (String.prototype.repeat/padStart/padEnd/concat/replace/replaceAll/split,
-// Array.prototype.join/fill/concat/flat, %TypedArray%.prototype.join, JSON.stringify,
-// encodeURIComponent, encodeURI, escape, ArrayBuffer, and TypedArray constructors)
-// to 16 MiB, well below the 64 MiB execLedger read quota.
-// Array.from, Array.prototype.join/fill/concat/flat/slice/splice/map/flatMap/filter/
-// copyWithin/reverse/sort/toReversed/toSorted/toSpliced/with, %TypedArray%.prototype.join,
-// JSON.stringify, ArrayBuffer, and TypedArray constructors) to 16 MiB, well below the
-// 64 MiB execLedger read quota.
+// builtins (String.prototype.repeat/padStart/padEnd/concat/replace/replaceAll/split/
+// normalize/toUpperCase/toLowerCase/toLocaleUpperCase/toLocaleLowerCase,
+// Array.from, Array.prototype.join/toLocaleString/fill/concat/flat/slice/splice/map/flatMap/
+// filter/copyWithin/reverse/sort/toReversed/toSorted/toSpliced/with/indexOf/lastIndexOf/
+// includes/forEach/some/every/reduce/reduceRight/unshift/shift, %TypedArray%.prototype.join/
+// toLocaleString, JSON.stringify, encodeURIComponent, encodeURI, escape, ArrayBuffer, and
+// TypedArray constructors) to 16 MiB, well below the 64 MiB execLedger read quota.
 const defaultMaxJSAllocBytes int64 = 16 * 1024 * 1024
 
 // maxJSApplyArgs caps the argument list length accepted by Function.prototype.apply,
@@ -441,6 +445,30 @@ func (b *boundedStringBuilder) writeString(s string) {
 	}
 }
 
+func (b *boundedStringBuilder) writeBytes(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	n := int64(len(p))
+	if n > b.maxBytes-b.totalUTF8 {
+		throwAllocRangeError(b.vm, b.rangeErrorCtor, b.builtin, b.maxBytes)
+	}
+	b.totalUTF8 += n
+	if b.cur == nil {
+		capSz := len(p)
+		if capSz < 256 {
+			capSz = 256
+		}
+		b.cur = make([]byte, 0, capSz)
+	} else if len(b.cur)+len(p) > cap(b.cur) {
+		b.flushSlab(len(p))
+	}
+	b.cur = append(b.cur, p...)
+	if b.totalUTF8 > b.maxBytes/2 {
+		b.checkUTF16Bound()
+	}
+}
+
 func (b *boundedStringBuilder) writeASCIIByte(c byte) {
 	if 1 > b.maxBytes-b.totalUTF8 {
 		throwAllocRangeError(b.vm, b.rangeErrorCtor, b.builtin, b.maxBytes)
@@ -705,6 +733,251 @@ func byteOffsetToUTF16Pos(s string, byteOff int) int {
 	}
 	u16, _ := stringUTF16Stats(s[:byteOff])
 	return int(u16)
+}
+
+const boundedTransformChunkSize = 32 * 1024
+
+var gojaLowerFixupPattern = []byte{0xCD, 0x85, 0xCF, 0x82} // U+0345 + U+03C2
+
+// gojaLowerFixup reproduces Goja's toLower workaround for (!U+03B1, U+0345, U+03C2) -> U+03C3
+// across streaming chunk boundaries without materializing a full []rune slice.
+type gojaLowerFixup struct {
+	prev2 rune
+	prev1 rune
+}
+
+func newGojaLowerFixup() *gojaLowerFixup {
+	return &gojaLowerFixup{prev2: -1, prev1: -1}
+}
+
+func (f *gojaLowerFixup) apply(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	if f.prev2 != 0x03b1 && f.prev1 == 0x0345 && len(p) >= 2 && p[0] == 0xCF && p[1] == 0x82 {
+		p[1] = 0x83
+	}
+	off := 0
+	for {
+		rel := bytes.Index(p[off:], gojaLowerFixupPattern)
+		if rel < 0 {
+			break
+		}
+		idx := off + rel
+		precededByAlpha := false
+		if idx == 0 {
+			precededByAlpha = f.prev1 == 0x03b1
+		} else if idx >= 2 && p[idx-2] == 0xCE && p[idx-1] == 0xB1 {
+			precededByAlpha = true
+		}
+		if !precededByAlpha {
+			p[idx+3] = 0x83
+		}
+		off = idx + 4
+	}
+	r1, sz1 := utf8.DecodeLastRune(p)
+	if sz1 < len(p) {
+		r2, _ := utf8.DecodeLastRune(p[:len(p)-sz1])
+		f.prev2 = r2
+		f.prev1 = r1
+	} else {
+		f.prev2 = f.prev1
+		f.prev1 = r1
+	}
+}
+
+// classifyUndLowerRune returns how rune r affects golang.org/x/text/cases's
+// undLowerCaser inter-word state:
+//   - 1: resets to inter-word (NotCasedAndNotCaseIgnorable)
+//   - -1: enters mid-word (Cased)
+//   - 0: preserves current inter-word state (CaseIgnorable and not Cased)
+func classifyUndLowerRune(caser cases.Caser, r rune) int {
+	if r < utf8.RuneSelf {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+			return -1
+		}
+		// ASCII case-ignorable runes per Unicode DerivedCoreProperties:
+		// '\'' (0x27), '.' (0x2E), ':' (0x3A), '^' (0x5E), '`' (0x60)
+		if r == '\'' || r == '.' || r == ':' || r == '^' || r == '`' {
+			return 0
+		}
+		return 1
+	}
+	var src [16]byte
+	var dst [32]byte
+	src[0] = 'a'
+	n := utf8.EncodeRune(src[1:], r)
+	src[1+n] = 0xCE
+	src[2+n] = 0xA3 // U+03A3 (Σ)
+	nDst, _, _ := caser.Transform(dst[:], src[:3+n], true)
+	if nDst >= 2 && dst[nDst-2] == 0xCF && dst[nDst-1] == 0x83 { // σ
+		return 1
+	}
+	nDst, _, _ = caser.Transform(dst[:], src[1:3+n], true)
+	if nDst >= 2 && dst[nDst-2] == 0xCF && dst[nDst-1] == 0x82 { // ς
+		return -1
+	}
+	return 0
+}
+
+func updateUndLowerInterWord(caser cases.Caser, consumed []byte, interWord bool) bool {
+	for len(consumed) > 0 {
+		r, sz := utf8.DecodeLastRune(consumed)
+		consumed = consumed[:len(consumed)-sz]
+		switch classifyUndLowerRune(caser, r) {
+		case 1:
+			return true
+		case -1:
+			return false
+		}
+	}
+	return interWord
+}
+
+// runBoundedTransform streams s through tr into a boundedStringBuilder, checking
+// budget.checkDeadline(vm) on every chunk and failing closed with RangeError as
+// soon as output UTF-8 or UTF-16 bytes exceed maxBytes.
+func runBoundedTransform(
+	vm *goja.Runtime,
+	rangeErrorCtor goja.Value,
+	builtin string,
+	maxBytes int64,
+	budget *vmRegExpBudget,
+	tr transform.Transformer,
+	s string,
+	postChunk func([]byte),
+	trackLowerInterWord bool,
+) string {
+	b := newBoundedStringBuilder(vm, rangeErrorCtor, builtin, maxBytes)
+	inCap := boundedTransformChunkSize
+	if len(s) < inCap {
+		inCap = len(s)
+	}
+	if inCap < 256 {
+		inCap = 256
+	}
+	// Reserve 1 leading byte so toLower can prepend 'a' to carry mid-word state
+	// across chunk boundaries (working around undLowerCaser's stateless Transform).
+	inBuf := make([]byte, inCap+1)
+	outCap := boundedTransformChunkSize
+	if maxBytes+64 < int64(outCap) {
+		outCap = int(maxBytes) + 64
+	}
+	if outCap < norm.MaxTransformChunkSize {
+		outCap = norm.MaxTransformChunkSize
+	}
+	outBuf := make([]byte, outCap)
+
+	inStart, inEnd := 1, 1
+	sPos := 0
+	interWord := true
+	var lowerCaser cases.Caser
+	if trackLowerInterWord {
+		lowerCaser, _ = tr.(cases.Caser)
+	}
+
+	for {
+		budget.checkDeadline(vm)
+
+		if sPos < len(s) && (inStart > 1 || inEnd < len(inBuf)) {
+			if inStart > 1 {
+				copy(inBuf[1:], inBuf[inStart:inEnd])
+				inEnd -= inStart - 1
+				inStart = 1
+			}
+			n := copy(inBuf[inEnd:], s[sPos:])
+			inEnd += n
+			sPos += n
+		}
+		atEOF := sPos == len(s)
+
+		var srcSlice []byte
+		prepended := false
+		if trackLowerInterWord && !interWord && inStart < inEnd {
+			inBuf[inStart-1] = 'a'
+			srcSlice = inBuf[inStart-1 : inEnd]
+			prepended = true
+		} else {
+			srcSlice = inBuf[inStart:inEnd]
+		}
+
+		nDst, nSrc, err := tr.Transform(outBuf, srcSlice, atEOF)
+		realNDst := nDst
+		if prepended {
+			if nSrc > 0 {
+				nSrc--
+				if nDst > 0 {
+					realNDst = nDst - 1
+					chunk := outBuf[1:nDst]
+					if postChunk != nil {
+						postChunk(chunk)
+					}
+					b.writeBytes(chunk)
+				}
+			}
+		} else if nDst > 0 {
+			chunk := outBuf[:nDst]
+			if postChunk != nil {
+				postChunk(chunk)
+			}
+			b.writeBytes(chunk)
+		}
+		if trackLowerInterWord && nSrc > 0 {
+			interWord = updateUndLowerInterWord(lowerCaser, inBuf[inStart:inStart+nSrc], interWord)
+		}
+		inStart += nSrc
+
+		if err == nil {
+			if inStart == inEnd && atEOF {
+				break
+			}
+			continue
+		}
+		if err == transform.ErrShortDst {
+			if realNDst == 0 && nSrc == 0 {
+				if int64(len(outBuf)) > maxBytes {
+					throwAllocRangeError(vm, rangeErrorCtor, builtin, maxBytes)
+				}
+				nextCap := int64(len(outBuf)) * 2
+				if nextCap > maxBytes+64 {
+					nextCap = maxBytes + 64
+				}
+				outBuf = make([]byte, int(nextCap))
+			}
+			continue
+		}
+		if err == transform.ErrShortSrc {
+			if atEOF {
+				break
+			}
+			if nSrc == 0 && inStart == 1 && inEnd == len(inBuf) {
+				// For toLower Case_Ignorable lookahead (e.g. Sigma + repeated apostrophes),
+				// buffered bytes emit >= 1 output byte each, so exceeding maxBytes - totalUTF8
+				// guarantees the final output exceeds maxBytes; fail closed before unbounded growth.
+				maxLookahead := maxBytes - b.totalUTF8 + 64
+				if !trackLowerInterWord {
+					maxLookahead = max(maxBytes*2+64, int64(boundedTransformChunkSize))
+				}
+				if int64(inEnd-1) > maxLookahead {
+					throwAllocRangeError(vm, rangeErrorCtor, builtin, maxBytes)
+				}
+				rem := len(s) - sPos
+				nextCap := (len(inBuf)-1)*2 + 1
+				if nextCap > inEnd+rem {
+					nextCap = inEnd + rem
+				}
+				if int64(nextCap-1) > maxLookahead+1 {
+					nextCap = int(maxLookahead) + 2
+				}
+				grown := make([]byte, nextCap)
+				copy(grown[1:], inBuf[1:inEnd])
+				inBuf = grown
+			}
+			continue
+		}
+		rethrowGojaErr(vm, err)
+	}
+	return b.String()
 }
 
 func wrapStringProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, maxBytes int64, budget *vmRegExpBudget) {
@@ -1239,6 +1512,122 @@ func wrapStringProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, m
 			return vm.NewArray(elems...)
 		}))
 	}
+
+	if origNormalize, ok := goja.AssertFunction(strProto.Get("normalize")); ok {
+		defineHardenedProp(strProto, "normalize", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if isJSNullish(call.This) {
+				res, err := origNormalize(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			s := jsToStringChecked(vm, call.This)
+			form := "NFC"
+			if formArg := call.Argument(0); formArg != nil && !goja.IsUndefined(formArg) {
+				form = jsToStringChecked(vm, formArg)
+			}
+			var f norm.Form
+			switch form {
+			case "NFC":
+				f = norm.NFC
+			case "NFD":
+				f = norm.NFD
+			case "NFKC":
+				f = norm.NFKC
+			case "NFKD":
+				f = norm.NFKD
+			default:
+				res, err := origNormalize(vm.ToValue(""), vm.ToValue(form))
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			if isASCIIString(s) {
+				return vm.ToValue(s)
+			}
+			// Worst-case Unicode normalization expansion is 18 UTF-16 code units
+			// (36 UTF-16 bytes) per input code unit (e.g. U+FDFA in NFKD/NFKC).
+			if int64(len(s)) <= maxBytes/36 && int64(len(s)) <= 16384 {
+				recv := vm.ToValue(s)
+				if _, isObj := call.This.(*goja.Object); !isObj {
+					if _, isStr := call.This.Export().(string); isStr {
+						recv = call.This
+					}
+				}
+				res, err := origNormalize(recv, vm.ToValue(form))
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			out := runBoundedTransform(vm, rangeErrorCtor, "String.prototype.normalize", maxBytes, budget, f, s, nil, false)
+			return vm.ToValue(out)
+		}))
+	}
+
+	wrapCaseMethod := func(methodName, fullName string, toUpper bool) {
+		origFn, ok := goja.AssertFunction(strProto.Get(methodName))
+		if !ok {
+			return
+		}
+		defineHardenedProp(strProto, methodName, vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if isJSNullish(call.This) {
+				res, err := origFn(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			s := jsToStringChecked(vm, call.This)
+			if len(s) == 0 {
+				return vm.ToValue("")
+			}
+			if isASCIIString(s) {
+				if int64(len(s)) > maxBytes {
+					throwAllocRangeError(vm, rangeErrorCtor, fullName, maxBytes)
+				}
+				budget.checkDeadline(vm)
+				res, err := origFn(vm.ToValue(s))
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			// Worst-case Unicode SpecialCasing expansion is 3x UTF-16 code units
+			// (6 UTF-16 bytes per input code unit, e.g. U+0390 -> 3 runes).
+			if int64(len(s)) <= maxBytes/6 && int64(len(s)) <= 16384 {
+				recv := vm.ToValue(s)
+				if _, isObj := call.This.(*goja.Object); !isObj {
+					if _, isStr := call.This.Export().(string); isStr {
+						recv = call.This
+					}
+				}
+				res, err := origFn(recv)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			var tr transform.Transformer
+			var postChunk func([]byte)
+			if toUpper {
+				tr = cases.Upper(language.Und)
+			} else {
+				tr = cases.Lower(language.Und)
+				fixup := newGojaLowerFixup()
+				postChunk = fixup.apply
+			}
+			out := runBoundedTransform(vm, rangeErrorCtor, fullName, maxBytes, budget, tr, s, postChunk, !toUpper)
+			return vm.ToValue(out)
+		}))
+	}
+
+	wrapCaseMethod("toUpperCase", "String.prototype.toUpperCase", true)
+	wrapCaseMethod("toLowerCase", "String.prototype.toLowerCase", false)
+	wrapCaseMethod("toLocaleUpperCase", "String.prototype.toLocaleUpperCase", true)
+	wrapCaseMethod("toLocaleLowerCase", "String.prototype.toLocaleLowerCase", false)
 }
 
 func wrapArrayProtoJoin(vm *goja.Runtime, rangeErrorCtor goja.Value, maxBytes int64, budget *vmRegExpBudget) {

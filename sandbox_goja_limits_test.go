@@ -1745,3 +1745,222 @@ func TestGojaLimits_TypedArrayToLocaleStringRespectsPriorTurnPrototypeOverride(t
 		t.Fatalf("expected prior-turn Number.prototype.toLocaleString override to apply, got %q", got)
 	}
 }
+
+func TestGojaLimits_StringNormalizeAndCaseMappingParity(t *testing.T) {
+	// Use a cap that forces streaming for strings > 16 KiB while still allowing
+	// large multi-chunk inputs (~128 KiB) to succeed and match raw Goja output.
+	wrappedVM, _ := newAllocLimitedVM(t, 1024*1024)
+	rawVM := goja.New()
+
+	cases := []struct {
+		name string
+		expr string
+	}{
+		{name: "normalize ASCII default", expr: `"hello world 123!".normalize()`},
+		{name: "normalize ASCII explicit NFKD", expr: `"hello world".normalize("NFKD")`},
+		{name: "normalize default NFC", expr: `("e\u0301").normalize()`},
+		{name: "normalize undefined form defaults to NFC", expr: `("e\u0301").normalize(undefined)`},
+		{name: "normalize NFD", expr: `("\u00E9").normalize("NFD")`},
+		{name: "normalize NFKC ligature", expr: `("\uFB03\uFDFA").normalize("NFKC")`},
+		{name: "normalize NFKD ligature", expr: `("\uFB03\uFDFA").normalize("NFKD")`},
+		{name: "normalize object form coercion", expr: `("e\u0301").normalize({ toString() { return "NFD"; } })`},
+		{name: "normalize non-string this coerced once", expr: `(() => { let n = 0; const r = String.prototype.normalize.call({ toString() { n++; return "e\u0301"; } }); return r + ":" + n; })()`},
+		{name: "normalize multi-chunk combining boundary NFC", expr: `("a" + "e\u0301".repeat(16000) + "o\u0308\u0304").normalize("NFC")`},
+		{name: "normalize multi-chunk combining boundary NFD", expr: `("\u00E9".repeat(17000) + "\u1E09").normalize("NFD")`},
+		{name: "normalize multi-chunk NFKD U+FDFA within cap", expr: `("\uFDFA".repeat(10000)).normalize("NFKD")`},
+		{name: "toUpperCase ASCII", expr: `"Hello, World! 123".toUpperCase()`},
+		{name: "toLowerCase ASCII", expr: `"Hello, World! 123".toLowerCase()`},
+		{name: "toLocaleUpperCase ASCII", expr: `"Hello, World!".toLocaleUpperCase()`},
+		{name: "toLocaleLowerCase ASCII", expr: `"Hello, World!".toLocaleLowerCase()`},
+		{name: "toUpperCase SpecialCasing U+0390 U+FB03 sharp s", expr: `("\u0390\uFB03\u00DF").toUpperCase()`},
+		{name: "toLowerCase SpecialCasing U+0130", expr: `("\u0130").toLowerCase()`},
+		{name: "toLowerCase Greek final sigma small", expr: `("\u039F\u0394\u039F\u03A3 \u03A3\u039F\u03A3 \u03A3").toLowerCase()`},
+		{name: "toLowerCase Greek final sigma across 32KiB chunk boundary", expr: `("A".repeat(32766) + "\u03A3 " + "A".repeat(32766) + "\u03A3A " + "\u039F\u0394\u039F\u03A3").toLowerCase()`},
+		{name: "toLowerCase Goja U+0345 U+03C2 workaround across chunk boundary", expr: `("\u0391\u0345\u03A3 \u0392\u0345\u03A3 " + "a".repeat(32765) + "\u0391\u0345\u03A3 " + "a".repeat(32765) + "\u0392\u0345\u03A3").toLowerCase()`},
+		{name: "toUpperCase multi-chunk U+0390 and Deseret astral surrogate pairs", expr: `("\u0390\uD801\uDC28😀".repeat(8000)).toUpperCase()`},
+		{name: "toLowerCase multi-chunk U+0130 and Deseret astral surrogate pairs", expr: `("\u0130\uD801\uDC00😀".repeat(8000)).toLowerCase()`},
+		{name: "toLocaleUpperCase multi-chunk non-ASCII", expr: `("\u0390\u00DF".repeat(8000)).toLocaleUpperCase()`},
+		{name: "toUpperCase non-string this coerced once", expr: `(() => { let n = 0; const r = String.prototype.toUpperCase.call({ toString() { n++; return "\u0390"; } }); return r + ":" + n; })()`},
+		{name: "toLowerCase non-string this coerced once", expr: `(() => { let n = 0; const r = String.prototype.toLowerCase.call({ toString() { n++; return "\u0130"; } }); return r + ":" + n; })()`},
+	}
+
+	for _, tc := range cases {
+		assertParityString(t, wrappedVM, rawVM, tc.name, tc.expr)
+	}
+
+	t.Run("toLocaleLowerCase multi-chunk Greek final sigma preserves all 4000 words", func(t *testing.T) {
+		if err := wrappedVM.Set("greekInput", strings.Repeat("\u0130\u039F\u0394\u039F\u03A3 ", 4000)); err != nil {
+			t.Fatalf("failed to set greekInput: %v", err)
+		}
+		got, err := wrappedVM.RunString(`greekInput.toLocaleLowerCase()`)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := strings.Repeat("i\u0307\u03BF\u03B4\u03BF\u03C2 ", 4000)
+		if got.String() != want {
+			t.Fatalf("multi-chunk toLocaleLowerCase did not preserve all Greek final sigmas (got len=%d, want len=%d)", len(got.String()), len(want))
+		}
+	})
+
+	errorCases := []struct {
+		name    string
+		expr    string
+		wantErr string
+	}{
+		{name: "normalize null this throws TypeError before form check", expr: `String.prototype.normalize.call(null, "INVALID")`, wantErr: "TypeError"},
+		{name: "normalize undefined this throws TypeError", expr: `String.prototype.normalize.call(undefined)`, wantErr: "TypeError"},
+		{name: "normalize Symbol this throws TypeError", expr: `String.prototype.normalize.call(Symbol("x"))`, wantErr: "TypeError"},
+		{name: "normalize Symbol form throws TypeError", expr: `"a".normalize(Symbol("NFC"))`, wantErr: "TypeError"},
+		{name: "normalize invalid form throws RangeError", expr: `"a".normalize("INVALID")`, wantErr: "RangeError"},
+		{name: "normalize null form throws RangeError", expr: `"a".normalize(null)`, wantErr: "RangeError"},
+		{name: "toUpperCase null this throws TypeError", expr: `String.prototype.toUpperCase.call(null)`, wantErr: "TypeError"},
+		{name: "toUpperCase undefined this throws TypeError", expr: `String.prototype.toUpperCase.call(undefined)`, wantErr: "TypeError"},
+		{name: "toUpperCase Symbol this throws TypeError", expr: `String.prototype.toUpperCase.call(Symbol("x"))`, wantErr: "TypeError"},
+		{name: "toLowerCase null this throws TypeError", expr: `String.prototype.toLowerCase.call(null)`, wantErr: "TypeError"},
+		{name: "toLowerCase undefined this throws TypeError", expr: `String.prototype.toLowerCase.call(undefined)`, wantErr: "TypeError"},
+		{name: "toLocaleUpperCase null this throws TypeError", expr: `String.prototype.toLocaleUpperCase.call(null)`, wantErr: "TypeError"},
+		{name: "toLocaleLowerCase undefined this throws TypeError", expr: `String.prototype.toLocaleLowerCase.call(undefined)`, wantErr: "TypeError"},
+	}
+
+	for _, tc := range errorCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, gotErr := wrappedVM.RunString(tc.expr)
+			_, wantErr := rawVM.RunString(tc.expr)
+			if gotErr == nil || !strings.Contains(gotErr.Error(), tc.wantErr) {
+				t.Fatalf("expected %s from wrapped VM for %s, got: %v", tc.wantErr, tc.name, gotErr)
+			}
+			if wantErr == nil || !strings.Contains(wantErr.Error(), tc.wantErr) {
+				t.Fatalf("expected %s from raw VM for %s, got: %v", tc.wantErr, tc.name, wantErr)
+			}
+		})
+	}
+}
+
+func TestGojaLimits_StringNormalizeAndCaseMappingAllocCap(t *testing.T) {
+	t.Run("small cap rejects expanding normalize and case mappings", func(t *testing.T) {
+		const smallCap = 4096
+		vm, _ := newAllocLimitedVM(t, smallCap)
+
+		cases := []struct {
+			name string
+			expr string
+		}{
+			{name: "normalize NFKD U+FDFA", expr: `"\uFDFA".repeat(200).normalize("NFKD")`},
+			{name: "normalize NFKC U+FDFA", expr: `"\uFDFA".repeat(200).normalize("NFKC")`},
+			{name: "toUpperCase U+0390", expr: `"\u0390".repeat(800).toUpperCase()`},
+			{name: "toUpperCase U+FB03 with non-ASCII UTF-16 expansion", expr: `("\u00E9" + "\uFB03".repeat(800)).toUpperCase()`},
+			{name: "toLowerCase U+0130", expr: `"\u0130".repeat(1200).toLowerCase()`},
+			{name: "toLocaleUpperCase U+0390", expr: `"\u0390".repeat(800).toLocaleUpperCase()`},
+			{name: "toLocaleLowerCase U+0130", expr: `"\u0130".repeat(1200).toLocaleLowerCase()`},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := vm.RunString(tc.expr)
+				if err == nil || !strings.Contains(err.Error(), "RangeError") {
+					t.Fatalf("expected RangeError for %s, got: %v", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("default 16MiB cap rejects reported Unicode expansion payloads", func(t *testing.T) {
+		cases := []struct {
+			name string
+			expr string
+		}{
+			{name: "normalize NFKD 1M U+FDFA (37.7MB)", expr: `"\uFDFA".repeat(1024 * 1024).normalize("NFKD")`},
+			{name: "toUpperCase 4M U+0390 (25.2MB)", expr: `"\u0390".repeat(4 * 1024 * 1024).toUpperCase()`},
+			{name: "toUpperCase 3M U+FB03 with non-ASCII prefix (18MB UTF-16)", expr: `("\u00E9" + "\uFB03".repeat(3 * 1024 * 1024)).toUpperCase()`},
+			{name: "toLowerCase 7M U+0130 (29.4MB)", expr: `"\u0130".repeat(7 * 1024 * 1024).toLowerCase()`},
+			{name: "toLocaleUpperCase 4M U+0390 (25.2MB)", expr: `"\u0390".repeat(4 * 1024 * 1024).toLocaleUpperCase()`},
+			{name: "toLocaleLowerCase 7M U+0130 (29.4MB)", expr: `"\u0130".repeat(7 * 1024 * 1024).toLocaleLowerCase()`},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				vm := goja.New()
+				budget := newVMRegExpBudget()
+				budget.maxAllocBytes = defaultMaxJSAllocBytes
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer func() {
+					budget.clear()
+					cancel()
+				}()
+				budget.set(ctx, "timeout")
+				installBuiltinAllocLimits(vm, defaultMaxJSAllocBytes, budget)
+				installRegExpGuard(vm, budget)
+
+				_, err := vm.RunString(tc.expr)
+				if err == nil || !strings.Contains(err.Error(), "RangeError") {
+					t.Fatalf("expected RangeError for %s, got: %v", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("deadline expiration aborts normalize and case mapping promptly", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			expr string
+		}{
+			{name: "normalize", expr: `s.normalize("NFKD")`},
+			{name: "toUpperCase", expr: `s.toUpperCase()`},
+			{name: "toLowerCase", expr: `s.toLowerCase()`},
+			{name: "toLocaleUpperCase", expr: `s.toLocaleUpperCase()`},
+			{name: "toLocaleLowerCase", expr: `s.toLocaleLowerCase()`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				vm := goja.New()
+				budget := newVMRegExpBudget()
+				budget.maxAllocBytes = defaultMaxJSAllocBytes
+				installBuiltinAllocLimits(vm, defaultMaxJSAllocBytes, budget)
+				installRegExpGuard(vm, budget)
+
+				// Pre-populate a 1 MiB non-ASCII input string, then expire the budget before calling.
+				if err := vm.Set("s", strings.Repeat("\u0390", 512*1024)); err != nil {
+					t.Fatalf("failed to set s: %v", err)
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				budget.set(ctx, "execution timeout exceeded")
+				cancel()
+				// Wait briefly for the watcher goroutine or set expired directly.
+				budget.expired.Store(true)
+				defer budget.clear()
+
+				start := time.Now()
+				_, err := vm.RunString(tc.expr)
+				if err == nil || !strings.Contains(err.Error(), "execution timeout exceeded") {
+					t.Fatalf("expected timeout error for %s, got: %v", tc.name, err)
+				}
+				if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+					t.Fatalf("expected prompt timeout abort for %s, took %v", tc.name, elapsed)
+				}
+			})
+		}
+	})
+}
+
+func TestGojaLimits_StringCaseLookaheadCapAndLoneSurrogateFastPath(t *testing.T) {
+	vm := goja.New()
+	budget := newVMRegExpBudget()
+	installBuiltinAllocLimits(vm, 64*1024, budget)
+	// Long Case_Ignorable lookahead after Sigma exceeding 64 KiB cap must fail closed with RangeError.
+	_, err := vm.RunString(`("A\u03A3" + "'".repeat(80000)).toLowerCase()`)
+	if err == nil || !strings.Contains(err.Error(), "RangeError") {
+		t.Fatalf("expected RangeError for oversized Sigma Case_Ignorable lookahead, got: %v", err)
+	}
+	// Short primitive strings with lone UTF-16 surrogates must match raw Goja exactly.
+	rawVM := goja.New()
+	for _, expr := range []string{
+		`"\uD800a".toUpperCase().charCodeAt(0)`,
+		`"\uD800A".toLowerCase().charCodeAt(0)`,
+		`"\uD800".normalize("NFC").charCodeAt(0)`,
+	} {
+		want, rerr := rawVM.RunString(expr)
+		got, werr := vm.RunString(expr)
+		if rerr != nil || werr != nil || want.ToInteger() != got.ToInteger() {
+			t.Fatalf("%s mismatch: got=%v (%v), raw=%v (%v)", expr, got, werr, want, rerr)
+		}
+	}
+}
