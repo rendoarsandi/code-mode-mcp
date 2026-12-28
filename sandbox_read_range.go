@@ -9,6 +9,8 @@ import (
 	"sync"
 
 	"github.com/dop251/goja"
+
+	"code-mode-mcp/internal/safepath"
 )
 
 const readRangeBufSize = 32 * 1024
@@ -151,15 +153,15 @@ func (s *sandbox) readFileLineRange(abs string, startLine, endLine int, hasEnd b
 	if data, ok := s.staged[abs]; ok {
 		return extractLineRangeFromBytes(data, s.ctx, startLine, endLine, hasEnd)
 	}
-	f, err := s.openRegularFileRaw(abs)
-	if err != nil {
+	var rf safepath.RegularFile
+	if err := s.openRegularFileRawInto(abs, &rf); err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer rf.Close()
 	if hasEnd && startLine > endLine {
 		return nil, nil
 	}
-	return streamLineRange(f, s.ctx, s.ledger, startLine, endLine, hasEnd)
+	return streamLineRange(&rf, s.ctx, s.ledger, startLine, endLine, hasEnd)
 }
 
 func readFileRange(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall, sig string, numbered bool) goja.Value {

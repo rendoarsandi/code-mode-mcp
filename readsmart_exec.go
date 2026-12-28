@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"code-mode-mcp/internal/safepath"
 )
 
 const (
@@ -150,19 +152,19 @@ func (s *sandbox) readSmartEntry(abs, rel string, opts readSmartOptions, shareHi
 	if data, ok := s.staged[abs]; ok {
 		return readSmartEntry{Rel: rel, Data: data}, nil
 	}
-	f, err := s.openRegularFileRaw(abs)
-	if err != nil {
+	var rf safepath.RegularFile
+	if err := s.openRegularFileRawInto(abs, &rf); err != nil {
 		if errors.Is(err, os.ErrNotExist) && opts.Optional {
 			return readSmartEntry{Rel: rel, Missing: true}, nil
 		}
 		return readSmartEntry{}, err
 	}
-	defer f.Close()
+	defer rf.Close()
 
-	size := f.Size()
+	size := rf.Size()
 	needsSymbols := opts.Symbols && supportsSymbolExtraction(rel)
 	if !needsSymbols && size > int64(opts.MaxBytes) {
-		return s.readSmartBoundedFromOpenFile(f, rel, size, opts, shareHint)
+		return s.readSmartBoundedFromOpenFile(&rf, rel, size, opts, shareHint)
 	}
 
 	var (
@@ -173,7 +175,7 @@ func (s *sandbox) readSmartEntry(abs, rel string, opts readSmartOptions, shareHi
 		bufPtr = getReadSmartBuf()
 		dst = *bufPtr
 	}
-	data, _, _, err := s.readBoundedInto(f, size, true, dst, 0, false, true, true)
+	data, _, _, err := s.readRegularFileBoundedInto(&rf, size, dst, 0, false, true, true)
 	if err != nil {
 		putReadSmartBuf(bufPtr)
 		return readSmartEntry{}, err
@@ -188,15 +190,15 @@ func (s *sandbox) readSmartEntryMetadataOnly(abs, rel string, opts readSmartOpti
 	if data, ok := s.staged[abs]; ok {
 		return readSmartEntry{Rel: rel, Bounded: true, ByteSize: int64(len(data))}, nil
 	}
-	f, err := s.openRegularFileRaw(abs)
-	if err != nil {
+	var rf safepath.RegularFile
+	if err := s.openRegularFileRawInto(abs, &rf); err != nil {
 		if errors.Is(err, os.ErrNotExist) && opts.Optional {
 			return readSmartEntry{Rel: rel, Missing: true}, nil
 		}
 		return readSmartEntry{}, err
 	}
-	size := f.Size()
-	_ = f.Close()
+	size := rf.Size()
+	_ = rf.Close()
 	return readSmartEntry{Rel: rel, Bounded: true, ByteSize: size}, nil
 }
 

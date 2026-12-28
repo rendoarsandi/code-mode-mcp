@@ -1445,3 +1445,217 @@ func TestWriteOpenedRegularFileFD(t *testing.T) {
 	})
 }
 
+func TestOpenat2ZeroAllocAndEdgeCases(t *testing.T) {
+	realWS, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	subDir := filepath.Join(realWS, "pkg", "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	shortFile := filepath.Join(subDir, "hello.txt")
+	const wantContent = "hello zero alloc\n"
+	if err := os.WriteFile(shortFile, []byte(wantContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	root, err := OpenRoot(realWS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	// Warm up once to detect whether the kernel supports openat2.
+	var warmRF RegularFile
+	if err := root.OpenRegularFileRawInto(shortFile, &warmRF); err != nil {
+		t.Fatalf("warm OpenRegularFileRawInto: %v", err)
+	}
+	if err := warmRF.Close(); err != nil {
+		t.Fatalf("warm Close: %v", err)
+	}
+
+	t.Run("zero_alloc_OpenDirRaw_short_path", func(t *testing.T) {
+		if openat2Disabled.Load() {
+			t.Skip("openat2 unavailable on this kernel")
+		}
+		allocs := testing.AllocsPerRun(50, func() {
+			fd, err := root.OpenDirRaw(subDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := syscall.Close(fd); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("Root.OpenDirRaw allocated %.1f objects/run, want 0", allocs)
+		}
+	})
+
+	t.Run("zero_alloc_OpenRegularFileRawInto_short_path", func(t *testing.T) {
+		if openat2Disabled.Load() {
+			t.Skip("openat2 unavailable on this kernel")
+		}
+		var buf [64]byte
+		allocs := testing.AllocsPerRun(50, func() {
+			var rf RegularFile
+			if err := root.OpenRegularFileRawInto(shortFile, &rf); err != nil {
+				t.Fatal(err)
+			}
+			if rf.Size() != int64(len(wantContent)) {
+				t.Fatalf("size = %d, want %d", rf.Size(), len(wantContent))
+			}
+			n, err := rf.Read(buf[:])
+			if err != nil || n != len(wantContent) {
+				t.Fatalf("Read = (%d, %v), want (%d, nil)", n, err, len(wantContent))
+			}
+			if err := rf.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("Root.OpenRegularFileRawInto allocated %.1f objects/run, want 0", allocs)
+		}
+	})
+
+	t.Run("heap_fallback_for_long_relative_path_256_or_more", func(t *testing.T) {
+		// Build a nested relative path whose length is >= 256 bytes so openat2WithEINTR
+		// exercises the syscall.BytePtrFromString heap fallback.
+		seg := strings.Repeat("d", 64)
+		longDir := filepath.Join(realWS, seg, seg, seg, seg)
+		if err := os.MkdirAll(longDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		longFile := filepath.Join(longDir, "long_target.txt")
+		relLong, ok := RelWithinRoot(realWS, longFile)
+		if !ok || len(relLong) < 256 {
+			t.Fatalf("expected relative path len >= 256, got ok=%v len=%d", ok, len(relLong))
+		}
+		if err := os.WriteFile(longFile, []byte("long-path-ok"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		dirFD, err := root.OpenDirRaw(longDir)
+		if err != nil {
+			t.Fatalf("OpenDirRaw(longDir): %v", err)
+		}
+		_ = syscall.Close(dirFD)
+
+		var rf RegularFile
+		if err := root.OpenRegularFileRawInto(longFile, &rf); err != nil {
+			t.Fatalf("OpenRegularFileRawInto(longFile): %v", err)
+		}
+		defer rf.Close()
+		got, err := io.ReadAll(&rf)
+		if err != nil || string(got) != "long-path-ok" {
+			t.Fatalf("ReadAll(longFile) = (%q, %v), want (%q, nil)", string(got), err, "long-path-ok")
+		}
+	})
+
+	t.Run("embedded_NUL_returns_EINVAL", func(t *testing.T) {
+		shortNul := "pkg/sub/a\x00b.txt"
+		if fd, err := openat2WithEINTR(root.fd, shortNul, &openHowReadOnlyLeaf); !errors.Is(err, syscall.EINVAL) || fd != -1 {
+			if fd >= 0 {
+				_ = syscall.Close(fd)
+			}
+			t.Fatalf("openat2WithEINTR(short NUL) = (%d, %v), want (-1, EINVAL)", fd, err)
+		}
+
+		longNul := strings.Repeat("a", 260) + "\x00b.txt"
+		if fd, err := openat2WithEINTR(root.fd, longNul, &openHowReadOnlyLeaf); !errors.Is(err, syscall.EINVAL) || fd != -1 {
+			if fd >= 0 {
+				_ = syscall.Close(fd)
+			}
+			t.Fatalf("openat2WithEINTR(long NUL) = (%d, %v), want (-1, EINVAL)", fd, err)
+		}
+
+		var rf RegularFile
+		err := root.OpenRegularFileRawInto(filepath.Join(subDir, "bad\x00name.txt"), &rf)
+		if !errors.Is(err, syscall.EINVAL) {
+			t.Fatalf("OpenRegularFileRawInto(NUL) err = %v, want EINVAL", err)
+		}
+		if err := rf.Close(); err != nil {
+			t.Fatalf("Close after NUL error: %v", err)
+		}
+		var b [8]byte
+		if _, err := rf.Read(b[:]); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("Read after NUL error = %v, want os.ErrClosed", err)
+		}
+	})
+
+	t.Run("symlink_ELOOP_FIFO_nonblocking_and_idempotent_Close", func(t *testing.T) {
+		symlinkPath := filepath.Join(subDir, "link.txt")
+		if err := os.Symlink(shortFile, symlinkPath); err != nil {
+			t.Fatal(err)
+		}
+		var rf RegularFile
+		if err := root.OpenRegularFileRawInto(symlinkPath, &rf); !errors.Is(err, syscall.ELOOP) {
+			_ = rf.Close()
+			t.Fatalf("OpenRegularFileRawInto(symlink) err = %v, want ELOOP", err)
+		}
+		// Close must be a safe, idempotent no-op after a failed open (must not close fd 0).
+		if err := rf.Close(); err != nil {
+			t.Fatalf("Close after symlink error: %v", err)
+		}
+		if err := rf.Close(); err != nil {
+			t.Fatalf("second Close after symlink error: %v", err)
+		}
+		var b [8]byte
+		if _, err := rf.Read(b[:]); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("Read after symlink error = %v, want os.ErrClosed", err)
+		}
+
+		fifoPath := filepath.Join(subDir, "pipe.fifo")
+		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+			t.Skipf("mkfifo unsupported: %v", err)
+		}
+		start := time.Now()
+		var fifoRF RegularFile
+		err := root.OpenRegularFileRawInto(fifoPath, &fifoRF)
+		elapsed := time.Since(start)
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("OpenRegularFileRawInto(FIFO) blocked for %v", elapsed)
+		}
+		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			_ = fifoRF.Close()
+			t.Fatalf("OpenRegularFileRawInto(FIFO) err = %v, want not a regular file", err)
+		}
+		if err := fifoRF.Close(); err != nil {
+			t.Fatalf("Close after FIFO error: %v", err)
+		}
+		if _, err := fifoRF.Read(b[:]); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("Read after FIFO error = %v, want os.ErrClosed", err)
+		}
+
+		// Successful open: Close is idempotent and post-close Read returns os.ErrClosed.
+		var okRF RegularFile
+		if err := root.OpenRegularFileRawInto(shortFile, &okRF); err != nil {
+			t.Fatalf("OpenRegularFileRawInto(shortFile): %v", err)
+		}
+		if err := okRF.Close(); err != nil {
+			t.Fatalf("first Close: %v", err)
+		}
+		if err := okRF.Close(); err != nil {
+			t.Fatalf("second Close: %v", err)
+		}
+		if _, err := okRF.Read(b[:]); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("Read after Close = %v, want os.ErrClosed", err)
+		}
+
+		// Nil root and nil dst fail closed safely.
+		var nilRoot *Root
+		var nilRootRF RegularFile
+		if err := nilRoot.OpenRegularFileRawInto(shortFile, &nilRootRF); err == nil {
+			t.Fatalf("expected error on nil root")
+		}
+		if err := nilRootRF.Close(); err != nil {
+			t.Fatalf("Close after nil root error: %v", err)
+		}
+		if err := root.OpenRegularFileRawInto(shortFile, nil); err == nil {
+			t.Fatalf("expected error on nil dst")
+		}
+	})
+}
+
+

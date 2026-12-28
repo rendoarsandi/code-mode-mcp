@@ -13,6 +13,8 @@ import (
 	"unsafe"
 
 	"github.com/dop251/goja"
+
+	"code-mode-mcp/internal/safepath"
 )
 
 var (
@@ -544,12 +546,12 @@ func readFileWithCap(sb *sandbox, abs string, dst []byte, maxBytes int64) (data 
 		}
 		return staged, dst, false, size, false, false, nil
 	}
-	f, err := sb.openRegularFileRaw(abs)
-	if err != nil {
+	var rf safepath.RegularFile
+	if err = sb.openRegularFileRawInto(abs, &rf); err != nil {
 		return nil, dst, false, 0, false, false, err
 	}
-	defer f.Close()
-	size = f.Size()
+	defer rf.Close()
+	size = rf.Size()
 	if maxBytes == 0 {
 		return nil, dst, false, size, size > 0, false, nil
 	}
@@ -558,11 +560,11 @@ func readFileWithCap(sb *sandbox, abs string, dst []byte, maxBytes int64) (data 
 	if remaining < want {
 		return nil, dst, false, size, false, false, readQuotaExceededError()
 	}
-	// When dst == nil, readRegularForScanInto allocates a fresh, non-pooled
+	// When dst == nil, readRegularFileForScanInto allocates a fresh, non-pooled
 	// slice that is safe for zero-copy unsafe.String conversion if never
 	// returned to a worker scratch pool.
 	freshOwned := dst == nil
-	buf, bytesRead, isBinary, exceeded, err := readRegularForScanInto(f, dst[:0], maxBytes, size, true)
+	buf, bytesRead, isBinary, exceeded, err := readRegularFileForScanInto(&rf, dst[:0], maxBytes, size, true, true)
 	charge := min(bytesRead, maxBytes)
 	if qErr := sb.chargeReadQuota(charge); qErr != nil {
 		return nil, buf, false, size, false, false, qErr

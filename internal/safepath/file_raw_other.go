@@ -3,6 +3,7 @@
 package safepath
 
 import (
+	"errors"
 	"fmt"
 	"os"
 )
@@ -14,17 +15,36 @@ type RegularFile struct {
 	size int64
 }
 
+func (r *RegularFile) resetClosed() {
+	r.f = nil
+	r.size = 0
+}
+
 // OpenRegularFileRaw opens path read-only as a regular file by delegating to
-// OpenRegularFileReadOnly on non-Unix platforms.
+// OpenRegularFileRawInto on non-Unix platforms.
 func OpenRegularFileRaw(path string) (*RegularFile, error) {
-	f, info, err := OpenRegularFileReadOnly(path)
-	if err != nil {
+	rf := new(RegularFile)
+	if err := OpenRegularFileRawInto(path, rf); err != nil {
 		return nil, err
 	}
-	return &RegularFile{
-		f:    f,
-		size: info.Size(),
-	}, nil
+	return rf, nil
+}
+
+// OpenRegularFileRawInto opens path read-only as a regular file and populates
+// dst in place on non-Unix platforms. On entry or error, dst is initialized to
+// a closed sentinel state so dst.Close remains safe and idempotent.
+func OpenRegularFileRawInto(path string, dst *RegularFile) error {
+	if dst == nil {
+		return errors.New("safepath: nil regular file destination")
+	}
+	dst.resetClosed()
+	f, info, err := OpenRegularFileReadOnly(path)
+	if err != nil {
+		return err
+	}
+	dst.f = f
+	dst.size = info.Size()
+	return nil
 }
 
 // Read reads up to len(p) bytes from the underlying file.

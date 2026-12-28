@@ -56,12 +56,28 @@ func OpenRegularFileReadOnlyContained(rootDir, targetAbs string) (*os.File, os.F
 // raw-FD RegularFile relative to the root without following symlinks or
 // blocking on special files, and closes the root.
 func OpenRegularFileRawContained(rootDir, targetAbs string) (*RegularFile, error) {
-	root, err := OpenRoot(rootDir)
-	if err != nil {
+	rf := new(RegularFile)
+	if err := OpenRegularFileRawContainedInto(rootDir, targetAbs, rf); err != nil {
 		return nil, err
 	}
+	return rf, nil
+}
+
+// OpenRegularFileRawContainedInto opens rootDir via OpenRoot, opens targetAbs
+// into dst relative to the root without following symlinks or blocking on
+// special files, and closes the root. On entry or error, dst is initialized to
+// a closed sentinel state so dst.Close remains safe and idempotent.
+func OpenRegularFileRawContainedInto(rootDir, targetAbs string, dst *RegularFile) error {
+	if dst == nil {
+		return errors.New("safepath: nil regular file destination")
+	}
+	dst.resetClosed()
+	root, err := OpenRoot(rootDir)
+	if err != nil {
+		return err
+	}
 	defer func() { _ = root.Close() }()
-	return root.OpenRegularFileRaw(targetAbs)
+	return root.OpenRegularFileRawInto(targetAbs, dst)
 }
 
 // OpenDirReadOnlyContained opens rootDir via OpenRoot, opens targetAbs as a
