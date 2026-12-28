@@ -1081,11 +1081,12 @@ func stageRequestEdits(sb *sandbox, req ExecRequest, cfg execConfig, start time.
 			return fail(i, err.Error())
 		}
 		if ed.StartLine > 0 {
+			softLineRange := ed.Soft || (ed.Optional && !ed.hasSoft)
 			startOff, startEnd, endOff, endEnd, ok := findLineRangeBounds(data, ed.StartLine, ed.EndLine)
 			if !ok {
 				totalLines := bytes.Count(data, []byte{'\n'}) + 1
 				msg := fmt.Sprintf("invalid line range %d..%d for %s (%d lines)", ed.StartLine, ed.EndLine, rel, totalLines)
-				if ed.Soft {
+				if softLineRange {
 					sb.ledger.recordStep(fmt.Sprintf("edits[%d] skipped(%q)", i, rel))
 					continue
 				}
@@ -1093,7 +1094,7 @@ func stageRequestEdits(sb *sandbox, req ExecRequest, cfg execConfig, start time.
 			}
 			if ed.ExpectStart != "" && !bytes.Contains(data[startOff:startEnd], []byte(ed.ExpectStart)) {
 				msg := fmt.Sprintf("line %d in %s does not contain expectStart %q (got %q)", ed.StartLine, rel, ed.ExpectStart, string(bytes.TrimSpace(data[startOff:startEnd])))
-				if ed.Soft {
+				if softLineRange {
 					sb.ledger.recordStep(fmt.Sprintf("edits[%d] skipped(%q)", i, rel))
 					continue
 				}
@@ -1101,7 +1102,7 @@ func stageRequestEdits(sb *sandbox, req ExecRequest, cfg execConfig, start time.
 			}
 			if ed.ExpectEnd != "" && !bytes.Contains(data[endOff:endEnd], []byte(ed.ExpectEnd)) {
 				msg := fmt.Sprintf("line %d in %s does not contain expectEnd %q (got %q)", ed.EndLine, rel, ed.ExpectEnd, string(bytes.TrimSpace(data[endOff:endEnd])))
-				if ed.Soft {
+				if softLineRange {
 					sb.ledger.recordStep(fmt.Sprintf("edits[%d] skipped(%q)", i, rel))
 					continue
 				}
