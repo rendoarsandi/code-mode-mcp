@@ -119,7 +119,7 @@ func readZipLineRangeCached(za *cachedZipArchive, fileIdx int, f *zip.File, ctx 
 		}
 	}
 
-	rc, err := openZipEntryFallback(za, fileIdx, f)
+	rc, err := openZipEntryFallback(za, fileIdx, f, ledger)
 	if err != nil {
 		return nil, false, err
 	}
@@ -295,7 +295,7 @@ func grepZipArchiveWithCache(
 				readLimit = int(rem)
 			}
 		}
-		data, bytesRead, isBinary, exceeded, err := readZipFileForGrepIntoCached(za, cand.fileIdx, cand.file, scratch, readLimit, !includeBinary)
+		data, bytesRead, isBinary, exceeded, err := readZipFileForGrepIntoCachedWithLedger(za, cand.fileIdx, cand.file, ledger, scratch, readLimit, !includeBinary)
 		if ledger != nil && bytesRead > 0 {
 			if qErr := ledger.recordReadBytes(bytesRead); qErr != nil {
 				return 0, data, qErr
@@ -344,10 +344,14 @@ func grepZipArchiveWithCache(
 }
 
 func readZipFileLimited(f *zip.File, maxBytes int) ([]byte, int64, bool, error) {
-	return readZipFileLimitedCached(nil, -1, f, maxBytes)
+	return readZipFileLimitedCachedWithLedger(nil, -1, f, nil, maxBytes)
 }
 
 func readZipFileLimitedCached(za *cachedZipArchive, fileIdx int, f *zip.File, maxBytes int) ([]byte, int64, bool, error) {
+	return readZipFileLimitedCachedWithLedger(za, fileIdx, f, nil, maxBytes)
+}
+
+func readZipFileLimitedCachedWithLedger(za *cachedZipArchive, fileIdx int, f *zip.File, ledger *execLedger, maxBytes int) ([]byte, int64, bool, error) {
 	maxBytes = max(maxBytes, 0)
 
 	if canUseDirectZipReader(za, f) {
@@ -396,7 +400,7 @@ func readZipFileLimitedCached(za *cachedZipArchive, fileIdx int, f *zip.File, ma
 		}
 	}
 
-	rc, err := openZipEntryFallback(za, fileIdx, f)
+	rc, err := openZipEntryFallback(za, fileIdx, f, ledger)
 	if err != nil {
 		return nil, 0, false, err
 	}
@@ -544,24 +548,43 @@ func acquirePooledZipReader(r io.ReaderAt, dataOffset, compSize int64, method ui
 	}
 }
 
-func openZipEntryFallback(za *cachedZipArchive, fileIdx int, f *zip.File) (io.ReadCloser, error) {
-	rc, err := f.Open()
-	if err != nil && errors.Is(err, os.ErrClosed) && za != nil && za.file != nil {
-		zr, zerr := zip.NewReader(za.file, za.size)
-		if zerr != nil {
-			return nil, zerr
+func openZipEntryFallback(za *cachedZipArchive, fileIdx int, f *zip.File, ledger *execLedger) (io.ReadCloser, error) {
+	// Only call f.Open() directly when this archive owns meta.initReader.
+	// Shared globalZipMetaCache hits (!za.ownsInitReader) must never read
+	// through another turn's initReader FD (which may close concurrently).
+	if za.canUseMetaReader() {
+		rc, err := f.Open()
+		if err == nil || !errors.Is(err, os.ErrClosed) || za == nil || za.file == nil {
+			return rc, err
 		}
-		if fileIdx >= 0 && fileIdx < len(zr.File) && zr.File[fileIdx].Name == f.Name {
-			return zr.File[fileIdx].Open()
-		}
-		for _, candidate := range zr.File {
-			if candidate.Name == f.Name {
-				return candidate.Open()
-			}
-		}
-		return nil, zip.ErrFormat
 	}
-	return rc, err
+	if za == nil || za.file == nil {
+		return nil, os.ErrClosed
+	}
+	remQuota := ledger.remainingReadBytes()
+	br := newBoundedZipInitReader(za.file, maxZipCentralDirBytes, remQuota, 0, nil)
+	zr, zerr := zip.NewReader(br, za.size)
+	br.disable()
+	if ledger != nil && br.diskBytesRead > 0 {
+		if qErr := ledger.recordReadBytes(br.diskBytesRead); qErr != nil {
+			return nil, qErr
+		}
+	}
+	if br.limitErr != nil {
+		return nil, br.limitErr
+	}
+	if zerr != nil {
+		return nil, zerr
+	}
+	if fileIdx >= 0 && fileIdx < len(zr.File) && zr.File[fileIdx].Name == f.Name {
+		return zr.File[fileIdx].Open()
+	}
+	for _, candidate := range zr.File {
+		if candidate.Name == f.Name {
+			return candidate.Open()
+		}
+	}
+	return nil, zip.ErrFormat
 }
 
 func verifyZipDataDescriptor(r io.ReaderAt, offset int64, expectedCRC uint32) error {
@@ -599,10 +622,14 @@ func zipEntrySizeHint(f *zip.File) int64 {
 }
 
 func readZipFileForGrepInto(f *zip.File, dst []byte, maxBytes int, stopOnNul bool) ([]byte, int64, bool, bool, error) {
-	return readZipFileForGrepIntoCached(nil, -1, f, dst, maxBytes, stopOnNul)
+	return readZipFileForGrepIntoCachedWithLedger(nil, -1, f, nil, dst, maxBytes, stopOnNul)
 }
 
 func readZipFileForGrepIntoCached(za *cachedZipArchive, fileIdx int, f *zip.File, dst []byte, maxBytes int, stopOnNul bool) ([]byte, int64, bool, bool, error) {
+	return readZipFileForGrepIntoCachedWithLedger(za, fileIdx, f, nil, dst, maxBytes, stopOnNul)
+}
+
+func readZipFileForGrepIntoCachedWithLedger(za *cachedZipArchive, fileIdx int, f *zip.File, ledger *execLedger, dst []byte, maxBytes int, stopOnNul bool) ([]byte, int64, bool, bool, error) {
 	if canUseDirectZipReader(za, f) {
 		dataOffset, err := za.entryDataOffset(fileIdx, f)
 		if err != nil {
@@ -615,7 +642,7 @@ func readZipFileForGrepIntoCached(za *cachedZipArchive, fileIdx int, f *zip.File
 	}
 
 	buf := dst[:0]
-	rc, err := openZipEntryFallback(za, fileIdx, f)
+	rc, err := openZipEntryFallback(za, fileIdx, f, ledger)
 	if err != nil {
 		return buf, 0, false, false, err
 	}

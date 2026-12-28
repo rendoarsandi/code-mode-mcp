@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"archive/zip"
 	"bytes"
 	"context"
@@ -1583,5 +1584,63 @@ func TestStatelessZipMetaCacheConcurrentReads(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Fatal(err)
+	}
+}
+
+func TestOpenZipEntryFallback_IsolatedFromCreatorInitReaderAndEnforcesQuota(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "shared.zip")
+	writeTestZip(t, zipPath, []zipTestEntry{
+		{name: "hello.txt", data: []byte("hello shared meta world")},
+	})
+
+	mc := newZipMetaCache(4, maxCachedZipDirBytes)
+	cacheA := newZipArchiveCache(4)
+	cacheA.metaCache = mc
+	defer cacheA.closeAll()
+	if _, err := cacheA.get(zipPath, true, nil); err != nil {
+		t.Fatalf("cacheA.get: %v", err)
+	}
+
+	cacheB := newZipArchiveCache(4)
+	cacheB.metaCache = mc
+	defer cacheB.closeAll()
+	zaB, err := cacheB.get(zipPath, true, nil)
+	if err != nil {
+		t.Fatalf("cacheB.get: %v", err)
+	}
+	if zaB.ownsInitReader {
+		t.Fatalf("expected cacheB hit to have ownsInitReader=false")
+	}
+
+	// Open fallback from zaB while zaA is still open, then immediately close zaA.
+	// Because zaB must open from zaB.file (not zaA's initReader), reading rc must succeed.
+	idx, zf := zaB.findEntryWithIndex("hello.txt")
+	if zf == nil {
+		t.Fatalf("missing hello.txt")
+	}
+	ledger := newExecLedger()
+	rc, err := openZipEntryFallback(zaB, idx, zf, ledger)
+	if err != nil {
+		t.Fatalf("openZipEntryFallback: %v", err)
+	}
+	defer rc.Close()
+	cacheA.closeAll() // detach & close creator FD while cacheB reader is still alive
+	got, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatalf("ReadAll after creator close failed (leaked creator FD?): %v", err)
+	}
+	if string(got) != "hello shared meta world" {
+		t.Fatalf("got %q, want %q", string(got), "hello shared meta world")
+	}
+	if ledger.fileReadBytes == 0 {
+		t.Fatalf("expected openZipEntryFallback to charge ledger fileReadBytes")
+	}
+
+	// Exhausted ledger quota must fail closed on fallback reopen.
+	tinyLedger := newExecLedger()
+	tinyLedger.fileReadBytes = tinyLedger.remainingReadBytes() - 1
+	if _, err := openZipEntryFallback(zaB, idx, zf, tinyLedger); err == nil || !strings.Contains(err.Error(), "file read byte quota exceeded") {
+		t.Fatalf("expected quota error on fallback reopen, got: %v", err)
 	}
 }

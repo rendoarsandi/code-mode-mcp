@@ -211,7 +211,7 @@ func zipRead(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		}
 	}
 
-	data, bytesRead, exceeded, err := readZipFileLimitedCached(za, targetIdx, target, readLimit)
+	data, bytesRead, exceeded, err := readZipFileLimitedCachedWithLedger(za, targetIdx, target, sb.ledger, readLimit)
 	if sb.ledger != nil && bytesRead > 0 {
 		if qErr := sb.ledger.recordReadBytes(bytesRead); qErr != nil {
 			panic(vm.NewGoError(qErr))

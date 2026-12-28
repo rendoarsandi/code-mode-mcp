@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -133,32 +134,19 @@ func (b *boundedZipInitReader) ReadAt(p []byte, off int64) (int, error) {
 	return n, err
 }
 
-func parseZipHeaderOffsets(tailBuf []byte, cdOffset, cdSize, eocdOffset int64, fileCount int) []int64 {
-	if fileCount == 0 {
-		return nil
-	}
+func parseZipHeaderOffsetsAt(tailBuf []byte, baseOffset int64, files []*zip.File) []int64 {
 	const (
 		cdHeaderSig = 0x02014b50
 		cdHeaderLen = 46
 		uint32Max   = 0xffffffff
 		zip64Tag    = 0x0001
 	)
-	if len(tailBuf) < cdHeaderLen {
-		return nil
-	}
-	baseOffset := eocdOffset - cdSize - cdOffset
-	if baseOffset < 0 {
-		return nil
-	}
-	if baseOffset > 0 && binary.LittleEndian.Uint32(tailBuf[0:4]) == cdHeaderSig {
-		baseOffset = 0
-	}
-	if baseOffset > int64(len(tailBuf)) {
+	if baseOffset < 0 || baseOffset > int64(len(tailBuf)) {
 		return nil
 	}
 	pos := int(baseOffset)
-	offsets := make([]int64, fileCount)
-	for i := 0; i < fileCount; i++ {
+	offsets := make([]int64, len(files))
+	for i, f := range files {
 		if pos+cdHeaderLen > len(tailBuf) {
 			return nil
 		}
@@ -173,6 +161,12 @@ func parseZipHeaderOffsets(tailBuf []byte, cdOffset, cdSize, eocdOffset int64, f
 		headerOff := int64(binary.LittleEndian.Uint32(tailBuf[pos+42 : pos+46]))
 		nextPos := pos + cdHeaderLen + nameLen + extraLen + commentLen
 		if nextPos > len(tailBuf) {
+			return nil
+		}
+		// Verify parsed entry name matches archive/zip's parsed file list so
+		// decoy central-directory bytes before an SFX/Zip64 CD cannot desync offsets.
+		nameBytes := tailBuf[pos+cdHeaderLen : pos+cdHeaderLen+nameLen]
+		if f != nil && string(nameBytes) != f.Name {
 			return nil
 		}
 		if headerOff == uint32Max {
@@ -203,7 +197,11 @@ func parseZipHeaderOffsets(tailBuf []byte, cdOffset, cdSize, eocdOffset int64, f
 					field = field[8:]
 				}
 				if len(field) >= 8 {
-					headerOff = int64(binary.LittleEndian.Uint64(field[0:8]))
+					rawOff := binary.LittleEndian.Uint64(field[0:8])
+					if rawOff > uint64(math.MaxInt64) {
+						return nil
+					}
+					headerOff = int64(rawOff)
 					found = true
 				}
 				break
@@ -212,10 +210,31 @@ func parseZipHeaderOffsets(tailBuf []byte, cdOffset, cdSize, eocdOffset int64, f
 				return nil
 			}
 		}
+		if headerOff < 0 || headerOff > math.MaxInt64-baseOffset {
+			return nil
+		}
 		offsets[i] = headerOff + baseOffset
 		pos = nextPos
 	}
 	return offsets
+}
+
+func parseZipHeaderOffsets(tailBuf []byte, cdOffset, cdSize, eocdOffset int64, files []*zip.File) []int64 {
+	if len(files) == 0 {
+		return nil
+	}
+	baseOffset := eocdOffset - cdSize - cdOffset
+	if baseOffset < 0 {
+		return nil
+	}
+	// Match archive/zip's SFX baseOffset calculation first; fall back to 0
+	// only when Zip64 EOCD/Locator or padding sits between CD and EOCD.
+	if baseOffset > 0 {
+		if offsets := parseZipHeaderOffsetsAt(tailBuf, baseOffset, files); offsets != nil {
+			return offsets
+		}
+	}
+	return parseZipHeaderOffsetsAt(tailBuf, 0, files)
 }
 
 func openZipReader(abs string, ledger *execLedger) (*zip.Reader, *os.File, os.FileInfo, int64, int64, error) {
@@ -312,7 +331,7 @@ func openZipReaderFromFile(f *os.File, info os.FileInfo, ledger *execLedger) (*z
 	}
 	var headerOffsets []int64
 	if cdVerifiable && tailBuf != nil {
-		headerOffsets = parseZipHeaderOffsets(tailBuf, cdOffset, cdSize, eocdOffset, len(zr.File))
+		headerOffsets = parseZipHeaderOffsets(tailBuf, cdOffset, cdSize, eocdOffset, zr.File)
 	}
 	accountedBytes := max(br.totalBytesRead, cdSize)
 	return zr, br, f, info, cdOffset, accountedBytes, cdCRC, cdVerifiable, headerOffsets, nil
@@ -660,12 +679,19 @@ func zipLocalHeaderDataOffset(r io.ReaderAt, headerOffset int64) (int64, error) 
 	return headerOffset + fileHeaderLen + filenameLen + extraLen, nil
 }
 
+func (c *cachedZipArchive) canUseMetaReader() bool {
+	return c == nil || c.zipArchiveMeta == nil || c.initReader == nil || c.ownsInitReader
+}
+
 func (c *cachedZipArchive) entryDataOffset(fileIdx int, f *zip.File) (int64, error) {
 	if c == nil || c.zipArchiveMeta == nil || f == nil {
 		return -1, io.ErrUnexpectedEOF
 	}
 	c.ensureDataOffsets()
 	if fileIdx < 0 || fileIdx >= len(c.dataOffsets) || c.reader == nil || fileIdx >= len(c.reader.File) || c.reader.File[fileIdx] != f {
+		if !c.canUseMetaReader() {
+			return -1, os.ErrClosed
+		}
 		return f.DataOffset()
 	}
 	if off := c.dataOffsets[fileIdx].Load(); off >= 0 {
@@ -677,8 +703,10 @@ func (c *cachedZipArchive) entryDataOffset(fileIdx int, f *zip.File) (int64, err
 	)
 	if c.file != nil && fileIdx < len(c.headerOffsets) {
 		off, err = zipLocalHeaderDataOffset(c.file, c.headerOffsets[fileIdx])
-	} else {
+	} else if c.canUseMetaReader() {
 		off, err = f.DataOffset()
+	} else {
+		return -1, os.ErrClosed
 	}
 	if err != nil {
 		return -1, err
