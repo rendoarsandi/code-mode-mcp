@@ -940,6 +940,90 @@ func TestFindSymbol_GoPrefilterSkipsCallerAST(t *testing.T) {
 	}
 }
 
+func TestMayDeclareGoSymbol_PrefilterEdgeCases(t *testing.T) {
+	base := []byte("TargetSymbol")
+	cases := []struct {
+		name string
+		src  string
+		want bool
+	}{
+		{
+			name: "late struct field after functions and literals",
+			src: "package p\n\n" +
+				"func Helper(a int, b string) (int, error) {\n" +
+				"\ts := `raw TargetSymbol with }` + \"escaped \\\"TargetSymbol\\\"\" + string('}')\n" +
+				"\t//line virtual.go:10\n" +
+				"\treturn len(s) + a, nil\n" +
+				"}\n\n" +
+				"type LateStruct struct {\n" +
+				"\tTargetSymbol int\n" +
+				"}\n",
+			want: false,
+		},
+		{
+			name: "pointer receiver method declares symbol",
+			src:  "package p\nfunc (s *Server) TargetSymbol(a int, b string) error { return nil }\n",
+			want: true,
+		},
+		{
+			name: "generic receiver method declares symbol",
+			src:  "package p\nfunc (b *Box[T]) TargetSymbol(v T) T { return v }\n",
+			want: true,
+		},
+		{
+			name: "receiver and parameter types matching symbol do not declare it",
+			src:  "package p\nfunc (s *TargetSymbol) Other(x TargetSymbol, y []TargetSymbol) *TargetSymbol { return s }\n",
+			want: false,
+		},
+		{
+			name: "grouped var initializer nested call does not declare symbol",
+			src:  "package p\nvar (\n\tx = compute(TargetSymbol)\n)\n",
+			want: false,
+		},
+		{
+			name: "grouped var declares symbol",
+			src:  "package p\nvar (\n\tother = 1\n\tTargetSymbol = 2\n)\n",
+			want: true,
+		},
+		{
+			name: "grouped const declares symbol",
+			src:  "package p\nconst (\n\tTargetSymbol = iota\n)\n",
+			want: true,
+		},
+		{
+			name: "grouped type declares symbol",
+			src:  "package p\ntype (\n\tTargetSymbol struct{}\n)\n",
+			want: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := mayDeclareGoSymbol([]byte(tc.src), base); got != tc.want {
+				t.Errorf("mayDeclareGoSymbol(%q) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("zero allocs on 48KiB late struct field", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString("package callers\n\n")
+		for fnIdx := 0; sb.Len() < 48*1024; fnIdx++ {
+			fmt.Fprintf(&sb, "func DecoyCaller_%03d(n int) int {\n\tacc := n + 1\n\tif acc > 0 {\n\t\tacc += TargetSymbol(acc)\n\t}\n\treturn acc\n}\n\n", fnIdx)
+		}
+		sb.WriteString("type LateStruct struct {\n\tTargetSymbol int\n}\n")
+		data := []byte(sb.String())
+		allocs := testing.AllocsPerRun(50, func() {
+			if mayDeclareGoSymbol(data, base) {
+				t.Fatal("expected false on late struct field")
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("mayDeclareGoSymbol allocated %.1f allocs/op, want 0", allocs)
+		}
+	})
+}
+
 func BenchmarkMayDeclareGoSymbol(b *testing.B) {
 	base := []byte("TargetSymbol")
 

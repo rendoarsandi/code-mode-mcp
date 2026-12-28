@@ -1349,6 +1349,89 @@ func TestExtractGoSymbolsScan_Allocs(t *testing.T) {
 	}
 }
 
+func TestExtractGoSymbolsScan_SkipBracesAndCommentEdgeCases(t *testing.T) {
+	t.Run("valid bodies with raw strings escaped quotes runes struct fields and receiver methods", func(t *testing.T) {
+		src := "package edge\n\n" +
+			"// Valid UTF-8 comment: 日本語テスト and ASCII padding past 8 bytes\n" +
+			"/* Multiline UTF-8 block comment: αβγδ\n" +
+			"   with ASCII padding past 8 bytes */\n" +
+			"type Record struct {\n" +
+			"\tTargetField string\n" +
+			"\tNested      struct {\n" +
+			"\t\tInner int\n" +
+			"\t}\n" +
+			"}\n\n" +
+			"func (r *Record) MethodWithLiterals(x int) string {\n" +
+			"\traw := `\n//line fake.go:999\n/*line fake.go:888*/\n{{{ }}}\n`\n" +
+			"\tquoted := \"escaped \\\"quote\\\" and \\\\\\\" and } } }\"\n" +
+			"\tr1 := '{'\n" +
+			"\tr2 := '}'\n" +
+			"\tr3 := '\\''\n" +
+			"\tr4 := '\\\\'\n" +
+			"\t/* block comment\n" +
+			"\t   with } and ( and [ inside */\n" +
+			"\t// line comment with } and ) and ]\n" +
+			"\t_ = x / 2\n" +
+			"\treturn raw + quoted + string([]rune{r1, r2, r3, r4})\n" +
+			"}\n\n" +
+			"func (r Record) ValueRecv() int {\n" +
+			"\treturn len(r.TargetField)\n" +
+			"}\n"
+
+		want, wantOK := extractGoSymbolsAST("edge.go", src)
+		if !wantOK {
+			t.Fatal("extractGoSymbolsAST failed on valid fixture")
+		}
+		got, gotOK := extractGoSymbolsScan(src)
+		if !gotOK {
+			t.Fatal("extractGoSymbolsScan returned ok=false on valid fixture")
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("extractGoSymbolsScan mismatch:\ngot:  %+v\nwant: %+v", got, want)
+		}
+	})
+
+	t.Run("line directives across 8-byte chunk offsets bail out to AST", func(t *testing.T) {
+		for pad := range 9 {
+			prefix := strings.Repeat(" ", pad)
+			for _, dir := range []string{"//line virtual.go:500\n", "//line\tvirtual.go:500\n", "/*line virtual.go:600*/\n"} {
+				src := "package linedir\nfunc F() {\n" + prefix + dir + "}\nfunc After() {}\n"
+				if _, ok := extractGoSymbolsScan(src); ok {
+					t.Errorf("pad=%d dir=%q: expected ok=false bailout, got ok=true", pad, dir)
+				}
+				want, astOK := extractGoSymbolsAST("linedir.go", src)
+				if !astOK {
+					t.Fatalf("pad=%d dir=%q: AST parse failed", pad, dir)
+				}
+				if got := extractSymbols("linedir.go", src); !reflect.DeepEqual(got, want) {
+					t.Errorf("pad=%d dir=%q: fallback mismatch:\ngot:  %+v\nwant: %+v", pad, dir, got, want)
+				}
+			}
+		}
+	})
+
+	t.Run("NUL bytes in top-level comments bail out across 8-byte boundaries", func(t *testing.T) {
+		for pad := range 10 {
+			p := strings.Repeat("a", pad)
+			lineSrc := "package nul\n// " + p + "\x00tail\nfunc After() {}\n"
+			if _, ok := extractGoSymbolsScan(lineSrc); ok {
+				t.Errorf("line comment pad=%d: expected ok=false for NUL byte", pad)
+			}
+			blockSrc := "package nul\n/* " + p + "\x00tail */\nfunc After() {}\n"
+			if _, ok := extractGoSymbolsScan(blockSrc); ok {
+				t.Errorf("block comment pad=%d: expected ok=false for NUL byte", pad)
+			}
+		}
+	})
+
+	t.Run("escaped newline in quoted string inside skipBraces bails out", func(t *testing.T) {
+		src := "package bad\nfunc F() {\n\ts := \"\\\n\"\n}\n"
+		if _, ok := extractGoSymbolsScan(src); ok {
+			t.Fatal("expected ok=false for escaped newline in interpreted string")
+		}
+	})
+}
+
 func TestBraceScanStateJSRegexBackwardDetection(t *testing.T) {
 	cases := []struct {
 		name      string

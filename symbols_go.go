@@ -566,6 +566,36 @@ func (g *goDeclScanner) scanNumber(seenDecimalPoint bool) {
 	g.insertSemi = true
 }
 
+func validateGoCommentBody(s string) bool {
+	n := len(s)
+	i := 0
+	for i+8 <= n {
+		c := s[i : i+8]
+		w := uint64(c[0]) | uint64(c[1])<<8 | uint64(c[2])<<16 | uint64(c[3])<<24 |
+			uint64(c[4])<<32 | uint64(c[5])<<40 | uint64(c[6])<<48 | uint64(c[7])<<56
+		if (w|(w-0x0101010101010101))&0x8080808080808080 != 0 {
+			break
+		}
+		i += 8
+	}
+	for i < n {
+		b := s[i]
+		if b == 0 {
+			return false
+		}
+		if b >= utf8.RuneSelf {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if (r == utf8.RuneError && size == 1) || r == 0xFEFF {
+				return false
+			}
+			i += size
+			continue
+		}
+		i++
+	}
+	return true
+}
+
 func (g *goDeclScanner) next() {
 	src := g.src
 	n := len(src)
@@ -619,24 +649,16 @@ func (g *goDeclScanner) next() {
 					g.setIllegal()
 					return
 				}
-				g.off += 2
-				for g.off < n && src[g.off] != '\n' {
-					c := src[g.off]
-					if c == 0 {
-						g.setIllegal()
-						return
-					}
-					if c >= utf8.RuneSelf {
-						r, size := utf8.DecodeRuneInString(src[g.off:])
-						if (r == utf8.RuneError && size == 1) || r == 0xFEFF {
-							g.setIllegal()
-							return
-						}
-						g.off += size
-						continue
-					}
-					g.off++
+				bodyStart := g.off + 2
+				bodyEnd := n
+				if nl := strings.IndexByte(src[bodyStart:], '\n'); nl >= 0 {
+					bodyEnd = bodyStart + nl
 				}
+				if !validateGoCommentBody(src[bodyStart:bodyEnd]) {
+					g.setIllegal()
+					return
+				}
+				g.off = bodyEnd
 				continue
 			}
 			if nextCh == '*' {
@@ -646,44 +668,29 @@ func (g *goDeclScanner) next() {
 				}
 				commentStart := g.off
 				commentLine := g.line
-				g.off += 2
-				hasNL := false
-				closed := false
-				for g.off+1 < n {
-					c := src[g.off]
-					if c == '\n' {
-						g.line++
-						hasNL = true
-					} else if c == 0 {
-						g.setIllegal()
-						return
-					} else if c == '*' && src[g.off+1] == '/' {
-						g.off += 2
-						closed = true
-						break
-					} else if c >= utf8.RuneSelf {
-						r, size := utf8.DecodeRuneInString(src[g.off:])
-						if (r == utf8.RuneError && size == 1) || r == 0xFEFF {
-							g.setIllegal()
-							return
-						}
-						g.off += size
-						continue
-					}
-					g.off++
-				}
-				if !closed {
+				bodyStart := g.off + 2
+				end := strings.Index(src[bodyStart:], "*/")
+				if end < 0 {
 					g.setIllegal()
 					return
 				}
-				if hasNL && g.insertSemi {
-					g.tokStart = commentStart
-					g.tokLine = commentLine
-					g.tokEnd = commentLine
-					g.insertSemi = false
-					g.tok = token.SEMICOLON
-					g.lit = ""
+				body := src[bodyStart : bodyStart+end]
+				if !validateGoCommentBody(body) {
+					g.setIllegal()
 					return
+				}
+				g.off = bodyStart + end + 2
+				if nl := strings.Count(body, "\n"); nl > 0 {
+					g.line += nl
+					if g.insertSemi {
+						g.tokStart = commentStart
+						g.tokLine = commentLine
+						g.tokEnd = commentLine
+						g.insertSemi = false
+						g.tok = token.SEMICOLON
+						g.lit = ""
+						return
+					}
 				}
 				continue
 			}
@@ -700,24 +707,23 @@ func (g *goDeclScanner) next() {
 	c := src[start]
 
 	// Fast path for ASCII identifiers and keywords.
-	if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' {
+	if goCharClass[c]&goCharIdentStart != 0 {
 		i := start + 1
-		for i < n {
-			b := src[i]
-			if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' {
-				i++
-				continue
+		for i < n && goCharClass[src[i]]&goCharIdentCont != 0 {
+			i++
+		}
+		for i < n && src[i] >= utf8.RuneSelf {
+			r, size := utf8.DecodeRuneInString(src[i:])
+			if (r == utf8.RuneError && size == 1) || r == 0xFEFF {
+				g.setIllegal()
+				return
 			}
-			if b >= utf8.RuneSelf {
-				r, size := utf8.DecodeRuneInString(src[i:])
-				if (r == utf8.RuneError && size == 1) || r == 0xFEFF {
-					g.setIllegal()
-					return
+			if unicode.IsLetter(r) || unicode.IsDigit(r) {
+				i += size
+				for i < n && goCharClass[src[i]]&goCharIdentCont != 0 {
+					i++
 				}
-				if unicode.IsLetter(r) || unicode.IsDigit(r) {
-					i += size
-					continue
-				}
+				continue
 			}
 			break
 		}
@@ -743,7 +749,7 @@ func (g *goDeclScanner) next() {
 		for i < n {
 			b := src[i]
 			if b < utf8.RuneSelf {
-				if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' {
+				if goCharClass[b]&goCharIdentCont != 0 {
 					i++
 					continue
 				}
@@ -1033,14 +1039,27 @@ func (g *goDeclScanner) skipBraces() (int, bool) {
 	braceDepth := 1
 	parenDepth := 0
 	brackDepth := 0
-	newlines := 0
 
 	for i := lbraceOff + 1; i < n; {
+		for i+8 <= n {
+			chunk := src[i : i+8]
+			if (goCharClass[chunk[0]]|goCharClass[chunk[1]]|
+				goCharClass[chunk[2]]|goCharClass[chunk[3]]|
+				goCharClass[chunk[4]]|goCharClass[chunk[5]]|
+				goCharClass[chunk[6]]|goCharClass[chunk[7]])&goCharSkipSpecial != 0 {
+				break
+			}
+			i += 8
+		}
+		for i < n && goCharClass[src[i]]&goCharSkipSpecial == 0 {
+			i++
+		}
+		if i >= n {
+			break
+		}
+
 		b := src[i]
 		switch b {
-		case '\n':
-			newlines++
-			i++
 		case '/':
 			if i+1 < n {
 				next := src[i+1]
@@ -1049,8 +1068,10 @@ func (g *goDeclScanner) skipBraces() (int, bool) {
 						return 0, false
 					}
 					i += 2
-					for i < n && src[i] != '\n' {
-						i++
+					if nl := strings.IndexByte(src[i:], '\n'); nl >= 0 {
+						i += nl + 1
+					} else {
+						i = n
 					}
 					continue
 				}
@@ -1059,20 +1080,11 @@ func (g *goDeclScanner) skipBraces() (int, bool) {
 						return 0, false
 					}
 					i += 2
-					closed := false
-					for i+1 < n {
-						if src[i] == '\n' {
-							newlines++
-						} else if src[i] == '*' && src[i+1] == '/' {
-							i += 2
-							closed = true
-							break
-						}
-						i++
-					}
-					if !closed {
+					end := strings.Index(src[i:], "*/")
+					if end < 0 {
 						return 0, false
 					}
+					i += end + 2
 					continue
 				}
 			}
@@ -1105,21 +1117,11 @@ func (g *goDeclScanner) skipBraces() (int, bool) {
 			}
 		case '`':
 			i++
-			closed := false
-			for i < n {
-				c := src[i]
-				if c == '\n' {
-					newlines++
-				} else if c == '`' {
-					i++
-					closed = true
-					break
-				}
-				i++
-			}
-			if !closed {
+			end := strings.IndexByte(src[i:], '`')
+			if end < 0 {
 				return 0, false
 			}
+			i += end + 1
 		case '{':
 			braceDepth++
 			i++
@@ -1129,7 +1131,7 @@ func (g *goDeclScanner) skipBraces() (int, bool) {
 				if parenDepth != 0 || brackDepth != 0 {
 					return 0, false
 				}
-				endLine := lbraceLine + newlines
+				endLine := lbraceLine + strings.Count(src[lbraceOff+1:i], "\n")
 				g.off = i + 1
 				g.line = endLine
 				g.insertSemi = true
@@ -1803,13 +1805,12 @@ func extractGoSymbolsFromBytesInto(rel string, data []byte, dst []symbolInfo) ([
 
 const (
 	goCharBodySpecial uint8 = 1 << iota // '/', '"', '\'', '`', '{', '}'
+	goCharSkipSpecial                   // '/', '"', '\'', '`', '{', '}', '(', ')', '[', ']'
 	goCharIdentStart                    // ASCII [A-Za-z_]
 	goCharIdentCont                     // ASCII [A-Za-z0-9_]
 )
 
 var (
-	goKwPackage       = []byte("package")
-	goKwImport        = []byte("import")
 	goKwFunc          = []byte("func")
 	goKwType          = []byte("type")
 	goKwConst         = []byte("const")
@@ -1828,7 +1829,10 @@ var (
 		}
 		t['_'] |= goCharIdentStart | goCharIdentCont
 		for _, c := range []byte{'/', '"', '\'', '`', '{', '}'} {
-			t[c] |= goCharBodySpecial
+			t[c] |= goCharBodySpecial | goCharSkipSpecial
+		}
+		for _, c := range []byte{'(', ')', '[', ']'} {
+			t[c] |= goCharSkipSpecial
 		}
 		return t
 	}()
@@ -2198,17 +2202,71 @@ func mayDeclareGoSymbolAnchored(data, baseName []byte, anchor, firstHit int) boo
 	i := 0
 	for i < limit {
 		if braceDepth > 0 {
+			for i < limit && braceDepth > 0 {
+				for i+8 <= limit {
+					chunk := data[i : i+8 : i+8]
+					if (goCharClass[chunk[0]]|goCharClass[chunk[1]]|
+						goCharClass[chunk[2]]|goCharClass[chunk[3]]|
+						goCharClass[chunk[4]]|goCharClass[chunk[5]]|
+						goCharClass[chunk[6]]|goCharClass[chunk[7]])&goCharBodySpecial != 0 {
+						break
+					}
+					i += 8
+				}
+				for i < limit && goCharClass[data[i]]&goCharBodySpecial == 0 {
+					i++
+				}
+				if i >= limit {
+					break
+				}
+				switch data[i] {
+				case '{':
+					braceDepth++
+					i++
+				case '}':
+					braceDepth--
+					i++
+				case '/':
+					if i+1 < n && (data[i+1] == '/' || data[i+1] == '*') {
+						nextIdx, ok := skipGoComment(data, i)
+						if !ok {
+							return true
+						}
+						i = nextIdx
+					} else {
+						i++
+					}
+				case '"', '\'':
+					nextIdx, ok := skipGoQuotedLiteral(data, i)
+					if !ok {
+						return true
+					}
+					i = nextIdx
+				case '`':
+					nextIdx, ok := skipGoRawString(data, i)
+					if !ok {
+						return true
+					}
+					i = nextIdx
+				default:
+					i++
+				}
+			}
+			continue
+		}
+
+		if parenDepth > 0 && (parenDepth != 1 || state != goDeclGroup) {
 			for i+8 <= limit {
 				chunk := data[i : i+8 : i+8]
 				if (goCharClass[chunk[0]]|goCharClass[chunk[1]]|
 					goCharClass[chunk[2]]|goCharClass[chunk[3]]|
 					goCharClass[chunk[4]]|goCharClass[chunk[5]]|
-					goCharClass[chunk[6]]|goCharClass[chunk[7]])&goCharBodySpecial != 0 {
+					goCharClass[chunk[6]]|goCharClass[chunk[7]])&goCharSkipSpecial != 0 {
 					break
 				}
 				i += 8
 			}
-			for i < limit && goCharClass[data[i]]&goCharBodySpecial == 0 {
+			for i < limit && goCharClass[data[i]]&goCharSkipSpecial == 0 {
 				i++
 			}
 			if i >= limit {
@@ -2217,6 +2275,95 @@ func mayDeclareGoSymbolAnchored(data, baseName []byte, anchor, firstHit int) boo
 		}
 
 		b := data[i]
+		if b == ' ' || b == '\n' || b == '\t' || b == '\r' {
+			i++
+			continue
+		}
+
+		// Fast path for ASCII identifiers at braceDepth == 0.
+		if goCharClass[b]&goCharIdentStart != 0 {
+			if parenDepth > 0 && (parenDepth != 1 || state != goDeclGroup) {
+				i++
+				continue
+			}
+			start := i
+			i++
+			for i < n && goCharClass[data[i]]&goCharIdentCont != 0 {
+				i++
+			}
+			if i < n && data[i] >= utf8.RuneSelf {
+				for i < n {
+					c := data[i]
+					if goCharClass[c]&goCharIdentCont != 0 {
+						i++
+						continue
+					}
+					if c < utf8.RuneSelf {
+						break
+					}
+					cstep, cok := isGoIdentContinue(data, i)
+					if !cok {
+						break
+					}
+					i += cstep
+				}
+			}
+			ident := data[start:i]
+			if parenDepth == 0 {
+				isKW := false
+				switch len(ident) {
+				case 3:
+					if ident[0] == 'v' && ident[1] == 'a' && ident[2] == 'r' {
+						state = goDeclPending
+						isKW = true
+					}
+				case 4:
+					if ident[0] == 'f' && ident[1] == 'u' && ident[2] == 'n' && ident[3] == 'c' {
+						state = goDeclFunc
+						isKW = true
+					} else if ident[0] == 't' && ident[1] == 'y' && ident[2] == 'p' && ident[3] == 'e' {
+						state = goDeclPending
+						isKW = true
+					}
+				case 5:
+					if ident[0] == 'c' && string(ident) == "const" {
+						state = goDeclPending
+						isKW = true
+					}
+				case 6:
+					if ident[0] == 'i' && string(ident) == "import" {
+						state = goDeclNone
+						isKW = true
+					}
+				case 7:
+					if ident[0] == 'p' && string(ident) == "package" {
+						state = goDeclNone
+						isKW = true
+					}
+				}
+				if !isKW {
+					switch state {
+					case goDeclFunc:
+						if len(ident) == len(baseName) && bytes.Equal(ident, baseName) {
+							return true
+						}
+						state = goDeclNone
+					case goDeclPending:
+						state = goDeclSingle
+						if len(ident) == len(baseName) && bytes.Equal(ident, baseName) {
+							return true
+						}
+					case goDeclSingle:
+						if len(ident) == len(baseName) && bytes.Equal(ident, baseName) {
+							return true
+						}
+					}
+				}
+			} else if len(ident) == len(baseName) && bytes.Equal(ident, baseName) {
+				return true
+			}
+			continue
+		}
 
 		// Skip comments.
 		if b == '/' && i+1 < n && (data[i+1] == '/' || data[i+1] == '*') {
@@ -2250,7 +2397,7 @@ func mayDeclareGoSymbolAnchored(data, baseName []byte, anchor, firstHit int) boo
 
 		// Track brace depth across all levels.
 		if b == '{' {
-			if braceDepth == 0 && state == goDeclFunc {
+			if state == goDeclFunc {
 				state = goDeclNone
 			}
 			braceDepth++
@@ -2258,18 +2405,7 @@ func mayDeclareGoSymbolAnchored(data, baseName []byte, anchor, firstHit int) boo
 			continue
 		}
 		if b == '}' {
-			if braceDepth == 0 {
-				return true
-			}
-			braceDepth--
-			i++
-			continue
-		}
-
-		// Ignore everything inside brace-delimited bodies.
-		if braceDepth > 0 {
-			i++
-			continue
+			return true
 		}
 
 		// Track parentheses at top level (braceDepth == 0).
@@ -2293,43 +2429,33 @@ func mayDeclareGoSymbolAnchored(data, baseName []byte, anchor, firstHit int) boo
 			continue
 		}
 
-		// Scan whole identifiers at braceDepth == 0.
-		if nextIdx, ok := scanGoIdent(data, i); ok {
-			ident := data[i:nextIdx]
-			i = nextIdx
-
-			if parenDepth == 0 {
-				switch {
-				case bytes.Equal(ident, goKwPackage), bytes.Equal(ident, goKwImport):
-					state = goDeclNone
-				case bytes.Equal(ident, goKwFunc):
-					state = goDeclFunc
-				case bytes.Equal(ident, goKwType), bytes.Equal(ident, goKwConst), bytes.Equal(ident, goKwVar):
-					state = goDeclPending
-				default:
+		// Non-ASCII UTF-8 identifiers at braceDepth == 0.
+		if b >= utf8.RuneSelf && (parenDepth == 0 || (parenDepth == 1 && state == goDeclGroup)) {
+			if nextIdx, ok := scanGoIdent(data, i); ok {
+				ident := data[i:nextIdx]
+				i = nextIdx
+				if parenDepth == 0 {
 					switch state {
 					case goDeclFunc:
-						if bytes.Equal(ident, baseName) {
+						if len(ident) == len(baseName) && bytes.Equal(ident, baseName) {
 							return true
 						}
 						state = goDeclNone
 					case goDeclPending:
 						state = goDeclSingle
-						if bytes.Equal(ident, baseName) {
+						if len(ident) == len(baseName) && bytes.Equal(ident, baseName) {
 							return true
 						}
 					case goDeclSingle:
-						if bytes.Equal(ident, baseName) {
+						if len(ident) == len(baseName) && bytes.Equal(ident, baseName) {
 							return true
 						}
 					}
-				}
-			} else if parenDepth == 1 && state == goDeclGroup {
-				if bytes.Equal(ident, baseName) {
+				} else if len(ident) == len(baseName) && bytes.Equal(ident, baseName) {
 					return true
 				}
+				continue
 			}
-			continue
 		}
 
 		i++
