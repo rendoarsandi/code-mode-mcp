@@ -348,6 +348,178 @@ func TestCodeReadErgonomics(t *testing.T) {
 	})
 }
 
+func TestReadOnlyAndShellDisabledErrorHints(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("hello\nworld\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("code_read_fs_write_methods_hint_code_exec", func(t *testing.T) {
+		cases := []struct {
+			method string
+			code   string
+		}{
+			{"edit", `fs.edit("a.txt", "hello", "hi")`},
+			{"replaceAll", `fs.replaceAll("a.txt", "hello", "hi")`},
+			{"editLines", `fs.editLines("a.txt", 1, 1, "hi")`},
+			{"write", `fs.write("b.txt", "hi")`},
+			{"append", `fs.append("a.txt", "more\n")`},
+			{"commit", `fs.commit()`},
+			{"revert", `fs.revert()`},
+			{"write", `fs["write"]("b.txt", "hi")`},
+		}
+		for _, tc := range cases {
+			res := runCodeExec(ExecRequest{
+				Cwd:      ws,
+				ReadOnly: true,
+				Code:     tc.code,
+			})
+			if res.Error == "" {
+				t.Fatalf("%s: expected error, got nil (result=%#v)", tc.code, res.Result)
+			}
+			if !strings.Contains(res.Error, "TypeError: Object has no member '"+tc.method+"'") {
+				t.Errorf("%s: expected Goja missing-member TypeError, got %q", tc.code, res.Error)
+			}
+			if !strings.Contains(res.Error, "[hint:") || !strings.Contains(res.Error, "code_exec") || !strings.Contains(res.Error, "fs."+tc.method) {
+				t.Errorf("%s: expected read-only code_exec hint for fs.%s, got %q", tc.code, tc.method, res.Error)
+			}
+		}
+	})
+
+	t.Run("code_read_sh_and_dollar_hint_code_exec", func(t *testing.T) {
+		cases := []string{
+			`sh.run("echo hi")`,
+			`sh.check("true")`,
+			`sh["run"]("echo hi")`,
+			"sh.$`echo hi`",
+			"$`echo hi`",
+			`$("echo hi")`,
+		}
+		for _, code := range cases {
+			res := runCodeExec(ExecRequest{
+				Cwd:      ws,
+				ReadOnly: true,
+				Code:     code,
+			})
+			if res.Error == "" {
+				t.Fatalf("%s: expected error, got nil (result=%#v)", code, res.Result)
+			}
+			if !strings.Contains(res.Error, "TypeError") {
+				t.Errorf("%s: expected TypeError, got %q", code, res.Error)
+			}
+			if !strings.Contains(res.Error, "[hint:") || !strings.Contains(res.Error, "code_read") || !strings.Contains(res.Error, "code_exec") {
+				t.Errorf("%s: expected code_read/code_exec shell hint, got %q", code, res.Error)
+			}
+		}
+	})
+
+	t.Run("code_exec_allowShell_false_dollar_hints_allowShell", func(t *testing.T) {
+		allowShellFalse := false
+		for _, code := range []string{"$`echo hi`", `$("echo hi")`} {
+			res := runCodeExec(ExecRequest{
+				Cwd:        ws,
+				ReadOnly:   false,
+				AllowShell: &allowShellFalse,
+				Code:       code,
+			})
+			if res.Error == "" {
+				t.Fatalf("%s: expected error, got nil (result=%#v)", code, res.Result)
+			}
+			if !strings.Contains(res.Error, "TypeError: Value is not an object: undefined") {
+				t.Errorf("%s: expected undefined call TypeError, got %q", code, res.Error)
+			}
+			if !strings.Contains(res.Error, "[hint:") || !strings.Contains(res.Error, "allowShell: true") {
+				t.Errorf("%s: expected allowShell: true hint, got %q", code, res.Error)
+			}
+		}
+	})
+
+	t.Run("unrelated_user_objects_do_not_receive_mode_hints", func(t *testing.T) {
+		readOnlyCases := []string{
+			`const customObj = {}; customObj.write("a.txt", "hi")`,
+			`const myfs = {}; myfs.write("a.txt", "hi")`,
+			`const wrap = { fs: {} }; wrap.fs.write("a.txt", "hi")`,
+			`let u; u.run("echo hi")`,
+			`let mysh; mysh.run("echo hi")`,
+			`let u; u()`,
+		}
+		for _, code := range readOnlyCases {
+			res := runCodeExec(ExecRequest{
+				Cwd:      ws,
+				ReadOnly: true,
+				Code:     code,
+			})
+			if res.Error == "" || !strings.Contains(res.Error, "TypeError") {
+				t.Fatalf("%s: expected TypeError, got %q", code, res.Error)
+			}
+			if strings.Contains(res.Error, "[hint:") {
+				t.Errorf("%s: unexpected hint on unrelated user-object TypeError: %q", code, res.Error)
+			}
+		}
+
+		allowShellFalse := false
+		execNoShellCases := []string{
+			`let u; u()`,
+			`const obj = {}; obj.$()`,
+		}
+		for _, code := range execNoShellCases {
+			res := runCodeExec(ExecRequest{
+				Cwd:        ws,
+				ReadOnly:   false,
+				AllowShell: &allowShellFalse,
+				Code:       code,
+			})
+			if res.Error == "" || !strings.Contains(res.Error, "TypeError") {
+				t.Fatalf("%s: expected TypeError, got %q", code, res.Error)
+			}
+			if strings.Contains(res.Error, "[hint:") {
+				t.Errorf("%s: unexpected hint on unrelated user-object TypeError: %q", code, res.Error)
+			}
+		}
+	})
+
+	t.Run("typeof_contracts_preserved", func(t *testing.T) {
+		resRO := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: true,
+			Code: `return {
+				edit: typeof fs.edit,
+				replaceAll: typeof fs.replaceAll,
+				editLines: typeof fs.editLines,
+				write: typeof fs.write,
+				append: typeof fs.append,
+				commit: typeof fs.commit,
+				revert: typeof fs.revert,
+				sh: typeof sh,
+				dollar: typeof $,
+			};`,
+		})
+		if resRO.Error != "" {
+			t.Fatalf("code_read typeof check failed: %s", resRO.Error)
+		}
+		for k, v := range resRO.Result.(map[string]any) {
+			if v != "undefined" {
+				t.Errorf("code_read typeof %s = %#v, want \"undefined\"", k, v)
+			}
+		}
+
+		allowShellFalse := false
+		resExec := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			ReadOnly:   false,
+			AllowShell: &allowShellFalse,
+			Code:       `return { sh: typeof sh, dollar: typeof $ };`,
+		})
+		if resExec.Error != "" {
+			t.Fatalf("code_exec typeof check failed: %s", resExec.Error)
+		}
+		m := resExec.Result.(map[string]any)
+		if m["sh"] != "object" || m["dollar"] != "undefined" {
+			t.Errorf("code_exec allowShell=false typeofs = %#v, want sh=object dollar=undefined", m)
+		}
+	})
+}
+
 func fmtSprint(v any) string {
 	switch s := v.(type) {
 	case []any:

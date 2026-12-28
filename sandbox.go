@@ -603,7 +603,7 @@ func finalizeExecResult(sb *sandbox, vm *goja.Runtime, code string, val goja.Val
 	if runErr != nil {
 		res.RolledBack = sb.atomic && !sb.dryRun && len(sb.stagedOrder) > 0 && !sb.rollbackFailed
 		res.CompletedBeforeError = sb.ledger.snapshotSteps()
-		res.Error = appendJSModeHint(code, runErr.Error(), sb.readOnly, sb.session != nil)
+		res.Error = appendJSModeHint(code, runErr.Error(), sb.readOnly, sb.allowShell, sb.session != nil)
 		committedOnly = true
 	} else if commitErr := sb.commitStaged(); commitErr != nil {
 		res.RolledBack = sb.atomic && !sb.dryRun && !isCommitRollbackFailed(commitErr) && !sb.rollbackFailed
@@ -633,7 +633,7 @@ func finalizeExecResult(sb *sandbox, vm *goja.Runtime, code string, val goja.Val
 		}); exportErr != nil {
 			res.Result = nil
 			hasVal = false
-			res.Error = appendJSModeHint(code, exportErr.Error(), sb.readOnly, sb.session != nil)
+			res.Error = appendJSModeHint(code, exportErr.Error(), sb.readOnly, sb.allowShell, sb.session != nil)
 		} else if pErr != "" {
 			res.Result = nil
 			hasVal = false
@@ -743,7 +743,7 @@ func compileAndStageExec(sb *sandbox, vm *goja.Runtime, sess *vmSession, req Exe
 				DryRun:      sb.dryRun,
 				SessionId:   cfg.sessionID,
 				DurationMs:  time.Since(start).Milliseconds(),
-				Error:       formatGojaSyntaxErrorForSession(req.Code, compileErr, lineOffset, sb.readOnly, sess != nil),
+				Error:       formatGojaSyntaxErrorForSession(req.Code, compileErr, lineOffset, sb.readOnly, sb.allowShell, sess != nil),
 				maxOut:      cfg.maxOut,
 				resolvedCwd: sb.root,
 			}
