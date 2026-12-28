@@ -319,24 +319,29 @@ func (s *sandbox) resolvePath(rel string) (string, string, error) {
 			return "", "", fmt.Errorf("failed to resolve workspace root %q: %w", s.root, err)
 		}
 	}
-	if !safepath.IsCleanAbsPath(realRoot) {
+	realRootClean := safepath.IsCleanAbsPath(realRoot)
+	if !realRootClean {
 		realRoot = filepath.Clean(realRoot)
-	}
-	cleanRoot := s.root
-	if !safepath.IsCleanAbsPath(cleanRoot) {
-		cleanRoot = filepath.Clean(s.root)
+		realRootClean = safepath.IsCleanAbsPath(realRoot)
+		if filepath.Separator == '/' && !realRootClean {
+			return "", "", fmt.Errorf("path %q escapes workspace root %q", rel, s.root)
+		}
 	}
 
 	var target string
 	if rel == "." {
 		target = realRoot
-	} else if !filepath.IsAbs(rel) && safepath.IsCleanRelPath(rel) && safepath.IsCleanAbsPath(realRoot) {
+	} else if realRootClean && safepath.IsCleanRelPath(rel) {
 		if realRoot == "/" {
 			target = "/" + rel
 		} else {
 			target = realRoot + "/" + rel
 		}
 	} else {
+		cleanRoot := s.root
+		if !safepath.IsCleanAbsPath(cleanRoot) {
+			cleanRoot = filepath.Clean(s.root)
+		}
 		if filepath.IsAbs(rel) {
 			if safepath.IsCleanAbsPath(rel) {
 				target = rel
@@ -365,17 +370,12 @@ func (s *sandbox) resolvePath(rel string) (string, string, error) {
 		}
 	}
 
-	checkPath, err := safepath.ResolveCanonicalPathWithinRootWithCache(realRoot, target, &s.dirCache)
+	checkPath, relOut, err := safepath.ResolveCleanPathWithinRootWithCache(realRoot, target, &s.dirCache)
 	if err != nil {
 		if errors.Is(err, safepath.ErrPathEscapesRoot) {
 			return "", "", fmt.Errorf("path %q escapes workspace root %q", rel, s.root)
 		}
 		return "", "", fmt.Errorf("failed to resolve path %q: %w", rel, err)
-	}
-
-	relOut, ok := safepath.RelWithinRoot(realRoot, checkPath)
-	if !ok {
-		return "", "", fmt.Errorf("path %q escapes workspace root %q", rel, s.root)
 	}
 	return checkPath, filepath.ToSlash(relOut), nil
 }
