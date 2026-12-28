@@ -561,51 +561,230 @@ func compactJSONSliceWithEncoder(n, limit, depth int, encodeElem func(*compactJS
 	return out, len(headRanges) + len(tailRanges)
 }
 
-// shouldRenderMultilineMap returns true when m is a map containing multiline
-// text blobs (such as file contents returned via { a: fs.readLines(...), b: ... })
-// where plain-text section rendering avoids JSON escaping (\n, \t, \") overhead.
-func shouldRenderMultilineMap(m map[string]any) bool {
-	if len(m) == 0 {
-		return false
+type multilineMapEntryKind uint8
+
+const (
+	multilineMapEntryJSON multilineMapEntryKind = iota
+	multilineMapEntryString
+	multilineMapEntryMultilineSlice
+	multilineMapEntrySearchSlice
+)
+
+type multilineMapEntry struct {
+	key            string
+	kind           multilineMapEntryKind
+	rawStr         string
+	multilineItems []multilineSliceItem
+	searchSlice    searchSlice
+	rawVal         any
+}
+
+type classifiedMultilineMap struct {
+	entries []multilineMapEntry
+	promote bool
+}
+
+const multilineMapMinSectionBytes = 120
+
+func multilineSliceRenderedLen(items []multilineSliceItem) int {
+	if len(items) == 0 {
+		return 0
 	}
-	multilineBytes := 0
-	for _, v := range m {
-		if s, ok := v.(string); ok && strings.ContainsRune(s, '\n') {
-			multilineBytes += len(s)
+	total := len(items) - 1
+	for _, item := range items {
+		total += len(item.header)
+		if item.text != "" {
+			total += 1 + len(strings.TrimRight(item.text, "\n"))
 		}
 	}
-	return multilineBytes >= 120
+	return total
 }
 
-func formatMultilineMapEntry(k string, v any) (string, bool) {
-	if s, ok := v.(string); ok && strings.ContainsRune(s, '\n') {
-		trimmed := strings.TrimRight(s, "\n")
-		var b strings.Builder
-		b.Grow(len(k) + len(trimmed) + 9)
-		b.WriteString("=== ")
-		b.WriteString(k)
-		b.WriteString(" ===\n")
-		b.WriteString(trimmed)
-		return b.String(), true
+func estimateSearchSliceBytes(ss searchSlice) int {
+	total := 0
+	switch ss.kind {
+	case searchSliceGrep, searchSliceZipGrep:
+		lastFile := ""
+		for i, h := range ss.grep {
+			if i == 0 || h.File != lastFile {
+				if i > 0 {
+					total++
+				}
+				total += len(h.File) + 2
+				lastFile = h.File
+			} else {
+				total++
+			}
+			total += decimalLen(h.Line) + 2 + len(h.Text)
+		}
+	case searchSliceSymbols:
+		for i, sym := range ss.symbols {
+			if i > 0 {
+				total++
+			}
+			total += len(sym.Kind) + 1 + len(sym.Receiver) + len(sym.Name) + len(sym.Signature) + 8
+		}
+	case searchSliceGrepMany:
+		for i, r := range ss.grepMany {
+			if i > 0 {
+				total++
+			}
+			total += len(r.Pattern) + len(r.Name) + 18
+			lastFile := ""
+			for j, h := range r.Hits {
+				if j == 0 || h.File != lastFile {
+					total += len(h.File) + 3
+					lastFile = h.File
+				} else {
+					total++
+				}
+				total += decimalLen(h.Line) + 2 + len(h.Text)
+			}
+		}
+	case searchSliceCallers:
+		for i, c := range ss.callers {
+			if i > 0 {
+				total++
+			}
+			total += len(c.File) + len(c.Receiver) + len(c.Caller) + 14 + len(c.HitLines)*3
+			for _, sn := range c.Snippets {
+				total += len(sn) + 3
+			}
+		}
+	case searchSliceFindSymbol:
+		for i, h := range ss.findSymbol {
+			if i > 0 {
+				total++
+			}
+			total += len(h.File) + len(h.Kind) + len(h.Receiver) + len(h.Name) + len(h.Signature) + 12
+		}
+	case searchSliceZipEntries:
+		for i, e := range ss.zipEntries {
+			if i > 0 {
+				total++
+			}
+			total += len(e.Name) + 24
+		}
 	}
-	return k + ": " + marshalCompactNoEscape(v), false
+	return total
 }
 
-func renderMultilineMapFull(m map[string]any) string {
+func classifyMultilineMapEntry(k string, v any) (multilineMapEntry, int) {
+	if s, ok := v.(string); ok && strings.ContainsRune(s, '\n') {
+		return multilineMapEntry{
+			key:    k,
+			kind:   multilineMapEntryString,
+			rawStr: s,
+			rawVal: v,
+		}, len(s)
+	}
+	if items, ok := extractMultilineSliceItems(v); ok {
+		return multilineMapEntry{
+			key:            k,
+			kind:           multilineMapEntryMultilineSlice,
+			multilineItems: items,
+			rawVal:         v,
+		}, multilineSliceRenderedLen(items)
+	}
+	if ss, ok := extractSearchSlice(v); ok {
+		return multilineMapEntry{
+			key:         k,
+			kind:        multilineMapEntrySearchSlice,
+			searchSlice: ss,
+			rawVal:      v,
+		}, estimateSearchSliceBytes(ss)
+	}
+	return multilineMapEntry{
+		key:    k,
+		kind:   multilineMapEntryJSON,
+		rawVal: v,
+	}, 0
+}
+
+func classifyMultilineMapEntries(m map[string]any) *classifiedMultilineMap {
 	keys := make([]string, 0, len(m))
 	for k := range m {
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
-	var b strings.Builder
+
+	entries := make([]multilineMapEntry, len(keys))
+	sectionBytes := 0
 	for i, k := range keys {
+		entry, contrib := classifyMultilineMapEntry(k, m[k])
+		entries[i] = entry
+		sectionBytes += contrib
+	}
+	return &classifiedMultilineMap{
+		entries: entries,
+		promote: sectionBytes >= multilineMapMinSectionBytes,
+	}
+}
+
+// classifyMultilineMap classifies each top-level entry of m once into multiline
+// string, multiline slice, search slice, or generic JSON value, and returns
+// (classified, true) when the map should be promoted to plain-text sections.
+func classifyMultilineMap(m map[string]any) (*classifiedMultilineMap, bool) {
+	if len(m) == 0 {
+		return nil, false
+	}
+	cm := classifyMultilineMapEntries(m)
+	if !cm.promote {
+		return nil, false
+	}
+	return cm, true
+}
+
+// shouldRenderMultilineMap returns true when m is a map containing multiline
+// text blobs or recognized code/search slices totaling at least 120 bytes,
+// where plain-text section rendering avoids JSON escaping overhead.
+func shouldRenderMultilineMap(m map[string]any) bool {
+	_, ok := classifyMultilineMap(m)
+	return ok
+}
+
+func formatSectionBlock(k, body string) string {
+	var b strings.Builder
+	b.Grow(len(k) + len(body) + 9)
+	b.WriteString("=== ")
+	b.WriteString(k)
+	b.WriteString(" ===\n")
+	b.WriteString(body)
+	return b.String()
+}
+
+func formatClassifiedMultilineMapEntry(e multilineMapEntry) (string, bool) {
+	switch e.kind {
+	case multilineMapEntryString:
+		return formatSectionBlock(e.key, strings.TrimRight(e.rawStr, "\n")), true
+	case multilineMapEntryMultilineSlice:
+		return formatSectionBlock(e.key, renderMultilineSliceFull(e.multilineItems)), true
+	case multilineMapEntrySearchSlice:
+		return formatSectionBlock(e.key, renderSearchSliceFull(e.searchSlice)), true
+	default:
+		return e.key + ": " + marshalCompactNoEscape(e.rawVal), false
+	}
+}
+
+func formatMultilineMapEntry(k string, v any) (string, bool) {
+	e, _ := classifyMultilineMapEntry(k, v)
+	return formatClassifiedMultilineMapEntry(e)
+}
+
+func renderClassifiedMultilineMapFull(cm *classifiedMultilineMap) string {
+	var b strings.Builder
+	for i, e := range cm.entries {
 		if i > 0 {
 			b.WriteByte('\n')
 		}
-		entry, _ := formatMultilineMapEntry(k, m[k])
+		entry, _ := formatClassifiedMultilineMapEntry(e)
 		b.WriteString(entry)
 	}
 	return b.String()
+}
+
+func renderMultilineMapFull(m map[string]any) string {
+	return renderClassifiedMultilineMapFull(classifyMultilineMapEntries(m))
 }
 
 func trimPlainMultilineString(s string, limit int) string {
@@ -639,85 +818,117 @@ func compactMultilineMapForBudget(m map[string]any, budget int) (string, bool) {
 	if len(m) == 0 || budget < 64 {
 		return "", false
 	}
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
+	return compactClassifiedMultilineMapForBudget(classifyMultilineMapEntries(m), budget)
+}
+
+func compactClassifiedMultilineMapForBudget(cm *classifiedMultilineMap, budget int) (string, bool) {
+	if cm == nil || len(cm.entries) == 0 || budget < 64 {
+		return "", false
 	}
-	slices.Sort(keys)
+	n := len(cm.entries)
 
 	type secEntry struct {
 		idx         int
-		isMultiline bool
-		rawStr      string
 		fullText    string
 		hasFull     bool
 		naturalSize int
 	}
-	entries := make([]secEntry, len(keys))
-	sepBytes := len(keys) - 1
+	entries := make([]secEntry, n)
+	sepBytes := n - 1
 	avail := budget - sepBytes
-	if avail < len(keys)*8 {
+	if avail < n*8 {
 		return "", false
 	}
-	for i, k := range keys {
-		v := m[k]
-		if s, ok := v.(string); ok && strings.ContainsRune(s, '\n') {
-			trimmed := strings.TrimRight(s, "\n")
+	for i, e := range cm.entries {
+		k := e.key
+		switch e.kind {
+		case multilineMapEntryString:
+			trimmed := strings.TrimRight(e.rawStr, "\n")
 			natSize := len(k) + len(trimmed) + 9 // "=== " + k + " ===\n" + trimmed
 			if natSize > avail {
 				entries[i] = secEntry{
 					idx:         i,
-					isMultiline: true,
-					rawStr:      s,
 					naturalSize: natSize,
 				}
 				continue
 			}
-			var b strings.Builder
-			b.Grow(natSize)
-			b.WriteString("=== ")
-			b.WriteString(k)
-			b.WriteString(" ===\n")
-			b.WriteString(trimmed)
 			entries[i] = secEntry{
 				idx:         i,
-				isMultiline: true,
-				rawStr:      s,
-				fullText:    b.String(),
+				fullText:    formatSectionBlock(k, trimmed),
 				hasFull:     true,
 				naturalSize: natSize,
 			}
-			continue
-		}
-		prefixLen := len(k) + 2 // k + ": "
-		valAvail := avail - prefixLen
-		minSize := estimateMinJSONSize(v)
-		if valAvail <= 0 || minSize > valAvail {
+		case multilineMapEntryMultilineSlice:
+			natSize := len(k) + 9 + multilineSliceRenderedLen(e.multilineItems)
+			if natSize > avail {
+				entries[i] = secEntry{
+					idx:         i,
+					naturalSize: natSize,
+				}
+				continue
+			}
+			fullText := formatSectionBlock(k, renderMultilineSliceFull(e.multilineItems))
 			entries[i] = secEntry{
 				idx:         i,
-				naturalSize: max(prefixLen+minSize, avail+1),
+				fullText:    fullText,
+				hasFull:     true,
+				naturalSize: len(fullText),
 			}
-			continue
-		}
-		enc, ok := marshalCompactNoEscapeBounded(v, valAvail)
-		if !ok {
+		case multilineMapEntrySearchSlice:
+			estSize := len(k) + 9 + estimateSearchSliceBytes(e.searchSlice)
+			if estSize > avail*2 {
+				entries[i] = secEntry{
+					idx:         i,
+					naturalSize: max(estSize, avail+1),
+				}
+				continue
+			}
+			body := renderSearchSliceFull(e.searchSlice)
+			natSize := len(k) + 9 + len(body)
+			if natSize > avail {
+				entries[i] = secEntry{
+					idx:         i,
+					naturalSize: natSize,
+				}
+				continue
+			}
 			entries[i] = secEntry{
 				idx:         i,
-				naturalSize: max(prefixLen+minSize, avail+1),
+				fullText:    formatSectionBlock(k, body),
+				hasFull:     true,
+				naturalSize: natSize,
 			}
-			continue
-		}
-		fullText := k + ": " + enc
-		entries[i] = secEntry{
-			idx:         i,
-			fullText:    fullText,
-			hasFull:     true,
-			naturalSize: len(fullText),
+		default: // multilineMapEntryJSON
+			prefixLen := len(k) + 2 // k + ": "
+			valAvail := avail - prefixLen
+			minSize := estimateMinJSONSize(e.rawVal)
+			if valAvail <= 0 || minSize > valAvail {
+				entries[i] = secEntry{
+					idx:         i,
+					naturalSize: max(prefixLen+minSize, avail+1),
+				}
+				continue
+			}
+			enc, ok := marshalCompactNoEscapeBounded(e.rawVal, valAvail)
+			if !ok {
+				entries[i] = secEntry{
+					idx:         i,
+					naturalSize: max(prefixLen+minSize, avail+1),
+				}
+				continue
+			}
+			fullText := k + ": " + enc
+			entries[i] = secEntry{
+				idx:         i,
+				fullText:    fullText,
+				hasFull:     true,
+				naturalSize: len(fullText),
+			}
 		}
 	}
 
-	order := make([]int, len(keys))
-	for i := range keys {
+	order := make([]int, n)
+	for i := range n {
 		order[i] = i
 	}
 	slices.SortFunc(order, func(a, b int) int {
@@ -727,10 +938,10 @@ func compactMultilineMapForBudget(m map[string]any, budget int) (string, bool) {
 		return a - b
 	})
 
-	rendered := make([]string, len(keys))
+	rendered := make([]string, n)
 	rem := avail
-	left := len(keys)
-	oversized := make([]int, 0, len(keys))
+	left := n
+	oversized := make([]int, 0, n)
 	for _, idx := range order {
 		fairShare := rem / left
 		if entries[idx].hasFull && entries[idx].naturalSize <= fairShare {
@@ -745,20 +956,46 @@ func compactMultilineMapForBudget(m map[string]any, budget int) (string, bool) {
 	if len(oversized) > 0 {
 		for j, idx := range oversized {
 			share := rem / (len(oversized) - j)
-			k := keys[idx]
+			e := cm.entries[idx]
+			k := e.key
 			var part string
-			if entries[idx].isMultiline {
+			switch e.kind {
+			case multilineMapEntryString:
 				hdr := "=== " + k + " ===\n"
 				bodyLimit := max(share-len(hdr), 0)
 				if bodyLimit > 0 {
-					part = hdr + trimPlainMultilineString(entries[idx].rawStr, bodyLimit)
+					part = hdr + trimPlainMultilineString(e.rawStr, bodyLimit)
 				} else {
-					part = trimUTF8Prefix(hdr, share)
+					part = trimUTF8Prefix(hdr, max(share, 0))
 				}
-			} else {
+			case multilineMapEntryMultilineSlice:
+				hdr := "=== " + k + " ===\n"
+				bodyLimit := share - len(hdr)
+				if bodyLimit > 0 {
+					if compactedBody, _, ok := compactMultilineSliceForBudget(e.multilineItems, bodyLimit); ok {
+						part = hdr + compactedBody
+					} else {
+						part = hdr + trimPlainMultilineString(renderMultilineSliceFull(e.multilineItems), bodyLimit)
+					}
+				} else {
+					part = trimUTF8Prefix(hdr, max(share, 0))
+				}
+			case multilineMapEntrySearchSlice:
+				hdr := "=== " + k + " ===\n"
+				bodyLimit := share - len(hdr)
+				if bodyLimit > 0 {
+					if compactedBody, _, _, ok := compactSearchSliceForBudget(e.searchSlice, bodyLimit); ok {
+						part = hdr + compactedBody
+					} else {
+						part = hdr + trimPlainMultilineString(renderSearchSliceFull(e.searchSlice), bodyLimit)
+					}
+				} else {
+					part = trimUTF8Prefix(hdr, max(share, 0))
+				}
+			default: // multilineMapEntryJSON
 				prefix := k + ": "
 				valLimit := max(share-len(prefix), 4)
-				part = prefix + compactJSONValueToBudget(m[k], valLimit, 1)
+				part = prefix + compactJSONValueToBudget(e.rawVal, valLimit, 1)
 			}
 			rendered[idx] = part
 			rem -= len(part)
