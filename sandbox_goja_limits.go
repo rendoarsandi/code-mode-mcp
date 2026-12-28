@@ -207,6 +207,7 @@ func installBaselineAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegE
 	wrapStringProtoAllocBuiltins(vm, rangeErrorCtor, maxBytes, budget)
 	wrapStringStaticConstructors(vm, rangeErrorCtor, maxBytes, budget)
 	wrapArrayProtoJoin(vm, rangeErrorCtor, maxBytes, budget)
+	wrapArrayProtoToLocaleString(vm, rangeErrorCtor, maxBytes, budget)
 	wrapArrayFrom(vm, rangeErrorCtor, getTAMeta, maxBytes, budget)
 	wrapArrayProtoAllocBuiltins(vm, rangeErrorCtor, maxBytes, budget)
 	wrapGlobalURIEncodeBuiltins(vm, rangeErrorCtor, maxBytes, budget)
@@ -236,6 +237,7 @@ func installTypedArrayAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRe
 		budget.taMeta = taMeta
 	}
 	wrapTypedArrayProtoJoin(vm, rangeErrorCtor, taMeta, maxBytes, budget)
+	wrapTypedArrayProtoToLocaleString(vm, rangeErrorCtor, taMeta, maxBytes, budget)
 	wrapArrayBufferCtor(vm, rangeErrorCtor, reflectConstruct, maxBytes)
 	wrapTypedArrayFrom(vm, rangeErrorCtor, taMeta, maxBytes, budget)
 	for _, spec := range standardTypedArrays {
@@ -1301,6 +1303,81 @@ func wrapArrayProtoJoin(vm *goja.Runtime, rangeErrorCtor goja.Value, maxBytes in
 				continue
 			}
 			b.writeString(jsToStringChecked(vm, el))
+		}
+
+		return vm.ToValue(b.String())
+	}))
+}
+
+func invokeToLocaleString(vm *goja.Runtime, el goja.Value, args []goja.Value) string {
+	elObj := el.ToObject(vm)
+	fn, ok := goja.AssertFunction(elObj.Get("toLocaleString"))
+	if !ok {
+		panic(vm.NewTypeError("Property 'toLocaleString' of object %s is not a function", safeJSValueDesc(el)))
+	}
+	res, err := fn(el, args...)
+	if err != nil {
+		rethrowGojaErr(vm, err)
+	}
+	if res == nil {
+		res = goja.Undefined()
+	}
+	return jsToStringChecked(vm, res)
+}
+
+func wrapArrayProtoToLocaleString(vm *goja.Runtime, rangeErrorCtor goja.Value, maxBytes int64, budget *vmRegExpBudget) {
+	arrCtor := vm.Get("Array")
+	if arrCtor == nil || goja.IsUndefined(arrCtor) {
+		return
+	}
+	arrProtoVal := arrCtor.ToObject(vm).Get("prototype")
+	if arrProtoVal == nil || goja.IsUndefined(arrProtoVal) {
+		return
+	}
+	arrProto := arrProtoVal.ToObject(vm)
+
+	origToLocaleString, ok := goja.AssertFunction(arrProto.Get("toLocaleString"))
+	if !ok {
+		return
+	}
+	activeToLocaleString := make(map[*goja.Object]struct{})
+	defineHardenedProp(arrProto, "toLocaleString", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		if isJSNullish(call.This) {
+			res, err := origToLocaleString(call.This, call.Arguments...)
+			if err != nil {
+				rethrowGojaErr(vm, err)
+			}
+			return res
+		}
+
+		o := call.This.ToObject(vm)
+		if _, seen := activeToLocaleString[o]; seen {
+			return vm.ToValue("")
+		}
+		activeToLocaleString[o] = struct{}{}
+		defer delete(activeToLocaleString, o)
+
+		l := toJSLength(o.Get("length"))
+		if l == 0 {
+			return vm.ToValue("")
+		}
+		if l > maxBytes {
+			throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.toLocaleString", maxBytes)
+		}
+
+		b := newBoundedStringBuilder(vm, rangeErrorCtor, "Array.prototype.toLocaleString", maxBytes)
+		for i := int64(0); i < l; i++ {
+			if i&4095 == 0 {
+				budget.checkDeadline(vm)
+			}
+			if i > 0 {
+				b.writeASCIIByte(',')
+			}
+			el := o.Get(intKey(i))
+			if el == nil || goja.IsUndefined(el) || goja.IsNull(el) {
+				continue
+			}
+			b.writeString(invokeToLocaleString(vm, el, call.Arguments))
 		}
 
 		return vm.ToValue(b.String())
@@ -2516,6 +2593,107 @@ func wrapTypedArrayProtoJoin(vm *goja.Runtime, rangeErrorCtor goja.Value, taMeta
 				continue
 			}
 			b.writeString(jsToStringChecked(vm, el))
+		}
+		return vm.ToValue(b.String())
+	}))
+}
+
+func wrapTypedArrayProtoToLocaleString(vm *goja.Runtime, rangeErrorCtor goja.Value, taMeta *typedArrayRuntimeMeta, maxBytes int64, budget *vmRegExpBudget) {
+	u8Val := vm.Get("Uint8Array")
+	if u8Val == nil || goja.IsUndefined(u8Val) {
+		return
+	}
+	u8ProtoVal := u8Val.ToObject(vm).Get("prototype")
+	if u8ProtoVal == nil || goja.IsUndefined(u8ProtoVal) {
+		return
+	}
+	taProto := u8ProtoVal.ToObject(vm).Prototype()
+	if taProto == nil {
+		return
+	}
+	origToLocaleString, ok := goja.AssertFunction(taProto.Get("toLocaleString"))
+	if !ok {
+		return
+	}
+
+	var lengthGetter goja.Callable
+	if taMeta != nil {
+		lengthGetter = taMeta.lengthGetter
+	}
+
+	var numProto, bigIntProto *goja.Object
+	var origNumToLocale, origBigIntToLocale goja.Value
+	if numCtor := vm.Get("Number"); numCtor != nil && !goja.IsUndefined(numCtor) {
+		if p := numCtor.ToObject(vm).Get("prototype"); p != nil && !goja.IsUndefined(p) {
+			numProto = p.ToObject(vm)
+			origNumToLocale = numProto.Get("toLocaleString")
+		}
+	}
+	if bigIntCtor := vm.Get("BigInt"); bigIntCtor != nil && !goja.IsUndefined(bigIntCtor) {
+		if p := bigIntCtor.ToObject(vm).Get("prototype"); p != nil && !goja.IsUndefined(p) {
+			bigIntProto = p.ToObject(vm)
+			origBigIntToLocale = bigIntProto.Get("toLocaleString")
+		}
+	}
+
+	defineHardenedProp(taProto, "toLocaleString", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		if isJSNullish(call.This) {
+			res, err := origToLocaleString(call.This, call.Arguments...)
+			if err != nil {
+				rethrowGojaErr(vm, err)
+			}
+			return res
+		}
+		o := call.This.ToObject(vm)
+		var l int64
+		if lengthGetter != nil {
+			lv, err := lengthGetter(call.This)
+			if err != nil {
+				rethrowGojaErr(vm, err)
+			}
+			l = toJSLength(lv)
+		} else {
+			l = toJSLength(o.Get("length"))
+		}
+		if l == 0 {
+			return vm.ToValue("")
+		}
+
+		// Every TypedArray element is joined with a 1-byte ASCII comma and
+		// stringifies to at least 1 ASCII byte (e.g. "0").
+		if l > maxBytes || (l > 1 && l-1 > maxBytes-l) {
+			throwAllocRangeError(vm, rangeErrorCtor, "TypedArray.prototype.toLocaleString", maxBytes)
+		}
+
+		// When no locale arguments are passed and Number/BigInt.prototype.toLocaleString
+		// are untouched, Goja's native toLocaleString is identical to ToString(el).
+		fastNative := len(call.Arguments) == 0 &&
+			numProto != nil && origNumToLocale != nil &&
+			bigIntProto != nil && origBigIntToLocale != nil
+		if fastNative {
+			curNum := numProto.Get("toLocaleString")
+			curBig := bigIntProto.Get("toLocaleString")
+			fastNative = curNum != nil && curNum.SameAs(origNumToLocale) &&
+				curBig != nil && curBig.SameAs(origBigIntToLocale)
+		}
+
+		b := newBoundedStringBuilder(vm, rangeErrorCtor, "TypedArray.prototype.toLocaleString", maxBytes)
+		for i := int64(0); i < l; i++ {
+			if i&4095 == 0 {
+				budget.checkDeadline(vm)
+			}
+			if i > 0 {
+				b.writeASCIIByte(',')
+			}
+			el := o.Get(intKey(i))
+			if el == nil || goja.IsUndefined(el) || goja.IsNull(el) {
+				continue
+			}
+			if fastNative {
+				b.writeString(jsToStringChecked(vm, el))
+			} else {
+				b.writeString(invokeToLocaleString(vm, el, call.Arguments))
+			}
 		}
 		return vm.ToValue(b.String())
 	}))
