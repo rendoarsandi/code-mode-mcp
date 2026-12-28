@@ -45,6 +45,8 @@ const (
 	exportVisitMap exportVisitKind = iota + 1
 	exportVisitSlice
 	exportVisitLazyEdit
+	exportVisitDynamicArray
+	exportVisitDynamicObject
 )
 
 type exportVisitKey struct {
@@ -138,6 +140,34 @@ func normalizeExportedResultSeen(v any, depth int, seen map[exportVisitKey]struc
 		seen[key] = struct{}{}
 		defer delete(seen, key)
 		return x.toMapNormalized(depth, seen)
+	case dynamicArrayUnwrapper:
+		key := exportVisitKey{kind: exportVisitDynamicArray, ptr: x.exportVisitPtr()}
+		if _, active := seen[key]; active {
+			return "[Circular]"
+		}
+		if depth > maxNormalizeDepth {
+			return "[MaxDepth]"
+		}
+		if seen == nil {
+			seen = make(map[exportVisitKey]struct{})
+		}
+		seen[key] = struct{}{}
+		defer delete(seen, key)
+		return x.unwrapExported(depth, seen)
+	case dynamicObjectUnwrapper:
+		key := exportVisitKey{kind: exportVisitDynamicObject, ptr: x.exportVisitPtr()}
+		if _, active := seen[key]; active {
+			return "[Circular]"
+		}
+		if depth > maxNormalizeDepth {
+			return "[MaxDepth]"
+		}
+		if seen == nil {
+			seen = make(map[exportVisitKey]struct{})
+		}
+		seen[key] = struct{}{}
+		defer delete(seen, key)
+		return x.unwrapExported(depth, seen)
 	case goja.Value:
 		if goja.IsUndefined(x) || goja.IsNull(x) {
 			return nil

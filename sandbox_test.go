@@ -6296,17 +6296,17 @@ func TestFSReadFnNullSlotIndexPreservation(t *testing.T) {
 	if res.Error != "" {
 		t.Fatalf("unexpected error: %s", res.Error)
 	}
-	arr, ok := res.Result.([]any)
+	arr, ok := res.Result.([]readFnResult)
 	if !ok {
-		t.Fatalf("expected array result, got %T", res.Result)
+		t.Fatalf("expected []readFnResult result, got %T", res.Result)
 	}
 	if len(arr) != 4 {
 		t.Fatalf("expected 4 preserved result slots, got %d: %+v", len(arr), arr)
 	}
-	slot0 := arr[0].(readFnResult)
-	slot1 := arr[1].(readFnResult)
-	slot2 := arr[2].(readFnResult)
-	slot3 := arr[3].(readFnResult)
+	slot0 := arr[0]
+	slot1 := arr[1]
+	slot2 := arr[2]
+	slot3 := arr[3]
 	if slot0.Found || slot0.Symbol != "" {
 		t.Fatalf("expected slot 0 (null) not found with empty symbol, got %+v", slot0)
 	}
@@ -6655,8 +6655,14 @@ func TestToJSArrayWithProps(t *testing.T) {
 			arr.truncated === false &&
 			arr.total === 0 &&
 			(() => {
-				const d = Object.getOwnPropertyDescriptor(arr, "truncated");
-				return d && d.enumerable === false && d.writable === false && d.configurable === false;
+				// Metadata properties on DynamicArray-backed results are attached to a
+				// per-array prototype inheriting from Array.prototype because Goja's
+				// DynamicArray rejects non-index own string properties.
+				const proto = Object.getPrototypeOf(arr);
+				const d = Object.getOwnPropertyDescriptor(proto, "truncated");
+				return proto !== Array.prototype &&
+					Object.getPrototypeOf(proto) === Array.prototype &&
+					d && d.enumerable === false && d.writable === false && d.configurable === false;
 			})()
 		`)
 	})
@@ -6910,6 +6916,235 @@ func BenchmarkToJSValue_Strings1000(b *testing.B) {
 	for range b.N {
 		_ = toJSValue(vm, items)
 	}
+}
+
+func BenchmarkToJSArray_GrepManyHits500_IterateJS(b *testing.B) {
+	items := make([]grepManyHit, 500)
+	for i := range items {
+		items[i] = grepManyHit{
+			File: fmt.Sprintf("pkg/mod/file_%03d.go", i),
+			Line: i + 1,
+			Text: "func example() error { return nil }",
+		}
+	}
+	props := map[string]any{"truncated": false}
+	vm := goja.New()
+	prog := goja.MustCompile("iter.js", `
+		(() => {
+			let sum = 0;
+			for (let i = 0; i < arr.length; i++) {
+				const h = arr[i];
+				sum += h.line + h.file.length;
+			}
+			return sum;
+		})();
+	`, false)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		arr := toJSArrayWithProps(vm, items, props)
+		_ = vm.Set("arr", arr)
+		_, err := vm.RunProgram(prog)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestTypedDynamicArrayOperationsAndCOW(t *testing.T) {
+	t.Run("string_array_methods_and_cow_isolation", func(t *testing.T) {
+		vm := goja.New()
+		orig := []string{"charlie", "alpha", "bravo"}
+		arr := toJSArrayWithProps(vm, orig, map[string]any{"truncated": true, "total": 9})
+		if err := vm.Set("arr", arr); err != nil {
+			t.Fatal(err)
+		}
+		res, err := vm.RunString(`
+			const isArr = Array.isArray(arr);
+			const len0 = arr.length;
+			const mapped = arr.map(s => s.toUpperCase());
+			const filtered = arr.filter(s => s.startsWith("a") || s.startsWith("b"));
+			const sliced = arr.slice(1, 3);
+			const forOf = [];
+			for (const s of arr) forOf.push(s);
+			const jsonBefore = JSON.stringify(arr);
+			const trunc = arr.truncated;
+			const total = arr.total;
+			arr.sort();
+			arr.push("delta");
+			const popped = arr.pop();
+			arr[0] = "zulu";
+			const jsonAfter = JSON.stringify(arr);
+			({
+				isArr, len0, mapped, filtered, sliced, forOf,
+				jsonBefore, trunc, total, popped, jsonAfter, lenAfter: arr.length
+			});
+		`)
+		if err != nil {
+			t.Fatalf("JS error: %v", err)
+		}
+		m := normalizeExportedResult(res.Export(), 0).(map[string]any)
+		if m["isArr"] != true || m["len0"] != int64(3) || m["trunc"] != true || m["total"] != int64(9) {
+			t.Fatalf("unexpected metadata/basic fields: %#v", m)
+		}
+		if m["jsonBefore"] != `["charlie","alpha","bravo"]` {
+			t.Fatalf("unexpected jsonBefore: %v", m["jsonBefore"])
+		}
+		if m["popped"] != "delta" || m["jsonAfter"] != `["zulu","bravo","charlie"]` || m["lenAfter"] != int64(3) {
+			t.Fatalf("unexpected post-mutation state: %#v", m)
+		}
+		// Original Go slice must be completely untouched by JS sort/push/pop/index assignment.
+		if !slices.Equal(orig, []string{"charlie", "alpha", "bravo"}) {
+			t.Fatalf("COW violated: backing Go slice mutated to %v", orig)
+		}
+		// Mutated DynamicArray exports as []any with mutated values.
+		exported := normalizeExportedResult(arr.Export(), 0)
+		mutSlice, ok := exported.([]any)
+		if !ok || len(mutSlice) != 3 || mutSlice[0] != "zulu" || mutSlice[1] != "bravo" || mutSlice[2] != "charlie" {
+			t.Fatalf("expected mutated []any export, got %#v", exported)
+		}
+	})
+
+	t.Run("grep_array_metadata_and_direct_unwrap", func(t *testing.T) {
+		vm := goja.New()
+		hits := []grepHit{
+			{File: "a.go", Line: 12, Text: "func Alpha() {}"},
+			{File: "b.go", Line: 34, Text: "func Beta() {}"},
+		}
+		arr := toJSGrepArray(vm, hits, map[string]any{"truncated": false, "skippedLargeFiles": 2})
+		if err := vm.Set("arr", arr); err != nil {
+			t.Fatal(err)
+		}
+		res, err := vm.RunString(`
+			Array.isArray(arr) &&
+			arr.length === 2 &&
+			arr.count === 2 &&
+			arr.hits === arr &&
+			arr.truncated === false &&
+			arr.skippedLargeFiles === 2 &&
+			Object.keys(arr).join(",") === "0,1" &&
+			JSON.stringify(arr) === '[{"file":"a.go","line":12,"text":"func Alpha() {}"},{"file":"b.go","line":34,"text":"func Beta() {}"}]' &&
+			arr.slice(0, 1).map(h => h.file + ":" + h.line).join(",") === "a.go:12"
+		`)
+		if err != nil {
+			t.Fatalf("JS error: %v", err)
+		}
+		if !res.ToBoolean() {
+			t.Fatalf("grep array JS assertions failed")
+		}
+		// Unmutated grep array unwraps directly to []grepHit.
+		unwrapped := normalizeExportedResult(arr.Export(), 0)
+		gotHits, ok := unwrapped.([]grepHit)
+		if !ok || len(gotHits) != 2 || gotHits[0] != hits[0] || gotHits[1] != hits[1] {
+			t.Fatalf("expected direct []grepHit unwrap, got %#v", unwrapped)
+		}
+		// Direct return formatting through formatExecResult preserves compact search rendering.
+		formatted := formatExecResult(ExecResult{Result: unwrapped})
+		if !strings.Contains(formatted, "a.go:\n12: func Alpha() {}") || !strings.Contains(formatted, "b.go:\n34: func Beta() {}") {
+			t.Fatalf("expected compact search formatting for []grepHit, got:\n%s", formatted)
+		}
+	})
+
+	t.Run("nil_slice_unwraps_as_non_nil_empty_json_array", func(t *testing.T) {
+		vm := goja.New()
+		var nilStrings []string
+		var nilHits []grepHit
+		arrS := toJSArrayWithProps(vm, nilStrings, map[string]any{"truncated": false})
+		arrH := toJSGrepArray(vm, nilHits, map[string]any{"truncated": false})
+		outS := normalizeExportedResult(arrS.Export(), 0)
+		outH := normalizeExportedResult(arrH.Export(), 0)
+		bS := marshalCompactNoEscape(outS)
+		if bS != "[]" {
+			t.Fatalf("expected [] for nil []string unwrap, got %q", bS)
+		}
+		bH := marshalCompactNoEscape(outH)
+		if bH != "[]" {
+			t.Fatalf("expected [] for nil []grepHit unwrap, got %q", bH)
+		}
+	})
+
+	t.Run("cycle_detection_on_mutated_dynamic_array_and_struct", func(t *testing.T) {
+		vm := goja.New()
+		arr := toJSArrayWithProps(vm, []string{"a"}, nil)
+		if err := vm.Set("arr", arr); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := vm.RunString(`arr.push(arr);`); err != nil {
+			t.Fatalf("JS push cycle error: %v", err)
+		}
+		out := normalizeExportedResult(arr.Export(), 0)
+		sliceOut, ok := out.([]any)
+		if !ok || len(sliceOut) != 2 || sliceOut[0] != "a" || sliceOut[1] != "[Circular]" {
+			t.Fatalf("expected [a, [Circular]], got %#v", out)
+		}
+
+		hits := toJSArrayWithProps(vm, []grepHit{{File: "a.go", Line: 1, Text: "x"}}, nil)
+		if err := vm.Set("hits", hits); err != nil {
+			t.Fatal(err)
+		}
+		val, err := vm.RunString(`const h = hits[0]; h.self = h; h;`)
+		if err != nil {
+			t.Fatalf("JS struct cycle error: %v", err)
+		}
+		hOut := normalizeExportedResult(val.Export(), 0)
+		hm, ok := hOut.(map[string]any)
+		if !ok || hm["file"] != "a.go" || hm["self"] != "[Circular]" {
+			t.Fatalf("expected mutated struct map with self=[Circular], got %#v", hOut)
+		}
+	})
+
+	t.Run("all_hot_struct_views_json_and_omitempty", func(t *testing.T) {
+		vm := goja.New()
+		_ = vm.Set("grepMany", toJSArrayWithProps(vm, []grepManyResult{
+			{Pattern: "foo", Count: 1, Hits: []grepManyHit{{File: "a.go", Line: 2, Text: "foo()"}}},
+		}, map[string]any{"totalHits": 1, "truncated": false}))
+		_ = vm.Set("syms", toJSArrayWithProps(vm, []symHit{
+			{File: "a.go", Name: "Foo", Kind: "func", Line: 1, EndLine: 5},
+		}, nil))
+		_ = vm.Set("callers", toJSArrayWithProps(vm, []*callerEntry{
+			{File: "a.go", Caller: "Main", StartLine: 10, EndLine: 20, HitLines: []int{12}, Snippets: []string{"Foo()"}},
+		}, nil))
+		_ = vm.Set("grepFns", toJSArrayWithProps(vm, []*grepFnEntry{
+			{Found: true, File: "a.go", Symbol: "Foo", StartLine: 1, EndLine: 5, HitLines: []int{2}, Text: "func Foo() {}"},
+		}, nil))
+		_ = vm.Set("readMany", toJSArrayWithProps(vm, []readManyResult{
+			{Path: "missing.go", Exists: false, Error: "not found"},
+		}, nil))
+		_ = vm.Set("zipEntries", toJSArrayWithProps(vm, []zipEntryInfo{
+			{Name: "a.txt", Size: 10, CompressedSize: 8, IsDir: false},
+		}, map[string]any{"totalEntries": 1, "truncated": false}))
+		_ = vm.Set("readFns", toJSArrayWithProps(vm, []readFnResult{
+			{Found: false, File: "a.go", Symbol: "Missing", Suggestions: []string{"Foo"}},
+		}, nil))
+
+		res, err := vm.RunString(`
+			JSON.stringify(grepMany) === '[{"pattern":"foo","count":1,"hits":[{"file":"a.go","line":2,"text":"foo()"}]}]' &&
+			JSON.stringify(syms) === '[{"file":"a.go","name":"Foo","kind":"func","line":1,"endLine":5}]' &&
+			JSON.stringify(callers) === '[{"file":"a.go","caller":"Main","startLine":10,"endLine":20,"hitLines":[12],"snippets":["Foo()"]}]' &&
+			JSON.stringify(grepFns) === '[{"found":true,"file":"a.go","symbol":"Foo","startLine":1,"endLine":5,"hitLines":[2],"text":"func Foo() {}"}]' &&
+			JSON.stringify(readMany) === '[{"path":"missing.go","exists":false,"error":"not found"}]' &&
+			JSON.stringify(zipEntries) === '[{"name":"a.txt","size":10,"compressedSize":8,"isDir":false}]' &&
+			zipEntries.totalEntries === 1 &&
+			JSON.stringify(readFns) === '[{"found":false,"file":"a.go","symbol":"Missing","suggestions":["Foo"]}]' &&
+			Array.isArray(grepMany[0].hits) &&
+			Array.isArray(callers[0].hitLines) &&
+			Array.isArray(callers[0].snippets) &&
+			Array.isArray(readFns[0].suggestions)
+		`)
+		if err != nil {
+			t.Fatalf("JS error: %v", err)
+		}
+		if !res.ToBoolean() {
+			t.Fatalf("hot struct view JSON/omitempty assertions failed")
+		}
+
+		// Direct formatting of string array through formatExecResult.
+		strArr := toJSArrayWithProps(vm, []string{"a.go", "b.go"}, map[string]any{"truncated": false})
+		strFormatted := formatExecResult(ExecResult{Result: normalizeExportedResult(strArr.Export(), 0)})
+		if !strings.Contains(strFormatted, `["a.go","b.go"]`) {
+			t.Fatalf("unexpected string array formatting: %s", strFormatted)
+		}
+	})
 }
 
 func TestIsGitMetadataPathZeroAllocsAndEdgeCases(t *testing.T) {

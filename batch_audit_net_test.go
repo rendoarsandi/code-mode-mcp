@@ -213,8 +213,8 @@ JSON.stringify(res);
 	if rTrunc.Error != "" {
 		t.Fatalf("readMany trunc error: %s", rTrunc.Error)
 	}
-	tArr := rTrunc.Result.([]any)
-	tItem := tArr[0].(readManyResult)
+	tArr := rTrunc.Result.([]readManyResult)
+	tItem := tArr[0]
 	if !tItem.Truncated {
 		t.Fatalf("expected truncated:true, got %+v", tItem)
 	}
