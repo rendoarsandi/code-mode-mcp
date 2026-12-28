@@ -594,11 +594,23 @@ func shQuoteJSValue(vm *goja.Runtime, ctx context.Context, v goja.Value) string 
 	return shQuoteJSValueBounded(vm, ctx, v, 0, nil, &totalElems)
 }
 
-func shQuoteJSValueBounded(vm *goja.Runtime, ctx context.Context, v goja.Value, depth int, visited map[*goja.Object]bool, totalElems *int) string {
-	if v == nil || goja.IsUndefined(v) {
-		return "''"
+func isJSShellTemplateArray(v goja.Value) (*goja.Object, bool) {
+	arr, ok := isJSArray(v)
+	if !ok {
+		return nil, false
 	}
-	if goja.IsNull(v) {
+	if _, hasRaw := isJSArray(arr.Get("raw")); !hasRaw {
+		return nil, false
+	}
+	if !slices.Contains(arr.GetOwnPropertyNames(), "raw") {
+		return nil, false
+	}
+	return arr, true
+}
+
+func shQuoteJSValueBounded(vm *goja.Runtime, ctx context.Context, v goja.Value, depth int, visited map[*goja.Object]bool, totalElems *int) string {
+	const sig = "sh.quote(value)"
+	if isJSNullish(v) {
 		return "''"
 	}
 	if obj, ok := v.(*goja.Object); ok {
@@ -628,9 +640,12 @@ func shQuoteJSValueBounded(vm *goja.Runtime, ctx context.Context, v goja.Value, 
 			}
 			return strings.Join(parts, " ")
 		}
-		if rawVal := obj.Get("raw"); rawVal != nil && !goja.IsUndefined(rawVal) && !goja.IsNull(rawVal) {
-			return rawVal.String()
+		if plainObj, isPlain := isJSPlainObject(v); isPlain {
+			if rawVal := plainObj.Get("raw"); !isJSNullish(rawVal) {
+				return requireJSStringVal(vm, rawVal, sig, "raw")
+			}
 		}
+		return shQuoteString(requireJSStringVal(vm, v, sig, "value"))
 	}
 	return shQuoteString(v.String())
 }
@@ -641,13 +656,13 @@ func buildShellTemplateCommand(vm *goja.Runtime, ctx context.Context, call goja.
 		panic(vm.NewTypeError(sig + " requires a command"))
 	}
 	arg0 := call.Arguments[0]
-	if arr, ok := arg0.(*goja.Object); ok && arr.ClassName() == "Array" {
+	if arr, ok := isJSShellTemplateArray(arg0); ok {
 		n := jsArrayLength(vm, arr, maxJSArrayLen, "sh.$")
 		var b strings.Builder
 		for i := range n {
 			checkJSLoopCtx(vm, ctx, i)
-			if part := arr.Get(strconv.Itoa(i)); part != nil && !goja.IsUndefined(part) && !goja.IsNull(part) {
-				b.WriteString(part.String())
+			if part := arr.Get(strconv.Itoa(i)); !isJSNullish(part) {
+				b.WriteString(requireJSStringVal(vm, part, sig, "template part"))
 			}
 			if i+1 < len(call.Arguments) {
 				b.WriteString(shQuoteJSValue(vm, ctx, call.Arguments[i+1]))

@@ -247,7 +247,7 @@ func TestCodeExecBoundedArraysAndRecursion(t *testing.T) {
 		{
 			name:       "sh.$ sparse template array",
 			allowShell: true,
-			code:       `const a = []; a.length = 4294967295; sh.$(a);`,
+			code:       `const a = []; a.length = 4294967295; a.raw = []; sh.$(a);`,
 			wantSubstr: "exceeds maximum",
 		},
 		{
@@ -314,7 +314,7 @@ func TestCodeExecBoundedArraysAndRecursion(t *testing.T) {
 
 	t.Run("sh.$ small sparse array does not nil-panic", func(t *testing.T) {
 		res := runCodeExec(ExecRequest{
-			Code:       `const a = []; a.length = 3; a[0] = "echo hi"; const r = sh.$(a); return r.stdout.trim();`,
+			Code:       `const a = []; a.length = 3; a[0] = "echo hi"; a.raw = []; const r = sh.$(a); return r.stdout.trim();`,
 			Cwd:        dir,
 			ReadOnly:   false,
 			AllowShell: &allowTrue,

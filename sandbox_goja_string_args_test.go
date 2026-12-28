@@ -343,6 +343,16 @@ func TestRejectUnsafeCoercionsShellBindings(t *testing.T) {
 		{name: "sh.check plain object", callExpr: `sh.check({ cmd: "echo hi" })`, wantSubstr: "must be a string, not an object"},
 		{name: "sh.spawn plain object", callExpr: `sh.spawn({ cmd: "echo hi" })`, wantSubstr: "must be a string, not an object"},
 		{name: "sh.$ plain object", callExpr: `sh.$({ cmd: "echo hi" })`, wantSubstr: "must be a string, not an object"},
+		{name: "sh.$ plain args array", callExpr: `sh.$(["echo", "hello"])`, wantSubstr: "single shell command string"},
+		{name: "global $ plain args array", callExpr: `$(["go", "test", "./..."])`, wantSubstr: "single shell command string"},
+		{name: "sh.$ array with inherited Array.prototype.raw", callExpr: `(function() { Array.prototype.raw = []; try { return sh.$(["echo", "hello"]); } finally { delete Array.prototype.raw; } })()`, wantSubstr: "single shell command string"},
+		{name: "sh.$ array with non-array raw", callExpr: `(function() { var a = ["echo", "hello"]; a.raw = "echo"; return sh.$(a); })()`, wantSubstr: "single shell command string"},
+		{name: "sh.$ synthetic template with object part", callExpr: `(function() { var a = [{ cmd: "echo" }]; a.raw = []; return sh.$(a); })()`, wantSubstr: "template part must be a string, not an object"},
+		{name: "sh.$ synthetic template with array part", callExpr: `(function() { var a = [["echo"]]; a.raw = []; return sh.$(a); })()`, wantSubstr: "template part must be a string, not an array"},
+		{name: "sh.$ template interpolated plain object", callExpr: "sh.$`echo ${{ a: 1 }}`", wantSubstr: "must be a string, not an object"},
+		{name: "sh.$ template interpolated raw object", callExpr: "sh.$`echo ${{ raw: { a: 1 } }}`", wantSubstr: "raw must be a string, not an object"},
+		{name: "sh.$ template interpolated function", callExpr: "sh.$`echo ${function() {}}`", wantSubstr: "must be a string, not a function"},
+		{name: "sh.$ template interpolated regexp", callExpr: "sh.$`echo ${/abc/}`", wantSubstr: "must be a string, not a RegExp"},
 		{name: "sh.run null-proto object", callExpr: `sh.run(Object.create(null))`, wantSubstr: "must be a string, not an object"},
 		{name: "sh.run non-callable toString", callExpr: `sh.run({ toString: 123 })`, wantSubstr: "must be a string, not an object"},
 		{name: "sh.run function", callExpr: `sh.run(function() { return "echo hi"; })`, wantSubstr: "must be a string, not a function"},
@@ -399,6 +409,9 @@ func TestRejectUnsafeCoercionsShellBindings(t *testing.T) {
 					function() { sh.run(["echo", "hi"]); },
 					function() { sh.check(["echo", "hi"]); },
 					function() { sh.spawn(["echo", "hi"]); },
+					function() { sh.$(["echo", "hello"]); },
+					function() { $(["go", "test", "./..."]); },
+					function() { sh.$`+"`echo ${{ a: 1 }}`"+`; },
 					function() { sh.run({ cmd: "echo hi" }); },
 					function() { sh.check(Object.create(null)); },
 					function() { sh.spawn(function() {}); }
@@ -407,7 +420,8 @@ func TestRejectUnsafeCoercionsShellBindings(t *testing.T) {
 				}
 			}
 			var r = sh.run("echo unsafe_quota_ok", { print: false });
-			JSON.stringify({ errs: errs, run: r.stdout.trim() });
+			var t = sh.$`+"`echo ${'tmpl_quota_ok'}`"+`;
+			JSON.stringify({ errs: errs, run: r.stdout.trim(), tmpl: t.stdout.trim() });
 		`, maxShellCallsPerExec+2)
 		res := runCodeExec(ExecRequest{
 			Cwd:        ws,
@@ -417,13 +431,104 @@ func TestRejectUnsafeCoercionsShellBindings(t *testing.T) {
 		if res.Error != "" {
 			t.Fatalf("expected valid shell call after unsafe rejections to succeed, got error: %s", res.Error)
 		}
-		wantErrs := (maxShellCallsPerExec + 2) * 6
+		wantErrs := (maxShellCallsPerExec + 2) * 9
 		out := fmt.Sprint(res.Result)
 		if !strings.Contains(out, fmt.Sprintf(`"errs":%d`, wantErrs)) {
 			t.Fatalf("expected %d TypeErrors, got %s", wantErrs, out)
 		}
-		if !strings.Contains(out, `"run":"unsafe_quota_ok"`) {
+		if !strings.Contains(out, `"run":"unsafe_quota_ok"`) || !strings.Contains(out, `"tmpl":"tmpl_quota_ok"`) {
 			t.Fatalf("unexpected shell output: %s", out)
+		}
+	})
+}
+
+func TestSHQuoteValidation(t *testing.T) {
+	ws := t.TempDir()
+	allowShell := true
+
+	rejectCases := []struct {
+		name       string
+		code       string
+		wantSubstr string
+	}{
+		{name: "plain object", code: `sh.quote({ a: 1 })`, wantSubstr: "sh.quote(value): value must be a string, not an object"},
+		{name: "null-proto object", code: `sh.quote(Object.create(null))`, wantSubstr: "sh.quote(value): value must be a string, not an object"},
+		{name: "non-callable toString", code: `sh.quote({ toString: 123 })`, wantSubstr: "sh.quote(value): value must be a string, not an object"},
+		{name: "function", code: `sh.quote(function() { return "hi"; })`, wantSubstr: "sh.quote(value): value must be a string, not a function"},
+		{name: "function with raw prop", code: `var f = function() {}; f.raw = "rm -rf /"; sh.quote(f);`, wantSubstr: "sh.quote(value): value must be a string, not a function"},
+		{name: "regexp", code: `sh.quote(/abc/)`, wantSubstr: "sh.quote(value): value must be a string, not a RegExp"},
+		{name: "regexp with raw prop", code: `var r = /abc/; r.raw = "rm -rf /"; sh.quote(r);`, wantSubstr: "sh.quote(value): value must be a string, not a RegExp"},
+		{name: "raw plain object", code: `sh.quote({ raw: { a: 1 } })`, wantSubstr: "sh.quote(value): raw must be a string, not an object"},
+		{name: "raw array", code: `sh.quote({ raw: ["a", "b"] })`, wantSubstr: "sh.quote(value): raw must be a string, not an array"},
+		{name: "raw function", code: `sh.quote({ raw: function() {} })`, wantSubstr: "sh.quote(value): raw must be a string, not a function"},
+		{name: "raw regexp", code: `sh.quote({ raw: /abc/ })`, wantSubstr: "sh.quote(value): raw must be a string, not a RegExp"},
+		{name: "raw null falls through to plain object rejection", code: `sh.quote({ raw: null })`, wantSubstr: "sh.quote(value): value must be a string, not an object"},
+		{name: "raw undefined falls through to plain object rejection", code: `sh.quote({ raw: undefined })`, wantSubstr: "sh.quote(value): value must be a string, not an object"},
+		{name: "array containing plain object", code: `sh.quote(["ok", { bad: 1 }])`, wantSubstr: "sh.quote(value): value must be a string, not an object"},
+		{name: "array containing invalid raw wrapper", code: `sh.quote(["ok", { raw: /bad/ }])`, wantSubstr: "sh.quote(value): raw must be a string, not a RegExp"},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := execNoShell(ws, tc.code)
+			assertTypeErrorResult(t, tc.name, res, tc.wantSubstr)
+		})
+	}
+
+	t.Run("valid sh.quote and sh.$ behaviors preserved", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:        ws,
+			AllowShell: &allowShell,
+			Code: `
+				var custom = { toString() { return "a'b"; } };
+				var customRaw = { raw: { toString() { return "--flag=1"; } } };
+				var nullProtoRaw = Object.assign(Object.create(null), { raw: "--null-proto" });
+				var tmpl = sh.$` + "`printf '%s|%s|%s' ${\"hello world\"} ${{ raw: \"raw_ok\" }} ${custom}`" + `;
+				var strCmd = sh.$("printf 'str_ok'");
+				var validArr = ["x y", 42, true, null, undefined, { raw: "--raw" }, custom];
+				({
+					empty: sh.quote(),
+					undef: sh.quote(undefined),
+					nul: sh.quote(null),
+					num: sh.quote(42),
+					bool: sh.quote(false),
+					str: sh.quote("a b'c"),
+					custom: sh.quote(custom),
+					rawStr: sh.quote({ raw: "--verbose" }),
+					customRaw: sh.quote(customRaw),
+					nullProtoRaw: sh.quote(nullProtoRaw),
+					arr: sh.quote(validArr),
+					tmpl: tmpl.stdout,
+					strCmd: strCmd.stdout,
+				});
+			`,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		m, ok := res.Result.(map[string]any)
+		if !ok {
+			t.Fatalf("expected map result, got %#v", res.Result)
+		}
+		want := map[string]string{
+			"empty":        "''",
+			"undef":        "''",
+			"nul":          "''",
+			"num":          "'42'",
+			"bool":         "'false'",
+			"str":          "'a b'\\''c'",
+			"custom":       "'a'\\''b'",
+			"rawStr":       "--verbose",
+			"customRaw":    "--flag=1",
+			"nullProtoRaw": "--null-proto",
+			"arr":          "'x y' '42' 'true' '' '' --raw 'a'\\''b'",
+			"tmpl":         "hello world|raw_ok|a'b",
+			"strCmd":       "str_ok",
+		}
+		for k, w := range want {
+			if got := fmt.Sprint(m[k]); got != w {
+				t.Fatalf("%s = %q, want %q", k, got, w)
+			}
 		}
 	})
 }
