@@ -519,18 +519,33 @@ func ResolveCanonicalPathWithinRootWithCache(realRoot, target string, cache *Can
 // target path within an already-clean canonical root, returning both the
 // canonical absolute path and its root-relative path.
 //
-// On POSIX platforms, callers must ensure both cleanRoot and cleanTarget
-// satisfy IsCleanAbsPath. On non-POSIX platforms, containment checks fall back
-// to RelWithinRoot.
+// On POSIX platforms, fast-path callers pass inputs satisfying IsCleanAbsPath;
+// any uncleaned input (e.g. containing ".." or "//") is cleaned and verified
+// before containment checks so the exported API always fails closed.
 func ResolveCleanPathWithinRootWithCache(cleanRoot, cleanTarget string, cache *CanonicalDirCache) (string, string, error) {
 	if cleanRoot == "" || cleanTarget == "" {
 		return "", "", ErrPathEscapesRoot
+	}
+	origTarget := cleanTarget
+	if filepath.Separator == '/' {
+		if !IsCleanAbsPath(cleanRoot) {
+			cleanRoot = filepath.Clean(cleanRoot)
+			if !IsCleanAbsPath(cleanRoot) {
+				return "", "", ErrPathEscapesRoot
+			}
+		}
+		if !IsCleanAbsPath(cleanTarget) {
+			cleanTarget = filepath.Clean(cleanTarget)
+			if !IsCleanAbsPath(cleanTarget) {
+				return "", "", ErrPathEscapesRoot
+			}
+		}
 	}
 	relTarget, ok := relWithinCleanRoot(cleanRoot, cleanTarget)
 	if !ok {
 		return "", "", ErrPathEscapesRoot
 	}
-	return resolveCleanCanonicalPathWithinRootWithCache(cleanRoot, cleanTarget, cleanTarget, relTarget, cache)
+	return resolveCleanCanonicalPathWithinRootWithCache(cleanRoot, origTarget, cleanTarget, relTarget, cache)
 }
 
 func resolveCleanCanonicalPathWithinRootWithCache(cleanRoot, origTarget, cleanTarget, relTarget string, cache *CanonicalDirCache) (string, string, error) {

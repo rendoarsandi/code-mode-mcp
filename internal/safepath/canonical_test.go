@@ -1460,3 +1460,36 @@ func TestCleanRootContainmentHelpersAndResolveCleanPath(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveCleanPathWithinRootWithCache_RejectsUncleanTraversal(t *testing.T) {
+	root := t.TempDir()
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	sub := filepath.Join(realRoot, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	var cache CanonicalDirCache
+	// Warm cache with root and sub.
+	if _, _, err := ResolveCleanPathWithinRootWithCache(realRoot, filepath.Join(sub, "ok.txt"), &cache); err != nil {
+		t.Fatalf("warm resolve failed: %v", err)
+	}
+	// Unclean target with '..' escaping realRoot must fail closed even with a warm cache.
+	uncleanEscape := realRoot + "/sub/../../outside.txt"
+	got, rel, err := ResolveCleanPathWithinRootWithCache(realRoot, uncleanEscape, &cache)
+	if !errors.Is(err, ErrPathEscapesRoot) {
+		t.Fatalf("expected ErrPathEscapesRoot for unclean traversal %q, got path=%q rel=%q err=%v", uncleanEscape, got, rel, err)
+	}
+	// Unclean in-root target with redundant segments should still resolve cleanly inside root.
+	uncleanInRoot := realRoot + "/sub/../sub//in.txt"
+	got, rel, err = ResolveCleanPathWithinRootWithCache(realRoot, uncleanInRoot, &cache)
+	if err != nil {
+		t.Fatalf("expected unclean in-root path to resolve, got err=%v", err)
+	}
+	wantAbs := filepath.Join(sub, "in.txt")
+	if got != wantAbs || filepath.ToSlash(rel) != "sub/in.txt" {
+		t.Fatalf("got (%q, %q), want (%q, %q)", got, rel, wantAbs, "sub/in.txt")
+	}
+}
