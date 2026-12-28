@@ -89,9 +89,8 @@ fs.read("sub/data.txt");
 			code: func(outside string) string {
 				return fmt.Sprintf(`
 const before = fs.read("sub/data.txt");
-const j = sh.spawn(%q + " && sleep 10");
-for (let i = 0; i < 40; i++) {
-  try { fs.read("sub/data.txt"); } catch (e) { sh.kill(j.jobId); throw e; }
+const j = sh.spawn(%q + " && touch .swapped && sleep 10");
+for (let i = 0; i < 60 && !fs.exists(".swapped"); i++) {
   sh.wait(j.jobId, 50);
 }
 sh.kill(j.jobId);
@@ -104,12 +103,12 @@ fs.read("sub/data.txt");
 			code: func(outside string) string {
 				return fmt.Sprintf(`
 const before = fs.read("sub/data.txt");
-const r = sh.run(%q + " && sleep 5", { detachAfterMs: 50 });
+const r = sh.run(%q + " && touch .swapped && sleep 5", { detachAfterMs: 50 });
 if (r.detached) {
-  for (let i = 0; i < 40; i++) {
-    try { fs.read("sub/data.txt"); } catch (e) { sh.kill(r.jobId); throw e; }
+  for (let i = 0; i < 60 && !fs.exists(".swapped"); i++) {
     sh.wait(r.jobId, 50);
   }
+  try { fs.read("sub/data.txt"); } catch (e) { sh.kill(r.jobId); throw e; }
   sh.kill(r.jobId);
 }
 fs.read("sub/data.txt");
