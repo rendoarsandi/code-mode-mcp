@@ -418,7 +418,8 @@ func TestIndexFoldASCIIDualIndexByte(t *testing.T) {
 	})
 
 	// Verify Unicode fold-case patterns containing 's'/'S' (U+017F) and 'k'/'K'
-	// (U+212A) stay identical to Go regexp with SWAR prefiltering active.
+	// (U+212A) stay identical to Go regexp with chunked dual bytes.IndexByte
+	// prefiltering active.
 	t.Run("unicode_foldcase_s_and_k_equivalence", func(t *testing.T) {
 		data := []byte(
 			pad(40) + "\n" +
@@ -441,6 +442,123 @@ func TestIndexFoldASCIIDualIndexByte(t *testing.T) {
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("pattern %q mismatch:\n got: %+v\nwant: %+v", pat, got, want)
 			}
+		}
+	})
+
+	// Verify chunked dual bytes.IndexByte boundary behavior across foldChunkSize.
+	t.Run("chunk_boundaries_and_case_ordering", func(t *testing.T) {
+		chunkCases := []struct {
+			name   string
+			data   string
+			needle string
+			anchor int
+			want   int
+		}{
+			{
+				name:   "single_byte_at_chunk_boundary_upper",
+				data:   pad(foldChunkSize-1) + "A" + pad(16),
+				needle: "a",
+				anchor: 0,
+				want:   foldChunkSize - 1,
+			},
+			{
+				name:   "single_byte_later_chunk_upper_before_lower",
+				data:   pad(foldChunkSize+100) + "A" + pad(50) + "a" + pad(16),
+				needle: "a",
+				anchor: 0,
+				want:   foldChunkSize + 100,
+			},
+			{
+				name:   "single_byte_later_chunk_lower_before_upper",
+				data:   pad(foldChunkSize+100) + "a" + pad(50) + "A" + pad(16),
+				needle: "a",
+				anchor: 0,
+				want:   foldChunkSize + 100,
+			},
+			{
+				name:   "single_byte_at_chunk_start_lower",
+				data:   pad(foldChunkSize) + "a" + pad(10) + "A",
+				needle: "a",
+				anchor: 0,
+				want:   foldChunkSize,
+			},
+			{
+				name:   "multi_byte_spanning_chunk_boundary_anchor_end",
+				data:   pad(foldChunkSize-3) + "CrEaTeU" + pad(64),
+				needle: "createu",
+				anchor: 6,
+				want:   foldChunkSize - 3,
+			},
+			{
+				name:   "multi_byte_spanning_chunk_boundary_anchor_start",
+				data:   pad(foldChunkSize-3) + "cReAtEu" + pad(64),
+				needle: "createu",
+				anchor: 0,
+				want:   foldChunkSize - 3,
+			},
+			{
+				name:   "multi_byte_spanning_chunk_boundary_upper_before_lower_next_chunk",
+				data:   pad(foldChunkSize-3) + "CrEaTeU" + pad(32) + "createu" + pad(32),
+				needle: "createu",
+				anchor: 6,
+				want:   foldChunkSize - 3,
+			},
+			{
+				name:   "multi_byte_same_chunk_upper_before_lower_with_decoys",
+				data:   pad(128) + "xxxu..xxxU.." + "CrEaTeU" + pad(32) + "createu" + pad(foldChunkSize),
+				needle: "createu",
+				anchor: 6,
+				want:   140,
+			},
+			{
+				name:   "multi_byte_same_chunk_lower_before_upper_with_decoys",
+				data:   pad(128) + "xxxU..xxxu.." + "createu" + pad(32) + "CrEaTeU" + pad(foldChunkSize),
+				needle: "createu",
+				anchor: 6,
+				want:   140,
+			},
+			{
+				name:   "multi_byte_later_chunk_upper_before_lower",
+				data:   pad(2*foldChunkSize+17) + "DeLeTeU" + pad(20) + "deleteu" + pad(32),
+				needle: "deleteu",
+				anchor: 6,
+				want:   2*foldChunkSize + 17,
+			},
+			{
+				name:   "multi_byte_later_chunk_lower_before_upper",
+				data:   pad(2*foldChunkSize+17) + "deleteu" + pad(20) + "DeLeTeU" + pad(32),
+				needle: "deleteu",
+				anchor: 6,
+				want:   2*foldChunkSize + 17,
+			},
+			{
+				name:   "multi_byte_match_at_exact_second_chunk_start",
+				data:   pad(foldChunkSize) + "createu" + pad(16) + "CrEaTeU",
+				needle: "createu",
+				anchor: 6,
+				want:   foldChunkSize,
+			},
+			{
+				name:   "multi_byte_zero_match_multi_chunk_with_high_bit_decoys",
+				data:   pad(foldChunkSize-4) + "\xe3reat\xf5" + pad(foldChunkSize) + "xxxUxxxu",
+				needle: "createu",
+				anchor: 6,
+				want:   -1,
+			},
+		}
+		for _, tc := range chunkCases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := indexFoldASCII([]byte(tc.data), []byte(tc.needle), tc.anchor)
+				if got != tc.want {
+					t.Fatalf("indexFoldASCII(len=%d, %q, %d) = %d, want %d", len(tc.data), tc.needle, tc.anchor, got, tc.want)
+				}
+			})
+		}
+
+		// Direct non-letter secondaryAnchor across chunk boundary (no 0x20 fold).
+		buf := pad(foldChunkSize-1) + "a\x7fb" + "A\x7fB" + "A_b" + pad(16)
+		if got := indexFoldASCIIAnchored([]byte(buf), []byte("a_b"), 0, 1); got != foldChunkSize+5 {
+			t.Fatalf("cross-chunk non-letter secondaryAnchor: got %d, want %d", got, foldChunkSize+5)
 		}
 	})
 }

@@ -2,8 +2,6 @@ package main
 
 import (
 	"bytes"
-	"encoding/binary"
-	"math/bits"
 	"regexp"
 	"regexp/syntax"
 	"strings"
@@ -13,9 +11,7 @@ import (
 
 const (
 	maxPrefilterLiterals = 16
-	swarLo               = uint64(0x0101010101010101)
-	swarHi               = uint64(0x8080808080808080)
-	swarFoldMask         = uint64(0x2020202020202020)
+	foldChunkSize        = 16 * 1024
 )
 
 var newlineByteSlice = []byte{'\n'}
@@ -25,9 +21,10 @@ var newlineByteSlice = []byte{'\n'}
 // When foldCase is true, needle is lowercase ASCII with at least one 'a'..'z'
 // byte, anchor is the index of either a case-invariant byte in needle
 // (preferred, for single-byte SIMD scanning) or the rarest ASCII letter in
-// needle when every byte is an ASCII letter (for single-pass SWAR scanning),
-// and secondaryAnchor is a second rare byte index distinct from anchor (when
-// len(needle) >= 2) used to filter candidate hits before equalFoldASCII.
+// needle when every byte is an ASCII letter (for chunked dual bytes.IndexByte
+// scanning), and secondaryAnchor is a second rare byte index distinct from
+// anchor (when len(needle) >= 2) used to filter candidate hits before
+// equalFoldASCII.
 // When foldCase is false, anchor is the rarest byte index selected by
 // selectExactAnchor for single-byte SIMD scanning in indexExactAnchored.
 type prefilterLiteral struct {
@@ -658,9 +655,9 @@ func indexFoldASCII(data, lowerNeedle []byte, anchor int) int {
 // occurrence of lowerNeedle in data, or -1 if not found. When lowerNeedle[anchor]
 // is case-invariant, it scans with bytes.IndexByte and verifies secondaryAnchor
 // before equalFoldASCII. When lowerNeedle[anchor] is an ASCII letter ('a'..'z'),
-// it scans 8 bytes per step in a single SWAR pass, intersecting with the
-// aligned secondaryAnchor word when len(lowerNeedle) >= 2 before verifying
-// candidate offsets in ascending order.
+// it scans L1-sized chunks with dual bytes.IndexByte passes (lowercase then
+// bounded uppercase) and filters candidate hits with secondaryAnchor before
+// equalFoldASCII.
 func indexFoldASCIIAnchored(data, lowerNeedle []byte, anchor, secondaryAnchor int) int {
 	n := len(lowerNeedle)
 	if n == 0 {
@@ -701,139 +698,99 @@ func indexFoldASCIIAnchored(data, lowerNeedle []byte, anchor, secondaryAnchor in
 	}
 
 	if n == 1 {
-		return indexFoldASCIISWAR1(data, target)
+		return indexFoldASCII1(data, target)
 	}
-	return indexFoldASCIISWAR(data, lowerNeedle, anchor, secondaryAnchor)
+	return indexFoldASCIIMulti(data, lowerNeedle, anchor, secondaryAnchor)
 }
 
-func indexFoldASCIISWAR1(data []byte, target byte) int {
-	targetMask := uint64(target) * swarLo
-	p := data
-	for len(p) >= 32 {
-		x0 := (binary.LittleEndian.Uint64(p[0:8]) | swarFoldMask) ^ targetMask
-		x1 := (binary.LittleEndian.Uint64(p[8:16]) | swarFoldMask) ^ targetMask
-		x2 := (binary.LittleEndian.Uint64(p[16:24]) | swarFoldMask) ^ targetMask
-		x3 := (binary.LittleEndian.Uint64(p[24:32]) | swarFoldMask) ^ targetMask
-		any := ((x0 - swarLo) & ^x0) | ((x1 - swarLo) & ^x1) | ((x2 - swarLo) & ^x2) | ((x3 - swarLo) & ^x3)
-		if any&swarHi != 0 {
-			pos := len(data) - len(p)
-			if m := (x0 - swarLo) & ^x0 & swarHi; m != 0 {
-				return pos + (bits.TrailingZeros64(m) >> 3)
-			}
-			if m := (x1 - swarLo) & ^x1 & swarHi; m != 0 {
-				return pos + 8 + (bits.TrailingZeros64(m) >> 3)
-			}
-			if m := (x2 - swarLo) & ^x2 & swarHi; m != 0 {
-				return pos + 16 + (bits.TrailingZeros64(m) >> 3)
-			}
-			m := (x3 - swarLo) & ^x3 & swarHi
-			return pos + 24 + (bits.TrailingZeros64(m) >> 3)
+func indexFoldASCII1(data []byte, target byte) int {
+	upper := target - 0x20
+	for chunkStart := 0; chunkStart < len(data); chunkStart += foldChunkSize {
+		chunkEnd := chunkStart + foldChunkSize
+		if chunkEnd > len(data) {
+			chunkEnd = len(data)
 		}
-		p = p[32:]
-	}
-	for len(p) >= 8 {
-		x := (binary.LittleEndian.Uint64(p) | swarFoldMask) ^ targetMask
-		if mask := (x - swarLo) & ^x & swarHi; mask != 0 {
-			return (len(data) - len(p)) + (bits.TrailingZeros64(mask) >> 3)
+		chunk := data[chunkStart:chunkEnd]
+		lo := bytes.IndexByte(chunk, target)
+		if lo == 0 {
+			return chunkStart
 		}
-		p = p[8:]
-	}
-	pos := len(data) - len(p)
-	for ; pos < len(data); pos++ {
-		if data[pos]|0x20 == target {
-			return pos
+		hiScope := chunk
+		if lo > 0 {
+			hiScope = chunk[:lo]
+		}
+		if hi := bytes.IndexByte(hiScope, upper); hi >= 0 {
+			return chunkStart + hi
+		}
+		if lo >= 0 {
+			return chunkStart + lo
 		}
 	}
 	return -1
 }
 
-func indexFoldASCIISWAR(data, lowerNeedle []byte, anchor, secondaryAnchor int) int {
+func indexFoldASCIIMulti(data, lowerNeedle []byte, anchor, secondaryAnchor int) int {
 	n := len(lowerNeedle)
 	winLen := len(data) - n + 1
 	target := lowerNeedle[anchor]
-	targetMask := uint64(target) * swarLo
+	upper := target - 0x20
 
 	target2 := lowerNeedle[secondaryAnchor]
-	var foldMask2 uint64
 	var foldByte2 byte
 	if target2 >= 'a' && target2 <= 'z' {
-		foldMask2 = swarFoldMask
 		foldByte2 = 0x20
 	}
-	targetMask2 := uint64(target2) * swarLo
 
-	p := data[anchor : anchor+winLen]
+	anchorWin := data[anchor : anchor+winLen]
 	secondary := data[secondaryAnchor : secondaryAnchor+winLen]
-
-	for len(p) >= 32 {
-		x0 := (binary.LittleEndian.Uint64(p[0:8]) | swarFoldMask) ^ targetMask
-		m0 := (x0 - swarLo) & ^x0
-		x1 := (binary.LittleEndian.Uint64(p[8:16]) | swarFoldMask) ^ targetMask
-		m1 := (x1 - swarLo) & ^x1
-		x2 := (binary.LittleEndian.Uint64(p[16:24]) | swarFoldMask) ^ targetMask
-		m2 := (x2 - swarLo) & ^x2
-		x3 := (binary.LittleEndian.Uint64(p[24:32]) | swarFoldMask) ^ targetMask
-		m3 := (x3 - swarLo) & ^x3
-		if (m0|m1|m2|m3)&swarHi != 0 {
-			pos := winLen - len(p)
-			s := secondary[pos : pos+32]
-			if m := m0 & swarHi; m != 0 {
-				y := (binary.LittleEndian.Uint64(s[0:8]) | foldMask2) ^ targetMask2
-				for m &= (y - swarLo) & ^y; m != 0; m &= m - 1 {
-					idx := pos + (bits.TrailingZeros64(m) >> 3)
-					if equalFoldASCII(data[idx:idx+n], lowerNeedle) {
-						return idx
-					}
-				}
-			}
-			if m := m1 & swarHi; m != 0 {
-				y := (binary.LittleEndian.Uint64(s[8:16]) | foldMask2) ^ targetMask2
-				for m &= (y - swarLo) & ^y; m != 0; m &= m - 1 {
-					idx := pos + 8 + (bits.TrailingZeros64(m) >> 3)
-					if equalFoldASCII(data[idx:idx+n], lowerNeedle) {
-						return idx
-					}
-				}
-			}
-			if m := m2 & swarHi; m != 0 {
-				y := (binary.LittleEndian.Uint64(s[16:24]) | foldMask2) ^ targetMask2
-				for m &= (y - swarLo) & ^y; m != 0; m &= m - 1 {
-					idx := pos + 16 + (bits.TrailingZeros64(m) >> 3)
-					if equalFoldASCII(data[idx:idx+n], lowerNeedle) {
-						return idx
-					}
-				}
-			}
-			if m := m3 & swarHi; m != 0 {
-				y := (binary.LittleEndian.Uint64(s[24:32]) | foldMask2) ^ targetMask2
-				for m &= (y - swarLo) & ^y; m != 0; m &= m - 1 {
-					idx := pos + 24 + (bits.TrailingZeros64(m) >> 3)
-					if equalFoldASCII(data[idx:idx+n], lowerNeedle) {
-						return idx
-					}
-				}
-			}
+	for chunkStart := 0; chunkStart < winLen; chunkStart += foldChunkSize {
+		chunkEnd := chunkStart + foldChunkSize
+		if chunkEnd > winLen {
+			chunkEnd = winLen
 		}
-		p = p[32:]
-	}
-	for len(p) >= 8 {
-		x := (binary.LittleEndian.Uint64(p) | swarFoldMask) ^ targetMask
-		if mask := (x - swarLo) & ^x & swarHi; mask != 0 {
-			pos := winLen - len(p)
-			y := (binary.LittleEndian.Uint64(secondary[pos:pos+8]) | foldMask2) ^ targetMask2
-			for m := mask & (y - swarLo) & ^y; m != 0; m &= m - 1 {
-				idx := pos + (bits.TrailingZeros64(m) >> 3)
+		chunk := anchorWin[chunkStart:chunkEnd]
+		sec := secondary[chunkStart:chunkEnd]
+
+		best := -1
+		for rem, off := chunk, 0; len(rem) > 0; {
+			rel := bytes.IndexByte(rem, target)
+			if rel < 0 {
+				break
+			}
+			pos := off + rel
+			if sec[pos]|foldByte2 == target2 {
+				idx := chunkStart + pos
+				if equalFoldASCII(data[idx:idx+n], lowerNeedle) {
+					best = idx
+					break
+				}
+			}
+			rem = rem[rel+1:]
+			off = pos + 1
+		}
+
+		upperChunk := chunk
+		if best >= 0 {
+			upperChunk = chunk[:best-chunkStart]
+		}
+		for rem, off := upperChunk, 0; len(rem) > 0; {
+			rel := bytes.IndexByte(rem, upper)
+			if rel < 0 {
+				break
+			}
+			pos := off + rel
+			if sec[pos]|foldByte2 == target2 {
+				idx := chunkStart + pos
 				if equalFoldASCII(data[idx:idx+n], lowerNeedle) {
 					return idx
 				}
 			}
+			rem = rem[rel+1:]
+			off = pos + 1
 		}
-		p = p[8:]
-	}
-	pos := winLen - len(p)
-	for i := 0; i < len(p); i++ {
-		if p[i]|0x20 == target && secondary[pos+i]|foldByte2 == target2 && equalFoldASCII(data[pos+i:pos+i+n], lowerNeedle) {
-			return pos + i
+
+		if best >= 0 {
+			return best
 		}
 	}
 	return -1
