@@ -911,10 +911,12 @@ func TestZipGrepCachedOffsetsZeroRepeatLocalHeaderReads(t *testing.T) {
 		t.Fatalf("zip.NewReader: %v", err)
 	}
 	za := &cachedZipArchive{
-		abs:    zipPath,
-		reader: zr,
-		file:   f,
-		size:   info.Size(),
+		zipArchiveMeta: &zipArchiveMeta{
+			abs:    zipPath,
+			reader: zr,
+			size:   info.Size(),
+		},
+		file: f,
 	}
 
 	// Reset counter after central directory parsing so only local-header DataOffset() reads are counted.

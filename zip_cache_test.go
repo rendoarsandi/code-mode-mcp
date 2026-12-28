@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -1194,4 +1195,393 @@ func BenchmarkCat2_ZipCache_10000Entries(b *testing.B) {
 	b.Run("code_exec_10reads_warm_session", func(b *testing.B) {
 		runWarm10Reads(b, false)
 	})
+}
+
+func TestZipMetaCacheBoundsAndEviction(t *testing.T) {
+	mc := newZipMetaCache(3, 150)
+
+	m1 := &zipArchiveMeta{abs: "/ws/a.zip", cdSize: 60, cdVerifiable: true}
+	m2 := &zipArchiveMeta{abs: "/ws/b.zip", cdSize: 60, cdVerifiable: true}
+	m3 := &zipArchiveMeta{abs: "/ws/c.zip", cdSize: 60, cdVerifiable: true}
+	mUnver := &zipArchiveMeta{abs: "/ws/u.zip", cdSize: 10, cdVerifiable: false}
+
+	// Non-verifiable metadata must not be cached.
+	mc.put(mUnver)
+	if mc.lookup(mUnver.abs) != nil {
+		t.Fatalf("expected non-verifiable metadata not to be cached")
+	}
+
+	// Byte-budget eviction (maxCDBytes=150): m1 (60) + m2 (60) = 120 <= 150; adding m3 (60) evicts m1 (LRU).
+	mc.put(m1)
+	mc.put(m2)
+	mc.touch(m1.abs, m1) // promote m1 to MRU so m2 becomes LRU
+	mc.put(m3)
+
+	if mc.lookup(m2.abs) != nil {
+		t.Fatalf("expected LRU m2 to be evicted by byte budget")
+	}
+	if mc.lookup(m1.abs) != m1 || mc.lookup(m3.abs) != m3 {
+		t.Fatalf("expected m1 and m3 to remain cached")
+	}
+	if mc.totalCDBytes != 120 {
+		t.Fatalf("totalCDBytes=%d, want 120", mc.totalCDBytes)
+	}
+
+	// Count-bound eviction (maxEntries=3) with small entries.
+	mcCount := newZipMetaCache(2, 1024)
+	s1 := &zipArchiveMeta{abs: "/ws/sub/1.zip", cdSize: 10, cdVerifiable: true}
+	s2 := &zipArchiveMeta{abs: "/ws/sub/2.zip", cdSize: 10, cdVerifiable: true}
+	s3 := &zipArchiveMeta{abs: "/other/3.zip", cdSize: 10, cdVerifiable: true}
+	mcCount.put(s1)
+	mcCount.put(s2)
+	mcCount.put(s3)
+	if mcCount.lookup(s1.abs) != nil || mcCount.lookup(s2.abs) != s2 || mcCount.lookup(s3.abs) != s3 {
+		t.Fatalf("expected count bound=2 to evict s1 and keep s2, s3")
+	}
+
+	// invalidateRoots only evicts paths under matching root.
+	mcCount.invalidateRoots([]string{"/ws"})
+	if mcCount.lookup(s2.abs) != nil {
+		t.Fatalf("expected /ws/sub/2.zip to be evicted by invalidateRoots(/ws)")
+	}
+	if mcCount.lookup(s3.abs) != s3 {
+		t.Fatalf("expected /other/3.zip to survive invalidateRoots(/ws)")
+	}
+
+	// invalidatePath evicts exact matching path.
+	mcCount.invalidatePath("/other/3.zip")
+	if mcCount.lookup(s3.abs) != nil || mcCount.totalCDBytes != 0 {
+		t.Fatalf("expected /other/3.zip to be evicted by invalidatePath")
+	}
+}
+
+func TestStatelessZipMetaCacheReuseAndFDFree(t *testing.T) {
+	ws := t.TempDir()
+	realWS, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zipPath := filepath.Join(realWS, "stateless.zip")
+	t.Cleanup(func() { globalZipMetaCache.invalidatePath(zipPath) })
+
+	var entries []zipTestEntry
+	for i := 0; i < 64; i++ {
+		entries = append(entries, zipTestEntry{
+			name: fmt.Sprintf("pkg/file_%02d.txt", i),
+			data: fmt.Appendf(nil, "line1-%02d\nNEEDLE_%02d\nline3-%02d\n", i, i, i),
+		})
+	}
+	writeTestZip(t, zipPath, entries)
+
+	// Turn 1 (stateless zip.read): populates globalZipMetaCache and closes its turn-local FD on exit.
+	res1 := runCodeExec(ExecRequest{
+		Cwd:      ws,
+		ReadOnly: true,
+		Code:     `zip.read("stateless.zip", "pkg/file_42.txt")`,
+	})
+	if res1.Error != "" || res1.Result != "line1-42\nNEEDLE_42\nline3-42\n" {
+		t.Fatalf("turn 1 failed: result=%v err=%q", res1.Result, res1.Error)
+	}
+
+	meta1 := globalZipMetaCache.lookup(zipPath)
+	if meta1 == nil {
+		t.Fatalf("expected globalZipMetaCache to contain %q after turn 1", zipPath)
+	}
+	if meta1.initReader != nil && meta1.initReader.r.Load() != nil {
+		t.Fatalf("expected cached zipArchiveMeta to detach initReader FD after stateless turn exit")
+	}
+
+	// Turn 2 (stateless zip.list) and Turn 3 (stateless zip.grep) and Turn 4 (stateless zip.read line range)
+	// must all reuse the exact same *zipArchiveMeta without re-parsing the central directory.
+	for _, tc := range []struct {
+		name string
+		code string
+	}{
+		{"list", `zip.list("stateless.zip", { maxEntries: 10 }).totalEntries`},
+		{"grep", `zip.grep("stateless.zip", "NEEDLE_42").length`},
+		{"read_lines", `zip.read("stateless.zip", "pkg/file_42.txt", 2, 2)`},
+	} {
+		res := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: true,
+			Code:     tc.code,
+		})
+		if res.Error != "" {
+			t.Fatalf("%s failed: %s", tc.name, res.Error)
+		}
+		metaNow := globalZipMetaCache.lookup(zipPath)
+		if metaNow != meta1 {
+			t.Fatalf("%s: expected unchanged archive to reuse cached *zipArchiveMeta (%p vs %p)", tc.name, metaNow, meta1)
+		}
+	}
+
+	// Cached dataOffset for file_42 must be populated and reused across stateless turns.
+	idx42, _ := meta1.findEntryWithIndex("pkg/file_42.txt")
+	if idx42 < 0 || idx42 >= len(meta1.dataOffsets) || meta1.dataOffsets[idx42].Load() < 0 {
+		t.Fatalf("expected cached dataOffset to be populated for pkg/file_42.txt")
+	}
+
+	// Because globalZipMetaCache holds zero open FDs, renaming and removing the file must succeed immediately.
+	renamed := filepath.Join(realWS, "renamed.zip")
+	if err := os.Rename(zipPath, renamed); err != nil {
+		t.Fatalf("expected rename of cached archive to succeed without FD lock: %v", err)
+	}
+	if err := os.Remove(renamed); err != nil {
+		t.Fatalf("expected remove of renamed archive to succeed: %v", err)
+	}
+}
+
+func TestStatelessZipMetaCacheInPlaceOverwriteAndTrailingBytes(t *testing.T) {
+	ws := t.TempDir()
+	realWS, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zipPath := filepath.Join(realWS, "inplace.zip")
+	t.Cleanup(func() { globalZipMetaCache.invalidatePath(zipPath) })
+
+	makeStoreZip := func(payload string, trailing string) []byte {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: "data.txt", Method: zip.Store})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(payload)); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return append(buf.Bytes(), []byte(trailing)...)
+	}
+
+	rawV1 := makeStoreZip("aaaa", "TAIL0001")
+	rawV2 := makeStoreZip("bbbb", "TAIL0001")
+	rawTrailMut := makeStoreZip("bbbb", "TAIL0002")
+	if len(rawV1) != len(rawV2) || len(rawV2) != len(rawTrailMut) {
+		t.Fatalf("expected equal archive lengths: %d %d %d", len(rawV1), len(rawV2), len(rawTrailMut))
+	}
+	mustWriteBytes(t, zipPath, rawV1)
+
+	overwriteSameSizeAndMtime := func(data []byte) {
+		t.Helper()
+		origInfo, err := os.Stat(zipPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.OpenFile(zipPath, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteAt(data, 0); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(zipPath, origInfo.ModTime(), origInfo.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Turn 1 caches v1.
+	res1 := runCodeExec(ExecRequest{Cwd: ws, ReadOnly: true, Code: `zip.read("inplace.zip", "data.txt")`})
+	if res1.Error != "" || res1.Result != "aaaa" {
+		t.Fatalf("turn 1: got result=%v err=%q, want aaaa", res1.Result, res1.Error)
+	}
+	meta1 := globalZipMetaCache.lookup(zipPath)
+	if meta1 == nil {
+		t.Fatalf("expected meta1 to be cached")
+	}
+
+	// Same-size, same-mtime in-place overwrite must invalidate via crc32FileRange.
+	overwriteSameSizeAndMtime(rawV2)
+	res2 := runCodeExec(ExecRequest{Cwd: ws, ReadOnly: true, Code: `zip.read("inplace.zip", "data.txt")`})
+	if res2.Error != "" || res2.Result != "bbbb" {
+		t.Fatalf("turn 2: got result=%v err=%q, want bbbb", res2.Result, res2.Error)
+	}
+	meta2 := globalZipMetaCache.lookup(zipPath)
+	if meta2 == nil || meta2 == meta1 {
+		t.Fatalf("expected same-size/same-mtime overwrite to replace cached *zipArchiveMeta")
+	}
+
+	// Trailing-byte mutation (same size, same mtime) must also invalidate via crc32FileRange over [cdOffset..EOF].
+	overwriteSameSizeAndMtime(rawTrailMut)
+	res3 := runCodeExec(ExecRequest{Cwd: ws, ReadOnly: true, Code: `zip.read("inplace.zip", "data.txt")`})
+	if res3.Error != "" || res3.Result != "bbbb" {
+		t.Fatalf("turn 3: got result=%v err=%q, want bbbb", res3.Result, res3.Error)
+	}
+	meta3 := globalZipMetaCache.lookup(zipPath)
+	if meta3 == nil || meta3 == meta2 {
+		t.Fatalf("expected trailing-byte mutation to replace cached *zipArchiveMeta")
+	}
+}
+
+func TestStatelessZipMetaCacheSandboxEditInvalidation(t *testing.T) {
+	ws := t.TempDir()
+	realWS, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zipPath := filepath.Join(realWS, "edit_inv.zip")
+	t.Cleanup(func() { globalZipMetaCache.invalidatePath(zipPath) })
+
+	v1 := makeZipBytes(t, []zipTestEntry{{name: "ver.txt", data: []byte("v1\n")}})
+	v2 := makeZipBytes(t, []zipTestEntry{{name: "ver.txt", data: []byte("v2\n")}})
+	mustWriteBytes(t, zipPath, v1)
+
+	sb := &sandbox{
+		root:            ws,
+		realRoot:        realWS,
+		atomic:          true,
+		originals:       make(map[string]origFileSnap),
+		absByRel:        make(map[string]string),
+		committedOnDisk: make(map[string]bool),
+		committedData:   make(map[string][]byte),
+		staged:          make(map[string][]byte),
+		netDiffCache:    make(map[string]cachedNetDiff),
+		ctx:             context.Background(),
+		ledger:          newExecLedger(),
+	}
+	defer sb.closeZipCache()
+
+	if _, err := sb.getZipArchive(zipPath); err != nil {
+		t.Fatalf("initial getZipArchive: %v", err)
+	}
+	if globalZipMetaCache.lookup(zipPath) == nil {
+		t.Fatalf("expected globalZipMetaCache entry after getZipArchive")
+	}
+
+	// commitStaged -> afterWriteResolvedFileWithHint -> invalidateZipCachePath must evict global cache.
+	if err := sb.stageWrite(zipPath, "edit_inv.zip", v2); err != nil {
+		t.Fatalf("stageWrite: %v", err)
+	}
+	if err := sb.commitStaged(); err != nil {
+		t.Fatalf("commitStaged: %v", err)
+	}
+	if globalZipMetaCache.lookup(zipPath) != nil {
+		t.Fatalf("expected commitStaged to evict globalZipMetaCache entry")
+	}
+
+	// Re-prime, then test invalidateCommittedData evicts global cache under workspace root.
+	if _, err := sb.getZipArchive(zipPath); err != nil {
+		t.Fatalf("re-prime getZipArchive: %v", err)
+	}
+	if globalZipMetaCache.lookup(zipPath) == nil {
+		t.Fatalf("expected globalZipMetaCache entry after re-prime")
+	}
+	sb.invalidateCommittedData()
+	if globalZipMetaCache.lookup(zipPath) != nil {
+		t.Fatalf("expected invalidateCommittedData to evict globalZipMetaCache entry")
+	}
+
+	// Re-prime, then test disableCommittedData evicts global cache under workspace root.
+	if _, err := sb.getZipArchive(zipPath); err != nil {
+		t.Fatalf("re-prime 2 getZipArchive: %v", err)
+	}
+	sb.disableCommittedData()
+	if globalZipMetaCache.lookup(zipPath) != nil {
+		t.Fatalf("expected disableCommittedData to evict globalZipMetaCache entry")
+	}
+
+	// Re-prime, then test revertAll evicts global cache.
+	if _, err := sb.getZipArchive(zipPath); err != nil {
+		t.Fatalf("re-prime 3 getZipArchive: %v", err)
+	}
+	if _, err := sb.revertAll(); err != nil {
+		t.Fatalf("revertAll: %v", err)
+	}
+	if globalZipMetaCache.lookup(zipPath) != nil {
+		t.Fatalf("expected revertAll to evict globalZipMetaCache entry")
+	}
+}
+
+func TestStatelessZipMetaCacheConcurrentReads(t *testing.T) {
+	ws := t.TempDir()
+	realWS, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zipPath := filepath.Join(realWS, "concurrent_stateless.zip")
+	t.Cleanup(func() { globalZipMetaCache.invalidatePath(zipPath) })
+
+	f, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	for i := 0; i < 40; i++ {
+		method := zip.Deflate
+		if i%2 == 0 {
+			method = zip.Store
+		}
+		w, err := zw.CreateHeader(&zip.FileHeader{
+			Name:   fmt.Sprintf("dir/e_%02d.txt", i),
+			Method: method,
+		})
+		if err != nil {
+			_ = zw.Close()
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if _, err := fmt.Fprintf(w, "header-%02d\nMATCH_%02d\nfooter-%02d\n", i, i, i); err != nil {
+			_ = zw.Close()
+			_ = f.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 8
+	const iters = 12
+	errCh := make(chan error, workers*iters)
+	var wg sync.WaitGroup
+	for g := 0; g < workers; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				entryIdx := (worker*iters + i) % 40
+				var code string
+				var want string
+				switch i % 3 {
+				case 0:
+					code = fmt.Sprintf(`zip.read("concurrent_stateless.zip", "dir/e_%02d.txt")`, entryIdx)
+					want = fmt.Sprintf("header-%02d\nMATCH_%02d\nfooter-%02d\n", entryIdx, entryIdx, entryIdx)
+				case 1:
+					code = fmt.Sprintf(`zip.read("concurrent_stateless.zip", "dir/e_%02d.txt", 2, 2)`, entryIdx)
+					want = fmt.Sprintf("MATCH_%02d", entryIdx)
+				case 2:
+					code = fmt.Sprintf(`zip.grep("concurrent_stateless.zip", "MATCH_%02d")[0].text`, entryIdx)
+					want = fmt.Sprintf("MATCH_%02d", entryIdx)
+				}
+				res := runCodeExec(ExecRequest{
+					Cwd:      ws,
+					ReadOnly: true,
+					Code:     code,
+				})
+				if res.Error != "" {
+					errCh <- fmt.Errorf("worker %d iter %d (%s): %s", worker, i, code, res.Error)
+					return
+				}
+				if got, _ := res.Result.(string); got != want {
+					errCh <- fmt.Errorf("worker %d iter %d (%s): got %q, want %q", worker, i, code, got, want)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
 }

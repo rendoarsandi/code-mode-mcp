@@ -175,7 +175,7 @@ func zipRead(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		panic(vm.NewGoError(fmt.Errorf("zip.read: failed to open %s: %w", rel, err)))
 	}
 
-	target := za.findEntry(entryName)
+	targetIdx, target := za.findEntryWithIndex(entryName)
 	if target == nil {
 		panic(vm.NewGoError(fmt.Errorf("zip.read: entry %q not found in %s", entryName, rel)))
 	}
@@ -191,7 +191,7 @@ func zipRead(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		if opts.hasEnd && startLine > opts.endLine {
 			return vm.ToValue("")
 		}
-		lines, exceeded, err := readZipLineRange(target, sb.ctx, sb.ledger, opts.maxBytes, startLine, opts.endLine, opts.hasEnd)
+		lines, exceeded, err := readZipLineRangeCached(za, targetIdx, target, sb.ctx, sb.ledger, opts.maxBytes, startLine, opts.endLine, opts.hasEnd)
 		if err != nil {
 			if strings.Contains(err.Error(), "file read byte quota exceeded") {
 				panic(vm.NewGoError(err))
@@ -211,7 +211,7 @@ func zipRead(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		}
 	}
 
-	data, bytesRead, exceeded, err := readZipFileLimited(target, readLimit)
+	data, bytesRead, exceeded, err := readZipFileLimitedCached(za, targetIdx, target, readLimit)
 	if sb.ledger != nil && bytesRead > 0 {
 		if qErr := sb.ledger.recordReadBytes(bytesRead); qErr != nil {
 			panic(vm.NewGoError(qErr))

@@ -67,6 +67,7 @@ func (s *sandbox) invalidateCommittedData() {
 	s.commonDirEntriesDiskCache = nil
 	s.gitValidationCache = nil
 	s.invalidateGlobalGitValidationCache()
+	s.invalidateGlobalZipMetaCache()
 	s.closeZipCache()
 	s.dirCache.Clear()
 }
@@ -78,6 +79,7 @@ func (s *sandbox) disableCommittedData() {
 	s.gitValidationCacheDisabled = true
 	s.gitValidationCache = nil
 	s.invalidateGlobalGitValidationCache()
+	s.invalidateGlobalZipMetaCache()
 	s.closeZipCache()
 	s.dirCache.Disable()
 }
