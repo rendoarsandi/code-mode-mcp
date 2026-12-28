@@ -1305,3 +1305,93 @@ func TestZipGrepCachedOffsetsInvalidationAndConcurrency(t *testing.T) {
 		t.Fatalf("v2 scan: len(hits)=%d trunc=%v, want 10/false", len(hits), trunc)
 	}
 }
+
+func TestZipGrepSwappedArgsGuard(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ws, "pkg"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	zipPath := filepath.Join(ws, "pkg", "sample.zip")
+	writeTestZip(t, zipPath, []zipTestEntry{
+		{name: "pkg/", isDir: true},
+		{name: "a.go", data: []byte("package root\nfunc Alpha() {}\n")},
+		{name: "pkg/b.go", data: []byte("package pkg\nfunc Alpha() {}\n")},
+		{name: "pkg/sub/c.go", data: []byte("package sub\nfunc Alpha() {}\n")},
+	})
+
+	const wantSig = "zip.grep(path, pattern, globOrOpts?, optsOrMaxHits?)"
+	swappedCases := []struct {
+		name string
+		code string
+	}{
+		{"literal_entry", `zip.grep("pkg/sample.zip", "pkg/b.go", "Alpha")`},
+		{"literal_entry_object_glob", `zip.grep("pkg/sample.zip", "a.go", { glob: "Alpha" })`},
+		{"glob_pkg_star", `zip.grep("pkg/sample.zip", "pkg/*.go", "Alpha")`},
+		{"glob_leading_star", `zip.grep("pkg/sample.zip", "*.go", "Alpha")`},
+		{"glob_double_star", `zip.grep("pkg/sample.zip", "pkg/**/*.go", "Alpha")`},
+		{"glob_brace", `zip.grep("pkg/sample.zip", "pkg/{b,other}.go", "Alpha")`},
+		{"glob_object_ignoreCase", `zip.grep("pkg/sample.zip", "pkg/*.go", { glob: "Alpha", ignoreCase: true })`},
+	}
+	for _, tc := range swappedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := runCodeExec(ExecRequest{Cwd: ws, ReadOnly: true, Code: tc.code})
+			if res.Error == "" {
+				t.Fatalf("%s: expected TypeError, got nil error (result=%#v)", tc.code, res.Result)
+			}
+			if !strings.Contains(res.Error, "TypeError") ||
+				!strings.Contains(res.Error, "arguments look swapped") ||
+				!strings.Contains(res.Error, wantSig) {
+				t.Fatalf("%s: expected swapped-args TypeError with sig %q, got %q", tc.code, wantSig, res.Error)
+			}
+		})
+	}
+
+	t.Run("non_swapped_zero_hit_controls", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: true,
+			Code: `
+				return {
+					regexpGlob: zip.grep("pkg/sample.zip", /pkg\/*.go/, "Alpha").length,
+					regexpLiteral: zip.grep("pkg/sample.zip", /a.go/, "Alpha").length,
+					regexDotStar: zip.grep("pkg/sample.zip", "pkg/.*go", "Alpha").length,
+					regexAnchor: zip.grep("pkg/sample.zip", "^Alpha$", "Missing").length,
+					validGlobZeroHit: zip.grep("pkg/sample.zip", "pkg/b.go", "pkg/*.go").length,
+					validNoHit: zip.grep("pkg/sample.zip", "NO_MATCH", "*.go").length,
+					missingGlob: zip.grep("pkg/sample.zip", "pkg/*.rs", "Alpha").length,
+				};
+			`,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error for non-swapped controls: %s", res.Error)
+		}
+		m := res.Result.(map[string]any)
+		for k, v := range m {
+			if got, ok := v.(int64); !ok || got != 0 {
+				t.Errorf("%s = %#v, want 0", k, v)
+			}
+		}
+	})
+
+	t.Run("genuine_invalid_regex_controls", func(t *testing.T) {
+		invalidCases := []string{
+			`zip.grep("pkg/sample.zip", "*.go")`,
+			`zip.grep("pkg/sample.zip", "*.go", "pkg/*.go")`,
+			`zip.grep("pkg/sample.zip", "*.rs", "Alpha")`,
+			`zip.grep("pkg/sample.zip", "[invalid", "Alpha")`,
+			`zip.grep("pkg/missing.zip", "*.go", "Alpha")`,
+		}
+		for _, code := range invalidCases {
+			res := runCodeExec(ExecRequest{Cwd: ws, ReadOnly: true, Code: code})
+			if res.Error == "" {
+				t.Fatalf("%s: expected invalid regex error, got nil error", code)
+			}
+			if !strings.Contains(res.Error, "invalid regex") {
+				t.Fatalf("%s: expected invalid regex error, got %q", code, res.Error)
+			}
+			if strings.Contains(res.Error, "arguments look swapped") {
+				t.Fatalf("%s: unexpectedly reported swapped arguments: %q", code, res.Error)
+			}
+		}
+	})
+}

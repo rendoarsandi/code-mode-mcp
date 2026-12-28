@@ -95,6 +95,36 @@ func readZipLineRange(f *zip.File, ctx context.Context, ledger *execLedger, maxB
 	return lines, false, nil
 }
 
+func zipArchiveHasMatchingEntry(
+	ctx context.Context,
+	zr *zip.Reader,
+	includeGlob compiledGlob,
+	ignoreGlobs compiledGlobSet,
+) (bool, error) {
+	inspectedEntries := 0
+	for _, f := range zr.File {
+		if err := zipCtxErr(ctx); err != nil {
+			return false, err
+		}
+		if inspectedEntries >= maxZipMaxEntries {
+			break
+		}
+		inspectedEntries++
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		name := filepath.ToSlash(f.Name)
+		matchName := strings.TrimPrefix(name, "./")
+		if ignoreGlobs.matchNormalized(matchName) {
+			continue
+		}
+		if includeGlob.matchNormalized(matchName) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func collectZipGrepCandidates(
 	ctx context.Context,
 	zr *zip.Reader,

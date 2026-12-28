@@ -83,7 +83,16 @@ func fsGrep(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	if len(call.Arguments) < 1 {
 		panic(vm.NewTypeError(sig + " requires a string or RegExp as argument 1"))
 	}
-	rawPattern, re, opts := parseSearchRegexAndOpts(vm, sb.ctx, call.Arguments, sig, "", 200, grepOptSpec)
+	rawPattern, isRegExp, re, regexErr, opts := parseSearchRegexAndOptsDeferred(vm, sb.ctx, call.Arguments, sig, "", 200, grepOptSpec)
+	if regexErr != nil {
+		if !isRegExp && opts.hasGlobArg {
+			opts.globPat = sb.expandSearchDirGlob(opts.globPat)
+			if entries, _, err := sb.walkEntries(opts.globPat, 1, opts.ignore); err == nil {
+				checkSwappedGrepArgsWithKind(vm, sb, opts, entries, rawPattern, true, "fs.grep", sig)
+			}
+		}
+		panic(vm.NewGoError(regexErr))
+	}
 	matcher := newGrepMatcher(re)
 
 	opts.globPat = sb.expandSearchDirGlob(opts.globPat)
@@ -91,7 +100,7 @@ func fsGrep(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
-	checkSwappedGrepArgs(vm, sb, opts, entries, rawPattern, "fs.grep", sig)
+	checkSwappedGrepArgsWithKind(vm, sb, opts, entries, rawPattern, !isRegExp, "fs.grep", sig)
 	perFile := make([][]grepHit, len(entries))
 	skippedLarge, err := sb.scanEntriesParallel(entries, opts.maxCount, func(idx int, rel string, data []byte) int {
 		var local []grepHit
@@ -193,7 +202,16 @@ func fsGrepFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 	if len(call.Arguments) < 1 {
 		panic(vm.NewTypeError(sig + " requires a string or RegExp as argument 1"))
 	}
-	rawPattern, re, opts := parseSearchRegexAndOpts(vm, sb.ctx, call.Arguments, sig, "", 8, grepFnOptSpec)
+	rawPattern, isRegExp, re, regexErr, opts := parseSearchRegexAndOptsDeferred(vm, sb.ctx, call.Arguments, sig, "", 8, grepFnOptSpec)
+	if regexErr != nil {
+		if !isRegExp && opts.hasGlobArg {
+			opts.globPat = sb.expandSearchDirGlob(opts.globPat)
+			if entries, _, err := sb.walkEntries(opts.globPat, 1, opts.ignore); err == nil {
+				checkSwappedGrepArgsWithKind(vm, sb, opts, entries, rawPattern, true, "fs.grepFn", sig)
+			}
+		}
+		panic(vm.NewGoError(regexErr))
+	}
 	opts.maxCount = min(opts.maxCount, 30)
 	matcher := newGrepMatcher(re)
 
@@ -202,7 +220,7 @@ func fsGrepFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
-	checkSwappedGrepArgs(vm, sb, opts, entries, rawPattern, "fs.grepFn", sig)
+	checkSwappedGrepArgsWithKind(vm, sb, opts, entries, rawPattern, !isRegExp, "fs.grepFn", sig)
 
 	type grepFnKey struct {
 		startLine int

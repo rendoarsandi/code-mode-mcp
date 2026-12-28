@@ -348,6 +348,149 @@ func TestCodeReadErgonomics(t *testing.T) {
 	})
 }
 
+func TestLooksLikeGlobPattern(t *testing.T) {
+	cases := []struct {
+		in   string
+		want bool
+	}{
+		{"*.go", true},
+		{"pkg/*.go", true},
+		{"pkg/**/*.go", true},
+		{"pkg/?.go", true},
+		{"pkg/{a,b}.go", true},
+		{"{*.go,*.ts}", true},
+		{"", false},
+		{"a.go", false},
+		{"Alpha", false},
+		{"pkg/.*go", false},
+		{"foo.*bar", false},
+		{"^func", false},
+		{"func$", false},
+		{"(foo|bar)", false},
+		{"foo|bar", false},
+		{"foo+", false},
+		{"a{2}", false},
+		{"a{2,5}", false},
+		{"{unclosed,a", false},
+		{"}bad{a,b}", false},
+	}
+	for _, tc := range cases {
+		if got := looksLikeGlobPattern(tc.in); got != tc.want {
+			t.Errorf("looksLikeGlobPattern(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestSwappedGlobArgsGuard(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ws, "pkg", "sub"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "a.go"), []byte("package root\n\nfunc Alpha() int { return Beta() }\nfunc Beta() int { return 1 }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "pkg", "b.go"), []byte("package pkg\n\nfunc Alpha() int { return Beta() }\nfunc Beta() int { return 2 }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "pkg", "sub", "c.go"), []byte("package sub\n\nfunc Alpha() int { return Beta() }\nfunc Beta() int { return 3 }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	swappedCases := []struct {
+		name    string
+		code    string
+		wantSig string
+	}{
+		{"grep_pkg_star", `fs.grep("pkg/*.go", "Alpha")`, `fs.grep(regex, globOrOpts?, optsOrMaxHits?)`},
+		{"grep_leading_star", `fs.grep("*.go", "Alpha")`, `fs.grep(regex, globOrOpts?, optsOrMaxHits?)`},
+		{"grep_double_star", `fs.grep("pkg/**/*.go", "Alpha")`, `fs.grep(regex, globOrOpts?, optsOrMaxHits?)`},
+		{"grep_brace_glob", `fs.grep("pkg/{b,other}.go", "Alpha")`, `fs.grep(regex, globOrOpts?, optsOrMaxHits?)`},
+		{"grep_object_glob_ignoreCase", `fs.grep("pkg/*.go", { glob: "Alpha", ignoreCase: true })`, `fs.grep(regex, globOrOpts?, optsOrMaxHits?)`},
+		{"grepFn_pkg_star", `fs.grepFn("pkg/*.go", "Alpha")`, `fs.grepFn(regex, globOrOpts?, optsOrMaxFns?)`},
+		{"grepFn_leading_star", `fs.grepFn("*.go", "Alpha")`, `fs.grepFn(regex, globOrOpts?, optsOrMaxFns?)`},
+		{"grepFn_double_star", `fs.grepFn("pkg/**/*.go", "Alpha")`, `fs.grepFn(regex, globOrOpts?, optsOrMaxFns?)`},
+		{"grepFn_object_glob", `fs.grepFn("*.go", { glob: "Alpha" })`, `fs.grepFn(regex, globOrOpts?, optsOrMaxFns?)`},
+		{"findSymbol_pkg_star", `fs.findSymbol("pkg/*.go", "Alpha")`, `fs.findSymbol(name, globOrOpts?, opts?)`},
+		{"findSymbol_leading_star", `fs.findSymbol("*.go", "Alpha")`, `fs.findSymbol(name, globOrOpts?, opts?)`},
+		{"findSymbol_double_star", `fs.findSymbol("pkg/**/*.go", "Alpha")`, `fs.findSymbol(name, globOrOpts?, opts?)`},
+		{"findSymbol_object_glob", `fs.findSymbol("pkg/*.go", { glob: "Alpha" })`, `fs.findSymbol(name, globOrOpts?, opts?)`},
+		{"callers_pkg_star", `fs.callers("pkg/*.go", "Beta")`, `fs.callers(symbol, globOrOpts?, opts?)`},
+		{"callers_leading_star", `fs.callers("*.go", "Beta")`, `fs.callers(symbol, globOrOpts?, opts?)`},
+		{"callers_double_star", `fs.callers("pkg/**/*.go", "Beta")`, `fs.callers(symbol, globOrOpts?, opts?)`},
+		{"callers_object_glob", `fs.callers("pkg/*.go", { glob: "Beta" })`, `fs.callers(symbol, globOrOpts?, opts?)`},
+	}
+	for _, tc := range swappedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := runCodeExec(ExecRequest{Cwd: ws, ReadOnly: true, Code: tc.code})
+			if res.Error == "" {
+				t.Fatalf("%s: expected TypeError, got nil error (result=%#v)", tc.code, res.Result)
+			}
+			if !strings.Contains(res.Error, "TypeError") ||
+				!strings.Contains(res.Error, "arguments look swapped") ||
+				!strings.Contains(res.Error, tc.wantSig) {
+				t.Fatalf("%s: expected swapped-args TypeError with sig %q, got %q", tc.code, tc.wantSig, res.Error)
+			}
+		})
+	}
+
+	t.Run("non_swapped_zero_hit_controls", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: true,
+			Code: `
+				return {
+					grepRegExpGlob: fs.grep(/pkg\/*.go/, "Alpha").length,
+					grepRegExpLiteral: fs.grep(/a.go/, "Alpha").length,
+					grepFnRegExpGlob: fs.grepFn(/pkg\/*.go/, "Alpha").length,
+					grepRegexDotStar: fs.grep("pkg/.*go", "Alpha").length,
+					grepRegexAnchor: fs.grep("^Alpha$", "NonExistent").length,
+					grepRegexAlt: fs.grep("(Alpha|Beta)", "NonExistent").length,
+					grepRegexPlus: fs.grep("Alpha+", "NonExistent").length,
+					grepValidGlobZeroHit: fs.grep("pkg/*.go", "pkg/*.go").length,
+					grepLiteralZeroHit: fs.grep("a.go", "*.go").length,
+					grepFnZeroHit: fs.grepFn("a.go", "*.go").length,
+					grepMissingGlob: fs.grep("pkg/*.rs", "Alpha").length,
+					findSymbolZeroHit: fs.findSymbol("NoSuch", "pkg/*.go").length,
+					callersZeroHit: fs.callers("NoSuch", "pkg/*.go").length,
+				};
+			`,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error for non-swapped controls: %s", res.Error)
+		}
+		m := res.Result.(map[string]any)
+		for k, v := range m {
+			if got, ok := v.(int64); !ok || got != 0 {
+				t.Errorf("%s = %#v, want 0", k, v)
+			}
+		}
+	})
+
+	t.Run("genuine_invalid_regex_controls", func(t *testing.T) {
+		invalidCases := []string{
+			`fs.grep("*.go")`,
+			`fs.grep("*.go", "pkg/*.go")`,
+			`fs.grep("*.rs", "Alpha")`,
+			`fs.grep("[invalid", "Alpha")`,
+			`fs.grepFn("*.go")`,
+			`fs.grepFn("*.go", "pkg/*.go")`,
+			`fs.grepFn("[invalid", "Alpha")`,
+		}
+		for _, code := range invalidCases {
+			res := runCodeExec(ExecRequest{Cwd: ws, ReadOnly: true, Code: code})
+			if res.Error == "" {
+				t.Fatalf("%s: expected invalid regex error, got nil error", code)
+			}
+			if !strings.Contains(res.Error, "invalid regex") {
+				t.Fatalf("%s: expected invalid regex error, got %q", code, res.Error)
+			}
+			if strings.Contains(res.Error, "arguments look swapped") {
+				t.Fatalf("%s: unexpectedly reported swapped arguments: %q", code, res.Error)
+			}
+		}
+	})
+}
+
 func fmtSprint(v any) string {
 	switch s := v.(type) {
 	case []any:
