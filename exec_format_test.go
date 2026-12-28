@@ -1674,17 +1674,17 @@ func TestCompactInlineObjectPreservesAllKeysAndCachesFullJSON(t *testing.T) {
 	exactHits := make([]map[string]any, 0, 70)
 	for i := range 70 {
 		exactHits = append(exactHits, map[string]any{
-			"file": fmt.Sprintf("internal/account/file_%02d.go", i%21),
-			"line": i*10 + 1,
-			"text": fmt.Sprintf("func (t *DailyPerformanceTracker) Method%02d(ctx context.Context) error {", i),
+			"path":    fmt.Sprintf("internal/account/file_%02d.go", i%21),
+			"row":     i*10 + 1,
+			"snippet": fmt.Sprintf("func (t *DailyPerformanceTracker) Method%02d(ctx context.Context) error {", i),
 		})
 	}
 	subOnlyHits := make([]map[string]any, 0, 75)
 	for i := range 75 {
 		subOnlyHits = append(subOnlyHits, map[string]any{
-			"file": fmt.Sprintf("internal/account/test_%02d_test.go", i%15),
-			"line": i*12 + 5,
-			"text": `tracker := NewDailyPerformanceTracker("Paper", dir, nil, "")`,
+			"path":    fmt.Sprintf("internal/account/test_%02d_test.go", i%15),
+			"row":     i*12 + 5,
+			"snippet": `tracker := NewDailyPerformanceTracker("Paper", dir, nil, "")`,
 		})
 	}
 	exactFiles := make([]string, 0, 21)
@@ -2470,13 +2470,13 @@ func TestExecFormatOversizedSearchSliceCompactionAndCaching(t *testing.T) {
 func TestExecFormatOversizedSingleKeyMapCompaction(t *testing.T) {
 	dir := t.TempDir()
 
-	// Case 1: Single-key map wrapping a large slice.
+	// Case 1: Single-key map wrapping a large generic (non-search) slice.
 	hits := make([]map[string]any, 0, 200)
 	for i := range 200 {
 		hits = append(hits, map[string]any{
-			"file": fmt.Sprintf("pkg/file_%02d.go", i%20),
-			"line": i + 1,
-			"text": fmt.Sprintf("callSite(%03d, \"payload_string_for_compaction\")", i),
+			"path":    fmt.Sprintf("pkg/file_%02d.go", i%20),
+			"row":     i + 1,
+			"snippet": fmt.Sprintf("callSite(%03d, \"payload_string_for_compaction\")", i),
 		})
 	}
 	resSliceMap := ExecResult{
@@ -3041,3 +3041,306 @@ func TestExecFormatReviewRegressions(t *testing.T) {
 		t.Fatalf("expected negative skippedLargeFiles preserved, got %q", gm.String())
 	}
 }
+
+func TestExecFormatMultilineMapNestedSlicesPlainTextAndTokenSavings(t *testing.T) {
+	repoDir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name           string
+		code           string
+		wantHeaders    []string
+		minByteSavings float64
+	}{
+		{
+			name: "syms_and_hits",
+			code: `({ syms: fs.symbols("exec_format.go"), hits: fs.grep("strings\\.Builder", "exec_format*.go", { maxHits: 30 }) })`,
+			wantHeaders: []string{
+				"=== hits ===\n",
+				"=== syms ===\n",
+			},
+			minByteSavings: 0.24,
+		},
+		{
+			name: "readLines_hits_syms",
+			code: `({ readLines: fs.readLines("exec_format.go", 795, 835), hits: fs.grep("extractSearchSlice", "exec_format*.go", { maxHits: 20 }), syms: fs.symbols("exec_format.go").slice(0, 12) })`,
+			wantHeaders: []string{
+				"=== hits ===\n",
+				"=== readLines ===\n",
+				"=== syms ===\n",
+			},
+			minByteSavings: 0.24,
+		},
+		{
+			name: "defs_callers_hits",
+			code: `({ defs: fs.findSymbol("renderInlineResult", "exec_format*.go"), callers: fs.callers("marshalCompactNoEscape", "exec_format*.go"), hits: fs.grep("compactMultilineMapForBudget", "exec_format*.go") })`,
+			wantHeaders: []string{
+				"=== callers ===\n",
+				"=== defs ===\n",
+				"=== hits ===\n",
+			},
+			minByteSavings: 0.24,
+		},
+		{
+			name: "readMany_and_symbols",
+			code: `({ readMany: fs.readMany(["exec_format.go", "sandbox_output.go"], { startLine: 1, endLine: 25 }), symbols: fs.symbols("exec_format.go").slice(0, 15) })`,
+			wantHeaders: []string{
+				"=== readMany ===\n",
+				"=== symbols ===\n",
+			},
+			minByteSavings: 0.24,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := runCodeExec(ExecRequest{ReadOnly: true, Cwd: repoDir, Code: tc.code})
+			if res.Error != "" {
+				t.Fatalf("code_read failed: %s", res.Error)
+			}
+			plain := renderInlineResult(res.Result)
+			plainSpans, spans := renderInlineResultWithSpans(res.Result, defaultMaxOutByte)
+			if plain != plainSpans {
+				t.Fatalf("renderInlineResult and renderInlineResultWithSpans diverged")
+			}
+			if spans != nil {
+				t.Fatalf("expected nil JSON spans for plain-text multiline map, got %d spans", len(spans))
+			}
+			for _, hdr := range tc.wantHeaders {
+				if !strings.Contains(plain, hdr) {
+					t.Fatalf("expected section header %q in plain output:\n%s", hdr, plain[:min(400, len(plain))])
+				}
+			}
+			rawJSON := marshalCompactNoEscape(res.Result)
+			savings := float64(len(rawJSON)-len(plain)) / float64(len(rawJSON))
+			t.Logf("%s: plain=%dB json=%dB savings=%.1f%%", tc.name, len(plain), len(rawJSON), savings*100)
+			if savings < tc.minByteSavings {
+				t.Fatalf("%s: expected >= %.0f%% byte savings, got %.1f%% (plain=%d, json=%d)",
+					tc.name, tc.minByteSavings*100, savings*100, len(plain), len(rawJSON))
+			}
+		})
+	}
+
+	// Mixed map with scalars, short strings, unrecognized objects, and nested slices.
+	mixed := map[string]any{
+		"count": 42,
+		"note":  "short note",
+		"meta":  map[string]any{"ok": true, "mode": "fast"},
+		"hits": []grepHit{
+			{File: "a.go", Line: 10, Text: "func Alpha(ctx context.Context) error {"},
+			{File: "a.go", Line: 20, Text: "func Beta(ctx context.Context) error {"},
+			{File: "b.go", Line: 30, Text: "func Gamma(ctx context.Context) error {"},
+		},
+	}
+	mixedOut := renderInlineResult(mixed)
+	for _, want := range []string{
+		"count: 42",
+		`meta: {"mode":"fast","ok":true}`,
+		`note: "short note"`,
+		"=== hits ===\na.go:\n10: func Alpha(ctx context.Context) error {\n20: func Beta(ctx context.Context) error {\nb.go:\n30: func Gamma(ctx context.Context) error {",
+	} {
+		if !strings.Contains(mixedOut, want) {
+			t.Fatalf("expected %q in mixed map output:\n%s", want, mixedOut)
+		}
+	}
+
+	// Oversized JSON batched map {symsA, symsB, hits} fits untruncated within defaultMaxOutByte in plain text.
+	resFit := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      repoDir,
+		Code:     `({ symsA: fs.symbols("exec_format.go"), symsB: fs.symbols("exec_format_compact.go").slice(0, 45), hits: fs.grep("strings\\.Builder", "exec_format*.go", { maxHits: 35 }) })`,
+	})
+	if resFit.Error != "" {
+		t.Fatalf("oversized-json fit query failed: %s", resFit.Error)
+	}
+	rawJSONFit := marshalCompactNoEscape(resFit.Result)
+	plainFit := renderInlineResult(resFit.Result)
+	if len(rawJSONFit) <= defaultMaxOutByte {
+		t.Fatalf("expected raw JSON > %dB to validate untruncated plain-text fit, got %dB", defaultMaxOutByte, len(rawJSONFit))
+	}
+	if len(plainFit) >= defaultMaxOutByte-100 {
+		t.Fatalf("expected plain-text fit < %dB, got %dB", defaultMaxOutByte-100, len(plainFit))
+	}
+	resFit.maxOut = defaultMaxOutByte
+	resFit.resolvedCwd = repoDir
+	cacheTruncatedInlineResult(&resFit, "sess-fit-plain", repoDir)
+	if resFit.resultOutputId != "" {
+		t.Fatalf("expected plain-text batched map (%dB vs %dB JSON) to fit untruncated without caching, got outputId=%q",
+			len(plainFit), len(rawJSONFit), resFit.resultOutputId)
+	}
+	formattedFit := formatExecResult(resFit)
+	if len(formattedFit) > defaultMaxOutByte {
+		t.Fatalf("expected untruncated formatted output <= %dB, got %dB", defaultMaxOutByte, len(formattedFit))
+	}
+	if strings.Contains(formattedFit, "[result truncated:") {
+		t.Fatalf("unexpected truncation footer for fitting plain-text map:\n%s", formattedFit[max(0, len(formattedFit)-200):])
+	}
+}
+
+func TestExecFormatMultilineMapNestedSlicesGuardrailsAndFallbacks(t *testing.T) {
+	makeLargeHits := func(extraKey string, lineVal any) []map[string]any {
+		out := make([]map[string]any, 0, 6)
+		for i := range 6 {
+			m := map[string]any{
+				"file": "pkg/handler.go",
+				"line": lineVal,
+				"text": fmt.Sprintf("res := handleRequest(ctx, req_%02d)", i),
+			}
+			if extraKey != "" {
+				m[extraKey] = "preserve-me"
+			}
+			out = append(out, m)
+		}
+		return out
+	}
+
+	cases := []struct {
+		name string
+		val  map[string]any
+	}{
+		{
+			name: "tiny_search_slice_below_threshold",
+			val: map[string]any{
+				"hits": []grepHit{{File: "a.go", Line: 1, Text: "x := 1"}},
+			},
+		},
+		{
+			name: "extra_unknown_key_in_nested_slice",
+			val: map[string]any{
+				"hits": makeLargeHits("custom", 10),
+			},
+		},
+		{
+			name: "non_integer_line_float_in_nested_slice",
+			val: map[string]any{
+				"hits": makeLargeHits("", 10.5),
+			},
+		},
+		{
+			name: "embedded_newline_in_search_metadata",
+			val: map[string]any{
+				"syms": []map[string]any{
+					{"name": "Foo\nBar", "kind": "func", "line": 1, "endLine": 5, "signature": "func Foo() error"},
+					{"name": "Baz", "kind": "func", "line": 6, "endLine": 12, "signature": "func Baz(ctx context.Context) error"},
+					{"name": "Qux", "kind": "func", "line": 13, "endLine": 20, "signature": "func Qux(ctx context.Context) error"},
+				},
+			},
+		},
+		{
+			name: "deeply_nested_map_out_of_scope",
+			val: map[string]any{
+				"group": map[string]any{
+					"hits": makeLargeHits("", 10),
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if shouldRenderMultilineMap(tc.val) {
+				t.Fatalf("expected %s to stay compact JSON, but shouldRenderMultilineMap returned true", tc.name)
+			}
+			got := renderInlineResult(tc.val)
+			want := marshalCompactNoEscape(tc.val)
+			if got != want {
+				t.Fatalf("%s: expected compact JSON fallback:\ngot:  %s\nwant: %s", tc.name, got, want)
+			}
+			var parsed map[string]any
+			if err := json.Unmarshal([]byte(got), &parsed); err != nil {
+				t.Fatalf("%s: fallback must be valid JSON: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestExecFormatMultilineMapNestedSlicesOversizedCompactionAndCaching(t *testing.T) {
+	dir := t.TempDir()
+
+	hits := make([]grepHit, 0, 120)
+	for i := range 120 {
+		hits = append(hits, grepHit{
+			File: fmt.Sprintf("internal/service/worker_%02d.go", i%10),
+			Line: i*7 + 3,
+			Text: fmt.Sprintf("if err := s.processItem(ctx, item_%03d); err != nil { return err }", i),
+		})
+	}
+	syms := make([]map[string]any, 0, 100)
+	for i := range 100 {
+		syms = append(syms, map[string]any{
+			"name":      fmt.Sprintf("HandleEvent%03d", i),
+			"kind":      "method",
+			"receiver":  "(*Processor)",
+			"line":      i*20 + 1,
+			"endLine":   i*20 + 18,
+			"signature": fmt.Sprintf("func (p *Processor) HandleEvent%03d(ctx context.Context, ev Event) error", i),
+		})
+	}
+	readMany := make([]readManyResult, 0, 12)
+	for i := range 12 {
+		readMany = append(readMany, readManyResult{
+			Path: fmt.Sprintf("pkg/mod_%02d.go", i),
+			Text: strings.Repeat(fmt.Sprintf("\t// module %02d implementation detail line\n", i), 15),
+		})
+	}
+	notes := strings.Repeat("note line explaining architecture decision\n", 40)
+
+	result := map[string]any{
+		"count":    7,
+		"hits":     hits,
+		"notes":    notes,
+		"readMany": readMany,
+		"syms":     syms,
+	}
+
+	renderCalls := 0
+	prevHook := renderInlineResultHook
+	renderInlineResultHook = func() { renderCalls++ }
+	defer func() { renderInlineResultHook = prevHook }()
+
+	res := ExecResult{
+		Result:      result,
+		DurationMs:  9,
+		maxOut:      defaultMaxOutByte,
+		resolvedCwd: dir,
+	}
+	cacheTruncatedInlineResult(&res, "sess-nested-compact", dir)
+	if res.resultOutputId == "" {
+		t.Fatalf("expected oversized nested slice map to cache full plain-text output in resultOutputId")
+	}
+	if res.classifiedMap == nil {
+		t.Fatalf("expected res.classifiedMap to be populated during caching for single-pass compaction")
+	}
+	formatted := formatExecResult(res)
+	if renderCalls != 1 {
+		t.Fatalf("expected single render pass across cache+format, got %d calls", renderCalls)
+	}
+	if len(formatted) > maxOutByteLimit {
+		t.Fatalf("formatted output exceeded %d bytes: got %d", maxOutByteLimit, len(formatted))
+	}
+	for _, want := range []string{
+		"count: 7",
+		"=== hits ===\n",
+		"=== notes ===\n",
+		"=== readMany ===\n",
+		"=== syms ===\n",
+		"... (+",
+		"(all 5 keys preserved)",
+		"outputOffset: 0",
+	} {
+		if !strings.Contains(formatted, want) {
+			t.Fatalf("expected %q in compacted nested slice map output:\n%s", want, formatted)
+		}
+	}
+
+	cached, ok := globalOutputCache.get(res.resultOutputId, "sess-nested-compact", dir)
+	if !ok {
+		t.Fatalf("expected cached full plain-text output for %q", res.resultOutputId)
+	}
+	if want := renderInlineResult(result); cached != want {
+		t.Fatalf("cached full plain-text output mismatch: got len=%d want len=%d", len(cached), len(want))
+	}
+}
+

@@ -800,8 +800,10 @@ func renderInlineResult(v any) string {
 	if s, ok := v.(string); ok {
 		return s
 	}
-	if m, ok := v.(map[string]any); ok && shouldRenderMultilineMap(m) {
-		return renderMultilineMapFull(m)
+	if m, ok := v.(map[string]any); ok {
+		if cm, ok := classifyMultilineMap(m); ok {
+			return renderClassifiedMultilineMapFull(cm)
+		}
 	}
 	if items, ok := extractMultilineSliceItems(v); ok {
 		return renderMultilineSliceFull(items)
@@ -813,22 +815,28 @@ func renderInlineResult(v any) string {
 }
 
 func renderInlineResultWithSpans(v any, budget int) (string, []renderedMapFieldSpan) {
+	s, spans, _ := renderInlineResultWithMeta(v, budget)
+	return s, spans
+}
+
+func renderInlineResultWithMeta(v any, budget int) (string, []renderedMapFieldSpan, *classifiedMultilineMap) {
 	if s, ok := v.(string); ok {
-		return s, nil
+		return s, nil, nil
 	}
 	if m, ok := v.(map[string]any); ok {
-		if shouldRenderMultilineMap(m) {
-			return renderMultilineMapFull(m), nil
+		if cm, ok := classifyMultilineMap(m); ok {
+			return renderClassifiedMultilineMapFull(cm), nil, cm
 		}
-		return marshalCompactMapWithSpans(m, budget)
+		s, spans := marshalCompactMapWithSpans(m, budget)
+		return s, spans, nil
 	}
 	if items, ok := extractMultilineSliceItems(v); ok {
-		return renderMultilineSliceFull(items), nil
+		return renderMultilineSliceFull(items), nil, nil
 	}
 	if ss, ok := extractSearchSlice(v); ok {
-		return renderSearchSliceFull(ss), nil
+		return renderSearchSliceFull(ss), nil, nil
 	}
-	return marshalCompactNoEscape(v), nil
+	return marshalCompactNoEscape(v), nil, nil
 }
 
 func compactPrettyJSONString(s string) (string, bool) {
@@ -877,6 +885,22 @@ func renderInlineResultForBudgetWithSpans(v any, budget int) (string, []rendered
 	return s, spans
 }
 
+func renderInlineResultForBudgetWithMeta(v any, budget int) (string, []renderedMapFieldSpan, *classifiedMultilineMap) {
+	if renderInlineResultHook != nil {
+		renderInlineResultHook()
+	}
+	s, spans, cm := renderInlineResultWithMeta(v, budget)
+	if len(s) <= budget {
+		return s, spans, cm
+	}
+	if cm == nil {
+		if compacted, ok := compactPrettyJSONString(s); ok {
+			return compacted, nil, nil
+		}
+	}
+	return s, spans, cm
+}
+
 func inlineResultAvailableBytes(res ExecResult, stdoutBlockLen, tailReserved, envelopeRemain int) int {
 	maxInline := res.maxOut
 	if maxInline <= 0 {
@@ -893,9 +917,10 @@ func cacheTruncatedInlineResultWithBudgets(res *ExecResult, sessionID, root stri
 	avail := inlineResultAvailableBytes(*res, stdoutBlockLen, tailReserved, envelopeRemain)
 	valBudget := max(avail-inlinePrefixSuffixLen, 0)
 
-	rendered, spans := renderInlineResultForBudgetWithSpans(res.Result, valBudget)
+	rendered, spans, cm := renderInlineResultForBudgetWithMeta(res.Result, valBudget)
 	res.renderedResult = rendered
 	res.renderedMapFields = spans
+	res.classifiedMap = cm
 	res.hasRenderedResult = true
 	if len(rendered) <= valBudget {
 		return
@@ -1001,11 +1026,13 @@ func writeExecInlineResultBudgeted(b *strings.Builder, res ExecResult, stdoutBlo
 	}
 	var rendered string
 	var mapSpans []renderedMapFieldSpan
+	var classifiedMap *classifiedMultilineMap
 	if res.hasRenderedResult {
 		rendered = res.renderedResult
 		mapSpans = res.renderedMapFields
+		classifiedMap = res.classifiedMap
 	} else {
-		rendered, mapSpans = renderInlineResultForBudgetWithSpans(res.Result, max(valBudget, 0))
+		rendered, mapSpans, classifiedMap = renderInlineResultForBudgetWithMeta(res.Result, max(valBudget, 0))
 	}
 	if len(rendered) <= valBudget {
 		if b.Len() == 0 {
@@ -1026,8 +1053,8 @@ func writeExecInlineResultBudgeted(b *strings.Builder, res ExecResult, stdoutBlo
 		compactBudget := avail - inlinePrefixSuffixLen - compactFooterLen
 		var compacted string
 		var okCompact bool
-		if shouldRenderMultilineMap(m) {
-			compacted, okCompact = compactMultilineMapForBudget(m, compactBudget)
+		if classifiedMap != nil {
+			compacted, okCompact = compactClassifiedMultilineMapForBudget(classifiedMap, compactBudget)
 		} else {
 			compacted, okCompact = compactInlineObjectForBudgetWithSpans(m, compactBudget, rendered, mapSpans)
 		}

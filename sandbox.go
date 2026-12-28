@@ -98,6 +98,7 @@ type ExecResult struct {
 	errorOutputId     string
 	renderedResult    string
 	renderedMapFields []renderedMapFieldSpan
+	classifiedMap     *classifiedMultilineMap
 	hasRenderedResult bool
 }
 
