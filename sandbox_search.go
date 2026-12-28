@@ -144,28 +144,17 @@ var (
 )
 
 func readSearchGlobProp(vm *goja.Runtime, o jsOpts, sig string) (string, bool) {
-	var (
-		key string
-		v   goja.Value
-		ok  bool
-	)
-	for _, candidate := range []string{"glob", "pattern", "dir", "path"} {
-		if v, ok = o.get(candidate); ok {
-			key = candidate
-			break
+	s, ok := optJSOptsAlias(o, func(key string, v goja.Value) string {
+		if _, isArr := isJSArray(v); isArr {
+			panic(vm.NewTypeError(fmt.Sprintf(`%s: %s option must be a glob string, not an array (use brace syntax like "{*.go,*.ts}")`, sig, key)))
 		}
-	}
-	if !ok {
-		return "", false
-	}
-	if _, isArr := isJSArray(v); isArr {
-		panic(vm.NewTypeError(fmt.Sprintf(`%s: %s option must be a glob string, not an array (use brace syntax like "{*.go,*.ts}")`, sig, key)))
-	}
-	s, ok := asJSString(v)
-	if !ok {
-		panic(vm.NewTypeError(fmt.Sprintf("%s: %s option must be a string", sig, key)))
-	}
-	if s == "" {
+		str, ok := asJSString(v)
+		if !ok {
+			panic(vm.NewTypeError(fmt.Sprintf("%s: %s option must be a string", sig, key)))
+		}
+		return str
+	}, "glob", "pattern", "dir", "path")
+	if !ok || s == "" {
 		return "", false
 	}
 	return s, true
@@ -178,11 +167,8 @@ func applySearchOptsObject(vm *goja.Runtime, ctx context.Context, obj *goja.Obje
 		res.globPat = s
 		res.hasGlobArg = true
 	}
-	for _, k := range spec.maxKeys {
-		if n, ok := o.optPosInt(vm, k, sig); ok {
-			res.maxCount = n
-			break
-		}
+	if n, ok := o.optPosIntAlias(vm, sig, spec.maxKeys...); ok {
+		res.maxCount = n
 	}
 	if n, ok := o.optPosInt(vm, "maxLines", sig); ok {
 		res.maxLines = n
@@ -190,9 +176,7 @@ func applySearchOptsObject(vm *goja.Runtime, ctx context.Context, obj *goja.Obje
 	if b, ok := o.optBool(vm, "includeText", sig); ok {
 		res.includeText = b
 	}
-	if b, ok := o.optBool(vm, "ignoreCase", sig); ok {
-		res.ignoreCase = b
-	} else if b, ok := o.optBool(vm, "caseInsensitive", sig); ok {
+	if b, ok := o.optBoolAlias(vm, sig, "ignoreCase", "caseInsensitive"); ok {
 		res.ignoreCase = b
 	}
 	if fl, ok := o.optString(vm, "flags", sig); ok {

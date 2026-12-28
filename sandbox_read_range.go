@@ -179,17 +179,11 @@ func readFileRange(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall, sig st
 			}
 			o := jsOpts{optsObj}
 			o.rejectUnknown(vm, sig, "startLine", "start", "endLine", "end")
-			if v, ok := o.optIntStrict(vm, "startLine", sig); ok {
-				startLine = v
-				hasStart = true
-			} else if v, ok := o.optIntStrict(vm, "start", sig); ok {
+			if v, ok := o.optIntStrictAlias(vm, sig, "startLine", "start"); ok {
 				startLine = v
 				hasStart = true
 			}
-			if v, ok := o.optIntStrict(vm, "endLine", sig); ok {
-				endLine = v
-				hasEnd = true
-			} else if v, ok := o.optIntStrict(vm, "end", sig); ok {
+			if v, ok := o.optIntStrictAlias(vm, sig, "endLine", "end"); ok {
 				endLine = v
 				hasEnd = true
 			}

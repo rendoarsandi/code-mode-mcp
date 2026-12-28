@@ -30,9 +30,7 @@ var gitDescriptor = newHostAPIDescriptor(
 				if b, ok := o.optBool(vm, "stat", "git.diff(statOrOpts?)"); ok {
 					statOnly = b
 				}
-				if b, ok := o.optBool(vm, "staged", "git.diff(statOrOpts?)"); ok {
-					staged = b
-				} else if b, ok := o.optBool(vm, "cached", "git.diff(statOrOpts?)"); ok {
+				if b, ok := o.optBoolAlias(vm, "git.diff(statOrOpts?)", "staged", "cached"); ok {
 					staged = b
 				}
 				if v, ok := o.optPosInt(vm, "maxLines", "git.diff(statOrOpts?)"); ok {
@@ -84,12 +82,8 @@ func gitLog(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		if obj, ok := isJSPlainObject(arg0); ok {
 			o := jsOpts{obj}
 			o.rejectUnknown(vm, "git.log(optsOrN?)", "n", "maxCount", "limit", "count", "max", "stat", "patch", "oneline", "rev", "ref", "grep", "author", "since", "maxLines", "path", "paths")
-			nSet := false
-			for _, key := range []string{"n", "maxCount", "limit", "count", "max"} {
-				if v, ok := o.optPosInt(vm, key, "git.log(optsOrN?)"); ok && !nSet {
-					n = v
-					nSet = true
-				}
+			if v, ok := o.optPosIntAlias(vm, "git.log(optsOrN?)", "n", "maxCount", "limit", "count", "max"); ok {
+				n = v
 			}
 			if b, ok := o.optBool(vm, "stat", "git.log(optsOrN?)"); ok {
 				stat = b
@@ -101,9 +95,7 @@ func gitLog(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 				onelineSet = true
 				oneline = b
 			}
-			if s, ok := o.optString(vm, "rev", "git.log(optsOrN?)"); ok {
-				rev = strings.TrimSpace(s)
-			} else if s, ok := o.optString(vm, "ref", "git.log(optsOrN?)"); ok {
+			if s, ok := o.optStringAlias(vm, "git.log(optsOrN?)", "rev", "ref"); ok {
 				rev = strings.TrimSpace(s)
 			}
 			if s, ok := o.optString(vm, "grep", "git.log(optsOrN?)"); ok {
@@ -196,11 +188,7 @@ func gitShow(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	if optsObj != nil {
 		o := jsOpts{optsObj}
 		o.rejectUnknown(vm, sig, "rev", "ref", "stat", "patch", "maxLines", "path", "paths")
-		if s, ok := o.optString(vm, "rev", sig); ok {
-			if r := strings.TrimSpace(s); r != "" {
-				rev = r
-			}
-		} else if s, ok := o.optString(vm, "ref", sig); ok {
+		if s, ok := o.optStringAlias(vm, sig, "rev", "ref"); ok {
 			if r := strings.TrimSpace(s); r != "" {
 				rev = r
 			}

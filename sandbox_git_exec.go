@@ -268,13 +268,8 @@ func validateGitRef(ref, fnName string) error {
 }
 
 func extractGitPathsOpt(vm *goja.Runtime, ctx context.Context, o jsOpts, fnName string) []string {
-	if paths, ok := o.optStringSlice(vm, ctx, "path", fnName); ok {
-		return paths
-	}
-	if paths, ok := o.optStringSlice(vm, ctx, "paths", fnName); ok {
-		return paths
-	}
-	return nil
+	paths, _ := o.optStringSliceAlias(vm, ctx, fnName, "path", "paths")
+	return paths
 }
 
 func runGitWithPaths(vm *goja.Runtime, sb *sandbox, args []string, paths []string, maxLines int) goja.Value {

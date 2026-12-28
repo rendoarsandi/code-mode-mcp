@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -1297,6 +1298,314 @@ func TestHostOptionAliasesAndZipReadArity(t *testing.T) {
 		m := resValid.Result.(map[string]any)
 		if m["nullFourth"] != "one\ntwo" || m["undefFourth"] != "two\nthree" || m["positional"] != "one\ntwo" || m["nullStartEnd"] != "one\ntwo" {
 			t.Fatalf("unexpected zip.read results: %#v", m)
+		}
+	})
+}
+
+func TestMultiAliasSiblingValidationAndPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteFile(t, filepath.Join(dir, "a.txt"), "Alpha\nalpha\nBeta\nGamma\n")
+	mustWriteFile(t, filepath.Join(dir, "b.txt"), "Alpha two\nBeta two\n")
+
+	zf, err := os.Create(filepath.Join(dir, "sample.zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(zf)
+	for name, body := range map[string]string{
+		"a.txt": "Alpha\nalpha\nBeta\n",
+		"b.txt": "Gamma\nDelta\n",
+	} {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.Write([]byte(body))
+	}
+	_ = zw.Close()
+	_ = zf.Close()
+
+	// 1. Read-only fs, batch, and zip APIs reject malformed secondary aliases even when canonical primary is valid.
+	t.Run("fs_batch_zip_malformed_sibling_aliases", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			code    string
+			wantKey string
+		}{
+			{"fs.grep_maxHits_bad_limit", `fs.grep("Alpha", { maxHits: 5, limit: "bad" })`, "limit"},
+			{"fs.grep_glob_bad_dir", `fs.grep("Alpha", { glob: "*.txt", dir: 123 })`, "dir"},
+			{"fs.grep_ignoreCase_bad_caseInsensitive", `fs.grep("Alpha", { ignoreCase: true, caseInsensitive: "no" })`, "caseInsensitive"},
+			{"fs.glob_maxFiles_bad_limit", `fs.glob("**/*", { maxFiles: 5, limit: "bad" })`, "limit"},
+			{"fs.glob_maxDepth_bad_depth", `fs.glob("**/*", { maxDepth: 2, depth: 0 })`, "depth"},
+			{"fs.list_maxFiles_bad_max", `fs.list(".", { maxFiles: 5, max: "bad" })`, "max"},
+			{"fs.list_maxDepth_bad_depth", `fs.list(".", { maxDepth: 2, depth: "bad" })`, "depth"},
+			{"fs.read_startLine_bad_start", `fs.read("a.txt", { startLine: 1, start: "bad" })`, "start"},
+			{"fs.read_endLine_bad_end", `fs.read("a.txt", { endLine: 2, end: "bad" })`, "end"},
+			{"fs.readLines_startLine_bad_start", `fs.readLines("a.txt", { startLine: 1, start: "bad" })`, "start"},
+			{"fs.readLines_endLine_bad_end", `fs.readLines("a.txt", { endLine: 2, end: "bad" })`, "end"},
+			{"fs.readMany_top_startLine_bad_start", `fs.readMany(["a.txt"], { startLine: 1, start: "bad" })`, "start"},
+			{"fs.readMany_top_endLine_bad_end", `fs.readMany(["a.txt"], { endLine: 2, end: "bad" })`, "end"},
+			{"fs.readMany_top_maxBytesPerFile_bad_maxBytes", `fs.readMany(["a.txt"], { maxBytesPerFile: 100, maxBytes: "bad" })`, "maxBytes"},
+			{"fs.readMany_item_startLine_bad_start", `fs.readMany([{ path: "a.txt", startLine: 1, start: "bad" }])`, "start"},
+			{"fs.readMany_item_endLine_bad_end", `fs.readMany([{ path: "a.txt", endLine: 2, end: "bad" }])`, "end"},
+			{"fs.grepMany_top_maxHits_bad_limit", `fs.grepMany(["Alpha"], { maxHitsPerPattern: 5, limit: "bad" })`, "limit"},
+			{"fs.grepMany_top_glob_bad_dir", `fs.grepMany(["Alpha"], { glob: "*.txt", dir: 123 })`, "dir"},
+			{"fs.grepMany_top_ignoreCase_bad_caseInsensitive", `fs.grepMany(["Alpha"], { ignoreCase: true, caseInsensitive: "bad" })`, "caseInsensitive"},
+			{"fs.grepMany_item_ignoreCase_bad_caseInsensitive", `fs.grepMany([{ pattern: "Alpha", ignoreCase: true, caseInsensitive: "bad" }])`, "caseInsensitive"},
+			{"fs.grepMany_item_glob_bad_dir", `fs.grepMany([{ pattern: "Alpha", glob: "*.txt", dir: 123 }])`, "dir"},
+			{"fs.grepMany_item_maxHits_bad_limit", `fs.grepMany([{ pattern: "Alpha", maxHits: 5, limit: "bad" }])`, "limit"},
+			{"zip.list_maxEntries_bad_limit", `zip.list("sample.zip", { maxEntries: 5, limit: "bad" })`, "limit"},
+			{"zip.list_glob_bad_pattern", `zip.list("sample.zip", { glob: "*.txt", pattern: 123 })`, "pattern"},
+			{"zip.grep_maxHits_bad_limit", `zip.grep("sample.zip", "Alpha", { maxHits: 5, limit: "bad" })`, "limit"},
+			{"zip.grep_ignoreCase_bad_caseInsensitive", `zip.grep("sample.zip", "Alpha", { ignoreCase: true, caseInsensitive: "bad" })`, "caseInsensitive"},
+			{"zip.read_startLine_bad_start", `zip.read("sample.zip", "a.txt", { startLine: 1, start: "bad" })`, "start"},
+			{"zip.read_endLine_bad_end", `zip.read("sample.zip", "a.txt", { endLine: 2, end: "bad" })`, "end"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				r := runCodeExec(ExecRequest{Cwd: dir, ReadOnly: true, Code: tc.code})
+				if !strings.Contains(r.Error, "TypeError") || !strings.Contains(r.Error, tc.wantKey) {
+					t.Fatalf("%s expected TypeError mentioning %q, got: %q", tc.code, tc.wantKey, r.Error)
+				}
+			})
+		}
+
+		// Valid dual aliases succeed and preserve canonical precedence.
+		resValid := runCodeExec(ExecRequest{
+			Cwd:      dir,
+			ReadOnly: true,
+			Code: `({
+				grepOne: fs.grep("Alpha", { maxHits: 1, limit: 5 }).length,
+				grepCaseSensitive: fs.grep("Alpha", { glob: "a.txt", dir: "b.txt", ignoreCase: false, caseInsensitive: true }).length,
+				globOne: fs.glob("*.txt", { maxFiles: 1, limit: 5 }).length,
+				listOne: fs.list(".", { maxFiles: 1, max: 5 }).length,
+				readRange: fs.read("a.txt", { startLine: 2, start: 1, endLine: 2, end: 4 }),
+				readManyItem: fs.readMany([{ path: "a.txt", startLine: 3, start: 1, endLine: 3, end: 4 }], { startLine: 1, start: 2, maxBytesPerFile: 1024, maxBytes: 10 })[0].text,
+				grepManyItem: fs.grepMany([{ pattern: "Alpha", glob: "a.txt", dir: "b.txt", ignoreCase: false, caseInsensitive: true, maxHits: 1, limit: 5 }])[0].count,
+				zipListOne: zip.list("sample.zip", { maxEntries: 1, limit: 5 }).length,
+				zipGrepCase: zip.grep("sample.zip", "Alpha", { ignoreCase: false, caseInsensitive: true, maxHits: 1, limit: 5 }).length,
+				zipReadRange: zip.read("sample.zip", "a.txt", { startLine: 2, start: 1, endLine: 2, end: 3 }),
+			})`,
+		})
+		if resValid.Error != "" {
+			t.Fatalf("valid dual-alias fs/batch/zip calls failed: %s", resValid.Error)
+		}
+		m := resValid.Result.(map[string]any)
+		if m["grepOne"] != int64(1) || m["grepCaseSensitive"] != int64(1) || m["globOne"] != int64(1) || m["listOne"] != int64(1) {
+			t.Fatalf("unexpected canonical precedence counts: %#v", m)
+		}
+		if m["readRange"] != "alpha" || m["readManyItem"] != "Beta" || m["grepManyItem"] != int64(1) {
+			t.Fatalf("unexpected canonical precedence read/grepMany results: %#v", m)
+		}
+		if m["zipListOne"] != int64(1) || m["zipGrepCase"] != int64(1) || m["zipReadRange"] != "alpha" {
+			t.Fatalf("unexpected canonical precedence zip results: %#v", m)
+		}
+	})
+
+	// 2. fs.edit and fs.replaceAll reject malformed sibling aliases in opts and spec objects.
+	t.Run("fs_edit_and_replaceAll_malformed_sibling_aliases", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			code    string
+			wantSub string
+		}{
+			{"fs.edit_replaceAll_bad_all", `fs.edit("a.txt", "Alpha", "One", { replaceAll: true, all: "bad" })`, "all"},
+			{"fs.replaceAll_replaceAll_bad_all", `fs.replaceAll("a.txt", "Alpha", "One", { replaceAll: true, all: "bad" })`, "all"},
+			{"fs.edit_spec_target_bad_old_regexp", `fs.edit("a.txt", { target: "Alpha", old: /bad/, replacement: "One" })`, fsEditRegExpHint},
+			{"fs.edit_spec_target_bad_old_empty", `fs.edit("a.txt", { target: "Alpha", old: "", replacement: "One" })`, "target cannot be empty"},
+			{"fs.edit_spec_target_bad_find_object", `fs.edit("a.txt", { target: "Alpha", find: { x: 1 }, replacement: "One" })`, "must be a string, not an object"},
+			{"fs.edit_spec_replacement_bad_new_object", `fs.edit("a.txt", { target: "Alpha", replacement: "One", new: { x: 1 } })`, "JSON.stringify(...)"},
+			{"fs.edit_spec_replacement_bad_replace_array", `fs.edit("a.txt", { target: "Alpha", replacement: "One", replace: ["x"] })`, `.join("\n")`},
+			{"fs.replaceAll_spec_target_bad_old", `fs.replaceAll("a.txt", { target: "Alpha", old: /bad/, replacement: "One" })`, fsEditRegExpHint},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				r := runCodeExec(ExecRequest{Cwd: dir, DryRun: true, Code: tc.code})
+				if !strings.Contains(r.Error, "TypeError") || !strings.Contains(r.Error, tc.wantSub) {
+					t.Fatalf("%s expected TypeError containing %q, got: %q", tc.code, tc.wantSub, r.Error)
+				}
+			})
+		}
+
+		resValid := runCodeExec(ExecRequest{
+			Cwd:    dir,
+			DryRun: true,
+			Code: `({
+				specPrecedence: fs.edit("a.txt", { target: "Alpha", old: "Beta", replacement: "ONE", new: "TWO", replaceAll: false, all: true }),
+				after: fs.read("a.txt"),
+			})`,
+		})
+		if resValid.Error != "" {
+			t.Fatalf("valid dual-alias fs.edit failed: %s", resValid.Error)
+		}
+		m := resValid.Result.(map[string]any)
+		after, _ := m["after"].(string)
+		if !strings.HasPrefix(after, "ONE\nalpha\nBeta\n") {
+			t.Fatalf("expected canonical target/replacement precedence, got: %q", after)
+		}
+	})
+
+	// 3. sh.run, sh.parallel, sh.check, and sh.checkAll reject malformed secondary aliases.
+	t.Run("shell_malformed_sibling_aliases", func(t *testing.T) {
+		allowShell := true
+		cases := []struct {
+			name    string
+			code    string
+			wantKey string
+		}{
+			{"sh.run_head_bad_headLines", `sh.run("echo hi", { head: 5, headLines: "bad" })`, "headLines"},
+			{"sh.run_tail_bad_tailLines", `sh.run("echo hi", { tail: 5, tailLines: 0 })`, "tailLines"},
+			{"sh.run_grep_bad_filter", `sh.run("echo hi", { grep: "hi", filter: 123 })`, "filter"},
+			{"sh.parallel_head_bad_headLines", `sh.parallel(["echo hi"], { head: 5, headLines: "bad" })`, "headLines"},
+			{"sh.parallel_grep_bad_filter", `sh.parallel(["echo hi"], { grep: "hi", filter: 123 })`, "filter"},
+			{"sh.check_filter_bad_grep", `sh.check("echo hi", { filter: "hi", grep: 123 })`, "grep"},
+			{"sh.check_maxMatches_bad_limit", `sh.check("echo hi", { maxMatches: 5, limit: "bad" })`, "limit"},
+			{"sh.check_tailLines_bad_tail", `sh.check("echo hi", { tailLines: 5, tail: -1 })`, "tail"},
+			{"sh.check_contextLines_bad_context", `sh.check("echo hi", { contextLines: 2, context: "bad" })`, "context"},
+			{"sh.checkAll_maxMatches_bad_limit", `sh.checkAll(["echo hi"], { maxMatches: 5, limit: "bad" })`, "limit"},
+			{"sh.checkAll_contextLines_bad_context", `sh.checkAll(["echo hi"], { contextLines: 2, context: "bad" })`, "context"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				r := runCodeExec(ExecRequest{Cwd: dir, AllowShell: &allowShell, Code: tc.code})
+				if !strings.Contains(r.Error, "TypeError") || !strings.Contains(r.Error, tc.wantKey) {
+					t.Fatalf("%s expected TypeError mentioning %q, got: %q", tc.code, tc.wantKey, r.Error)
+				}
+			})
+		}
+
+		resValid := runCodeExec(ExecRequest{
+			Cwd:        dir,
+			AllowShell: &allowShell,
+			Code: `({
+				runHead: sh.run("printf 'one\\ntwo\\nthree\\n'", { head: 1, headLines: 3, grep: "one|two", filter: "three" }).stdout.trim(),
+				checkRes: sh.check("printf 'ok\\n'", { filter: "ok", grep: "nope", maxMatches: 1, limit: 5, tailLines: 1, tail: 5, contextLines: 0, context: 2 }).ok,
+			})`,
+		})
+		if resValid.Error != "" {
+			t.Fatalf("valid dual-alias shell calls failed: %s", resValid.Error)
+		}
+		m := resValid.Result.(map[string]any)
+		runHead, _ := m["runHead"].(string)
+		if !strings.HasPrefix(runHead, "one\n") || strings.Contains(runHead, "two") || strings.Contains(runHead, "three") || m["checkRes"] != true {
+			t.Fatalf("unexpected shell canonical precedence results: %#v", m)
+		}
+	})
+
+	// 4. git.diff, git.log, and git.show reject malformed sibling aliases including path/paths.
+	t.Run("git_malformed_sibling_aliases", func(t *testing.T) {
+		if _, err := exec.LookPath("git"); err != nil {
+			t.Skip("git binary not available")
+		}
+		repo := t.TempDir()
+		runGit := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", args...)
+			cmd.Dir = repo
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v failed: %v\n%s", args, err, out)
+			}
+		}
+		runGit("init")
+		runGit("config", "user.email", "test@example.com")
+		runGit("config", "user.name", "Test User")
+		mustWriteFile(t, filepath.Join(repo, "a.txt"), "v1\n")
+		runGit("add", "a.txt")
+		runGit("commit", "-m", "FIRST_COMMIT")
+		mustWriteFile(t, filepath.Join(repo, "a.txt"), "v2\n")
+		runGit("add", "a.txt")
+		runGit("commit", "-m", "SECOND_COMMIT")
+
+		cases := []struct {
+			name    string
+			code    string
+			wantKey string
+		}{
+			{"git.diff_staged_bad_cached", `git.diff({ staged: false, cached: "bad" })`, "cached"},
+			{"git.diff_path_bad_paths", `git.diff({ path: "a.txt", paths: 123 })`, "paths"},
+			{"git.log_rev_bad_ref", `git.log({ rev: "HEAD", ref: 123 })`, "ref"},
+			{"git.log_path_bad_paths", `git.log({ path: "a.txt", paths: 123 })`, "paths"},
+			{"git.show_rev_bad_ref", `git.show({ rev: "HEAD", ref: 123 })`, "ref"},
+			{"git.show_path_bad_paths", `git.show({ path: "a.txt", paths: 123 })`, "paths"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				r := runCodeExec(ExecRequest{Cwd: repo, ReadOnly: true, Code: tc.code})
+				if !strings.Contains(r.Error, "TypeError") || !strings.Contains(r.Error, tc.wantKey) {
+					t.Fatalf("%s expected TypeError mentioning %q, got: %q", tc.code, tc.wantKey, r.Error)
+				}
+			})
+		}
+
+		resValid := runCodeExec(ExecRequest{
+			Cwd:      repo,
+			ReadOnly: true,
+			Code: `({
+				logRevWins: git.log({ n: 1, max: 3, rev: "HEAD~1", ref: "HEAD", path: "a.txt", paths: ["a.txt"] }),
+				showRevWins: git.show({ rev: "HEAD~1", ref: "HEAD", stat: true, path: "a.txt", paths: ["a.txt"] }),
+				diffOk: git.diff({ staged: false, cached: true, path: "a.txt", paths: ["a.txt"] }),
+			})`,
+		})
+		if resValid.Error != "" {
+			t.Fatalf("valid dual-alias git calls failed: %s", resValid.Error)
+		}
+		m := resValid.Result.(map[string]any)
+		if s, _ := m["logRevWins"].(string); !strings.Contains(s, "FIRST_COMMIT") || strings.Contains(s, "SECOND_COMMIT") {
+			t.Fatalf("expected canonical rev:HEAD~1 to win over ref:HEAD in git.log, got: %q", s)
+		}
+		if s, _ := m["showRevWins"].(string); !strings.Contains(s, "FIRST_COMMIT") || strings.Contains(s, "SECOND_COMMIT") {
+			t.Fatalf("expected canonical rev:HEAD~1 to win over ref:HEAD in git.show, got: %q", s)
+		}
+	})
+}
+
+func TestStagedEditUnmarshalJSONAliasValidation(t *testing.T) {
+	t.Run("rejects_malformed_and_null_sibling_aliases", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			payload string
+			wantSub string
+		}{
+			{"target_with_bad_old", `{"path":"a.txt","target":"Alpha","old":123,"replacement":"Beta"}`, `"old"`},
+			{"target_with_null_old", `{"path":"a.txt","target":"Alpha","old":null,"replacement":"Beta"}`, `"old"`},
+			{"target_with_bad_find", `{"path":"a.txt","target":"Alpha","find":true,"replacement":"Beta"}`, `"find"`},
+			{"target_with_null_find", `{"path":"a.txt","target":"Alpha","find":null,"replacement":"Beta"}`, `"find"`},
+			{"replacement_with_bad_new", `{"path":"a.txt","target":"Alpha","replacement":"Beta","new":123}`, `"new"`},
+			{"replacement_with_null_new", `{"path":"a.txt","target":"Alpha","replacement":"Beta","new":null}`, `"new"`},
+			{"replacement_with_bad_replace", `{"path":"a.txt","target":"Alpha","replacement":"Beta","replace":[]}`, `"replace"`},
+			{"replacement_with_null_replace", `{"path":"a.txt","target":"Alpha","replacement":"Beta","replace":null}`, `"replace"`},
+			{"replaceAll_with_bad_all", `{"path":"a.txt","target":"Alpha","replacement":"Beta","replaceAll":true,"all":"bad"}`, `"all"`},
+			{"replaceAll_with_null_all", `{"path":"a.txt","target":"Alpha","replacement":"Beta","replaceAll":true,"all":null}`, `"all"`},
+			{"null_replaceAll", `{"path":"a.txt","target":"Alpha","replacement":"Beta","replaceAll":null}`, `"replaceAll"`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var edit StagedEdit
+				err := json.Unmarshal([]byte(tc.payload), &edit)
+				if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+					t.Fatalf("%s expected error mentioning %s, got: %v", tc.name, tc.wantSub, err)
+				}
+			})
+		}
+	})
+
+	t.Run("canonical_precedence_for_valid_dual_aliases", func(t *testing.T) {
+		var edit StagedEdit
+		payload := `{"path":"a.txt","target":"PrimaryT","old":"OldT","find":"FindT","replacement":"PrimaryR","new":"NewR","replace":"RepR","replaceAll":false,"all":true}`
+		if err := json.Unmarshal([]byte(payload), &edit); err != nil {
+			t.Fatalf("unexpected error for valid dual aliases: %v", err)
+		}
+		if edit.Target != "PrimaryT" || edit.Replacement != "PrimaryR" || edit.ReplaceAll != false {
+			t.Fatalf("expected canonical precedence (PrimaryT, PrimaryR, false), got: %+v", edit)
+		}
+
+		var editFallback StagedEdit
+		payloadFallback := `{"path":"a.txt","old":"OldT","find":"FindT","new":"NewR","replace":"RepR","all":true}`
+		if err := json.Unmarshal([]byte(payloadFallback), &editFallback); err != nil {
+			t.Fatalf("unexpected error for valid secondary aliases: %v", err)
+		}
+		if editFallback.Target != "OldT" || editFallback.Replacement != "NewR" || editFallback.ReplaceAll != true {
+			t.Fatalf("expected secondary alias precedence (OldT, NewR, true), got: %+v", editFallback)
 		}
 	})
 }

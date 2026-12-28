@@ -48,23 +48,12 @@ func parseZipReadOpts(vm *goja.Runtime, args []goja.Value, sig string) zipReadOp
 			}
 			o := jsOpts{obj}
 			o.rejectUnknown(vm, sig, "startLine", "start", "endLine", "end", "maxBytes", "encoding")
-			startLineVal, hasStartLine := o.optIntStrict(vm, "startLine", sig)
-			startVal, hasStart := o.optIntStrict(vm, "start", sig)
-			if hasStartLine {
-				opts.startLine = startLineVal
-				opts.hasLineSlice = true
-			} else if hasStart {
-				opts.startLine = startVal
+			if v, ok := o.optIntStrictAlias(vm, sig, "startLine", "start"); ok {
+				opts.startLine = v
 				opts.hasLineSlice = true
 			}
-			endLineVal, hasEndLine := o.optIntStrict(vm, "endLine", sig)
-			endVal, hasEnd := o.optIntStrict(vm, "end", sig)
-			if hasEndLine {
-				opts.endLine = endLineVal
-				opts.hasEnd = true
-				opts.hasLineSlice = true
-			} else if hasEnd {
-				opts.endLine = endVal
+			if v, ok := o.optIntStrictAlias(vm, sig, "endLine", "end"); ok {
+				opts.endLine = v
 				opts.hasEnd = true
 				opts.hasLineSlice = true
 			}

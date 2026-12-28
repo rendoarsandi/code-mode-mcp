@@ -596,23 +596,15 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			if b, ok := o.optBool(vm, "optional", sig); ok {
 				optional = b
 			}
-			if v, ok := o.optPosInt(vm, "startLine", sig); ok {
-				defaultStart = v
-				defaultHasStart = true
-			} else if v, ok := o.optPosInt(vm, "start", sig); ok {
+			if v, ok := o.optPosIntAlias(vm, sig, "startLine", "start"); ok {
 				defaultStart = v
 				defaultHasStart = true
 			}
-			if v, ok := o.optPosInt(vm, "endLine", sig); ok {
-				defaultEnd = v
-				defaultHasEnd = true
-			} else if v, ok := o.optPosInt(vm, "end", sig); ok {
+			if v, ok := o.optPosIntAlias(vm, sig, "endLine", "end"); ok {
 				defaultEnd = v
 				defaultHasEnd = true
 			}
-			if v, ok := o.optPosInt(vm, "maxBytesPerFile", sig); ok {
-				maxBytes = min(int64(v), int64(maxScanFileBytes))
-			} else if v, ok := o.optPosInt(vm, "maxBytes", sig); ok {
+			if v, ok := o.optPosIntAlias(vm, sig, "maxBytesPerFile", "maxBytes"); ok {
 				maxBytes = min(int64(v), int64(maxScanFileBytes))
 			}
 		} else {
@@ -643,17 +635,11 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 				panic(vm.NewTypeError(fmt.Sprintf("%s: item %d missing non-empty path", sig, i)))
 			}
 			spec.path = p
-			if v, ok := o.optPosInt(vm, "startLine", itemSig); ok {
-				spec.startLine = v
-				spec.hasStart = true
-			} else if v, ok := o.optPosInt(vm, "start", itemSig); ok {
+			if v, ok := o.optPosIntAlias(vm, itemSig, "startLine", "start"); ok {
 				spec.startLine = v
 				spec.hasStart = true
 			}
-			if v, ok := o.optPosInt(vm, "endLine", itemSig); ok {
-				spec.endLine = v
-				spec.hasEnd = true
-			} else if v, ok := o.optPosInt(vm, "end", itemSig); ok {
+			if v, ok := o.optPosIntAlias(vm, itemSig, "endLine", "end"); ok {
 				spec.endLine = v
 				spec.hasEnd = true
 			}
@@ -851,9 +837,7 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			}
 			raw, re := parseRegexArgWithLabel(vm, patVal, sig, fmt.Sprintf("item %d pattern", i))
 			itemIC := baseOpts.ignoreCase
-			if b, ok := o.optBool(vm, "ignoreCase", itemSig); ok {
-				itemIC = b
-			} else if b, ok := o.optBool(vm, "caseInsensitive", itemSig); ok {
+			if b, ok := o.optBoolAlias(vm, itemSig, "ignoreCase", "caseInsensitive"); ok {
 				itemIC = b
 			}
 			itemFlags := baseOpts.flags
@@ -866,29 +850,23 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			if name, ok := o.optString(vm, "name", itemSig); ok {
 				spec.name = name
 			}
-			for _, gKey := range []string{"glob", "dir", "path"} {
-				if gv, ok := o.get(gKey); ok {
-					if _, isArr := isJSArray(gv); isArr {
-						panic(vm.NewTypeError(fmt.Sprintf(`%s: item %d %s option must be a glob string, not an array (use brace syntax like "{*.go,*.ts}")`, sig, i, gKey)))
-					}
-					g, ok := asJSString(gv)
-					if !ok {
-						panic(vm.NewTypeError(fmt.Sprintf("%s: item %d %s option must be a string", sig, i, gKey)))
-					}
-					if g != "" {
-						spec.globPat = sb.expandSearchDirGlob(g)
-					}
-					break
+			if g, ok := optJSOptsAlias(o, func(gKey string, gv goja.Value) string {
+				if _, isArr := isJSArray(gv); isArr {
+					panic(vm.NewTypeError(fmt.Sprintf(`%s: item %d %s option must be a glob string, not an array (use brace syntax like "{*.go,*.ts}")`, sig, i, gKey)))
 				}
+				s, ok := asJSString(gv)
+				if !ok {
+					panic(vm.NewTypeError(fmt.Sprintf("%s: item %d %s option must be a string", sig, i, gKey)))
+				}
+				return s
+			}, "glob", "dir", "path"); ok && g != "" {
+				spec.globPat = sb.expandSearchDirGlob(g)
 			}
 			if ig, ok := o.optStringSlice(vm, sb.ctx, "ignore", itemSig); ok {
 				spec.ignore = ig
 			}
-			for _, mk := range []string{"maxHits", "maxMatches", "maxResults", "limit", "max"} {
-				if mh, ok := o.optPosInt(vm, mk, itemSig); ok {
-					spec.maxHits = mh
-					break
-				}
+			if mh, ok := o.optPosIntAlias(vm, itemSig, "maxHits", "maxMatches", "maxResults", "limit", "max"); ok {
+				spec.maxHits = mh
 			}
 		} else {
 			raw, re := parseRegexArgWithLabel(vm, item, sig, fmt.Sprintf("item %d", i))
