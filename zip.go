@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -244,31 +245,71 @@ func zipRead(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	return vm.ToValue(string(data))
 }
 
+func checkSwappedZipGrepArgs(vm *goja.Runtime, sb *sandbox, zr *zip.Reader, opts searchCallOpts, ignoreGlobs compiledGlobSet, rawPattern string, fromString bool, sig string) {
+	if !opts.hasGlobArg || !fromString {
+		return
+	}
+	candPath := normalizeGlobPath(rawPattern)
+	if candPath != "" && !strings.ContainsAny(candPath, "*?{}") {
+		exactGlob := compiledGlob{globMatcher: globMatcher{kind: globKindExact, a: candPath}}
+		if matched, err := zipArchiveHasMatchingEntry(sb.ctx, zr, exactGlob, ignoreGlobs); err == nil && matched {
+			panic(vm.NewTypeError(fmt.Sprintf("zip.grep: globPattern %q matched 0 entries, while pattern %q is an existing archive entry — arguments look swapped; signature is %s", opts.globPat, rawPattern, sig)))
+		}
+		return
+	}
+	if looksLikeGlobPattern(rawPattern) {
+		if matched, err := zipArchiveHasMatchingEntry(sb.ctx, zr, compileGlob(rawPattern), ignoreGlobs); err == nil && matched {
+			panic(vm.NewTypeError(fmt.Sprintf("zip.grep: globPattern %q matched 0 entries, while pattern %q matches archive entries — arguments look swapped; signature is %s", opts.globPat, rawPattern, sig)))
+		}
+	}
+}
+
 func zipGrep(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	const sig = "zip.grep(path, pattern, globOrOpts?, optsOrMaxHits?)"
 	pathArg := requireJSTrimmedStringArg(vm, call, 0, sig, "archive path")
 	if len(call.Arguments) < 2 {
 		panic(vm.NewTypeError(sig + " requires archive path and regex/string pattern"))
 	}
-	// Shift arguments by 1 so parseSearchRegexAndOpts parses pattern, globOrOpts, and optsOrMaxHits cleanly.
-	_, re, opts := parseSearchRegexAndOpts(vm, sb.ctx, call.Arguments[1:], sig, "pattern", 200, zipGrepOptSpec)
+	// Shift arguments by 1 so parseSearchRegexAndOptsDeferred parses pattern, globOrOpts, and optsOrMaxHits cleanly.
+	rawPattern, isRegExp, re, regexErr, opts := parseSearchRegexAndOptsDeferred(vm, sb.ctx, call.Arguments[1:], sig, "pattern", 200, zipGrepOptSpec)
+	if regexErr != nil && (isRegExp || !opts.hasGlobArg) {
+		panic(vm.NewGoError(regexErr))
+	}
 	abs, rel, err := sb.resolvePath(pathArg)
 	if err != nil {
+		if regexErr != nil {
+			panic(vm.NewGoError(regexErr))
+		}
 		panic(vm.NewGoError(err))
 	}
 	includeBinary := opts.includeBinary
 
 	za, err := sb.getZipArchive(abs)
 	if err != nil {
+		if regexErr != nil {
+			panic(vm.NewGoError(regexErr))
+		}
 		panic(vm.NewGoError(fmt.Errorf("zip.grep: failed to open %s: %w", rel, err)))
 	}
 	zr := za.reader
 
 	includeGlob := compileGlob(opts.globPat)
 	ignoreGlobs := compileGlobSet(opts.ignore)
+	if regexErr != nil {
+		if hasMatch, err := zipArchiveHasMatchingEntry(sb.ctx, zr, includeGlob, ignoreGlobs); err == nil && !hasMatch {
+			checkSwappedZipGrepArgs(vm, sb, zr, opts, ignoreGlobs, rawPattern, true, sig)
+		}
+		panic(vm.NewGoError(regexErr))
+	}
+
 	hits, truncated, skippedLarge, skippedBinary, err := grepZipArchiveWithCache(sb.ctx, sb.ledger, zr, za, re, includeGlob, ignoreGlobs, opts.maxCount, includeBinary)
 	if err != nil {
 		panic(vm.NewGoError(err))
+	}
+	if opts.hasGlobArg && !isRegExp && len(hits) == 0 && skippedLarge == 0 && skippedBinary == 0 && !truncated {
+		if hasMatch, err := zipArchiveHasMatchingEntry(sb.ctx, zr, includeGlob, ignoreGlobs); err == nil && !hasMatch {
+			checkSwappedZipGrepArgs(vm, sb, zr, opts, ignoreGlobs, rawPattern, true, sig)
+		}
 	}
 
 	props := map[string]any{"truncated": truncated}

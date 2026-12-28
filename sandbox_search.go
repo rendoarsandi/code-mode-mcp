@@ -37,13 +37,81 @@ func flattenSearchResults[T any](perFile [][]T, maxCount int) ([]T, bool) {
 	return results, false
 }
 
-// checkSwappedGrepArgs catches swapped (filePath, patternOrSymbol) arguments in grep and symbol searches instead of silently returning [].
-func checkSwappedGrepArgs(vm *goja.Runtime, sb *sandbox, opts searchCallOpts, entries []walkedFile, rawPattern, fnName, sig string) {
-	if opts.hasGlobArg && len(entries) == 0 {
-		if abs0, _, rerr := sb.resolvePath(rawPattern); rerr == nil {
-			if info, serr := sb.lstatPath(abs0); serr == nil && info.Mode()&os.ModeSymlink == 0 {
-				panic(vm.NewTypeError(fmt.Sprintf("%s: globPattern %q matched 0 files, while first arg %q is an existing path — arguments look swapped; signature is %s", fnName, opts.globPat, rawPattern, sig)))
+func isNumericQuantifierBody(body string) bool {
+	if body == "" {
+		return false
+	}
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		if (c < '0' || c > '9') && c != ',' {
+			return false
+		}
+	}
+	return true
+}
+
+func hasBalancedGlobBraces(s string) bool {
+	depth := 0
+	hasGroup := false
+	groupStart := -1
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '{':
+			if depth == 0 {
+				groupStart = i
 			}
+			depth++
+		case '}':
+			if depth == 0 {
+				return false
+			}
+			depth--
+			if depth == 0 && groupStart >= 0 {
+				body := s[groupStart+1 : i]
+				if strings.Contains(body, ",") && !isNumericQuantifierBody(body) {
+					hasGroup = true
+				}
+				groupStart = -1
+			}
+		}
+	}
+	return depth == 0 && hasGroup
+}
+
+// looksLikeGlobPattern reports whether s looks like a file glob rather than a
+// regex-only pattern. It matches '*', '?', or balanced brace alternations
+// '{a,b}' while rejecting regex constructs like '.*', '^', '$', '(', ')', '+',
+// or '|'.
+func looksLikeGlobPattern(s string) bool {
+	if s == "" {
+		return false
+	}
+	if strings.Contains(s, ".*") || strings.ContainsAny(s, "^$()+|") {
+		return false
+	}
+	if strings.ContainsAny(s, "*?") {
+		return true
+	}
+	return hasBalancedGlobBraces(s)
+}
+
+// checkSwappedGrepArgs catches swapped (filePathOrGlob, patternOrSymbol) arguments in grep and symbol searches instead of silently returning [].
+func checkSwappedGrepArgs(vm *goja.Runtime, sb *sandbox, opts searchCallOpts, entries []walkedFile, rawPattern, fnName, sig string) {
+	checkSwappedGrepArgsWithKind(vm, sb, opts, entries, rawPattern, true, fnName, sig)
+}
+
+func checkSwappedGrepArgsWithKind(vm *goja.Runtime, sb *sandbox, opts searchCallOpts, entries []walkedFile, rawPattern string, fromString bool, fnName, sig string) {
+	if !opts.hasGlobArg || len(entries) != 0 || !fromString {
+		return
+	}
+	if abs0, _, rerr := sb.resolvePath(rawPattern); rerr == nil {
+		if info, serr := sb.lstatPath(abs0); serr == nil && info.Mode()&os.ModeSymlink == 0 {
+			panic(vm.NewTypeError(fmt.Sprintf("%s: globPattern %q matched 0 files, while first arg %q is an existing path — arguments look swapped; signature is %s", fnName, opts.globPat, rawPattern, sig)))
+		}
+	}
+	if looksLikeGlobPattern(rawPattern) {
+		if matched, _, werr := sb.walkEntries(rawPattern, 1, opts.ignore); werr == nil && len(matched) > 0 {
+			panic(vm.NewTypeError(fmt.Sprintf("%s: globPattern %q matched 0 files, while first arg %q matches workspace files — arguments look swapped; signature is %s", fnName, opts.globPat, rawPattern, sig)))
 		}
 	}
 }
@@ -202,6 +270,55 @@ func parseSearchRegexAndOpts(vm *goja.Runtime, ctx context.Context, args []goja.
 	opts := parseSearchCallOpts(vm, ctx, args, sig, defaultMax, spec)
 	rawPattern, re = applyRegexOptFlags(vm, rawPattern, re, opts.ignoreCase, opts.flags, sig)
 	return rawPattern, re, opts
+}
+
+// parseSearchRegexAndOptsDeferred parses the pattern and search options while
+// deferring regexp.Compile errors for string patterns until after options are
+// parsed, so callers can detect swapped glob arguments (such as "*.go" or
+// "pkg/**/*.go") before re-throwing the original invalid-regex GoError.
+func parseSearchRegexAndOptsDeferred(vm *goja.Runtime, ctx context.Context, args []goja.Value, sig, regexLabel string, defaultMax int, spec searchOptSpec) (string, bool, *regexp.Regexp, error, searchCallOpts) {
+	var arg0 goja.Value
+	if len(args) > 0 {
+		arg0 = args[0]
+	}
+	nullLabel, typeLabel := "argument 1", "first argument"
+	if regexLabel != "" {
+		nullLabel, typeLabel = regexLabel, regexLabel
+	}
+	if arg0 == nil || goja.IsUndefined(arg0) || goja.IsNull(arg0) {
+		panic(vm.NewTypeError(fmt.Sprintf("%s requires a string or RegExp as %s", sig, nullLabel)))
+	}
+	var rawPattern string
+	var isRegExp bool
+	if obj, ok := arg0.(*goja.Object); ok {
+		if obj.ClassName() != "RegExp" {
+			panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a string or RegExp", sig, typeLabel)))
+		}
+		isRegExp = true
+		var re *regexp.Regexp
+		if regexLabel == "" {
+			rawPattern, re = parseRegexArg(vm, arg0, sig)
+		} else {
+			rawPattern, re = parseRegexArgWithLabel(vm, arg0, sig, regexLabel)
+		}
+		opts := parseSearchCallOpts(vm, ctx, args, sig, defaultMax, spec)
+		_, re = applyRegexOptFlags(vm, rawPattern, re, opts.ignoreCase, opts.flags, sig)
+		return rawPattern, true, re, nil, opts
+	}
+	if _, ok := arg0.Export().(string); !ok {
+		panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a string or RegExp", sig, typeLabel)))
+	}
+	rawPattern = arg0.String()
+	re, compileErr := regexp.Compile(rawPattern)
+	var regexErr error
+	if compileErr != nil {
+		regexErr = fmt.Errorf("%s invalid regex %q: %w", sig, rawPattern, compileErr)
+	}
+	opts := parseSearchCallOpts(vm, ctx, args, sig, defaultMax, spec)
+	if regexErr == nil {
+		_, re = applyRegexOptFlags(vm, rawPattern, re, opts.ignoreCase, opts.flags, sig)
+	}
+	return rawPattern, isRegExp, re, regexErr, opts
 }
 
 func (sb *sandbox) readEntryForScan(entry walkedFile, scratch []byte, skippedLarge *atomic.Int64) ([]byte, []byte, bool, error) {
