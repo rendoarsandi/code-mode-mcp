@@ -1834,8 +1834,8 @@ const g = fs.grep("Foo", "*.go");
 	if directRes.Error != "" {
 		t.Fatalf("returning fs.grep directly failed: %s", directRes.Error)
 	}
-	if directSlice, ok := directRes.Result.([]any); !ok || len(directSlice) != 2 {
-		t.Fatalf("expected direct fs.grep return to export 2-item slice, got %#v", directRes.Result)
+	if directSlice, ok := directRes.Result.([]grepHit); !ok || len(directSlice) != 2 {
+		t.Fatalf("expected direct fs.grep return to export 2-item []grepHit slice, got %#v", directRes.Result)
 	}
 }
 

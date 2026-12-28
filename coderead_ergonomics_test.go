@@ -228,17 +228,17 @@ func TestCodeReadErgonomics(t *testing.T) {
 		}
 		dm := resDepth.Result.(map[string]any)
 		for _, k := range []string{"listD1", "listD2", "listSubD1", "globD2"} {
-			if _, ok := dm[k].([]any); !ok {
-				t.Fatalf("expected slice for %s, got %#v", k, dm[k])
+			if _, ok := dm[k].([]string); !ok {
+				t.Fatalf("expected []string for %s, got %#v", k, dm[k])
 			}
 		}
-		for _, item := range dm["listD2"].([]any) {
-			if s, _ := item.(string); strings.Contains(s, "sub/deep/c.txt") {
+		for _, s := range dm["listD2"].([]string) {
+			if strings.Contains(s, "sub/deep/c.txt") {
 				t.Fatalf("listD2 should prune depth-3 file sub/deep/c.txt, got %#v", dm["listD2"])
 			}
 		}
-		for _, item := range dm["globD2"].([]any) {
-			if s, _ := item.(string); strings.Contains(s, "sub/deep/c.txt") {
+		for _, s := range dm["globD2"].([]string) {
+			if strings.Contains(s, "sub/deep/c.txt") {
 				t.Fatalf("globD2 should prune depth-3 file sub/deep/c.txt, got %#v", dm["globD2"])
 			}
 		}
@@ -397,6 +397,9 @@ func strconvItoa64(n int64) string {
 }
 
 func toStringSlice(v any) []string {
+	if s, ok := v.([]string); ok {
+		return s
+	}
 	raw, _ := v.([]any)
 	out := make([]string, 0, len(raw))
 	for _, item := range raw {
