@@ -1720,6 +1720,145 @@ JSON.stringify({
 	}
 }
 
+func TestFSReadManyUnnumberedImmutabilityAndNonAliasing(t *testing.T) {
+	dir := t.TempDir()
+
+	diskFiles := make([]string, 8)
+	diskContents := make([]string, 8)
+	for i := range diskFiles {
+		name := fmt.Sprintf("imm_%02d.txt", i)
+		diskFiles[i] = name
+		diskContents[i] = fmt.Sprintf("disk-file-%02d-line-1\ndisk-file-%02d-line-2\n", i, i)
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(diskContents[i]), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Multi-byte UTF-8 file to verify truncated unnumbered read does not alias scratch or split runes.
+	truncName := "imm_trunc.txt"
+	if err := os.WriteFile(filepath.Join(dir, truncName), []byte("0123456789€tail"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	binName := "imm_bin.dat"
+	if err := os.WriteFile(filepath.Join(dir, binName), []byte("abc\x00def"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sb := &sandbox{
+		root:            dir,
+		realRoot:        dir,
+		originals:       make(map[string]origFileSnap),
+		absByRel:        make(map[string]string),
+		committedOnDisk: make(map[string]bool),
+		staged:          make(map[string][]byte),
+		ledger:          newExecLedger(),
+	}
+
+	// Verify readFileWithCap ownership contract directly:
+	// - disk with dst==nil -> owned == true (fresh allocation)
+	// - disk with dst!=nil -> owned == false (reused scratch)
+	// - staged with dst==nil -> owned == false (never aliases sb.staged via unsafe.String)
+	stagedPath := filepath.Join(dir, "imm_staged.txt")
+	stagedBuf := []byte("staged-initial-content\n")
+	sb.staged[stagedPath] = stagedBuf
+
+	diskAbs0 := filepath.Join(dir, diskFiles[0])
+	dataOwned, _, owned, _, _, _, err := readFileWithCap(sb, diskAbs0, nil, maxScanFileBytes)
+	if err != nil || !owned || string(dataOwned) != diskContents[0] {
+		t.Fatalf("readFileWithCap(nil) disk: err=%v owned=%v data=%q", err, owned, string(dataOwned))
+	}
+	scratch := make([]byte, 0, 256)
+	dataPooled, nextScratch, pooledOwned, _, _, _, err := readFileWithCap(sb, diskAbs0, scratch, maxScanFileBytes)
+	if err != nil || pooledOwned || string(dataPooled) != diskContents[0] {
+		t.Fatalf("readFileWithCap(scratch) disk: err=%v owned=%v data=%q", err, pooledOwned, string(dataPooled))
+	}
+	if &dataOwned[0] == &nextScratch[0] {
+		t.Fatalf("owned disk buffer must not alias worker scratch")
+	}
+	dataStaged, _, stagedOwned, _, _, _, err := readFileWithCap(sb, stagedPath, nil, maxScanFileBytes)
+	if err != nil || stagedOwned || string(dataStaged) != "staged-initial-content\n" {
+		t.Fatalf("readFileWithCap(nil) staged: err=%v owned=%v data=%q", err, stagedOwned, string(dataStaged))
+	}
+
+	// Run parallel unnumbered fs.readMany mixing disk, truncated UTF-8, binary, numbered, and staged entries.
+	vm := goja.New()
+	fsObj := vm.NewObject()
+	_ = fsObj.Set("readMany", func(call goja.FunctionCall) goja.Value {
+		return fsReadMany(vm, sb, call)
+	})
+	_ = vm.Set("fs", fsObj)
+
+	_, err = vm.RunString(`
+		var res = fs.readMany([
+			"imm_00.txt",
+			"imm_01.txt",
+			"imm_staged.txt",
+			"imm_02.txt",
+			"imm_trunc.txt",
+			"imm_bin.dat",
+			{ path: "imm_03.txt", numbered: true },
+			"imm_04.txt",
+			"imm_05.txt",
+			"imm_06.txt",
+			"imm_07.txt"
+		], { maxBytesPerFile: 12 });
+		res;
+	`)
+	if err != nil {
+		t.Fatalf("fs.readMany error: %v", err)
+	}
+
+	// Mutate sb.staged[stagedPath] in place after fs.readMany returns.
+	// Because staged entries must use string(data) copy, the returned JS string must stay immutable.
+	for i := range stagedBuf {
+		stagedBuf[i] = 'X'
+	}
+
+	jsonVal, err := vm.RunString(`JSON.stringify(res)`)
+	if err != nil {
+		t.Fatalf("JSON.stringify error: %v", err)
+	}
+	var got []readManyResult
+	if err := json.Unmarshal([]byte(jsonVal.String()), &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(got) != 11 {
+		t.Fatalf("len(got) = %d, want 11", len(got))
+	}
+	// Disk entries keep their own distinct 12-byte prefixes (not overwritten by other workers' reads).
+	for _, tc := range []struct {
+		idx  int
+		want string
+	}{
+		{0, "disk-file-00"},
+		{1, "disk-file-01"},
+		{3, "disk-file-02"},
+		{7, "disk-file-04"},
+		{8, "disk-file-05"},
+		{9, "disk-file-06"},
+		{10, "disk-file-07"},
+	} {
+		if got[tc.idx].Text != tc.want || !got[tc.idx].Truncated {
+			t.Fatalf("got[%d] = %+v, want Text=%q Truncated=true", tc.idx, got[tc.idx], tc.want)
+		}
+	}
+	// Staged entry must still contain the original prefix despite in-place mutation of stagedBuf.
+	if got[2].Text != "staged-initi" || !got[2].Truncated {
+		t.Fatalf("staged entry mutated or wrong: got %+v", got[2])
+	}
+	// Truncated UTF-8 entry: "0123456789" (10 bytes) + '€' (3 bytes) -> 12-byte cap trims cleanly to "0123456789".
+	if got[4].Text != "0123456789" || !got[4].Truncated {
+		t.Fatalf("trunc entry: got %+v, want Text=%q Truncated=true", got[4], "0123456789")
+	}
+	// Binary entry detected cleanly.
+	if !got[5].Exists || got[5].Error != "binary file" {
+		t.Fatalf("binary entry: got %+v", got[5])
+	}
+	// Mixed numbered entry unaffected.
+	if got[6].Text != "1:disk-file-03" || !got[6].Truncated {
+		t.Fatalf("numbered entry: got %+v", got[6])
+	}
+}
+
 func BenchmarkFSReadMany(b *testing.B) {
 	dir := b.TempDir()
 	line := "const value = computeMetric(input, offset, threshold);\n" // 55 bytes

@@ -35,6 +35,14 @@ func (r *RegularFile) Read(p []byte) (int, error) {
 	return r.f.Read(p)
 }
 
+// Seek sets the offset for the next Read on the underlying file.
+func (r *RegularFile) Seek(offset int64, whence int) (int64, error) {
+	if r == nil || r.f == nil {
+		return 0, os.ErrClosed
+	}
+	return r.f.Seek(offset, whence)
+}
+
 // Size returns the file size observed when the file was opened.
 func (r *RegularFile) Size() int64 {
 	if r == nil {

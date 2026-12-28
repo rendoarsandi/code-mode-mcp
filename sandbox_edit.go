@@ -276,10 +276,10 @@ func (s *sandbox) readPreBatchSnapshot(origAbs, resolvedAbs string, prevCommitte
 	if s.preBatchDiskReadHook != nil {
 		s.preBatchDiskReadHook(resolvedAbs)
 	}
-	f, info, err := s.openRegularFileReadOnly(resolvedAbs)
+	f, err := s.openRegularFileRaw(resolvedAbs)
 	if err == nil {
 		defer f.Close()
-		buf, rerr := s.readOpenFileUnchargedBounded(f, info, s.maxPreBatchSnapshotLimit())
+		buf, rerr := s.readRawFileUnchargedBounded(f, s.maxPreBatchSnapshotLimit())
 		if rerr == nil {
 			return true, true, buf
 		}

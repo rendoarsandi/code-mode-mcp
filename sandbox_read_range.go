@@ -151,7 +151,7 @@ func (s *sandbox) readFileLineRange(abs string, startLine, endLine int, hasEnd b
 	if data, ok := s.staged[abs]; ok {
 		return extractLineRangeFromBytes(data, s.ctx, startLine, endLine, hasEnd)
 	}
-	f, _, err := s.openRegularFileReadOnly(abs)
+	f, err := s.openRegularFileRaw(abs)
 	if err != nil {
 		return nil, err
 	}

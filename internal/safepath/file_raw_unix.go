@@ -97,6 +97,28 @@ func (r *RegularFile) Read(p []byte) (int, error) {
 	}
 }
 
+// Seek sets the offset for the next Read on the underlying file descriptor,
+// retrying on EINTR.
+func (r *RegularFile) Seek(offset int64, whence int) (int64, error) {
+	if r == nil {
+		return 0, os.ErrClosed
+	}
+	fd := r.fd.Load()
+	if fd < 0 {
+		return 0, os.ErrClosed
+	}
+	for {
+		n, err := syscall.Seek(int(fd), offset, whence)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return 0, &os.PathError{Op: "seek", Path: r.path, Err: err}
+		}
+		return n, nil
+	}
+}
+
 // Size returns the file size observed by fstat when the file was opened.
 func (r *RegularFile) Size() int64 {
 	if r == nil {
