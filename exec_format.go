@@ -858,11 +858,6 @@ func compactPrettyJSONString(s string) (string, bool) {
 
 var renderInlineResultHook func()
 
-func renderInlineResultForBudget(v any, budget int) string {
-	s, _ := renderInlineResultForBudgetWithSpans(v, budget)
-	return s
-}
-
 func renderInlineResultForBudgetWithSpans(v any, budget int) (string, []renderedMapFieldSpan) {
 	if renderInlineResultHook != nil {
 		renderInlineResultHook()
