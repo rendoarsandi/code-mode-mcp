@@ -12,13 +12,15 @@ import (
 type dynamicObjectUnwrapper interface {
 	unwrapExported(depth int, seen map[exportVisitKey]struct{}) any
 	exportVisitPtr() uintptr
+	isDirty() bool
 }
 
 // lazyStructMut stores JS-side mutations and deletions for a lazy struct view.
 // It is allocated lazily only when Set or Delete is called from JS.
 type lazyStructMut struct {
-	extra   map[string]goja.Value
-	deleted map[string]bool
+	extra      map[string]goja.Value
+	extraOrder []string
+	deleted    map[string]bool
 }
 
 func (m *lazyStructMut) isDeleted(key string) bool {
@@ -51,6 +53,9 @@ func setLazyStructProp(mut **lazyStructMut, key string, val goja.Value) bool {
 	if (*mut).extra == nil {
 		(*mut).extra = make(map[string]goja.Value)
 	}
+	if _, exists := (*mut).extra[key]; !exists {
+		(*mut).extraOrder = append((*mut).extraOrder, key)
+	}
 	(*mut).extra[key] = val
 	return true
 }
@@ -60,7 +65,15 @@ func deleteLazyStructProp(mut **lazyStructMut, key string) bool {
 		*mut = &lazyStructMut{}
 	}
 	if (*mut).extra != nil {
-		delete((*mut).extra, key)
+		if _, exists := (*mut).extra[key]; exists {
+			delete((*mut).extra, key)
+			for i, k := range (*mut).extraOrder {
+				if k == key {
+					(*mut).extraOrder = append((*mut).extraOrder[:i], (*mut).extraOrder[i+1:]...)
+					break
+				}
+			}
+		}
 	}
 	if (*mut).deleted == nil {
 		(*mut).deleted = make(map[string]bool)
@@ -70,10 +83,10 @@ func deleteLazyStructProp(mut **lazyStructMut, key string) bool {
 }
 
 func appendExtraKeys(keys []string, mut *lazyStructMut, hasBase func(string) bool) []string {
-	if mut == nil || len(mut.extra) == 0 {
+	if mut == nil || len(mut.extraOrder) == 0 {
 		return keys
 	}
-	for k := range mut.extra {
+	for _, k := range mut.extraOrder {
 		if !hasBase(k) {
 			keys = append(keys, k)
 		}
@@ -112,6 +125,7 @@ type lazyGrepHit struct {
 }
 
 func (v *lazyGrepHit) exportVisitPtr() uintptr { return uintptr(unsafe.Pointer(v)) }
+func (v *lazyGrepHit) isDirty() bool           { return v.mut != nil }
 
 func (v *lazyGrepHit) hasBase(key string) bool {
 	return key == "file" || key == "line" || key == "text"
@@ -190,6 +204,7 @@ type lazyGrepManyHit struct {
 }
 
 func (v *lazyGrepManyHit) exportVisitPtr() uintptr { return uintptr(unsafe.Pointer(v)) }
+func (v *lazyGrepManyHit) isDirty() bool           { return v.mut != nil }
 
 func (v *lazyGrepManyHit) hasBase(key string) bool {
 	return key == "file" || key == "line" || key == "text"
@@ -264,12 +279,17 @@ func (v *lazyGrepManyHit) unwrapExported(depth int, seen map[exportVisitKey]stru
 var grepManyResultBaseKeys = []string{"pattern", "count", "hits"}
 
 type lazyGrepManyResult struct {
-	vm   *goja.Runtime
-	item grepManyResult
-	mut  *lazyStructMut
+	vm      *goja.Runtime
+	item    grepManyResult
+	mut     *lazyStructMut
+	hitsVal *goja.Object
+	hitsDyn *typedDynamicArray[grepManyHit]
 }
 
 func (v *lazyGrepManyResult) exportVisitPtr() uintptr { return uintptr(unsafe.Pointer(v)) }
+func (v *lazyGrepManyResult) isDirty() bool {
+	return v.mut != nil || (v.hitsDyn != nil && v.hitsDyn.isDirty())
+}
 
 func (v *lazyGrepManyResult) hasBase(key string) bool {
 	switch key {
@@ -310,7 +330,10 @@ func (v *lazyGrepManyResult) Get(key string) goja.Value {
 			return v.vm.ToValue(v.item.SkippedLargeFiles)
 		}
 	case "hits":
-		return newTypedDynamicArray(v.vm, v.item.Hits, jsGrepManyHitVal)
+		if v.hitsVal == nil {
+			v.hitsVal, v.hitsDyn = newTypedDynamicArrayWithBackend(v.vm, v.item.Hits, jsGrepManyHitVal, true)
+		}
+		return v.hitsVal
 	}
 	return nil
 }
@@ -360,10 +383,14 @@ func (v *lazyGrepManyResult) Keys() []string {
 }
 
 func (v *lazyGrepManyResult) unwrapExported(depth int, seen map[exportVisitKey]struct{}) any {
-	if v.mut == nil {
+	if !v.isDirty() {
 		return v.item
 	}
-	out := make(map[string]any, 6+len(v.mut.extra))
+	extraLen := 0
+	if v.mut != nil {
+		extraLen = len(v.mut.extra)
+	}
+	out := make(map[string]any, 6+extraLen)
 	if !v.mut.isDeleted("pattern") {
 		out["pattern"] = v.item.Pattern
 	}
@@ -380,7 +407,11 @@ func (v *lazyGrepManyResult) unwrapExported(depth int, seen map[exportVisitKey]s
 		out["skippedLargeFiles"] = v.item.SkippedLargeFiles
 	}
 	if !v.mut.isDeleted("hits") {
-		out["hits"] = exportLazySlice(v.item.Hits)
+		if v.hitsDyn != nil && v.hitsDyn.isDirty() {
+			out["hits"] = normalizeExportedResultSeen(v.hitsDyn, depth+1, seen)
+		} else {
+			out["hits"] = exportLazySlice(v.item.Hits)
+		}
 	}
 	mergeExtraExported(out, v.mut, depth, seen)
 	return out
@@ -397,6 +428,7 @@ type lazySymHit struct {
 }
 
 func (v *lazySymHit) exportVisitPtr() uintptr { return uintptr(unsafe.Pointer(v)) }
+func (v *lazySymHit) isDirty() bool           { return v.mut != nil }
 
 func (v *lazySymHit) hasBase(key string) bool {
 	switch key {
@@ -542,12 +574,19 @@ func (v *lazySymHit) unwrapExported(depth int, seen map[exportVisitKey]struct{})
 var callerEntryBaseKeys = []string{"file", "caller", "startLine", "endLine", "hitLines", "snippets"}
 
 type lazyCallerEntry struct {
-	vm   *goja.Runtime
-	item *callerEntry
-	mut  *lazyStructMut
+	vm          *goja.Runtime
+	item        *callerEntry
+	mut         *lazyStructMut
+	hitLinesVal *goja.Object
+	hitLinesDyn *typedDynamicArray[int]
+	snippetsVal *goja.Object
+	snippetsDyn *typedDynamicArray[string]
 }
 
 func (v *lazyCallerEntry) exportVisitPtr() uintptr { return uintptr(unsafe.Pointer(v)) }
+func (v *lazyCallerEntry) isDirty() bool {
+	return v.mut != nil || (v.hitLinesDyn != nil && v.hitLinesDyn.isDirty()) || (v.snippetsDyn != nil && v.snippetsDyn.isDirty())
+}
 
 func (v *lazyCallerEntry) hasBase(key string) bool {
 	switch key {
@@ -582,9 +621,15 @@ func (v *lazyCallerEntry) Get(key string) goja.Value {
 	case "endLine":
 		return v.vm.ToValue(v.item.EndLine)
 	case "hitLines":
-		return newTypedDynamicArray(v.vm, v.item.HitLines, jsIntVal)
+		if v.hitLinesVal == nil {
+			v.hitLinesVal, v.hitLinesDyn = newTypedDynamicArrayWithBackend(v.vm, v.item.HitLines, jsIntVal, false)
+		}
+		return v.hitLinesVal
 	case "snippets":
-		return newTypedDynamicArray(v.vm, v.item.Snippets, jsStringVal)
+		if v.snippetsVal == nil {
+			v.snippetsVal, v.snippetsDyn = newTypedDynamicArrayWithBackend(v.vm, v.item.Snippets, jsStringVal, false)
+		}
+		return v.snippetsVal
 	case "text":
 		if v.item.Text != "" {
 			return v.vm.ToValue(v.item.Text)
@@ -638,10 +683,14 @@ func (v *lazyCallerEntry) Keys() []string {
 }
 
 func (v *lazyCallerEntry) unwrapExported(depth int, seen map[exportVisitKey]struct{}) any {
-	if v.mut == nil {
+	if !v.isDirty() {
 		return v.item
 	}
-	out := make(map[string]any, 8+len(v.mut.extra))
+	extraLen := 0
+	if v.mut != nil {
+		extraLen = len(v.mut.extra)
+	}
+	out := make(map[string]any, 8+extraLen)
 	if !v.mut.isDeleted("file") {
 		out["file"] = v.item.File
 	}
@@ -658,10 +707,18 @@ func (v *lazyCallerEntry) unwrapExported(depth int, seen map[exportVisitKey]stru
 		out["endLine"] = v.item.EndLine
 	}
 	if !v.mut.isDeleted("hitLines") {
-		out["hitLines"] = exportLazySlice(v.item.HitLines)
+		if v.hitLinesDyn != nil && v.hitLinesDyn.isDirty() {
+			out["hitLines"] = normalizeExportedResultSeen(v.hitLinesDyn, depth+1, seen)
+		} else {
+			out["hitLines"] = exportLazySlice(v.item.HitLines)
+		}
 	}
 	if !v.mut.isDeleted("snippets") {
-		out["snippets"] = exportLazySlice(v.item.Snippets)
+		if v.snippetsDyn != nil && v.snippetsDyn.isDirty() {
+			out["snippets"] = normalizeExportedResultSeen(v.snippetsDyn, depth+1, seen)
+		} else {
+			out["snippets"] = exportLazySlice(v.item.Snippets)
+		}
 	}
 	if v.item.Text != "" && !v.mut.isDeleted("text") {
 		out["text"] = v.item.Text
@@ -675,12 +732,17 @@ func (v *lazyCallerEntry) unwrapExported(depth int, seen map[exportVisitKey]stru
 var grepFnEntryBaseKeys = []string{"found", "file", "symbol", "startLine", "endLine", "hitLines", "text"}
 
 type lazyGrepFnEntry struct {
-	vm   *goja.Runtime
-	item *grepFnEntry
-	mut  *lazyStructMut
+	vm          *goja.Runtime
+	item        *grepFnEntry
+	mut         *lazyStructMut
+	hitLinesVal *goja.Object
+	hitLinesDyn *typedDynamicArray[int]
 }
 
 func (v *lazyGrepFnEntry) exportVisitPtr() uintptr { return uintptr(unsafe.Pointer(v)) }
+func (v *lazyGrepFnEntry) isDirty() bool {
+	return v.mut != nil || (v.hitLinesDyn != nil && v.hitLinesDyn.isDirty())
+}
 
 func (v *lazyGrepFnEntry) hasBase(key string) bool {
 	switch key {
@@ -723,7 +785,10 @@ func (v *lazyGrepFnEntry) Get(key string) goja.Value {
 	case "endLine":
 		return v.vm.ToValue(v.item.EndLine)
 	case "hitLines":
-		return newTypedDynamicArray(v.vm, v.item.HitLines, jsIntVal)
+		if v.hitLinesVal == nil {
+			v.hitLinesVal, v.hitLinesDyn = newTypedDynamicArrayWithBackend(v.vm, v.item.HitLines, jsIntVal, false)
+		}
+		return v.hitLinesVal
 	case "truncated":
 		if v.item.Truncated {
 			return v.vm.ToValue(true)
@@ -783,10 +848,14 @@ func (v *lazyGrepFnEntry) Keys() []string {
 }
 
 func (v *lazyGrepFnEntry) unwrapExported(depth int, seen map[exportVisitKey]struct{}) any {
-	if v.mut == nil {
+	if !v.isDirty() {
 		return v.item
 	}
-	out := make(map[string]any, 10+len(v.mut.extra))
+	extraLen := 0
+	if v.mut != nil {
+		extraLen = len(v.mut.extra)
+	}
+	out := make(map[string]any, 10+extraLen)
 	if !v.mut.isDeleted("found") {
 		out["found"] = v.item.Found
 	}
@@ -809,7 +878,11 @@ func (v *lazyGrepFnEntry) unwrapExported(depth int, seen map[exportVisitKey]stru
 		out["endLine"] = v.item.EndLine
 	}
 	if !v.mut.isDeleted("hitLines") {
-		out["hitLines"] = exportLazySlice(v.item.HitLines)
+		if v.hitLinesDyn != nil && v.hitLinesDyn.isDirty() {
+			out["hitLines"] = normalizeExportedResultSeen(v.hitLinesDyn, depth+1, seen)
+		} else {
+			out["hitLines"] = exportLazySlice(v.item.HitLines)
+		}
 	}
 	if v.item.Truncated && !v.mut.isDeleted("truncated") {
 		out["truncated"] = true
@@ -830,6 +903,7 @@ type lazyReadManyResult struct {
 }
 
 func (v *lazyReadManyResult) exportVisitPtr() uintptr { return uintptr(unsafe.Pointer(v)) }
+func (v *lazyReadManyResult) isDirty() bool           { return v.mut != nil }
 
 func (v *lazyReadManyResult) hasBase(key string) bool {
 	switch key {
@@ -996,6 +1070,7 @@ type lazyZipEntryInfo struct {
 }
 
 func (v *lazyZipEntryInfo) exportVisitPtr() uintptr { return uintptr(unsafe.Pointer(v)) }
+func (v *lazyZipEntryInfo) isDirty() bool           { return v.mut != nil }
 
 func (v *lazyZipEntryInfo) hasBase(key string) bool {
 	return key == "name" || key == "size" || key == "compressedSize" || key == "isDir"
@@ -1073,12 +1148,19 @@ func (v *lazyZipEntryInfo) unwrapExported(depth int, seen map[exportVisitKey]str
 // --- lazyReadFnResult ---
 
 type lazyReadFnResult struct {
-	vm   *goja.Runtime
-	item readFnResult
-	mut  *lazyStructMut
+	vm             *goja.Runtime
+	item           readFnResult
+	mut            *lazyStructMut
+	matchesVal     *goja.Object
+	matchesDyn     *typedDynamicArray[int]
+	suggestionsVal *goja.Object
+	suggestionsDyn *typedDynamicArray[string]
 }
 
 func (v *lazyReadFnResult) exportVisitPtr() uintptr { return uintptr(unsafe.Pointer(v)) }
+func (v *lazyReadFnResult) isDirty() bool {
+	return v.mut != nil || (v.matchesDyn != nil && v.matchesDyn.isDirty()) || (v.suggestionsDyn != nil && v.suggestionsDyn.isDirty())
+}
 
 func (v *lazyReadFnResult) hasBase(key string) bool {
 	switch key {
@@ -1144,11 +1226,17 @@ func (v *lazyReadFnResult) Get(key string) goja.Value {
 		}
 	case "matches":
 		if len(v.item.Matches) > 0 {
-			return newTypedDynamicArray(v.vm, v.item.Matches, jsIntVal)
+			if v.matchesVal == nil {
+				v.matchesVal, v.matchesDyn = newTypedDynamicArrayWithBackend(v.vm, v.item.Matches, jsIntVal, false)
+			}
+			return v.matchesVal
 		}
 	case "suggestions":
 		if len(v.item.Suggestions) > 0 {
-			return newTypedDynamicArray(v.vm, v.item.Suggestions, jsStringVal)
+			if v.suggestionsVal == nil {
+				v.suggestionsVal, v.suggestionsDyn = newTypedDynamicArrayWithBackend(v.vm, v.item.Suggestions, jsStringVal, false)
+			}
+			return v.suggestionsVal
 		}
 	}
 	return nil
@@ -1211,10 +1299,14 @@ func (v *lazyReadFnResult) Keys() []string {
 }
 
 func (v *lazyReadFnResult) unwrapExported(depth int, seen map[exportVisitKey]struct{}) any {
-	if v.mut == nil {
+	if !v.isDirty() {
 		return v.item
 	}
-	out := make(map[string]any, 11+len(v.mut.extra))
+	extraLen := 0
+	if v.mut != nil {
+		extraLen = len(v.mut.extra)
+	}
+	out := make(map[string]any, 11+extraLen)
 	if !v.mut.isDeleted("found") {
 		out["found"] = v.item.Found
 	}
@@ -1243,10 +1335,18 @@ func (v *lazyReadFnResult) unwrapExported(depth int, seen map[exportVisitKey]str
 		out["text"] = v.item.Text
 	}
 	if len(v.item.Matches) > 0 && !v.mut.isDeleted("matches") {
-		out["matches"] = v.item.Matches
+		if v.matchesDyn != nil && v.matchesDyn.isDirty() {
+			out["matches"] = normalizeExportedResultSeen(v.matchesDyn, depth+1, seen)
+		} else {
+			out["matches"] = v.item.Matches
+		}
 	}
 	if len(v.item.Suggestions) > 0 && !v.mut.isDeleted("suggestions") {
-		out["suggestions"] = v.item.Suggestions
+		if v.suggestionsDyn != nil && v.suggestionsDyn.isDirty() {
+			out["suggestions"] = normalizeExportedResultSeen(v.suggestionsDyn, depth+1, seen)
+		} else {
+			out["suggestions"] = v.item.Suggestions
+		}
 	}
 	mergeExtraExported(out, v.mut, depth, seen)
 	return out
@@ -1294,6 +1394,91 @@ func jsGrepFnEntryVal(vm *goja.Runtime, item *grepFnEntry) goja.Value {
 
 func jsReadManyResultVal(vm *goja.Runtime, item readManyResult) goja.Value {
 	return vm.NewDynamicObject(&lazyReadManyResult{vm: vm, item: item})
+}
+
+// --- lazyZipGrepHit ---
+
+var zipGrepHitKeys = []string{"entry", "line", "text"}
+
+type lazyZipGrepHit struct {
+	vm   *goja.Runtime
+	item zipGrepHit
+	mut  *lazyStructMut
+}
+
+func (v *lazyZipGrepHit) exportVisitPtr() uintptr { return uintptr(unsafe.Pointer(v)) }
+func (v *lazyZipGrepHit) isDirty() bool           { return v.mut != nil }
+
+func (v *lazyZipGrepHit) hasBase(key string) bool {
+	return key == "entry" || key == "line" || key == "text"
+}
+
+func (v *lazyZipGrepHit) Get(key string) goja.Value {
+	if v.mut.isDeleted(key) {
+		return nil
+	}
+	if ev, ok := v.mut.getExtra(key); ok {
+		return ev
+	}
+	switch key {
+	case "entry":
+		return v.vm.ToValue(v.item.Entry)
+	case "line":
+		return v.vm.ToValue(v.item.Line)
+	case "text":
+		return v.vm.ToValue(v.item.Text)
+	}
+	return nil
+}
+
+func (v *lazyZipGrepHit) Set(key string, val goja.Value) bool {
+	return setLazyStructProp(&v.mut, key, val)
+}
+
+func (v *lazyZipGrepHit) Has(key string) bool {
+	if v.mut.isDeleted(key) {
+		return false
+	}
+	return v.hasBase(key) || v.mut.hasExtra(key)
+}
+
+func (v *lazyZipGrepHit) Delete(key string) bool {
+	return deleteLazyStructProp(&v.mut, key)
+}
+
+func (v *lazyZipGrepHit) Keys() []string {
+	if v.mut == nil {
+		return zipGrepHitKeys
+	}
+	keys := make([]string, 0, len(zipGrepHitKeys)+len(v.mut.extra))
+	for _, k := range zipGrepHitKeys {
+		if !v.mut.isDeleted(k) {
+			keys = append(keys, k)
+		}
+	}
+	return appendExtraKeys(keys, v.mut, v.hasBase)
+}
+
+func (v *lazyZipGrepHit) unwrapExported(depth int, seen map[exportVisitKey]struct{}) any {
+	if v.mut == nil {
+		return v.item
+	}
+	out := make(map[string]any, 3+len(v.mut.extra))
+	if !v.mut.isDeleted("entry") {
+		out["entry"] = v.item.Entry
+	}
+	if !v.mut.isDeleted("line") {
+		out["line"] = v.item.Line
+	}
+	if !v.mut.isDeleted("text") {
+		out["text"] = v.item.Text
+	}
+	mergeExtraExported(out, v.mut, depth, seen)
+	return out
+}
+
+func jsZipGrepHitVal(vm *goja.Runtime, item zipGrepHit) goja.Value {
+	return vm.NewDynamicObject(&lazyZipGrepHit{vm: vm, item: item})
 }
 
 func jsZipEntryInfoVal(vm *goja.Runtime, item zipEntryInfo) goja.Value {

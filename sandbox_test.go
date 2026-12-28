@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"context"
 	"errors"
 	"fmt"
@@ -8848,5 +8849,115 @@ func CallThree() int { return TargetSym() }
 		if r.Error == "" || !strings.Contains(r.Error, "TypeError") || !strings.Contains(r.Error, "unknown option") || !strings.Contains(r.Error, "valid:") {
 			t.Errorf("%s: got err=%q, want TypeError unknown option listing valid keys", tc.code, r.Error)
 		}
+	}
+}
+
+func TestTypedDynamicArray_ObjectIdentityInPlaceAndNestedMutations(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\nfunc Foo() { Bar() }\nfunc Bar() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Object identity (arr[0] === arr[0]), Map keys, in-place property mutation, and export propagation.
+	r1 := runCodeExec(ExecRequest{
+		Cwd:      ws,
+		ReadOnly: true,
+		Code: `
+			const hits = fs.grep("Foo");
+			const sameRef = hits[0] === hits[0];
+			const m = new Map();
+			m.set(hits[0], "seen");
+			const mapHit = m.get(hits[0]) === "seen";
+			hits.forEach(h => { h.tag = "reviewed"; h.extraB = 2; h.extraA = 1; });
+			const keys = Object.keys(hits[0]);
+			return { sameRef, mapHit, readBack: hits[0].tag, keys, hits };
+		`,
+	})
+	if r1.Error != "" {
+		t.Fatalf("r1 failed: %s", r1.Error)
+	}
+	m1 := r1.Result.(map[string]any)
+	if m1["sameRef"] != true || m1["mapHit"] != true || m1["readBack"] != "reviewed" {
+		t.Fatalf("identity/in-place mutation failed: %#v", m1)
+	}
+	// Deterministic ES262 insertion order for extra keys.
+	keysBytes, _ := json.Marshal(m1["keys"])
+	if string(keysBytes) != `["file","line","text","tag","extraB","extraA"]` {
+		t.Fatalf("unexpected deterministic key order: %s", string(keysBytes))
+	}
+	hitsExport := m1["hits"].([]any)
+	h0 := hitsExport[0].(map[string]any)
+	if h0["tag"] != "reviewed" {
+		t.Fatalf("expected in-place mutated tag in exported hits, got %#v", h0)
+	}
+
+	// 2. Nested slice identity & mutation on fs.grepMany (hits) and fs.callers (hitLines/snippets).
+	r2 := runCodeExec(ExecRequest{
+		Cwd:      ws,
+		ReadOnly: true,
+		Code: `
+			const gm = fs.grepMany(["Foo"]);
+			const sameNested = gm[0].hits === gm[0].hits;
+			gm[0].hits[0].note = "annotated";
+			gm[0].hits.push({ file: "added.go", line: 99, text: "added" });
+			const callers = fs.callers("Bar");
+			const sameLines = callers[0].hitLines === callers[0].hitLines;
+			callers[0].hitLines.push(777);
+			return { sameNested, sameLines, gmLen: gm[0].hits.length, gm, callers };
+		`,
+	})
+	if r2.Error != "" {
+		t.Fatalf("r2 failed: %s", r2.Error)
+	}
+	m2 := r2.Result.(map[string]any)
+	if m2["sameNested"] != true || m2["sameLines"] != true {
+		t.Fatalf("nested slice identity failed: %#v", m2)
+	}
+	gmJSON, _ := json.Marshal(m2["gm"])
+	if !strings.Contains(string(gmJSON), `"note":"annotated"`) || !strings.Contains(string(gmJSON), `"added.go"`) {
+		t.Fatalf("expected nested hits mutations in exported grepMany, got: %s", string(gmJSON))
+	}
+	callersJSON, _ := json.Marshal(m2["callers"])
+	if !strings.Contains(string(callersJSON), "777") {
+		t.Fatalf("expected pushed hitLine 777 in exported callers, got: %s", string(callersJSON))
+	}
+
+	// 3. COW materialize preserves previously accessed element identity & mutations + handles cycles safely.
+	r3 := runCodeExec(ExecRequest{
+		Cwd:      ws,
+		ReadOnly: true,
+		Code: `
+			const hits = fs.grep("Foo");
+			const first = hits[0];
+			first.tag = "before-push";
+			hits.push({ file: "z.go", line: 1, text: "z" });
+			const stillSame = hits[0] === first && hits[0].tag === "before-push";
+			first.self = hits;
+			return { stillSame, hits };
+		`,
+	})
+	if r3.Error != "" {
+		t.Fatalf("r3 failed: %s", r3.Error)
+	}
+	m3 := r3.Result.(map[string]any)
+	if m3["stillSame"] != true {
+		t.Fatalf("COW materialize did not preserve cached element identity: %#v", m3)
+	}
+	cJSON, _ := json.Marshal(m3["hits"])
+	if !strings.Contains(string(cJSON), `"[Circular]"`) {
+		t.Fatalf("expected cycle marker in exported hits, got: %s", string(cJSON))
+	}
+
+	// 4. Read-only iteration still returns O(1) unwrapped typed Go slice.
+	r4 := runCodeExec(ExecRequest{
+		Cwd:      ws,
+		ReadOnly: true,
+		Code:     `const hits = fs.grep("Foo"); let n = 0; for (const h of hits) { if (h.line > 0) n++; } return hits;`,
+	})
+	if r4.Error != "" {
+		t.Fatalf("r4 failed: %s", r4.Error)
+	}
+	if _, ok := r4.Result.([]grepHit); !ok {
+		t.Fatalf("expected read-only iterated array to unwrap as []grepHit, got %T", r4.Result)
 	}
 }
