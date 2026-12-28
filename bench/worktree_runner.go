@@ -108,8 +108,8 @@ STRICT RULES:
 		policy = fmt.Sprintf(`BENCHMARK ARM: CODE MODE
 STRICT RULES:
 - Call MCP server "code-mode" directly via call_mcp_tool (do NOT read_file schema JSONs):
-  code_read({code, cwd, sessionId?, vars?, maxOutputBytes?, outputId?, outputOffset?})
-  code_exec({code, cwd, sessionId?, diffMode?, vars?, files?, edits?, dryRun?, atomic?, timeoutMs?})
+  code_read({code?, vars?, cwd?, sessionId?, resetSession?, maxOutputBytes?, timeoutMs?, outputId?, outputOffset?})
+  code_exec({code?, vars?, files?, edits?, cwd?, sessionId?, resetSession?, dryRun?, atomic?, diffMode?, allowShell?, maxOutputBytes?, timeoutMs?, outputId?, outputOffset?})
   Pass cwd: %q on every call (or on first call while reusing sessionId: "bench" for sticky cwd/warm VM). Goja ES6 — fs.*, no await/import. Do NOT use native file read/search/edit tools.
 - Reads (<=9600B/call; return objects, never JSON.stringify null,2): for 2+ known full files (>8KB combined), issue parallel code_read calls (1 file/call) in the SAME turn; use fs.readMany only for <=8KB. APIs: fs.glob(pat?, opts?), fs.list(dir?, opts?), fs.exists(path), fs.callers(sym, glob?, opts?) (->[{file,caller,receiver?,startLine,endLine,hitLines,snippets,text?}]), fs.findSymbol(sym, glob?, opts?), fs.grepFn(re, glob?, opts?), fs.grepMany(pats, globOrDir?, opts?) ({ignore,ignoreCase:true,flags}), fs.symbols(path), fs.readFn(path, symOrArr, maxLines?), fs.readFnAt(path, line, maxLines?), fs.readLines(path, start?, end?), fs.readSmart(pathOrArr, opts?), fs.read(path, start?, end?).
 - Whole-word renames: skip discovery code_read; run grep + fs.replaceAll + sh.check in ONE code_exec (diffMode:'stat') returning ONLY compact counts (not the file array): var f=[...new Set(fs.grep("\\bOld\\b",".",{maxHits:1000}).map(h=>h.file))]; var r=fs.replaceAll(f,"Old","New",{wholeWord:true}); var t=sh.check(verifyCmd); return {n:r.filesChanged,occ:r.totalOccurrences,left:fs.grep("\\bOld\\b",".",{maxHits:20}).length,ok:t.ok,code:t.code}; Summarize counts and verification concisely without listing every changed file.

@@ -204,14 +204,16 @@ func TestPolicyTieredShellConsistency(t *testing.T) {
 		t.Errorf("skills/code-mode/SKILL.md must label all 3 optional fast-check patterns")
 	}
 
-	// Docs and bundled skill must stay synced on fs.replaceAll and must not repeat the false sh.check silent-masking claim.
+	// Docs and bundled skill must stay synced on fs.replaceAll and fs.append and must not repeat the false sh.check silent-masking claim.
 	for name, content := range map[string]string{
 		"README.md":                 readme,
 		"AGENTS.md":                 agents,
 		"skills/code-mode/SKILL.md": skill,
 	} {
-		if !strings.Contains(content, "fs.replaceAll") {
-			t.Errorf("%s must mention fs.replaceAll", name)
+		for _, helper := range []string{"fs.replaceAll", "fs.append"} {
+			if !strings.Contains(content, helper) {
+				t.Errorf("%s must mention %s", name, helper)
+			}
 		}
 	}
 	if strings.Contains(strings.ToLower(skill), "silently masks earlier failures") {
