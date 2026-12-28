@@ -76,6 +76,10 @@ type vmRegExpBudget struct {
 	reflectConstruct     goja.Callable
 	reflectConstructDone bool
 	taMeta               *typedArrayRuntimeMeta
+	numProto             *goja.Object
+	origNumToLocale      goja.Value
+	bigIntProto          *goja.Object
+	origBigIntToLocale   goja.Value
 }
 
 func newVMRegExpBudget() *vmRegExpBudget {

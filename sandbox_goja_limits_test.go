@@ -1465,3 +1465,283 @@ func TestGojaLimits_ArrayCopyMethodsSandboxAndTimeout(t *testing.T) {
 		})
 	}
 }
+
+func TestGojaLimits_ArrayAndTypedArrayToLocaleString(t *testing.T) {
+	wrappedVM, _ := newAllocLimitedVM(t, defaultMaxJSAllocBytes)
+	rawVM := goja.New()
+
+	parityCases := []struct {
+		name string
+		expr string
+	}{
+		{
+			name: "empty array",
+			expr: `[].toLocaleString()`,
+		},
+		{
+			name: "single element array",
+			expr: `[42].toLocaleString()`,
+		},
+		{
+			name: "mixed primitive array",
+			expr: `[1, "two", true, false, -0, NaN, Infinity].toLocaleString()`,
+		},
+		{
+			name: "sparse holes and nullish elements",
+			expr: `(() => { const a = [1, , null, undefined, 2]; return a.toLocaleString(); })()`,
+		},
+		{
+			name: "array-like object with holes",
+			expr: `Array.prototype.toLocaleString.call({ 0: "a", 2: "c", length: 3 })`,
+		},
+		{
+			name: "nested arrays",
+			expr: `[1, [2, 3], [null, [4]]].toLocaleString()`,
+		},
+		{
+			name: "symbol element",
+			expr: `[Symbol("s")].toLocaleString()`,
+		},
+		{
+			name: "empty TypedArray",
+			expr: `new Uint8Array(0).toLocaleString()`,
+		},
+		{
+			name: "Uint8Array",
+			expr: `new Uint8Array([0, 1, 255]).toLocaleString()`,
+		},
+		{
+			name: "Int32Array",
+			expr: `new Int32Array([-10, 0, 123456]).toLocaleString()`,
+		},
+		{
+			name: "Uint32Array",
+			expr: `new Uint32Array([1, 1234567890]).toLocaleString()`,
+		},
+		{
+			name: "Float64Array",
+			expr: `new Float64Array([1.5, -0, NaN, Infinity]).toLocaleString()`,
+		},
+		{
+			name: "BigInt64Array",
+			expr: `new BigInt64Array([-1n, 0n, 42n]).toLocaleString()`,
+		},
+	}
+
+	for _, tc := range parityCases {
+		assertParityString(t, wrappedVM, rawVM, tc.name, tc.expr)
+	}
+
+	t.Run("cyclic arrays return empty string for back-edges", func(t *testing.T) {
+		got, err := wrappedVM.RunString(`
+			(() => {
+				const a = [1];
+				a.push(a);
+				const selfRes = a.toLocaleString();
+
+				const x = ["x"];
+				const y = ["y", x];
+				x.push(y);
+				const mutualRes = x.toLocaleString();
+
+				// Verify active set is cleaned up after a thrown error.
+				const bad = [{ toLocaleString() { throw new Error("boom"); } }];
+				bad.push(bad);
+				try { bad.toLocaleString(); } catch (_) {}
+				bad[0] = "ok";
+				const recoveredRes = bad.toLocaleString();
+
+				return [selfRes, mutualRes, recoveredRes].join("|");
+			})()
+		`)
+		if err != nil {
+			t.Fatalf("unexpected error on cyclic arrays: %v", err)
+		}
+		if got.String() != "1,|x,y,|ok," {
+			t.Fatalf("cyclic arrays result = %q, want %q", got.String(), "1,|x,y,|ok,")
+		}
+	})
+
+	t.Run("forwards locale arguments to element toLocaleString and preserves primitive this", func(t *testing.T) {
+		got, err := wrappedVM.RunString(`
+			(() => {
+				const arr = [
+					{ toLocaleString(loc, opts) { return loc + ":" + opts.style; } },
+					null,
+					{ toLocaleString(loc, opts) { return loc + "/" + opts.currency; } },
+				];
+				const arrRes = arr.toLocaleString("en-US", { style: "currency", currency: "USD" });
+
+				const origNum = Number.prototype.toLocaleString;
+				Number.prototype.toLocaleString = function(loc, opts) {
+					"use strict";
+					return typeof this + ":" + String(this) + ":" + loc + ":" + opts.tag;
+				};
+				try {
+					const taRes = new Uint16Array([7, 8]).toLocaleString("de-DE", { tag: "ok" });
+					return arrRes + "||" + taRes;
+				} finally {
+					Number.prototype.toLocaleString = origNum;
+				}
+			})()
+		`)
+		if err != nil {
+			t.Fatalf("unexpected error forwarding arguments: %v", err)
+		}
+		want := "en-US:currency,,en-US/USD||number:7:de-DE:ok,number:8:de-DE:ok"
+		if got.String() != want {
+			t.Fatalf("argument forwarding result = %q, want %q", got.String(), want)
+		}
+	})
+
+	t.Run("invalid receivers and non-callable toLocaleString throw TypeError", func(t *testing.T) {
+		errCases := []struct {
+			name string
+			expr string
+		}{
+			{name: "Array null this", expr: `Array.prototype.toLocaleString.call(null)`},
+			{name: "Array undefined this", expr: `Array.prototype.toLocaleString.call(undefined)`},
+			{name: "non-callable element toLocaleString", expr: `[{ toLocaleString: 123 }].toLocaleString()`},
+			{name: "null-prototype element without toLocaleString", expr: `[Object.create(null)].toLocaleString()`},
+			{name: "element toLocaleString returning Symbol", expr: `[{ toLocaleString() { return Symbol("x"); } }].toLocaleString()`},
+			{name: "TypedArray null this", expr: `Uint8Array.prototype.toLocaleString.call(null)`},
+			{name: "TypedArray undefined this", expr: `Uint8Array.prototype.toLocaleString.call(undefined)`},
+			{name: "TypedArray plain object receiver", expr: `Uint8Array.prototype.toLocaleString.call({ length: 2, 0: 1, 1: 2 })`},
+			{name: "TypedArray Array receiver", expr: `Uint8Array.prototype.toLocaleString.call([1, 2, 3])`},
+			{name: "TypedArray primitive receiver", expr: `Uint8Array.prototype.toLocaleString.call(42)`},
+		}
+		for _, tc := range errCases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := wrappedVM.RunString(tc.expr)
+				if err == nil || !strings.Contains(err.Error(), "TypeError") {
+					t.Fatalf("expected TypeError for %s, got: %v", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("mutating callback returning large strings is bounded", func(t *testing.T) {
+		tightVM, _ := newAllocLimitedVM(t, 1024)
+		_, err := tightVM.RunString(`
+			const arr = [
+				{ toLocaleString() { arr.push("z"); return "a".repeat(600); } },
+				{ toLocaleString() { return "b".repeat(600); } },
+			];
+			arr.toLocaleString();
+		`)
+		if err == nil || !strings.Contains(err.Error(), "RangeError") {
+			t.Fatalf("expected RangeError for mutating oversized toLocaleString, got: %v", err)
+		}
+	})
+
+	t.Run("in-loop deadline enforcement for Array and TypedArray", func(t *testing.T) {
+		tmp := t.TempDir()
+		for _, tc := range []struct {
+			name string
+			code string
+		}{
+			{
+				name: "Array.prototype.toLocaleString",
+				code: `Array.prototype.toLocaleString.call({ length: 10000000 })`,
+			},
+			{
+				name: "TypedArray.prototype.toLocaleString",
+				code: `new Uint8Array(6000000).toLocaleString()`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				start := time.Now()
+				res := runCodeExec(ExecRequest{
+					Cwd:       tmp,
+					ReadOnly:  true,
+					TimeoutMs: 100,
+					Code:      tc.code,
+				})
+				elapsed := time.Since(start)
+				if res.Error == "" {
+					t.Fatalf("expected timeout error for %s, got result=%#v", tc.name, res.Result)
+				}
+				if !strings.Contains(res.Error, "timeout") {
+					t.Fatalf("expected timeout error for %s, got: %s", tc.name, res.Error)
+				}
+				if elapsed > 2*time.Second {
+					t.Fatalf("%s hung for %v despite 100ms timeout", tc.name, elapsed)
+				}
+			})
+		}
+	})
+
+	t.Run("sandbox code_read blocks all three exploit payloads", func(t *testing.T) {
+		tmp := t.TempDir()
+
+		t.Run("Array.prototype.toLocaleString oversized allocation", func(t *testing.T) {
+			res := runCodeExec(ExecRequest{
+				Cwd:       tmp,
+				ReadOnly:  true,
+				TimeoutMs: 5000,
+				Code:      `const chunk = "a".repeat(1024 * 1024); return new Array(25).fill(chunk).toLocaleString().length;`,
+			})
+			if !strings.Contains(res.Error, "RangeError") || !strings.Contains(res.Error, "Array.prototype.toLocaleString") {
+				t.Fatalf("expected RangeError from Array.prototype.toLocaleString, got error=%q result=%#v", res.Error, res.Result)
+			}
+		})
+
+		t.Run("Uint32Array.prototype.toLocaleString oversized allocation", func(t *testing.T) {
+			res := runCodeExec(ExecRequest{
+				Cwd:       tmp,
+				ReadOnly:  true,
+				TimeoutMs: 5000,
+				Code:      `return new Uint32Array(2 * 1024 * 1024).fill(1234567890).toLocaleString().length;`,
+			})
+			if !strings.Contains(res.Error, "RangeError") || !strings.Contains(res.Error, "TypedArray.prototype.toLocaleString") {
+				t.Fatalf("expected RangeError from TypedArray.prototype.toLocaleString, got error=%q result=%#v", res.Error, res.Result)
+			}
+		})
+
+		t.Run("Array.prototype.toLocaleString huge array-like does not hang", func(t *testing.T) {
+			start := time.Now()
+			res := runCodeExec(ExecRequest{
+				Cwd:       tmp,
+				ReadOnly:  true,
+				TimeoutMs: 300,
+				Code:      `Array.prototype.toLocaleString.call({length: 50000000}); return "done";`,
+			})
+			elapsed := time.Since(start)
+			if res.Error == "" {
+				t.Fatalf("expected error for huge array-like toLocaleString, got result=%#v", res.Result)
+			}
+			if !strings.Contains(res.Error, "RangeError") {
+				t.Fatalf("expected RangeError for huge array-like toLocaleString, got: %s", res.Error)
+			}
+			if elapsed > time.Second {
+				t.Fatalf("huge array-like toLocaleString took %v (expected immediate rejection)", elapsed)
+			}
+		})
+	})
+}
+
+func TestGojaLimits_TypedArrayToLocaleStringRespectsPriorTurnPrototypeOverride(t *testing.T) {
+	ws := t.TempDir()
+	sessID := "ta-tolocale-override-" + t.Name()
+	r1 := runCodeExec(ExecRequest{
+		Cwd:       ws,
+		ReadOnly:  true,
+		SessionId: sessID,
+		Code:      `Number.prototype.toLocaleString = function() { return "N:" + this; }; "ok"`,
+	})
+	if r1.Error != "" {
+		t.Fatalf("turn 1 failed: %s", r1.Error)
+	}
+	r2 := runCodeExec(ExecRequest{
+		Cwd:       ws,
+		ReadOnly:  true,
+		SessionId: sessID,
+		Code:      `new Uint8Array([1, 2, 3]).toLocaleString()`,
+	})
+	if r2.Error != "" {
+		t.Fatalf("turn 2 failed: %s", r2.Error)
+	}
+	if got, _ := r2.Result.(string); got != "N:1,N:2,N:3" {
+		t.Fatalf("expected prior-turn Number.prototype.toLocaleString override to apply, got %q", got)
+	}
+}
