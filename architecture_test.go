@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestPersistentSessionStateAndIsolation(t *testing.T) {
@@ -992,6 +993,9 @@ func TestCheckFailureSummaryPrioritizesTestFailureAnchors(t *testing.T) {
 	if !strings.Contains(res.FailedChecks[0], "--- FAIL: TestRealFailure (0.01s)") {
 		t.Fatalf("expected failed check summary to prioritize '--- FAIL:', got: %q", res.FailedChecks[0])
 	}
+	if !strings.Contains(res.FailedChecks[0], "file_test.go:42: boom") {
+		t.Fatalf("expected failed check summary to inline assertion detail line, got: %q", res.FailedChecks[0])
+	}
 
 	// When Matches is filled before the failure line, Tail package-level FAIL still beats incidental PANIC.
 	c := checkResult{
@@ -1000,6 +1004,36 @@ func TestCheckFailureSummaryPrioritizesTestFailureAnchors(t *testing.T) {
 	}
 	if got := c.failureSummary(); got != "FAIL\tMarket-bot/cmd/realbot\t22.5s" {
 		t.Fatalf("expected tail package FAIL summary, got: %q", got)
+	}
+
+	// Nested subtest header and assertion line are included; sibling top-level test and FAIL stop collection.
+	sub := checkResult{
+		Matches: []string{"--- FAIL: TestOuter (0.00s)", "    --- FAIL: TestOuter/sub (0.00s)", "--- FAIL: TestOther (0.00s)"},
+		Tail: []string{
+			"--- FAIL: TestOuter (0.00s)",
+			"    --- FAIL: TestOuter/sub (0.00s)",
+			"        fees_test.go:222: got +Inf, want 0",
+			"--- FAIL: TestOther (0.00s)",
+			"        other_test.go:10: unrelated",
+			"FAIL",
+		},
+	}
+	wantSub := "--- FAIL: TestOuter (0.00s) | --- FAIL: TestOuter/sub (0.00s) | fees_test.go:222: got +Inf, want 0"
+	if got := sub.failureSummary(); got != wantSub {
+		t.Fatalf("unexpected subtest failure summary:\ngot:  %q\nwant: %q", got, wantSub)
+	}
+
+	// Oversized detail line is UTF-8 truncated to maxFailureSummaryBytes.
+	longUTF8 := checkResult{
+		Matches: []string{"FAIL: boom"},
+		Tail:    []string{"FAIL: boom", strings.Repeat("🔥", 200)},
+	}
+	gotLong := longUTF8.failureSummary()
+	if len(gotLong) > maxFailureSummaryBytes || !strings.HasSuffix(gotLong, "...") {
+		t.Fatalf("expected bounded UTF-8 truncated summary (<=%d bytes with ...), got len=%d: %q", maxFailureSummaryBytes, len(gotLong), gotLong)
+	}
+	if !utf8.ValidString(gotLong) {
+		t.Fatalf("expected valid UTF-8 summary, got: %q", gotLong)
 	}
 }
 

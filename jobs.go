@@ -353,15 +353,72 @@ func failureSummaryAnchorTier(trimmed string) int {
 	return 0
 }
 
+const (
+	maxFailureSummaryBytes       = 420
+	maxFailureSummaryDetailLines = 3
+)
+
+func isFailureSummaryStopLine(raw, trimmed string) bool {
+	if trimmed == "FAIL" ||
+		trimmed == "PASS" ||
+		strings.HasPrefix(trimmed, "FAIL\t") ||
+		strings.HasPrefix(trimmed, "FAIL ") ||
+		strings.HasPrefix(trimmed, "ok\t") {
+		return true
+	}
+	// Stop at a subsequent unindented top-level Go test failure banner, while
+	// still keeping indented subtest headers ("    --- FAIL: TestOuter/sub").
+	if strings.HasPrefix(trimmed, "--- FAIL: ") && !strings.HasPrefix(raw, " ") && !strings.HasPrefix(raw, "\t") {
+		return true
+	}
+	return false
+}
+
+func appendFailureSummaryDetails(anchor string, list []string, idx int) string {
+	var b strings.Builder
+	b.WriteString(anchor)
+	added := 0
+	for i := idx + 1; i < len(list) && added < maxFailureSummaryDetailLines; i++ {
+		raw := list[i]
+		next := strings.TrimSpace(raw)
+		if next == "" {
+			continue
+		}
+		if next == "FAIL" && strings.Contains(anchor, "[build failed]") {
+			continue
+		}
+		if isFailureSummaryStopLine(raw, next) {
+			break
+		}
+		if b.Len()+3+len(next) > maxFailureSummaryBytes {
+			rem := maxFailureSummaryBytes - b.Len() - 6 // " | " + "..."
+			if rem > 16 {
+				b.WriteString(" | ")
+				b.WriteString(trimUTF8Prefix(next, rem))
+				b.WriteString("...")
+			}
+			break
+		}
+		b.WriteString(" | ")
+		b.WriteString(next)
+		added++
+	}
+	return b.String()
+}
+
 func (c checkResult) failureSummary() string {
 	var msg string
 	bestTier := 0
+	var bestList []string
+	bestIdx := -1
 	for _, list := range [][]string{c.Matches, c.Tail} {
-		for _, raw := range list {
+		for i, raw := range list {
 			trimmed := strings.TrimSpace(raw)
 			if tier := failureSummaryAnchorTier(trimmed); tier > bestTier {
 				bestTier = tier
 				msg = trimmed
+				bestList = list
+				bestIdx = i
 				if bestTier == 2 {
 					break
 				}
@@ -374,12 +431,29 @@ func (c checkResult) failureSummary() string {
 	if msg == "" {
 		if len(c.Matches) > 0 {
 			msg = strings.TrimSpace(c.Matches[0])
+			bestList = c.Matches
+			bestIdx = 0
 		} else if len(c.Tail) > 0 {
 			msg = strings.TrimSpace(c.Tail[len(c.Tail)-1])
+			bestList = c.Tail
+			bestIdx = len(c.Tail) - 1
 		}
 	}
-	if len(msg) > 140 {
-		msg = msg[:140] + "..."
+	if msg == "" {
+		return ""
+	}
+	if len(msg) > maxFailureSummaryBytes {
+		return trimUTF8Prefix(msg, maxFailureSummaryBytes-3) + "..."
+	}
+	// Prefer c.Tail as the source of follow-up detail lines because c.Matches
+	// omits non-matching assertion lines when contextLines == 0.
+	for i, raw := range c.Tail {
+		if strings.TrimSpace(raw) == msg {
+			return appendFailureSummaryDetails(msg, c.Tail, i)
+		}
+	}
+	if bestIdx >= 0 && len(bestList) > bestIdx {
+		return appendFailureSummaryDetails(msg, bestList, bestIdx)
 	}
 	return msg
 }
