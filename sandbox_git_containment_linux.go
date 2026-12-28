@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"sync"
 	"syscall"
@@ -379,9 +380,13 @@ func validateGitObjectsDirEntriesWithLimit(ctx context.Context, objectsDir, boun
 			return nil
 		}
 		if errors.Is(err, syscall.ENOTDIR) {
-			return fmt.Errorf("git objects path %q is not a directory", objectsDir)
+			// On some Linux/Android kernels (e.g., 6.1 f2fs) and BSDs, O_DIRECTORY|O_NOFOLLOW
+			// returns ENOTDIR instead of ELOOP for a leaf symlink.
+			if fi, lerr := os.Lstat(cleanObjects); lerr != nil || fi.Mode()&os.ModeSymlink == 0 {
+				return fmt.Errorf("git objects path %q is not a directory", objectsDir)
+			}
 		}
-		if errors.Is(err, syscall.ELOOP) {
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
 			resolved, rerr := safepath.ResolveCanonicalPath(cleanObjects)
 			if rerr != nil {
 				return fmt.Errorf("failed to resolve git objects directory %q: %w", objectsDir, rerr)
@@ -396,6 +401,9 @@ func validateGitObjectsDirEntriesWithLimit(ctx context.Context, objectsDir, boun
 			objectsFD, err = openDirNoFollowWithEINTR(cleanObjects)
 			if err != nil {
 				if errors.Is(err, syscall.ENOENT) {
+					if fp != nil {
+						fp.recordAbsent(cleanObjects)
+					}
 					return nil
 				}
 				if errors.Is(err, syscall.ENOTDIR) {

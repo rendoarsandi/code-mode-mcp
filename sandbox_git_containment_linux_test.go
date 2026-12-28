@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func buildLinuxDirent64Record(ino uint64, dtype uint8, name string) []byte {
@@ -248,4 +249,225 @@ func TestScanGitContainmentDirEntriesState_ELOOPFailsClosed(t *testing.T) {
 	if !fp.overflow {
 		t.Fatalf("expected fingerprint to be marked uncacheable on ELOOP")
 	}
+}
+
+func TestValidateGitObjectsDirEntriesWithLimit_Branches(t *testing.T) {
+	t.Run("empty_boundary_or_objects_dir", func(t *testing.T) {
+		ws := mustCanonicalTempDir(t)
+		objectsDir := filepath.Join(ws, ".git", "objects")
+		if err := validateGitObjectsDirEntriesWithLimit(context.Background(), "", ws, nil, 10, map[string]bool{}, nil); err != nil {
+			t.Fatalf("expected nil for empty objectsDir, got %v", err)
+		}
+		if err := validateGitObjectsDirEntriesWithLimit(context.Background(), objectsDir, "", nil, 10, map[string]bool{}, nil); err != nil {
+			t.Fatalf("expected nil for empty boundary, got %v", err)
+		}
+	})
+
+	t.Run("canceled_context", func(t *testing.T) {
+		ws := mustCanonicalTempDir(t)
+		objectsDir := filepath.Join(ws, ".git", "objects")
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := validateGitObjectsDirEntriesWithLimit(ctx, objectsDir, ws, nil, 10, map[string]bool{}, nil)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	})
+
+	t.Run("enoent_records_absent_and_invalidates_when_created", func(t *testing.T) {
+		ws := mustCanonicalTempDir(t)
+		objectsDir := filepath.Join(ws, ".git", "objects")
+		fp := newGitValidationFingerprint(64)
+		if err := validateGitObjectsDirEntriesWithLimit(context.Background(), objectsDir, ws, nil, 10, map[string]bool{}, fp); err != nil {
+			t.Fatalf("expected nil for missing objectsDir, got %v", err)
+		}
+		fp.finalize()
+		now := time.Now().Add(10 * time.Second)
+		if !fp.hasSeen(objectsDir) {
+			t.Fatalf("expected fingerprint to record absent objectsDir %q", objectsDir)
+		}
+		if !fp.cacheable(now, gitValidationTimestampGuardWindow) {
+			t.Fatalf("expected absent fingerprint to be cacheable")
+		}
+		if !fp.verify(now, gitValidationTimestampGuardWindow) {
+			t.Fatalf("expected absent fingerprint to verify while directory is still missing")
+		}
+		mustMkdirAll(t, objectsDir)
+		if fp.verify(time.Now().Add(10*time.Second), gitValidationTimestampGuardWindow) {
+			t.Fatalf("expected absent fingerprint to invalidate after objectsDir appears")
+		}
+	})
+
+	t.Run("enotdir_regular_file_rejected", func(t *testing.T) {
+		ws := mustCanonicalTempDir(t)
+		objectsFile := filepath.Join(ws, ".git", "objects")
+		mustMkdirAll(t, filepath.Dir(objectsFile))
+		mustWriteFile(t, objectsFile, "not a dir\n")
+		err := validateGitObjectsDirEntriesWithLimit(context.Background(), objectsFile, ws, nil, 10, map[string]bool{}, nil)
+		if err == nil || !strings.Contains(err.Error(), "is not a directory") {
+			t.Fatalf("expected 'is not a directory' error, got %v", err)
+		}
+	})
+
+	t.Run("symlink_dangling_in_workspace_records_absent", func(t *testing.T) {
+		ws := mustCanonicalTempDir(t)
+		gitDir := filepath.Join(ws, ".git")
+		mustMkdirAll(t, gitDir)
+		missingTarget := filepath.Join(ws, "does-not-exist")
+		objectsLink := filepath.Join(gitDir, "objects")
+		mustSymlink(t, missingTarget, objectsLink)
+		fp := newGitValidationFingerprint(64)
+		if err := validateGitObjectsDirEntriesWithLimit(context.Background(), objectsLink, ws, nil, 10, map[string]bool{}, fp); err != nil {
+			t.Fatalf("expected nil for dangling in-workspace symlink, got %v", err)
+		}
+		fp.finalize()
+		now := time.Now().Add(10 * time.Second)
+		if !fp.hasSeen(objectsLink) || !fp.hasSeen(missingTarget) {
+			t.Fatalf("expected fingerprint to record both symlink and absent target")
+		}
+		if !fp.cacheable(now, gitValidationTimestampGuardWindow) {
+			t.Fatalf("expected dangling symlink fingerprint to be cacheable (overflow=%v)", fp.overflow)
+		}
+		if !fp.verify(now, gitValidationTimestampGuardWindow) {
+			t.Fatalf("expected dangling symlink fingerprint to verify while target is absent")
+		}
+		mustMkdirAll(t, missingTarget)
+		if fp.verify(time.Now().Add(10*time.Second), gitValidationTimestampGuardWindow) {
+			t.Fatalf("expected dangling symlink fingerprint to invalidate after target appears")
+		}
+	})
+
+	t.Run("symlink_loop_rejected", func(t *testing.T) {
+		ws := mustCanonicalTempDir(t)
+		gitDir := filepath.Join(ws, ".git")
+		mustMkdirAll(t, gitDir)
+		objectsLink := filepath.Join(gitDir, "objects")
+		loopLink := filepath.Join(gitDir, "objects-loop")
+		mustSymlink(t, loopLink, objectsLink)
+		mustSymlink(t, objectsLink, loopLink)
+		err := validateGitObjectsDirEntriesWithLimit(context.Background(), objectsLink, ws, nil, 10, map[string]bool{}, nil)
+		if err == nil || !strings.Contains(err.Error(), "failed to resolve git objects directory") {
+			t.Fatalf("expected resolve failure for symlink loop, got %v", err)
+		}
+	})
+
+	t.Run("symlink_escaping_workspace_rejected", func(t *testing.T) {
+		outside := mustCanonicalTempDir(t)
+		ws := mustCanonicalTempDir(t)
+		gitDir := filepath.Join(ws, ".git")
+		mustMkdirAll(t, gitDir)
+		objectsLink := filepath.Join(gitDir, "objects")
+		mustSymlink(t, outside, objectsLink)
+		err := validateGitObjectsDirEntriesWithLimit(context.Background(), objectsLink, ws, nil, 10, map[string]bool{}, nil)
+		if err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+			t.Fatalf("expected 'escapes workspace root' error, got %v", err)
+		}
+	})
+
+	t.Run("symlink_to_outside_regular_file_rejected_as_escape", func(t *testing.T) {
+		outside := mustCanonicalTempDir(t)
+		outsideFile := filepath.Join(outside, "secret")
+		mustWriteFile(t, outsideFile, "secret\n")
+		ws := mustCanonicalTempDir(t)
+		gitDir := filepath.Join(ws, ".git")
+		mustMkdirAll(t, gitDir)
+		objectsLink := filepath.Join(gitDir, "objects")
+		mustSymlink(t, outsideFile, objectsLink)
+		err := validateGitObjectsDirEntriesWithLimit(context.Background(), objectsLink, ws, nil, 10, map[string]bool{}, nil)
+		if err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+			t.Fatalf("expected 'escapes workspace root' error for outside file symlink, got %v", err)
+		}
+	})
+
+	t.Run("symlink_to_regular_file_rejected", func(t *testing.T) {
+		ws := mustCanonicalTempDir(t)
+		targetFile := filepath.Join(ws, "not_a_dir")
+		mustWriteFile(t, targetFile, "file\n")
+		gitDir := filepath.Join(ws, ".git")
+		mustMkdirAll(t, gitDir)
+		objectsLink := filepath.Join(gitDir, "objects")
+		mustSymlink(t, targetFile, objectsLink)
+		err := validateGitObjectsDirEntriesWithLimit(context.Background(), objectsLink, ws, nil, 10, map[string]bool{}, nil)
+		if err == nil || !strings.Contains(err.Error(), "is not a directory") {
+			t.Fatalf("expected 'is not a directory' error for symlink to file, got %v", err)
+		}
+	})
+
+	t.Run("symlink_in_workspace_single_hop_cacheable_and_nested_escape", func(t *testing.T) {
+		outside := mustCanonicalTempDir(t)
+		outsideFile := filepath.Join(outside, "secret.obj")
+		mustWriteFile(t, outsideFile, "secret\n")
+
+		ws := mustCanonicalTempDir(t)
+		realObjects := filepath.Join(ws, "shared_objects")
+		mustMkdirAll(t, filepath.Join(realObjects, "aa"))
+		mustWriteFile(t, filepath.Join(realObjects, "aa", "obj1"), "blob\n")
+		gitDir := filepath.Join(ws, ".git")
+		mustMkdirAll(t, gitDir)
+		objectsLink := filepath.Join(gitDir, "objects")
+		mustSymlink(t, realObjects, objectsLink)
+
+		visited := 0
+		fp := newGitValidationFingerprint(64)
+		if err := validateGitObjectsDirEntriesWithLimit(context.Background(), objectsLink, ws, &visited, 100, map[string]bool{}, fp); err != nil {
+			t.Fatalf("expected valid single-hop symlink to succeed, got %v", err)
+		}
+		if visited < 2 {
+			t.Fatalf("expected visited>=2, got %d", visited)
+		}
+		if !fp.hasSeen(objectsLink) || !fp.hasSeen(realObjects) {
+			t.Fatalf("expected fingerprint to record both symlink and canonical objects dir")
+		}
+		if fp.overflow || !fp.cacheable(time.Now().Add(10*time.Second), gitValidationTimestampGuardWindow) {
+			t.Fatalf("expected single-hop symlink fingerprint to stay cacheable (overflow=%v)", fp.overflow)
+		}
+
+		mustSymlink(t, outsideFile, filepath.Join(realObjects, "aa", "escape"))
+		visited = 0
+		err := validateGitObjectsDirEntriesWithLimit(context.Background(), objectsLink, ws, &visited, 100, map[string]bool{}, nil)
+		if err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
+			t.Fatalf("expected nested escaping symlink error, got %v", err)
+		}
+	})
+
+	t.Run("symlink_in_workspace_multi_hop_marks_uncacheable", func(t *testing.T) {
+		ws := mustCanonicalTempDir(t)
+		realObjects := filepath.Join(ws, "real_objects")
+		mustMkdirAll(t, realObjects)
+		hop1 := filepath.Join(ws, "hop1")
+		mustSymlink(t, realObjects, hop1)
+		gitDir := filepath.Join(ws, ".git")
+		mustMkdirAll(t, gitDir)
+		objectsLink := filepath.Join(gitDir, "objects")
+		mustSymlink(t, hop1, objectsLink)
+
+		fp := newGitValidationFingerprint(64)
+		if err := validateGitObjectsDirEntriesWithLimit(context.Background(), objectsLink, ws, nil, 100, map[string]bool{}, fp); err != nil {
+			t.Fatalf("expected valid multi-hop symlink chain to succeed, got %v", err)
+		}
+		if !fp.overflow || fp.cacheable(time.Now().Add(10*time.Second), gitValidationTimestampGuardWindow) {
+			t.Fatalf("expected multi-hop symlink chain to mark fingerprint uncacheable (overflow=%v)", fp.overflow)
+		}
+	})
+
+	t.Run("open_error_enametoolong", func(t *testing.T) {
+		ws := mustCanonicalTempDir(t)
+		overlong := filepath.Join(ws, strings.Repeat("a", 300))
+		err := validateGitObjectsDirEntriesWithLimit(context.Background(), overlong, ws, nil, 10, map[string]bool{}, nil)
+		if err == nil || !strings.Contains(err.Error(), "failed to stat git objects directory") || !errors.Is(err, syscall.ENAMETOOLONG) {
+			t.Fatalf("expected ENAMETOOLONG open failure, got %v", err)
+		}
+	})
+
+	t.Run("enumeration_entry_limit_exceeded", func(t *testing.T) {
+		ws := mustCanonicalTempDir(t)
+		objectsDir := filepath.Join(ws, ".git", "objects")
+		mustMkdirAll(t, filepath.Join(objectsDir, "00"))
+		mustMkdirAll(t, filepath.Join(objectsDir, "01"))
+		visited := 0
+		err := validateGitObjectsDirEntriesWithLimit(context.Background(), objectsDir, ws, &visited, 1, map[string]bool{}, nil)
+		if err == nil || !strings.Contains(err.Error(), "entry count exceeds limit (1)") {
+			t.Fatalf("expected entry limit error, got %v", err)
+		}
+	})
 }
