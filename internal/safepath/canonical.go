@@ -17,6 +17,15 @@ const (
 	DefaultMaxDirCacheEntries = 4096
 )
 
+type pathKind uint8
+
+const (
+	pathKindMissing pathKind = iota
+	pathKindDir
+	pathKindSymlink
+	pathKindOther
+)
+
 // ErrPathEscapesRoot is returned by root-bounded canonical path resolution
 // when the target path or any intermediate/leaf symlink hop leaves realRoot.
 var ErrPathEscapesRoot = errors.New("path escapes workspace root")
@@ -158,7 +167,7 @@ func (c *CanonicalDirCache) lookupDeepestAncestor(dir string) (string, string, [
 		return c.seededRoot, c.seededRoot, nil, true
 	}
 	if len(c.entries) == 0 {
-		if rel, ok := RelWithinRoot(c.seededRoot, dir); ok {
+		if rel, ok := relWithinCleanRoot(c.seededRoot, dir); ok {
 			if rel == "." {
 				return c.seededRoot, c.seededRoot, nil, true
 			}
@@ -498,68 +507,108 @@ func ResolveCanonicalPathWithinRootWithCache(realRoot, target string, cache *Can
 			return "", ErrPathEscapesRoot
 		}
 	}
-	relTarget, ok := RelWithinRoot(cleanRoot, cleanTarget)
+	relTarget, ok := relWithinCleanRoot(cleanRoot, cleanTarget)
 	if !ok {
 		return "", ErrPathEscapesRoot
 	}
+	resolved, _, err := resolveCleanCanonicalPathWithinRootWithCache(cleanRoot, target, cleanTarget, relTarget, cache)
+	return resolved, err
+}
+
+// ResolveCleanPathWithinRootWithCache resolves an already-clean absolute
+// target path within an already-clean canonical root, returning both the
+// canonical absolute path and its root-relative path.
+//
+// On POSIX platforms, callers must ensure both cleanRoot and cleanTarget
+// satisfy IsCleanAbsPath. On non-POSIX platforms, containment checks fall back
+// to RelWithinRoot.
+func ResolveCleanPathWithinRootWithCache(cleanRoot, cleanTarget string, cache *CanonicalDirCache) (string, string, error) {
+	if cleanRoot == "" || cleanTarget == "" {
+		return "", "", ErrPathEscapesRoot
+	}
+	relTarget, ok := relWithinCleanRoot(cleanRoot, cleanTarget)
+	if !ok {
+		return "", "", ErrPathEscapesRoot
+	}
+	return resolveCleanCanonicalPathWithinRootWithCache(cleanRoot, cleanTarget, cleanTarget, relTarget, cache)
+}
+
+func resolveCleanCanonicalPathWithinRootWithCache(cleanRoot, origTarget, cleanTarget, relTarget string, cache *CanonicalDirCache) (string, string, error) {
 	if relTarget == "." {
-		return cleanRoot, nil
+		return cleanRoot, ".", nil
 	}
 
+	var (
+		resolved string
+		err      error
+	)
 	if cache == nil || cache.IsDisabled() {
 		segs := strings.Split(relTarget, string(filepath.Separator))
 		hops := 0
-		resolved, _, _, err := resolveBoundedSegments(cleanRoot, target, cleanRoot, segs, &hops)
-		return resolved, err
-	}
-
-	parentDir, leaf, ok := splitCleanAbs(cleanTarget)
-	if !ok {
-		parentDir = filepath.Dir(cleanTarget)
-		if parentDir == cleanTarget {
-			return cleanRoot, nil
-		}
-		leaf = filepath.Base(cleanTarget)
-	}
-
-	logicalCur, canonCur, parentSegs, hit := cache.lookupDeepestAncestor(parentDir)
-	if hit && !IsWithinRoot(cleanRoot, canonCur) {
-		hit = false
-		logicalCur = ""
-		canonCur = ""
-		parentSegs = nil
-	}
-	var pending []dirCacheEntry
-
-	if !hit {
-		relParent, ok := RelWithinRoot(cleanRoot, parentDir)
+		resolved, _, _, err = resolveBoundedSegments(cleanRoot, origTarget, cleanRoot, segs, &hops)
+	} else {
+		parentDir, leaf, ok := splitCleanAbs(cleanTarget)
 		if !ok {
-			return "", ErrPathEscapesRoot
+			parentDir = filepath.Dir(cleanTarget)
+			if parentDir == cleanTarget {
+				return cleanRoot, ".", nil
+			}
+			leaf = filepath.Base(cleanTarget)
 		}
-		canonRoot, err := filepath.EvalSymlinks(cleanRoot)
-		if err != nil {
-			return "", err
+
+		logicalCur, canonCur, parentSegs, hit := cache.lookupDeepestAncestor(parentDir)
+		if hit && !isWithinCleanRoot(cleanRoot, canonCur) {
+			hit = false
+			logicalCur = ""
+			canonCur = ""
+			parentSegs = nil
 		}
-		fi, lerr := os.Lstat(canonRoot)
-		if lerr != nil {
-			return "", lerr
+		var pending []dirCacheEntry
+
+		if !hit {
+			relParent, ok := relWithinCleanRoot(cleanRoot, parentDir)
+			if !ok {
+				return "", "", ErrPathEscapesRoot
+			}
+			canonRoot, evalErr := filepath.EvalSymlinks(cleanRoot)
+			if evalErr != nil {
+				return "", "", evalErr
+			}
+			kind, lerr := lstatPathKind(canonRoot)
+			if lerr != nil {
+				return "", "", lerr
+			}
+			if kind == pathKindMissing {
+				return "", "", &os.PathError{Op: "lstat", Path: canonRoot, Err: os.ErrNotExist}
+			}
+			if kind != pathKindDir || !isWithinCleanRoot(cleanRoot, canonRoot) {
+				return "", "", ErrPathEscapesRoot
+			}
+			logicalCur = cleanRoot
+			canonCur = canonRoot
+			pending = append(pending, dirCacheEntry{logical: cleanRoot, canonical: canonRoot})
+			if relParent != "." {
+				parentSegs = strings.Split(relParent, string(filepath.Separator))
+			}
 		}
-		if !fi.IsDir() || !IsWithinRoot(cleanRoot, canonRoot) {
-			return "", ErrPathEscapesRoot
-		}
-		logicalCur = cleanRoot
-		canonCur = canonRoot
-		pending = append(pending, dirCacheEntry{logical: cleanRoot, canonical: canonRoot})
-		if relParent != "." {
-			parentSegs = strings.Split(relParent, string(filepath.Separator))
+
+		if len(parentSegs) == 0 {
+			resolved, err = resolveCachedParentLeafBounded(cleanRoot, origTarget, cleanTarget, parentDir, leaf, canonCur, pending, cache)
+		} else {
+			resolved, err = walkCanonicalSegmentsBounded(cleanRoot, origTarget, logicalCur, canonCur, parentSegs, leaf, pending, cache)
 		}
 	}
-
-	if len(parentSegs) == 0 {
-		return resolveCachedParentLeafBounded(cleanRoot, target, cleanTarget, parentDir, leaf, canonCur, pending, cache)
+	if err != nil {
+		return "", "", err
 	}
-
-	return walkCanonicalSegmentsBounded(cleanRoot, target, logicalCur, canonCur, parentSegs, leaf, pending, cache)
+	if resolved == cleanTarget {
+		return resolved, relTarget, nil
+	}
+	relOut, ok := relWithinCleanRoot(cleanRoot, resolved)
+	if !ok {
+		return "", "", ErrPathEscapesRoot
+	}
+	return resolved, relOut, nil
 }
 
 func resolveCachedParentLeafBounded(cleanRoot, target, cleanTarget, parentDir, leaf, canonCur string, pending []dirCacheEntry, cache *CanonicalDirCache) (string, error) {
@@ -567,21 +616,21 @@ func resolveCachedParentLeafBounded(cleanRoot, target, cleanTarget, parentDir, l
 	if canonCur != parentDir {
 		nextCanon = joinCleanChild(canonCur, leaf)
 	}
-	fi, err := os.Lstat(nextCanon)
+	kind, err := lstatPathKind(nextCanon)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			cache.putBatch(pending)
-			return nextCanon, nil
-		}
 		return "", err
 	}
-	if fi.Mode()&os.ModeSymlink != 0 {
+	if kind == pathKindMissing {
+		cache.putBatch(pending)
+		return nextCanon, nil
+	}
+	if kind == pathKindSymlink {
 		cache.putBatch(pending)
 		hops := 0
 		resolved, _, _, serr := resolveBoundedSegments(cleanRoot, target, canonCur, []string{leaf}, &hops)
 		return resolved, serr
 	}
-	if fi.IsDir() && IsWithinRoot(cleanRoot, nextCanon) {
+	if kind == pathKindDir && isWithinCleanRoot(cleanRoot, nextCanon) {
 		pending = appendDirCacheEntries(pending, cleanTarget, nextCanon)
 	}
 	cache.putBatch(pending)
@@ -602,26 +651,27 @@ func walkCanonicalSegmentsBounded(cleanRoot, target, logicalCur, canonCur string
 			nextCanon = joinCleanChild(canonCur, seg)
 		}
 
-		fi, err := os.Lstat(nextCanon)
+		kind, err := lstatPathKind(nextCanon)
 		if err != nil {
 			cache.putBatch(pending)
-			if errors.Is(err, os.ErrNotExist) {
-				rem := make([]string, 0, 1+len(segs)-i)
-				rem = append(rem, canonCur)
-				rem = append(rem, segs[i:]...)
-				return filepath.Join(rem...), nil
-			}
 			return "", err
 		}
+		if kind == pathKindMissing {
+			cache.putBatch(pending)
+			rem := make([]string, 0, 1+len(segs)-i)
+			rem = append(rem, canonCur)
+			rem = append(rem, segs[i:]...)
+			return filepath.Join(rem...), nil
+		}
 
-		if fi.Mode()&os.ModeSymlink != 0 {
+		if kind == pathKindSymlink {
 			if !isLeaf {
 				resolvedDir, exists, isDir, serr := resolveBoundedSegments(cleanRoot, target, canonCur, []string{seg}, &hops)
 				if serr != nil {
 					cache.putBatch(pending)
 					return "", serr
 				}
-				if exists && isDir && IsWithinRoot(cleanRoot, resolvedDir) {
+				if exists && isDir && isWithinCleanRoot(cleanRoot, resolvedDir) {
 					pending = appendDirCacheEntries(pending, nextLogical, resolvedDir)
 					canonCur = resolvedDir
 					logicalCur = nextLogical
@@ -646,7 +696,7 @@ func walkCanonicalSegmentsBounded(cleanRoot, target, logicalCur, canonCur string
 
 		canonCur = nextCanon
 		logicalCur = nextLogical
-		if fi.IsDir() && IsWithinRoot(cleanRoot, canonCur) {
+		if kind == pathKindDir && isWithinCleanRoot(cleanRoot, canonCur) {
 			pending = appendDirCacheEntries(pending, logicalCur, canonCur)
 		}
 	}
@@ -657,7 +707,7 @@ func walkCanonicalSegmentsBounded(cleanRoot, target, logicalCur, canonCur string
 
 // resolveBoundedSegments walks segs starting from a verified in-root directory
 // startDir (within cleanRoot), validating every symlink hop against cleanRoot
-// via os.Lstat and os.Readlink before descending.
+// via lstatPathKind and os.Readlink before descending.
 func resolveBoundedSegments(cleanRoot, origTarget, startDir string, segs []string, hops *int) (string, bool, bool, error) {
 	canonCur := startDir
 	rem := make([]string, len(segs))
@@ -676,8 +726,13 @@ func resolveBoundedSegments(cleanRoot, origTarget, startDir string, segs []strin
 		rest := rem[1:]
 		if seg == "" || seg == "." {
 			if !isDir {
-				if _, err := os.Lstat(joinCleanChild(canonCur, ".")); err != nil {
+				probe := joinCleanChild(canonCur, ".")
+				kind, err := lstatPathKind(probe)
+				if err != nil {
 					return "", false, false, err
+				}
+				if kind == pathKindMissing {
+					return "", false, false, &os.PathError{Op: "lstat", Path: probe, Err: os.ErrNotExist}
 				}
 			}
 			rem = rest
@@ -685,15 +740,20 @@ func resolveBoundedSegments(cleanRoot, origTarget, startDir string, segs []strin
 		}
 		if seg == ".." {
 			if !isDir {
-				if _, err := os.Lstat(joinCleanChild(canonCur, "..")); err != nil {
+				probe := joinCleanChild(canonCur, "..")
+				kind, err := lstatPathKind(probe)
+				if err != nil {
 					return "", false, false, err
+				}
+				if kind == pathKindMissing {
+					return "", false, false, &os.PathError{Op: "lstat", Path: probe, Err: os.ErrNotExist}
 				}
 			}
 			if canonCur == cleanRoot {
 				return "", false, false, ErrPathEscapesRoot
 			}
 			parent := filepath.Dir(canonCur)
-			if !IsWithinRoot(cleanRoot, parent) {
+			if !isWithinCleanRoot(cleanRoot, parent) {
 				return "", false, false, ErrPathEscapesRoot
 			}
 			canonCur = parent
@@ -704,43 +764,43 @@ func resolveBoundedSegments(cleanRoot, origTarget, startDir string, segs []strin
 		}
 		nextCanon := joinCleanChild(canonCur, seg)
 
-		fi, err := os.Lstat(nextCanon)
+		kind, err := lstatPathKind(nextCanon)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				if len(rest) == 0 {
-					return nextCanon, false, false, nil
-				}
-				parts := make([]string, 0, 1+len(rest))
-				parts = append(parts, nextCanon)
-				parts = append(parts, rest...)
-				joined := filepath.Join(parts...)
-				relJoined, ok := RelWithinRoot(cleanRoot, joined)
-				if !ok {
-					return "", false, false, ErrPathEscapesRoot
-				}
-				// If ".." segments backed out of the missing segment into an existing
-				// ancestor, re-validate from cleanRoot so we never skip a symlink there.
-				if !IsWithinRoot(nextCanon, joined) {
-					*hops++
-					if *hops > maxSymlinkHops {
-						return "", false, false, fmt.Errorf("too many levels of symbolic links resolving %q", origTarget)
-					}
-					canonCur = cleanRoot
-					exists = true
-					isDir = true
-					if relJoined == "." {
-						rem = nil
-					} else {
-						rem = strings.Split(relJoined, sepStr)
-					}
-					continue
-				}
-				return joined, false, false, nil
-			}
 			return "", false, false, err
 		}
+		if kind == pathKindMissing {
+			if len(rest) == 0 {
+				return nextCanon, false, false, nil
+			}
+			parts := make([]string, 0, 1+len(rest))
+			parts = append(parts, nextCanon)
+			parts = append(parts, rest...)
+			joined := filepath.Join(parts...)
+			relJoined, ok := relWithinCleanRoot(cleanRoot, joined)
+			if !ok {
+				return "", false, false, ErrPathEscapesRoot
+			}
+			// If ".." segments backed out of the missing segment into an existing
+			// ancestor, re-validate from cleanRoot so we never skip a symlink there.
+			if !isWithinCleanRoot(nextCanon, joined) {
+				*hops++
+				if *hops > maxSymlinkHops {
+					return "", false, false, fmt.Errorf("too many levels of symbolic links resolving %q", origTarget)
+				}
+				canonCur = cleanRoot
+				exists = true
+				isDir = true
+				if relJoined == "." {
+					rem = nil
+				} else {
+					rem = strings.Split(relJoined, sepStr)
+				}
+				continue
+			}
+			return joined, false, false, nil
+		}
 
-		if fi.Mode()&os.ModeSymlink != 0 {
+		if kind == pathKindSymlink {
 			*hops++
 			if *hops > maxSymlinkHops {
 				return "", false, false, fmt.Errorf("too many levels of symbolic links resolving %q", origTarget)
@@ -774,7 +834,7 @@ func resolveBoundedSegments(cleanRoot, origTarget, startDir string, segs []strin
 
 		canonCur = nextCanon
 		exists = true
-		isDir = fi.IsDir()
+		isDir = kind == pathKindDir
 		rem = rest
 	}
 
@@ -855,6 +915,45 @@ func joinCleanChild(dir, child string) string {
 	return filepath.Join(dir, child)
 }
 
+// relWithinCleanRoot computes target relative to root assuming both inputs are
+// already-clean POSIX absolute paths (i.e. IsCleanAbsPath(root) and
+// IsCleanAbsPath(target) are true). On non-POSIX platforms it falls back to
+// RelWithinRoot.
+func relWithinCleanRoot(cleanRoot, cleanTarget string) (string, bool) {
+	if filepath.Separator != '/' {
+		return RelWithinRoot(cleanRoot, cleanTarget)
+	}
+	if cleanTarget == cleanRoot {
+		return ".", true
+	}
+	if cleanRoot == "/" {
+		if len(cleanTarget) > 1 && cleanTarget[0] == '/' {
+			return cleanTarget[1:], true
+		}
+		return "", false
+	}
+	if len(cleanTarget) > len(cleanRoot) && cleanTarget[len(cleanRoot)] == '/' && strings.HasPrefix(cleanTarget, cleanRoot) {
+		return cleanTarget[len(cleanRoot)+1:], true
+	}
+	return "", false
+}
+
+// isWithinCleanRoot reports whether target is contained within root assuming
+// both inputs are already-clean POSIX absolute paths. On non-POSIX platforms
+// it falls back to IsWithinRoot.
+func isWithinCleanRoot(cleanRoot, cleanTarget string) bool {
+	if filepath.Separator != '/' {
+		return IsWithinRoot(cleanRoot, cleanTarget)
+	}
+	if cleanTarget == cleanRoot {
+		return true
+	}
+	if cleanRoot == "/" {
+		return len(cleanTarget) > 0 && cleanTarget[0] == '/'
+	}
+	return len(cleanTarget) > len(cleanRoot) && cleanTarget[len(cleanRoot)] == '/' && strings.HasPrefix(cleanTarget, cleanRoot)
+}
+
 // RelWithinRoot computes the path of target relative to root and reports
 // whether target is contained within root (including root itself). It fails
 // closed on filepath.Rel errors and rejects ".." or "../"-prefixed relative
@@ -862,16 +961,7 @@ func joinCleanChild(dir, child string) string {
 // "..env.local").
 func RelWithinRoot(root, target string) (string, bool) {
 	if IsCleanAbsPath(root) && IsCleanAbsPath(target) {
-		if target == root {
-			return ".", true
-		}
-		if root == "/" {
-			return target[1:], true
-		}
-		if len(target) > len(root) && target[len(root)] == '/' && strings.HasPrefix(target, root) {
-			return target[len(root)+1:], true
-		}
-		return "", false
+		return relWithinCleanRoot(root, target)
 	}
 	rel, err := filepath.Rel(root, target)
 	if err != nil {

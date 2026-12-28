@@ -1247,3 +1247,216 @@ func TestResolveCanonicalPathWithinRootBoundsAndErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestLstatPathKind(t *testing.T) {
+	base := t.TempDir()
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(base): %v", err)
+	}
+
+	dirPath := filepath.Join(realBase, "subdir")
+	if err := os.MkdirAll(dirPath, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	filePath := filepath.Join(dirPath, "file.txt")
+	if err := os.WriteFile(filePath, []byte("hello"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	validLink := filepath.Join(realBase, "valid_link")
+	if err := os.Symlink(filePath, validLink); err != nil {
+		t.Fatalf("Symlink valid_link: %v", err)
+	}
+	dirLink := filepath.Join(realBase, "dir_link")
+	if err := os.Symlink(dirPath, dirLink); err != nil {
+		t.Fatalf("Symlink dir_link: %v", err)
+	}
+	danglingLink := filepath.Join(realBase, "dangling_link")
+	if err := os.Symlink(filepath.Join(realBase, "does_not_exist"), danglingLink); err != nil {
+		t.Fatalf("Symlink dangling_link: %v", err)
+	}
+
+	t.Run("missing file", func(t *testing.T) {
+		kind, err := lstatPathKind(filepath.Join(realBase, "missing.txt"))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if kind != pathKindMissing {
+			t.Fatalf("got kind=%v, want pathKindMissing", kind)
+		}
+	})
+
+	t.Run("regular file", func(t *testing.T) {
+		kind, err := lstatPathKind(filePath)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if kind != pathKindOther {
+			t.Fatalf("got kind=%v, want pathKindOther", kind)
+		}
+	})
+
+	t.Run("directory", func(t *testing.T) {
+		kind, err := lstatPathKind(dirPath)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if kind != pathKindDir {
+			t.Fatalf("got kind=%v, want pathKindDir", kind)
+		}
+	})
+
+	t.Run("symlinks", func(t *testing.T) {
+		for _, p := range []string{validLink, dirLink, danglingLink} {
+			kind, err := lstatPathKind(p)
+			if err != nil {
+				t.Fatalf("lstatPathKind(%q) unexpected error: %v", p, err)
+			}
+			if kind != pathKindSymlink {
+				t.Fatalf("lstatPathKind(%q) = %v, want pathKindSymlink", p, kind)
+			}
+		}
+	})
+
+	t.Run("not a directory parent returns non-ErrNotExist error", func(t *testing.T) {
+		notDirChild := filepath.Join(filePath, "child")
+		_, err := lstatPathKind(notDirChild)
+		if err == nil {
+			t.Fatalf("expected error for %q, got nil", notDirChild)
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected non-ErrNotExist error for ENOTDIR, got %v", err)
+		}
+		var pe *os.PathError
+		if !errors.As(err, &pe) || pe.Op != "lstat" || pe.Path != notDirChild {
+			t.Fatalf("expected *os.PathError{Op:lstat, Path:%q}, got %#v", notDirChild, err)
+		}
+	})
+
+	t.Run("permission denied", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("skipping permission test as root")
+		}
+		lockedDir := filepath.Join(realBase, "locked")
+		if err := os.MkdirAll(lockedDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll locked: %v", err)
+		}
+		child := filepath.Join(lockedDir, "secret.txt")
+		if err := os.WriteFile(child, []byte("x"), 0o644); err != nil {
+			t.Fatalf("WriteFile secret: %v", err)
+		}
+		if err := os.Chmod(lockedDir, 0o000); err != nil {
+			t.Fatalf("Chmod 0000: %v", err)
+		}
+		defer os.Chmod(lockedDir, 0o755)
+
+		_, err := lstatPathKind(child)
+		if err == nil {
+			t.Fatalf("expected permission error for %q, got nil", child)
+		}
+		if !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("expected os.ErrPermission, got %v", err)
+		}
+		var pe *os.PathError
+		if !errors.As(err, &pe) || pe.Op != "lstat" || pe.Path != child {
+			t.Fatalf("expected *os.PathError{Op:lstat, Path:%q}, got %#v", child, err)
+		}
+	})
+}
+
+func TestCleanRootContainmentHelpersAndResolveCleanPath(t *testing.T) {
+	if filepath.Separator == '/' {
+		cases := []struct {
+			root    string
+			target  string
+			wantRel string
+			wantOK  bool
+		}{
+			{"/ws", "/ws", ".", true},
+			{"/ws", "/ws/a/b.txt", "a/b.txt", true},
+			{"/ws", "/ws2/a.txt", "", false},
+			{"/ws", "/etc/passwd", "", false},
+			{"/", "/", ".", true},
+			{"/", "/tmp/a", "tmp/a", true},
+			{"/", "", "", false},
+		}
+		for _, tc := range cases {
+			rel, ok := relWithinCleanRoot(tc.root, tc.target)
+			if rel != tc.wantRel || ok != tc.wantOK {
+				t.Fatalf("relWithinCleanRoot(%q, %q) = (%q, %v), want (%q, %v)",
+					tc.root, tc.target, rel, ok, tc.wantRel, tc.wantOK)
+			}
+			if got := isWithinCleanRoot(tc.root, tc.target); got != tc.wantOK {
+				t.Fatalf("isWithinCleanRoot(%q, %q) = %v, want %v",
+					tc.root, tc.target, got, tc.wantOK)
+			}
+		}
+	}
+
+	base := t.TempDir()
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(base): %v", err)
+	}
+	ws := filepath.Join(realBase, "ws")
+	outside := filepath.Join(realBase, "outside")
+	if err := os.MkdirAll(filepath.Join(ws, "a", "b"), 0o755); err != nil {
+		t.Fatalf("MkdirAll ws: %v", err)
+	}
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatalf("MkdirAll outside: %v", err)
+	}
+	realFile := filepath.Join(ws, "a", "b", "target.txt")
+	if err := os.WriteFile(realFile, []byte("ok"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	inLink := filepath.Join(ws, "alias.txt")
+	if err := os.Symlink(filepath.Join("a", "b", "target.txt"), inLink); err != nil {
+		t.Fatalf("Symlink inLink: %v", err)
+	}
+	outLink := filepath.Join(ws, "escape.txt")
+	if err := os.Symlink(filepath.Join(outside, "secret.txt"), outLink); err != nil {
+		t.Fatalf("Symlink outLink: %v", err)
+	}
+
+	var cache CanonicalDirCache
+	cache.SeedRoot(ws)
+
+	for _, c := range []*CanonicalDirCache{nil, &cache} {
+		abs, rel, err := ResolveCleanPathWithinRootWithCache(ws, ws, c)
+		if err != nil || abs != ws || rel != "." {
+			t.Fatalf("root lookup = (%q, %q, %v), want (%q, \".\", nil)", abs, rel, err, ws)
+		}
+
+		abs, rel, err = ResolveCleanPathWithinRootWithCache(ws, realFile, c)
+		if err != nil || abs != realFile || rel != filepath.Join("a", "b", "target.txt") {
+			t.Fatalf("regular lookup = (%q, %q, %v), want (%q, %q, nil)",
+				abs, rel, err, realFile, filepath.Join("a", "b", "target.txt"))
+		}
+
+		missing := filepath.Join(ws, "a", "b", "new.txt")
+		abs, rel, err = ResolveCleanPathWithinRootWithCache(ws, missing, c)
+		if err != nil || abs != missing || rel != filepath.Join("a", "b", "new.txt") {
+			t.Fatalf("missing lookup = (%q, %q, %v), want (%q, %q, nil)",
+				abs, rel, err, missing, filepath.Join("a", "b", "new.txt"))
+		}
+
+		abs, rel, err = ResolveCleanPathWithinRootWithCache(ws, inLink, c)
+		if err != nil || abs != realFile || rel != filepath.Join("a", "b", "target.txt") {
+			t.Fatalf("symlink lookup = (%q, %q, %v), want (%q, %q, nil)",
+				abs, rel, err, realFile, filepath.Join("a", "b", "target.txt"))
+		}
+
+		if _, _, err := ResolveCleanPathWithinRootWithCache(ws, outLink, c); !errors.Is(err, ErrPathEscapesRoot) {
+			t.Fatalf("escape symlink err = %v, want ErrPathEscapesRoot", err)
+		}
+
+		if _, _, err := ResolveCleanPathWithinRootWithCache(ws, outside, c); !errors.Is(err, ErrPathEscapesRoot) {
+			t.Fatalf("outside target err = %v, want ErrPathEscapesRoot", err)
+		}
+
+		if _, _, err := ResolveCleanPathWithinRootWithCache("", ws, c); !errors.Is(err, ErrPathEscapesRoot) {
+			t.Fatalf("empty root err = %v, want ErrPathEscapesRoot", err)
+		}
+	}
+}
