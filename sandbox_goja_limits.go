@@ -20,8 +20,9 @@ import (
 // encodeURIComponent, encodeURI, escape, ArrayBuffer, and TypedArray constructors)
 // to 16 MiB, well below the 64 MiB execLedger read quota.
 // Array.from, Array.prototype.join/fill/concat/flat/slice/splice/map/flatMap/filter/
-// copyWithin/reverse/sort, %TypedArray%.prototype.join, JSON.stringify, ArrayBuffer,
-// and TypedArray constructors) to 16 MiB, well below the 64 MiB execLedger read quota.
+// copyWithin/reverse/sort/toReversed/toSorted/toSpliced/with, %TypedArray%.prototype.join,
+// JSON.stringify, ArrayBuffer, and TypedArray constructors) to 16 MiB, well below the
+// 64 MiB execLedger read quota.
 const defaultMaxJSAllocBytes int64 = 16 * 1024 * 1024
 
 // maxJSApplyArgs caps the argument list length accepted by Function.prototype.apply,
@@ -271,14 +272,18 @@ func installBuiltinAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegEx
 	installReflectAllocLimits(vm, maxBytes, budget)
 }
 
-func throwAllocRangeError(vm *goja.Runtime, rangeErrorCtor goja.Value, builtin string, maxBytes int64) {
-	msg := fmt.Sprintf("%s allocation exceeds limit of %d bytes", builtin, maxBytes)
+func throwRangeError(vm *goja.Runtime, rangeErrorCtor goja.Value, msg string) {
 	if rangeErrorCtor != nil && !goja.IsUndefined(rangeErrorCtor) {
 		if errObj, err := vm.New(rangeErrorCtor, vm.ToValue(msg)); err == nil && errObj != nil {
 			panic(errObj)
 		}
 	}
 	panic(vm.NewGoError(fmt.Errorf("RangeError: %s", msg)))
+}
+
+func throwAllocRangeError(vm *goja.Runtime, rangeErrorCtor goja.Value, builtin string, maxBytes int64) {
+	msg := fmt.Sprintf("%s allocation exceeds limit of %d bytes", builtin, maxBytes)
+	throwRangeError(vm, rangeErrorCtor, msg)
 }
 
 func rethrowGojaErr(vm *goja.Runtime, err error) {
@@ -2435,6 +2440,261 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 				}
 			}
 			return o
+		}))
+	}
+
+	if origToReversed, ok := goja.AssertFunction(arrProto.Get("toReversed")); ok {
+		defineHardenedProp(arrProto, "toReversed", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if isJSNullish(call.This) {
+				res, err := origToReversed(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			o := call.This.ToObject(vm)
+			l := toJSLength(o.Get("length"))
+			if l > maxElems {
+				throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.toReversed", maxBytes)
+			}
+
+			initCap := l
+			if initCap > 4096 {
+				initCap = 4096
+			}
+			elems := make([]any, 0, initCap)
+			for k := int64(0); k < l; k++ {
+				if k&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				val := o.Get(intKey(l - k - 1))
+				if val == nil {
+					val = goja.Undefined()
+				}
+				elems = append(elems, val)
+			}
+			return vm.NewArray(elems...)
+		}))
+	}
+
+	if origToSorted, ok := goja.AssertFunction(arrProto.Get("toSorted")); ok {
+		defineHardenedProp(arrProto, "toSorted", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			var cmpFn goja.Callable
+			if len(call.Arguments) > 0 && call.Arguments[0] != nil && !goja.IsUndefined(call.Arguments[0]) {
+				fn, ok := goja.AssertFunction(call.Arguments[0])
+				if !ok {
+					panic(vm.NewTypeError("The comparison function must be either a function or undefined"))
+				}
+				cmpFn = fn
+			}
+			if isJSNullish(call.This) {
+				res, err := origToSorted(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+
+			o := call.This.ToObject(vm)
+			l := toJSLength(o.Get("length"))
+			if l > maxElems {
+				throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.toSorted", maxBytes)
+			}
+
+			var items []goja.Value
+			var undefCount int64
+			for k := int64(0); k < l; k++ {
+				if k&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				val := o.Get(intKey(k))
+				if val == nil || goja.IsUndefined(val) {
+					undefCount++
+					continue
+				}
+				items = append(items, val)
+			}
+
+			var cmpTicks int64
+			if len(items) > 1 {
+				sort.SliceStable(items, func(i, j int) bool {
+					if cmpTicks&4095 == 0 {
+						budget.checkDeadline(vm)
+					}
+					cmpTicks++
+					if cmpFn != nil {
+						v, err := cmpFn(goja.Undefined(), items[i], items[j])
+						if err != nil {
+							rethrowGojaErr(vm, err)
+						}
+						f := v.ToFloat()
+						if math.IsNaN(f) || f == 0 {
+							return false
+						}
+						return f < 0
+					}
+					sx := jsToStringChecked(vm, items[i])
+					sy := jsToStringChecked(vm, items[j])
+					return compareUTF16(sx, sy) < 0
+				})
+			}
+
+			initCap := l
+			if initCap > 4096 {
+				initCap = 4096
+			}
+			out := make([]any, 0, initCap)
+			for i, item := range items {
+				if i&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				out = append(out, item)
+			}
+			for i := int64(0); i < undefCount; i++ {
+				if i&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				out = append(out, goja.Undefined())
+			}
+			return vm.NewArray(out...)
+		}))
+	}
+
+	if origToSpliced, ok := goja.AssertFunction(arrProto.Get("toSpliced")); ok {
+		defineHardenedProp(arrProto, "toSpliced", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if isJSNullish(call.This) {
+				res, err := origToSpliced(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			o := call.This.ToObject(vm)
+			l := toJSLength(o.Get("length"))
+
+			var actualStart int64
+			if len(call.Arguments) > 0 && call.Arguments[0] != nil && !goja.IsUndefined(call.Arguments[0]) {
+				relStart, inf := toJSIntegerOrInfinity(call.Arguments[0])
+				actualStart = clampRelativeIndex(relStart, inf, l)
+			}
+
+			var insertCount, actualSkipCount int64
+			switch len(call.Arguments) {
+			case 0:
+				insertCount = 0
+				actualSkipCount = 0
+			case 1:
+				insertCount = 0
+				actualSkipCount = l - actualStart
+			default:
+				insertCount = int64(len(call.Arguments) - 2)
+				sc, inf := toJSIntegerOrInfinity(call.Arguments[1])
+				if inf < 0 || sc <= 0 {
+					actualSkipCount = 0
+				} else if inf > 0 || sc > l-actualStart {
+					actualSkipCount = l - actualStart
+				} else {
+					actualSkipCount = sc
+				}
+			}
+
+			keptCount := l - actualSkipCount
+			if l > maxElems || insertCount > maxElems || keptCount > maxElems || insertCount > maxElems-keptCount {
+				throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.toSpliced", maxBytes)
+			}
+			newLen := keptCount + insertCount
+
+			initCap := newLen
+			if initCap > 4096 {
+				initCap = 4096
+			}
+			elems := make([]any, 0, initCap)
+			var ticks int64
+			for i := int64(0); i < actualStart; i++ {
+				if ticks&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				ticks++
+				val := o.Get(intKey(i))
+				if val == nil {
+					val = goja.Undefined()
+				}
+				elems = append(elems, val)
+			}
+			for j := int64(0); j < insertCount; j++ {
+				if ticks&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				ticks++
+				val := call.Arguments[2+j]
+				if val == nil {
+					val = goja.Undefined()
+				}
+				elems = append(elems, val)
+			}
+			for r := actualStart + actualSkipCount; r < l; r++ {
+				if ticks&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				ticks++
+				val := o.Get(intKey(r))
+				if val == nil {
+					val = goja.Undefined()
+				}
+				elems = append(elems, val)
+			}
+			return vm.NewArray(elems...)
+		}))
+	}
+
+	if origWith, ok := goja.AssertFunction(arrProto.Get("with")); ok {
+		defineHardenedProp(arrProto, "with", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if isJSNullish(call.This) {
+				res, err := origWith(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			o := call.This.ToObject(vm)
+			l := toJSLength(o.Get("length"))
+
+			relIdx, inf := toJSIntegerOrInfinity(call.Argument(0))
+			actualIndex := relIdx
+			if relIdx < 0 {
+				actualIndex = l + relIdx
+			}
+			if inf != 0 || actualIndex < 0 || actualIndex >= l {
+				throwRangeError(vm, rangeErrorCtor, "Invalid index")
+			}
+			if l > maxElems {
+				throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.with", maxBytes)
+			}
+
+			val := call.Argument(1)
+			if val == nil {
+				val = goja.Undefined()
+			}
+			initCap := l
+			if initCap > 4096 {
+				initCap = 4096
+			}
+			elems := make([]any, 0, initCap)
+			for k := int64(0); k < l; k++ {
+				if k&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				if k == actualIndex {
+					elems = append(elems, val)
+					continue
+				}
+				fromVal := o.Get(intKey(k))
+				if fromVal == nil {
+					fromVal = goja.Undefined()
+				}
+				elems = append(elems, fromVal)
+			}
+			return vm.NewArray(elems...)
 		}))
 	}
 }
