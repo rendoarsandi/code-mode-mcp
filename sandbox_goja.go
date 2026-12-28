@@ -40,6 +40,20 @@ func (o jsOpts) optString(vm *goja.Runtime, key, sig string) (string, bool) {
 	return s, true
 }
 
+func (o jsOpts) optStringAlias(vm *goja.Runtime, sig string, keys ...string) (string, bool) {
+	var (
+		val   string
+		found bool
+	)
+	for _, k := range keys {
+		if s, ok := o.optString(vm, k, sig); ok && !found {
+			val = s
+			found = true
+		}
+	}
+	return val, found
+}
+
 func (o jsOpts) optBool(vm *goja.Runtime, key, sig string) (bool, bool) {
 	v, ok := o.get(key)
 	if !ok {
@@ -50,6 +64,39 @@ func (o jsOpts) optBool(vm *goja.Runtime, key, sig string) (bool, bool) {
 		panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a boolean", sig, key)))
 	}
 	return b, true
+}
+
+func (o jsOpts) optBoolAlias(vm *goja.Runtime, sig string, keys ...string) (bool, bool) {
+	var (
+		val   bool
+		found bool
+	)
+	for _, k := range keys {
+		if b, ok := o.optBool(vm, k, sig); ok && !found {
+			val = b
+			found = true
+		}
+	}
+	return val, found
+}
+
+func optJSOptsAlias[T any](o jsOpts, parse func(key string, v goja.Value) T, keys ...string) (T, bool) {
+	var (
+		val   T
+		found bool
+	)
+	for _, k := range keys {
+		v, ok := o.get(k)
+		if !ok {
+			continue
+		}
+		parsed := parse(k, v)
+		if !found {
+			val = parsed
+			found = true
+		}
+	}
+	return val, found
 }
 
 func (o jsOpts) rejectUnknown(vm *goja.Runtime, sig string, allowed ...string) {
@@ -195,6 +242,20 @@ func (o jsOpts) optIntStrict(vm *goja.Runtime, key, sig string) (int, bool) {
 	return requireJSInt(vm, v, sig, key), true
 }
 
+func (o jsOpts) optIntStrictAlias(vm *goja.Runtime, sig string, keys ...string) (int, bool) {
+	var (
+		val   int
+		found bool
+	)
+	for _, k := range keys {
+		if n, ok := o.optIntStrict(vm, k, sig); ok && !found {
+			val = n
+			found = true
+		}
+	}
+	return val, found
+}
+
 func (o jsOpts) optPosInt(vm *goja.Runtime, key, sig string) (int, bool) {
 	v, ok := o.get(key)
 	if !ok {
@@ -203,12 +264,40 @@ func (o jsOpts) optPosInt(vm *goja.Runtime, key, sig string) (int, bool) {
 	return requireJSPosInt(vm, v, sig, key), true
 }
 
+func (o jsOpts) optPosIntAlias(vm *goja.Runtime, sig string, keys ...string) (int, bool) {
+	var (
+		val   int
+		found bool
+	)
+	for _, k := range keys {
+		if n, ok := o.optPosInt(vm, k, sig); ok && !found {
+			val = n
+			found = true
+		}
+	}
+	return val, found
+}
+
 func (o jsOpts) optNonNegInt(vm *goja.Runtime, key, sig string) (int, bool) {
 	v, ok := o.get(key)
 	if !ok {
 		return 0, false
 	}
 	return requireJSNonNegInt(vm, v, sig, key), true
+}
+
+func (o jsOpts) optNonNegIntAlias(vm *goja.Runtime, sig string, keys ...string) (int, bool) {
+	var (
+		val   int
+		found bool
+	)
+	for _, k := range keys {
+		if n, ok := o.optNonNegInt(vm, k, sig); ok && !found {
+			val = n
+			found = true
+		}
+	}
+	return val, found
 }
 
 func hasCustomCallableToString(vm *goja.Runtime, obj *goja.Object) bool {
@@ -297,6 +386,20 @@ func (o jsOpts) optStringSlice(vm *goja.Runtime, ctx context.Context, key, fnSig
 		return nil, false
 	}
 	return extractStringSlice(vm, ctx, v, fnSig, key), true
+}
+
+func (o jsOpts) optStringSliceAlias(vm *goja.Runtime, ctx context.Context, fnSig string, keys ...string) ([]string, bool) {
+	var (
+		val   []string
+		found bool
+	)
+	for _, k := range keys {
+		if ss, ok := o.optStringSlice(vm, ctx, k, fnSig); ok && !found {
+			val = ss
+			found = true
+		}
+	}
+	return val, found
 }
 
 func formatJSVal(v goja.Value) string {

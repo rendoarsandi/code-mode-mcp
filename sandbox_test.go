@@ -6001,6 +6001,27 @@ func TestJSOptsNullUndefinedAndZeroHandling(t *testing.T) {
 	if _, ok := empty.optStringSlice(nil, context.Background(), "k", "test"); ok {
 		t.Fatal("nil jsOpts.optStringSlice should return ok=false")
 	}
+	if _, ok := empty.optStringAlias(nil, "test", "a", "b"); ok {
+		t.Fatal("nil jsOpts.optStringAlias should return ok=false")
+	}
+	if _, ok := empty.optBoolAlias(nil, "test", "a", "b"); ok {
+		t.Fatal("nil jsOpts.optBoolAlias should return ok=false")
+	}
+	if _, ok := empty.optIntStrictAlias(nil, "test", "a", "b"); ok {
+		t.Fatal("nil jsOpts.optIntStrictAlias should return ok=false")
+	}
+	if _, ok := empty.optPosIntAlias(nil, "test", "a", "b"); ok {
+		t.Fatal("nil jsOpts.optPosIntAlias should return ok=false")
+	}
+	if _, ok := empty.optNonNegIntAlias(nil, "test", "a", "b"); ok {
+		t.Fatal("nil jsOpts.optNonNegIntAlias should return ok=false")
+	}
+	if _, ok := empty.optStringSliceAlias(nil, context.Background(), "test", "a", "b"); ok {
+		t.Fatal("nil jsOpts.optStringSliceAlias should return ok=false")
+	}
+	if _, ok := optJSOptsAlias(empty, func(_ string, _ goja.Value) int { return 1 }, "a", "b"); ok {
+		t.Fatal("nil optJSOptsAlias should return ok=false")
+	}
 
 	vm := goja.New()
 	val, err := vm.RunString(`({
@@ -6111,6 +6132,32 @@ func TestJSOptsNullUndefinedAndZeroHandling(t *testing.T) {
 	assertTypeErrorPanic("optStringSlice(pos)", "pos", func() { _, _ = o.optStringSlice(vm, context.Background(), "pos", "test()") })
 	assertTypeErrorPanic("optStringSlice(reVal)", "reVal", func() { _, _ = o.optStringSlice(vm, context.Background(), "reVal", "test()") })
 	assertTypeErrorPanic("optStringSlice(badArr)", "badArr", func() { _, _ = o.optStringSlice(vm, context.Background(), "badArr", "test()") })
+
+	// Multi-alias helpers preserve canonical precedence while validating all present non-nullish sibling keys.
+	if s, ok := o.optStringAlias(vm, "test()", "str", "emptyStr", "nullVal"); !ok || s != "hello" {
+		t.Fatalf("optStringAlias(str, emptyStr, nullVal) = (%q, %v), want (\"hello\", true)", s, ok)
+	}
+	assertTypeErrorPanic("optStringAlias(str, pos)", "pos", func() { _, _ = o.optStringAlias(vm, "test()", "str", "pos") })
+	if b, ok := o.optBoolAlias(vm, "test()", "boolFalse", "boolTrue", "undefVal"); !ok || b {
+		t.Fatalf("optBoolAlias(boolFalse, boolTrue) = (%v, %v), want (false, true)", b, ok)
+	}
+	assertTypeErrorPanic("optBoolAlias(boolTrue, strFalse)", "strFalse", func() { _, _ = o.optBoolAlias(vm, "test()", "boolTrue", "strFalse") })
+	if n, ok := o.optIntStrictAlias(vm, "test()", "neg", "pos"); !ok || n != -3 {
+		t.Fatalf("optIntStrictAlias(neg, pos) = (%d, %v), want (-3, true)", n, ok)
+	}
+	assertTypeErrorPanic("optIntStrictAlias(pos, str)", "str", func() { _, _ = o.optIntStrictAlias(vm, "test()", "pos", "str") })
+	if n, ok := o.optPosIntAlias(vm, "test()", "nullVal", "pos"); !ok || n != 7 {
+		t.Fatalf("optPosIntAlias(nullVal, pos) = (%d, %v), want (7, true)", n, ok)
+	}
+	assertTypeErrorPanic("optPosIntAlias(pos, zero)", "zero", func() { _, _ = o.optPosIntAlias(vm, "test()", "pos", "zero") })
+	if n, ok := o.optNonNegIntAlias(vm, "test()", "zero", "pos"); !ok || n != 0 {
+		t.Fatalf("optNonNegIntAlias(zero, pos) = (%d, %v), want (0, true)", n, ok)
+	}
+	assertTypeErrorPanic("optNonNegIntAlias(zero, neg)", "neg", func() { _, _ = o.optNonNegIntAlias(vm, "test()", "zero", "neg") })
+	if ss, ok := o.optStringSliceAlias(vm, context.Background(), "test()", "str", "arr"); !ok || !slices.Equal(ss, []string{"hello"}) {
+		t.Fatalf("optStringSliceAlias(str, arr) = (%v, %v), want ([hello], true)", ss, ok)
+	}
+	assertTypeErrorPanic("optStringSliceAlias(str, badArr)", "badArr", func() { _, _ = o.optStringSliceAlias(vm, context.Background(), "test()", "str", "badArr") })
 
 	// parseShellCheckOpts must allow zero for tailLines, contextLines, and detachAfterMs, and ignore null/undefined.
 	chkVal, err := vm.RunString(`({ tailLines: 0, contextLines: 0, maxMatches: null, stdin: undefined, detachAfterMs: 0 })`)

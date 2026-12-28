@@ -157,9 +157,7 @@ func parseFSEditOptsWithSpec(vm *goja.Runtime, v goja.Value, def fsEditOpts, sig
 	if b, ok := o.optBool(vm, "soft", sig); ok {
 		out.soft = b
 	}
-	if b, ok := o.optBool(vm, "replaceAll", sig); ok {
-		out.replaceAll = b
-	} else if b, ok := o.optBool(vm, "all", sig); ok {
+	if b, ok := o.optBoolAlias(vm, sig, "replaceAll", "all"); ok {
 		out.replaceAll = b
 	}
 	if b, ok := o.optBool(vm, "wholeWord", sig); ok {
@@ -220,30 +218,21 @@ func parseSingleFSEditSpecObject(vm *goja.Runtime, itemVal goja.Value, def fsEdi
 	if !ok {
 		panic(vm.NewTypeError(label + " must be a plain object"))
 	}
-	missing := func(v goja.Value) bool { return v == nil || goja.IsUndefined(v) || goja.IsNull(v) }
-	tVal := itemObj.Get("target")
-	if missing(tVal) {
-		tVal = itemObj.Get("old")
-	}
-	if missing(tVal) {
-		tVal = itemObj.Get("find")
-	}
-	rVal := itemObj.Get("replacement")
-	if missing(rVal) {
-		rVal = itemObj.Get("new")
-	}
-	if missing(rVal) {
-		rVal = itemObj.Get("replace")
-	}
-	if missing(tVal) || missing(rVal) {
+	o := jsOpts{itemObj}
+	target, hasTarget := optJSOptsAlias(o, func(_ string, v goja.Value) string {
+		rejectJSRegExp(vm, v, label, "target", fsEditRegExpHint)
+		s := requireJSStringVal(vm, v, label, "target")
+		if s == "" {
+			panic(vm.NewTypeError(fmt.Sprintf("%s target cannot be empty", label)))
+		}
+		return s
+	}, "target", "old", "find")
+	replacement, hasReplacement := optJSOptsAlias(o, func(_ string, v goja.Value) string {
+		return requireJSStringVal(vm, v, label, "replacement")
+	}, "replacement", "new", "replace")
+	if !hasTarget || !hasReplacement {
 		panic(vm.NewTypeError(fmt.Sprintf("%s requires target and replacement", label)))
 	}
-	rejectJSRegExp(vm, tVal, label, "target", fsEditRegExpHint)
-	target := requireJSStringVal(vm, tVal, label, "target")
-	if target == "" {
-		panic(vm.NewTypeError(fmt.Sprintf("%s target cannot be empty", label)))
-	}
-	replacement := requireJSStringVal(vm, rVal, label, "replacement")
 	return fsEditSpec{
 		target:      target,
 		replacement: replacement,
@@ -918,12 +907,8 @@ func fsEditLines(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Val
 		if s, ok := o.optString(vm, "expectEnd", sig); ok {
 			expectEnd = s
 		}
-		softVal, hasSoft := o.optBool(vm, "soft", sig)
-		optVal, hasOptional := o.optBool(vm, "optional", sig)
-		if hasSoft {
-			soft = softVal
-		} else if hasOptional {
-			soft = optVal
+		if b, ok := o.optBoolAlias(vm, sig, "soft", "optional"); ok {
+			soft = b
 		}
 	}
 

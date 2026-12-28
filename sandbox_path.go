@@ -167,6 +167,10 @@ func (e *StagedEdit) UnmarshalJSON(data []byte) error {
 	}
 	var out StagedEdit
 	readStr := func(keys ...string) (string, bool, error) {
+		var (
+			val   string
+			found bool
+		)
 		for _, k := range keys {
 			raw, ok := fields[k]
 			if !ok {
@@ -180,24 +184,37 @@ func (e *StagedEdit) UnmarshalJSON(data []byte) error {
 			if err := json.Unmarshal(rt, &s); err != nil {
 				return "", false, fmt.Errorf("field %q must be a string (%w)", k, err)
 			}
-			return s, true, nil
+			if !found {
+				val = s
+				found = true
+			}
 		}
-		return "", false, nil
+		return val, found, nil
 	}
 	readBool := func(keys ...string) (bool, error) {
+		var (
+			val   bool
+			found bool
+		)
 		for _, k := range keys {
 			raw, ok := fields[k]
 			if !ok {
 				continue
 			}
 			rt := bytes.TrimSpace(raw)
+			if bytes.Equal(rt, []byte("null")) {
+				return false, fmt.Errorf("field %q must not be null", k)
+			}
 			var b bool
 			if err := json.Unmarshal(rt, &b); err != nil {
 				return false, fmt.Errorf("field %q must be a boolean (%w)", k, err)
 			}
-			return b, nil
+			if !found {
+				val = b
+				found = true
+			}
 		}
-		return false, nil
+		return val, nil
 	}
 	readInt := func(key string) (int, bool, error) {
 		raw, ok := fields[key]

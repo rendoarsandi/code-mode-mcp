@@ -436,11 +436,7 @@ func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, c
 		if m, ok := o.optString(vm, "method", sig); ok {
 			method = strings.ToUpper(strings.TrimSpace(m))
 		}
-		timeoutMsOpt, hasTimeoutMs := o.optPosInt(vm, "timeoutMs", sig)
-		timeoutOpt, hasTimeout := o.optPosInt(vm, "timeout", sig)
-		if hasTimeoutMs {
-			timeoutMs = timeoutMsOpt
-		} else if hasTimeout {
+		if timeoutOpt, ok := o.optPosIntAlias(vm, sig, "timeoutMs", "timeout"); ok {
 			timeoutMs = timeoutOpt
 		}
 		if maxBytesOpt, ok := o.optPosInt(vm, "maxBytes", sig); ok {

@@ -118,17 +118,11 @@ func fsGlob(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		if obj, ok := isJSPlainObject(arg1); ok {
 			o := jsOpts{obj}
 			o.rejectUnknown(vm, sig, "maxFiles", "max", "limit", "maxResults", "maxDepth", "depth", "ignore")
-			for _, mk := range []string{"maxFiles", "max", "limit", "maxResults"} {
-				if n, ok := o.optPosInt(vm, mk, sig); ok {
-					maxFiles = n
-					break
-				}
+			if n, ok := o.optPosIntAlias(vm, sig, "maxFiles", "max", "limit", "maxResults"); ok {
+				maxFiles = n
 			}
-			for _, dk := range []string{"maxDepth", "depth"} {
-				if n, ok := o.optPosInt(vm, dk, sig); ok {
-					maxDepth = n
-					break
-				}
+			if n, ok := o.optPosIntAlias(vm, sig, "maxDepth", "depth"); ok {
+				maxDepth = n
 			}
 			ignore, _ = o.optStringSlice(vm, sb.ctx, "ignore", sig)
 		} else if n, ok := asJSPositiveInt(arg1); ok {
@@ -175,17 +169,11 @@ func fsList(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 				recursive = b
 				hasRecursive = true
 			}
-			for _, mk := range []string{"maxFiles", "max", "limit", "maxResults"} {
-				if n, ok := o.optPosInt(vm, mk, sig); ok {
-					maxFiles = n
-					break
-				}
+			if n, ok := o.optPosIntAlias(vm, sig, "maxFiles", "max", "limit", "maxResults"); ok {
+				maxFiles = n
 			}
-			for _, dk := range []string{"maxDepth", "depth"} {
-				if n, ok := o.optPosInt(vm, dk, sig); ok {
-					maxDepth = n
-					break
-				}
+			if n, ok := o.optPosIntAlias(vm, sig, "maxDepth", "depth"); ok {
+				maxDepth = n
 			}
 			ignore, _ = o.optStringSlice(vm, sb.ctx, "ignore", sig)
 		} else if n, ok := asJSPositiveInt(arg1); ok {
