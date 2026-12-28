@@ -17,6 +17,11 @@ func appendInt(b *strings.Builder, n int64) {
 	b.Write(strconv.AppendInt(stack[:0], n, 10))
 }
 
+func appendUint(b *strings.Builder, n uint64) {
+	var stack [24]byte
+	b.Write(strconv.AppendUint(stack[:0], n, 10))
+}
+
 func decimalLen(n int) int {
 	var u uint64
 	d := 1

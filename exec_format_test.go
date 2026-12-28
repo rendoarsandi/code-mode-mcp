@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -3039,5 +3040,370 @@ func TestExecFormatReviewRegressions(t *testing.T) {
 	writeGrepManyItem(&gm, grepManyResult{Pattern: "p", Count: 0, SkippedLargeFiles: -1})
 	if !strings.Contains(gm.String(), "skippedLargeFiles=-1") {
 		t.Fatalf("expected negative skippedLargeFiles preserved, got %q", gm.String())
+	}
+}
+
+func TestExecFormatZipSlicesPlainTextAndSavings(t *testing.T) {
+	// 1. Typed slices, pointer slices, []map[string]any, and []any for zipEntryInfo and zipGrepHit.
+	entriesTyped := []zipEntryInfo{
+		{Name: "pkg/", Size: 0, CompressedSize: 0, IsDir: true},
+		{Name: "weird-dir/", Size: 128, CompressedSize: 64, IsDir: true},
+		{Name: "pkg/main.go", Size: 1024, CompressedSize: 512, IsDir: false},
+		{Name: "pkg/huge.bin", Size: math.MaxUint64, CompressedSize: 4096, IsDir: false},
+	}
+	wantEntries := strings.Join([]string{
+		"pkg/ [dir]",
+		"weird-dir/ [dir] 128B (64B compressed)",
+		"pkg/main.go 1024B (512B compressed)",
+		"pkg/huge.bin 18446744073709551615B (4096B compressed)",
+	}, "\n")
+	if got := renderInlineResult(entriesTyped); got != wantEntries {
+		t.Fatalf("[]zipEntryInfo mismatch:\ngot:\n%s\nwant:\n%s", got, wantEntries)
+	}
+	entriesPtr := []*zipEntryInfo{&entriesTyped[0], &entriesTyped[1], &entriesTyped[2], &entriesTyped[3]}
+	if got := renderInlineResult(entriesPtr); got != wantEntries {
+		t.Fatalf("[]*zipEntryInfo mismatch:\ngot:\n%s\nwant:\n%s", got, wantEntries)
+	}
+	entriesMaps := []map[string]any{
+		{"name": "pkg/", "size": float64(0), "compressedSize": int64(0), "isDir": true},
+		{"name": "weird-dir/", "size": uint64(128), "compressedSize": uint32(64), "isDir": true},
+		{"name": "pkg/main.go", "size": 1024, "compressedSize": float64(512), "isDir": false},
+		{"name": "pkg/huge.bin", "size": uint64(math.MaxUint64), "compressedSize": uint(4096), "isDir": false},
+	}
+	if got := renderInlineResult(entriesMaps); got != wantEntries {
+		t.Fatalf("[]map[string]any zipEntryInfo mismatch:\ngot:\n%s\nwant:\n%s", got, wantEntries)
+	}
+	entriesAny := []any{entriesTyped[0], &entriesTyped[1], entriesMaps[2], entriesTyped[3]}
+	if got := renderInlineResult(entriesAny); got != wantEntries {
+		t.Fatalf("[]any zipEntryInfo mismatch:\ngot:\n%s\nwant:\n%s", got, wantEntries)
+	}
+	if got, _ := renderInlineResultForBudgetWithSpans(entriesTyped, 4096); got != wantEntries {
+		t.Fatalf("renderInlineResultForBudgetWithSpans([]zipEntryInfo) mismatch:\ngot:\n%s\nwant:\n%s", got, wantEntries)
+	}
+
+	zipGrepTyped := []zipGrepHit{
+		{Entry: "pkg/a.go", Line: 10, Text: "fmt.Println(x)"},
+		{Entry: "pkg/a.go", Line: 25, Text: "fmt.Println(y)"},
+		{Entry: "pkg/b.go", Line: 4, Text: "fmt.Println(z)"},
+	}
+	wantZipGrep := "pkg/a.go:\n10: fmt.Println(x)\n25: fmt.Println(y)\npkg/b.go:\n4: fmt.Println(z)"
+	if got := renderInlineResult(zipGrepTyped); got != wantZipGrep {
+		t.Fatalf("[]zipGrepHit mismatch:\ngot:\n%s\nwant:\n%s", got, wantZipGrep)
+	}
+	zipGrepPtr := []*zipGrepHit{&zipGrepTyped[0], &zipGrepTyped[1], &zipGrepTyped[2]}
+	if got := renderInlineResult(zipGrepPtr); got != wantZipGrep {
+		t.Fatalf("[]*zipGrepHit mismatch:\ngot:\n%s\nwant:\n%s", got, wantZipGrep)
+	}
+	zipGrepMaps := []map[string]any{
+		{"entry": "pkg/a.go", "line": float64(10), "text": "fmt.Println(x)"},
+		{"entry": "pkg/a.go", "line": int64(25), "text": "fmt.Println(y)"},
+		{"entry": "pkg/b.go", "line": 4, "text": "fmt.Println(z)"},
+	}
+	if got := renderInlineResult(zipGrepMaps); got != wantZipGrep {
+		t.Fatalf("[]map[string]any zipGrepHit mismatch:\ngot:\n%s\nwant:\n%s", got, wantZipGrep)
+	}
+	zipGrepAny := []any{zipGrepTyped[0], &zipGrepTyped[1], zipGrepMaps[2]}
+	if got := renderInlineResult(zipGrepAny); got != wantZipGrep {
+		t.Fatalf("[]any zipGrepHit mismatch:\ngot:\n%s\nwant:\n%s", got, wantZipGrep)
+	}
+	if got, _ := renderInlineResultForBudgetWithSpans(zipGrepTyped, 4096); got != wantZipGrep {
+		t.Fatalf("renderInlineResultForBudgetWithSpans([]zipGrepHit) mismatch:\ngot:\n%s\nwant:\n%s", got, wantZipGrep)
+	}
+
+	// 2. End-to-end JS execution on a generated ZIP archive: direct return, .slice(),
+	//    in-VM JS properties, byte savings, and oversized compaction with outputId caching.
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "sample.zip")
+	zf, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(zf)
+	for i := range 5 {
+		if _, err := zw.Create(fmt.Sprintf("pkg/mod%02d/", i)); err != nil {
+			t.Fatal(err)
+		}
+		for j := range 10 {
+			w, err := zw.Create(fmt.Sprintf("pkg/mod%02d/file%02d.go", i, j))
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := fmt.Sprintf("package mod%02d\n\nfunc Handle%02d() {\n\ttargetToken(%d, %d)\n\ttargetToken(%d, %d)\n}\n", i, j, i, j, i+1, j+1)
+			if _, err := w.Write([]byte(body)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := zf.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Direct zip.list return
+	resList := runCodeExec(ExecRequest{ReadOnly: true, Cwd: dir, Code: `zip.list("sample.zip")`})
+	if resList.Error != "" {
+		t.Fatalf("zip.list failed: %s", resList.Error)
+	}
+	listPlain := renderInlineResult(resList.Result)
+	listJSON := marshalCompactNoEscape(resList.Result)
+	if strings.HasPrefix(listPlain, "[") {
+		t.Fatalf("expected zip.list to render as plain text, got:\n%s", listPlain[:min(200, len(listPlain))])
+	}
+	if !strings.Contains(listPlain, "pkg/mod00/ [dir]") || !strings.Contains(listPlain, "pkg/mod00/file00.go ") {
+		t.Fatalf("unexpected zip.list plain output:\n%s", listPlain[:min(300, len(listPlain))])
+	}
+	listSavings := float64(len(listJSON)-len(listPlain)) / float64(len(listJSON))
+	if listSavings < 0.40 {
+		t.Fatalf("expected zip.list >= 40%% byte savings, got %.1f%% (plain=%d, json=%d)", listSavings*100, len(listPlain), len(listJSON))
+	}
+
+	// Sliced zip.list return
+	resListSlice := runCodeExec(ExecRequest{ReadOnly: true, Cwd: dir, Code: `zip.list("sample.zip").slice(0, 5)`})
+	if resListSlice.Error != "" {
+		t.Fatalf("zip.list.slice failed: %s", resListSlice.Error)
+	}
+	if slicedOut := renderInlineResult(resListSlice.Result); strings.HasPrefix(slicedOut, "[") {
+		t.Fatalf("expected sliced zip.list to render as plain text, got:\n%s", slicedOut)
+	}
+
+	// Direct zip.grep return
+	resGrep := runCodeExec(ExecRequest{ReadOnly: true, Cwd: dir, Code: `zip.grep("sample.zip", "targetToken")`})
+	if resGrep.Error != "" {
+		t.Fatalf("zip.grep failed: %s", resGrep.Error)
+	}
+	grepPlain := renderInlineResult(resGrep.Result)
+	grepJSON := marshalCompactNoEscape(resGrep.Result)
+	if strings.HasPrefix(grepPlain, "[") {
+		t.Fatalf("expected zip.grep to render as plain text, got:\n%s", grepPlain[:min(200, len(grepPlain))])
+	}
+	if !strings.Contains(grepPlain, "pkg/mod00/file00.go:\n4: targetToken(0, 0)\n5: targetToken(1, 1)") {
+		t.Fatalf("unexpected zip.grep plain output:\n%s", grepPlain[:min(300, len(grepPlain))])
+	}
+	grepSavings := float64(len(grepJSON)-len(grepPlain)) / float64(len(grepJSON))
+	if grepSavings < 0.30 {
+		t.Fatalf("expected zip.grep >= 30%% byte savings, got %.1f%% (plain=%d, json=%d)", grepSavings*100, len(grepPlain), len(grepJSON))
+	}
+
+	// Sliced zip.grep return
+	resGrepSlice := runCodeExec(ExecRequest{ReadOnly: true, Cwd: dir, Code: `zip.grep("sample.zip", "targetToken").slice(0, 6)`})
+	if resGrepSlice.Error != "" {
+		t.Fatalf("zip.grep.slice failed: %s", resGrepSlice.Error)
+	}
+	if slicedOut := renderInlineResult(resGrepSlice.Result); strings.HasPrefix(slicedOut, "[") {
+		t.Fatalf("expected sliced zip.grep to render as plain text, got:\n%s", slicedOut)
+	}
+
+	// Verify in-VM JS return shapes and non-enumerable metadata properties are unchanged.
+	resProps := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `
+			const list = zip.list("sample.zip", { maxEntries: 10 });
+			const hits = zip.grep("sample.zip", "targetToken", { maxHits: 10 });
+			return {
+				listIsArray: Array.isArray(list),
+				listLen: list.length,
+				listTruncated: list.truncated,
+				listTotalEntries: list.totalEntries,
+				firstEntryKeys: Object.keys(list[0]).sort().join(","),
+				hitsIsArray: Array.isArray(hits),
+				hitsLen: hits.length,
+				hitsCount: hits.count,
+				hitsSelfAlias: hits.hits === hits,
+				hitsTruncated: hits.truncated,
+				firstHitKeys: Object.keys(hits[0]).sort().join(","),
+			};
+		`,
+	})
+	if resProps.Error != "" {
+		t.Fatalf("JS property check failed: %s", resProps.Error)
+	}
+	m, ok := resProps.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map result, got %T", resProps.Result)
+	}
+	if m["listIsArray"] != true || m["listTruncated"] != true || m["firstEntryKeys"] != "compressedSize,isDir,name,size" {
+		t.Fatalf("unexpected zip.list JS metadata: %+v", m)
+	}
+	if m["hitsIsArray"] != true || m["hitsSelfAlias"] != true || m["hitsTruncated"] != true || m["firstHitKeys"] != "entry,line,text" {
+		t.Fatalf("unexpected zip.grep JS metadata: %+v", m)
+	}
+
+	// Oversized compaction with outputId caching for both zip.list and zip.grep.
+	for _, tc := range []struct {
+		name      string
+		res       ExecResult
+		wantFull  string
+		wantToken string
+	}{
+		{name: "zip.list", res: resList, wantFull: listPlain, wantToken: "pkg/mod00/ [dir]"},
+		{name: "zip.grep", res: resGrep, wantFull: grepPlain, wantToken: "pkg/mod00/file00.go:"},
+	} {
+		t.Run("compact_"+tc.name, func(t *testing.T) {
+			r := tc.res
+			r.maxOut = 600
+			cacheTruncatedInlineResult(&r, "sess_zip_compact", dir)
+			if r.resultOutputId == "" {
+				t.Fatalf("expected resultOutputId to be cached for oversized %s", tc.name)
+			}
+			cached, ok := globalOutputCache.get(r.resultOutputId, "sess_zip_compact", dir)
+			if !ok {
+				t.Fatalf("expected cached output for %s", r.resultOutputId)
+			}
+			if cached != tc.wantFull {
+				t.Fatalf("cached output mismatch for %s: len=%d want=%d", tc.name, len(cached), len(tc.wantFull))
+			}
+			out := renderExecInlineResultBudgeted(r, 0, 0, 600)
+			if len(out) > 600 {
+				t.Fatalf("expected compacted %s output <= 600 bytes, got %d:\n%s", tc.name, len(out), out)
+			}
+			if !strings.Contains(out, tc.wantToken) {
+				t.Fatalf("expected %q in compacted %s output:\n%s", tc.wantToken, tc.name, out)
+			}
+			if !strings.Contains(out, "... (+") || !strings.Contains(out, " more items)") {
+				t.Fatalf("expected plain-text item omission marker in compacted %s output:\n%s", tc.name, out)
+			}
+			if !strings.Contains(out, "code_read({ outputId: ") {
+				t.Fatalf("expected outputId continuation footer in compacted %s output:\n%s", tc.name, out)
+			}
+		})
+	}
+}
+
+func TestExecFormatZipSliceLosslessJSONFallback(t *testing.T) {
+	// Direct boundary checks on extractExactUint64FromAny.
+	for _, good := range []struct {
+		in   any
+		want uint64
+	}{
+		{0, 0},
+		{uint64(math.MaxUint64), math.MaxUint64},
+		{float64(0), 0},
+		{float64(maxExactFloat64Int), maxExactFloat64Int},
+		{float32(42), 42},
+		{int64(999), 999},
+	} {
+		got, ok := extractExactUint64FromAny(good.in)
+		if !ok || got != good.want {
+			t.Fatalf("extractExactUint64FromAny(%T(%v)) = (%d, %v), want (%d, true)", good.in, good.in, got, ok, good.want)
+		}
+	}
+	for _, bad := range []any{
+		-1,
+		int64(-5),
+		int32(-1),
+		float64(-1),
+		float64(12.5),
+		float64(1 << 53),
+		float64(1 << 63),
+		math.NaN(),
+		math.Inf(1),
+		math.Inf(-1),
+		float32(-1),
+		float32(1.5),
+		"100",
+		nil,
+	} {
+		if got, ok := extractExactUint64FromAny(bad); ok {
+			t.Fatalf("extractExactUint64FromAny(%T(%v)) = (%d, true), want false", bad, bad, got)
+		}
+	}
+
+	cases := []struct {
+		name string
+		val  any
+	}{
+		{name: "empty_zipEntryInfo", val: []zipEntryInfo{}},
+		{name: "empty_zipEntryInfo_ptr", val: []*zipEntryInfo{}},
+		{name: "empty_zipGrepHit", val: []zipGrepHit{}},
+		{name: "empty_zipGrepHit_ptr", val: []*zipGrepHit{}},
+		{name: "nil_zipEntryInfo_ptr", val: []*zipEntryInfo{nil}},
+		{name: "nil_zipGrepHit_ptr", val: []*zipGrepHit{nil}},
+		{name: "nil_zipEntryInfo_in_any", val: []any{(*zipEntryInfo)(nil)}},
+		{name: "nil_zipGrepHit_in_any", val: []any{(*zipGrepHit)(nil)}},
+		{
+			name: "zipEntry_extra_key",
+			val:  []map[string]any{{"name": "a.go", "size": 10, "compressedSize": 5, "isDir": false, "extra": true}},
+		},
+		{
+			name: "zipEntry_missing_key",
+			val:  []map[string]any{{"name": "a.go", "size": 10, "compressedSize": 5}},
+		},
+		{
+			name: "zipEntry_negative_size",
+			val:  []map[string]any{{"name": "a.go", "size": -1, "compressedSize": 5, "isDir": false}},
+		},
+		{
+			name: "zipEntry_non_integer_size",
+			val:  []map[string]any{{"name": "a.go", "size": 10.5, "compressedSize": 5, "isDir": false}},
+		},
+		{
+			name: "zipEntry_float64_above_maxExact",
+			val:  []map[string]any{{"name": "a.go", "size": float64(1 << 53), "compressedSize": 5, "isDir": false}},
+		},
+		{
+			name: "zipEntry_newline_in_name",
+			val:  []zipEntryInfo{{Name: "a\nb.go", Size: 10, CompressedSize: 5, IsDir: false}},
+		},
+		{
+			name: "zipEntry_cr_in_name",
+			val:  []zipEntryInfo{{Name: "a\rb.go", Size: 10, CompressedSize: 5, IsDir: false}},
+		},
+		{
+			name: "zipGrep_extra_key",
+			val:  []map[string]any{{"entry": "a.go", "line": 1, "text": "hit", "extra": 1}},
+		},
+		{
+			name: "zipGrep_missing_key",
+			val:  []map[string]any{{"entry": "a.go", "text": "hit"}},
+		},
+		{
+			name: "zipGrep_non_integer_line",
+			val:  []map[string]any{{"entry": "a.go", "line": 1.5, "text": "hit"}},
+		},
+		{
+			name: "zipGrep_newline_in_entry",
+			val:  []zipGrepHit{{Entry: "a\nb.go", Line: 1, Text: "hit"}},
+		},
+		{
+			name: "zipGrep_cr_in_entry",
+			val:  []zipGrepHit{{Entry: "a\rb.go", Line: 1, Text: "hit"}},
+		},
+		{
+			name: "zipGrep_newline_in_text",
+			val:  []zipGrepHit{{Entry: "a.go", Line: 1, Text: "line1\nline2"}},
+		},
+		{
+			name: "zipGrep_cr_in_text",
+			val:  []zipGrepHit{{Entry: "a.go", Line: 1, Text: "line1\rline2"}},
+		},
+		{
+			name: "heterogeneous_grep_and_zipGrep_any",
+			val:  []any{grepHit{File: "a.go", Line: 1, Text: "x"}, zipGrepHit{Entry: "b.go", Line: 2, Text: "y"}},
+		},
+		{
+			name: "heterogeneous_zipGrep_and_grep_any",
+			val:  []any{zipGrepHit{Entry: "b.go", Line: 2, Text: "y"}, grepHit{File: "a.go", Line: 1, Text: "x"}},
+		},
+		{
+			name: "heterogeneous_zipGrep_and_grep_maps",
+			val:  []map[string]any{{"entry": "a.go", "line": 1, "text": "x"}, {"file": "b.go", "line": 2, "text": "y"}},
+		},
+		{
+			name: "heterogeneous_zipEntry_and_other",
+			val:  []any{zipEntryInfo{Name: "a.go", Size: 1, CompressedSize: 1, IsDir: false}, map[string]any{"other": 1}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := renderInlineResult(tc.val)
+			want := marshalCompactNoEscape(tc.val)
+			if got != want {
+				t.Fatalf("expected lossless JSON fallback:\ngot:  %s\nwant: %s", got, want)
+			}
+		})
 	}
 }

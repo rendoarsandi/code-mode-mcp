@@ -1615,6 +1615,8 @@ const (
 	searchSliceGrepMany
 	searchSliceCallers
 	searchSliceFindSymbol
+	searchSliceZipEntries
+	searchSliceZipGrep
 )
 
 type searchSymbolItem struct {
@@ -1633,6 +1635,7 @@ type searchSlice struct {
 	grepMany   []grepManyResult
 	callers    []callerEntry
 	findSymbol []symHit
+	zipEntries []zipEntryInfo
 }
 
 const maxExactFloat64Int = 1<<53 - 1
@@ -1667,6 +1670,59 @@ func extractExactIntFromAny(v any) (int, bool) {
 			return 0, false
 		}
 		return int(i64), true
+	default:
+		return 0, false
+	}
+}
+
+func extractExactUint64FromAny(v any) (uint64, bool) {
+	switch x := v.(type) {
+	case uint64:
+		return x, true
+	case uint:
+		return uint64(x), true
+	case uint32:
+		return uint64(x), true
+	case uint16:
+		return uint64(x), true
+	case uint8:
+		return uint64(x), true
+	case int:
+		if x < 0 {
+			return 0, false
+		}
+		return uint64(x), true
+	case int64:
+		if x < 0 {
+			return 0, false
+		}
+		return uint64(x), true
+	case int32:
+		if x < 0 {
+			return 0, false
+		}
+		return uint64(x), true
+	case int16:
+		if x < 0 {
+			return 0, false
+		}
+		return uint64(x), true
+	case int8:
+		if x < 0 {
+			return 0, false
+		}
+		return uint64(x), true
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) || math.Trunc(x) != x || x < 0 || x > maxExactFloat64Int {
+			return 0, false
+		}
+		return uint64(x), true
+	case float32:
+		xf := float64(x)
+		if math.IsNaN(xf) || math.IsInf(xf, 0) || math.Trunc(xf) != xf || xf < 0 || xf > (1<<24-1) {
+			return 0, false
+		}
+		return uint64(xf), true
 	default:
 		return 0, false
 	}
@@ -1779,6 +1835,38 @@ func extractGrepMapItem(m map[string]any) (grepHit, bool) {
 		return grepHit{}, false
 	}
 	return grepHit{File: file, Line: line, Text: text}, true
+}
+
+func extractZipEntryMapItem(m map[string]any) (zipEntryInfo, bool) {
+	if len(m) != 4 {
+		return zipEntryInfo{}, false
+	}
+	name, okName := m["name"].(string)
+	size, okSize := extractExactUint64FromAny(m["size"])
+	compressedSize, okComp := extractExactUint64FromAny(m["compressedSize"])
+	isDir, okDir := m["isDir"].(bool)
+	if !okName || !okSize || !okComp || !okDir {
+		return zipEntryInfo{}, false
+	}
+	return zipEntryInfo{
+		Name:           name,
+		Size:           size,
+		CompressedSize: compressedSize,
+		IsDir:          isDir,
+	}, true
+}
+
+func extractZipGrepMapItem(m map[string]any) (grepHit, bool) {
+	if len(m) != 3 {
+		return grepHit{}, false
+	}
+	entry, okEntry := m["entry"].(string)
+	line, okLine := extractExactIntFromAny(m["line"])
+	text, okText := m["text"].(string)
+	if !okEntry || !okLine || !okText || hasPlainTextNewline(entry) || hasPlainTextNewline(text) {
+		return grepHit{}, false
+	}
+	return grepHit{File: entry, Line: line, Text: text}, true
 }
 
 func extractGrepManyHitsFromAny(v any) ([]grepManyHit, bool) {
@@ -2074,6 +2162,15 @@ func detectMapSearchSliceKind(m map[string]any) searchSliceKind {
 		}
 		return searchSliceNone
 	}
+	if _, ok := m["entry"]; ok {
+		if _, hasText := m["text"]; hasText {
+			return searchSliceZipGrep
+		}
+		return searchSliceNone
+	}
+	if _, hasCompressed := m["compressedSize"]; hasCompressed {
+		return searchSliceZipEntries
+	}
 	if _, hasKind := m["kind"]; hasKind {
 		return searchSliceSymbols
 	}
@@ -2135,6 +2232,26 @@ func extractSearchSliceFromMaps(maps []map[string]any) (searchSlice, bool) {
 			out[i] = item
 		}
 		return searchSlice{kind: searchSliceFindSymbol, findSymbol: out}, true
+	case searchSliceZipEntries:
+		out := make([]zipEntryInfo, len(maps))
+		for i, m := range maps {
+			item, ok := extractZipEntryMapItem(m)
+			if !ok {
+				return searchSlice{}, false
+			}
+			out[i] = item
+		}
+		return searchSlice{kind: searchSliceZipEntries, zipEntries: out}, true
+	case searchSliceZipGrep:
+		out := make([]grepHit, len(maps))
+		for i, m := range maps {
+			item, ok := extractZipGrepMapItem(m)
+			if !ok {
+				return searchSlice{}, false
+			}
+			out[i] = item
+		}
+		return searchSlice{kind: searchSliceZipGrep, grep: out}, true
 	default:
 		return searchSlice{}, false
 	}
@@ -2146,9 +2263,15 @@ func hasPlainTextNewline(s string) bool {
 
 func isValidSearchSlice(ss searchSlice) bool {
 	switch ss.kind {
-	case searchSliceGrep:
+	case searchSliceGrep, searchSliceZipGrep:
 		for _, h := range ss.grep {
 			if hasPlainTextNewline(h.File) || hasPlainTextNewline(h.Text) {
+				return false
+			}
+		}
+	case searchSliceZipEntries:
+		for _, e := range ss.zipEntries {
+			if hasPlainTextNewline(e.Name) {
 				return false
 			}
 		}
@@ -2298,6 +2421,47 @@ func extractSearchSliceUnchecked(v any) (searchSlice, bool) {
 			out[i] = *h
 		}
 		return searchSlice{kind: searchSliceFindSymbol, findSymbol: out}, true
+	case []zipEntryInfo:
+		if len(s) == 0 {
+			return searchSlice{}, false
+		}
+		return searchSlice{kind: searchSliceZipEntries, zipEntries: s}, true
+	case []*zipEntryInfo:
+		if len(s) == 0 {
+			return searchSlice{}, false
+		}
+		out := make([]zipEntryInfo, len(s))
+		for i, e := range s {
+			if e == nil {
+				return searchSlice{}, false
+			}
+			out[i] = *e
+		}
+		return searchSlice{kind: searchSliceZipEntries, zipEntries: out}, true
+	case []zipGrepHit:
+		if len(s) == 0 {
+			return searchSlice{}, false
+		}
+		out := make([]grepHit, len(s))
+		for i := range s {
+			if hasPlainTextNewline(s[i].Entry) || hasPlainTextNewline(s[i].Text) {
+				return searchSlice{}, false
+			}
+			out[i] = grepHit{File: s[i].Entry, Line: s[i].Line, Text: s[i].Text}
+		}
+		return searchSlice{kind: searchSliceZipGrep, grep: out}, true
+	case []*zipGrepHit:
+		if len(s) == 0 {
+			return searchSlice{}, false
+		}
+		out := make([]grepHit, len(s))
+		for i, h := range s {
+			if h == nil || hasPlainTextNewline(h.Entry) || hasPlainTextNewline(h.Text) {
+				return searchSlice{}, false
+			}
+			out[i] = grepHit{File: h.Entry, Line: h.Line, Text: h.Text}
+		}
+		return searchSlice{kind: searchSliceZipGrep, grep: out}, true
 	case []map[string]any:
 		return extractSearchSliceFromMaps(s)
 	case []any:
@@ -2412,6 +2576,53 @@ func extractSearchSliceUnchecked(v any) (searchSlice, bool) {
 				}
 			}
 			return searchSlice{kind: searchSliceFindSymbol, findSymbol: out}, true
+		case zipEntryInfo, *zipEntryInfo:
+			out := make([]zipEntryInfo, len(s))
+			for i, elem := range s {
+				switch e := elem.(type) {
+				case zipEntryInfo:
+					out[i] = e
+				case *zipEntryInfo:
+					if e == nil {
+						return searchSlice{}, false
+					}
+					out[i] = *e
+				case map[string]any:
+					ze, ok := extractZipEntryMapItem(e)
+					if !ok {
+						return searchSlice{}, false
+					}
+					out[i] = ze
+				default:
+					return searchSlice{}, false
+				}
+			}
+			return searchSlice{kind: searchSliceZipEntries, zipEntries: out}, true
+		case zipGrepHit, *zipGrepHit:
+			out := make([]grepHit, len(s))
+			for i, elem := range s {
+				switch h := elem.(type) {
+				case zipGrepHit:
+					if hasPlainTextNewline(h.Entry) || hasPlainTextNewline(h.Text) {
+						return searchSlice{}, false
+					}
+					out[i] = grepHit{File: h.Entry, Line: h.Line, Text: h.Text}
+				case *zipGrepHit:
+					if h == nil || hasPlainTextNewline(h.Entry) || hasPlainTextNewline(h.Text) {
+						return searchSlice{}, false
+					}
+					out[i] = grepHit{File: h.Entry, Line: h.Line, Text: h.Text}
+				case map[string]any:
+					gh, ok := extractZipGrepMapItem(h)
+					if !ok {
+						return searchSlice{}, false
+					}
+					out[i] = gh
+				default:
+					return searchSlice{}, false
+				}
+			}
+			return searchSlice{kind: searchSliceZipGrep, grep: out}, true
 		case map[string]any:
 			switch detectMapSearchSliceKind(first) {
 			case searchSliceSymbols:
@@ -2535,6 +2746,53 @@ func extractSearchSliceUnchecked(v any) (searchSlice, bool) {
 					}
 				}
 				return searchSlice{kind: searchSliceFindSymbol, findSymbol: out}, true
+			case searchSliceZipEntries:
+				out := make([]zipEntryInfo, len(s))
+				for i, elem := range s {
+					switch e := elem.(type) {
+					case map[string]any:
+						ze, ok := extractZipEntryMapItem(e)
+						if !ok {
+							return searchSlice{}, false
+						}
+						out[i] = ze
+					case zipEntryInfo:
+						out[i] = e
+					case *zipEntryInfo:
+						if e == nil {
+							return searchSlice{}, false
+						}
+						out[i] = *e
+					default:
+						return searchSlice{}, false
+					}
+				}
+				return searchSlice{kind: searchSliceZipEntries, zipEntries: out}, true
+			case searchSliceZipGrep:
+				out := make([]grepHit, len(s))
+				for i, elem := range s {
+					switch h := elem.(type) {
+					case map[string]any:
+						gh, ok := extractZipGrepMapItem(h)
+						if !ok {
+							return searchSlice{}, false
+						}
+						out[i] = gh
+					case zipGrepHit:
+						if hasPlainTextNewline(h.Entry) || hasPlainTextNewline(h.Text) {
+							return searchSlice{}, false
+						}
+						out[i] = grepHit{File: h.Entry, Line: h.Line, Text: h.Text}
+					case *zipGrepHit:
+						if h == nil || hasPlainTextNewline(h.Entry) || hasPlainTextNewline(h.Text) {
+							return searchSlice{}, false
+						}
+						out[i] = grepHit{File: h.Entry, Line: h.Line, Text: h.Text}
+					default:
+						return searchSlice{}, false
+					}
+				}
+				return searchSlice{kind: searchSliceZipGrep, grep: out}, true
 			default:
 				return searchSlice{}, false
 			}
@@ -2699,6 +2957,21 @@ func writeFindSymbolItem(b *strings.Builder, h symHit) {
 	}
 }
 
+func writeZipEntryItem(b *strings.Builder, e zipEntryInfo) {
+	b.WriteString(e.Name)
+	if e.IsDir {
+		b.WriteString(" [dir]")
+		if e.Size == 0 && e.CompressedSize == 0 {
+			return
+		}
+	}
+	b.WriteByte(' ')
+	appendUint(b, e.Size)
+	b.WriteString("B (")
+	appendUint(b, e.CompressedSize)
+	b.WriteString("B compressed)")
+}
+
 func renderSearchSliceFull(s searchSlice) string {
 	var b strings.Builder
 	switch s.kind {
@@ -2710,7 +2983,7 @@ func renderSearchSliceFull(s searchSlice) string {
 			}
 			writeSearchSymbolItem(&b, sym)
 		}
-	case searchSliceGrep:
+	case searchSliceGrep, searchSliceZipGrep:
 		b.Grow(len(s.grep) * 48)
 		writeGrepHitsGrouped(&b, s.grep)
 	case searchSliceGrepMany:
@@ -2736,6 +3009,14 @@ func renderSearchSliceFull(s searchSlice) string {
 				b.WriteByte('\n')
 			}
 			writeFindSymbolItem(&b, h)
+		}
+	case searchSliceZipEntries:
+		b.Grow(len(s.zipEntries) * 48)
+		for i, e := range s.zipEntries {
+			if i > 0 {
+				b.WriteByte('\n')
+			}
+			writeZipEntryItem(&b, e)
 		}
 	}
 	return b.String()
@@ -2971,7 +3252,7 @@ func compactPlainBlocksForBudget(n, budget int, renderItem func(int) string) (st
 
 func compactSearchSliceForBudget(s searchSlice, budget int) (string, int, bool, bool) {
 	switch s.kind {
-	case searchSliceGrep:
+	case searchSliceGrep, searchSliceZipGrep:
 		out, shown, ok := compactGrepSliceForBudget(s.grep, budget)
 		return out, shown, false, ok
 	case searchSliceSymbols:
@@ -2996,6 +3277,12 @@ func compactSearchSliceForBudget(s searchSlice, budget int) (string, int, bool, 
 		return compactPlainBlocksForBudget(len(s.findSymbol), budget, func(i int) string {
 			var b strings.Builder
 			writeFindSymbolItem(&b, s.findSymbol[i])
+			return b.String()
+		})
+	case searchSliceZipEntries:
+		return compactPlainBlocksForBudget(len(s.zipEntries), budget, func(i int) string {
+			var b strings.Builder
+			writeZipEntryItem(&b, s.zipEntries[i])
 			return b.String()
 		})
 	default:
