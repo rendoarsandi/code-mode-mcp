@@ -2437,6 +2437,606 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 			return o
 		}))
 	}
+
+	if origIndexOf, ok := goja.AssertFunction(arrProto.Get("indexOf")); ok {
+		defineHardenedProp(arrProto, "indexOf", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if isJSNullish(call.This) {
+				res, err := origIndexOf(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			o := call.This.ToObject(vm)
+			l := toJSLength(o.Get("length"))
+			if l == 0 {
+				return vm.ToValue(-1)
+			}
+			if l > maxElems {
+				throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.indexOf", maxBytes)
+			}
+
+			var k int64
+			if len(call.Arguments) > 1 && call.Arguments[1] != nil && !goja.IsUndefined(call.Arguments[1]) {
+				n, inf := toJSIntegerOrInfinity(call.Arguments[1])
+				if inf > 0 {
+					return vm.ToValue(-1)
+				}
+				if inf < 0 {
+					k = 0
+				} else if n >= 0 {
+					if n >= l {
+						return vm.ToValue(-1)
+					}
+					k = n
+				} else {
+					k = l + n
+					if k < 0 {
+						k = 0
+					}
+				}
+			}
+
+			searchElem := call.Argument(0)
+			if searchElem == nil {
+				searchElem = goja.Undefined()
+			}
+			reflectHas := getReflectHas()
+			for cur := k; cur < l; cur++ {
+				if (cur-k)&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				pk := intKey(cur)
+				if !hasJSProperty(vm, reflectHas, o, pk) {
+					continue
+				}
+				el := o.Get(pk)
+				if el == nil {
+					el = goja.Undefined()
+				}
+				if searchElem.StrictEquals(el) {
+					return vm.ToValue(cur)
+				}
+			}
+			return vm.ToValue(-1)
+		}))
+	}
+
+	if origLastIndexOf, ok := goja.AssertFunction(arrProto.Get("lastIndexOf")); ok {
+		defineHardenedProp(arrProto, "lastIndexOf", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if isJSNullish(call.This) {
+				res, err := origLastIndexOf(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			o := call.This.ToObject(vm)
+			l := toJSLength(o.Get("length"))
+			if l == 0 {
+				return vm.ToValue(-1)
+			}
+			if l > maxElems {
+				throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.lastIndexOf", maxBytes)
+			}
+
+			k := l - 1
+			if len(call.Arguments) >= 2 {
+				n, inf := toJSIntegerOrInfinity(call.Arguments[1])
+				if inf < 0 {
+					return vm.ToValue(-1)
+				}
+				if inf > 0 || n >= l-1 {
+					k = l - 1
+				} else if n >= 0 {
+					k = n
+				} else {
+					k = l + n
+				}
+			}
+			if k < 0 {
+				return vm.ToValue(-1)
+			}
+
+			searchElem := call.Argument(0)
+			if searchElem == nil {
+				searchElem = goja.Undefined()
+			}
+			reflectHas := getReflectHas()
+			for cur := k; cur >= 0; cur-- {
+				if (k-cur)&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				pk := intKey(cur)
+				if !hasJSProperty(vm, reflectHas, o, pk) {
+					continue
+				}
+				el := o.Get(pk)
+				if el == nil {
+					el = goja.Undefined()
+				}
+				if searchElem.StrictEquals(el) {
+					return vm.ToValue(cur)
+				}
+			}
+			return vm.ToValue(-1)
+		}))
+	}
+
+	if origIncludes, ok := goja.AssertFunction(arrProto.Get("includes")); ok {
+		defineHardenedProp(arrProto, "includes", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if isJSNullish(call.This) {
+				res, err := origIncludes(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			o := call.This.ToObject(vm)
+			l := toJSLength(o.Get("length"))
+			if l == 0 {
+				return vm.ToValue(false)
+			}
+			if l > maxElems {
+				throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.includes", maxBytes)
+			}
+
+			var k int64
+			if len(call.Arguments) > 1 && call.Arguments[1] != nil && !goja.IsUndefined(call.Arguments[1]) {
+				n, inf := toJSIntegerOrInfinity(call.Arguments[1])
+				if inf > 0 {
+					return vm.ToValue(false)
+				}
+				if inf < 0 {
+					k = 0
+				} else if n >= 0 {
+					if n >= l {
+						return vm.ToValue(false)
+					}
+					k = n
+				} else {
+					k = l + n
+					if k < 0 {
+						k = 0
+					}
+				}
+			}
+
+			searchElem := call.Argument(0)
+			if searchElem == nil {
+				searchElem = goja.Undefined()
+			}
+			for cur := k; cur < l; cur++ {
+				if (cur-k)&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				el := o.Get(intKey(cur))
+				if sameValueZero(searchElem, el) {
+					return vm.ToValue(true)
+				}
+			}
+			return vm.ToValue(false)
+		}))
+	}
+
+	if origForEach, ok := goja.AssertFunction(arrProto.Get("forEach")); ok {
+		defineHardenedProp(arrProto, "forEach", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if isJSNullish(call.This) {
+				res, err := origForEach(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			o := call.This.ToObject(vm)
+			l := toJSLength(o.Get("length"))
+			cb, ok := goja.AssertFunction(call.Argument(0))
+			if !ok {
+				panic(vm.NewTypeError("%s is not a function", safeJSValueDesc(call.Argument(0))))
+			}
+			thisArg := call.Argument(1)
+			if thisArg == nil {
+				thisArg = goja.Undefined()
+			}
+			if l > maxElems {
+				throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.forEach", maxBytes)
+			}
+			if l == 0 {
+				return goja.Undefined()
+			}
+
+			reflectHas := getReflectHas()
+			for k := int64(0); k < l; k++ {
+				if k&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				pk := intKey(k)
+				if !hasJSProperty(vm, reflectHas, o, pk) {
+					continue
+				}
+				kVal := o.Get(pk)
+				if kVal == nil {
+					kVal = goja.Undefined()
+				}
+				if _, err := cb(thisArg, kVal, vm.ToValue(k), o); err != nil {
+					rethrowGojaErr(vm, err)
+				}
+			}
+			return goja.Undefined()
+		}))
+	}
+
+	if origSome, ok := goja.AssertFunction(arrProto.Get("some")); ok {
+		defineHardenedProp(arrProto, "some", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if isJSNullish(call.This) {
+				res, err := origSome(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			o := call.This.ToObject(vm)
+			l := toJSLength(o.Get("length"))
+			cb, ok := goja.AssertFunction(call.Argument(0))
+			if !ok {
+				panic(vm.NewTypeError("%s is not a function", safeJSValueDesc(call.Argument(0))))
+			}
+			thisArg := call.Argument(1)
+			if thisArg == nil {
+				thisArg = goja.Undefined()
+			}
+			if l > maxElems {
+				throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.some", maxBytes)
+			}
+			if l == 0 {
+				return vm.ToValue(false)
+			}
+
+			reflectHas := getReflectHas()
+			for k := int64(0); k < l; k++ {
+				if k&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				pk := intKey(k)
+				if !hasJSProperty(vm, reflectHas, o, pk) {
+					continue
+				}
+				kVal := o.Get(pk)
+				if kVal == nil {
+					kVal = goja.Undefined()
+				}
+				testResult, err := cb(thisArg, kVal, vm.ToValue(k), o)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				if testResult != nil && testResult.ToBoolean() {
+					return vm.ToValue(true)
+				}
+			}
+			return vm.ToValue(false)
+		}))
+	}
+
+	if origEvery, ok := goja.AssertFunction(arrProto.Get("every")); ok {
+		defineHardenedProp(arrProto, "every", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if isJSNullish(call.This) {
+				res, err := origEvery(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			o := call.This.ToObject(vm)
+			l := toJSLength(o.Get("length"))
+			cb, ok := goja.AssertFunction(call.Argument(0))
+			if !ok {
+				panic(vm.NewTypeError("%s is not a function", safeJSValueDesc(call.Argument(0))))
+			}
+			thisArg := call.Argument(1)
+			if thisArg == nil {
+				thisArg = goja.Undefined()
+			}
+			if l > maxElems {
+				throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.every", maxBytes)
+			}
+			if l == 0 {
+				return vm.ToValue(true)
+			}
+
+			reflectHas := getReflectHas()
+			for k := int64(0); k < l; k++ {
+				if k&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				pk := intKey(k)
+				if !hasJSProperty(vm, reflectHas, o, pk) {
+					continue
+				}
+				kVal := o.Get(pk)
+				if kVal == nil {
+					kVal = goja.Undefined()
+				}
+				testResult, err := cb(thisArg, kVal, vm.ToValue(k), o)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				if testResult == nil || !testResult.ToBoolean() {
+					return vm.ToValue(false)
+				}
+			}
+			return vm.ToValue(true)
+		}))
+	}
+
+	if origReduce, ok := goja.AssertFunction(arrProto.Get("reduce")); ok {
+		defineHardenedProp(arrProto, "reduce", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if isJSNullish(call.This) {
+				res, err := origReduce(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			o := call.This.ToObject(vm)
+			l := toJSLength(o.Get("length"))
+			cb, ok := goja.AssertFunction(call.Argument(0))
+			if !ok {
+				panic(vm.NewTypeError("%s is not a function", safeJSValueDesc(call.Argument(0))))
+			}
+			hasInitial := len(call.Arguments) >= 2
+			if l == 0 && !hasInitial {
+				panic(vm.NewTypeError("Reduce of empty array with no initial value"))
+			}
+			if l > maxElems {
+				throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.reduce", maxBytes)
+			}
+
+			var k int64
+			var acc goja.Value
+			reflectHas := getReflectHas()
+			if hasInitial {
+				acc = call.Arguments[1]
+				if acc == nil {
+					acc = goja.Undefined()
+				}
+			} else {
+				kPresent := false
+				for !kPresent && k < l {
+					if k&4095 == 0 {
+						budget.checkDeadline(vm)
+					}
+					pk := intKey(k)
+					if hasJSProperty(vm, reflectHas, o, pk) {
+						kPresent = true
+						acc = o.Get(pk)
+						if acc == nil {
+							acc = goja.Undefined()
+						}
+					}
+					k++
+				}
+				if !kPresent {
+					panic(vm.NewTypeError("Reduce of empty array with no initial value"))
+				}
+			}
+
+			for ; k < l; k++ {
+				if k&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				pk := intKey(k)
+				if !hasJSProperty(vm, reflectHas, o, pk) {
+					continue
+				}
+				kVal := o.Get(pk)
+				if kVal == nil {
+					kVal = goja.Undefined()
+				}
+				next, err := cb(goja.Undefined(), acc, kVal, vm.ToValue(k), o)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				acc = next
+			}
+			return acc
+		}))
+	}
+
+	if origReduceRight, ok := goja.AssertFunction(arrProto.Get("reduceRight")); ok {
+		defineHardenedProp(arrProto, "reduceRight", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if isJSNullish(call.This) {
+				res, err := origReduceRight(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			o := call.This.ToObject(vm)
+			l := toJSLength(o.Get("length"))
+			cb, ok := goja.AssertFunction(call.Argument(0))
+			if !ok {
+				panic(vm.NewTypeError("%s is not a function", safeJSValueDesc(call.Argument(0))))
+			}
+			hasInitial := len(call.Arguments) >= 2
+			if l == 0 && !hasInitial {
+				panic(vm.NewTypeError("Reduce of empty array with no initial value"))
+			}
+			if l > maxElems {
+				throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.reduceRight", maxBytes)
+			}
+
+			k := l - 1
+			var acc goja.Value
+			reflectHas := getReflectHas()
+			if hasInitial {
+				acc = call.Arguments[1]
+				if acc == nil {
+					acc = goja.Undefined()
+				}
+			} else {
+				kPresent := false
+				for !kPresent && k >= 0 {
+					if (l-1-k)&4095 == 0 {
+						budget.checkDeadline(vm)
+					}
+					pk := intKey(k)
+					if hasJSProperty(vm, reflectHas, o, pk) {
+						kPresent = true
+						acc = o.Get(pk)
+						if acc == nil {
+							acc = goja.Undefined()
+						}
+					}
+					k--
+				}
+				if !kPresent {
+					panic(vm.NewTypeError("Reduce of empty array with no initial value"))
+				}
+			}
+
+			for ; k >= 0; k-- {
+				if (l-1-k)&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				pk := intKey(k)
+				if !hasJSProperty(vm, reflectHas, o, pk) {
+					continue
+				}
+				kVal := o.Get(pk)
+				if kVal == nil {
+					kVal = goja.Undefined()
+				}
+				next, err := cb(goja.Undefined(), acc, kVal, vm.ToValue(k), o)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				acc = next
+			}
+			return acc
+		}))
+	}
+
+	if origUnshift, ok := goja.AssertFunction(arrProto.Get("unshift")); ok {
+		defineHardenedProp(arrProto, "unshift", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if isJSNullish(call.This) {
+				res, err := origUnshift(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			o := call.This.ToObject(vm)
+			l := toJSLength(o.Get("length"))
+			argCount := int64(len(call.Arguments))
+			if l > maxElems || argCount > maxElems-l {
+				throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.unshift", maxBytes)
+			}
+
+			if argCount > 0 {
+				reflectHas := getReflectHas()
+				for k := l; k > 0; k-- {
+					if (l-k)&4095 == 0 {
+						budget.checkDeadline(vm)
+					}
+					from := intKey(k - 1)
+					to := intKey(k + argCount - 1)
+					if hasJSProperty(vm, reflectHas, o, from) {
+						val := o.Get(from)
+						if val == nil {
+							val = goja.Undefined()
+						}
+						if err := o.Set(to, val); err != nil {
+							rethrowGojaErr(vm, err)
+						}
+					} else {
+						if err := o.Delete(to); err != nil {
+							rethrowGojaErr(vm, err)
+						}
+					}
+				}
+				for j := int64(0); j < argCount; j++ {
+					if j&4095 == 0 {
+						budget.checkDeadline(vm)
+					}
+					if err := o.Set(intKey(j), call.Arguments[j]); err != nil {
+						rethrowGojaErr(vm, err)
+					}
+				}
+			}
+
+			newLen := l + argCount
+			if err := o.Set("length", newLen); err != nil {
+				rethrowGojaErr(vm, err)
+			}
+			return vm.ToValue(newLen)
+		}))
+	}
+
+	if origShift, ok := goja.AssertFunction(arrProto.Get("shift")); ok {
+		defineHardenedProp(arrProto, "shift", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if isJSNullish(call.This) {
+				res, err := origShift(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			o := call.This.ToObject(vm)
+			l := toJSLength(o.Get("length"))
+			if l == 0 {
+				if err := o.Set("length", int64(0)); err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return goja.Undefined()
+			}
+			if l > maxElems {
+				throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.shift", maxBytes)
+			}
+
+			first := o.Get("0")
+			if first == nil {
+				first = goja.Undefined()
+			}
+			reflectHas := getReflectHas()
+			for k := int64(1); k < l; k++ {
+				if (k-1)&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				from := intKey(k)
+				to := intKey(k - 1)
+				if hasJSProperty(vm, reflectHas, o, from) {
+					val := o.Get(from)
+					if val == nil {
+						val = goja.Undefined()
+					}
+					if err := o.Set(to, val); err != nil {
+						rethrowGojaErr(vm, err)
+					}
+				} else {
+					if err := o.Delete(to); err != nil {
+						rethrowGojaErr(vm, err)
+					}
+				}
+			}
+			if err := o.Delete(intKey(l - 1)); err != nil {
+				rethrowGojaErr(vm, err)
+			}
+			if err := o.Set("length", l-1); err != nil {
+				rethrowGojaErr(vm, err)
+			}
+			return first
+		}))
+	}
+}
+
+func sameValueZero(a, b goja.Value) bool {
+	if a == nil {
+		a = goja.Undefined()
+	}
+	if b == nil {
+		b = goja.Undefined()
+	}
+	return a.StrictEquals(b) || a.SameAs(b)
 }
 
 func wrapTypedArrayProtoJoin(vm *goja.Runtime, rangeErrorCtor goja.Value, taMeta *typedArrayRuntimeMeta, maxBytes int64, budget *vmRegExpBudget) {

@@ -708,3 +708,357 @@ func TestGojaLimits_JSONStringifyOptions(t *testing.T) {
 		}
 	})
 }
+
+func TestGojaLimits_ArrayProtoRemainingBuiltins(t *testing.T) {
+	wrappedVM, _ := newAllocLimitedVM(t, defaultMaxJSAllocBytes)
+	rawVM := goja.New()
+
+	parityCases := []struct {
+		name string
+		expr string
+	}{
+		// indexOf
+		{
+			name: "indexOf dense and fromIndex variants",
+			expr: `JSON.stringify([
+				[1, 2, 3, 2, 1].indexOf(2),
+				[1, 2, 3, 2, 1].indexOf(2, 2),
+				[1, 2, 3, 2, 1].indexOf(2, -2),
+				[1, 2, 3, 2, 1].indexOf(2, -100),
+				[1, 2, 3, 2, 1].indexOf(2, 100),
+				[1, 2, 3, 2, 1].indexOf(2, Infinity),
+				[1, 2, 3, 2, 1].indexOf(2, -Infinity),
+				[1, 2, 3, 2, 1].indexOf(2, undefined),
+				[].indexOf(1),
+				[NaN, -0].indexOf(NaN),
+				[NaN, -0].indexOf(+0),
+			])`,
+		},
+		{
+			name: "indexOf skips holes and checks prototype chain",
+			expr: `(() => {
+				const sparse = [1, , 3];
+				const proto = { 1: "inherited" };
+				const obj = Object.create(proto);
+				obj.length = 3;
+				obj[0] = "a";
+				return JSON.stringify([
+					sparse.indexOf(undefined),
+					[1, undefined, 3].indexOf(undefined),
+					Array.prototype.indexOf.call(obj, "inherited"),
+					Array.prototype.indexOf.call("abc", "b"),
+				]);
+			})()`,
+		},
+		// lastIndexOf
+		{
+			name: "lastIndexOf dense and fromIndex variants",
+			expr: `JSON.stringify([
+				[1, 2, 3, 2, 1].lastIndexOf(2),
+				[1, 2, 3, 2, 1].lastIndexOf(2, 2),
+				[1, 2, 3, 2, 1].lastIndexOf(2, -2),
+				[1, 2, 3, 2, 1].lastIndexOf(2, -3),
+				[1, 2, 3, 2, 1].lastIndexOf(2, -100),
+				[1, 2, 3, 2, 1].lastIndexOf(2, 100),
+				[1, 2, 3, 2, 1].lastIndexOf(2, Infinity),
+				[1, 2, 3, 2, 1].lastIndexOf(2, -Infinity),
+				[1, 2, 1].lastIndexOf(1, undefined),
+				[2, 1].lastIndexOf(1, undefined),
+				[].lastIndexOf(1),
+				[NaN, -0].lastIndexOf(NaN),
+				[NaN, -0].lastIndexOf(+0),
+			])`,
+		},
+		{
+			name: "lastIndexOf skips holes and checks prototype chain",
+			expr: `(() => {
+				const sparse = [1, , 3];
+				const proto = { 1: "inherited" };
+				const obj = Object.create(proto);
+				obj.length = 3;
+				obj[2] = "z";
+				return JSON.stringify([
+					sparse.lastIndexOf(undefined),
+					[1, undefined, 3].lastIndexOf(undefined),
+					Array.prototype.lastIndexOf.call(obj, "inherited"),
+				]);
+			})()`,
+		},
+		// includes
+		{
+			name: "includes dense, NaN, holes, and fromIndex variants",
+			expr: `JSON.stringify([
+				[1, 2, 3].includes(2),
+				[1, 2, 3].includes(2, 2),
+				[1, 2, 3].includes(2, -2),
+				[1, 2, 3].includes(2, -100),
+				[1, 2, 3].includes(2, 100),
+				[1, 2, 3].includes(2, Infinity),
+				[1, 2, 3].includes(2, -Infinity),
+				[1, 2, 3].includes(2, undefined),
+				[].includes(undefined),
+				[1, NaN, 3].includes(NaN),
+				[+0].includes(-0),
+				[1, , 3].includes(undefined),
+				Array.prototype.includes.call({ 0: "a", length: 2 }, undefined),
+			])`,
+		},
+		// forEach
+		{
+			name: "forEach dense, sparse hole skipping, thisArg, and args order",
+			expr: `(() => {
+				const log = [];
+				const ctx = { tag: "T" };
+				const arr = [10, , 30];
+				const ret = arr.forEach(function(v, i, a) {
+					log.push(this.tag + ":" + i + "=" + v + ":" + (a === arr));
+				}, ctx);
+				return JSON.stringify([ret === undefined, log]);
+			})()`,
+		},
+		{
+			name: "forEach checks prototype chain on array-like",
+			expr: `(() => {
+				const proto = { 1: "p" };
+				const obj = Object.create(proto);
+				obj.length = 3;
+				obj[0] = "a";
+				const seen = [];
+				Array.prototype.forEach.call(obj, (v, i) => seen.push(i + ":" + v));
+				return JSON.stringify(seen);
+			})()`,
+		},
+		// some
+		{
+			name: "some short-circuits, skips holes, respects thisArg",
+			expr: `(() => {
+				const visited = [];
+				const ctx = { target: 20 };
+				const hit = [10, , 20, 30].some(function(v, i) {
+					visited.push(i);
+					return v === this.target;
+				}, ctx);
+				const miss = [1, , 3].some(v => v === undefined);
+				const empty = [].some(() => true);
+				return JSON.stringify([hit, visited, miss, empty]);
+			})()`,
+		},
+		// every
+		{
+			name: "every short-circuits, skips holes, respects thisArg",
+			expr: `(() => {
+				const visited = [];
+				const ctx = { min: 10 };
+				const ok = [10, , 20, 30].every(function(v, i) {
+					visited.push(i);
+					return v >= this.min;
+				}, ctx);
+				const failVisited = [];
+				const fail = [10, 5, 20].every(function(v, i) {
+					failVisited.push(i);
+					return v >= this.min;
+				}, ctx);
+				const empty = [].every(() => false);
+				return JSON.stringify([ok, visited, fail, failVisited, empty]);
+			})()`,
+		},
+		// reduce
+		{
+			name: "reduce with/without initialValue, explicit undefined, and holes",
+			expr: `(() => {
+				const steps = [];
+				const sum = [1, , 3, 4].reduce((acc, v, i, a) => {
+					steps.push(i + ":" + acc + "+" + v + ":" + (a.length));
+					return acc + v;
+				});
+				const withInit = [, 2, , 4].reduce((acc, v) => acc + v, 10);
+				const undefInit = [1, 2].reduce((acc, v) => String(acc) + "," + v, undefined);
+				const single = [, , 42, ,].reduce(() => { throw new Error("should not call"); });
+				const emptyWithInit = [].reduce(() => { throw new Error("should not call"); }, "init");
+				return JSON.stringify([sum, steps, withInit, undefInit, single, emptyWithInit]);
+			})()`,
+		},
+		// reduceRight
+		{
+			name: "reduceRight with/without initialValue, explicit undefined, and holes",
+			expr: `(() => {
+				const steps = [];
+				const joined = ["a", , "c", "d"].reduceRight((acc, v, i, a) => {
+					steps.push(i + ":" + acc + "+" + v + ":" + (a.length));
+					return acc + v;
+				});
+				const withInit = [, "b", , "d"].reduceRight((acc, v) => acc + v, "X:");
+				const undefInit = ["a", "b"].reduceRight((acc, v) => String(acc) + "," + v, undefined);
+				const single = [, 99, ,].reduceRight(() => { throw new Error("should not call"); });
+				const emptyWithInit = [].reduceRight(() => { throw new Error("should not call"); }, "init");
+				return JSON.stringify([joined, steps, withInit, undefInit, single, emptyWithInit]);
+			})()`,
+		},
+		// unshift
+		{
+			name: "unshift dense, sparse hole preservation, zero-arg, and array-like",
+			expr: `(() => {
+				const a = [2, , 4];
+				const len1 = a.unshift(0, 1);
+				const holePreserved = !(3 in a) && (2 in a) && (4 in a);
+				const len2 = a.unshift();
+				const obj = { 0: "x", length: 2 };
+				const objLen = Array.prototype.unshift.call(obj, "pre");
+				return JSON.stringify([len1, len2, holePreserved, a[0], a[1], a[2], a[4], objLen, obj[0], obj[1], 2 in obj, obj.length]);
+			})()`,
+		},
+		// shift
+		{
+			name: "shift dense, sparse hole preservation, empty, and array-like",
+			expr: `(() => {
+				const a = ["first", , "third"];
+				const v1 = a.shift();
+				const holeAt0 = !(0 in a) && (1 in a) && a[1] === "third" && a.length === 2;
+				const empty = [];
+				const vEmpty = empty.shift();
+				const obj = { 0: "a", 2: "c", length: 3 };
+				const ov = Array.prototype.shift.call(obj);
+				return JSON.stringify([v1, holeAt0, vEmpty === undefined, empty.length, ov, 0 in obj, obj[1], 2 in obj, obj.length]);
+			})()`,
+		},
+	}
+
+	for _, tc := range parityCases {
+		assertParityString(t, wrappedVM, rawVM, tc.name, tc.expr)
+	}
+
+	t.Run("includes ES262 SameValueZero signed zero and NaN", func(t *testing.T) {
+		got, err := wrappedVM.RunString(`JSON.stringify([[-0].includes(+0), [+0].includes(-0), [NaN].includes(NaN), [-0].includes(-0)])`)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got.String() != "[true,true,true,true]" {
+			t.Fatalf("expected all true for SameValueZero, got %s", got.String())
+		}
+	})
+
+	errorCases := []struct {
+		name    string
+		expr    string
+		wantErr string
+	}{
+		{name: "indexOf null this", expr: `Array.prototype.indexOf.call(null, 1)`, wantErr: "TypeError"},
+		{name: "indexOf undefined this", expr: `Array.prototype.indexOf.call(undefined, 1)`, wantErr: "TypeError"},
+		{name: "lastIndexOf null this", expr: `Array.prototype.lastIndexOf.call(null, 1)`, wantErr: "TypeError"},
+		{name: "includes null this", expr: `Array.prototype.includes.call(null, 1)`, wantErr: "TypeError"},
+		{name: "forEach null this", expr: `Array.prototype.forEach.call(null, () => {})`, wantErr: "TypeError"},
+		{name: "forEach non-function cb", expr: `[1].forEach(123)`, wantErr: "TypeError"},
+		{name: "some null this", expr: `Array.prototype.some.call(null, () => true)`, wantErr: "TypeError"},
+		{name: "some non-function cb", expr: `[1].some(null)`, wantErr: "TypeError"},
+		{name: "every null this", expr: `Array.prototype.every.call(null, () => true)`, wantErr: "TypeError"},
+		{name: "every non-function cb", expr: `[1].every({})`, wantErr: "TypeError"},
+		{name: "reduce null this", expr: `Array.prototype.reduce.call(null, () => 0, 0)`, wantErr: "TypeError"},
+		{name: "reduce non-function cb", expr: `[1].reduce(42)`, wantErr: "TypeError"},
+		{name: "reduce empty no initial", expr: `[].reduce((a, b) => a + b)`, wantErr: "TypeError"},
+		{name: "reduce all-hole no initial", expr: `Array(5).reduce((a, b) => a + b)`, wantErr: "TypeError"},
+		{name: "reduceRight null this", expr: `Array.prototype.reduceRight.call(null, () => 0, 0)`, wantErr: "TypeError"},
+		{name: "reduceRight non-function cb", expr: `[1].reduceRight(42)`, wantErr: "TypeError"},
+		{name: "reduceRight empty no initial", expr: `[].reduceRight((a, b) => a + b)`, wantErr: "TypeError"},
+		{name: "reduceRight all-hole no initial", expr: `Array(5).reduceRight((a, b) => a + b)`, wantErr: "TypeError"},
+		{name: "unshift null this", expr: `Array.prototype.unshift.call(null, 1)`, wantErr: "TypeError"},
+		{name: "shift null this", expr: `Array.prototype.shift.call(null)`, wantErr: "TypeError"},
+	}
+
+	for _, tc := range errorCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, gotErr := wrappedVM.RunString(tc.expr)
+			_, wantErr := rawVM.RunString(tc.expr)
+			if gotErr == nil || !strings.Contains(gotErr.Error(), tc.wantErr) {
+				t.Fatalf("expected %s from wrapped VM for %s, got: %v", tc.wantErr, tc.name, gotErr)
+			}
+			if wantErr == nil || !strings.Contains(wantErr.Error(), tc.wantErr) {
+				t.Fatalf("expected %s from raw VM for %s, got: %v", tc.wantErr, tc.name, wantErr)
+			}
+		})
+	}
+
+	t.Run("oversized sparse array-like rejected fast in code_read and code_exec", func(t *testing.T) {
+		dir := t.TempDir()
+		allowFalse := false
+		oversizedCases := []struct {
+			name string
+			code string
+		}{
+			{name: "indexOf", code: `Array.prototype.indexOf.call({length: 1000000000}, 1)`},
+			{name: "lastIndexOf", code: `Array.prototype.lastIndexOf.call({length: 1000000000}, 1)`},
+			{name: "includes", code: `Array.prototype.includes.call({length: 1000000000}, 1)`},
+			{name: "forEach", code: `Array.prototype.forEach.call({length: 1000000000}, function() {})`},
+			{name: "some", code: `Array.prototype.some.call({length: 1000000000}, function() { return false; })`},
+			{name: "every", code: `Array.prototype.every.call({length: 1000000000}, function() { return true; })`},
+			{name: "reduce", code: `Array.prototype.reduce.call({length: 1000000000}, function(a) { return a; }, 0)`},
+			{name: "reduceRight", code: `Array.prototype.reduceRight.call({length: 1000000000}, function(a) { return a; }, 0)`},
+			{name: "unshift", code: `Array.prototype.unshift.call({length: 100000000}, 1)`},
+			{name: "shift", code: `Array.prototype.shift.call({length: 100000000})`},
+		}
+
+		for _, mode := range []struct {
+			name     string
+			readOnly bool
+		}{
+			{name: "code_read", readOnly: true},
+			{name: "code_exec", readOnly: false},
+		} {
+			for _, tc := range oversizedCases {
+				t.Run(mode.name+"/"+tc.name, func(t *testing.T) {
+					start := time.Now()
+					res := runCodeExec(ExecRequest{
+						Code:       tc.code,
+						Cwd:        dir,
+						ReadOnly:   mode.readOnly,
+						AllowShell: &allowFalse,
+						TimeoutMs:  300,
+					})
+					elapsed := time.Since(start)
+					if res.Error == "" || !strings.Contains(res.Error, "RangeError") {
+						t.Fatalf("expected RangeError for %s/%s, got error=%q result=%v (elapsed %v)", mode.name, tc.name, res.Error, res.Result, elapsed)
+					}
+					if elapsed > 1*time.Second {
+						t.Fatalf("expected fast rejection for %s/%s, took %v", mode.name, tc.name, elapsed)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("unshift rejects l + argCount exceeding maxElems", func(t *testing.T) {
+		tightVM, _ := newAllocLimitedVM(t, 256) // maxElems = 16
+		_, err := tightVM.RunString(`Array.prototype.unshift.call({length: 15}, 1, 2)`)
+		if err == nil || !strings.Contains(err.Error(), "RangeError") {
+			t.Fatalf("expected RangeError when l+argCount > maxElems, got: %v", err)
+		}
+	})
+
+	t.Run("deadline expiration interrupts within-limit scans", func(t *testing.T) {
+		expiredCases := []struct {
+			name string
+			code string
+		}{
+			{name: "indexOf", code: `Array.prototype.indexOf.call({length: 10000}, 1)`},
+			{name: "lastIndexOf", code: `Array.prototype.lastIndexOf.call({length: 10000}, 1)`},
+			{name: "includes", code: `Array.prototype.includes.call({length: 10000}, 1)`},
+			{name: "forEach", code: `Array.prototype.forEach.call({length: 10000}, function() {})`},
+			{name: "some", code: `Array.prototype.some.call({length: 10000}, function() { return false; })`},
+			{name: "every", code: `Array.prototype.every.call({length: 10000}, function() { return true; })`},
+			{name: "reduce", code: `Array.prototype.reduce.call({length: 10000}, function(a) { return a; }, 0)`},
+			{name: "reduceRight", code: `Array.prototype.reduceRight.call({length: 10000}, function(a) { return a; }, 0)`},
+			{name: "unshift", code: `Array.prototype.unshift.call({length: 10000}, 1)`},
+			{name: "shift", code: `Array.prototype.shift.call({length: 10000})`},
+		}
+
+		for _, tc := range expiredCases {
+			t.Run(tc.name, func(t *testing.T) {
+				vm, budget := newAllocLimitedVM(t, defaultMaxJSAllocBytes)
+				budget.markExpired()
+				_, err := vm.RunString(tc.code)
+				if err == nil || !strings.Contains(err.Error(), "timeout") {
+					t.Fatalf("expected timeout interrupt for %s, got: %v", tc.name, err)
+				}
+			})
+		}
+	})
+}
