@@ -44,6 +44,11 @@ func TestScanASTHardening(t *testing.T) {
 			want: hardeningStringProto,
 		},
 		{
+			name: "string_normalize_and_case_mapping",
+			code: `s.normalize("NFKD").toUpperCase().toLowerCase().toLocaleUpperCase().toLocaleLowerCase()`,
+			want: hardeningStringProto,
+		},
+		{
 			name: "concat_dual_classification",
 			code: `a.concat(b)`,
 			want: hardeningStringProto | hardeningArrayProto,
@@ -51,42 +56,17 @@ func TestScanASTHardening(t *testing.T) {
 		{
 			name: "String_constructor_and_static",
 			code: `String.fromCharCode(65)`,
-			want: hardeningStringStatic | hardeningStringProto | hardeningArrayJoin,
+			want: hardeningStringStatic | hardeningStringProto,
 		},
 		{
 			name: "fromCodePoint_static",
 			code: `fromCodePoint(65)`,
-			want: hardeningStringStatic | hardeningStringProto | hardeningArrayJoin,
+			want: hardeningStringStatic | hardeningStringProto,
 		},
 		{
-			name: "array_join",
+			name: "array_join_always_on_no_deferred_flag",
 			code: `lines.join("\n")`,
-			want: hardeningArrayJoin,
-		},
-		{
-			name: "implicit_array_join_binary_plus",
-			code: `"" + arr`,
-			want: hardeningArrayJoin,
-		},
-		{
-			name: "implicit_array_join_add_assign",
-			code: `let s = ""; s += arr; s`,
-			want: hardeningArrayJoin,
-		},
-		{
-			name: "implicit_array_join_template_literal",
-			code: "`val=${arr}`",
-			want: hardeningArrayJoin,
-		},
-		{
-			name: "implicit_array_join_toString",
-			code: `arr.toString()`,
-			want: hardeningArrayJoin,
-		},
-		{
-			name: "implicit_array_join_toLocaleString",
-			code: `arr.toLocaleString()`,
-			want: hardeningArrayJoin,
+			want: 0,
 		},
 		{
 			name: "array_from_property",
@@ -96,7 +76,7 @@ func TestScanASTHardening(t *testing.T) {
 		{
 			name: "Array_global",
 			code: `Array(4)`,
-			want: hardeningArrayJoin | hardeningArrayFrom | hardeningArrayProto,
+			want: hardeningArrayFrom | hardeningArrayProto,
 		},
 		{
 			name: "array_proto_methods",
@@ -106,6 +86,16 @@ func TestScanASTHardening(t *testing.T) {
 		{
 			name: "array_proto_mutators_and_flatMap",
 			code: `items.fill(0).splice(0, 1).flatMap(x => [x]).copyWithin(0, 1)`,
+			want: hardeningArrayProto,
+		},
+		{
+			name: "array_proto_search_and_iteration_324",
+			code: `items.indexOf(1); items.lastIndexOf(1); items.includes(1); items.forEach(f); items.some(f); items.every(f); items.reduce(f); items.reduceRight(f); items.unshift(1); items.shift()`,
+			want: hardeningArrayProto,
+		},
+		{
+			name: "array_proto_es2023_copy_325",
+			code: `items.toReversed().toSorted().toSpliced(0, 1).with(0, 42)`,
 			want: hardeningArrayProto,
 		},
 		{
@@ -151,7 +141,7 @@ func TestScanASTHardening(t *testing.T) {
 		{
 			name: "string_matchAll_implicit_regexp",
 			code: `Array.from("abc".matchAll("a"))`,
-			want: hardeningRegExp | hardeningArrayJoin | hardeningArrayFrom | hardeningArrayProto,
+			want: hardeningRegExp | hardeningArrayFrom | hardeningArrayProto,
 		},
 		{
 			name: "string_search_implicit_regexp",
@@ -342,6 +332,66 @@ func TestASTGatedHardeningEnforcesAllocAndReDoS(t *testing.T) {
 				wantBuiltin: "Array.prototype.join",
 			},
 			{
+				name:        "implicit_join_unary_plus",
+				code:        `const a = []; a.length = 20000000; +a`,
+				wantBuiltin: "Array.prototype.join",
+			},
+			{
+				name:        "implicit_join_subtract_zero",
+				code:        `const a = []; a.length = 20000000; a - 0`,
+				wantBuiltin: "Array.prototype.join",
+			},
+			{
+				name:        "implicit_join_bitwise_or",
+				code:        `const a = []; a.length = 20000000; a | 0`,
+				wantBuiltin: "Array.prototype.join",
+			},
+			{
+				name:        "implicit_join_relational_lt",
+				code:        `const a = []; a.length = 20000000; a < ""`,
+				wantBuiltin: "Array.prototype.join",
+			},
+			{
+				name:        "implicit_join_abstract_eq",
+				code:        `const a = []; a.length = 20000000; a == ""`,
+				wantBuiltin: "Array.prototype.join",
+			},
+			{
+				name:        "implicit_join_computed_property_key",
+				code:        `const a = []; a.length = 20000000; ({ [a]: 1 })`,
+				wantBuiltin: "Array.prototype.join",
+			},
+			{
+				name:        "implicit_join_in_operator",
+				code:        `const a = []; a.length = 20000000; a in {}`,
+				wantBuiltin: "Array.prototype.join",
+			},
+			{
+				name:        "implicit_join_parseInt",
+				code:        `const a = []; a.length = 20000000; parseInt(a)`,
+				wantBuiltin: "Array.prototype.join",
+			},
+			{
+				name:        "implicit_join_Number",
+				code:        `const a = []; a.length = 20000000; Number(a)`,
+				wantBuiltin: "Array.prototype.join",
+			},
+			{
+				name:        "implicit_join_Math_max",
+				code:        `const a = []; a.length = 20000000; Math.max(a)`,
+				wantBuiltin: "Array.prototype.join",
+			},
+			{
+				name:        "implicit_join_new_Error",
+				code:        `const a = []; a.length = 20000000; new Error(a)`,
+				wantBuiltin: "Array.prototype.join",
+			},
+			{
+				name:        "implicit_join_string_startsWith",
+				code:        `const a = []; a.length = 20000000; "".startsWith(a)`,
+				wantBuiltin: "Array.prototype.join",
+			},
+			{
 				name:        "dynamic_bracket_string_repeat",
 				code:        `const s = "a"; s["rep"+"eat"](1e8)`,
 				wantBuiltin: "String.prototype.repeat",
@@ -507,14 +557,17 @@ func TestWarmSessionDeferredHardeningInstallsOnce(t *testing.T) {
 
 	sess := globalSessionPool.acquire(sid, true, false)
 	sess.mu.Lock()
+	if !sess.budget.baselineDone {
+		sess.mu.Unlock()
+		t.Fatalf("expected always-on baselineDone=true on turn 1")
+	}
 	if sess.budget.stringProtoDone || sess.budget.stringStaticDone ||
-		sess.budget.arrayJoinDone || sess.budget.arrayFromDone ||
-		sess.budget.arrayProtoDone || sess.budget.uriEncodeDone ||
-		sess.budget.functionApplyDone {
+		sess.budget.arrayFromDone || sess.budget.arrayProtoDone ||
+		sess.budget.uriEncodeDone || sess.budget.functionApplyDone {
 		b := sess.budget
 		sess.mu.Unlock()
-		t.Fatalf("expected all baseline hardening groups deferred on turn 1, got stringProto=%v stringStatic=%v arrayJoin=%v arrayFrom=%v arrayProto=%v uriEncode=%v functionApply=%v",
-			b.stringProtoDone, b.stringStaticDone, b.arrayJoinDone, b.arrayFromDone, b.arrayProtoDone, b.uriEncodeDone, b.functionApplyDone)
+		t.Fatalf("expected all deferred baseline hardening groups uninstalled on turn 1, got stringProto=%v stringStatic=%v arrayFrom=%v arrayProto=%v uriEncode=%v functionApply=%v",
+			b.stringProtoDone, b.stringStaticDone, b.arrayFromDone, b.arrayProtoDone, b.uriEncodeDone, b.functionApplyDone)
 	}
 	if sess.budget.jsonDone || sess.budget.typedArrayDone || sess.budget.regExpDone {
 		j, ta, rx := sess.budget.jsonDone, sess.budget.typedArrayDone, sess.budget.regExpDone
@@ -535,15 +588,14 @@ func TestWarmSessionDeferredHardeningInstallsOnce(t *testing.T) {
 		t.Fatalf("turn 2 (split) failed: res=%#v err=%q", resSplit1.Result, resSplit1.Error)
 	}
 	sess.mu.Lock()
-	if !sess.budget.stringProtoDone || sess.budget.stringStaticDone ||
-		sess.budget.arrayJoinDone || sess.budget.arrayFromDone ||
-		sess.budget.arrayProtoDone || sess.budget.uriEncodeDone ||
-		sess.budget.functionApplyDone || sess.budget.jsonDone ||
-		sess.budget.typedArrayDone || sess.budget.regExpDone {
+	if !sess.budget.baselineDone || !sess.budget.stringProtoDone || sess.budget.stringStaticDone ||
+		sess.budget.arrayFromDone || sess.budget.arrayProtoDone ||
+		sess.budget.uriEncodeDone || sess.budget.functionApplyDone ||
+		sess.budget.jsonDone || sess.budget.typedArrayDone || sess.budget.regExpDone {
 		b := sess.budget
 		sess.mu.Unlock()
-		t.Fatalf("expected only stringProtoDone=true after split turn, got stringProto=%v stringStatic=%v arrayJoin=%v arrayFrom=%v arrayProto=%v uriEncode=%v functionApply=%v json=%v typedArray=%v regExp=%v",
-			b.stringProtoDone, b.stringStaticDone, b.arrayJoinDone, b.arrayFromDone, b.arrayProtoDone, b.uriEncodeDone, b.functionApplyDone, b.jsonDone, b.typedArrayDone, b.regExpDone)
+		t.Fatalf("expected only baselineDone+stringProtoDone after split turn, got baseline=%v stringProto=%v stringStatic=%v arrayFrom=%v arrayProto=%v uriEncode=%v functionApply=%v json=%v typedArray=%v regExp=%v",
+			b.baselineDone, b.stringProtoDone, b.stringStaticDone, b.arrayFromDone, b.arrayProtoDone, b.uriEncodeDone, b.functionApplyDone, b.jsonDone, b.typedArrayDone, b.regExpDone)
 	}
 	splitFnAfterFirst := sess.vm.Get("String").ToObject(sess.vm).Get("prototype").ToObject(sess.vm).Get("split")
 	sess.mu.Unlock()
@@ -567,7 +619,7 @@ func TestWarmSessionDeferredHardeningInstallsOnce(t *testing.T) {
 	}
 	sess.mu.Unlock()
 
-	// Turn 4: first use of JSON installs only jsonDone (alongside existing stringProtoDone).
+	// Turn 4: first use of JSON installs only jsonDone (alongside existing baselineDone+stringProtoDone).
 	res2 := runCodeExec(ExecRequest{
 		Cwd:       tmp,
 		ReadOnly:  true,
@@ -579,10 +631,10 @@ func TestWarmSessionDeferredHardeningInstallsOnce(t *testing.T) {
 		t.Fatalf("turn 4 failed: %s", res2.Error)
 	}
 	sess.mu.Lock()
-	if !sess.budget.stringProtoDone || !sess.budget.jsonDone || sess.budget.typedArrayDone || sess.budget.regExpDone || sess.budget.arrayJoinDone {
-		j, ta, rx, aj := sess.budget.jsonDone, sess.budget.typedArrayDone, sess.budget.regExpDone, sess.budget.arrayJoinDone
+	if !sess.budget.baselineDone || !sess.budget.stringProtoDone || !sess.budget.jsonDone || sess.budget.typedArrayDone || sess.budget.regExpDone {
+		j, ta, rx := sess.budget.jsonDone, sess.budget.typedArrayDone, sess.budget.regExpDone
 		sess.mu.Unlock()
-		t.Fatalf("expected stringProtoDone+jsonDone after turn 4, got json=%v typedArray=%v regExp=%v arrayJoin=%v", j, ta, rx, aj)
+		t.Fatalf("expected baselineDone+stringProtoDone+jsonDone after turn 4, got json=%v typedArray=%v regExp=%v", j, ta, rx)
 	}
 	sess.mu.Unlock()
 

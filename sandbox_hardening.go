@@ -5,12 +5,12 @@ import (
 
 	"github.com/dop251/goja"
 	"github.com/dop251/goja/ast"
-	"github.com/dop251/goja/token"
 )
 
-// vmHardeningFlags is a bitmask of per-VM hardening groups required by a
-// compiled script. Every group is installed idempotently on demand by
-// ensureHardening before script execution.
+// vmHardeningFlags is a bitmask of per-VM deferred hardening groups required
+// by a compiled script. Always-on baseline wrappers (installBaselineAllocLimits,
+// such as Array.prototype.join) are installed eagerly in newBaselineVMWithBudget;
+// all deferred groups are installed idempotently on demand by ensureHardening.
 type vmHardeningFlags uint16
 
 const (
@@ -18,16 +18,15 @@ const (
 	hardeningTypedArray                                 // ArrayBuffer, TypedArray ctors, %TypedArray%.from/join
 	hardeningRegExp                                     // RegExp ReDoS timeout & prototype-tampering guard
 	hardeningReflect                                    // Eagerly capture Reflect.has and RangeError before script runs
-	hardeningStringProto                                // String.prototype repeat/padStart/padEnd/replace/replaceAll/split/concat
+	hardeningStringProto                                // String.prototype repeat/padStart/padEnd/replace/replaceAll/split/concat/normalize/case-mapping
 	hardeningStringStatic                               // String.fromCharCode / String.fromCodePoint
-	hardeningArrayJoin                                  // Array.prototype.join (and implicit array-to-string coercion)
 	hardeningArrayFrom                                  // Array.from
-	hardeningArrayProto                                 // Array.prototype concat/fill/flat/slice/splice/map/flatMap/filter/copyWithin/reverse/sort
+	hardeningArrayProto                                 // Array.prototype allocation/iteration/copy builtins
 	hardeningURIEncode                                  // encodeURI / encodeURIComponent / escape
 	hardeningFunctionApply                              // Function.prototype.apply argument-list cap
 
 	hardeningAll = hardeningJSON | hardeningTypedArray | hardeningRegExp | hardeningReflect |
-		hardeningStringProto | hardeningStringStatic | hardeningArrayJoin | hardeningArrayFrom |
+		hardeningStringProto | hardeningStringStatic | hardeningArrayFrom |
 		hardeningArrayProto | hardeningURIEncode | hardeningFunctionApply
 )
 
@@ -35,10 +34,17 @@ const (
 // before bytecode execution. Installed groups are tracked on budget so warm
 // persistent sessions pay the setup cost at most once per group per VM.
 func ensureHardening(vm *goja.Runtime, budget *vmRegExpBudget, flags vmHardeningFlags) {
-	if vm == nil || budget == nil || flags == 0 {
+	if vm == nil || budget == nil {
 		return
 	}
 	maxBytes := budget.allocLimit()
+	if !budget.baselineDone {
+		installBaselineAllocLimits(vm, maxBytes, budget)
+		budget.baselineDone = true
+	}
+	if flags == 0 {
+		return
+	}
 	if flags&hardeningReflect != 0 {
 		_ = budget.ensureRangeErrorCtor(vm)
 		_ = budget.ensureReflectHas(vm)
@@ -56,11 +62,6 @@ func ensureHardening(vm *goja.Runtime, budget *vmRegExpBudget, flags vmHardening
 		rangeErrorCtor := budget.ensureRangeErrorCtor(vm)
 		wrapStringStaticConstructors(vm, rangeErrorCtor, maxBytes, budget)
 		budget.stringStaticDone = true
-	}
-	if flags&hardeningArrayJoin != 0 && !budget.arrayJoinDone {
-		rangeErrorCtor := budget.ensureRangeErrorCtor(vm)
-		wrapArrayProtoJoin(vm, rangeErrorCtor, maxBytes, budget)
-		budget.arrayJoinDone = true
 	}
 	if flags&hardeningArrayFrom != 0 && !budget.arrayFromDone {
 		rangeErrorCtor := budget.ensureRangeErrorCtor(vm)
@@ -116,26 +117,26 @@ func classifyHardeningName(name string) vmHardeningFlags {
 	// Error constructor capture if script references RangeError directly.
 	case "RangeError":
 		return hardeningReflect
-	// String.prototype allocation caps.
-	case "repeat", "padStart", "padEnd", "replace", "replaceAll", "split":
+	// String.prototype allocation & Unicode expansion caps (including #327).
+	case "repeat", "padStart", "padEnd", "replace", "replaceAll", "split",
+		"normalize", "toUpperCase", "toLowerCase", "toLocaleUpperCase", "toLocaleLowerCase":
 		return hardeningStringProto
 	// Shared String.prototype.concat and Array.prototype.concat.
 	case "concat":
 		return hardeningStringProto | hardeningArrayProto
-	// String constructor & static code-unit constructors (also handles String(arr) coercion).
+	// String constructor & static code-unit constructors.
 	case "String", "fromCharCode", "fromCodePoint":
-		return hardeningStringStatic | hardeningStringProto | hardeningArrayJoin
-	// Array.prototype.join and methods that delegate to it.
-	case "join", "toString", "toLocaleString":
-		return hardeningArrayJoin
+		return hardeningStringStatic | hardeningStringProto
 	// Array.from.
 	case "from":
 		return hardeningArrayFrom
-	// Array global constructor (covers Array.from, Array.prototype.* tampering, and join).
+	// Array global constructor (covers Array.from and Array.prototype.* tampering).
 	case "Array":
-		return hardeningArrayJoin | hardeningArrayFrom | hardeningArrayProto
-	// Array.prototype allocation caps.
-	case "fill", "flat", "slice", "splice", "map", "flatMap", "filter", "copyWithin", "reverse", "sort":
+		return hardeningArrayFrom | hardeningArrayProto
+	// Array.prototype allocation, iteration, and ES2023 copy caps (including #324 and #325).
+	case "fill", "flat", "slice", "splice", "map", "flatMap", "filter", "copyWithin", "reverse", "sort",
+		"indexOf", "lastIndexOf", "includes", "forEach", "some", "every", "reduce", "reduceRight", "unshift", "shift",
+		"toReversed", "toSorted", "toSpliced", "with":
 		return hardeningArrayProto
 	// Global URI encoding allocation caps.
 	case "encodeURI", "encodeURIComponent", "escape":
@@ -461,15 +462,9 @@ func (s *astHardeningScanner) scanExpr(expr ast.Expression) {
 		s.scanExpr(n.Callee)
 		s.scanExprs(n.ArgumentList)
 	case *ast.AssignExpression:
-		if n.Operator == token.PLUS || n.Operator == token.ADD_ASSIGN {
-			s.add(hardeningArrayJoin)
-		}
 		s.scanExpr(n.Left)
 		s.scanExpr(n.Right)
 	case *ast.BinaryExpression:
-		if n.Operator == token.PLUS {
-			s.add(hardeningArrayJoin)
-		}
 		s.scanExpr(n.Left)
 		s.scanExpr(n.Right)
 	case *ast.UnaryExpression:
@@ -521,7 +516,6 @@ func (s *astHardeningScanner) scanExpr(expr ast.Expression) {
 	case *ast.ClassLiteral:
 		s.scanClass(n)
 	case *ast.TemplateLiteral:
-		s.add(hardeningArrayJoin)
 		s.scanExpr(n.Tag)
 		s.scanExprs(n.Expressions)
 	case *ast.SpreadElement:

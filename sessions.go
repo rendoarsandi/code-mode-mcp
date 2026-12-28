@@ -389,14 +389,19 @@ func sessionPoolKey(id string, readOnly bool) string {
 }
 
 // newBaselineVMWithBudget constructs a fresh Goja runtime and per-VM budget
-// without eagerly wrapping builtins. All hardening groups (baseline allocation
-// caps, JSON, TypedArray/ArrayBuffer, RegExp, and Reflect) are installed on
-// demand by ensureHardening before script execution.
+// with always-on baseline allocation limits (installBaselineAllocLimits, e.g.
+// Array.prototype.join which can be reached via implicit ToPrimitive coercion).
+// The remaining six baseline groups (String.prototype, String static, Array.from,
+// Array.prototype, URI encoding, Function.prototype.apply) and optional groups
+// (JSON, TypedArray/ArrayBuffer, RegExp, Reflect) are installed on demand by
+// ensureHardening before script execution.
 func newBaselineVMWithBudget() (*goja.Runtime, *vmRegExpBudget) {
 	vm := goja.New()
 	vm.SetFieldNameMapper(goja.TagFieldNameMapper("json", true))
 	budget := newVMRegExpBudget()
 	budget.maxAllocBytes = defaultMaxJSAllocBytes
+	installBaselineAllocLimits(vm, defaultMaxJSAllocBytes, budget)
+	budget.baselineDone = true
 	return vm, budget
 }
 

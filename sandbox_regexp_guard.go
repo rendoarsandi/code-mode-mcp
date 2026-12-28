@@ -65,9 +65,9 @@ type vmRegExpBudget struct {
 
 	// Demand-driven per-VM hardening state (owned exclusively by the VM goroutine).
 	maxAllocBytes        int64
+	baselineDone         bool
 	stringProtoDone      bool
 	stringStaticDone     bool
-	arrayJoinDone        bool
 	arrayFromDone        bool
 	arrayProtoDone       bool
 	uriEncodeDone        bool

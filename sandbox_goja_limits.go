@@ -198,7 +198,27 @@ func lazyTAMetaGetter(budget *vmRegExpBudget) func() *typedArrayRuntimeMeta {
 	}
 }
 
+// installBaselineAllocLimits installs the always-on baseline allocation caps
+// that cannot safely be AST-gated (such as Array.prototype.join, which is
+// reachable via implicit ToPrimitive -> Array.prototype.toString coercion from
+// operators, computed property keys, and builtins). Any additional always-on
+// baseline wrappers added here are automatically installed on every VM created
+// by newBaselineVMWithBudget.
 func installBaselineAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegExpBudget) {
+	if vm == nil || maxBytes <= 0 {
+		return
+	}
+	rangeErrorCtor := budget.ensureRangeErrorCtor(vm)
+	wrapArrayProtoJoin(vm, rangeErrorCtor, maxBytes, budget)
+	if budget != nil {
+		budget.baselineDone = true
+	}
+}
+
+// installDeferredBaselineAllocLimits installs the six AST-gatable baseline
+// wrapper groups. Used by installBuiltinAllocLimits for direct callers/tests;
+// normal execution installs these on demand via ensureHardening.
+func installDeferredBaselineAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegExpBudget) {
 	if vm == nil || maxBytes <= 0 {
 		return
 	}
@@ -206,7 +226,6 @@ func installBaselineAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegE
 	getTAMeta := lazyTAMetaGetter(budget)
 	wrapStringProtoAllocBuiltins(vm, rangeErrorCtor, maxBytes, budget)
 	wrapStringStaticConstructors(vm, rangeErrorCtor, maxBytes, budget)
-	wrapArrayProtoJoin(vm, rangeErrorCtor, maxBytes, budget)
 	wrapArrayFrom(vm, rangeErrorCtor, getTAMeta, maxBytes, budget)
 	wrapArrayProtoAllocBuiltins(vm, rangeErrorCtor, maxBytes, budget)
 	wrapGlobalURIEncodeBuiltins(vm, rangeErrorCtor, maxBytes, budget)
@@ -214,7 +233,6 @@ func installBaselineAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegE
 	if budget != nil {
 		budget.stringProtoDone = true
 		budget.stringStaticDone = true
-		budget.arrayJoinDone = true
 		budget.arrayFromDone = true
 		budget.arrayProtoDone = true
 		budget.uriEncodeDone = true
@@ -275,6 +293,7 @@ func installBuiltinAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegEx
 		budget.maxAllocBytes = maxBytes
 	}
 	installBaselineAllocLimits(vm, maxBytes, budget)
+	installDeferredBaselineAllocLimits(vm, maxBytes, budget)
 	installJSONAllocLimits(vm, maxBytes, budget)
 	installTypedArrayAllocLimits(vm, maxBytes, budget)
 	installReflectAllocLimits(vm, maxBytes, budget)
@@ -1257,7 +1276,7 @@ func wrapArrayProtoJoin(vm *goja.Runtime, rangeErrorCtor goja.Value, maxBytes in
 	if !ok {
 		return
 	}
-	activeJoin := make(map[*goja.Object]struct{})
+	var activeJoin map[*goja.Object]struct{}
 	defineHardenedProp(arrProto, "join", vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		if isJSNullish(call.This) {
 			res, err := origJoin(call.This, call.Arguments...)
@@ -1268,7 +1287,9 @@ func wrapArrayProtoJoin(vm *goja.Runtime, rangeErrorCtor goja.Value, maxBytes in
 		}
 
 		o := call.This.ToObject(vm)
-		if _, seen := activeJoin[o]; seen {
+		if activeJoin == nil {
+			activeJoin = make(map[*goja.Object]struct{})
+		} else if _, seen := activeJoin[o]; seen {
 			return vm.ToValue("")
 		}
 		activeJoin[o] = struct{}{}
