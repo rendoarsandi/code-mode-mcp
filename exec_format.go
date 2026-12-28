@@ -958,9 +958,24 @@ func cacheTruncatedInlineResult(res *ExecResult, sessionID, root string) {
 	cacheTruncatedInlineResultWithBudgets(res, sessionID, root, stdoutLen, tailReserved, remain)
 }
 
-func resultTruncationFooterMaxLen(outputID string, origLen int, hintSuffix string) int {
+func countRenderedLines(s string) int {
+	if s == "" {
+		return 0
+	}
+	n := strings.Count(s, "\n") + 1
+	if strings.HasSuffix(s, "\n") {
+		n--
+	}
+	return max(n, 1)
+}
+
+func resultTruncationFooterMaxLen(outputID string, origLen, origLines int, hintSuffix string) int {
+	linesExtra := 0
+	if origLines > 1 {
+		linesExtra = len(", / lines") + decimalLen(origLines)*2
+	}
 	if outputID == "" {
-		return len("[result truncated: showed / bytes]\n") + decimalLen(origLen)*2
+		return len("[result truncated: showed / bytes]\n") + decimalLen(origLen)*2 + linesExtra
 	}
 	const staticLen = len("[result truncated: showed ") +
 		len("/") +
@@ -971,24 +986,28 @@ func resultTruncationFooterMaxLen(outputID string, origLen int, hintSuffix strin
 	var qbuf [128]byte
 	quotedIDLen := len(strconv.AppendQuote(qbuf[:0], outputID))
 	origDigits := decimalLen(origLen)
-	return staticLen + origDigits*4 + quotedIDLen + len(hintSuffix)
+	return staticLen + origDigits*4 + linesExtra + quotedIDLen + len(hintSuffix)
 }
 
-func writeResultTruncationFooter(b *strings.Builder, outputID string, shown, origLen int, hintSuffix string) {
-	if outputID == "" {
-		b.WriteString("[result truncated: showed ")
-		appendInt(b, int64(shown))
-		b.WriteByte('/')
-		appendInt(b, int64(origLen))
-		b.WriteString(" bytes]\n")
-		return
-	}
-	dropped := max(origLen-shown, 0)
+func writeResultTruncationFooter(b *strings.Builder, outputID string, shown, origLen, shownLines, origLines int, hintSuffix string) {
 	b.WriteString("[result truncated: showed ")
 	appendInt(b, int64(shown))
 	b.WriteByte('/')
 	appendInt(b, int64(origLen))
-	b.WriteString(" bytes (")
+	b.WriteString(" bytes")
+	if origLines > 1 {
+		b.WriteString(", ")
+		appendInt(b, int64(shownLines))
+		b.WriteByte('/')
+		appendInt(b, int64(origLines))
+		b.WriteString(" lines")
+	}
+	if outputID == "" {
+		b.WriteString("]\n")
+		return
+	}
+	dropped := max(origLen-shown, 0)
+	b.WriteString(" (")
 	appendInt(b, int64(dropped))
 	b.WriteString(" dropped) | next: code_read({ outputId: ")
 	appendQuoted(b, outputID)
@@ -1094,7 +1113,11 @@ func writeExecInlineResultBudgeted(b *strings.Builder, res ExecResult, stdoutBlo
 			return
 		}
 	}
-	footerLen := resultTruncationFooterMaxLen(res.resultOutputId, origLen, hintSuffix)
+	origLines := 0
+	if strings.IndexByte(rendered, '\n') >= 0 {
+		origLines = countRenderedLines(rendered)
+	}
+	footerLen := resultTruncationFooterMaxLen(res.resultOutputId, origLen, origLines, hintSuffix)
 	truncBudget := avail - inlinePrefixSuffixLen - footerLen
 	if truncBudget < 32 && len(res.Stdout) > 0 {
 		if len(omittedNotice) <= envelopeRemain {
@@ -1108,12 +1131,23 @@ func writeExecInlineResultBudgeted(b *strings.Builder, res ExecResult, stdoutBlo
 		}
 		return
 	}
-	shown := trimUTF8Prefix(rendered, truncBudget)
+	var shown string
+	if origLines > 1 {
+		shown = snapHeadPrefix(rendered, truncBudget)
+	} else {
+		shown = trimUTF8Prefix(rendered, truncBudget)
+	}
+	shownLines := 0
+	if origLines > 1 {
+		shownLines = countRenderedLines(shown)
+	}
 	if b.Len() == 0 {
 		b.Grow(inlinePrefixSuffixLen + len(shown) + footerLen)
 	}
 	b.WriteString("=> ")
 	b.WriteString(shown)
-	b.WriteByte('\n')
-	writeResultTruncationFooter(b, res.resultOutputId, len(shown), origLen, hintSuffix)
+	if !strings.HasSuffix(shown, "\n") {
+		b.WriteByte('\n')
+	}
+	writeResultTruncationFooter(b, res.resultOutputId, len(shown), origLen, shownLines, origLines, hintSuffix)
 }

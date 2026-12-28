@@ -34,13 +34,33 @@ func TestGitLogAndShowInReadOnlyMode(t *testing.T) {
 			var l1 = git.log({ n: 2 });
 			var lStat = git.log({ n: 1, stat: true });
 			var lPatch = git.log({ n: 1, patch: true });
+			var sDefault = git.show("HEAD");
+			var sPatch = git.show("HEAD", { patch: true });
+			var sPath = git.show("HEAD", { path: "a.txt" });
+			var sBlob = git.show("HEAD:a.txt");
 			var sHead = git.show("HEAD", { stat: true });
 			var sLim = git.show("HEAD", { maxLines: 4 });
-			({ l1: l1, lStat: lStat, lPatch: lPatch, sHead: sHead, sLim: sLim });
+			({ l1: l1, lStat: lStat, lPatch: lPatch, sDefault: sDefault, sPatch: sPatch, sPath: sPath, sBlob: sBlob, sHead: sHead, sLim: sLim });
 		`,
 	})
 	if res.Error != "" {
 		t.Fatalf("git.log/show failed: %s", res.Error)
+	}
+	resMap, ok := res.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map result, got %T", res.Result)
+	}
+	if sDef, _ := resMap["sDefault"].(string); !strings.Contains(sDef, "a.txt |") || strings.Contains(sDef, "+line2-mod") {
+		t.Fatalf("expected default git.show(\"HEAD\") to use --stat without full patch, got:\n%s", sDef)
+	}
+	if sP, _ := resMap["sPatch"].(string); !strings.Contains(sP, "+line2-mod") {
+		t.Fatalf("expected git.show(\"HEAD\", { patch: true }) to include patch diff, got:\n%s", sP)
+	}
+	if sPath, _ := resMap["sPath"].(string); !strings.Contains(sPath, "+line2-mod") {
+		t.Fatalf("expected file-scoped git.show(\"HEAD\", { path: \"a.txt\" }) to include patch diff, got:\n%s", sPath)
+	}
+	if sBlob, _ := resMap["sBlob"].(string); !strings.Contains(sBlob, "line2-mod") || strings.Contains(sBlob, "diff --git") {
+		t.Fatalf("expected git.show(\"HEAD:a.txt\") to return raw blob content, got:\n%s", sBlob)
 	}
 	b, _ := json.Marshal(res.Result)
 	s := string(b)

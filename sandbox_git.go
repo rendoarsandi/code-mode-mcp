@@ -166,6 +166,7 @@ func gitLog(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 func gitShow(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	const sig = "git.show(rev?, opts?)"
 	rev := "HEAD"
+	statSet := false
 	stat := false
 	patchSet := false
 	patch := false
@@ -207,6 +208,7 @@ func gitShow(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 			}
 		}
 		if b, ok := o.optBool(vm, "stat", sig); ok {
+			statSet = true
 			stat = b
 		}
 		if b, ok := o.optBool(vm, "patch", sig); ok {
@@ -221,6 +223,14 @@ func gitShow(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 
 	if err := validateGitRef(rev, "git.show"); err != nil {
 		panic(vm.NewGoError(err))
+	}
+
+	// Default unscoped commit inspection to --stat (matching git.log's compact
+	// --oneline default) so bare git.show(rev) never dumps a huge multi-file diff.
+	// Blob/tree specs (rev:path), file-scoped { path/paths }, and explicit
+	// { patch: true } / { stat: false } preserve full output.
+	if !statSet && !patchSet && len(paths) == 0 && !strings.Contains(rev, ":") {
+		stat = true
 	}
 
 	args := []string{"show", "--no-ext-diff", "--no-textconv"}

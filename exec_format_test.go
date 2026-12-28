@@ -223,19 +223,115 @@ func TestResultTruncationFooterMaxLenMatchesActual(t *testing.T) {
 		`, sessionId: "s1", cwd: "/tmp/some/workspace" })`,
 	}
 	for _, origLen := range []int{10, 999, 10000, 65536, 123456} {
-		for _, suffix := range suffixes {
-			var b strings.Builder
-			outputID := "out_0123456789abcdef0123456789abcdef"
-			for _, shown := range []int{origLen, origLen / 2} {
-				b.Reset()
-				writeResultTruncationFooter(&b, outputID, shown, origLen, suffix)
-				got := resultTruncationFooterMaxLen(outputID, origLen, suffix)
-				if b.Len() > got {
-					t.Fatalf("resultTruncationFooterMaxLen(%d, shown=%d, %q) = %d < actual %d (%q)",
-						origLen, shown, suffix, got, b.Len(), b.String())
+		for _, origLines := range []int{0, 1, 10, 500, 12345} {
+			for _, suffix := range suffixes {
+				var b strings.Builder
+				outputID := "out_0123456789abcdef0123456789abcdef"
+				for _, shown := range []int{origLen, origLen / 2} {
+					shownLines := origLines / 2
+					if shown == origLen {
+						shownLines = origLines
+					}
+					b.Reset()
+					writeResultTruncationFooter(&b, outputID, shown, origLen, shownLines, origLines, suffix)
+					got := resultTruncationFooterMaxLen(outputID, origLen, origLines, suffix)
+					if b.Len() > got {
+						t.Fatalf("resultTruncationFooterMaxLen(%d, lines=%d, shown=%d, %q) = %d < actual %d (%q)",
+							origLen, origLines, shown, suffix, got, b.Len(), b.String())
+					}
+					b.Reset()
+					writeResultTruncationFooter(&b, "", shown, origLen, shownLines, origLines, suffix)
+					gotNoID := resultTruncationFooterMaxLen("", origLen, origLines, suffix)
+					if b.Len() > gotNoID {
+						t.Fatalf("resultTruncationFooterMaxLen(noID, %d, lines=%d, shown=%d) = %d < actual %d (%q)",
+							origLen, origLines, shown, gotNoID, b.Len(), b.String())
+					}
 				}
 			}
 		}
+	}
+}
+
+func TestMultilineReturnTruncationReportsLinesAndPagesLosslessly(t *testing.T) {
+	ws := t.TempDir()
+	var lines strings.Builder
+	for i := 1; i <= 250; i++ {
+		fmt.Fprintf(&lines, "line_%03d: payload_%s\n", i, strings.Repeat("x", 32))
+	}
+	wantFull := lines.String()
+	mustWriteFile(t, filepath.Join(ws, "big.txt"), wantFull)
+
+	// 1. Direct multiline string return snaps to line boundary, shows byte+line counts, and pages losslessly.
+	res := runCodeExec(ExecRequest{
+		Cwd:        ws,
+		ReadOnly:   true,
+		MaxOutByte: 1600,
+		SessionId:  "sess-ml-lines",
+		Code:       `fs.read("big.txt")`,
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected error: %s", res.Error)
+	}
+	formatted := formatExecResult(res)
+	if len(formatted) > 1600 {
+		t.Fatalf("formatted multiline return exceeded 1600 bytes: len=%d", len(formatted))
+	}
+	if !strings.Contains(formatted, "/250 lines (") || !strings.Contains(formatted, "[result truncated: showed ") {
+		t.Fatalf("expected byte+line count truncation footer, got:\n%s", formatted)
+	}
+	if res.resultOutputId == "" {
+		t.Fatalf("expected resultOutputId to be cached")
+	}
+	// Extract displayed prefix before the truncation footer line and verify lossless reconstruction.
+	footerIdx := strings.Index(formatted, "[result truncated:")
+	if footerIdx < 0 {
+		t.Fatalf("missing truncation footer in:\n%s", formatted)
+	}
+	shownBody := strings.TrimPrefix(formatted[:footerIdx], "=> ")
+	if !strings.HasSuffix(shownBody, "\n") {
+		t.Fatalf("expected multiline return truncation to snap on newline boundary, tail=%q", shownBody[max(0, len(shownBody)-40):])
+	}
+	gotFull := shownBody
+	offset := len(shownBody)
+	for offset < len(wantFull) {
+		page := runCodeExec(ExecRequest{
+			Cwd:          ws,
+			ReadOnly:     true,
+			SessionId:    "sess-ml-lines",
+			OutputId:     res.resultOutputId,
+			OutputOffset: offset,
+			MaxOutByte:   1600,
+		})
+		if page.Error != "" {
+			t.Fatalf("paging at offset %d failed: %s", offset, page.Error)
+		}
+		gotFull += page.Stdout
+		if !page.Truncated {
+			break
+		}
+		offset = page.NextOffset
+	}
+	if gotFull != wantFull {
+		t.Fatalf("paged multiline reconstruction mismatch: got len=%d want len=%d", len(gotFull), len(wantFull))
+	}
+
+	// 2. Compacted multiline map section includes omitted line + byte counts inside budget.
+	resMap := runCodeExec(ExecRequest{
+		Cwd:        ws,
+		ReadOnly:   true,
+		MaxOutByte: 1600,
+		SessionId:  "sess-ml-lines",
+		Code:       `({ a: fs.read("big.txt"), count: 250 })`,
+	})
+	if resMap.Error != "" {
+		t.Fatalf("unexpected map error: %s", resMap.Error)
+	}
+	mapFmt := formatExecResult(resMap)
+	if len(mapFmt) > 1600 {
+		t.Fatalf("formatted map return exceeded 1600 bytes: len=%d", len(mapFmt))
+	}
+	if !strings.Contains(mapFmt, " lines, +") || !strings.Contains(mapFmt, " bytes)") {
+		t.Fatalf("expected compacted multiline map section to report omitted lines and bytes, got:\n%s", mapFmt)
 	}
 }
 

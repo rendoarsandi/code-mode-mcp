@@ -2459,14 +2459,15 @@ func TestRunCodeExecGitFileReadingConfigDirectivesNeutralized(t *testing.T) {
 				t.Fatalf("git.status (readOnly=%v): repo-local .gitignore was not honored; got %q", ro, statusOut)
 			}
 
-			// git.diff, git.log({ patch: true }), and git.show("HEAD") must ignore external diff.orderFile.
+			// git.diff, git.log({ patch: true }), and git.show("HEAD", { patch: true }) must ignore external diff.orderFile.
 			for _, tc := range []struct {
 				name string
 				code string
 			}{
 				{name: "git.diff", code: `return git.diff();`},
 				{name: "git.log_patch", code: `return git.log({ n: 1, oneline: false, patch: true });`},
-				{name: "git.show", code: `return git.show("HEAD");`},
+				{name: "git.show_patch", code: `return git.show("HEAD", { patch: true });`},
+				{name: "git.show_default", code: `return git.show("HEAD");`},
 			} {
 				res := runCodeExec(ExecRequest{
 					ConfiguredRoot: wsDir,
@@ -2528,7 +2529,7 @@ func TestRunCodeExecGitFileReadingConfigDirectivesNeutralized(t *testing.T) {
 			{name: "git.status", code: `return git.status();`},
 			{name: "git.diff", code: `return git.diff();`},
 			{name: "git.log", code: `return git.log({ n: 1, oneline: false, patch: true });`},
-			{name: "git.show", code: `return git.show("HEAD");`},
+			{name: "git.show", code: `return git.show("HEAD", { patch: true });`},
 		}
 		for _, ro := range []bool{true, false} {
 			for _, gc := range gitCalls {

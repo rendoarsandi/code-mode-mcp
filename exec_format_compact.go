@@ -787,6 +787,25 @@ func renderMultilineMapFull(m map[string]any) string {
 	return renderClassifiedMultilineMapFull(classifyMultilineMapEntries(m))
 }
 
+func formatPlainOmittedSuffix(trimmed, prefix string, includeLines bool) string {
+	omittedBytes := max(len(trimmed)-len(prefix), 1)
+	if includeLines {
+		rest := trimmed[len(prefix):]
+		omittedLines := 0
+		if strings.HasPrefix(rest, "\n") {
+			if restBody := rest[1:]; restBody != "" {
+				omittedLines = strings.Count(restBody, "\n") + 1
+			}
+		} else {
+			omittedLines = strings.Count(rest, "\n")
+		}
+		if omittedLines > 0 {
+			return fmt.Sprintf("\n... (+%d lines, +%d bytes)", omittedLines, omittedBytes)
+		}
+	}
+	return fmt.Sprintf("\n... (+%d bytes)", omittedBytes)
+}
+
 func trimPlainMultilineString(s string, limit int) string {
 	trimmed := strings.TrimRight(s, "\n")
 	if len(trimmed) <= limit {
@@ -795,21 +814,33 @@ func trimPlainMultilineString(s string, limit int) string {
 	if limit <= 8 {
 		return trimUTF8Prefix(trimmed, max(limit, 0))
 	}
-	suffixWorst := fmt.Sprintf("\n... (+%d bytes)", len(trimmed))
-	if limit <= len(suffixWorst)+4 {
-		return trimUTF8Prefix(trimmed, max(limit-3, 0)) + "..."
+	includeLines := strings.IndexByte(trimmed, '\n') >= 0
+	var suffixWorst string
+	if includeLines {
+		totalLines := strings.Count(trimmed, "\n") + 1
+		suffixWorst = fmt.Sprintf("\n... (+%d lines, +%d bytes)", totalLines, len(trimmed))
+		if limit <= len(suffixWorst)+4 {
+			includeLines = false
+		}
+	}
+	if !includeLines {
+		suffixWorst = fmt.Sprintf("\n... (+%d bytes)", len(trimmed))
+		if limit <= len(suffixWorst)+4 {
+			return trimUTF8Prefix(trimmed, max(limit-3, 0)) + "..."
+		}
 	}
 	avail := limit - len(suffixWorst)
 	prefix := trimUTF8Prefix(trimmed, avail)
 	if nl := strings.LastIndexByte(prefix, '\n'); nl > avail/2 {
 		prefix = prefix[:nl]
 	}
-	omitted := max(len(trimmed)-len(prefix), 1)
-	out := prefix + fmt.Sprintf("\n... (+%d bytes)", omitted)
-	if len(out) > limit {
+	out := prefix + formatPlainOmittedSuffix(trimmed, prefix, includeLines)
+	for i := 0; i < 2 && len(out) > limit; i++ {
 		prefix = trimUTF8Prefix(prefix, max(len(prefix)-(len(out)-limit), 0))
-		omitted = max(len(trimmed)-len(prefix), 1)
-		out = prefix + fmt.Sprintf("\n... (+%d bytes)", omitted)
+		out = prefix + formatPlainOmittedSuffix(trimmed, prefix, includeLines)
+	}
+	if len(out) > limit {
+		return trimUTF8Prefix(trimmed, max(limit-3, 0)) + "..."
 	}
 	return out
 }
