@@ -515,7 +515,8 @@ func validateGitObjectsContainment(ctx context.Context, dir, boundary string, re
 		return nil
 	}
 	objectsPath := filepath.Join(dir, "objects")
-	if _, err := os.Lstat(objectsPath); err != nil {
+	info, err := os.Lstat(objectsPath)
+	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if fp != nil {
 				fp.recordAbsent(objectsPath)
@@ -523,6 +524,9 @@ func validateGitObjectsContainment(ctx context.Context, dir, boundary string, re
 			return nil
 		}
 		return fmt.Errorf("failed to stat git objects directory %q: %w", objectsPath, err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 && !info.IsDir() {
+		return fmt.Errorf("git objects path %q is not a directory", objectsPath)
 	}
 	resolvedObjects, err := safepath.ResolveCanonicalPath(objectsPath)
 	if err != nil {
