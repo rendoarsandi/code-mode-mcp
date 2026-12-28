@@ -11,6 +11,7 @@ import (
 	"hash/crc32"
 	"io"
 	"math"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -71,11 +72,54 @@ func (m *zipMaxBytesReader) Read(p []byte) (int, error) {
 }
 
 func readZipLineRange(f *zip.File, ctx context.Context, ledger *execLedger, maxBytes, startLine, endLine int, hasEnd bool) ([]string, bool, error) {
+	return readZipLineRangeCached(nil, -1, f, ctx, ledger, maxBytes, startLine, endLine, hasEnd)
+}
+
+func readZipLineRangeCached(za *cachedZipArchive, fileIdx int, f *zip.File, ctx context.Context, ledger *execLedger, maxBytes, startLine, endLine int, hasEnd bool) ([]string, bool, error) {
 	if hasEnd && startLine > endLine {
 		return nil, false, nil
 	}
 	maxBytes = max(maxBytes, 0)
-	rc, err := f.Open()
+
+	if canUseDirectZipReader(za, f) {
+		dataOffset, err := za.entryDataOffset(fileIdx, f)
+		if err != nil {
+			return nil, false, err
+		}
+		compSize := int64(f.CompressedSize64)
+		if dataOffset >= 0 && dataOffset <= math.MaxInt64-compSize {
+			rawR, release, err := acquirePooledZipReader(za.file, dataOffset, compSize, f.Method)
+			if err != nil {
+				return nil, false, err
+			}
+			defer release()
+
+			vr := &zipDirectVerifyReader{
+				r:          rawR,
+				ra:         za.file,
+				dataOffset: dataOffset,
+				compSize:   compSize,
+				f:          f,
+			}
+			limited := &zipMaxBytesReader{r: vr, remaining: int64(maxBytes)}
+			lines, err := streamLineRange(limited, ctx, ledger, startLine, endLine, hasEnd)
+			if err != nil {
+				if errors.Is(err, errZipEntryExceedsMaxBytes) {
+					return nil, true, nil
+				}
+				return nil, false, err
+			}
+			if limited.exceeded {
+				return nil, true, nil
+			}
+			if vr.err != nil && !errors.Is(vr.err, io.EOF) {
+				return nil, false, vr.err
+			}
+			return lines, false, nil
+		}
+	}
+
+	rc, err := openZipEntryFallback(za, fileIdx, f)
 	if err != nil {
 		return nil, false, err
 	}
@@ -270,8 +314,59 @@ func grepZipArchiveWithCache(
 }
 
 func readZipFileLimited(f *zip.File, maxBytes int) ([]byte, int64, bool, error) {
+	return readZipFileLimitedCached(nil, -1, f, maxBytes)
+}
+
+func readZipFileLimitedCached(za *cachedZipArchive, fileIdx int, f *zip.File, maxBytes int) ([]byte, int64, bool, error) {
 	maxBytes = max(maxBytes, 0)
-	rc, err := f.Open()
+
+	if canUseDirectZipReader(za, f) {
+		dataOffset, err := za.entryDataOffset(fileIdx, f)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		compSize := int64(f.CompressedSize64)
+		if dataOffset >= 0 && dataOffset <= math.MaxInt64-compSize {
+			rawR, release, err := acquirePooledZipReader(za.file, dataOffset, compSize, f.Method)
+			if err != nil {
+				return nil, 0, false, err
+			}
+			defer release()
+
+			limit := int64(maxBytes) + 1
+			var buf bytes.Buffer
+			if f.UncompressedSize64 > 0 && maxBytes > 0 {
+				const maxHint = 64 * 1024
+				hint := min(f.UncompressedSize64, uint64(maxBytes), uint64(maxHint)) + bytes.MinRead
+				buf.Grow(int(hint))
+			}
+			bytesRead, err := buf.ReadFrom(io.LimitReader(rawR, limit))
+			if err != nil {
+				return nil, bytesRead, false, err
+			}
+			data := buf.Bytes()
+			if len(data) > maxBytes {
+				return nil, bytesRead, true, nil
+			}
+			if uint64(len(data)) > f.UncompressedSize64 {
+				return nil, bytesRead, false, zip.ErrFormat
+			}
+			if uint64(len(data)) < f.UncompressedSize64 {
+				return nil, bytesRead, false, io.ErrUnexpectedEOF
+			}
+			if (f.Flags&0x8 != 0 || f.CRC32 != 0) && crc32.ChecksumIEEE(data) != f.CRC32 {
+				return nil, bytesRead, false, zip.ErrChecksum
+			}
+			if f.Flags&0x8 != 0 {
+				if ddErr := verifyZipDataDescriptor(za.file, dataOffset+compSize, f.CRC32); ddErr != nil {
+					return nil, bytesRead, false, ddErr
+				}
+			}
+			return data, bytesRead, false, nil
+		}
+	}
+
+	rc, err := openZipEntryFallback(za, fileIdx, f)
 	if err != nil {
 		return nil, 0, false, err
 	}
@@ -316,29 +411,127 @@ func (s *zipSectionReader) Read(p []byte) (int, error) {
 	}
 	n, err := s.r.ReadAt(p, s.off)
 	s.off += int64(n)
+	if err == nil && s.off >= s.limit {
+		return n, io.EOF
+	}
 	return n, err
 }
 
-var zipGrepSectionReaderPool = sync.Pool{
+var zipSectionReaderPool = sync.Pool{
 	New: func() any {
 		return new(zipSectionReader)
 	},
 }
 
-type zipGrepDeflateReader struct {
+type zipDeflateReader struct {
 	sr zipSectionReader
 	br *bufio.Reader
 	fr io.ReadCloser
 }
 
-var zipGrepDeflateReaderPool = sync.Pool{
+var zipDeflateReaderPool = sync.Pool{
 	New: func() any {
 		br := bufio.NewReader(nil)
-		return &zipGrepDeflateReader{
+		return &zipDeflateReader{
 			br: br,
 			fr: flate.NewReader(br),
 		}
 	},
+}
+
+type zipDirectVerifyReader struct {
+	r          io.Reader
+	ra         io.ReaderAt
+	dataOffset int64
+	compSize   int64
+	f          *zip.File
+	crc        uint32
+	nread      uint64
+	err        error
+}
+
+func (v *zipDirectVerifyReader) Read(p []byte) (int, error) {
+	if v.err != nil {
+		return 0, v.err
+	}
+	n, err := v.r.Read(p)
+	if n > 0 {
+		v.crc = crc32.Update(v.crc, crc32.IEEETable, p[:n])
+		v.nread += uint64(n)
+	}
+	if err == io.EOF {
+		if v.nread > v.f.UncompressedSize64 {
+			err = zip.ErrFormat
+		} else if v.nread < v.f.UncompressedSize64 {
+			err = io.ErrUnexpectedEOF
+		} else if (v.f.Flags&0x8 != 0 || v.f.CRC32 != 0) && v.crc != v.f.CRC32 {
+			err = zip.ErrChecksum
+		} else if v.f.Flags&0x8 != 0 {
+			if ddErr := verifyZipDataDescriptor(v.ra, v.dataOffset+v.compSize, v.f.CRC32); ddErr != nil {
+				err = ddErr
+			}
+		}
+	}
+	if err != nil {
+		v.err = err
+	}
+	return n, err
+}
+
+func canUseDirectZipReader(za *cachedZipArchive, f *zip.File) bool {
+	return za != nil && za.file != nil &&
+		!strings.HasSuffix(f.Name, "/") &&
+		(f.Method == zip.Store || f.Method == zip.Deflate) &&
+		f.CompressedSize64 <= uint64(math.MaxInt64)
+}
+
+func acquirePooledZipReader(r io.ReaderAt, dataOffset, compSize int64, method uint16) (io.Reader, func(), error) {
+	switch method {
+	case zip.Store:
+		sr := zipSectionReaderPool.Get().(*zipSectionReader)
+		sr.reset(r, dataOffset, compSize)
+		return sr, func() {
+			sr.r = nil
+			zipSectionReaderPool.Put(sr)
+		}, nil
+	case zip.Deflate:
+		d := zipDeflateReaderPool.Get().(*zipDeflateReader)
+		d.sr.reset(r, dataOffset, compSize)
+		d.br.Reset(&d.sr)
+		if resetErr := d.fr.(flate.Resetter).Reset(d.br, nil); resetErr != nil {
+			d.sr.r = nil
+			d.br.Reset(nil)
+			return nil, nil, resetErr
+		}
+		return d.fr, func() {
+			d.sr.r = nil
+			d.br.Reset(nil)
+			_ = d.fr.(flate.Resetter).Reset(d.br, nil)
+			zipDeflateReaderPool.Put(d)
+		}, nil
+	default:
+		return nil, nil, zip.ErrAlgorithm
+	}
+}
+
+func openZipEntryFallback(za *cachedZipArchive, fileIdx int, f *zip.File) (io.ReadCloser, error) {
+	rc, err := f.Open()
+	if err != nil && errors.Is(err, os.ErrClosed) && za != nil && za.file != nil {
+		zr, zerr := zip.NewReader(za.file, za.size)
+		if zerr != nil {
+			return nil, zerr
+		}
+		if fileIdx >= 0 && fileIdx < len(zr.File) && zr.File[fileIdx].Name == f.Name {
+			return zr.File[fileIdx].Open()
+		}
+		for _, candidate := range zr.File {
+			if candidate.Name == f.Name {
+				return candidate.Open()
+			}
+		}
+		return nil, zip.ErrFormat
+	}
+	return rc, err
 }
 
 func verifyZipDataDescriptor(r io.ReaderAt, offset int64, expectedCRC uint32) error {
@@ -380,10 +573,7 @@ func readZipFileForGrepInto(f *zip.File, dst []byte, maxBytes int, stopOnNul boo
 }
 
 func readZipFileForGrepIntoCached(za *cachedZipArchive, fileIdx int, f *zip.File, dst []byte, maxBytes int, stopOnNul bool) ([]byte, int64, bool, bool, error) {
-	if za != nil && za.file != nil &&
-		!strings.HasSuffix(f.Name, "/") &&
-		(f.Method == zip.Store || f.Method == zip.Deflate) &&
-		f.CompressedSize64 <= uint64(math.MaxInt64) {
+	if canUseDirectZipReader(za, f) {
 		dataOffset, err := za.entryDataOffset(fileIdx, f)
 		if err != nil {
 			return dst[:0], 0, false, false, err
@@ -395,7 +585,7 @@ func readZipFileForGrepIntoCached(za *cachedZipArchive, fileIdx int, f *zip.File
 	}
 
 	buf := dst[:0]
-	rc, err := f.Open()
+	rc, err := openZipEntryFallback(za, fileIdx, f)
 	if err != nil {
 		return buf, 0, false, false, err
 	}
@@ -416,32 +606,14 @@ func readZipFileDirectForGrepInto(r io.ReaderAt, dataOffset, compSize int64, f *
 		err       error
 	)
 
-	switch f.Method {
-	case zip.Store:
-		sr := zipGrepSectionReaderPool.Get().(*zipSectionReader)
-		sr.reset(r, dataOffset, compSize)
-		defer func() {
-			sr.r = nil
-			zipGrepSectionReaderPool.Put(sr)
-		}()
-		data, bytesRead, isBinary, exceeded, err = readStreamForScanInto(sr, buf, int64(maxBytes), sizeHint, stopOnNul)
-	case zip.Deflate:
-		d := zipGrepDeflateReaderPool.Get().(*zipGrepDeflateReader)
-		d.sr.reset(r, dataOffset, compSize)
-		d.br.Reset(&d.sr)
-		if resetErr := d.fr.(flate.Resetter).Reset(d.br, nil); resetErr != nil {
-			d.sr.r = nil
-			d.br.Reset(nil)
-			return buf, 0, false, false, resetErr
+	if f.Method == zip.Store || f.Method == zip.Deflate {
+		rawR, release, acqErr := acquirePooledZipReader(r, dataOffset, compSize, f.Method)
+		if acqErr != nil {
+			return buf, 0, false, false, acqErr
 		}
-		defer func() {
-			d.sr.r = nil
-			d.br.Reset(nil)
-			_ = d.fr.(flate.Resetter).Reset(d.br, nil)
-			zipGrepDeflateReaderPool.Put(d)
-		}()
-		data, bytesRead, isBinary, exceeded, err = readStreamForScanInto(d.fr, buf, int64(maxBytes), sizeHint, stopOnNul)
-	default:
+		defer release()
+		data, bytesRead, isBinary, exceeded, err = readStreamForScanInto(rawR, buf, int64(maxBytes), sizeHint, stopOnNul)
+	} else {
 		rc, openErr := f.Open()
 		if openErr != nil {
 			return buf, 0, false, false, openErr

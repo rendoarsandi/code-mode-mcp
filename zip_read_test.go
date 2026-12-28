@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1746,5 +1747,146 @@ func TestZipCacheTrailingBytesFingerprintParity(t *testing.T) {
 	}
 	if za3 == za1 {
 		t.Fatalf("expected CRC-32 fingerprint check to invalidate cache after in-place modification")
+	}
+}
+
+func TestPooledZipReadVerificationAndIntegrity(t *testing.T) {
+	ws := t.TempDir()
+
+	buildArchive := func(name string, method uint16, payload []byte) []byte {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		w, err := zw.CreateHeader(&zip.FileHeader{
+			Name:   name,
+			Method: method,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	openCached := func(t *testing.T, p string) (*zipArchiveCache, *cachedZipArchive) {
+		t.Helper()
+		cache := newZipArchiveCache(4)
+		t.Cleanup(func() {
+			cache.closeAll()
+			globalZipMetaCache.invalidatePath(p)
+		})
+		za, err := cache.get(p, true, newExecLedger())
+		if err != nil {
+			t.Fatalf("cache.get(%s): %v", p, err)
+		}
+		return cache, za
+	}
+
+	for _, method := range []struct {
+		name string
+		id   uint16
+	}{
+		{"store", zip.Store},
+		{"deflate", zip.Deflate},
+	} {
+		t.Run(method.name+"_corrupted_crc32_rejected", func(t *testing.T) {
+			raw := buildArchive("sample.txt", method.id, []byte("alpha\nbeta\ngamma\n"))
+			// Corrupt CRC32 in central directory header (offset +16 from 0x02014b50).
+			cdIdx := bytes.Index(raw, []byte{0x50, 0x4b, 0x01, 0x02})
+			if cdIdx < 0 {
+				t.Fatal("missing central directory signature")
+			}
+			raw[cdIdx+16] ^= 0xff
+			p := filepath.Join(ws, method.name+"_bad_crc.zip")
+			mustWriteBytes(t, p, raw)
+
+			_, za := openCached(t, p)
+			idx, target := za.findEntryWithIndex("sample.txt")
+			if target == nil {
+				t.Fatal("entry not found")
+			}
+
+			// Full pooled read must reject with zip.ErrChecksum.
+			if _, _, _, err := readZipFileLimitedCached(za, idx, target, defaultZipMaxReadBytes); !errors.Is(err, zip.ErrChecksum) {
+				t.Fatalf("full read: expected zip.ErrChecksum, got %v", err)
+			}
+			// Line-range pooled read reaching EOF must reject with zip.ErrChecksum.
+			if _, _, err := readZipLineRangeCached(za, idx, target, context.Background(), newExecLedger(), defaultZipMaxReadBytes, 1, 10, true); !errors.Is(err, zip.ErrChecksum) {
+				t.Fatalf("line range to EOF: expected zip.ErrChecksum, got %v", err)
+			}
+			// Small multi-line entry where bufio.Reader buffers through EOF even when endLine=1 must still surface zip.ErrChecksum.
+			if _, _, err := readZipLineRangeCached(za, idx, target, context.Background(), newExecLedger(), defaultZipMaxReadBytes, 1, 1, true); !errors.Is(err, zip.ErrChecksum) {
+				t.Fatalf("line range 1..1 buffered EOF: expected zip.ErrChecksum, got %v", err)
+			}
+		})
+
+		t.Run(method.name+"_corrupted_data_descriptor_rejected", func(t *testing.T) {
+			raw := buildArchive("dd.txt", method.id, []byte("first\nsecond\n"))
+			// archive/zip.Writer writes a 16-byte data descriptor with signature 0x08074b50 when Flags&0x8 != 0.
+			ddSig := []byte{0x50, 0x4b, 0x07, 0x08}
+			ddIdx := bytes.Index(raw, ddSig)
+			if ddIdx < 0 {
+				t.Fatal("missing data descriptor signature")
+			}
+			// Corrupt CRC32 inside the data descriptor (immediately after 4-byte signature).
+			raw[ddIdx+4] ^= 0xff
+			p := filepath.Join(ws, method.name+"_bad_dd.zip")
+			mustWriteBytes(t, p, raw)
+
+			_, za := openCached(t, p)
+			idx, target := za.findEntryWithIndex("dd.txt")
+			if target == nil || target.Flags&0x8 == 0 {
+				t.Fatalf("expected entry with data descriptor flag set")
+			}
+
+			if _, _, _, err := readZipFileLimitedCached(za, idx, target, defaultZipMaxReadBytes); !errors.Is(err, zip.ErrChecksum) {
+				t.Fatalf("full read bad DD: expected zip.ErrChecksum, got %v", err)
+			}
+			if _, _, err := readZipLineRangeCached(za, idx, target, context.Background(), newExecLedger(), defaultZipMaxReadBytes, 1, 5, true); !errors.Is(err, zip.ErrChecksum) {
+				t.Fatalf("line range bad DD: expected zip.ErrChecksum, got %v", err)
+			}
+		})
+
+		t.Run(method.name+"_forged_uncompressed_size_rejected", func(t *testing.T) {
+			raw := buildArchive("size.txt", method.id, []byte("0123456789\nabcdefghij\n"))
+			cdIdx := bytes.Index(raw, []byte{0x50, 0x4b, 0x01, 0x02})
+			if cdIdx < 0 {
+				t.Fatal("missing central directory signature")
+			}
+
+			// 1. Forged smaller UncompressedSize64 -> zip.ErrFormat
+			rawSmaller := append([]byte(nil), raw...)
+			binary.LittleEndian.PutUint32(rawSmaller[cdIdx+24:cdIdx+28], 5)
+			pSmall := filepath.Join(ws, method.name+"_forged_small.zip")
+			mustWriteBytes(t, pSmall, rawSmaller)
+
+			_, zaSmall := openCached(t, pSmall)
+			idxS, targetS := zaSmall.findEntryWithIndex("size.txt")
+			if _, _, _, err := readZipFileLimitedCached(zaSmall, idxS, targetS, defaultZipMaxReadBytes); !errors.Is(err, zip.ErrFormat) {
+				t.Fatalf("full read forged smaller size: expected zip.ErrFormat, got %v", err)
+			}
+			if _, _, err := readZipLineRangeCached(zaSmall, idxS, targetS, context.Background(), newExecLedger(), defaultZipMaxReadBytes, 1, 10, true); !errors.Is(err, zip.ErrFormat) {
+				t.Fatalf("line range forged smaller size: expected zip.ErrFormat, got %v", err)
+			}
+
+			// 2. Forged larger UncompressedSize64 (truncated payload) -> io.ErrUnexpectedEOF
+			rawLarger := append([]byte(nil), raw...)
+			binary.LittleEndian.PutUint32(rawLarger[cdIdx+24:cdIdx+28], 100)
+			pLarge := filepath.Join(ws, method.name+"_forged_large.zip")
+			mustWriteBytes(t, pLarge, rawLarger)
+
+			_, zaLarge := openCached(t, pLarge)
+			idxL, targetL := zaLarge.findEntryWithIndex("size.txt")
+			if _, _, _, err := readZipFileLimitedCached(zaLarge, idxL, targetL, defaultZipMaxReadBytes); !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("full read forged larger size: expected io.ErrUnexpectedEOF, got %v", err)
+			}
+			if _, _, err := readZipLineRangeCached(zaLarge, idxL, targetL, context.Background(), newExecLedger(), defaultZipMaxReadBytes, 1, 10, true); !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("line range forged larger size: expected io.ErrUnexpectedEOF, got %v", err)
+			}
+		})
 	}
 }
