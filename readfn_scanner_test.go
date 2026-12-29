@@ -1088,6 +1088,41 @@ func Σ(xs []int) int {
 }
 `,
 		},
+		{
+			name: "generic type params func-typed params struct tags and multiline bodyless signatures",
+			src: "package sigedge\n\n" +
+				"func GenericMap[K comparable, V ~[]E, E interface{ ~int | ~string }](in map[K]V, fn func(K, E) (V, error)) (map[K]V, error) {\n" +
+				"\treturn in, nil\n" +
+				"}\n\n" +
+				"func StructTagInSig(\n" +
+				"\tpayload struct {\n" +
+				"\t\tID   string `json:\"id,omitempty\" tag:\") } ]\"`\n" +
+				"\t\tMeta map[string]struct {\n" +
+				"\t\t\tRaw string `raw:\"(\"`\n" +
+				"\t\t}\n" +
+				"\t},\n" +
+				"\tcb func(struct{ X int `json:\"x\"` }) func(int) error,\n" +
+				") []struct {\n" +
+				"\tOK bool `json:\"ok\"`\n" +
+				"} {\n" +
+				"\treturn nil\n" +
+				"}\n\n" +
+				"func MultilineGenericStub[\n" +
+				"\tT comparable,\n" +
+				"\tU interface {\n" +
+				"\t\t~int | ~string\n" +
+				"\t},\n" +
+				"](\n" +
+				"\ta T,\n" +
+				"\tfn func(\n" +
+				"\t\tU,\n" +
+				"\t) (T, error),\n" +
+				") (\n" +
+				"\tU,\n" +
+				"\terror,\n" +
+				")\n\n" +
+				"func SingleParamBodyless(x func(a, b int) (int, error))\n",
+		},
 	}
 
 	for _, tc := range cases {
@@ -1232,6 +1267,30 @@ func TestExtractGoSymbolsScan_MalformedFallback(t *testing.T) {
 		{
 			name: "mid-file BOM in line comment",
 			src:  "package bad\n// \xef\xbb\xbf\nfunc After() {}\n",
+		},
+		{
+			name: "line directive inside func parameter list",
+			src:  "package linedir\nfunc WithParamDirective(\n//line virtual.go:500\nx int) {}\nfunc AfterParamDirective() {}\n",
+		},
+		{
+			name: "block line directive inside func parameter list",
+			src:  "package linedir\nfunc WithParamBlockDirective(/*line virtual.go:600*/ x int) {}\nfunc AfterParamBlockDirective() {}\n",
+		},
+		{
+			name: "line directive inside generic type parameter list",
+			src:  "package linedir\nfunc WithTypeParamDirective[\n//line virtual.go:700\nT any](x T) {}\nfunc AfterTypeParamDirective() {}\n",
+		},
+		{
+			name: "unbalanced bracket inside parameter list",
+			src:  "package bad\nfunc Broken(x [int) {}\nfunc After() {}\n",
+		},
+		{
+			name: "unclosed parameter list",
+			src:  "package bad\nfunc Broken(x int\nfunc After() {}\n",
+		},
+		{
+			name: "escaped newline in string inside parameter list",
+			src:  "package bad\nfunc Broken(x struct{ A int `a` }, y [\"\\\n\"]int) {}\n",
 		},
 	}
 
