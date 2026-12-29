@@ -244,11 +244,11 @@ func TestZipReadLineRangeQuotaAndLoop(t *testing.T) {
 	defer f.Close()
 
 	ledger := newExecLedger()
-	lines, exceeded, err := readZipLineRange(zr.File[0], context.Background(), ledger, defaultZipMaxReadBytes, 1, 50, true)
+	got, _, exceeded, err := readZipLineRange(zr.File[0], context.Background(), ledger, defaultZipMaxReadBytes, 1, 50, true)
 	if err != nil || exceeded {
 		t.Fatalf("readZipLineRange failed: exceeded=%v err=%v", exceeded, err)
 	}
-	if got := strings.Join(lines, "\n"); got != wantFirst50 {
+	if got != wantFirst50 {
 		t.Fatalf("first 50 lines mismatch: got len=%d, want len=%d", len(got), len(wantFirst50))
 	}
 	if ledger.fileReadBytes <= 0 || ledger.fileReadBytes >= 128*1024 {
@@ -342,7 +342,7 @@ func TestZipReadForgedHeaderLineSliceAndFull(t *testing.T) {
 
 		for _, idx := range []int{0, 1} {
 			ledger := newExecLedger()
-			_, exceeded, err := readZipLineRange(zr.File[idx], context.Background(), ledger, 64*1024, 1, 100000, true)
+			_, _, exceeded, err := readZipLineRange(zr.File[idx], context.Background(), ledger, 64*1024, 1, 100000, true)
 			if err != nil || !exceeded {
 				t.Fatalf("entry %d: expected exceeded=true err=nil, got exceeded=%v err=%v", idx, exceeded, err)
 			}
@@ -594,11 +594,11 @@ func TestZipCacheMutationInvalidationInCodeExec(t *testing.T) {
 			if err != nil {
 				t.Fatalf("getZipArchive: %v", err)
 			}
-			lines, _, err := readZipLineRange(za.findEntry("ver.txt"), sb.ctx, sb.ledger, defaultZipMaxReadBytes, 1, 1, true)
+			text, _, _, err := readZipLineRange(za.findEntry("ver.txt"), sb.ctx, sb.ledger, defaultZipMaxReadBytes, 1, 1, true)
 			if err != nil {
 				t.Fatalf("readZipLineRange: %v", err)
 			}
-			return strings.Join(lines, "\n")
+			return text
 		}
 
 		if got := readVer(); got != "v1" {
@@ -763,11 +763,11 @@ func BenchmarkZipRead_LineRange_1to50_3MiB(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			ledger := newExecLedger()
-			lines, exceeded, err := readZipLineRange(target, context.Background(), ledger, defaultZipMaxReadBytes, 1, 50, true)
-			if err != nil || exceeded || len(lines) != 50 {
-				b.Fatalf("readZipLineRange failed: len=%d exceeded=%v err=%v", len(lines), exceeded, err)
+			text, lineCount, exceeded, err := readZipLineRange(target, context.Background(), ledger, defaultZipMaxReadBytes, 1, 50, true)
+			if err != nil || exceeded || lineCount != 50 {
+				b.Fatalf("readZipLineRange failed: len=%d exceeded=%v err=%v", lineCount, exceeded, err)
 			}
-			_ = strings.Join(lines, "\n")
+			_ = text
 		}
 	})
 }
@@ -1815,11 +1815,11 @@ func TestPooledZipReadVerificationAndIntegrity(t *testing.T) {
 				t.Fatalf("full read: expected zip.ErrChecksum, got %v", err)
 			}
 			// Line-range pooled read reaching EOF must reject with zip.ErrChecksum.
-			if _, _, err := readZipLineRangeCached(za, idx, target, context.Background(), newExecLedger(), defaultZipMaxReadBytes, 1, 10, true); !errors.Is(err, zip.ErrChecksum) {
+			if _, _, _, err := readZipLineRangeCached(za, idx, target, context.Background(), newExecLedger(), defaultZipMaxReadBytes, 1, 10, true); !errors.Is(err, zip.ErrChecksum) {
 				t.Fatalf("line range to EOF: expected zip.ErrChecksum, got %v", err)
 			}
 			// Small multi-line entry where bufio.Reader buffers through EOF even when endLine=1 must still surface zip.ErrChecksum.
-			if _, _, err := readZipLineRangeCached(za, idx, target, context.Background(), newExecLedger(), defaultZipMaxReadBytes, 1, 1, true); !errors.Is(err, zip.ErrChecksum) {
+			if _, _, _, err := readZipLineRangeCached(za, idx, target, context.Background(), newExecLedger(), defaultZipMaxReadBytes, 1, 1, true); !errors.Is(err, zip.ErrChecksum) {
 				t.Fatalf("line range 1..1 buffered EOF: expected zip.ErrChecksum, got %v", err)
 			}
 		})
@@ -1846,7 +1846,7 @@ func TestPooledZipReadVerificationAndIntegrity(t *testing.T) {
 			if _, _, _, err := readZipFileLimitedCached(za, idx, target, defaultZipMaxReadBytes); !errors.Is(err, zip.ErrChecksum) {
 				t.Fatalf("full read bad DD: expected zip.ErrChecksum, got %v", err)
 			}
-			if _, _, err := readZipLineRangeCached(za, idx, target, context.Background(), newExecLedger(), defaultZipMaxReadBytes, 1, 5, true); !errors.Is(err, zip.ErrChecksum) {
+			if _, _, _, err := readZipLineRangeCached(za, idx, target, context.Background(), newExecLedger(), defaultZipMaxReadBytes, 1, 5, true); !errors.Is(err, zip.ErrChecksum) {
 				t.Fatalf("line range bad DD: expected zip.ErrChecksum, got %v", err)
 			}
 		})
@@ -1869,7 +1869,7 @@ func TestPooledZipReadVerificationAndIntegrity(t *testing.T) {
 			if _, _, _, err := readZipFileLimitedCached(zaSmall, idxS, targetS, defaultZipMaxReadBytes); !errors.Is(err, zip.ErrFormat) {
 				t.Fatalf("full read forged smaller size: expected zip.ErrFormat, got %v", err)
 			}
-			if _, _, err := readZipLineRangeCached(zaSmall, idxS, targetS, context.Background(), newExecLedger(), defaultZipMaxReadBytes, 1, 10, true); !errors.Is(err, zip.ErrFormat) {
+			if _, _, _, err := readZipLineRangeCached(zaSmall, idxS, targetS, context.Background(), newExecLedger(), defaultZipMaxReadBytes, 1, 10, true); !errors.Is(err, zip.ErrFormat) {
 				t.Fatalf("line range forged smaller size: expected zip.ErrFormat, got %v", err)
 			}
 
@@ -1884,7 +1884,7 @@ func TestPooledZipReadVerificationAndIntegrity(t *testing.T) {
 			if _, _, _, err := readZipFileLimitedCached(zaLarge, idxL, targetL, defaultZipMaxReadBytes); !errors.Is(err, io.ErrUnexpectedEOF) {
 				t.Fatalf("full read forged larger size: expected io.ErrUnexpectedEOF, got %v", err)
 			}
-			if _, _, err := readZipLineRangeCached(zaLarge, idxL, targetL, context.Background(), newExecLedger(), defaultZipMaxReadBytes, 1, 10, true); !errors.Is(err, io.ErrUnexpectedEOF) {
+			if _, _, _, err := readZipLineRangeCached(zaLarge, idxL, targetL, context.Background(), newExecLedger(), defaultZipMaxReadBytes, 1, 10, true); !errors.Is(err, io.ErrUnexpectedEOF) {
 				t.Fatalf("line range forged larger size: expected io.ErrUnexpectedEOF, got %v", err)
 			}
 		})

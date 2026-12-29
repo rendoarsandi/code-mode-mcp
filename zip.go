@@ -191,7 +191,7 @@ func zipRead(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		if opts.hasEnd && startLine > opts.endLine {
 			return vm.ToValue("")
 		}
-		lines, exceeded, err := readZipLineRangeCached(za, targetIdx, target, sb.ctx, sb.ledger, opts.maxBytes, startLine, opts.endLine, opts.hasEnd)
+		text, _, exceeded, err := readZipLineRangeCached(za, targetIdx, target, sb.ctx, sb.ledger, opts.maxBytes, startLine, opts.endLine, opts.hasEnd)
 		if err != nil {
 			if strings.Contains(err.Error(), "file read byte quota exceeded") {
 				panic(vm.NewGoError(err))
@@ -201,7 +201,7 @@ func zipRead(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		if exceeded {
 			panic(vm.NewGoError(fmt.Errorf("zip.read: entry %q in %s exceeds %d byte limit (pass { maxBytes } up to %d)", entryName, rel, opts.maxBytes, maxZipReadBytesLimit)))
 		}
-		return vm.ToValue(strings.Join(lines, "\n"))
+		return vm.ToValue(text)
 	}
 
 	readLimit := opts.maxBytes

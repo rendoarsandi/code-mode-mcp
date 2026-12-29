@@ -686,7 +686,11 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 		}
 		if spec.hasStart || spec.hasEnd {
 			startLine := max(spec.startLine, 1)
-			lines, err := sb.readFileLineRange(abs, startLine, spec.endLine, spec.hasEnd)
+			format := lineRangePlain
+			if spec.numbered {
+				format = lineRangeCompactNumbered
+			}
+			text, lineCount, err := sb.readFileLineRange(abs, startLine, spec.endLine, spec.hasEnd, format)
 			if err != nil {
 				results[idx] = readManyResult{Path: rel, Exists: false, Error: err.Error()}
 				if errors.Is(err, errReadQuotaExceeded) || !optional {
@@ -694,22 +698,14 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 				}
 				return 0, scratch, nil
 			}
-			text := ""
-			if len(lines) > 0 {
-				if spec.numbered {
-					text = formatCompactNumberedLines(lines, startLine)
-				} else {
-					text = strings.Join(lines, "\n")
-				}
-			}
-			endLine := startLine + len(lines) - 1
-			if len(lines) == 0 {
+			endLine := startLine + lineCount - 1
+			if lineCount == 0 {
 				endLine = startLine - 1
 			}
 			results[idx] = readManyResult{
 				Path:      rel,
 				Exists:    true,
-				Lines:     len(lines),
+				Lines:     lineCount,
 				StartLine: startLine,
 				EndLine:   endLine,
 				Text:      text,

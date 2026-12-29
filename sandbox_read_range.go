@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -13,7 +14,53 @@ import (
 	"code-mode-mcp/internal/safepath"
 )
 
-const readRangeBufSize = 32 * 1024
+const (
+	readRangeBufSize        = 32 * 1024
+	maxLineRangeInitialGrow = 64 * 1024
+)
+
+type lineRangeFormat uint8
+
+const (
+	lineRangePlain           lineRangeFormat = iota
+	lineRangeNumbered                        // "<n>: " prefix matching formatLinePrefix
+	lineRangeCompactNumbered                 // "<n>:" prefix matching linePrefixCounter
+)
+
+func writeLineRangePrefix(b *strings.Builder, buf *[24]byte, format lineRangeFormat, lineNum int) {
+	switch format {
+	case lineRangeNumbered:
+		b.Write(formatLinePrefix(buf, lineNum))
+	case lineRangeCompactNumbered:
+		num := strconv.AppendInt(buf[:0], int64(lineNum), 10)
+		b.Write(append(num, ':'))
+	}
+}
+
+func estimateLineRangeGrow(firstFragLen, startLine, endLine int, hasEnd bool, format lineRangeFormat) int {
+	if !hasEnd || endLine < startLine {
+		return 0
+	}
+	numLines := endLine - startLine + 1
+	if numLines <= 0 {
+		return 0
+	}
+	overhead := 1 // '\n'
+	switch format {
+	case lineRangeNumbered:
+		overhead += decimalIntLen(endLine) + 2 // "<n>: "
+	case lineRangeCompactNumbered:
+		overhead += decimalIntLen(endLine) + 1 // "<n>:"
+	}
+	if numLines == 1 {
+		return min(firstFragLen+overhead, maxLineRangeInitialGrow)
+	}
+	perLine := max(firstFragLen+overhead, 32)
+	if numLines > maxLineRangeInitialGrow/perLine {
+		return maxLineRangeInitialGrow
+	}
+	return numLines * perLine
+}
 
 var readRangeReaderPool = sync.Pool{
 	New: func() any {
@@ -43,47 +90,91 @@ func (q *quotaContextReader) Read(p []byte) (int, error) {
 }
 
 // extractLineRangeFromBytes slices 1-indexed lines [startLine, endLine] (or through EOF when !hasEnd)
-// directly from data, splitting strictly on '\n' to match strings.Split(string(data), "\n").
-func extractLineRangeFromBytes(data []byte, ctx context.Context, startLine, endLine int, hasEnd bool) ([]string, error) {
+// directly from data, splitting strictly on '\n' to match strings.Split(string(data), "\n"), and
+// formats them according to format.
+func extractLineRangeFromBytes(data []byte, ctx context.Context, startLine, endLine int, hasEnd bool, format lineRangeFormat) (string, int, error) {
 	if hasEnd && startLine > endLine {
-		return nil, nil
-	}
-	var lines []string
-	if hasEnd {
-		lines = make([]string, 0, min(endLine-startLine+1, 256))
+		return "", 0, nil
 	}
 	pos := 0
 	lineNum := 1
+	firstLine := 0
+	rangeStart := -1
+	rangeEnd := 0
+	lineCount := 0
 	for {
 		if ctx != nil && lineNum&4095 == 0 {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return "", 0, err
 			}
 		}
 		idx := bytes.IndexByte(data[pos:], '\n')
 		if idx < 0 {
 			if lineNum >= startLine {
-				lines = append(lines, string(data[pos:]))
+				if rangeStart < 0 {
+					rangeStart = pos
+					firstLine = lineNum
+				}
+				rangeEnd = len(data)
+				lineCount++
 			}
-			return lines, nil
+			break
 		}
 		if lineNum >= startLine {
-			lines = append(lines, string(data[pos:pos+idx]))
+			if rangeStart < 0 {
+				rangeStart = pos
+				firstLine = lineNum
+			}
+			rangeEnd = pos + idx
+			lineCount++
 		}
 		if hasEnd && lineNum == endLine {
-			return lines, nil
+			break
 		}
 		pos += idx + 1
 		lineNum++
 	}
+	if lineCount == 0 {
+		return "", 0, nil
+	}
+	sub := data[rangeStart:rangeEnd]
+	if format == lineRangePlain {
+		return string(sub), lineCount, nil
+	}
+
+	prefixBytes := numberedLinePrefixBytes(firstLine, lineCount)
+	if format == lineRangeCompactNumbered {
+		prefixBytes -= lineCount
+	}
+	var b strings.Builder
+	b.Grow(len(sub) + prefixBytes)
+	var prefixBuf [24]byte
+	curLine := firstLine
+	off := 0
+	for {
+		if curLine > firstLine {
+			b.WriteByte('\n')
+		}
+		writeLineRangePrefix(&b, &prefixBuf, format, curLine)
+		idx := bytes.IndexByte(sub[off:], '\n')
+		if idx < 0 {
+			b.Write(sub[off:])
+			break
+		}
+		b.Write(sub[off : off+idx])
+		off += idx + 1
+		curLine++
+	}
+	return b.String(), lineCount, nil
 }
 
 // streamLineRange reads 1-indexed lines [startLine, endLine] (or through EOF when !hasEnd)
-// from r using bufio.Reader.ReadSlice('\n'), charging ledger incrementally per disk read and
-// preserving exact strings.Split(text, "\n") semantics including CRLF and trailing newlines.
-func streamLineRange(r io.Reader, ctx context.Context, ledger *execLedger, startLine, endLine int, hasEnd bool) ([]string, error) {
+// from r using bufio.Reader.ReadSlice('\n'), streaming fragments and optional line prefixes
+// directly into a single strings.Builder while charging ledger incrementally per disk read
+// and preserving exact strings.Split(text, "\n") semantics including CRLF and trailing newlines.
+func streamLineRange(r io.Reader, ctx context.Context, ledger *execLedger, startLine, endLine int, hasEnd bool, format lineRangeFormat) (string, int, error) {
 	if hasEnd && startLine > endLine {
-		return nil, nil
+		return "", 0, nil
 	}
 	qr := &quotaContextReader{r: r, ctx: ctx, ledger: ledger}
 	br := readRangeReaderPool.Get().(*bufio.Reader)
@@ -93,35 +184,41 @@ func streamLineRange(r io.Reader, ctx context.Context, ledger *execLedger, start
 		readRangeReaderPool.Put(br)
 	}()
 
-	var lines []string
-	if hasEnd && endLine >= startLine {
-		lines = make([]string, 0, min(endLine-startLine+1, 256))
-	}
-
-	var lineBuf []byte
+	var b strings.Builder
+	var prefixBuf [24]byte
+	lineCount := 0
 	lineNum := 1
 	for {
 		if ctx != nil && lineNum&4095 == 0 {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return "", 0, err
 			}
 		}
 
 		collecting := lineNum >= startLine
-		lineBuf = lineBuf[:0]
-		multiChunk := false
+		startedLine := false
 
 		for {
 			frag, err := br.ReadSlice('\n')
 			if err == bufio.ErrBufferFull {
 				if collecting {
-					lineBuf = append(lineBuf, frag...)
-					multiChunk = true
+					if !startedLine {
+						if lineCount == 0 {
+							if grow := estimateLineRangeGrow(len(frag), lineNum, endLine, hasEnd, format); grow > 0 {
+								b.Grow(grow)
+							}
+						} else {
+							b.WriteByte('\n')
+						}
+						writeLineRangePrefix(&b, &prefixBuf, format, lineNum)
+						startedLine = true
+					}
+					b.Write(frag)
 				}
 				continue
 			}
 			if err != nil && err != io.EOF {
-				return nil, err
+				return "", 0, err
 			}
 
 			if err == nil && len(frag) > 0 && frag[len(frag)-1] == '\n' {
@@ -129,19 +226,26 @@ func streamLineRange(r io.Reader, ctx context.Context, ledger *execLedger, start
 			}
 
 			if collecting {
-				if multiChunk {
-					lineBuf = append(lineBuf, frag...)
-					lines = append(lines, string(lineBuf))
-				} else {
-					lines = append(lines, string(frag))
+				if !startedLine {
+					if lineCount == 0 {
+						if grow := estimateLineRangeGrow(len(frag), lineNum, endLine, hasEnd, format); grow > 0 {
+							b.Grow(grow)
+						}
+					} else {
+						b.WriteByte('\n')
+					}
+					writeLineRangePrefix(&b, &prefixBuf, format, lineNum)
+					startedLine = true
 				}
+				b.Write(frag)
+				lineCount++
 			}
 
 			if err == io.EOF {
-				return lines, nil
+				return b.String(), lineCount, nil
 			}
 			if hasEnd && lineNum == endLine {
-				return lines, nil
+				return b.String(), lineCount, nil
 			}
 			lineNum++
 			break
@@ -149,19 +253,19 @@ func streamLineRange(r io.Reader, ctx context.Context, ledger *execLedger, start
 	}
 }
 
-func (s *sandbox) readFileLineRange(abs string, startLine, endLine int, hasEnd bool) ([]string, error) {
+func (s *sandbox) readFileLineRange(abs string, startLine, endLine int, hasEnd bool, format lineRangeFormat) (string, int, error) {
 	if data, ok := s.staged[abs]; ok {
-		return extractLineRangeFromBytes(data, s.ctx, startLine, endLine, hasEnd)
+		return extractLineRangeFromBytes(data, s.ctx, startLine, endLine, hasEnd, format)
 	}
 	var rf safepath.RegularFile
 	if err := s.openRegularFileRawInto(abs, &rf); err != nil {
-		return nil, err
+		return "", 0, err
 	}
 	defer rf.Close()
 	if hasEnd && startLine > endLine {
-		return nil, nil
+		return "", 0, nil
 	}
-	return streamLineRange(&rf, s.ctx, s.ledger, startLine, endLine, hasEnd)
+	return streamLineRange(&rf, s.ctx, s.ledger, startLine, endLine, hasEnd, format)
 }
 
 func readFileRange(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall, sig string, numbered bool) goja.Value {
@@ -209,15 +313,13 @@ func readFileRange(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall, sig st
 		return vm.ToValue(string(data))
 	}
 	startLine = max(startLine, 1)
-	lines, err := sb.readFileLineRange(abs, startLine, endLine, hasEnd)
+	format := lineRangePlain
+	if numbered {
+		format = lineRangeNumbered
+	}
+	text, _, err := sb.readFileLineRange(abs, startLine, endLine, hasEnd, format)
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
-	if len(lines) == 0 {
-		return vm.ToValue("")
-	}
-	if numbered {
-		return vm.ToValue(formatNumberedLines(lines, startLine))
-	}
-	return vm.ToValue(strings.Join(lines, "\n"))
+	return vm.ToValue(text)
 }

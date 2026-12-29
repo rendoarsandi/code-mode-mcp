@@ -1493,8 +1493,8 @@ func TestPinnedRootReadWalkZipContainment(t *testing.T) {
 		if data, _, _, err := sb.readDiskFileForScanInto(target, nil, 0); err == nil {
 			t.Fatalf("readDiskFileForScanInto(%q) unexpectedly succeeded: %q", target, string(data))
 		}
-		if lines, err := sb.readFileLineRange(target, 1, 5, true); err == nil {
-			t.Fatalf("readFileLineRange(%q) unexpectedly succeeded: %v", target, lines)
+		if text, _, err := sb.readFileLineRange(target, 1, 5, true, lineRangePlain); err == nil {
+			t.Fatalf("readFileLineRange(%q) unexpectedly succeeded: %q", target, text)
 		}
 		if lines, ok := sb.countFileLinesForStat(target, maxStatLineCountBytes); ok {
 			t.Fatalf("countFileLinesForStat(%q) unexpectedly succeeded: lines=%d", target, lines)
