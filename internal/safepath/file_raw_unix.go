@@ -16,13 +16,13 @@ import (
 // registration (epoll_ctl), finalizer setup, and os.FileInfo heap allocations
 // on hot parallel scan paths.
 type RegularFile struct {
-	fd   atomic.Int64
-	size int64
-	path string
+	fdPlusOne atomic.Int64
+	size      int64
+	path      string
 }
 
 func (r *RegularFile) resetClosed() {
-	r.fd.Store(-1)
+	r.fdPlusOne.Store(0)
 	r.size = 0
 	r.path = ""
 }
@@ -84,7 +84,7 @@ func fstatRegularFileRawInto(fd int, path string, dst *RegularFile) error {
 
 	dst.size = int64(st.Size)
 	dst.path = path
-	dst.fd.Store(int64(fd))
+	dst.fdPlusOne.Store(int64(fd) + 1)
 	return nil
 }
 
@@ -94,15 +94,16 @@ func (r *RegularFile) Read(p []byte) (int, error) {
 	if r == nil {
 		return 0, os.ErrClosed
 	}
-	fd := r.fd.Load()
-	if fd < 0 {
+	fdPlusOne := r.fdPlusOne.Load()
+	if fdPlusOne <= 0 {
 		return 0, os.ErrClosed
 	}
 	if len(p) == 0 {
 		return 0, nil
 	}
+	fd := int(fdPlusOne - 1)
 	for {
-		n, err := syscall.Read(int(fd), p)
+		n, err := syscall.Read(fd, p)
 		if err == syscall.EINTR {
 			continue
 		}
@@ -125,12 +126,13 @@ func (r *RegularFile) Seek(offset int64, whence int) (int64, error) {
 	if r == nil {
 		return 0, os.ErrClosed
 	}
-	fd := r.fd.Load()
-	if fd < 0 {
+	fdPlusOne := r.fdPlusOne.Load()
+	if fdPlusOne <= 0 {
 		return 0, os.ErrClosed
 	}
+	fd := int(fdPlusOne - 1)
 	for {
-		n, err := syscall.Seek(int(fd), offset, whence)
+		n, err := syscall.Seek(fd, offset, whence)
 		if err == syscall.EINTR {
 			continue
 		}
@@ -155,11 +157,11 @@ func (r *RegularFile) Close() error {
 	if r == nil {
 		return nil
 	}
-	fd := r.fd.Swap(-1)
-	if fd < 0 {
+	fdPlusOne := r.fdPlusOne.Swap(0)
+	if fdPlusOne <= 0 {
 		return nil
 	}
-	return syscall.Close(int(fd))
+	return syscall.Close(int(fdPlusOne - 1))
 }
 
 func openReadOnlyFile(path string) (*os.File, error) {

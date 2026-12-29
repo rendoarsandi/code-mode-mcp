@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"io"
 	"os"
 
@@ -19,11 +20,15 @@ func (s *sandbox) openRegularFileReadOnly(abs string) (*os.File, os.FileInfo, er
 }
 
 func (s *sandbox) openRegularFileRawInto(abs string, dst *safepath.RegularFile) error {
+	if dst == nil {
+		return errors.New("safepath: nil regular file destination")
+	}
 	if s.pinnedRoot != nil {
 		return s.pinnedRoot.OpenRegularFileRawInto(abs, dst)
 	}
 	realRoot, err := s.canonicalRoot()
 	if err != nil {
+		_ = dst.Close()
 		return err
 	}
 	return safepath.OpenRegularFileRawContainedInto(realRoot, abs, dst)

@@ -432,3 +432,37 @@ func TestRegularFileSeek(t *testing.T) {
 		t.Fatalf("Seek on nil RegularFile error = %v, want os.ErrClosed", err)
 	}
 }
+
+func TestRegularFileZeroValue(t *testing.T) {
+	var rf RegularFile
+
+	if got := rf.Size(); got != 0 {
+		t.Fatalf("zero-value Size() = %d, want 0", got)
+	}
+
+	var buf [16]byte
+	if n, err := rf.Read(buf[:]); n != 0 || !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("zero-value Read(buf) = (%d, %v), want (0, os.ErrClosed)", n, err)
+	}
+	if n, err := rf.Read(nil); n != 0 || !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("zero-value Read(nil) = (%d, %v), want (0, os.ErrClosed)", n, err)
+	}
+
+	if pos, err := rf.Seek(0, io.SeekStart); pos != 0 || !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("zero-value Seek(0, SeekStart) = (%d, %v), want (0, os.ErrClosed)", pos, err)
+	}
+
+	if err := rf.Close(); err != nil {
+		t.Fatalf("zero-value first Close() = %v, want nil", err)
+	}
+	if err := rf.Close(); err != nil {
+		t.Fatalf("zero-value second Close() = %v, want nil", err)
+	}
+
+	if n, err := rf.Read(buf[:]); n != 0 || !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("Read after zero-value Close = (%d, %v), want (0, os.ErrClosed)", n, err)
+	}
+	if pos, err := rf.Seek(0, io.SeekStart); pos != 0 || !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("Seek after zero-value Close = (%d, %v), want (0, os.ErrClosed)", pos, err)
+	}
+}
