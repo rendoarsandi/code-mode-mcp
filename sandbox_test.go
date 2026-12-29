@@ -9072,3 +9072,50 @@ func TestTypedDynamicArray_ObjectIdentityInPlaceAndNestedMutations(t *testing.T)
 		t.Fatalf("expected read-only iterated array to unwrap as []grepHit, got %T", r4.Result)
 	}
 }
+
+func TestShellTimeoutMsOption(t *testing.T) {
+	ws := t.TempDir()
+	allowShell := true
+
+	tests := []struct {
+		name string
+		code string
+	}{
+		{name: "sh.run succeeds within timeoutMs", code: `var r = sh.run("echo ok", { timeoutMs: 5000 }); return { ok: r.ok, timedOut: r.timedOut };`},
+		{name: "sh.check succeeds within timeoutMs", code: `var r = sh.check("echo ok", { timeoutMs: 5000 }); return { ok: r.ok, timedOut: r.timedOut };`},
+		{name: "sh.parallel accepts timeoutMs", code: `var r = sh.parallel(["echo a", "echo b"], { timeoutMs: 5000 }); return { ok: r[0].ok && r[1].ok };`},
+		{name: "sh.checkAll accepts timeoutMs", code: `var r = sh.checkAll(["echo a", "echo b"], { timeoutMs: 5000 }); return { ok: r.ok };`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			res := runCodeExec(ExecRequest{Cwd: ws, AllowShell: &allowShell, Code: tc.code})
+			if res.Error != "" {
+				t.Fatalf("unexpected error: %s", res.Error)
+			}
+			got := fmt.Sprint(res.Result)
+			if !strings.Contains(got, "ok:true") && !strings.Contains(got, "ok: true") {
+				t.Fatalf("expected ok=true, got %s", res.Result)
+			}
+		})
+	}
+
+	t.Run("sh.check times out at timeoutMs", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{Cwd: ws, AllowShell: &allowShell, TimeoutMs: 10000, Code: `var r = sh.check("sleep 5", { timeoutMs: 120 }); return { ok: r.ok, timedOut: r.timedOut };`})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		got := fmt.Sprint(res.Result)
+		if !strings.Contains(got, "timedOut:true") && !strings.Contains(got, "timedOut: true") {
+			t.Fatalf("expected timedOut=true, got %s", res.Result)
+		}
+	})
+
+	t.Run("negative timeoutMs rejected", func(t *testing.T) {
+		for _, code := range []string{`sh.run("echo ok", { timeoutMs: -1 })`, `sh.check("echo ok", { timeoutMs: -1 })`} {
+			res := runCodeExec(ExecRequest{Cwd: ws, AllowShell: &allowShell, Code: code})
+			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, "timeoutMs") {
+				t.Fatalf("%s: expected TypeError mentioning timeoutMs, got %q", code, res.Error)
+			}
+		}
+	})
+}

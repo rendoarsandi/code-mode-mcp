@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"time"
 	"fmt"
 	"regexp"
 	"strings"
@@ -72,6 +74,7 @@ type shellRunOpts struct {
 	head          int
 	tail          int
 	detachAfterMs int
+	timeoutMs     int
 	grepRe        *regexp.Regexp
 	autoPrint     bool
 }
@@ -99,9 +102,9 @@ func parseShellRunOpts(vm *goja.Runtime, optsVal goja.Value, label string, allow
 	}
 	o := jsOpts{obj}
 	if allowDetach {
-		o.rejectUnknown(vm, label, "stdin", "head", "headLines", "tail", "tailLines", "detachAfterMs", "grep", "filter", "print")
+		o.rejectUnknown(vm, label, "stdin", "head", "headLines", "tail", "tailLines", "detachAfterMs", "timeoutMs", "grep", "filter", "print")
 	} else {
-		o.rejectUnknown(vm, label, "stdin", "head", "headLines", "tail", "tailLines", "grep", "filter", "print")
+		o.rejectUnknown(vm, label, "stdin", "head", "headLines", "tail", "tailLines", "timeoutMs", "grep", "filter", "print")
 	}
 	if s, ok := o.optString(vm, "stdin", label); ok {
 		opts.stdin = s
@@ -116,6 +119,9 @@ func parseShellRunOpts(vm *goja.Runtime, optsVal goja.Value, label string, allow
 		if n, ok := o.optNonNegInt(vm, "detachAfterMs", label); ok {
 			opts.detachAfterMs = n
 		}
+	}
+	if n, ok := o.optNonNegInt(vm, "timeoutMs", label); ok {
+		opts.timeoutMs = n
 	}
 	if re, ok := optJSOptsAlias(o, func(key string, v goja.Value) *regexp.Regexp {
 		_, r := parseRegexArgWithLabel(vm, v, label, key+" option")
@@ -158,6 +164,7 @@ type shellCheckOpts struct {
 	contextLines  int
 	stdin         string
 	detachAfterMs int
+	timeoutMs     int
 }
 
 func parseShellCheckOpts(vm *goja.Runtime, optsVal goja.Value, label string, allowDetach bool) shellCheckOpts {
@@ -179,9 +186,9 @@ func parseShellCheckOpts(vm *goja.Runtime, optsVal goja.Value, label string, all
 	if obj, ok := isJSPlainObject(optsVal); ok {
 		o := jsOpts{obj}
 		if allowDetach {
-			o.rejectUnknown(vm, label, "filter", "grep", "maxMatches", "maxHits", "maxResults", "limit", "max", "tailLines", "tail", "contextLines", "context", "stdin", "detachAfterMs")
+			o.rejectUnknown(vm, label, "filter", "grep", "maxMatches", "maxHits", "maxResults", "limit", "max", "tailLines", "tail", "contextLines", "context", "stdin", "detachAfterMs", "timeoutMs")
 		} else {
-			o.rejectUnknown(vm, label, "filter", "grep", "maxMatches", "maxHits", "maxResults", "limit", "max", "tailLines", "tail", "contextLines", "context", "stdin")
+			o.rejectUnknown(vm, label, "filter", "grep", "maxMatches", "maxHits", "maxResults", "limit", "max", "tailLines", "tail", "contextLines", "context", "stdin", "timeoutMs")
 		}
 		if re, ok := optJSOptsAlias(o, func(key string, v goja.Value) *regexp.Regexp {
 			_, r := parseRegexArgWithLabel(vm, v, label, key+" option")
@@ -206,25 +213,37 @@ func parseShellCheckOpts(vm *goja.Runtime, optsVal goja.Value, label string, all
 				opts.detachAfterMs = n
 			}
 		}
+		if n, ok := o.optNonNegInt(vm, "timeoutMs", label); ok {
+			opts.timeoutMs = n
+		}
 	} else {
 		_, opts.filterRe = parseRegexArgWithLabel(vm, optsVal, label, "filter argument")
 	}
 	return opts
 }
 
-func (s *sandbox) runShellCommand(cmdStr, stdinStr string) (code int, stdout string, stderr string, timedOut bool, err error) {
+func withOptionalTimeout(parent context.Context, timeoutMs int) (context.Context, context.CancelFunc) {
+	if timeoutMs <= 0 {
+		return parent, func() {}
+	}
+	return context.WithTimeout(parent, time.Duration(timeoutMs)*time.Millisecond)
+}
+
+func (s *sandbox) runShellCommand(cmdStr, stdinStr string, timeoutMs int) (code int, stdout string, stderr string, timedOut bool, err error) {
 	s.shellExecuted = true
 	s.recordAuditShellCmd(cmdStr)
 	if err := s.commitStaged(); err != nil {
 		return -1, "", "", false, err
 	}
 	s.invalidateCommittedData()
-	code, stdout, stderr, timedOut = runShellCmdRaw(s.ctx, s.root, cmdStr, stdinStr)
+	cmdCtx, cancel := withOptionalTimeout(s.ctx, timeoutMs)
+	defer cancel()
+	code, stdout, stderr, timedOut = runShellCmdRaw(cmdCtx, s.root, cmdStr, stdinStr)
 	s.invalidateGlobalGitValidationCache()
 	return code, stdout, stderr, timedOut, nil
 }
 
-func (s *sandbox) execShellWithDetach(cmdStr, stdinStr string, detachAfterMs int) (detached bool, job *bgJob, code int, stdout string, stderr string, timedOut bool, err error) {
+func (s *sandbox) execShellWithDetach(cmdStr, stdinStr string, detachAfterMs, timeoutMs int) (detached bool, job *bgJob, code int, stdout string, stderr string, timedOut bool, err error) {
 	s.shellExecuted = true
 	if detachAfterMs > 0 {
 		s.recordAuditShellCmd(cmdStr)
@@ -232,7 +251,9 @@ func (s *sandbox) execShellWithDetach(cmdStr, stdinStr string, detachAfterMs int
 			return false, nil, -1, "", "", false, err
 		}
 		s.invalidateCommittedData()
-		detached, job, code, stdout, stderr, timedOut, err = globalJobs.RunWithDetach(s.ctx, s.sessionID, s.root, cmdStr, stdinStr, detachAfterMs)
+		cmdCtx, cancel := withOptionalTimeout(s.ctx, timeoutMs)
+		defer cancel()
+		detached, job, code, stdout, stderr, timedOut, err = globalJobs.RunWithDetach(cmdCtx, s.sessionID, s.root, cmdStr, stdinStr, detachAfterMs)
 		if detached {
 			s.disableCommittedData()
 		} else {
@@ -240,6 +261,6 @@ func (s *sandbox) execShellWithDetach(cmdStr, stdinStr string, detachAfterMs int
 		}
 		return detached, job, code, stdout, stderr, timedOut, err
 	}
-	code, stdout, stderr, timedOut, err = s.runShellCommand(cmdStr, stdinStr)
+	code, stdout, stderr, timedOut, err = s.runShellCommand(cmdStr, stdinStr, timeoutMs)
 	return false, nil, code, stdout, stderr, timedOut, err
 }

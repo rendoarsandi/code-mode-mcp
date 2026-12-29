@@ -73,8 +73,9 @@ type AgyStreamMetrics struct {
 	OutputTokens      int      `json:"outputTokens"`
 	ThinkingTokens    int      `json:"thinkingTokens"`
 	TotalBilledTokens int      `json:"totalBilledTokens"`
-	ToolCalls         int      `json:"toolCalls"`
-	NativeToolCalls   int      `json:"nativeToolCalls"`
+	ToolCalls          int            `json:"toolCalls"`
+	ToolErrors         int            `json:"toolErrors,omitempty"`
+	NativeToolCalls    int            `json:"nativeToolCalls"`
 	CodeModeToolCalls int      `json:"codeModeToolCalls"`
 	OtherMCPToolCalls int      `json:"otherMcpToolCalls"`
 	ToolNames          []string       `json:"toolNames,omitempty"`
@@ -185,6 +186,7 @@ type agyUsagePayload struct {
 type agyDecodedStep struct {
 	AgentResponseDone bool
 	ToolDone          bool
+	ToolError         bool
 	StepIndex         int
 	ToolName          string
 	IsMCP             bool
@@ -195,7 +197,8 @@ type agyDecodedStep struct {
 }
 
 type agyStreamDecoder struct {
-	seenTool map[int]bool
+	seenTool    map[int]bool
+	seenToolErr map[int]bool
 }
 
 func (d *agyStreamDecoder) decodeLine(line []byte) (agyStreamEnvelope, agyDecodedStep, bool) {
@@ -215,28 +218,43 @@ func (d *agyStreamDecoder) decodeLine(line []byte) (agyStreamEnvelope, agyDecode
 			step.DurationSeconds = su.DurationSeconds
 			step.Usage = su.Usage
 		}
-		if su.StepType == "tool" && su.State == "DONE" {
-			if d.seenTool == nil {
-				d.seenTool = map[int]bool{}
-			}
-			if !d.seenTool[su.StepIndex] {
-				d.seenTool[su.StepIndex] = true
-				step.ToolDone = true
-				step.DurationSeconds = su.DurationSeconds
-				toolName := su.ToolName
-				if toolName == "" && su.ToolInfo != nil {
-					toolName = su.ToolInfo.Name
+		if su.StepType == "tool" && (su.State == "DONE" || su.State == "ERROR") {
+			isErr := su.State == "ERROR"
+			if isErr {
+				if d.seenToolErr == nil {
+					d.seenToolErr = map[int]bool{}
 				}
-				step.ToolName = toolName
-				if toolName == "call_mcp_tool" {
-					step.IsMCP = true
-					if su.ToolInfo != nil && su.ToolInfo.Parameters != nil {
-						if s, ok := su.ToolInfo.Parameters["ServerName"].(string); ok {
-							step.MCPServerName = s
-						}
-						if t, ok := su.ToolInfo.Parameters["ToolName"].(string); ok {
-							step.MCPToolName = t
-						}
+				if !d.seenToolErr[su.StepIndex] {
+					d.seenToolErr[su.StepIndex] = true
+					step.ToolError = true
+				} else {
+					return env, step, true
+				}
+			} else {
+				if d.seenTool == nil {
+					d.seenTool = map[int]bool{}
+				}
+				if !d.seenTool[su.StepIndex] {
+					d.seenTool[su.StepIndex] = true
+					step.ToolDone = true
+				} else {
+					return env, step, true
+				}
+			}
+			step.DurationSeconds = su.DurationSeconds
+			toolName := su.ToolName
+			if toolName == "" && su.ToolInfo != nil {
+				toolName = su.ToolInfo.Name
+			}
+			step.ToolName = toolName
+			if toolName == "call_mcp_tool" {
+				step.IsMCP = true
+				if su.ToolInfo != nil && su.ToolInfo.Parameters != nil {
+					if s, ok := su.ToolInfo.Parameters["ServerName"].(string); ok {
+						step.MCPServerName = s
+					}
+					if t, ok := su.ToolInfo.Parameters["ToolName"].(string); ok {
+						step.MCPToolName = t
 					}
 				}
 			}
@@ -327,6 +345,14 @@ func ParseAgyStreamJSON(raw []byte, arm string) (AgyStreamMetrics, error) {
 				prevPrompt = curPrompt
 				hasPrevStep = true
 			}
+		}
+		if step.ToolError {
+			m.ToolErrors++
+			label := step.ToolName
+			if step.IsMCP {
+				label = "mcp:" + step.MCPServerName + "/" + step.MCPToolName
+			}
+			m.ToolNames = append(m.ToolNames, label+"[ERROR]")
 		}
 		if step.ToolDone {
 			m.ToolCalls++
@@ -445,7 +471,7 @@ func RunWorktreeAB(ctx context.Context, cfg WorktreeBenchConfig) ([]WorktreeRunR
 			fmt.Fprintf(cfg.Progress, "[%d/%d] starting arm=%s model=%s effort=%s sha=%s\n",
 				i+1, len(cfg.Arms), arm, cfg.Model, cfg.Effort, pinnedSHA[:min(10, len(pinnedSHA))])
 		}
-		res := runSingleWorktreeArm(ctx, cfg, repoRoot, pinnedSHA, arm, i+1)
+		res := runSingleWorktreeArm(ctx, cfg, repoRoot, pinnedSHA, arm, i+1, len(cfg.Arms))
 		if cfg.Progress != nil {
 			status := "FAIL"
 			if res.Grade.Passed {
@@ -472,8 +498,9 @@ func RunWorktreeAB(ctx context.Context, cfg WorktreeBenchConfig) ([]WorktreeRunR
 	return results, nil
 }
 
-func runSingleWorktreeArm(ctx context.Context, cfg WorktreeBenchConfig, repoRoot, pinnedSHA, arm string, seq int) WorktreeRunResult {
+func runSingleWorktreeArm(ctx context.Context, cfg WorktreeBenchConfig, repoRoot, pinnedSHA, arm string, seq, total int) WorktreeRunResult {
 	started := time.Now()
+	progressPrefix := fmt.Sprintf("[%d/%d] arm=%s", seq, max(total, 1), arm)
 	rec := WorktreeRunResult{
 		RunID:     fmt.Sprintf("wt-%d-%s-%s", seq, cfg.TaskID, arm),
 		Label:     cfg.Label,
@@ -494,7 +521,12 @@ func runSingleWorktreeArm(ctx context.Context, cfg WorktreeBenchConfig, repoRoot
 		rec.DurationMs = time.Since(started).Milliseconds()
 		return rec
 	}
-	defer wt.Cleanup()
+	defer func() {
+		wt.Cleanup()
+		if cfg.Progress != nil {
+			fmt.Fprintf(cfg.Progress, "%s cleaned worktree %s\n", progressPrefix, wt.WorktreeDir)
+		}
+	}()
 
 	args := []string{
 		"--dangerously-skip-permissions",
@@ -520,7 +552,7 @@ func runSingleWorktreeArm(ctx context.Context, cfg WorktreeBenchConfig, repoRoot
 		cmd.Stdout = &streamProgressTee{
 			dst:      &stdout,
 			progress: cfg.Progress,
-			prefix:   fmt.Sprintf("[%d/%d] arm=%s", seq, max(len(cfg.Arms), 1), arm),
+			prefix:   progressPrefix,
 			started:  started,
 		}
 	} else {
@@ -711,6 +743,9 @@ func FormatWorktreeABMarkdown(results []WorktreeRunResult) string {
 		if r.Error != "" {
 			fmt.Fprintf(&b, "- **Runner Error:** %s\n", r.Error)
 		}
+		if r.Metrics.ToolErrors > 0 {
+			fmt.Fprintf(&b, "- **Tool Errors:** %d\n", r.Metrics.ToolErrors)
+		}
 		if r.Metrics.CacheEvictionCount > 0 {
 			var reasons []string
 			for _, su := range r.Metrics.StepUsages {
@@ -775,6 +810,13 @@ func (w *streamProgressTee) emitLine(line []byte) {
 		} else {
 			fmt.Fprintf(w.progress, "%s step=%d done (%.1fs)\n", w.prefix, w.steps, elapsed)
 		}
+	}
+	if step.ToolError {
+		name := step.ToolName
+		if step.IsMCP && step.MCPToolName != "" {
+			name = "mcp:" + step.MCPToolName
+		}
+		fmt.Fprintf(w.progress, "%s tool-error=%s (elapsed=%.1fs)\n", w.prefix, name, elapsed)
 	}
 	if step.ToolDone {
 		name := step.ToolName

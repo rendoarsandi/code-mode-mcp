@@ -79,6 +79,7 @@ type WorktreeArmAggregate struct {
 	Compliant           int     `json:"compliant"`
 	CacheEvictionRuns   int     `json:"cacheEvictionRuns"`
 	CacheEvictionEvents int     `json:"cacheEvictionEvents"`
+	ToolErrors          int     `json:"toolErrors,omitempty"`
 	LLMSteps            int     `json:"llmSteps"`
 	ToolCalls           int     `json:"toolCalls"`
 	NativeToolCalls     int     `json:"nativeToolCalls"`
@@ -380,7 +381,7 @@ func RunWorktreeSuite(ctx context.Context, cfg WorktreeSuiteConfig, baseDir stri
 					fmt.Fprintf(opts.Progress, "[suite %d/%d] task=%s rep=%d/%d arm=%s model=%s effort=%s sha=%s\n",
 						seq, totalRuns, task.ID, rep, task.Repeats, arm, model, effort, pinnedSHA[:min(10, len(pinnedSHA))])
 				}
-				res := runSingleWorktreeArm(ctx, taskCfg, repoRoot, pinnedSHA, arm, seq)
+				res := runSingleWorktreeArm(ctx, taskCfg, repoRoot, pinnedSHA, arm, seq, totalRuns)
 				res.TaskID = task.ID
 				if task.Repeats > 1 {
 					res.RunID = fmt.Sprintf("wt-%d-%s-r%d-%s", seq, task.ID, rep, arm)
@@ -397,11 +398,15 @@ func RunWorktreeSuite(ctx context.Context, cfg WorktreeSuiteConfig, baseDir stri
 					if res.Metrics.CacheEvictionCount > 0 {
 						evictTag = fmt.Sprintf(" evictions=%d(%v)", res.Metrics.CacheEvictionCount, res.Metrics.CacheEvictionSteps)
 					}
-					fmt.Fprintf(opts.Progress, "[suite %d/%d] finished task=%s rep=%d/%d arm=%s %s (score=%.2f compliant=%v) steps=%d calls=%d uncached_in=%d cache_read=%d prompt=%d out=%d billed=%d%s total=%.1fs\n",
+					errTag := ""
+					if res.Metrics.ToolErrors > 0 {
+						errTag = fmt.Sprintf(" tool_errors=%d", res.Metrics.ToolErrors)
+					}
+					fmt.Fprintf(opts.Progress, "[suite %d/%d] finished task=%s rep=%d/%d arm=%s %s (score=%.2f compliant=%v) steps=%d calls=%d uncached_in=%d cache_read=%d prompt=%d out=%d billed=%d%s%s total=%.1fs\n",
 						seq, totalRuns, task.ID, rep, task.Repeats, arm, status, res.Grade.Score, res.ArmCompliant,
 						res.Metrics.LLMSteps, res.Metrics.ToolCalls,
 						res.Metrics.InputTokens, res.Metrics.CacheReadTokens, res.Metrics.TotalPromptTokens,
-						res.Metrics.OutputTokens, res.Metrics.TotalBilledTokens, evictTag,
+						res.Metrics.OutputTokens, res.Metrics.TotalBilledTokens, evictTag, errTag,
 						float64(res.DurationMs)/1000.0)
 				}
 				results = append(results, res)
@@ -509,6 +514,7 @@ func BuildWorktreeSuiteReport(label, repoRoot, pinnedSHA, model, effort string, 
 				a.CacheEvictionRuns++
 				a.CacheEvictionEvents += r.Metrics.CacheEvictionCount
 			}
+			a.ToolErrors += r.Metrics.ToolErrors
 			a.LLMSteps += r.Metrics.LLMSteps
 			a.ToolCalls += r.Metrics.ToolCalls
 			a.NativeToolCalls += r.Metrics.NativeToolCalls
@@ -728,6 +734,20 @@ func FormatWorktreeSuiteMarkdown(r *WorktreeSuiteReport) string {
 	if len(evictionNotes) > 0 {
 		b.WriteString("\n## Cache Eviction / Compaction Alerts\n\n")
 		for _, line := range evictionNotes {
+			b.WriteString(line + "\n")
+		}
+	}
+
+	var toolErrorNotes []string
+	for _, res := range r.Results {
+		if res.Metrics.ToolErrors > 0 {
+			toolErrorNotes = append(toolErrorNotes, fmt.Sprintf("- `%s` (`%s`): %d tool error(s)",
+				res.RunID, res.Arm, res.Metrics.ToolErrors))
+		}
+	}
+	if len(toolErrorNotes) > 0 {
+		b.WriteString("\n## Tool Error Alerts\n\n")
+		for _, line := range toolErrorNotes {
 			b.WriteString(line + "\n")
 		}
 	}

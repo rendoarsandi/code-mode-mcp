@@ -597,3 +597,33 @@ echo '{"event":"result","result":{"status":"SUCCESS","response":"updated","durat
 		t.Fatalf("expected duplicate task id error")
 	}
 }
+
+func TestParseAgyStreamJSONToolErrors(t *testing.T) {
+	ndjson := strings.Join([]string{
+		`{"event":"step_update","step_update":{"step_index":2,"state":"ERROR","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"code-mode","ToolName":"code_exec"}}}}`,
+		// Duplicate ERROR event for same step index must be deduplicated.
+		`{"event":"step_update","step_update":{"step_index":2,"state":"ERROR","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"code-mode","ToolName":"code_exec"}}}}`,
+		`{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"code-mode","ToolName":"code_exec"}}}}`,
+	}, "\n")
+
+	m, err := ParseAgyStreamJSON([]byte(ndjson), "codemode")
+	if err != nil {
+		t.Fatalf("ParseAgyStreamJSON: %v", err)
+	}
+	if m.ToolErrors != 1 || m.ToolCalls != 1 {
+		t.Fatalf("expected 1 tool error and 1 tool call, got errors=%d calls=%d names=%v", m.ToolErrors, m.ToolCalls, m.ToolNames)
+	}
+	if !reflect.DeepEqual(m.ToolNames, []string{"mcp:code-mode/code_exec[ERROR]", "mcp:code-mode/code_exec"}) {
+		t.Fatalf("unexpected tool names: %v", m.ToolNames)
+	}
+	md := FormatWorktreeABMarkdown([]WorktreeRunResult{{
+		RunID:        "wt-1-err-codemode",
+		Arm:          "codemode",
+		ArmCompliant: true,
+		Metrics:      m,
+		Grade:        GradeResult{Passed: true, Score: 1.0, Details: "ok"},
+	}})
+	if !strings.Contains(md, "- **Tool Errors:** 1") {
+		t.Fatalf("expected Tool Errors in markdown report:\n%s", md)
+	}
+}
