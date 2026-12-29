@@ -1471,25 +1471,93 @@ func TestResolveCleanPathWithinRootWithCache_RejectsUncleanTraversal(t *testing.
 	if err := os.MkdirAll(sub, 0o755); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
 	}
-	var cache CanonicalDirCache
+
+	var warmCache CanonicalDirCache
 	// Warm cache with root and sub.
-	if _, _, err := ResolveCleanPathWithinRootWithCache(realRoot, filepath.Join(sub, "ok.txt"), &cache); err != nil {
+	if _, _, err := ResolveCleanPathWithinRootWithCache(realRoot, filepath.Join(sub, "ok.txt"), &warmCache); err != nil {
 		t.Fatalf("warm resolve failed: %v", err)
 	}
-	// Unclean target with '..' escaping realRoot must fail closed even with a warm cache.
-	uncleanEscape := realRoot + "/sub/../../outside.txt"
-	got, rel, err := ResolveCleanPathWithinRootWithCache(realRoot, uncleanEscape, &cache)
-	if !errors.Is(err, ErrPathEscapesRoot) {
-		t.Fatalf("expected ErrPathEscapesRoot for unclean traversal %q, got path=%q rel=%q err=%v", uncleanEscape, got, rel, err)
-	}
-	// Unclean in-root target with redundant segments should still resolve cleanly inside root.
-	uncleanInRoot := realRoot + "/sub/../sub//in.txt"
-	got, rel, err = ResolveCleanPathWithinRootWithCache(realRoot, uncleanInRoot, &cache)
-	if err != nil {
-		t.Fatalf("expected unclean in-root path to resolve, got err=%v", err)
-	}
+
+	sep := string(filepath.Separator)
+	uncleanEscape := realRoot + sep + "sub" + sep + ".." + sep + ".." + sep + "outside.txt"
+	uncleanInRoot := realRoot + sep + "sub" + sep + ".." + sep + "sub" + sep + sep + "in.txt"
+	uncleanRoot := realRoot + sep + "sub" + sep + ".."
 	wantAbs := filepath.Join(sub, "in.txt")
-	if got != wantAbs || filepath.ToSlash(rel) != "sub/in.txt" {
-		t.Fatalf("got (%q, %q), want (%q, %q)", got, rel, wantAbs, "sub/in.txt")
+	wantRel := filepath.Join("sub", "in.txt")
+
+	caches := []struct {
+		name  string
+		cache *CanonicalDirCache
+	}{
+		{name: "nil_cache", cache: nil},
+		{name: "warm_cache", cache: &warmCache},
+	}
+
+	rejectCases := []struct {
+		name   string
+		root   string
+		target string
+	}{
+		{name: "empty_root", root: "", target: filepath.Join(sub, "ok.txt")},
+		{name: "empty_target", root: realRoot, target: ""},
+		{name: "empty_both", root: "", target: ""},
+		{name: "relative_root_dot", root: ".", target: filepath.Join(sub, "ok.txt")},
+		{name: "relative_root_sub", root: "sub", target: filepath.Join(sub, "ok.txt")},
+		{name: "relative_root_parent", root: filepath.Join("..", "ws"), target: filepath.Join(sub, "ok.txt")},
+		{name: "relative_target_dot", root: realRoot, target: "."},
+		{name: "relative_target_sub", root: realRoot, target: filepath.Join("sub", "ok.txt")},
+		{name: "relative_target_parent", root: realRoot, target: filepath.Join("..", "outside.txt")},
+		{name: "unclean_escape_target", root: realRoot, target: uncleanEscape},
+		{name: "unclean_root_with_escape_target", root: uncleanRoot, target: uncleanEscape},
+	}
+
+	for _, cm := range caches {
+		t.Run(cm.name, func(t *testing.T) {
+			for _, tc := range rejectCases {
+				t.Run("reject_"+tc.name, func(t *testing.T) {
+					got, rel, err := ResolveCleanPathWithinRootWithCache(tc.root, tc.target, cm.cache)
+					if !errors.Is(err, ErrPathEscapesRoot) {
+						t.Fatalf("ResolveCleanPathWithinRootWithCache(%q, %q) = (%q, %q, %v), want ErrPathEscapesRoot",
+							tc.root, tc.target, got, rel, err)
+					}
+					gotCanon, err := ResolveCanonicalPathWithinRootWithCache(tc.root, tc.target, cm.cache)
+					if !errors.Is(err, ErrPathEscapesRoot) {
+						t.Fatalf("ResolveCanonicalPathWithinRootWithCache(%q, %q) = (%q, %v), want ErrPathEscapesRoot",
+							tc.root, tc.target, gotCanon, err)
+					}
+				})
+			}
+
+			acceptCases := []struct {
+				name   string
+				root   string
+				target string
+			}{
+				{name: "unclean_in_root_target", root: realRoot, target: uncleanInRoot},
+				{name: "unclean_root_clean_target", root: uncleanRoot, target: wantAbs},
+				{name: "unclean_root_and_target", root: uncleanRoot, target: uncleanInRoot},
+			}
+
+			for _, tc := range acceptCases {
+				t.Run("accept_"+tc.name, func(t *testing.T) {
+					got, rel, err := ResolveCleanPathWithinRootWithCache(tc.root, tc.target, cm.cache)
+					if err != nil {
+						t.Fatalf("ResolveCleanPathWithinRootWithCache(%q, %q) unexpected err=%v", tc.root, tc.target, err)
+					}
+					if got != wantAbs || rel != wantRel {
+						t.Fatalf("ResolveCleanPathWithinRootWithCache(%q, %q) = (%q, %q), want (%q, %q)",
+							tc.root, tc.target, got, rel, wantAbs, wantRel)
+					}
+					gotCanon, err := ResolveCanonicalPathWithinRootWithCache(tc.root, tc.target, cm.cache)
+					if err != nil {
+						t.Fatalf("ResolveCanonicalPathWithinRootWithCache(%q, %q) unexpected err=%v", tc.root, tc.target, err)
+					}
+					if gotCanon != wantAbs {
+						t.Fatalf("ResolveCanonicalPathWithinRootWithCache(%q, %q) = %q, want %q",
+							tc.root, tc.target, gotCanon, wantAbs)
+					}
+				})
+			}
+		})
 	}
 }
