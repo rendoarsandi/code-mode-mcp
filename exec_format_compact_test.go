@@ -880,3 +880,290 @@ func TestExtractSearchSliceUnchecked(t *testing.T) {
 		})
 	}
 }
+
+func TestExtractSearchSliceMapElement0MismatchZeroAllocs(t *testing.T) {
+	cases := []struct {
+		name     string
+		wantKind searchSliceKind
+		badFirst map[string]any
+	}{
+		{
+			name:     "symbols",
+			wantKind: searchSliceSymbols,
+			badFirst: map[string]any{"kind": "func", "extra": 1},
+		},
+		{
+			name:     "grep",
+			wantKind: searchSliceGrep,
+			badFirst: map[string]any{"file": "a.go", "text": "hello"},
+		},
+		{
+			name:     "grepMany",
+			wantKind: searchSliceGrepMany,
+			badFirst: map[string]any{"pattern": "foo", "extra": 1},
+		},
+		{
+			name:     "callers",
+			wantKind: searchSliceCallers,
+			badFirst: map[string]any{"caller": "Run", "extra": 1},
+		},
+		{
+			name:     "findSymbol",
+			wantKind: searchSliceFindSymbol,
+			badFirst: map[string]any{"file": "a.go", "kind": "func", "extra": 1},
+		},
+		{
+			name:     "zipEntries",
+			wantKind: searchSliceZipEntries,
+			badFirst: map[string]any{"compressedSize": 12, "extra": 1},
+		},
+		{
+			name:     "zipGrep",
+			wantKind: searchSliceZipGrep,
+			badFirst: map[string]any{"entry": "a.txt", "text": "hello"},
+		},
+	}
+
+	const sliceLen = 64
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if gotKind := detectMapSearchSliceKind(tc.badFirst); gotKind != tc.wantKind {
+				t.Fatalf("detectMapSearchSliceKind(%#v) = %v, want %v", tc.badFirst, gotKind, tc.wantKind)
+			}
+
+			maps := make([]map[string]any, sliceLen)
+			anySlice := make([]any, sliceLen)
+			for i := range sliceLen {
+				maps[i] = tc.badFirst
+				anySlice[i] = tc.badFirst
+			}
+
+			// Box inputs outside AllocsPerRun so we measure only extraction allocations.
+			var mapsAny any = maps
+			var anyInput any = anySlice
+
+			if ss, ok := extractSearchSliceFromMaps(maps); ok || ss.kind != searchSliceNone {
+				t.Fatalf("extractSearchSliceFromMaps() = (%#v, %v), want zero/false", ss, ok)
+			}
+			if ss, ok := extractSearchSliceUnchecked(mapsAny); ok || ss.kind != searchSliceNone {
+				t.Fatalf("extractSearchSliceUnchecked([]map) = (%#v, %v), want zero/false", ss, ok)
+			}
+			if ss, ok := extractSearchSliceUnchecked(anyInput); ok || ss.kind != searchSliceNone {
+				t.Fatalf("extractSearchSliceUnchecked([]any) = (%#v, %v), want zero/false", ss, ok)
+			}
+
+			fromMapsAllocs := testing.AllocsPerRun(50, func() {
+				_, ok := extractSearchSliceFromMaps(maps)
+				if ok {
+					t.Fatal("expected mismatch")
+				}
+			})
+			if fromMapsAllocs != 0 {
+				t.Fatalf("extractSearchSliceFromMaps(%s) allocs = %v, want 0", tc.name, fromMapsAllocs)
+			}
+
+			uncheckedMapsAllocs := testing.AllocsPerRun(50, func() {
+				_, ok := extractSearchSliceUnchecked(mapsAny)
+				if ok {
+					t.Fatal("expected mismatch")
+				}
+			})
+			if uncheckedMapsAllocs != 0 {
+				t.Fatalf("extractSearchSliceUnchecked([]map %s) allocs = %v, want 0", tc.name, uncheckedMapsAllocs)
+			}
+
+			uncheckedAnyAllocs := testing.AllocsPerRun(50, func() {
+				_, ok := extractSearchSliceUnchecked(anyInput)
+				if ok {
+					t.Fatal("expected mismatch")
+				}
+			})
+			if uncheckedAnyAllocs != 0 {
+				t.Fatalf("extractSearchSliceUnchecked([]any %s) allocs = %v, want 0", tc.name, uncheckedAnyAllocs)
+			}
+		})
+	}
+}
+
+func TestExtractSearchSliceMapShapesRegression(t *testing.T) {
+	validSymbol := searchSymbolItem{Name: "Run", Kind: "func", Line: 10, EndLine: 20}
+	validSymbolMap := map[string]any{"name": "Run", "kind": "func", "line": 10, "endLine": 20}
+	badSymbolMap := map[string]any{"name": "Run", "kind": "func", "line": "bad", "endLine": 20}
+
+	validGrep := grepHit{File: "a.go", Line: 12, Text: "hello"}
+	validGrepMap := map[string]any{"file": "a.go", "line": 12, "text": "hello"}
+	badGrepMap := map[string]any{"file": "a.go", "line": 12, "text": "a\nb"}
+
+	validGrepMany := grepManyResult{
+		Pattern: "foo",
+		Count:   1,
+		Hits:    []grepManyHit{{File: "a.go", Line: 1, Text: "foo"}},
+	}
+	validGrepManyMap := map[string]any{
+		"pattern": "foo",
+		"count":   1,
+		"hits":    []grepManyHit{{File: "a.go", Line: 1, Text: "foo"}},
+	}
+	badGrepManyMap := map[string]any{"pattern": "foo", "count": "bad", "hits": []grepManyHit{}}
+
+	validCaller := callerEntry{
+		File:      "a.go",
+		Caller:    "Run",
+		StartLine: 10,
+		EndLine:   20,
+		HitLines:  []int{12},
+		Snippets:  []string{"foo()"},
+	}
+	validCallerMap := map[string]any{
+		"file":      "a.go",
+		"caller":    "Run",
+		"startLine": 10,
+		"endLine":   20,
+		"hitLines":  []int{12},
+		"snippets":  []string{"foo()"},
+	}
+	badCallerMap := map[string]any{
+		"file":      "a.go",
+		"caller":    "Run",
+		"startLine": 10,
+		"endLine":   20,
+		"hitLines":  []int{12},
+		"snippets":  []string{"foo()"},
+		"text":      "non-empty",
+	}
+
+	validSym := symHit{File: "a.go", Name: "Run", Kind: "func", Line: 10, EndLine: 20}
+	validSymMap := map[string]any{"file": "a.go", "name": "Run", "kind": "func", "line": 10, "endLine": 20}
+	badSymMap := map[string]any{"file": "a.go", "name": "Run", "kind": "func", "line": 10, "endLine": 20, "text": "non-empty"}
+
+	validZipEntry := zipEntryInfo{Name: "dir/a.txt", Size: 100, CompressedSize: 40, IsDir: false}
+	validZipEntryMap := map[string]any{"name": "dir/a.txt", "size": uint64(100), "compressedSize": uint64(40), "isDir": false}
+	badZipEntryMap := map[string]any{"name": "dir/a.txt", "size": "bad", "compressedSize": uint64(40), "isDir": false}
+
+	validZipGrep := zipGrepHit{Entry: "dir/a.txt", Line: 5, Text: "match"}
+	validZipGrepHit := grepHit{File: "dir/a.txt", Line: 5, Text: "match"}
+	validZipGrepMap := map[string]any{"entry": "dir/a.txt", "line": 5, "text": "match"}
+	badZipGrepMap := map[string]any{"entry": "dir/a.txt", "line": 5, "text": "a\nb"}
+
+	cases := []struct {
+		name      string
+		maps1     []map[string]any
+		maps2     []map[string]any
+		mapsBad2  []map[string]any
+		any1      []any
+		anyMixed  []any
+		anyBad2   []any
+		want1     searchSlice
+		want2     searchSlice
+		wantMixed searchSlice
+	}{
+		{
+			name:      "symbols",
+			maps1:     []map[string]any{validSymbolMap},
+			maps2:     []map[string]any{validSymbolMap, validSymbolMap},
+			mapsBad2:  []map[string]any{validSymbolMap, badSymbolMap},
+			any1:      []any{validSymbolMap},
+			anyMixed:  []any{validSymbolMap, validSymbolMap},
+			anyBad2:   []any{validSymbolMap, badSymbolMap},
+			want1:     searchSlice{kind: searchSliceSymbols, symbols: []searchSymbolItem{validSymbol}},
+			want2:     searchSlice{kind: searchSliceSymbols, symbols: []searchSymbolItem{validSymbol, validSymbol}},
+			wantMixed: searchSlice{kind: searchSliceSymbols, symbols: []searchSymbolItem{validSymbol, validSymbol}},
+		},
+		{
+			name:      "grep",
+			maps1:     []map[string]any{validGrepMap},
+			maps2:     []map[string]any{validGrepMap, validGrepMap},
+			mapsBad2:  []map[string]any{validGrepMap, badGrepMap},
+			any1:      []any{validGrepMap},
+			anyMixed:  []any{validGrepMap, validGrep, &validGrep},
+			anyBad2:   []any{validGrepMap, badGrepMap},
+			want1:     searchSlice{kind: searchSliceGrep, grep: []grepHit{validGrep}},
+			want2:     searchSlice{kind: searchSliceGrep, grep: []grepHit{validGrep, validGrep}},
+			wantMixed: searchSlice{kind: searchSliceGrep, grep: []grepHit{validGrep, validGrep, validGrep}},
+		},
+		{
+			name:      "grepMany",
+			maps1:     []map[string]any{validGrepManyMap},
+			maps2:     []map[string]any{validGrepManyMap, validGrepManyMap},
+			mapsBad2:  []map[string]any{validGrepManyMap, badGrepManyMap},
+			any1:      []any{validGrepManyMap},
+			anyMixed:  []any{validGrepManyMap, validGrepMany, &validGrepMany},
+			anyBad2:   []any{validGrepManyMap, badGrepManyMap},
+			want1:     searchSlice{kind: searchSliceGrepMany, grepMany: []grepManyResult{validGrepMany}},
+			want2:     searchSlice{kind: searchSliceGrepMany, grepMany: []grepManyResult{validGrepMany, validGrepMany}},
+			wantMixed: searchSlice{kind: searchSliceGrepMany, grepMany: []grepManyResult{validGrepMany, validGrepMany, validGrepMany}},
+		},
+		{
+			name:      "callers",
+			maps1:     []map[string]any{validCallerMap},
+			maps2:     []map[string]any{validCallerMap, validCallerMap},
+			mapsBad2:  []map[string]any{validCallerMap, badCallerMap},
+			any1:      []any{validCallerMap},
+			anyMixed:  []any{validCallerMap, validCaller, &validCaller},
+			anyBad2:   []any{validCallerMap, badCallerMap},
+			want1:     searchSlice{kind: searchSliceCallers, callers: []callerEntry{validCaller}},
+			want2:     searchSlice{kind: searchSliceCallers, callers: []callerEntry{validCaller, validCaller}},
+			wantMixed: searchSlice{kind: searchSliceCallers, callers: []callerEntry{validCaller, validCaller, validCaller}},
+		},
+		{
+			name:      "findSymbol",
+			maps1:     []map[string]any{validSymMap},
+			maps2:     []map[string]any{validSymMap, validSymMap},
+			mapsBad2:  []map[string]any{validSymMap, badSymMap},
+			any1:      []any{validSymMap},
+			anyMixed:  []any{validSymMap, validSym, &validSym},
+			anyBad2:   []any{validSymMap, badSymMap},
+			want1:     searchSlice{kind: searchSliceFindSymbol, findSymbol: []symHit{validSym}},
+			want2:     searchSlice{kind: searchSliceFindSymbol, findSymbol: []symHit{validSym, validSym}},
+			wantMixed: searchSlice{kind: searchSliceFindSymbol, findSymbol: []symHit{validSym, validSym, validSym}},
+		},
+		{
+			name:      "zipEntries",
+			maps1:     []map[string]any{validZipEntryMap},
+			maps2:     []map[string]any{validZipEntryMap, validZipEntryMap},
+			mapsBad2:  []map[string]any{validZipEntryMap, badZipEntryMap},
+			any1:      []any{validZipEntryMap},
+			anyMixed:  []any{validZipEntryMap, validZipEntry, &validZipEntry},
+			anyBad2:   []any{validZipEntryMap, badZipEntryMap},
+			want1:     searchSlice{kind: searchSliceZipEntries, zipEntries: []zipEntryInfo{validZipEntry}},
+			want2:     searchSlice{kind: searchSliceZipEntries, zipEntries: []zipEntryInfo{validZipEntry, validZipEntry}},
+			wantMixed: searchSlice{kind: searchSliceZipEntries, zipEntries: []zipEntryInfo{validZipEntry, validZipEntry, validZipEntry}},
+		},
+		{
+			name:      "zipGrep",
+			maps1:     []map[string]any{validZipGrepMap},
+			maps2:     []map[string]any{validZipGrepMap, validZipGrepMap},
+			mapsBad2:  []map[string]any{validZipGrepMap, badZipGrepMap},
+			any1:      []any{validZipGrepMap},
+			anyMixed:  []any{validZipGrepMap, validZipGrep, &validZipGrep},
+			anyBad2:   []any{validZipGrepMap, badZipGrepMap},
+			want1:     searchSlice{kind: searchSliceZipGrep, grep: []grepHit{validZipGrepHit}},
+			want2:     searchSlice{kind: searchSliceZipGrep, grep: []grepHit{validZipGrepHit, validZipGrepHit}},
+			wantMixed: searchSlice{kind: searchSliceZipGrep, grep: []grepHit{validZipGrepHit, validZipGrepHit, validZipGrepHit}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, ok := extractSearchSliceFromMaps(tc.maps1); !ok || !reflect.DeepEqual(got, tc.want1) {
+				t.Fatalf("extractSearchSliceFromMaps(len=1) = (%#v, %v), want (%#v, true)", got, ok, tc.want1)
+			}
+			if got, ok := extractSearchSliceFromMaps(tc.maps2); !ok || !reflect.DeepEqual(got, tc.want2) {
+				t.Fatalf("extractSearchSliceFromMaps(len=2) = (%#v, %v), want (%#v, true)", got, ok, tc.want2)
+			}
+			if got, ok := extractSearchSliceFromMaps(tc.mapsBad2); ok || got.kind != searchSliceNone {
+				t.Fatalf("extractSearchSliceFromMaps(bad elem 1) = (%#v, %v), want zero/false", got, ok)
+			}
+			if got, ok := extractSearchSliceUnchecked(tc.any1); !ok || !reflect.DeepEqual(got, tc.want1) {
+				t.Fatalf("extractSearchSliceUnchecked([]any len=1) = (%#v, %v), want (%#v, true)", got, ok, tc.want1)
+			}
+			if got, ok := extractSearchSliceUnchecked(tc.anyMixed); !ok || !reflect.DeepEqual(got, tc.wantMixed) {
+				t.Fatalf("extractSearchSliceUnchecked([]any mixed) = (%#v, %v), want (%#v, true)", got, ok, tc.wantMixed)
+			}
+			if got, ok := extractSearchSliceUnchecked(tc.anyBad2); ok || got.kind != searchSliceNone {
+				t.Fatalf("extractSearchSliceUnchecked([]any bad elem 1) = (%#v, %v), want zero/false", got, ok)
+			}
+		})
+	}
+}
+

@@ -2451,9 +2451,14 @@ func extractSearchSliceFromMaps(maps []map[string]any) (searchSlice, bool) {
 	}
 	switch detectMapSearchSliceKind(maps[0]) {
 	case searchSliceSymbols:
+		first, ok := extractSymbolMapItem(maps[0])
+		if !ok {
+			return searchSlice{}, false
+		}
 		out := make([]searchSymbolItem, len(maps))
-		for i, m := range maps {
-			item, ok := extractSymbolMapItem(m)
+		out[0] = first
+		for i := 1; i < len(maps); i++ {
+			item, ok := extractSymbolMapItem(maps[i])
 			if !ok {
 				return searchSlice{}, false
 			}
@@ -2461,9 +2466,14 @@ func extractSearchSliceFromMaps(maps []map[string]any) (searchSlice, bool) {
 		}
 		return searchSlice{kind: searchSliceSymbols, symbols: out}, true
 	case searchSliceGrep:
+		first, ok := extractGrepMapItem(maps[0])
+		if !ok {
+			return searchSlice{}, false
+		}
 		out := make([]grepHit, len(maps))
-		for i, m := range maps {
-			item, ok := extractGrepMapItem(m)
+		out[0] = first
+		for i := 1; i < len(maps); i++ {
+			item, ok := extractGrepMapItem(maps[i])
 			if !ok {
 				return searchSlice{}, false
 			}
@@ -2471,9 +2481,14 @@ func extractSearchSliceFromMaps(maps []map[string]any) (searchSlice, bool) {
 		}
 		return searchSlice{kind: searchSliceGrep, grep: out}, true
 	case searchSliceGrepMany:
+		first, ok := extractGrepManyMapItem(maps[0])
+		if !ok {
+			return searchSlice{}, false
+		}
 		out := make([]grepManyResult, len(maps))
-		for i, m := range maps {
-			item, ok := extractGrepManyMapItem(m)
+		out[0] = first
+		for i := 1; i < len(maps); i++ {
+			item, ok := extractGrepManyMapItem(maps[i])
 			if !ok {
 				return searchSlice{}, false
 			}
@@ -2481,9 +2496,14 @@ func extractSearchSliceFromMaps(maps []map[string]any) (searchSlice, bool) {
 		}
 		return searchSlice{kind: searchSliceGrepMany, grepMany: out}, true
 	case searchSliceCallers:
+		first, ok := extractCallerMapItem(maps[0])
+		if !ok {
+			return searchSlice{}, false
+		}
 		out := make([]callerEntry, len(maps))
-		for i, m := range maps {
-			item, ok := extractCallerMapItem(m)
+		out[0] = first
+		for i := 1; i < len(maps); i++ {
+			item, ok := extractCallerMapItem(maps[i])
 			if !ok {
 				return searchSlice{}, false
 			}
@@ -2491,9 +2511,14 @@ func extractSearchSliceFromMaps(maps []map[string]any) (searchSlice, bool) {
 		}
 		return searchSlice{kind: searchSliceCallers, callers: out}, true
 	case searchSliceFindSymbol:
+		first, ok := extractFindSymbolMapItem(maps[0])
+		if !ok {
+			return searchSlice{}, false
+		}
 		out := make([]symHit, len(maps))
-		for i, m := range maps {
-			item, ok := extractFindSymbolMapItem(m)
+		out[0] = first
+		for i := 1; i < len(maps); i++ {
+			item, ok := extractFindSymbolMapItem(maps[i])
 			if !ok {
 				return searchSlice{}, false
 			}
@@ -2501,9 +2526,14 @@ func extractSearchSliceFromMaps(maps []map[string]any) (searchSlice, bool) {
 		}
 		return searchSlice{kind: searchSliceFindSymbol, findSymbol: out}, true
 	case searchSliceZipEntries:
+		first, ok := extractZipEntryMapItem(maps[0])
+		if !ok {
+			return searchSlice{}, false
+		}
 		out := make([]zipEntryInfo, len(maps))
-		for i, m := range maps {
-			item, ok := extractZipEntryMapItem(m)
+		out[0] = first
+		for i := 1; i < len(maps); i++ {
+			item, ok := extractZipEntryMapItem(maps[i])
 			if !ok {
 				return searchSlice{}, false
 			}
@@ -2511,9 +2541,14 @@ func extractSearchSliceFromMaps(maps []map[string]any) (searchSlice, bool) {
 		}
 		return searchSlice{kind: searchSliceZipEntries, zipEntries: out}, true
 	case searchSliceZipGrep:
+		first, ok := extractZipGrepMapItem(maps[0])
+		if !ok {
+			return searchSlice{}, false
+		}
 		out := make([]grepHit, len(maps))
-		for i, m := range maps {
-			item, ok := extractZipGrepMapItem(m)
+		out[0] = first
+		for i := 1; i < len(maps); i++ {
+			item, ok := extractZipGrepMapItem(maps[i])
 			if !ok {
 				return searchSlice{}, false
 			}
@@ -2894,9 +2929,14 @@ func extractSearchSliceUnchecked(v any) (searchSlice, bool) {
 		case map[string]any:
 			switch detectMapSearchSliceKind(first) {
 			case searchSliceSymbols:
+				firstItem, ok := extractSymbolMapItem(first)
+				if !ok {
+					return searchSlice{}, false
+				}
 				out := make([]searchSymbolItem, len(s))
-				for i, elem := range s {
-					m, ok := elem.(map[string]any)
+				out[0] = firstItem
+				for i := 1; i < len(s); i++ {
+					m, ok := s[i].(map[string]any)
 					if !ok {
 						return searchSlice{}, false
 					}
@@ -2908,9 +2948,14 @@ func extractSearchSliceUnchecked(v any) (searchSlice, bool) {
 				}
 				return searchSlice{kind: searchSliceSymbols, symbols: out}, true
 			case searchSliceGrep:
+				firstItem, ok := extractGrepMapItem(first)
+				if !ok {
+					return searchSlice{}, false
+				}
 				out := make([]grepHit, len(s))
-				for i, elem := range s {
-					switch h := elem.(type) {
+				out[0] = firstItem
+				for i := 1; i < len(s); i++ {
+					switch h := s[i].(type) {
 					case map[string]any:
 						gh, ok := extractGrepMapItem(h)
 						if !ok {
@@ -2933,9 +2978,14 @@ func extractSearchSliceUnchecked(v any) (searchSlice, bool) {
 				}
 				return searchSlice{kind: searchSliceGrep, grep: out}, true
 			case searchSliceGrepMany:
+				firstItem, ok := extractGrepManyMapItem(first)
+				if !ok {
+					return searchSlice{}, false
+				}
 				out := make([]grepManyResult, len(s))
-				for i, elem := range s {
-					switch r := elem.(type) {
+				out[0] = firstItem
+				for i := 1; i < len(s); i++ {
+					switch r := s[i].(type) {
 					case map[string]any:
 						gm, ok := extractGrepManyMapItem(r)
 						if !ok {
@@ -2965,9 +3015,14 @@ func extractSearchSliceUnchecked(v any) (searchSlice, bool) {
 				}
 				return searchSlice{kind: searchSliceGrepMany, grepMany: out}, true
 			case searchSliceCallers:
+				firstItem, ok := extractCallerMapItem(first)
+				if !ok {
+					return searchSlice{}, false
+				}
 				out := make([]callerEntry, len(s))
-				for i, elem := range s {
-					switch c := elem.(type) {
+				out[0] = firstItem
+				for i := 1; i < len(s); i++ {
+					switch c := s[i].(type) {
 					case map[string]any:
 						ce, ok := extractCallerMapItem(c)
 						if !ok {
@@ -2990,9 +3045,14 @@ func extractSearchSliceUnchecked(v any) (searchSlice, bool) {
 				}
 				return searchSlice{kind: searchSliceCallers, callers: out}, true
 			case searchSliceFindSymbol:
+				firstItem, ok := extractFindSymbolMapItem(first)
+				if !ok {
+					return searchSlice{}, false
+				}
 				out := make([]symHit, len(s))
-				for i, elem := range s {
-					switch h := elem.(type) {
+				out[0] = firstItem
+				for i := 1; i < len(s); i++ {
+					switch h := s[i].(type) {
 					case map[string]any:
 						sh, ok := extractFindSymbolMapItem(h)
 						if !ok {
@@ -3015,9 +3075,14 @@ func extractSearchSliceUnchecked(v any) (searchSlice, bool) {
 				}
 				return searchSlice{kind: searchSliceFindSymbol, findSymbol: out}, true
 			case searchSliceZipEntries:
+				firstItem, ok := extractZipEntryMapItem(first)
+				if !ok {
+					return searchSlice{}, false
+				}
 				out := make([]zipEntryInfo, len(s))
-				for i, elem := range s {
-					switch e := elem.(type) {
+				out[0] = firstItem
+				for i := 1; i < len(s); i++ {
+					switch e := s[i].(type) {
 					case map[string]any:
 						ze, ok := extractZipEntryMapItem(e)
 						if !ok {
@@ -3037,9 +3102,14 @@ func extractSearchSliceUnchecked(v any) (searchSlice, bool) {
 				}
 				return searchSlice{kind: searchSliceZipEntries, zipEntries: out}, true
 			case searchSliceZipGrep:
+				firstItem, ok := extractZipGrepMapItem(first)
+				if !ok {
+					return searchSlice{}, false
+				}
 				out := make([]grepHit, len(s))
-				for i, elem := range s {
-					switch h := elem.(type) {
+				out[0] = firstItem
+				for i := 1; i < len(s); i++ {
+					switch h := s[i].(type) {
 					case map[string]any:
 						gh, ok := extractZipGrepMapItem(h)
 						if !ok {
