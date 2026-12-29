@@ -42,3 +42,10 @@ func removeFileLeaf(cleanTarget string) error {
 func openDirReadOnlyFallback(cleanTarget string) (*os.File, error) {
 	return OpenDirNoFollow(cleanTarget)
 }
+
+// IsOpenFirstFallbackErr reports whether err from an atomic single-walk open
+// should fall back to canonical path resolution. Non-Unix targets do not use
+// the openat2 single-walk fast path and always return false.
+func IsOpenFirstFallbackErr(err error) bool {
+	return false
+}

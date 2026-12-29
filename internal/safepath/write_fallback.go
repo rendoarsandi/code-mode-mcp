@@ -69,6 +69,12 @@ func (r *Root) Close() error {
 	return nil
 }
 
+// SupportsAtomicSingleWalk reports whether this Root supports atomic single-walk
+// openat2 containment. Non-Linux targets always return false.
+func (r *Root) SupportsAtomicSingleWalk() bool {
+	return false
+}
+
 // WriteRegularFile verifies containment and non-symlink parent directories,
 // opens the leaf safely via the platform leaf-open helper, verifies
 // f.Stat().Mode().IsRegular(), and then truncates and writes data.

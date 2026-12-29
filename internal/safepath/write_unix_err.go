@@ -72,3 +72,11 @@ func formatDirOpenError(path string, err error) error {
 	}
 	return &os.PathError{Op: "open", Path: path, Err: err}
 }
+
+// IsOpenFirstFallbackErr reports whether err from an atomic single-walk open
+// indicates a symlink (ELOOP), root-escape/cross-device constraint (EXDEV), or
+// non-directory intermediate component (ENOTDIR) that should fall back to
+// canonical path resolution.
+func IsOpenFirstFallbackErr(err error) bool {
+	return errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.EXDEV) || errors.Is(err, syscall.ENOTDIR)
+}

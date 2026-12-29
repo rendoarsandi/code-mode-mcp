@@ -15,6 +15,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/dop251/goja"
+
+	"code-mode-mcp/internal/safepath"
 )
 
 func fsWrite(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
@@ -580,56 +582,82 @@ func fsReplaceAllMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goj
 		}
 	}
 
-	type resolvedReplaceAllPath struct {
-		abs string
-		rel string
-		err error
-	}
-	resolved := make([]resolvedReplaceAllPath, len(paths))
-	runParallelWaves(sb.ctx, len(paths), 0, func(_, idx int) int {
-		abs, rel, err := sb.resolvePath(paths[idx])
-		resolved[idx] = resolvedReplaceAllPath{abs: abs, rel: rel, err: err}
-		return 0
-	})
-	checkJSLoopCtx(vm, sb.ctx, 0)
-
-	// Pre-flight policy gate: check first resolution error, deduplicate canonical
-	// paths, and verify write permissions sequentially on the main goroutine
-	// before any worker reads from disk.
 	type replaceAllCandidate struct {
-		abs string
-		rel string
+		rawPath string
+		abs     string
+		rel     string
 	}
+	useOpenFirst := sb.canUseOpenFirst()
 	candidates := make([]replaceAllCandidate, 0, len(paths))
 	seenAbs := make(map[string]struct{}, len(paths))
-	for i, r := range resolved {
-		checkJSLoopCtx(vm, sb.ctx, i)
-		if r.err != nil {
-			panic(vm.NewGoError(r.err))
+	if useOpenFirst {
+		// Pre-flight policy gate: validate lexical containment, deduplicate
+		// lexical paths, and verify write permissions sequentially on the
+		// coordinator goroutine before any worker opens files via openat2.
+		for i, rawPath := range paths {
+			checkJSLoopCtx(vm, sb.ctx, i)
+			abs, rel, err := sb.resolveLexicalPath(rawPath)
+			if err != nil {
+				panic(vm.NewGoError(err))
+			}
+			if _, dup := seenAbs[abs]; dup {
+				continue
+			}
+			seenAbs[abs] = struct{}{}
+			if err := sb.checkWriteAllowed(abs, rel); err != nil {
+				panic(vm.NewGoError(err))
+			}
+			candidates = append(candidates, replaceAllCandidate{rawPath: rawPath, abs: abs, rel: rel})
 		}
-		if _, dup := seenAbs[r.abs]; dup {
-			continue
+	} else {
+		type resolvedReplaceAllPath struct {
+			abs string
+			rel string
+			err error
 		}
-		seenAbs[r.abs] = struct{}{}
-		if err := sb.checkWriteAllowed(r.abs, r.rel); err != nil {
-			panic(vm.NewGoError(err))
+		resolved := make([]resolvedReplaceAllPath, len(paths))
+		runParallelWaves(sb.ctx, len(paths), 0, func(_, idx int) int {
+			abs, rel, err := sb.resolvePath(paths[idx])
+			resolved[idx] = resolvedReplaceAllPath{abs: abs, rel: rel, err: err}
+			return 0
+		})
+		checkJSLoopCtx(vm, sb.ctx, 0)
+
+		// Pre-flight policy gate: check first resolution error, deduplicate canonical
+		// paths, and verify write permissions sequentially on the main goroutine
+		// before any worker reads from disk.
+		for i, r := range resolved {
+			checkJSLoopCtx(vm, sb.ctx, i)
+			if r.err != nil {
+				panic(vm.NewGoError(r.err))
+			}
+			if _, dup := seenAbs[r.abs]; dup {
+				continue
+			}
+			seenAbs[r.abs] = struct{}{}
+			if err := sb.checkWriteAllowed(r.abs, r.rel); err != nil {
+				panic(vm.NewGoError(err))
+			}
+			candidates = append(candidates, replaceAllCandidate{rawPath: paths[i], abs: r.abs, rel: r.rel})
 		}
-		candidates = append(candidates, replaceAllCandidate{abs: r.abs, rel: r.rel})
 	}
 
 	type replaceAllScanResult struct {
-		changed  bool
-		curBytes []byte
-		origData []byte
-		hasOrig  bool
-		fileOcc  int
-		softErr  map[string]any
-		fatalErr error
+		changed       bool
+		needsFallback bool
+		verifiedOpen  bool
+		curBytes      []byte
+		origData      []byte
+		hasOrig       bool
+		fileOcc       int
+		softErr       map[string]any
+		fatalErr      error
 	}
 	initialBudget := sb.ledger.remainingWriteBytes()
 	results := make([]replaceAllScanResult, len(candidates))
 	var minFatalIdx atomic.Int64
 	minFatalIdx.Store(math.MaxInt64)
+	var hasFallback atomic.Bool
 	recordFatal := func(idx int, err error) {
 		results[idx].fatalErr = err
 		for {
@@ -637,6 +665,61 @@ func fsReplaceAllMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goj
 			if int64(idx) >= cur || minFatalIdx.CompareAndSwap(cur, int64(idx)) {
 				break
 			}
+		}
+	}
+	applyCandidate := func(rel string, data []byte, wasStaged bool) replaceAllScanResult {
+		if canFastSkip {
+			anyMatch := false
+			for _, tb := range targetBytes {
+				if bytes.Contains(data, tb) {
+					anyMatch = true
+					break
+				}
+			}
+			if !anyMatch {
+				return replaceAllScanResult{}
+			}
+		}
+
+		curBytes := data
+		fileOcc := 0
+		editsApplied := 0
+		var fileFail *fsEditFailure
+		for specIdx, sp := range specs {
+			var occ int
+			var applied bool
+			curBytes, occ, applied, fileFail = applyFSEditSpecBounded(curBytes, rel, specIdx, sp, isMulti, fnName, initialBudget)
+			if fileFail != nil {
+				break
+			}
+			if applied {
+				fileOcc += occ
+				editsApplied++
+			}
+		}
+		if fileFail != nil {
+			if fileFail.err != nil {
+				return replaceAllScanResult{fatalErr: fileFail.err}
+			}
+			if fileFail.soft {
+				return replaceAllScanResult{softErr: map[string]any{"file": rel, "occurrences": fileFail.occ, "error": fileFail.msg}}
+			}
+			return replaceAllScanResult{fatalErr: errors.New(fileFail.msg)}
+		}
+		if editsApplied == 0 || bytes.Equal(curBytes, data) {
+			return replaceAllScanResult{}
+		}
+		origData := data
+		if !wasStaged {
+			origData = make([]byte, len(data))
+			copy(origData, data)
+		}
+		return replaceAllScanResult{
+			changed:  true,
+			curBytes: curBytes,
+			origData: origData,
+			hasOrig:  !wasStaged,
+			fileOcc:  fileOcc,
 		}
 	}
 
@@ -657,6 +740,11 @@ func fsReplaceAllMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goj
 			var err error
 			nextScratch, err = sb.readDiskFileRawBoundedInto(cand.abs, scratch, 0)
 			if err != nil {
+				if useOpenFirst && safepath.IsOpenFirstFallbackErr(err) {
+					results[idx].needsFallback = true
+					hasFallback.Store(true)
+					return 0, nextScratch, nil
+				}
 				if errors.Is(err, os.ErrNotExist) {
 					if allOptional {
 						return 0, nextScratch, nil
@@ -677,65 +765,39 @@ func fsReplaceAllMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goj
 		if int64(idx) >= minFatalIdx.Load() {
 			return 0, nextScratch, nil
 		}
-		if canFastSkip {
-			anyMatch := false
-			for _, tb := range targetBytes {
-				if bytes.Contains(data, tb) {
-					anyMatch = true
-					break
-				}
-			}
-			if !anyMatch {
-				return 0, nextScratch, nil
-			}
-		}
-
-		curBytes := data
-		fileOcc := 0
-		editsApplied := 0
-		var fileFail *fsEditFailure
-		for specIdx, sp := range specs {
-			var occ int
-			var applied bool
-			curBytes, occ, applied, fileFail = applyFSEditSpecBounded(curBytes, cand.rel, specIdx, sp, isMulti, fnName, initialBudget)
-			if fileFail != nil {
-				break
-			}
-			if applied {
-				fileOcc += occ
-				editsApplied++
-			}
-		}
-		if fileFail != nil {
-			if fileFail.err != nil {
-				recordFatal(idx, fileFail.err)
-				return 0, nextScratch, nil
-			}
-			if fileFail.soft {
-				results[idx].softErr = map[string]any{"file": cand.rel, "occurrences": fileFail.occ, "error": fileFail.msg}
-				return 0, nextScratch, nil
-			}
-			recordFatal(idx, errors.New(fileFail.msg))
+		res := applyCandidate(cand.rel, data, wasStaged)
+		res.verifiedOpen = true
+		if res.fatalErr != nil {
+			results[idx].verifiedOpen = true
+			recordFatal(idx, res.fatalErr)
 			return 0, nextScratch, nil
 		}
-		if editsApplied == 0 || bytes.Equal(curBytes, data) {
-			return 0, nextScratch, nil
+		results[idx] = res
+		if res.changed {
+			return 1, nextScratch, nil
 		}
-		origData := data
-		if !wasStaged {
-			origData = make([]byte, len(data))
-			copy(origData, data)
-		}
-		results[idx] = replaceAllScanResult{
-			changed:  true,
-			curBytes: curBytes,
-			origData: origData,
-			hasOrig:  !wasStaged,
-			fileOcc:  fileOcc,
-		}
-		return 1, nextScratch, nil
+		return 0, nextScratch, nil
 	})
 	checkJSLoopCtx(vm, sb.ctx, 0)
+
+	// On the error path only, preserve exact pre-flight resolution and write-policy
+	// error precedence over Phase 1 disk-read/edit errors (for example, an escaping
+	// symlink or blocked Git metadata symlink later in the batch must still be
+	// reported ahead of an earlier file's read-quota or target-not-found error).
+	if useOpenFirst && minFatalIdx.Load() < math.MaxInt64 {
+		for i := range candidates {
+			if results[i].verifiedOpen {
+				continue
+			}
+			canonAbs, canonRel, resolveErr := sb.resolvePath(candidates[i].rawPath)
+			if resolveErr != nil {
+				panic(vm.NewGoError(resolveErr))
+			}
+			if policyErr := sb.checkWriteAllowed(canonAbs, canonRel); policyErr != nil {
+				panic(vm.NewGoError(policyErr))
+			}
+		}
+	}
 
 	type preparedReplaceAllEdit struct {
 		abs      string
@@ -748,10 +810,61 @@ func fsReplaceAllMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goj
 	prepared := make([]preparedReplaceAllEdit, 0, min(len(candidates), 16))
 	var softErrs []map[string]any
 	batchBudget := initialBudget
+	var seenCanonical map[string]struct{}
+	var fallbackScratch []byte
+	if hasFallback.Load() {
+		seenCanonical = make(map[string]struct{}, len(candidates))
+	}
 
 	// Merge scan results sequentially in input order on the main goroutine.
 	for i := range results {
+		cand := candidates[i]
 		res := &results[i]
+		effAbs, effRel := cand.abs, cand.rel
+		if res.needsFallback {
+			canonAbs, canonRel, resolveErr := sb.resolvePath(cand.rawPath)
+			if resolveErr != nil {
+				panic(vm.NewGoError(resolveErr))
+			}
+			if _, dup := seenCanonical[canonAbs]; dup {
+				continue
+			}
+			if policyErr := sb.checkWriteAllowed(canonAbs, canonRel); policyErr != nil {
+				panic(vm.NewGoError(policyErr))
+			}
+			seenCanonical[canonAbs] = struct{}{}
+			effAbs, effRel = canonAbs, canonRel
+
+			stagedData, wasStaged := sb.staged[canonAbs]
+			var data []byte
+			if wasStaged {
+				data = stagedData
+			} else {
+				var err error
+				fallbackScratch, err = sb.readDiskFileRawBoundedInto(canonAbs, fallbackScratch, 0)
+				if err != nil {
+					if errors.Is(err, os.ErrNotExist) {
+						if allOptional {
+							continue
+						}
+						msg := fmt.Sprintf("%s: file not found: %s", fnName, canonRel)
+						if missingSoft {
+							softErrs = append(softErrs, map[string]any{"file": canonRel, "occurrences": 0, "error": msg})
+							continue
+						}
+						panic(vm.NewGoError(errors.New(msg)))
+					}
+					panic(vm.NewGoError(err))
+				}
+				data = fallbackScratch
+			}
+			*res = applyCandidate(canonRel, data, wasStaged)
+		} else if seenCanonical != nil {
+			if _, dup := seenCanonical[effAbs]; dup {
+				continue
+			}
+			seenCanonical[effAbs] = struct{}{}
+		}
 		if res.fatalErr != nil {
 			panic(vm.NewGoError(res.fatalErr))
 		}
@@ -767,8 +880,8 @@ func fsReplaceAllMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goj
 		}
 		batchBudget -= int64(len(res.curBytes))
 		prepared = append(prepared, preparedReplaceAllEdit{
-			abs:      candidates[i].abs,
-			rel:      candidates[i].rel,
+			abs:      effAbs,
+			rel:      effRel,
 			curBytes: res.curBytes,
 			origData: res.origData,
 			hasOrig:  res.hasOrig,
@@ -793,11 +906,15 @@ func fsReplaceAllMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goj
 	if len(changedFiles) > 0 {
 		sb.ledger.recordStep(fmt.Sprintf("fs.replaceAll(%d files)", len(changedFiles)))
 	}
+	filesScanned := len(seenAbs)
+	if seenCanonical != nil {
+		filesScanned = len(seenCanonical)
+	}
 	out := map[string]any{
 		"ok":               len(softErrs) == 0,
 		"changed":          len(changedFiles) > 0,
 		"dryRun":           sb.dryRun,
-		"filesScanned":     len(seenAbs),
+		"filesScanned":     filesScanned,
 		"filesChanged":     len(changedFiles),
 		"totalOccurrences": totalOcc,
 		"files":            changedFiles,
@@ -1126,19 +1243,144 @@ func stageRequestEdits(sb *sandbox, req ExecRequest, cfg execConfig, start time.
 
 	var appliedRanges map[string][]appliedLineRange
 
+	type preloadedEditFile struct {
+		abs      string
+		rel      string
+		data     []byte
+		err      error
+		fallback bool
+	}
+	var (
+		preloadByRaw map[string]*preloadedEditFile
+	)
+	if len(req.Edits) > 4 && sb.resolveHook == nil {
+		type preloadTarget struct {
+			abs string
+			rel string
+		}
+		useOpenFirst := sb.canUseOpenFirst()
+		rawToTargetIdx := make(map[string]int, len(req.Edits))
+		absToTargetIdx := make(map[string]int, len(req.Edits))
+		targets := make([]preloadTarget, 0, len(req.Edits))
+
+		if useOpenFirst {
+			seenRaw := make(map[string]struct{}, len(req.Edits))
+			for _, ed := range req.Edits {
+				if _, seen := seenRaw[ed.Path]; seen {
+					continue
+				}
+				seenRaw[ed.Path] = struct{}{}
+				abs, rel, err := sb.resolveLexicalPath(ed.Path)
+				if err != nil {
+					continue
+				}
+				if _, staged := sb.staged[abs]; staged {
+					continue
+				}
+				if idx, ok := absToTargetIdx[abs]; ok {
+					rawToTargetIdx[ed.Path] = idx
+					continue
+				}
+				if err := sb.checkWriteAllowed(abs, rel); err != nil {
+					continue
+				}
+				idx := len(targets)
+				targets = append(targets, preloadTarget{abs: abs, rel: rel})
+				absToTargetIdx[abs] = idx
+				rawToTargetIdx[ed.Path] = idx
+			}
+		} else {
+			uniqueRaws := make([]string, 0, len(req.Edits))
+			seenRaw := make(map[string]struct{}, len(req.Edits))
+			for _, ed := range req.Edits {
+				if _, seen := seenRaw[ed.Path]; seen {
+					continue
+				}
+				seenRaw[ed.Path] = struct{}{}
+				uniqueRaws = append(uniqueRaws, ed.Path)
+			}
+			type resolvedEditPath struct {
+				abs string
+				rel string
+				err error
+			}
+			resolvedPaths := make([]resolvedEditPath, len(uniqueRaws))
+			runParallelWaves(sb.ctx, len(uniqueRaws), 0, func(_, idx int) int {
+				abs, rel, err := sb.resolvePath(uniqueRaws[idx])
+				resolvedPaths[idx] = resolvedEditPath{abs: abs, rel: rel, err: err}
+				return 0
+			})
+			for i, r := range resolvedPaths {
+				if r.err != nil {
+					continue
+				}
+				if _, staged := sb.staged[r.abs]; staged {
+					continue
+				}
+				if idx, ok := absToTargetIdx[r.abs]; ok {
+					rawToTargetIdx[uniqueRaws[i]] = idx
+					continue
+				}
+				if err := sb.checkWriteAllowed(r.abs, r.rel); err != nil {
+					continue
+				}
+				idx := len(targets)
+				targets = append(targets, preloadTarget{abs: r.abs, rel: r.rel})
+				absToTargetIdx[r.abs] = idx
+				rawToTargetIdx[uniqueRaws[i]] = idx
+			}
+		}
+
+		if len(targets) > 0 {
+			loaded := make([]preloadedEditFile, len(targets))
+			_ = runParallelScan(sb.ctx, len(targets), 0, func(idx int, scratch []byte) (int, []byte, error) {
+				t := targets[idx]
+				data, err := sb.readDiskFileBounded(t.abs)
+				if err != nil && useOpenFirst && safepath.IsOpenFirstFallbackErr(err) {
+					loaded[idx] = preloadedEditFile{fallback: true}
+					return 0, scratch, nil
+				}
+				loaded[idx] = preloadedEditFile{abs: t.abs, rel: t.rel, data: data, err: err}
+				return 1, scratch, nil
+			})
+			preloadByRaw = make(map[string]*preloadedEditFile, len(rawToTargetIdx))
+			for rawPath, idx := range rawToTargetIdx {
+				if !loaded[idx].fallback {
+					preloadByRaw[rawPath] = &loaded[idx]
+				}
+			}
+		}
+	}
+
 	for i, ed := range req.Edits {
 		if sb.ctx != nil && sb.ctx.Err() != nil {
 			return fail(i, sb.ctx.Err().Error())
 		}
-		abs, rel, err := sb.resolvePath(ed.Path)
-		if err != nil {
-			return fail(i, err.Error())
+		var (
+			abs, rel  string
+			err       error
+			wasStaged bool
+			data      []byte
+		)
+		if pre := preloadByRaw[ed.Path]; pre != nil {
+			abs, rel = pre.abs, pre.rel
+			if stagedData, ok := sb.staged[abs]; ok {
+				wasStaged = true
+				data = stagedData
+			} else {
+				data, err = pre.data, pre.err
+			}
+		} else {
+			abs, rel, err = sb.resolvePath(ed.Path)
+			if err != nil {
+				return fail(i, err.Error())
+			}
+			if err := sb.checkWriteAllowed(abs, rel); err != nil {
+				return fail(i, err.Error())
+			}
+			_, wasStaged = sb.staged[abs]
+			data, err = sb.readFileBytes(abs)
 		}
-		if err := sb.checkWriteAllowed(abs, rel); err != nil {
-			return fail(i, err.Error())
-		}
-		_, wasStaged := sb.staged[abs]
-		data, err := sb.readFileBytes(abs)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) && ed.Optional {
 				continue
@@ -1233,7 +1475,7 @@ func stageRequestEdits(sb *sandbox, req ExecRequest, cfg execConfig, start time.
 			if appliedRanges == nil {
 				appliedRanges = make(map[string][]appliedLineRange)
 			}
-			delta := bytes.Count(newBytes, []byte{'\n'}) - bytes.Count(data, []byte{'\n'})
+			delta := strings.Count(ed.Replacement, "\n") - bytes.Count(data[spliceStart:spliceEnd], []byte{'\n'})
 			appliedRanges[abs] = mergeAppliedLineRanges(append(appliedRanges[abs], appliedLineRange{
 				origStart: ed.StartLine,
 				origEnd:   ed.EndLine,

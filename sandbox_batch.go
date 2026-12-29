@@ -661,10 +661,20 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 		return toJSArrayWithProps(vm, []readManyResult{}, nil)
 	}
 
+	useOpenFirst := sb.canUseOpenFirst()
 	results := make([]readManyResult, len(specs))
 	if err := runParallelScan(sb.ctx, len(specs), 0, func(idx int, scratch []byte) (int, []byte, error) {
 		spec := specs[idx]
-		abs, rel, err := sb.resolvePath(spec.path)
+		var (
+			abs string
+			rel string
+			err error
+		)
+		if useOpenFirst {
+			abs, rel, err = sb.resolveLexicalPath(spec.path)
+		} else {
+			abs, rel, err = sb.resolvePath(spec.path)
+		}
 		if err != nil {
 			results[idx] = readManyResult{Path: spec.path, Exists: false, Error: err.Error()}
 			if !optional {
@@ -679,6 +689,18 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 				format = lineRangeCompactNumbered
 			}
 			text, lineCount, err := sb.readFileLineRange(abs, startLine, spec.endLine, spec.hasEnd, format)
+			if err != nil && useOpenFirst && safepath.IsOpenFirstFallbackErr(err) {
+				var resolveErr error
+				abs, rel, resolveErr = sb.resolvePath(spec.path)
+				if resolveErr != nil {
+					results[idx] = readManyResult{Path: spec.path, Exists: false, Error: resolveErr.Error()}
+					if !optional {
+						return 0, scratch, resolveErr
+					}
+					return 0, scratch, nil
+				}
+				text, lineCount, err = sb.readFileLineRange(abs, startLine, spec.endLine, spec.hasEnd, format)
+			}
 			if err != nil {
 				results[idx] = readManyResult{Path: rel, Exists: false, Error: err.Error()}
 				if errors.Is(err, errReadQuotaExceeded) || !optional {
@@ -701,19 +723,27 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			return 1, scratch, nil
 		}
 
-		var (
-			data        []byte
-			nextScratch []byte
-			owned       bool
-			size        int64
-			truncated   bool
-			isBinary    bool
-		)
-		if spec.numbered {
-			data, nextScratch, _, size, truncated, isBinary, err = readFileWithCap(sb, abs, scratch, maxBytes)
-		} else {
-			data, _, owned, size, truncated, isBinary, err = readFileWithCap(sb, abs, nil, maxBytes)
-			nextScratch = scratch
+		readCap := func(targetAbs string, buf []byte) (data []byte, nextScratch []byte, owned bool, size int64, truncated bool, isBinary bool, readErr error) {
+			if spec.numbered {
+				data, nextScratch, _, size, truncated, isBinary, readErr = readFileWithCap(sb, targetAbs, buf, maxBytes)
+			} else {
+				data, _, owned, size, truncated, isBinary, readErr = readFileWithCap(sb, targetAbs, nil, maxBytes)
+				nextScratch = buf
+			}
+			return
+		}
+		data, nextScratch, owned, size, truncated, isBinary, err := readCap(abs, scratch)
+		if err != nil && useOpenFirst && safepath.IsOpenFirstFallbackErr(err) {
+			var resolveErr error
+			abs, rel, resolveErr = sb.resolvePath(spec.path)
+			if resolveErr != nil {
+				results[idx] = readManyResult{Path: spec.path, Exists: false, Error: resolveErr.Error()}
+				if !optional {
+					return 0, nextScratch, resolveErr
+				}
+				return 0, nextScratch, nil
+			}
+			data, nextScratch, owned, size, truncated, isBinary, err = readCap(abs, nextScratch)
 		}
 		if err != nil {
 			results[idx] = readManyResult{Path: rel, Exists: false, Error: err.Error()}
