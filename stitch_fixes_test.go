@@ -204,3 +204,133 @@ func TestGojaToJSONOmitsEmptyFields(t *testing.T) {
 	}
 	checkKeys("JobSummary", jsRes.Result, []string{"tail"}, []string{"id", "cmd", "running", "code", "elapsedMs", "bytes"})
 }
+
+func TestStitchSingleReadFnAndShJobsLazyViews(t *testing.T) {
+	dir := t.TempDir()
+	goSrc := "package p\n\nfunc Alpha() int {\n\treturn 42\n}\n"
+	if err := os.WriteFile(filepath.Join(dir, "a.go"), []byte(goSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Spread + JSON.stringify, Object.keys parity (no toJSON, zero optional fields omitted),
+	//    and property Set/Delete mutations on single fs.readFn, fs.readFnAt, and sh.jobs()[0].
+	res := runCodeExec(ExecRequest{
+		Cwd: dir,
+		Code: `
+			const batchRF = fs.readFn("a.go", ["Alpha"])[0];
+			const singleRF = fs.readFn("a.go", "Alpha");
+			const atRF = fs.readFnAt("a.go", 4);
+
+			const jQuiet = sh.spawn("true");
+			sh.wait(jQuiet.jobId, 2000);
+			const jLoud = sh.spawn("echo hello_tail");
+			sh.wait(jLoud.jobId, 2000);
+			const allJobs = sh.jobs();
+			const quietJob = allJobs.find(x => x.id === jQuiet.jobId);
+			const loudJob = allJobs.find(x => x.id === jLoud.jobId);
+
+			const check = (name, obj) => {
+				const keys = Object.keys(obj);
+				if (keys.includes("toJSON")) throw new Error(name + ": leaked toJSON in Object.keys");
+				const spread = JSON.parse(JSON.stringify({ ...obj, customTag: "KEEP_ME" }));
+				if (spread.customTag !== "KEEP_ME") throw new Error(name + ": spread dropped customTag");
+				return { keys, spread };
+			};
+
+			const batchInfo = check("batchRF", batchRF);
+			const singleInfo = check("singleRF", singleRF);
+			const atInfo = check("atRF", atRF);
+			const quietInfo = check("quietJob", quietJob);
+			const loudInfo = check("loudJob", loudJob);
+
+			if (JSON.stringify(singleInfo.keys) !== JSON.stringify(batchInfo.keys)) {
+				throw new Error("singleRF keys != batchRF keys: " + JSON.stringify(singleInfo.keys) + " vs " + JSON.stringify(batchInfo.keys));
+			}
+			if (JSON.stringify(atInfo.keys) !== JSON.stringify(batchInfo.keys)) {
+				throw new Error("atRF keys != batchRF keys: " + JSON.stringify(atInfo.keys) + " vs " + JSON.stringify(batchInfo.keys));
+			}
+			if (JSON.stringify(quietInfo.keys) !== '["id","cmd","running","code","elapsedMs","bytes"]') {
+				throw new Error("unexpected quietJob keys: " + JSON.stringify(quietInfo.keys));
+			}
+			if (JSON.stringify(loudInfo.keys) !== '["id","cmd","running","code","elapsedMs","bytes","tail"]') {
+				throw new Error("unexpected loudJob keys: " + JSON.stringify(loudInfo.keys));
+			}
+
+			// Property assignment and delete succeed on all three APIs.
+			singleRF.customTag = "SET_SINGLE";
+			delete singleRF.text;
+			atRF.customTag = "SET_AT";
+			delete atRF.endLine;
+			quietJob.customTag = "SET_JOB";
+			delete quietJob.bytes;
+
+			({
+				singleMut: JSON.parse(JSON.stringify(singleRF)),
+				atMut: JSON.parse(JSON.stringify(atRF)),
+				jobMut: JSON.parse(JSON.stringify(quietJob)),
+			});
+		`,
+	})
+	if res.Error != "" {
+		t.Fatalf("lazy views regression test failed: %s", res.Error)
+	}
+	m, ok := res.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map result, got %T (%#v)", res.Result, res.Result)
+	}
+	singleMut := m["singleMut"].(map[string]any)
+	if singleMut["customTag"] != "SET_SINGLE" {
+		t.Fatalf("expected singleRF.customTag=SET_SINGLE, got %#v", singleMut)
+	}
+	if _, exists := singleMut["text"]; exists {
+		t.Fatalf("expected deleted singleRF.text to be omitted, got %#v", singleMut)
+	}
+	atMut := m["atMut"].(map[string]any)
+	if atMut["customTag"] != "SET_AT" {
+		t.Fatalf("expected atRF.customTag=SET_AT, got %#v", atMut)
+	}
+	if _, exists := atMut["endLine"]; exists {
+		t.Fatalf("expected deleted atRF.endLine to be omitted, got %#v", atMut)
+	}
+	jobMut := m["jobMut"].(map[string]any)
+	if jobMut["customTag"] != "SET_JOB" {
+		t.Fatalf("expected quietJob.customTag=SET_JOB, got %#v", jobMut)
+	}
+	if _, exists := jobMut["bytes"]; exists {
+		t.Fatalf("expected deleted quietJob.bytes to be omitted, got %#v", jobMut)
+	}
+
+	// 2. Unmutated return values preserve O(1) typed Go struct unwrapping via normalizeExportedResult.
+	unmutSingle := runCodeExec(ExecRequest{Cwd: dir, Code: `fs.readFn("a.go", "Alpha")`})
+	if unmutSingle.Error != "" {
+		t.Fatalf("unmutated single readFn error: %s", unmutSingle.Error)
+	}
+	if rf, ok := unmutSingle.Result.(readFnResult); !ok || !rf.Found || rf.Symbol != "Alpha" {
+		t.Fatalf("expected unmutated single fs.readFn to unwrap to readFnResult, got %T (%#v)", unmutSingle.Result, unmutSingle.Result)
+	}
+
+	unmutAt := runCodeExec(ExecRequest{Cwd: dir, Code: `fs.readFnAt("a.go", 4)`})
+	if unmutAt.Error != "" {
+		t.Fatalf("unmutated readFnAt error: %s", unmutAt.Error)
+	}
+	if rf, ok := unmutAt.Result.(readFnResult); !ok || !rf.Found || rf.Symbol != "Alpha" {
+		t.Fatalf("expected unmutated fs.readFnAt to unwrap to readFnResult, got %T (%#v)", unmutAt.Result, unmutAt.Result)
+	}
+
+	unmutJobs := runCodeExec(ExecRequest{Cwd: dir, Code: `sh.jobs()`})
+	if unmutJobs.Error != "" {
+		t.Fatalf("unmutated sh.jobs error: %s", unmutJobs.Error)
+	}
+	if _, ok := unmutJobs.Result.([]JobSummary); !ok {
+		t.Fatalf("expected unmutated sh.jobs() to unwrap to []JobSummary, got %T (%#v)", unmutJobs.Result, unmutJobs.Result)
+	}
+
+	// 3. Mutated return values unwrap to map[string]any.
+	mutSingle := runCodeExec(ExecRequest{Cwd: dir, Code: `const r = fs.readFn("a.go", "Alpha"); r.tag = "mut"; r;`})
+	if mutSingle.Error != "" {
+		t.Fatalf("mutated single readFn error: %s", mutSingle.Error)
+	}
+	if rm, ok := mutSingle.Result.(map[string]any); !ok || rm["tag"] != "mut" {
+		t.Fatalf("expected mutated single fs.readFn to unwrap to map[string]any, got %T (%#v)", mutSingle.Result, mutSingle.Result)
+	}
+}

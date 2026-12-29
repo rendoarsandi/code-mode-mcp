@@ -962,6 +962,8 @@ func buildTypedJSArray[T any](vm *goja.Runtime, items []T) *goja.Object {
 		return newTypedDynamicObjectArray(vm, s, jsZipGrepHitVal)
 	case []readFnResult:
 		return newTypedDynamicObjectArray(vm, s, jsReadFnResultVal)
+	case []JobSummary:
+		return newTypedDynamicObjectArray(vm, s, jsJobSummaryVal)
 	default:
 		if len(items) == 0 {
 			return vm.NewArray()

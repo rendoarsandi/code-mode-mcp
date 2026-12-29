@@ -90,7 +90,7 @@ var shDescriptor = newHostAPIDescriptor(
 	}},
 	hostAPIMethodEntry{"jobs", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
 		sb := requireShellAccess(vm, getSB, "sh.jobs")
-		return vm.ToValue(globalJobs.List(sb.sessionID, sb.root))
+		return toJSArrayWithProps(vm, globalJobs.List(sb.sessionID, sb.root), nil)
 	}},
 	hostAPIMethodEntry{"wait", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
 		sb := requireShellAccess(vm, getSB, "sh.wait")
