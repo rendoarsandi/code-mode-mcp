@@ -1488,3 +1488,123 @@ func jsZipEntryInfoVal(vm *goja.Runtime, item zipEntryInfo) goja.Value {
 func jsReadFnResultVal(vm *goja.Runtime, item readFnResult) goja.Value {
 	return vm.NewDynamicObject(&lazyReadFnResult{vm: vm, item: item})
 }
+
+// --- lazyJobSummary ---
+
+var jobSummaryBaseKeys = []string{"id", "cmd", "running", "code", "elapsedMs", "bytes"}
+var jobSummaryAllKeys = []string{"id", "cmd", "running", "code", "elapsedMs", "bytes", "tail"}
+
+type lazyJobSummary struct {
+	vm   *goja.Runtime
+	item JobSummary
+	mut  *lazyStructMut
+}
+
+func (v *lazyJobSummary) exportVisitPtr() uintptr { return uintptr(unsafe.Pointer(v)) }
+func (v *lazyJobSummary) isDirty() bool           { return v.mut != nil }
+
+func (v *lazyJobSummary) hasBase(key string) bool {
+	switch key {
+	case "id", "cmd", "running", "code", "elapsedMs", "bytes":
+		return true
+	case "tail":
+		return v.item.Tail != ""
+	}
+	return false
+}
+
+func (v *lazyJobSummary) Get(key string) goja.Value {
+	if v.mut.isDeleted(key) {
+		return nil
+	}
+	if ev, ok := v.mut.getExtra(key); ok {
+		return ev
+	}
+	switch key {
+	case "id":
+		return v.vm.ToValue(v.item.ID)
+	case "cmd":
+		return v.vm.ToValue(v.item.Cmd)
+	case "running":
+		return v.vm.ToValue(v.item.Running)
+	case "code":
+		return v.vm.ToValue(v.item.Code)
+	case "elapsedMs":
+		return v.vm.ToValue(v.item.ElapsedMs)
+	case "bytes":
+		return v.vm.ToValue(v.item.Bytes)
+	case "tail":
+		if v.item.Tail != "" {
+			return v.vm.ToValue(v.item.Tail)
+		}
+	}
+	return nil
+}
+
+func (v *lazyJobSummary) Set(key string, val goja.Value) bool {
+	return setLazyStructProp(&v.mut, key, val)
+}
+
+func (v *lazyJobSummary) Has(key string) bool {
+	if v.mut.isDeleted(key) {
+		return false
+	}
+	return v.hasBase(key) || v.mut.hasExtra(key)
+}
+
+func (v *lazyJobSummary) Delete(key string) bool {
+	return deleteLazyStructProp(&v.mut, key)
+}
+
+func (v *lazyJobSummary) Keys() []string {
+	if v.mut == nil {
+		if v.item.Tail != "" {
+			return jobSummaryAllKeys
+		}
+		return jobSummaryBaseKeys
+	}
+	keys := make([]string, 0, len(jobSummaryAllKeys)+len(v.mut.extra))
+	for _, k := range jobSummaryBaseKeys {
+		if !v.mut.isDeleted(k) {
+			keys = append(keys, k)
+		}
+	}
+	if v.item.Tail != "" && !v.mut.isDeleted("tail") {
+		keys = append(keys, "tail")
+	}
+	return appendExtraKeys(keys, v.mut, v.hasBase)
+}
+
+func (v *lazyJobSummary) unwrapExported(depth int, seen map[exportVisitKey]struct{}) any {
+	if v.mut == nil {
+		return v.item
+	}
+	out := make(map[string]any, len(jobSummaryAllKeys)+len(v.mut.extra))
+	if !v.mut.isDeleted("id") {
+		out["id"] = v.item.ID
+	}
+	if !v.mut.isDeleted("cmd") {
+		out["cmd"] = v.item.Cmd
+	}
+	if !v.mut.isDeleted("running") {
+		out["running"] = v.item.Running
+	}
+	if !v.mut.isDeleted("code") {
+		out["code"] = v.item.Code
+	}
+	if !v.mut.isDeleted("elapsedMs") {
+		out["elapsedMs"] = v.item.ElapsedMs
+	}
+	if !v.mut.isDeleted("bytes") {
+		out["bytes"] = v.item.Bytes
+	}
+	if v.item.Tail != "" && !v.mut.isDeleted("tail") {
+		out["tail"] = v.item.Tail
+	}
+	mergeExtraExported(out, v.mut, depth, seen)
+	return out
+}
+
+func jsJobSummaryVal(vm *goja.Runtime, item JobSummary) goja.Value {
+	return vm.NewDynamicObject(&lazyJobSummary{vm: vm, item: item})
+}

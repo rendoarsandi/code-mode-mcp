@@ -7117,6 +7117,10 @@ func TestTypedDynamicArrayOperationsAndCOW(t *testing.T) {
 		_ = vm.Set("readFns", toJSArrayWithProps(vm, []readFnResult{
 			{Found: false, File: "a.go", Symbol: "Missing", Suggestions: []string{"Foo"}},
 		}, nil))
+		_ = vm.Set("jobs", toJSArrayWithProps(vm, []JobSummary{
+			{ID: 1, Cmd: "true", Running: false, Code: 0, ElapsedMs: 12, Bytes: 0},
+			{ID: 2, Cmd: "echo hi", Running: false, Code: 0, ElapsedMs: 15, Bytes: 3, Tail: "hi\n"},
+		}, nil))
 
 		res, err := vm.RunString(`
 			JSON.stringify(grepMany) === '[{"pattern":"foo","count":1,"hits":[{"file":"a.go","line":2,"text":"foo()"}]}]' &&
@@ -7127,6 +7131,7 @@ func TestTypedDynamicArrayOperationsAndCOW(t *testing.T) {
 			JSON.stringify(zipEntries) === '[{"name":"a.txt","size":10,"compressedSize":8,"isDir":false}]' &&
 			zipEntries.totalEntries === 1 &&
 			JSON.stringify(readFns) === '[{"found":false,"file":"a.go","symbol":"Missing","suggestions":["Foo"]}]' &&
+			JSON.stringify(jobs) === '[{"id":1,"cmd":"true","running":false,"code":0,"elapsedMs":12,"bytes":0},{"id":2,"cmd":"echo hi","running":false,"code":0,"elapsedMs":15,"bytes":3,"tail":"hi\\n"}]' &&
 			Array.isArray(grepMany[0].hits) &&
 			Array.isArray(callers[0].hitLines) &&
 			Array.isArray(callers[0].snippets) &&
@@ -7144,6 +7149,112 @@ func TestTypedDynamicArrayOperationsAndCOW(t *testing.T) {
 		strFormatted := formatExecResult(ExecResult{Result: normalizeExportedResult(strArr.Export(), 0)})
 		if !strings.Contains(strFormatted, `["a.go","b.go"]`) {
 			t.Fatalf("unexpected string array formatting: %s", strFormatted)
+		}
+	})
+
+	t.Run("lazy_job_summary_and_single_readfn_views_spread_mutate_unwrap", func(t *testing.T) {
+		vm := goja.New()
+		jobsVal := toJSArrayWithProps(vm, []JobSummary{
+			{ID: 7, Cmd: "true", Running: false, Code: 0, ElapsedMs: 5, Bytes: 0},
+			{ID: 8, Cmd: "echo ok", Running: true, Code: 0, ElapsedMs: 9, Bytes: 3, Tail: "ok\n"},
+		}, nil)
+		singleRF := jsReadFnResultVal(vm, readFnResult{
+			Found:     true,
+			File:      "a.go",
+			Symbol:    "Foo",
+			StartLine: 1,
+			EndLine:   3,
+			Text:      "func Foo() {}",
+		})
+		_ = vm.Set("jobs", jobsVal)
+		_ = vm.Set("singleRF", singleRF)
+
+		// Unmutated views unwrap in O(1) to typed Go structs.
+		unmutJobs := normalizeExportedResult(jobsVal.Export(), 0)
+		if jsSlice, ok := unmutJobs.([]JobSummary); !ok || len(jsSlice) != 2 || jsSlice[0].ID != 7 || jsSlice[1].Tail != "ok\n" {
+			t.Fatalf("expected unmutated []JobSummary, got %T (%#v)", unmutJobs, unmutJobs)
+		}
+		unmutRF := normalizeExportedResult(singleRF.Export(), 0)
+		if rfStruct, ok := unmutRF.(readFnResult); !ok || !rfStruct.Found || rfStruct.Symbol != "Foo" {
+			t.Fatalf("expected unmutated readFnResult, got %T (%#v)", unmutRF, unmutRF)
+		}
+
+		// Keys order, no toJSON, empty tail omitted, spread preserves added properties.
+		okVal, err := vm.RunString(`
+			const k0 = Object.keys(jobs[0]);
+			const k1 = Object.keys(jobs[1]);
+			const krf = Object.keys(singleRF);
+			const s0 = JSON.parse(JSON.stringify({ ...jobs[0], customTag: "KEEP_ME" }));
+			const s1 = JSON.parse(JSON.stringify({ ...jobs[1], customTag: "KEEP_ME" }));
+			const srf = JSON.parse(JSON.stringify({ ...singleRF, customTag: "KEEP_ME" }));
+			JSON.stringify(k0) === '["id","cmd","running","code","elapsedMs","bytes"]' &&
+			JSON.stringify(k1) === '["id","cmd","running","code","elapsedMs","bytes","tail"]' &&
+			!("tail" in jobs[0]) && jobs[0].tail === undefined &&
+			("tail" in jobs[1]) && jobs[1].tail === "ok\n" &&
+			!k0.includes("toJSON") && !k1.includes("toJSON") && !krf.includes("toJSON") &&
+			JSON.stringify(krf) === '["found","file","symbol","startLine","endLine","text"]' &&
+			s0.customTag === "KEEP_ME" && s0.id === 7 && !("tail" in s0) &&
+			s1.customTag === "KEEP_ME" && s1.tail === "ok\n" &&
+			srf.customTag === "KEEP_ME" && srf.symbol === "Foo"
+		`)
+		if err != nil {
+			t.Fatalf("JS spread/keys check failed: %v", err)
+		}
+		if !okVal.ToBoolean() {
+			t.Fatalf("lazyJobSummary/lazyReadFnResult keys/spread assertions failed")
+		}
+
+		// Mutations (Set + Delete) succeed and normalizeExportedResult exports mutated objects as maps.
+		mutJobVal, err := vm.RunString(`
+			const j0 = jobs[0];
+			j0.customTag = "ADDED";
+			j0.cmd = "updated";
+			delete j0.bytes;
+			j0.tail = "manual";
+			const keysAfter = Object.keys(j0);
+			if (JSON.stringify(keysAfter) !== '["id","cmd","running","code","elapsedMs","customTag","tail"]') {
+				throw new Error("unexpected mutated job keys: " + JSON.stringify(keysAfter));
+			}
+			const j1 = jobs[1];
+			delete j1.tail;
+			if ("tail" in j1 || j1.tail !== undefined || Object.keys(j1).includes("tail")) {
+				throw new Error("expected deleted tail to be absent");
+			}
+			j0;
+		`)
+		if err != nil {
+			t.Fatalf("JS job mutation failed: %v", err)
+		}
+		mutJobOut := normalizeExportedResult(mutJobVal.Export(), 0)
+		jm, ok := mutJobOut.(map[string]any)
+		if !ok {
+			t.Fatalf("expected mutated JobSummary to export as map[string]any, got %T (%#v)", mutJobOut, mutJobOut)
+		}
+		if jm["customTag"] != "ADDED" || jm["cmd"] != "updated" || jm["tail"] != "manual" {
+			t.Fatalf("unexpected mutated job map values: %#v", jm)
+		}
+		if _, exists := jm["bytes"]; exists {
+			t.Fatalf("expected deleted bytes key to be absent from exported map: %#v", jm)
+		}
+
+		mutRFVal, err := vm.RunString(`
+			singleRF.customTag = "RF_ADDED";
+			delete singleRF.text;
+			singleRF;
+		`)
+		if err != nil {
+			t.Fatalf("JS readFn mutation failed: %v", err)
+		}
+		mutRFOut := normalizeExportedResult(mutRFVal.Export(), 0)
+		rfm, ok := mutRFOut.(map[string]any)
+		if !ok {
+			t.Fatalf("expected mutated readFnResult to export as map[string]any, got %T (%#v)", mutRFOut, mutRFOut)
+		}
+		if rfm["customTag"] != "RF_ADDED" || rfm["symbol"] != "Foo" {
+			t.Fatalf("unexpected mutated readFn map values: %#v", rfm)
+		}
+		if _, exists := rfm["text"]; exists {
+			t.Fatalf("expected deleted text key to be absent from exported map: %#v", rfm)
 		}
 	})
 }
