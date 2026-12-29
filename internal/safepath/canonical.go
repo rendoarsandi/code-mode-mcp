@@ -483,6 +483,24 @@ func ResolveCanonicalPathWithinRoot(realRoot, target string) (string, error) {
 	return ResolveCanonicalPathWithinRootWithCache(realRoot, target, nil)
 }
 
+// cleanAbsPath validates that p is a non-empty absolute path and returns its
+// cleaned form. On POSIX platforms, inputs already satisfying IsCleanAbsPath
+// take a zero-allocation fast path; across all platforms, other inputs are
+// cleaned with filepath.Clean and verified with filepath.IsAbs.
+func cleanAbsPath(p string) (string, bool) {
+	if p == "" {
+		return "", false
+	}
+	if IsCleanAbsPath(p) {
+		return p, true
+	}
+	cleaned := filepath.Clean(p)
+	if !filepath.IsAbs(cleaned) {
+		return "", false
+	}
+	return cleaned, true
+}
+
 // ResolveCanonicalPathWithinRootWithCache resolves target to its canonical path
 // using cache to skip repeated root-to-parent symlink traversals for verified
 // existing directories inside realRoot, while strictly confining all filesystem
@@ -490,28 +508,7 @@ func ResolveCanonicalPathWithinRoot(realRoot, target string) (string, error) {
 // leaves realRoot, it returns ErrPathEscapesRoot without probing paths outside
 // realRoot.
 func ResolveCanonicalPathWithinRootWithCache(realRoot, target string, cache *CanonicalDirCache) (string, error) {
-	if realRoot == "" {
-		return "", ErrPathEscapesRoot
-	}
-	cleanRoot := realRoot
-	if !IsCleanAbsPath(cleanRoot) {
-		cleanRoot = filepath.Clean(realRoot)
-		if !filepath.IsAbs(cleanRoot) {
-			return "", ErrPathEscapesRoot
-		}
-	}
-	cleanTarget := target
-	if !IsCleanAbsPath(cleanTarget) {
-		cleanTarget = filepath.Clean(target)
-		if !filepath.IsAbs(cleanTarget) {
-			return "", ErrPathEscapesRoot
-		}
-	}
-	relTarget, ok := relWithinCleanRoot(cleanRoot, cleanTarget)
-	if !ok {
-		return "", ErrPathEscapesRoot
-	}
-	resolved, _, err := resolveCleanCanonicalPathWithinRootWithCache(cleanRoot, target, cleanTarget, relTarget, cache)
+	resolved, _, err := ResolveCleanPathWithinRootWithCache(realRoot, target, cache)
 	return resolved, err
 }
 
@@ -519,27 +516,20 @@ func ResolveCanonicalPathWithinRootWithCache(realRoot, target string, cache *Can
 // target path within an already-clean canonical root, returning both the
 // canonical absolute path and its root-relative path.
 //
-// On POSIX platforms, fast-path callers pass inputs satisfying IsCleanAbsPath;
-// any uncleaned input (e.g. containing ".." or "//") is cleaned and verified
-// before containment checks so the exported API always fails closed.
+// Across all platforms, inputs are unconditionally cleaned and verified for
+// absoluteness before containment checks so the exported API always fails
+// closed. On POSIX platforms, callers passing inputs satisfying IsCleanAbsPath
+// avoid extra cleaning allocations.
 func ResolveCleanPathWithinRootWithCache(cleanRoot, cleanTarget string, cache *CanonicalDirCache) (string, string, error) {
-	if cleanRoot == "" || cleanTarget == "" {
+	origTarget := cleanTarget
+	var ok bool
+	cleanRoot, ok = cleanAbsPath(cleanRoot)
+	if !ok {
 		return "", "", ErrPathEscapesRoot
 	}
-	origTarget := cleanTarget
-	if filepath.Separator == '/' {
-		if !IsCleanAbsPath(cleanRoot) {
-			cleanRoot = filepath.Clean(cleanRoot)
-			if !IsCleanAbsPath(cleanRoot) {
-				return "", "", ErrPathEscapesRoot
-			}
-		}
-		if !IsCleanAbsPath(cleanTarget) {
-			cleanTarget = filepath.Clean(cleanTarget)
-			if !IsCleanAbsPath(cleanTarget) {
-				return "", "", ErrPathEscapesRoot
-			}
-		}
+	cleanTarget, ok = cleanAbsPath(cleanTarget)
+	if !ok {
+		return "", "", ErrPathEscapesRoot
 	}
 	relTarget, ok := relWithinCleanRoot(cleanRoot, cleanTarget)
 	if !ok {
