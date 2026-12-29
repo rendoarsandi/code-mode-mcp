@@ -8,6 +8,8 @@ import (
 	"sync"
 	"syscall"
 	"unsafe"
+
+	"code-mode-mcp/internal/safepath"
 )
 
 const (
@@ -37,12 +39,7 @@ func releaseWalkDirBuf(bufPtr *[]byte) {
 }
 
 func openWalkDirWithEINTR(dirPath string) (int, error) {
-	for {
-		fd, err := syscall.Open(dirPath, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-		if err != syscall.EINTR {
-			return fd, err
-		}
-	}
+	return safepath.OpenDirNoFollowRaw(dirPath)
 }
 
 func readWalkDirentWithEINTR(fd int, buf []byte) (int, error) {
