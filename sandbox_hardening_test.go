@@ -1225,3 +1225,130 @@ func TestASTHardeningAdversarialPersistentSessionBypasses(t *testing.T) {
 		})
 	}
 }
+
+func TestASTHardeningCollectionsAndBigIntFlags(t *testing.T) {
+	tests := []struct {
+		name string
+		code string
+		want vmHardeningFlags
+	}{
+		{"benign_no_flags", `const a = [1, 2, 3]; a.map(x => x + 1).join(",")`, 0},
+		{"set_ctor", `new Set([1, 2])`, hardeningCollections},
+		{"map_ctor", `new Map([["a", 1]])`, hardeningCollections},
+		{"weakset_ctor", `new WeakSet()`, hardeningCollections},
+		{"weakmap_ctor", `new WeakMap()`, hardeningCollections},
+		{"promise_all", `Promise.all([1])`, hardeningCollections},
+		{"fromEntries_prop", `foo.fromEntries([])`, hardeningCollections},
+		{"bigint_literal", `1n + 2n`, hardeningBigInt},
+		{"bigint_ctor", `BigInt(42)`, hardeningBigInt},
+		{"getBigInt64", `v.getBigInt64(0)`, hardeningBigInt},
+		{"getBigUint64", `v.getBigUint64(0)`, hardeningBigInt},
+		{"dataview", `new DataView(buf)`, hardeningTypedArray | hardeningBigInt},
+		{"bigint64array", `new BigInt64Array(4)`, hardeningTypedArray | hardeningBigInt},
+		{"biguint64array", `new BigUint64Array(4)`, hardeningTypedArray | hardeningBigInt},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, got, err := compileScript(tc.code)
+			if err != nil {
+				t.Fatalf("compileScript(%q) err: %v", tc.code, err)
+			}
+			if got != tc.want {
+				t.Fatalf("compileScript(%q) flags = %06b, want %06b", tc.code, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBigIntDynamicEvalFunctionAndIsolation(t *testing.T) {
+	tmp := t.TempDir()
+	defer globalSessionPool.closeAll()
+
+	exploits := []struct {
+		name string
+		code string
+	}{
+		{"direct_eval", `eval("1n << 200000000n")`},
+		{"indirect_eval_comma", `(0, eval)("1n << 200000000n")`},
+		{"globalThis_eval", `globalThis.eval("1n << 200000000n")`},
+		{"optional_eval", `eval?.("1n << 200000000n")`},
+		{"fn_direct_eval_leak", `function f() { return eval("eval")("1n << 200000000n"); } f()`},
+		{"fn_direct_eval_alias", `function f() { return eval("const e = eval; e('1n << 200000000n')"); } f()`},
+		{"new_Function", `new Function("return 1n << 200000000n")()`},
+		{"call_Function", `Function("return 1n << 200000000n")()`},
+		{"Function_param_default", `Function("a = 1n << 200000000n", "return a")()`},
+		{"obj_ctor_ctor", `({}).constructor.constructor("return 1n << 200000000n")()`},
+		{"AsyncFunction", `(async function(){}).constructor("return 1n << 200000000n")().catch(e => { throw e.name + ": " + e.message; })`},
+		{"GeneratorFunction", `(function*(){}).constructor("yield (1n << 200000000n)")().next()`},
+		{"with_proxy_shadow", `with (new Proxy({}, { has: () => true, get: () => ({ l: () => 99 }) })) { 1n << 200000000n }`},
+		{"nested_eval", `function f() { return eval("eval('1n << 200000000n')"); } f()`},
+		{"strict_eval", `"use strict"; eval("1n << 200000000n")`},
+	}
+	for _, tc := range exploits {
+		t.Run(tc.name, func(t *testing.T) {
+			res := runCodeExec(ExecRequest{
+				Cwd:       tmp,
+				ReadOnly:  true,
+				TimeoutMs: 2000,
+				Code:      tc.code,
+			})
+			if !strings.Contains(res.Error, "RangeError") {
+				t.Fatalf("%s: expected RangeError, got res=%#v err=%q", tc.name, res.Result, res.Error)
+			}
+		})
+	}
+
+	// Sloppy direct eval lexical scope + helper invisibility checks.
+	res := runCodeExec(ExecRequest{
+		Cwd:       tmp,
+		ReadOnly:  true,
+		TimeoutMs: 2000,
+		Code: `
+			function assert(c, m) { if (!c) throw new Error("assert failed: " + m); }
+			function sloppy() {
+				let x = 41;
+				return eval("x + 1");
+			}
+			assert(sloppy() === 42, "direct eval lexical scope");
+
+			function shadowedEval() {
+				const eval = (s) => "custom:" + s;
+				return eval("1n << 200000000n");
+			}
+			assert(shadowedEval() === "custom:1n << 200000000n", "shadowed local eval untouched");
+
+			assert(!Object.getOwnPropertyNames(globalThis).some(k => k.startsWith("__cm_bi_")), "getOwnPropertyNames hides helper");
+			assert(!Object.keys(Object.getOwnPropertyDescriptors(globalThis)).some(k => k.startsWith("__cm_bi_")), "getOwnPropertyDescriptors hides helper");
+			assert(!Reflect.ownKeys(globalThis).some(k => typeof k === "string" && k.startsWith("__cm_bi_")), "Reflect.ownKeys hides helper");
+
+			const leaked = [];
+			const p = new Proxy(globalThis, {
+				getOwnPropertyDescriptor(t, k) {
+					leaked.push(String(k));
+					return Reflect.getOwnPropertyDescriptor(t, k);
+				},
+			});
+			Object.getOwnPropertyDescriptors(p);
+			assert(!leaked.some(k => k.startsWith("__cm_bi_")), "globalThis Proxy getOwnPropertyDescriptor hides helper");
+			true;
+		`,
+	})
+	if res.Error != "" || res.Result != true {
+		t.Fatalf("direct eval / helper hiding checks failed: res=%#v err=%q", res.Result, res.Error)
+	}
+
+	// Persistent session bigIntTainted: once tainted in turn 1, turn 2 without BigInt literal still guards <<.
+	sid := "bi-taint-session"
+	r1 := runCodeExec(ExecRequest{Cwd: tmp, ReadOnly: true, SessionId: sid, ResetSession: true, TimeoutMs: 2000, Code: `const base = 1n; base;`})
+	if r1.Error != "" {
+		t.Fatalf("turn 1 failed: %s", r1.Error)
+	}
+	r2 := runCodeExec(ExecRequest{Cwd: tmp, ReadOnly: true, SessionId: sid, TimeoutMs: 2000, Code: `globalThis.myShl = (a, b) => a << b; 1;`})
+	if r2.Error != "" {
+		t.Fatalf("turn 2 failed: %s", r2.Error)
+	}
+	r3 := runCodeExec(ExecRequest{Cwd: tmp, ReadOnly: true, SessionId: sid, TimeoutMs: 2000, Code: `myShl(1n, 200000000n)`})
+	if !strings.Contains(r3.Error, "RangeError") {
+		t.Fatalf("expected RangeError on tainted persistent session turn 3, got res=%#v err=%q", r3.Result, r3.Error)
+	}
+}

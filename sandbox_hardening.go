@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"math/big"
 
 	"github.com/dop251/goja"
 	"github.com/dop251/goja/ast"
@@ -13,12 +14,14 @@ import (
 type vmHardeningFlags uint8
 
 const (
-	hardeningJSON       vmHardeningFlags = 1 << iota // JSON.stringify allocation cap
-	hardeningTypedArray                              // ArrayBuffer, TypedArray ctors, %TypedArray%.from/join
-	hardeningRegExp                                  // RegExp ReDoS timeout & prototype-tampering guard
-	hardeningReflect                                 // Eagerly capture Reflect.has and RangeError before script runs
+	hardeningJSON        vmHardeningFlags = 1 << iota // JSON.stringify allocation cap
+	hardeningTypedArray                               // ArrayBuffer, TypedArray ctors, %TypedArray%.from/join/iterators
+	hardeningRegExp                                   // RegExp ReDoS timeout & prototype-tampering guard
+	hardeningReflect                                  // Eagerly capture Reflect.has and RangeError before script runs
+	hardeningCollections                              // Set, Map, WeakSet, WeakMap, Promise combinators, Object.fromEntries
+	hardeningBigInt                                   // BigInt builtin caps, AST op guards, eval/Function rewriting
 
-	hardeningAll = hardeningJSON | hardeningTypedArray | hardeningRegExp | hardeningReflect
+	hardeningAll = hardeningJSON | hardeningTypedArray | hardeningRegExp | hardeningReflect | hardeningCollections | hardeningBigInt
 )
 
 // ensureHardening idempotently installs the requested optional hardening groups
@@ -58,6 +61,15 @@ func ensureHardening(vm *goja.Runtime, budget *vmRegExpBudget, flags vmHardening
 		}
 		budget.regExpDone = true
 	}
+	if flags&hardeningCollections != 0 && !budget.collectionsDone {
+		installCollectionAllocLimits(vm, maxBytes, budget)
+		budget.collectionsDone = true
+	}
+	if flags&hardeningBigInt != 0 && !budget.bigIntDone {
+		installBigIntAllocLimits(vm, maxBytes, budget)
+		budget.bigIntDone = true
+		budget.bigIntTainted = true
+	}
 }
 
 // classifyHardeningName maps an identifier or property name to the hardening
@@ -85,14 +97,21 @@ func classifyHardeningName(name string) vmHardeningFlags {
 	// can implicitly construct a RegExp from a string pattern).
 	case "RegExp", "match", "matchAll", "search":
 		return hardeningRegExp
+	// Native iterable consumers.
+	case "Set", "Map", "WeakSet", "WeakMap", "Promise", "fromEntries":
+		return hardeningCollections
+	// BigInt constructors/methods and DataView BigInt accessors.
+	case "BigInt", "getBigInt64", "getBigUint64":
+		return hardeningBigInt
 	// ArrayBuffer and all 11 standard TypedArray constructors.
-	case "ArrayBuffer", "SharedArrayBuffer", "DataView", "TypedArray",
+	case "ArrayBuffer", "SharedArrayBuffer", "TypedArray",
 		"Int8Array", "Uint8Array", "Uint8ClampedArray",
 		"Int16Array", "Uint16Array",
 		"Int32Array", "Uint32Array",
-		"Float32Array", "Float64Array",
-		"BigInt64Array", "BigUint64Array":
+		"Float32Array", "Float64Array":
 		return hardeningTypedArray
+	case "DataView", "BigInt64Array", "BigUint64Array":
+		return hardeningTypedArray | hardeningBigInt
 	default:
 		return 0
 	}
@@ -472,7 +491,11 @@ func (s *astHardeningScanner) scanExpr(expr ast.Expression) {
 		if n.Property != nil {
 			s.scanName(n.Property.Name.String())
 		}
-	case *ast.BooleanLiteral, *ast.NullLiteral, *ast.NumberLiteral, *ast.StringLiteral,
+	case *ast.NumberLiteral:
+		if _, isBI := n.Value.(*big.Int); isBI {
+			s.add(hardeningBigInt)
+		}
+	case *ast.BooleanLiteral, *ast.NullLiteral, *ast.StringLiteral,
 		*ast.ThisExpression, *ast.SuperExpression, *ast.PrivateIdentifier:
 		// Primitive/keyword literals with no child expressions.
 	case *ast.BadExpression:

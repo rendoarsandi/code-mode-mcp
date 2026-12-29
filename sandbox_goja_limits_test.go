@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"context"
 	"math"
+	"math/big"
 	"strings"
 	"testing"
 	"time"
@@ -1961,6 +1962,390 @@ func TestGojaLimits_StringCaseLookaheadCapAndLoneSurrogateFastPath(t *testing.T)
 		got, werr := vm.RunString(expr)
 		if rerr != nil || werr != nil || want.ToInteger() != got.ToInteger() {
 			t.Fatalf("%s mismatch: got=%v (%v), raw=%v (%v)", expr, got, werr, want, rerr)
+		}
+	}
+}
+
+func TestGojaLimits_StringRaw(t *testing.T) {
+	vm := goja.New()
+	budget := newVMRegExpBudget()
+	budget.maxAllocBytes = 1024
+	installBaselineAllocLimits(vm, 1024, budget)
+
+	val, err := vm.RunString(`(function() {
+		function assert(c, m) { if (!c) throw new Error("assert failed: " + m); }
+		function assertThrows(fn, typ, m) {
+			let ok = false;
+			try { fn(); } catch (e) { ok = e instanceof typ; }
+			if (!ok) throw new Error("expected " + typ.name + ": " + m);
+		}
+		assert(String.raw` + "`a\\nb${1+2}c\\td`" + ` === "a\\nb3c\\td", "tagged template");
+		assert(String.raw({ raw: ["a", "b", "c"] }, "X") === "aXbc", "fewer subs");
+		assert(String.raw({ raw: ["a", "b"] }, "X", "Y") === "aXb", "extra subs");
+		assert(String.raw({ raw: [] }) === "", "empty");
+		assert(String.raw({ raw: { length: 0 } }) === "", "zero length");
+		assert(String.raw({ raw: { length: 2, 0: "hi" } }) === "hiundefined", "sparse");
+		assert(String.raw({ raw: ["a", "b"] }, null) === "anullb", "null sub");
+		assertThrows(() => String.raw(null), TypeError, "null template");
+		assertThrows(() => String.raw(undefined), TypeError, "undefined template");
+		assertThrows(() => String.raw({}), TypeError, "missing raw");
+		assertThrows(() => String.raw({ raw: null }), TypeError, "null raw");
+		assertThrows(() => String.raw({ raw: [Symbol("x")] }), TypeError, "symbol segment");
+		assertThrows(() => String.raw({ raw: { length: 50000000 } }), RangeError, "absurd length");
+		assertThrows(() => String.raw({ raw: ["a", "b"] }, "x".repeat(1024)), RangeError, "byte cap");
+		return true;
+	})()`)
+	if err != nil || !val.ToBoolean() {
+		t.Fatalf("String.raw semantics/cap checks failed: val=%v err=%v", val, err)
+	}
+
+	// Verify deadline check interrupts raw iteration promptly.
+	ctx, cancel := context.WithCancel(context.Background())
+	budget.set(ctx, "execution timeout exceeded")
+	cancel()
+	budget.expired.Store(true)
+	defer budget.clear()
+	_, err = vm.RunString(`String.raw({ raw: { length: 5, 0: "", 1: "", 2: "", 3: "", 4: "" } })`)
+	if err == nil || !strings.Contains(err.Error(), "execution timeout exceeded") {
+		t.Fatalf("expected timeout interrupt from String.raw, got: %v", err)
+	}
+}
+
+func TestGojaLimits_ArrayFindFamily(t *testing.T) {
+	vm := goja.New()
+	budget := newVMRegExpBudget()
+	budget.maxAllocBytes = 1024
+	installBaselineAllocLimits(vm, 1024, budget)
+
+	val, err := vm.RunString(`(function() {
+		function assert(c, m) { if (!c) throw new Error("assert failed: " + m); }
+		function assertThrows(fn, typ, m) {
+			let ok = false;
+			try { fn(); } catch (e) { ok = e instanceof typ; }
+			if (!ok) throw new Error("expected " + typ.name + ": " + m);
+		}
+		const seenF = [];
+		const sparse = [, 10, , 20];
+		assert(sparse.find((v, i) => { seenF.push([i, v]); return false; }) === undefined, "find miss");
+		assert(seenF.length === 4 && seenF[0][0] === 0 && seenF[0][1] === undefined && seenF[2][1] === undefined, "find visits holes");
+		assert(sparse.findIndex(v => v === undefined) === 0, "findIndex hole");
+		assert(sparse.findIndex(v => v === 999) === -1, "findIndex miss");
+
+		const seenL = [];
+		assert(sparse.findLast((v, i) => { seenL.push([i, v]); return false; }) === undefined, "findLast miss");
+		assert(seenL.length === 4 && seenL[0][0] === 3 && seenL[1][0] === 2 && seenL[1][1] === undefined, "findLast visits holes");
+		assert(sparse.findLastIndex(v => v === undefined) === 2, "findLastIndex hole");
+		assert(sparse.findLastIndex(v => v === 999) === -1, "findLastIndex miss");
+
+		const ctx = { target: 20 };
+		assert(sparse.find(function(v) { return v === this.target; }, ctx) === 20, "find thisArg");
+		assert(sparse.findLastIndex(function(v) { return v === this.target; }, ctx) === 3, "findLastIndex thisArg");
+
+		for (const m of ["find", "findIndex", "findLast", "findLastIndex"]) {
+			assertThrows(() => Array.prototype[m].call(null, () => true), TypeError, m + " null this");
+			assertThrows(() => [1][m](123), TypeError, m + " non-callable");
+			assertThrows(() => Array.prototype[m].call({ length: 50000000 }, () => false), RangeError, m + " huge len");
+		}
+		return true;
+	})()`)
+	if err != nil || !val.ToBoolean() {
+		t.Fatalf("Array.prototype.find* checks failed: val=%v err=%v", val, err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	budget.set(ctx, "execution timeout exceeded")
+	cancel()
+	budget.expired.Store(true)
+	defer budget.clear()
+	for _, m := range []string{"find", "findIndex", "findLast", "findLastIndex"} {
+		_, err = vm.RunString(`[1, 2, 3].` + m + `(() => false)`)
+		if err == nil || !strings.Contains(err.Error(), "execution timeout exceeded") {
+			t.Fatalf("expected timeout interrupt from %s, got: %v", m, err)
+		}
+	}
+}
+
+func TestGojaLimits_IteratorsAndIterableConsumers(t *testing.T) {
+	tmp := t.TempDir()
+	defer globalSessionPool.closeAll()
+
+	// Semantics & identity checks via full runCodeExec path.
+	res := runCodeExec(ExecRequest{
+		Cwd:       tmp,
+		ReadOnly:  true,
+		TimeoutMs: 2000,
+		Code: `
+			function assert(c, m) { if (!c) throw new Error("assert failed: " + m); }
+			function assertThrows(fn, typ, m) {
+				let ok = false;
+				try { fn(); } catch (e) { ok = e instanceof typ; }
+				if (!ok) throw new Error("expected " + typ.name + ": " + m);
+			}
+
+			// Array iterator identity & prototypes.
+			assert(Array.prototype[Symbol.iterator] === Array.prototype.values, "Array sym.iter === values");
+			const av = [10, 20].values();
+			const ak = [10, 20].keys();
+			const ae = [10, 20].entries();
+			assert(Object.getPrototypeOf(av) === Object.getPrototypeOf(ak), "array iter proto values/keys");
+			assert(Object.getPrototypeOf(av) === Object.getPrototypeOf(ae), "array iter proto values/entries");
+			assert(av[Symbol.iterator]() === av, "array iter self-iterable");
+			assertThrows(() => Object.getPrototypeOf([].values()).next.call(av), TypeError, "proto.next bypass rejected");
+			assert(av.next().value === 10 && av.next().value === 20 && av.next().done === true, "array values seq");
+			assert([...ak].join(",") === "0,1", "array keys spread");
+			assert(JSON.stringify([...ae]) === '[[0,10],[1,20]]', "array entries spread");
+
+			// String & TypedArray iterator identity & prototypes.
+			const s1 = "ab"[Symbol.iterator]();
+			const s2 = "cd"[Symbol.iterator]();
+			assert(Object.getPrototypeOf(s1) === Object.getPrototypeOf(s2), "string iter proto");
+			assert(s1[Symbol.iterator]() === s1, "string iter self-iterable");
+			assert([...s1].join(",") === "a,b", "string iter spread");
+
+			const u = new Uint8Array([3, 4]);
+			assert(u[Symbol.iterator] === u.values, "TA sym.iter === values");
+			assert(Object.getPrototypeOf(u.values()) === Object.getPrototypeOf([].values()), "TA iter proto === array iter proto");
+			assert([...u.entries()].length === 2, "TA entries spread");
+
+			// Set/Map/WeakSet/WeakMap normal semantics, instanceof, constructor, subclassing, custom adder.
+			const s = new Set([1, 2, 2, 3]);
+			assert(s instanceof Set && s.size === 3 && Set.prototype.constructor === Set, "Set normal");
+			class MySet extends Set {
+				add(v) { return super.add(v * 10); }
+			}
+			const ms = new MySet([1, 2]);
+			assert(ms instanceof MySet && ms instanceof Set && ms.has(10) && ms.has(20), "MySet subclass");
+
+			const m = new Map([["a", 1], ["b", 2]]);
+			assert(m instanceof Map && m.get("b") === 2 && Map.prototype.constructor === Map, "Map normal");
+			class MyMap extends Map {
+				set(k, v) { return super.set(k, v + 1); }
+			}
+			const mm = new MyMap([["k", 5]]);
+			assert(mm instanceof MyMap && mm instanceof Map && mm.get("k") === 6, "MyMap subclass");
+
+			const keyObj = {};
+			const ws = new WeakSet([keyObj]);
+			assert(ws instanceof WeakSet && ws.has(keyObj) && WeakSet.prototype.constructor === WeakSet, "WeakSet normal");
+			const wm = new WeakMap([[keyObj, 7]]);
+			assert(wm instanceof WeakMap && wm.get(keyObj) === 7 && WeakMap.prototype.constructor === WeakMap, "WeakMap normal");
+
+			assert(JSON.stringify(Object.fromEntries([["x", 1], ["y", 2]])) === '{"x":1,"y":2}', "Object.fromEntries array");
+			assert(JSON.stringify(Object.fromEntries(new Map([["z", 9]]))) === '{"z":9}', "Object.fromEntries Map");
+			assertThrows(() => Set([1]), TypeError, "Set requires new");
+			assertThrows(() => Map([["a", 1]]), TypeError, "Map requires new");
+			true;
+		`,
+	})
+	if res.Error != "" || res.Result != true {
+		t.Fatalf("iterator/consumer checks failed: res=%#v err=%q", res.Result, res.Error)
+	}
+
+	// Infinite-iterable consumer rejections & Promise combinator rejection semantics under 1 KiB cap (instant).
+	vmInf, bInf := newAllocLimitedVM(t, 1024)
+	_ = bInf
+	infVal, err := vmInf.RunString(`(function() {
+		function assertThrows(fn, typ, m) {
+			let ok = false;
+			try { fn(); } catch (e) { ok = e instanceof typ; }
+			if (!ok) throw new Error("expected " + typ.name + ": " + m);
+		}
+		const inf = { [Symbol.iterator]() { return { next() { return { done: false, value: 1 }; } }; } };
+		assertThrows(() => new Set(inf), RangeError, "Set inf");
+		assertThrows(() => new Map({ [Symbol.iterator]() { return { next() { return { done: false, value: ["a", 1] }; } }; } }), RangeError, "Map inf");
+		assertThrows(() => new WeakSet({ [Symbol.iterator]() { return { next() { return { done: false, value: {} }; } }; } }), RangeError, "WeakSet inf");
+		assertThrows(() => new WeakMap({ [Symbol.iterator]() { return { next() { return { done: false, value: [{}, 1] }; } }; } }), RangeError, "WeakMap inf");
+		assertThrows(() => Object.fromEntries({ [Symbol.iterator]() { return { next() { return { done: false, value: ["a", 1] }; } }; } }), RangeError, "fromEntries inf");
+
+		let allErr = null, settledErr = null, raceErr = null, anyErr = null;
+		Promise.all(inf).catch(e => { allErr = e; });
+		Promise.allSettled(inf).catch(e => { settledErr = e; });
+		Promise.race(inf).catch(e => { raceErr = e; });
+		Promise.any(inf).catch(e => { anyErr = e; });
+		return { check: () => allErr instanceof RangeError && settledErr instanceof RangeError && raceErr instanceof RangeError && anyErr instanceof RangeError };
+	})()`)
+	if err != nil {
+		t.Fatalf("infinite iterable consumer checks failed: %v", err)
+	}
+	checkFn, ok := goja.AssertFunction(infVal.ToObject(vmInf).Get("check"))
+	if !ok {
+		t.Fatalf("missing check function")
+	}
+	okVal, err := checkFn(goja.Undefined())
+	if err != nil || !okVal.ToBoolean() {
+		t.Fatalf("Promise combinators did not reject with RangeError: ok=%v err=%v", okVal, err)
+	}
+
+	// Verify infinite iterable via Promise.all under default 16 MiB cap aborts promptly on timeoutMs.
+	tRes := runCodeExec(ExecRequest{
+		Cwd:       tmp,
+		ReadOnly:  true,
+		TimeoutMs: 120,
+		Code: `
+			const inf = { [Symbol.iterator]() { return { next() { return { done: false, value: 1 }; } }; } };
+			Promise.all(inf).catch(() => "swallowed");
+		`,
+	})
+	if !strings.Contains(tRes.Error, "timeout") {
+		t.Fatalf("expected timeout error from Promise.all(inf), got res=%#v err=%q", tRes.Result, tRes.Error)
+	}
+
+	// Verify timeout InterruptError is NOT swallowed into Promise rejection by Promise.all.
+	vm := goja.New()
+	budget := newVMRegExpBudget()
+	budget.maxAllocBytes = defaultMaxJSAllocBytes
+	installBaselineAllocLimits(vm, defaultMaxJSAllocBytes, budget)
+	installCollectionAllocLimits(vm, defaultMaxJSAllocBytes, budget)
+	ctx, cancel := context.WithCancel(context.Background())
+	budget.set(ctx, "execution timeout exceeded")
+	cancel()
+	budget.expired.Store(true)
+	defer budget.clear()
+	_, err = vm.RunString(`Promise.all([1, 2, 3]).catch(() => "swallowed")`)
+	if err == nil || !strings.Contains(err.Error(), "execution timeout exceeded") {
+		t.Fatalf("expected uncatchable timeout interrupt from Promise.all, got: %v", err)
+	}
+
+	// Verify direct spread/for-of on huge array hits RangeError or timeout under small maxBytes.
+	vm2 := goja.New()
+	b2 := newVMRegExpBudget()
+	b2.maxAllocBytes = 1024
+	installBaselineAllocLimits(vm2, 1024, b2)
+	_, err = vm2.RunString(`[...new Array(500)]`)
+	if err == nil || !strings.Contains(err.Error(), "RangeError") {
+		t.Fatalf("expected RangeError spreading oversized array, got: %v", err)
+	}
+	_, err = vm2.RunString(`[..."a".repeat(500)]`)
+	if err == nil || !strings.Contains(err.Error(), "RangeError") {
+		t.Fatalf("expected RangeError spreading oversized string, got: %v", err)
+	}
+}
+
+func TestGojaLimits_BigIntGuards(t *testing.T) {
+	tmp := t.TempDir()
+	defer globalSessionPool.closeAll()
+
+	exploits := []struct {
+		name string
+		code string
+	}{
+		{"shl_huge", `1n << 200000000n`},
+		{"sar_negative_huge", `1n >> -200000000n`},
+		{"neg_shl_huge", `(-1n) << 200000000n`},
+		{"neg_sar_negative_huge", `(-1n) >> -200000000n`},
+		{"exp_huge", `2n ** 200000000n`},
+		{"exp_base3_over_cap", `3n ** 50000n`},
+		{"mul_over_cap", `(1n << 40000n) * (1n << 40000n)`},
+		{"add_over_cap", `(1n << 65535n) + (1n << 65535n)`},
+		{"sub_over_cap", `(1n << 65535n) - (-(1n << 65535n))`},
+		{"shl_assign", `let x = 1n; x <<= 200000000n`},
+		{"shr_neg_assign", `let x = 1n; x >>= -200000000n`},
+		{"exp_assign", `let x = 2n; x **= 200000n`},
+		{"mul_assign", `let x = 1n << 40000n; x *= (1n << 40000n)`},
+		{"add_assign", `let x = 1n << 65535n; x += (1n << 65535n)`},
+		{"sub_assign", `let x = 1n << 65535n; x -= -(1n << 65535n)`},
+		{"bigint_str_dec", `BigInt("1".repeat(100000))`},
+		{"bigint_str_bin", `BigInt("0b" + "1".repeat(70000))`},
+		{"bigint_str_oct", `BigInt("0o" + "7".repeat(25000))`},
+		{"bigint_str_hex", `BigInt("0x" + "f".repeat(20000))`},
+		{"asUintN_neg_huge", `BigInt.asUintN(200000000, -1n)`},
+		{"asUintN_str_huge", `BigInt.asUintN(16, "1".repeat(100000))`},
+	}
+	for _, tc := range exploits {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
+			res := runCodeExec(ExecRequest{
+				Cwd:       tmp,
+				ReadOnly:  true,
+				TimeoutMs: 2000,
+				Code:      tc.code,
+			})
+			if !strings.Contains(res.Error, "RangeError") {
+				t.Fatalf("%s: expected RangeError, got res=%#v err=%q", tc.name, res.Result, res.Error)
+			}
+			if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+				t.Fatalf("%s: took too long (%v)", tc.name, elapsed)
+			}
+		})
+	}
+
+	// Normal semantics, parens, compound assignment evaluation order, and edge cases.
+	res := runCodeExec(ExecRequest{
+		Cwd:       tmp,
+		ReadOnly:  true,
+		TimeoutMs: 2000,
+		Code: `
+			function assert(c, m) { if (!c) throw new Error("assert failed: " + m); }
+			function assertThrows(fn, typ, m) {
+				let ok = false;
+				try { fn(); } catch (e) { ok = e instanceof typ; }
+				if (!ok) throw new Error("expected " + typ.name + ": " + m);
+			}
+			assert((1n << 4n) === 16n, "1n << 4n");
+			assert((16n >> 2n) === 4n, "16n >> 2n");
+			assert(((-9n) >> 3n) === -2n, "-9n >> 3n");
+			assert(((-9n) >> 4n) === -1n, "-9n >> 4n");
+			assert((0n << 1000000000n) === 0n, "0n << huge");
+			assert((1n << -1000000000n) === 0n, "1n << -huge");
+			assert(((-1n) >> 1000000000n) === -1n, "-1n >> huge");
+			assert(((-1n) ** 1000000000n) === 1n, "-1n ** even huge");
+			assert(((-1n) ** 1000000001n) === -1n, "-1n ** odd huge");
+			assert((0n ** 0n) === 1n, "0n ** 0n");
+			assert((((1n) + (2n)) * (3n)) === 9n, "parens mul add");
+			assert((1n << ((1n) + 2n)) === 8n, "parens nested shift");
+			assert(BigInt.asUintN(200000000, 1n) === 1n, "asUintN fast identity");
+			assert(BigInt.asIntN(200000000, 1n) === 1n, "asIntN pos identity");
+			assert(BigInt.asIntN(200000000, -1n) === -1n, "asIntN neg identity");
+			assert(BigInt.asIntN(8, 255n) === -1n, "asIntN wrap");
+			assert(BigInt.asUintN(8, -1n) === 255n, "asUintN wrap");
+			assert(BigInt("  -42  ") === -42n && BigInt("") === 0n && BigInt("000010") === 10n, "BigInt str");
+			assert(BigInt("0b1010") === 10n && BigInt("0o17") === 15n && BigInt("0xff") === 255n, "BigInt radices");
+			assert(BigInt(123).toString(16) === "7b", "BigInt toString");
+			assert(BigInt(42).toLocaleString() === "42", "BigInt toLocaleString");
+			assertThrows(() => new BigInt(1), TypeError, "new BigInt throws");
+			assertThrows(() => 1n + 1, TypeError, "mix BigInt and Number");
+
+			// Compound assignment single evaluation order: a[i++] <<= 1n
+			const arr = [3n, 5n];
+			let idxCalls = 0;
+			arr[idxCalls++] <<= 2n;
+			assert(idxCalls === 1 && arr[0] === 12n && arr[1] === 5n, "compound single eval");
+
+			let x = 1n;
+			x += (x = 10n, 2n);
+			assert(x === 3n, "identifier compound reads old x before rhs");
+
+			// Non-BigInt parity
+			assert("a" + "b" === "ab" && 1 + 2 === 3 && (1 << 2) === 4 && (2 ** 10) === 1024, "non-BigInt ops");
+			let vo = 0;
+			assert(({ valueOf() { vo++; return 5; } }) + 3 === 8 && vo === 1, "valueOf called once");
+			assert(typeof (new Date(0) + 1) === "string", "Date default hint string");
+			true;
+		`,
+	})
+	if res.Error != "" || res.Result != true {
+		t.Fatalf("BigInt normal semantics failed: res=%#v err=%q", res.Result, res.Error)
+	}
+
+	// Verify BigInt.prototype.toString/toLocaleString respect small maxBytes cap.
+	vm := goja.New()
+	b := newVMRegExpBudget()
+	b.maxAllocBytes = 64
+	installBigIntAllocLimits(vm, 64, b)
+	for _, expr := range []string{`(1n << 100n).toString(2)`, `(1n << 220n).toLocaleString()`} {
+		// Pass pre-computed big.Int via vm.Set since vm.RunString isn't AST-rewritten.
+		if strings.Contains(expr, "100n") {
+			_ = vm.Set("bigVal", new(big.Int).Lsh(big.NewInt(1), 100))
+			_, err := vm.RunString(`bigVal.toString(2)`)
+			if err == nil || !strings.Contains(err.Error(), "RangeError") {
+				t.Fatalf("expected RangeError for bigVal.toString(2), got: %v", err)
+			}
+		} else {
+			_ = vm.Set("bigVal2", new(big.Int).Lsh(big.NewInt(1), 220))
+			_, err := vm.RunString(`bigVal2.toLocaleString()`)
+			if err == nil || !strings.Contains(err.Error(), "RangeError") {
+				t.Fatalf("expected RangeError for bigVal2.toLocaleString(), got: %v", err)
+			}
 		}
 	}
 }

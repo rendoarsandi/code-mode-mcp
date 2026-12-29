@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"math"
 	"regexp"
 	"sort"
@@ -64,22 +66,43 @@ type vmRegExpBudget struct {
 	guard       *regExpGuard
 
 	// Demand-driven per-VM hardening state (owned exclusively by the VM goroutine).
-	maxAllocBytes  int64
-	baselineDone   bool
-	jsonDone       bool
+	maxAllocBytes        int64
+	baselineDone         bool
+	jsonDone             bool
 	typedArrayDone       bool
 	regExpDone           bool
 	reflectDone          bool
+	collectionsDone      bool
+	bigIntDone           bool
+	bigIntTainted        bool
+	bigIntHelperName     string
+	bigIntOps            *bigIntRuntimeOps
 	rangeErrorCtor       goja.Value
 	reflectHas           goja.Callable
 	reflectHasDone       bool
 	reflectConstruct     goja.Callable
 	reflectConstructDone bool
 	taMeta               *typedArrayRuntimeMeta
+	origArrayIterObj     *goja.Object
 	numProto             *goja.Object
 	origNumToLocale      goja.Value
 	bigIntProto          *goja.Object
 	origBigIntToLocale   goja.Value
+}
+
+func (b *vmRegExpBudget) ensureBigIntHelperName() string {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		panic("failed to generate BigInt guard helper name: " + err.Error())
+	}
+	name := "__cm_bi_" + hex.EncodeToString(raw[:])
+	if b != nil {
+		if b.bigIntHelperName != "" {
+			return b.bigIntHelperName
+		}
+		b.bigIntHelperName = name
+	}
+	return name
 }
 
 func newVMRegExpBudget() *vmRegExpBudget {

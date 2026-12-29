@@ -730,7 +730,7 @@ func serveOutputIDRequest(req ExecRequest, cfg execConfig, start time.Time) Exec
 	return res
 }
 
-func compileAndStageExec(sb *sandbox, vm *goja.Runtime, sess *vmSession, req ExecRequest, cfg execConfig, start time.Time) (*goja.Program, vmHardeningFlags, *ExecResult) {
+func compileAndStageExec(sb *sandbox, vm *goja.Runtime, sess *vmSession, budget *vmRegExpBudget, req ExecRequest, cfg execConfig, start time.Time) (*goja.Program, vmHardeningFlags, *ExecResult) {
 	var (
 		prog      *goja.Program
 		hardening vmHardeningFlags
@@ -738,7 +738,7 @@ func compileAndStageExec(sb *sandbox, vm *goja.Runtime, sess *vmSession, req Exe
 	if cfg.hasCode {
 		var lineOffset int
 		var compileErr error
-		prog, lineOffset, hardening, compileErr = compileScript(req.Code)
+		prog, lineOffset, hardening, compileErr = compileScriptWithBudget(req.Code, budget)
 		if compileErr != nil {
 			res := ExecResult{
 				DryRun:      sb.dryRun,
@@ -885,7 +885,7 @@ func runCodeExec(req ExecRequest) (res ExecResult) {
 	bindExecHostAPIs(vm, sess, holder, sb)
 	bindExecGlobals(vm, req, sess)
 
-	prog, neededHardening, earlyRes := compileAndStageExec(sb, vm, sess, req, cfg, start)
+	prog, neededHardening, earlyRes := compileAndStageExec(sb, vm, sess, budget, req, cfg, start)
 	if earlyRes != nil {
 		return *earlyRes
 	}

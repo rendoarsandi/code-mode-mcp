@@ -211,11 +211,13 @@ func installBaselineAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegE
 	getTAMeta := lazyTAMetaGetter(budget)
 	wrapStringProtoAllocBuiltins(vm, rangeErrorCtor, maxBytes, budget)
 	wrapStringStaticConstructors(vm, rangeErrorCtor, maxBytes, budget)
+	wrapStringProtoIterator(vm, rangeErrorCtor, maxBytes, budget)
 	wrapArrayProtoJoin(vm, rangeErrorCtor, maxBytes, budget)
 	captureToLocaleStringIntrinsics(vm, budget)
 	wrapArrayProtoToLocaleString(vm, rangeErrorCtor, maxBytes, budget)
-	wrapArrayFrom(vm, rangeErrorCtor, getTAMeta, maxBytes, budget)
 	wrapArrayProtoAllocBuiltins(vm, rangeErrorCtor, maxBytes, budget)
+	wrapArrayProtoIterators(vm, rangeErrorCtor, maxBytes, budget)
+	wrapArrayFrom(vm, rangeErrorCtor, getTAMeta, maxBytes, budget)
 	wrapGlobalURIEncodeBuiltins(vm, rangeErrorCtor, maxBytes, budget)
 	wrapFunctionProtoApply(vm, rangeErrorCtor, getTAMeta, maxBytes, budget)
 }
@@ -244,6 +246,7 @@ func installTypedArrayAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRe
 	}
 	wrapTypedArrayProtoJoin(vm, rangeErrorCtor, taMeta, maxBytes, budget)
 	wrapTypedArrayProtoToLocaleString(vm, rangeErrorCtor, taMeta, maxBytes, budget)
+	wrapTypedArrayProtoIterators(vm, rangeErrorCtor, taMeta, maxBytes, budget)
 	wrapArrayBufferCtor(vm, rangeErrorCtor, reflectConstruct, maxBytes)
 	wrapTypedArrayFrom(vm, rangeErrorCtor, taMeta, maxBytes, budget)
 	for _, spec := range standardTypedArrays {
@@ -277,6 +280,12 @@ func installBuiltinAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegEx
 	installJSONAllocLimits(vm, maxBytes, budget)
 	installTypedArrayAllocLimits(vm, maxBytes, budget)
 	installReflectAllocLimits(vm, maxBytes, budget)
+	installCollectionAllocLimits(vm, maxBytes, budget)
+	if budget.bigIntHelperName != "" || budget.bigIntDone {
+		installBigIntAllocLimits(vm, maxBytes, budget)
+	} else {
+		installBigIntBuiltinLimits(vm, maxBytes, budget)
+	}
 }
 
 func throwRangeError(vm *goja.Runtime, rangeErrorCtor goja.Value, msg string) {
@@ -3781,6 +3790,87 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 			return vm.NewArray(elems...)
 		}))
 	}
+
+	wrapArrayFind := func(name string, reverse, returnIndex bool) {
+		origFn, ok := goja.AssertFunction(arrProto.Get(name))
+		if !ok {
+			return
+		}
+		builtinName := "Array.prototype." + name
+		defineHardenedProp(arrProto, name, vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if isJSNullish(call.This) {
+				res, err := origFn(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			o := call.This.ToObject(vm)
+			l := toJSLength(o.Get("length"))
+			cb, ok := goja.AssertFunction(call.Argument(0))
+			if !ok {
+				panic(vm.NewTypeError("%s is not a function", safeJSValueDesc(call.Argument(0))))
+			}
+			thisArg := call.Argument(1)
+			if thisArg == nil {
+				thisArg = goja.Undefined()
+			}
+			if l > maxElems {
+				throwAllocRangeError(vm, rangeErrorCtor, builtinName, maxBytes)
+			}
+
+			// Per ES spec, find/findIndex/findLast/findLastIndex visit sparse holes as undefined.
+			if reverse {
+				for k := l - 1; k >= 0; k-- {
+					if (l-1-k)&4095 == 0 {
+						budget.checkDeadline(vm)
+					}
+					kVal := o.Get(intKey(k))
+					if kVal == nil {
+						kVal = goja.Undefined()
+					}
+					res, err := cb(thisArg, kVal, vm.ToValue(k), o)
+					if err != nil {
+						rethrowGojaErr(vm, err)
+					}
+					if res != nil && res.ToBoolean() {
+						if returnIndex {
+							return vm.ToValue(k)
+						}
+						return kVal
+					}
+				}
+			} else {
+				for k := int64(0); k < l; k++ {
+					if k&4095 == 0 {
+						budget.checkDeadline(vm)
+					}
+					kVal := o.Get(intKey(k))
+					if kVal == nil {
+						kVal = goja.Undefined()
+					}
+					res, err := cb(thisArg, kVal, vm.ToValue(k), o)
+					if err != nil {
+						rethrowGojaErr(vm, err)
+					}
+					if res != nil && res.ToBoolean() {
+						if returnIndex {
+							return vm.ToValue(k)
+						}
+						return kVal
+					}
+				}
+			}
+			if returnIndex {
+				return vm.ToValue(int64(-1))
+			}
+			return goja.Undefined()
+		}))
+	}
+	wrapArrayFind("find", false, false)
+	wrapArrayFind("findIndex", false, true)
+	wrapArrayFind("findLast", true, false)
+	wrapArrayFind("findLastIndex", true, true)
 }
 
 func sameValueZero(a, b goja.Value) bool {
@@ -5252,5 +5342,438 @@ func wrapStringStaticConstructors(vm *goja.Runtime, rangeErrorCtor goja.Value, m
 			}
 			return res
 		}))
+	}
+
+	if origRaw, ok := goja.AssertFunction(strCtor.Get("raw")); ok {
+		maxSegs := min(maxBytes, max(int64(1024), maxJSElems(maxBytes)))
+		defineHardenedProp(strCtor, "raw", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if len(call.Arguments) == 0 || isJSNullish(call.Arguments[0]) {
+				res, err := origRaw(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			cooked := call.Arguments[0].ToObject(vm)
+			rawVal := cooked.Get("raw")
+			if isJSNullish(rawVal) {
+				panic(vm.NewTypeError("Cannot convert undefined or null to object"))
+			}
+			raw := rawVal.ToObject(vm)
+			literalSegments := toJSLength(raw.Get("length"))
+			if literalSegments <= 0 {
+				return vm.ToValue("")
+			}
+			if literalSegments > maxSegs {
+				throwAllocRangeError(vm, rangeErrorCtor, "String.raw", maxBytes)
+			}
+			b := newBoundedStringBuilder(vm, rangeErrorCtor, "String.raw", maxBytes)
+			numSubs := int64(len(call.Arguments) - 1)
+			for nextIndex := int64(0); ; nextIndex++ {
+				if nextIndex&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				seg := raw.Get(intKey(nextIndex))
+				if seg == nil {
+					seg = goja.Undefined()
+				}
+				b.writeString(jsToStringChecked(vm, seg))
+				if nextIndex+1 == literalSegments {
+					return vm.ToValue(b.String())
+				}
+				if nextIndex < numSubs {
+					sub := call.Arguments[nextIndex+1]
+					if sub == nil {
+						sub = goja.Undefined()
+					}
+					b.writeString(jsToStringChecked(vm, sub))
+				}
+			}
+		}))
+	}
+}
+
+func wrapBoundedIteratorObject(
+	vm *goja.Runtime,
+	iterVal goja.Value,
+	iterProto *goja.Object,
+	rangeErrorCtor goja.Value,
+	builtin string,
+	maxElems, maxBytes int64,
+	budget *vmRegExpBudget,
+) goja.Value {
+	iterObj, ok := iterVal.(*goja.Object)
+	if !ok {
+		panic(vm.NewTypeError("Result of the Symbol.iterator method is not an object"))
+	}
+	origNext, ok := goja.AssertFunction(iterObj.Get("next"))
+	if !ok {
+		panic(vm.NewTypeError("iterator.next is not a function"))
+	}
+	wrapper := vm.NewObject()
+	if iterProto != nil {
+		_ = wrapper.SetPrototype(iterProto)
+	}
+	var count int64
+	defineHardenedProp(wrapper, "next", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		if recv, ok := call.This.(*goja.Object); !ok || recv != wrapper {
+			panic(vm.NewTypeError("Method Iterator.prototype.next called on incompatible receiver"))
+		}
+		if count&4095 == 0 {
+			budget.checkDeadline(vm)
+		}
+		res, err := origNext(iterObj, call.Arguments...)
+		if err != nil {
+			rethrowGojaErr(vm, err)
+		}
+		resObj, isObj := res.(*goja.Object)
+		if !isObj {
+			return res
+		}
+		doneVal := resObj.Get("done")
+		if doneVal != nil && doneVal.ToBoolean() {
+			return res
+		}
+		if count >= maxElems {
+			closeJSIterator(vm, iterObj)
+			throwAllocRangeError(vm, rangeErrorCtor, builtin, maxBytes)
+		}
+		count++
+		return res
+	}))
+	return wrapper
+}
+
+func wrapIteratorFactoryMethod(
+	vm *goja.Runtime,
+	origFn goja.Callable,
+	iterProto *goja.Object,
+	rangeErrorCtor goja.Value,
+	builtin string,
+	maxElems, maxBytes int64,
+	budget *vmRegExpBudget,
+) goja.Value {
+	return vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		if isJSNullish(call.This) {
+			res, err := origFn(call.This, call.Arguments...)
+			if err != nil {
+				rethrowGojaErr(vm, err)
+			}
+			return res
+		}
+		iterVal, err := origFn(call.This, call.Arguments...)
+		if err != nil {
+			rethrowGojaErr(vm, err)
+		}
+		return wrapBoundedIteratorObject(vm, iterVal, iterProto, rangeErrorCtor, builtin, maxElems, maxBytes, budget)
+	})
+}
+
+func wrapArrayProtoIterators(vm *goja.Runtime, rangeErrorCtor goja.Value, maxBytes int64, budget *vmRegExpBudget) {
+	arrCtor := vm.Get("Array")
+	if arrCtor == nil || goja.IsUndefined(arrCtor) {
+		return
+	}
+	arrProtoVal := arrCtor.ToObject(vm).Get("prototype")
+	if arrProtoVal == nil || goja.IsUndefined(arrProtoVal) {
+		return
+	}
+	arrProto := arrProtoVal.ToObject(vm)
+	maxElems := maxJSElems(maxBytes)
+
+	var arrIterProto *goja.Object
+	origValues, hasValues := goja.AssertFunction(arrProto.Get("values"))
+	if hasValues {
+		if sample, err := origValues(vm.NewArray()); err == nil {
+			if sampleObj, ok := sample.(*goja.Object); ok {
+				arrIterProto = sampleObj.Prototype()
+			}
+		}
+		wrappedValuesVal := wrapIteratorFactoryMethod(vm, origValues, arrIterProto, rangeErrorCtor, "ArrayIterator", maxElems, maxBytes, budget)
+		defineHardenedProp(arrProto, "values", wrappedValuesVal)
+		_ = arrProto.DefineDataPropertySymbol(goja.SymIterator, wrappedValuesVal, goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
+		if budget != nil {
+			budget.origArrayIterObj, _ = wrappedValuesVal.(*goja.Object)
+		}
+	}
+	if origKeys, ok := goja.AssertFunction(arrProto.Get("keys")); ok {
+		defineHardenedProp(arrProto, "keys", wrapIteratorFactoryMethod(vm, origKeys, arrIterProto, rangeErrorCtor, "ArrayIterator", maxElems, maxBytes, budget))
+	}
+	if origEntries, ok := goja.AssertFunction(arrProto.Get("entries")); ok {
+		defineHardenedProp(arrProto, "entries", wrapIteratorFactoryMethod(vm, origEntries, arrIterProto, rangeErrorCtor, "ArrayIterator", maxElems, maxBytes, budget))
+	}
+}
+
+func wrapStringProtoIterator(vm *goja.Runtime, rangeErrorCtor goja.Value, maxBytes int64, budget *vmRegExpBudget) {
+	strCtor := vm.Get("String")
+	if strCtor == nil || goja.IsUndefined(strCtor) {
+		return
+	}
+	strProtoVal := strCtor.ToObject(vm).Get("prototype")
+	if strProtoVal == nil || goja.IsUndefined(strProtoVal) {
+		return
+	}
+	strProto := strProtoVal.ToObject(vm)
+	origIter, ok := goja.AssertFunction(strProto.GetSymbol(goja.SymIterator))
+	if !ok {
+		return
+	}
+	var strIterProto *goja.Object
+	if sample, err := origIter(vm.ToValue("")); err == nil {
+		if sampleObj, ok := sample.(*goja.Object); ok {
+			strIterProto = sampleObj.Prototype()
+		}
+	}
+	maxElems := maxJSElems(maxBytes)
+	wrapped := wrapIteratorFactoryMethod(vm, origIter, strIterProto, rangeErrorCtor, "StringIterator", maxElems, maxBytes, budget)
+	_ = strProto.DefineDataPropertySymbol(goja.SymIterator, wrapped, goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
+}
+
+func wrapTypedArrayProtoIterators(vm *goja.Runtime, rangeErrorCtor goja.Value, taMeta *typedArrayRuntimeMeta, maxBytes int64, budget *vmRegExpBudget) {
+	u8Val := vm.Get("Uint8Array")
+	if u8Val == nil || goja.IsUndefined(u8Val) {
+		return
+	}
+	u8ProtoVal := u8Val.ToObject(vm).Get("prototype")
+	if u8ProtoVal == nil || goja.IsUndefined(u8ProtoVal) {
+		return
+	}
+	taProto := u8ProtoVal.ToObject(vm).Prototype()
+	if taProto == nil {
+		return
+	}
+	maxElems := maxJSElems(maxBytes)
+
+	var arrIterProto *goja.Object
+	if origValues, ok := goja.AssertFunction(taProto.Get("values")); ok {
+		if emptyU8, err := vm.New(u8Val, vm.ToValue(0)); err == nil && emptyU8 != nil {
+			if sample, err := origValues(emptyU8); err == nil {
+				if sampleObj, ok := sample.(*goja.Object); ok {
+					arrIterProto = sampleObj.Prototype()
+				}
+			}
+		}
+		wrappedValuesVal := wrapIteratorFactoryMethod(vm, origValues, arrIterProto, rangeErrorCtor, "TypedArrayIterator", maxElems, maxBytes, budget)
+		defineHardenedProp(taProto, "values", wrappedValuesVal)
+		_ = taProto.DefineDataPropertySymbol(goja.SymIterator, wrappedValuesVal, goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
+		if taMeta != nil {
+			taMeta.origIterObj, _ = wrappedValuesVal.(*goja.Object)
+		}
+	}
+	if origKeys, ok := goja.AssertFunction(taProto.Get("keys")); ok {
+		defineHardenedProp(taProto, "keys", wrapIteratorFactoryMethod(vm, origKeys, arrIterProto, rangeErrorCtor, "TypedArrayIterator", maxElems, maxBytes, budget))
+	}
+	if origEntries, ok := goja.AssertFunction(taProto.Get("entries")); ok {
+		defineHardenedProp(taProto, "entries", wrapIteratorFactoryMethod(vm, origEntries, arrIterProto, rangeErrorCtor, "TypedArrayIterator", maxElems, maxBytes, budget))
+	}
+}
+
+func newPreMaterializedIterable(vm *goja.Runtime, values []goja.Value, budget *vmRegExpBudget) *goja.Object {
+	iterObj := vm.NewObject()
+	_ = iterObj.SetPrototype(nil)
+	idx := 0
+	defineHardenedProp(iterObj, "next", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		if idx&4095 == 0 {
+			budget.checkDeadline(vm)
+		}
+		res := vm.NewObject()
+		if idx >= len(values) {
+			_ = res.Set("done", true)
+			_ = res.Set("value", goja.Undefined())
+			return res
+		}
+		_ = res.Set("done", false)
+		_ = res.Set("value", values[idx])
+		idx++
+		return res
+	}))
+	iterable := vm.NewObject()
+	_ = iterable.SetPrototype(nil)
+	_ = iterable.DefineDataPropertySymbol(goja.SymIterator, vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		return iterObj
+	}), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
+	return iterable
+}
+
+// installCollectionAllocLimits wraps native iterable consumers (Set, Map, WeakSet,
+// WeakMap, Promise combinators, and Object.fromEntries) with bounded iterable
+// materialization on demand.
+func installCollectionAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegExpBudget) {
+	if vm == nil || maxBytes <= 0 {
+		return
+	}
+	rangeErrorCtor := budget.ensureRangeErrorCtor(vm)
+	reflectConstruct := budget.ensureReflectConstruct(vm)
+	maxElems := maxJSElems(maxBytes)
+
+	wrapCollectionCtor := func(name, adderName string, isEntryPair bool) {
+		origVal := vm.Get(name)
+		if origVal == nil || goja.IsUndefined(origVal) {
+			return
+		}
+		origObj := origVal.ToObject(vm)
+		hasInstanceFn := makeHasInstanceTrap(vm, origObj)
+
+		var proxyObj *goja.Object
+		proxy := vm.NewProxy(origObj, &goja.ProxyTrapConfig{
+			GetSym: func(target *goja.Object, property *goja.Symbol, receiver goja.Value) goja.Value {
+				if property == goja.SymHasInstance && hasInstanceFn != nil {
+					return hasInstanceFn
+				}
+				return target.GetSymbol(property)
+			},
+			Construct: func(target *goja.Object, argumentsList []goja.Value, newTarget *goja.Object) *goja.Object {
+				if len(argumentsList) == 0 || isJSNullish(argumentsList[0]) {
+					return constructWithTarget(vm, reflectConstruct, target, proxyObj, newTarget, argumentsList)
+				}
+				inst := constructWithTarget(vm, reflectConstruct, target, proxyObj, newTarget, nil)
+				adderVal := inst.Get(adderName)
+				adderFn, ok := goja.AssertFunction(adderVal)
+				if !ok {
+					panic(vm.NewTypeError("%s.%s is not a function", name, adderName))
+				}
+				srcObj := argumentsList[0].ToObject(vm)
+				iterFn, _ := getJSIteratorMethod(vm, srcObj)
+				if iterFn == nil {
+					panic(vm.NewTypeError("object is not iterable"))
+				}
+				values := materializeBoundedIterable(vm, rangeErrorCtor, name, srcObj, iterFn, maxElems, maxBytes, budget)
+				for i, item := range values {
+					if i&4095 == 0 {
+						budget.checkDeadline(vm)
+					}
+					if isEntryPair {
+						itemObj, isObj := item.(*goja.Object)
+						if !isObj {
+							panic(vm.NewTypeError("Iterator value %s is not an entry object", safeJSValueDesc(item)))
+						}
+						k := itemObj.Get("0")
+						if k == nil {
+							k = goja.Undefined()
+						}
+						v := itemObj.Get("1")
+						if v == nil {
+							v = goja.Undefined()
+						}
+						if _, err := adderFn(inst, k, v); err != nil {
+							rethrowGojaErr(vm, err)
+						}
+					} else {
+						if item == nil {
+							item = goja.Undefined()
+						}
+						if _, err := adderFn(inst, item); err != nil {
+							rethrowGojaErr(vm, err)
+						}
+					}
+				}
+				return inst
+			},
+		})
+		proxyVal := vm.ToValue(proxy)
+		proxyObj = proxyVal.ToObject(vm)
+		defineHardenedProp(vm.GlobalObject(), name, proxyVal)
+		if protoVal := origObj.Get("prototype"); protoVal != nil && !goja.IsUndefined(protoVal) {
+			defineHardenedProp(protoVal.ToObject(vm), "constructor", proxyVal)
+		}
+	}
+
+	wrapCollectionCtor("Set", "add", false)
+	wrapCollectionCtor("WeakSet", "add", false)
+	wrapCollectionCtor("Map", "set", true)
+	wrapCollectionCtor("WeakMap", "set", true)
+
+	if promiseVal := vm.Get("Promise"); promiseVal != nil && !goja.IsUndefined(promiseVal) {
+		promiseObj := promiseVal.ToObject(vm)
+		origReject, _ := goja.AssertFunction(promiseObj.Get("reject"))
+		wrapCombinator := func(name string) {
+			origFn, ok := goja.AssertFunction(promiseObj.Get(name))
+			if !ok {
+				return
+			}
+			builtinName := "Promise." + name
+			defineHardenedProp(promiseObj, name, vm.ToValue(func(call goja.FunctionCall) goja.Value {
+				if isJSNullish(call.This) {
+					res, err := origFn(call.This, call.Arguments...)
+					if err != nil {
+						rethrowGojaErr(vm, err)
+					}
+					return res
+				}
+				var iterable *goja.Object
+				err := tryGoja(vm, func() {
+					arg := call.Argument(0)
+					if isJSNullish(arg) {
+						panic(vm.NewTypeError("object is not iterable"))
+					}
+					srcObj := arg.ToObject(vm)
+					iterFn, _ := getJSIteratorMethod(vm, srcObj)
+					if iterFn == nil {
+						panic(vm.NewTypeError("object is not iterable"))
+					}
+					values := materializeBoundedIterable(vm, rangeErrorCtor, builtinName, srcObj, iterFn, maxElems, maxBytes, budget)
+					iterable = newPreMaterializedIterable(vm, values, budget)
+				})
+				if err != nil {
+					if intr, ok := err.(*goja.InterruptedError); ok {
+						panic(intr)
+					}
+					var reason goja.Value
+					if ex, ok := err.(*goja.Exception); ok {
+						reason = ex.Value()
+					} else {
+						reason = vm.NewGoError(err)
+					}
+					if cObj, ok := call.This.(*goja.Object); ok {
+						if rejectFn, ok := goja.AssertFunction(cObj.Get("reject")); ok {
+							if res, rErr := rejectFn(cObj, reason); rErr == nil {
+								return res
+							}
+						}
+					}
+					if origReject != nil {
+						if res, rErr := origReject(promiseObj, reason); rErr == nil {
+							return res
+						}
+					}
+					rethrowGojaErr(vm, err)
+				}
+				res, callErr := origFn(call.This, iterable)
+				if callErr != nil {
+					rethrowGojaErr(vm, callErr)
+				}
+				return res
+			}))
+		}
+		wrapCombinator("all")
+		wrapCombinator("allSettled")
+		wrapCombinator("race")
+		wrapCombinator("any")
+	}
+
+	if objVal := vm.Get("Object"); objVal != nil && !goja.IsUndefined(objVal) {
+		objCtor := objVal.ToObject(vm)
+		if origFromEntries, ok := goja.AssertFunction(objCtor.Get("fromEntries")); ok {
+			defineHardenedProp(objCtor, "fromEntries", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+				if len(call.Arguments) == 0 || isJSNullish(call.Arguments[0]) {
+					res, err := origFromEntries(call.This, call.Arguments...)
+					if err != nil {
+						rethrowGojaErr(vm, err)
+					}
+					return res
+				}
+				srcObj := call.Arguments[0].ToObject(vm)
+				iterFn, _ := getJSIteratorMethod(vm, srcObj)
+				if iterFn == nil {
+					panic(vm.NewTypeError("object is not iterable"))
+				}
+				values := materializeBoundedIterable(vm, rangeErrorCtor, "Object.fromEntries", srcObj, iterFn, maxElems, maxBytes, budget)
+				res, err := origFromEntries(call.This, newPreMaterializedIterable(vm, values, budget))
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}))
+		}
 	}
 }

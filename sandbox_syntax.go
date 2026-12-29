@@ -142,30 +142,49 @@ func formatGojaSyntaxErrorForSession(code string, err error, lineOffset int, rea
 	return errText
 }
 
-func parseAndCompileScript(src string) (*goja.Program, *ast.Program, error) {
+func parseAndCompileScriptWithBudget(src string, budget *vmRegExpBudget) (*goja.Program, *ast.Program, vmHardeningFlags, error) {
 	astProg, err := goja.Parse("", src)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
+	}
+	hardening := scanASTHardening(astProg)
+	if hardening&hardeningBigInt != 0 || (budget != nil && budget.bigIntTainted) {
+		hardening |= hardeningBigInt
+		helperName := budget.ensureBigIntHelperName()
+		rewritten, rwErr := rewriteBigIntAST(src, astProg, helperName, maxBigIntBits(budget.allocLimit()), false)
+		if rwErr != nil {
+			return nil, nil, 0, rwErr
+		}
+		if rewritten != src {
+			prog, err := goja.Compile("", rewritten, false)
+			if err != nil {
+				return nil, nil, 0, err
+			}
+			return prog, astProg, hardening, nil
+		}
 	}
 	prog, err := goja.CompileAST(astProg, false)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
-	return prog, astProg, nil
+	return prog, astProg, hardening, nil
 }
 
-func compileScript(code string) (prog *goja.Program, lineOffset int, hardening vmHardeningFlags, err error) {
-	var astProg *ast.Program
-	prog, astProg, err = parseAndCompileScript(code)
+func compileScriptWithBudget(code string, budget *vmRegExpBudget) (prog *goja.Program, lineOffset int, hardening vmHardeningFlags, err error) {
+	prog, _, hardening, err = parseAndCompileScriptWithBudget(code, budget)
 	if err != nil && strings.Contains(err.Error(), "Illegal return statement") {
-		prog, astProg, err = parseAndCompileScript("(function(){\n" + code + "\n})()")
+		prog, _, hardening, err = parseAndCompileScriptWithBudget("(function(){\n"+code+"\n})()", budget)
 		if err != nil {
 			return nil, 1, 0, err
 		}
-		return prog, 1, scanASTHardening(astProg), nil
+		return prog, 1, hardening, nil
 	}
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	return prog, 0, scanASTHardening(astProg), nil
+	return prog, 0, hardening, nil
+}
+
+func compileScript(code string) (prog *goja.Program, lineOffset int, hardening vmHardeningFlags, err error) {
+	return compileScriptWithBudget(code, nil)
 }
