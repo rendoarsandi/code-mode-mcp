@@ -4,7 +4,7 @@ package mcpschema
 func CodeReadTool() map[string]any {
 	return map[string]any{
 		"name":        "code_read",
-		"description": "Read-only Goja JS (always use fs.*). Use fs.grepMany for multi-pattern search; for >8KB of files, issue parallel code_read calls in one turn (avoid truncation/paging).",
+		"description": "Read-only Goja JS (always use fs.*). Use fs.grepMany for multi-pattern search; for files >8KB use fs.symbols/fs.readFn/fs.readLines/fs.readSmart (parallel code_read for multiple <=8KB files).",
 		"inputSchema": CodeReadInputSchema(),
 	}
 }
