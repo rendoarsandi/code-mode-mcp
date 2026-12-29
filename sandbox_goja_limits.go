@@ -4865,6 +4865,9 @@ func wrapTypedArrayCtor(vm *goja.Runtime, rangeErrorCtor goja.Value, reflectCons
 			return target.GetSymbol(property)
 		},
 		Construct: func(target *goja.Object, argumentsList []goja.Value, newTarget *goja.Object) *goja.Object {
+			if budget != nil && (name == "BigInt64Array" || name == "BigUint64Array") {
+				budget.bigIntTainted = true
+			}
 			args := argumentsList
 			if len(args) > 0 && args[0] != nil && !goja.IsUndefined(args[0]) {
 				if argObj, isObj := args[0].(*goja.Object); isObj {

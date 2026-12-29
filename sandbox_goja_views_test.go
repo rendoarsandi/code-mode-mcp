@@ -173,14 +173,14 @@ func lazyViewCases() []lazyViewCase {
 		{
 			name: "lazyCallerEntry",
 			newMinimal: func(vm *goja.Runtime) (lazyDynamicView, goja.Value) {
-				v := &lazyCallerEntry{vm: vm, item: &callerEntry{
+				v := &lazyCallerEntry{vm: vm, item: callerEntry{
 					File: "c.go", Caller: "Main", StartLine: 1, EndLine: 9,
 					HitLines: nil, Snippets: nil,
 				}}
 				return v, vm.NewDynamicObject(v)
 			},
 			newFull: func(vm *goja.Runtime) (lazyDynamicView, goja.Value) {
-				v := &lazyCallerEntry{vm: vm, item: &callerEntry{
+				v := &lazyCallerEntry{vm: vm, item: callerEntry{
 					File: "c.go", Caller: "Handle", Receiver: "*API",
 					StartLine: 10, EndLine: 30, HitLines: []int{12, 18},
 					Snippets: []string{"doWork()", "finish()"}, Text: "func (a *API) Handle() {}",
@@ -195,15 +195,15 @@ func lazyViewCases() []lazyViewCase {
 			setOptKey:     "text",
 			cleanMinCheck: func(t *testing.T, exported any) {
 				t.Helper()
-				got, ok := exported.(*callerEntry)
-				if !ok || got == nil || got.Caller != "Main" || got.Receiver != "" {
+				got, ok := exported.(callerEntry)
+				if !ok || got.Caller != "Main" || got.Receiver != "" {
 					t.Fatalf("clean minimal unwrap = %#v", exported)
 				}
 			},
 			cleanFullChk: func(t *testing.T, exported any) {
 				t.Helper()
-				got, ok := exported.(*callerEntry)
-				if !ok || got == nil || got.Receiver != "*API" || got.Text == "" || len(got.HitLines) != 2 {
+				got, ok := exported.(callerEntry)
+				if !ok || got.Receiver != "*API" || got.Text == "" || len(got.HitLines) != 2 {
 					t.Fatalf("clean full unwrap = %#v", exported)
 				}
 			},
@@ -385,6 +385,43 @@ func lazyViewCases() []lazyViewCase {
 				t.Helper()
 				got, ok := exported.(zipGrepHit)
 				want := zipGrepHit{Entry: "c/d.txt", Line: 42, Text: "haystack"}
+				if !ok || got != want {
+					t.Fatalf("clean full unwrap = %#v, want %#v", exported, want)
+				}
+			},
+		},
+		{
+			name: "lazyJobSummary",
+			newMinimal: func(vm *goja.Runtime) (lazyDynamicView, goja.Value) {
+				v := &lazyJobSummary{vm: vm, item: JobSummary{
+					ID: 1, Cmd: "echo hi", Running: true, Code: 0, ElapsedMs: 12, Bytes: 3,
+				}}
+				return v, vm.NewDynamicObject(v)
+			},
+			newFull: func(vm *goja.Runtime) (lazyDynamicView, goja.Value) {
+				v := &lazyJobSummary{vm: vm, item: JobSummary{
+					ID: 2, Cmd: "go test", Running: false, Code: 0, ElapsedMs: 55, Bytes: 120, Tail: "PASS",
+				}}
+				return v, vm.NewDynamicObject(v)
+			},
+			minimalKeys:   []string{"id", "cmd", "running", "code", "elapsedMs", "bytes"},
+			fullKeys:      []string{"id", "cmd", "running", "code", "elapsedMs", "bytes", "tail"},
+			absentInMin:   []string{"tail"},
+			deleteBaseKey: "cmd",
+			deleteOptKey:  "tail",
+			setOptKey:     "tail",
+			cleanMinCheck: func(t *testing.T, exported any) {
+				t.Helper()
+				got, ok := exported.(JobSummary)
+				want := JobSummary{ID: 1, Cmd: "echo hi", Running: true, Code: 0, ElapsedMs: 12, Bytes: 3}
+				if !ok || got != want {
+					t.Fatalf("clean minimal unwrap = %#v, want %#v", exported, want)
+				}
+			},
+			cleanFullChk: func(t *testing.T, exported any) {
+				t.Helper()
+				got, ok := exported.(JobSummary)
+				want := JobSummary{ID: 2, Cmd: "go test", Running: false, Code: 0, ElapsedMs: 55, Bytes: 120, Tail: "PASS"}
 				if !ok || got != want {
 					t.Fatalf("clean full unwrap = %#v, want %#v", exported, want)
 				}
@@ -960,7 +997,7 @@ func TestLazyViewsNestedArrayMutations(t *testing.T) {
 		vm := goja.New()
 		view := &lazyCallerEntry{
 			vm: vm,
-			item: &callerEntry{
+			item: callerEntry{
 				File: "c.go", Caller: "Foo", Receiver: "*S",
 				StartLine: 1, EndLine: 20,
 				HitLines: []int{5}, Snippets: []string{"call()"},

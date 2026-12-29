@@ -1528,6 +1528,10 @@ func TestBigIntPersistentSessionTaintDecoupling(t *testing.T) {
 			{"BigInt_asIntN", `globalThis.v = globalThis["Big" + "Int"].asIntN(8, "1"); 1`},
 			{"BigInt_asUintN", `globalThis.v = globalThis["Big" + "Int"].asUintN(8, "1"); 1`},
 			{"BigInt64Array", `globalThis.v = new BigInt64Array(1)[0]; 1`},
+			{"dynamic_BigInt64Array", `const C = globalThis["Big" + "Int64Array"]; globalThis.v = new C(1)[0]; 1`},
+			{"dynamic_BigUint64Array", `const C = globalThis["Big" + "Uint64Array"]; globalThis.v = new C(1)[0]; 1`},
+			{"dynamic_DataView_getBigInt64", `const DV = globalThis["Data" + "View"]; const dv = new DV(new ArrayBuffer(8)); globalThis.v = dv["getBig" + "Int64"](0); 1`},
+			{"dynamic_DataView_getBigUint64", `const DV = globalThis["Data" + "View"]; const dv = new DV(new ArrayBuffer(8)); globalThis.v = dv["getBig" + "Uint64"](0); 1`},
 			{"dynamic_bracket_plus_bigint_literal", `const a = [1]; const x = a[0 + 0]; globalThis.v = 1n; x`},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1648,7 +1652,7 @@ func BenchmarkProbe_HardeningBracketAndBigInt(b *testing.B) {
 
 	b.Run("stateless_baseline", func(b *testing.B) {
 		b.ReportAllocs()
-		for b.Loop() {
+		for i := 0; i < b.N; i++ {
 			res := runCodeExec(ExecRequest{
 				Cwd: tmp, ReadOnly: true, TimeoutMs: 2000,
 				Code: `const x = 1 + 2; x`,
@@ -1661,7 +1665,7 @@ func BenchmarkProbe_HardeningBracketAndBigInt(b *testing.B) {
 
 	b.Run("stateless_arr_0", func(b *testing.B) {
 		b.ReportAllocs()
-		for b.Loop() {
+		for i := 0; i < b.N; i++ {
 			res := runCodeExec(ExecRequest{
 				Cwd: tmp, ReadOnly: true, TimeoutMs: 2000,
 				Code: `const arr = [1, 2, 3]; arr[0]`,
@@ -1674,7 +1678,7 @@ func BenchmarkProbe_HardeningBracketAndBigInt(b *testing.B) {
 
 	b.Run("stateless_Object_keys", func(b *testing.B) {
 		b.ReportAllocs()
-		for b.Loop() {
+		for i := 0; i < b.N; i++ {
 			res := runCodeExec(ExecRequest{
 				Cwd: tmp, ReadOnly: true, TimeoutMs: 2000,
 				Code: `Object.keys({ a: 1, b: 2 }).length`,
@@ -1696,7 +1700,7 @@ func BenchmarkProbe_HardeningBracketAndBigInt(b *testing.B) {
 		}
 		b.ReportAllocs()
 		b.ResetTimer()
-		for b.Loop() {
+		for i := 0; i < b.N; i++ {
 			res := runCodeExec(ExecRequest{
 				Cwd: tmp, ReadOnly: true, SessionId: sid, TimeoutMs: 2000,
 				Code: `var s = 0; for (let i = 0; i < n; i++) s += i; s`,
@@ -1718,7 +1722,7 @@ func BenchmarkProbe_HardeningBracketAndBigInt(b *testing.B) {
 		}
 		b.ReportAllocs()
 		b.ResetTimer()
-		for b.Loop() {
+		for i := 0; i < b.N; i++ {
 			res := runCodeExec(ExecRequest{
 				Cwd: tmp, ReadOnly: true, SessionId: sid, TimeoutMs: 2000,
 				Code: `var s = 0; for (let i = 0; i < n; i++) s += i; s`,
@@ -1740,7 +1744,7 @@ func BenchmarkProbe_HardeningBracketAndBigInt(b *testing.B) {
 		}
 		b.ReportAllocs()
 		b.ResetTimer()
-		for b.Loop() {
+		for i := 0; i < b.N; i++ {
 			res := runCodeExec(ExecRequest{
 				Cwd: tmp, ReadOnly: true, SessionId: sid, TimeoutMs: 2000,
 				Code: `var s = 0; for (let i = 0; i < arr.length; i++) s += arr[i]; s`,

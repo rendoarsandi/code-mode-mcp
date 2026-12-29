@@ -2713,9 +2713,14 @@ func extractSearchSliceFromMaps(maps []map[string]any) (searchSlice, bool) {
 		}
 		return searchSlice{kind: searchSliceZipGrep, grep: out}, true
 	case searchSliceEditFiles:
+		first, ok := extractEditFileMapItem(maps[0])
+		if !ok {
+			return searchSlice{}, false
+		}
 		out := make([]editFileItem, len(maps))
-		for i, m := range maps {
-			item, ok := extractEditFileMapItem(m)
+		out[0] = first
+		for i := 1; i < len(maps); i++ {
+			item, ok := extractEditFileMapItem(maps[i])
 			if !ok {
 				return searchSlice{}, false
 			}
@@ -3305,9 +3310,14 @@ func extractSearchSliceUnchecked(v any) (searchSlice, bool) {
 				}
 				return searchSlice{kind: searchSliceZipGrep, grep: out}, true
 			case searchSliceEditFiles:
+				firstItem, ok := extractEditFileMapItem(first)
+				if !ok {
+					return searchSlice{}, false
+				}
 				out := make([]editFileItem, len(s))
-				for i, elem := range s {
-					m, ok := elem.(map[string]any)
+				out[0] = firstItem
+				for i := 1; i < len(s); i++ {
+					m, ok := s[i].(map[string]any)
 					if !ok {
 						return searchSlice{}, false
 					}

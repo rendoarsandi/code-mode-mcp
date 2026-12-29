@@ -746,6 +746,30 @@ func (ops *bigIntRuntimeOps) wrapBigIntGlobal() {
 	if biProto != nil {
 		defineHardenedProp(biProto, "constructor", proxyVal)
 	}
+	// Taint persistent sessions when DataView.prototype.getBigInt64 / getBigUint64
+	// are invoked dynamically (e.g. via bracket access without explicit BigInt AST).
+	if dvVal := vm.Get("DataView"); dvVal != nil && !goja.IsUndefined(dvVal) && !goja.IsNull(dvVal) {
+		if dvProtoVal := dvVal.ToObject(vm).Get("prototype"); dvProtoVal != nil && !goja.IsUndefined(dvProtoVal) && !goja.IsNull(dvProtoVal) {
+			dvProto := dvProtoVal.ToObject(vm)
+			for _, method := range []string{"getBigInt64", "getBigUint64"} {
+				origFn, ok := goja.AssertFunction(dvProto.Get(method))
+				if !ok {
+					continue
+				}
+				orig := origFn
+				defineHardenedProp(dvProto, method, vm.ToValue(func(call goja.FunctionCall) goja.Value {
+					if ops.budget != nil {
+						ops.budget.bigIntTainted = true
+					}
+					res, err := orig(call.This, call.Arguments...)
+					if err != nil {
+						rethrowGojaErr(vm, err)
+					}
+					return res
+				}))
+			}
+		}
+	}
 }
 
 func (ops *bigIntRuntimeOps) wrapDynamicFunctionCtor(origObj *goja.Object, header string, isGlobal bool, globalName string) {
