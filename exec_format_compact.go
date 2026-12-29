@@ -568,6 +568,8 @@ const (
 	multilineMapEntryString
 	multilineMapEntryMultilineSlice
 	multilineMapEntrySearchSlice
+	multilineMapEntryCheck
+	multilineMapEntryCheckAll
 )
 
 type multilineMapEntry struct {
@@ -576,12 +578,16 @@ type multilineMapEntry struct {
 	rawStr         string
 	multilineItems []multilineSliceItem
 	searchSlice    searchSlice
+	checkVal       *checkResultView
+	checkAllVal    *checkAllResultView
 	rawVal         any
 }
 
 type classifiedMultilineMap struct {
-	entries []multilineMapEntry
-	promote bool
+	entries  []multilineMapEntry
+	promote  bool
+	check    *checkResultView
+	checkAll *checkAllResultView
 }
 
 const multilineMapMinSectionBytes = 120
@@ -694,6 +700,24 @@ func classifyMultilineMapEntry(k string, v any) (multilineMapEntry, int) {
 			rawVal:      v,
 		}, estimateSearchSliceBytes(ss)
 	}
+	if m, ok := v.(map[string]any); ok {
+		if chk, ok := extractCheckResultMap(m); ok {
+			return multilineMapEntry{
+				key:      k,
+				kind:     multilineMapEntryCheck,
+				checkVal: &chk,
+				rawVal:   v,
+			}, estimateCheckResultBytes(chk)
+		}
+		if ca, ok := extractCheckAllResultMap(m); ok {
+			return multilineMapEntry{
+				key:         k,
+				kind:        multilineMapEntryCheckAll,
+				checkAllVal: &ca,
+				rawVal:      v,
+			}, estimateCheckAllResultBytes(ca)
+		}
+	}
 	return multilineMapEntry{
 		key:    k,
 		kind:   multilineMapEntryJSON,
@@ -702,6 +726,18 @@ func classifyMultilineMapEntry(k string, v any) (multilineMapEntry, int) {
 }
 
 func classifyMultilineMapEntries(m map[string]any) *classifiedMultilineMap {
+	if chk, ok := extractCheckResultMap(m); ok {
+		return &classifiedMultilineMap{
+			promote: true,
+			check:   &chk,
+		}
+	}
+	if ca, ok := extractCheckAllResultMap(m); ok {
+		return &classifiedMultilineMap{
+			promote:  true,
+			checkAll: &ca,
+		}
+	}
 	keys := make([]string, 0, len(m))
 	for k := range m {
 		keys = append(keys, k)
@@ -710,14 +746,18 @@ func classifyMultilineMapEntries(m map[string]any) *classifiedMultilineMap {
 
 	entries := make([]multilineMapEntry, len(keys))
 	sectionBytes := 0
+	hasCheckEntry := false
 	for i, k := range keys {
 		entry, contrib := classifyMultilineMapEntry(k, m[k])
 		entries[i] = entry
 		sectionBytes += contrib
+		if entry.kind == multilineMapEntryCheck || entry.kind == multilineMapEntryCheckAll {
+			hasCheckEntry = true
+		}
 	}
 	return &classifiedMultilineMap{
 		entries: entries,
-		promote: sectionBytes >= multilineMapMinSectionBytes,
+		promote: hasCheckEntry || sectionBytes >= multilineMapMinSectionBytes,
 	}
 }
 
@@ -761,6 +801,10 @@ func formatClassifiedMultilineMapEntry(e multilineMapEntry) (string, bool) {
 		return formatSectionBlock(e.key, renderMultilineSliceFull(e.multilineItems)), true
 	case multilineMapEntrySearchSlice:
 		return formatSectionBlock(e.key, renderSearchSliceFull(e.searchSlice)), true
+	case multilineMapEntryCheck:
+		return formatSectionBlock(e.key, renderCheckResultFull(*e.checkVal)), true
+	case multilineMapEntryCheckAll:
+		return formatSectionBlock(e.key, renderCheckAllResultFull(*e.checkAllVal)), true
 	default:
 		return e.key + ": " + marshalCompactNoEscape(e.rawVal), false
 	}
@@ -772,6 +816,12 @@ func formatMultilineMapEntry(k string, v any) (string, bool) {
 }
 
 func renderClassifiedMultilineMapFull(cm *classifiedMultilineMap) string {
+	if cm.check != nil {
+		return renderCheckResultFull(*cm.check)
+	}
+	if cm.checkAll != nil {
+		return renderCheckAllResultFull(*cm.checkAll)
+	}
 	var b strings.Builder
 	for i, e := range cm.entries {
 		if i > 0 {
@@ -853,7 +903,16 @@ func compactMultilineMapForBudget(m map[string]any, budget int) (string, bool) {
 }
 
 func compactClassifiedMultilineMapForBudget(cm *classifiedMultilineMap, budget int) (string, bool) {
-	if cm == nil || len(cm.entries) == 0 || budget < 64 {
+	if cm == nil || budget < 64 {
+		return "", false
+	}
+	if cm.check != nil {
+		return compactCheckResultForBudget(*cm.check, budget)
+	}
+	if cm.checkAll != nil {
+		return compactCheckAllResultForBudget(*cm.checkAll, budget)
+	}
+	if len(cm.entries) == 0 {
 		return "", false
 	}
 	n := len(cm.entries)
@@ -915,6 +974,38 @@ func compactClassifiedMultilineMapForBudget(cm *classifiedMultilineMap, budget i
 				continue
 			}
 			body := renderSearchSliceFull(e.searchSlice)
+			natSize := len(k) + 9 + len(body)
+			if natSize > avail {
+				entries[i] = secEntry{
+					idx:         i,
+					naturalSize: natSize,
+				}
+				continue
+			}
+			entries[i] = secEntry{
+				idx:         i,
+				fullText:    formatSectionBlock(k, body),
+				hasFull:     true,
+				naturalSize: natSize,
+			}
+		case multilineMapEntryCheck:
+			body := renderCheckResultFull(*e.checkVal)
+			natSize := len(k) + 9 + len(body)
+			if natSize > avail {
+				entries[i] = secEntry{
+					idx:         i,
+					naturalSize: natSize,
+				}
+				continue
+			}
+			entries[i] = secEntry{
+				idx:         i,
+				fullText:    formatSectionBlock(k, body),
+				hasFull:     true,
+				naturalSize: natSize,
+			}
+		case multilineMapEntryCheckAll:
+			body := renderCheckAllResultFull(*e.checkAllVal)
 			natSize := len(k) + 9 + len(body)
 			if natSize > avail {
 				entries[i] = secEntry{
@@ -1019,6 +1110,30 @@ func compactClassifiedMultilineMapForBudget(cm *classifiedMultilineMap, budget i
 						part = hdr + compactedBody
 					} else {
 						part = hdr + trimPlainMultilineString(renderSearchSliceFull(e.searchSlice), bodyLimit)
+					}
+				} else {
+					part = trimUTF8Prefix(hdr, max(share, 0))
+				}
+			case multilineMapEntryCheck:
+				hdr := "=== " + k + " ===\n"
+				bodyLimit := share - len(hdr)
+				if bodyLimit > 0 {
+					if compactedBody, ok := compactCheckResultForBudget(*e.checkVal, bodyLimit); ok {
+						part = hdr + compactedBody
+					} else {
+						part = hdr + trimPlainMultilineString(renderCheckResultFull(*e.checkVal), bodyLimit)
+					}
+				} else {
+					part = trimUTF8Prefix(hdr, max(share, 0))
+				}
+			case multilineMapEntryCheckAll:
+				hdr := "=== " + k + " ===\n"
+				bodyLimit := share - len(hdr)
+				if bodyLimit > 0 {
+					if compactedBody, ok := compactCheckAllResultForBudget(*e.checkAllVal, bodyLimit); ok {
+						part = hdr + compactedBody
+					} else {
+						part = hdr + trimPlainMultilineString(renderCheckAllResultFull(*e.checkAllVal), bodyLimit)
 					}
 				} else {
 					part = trimUTF8Prefix(hdr, max(share, 0))

@@ -15,6 +15,8 @@ import (
 	"time"
 	"unicode/utf8"
 	"unsafe"
+
+	"code-mode-mcp/bench"
 )
 
 func TestMaxOutputBytesReservesFooterBudget(t *testing.T) {
@@ -3825,3 +3827,559 @@ func TestExecFormatMultilineMapNestedZipSlicesPromotion(t *testing.T) {
 		t.Fatalf("unexpected rendered nested zip content: %s", got)
 	}
 }
+
+func TestExecFormatCheckResultPlainTextAndDeduplication(t *testing.T) {
+	t.Run("full_tail_overlap_omits_tail_section", func(t *testing.T) {
+		m := map[string]any{
+			"ok":         false,
+			"code":       1,
+			"timedOut":   false,
+			"totalLines": 10,
+			"matchCount": 3,
+			"matches":    []any{"--- FAIL: TestAlpha (0.01s)", "    alpha_test.go:12: got 1, want 2", "FAIL\tpkg/alpha\t0.02s"},
+			"tail":       []any{"--- FAIL: TestAlpha (0.01s)", "    alpha_test.go:12: got 1, want 2", "FAIL\tpkg/alpha\t0.02s"},
+			"durationMs": int64(45),
+			"outputId":   "out_deadbeef",
+			"bytes":      512,
+			"cmd":        "go test ./...",
+		}
+		got := renderInlineResult(m)
+		gotSpans, spans := renderInlineResultWithSpans(m, defaultMaxOutByte)
+		if got != gotSpans || spans != nil {
+			t.Fatalf("renderInlineResult and renderInlineResultWithSpans diverged or returned spans=%v", spans)
+		}
+		wantHeader := "ok=false code=1 timedOut=false totalLines=10 matchCount=3 durationMs=45 outputId=out_deadbeef bytes=512 cmd=go test ./..."
+		if !strings.HasPrefix(got, wantHeader+"\n") {
+			t.Fatalf("unexpected header:\ngot:\n%s\nwant prefix: %s", got, wantHeader)
+		}
+		if !strings.Contains(got, "=== matches ===\n--- FAIL: TestAlpha (0.01s)\n    alpha_test.go:12: got 1, want 2\nFAIL\tpkg/alpha\t0.02s") {
+			t.Fatalf("missing unescaped matches block:\n%s", got)
+		}
+		if strings.Contains(got, "=== tail ===") {
+			t.Fatalf("expected === tail === to be omitted when all tail lines are in matches:\n%s", got)
+		}
+		if !strings.Contains(got, "(tail: all 3 in matches)") {
+			t.Fatalf("expected inline tail deduplication note:\n%s", got)
+		}
+	})
+
+	t.Run("occurrence_aware_partial_deduplication", func(t *testing.T) {
+		m := map[string]any{
+			"ok":         false,
+			"code":       1,
+			"timedOut":   false,
+			"totalLines": 8,
+			"matchCount": 2,
+			"matches":    []string{"ERR: disk full", "FAIL: write"},
+			"tail":       []string{"ERR: disk full", "ERR: disk full", "cleanup done"},
+			"durationMs": 12,
+		}
+		got := renderInlineResult(m)
+		if !strings.Contains(got, "=== tail ===\n(1 in matches omitted)\nERR: disk full\ncleanup done") {
+			t.Fatalf("expected occurrence-aware deduplication to keep second ERR line:\n%s", got)
+		}
+	})
+
+	t.Run("no_overlap_no_note", func(t *testing.T) {
+		m := map[string]any{
+			"ok":         false,
+			"code":       2,
+			"timedOut":   false,
+			"totalLines": 5,
+			"matchCount": 1,
+			"matches":    []string{"ERROR: boom"},
+			"tail":       []string{"summary: 1 failed"},
+			"durationMs": 9,
+		}
+		got := renderInlineResult(m)
+		if !strings.Contains(got, "=== tail ===\nsummary: 1 failed") {
+			t.Fatalf("expected plain tail section without omitted note:\n%s", got)
+		}
+		if strings.Contains(got, "in matches") {
+			t.Fatalf("unexpected dedupe note when tail has no overlap:\n%s", got)
+		}
+	})
+
+	t.Run("passing_empty_matches_and_tail", func(t *testing.T) {
+		m := map[string]any{
+			"ok":         true,
+			"code":       0,
+			"timedOut":   false,
+			"totalLines": 0,
+			"matchCount": 0,
+			"matches":    []string{},
+			"tail":       []string{},
+			"durationMs": 3,
+		}
+		got := renderInlineResult(m)
+		want := "ok=true code=0 timedOut=false totalLines=0 matchCount=0 durationMs=3"
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+}
+
+func TestExecFormatCheckAllPlainTextRendering(t *testing.T) {
+	passChk := map[string]any{
+		"ok":         true,
+		"code":       0,
+		"timedOut":   false,
+		"totalLines": 4,
+		"matchCount": 0,
+		"matches":    []any{},
+		"tail":       []any{"ok  pkg/a 0.05s"},
+		"durationMs": int64(50),
+		"cmd":        "go vet ./...",
+	}
+	failChk := map[string]any{
+		"ok":         false,
+		"code":       1,
+		"timedOut":   false,
+		"totalLines": 12,
+		"matchCount": 2,
+		"matches":    []any{"--- FAIL: TestX (0.01s)", "FAIL\tpkg/x\t0.02s"},
+		"tail":       []any{"--- FAIL: TestX (0.01s)", "FAIL\tpkg/x\t0.02s", "exit status 1"},
+		"durationMs": int64(120),
+		"outputId":   "out_cafebabe",
+		"bytes":      340,
+		"cmd":        "go test ./...",
+	}
+	ca := map[string]any{
+		"ok":          false,
+		"total":       2,
+		"passedCount": 1,
+		"failedCount": 1,
+		"results":     []any{passChk, failChk},
+	}
+
+	got := renderInlineResult(ca)
+	if !strings.HasPrefix(got, "ok=false passedCount=1 failedCount=1 total=2\n") {
+		t.Fatalf("unexpected checkAll summary header:\n%s", got)
+	}
+	if !strings.Contains(got, "[1] PASS code=0 totalLines=4 durationMs=50 cmd=go vet ./...\n") {
+		t.Fatalf("expected single summary line for passing check:\n%s", got)
+	}
+	if strings.Contains(got, "ok  pkg/a 0.05s") {
+		t.Fatalf("expected passing check tail to be omitted in checkAll summary:\n%s", got)
+	}
+	if !strings.Contains(got, "[2] FAIL ok=false code=1 timedOut=false totalLines=12 matchCount=2 durationMs=120 outputId=out_cafebabe bytes=340 cmd=go test ./...\n") {
+		t.Fatalf("expected failing check header block:\n%s", got)
+	}
+	if !strings.Contains(got, "=== matches ===\n--- FAIL: TestX (0.01s)\nFAIL\tpkg/x\t0.02s\n=== tail ===\n(2 in matches omitted)\nexit status 1") {
+		t.Fatalf("expected deduplicated matches and tail for failing check:\n%s", got)
+	}
+
+	// Empty checkAll([])
+	emptyCA := map[string]any{
+		"ok":          true,
+		"total":       0,
+		"passedCount": 0,
+		"failedCount": 0,
+		"results":     []any{},
+	}
+	if gotEmpty := renderInlineResult(emptyCA); gotEmpty != "ok=true passedCount=0 failedCount=0 total=0" {
+		t.Fatalf("unexpected empty checkAll rendering: %q", gotEmpty)
+	}
+}
+
+func TestExecFormatCheckNestedMapPromotion(t *testing.T) {
+	nested := map[string]any{
+		"step": "verify",
+		"check": map[string]any{
+			"ok":         false,
+			"code":       1,
+			"timedOut":   false,
+			"totalLines": 2,
+			"matchCount": 1,
+			"matches":    []string{"FAIL: quick"},
+			"tail":       []string{"FAIL: quick"},
+			"durationMs": 5,
+		},
+		"all": map[string]any{
+			"ok":          true,
+			"total":       1,
+			"passedCount": 1,
+			"failedCount": 0,
+			"results": []map[string]any{
+				{
+					"ok":         true,
+					"code":       0,
+					"timedOut":   false,
+					"totalLines": 1,
+					"matchCount": 0,
+					"matches":    []string{},
+					"tail":       []string{"ok"},
+					"durationMs": 4,
+					"cmd":        "true",
+				},
+			},
+		},
+	}
+
+	got := renderInlineResult(nested)
+	for _, want := range []string{
+		"=== all ===\nok=true passedCount=1 failedCount=0 total=1\n[1] PASS code=0 totalLines=1 durationMs=4 cmd=true",
+		"=== check ===\nok=false code=1 timedOut=false totalLines=2 matchCount=1 durationMs=5\n=== matches ===\nFAIL: quick\n(tail: all 1 in matches)",
+		`step: "verify"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q in nested map output:\n%s", want, got)
+		}
+	}
+}
+
+func TestExecFormatCheckLosslessJSONFallback(t *testing.T) {
+	validCheck := func() map[string]any {
+		return map[string]any{
+			"ok":         false,
+			"code":       1,
+			"timedOut":   false,
+			"totalLines": 2,
+			"matchCount": 1,
+			"matches":    []string{"FAIL: a"},
+			"tail":       []string{"FAIL: a"},
+			"durationMs": 10,
+		}
+	}
+
+	with := func(mutate func(m map[string]any)) map[string]any {
+		m := validCheck()
+		mutate(m)
+		return m
+	}
+
+	cases := []struct {
+		name string
+		val  any
+	}{
+		{name: "extra_key", val: with(func(m map[string]any) { m["extra"] = 1 })},
+		{name: "missing_durationMs", val: with(func(m map[string]any) { delete(m, "durationMs") })},
+		{name: "missing_tail", val: with(func(m map[string]any) { delete(m, "tail") })},
+		{name: "wrong_ok_type", val: with(func(m map[string]any) { m["ok"] = "false" })},
+		{name: "non_int_code", val: with(func(m map[string]any) { m["code"] = 1.5 })},
+		{name: "negative_totalLines", val: with(func(m map[string]any) { m["totalLines"] = -1 })},
+		{name: "negative_matchCount", val: with(func(m map[string]any) { m["matchCount"] = -1 })},
+		{name: "negative_durationMs", val: with(func(m map[string]any) { m["durationMs"] = -5 })},
+		{name: "matches_nil", val: with(func(m map[string]any) { m["matches"] = nil })},
+		{name: "matches_non_string_elem", val: with(func(m map[string]any) { m["matches"] = []any{"FAIL", 42} })},
+		{name: "matches_embedded_newline", val: with(func(m map[string]any) { m["matches"] = []string{"line1\nline2"} })},
+		{name: "tail_embedded_cr", val: with(func(m map[string]any) { m["tail"] = []string{"line1\rline2"} })},
+		{name: "cmd_embedded_newline", val: with(func(m map[string]any) { m["cmd"] = "echo a\necho b" })},
+		{name: "outputId_without_bytes", val: with(func(m map[string]any) { m["outputId"] = "out_123" })},
+		{name: "bytes_without_outputId", val: with(func(m map[string]any) { m["bytes"] = 100 })},
+		{name: "empty_outputId", val: with(func(m map[string]any) { m["outputId"] = ""; m["bytes"] = 10 })},
+		{name: "outputId_newline", val: with(func(m map[string]any) { m["outputId"] = "out_\n1"; m["bytes"] = 10 })},
+		{
+			name: "detached_check_result",
+			val: map[string]any{
+				"ok":         false,
+				"detached":   true,
+				"running":    true,
+				"jobId":      1,
+				"code":       0,
+				"timedOut":   false,
+				"totalLines": 0,
+				"matchCount": 0,
+				"matches":    []any{},
+				"tail":       []any{},
+			},
+		},
+		{
+			name: "checkAll_extra_key",
+			val: map[string]any{
+				"ok":          true,
+				"total":       0,
+				"passedCount": 0,
+				"failedCount": 0,
+				"results":     []any{},
+				"extra":       true,
+			},
+		},
+		{
+			name: "checkAll_count_mismatch",
+			val: map[string]any{
+				"ok":          false,
+				"total":       2,
+				"passedCount": 0,
+				"failedCount": 1,
+				"results":     []any{validCheck()},
+			},
+		},
+		{
+			name: "checkAll_ok_inconsistent",
+			val: map[string]any{
+				"ok":          true,
+				"total":       1,
+				"passedCount": 0,
+				"failedCount": 1,
+				"results":     []any{validCheck()},
+			},
+		},
+		{
+			name: "checkAll_non_check_element",
+			val: map[string]any{
+				"ok":          true,
+				"total":       1,
+				"passedCount": 1,
+				"failedCount": 0,
+				"results":     []any{map[string]any{"foo": "bar"}},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := renderInlineResult(tc.val)
+			want := marshalCompactNoEscape(tc.val)
+			if got != want {
+				t.Fatalf("expected lossless JSON fallback:\ngot:  %s\nwant: %s", got, want)
+			}
+		})
+	}
+}
+
+func TestExecFormatCheckAndCheckAllBudgetCompactionAndCaching(t *testing.T) {
+	dir := t.TempDir()
+
+	bigMatches := make([]string, 200)
+	for i := range bigMatches {
+		bigMatches[i] = fmt.Sprintf("pkg/service/handler_test.go:%d: FAIL assertion mismatch expected=%q actual=%q", i+1, "alpha-value-β", "gamma-value-δ")
+	}
+	bigTail := make([]string, 50)
+	for i := range bigTail {
+		bigTail[i] = fmt.Sprintf("tail line %03d: extra context detail for package verification", i+1)
+	}
+
+	bigCheck := map[string]any{
+		"ok":         false,
+		"code":       1,
+		"timedOut":   false,
+		"totalLines": 500,
+		"matchCount": len(bigMatches),
+		"matches":    bigMatches,
+		"tail":       bigTail,
+		"durationMs": 321,
+		"outputId":   "out_cmdfull",
+		"bytes":      25000,
+		"cmd":        "go test ./...",
+	}
+
+	t.Run("oversized_top_level_check", func(t *testing.T) {
+		res := ExecResult{
+			Result:      bigCheck,
+			SessionId:   "sess-chk-compact",
+			resolvedCwd: dir,
+			maxOut:      defaultMaxOutByte,
+		}
+		cacheTruncatedInlineResult(&res, "sess-chk-compact", dir)
+		formatted := formatExecResult(res)
+		if len(formatted) > maxOutByteLimit {
+			t.Fatalf("formatted output exceeded %d bytes: got %d", maxOutByteLimit, len(formatted))
+		}
+		if !utf8.ValidString(formatted) {
+			t.Fatalf("formatted output is not valid UTF-8")
+		}
+		if res.resultOutputId == "" {
+			t.Fatalf("expected oversized check result to be cached under resultOutputId")
+		}
+		for _, want := range []string{
+			"ok=false code=1 timedOut=false totalLines=500 matchCount=200 durationMs=321 outputId=out_cmdfull bytes=25000 cmd=go test ./...",
+			"=== matches ===\n",
+			"=== tail ===\n",
+			"... (+",
+			res.resultOutputId,
+		} {
+			if !strings.Contains(formatted, want) {
+				t.Fatalf("expected %q in compacted check output:\n%s", want, formatted[:min(600, len(formatted))])
+			}
+		}
+		cached, ok := globalOutputCache.get(res.resultOutputId, "sess-chk-compact", dir)
+		if !ok {
+			t.Fatalf("expected cached full output for %q", res.resultOutputId)
+		}
+		if want := renderInlineResult(bigCheck); cached != want {
+			t.Fatalf("cached full output mismatch: got len=%d want len=%d", len(cached), len(want))
+		}
+	})
+
+	t.Run("oversized_top_level_checkAll", func(t *testing.T) {
+		passItem := map[string]any{
+			"ok":         true,
+			"code":       0,
+			"timedOut":   false,
+			"totalLines": 12,
+			"matchCount": 0,
+			"matches":    []string{},
+			"tail":       []string{"ok"},
+			"durationMs": 40,
+			"cmd":        "go vet ./...",
+		}
+		bigCheckAll := map[string]any{
+			"ok":          false,
+			"total":       2,
+			"passedCount": 1,
+			"failedCount": 1,
+			"results":     []any{passItem, bigCheck},
+		}
+		res := ExecResult{
+			Result:      bigCheckAll,
+			SessionId:   "sess-chkall-compact",
+			resolvedCwd: dir,
+			maxOut:      defaultMaxOutByte,
+		}
+		cacheTruncatedInlineResult(&res, "sess-chkall-compact", dir)
+		formatted := formatExecResult(res)
+		if len(formatted) > maxOutByteLimit {
+			t.Fatalf("formatted checkAll exceeded %d bytes: got %d", maxOutByteLimit, len(formatted))
+		}
+		if !utf8.ValidString(formatted) {
+			t.Fatalf("formatted checkAll is not valid UTF-8")
+		}
+		if res.resultOutputId == "" {
+			t.Fatalf("expected oversized checkAll result to be cached under resultOutputId")
+		}
+		for _, want := range []string{
+			"ok=false passedCount=1 failedCount=1 total=2\n",
+			"[1] PASS code=0 totalLines=12 durationMs=40 cmd=go vet ./...\n",
+			"[2] FAIL ok=false code=1 timedOut=false",
+			"... (+",
+			res.resultOutputId,
+		} {
+			if !strings.Contains(formatted, want) {
+				t.Fatalf("expected %q in compacted checkAll output:\n%s", want, formatted[:min(600, len(formatted))])
+			}
+		}
+		cached, ok := globalOutputCache.get(res.resultOutputId, "sess-chkall-compact", dir)
+		if !ok || cached != renderInlineResult(bigCheckAll) {
+			t.Fatalf("cached full checkAll output missing or mismatched")
+		}
+	})
+
+	t.Run("oversized_nested_map_with_check", func(t *testing.T) {
+		nested := map[string]any{
+			"edited": 3,
+			"check":  bigCheck,
+		}
+		res := ExecResult{
+			Result:      nested,
+			SessionId:   "sess-nested-chk",
+			resolvedCwd: dir,
+			maxOut:      defaultMaxOutByte,
+		}
+		cacheTruncatedInlineResult(&res, "sess-nested-chk", dir)
+		formatted := formatExecResult(res)
+		if len(formatted) > maxOutByteLimit {
+			t.Fatalf("formatted nested check exceeded %d bytes: got %d", maxOutByteLimit, len(formatted))
+		}
+		if !utf8.ValidString(formatted) {
+			t.Fatalf("formatted nested check is not valid UTF-8")
+		}
+		for _, want := range []string{
+			"=== check ===\n",
+			"edited: 3",
+			"(all 2 keys preserved)",
+			res.resultOutputId,
+		} {
+			if !strings.Contains(formatted, want) {
+				t.Fatalf("expected %q in compacted nested check output:\n%s", want, formatted[:min(600, len(formatted))])
+			}
+		}
+	})
+}
+
+func TestExecFormatCheckAndCheckAllEndToEndJSCompatAndTokenSavings(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Verify JS object contract (enumerable keys, array types, non-enumerable streams) is unchanged.
+	compatRes := runCodeExec(ExecRequest{
+		Cwd: dir,
+		Code: `
+			const r = sh.check("printf 'ok line\\nFAIL: alpha mismatch\\nFAIL: beta mismatch\\n'; exit 1");
+			({
+				keys: Object.keys(r).sort(),
+				ok: r.ok,
+				code: r.code,
+				matchesIsArr: Array.isArray(r.matches),
+				tailIsArr: Array.isArray(r.tail),
+				matchLen: r.matches.length,
+				tailLen: r.tail.length,
+				hasStdout: typeof r.stdout === "string" && r.stdout.indexOf("FAIL: alpha") >= 0,
+				hasOut: typeof r.out === "string" && r.out.indexOf("FAIL: beta") >= 0,
+				stdoutEnum: Object.prototype.propertyIsEnumerable.call(r, "stdout"),
+				outEnum: Object.prototype.propertyIsEnumerable.call(r, "out"),
+			});
+		`,
+	})
+	if compatRes.Error != "" {
+		t.Fatalf("JS compat script failed: %s", compatRes.Error)
+	}
+	cm := compatRes.Result.(map[string]any)
+	if cm["ok"] != false || cm["code"] != int64(1) || cm["matchesIsArr"] != true || cm["tailIsArr"] != true ||
+		cm["hasStdout"] != true || cm["hasOut"] != true || cm["stdoutEnum"] != false || cm["outEnum"] != false {
+		t.Fatalf("unexpected JS compat result: %#v", cm)
+	}
+
+	// 2. Reference failing go test sh.check fixture (~3KB JSON, 14/14 tail lines in matches): >= 50% estimated token reduction.
+	failLines := []string{
+		"\torder_test.go:42: FAIL: subtotal mismatch: got {\"subtotal\":\"12500\",\"currency\":\"USD\"}, want {\"subtotal\":\"1250\",\"currency\":\"USD\"}",
+		"--- FAIL: TestOrderTotalCalculation (0.01s)",
+		"\tinvoice_test.go:88: ERROR: tax basis points rounding failed: got {\"tax\":\"199\",\"region\":\"US-CA\"}, want {\"tax\":\"200\",\"region\":\"US-CA\"}",
+		"--- FAIL: TestInvoiceTaxRounding (0.01s)",
+		"\trefund_test.go:114: FAIL: duplicate refund key \"ref_001\" accepted twice: payload={\"id\":\"ref_001\",\"status\":\"settled\"}",
+		"--- FAIL: TestRefundIdempotency (0.02s)",
+		"\tledger_test.go:203: ERROR: unbalanced journal entry: debit=\"500\", credit=\"495\", account=\"ar_100\", ref=\"jrn_88\"",
+		"--- FAIL: TestLedgerBalanceCheck (0.01s)",
+		"\twebhook_test.go:57: FAIL: signature header \"X-Sig-256\" mismatch: got \"sha256=abcdef01\", want \"sha256=98765432\"",
+		"--- FAIL: TestWebhookSignature (0.01s)",
+		"\tpayout_test.go:91: ERROR: negative payout amount \"-42\" rejected late: merchant=\"m_77\", batch=\"p_12\"",
+		"--- FAIL: TestPayoutValidation (0.01s)",
+		"FAIL",
+		"FAIL\texample.com/billing/internal/orders\t0.064s",
+	}
+	mustWriteFile(t, filepath.Join(dir, "fail.log"), strings.Join(failLines, "\n")+"\n")
+	failCmd := "cat fail.log; exit 1"
+
+	resCheck := runCodeExec(ExecRequest{
+		Cwd:  dir,
+		Code: fmt.Sprintf(`sh.check(%q)`, failCmd),
+	})
+	if resCheck.Error != "" {
+		t.Fatalf("sh.check failed: %s", resCheck.Error)
+	}
+	plainCheck := renderInlineResult(resCheck.Result)
+	jsonCheck := marshalCompactNoEscape(resCheck.Result)
+	plainCheckTok := bench.EstimateTokens(plainCheck)
+	jsonCheckTok := bench.EstimateTokens(jsonCheck)
+	checkSavings := float64(jsonCheckTok-plainCheckTok) / float64(jsonCheckTok)
+	t.Logf("sh.check failing fixture: plain=%dB (%d tok) vs json=%dB (%d tok), savings=%.1f%%",
+		len(plainCheck), plainCheckTok, len(jsonCheck), jsonCheckTok, checkSavings*100)
+	if checkSavings < 0.50 {
+		t.Fatalf("expected >= 50%% token savings on failing sh.check, got %.1f%% (plain=%d tok, json=%d tok)\nplain:\n%s",
+			checkSavings*100, plainCheckTok, jsonCheckTok, plainCheck)
+	}
+
+	// 3. Reference 3-check mixed pass/fail sh.checkAll fixture: >= 40% estimated token reduction.
+	resCheckAll := runCodeExec(ExecRequest{
+		Cwd: dir,
+		Code: fmt.Sprintf(`sh.checkAll([
+			"printf 'vet ok: 0 issues\\nchecked 24 packages\\n'",
+			"printf 'build ok: bin/server\\n'",
+			%q
+		])`, failCmd),
+	})
+	if resCheckAll.Error != "" {
+		t.Fatalf("sh.checkAll failed: %s", resCheckAll.Error)
+	}
+	plainAll := renderInlineResult(resCheckAll.Result)
+	jsonAll := marshalCompactNoEscape(resCheckAll.Result)
+	plainAllTok := bench.EstimateTokens(plainAll)
+	jsonAllTok := bench.EstimateTokens(jsonAll)
+	allSavings := float64(jsonAllTok-plainAllTok) / float64(jsonAllTok)
+	t.Logf("sh.checkAll 3-check fixture: plain=%dB (%d tok) vs json=%dB (%d tok), savings=%.1f%%",
+		len(plainAll), plainAllTok, len(jsonAll), jsonAllTok, allSavings*100)
+	if allSavings < 0.40 {
+		t.Fatalf("expected >= 40%% token savings on 3-check sh.checkAll, got %.1f%% (plain=%d tok, json=%d tok)\nplain:\n%s",
+			allSavings*100, plainAllTok, jsonAllTok, plainAll)
+	}
+}
+
