@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1643,4 +1644,382 @@ func TestOpenZipEntryFallback_IsolatedFromCreatorInitReaderAndEnforcesQuota(t *t
 	if _, err := openZipEntryFallback(zaB, idx, zf, tinyLedger); err == nil || !strings.Contains(err.Error(), "file read byte quota exceeded") {
 		t.Fatalf("expected quota error on fallback reopen, got: %v", err)
 	}
+}
+
+func buildSyntheticTLV(tag uint16, payload []byte) []byte {
+	buf := make([]byte, 4+len(payload))
+	binary.LittleEndian.PutUint16(buf[0:2], tag)
+	binary.LittleEndian.PutUint16(buf[2:4], uint16(len(payload)))
+	copy(buf[4:], payload)
+	return buf
+}
+
+func buildSyntheticCDHeader(name string, compSize32, uncompSize32, headerOff32 uint32, extra, comment []byte) []byte {
+	const (
+		cdHeaderSig = 0x02014b50
+		cdHeaderLen = 46
+	)
+	buf := make([]byte, cdHeaderLen+len(name)+len(extra)+len(comment))
+	binary.LittleEndian.PutUint32(buf[0:4], cdHeaderSig)
+	binary.LittleEndian.PutUint32(buf[20:24], compSize32)
+	binary.LittleEndian.PutUint32(buf[24:28], uncompSize32)
+	binary.LittleEndian.PutUint16(buf[28:30], uint16(len(name)))
+	binary.LittleEndian.PutUint16(buf[30:32], uint16(len(extra)))
+	binary.LittleEndian.PutUint16(buf[32:34], uint16(len(comment)))
+	binary.LittleEndian.PutUint32(buf[42:46], headerOff32)
+	off := cdHeaderLen
+	copy(buf[off:], name)
+	off += len(name)
+	copy(buf[off:], extra)
+	off += len(extra)
+	copy(buf[off:], comment)
+	return buf
+}
+
+func stubZipFiles(names ...string) []*zip.File {
+	files := make([]*zip.File, len(names))
+	for i, name := range names {
+		files[i] = &zip.File{FileHeader: zip.FileHeader{Name: name}}
+	}
+	return files
+}
+
+func appendUint64LE(dst []byte, vals ...uint64) []byte {
+	for _, v := range vals {
+		dst = binary.LittleEndian.AppendUint64(dst, v)
+	}
+	return dst
+}
+
+func TestParseZipHeaderOffsetsAt_Zip64AndGuards(t *testing.T) {
+	const (
+		uint32Max  = 0xffffffff
+		zip64Tag   = 0x0001
+		otherTagA  = 0x5455
+		otherTagB  = 0x7875
+		bigOffset1 = uint64(5_000_000_000)
+	)
+
+	nonZip64Prefix := append(
+		buildSyntheticTLV(otherTagA, []byte{1, 2, 3, 4, 5}),
+		buildSyntheticTLV(otherTagB, []byte{9, 8})...,
+	)
+
+	t.Run("valid_zip64_sentinel_combinations_and_tlv_skip", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			uncompSize32 uint32
+			compSize32   uint32
+			z64Payload   []byte
+			baseOffset   int64
+			wantOffset   int64
+		}{
+			{
+				name:         "neither_size_sentinel",
+				uncompSize32: 128,
+				compSize32:   64,
+				z64Payload:   appendUint64LE(nil, bigOffset1),
+				baseOffset:   0,
+				wantOffset:   int64(bigOffset1),
+			},
+			{
+				name:         "uncomp_size_sentinel_only",
+				uncompSize32: uint32Max,
+				compSize32:   64,
+				z64Payload:   appendUint64LE(nil, 1<<34, bigOffset1+1),
+				baseOffset:   0,
+				wantOffset:   int64(bigOffset1 + 1),
+			},
+			{
+				name:         "comp_size_sentinel_only",
+				uncompSize32: 128,
+				compSize32:   uint32Max,
+				z64Payload:   appendUint64LE(nil, 1<<33, bigOffset1+2),
+				baseOffset:   0,
+				wantOffset:   int64(bigOffset1 + 2),
+			},
+			{
+				name:         "both_size_sentinels",
+				uncompSize32: uint32Max,
+				compSize32:   uint32Max,
+				z64Payload:   appendUint64LE(nil, 1<<35, 1<<34, bigOffset1+3),
+				baseOffset:   0,
+				wantOffset:   int64(bigOffset1 + 3),
+			},
+			{
+				name:         "both_size_sentinels_with_nonzero_baseOffset",
+				uncompSize32: uint32Max,
+				compSize32:   uint32Max,
+				z64Payload:   appendUint64LE(nil, 1<<35, 1<<34, bigOffset1+4),
+				baseOffset:   32,
+				wantOffset:   int64(bigOffset1+4) + 32,
+			},
+			{
+				name:         "max_int64_offset_with_zero_baseOffset",
+				uncompSize32: 10,
+				compSize32:   10,
+				z64Payload:   appendUint64LE(nil, uint64(math.MaxInt64)),
+				baseOffset:   0,
+				wantOffset:   math.MaxInt64,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				extra := append(append([]byte(nil), nonZip64Prefix...), buildSyntheticTLV(zip64Tag, tc.z64Payload)...)
+				cd := buildSyntheticCDHeader("big.bin", tc.compSize32, tc.uncompSize32, uint32Max, extra, []byte("cmt"))
+				tailBuf := make([]byte, int(tc.baseOffset)+len(cd))
+				copy(tailBuf[tc.baseOffset:], cd)
+
+				got := parseZipHeaderOffsetsAt(tailBuf, tc.baseOffset, stubZipFiles("big.bin"))
+				if len(got) != 1 || got[0] != tc.wantOffset {
+					t.Fatalf("parseZipHeaderOffsetsAt got %v, want [%d]", got, tc.wantOffset)
+				}
+			})
+		}
+	})
+
+	t.Run("multi_entry_mixed_32bit_and_zip64", func(t *testing.T) {
+		e1 := buildSyntheticCDHeader("small.txt", 10, 20, 1234, buildSyntheticTLV(otherTagA, []byte{1, 2}), []byte("c1"))
+		e2Extra := append(append([]byte(nil), nonZip64Prefix...), buildSyntheticTLV(zip64Tag, appendUint64LE(nil, 1<<33, bigOffset1))...)
+		e2 := buildSyntheticCDHeader("huge.bin", 50, uint32Max, uint32Max, e2Extra, nil)
+		const baseOff = int64(16)
+		tailBuf := make([]byte, int(baseOff)+len(e1)+len(e2))
+		copy(tailBuf[baseOff:], e1)
+		copy(tailBuf[int(baseOff)+len(e1):], e2)
+
+		got := parseZipHeaderOffsetsAt(tailBuf, baseOff, stubZipFiles("small.txt", "huge.bin"))
+		if len(got) != 2 || got[0] != 1234+baseOff || got[1] != int64(bigOffset1)+baseOff {
+			t.Fatalf("got %v, want [%d %d]", got, 1234+baseOff, int64(bigOffset1)+baseOff)
+		}
+	})
+
+	t.Run("invalid_and_overflow_cases_return_nil", func(t *testing.T) {
+		validZ64CD := buildSyntheticCDHeader(
+			"entry.bin", 10, 20, uint32Max,
+			buildSyntheticTLV(zip64Tag, appendUint64LE(nil, bigOffset1)),
+			nil,
+		)
+
+		badSigCD := append([]byte(nil), validZ64CD...)
+		binary.LittleEndian.PutUint32(badSigCD[0:4], 0xdeadbeef)
+
+		truncBodyCD := append([]byte(nil), validZ64CD[:len(validZ64CD)-1]...)
+
+		// TLV header declares payload size 16, but only 6 bytes follow.
+		truncTLVExtra := make([]byte, 4+6)
+		binary.LittleEndian.PutUint16(truncTLVExtra[0:2], zip64Tag)
+		binary.LittleEndian.PutUint16(truncTLVExtra[2:4], 16)
+
+		cases := []struct {
+			name       string
+			tailBuf    []byte
+			baseOffset int64
+			files      []*zip.File
+		}{
+			{
+				name:       "negative_baseOffset",
+				tailBuf:    validZ64CD,
+				baseOffset: -1,
+				files:      stubZipFiles("entry.bin"),
+			},
+			{
+				name:       "baseOffset_past_tailBuf",
+				tailBuf:    validZ64CD,
+				baseOffset: int64(len(validZ64CD)) + 1,
+				files:      stubZipFiles("entry.bin"),
+			},
+			{
+				name:       "truncated_cd_header",
+				tailBuf:    validZ64CD[:45],
+				baseOffset: 0,
+				files:      stubZipFiles("entry.bin"),
+			},
+			{
+				name:       "bad_cd_signature",
+				tailBuf:    badSigCD,
+				baseOffset: 0,
+				files:      stubZipFiles("entry.bin"),
+			},
+			{
+				name:       "truncated_entry_body",
+				tailBuf:    truncBodyCD,
+				baseOffset: 0,
+				files:      stubZipFiles("entry.bin"),
+			},
+			{
+				name:       "entry_name_mismatch",
+				tailBuf:    validZ64CD,
+				baseOffset: 0,
+				files:      stubZipFiles("different.bin"),
+			},
+			{
+				name:       "truncated_tlv_payload",
+				tailBuf:    buildSyntheticCDHeader("entry.bin", 10, 20, uint32Max, truncTLVExtra, nil),
+				baseOffset: 0,
+				files:      stubZipFiles("entry.bin"),
+			},
+			{
+				name:       "short_zip64_field_during_uncomp_skip",
+				tailBuf:    buildSyntheticCDHeader("entry.bin", 10, uint32Max, uint32Max, buildSyntheticTLV(zip64Tag, make([]byte, 4)), nil),
+				baseOffset: 0,
+				files:      stubZipFiles("entry.bin"),
+			},
+			{
+				name:       "short_zip64_field_during_comp_skip",
+				tailBuf:    buildSyntheticCDHeader("entry.bin", uint32Max, 10, uint32Max, buildSyntheticTLV(zip64Tag, make([]byte, 4)), nil),
+				baseOffset: 0,
+				files:      stubZipFiles("entry.bin"),
+			},
+			{
+				name:       "short_zip64_field_during_comp_skip_after_uncomp",
+				tailBuf:    buildSyntheticCDHeader("entry.bin", uint32Max, uint32Max, uint32Max, buildSyntheticTLV(zip64Tag, make([]byte, 12)), nil),
+				baseOffset: 0,
+				files:      stubZipFiles("entry.bin"),
+			},
+			{
+				name:       "short_zip64_field_missing_offset_bytes_after_skips",
+				tailBuf:    buildSyntheticCDHeader("entry.bin", uint32Max, uint32Max, uint32Max, buildSyntheticTLV(zip64Tag, make([]byte, 20)), nil),
+				baseOffset: 0,
+				files:      stubZipFiles("entry.bin"),
+			},
+			{
+				name:       "missing_zip64_tag_empty_extra",
+				tailBuf:    buildSyntheticCDHeader("entry.bin", 10, 20, uint32Max, nil, nil),
+				baseOffset: 0,
+				files:      stubZipFiles("entry.bin"),
+			},
+			{
+				name:       "missing_zip64_tag_only_other_tlvs",
+				tailBuf:    buildSyntheticCDHeader("entry.bin", 10, 20, uint32Max, nonZip64Prefix, nil),
+				baseOffset: 0,
+				files:      stubZipFiles("entry.bin"),
+			},
+			{
+				name:       "missing_zip64_tag_trailing_short_extra",
+				tailBuf:    buildSyntheticCDHeader("entry.bin", 10, 20, uint32Max, []byte{0x01, 0x00, 0x08}, nil),
+				baseOffset: 0,
+				files:      stubZipFiles("entry.bin"),
+			},
+			{
+				name:       "rawOff_exceeds_max_int64",
+				tailBuf:    buildSyntheticCDHeader("entry.bin", 10, 20, uint32Max, buildSyntheticTLV(zip64Tag, appendUint64LE(nil, uint64(math.MaxInt64)+1)), nil),
+				baseOffset: 0,
+				files:      stubZipFiles("entry.bin"),
+			},
+			{
+				name: "headerOff_plus_baseOffset_overflows_int64",
+				tailBuf: append(
+					make([]byte, 16),
+					buildSyntheticCDHeader("entry.bin", 10, 20, uint32Max, buildSyntheticTLV(zip64Tag, appendUint64LE(nil, uint64(math.MaxInt64))), nil)...,
+				),
+				baseOffset: 16,
+				files:      stubZipFiles("entry.bin"),
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := parseZipHeaderOffsetsAt(tc.tailBuf, tc.baseOffset, tc.files); got != nil {
+					t.Fatalf("expected nil for %s, got %v", tc.name, got)
+				}
+			})
+		}
+	})
+}
+
+func TestParseZipHeaderOffsets_FallbackAndEntryDataOffset(t *testing.T) {
+	const (
+		uint32Max  = 0xffffffff
+		zip64Tag   = 0x0001
+		bigOffset1 = uint64(5_000_000_000)
+	)
+	cd := buildSyntheticCDHeader(
+		"payload.bin", 10, 20, uint32Max,
+		buildSyntheticTLV(zip64Tag, appendUint64LE(nil, bigOffset1)),
+		nil,
+	)
+	files := stubZipFiles("payload.bin")
+
+	t.Run("empty_files_returns_nil", func(t *testing.T) {
+		if got := parseZipHeaderOffsets(cd, 0, int64(len(cd)), int64(len(cd)), nil); got != nil {
+			t.Fatalf("expected nil for empty files, got %v", got)
+		}
+	})
+
+	t.Run("negative_baseOffset_returns_nil", func(t *testing.T) {
+		if got := parseZipHeaderOffsets(cd, 100, int64(len(cd)), 50, files); got != nil {
+			t.Fatalf("expected nil for negative baseOffset, got %v", got)
+		}
+	})
+
+	t.Run("sfx_nonzero_baseOffset_succeeds_without_fallback", func(t *testing.T) {
+		const sfxPrefix = int64(24)
+		tailBuf := make([]byte, int(sfxPrefix)+len(cd))
+		copy(tailBuf[sfxPrefix:], cd)
+		cdOffset := int64(100)
+		cdSize := int64(len(cd))
+		eocdOffset := cdOffset + cdSize + sfxPrefix
+
+		got := parseZipHeaderOffsets(tailBuf, cdOffset, cdSize, eocdOffset, files)
+		want := int64(bigOffset1) + sfxPrefix
+		if len(got) != 1 || got[0] != want {
+			t.Fatalf("got %v, want [%d]", got, want)
+		}
+	})
+
+	t.Run("zip64_layout_baseOffset_fails_and_falls_back_to_zero", func(t *testing.T) {
+		// Simulate Zip64 EOCD + Locator (76 bytes) sitting between CD and standard EOCD:
+		// eocdOffset - cdSize - cdOffset == 76 (> 0), while CD bytes sit at index 0 of tailBuf.
+		const z64BetweenLen = int64(76)
+		tailBuf := make([]byte, len(cd)+int(z64BetweenLen))
+		copy(tailBuf[0:], cd)
+		cdOffset := int64(100)
+		cdSize := int64(len(cd))
+		eocdOffset := cdOffset + cdSize + z64BetweenLen
+
+		got := parseZipHeaderOffsets(tailBuf, cdOffset, cdSize, eocdOffset, files)
+		if len(got) != 1 || got[0] != int64(bigOffset1) {
+			t.Fatalf("expected fallback to offset 0 returning [%d], got %v", bigOffset1, got)
+		}
+	})
+
+	t.Run("nil_headerOffsets_falls_back_to_f_DataOffset", func(t *testing.T) {
+		// Confirm that when parseZipHeaderOffsetsAt returns nil (e.g. truncated Zip64 extra field),
+		// cachedZipArchive.entryDataOffset falls back cleanly to f.DataOffset().
+		shortZ64CD := buildSyntheticCDHeader("hello.txt", uint32Max, uint32Max, uint32Max, buildSyntheticTLV(zip64Tag, make([]byte, 20)), nil)
+		headerOffsets := parseZipHeaderOffsetsAt(shortZ64CD, 0, stubZipFiles("hello.txt"))
+		if headerOffsets != nil {
+			t.Fatalf("expected nil headerOffsets for truncated Zip64 extra field, got %v", headerOffsets)
+		}
+
+		ws := t.TempDir()
+		zipPath := filepath.Join(ws, "fallback.zip")
+		writeTestZip(t, zipPath, []zipTestEntry{{name: "hello.txt", data: []byte("hello fallback")}})
+
+		cache := newZipArchiveCache(4)
+		defer cache.closeAll()
+		za, err := cache.get(zipPath, false, nil)
+		if err != nil {
+			t.Fatalf("cache.get: %v", err)
+		}
+		za.headerOffsets = headerOffsets // nil
+		za.dataOffsets = nil
+
+		idx, zf := za.findEntryWithIndex("hello.txt")
+		if zf == nil {
+			t.Fatalf("missing hello.txt")
+		}
+		wantOff, err := zf.DataOffset()
+		if err != nil {
+			t.Fatalf("zf.DataOffset: %v", err)
+		}
+		gotOff, err := za.entryDataOffset(idx, zf)
+		if err != nil {
+			t.Fatalf("entryDataOffset fallback failed: %v", err)
+		}
+		if gotOff != wantOff {
+			t.Fatalf("entryDataOffset got %d, want %d", gotOff, wantOff)
+		}
+	})
 }
