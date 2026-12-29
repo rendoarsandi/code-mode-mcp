@@ -9,8 +9,8 @@
   - Avoid JS escaping retries by passing Go, backtick, or multiline files via top-level `files: [{path,content}]` or `vars` with `fs.write` (never JS template literals/`String.raw`), using `fs.editLines(path, start, end, replacement, { expectStart, expectEnd })` or array `.join("\n")` when editing blocks with backticks or nested quotes, and using `dryRun: true` before risky bulk refactors.
 - **Native tools only where Code Mode is not suitable:**
   - Default to native `run_command` for builds, linters, full test suites, dev servers, and worktree git commands so long-running processes run visibly/asynchronously without blocking inside an MCP call; scope `code_exec` `sh.run` / `sh.check` to short, filtered verification scripts or single-turn edit-and-verify loops where output stays compact.
-  - Use native `read_file` for binary/media files (images, PDFs, audio, video), MCP tool schema files, out-of-jail files/logs (e.g., `~/.gemini/...`), full `>8KB` files when avoiding multi-call paging, or when `code-mode` MCP is unavailable.
-  - Fallback to native `edit_file` / `write_file` for quick single-file edits (with unique `Target` strings), when `code-mode` MCP is unavailable, the file is outside the workspace jail, or a `code_exec` edit hits escaping friction.
+  - Use native `read_file` only for binary/media files (images, PDFs, audio, video), MCP tool schema files, out-of-jail files/logs (e.g., `~/.gemini/...`), or when `code-mode` MCP is unavailable.
+  - Fallback to native `edit_file` / `write_file` only when `code-mode` MCP is unavailable, the file is outside the workspace jail, or a `code_exec` edit hits escaping friction.
 
 ## Repository Structure
 - Root (`package main`):
