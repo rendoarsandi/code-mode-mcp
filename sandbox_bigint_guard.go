@@ -1284,7 +1284,14 @@ func (r *biRewriter) stepBackOpenParen(pos int) (int, bool) {
 			}
 			lineEnd := i - step
 			lineStart := lineEnd
-			for lineStart > 0 && s[lineStart-1] != '\n' && s[lineStart-1] != '\r' {
+			for lineStart > 0 {
+				prev := s[lineStart-1]
+				if prev == '\n' || prev == '\r' {
+					break
+				}
+				if lineStart >= 3 && s[lineStart-3] == 0xE2 && s[lineStart-2] == 0x80 && (prev == 0xA8 || prev == 0xA9) {
+					break
+				}
 				lineStart--
 			}
 			if commentIdx := findLineCommentStart(s[lineStart:lineEnd]); commentIdx >= 0 {
@@ -1304,21 +1311,76 @@ func (r *biRewriter) stepBackOpenParen(pos int) (int, bool) {
 
 func findLineCommentStart(line string) int {
 	inBlock := false
+	var quote byte
+	inTemplate := false
+	var tmplBraces []int
 	for i := 0; i < len(line); i++ {
+		c := line[i]
 		if inBlock {
-			if i+1 < len(line) && line[i] == '*' && line[i+1] == '/' {
+			if c == '*' && i+1 < len(line) && line[i+1] == '/' {
 				inBlock = false
 				i++
 			}
 			continue
 		}
-		if i+1 < len(line) && line[i] == '/' && line[i+1] == '*' {
-			inBlock = true
-			i++
+		if quote != 0 {
+			if c == '\\' {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
 			continue
 		}
-		if i+1 < len(line) && line[i] == '/' && line[i+1] == '/' {
-			return i
+		if inTemplate {
+			if c == '\\' {
+				i++
+				continue
+			}
+			if c == '`' {
+				inTemplate = false
+				continue
+			}
+			if c == '$' && i+1 < len(line) && line[i+1] == '{' {
+				inTemplate = false
+				tmplBraces = append(tmplBraces, 0)
+				i++
+			}
+			continue
+		}
+		if len(tmplBraces) > 0 {
+			if c == '{' {
+				tmplBraces[len(tmplBraces)-1]++
+				continue
+			}
+			if c == '}' {
+				if tmplBraces[len(tmplBraces)-1] == 0 {
+					tmplBraces = tmplBraces[:len(tmplBraces)-1]
+					inTemplate = true
+				} else {
+					tmplBraces[len(tmplBraces)-1]--
+				}
+				continue
+			}
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			continue
+		}
+		if c == '`' {
+			inTemplate = true
+			continue
+		}
+		if c == '/' && i+1 < len(line) {
+			if line[i+1] == '*' {
+				inBlock = true
+				i++
+				continue
+			}
+			if line[i+1] == '/' {
+				return i
+			}
 		}
 	}
 	return -1
@@ -1332,15 +1394,30 @@ func (r *biRewriter) expandBinarySpan(lStart, lEnd, rStart, rEnd int, opStr stri
 		return lStart, rEnd, lEnd, rStart
 	}
 	i := lEnd
-	closeL := 0
+	newStart = lStart
 	afterLeftClose = lEnd
 	for {
 		j := r.skipWSAndCommentsFwd(i, rStart)
 		if j < rStart && s[j] == ')' {
-			closeL++
+			if prev, ok := r.stepBackOpenParen(newStart); ok {
+				newStart = prev
+				i = j + 1
+				afterLeftClose = i
+				continue
+			}
+			// stepBackOpenParen stopped early: do not advance afterLeftClose past
+			// an unmatched ')', but skip remaining ')' so opStr can still be located.
 			i = j + 1
-			afterLeftClose = i
-			continue
+			for {
+				j2 := r.skipWSAndCommentsFwd(i, rStart)
+				if j2 < rStart && s[j2] == ')' {
+					i = j2 + 1
+					continue
+				}
+				i = j2
+				break
+			}
+			break
 		}
 		i = j
 		break
@@ -1365,14 +1442,6 @@ func (r *biRewriter) expandBinarySpan(lStart, lEnd, rStart, rEnd int, opStr stri
 		}
 		if firstOpen >= 0 {
 			beforeRightOpen = firstOpen
-		}
-	}
-	newStart = lStart
-	for n := 0; n < closeL; n++ {
-		if prev, ok := r.stepBackOpenParen(newStart); ok {
-			newStart = prev
-		} else {
-			break
 		}
 	}
 	newEnd = rEnd
@@ -1957,7 +2026,13 @@ func (r *biRewriter) rewriteDirectEvalCall(n *ast.CallExpression) (int, int) {
 			as, ae := r.walkExpr(a)
 			ac := r.render(as, ae, mark)
 			r.edits = r.edits[:mark]
-			sb.WriteString(ac)
+			if _, isSp := a.(*ast.SpreadElement); isSp {
+				sb.WriteString("...(")
+				sb.WriteString(ac)
+				sb.WriteString(")")
+			} else {
+				sb.WriteString(ac)
+			}
 		}
 		if useDirectArrow {
 			arrArg := h + ".ea([" + sb.String() + "], true)"
