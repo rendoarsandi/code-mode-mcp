@@ -1028,19 +1028,39 @@ func (g *goDeclScanner) next() {
 // automatic semicolon insertion. On success, g.tok is the token immediately
 // following the matching `}` and endLine is the 1-based line number of that `}`.
 func (g *goDeclScanner) skipBraces() (int, bool) {
-	if g.tok != token.LBRACE {
+	return g.skipBalanced(token.LBRACE)
+}
+
+// skipBalanced skips a balanced `{ ... }`, `( ... )`, or `[ ... ]` block
+// starting at openTok without allocating per-token strings inside the block,
+// then advances the lexer past the closing delimiter with insertSemi=true to
+// preserve automatic semicolon insertion. On success, g.tok is the token
+// immediately following the matching closing delimiter and endLine is its
+// 1-based line number.
+func (g *goDeclScanner) skipBalanced(openTok token.Token) (int, bool) {
+	if g.tok != openTok {
 		return 0, false
 	}
-	lbraceOff := g.tokStart
-	lbraceLine := g.tokLine
+	braceDepth := 0
+	parenDepth := 0
+	brackDepth := 0
+	switch openTok {
+	case token.LBRACE:
+		braceDepth = 1
+	case token.LPAREN:
+		parenDepth = 1
+	case token.LBRACK:
+		brackDepth = 1
+	default:
+		return 0, false
+	}
+
+	openOff := g.tokStart
+	openLine := g.tokLine
 	src := g.src
 	n := len(src)
 
-	braceDepth := 1
-	parenDepth := 0
-	brackDepth := 0
-
-	for i := lbraceOff + 1; i < n; {
+	for i := openOff + 1; i < n; {
 		for i+8 <= n {
 			chunk := src[i : i+8]
 			if (goCharClass[chunk[0]]|goCharClass[chunk[1]]|
@@ -1127,19 +1147,14 @@ func (g *goDeclScanner) skipBraces() (int, bool) {
 			i++
 		case '}':
 			braceDepth--
-			if braceDepth == 0 {
+			if braceDepth < 0 {
+				return 0, false
+			}
+			if openTok == token.LBRACE && braceDepth == 0 {
 				if parenDepth != 0 || brackDepth != 0 {
 					return 0, false
 				}
-				endLine := lbraceLine + strings.Count(src[lbraceOff+1:i], "\n")
-				g.off = i + 1
-				g.line = endLine
-				g.insertSemi = true
-				g.next()
-				if g.hadErr {
-					return 0, false
-				}
-				return endLine, true
+				return g.finishSkipBalanced(openOff, openLine, i)
 			}
 			i++
 		case '(':
@@ -1150,6 +1165,12 @@ func (g *goDeclScanner) skipBraces() (int, bool) {
 			if parenDepth < 0 {
 				return 0, false
 			}
+			if openTok == token.LPAREN && parenDepth == 0 {
+				if braceDepth != 0 || brackDepth != 0 {
+					return 0, false
+				}
+				return g.finishSkipBalanced(openOff, openLine, i)
+			}
 			i++
 		case '[':
 			brackDepth++
@@ -1159,12 +1180,30 @@ func (g *goDeclScanner) skipBraces() (int, bool) {
 			if brackDepth < 0 {
 				return 0, false
 			}
+			if openTok == token.LBRACK && brackDepth == 0 {
+				if braceDepth != 0 || parenDepth != 0 {
+					return 0, false
+				}
+				return g.finishSkipBalanced(openOff, openLine, i)
+			}
 			i++
 		default:
 			i++
 		}
 	}
 	return 0, false
+}
+
+func (g *goDeclScanner) finishSkipBalanced(openOff, openLine, closeOff int) (int, bool) {
+	endLine := openLine + strings.Count(g.src[openOff+1:closeOff], "\n")
+	g.off = closeOff + 1
+	g.line = endLine
+	g.insertSemi = true
+	g.next()
+	if g.hadErr {
+		return 0, false
+	}
+	return endLine, true
 }
 
 func (g *goDeclScanner) skipImportDecl() bool {
@@ -1338,95 +1377,79 @@ func (g *goDeclScanner) parseFuncDecl(out *[]symbolInfo) bool {
 	prevTok := g.tok
 	g.next()
 
-	parenDepth := 0
-	brackDepth := 0
 	seenParams := false
 
 	for {
 		if g.hadErr || g.tok == token.ILLEGAL {
 			return false
 		}
-		if parenDepth == 0 && brackDepth == 0 {
-			switch g.tok {
-			case token.LBRACE:
-				if prevTok == token.STRUCT || prevTok == token.INTERFACE {
-					rbraceLine, ok := g.skipBraces()
-					if !ok {
-						return false
-					}
-					lastLine = rbraceLine
-					prevTok = token.RBRACE
-					continue
-				}
-				if !seenParams {
-					return false
-				}
-				endLine, ok := g.skipBraces()
+		switch g.tok {
+		case token.LBRACE:
+			if prevTok == token.STRUCT || prevTok == token.INTERFACE {
+				rbraceLine, ok := g.skipBraces()
 				if !ok {
 					return false
 				}
-				if g.tok == token.SEMICOLON {
-					g.next()
-				}
-				endLine = max(endLine, startLine)
-				*out = append(*out, symbolInfo{
-					Name:     name,
-					Kind:     kind,
-					Receiver: recv,
-					Line:     startLine,
-					EndLine:  endLine,
-				})
-				return true
-			case token.SEMICOLON, token.EOF:
-				if !seenParams {
-					return false
-				}
-				if g.tok == token.SEMICOLON {
-					g.next()
-				}
-				endLine := max(lastLine, startLine)
-				*out = append(*out, symbolInfo{
-					Name:     name,
-					Kind:     kind,
-					Receiver: recv,
-					Line:     startLine,
-					EndLine:  endLine,
-				})
-				return true
-			case token.PACKAGE, token.IMPORT, token.TYPE, token.CONST, token.VAR:
+				lastLine = rbraceLine
+				prevTok = token.RBRACE
+				continue
+			}
+			if !seenParams {
 				return false
 			}
-		}
-		if g.tok == token.EOF {
-			return false
-		}
-
-		switch g.tok {
-		case token.LBRACE:
-			rbraceLine, ok := g.skipBraces()
+			endLine, ok := g.skipBraces()
 			if !ok {
 				return false
 			}
-			lastLine = rbraceLine
-			prevTok = token.RBRACE
-			continue
+			if g.tok == token.SEMICOLON {
+				g.next()
+			}
+			endLine = max(endLine, startLine)
+			*out = append(*out, symbolInfo{
+				Name:     name,
+				Kind:     kind,
+				Receiver: recv,
+				Line:     startLine,
+				EndLine:  endLine,
+			})
+			return true
 		case token.LPAREN:
-			if parenDepth == 0 && brackDepth == 0 {
-				seenParams = true
-			}
-			parenDepth++
-		case token.RPAREN:
-			parenDepth--
-			if parenDepth < 0 {
+			seenParams = true
+			rparenLine, ok := g.skipBalanced(token.LPAREN)
+			if !ok {
 				return false
 			}
+			lastLine = rparenLine
+			prevTok = token.RPAREN
+			continue
 		case token.LBRACK:
-			brackDepth++
-		case token.RBRACK:
-			brackDepth--
-			if brackDepth < 0 {
+			rbrackLine, ok := g.skipBalanced(token.LBRACK)
+			if !ok {
 				return false
 			}
+			lastLine = rbrackLine
+			prevTok = token.RBRACK
+			continue
+		case token.RPAREN, token.RBRACK, token.RBRACE:
+			return false
+		case token.SEMICOLON, token.EOF:
+			if !seenParams {
+				return false
+			}
+			if g.tok == token.SEMICOLON {
+				g.next()
+			}
+			endLine := max(lastLine, startLine)
+			*out = append(*out, symbolInfo{
+				Name:     name,
+				Kind:     kind,
+				Receiver: recv,
+				Line:     startLine,
+				EndLine:  endLine,
+			})
+			return true
+		case token.PACKAGE, token.IMPORT, token.TYPE, token.CONST, token.VAR:
+			return false
 		}
 
 		lastLine = g.tokEnd
@@ -1777,12 +1800,21 @@ func extractGoSymbolsScanInto(src string, dst []symbolInfo) ([]symbolInfo, bool)
 		return nil, true
 	}
 
-	slices.SortStableFunc(out, func(a, b symbolInfo) int {
-		if c := cmp.Compare(a.Line, b.Line); c != 0 {
-			return c
+	sorted := true
+	for i := 1; i < len(out); i++ {
+		if out[i-1].Line > out[i].Line || (out[i-1].Line == out[i].Line && out[i-1].EndLine > out[i].EndLine) {
+			sorted = false
+			break
 		}
-		return cmp.Compare(a.EndLine, b.EndLine)
-	})
+	}
+	if !sorted {
+		slices.SortStableFunc(out, func(a, b symbolInfo) int {
+			if c := cmp.Compare(a.Line, b.Line); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.EndLine, b.EndLine)
+		})
+	}
 	return out, true
 }
 
