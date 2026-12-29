@@ -3,6 +3,7 @@ package bench
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"encoding/json"
 	"errors"
 	"os"
@@ -458,5 +459,141 @@ func TestWorktreeArmPrompt(t *testing.T) {
 	}
 	if !strings.Contains(fallback, "\nTASK:\nFix the bug in foo.go\n") {
 		t.Errorf("WorktreeArmPrompt(unknown) missing trimmed task prompt: %q", fallback)
+	}
+}
+
+func TestParseAgyStreamJSONCacheEvictionAndCompaction(t *testing.T) {
+	ndjson := strings.Join([]string{
+		`{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","duration_seconds":1.0,"usage":{"input_tokens":16500,"output_tokens":100,"thinking_tokens":20,"cache_read_tokens":0,"total_tokens":16600}}}`,
+		`{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"agent_response","duration_seconds":1.1,"usage":{"input_tokens":3500,"output_tokens":120,"thinking_tokens":30,"cache_read_tokens":16500,"total_tokens":3620}}}`,
+		`{"event":"step_update","step_update":{"step_index":5,"state":"DONE","step_type":"agent_response","duration_seconds":1.2,"usage":{"input_tokens":6172,"output_tokens":90,"thinking_tokens":10,"cache_read_tokens":20000,"total_tokens":6262}}}`,
+		// Full cache eviction: cache_read drops from 20000 -> 0 while prompt stays >= 80%.
+		`{"event":"step_update","step_update":{"step_index":7,"state":"DONE","step_type":"agent_response","duration_seconds":1.3,"usage":{"input_tokens":28221,"output_tokens":110,"thinking_tokens":15,"cache_read_tokens":0,"total_tokens":28331}}}`,
+		// Prompt shrink / compaction: prompt drops from 28221 -> 12000 (< 70%).
+		`{"event":"step_update","step_update":{"step_index":9,"state":"DONE","step_type":"agent_response","duration_seconds":1.4,"usage":{"input_tokens":12000,"output_tokens":80,"thinking_tokens":10,"cache_read_tokens":0,"total_tokens":12080}}}`,
+		`{"event":"result","result":{"status":"SUCCESS","response":"ok","usage":{"input_tokens":66393,"output_tokens":500,"thinking_tokens":85,"cache_read_tokens":36500,"total_tokens":66893}}}`,
+	}, "\n")
+
+	m, err := ParseAgyStreamJSON([]byte(ndjson), "native")
+	if err != nil {
+		t.Fatalf("ParseAgyStreamJSON: %v", err)
+	}
+	if len(m.StepUsages) != 5 {
+		t.Fatalf("expected 5 step usages, got %d", len(m.StepUsages))
+	}
+	if m.CacheEvictionCount != 2 {
+		t.Fatalf("expected 2 eviction/compaction events, got %d (%+v)", m.CacheEvictionCount, m.StepUsages)
+	}
+	if !reflect.DeepEqual(m.CacheEvictionSteps, []int{7, 9}) {
+		t.Fatalf("expected eviction steps [7 9], got %v", m.CacheEvictionSteps)
+	}
+	if m.StepUsages[3].EvictionReason != "cache_drop" || m.StepUsages[4].EvictionReason != "prompt_shrink" {
+		t.Fatalf("unexpected reasons: step7=%q step9=%q", m.StepUsages[3].EvictionReason, m.StepUsages[4].EvictionReason)
+	}
+	if m.StepUsages[0].CacheEviction || m.StepUsages[1].CacheEviction || m.StepUsages[2].CacheEviction {
+		t.Fatalf("normal warmup/cache-hit steps must not be flagged: %+v", m.StepUsages[:3])
+	}
+
+	md := FormatWorktreeABMarkdown([]WorktreeRunResult{{
+		RunID:        "wt-1-evict-native",
+		Arm:          "native",
+		ArmCompliant: true,
+		Metrics:      m,
+		Grade:        GradeResult{Passed: true, Score: 1.0, Details: "ok"},
+	}})
+	if !strings.Contains(md, "Cache Evictions / Compaction:") || !strings.Contains(md, "cache_drop") || !strings.Contains(md, "prompt_shrink") {
+		t.Fatalf("expected eviction details in markdown report:\n%s", md)
+	}
+}
+
+func TestGradeWorktreeTaskWithTimeout(t *testing.T) {
+	dir := t.TempDir()
+	res := GradeWorktreeTaskWithTimeout(dir, "sleep 2", nil, "done", 80*time.Millisecond)
+	if res.Passed {
+		t.Fatalf("expected verifyCmd to time out, got %+v", res)
+	}
+	if !strings.Contains(res.Details, "verify_cmd FAIL") {
+		t.Fatalf("unexpected failure details: %q", res.Details)
+	}
+}
+
+func TestRunWorktreeSuiteAndReport(t *testing.T) {
+	repo := initTempGitRepo(t)
+	suiteDir := t.TempDir()
+	promptFile := filepath.Join(suiteDir, "t2.md")
+	if err := os.WriteFile(promptFile, []byte("Update hello.txt for task 2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fakeAgy := filepath.Join(t.TempDir(), "fake-agy-suite.sh")
+	script := `#!/bin/sh
+cat > /dev/null
+echo "updated" > hello.txt
+echo '{"event":"init","conversation_id":"conv-suite","init":{"model":"gemini-helium-medium","cwd":"'"$(pwd)"'"}}'
+echo '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","duration_seconds":0.5,"usage":{"input_tokens":10000,"output_tokens":100,"thinking_tokens":20,"cache_read_tokens":0,"total_tokens":10100}}}'
+echo '{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"agent_response","duration_seconds":0.5,"usage":{"input_tokens":12000,"output_tokens":80,"thinking_tokens":10,"cache_read_tokens":0,"total_tokens":12080}}}'
+echo '{"event":"result","result":{"status":"SUCCESS","response":"updated","duration_seconds":1.0,"num_turns":1,"usage":{"input_tokens":22000,"output_tokens":180,"thinking_tokens":30,"cache_read_tokens":0,"total_tokens":22180}}}'
+`
+	if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	suitePath := filepath.Join(suiteDir, "suite.json")
+	suiteJSON := fmt.Sprintf(`{
+  "repoPath": %q,
+  "label": "test-suite",
+  "model": "gemini-helium-medium",
+  "effort": "medium",
+  "arms": ["native", "codemode"],
+  "repeats": 2,
+  "timeout": "1m",
+  "verifyTimeout": "30s",
+  "tasks": [
+    {"id": "t1", "prompt": "Update hello.txt", "verifyCmd": "grep -q updated hello.txt"},
+    {"id": "t2", "promptFile": "t2.md", "verifyCmd": "grep -q updated hello.txt"}
+  ]
+}`, repo)
+	if err := os.WriteFile(suitePath, []byte(suiteJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := LoadWorktreeSuiteConfig(suitePath)
+	if err != nil {
+		t.Fatalf("LoadWorktreeSuiteConfig: %v", err)
+	}
+	var progress bytes.Buffer
+	report, err := RunWorktreeSuite(context.Background(), cfg, suiteDir, WorktreeSuiteOptions{
+		AgyBin:   fakeAgy,
+		Progress: &progress,
+	})
+	if err != nil {
+		t.Fatalf("RunWorktreeSuite: %v", err)
+	}
+	if len(report.Results) != 8 || report.TaskCount != 2 || report.Repeats != 2 {
+		t.Fatalf("unexpected suite shape: results=%d tasks=%d repeats=%d", len(report.Results), report.TaskCount, report.Repeats)
+	}
+	nat := report.ByArm["native"].Totals
+	if nat.Runs != 4 || nat.Passed != 4 || nat.TotalPromptTokens != 88000 || nat.RawTokens != 88720 {
+		t.Fatalf("unexpected native totals: %+v", nat)
+	}
+	if report.ByArm["native"].RawPerSuite.Mean != 44360 {
+		t.Fatalf("unexpected RawPerSuite: %+v", report.ByArm["native"].RawPerSuite)
+	}
+	md := FormatWorktreeSuiteMarkdown(report)
+	if !strings.Contains(md, "Git Worktree Suite Benchmark Report") ||
+		!strings.Contains(md, "Cumulative Suite Totals") ||
+		!strings.Contains(md, "Per-Repeat Suite Bundle Spread") ||
+		!strings.Contains(md, "Per-Task Means") {
+		t.Fatalf("unexpected suite markdown:\n%s", md)
+	}
+
+	// Duplicate task IDs must be rejected.
+	if _, err := RunWorktreeSuite(context.Background(), WorktreeSuiteConfig{
+		RepoPath: repo,
+		Tasks: []WorktreeSuiteTask{
+			{ID: "dup", Prompt: "a"},
+			{ID: "dup", Prompt: "b"},
+		},
+	}, "", WorktreeSuiteOptions{}); err == nil {
+		t.Fatalf("expected duplicate task id error")
 	}
 }

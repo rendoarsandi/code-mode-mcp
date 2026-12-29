@@ -775,3 +775,143 @@ func TestRunWorktreeCLI(t *testing.T) {
 		})
 	}
 }
+
+func TestRunWorktreeCLISuiteAndVerifyTimeout(t *testing.T) {
+	tmp := t.TempDir()
+	suiteFile := filepath.Join(tmp, "suite.json")
+	if err := os.WriteFile(suiteFile, []byte(`{"repoPath":"/suite-repo","tasks":[{"id":"t1","prompt":"do it"}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	jsonOut := filepath.Join(tmp, "suite-out.json")
+
+	t.Run("suite flag forwards overrides and writes json", func(t *testing.T) {
+		var gotBaseDir string
+		var gotOpts bench.WorktreeSuiteOptions
+		var gotCfg bench.WorktreeSuiteConfig
+		deps := benchDeps{
+			loadWorktreeSuite: func(path string) (bench.WorktreeSuiteConfig, error) {
+				if path != suiteFile {
+					t.Errorf("suite path = %q, want %q", path, suiteFile)
+				}
+				return bench.WorktreeSuiteConfig{
+					RepoPath: "/suite-repo",
+					Model:    "suite-model",
+					Repeats:  2,
+					Tasks:    []bench.WorktreeSuiteTask{{ID: "t1", Prompt: "do it"}},
+				}, nil
+			},
+			runWorktreeSuite: func(ctx context.Context, cfg bench.WorktreeSuiteConfig, baseDir string, opts bench.WorktreeSuiteOptions) (*bench.WorktreeSuiteReport, error) {
+				gotCfg = cfg
+				gotBaseDir = baseDir
+				gotOpts = opts
+				return &bench.WorktreeSuiteReport{
+					Label:     opts.Label,
+					TaskCount: len(cfg.Tasks),
+					Repeats:   opts.Repeats,
+				}, nil
+			},
+			formatWorktreeSuiteMarkdown: func(r *bench.WorktreeSuiteReport) string {
+				return "# Suite Report\n"
+			},
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{
+			"worktree",
+			"-suite", suiteFile,
+			"-effort", "high",
+			"-repeats", "3",
+			"-timeout", "15m",
+			"-verify-timeout", "6m",
+			"-label", "mega",
+			"-json", jsonOut,
+		}, strings.NewReader(""), &stdout, &stderr, deps)
+		if code != 0 {
+			t.Fatalf("code = %d, stderr=%q", code, stderr.String())
+		}
+		if gotBaseDir != tmp || gotCfg.RepoPath != "/suite-repo" {
+			t.Fatalf("unexpected suite load: baseDir=%q cfg=%+v", gotBaseDir, gotCfg)
+		}
+		if gotOpts.RepoPath != "" || gotOpts.Model != "" || gotOpts.Effort != "high" || gotOpts.Repeats != 3 || gotOpts.Timeout != 15*time.Minute || gotOpts.VerifyTimeout != 6*time.Minute || gotOpts.Label != "mega" {
+			t.Fatalf("unexpected suite overrides: %+v", gotOpts)
+		}
+		if !strings.Contains(stdout.String(), "# Suite Report") {
+			t.Fatalf("unexpected stdout: %q", stdout.String())
+		}
+		raw, err := os.ReadFile(jsonOut)
+		if err != nil {
+			t.Fatalf("expected JSON report at %s: %v", jsonOut, err)
+		}
+		if !strings.Contains(string(raw), `"label": "mega"`) {
+			t.Fatalf("unexpected JSON content: %s", string(raw))
+		}
+	})
+
+	t.Run("single task with repeats uses suite runner", func(t *testing.T) {
+		var gotCfg bench.WorktreeSuiteConfig
+		var gotOpts bench.WorktreeSuiteOptions
+		deps := benchDeps{
+			runWorktreeSuite: func(ctx context.Context, cfg bench.WorktreeSuiteConfig, baseDir string, opts bench.WorktreeSuiteOptions) (*bench.WorktreeSuiteReport, error) {
+				gotCfg = cfg
+				gotOpts = opts
+				return &bench.WorktreeSuiteReport{TaskCount: 1, Repeats: opts.Repeats}, nil
+			},
+			formatWorktreeSuiteMarkdown: func(r *bench.WorktreeSuiteReport) string {
+				return "# Repeat Suite Report\n"
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		code := run([]string{
+			"worktree",
+			"-repo", "/repo",
+			"-task-id", "t-rep",
+			"-prompt", "refactor",
+			"-repeats", "2",
+			"-verify-timeout", "4m",
+		}, strings.NewReader(""), &stdout, &stderr, deps)
+		if code != 0 {
+			t.Fatalf("code = %d, stderr=%q", code, stderr.String())
+		}
+		if len(gotCfg.Tasks) != 1 || gotCfg.Tasks[0].ID != "t-rep" || gotOpts.Repeats != 2 || gotOpts.VerifyTimeout != 4*time.Minute {
+			t.Fatalf("unexpected synthetic suite: cfg=%+v opts=%+v", gotCfg, gotOpts)
+		}
+		if !strings.Contains(stdout.String(), "# Repeat Suite Report") {
+			t.Fatalf("unexpected stdout: %q", stdout.String())
+		}
+	})
+
+	t.Run("suite load error and invalid repeats", func(t *testing.T) {
+		deps := benchDeps{
+			loadWorktreeSuite: func(path string) (bench.WorktreeSuiteConfig, error) {
+				return bench.WorktreeSuiteConfig{}, errors.New("bad json")
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		if code := run([]string{"worktree", "-suite", suiteFile}, strings.NewReader(""), &stdout, &stderr, deps); code != 1 || !strings.Contains(stderr.String(), "bad json") {
+			t.Fatalf("expected load error, code=%d stderr=%q", code, stderr.String())
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := run([]string{"worktree", "-repo", "/repo", "-prompt", "hi", "-repeats", "0"}, strings.NewReader(""), &stdout, &stderr, deps); code != 1 || !strings.Contains(stderr.String(), "-repeats must be >= 1") {
+			t.Fatalf("expected repeats error, code=%d stderr=%q", code, stderr.String())
+		}
+	})
+
+	t.Run("single task passes verify-timeout", func(t *testing.T) {
+		var gotCfg bench.WorktreeBenchConfig
+		deps := benchDeps{
+			runWorktreeAB: func(ctx context.Context, cfg bench.WorktreeBenchConfig) ([]bench.WorktreeRunResult, error) {
+				gotCfg = cfg
+				return []bench.WorktreeRunResult{{Arm: "native", TaskID: cfg.TaskID}}, nil
+			},
+			formatWorktreeABMarkdown: func(results []bench.WorktreeRunResult) string {
+				return "# Worktree Report\n"
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"worktree", "-repo", "/repo", "-prompt", "hi", "-verify-timeout", "8m"}, strings.NewReader(""), &stdout, &stderr, deps)
+		if code != 0 || gotCfg.VerifyTimeout != 8*time.Minute {
+			t.Fatalf("code=%d verifyTimeout=%v stderr=%q", code, gotCfg.VerifyTimeout, stderr.String())
+		}
+	})
+}

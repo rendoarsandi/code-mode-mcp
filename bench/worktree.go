@@ -133,14 +133,24 @@ func runGit(dir string, args ...string) (string, error) {
 // verification command (executed inside worktreeDir) and optional case-insensitive
 // expected substrings checked against finalAnswer.
 func GradeWorktreeTask(worktreeDir, verifyCmd string, expectSubstrings []string, finalAnswer string) GradeResult {
+	return GradeWorktreeTaskWithTimeout(worktreeDir, verifyCmd, expectSubstrings, finalAnswer, defaultWorktreeVerifyTimeout)
+}
+
+// GradeWorktreeTaskWithTimeout is like GradeWorktreeTask but bounds verifyCmd
+// execution by verifyTimeout (defaults to 3m when <= 0).
+func GradeWorktreeTaskWithTimeout(worktreeDir, verifyCmd string, expectSubstrings []string, finalAnswer string, verifyTimeout time.Duration) GradeResult {
 	var checksTotal int
 	var checksPassed int
 	var details []string
 
+	if verifyTimeout <= 0 {
+		verifyTimeout = defaultWorktreeVerifyTimeout
+	}
+
 	verifyCmd = strings.TrimSpace(verifyCmd)
 	if verifyCmd != "" {
 		checksTotal++
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		ctx, cancel := context.WithTimeout(context.Background(), verifyTimeout)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, "sh", "-c", verifyCmd)
 		cmd.Dir = worktreeDir

@@ -21,8 +21,11 @@ type benchDeps struct {
 	serveMCP                 func(serverBin, resultsPath string, in io.Reader, out io.Writer) error
 	runLiveSuite             func(ctx context.Context, cfg bench.LiveConfig) ([]bench.LiveRunRecord, error)
 	formatLiveABMarkdown     func(records []bench.LiveRunRecord) string
-	runWorktreeAB            func(ctx context.Context, cfg bench.WorktreeBenchConfig) ([]bench.WorktreeRunResult, error)
-	formatWorktreeABMarkdown func(results []bench.WorktreeRunResult) string
+	runWorktreeAB               func(ctx context.Context, cfg bench.WorktreeBenchConfig) ([]bench.WorktreeRunResult, error)
+	formatWorktreeABMarkdown    func(results []bench.WorktreeRunResult) string
+	loadWorktreeSuite           func(path string) (bench.WorktreeSuiteConfig, error)
+	runWorktreeSuite            func(ctx context.Context, cfg bench.WorktreeSuiteConfig, baseDir string, opts bench.WorktreeSuiteOptions) (*bench.WorktreeSuiteReport, error)
+	formatWorktreeSuiteMarkdown func(report *bench.WorktreeSuiteReport) string
 }
 
 func defaultBenchDeps() benchDeps {
@@ -35,8 +38,11 @@ func defaultBenchDeps() benchDeps {
 		},
 		runLiveSuite:             bench.RunLiveSuite,
 		formatLiveABMarkdown:     bench.FormatLiveABMarkdown,
-		runWorktreeAB:            bench.RunWorktreeAB,
-		formatWorktreeABMarkdown: bench.FormatWorktreeABMarkdown,
+		runWorktreeAB:               bench.RunWorktreeAB,
+		formatWorktreeABMarkdown:    bench.FormatWorktreeABMarkdown,
+		loadWorktreeSuite:           bench.LoadWorktreeSuiteConfig,
+		runWorktreeSuite:            bench.RunWorktreeSuite,
+		formatWorktreeSuiteMarkdown: bench.FormatWorktreeSuiteMarkdown,
 	}
 }
 
@@ -83,7 +89,8 @@ Examples:
   go run ./cmd/bench offline -json bench-offline.json
   go run ./cmd/bench mcp -server ./bin/code-mode-mcp -results .bench-results.json
   go run ./cmd/bench live -provider mock -arms native,codemode
-  go run ./cmd/bench worktree -repo /path/to/repo -model gemini-4-neon-low -effort low -arms native,codemode -prompt "..." -verify "go test ./..."`)
+  go run ./cmd/bench worktree -repo /path/to/repo -model gemini-4-neon-low -effort low -arms native,codemode -prompt "..." -verify "go test ./..."
+  go run ./cmd/bench worktree -suite ./suite.json -repeats 3 -verify-timeout 5m -json suite-out.json`)
 }
 
 func findRepoRoot() string {
@@ -255,12 +262,83 @@ func runWorktreeCLI(args []string, stdout, stderr io.Writer, deps benchDeps) int
 	verifyCmd := fs.String("verify", "", "Optional shell command run inside each arm's worktree to grade pass/fail")
 	expectCSV := fs.String("expect", "", "Optional '||'-separated case-insensitive substrings required in the final answer")
 	label := fs.String("label", "", "Optional experiment label")
+	suitePath := fs.String("suite", "", "Optional path to multi-task JSON suite config")
+	repeats := fs.Int("repeats", 1, "Number of repeats per task (for single task or overriding suite repeats)")
 	agyBin := fs.String("agy", "agy", "Path to agy CLI binary")
 	timeout := fs.Duration("timeout", 5*time.Minute, "Per-arm timeout")
+	verifyTimeout := fs.Duration("verify-timeout", 3*time.Minute, "Timeout for -verify command execution")
 	patchDir := fs.String("save-patches", "", "Optional directory to save each arm's full git patch and final response")
 	jsonOut := fs.String("json", "", "Optional path to write full JSON results")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+
+	explicit := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) {
+		explicit[f.Name] = true
+	})
+
+	if explicit["repeats"] && *repeats < 1 {
+		fmt.Fprintln(stderr, "error: -repeats must be >= 1")
+		return 1
+	}
+
+	if *suitePath != "" {
+		suiteCfg, err := deps.loadWorktreeSuite(*suitePath)
+		if err != nil {
+			fmt.Fprintf(stderr, "error loading suite: %v\n", err)
+			return 1
+		}
+		var opts bench.WorktreeSuiteOptions
+		opts.Progress = stderr
+		if explicit["repo"] {
+			opts.RepoPath = *repoPath
+		}
+		if explicit["ref"] {
+			opts.GitRef = *gitRef
+		}
+		if explicit["model"] {
+			opts.Model = *model
+		}
+		if explicit["effort"] {
+			opts.Effort = *effort
+		}
+		if explicit["arms"] {
+			opts.Arms = parseDelimitedFlag(*armsCSV, ",")
+		}
+		if explicit["label"] {
+			opts.Label = *label
+		}
+		if explicit["agy"] {
+			opts.AgyBin = *agyBin
+		}
+		if explicit["timeout"] {
+			opts.Timeout = *timeout
+		}
+		if explicit["verify-timeout"] {
+			opts.VerifyTimeout = *verifyTimeout
+		}
+		if explicit["repeats"] {
+			opts.Repeats = *repeats
+		}
+		if explicit["save-patches"] {
+			opts.PatchDir = *patchDir
+		}
+
+		report, err := deps.runWorktreeSuite(context.Background(), suiteCfg, filepath.Dir(*suitePath), opts)
+		if err != nil {
+			fmt.Fprintf(stderr, "worktree suite error: %v\n", err)
+			return 1
+		}
+		fmt.Fprint(stdout, deps.formatWorktreeSuiteMarkdown(report))
+		if *jsonOut != "" {
+			if err := writeJSONReport(*jsonOut, report); err != nil {
+				fmt.Fprintf(stderr, "failed writing json report: %v\n", err)
+				return 1
+			}
+			fmt.Fprintf(stderr, "Wrote JSON report to %s\n", *jsonOut)
+		}
+		return 0
 	}
 
 	if strings.TrimSpace(*repoPath) == "" {
@@ -286,6 +364,46 @@ func runWorktreeCLI(args []string, stdout, stderr io.Writer, deps benchDeps) int
 	arms := parseDelimitedFlag(*armsCSV, ",")
 	expect := parseDelimitedFlag(*expectCSV, "||")
 
+	if *repeats > 1 {
+		suiteCfg := bench.WorktreeSuiteConfig{
+			RepoPath: *repoPath,
+			GitRef:   *gitRef,
+			Model:    *model,
+			Effort:   *effort,
+			Arms:     arms,
+			Label:    *label,
+			AgyBin:   *agyBin,
+			Repeats:  *repeats,
+			PatchDir: *patchDir,
+			Tasks: []bench.WorktreeSuiteTask{{
+				ID:               *taskID,
+				Title:            *taskTitle,
+				Prompt:           taskPrompt,
+				VerifyCmd:        *verifyCmd,
+				ExpectSubstrings: expect,
+			}},
+		}
+		report, err := deps.runWorktreeSuite(context.Background(), suiteCfg, "", bench.WorktreeSuiteOptions{
+			Timeout:       *timeout,
+			VerifyTimeout: *verifyTimeout,
+			Repeats:       *repeats,
+			Progress:      stderr,
+		})
+		if err != nil {
+			fmt.Fprintf(stderr, "worktree benchmark error: %v\n", err)
+			return 1
+		}
+		fmt.Fprint(stdout, deps.formatWorktreeSuiteMarkdown(report))
+		if *jsonOut != "" {
+			if err := writeJSONReport(*jsonOut, report); err != nil {
+				fmt.Fprintf(stderr, "failed writing json report: %v\n", err)
+				return 1
+			}
+			fmt.Fprintf(stderr, "Wrote JSON report to %s\n", *jsonOut)
+		}
+		return 0
+	}
+
 	results, err := deps.runWorktreeAB(context.Background(), bench.WorktreeBenchConfig{
 		RepoPath:         *repoPath,
 		GitRef:           *gitRef,
@@ -300,6 +418,7 @@ func runWorktreeCLI(args []string, stdout, stderr io.Writer, deps benchDeps) int
 		Label:            *label,
 		AgyBin:           *agyBin,
 		Timeout:          *timeout,
+		VerifyTimeout:    *verifyTimeout,
 		PatchDir:         *patchDir,
 		Progress:         stderr,
 	})

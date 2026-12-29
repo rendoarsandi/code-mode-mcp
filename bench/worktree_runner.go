@@ -31,9 +31,26 @@ type WorktreeBenchConfig struct {
 	Label            string
 	AgyBin           string
 	Timeout          time.Duration
+	VerifyTimeout    time.Duration
 	ExtraAgyArgs     []string
 	PatchDir         string    // Optional directory to save each arm's unified patch & final response
 	Progress         io.Writer // Optional writer for live per-arm progress lines (e.g. os.Stderr)
+}
+
+const defaultWorktreeVerifyTimeout = 3 * time.Minute
+
+// AgyStepUsage captures per-step token counts and cache-eviction/compaction flags
+// for a single completed agent_response step.
+type AgyStepUsage struct {
+	StepIndex       int     `json:"stepIndex"`
+	DurationSeconds float64 `json:"durationSeconds,omitempty"`
+	InputTokens     int     `json:"inputTokens"`
+	CacheReadTokens int     `json:"cacheReadTokens"`
+	OutputTokens    int     `json:"outputTokens"`
+	ThinkingTokens  int     `json:"thinkingTokens"`
+	TotalTokens     int     `json:"totalTokens"`
+	CacheEviction   bool    `json:"cacheEviction,omitempty"`
+	EvictionReason  string  `json:"evictionReason,omitempty"`
 }
 
 // AgyStreamMetrics captures exact model-billed token usage and tool-call telemetry
@@ -60,14 +77,18 @@ type AgyStreamMetrics struct {
 	NativeToolCalls   int      `json:"nativeToolCalls"`
 	CodeModeToolCalls int      `json:"codeModeToolCalls"`
 	OtherMCPToolCalls int      `json:"otherMcpToolCalls"`
-	ToolNames         []string `json:"toolNames,omitempty"`
-	ArmViolations     []string `json:"armViolations,omitempty"`
+	ToolNames          []string       `json:"toolNames,omitempty"`
+	ArmViolations      []string       `json:"armViolations,omitempty"`
+	StepUsages         []AgyStepUsage `json:"stepUsages,omitempty"`
+	CacheEvictionCount int            `json:"cacheEvictionCount,omitempty"`
+	CacheEvictionSteps []int          `json:"cacheEvictionSteps,omitempty"`
 }
 
 // WorktreeRunResult records one arm's complete apples-to-apples worktree run.
 type WorktreeRunResult struct {
 	RunID              string           `json:"runId"`
 	Label              string           `json:"label,omitempty"`
+	Repeat             int              `json:"repeat,omitempty"`
 	RepoPath           string           `json:"repoPath"`
 	GitSHA             string           `json:"gitSha"`
 	TaskID             string           `json:"taskId"`
@@ -243,6 +264,8 @@ var nativeFileToolsDisallowedInPureCodeMode = map[string]bool{
 func ParseAgyStreamJSON(raw []byte, arm string) (AgyStreamMetrics, error) {
 	var m AgyStreamMetrics
 	var stepInput, stepCache, stepOutput, stepThinking, stepTotal int
+	var hasPrevStep bool
+	var prevCache, prevPrompt int
 	var decoder agyStreamDecoder
 
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
@@ -268,11 +291,41 @@ func ParseAgyStreamJSON(raw []byte, arm string) (AgyStreamMetrics, error) {
 			m.LLMSteps++
 			m.AgentDurationSeconds += step.DurationSeconds
 			if step.Usage != nil {
-				stepInput += step.Usage.InputTokens
-				stepCache += step.Usage.CacheReadTokens
-				stepOutput += step.Usage.OutputTokens
-				stepThinking += step.Usage.ThinkingTokens
-				stepTotal += step.Usage.TotalTokens
+				u := step.Usage
+				stepInput += u.InputTokens
+				stepCache += u.CacheReadTokens
+				stepOutput += u.OutputTokens
+				stepThinking += u.ThinkingTokens
+				stepTotal += u.TotalTokens
+
+				su := AgyStepUsage{
+					StepIndex:       step.StepIndex,
+					DurationSeconds: step.DurationSeconds,
+					InputTokens:     u.InputTokens,
+					CacheReadTokens: u.CacheReadTokens,
+					OutputTokens:    u.OutputTokens,
+					ThinkingTokens:  u.ThinkingTokens,
+					TotalTokens:     u.TotalTokens,
+				}
+				curPrompt := u.InputTokens + u.CacheReadTokens
+				if hasPrevStep {
+					switch {
+					case prevPrompt >= 16000 && curPrompt < (prevPrompt*7)/10:
+						su.CacheEviction = true
+						su.EvictionReason = "prompt_shrink"
+					case prevCache >= 4000 && u.CacheReadTokens < prevCache/2 && curPrompt >= (prevPrompt*8)/10 && u.InputTokens >= prevCache/2:
+						su.CacheEviction = true
+						su.EvictionReason = "cache_drop"
+					}
+				}
+				if su.CacheEviction {
+					m.CacheEvictionCount++
+					m.CacheEvictionSteps = append(m.CacheEvictionSteps, su.StepIndex)
+				}
+				m.StepUsages = append(m.StepUsages, su)
+				prevCache = u.CacheReadTokens
+				prevPrompt = curPrompt
+				hasPrevStep = true
 			}
 		}
 		if step.ToolDone {
@@ -372,6 +425,9 @@ func RunWorktreeAB(ctx context.Context, cfg WorktreeBenchConfig) ([]WorktreeRunR
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 5 * time.Minute
 	}
+	if cfg.VerifyTimeout <= 0 {
+		cfg.VerifyTimeout = defaultWorktreeVerifyTimeout
+	}
 
 	// Pin the commit SHA once before arm 1 starts so every arm gets byte-for-byte
 	// identical repository state even if HEAD moves mid-suite.
@@ -395,12 +451,16 @@ func RunWorktreeAB(ctx context.Context, cfg WorktreeBenchConfig) ([]WorktreeRunR
 			if res.Grade.Passed {
 				status = "PASS"
 			}
-			fmt.Fprintf(cfg.Progress, "[%d/%d] finished arm=%s %s (score=%.2f compliant=%v) steps=%d calls=%d uncached_in=%d cache_read=%d out=%d think=%d billed=%d agy=%.1fs (agent=%.1fs tool=%.1fs) harness=%.1fs total=%.1fs\n",
+			evictNote := ""
+			if res.Metrics.CacheEvictionCount > 0 {
+				evictNote = fmt.Sprintf(" evictions=%d(%v)", res.Metrics.CacheEvictionCount, res.Metrics.CacheEvictionSteps)
+			}
+			fmt.Fprintf(cfg.Progress, "[%d/%d] finished arm=%s %s (score=%.2f compliant=%v) steps=%d calls=%d uncached_in=%d cache_read=%d out=%d think=%d billed=%d%s agy=%.1fs (agent=%.1fs tool=%.1fs) harness=%.1fs total=%.1fs\n",
 				i+1, len(cfg.Arms), arm, status, res.Grade.Score, res.ArmCompliant,
 				res.Metrics.LLMSteps, res.Metrics.ToolCalls,
 				res.Metrics.InputTokens, res.Metrics.CacheReadTokens,
 				res.Metrics.OutputTokens, res.Metrics.ThinkingTokens,
-				res.Metrics.TotalBilledTokens,
+				res.Metrics.TotalBilledTokens, evictNote,
 				float64(res.AgyWallMs)/1000.0,
 				res.Metrics.AgentDurationSeconds,
 				res.Metrics.ToolDurationSeconds,
@@ -492,7 +552,7 @@ func runSingleWorktreeArm(ctx context.Context, cfg WorktreeBenchConfig, repoRoot
 
 	rec.DiffStat, _ = wt.DiffStat()
 	rec.StatusShort, _ = wt.StatusShort()
-	rec.Grade = GradeWorktreeTask(wt.WorktreeDir, cfg.VerifyCmd, cfg.ExpectSubstrings, metrics.Response)
+	rec.Grade = GradeWorktreeTaskWithTimeout(wt.WorktreeDir, cfg.VerifyCmd, cfg.ExpectSubstrings, metrics.Response, cfg.VerifyTimeout)
 	if patchDir := strings.TrimSpace(cfg.PatchDir); patchDir != "" {
 		if mkErr := os.MkdirAll(patchDir, 0o755); mkErr == nil {
 			if patch, pErr := wt.FullPatch(); pErr == nil {
@@ -650,6 +710,15 @@ func FormatWorktreeABMarkdown(results []WorktreeRunResult) string {
 		fmt.Fprintf(&b, "- **Grade:** %v (score=%.2f) — %s\n", r.Grade.Passed, r.Grade.Score, r.Grade.Details)
 		if r.Error != "" {
 			fmt.Fprintf(&b, "- **Runner Error:** %s\n", r.Error)
+		}
+		if r.Metrics.CacheEvictionCount > 0 {
+			var reasons []string
+			for _, su := range r.Metrics.StepUsages {
+				if su.CacheEviction {
+					reasons = append(reasons, fmt.Sprintf("step %d (%s: in=%d, cache=%d)", su.StepIndex, su.EvictionReason, su.InputTokens, su.CacheReadTokens))
+				}
+			}
+			fmt.Fprintf(&b, "- **Cache Evictions / Compaction:** %d (%s)\n", r.Metrics.CacheEvictionCount, strings.Join(reasons, "; "))
 		}
 		if len(r.Metrics.ArmViolations) > 0 {
 			fmt.Fprintf(&b, "- **Arm Violations:** %s\n", strings.Join(r.Metrics.ArmViolations, "; "))
