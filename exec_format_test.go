@@ -3538,7 +3538,7 @@ func TestExecFormatMultilineMapNestedSlicesPlainTextAndTokenSavings(t *testing.T
 		},
 		{
 			name: "defs_callers_hits",
-			code: `({ defs: fs.findSymbol("renderInlineResult", "exec_format*.go"), callers: fs.callers("marshalCompactNoEscape", "exec_format*.go"), hits: fs.grep("compactMultilineMapForBudget", "exec_format*.go") })`,
+			code: `({ defs: fs.findSymbol("renderInlineResult", "exec_format*.go"), callers: fs.callers("marshalCompactNoEscape", "exec_format*.go"), hits: fs.grep("compactClassifiedMultilineMapForBudget", "exec_format*.go") })`,
 			wantHeaders: []string{
 				"=== callers ===\n",
 				"=== defs ===\n",

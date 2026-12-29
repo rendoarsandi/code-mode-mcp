@@ -338,35 +338,6 @@ type readManyResult struct {
 	Error     string `json:"error,omitempty"`
 }
 
-func (r readManyResult) ToJSON() map[string]any {
-	m := map[string]any{
-		"path":   r.Path,
-		"exists": r.Exists,
-	}
-	if r.Size != 0 {
-		m["size"] = r.Size
-	}
-	if r.Lines != 0 {
-		m["lines"] = r.Lines
-	}
-	if r.StartLine != 0 {
-		m["startLine"] = r.StartLine
-	}
-	if r.EndLine != 0 {
-		m["endLine"] = r.EndLine
-	}
-	if r.Text != "" {
-		m["text"] = r.Text
-	}
-	if r.Truncated {
-		m["truncated"] = true
-	}
-	if r.Error != "" {
-		m["error"] = r.Error
-	}
-	return m
-}
-
 func intDigits(n int) int {
 	if n < 0 {
 		n = -n
