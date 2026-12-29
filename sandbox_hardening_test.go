@@ -107,9 +107,9 @@ func TestScanASTHardening(t *testing.T) {
 			want: hardeningAll,
 		},
 		{
-			name: "Object_keys_fails_closed",
+			name: "Object_keys_safe",
 			code: `Object.keys({})`,
-			want: hardeningAll,
+			want: 0,
 		},
 		{
 			name: "Object_values_fails_closed",
@@ -1351,4 +1351,403 @@ func TestBigIntDynamicEvalFunctionAndIsolation(t *testing.T) {
 	if !strings.Contains(r3.Error, "RangeError") {
 		t.Fatalf("expected RangeError on tainted persistent session turn 3, got res=%#v err=%q", r3.Result, r3.Error)
 	}
+}
+
+func TestScanASTHardeningPrecisionBracketsAndObject(t *testing.T) {
+	tests := []struct {
+		name           string
+		code           string
+		wantFlags      vmHardeningFlags
+		wantExplicitBI bool
+	}{
+		// Safe static & provably numeric brackets
+		{"arr_number_literal", `arr[0]`, 0, false},
+		{"arr_bigint_literal", `arr[1n]`, hardeningBigInt, true},
+		{"obj_safe_string_literal", `obj["foo"]`, 0, false},
+		{"arr_bitwise_or_zero", `arr[i | 0]`, 0, false},
+		{"arr_unsigned_shr_zero", `arr[i >>> 0]`, 0, false},
+		{"arr_unary_plus", `arr[+i]`, 0, false},
+		{"arr_length_minus_one", `arr[arr.length - 1]`, 0, false},
+		{"arr_bitwise_and", `arr[i & 7]`, 0, false},
+		{"arr_post_increment", `arr[i++]`, 0, false},
+		// Fail-closed brackets
+		{"globalThis_string_literal", `globalThis["Uint8Array"]`, hardeningAll, false},
+		{"obj_bigint_string_literal", `obj["BigInt"]`, hardeningBigInt, false},
+		{"obj_escaped_bigint_string_literal", `obj["\u0042igInt"]`, hardeningBigInt, false},
+		{"obj_uint8array_string_literal", `obj["Uint8Array"]`, hardeningTypedArray, false},
+		{"obj_constructor_string_literal", `obj["constructor"]`, hardeningAll, false},
+		{"arr_dynamic_ident", `arr[i]`, hardeningAll, false},
+		{"obj_string_concat_bracket", `obj["Big" + "Int"]`, hardeningAll, false},
+		{"globalThis_string_concat_bracket", `globalThis["Big" + "Int"]`, hardeningAll, false},
+		{"provably_numeric_with_dangerous_inner", `arr[globalThis.x | 0]`, hardeningAll, false},
+		{"dynamic_bracket_followed_by_bigint_literal", `arr[i]; const x = 1n;`, hardeningAll, true},
+		// Safe Object.* and bare keys
+		{"Object_keys_empty", `Object.keys({})`, 0, false},
+		{"Object_hasOwn_safe", `Object.hasOwn(o, "a")`, 0, false},
+		{"Object_is_safe", `Object.is(a, b)`, 0, false},
+		{"Object_fromEntries_collections", `Object.fromEntries([["a", 1]])`, hardeningCollections, false},
+		{"bare_keys_method", `arr.keys()`, 0, false},
+		// Fail-closed Object.* and arguments
+		{"Object_keys_globalThis", `Object.keys(globalThis)`, hardeningAll, false},
+		{"Object_hasOwn_globalThis", `Object.hasOwn(globalThis, "BigInt")`, hardeningAll, false},
+		{"Object_values", `Object.values({})`, hardeningAll, false},
+		{"Object_entries", `Object.entries({})`, hardeningAll, false},
+		{"Object_getOwnPropertyDescriptor", `Object.getOwnPropertyDescriptor({}, "a")`, hardeningAll, false},
+		{"Object_getOwnPropertyDescriptors", `Object.getOwnPropertyDescriptors({})`, hardeningAll, false},
+		{"Object_getOwnPropertyNames", `Object.getOwnPropertyNames({})`, hardeningAll, false},
+		{"Object_getOwnPropertySymbols", `Object.getOwnPropertySymbols({})`, hardeningAll, false},
+		{"Object_getPrototypeOf", `Object.getPrototypeOf({})`, hardeningAll, false},
+		{"Object_defineProperty", `Object.defineProperty({}, "a", { value: 1 })`, hardeningAll, false},
+		{"Object_defineProperties", `Object.defineProperties({}, {})`, hardeningAll, false},
+		{"Object_freeze", `Object.freeze({})`, hardeningAll, false},
+		{"Object_seal", `Object.seal({})`, hardeningAll, false},
+		{"Object_preventExtensions", `Object.preventExtensions({})`, hardeningAll, false},
+		{"Object_setPrototypeOf", `Object.setPrototypeOf({}, null)`, hardeningAll, false},
+		{"bare_Object", `const O = Object; O`, hardeningAll, false},
+		// Explicit BigInt APIs
+		{"explicit_BigInt64Array", `new BigInt64Array(4)`, hardeningTypedArray | hardeningBigInt, true},
+		{"explicit_BigUint64Array", `new BigUint64Array(4)`, hardeningTypedArray | hardeningBigInt, true},
+		{"explicit_DataView", `new DataView(buf)`, hardeningTypedArray | hardeningBigInt, true},
+		{"explicit_getBigInt64", `dv.getBigInt64(0)`, hardeningBigInt, true},
+		{"explicit_getBigUint64", `dv.getBigUint64(0)`, hardeningBigInt, true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, astProg, flags, err := parseAndCompileScriptWithBudget(tc.code, nil)
+			if err != nil {
+				t.Fatalf("parseAndCompileScriptWithBudget(%q) err: %v", tc.code, err)
+			}
+			if flags != tc.wantFlags {
+				t.Fatalf("flags(%q) = %06b, want %06b", tc.code, flags, tc.wantFlags)
+			}
+			_, explicitBI := scanASTHardeningDetail(astProg)
+			if explicitBI != tc.wantExplicitBI {
+				t.Fatalf("explicitBigInt(%q) = %v, want %v", tc.code, explicitBI, tc.wantExplicitBI)
+			}
+		})
+	}
+}
+
+func TestBigIntPersistentSessionTaintDecoupling(t *testing.T) {
+	tmp := t.TempDir()
+	defer globalSessionPool.closeAll()
+
+	getSessionTainted := func(sid string) bool {
+		globalSessionPool.mu.Lock()
+		defer globalSessionPool.mu.Unlock()
+		s := globalSessionPool.sessions[sessionPoolKey(sid, true)]
+		if s == nil || s.budget == nil {
+			t.Fatalf("session %q not found", sid)
+		}
+		return s.budget.bigIntTainted
+	}
+
+	t.Run("static_and_dynamic_brackets_do_not_taint", func(t *testing.T) {
+		sid := "bi-untainted-brackets"
+		r1 := runCodeExec(ExecRequest{
+			Cwd: tmp, ReadOnly: true, SessionId: sid, ResetSession: true, TimeoutMs: 2000,
+			Code: `const arr = [10, 20, 30]; arr[0] + Object.keys({ a: 1 }).length`,
+		})
+		if r1.Error != "" {
+			t.Fatalf("turn 1 failed: %s", r1.Error)
+		}
+		if getSessionTainted(sid) {
+			t.Fatalf("expected bigIntTainted == false after arr[0] and Object.keys")
+		}
+
+		r2 := runCodeExec(ExecRequest{
+			Cwd: tmp, ReadOnly: true, SessionId: sid, TimeoutMs: 2000,
+			Code: `let s = 0; for (let i = 0; i < arr.length; i++) s += arr[i]; s`,
+		})
+		if r2.Error != "" {
+			t.Fatalf("turn 2 failed: %s", r2.Error)
+		}
+		if getSessionTainted(sid) {
+			t.Fatalf("expected bigIntTainted == false after dynamic arr[i] without BigInt")
+		}
+
+		// Turn 3 numeric loop should run untainted (no BigInt AST rewrite needed).
+		r3 := runCodeExec(ExecRequest{
+			Cwd: tmp, ReadOnly: true, SessionId: sid, TimeoutMs: 2000,
+			Code: `let total = 0; for (let i = 0; i < 100; i++) total += i; total`,
+		})
+		if r3.Error != "" || r3.Result != int64(4950) {
+			t.Fatalf("turn 3 failed: res=%#v err=%q", r3.Result, r3.Error)
+		}
+		if getSessionTainted(sid) {
+			t.Fatalf("expected bigIntTainted == false after untainted numeric loop")
+		}
+	})
+
+	t.Run("dynamic_BigInt_call_taints_and_guards_subsequent_turns", func(t *testing.T) {
+		sid := "bi-dynamic-ctor-taint"
+		r1 := runCodeExec(ExecRequest{
+			Cwd: tmp, ReadOnly: true, SessionId: sid, ResetSession: true, TimeoutMs: 2000,
+			Code: `globalThis.b1 = globalThis["Big" + "Int"](1); 1`,
+		})
+		if r1.Error != "" {
+			t.Fatalf("turn 1 failed: %s", r1.Error)
+		}
+		if !getSessionTainted(sid) {
+			t.Fatalf("expected bigIntTainted == true after globalThis['Big'+'Int'](1)")
+		}
+		r2 := runCodeExec(ExecRequest{
+			Cwd: tmp, ReadOnly: true, SessionId: sid, TimeoutMs: 2000,
+			Code: `globalThis.myShl = (a, b) => a << b; 1`,
+		})
+		if r2.Error != "" {
+			t.Fatalf("turn 2 failed: %s", r2.Error)
+		}
+		r3 := runCodeExec(ExecRequest{
+			Cwd: tmp, ReadOnly: true, SessionId: sid, TimeoutMs: 2000,
+			Code: `myShl(b1, globalThis["Big" + "Int"](200000000))`,
+		})
+		if !strings.Contains(r3.Error, "RangeError") {
+			t.Fatalf("expected RangeError on tainted turn 3, got res=%#v err=%q", r3.Result, r3.Error)
+		}
+	})
+
+	t.Run("dynamic_bracket_BigInt_shift_same_turn_rejected", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd: tmp, ReadOnly: true, TimeoutMs: 2000,
+			Code: `const k = "Big" + "Int"; const B = globalThis[k]; B(1) << B(200000000)`,
+		})
+		if !strings.Contains(res.Error, "RangeError") {
+			t.Fatalf("expected RangeError, got res=%#v err=%q", res.Result, res.Error)
+		}
+	})
+
+	t.Run("eval_and_Function_bigint_literal_taints_session", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			code string
+		}{
+			{"eval_bigint", `globalThis.v = eval("1n"); 1`},
+			{"Function_bigint", `globalThis.v = Function("return 1n")(); 1`},
+			{"BigInt_asIntN", `globalThis.v = globalThis["Big" + "Int"].asIntN(8, "1"); 1`},
+			{"BigInt_asUintN", `globalThis.v = globalThis["Big" + "Int"].asUintN(8, "1"); 1`},
+			{"BigInt64Array", `globalThis.v = new BigInt64Array(1)[0]; 1`},
+			{"dynamic_bracket_plus_bigint_literal", `const a = [1]; const x = a[0 + 0]; globalThis.v = 1n; x`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sid := "bi-taint-" + tc.name
+				r1 := runCodeExec(ExecRequest{
+					Cwd: tmp, ReadOnly: true, SessionId: sid, ResetSession: true, TimeoutMs: 2000,
+					Code: tc.code,
+				})
+				if r1.Error != "" {
+					t.Fatalf("turn 1 failed: %s", r1.Error)
+				}
+				if !getSessionTainted(sid) {
+					t.Fatalf("expected bigIntTainted == true after %s", tc.name)
+				}
+				r2 := runCodeExec(ExecRequest{
+					Cwd: tmp, ReadOnly: true, SessionId: sid, TimeoutMs: 2000,
+					Code: `globalThis.sh = (a, b) => a << b; 1`,
+				})
+				if r2.Error != "" {
+					t.Fatalf("turn 2 failed: %s", r2.Error)
+				}
+				r3 := runCodeExec(ExecRequest{
+					Cwd: tmp, ReadOnly: true, SessionId: sid, TimeoutMs: 2000,
+					Code: `sh(1n, 200000000n)`,
+				})
+				if !strings.Contains(r3.Error, "RangeError") {
+					t.Fatalf("expected RangeError on turn 3, got res=%#v err=%q", r3.Result, r3.Error)
+				}
+			})
+		}
+	})
+}
+
+func TestBigIntFastPathSemanticsAndGuards(t *testing.T) {
+	tmp := t.TempDir()
+
+	// Force BigInt rewriting (via 0n) and exercise all 6 helper operators (.a, .s, .m, .p, .l, .r)
+	// across primitive numbers, primitive strings, BigInts, mixed types, and objects with valueOf/Symbol.toPrimitive.
+	res := runCodeExec(ExecRequest{
+		Cwd: tmp, ReadOnly: true, TimeoutMs: 2000,
+		Code: `
+			const _trigger = 0n;
+			function assert(c, m) { if (!c) throw new Error("assert failed: " + m); }
+
+			// Primitive number fast path
+			assert(10 + 32 === 42, "num add");
+			assert(50 - 8 === 42, "num sub");
+			assert(6 * 7 === 42, "num mul");
+			assert(2 ** 10 === 1024, "num exp");
+			assert((1 << 5) === 32, "num shl");
+			assert((-16 >> 2) === -4, "num shr");
+			assert(Number.isNaN(NaN + 1), "num NaN add");
+			assert(Object.is(-0 + -0, -0), "num -0 add");
+
+			// Primitive string fast path for '+'
+			assert("hello" + " world" === "hello world", "str add");
+
+			// Mixed string + number (falls back to evalBinary -> JS binary)
+			assert("n=" + 42 === "n=42", "str+num");
+			assert(42 + "!" === "42!", "num+str");
+
+			// BigInt slow path
+			assert((10n + 32n) === 42n, "bi add");
+			assert((50n - 8n) === 42n, "bi sub");
+			assert((6n * 7n) === 42n, "bi mul");
+			assert((2n ** 10n) === 1024n, "bi exp");
+			assert((1n << 5n) === 32n, "bi shl");
+			assert((-16n >> 2n) === -4n, "bi shr");
+
+			// Mixed number + BigInt must throw TypeError
+			for (const fn of [
+				() => 1 + 1n,
+				() => 1 - 1n,
+				() => 1 * 1n,
+				() => 1 ** 1n,
+				() => 1 << 1n,
+				() => 1 >> 1n,
+			]) {
+				let threw = false;
+				try { fn(); } catch (e) { threw = e instanceof TypeError; }
+				assert(threw, "mixed number/BigInt TypeError");
+			}
+
+			// Object with valueOf returning BigInt must go through evalBinary & enforce maxBigIntBits
+			const objValOf = { valueOf() { return 1n; } };
+			const objBigShift = { valueOf() { return 200000000n; } };
+			assert((objValOf + 2n) === 3n, "valueOf BigInt add");
+			assert((objValOf << 3n) === 8n, "valueOf BigInt shl");
+			let threwRange = false;
+			try { objValOf << objBigShift; } catch (e) { threwRange = e instanceof RangeError; }
+			assert(threwRange, "valueOf BigInt shift enforces maxBigIntBits");
+
+			// Object with Symbol.toPrimitive returning BigInt
+			const objToPrim = { [Symbol.toPrimitive]() { return 2n; } };
+			assert((objToPrim * 21n) === 42n, "Symbol.toPrimitive BigInt mul");
+			let threwRange2 = false;
+			try { objToPrim ** objBigShift; } catch (e) { threwRange2 = e instanceof RangeError; }
+			assert(threwRange2, "Symbol.toPrimitive BigInt exp enforces maxBigIntBits");
+
+			// Boxed Number with overridden valueOf returning BigInt (typeof === "object")
+			const boxed = new Number(1);
+			boxed.valueOf = () => 1n;
+			let threwRange3 = false;
+			try { boxed << objBigShift; } catch (e) { threwRange3 = e instanceof RangeError; }
+			assert(threwRange3, "boxed Number overridden valueOf enforces maxBigIntBits");
+
+			true;
+		`,
+	})
+	if res.Error != "" || res.Result != true {
+		t.Fatalf("fast-path semantics/guards failed: res=%#v err=%q", res.Result, res.Error)
+	}
+}
+
+func BenchmarkProbe_HardeningBracketAndBigInt(b *testing.B) {
+	tmp := b.TempDir()
+	defer globalSessionPool.closeAll()
+
+	b.Run("stateless_baseline", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			res := runCodeExec(ExecRequest{
+				Cwd: tmp, ReadOnly: true, TimeoutMs: 2000,
+				Code: `const x = 1 + 2; x`,
+			})
+			if res.Error != "" {
+				b.Fatal(res.Error)
+			}
+		}
+	})
+
+	b.Run("stateless_arr_0", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			res := runCodeExec(ExecRequest{
+				Cwd: tmp, ReadOnly: true, TimeoutMs: 2000,
+				Code: `const arr = [1, 2, 3]; arr[0]`,
+			})
+			if res.Error != "" {
+				b.Fatal(res.Error)
+			}
+		}
+	})
+
+	b.Run("stateless_Object_keys", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			res := runCodeExec(ExecRequest{
+				Cwd: tmp, ReadOnly: true, TimeoutMs: 2000,
+				Code: `Object.keys({ a: 1, b: 2 }).length`,
+			})
+			if res.Error != "" {
+				b.Fatal(res.Error)
+			}
+		}
+	})
+
+	b.Run("warm_numeric_loop_baseline", func(b *testing.B) {
+		sid := "bench-warm-baseline"
+		res := runCodeExec(ExecRequest{
+			Cwd: tmp, ReadOnly: true, SessionId: sid, ResetSession: true, TimeoutMs: 2000,
+			Code: `const n = 500; n`,
+		})
+		if res.Error != "" {
+			b.Fatal(res.Error)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			res := runCodeExec(ExecRequest{
+				Cwd: tmp, ReadOnly: true, SessionId: sid, TimeoutMs: 2000,
+				Code: `var s = 0; for (let i = 0; i < n; i++) s += i; s`,
+			})
+			if res.Error != "" {
+				b.Fatal(res.Error)
+			}
+		}
+	})
+
+	b.Run("warm_numeric_loop_after_bracket", func(b *testing.B) {
+		sid := "bench-warm-after-bracket"
+		res := runCodeExec(ExecRequest{
+			Cwd: tmp, ReadOnly: true, SessionId: sid, ResetSession: true, TimeoutMs: 2000,
+			Code: `const arr = [1, 2, 3]; const k = 0; const n = 500; arr[k]`,
+		})
+		if res.Error != "" {
+			b.Fatal(res.Error)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			res := runCodeExec(ExecRequest{
+				Cwd: tmp, ReadOnly: true, SessionId: sid, TimeoutMs: 2000,
+				Code: `var s = 0; for (let i = 0; i < n; i++) s += i; s`,
+			})
+			if res.Error != "" {
+				b.Fatal(res.Error)
+			}
+		}
+	})
+
+	b.Run("warm_dynamic_bracket_loop", func(b *testing.B) {
+		sid := "bench-warm-dyn-bracket"
+		res := runCodeExec(ExecRequest{
+			Cwd: tmp, ReadOnly: true, SessionId: sid, ResetSession: true, TimeoutMs: 2000,
+			Code: `const arr = Array.from({ length: 500 }, (_, i) => i); arr.length`,
+		})
+		if res.Error != "" {
+			b.Fatal(res.Error)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			res := runCodeExec(ExecRequest{
+				Cwd: tmp, ReadOnly: true, SessionId: sid, TimeoutMs: 2000,
+				Code: `var s = 0; for (let i = 0; i < arr.length; i++) s += arr[i]; s`,
+			})
+			if res.Error != "" {
+				b.Fatal(res.Error)
+			}
+		}
+	})
 }

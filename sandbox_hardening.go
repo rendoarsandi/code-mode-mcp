@@ -6,6 +6,7 @@ import (
 
 	"github.com/dop251/goja"
 	"github.com/dop251/goja/ast"
+	"github.com/dop251/goja/token"
 )
 
 // vmHardeningFlags is a bitmask of optional per-VM hardening groups required
@@ -68,7 +69,6 @@ func ensureHardening(vm *goja.Runtime, budget *vmRegExpBudget, flags vmHardening
 	if flags&hardeningBigInt != 0 && !budget.bigIntDone {
 		installBigIntAllocLimits(vm, maxBytes, budget)
 		budget.bigIntDone = true
-		budget.bigIntTainted = true
 	}
 }
 
@@ -84,7 +84,7 @@ func classifyHardeningName(name string) vmHardeningFlags {
 		"setPrototypeOf", "__defineGetter__", "__defineSetter__",
 		"getOwnPropertyDescriptor", "getOwnPropertyDescriptors",
 		"getOwnPropertyNames", "getOwnPropertySymbols",
-		"keys", "values", "entries",
+		"values", "entries",
 		"getPrototypeOf", "constructor", "__proto__":
 		return hardeningAll
 	// Error constructor capture if script references RangeError directly.
@@ -117,25 +117,71 @@ func classifyHardeningName(name string) vmHardeningFlags {
 	}
 }
 
+// isExplicitBigIntName reports whether name is an explicit BigInt-producing
+// API that should taint persistent sessions for subsequent turns.
+func isExplicitBigIntName(name string) bool {
+	switch name {
+	case "BigInt64Array", "BigUint64Array", "DataView", "getBigInt64", "getBigUint64":
+		return true
+	default:
+		return false
+	}
+}
+
+// isProvablyNumericExpr reports whether expr is guaranteed by ECMAScript
+// semantics to evaluate to a numeric primitive (Number or BigInt, or throw),
+// never a non-numeric string property name or symbol. Binary '+' is excluded
+// because it can concatenate strings (e.g. "Big" + "Int").
+func isProvablyNumericExpr(expr ast.Expression) bool {
+	switch e := expr.(type) {
+	case *ast.UnaryExpression:
+		switch e.Operator {
+		case token.PLUS, token.MINUS, token.BITWISE_NOT, token.INCREMENT, token.DECREMENT:
+			return true
+		}
+	case *ast.BinaryExpression:
+		switch e.Operator {
+		case token.MINUS, token.MULTIPLY, token.SLASH, token.REMAINDER, token.EXPONENT,
+			token.OR, token.AND, token.EXCLUSIVE_OR,
+			token.SHIFT_LEFT, token.SHIFT_RIGHT, token.UNSIGNED_SHIFT_RIGHT:
+			return true
+		}
+	}
+	return false
+}
+
 // scanASTHardening walks a parsed Goja AST once and returns the bitmask of
 // optional hardening groups required before executing the program. Unknown
 // AST nodes and dynamic property accesses fail closed to hardeningAll.
 func scanASTHardening(prog *ast.Program) vmHardeningFlags {
+	flags, _ := scanASTHardeningDetail(prog)
+	return flags
+}
+
+// scanASTHardeningDetail walks a parsed Goja AST once and returns both the
+// required optional hardening flags and whether the AST contains explicit
+// BigInt syntax that should taint a persistent session.
+func scanASTHardeningDetail(prog *ast.Program) (vmHardeningFlags, bool) {
 	if prog == nil {
-		return hardeningAll
+		return hardeningAll, true
 	}
 	s := astHardeningScanner{}
 	for _, stmt := range prog.Body {
 		s.scanStmt(stmt)
-		if s.flags == hardeningAll {
-			return hardeningAll
+		if s.done() {
+			return s.flags, s.explicitBigInt
 		}
 	}
-	return s.flags
+	return s.flags, s.explicitBigInt
 }
 
 type astHardeningScanner struct {
-	flags vmHardeningFlags
+	flags          vmHardeningFlags
+	explicitBigInt bool
+}
+
+func (s *astHardeningScanner) done() bool {
+	return s.flags == hardeningAll && s.explicitBigInt
 }
 
 func (s *astHardeningScanner) add(f vmHardeningFlags) {
@@ -146,11 +192,14 @@ func (s *astHardeningScanner) scanName(name string) {
 	if f := classifyHardeningName(name); f != 0 {
 		s.flags |= f
 	}
+	if isExplicitBigIntName(name) {
+		s.explicitBigInt = true
+	}
 }
 
 func (s *astHardeningScanner) scanStmts(stmts []ast.Statement) {
 	for _, stmt := range stmts {
-		if s.flags == hardeningAll {
+		if s.done() {
 			return
 		}
 		s.scanStmt(stmt)
@@ -159,7 +208,7 @@ func (s *astHardeningScanner) scanStmts(stmts []ast.Statement) {
 
 func (s *astHardeningScanner) scanExprs(exprs []ast.Expression) {
 	for _, expr := range exprs {
-		if s.flags == hardeningAll {
+		if s.done() {
 			return
 		}
 		s.scanExpr(expr)
@@ -168,7 +217,7 @@ func (s *astHardeningScanner) scanExprs(exprs []ast.Expression) {
 
 func (s *astHardeningScanner) scanBindings(bindings []*ast.Binding) {
 	for _, b := range bindings {
-		if s.flags == hardeningAll {
+		if s.done() {
 			return
 		}
 		if b == nil {
@@ -180,7 +229,7 @@ func (s *astHardeningScanner) scanBindings(bindings []*ast.Binding) {
 }
 
 func (s *astHardeningScanner) scanParams(pl *ast.ParameterList) {
-	if pl == nil || s.flags == hardeningAll {
+	if pl == nil || s.done() {
 		return
 	}
 	s.scanBindings(pl.List)
@@ -188,7 +237,7 @@ func (s *astHardeningScanner) scanParams(pl *ast.ParameterList) {
 }
 
 func (s *astHardeningScanner) scanFunc(fn *ast.FunctionLiteral) {
-	if fn == nil || s.flags == hardeningAll {
+	if fn == nil || s.done() {
 		return
 	}
 	if fn.Name != nil {
@@ -201,7 +250,7 @@ func (s *astHardeningScanner) scanFunc(fn *ast.FunctionLiteral) {
 }
 
 func (s *astHardeningScanner) scanClass(cl *ast.ClassLiteral) {
-	if cl == nil || s.flags == hardeningAll {
+	if cl == nil || s.done() {
 		return
 	}
 	if cl.Name != nil {
@@ -209,7 +258,7 @@ func (s *astHardeningScanner) scanClass(cl *ast.ClassLiteral) {
 	}
 	s.scanExpr(cl.SuperClass)
 	for _, elem := range cl.Body {
-		if s.flags == hardeningAll {
+		if s.done() {
 			return
 		}
 		if elem == nil {
@@ -234,7 +283,7 @@ func (s *astHardeningScanner) scanClass(cl *ast.ClassLiteral) {
 }
 
 func (s *astHardeningScanner) scanForInit(init ast.ForLoopInitializer) {
-	if init == nil || s.flags == hardeningAll {
+	if init == nil || s.done() {
 		return
 	}
 	switch n := init.(type) {
@@ -250,7 +299,7 @@ func (s *astHardeningScanner) scanForInit(init ast.ForLoopInitializer) {
 }
 
 func (s *astHardeningScanner) scanForInto(into ast.ForInto) {
-	if into == nil || s.flags == hardeningAll {
+	if into == nil || s.done() {
 		return
 	}
 	switch n := into.(type) {
@@ -269,7 +318,7 @@ func (s *astHardeningScanner) scanForInto(into ast.ForInto) {
 }
 
 func (s *astHardeningScanner) scanProperty(prop ast.Property, inPattern bool) {
-	if prop == nil || s.flags == hardeningAll {
+	if prop == nil || s.done() {
 		return
 	}
 	switch p := prop.(type) {
@@ -278,6 +327,8 @@ func (s *astHardeningScanner) scanProperty(prop ast.Property, inPattern bool) {
 			if p.Computed {
 				// Computed destructuring key (e.g. const { [k]: x } = globalThis) fails closed.
 				s.flags = hardeningAll
+				s.scanExpr(p.Key)
+				s.scanExpr(p.Value)
 				return
 			}
 			switch k := p.Key.(type) {
@@ -303,7 +354,7 @@ func (s *astHardeningScanner) scanProperty(prop ast.Property, inPattern bool) {
 }
 
 func (s *astHardeningScanner) scanStmt(stmt ast.Statement) {
-	if stmt == nil || s.flags == hardeningAll {
+	if stmt == nil || s.done() {
 		return
 	}
 	switch n := stmt.(type) {
@@ -349,7 +400,7 @@ func (s *astHardeningScanner) scanStmt(stmt ast.Statement) {
 	case *ast.SwitchStatement:
 		s.scanExpr(n.Discriminant)
 		for _, c := range n.Body {
-			if s.flags == hardeningAll {
+			if s.done() {
 				return
 			}
 			if c == nil {
@@ -383,6 +434,8 @@ func (s *astHardeningScanner) scanStmt(stmt ast.Statement) {
 		s.scanStmt(n.Statement)
 	case *ast.WithStatement:
 		s.flags = hardeningAll
+		s.scanExpr(n.Object)
+		s.scanStmt(n.Body)
 	case *ast.BranchStatement, *ast.EmptyStatement, *ast.DebuggerStatement:
 		// No child expressions or dynamic access.
 	case *ast.BadStatement:
@@ -393,7 +446,7 @@ func (s *astHardeningScanner) scanStmt(stmt ast.Statement) {
 }
 
 func (s *astHardeningScanner) scanExpr(expr ast.Expression) {
-	if expr == nil || s.flags == hardeningAll {
+	if expr == nil || s.done() {
 		return
 	}
 	switch n := expr.(type) {
@@ -402,8 +455,36 @@ func (s *astHardeningScanner) scanExpr(expr ast.Expression) {
 	case *ast.RegExpLiteral:
 		s.add(hardeningRegExp)
 	case *ast.BracketExpression:
-		s.flags = hardeningAll
+		switch m := n.Member.(type) {
+		case *ast.NumberLiteral:
+			if _, isBI := m.Value.(*big.Int); isBI {
+				s.add(hardeningBigInt)
+				s.explicitBigInt = true
+			}
+			s.scanExpr(n.Left)
+		case *ast.StringLiteral:
+			s.scanExpr(n.Left)
+			s.scanName(m.Value.String())
+		default:
+			if isProvablyNumericExpr(n.Member) {
+				s.scanExpr(n.Left)
+				s.scanExpr(n.Member)
+			} else {
+				s.flags = hardeningAll
+				s.scanExpr(n.Left)
+				s.scanExpr(n.Member)
+			}
+		}
 	case *ast.DotExpression:
+		if id, ok := n.Left.(*ast.Identifier); ok && id.Name.String() == "Object" {
+			switch n.Identifier.Name.String() {
+			case "keys", "hasOwn", "is":
+				return
+			case "fromEntries":
+				s.add(hardeningCollections)
+				return
+			}
+		}
 		s.scanExpr(n.Left)
 		s.scanName(n.Identifier.Name.String())
 	case *ast.PrivateDotExpression:
@@ -435,14 +516,14 @@ func (s *astHardeningScanner) scanExpr(expr ast.Expression) {
 		s.scanExpr(n.Rest)
 	case *ast.ObjectLiteral:
 		for _, prop := range n.Value {
-			if s.flags == hardeningAll {
+			if s.done() {
 				return
 			}
 			s.scanProperty(prop, false)
 		}
 	case *ast.ObjectPattern:
 		for _, prop := range n.Properties {
-			if s.flags == hardeningAll {
+			if s.done() {
 				return
 			}
 			s.scanProperty(prop, true)
@@ -494,6 +575,7 @@ func (s *astHardeningScanner) scanExpr(expr ast.Expression) {
 	case *ast.NumberLiteral:
 		if _, isBI := n.Value.(*big.Int); isBI {
 			s.add(hardeningBigInt)
+			s.explicitBigInt = true
 		}
 	case *ast.BooleanLiteral, *ast.NullLiteral, *ast.StringLiteral,
 		*ast.ThisExpression, *ast.SuperExpression, *ast.PrivateIdentifier:
