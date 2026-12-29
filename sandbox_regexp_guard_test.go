@@ -1187,3 +1187,364 @@ func TestRegExpGuard_SymbolReplaceAndSplitUnicode(t *testing.T) {
 	})
 }
 
+func TestRegExpGuard_SymbolSplitAndReplaceFastPathParity(t *testing.T) {
+	vm, budget := newConfiguredVMWithBudget()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	budget.set(ctx, "timeout")
+	defer budget.clear()
+
+	rawVM := goja.New()
+
+	cases := []struct {
+		name string
+		expr string
+	}{
+		{
+			name: "split lines CRLF and LF",
+			expr: `JSON.stringify("line1\nline2\r\nline3\n".split(/\r?\n/))`,
+		},
+		{
+			name: "split with matched and unmatched optional capture groups",
+			expr: `JSON.stringify("a,b;c,d".split(/(,)|(;)/).map(v => v === undefined ? "<undef>" : v))`,
+		},
+		{
+			name: "split with limit bounds",
+			expr: `JSON.stringify([
+				"a,b,c,d".split(/,/, 0),
+				"a,b,c,d".split(/,/, 1),
+				"a,b,c,d".split(/,/, 2),
+				"a,b,c,d".split(/(,)/, 3),
+				"a,b,c,d".split(/,/, -1),
+				"a,b,c,d".split(/,/, 99)
+			])`,
+		},
+		{
+			name: "split with zero-length RE2 patterns",
+			expr: `JSON.stringify([
+				"abc".split(/(?:)/),
+				"ab".split(/a*/),
+				"aab".split(/a?/),
+				"aba".split(/a*/),
+				"abb".split(/a*|b/),
+				"ba".split(/a*/),
+				"foo bar".split(/\b/)
+			])`,
+		},
+		{
+			name: "split with anchors ^ and $ and multiline",
+			expr: `JSON.stringify([
+				"a\nb\nc".split(/^/m),
+				"a\nb\nc".split(/$/m),
+				"abc".split(/^/),
+				"abc".split(/$/)
+			])`,
+		},
+		{
+			name: "split with sticky flag preserves ES6 non-sticky split semantics",
+			expr: `
+				(() => {
+					const re = /,/y;
+					re.lastIndex = 5;
+					return JSON.stringify({ out: "a,b,c".split(re), li: re.lastIndex });
+				})()
+			`,
+		},
+		{
+			name: "split with non-RE2 lookbehind and lookahead",
+			expr: `JSON.stringify([
+				"a,b,c".split(/(?<=,)/),
+				"abc".split(/(?=.)/),
+				"a1b2c".split(/(?<=\d)/),
+				"fooBarBaz".split(/(?=[A-Z])/),
+				"a,b,c".split(/(?<=,)/, 2),
+				"".split(/(?=.)/),
+				"".split(/(?=)/)
+			])`,
+		},
+		{
+			name: "split with astral surrogate pairs with and without /u",
+			expr: `JSON.stringify([
+				"a😀b🚀c".split(/😀|🚀/u),
+				"a😀b🚀c".split(/(😀)/u),
+				"a😀b🚀c".split(/b/),
+				"a😀b🚀c".split(/./).length,
+				"a😀b🚀c".split(/./u).length,
+				"😀a🚀".split(/(?<=😀)/u)
+			])`,
+		},
+		{
+			name: "split with custom Symbol.species",
+			expr: `
+				(() => {
+					let speciesCalls = 0;
+					class CustomRx extends RegExp {
+						static get [Symbol.species]() {
+							return function(rx, flags) {
+								speciesCalls++;
+								return new RegExp(rx.source, flags);
+							};
+						}
+					}
+					const out = "a,b,c".split(new CustomRx(","));
+					return JSON.stringify({ speciesCalls, out });
+				})()
+			`,
+		},
+		{
+			name: "split with custom prototype exec",
+			expr: `
+				(() => {
+					let calls = 0;
+					const orig = RegExp.prototype.exec;
+					RegExp.prototype.exec = function(s) {
+						calls++;
+						return orig.call(this, s);
+					};
+					try {
+						const out = "a,b".split(/,/);
+						return JSON.stringify({ calls, out });
+					} finally {
+						RegExp.prototype.exec = orig;
+					}
+				})()
+			`,
+		},
+		{
+			name: "split with overridden flags property",
+			expr: `
+				(() => {
+					const re = /a/;
+					Object.defineProperty(re, "flags", { value: "i" });
+					return JSON.stringify("xAxa".split(re));
+				})()
+			`,
+		},
+		{
+			name: "replace global and non-global with anchors, captures, and templates",
+			expr: `JSON.stringify([
+				"foo bar foo".replace(/\bfoo\b/g, "baz"),
+				"foo bar foo".replace(/\bfoo\b/, "baz"),
+				"a1 b2 c3".replace(/([a-z])(\d)/g, "$2:$1:$$:$&:$` + "`" + `:$'"),
+				"a1 b".replace(/([a-z])(\d)?/g, (m, g1, g2, off) => g1 + ":" + (g2 === undefined ? "_" : g2) + "@" + off)
+			])`,
+		},
+		{
+			name: "replace global with zero-length RE2 patterns matches ES6",
+			expr: `JSON.stringify([
+				"ab".replace(/(?:)/g, "|"),
+				"ab".replace(/a*/g, "X"),
+				"a".replace(/a|$/g, "X"),
+				"a".replace(/a|\b/g, "X"),
+				"foo bar".replace(/\b/g, "|"),
+				"a\nb".replace(/^/gm, ">")
+			])`,
+		},
+		{
+			name: "replace with non-RE2 lookarounds and backreferences",
+			expr: `JSON.stringify([
+				"a1 b2 c3".replace(/(?<=[a-z])\d/g, "#"),
+				"aa bb cc".replace(/([a-z])\1/g, "[$1]"),
+				"😀one 😀two".replace(/(?<=😀)(\w+)/gu, (m, g1, off) => g1.toUpperCase() + "@" + off)
+			])`,
+		},
+		{
+			name: "replace with astral surrogate pairs with and without /u",
+			expr: `JSON.stringify([
+				"a😀b🚀c".replace(/😀|🚀/gu, "X"),
+				"a😀b🚀c".replace(/./g, "x").length,
+				"a😀b🚀c".replace(/./gu, "x").length,
+				"a😀b🚀c".replace(/(b)/gu, (m, g1, off) => g1 + "@" + off)
+			])`,
+		},
+		{
+			name: "replace with custom exec override",
+			expr: `
+				(() => {
+					const re = /a/g;
+					let calls = 0;
+					re.exec = function(s) {
+						calls++;
+						if (calls === 1) {
+							const r = ["a"];
+							r.index = 0;
+							return r;
+						}
+						return null;
+					};
+					return JSON.stringify({ out: "aba".replace(re, "Z"), calls });
+				})()
+			`,
+		},
+		{
+			name: "replace with non-writable lastIndex throws TypeError on global",
+			expr: `
+				(() => {
+					const re = /a/g;
+					Object.defineProperty(re, "lastIndex", { value: 0, writable: false });
+					try {
+						"aba".replace(re, "x");
+						return "no-throw";
+					} catch (e) {
+						return e.name;
+					}
+				})()
+			`,
+		},
+		{
+			name: "replace resets lastIndex to 0 before calling replacer function",
+			expr: `
+				(() => {
+					const re = /a/g;
+					re.lastIndex = 99;
+					const seen = [];
+					const out = "aba".replace(re, (m) => { seen.push(re.lastIndex); return "X"; });
+					return JSON.stringify({ out, seen, finalLI: re.lastIndex });
+				})()
+			`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, gotErr := vm.RunString(tc.expr)
+			want, wantErr := rawVM.RunString(tc.expr)
+			if gotErr != nil || wantErr != nil {
+				t.Fatalf("error mismatch for %s:\n  guarded err: %v\n  raw err:     %v", tc.name, gotErr, wantErr)
+			}
+			if got.String() != want.String() {
+				t.Fatalf("parity mismatch for %s:\n  guarded: %q\n  raw:     %q", tc.name, got.String(), want.String())
+			}
+		})
+	}
+}
+
+func TestRegExpGuard_FastPathTimeoutAndCompileSideEffects(t *testing.T) {
+	tmp := t.TempDir()
+
+	t.Run("split non-RE2 backtracking enforces timeout", func(t *testing.T) {
+		start := time.Now()
+		res := runCodeExec(ExecRequest{
+			Cwd:       tmp,
+			ReadOnly:  true,
+			TimeoutMs: 50,
+			Code:      `("a".repeat(30) + "!").split(/(a+)+\1$/)`,
+		})
+		elapsed := time.Since(start)
+		if !strings.Contains(res.Error, "execution timeout exceeded") {
+			t.Fatalf("expected timeout on backtracking split, got: %+v", res)
+		}
+		if elapsed > 250*time.Millisecond {
+			t.Fatalf("expected backtracking split to abort within 250ms, took %v", elapsed)
+		}
+	})
+
+	t.Run("replace non-RE2 backtracking enforces timeout", func(t *testing.T) {
+		start := time.Now()
+		res := runCodeExec(ExecRequest{
+			Cwd:       tmp,
+			ReadOnly:  true,
+			TimeoutMs: 50,
+			Code:      `("a".repeat(30) + "!").replace(/(a+)+\1$/g, "x")`,
+		})
+		elapsed := time.Since(start)
+		if !strings.Contains(res.Error, "execution timeout exceeded") {
+			t.Fatalf("expected timeout on backtracking replace, got: %+v", res)
+		}
+		if elapsed > 250*time.Millisecond {
+			t.Fatalf("expected backtracking replace to abort within 250ms, took %v", elapsed)
+		}
+	})
+
+	t.Run("replace toString calling compile enforces timeout", func(t *testing.T) {
+		start := time.Now()
+		res := runCodeExec(ExecRequest{
+			Cwd:       tmp,
+			ReadOnly:  true,
+			TimeoutMs: 50,
+			Code: `
+				const re = /a/g;
+				"a".replace(re, "b");
+				re[Symbol.replace]({
+					toString() {
+						re.compile("(a+)+\\1$", "g");
+						return "a".repeat(30) + "!";
+					}
+				}, "x");
+			`,
+		})
+		elapsed := time.Since(start)
+		if !strings.Contains(res.Error, "execution timeout exceeded") {
+			t.Fatalf("expected timeout when replace toString calls compile, got: %+v", res)
+		}
+		if elapsed > 250*time.Millisecond {
+			t.Fatalf("expected toString-compile replace to abort within 250ms, took %v", elapsed)
+		}
+	})
+
+	t.Run("split and replace enforce maxBytes allocation limit", func(t *testing.T) {
+		vm, budget := newConfiguredVMWithBudget()
+		budget.maxAllocBytes = 1024
+		budget.guard.maxBytes = 1024
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		budget.set(ctx, "timeout")
+		defer budget.clear()
+
+		if _, err := vm.RunString(`"a\n".repeat(2000).split(/\r?\n/)`); err == nil || !strings.Contains(err.Error(), "RangeError") {
+			t.Fatalf("expected RangeError on oversized split, got: %v", err)
+		}
+		if _, err := vm.RunString(`"foo ".repeat(500).replace(/\bfoo\b/g, "barbazqux")`); err == nil || !strings.Contains(err.Error(), "RangeError") {
+			t.Fatalf("expected RangeError on oversized replace, got: %v", err)
+		}
+	})
+}
+
+func BenchmarkProbe_RegExpSymbolSplitAndReplace(b *testing.B) {
+	line := "func handleRequest(ctx context.Context, req *Request) error { return foo(req) }\n"
+	text16KB := strings.Repeat(line, 210) // ~16.8 KB
+	text64KB := strings.Repeat(line, 840) // ~67.2 KB
+
+	runBench := func(b *testing.B, guarded bool, text string, script string) {
+		prog := goja.MustCompile("<bench-split-replace>", script, false)
+		var vm *goja.Runtime
+		var budget *vmRegExpBudget
+		if guarded {
+			vm, budget = newConfiguredVMWithBudget()
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			budget.set(ctx, "timeout")
+			defer budget.clear()
+		} else {
+			vm = goja.New()
+		}
+		_ = vm.Set("text", text)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := vm.RunProgram(prog); err != nil {
+				b.Fatalf("unexpected error: %v", err)
+			}
+		}
+	}
+
+	b.Run("split_lines_16KB/raw_goja", func(b *testing.B) {
+		runBench(b, false, text16KB, `text.split(/\r?\n/).length`)
+	})
+	b.Run("split_lines_16KB/guarded", func(b *testing.B) {
+		runBench(b, true, text16KB, `text.split(/\r?\n/).length`)
+	})
+	b.Run("split_lines_64KB/raw_goja", func(b *testing.B) {
+		runBench(b, false, text64KB, `text.split(/\r?\n/).length`)
+	})
+	b.Run("split_lines_64KB/guarded", func(b *testing.B) {
+		runBench(b, true, text64KB, `text.split(/\r?\n/).length`)
+	})
+	b.Run("replace_global_16KB/raw_goja", func(b *testing.B) {
+		runBench(b, false, text16KB, `text.replace(/\bfoo\b/g, "bar").length`)
+	})
+	b.Run("replace_global_16KB/guarded", func(b *testing.B) {
+		runBench(b, true, text16KB, `text.replace(/\bfoo\b/g, "bar").length`)
+	})
+}
+

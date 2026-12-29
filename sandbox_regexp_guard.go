@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"math"
 	"regexp"
+	"regexp/syntax"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -238,9 +239,14 @@ type regExpCacheKey struct {
 }
 
 type compiledRegExpEntry struct {
-	isRE2 bool
-	rx2   *regexp2.Regexp
-	err   error
+	isRE2            bool
+	re2              *regexp.Regexp
+	canMatchZeroLen  bool
+	hasNamedCaptures bool
+	rx2              *regexp2.Regexp
+	rx2NonSticky     *regexp2.Regexp
+	rx2NonStickyErr  error
+	err              error
 }
 
 type cachedRegExpReceiver struct {
@@ -273,6 +279,7 @@ type regExpGuard struct {
 	maxBytes          int64
 	cache             map[regExpCacheKey]*compiledRegExpEntry
 	receiverCache     map[*goja.Object]cachedRegExpReceiver
+	argScratch        [1]goja.Value
 }
 
 // installRegExpGuard wraps Goja's built-in RegExp execution entry points on vm
@@ -475,16 +482,27 @@ func (g *regExpGuard) lookupOrCompile(key regExpCacheKey) *compiledRegExpEntry {
 		patternStr = convertRegExpPatternToUTF16(patternStr)
 	}
 
-	isRE2 := isPatternRE2Compatible(patternStr, key.multiline, key.dotAll, key.ignoreCase, key.unicode)
-	entry := &compiledRegExpEntry{isRE2: isRE2}
+	re2, canMatchZeroLen := compileRE2Pattern(patternStr, key.multiline, key.dotAll, key.ignoreCase, key.unicode)
+	hasNamed := hasNamedCaptureSyntax(key.source)
+	if !hasNamed && re2 != nil {
+		for _, name := range re2.SubexpNames() {
+			if name != "" {
+				hasNamed = true
+				break
+			}
+		}
+	}
+	entry := &compiledRegExpEntry{
+		isRE2:            re2 != nil,
+		re2:              re2,
+		canMatchZeroLen:  canMatchZeroLen,
+		hasNamedCaptures: hasNamed,
+	}
 	g.cache[key] = entry
 	return entry
 }
 
-func (g *regExpGuard) ensureRegexp2(key regExpCacheKey, entry *compiledRegExpEntry) *regexp2.Regexp {
-	if entry.rx2 != nil || entry.err != nil {
-		return entry.rx2
-	}
+func compileRegexp2ForKey(key regExpCacheKey, anchorSticky bool) (*regexp2.Regexp, error) {
 	patternStr := key.source
 	if key.unicode {
 		patternStr = convertRegExpPatternToUnicode(patternStr)
@@ -506,19 +524,40 @@ func (g *regExpGuard) ensureRegexp2(key regExpCacheKey, entry *compiledRegExpEnt
 	}
 	// Anchor sticky (/y) patterns at startPos with \G so regexp2 never scans
 	// or backtracks past lastIndex.
-	if key.sticky {
+	if anchorSticky && key.sticky {
 		patternStr = `\G(?:` + patternStr + `)`
 	}
-	rx, err := regexp2.Compile(patternStr, opts)
+	return regexp2.Compile(patternStr, opts)
+}
+
+func (g *regExpGuard) ensureRegexp2(key regExpCacheKey, entry *compiledRegExpEntry) *regexp2.Regexp {
+	if entry.rx2 != nil || entry.err != nil {
+		return entry.rx2
+	}
+	rx, err := compileRegexp2ForKey(key, true)
 	entry.rx2 = rx
 	entry.err = err
 	return rx
 }
 
-func isPatternRE2Compatible(patternStr string, multiline, dotAll, ignoreCase, unicode bool) bool {
+func (g *regExpGuard) ensureRegexp2NonSticky(key regExpCacheKey, entry *compiledRegExpEntry) (*regexp2.Regexp, error) {
+	if !key.sticky {
+		rx := g.ensureRegexp2(key, entry)
+		return rx, entry.err
+	}
+	if entry.rx2NonSticky != nil || entry.rx2NonStickyErr != nil {
+		return entry.rx2NonSticky, entry.rx2NonStickyErr
+	}
+	rx, err := compileRegexp2ForKey(key, false)
+	entry.rx2NonSticky = rx
+	entry.rx2NonStickyErr = err
+	return rx, err
+}
+
+func compileRE2Pattern(patternStr string, multiline, dotAll, ignoreCase, unicode bool) (*regexp.Regexp, bool) {
 	re2Str, err := parser.TransformRegExp(patternStr, dotAll, unicode)
 	if err != nil {
-		return false
+		return nil, true
 	}
 	re2Flags := ""
 	if multiline {
@@ -533,8 +572,111 @@ func isPatternRE2Compatible(patternStr string, multiline, dotAll, ignoreCase, un
 	if re2Flags != "" {
 		re2Str = "(?" + re2Flags + ":" + re2Str + ")"
 	}
-	_, err = regexp.Compile(re2Str)
-	return err == nil
+	re, err := regexp.Compile(re2Str)
+	if err != nil {
+		return nil, true
+	}
+	canMatchZeroLen := true
+	if parsed, parseErr := syntax.Parse(re2Str, syntax.Perl); parseErr == nil {
+		canMatchZeroLen = syntaxCanMatchZeroLength(parsed)
+	}
+	return re, canMatchZeroLen
+}
+
+func syntaxCanMatchZeroLength(re *syntax.Regexp) bool {
+	if re == nil {
+		return true
+	}
+	switch re.Op {
+	case syntax.OpNoMatch:
+		return false
+	case syntax.OpEmptyMatch, syntax.OpBeginLine, syntax.OpEndLine,
+		syntax.OpBeginText, syntax.OpEndText,
+		syntax.OpWordBoundary, syntax.OpNoWordBoundary,
+		syntax.OpStar, syntax.OpQuest:
+		return true
+	case syntax.OpLiteral:
+		return len(re.Rune) == 0
+	case syntax.OpCharClass, syntax.OpAnyCharNotNL, syntax.OpAnyChar:
+		return false
+	case syntax.OpCapture, syntax.OpPlus:
+		return len(re.Sub) == 0 || syntaxCanMatchZeroLength(re.Sub[0])
+	case syntax.OpRepeat:
+		if re.Min == 0 {
+			return true
+		}
+		return len(re.Sub) == 0 || syntaxCanMatchZeroLength(re.Sub[0])
+	case syntax.OpConcat:
+		for _, sub := range re.Sub {
+			if !syntaxCanMatchZeroLength(sub) {
+				return false
+			}
+		}
+		return true
+	case syntax.OpAlternate:
+		for _, sub := range re.Sub {
+			if syntaxCanMatchZeroLength(sub) {
+				return true
+			}
+		}
+		return false
+	default:
+		return true
+	}
+}
+
+func hasNamedCaptureSyntax(src string) bool {
+	for i := 0; i+3 < len(src); i++ {
+		if src[i] == '(' && src[i+1] == '?' && src[i+2] == '<' && src[i+3] != '=' && src[i+3] != '!' {
+			return true
+		}
+	}
+	return false
+}
+
+func canonicalRegExpFlags(key regExpCacheKey) string {
+	var buf [6]byte
+	n := 0
+	if key.global {
+		buf[n] = 'g'
+		n++
+	}
+	if key.ignoreCase {
+		buf[n] = 'i'
+		n++
+	}
+	if key.multiline {
+		buf[n] = 'm'
+		n++
+	}
+	if key.dotAll {
+		buf[n] = 's'
+		n++
+	}
+	if key.unicode {
+		buf[n] = 'u'
+		n++
+	}
+	if key.sticky {
+		buf[n] = 'y'
+		n++
+	}
+	return string(buf[:n])
+}
+
+func isCleanUTF8ForRE2(s string, unicode bool) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r == utf8.RuneError || (r >= 0xD800 && r <= 0xDFFF) {
+			return false
+		}
+		if !unicode && r > 0xFFFF {
+			return false
+		}
+	}
+	return true
 }
 
 func jsToLength(v goja.Value) int64 {
@@ -612,7 +754,9 @@ func (g *regExpGuard) execBuiltin(thisObj *goja.Object, targetVal goja.Value) go
 			return g.execWithRegexp2(thisObj, key, rx2, targetJSVal.String(), targetJSVal.ToString(), start)
 		}
 		if (!key.global && !key.sticky) || jsToLength(lastIdxVal) == 0 {
-			res, err := g.origExec(thisObj, targetJSVal)
+			g.argScratch[0] = targetJSVal
+			res, err := g.origExec(thisObj, g.argScratch[:]...)
+			g.argScratch[0] = nil
 			if err != nil {
 				panic(err)
 			}
@@ -683,8 +827,18 @@ func (g *regExpGuard) testBuiltin(thisObj *goja.Object, targetVal goja.Value) go
 			res := g.execWithRegexp2(thisObj, key, rx2, targetJSVal.String(), targetJSVal.ToString(), start)
 			return g.vm.ToValue(res != nil && !goja.IsNull(res))
 		}
+		if !key.global && !key.sticky && entry.re2 != nil {
+			targetStr := targetJSVal.ToString().String()
+			if isASCIIString(targetStr) || isCleanUTF8ForRE2(targetStr, key.unicode) {
+				matched := entry.re2.MatchString(targetStr)
+				g.checkDeadline()
+				return g.vm.ToValue(matched)
+			}
+		}
 		if (!key.global && !key.sticky) || jsToLength(lastIdxVal) == 0 {
-			res, err := g.origTest(thisObj, targetJSVal)
+			g.argScratch[0] = targetJSVal
+			res, err := g.origTest(thisObj, g.argScratch[:]...)
+			g.argScratch[0] = nil
 			if err != nil {
 				panic(err)
 			}
@@ -1113,14 +1267,21 @@ func (g *regExpGuard) jsSymbolReplace(call goja.FunctionCall) goja.Value {
 	if !ok {
 		panic(g.vm.NewTypeError("Method RegExp.prototype[Symbol.replace] called on incompatible receiver"))
 	}
-	if _, ok := goja.AssertFunction(thisObj.Get("exec")); !ok {
+	execVal := thisObj.Get("exec")
+	if _, ok := goja.AssertFunction(execVal); !ok {
 		panic(g.vm.NewTypeError("exec is not a function"))
 	}
+	execObj, _ := execVal.(*goja.Object)
 
-	str := jsToStringChecked(g.vm, call.Argument(0))
+	arg0 := call.Argument(0)
+	_, arg0IsObj := arg0.(*goja.Object)
+	str := jsToStringChecked(g.vm, arg0)
 	strVal := g.vm.ToValue(str)
 	replaceVal := call.Argument(1)
 	replaceFn, functionalReplace := goja.AssertFunction(replaceVal)
+	_, repValIsObj := replaceVal.(*goja.Object)
+	argCouldMutate := arg0IsObj || (!functionalReplace && repValIsObj)
+
 	var replaceStr string
 	var repBytes, repUTF16 int64
 	var repNonASCII, hasDollar bool
@@ -1143,6 +1304,27 @@ func (g *regExpGuard) jsSymbolReplace(call goja.FunctionCall) goja.Value {
 		maxBytes = defaultMaxJSAllocBytes
 	}
 	maxMatches := maxJSElems(maxBytes)
+
+	if execObj == g.jsExecObj && !argCouldMutate && thisObj != g.regExpProto && isRegExpObject(thisObj) {
+		cached := g.resolveReceiver(thisObj)
+		key := cached.key
+		entry := cached.entry
+		if !key.sticky && !entry.hasNamedCaptures && key.global == global && (!global || key.unicode == fullUnicode) {
+			canFastPath := true
+			if !global {
+				if _, isObj := thisObj.Get("lastIndex").(*goja.Object); isObj {
+					canFastPath = false
+				}
+			}
+			if canFastPath {
+				return g.jsSymbolReplaceFast(
+					key, entry, str, strVal, &view, global, fullUnicode,
+					replaceFn, functionalReplace, replaceStr, hasDollar,
+					repBytes, repUTF16, repNonASCII, maxBytes, maxMatches,
+				)
+			}
+		}
+	}
 
 	var results []*goja.Object
 	var bufferedMatchBytes int64
@@ -1276,6 +1458,332 @@ func (g *regExpGuard) jsSymbolReplace(call goja.FunctionCall) goja.Value {
 	return g.vm.ToValue(b.String())
 }
 
+func rx2GroupString(str string, ascii, unicode bool, u16 []uint16, runes []rune, start, end int) string {
+	switch {
+	case ascii:
+		return str[start:end]
+	case !unicode:
+		return string(utf16.Decode(u16[start:end]))
+	default:
+		return string(runes[start:end])
+	}
+}
+
+type rx2ReplaceSpan struct {
+	start int   // UTF-16 start offset
+	end   int   // UTF-16 end offset
+	caps  []int // pairs of raw rx2 (start, end), -1 if unmatched
+}
+
+func (g *regExpGuard) jsSymbolReplaceFast(
+	key regExpCacheKey,
+	entry *compiledRegExpEntry,
+	str string,
+	strVal goja.Value,
+	view *jsStringUTF16View,
+	global bool,
+	fullUnicode bool,
+	replaceFn goja.Callable,
+	functionalReplace bool,
+	replaceStr string,
+	hasDollar bool,
+	repBytes, repUTF16 int64,
+	repNonASCII bool,
+	maxBytes, maxMatches int64,
+) goja.Value {
+	// RE2 fast path: linear-time full-string scan without per-match JS objects.
+	// When global && canMatchZeroLen, Go's FindAll skips zero-length matches at
+	// prevMatchEnd whereas ES6 Symbol.replace accepts them, so route those to
+	// the non-sticky regexp2 sub-path below.
+	if entry.isRE2 && entry.re2 != nil && (!global || !entry.canMatchZeroLen) && (view.ascii || isCleanUTF8ForRE2(str, fullUnicode)) {
+		g.checkDeadline()
+		numSubexp := entry.re2.NumSubexp()
+		var matches [][]int
+		if !global {
+			var loc []int
+			if numSubexp == 0 {
+				loc = entry.re2.FindStringIndex(str)
+			} else {
+				loc = entry.re2.FindStringSubmatchIndex(str)
+			}
+			if loc != nil {
+				matches = [][]int{loc}
+			}
+		} else {
+			limit := maxMatches + 1
+			if limit > math.MaxInt {
+				limit = math.MaxInt
+			}
+			if numSubexp == 0 {
+				matches = entry.re2.FindAllStringIndex(str, int(limit))
+			} else {
+				matches = entry.re2.FindAllStringSubmatchIndex(str, int(limit))
+			}
+		}
+
+		if len(matches) == 0 {
+			return strVal
+		}
+		nMatches := int64(len(matches))
+		nCaps := int64(numSubexp + 1)
+		if nMatches > maxMatches || nMatches > maxBytes/(256+nCaps*32) {
+			throwAllocRangeError(g.vm, g.rangeErrorCtor, "RegExp.prototype[Symbol.replace]", maxBytes)
+		}
+		if !functionalReplace && !hasDollar {
+			if repBytes > 0 && nMatches > maxBytes/repBytes {
+				throwAllocRangeError(g.vm, g.rangeErrorCtor, "RegExp.prototype[Symbol.replace]", maxBytes)
+			}
+			if (repNonASCII || !view.ascii) && repUTF16 > 0 && nMatches > (maxBytes/2)/repUTF16 {
+				throwAllocRangeError(g.vm, g.rangeErrorCtor, "RegExp.prototype[Symbol.replace]", maxBytes)
+			}
+		}
+
+		b := newBoundedStringBuilder(g.vm, g.rangeErrorCtor, "RegExp.prototype[Symbol.replace]", maxBytes)
+		nextByte := 0
+		if !functionalReplace && !hasDollar {
+			for i, m := range matches {
+				if i&1023 == 0 {
+					g.checkDeadline()
+				}
+				if m[0] > nextByte {
+					b.writeString(str[nextByte:m[0]])
+				}
+				b.writeString(replaceStr)
+				nextByte = m[1]
+			}
+			if nextByte < len(str) {
+				b.writeString(str[nextByte:])
+			}
+			return g.vm.ToValue(b.String())
+		}
+
+		var captures []goja.Value
+		if numSubexp > 0 {
+			captures = make([]goja.Value, numSubexp)
+		}
+		var args []goja.Value
+		if functionalReplace {
+			args = make([]goja.Value, 0, 3+numSubexp)
+		}
+		lastByteOff, lastU16Pos := 0, 0
+		for i, m := range matches {
+			if i&1023 == 0 {
+				g.checkDeadline()
+			}
+			mStart, mEnd := m[0], m[1]
+			if mStart > nextByte {
+				b.writeString(str[nextByte:mStart])
+			}
+			matched := str[mStart:mEnd]
+			for c := 1; c <= numSubexp; c++ {
+				cs, ce := m[2*c], m[2*c+1]
+				if cs < 0 || ce < 0 {
+					captures[c-1] = goja.Undefined()
+				} else {
+					captures[c-1] = g.vm.ToValue(str[cs:ce])
+				}
+			}
+			if functionalReplace {
+				pos := mStart
+				if !view.ascii {
+					for lastByteOff < mStart {
+						r, sz := utf8.DecodeRuneInString(str[lastByteOff:])
+						if r > 0xFFFF {
+							lastU16Pos += 2
+						} else {
+							lastU16Pos++
+						}
+						lastByteOff += sz
+					}
+					pos = lastU16Pos
+				}
+				args = args[:0]
+				args = append(args, g.vm.ToValue(matched))
+				args = append(args, captures...)
+				args = append(args, g.vm.ToValue(pos), strVal)
+				repVal, err := replaceFn(goja.Undefined(), args...)
+				if err != nil {
+					rethrowGojaErr(g.vm, err)
+				}
+				b.writeString(jsToStringChecked(g.vm, repVal))
+			} else {
+				expandReplacementTemplate(b, replaceStr, matched, str, mStart, captures, nil)
+			}
+			nextByte = mEnd
+		}
+		if nextByte < len(str) {
+			b.writeString(str[nextByte:])
+		}
+		return g.vm.ToValue(b.String())
+	}
+
+	// Non-sticky regexp2 fast path: jump directly to each match in Go with
+	// MatchTimeout enforcement and without allocating per-match JS arrays.
+	rx2, rxErr := g.ensureRegexp2NonSticky(key, entry)
+	if rx2 == nil {
+		panic(g.vm.NewGoError(rxErr))
+	}
+	var targetCache *cachedRegExpTarget
+	if g.budget != nil && g.budget.ctx != nil {
+		targetCache = &g.budget.targetCache
+	}
+	ascii, utf16Len, runes, u16, posMap := prepareRegExpTarget(targetCache, str, fullUnicode)
+
+	var spans []rx2ReplaceSpan
+	var bufferedMatchBytes int64
+	q := int64(0)
+	size := int64(utf16Len)
+	iter := 0
+	for q <= size {
+		if iter&1023 == 0 {
+			g.checkDeadline()
+		}
+		iter++
+
+		var (
+			startPos  int
+			splitPair bool
+			savedRune rune
+		)
+		if ascii || !fullUnicode {
+			startPos = int(q)
+		} else if q == size {
+			startPos = len(runes)
+		} else {
+			startPos, splitPair = posMapReverseIndex(posMap, int(q))
+			if splitPair {
+				_, second := utf16.EncodeRune(runes[startPos])
+				savedRune, runes[startPos] = runes[startPos], second
+			}
+		}
+
+		remaining, ctx, timeoutMsg := g.remainingBudget()
+		rx2.MatchTimeout = remaining
+		match, err := rx2.FindRunesMatchStartingAt(runes, startPos)
+		if splitPair {
+			runes[startPos] = savedRune
+		}
+		if err != nil {
+			g.interruptTimeout(timeoutMsg)
+		}
+		if ctx != nil && ctx.Err() != nil {
+			g.interruptTimeout(timeoutMsg)
+		}
+		if match == nil {
+			break
+		}
+
+		mStart := match.Index
+		mEnd := match.Index + match.Length
+		if !ascii && fullUnicode {
+			mStart = posMap[mStart]
+			mEnd = posMap[mEnd]
+		}
+
+		groups := match.Groups()
+		nCaps := int64(len(groups))
+		if nCaps < 1 {
+			nCaps = 1
+		}
+		var caps []int
+		if len(groups) > 1 {
+			caps = make([]int, (len(groups)-1)*2)
+			for ci := 1; ci < len(groups); ci++ {
+				grp := groups[ci]
+				if len(grp.Captures) == 0 {
+					caps[(ci-1)*2] = -1
+					caps[(ci-1)*2+1] = -1
+				} else {
+					caps[(ci-1)*2] = grp.Index
+					caps[(ci-1)*2+1] = grp.Index + grp.Length
+				}
+			}
+		}
+		spans = append(spans, rx2ReplaceSpan{start: mStart, end: mEnd, caps: caps})
+		bufferedMatchBytes += 256 + nCaps*32
+		if int64(len(spans)) > maxMatches || bufferedMatchBytes > maxBytes {
+			throwAllocRangeError(g.vm, g.rangeErrorCtor, "RegExp.prototype[Symbol.replace]", maxBytes)
+		}
+		if !functionalReplace && !hasDollar {
+			nMatches := int64(len(spans))
+			if repBytes > 0 && nMatches > maxBytes/repBytes {
+				throwAllocRangeError(g.vm, g.rangeErrorCtor, "RegExp.prototype[Symbol.replace]", maxBytes)
+			}
+			if (repNonASCII || !view.ascii) && repUTF16 > 0 && nMatches > (maxBytes/2)/repUTF16 {
+				throwAllocRangeError(g.vm, g.rangeErrorCtor, "RegExp.prototype[Symbol.replace]", maxBytes)
+			}
+		}
+
+		if !global {
+			break
+		}
+		if mEnd == mStart {
+			q = view.advance(int64(mEnd), fullUnicode)
+		} else {
+			q = int64(mEnd)
+		}
+	}
+
+	if len(spans) == 0 {
+		return strVal
+	}
+
+	b := newBoundedStringBuilder(g.vm, g.rangeErrorCtor, "RegExp.prototype[Symbol.replace]", maxBytes)
+	nextSourcePos := 0
+	var captures []goja.Value
+	var args []goja.Value
+	for i, sp := range spans {
+		if i&1023 == 0 {
+			g.checkDeadline()
+		}
+		if sp.start > nextSourcePos {
+			b.writeString(view.slice(nextSourcePos, sp.start))
+		}
+		if !functionalReplace && !hasDollar {
+			b.writeString(replaceStr)
+			nextSourcePos = sp.end
+			continue
+		}
+		matched := view.slice(sp.start, sp.end)
+		nCaptures := len(sp.caps) / 2
+		if nCaptures > 0 {
+			if cap(captures) < nCaptures {
+				captures = make([]goja.Value, nCaptures)
+			} else {
+				captures = captures[:nCaptures]
+			}
+			for ci := 0; ci < nCaptures; ci++ {
+				gs, ge := sp.caps[ci*2], sp.caps[ci*2+1]
+				if gs < 0 || ge < 0 {
+					captures[ci] = goja.Undefined()
+				} else {
+					captures[ci] = g.vm.ToValue(rx2GroupString(str, ascii, fullUnicode, u16, runes, gs, ge))
+				}
+			}
+		} else {
+			captures = captures[:0]
+		}
+		if functionalReplace {
+			args = args[:0]
+			args = append(args, g.vm.ToValue(matched))
+			args = append(args, captures...)
+			args = append(args, g.vm.ToValue(sp.start), strVal)
+			repVal, err := replaceFn(goja.Undefined(), args...)
+			if err != nil {
+				rethrowGojaErr(g.vm, err)
+			}
+			b.writeString(jsToStringChecked(g.vm, repVal))
+		} else {
+			expandReplacementTemplate(b, replaceStr, matched, str, view.byteOffset(sp.start), captures, nil)
+		}
+		nextSourcePos = sp.end
+	}
+	if nextSourcePos < view.utf16Len {
+		b.writeString(view.slice(nextSourcePos, view.utf16Len))
+	}
+	return g.vm.ToValue(b.String())
+}
+
 func (g *regExpGuard) jsSymbolSplit(call goja.FunctionCall) goja.Value {
 	g.checkDeadline()
 	thisObj, ok := call.This.(*goja.Object)
@@ -1286,10 +1794,13 @@ func (g *regExpGuard) jsSymbolSplit(call goja.FunctionCall) goja.Value {
 	// to RegExp) and calls toMethod(splitter.exec) without a nil check. Guard against
 	// a deleted/null RegExp.prototype.exec when using the default constructor.
 	species := g.resolveSpeciesCtor(thisObj)
+	var protoExecObj *goja.Object
 	if species == g.regExpCtor {
-		if _, ok := goja.AssertFunction(g.regExpProto.Get("exec")); !ok {
+		execVal := g.regExpProto.Get("exec")
+		if _, ok := goja.AssertFunction(execVal); !ok {
 			panic(g.vm.NewTypeError("exec is not a function"))
 		}
+		protoExecObj, _ = execVal.(*goja.Object)
 	}
 
 	str := jsToStringChecked(g.vm, call.Argument(0))
@@ -1300,6 +1811,25 @@ func (g *regExpGuard) jsSymbolSplit(call goja.FunctionCall) goja.Value {
 		flags = jsToStringChecked(g.vm, flagsVal)
 	}
 	unicodeMatching := strings.ContainsRune(flags, 'u')
+
+	limArg := call.Argument(1)
+	_, limIsObj := limArg.(*goja.Object)
+	if species == g.regExpCtor && protoExecObj == g.jsExecObj && !limIsObj && thisObj != g.regExpProto && isRegExpObject(thisObj) {
+		cached := g.resolveReceiver(thisObj)
+		key := cached.key
+		entry := cached.entry
+		if flags == canonicalRegExpFlags(key) {
+			lim := uint32(math.MaxUint32)
+			if limArg != nil && !goja.IsUndefined(limArg) {
+				lim = toJSUint32(limArg)
+			}
+			if lim == 0 {
+				return g.vm.NewArray()
+			}
+			return g.jsSymbolSplitFast(key, entry, str, unicodeMatching, lim)
+		}
+	}
+
 	newFlags := flags
 	if !strings.ContainsRune(flags, 'y') {
 		newFlags += "y"
@@ -1311,7 +1841,7 @@ func (g *regExpGuard) jsSymbolSplit(call goja.FunctionCall) goja.Value {
 	}
 
 	lim := uint32(math.MaxUint32)
-	if limArg := call.Argument(1); limArg != nil && !goja.IsUndefined(limArg) {
+	if limArg != nil && !goja.IsUndefined(limArg) {
 		lim = toJSUint32(limArg)
 	}
 	if lim == 0 {
@@ -1392,6 +1922,246 @@ func (g *regExpGuard) jsSymbolSplit(call goja.FunctionCall) goja.Value {
 				}
 			}
 			if appendElem(nextCap, capBytes) {
+				return g.vm.NewArray(elems...)
+			}
+		}
+		q = p
+	}
+
+	tail := view.slice(int(p), int(size))
+	appendElem(tail, int64(len(tail)))
+	return g.vm.NewArray(elems...)
+}
+
+func (g *regExpGuard) jsSymbolSplitFast(key regExpCacheKey, entry *compiledRegExpEntry, str string, unicodeMatching bool, lim uint32) goja.Value {
+	view := newJSStringUTF16View(str)
+	if view.utf16Len == 0 {
+		var matched bool
+		if entry.isRE2 && entry.re2 != nil {
+			matched = entry.re2.MatchString("")
+		} else {
+			rx2, rxErr := g.ensureRegexp2NonSticky(key, entry)
+			if rx2 == nil {
+				panic(g.vm.NewGoError(rxErr))
+			}
+			remaining, ctx, timeoutMsg := g.remainingBudget()
+			rx2.MatchTimeout = remaining
+			m, err := rx2.FindRunesMatchStartingAt(nil, 0)
+			if err != nil {
+				g.interruptTimeout(timeoutMsg)
+			}
+			if ctx != nil && ctx.Err() != nil {
+				g.interruptTimeout(timeoutMsg)
+			}
+			matched = m != nil
+		}
+		if matched {
+			return g.vm.NewArray()
+		}
+		return g.vm.NewArray("")
+	}
+
+	maxBytes := g.maxBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxJSAllocBytes
+	}
+	maxElems := maxJSElems(maxBytes)
+
+	// RE2 fast path: single linear-time scan over str with bounded match count.
+	if entry.isRE2 && entry.re2 != nil && (view.ascii || isCleanUTF8ForRE2(str, unicodeMatching)) {
+		g.checkDeadline()
+		matchBound := maxElems + 2
+		if int64(lim) < maxElems {
+			matchBound = int64(lim) + 2
+		}
+		if matchBound > math.MaxInt {
+			matchBound = math.MaxInt
+		}
+		numSubexp := entry.re2.NumSubexp()
+		var matches [][]int
+		if numSubexp == 0 {
+			matches = entry.re2.FindAllStringIndex(str, int(matchBound))
+		} else {
+			matches = entry.re2.FindAllStringSubmatchIndex(str, int(matchBound))
+		}
+
+		// Route non-ASCII zero-length matches to the non-sticky regexp2 sub-path
+		// so UTF-16 code-unit / surrogate-pair advancement matches ES6 exactly.
+		deferToRegexp2 := false
+		if !view.ascii {
+			for _, m := range matches {
+				if m[0] == m[1] {
+					deferToRegexp2 = true
+					break
+				}
+			}
+		}
+
+		if !deferToRegexp2 {
+			capHint := len(matches)*(1+numSubexp) + 1
+			if int64(capHint) > int64(lim) {
+				capHint = int(lim)
+			}
+			if int64(capHint) > maxElems {
+				capHint = int(maxElems)
+			}
+			elems := make([]any, 0, capHint)
+			var totalBytes int64
+			appendElem := func(v any, strBytes int64) bool {
+				if int64(len(elems)) >= maxElems {
+					throwAllocRangeError(g.vm, g.rangeErrorCtor, "RegExp.prototype[Symbol.split]", maxBytes)
+				}
+				totalBytes += strBytes
+				if totalBytes > maxBytes {
+					throwAllocRangeError(g.vm, g.rangeErrorCtor, "RegExp.prototype[Symbol.split]", maxBytes)
+				}
+				elems = append(elems, v)
+				return uint32(len(elems)) >= lim
+			}
+
+			pByte := 0
+			strLen := len(str)
+			for mi, m := range matches {
+				if mi&1023 == 0 {
+					g.checkDeadline()
+				}
+				mStart, mEnd := m[0], m[1]
+				if mStart >= strLen {
+					break
+				}
+				if mEnd == pByte {
+					continue
+				}
+				part := str[pByte:mStart]
+				if appendElem(part, int64(len(part))) {
+					return g.vm.NewArray(elems...)
+				}
+				pByte = mEnd
+				for c := 1; c <= numSubexp; c++ {
+					cs, ce := m[2*c], m[2*c+1]
+					if cs < 0 || ce < 0 {
+						if appendElem(goja.Undefined(), 0) {
+							return g.vm.NewArray(elems...)
+						}
+					} else {
+						capStr := str[cs:ce]
+						if appendElem(capStr, int64(len(capStr))) {
+							return g.vm.NewArray(elems...)
+						}
+					}
+				}
+			}
+			tail := str[pByte:]
+			appendElem(tail, int64(len(tail)))
+			return g.vm.NewArray(elems...)
+		}
+	}
+
+	// Non-sticky regexp2 fast path: jump directly from match to match in Go
+	// without per-character setLastIndex calls.
+	rx2, rxErr := g.ensureRegexp2NonSticky(key, entry)
+	if rx2 == nil {
+		panic(g.vm.NewGoError(rxErr))
+	}
+	var targetCache *cachedRegExpTarget
+	if g.budget != nil && g.budget.ctx != nil {
+		targetCache = &g.budget.targetCache
+	}
+	ascii, utf16Len, runes, u16, posMap := prepareRegExpTarget(targetCache, str, unicodeMatching)
+
+	var elems []any
+	var totalBytes int64
+	appendElem := func(v any, strBytes int64) bool {
+		if int64(len(elems)) >= maxElems {
+			throwAllocRangeError(g.vm, g.rangeErrorCtor, "RegExp.prototype[Symbol.split]", maxBytes)
+		}
+		totalBytes += strBytes
+		if totalBytes > maxBytes {
+			throwAllocRangeError(g.vm, g.rangeErrorCtor, "RegExp.prototype[Symbol.split]", maxBytes)
+		}
+		elems = append(elems, v)
+		return uint32(len(elems)) >= lim
+	}
+
+	p := int64(0)
+	q := int64(0)
+	size := int64(utf16Len)
+	iter := 0
+	for q < size {
+		if iter&1023 == 0 {
+			g.checkDeadline()
+		}
+		iter++
+
+		var (
+			startPos  int
+			splitPair bool
+			savedRune rune
+		)
+		if ascii || !unicodeMatching {
+			startPos = int(q)
+		} else {
+			startPos, splitPair = posMapReverseIndex(posMap, int(q))
+			if splitPair {
+				_, second := utf16.EncodeRune(runes[startPos])
+				savedRune, runes[startPos] = runes[startPos], second
+			}
+		}
+
+		remaining, ctx, timeoutMsg := g.remainingBudget()
+		rx2.MatchTimeout = remaining
+		match, err := rx2.FindRunesMatchStartingAt(runes, startPos)
+		if splitPair {
+			runes[startPos] = savedRune
+		}
+		if err != nil {
+			g.interruptTimeout(timeoutMsg)
+		}
+		if ctx != nil && ctx.Err() != nil {
+			g.interruptTimeout(timeoutMsg)
+		}
+		if match == nil {
+			break
+		}
+
+		mStart := int64(match.Index)
+		mEnd := int64(match.Index + match.Length)
+		if !ascii && unicodeMatching {
+			mStart = int64(posMap[mStart])
+			mEnd = int64(posMap[mEnd])
+		}
+		if mStart >= size {
+			break
+		}
+		q = mStart
+		e := mEnd
+		if e > size {
+			e = size
+		}
+		if e == p {
+			q = view.advance(q, unicodeMatching)
+			continue
+		}
+
+		part := view.slice(int(p), int(q))
+		if appendElem(part, int64(len(part))) {
+			return g.vm.NewArray(elems...)
+		}
+		p = e
+		groups := match.Groups()
+		for i := 1; i < len(groups); i++ {
+			if i&1023 == 0 {
+				g.checkDeadline()
+			}
+			grp := groups[i]
+			if len(grp.Captures) == 0 {
+				if appendElem(goja.Undefined(), 0) {
+					return g.vm.NewArray(elems...)
+				}
+				continue
+			}
+			capStr := rx2GroupString(str, ascii, unicodeMatching, u16, runes, grp.Index, grp.Index+grp.Length)
+			if appendElem(capStr, int64(len(capStr))) {
 				return g.vm.NewArray(elems...)
 			}
 		}
