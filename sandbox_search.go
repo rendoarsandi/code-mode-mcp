@@ -239,23 +239,6 @@ func parseSearchCallOpts(vm *goja.Runtime, ctx context.Context, args []goja.Valu
 	return res
 }
 
-func parseSearchRegexAndOpts(vm *goja.Runtime, ctx context.Context, args []goja.Value, sig, regexLabel string, defaultMax int, spec searchOptSpec) (string, *regexp.Regexp, searchCallOpts) {
-	var arg0 goja.Value
-	if len(args) > 0 {
-		arg0 = args[0]
-	}
-	var rawPattern string
-	var re *regexp.Regexp
-	if regexLabel == "" {
-		rawPattern, re = parseRegexArg(vm, arg0, sig)
-	} else {
-		rawPattern, re = parseRegexArgWithLabel(vm, arg0, sig, regexLabel)
-	}
-	opts := parseSearchCallOpts(vm, ctx, args, sig, defaultMax, spec)
-	rawPattern, re = applyRegexOptFlags(vm, rawPattern, re, opts.ignoreCase, opts.flags, sig)
-	return rawPattern, re, opts
-}
-
 // parseSearchRegexAndOptsDeferred parses the pattern and search options while
 // deferring regexp.Compile errors for string patterns until after options are
 // parsed, so callers can detect swapped glob arguments (such as "*.go" or

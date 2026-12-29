@@ -52,17 +52,6 @@ func OpenRegularFileReadOnlyContained(rootDir, targetAbs string) (*os.File, os.F
 	return root.OpenRegularFileReadOnly(targetAbs)
 }
 
-// OpenRegularFileRawContained opens rootDir via OpenRoot, opens targetAbs as a
-// raw-FD RegularFile relative to the root without following symlinks or
-// blocking on special files, and closes the root.
-func OpenRegularFileRawContained(rootDir, targetAbs string) (*RegularFile, error) {
-	rf := new(RegularFile)
-	if err := OpenRegularFileRawContainedInto(rootDir, targetAbs, rf); err != nil {
-		return nil, err
-	}
-	return rf, nil
-}
-
 // OpenRegularFileRawContainedInto opens rootDir via OpenRoot, opens targetAbs
 // into dst relative to the root without following symlinks or blocking on
 // special files, and closes the root. On entry or error, dst is initialized to

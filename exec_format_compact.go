@@ -766,11 +766,6 @@ func formatClassifiedMultilineMapEntry(e multilineMapEntry) (string, bool) {
 	}
 }
 
-func formatMultilineMapEntry(k string, v any) (string, bool) {
-	e, _ := classifyMultilineMapEntry(k, v)
-	return formatClassifiedMultilineMapEntry(e)
-}
-
 func renderClassifiedMultilineMapFull(cm *classifiedMultilineMap) string {
 	var b strings.Builder
 	for i, e := range cm.entries {
@@ -781,10 +776,6 @@ func renderClassifiedMultilineMapFull(cm *classifiedMultilineMap) string {
 		b.WriteString(entry)
 	}
 	return b.String()
-}
-
-func renderMultilineMapFull(m map[string]any) string {
-	return renderClassifiedMultilineMapFull(classifyMultilineMapEntries(m))
 }
 
 func formatPlainOmittedSuffix(trimmed, prefix string, includeLines bool) string {
@@ -843,13 +834,6 @@ func trimPlainMultilineString(s string, limit int) string {
 		return trimUTF8Prefix(trimmed, max(limit-3, 0)) + "..."
 	}
 	return out
-}
-
-func compactMultilineMapForBudget(m map[string]any, budget int) (string, bool) {
-	if len(m) == 0 || budget < 64 {
-		return "", false
-	}
-	return compactClassifiedMultilineMapForBudget(classifyMultilineMapEntries(m), budget)
 }
 
 func compactClassifiedMultilineMapForBudget(cm *classifiedMultilineMap, budget int) (string, bool) {
