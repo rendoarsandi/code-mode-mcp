@@ -68,10 +68,10 @@ func TestOpenRegularFileReadOnlyAndDirectReadersRejectFIFO(t *testing.T) {
 
 	// readFileLineRange rejects FIFO immediately (both normal range and inverted range).
 	start = time.Now()
-	if _, err := sb.readFileLineRange(realFifo, 1, 2, true); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+	if _, _, err := sb.readFileLineRange(realFifo, 1, 2, true, lineRangePlain); err == nil || !strings.Contains(err.Error(), "not a regular file") {
 		t.Fatalf("readFileLineRange(fifo, 1, 2): expected non-regular error, got %v", err)
 	}
-	if _, err := sb.readFileLineRange(realFifo, 5, 2, true); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+	if _, _, err := sb.readFileLineRange(realFifo, 5, 2, true, lineRangePlain); err == nil || !strings.Contains(err.Error(), "not a regular file") {
 		t.Fatalf("readFileLineRange(fifo, 5, 2): expected non-regular error, got %v", err)
 	}
 	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
@@ -83,16 +83,16 @@ func TestOpenRegularFileReadOnlyAndDirectReadersRejectFIFO(t *testing.T) {
 	if err != nil || string(data) != "hello world\nsecond line\n" {
 		t.Fatalf("readDiskFileBoundedInto(regular): got %q err=%v", string(data), err)
 	}
-	lines, err := sb.readFileLineRange(realRegular, 1, 1, true)
-	if err != nil || len(lines) != 1 || lines[0] != "hello world" {
-		t.Fatalf("readFileLineRange(regular): got %v err=%v", lines, err)
+	gotText, lineCount, err := sb.readFileLineRange(realRegular, 1, 1, true, lineRangePlain)
+	if err != nil || lineCount != 1 || gotText != "hello world" {
+		t.Fatalf("readFileLineRange(regular): got (%d, %q) err=%v", lineCount, gotText, err)
 	}
 
 	// Directory error message is preserved.
 	if _, err := sb.readDiskFileBoundedInto(realRoot, nil, 0); err == nil || !strings.Contains(err.Error(), "is a directory") {
 		t.Fatalf("readDiskFileBoundedInto(dir): expected is a directory, got %v", err)
 	}
-	if _, err := sb.readFileLineRange(realRoot, 5, 2, true); err == nil || !strings.Contains(err.Error(), "is a directory") {
+	if _, _, err := sb.readFileLineRange(realRoot, 5, 2, true, lineRangePlain); err == nil || !strings.Contains(err.Error(), "is a directory") {
 		t.Fatalf("readFileLineRange(dir): expected is a directory, got %v", err)
 	}
 	_ = fifoPath

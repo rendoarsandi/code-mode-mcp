@@ -71,26 +71,26 @@ func (m *zipMaxBytesReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func readZipLineRange(f *zip.File, ctx context.Context, ledger *execLedger, maxBytes, startLine, endLine int, hasEnd bool) ([]string, bool, error) {
+func readZipLineRange(f *zip.File, ctx context.Context, ledger *execLedger, maxBytes, startLine, endLine int, hasEnd bool) (string, int, bool, error) {
 	return readZipLineRangeCached(nil, -1, f, ctx, ledger, maxBytes, startLine, endLine, hasEnd)
 }
 
-func readZipLineRangeCached(za *cachedZipArchive, fileIdx int, f *zip.File, ctx context.Context, ledger *execLedger, maxBytes, startLine, endLine int, hasEnd bool) ([]string, bool, error) {
+func readZipLineRangeCached(za *cachedZipArchive, fileIdx int, f *zip.File, ctx context.Context, ledger *execLedger, maxBytes, startLine, endLine int, hasEnd bool) (string, int, bool, error) {
 	if hasEnd && startLine > endLine {
-		return nil, false, nil
+		return "", 0, false, nil
 	}
 	maxBytes = max(maxBytes, 0)
 
 	if canUseDirectZipReader(za, f) {
 		dataOffset, err := za.entryDataOffset(fileIdx, f)
 		if err != nil {
-			return nil, false, err
+			return "", 0, false, err
 		}
 		compSize := int64(f.CompressedSize64)
 		if dataOffset >= 0 && dataOffset <= math.MaxInt64-compSize {
 			rawR, release, err := acquirePooledZipReader(za.file, dataOffset, compSize, f.Method)
 			if err != nil {
-				return nil, false, err
+				return "", 0, false, err
 			}
 			defer release()
 
@@ -102,41 +102,41 @@ func readZipLineRangeCached(za *cachedZipArchive, fileIdx int, f *zip.File, ctx 
 				f:          f,
 			}
 			limited := &zipMaxBytesReader{r: vr, remaining: int64(maxBytes)}
-			lines, err := streamLineRange(limited, ctx, ledger, startLine, endLine, hasEnd)
+			text, lineCount, err := streamLineRange(limited, ctx, ledger, startLine, endLine, hasEnd, lineRangePlain)
 			if err != nil {
 				if errors.Is(err, errZipEntryExceedsMaxBytes) {
-					return nil, true, nil
+					return "", 0, true, nil
 				}
-				return nil, false, err
+				return "", 0, false, err
 			}
 			if limited.exceeded {
-				return nil, true, nil
+				return "", 0, true, nil
 			}
 			if vr.err != nil && !errors.Is(vr.err, io.EOF) {
-				return nil, false, vr.err
+				return "", 0, false, vr.err
 			}
-			return lines, false, nil
+			return text, lineCount, false, nil
 		}
 	}
 
 	rc, err := openZipEntryFallback(za, fileIdx, f, ledger)
 	if err != nil {
-		return nil, false, err
+		return "", 0, false, err
 	}
 	defer rc.Close()
 
 	limited := &zipMaxBytesReader{r: rc, remaining: int64(maxBytes)}
-	lines, err := streamLineRange(limited, ctx, ledger, startLine, endLine, hasEnd)
+	text, lineCount, err := streamLineRange(limited, ctx, ledger, startLine, endLine, hasEnd, lineRangePlain)
 	if err != nil {
 		if errors.Is(err, errZipEntryExceedsMaxBytes) {
-			return nil, true, nil
+			return "", 0, true, nil
 		}
-		return nil, false, err
+		return "", 0, false, err
 	}
 	if limited.exceeded {
-		return nil, true, nil
+		return "", 0, true, nil
 	}
-	return lines, false, nil
+	return text, lineCount, false, nil
 }
 
 func zipArchiveHasMatchingEntry(
