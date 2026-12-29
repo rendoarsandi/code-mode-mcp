@@ -694,6 +694,26 @@ func TestExtractSearchSliceUnchecked(t *testing.T) {
 		"line":    "bad",
 		"endLine": 20,
 	}
+	validEditFileItem := editFileItem{File: "pkg/foo.go", Occurrences: 3}
+	validEditFileMap := map[string]any{
+		"file":        "pkg/foo.go",
+		"occurrences": 3,
+	}
+	validEditErrItem := editFileItem{File: "pkg/missing.go", Occurrences: 0, Error: "fs.replaceAll: file not found: pkg/missing.go"}
+	validEditErrMap := map[string]any{
+		"file":        "pkg/missing.go",
+		"occurrences": 0,
+		"error":       "fs.replaceAll: file not found: pkg/missing.go",
+	}
+	badEditFileExtraKeyMap := map[string]any{
+		"file":        "pkg/foo.go",
+		"occurrences": 3,
+		"extra":       true,
+	}
+	badEditFileTypeMap := map[string]any{
+		"file":        "pkg/foo.go",
+		"occurrences": 1.5,
+	}
 
 	cases := []struct {
 		name   string
@@ -747,6 +767,9 @@ func TestExtractSearchSliceUnchecked(t *testing.T) {
 		{name: "map_slice_grepMany", in: []map[string]any{validGrepManyMap}, want: searchSlice{kind: searchSliceGrepMany, grepMany: []grepManyResult{validGrepMany}}, wantOK: true},
 		{name: "map_slice_callers", in: []map[string]any{validCallerMap}, want: searchSlice{kind: searchSliceCallers, callers: []callerEntry{validCaller}}, wantOK: true},
 		{name: "map_slice_findSymbol", in: []map[string]any{validSymMap}, want: searchSlice{kind: searchSliceFindSymbol, findSymbol: []symHit{validSym}}, wantOK: true},
+		{name: "map_slice_editFiles", in: []map[string]any{validEditFileMap, validEditErrMap}, want: searchSlice{kind: searchSliceEditFiles, editFiles: []editFileItem{validEditFileItem, validEditErrItem}}, wantOK: true},
+		{name: "map_slice_editFiles_extra_key", in: []map[string]any{badEditFileExtraKeyMap}, wantOK: false},
+		{name: "map_slice_editFiles_bad_type", in: []map[string]any{badEditFileTypeMap}, wantOK: false},
 		{name: "map_slice_empty", in: []map[string]any{}, wantOK: false},
 
 		// []any empty and unsupported first element
@@ -866,6 +889,17 @@ func TestExtractSearchSliceUnchecked(t *testing.T) {
 		{name: "any_map_findSymbol_ptr_nil", in: []any{validSymMap, (*symHit)(nil)}, wantOK: false},
 		{name: "any_map_findSymbol_ptr_non_empty_text", in: []any{validSymMap, &badSym}, wantOK: false},
 		{name: "any_map_findSymbol_wrong_elem", in: []any{validSymMap, 42}, wantOK: false},
+
+		// []any starting with map[string]any — editFiles
+		{
+			name:   "any_map_editFiles_valid",
+			in:     []any{validEditFileMap, validEditErrMap},
+			want:   searchSlice{kind: searchSliceEditFiles, editFiles: []editFileItem{validEditFileItem, validEditErrItem}},
+			wantOK: true,
+		},
+		{name: "any_map_editFiles_extra_key", in: []any{validEditFileMap, badEditFileExtraKeyMap}, wantOK: false},
+		{name: "any_map_editFiles_bad_type", in: []any{validEditFileMap, badEditFileTypeMap}, wantOK: false},
+		{name: "any_map_editFiles_wrong_elem", in: []any{validEditFileMap, "bad"}, wantOK: false},
 
 		// []any starting with unrecognized map shape
 		{name: "any_map_unknown_kind", in: []any{map[string]any{"foo": "bar"}}, wantOK: false},

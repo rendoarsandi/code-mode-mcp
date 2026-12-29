@@ -3825,3 +3825,294 @@ func TestExecFormatMultilineMapNestedZipSlicesPromotion(t *testing.T) {
 		t.Fatalf("unexpected rendered nested zip content: %s", got)
 	}
 }
+
+func TestExecFormatEditFileArraysCompactRendering(t *testing.T) {
+	dir := t.TempDir()
+	for i := range 80 {
+		sub := filepath.Join(dir, fmt.Sprintf("pkg/mod_%02d", i/10))
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		path := filepath.Join(sub, fmt.Sprintf("handler_%02d.go", i))
+		content := fmt.Sprintf("package mod\n\nfunc Handle%02d() {\n\tLegacySymbolName()\n\tLegacySymbolName()\n}\n", i)
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+
+	t.Run("80_file_dry_run_saves_over_40_percent_and_preserves_diffs", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Code:   `const files = fs.glob("pkg/**/*.go").sort(); return fs.replaceAll(files, "LegacySymbolName", "ModernSymbolName");`,
+			Cwd:    dir,
+			DryRun: true,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		jsonPayload := marshalCompactNoEscape(res.Result)
+		compactPayload := renderInlineResult(res.Result)
+
+		byteReduction := float64(len(jsonPayload)-len(compactPayload)) / float64(len(jsonPayload))
+		if byteReduction < 0.40 {
+			t.Fatalf("expected >=40%% byte reduction on 80-file result payload, got %.1f%% (json=%d compact=%d)",
+				byteReduction*100, len(jsonPayload), len(compactPayload))
+		}
+		// Rough token estimate (~len/4 or word/punct split) must also drop >=40%.
+		estTokens := func(s string) int {
+			// Count transitions between alnum and non-alnum / whitespace as a lightweight BPE proxy.
+			tokens := 0
+			inWord := false
+			for i := 0; i < len(s); i++ {
+				c := s[i]
+				isWord := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+				if isWord {
+					if !inWord {
+						tokens++
+						inWord = true
+					}
+				} else {
+					inWord = false
+					if c != ' ' && c != '\n' && c != '\t' {
+						tokens++
+					}
+				}
+			}
+			return tokens
+		}
+		jsonToks := estTokens(jsonPayload)
+		compactToks := estTokens(compactPayload)
+		tokReduction := float64(jsonToks-compactToks) / float64(jsonToks)
+		if tokReduction < 0.40 {
+			t.Fatalf("expected >=40%% estimated token reduction on 80-file result payload, got %.1f%% (json=%d compact=%d)",
+				tokReduction*100, jsonToks, compactToks)
+		}
+
+		for _, want := range []string{
+			"changed: true",
+			"dryRun: true",
+			"filesChanged: 80",
+			"filesScanned: 80",
+			"ok: true",
+			"totalOccurrences: 160",
+			"=== files ===\n",
+			"pkg/mod_00/handler_00.go (2)",
+			"pkg/mod_07/handler_79.go (2)",
+		} {
+			if !strings.Contains(compactPayload, want) {
+				t.Fatalf("expected %q in compact payload:\n%s", want, compactPayload)
+			}
+		}
+		if strings.Contains(compactPayload, `{"file":`) {
+			t.Fatalf("expected compact plain-text lines instead of JSON objects:\n%s", compactPayload)
+		}
+
+		formatted := formatExecResult(res)
+		if len(formatted) > maxOutByteLimit {
+			t.Fatalf("expected formatted output <= %d bytes, got %d", maxOutByteLimit, len(formatted))
+		}
+		if !strings.Contains(formatted, "--- diffs ---") {
+			t.Fatalf("expected dryRun compact diffs section to remain intact:\n%s", formatted)
+		}
+		if !strings.Contains(formatted, "=== files ===\n") {
+			t.Fatalf("expected === files === section in formatted output:\n%s", formatted)
+		}
+	})
+
+	t.Run("direct_return_r_files_and_js_property_access", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Code: `
+				const files = fs.glob("pkg/mod_00/*.go").sort();
+				const r = fs.replaceAll(files, "LegacySymbolName", "ModernSymbolName");
+				if (r.files.length !== 10) throw new Error("expected 10 files");
+				if (r.files[0].file !== "pkg/mod_00/handler_00.go") throw new Error("unexpected file: " + r.files[0].file);
+				if (r.files[0].occurrences !== 2) throw new Error("unexpected occurrences: " + r.files[0].occurrences);
+				return r.files;
+			`,
+			Cwd:    dir,
+			DryRun: true,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		rendered := renderInlineResult(res.Result)
+		if strings.Contains(rendered, `{"file":`) {
+			t.Fatalf("expected direct r.files return to render compact lines, got JSON: %s", rendered)
+		}
+		if !strings.Contains(rendered, "pkg/mod_00/handler_00.go (2)\npkg/mod_00/handler_01.go (2)") {
+			t.Fatalf("unexpected direct r.files compact output:\n%s", rendered)
+		}
+	})
+
+	t.Run("soft_errors_render_compact_lines", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Code: `
+				const files = fs.glob("pkg/mod_00/*.go").sort();
+				files.push("pkg/missing_01.go", "pkg/missing_02.go");
+				const r = fs.replaceAll(files, "LegacySymbolName", "ModernSymbolName", { optional: false, soft: true });
+				if (r.ok !== false) throw new Error("expected ok=false");
+				if (!Array.isArray(r.errors) || r.errors.length !== 2) throw new Error("expected 2 soft errors");
+				if (r.errors[0].file !== "pkg/missing_01.go" || r.errors[0].occurrences !== 0 || !r.errors[0].error.includes("file not found")) {
+					throw new Error("unexpected soft error object: " + JSON.stringify(r.errors[0]));
+				}
+				return r;
+			`,
+			Cwd:    dir,
+			DryRun: true,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		rendered := renderInlineResult(res.Result)
+		for _, want := range []string{
+			"ok: false",
+			"=== errors ===\n",
+			"pkg/missing_01.go (0): fs.replaceAll: file not found: pkg/missing_01.go",
+			"pkg/missing_02.go (0): fs.replaceAll: file not found: pkg/missing_02.go",
+			"=== files ===\n",
+			"pkg/mod_00/handler_00.go (2)",
+		} {
+			if !strings.Contains(rendered, want) {
+				t.Fatalf("expected %q in soft-error rendered output:\n%s", want, rendered)
+			}
+		}
+	})
+
+	t.Run("small_result_stays_compact_json", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Code:   `return fs.replaceAll(["pkg/mod_00/handler_00.go", "pkg/mod_00/handler_01.go"], "LegacySymbolName", "ModernSymbolName");`,
+			Cwd:    dir,
+			DryRun: true,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		m, ok := res.Result.(map[string]any)
+		if !ok {
+			t.Fatalf("expected map result, got %T", res.Result)
+		}
+		if shouldRenderMultilineMap(m) {
+			t.Fatalf("expected small 2-file replaceAll map (<%d section bytes) to stay compact JSON", multilineMapMinSectionBytes)
+		}
+		rendered := renderInlineResult(res.Result)
+		if rendered != marshalCompactNoEscape(res.Result) {
+			t.Fatalf("expected compact JSON for small map, got:\n%s", rendered)
+		}
+	})
+
+	t.Run("fallback_to_json_on_extra_keys_or_newlines", func(t *testing.T) {
+		cases := []struct {
+			name string
+			val  any
+		}{
+			{
+				name: "extra_key_in_slice",
+				val: []map[string]any{
+					{"file": "pkg/a.go", "occurrences": 2, "extra": "keep"},
+				},
+			},
+			{
+				name: "non_int_occurrences",
+				val: []map[string]any{
+					{"file": "pkg/a.go", "occurrences": 1.5},
+				},
+			},
+			{
+				name: "non_string_error",
+				val: []map[string]any{
+					{"file": "pkg/a.go", "occurrences": 0, "error": 42},
+				},
+			},
+			{
+				name: "newline_in_file",
+				val: []map[string]any{
+					{"file": "pkg/a\nb.go", "occurrences": 2},
+				},
+			},
+			{
+				name: "carriage_return_in_file",
+				val: []map[string]any{
+					{"file": "pkg/a\rb.go", "occurrences": 2},
+				},
+			},
+			{
+				name: "newline_in_error",
+				val: []map[string]any{
+					{"file": "pkg/a.go", "occurrences": 0, "error": "line1\nline2"},
+				},
+			},
+			{
+				name: "carriage_return_in_error",
+				val: []map[string]any{
+					{"file": "pkg/a.go", "occurrences": 0, "error": "line1\rline2"},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := renderInlineResult(tc.val)
+				want := marshalCompactNoEscape(tc.val)
+				if got != want {
+					t.Fatalf("%s: expected compact JSON fallback:\ngot:  %s\nwant: %s", tc.name, got, want)
+				}
+			})
+		}
+	})
+
+	t.Run("oversized_400_files_budgeted_head_plus_tail_truncation", func(t *testing.T) {
+		files := make([]map[string]any, 400)
+		for i := range 400 {
+			files[i] = map[string]any{
+				"file":        fmt.Sprintf("internal/services/module_%02d/handler_%03d.go", i/20, i),
+				"occurrences": (i % 5) + 1,
+			}
+		}
+		result := map[string]any{
+			"ok":               true,
+			"changed":          true,
+			"dryRun":           true,
+			"filesScanned":     400,
+			"filesChanged":     400,
+			"totalOccurrences": 1200,
+			"files":            files,
+		}
+		res := ExecResult{
+			Result:      result,
+			DurationMs:  12,
+			maxOut:      defaultMaxOutByte,
+			resolvedCwd: dir,
+		}
+		cacheTruncatedInlineResult(&res, "sess-edit-400", dir)
+		if res.resultOutputId == "" {
+			t.Fatalf("expected oversized 400-file result to populate resultOutputId")
+		}
+		formatted := formatExecResult(res)
+		if len(formatted) > maxOutByteLimit {
+			t.Fatalf("expected formatted output <= %d bytes, got %d", maxOutByteLimit, len(formatted))
+		}
+		for _, want := range []string{
+			"ok: true",
+			"changed: true",
+			"dryRun: true",
+			"filesScanned: 400",
+			"filesChanged: 400",
+			"totalOccurrences: 1200",
+			"=== files ===\n",
+			"internal/services/module_00/handler_000.go (1)",
+			"... (+",
+			" more items)",
+			"internal/services/module_19/handler_399.go (5)",
+			"outputOffset: 0",
+		} {
+			if !strings.Contains(formatted, want) {
+				t.Fatalf("expected %q in budgeted 400-file output:\n%s", want, formatted)
+			}
+		}
+		cached, ok := globalOutputCache.get(res.resultOutputId, "sess-edit-400", dir)
+		if !ok {
+			t.Fatalf("expected cached full output for %q", res.resultOutputId)
+		}
+		if want := renderInlineResult(result); cached != want {
+			t.Fatalf("cached full output mismatch: got len=%d want len=%d", len(cached), len(want))
+		}
+	})
+}

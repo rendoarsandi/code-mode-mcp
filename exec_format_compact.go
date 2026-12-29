@@ -665,6 +665,16 @@ func estimateSearchSliceBytes(ss searchSlice) int {
 			}
 			total += len(e.Name) + 24
 		}
+	case searchSliceEditFiles:
+		for i, e := range ss.editFiles {
+			if i > 0 {
+				total++
+			}
+			total += len(e.File) + 3 + decimalLen(e.Occurrences)
+			if e.Error != "" {
+				total += 2 + len(e.Error)
+			}
+		}
 	}
 	return total
 }
@@ -1885,7 +1895,14 @@ const (
 	searchSliceFindSymbol
 	searchSliceZipEntries
 	searchSliceZipGrep
+	searchSliceEditFiles
 )
+
+type editFileItem struct {
+	File        string
+	Occurrences int
+	Error       string
+}
 
 type searchSymbolItem struct {
 	Name      string
@@ -1904,6 +1921,7 @@ type searchSlice struct {
 	callers    []callerEntry
 	findSymbol []symHit
 	zipEntries []zipEntryInfo
+	editFiles  []editFileItem
 }
 
 const maxExactFloat64Int = 1<<53 - 1
@@ -2135,6 +2153,25 @@ func extractZipGrepMapItem(m map[string]any) (grepHit, bool) {
 		return grepHit{}, false
 	}
 	return grepHit{File: entry, Line: line, Text: text}, true
+}
+
+func extractEditFileMapItem(m map[string]any) (editFileItem, bool) {
+	if len(m) != 2 && len(m) != 3 {
+		return editFileItem{}, false
+	}
+	file, okFile := m["file"].(string)
+	occ, okOcc := extractExactIntFromAny(m["occurrences"])
+	if !okFile || !okOcc {
+		return editFileItem{}, false
+	}
+	if len(m) == 3 {
+		errMsg, okErr := m["error"].(string)
+		if !okErr {
+			return editFileItem{}, false
+		}
+		return editFileItem{File: file, Occurrences: occ, Error: errMsg}, true
+	}
+	return editFileItem{File: file, Occurrences: occ}, true
 }
 
 func extractGrepManyHitsFromAny(v any) ([]grepManyHit, bool) {
@@ -2428,6 +2465,9 @@ func detectMapSearchSliceKind(m map[string]any) searchSliceKind {
 		if _, hasText := m["text"]; hasText {
 			return searchSliceGrep
 		}
+		if _, hasOcc := m["occurrences"]; hasOcc {
+			return searchSliceEditFiles
+		}
 		return searchSliceNone
 	}
 	if _, ok := m["entry"]; ok {
@@ -2520,6 +2560,16 @@ func extractSearchSliceFromMaps(maps []map[string]any) (searchSlice, bool) {
 			out[i] = item
 		}
 		return searchSlice{kind: searchSliceZipGrep, grep: out}, true
+	case searchSliceEditFiles:
+		out := make([]editFileItem, len(maps))
+		for i, m := range maps {
+			item, ok := extractEditFileMapItem(m)
+			if !ok {
+				return searchSlice{}, false
+			}
+			out[i] = item
+		}
+		return searchSlice{kind: searchSliceEditFiles, editFiles: out}, true
 	default:
 		return searchSlice{}, false
 	}
@@ -2574,6 +2624,12 @@ func isValidSearchSlice(ss searchSlice) bool {
 	case searchSliceFindSymbol:
 		for _, h := range ss.findSymbol {
 			if hasPlainTextNewline(h.File) || hasPlainTextNewline(h.Name) || hasPlainTextNewline(h.Kind) || hasPlainTextNewline(h.Receiver) || hasPlainTextNewline(h.Signature) {
+				return false
+			}
+		}
+	case searchSliceEditFiles:
+		for _, e := range ss.editFiles {
+			if hasPlainTextNewline(e.File) || hasPlainTextNewline(e.Error) {
 				return false
 			}
 		}
@@ -3061,6 +3117,20 @@ func extractSearchSliceUnchecked(v any) (searchSlice, bool) {
 					}
 				}
 				return searchSlice{kind: searchSliceZipGrep, grep: out}, true
+			case searchSliceEditFiles:
+				out := make([]editFileItem, len(s))
+				for i, elem := range s {
+					m, ok := elem.(map[string]any)
+					if !ok {
+						return searchSlice{}, false
+					}
+					item, ok := extractEditFileMapItem(m)
+					if !ok {
+						return searchSlice{}, false
+					}
+					out[i] = item
+				}
+				return searchSlice{kind: searchSliceEditFiles, editFiles: out}, true
 			default:
 				return searchSlice{}, false
 			}
@@ -3240,6 +3310,17 @@ func writeZipEntryItem(b *strings.Builder, e zipEntryInfo) {
 	b.WriteString("B compressed)")
 }
 
+func writeEditFileItem(b *strings.Builder, item editFileItem) {
+	b.WriteString(item.File)
+	b.WriteString(" (")
+	appendInt(b, int64(item.Occurrences))
+	b.WriteByte(')')
+	if item.Error != "" {
+		b.WriteString(": ")
+		b.WriteString(item.Error)
+	}
+}
+
 func renderSearchSliceFull(s searchSlice) string {
 	var b strings.Builder
 	switch s.kind {
@@ -3285,6 +3366,14 @@ func renderSearchSliceFull(s searchSlice) string {
 				b.WriteByte('\n')
 			}
 			writeZipEntryItem(&b, e)
+		}
+	case searchSliceEditFiles:
+		b.Grow(len(s.editFiles) * 32)
+		for i, e := range s.editFiles {
+			if i > 0 {
+				b.WriteByte('\n')
+			}
+			writeEditFileItem(&b, e)
 		}
 	}
 	return b.String()
@@ -3551,6 +3640,12 @@ func compactSearchSliceForBudget(s searchSlice, budget int) (string, int, bool, 
 		return compactPlainBlocksForBudget(len(s.zipEntries), budget, func(i int) string {
 			var b strings.Builder
 			writeZipEntryItem(&b, s.zipEntries[i])
+			return b.String()
+		})
+	case searchSliceEditFiles:
+		return compactPlainBlocksForBudget(len(s.editFiles), budget, func(i int) string {
+			var b strings.Builder
+			writeEditFileItem(&b, s.editFiles[i])
 			return b.String()
 		})
 	default:
