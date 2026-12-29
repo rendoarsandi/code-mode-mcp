@@ -2395,3 +2395,125 @@ func TestCallers_LazySeenMapNestedClosuresAndIncludeText(t *testing.T) {
 		t.Fatalf("grepTS len=%d, want 10", len(got.GrepTS))
 	}
 }
+
+func TestCallers_InlineSpillTopLevelWindowsAndJSViews(t *testing.T) {
+	root := t.TempDir()
+
+	// 1. Go file with >4 hits in a single function (spills inline [4]int to heap while capping snippets at 3)
+	//    and a same-line definition that must be skipped by advancing defIdx.
+	goSrc := strings.Join([]string{
+		"package spill",
+		"",
+		"func Helper() {}; func Target() {}",
+		"",
+		"func SixHits() {",
+		"\tTarget(1)",
+		"\tTarget(2)",
+		"\tTarget(3)",
+		"\tTarget(4)",
+		"\tTarget(5)",
+		"\tTarget(6)",
+		"}",
+		"",
+	}, "\n")
+	mustWriteFile(t, filepath.Join(root, "spill.go"), goSrc)
+
+	// 2. JS file with top-level calls in the same ±15 window (lines 2 & 3, both clamped to 1..17/18 -> distinct windows
+	//    except in a short file, plus far-apart top-level calls separated by a function).
+	var topSrc strings.Builder
+	topSrc.WriteString("// header\n")
+	topSrc.WriteString("Target('top1');\n")
+	topSrc.WriteString("function middle() {\n  Target('mid');\n}\n")
+	for range 40 {
+		topSrc.WriteString("const pad = 0;\n")
+	}
+	topSrc.WriteString("Target('top2');\n")
+	mustWriteFile(t, filepath.Join(root, "top.js"), topSrc.String())
+
+	// Short JS file where two top-level hits separated by a function share the exact same [1..end] window.
+	shortTop := strings.Join([]string{
+		"Target('a');",
+		"function mid() {",
+		"  Target('mid');",
+		"}",
+		"Target('b');",
+	}, "\n")
+	mustWriteFile(t, filepath.Join(root, "short_top.js"), shortTop)
+
+	res := runCodeExec(ExecRequest{
+		Cwd:      root,
+		ReadOnly: true,
+		Code: `
+			const spill = fs.callers("Target", "spill.go");
+			const sameHitLines = spill[0].hitLines === spill[0].hitLines;
+			const sameSnippets = spill[0].snippets === spill[0].snippets;
+			const rawJSON = JSON.stringify(spill);
+			spill[0].hitLines.push(999);
+			spill[0].snippets.push("extra");
+
+			const top = fs.callers("Target", "top.js");
+			const shortTop = fs.callers("Target", "short_top.js");
+			({
+				sameHitLines,
+				sameSnippets,
+				rawJSON,
+				spill,
+				top,
+				shortTop,
+			});
+		`,
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected error: %s", res.Error)
+	}
+
+	m := res.Result.(map[string]any)
+	if m["sameHitLines"] != true || m["sameSnippets"] != true {
+		t.Fatalf("expected lazy slice identity on []callerEntry, got %#v", m)
+	}
+	rawJSON := m["rawJSON"].(string)
+	if strings.Contains(rawJSON, `"receiver"`) || strings.Contains(rawJSON, `"text"`) {
+		t.Fatalf("expected empty receiver/text omitted in JSON.stringify, got %s", rawJSON)
+	}
+	if !strings.Contains(rawJSON, `"hitLines":[6,7,8,9,10,11]`) {
+		t.Fatalf("expected all 6 spilled hitLines in rawJSON, got %s", rawJSON)
+	}
+
+	type callerOut struct {
+		Caller    string   `json:"caller"`
+		StartLine int      `json:"startLine"`
+		EndLine   int      `json:"endLine"`
+		HitLines  []int    `json:"hitLines"`
+		Snippets  []string `json:"snippets"`
+	}
+	var parsed struct {
+		Spill    []callerOut `json:"spill"`
+		Top      []callerOut `json:"top"`
+		ShortTop []callerOut `json:"shortTop"`
+	}
+	b, err := json.Marshal(res.Result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed.Spill) != 1 || parsed.Spill[0].Caller != "SixHits" {
+		t.Fatalf("expected only SixHits caller (same-line Target def skipped), got %+v", parsed.Spill)
+	}
+	if !slices.Equal(parsed.Spill[0].HitLines, []int{6, 7, 8, 9, 10, 11, 999}) {
+		t.Fatalf("expected 6 spilled hitLines + pushed 999, got %+v", parsed.Spill[0].HitLines)
+	}
+	if len(parsed.Spill[0].Snippets) != 4 || parsed.Spill[0].Snippets[3] != "extra" {
+		t.Fatalf("expected 3 capped snippets + pushed 'extra', got %+v", parsed.Spill[0].Snippets)
+	}
+	// top.js should produce 3 distinct entries: <top-level> (line 2), middle (line 4), <top-level> (line 46).
+	if len(parsed.Top) != 3 || parsed.Top[0].Caller != "<top-level>" || parsed.Top[1].Caller != "middle" || parsed.Top[2].Caller != "<top-level>" {
+		t.Fatalf("expected 3 distinct entries in top.js, got %+v", parsed.Top)
+	}
+	// short_top.js should deduplicate the two <top-level> hits sharing [1..5] even across middle function.
+	if len(parsed.ShortTop) != 2 || parsed.ShortTop[0].Caller != "<top-level>" || !slices.Equal(parsed.ShortTop[0].HitLines, []int{1, 5}) || parsed.ShortTop[1].Caller != "mid" {
+		t.Fatalf("expected deduplicated <top-level> [1,5] + mid in short_top.js, got %+v", parsed.ShortTop)
+	}
+}
+

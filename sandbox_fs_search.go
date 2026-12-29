@@ -5,22 +5,70 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/dop251/goja"
 )
 
 const lazySeenMapThreshold = 8
 
+var (
+	callerLocalPool  sync.Pool // *[]callerEntry
+	callerSymIdxPool sync.Pool // *[]int
+)
+
+func getCallerLocalBuf(minCap int) *[]callerEntry {
+	if p, ok := callerLocalPool.Get().(*[]callerEntry); ok && p != nil {
+		*p = (*p)[:0]
+		return p
+	}
+	buf := make([]callerEntry, 0, minCap)
+	return &buf
+}
+
+func putCallerLocalBuf(p *[]callerEntry) {
+	if p == nil || cap(*p) == 0 || cap(*p) > 128 {
+		return
+	}
+	clear(*p)
+	*p = (*p)[:0]
+	callerLocalPool.Put(p)
+}
+
+func getCallerSymIdxBuf(n int) *[]int {
+	if p, ok := callerSymIdxPool.Get().(*[]int); ok && p != nil {
+		if cap(*p) >= n {
+			*p = (*p)[:n]
+			clear(*p)
+			return p
+		}
+	}
+	buf := make([]int, n)
+	return &buf
+}
+
+func putCallerSymIdxBuf(p *[]int) {
+	if p == nil || cap(*p) == 0 || cap(*p) > 4096 {
+		return
+	}
+	*p = (*p)[:0]
+	callerSymIdxPool.Put(p)
+}
+
 type callerEntry struct {
-	File      string   `json:"file"`
-	Caller    string   `json:"caller"`
-	Receiver  string   `json:"receiver,omitempty"`
-	StartLine int      `json:"startLine"`
-	EndLine   int      `json:"endLine"`
-	HitLines  []int    `json:"hitLines"`
-	Snippets  []string `json:"snippets"`
-	Text      string   `json:"text,omitempty"`
-	fileIdx   int
+	File        string   `json:"file"`
+	Caller      string   `json:"caller"`
+	Receiver    string   `json:"receiver,omitempty"`
+	StartLine   int      `json:"startLine"`
+	EndLine     int      `json:"endLine"`
+	HitLines    []int    `json:"hitLines"`
+	Snippets    []string `json:"snippets"`
+	Text        string   `json:"text,omitempty"`
+	fileIdx     int
+	hitLinesBuf [4]int
+	snippetsBuf [3]string
+	hitCount    uint8
+	snipCount   uint8
 }
 
 func (s *sandbox) expandSearchDirGlob(pattern string) string {
@@ -365,19 +413,20 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 	}
 	checkSwappedGrepArgs(vm, sb, opts, entries, rawSym, "fs.callers", sig)
 
-	type callerKey struct {
-		caller    string
-		startLine int
-		endLine   int
-	}
-	perFile := make([][]*callerEntry, len(entries))
+	perFile := make([][]callerEntry, len(entries))
+	perFilePool := make([]*[]callerEntry, len(entries))
 	if _, err := sb.scanEntriesParallelWithSymbols(entries, opts.maxCount, func(idx int, rel string, data []byte, symScratch []symbolInfo) (int, []symbolInfo) {
 		var lineCount int
 		var initialized bool
 		var cursor symbolCursor
-		var defLines map[int]bool
-		var local []*callerEntry
-		var seen map[callerKey]*callerEntry
+		var defIdx int
+		var localPtr *[]callerEntry
+		var local []callerEntry
+		var symToLocalPtr *[]int
+		var symToLocal []int
+		lastSymIdx := -1
+		lastSymLocalIdx := -1
+		lastTopIdx := -1
 
 		matcher.scanLines(data, func(lineNum int, lineBytes []byte) bool {
 			if !initialized {
@@ -386,54 +435,63 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 				symScratch = syms
 				lineCount = bytes.Count(data, newlineByteSlice) + 1
 				cursor = newSymbolCursor(syms)
-				for _, s := range syms {
-					if s.Name == baseName {
-						if defLines == nil {
-							defLines = make(map[int]bool)
-						}
-						defLines[s.Line] = true
-					}
-				}
-				local = make([]*callerEntry, 0, 4)
+				localPtr = getCallerLocalBuf(min(8, opts.maxCount+1))
+				local = *localPtr
 			}
-			if defLines[lineNum] {
-				return true
+			for defIdx < len(cursor.syms) && cursor.syms[defIdx].Line < lineNum {
+				defIdx++
+			}
+			for i := defIdx; i < len(cursor.syms) && cursor.syms[i].Line == lineNum; i++ {
+				if cursor.syms[i].Name == baseName {
+					return true
+				}
 			}
 			var fn readFnResult
+			var bestIdx int
 			if opts.includeText {
-				fn = cursor.atMetaLineCount(rel, lineCount, lineNum, opts.maxLines)
+				fn, bestIdx = cursor.atMetaLineCountWithIdx(rel, lineCount, lineNum, opts.maxLines)
 			} else {
-				fn = cursor.atExactMetaLineCount(rel, lineCount, lineNum)
-			}
-			callerName := fn.Symbol
-			if !fn.Found || callerName == "" {
-				callerName = "<top-level>"
+				fn, bestIdx = cursor.atExactMetaLineCountWithIdx(rel, lineCount, lineNum)
 			}
 			var existing *callerEntry
-			if n := len(local); n > 0 {
-				if last := local[n-1]; last.StartLine == fn.StartLine && last.EndLine == fn.EndLine && last.Caller == callerName {
-					existing = last
-				} else if seen != nil {
-					existing = seen[callerKey{caller: callerName, startLine: fn.StartLine, endLine: fn.EndLine}]
-				} else {
-					for i := n - 2; i >= 0; i-- {
-						cand := local[i]
-						if cand.StartLine == fn.StartLine && cand.EndLine == fn.EndLine && cand.Caller == callerName {
-							existing = cand
-							break
-						}
+			if bestIdx >= 0 {
+				if symToLocal != nil {
+					if slot := symToLocal[bestIdx]; slot > 0 {
+						existing = &local[slot-1]
 					}
+				} else if bestIdx == lastSymIdx {
+					existing = &local[lastSymLocalIdx]
+				}
+			} else if lastTopIdx >= 0 {
+				cand := &local[lastTopIdx]
+				if cand.StartLine == fn.StartLine && cand.EndLine == fn.EndLine {
+					existing = cand
 				}
 			}
 			if existing != nil {
-				existing.HitLines = append(existing.HitLines, lineNum)
-				if len(existing.Snippets) < 3 {
-					existing.Snippets = append(existing.Snippets, formatCallerSnippetBytes(lineBytes))
+				if existing.HitLines != nil {
+					existing.HitLines = append(existing.HitLines, lineNum)
+				} else if int(existing.hitCount) < len(existing.hitLinesBuf) {
+					existing.hitLinesBuf[existing.hitCount] = lineNum
+					existing.hitCount++
+				} else {
+					spilled := make([]int, len(existing.hitLinesBuf)+1, len(existing.hitLinesBuf)*2)
+					copy(spilled, existing.hitLinesBuf[:])
+					spilled[len(existing.hitLinesBuf)] = lineNum
+					existing.HitLines = spilled
+				}
+				if int(existing.snipCount) < len(existing.snippetsBuf) {
+					existing.snippetsBuf[existing.snipCount] = formatCallerSnippetBytes(lineBytes)
+					existing.snipCount++
 				}
 				return true
 			}
 			if len(local) >= opts.maxCount+1 {
 				return false
+			}
+			callerName := fn.Symbol
+			if !fn.Found || callerName == "" {
+				callerName = "<top-level>"
 			}
 			storedCaller := callerName
 			if callerName != "<top-level>" {
@@ -441,31 +499,54 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 			}
 			storedReceiver := strings.Clone(fn.Receiver)
 			snippet := formatCallerSnippetBytes(lineBytes)
-			hitLines := make([]int, 1, 4)
-			hitLines[0] = lineNum
-			snippets := make([]string, 1, 3)
-			snippets[0] = snippet
-			entry := &callerEntry{
-				File:      rel,
-				Caller:    storedCaller,
-				Receiver:  storedReceiver,
-				StartLine: fn.StartLine,
-				EndLine:   fn.EndLine,
-				HitLines:  hitLines,
-				Snippets:  snippets,
-				fileIdx:   idx,
-			}
-			local = append(local, entry)
-			if seen != nil {
-				seen[callerKey{caller: storedCaller, startLine: fn.StartLine, endLine: fn.EndLine}] = entry
-			} else if len(local) > lazySeenMapThreshold {
-				seen = make(map[callerKey]*callerEntry, len(local)*2)
-				for _, e := range local {
-					seen[callerKey{caller: e.Caller, startLine: e.StartLine, endLine: e.EndLine}] = e
+			localIdx := len(local)
+			if localIdx == cap(local) {
+				nextCap := max(cap(local)*2, 8)
+				if limit := opts.maxCount + 1; nextCap > limit {
+					nextCap = limit
 				}
+				grown := make([]callerEntry, localIdx, nextCap)
+				copy(grown, local)
+				clear(local)
+				*localPtr = grown
+				local = grown
+			}
+			local = append(local, callerEntry{
+				File:        rel,
+				Caller:      storedCaller,
+				Receiver:    storedReceiver,
+				StartLine:   fn.StartLine,
+				EndLine:     fn.EndLine,
+				fileIdx:     idx,
+				hitLinesBuf: [4]int{lineNum},
+				snippetsBuf: [3]string{snippet},
+				hitCount:    1,
+				snipCount:   1,
+			})
+			if bestIdx >= 0 {
+				if symToLocal != nil {
+					symToLocal[bestIdx] = localIdx + 1
+				} else if lastSymIdx < 0 {
+					lastSymIdx = bestIdx
+					lastSymLocalIdx = localIdx
+				} else {
+					symToLocalPtr = getCallerSymIdxBuf(len(cursor.syms))
+					symToLocal = *symToLocalPtr
+					symToLocal[lastSymIdx] = lastSymLocalIdx + 1
+					symToLocal[bestIdx] = localIdx + 1
+				}
+			} else {
+				lastTopIdx = localIdx
 			}
 			return true
 		})
+		if symToLocalPtr != nil {
+			putCallerSymIdxBuf(symToLocalPtr)
+		}
+		if localPtr != nil {
+			*localPtr = local
+			perFilePool[idx] = localPtr
+		}
 		perFile[idx] = local
 		return len(local), symScratch
 	}); err != nil {
@@ -473,6 +554,21 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 	}
 
 	results, truncated := flattenSearchResults(perFile, opts.maxCount)
+	for i := range perFilePool {
+		if perFilePool[i] != nil {
+			putCallerLocalBuf(perFilePool[i])
+			perFilePool[i] = nil
+		}
+	}
+	for i := range results {
+		e := &results[i]
+		if e.HitLines == nil && e.hitCount > 0 {
+			e.HitLines = e.hitLinesBuf[:e.hitCount:e.hitCount]
+		}
+		if e.Snippets == nil && e.snipCount > 0 {
+			e.Snippets = e.snippetsBuf[:e.snipCount:e.snipCount]
+		}
+	}
 	if opts.includeText {
 		var fmtScratch []byte
 		for i := 0; i < len(results); {

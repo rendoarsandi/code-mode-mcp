@@ -351,20 +351,26 @@ func (c *symbolCursor) bestEnclosingIdx(lineCount, lineNum int) int {
 	return bestIdx
 }
 
-func (c *symbolCursor) atMetaLineCount(rel string, lineCount, lineNum, maxLines int) readFnResult {
+func (c *symbolCursor) atMetaLineCountWithIdx(rel string, lineCount, lineNum, maxLines int) (readFnResult, int) {
 	if lineNum < 1 || lineNum > lineCount {
-		return readFnResult{Found: false, File: rel}
+		return readFnResult{Found: false, File: rel}, -1
 	}
 	bestIdx := c.bestEnclosingIdx(lineCount, lineNum)
-	return buildFunctionAtMetaResult(rel, lineCount, c.syms, bestIdx, lineNum, maxLines)
+	return buildFunctionAtMetaResult(rel, lineCount, c.syms, bestIdx, lineNum, maxLines), bestIdx
 }
 
-// atExactMetaLineCount returns the exact enclosing symbol bounds (Line..EndLine)
-// without ±2 context padding or maxLines clamping, so callers like fs.callers
-// always enclose every hitLine inside [StartLine, EndLine].
-func (c *symbolCursor) atExactMetaLineCount(rel string, lineCount, lineNum int) readFnResult {
+func (c *symbolCursor) atMetaLineCount(rel string, lineCount, lineNum, maxLines int) readFnResult {
+	res, _ := c.atMetaLineCountWithIdx(rel, lineCount, lineNum, maxLines)
+	return res
+}
+
+// atExactMetaLineCountWithIdx returns the exact enclosing symbol bounds (Line..EndLine)
+// without ±2 context padding or maxLines clamping, along with the dense symbol index
+// (-1 when top-level or out of range), so callers like fs.callers can deduplicate
+// without allocating a per-file map.
+func (c *symbolCursor) atExactMetaLineCountWithIdx(rel string, lineCount, lineNum int) (readFnResult, int) {
 	if lineNum < 1 || lineNum > lineCount {
-		return readFnResult{Found: false, File: rel}
+		return readFnResult{Found: false, File: rel}, -1
 	}
 	bestIdx := c.bestEnclosingIdx(lineCount, lineNum)
 	if bestIdx >= 0 {
@@ -377,9 +383,17 @@ func (c *symbolCursor) atExactMetaLineCount(rel string, lineCount, lineNum int) 
 			Signature: best.Signature,
 			StartLine: best.Line,
 			EndLine:   best.EndLine,
-		}
+		}, bestIdx
 	}
-	return buildFunctionAtMetaResult(rel, lineCount, c.syms, -1, lineNum, 0)
+	return buildFunctionAtMetaResult(rel, lineCount, c.syms, -1, lineNum, 0), -1
+}
+
+// atExactMetaLineCount returns the exact enclosing symbol bounds (Line..EndLine)
+// without ±2 context padding or maxLines clamping, so callers like fs.callers
+// always enclose every hitLine inside [StartLine, EndLine].
+func (c *symbolCursor) atExactMetaLineCount(rel string, lineCount, lineNum int) readFnResult {
+	res, _ := c.atExactMetaLineCountWithIdx(rel, lineCount, lineNum)
+	return res
 }
 
 func buildFunctionAtMetaResult(rel string, lineCount int, syms []symbolInfo, bestIdx, lineNum, maxLines int) readFnResult {

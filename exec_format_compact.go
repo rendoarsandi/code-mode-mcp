@@ -1684,6 +1684,24 @@ func extractMultilineSliceItems(v any) ([]multilineSliceItem, bool) {
 			items[i] = extractItemFromGrepFn(*e, i)
 		}
 		return items, true
+	case []callerEntry:
+		if len(s) == 0 {
+			return nil, false
+		}
+		mlBytes := 0
+		for i := range s {
+			if strings.ContainsRune(s[i].Text, '\n') {
+				mlBytes += len(s[i].Text)
+			}
+		}
+		if mlBytes < 120 {
+			return nil, false
+		}
+		items := make([]multilineSliceItem, len(s))
+		for i := range s {
+			items[i] = extractItemFromCaller(s[i], i)
+		}
+		return items, true
 	case []*callerEntry:
 		if len(s) == 0 {
 			return nil, false

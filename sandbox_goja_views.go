@@ -575,7 +575,7 @@ var callerEntryBaseKeys = []string{"file", "caller", "startLine", "endLine", "hi
 
 type lazyCallerEntry struct {
 	vm          *goja.Runtime
-	item        *callerEntry
+	item        callerEntry
 	mut         *lazyStructMut
 	hitLinesVal *goja.Object
 	hitLinesDyn *typedDynamicArray[int]
@@ -1378,11 +1378,15 @@ func jsSymHitVal(vm *goja.Runtime, item symHit) goja.Value {
 	return vm.NewDynamicObject(&lazySymHit{vm: vm, item: item})
 }
 
+func jsCallerEntryValueVal(vm *goja.Runtime, item callerEntry) goja.Value {
+	return vm.NewDynamicObject(&lazyCallerEntry{vm: vm, item: item})
+}
+
 func jsCallerEntryVal(vm *goja.Runtime, item *callerEntry) goja.Value {
 	if item == nil {
 		return goja.Null()
 	}
-	return vm.NewDynamicObject(&lazyCallerEntry{vm: vm, item: item})
+	return vm.NewDynamicObject(&lazyCallerEntry{vm: vm, item: *item})
 }
 
 func jsGrepFnEntryVal(vm *goja.Runtime, item *grepFnEntry) goja.Value {
