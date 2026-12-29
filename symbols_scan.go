@@ -160,24 +160,144 @@ func extractBraceSymbolsFromRing(ext string, ring *lineScanRing, capHint int, ds
 	cumParen := 0
 	lineCount := 0
 
+	data := ring.data
+	dataLen := len(data)
+	src := bytesToReadOnlyString(data)
+
 	for i := 0; ; i++ {
 		var line string
 		var sc lineScan
+		var start, lineEnd int
+		lazyLine := false
 		if i == ring.scanned {
-			var ok bool
-			line, ok = ring.nextRawLine()
-			if !ok {
-				break
+			if ring.lines == nil {
+				if ring.eof {
+					break
+				}
+				start = ring.pos
+				if !ring.st.inBlockComment && !ring.st.inBacktick && ring.st.tplExprLen == 0 {
+					if ring.st.inlineCommentsLen != 0 {
+						ring.st.resetInlineComments()
+					}
+					p := start
+					for p < dataLen && src[p] == ' ' {
+						p++
+					}
+					if p < dataLen && braceCharClass[src[p]] == braceCharSpace {
+						p++
+						for p < dataLen && braceCharClass[src[p]] == braceCharSpace {
+							p++
+						}
+					}
+					firstNonWS := p - start
+					if p >= dataLen || src[p] == '\n' {
+						lineEnd = p
+						sc = lineScan{firstNonWS: int32(firstNonWS), flags: lineFlagAtCode}
+					} else {
+						flags := lineFlagAtCode
+						cf := asciiCharFlags[src[p]]
+						if cf&asciiFlagIdentStart != 0 {
+							flags |= lineFlagStartsIdent
+							if cf&asciiFlagKeywordStart != 0 {
+								flags |= lineFlagStartsKeyword
+							}
+						}
+						var seenBits uint8
+						var opened, delta, parenDelta int32
+						slow := false
+						for p < dataLen {
+							if m := braceCharClass[src[p]]; m&braceCharByteStop == 0 {
+								seenBits |= m
+								p++
+								for p+8 <= dataLen {
+									chunk := src[p : p+8]
+									m0 := (braceCharClass[chunk[0]] | braceCharClass[chunk[1]]) |
+										(braceCharClass[chunk[2]] | braceCharClass[chunk[3]])
+									if m0&braceCharByteStop != 0 {
+										break
+									}
+									seenBits |= m0
+									m1 := (braceCharClass[chunk[4]] | braceCharClass[chunk[5]]) |
+										(braceCharClass[chunk[6]] | braceCharClass[chunk[7]])
+									if m1&braceCharByteStop != 0 {
+										p += 4
+										break
+									}
+									seenBits |= m1
+									p += 8
+								}
+								for p < dataLen {
+									m := braceCharClass[src[p]]
+									if m&braceCharByteStop != 0 {
+										break
+									}
+									seenBits |= m
+									p++
+								}
+								if p >= dataLen {
+									break
+								}
+							}
+							c := src[p]
+							if c == '\n' {
+								break
+							}
+							switch c {
+							case '(':
+								flags |= lineFlagHasLParen
+								parenDelta++
+								p++
+							case ')':
+								parenDelta--
+								p++
+							case '{':
+								opened++
+								delta++
+								p++
+							case '}':
+								delta--
+								p++
+							default:
+								lineEnd, sc = ring.st.scanLineBytesContinue(
+									data, start, p, start, firstNonWS,
+									opened, delta, parenDelta, flags, seenBits,
+								)
+								slow = true
+							}
+							if slow {
+								break
+							}
+						}
+						if !slow {
+							lineEnd = p
+							sc = lineScan{
+								firstNonWS: int32(firstNonWS),
+								opened:     opened,
+								delta:      delta,
+								parenDelta: parenDelta,
+								flags:      flags | (seenBits & braceCharPassMask),
+							}
+						}
+					}
+				} else {
+					lineEnd, sc = ring.st.scanLineBytes(data, start)
+				}
+				if lineEnd < dataLen {
+					ring.pos = lineEnd + 1
+				} else {
+					ring.pos = dataLen
+					ring.eof = true
+				}
+				lazyLine = true
+			} else {
+				if ring.scanned >= len(ring.lines) {
+					ring.eof = true
+					break
+				}
+				line = ring.lines[ring.scanned]
+				sc = ring.st.scanLineInfo(line)
 			}
-			atCode := !ring.st.inBlockComment && !ring.st.inBacktick
-			opened, delta, pDelta := ring.st.scanLine(line)
 			ring.scanned = i + 1
-			sc = lineScan{
-				atCode:     atCode,
-				opened:     opened,
-				delta:      delta,
-				parenDelta: pDelta,
-			}
 		} else {
 			ent, ok := ring.entryAt(i)
 			if !ok {
@@ -189,8 +309,8 @@ func extractBraceSymbolsFromRing(ext string, ring *lineScanRing, capHint int, ds
 		lineCount = i + 1
 		prevBrace := cumBrace
 		prevParen := cumParen
-		cumBrace += sc.delta
-		cumParen += sc.parenDelta
+		cumBrace += int(sc.delta)
+		cumParen += int(sc.parenDelta)
 
 		// 1. Resolve open brace-delimited blocks whose brace depth returned to <= baseBrace.
 		if sc.delta < 0 && len(braceStack) > 0 {
@@ -199,15 +319,29 @@ func extractBraceSymbolsFromRing(ext string, ring *lineScanRing, capHint int, ds
 
 		// 2. Advance pending symbols waiting for their opening `{` or fallback termination.
 		if len(pending) > 0 {
+			if lazyLine {
+				line = src[start:lineEnd]
+				lazyLine = false
+			}
 			pending, braceStack = advancePendingBraceSyms(pending, braceStack, out, line, i, sc, cumBrace, cumParen)
 		}
 
-		if !sc.atCode {
+		if sc.flags&(lineFlagAtCode|lineFlagStartsIdent) != (lineFlagAtCode | lineFlagStartsIdent) {
 			continue
+		}
+		matchFlags := sc.flags
+		if matchFlags&lineFlagHasLParen != 0 && (sc.opened > 0 || sc.parenDelta > 0) {
+			matchFlags |= lineFlagCanMethod
+		}
+		if matchFlags&(lineFlagStartsKeyword|lineFlagHasColon|lineFlagCanMethod) == 0 {
+			continue
+		}
+		if lazyLine {
+			line = src[start:lineEnd]
 		}
 
 		// 3. Match new symbol declarations on this line.
-		name, kind, isMultiline, ok := matchSymbolLine(line, isJS, isGo, isRS)
+		name, kind, isMultiline, ok := matchSymbolLineScanned(line[sc.firstNonWS:], matchFlags, isJS, isGo, isRS)
 		if !ok {
 			continue
 		}

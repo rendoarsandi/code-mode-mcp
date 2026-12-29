@@ -1836,6 +1836,219 @@ func TestExtractSymbolsFromBytesInto_ParityAcrossLanguagesAndEdges(t *testing.T)
 	}
 }
 
+func TestExtractBraceSymbols_FusedBytesVsLinesParity(t *testing.T) {
+	fixtures := []struct {
+		name string
+		ext  string
+		src  string
+	}{
+		{
+			name: "js_regex_templates_inline_comments",
+			ext:  ".js",
+			src: "/* header */\n" +
+				"const handler = /* c1 */ /* c2 */ /* c3 */ /* c4 */ /* c5 */ /foo\\{bar\\}/;\n" +
+				"export function render(x) {\n" +
+				"  const tpl = `hello ${(() => {\n" +
+				"    return x + 1;\n" +
+				"  })()}`;\n" +
+				"  const s = \"escaped \\\nnot a decl\";\n" +
+				"  const r = /unclosed \\\n  const obj = {\n" +
+				"    onClick: async (e) => {\n" +
+				"      return e;\n" +
+				"    },\n" +
+				"    onHover: function(ev) {\n" +
+				"      return ev;\n" +
+				"    }\n" +
+				"  };\n" +
+				"  return tpl;\n" +
+				"}\n",
+		},
+		{
+			name: "ts_methods_arrow_multiline_crlf",
+			ext:  ".ts",
+			src: "export interface Config {\r\n" +
+				"  port: number;\r\n" +
+				"}\r\n" +
+				"export abstract class Service {\r\n" +
+				"  public async fetchItems<T>(\r\n" +
+				"    id: string,\r\n" +
+				"    limit: number,\r\n" +
+				"  ): Promise<T[]> {\r\n" +
+				"    const helper = (v: number) => v * 2;\r\n" +
+				"    const fnVar = function\r\n" +
+				"      () { return 1; };\r\n" +
+				"    if (limit > 0) {\r\n" +
+				"      return [];\r\n" +
+				"    }\r\n" +
+				"    return helper(limit) as unknown as T[];\r\n" +
+				"  }\r\n" +
+				"}\r\n",
+		},
+		{
+			name: "tsx_component",
+			ext:  ".tsx",
+			src: "export const Widget = ({ title }: Props) => {\n" +
+				"  const onPress = () => {\n" +
+				"    return title;\n" +
+				"  };\n" +
+				"  return <button onClick={onPress}>{title}</button>;\n" +
+				"};\n",
+		},
+		{
+			name: "rust_impl_and_fns",
+			ext:  ".rs",
+			src: "pub async unsafe fn boot<T>(cfg: T) -> Result<(), Error> {\n" +
+				"    let x = 1;\n" +
+				"    Ok(())\n" +
+				"}\n" +
+				"impl Server {\n" +
+				"    pub(crate) fn handle_req(&self, id: u64) -> bool {\n" +
+				"        id > 0\n" +
+				"    }\n" +
+				"}\n",
+		},
+		{
+			name: "java_class_methods",
+			ext:  ".java",
+			src: "public class OrderService {\n" +
+				"    public static void main(String[] args) {\n" +
+				"        System.out.println(\"hi\");\n" +
+				"    }\n" +
+				"    private processOrder(int id) {\n" +
+				"        if (id > 0) {\n" +
+				"            return;\n" +
+				"        }\n" +
+				"    }\n" +
+				"}\n",
+		},
+		{
+			name: "c_functions",
+			ext:  ".c",
+			src: "/* block\ncomment */\n" +
+				"compute(int a, int b) {\n" +
+				"    return a + b;\n" +
+				"}\n",
+		},
+		{
+			name: "cpp_class_and_methods",
+			ext:  ".cpp",
+			src: "class Engine {\n" +
+				"public:\n" +
+				"    run(int steps) {\n" +
+				"        for (int i = 0; i < steps; i++) {\n" +
+				"            step(i);\n" +
+				"        }\n" +
+				"    }\n" +
+				"};\n",
+		},
+		{
+			name: "csharp_class",
+			ext:  ".cs",
+			src: "public class Repo {\n" +
+				"    public async Task Save(\n" +
+				"        string key,\n" +
+				"        string val\n" +
+				"    ) {\n" +
+				"        await Write(key, val);\n" +
+				"    }\n" +
+				"}\n",
+		},
+		{
+			name: "kotlin_class",
+			ext:  ".kt",
+			src: "class Worker {\n" +
+				"    execute(job: String) {\n" +
+				"        println(job)\n" +
+				"    }\n" +
+				"}\n",
+		},
+		{
+			name: "swift_func",
+			ext:  ".swift",
+			src: "class Coordinator {\n" +
+				"    func start() {\n" +
+				"        print(\"go\")\n" +
+				"    }\n" +
+				"}\n",
+		},
+		{
+			name: "php_class",
+			ext:  ".php",
+			src: "<?php\n" +
+				"class Controller {\n" +
+				"    public function index($req) {\n" +
+				"        return $req;\n" +
+				"    }\n" +
+				"}\n",
+		},
+		{
+			name: "scala_class",
+			ext:  ".scala",
+			src: "class Pipeline {\n" +
+				"  def transform(x: Int) = {\n" +
+				"    x + 1\n" +
+				"  }\n" +
+				"}\n",
+		},
+		{
+			name: "go_fallback_brace_scanner",
+			ext:  ".go",
+			src: "package broken\n\n" +
+				"type Svc struct {\n" +
+				"\tName string\n" +
+				"}\n\n" +
+				"func (s *Svc) Run(x int) int {\n" +
+				"\traw := `line1\n" +
+				"func fake() {}\n" +
+				"`\n" +
+				"\t_ = raw\n" +
+				"\treturn x + 1\n" +
+				"}\n",
+		},
+		{
+			name: "empty_file",
+			ext:  ".ts",
+			src:  "",
+		},
+		{
+			name: "no_trailing_newline",
+			ext:  ".ts",
+			src:  "export function tail() { return 1; }",
+		},
+	}
+
+	for _, tc := range fixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := strings.Split(tc.src, "\n")
+			want := extractBraceSymbolsInto(tc.ext, lines, nil)
+			got := extractBraceSymbolsFromBytesInto(tc.ext, []byte(tc.src), nil)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("extractBraceSymbolsFromBytesInto(%s) mismatch:\ngot:  %+v\nwant: %+v", tc.ext, got, want)
+			}
+
+			// Also verify field-for-field lineScanRing parity between byte and line modes.
+			isGo := tc.ext == ".go"
+			isJS := isJSOrTSExt(tc.ext)
+			var byteRing, lineRing lineScanRing
+			byteRing.initBytes([]byte(tc.src), isGo, isJS)
+			lineRing.init(lines, isGo, isJS)
+			for i := 0; ; i++ {
+				bEnt, bOK := byteRing.entryAt(i)
+				lEnt, lOK := lineRing.entryAt(i)
+				if bOK != lOK {
+					t.Fatalf("line %d: eof mismatch byteOK=%v lineOK=%v", i, bOK, lOK)
+				}
+				if !bOK {
+					break
+				}
+				if bEnt != lEnt {
+					t.Fatalf("line %d: ring entry mismatch:\nbyte: %+v\nline: %+v", i, bEnt, lEnt)
+				}
+			}
+		})
+	}
+}
+
 func TestExtractSymbolsFromBytesInto_ZeroAllocsSteadyState(t *testing.T) {
 	tsData := []byte(buildTSClassSource(60))
 	pyData := []byte(buildPyClassSource(120))

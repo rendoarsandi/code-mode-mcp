@@ -8,13 +8,51 @@ import (
 // braceScanState tracks multi-line lexical state (block comments, backtick strings/template literals,
 // and JS regex literals) so braces inside comments/strings/regexes never corrupt block boundaries.
 type braceScanState struct {
-	isGo            bool
-	isJS            bool
-	inBlockComment  bool
-	inBacktick      bool
-	tplExprLen      int
-	tplExprBuf      [4]int
-	tplExprOverflow []int // nested `${ ... }` brace depths beyond inline capacity 4
+	isGo               bool
+	isJS               bool
+	inBlockComment     bool
+	inBacktick         bool
+	tplExprLen         int
+	tplExprBuf         [4]int
+	tplExprOverflow    []int // nested `${ ... }` brace depths beyond inline capacity 4
+	inlineCommentsLen  int
+	inlineCommentsBuf  [4][2]int
+	inlineCommentsOver [][2]int
+}
+
+func (st *braceScanState) resetInlineComments() {
+	if st.inlineCommentsLen != 0 {
+		st.inlineCommentsLen = 0
+		if len(st.inlineCommentsOver) > 0 {
+			st.inlineCommentsOver = st.inlineCommentsOver[:0]
+		}
+	}
+}
+
+func (st *braceScanState) addInlineComment(start, end int) {
+	if len(st.inlineCommentsOver) > 0 {
+		st.inlineCommentsOver = append(st.inlineCommentsOver, [2]int{start, end})
+		st.inlineCommentsLen++
+		return
+	}
+	if st.inlineCommentsLen < len(st.inlineCommentsBuf) {
+		st.inlineCommentsBuf[st.inlineCommentsLen] = [2]int{start, end}
+		st.inlineCommentsLen++
+		return
+	}
+	st.inlineCommentsOver = append(st.inlineCommentsOver[:0], st.inlineCommentsBuf[:]...)
+	st.inlineCommentsOver = append(st.inlineCommentsOver, [2]int{start, end})
+	st.inlineCommentsLen++
+}
+
+func (st *braceScanState) inlineComments() [][2]int {
+	if st.inlineCommentsLen == 0 {
+		return nil
+	}
+	if len(st.inlineCommentsOver) > 0 {
+		return st.inlineCommentsOver
+	}
+	return st.inlineCommentsBuf[:st.inlineCommentsLen]
 }
 
 func (st *braceScanState) hasTplExpr() bool {
@@ -121,15 +159,27 @@ func canLeadRegexBefore(line string, segStart, slashIdx int, inlineComments [][2
 }
 
 const (
-	braceCharSpace   uint8 = 1
-	braceCharIdent   uint8 = 2
-	braceCharSpecial uint8 = 3
+	braceCharSpace    uint8 = 1 << 0
+	braceCharIdent    uint8 = 1 << 1
+	braceCharSpecial  uint8 = 1 << 2
+	braceCharNewline  uint8 = 1 << 3
+	braceCharHasColon uint8 = 1 << 4
+	braceCharHasEq    uint8 = 1 << 5
+	braceCharHasGT    uint8 = 1 << 6
+
+	braceCharLineStop = braceCharSpecial
+	braceCharByteStop = braceCharSpecial | braceCharNewline
+	braceCharPassMask = braceCharHasColon | braceCharHasEq | braceCharHasGT
 )
+
+var blockCommentEndBytes = []byte("*/")
 
 var braceCharClass = [256]uint8{
 	' ':  braceCharSpace,
 	'\t': braceCharSpace,
 	'\r': braceCharSpace,
+	'\f': braceCharSpace,
+	'\n': braceCharNewline,
 	'_':  braceCharIdent,
 	'$':  braceCharIdent,
 	'0':  braceCharIdent, '1': braceCharIdent, '2': braceCharIdent, '3': braceCharIdent, '4': braceCharIdent,
@@ -154,6 +204,9 @@ var braceCharClass = [256]uint8{
 	')':  braceCharSpecial,
 	'{':  braceCharSpecial,
 	'}':  braceCharSpecial,
+	':':  braceCharHasColon,
+	'=':  braceCharHasEq,
+	'>':  braceCharHasGT,
 }
 
 func scanJSRegexLiteral(line string, i int) (int, bool) {
@@ -299,40 +352,102 @@ func (st *braceScanState) scanCloseBrace(line string, i, segStart int) (nextI, n
 
 // scanLine advances st across line and returns brace counts (opened, net delta) and paren delta.
 func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDelta int) {
-	n := len(line)
-	var inlineCommentsBuf [4][2]int
-	inlineComments := inlineCommentsBuf[:0]
+	sc := st.scanLineInfo(line)
+	return int(sc.opened), int(sc.delta), int(sc.parenDelta)
+}
 
-	var i, segStart int
+// scanLineInfo advances st across a pre-split line (without '\n') using an
+// 8-byte unrolled character-class fast path and captures compact matcher-gating
+// signals in lineScan.
+func (st *braceScanState) scanLineInfo(line string) lineScan {
+	n := len(line)
+	st.resetInlineComments()
+
+	var i, segStart, firstNonWS int
+	var flags, seenBits uint8
 	if st.inBlockComment || st.inBacktick {
 		var done bool
 		i, segStart, done = st.resumeLineStart(line)
 		if done {
-			return 0, 0, 0
+			return lineScan{}
+		}
+	} else {
+		flags = lineFlagAtCode
+		for i < n && asciiCharFlags[line[i]]&asciiFlagSpace != 0 {
+			i++
+		}
+		firstNonWS = i
+		if i >= n {
+			return lineScan{firstNonWS: int32(firstNonWS), flags: flags}
+		}
+		cf := asciiCharFlags[line[i]]
+		if cf&asciiFlagIdentStart != 0 {
+			flags |= lineFlagStartsIdent
+			if cf&asciiFlagKeywordStart != 0 {
+				flags |= lineFlagStartsKeyword
+			}
 		}
 	}
 
+	var opened, delta, parenDelta int32
 	for i < n {
-		c := line[i]
-		if braceCharClass[c] != braceCharSpecial {
+		if m := braceCharClass[line[i]]; m&braceCharLineStop == 0 {
+			seenBits |= m
 			i++
-			for i < n && braceCharClass[line[i]] != braceCharSpecial {
+			for i+8 <= n {
+				chunk := line[i : i+8]
+				m0 := braceCharClass[chunk[0]] | braceCharClass[chunk[1]] |
+					braceCharClass[chunk[2]] | braceCharClass[chunk[3]]
+				if m0&braceCharLineStop != 0 {
+					break
+				}
+				seenBits |= m0
+				m1 := braceCharClass[chunk[4]] | braceCharClass[chunk[5]] |
+					braceCharClass[chunk[6]] | braceCharClass[chunk[7]]
+				if m1&braceCharLineStop != 0 {
+					i += 4
+					break
+				}
+				seenBits |= m1
+				i += 8
+			}
+			for i < n {
+				m := braceCharClass[line[i]]
+				if m&braceCharLineStop != 0 {
+					break
+				}
+				seenBits |= m
 				i++
 			}
-			continue
+			if i >= n {
+				break
+			}
 		}
 
+		c := line[i]
 		switch c {
 		case '/':
 			if i+1 < n && line[i+1] == '/' {
-				return opened, delta, parenDelta
+				return lineScan{
+					firstNonWS: int32(firstNonWS),
+					opened:     opened,
+					delta:      delta,
+					parenDelta: parenDelta,
+					flags:      flags | (seenBits & braceCharPassMask),
+				}
 			}
-			nextI, nextSeg, commentEnd, stop := st.scanSlashToken(line, i, segStart, inlineComments)
+			nextI, nextSeg, commentEnd, stop := st.scanSlashToken(line, i, segStart, st.inlineComments())
 			if stop {
-				return opened, delta, parenDelta
+				return lineScan{
+					firstNonWS: int32(firstNonWS),
+					opened:     opened,
+					delta:      delta,
+					parenDelta: parenDelta,
+					flags:      flags | (seenBits & braceCharPassMask),
+				}
 			}
 			if commentEnd > 0 {
-				inlineComments = append(inlineComments, [2]int{i, commentEnd})
+				st.addInlineComment(i, commentEnd)
 			}
 			i, segStart = nextI, nextSeg
 		case '\'', '"':
@@ -348,6 +463,7 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 				segStart = i - 1
 			}
 		case '(':
+			flags |= lineFlagHasLParen
 			parenDelta++
 			i++
 		case ')':
@@ -368,18 +484,374 @@ func (st *braceScanState) scanLine(line string) (opened int, delta int, parenDel
 			} else {
 				var d int
 				i, segStart, d = st.scanCloseBrace(line, i, segStart)
-				delta += d
+				delta += int32(d)
 			}
 		}
 	}
-	return opened, delta, parenDelta
+	return lineScan{
+		firstNonWS: int32(firstNonWS),
+		opened:     opened,
+		delta:      delta,
+		parenDelta: parenDelta,
+		flags:      flags | (seenBits & braceCharPassMask),
+	}
 }
 
+func scanJSRegexLiteralBytes(data []byte, i int) (nextI int, closed bool, hitNL bool) {
+	n := len(data)
+	inClass := false
+	for i < n {
+		rc := data[i]
+		if rc == '\n' {
+			return i, false, true
+		}
+		if rc == '\\' {
+			if i+1 < n && data[i+1] == '\n' {
+				return i + 1, false, true
+			}
+			i += 2
+			continue
+		}
+		if inClass {
+			if rc == ']' {
+				inClass = false
+			}
+			i++
+			continue
+		}
+		if rc == '[' {
+			inClass = true
+			i++
+			continue
+		}
+		if rc == '/' {
+			return i + 1, true, false
+		}
+		i++
+	}
+	return n, false, false
+}
+
+func scanQuotedLiteralBytes(data []byte, i int, quote byte) (nextI int, closed bool, hitNL bool) {
+	n := len(data)
+	for i < n {
+		sc := data[i]
+		if sc == '\n' {
+			return i, false, true
+		}
+		if sc == '\\' {
+			if i+1 < n && data[i+1] == '\n' {
+				return i + 1, false, true
+			}
+			i += 2
+			continue
+		}
+		if sc == quote {
+			return i + 1, true, false
+		}
+		i++
+	}
+	return n, false, false
+}
+
+func (st *braceScanState) scanBacktickBytes(data []byte, i int) (nextI int, term byte, hitNL bool) {
+	n := len(data)
+	if st.isGo {
+		// Go raw strings have no escapes and no interpolations.
+		for i < n {
+			c := data[i]
+			if c == '\n' {
+				return i, 0, true
+			}
+			if c == '`' {
+				st.inBacktick = false
+				return i + 1, '`', false
+			}
+			i++
+		}
+		return n, 0, false
+	}
+	for i < n {
+		c := data[i]
+		if c == '\n' {
+			return i, 0, true
+		}
+		if c == '\\' {
+			if i+1 < n && data[i+1] == '\n' {
+				return i + 1, 0, true
+			}
+			i += 2
+			continue
+		}
+		if c == '`' {
+			st.inBacktick = false
+			return i + 1, '`', false
+		}
+		if st.isJS && c == '$' && i+1 < n && data[i+1] == '{' {
+			// Enter JS template interpolation expression; braces inside are real code.
+			st.inBacktick = false
+			st.pushTplExpr()
+			return i + 2, '{', false
+		}
+		i++
+	}
+	return n, 0, false
+}
+
+func (st *braceScanState) scanSlashTokenBytes(data []byte, lineStart, i, segStart int) (nextI, nextSegStart, commentEnd int, stop bool) {
+	n := len(data)
+	if i+1 < n {
+		next := data[i+1]
+		if next == '/' {
+			if nl := bytes.IndexByte(data[i+2:], '\n'); nl >= 0 {
+				return i + 2 + nl, segStart, -1, true
+			}
+			return n, segStart, -1, true
+		}
+		if next == '*' {
+			rem := data[i+2:]
+			nl := bytes.IndexByte(rem, '\n')
+			tail := rem
+			if nl >= 0 {
+				tail = rem[:nl]
+			}
+			idx := bytes.Index(tail, blockCommentEndBytes)
+			if idx < 0 {
+				st.inBlockComment = true
+				if nl >= 0 {
+					return i + 2 + nl, segStart, -1, true
+				}
+				return n, segStart, -1, true
+			}
+			end := i + 2 + idx + 2
+			if st.isJS {
+				return end, segStart, end, false
+			}
+			return end, segStart, -1, false
+		}
+	}
+	// JS regex literal heuristic
+	if st.isJS && canLeadRegexBefore(bytesToReadOnlyString(data[lineStart:i]), segStart-lineStart, i-lineStart, st.inlineComments()) {
+		var closed, hitNL bool
+		nextI, closed, hitNL = scanJSRegexLiteralBytes(data, i+1)
+		if closed {
+			segStart = nextI - 1
+			return nextI, segStart, -1, false
+		}
+		if hitNL || nextI >= n {
+			return nextI, segStart, -1, true
+		}
+		return nextI, segStart, -1, false
+	}
+	return i + 1, segStart, -1, false
+}
+
+func (st *braceScanState) scanCloseBraceBytes(data []byte, i, segStart int) (nextI, nextSegStart, delta int, hitNL bool) {
+	if !st.hasTplExpr() {
+		return i + 1, segStart, -1, false
+	}
+	if st.decTplExpr() {
+		st.inBacktick = true
+		nextI, _, hitNL = st.scanBacktickBytes(data, i+1)
+		if !st.inBacktick {
+			segStart = nextI - 1
+		}
+		return nextI, segStart, 0, hitNL
+	}
+	return i + 1, segStart, 0, false
+}
+
+// scanLineBytes fuses newline detection and lexical scanning over raw file bytes
+// starting at start, returning the line end offset (pointing to '\n' or len(data))
+// and the scanned lineScan metadata.
+func (st *braceScanState) scanLineBytes(data []byte, start int) (int, lineScan) {
+	n := len(data)
+	if st.inlineCommentsLen != 0 {
+		st.resetInlineComments()
+	}
+
+	var i, segStart, firstNonWS int
+	var flags uint8
+	if st.inBlockComment {
+		nl := bytes.IndexByte(data[start:], '\n')
+		lineEnd := n
+		if nl >= 0 {
+			lineEnd = start + nl
+		}
+		idx := bytes.Index(data[start:lineEnd], blockCommentEndBytes)
+		if idx < 0 {
+			return lineEnd, lineScan{}
+		}
+		st.inBlockComment = false
+		i = start + idx + 2
+		segStart = i
+	} else if st.inBacktick {
+		nextI, _, hitNL := st.scanBacktickBytes(data, start)
+		if hitNL || nextI >= n {
+			return nextI, lineScan{}
+		}
+		i = nextI
+		segStart = nextI - 1
+	} else {
+		flags = lineFlagAtCode
+		i = start
+		for i < n && braceCharClass[data[i]] == braceCharSpace {
+			i++
+		}
+		firstNonWS = i - start
+		if i >= n || data[i] == '\n' {
+			return i, lineScan{firstNonWS: int32(firstNonWS), flags: flags}
+		}
+		cf := asciiCharFlags[data[i]]
+		if cf&asciiFlagIdentStart != 0 {
+			flags |= lineFlagStartsIdent
+			if cf&asciiFlagKeywordStart != 0 {
+				flags |= lineFlagStartsKeyword
+			}
+		}
+		segStart = start
+	}
+	return st.scanLineBytesContinue(data, start, i, segStart, firstNonWS, 0, 0, 0, flags, 0)
+}
+
+func (st *braceScanState) scanLineBytesContinue(
+	data []byte,
+	start, i, segStart, firstNonWS int,
+	opened, delta, parenDelta int32,
+	flags, seenBits uint8,
+) (int, lineScan) {
+	n := len(data)
+	for i < n {
+		if m := braceCharClass[data[i]]; m&braceCharByteStop == 0 {
+			seenBits |= m
+			i++
+			for i+8 <= n {
+				chunk := data[i : i+8]
+				m0 := braceCharClass[chunk[0]] | braceCharClass[chunk[1]] |
+					braceCharClass[chunk[2]] | braceCharClass[chunk[3]]
+				if m0&braceCharByteStop != 0 {
+					break
+				}
+				seenBits |= m0
+				m1 := braceCharClass[chunk[4]] | braceCharClass[chunk[5]] |
+					braceCharClass[chunk[6]] | braceCharClass[chunk[7]]
+				if m1&braceCharByteStop != 0 {
+					i += 4
+					break
+				}
+				seenBits |= m1
+				i += 8
+			}
+			for i < n {
+				m := braceCharClass[data[i]]
+				if m&braceCharByteStop != 0 {
+					break
+				}
+				seenBits |= m
+				i++
+			}
+			if i >= n {
+				break
+			}
+		}
+
+		c := data[i]
+		if c == '\n' {
+			break
+		}
+		switch c {
+		case '(':
+			flags |= lineFlagHasLParen
+			parenDelta++
+			i++
+		case ')':
+			parenDelta--
+			i++
+		case '{':
+			if st.tplExprLen > 0 {
+				st.incTplExpr()
+			} else {
+				opened++
+				delta++
+			}
+			i++
+		case '}':
+			if st.tplExprLen == 0 {
+				delta--
+				i++
+			} else {
+				var d int
+				var hitNL bool
+				i, segStart, d, hitNL = st.scanCloseBraceBytes(data, i, segStart)
+				delta += int32(d)
+				if hitNL {
+					goto done
+				}
+			}
+		case '/':
+			if i+1 < n && data[i+1] == '/' {
+				if nl := bytes.IndexByte(data[i+2:], '\n'); nl >= 0 {
+					i = i + 2 + nl
+				} else {
+					i = n
+				}
+				goto done
+			}
+			nextI, nextSeg, commentEnd, stop := st.scanSlashTokenBytes(data, start, i, segStart)
+			if stop {
+				i = nextI
+				goto done
+			}
+			if commentEnd > 0 {
+				st.addInlineComment(i-start, commentEnd-start)
+			}
+			i, segStart = nextI, nextSeg
+		case '\'', '"':
+			var closed, hitNL bool
+			i, closed, hitNL = scanQuotedLiteralBytes(data, i+1, c)
+			if closed {
+				segStart = i - 1
+			} else if hitNL {
+				goto done
+			}
+		case '`':
+			st.inBacktick = true
+			var hitNL bool
+			i, _, hitNL = st.scanBacktickBytes(data, i+1)
+			if !st.inBacktick {
+				segStart = i - 1
+			} else if hitNL {
+				goto done
+			}
+		}
+	}
+done:
+	return i, lineScan{
+		firstNonWS: int32(firstNonWS),
+		opened:     opened,
+		delta:      delta,
+		parenDelta: parenDelta,
+		flags:      flags | (seenBits & braceCharPassMask),
+	}
+}
+
+const (
+	lineFlagAtCode        uint8 = 1 << 0
+	lineFlagStartsIdent   uint8 = 1 << 1
+	lineFlagHasLParen     uint8 = 1 << 2
+	lineFlagStartsKeyword uint8 = 1 << 3
+	lineFlagHasColon      uint8 = braceCharHasColon // 1 << 4
+	lineFlagHasEq         uint8 = braceCharHasEq    // 1 << 5
+	lineFlagHasGT         uint8 = braceCharHasGT    // 1 << 6
+	lineFlagCanMethod     uint8 = 1 << 7
+)
+
 type lineScan struct {
-	atCode     bool
-	opened     int
-	delta      int
-	parenDelta int
+	firstNonWS int32
+	opened     int32
+	delta      int32
+	parenDelta int32
+	flags      uint8
 }
 
 type lineScanEntry struct {
@@ -424,30 +896,33 @@ func (r *lineScanRing) initBytes(data []byte, isGo, isJS bool) {
 	r.scanned = 0
 }
 
-// nextRawLine advances the underlying line source by one line and returns a
-// read-only string view and ok=true, or ("", false) after all lines have been
-// consumed. In byte mode, line boundaries match strings.Split(string(data), "\n").
-func (r *lineScanRing) nextRawLine() (string, bool) {
+// scanNext advances the underlying line source by one line and returns a
+// read-only string view, its lineScan metadata, and ok=true, or zero values
+// after all lines have been consumed. In byte mode, line boundaries match
+// strings.Split(string(data), "\n") in a single fused scan pass.
+func (r *lineScanRing) scanNext() (string, lineScan, bool) {
 	if r.lines != nil {
 		if r.scanned >= len(r.lines) {
 			r.eof = true
-			return "", false
+			return "", lineScan{}, false
 		}
-		return r.lines[r.scanned], true
+		line := r.lines[r.scanned]
+		sc := r.st.scanLineInfo(line)
+		return line, sc, true
 	}
 	if r.eof {
-		return "", false
+		return "", lineScan{}, false
 	}
-	nl := bytes.IndexByte(r.data[r.pos:], '\n')
-	if nl < 0 {
-		line := bytesToReadOnlyString(r.data[r.pos:])
+	start := r.pos
+	lineEnd, sc := r.st.scanLineBytes(r.data, start)
+	line := bytesToReadOnlyString(r.data[start:lineEnd])
+	if lineEnd < len(r.data) {
+		r.pos = lineEnd + 1
+	} else {
 		r.pos = len(r.data)
 		r.eof = true
-		return line, true
 	}
-	line := bytesToReadOnlyString(r.data[r.pos : r.pos+nl])
-	r.pos += nl + 1
-	return line, true
+	return line, sc, true
 }
 
 // entryAt returns the scan and read-only line view for lookahead line idx,
@@ -455,19 +930,12 @@ func (r *lineScanRing) nextRawLine() (string, bool) {
 // without rescanning. Returns (zero, false) when idx is past EOF.
 func (r *lineScanRing) entryAt(idx int) (lineScanEntry, bool) {
 	for r.scanned <= idx {
-		line, ok := r.nextRawLine()
+		line, sc, ok := r.scanNext()
 		if !ok {
 			return lineScanEntry{}, false
 		}
-		atCode := r.st.atCodeLevel()
-		opened, delta, pDelta := r.st.scanLine(line)
 		r.ring[r.scanned&15] = lineScanEntry{
-			scan: lineScan{
-				atCode:     atCode,
-				opened:     opened,
-				delta:      delta,
-				parenDelta: pDelta,
-			},
+			scan: sc,
 			line: line,
 		}
 		r.scanned++
@@ -502,7 +970,7 @@ func looksLikeMultilineMethod(ring *lineScanRing, startIdx int, startLine string
 			sc = ent.scan
 			line = ent.line
 		}
-		parenDepth += sc.parenDelta
+		parenDepth += int(sc.parenDelta)
 		if parenDepth <= 0 {
 			if sc.opened > 0 {
 				return true

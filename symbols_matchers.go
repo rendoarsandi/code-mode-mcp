@@ -3,15 +3,17 @@ package main
 import "strings"
 
 const (
-	asciiFlagSpace      uint8 = 1 << 0
-	asciiFlagIdentStart uint8 = 1 << 1
-	asciiFlagIdentPart  uint8 = 1 << 2
-	asciiFlagWordStart  uint8 = 1 << 3
-	asciiFlagWordPart   uint8 = 1 << 4
+	asciiFlagSpace        uint8 = 1 << 0
+	asciiFlagIdentStart   uint8 = 1 << 1
+	asciiFlagIdentPart    uint8 = 1 << 2
+	asciiFlagWordStart    uint8 = 1 << 3
+	asciiFlagWordPart     uint8 = 1 << 4
+	asciiFlagKeywordStart uint8 = 1 << 5
 
-	asciiFlagsWord   = asciiFlagIdentStart | asciiFlagIdentPart | asciiFlagWordStart | asciiFlagWordPart
-	asciiFlagsDigit  = asciiFlagIdentPart | asciiFlagWordPart
-	asciiFlagsDollar = asciiFlagIdentStart | asciiFlagIdentPart
+	asciiFlagsWord    = asciiFlagIdentStart | asciiFlagIdentPart | asciiFlagWordStart | asciiFlagWordPart
+	asciiFlagsKwWord  = asciiFlagsWord | asciiFlagKeywordStart
+	asciiFlagsDigit   = asciiFlagIdentPart | asciiFlagWordPart
+	asciiFlagsDollar  = asciiFlagIdentStart | asciiFlagIdentPart
 )
 
 var asciiCharFlags = [256]uint8{
@@ -25,11 +27,11 @@ var asciiCharFlags = [256]uint8{
 	'P': asciiFlagsWord, 'Q': asciiFlagsWord, 'R': asciiFlagsWord, 'S': asciiFlagsWord, 'T': asciiFlagsWord,
 	'U': asciiFlagsWord, 'V': asciiFlagsWord, 'W': asciiFlagsWord, 'X': asciiFlagsWord, 'Y': asciiFlagsWord,
 	'Z': asciiFlagsWord,
-	'a': asciiFlagsWord, 'b': asciiFlagsWord, 'c': asciiFlagsWord, 'd': asciiFlagsWord, 'e': asciiFlagsWord,
-	'f': asciiFlagsWord, 'g': asciiFlagsWord, 'h': asciiFlagsWord, 'i': asciiFlagsWord, 'j': asciiFlagsWord,
-	'k': asciiFlagsWord, 'l': asciiFlagsWord, 'm': asciiFlagsWord, 'n': asciiFlagsWord, 'o': asciiFlagsWord,
-	'p': asciiFlagsWord, 'q': asciiFlagsWord, 'r': asciiFlagsWord, 's': asciiFlagsWord, 't': asciiFlagsWord,
-	'u': asciiFlagsWord, 'v': asciiFlagsWord, 'w': asciiFlagsWord, 'x': asciiFlagsWord, 'y': asciiFlagsWord,
+	'a': asciiFlagsKwWord, 'b': asciiFlagsWord, 'c': asciiFlagsKwWord, 'd': asciiFlagsKwWord, 'e': asciiFlagsKwWord,
+	'f': asciiFlagsKwWord, 'g': asciiFlagsWord, 'h': asciiFlagsWord, 'i': asciiFlagsKwWord, 'j': asciiFlagsWord,
+	'k': asciiFlagsWord, 'l': asciiFlagsKwWord, 'm': asciiFlagsWord, 'n': asciiFlagsWord, 'o': asciiFlagsWord,
+	'p': asciiFlagsKwWord, 'q': asciiFlagsWord, 'r': asciiFlagsWord, 's': asciiFlagsWord, 't': asciiFlagsKwWord,
+	'u': asciiFlagsKwWord, 'v': asciiFlagsKwWord, 'w': asciiFlagsWord, 'x': asciiFlagsWord, 'y': asciiFlagsWord,
 	'z': asciiFlagsWord,
 }
 
@@ -148,12 +150,14 @@ func matchArrowOrFnRHS(s string) bool {
 	if len(s) == 0 {
 		return false
 	}
-	if s[0] == '(' || hasWordPrefix(s, "function") {
+	c := s[0]
+	if c == '(' || (c == 'f' && hasWordPrefix(s, "function")) {
 		return true
 	}
-	if isIdentStart(s[0]) {
+	if isIdentStart(c) {
 		_, rest, _ := parseJSIdent(s)
-		return strings.HasPrefix(skipSpaces(rest), "=>")
+		rest = skipSpaces(rest)
+		return len(rest) >= 2 && rest[0] == '=' && rest[1] == '>'
 	}
 	return false
 }
@@ -184,7 +188,7 @@ func parseVarDeclAssign(s string) (name, rhs string, ok bool) {
 }
 
 func matchVarFnRHS(rhs string) bool {
-	if strings.HasPrefix(rhs, "async") && matchArrowOrFnRHS(skipSpaces(rhs[len("async"):])) {
+	if len(rhs) >= len("async") && rhs[0] == 'a' && rhs[:5] == "async" && matchArrowOrFnRHS(skipSpaces(rhs[5:])) {
 		return true
 	}
 	return matchArrowOrFnRHS(rhs)
@@ -309,8 +313,10 @@ func parseMethodPrefix(tok, rest string) (name, afterLParen string, ok bool) {
 		}
 		tok, rest, _ = parseJSIdent(afterWS)
 	}
-	if rest, ok = skipBracketed(rest, '<', '>'); !ok {
-		return "", "", false
+	if len(rest) > 0 && rest[0] == '<' {
+		if rest, ok = skipBracketed(rest, '<', '>'); !ok {
+			return "", "", false
+		}
 	}
 	rest = skipSpaces(rest)
 	if len(rest) == 0 || rest[0] != '(' {
@@ -505,6 +511,10 @@ func matchAsyncSymbolLine(rest string, isJS, isGo, isRS bool) (name, kind string
 }
 
 func matchKeywordSymbolLine(tok, rest string, isJS, isGo, isRS bool) (name, kind string, handled, ok bool) {
+	return matchKeywordSymbolLineScanned(tok, rest, ^uint8(0), isJS, isGo, isRS)
+}
+
+func matchKeywordSymbolLineScanned(tok, rest string, flags uint8, isJS, isGo, isRS bool) (name, kind string, handled, ok bool) {
 	switch tok {
 	case "async":
 		return matchAsyncSymbolLine(rest, isJS, isGo, isRS)
@@ -524,10 +534,18 @@ func matchKeywordSymbolLine(tok, rest string, isJS, isGo, isRS bool) (name, kind
 		}
 		return "", "", true, false
 	case "const", "let", "var":
-		if !isGo && !isRS {
-			if p, ok := skipRequiredSpaces(rest); ok {
-				if n, matched := parseVarFnDeclAfterKeyword(p); matched {
-					return acceptSymbolName(n, "function")
+		if !isGo && !isRS && flags&lineFlagHasEq != 0 {
+			if flags&(lineFlagHasLParen|lineFlagHasGT) != 0 {
+				if p, ok := skipRequiredSpaces(rest); ok {
+					if n, matched := parseVarFnDeclAfterKeyword(p); matched {
+						return acceptSymbolName(n, "function")
+					}
+				}
+			} else if strings.IndexByte(rest, 'f') >= 0 {
+				if p, ok := skipRequiredSpaces(rest); ok {
+					if n, rhs, matched := parseVarDeclAssign(p); matched && len(rhs) > 0 && (rhs[0] == 'f' || rhs[0] == 'a') && matchVarFnRHS(rhs) {
+						return acceptSymbolName(n, "function")
+					}
 				}
 			}
 		}
@@ -610,6 +628,58 @@ func matchMethodFallbackLine(tok, rest string) (name, kind string, isMultiline, 
 		return prefixName, "method", true, true
 	}
 	return "", "", false, false
+}
+
+func matchMethodFallbackLineScanned(tok, rest string, flags uint8) (name, kind string, isMultiline, ok bool) {
+	canMethod := flags&lineFlagCanMethod != 0
+	hasColon := flags&lineFlagHasColon != 0
+	if !canMethod && !hasColon {
+		return "", "", false, false
+	}
+	nextByte := firstNonWSByte(rest)
+	var prefixName string
+	var prefixOK, hasRParen bool
+	if canMethod && (isMethodModifier(tok) || nextByte == '(' || nextByte == '<') {
+		var afterLP string
+		if prefixName, afterLP, prefixOK = parseMethodPrefix(tok, rest); prefixOK {
+			var isMethod bool
+			if hasRParen, isMethod = matchMethodDeclAfterLParen(afterLP); isMethod {
+				n, kd, _, ok := acceptSymbolName(prefixName, "method")
+				return n, kd, false, ok
+			}
+		}
+	}
+	if hasColon && nextByte == ':' && parseObjectMethodDecl(rest) {
+		n, kd, _, ok := acceptSymbolName(tok, "method")
+		return n, kd, false, ok
+	}
+	if prefixOK && !hasRParen && !isIgnoredControlKeyword(prefixName) {
+		return prefixName, "method", true, true
+	}
+	return "", "", false, false
+}
+
+// matchSymbolLineScanned parses a pre-trimmed line whose first byte is already
+// known to satisfy isIdentStart, gating keyword and method fallbacks with
+// lexical signals captured during scanning.
+func matchSymbolLineScanned(trimmed string, flags uint8, isJS, isGo, isRS bool) (name, kind string, isMultiline, ok bool) {
+	i := 1
+	for i < len(trimmed) && asciiCharFlags[trimmed[i]]&asciiFlagIdentPart != 0 {
+		i++
+	}
+	tok, rest := trimmed[:i], trimmed[i:]
+	if isIgnoredControlKeyword(tok) && tok != "func" && tok != "function" {
+		return "", "", false, false
+	}
+	if flags&lineFlagStartsKeyword != 0 {
+		if n, kd, handled, matched := matchKeywordSymbolLineScanned(tok, rest, flags, isJS, isGo, isRS); handled {
+			return n, kd, false, matched
+		}
+	}
+	if flags&(lineFlagCanMethod|lineFlagHasColon) == 0 {
+		return "", "", false, false
+	}
+	return matchMethodFallbackLineScanned(tok, rest, flags)
 }
 
 // matchSymbolLine parses line with zero-allocation byte parsers, preserving the
