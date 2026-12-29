@@ -26,6 +26,39 @@ var (
 	biShlProg = goja.MustCompile("<bi-shl>", "(function(a, b) { return a << b; })", false)
 	biShrProg = goja.MustCompile("<bi-shr>", "(function(a, b) { return a >> b; })", false)
 
+	// biFastHelperProg wraps each Go evalBinary fallback in a JS function that
+	// executes primitive number (and string for '+') operations natively inside
+	// Goja without crossing the JS->Go->JS boundary, while routing BigInt,
+	// object, function, and mixed-type operands to Go bit-length guards.
+	biFastHelperProg = goja.MustCompile("<bi-fast-helpers>", `(function(aFn, sFn, mFn, pFn, lFn, rFn, reg) {
+		reg(
+			function(a, b) {
+				if ((typeof a === "number" && typeof b === "number") || (typeof a === "string" && typeof b === "string")) return a + b;
+				return aFn(a, b);
+			},
+			function(a, b) {
+				if (typeof a === "number" && typeof b === "number") return a - b;
+				return sFn(a, b);
+			},
+			function(a, b) {
+				if (typeof a === "number" && typeof b === "number") return a * b;
+				return mFn(a, b);
+			},
+			function(a, b) {
+				if (typeof a === "number" && typeof b === "number") return a ** b;
+				return pFn(a, b);
+			},
+			function(a, b) {
+				if (typeof a === "number" && typeof b === "number") return a << b;
+				return lFn(a, b);
+			},
+			function(a, b) {
+				if (typeof a === "number" && typeof b === "number") return a >> b;
+				return rFn(a, b);
+			}
+		);
+	})`, false)
+
 	biGetAsyncFnCtorProg = goja.MustCompile("<bi-async-fn>", "(async function(){}).constructor", false)
 	biGetGenFnCtorProg   = goja.MustCompile("<bi-gen-fn>", "(function*(){}).constructor", false)
 )
@@ -499,6 +532,11 @@ func (ops *bigIntRuntimeOps) rewriteSource(src string, isInsideDirectEval bool) 
 	if err != nil {
 		return src
 	}
+	if ops.budget != nil && !ops.budget.bigIntTainted {
+		if _, explicitBigInt := scanASTHardeningDetail(astProg); explicitBigInt {
+			ops.budget.bigIntTainted = true
+		}
+	}
 	rewritten, rwErr := rewriteBigIntAST(src, astProg, ops.helperName, ops.maxBits, isInsideDirectEval)
 	if rwErr != nil {
 		throwBigIntSyntaxError(ops.vm, rwErr.Error())
@@ -554,6 +592,9 @@ func (ops *bigIntRuntimeOps) wrapBigIntGlobal() {
 
 	if ops.origAsIntN != nil {
 		defineHardenedProp(origObj, "asIntN", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if ops.budget != nil {
+				ops.budget.bigIntTainted = true
+			}
 			if len(call.Arguments) < 2 {
 				panic(vm.NewTypeError("Cannot convert undefined to a BigInt"))
 			}
@@ -587,6 +628,9 @@ func (ops *bigIntRuntimeOps) wrapBigIntGlobal() {
 
 	if ops.origAsUintN != nil {
 		defineHardenedProp(origObj, "asUintN", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if ops.budget != nil {
+				ops.budget.bigIntTainted = true
+			}
 			if len(call.Arguments) < 2 {
 				panic(vm.NewTypeError("Cannot convert undefined to a BigInt"))
 			}
@@ -674,6 +718,9 @@ func (ops *bigIntRuntimeOps) wrapBigIntGlobal() {
 			return target.GetSymbol(property)
 		},
 		Apply: func(target *goja.Object, thisArg goja.Value, argumentsList []goja.Value) goja.Value {
+			if ops.budget != nil {
+				ops.budget.bigIntTainted = true
+			}
 			if len(argumentsList) == 0 {
 				return vm.ToValue(bigIntZero)
 			}
@@ -825,24 +872,51 @@ func (ops *bigIntRuntimeOps) installHelperAndGlobalGuards() {
 	}
 
 	helperObj := vm.NewObject()
-	defineHardenedProp(helperObj, "a", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+	aFallback := vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		return ops.evalBinary(biOpAdd, call.Argument(0), call.Argument(1), ops.checkedAdd)
-	}))
-	defineHardenedProp(helperObj, "s", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+	})
+	sFallback := vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		return ops.evalBinary(biOpSub, call.Argument(0), call.Argument(1), ops.checkedSub)
-	}))
-	defineHardenedProp(helperObj, "m", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+	})
+	mFallback := vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		return ops.evalBinary(biOpMul, call.Argument(0), call.Argument(1), ops.checkedMul)
-	}))
-	defineHardenedProp(helperObj, "p", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+	})
+	pFallback := vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		return ops.evalBinary(biOpExp, call.Argument(0), call.Argument(1), ops.checkedExp)
-	}))
-	defineHardenedProp(helperObj, "l", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+	})
+	lFallback := vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		return ops.evalBinary(biOpShl, call.Argument(0), call.Argument(1), ops.checkedShl)
-	}))
-	defineHardenedProp(helperObj, "r", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+	})
+	rFallback := vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		return ops.evalBinary(biOpShr, call.Argument(0), call.Argument(1), ops.checkedShr)
-	}))
+	})
+
+	fastBound := false
+	if factoryVal, err := vm.RunProgram(biFastHelperProg); err == nil {
+		if factoryFn, ok := goja.AssertFunction(factoryVal); ok {
+			regFn := vm.ToValue(func(call goja.FunctionCall) goja.Value {
+				if len(call.Arguments) == 6 {
+					defineHardenedProp(helperObj, "a", call.Arguments[0])
+					defineHardenedProp(helperObj, "s", call.Arguments[1])
+					defineHardenedProp(helperObj, "m", call.Arguments[2])
+					defineHardenedProp(helperObj, "p", call.Arguments[3])
+					defineHardenedProp(helperObj, "l", call.Arguments[4])
+					defineHardenedProp(helperObj, "r", call.Arguments[5])
+					fastBound = true
+				}
+				return goja.Undefined()
+			})
+			_, _ = factoryFn(goja.Undefined(), aFallback, sFallback, mFallback, pFallback, lFallback, rFallback, regFn)
+		}
+	}
+	if !fastBound {
+		defineHardenedProp(helperObj, "a", aFallback)
+		defineHardenedProp(helperObj, "s", sFallback)
+		defineHardenedProp(helperObj, "m", mFallback)
+		defineHardenedProp(helperObj, "p", pFallback)
+		defineHardenedProp(helperObj, "l", lFallback)
+		defineHardenedProp(helperObj, "r", rFallback)
+	}
 	defineHardenedProp(helperObj, "k", vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		v := call.Argument(0)
 		if _, isSym := v.(*goja.Symbol); isSym {
