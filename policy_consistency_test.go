@@ -541,3 +541,43 @@ func TestPolicyStagingAndAPIContractConsistency(t *testing.T) {
 		t.Errorf("apiReference Flags & Guardrails must state diffMode default stat and dryRun: compact: %s", guardrailsLine)
 	}
 }
+
+func TestPolicyNativeFallbackConsistency(t *testing.T) {
+	docs := map[string]string{
+		"README.md":                 readPolicyFile(t, "README.md"),
+		"AGENTS.md":                 readPolicyFile(t, "AGENTS.md"),
+		"skills/code-mode/SKILL.md": readPolicyFile(t, "skills/code-mode/SKILL.md"),
+	}
+
+	for name, content := range docs {
+		lower := strings.ToLower(content)
+
+		for _, banned := range []string{"all text-file reading", "all text-file edits"} {
+			if strings.Contains(lower, banned) {
+				t.Errorf("%s contains unconditional %q wording; scope Code Mode defaults to match native fallback rules", name, banned)
+			}
+		}
+
+		var allowsNativeReadOver8KB bool
+		var allowsNativeQuickEdit bool
+		for idx, line := range strings.Split(content, "\n") {
+			ll := strings.ToLower(line)
+			if strings.Contains(ll, "read_file") && strings.Contains(ll, "full") && strings.Contains(ll, ">8kb") {
+				allowsNativeReadOver8KB = true
+			}
+			if strings.Contains(ll, "edit_file") && strings.Contains(ll, "write_file") && strings.Contains(ll, "quick single-file edits") {
+				allowsNativeQuickEdit = true
+			}
+			if (strings.Contains(ll, "edit_file") || strings.Contains(ll, "write_file")) && strings.Contains(ll, "only if") {
+				t.Errorf("%s:%d restricts native edit_file/write_file with 'only if': %s", name, idx+1, strings.TrimSpace(line))
+			}
+		}
+
+		if !allowsNativeReadOver8KB {
+			t.Errorf("%s must permit native read_file for full >8KB files", name)
+		}
+		if !allowsNativeQuickEdit {
+			t.Errorf("%s must permit native edit_file/write_file for quick single-file edits", name)
+		}
+	}
+}
