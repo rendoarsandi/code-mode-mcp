@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -378,6 +379,11 @@ func applyFSEditSpec(curBytes []byte, rel string, idx int, sp fsEditSpec, isMult
 }
 
 func applyFSEditSpecBounded(curBytes []byte, rel string, idx int, sp fsEditSpec, isMulti bool, fnName string, maxBytes int64) ([]byte, int, bool, *fsEditFailure) {
+	out, occ, _, applied, fail := applyFSEditSpecBoundedWithSpans(curBytes, rel, idx, sp, isMulti, fnName, maxBytes)
+	return out, occ, applied, fail
+}
+
+func applyFSEditSpecBoundedWithSpans(curBytes []byte, rel string, idx int, sp fsEditSpec, isMulti bool, fnName string, maxBytes int64) ([]byte, int, [][2]int, bool, *fsEditFailure) {
 	spans := findLiteralMatchesBytes(curBytes, []byte(sp.target), sp.opts.wholeWord)
 	count := len(spans)
 	if sp.opts.expectCount > 0 && count != sp.opts.expectCount {
@@ -387,7 +393,7 @@ func applyFSEditSpecBounded(curBytes []byte, rel string, idx int, sp fsEditSpec,
 		} else if count > 1 {
 			hint = matchLineNumbersHint(curBytes, spans)
 		}
-		return curBytes, 0, false, &fsEditFailure{
+		return curBytes, 0, nil, false, &fsEditFailure{
 			soft: sp.opts.soft,
 			occ:  count,
 			msg:  fmt.Sprintf("%starget %q expected %d occurrences in %s, found %d%s", fsEditErrorPrefix(fnName, isMulti, idx), previewFSEditTarget(sp.target), sp.opts.expectCount, rel, count, hint),
@@ -395,49 +401,52 @@ func applyFSEditSpecBounded(curBytes []byte, rel string, idx int, sp fsEditSpec,
 	}
 	if count == 0 {
 		if sp.opts.optional {
-			return curBytes, 0, false, nil
+			return curBytes, 0, nil, false, nil
 		}
 		hint := findClosestLineHint(string(curBytes), sp.target)
-		return curBytes, 0, false, &fsEditFailure{
+		return curBytes, 0, nil, false, &fsEditFailure{
 			soft: sp.opts.soft,
 			occ:  0,
 			msg:  fmt.Sprintf("%starget %q not found in %s%s (pass { optional: true } to ignore)", fsEditErrorPrefix(fnName, isMulti, idx), previewFSEditTarget(sp.target), rel, hint),
 		}
 	}
 	if sp.opts.maxReplacements > 0 && count > sp.opts.maxReplacements {
-		return curBytes, 0, false, &fsEditFailure{
+		return curBytes, 0, nil, false, &fsEditFailure{
 			soft: sp.opts.soft,
 			occ:  count,
 			msg:  fmt.Sprintf("%starget %q matched %d times in %s%s, exceeds maxReplacements=%d", fsEditErrorPrefix(fnName, isMulti, idx), previewFSEditTarget(sp.target), count, rel, matchLineNumbersHint(curBytes, spans), sp.opts.maxReplacements),
 		}
 	}
 	if count > 1 && !sp.opts.replaceAll && sp.opts.expectCount == 0 {
-		return curBytes, 0, false, &fsEditFailure{
+		return curBytes, 0, nil, false, &fsEditFailure{
 			soft: sp.opts.soft,
 			occ:  count,
 			msg:  fmt.Sprintf("%starget %q matched %d times in %s%s (use fs.replaceAll(...), pass { replaceAll: true }, add surrounding context, or use fs.editLines)", fsEditErrorPrefix(fnName, isMulti, idx), previewFSEditTarget(sp.target), count, rel, matchLineNumbersHint(curBytes, spans)),
 		}
 	}
 	var (
-		out []byte
-		err error
-		occ int
+		out       []byte
+		err       error
+		occ       int
+		usedSpans [][2]int
 	)
 	if sp.opts.replaceAll || sp.opts.expectCount > 0 {
-		out, err = applySpanReplacementsBytes(curBytes, spans, []byte(sp.replacement), maxBytes)
+		usedSpans = spans
+		out, err = applySpanReplacementsBytes(curBytes, usedSpans, []byte(sp.replacement), maxBytes)
 		occ = count
 	} else {
-		out, err = applySpanReplacementsBytes(curBytes, spans[:1], []byte(sp.replacement), maxBytes)
+		usedSpans = spans[:1]
+		out, err = applySpanReplacementsBytes(curBytes, usedSpans, []byte(sp.replacement), maxBytes)
 		occ = 1
 	}
 	if err != nil {
-		return curBytes, 0, false, &fsEditFailure{
+		return curBytes, 0, nil, false, &fsEditFailure{
 			soft: false,
 			msg:  err.Error(),
 			err:  err,
 		}
 	}
-	return out, occ, true, nil
+	return out, occ, usedSpans, true, nil
 }
 
 func isIdentRune(r rune) bool {
@@ -1022,6 +1031,79 @@ func findLineRangeBounds(data []byte, startLine, endLine int) (startOff, startEn
 	}
 }
 
+type appliedLineRange struct {
+	origStart int
+	origEnd   int
+	delta     int
+	editIdx   int
+}
+
+// mapCurrentLineToOrig maps a 1-based line number in pre-edit staged data back
+// to its 1-based [origStart, origEnd] interval in original-file coordinates.
+// ranges must be sorted by origStart and non-overlapping.
+func mapCurrentLineToOrig(ranges []appliedLineRange, curLine int) (int, int) {
+	cumDelta := 0
+	for _, r := range ranges {
+		curStart := r.origStart + cumDelta
+		curEnd := r.origEnd + cumDelta + r.delta
+		if curLine < curStart {
+			orig := curLine - cumDelta
+			return orig, orig
+		}
+		if curEnd >= curStart && curLine <= curEnd {
+			return r.origStart, r.origEnd
+		}
+		cumDelta += r.delta
+	}
+	orig := curLine - cumDelta
+	return orig, orig
+}
+
+// mergeAppliedLineRanges sorts ranges by origStart and merges overlapping entries
+// by extending origEnd, summing delta values, and retaining the earliest editIdx.
+func mergeAppliedLineRanges(ranges []appliedLineRange) []appliedLineRange {
+	if len(ranges) <= 1 {
+		return ranges
+	}
+	slices.SortFunc(ranges, func(a, b appliedLineRange) int {
+		if a.origStart != b.origStart {
+			if a.origStart < b.origStart {
+				return -1
+			}
+			return 1
+		}
+		if a.origEnd != b.origEnd {
+			if a.origEnd < b.origEnd {
+				return -1
+			}
+			return 1
+		}
+		if a.editIdx < b.editIdx {
+			return -1
+		}
+		if a.editIdx > b.editIdx {
+			return 1
+		}
+		return 0
+	})
+	merged := ranges[:1]
+	for _, r := range ranges[1:] {
+		last := &merged[len(merged)-1]
+		if r.origStart <= last.origEnd {
+			if r.origEnd > last.origEnd {
+				last.origEnd = r.origEnd
+			}
+			last.delta += r.delta
+			if r.editIdx < last.editIdx {
+				last.editIdx = r.editIdx
+			}
+			continue
+		}
+		merged = append(merged, r)
+	}
+	return merged
+}
+
 func stageRequestEdits(sb *sandbox, req ExecRequest, cfg execConfig, start time.Time) *ExecResult {
 	if len(req.Edits) == 0 {
 		return nil
@@ -1042,12 +1124,6 @@ func stageRequestEdits(sb *sandbox, req ExecRequest, cfg execConfig, start time.
 		return &res
 	}
 
-	type appliedLineRange struct {
-		origStart int
-		origEnd   int
-		delta     int
-		editIdx   int
-	}
 	var appliedRanges map[string][]appliedLineRange
 
 	for i, ed := range req.Edits {
@@ -1158,12 +1234,12 @@ func stageRequestEdits(sb *sandbox, req ExecRequest, cfg execConfig, start time.
 				appliedRanges = make(map[string][]appliedLineRange)
 			}
 			delta := bytes.Count(newBytes, []byte{'\n'}) - bytes.Count(data, []byte{'\n'})
-			appliedRanges[abs] = append(appliedRanges[abs], appliedLineRange{
+			appliedRanges[abs] = mergeAppliedLineRanges(append(appliedRanges[abs], appliedLineRange{
 				origStart: ed.StartLine,
 				origEnd:   ed.EndLine,
 				delta:     delta,
 				editIdx:   i,
-			})
+			}))
 			sb.ledger.recordStep(fmt.Sprintf("edits[%d](%q)", i, rel))
 			continue
 		}
@@ -1180,7 +1256,7 @@ func stageRequestEdits(sb *sandbox, req ExecRequest, cfg execConfig, start time.
 				maxReplacements: ed.MaxReplacements,
 			},
 		}
-		newBytes, _, applied, editFail := applyFSEditSpecBounded(data, rel, i, spec, true, "edits", sb.ledger.remainingWriteBytes())
+		newBytes, _, replacedSpans, applied, editFail := applyFSEditSpecBoundedWithSpans(data, rel, i, spec, true, "edits", sb.ledger.remainingWriteBytes())
 		if editFail != nil {
 			if editFail.err != nil {
 				return fail(i, editFail.err.Error())
@@ -1197,8 +1273,38 @@ func stageRequestEdits(sb *sandbox, req ExecRequest, cfg execConfig, start time.
 		if err := sb.stageWriteResolved(abs, rel, newBytes, data, !wasStaged); err != nil {
 			return fail(i, err.Error())
 		}
-		if appliedRanges != nil {
-			delete(appliedRanges, abs)
+		spanDelta := strings.Count(ed.Replacement, "\n") - strings.Count(ed.Target, "\n")
+		if spanDelta != 0 && len(replacedSpans) > 0 {
+			if appliedRanges == nil {
+				appliedRanges = make(map[string][]appliedLineRange)
+			}
+			preRanges := appliedRanges[abs]
+			additions := make([]appliedLineRange, 0, len(replacedSpans))
+			prevByte := 0
+			prevLine := 1
+			repEndsWithNL := strings.HasSuffix(ed.Replacement, "\n")
+			for _, sp := range replacedSpans {
+				s, e := sp[0], sp[1]
+				prevLine += bytes.Count(data[prevByte:s], []byte{'\n'})
+				curStartLine := prevLine
+				endByte := e
+				if e > s && data[e-1] == '\n' && (repEndsWithNL || (ed.Replacement == "" && (s == 0 || data[s-1] == '\n'))) {
+					endByte = e - 1
+				}
+				prevLine += bytes.Count(data[s:endByte], []byte{'\n'})
+				curEndLine := prevLine
+				prevByte = endByte
+
+				origStart, _ := mapCurrentLineToOrig(preRanges, curStartLine)
+				_, origEnd := mapCurrentLineToOrig(preRanges, curEndLine)
+				additions = append(additions, appliedLineRange{
+					origStart: origStart,
+					origEnd:   origEnd,
+					delta:     spanDelta,
+					editIdx:   i,
+				})
+			}
+			appliedRanges[abs] = mergeAppliedLineRanges(append(preRanges, additions...))
 		}
 		sb.ledger.recordStep(fmt.Sprintf("edits[%d](%q)", i, rel))
 	}

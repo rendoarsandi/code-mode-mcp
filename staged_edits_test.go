@@ -393,3 +393,245 @@ func TestCodeExecDeclarativeMultiLineRangeSameFileAdjustsLineShifts(t *testing.T
 		t.Fatalf("expected rollback to preserve file contents")
 	}
 }
+
+func TestCodeExecDeclarativeInterleavedTargetAndLineRangeEdits(t *testing.T) {
+	t.Run("zero-delta target edit preserves prior line shifts", func(t *testing.T) {
+		ws := t.TempDir()
+		orig := "LINE1\nLINE2\nLINE3\nLINE4\nLINE5\nLINE6\n"
+		if err := os.WriteFile(filepath.Join(ws, "doc.txt"), []byte(orig), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var edits []StagedEdit
+		raw := `[
+			{"path":"doc.txt","startLine":1,"endLine":1,"expectStart":"LINE1","replacement":"LINE1a\nLINE1b\nLINE1c"},
+			{"path":"doc.txt","target":"LINE4","replacement":"LINE4_RENAMED"},
+			{"path":"doc.txt","startLine":5,"endLine":5,"expectStart":"LINE5","replacement":"LINE5_UPDATED"}
+		]`
+		if err := json.Unmarshal([]byte(raw), &edits); err != nil {
+			t.Fatal(err)
+		}
+		res := runCodeExec(ExecRequest{Cwd: ws, Edits: edits})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		got, err := os.ReadFile(filepath.Join(ws, "doc.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "LINE1a\nLINE1b\nLINE1c\nLINE2\nLINE3\nLINE4_RENAMED\nLINE5_UPDATED\nLINE6\n"
+		if string(got) != want {
+			t.Fatalf("got:\n%q\nwant:\n%q", string(got), want)
+		}
+	})
+
+	t.Run("multi-line target edit single match adjusts subsequent line ranges", func(t *testing.T) {
+		ws := t.TempDir()
+		orig := "L1\nL2\nL3\nL4\nL5\nL6\nL7\n"
+		if err := os.WriteFile(filepath.Join(ws, "doc.txt"), []byte(orig), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var edits []StagedEdit
+		raw := `[
+			{"path":"doc.txt","startLine":1,"endLine":2,"expectStart":"L1","expectEnd":"L2","replacement":"L1_2"},
+			{"path":"doc.txt","target":"L4","replacement":"L4a\nL4b\nL4c"},
+			{"path":"doc.txt","startLine":6,"endLine":6,"expectStart":"L6","replacement":"L6_EDITED"}
+		]`
+		if err := json.Unmarshal([]byte(raw), &edits); err != nil {
+			t.Fatal(err)
+		}
+		res := runCodeExec(ExecRequest{Cwd: ws, Edits: edits})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		got, err := os.ReadFile(filepath.Join(ws, "doc.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "L1_2\nL3\nL4a\nL4b\nL4c\nL5\nL6_EDITED\nL7\n"
+		if string(got) != want {
+			t.Fatalf("got:\n%q\nwant:\n%q", string(got), want)
+		}
+	})
+
+	t.Run("replaceAll multi-line target with same-line matches merges deltas", func(t *testing.T) {
+		ws := t.TempDir()
+		orig := "L1 tok mid tok\nL2\nL3 tok\nL4\nL5\n"
+		if err := os.WriteFile(filepath.Join(ws, "doc.txt"), []byte(orig), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var edits []StagedEdit
+		raw := `[
+			{"path":"doc.txt","target":"tok","replacement":"A\nB","replaceAll":true},
+			{"path":"doc.txt","startLine":2,"endLine":2,"expectStart":"L2","replacement":"L2_OK"},
+			{"path":"doc.txt","startLine":4,"endLine":4,"expectStart":"L4","replacement":"L4_OK"}
+		]`
+		if err := json.Unmarshal([]byte(raw), &edits); err != nil {
+			t.Fatal(err)
+		}
+		res := runCodeExec(ExecRequest{Cwd: ws, Edits: edits})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		got, err := os.ReadFile(filepath.Join(ws, "doc.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "L1 A\nB mid A\nB\nL2_OK\nL3 A\nB\nL4_OK\nL5\n"
+		if string(got) != want {
+			t.Fatalf("got:\n%q\nwant:\n%q", string(got), want)
+		}
+	})
+
+	t.Run("trailing-newline target replacement does not falsely overlap next line", func(t *testing.T) {
+		ws := t.TempDir()
+		orig := "L1\nL2\nL3\nL4\n"
+		if err := os.WriteFile(filepath.Join(ws, "expand.txt"), []byte(orig), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "delete.txt"), []byte(orig), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "merge.txt"), []byte(orig), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Expanding L2\n -> L2a\nL2b\n leaves L3 untouched.
+		var expandEdits []StagedEdit
+		if err := json.Unmarshal([]byte(`[
+			{"path":"expand.txt","target":"L2\n","replacement":"L2a\nL2b\n"},
+			{"path":"expand.txt","startLine":3,"endLine":3,"expectStart":"L3","replacement":"L3_OK"}
+		]`), &expandEdits); err != nil {
+			t.Fatal(err)
+		}
+		if res := runCodeExec(ExecRequest{Cwd: ws, Edits: expandEdits}); res.Error != "" {
+			t.Fatalf("expand trailing newline failed: %s", res.Error)
+		}
+		if got, _ := os.ReadFile(filepath.Join(ws, "expand.txt")); string(got) != "L1\nL2a\nL2b\nL3_OK\nL4\n" {
+			t.Fatalf("expand got %q", string(got))
+		}
+
+		// Deleting full line L2\n -> "" leaves L3 untouched.
+		var deleteEdits []StagedEdit
+		if err := json.Unmarshal([]byte(`[
+			{"path":"delete.txt","target":"L2\n","replacement":""},
+			{"path":"delete.txt","startLine":3,"endLine":3,"expectStart":"L3","replacement":"L3_OK"}
+		]`), &deleteEdits); err != nil {
+			t.Fatal(err)
+		}
+		if res := runCodeExec(ExecRequest{Cwd: ws, Edits: deleteEdits}); res.Error != "" {
+			t.Fatalf("delete trailing newline failed: %s", res.Error)
+		}
+		if got, _ := os.ReadFile(filepath.Join(ws, "delete.txt")); string(got) != "L1\nL3_OK\nL4\n" {
+			t.Fatalf("delete got %q", string(got))
+		}
+
+		// Replacing L2\n with non-newline-terminated text merges L2 and L3, so L3 must overlap.
+		var mergeEdits []StagedEdit
+		if err := json.Unmarshal([]byte(`[
+			{"path":"merge.txt","target":"L2\n","replacement":"L2_"},
+			{"path":"merge.txt","startLine":3,"endLine":3,"replacement":"L3_BAD"}
+		]`), &mergeEdits); err != nil {
+			t.Fatal(err)
+		}
+		mergeRes := runCodeExec(ExecRequest{Cwd: ws, Edits: mergeEdits})
+		if !strings.Contains(mergeRes.Error, "overlaps earlier edits[0]") || !mergeRes.RolledBack {
+			t.Fatalf("expected overlap rollback for merged line, got %+v", mergeRes)
+		}
+		if got, _ := os.ReadFile(filepath.Join(ws, "merge.txt")); string(got) != orig {
+			t.Fatalf("expected merge.txt rollback, got %q", string(got))
+		}
+	})
+
+	t.Run("target edit inside earlier line range accumulates delta", func(t *testing.T) {
+		ws := t.TempDir()
+		orig := "L1\nL2\nL3\nL4\nL5\n"
+		if err := os.WriteFile(filepath.Join(ws, "doc.txt"), []byte(orig), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var edits []StagedEdit
+		raw := `[
+			{"path":"doc.txt","startLine":2,"endLine":3,"expectStart":"L2","expectEnd":"L3","replacement":"A\nTARGET\nC"},
+			{"path":"doc.txt","target":"TARGET","replacement":"B1\nB2"},
+			{"path":"doc.txt","startLine":5,"endLine":5,"expectStart":"L5","replacement":"L5_OK"}
+		]`
+		if err := json.Unmarshal([]byte(raw), &edits); err != nil {
+			t.Fatal(err)
+		}
+		res := runCodeExec(ExecRequest{Cwd: ws, Edits: edits})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		got, _ := os.ReadFile(filepath.Join(ws, "doc.txt"))
+		want := "L1\nA\nB1\nB2\nC\nL4\nL5_OK\n"
+		if string(got) != want {
+			t.Fatalf("got:\n%q\nwant:\n%q", string(got), want)
+		}
+	})
+
+	t.Run("target edit after deleted zero-length line range maps accurately", func(t *testing.T) {
+		ws := t.TempDir()
+		orig := "L1\nL2\nL3\nL4\nL5\nL6\n"
+		if err := os.WriteFile(filepath.Join(ws, "doc.txt"), []byte(orig), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var edits []StagedEdit
+		raw := `[
+			{"path":"doc.txt","startLine":2,"endLine":3,"expectStart":"L2","expectEnd":"L3","replacement":""},
+			{"path":"doc.txt","target":"L4","replacement":"L4a\nL4b"},
+			{"path":"doc.txt","startLine":6,"endLine":6,"expectStart":"L6","replacement":"L6_OK"}
+		]`
+		if err := json.Unmarshal([]byte(raw), &edits); err != nil {
+			t.Fatal(err)
+		}
+		res := runCodeExec(ExecRequest{Cwd: ws, Edits: edits})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		got, _ := os.ReadFile(filepath.Join(ws, "doc.txt"))
+		want := "L1\nL4a\nL4b\nL5\nL6_OK\n"
+		if string(got) != want {
+			t.Fatalf("got:\n%q\nwant:\n%q", string(got), want)
+		}
+	})
+
+	t.Run("overlap rejection with atomic rollback after interleaved target edit", func(t *testing.T) {
+		ws := t.TempDir()
+		orig := "L1\nL2\nL3\nL4\nL5\n"
+		if err := os.WriteFile(filepath.Join(ws, "doc.txt"), []byte(orig), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Zero-delta target edit must not clear earlier range overlap guard.
+		var badEdits1 []StagedEdit
+		if err := json.Unmarshal([]byte(`[
+			{"path":"doc.txt","startLine":1,"endLine":3,"replacement":"X1\nX2\nX3\nX4"},
+			{"path":"doc.txt","target":"L5","replacement":"L5_RENAMED"},
+			{"path":"doc.txt","startLine":3,"endLine":4,"replacement":"Y"}
+		]`), &badEdits1); err != nil {
+			t.Fatal(err)
+		}
+		res1 := runCodeExec(ExecRequest{Cwd: ws, Edits: badEdits1})
+		if !strings.Contains(res1.Error, "overlaps earlier edits[0]") || !res1.RolledBack {
+			t.Fatalf("expected overlap rollback after zero-delta target edit, got %+v", res1)
+		}
+		if got, _ := os.ReadFile(filepath.Join(ws, "doc.txt")); string(got) != orig {
+			t.Fatalf("expected rollback to preserve doc.txt, got %q", string(got))
+		}
+
+		// Multi-line target edit creates an overlap guard on its original line.
+		var badEdits2 []StagedEdit
+		if err := json.Unmarshal([]byte(`[
+			{"path":"doc.txt","target":"L3","replacement":"L3a\nL3b"},
+			{"path":"doc.txt","startLine":3,"endLine":3,"replacement":"Y"}
+		]`), &badEdits2); err != nil {
+			t.Fatal(err)
+		}
+		res2 := runCodeExec(ExecRequest{Cwd: ws, Edits: badEdits2})
+		if !strings.Contains(res2.Error, "overlaps earlier edits[0]") || !res2.RolledBack {
+			t.Fatalf("expected overlap rollback after multi-line target edit, got %+v", res2)
+		}
+		if got, _ := os.ReadFile(filepath.Join(ws, "doc.txt")); string(got) != orig {
+			t.Fatalf("expected rollback to preserve doc.txt, got %q", string(got))
+		}
+	})
+}
