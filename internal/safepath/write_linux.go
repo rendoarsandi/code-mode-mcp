@@ -164,6 +164,19 @@ func (r *Root) Close() error {
 	return syscall.Close(fd)
 }
 
+// SupportsAtomicSingleWalk reports whether this Root can open regular files in
+// a single atomic kernel path walk enforcing RESOLVE_BENEATH and
+// RESOLVE_NO_SYMLINKS via openat2(2).
+func (r *Root) SupportsAtomicSingleWalk() bool {
+	if r == nil || openat2Disabled.Load() {
+		return false
+	}
+	r.mu.RLock()
+	ok := r.fd >= 0
+	r.mu.RUnlock()
+	return ok
+}
+
 // WriteRegularFile writes data to targetAbs relative to the pinned Root.
 // On Linux 5.6+, it first attempts a single openat2 call with
 // RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS and

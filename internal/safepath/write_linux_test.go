@@ -1658,4 +1658,39 @@ func TestOpenat2ZeroAllocAndEdgeCases(t *testing.T) {
 	})
 }
 
+func TestRootSupportsAtomicSingleWalk(t *testing.T) {
+	var nilRoot *Root
+	if nilRoot.SupportsAtomicSingleWalk() {
+		t.Fatalf("nil Root must not report SupportsAtomicSingleWalk")
+	}
+
+	dir := t.TempDir()
+	root, err := OpenRoot(dir)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	prevDisabled := openat2Disabled.Load()
+	defer openat2Disabled.Store(prevDisabled)
+
+	openat2Disabled.Store(false)
+	if !root.SupportsAtomicSingleWalk() {
+		t.Fatalf("open Root with openat2 enabled must report SupportsAtomicSingleWalk=true")
+	}
+
+	openat2Disabled.Store(true)
+	if root.SupportsAtomicSingleWalk() {
+		t.Fatalf("open Root with openat2Disabled=true must report SupportsAtomicSingleWalk=false")
+	}
+
+	openat2Disabled.Store(false)
+	if err := root.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if root.SupportsAtomicSingleWalk() {
+		t.Fatalf("closed Root must report SupportsAtomicSingleWalk=false")
+	}
+}
+
 

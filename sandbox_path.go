@@ -324,6 +324,75 @@ func (e *StagedEdit) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func (s *sandbox) canUseOpenFirst() bool {
+	return s.pinnedRoot != nil && s.pinnedRoot.SupportsAtomicSingleWalk() && s.resolveHook == nil && s.realRoot != ""
+}
+
+// resolveLexicalPath cleans rel against s.realRoot without issuing any
+// filesystem syscalls and fails closed on workspace root escapes. Callers
+// using this helper must open the resulting path through an atomic single-walk
+// pinned root (openat2 with RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS) and fall back
+// to resolvePath on symlink/boundary errors.
+func (s *sandbox) resolveLexicalPath(rel string) (string, string, error) {
+	if rel == "" {
+		rel = "."
+	}
+	realRoot := s.realRoot
+	if realRoot == "" {
+		return "", "", fmt.Errorf("failed to resolve workspace root %q: canonical root unavailable", s.root)
+	}
+	realRootClean := safepath.IsCleanAbsPath(realRoot)
+	if !realRootClean {
+		realRoot = filepath.Clean(realRoot)
+		realRootClean = safepath.IsCleanAbsPath(realRoot)
+		if filepath.Separator == '/' && !realRootClean {
+			return "", "", fmt.Errorf("path %q escapes workspace root %q", rel, s.root)
+		}
+	}
+
+	if rel == "." {
+		return realRoot, ".", nil
+	}
+	if realRootClean && safepath.IsCleanRelPath(rel) {
+		if realRoot == "/" {
+			return "/" + rel, rel, nil
+		}
+		return realRoot + "/" + rel, rel, nil
+	}
+
+	cleanRoot := s.root
+	if !safepath.IsCleanAbsPath(cleanRoot) {
+		cleanRoot = filepath.Clean(s.root)
+	}
+	var target string
+	if filepath.IsAbs(rel) {
+		if safepath.IsCleanAbsPath(rel) {
+			target = rel
+		} else {
+			target = filepath.Clean(rel)
+		}
+	} else {
+		target = filepath.Join(cleanRoot, rel)
+	}
+	relOut, ok := safepath.RelWithinRoot(realRoot, target)
+	if !ok {
+		if cleanRoot == realRoot {
+			return "", "", fmt.Errorf("path %q escapes workspace root %q", rel, s.root)
+		}
+		relFromRoot, okRoot := safepath.RelWithinRoot(cleanRoot, target)
+		if !okRoot {
+			return "", "", fmt.Errorf("path %q escapes workspace root %q", rel, s.root)
+		}
+		relOut = relFromRoot
+		if relFromRoot == "." {
+			target = realRoot
+		} else {
+			target = filepath.Join(realRoot, relFromRoot)
+		}
+	}
+	return target, filepath.ToSlash(relOut), nil
+}
+
 func (s *sandbox) resolvePath(rel string) (string, string, error) {
 	if s.resolveHook != nil {
 		s.resolveHook()
