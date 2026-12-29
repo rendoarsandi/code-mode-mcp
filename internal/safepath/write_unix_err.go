@@ -9,10 +9,15 @@ import (
 	"syscall"
 )
 
+func isUnixSymlinkErrno(err error) bool {
+	return errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.EMLINK)
+}
+
 // mapUnixWriteOpenError maps Unix open/openat errno values for special files,
 // directories, and symlinks to consistent write error messages. It returns
-// (mappedErr, true) when err matches ENXIO, EISDIR, or ELOOP, or (nil, false)
-// otherwise so callers can apply their platform-appropriate fallback wrapping.
+// (mappedErr, true) when err matches ENXIO, EISDIR, ELOOP, or EMLINK, or
+// (nil, false) otherwise so callers can apply their platform-appropriate
+// fallback wrapping.
 func mapUnixWriteOpenError(path string, err error) (error, bool) {
 	if errors.Is(err, syscall.ENXIO) {
 		return fmt.Errorf("write %s: not a regular file: %w", path, err), true
@@ -20,14 +25,14 @@ func mapUnixWriteOpenError(path string, err error) (error, bool) {
 	if errors.Is(err, syscall.EISDIR) {
 		return fmt.Errorf("write %s: is a directory: %w", path, err), true
 	}
-	if errors.Is(err, syscall.ELOOP) {
+	if isUnixSymlinkErrno(err) {
 		return fmt.Errorf("write %s: refusing to follow symlink: %w", path, err), true
 	}
 	return nil, false
 }
 
 func formatReadOpenError(path string, err error) error {
-	if errors.Is(err, syscall.ELOOP) {
+	if isUnixSymlinkErrno(err) {
 		return fmt.Errorf("read %s: refusing to follow symlink: %w", path, err)
 	}
 	var pathErr *os.PathError
@@ -38,8 +43,28 @@ func formatReadOpenError(path string, err error) error {
 }
 
 func formatDirOpenError(path string, err error) error {
-	if errors.Is(err, syscall.ELOOP) {
-		return fmt.Errorf("open dir %s: refusing to follow symlink: %w", path, err)
+	if isUnixSymlinkErrno(err) {
+		return &dirOpenError{
+			path: path,
+			kind: ErrDirSymlink,
+			err:  err,
+		}
+	}
+	if errors.Is(err, syscall.ENOTDIR) {
+		// On Darwin/BSD (and Linux openat without openat2), O_DIRECTORY|O_NOFOLLOW
+		// on a leaf symlink can return ENOTDIR.
+		if fi, lerr := os.Lstat(path); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return &dirOpenError{
+				path: path,
+				kind: ErrDirSymlink,
+				err:  err,
+			}
+		}
+		return &dirOpenError{
+			path: path,
+			kind: ErrNotDirectory,
+			err:  err,
+		}
 	}
 	var pathErr *os.PathError
 	if errors.As(err, &pathErr) {

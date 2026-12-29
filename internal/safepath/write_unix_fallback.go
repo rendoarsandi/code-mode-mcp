@@ -40,11 +40,7 @@ func removeFileLeaf(cleanTarget string) error {
 }
 
 func openDirReadOnlyFallback(cleanTarget string) (*os.File, error) {
-	f, err := os.OpenFile(cleanTarget, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return nil, formatDirOpenError(cleanTarget, err)
-	}
-	return f, nil
+	return OpenDirNoFollow(cleanTarget)
 }
 
 // OpenDirRaw verifies containment and non-symlink directories, then opens
@@ -59,10 +55,5 @@ func (r *Root) OpenDirRaw(targetAbs string) (int, error) {
 	if err != nil {
 		return -1, err
 	}
-	const dirFlags = syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
-	fd, openErr := openWithEINTR(cleanTarget, dirFlags, 0)
-	if openErr != nil {
-		return -1, formatDirOpenError(cleanTarget, openErr)
-	}
-	return fd, nil
+	return OpenDirNoFollowRaw(cleanTarget)
 }

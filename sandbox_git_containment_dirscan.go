@@ -44,49 +44,23 @@ func (e *gitContainmentDirOpenError) Unwrap() error {
 }
 
 func isGitContainmentDirSymlinkError(err error) bool {
+	if safepath.IsDirSymlinkError(err) {
+		return true
+	}
 	var oe *gitContainmentDirOpenError
 	return errors.As(err, &oe) && oe.kind == gitContainmentDirOpenSymlink
 }
 
 func isGitContainmentDirNotDirError(err error) bool {
+	if safepath.IsNotDirectoryError(err) {
+		return true
+	}
 	var oe *gitContainmentDirOpenError
 	return errors.As(err, &oe) && oe.kind == gitContainmentDirOpenNotDir
 }
 
 func openGitContainmentDirNoFollowLstat(dirPath string) (*os.File, error) {
-	info, err := os.Lstat(dirPath)
-	if err != nil {
-		return nil, err
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, &gitContainmentDirOpenError{
-			kind: gitContainmentDirOpenSymlink,
-			path: dirPath,
-		}
-	}
-	if !info.IsDir() {
-		return nil, &gitContainmentDirOpenError{
-			kind: gitContainmentDirOpenNotDir,
-			path: dirPath,
-		}
-	}
-	f, err := os.Open(dirPath)
-	if err != nil {
-		return nil, err
-	}
-	statInfo, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	if !statInfo.IsDir() {
-		_ = f.Close()
-		return nil, &gitContainmentDirOpenError{
-			kind: gitContainmentDirOpenNotDir,
-			path: dirPath,
-		}
-	}
-	return f, nil
+	return safepath.OpenDirNoFollowLstat(dirPath)
 }
 
 func walkOpenDirEntriesUnsorted(ctx context.Context, f *os.File, dirPath, label string, state *gitContainmentWalkState, maxEntries int, fn func(fs.DirEntry) error) error {
