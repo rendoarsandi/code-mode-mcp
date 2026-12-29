@@ -126,7 +126,7 @@ func formatSyntaxErrorSnippet(code string, line, col int) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-func formatGojaSyntaxErrorForSession(code string, err error, lineOffset int, readOnly, allowShell, persistent bool) string {
+func formatGojaSyntaxErrorForSession(code string, err error, lineOffset int, ctx jsModeHintContext) string {
 	errText := err.Error()
 	if line, col, ok := extractSyntaxErrorLocation(err, errText); ok {
 		userLine := max(line-lineOffset, 1)
@@ -138,7 +138,7 @@ func formatGojaSyntaxErrorForSession(code string, err error, lineOffset int, rea
 			errText += "\n" + snip
 		}
 	}
-	errText = appendJSModeHint(code, errText, readOnly, allowShell, persistent)
+	errText = appendJSModeHint(code, errText, ctx)
 	return errText
 }
 

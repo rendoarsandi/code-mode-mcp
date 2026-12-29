@@ -128,25 +128,38 @@ func codeReferencesMember(code, obj, member string) bool {
 	return false
 }
 
-func appendJSModeHint(code, errText string, readOnly, allowShell, persistent bool) string {
-	if persistent && strings.Contains(errText, "has already been declared") {
+type jsModeHintContext struct {
+	readOnly   bool
+	allowShell bool
+	dryRun     bool
+	persistent bool
+	netEnabled bool
+}
+
+func appendJSModeHint(code, errText string, ctx jsModeHintContext) string {
+	if ctx.persistent && strings.Contains(errText, "has already been declared") {
 		errText += "\n[hint: persistent session keeps top-level let/const bindings across turns; use var for reusable names or pass resetSession: true]"
-	}
-	if strings.Contains(errText, "SyntaxError") {
+	} else if strings.Contains(errText, "SyntaxError") {
 		if asyncAwaitSyntaxRe.MatchString(code) || promiseComboRe.MatchString(code) {
-			if readOnly {
+			if ctx.readOnly {
 				errText += "\n[hint: Goja runs synchronous ES6 (async/await inside async functions & Promise.all settle synchronously; no top-level await or timers). Wrap in (async function(){ ... })(), or use parallel fs.readMany(paths) / fs.grepMany(patterns, globOrDir).]"
 			} else {
 				errText += "\n[hint: Goja runs synchronous ES6 (async/await inside async functions & Promise.all settle synchronously; no top-level await or timers). Wrap in (async function(){ ... })(), or use parallel fs.readMany(paths), fs.grepMany(patterns, globOrDir), sh.parallel(cmds), or sh.checkAll(cmds).]"
 			}
-		} else if readOnly {
+		} else if ctx.readOnly {
 			errText += "\n[hint: Goja runs synchronous ES6 — avoid top-level await, import/export, and check backtick/template escaping]"
 		} else {
 			errText += "\n[hint: Goja runs synchronous ES6 — avoid top-level await/import/export and JS template literals for Go/backtick text; pass raw text via files: [{path,content}] or vars + fs.write]"
 		}
 	}
 	if strings.Contains(errText, "TypeError") {
-		if readOnly {
+		if !ctx.netEnabled {
+			if m := readPropOfUndefTypeErrRe.FindStringSubmatch(errText); len(m) == 2 && m[1] == "fetch" && codeReferencesMember(code, "net", "fetch") {
+				errText += "\n[hint: net.fetch is disabled; start server with -allow-fetch and -fetch-allow-hosts (or CODE_MODE_ALLOW_FETCH=1 and CODE_MODE_FETCH_ALLOW_HOSTS)]"
+				return errText
+			}
+		}
+		if ctx.readOnly {
 			if m := missingMemberTypeErrRe.FindStringSubmatch(errText); len(m) == 2 && fsWriteOnlyMethods[m[1]] && codeReferencesMember(code, "fs", m[1]) {
 				errText += fmt.Sprintf("\n[hint: fs.%s is unavailable in read-only code_read; use code_exec for file edits/writes]", m[1])
 			} else if m := readPropOfUndefTypeErrRe.FindStringSubmatch(errText); len(m) == 2 {
@@ -156,7 +169,11 @@ func appendJSModeHint(code, errText string, readOnly, allowShell, persistent boo
 			} else if strings.Contains(errText, "TypeError: Value is not an object: undefined") && dollarInvokeRe.MatchString(code) {
 				errText += "\n[hint: code_read omits sh and $ (read-only); use code_exec with allowShell: true for shell commands]"
 			}
-		} else if !allowShell {
+		} else if ctx.dryRun {
+			if strings.Contains(errText, "TypeError: Value is not an object: undefined") && dollarInvokeRe.MatchString(code) {
+				errText += "\n[hint: $ is disabled in dry-run mode (dryRun: true); pass dryRun: false with allowShell: true to run shell commands]"
+			}
+		} else if !ctx.allowShell {
 			if strings.Contains(errText, "TypeError: Value is not an object: undefined") && dollarInvokeRe.MatchString(code) {
 				errText += "\n[hint: $ is unavailable when allowShell is false; pass allowShell: true to code_exec]"
 			}

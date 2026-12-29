@@ -478,6 +478,160 @@ func TestReadOnlyAndShellDisabledErrorHints(t *testing.T) {
 		}
 	})
 
+	t.Run("code_exec_dryRun_dollar_hints_dryRun_not_allowShell", func(t *testing.T) {
+		allowShellTrue := true
+		for _, code := range []string{"$`echo hi`", `$("echo hi")`} {
+			res := runCodeExec(ExecRequest{
+				Cwd:        ws,
+				ReadOnly:   false,
+				DryRun:     true,
+				AllowShell: &allowShellTrue,
+				Code:       code,
+			})
+			if res.Error == "" {
+				t.Fatalf("%s: expected error, got nil (result=%#v)", code, res.Result)
+			}
+			if !strings.Contains(res.Error, "TypeError: Value is not an object: undefined") {
+				t.Errorf("%s: expected undefined call TypeError, got %q", code, res.Error)
+			}
+			if !strings.Contains(res.Error, "[hint:") || !strings.Contains(res.Error, "dryRun: true") {
+				t.Errorf("%s: expected dry-run hint, got %q", code, res.Error)
+			}
+			if strings.Contains(res.Error, "allowShell is false") {
+				t.Errorf("%s: unexpected contradictory allowShell-is-false hint in dry-run mode: %q", code, res.Error)
+			}
+		}
+
+		// code_read with dryRun=true must keep emitting the read-only code_exec hint.
+		resRO := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: true,
+			DryRun:   true,
+			Code:     "$`echo hi`",
+		})
+		if !strings.Contains(resRO.Error, "[hint:") || !strings.Contains(resRO.Error, "code_read") || !strings.Contains(resRO.Error, "code_exec") {
+			t.Errorf("code_read with dryRun=true: expected read-only code_exec hint, got %q", resRO.Error)
+		}
+
+		// Unrelated undefined calls in dryRun=true must not receive a hint.
+		for _, code := range []string{`let u; u()`, `const obj = {}; obj.$()`} {
+			res := runCodeExec(ExecRequest{
+				Cwd:        ws,
+				ReadOnly:   false,
+				DryRun:     true,
+				AllowShell: &allowShellTrue,
+				Code:       code,
+			})
+			if res.Error == "" || !strings.Contains(res.Error, "TypeError") {
+				t.Fatalf("%s: expected TypeError, got %q", code, res.Error)
+			}
+			if strings.Contains(res.Error, "[hint:") {
+				t.Errorf("%s: unexpected hint on unrelated TypeError in dryRun=true: %q", code, res.Error)
+			}
+		}
+	})
+
+	t.Run("disabled_net_fetch_hints_allow_fetch_without_false_positives", func(t *testing.T) {
+		prev := getGlobalNetPolicy()
+		setGlobalNetPolicy(nil)
+		defer setGlobalNetPolicy(prev)
+
+		for _, readOnly := range []bool{true, false} {
+			for _, code := range []string{
+				`net.fetch("https://example.com")`,
+				`net["fetch"]("https://example.com")`,
+			} {
+				res := runCodeExec(ExecRequest{
+					Cwd:      ws,
+					ReadOnly: readOnly,
+					Code:     code,
+				})
+				if res.Error == "" {
+					t.Fatalf("readOnly=%v %s: expected error, got nil", readOnly, code)
+				}
+				if !strings.Contains(res.Error, "TypeError: Cannot read property 'fetch' of undefined") {
+					t.Errorf("readOnly=%v %s: expected undefined property TypeError, got %q", readOnly, code, res.Error)
+				}
+				if !strings.Contains(res.Error, "[hint:") || !strings.Contains(res.Error, "-allow-fetch") {
+					t.Errorf("readOnly=%v %s: expected -allow-fetch hint, got %q", readOnly, code, res.Error)
+				}
+			}
+
+			// Unrelated undefined .fetch calls must not receive the net.fetch hint.
+			for _, code := range []string{
+				`let u; u.fetch("https://example.com")`,
+				`let mynet; mynet.fetch("https://example.com")`,
+				`const wrap = { net: undefined }; wrap.net.fetch("https://example.com")`,
+			} {
+				res := runCodeExec(ExecRequest{
+					Cwd:      ws,
+					ReadOnly: readOnly,
+					Code:     code,
+				})
+				if res.Error == "" || !strings.Contains(res.Error, "TypeError") {
+					t.Fatalf("readOnly=%v %s: expected TypeError, got %q", readOnly, code, res.Error)
+				}
+				if strings.Contains(res.Error, "[hint:") {
+					t.Errorf("readOnly=%v %s: unexpected hint on unrelated .fetch TypeError: %q", readOnly, code, res.Error)
+				}
+			}
+		}
+
+		// When network is enabled, unrelated undefined .fetch calls must not receive the disabled-net hint even if net.fetch is referenced.
+		setGlobalNetPolicy(&netPolicy{Enabled: true, AllowHosts: []string{"example.com"}})
+		resEnabled := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: false,
+			Code:     `let u; if (false) { net.fetch("https://example.com"); } u.fetch("https://example.com");`,
+		})
+		if resEnabled.Error == "" || !strings.Contains(resEnabled.Error, "TypeError") {
+			t.Fatalf("expected TypeError when net enabled, got %q", resEnabled.Error)
+		}
+		if strings.Contains(resEnabled.Error, "[hint:") {
+			t.Errorf("unexpected hint when net is enabled: %q", resEnabled.Error)
+		}
+	})
+
+	t.Run("persistent_session_redeclaration_emits_single_hint", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			decl string
+		}{
+			{"const", `const x = 1;`},
+			{"let", `let y = 1;`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sid := "redecl-hint-" + tc.name
+				res1 := runCodeExec(ExecRequest{
+					Cwd:          ws,
+					SessionId:    sid,
+					ResetSession: true,
+					Code:         tc.decl,
+				})
+				if res1.Error != "" {
+					t.Fatalf("turn 1 failed: %s", res1.Error)
+				}
+				res2 := runCodeExec(ExecRequest{
+					Cwd:       ws,
+					SessionId: sid,
+					Code:      tc.decl,
+				})
+				if res2.Error == "" {
+					t.Fatalf("turn 2 expected redeclaration error, got nil")
+				}
+				if !strings.Contains(res2.Error, "has already been declared") {
+					t.Errorf("turn 2 expected 'has already been declared', got %q", res2.Error)
+				}
+				if !strings.Contains(res2.Error, "persistent session keeps top-level let/const bindings") {
+					t.Errorf("turn 2 expected persistent-session hint, got %q", res2.Error)
+				}
+				if got := strings.Count(res2.Error, "[hint:"); got != 1 {
+					t.Errorf("turn 2 expected exactly 1 [hint: line, got %d in:\n%s", got, res2.Error)
+				}
+			})
+		}
+	})
+
 	t.Run("typeof_contracts_preserved", func(t *testing.T) {
 		resRO := runCodeExec(ExecRequest{
 			Cwd:      ws,
