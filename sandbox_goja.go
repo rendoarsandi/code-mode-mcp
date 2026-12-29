@@ -950,6 +950,8 @@ func buildTypedJSArray[T any](vm *goja.Runtime, items []T) *goja.Object {
 		return newTypedDynamicObjectArray(vm, s, jsGrepManyResultVal)
 	case []symHit:
 		return newTypedDynamicObjectArray(vm, s, jsSymHitVal)
+	case []callerEntry:
+		return newTypedDynamicObjectArray(vm, s, jsCallerEntryValueVal)
 	case []*callerEntry:
 		return newTypedDynamicObjectArray(vm, s, jsCallerEntryVal)
 	case []*grepFnEntry:
