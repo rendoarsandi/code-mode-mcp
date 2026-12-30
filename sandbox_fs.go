@@ -348,7 +348,10 @@ func fsJSON(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
-	data, err := sb.readFileBytes(abs)
+	scratchPtr := getScanScratch()
+	defer putScanScratch(scratchPtr)
+	data, scratch, err := sb.readFileBytesInto(abs, *scratchPtr)
+	*scratchPtr = scratch
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
@@ -365,28 +368,29 @@ func fsSymbols(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
-	data, err := sb.readFileBytes(abs)
+	scratchPtr := getScanScratch()
+	defer putScanScratch(scratchPtr)
+	data, scratch, err := sb.readFileBytesInto(abs, *scratchPtr)
+	*scratchPtr = scratch
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
-	syms := extractSymbolsFromBytesInto(rel, data, nil)
-	out := make([]map[string]any, len(syms))
+	symPtr := getSymbolScratch()
+	defer putSymbolScratch(symPtr)
+	syms := extractSymbolsFromBytesInto(rel, data, *symPtr)
+	*symPtr = syms
+	out := make([]symbolInfo, len(syms))
 	for i, sym := range syms {
-		entry := map[string]any{
-			"name":    strings.Clone(sym.Name),
-			"kind":    sym.Kind,
-			"line":    sym.Line,
-			"endLine": sym.EndLine,
+		out[i] = symbolInfo{
+			Name:      strings.Clone(sym.Name),
+			Kind:      sym.Kind,
+			Receiver:  strings.Clone(sym.Receiver),
+			Signature: strings.Clone(sym.Signature),
+			Line:      sym.Line,
+			EndLine:   sym.EndLine,
 		}
-		if sym.Receiver != "" {
-			entry["receiver"] = strings.Clone(sym.Receiver)
-		}
-		if sym.Signature != "" {
-			entry["signature"] = strings.Clone(sym.Signature)
-		}
-		out[i] = entry
 	}
-	return vm.ToValue(out)
+	return toJSArrayWithProps(vm, out, nil)
 }
 
 func fsReadFnAt(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
@@ -406,7 +410,10 @@ func fsReadFnAt(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			maxLines = n
 		}
 	}
-	data, err := sb.readFileBytes(abs)
+	scratchPtr := getScanScratch()
+	defer putScanScratch(scratchPtr)
+	data, scratch, err := sb.readFileBytesInto(abs, *scratchPtr)
+	*scratchPtr = scratch
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
@@ -508,7 +515,10 @@ func fsReadFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 			maxLines = n
 		}
 	}
-	data, err := sb.readFileBytes(abs)
+	scratchPtr := getScanScratch()
+	defer putScanScratch(scratchPtr)
+	data, scratch, err := sb.readFileBytesInto(abs, *scratchPtr)
+	*scratchPtr = scratch
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}

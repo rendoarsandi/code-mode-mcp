@@ -171,6 +171,47 @@ func lazyViewCases() []lazyViewCase {
 			},
 		},
 		{
+			name: "lazySymbolInfo",
+			newMinimal: func(vm *goja.Runtime) (lazyDynamicView, goja.Value) {
+				v := &lazySymbolInfo{vm: vm, item: symbolInfo{
+					Name: "Alpha", Kind: "func", Line: 1, EndLine: 5,
+				}}
+				return v, vm.NewDynamicObject(v)
+			},
+			newFull: func(vm *goja.Runtime) (lazyDynamicView, goja.Value) {
+				v := &lazySymbolInfo{vm: vm, item: symbolInfo{
+					Name: "Beta", Kind: "method", Receiver: "*Srv",
+					Signature: "func (s *Srv) Beta() error", Line: 10, EndLine: 25,
+				}}
+				return v, vm.NewDynamicObject(v)
+			},
+			minimalKeys:   []string{"name", "kind", "line", "endLine"},
+			fullKeys:      []string{"name", "kind", "receiver", "signature", "line", "endLine"},
+			absentInMin:   []string{"receiver", "signature"},
+			deleteBaseKey: "kind",
+			deleteOptKey:  "signature",
+			setOptKey:     "receiver",
+			cleanMinCheck: func(t *testing.T, exported any) {
+				t.Helper()
+				got, ok := exported.(symbolInfo)
+				want := symbolInfo{Name: "Alpha", Kind: "func", Line: 1, EndLine: 5}
+				if !ok || got != want {
+					t.Fatalf("clean minimal unwrap = %#v, want %#v", exported, want)
+				}
+			},
+			cleanFullChk: func(t *testing.T, exported any) {
+				t.Helper()
+				got, ok := exported.(symbolInfo)
+				want := symbolInfo{
+					Name: "Beta", Kind: "method", Receiver: "*Srv",
+					Signature: "func (s *Srv) Beta() error", Line: 10, EndLine: 25,
+				}
+				if !ok || got != want {
+					t.Fatalf("clean full unwrap = %#v, want %#v", exported, want)
+				}
+			},
+		},
+		{
 			name: "lazyCallerEntry",
 			newMinimal: func(vm *goja.Runtime) (lazyDynamicView, goja.Value) {
 				v := &lazyCallerEntry{vm: vm, item: callerEntry{

@@ -1258,7 +1258,14 @@ func (g *goDeclScanner) parseReceiverType() (string, bool) {
 		return "", false
 	}
 	if g.tok == token.MUL {
+		mulStart := g.tokStart
+		mulEnd := g.off
 		g.next()
+		if !g.hadErr && g.tok == token.IDENT && g.tokStart == mulEnd {
+			base := g.src[mulStart:g.off]
+			g.next()
+			return g.parseReceiverTypeSuffix(base)
+		}
 		inner, ok := g.parseReceiverType()
 		if !ok {
 			return "", false
