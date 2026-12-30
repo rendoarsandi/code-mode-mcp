@@ -546,6 +546,7 @@ func runSingleWorktreeArm(ctx context.Context, cfg WorktreeBenchConfig, repoRoot
 
 	cmd := exec.CommandContext(runCtx, cfg.AgyBin, args...)
 	cmd.Dir = wt.WorktreeDir
+	configureBenchProcessGroup(cmd)
 	cmd.Stdin = strings.NewReader(WorktreeArmPrompt(arm, wt.WorktreeDir, cfg.Prompt))
 	var stdout, stderr bytes.Buffer
 	if cfg.Progress != nil {
