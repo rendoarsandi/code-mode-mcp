@@ -25,9 +25,18 @@ import (
 // Array.from, Array.prototype.join/toLocaleString/fill/concat/flat/slice/splice/map/flatMap/
 // filter/copyWithin/reverse/sort/toReversed/toSorted/toSpliced/with/indexOf/lastIndexOf/
 // includes/forEach/some/every/reduce/reduceRight/unshift/shift, %TypedArray%.prototype.join/
-// toLocaleString, JSON.stringify, encodeURIComponent, encodeURI, escape, ArrayBuffer, and
-// TypedArray constructors) to 16 MiB, well below the 64 MiB execLedger read quota.
+// toLocaleString, Object.keys/values/entries/getOwnPropertyNames/getOwnPropertyDescriptors/
+// assign/fromEntries, Reflect.apply/construct/ownKeys, JSON.stringify, encodeURIComponent,
+// encodeURI, escape, ArrayBuffer, and TypedArray constructors) to 16 MiB, well below the
+// 64 MiB execLedger read quota.
 const defaultMaxJSAllocBytes int64 = 16 * 1024 * 1024
+
+const (
+	objectKeysCostPerEntry        int64 = 16
+	objectEntriesCostPerEntry     int64 = 48
+	objectAssignCostPerEntry      int64 = 64
+	objectDescriptorsCostPerEntry int64 = 128
+)
 
 // maxJSApplyArgs caps the argument list length accepted by Function.prototype.apply,
 // Reflect.apply, and Reflect.construct so []goja.Value expansion stays well within
@@ -220,6 +229,7 @@ func installBaselineAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegE
 	wrapArrayFrom(vm, rangeErrorCtor, getTAMeta, maxBytes, budget)
 	wrapGlobalURIEncodeBuiltins(vm, rangeErrorCtor, maxBytes, budget)
 	wrapFunctionProtoApply(vm, rangeErrorCtor, getTAMeta, maxBytes, budget)
+	installObjectIntrospectionLimits(vm, maxBytes, budget, "")
 }
 
 // installJSONAllocLimits installs the JSON.stringify allocation cap on demand.
@@ -254,8 +264,9 @@ func installTypedArrayAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRe
 	}
 }
 
-// installReflectAllocLimits installs Reflect.apply and Reflect.construct
-// allocation caps on demand while reusing the unwrapped intrinsic Reflect.construct.
+// installReflectAllocLimits installs Reflect.apply, Reflect.construct, and
+// Reflect.ownKeys allocation caps on demand while reusing the unwrapped
+// intrinsic Reflect.construct and Reflect.ownKeys.
 func installReflectAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegExpBudget) {
 	if vm == nil || maxBytes <= 0 {
 		return
@@ -263,6 +274,7 @@ func installReflectAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegEx
 	rangeErrorCtor := budget.ensureRangeErrorCtor(vm)
 	reflectConstruct := budget.ensureReflectConstruct(vm)
 	wrapReflectApplyAndConstruct(vm, rangeErrorCtor, reflectConstruct, lazyTAMetaGetter(budget), maxBytes, budget)
+	installReflectOwnKeysLimit(vm, maxBytes, budget, "")
 }
 
 // installBuiltinAllocLimits wraps allocation-heavy Goja builtins with
@@ -5778,5 +5790,666 @@ func installCollectionAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRe
 				return res
 			}))
 		}
+	}
+}
+
+func maxObjectEntriesForBudget(maxBytes, costPerEntry int64) int64 {
+	if costPerEntry <= 0 {
+		costPerEntry = objectKeysCostPerEntry
+	}
+	n := maxBytes / costPerEntry
+	if n < 1 {
+		return 1
+	}
+	return n
+}
+
+func isTypedArrayClassName(cn string) bool {
+	switch cn {
+	case "Int8Array", "Uint8Array", "Uint8ClampedArray",
+		"Int16Array", "Uint16Array",
+		"Int32Array", "Uint32Array",
+		"Float32Array", "Float64Array",
+		"BigInt64Array", "BigUint64Array":
+		return true
+	default:
+		return false
+	}
+}
+
+// precheckIndexableObjectCount performs an O(1) fast-path length pre-check for
+// indexable targets (primitive strings, boxed String objects, and TypedArrays)
+// before delegating to native Goja enumeration or copy loops.
+func precheckIndexableObjectCount(
+	vm *goja.Runtime,
+	rangeErrorCtor goja.Value,
+	getTAMeta func() *typedArrayRuntimeMeta,
+	builtin string,
+	arg goja.Value,
+	maxBytes int64,
+	remainingCount int64,
+	includeNonEnum bool,
+) (int64, bool) {
+	extra := int64(0)
+	if includeNonEnum {
+		extra = 1
+	}
+	if s, isStr := isPrimitiveString(arg); isStr {
+		// Fast O(1) check: UTF-16 code unit count is always <= UTF-8 byte length.
+		if int64(len(s))+extra > remainingCount {
+			utf16Len, _ := stringUTF16Stats(s)
+			if utf16Len+extra > remainingCount {
+				throwAllocRangeError(vm, rangeErrorCtor, builtin, maxBytes)
+			}
+			return utf16Len + extra, true
+		}
+		utf16Len, _ := stringUTF16Stats(s)
+		return utf16Len + extra, true
+	}
+
+	obj, isObj := arg.(*goja.Object)
+	if !isObj {
+		return 0, false
+	}
+
+	if taMeta := getTAMeta(); taMeta != nil {
+		if n, isTA := taMeta.nativeTypedArrayLength(obj); isTA {
+			if n > remainingCount {
+				throwAllocRangeError(vm, rangeErrorCtor, builtin, maxBytes)
+			}
+			return n, true
+		}
+	} else if isTypedArrayClassName(obj.ClassName()) {
+		n := toJSLength(obj.Get("length"))
+		if n > remainingCount {
+			throwAllocRangeError(vm, rangeErrorCtor, builtin, maxBytes)
+		}
+		return n, true
+	}
+
+	if obj.ClassName() == "String" {
+		n := toJSLength(obj.Get("length"))
+		if n+extra > remainingCount {
+			throwAllocRangeError(vm, rangeErrorCtor, builtin, maxBytes)
+		}
+		return n + extra, true
+	}
+
+	return 0, false
+}
+
+func filterBigIntHelperFromKeysArray(vm *goja.Runtime, res goja.Value, helperName string, budget *vmRegExpBudget) goja.Value {
+	if helperName == "" {
+		return res
+	}
+	arrObj, ok := res.(*goja.Object)
+	if !ok {
+		return res
+	}
+	l := toJSLength(arrObj.Get("length"))
+	var out []any
+	filtered := false
+	for i := int64(0); i < l; i++ {
+		if i&4095 == 0 {
+			budget.checkDeadline(vm)
+		}
+		v := arrObj.Get(intKey(i))
+		if s, isStr := isPrimitiveString(v); isStr && s == helperName {
+			filtered = true
+			continue
+		}
+		out = append(out, v)
+	}
+	if !filtered {
+		return res
+	}
+	return vm.NewArray(out...)
+}
+
+// installObjectIntrospectionLimits wraps Object.keys, Object.values,
+// Object.entries, Object.getOwnPropertyNames, Object.getOwnPropertyDescriptors,
+// and Object.assign with O(1) indexable pre-checks, bounded entry counts,
+// periodic deadline checks, and BigInt helper hiding without eagerly
+// materializing Reflect.
+func installObjectIntrospectionLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegExpBudget, helperNameFallback string) {
+	if vm == nil || maxBytes <= 0 {
+		return
+	}
+	if budget != nil && budget.objectIntrospectionDone {
+		return
+	}
+	objVal := vm.Get("Object")
+	if objVal == nil || goja.IsUndefined(objVal) {
+		return
+	}
+	objCtor := objVal.ToObject(vm)
+	rangeErrorCtor := budget.ensureRangeErrorCtor(vm)
+	getTAMeta := lazyTAMetaGetter(budget)
+	origGetOwnPropDesc, _ := goja.AssertFunction(objCtor.Get("getOwnPropertyDescriptor"))
+
+	getHelperName := func() string {
+		if budget != nil && budget.bigIntHelperName != "" {
+			return budget.bigIntHelperName
+		}
+		return helperNameFallback
+	}
+
+	keysMax := maxObjectEntriesForBudget(maxBytes, objectKeysCostPerEntry)
+	entriesMax := maxObjectEntriesForBudget(maxBytes, objectEntriesCostPerEntry)
+	assignMax := maxObjectEntriesForBudget(maxBytes, objectAssignCostPerEntry)
+	descsMax := maxObjectEntriesForBudget(maxBytes, objectDescriptorsCostPerEntry)
+
+	if origKeys, ok := goja.AssertFunction(objCtor.Get("keys")); ok {
+		defineHardenedProp(objCtor, "keys", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if len(call.Arguments) == 0 || isJSNullish(call.Arguments[0]) {
+				res, err := origKeys(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			budget.checkDeadline(vm)
+			arg := call.Arguments[0]
+			if _, isStr := isPrimitiveString(arg); isStr {
+				count, _ := precheckIndexableObjectCount(vm, rangeErrorCtor, getTAMeta, "Object.keys", arg, maxBytes, keysMax, false)
+				if count <= 4096 {
+					res, err := origKeys(call.This, call.Arguments...)
+					if err != nil {
+						rethrowGojaErr(vm, err)
+					}
+					return res
+				}
+				out := make([]any, count)
+				for i := int64(0); i < count; i++ {
+					if i&4095 == 0 {
+						budget.checkDeadline(vm)
+					}
+					out[i] = intKey(i)
+				}
+				return vm.NewArray(out...)
+			}
+			obj, isObj := arg.(*goja.Object)
+			if !isObj {
+				res, err := origKeys(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			precheckIndexableObjectCount(vm, rangeErrorCtor, getTAMeta, "Object.keys", obj, maxBytes, keysMax, false)
+			keys := obj.Keys()
+			if int64(len(keys)) > keysMax {
+				throwAllocRangeError(vm, rangeErrorCtor, "Object.keys", maxBytes)
+			}
+			out := make([]any, len(keys))
+			for i, k := range keys {
+				if i&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				out[i] = k
+			}
+			return vm.NewArray(out...)
+		}))
+	}
+
+	if origValues, ok := goja.AssertFunction(objCtor.Get("values")); ok {
+		defineHardenedProp(objCtor, "values", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if len(call.Arguments) == 0 || isJSNullish(call.Arguments[0]) {
+				res, err := origValues(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			budget.checkDeadline(vm)
+			arg := call.Arguments[0]
+			if _, isStr := isPrimitiveString(arg); isStr {
+				count, _ := precheckIndexableObjectCount(vm, rangeErrorCtor, getTAMeta, "Object.values", arg, maxBytes, keysMax, false)
+				if count <= 4096 {
+					res, err := origValues(call.This, call.Arguments...)
+					if err != nil {
+						rethrowGojaErr(vm, err)
+					}
+					return res
+				}
+				strObj := arg.ToObject(vm)
+				out := make([]any, count)
+				for i := int64(0); i < count; i++ {
+					if i&1023 == 0 {
+						budget.checkDeadline(vm)
+					}
+					out[i] = strObj.Get(intKey(i))
+				}
+				return vm.NewArray(out...)
+			}
+			obj, isObj := arg.(*goja.Object)
+			if !isObj {
+				res, err := origValues(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			precheckIndexableObjectCount(vm, rangeErrorCtor, getTAMeta, "Object.values", obj, maxBytes, keysMax, false)
+			keys := obj.Keys()
+			if int64(len(keys)) > keysMax {
+				throwAllocRangeError(vm, rangeErrorCtor, "Object.values", maxBytes)
+			}
+			out := make([]any, len(keys))
+			for i, k := range keys {
+				if i&1023 == 0 {
+					budget.checkDeadline(vm)
+				}
+				out[i] = obj.Get(k)
+			}
+			return vm.NewArray(out...)
+		}))
+	}
+
+	if origEntries, ok := goja.AssertFunction(objCtor.Get("entries")); ok {
+		defineHardenedProp(objCtor, "entries", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if len(call.Arguments) == 0 || isJSNullish(call.Arguments[0]) {
+				res, err := origEntries(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			budget.checkDeadline(vm)
+			arg := call.Arguments[0]
+			if _, isStr := isPrimitiveString(arg); isStr {
+				count, _ := precheckIndexableObjectCount(vm, rangeErrorCtor, getTAMeta, "Object.entries", arg, maxBytes, entriesMax, false)
+				if count <= 4096 {
+					res, err := origEntries(call.This, call.Arguments...)
+					if err != nil {
+						rethrowGojaErr(vm, err)
+					}
+					return res
+				}
+				strObj := arg.ToObject(vm)
+				out := make([]any, count)
+				for i := int64(0); i < count; i++ {
+					if i&1023 == 0 {
+						budget.checkDeadline(vm)
+					}
+					k := intKey(i)
+					out[i] = vm.NewArray(k, strObj.Get(k))
+				}
+				return vm.NewArray(out...)
+			}
+			obj, isObj := arg.(*goja.Object)
+			if !isObj {
+				res, err := origEntries(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			precheckIndexableObjectCount(vm, rangeErrorCtor, getTAMeta, "Object.entries", obj, maxBytes, entriesMax, false)
+			keys := obj.Keys()
+			if int64(len(keys)) > entriesMax {
+				throwAllocRangeError(vm, rangeErrorCtor, "Object.entries", maxBytes)
+			}
+			out := make([]any, len(keys))
+			for i, k := range keys {
+				if i&1023 == 0 {
+					budget.checkDeadline(vm)
+				}
+				out[i] = vm.NewArray(k, obj.Get(k))
+			}
+			return vm.NewArray(out...)
+		}))
+	}
+
+	if origNames, ok := goja.AssertFunction(objCtor.Get("getOwnPropertyNames")); ok {
+		defineHardenedProp(objCtor, "getOwnPropertyNames", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if len(call.Arguments) == 0 || isJSNullish(call.Arguments[0]) {
+				res, err := origNames(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			budget.checkDeadline(vm)
+			arg := call.Arguments[0]
+			helperName := getHelperName()
+			if _, isStr := isPrimitiveString(arg); isStr {
+				count, _ := precheckIndexableObjectCount(vm, rangeErrorCtor, getTAMeta, "Object.getOwnPropertyNames", arg, maxBytes, keysMax, true)
+				if count <= 4096 {
+					res, err := origNames(call.This, call.Arguments...)
+					if err != nil {
+						rethrowGojaErr(vm, err)
+					}
+					return filterBigIntHelperFromKeysArray(vm, res, helperName, budget)
+				}
+				out := make([]any, count)
+				strLen := count - 1
+				for i := int64(0); i < strLen; i++ {
+					if i&4095 == 0 {
+						budget.checkDeadline(vm)
+					}
+					out[i] = intKey(i)
+				}
+				out[strLen] = "length"
+				return vm.NewArray(out...)
+			}
+			obj, isObj := arg.(*goja.Object)
+			if !isObj {
+				res, err := origNames(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return filterBigIntHelperFromKeysArray(vm, res, helperName, budget)
+			}
+			precheckIndexableObjectCount(vm, rangeErrorCtor, getTAMeta, "Object.getOwnPropertyNames", obj, maxBytes, keysMax, true)
+			keys := obj.GetOwnPropertyNames()
+			if int64(len(keys)) > keysMax {
+				throwAllocRangeError(vm, rangeErrorCtor, "Object.getOwnPropertyNames", maxBytes)
+			}
+			out := make([]any, 0, len(keys))
+			for i, k := range keys {
+				if i&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				if helperName != "" && k == helperName {
+					continue
+				}
+				out = append(out, k)
+			}
+			return vm.NewArray(out...)
+		}))
+	}
+
+	if origDescs, ok := goja.AssertFunction(objCtor.Get("getOwnPropertyDescriptors")); ok {
+		defineHardenedProp(objCtor, "getOwnPropertyDescriptors", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if len(call.Arguments) == 0 || isJSNullish(call.Arguments[0]) {
+				res, err := origDescs(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			budget.checkDeadline(vm)
+			arg := call.Arguments[0]
+			helperName := getHelperName()
+			if _, isStr := isPrimitiveString(arg); isStr {
+				count, _ := precheckIndexableObjectCount(vm, rangeErrorCtor, getTAMeta, "Object.getOwnPropertyDescriptors", arg, maxBytes, descsMax, true)
+				if count <= 4096 {
+					res, err := origDescs(call.This, call.Arguments...)
+					if err != nil {
+						rethrowGojaErr(vm, err)
+					}
+					if helperName != "" {
+						if obj, ok := res.(*goja.Object); ok {
+							_ = obj.Delete(helperName)
+						}
+					}
+					return res
+				}
+			} else if _, isObj := arg.(*goja.Object); !isObj {
+				res, err := origDescs(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				if helperName != "" {
+					if obj, ok := res.(*goja.Object); ok {
+						_ = obj.Delete(helperName)
+					}
+				}
+				return res
+			} else {
+				precheckIndexableObjectCount(vm, rangeErrorCtor, getTAMeta, "Object.getOwnPropertyDescriptors", arg, maxBytes, descsMax, true)
+			}
+
+			obj := arg.ToObject(vm)
+			if obj.ClassName() == "Array" && toJSLength(obj.Get("length")) > descsMax {
+				if int64(len(obj.Keys())) > descsMax {
+					throwAllocRangeError(vm, rangeErrorCtor, "Object.getOwnPropertyDescriptors", maxBytes)
+				}
+			}
+			origOwnKeys := budget.ensureReflectOwnKeys(vm)
+			if origOwnKeys == nil || origGetOwnPropDesc == nil {
+				res, err := origDescs(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				if helperName != "" {
+					if rObj, ok := res.(*goja.Object); ok {
+						_ = rObj.Delete(helperName)
+					}
+				}
+				return res
+			}
+			keysVal, err := origOwnKeys(goja.Undefined(), obj)
+			if err != nil {
+				rethrowGojaErr(vm, err)
+			}
+			keysArr, ok := keysVal.(*goja.Object)
+			if !ok {
+				return vm.NewObject()
+			}
+			l := toJSLength(keysArr.Get("length"))
+			if l > descsMax {
+				throwAllocRangeError(vm, rangeErrorCtor, "Object.getOwnPropertyDescriptors", maxBytes)
+			}
+			res := vm.NewObject()
+			for i := int64(0); i < l; i++ {
+				if i&1023 == 0 {
+					budget.checkDeadline(vm)
+				}
+				k := keysArr.Get(intKey(i))
+				if helperName != "" {
+					if s, isStr := isPrimitiveString(k); isStr && s == helperName {
+						continue
+					}
+				}
+				desc, dErr := origGetOwnPropDesc(goja.Undefined(), obj, k)
+				if dErr != nil {
+					rethrowGojaErr(vm, dErr)
+				}
+				if desc != nil && !goja.IsUndefined(desc) {
+					if sym, isSym := k.(*goja.Symbol); isSym {
+						_ = res.DefineDataPropertySymbol(sym, desc, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
+					} else {
+						_ = res.DefineDataProperty(k.String(), desc, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
+					}
+				}
+			}
+			return res
+		}))
+	}
+
+	if origAssign, ok := goja.AssertFunction(objCtor.Get("assign")); ok {
+		defineHardenedProp(objCtor, "assign", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			if len(call.Arguments) == 0 || isJSNullish(call.Arguments[0]) {
+				res, err := origAssign(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
+			to := call.Arguments[0].ToObject(vm)
+			if len(call.Arguments) == 1 {
+				return to
+			}
+			var precheckTotal int64
+			for _, srcArg := range call.Arguments[1:] {
+				if isJSNullish(srcArg) {
+					continue
+				}
+				if n, ok := precheckIndexableObjectCount(vm, rangeErrorCtor, getTAMeta, "Object.assign", srcArg, maxBytes, assignMax-precheckTotal, false); ok {
+					precheckTotal += n
+				}
+			}
+			var totalCopied int64
+			var origOwnKeys goja.Callable
+			for _, srcArg := range call.Arguments[1:] {
+				budget.checkDeadline(vm)
+				if isJSNullish(srcArg) {
+					continue
+				}
+				if _, isStr := isPrimitiveString(srcArg); isStr {
+					remaining := assignMax - totalCopied
+					count, _ := precheckIndexableObjectCount(vm, rangeErrorCtor, getTAMeta, "Object.assign", srcArg, maxBytes, remaining, false)
+					totalCopied += count
+					if count == 0 {
+						continue
+					}
+					if count <= 4096 {
+						if _, err := origAssign(goja.Undefined(), to, srcArg); err != nil {
+							rethrowGojaErr(vm, err)
+						}
+						continue
+					}
+					srcObj := srcArg.ToObject(vm)
+					for i := int64(0); i < count; i++ {
+						if i&1023 == 0 {
+							budget.checkDeadline(vm)
+						}
+						k := intKey(i)
+						if err := to.Set(k, srcObj.Get(k)); err != nil {
+							rethrowGojaErr(vm, err)
+						}
+					}
+					continue
+				}
+				srcObj, isObj := srcArg.(*goja.Object)
+				if !isObj {
+					continue
+				}
+				remaining := assignMax - totalCopied
+				precheckIndexableObjectCount(vm, rangeErrorCtor, getTAMeta, "Object.assign", srcObj, maxBytes, remaining, false)
+				if srcObj.ClassName() == "Array" && toJSLength(srcObj.Get("length")) > remaining {
+					if int64(len(srcObj.Keys())) > remaining {
+						throwAllocRangeError(vm, rangeErrorCtor, "Object.assign", maxBytes)
+					}
+				}
+				if origOwnKeys == nil {
+					origOwnKeys = budget.ensureReflectOwnKeys(vm)
+				}
+				if origOwnKeys == nil || origGetOwnPropDesc == nil {
+					keys := srcObj.Keys()
+					if int64(len(keys)) > assignMax-totalCopied {
+						throwAllocRangeError(vm, rangeErrorCtor, "Object.assign", maxBytes)
+					}
+					for i, k := range keys {
+						if i&1023 == 0 {
+							budget.checkDeadline(vm)
+						}
+						totalCopied++
+						if err := to.Set(k, srcObj.Get(k)); err != nil {
+							rethrowGojaErr(vm, err)
+						}
+					}
+					continue
+				}
+				keysVal, err := origOwnKeys(goja.Undefined(), srcObj)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				keysArr, ok := keysVal.(*goja.Object)
+				if !ok {
+					continue
+				}
+				l := toJSLength(keysArr.Get("length"))
+				for i := int64(0); i < l; i++ {
+					if i&1023 == 0 {
+						budget.checkDeadline(vm)
+					}
+					k := keysArr.Get(intKey(i))
+					desc, dErr := origGetOwnPropDesc(goja.Undefined(), srcObj, k)
+					if dErr != nil {
+						rethrowGojaErr(vm, dErr)
+					}
+					if desc == nil || goja.IsUndefined(desc) || !desc.ToObject(vm).Get("enumerable").ToBoolean() {
+						continue
+					}
+					totalCopied++
+					if totalCopied > assignMax {
+						throwAllocRangeError(vm, rangeErrorCtor, "Object.assign", maxBytes)
+					}
+					if sym, isSym := k.(*goja.Symbol); isSym {
+						if err := to.SetSymbol(sym, srcObj.GetSymbol(sym)); err != nil {
+							rethrowGojaErr(vm, err)
+						}
+					} else {
+						kStr := k.String()
+						if err := to.Set(kStr, srcObj.Get(kStr)); err != nil {
+							rethrowGojaErr(vm, err)
+						}
+					}
+				}
+			}
+			return to
+		}))
+	}
+
+	if budget != nil {
+		budget.objectIntrospectionDone = true
+	}
+}
+
+// installReflectOwnKeysLimit wraps Reflect.ownKeys with O(1) indexable
+// pre-checks, bounded key counts, periodic deadline checks, and BigInt helper
+// hiding while preserving ES6 TypeError behavior on non-object primitives.
+func installReflectOwnKeysLimit(vm *goja.Runtime, maxBytes int64, budget *vmRegExpBudget, helperNameFallback string) {
+	if vm == nil || maxBytes <= 0 {
+		return
+	}
+	if budget != nil && budget.reflectOwnKeysWrapped {
+		return
+	}
+	reflectVal := vm.Get("Reflect")
+	if reflectVal == nil || goja.IsUndefined(reflectVal) {
+		return
+	}
+	reflectObj := reflectVal.ToObject(vm)
+	origOwnKeys := budget.ensureReflectOwnKeys(vm)
+	if origOwnKeys == nil {
+		return
+	}
+	rangeErrorCtor := budget.ensureRangeErrorCtor(vm)
+	getTAMeta := lazyTAMetaGetter(budget)
+	keysMax := maxObjectEntriesForBudget(maxBytes, objectKeysCostPerEntry)
+
+	getHelperName := func() string {
+		if budget != nil && budget.bigIntHelperName != "" {
+			return budget.bigIntHelperName
+		}
+		return helperNameFallback
+	}
+
+	defineHardenedProp(reflectObj, "ownKeys", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		if len(call.Arguments) == 0 {
+			res, err := origOwnKeys(call.This, call.Arguments...)
+			if err != nil {
+				rethrowGojaErr(vm, err)
+			}
+			return res
+		}
+		obj, isObj := call.Arguments[0].(*goja.Object)
+		if !isObj {
+			res, err := origOwnKeys(call.This, call.Arguments...)
+			if err != nil {
+				rethrowGojaErr(vm, err)
+			}
+			return res
+		}
+		budget.checkDeadline(vm)
+		precheckIndexableObjectCount(vm, rangeErrorCtor, getTAMeta, "Reflect.ownKeys", obj, maxBytes, keysMax, true)
+		res, err := origOwnKeys(call.This, call.Arguments...)
+		if err != nil {
+			rethrowGojaErr(vm, err)
+		}
+		if arrObj, ok := res.(*goja.Object); ok {
+			if toJSLength(arrObj.Get("length")) > keysMax {
+				throwAllocRangeError(vm, rangeErrorCtor, "Reflect.ownKeys", maxBytes)
+			}
+		}
+		return filterBigIntHelperFromKeysArray(vm, res, getHelperName(), budget)
+	}))
+
+	if budget != nil {
+		budget.reflectOwnKeysWrapped = true
 	}
 }
