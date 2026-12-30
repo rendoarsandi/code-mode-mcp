@@ -449,8 +449,12 @@ func BuildWorktreeSuiteReport(label, repoRoot, pinnedSHA, model, effort string, 
 			uniformRepeats = false
 		}
 	}
-	if uniformRepeats && len(tasks) > 0 {
-		report.Repeats = tasks[0].Repeats
+	if len(tasks) > 0 {
+		if uniformRepeats {
+			report.Repeats = tasks[0].Repeats
+		} else {
+			report.Repeats = 0
+		}
 	}
 
 	taskMap := make(map[string]*WorktreeTaskSummary, len(tasks))
@@ -629,6 +633,27 @@ func computeMetricStats(vals []float64) WorktreeMetricStats {
 	}
 }
 
+func hasPerSuiteSpread(r *WorktreeSuiteReport) bool {
+	if r == nil {
+		return false
+	}
+	var zero WorktreeMetricStats
+	for _, arm := range r.Arms {
+		s, ok := r.ByArm[arm]
+		if !ok {
+			continue
+		}
+		if s.TotalPromptPerSuite != zero ||
+			s.RawPerSuite != zero ||
+			s.Billed95PerSuite != zero ||
+			s.Gemini4PerSuite != zero ||
+			s.DurationPerSuite != zero {
+			return true
+		}
+	}
+	return false
+}
+
 // FormatWorktreeSuiteMarkdown renders a suite-level Markdown report with
 // cumulative totals, per-task means, repeat spreads, and cache-eviction flags.
 func FormatWorktreeSuiteMarkdown(r *WorktreeSuiteReport) string {
@@ -648,7 +673,11 @@ func FormatWorktreeSuiteMarkdown(r *WorktreeSuiteReport) string {
 	}
 	fmt.Fprintf(&b, "- **Repository:** `%s` (`%s`)\n", r.RepoPath, shaShort)
 	fmt.Fprintf(&b, "- **Model:** `%s` | **Reasoning Effort:** `%s`\n", r.Model, r.Effort)
-	fmt.Fprintf(&b, "- **Tasks:** %d | **Repeats:** %d | **Total Runs:** %d\n\n", r.TaskCount, r.Repeats, len(r.Results))
+	repeatsLabel := fmt.Sprintf("%d", r.Repeats)
+	if r.Repeats <= 0 {
+		repeatsLabel = "mixed"
+	}
+	fmt.Fprintf(&b, "- **Tasks:** %d | **Repeats:** %s | **Total Runs:** %d\n\n", r.TaskCount, repeatsLabel, len(r.Results))
 
 	b.WriteString("## Cumulative Suite Totals (All Tasks × Repeats)\n\n")
 	b.WriteString("| Arm | Pass | Compliant | Evictions (runs/events) | Steps | Calls | Uncached In | Cache Read | Total Prompt | Output (Think) | Raw (1:0:1) | Billed (1:0.05:1) | Gemini 4 (1:0.05:5) | Total Time |\n")
@@ -687,7 +716,7 @@ func FormatWorktreeSuiteMarkdown(r *WorktreeSuiteReport) string {
 		}
 	}
 
-	if r.Repeats > 1 {
+	if r.Repeats > 1 && hasPerSuiteSpread(r) {
 		b.WriteString("\n## Per-Repeat Suite Bundle Spread (Mean / Median / Min–Max)\n\n")
 		b.WriteString("| Arm | Total Prompt | Raw (1:0:1) | Billed (1:0.05:1) | Gemini 4 (1:0.05:5) | Time |\n")
 		b.WriteString("|---|---:|---:|---:|---:|---:|\n")

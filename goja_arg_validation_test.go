@@ -1608,6 +1608,60 @@ func TestStagedEditUnmarshalJSONAliasValidation(t *testing.T) {
 			t.Fatalf("expected secondary alias precedence (OldT, NewR, true), got: %+v", editFallback)
 		}
 	})
+
+	t.Run("rejects_null_integer_fields", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			payload string
+			wantSub string
+		}{
+			{"null_startLine", `{"path":"a.txt","startLine":null,"endLine":2,"replacement":"Beta"}`, `field "startLine" must not be null`},
+			{"null_startLine_with_target", `{"path":"a.txt","target":"Alpha","startLine":null,"replacement":"Beta"}`, `field "startLine" must not be null`},
+			{"null_endLine", `{"path":"a.txt","startLine":1,"endLine":null,"replacement":"Beta"}`, `field "endLine" must not be null`},
+			{"null_expectCount", `{"path":"a.txt","target":"Alpha","replacement":"Beta","expectCount":null}`, `field "expectCount" must not be null`},
+			{"null_maxReplacements", `{"path":"a.txt","target":"Alpha","replacement":"Beta","maxReplacements":null}`, `field "maxReplacements" must not be null`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var edit StagedEdit
+				err := json.Unmarshal([]byte(tc.payload), &edit)
+				if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+					t.Fatalf("%s expected error mentioning %q, got: %v", tc.name, tc.wantSub, err)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects_cross_mode_options", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			payload string
+			wantSub string
+		}{
+			// Line-range mode rejecting target-mode options (including false/zero values).
+			{"line_range_with_replaceAll_true", `{"path":"a.txt","startLine":1,"endLine":2,"replacement":"X","replaceAll":true}`, `"replaceAll"`},
+			{"line_range_with_replaceAll_false", `{"path":"a.txt","startLine":1,"endLine":2,"replacement":"X","replaceAll":false}`, `"replaceAll"`},
+			{"line_range_with_all_false", `{"path":"a.txt","startLine":1,"endLine":2,"replacement":"X","all":false}`, `"all"`},
+			{"line_range_with_wholeWord_false", `{"path":"a.txt","startLine":1,"endLine":2,"replacement":"X","wholeWord":false}`, `"wholeWord"`},
+			{"line_range_with_expectCount_zero", `{"path":"a.txt","startLine":1,"endLine":2,"replacement":"X","expectCount":0}`, `"expectCount"`},
+			{"line_range_with_maxReplacements_zero", `{"path":"a.txt","startLine":1,"endLine":2,"replacement":"X","maxReplacements":0}`, `"maxReplacements"`},
+			// Target mode rejecting line-range options (including empty string values and target aliases).
+			{"target_with_expectStart", `{"path":"a.txt","target":"Alpha","replacement":"Beta","expectStart":"Alpha"}`, `"expectStart"`},
+			{"target_with_expectStart_empty", `{"path":"a.txt","target":"Alpha","replacement":"Beta","expectStart":""}`, `"expectStart"`},
+			{"target_with_expectEnd_empty", `{"path":"a.txt","target":"Alpha","replacement":"Beta","expectEnd":""}`, `"expectEnd"`},
+			{"old_with_expectStart", `{"path":"a.txt","old":"Alpha","replacement":"Beta","expectStart":"Alpha"}`, `"expectStart"`},
+			{"find_with_expectEnd", `{"path":"a.txt","find":"Alpha","replacement":"Beta","expectEnd":"Alpha"}`, `"expectEnd"`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var edit StagedEdit
+				err := json.Unmarshal([]byte(tc.payload), &edit)
+				if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+					t.Fatalf("%s expected error mentioning %s, got: %v", tc.name, tc.wantSub, err)
+				}
+			})
+		}
+	})
 }
 
 func TestGitDiffRevAndRefOption(t *testing.T) {

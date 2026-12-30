@@ -259,7 +259,7 @@ func TestCodeAPIReferenceContract(t *testing.T) {
 		"editLines(p, s, e, rep, opts?) -> {ok,changed,file,dryRun,startLine?,endLine?,diff?,error?}",
 		"opts:{expectStart?,expectEnd?,soft?,optional?}",
 		// detached sh.run return shape
-		"{detached,running,ok,jobId,code,stdout,stderr,timedOut,elapsedMs}",
+		"{detached,running,ok,jobId,code,stdout,stderr,timedOut,durationMs,elapsedMs}",
 		// canonical shell helper option keys
 		"run(cmd,opts?) (opts:{stdin?,head?,tail?,grep?,print?,detachAfterMs?,timeoutMs?,timeout?}",
 		"check(cmd,optsOrRe?) (opts:{stdin?,filter?,maxMatches?,tailLines?,contextLines?,detachAfterMs?,timeoutMs?,timeout?})",

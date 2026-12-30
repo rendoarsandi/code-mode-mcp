@@ -295,12 +295,14 @@ func TestExtractIntListFromAny(t *testing.T) {
 func TestExtractExactIntFromAny(t *testing.T) {
 	const maxExactF32 = 1<<24 - 1
 
-	cases := []struct {
+	type testCase struct {
 		name   string
 		in     any
 		want   int
 		wantOK bool
-	}{
+	}
+
+	cases := []testCase{
 		// int
 		{name: "int_zero", in: 0, want: 0, wantOK: true},
 		{name: "int_positive", in: 42, want: 42, wantOK: true},
@@ -318,8 +320,6 @@ func TestExtractExactIntFromAny(t *testing.T) {
 		// float64 valid bounds
 		{name: "float64_zero", in: float64(0), want: 0, wantOK: true},
 		{name: "float64_neg_zero", in: math.Copysign(0, -1), want: 0, wantOK: true},
-		{name: "float64_max_exact", in: float64(maxExactFloat64Int), want: maxExactFloat64Int, wantOK: true},
-		{name: "float64_min_exact", in: float64(-maxExactFloat64Int), want: -maxExactFloat64Int, wantOK: true},
 		// float64 rejected
 		{name: "float64_above_max_exact", in: float64(1 << 53), want: 0, wantOK: false},
 		{name: "float64_below_min_exact", in: float64(-(1 << 53)), want: 0, wantOK: false},
@@ -345,6 +345,25 @@ func TestExtractExactIntFromAny(t *testing.T) {
 		{name: "uint", in: uint(42), want: 0, wantOK: false},
 		{name: "bool", in: true, want: 0, wantOK: false},
 		{name: "int16", in: int16(7), want: 0, wantOK: false},
+	}
+
+	maxInt64 := int64(math.MaxInt)
+	minInt64 := int64(math.MinInt)
+	maxExactF64 := int64(maxExactFloat64Int)
+	if maxInt64 >= maxExactF64 {
+		cases = append(cases,
+			testCase{name: "float64_max_exact", in: float64(maxExactF64), want: int(maxExactF64), wantOK: true},
+			testCase{name: "float64_min_exact", in: float64(-maxExactF64), want: int(-maxExactF64), wantOK: true},
+		)
+	} else {
+		cases = append(cases,
+			testCase{name: "float64_max_exact", in: float64(maxExactF64), want: 0, wantOK: false},
+			testCase{name: "float64_min_exact", in: float64(-maxExactF64), want: 0, wantOK: false},
+			testCase{name: "float64_max_int", in: float64(maxInt64), want: math.MaxInt, wantOK: true},
+			testCase{name: "float64_min_int", in: float64(minInt64), want: math.MinInt, wantOK: true},
+			testCase{name: "float64_above_max_int", in: float64(maxInt64 + 1), want: 0, wantOK: false},
+			testCase{name: "float64_below_min_int", in: float64(minInt64 - 1), want: 0, wantOK: false},
+		)
 	}
 
 	for _, tc := range cases {
