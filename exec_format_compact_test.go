@@ -1210,6 +1210,7 @@ func TestSearchSliceEditResultsExtractRenderAndCompact(t *testing.T) {
 		{"ok": true, "changed": false, "file": "pkg/e.go", "dryRun": false},
 		{"ok": false, "changed": false, "file": "pkg/f.go", "dryRun": false, "occurrences": int64(0), "error": "fs.edit: target not found in pkg/f.go"},
 		{"ok": false, "changed": false, "file": "pkg/g.go", "dryRun": false, "error": "fs.editLines: invalid line range 99..100 for pkg/g.go"},
+		{"ok": true, "changed": true, "file": "pkg/h.go", "dryRun": true, "occurrences": int64(1)},
 	}
 
 	ss, ok := extractSearchSlice(items)
@@ -1224,6 +1225,7 @@ func TestSearchSliceEditResultsExtractRenderAndCompact(t *testing.T) {
 		"pkg/e.go (unchanged)",
 		"pkg/f.go (0, error): fs.edit: target not found in pkg/f.go",
 		"pkg/g.go (error): fs.editLines: invalid line range 99..100 for pkg/g.go",
+		"pkg/h.go (1, dryRun)",
 	}, "\n")
 	if got := renderSearchSliceFull(ss); got != wantFull {
 		t.Fatalf("renderSearchSliceFull mismatch:\ngot:\n%s\nwant:\n%s", got, wantFull)

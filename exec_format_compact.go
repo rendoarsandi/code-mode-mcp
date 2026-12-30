@@ -3781,6 +3781,10 @@ func writeEditResultItem(b *strings.Builder, item editResultItem) {
 		writeSep()
 		b.WriteString("unchanged")
 	}
+	if item.DryRun {
+		writeSep()
+		b.WriteString("dryRun")
+	}
 	b.WriteByte(')')
 	if item.Error != "" {
 		b.WriteString(": ")
