@@ -2600,3 +2600,454 @@ func TestGojaLimits_JSONParseGuards(t *testing.T) {
 	})
 }
 
+func TestGojaLimits_NativeArrayFastPathGuardrails(t *testing.T) {
+	t.Run("proxy wrapping array preserves has and get trap order", func(t *testing.T) {
+		wrappedVM, _ := newAllocLimitedVM(t, defaultMaxJSAllocBytes)
+
+		// Verify Proxy receivers stay on the guarded Go loop (which invokes the
+		// ES262 `has` trap before `get` on sparse elements, unlike Goja's native
+		// Array.prototype.map/filter/forEach/reduce/slice) and preserve exact trap order.
+		expr := `(() => {
+			const check = (name, op, wantRes, wantLog) => {
+				const log = [];
+				const target = [1, , 3];
+				const proxy = new Proxy(target, {
+					has(t, prop) {
+						log.push("has:" + String(prop));
+						return Reflect.has(t, prop);
+					},
+					get(t, prop, recv) {
+						log.push("get:" + String(prop));
+						return Reflect.get(t, prop, recv);
+					},
+				});
+				const res = op(proxy);
+				if (JSON.stringify(res) !== JSON.stringify(wantRes)) {
+					throw new Error(name + " result mismatch: got " + JSON.stringify(res) + " want " + JSON.stringify(wantRes));
+				}
+				if (JSON.stringify(log) !== JSON.stringify(wantLog)) {
+					throw new Error(name + " trap order mismatch: got " + JSON.stringify(log) + " want " + JSON.stringify(wantLog));
+				}
+			};
+			check("map", p => p.map(x => x * 2), [2, null, 6], ["get:map", "get:length", "get:constructor", "has:0", "get:0", "has:1", "has:2", "get:2"]);
+			check("filter", p => p.filter(x => x > 1), [3], ["get:filter", "get:length", "get:constructor", "has:0", "get:0", "has:1", "has:2", "get:2"]);
+			check("forEach", p => { const out = []; p.forEach(x => out.push(x)); return out; }, [1, 3], ["get:forEach", "get:length", "has:0", "get:0", "has:1", "has:2", "get:2"]);
+			check("reduce", p => p.reduce((a, b) => a + b, 0), 4, ["get:reduce", "get:length", "has:0", "get:0", "has:1", "has:2", "get:2"]);
+			check("reduceRight", p => p.reduceRight((a, b) => a - b, 10), 6, ["get:reduceRight", "get:length", "has:2", "get:2", "has:1", "has:0", "get:0"]);
+			check("slice", p => p.slice(0, 3), [1, null, 3], ["get:slice", "get:length", "get:constructor", "has:0", "get:0", "has:1", "has:2", "get:2"]);
+			check("indexOf", p => p.indexOf(3), 2, ["get:indexOf", "get:length", "has:0", "get:0", "has:1", "has:2", "get:2"]);
+			check("lastIndexOf", p => p.lastIndexOf(1), 0, ["get:lastIndexOf", "get:length", "has:2", "get:2", "has:1", "has:0", "get:0"]);
+			check("includes", p => p.includes(3), true, ["get:includes", "get:length", "get:0", "get:1", "get:2"]);
+			check("some", p => p.some(x => x === 3), true, ["get:some", "get:length", "has:0", "get:0", "has:1", "has:2", "get:2"]);
+			check("every", p => p.every(x => x > 0), true, ["get:every", "get:length", "has:0", "get:0", "has:1", "has:2", "get:2"]);
+			check("concat", p => p.concat([9]), [1, null, 3, 9], ["get:concat", "get:constructor", "get:Symbol(Symbol.isConcatSpreadable)", "get:length", "has:0", "get:0", "has:1", "has:2", "get:2"]);
+			check("unshift", p => p.unshift(0), 4, ["get:unshift", "get:length", "has:2", "get:2", "has:1", "has:0", "get:0"]);
+			check("shift", p => p.shift(), 1, ["get:shift", "get:length", "get:0", "has:1", "has:2", "get:2"]);
+			check("splice", p => p.splice(1, 1, 7), [null], ["get:splice", "get:length", "get:constructor", "has:1"]);
+			return true;
+		})()`
+		v, err := wrappedVM.RunString(expr)
+		if err != nil || !v.ToBoolean() {
+			t.Fatalf("proxy trap order check failed: val=%v err=%v", v, err)
+		}
+	})
+
+	t.Run("mutating length getter never triggers TOCTOU and fails fast on oversized", func(t *testing.T) {
+		wrappedVM, _ := newAllocLimitedVM(t, defaultMaxJSAllocBytes)
+
+		// 1. Getter returning 5 on first read, 50000000 on second read: must only read length once.
+		methods := []string{
+			`Array.prototype.map.call(obj, x => x)`,
+			`Array.prototype.filter.call(obj, () => true)`,
+			`Array.prototype.forEach.call(obj, () => {})`,
+			`Array.prototype.reduce.call(obj, (a) => a, 0)`,
+			`Array.prototype.reduceRight.call(obj, (a) => a, 0)`,
+			`Array.prototype.slice.call(obj)`,
+			`Array.prototype.splice.call(obj, 0, 1)`,
+			`Array.prototype.concat.call(obj)`,
+			`Array.prototype.indexOf.call(obj, 1)`,
+			`Array.prototype.lastIndexOf.call(obj, 1)`,
+			`Array.prototype.includes.call(obj, 1)`,
+			`Array.prototype.some.call(obj, () => false)`,
+			`Array.prototype.every.call(obj, () => true)`,
+			`Array.prototype.copyWithin.call(obj, 0, 1)`,
+			`Array.prototype.reverse.call(obj)`,
+			`Array.prototype.fill.call(obj, 0)`,
+			`Array.prototype.unshift.call(obj, 1)`,
+			`Array.prototype.shift.call(obj)`,
+		}
+		for _, callExpr := range methods {
+			code := fmt.Sprintf(`(() => {
+				let reads = 0;
+				const obj = {
+					0: 1, 1: 2, 2: 3, 3: 4, 4: 5,
+					[Symbol.isConcatSpreadable]: true,
+					get length() {
+						reads++;
+						return reads === 1 ? 5 : 50000000;
+					},
+					set length(v) {},
+				};
+				%s;
+				return reads;
+			})()`, callExpr)
+			v, err := wrappedVM.RunString(code)
+			if err != nil {
+				t.Fatalf("unexpected error for %s: %v", callExpr, err)
+			}
+			if v.ToInteger() != 1 {
+				t.Fatalf("expected length getter to be read once for %s, got %d", callExpr, v.ToInteger())
+			}
+		}
+
+		// 2. Getter returning 50000000 on first read: must fail fast with RangeError.
+		for _, callExpr := range methods {
+			code := fmt.Sprintf(`(() => {
+				const obj = {
+					[Symbol.isConcatSpreadable]: true,
+					get length() { return 50000000; },
+					set length(v) {},
+				};
+				%s;
+			})()`, callExpr)
+			start := time.Now()
+			_, err := wrappedVM.RunString(code)
+			elapsed := time.Since(start)
+			if err == nil || !strings.Contains(err.Error(), "RangeError") {
+				t.Fatalf("expected RangeError for oversized getter on %s, got: %v", callExpr, err)
+			}
+			if elapsed > 1*time.Second {
+				t.Fatalf("expected fast RangeError on %s, took %v", callExpr, elapsed)
+			}
+		}
+	})
+
+	t.Run("Symbol.species and sparse holes parity on fast and fallback paths", func(t *testing.T) {
+		wrappedVM, _ := newAllocLimitedVM(t, defaultMaxJSAllocBytes)
+		rawVM := goja.New()
+
+		for _, size := range []int{5, 4096, 4097, 4200} {
+			expr := fmt.Sprintf(`(() => {
+				class Custom extends Array {}
+				class Sub extends Array {
+					static get [Symbol.species]() { return Custom; }
+				}
+				const a = new Sub(%d);
+				a[0] = 1;
+				a[2] = 3;
+				a[%d] = 9;
+				const mapped = a.map(x => x * 10);
+				const filtered = a.filter(x => x > 1);
+				const sliced = a.slice(0, 4);
+				const concatted = a.concat([100]);
+				const copy = a.slice();
+				const spliced = copy.splice(0, 3, 7);
+				return JSON.stringify([
+					mapped instanceof Custom, mapped.length, mapped[0], (1 in mapped), mapped[2], mapped[%d],
+					filtered instanceof Custom, filtered.length, filtered[0], filtered[1],
+					sliced instanceof Custom, sliced.length, sliced[0], (1 in sliced), sliced[2], (3 in sliced),
+					concatted instanceof Custom, concatted.length, concatted[0], (1 in concatted), concatted[%d],
+					spliced instanceof Custom, spliced.length, spliced[0], (1 in spliced), spliced[2],
+					copy.length, copy[0],
+				]);
+			})()`, size, size-1, size-1, size)
+			assertParityString(t, wrappedVM, rawVM, fmt.Sprintf("size_%d", size), expr)
+		}
+	})
+
+	t.Run("small maxBytes cap rejects 17-element native arrays with exact builtin name", func(t *testing.T) {
+		tightVM, _ := newAllocLimitedVM(t, 256) // maxElems = 16
+
+		cases := []struct {
+			name        string
+			code        string
+			wantBuiltin string
+		}{
+			{name: "map", code: `new Array(17).fill(1, 0, 16); Array(17).map(x => x)`, wantBuiltin: "Array.prototype.map"},
+			{name: "filter", code: `Array(17).filter(() => true)`, wantBuiltin: "Array.prototype.filter"},
+			{name: "slice", code: `Array(17).slice()`, wantBuiltin: "Array.prototype.slice"},
+			{name: "splice", code: `Array(17).splice(0, 17)`, wantBuiltin: "Array.prototype.splice"},
+			{name: "splice_grow", code: `Array(16).splice(0, 0, 1)`, wantBuiltin: "Array.prototype.splice"},
+			{name: "concat_self", code: `Array(17).concat()`, wantBuiltin: "Array.prototype.concat"},
+			{name: "concat_sum", code: `Array(10).concat(Array(7))`, wantBuiltin: "Array.prototype.concat"},
+			{name: "unshift_len", code: `Array(17).unshift()`, wantBuiltin: "Array.prototype.unshift"},
+			{name: "unshift_grow", code: `Array(15).unshift(1, 2)`, wantBuiltin: "Array.prototype.unshift"},
+			{name: "shift", code: `Array(17).shift()`, wantBuiltin: "Array.prototype.shift"},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := tightVM.RunString(tc.code)
+				if err == nil {
+					t.Fatalf("expected RangeError for %s", tc.name)
+				}
+				if !strings.Contains(err.Error(), "RangeError") || !strings.Contains(err.Error(), tc.wantBuiltin) {
+					t.Fatalf("expected RangeError mentioning %q for %s, got: %v", tc.wantBuiltin, tc.name, err)
+				}
+			})
+		}
+
+		// Subrange slice on larger native array and array-like still works via guarded fallback.
+		got, err := tightVM.RunString(`(() => {
+			const a = new Array(100);
+			a[90] = "x";
+			const s1 = a.slice(90, 95);
+			const s2 = Array.prototype.slice.call({ length: 100, 90: "x" }, 90, 95);
+			return JSON.stringify([s1.length, s1[0], s2.length, s2[0]]);
+		})()`)
+		if err != nil {
+			t.Fatalf("expected subrange slice to succeed under small cap, got: %v", err)
+		}
+		if got.String() != `[5,"x",5,"x"]` {
+			t.Fatalf("unexpected subrange slice result: %s", got.String())
+		}
+	})
+
+	t.Run("pre-expired budget aborts bounded and unbounded native arrays", func(t *testing.T) {
+		expiredOps := []struct {
+			name string
+			op   string
+		}{
+			{name: "map", op: `arr.map(x => x)`},
+			{name: "filter", op: `arr.filter(() => true)`},
+			{name: "forEach", op: `arr.forEach(() => {})`},
+			{name: "reduce", op: `arr.reduce((a, b) => a + b, 0)`},
+			{name: "reduceRight", op: `arr.reduceRight((a, b) => a + b, 0)`},
+			{name: "slice", op: `arr.slice()`},
+			{name: "splice", op: `arr.splice(0, 1)`},
+			{name: "concat", op: `arr.concat([1])`},
+			{name: "indexOf", op: `arr.indexOf(999)`},
+			{name: "lastIndexOf", op: `arr.lastIndexOf(999)`},
+			{name: "includes", op: `arr.includes(999)`},
+			{name: "some", op: `arr.some(() => false)`},
+			{name: "every", op: `arr.every(() => true)`},
+			{name: "copyWithin", op: `arr.copyWithin(0, 1)`},
+			{name: "reverse", op: `arr.reverse()`},
+			{name: "fill", op: `arr.fill(0)`},
+			{name: "unshift", op: `arr.unshift(1)`},
+			{name: "shift", op: `arr.shift()`},
+		}
+
+		for _, size := range []int{10, 5000} {
+			for _, tc := range expiredOps {
+				t.Run(fmt.Sprintf("len_%d/%s", size, tc.name), func(t *testing.T) {
+					vm, budget := newAllocLimitedVM(t, defaultMaxJSAllocBytes)
+					if _, err := vm.RunString(fmt.Sprintf(`var arr = new Array(%d); arr[0] = 1;`, size)); err != nil {
+						t.Fatalf("setup failed: %v", err)
+					}
+					budget.markExpired()
+					_, err := vm.RunString(tc.op)
+					if err == nil || !strings.Contains(err.Error(), "timeout") {
+						t.Fatalf("expected timeout error for len=%d %s, got: %v", size, tc.name, err)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("no double argument coercion on fast or fallback paths", func(t *testing.T) {
+		wrappedVM, _ := newAllocLimitedVM(t, defaultMaxJSAllocBytes)
+		rawVM := goja.New()
+
+		for _, size := range []int{10, 4100} {
+			expr := fmt.Sprintf(`(() => {
+				const counts = [];
+				const mk = (v) => {
+					const state = { n: 0 };
+					counts.push(state);
+					return { valueOf() { state.n++; return v; } };
+				};
+				const base = new Array(%d);
+				base[1] = "a";
+				base[2] = "b";
+				base.slice(mk(1), mk(3));
+				base.slice().splice(mk(1), mk(1), "z");
+				base.slice().fill("x", mk(0), mk(2));
+				base.slice().copyWithin(mk(0), mk(1), mk(3));
+				base.indexOf("b", mk(1));
+				base.lastIndexOf("b", mk(3));
+				base.includes("b", mk(1));
+				return JSON.stringify(counts.map(c => c.n));
+			})()`, size)
+			assertParityString(t, wrappedVM, rawVM, fmt.Sprintf("coercion_%d", size), expr)
+		}
+	})
+
+	t.Run("concat Symbol.isConcatSpreadable and non-array object parity", func(t *testing.T) {
+		wrappedVM, _ := newAllocLimitedVM(t, defaultMaxJSAllocBytes)
+		rawVM := goja.New()
+
+		expr := `(() => {
+			const noSpread = [1, 2];
+			noSpread[Symbol.isConcatSpreadable] = false;
+			const spreadObj = { 0: "x", 1: "y", length: 2, [Symbol.isConcatSpreadable]: true };
+			const plainObj = { a: 1 };
+			return JSON.stringify([
+				[0].concat(noSpread),
+				noSpread.concat([3]),
+				[0].concat(spreadObj, plainObj, 42, "hi", null, undefined),
+			]);
+		})()`
+		assertParityString(t, wrappedVM, rawVM, "concat spreadable", expr)
+	})
+
+	t.Run("typedDynamicArray parity on fast path", func(t *testing.T) {
+		wrappedVM, _ := newAllocLimitedVM(t, defaultMaxJSAllocBytes)
+		rawVM := goja.New()
+
+		hits := make([]grepManyHit, 20)
+		for i := range hits {
+			hits[i] = grepManyHit{
+				File: fmt.Sprintf("pkg/file_%02d.go", i),
+				Line: i + 1,
+				Text: "func demo() {}",
+			}
+		}
+		props := map[string]any{"truncated": false}
+		if err := wrappedVM.Set("hits", toJSArrayWithProps(wrappedVM, hits, props)); err != nil {
+			t.Fatalf("set wrapped hits: %v", err)
+		}
+		if err := rawVM.Set("hits", toJSArrayWithProps(rawVM, hits, props)); err != nil {
+			t.Fatalf("set raw hits: %v", err)
+		}
+
+		expr := `JSON.stringify({
+			filtered: hits.filter(h => h.line % 5 === 0).map(h => h.file + ":" + h.line),
+			sum: hits.reduce((acc, h) => acc + h.line, 0),
+			sliced: hits.slice(2, 5).map(h => h.line),
+			hasLine10: hits.some(h => h.line === 10),
+			allPositive: hits.every(h => h.line > 0),
+			concatted: hits.slice(0, 2).concat([{ file: "extra.go", line: 99, text: "" }]).map(h => h.line),
+		})`
+		assertParityString(t, wrappedVM, rawVM, "typedDynamicArray", expr)
+	})
+}
+
+func BenchmarkProbe_ArrayProtoHardenedVsRaw(b *testing.B) {
+	setupPlain := func(hardened bool) *goja.Runtime {
+		vm := goja.New()
+		if hardened {
+			budget := newVMRegExpBudget()
+			installBuiltinAllocLimits(vm, defaultMaxJSAllocBytes, budget)
+		}
+		if _, err := vm.RunString(`
+			const arr = new Array(500);
+			for (let i = 0; i < 500; i++) arr[i] = i;
+		`); err != nil {
+			b.Fatal(err)
+		}
+		return vm
+	}
+
+	setupGrepHits := func(hardened bool) *goja.Runtime {
+		vm := goja.New()
+		if hardened {
+			budget := newVMRegExpBudget()
+			installBuiltinAllocLimits(vm, defaultMaxJSAllocBytes, budget)
+		}
+		items := make([]grepManyHit, 500)
+		for i := range items {
+			items[i] = grepManyHit{
+				File: fmt.Sprintf("pkg/mod/file_%03d.go", i),
+				Line: i + 1,
+				Text: "func example() error { return nil }",
+			}
+		}
+		if err := vm.Set("hits", toJSArrayWithProps(vm, items, map[string]any{"truncated": false})); err != nil {
+			b.Fatal(err)
+		}
+		return vm
+	}
+
+	cases := []struct {
+		name      string
+		setupHits bool
+		code      string
+	}{
+		{name: "map_500", code: `arr.map(x => x * 2 + 1).length`},
+		{name: "filter_500", code: `arr.filter(x => (x & 1) === 0).length`},
+		{name: "forEach_500", code: `(() => { let s = 0; arr.forEach(x => { s += x; }); return s; })()`},
+		{name: "reduce_500", code: `arr.reduce((a, x) => a + x, 0)`},
+		{name: "slice_500", code: `arr.slice(10, 490).length`},
+		{name: "grepManyHit_filter_map_500", setupHits: true, code: `hits.filter(h => (h.line & 1) === 0).map(h => h.file + ":" + h.line).length`},
+	}
+
+	for _, tc := range cases {
+		prog := goja.MustCompile(tc.name+".js", tc.code, false)
+		for _, mode := range []struct {
+			name     string
+			hardened bool
+		}{
+			{name: "Raw", hardened: false},
+			{name: "Hardened", hardened: true},
+		} {
+			b.Run(tc.name+"/"+mode.name, func(b *testing.B) {
+				var vm *goja.Runtime
+				if tc.setupHits {
+					vm = setupGrepHits(mode.hardened)
+				} else {
+					vm = setupPlain(mode.hardened)
+				}
+				b.ReportAllocs()
+				b.ResetTimer()
+				for range b.N {
+					if _, err := vm.RunProgram(prog); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
+
+func TestGojaLimits_ConcatGetterTOCTOU(t *testing.T) {
+	t.Run("element getter mutating later arg length fails fast with RangeError", func(t *testing.T) {
+		wrappedVM, _ := newAllocLimitedVM(t, defaultMaxJSAllocBytes)
+		start := time.Now()
+		_, err := wrappedVM.RunString(`(() => {
+			const a = [1];
+			const b = [];
+			Object.defineProperty(a, 0, {
+				enumerable: true,
+				get() {
+					b.length = 50000000;
+					return 1;
+				},
+			});
+			return a.concat(b);
+		})()`)
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("concat getter TOCTOU took too long: %v", elapsed)
+		}
+		if err == nil || !strings.Contains(err.Error(), "RangeError") {
+			t.Fatalf("expected RangeError for concat getter TOCTOU, got: %v", err)
+		}
+	})
+
+	t.Run("Symbol.isConcatSpreadable getter read once and cannot bypass limit", func(t *testing.T) {
+		wrappedVM, _ := newAllocLimitedVM(t, defaultMaxJSAllocBytes)
+		v, err := wrappedVM.RunString(`(() => {
+			let reads = 0;
+			const a = [1, 2];
+			Object.defineProperty(a, Symbol.isConcatSpreadable, {
+				get() {
+					reads++;
+					if (reads > 1) {
+						a.length = 50000000;
+						return true;
+					}
+					return undefined;
+				},
+			});
+			const out = a.concat([3]);
+			return JSON.stringify({ reads, len: out.length });
+		})()`)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got, want := v.String(), `{"reads":1,"len":3}`; got != want {
+			t.Fatalf("got %s, want %s", got, want)
+		}
+	})
+}

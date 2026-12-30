@@ -52,6 +52,11 @@ const maxJSApplyArgs int64 = 131072
 // RangeError instead of exhausting the Go call stack.
 const maxFlatRecursionDepth = 512
 
+// nativeArrayFastPathMaxLen caps the length of native Array / DynamicArray
+// receivers delegated directly to Goja's built-in Array.prototype methods so
+// no single native call exceeds one 4096-iteration deadline-polling quantum.
+const nativeArrayFastPathMaxLen int64 = 4096
+
 var (
 	gojaArrayBufferType = reflect.TypeOf(goja.ArrayBuffer{})
 	bigIntPtrType       = reflect.TypeOf((*big.Int)(nil))
@@ -2186,6 +2191,22 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 	}
 	arrProto := arrProtoVal.ToObject(vm)
 	maxElems := maxJSElems(maxBytes)
+	fastPathMaxLen := min(maxElems, nativeArrayFastPathMaxLen)
+	jsZeroVal := vm.ToValue(0)
+	callNative := func(fn goja.Callable, call goja.FunctionCall) goja.Value {
+		budget.checkDeadline(vm)
+		res, err := fn(call.This, call.Arguments...)
+		if err != nil {
+			rethrowGojaErr(vm, err)
+		}
+		return res
+	}
+	// canDelegateNativeArray matches Goja's *arrayObject and *dynamicArray
+	// (including typedDynamicArray[T]) and excludes Proxy (ClassName "Object" or
+	// "Function") and plain array-like objects whose length getter could mutate.
+	canDelegateNativeArray := func(o *goja.Object, l int64) bool {
+		return o.ClassName() == "Array" && l <= fastPathMaxLen
+	}
 
 	if origFill, ok := goja.AssertFunction(arrProto.Get("fill")); ok {
 		defineHardenedProp(arrProto, "fill", vm.ToValue(func(call goja.FunctionCall) goja.Value {
@@ -2198,6 +2219,9 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 			}
 			o := call.This.ToObject(vm)
 			l := toJSLength(o.Get("length"))
+			if canDelegateNativeArray(o, l) {
+				return callNative(origFill, call)
+			}
 
 			var k int64
 			if len(call.Arguments) > 1 && call.Arguments[1] != nil && !goja.IsUndefined(call.Arguments[1]) {
@@ -2383,9 +2407,12 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 				}
 				return res
 			}
-			reflectHas := getReflectHas()
 			o := call.This.ToObject(vm)
 			l := toJSLength(o.Get("length"))
+			if canDelegateNativeArray(o, l) {
+				return callNative(origSlice, call)
+			}
+			reflectHas := getReflectHas()
 
 			var k int64
 			if len(call.Arguments) > 0 && call.Arguments[0] != nil && !goja.IsUndefined(call.Arguments[0]) {
@@ -2436,9 +2463,16 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 				}
 				return res
 			}
-			reflectHas := getReflectHas()
 			o := call.This.ToObject(vm)
 			l := toJSLength(o.Get("length"))
+			var fastInsertCount int64
+			if len(call.Arguments) > 2 {
+				fastInsertCount = int64(len(call.Arguments) - 2)
+			}
+			if canDelegateNativeArray(o, l) && fastInsertCount <= fastPathMaxLen-l {
+				return callNative(origSplice, call)
+			}
+			reflectHas := getReflectHas()
 
 			var actualStart int64
 			if len(call.Arguments) > 0 && call.Arguments[0] != nil && !goja.IsUndefined(call.Arguments[0]) {
@@ -2557,9 +2591,12 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 				}
 				return res
 			}
-			reflectHas := getReflectHas()
 			o := call.This.ToObject(vm)
 			l := toJSLength(o.Get("length"))
+			if canDelegateNativeArray(o, l) {
+				return callNative(origMap, call)
+			}
+			reflectHas := getReflectHas()
 			cb, ok := goja.AssertFunction(call.Argument(0))
 			if !ok {
 				panic(vm.NewTypeError("%s is not a function", safeJSValueDesc(call.Argument(0))))
@@ -2701,9 +2738,12 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 				}
 				return res
 			}
-			reflectHas := getReflectHas()
 			o := call.This.ToObject(vm)
 			l := toJSLength(o.Get("length"))
+			if canDelegateNativeArray(o, l) {
+				return callNative(origFilter, call)
+			}
+			reflectHas := getReflectHas()
 			cb, ok := goja.AssertFunction(call.Argument(0))
 			if !ok {
 				panic(vm.NewTypeError("%s is not a function", safeJSValueDesc(call.Argument(0))))
@@ -2761,9 +2801,12 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 				}
 				return res
 			}
-			reflectHas := getReflectHas()
 			o := call.This.ToObject(vm)
 			l := toJSLength(o.Get("length"))
+			if canDelegateNativeArray(o, l) {
+				return callNative(origCopyWithin, call)
+			}
+			reflectHas := getReflectHas()
 
 			var to int64
 			if len(call.Arguments) > 0 && call.Arguments[0] != nil && !goja.IsUndefined(call.Arguments[0]) {
@@ -2829,9 +2872,12 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 				}
 				return res
 			}
-			reflectHas := getReflectHas()
 			o := call.This.ToObject(vm)
 			l := toJSLength(o.Get("length"))
+			if canDelegateNativeArray(o, l) {
+				return callNative(origReverse, call)
+			}
+			reflectHas := getReflectHas()
 			if l > maxElems {
 				throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.reverse", maxBytes)
 			}
@@ -2994,6 +3040,9 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 			}
 			o := call.This.ToObject(vm)
 			l := toJSLength(o.Get("length"))
+			if canDelegateNativeArray(o, l) {
+				return callNative(origIndexOf, call)
+			}
 			if l == 0 {
 				return vm.ToValue(-1)
 			}
@@ -3058,6 +3107,9 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 			}
 			o := call.This.ToObject(vm)
 			l := toJSLength(o.Get("length"))
+			if canDelegateNativeArray(o, l) {
+				return callNative(origLastIndexOf, call)
+			}
 			if l == 0 {
 				return vm.ToValue(-1)
 			}
@@ -3119,6 +3171,11 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 			}
 			o := call.This.ToObject(vm)
 			l := toJSLength(o.Get("length"))
+			// Goja's native Array.prototype.includes mishandles -0 in SameValueZero;
+			// keep +/-0 lookups on the guarded Go loop which implements SameValueZero.
+			if searchElem := call.Argument(0); canDelegateNativeArray(o, l) && (searchElem == nil || !searchElem.StrictEquals(jsZeroVal)) {
+				return callNative(origIncludes, call)
+			}
 			if l == 0 {
 				return vm.ToValue(false)
 			}
@@ -3175,6 +3232,9 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 			}
 			o := call.This.ToObject(vm)
 			l := toJSLength(o.Get("length"))
+			if canDelegateNativeArray(o, l) {
+				return callNative(origForEach, call)
+			}
 			cb, ok := goja.AssertFunction(call.Argument(0))
 			if !ok {
 				panic(vm.NewTypeError("%s is not a function", safeJSValueDesc(call.Argument(0))))
@@ -3222,6 +3282,9 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 			}
 			o := call.This.ToObject(vm)
 			l := toJSLength(o.Get("length"))
+			if canDelegateNativeArray(o, l) {
+				return callNative(origSome, call)
+			}
 			cb, ok := goja.AssertFunction(call.Argument(0))
 			if !ok {
 				panic(vm.NewTypeError("%s is not a function", safeJSValueDesc(call.Argument(0))))
@@ -3273,6 +3336,9 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 			}
 			o := call.This.ToObject(vm)
 			l := toJSLength(o.Get("length"))
+			if canDelegateNativeArray(o, l) {
+				return callNative(origEvery, call)
+			}
 			cb, ok := goja.AssertFunction(call.Argument(0))
 			if !ok {
 				panic(vm.NewTypeError("%s is not a function", safeJSValueDesc(call.Argument(0))))
@@ -3324,6 +3390,9 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 			}
 			o := call.This.ToObject(vm)
 			l := toJSLength(o.Get("length"))
+			if canDelegateNativeArray(o, l) {
+				return callNative(origReduce, call)
+			}
 			cb, ok := goja.AssertFunction(call.Argument(0))
 			if !ok {
 				panic(vm.NewTypeError("%s is not a function", safeJSValueDesc(call.Argument(0))))
@@ -3401,6 +3470,9 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 			}
 			o := call.This.ToObject(vm)
 			l := toJSLength(o.Get("length"))
+			if canDelegateNativeArray(o, l) {
+				return callNative(origReduceRight, call)
+			}
 			cb, ok := goja.AssertFunction(call.Argument(0))
 			if !ok {
 				panic(vm.NewTypeError("%s is not a function", safeJSValueDesc(call.Argument(0))))
@@ -3479,6 +3551,9 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 			o := call.This.ToObject(vm)
 			l := toJSLength(o.Get("length"))
 			argCount := int64(len(call.Arguments))
+			if canDelegateNativeArray(o, l) && argCount <= fastPathMaxLen-l {
+				return callNative(origUnshift, call)
+			}
 			if l > maxElems || argCount > maxElems-l {
 				throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.unshift", maxBytes)
 			}
@@ -3534,6 +3609,9 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 			}
 			o := call.This.ToObject(vm)
 			l := toJSLength(o.Get("length"))
+			if canDelegateNativeArray(o, l) {
+				return callNative(origShift, call)
+			}
 			if l == 0 {
 				if err := o.Set("length", int64(0)); err != nil {
 					rethrowGojaErr(vm, err)
@@ -5124,6 +5202,9 @@ func wrapTypedArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Valu
 			// Delegate a single element to origFill for exact Goja coercion (clamping, BigInt TypeError, single valueOf).
 			if _, err := origFill(v.obj, val, vm.ToValue(k), vm.ToValue(k+1)); err != nil {
 				rethrowGojaErr(vm, err)
+			}
+			if v.ab.Detached() {
+				return v.obj
 			}
 			if k+1 >= final {
 				return v.obj
