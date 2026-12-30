@@ -15,7 +15,7 @@ import (
 type vmHardeningFlags uint8
 
 const (
-	hardeningJSON        vmHardeningFlags = 1 << iota // JSON.stringify allocation cap
+	hardeningJSON        vmHardeningFlags = 1 << iota // JSON.stringify and JSON.parse allocation caps
 	hardeningTypedArray                               // ArrayBuffer, TypedArray ctors, %TypedArray%.from/join/iterators
 	hardeningRegExp                                   // RegExp ReDoS timeout & prototype-tampering guard
 	hardeningReflect                                  // Eagerly capture Reflect.has and RangeError before script runs
@@ -90,7 +90,7 @@ func classifyHardeningName(name string) vmHardeningFlags {
 	// Error constructor capture if script references RangeError directly.
 	case "RangeError":
 		return hardeningReflect
-	// JSON.stringify allocation cap.
+	// JSON.stringify and JSON.parse allocation caps.
 	case "JSON":
 		return hardeningJSON
 	// RegExp ReDoS guard (including String.prototype.match/matchAll/search which

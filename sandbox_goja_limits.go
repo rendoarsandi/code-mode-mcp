@@ -2,7 +2,10 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/big"
 	"reflect"
@@ -25,8 +28,9 @@ import (
 // Array.from, Array.prototype.join/toLocaleString/fill/concat/flat/slice/splice/map/flatMap/
 // filter/copyWithin/reverse/sort/toReversed/toSorted/toSpliced/with/indexOf/lastIndexOf/
 // includes/forEach/some/every/reduce/reduceRight/unshift/shift, %TypedArray%.prototype.join/
-// toLocaleString, JSON.stringify, encodeURIComponent, encodeURI, escape, ArrayBuffer, and
-// TypedArray constructors) to 16 MiB, well below the 64 MiB execLedger read quota.
+// toLocaleString, JSON.stringify, JSON.parse, encodeURIComponent, encodeURI, escape,
+// ArrayBuffer, and TypedArray constructors) to 16 MiB, well below the 64 MiB execLedger
+// read quota.
 const defaultMaxJSAllocBytes int64 = 16 * 1024 * 1024
 
 // maxJSApplyArgs caps the argument list length accepted by Function.prototype.apply,
@@ -222,13 +226,14 @@ func installBaselineAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegE
 	wrapFunctionProtoApply(vm, rangeErrorCtor, getTAMeta, maxBytes, budget)
 }
 
-// installJSONAllocLimits installs the JSON.stringify allocation cap on demand.
+// installJSONAllocLimits installs the JSON.stringify and JSON.parse allocation caps on demand.
 func installJSONAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegExpBudget) {
 	if vm == nil || maxBytes <= 0 {
 		return
 	}
 	rangeErrorCtor := budget.ensureRangeErrorCtor(vm)
 	wrapJSONStringify(vm, rangeErrorCtor, maxBytes, budget)
+	wrapJSONParse(vm, rangeErrorCtor, maxBytes, budget)
 }
 
 // installTypedArrayAllocLimits installs the %TypedArray%.prototype.join,
@@ -300,6 +305,15 @@ func throwRangeError(vm *goja.Runtime, rangeErrorCtor goja.Value, msg string) {
 func throwAllocRangeError(vm *goja.Runtime, rangeErrorCtor goja.Value, builtin string, maxBytes int64) {
 	msg := fmt.Sprintf("%s allocation exceeds limit of %d bytes", builtin, maxBytes)
 	throwRangeError(vm, rangeErrorCtor, msg)
+}
+
+func throwSyntaxError(vm *goja.Runtime, syntaxErrorCtor goja.Value, msg string) {
+	if syntaxErrorCtor != nil && !goja.IsUndefined(syntaxErrorCtor) {
+		if errObj, err := vm.New(syntaxErrorCtor, vm.ToValue(msg)); err == nil && errObj != nil {
+			panic(errObj)
+		}
+	}
+	panic(vm.NewGoError(fmt.Errorf("SyntaxError: %s", msg)))
 }
 
 func rethrowGojaErr(vm *goja.Runtime, err error) {
@@ -4489,6 +4503,252 @@ func (s *jsonStringifier) serializeObject(obj *goja.Object, indent string) {
 		s.b.writeString(stepback)
 	}
 	s.b.writeASCIIByte('}')
+}
+
+const (
+	maxJSONParseDepth      = 512
+	jsonParseContainerCost = int64(256)
+	jsonParseEntryCost     = int64(32)
+)
+
+func wrapJSONParse(vm *goja.Runtime, rangeErrorCtor goja.Value, maxBytes int64, budget *vmRegExpBudget) {
+	jsonVal := vm.Get("JSON")
+	if jsonVal == nil || goja.IsUndefined(jsonVal) {
+		return
+	}
+	jsonObj := jsonVal.ToObject(vm)
+	if _, ok := goja.AssertFunction(jsonObj.Get("parse")); !ok {
+		return
+	}
+
+	syntaxErrorCtor := vm.Get("SyntaxError")
+	var isArrayFn goja.Callable
+	if arrCtor := vm.Get("Array"); arrCtor != nil && !goja.IsUndefined(arrCtor) {
+		isArrayFn, _ = goja.AssertFunction(arrCtor.ToObject(vm).Get("isArray"))
+	}
+
+	defineHardenedProp(jsonObj, "parse", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		src := jsToStringChecked(vm, call.Argument(0))
+		if int64(len(src)) > maxBytes {
+			throwAllocRangeError(vm, rangeErrorCtor, "JSON.parse", maxBytes)
+		}
+
+		dec := json.NewDecoder(strings.NewReader(src))
+		dec.UseNumber()
+
+		p := &jsonParser{
+			vm:              vm,
+			budget:          budget,
+			rangeErrorCtor:  rangeErrorCtor,
+			syntaxErrorCtor: syntaxErrorCtor,
+			isArrayFn:       isArrayFn,
+			dec:             dec,
+			maxBytes:        maxBytes,
+		}
+
+		val, err := p.decodeValue()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				throwSyntaxError(vm, syntaxErrorCtor, fmt.Sprintf("Unexpected end of JSON input (%v)", err.Error()))
+			}
+			throwSyntaxError(vm, syntaxErrorCtor, err.Error())
+		}
+
+		if tok, err := dec.Token(); err != io.EOF {
+			if err != nil {
+				throwSyntaxError(vm, syntaxErrorCtor, err.Error())
+			}
+			throwSyntaxError(vm, syntaxErrorCtor, fmt.Sprintf("Unexpected token at the end: %v", tok))
+		}
+
+		if reviverVal := call.Argument(1); reviverVal != nil && !goja.IsUndefined(reviverVal) && !goja.IsNull(reviverVal) {
+			if reviver, ok := goja.AssertFunction(reviverVal); ok {
+				root := vm.NewObject()
+				_ = root.DefineDataProperty("", val, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
+				return p.reviveWalk(reviver, root, "")
+			}
+		}
+
+		return val
+	}))
+}
+
+type jsonParser struct {
+	vm              *goja.Runtime
+	budget          *vmRegExpBudget
+	rangeErrorCtor  goja.Value
+	syntaxErrorCtor goja.Value
+	isArrayFn       goja.Callable
+	dec             *json.Decoder
+	maxBytes        int64
+	allocBytes      int64
+	depth           int
+	ticks           int64
+	reviveDepth     int
+	reviveTicks     int64
+}
+
+func (p *jsonParser) charge(n int64) {
+	p.allocBytes += n
+	if p.allocBytes > p.maxBytes {
+		throwAllocRangeError(p.vm, p.rangeErrorCtor, "JSON.parse", p.maxBytes)
+	}
+}
+
+func (p *jsonParser) nextToken() (json.Token, error) {
+	if p.ticks&4095 == 0 {
+		p.budget.checkDeadline(p.vm)
+	}
+	p.ticks++
+	return p.dec.Token()
+}
+
+func (p *jsonParser) decodeValue() (goja.Value, error) {
+	tok, err := p.nextToken()
+	if err != nil {
+		return nil, err
+	}
+	return p.decodeToken(tok)
+}
+
+func (p *jsonParser) decodeToken(tok json.Token) (goja.Value, error) {
+	switch tok := tok.(type) {
+	case json.Delim:
+		switch tok {
+		case '{':
+			return p.decodeObject()
+		case '[':
+			return p.decodeArray()
+		}
+	case nil:
+		return goja.Null(), nil
+	case string:
+		p.charge(int64(len(tok)))
+		return p.vm.ToValue(tok), nil
+	case json.Number:
+		f, err := strconv.ParseFloat(string(tok), 64)
+		if err != nil && !errors.Is(err, strconv.ErrRange) {
+			return nil, err
+		}
+		if f >= -float64(maxJSSafeInt) && f <= float64(maxJSSafeInt) && math.Trunc(f) == f && !(f == 0 && math.Signbit(f)) {
+			return p.vm.ToValue(int64(f)), nil
+		}
+		return p.vm.ToValue(f), nil
+	case bool:
+		return p.vm.ToValue(tok), nil
+	}
+	return nil, fmt.Errorf("Unexpected token (%T): %v", tok, tok)
+}
+
+func (p *jsonParser) decodeObject() (*goja.Object, error) {
+	if p.depth >= maxJSONParseDepth {
+		throwRangeError(p.vm, p.rangeErrorCtor, fmt.Sprintf("JSON.parse nesting depth exceeds limit of %d", maxJSONParseDepth))
+	}
+	p.charge(jsonParseContainerCost)
+	p.depth++
+	defer func() { p.depth-- }()
+
+	obj := p.vm.NewObject()
+	for {
+		tok, err := p.nextToken()
+		if err != nil {
+			return nil, err
+		}
+		if delim, ok := tok.(json.Delim); ok && delim == '}' {
+			break
+		}
+		key, ok := tok.(string)
+		if !ok {
+			return nil, fmt.Errorf("Unexpected token (%T): %v", tok, tok)
+		}
+		p.charge(jsonParseEntryCost + int64(len(key)))
+
+		val, err := p.decodeValue()
+		if err != nil {
+			return nil, err
+		}
+		_ = obj.DefineDataProperty(key, val, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
+	}
+	return obj, nil
+}
+
+func (p *jsonParser) decodeArray() (*goja.Object, error) {
+	if p.depth >= maxJSONParseDepth {
+		throwRangeError(p.vm, p.rangeErrorCtor, fmt.Sprintf("JSON.parse nesting depth exceeds limit of %d", maxJSONParseDepth))
+	}
+	p.charge(jsonParseContainerCost)
+	p.depth++
+	defer func() { p.depth-- }()
+
+	var elems []any
+	for {
+		tok, err := p.nextToken()
+		if err != nil {
+			return nil, err
+		}
+		if delim, ok := tok.(json.Delim); ok && delim == ']' {
+			break
+		}
+		p.charge(jsonParseEntryCost)
+
+		val, err := p.decodeToken(tok)
+		if err != nil {
+			return nil, err
+		}
+		elems = append(elems, val)
+	}
+	return p.vm.NewArray(elems...), nil
+}
+
+func (p *jsonParser) reviveWalk(reviver goja.Callable, holder *goja.Object, name string) goja.Value {
+	if p.reviveTicks&4095 == 0 {
+		p.budget.checkDeadline(p.vm)
+	}
+	p.reviveTicks++
+
+	val := holder.Get(name)
+	if val == nil {
+		val = goja.Undefined()
+	}
+
+	if obj, ok := val.(*goja.Object); ok {
+		if p.reviveDepth >= maxJSONParseDepth {
+			throwRangeError(p.vm, p.rangeErrorCtor, fmt.Sprintf("JSON.parse reviver depth exceeds limit of %d", maxJSONParseDepth))
+		}
+		p.reviveDepth++
+		defer func() { p.reviveDepth-- }()
+
+		if isArrayValue(p.isArrayFn, obj) {
+			length := toJSLength(obj.Get("length"))
+			if length > maxJSElems(p.maxBytes) {
+				throwAllocRangeError(p.vm, p.rangeErrorCtor, "JSON.parse", p.maxBytes)
+			}
+			for i := int64(0); i < length; i++ {
+				elemName := intKey(i)
+				newEl := p.reviveWalk(reviver, obj, elemName)
+				if newEl == nil || goja.IsUndefined(newEl) {
+					_ = obj.Delete(elemName)
+				} else {
+					_ = obj.DefineDataProperty(elemName, newEl, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
+				}
+			}
+		} else {
+			for _, k := range obj.Keys() {
+				newVal := p.reviveWalk(reviver, obj, k)
+				if newVal == nil || goja.IsUndefined(newVal) {
+					_ = obj.Delete(k)
+				} else {
+					_ = obj.DefineDataProperty(k, newVal, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
+				}
+			}
+		}
+	}
+
+	res, err := reviver(holder, p.vm.ToValue(name), val)
+	if err != nil {
+		rethrowGojaErr(p.vm, err)
+	}
+	return res
 }
 
 func constructWithTarget(vm *goja.Runtime, reflectConstruct goja.Callable, target, proxyObj, newTarget *goja.Object, args []goja.Value) *goja.Object {
