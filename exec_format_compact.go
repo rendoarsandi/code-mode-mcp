@@ -569,6 +569,7 @@ const (
 	multilineMapEntryMultilineSlice
 	multilineMapEntrySearchSlice
 	multilineMapEntryTabularSlice
+	multilineMapEntryStringSlice
 	multilineMapEntryCheck
 	multilineMapEntryCheckAll
 	multilineMapEntryShellSlice
@@ -582,6 +583,7 @@ type multilineMapEntry struct {
 	multilineItems []multilineSliceItem
 	searchSlice    searchSlice
 	tabularSlice   tabularSlice
+	stringSlice    stringSliceView
 	checkVal       *checkResultView
 	checkAllVal    *checkAllResultView
 	shellSlice     []shellResultView
@@ -753,6 +755,18 @@ func classifyMultilineMapEntry(k string, v any) (multilineMapEntry, int) {
 			rawVal:       v,
 		}, ts.totalBytes
 	}
+	if sv, ok := extractStringSliceView(v); ok {
+		contrib := 0
+		if sv.kind == stringSliceMultiline {
+			contrib = sv.renderedLen
+		}
+		return multilineMapEntry{
+			key:         k,
+			kind:        multilineMapEntryStringSlice,
+			stringSlice: sv,
+			rawVal:      v,
+		}, contrib
+	}
 	if m, ok := v.(map[string]any); ok {
 		if chk, ok := extractCheckResultMap(m); ok {
 			return multilineMapEntry{
@@ -857,6 +871,8 @@ func formatClassifiedMultilineMapEntry(e multilineMapEntry) (string, bool) {
 		return formatSectionBlock(e.key, renderSearchSliceFull(e.searchSlice)), true
 	case multilineMapEntryTabularSlice:
 		return formatSectionBlock(e.key, renderTabularSliceFull(e.tabularSlice)), true
+	case multilineMapEntryStringSlice:
+		return formatSectionBlock(e.key, renderStringSliceFull(e.stringSlice)), true
 	case multilineMapEntryCheck:
 		return formatSectionBlock(e.key, renderCheckResultFull(*e.checkVal)), true
 	case multilineMapEntryCheckAll:
@@ -1048,6 +1064,22 @@ func compactClassifiedMultilineMapForBudget(cm *classifiedMultilineMap, budget i
 				hasFull:     true,
 				naturalSize: len(fullText),
 			}
+		case multilineMapEntryStringSlice:
+			natSize := len(k) + 9 + e.stringSlice.renderedLen
+			if natSize > avail {
+				entries[i] = secEntry{
+					idx:         i,
+					naturalSize: natSize,
+				}
+				continue
+			}
+			fullText := formatSectionBlock(k, renderStringSliceFull(e.stringSlice))
+			entries[i] = secEntry{
+				idx:         i,
+				fullText:    fullText,
+				hasFull:     true,
+				naturalSize: len(fullText),
+			}
 		case multilineMapEntryCheck:
 			body := renderCheckResultFull(*e.checkVal)
 			natSize := len(k) + 9 + len(body)
@@ -1214,6 +1246,18 @@ func compactClassifiedMultilineMapForBudget(cm *classifiedMultilineMap, budget i
 						part = hdr + compactedBody
 					} else {
 						part = hdr + trimPlainMultilineString(renderTabularSliceFull(e.tabularSlice), bodyLimit)
+					}
+				} else {
+					part = trimUTF8Prefix(hdr, max(share, 0))
+				}
+			case multilineMapEntryStringSlice:
+				hdr := "=== " + k + " ===\n"
+				bodyLimit := share - len(hdr)
+				if bodyLimit > 0 {
+					if compactedBody, _, _, ok := compactStringSliceForBudget(e.stringSlice, bodyLimit); ok {
+						part = hdr + compactedBody
+					} else {
+						part = hdr + trimPlainMultilineString(renderStringSliceFull(e.stringSlice), bodyLimit)
 					}
 				} else {
 					part = trimUTF8Prefix(hdr, max(share, 0))
@@ -4485,4 +4529,411 @@ func compactTabularSliceForBudget(ts tabularSlice, budget int) (string, int, boo
 	b.WriteByte('\n')
 	b.WriteString(body)
 	return b.String(), shown, truncated, true
+}
+
+type stringSliceKind uint8
+
+const (
+	stringSliceNone stringSliceKind = iota
+	stringSliceMultiline
+	stringSliceGroupedPaths
+	stringSliceLines
+)
+
+type groupedPathEntry struct {
+	dir  string // includes trailing '/' when grouped, or "" for root-level entries
+	base string
+}
+
+type stringSliceView struct {
+	kind        stringSliceKind
+	items       []string
+	grouped     []groupedPathEntry
+	renderedLen int
+}
+
+const stringSliceMinBytes = 120
+
+func hasSingleLineControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func splitPathDirBase(p string) (dir, base string) {
+	if p == "" {
+		return "", ""
+	}
+	searchEnd := len(p)
+	if p[searchEnd-1] == '/' {
+		searchEnd--
+	}
+	idx := strings.LastIndexByte(p[:searchEnd], '/')
+	if idx < 0 {
+		return "", p
+	}
+	return p[:idx+1], p[idx+1:]
+}
+
+func isNonPathSlashString(s string) bool {
+	if strings.Contains(s, "://") || strings.Contains(s, " / ") {
+		return true
+	}
+	// Reject purely numeric slash-separated values such as dates ("2026/01/01", "01/15/2026").
+	hasDigit := false
+	allDigitsOrSlash := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			hasDigit = true
+		} else if c != '/' {
+			allDigitsOrSlash = false
+			break
+		}
+	}
+	return hasDigit && allDigitsOrSlash
+}
+
+func groupPathsByDir(items []string) []groupedPathEntry {
+	out := make([]groupedPathEntry, len(items))
+	for i, p := range items {
+		dir, base := splitPathDirBase(p)
+		out[i] = groupedPathEntry{dir: dir, base: base}
+	}
+	return out
+}
+
+func groupedPathsRenderedLen(entries []groupedPathEntry) int {
+	total := 0
+	lastDir := ""
+	hasLast := false
+	for _, e := range entries {
+		if e.dir == "" {
+			if hasLast {
+				total++
+			}
+			total += len(e.base)
+			lastDir = ""
+			hasLast = true
+			continue
+		}
+		if !hasLast || e.dir != lastDir {
+			if hasLast {
+				total++
+			}
+			total += len(e.dir) + 4 + len(e.base) // dir + ":\n  " + base
+			lastDir = e.dir
+			hasLast = true
+		} else {
+			total += 3 + len(e.base) // "\n  " + base
+		}
+	}
+	return total
+}
+
+func writeGroupedPathEntries(b *strings.Builder, entries []groupedPathEntry) {
+	lastDir := ""
+	hasLast := false
+	for _, e := range entries {
+		if e.dir == "" {
+			if hasLast {
+				b.WriteByte('\n')
+			}
+			b.WriteString(e.base)
+			lastDir = ""
+			hasLast = true
+			continue
+		}
+		if !hasLast || e.dir != lastDir {
+			if hasLast {
+				b.WriteByte('\n')
+			}
+			b.WriteString(e.dir)
+			b.WriteString(":\n  ")
+			b.WriteString(e.base)
+			lastDir = e.dir
+			hasLast = true
+		} else {
+			b.WriteString("\n  ")
+			b.WriteString(e.base)
+		}
+	}
+}
+
+func multilineStringSliceRenderedLen(items []string) int {
+	if len(items) == 0 {
+		return 0
+	}
+	total := len(items) - 1
+	for i, s := range items {
+		total += 10 + decimalLen(i) // "=== [" + i + "] ==="
+		if trimmed := strings.TrimRight(s, "\n"); trimmed != "" {
+			total += 1 + len(trimmed)
+		}
+	}
+	return total
+}
+
+// extractStringSliceView inspects []string and homogeneous string []any slices and
+// classifies them as multiline plain-text blocks, directory-grouped path lists,
+// or newline-delimited lines when >= 120 bytes without ambiguous control chars.
+func extractStringSliceView(v any) (stringSliceView, bool) {
+	if v == nil {
+		return stringSliceView{}, false
+	}
+	var items []string
+	switch s := v.(type) {
+	case []string:
+		if len(s) == 0 {
+			return stringSliceView{}, false
+		}
+		items = s
+	case []any:
+		if len(s) == 0 {
+			return stringSliceView{}, false
+		}
+		if _, ok := s[0].(string); !ok {
+			return stringSliceView{}, false
+		}
+		items = make([]string, len(s))
+		for i, elem := range s {
+			str, ok := elem.(string)
+			if !ok {
+				return stringSliceView{}, false
+			}
+			items[i] = str
+		}
+	default:
+		return stringSliceView{}, false
+	}
+
+	totalBytes := 0
+	mlBytes := 0
+	hasNewline := false
+	hasControl := false
+	hasSlash := false
+	hasNonPathSlash := false
+	for _, s := range items {
+		totalBytes += len(s)
+		if strings.IndexByte(s, '\n') >= 0 {
+			hasNewline = true
+			mlBytes += len(s)
+			continue
+		}
+		if !hasControl && hasSingleLineControlChar(s) {
+			hasControl = true
+		}
+		if strings.IndexByte(s, '/') >= 0 {
+			hasSlash = true
+			if !hasNonPathSlash && isNonPathSlashString(s) {
+				hasNonPathSlash = true
+			}
+		}
+	}
+
+	if hasNewline {
+		if mlBytes < stringSliceMinBytes {
+			return stringSliceView{}, false
+		}
+		return stringSliceView{
+			kind:        stringSliceMultiline,
+			items:       items,
+			renderedLen: multilineStringSliceRenderedLen(items),
+		}, true
+	}
+	if hasControl || totalBytes < stringSliceMinBytes {
+		return stringSliceView{}, false
+	}
+	flatLen := totalBytes + len(items) - 1
+	if hasSlash && !hasNonPathSlash {
+		grouped := groupPathsByDir(items)
+		groupedLen := groupedPathsRenderedLen(grouped)
+		if groupedLen < flatLen {
+			return stringSliceView{
+				kind:        stringSliceGroupedPaths,
+				items:       items,
+				grouped:     grouped,
+				renderedLen: groupedLen,
+			}, true
+		}
+	}
+	return stringSliceView{
+		kind:        stringSliceLines,
+		items:       items,
+		renderedLen: flatLen,
+	}, true
+}
+
+func renderStringSliceFull(sv stringSliceView) string {
+	switch sv.kind {
+	case stringSliceMultiline:
+		var b strings.Builder
+		b.Grow(sv.renderedLen)
+		for i, s := range sv.items {
+			if i > 0 {
+				b.WriteByte('\n')
+			}
+			b.WriteString("=== [")
+			appendInt(&b, int64(i))
+			b.WriteString("] ===")
+			if trimmed := strings.TrimRight(s, "\n"); trimmed != "" {
+				b.WriteByte('\n')
+				b.WriteString(trimmed)
+			}
+		}
+		return b.String()
+	case stringSliceGroupedPaths:
+		var b strings.Builder
+		b.Grow(sv.renderedLen)
+		writeGroupedPathEntries(&b, sv.grouped)
+		return b.String()
+	case stringSliceLines:
+		return strings.Join(sv.items, "\n")
+	default:
+		return ""
+	}
+}
+
+func compactGroupedPathsForBudget(entries []groupedPathEntry, budget int) (string, int, bool, bool) {
+	n := len(entries)
+	if n == 0 || budget < 32 {
+		return "", 0, false, false
+	}
+	if n == 1 {
+		var b strings.Builder
+		writeGroupedPathEntries(&b, entries)
+		out := b.String()
+		if len(out) <= budget {
+			return out, 1, false, true
+		}
+		trimmed := trimPlainMultilineString(out, budget)
+		if len(trimmed) <= budget {
+			return trimmed, 1, true, true
+		}
+		return "", 0, false, false
+	}
+
+	markerWorstLen := len("\n... (+ more items)\n") + decimalLen(n)
+	if budget <= markerWorstLen+16 {
+		return "", 0, false, false
+	}
+	avail := budget - markerWorstLen
+	headBudget := avail
+	if avail >= 160 && n >= 4 {
+		headBudget = (avail * 7) / 10
+	}
+
+	headCount := 0
+	headUsed := 0
+	lastHeadDir := ""
+	for i := range n {
+		e := entries[i]
+		cost := 0
+		if e.dir == "" {
+			cost = len(e.base)
+			if headCount > 0 {
+				cost++
+			}
+		} else if headCount == 0 {
+			cost = len(e.dir) + 4 + len(e.base)
+		} else if e.dir != lastHeadDir {
+			cost = 1 + len(e.dir) + 4 + len(e.base)
+		} else {
+			cost = 3 + len(e.base)
+		}
+		if headUsed+cost > headBudget {
+			break
+		}
+		headUsed += cost
+		headCount++
+		lastHeadDir = e.dir
+	}
+
+	tailBudget := avail - headUsed
+	tailCount := 0
+	tailUsed := 0
+	nextTailDir := ""
+	for i := n - 1; i >= headCount; i-- {
+		e := entries[i]
+		cost := 0
+		if e.dir == "" {
+			cost = len(e.base)
+			if tailCount > 0 {
+				cost++
+			}
+		} else if tailCount == 0 {
+			cost = len(e.dir) + 4 + len(e.base)
+		} else if e.dir == nextTailDir {
+			cost = 3 + len(e.base)
+		} else {
+			cost = len(e.dir) + 4 + len(e.base) + 1
+		}
+		if tailUsed+cost > tailBudget {
+			break
+		}
+		tailUsed += cost
+		tailCount++
+		nextTailDir = e.dir
+	}
+
+	if headCount == 0 && tailCount == 0 {
+		return "", 0, false, false
+	}
+	omitted := n - headCount - tailCount
+	if omitted <= 0 {
+		var b strings.Builder
+		writeGroupedPathEntries(&b, entries)
+		out := b.String()
+		if len(out) <= budget {
+			return out, n, false, true
+		}
+		return "", 0, false, false
+	}
+
+	var b strings.Builder
+	b.Grow(min(budget, headUsed+tailUsed+markerWorstLen))
+	if headCount > 0 {
+		writeGroupedPathEntries(&b, entries[:headCount])
+		b.WriteByte('\n')
+	}
+	b.WriteString("... (+")
+	appendInt(&b, int64(omitted))
+	b.WriteString(" more items)")
+	if tailCount > 0 {
+		b.WriteByte('\n')
+		writeGroupedPathEntries(&b, entries[n-tailCount:])
+	}
+	out := b.String()
+	if len(out) > budget {
+		return "", 0, false, false
+	}
+	return out, headCount + tailCount, false, true
+}
+
+func compactStringSliceForBudget(sv stringSliceView, budget int) (string, int, bool, bool) {
+	switch sv.kind {
+	case stringSliceGroupedPaths:
+		return compactGroupedPathsForBudget(sv.grouped, budget)
+	case stringSliceLines:
+		return compactPlainBlocksForBudget(len(sv.items), budget, func(i int) string {
+			return sv.items[i]
+		})
+	case stringSliceMultiline:
+		items := make([]multilineSliceItem, len(sv.items))
+		for i, s := range sv.items {
+			items[i] = multilineSliceItem{
+				header:      fmt.Sprintf("=== [%d] ===", i),
+				text:        s,
+				isMultiline: strings.IndexByte(s, '\n') >= 0,
+			}
+		}
+		out, shown, ok := compactMultilineSliceForBudget(items, budget)
+		return out, shown, false, ok
+	default:
+		return "", 0, false, false
+	}
 }

@@ -1031,6 +1031,9 @@ func renderInlineResult(v any) string {
 	if ts, ok := extractTabularSlice(v); ok {
 		return renderTabularSliceFull(ts)
 	}
+	if sv, ok := extractStringSliceView(v); ok {
+		return renderStringSliceFull(sv)
+	}
 	return marshalCompactNoEscape(v)
 }
 
@@ -1064,6 +1067,9 @@ func renderInlineResultWithMeta(v any, budget int) (string, []renderedMapFieldSp
 	}
 	if ts, ok := extractTabularSlice(v); ok {
 		return renderTabularSliceFull(ts), nil, nil
+	}
+	if sv, ok := extractStringSliceView(v); ok {
+		return renderStringSliceFull(sv), nil, nil
 	}
 	return marshalCompactNoEscape(v), nil, nil
 }
@@ -1370,6 +1376,8 @@ func writeExecInlineResultBudgetedWithDiffs(b *strings.Builder, res ExecResult, 
 			compacted, shownItems, itemTruncated, okCompact = compactJobSummarySliceForBudget(jobItems, compactBudget)
 		} else if ts, isTab := extractTabularSlice(iv); isTab {
 			compacted, shownItems, itemTruncated, okCompact = compactTabularSliceForBudget(ts, compactBudget)
+		} else if sv, isStrSlice := extractStringSliceView(iv); isStrSlice {
+			compacted, shownItems, itemTruncated, okCompact = compactStringSliceForBudget(sv, compactBudget)
 		} else {
 			compacted, shownItems, okCompact = compactTopLevelJSONSliceForBudget(rv, compactBudget)
 		}
