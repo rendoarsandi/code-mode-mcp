@@ -634,4 +634,120 @@ func TestCodeExecDeclarativeInterleavedTargetAndLineRangeEdits(t *testing.T) {
 			t.Fatalf("expected rollback to preserve doc.txt, got %q", string(got))
 		}
 	})
+
+	t.Run("zero-delta target edit blocks overlapping line-range edit with atomic rollback", func(t *testing.T) {
+		ws := t.TempDir()
+		orig := "L1\nL2\nL3\nL4\nL5\n"
+		if err := os.WriteFile(filepath.Join(ws, "doc.txt"), []byte(orig), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// In-place target edit on line 2 followed by overlapping line-range edit 2..3 must fail and roll back.
+		var overlapEdits []StagedEdit
+		if err := json.Unmarshal([]byte(`[
+			{"path":"doc.txt","target":"L2","replacement":"L2_MOD"},
+			{"path":"doc.txt","startLine":2,"endLine":3,"replacement":"OVERWRITE"}
+		]`), &overlapEdits); err != nil {
+			t.Fatal(err)
+		}
+		res := runCodeExec(ExecRequest{Cwd: ws, Edits: overlapEdits})
+		if !strings.Contains(res.Error, "overlaps earlier edits[0]") || !res.RolledBack {
+			t.Fatalf("expected overlap rollback after zero-delta target edit, got %+v", res)
+		}
+		if got, _ := os.ReadFile(filepath.Join(ws, "doc.txt")); string(got) != orig {
+			t.Fatalf("expected atomic rollback to preserve doc.txt, got %q", string(got))
+		}
+
+		// replaceAll zero-delta target edit blocks modified lines (1 and 3) but allows untouched line 2.
+		replaceAllOrig := "L1 tok\nL2\nL3 tok\nL4\n"
+		if err := os.WriteFile(filepath.Join(ws, "all.txt"), []byte(replaceAllOrig), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var allNonOverlap []StagedEdit
+		if err := json.Unmarshal([]byte(`[
+			{"path":"all.txt","target":"tok","replacement":"TOK","replaceAll":true},
+			{"path":"all.txt","startLine":2,"endLine":2,"expectStart":"L2","replacement":"L2_OK"}
+		]`), &allNonOverlap); err != nil {
+			t.Fatal(err)
+		}
+		if r := runCodeExec(ExecRequest{Cwd: ws, Edits: allNonOverlap}); r.Error != "" {
+			t.Fatalf("unexpected error for non-overlapping line after replaceAll zero-delta edit: %s", r.Error)
+		}
+		if got, _ := os.ReadFile(filepath.Join(ws, "all.txt")); string(got) != "L1 TOK\nL2_OK\nL3 TOK\nL4\n" {
+			t.Fatalf("unexpected all.txt content: %q", string(got))
+		}
+
+		if err := os.WriteFile(filepath.Join(ws, "all.txt"), []byte(replaceAllOrig), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var allOverlap []StagedEdit
+		if err := json.Unmarshal([]byte(`[
+			{"path":"all.txt","target":"tok","replacement":"TOK","replaceAll":true},
+			{"path":"all.txt","startLine":3,"endLine":3,"replacement":"L3_OVERWRITE"}
+		]`), &allOverlap); err != nil {
+			t.Fatal(err)
+		}
+		if r := runCodeExec(ExecRequest{Cwd: ws, Edits: allOverlap}); !strings.Contains(r.Error, "overlaps earlier edits[0]") || !r.RolledBack {
+			t.Fatalf("expected overlap rollback on line 3 after replaceAll zero-delta edit, got %+v", r)
+		}
+		if got, _ := os.ReadFile(filepath.Join(ws, "all.txt")); string(got) != replaceAllOrig {
+			t.Fatalf("expected rollback on all.txt, got %q", string(got))
+		}
+
+		// Trailing-newline zero-delta target edit on line 2 does not falsely overlap line 3.
+		if err := os.WriteFile(filepath.Join(ws, "nl.txt"), []byte(orig), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var nlEdits []StagedEdit
+		if err := json.Unmarshal([]byte(`[
+			{"path":"nl.txt","target":"L2\n","replacement":"L2_NEW\n"},
+			{"path":"nl.txt","startLine":3,"endLine":3,"expectStart":"L3","replacement":"L3_OK"}
+		]`), &nlEdits); err != nil {
+			t.Fatal(err)
+		}
+		if r := runCodeExec(ExecRequest{Cwd: ws, Edits: nlEdits}); r.Error != "" {
+			t.Fatalf("unexpected error for trailing-newline zero-delta edit: %s", r.Error)
+		}
+		if got, _ := os.ReadFile(filepath.Join(ws, "nl.txt")); string(got) != "L1\nL2_NEW\nL3_OK\nL4\nL5\n" {
+			t.Fatalf("unexpected nl.txt content: %q", string(got))
+		}
+
+		// Soft and optional line-range edits overlapping a zero-delta target edit skip cleanly.
+		if err := os.WriteFile(filepath.Join(ws, "soft.txt"), []byte(orig), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var softEdits []StagedEdit
+		if err := json.Unmarshal([]byte(`[
+			{"path":"soft.txt","target":"L2","replacement":"L2_MOD"},
+			{"path":"soft.txt","startLine":2,"endLine":2,"replacement":"SKIPPED_SOFT","soft":true},
+			{"path":"soft.txt","startLine":2,"endLine":3,"replacement":"SKIPPED_OPT","optional":true}
+		]`), &softEdits); err != nil {
+			t.Fatal(err)
+		}
+		if r := runCodeExec(ExecRequest{Cwd: ws, Edits: softEdits}); r.Error != "" {
+			t.Fatalf("expected soft/optional overlapping line-range edits to skip cleanly, got: %s", r.Error)
+		}
+		if got, _ := os.ReadFile(filepath.Join(ws, "soft.txt")); string(got) != "L1\nL2_MOD\nL3\nL4\nL5\n" {
+			t.Fatalf("unexpected soft.txt content: %q", string(got))
+		}
+
+		// Skipped target edits (!applied via optional or soft) must not block later line-range edits.
+		if err := os.WriteFile(filepath.Join(ws, "noop.txt"), []byte(orig), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var noopEdits []StagedEdit
+		if err := json.Unmarshal([]byte(`[
+			{"path":"noop.txt","target":"NONEXISTENT","replacement":"X","optional":true},
+			{"path":"noop.txt","target":"L2","replacement":"L2_SOFT","expectCount":2,"soft":true},
+			{"path":"noop.txt","startLine":2,"endLine":2,"expectStart":"L2","replacement":"L2_UPDATED"}
+		]`), &noopEdits); err != nil {
+			t.Fatal(err)
+		}
+		if r := runCodeExec(ExecRequest{Cwd: ws, Edits: noopEdits}); r.Error != "" {
+			t.Fatalf("expected unapplied target edits not to block line-range edit, got: %s", r.Error)
+		}
+		if got, _ := os.ReadFile(filepath.Join(ws, "noop.txt")); string(got) != "L1\nL2_UPDATED\nL3\nL4\nL5\n" {
+			t.Fatalf("unexpected noop.txt content: %q", string(got))
+		}
+	})
 }
