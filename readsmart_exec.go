@@ -43,6 +43,18 @@ func putReadSmartBuf(p *[]byte) {
 	readSmartBufPool.Put(p)
 }
 
+func borrowReadSmartSlice(n int) (*[]byte, []byte) {
+	p := getReadSmartBuf()
+	b := *p
+	if cap(b) < n {
+		b = make([]byte, n)
+	} else {
+		b = b[:n]
+	}
+	*p = b
+	return p, b
+}
+
 func readAtMost(r io.Reader, buf []byte) (int, error) {
 	total := 0
 	for total < len(buf) {
@@ -76,12 +88,22 @@ func (s *sandbox) readSmartBoundedFromOpenFile(f io.ReadSeeker, rel string, file
 	}
 	headCap = min(headCap, fileSize)
 
-	var headBuf []byte
+	var (
+		headBufPtr *[]byte
+		headBuf    []byte
+		tailBufPtr *[]byte
+		tailBuf    []byte
+	)
+	defer func() {
+		putReadSmartBuf(headBufPtr)
+		putReadSmartBuf(tailBufPtr)
+	}()
+
 	if headCap > 0 {
 		if headCap > s.remainingReadQuota() {
 			return readSmartEntry{}, readQuotaExceededError()
 		}
-		headBuf = make([]byte, headCap)
+		headBufPtr, headBuf = borrowReadSmartSlice(int(headCap))
 		headN, err := readAtMost(f, headBuf)
 		if qErr := s.chargeReadQuota(int64(headN)); qErr != nil {
 			return readSmartEntry{}, qErr
@@ -90,8 +112,11 @@ func (s *sandbox) readSmartBoundedFromOpenFile(f io.ReadSeeker, rel string, file
 			return readSmartEntry{}, err
 		}
 		headBuf = headBuf[:headN]
+		*headBufPtr = headBuf
 		if int64(headN) >= fileSize {
-			return readSmartEntry{Rel: rel, Data: headBuf}, nil
+			owned := headBufPtr
+			headBufPtr = nil
+			return readSmartEntry{Rel: rel, Data: headBuf, pooledBuf: owned}, nil
 		}
 	}
 
@@ -99,7 +124,6 @@ func (s *sandbox) readSmartBoundedFromOpenFile(f io.ReadSeeker, rel string, file
 	if opts.TailLines <= 0 {
 		tailCap = 0
 	}
-	var tailBuf []byte
 	if tailCap > 0 && int64(len(headBuf)) < fileSize {
 		tailStart := fileSize - tailCap
 		if tailStart <= int64(len(headBuf)) {
@@ -108,18 +132,29 @@ func (s *sandbox) readSmartBoundedFromOpenFile(f io.ReadSeeker, rel string, file
 			if remBytes > s.remainingReadQuota() {
 				return readSmartEntry{}, readQuotaExceededError()
 			}
-			remBuf := make([]byte, remBytes)
-			remN, err := readAtMost(f, remBuf)
+			need := len(headBuf) + int(remBytes)
+			if headBufPtr == nil {
+				headBufPtr, headBuf = borrowReadSmartSlice(need)
+				headBuf = headBuf[:0]
+			} else if cap(headBuf) < need {
+				grown := make([]byte, len(headBuf), need)
+				copy(grown, headBuf)
+				headBuf = grown
+				*headBufPtr = headBuf
+			}
+			remDst := headBuf[len(headBuf):need]
+			remN, err := readAtMost(f, remDst)
 			if qErr := s.chargeReadQuota(int64(remN)); qErr != nil {
 				return readSmartEntry{}, qErr
 			}
 			if err != nil {
 				return readSmartEntry{}, err
 			}
-			full := make([]byte, len(headBuf)+remN)
-			copy(full, headBuf)
-			copy(full[len(headBuf):], remBuf[:remN])
-			return readSmartEntry{Rel: rel, Data: full}, nil
+			full := headBuf[:len(headBuf)+remN]
+			*headBufPtr = full
+			owned := headBufPtr
+			headBufPtr = nil
+			return readSmartEntry{Rel: rel, Data: full, pooledBuf: owned}, nil
 		}
 
 		if tailCap > s.remainingReadQuota() {
@@ -128,7 +163,7 @@ func (s *sandbox) readSmartBoundedFromOpenFile(f io.ReadSeeker, rel string, file
 		if _, err := f.Seek(tailStart, io.SeekStart); err != nil {
 			return readSmartEntry{}, err
 		}
-		tailBuf = make([]byte, tailCap)
+		tailBufPtr, tailBuf = borrowReadSmartSlice(int(tailCap))
 		tailN, err := readAtMost(f, tailBuf)
 		if qErr := s.chargeReadQuota(int64(tailN)); qErr != nil {
 			return readSmartEntry{}, qErr
@@ -137,15 +172,30 @@ func (s *sandbox) readSmartBoundedFromOpenFile(f io.ReadSeeker, rel string, file
 			return readSmartEntry{}, err
 		}
 		tailBuf = tailBuf[:tailN]
+		*tailBufPtr = tailBuf
 	}
 
-	return readSmartEntry{
+	headBytes, headCount := trimBoundedHeadBytes(headBuf, opts.HeadLines, int64(len(headBuf)) < fileSize)
+	tailBytes, tailCount := trimBoundedTailBytes(tailBuf, true, opts.TailLines)
+
+	entry := readSmartEntry{
 		Rel:       rel,
 		Bounded:   true,
 		ByteSize:  fileSize,
-		HeadLines: extractBoundedHeadLines(headBuf, opts.HeadLines, int64(len(headBuf)) < fileSize),
-		TailLines: extractBoundedTailLines(tailBuf, true, opts.TailLines),
-	}, nil
+		HeadBytes: headBytes,
+		HeadCount: headCount,
+		TailBytes: tailBytes,
+		TailCount: tailCount,
+	}
+	if headCount > 0 && headBufPtr != nil {
+		entry.pooledBuf = headBufPtr
+		headBufPtr = nil
+	}
+	if tailCount > 0 && tailBufPtr != nil {
+		entry.pooledTailBuf = tailBufPtr
+		tailBufPtr = nil
+	}
+	return entry, nil
 }
 
 func (s *sandbox) readSmartEntry(abs, rel string, opts readSmartOptions, shareHint int) (readSmartEntry, error) {

@@ -361,3 +361,396 @@ func TestAppendNumberedLinesFromBytesParity(t *testing.T) {
 		t.Fatalf("prepareReadSmartEntry lineCount = %d, want 4", pe.lineCount)
 	}
 }
+
+func TestReadSmartBoundedPoolLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	realRoot, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		realRoot = dir
+	}
+
+	makeLogContent := func(tag string, lines int) []byte {
+		var sb strings.Builder
+		for i := range lines {
+			fmt.Fprintf(&sb, "2026-01-01T00:00:%02dZ INFO [%s] log entry line %05d payload=abcdefghijklmnopqrstuvwxyz\n", i%60, tag, i+1)
+		}
+		return []byte(sb.String())
+	}
+
+	for i := range 8 {
+		name := fmt.Sprintf("bounded_%02d.log", i)
+		mustWriteFile(t, filepath.Join(dir, name), string(makeLogContent(fmt.Sprintf("f%02d", i), 600)))
+	}
+	stagedLogContent := makeLogContent("staged", 600)
+	stagedLogCopy := append([]byte(nil), stagedLogContent...)
+	stagedLogAbs := filepath.Join(realRoot, "staged_bounded.log")
+
+	newSB := func(ctx context.Context) *sandbox {
+		return &sandbox{
+			ctx:             ctx,
+			root:            dir,
+			realRoot:        realRoot,
+			originals:       make(map[string]origFileSnap),
+			absByRel:        make(map[string]string),
+			committedOnDisk: make(map[string]bool),
+			staged: map[string][]byte{
+				stagedLogAbs: stagedLogContent,
+			},
+			ledger: newExecLedger(),
+		}
+	}
+
+	t.Run("dual_buffer_release_and_idempotent_double_release", func(t *testing.T) {
+		sb := newSB(context.Background())
+		opts := normalizeReadSmartOptions(readSmartOptions{MaxBytes: 8200, HeadLines: 20, TailLines: 10, Symbols: false})
+		abs := filepath.Join(dir, "bounded_00.log")
+
+		entry, err := sb.readSmartEntry(abs, "bounded_00.log", opts, 8200)
+		if err != nil {
+			t.Fatalf("readSmartEntry(bounded_00.log) failed: %v", err)
+		}
+		if !entry.Bounded {
+			t.Fatalf("expected bounded entry for large log file")
+		}
+		if entry.pooledBuf == nil || entry.pooledTailBuf == nil {
+			t.Fatalf("expected both pooledBuf and pooledTailBuf to be attached, got head=%v tail=%v", entry.pooledBuf != nil, entry.pooledTailBuf != nil)
+		}
+		if entry.pooledBuf == entry.pooledTailBuf {
+			t.Fatalf("pooledBuf and pooledTailBuf must be distinct pool buffers")
+		}
+		if entry.HeadCount != 20 || entry.TailCount != 10 {
+			t.Fatalf("unexpected counts: HeadCount=%d TailCount=%d, want 20 and 10", entry.HeadCount, entry.TailCount)
+		}
+		if entry.HeadLines != nil || entry.TailLines != nil {
+			t.Fatalf("bounded entry should not populate []string HeadLines/TailLines")
+		}
+
+		// Verify formatted output matches legacy []string bounded outline formatter.
+		raw, err := os.ReadFile(abs)
+		if err != nil {
+			t.Fatalf("ReadFile failed: %v", err)
+		}
+		windowCap := min(max(8200, readSmartMinWindowBytes), readSmartMaxWindowBytes)
+		wantHead := extractBoundedHeadLines(raw[:windowCap], opts.HeadLines, windowCap < len(raw))
+		wantTail := extractBoundedTailLines(raw[len(raw)-windowCap:], true, opts.TailLines)
+		want := formatReadSmartBoundedOutline("bounded_00.log", int64(len(raw)), wantHead, wantTail, 8200, opts)
+
+		var got strings.Builder
+		appendReadSmartBoundedOutlineFromBytes(&got, entry.Rel, entry.ByteSize, entry.HeadBytes, entry.HeadCount, entry.TailBytes, entry.TailCount, 8200, opts)
+		if got.String() != want {
+			t.Fatalf("bounded outline mismatch:\ngot:\n%s\nwant:\n%s", got.String(), want)
+		}
+
+		entry.release()
+		if entry.pooledBuf != nil || entry.pooledTailBuf != nil || entry.HeadBytes != nil || entry.HeadCount != 0 || entry.TailBytes != nil || entry.TailCount != 0 || entry.Data != nil {
+			t.Fatalf("first release() did not clear dual-buffer bounded fields")
+		}
+		entry.release() // idempotent double-release
+	})
+
+	t.Run("fit_in_head_buf_ownership_transfer", func(t *testing.T) {
+		sb := newSB(context.Background())
+		payload := makeLogContent("small", 25) // ~2.2 KiB < readSmartMinWindowBytes (4096)
+		opts := normalizeReadSmartOptions(readSmartOptions{MaxBytes: 1024, HeadLines: 10, TailLines: 5})
+
+		entry, err := sb.readSmartBoundedFromOpenFile(bytes.NewReader(payload), "small.log", int64(len(payload)), opts, 1024)
+		if err != nil {
+			t.Fatalf("readSmartBoundedFromOpenFile failed: %v", err)
+		}
+		if entry.Bounded {
+			t.Fatalf("expected fit-in-headBuf to promote to full entry (Bounded=false)")
+		}
+		if entry.pooledBuf == nil || entry.pooledTailBuf != nil {
+			t.Fatalf("expected pooledBuf != nil and pooledTailBuf == nil, got head=%v tail=%v", entry.pooledBuf != nil, entry.pooledTailBuf != nil)
+		}
+		if !bytes.Equal(entry.Data, payload) {
+			t.Fatalf("promoted entry data mismatch: got %d bytes, want %d bytes", len(entry.Data), len(payload))
+		}
+		entry.release()
+		if entry.pooledBuf != nil || entry.Data != nil {
+			t.Fatalf("release() did not clear promoted entry fields")
+		}
+		entry.release()
+	})
+
+	t.Run("overlap_promotion_with_head_and_zero_head", func(t *testing.T) {
+		sb := newSB(context.Background())
+		// 6000 bytes with windowCap=4096 => headCap=4096, tailStart=1904 <= 4096 (overlap promotion).
+		payload := makeLogContent("overlap", 70)
+		if len(payload) <= readSmartMinWindowBytes || len(payload) >= 2*readSmartMinWindowBytes {
+			t.Fatalf("test payload size %d not in (4096, 8192)", len(payload))
+		}
+		opts := normalizeReadSmartOptions(readSmartOptions{MaxBytes: 4096, HeadLines: 10, TailLines: 10})
+		entry, err := sb.readSmartBoundedFromOpenFile(bytes.NewReader(payload), "overlap.log", int64(len(payload)), opts, 4096)
+		if err != nil {
+			t.Fatalf("overlap readSmartBoundedFromOpenFile failed: %v", err)
+		}
+		if entry.Bounded {
+			t.Fatalf("expected overlap read to promote to full entry (Bounded=false)")
+		}
+		if entry.pooledBuf == nil || entry.pooledTailBuf != nil {
+			t.Fatalf("expected pooledBuf != nil and pooledTailBuf == nil on overlap promotion")
+		}
+		if !bytes.Equal(entry.Data, payload) {
+			t.Fatalf("overlap promoted data mismatch")
+		}
+		entry.release()
+		entry.release()
+
+		// HeadLines=0 with fileSize <= tailCap: headBufPtr starts nil, overlap path borrows and promotes pooledBuf.
+		smallPayload := makeLogContent("tailonly", 30) // < 4096 bytes
+		tailOnlyOpts := readSmartOptions{MaxBytes: 2048, HeadLines: 0, TailLines: 10}
+		entry2, err := sb.readSmartBoundedFromOpenFile(bytes.NewReader(smallPayload), "tailonly.log", int64(len(smallPayload)), tailOnlyOpts, 2048)
+		if err != nil {
+			t.Fatalf("tail-only overlap readSmartBoundedFromOpenFile failed: %v", err)
+		}
+		if entry2.Bounded || entry2.pooledBuf == nil || entry2.pooledTailBuf != nil {
+			t.Fatalf("expected tail-only overlap promotion with pooledBuf, got Bounded=%v head=%v tail=%v", entry2.Bounded, entry2.pooledBuf != nil, entry2.pooledTailBuf != nil)
+		}
+		if !bytes.Equal(entry2.Data, smallPayload) {
+			t.Fatalf("tail-only overlap promoted data mismatch")
+		}
+		entry2.release()
+		entry2.release()
+	})
+
+	t.Run("bounded_mid_wave_error_and_cancel_cleanup", func(t *testing.T) {
+		pathsWithErr := []string{
+			"bounded_00.log", "bounded_01.log", "staged_bounded.log", "bounded_02.log",
+			"bounded_03.log", "does_not_exist.log", "bounded_04.log", "bounded_05.log",
+		}
+		sb := newSB(context.Background())
+		_, err := sb.readSmartFiles(pathsWithErr, readSmartOptions{MaxBytes: 8200, Symbols: false, Optional: false})
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected os.ErrNotExist mid-wave, got %v", err)
+		}
+		if !bytes.Equal(stagedLogContent, stagedLogCopy) {
+			t.Fatalf("mid-wave bounded error mutated staged bytes")
+		}
+
+		// Subsequent valid parallel batch must produce identical output across pooled runs.
+		validPaths := []string{
+			"bounded_00.log", "staged_bounded.log", "bounded_01.log", "bounded_02.log",
+			"bounded_03.log", "bounded_04.log", "bounded_05.log", "bounded_06.log",
+		}
+		sb1 := newSB(context.Background())
+		first, err := sb1.readSmartFiles(validPaths, readSmartOptions{MaxBytes: 8200, Symbols: false})
+		if err != nil {
+			t.Fatalf("first valid bounded batch failed: %v", err)
+		}
+		sb2 := newSB(context.Background())
+		second, err := sb2.readSmartFiles(validPaths, readSmartOptions{MaxBytes: 8200, Symbols: false})
+		if err != nil {
+			t.Fatalf("second valid bounded batch failed: %v", err)
+		}
+		if first != second {
+			t.Fatalf("bounded parallel batch output differed across pooled runs")
+		}
+		if !bytes.Equal(stagedLogContent, stagedLogCopy) {
+			t.Fatalf("bounded parallel batch mutated staged bytes")
+		}
+
+		// Context cancellation mid-wave on bounded files.
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		sb3 := newSB(ctx)
+		_, err = sb3.readSmartFiles(validPaths, readSmartOptions{MaxBytes: 8200, Symbols: false})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if !bytes.Equal(stagedLogContent, stagedLogCopy) {
+			t.Fatalf("context cancellation mutated staged bytes")
+		}
+	})
+}
+
+func TestReadSmartByteStreamingParity(t *testing.T) {
+	samples := []struct {
+		name string
+		data []byte
+	}{
+		{"nil", nil},
+		{"empty", []byte{}},
+		{"single_nl", []byte("\n")},
+		{"double_nl", []byte("\n\n")},
+		{"no_nl", []byte("single-long-line-without-newline")},
+		{"single_line_nl", []byte("only-line\n")},
+		{"multi_no_trailing", []byte("alpha\nbeta\ngamma\npartial")},
+		{"multi_trailing", []byte("alpha\nbeta\ngamma\n")},
+		{"multi_blank_tail", []byte("alpha\n\n")},
+		{"partial_start_only", []byte("partial-only")},
+		{"partial_start_empty_after", []byte("partial\n")},
+		{"partial_start_one_blank", []byte("partial\n\n")},
+		{"partial_start_multi", []byte("partial\nline-1\nline-2\nline-3\n")},
+		{"partial_start_no_trailing", []byte("partial\nline-1\nline-2\nline-3")},
+		{"crlf", []byte("first\r\nsecond\r\nthird\r\nfourth\r\n")},
+		{"many_lines", []byte("1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n")},
+	}
+
+	t.Run("bounded_head_parity", func(t *testing.T) {
+		for _, tc := range samples {
+			for _, truncatedEnd := range []bool{false, true} {
+				for _, maxLines := range []int{0, 1, 2, 5, 30} {
+					wantLines := extractBoundedHeadLines(tc.data, maxLines, truncatedEnd)
+					trimmed, count := trimBoundedHeadBytes(tc.data, maxLines, truncatedEnd)
+					if count != len(wantLines) {
+						t.Fatalf("case=%s trunc=%v max=%d: count=%d want=%d", tc.name, truncatedEnd, maxLines, count, len(wantLines))
+					}
+					for _, maxBytes := range []int{0, 5, 12, 24, 64, 512} {
+						var wantB, gotB strings.Builder
+						appendBoundedNumberedLinesAt(&wantB, wantLines, 1, maxBytes)
+						appendBoundedNumberedLinesFromBytes(&gotB, trimmed, 1, count, maxBytes)
+						if gotB.String() != wantB.String() {
+							t.Fatalf("head stream mismatch case=%s trunc=%v max=%d maxBytes=%d:\ngot:  %q\nwant: %q",
+								tc.name, truncatedEnd, maxLines, maxBytes, gotB.String(), wantB.String())
+						}
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("bounded_tail_parity", func(t *testing.T) {
+		for _, tc := range samples {
+			for _, partialStart := range []bool{false, true} {
+				for _, maxLines := range []int{0, 1, 2, 5, 15} {
+					wantLines := extractBoundedTailLines(tc.data, partialStart, maxLines)
+					trimmed, count := trimBoundedTailBytes(tc.data, partialStart, maxLines)
+					if count != len(wantLines) {
+						t.Fatalf("case=%s partial=%v max=%d: count=%d want=%d", tc.name, partialStart, maxLines, count, len(wantLines))
+					}
+					for _, maxBytes := range []int{0, 5, 12, 24, 64, 512} {
+						var wantB, gotB strings.Builder
+						appendBoundedUnnumberedLines(&wantB, wantLines, maxBytes)
+						appendBoundedUnnumberedLinesFromBytes(&gotB, trimmed, count, maxBytes)
+						if gotB.String() != wantB.String() {
+							t.Fatalf("tail stream mismatch case=%s partial=%v max=%d maxBytes=%d:\ngot:  %q\nwant: %q",
+								tc.name, partialStart, maxLines, maxBytes, gotB.String(), wantB.String())
+						}
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("first_and_last_n_lines_parity", func(t *testing.T) {
+		for _, tc := range samples {
+			for _, n := range []int{0, 1, 2, 5, 20} {
+				wantFirst := extractFirstNLinesFromBytes(tc.data, n)
+				wantLast := extractLastNLinesFromBytes(tc.data, n)
+				lastBytes, lastCount := trimLastNLinesBytes(tc.data, n)
+				if lastCount != len(wantLast) {
+					t.Fatalf("trimLastNLinesBytes case=%s n=%d: count=%d want=%d", tc.name, n, lastCount, len(wantLast))
+				}
+				for _, maxBytes := range []int{0, 8, 25, 256} {
+					var wantFB, gotFB strings.Builder
+					appendBoundedNumberedLinesAt(&wantFB, wantFirst, 1, maxBytes)
+					appendBoundedNumberedLinesFromBytes(&gotFB, tc.data, 1, n, maxBytes)
+					if gotFB.String() != wantFB.String() {
+						t.Fatalf("firstN stream mismatch case=%s n=%d maxBytes=%d:\ngot:  %q\nwant: %q",
+							tc.name, n, maxBytes, gotFB.String(), wantFB.String())
+					}
+
+					var wantLB, gotLB strings.Builder
+					appendBoundedNumberedLinesAt(&wantLB, wantLast, 10, maxBytes)
+					appendBoundedNumberedLinesFromBytes(&gotLB, lastBytes, 10, lastCount, maxBytes)
+					if gotLB.String() != wantLB.String() {
+						t.Fatalf("lastN stream mismatch case=%s n=%d maxBytes=%d:\ngot:  %q\nwant: %q",
+							tc.name, n, maxBytes, gotLB.String(), wantLB.String())
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("bounded_outline_and_symbols_outline_parity", func(t *testing.T) {
+		headRaw := []byte("alpha\nbeta\ngamma\ndelta\nepsilon\npartial")
+		tailRaw := []byte("partial\nomega-1\nomega-2\nomega-3\nomega-4\n")
+		headLines := extractBoundedHeadLines(headRaw, 5, true)
+		tailLines := extractBoundedTailLines(tailRaw, true, 4)
+		headBytes, headCount := trimBoundedHeadBytes(headRaw, 5, true)
+		tailBytes, tailCount := trimBoundedTailBytes(tailRaw, true, 4)
+
+		for _, opts := range []readSmartOptions{
+			{HeadLines: 3, TailLines: 2},
+			{HeadLines: 5, TailLines: 4},
+			{HeadLines: 0, TailLines: 2},
+			{HeadLines: 3, TailLines: 0},
+		} {
+			for _, share := range []int{0, 80, 120, 130, 150, 220, 500} {
+				want := formatReadSmartBoundedOutline("huge.log", 123456, headLines, tailLines, share, opts)
+				var got strings.Builder
+				appendReadSmartBoundedOutlineFromBytes(&got, "huge.log", 123456, headBytes, headCount, tailBytes, tailCount, share, opts)
+				if got.String() != want {
+					t.Fatalf("bounded outline parity mismatch opts=%+v share=%d:\ngot:\n%s\nwant:\n%s", opts, share, got.String(), want)
+				}
+			}
+		}
+
+		// Verify appendReadSmartOutlineWithSymbolsFrom with lines==nil matches lines!=nil both with and without symbols.
+		goSrc := []byte("package demo\n\nfunc Alpha(x int) int {\n\treturn x + 1\n}\n\nfunc Beta() {}\n\n// tail line 1\n// tail line 2\n")
+		goLines := strings.Split(string(goSrc), "\n")
+		syms := extractSymbolsFromBytesInto("demo.go", goSrc, nil)
+		for _, withSyms := range []bool{false, true} {
+			var preSyms []symbolInfo
+			if withSyms {
+				preSyms = syms
+			}
+			for _, share := range []int{100, 180, 260, 400, 800} {
+				opts := readSmartOptions{HeadLines: 4, TailLines: 3, Symbols: withSyms}
+				want := formatReadSmartOutlineWithSymbolsFrom("demo.go", string(goSrc), nil, goLines, len(goLines), preSyms, true, len(goSrc), share, opts)
+				got := formatReadSmartOutlineWithSymbolsFrom("demo.go", "", goSrc, nil, len(goLines), preSyms, true, len(goSrc), share, opts)
+				if got != want {
+					t.Fatalf("withSymbols parity mismatch withSyms=%v share=%d:\ngot:\n%s\nwant:\n%s", withSyms, share, got, want)
+				}
+			}
+		}
+	})
+
+	t.Run("streaming_formatters_zero_allocs_into_pregrown_builder", func(t *testing.T) {
+		headRaw := bytes.Repeat([]byte("2026-01-01 INFO head line payload for alloc check\n"), 40)
+		tailRaw := append([]byte("partial\n"), bytes.Repeat([]byte("2026-01-01 INFO tail line payload for alloc check\n"), 20)...)
+		headBytes, headCount := trimBoundedHeadBytes(headRaw, 30, true)
+		tailBytes, tailCount := trimBoundedTailBytes(tailRaw, true, 15)
+		fullData := bytes.Repeat([]byte("func sampleLine(x int) int { return x + 1 }\n"), 200)
+		lineCount := bytes.Count(fullData, []byte{'\n'}) + 1
+		syms := []symbolInfo{{Kind: "func", Name: "sampleLine", Signature: "(x int) int", Line: 1, EndLine: 1}}
+		opts := normalizeReadSmartOptions(readSmartOptions{MaxBytes: 8200, HeadLines: 30, TailLines: 15, Symbols: true})
+
+		var b strings.Builder
+		b.Grow(16 * 1024)
+
+		if allocs := testing.AllocsPerRun(50, func() {
+			b.Reset()
+			b.Grow(16 * 1024)
+			appendReadSmartBoundedOutlineFromBytes(&b, "huge.log", 1048576, headBytes, headCount, tailBytes, tailCount, 8200, opts)
+		}); allocs > 1 {
+			t.Fatalf("appendReadSmartBoundedOutlineFromBytes allocated %.1f times, want <= 1", allocs)
+		}
+
+		if allocs := testing.AllocsPerRun(50, func() {
+			b.Reset()
+			b.Grow(16 * 1024)
+			appendReadSmartOutlineFromBytes(&b, "big.txt", fullData, lineCount, 8200, opts)
+		}); allocs > 1 {
+			t.Fatalf("appendReadSmartOutlineFromBytes allocated %.1f times, want <= 1", allocs)
+		}
+
+		if allocs := testing.AllocsPerRun(50, func() {
+			b.Reset()
+			b.Grow(16 * 1024)
+			appendReadSmartOutlineWithSymbolsFrom(&b, "big.go", "", fullData, nil, lineCount, syms, true, len(fullData), 8200, opts)
+		}); allocs > 1 {
+			t.Fatalf("appendReadSmartOutlineWithSymbolsFrom(lines=nil, syms!=nil) allocated %.1f times, want <= 1", allocs)
+		}
+
+		noSymOpts := normalizeReadSmartOptions(readSmartOptions{MaxBytes: 8200, HeadLines: 30, TailLines: 15, Symbols: false})
+		if allocs := testing.AllocsPerRun(50, func() {
+			b.Reset()
+			b.Grow(16 * 1024)
+			appendReadSmartOutlineWithSymbolsFrom(&b, "big.go", "", fullData, nil, lineCount, nil, true, len(fullData), 8200, noSymOpts)
+		}); allocs > 1 {
+			t.Fatalf("appendReadSmartOutlineWithSymbolsFrom(lines=nil, syms=nil) allocated %.1f times, want <= 1", allocs)
+		}
+	})
+}

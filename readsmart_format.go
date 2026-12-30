@@ -163,19 +163,24 @@ type readSmartOptions struct {
 }
 
 type readSmartEntry struct {
-	Rel          string
-	Data         []byte
-	pooledBuf    *[]byte
-	Missing      bool
-	Bounded      bool
-	ByteSize     int64
-	HeadLines    []string
-	TailLines    []string
-	Lines        []string
-	LineCount    int
-	Symbols      []symbolInfo
-	pooledSyms   *[]symbolInfo
-	SymbolsReady bool
+	Rel           string
+	Data          []byte
+	pooledBuf     *[]byte
+	pooledTailBuf *[]byte
+	Missing       bool
+	Bounded       bool
+	ByteSize      int64
+	HeadBytes     []byte
+	HeadCount     int
+	TailBytes     []byte
+	TailCount     int
+	HeadLines     []string
+	TailLines     []string
+	Lines         []string
+	LineCount     int
+	Symbols       []symbolInfo
+	pooledSyms    *[]symbolInfo
+	SymbolsReady  bool
 }
 
 func (e *readSmartEntry) release() {
@@ -189,7 +194,15 @@ func (e *readSmartEntry) release() {
 		putReadSmartBuf(e.pooledBuf)
 		e.pooledBuf = nil
 		e.Data = nil
+		e.HeadBytes = nil
+		e.HeadCount = 0
 		e.Symbols = nil
+	}
+	if e.pooledTailBuf != nil {
+		putReadSmartBuf(e.pooledTailBuf)
+		e.pooledTailBuf = nil
+		e.TailBytes = nil
+		e.TailCount = 0
 	}
 }
 
@@ -303,6 +316,81 @@ func extractBoundedTailLines(tailBuf []byte, partialStart bool, maxLines int) []
 	return extractLastNLinesFromBytes(tailBuf, maxLines)
 }
 
+// trimLastNLinesBytes returns the suffix of data containing the last n lines
+// (matching extractLastNLinesFromBytes) along with the exact line count, without allocating.
+func trimLastNLinesBytes(data []byte, n int) ([]byte, int) {
+	if n <= 0 {
+		return nil, 0
+	}
+	pos := len(data)
+	found := 0
+	start := 0
+	for pos > 0 {
+		idx := bytes.LastIndexByte(data[:pos], '\n')
+		if idx < 0 {
+			start = 0
+			break
+		}
+		found++
+		if found == n {
+			start = idx + 1
+			return data[start:], n
+		}
+		pos = idx
+	}
+	return data[start:], found + 1
+}
+
+// trimBoundedHeadBytes returns the prefix of headBuf containing up to maxLines lines
+// (matching extractBoundedHeadLines) along with the exact line count, without allocating.
+func trimBoundedHeadBytes(headBuf []byte, maxLines int, truncatedEnd bool) ([]byte, int) {
+	if maxLines <= 0 || len(headBuf) == 0 {
+		return nil, 0
+	}
+	start := 0
+	end := 0
+	count := 0
+	for count < maxLines {
+		idx := bytes.IndexByte(headBuf[start:], '\n')
+		if idx < 0 {
+			if !truncatedEnd || count == 0 {
+				count++
+				end = len(headBuf)
+			}
+			break
+		}
+		count++
+		end = start + idx
+		start += idx + 1
+		if start == len(headBuf) {
+			break
+		}
+	}
+	return headBuf[:end], count
+}
+
+// trimBoundedTailBytes returns the trimmed suffix of tailBuf containing up to maxLines complete lines
+// (matching extractBoundedTailLines) along with the exact line count, without allocating.
+func trimBoundedTailBytes(tailBuf []byte, partialStart bool, maxLines int) ([]byte, int) {
+	if maxLines <= 0 || len(tailBuf) == 0 {
+		return nil, 0
+	}
+	if partialStart {
+		idx := bytes.IndexByte(tailBuf, '\n')
+		if idx < 0 {
+			return nil, 0
+		}
+		tailBuf = tailBuf[idx+1:]
+	}
+	if len(tailBuf) > 0 && tailBuf[len(tailBuf)-1] == '\n' {
+		tailBuf = tailBuf[:len(tailBuf)-1]
+	}
+	if len(tailBuf) == 0 {
+		return nil, 0
+	}
+	return trimLastNLinesBytes(tailBuf, maxLines)
+}
+
 func appendBoundedNumberedLinesAt(b *strings.Builder, lines []string, startLine, maxBytes int) {
 	var buf [24]byte
 	for i, line := range lines {
@@ -317,6 +405,35 @@ func appendBoundedNumberedLinesAt(b *strings.Builder, lines []string, startLine,
 	}
 }
 
+func appendBoundedNumberedLinesFromBytes(b *strings.Builder, data []byte, startLine, maxLines, maxBytes int) {
+	if maxLines <= 0 {
+		return
+	}
+	var buf [24]byte
+	start := 0
+	for i := 0; i < maxLines; i++ {
+		idx := bytes.IndexByte(data[start:], '\n')
+		var line []byte
+		if idx < 0 {
+			line = data[start:]
+		} else {
+			line = data[start : start+idx]
+		}
+		prefix := formatLinePrefix(&buf, startLine+i)
+		need := len(prefix) + len(line) + 1
+		if maxBytes > 0 && b.Len()+need > maxBytes {
+			break
+		}
+		b.Write(prefix)
+		b.Write(line)
+		b.WriteByte('\n')
+		if idx < 0 {
+			break
+		}
+		start += idx + 1
+	}
+}
+
 func appendBoundedUnnumberedLines(b *strings.Builder, lines []string, maxBytes int) {
 	for _, line := range lines {
 		need := len(line) + 1
@@ -328,11 +445,37 @@ func appendBoundedUnnumberedLines(b *strings.Builder, lines []string, maxBytes i
 	}
 }
 
+func appendBoundedUnnumberedLinesFromBytes(b *strings.Builder, data []byte, maxLines, maxBytes int) {
+	if maxLines <= 0 {
+		return
+	}
+	start := 0
+	for i := 0; i < maxLines; i++ {
+		idx := bytes.IndexByte(data[start:], '\n')
+		var line []byte
+		if idx < 0 {
+			line = data[start:]
+		} else {
+			line = data[start : start+idx]
+		}
+		need := len(line) + 1
+		if maxBytes > 0 && b.Len()+need > maxBytes {
+			break
+		}
+		b.Write(line)
+		b.WriteByte('\n')
+		if idx < 0 {
+			break
+		}
+		start += idx + 1
+	}
+}
+
 func appendOutlineHeadAndTail(
 	b *strings.Builder,
 	startLen, share, headEnd int,
 	hasTail bool,
-	getHeadLines func() []string,
+	appendHead func(b *strings.Builder, limit int),
 	appendTail func(b *strings.Builder, limit int),
 ) {
 	limit := startLen + share
@@ -345,7 +488,9 @@ func appendOutlineHeadAndTail(
 		b.WriteString("--- head (1..")
 		b.Write(strconv.AppendInt(numBuf[:0], int64(headEnd), 10))
 		b.WriteString(") ---\n")
-		appendBoundedNumberedLinesAt(b, getHeadLines(), 1, headLimit)
+		if appendHead != nil {
+			appendHead(b, headLimit)
+		}
 	}
 	if hasTail && limit-b.Len() >= 80 && appendTail != nil {
 		appendTail(b, limit)
@@ -369,7 +514,9 @@ func appendReadSmartBoundedOutline(b *strings.Builder, rel string, byteSize int6
 		share,
 		headEnd,
 		hasTail,
-		func() []string { return headLines[:headEnd] },
+		func(b *strings.Builder, limit int) {
+			appendBoundedNumberedLinesAt(b, headLines[:headEnd], 1, limit)
+		},
 		func(b *strings.Builder, limit int) {
 			tailCount := min(opts.TailLines, len(tailLines))
 			tailSlice := tailLines[len(tailLines)-tailCount:]
@@ -378,6 +525,42 @@ func appendReadSmartBoundedOutline(b *strings.Builder, rel string, byteSize int6
 			b.Write(strconv.AppendInt(tBuf[:0], int64(tailCount), 10))
 			b.WriteString(" lines) ---\n")
 			appendBoundedUnnumberedLines(b, tailSlice, limit)
+		},
+	)
+	return b.Len() - startLen
+}
+
+func appendReadSmartBoundedOutlineFromBytes(b *strings.Builder, rel string, byteSize int64, headBytes []byte, headCount int, tailBytes []byte, tailCount int, share int, opts readSmartOptions) int {
+	startLen := b.Len()
+	var numBuf [24]byte
+	b.WriteString("=== ")
+	b.WriteString(rel)
+	b.WriteString(" (")
+	b.Write(strconv.AppendInt(numBuf[:0], byteSize, 10))
+	b.WriteString(" bytes) [outline — use fs.readFn/fs.readLines] ===\n")
+
+	headEnd := min(opts.HeadLines, headCount)
+	hasTail := opts.TailLines > 0 && tailCount > 0
+	appendOutlineHeadAndTail(
+		b,
+		startLen,
+		share,
+		headEnd,
+		hasTail,
+		func(b *strings.Builder, limit int) {
+			appendBoundedNumberedLinesFromBytes(b, headBytes, 1, headEnd, limit)
+		},
+		func(b *strings.Builder, limit int) {
+			tc := tailCount
+			tb := tailBytes
+			if tc > opts.TailLines {
+				tb, tc = trimLastNLinesBytes(tb, opts.TailLines)
+			}
+			var tBuf [24]byte
+			b.WriteString("--- tail (last ")
+			b.Write(strconv.AppendInt(tBuf[:0], int64(tc), 10))
+			b.WriteString(" lines) ---\n")
+			appendBoundedUnnumberedLinesFromBytes(b, tb, tc, limit)
 		},
 	)
 	return b.Len() - startLen
@@ -408,18 +591,21 @@ func appendReadSmartOutlineFromBytes(b *strings.Builder, rel string, data []byte
 		share,
 		headEnd,
 		hasTail,
-		func() []string { return extractFirstNLinesFromBytes(data, headEnd) },
+		func(b *strings.Builder, limit int) {
+			appendBoundedNumberedLinesFromBytes(b, data, 1, headEnd, limit)
+		},
 		func(b *strings.Builder, limit int) {
 			tailStart := max(lineCount-opts.TailLines, headEnd, 0)
 			if tailStart < lineCount {
-				tailLines := extractLastNLinesFromBytes(data, lineCount-tailStart)
+				tailCount := lineCount - tailStart
+				tailData, _ := trimLastNLinesBytes(data, tailCount)
 				var tBuf [24]byte
 				b.WriteString("--- tail (")
 				b.Write(strconv.AppendInt(tBuf[:0], int64(tailStart+1), 10))
 				b.WriteString("..")
 				b.Write(strconv.AppendInt(tBuf[:0], int64(lineCount), 10))
 				b.WriteString(") ---\n")
-				appendBoundedNumberedLinesAt(b, tailLines, tailStart+1, limit)
+				appendBoundedNumberedLinesFromBytes(b, tailData, tailStart+1, tailCount, limit)
 			}
 		},
 	)
@@ -506,13 +692,11 @@ func appendReadSmartOutlineWithSymbolsFrom(b *strings.Builder, rel, text string,
 			b.WriteString("--- head (1..")
 			b.Write(strconv.AppendInt(numBuf[:0], int64(headEnd), 10))
 			b.WriteString(") ---\n")
-			var headLines []string
 			if lines != nil {
-				headLines = lines[:headEnd]
+				appendBoundedNumberedLinesAt(b, lines[:headEnd], 1, limit)
 			} else {
-				headLines = extractFirstNLinesFromBytes(data, headEnd)
+				appendBoundedNumberedLinesFromBytes(b, data, 1, headEnd, limit)
 			}
-			appendBoundedNumberedLinesAt(b, headLines, 1, limit)
 		}
 		return b.Len() - startLen
 	}
@@ -525,28 +709,29 @@ func appendReadSmartOutlineWithSymbolsFrom(b *strings.Builder, rel, text string,
 		share,
 		headEnd,
 		hasTail,
-		func() []string {
+		func(b *strings.Builder, limit int) {
 			if lines != nil {
-				return lines[:headEnd]
+				appendBoundedNumberedLinesAt(b, lines[:headEnd], 1, limit)
+			} else {
+				appendBoundedNumberedLinesFromBytes(b, data, 1, headEnd, limit)
 			}
-			return extractFirstNLinesFromBytes(data, headEnd)
 		},
 		func(b *strings.Builder, limit int) {
 			tailStart := max(lineCount-opts.TailLines, headEnd, 0)
 			if tailStart < lineCount {
-				var tailLines []string
-				if lines != nil {
-					tailLines = lines[tailStart:]
-				} else {
-					tailLines = extractLastNLinesFromBytes(data, lineCount-tailStart)
-				}
 				var tBuf [24]byte
 				b.WriteString("--- tail (")
 				b.Write(strconv.AppendInt(tBuf[:0], int64(tailStart+1), 10))
 				b.WriteString("..")
 				b.Write(strconv.AppendInt(tBuf[:0], int64(lineCount), 10))
 				b.WriteString(") ---\n")
-				appendBoundedNumberedLinesAt(b, tailLines, tailStart+1, limit)
+				if lines != nil {
+					appendBoundedNumberedLinesAt(b, lines[tailStart:], tailStart+1, limit)
+				} else {
+					tailCount := lineCount - tailStart
+					tailData, _ := trimLastNLinesBytes(data, tailCount)
+					appendBoundedNumberedLinesFromBytes(b, tailData, tailStart+1, tailCount, limit)
+				}
 			}
 		},
 	)
@@ -631,7 +816,10 @@ func appendReadSmartSection(b *strings.Builder, p readSmartPrepared, share int, 
 		return p.fullHeaderLen
 	}
 	if p.entry.Bounded {
-		return appendReadSmartBoundedOutline(b, p.entry.Rel, p.entry.ByteSize, p.entry.HeadLines, p.entry.TailLines, share, opts)
+		if p.entry.HeadLines != nil || p.entry.TailLines != nil {
+			return appendReadSmartBoundedOutline(b, p.entry.Rel, p.entry.ByteSize, p.entry.HeadLines, p.entry.TailLines, share, opts)
+		}
+		return appendReadSmartBoundedOutlineFromBytes(b, p.entry.Rel, p.entry.ByteSize, p.entry.HeadBytes, p.entry.HeadCount, p.entry.TailBytes, p.entry.TailCount, share, opts)
 	}
 	if p.isSmall && p.fullHeaderLen+p.fullBodyLen+1 <= share {
 		writeReadSmartFullHeader(b, p.entry.Rel, p.lineCount, len(p.entry.Data))
