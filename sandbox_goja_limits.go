@@ -93,16 +93,23 @@ var standardTypedArrays = []typedArraySpec{
 const maxStandardTypedArrayElemSize int64 = 8
 
 type typedArrayRuntimeMeta struct {
-	elemSizes    map[*goja.Object]int64
-	ctorNames    map[*goja.Object]string
-	lengthGetter goja.Callable
-	origIterObj  *goja.Object
+	elemSizes         map[*goja.Object]int64
+	ctorNames         map[*goja.Object]string
+	defaultCtors      map[string]*goja.Object
+	elemSizeByName    map[string]int64
+	lengthGetter      goja.Callable
+	bufferGetter      goja.Callable
+	byteOffsetGetter  goja.Callable
+	toStringTagGetter goja.Callable
+	origIterObj       *goja.Object
 }
 
 func captureTypedArrayMeta(vm *goja.Runtime) *typedArrayRuntimeMeta {
 	meta := &typedArrayRuntimeMeta{
-		elemSizes: make(map[*goja.Object]int64, len(standardTypedArrays)*3),
-		ctorNames: make(map[*goja.Object]string, len(standardTypedArrays)*2),
+		elemSizes:      make(map[*goja.Object]int64, len(standardTypedArrays)*3),
+		ctorNames:      make(map[*goja.Object]string, len(standardTypedArrays)*2),
+		defaultCtors:   make(map[string]*goja.Object, len(standardTypedArrays)),
+		elemSizeByName: make(map[string]int64, len(standardTypedArrays)),
 	}
 
 	if u8Val := vm.Get("Uint8Array"); u8Val != nil && !goja.IsUndefined(u8Val) {
@@ -117,11 +124,18 @@ func captureTypedArrayMeta(vm *goja.Runtime) *typedArrayRuntimeMeta {
 				if objCtorVal := vm.Get("Object"); objCtorVal != nil && !goja.IsUndefined(objCtorVal) {
 					objCtor := objCtorVal.ToObject(vm)
 					if getDesc, ok := goja.AssertFunction(objCtor.Get("getOwnPropertyDescriptor")); ok {
-						if descVal, err := getDesc(objCtor, taProtoObj, vm.ToValue("length")); err == nil && descVal != nil && !goja.IsUndefined(descVal) && !goja.IsNull(descVal) {
-							if getter, ok := goja.AssertFunction(descVal.ToObject(vm).Get("get")); ok {
-								meta.lengthGetter = getter
+						extractGetter := func(prop goja.Value) goja.Callable {
+							if descVal, err := getDesc(objCtor, taProtoObj, prop); err == nil && descVal != nil && !goja.IsUndefined(descVal) && !goja.IsNull(descVal) {
+								if getter, ok := goja.AssertFunction(descVal.ToObject(vm).Get("get")); ok {
+									return getter
+								}
 							}
+							return nil
 						}
+						meta.lengthGetter = extractGetter(vm.ToValue("length"))
+						meta.bufferGetter = extractGetter(vm.ToValue("buffer"))
+						meta.byteOffsetGetter = extractGetter(vm.ToValue("byteOffset"))
+						meta.toStringTagGetter = extractGetter(goja.SymToStringTag)
 					}
 				}
 			}
@@ -136,6 +150,8 @@ func captureTypedArrayMeta(vm *goja.Runtime) *typedArrayRuntimeMeta {
 		origObj := origVal.ToObject(vm)
 		meta.elemSizes[origObj] = spec.elemSize
 		meta.ctorNames[origObj] = spec.name
+		meta.defaultCtors[spec.name] = origObj
+		meta.elemSizeByName[spec.name] = spec.elemSize
 		if protoVal := origObj.Get("prototype"); protoVal != nil && !goja.IsUndefined(protoVal) && !goja.IsNull(protoVal) {
 			meta.elemSizes[protoVal.ToObject(vm)] = spec.elemSize
 		}
@@ -247,6 +263,7 @@ func installTypedArrayAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRe
 	wrapTypedArrayProtoJoin(vm, rangeErrorCtor, taMeta, maxBytes, budget)
 	wrapTypedArrayProtoToLocaleString(vm, rangeErrorCtor, taMeta, maxBytes, budget)
 	wrapTypedArrayProtoIterators(vm, rangeErrorCtor, taMeta, maxBytes, budget)
+	wrapTypedArrayProtoAllocBuiltins(vm, rangeErrorCtor, taMeta, maxBytes, budget)
 	wrapArrayBufferCtor(vm, rangeErrorCtor, reflectConstruct, maxBytes)
 	wrapTypedArrayFrom(vm, rangeErrorCtor, taMeta, maxBytes, budget)
 	for _, spec := range standardTypedArrays {
@@ -4061,6 +4078,1352 @@ func wrapTypedArrayProtoToLocaleString(vm *goja.Runtime, rangeErrorCtor goja.Val
 		}
 		return vm.ToValue(b.String())
 	}))
+}
+
+type validatedTypedArray struct {
+	obj         *goja.Object
+	length      int64
+	ab          goja.ArrayBuffer
+	byteOffset  int64
+	typeName    string
+	defaultCtor *goja.Object
+	elemSize    int64
+	exported    any
+	isBigInt    bool
+}
+
+func isBigIntTypedArrayName(name string) bool {
+	return name == "BigInt64Array" || name == "BigUint64Array"
+}
+
+func (m *typedArrayRuntimeMeta) validateTypedArray(vm *goja.Runtime, thisVal goja.Value, method string) validatedTypedArray {
+	if thisVal == nil || goja.IsUndefined(thisVal) || goja.IsNull(thisVal) {
+		panic(vm.NewTypeError("Method TypedArray.prototype.%s called on incompatible receiver %s", method, safeJSValueDesc(thisVal)))
+	}
+	o, ok := thisVal.(*goja.Object)
+	if !ok {
+		panic(vm.NewTypeError("Method TypedArray.prototype.%s called on incompatible receiver %s", method, safeJSValueDesc(thisVal)))
+	}
+	taLen, isTA := m.nativeTypedArrayLength(o)
+	if !isTA {
+		panic(vm.NewTypeError("Method TypedArray.prototype.%s called on incompatible receiver %s", method, safeJSValueDesc(thisVal)))
+	}
+	var ab goja.ArrayBuffer
+	if m != nil && m.bufferGetter != nil {
+		bufVal, err := m.bufferGetter(o)
+		if err != nil {
+			rethrowGojaErr(vm, err)
+		}
+		if bufVal != nil {
+			if exportedAB, ok := bufVal.Export().(goja.ArrayBuffer); ok {
+				ab = exportedAB
+			}
+		}
+	}
+	if ab.Detached() {
+		panic(vm.NewTypeError("Cannot perform TypedArray.prototype.%s on a detached ArrayBuffer", method))
+	}
+	var byteOffset int64
+	if m != nil && m.byteOffsetGetter != nil {
+		if offVal, err := m.byteOffsetGetter(o); err == nil && offVal != nil {
+			byteOffset = toJSLength(offVal)
+		}
+	}
+	var typeName string
+	if m != nil && m.toStringTagGetter != nil {
+		if tagVal, err := m.toStringTagGetter(o); err == nil && tagVal != nil && !goja.IsUndefined(tagVal) {
+			typeName = tagVal.String()
+		}
+	}
+	var defaultCtor *goja.Object
+	var elemSize int64 = 1
+	if m != nil {
+		defaultCtor = m.defaultCtors[typeName]
+		if sz, ok := m.elemSizeByName[typeName]; ok && sz > 0 {
+			elemSize = sz
+		}
+	}
+	return validatedTypedArray{
+		obj:         o,
+		length:      taLen,
+		ab:          ab,
+		byteOffset:  byteOffset,
+		typeName:    typeName,
+		defaultCtor: defaultCtor,
+		elemSize:    elemSize,
+		exported:    o.Export(),
+		isBigInt:    isBigIntTypedArrayName(typeName),
+	}
+}
+
+func (v *validatedTypedArray) elemValue(vm *goja.Runtime, idx int64) goja.Value {
+	if v.ab.Detached() {
+		return goja.Undefined()
+	}
+	switch s := v.exported.(type) {
+	case []uint8:
+		return vm.ToValue(int64(s[idx]))
+	case []int8:
+		return vm.ToValue(int64(s[idx]))
+	case []uint16:
+		return vm.ToValue(int64(s[idx]))
+	case []int16:
+		return vm.ToValue(int64(s[idx]))
+	case []uint32:
+		return vm.ToValue(int64(s[idx]))
+	case []int32:
+		return vm.ToValue(int64(s[idx]))
+	case []float32:
+		return vm.ToValue(float64(s[idx]))
+	case []float64:
+		return vm.ToValue(s[idx])
+	case []int64:
+		return vm.ToValue(big.NewInt(s[idx]))
+	case []uint64:
+		return vm.ToValue(new(big.Int).SetUint64(s[idx]))
+	default:
+		el := v.obj.Get(intKey(idx))
+		if el == nil {
+			return goja.Undefined()
+		}
+		return el
+	}
+}
+
+func (v *validatedTypedArray) byteSlice() []byte {
+	if v.ab.Detached() {
+		return nil
+	}
+	raw := v.ab.Bytes()
+	start := v.byteOffset
+	end := start + v.length*v.elemSize
+	if start < 0 || end < start || end > int64(len(raw)) {
+		return nil
+	}
+	return raw[start:end]
+}
+
+func (m *typedArrayRuntimeMeta) speciesCreateTypedArray(
+	vm *goja.Runtime,
+	rangeErrorCtor goja.Value,
+	builtin string,
+	v *validatedTypedArray,
+	length, maxBytes int64,
+) (*goja.Object, string) {
+	ctor := v.defaultCtor
+	cVal := v.obj.Get("constructor")
+	if cVal != nil && !goja.IsUndefined(cVal) {
+		cObj, ok := cVal.(*goja.Object)
+		if !ok {
+			panic(vm.NewTypeError("TypedArray constructor is not an object"))
+		}
+		sVal := cObj.GetSymbol(goja.SymSpecies)
+		if sVal != nil && !goja.IsUndefined(sVal) && !goja.IsNull(sVal) {
+			sObj, ok := sVal.(*goja.Object)
+			if !ok {
+				panic(vm.NewTypeError("TypedArray species is not a constructor"))
+			}
+			if _, isCtor := goja.AssertConstructor(sObj); !isCtor {
+				panic(vm.NewTypeError("TypedArray species is not a constructor"))
+			}
+			ctor = sObj
+		}
+	}
+	if ctor == nil {
+		panic(vm.NewTypeError("TypedArray constructor is not available"))
+	}
+	targetElemSize := v.elemSize
+	if ctor != v.defaultCtor {
+		targetElemSize, _ = m.resolveElemSizeAndName(ctor)
+	}
+	if targetElemSize <= 0 {
+		targetElemSize = 1
+	}
+	if length > maxBytes/targetElemSize {
+		throwAllocRangeError(vm, rangeErrorCtor, builtin, maxBytes)
+	}
+	dst := createTypedArrayFromCtor(vm, ctor, m, length)
+	var dstTypeName string
+	if m != nil && m.toStringTagGetter != nil {
+		if tagVal, err := m.toStringTagGetter(dst); err == nil && tagVal != nil && !goja.IsUndefined(tagVal) {
+			dstTypeName = tagVal.String()
+		}
+	}
+	return dst, dstTypeName
+}
+
+func copyBytesChunkedWithDeadline(vm *goja.Runtime, budget *vmRegExpBudget, dst, src []byte, backward bool, chunkBytes int64) {
+	n := int64(len(src))
+	if n > int64(len(dst)) {
+		n = int64(len(dst))
+	}
+	if n <= 0 {
+		return
+	}
+	if chunkBytes <= 0 {
+		chunkBytes = 4096
+	}
+	if !backward {
+		for off := int64(0); off < n; off += chunkBytes {
+			budget.checkDeadline(vm)
+			end := off + chunkBytes
+			if end > n {
+				end = n
+			}
+			copy(dst[off:end], src[off:end])
+		}
+		return
+	}
+	for end := n; end > 0; {
+		budget.checkDeadline(vm)
+		start := end - chunkBytes
+		if start < 0 {
+			start = 0
+		}
+		copy(dst[start:end], src[start:end])
+		end = start
+	}
+}
+
+func typedFloatLess64(x, y float64) bool {
+	xNaN := math.IsNaN(x)
+	yNaN := math.IsNaN(y)
+	if yNaN {
+		return !xNaN
+	}
+	if xNaN {
+		return false
+	}
+	if x == 0 && y == 0 {
+		return math.Signbit(x) && !math.Signbit(y)
+	}
+	return x < y
+}
+
+func sortIntSliceWithDeadline[T ~int8 | ~uint8 | ~int16 | ~uint16 | ~int32 | ~uint32 | ~int64 | ~uint64](vm *goja.Runtime, budget *vmRegExpBudget, s []T) {
+	var ticks int64
+	sort.Slice(s, func(i, j int) bool {
+		if ticks&4095 == 0 {
+			budget.checkDeadline(vm)
+		}
+		ticks++
+		return s[i] < s[j]
+	})
+}
+
+func sortTypedArrayInPlace(vm *goja.Runtime, budget *vmRegExpBudget, target *goja.Object, exported any, cmpFn goja.Callable, origSort goja.Callable) {
+	if cmpFn != nil {
+		var cmpTicks int64
+		wrappedCmp := vm.ToValue(func(c goja.FunctionCall) goja.Value {
+			if cmpTicks&4095 == 0 {
+				budget.checkDeadline(vm)
+			}
+			cmpTicks++
+			res, err := cmpFn(goja.Undefined(), c.Argument(0), c.Argument(1))
+			if err != nil {
+				rethrowGojaErr(vm, err)
+			}
+			return res
+		})
+		if _, err := origSort(target, wrappedCmp); err != nil {
+			rethrowGojaErr(vm, err)
+		}
+		return
+	}
+
+	switch s := exported.(type) {
+	case []uint8:
+		sortIntSliceWithDeadline(vm, budget, s)
+	case []int8:
+		sortIntSliceWithDeadline(vm, budget, s)
+	case []uint16:
+		sortIntSliceWithDeadline(vm, budget, s)
+	case []int16:
+		sortIntSliceWithDeadline(vm, budget, s)
+	case []uint32:
+		sortIntSliceWithDeadline(vm, budget, s)
+	case []int32:
+		sortIntSliceWithDeadline(vm, budget, s)
+	case []int64:
+		sortIntSliceWithDeadline(vm, budget, s)
+	case []uint64:
+		sortIntSliceWithDeadline(vm, budget, s)
+	case []float32:
+		var ticks int64
+		sort.SliceStable(s, func(i, j int) bool {
+			if ticks&4095 == 0 {
+				budget.checkDeadline(vm)
+			}
+			ticks++
+			return typedFloatLess64(float64(s[i]), float64(s[j]))
+		})
+	case []float64:
+		var ticks int64
+		sort.SliceStable(s, func(i, j int) bool {
+			if ticks&4095 == 0 {
+				budget.checkDeadline(vm)
+			}
+			ticks++
+			return typedFloatLess64(s[i], s[j])
+		})
+	default:
+		if _, err := origSort(target); err != nil {
+			rethrowGojaErr(vm, err)
+		}
+	}
+}
+
+func reverseSliceWithDeadline[T any](vm *goja.Runtime, budget *vmRegExpBudget, s []T) {
+	n := len(s)
+	middle := n / 2
+	for lower := 0; lower < middle; lower++ {
+		if lower&4095 == 0 {
+			budget.checkDeadline(vm)
+		}
+		upper := n - lower - 1
+		s[lower], s[upper] = s[upper], s[lower]
+	}
+}
+
+func copyToReversedSliceWithDeadline[T any](vm *goja.Runtime, budget *vmRegExpBudget, dst, src []T) {
+	n := len(src)
+	for k := 0; k < n; k++ {
+		if k&4095 == 0 {
+			budget.checkDeadline(vm)
+		}
+		dst[k] = src[n-1-k]
+	}
+}
+
+func fillSliceWithDeadline[T any](vm *goja.Runtime, budget *vmRegExpBudget, s []T, val T) {
+	for i := range s {
+		if i&4095 == 0 {
+			budget.checkDeadline(vm)
+		}
+		s[i] = val
+	}
+}
+
+func jsNumberFloat64(v goja.Value) (float64, bool) {
+	if v == nil {
+		return 0, false
+	}
+	if _, isObj := v.(*goja.Object); isObj {
+		return 0, false
+	}
+	switch x := v.Export().(type) {
+	case int64:
+		return float64(x), true
+	case float64:
+		return x, true
+	default:
+		return 0, false
+	}
+}
+
+func jsBigIntValue(v goja.Value) (*big.Int, bool) {
+	if v == nil {
+		return nil, false
+	}
+	if _, isObj := v.(*goja.Object); isObj {
+		return nil, false
+	}
+	bi, ok := v.Export().(*big.Int)
+	return bi, ok && bi != nil
+}
+
+func scanIntSliceWithDeadline[T ~int8 | ~uint8 | ~int16 | ~uint16 | ~int32 | ~uint32 | ~int64 | ~uint64](
+	vm *goja.Runtime, budget *vmRegExpBudget, s []T, start int64, reverse bool, target T,
+) int64 {
+	if !reverse {
+		l := int64(len(s))
+		for cur := start; cur < l; cur++ {
+			if (cur-start)&4095 == 0 {
+				budget.checkDeadline(vm)
+			}
+			if s[cur] == target {
+				return cur
+			}
+		}
+		return -1
+	}
+	for cur := start; cur >= 0; cur-- {
+		if (start-cur)&4095 == 0 {
+			budget.checkDeadline(vm)
+		}
+		if s[cur] == target {
+			return cur
+		}
+	}
+	return -1
+}
+
+func scanTypedArrayWithDeadline(
+	vm *goja.Runtime, budget *vmRegExpBudget, v *validatedTypedArray, start int64, reverse, sameValueZeroMode bool, searchElem goja.Value,
+) int64 {
+	if v.isBigInt {
+		bi, ok := jsBigIntValue(searchElem)
+		if !ok {
+			return -1
+		}
+		switch s := v.exported.(type) {
+		case []int64:
+			if !bi.IsInt64() {
+				return -1
+			}
+			return scanIntSliceWithDeadline(vm, budget, s, start, reverse, bi.Int64())
+		case []uint64:
+			if !bi.IsUint64() {
+				return -1
+			}
+			return scanIntSliceWithDeadline(vm, budget, s, start, reverse, bi.Uint64())
+		}
+		return -1
+	}
+
+	f, ok := jsNumberFloat64(searchElem)
+	if !ok {
+		return -1
+	}
+	if math.IsNaN(f) {
+		if !sameValueZeroMode {
+			return -1
+		}
+		switch s := v.exported.(type) {
+		case []float32:
+			l := int64(len(s))
+			for cur := start; cur < l; cur++ {
+				if (cur-start)&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				if math.IsNaN(float64(s[cur])) {
+					return cur
+				}
+			}
+		case []float64:
+			l := int64(len(s))
+			for cur := start; cur < l; cur++ {
+				if (cur-start)&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				if math.IsNaN(s[cur]) {
+					return cur
+				}
+			}
+		}
+		return -1
+	}
+
+	switch s := v.exported.(type) {
+	case []float32:
+		if !reverse {
+			l := int64(len(s))
+			for cur := start; cur < l; cur++ {
+				if (cur-start)&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				if float64(s[cur]) == f {
+					return cur
+				}
+			}
+		} else {
+			for cur := start; cur >= 0; cur-- {
+				if (start-cur)&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				if float64(s[cur]) == f {
+					return cur
+				}
+			}
+		}
+		return -1
+	case []float64:
+		if !reverse {
+			l := int64(len(s))
+			for cur := start; cur < l; cur++ {
+				if (cur-start)&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				if s[cur] == f {
+					return cur
+				}
+			}
+		} else {
+			for cur := start; cur >= 0; cur-- {
+				if (start-cur)&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				if s[cur] == f {
+					return cur
+				}
+			}
+		}
+		return -1
+	}
+
+	// Integer TypedArrays: searchElement must be an exact finite integer within the element range.
+	if math.IsInf(f, 0) || f != math.Trunc(f) {
+		return -1
+	}
+	switch s := v.exported.(type) {
+	case []uint8:
+		if f < 0 || f > math.MaxUint8 {
+			return -1
+		}
+		return scanIntSliceWithDeadline(vm, budget, s, start, reverse, uint8(f))
+	case []int8:
+		if f < math.MinInt8 || f > math.MaxInt8 {
+			return -1
+		}
+		return scanIntSliceWithDeadline(vm, budget, s, start, reverse, int8(f))
+	case []uint16:
+		if f < 0 || f > math.MaxUint16 {
+			return -1
+		}
+		return scanIntSliceWithDeadline(vm, budget, s, start, reverse, uint16(f))
+	case []int16:
+		if f < math.MinInt16 || f > math.MaxInt16 {
+			return -1
+		}
+		return scanIntSliceWithDeadline(vm, budget, s, start, reverse, int16(f))
+	case []uint32:
+		if f < 0 || f > math.MaxUint32 {
+			return -1
+		}
+		return scanIntSliceWithDeadline(vm, budget, s, start, reverse, uint32(f))
+	case []int32:
+		if f < math.MinInt32 || f > math.MaxInt32 {
+			return -1
+		}
+		return scanIntSliceWithDeadline(vm, budget, s, start, reverse, int32(f))
+	}
+	return -1
+}
+
+func wrapTypedArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, taMeta *typedArrayRuntimeMeta, maxBytes int64, budget *vmRegExpBudget) {
+	u8Val := vm.Get("Uint8Array")
+	if u8Val == nil || goja.IsUndefined(u8Val) {
+		return
+	}
+	u8ProtoVal := u8Val.ToObject(vm).Get("prototype")
+	if u8ProtoVal == nil || goja.IsUndefined(u8ProtoVal) {
+		return
+	}
+	taProto := u8ProtoVal.ToObject(vm).Prototype()
+	if taProto == nil {
+		return
+	}
+
+	origSort, hasOrigSort := goja.AssertFunction(taProto.Get("sort"))
+	if hasOrigSort {
+		defineHardenedProp(taProto, "sort", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			v := taMeta.validateTypedArray(vm, call.This, "sort")
+			var cmpFn goja.Callable
+			if len(call.Arguments) > 0 && call.Arguments[0] != nil && !goja.IsUndefined(call.Arguments[0]) {
+				fn, ok := goja.AssertFunction(call.Arguments[0])
+				if !ok {
+					panic(vm.NewTypeError("The comparison function must be either a function or undefined"))
+				}
+				cmpFn = fn
+			}
+			if v.length <= 1 {
+				return v.obj
+			}
+			sortTypedArrayInPlace(vm, budget, v.obj, v.exported, cmpFn, origSort)
+			return v.obj
+		}))
+	}
+
+	if _, ok := goja.AssertFunction(taProto.Get("toSorted")); ok {
+		defineHardenedProp(taProto, "toSorted", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			v := taMeta.validateTypedArray(vm, call.This, "toSorted")
+			var cmpFn goja.Callable
+			if len(call.Arguments) > 0 && call.Arguments[0] != nil && !goja.IsUndefined(call.Arguments[0]) {
+				fn, ok := goja.AssertFunction(call.Arguments[0])
+				if !ok {
+					panic(vm.NewTypeError("The comparison function must be either a function or undefined"))
+				}
+				cmpFn = fn
+			}
+			if v.length > maxBytes/v.elemSize {
+				throwAllocRangeError(vm, rangeErrorCtor, "TypedArray.prototype.toSorted", maxBytes)
+			}
+			dst := createTypedArrayFromCtor(vm, v.defaultCtor, taMeta, v.length)
+			dstV := taMeta.validateTypedArray(vm, dst, "toSorted")
+			if v.length > 0 {
+				copyBytesChunkedWithDeadline(vm, budget, dstV.byteSlice(), v.byteSlice(), false, 4096*v.elemSize)
+			}
+			if v.length > 1 {
+				sortTypedArrayInPlace(vm, budget, dst, dstV.exported, cmpFn, origSort)
+			}
+			return dst
+		}))
+	}
+
+	if _, ok := goja.AssertFunction(taProto.Get("forEach")); ok {
+		defineHardenedProp(taProto, "forEach", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			v := taMeta.validateTypedArray(vm, call.This, "forEach")
+			cb, ok := goja.AssertFunction(call.Argument(0))
+			if !ok {
+				panic(vm.NewTypeError("%s is not a function", safeJSValueDesc(call.Argument(0))))
+			}
+			thisArg := call.Argument(1)
+			if thisArg == nil {
+				thisArg = goja.Undefined()
+			}
+			for k := int64(0); k < v.length; k++ {
+				if k&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				if _, err := cb(thisArg, v.elemValue(vm, k), vm.ToValue(k), v.obj); err != nil {
+					rethrowGojaErr(vm, err)
+				}
+			}
+			return goja.Undefined()
+		}))
+	}
+
+	if _, ok := goja.AssertFunction(taProto.Get("map")); ok {
+		defineHardenedProp(taProto, "map", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			v := taMeta.validateTypedArray(vm, call.This, "map")
+			cb, ok := goja.AssertFunction(call.Argument(0))
+			if !ok {
+				panic(vm.NewTypeError("%s is not a function", safeJSValueDesc(call.Argument(0))))
+			}
+			thisArg := call.Argument(1)
+			if thisArg == nil {
+				thisArg = goja.Undefined()
+			}
+			dst, _ := taMeta.speciesCreateTypedArray(vm, rangeErrorCtor, "TypedArray.prototype.map", &v, v.length, maxBytes)
+			for k := int64(0); k < v.length; k++ {
+				if k&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				mapped, err := cb(thisArg, v.elemValue(vm, k), vm.ToValue(k), v.obj)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				if mapped == nil {
+					mapped = goja.Undefined()
+				}
+				if err := dst.Set(intKey(k), mapped); err != nil {
+					rethrowGojaErr(vm, err)
+				}
+			}
+			return dst
+		}))
+	}
+
+	if _, ok := goja.AssertFunction(taProto.Get("filter")); ok {
+		defineHardenedProp(taProto, "filter", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			v := taMeta.validateTypedArray(vm, call.This, "filter")
+			cb, ok := goja.AssertFunction(call.Argument(0))
+			if !ok {
+				panic(vm.NewTypeError("%s is not a function", safeJSValueDesc(call.Argument(0))))
+			}
+			thisArg := call.Argument(1)
+			if thisArg == nil {
+				thisArg = goja.Undefined()
+			}
+
+			initCapElems := v.length
+			if initCapElems > 4096 {
+				initCapElems = 4096
+			}
+			keptBytes := make([]byte, 0, initCapElems*v.elemSize)
+			var captured int64
+			zeroElem := make([]byte, v.elemSize)
+			rawBuf := v.ab.Bytes()
+
+			for k := int64(0); k < v.length; k++ {
+				if k&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				var kVal goja.Value
+				var elemBytes []byte
+				if !v.ab.Detached() {
+					kVal = v.elemValue(vm, k)
+					off := v.byteOffset + k*v.elemSize
+					elemBytes = rawBuf[off : off+v.elemSize]
+				} else {
+					kVal = goja.Undefined()
+					elemBytes = zeroElem
+				}
+				selected, err := cb(thisArg, kVal, vm.ToValue(k), v.obj)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				if selected != nil && selected.ToBoolean() {
+					if int64(len(keptBytes))+v.elemSize > maxBytes {
+						throwAllocRangeError(vm, rangeErrorCtor, "TypedArray.prototype.filter", maxBytes)
+					}
+					keptBytes = append(keptBytes, elemBytes...)
+					captured++
+				}
+			}
+
+			dst, dstTypeName := taMeta.speciesCreateTypedArray(vm, rangeErrorCtor, "TypedArray.prototype.filter", &v, captured, maxBytes)
+			if captured == 0 {
+				return dst
+			}
+			if dstTypeName == v.typeName {
+				dstV := taMeta.validateTypedArray(vm, dst, "filter")
+				copyBytesChunkedWithDeadline(vm, budget, dstV.byteSlice(), keptBytes, false, 4096*v.elemSize)
+				return dst
+			}
+
+			keptAB := vm.NewArrayBuffer(keptBytes)
+			keptTAObj, err := vm.New(v.defaultCtor, vm.ToValue(keptAB))
+			if err != nil {
+				rethrowGojaErr(vm, err)
+			}
+			keptV := taMeta.validateTypedArray(vm, keptTAObj, "filter")
+			for i := int64(0); i < captured; i++ {
+				if i&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				if err := dst.Set(intKey(i), keptV.elemValue(vm, i)); err != nil {
+					rethrowGojaErr(vm, err)
+				}
+			}
+			return dst
+		}))
+	}
+
+	if _, ok := goja.AssertFunction(taProto.Get("every")); ok {
+		defineHardenedProp(taProto, "every", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			v := taMeta.validateTypedArray(vm, call.This, "every")
+			cb, ok := goja.AssertFunction(call.Argument(0))
+			if !ok {
+				panic(vm.NewTypeError("%s is not a function", safeJSValueDesc(call.Argument(0))))
+			}
+			thisArg := call.Argument(1)
+			if thisArg == nil {
+				thisArg = goja.Undefined()
+			}
+			for k := int64(0); k < v.length; k++ {
+				if k&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				res, err := cb(thisArg, v.elemValue(vm, k), vm.ToValue(k), v.obj)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				if res == nil || !res.ToBoolean() {
+					return vm.ToValue(false)
+				}
+			}
+			return vm.ToValue(true)
+		}))
+	}
+
+	if _, ok := goja.AssertFunction(taProto.Get("some")); ok {
+		defineHardenedProp(taProto, "some", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			v := taMeta.validateTypedArray(vm, call.This, "some")
+			cb, ok := goja.AssertFunction(call.Argument(0))
+			if !ok {
+				panic(vm.NewTypeError("%s is not a function", safeJSValueDesc(call.Argument(0))))
+			}
+			thisArg := call.Argument(1)
+			if thisArg == nil {
+				thisArg = goja.Undefined()
+			}
+			for k := int64(0); k < v.length; k++ {
+				if k&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				res, err := cb(thisArg, v.elemValue(vm, k), vm.ToValue(k), v.obj)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				if res != nil && res.ToBoolean() {
+					return vm.ToValue(true)
+				}
+			}
+			return vm.ToValue(false)
+		}))
+	}
+
+	wrapTypedArrayFind := func(name string, reverse, returnIndex bool) {
+		if _, ok := goja.AssertFunction(taProto.Get(name)); !ok {
+			return
+		}
+		defineHardenedProp(taProto, name, vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			v := taMeta.validateTypedArray(vm, call.This, name)
+			cb, ok := goja.AssertFunction(call.Argument(0))
+			if !ok {
+				panic(vm.NewTypeError("%s is not a function", safeJSValueDesc(call.Argument(0))))
+			}
+			thisArg := call.Argument(1)
+			if thisArg == nil {
+				thisArg = goja.Undefined()
+			}
+			if reverse {
+				for k := v.length - 1; k >= 0; k-- {
+					if (v.length-1-k)&4095 == 0 {
+						budget.checkDeadline(vm)
+					}
+					kVal := v.elemValue(vm, k)
+					res, err := cb(thisArg, kVal, vm.ToValue(k), v.obj)
+					if err != nil {
+						rethrowGojaErr(vm, err)
+					}
+					if res != nil && res.ToBoolean() {
+						if returnIndex {
+							return vm.ToValue(k)
+						}
+						return kVal
+					}
+				}
+			} else {
+				for k := int64(0); k < v.length; k++ {
+					if k&4095 == 0 {
+						budget.checkDeadline(vm)
+					}
+					kVal := v.elemValue(vm, k)
+					res, err := cb(thisArg, kVal, vm.ToValue(k), v.obj)
+					if err != nil {
+						rethrowGojaErr(vm, err)
+					}
+					if res != nil && res.ToBoolean() {
+						if returnIndex {
+							return vm.ToValue(k)
+						}
+						return kVal
+					}
+				}
+			}
+			if returnIndex {
+				return vm.ToValue(int64(-1))
+			}
+			return goja.Undefined()
+		}))
+	}
+	wrapTypedArrayFind("find", false, false)
+	wrapTypedArrayFind("findIndex", false, true)
+	wrapTypedArrayFind("findLast", true, false)
+	wrapTypedArrayFind("findLastIndex", true, true)
+
+	if _, ok := goja.AssertFunction(taProto.Get("reduce")); ok {
+		defineHardenedProp(taProto, "reduce", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			v := taMeta.validateTypedArray(vm, call.This, "reduce")
+			cb, ok := goja.AssertFunction(call.Argument(0))
+			if !ok {
+				panic(vm.NewTypeError("%s is not a function", safeJSValueDesc(call.Argument(0))))
+			}
+			hasInitial := len(call.Arguments) >= 2
+			if v.length == 0 && !hasInitial {
+				panic(vm.NewTypeError("Reduce of empty array with no initial value"))
+			}
+			var k int64
+			var acc goja.Value
+			if hasInitial {
+				acc = call.Arguments[1]
+				if acc == nil {
+					acc = goja.Undefined()
+				}
+			} else {
+				acc = v.elemValue(vm, 0)
+				k = 1
+			}
+			for ; k < v.length; k++ {
+				if k&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				next, err := cb(goja.Undefined(), acc, v.elemValue(vm, k), vm.ToValue(k), v.obj)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				if next == nil {
+					next = goja.Undefined()
+				}
+				acc = next
+			}
+			return acc
+		}))
+	}
+
+	if _, ok := goja.AssertFunction(taProto.Get("reduceRight")); ok {
+		defineHardenedProp(taProto, "reduceRight", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			v := taMeta.validateTypedArray(vm, call.This, "reduceRight")
+			cb, ok := goja.AssertFunction(call.Argument(0))
+			if !ok {
+				panic(vm.NewTypeError("%s is not a function", safeJSValueDesc(call.Argument(0))))
+			}
+			hasInitial := len(call.Arguments) >= 2
+			if v.length == 0 && !hasInitial {
+				panic(vm.NewTypeError("Reduce of empty array with no initial value"))
+			}
+			k := v.length - 1
+			var acc goja.Value
+			if hasInitial {
+				acc = call.Arguments[1]
+				if acc == nil {
+					acc = goja.Undefined()
+				}
+			} else {
+				acc = v.elemValue(vm, k)
+				k--
+			}
+			for ; k >= 0; k-- {
+				if (v.length-1-k)&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				next, err := cb(goja.Undefined(), acc, v.elemValue(vm, k), vm.ToValue(k), v.obj)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				if next == nil {
+					next = goja.Undefined()
+				}
+				acc = next
+			}
+			return acc
+		}))
+	}
+
+	if _, ok := goja.AssertFunction(taProto.Get("indexOf")); ok {
+		defineHardenedProp(taProto, "indexOf", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			v := taMeta.validateTypedArray(vm, call.This, "indexOf")
+			if v.length == 0 {
+				return vm.ToValue(int64(-1))
+			}
+			var k int64
+			if len(call.Arguments) > 1 && call.Arguments[1] != nil && !goja.IsUndefined(call.Arguments[1]) {
+				n, inf := toJSIntegerOrInfinity(call.Arguments[1])
+				if inf > 0 {
+					return vm.ToValue(int64(-1))
+				}
+				if inf < 0 {
+					k = 0
+				} else if n >= 0 {
+					if n >= v.length {
+						return vm.ToValue(int64(-1))
+					}
+					k = n
+				} else {
+					k = v.length + n
+					if k < 0 {
+						k = 0
+					}
+				}
+			}
+			if v.ab.Detached() {
+				return vm.ToValue(int64(-1))
+			}
+			return vm.ToValue(scanTypedArrayWithDeadline(vm, budget, &v, k, false, false, call.Argument(0)))
+		}))
+	}
+
+	if _, ok := goja.AssertFunction(taProto.Get("lastIndexOf")); ok {
+		defineHardenedProp(taProto, "lastIndexOf", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			v := taMeta.validateTypedArray(vm, call.This, "lastIndexOf")
+			if v.length == 0 {
+				return vm.ToValue(int64(-1))
+			}
+			k := v.length - 1
+			if len(call.Arguments) >= 2 {
+				n, inf := toJSIntegerOrInfinity(call.Arguments[1])
+				if inf < 0 {
+					return vm.ToValue(int64(-1))
+				}
+				if inf > 0 || n >= v.length-1 {
+					k = v.length - 1
+				} else if n >= 0 {
+					k = n
+				} else {
+					k = v.length + n
+				}
+			}
+			if k < 0 || v.ab.Detached() {
+				return vm.ToValue(int64(-1))
+			}
+			return vm.ToValue(scanTypedArrayWithDeadline(vm, budget, &v, k, true, false, call.Argument(0)))
+		}))
+	}
+
+	if _, ok := goja.AssertFunction(taProto.Get("includes")); ok {
+		defineHardenedProp(taProto, "includes", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			v := taMeta.validateTypedArray(vm, call.This, "includes")
+			if v.length == 0 {
+				return vm.ToValue(false)
+			}
+			var k int64
+			if len(call.Arguments) > 1 && call.Arguments[1] != nil && !goja.IsUndefined(call.Arguments[1]) {
+				n, inf := toJSIntegerOrInfinity(call.Arguments[1])
+				if inf > 0 {
+					return vm.ToValue(false)
+				}
+				if inf < 0 {
+					k = 0
+				} else if n >= 0 {
+					if n >= v.length {
+						return vm.ToValue(false)
+					}
+					k = n
+				} else {
+					k = v.length + n
+					if k < 0 {
+						k = 0
+					}
+				}
+			}
+			searchElem := call.Argument(0)
+			if v.ab.Detached() {
+				return vm.ToValue((searchElem == nil || goja.IsUndefined(searchElem)) && k < v.length)
+			}
+			return vm.ToValue(scanTypedArrayWithDeadline(vm, budget, &v, k, false, true, searchElem) >= 0)
+		}))
+	}
+
+	if origFill, ok := goja.AssertFunction(taProto.Get("fill")); ok {
+		defineHardenedProp(taProto, "fill", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			v := taMeta.validateTypedArray(vm, call.This, "fill")
+			var k int64
+			if len(call.Arguments) > 1 && call.Arguments[1] != nil && !goja.IsUndefined(call.Arguments[1]) {
+				relStart, inf := toJSIntegerOrInfinity(call.Arguments[1])
+				k = clampRelativeIndex(relStart, inf, v.length)
+			}
+			final := v.length
+			if len(call.Arguments) > 2 && call.Arguments[2] != nil && !goja.IsUndefined(call.Arguments[2]) {
+				relEnd, inf := toJSIntegerOrInfinity(call.Arguments[2])
+				final = clampRelativeIndex(relEnd, inf, v.length)
+			}
+			val := call.Argument(0)
+			if k >= final {
+				if _, err := origFill(v.obj, val, vm.ToValue(int64(0)), vm.ToValue(int64(0))); err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return v.obj
+			}
+			// Delegate a single element to origFill for exact Goja coercion (clamping, BigInt TypeError, single valueOf).
+			if _, err := origFill(v.obj, val, vm.ToValue(k), vm.ToValue(k+1)); err != nil {
+				rethrowGojaErr(vm, err)
+			}
+			if k+1 >= final {
+				return v.obj
+			}
+			switch s := v.exported.(type) {
+			case []uint8:
+				fillSliceWithDeadline(vm, budget, s[k+1:final], s[k])
+			case []int8:
+				fillSliceWithDeadline(vm, budget, s[k+1:final], s[k])
+			case []uint16:
+				fillSliceWithDeadline(vm, budget, s[k+1:final], s[k])
+			case []int16:
+				fillSliceWithDeadline(vm, budget, s[k+1:final], s[k])
+			case []uint32:
+				fillSliceWithDeadline(vm, budget, s[k+1:final], s[k])
+			case []int32:
+				fillSliceWithDeadline(vm, budget, s[k+1:final], s[k])
+			case []float32:
+				fillSliceWithDeadline(vm, budget, s[k+1:final], s[k])
+			case []float64:
+				fillSliceWithDeadline(vm, budget, s[k+1:final], s[k])
+			case []int64:
+				fillSliceWithDeadline(vm, budget, s[k+1:final], s[k])
+			case []uint64:
+				fillSliceWithDeadline(vm, budget, s[k+1:final], s[k])
+			default:
+				firstVal := v.elemValue(vm, k)
+				for cur := k + 1; cur < final; cur++ {
+					if (cur-k)&4095 == 0 {
+						budget.checkDeadline(vm)
+					}
+					if err := v.obj.Set(intKey(cur), firstVal); err != nil {
+						rethrowGojaErr(vm, err)
+					}
+				}
+			}
+			return v.obj
+		}))
+	}
+
+	if _, ok := goja.AssertFunction(taProto.Get("reverse")); ok {
+		defineHardenedProp(taProto, "reverse", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			v := taMeta.validateTypedArray(vm, call.This, "reverse")
+			if v.length <= 1 {
+				return v.obj
+			}
+			switch s := v.exported.(type) {
+			case []uint8:
+				reverseSliceWithDeadline(vm, budget, s)
+			case []int8:
+				reverseSliceWithDeadline(vm, budget, s)
+			case []uint16:
+				reverseSliceWithDeadline(vm, budget, s)
+			case []int16:
+				reverseSliceWithDeadline(vm, budget, s)
+			case []uint32:
+				reverseSliceWithDeadline(vm, budget, s)
+			case []int32:
+				reverseSliceWithDeadline(vm, budget, s)
+			case []float32:
+				reverseSliceWithDeadline(vm, budget, s)
+			case []float64:
+				reverseSliceWithDeadline(vm, budget, s)
+			case []int64:
+				reverseSliceWithDeadline(vm, budget, s)
+			case []uint64:
+				reverseSliceWithDeadline(vm, budget, s)
+			}
+			return v.obj
+		}))
+	}
+
+	if _, ok := goja.AssertFunction(taProto.Get("toReversed")); ok {
+		defineHardenedProp(taProto, "toReversed", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			v := taMeta.validateTypedArray(vm, call.This, "toReversed")
+			if v.length > maxBytes/v.elemSize {
+				throwAllocRangeError(vm, rangeErrorCtor, "TypedArray.prototype.toReversed", maxBytes)
+			}
+			dst := createTypedArrayFromCtor(vm, v.defaultCtor, taMeta, v.length)
+			if v.length == 0 {
+				return dst
+			}
+			dstV := taMeta.validateTypedArray(vm, dst, "toReversed")
+			switch s := v.exported.(type) {
+			case []uint8:
+				copyToReversedSliceWithDeadline(vm, budget, dstV.exported.([]uint8), s)
+			case []int8:
+				copyToReversedSliceWithDeadline(vm, budget, dstV.exported.([]int8), s)
+			case []uint16:
+				copyToReversedSliceWithDeadline(vm, budget, dstV.exported.([]uint16), s)
+			case []int16:
+				copyToReversedSliceWithDeadline(vm, budget, dstV.exported.([]int16), s)
+			case []uint32:
+				copyToReversedSliceWithDeadline(vm, budget, dstV.exported.([]uint32), s)
+			case []int32:
+				copyToReversedSliceWithDeadline(vm, budget, dstV.exported.([]int32), s)
+			case []float32:
+				copyToReversedSliceWithDeadline(vm, budget, dstV.exported.([]float32), s)
+			case []float64:
+				copyToReversedSliceWithDeadline(vm, budget, dstV.exported.([]float64), s)
+			case []int64:
+				copyToReversedSliceWithDeadline(vm, budget, dstV.exported.([]int64), s)
+			case []uint64:
+				copyToReversedSliceWithDeadline(vm, budget, dstV.exported.([]uint64), s)
+			}
+			return dst
+		}))
+	}
+
+	if _, ok := goja.AssertFunction(taProto.Get("copyWithin")); ok {
+		defineHardenedProp(taProto, "copyWithin", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			v := taMeta.validateTypedArray(vm, call.This, "copyWithin")
+			var to int64
+			if len(call.Arguments) > 0 && call.Arguments[0] != nil && !goja.IsUndefined(call.Arguments[0]) {
+				relTarget, inf := toJSIntegerOrInfinity(call.Arguments[0])
+				to = clampRelativeIndex(relTarget, inf, v.length)
+			}
+			var from int64
+			if len(call.Arguments) > 1 && call.Arguments[1] != nil && !goja.IsUndefined(call.Arguments[1]) {
+				relStart, inf := toJSIntegerOrInfinity(call.Arguments[1])
+				from = clampRelativeIndex(relStart, inf, v.length)
+			}
+			final := v.length
+			if len(call.Arguments) > 2 && call.Arguments[2] != nil && !goja.IsUndefined(call.Arguments[2]) {
+				relEnd, inf := toJSIntegerOrInfinity(call.Arguments[2])
+				final = clampRelativeIndex(relEnd, inf, v.length)
+			}
+			if v.ab.Detached() {
+				panic(vm.NewTypeError("Cannot perform TypedArray.prototype.copyWithin on a detached ArrayBuffer"))
+			}
+			count := final - from
+			if v.length-to < count {
+				count = v.length - to
+			}
+			if count <= 0 {
+				return v.obj
+			}
+			data := v.byteSlice()
+			dstSlice := data[to*v.elemSize : (to+count)*v.elemSize]
+			srcSlice := data[from*v.elemSize : (from+count)*v.elemSize]
+			backward := from < to && to < from+count
+			copyBytesChunkedWithDeadline(vm, budget, dstSlice, srcSlice, backward, 4096*v.elemSize)
+			return v.obj
+		}))
+	}
+
+	if _, ok := goja.AssertFunction(taProto.Get("set")); ok {
+		defineHardenedProp(taProto, "set", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			v := taMeta.validateTypedArray(vm, call.This, "set")
+			srcArg := call.Argument(0)
+			if isJSNullish(srcArg) {
+				panic(vm.NewTypeError("Cannot convert undefined or null to object"))
+			}
+			srcObj := srcArg.ToObject(vm)
+
+			var targetOffset int64
+			if len(call.Arguments) >= 2 && call.Arguments[1] != nil && !goja.IsUndefined(call.Arguments[1]) {
+				off, inf := toJSIntegerOrInfinity(call.Arguments[1])
+				if inf < 0 || off < 0 {
+					throwRangeError(vm, rangeErrorCtor, "offset should be >= 0")
+				}
+				if inf > 0 {
+					throwRangeError(vm, rangeErrorCtor, "Source is too large")
+				}
+				targetOffset = off
+			}
+			if v.ab.Detached() {
+				panic(vm.NewTypeError("Cannot perform TypedArray.prototype.set on a detached ArrayBuffer"))
+			}
+
+			if srcLen, isSrcTA := taMeta.nativeTypedArrayLength(srcObj); isSrcTA {
+				srcV := taMeta.validateTypedArray(vm, srcObj, "set")
+				if targetOffset > v.length || srcLen > v.length-targetOffset {
+					throwRangeError(vm, rangeErrorCtor, "Source is too large")
+				}
+				if srcLen == 0 {
+					return goja.Undefined()
+				}
+				if srcV.isBigInt != v.isBigInt {
+					panic(vm.NewTypeError("Cannot mix BigInt and other types, use explicit conversions"))
+				}
+				dstRaw := v.ab.Bytes()
+				srcRaw := srcV.ab.Bytes()
+				sameBacking := len(dstRaw) > 0 && len(srcRaw) > 0 && &dstRaw[0] == &srcRaw[0]
+				if srcV.typeName == v.typeName {
+					dstByteStart := v.byteOffset + targetOffset*v.elemSize
+					srcByteStart := srcV.byteOffset
+					byteLen := srcLen * v.elemSize
+					backward := sameBacking && dstByteStart > srcByteStart && dstByteStart < srcByteStart+byteLen
+					copyBytesChunkedWithDeadline(vm, budget, dstRaw[dstByteStart:dstByteStart+byteLen], srcRaw[srcByteStart:srcByteStart+byteLen], backward, 4096*v.elemSize)
+					return goja.Undefined()
+				}
+				// Cross-type TypedArray set: clone source bytes if sharing the same ArrayBuffer to avoid overlap corruption.
+				iterSrc := &srcV
+				if sameBacking {
+					srcBytesLen := srcLen * srcV.elemSize
+					if srcBytesLen > maxBytes {
+						throwAllocRangeError(vm, rangeErrorCtor, "TypedArray.prototype.set", maxBytes)
+					}
+					tmpBytes := make([]byte, srcBytesLen)
+					copyBytesChunkedWithDeadline(vm, budget, tmpBytes, srcV.byteSlice(), false, 4096*srcV.elemSize)
+					tmpObj, err := vm.New(srcV.defaultCtor, vm.ToValue(vm.NewArrayBuffer(tmpBytes)))
+					if err != nil {
+						rethrowGojaErr(vm, err)
+					}
+					tmpV := taMeta.validateTypedArray(vm, tmpObj, "set")
+					iterSrc = &tmpV
+				}
+				for i := int64(0); i < srcLen; i++ {
+					if i&4095 == 0 {
+						budget.checkDeadline(vm)
+					}
+					if err := v.obj.Set(intKey(targetOffset+i), iterSrc.elemValue(vm, i)); err != nil {
+						rethrowGojaErr(vm, err)
+					}
+				}
+				return goja.Undefined()
+			}
+
+			srcLen := toJSLength(srcObj.Get("length"))
+			if targetOffset > v.length || srcLen > v.length-targetOffset {
+				throwRangeError(vm, rangeErrorCtor, "Source is too large")
+			}
+			for i := int64(0); i < srcLen; i++ {
+				if i&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				val := srcObj.Get(intKey(i))
+				if val == nil {
+					val = goja.Undefined()
+				}
+				if !v.ab.Detached() {
+					if err := v.obj.Set(intKey(targetOffset+i), val); err != nil {
+						rethrowGojaErr(vm, err)
+					}
+				}
+			}
+			return goja.Undefined()
+		}))
+	}
+
+	if _, ok := goja.AssertFunction(taProto.Get("slice")); ok {
+		defineHardenedProp(taProto, "slice", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			v := taMeta.validateTypedArray(vm, call.This, "slice")
+			var start int64
+			if len(call.Arguments) > 0 && call.Arguments[0] != nil && !goja.IsUndefined(call.Arguments[0]) {
+				relStart, inf := toJSIntegerOrInfinity(call.Arguments[0])
+				start = clampRelativeIndex(relStart, inf, v.length)
+			}
+			end := v.length
+			if len(call.Arguments) > 1 && call.Arguments[1] != nil && !goja.IsUndefined(call.Arguments[1]) {
+				relEnd, inf := toJSIntegerOrInfinity(call.Arguments[1])
+				end = clampRelativeIndex(relEnd, inf, v.length)
+			}
+			count := end - start
+			if count < 0 {
+				count = 0
+			}
+			dst, dstTypeName := taMeta.speciesCreateTypedArray(vm, rangeErrorCtor, "TypedArray.prototype.slice", &v, count, maxBytes)
+			if count == 0 {
+				return dst
+			}
+			if v.ab.Detached() {
+				panic(vm.NewTypeError("Cannot perform TypedArray.prototype.slice on a detached ArrayBuffer"))
+			}
+			if dstTypeName == v.typeName {
+				dstV := taMeta.validateTypedArray(vm, dst, "slice")
+				srcBytes := v.byteSlice()[start*v.elemSize : (start+count)*v.elemSize]
+				copyBytesChunkedWithDeadline(vm, budget, dstV.byteSlice(), srcBytes, false, 4096*v.elemSize)
+				return dst
+			}
+			for i := int64(0); i < count; i++ {
+				if i&4095 == 0 {
+					budget.checkDeadline(vm)
+				}
+				if v.ab.Detached() {
+					panic(vm.NewTypeError("Cannot perform TypedArray.prototype.slice on a detached ArrayBuffer"))
+				}
+				if err := dst.Set(intKey(i), v.elemValue(vm, start+i)); err != nil {
+					rethrowGojaErr(vm, err)
+				}
+			}
+			return dst
+		}))
+	}
+
+	if _, ok := goja.AssertFunction(taProto.Get("with")); ok {
+		defineHardenedProp(taProto, "with", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			v := taMeta.validateTypedArray(vm, call.This, "with")
+			relIdx, inf := toJSIntegerOrInfinity(call.Argument(0))
+			actualIndex := relIdx
+			if relIdx < 0 {
+				actualIndex = v.length + relIdx
+			}
+			if inf != 0 || actualIndex < 0 || actualIndex >= v.length {
+				throwRangeError(vm, rangeErrorCtor, "Invalid typed array index")
+			}
+			if v.length > maxBytes/v.elemSize {
+				throwAllocRangeError(vm, rangeErrorCtor, "TypedArray.prototype.with", maxBytes)
+			}
+			dst := createTypedArrayFromCtor(vm, v.defaultCtor, taMeta, v.length)
+			// Coerce and write the replacement value first per ES spec so valueOf side effects run before copying.
+			val := call.Argument(1)
+			if val == nil {
+				val = goja.Undefined()
+			}
+			if err := dst.Set(intKey(actualIndex), val); err != nil {
+				rethrowGojaErr(vm, err)
+			}
+			if v.ab.Detached() {
+				panic(vm.NewTypeError("Cannot perform TypedArray.prototype.with on a detached ArrayBuffer"))
+			}
+			dstV := taMeta.validateTypedArray(vm, dst, "with")
+			dstBytes := dstV.byteSlice()
+			srcBytes := v.byteSlice()
+			if actualIndex > 0 {
+				copyBytesChunkedWithDeadline(vm, budget, dstBytes[:actualIndex*v.elemSize], srcBytes[:actualIndex*v.elemSize], false, 4096*v.elemSize)
+			}
+			if actualIndex+1 < v.length {
+				off := (actualIndex + 1) * v.elemSize
+				copyBytesChunkedWithDeadline(vm, budget, dstBytes[off:], srcBytes[off:], false, 4096*v.elemSize)
+			}
+			return dst
+		}))
+	}
 }
 
 func wrapJSONStringify(vm *goja.Runtime, rangeErrorCtor goja.Value, maxBytes int64, budget *vmRegExpBudget) {
