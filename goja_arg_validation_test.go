@@ -1660,3 +1660,201 @@ func TestGitDiffRevAndRefOption(t *testing.T) {
 		}
 	}
 }
+
+func TestRejectInvalidLineRangesAndExtraGitShowArgs(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteFile(t, filepath.Join(dir, "notes.txt"), "line1\nline2\nline3\n")
+
+	zf, err := os.Create(filepath.Join(dir, "bundle.zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(zf)
+	w, err := zw.Create("notes.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w.Write([]byte("line1\nline2\nline3\n"))
+	_ = zw.Close()
+	_ = zf.Close()
+
+	allowFalse := false
+
+	t.Run("rejects_zero_negative_and_inverted_bounds", func(t *testing.T) {
+		rejectCases := []struct {
+			name     string
+			code     string
+			wantText string
+		}{
+			// fs.read positional & options
+			{"fs.read zero start", `fs.read("notes.txt", 0, 2)`, "fs.read"},
+			{"fs.read neg start", `fs.read("notes.txt", -1, 2)`, "fs.read"},
+			{"fs.read zero end", `fs.read("notes.txt", 1, 0)`, "fs.read"},
+			{"fs.read neg end", `fs.read("notes.txt", 1, -2)`, "fs.read"},
+			{"fs.read null start zero end", `fs.read("notes.txt", null, 0)`, "fs.read"},
+			{"fs.read null start neg end", `fs.read("notes.txt", undefined, -1)`, "fs.read"},
+			{"fs.read inverted positional", `fs.read("notes.txt", 3, 2)`, "cannot be greater than endLine"},
+			{"fs.read opts zero start", `fs.read("notes.txt", { startLine: 0, endLine: 2 })`, "startLine"},
+			{"fs.read opts neg start alias", `fs.read("notes.txt", { start: -2, end: 2 })`, "start"},
+			{"fs.read opts zero end", `fs.read("notes.txt", { endLine: 0 })`, "endLine"},
+			{"fs.read opts neg end alias", `fs.read("notes.txt", { end: -1 })`, "end"},
+			{"fs.read opts inverted", `fs.read("notes.txt", { startLine: 4, endLine: 2 })`, "cannot be greater than endLine"},
+			{"fs.read opts alias inverted", `fs.read("notes.txt", { start: 3, end: 1 })`, "cannot be greater than endLine"},
+
+			// fs.readLines positional & options
+			{"fs.readLines zero start", `fs.readLines("notes.txt", 0, 2)`, "fs.readLines"},
+			{"fs.readLines neg start", `fs.readLines("notes.txt", -3, 2)`, "fs.readLines"},
+			{"fs.readLines zero end", `fs.readLines("notes.txt", 1, 0)`, "fs.readLines"},
+			{"fs.readLines neg end", `fs.readLines("notes.txt", 1, -1)`, "fs.readLines"},
+			{"fs.readLines inverted positional", `fs.readLines("notes.txt", 3, 1)`, "cannot be greater than endLine"},
+			{"fs.readLines opts zero start", `fs.readLines("notes.txt", { startLine: 0 })`, "startLine"},
+			{"fs.readLines opts neg end", `fs.readLines("notes.txt", { endLine: -1 })`, "endLine"},
+			{"fs.readLines opts inverted", `fs.readLines("notes.txt", { startLine: 5, endLine: 2 })`, "cannot be greater than endLine"},
+
+			// zip.read positional & options
+			{"zip.read zero start", `zip.read("bundle.zip", "notes.txt", 0, 2)`, "zip.read"},
+			{"zip.read neg start", `zip.read("bundle.zip", "notes.txt", -1, 2)`, "zip.read"},
+			{"zip.read zero end", `zip.read("bundle.zip", "notes.txt", 1, 0)`, "zip.read"},
+			{"zip.read neg end", `zip.read("bundle.zip", "notes.txt", 1, -2)`, "zip.read"},
+			{"zip.read null start zero end", `zip.read("bundle.zip", "notes.txt", null, 0)`, "zip.read"},
+			{"zip.read inverted positional", `zip.read("bundle.zip", "notes.txt", 3, 2)`, "cannot be greater than endLine"},
+			{"zip.read opts zero start", `zip.read("bundle.zip", "notes.txt", { startLine: 0, endLine: 2 })`, "startLine"},
+			{"zip.read opts neg start alias", `zip.read("bundle.zip", "notes.txt", { start: -1 })`, "start"},
+			{"zip.read opts zero end", `zip.read("bundle.zip", "notes.txt", { endLine: 0 })`, "endLine"},
+			{"zip.read opts neg end", `zip.read("bundle.zip", "notes.txt", { end: -3 })`, "end"},
+			{"zip.read opts inverted", `zip.read("bundle.zip", "notes.txt", { startLine: 4, endLine: 2 })`, "cannot be greater than endLine"},
+
+			// fs.readMany top-level, item-level, and partial-override inversions + non-positive
+			{"fs.readMany top zero start", `fs.readMany(["notes.txt"], { startLine: 0 })`, "startLine"},
+			{"fs.readMany top neg end", `fs.readMany(["notes.txt"], { endLine: -1 })`, "endLine"},
+			{"fs.readMany top inverted", `fs.readMany(["notes.txt"], { startLine: 3, endLine: 2 })`, "cannot be greater than endLine"},
+			{"fs.readMany top inverted empty items", `fs.readMany([], { start: 5, end: 1 })`, "cannot be greater than endLine"},
+			{"fs.readMany item zero start", `fs.readMany([{ path: "notes.txt", startLine: 0 }])`, "startLine"},
+			{"fs.readMany item neg end", `fs.readMany([{ path: "notes.txt", endLine: -2 }])`, "endLine"},
+			{"fs.readMany item inverted", `fs.readMany([{ path: "notes.txt", startLine: 4, endLine: 2 }])`, "cannot be greater than endLine"},
+			{"fs.readMany item overrides endLine below top startLine", `fs.readMany([{ path: "notes.txt", endLine: 2 }], { startLine: 4 })`, "cannot be greater than endLine"},
+			{"fs.readMany item overrides startLine above top endLine", `fs.readMany([{ path: "notes.txt", startLine: 5 }], { endLine: 2 })`, "cannot be greater than endLine"},
+		}
+		for _, tc := range rejectCases {
+			t.Run(tc.name, func(t *testing.T) {
+				res := runCodeExec(ExecRequest{
+					Cwd:        dir,
+					ReadOnly:   true,
+					AllowShell: &allowFalse,
+					Code:       tc.code,
+				})
+				if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, tc.wantText) {
+					t.Fatalf("%s: expected TypeError containing %q, got err=%q result=%v", tc.code, tc.wantText, res.Error, res.Result)
+				}
+			})
+		}
+	})
+
+	t.Run("preserves_valid_bounds_nullish_defaults_and_past_eof", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:        dir,
+			ReadOnly:   true,
+			AllowShell: &allowFalse,
+			Code: `({
+				readNullStart: fs.read("notes.txt", null, 2),
+				readPastEOF: fs.read("notes.txt", 10, 20),
+				readLinesNullStart: fs.readLines("notes.txt", undefined, 2),
+				readLinesPastEOF: fs.readLines("notes.txt", 10, 20),
+				zipOnlyEnd: zip.read("bundle.zip", "notes.txt", { endLine: 2 }),
+				zipNullStart: zip.read("bundle.zip", "notes.txt", null, 2),
+				zipPastEOF: zip.read("bundle.zip", "notes.txt", 10, 20),
+				manyOnlyEnd: fs.readMany(["notes.txt"], { endLine: 2 })[0].text,
+				manyOverrideValid: fs.readMany([{ path: "notes.txt", startLine: 2, endLine: 3 }], { startLine: 1, endLine: 2 })[0].text,
+				manyPastEOF: fs.readMany(["notes.txt"], { startLine: 10, endLine: 20 })[0].text,
+			})`,
+		})
+		if res.Error != "" {
+			t.Fatalf("valid boundary calls failed: %s", res.Error)
+		}
+		m := res.Result.(map[string]any)
+		want := map[string]string{
+			"readNullStart":      "line1\nline2",
+			"readPastEOF":        "",
+			"readLinesNullStart": "1: line1\n2: line2",
+			"readLinesPastEOF":   "",
+			"zipOnlyEnd":         "line1\nline2",
+			"zipNullStart":       "line1\nline2",
+			"zipPastEOF":         "",
+			"manyOnlyEnd":        "line1\nline2",
+			"manyOverrideValid":  "line2\nline3",
+			"manyPastEOF":        "",
+		}
+		for k, w := range want {
+			if got, _ := m[k].(string); got != w {
+				t.Errorf("%s = %q, want %q", k, got, w)
+			}
+		}
+	})
+
+	t.Run("git.show_rejects_trailing_arg_after_options_object", func(t *testing.T) {
+		if _, err := exec.LookPath("git"); err != nil {
+			t.Skip("git binary not available")
+		}
+		runGit := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", args...)
+			cmd.Dir = dir
+			cmd.Env = append(cmd.Environ(),
+				"GIT_AUTHOR_NAME=Test",
+				"GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=Test",
+				"GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+			}
+		}
+		runGit("init")
+		runGit("add", "notes.txt")
+		runGit("commit", "-m", "INIT_COMMIT")
+
+		// Trailing non-nullish second arguments after an options object must throw TypeError.
+		for _, tc := range []struct {
+			name string
+			code string
+		}{
+			{"string_second_arg", `git.show({ stat: true }, "HEAD")`},
+			{"object_second_arg", `git.show({ stat: true }, { patch: true })`},
+			{"number_second_arg", `git.show({ stat: true }, 1)`},
+			{"bool_second_arg", `git.show({ stat: true }, false)`},
+			{"array_second_arg", `git.show({ stat: true }, ["notes.txt"])`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				res := runCodeExec(ExecRequest{
+					Cwd:        dir,
+					ReadOnly:   true,
+					AllowShell: &allowFalse,
+					Code:       tc.code,
+				})
+				if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, "cannot pass a second argument") {
+					t.Fatalf("%s: expected TypeError about second argument, got err=%q", tc.code, res.Error)
+				}
+			})
+		}
+
+		// Trailing undefined or null second argument must still be accepted.
+		resValid := runCodeExec(ExecRequest{
+			Cwd:        dir,
+			ReadOnly:   true,
+			AllowShell: &allowFalse,
+			Code: `({
+				withUndef: git.show({ stat: true }, undefined),
+				withNull: git.show({ stat: true }, null),
+			})`,
+		})
+		if resValid.Error != "" {
+			t.Fatalf("git.show(opts, undefined/null) failed: %s", resValid.Error)
+		}
+		m := resValid.Result.(map[string]any)
+		for _, k := range []string{"withUndef", "withNull"} {
+			if s, _ := m[k].(string); !strings.Contains(s, "INIT_COMMIT") {
+				t.Fatalf("%s: expected INIT_COMMIT in output, got %q", k, s)
+			}
+		}
+	})
+}

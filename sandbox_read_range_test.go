@@ -79,11 +79,12 @@ func TestReadFileRangeParityWithStringsSplit(t *testing.T) {
 	}
 
 	type rangeSpec struct {
-		name   string
-		start  int
-		end    int
-		hasEnd bool
-		jsArgs string
+		name      string
+		start     int
+		end       int
+		hasEnd    bool
+		jsArgs    string
+		wantJSErr bool
 	}
 	ranges := []rangeSpec{
 		{name: "default_all", start: 1, hasEnd: false, jsArgs: ""},
@@ -93,12 +94,12 @@ func TestReadFileRangeParityWithStringsSplit(t *testing.T) {
 		{name: "lines_2_4", start: 2, end: 4, hasEnd: true, jsArgs: ", 2, 4"},
 		{name: "from_line_2_to_eof", start: 2, hasEnd: false, jsArgs: ", 2"},
 		{name: "undef_start_end_2", start: 1, end: 2, hasEnd: true, jsArgs: ", undefined, 2"},
-		{name: "clamped_neg_start", start: -5, end: 2, hasEnd: true, jsArgs: ", -5, 2"},
-		{name: "clamped_zero_start", start: 0, end: 100, hasEnd: true, jsArgs: ", 0, 100"},
+		{name: "clamped_neg_start", start: -5, end: 2, hasEnd: true, jsArgs: ", -5, 2", wantJSErr: true},
+		{name: "clamped_zero_start", start: 0, end: 100, hasEnd: true, jsArgs: ", 0, 100", wantJSErr: true},
 		{name: "clamped_past_end", start: 10, end: 20, hasEnd: true, jsArgs: ", 10, 20"},
-		{name: "inverted_3_2", start: 3, end: 2, hasEnd: true, jsArgs: ", 3, 2"},
-		{name: "inverted_neg_end", start: -5, end: -1, hasEnd: true, jsArgs: ", -5, -1"},
-		{name: "inverted_zero_end", start: 1, end: 0, hasEnd: true, jsArgs: ", 1, 0"},
+		{name: "inverted_3_2", start: 3, end: 2, hasEnd: true, jsArgs: ", 3, 2", wantJSErr: true},
+		{name: "inverted_neg_end", start: -5, end: -1, hasEnd: true, jsArgs: ", -5, -1", wantJSErr: true},
+		{name: "inverted_zero_end", start: 1, end: 0, hasEnd: true, jsArgs: ", 1, 0", wantJSErr: true},
 	}
 
 	ws := t.TempDir()
@@ -131,13 +132,19 @@ func TestReadFileRangeParityWithStringsSplit(t *testing.T) {
 						ReadOnly: true,
 						Code:     fmt.Sprintf(`%s(%q%s)`, fn, relPath, rs.jsArgs),
 					})
-					if res.Error != "" {
-						t.Fatalf("disk %s(%q%s) unexpected error: %s", fn, relPath, rs.jsArgs, res.Error)
-					}
-					got, _ := res.Result.(string)
-					if got != want {
-						t.Fatalf("disk %s(%q%s): got len=%d %q, want len=%d %q",
-							fn, relPath, rs.jsArgs, len(got), previewShort(got), len(want), previewShort(want))
+					if rs.wantJSErr {
+						if !strings.Contains(res.Error, "TypeError") {
+							t.Fatalf("disk %s(%q%s) expected TypeError, got err=%q result=%v", fn, relPath, rs.jsArgs, res.Error, res.Result)
+						}
+					} else {
+						if res.Error != "" {
+							t.Fatalf("disk %s(%q%s) unexpected error: %s", fn, relPath, rs.jsArgs, res.Error)
+						}
+						got, _ := res.Result.(string)
+						if got != want {
+							t.Fatalf("disk %s(%q%s): got len=%d %q, want len=%d %q",
+								fn, relPath, rs.jsArgs, len(got), previewShort(got), len(want), previewShort(want))
+						}
 					}
 
 					// 2. Staged byte slice path (direct readFileLineRange with staged data, 0 quota bytes).
@@ -223,7 +230,6 @@ func TestReadFileRangeStagedAndErrors(t *testing.T) {
 			({
 				unnumbered: fs.read("staged_only.txt", 1, 2),
 				numbered: fs.readLines("staged_only.txt", 2, 4),
-				inverted: fs.read("staged_only.txt", 3, 1),
 			});
 		`,
 	})
@@ -237,8 +243,17 @@ func TestReadFileRangeStagedAndErrors(t *testing.T) {
 	if m["numbered"] != "2: second\r\n3: third\r\n4: " {
 		t.Fatalf("staged numbered: got %q", m["numbered"])
 	}
-	if m["inverted"] != "" {
-		t.Fatalf("staged inverted: got %q, want empty", m["inverted"])
+
+	resStagedInverted := runCodeExec(ExecRequest{
+		Cwd:    ws,
+		DryRun: true,
+		Code: `
+			fs.write("staged_only.txt", "first\r\nsecond\r\nthird\r\n");
+			fs.read("staged_only.txt", 3, 1);
+		`,
+	})
+	if !strings.Contains(resStagedInverted.Error, "TypeError") {
+		t.Fatalf("staged inverted: expected TypeError, got err=%q result=%v", resStagedInverted.Error, resStagedInverted.Result)
 	}
 
 	// 2. Missing file and directory errors are preserved even on inverted ranges.

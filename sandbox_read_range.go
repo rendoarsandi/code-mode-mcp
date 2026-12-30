@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"strconv"
 	"strings"
@@ -285,25 +286,28 @@ func readFileRange(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall, sig st
 			}
 			o := jsOpts{optsObj}
 			o.rejectUnknown(vm, sig, "startLine", "start", "endLine", "end")
-			if v, ok := o.optIntStrictAlias(vm, sig, "startLine", "start"); ok {
+			if v, ok := o.optPosIntAlias(vm, sig, "startLine", "start"); ok {
 				startLine = v
 				hasStart = true
 			}
-			if v, ok := o.optIntStrictAlias(vm, sig, "endLine", "end"); ok {
+			if v, ok := o.optPosIntAlias(vm, sig, "endLine", "end"); ok {
 				endLine = v
 				hasEnd = true
 			}
 		} else {
-			startLine = requireJSInt(vm, call.Arguments[1], sig, "startLine")
+			startLine = requireJSPosInt(vm, call.Arguments[1], sig, "startLine")
 			hasStart = true
 			if len(call.Arguments) >= 3 && !isJSNullish(call.Arguments[2]) {
-				endLine = requireJSInt(vm, call.Arguments[2], sig, "endLine")
+				endLine = requireJSPosInt(vm, call.Arguments[2], sig, "endLine")
 				hasEnd = true
 			}
 		}
 	} else if len(call.Arguments) >= 3 && !isJSNullish(call.Arguments[2]) {
-		endLine = requireJSInt(vm, call.Arguments[2], sig, "endLine")
+		endLine = requireJSPosInt(vm, call.Arguments[2], sig, "endLine")
 		hasEnd = true
+	}
+	if hasEnd && startLine > endLine {
+		panic(vm.NewTypeError(fmt.Sprintf("%s: startLine (%d) cannot be greater than endLine (%d)", sig, startLine, endLine)))
 	}
 	if !numbered && !hasStart && !hasEnd {
 		data, err := sb.readFileBytes(abs)
@@ -312,7 +316,6 @@ func readFileRange(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall, sig st
 		}
 		return vm.ToValue(string(data))
 	}
-	startLine = max(startLine, 1)
 	format := lineRangePlain
 	if numbered {
 		format = lineRangeNumbered
