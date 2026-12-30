@@ -130,10 +130,22 @@ func isExplicitBigIntName(name string) bool {
 
 // isProvablyNumericExpr reports whether expr is guaranteed by ECMAScript
 // semantics to evaluate to a numeric primitive (Number or BigInt, or throw),
-// never a non-numeric string property name or symbol. Binary '+' is excluded
-// because it can concatenate strings (e.g. "Big" + "Int").
+// never a non-numeric string property name or symbol.
 func isProvablyNumericExpr(expr ast.Expression) bool {
+	return isProvablyNumericExprInScope(expr, nil, 0)
+}
+
+func isProvablyNumericExprInScope(expr ast.Expression, scope *lexicalScope, maxID int) bool {
 	switch e := expr.(type) {
+	case *ast.NumberLiteral:
+		_, isBI := e.Value.(*big.Int)
+		return !isBI
+	case *ast.Identifier:
+		if scope == nil {
+			return false
+		}
+		b := scope.lookup(e.Name.String())
+		return b != nil && b.numeric && b.id <= maxID
 	case *ast.UnaryExpression:
 		switch e.Operator {
 		case token.PLUS, token.MINUS, token.BITWISE_NOT, token.INCREMENT, token.DECREMENT:
@@ -145,9 +157,89 @@ func isProvablyNumericExpr(expr ast.Expression) bool {
 			token.OR, token.AND, token.EXCLUSIVE_OR,
 			token.SHIFT_LEFT, token.SHIFT_RIGHT, token.UNSIGNED_SHIFT_RIGHT:
 			return true
+		case token.PLUS:
+			return isProvablyNumericExprInScope(e.Left, scope, maxID) &&
+				isProvablyNumericExprInScope(e.Right, scope, maxID)
 		}
+	case *ast.ConditionalExpression:
+		return isProvablyNumericExprInScope(e.Consequent, scope, maxID) &&
+			isProvablyNumericExprInScope(e.Alternate, scope, maxID)
 	}
 	return false
+}
+
+// isAlwaysNumericCompoundAssign reports whether op is a compound assignment
+// operator that, when applied to a primitive Number LHS, always produces a
+// primitive Number (or throws TypeError if RHS is a BigInt).
+func isAlwaysNumericCompoundAssign(op token.Token) bool {
+	switch op {
+	case token.MINUS, token.SUBTRACT_ASSIGN,
+		token.MULTIPLY, token.MULTIPLY_ASSIGN,
+		token.SLASH, token.QUOTIENT_ASSIGN,
+		token.REMAINDER, token.REMAINDER_ASSIGN,
+		token.EXPONENT, token.EXPONENT_ASSIGN,
+		token.OR, token.OR_ASSIGN,
+		token.AND, token.AND_ASSIGN,
+		token.EXCLUSIVE_OR, token.EXCLUSIVE_OR_ASSIGN,
+		token.SHIFT_LEFT, token.SHIFT_LEFT_ASSIGN,
+		token.SHIFT_RIGHT, token.SHIFT_RIGHT_ASSIGN,
+		token.UNSIGNED_SHIFT_RIGHT, token.UNSIGNED_SHIFT_RIGHT_ASSIGN:
+		return true
+	}
+	return false
+}
+
+type bindingWrite struct {
+	expr  ast.Expression
+	scope *lexicalScope
+}
+
+type numericBinding struct {
+	id       int
+	isVar    bool
+	poisoned bool
+	numeric  bool
+	init     bindingWrite
+	updates  []bindingWrite
+}
+
+type lexicalScope struct {
+	parent   *lexicalScope
+	isVarEnv bool
+	bindings map[string]*numericBinding
+}
+
+func (sc *lexicalScope) lookup(name string) *numericBinding {
+	for cur := sc; cur != nil; cur = cur.parent {
+		if cur.bindings != nil {
+			if b, ok := cur.bindings[name]; ok {
+				return b
+			}
+		}
+	}
+	return nil
+}
+
+func (sc *lexicalScope) varScope() *lexicalScope {
+	for cur := sc; cur != nil; cur = cur.parent {
+		if cur.isVarEnv {
+			return cur
+		}
+	}
+	return sc
+}
+
+func (sc *lexicalScope) set(name string, b *numericBinding) {
+	if sc.bindings == nil {
+		sc.bindings = make(map[string]*numericBinding, 4)
+	}
+	sc.bindings[name] = b
+}
+
+type pendingBracket struct {
+	expr  ast.Expression
+	scope *lexicalScope
+	maxID int
 }
 
 // scanASTHardening walks a parsed Goja AST once and returns the bitmask of
@@ -165,19 +257,211 @@ func scanASTHardeningDetail(prog *ast.Program) (vmHardeningFlags, bool) {
 	if prog == nil {
 		return hardeningAll, true
 	}
-	s := astHardeningScanner{}
+	s := astHardeningScanner{
+		rootScope: lexicalScope{isVarEnv: true},
+	}
+	s.scope = &s.rootScope
 	for _, stmt := range prog.Body {
 		s.scanStmt(stmt)
 		if s.done() {
 			return s.flags, s.explicitBigInt
 		}
 	}
+	if s.flags != hardeningAll && len(s.pendingBrackets) > 0 {
+		s.resolveNumericBindings()
+		for _, pb := range s.pendingBrackets {
+			if !isProvablyNumericExprInScope(pb.expr, pb.scope, pb.maxID) {
+				s.flags = hardeningAll
+				break
+			}
+		}
+	}
 	return s.flags, s.explicitBigInt
 }
 
 type astHardeningScanner struct {
-	flags          vmHardeningFlags
-	explicitBigInt bool
+	flags           vmHardeningFlags
+	explicitBigInt  bool
+	rootScope       lexicalScope
+	scope           *lexicalScope
+	inFuncDepth     int
+	hasTopLevelThis bool
+	nextBindingID   int
+	allBindings     []*numericBinding
+	pendingBrackets []pendingBracket
+}
+
+func (s *astHardeningScanner) pushScope(isVarEnv bool) *lexicalScope {
+	prev := s.scope
+	s.scope = &lexicalScope{
+		parent:   prev,
+		isVarEnv: isVarEnv,
+	}
+	return prev
+}
+
+func (s *astHardeningScanner) popScope(prev *lexicalScope) {
+	s.scope = prev
+}
+
+func (s *astHardeningScanner) newBinding(isVar bool) *numericBinding {
+	s.nextBindingID++
+	b := &numericBinding{
+		id:    s.nextBindingID,
+		isVar: isVar,
+	}
+	s.allBindings = append(s.allBindings, b)
+	return b
+}
+
+func (s *astHardeningScanner) declarePoisonedIn(sc *lexicalScope, name string, isVar bool) {
+	if sc == nil || name == "" {
+		return
+	}
+	if sc.bindings != nil {
+		if existing, ok := sc.bindings[name]; ok {
+			existing.poisoned = true
+			return
+		}
+	}
+	b := s.newBinding(isVar)
+	b.poisoned = true
+	sc.set(name, b)
+}
+
+func (s *astHardeningScanner) poisonPatternTargets(target ast.Expression, declareLocal bool, isVar bool) {
+	if target == nil {
+		return
+	}
+	switch t := target.(type) {
+	case *ast.Identifier:
+		name := t.Name.String()
+		if declareLocal {
+			sc := s.scope
+			if isVar {
+				sc = sc.varScope()
+			}
+			s.declarePoisonedIn(sc, name, isVar)
+		} else if b := s.scope.lookup(name); b != nil {
+			b.poisoned = true
+		}
+	case *ast.ArrayPattern:
+		for _, elem := range t.Elements {
+			s.poisonPatternTargets(elem, declareLocal, isVar)
+		}
+		s.poisonPatternTargets(t.Rest, declareLocal, isVar)
+	case *ast.ObjectPattern:
+		for _, prop := range t.Properties {
+			switch p := prop.(type) {
+			case *ast.PropertyKeyed:
+				s.poisonPatternTargets(p.Value, declareLocal, isVar)
+			case *ast.PropertyShort:
+				s.poisonPatternTargets(&p.Name, declareLocal, isVar)
+			case *ast.SpreadElement:
+				s.poisonPatternTargets(p.Expression, declareLocal, isVar)
+			}
+		}
+		s.poisonPatternTargets(t.Rest, declareLocal, isVar)
+	case *ast.AssignExpression:
+		s.poisonPatternTargets(t.Left, declareLocal, isVar)
+	case *ast.Binding:
+		s.poisonPatternTargets(t.Target, declareLocal, isVar)
+	case *ast.SpreadElement:
+		s.poisonPatternTargets(t.Expression, declareLocal, isVar)
+	}
+}
+
+func (s *astHardeningScanner) declareBindings(bindings []*ast.Binding, isVar bool, inForHeader bool) {
+	var targetScope *lexicalScope
+	sameScopeVar := false
+	if isVar {
+		targetScope = s.scope.varScope()
+		sameScopeVar = s.scope.isVarEnv || (inForHeader && s.scope.parent != nil && s.scope.parent.isVarEnv)
+	} else {
+		targetScope = s.scope
+	}
+
+	for _, b := range bindings {
+		if s.done() {
+			return
+		}
+		if b == nil {
+			continue
+		}
+		if id, ok := b.Target.(*ast.Identifier); ok {
+			name := id.Name.String()
+			if b.Initializer == nil {
+				s.declarePoisonedIn(targetScope, name, isVar)
+			} else if isVar {
+				var existing *numericBinding
+				if targetScope.bindings != nil {
+					existing = targetScope.bindings[name]
+				}
+				if existing != nil {
+					if !existing.poisoned {
+						existing.updates = append(existing.updates, bindingWrite{
+							expr:  b.Initializer,
+							scope: s.scope,
+						})
+					}
+				} else if sameScopeVar {
+					nb := s.newBinding(true)
+					nb.init = bindingWrite{expr: b.Initializer, scope: s.scope}
+					targetScope.set(name, nb)
+				} else {
+					s.declarePoisonedIn(targetScope, name, true)
+				}
+			} else {
+				nb := s.newBinding(false)
+				nb.init = bindingWrite{expr: b.Initializer, scope: s.scope}
+				targetScope.set(name, nb)
+			}
+		} else {
+			s.poisonPatternTargets(b.Target, true, isVar)
+		}
+		s.scanExpr(b.Target)
+		s.scanExpr(b.Initializer)
+	}
+}
+
+func (s *astHardeningScanner) resolveNumericBindings() {
+	if s.hasTopLevelThis {
+		for _, b := range s.rootScope.bindings {
+			if b.isVar {
+				b.poisoned = true
+			}
+		}
+	}
+	for _, b := range s.allBindings {
+		if !b.poisoned && b.init.expr != nil {
+			b.numeric = true
+		}
+	}
+	for {
+		changed := false
+		for _, b := range s.allBindings {
+			if !b.numeric {
+				continue
+			}
+			// Initializer may only reference bindings declared strictly before b
+			// to prevent cyclic/hoisted-undefined self-justification.
+			if !isProvablyNumericExprInScope(b.init.expr, b.init.scope, b.id-1) {
+				b.numeric = false
+				changed = true
+				continue
+			}
+			for _, u := range b.updates {
+				if !isProvablyNumericExprInScope(u.expr, u.scope, s.nextBindingID) {
+					b.numeric = false
+					changed = true
+					break
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
 }
 
 func (s *astHardeningScanner) done() bool {
@@ -215,32 +499,39 @@ func (s *astHardeningScanner) scanExprs(exprs []ast.Expression) {
 	}
 }
 
-func (s *astHardeningScanner) scanBindings(bindings []*ast.Binding) {
-	for _, b := range bindings {
+func (s *astHardeningScanner) scanParams(pl *ast.ParameterList) {
+	if pl == nil || s.done() {
+		return
+	}
+	for _, b := range pl.List {
 		if s.done() {
 			return
 		}
 		if b == nil {
 			continue
 		}
+		s.poisonPatternTargets(b.Target, true, false)
 		s.scanExpr(b.Target)
 		s.scanExpr(b.Initializer)
 	}
-}
-
-func (s *astHardeningScanner) scanParams(pl *ast.ParameterList) {
-	if pl == nil || s.done() {
-		return
+	if pl.Rest != nil {
+		s.poisonPatternTargets(pl.Rest, true, false)
+		s.scanExpr(pl.Rest)
 	}
-	s.scanBindings(pl.List)
-	s.scanExpr(pl.Rest)
 }
 
 func (s *astHardeningScanner) scanFunc(fn *ast.FunctionLiteral) {
 	if fn == nil || s.done() {
 		return
 	}
+	prev := s.pushScope(true)
+	s.inFuncDepth++
+	defer func() {
+		s.inFuncDepth--
+		s.popScope(prev)
+	}()
 	if fn.Name != nil {
+		s.declarePoisonedIn(s.scope, fn.Name.Name.String(), false)
 		s.scanName(fn.Name.Name.String())
 	}
 	s.scanParams(fn.ParameterList)
@@ -253,7 +544,10 @@ func (s *astHardeningScanner) scanClass(cl *ast.ClassLiteral) {
 	if cl == nil || s.done() {
 		return
 	}
+	prev := s.pushScope(false)
+	defer s.popScope(prev)
 	if cl.Name != nil {
+		s.declarePoisonedIn(s.scope, cl.Name.Name.String(), false)
 		s.scanName(cl.Name.Name.String())
 	}
 	s.scanExpr(cl.SuperClass)
@@ -273,7 +567,11 @@ func (s *astHardeningScanner) scanClass(cl *ast.ClassLiteral) {
 			s.scanFunc(e.Body)
 		case *ast.ClassStaticBlock:
 			if e.Block != nil {
+				sbPrev := s.pushScope(true)
+				s.inFuncDepth++
 				s.scanStmts(e.Block.List)
+				s.inFuncDepth--
+				s.popScope(sbPrev)
 			}
 		default:
 			s.flags = hardeningAll
@@ -290,9 +588,9 @@ func (s *astHardeningScanner) scanForInit(init ast.ForLoopInitializer) {
 	case *ast.ForLoopInitializerExpression:
 		s.scanExpr(n.Expression)
 	case *ast.ForLoopInitializerLexicalDecl:
-		s.scanBindings(n.LexicalDeclaration.List)
+		s.declareBindings(n.LexicalDeclaration.List, false, true)
 	case *ast.ForLoopInitializerVarDeclList:
-		s.scanBindings(n.List)
+		s.declareBindings(n.List, true, true)
 	default:
 		s.flags = hardeningAll
 	}
@@ -304,11 +602,14 @@ func (s *astHardeningScanner) scanForInto(into ast.ForInto) {
 	}
 	switch n := into.(type) {
 	case *ast.ForDeclaration:
+		s.poisonPatternTargets(n.Target, true, false)
 		s.scanExpr(n.Target)
 	case *ast.ForIntoExpression:
+		s.poisonPatternTargets(n.Expression, false, false)
 		s.scanExpr(n.Expression)
 	case *ast.ForIntoVar:
 		if n.Binding != nil {
+			s.poisonPatternTargets(n.Binding.Target, true, true)
 			s.scanExpr(n.Binding.Target)
 			s.scanExpr(n.Binding.Initializer)
 		}
@@ -359,16 +660,24 @@ func (s *astHardeningScanner) scanStmt(stmt ast.Statement) {
 	}
 	switch n := stmt.(type) {
 	case *ast.BlockStatement:
+		prev := s.pushScope(false)
 		s.scanStmts(n.List)
+		s.popScope(prev)
 	case *ast.ExpressionStatement:
 		s.scanExpr(n.Expression)
 	case *ast.VariableStatement:
-		s.scanBindings(n.List)
+		s.declareBindings(n.List, true, false)
 	case *ast.LexicalDeclaration:
-		s.scanBindings(n.List)
+		s.declareBindings(n.List, false, false)
 	case *ast.FunctionDeclaration:
+		if n.Function != nil && n.Function.Name != nil {
+			s.declarePoisonedIn(s.scope, n.Function.Name.Name.String(), false)
+		}
 		s.scanFunc(n.Function)
 	case *ast.ClassDeclaration:
+		if n.Class != nil && n.Class.Name != nil {
+			s.declarePoisonedIn(s.scope, n.Class.Name.Name.String(), false)
+		}
 		s.scanClass(n.Class)
 	case *ast.ReturnStatement:
 		s.scanExpr(n.Argument)
@@ -379,18 +688,24 @@ func (s *astHardeningScanner) scanStmt(stmt ast.Statement) {
 		s.scanStmt(n.Consequent)
 		s.scanStmt(n.Alternate)
 	case *ast.ForStatement:
+		prev := s.pushScope(false)
 		s.scanForInit(n.Initializer)
 		s.scanExpr(n.Test)
 		s.scanExpr(n.Update)
 		s.scanStmt(n.Body)
+		s.popScope(prev)
 	case *ast.ForInStatement:
+		prev := s.pushScope(false)
 		s.scanForInto(n.Into)
 		s.scanExpr(n.Source)
 		s.scanStmt(n.Body)
+		s.popScope(prev)
 	case *ast.ForOfStatement:
+		prev := s.pushScope(false)
 		s.scanForInto(n.Into)
 		s.scanExpr(n.Source)
 		s.scanStmt(n.Body)
+		s.popScope(prev)
 	case *ast.WhileStatement:
 		s.scanExpr(n.Test)
 		s.scanStmt(n.Body)
@@ -399,8 +714,10 @@ func (s *astHardeningScanner) scanStmt(stmt ast.Statement) {
 		s.scanExpr(n.Test)
 	case *ast.SwitchStatement:
 		s.scanExpr(n.Discriminant)
+		prev := s.pushScope(false)
 		for _, c := range n.Body {
 			if s.done() {
+				s.popScope(prev)
 				return
 			}
 			if c == nil {
@@ -409,27 +726,38 @@ func (s *astHardeningScanner) scanStmt(stmt ast.Statement) {
 			s.scanExpr(c.Test)
 			s.scanStmts(c.Consequent)
 		}
+		s.popScope(prev)
 	case *ast.CaseStatement:
 		s.scanExpr(n.Test)
 		s.scanStmts(n.Consequent)
 	case *ast.TryStatement:
 		if n.Body != nil {
+			prev := s.pushScope(false)
 			s.scanStmts(n.Body.List)
+			s.popScope(prev)
 		}
 		if n.Catch != nil {
+			prev := s.pushScope(false)
+			s.poisonPatternTargets(n.Catch.Parameter, true, false)
 			s.scanExpr(n.Catch.Parameter)
 			if n.Catch.Body != nil {
 				s.scanStmts(n.Catch.Body.List)
 			}
+			s.popScope(prev)
 		}
 		if n.Finally != nil {
+			prev := s.pushScope(false)
 			s.scanStmts(n.Finally.List)
+			s.popScope(prev)
 		}
 	case *ast.CatchStatement:
+		prev := s.pushScope(false)
+		s.poisonPatternTargets(n.Parameter, true, false)
 		s.scanExpr(n.Parameter)
 		if n.Body != nil {
 			s.scanStmts(n.Body.List)
 		}
+		s.popScope(prev)
 	case *ast.LabelledStatement:
 		s.scanStmt(n.Statement)
 	case *ast.WithStatement:
@@ -466,14 +794,15 @@ func (s *astHardeningScanner) scanExpr(expr ast.Expression) {
 			s.scanExpr(n.Left)
 			s.scanName(m.Value.String())
 		default:
-			if isProvablyNumericExpr(n.Member) {
-				s.scanExpr(n.Left)
-				s.scanExpr(n.Member)
-			} else {
-				s.flags = hardeningAll
-				s.scanExpr(n.Left)
-				s.scanExpr(n.Member)
+			if s.flags != hardeningAll {
+				s.pendingBrackets = append(s.pendingBrackets, pendingBracket{
+					expr:  n.Member,
+					scope: s.scope,
+					maxID: s.nextBindingID,
+				})
 			}
+			s.scanExpr(n.Left)
+			s.scanExpr(n.Member)
 		}
 	case *ast.DotExpression:
 		if id, ok := n.Left.(*ast.Identifier); ok && id.Name.String() == "Object" {
@@ -496,6 +825,23 @@ func (s *astHardeningScanner) scanExpr(expr ast.Expression) {
 		s.scanExpr(n.Callee)
 		s.scanExprs(n.ArgumentList)
 	case *ast.AssignExpression:
+		if id, ok := n.Left.(*ast.Identifier); ok {
+			if b := s.scope.lookup(id.Name.String()); b != nil && !b.poisoned {
+				switch n.Operator {
+				case token.ASSIGN, token.PLUS, token.ADD_ASSIGN:
+					b.updates = append(b.updates, bindingWrite{
+						expr:  n.Right,
+						scope: s.scope,
+					})
+				default:
+					if !isAlwaysNumericCompoundAssign(n.Operator) {
+						b.poisoned = true
+					}
+				}
+			}
+		} else {
+			s.poisonPatternTargets(n.Left, false, false)
+		}
 		s.scanExpr(n.Left)
 		s.scanExpr(n.Right)
 	case *ast.BinaryExpression:
@@ -536,6 +882,7 @@ func (s *astHardeningScanner) scanExpr(expr ast.Expression) {
 	case *ast.FunctionLiteral:
 		s.scanFunc(n)
 	case *ast.ArrowFunctionLiteral:
+		prev := s.pushScope(true)
 		s.scanParams(n.ParameterList)
 		if n.Body != nil {
 			switch body := n.Body.(type) {
@@ -547,6 +894,7 @@ func (s *astHardeningScanner) scanExpr(expr ast.Expression) {
 				s.flags = hardeningAll
 			}
 		}
+		s.popScope(prev)
 	case *ast.ClassLiteral:
 		s.scanClass(n)
 	case *ast.TemplateLiteral:
@@ -577,8 +925,15 @@ func (s *astHardeningScanner) scanExpr(expr ast.Expression) {
 			s.add(hardeningBigInt)
 			s.explicitBigInt = true
 		}
+	case *ast.ThisExpression:
+		// Top-level `this` (including inside top-level arrow functions) aliases
+		// global `var` properties in non-strict mode, so poison Program-scope
+		// `var` bindings whenever top-level `this` is referenced.
+		if s.inFuncDepth == 0 {
+			s.hasTopLevelThis = true
+		}
 	case *ast.BooleanLiteral, *ast.NullLiteral, *ast.StringLiteral,
-		*ast.ThisExpression, *ast.SuperExpression, *ast.PrivateIdentifier:
+		*ast.SuperExpression, *ast.PrivateIdentifier:
 		// Primitive/keyword literals with no child expressions.
 	case *ast.BadExpression:
 		s.flags = hardeningAll

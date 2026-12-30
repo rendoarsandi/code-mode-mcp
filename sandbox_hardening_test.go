@@ -1370,6 +1370,20 @@ func TestScanASTHardeningPrecisionBracketsAndObject(t *testing.T) {
 		{"arr_length_minus_one", `arr[arr.length - 1]`, 0, false},
 		{"arr_bitwise_and", `arr[i & 7]`, 0, false},
 		{"arr_post_increment", `arr[i++]`, 0, false},
+		// Scope-aware provably numeric bindings
+		{"for_let_loop_arr_i", `let s = 0; for (let i = 0; i < arr.length; i++) s += arr[i]; s`, 0, false},
+		{"for_var_loop_arr_i", `let s = 0; for (var i = 0; i < arr.length; i++) s += arr[i]; s`, 0, false},
+		{"const_numeric_index", `const i = 0; arr[i]`, 0, false},
+		{"const_numeric_plus_one", `const i = 0; arr[i + 1]`, 0, false},
+		{"nested_loops_matrix_i_j", `let s = 0; for (let i = 0; i < matrix.length; i++) { for (let j = 0; j < matrix[i].length; j++) s += matrix[i][j]; } s`, 0, false},
+		{"while_loop_numeric_counter_inc", `let i = 0; let s = 0; while (i < arr.length) { s += arr[i]; i++; } s`, 0, false},
+		{"while_loop_numeric_counter_add_assign", `let i = 0; let s = 0; while (i < arr.length) { s += arr[i]; i += 1; } s`, 0, false},
+		{"conditional_numeric_index", `let i = 0; arr[flag ? i : i + 1]`, 0, false},
+		{"compound_numeric_assign_updates", `let i = 10; i -= 1; i *= 2; i /= 2; i |= 0; i = i + 1; arr[i]`, 0, false},
+		{"inner_let_shadows_outer_non_numeric", `let i = "constructor"; for (let i = 0; i < arr.length; i++) arr[i];`, 0, false},
+		{"function_local_loop_counter", `function sum(a) { let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s; }`, 0, false},
+		{"numeric_binding_with_guarded_target", `const i = 0; globalThis[i]`, hardeningAll, false},
+		{"numeric_binding_with_guarded_ident_name", `const BigInt = 0; arr[BigInt]`, hardeningBigInt, false},
 		// Fail-closed brackets
 		{"globalThis_string_literal", `globalThis["Uint8Array"]`, hardeningAll, false},
 		{"obj_bigint_string_literal", `obj["BigInt"]`, hardeningBigInt, false},
@@ -1377,6 +1391,38 @@ func TestScanASTHardeningPrecisionBracketsAndObject(t *testing.T) {
 		{"obj_uint8array_string_literal", `obj["Uint8Array"]`, hardeningTypedArray, false},
 		{"obj_constructor_string_literal", `obj["constructor"]`, hardeningAll, false},
 		{"arr_dynamic_ident", `arr[i]`, hardeningAll, false},
+		{"reassigned_to_string_constructor", `let i = 0; i = "constructor"; ({})[i]`, hardeningAll, false},
+		{"closure_mutation_to_bigint", `let i = 0; const f = () => { i = "BigInt"; }; f(); globalThis[i]`, hardeningAll, false},
+		{"closure_mutation_non_global_target", `let i = 0; const f = () => { i = "constructor"; }; f(); ({})[i]`, hardeningAll, false},
+		{"forward_mutation_in_loop", `let i = 0; for (let j = 0; j < 2; j++) { ({})[i]; i = "constructor"; }`, hardeningAll, false},
+		{"transitive_binding_mutation", `let i = 0; let j = i + 1; i = "constructor"; ({})[j]`, hardeningAll, false},
+		{"for_in_const_k", `for (const k in obj) obj[k]`, hardeningAll, false},
+		{"for_of_const_k", `for (const k of arr) obj[k]`, hardeningAll, false},
+		{"for_in_outer_numeric_target", `let i = 0; for (i in obj) obj[i]`, hardeningAll, false},
+		{"const_string_concat_key", `const k = "Big" + "Int"; globalThis[k]`, hardeningAll, false},
+		{"uninitialized_let_decl", `let i; i = 0; arr[i]`, hardeningAll, false},
+		{"uninitialized_var_decl", `var i; i = 0; arr[i]`, hardeningAll, false},
+		{"destructuring_array_decl", `const [i] = [0]; arr[i]`, hardeningAll, false},
+		{"destructuring_assign_mutation", `let i = 0; [i] = ["constructor"]; ({})[i]`, hardeningAll, false},
+		{"destructuring_object_assign_mutation", `let i = 0; ({ a: i } = obj); ({})[i]`, hardeningAll, false},
+		{"param_shadows_outer_numeric", `let i = 0; function f(i) { return ({})[i]; }`, hardeningAll, false},
+		{"arrow_param_shadows_outer_numeric", `let i = 0; const f = (i) => ({})[i];`, hardeningAll, false},
+		{"catch_param_shadows_outer_numeric", `let i = 0; try { throw "constructor"; } catch (i) { ({})[i]; }`, hardeningAll, false},
+		{"block_shadows_outer_numeric", `let i = 0; { let i = "constructor"; ({})[i]; }`, hardeningAll, false},
+		{"top_level_this_aliases_var", `var i = 0; this.i = "constructor"; ({})[i]`, hardeningAll, false},
+		{"top_level_this_before_var", `const g = this; var i = 0; g.i = "constructor"; ({})[i]`, hardeningAll, false},
+		{"top_level_arrow_this_aliases_var", `const f = () => { this.i = "constructor"; }; var i = 0; f(); ({})[i]`, hardeningAll, false},
+		{"nested_block_var_hoisted", `if (cond) { var i = 0; } ({})[i]`, hardeningAll, false},
+		{"nested_block_var_reassigned", `var i = 0; if (cond) { var i = "constructor"; } ({})[i]`, hardeningAll, false},
+		{"mutable_global_Number_not_trusted", `const i = Number(x); arr[i]`, hardeningAll, false},
+		{"mutable_global_Math_floor_not_trusted", `const i = Math.floor(x); arr[i]`, hardeningAll, false},
+		{"logical_assign_poisons_numeric", `let i = 0; i ||= "constructor"; ({})[i]`, hardeningAll, false},
+		{"add_assign_string_poisons_numeric", `let i = 0; i += "constructor"; ({})[i]`, hardeningAll, false},
+		{"self_referential_var_cycle", `var a = b; var b = a; ({})[a]`, hardeningAll, false},
+		{"hoisted_var_used_before_decl", `({})[i]; var i = 0;`, hardeningAll, false},
+		{"numeric_plus_string_concat", `const i = 0; obj[i + "constructor"]`, hardeningAll, false},
+		{"conditional_one_non_numeric_branch", `const i = 0; obj[flag ? i : "constructor"]`, hardeningAll, false},
+		{"bigint_binding_triggers_bigint", `const i = 1n; arr[i]`, hardeningAll, true},
 		{"obj_string_concat_bracket", `obj["Big" + "Int"]`, hardeningAll, false},
 		{"globalThis_string_concat_bracket", `globalThis["Big" + "Int"]`, hardeningAll, false},
 		{"provably_numeric_with_dangerous_inner", `arr[globalThis.x | 0]`, hardeningAll, false},
@@ -1644,6 +1690,49 @@ func TestBigIntFastPathSemanticsAndGuards(t *testing.T) {
 	if res.Error != "" || res.Result != true {
 		t.Fatalf("fast-path semantics/guards failed: res=%#v err=%q", res.Result, res.Error)
 	}
+}
+
+func BenchmarkProbe_StatelessDynamicBracket(b *testing.B) {
+	tmp := b.TempDir()
+
+	b.Run("const_index_arr_0", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			res := runCodeExec(ExecRequest{
+				Cwd: tmp, ReadOnly: true, TimeoutMs: 2000,
+				Code: `const arr = [1, 2, 3]; arr[0]`,
+			})
+			if res.Error != "" {
+				b.Fatal(res.Error)
+			}
+		}
+	})
+
+	b.Run("dyn_index_arr_i", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			res := runCodeExec(ExecRequest{
+				Cwd: tmp, ReadOnly: true, TimeoutMs: 2000,
+				Code: `const arr = [1, 2, 3]; const i = 0; arr[i]`,
+			})
+			if res.Error != "" {
+				b.Fatal(res.Error)
+			}
+		}
+	})
+
+	b.Run("for_loop_arr_i_sum", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			res := runCodeExec(ExecRequest{
+				Cwd: tmp, ReadOnly: true, TimeoutMs: 2000,
+				Code: `const arr = [1, 2, 3, 4, 5]; let s = 0; for (let i = 0; i < arr.length; i++) s += arr[i]; s`,
+			})
+			if res.Error != "" {
+				b.Fatal(res.Error)
+			}
+		}
+	})
 }
 
 func BenchmarkProbe_HardeningBracketAndBigInt(b *testing.B) {
