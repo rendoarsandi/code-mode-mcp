@@ -269,6 +269,311 @@ func (s *sandbox) readFileLineRange(abs string, startLine, endLine int, hasEnd b
 	return streamLineRange(&rf, s.ctx, s.ledger, startLine, endLine, hasEnd, format)
 }
 
+func formatExtractedLineRange(raw []byte, startLine, lineCount int, format lineRangeFormat, truncated bool, maxBytes int64) (string, int) {
+	if truncated {
+		raw = trimUTF8PrefixBytes(raw, int(maxBytes))
+		if len(raw) == 0 {
+			return "", 0
+		}
+		if format == lineRangePlain {
+			return string(raw), countLinesBytes(raw)
+		}
+		estLines := countLinesBytes(raw)
+		prefixBytes := numberedLinePrefixBytes(startLine, estLines)
+		if format == lineRangeCompactNumbered {
+			prefixBytes -= estLines
+		}
+		var b strings.Builder
+		b.Grow(len(raw) + prefixBytes)
+		var prefixBuf [24]byte
+		curLine := startLine
+		outLines := 0
+		rem := raw
+		for len(rem) > 0 {
+			if outLines > 0 {
+				b.WriteByte('\n')
+			}
+			writeLineRangePrefix(&b, &prefixBuf, format, curLine)
+			idx := bytes.IndexByte(rem, '\n')
+			if idx < 0 {
+				b.Write(rem)
+				rem = nil
+			} else {
+				b.Write(rem[:idx])
+				rem = rem[idx+1:]
+			}
+			curLine++
+			outLines++
+		}
+		return b.String(), outLines
+	}
+
+	if lineCount == 0 {
+		return "", 0
+	}
+	if format == lineRangePlain {
+		return string(raw), lineCount
+	}
+
+	prefixBytes := numberedLinePrefixBytes(startLine, lineCount)
+	if format == lineRangeCompactNumbered {
+		prefixBytes -= lineCount
+	}
+	var b strings.Builder
+	b.Grow(len(raw) + prefixBytes)
+	var prefixBuf [24]byte
+	curLine := startLine
+	off := 0
+	for {
+		if curLine > startLine {
+			b.WriteByte('\n')
+		}
+		writeLineRangePrefix(&b, &prefixBuf, format, curLine)
+		idx := bytes.IndexByte(raw[off:], '\n')
+		if idx < 0 {
+			b.Write(raw[off:])
+			break
+		}
+		b.Write(raw[off : off+idx])
+		off += idx + 1
+		curLine++
+	}
+	return b.String(), lineCount
+}
+
+func extractLineRangeFromBytesCapped(data []byte, ctx context.Context, startLine, endLine int, hasEnd bool, format lineRangeFormat, maxBytes int64) (string, int, bool, bool, error) {
+	maxBytes = max(maxBytes, 0)
+	if hasEnd && startLine > endLine {
+		return "", 0, false, false, nil
+	}
+	sniffEnd := min(len(data), scanStreamSniffBytes)
+	if sniffEnd > 0 && bytes.IndexByte(data[:sniffEnd], 0) != -1 {
+		return "", 0, false, true, nil
+	}
+
+	pos := 0
+	lineNum := 1
+	firstLine := 0
+	rangeStart := -1
+	rangeEnd := 0
+	lineCount := 0
+	truncated := false
+	for {
+		if ctx != nil && lineNum&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				return "", 0, false, false, err
+			}
+		}
+		idx := bytes.IndexByte(data[pos:], '\n')
+		if idx < 0 {
+			if lineNum >= startLine {
+				if rangeStart < 0 {
+					rangeStart = pos
+					firstLine = lineNum
+				}
+				if int64(len(data)-rangeStart) > maxBytes {
+					truncated = true
+					rangeEnd = rangeStart + int(maxBytes) + 1
+				} else {
+					rangeEnd = len(data)
+					lineCount++
+				}
+			}
+			break
+		}
+		if lineNum >= startLine {
+			if rangeStart < 0 {
+				rangeStart = pos
+				firstLine = lineNum
+			}
+			lineEnd := pos + idx
+			if int64(lineEnd-rangeStart) > maxBytes {
+				truncated = true
+				rangeEnd = rangeStart + int(maxBytes) + 1
+				break
+			}
+			rangeEnd = lineEnd
+			lineCount++
+			if hasEnd && lineNum == endLine {
+				break
+			}
+			if int64(lineEnd-rangeStart) == maxBytes {
+				truncated = true
+				break
+			}
+		}
+		if hasEnd && lineNum == endLine {
+			break
+		}
+		pos += idx + 1
+		lineNum++
+	}
+
+	if rangeStart < 0 {
+		return "", 0, false, false, nil
+	}
+	sub := data[rangeStart:rangeEnd]
+	nulCheckEnd := min(int64(len(sub)), maxBytes)
+	if nulCheckEnd > 0 && bytes.IndexByte(sub[:nulCheckEnd], 0) != -1 {
+		return "", 0, false, true, nil
+	}
+	text, outLines := formatExtractedLineRange(sub, firstLine, lineCount, format, truncated, maxBytes)
+	return text, outLines, truncated, false, nil
+}
+
+func streamLineRangeCapped(r io.Reader, ctx context.Context, ledger *execLedger, startLine, endLine int, hasEnd bool, format lineRangeFormat, maxBytes int64) (string, int, bool, bool, error) {
+	maxBytes = max(maxBytes, 0)
+	if hasEnd && startLine > endLine {
+		return "", 0, false, false, nil
+	}
+	qr := &quotaContextReader{r: r, ctx: ctx, ledger: ledger}
+	br := readRangeReaderPool.Get().(*bufio.Reader)
+	br.Reset(qr)
+	defer func() {
+		br.Reset(nil)
+		readRangeReaderPool.Put(br)
+	}()
+
+	sniff, peekErr := br.Peek(scanStreamSniffBytes)
+	if len(sniff) > 0 && bytes.IndexByte(sniff, 0) != -1 {
+		return "", 0, false, true, nil
+	}
+	if peekErr != nil && peekErr != io.EOF {
+		return "", 0, false, false, peekErr
+	}
+
+	var raw []byte
+	lineCount := 0
+	lineNum := 1
+	firstLine := 0
+	truncated := false
+	for {
+		if ctx != nil && lineNum&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				return "", 0, false, false, err
+			}
+		}
+
+		collecting := lineNum >= startLine
+		startedLine := false
+
+		for {
+			frag, err := br.ReadSlice('\n')
+			if err == bufio.ErrBufferFull {
+				if collecting {
+					if !startedLine {
+						if lineCount == 0 {
+							firstLine = lineNum
+							if grow := estimateLineRangeGrow(len(frag), lineNum, endLine, hasEnd, lineRangePlain); grow > 0 {
+								raw = make([]byte, 0, int(min(int64(grow), maxBytes+1)))
+							}
+						} else {
+							if int64(len(raw)) >= maxBytes {
+								truncated = true
+								goto done
+							}
+							raw = append(raw, '\n')
+						}
+						startedLine = true
+					}
+					if len(frag) > 0 {
+						rem := maxBytes - int64(len(raw))
+						if int64(len(frag)) > rem {
+							if rem > 0 && bytes.IndexByte(frag[:rem], 0) != -1 {
+								return "", 0, false, true, nil
+							}
+							raw = append(raw, frag[:rem+1]...)
+							truncated = true
+							goto done
+						}
+						if bytes.IndexByte(frag, 0) != -1 {
+							return "", 0, false, true, nil
+						}
+						raw = append(raw, frag...)
+					}
+				}
+				continue
+			}
+			if err != nil && err != io.EOF {
+				return "", 0, false, false, err
+			}
+
+			if err == nil && len(frag) > 0 && frag[len(frag)-1] == '\n' {
+				frag = frag[:len(frag)-1]
+			}
+
+			if collecting {
+				if !startedLine {
+					if lineCount == 0 {
+						firstLine = lineNum
+						if grow := estimateLineRangeGrow(len(frag), lineNum, endLine, hasEnd, lineRangePlain); grow > 0 {
+							raw = make([]byte, 0, int(min(int64(grow), maxBytes+1)))
+						}
+					} else {
+						if int64(len(raw)) >= maxBytes {
+							truncated = true
+							goto done
+						}
+						raw = append(raw, '\n')
+					}
+					startedLine = true
+				}
+				if len(frag) > 0 {
+					rem := maxBytes - int64(len(raw))
+					if int64(len(frag)) > rem {
+						if rem > 0 && bytes.IndexByte(frag[:rem], 0) != -1 {
+							return "", 0, false, true, nil
+						}
+						raw = append(raw, frag[:rem+1]...)
+						truncated = true
+						goto done
+					}
+					if bytes.IndexByte(frag, 0) != -1 {
+						return "", 0, false, true, nil
+					}
+					raw = append(raw, frag...)
+				}
+				lineCount++
+			}
+
+			if err == io.EOF {
+				goto done
+			}
+			if hasEnd && lineNum == endLine {
+				goto done
+			}
+			if collecting && int64(len(raw)) >= maxBytes {
+				truncated = true
+				goto done
+			}
+			lineNum++
+			break
+		}
+	}
+
+done:
+	text, outLines := formatExtractedLineRange(raw, firstLine, lineCount, format, truncated, maxBytes)
+	return text, outLines, truncated, false, nil
+}
+
+func (s *sandbox) readFileLineRangeCapped(abs string, startLine, endLine int, hasEnd bool, format lineRangeFormat, maxBytes int64) (string, int, int64, bool, bool, error) {
+	if data, ok := s.staged[abs]; ok {
+		text, lineCount, truncated, isBinary, err := extractLineRangeFromBytesCapped(data, s.ctx, startLine, endLine, hasEnd, format, maxBytes)
+		return text, lineCount, int64(len(data)), truncated, isBinary, err
+	}
+	var rf safepath.RegularFile
+	if err := s.openRegularFileRawInto(abs, &rf); err != nil {
+		return "", 0, 0, false, false, err
+	}
+	defer rf.Close()
+	size := rf.Size()
+	if hasEnd && startLine > endLine {
+		return "", 0, size, false, false, nil
+	}
+	text, lineCount, truncated, isBinary, err := streamLineRangeCapped(&rf, s.ctx, s.ledger, startLine, endLine, hasEnd, format, maxBytes)
+	return text, lineCount, size, truncated, isBinary, err
+}
+
 func readFileRange(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall, sig string, numbered bool) goja.Value {
 	pathArg := requireJSTrimmedStringArg(vm, call, 0, sig, "path")
 	abs, _, err := sb.resolvePath(pathArg)
