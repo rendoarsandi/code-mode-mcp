@@ -508,12 +508,48 @@ func TestParseAgyStreamJSONCacheEvictionAndCompaction(t *testing.T) {
 
 func TestGradeWorktreeTaskWithTimeout(t *testing.T) {
 	dir := t.TempDir()
+	start := time.Now()
 	res := GradeWorktreeTaskWithTimeout(dir, "sleep 2", nil, "done", 80*time.Millisecond)
+	elapsed := time.Since(start)
 	if res.Passed {
 		t.Fatalf("expected verifyCmd to time out, got %+v", res)
 	}
 	if !strings.Contains(res.Details, "verify_cmd FAIL") {
 		t.Fatalf("unexpected failure details: %q", res.Details)
+	}
+	if elapsed >= 1*time.Second {
+		t.Fatalf("expected verifyCmd timeout to return promptly (<1s), took %v", elapsed)
+	}
+}
+
+func TestRunWorktreeABTimeoutKillsProcessGroup(t *testing.T) {
+	repo := initTempGitRepo(t)
+	fakeAgy := filepath.Join(t.TempDir(), "fake-agy-hang.sh")
+	script := "#!/bin/sh\ncat > /dev/null\nsleep 2\necho done\n"
+	if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	results, err := RunWorktreeAB(context.Background(), WorktreeBenchConfig{
+		RepoPath: repo,
+		GitRef:   "HEAD",
+		TaskID:   "timeout-wt",
+		Prompt:   "Hang until timeout",
+		Arms:     []string{"native"},
+		AgyBin:   fakeAgy,
+		Timeout:  100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("RunWorktreeAB: %v", err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("expected 1 result, got %d", len(results))
+	}
+	if results[0].Error == "" {
+		t.Fatalf("expected timeout error on hung arm, got empty error")
+	}
+	if results[0].AgyWallMs >= 1000 {
+		t.Fatalf("expected timed-out arm to terminate promptly (<1000ms), took %dms", results[0].AgyWallMs)
 	}
 }
 

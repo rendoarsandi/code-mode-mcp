@@ -154,6 +154,7 @@ func GradeWorktreeTaskWithTimeout(worktreeDir, verifyCmd string, expectSubstring
 		defer cancel()
 		cmd := exec.CommandContext(ctx, "sh", "-c", verifyCmd)
 		cmd.Dir = worktreeDir
+		configureBenchProcessGroup(cmd)
 		var out cappedOutputBuffer
 		out.maxSize = maxNativeCommandOutputBytes
 		cmd.Stdout = &out

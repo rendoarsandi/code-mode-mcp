@@ -21,6 +21,7 @@ import (
 const (
 	maxNativeReadBytes          = 16 << 20 // 16 MiB
 	maxNativeCommandOutputBytes = 2 << 20  // 2 MiB
+	benchCmdWaitDelay           = 2 * time.Second
 )
 
 func readRegularFileBounded(path string, maxBytes int64) ([]byte, error) {
@@ -355,6 +356,7 @@ func (w *NativeWorkspace) RunCommand(command string, timeout time.Duration) (str
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sh", "-c", command)
 	cmd.Dir = w.Root
+	configureBenchProcessGroup(cmd)
 	buf := &cappedOutputBuffer{maxSize: maxNativeCommandOutputBytes}
 	cmd.Stdout = buf
 	cmd.Stderr = buf
