@@ -603,5 +603,31 @@ func TestRootOpenDirReadOnly(t *testing.T) {
 		if err == nil {
 			t.Fatalf("OpenDirReadOnly(%q) unexpectedly succeeded", target)
 		}
+		if !IsDirSymlinkError(err) || IsNotDirectoryError(err) {
+			t.Fatalf("OpenDirReadOnly(%q) err = %v, want IsDirSymlinkError=true and IsNotDirectoryError=false", target, err)
+		}
+		wantPrefix := "open dir " + target + ": refusing to follow symlink"
+		if !strings.HasPrefix(err.Error(), wantPrefix) {
+			t.Fatalf("OpenDirReadOnly(%q) err = %q, want prefix %q", target, err.Error(), wantPrefix)
+		}
+	})
+
+	t.Run("rejects path through regular file parent", func(t *testing.T) {
+		target := filepath.Join(regFile, "child")
+		df, err := root.OpenDirReadOnly(target)
+		if df != nil {
+			_ = df.Close()
+			t.Fatalf("OpenDirReadOnly(%q) returned non-nil dir", target)
+		}
+		if err == nil {
+			t.Fatalf("OpenDirReadOnly(%q) unexpectedly succeeded", target)
+		}
+		if !IsNotDirectoryError(err) || IsDirSymlinkError(err) {
+			t.Fatalf("OpenDirReadOnly(%q) err = %v, want IsNotDirectoryError=true and IsDirSymlinkError=false", target, err)
+		}
+		wantPrefix := "open dir " + target + ": not a directory"
+		if !strings.HasPrefix(err.Error(), wantPrefix) {
+			t.Fatalf("OpenDirReadOnly(%q) err = %q, want prefix %q", target, err.Error(), wantPrefix)
+		}
 	})
 }
