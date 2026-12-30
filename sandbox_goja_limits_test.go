@@ -2349,3 +2349,254 @@ func TestGojaLimits_BigIntGuards(t *testing.T) {
 		}
 	}
 }
+
+func TestGojaLimits_JSONParseParityAndErrors(t *testing.T) {
+	wrappedVM, _ := newAllocLimitedVM(t, defaultMaxJSAllocBytes)
+	rawVM := goja.New()
+
+	parityCases := []struct {
+		name string
+		expr string
+	}{
+		{
+			name: "primitives and numbers including negative zero",
+			expr: `JSON.stringify([
+				JSON.parse("null"),
+				JSON.parse("true"),
+				JSON.parse("false"),
+				JSON.parse("0"),
+				Object.is(JSON.parse("-0"), -0),
+				JSON.parse("42"),
+				JSON.parse("-1234567890123"),
+				JSON.parse("3.14159"),
+				JSON.parse("1.5e-3"),
+				JSON.parse("9007199254740991") === 9007199254740991
+			])`,
+		},
+		{
+			name: "strings with escapes, unicode, and surrogate pairs",
+			expr: `JSON.stringify(JSON.parse('"hello\\n\\t\\"\\\\\\/\\u00e9\\uD83D\\uDE00"'))`,
+		},
+		{
+			name: "nested arrays and objects with duplicate keys",
+			expr: `JSON.stringify(JSON.parse('{"a":1,"b":[true,false,null,{"c":"x"}],"a":2}'))`,
+		},
+		{
+			name: "non-string first argument coercion",
+			expr: `JSON.stringify([
+				JSON.parse(123),
+				JSON.parse(true),
+				JSON.parse(null),
+				JSON.parse({ toString() { return "[1,2,3]"; } })
+			])`,
+		},
+		{
+			name: "non-callable reviver is ignored",
+			expr: `JSON.stringify([
+				JSON.parse('{"a":1}', 42),
+				JSON.parse('{"a":1}', {})
+			])`,
+		},
+		{
+			name: "reviver transforms, deletes properties and elements, and binds holder",
+			expr: `(() => {
+				const keys = [];
+				const res = JSON.parse('{"a":1,"drop":2,"arr":[10,20,30]}', function(k, v) {
+					keys.push(k);
+					if (k === "drop" || v === 20) return undefined;
+					if (typeof v === "number") return v * 2;
+					return v;
+				});
+				return JSON.stringify({ res, keys, hasDrop: Object.prototype.hasOwnProperty.call(res, "drop"), hole: !(1 in res.arr) });
+			})()`,
+		},
+		{
+			name: "reviver returning undefined at root returns undefined",
+			expr: `String(JSON.parse('{"a":1}', () => undefined) === undefined)`,
+		},
+		{
+			name: "__proto__ creates own data property without prototype mutation",
+			expr: `(() => {
+				const obj = JSON.parse('{"__proto__":{"polluted":true},"ok":1}');
+				return JSON.stringify({
+					hasOwn: Object.prototype.hasOwnProperty.call(obj, "__proto__"),
+					protoIsObjectProto: Object.getPrototypeOf(obj) === Object.prototype,
+					pollutedOnObj: obj.polluted === undefined,
+					pollutedOnProto: ({}).polluted === undefined,
+					ownPolluted: obj["__proto__"].polluted === true,
+					ok: obj.ok
+				});
+			})()`,
+		},
+		{
+			name: "__proto__ with reviver preserves own data property",
+			expr: `(() => {
+				const obj = JSON.parse('{"__proto__":{"x":1},"a":2}', (k, v) => v);
+				return JSON.stringify({
+					hasOwn: Object.prototype.hasOwnProperty.call(obj, "__proto__"),
+					protoIsObjectProto: Object.getPrototypeOf(obj) === Object.prototype,
+					x: obj["__proto__"].x
+				});
+			})()`,
+		},
+	}
+
+	for _, tc := range parityCases {
+		assertParityString(t, wrappedVM, rawVM, tc.name, tc.expr)
+	}
+
+	t.Run("ES262 overflow number parses to Infinity and null reviver is ignored", func(t *testing.T) {
+		v, err := wrappedVM.RunString(`JSON.parse("1e400") === Infinity && JSON.parse("-1e400") === -Infinity && JSON.stringify(JSON.parse('{"a":1}', null)) === '{"a":1}'`)
+		if err != nil || !v.ToBoolean() {
+			t.Fatalf("expected ES262 overflow numbers and null reviver to succeed, got val=%v err=%v", v, err)
+		}
+	})
+
+	syntaxErrorCases := []struct {
+		name string
+		expr string
+	}{
+		{name: "empty string", expr: `JSON.parse("")`},
+		{name: "whitespace only", expr: `JSON.parse("   \t\n\r ")`},
+		{name: "unterminated object", expr: `JSON.parse("{bad")`},
+		{name: "unterminated array", expr: `JSON.parse("[1, 2")`},
+		{name: "trailing number token", expr: `JSON.parse("123 456")`},
+		{name: "trailing object token", expr: `JSON.parse("{}{}")`},
+		{name: "trailing comma", expr: `JSON.parse("[1,]")`},
+		{name: "stray closing bracket", expr: `JSON.parse("]")`},
+		{name: "stray closing brace", expr: `JSON.parse("}")`},
+		{name: "non-JSON NBSP whitespace", expr: `JSON.parse("\u00a01")`},
+		{name: "missing argument", expr: `JSON.parse()`},
+		{name: "undefined argument", expr: `JSON.parse(undefined)`},
+	}
+
+	for _, tc := range syntaxErrorCases {
+		t.Run("SyntaxError/"+tc.name, func(t *testing.T) {
+			v, err := wrappedVM.RunString(`(() => { try { ` + tc.expr + `; return "no-error"; } catch (e) { return e instanceof SyntaxError ? "SyntaxError" : String(e); } })()`)
+			if err != nil {
+				t.Fatalf("unexpected outer error for %s: %v", tc.name, err)
+			}
+			if v.String() != "SyntaxError" {
+				t.Fatalf("expected SyntaxError for %s, got %q", tc.name, v.String())
+			}
+		})
+	}
+
+	t.Run("Symbol argument throws TypeError", func(t *testing.T) {
+		v, err := wrappedVM.RunString(`(() => { try { JSON.parse(Symbol("x")); return "no-error"; } catch (e) { return e instanceof TypeError ? "TypeError" : String(e); } })()`)
+		if err != nil {
+			t.Fatalf("unexpected outer error: %v", err)
+		}
+		if v.String() != "TypeError" {
+			t.Fatalf("expected TypeError for Symbol arg, got %q", v.String())
+		}
+	})
+}
+
+func TestGojaLimits_JSONParseGuards(t *testing.T) {
+	t.Run("amplification rejected fast with RangeError in code_read and code_exec", func(t *testing.T) {
+		tmp := t.TempDir()
+		code := `
+			const s = "[" + "[],".repeat(800000) + "[]]";
+			JSON.parse(s);
+		`
+		for _, readOnly := range []bool{true, false} {
+			mode := "code_exec"
+			if readOnly {
+				mode = "code_read"
+			}
+			t.Run(mode, func(t *testing.T) {
+				start := time.Now()
+				res := runCodeExec(ExecRequest{
+					Cwd:       tmp,
+					ReadOnly:  readOnly,
+					TimeoutMs: 5000,
+					Code:      code,
+				})
+				elapsed := time.Since(start)
+				if res.Error == "" || !strings.Contains(res.Error, "RangeError") {
+					t.Fatalf("%s: expected RangeError for JSON.parse amplification, got res=%+v", mode, res)
+				}
+				if elapsed > 2*time.Second {
+					t.Fatalf("%s: JSON.parse amplification took too long (%v), expected fast RangeError", mode, elapsed)
+				}
+			})
+		}
+	})
+
+	t.Run("oversized input string rejected with RangeError", func(t *testing.T) {
+		tightVM, _ := newAllocLimitedVM(t, 1024)
+		_, err := tightVM.RunString(`JSON.parse('"' + 'a'.repeat(2048) + '"')`)
+		if err == nil || !strings.Contains(err.Error(), "RangeError") {
+			t.Fatalf("expected RangeError for oversized input string, got: %v", err)
+		}
+	})
+
+	t.Run("deep nesting rejected with RangeError while depth 500 succeeds", func(t *testing.T) {
+		vm, _ := newAllocLimitedVM(t, defaultMaxJSAllocBytes)
+
+		_, err := vm.RunString(`JSON.parse("[".repeat(600) + "]".repeat(600))`)
+		if err == nil || !strings.Contains(err.Error(), "RangeError") {
+			t.Fatalf("expected RangeError for 600-deep array, got: %v", err)
+		}
+
+		_, err = vm.RunString(`JSON.parse('{"a":'.repeat(600) + '1' + '}'.repeat(600))`)
+		if err == nil || !strings.Contains(err.Error(), "RangeError") {
+			t.Fatalf("expected RangeError for 600-deep object, got: %v", err)
+		}
+
+		okVal, err := vm.RunString(`Array.isArray(JSON.parse("[".repeat(500) + "]".repeat(500)))`)
+		if err != nil || !okVal.ToBoolean() {
+			t.Fatalf("expected 500-deep array to succeed, got val=%v err=%v", okVal, err)
+		}
+	})
+
+	t.Run("deadline enforced during decode and native Boolean reviver", func(t *testing.T) {
+		// Decode deadline check: pre-expired budget must abort JSON.parse immediately.
+		vmDecode, budgetDecode := newAllocLimitedVM(t, defaultMaxJSAllocBytes)
+		budgetDecode.timeoutMsg = "execution timeout exceeded"
+		budgetDecode.expired.Store(true)
+		_, err := vmDecode.RunString(`JSON.parse("[1,2,3,4,5]")`)
+		if err == nil || !strings.Contains(err.Error(), "execution timeout exceeded") {
+			t.Fatalf("expected timeout error during decode with expired budget, got: %v", err)
+		}
+
+		// Native Boolean reviver deadline check via Sandbox.Exec with a short timeout.
+		tmp := t.TempDir()
+		start := time.Now()
+		res := runCodeExec(ExecRequest{
+			Cwd:       tmp,
+			ReadOnly:  true,
+			TimeoutMs: 50,
+			Code: `
+				const s = "[" + "1,".repeat(400000) + "1]";
+				for (let i = 0; i < 100; i++) {
+					JSON.parse(s, Boolean);
+				}
+			`,
+		})
+		elapsed := time.Since(start)
+		if res.Error == "" || !strings.Contains(res.Error, "timeout") {
+			t.Fatalf("expected timeout error with native Boolean reviver, got res=%+v", res)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("native Boolean reviver blocked past timeout: elapsed=%v", elapsed)
+		}
+	})
+
+	t.Run("runtime SyntaxError does not attach source snippet", func(t *testing.T) {
+		tmp := t.TempDir()
+		res := runCodeExec(ExecRequest{
+			Cwd:      tmp,
+			ReadOnly: true,
+			Code:     "const raw = \"{bad\";\nJSON.parse(raw);",
+		})
+		if !strings.Contains(res.Error, "SyntaxError") {
+			t.Fatalf("expected SyntaxError, got: %q", res.Error)
+		}
+		if strings.Contains(res.Error, "> 1 | ") || strings.Contains(res.Error, "> 2 | ") {
+			t.Fatalf("runtime JSON.parse SyntaxError should not attach source snippet, got:\n%s", res.Error)
+		}
+	})
+}
+
