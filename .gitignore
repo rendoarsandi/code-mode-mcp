@@ -4,3 +4,5 @@ bin/
 *.out
 .DS_Store
 .bench-results.json
+benchmarks/
+bench-out/
