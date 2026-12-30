@@ -2293,7 +2293,7 @@ fs.write("bin_late.dat", vars.binLate);
 			}
 		}
 
-		// 6. startLine past EOF and inverted range: EndLine is 0 (omitted in JS/JSON), Size is populated, no inverted L500-499 header.
+		// 6. startLine past EOF: EndLine is 0 (omitted in JS/JSON), Size is populated, no inverted L500-499 header.
 		resEOF := runCodeExec(ExecRequest{
 			ReadOnly: !staged,
 			DryRun:   staged,
@@ -2301,12 +2301,10 @@ fs.write("bin_late.dat", vars.binLate);
 			Vars:     reqVars,
 			Code: prefix + `
 var arr = fs.readMany([
-	{ path: "short.txt", startLine: 500, endLine: 510 },
-	{ path: "short.txt", startLine: 5, endLine: 2 }
+	{ path: "short.txt", startLine: 500, endLine: 510 }
 ]);
 JSON.stringify({
 	hasEndLine0: "endLine" in arr[0],
-	hasEndLine1: "endLine" in arr[1],
 	raw0: JSON.stringify(arr[0]),
 	items: arr
 });`,
@@ -2316,15 +2314,14 @@ JSON.stringify({
 		}
 		var eofPayload struct {
 			HasEndLine0 bool             `json:"hasEndLine0"`
-			HasEndLine1 bool             `json:"hasEndLine1"`
 			Raw0        string           `json:"raw0"`
 			Items       []readManyResult `json:"items"`
 		}
 		if err := json.Unmarshal([]byte(resEOF.Result.(string)), &eofPayload); err != nil {
 			t.Fatalf("%s unmarshal EOF: %v", label, err)
 		}
-		if eofPayload.HasEndLine0 || eofPayload.HasEndLine1 {
-			t.Fatalf("%s expected endLine omitted in JS view when lineCount==0, got has0=%v has1=%v", label, eofPayload.HasEndLine0, eofPayload.HasEndLine1)
+		if eofPayload.HasEndLine0 {
+			t.Fatalf("%s expected endLine omitted in JS view when lineCount==0, got has0=%v", label, eofPayload.HasEndLine0)
 		}
 		if strings.Contains(eofPayload.Raw0, `"endLine"`) {
 			t.Fatalf("%s expected endLine omitted in JSON, got %s", label, eofPayload.Raw0)
@@ -2332,33 +2329,50 @@ JSON.stringify({
 		if !eofPayload.Items[0].Exists || eofPayload.Items[0].Size != int64(len(shortFile)) || eofPayload.Items[0].Lines != 0 || eofPayload.Items[0].StartLine != 500 || eofPayload.Items[0].EndLine != 0 || eofPayload.Items[0].Text != "" {
 			t.Fatalf("%s past-EOF item: got %+v", label, eofPayload.Items[0])
 		}
-		if !eofPayload.Items[1].Exists || eofPayload.Items[1].Size != int64(len(shortFile)) || eofPayload.Items[1].Lines != 0 || eofPayload.Items[1].StartLine != 5 || eofPayload.Items[1].EndLine != 0 || eofPayload.Items[1].Text != "" {
-			t.Fatalf("%s inverted item: got %+v", label, eofPayload.Items[1])
-		}
 		rendered := renderInlineResult(eofPayload.Items)
-		if strings.Contains(rendered, "L500-499") || strings.Contains(rendered, "L5-4") {
+		if strings.Contains(rendered, "L500-499") {
 			t.Fatalf("%s rendered inverted line range header:\n%s", label, rendered)
+		}
+
+		// Inverted line range is rejected with TypeError before reading.
+		resInv := runCodeExec(ExecRequest{
+			ReadOnly: !staged,
+			DryRun:   staged,
+			Cwd:      dir,
+			Vars:     reqVars,
+			Code:     prefix + `fs.readMany([{ path: "short.txt", startLine: 5, endLine: 2 }])`,
+		})
+		if !strings.Contains(resInv.Error, "TypeError") || !strings.Contains(resInv.Error, "cannot be greater than endLine") {
+			t.Fatalf("%s inverted range expected TypeError, got err=%q result=%v", label, resInv.Error, resInv.Result)
 		}
 	}
 
 	t.Run("disk", func(t *testing.T) { assertCases(t, "disk", false) })
 	t.Run("staged", func(t *testing.T) { assertCases(t, "staged", true) })
 
-	// 7. Directory rejection is preserved on inverted line ranges.
+	// 7. Directory rejection on valid line ranges; inverted range fails fast with TypeError.
 	rDir := runCodeExec(ExecRequest{
 		ReadOnly: true,
 		Cwd:      dir,
-		Code:     `JSON.stringify(fs.readMany([{ path: "subdir", startLine: 5, endLine: 2 }])[0])`,
+		Code:     `JSON.stringify(fs.readMany([{ path: "subdir", startLine: 1, endLine: 5 }])[0])`,
 	})
 	if rDir.Error != "" {
-		t.Fatalf("inverted dir error: %s", rDir.Error)
+		t.Fatalf("dir range error: %s", rDir.Error)
 	}
 	var dirItem readManyResult
 	if err := json.Unmarshal([]byte(rDir.Result.(string)), &dirItem); err != nil {
-		t.Fatalf("unmarshal inverted dir: %v", err)
+		t.Fatalf("unmarshal dir range: %v", err)
 	}
 	if dirItem.Exists || dirItem.Error == "" {
-		t.Fatalf("expected error for directory on inverted range, got %+v", dirItem)
+		t.Fatalf("expected error for directory on valid range, got %+v", dirItem)
+	}
+	rDirInv := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code:     `fs.readMany([{ path: "subdir", startLine: 5, endLine: 2 }])`,
+	})
+	if !strings.Contains(rDirInv.Error, "TypeError") || !strings.Contains(rDirInv.Error, "cannot be greater than endLine") {
+		t.Fatalf("inverted dir range expected TypeError, got err=%q result=%v", rDirInv.Error, rDirInv.Result)
 	}
 }
 
