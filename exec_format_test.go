@@ -4813,6 +4813,9 @@ func TestExecFormatDeduplicateEditDiffsAndCompactArrays(t *testing.T) {
 				}
 				for i := 1; i <= 4; i++ {
 					wantLine := fmt.Sprintf("pkg/service_%d.go (1)", i)
+					if tc.dryRun {
+						wantLine = fmt.Sprintf("pkg/service_%d.go (1, dryRun)", i)
+					}
 					if !strings.Contains(formatted, wantLine) {
 						t.Fatalf("expected compact line %q in output:\n%s", wantLine, formatted)
 					}
