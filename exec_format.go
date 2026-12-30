@@ -816,6 +816,9 @@ func renderInlineResult(v any) string {
 	if ss, ok := extractSearchSlice(v); ok {
 		return renderSearchSliceFull(ss)
 	}
+	if sv, ok := extractStringSliceView(v); ok {
+		return renderStringSliceFull(sv)
+	}
 	return marshalCompactNoEscape(v)
 }
 
@@ -840,6 +843,9 @@ func renderInlineResultWithMeta(v any, budget int) (string, []renderedMapFieldSp
 	}
 	if ss, ok := extractSearchSlice(v); ok {
 		return renderSearchSliceFull(ss), nil, nil
+	}
+	if sv, ok := extractStringSliceView(v); ok {
+		return renderStringSliceFull(sv), nil, nil
 	}
 	return marshalCompactNoEscape(v), nil, nil
 }
@@ -1099,6 +1105,8 @@ func writeExecInlineResultBudgeted(b *strings.Builder, res ExecResult, stdoutBlo
 			compacted, shownItems, okCompact = compactMultilineSliceForBudget(items, compactBudget)
 		} else if ss, isSearch := extractSearchSlice(res.Result); isSearch {
 			compacted, shownItems, itemTruncated, okCompact = compactSearchSliceForBudget(ss, compactBudget)
+		} else if sv, isStrSlice := extractStringSliceView(res.Result); isStrSlice {
+			compacted, shownItems, itemTruncated, okCompact = compactStringSliceForBudget(sv, compactBudget)
 		} else {
 			compacted, shownItems, okCompact = compactTopLevelJSONSliceForBudget(rv, compactBudget)
 		}

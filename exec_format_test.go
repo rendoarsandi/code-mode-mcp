@@ -4674,3 +4674,483 @@ func TestExecFormatCheckAndCheckAllEndToEndJSCompatAndTokenSavings(t *testing.T)
 	}
 }
 
+func TestExecFormatStringSliceGroupedPaths(t *testing.T) {
+	paths := []string{
+		"go.mod",
+		"services/billing/internal/handlers/create_invoice.go",
+		"services/billing/internal/handlers/get_invoice.go",
+		"services/billing/internal/handlers/void_invoice.go",
+		"services/billing/internal/store/invoice_repo.go",
+		"services/billing/internal/store/ledger_repo.go",
+		"services/billing/internal/store/migrations/",
+	}
+	want := strings.Join([]string{
+		"go.mod",
+		"services/billing/internal/handlers/:",
+		"  create_invoice.go",
+		"  get_invoice.go",
+		"  void_invoice.go",
+		"services/billing/internal/store/:",
+		"  invoice_repo.go",
+		"  ledger_repo.go",
+		"  migrations/",
+	}, "\n")
+
+	if got := renderInlineResult(paths); got != want {
+		t.Fatalf("[]string grouped paths mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+
+	// Homogeneous []any from JS array operations must render identically.
+	anyPaths := make([]any, len(paths))
+	for i, p := range paths {
+		anyPaths[i] = p
+	}
+	if got := renderInlineResult(anyPaths); got != want {
+		t.Fatalf("[]any grouped paths mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+
+	// Unsorted paths with shared parent directories coalesce by first-seen dir
+	// while preserving relative file order within each group.
+	unsorted := []string{
+		"services/alpha/internal/first.go",
+		"services/beta/internal/one.go",
+		"services/alpha/internal/second.go",
+		"services/beta/internal/two.go",
+		"services/alpha/internal/third.go",
+	}
+	wantUnsorted := strings.Join([]string{
+		"services/alpha/internal/:",
+		"  first.go",
+		"  second.go",
+		"  third.go",
+		"services/beta/internal/:",
+		"  one.go",
+		"  two.go",
+	}, "\n")
+	if got := renderInlineResult(unsorted); got != wantUnsorted {
+		t.Fatalf("unsorted grouped paths mismatch:\ngot:\n%s\nwant:\n%s", got, wantUnsorted)
+	}
+
+	// Verify fs.glob and fs.list keep returning arrays with .truncated intact.
+	dir := t.TempDir()
+	for _, rel := range []string{
+		"services/payments/internal/charge.go",
+		"services/payments/internal/refund.go",
+		"services/payments/internal/webhook.go",
+		"services/payments/internal/ledger.go",
+	} {
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", full, err)
+		}
+		mustWriteFile(t, full, "package internal\n")
+	}
+	resProps := runCodeExec(ExecRequest{
+		Cwd: dir,
+		Code: `
+			const g = fs.glob("**/*.go");
+			const l = fs.list(".", { recursive: true });
+			({
+				gIsArr: Array.isArray(g),
+				gHasTrunc: "truncated" in g,
+				gTrunc: g.truncated,
+				lIsArr: Array.isArray(l),
+				lHasTrunc: "truncated" in l,
+				lTrunc: l.truncated,
+			});
+		`,
+	})
+	if resProps.Error != "" {
+		t.Fatalf("JS array prop check failed: %s", resProps.Error)
+	}
+	pm := resProps.Result.(map[string]any)
+	if pm["gIsArr"] != true || pm["gHasTrunc"] != true || pm["gTrunc"] != false ||
+		pm["lIsArr"] != true || pm["lHasTrunc"] != true || pm["lTrunc"] != false {
+		t.Fatalf("unexpected fs.glob/fs.list array props: %#v", pm)
+	}
+}
+
+func TestExecFormatStringSliceFlatFallbackAndGuards(t *testing.T) {
+	// 1. Small slices (< 120B) remain valid compact JSON.
+	smallCases := []any{
+		[]string{"a.go", "b.go", "c.go"},
+		[]any{"pkg/a.go", "pkg/b.go"},
+		[]string{"line1\nline2\n", "short\n"},
+	}
+	for i, tc := range smallCases {
+		got := renderInlineResult(tc)
+		var parsed any
+		if err := json.Unmarshal([]byte(got), &parsed); err != nil {
+			t.Fatalf("small case %d: expected compact JSON, got err=%v out=%q", i, err, got)
+		}
+	}
+
+	// 2. Flat root-level file list (>= 120B) renders as newline-delimited lines.
+	flatFiles := make([]string, 12)
+	for i := range flatFiles {
+		flatFiles[i] = fmt.Sprintf("handler_module_%02d.go", i)
+	}
+	wantFlat := strings.Join(flatFiles, "\n")
+	if got := renderInlineResult(flatFiles); got != wantFlat {
+		t.Fatalf("flat root-level files mismatch:\ngot:\n%s\nwant:\n%s", got, wantFlat)
+	}
+
+	// 3. URL slices containing "://" must not group by slash; fall back to flat lines.
+	urls := []string{
+		"https://api.example.com/v1/accounts/list",
+		"https://api.example.com/v1/accounts/get",
+		"https://api.example.com/v1/accounts/create",
+		"https://api.example.com/v1/accounts/delete",
+	}
+	if got := renderInlineResult(urls); got != strings.Join(urls, "\n") {
+		t.Fatalf("expected URL slice to render as flat lines, got:\n%s", got)
+	}
+
+	// 4. Unique directories where grouping does not save bytes fall back to flat lines.
+	uniqueDirs := []string{
+		"pkg_alpha/main.go",
+		"pkg_beta/main.go",
+		"pkg_gamma/main.go",
+		"pkg_delta/main.go",
+		"pkg_epsilon/main.go",
+		"pkg_zeta/main.go",
+		"pkg_eta/main.go",
+		"pkg_theta/main.go",
+	}
+	if got := renderInlineResult(uniqueDirs); got != strings.Join(uniqueDirs, "\n") {
+		t.Fatalf("expected non-saving unique dirs to render as flat lines, got:\n%s", got)
+	}
+
+	// 5. Control characters in single-line slices fall back to valid compact JSON.
+	ctrlCases := [][]string{
+		{"services/billing/a_very_long_path_01.go\r", "services/billing/a_very_long_path_02.go", "services/billing/a_very_long_path_03.go", "services/billing/a_very_long_path_04.go"},
+		{"services/billing/a_very_long_path_01.go\tcol", "services/billing/a_very_long_path_02.go", "services/billing/a_very_long_path_03.go", "services/billing/a_very_long_path_04.go"},
+		{"services/billing/a_very_long_path_01.go\x00", "services/billing/a_very_long_path_02.go", "services/billing/a_very_long_path_03.go", "services/billing/a_very_long_path_04.go"},
+	}
+	for i, tc := range ctrlCases {
+		got := renderInlineResult(tc)
+		var parsed []string
+		if err := json.Unmarshal([]byte(got), &parsed); err != nil {
+			t.Fatalf("control-char case %d: expected compact JSON fallback, got err=%v out=%q", i, err, got)
+		}
+		if len(parsed) != len(tc) {
+			t.Fatalf("control-char case %d: round-trip length mismatch got=%d want=%d", i, len(parsed), len(tc))
+		}
+	}
+
+	// 6. Non-homogeneous []any falls back to compact JSON.
+	mixed := []any{strings.Repeat("a", 80), 42, strings.Repeat("b", 80)}
+	if got := renderInlineResult(mixed); !strings.HasPrefix(got, "[") {
+		t.Fatalf("expected mixed []any to stay compact JSON, got: %q", got)
+	}
+}
+
+func TestExecFormatStringSliceMultilineBlocks(t *testing.T) {
+	s0 := "package billing\n\nfunc Total(a, b int) int {\n\treturn a + b\n}\n\n"
+	s1 := "package billing\n\nfunc Label() string {\n\treturn \"invoice_summary\"\n}\n"
+	s2 := ""
+	want := strings.Join([]string{
+		"=== [0] ===",
+		"package billing",
+		"",
+		"func Total(a, b int) int {",
+		"\treturn a + b",
+		"}",
+		"=== [1] ===",
+		"package billing",
+		"",
+		"func Label() string {",
+		"\treturn \"invoice_summary\"",
+		"}",
+		"=== [2] ===",
+	}, "\n")
+
+	if got := renderInlineResult([]string{s0, s1, s2}); got != want {
+		t.Fatalf("[]string multiline blocks mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+	if got := renderInlineResult([]any{s0, s1, s2}); got != want {
+		t.Fatalf("[]any multiline blocks mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+	if strings.Contains(renderInlineResult([]string{s0, s1}), `\"`) {
+		t.Fatalf("multiline block rendering should not JSON-escape quotes")
+	}
+}
+
+func TestExecFormatStringSliceNestedInMap(t *testing.T) {
+	paths := []string{
+		"services/billing/internal/handlers/a.go",
+		"services/billing/internal/handlers/b.go",
+		"services/billing/internal/handlers/c.go",
+		"services/billing/internal/handlers/d.go",
+		"services/billing/internal/handlers/e.go",
+	}
+
+	// 1. Non-multiline map with a path slice must NOT auto-promote (stays valid JSON).
+	nonPromoted := map[string]any{
+		"count": len(paths),
+		"files": paths,
+	}
+	gotJSON := renderInlineResult(nonPromoted)
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(gotJSON), &parsed); err != nil {
+		t.Fatalf("expected non-multiline map with path slice to stay valid JSON, got err=%v out=%q", err, gotJSON)
+	}
+
+	// 2. Promoted multiline map renders nested path slice as === files === grouped section.
+	promotedWithPaths := map[string]any{
+		"files":  paths,
+		"readme": strings.Repeat("line of documentation text\n", 8),
+	}
+	gotPromoted := renderInlineResult(promotedWithPaths)
+	if !strings.Contains(gotPromoted, "=== files ===\nservices/billing/internal/handlers/:\n  a.go\n  b.go\n") {
+		t.Fatalf("expected nested grouped path section in promoted map, got:\n%s", gotPromoted)
+	}
+	if !strings.Contains(gotPromoted, "=== readme ===\n") {
+		t.Fatalf("expected readme section in promoted map, got:\n%s", gotPromoted)
+	}
+
+	// 3. Map with a multiline string slice (>=120B) auto-promotes.
+	promotedByMLSlice := map[string]any{
+		"count": 2,
+		"snippets": []any{
+			strings.Repeat("func alpha() { return }\n", 4),
+			strings.Repeat("func beta() { return }\n", 4),
+		},
+	}
+	gotMLMap := renderInlineResult(promotedByMLSlice)
+	if !strings.Contains(gotMLMap, "count: 2\n=== snippets ===\n=== [0] ===\nfunc alpha()") {
+		t.Fatalf("expected auto-promoted multiline string slice section, got:\n%s", gotMLMap)
+	}
+
+	// 4. Oversized promoted map with huge grouped path slice compacts within budget and caches full output.
+	dir := t.TempDir()
+	bigPaths := make([]string, 0, 600)
+	for d := range 20 {
+		for f := range 30 {
+			bigPaths = append(bigPaths, fmt.Sprintf("services/pkg_%02d/internal/subpkg/component_%02d.go", d, f))
+		}
+	}
+	bigMap := map[string]any{
+		"files":  bigPaths,
+		"readme": strings.Repeat("overview line for billing service\n", 10),
+	}
+	res := ExecResult{Result: bigMap, DurationMs: 5, maxOut: defaultMaxOutByte, resolvedCwd: dir}
+	cacheTruncatedInlineResult(&res, "sess-map-strslice", dir)
+	if res.resultOutputId == "" {
+		t.Fatalf("expected oversized map with string slice to cache full output")
+	}
+	formatted := formatExecResult(res)
+	if len(formatted) > maxOutByteLimit {
+		t.Fatalf("oversized map with string slice exceeded %d bytes: got %d", maxOutByteLimit, len(formatted))
+	}
+	if !strings.Contains(formatted, "=== files ===") || !strings.Contains(formatted, "=== readme ===") {
+		t.Fatalf("expected both sections preserved in compacted map, got:\n%s", formatted)
+	}
+	if !strings.Contains(formatted, "... (+") || !strings.Contains(formatted, "more items)") {
+		t.Fatalf("expected omitted items marker inside compacted files section, got:\n%s", formatted)
+	}
+	cached, ok := globalOutputCache.get(res.resultOutputId, "sess-map-strslice", dir)
+	if !ok {
+		t.Fatalf("expected cached output for %q", res.resultOutputId)
+	}
+	if want := renderInlineResult(bigMap); cached != want {
+		t.Fatalf("cached map output mismatch: got len=%d want len=%d", len(cached), len(want))
+	}
+}
+
+func TestExecFormatStringSliceOversizedBudgetCompactionAndCache(t *testing.T) {
+	dir := t.TempDir()
+
+	// Case 1: Oversized directory-grouped path slice.
+	bigPaths := make([]string, 0, 750)
+	for d := range 25 {
+		for f := range 30 {
+			bigPaths = append(bigPaths, fmt.Sprintf("services/domain_%02d/internal/handlers/handler_%02d_impl.go", d, f))
+		}
+	}
+	resPaths := ExecResult{Result: bigPaths, DurationMs: 4, maxOut: defaultMaxOutByte, resolvedCwd: dir}
+	cacheTruncatedInlineResult(&resPaths, "sess-strslice-paths", dir)
+	if resPaths.resultOutputId == "" {
+		t.Fatalf("expected oversized grouped path slice to set resultOutputId")
+	}
+	fmtPaths := formatExecResult(resPaths)
+	if len(fmtPaths) > maxOutByteLimit {
+		t.Fatalf("compacted grouped paths exceeded %d bytes: got %d", maxOutByteLimit, len(fmtPaths))
+	}
+	if !strings.Contains(fmtPaths, "services/domain_00/internal/handlers/:\n  handler_00_impl.go") {
+		t.Fatalf("expected head directory header preserved, got head:\n%s", fmtPaths[:min(len(fmtPaths), 300)])
+	}
+	if !strings.Contains(fmtPaths, "services/domain_24/internal/handlers/:\n") || !strings.Contains(fmtPaths, "  handler_29_impl.go") {
+		t.Fatalf("expected tail directory header and last item preserved, got tail:\n%s", fmtPaths[max(0, len(fmtPaths)-400):])
+	}
+	if !strings.Contains(fmtPaths, "... (+") || !strings.Contains(fmtPaths, "more items)") {
+		t.Fatalf("expected omitted items marker in compacted grouped paths")
+	}
+	if !strings.Contains(fmtPaths, "outputOffset: 0") {
+		t.Fatalf("expected outputOffset: 0 continuation hint, got tail:\n%s", fmtPaths[max(0, len(fmtPaths)-300):])
+	}
+	cachedPaths, ok := globalOutputCache.get(resPaths.resultOutputId, "sess-strslice-paths", dir)
+	if !ok {
+		t.Fatalf("expected cached grouped paths output")
+	}
+	if want := renderInlineResult(bigPaths); cachedPaths != want {
+		t.Fatalf("cached grouped paths mismatch: got len=%d want len=%d", len(cachedPaths), len(want))
+	}
+
+	// Case 2: Oversized flat single-line slice.
+	bigFlat := make([]string, 500)
+	for i := range bigFlat {
+		bigFlat[i] = fmt.Sprintf("root_level_generated_module_file_%04d.go", i)
+	}
+	resFlat := ExecResult{Result: bigFlat, DurationMs: 4, maxOut: defaultMaxOutByte, resolvedCwd: dir}
+	cacheTruncatedInlineResult(&resFlat, "sess-strslice-flat", dir)
+	fmtFlat := formatExecResult(resFlat)
+	if len(fmtFlat) > maxOutByteLimit {
+		t.Fatalf("compacted flat slice exceeded %d bytes: got %d", maxOutByteLimit, len(fmtFlat))
+	}
+	if !strings.Contains(fmtFlat, "root_level_generated_module_file_0000.go") ||
+		!strings.Contains(fmtFlat, "root_level_generated_module_file_0499.go") ||
+		!strings.Contains(fmtFlat, "... (+") {
+		t.Fatalf("expected head, tail, and omitted marker in compacted flat slice")
+	}
+	cachedFlat, ok := globalOutputCache.get(resFlat.resultOutputId, "sess-strslice-flat", dir)
+	if !ok || cachedFlat != renderInlineResult(bigFlat) {
+		t.Fatalf("cached flat slice output mismatch")
+	}
+
+	// Case 3: Oversized multiline string slice.
+	bigML := make([]string, 4)
+	for i := range bigML {
+		var sb strings.Builder
+		for ln := 1; ln <= 140; ln++ {
+			fmt.Fprintf(&sb, "func Snippet%dLine%03d() { println(\"payload_%d_%03d\") }\n", i, ln, i, ln)
+		}
+		bigML[i] = sb.String()
+	}
+	resML := ExecResult{Result: bigML, DurationMs: 4, maxOut: defaultMaxOutByte, resolvedCwd: dir}
+	cacheTruncatedInlineResult(&resML, "sess-strslice-ml", dir)
+	fmtML := formatExecResult(resML)
+	if len(fmtML) > maxOutByteLimit {
+		t.Fatalf("compacted multiline string slice exceeded %d bytes: got %d", maxOutByteLimit, len(fmtML))
+	}
+	for i := range bigML {
+		hdr := fmt.Sprintf("=== [%d] ===", i)
+		if !strings.Contains(fmtML, hdr) {
+			t.Fatalf("expected header %q preserved in compacted multiline string slice", hdr)
+		}
+	}
+	cachedML, ok := globalOutputCache.get(resML.resultOutputId, "sess-strslice-ml", dir)
+	if !ok || cachedML != renderInlineResult(bigML) {
+		t.Fatalf("cached multiline string slice output mismatch")
+	}
+}
+
+func TestExecFormatStringSliceTokenSavingsBenchmarks(t *testing.T) {
+	// 1. Nested monorepo fs.glob("**/*.go"): >= 55% token savings vs compact JSON.
+	nestedDir := t.TempDir()
+	pkgs := []string{
+		"services/billing/internal/handlers",
+		"services/billing/internal/repository",
+		"services/billing/internal/validators",
+		"services/orders/internal/handlers",
+		"services/orders/internal/repository",
+		"services/payments/internal/gateways",
+		"services/payments/internal/webhooks",
+		"services/shipping/internal/carriers",
+	}
+	for _, pkg := range pkgs {
+		if err := os.MkdirAll(filepath.Join(nestedDir, pkg), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", pkg, err)
+		}
+		for i := range 16 {
+			rel := fmt.Sprintf("%s/file_%02d.go", pkg, i)
+			mustWriteFile(t, filepath.Join(nestedDir, rel), "package pkg\n")
+		}
+	}
+	resNested := runCodeExec(ExecRequest{Cwd: nestedDir, Code: `fs.glob("**/*.go")`})
+	if resNested.Error != "" {
+		t.Fatalf("nested fs.glob failed: %s", resNested.Error)
+	}
+	nestedPlain := renderInlineResult(resNested.Result)
+	nestedJSON := marshalCompactNoEscape(resNested.Result)
+	nestedPlainTok := bench.EstimateTokens(nestedPlain)
+	nestedJSONTok := bench.EstimateTokens(nestedJSON)
+	nestedSavings := float64(nestedJSONTok-nestedPlainTok) / float64(nestedJSONTok)
+	t.Logf("nested monorepo fs.glob: plain=%dB (%d tok) vs json=%dB (%d tok), savings=%.1f%%",
+		len(nestedPlain), nestedPlainTok, len(nestedJSON), nestedJSONTok, nestedSavings*100)
+	if nestedSavings < 0.55 {
+		t.Fatalf("expected >= 55%% token savings on nested monorepo glob, got %.1f%%", nestedSavings*100)
+	}
+
+	// 2. Flat repository fs.glob("**/*.go"): >= 10% token savings vs compact JSON.
+	flatDir := t.TempDir()
+	for i := range 120 {
+		rel := fmt.Sprintf("module_%03d_service.go", i)
+		mustWriteFile(t, filepath.Join(flatDir, rel), "package main\n")
+	}
+	resFlat := runCodeExec(ExecRequest{Cwd: flatDir, Code: `fs.glob("**/*.go")`})
+	if resFlat.Error != "" {
+		t.Fatalf("flat fs.glob failed: %s", resFlat.Error)
+	}
+	flatPlain := renderInlineResult(resFlat.Result)
+	flatJSON := marshalCompactNoEscape(resFlat.Result)
+	flatPlainTok := bench.EstimateTokens(flatPlain)
+	flatJSONTok := bench.EstimateTokens(flatJSON)
+	flatSavings := float64(flatJSONTok-flatPlainTok) / float64(flatJSONTok)
+	t.Logf("flat repo fs.glob: plain=%dB (%d tok) vs json=%dB (%d tok), savings=%.1f%%",
+		len(flatPlain), flatPlainTok, len(flatJSON), flatJSONTok, flatSavings*100)
+	if flatSavings < 0.10 {
+		t.Fatalf("expected >= 10%% token savings on flat repo glob, got %.1f%%", flatSavings*100)
+	}
+
+	// 3. Mapped fs.read multiline string array: >= 18% token savings vs compact JSON.
+	mlDir := t.TempDir()
+	for i := range 3 {
+		rel := fmt.Sprintf("snippet_%d.go", i)
+		content := fmt.Sprintf(`package demo
+
+type Config%d struct {
+	Host    string `+"`json:\"host\"`"+`
+	Port    int    `+"`json:\"port\"`"+`
+	Enabled bool   `+"`json:\"enabled\"`"+`
+	Mode    string `+"`json:\"mode\"`"+`
+	Region  string `+"`json:\"region\"`"+`
+}
+
+func Handle%d(name string, tags []string) string {
+	if name == "" {
+		return "default_%d"
+	}
+	if len(tags) == 0 {
+		return "empty_%d"
+	}
+	for _, t := range tags {
+		if t == "admin" {
+			return "admin_ok"
+		}
+		if t == "guest" {
+			return "guest_ok"
+		}
+	}
+	return "ok"
+}
+`, i, i, i, i)
+		mustWriteFile(t, filepath.Join(mlDir, rel), content)
+	}
+	resML := runCodeExec(ExecRequest{Cwd: mlDir, Code: `fs.glob("*.go").map(f => fs.read(f))`})
+	if resML.Error != "" {
+		t.Fatalf("mapped fs.read failed: %s", resML.Error)
+	}
+	mlPlain := renderInlineResult(resML.Result)
+	mlJSON := marshalCompactNoEscape(resML.Result)
+	mlPlainTok := bench.EstimateTokens(mlPlain)
+	mlJSONTok := bench.EstimateTokens(mlJSON)
+	mlSavings := float64(mlJSONTok-mlPlainTok) / float64(mlJSONTok)
+	t.Logf("mapped fs.read multiline array: plain=%dB (%d tok) vs json=%dB (%d tok), savings=%.1f%%",
+		len(mlPlain), mlPlainTok, len(mlJSON), mlJSONTok, mlSavings*100)
+	if mlSavings < 0.18 {
+		t.Fatalf("expected >= 18%% token savings on mapped multiline array, got %.1f%%", mlSavings*100)
+	}
+}
+
+
