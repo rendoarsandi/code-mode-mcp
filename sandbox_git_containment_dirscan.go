@@ -12,57 +12,6 @@ import (
 	"code-mode-mcp/internal/safepath"
 )
 
-type gitContainmentDirOpenKind uint8
-
-const (
-	gitContainmentDirOpenSymlink gitContainmentDirOpenKind = iota + 1
-	gitContainmentDirOpenNotDir
-)
-
-type gitContainmentDirOpenError struct {
-	kind gitContainmentDirOpenKind
-	path string
-	err  error
-}
-
-func (e *gitContainmentDirOpenError) Error() string {
-	reason := "open failed"
-	switch e.kind {
-	case gitContainmentDirOpenSymlink:
-		reason = "refusing to follow symlink"
-	case gitContainmentDirOpenNotDir:
-		reason = "not a directory"
-	}
-	if e.err != nil {
-		return fmt.Sprintf("open dir %s: %s: %v", e.path, reason, e.err)
-	}
-	return fmt.Sprintf("open dir %s: %s", e.path, reason)
-}
-
-func (e *gitContainmentDirOpenError) Unwrap() error {
-	return e.err
-}
-
-func isGitContainmentDirSymlinkError(err error) bool {
-	if safepath.IsDirSymlinkError(err) {
-		return true
-	}
-	var oe *gitContainmentDirOpenError
-	return errors.As(err, &oe) && oe.kind == gitContainmentDirOpenSymlink
-}
-
-func isGitContainmentDirNotDirError(err error) bool {
-	if safepath.IsNotDirectoryError(err) {
-		return true
-	}
-	var oe *gitContainmentDirOpenError
-	return errors.As(err, &oe) && oe.kind == gitContainmentDirOpenNotDir
-}
-
-func openGitContainmentDirNoFollowLstat(dirPath string) (*os.File, error) {
-	return safepath.OpenDirNoFollowLstat(dirPath)
-}
-
 func walkOpenDirEntriesUnsorted(ctx context.Context, f *os.File, dirPath, label string, state *gitContainmentWalkState, maxEntries int, fn func(fs.DirEntry) error) error {
 	seenInDir := 0
 	tracking := state.trackingEntries()
@@ -133,7 +82,7 @@ func scanGitContainmentDirEntriesStateWithOpen(
 			}
 			return nil
 		}
-		if (isGitContainmentDirSymlinkError(err) || isGitContainmentDirNotDirError(err)) && fp != nil {
+		if (safepath.IsDirSymlinkError(err) || safepath.IsNotDirectoryError(err)) && fp != nil {
 			fp.markUncacheable()
 		}
 		return fmt.Errorf("failed to read %s directory %q: %w", label, dirPath, err)
@@ -190,10 +139,10 @@ func validateGitObjectsDirEntriesWithLimitAndOpen(
 			}
 			return nil
 		}
-		if isGitContainmentDirNotDirError(err) {
+		if safepath.IsNotDirectoryError(err) {
 			return fmt.Errorf("git objects path %q is not a directory", objectsDir)
 		}
-		if isGitContainmentDirSymlinkError(err) {
+		if safepath.IsDirSymlinkError(err) {
 			resolved, rerr := safepath.ResolveCanonicalPath(cleanObjects)
 			if rerr != nil {
 				return fmt.Errorf("failed to resolve git objects directory %q: %w", objectsDir, rerr)
@@ -213,7 +162,7 @@ func validateGitObjectsDirEntriesWithLimitAndOpen(
 					}
 					return nil
 				}
-				if isGitContainmentDirNotDirError(err) {
+				if safepath.IsNotDirectoryError(err) {
 					return fmt.Errorf("git objects path %q is not a directory", objectsDir)
 				}
 				return fmt.Errorf("failed to stat git objects directory %q: %w", objectsDir, err)
