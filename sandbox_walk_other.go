@@ -6,6 +6,8 @@ import (
 	"io/fs"
 	"os"
 	"unsafe"
+
+	"code-mode-mcp/internal/safepath"
 )
 
 func acquireWalkDirBuf() *[]byte {
@@ -22,7 +24,7 @@ func streamWalkDirEntries(s *sandbox, dirAbs string, _ []byte, yield func(nameBy
 	if s != nil {
 		f, err = s.openDirReadOnly(dirAbs)
 	} else {
-		f, err = os.Open(dirAbs)
+		f, err = safepath.OpenDirNoFollow(dirAbs)
 	}
 	if err != nil {
 		return

@@ -1675,3 +1675,48 @@ func TestWalkMetadataChecksUsePinnedRoot(t *testing.T) {
 	}
 }
 
+func TestStreamWalkDirEntries_NilSandboxRejectsSymlink(t *testing.T) {
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real")
+	outsideDir := filepath.Join(base, "outside")
+	mustMkdirAll(t, realDir)
+	mustMkdirAll(t, outsideDir)
+	mustWriteFile(t, filepath.Join(realDir, "ok.go"), "package real\n")
+	mustWriteFile(t, filepath.Join(outsideDir, "secret.go"), "package outside\n")
+
+	regFile := filepath.Join(base, "regular.txt")
+	mustWriteFile(t, regFile, "not a dir\n")
+
+	linkDir := filepath.Join(base, "link_dir")
+	createSymlinkOrSkip(t, outsideDir, linkDir)
+
+	var seenReal []string
+	streamWalkDirEntries(nil, realDir, nil, func(nameBytes []byte, kind walkEntryKind) bool {
+		if kind == walkEntryRegular {
+			seenReal = append(seenReal, string(nameBytes))
+		}
+		return true
+	})
+	if len(seenReal) != 1 || seenReal[0] != "ok.go" {
+		t.Fatalf("streamWalkDirEntries(nil, realDir) = %v, want [ok.go]", seenReal)
+	}
+
+	leaked := 0
+	streamWalkDirEntries(nil, linkDir, nil, func(_ []byte, _ walkEntryKind) bool {
+		leaked++
+		return true
+	})
+	if leaked != 0 {
+		t.Fatalf("streamWalkDirEntries(nil, symlink dir) yielded %d entries, want 0", leaked)
+	}
+
+	regYielded := 0
+	streamWalkDirEntries(nil, regFile, nil, func(_ []byte, _ walkEntryKind) bool {
+		regYielded++
+		return true
+	})
+	if regYielded != 0 {
+		t.Fatalf("streamWalkDirEntries(nil, regular file) yielded %d entries, want 0", regYielded)
+	}
+}
+
