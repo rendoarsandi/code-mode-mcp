@@ -80,8 +80,12 @@ type vmRegExpBudget struct {
 	rangeErrorCtor       goja.Value
 	reflectHas           goja.Callable
 	reflectHasDone       bool
-	reflectConstruct     goja.Callable
-	reflectConstructDone bool
+	reflectConstruct        goja.Callable
+	reflectConstructDone    bool
+	reflectOwnKeys          goja.Callable
+	reflectOwnKeysDone      bool
+	objectIntrospectionDone bool
+	reflectOwnKeysWrapped   bool
 	taMeta               *typedArrayRuntimeMeta
 	origArrayIterObj     *goja.Object
 	numProto             *goja.Object
@@ -163,6 +167,24 @@ func (b *vmRegExpBudget) ensureReflectConstruct(vm *goja.Runtime) goja.Callable 
 	if b != nil {
 		b.reflectConstruct = fn
 		b.reflectConstructDone = true
+	}
+	return fn
+}
+
+func (b *vmRegExpBudget) ensureReflectOwnKeys(vm *goja.Runtime) goja.Callable {
+	if vm == nil {
+		return nil
+	}
+	if b != nil && b.reflectOwnKeysDone {
+		return b.reflectOwnKeys
+	}
+	var fn goja.Callable
+	if reflectObj := vm.Get("Reflect"); reflectObj != nil && !goja.IsUndefined(reflectObj) {
+		fn, _ = goja.AssertFunction(reflectObj.ToObject(vm).Get("ownKeys"))
+	}
+	if b != nil {
+		b.reflectOwnKeys = fn
+		b.reflectOwnKeysDone = true
 	}
 	return fn
 }

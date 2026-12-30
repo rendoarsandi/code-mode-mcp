@@ -1353,6 +1353,73 @@ func TestBigIntDynamicEvalFunctionAndIsolation(t *testing.T) {
 	}
 }
 
+func TestBigIntTaintedSessionBoundedIntrospection(t *testing.T) {
+	tmp := t.TempDir()
+	sid := "bi-bounded-introspection-session"
+
+	// Turn 1: taint session with BigInt literal (enables hardeningBigInt without hardeningReflect).
+	r1 := runCodeExec(ExecRequest{
+		Cwd:          tmp,
+		ReadOnly:     true,
+		SessionId:    sid,
+		ResetSession: true,
+		TimeoutMs:    2000,
+		Code:         `const bi = 1n; bi === 1n;`,
+	})
+	if r1.Error != "" || r1.Result != true {
+		t.Fatalf("turn 1 failed: res=%#v err=%q", r1.Result, r1.Error)
+	}
+
+	// Turn 2: verify BigInt helper remains hidden AND bounded wrappers reject oversized inputs
+	// AND hardened properties remain non-writable/non-configurable.
+	r2 := runCodeExec(ExecRequest{
+		Cwd:       tmp,
+		ReadOnly:  true,
+		SessionId: sid,
+		TimeoutMs: 2000,
+		Code: `
+			"use strict";
+			function assert(cond, msg) {
+				if (!cond) throw new Error("assert failed: " + msg);
+			}
+			function assertRangeErr(fn, wantBuiltin, msg) {
+				let err = null;
+				try { fn(); } catch (e) { err = e; }
+				assert(err instanceof RangeError, "expected RangeError for " + msg + ", got: " + err);
+				assert(String(err).includes(wantBuiltin), "expected " + wantBuiltin + " in " + err);
+			}
+
+			// Helper must stay hidden in BigInt-tainted session
+			assert(!Object.getOwnPropertyNames(globalThis).some(k => k.startsWith("__cm_bi_")), "getOwnPropertyNames hides helper");
+			assert(!Object.keys(Object.getOwnPropertyDescriptors(globalThis)).some(k => k.startsWith("__cm_bi_")), "getOwnPropertyDescriptors hides helper");
+			assert(!Reflect.ownKeys(globalThis).some(k => typeof k === "string" && k.startsWith("__cm_bi_")), "Reflect.ownKeys hides helper");
+
+			// Oversized calls must still be bounded (no unbounded native fallback)
+			assertRangeErr(() => Object.getOwnPropertyNames("a".repeat(1200000)), "Object.getOwnPropertyNames", "BigInt mode getOwnPropertyNames");
+			assertRangeErr(() => Object.getOwnPropertyDescriptors("a".repeat(300000)), "Object.getOwnPropertyDescriptors", "BigInt mode getOwnPropertyDescriptors");
+			assertRangeErr(() => Reflect.ownKeys(Object("a".repeat(1200000))), "Reflect.ownKeys", "BigInt mode Reflect.ownKeys");
+
+			// Immutability via defineHardenedProp
+			for (const [obj, prop] of [
+				[Object, "keys"],
+				[Object, "values"],
+				[Object, "entries"],
+				[Object, "getOwnPropertyNames"],
+				[Object, "getOwnPropertyDescriptors"],
+				[Object, "assign"],
+				[Reflect, "ownKeys"],
+			]) {
+				const d = Object.getOwnPropertyDescriptor(obj, prop);
+				assert(d && d.writable === false && d.configurable === false, prop + " must be non-writable and non-configurable");
+			}
+			true;
+		`,
+	})
+	if r2.Error != "" || r2.Result != true {
+		t.Fatalf("turn 2 BigInt bounded introspection check failed: res=%#v err=%q", r2.Result, r2.Error)
+	}
+}
+
 func TestScanASTHardeningPrecisionBracketsAndObject(t *testing.T) {
 	tests := []struct {
 		name           string

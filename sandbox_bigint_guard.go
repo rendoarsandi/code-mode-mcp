@@ -1064,70 +1064,20 @@ func (ops *bigIntRuntimeOps) hideHelperFromIntrospection() {
 	globalObj := vm.GlobalObject()
 	helperName := ops.helperName
 
-	filterKeysArray := func(res goja.Value) goja.Value {
-		arrObj, ok := res.(*goja.Object)
-		if !ok {
-			return res
-		}
-		l := toJSLength(arrObj.Get("length"))
-		var out []any
-		filtered := false
-		for i := int64(0); i < l; i++ {
-			if i&4095 == 0 {
-				ops.budget.checkDeadline(vm)
-			}
-			v := arrObj.Get(intKey(i))
-			if s, isStr := isPrimitiveString(v); isStr && s == helperName {
-				filtered = true
-				continue
-			}
-			out = append(out, v)
-		}
-		if !filtered {
-			return res
-		}
-		return vm.NewArray(out...)
-	}
-
 	if objVal := vm.Get("Object"); objVal != nil && !goja.IsUndefined(objVal) {
 		objCtor := objVal.ToObject(vm)
 		ops.origGetOwnPropDesc, _ = goja.AssertFunction(objCtor.Get("getOwnPropertyDescriptor"))
-		if origNames, ok := goja.AssertFunction(objCtor.Get("getOwnPropertyNames")); ok {
-			defineHardenedProp(objCtor, "getOwnPropertyNames", vm.ToValue(func(call goja.FunctionCall) goja.Value {
-				res, err := origNames(call.This, call.Arguments...)
-				if err != nil {
-					rethrowGojaErr(vm, err)
-				}
-				return filterKeysArray(res)
-			}))
-		}
-		if origDescs, ok := goja.AssertFunction(objCtor.Get("getOwnPropertyDescriptors")); ok {
-			defineHardenedProp(objCtor, "getOwnPropertyDescriptors", vm.ToValue(func(call goja.FunctionCall) goja.Value {
-				res, err := origDescs(call.This, call.Arguments...)
-				if err != nil {
-					rethrowGojaErr(vm, err)
-				}
-				if obj, ok := res.(*goja.Object); ok {
-					_ = obj.Delete(helperName)
-				}
-				return res
-			}))
-		}
 	}
 
 	if refVal := vm.Get("Reflect"); refVal != nil && !goja.IsUndefined(refVal) {
-		refObj := refVal.ToObject(vm)
-		ops.origReflectDefineProp, _ = goja.AssertFunction(refObj.Get("defineProperty"))
-		if origOwnKeys, ok := goja.AssertFunction(refObj.Get("ownKeys")); ok {
-			defineHardenedProp(refObj, "ownKeys", vm.ToValue(func(call goja.FunctionCall) goja.Value {
-				res, err := origOwnKeys(call.This, call.Arguments...)
-				if err != nil {
-					rethrowGojaErr(vm, err)
-				}
-				return filterKeysArray(res)
-			}))
-		}
+		ops.origReflectDefineProp, _ = goja.AssertFunction(refVal.ToObject(vm).Get("defineProperty"))
 	}
+	// Ensure bounded Object and Reflect.ownKeys wrappers are installed; they read
+	// budget.bigIntHelperName (or helperName fallback) dynamically so BigInt helper
+	// hiding always layers on top of bounded enumeration without violating
+	// defineHardenedProp immutability.
+	installObjectIntrospectionLimits(vm, ops.maxBytes, ops.budget, helperName)
+	installReflectOwnKeysLimit(vm, ops.maxBytes, ops.budget, helperName)
 
 	// Shield globalThis (and any Proxy transitively wrapping globalThis) handler traps
 	// from discovering helperName during introspection, Object.freeze/seal, or dynamic

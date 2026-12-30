@@ -2836,3 +2836,181 @@ func TestStringStaticConstructorsExactByteCap(t *testing.T) {
 		t.Fatalf("String static constructor boundary test failed: err=%v val=%v", err, val)
 	}
 }
+
+func TestBoundedObjectAndReflectIntrospectionBuiltins(t *testing.T) {
+	tmp := t.TempDir()
+
+	oversizedCases := []struct {
+		name        string
+		code        string
+		wantBuiltin string
+	}{
+		{"Object.keys_string", `Object.keys("a".repeat(1200000)).length`, "Object.keys"},
+		{"Object.values_string", `Object.values("a".repeat(1200000)).length`, "Object.values"},
+		{"Object.entries_string", `Object.entries("a".repeat(1200000)).length`, "Object.entries"},
+		{"Object.getOwnPropertyNames_string", `Object.getOwnPropertyNames("a".repeat(1200000)).length`, "Object.getOwnPropertyNames"},
+		{"Object.getOwnPropertyDescriptors_string", `Object.getOwnPropertyDescriptors("a".repeat(300000))`, "Object.getOwnPropertyDescriptors"},
+		{"Object.assign_string", `Object.assign({}, "a".repeat(400000))`, "Object.assign"},
+		{"Object.assign_multi_source_strings", `Object.assign({}, "a".repeat(150000), "b".repeat(150000))`, "Object.assign"},
+		{"Reflect.ownKeys_boxed_string", `Reflect.ownKeys(Object("a".repeat(1200000))).length`, "Reflect.ownKeys"},
+		{"Object.keys_uint8array", `Object.keys(new Uint8Array(1200000)).length`, "Object.keys"},
+		{"Object.values_uint8array", `Object.values(new Uint8Array(1200000)).length`, "Object.values"},
+		{"Object.entries_uint8array", `Object.entries(new Uint8Array(400000)).length`, "Object.entries"},
+		{"Object.getOwnPropertyNames_uint8array", `Object.getOwnPropertyNames(new Uint8Array(1200000)).length`, "Object.getOwnPropertyNames"},
+		{"Object.getOwnPropertyDescriptors_uint8array", `Object.getOwnPropertyDescriptors(new Uint8Array(200000))`, "Object.getOwnPropertyDescriptors"},
+		{"Object.assign_uint8array", `Object.assign({}, new Uint8Array(300000))`, "Object.assign"},
+		{"Reflect.ownKeys_uint8array", `Reflect.ownKeys(new Uint8Array(1200000)).length`, "Reflect.ownKeys"},
+	}
+
+	for _, tc := range oversizedCases {
+		t.Run("oversized/"+tc.name, func(t *testing.T) {
+			start := time.Now()
+			res := runCodeExec(ExecRequest{
+				Cwd:       tmp,
+				ReadOnly:  true,
+				TimeoutMs: 500,
+				Code:      tc.code,
+			})
+			elapsed := time.Since(start)
+			if !strings.Contains(res.Error, "RangeError") || !strings.Contains(res.Error, tc.wantBuiltin) {
+				t.Fatalf("expected RangeError mentioning %s, got res=%#v err=%q (elapsed=%v)", tc.wantBuiltin, res.Result, res.Error, elapsed)
+			}
+		})
+	}
+
+	t.Run("es6_semantics_and_small_objects", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:       tmp,
+			ReadOnly:  true,
+			TimeoutMs: 2000,
+			Code: `
+				function assert(cond, msg) {
+					if (!cond) throw new Error("assert failed: " + msg);
+				}
+				function assertTypeError(fn, msg) {
+					let err = null;
+					try { fn(); } catch (e) { err = e; }
+					assert(err instanceof TypeError, "expected TypeError for " + msg + ", got: " + err);
+				}
+
+				const sym = Symbol("s");
+				const obj = { a: 1, b: 2 };
+				Object.defineProperty(obj, "hidden", { value: 3, enumerable: false, configurable: true });
+				obj[sym] = 4;
+
+				assert(JSON.stringify(Object.keys(obj)) === '["a","b"]', "Object.keys normal");
+				assert(JSON.stringify(Object.values(obj)) === '[1,2]', "Object.values normal");
+				assert(JSON.stringify(Object.entries(obj)) === '[["a",1],["b",2]]', "Object.entries normal");
+				assert(JSON.stringify(Object.getOwnPropertyNames(obj)) === '["a","b","hidden"]', "Object.getOwnPropertyNames normal");
+
+				const descs = Object.getOwnPropertyDescriptors(obj);
+				assert(descs.a.value === 1 && descs.a.enumerable === true, "descs.a");
+				assert(descs.hidden.value === 3 && descs.hidden.enumerable === false, "descs.hidden");
+				assert(descs[sym].value === 4 && descs[sym].enumerable === true, "descs[sym]");
+
+				const own = Reflect.ownKeys(obj);
+				assert(own.length === 4 && own[0] === "a" && own[1] === "b" && own[2] === "hidden" && own[3] === sym, "Reflect.ownKeys normal");
+
+				// Object.assign skips null/undefined and copies symbols + strings
+				const assigned = Object.assign({ x: 0 }, null, undefined, obj, 42, true, "hi");
+				assert(assigned.x === 0 && assigned.a === 1 && assigned.b === 2 && assigned[sym] === 4, "Object.assign fields");
+				assert(assigned.hidden === undefined, "Object.assign skips non-enumerable");
+				assert(assigned["0"] === "h" && assigned["1"] === "i", "Object.assign string source");
+
+				// Sparse array must not false-positive
+				const sparse = new Array(2000000);
+				assert(Object.keys(sparse).length === 0, "sparse array keys");
+				assert(Object.values(sparse).length === 0, "sparse array values");
+				assert(Object.entries(sparse).length === 0, "sparse array entries");
+
+				// ES6 TypeError edge cases
+				assertTypeError(() => Object.keys(null), "Object.keys(null)");
+				assertTypeError(() => Object.keys(undefined), "Object.keys(undefined)");
+				assertTypeError(() => Object.values(null), "Object.values(null)");
+				assertTypeError(() => Object.entries(undefined), "Object.entries(undefined)");
+				assertTypeError(() => Object.getOwnPropertyNames(null), "Object.getOwnPropertyNames(null)");
+				assertTypeError(() => Object.getOwnPropertyDescriptors(undefined), "Object.getOwnPropertyDescriptors(undefined)");
+				assertTypeError(() => Object.assign(null, { a: 1 }), "Object.assign(null)");
+				assertTypeError(() => Reflect.ownKeys("abc"), "Reflect.ownKeys(string primitive)");
+				assertTypeError(() => Reflect.ownKeys(123), "Reflect.ownKeys(number)");
+				assertTypeError(() => Reflect.ownKeys(null), "Reflect.ownKeys(null)");
+				assertTypeError(() => Reflect.ownKeys(undefined), "Reflect.ownKeys(undefined)");
+
+				// Non-string primitives return [] for Object.keys/values/entries/names
+				assert(Object.keys(123).length === 0, "Object.keys(123)");
+				assert(Object.values(true).length === 0, "Object.values(true)");
+				assert(Object.entries(Symbol("x")).length === 0, "Object.entries(sym)");
+				assert(Object.getOwnPropertyNames(42).length === 0, "Object.getOwnPropertyNames(42)");
+
+				// Object.assign throws TypeError on read-only target property
+				const frozen = Object.freeze({ a: 1 });
+				assertTypeError(() => Object.assign(frozen, { a: 2 }), "Object.assign frozen target");
+
+				true;
+			`,
+		})
+		if res.Error != "" || res.Result != true {
+			t.Fatalf("ES6 semantics check failed: err=%q res=%#v", res.Error, res.Result)
+		}
+	})
+
+	t.Run("small_budget_general_objects_arrays_and_proxies", func(t *testing.T) {
+		vm := goja.New()
+		// 1024 bytes -> keys/values/names/ownKeys max=64, entries max=21, assign max=16, descs max=8
+		installBuiltinAllocLimits(vm, 1024, nil)
+
+		val, err := vm.RunString(`
+			function assert(cond, msg) {
+				if (!cond) throw new Error("assert failed: " + msg);
+			}
+			function assertRangeErr(fn, wantBuiltin, msg) {
+				let err = null;
+				try { fn(); } catch (e) { err = e; }
+				assert(err instanceof RangeError, "expected RangeError for " + msg + ", got: " + err);
+				assert(String(err).includes(wantBuiltin), "expected " + wantBuiltin + " in " + err);
+			}
+
+			// Plain object with 70 keys exceeds keysMax (64)
+			const bigObj = {};
+			for (let i = 0; i < 70; i++) bigObj["k" + i] = i;
+			assertRangeErr(() => Object.keys(bigObj), "Object.keys", "bigObj keys");
+			assertRangeErr(() => Object.values(bigObj), "Object.values", "bigObj values");
+			assertRangeErr(() => Object.entries(bigObj), "Object.entries", "bigObj entries");
+			assertRangeErr(() => Object.getOwnPropertyNames(bigObj), "Object.getOwnPropertyNames", "bigObj names");
+			assertRangeErr(() => Object.getOwnPropertyDescriptors(bigObj), "Object.getOwnPropertyDescriptors", "bigObj descs");
+			assertRangeErr(() => Object.assign({}, bigObj), "Object.assign", "bigObj assign");
+			assertRangeErr(() => Reflect.ownKeys(bigObj), "Reflect.ownKeys", "bigObj ownKeys");
+
+			// Multi-source Object.assign cumulative limit (10 + 10 = 20 > 16)
+			const s1 = {}, s2 = {};
+			for (let i = 0; i < 10; i++) { s1["a" + i] = i; s2["b" + i] = i; }
+			assert(Object.keys(Object.assign({}, s1)).length === 10, "single source within cap");
+			assertRangeErr(() => Object.assign({}, s1, s2), "Object.assign", "multi-source cumulative cap");
+
+			// Dense array exceeding entriesMax (21) and descsMax (8)
+			const denseArr = [];
+			for (let i = 0; i < 30; i++) denseArr.push(i);
+			assert(Object.keys(denseArr).length === 30, "denseArr within keysMax");
+			assertRangeErr(() => Object.entries(denseArr), "Object.entries", "denseArr entries");
+			assertRangeErr(() => Object.getOwnPropertyDescriptors(denseArr), "Object.getOwnPropertyDescriptors", "denseArr descs");
+			assertRangeErr(() => Object.assign({}, denseArr), "Object.assign", "denseArr assign");
+
+			// Proxy around bigObj still bounded
+			const proxyBig = new Proxy(bigObj, {});
+			assertRangeErr(() => Object.keys(proxyBig), "Object.keys", "proxy keys");
+			assertRangeErr(() => Object.getOwnPropertyDescriptors(proxyBig), "Object.getOwnPropertyDescriptors", "proxy descs");
+			assertRangeErr(() => Reflect.ownKeys(proxyBig), "Reflect.ownKeys", "proxy ownKeys");
+
+			// Proxy with small target works normally
+			const proxySmall = new Proxy({ a: 1, b: 2 }, {});
+			assert(Object.keys(proxySmall).length === 2, "proxySmall keys");
+			assert(Object.entries(proxySmall).length === 2, "proxySmall entries");
+			assert(Object.assign({}, proxySmall).b === 2, "proxySmall assign");
+
+			true;
+		`)
+		if err != nil || val.Export() != true {
+			t.Fatalf("small budget object/reflect test failed: err=%v val=%v", err, val)
+		}
+	})
+}
