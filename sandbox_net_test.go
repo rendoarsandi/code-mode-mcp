@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -317,18 +318,24 @@ func (r *partialErrReader) Read(p []byte) (int, error) {
 }
 
 func TestReadBoundedResponseBody(t *testing.T) {
-	t.Run("exact Content-Length at maxBytes fits EOF probe without realloc", func(t *testing.T) {
+	t.Run("exact Content-Length at maxBytes fits without realloc via stack sentinel", func(t *testing.T) {
 		const maxBytes = 4096
 		payload := bytes.Repeat([]byte("a"), maxBytes)
-		got, err := readBoundedResponseBody(bytes.NewReader(payload), maxBytes+1, int64(len(payload)))
+		var buf netBodyBuffer
+		defer buf.Release()
+		hasMore, err := buf.readFrom(bytes.NewReader(payload), maxBytes, int64(len(payload)), true)
 		if err != nil {
 			t.Fatalf("unexpected err: %v", err)
 		}
+		if hasMore {
+			t.Fatalf("expected hasMore=false for exact maxBytes payload")
+		}
+		got := buf.Bytes()
 		if !bytes.Equal(got, payload) {
 			t.Fatalf("payload mismatch: got %d bytes, want %d", len(got), len(payload))
 		}
-		if cap(got) != maxBytes+1 {
-			t.Fatalf("expected cap=%d (no extra growth for EOF probe), got %d", maxBytes+1, cap(got))
+		if cap(got) != maxBytes {
+			t.Fatalf("expected exact cap=%d (stack sentinel, no +1 realloc), got %d", maxBytes, cap(got))
 		}
 	})
 
@@ -1168,6 +1175,470 @@ func TestNetFetchTimeoutAliasValidation(t *testing.T) {
 			r := runCodeExec(ExecRequest{ReadOnly: true, Cwd: dir, Code: tc.code})
 			if !strings.Contains(r.Error, "TypeError") || !strings.Contains(r.Error, "timeout") {
 				t.Fatalf("%s expected TypeError mentioning timeout, got: %q", tc.code, r.Error)
+			}
+		})
+	}
+}
+
+type zeroThenDataReader struct {
+	emptyReadsBeforeData int
+	data                 []byte
+	eofWithData          bool
+	pos                  int
+}
+
+func (r *zeroThenDataReader) Read(p []byte) (int, error) {
+	if r.emptyReadsBeforeData > 0 {
+		r.emptyReadsBeforeData--
+		return 0, nil
+	}
+	if r.pos >= len(r.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[r.pos:])
+	r.pos += n
+	if r.eofWithData && r.pos >= len(r.data) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func TestNetBodyBufferSentinelAndSlabEdgeCases(t *testing.T) {
+	t.Run("probeHasExtraByte retries on (0, nil) before EOF", func(t *testing.T) {
+		r := &zeroThenDataReader{emptyReadsBeforeData: 3}
+		hasMore, err := probeHasExtraByte(r)
+		if err != nil || hasMore {
+			t.Fatalf("got (hasMore=%v, err=%v), want (false, nil)", hasMore, err)
+		}
+	})
+
+	t.Run("probeHasExtraByte retries on (0, nil) before extra byte with EOF", func(t *testing.T) {
+		r := &zeroThenDataReader{emptyReadsBeforeData: 3, data: []byte{'x'}, eofWithData: true}
+		hasMore, err := probeHasExtraByte(r)
+		if err != nil || !hasMore {
+			t.Fatalf("got (hasMore=%v, err=%v), want (true, nil)", hasMore, err)
+		}
+	})
+
+	t.Run("under-reported Content-Length falls back to pooled slabs and detects truncation", func(t *testing.T) {
+		payload := make([]byte, 40*1024)
+		for i := range payload {
+			payload[i] = byte((i * 7) % 251)
+		}
+		const limit = 36 * 1024
+		var buf netBodyBuffer
+		defer buf.Release()
+		hasMore, err := buf.readFrom(bytes.NewReader(payload), limit, 128, true)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !hasMore {
+			t.Fatal("expected hasMore=true when under-reported body exceeds limit")
+		}
+		got := buf.Bytes()
+		if !bytes.Equal(got, payload[:limit]) {
+			t.Fatalf("payload mismatch: got %d bytes, want %d", len(got), limit)
+		}
+	})
+}
+
+func TestNetFetchBase64MultiSlabEncoding(t *testing.T) {
+	// Test direct chunk encoder across non-multiple-of-3 splits.
+	sizes := []int{0, 1, 2, 3, 4, 5, 32767, 32768, 32769, 65535, 65536, 65537, 100000}
+	for _, sz := range sizes {
+		payload := make([]byte, sz)
+		for i := range payload {
+			payload[i] = byte((i*31 + 17) & 0xff)
+		}
+		want := base64.StdEncoding.EncodeToString(payload)
+
+		// 1. Via netBodyBuffer slab reader (preferDirect=false, chunked).
+		var buf netBodyBuffer
+		hasMore, err := buf.readFrom(bytes.NewReader(payload), int64(sz)+1024, -1, false)
+		if err != nil || hasMore {
+			buf.Release()
+			t.Fatalf("size=%d readFrom: hasMore=%v err=%v", sz, hasMore, err)
+		}
+		got := string(buf.EncodeBase64())
+		buf.Release()
+		if got != want {
+			t.Fatalf("size=%d netBodyBuffer.EncodeBase64 mismatch (got len %d, want len %d)", sz, len(got), len(want))
+		}
+
+		// 2. Via encodeBase64Chunks with non-multiple-of-3 chunk splits (1, 2, 5, 32767, 32768, 32769).
+		splitPattern := []int{1, 2, 5, 32767, 32768, 32769}
+		var chunks [][]byte
+		for pos, idx := 0, 0; pos < len(payload); idx++ {
+			step := splitPattern[idx%len(splitPattern)]
+			end := min(pos+step, len(payload))
+			chunks = append(chunks, payload[pos:end])
+			pos = end
+		}
+		gotSplit := string(encodeBase64Chunks(chunks, len(payload)))
+		if gotSplit != want {
+			t.Fatalf("size=%d encodeBase64Chunks mismatch", sz)
+		}
+	}
+}
+
+func TestNetFetchExactMaxBytesBoundaries(t *testing.T) {
+	dir := t.TempDir()
+	const maxBytes = 64 * 1024 // 2 exact 32 KiB slabs
+
+	makePayload := func(n int) []byte {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = byte('a' + (i % 26))
+		}
+		return b
+	}
+
+	payloads := map[string][]byte{
+		"minus1": makePayload(maxBytes - 1),
+		"exact":  makePayload(maxBytes),
+		"plus1":  makePayload(maxBytes + 1),
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.URL.Query().Get("size")
+		mode := r.URL.Query().Get("mode")
+		data, ok := payloads[key]
+		if !ok {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if mode == "cl" {
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+			_, _ = w.Write(data)
+			return
+		}
+		// Chunked response flushed in non-aligned pieces.
+		flusher, _ := w.(http.Flusher)
+		for pos := 0; pos < len(data); {
+			end := min(pos+4093, len(data))
+			_, _ = w.Write(data[pos:end])
+			if flusher != nil {
+				flusher.Flush()
+			}
+			pos = end
+		}
+	}))
+	defer srv.Close()
+
+	srvURL, _ := url.Parse(srv.URL)
+	prev := setGlobalNetPolicy(&netPolicy{
+		Enabled:             true,
+		AllowHosts:          []string{srvURL.Hostname()},
+		allowPrivateForTest: true,
+	})
+	defer setGlobalNetPolicy(prev)
+
+	for _, mode := range []string{"chunked", "cl"} {
+		for _, enc := range []string{"utf8", "base64"} {
+			for _, tc := range []struct {
+				key       string
+				wantBytes int
+				wantTrunc bool
+			}{
+				{"minus1", maxBytes - 1, false},
+				{"exact", maxBytes, false},
+				{"plus1", maxBytes, true},
+			} {
+				name := fmt.Sprintf("%s_%s_%s", mode, enc, tc.key)
+				t.Run(name, func(t *testing.T) {
+					target := fmt.Sprintf("%s/?size=%s&mode=%s", srv.URL, tc.key, mode)
+					code := fmt.Sprintf(`
+						var r = net.fetch(%q, { maxBytes: %d, encoding: %q });
+						({ bytes: r.bytes, truncated: r.truncated, body: r.body });
+					`, target, maxBytes, enc)
+					res := runCodeExec(ExecRequest{ReadOnly: true, Cwd: dir, Code: code})
+					if res.Error != "" {
+						t.Fatalf("unexpected error: %s", res.Error)
+					}
+					m := res.Result.(map[string]any)
+					if gotBytes := m["bytes"].(int64); int(gotBytes) != tc.wantBytes {
+						t.Fatalf("bytes=%d, want %d", gotBytes, tc.wantBytes)
+					}
+					if gotTrunc := m["truncated"].(bool); gotTrunc != tc.wantTrunc {
+						t.Fatalf("truncated=%v, want %v", gotTrunc, tc.wantTrunc)
+					}
+					wantRaw := payloads[tc.key][:tc.wantBytes]
+					wantBody := string(wantRaw)
+					if enc == "base64" {
+						wantBody = base64.StdEncoding.EncodeToString(wantRaw)
+					}
+					if gotBody := m["body"].(string); gotBody != wantBody {
+						t.Fatalf("body mismatch: got len %d, want len %d", len(gotBody), len(wantBody))
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestNetFetchQuotaOverflowAndMidStreamPartialCharge(t *testing.T) {
+	dir := t.TempDir()
+	const partialChunk = "partial-chunk-bytes-before-drop"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/chunked-100":
+			flusher, _ := w.(http.Flusher)
+			_, _ = w.Write(bytes.Repeat([]byte("q"), 100))
+			if flusher != nil {
+				flusher.Flush()
+			}
+		case "/cl-100":
+			w.Header().Set("Content-Length", "100")
+			_, _ = w.Write(bytes.Repeat([]byte("q"), 100))
+		case "/mid-stream-error":
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			// Send valid chunked response header + first chunk, then abruptly close TCP conn without 0-length terminator.
+			_, _ = fmt.Fprintf(rw, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n", len(partialChunk), partialChunk)
+			_ = rw.Flush()
+			_ = conn.Close()
+		}
+	}))
+	defer srv.Close()
+
+	srvURL, _ := url.Parse(srv.URL)
+	prev := setGlobalNetPolicy(&netPolicy{
+		Enabled:             true,
+		AllowHosts:          []string{srvURL.Hostname()},
+		allowPrivateForTest: true,
+	})
+	defer setGlobalNetPolicy(prev)
+
+	// 1. remaining < maxBytes triggers read quota error for both chunked and Content-Length, in UTF-8 and base64.
+	for _, path := range []string{"/chunked-100", "/cl-100"} {
+		for _, enc := range []string{"utf8", "base64"} {
+			t.Run("quota_overflow_"+path[1:]+"_"+enc, func(t *testing.T) {
+				ledger := newExecLedger()
+				if err := ledger.recordReadBytes(maxReadBytesPerExec - 50); err != nil {
+					t.Fatal(err)
+				}
+				sb := &sandbox{ctx: context.Background(), root: dir, ledger: ledger}
+				vm := goja.New()
+				bindNetAPIs(vm, func() *sandbox { return sb }, true)
+				_, err := vm.RunString(fmt.Sprintf(`net.fetch(%q, { maxBytes: 80, encoding: %q })`, srv.URL+path, enc))
+				if err == nil || !strings.Contains(err.Error(), "file read byte quota exceeded") {
+					t.Fatalf("expected read quota exceeded error, got %v", err)
+				}
+			})
+		}
+	}
+
+	// 2. maxBytes <= remaining truncates cleanly and charges maxBytes.
+	t.Run("maxBytes_le_remaining_truncates", func(t *testing.T) {
+		ledger := newExecLedger()
+		if err := ledger.recordReadBytes(maxReadBytesPerExec - 60); err != nil {
+			t.Fatal(err)
+		}
+		sb := &sandbox{ctx: context.Background(), root: dir, ledger: ledger}
+		vm := goja.New()
+		bindNetAPIs(vm, func() *sandbox { return sb }, true)
+		val, err := vm.RunString(fmt.Sprintf(`net.fetch(%q, { maxBytes: 60 })`, srv.URL+"/chunked-100"))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		m := val.Export().(map[string]any)
+		if m["truncated"] != true || m["bytes"] != 60 {
+			t.Fatalf("expected truncated=true bytes=60, got %#v", m)
+		}
+		if rem := ledger.remainingReadBytes(); rem != 0 {
+			t.Fatalf("expected remaining=0 after charging 60 bytes, got %d", rem)
+		}
+	})
+
+	// 3. Mid-stream read error still charges partial bytes read before disconnect.
+	t.Run("mid_stream_error_charges_partial_bytes", func(t *testing.T) {
+		ledger := newExecLedger()
+		sb := &sandbox{ctx: context.Background(), root: dir, ledger: ledger}
+		vm := goja.New()
+		bindNetAPIs(vm, func() *sandbox { return sb }, true)
+		_, err := vm.RunString(fmt.Sprintf(`net.fetch(%q, { maxBytes: 4096 })`, srv.URL+"/mid-stream-error"))
+		if err == nil {
+			t.Fatal("expected mid-stream EOF error, got nil")
+		}
+		charged := maxReadBytesPerExec - ledger.remainingReadBytes()
+		if charged != int64(len(partialChunk)) {
+			t.Fatalf("expected %d partial bytes charged on mid-stream error, got %d", len(partialChunk), charged)
+		}
+	})
+}
+
+func TestNetFetchConcurrentSlabPoolSafety(t *testing.T) {
+	dir := t.TempDir()
+	const workers = 8
+	const payloadSize = 70 * 1024 // > 2 slabs
+
+	payloads := make([][]byte, workers)
+	for i := range payloads {
+		b := make([]byte, payloadSize)
+		ch := byte('A' + i)
+		for j := range b {
+			b[j] = ch
+		}
+		payloads[i] = b
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		idx, err := strconv.Atoi(r.URL.Query().Get("i"))
+		if err != nil || idx < 0 || idx >= workers {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		flusher, _ := w.(http.Flusher)
+		data := payloads[idx]
+		for pos := 0; pos < len(data); pos += 16384 {
+			end := min(pos+16384, len(data))
+			_, _ = w.Write(data[pos:end])
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}))
+	defer srv.Close()
+
+	srvURL, _ := url.Parse(srv.URL)
+	prev := setGlobalNetPolicy(&netPolicy{
+		Enabled:             true,
+		AllowHosts:          []string{srvURL.Hostname()},
+		allowPrivateForTest: true,
+	})
+	defer setGlobalNetPolicy(prev)
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*2)
+	for i := 0; i < workers; i++ {
+		for _, enc := range []string{"utf8", "base64"} {
+			wg.Add(1)
+			go func(idx int, encoding string) {
+				defer wg.Done()
+				target := fmt.Sprintf("%s/?i=%d", srv.URL, idx)
+				code := fmt.Sprintf(`net.fetch(%q, { encoding: %q, maxBytes: %d }).body`, target, encoding, payloadSize)
+				res := runCodeExec(ExecRequest{ReadOnly: true, Cwd: dir, Code: code})
+				if res.Error != "" {
+					errCh <- fmt.Errorf("worker %d (%s): %s", idx, encoding, res.Error)
+					return
+				}
+				got := res.Result.(string)
+				want := string(payloads[idx])
+				if encoding == "base64" {
+					want = base64.StdEncoding.EncodeToString(payloads[idx])
+				}
+				if got != want {
+					errCh <- fmt.Errorf("worker %d (%s): body corrupted (len=%d want=%d)", idx, encoding, len(got), len(want))
+				}
+			}(i, enc)
+		}
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
+
+// doublingReadBoundedLegacy mirrors the pre-slab doubling reader for controlled A/B benchmarking.
+func doublingReadBoundedLegacy(r io.Reader, limit int64) ([]byte, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	initCap := min(int64(512), limit)
+	buf := make([]byte, 0, initCap)
+	for int64(len(buf)) < limit {
+		if len(buf) == cap(buf) {
+			nextCap := int64(cap(buf)) * 2
+			if nextCap < 512 {
+				nextCap = 512
+			}
+			if nextCap > limit {
+				nextCap = limit
+			}
+			grown := make([]byte, len(buf), nextCap)
+			copy(grown, buf)
+			buf = grown
+		}
+		end := min(cap(buf), int(limit))
+		n, err := r.Read(buf[len(buf):end])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return buf, nil
+			}
+			return buf, err
+		}
+	}
+	return buf, nil
+}
+
+func BenchmarkChunkedReadSlabVsDoubling(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"64KiB", 64 * 1024},
+		{"256KiB", 256 * 1024},
+		{"2MiB", 2 * 1024 * 1024},
+	} {
+		payload := make([]byte, tc.size)
+		for i := range payload {
+			payload[i] = byte(i)
+		}
+		limit := int64(tc.size)
+
+		b.Run(tc.name+"/doubling_utf8", func(b *testing.B) {
+			var r bytes.Reader
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				r.Reset(payload)
+				got, err := doublingReadBoundedLegacy(&r, limit+1)
+				if err != nil || len(got) != tc.size {
+					b.Fatalf("len=%d err=%v", len(got), err)
+				}
+			}
+		})
+
+		b.Run(tc.name+"/slab_utf8", func(b *testing.B) {
+			var r bytes.Reader
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				r.Reset(payload)
+				var buf netBodyBuffer
+				hasMore, err := buf.readFrom(&r, limit, -1, true)
+				got := buf.Bytes()
+				buf.Release()
+				if err != nil || hasMore || len(got) != tc.size {
+					b.Fatalf("len=%d hasMore=%v err=%v", len(got), hasMore, err)
+				}
+			}
+		})
+
+		b.Run(tc.name+"/slab_base64", func(b *testing.B) {
+			var r bytes.Reader
+			wantLen := base64.StdEncoding.EncodedLen(tc.size)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				r.Reset(payload)
+				var buf netBodyBuffer
+				hasMore, err := buf.readFrom(&r, limit, -1, false)
+				got := buf.EncodeBase64()
+				buf.Release()
+				if err != nil || hasMore || len(got) != wantLen {
+					b.Fatalf("len=%d hasMore=%v err=%v", len(got), hasMore, err)
+				}
 			}
 		})
 	}
