@@ -31,7 +31,15 @@ const (
 	netIdleConnTimeout     = 30 * time.Second
 	netTLSHandshakeTimeout = 10 * time.Second
 	netDialKeepAlive       = 30 * time.Second
+	netBodySlabSize        = 32 * 1024
+	netBodyMaxEmptyReads   = 100
 )
+
+var netBodySlabPool = sync.Pool{
+	New: func() any {
+		return new([netBodySlabSize]byte)
+	},
+}
 
 var blockedNetPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),       // "this network" (RFC 1122 / RFC 6890)
@@ -368,48 +376,250 @@ func sanitizeNetError(err error) error {
 	return err
 }
 
+func readOneByte(r io.Reader) (byte, bool, error) {
+	var sentinel [1]byte
+	emptyReads := 0
+	for {
+		n, err := r.Read(sentinel[:])
+		if n > 0 {
+			return sentinel[0], true, nil
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return 0, false, nil
+			}
+			return 0, false, err
+		}
+		emptyReads++
+		if emptyReads >= netBodyMaxEmptyReads {
+			return 0, false, io.ErrNoProgress
+		}
+	}
+}
+
+func probeHasExtraByte(r io.Reader) (bool, error) {
+	_, hasMore, err := readOneByte(r)
+	return hasMore, err
+}
+
+type netBodyBuffer struct {
+	direct []byte
+	slabs  []*[netBodySlabSize]byte
+	lastN  int
+	total  int
+}
+
+func (b *netBodyBuffer) Release() {
+	for i, s := range b.slabs {
+		netBodySlabPool.Put(s)
+		b.slabs[i] = nil
+	}
+	b.slabs = nil
+	b.lastN = 0
+}
+
+func (b *netBodyBuffer) readFrom(r io.Reader, limit, contentLength int64, preferDirect bool) (bool, error) {
+	if limit <= 0 {
+		return false, nil
+	}
+	if preferDirect && contentLength > 0 && contentLength <= limit {
+		buf := make([]byte, 0, contentLength)
+		emptyReads := 0
+		for int64(len(buf)) < contentLength {
+			n, err := r.Read(buf[len(buf):cap(buf)])
+			if n > 0 {
+				buf = buf[:len(buf)+n]
+				emptyReads = 0
+			}
+			if err != nil {
+				b.direct = buf
+				b.total = len(buf)
+				if errors.Is(err, io.EOF) {
+					return false, nil
+				}
+				return false, err
+			}
+			if n == 0 {
+				emptyReads++
+				if emptyReads >= netBodyMaxEmptyReads {
+					b.direct = buf
+					b.total = len(buf)
+					return false, io.ErrNoProgress
+				}
+			}
+		}
+		b.direct = buf
+		b.total = len(buf)
+		if contentLength == limit {
+			return probeHasExtraByte(r)
+		}
+		firstExtra, hasExtra, err := readOneByte(r)
+		if err != nil || !hasExtra {
+			return false, err
+		}
+		// Server under-reported Content-Length; fall back to pooled slabs.
+		slab := netBodySlabPool.Get().(*[netBodySlabSize]byte)
+		slab[0] = firstExtra
+		b.slabs = append(b.slabs, slab)
+		b.lastN = 1
+		b.total++
+	}
+
+	emptyReads := 0
+	for int64(b.total) < limit {
+		var cur *[netBodySlabSize]byte
+		if len(b.slabs) == 0 || b.lastN == netBodySlabSize {
+			cur = netBodySlabPool.Get().(*[netBodySlabSize]byte)
+			b.slabs = append(b.slabs, cur)
+			b.lastN = 0
+		} else {
+			cur = b.slabs[len(b.slabs)-1]
+		}
+		rem := limit - int64(b.total)
+		space := netBodySlabSize - b.lastN
+		if rem < int64(space) {
+			space = int(rem)
+		}
+		n, err := r.Read(cur[b.lastN : b.lastN+space])
+		if n > 0 {
+			b.lastN += n
+			b.total += n
+			emptyReads = 0
+		}
+		if err != nil {
+			if b.lastN == 0 && len(b.slabs) > 0 {
+				last := b.slabs[len(b.slabs)-1]
+				b.slabs[len(b.slabs)-1] = nil
+				b.slabs = b.slabs[:len(b.slabs)-1]
+				netBodySlabPool.Put(last)
+				if len(b.slabs) > 0 {
+					b.lastN = netBodySlabSize
+				}
+			}
+			if errors.Is(err, io.EOF) {
+				return false, nil
+			}
+			return false, err
+		}
+		if n == 0 {
+			emptyReads++
+			if emptyReads >= netBodyMaxEmptyReads {
+				return false, io.ErrNoProgress
+			}
+		}
+	}
+	return probeHasExtraByte(r)
+}
+
+func (b *netBodyBuffer) Bytes() []byte {
+	if b.total == 0 {
+		return nil
+	}
+	if len(b.slabs) == 0 {
+		return b.direct
+	}
+	out := make([]byte, b.total)
+	pos := 0
+	if len(b.direct) > 0 {
+		pos += copy(out[pos:], b.direct)
+	}
+	for i, s := range b.slabs {
+		n := netBodySlabSize
+		if i == len(b.slabs)-1 {
+			n = b.lastN
+		}
+		pos += copy(out[pos:], s[:n])
+	}
+	return out
+}
+
+type base64StreamEncoder struct {
+	dst      []byte
+	dstPos   int
+	carry    [3]byte
+	carryLen int
+}
+
+func (e *base64StreamEncoder) write(chunk []byte) {
+	if len(chunk) == 0 {
+		return
+	}
+	if e.carryLen > 0 {
+		take := min(3-e.carryLen, len(chunk))
+		copy(e.carry[e.carryLen:], chunk[:take])
+		e.carryLen += take
+		chunk = chunk[take:]
+		if e.carryLen == 3 {
+			base64.StdEncoding.Encode(e.dst[e.dstPos:e.dstPos+4], e.carry[:3])
+			e.dstPos += 4
+			e.carryLen = 0
+		}
+		if len(chunk) == 0 {
+			return
+		}
+	}
+	full := (len(chunk) / 3) * 3
+	if full > 0 {
+		encLen := (full / 3) * 4
+		base64.StdEncoding.Encode(e.dst[e.dstPos:e.dstPos+encLen], chunk[:full])
+		e.dstPos += encLen
+	}
+	if rem := len(chunk) - full; rem > 0 {
+		copy(e.carry[:rem], chunk[full:])
+		e.carryLen = rem
+	}
+}
+
+func (e *base64StreamEncoder) finish() {
+	if e.carryLen > 0 {
+		base64.StdEncoding.Encode(e.dst[e.dstPos:], e.carry[:e.carryLen])
+		e.carryLen = 0
+	}
+}
+
+func encodeBase64Chunks(chunks [][]byte, total int) []byte {
+	if total == 0 {
+		return nil
+	}
+	enc := base64StreamEncoder{
+		dst: make([]byte, base64.StdEncoding.EncodedLen(total)),
+	}
+	for _, c := range chunks {
+		enc.write(c)
+	}
+	enc.finish()
+	return enc.dst
+}
+
+func (b *netBodyBuffer) EncodeBase64() []byte {
+	if b.total == 0 {
+		return nil
+	}
+	enc := base64StreamEncoder{
+		dst: make([]byte, base64.StdEncoding.EncodedLen(b.total)),
+	}
+	if len(b.direct) > 0 {
+		enc.write(b.direct)
+	}
+	for i, s := range b.slabs {
+		n := netBodySlabSize
+		if i == len(b.slabs)-1 {
+			n = b.lastN
+		}
+		enc.write(s[:n])
+	}
+	enc.finish()
+	return enc.dst
+}
+
 func readBoundedResponseBody(r io.Reader, limit, contentLength int64) ([]byte, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
-	var initCap int64
-	if contentLength > 0 {
-		if contentLength >= limit {
-			initCap = limit
-		} else {
-			initCap = contentLength + 1
-		}
-	} else {
-		initCap = min(int64(512), limit)
-	}
-	buf := make([]byte, 0, initCap)
-	for int64(len(buf)) < limit {
-		if len(buf) == cap(buf) {
-			nextCap := int64(cap(buf)) * 2
-			if nextCap < 512 {
-				nextCap = 512
-			}
-			if nextCap > limit {
-				nextCap = limit
-			}
-			grown := make([]byte, len(buf), nextCap)
-			copy(grown, buf)
-			buf = grown
-		}
-		end := cap(buf)
-		if int64(end) > limit {
-			end = int(limit)
-		}
-		n, err := r.Read(buf[len(buf):end])
-		buf = buf[:len(buf)+n]
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return buf, nil
-			}
-			return buf, err
-		}
-	}
-	return buf, nil
+	var buf netBodyBuffer
+	defer buf.Release()
+	_, err := buf.readFrom(r, limit, contentLength, true)
+	return buf.Bytes(), err
 }
 
 func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, call goja.FunctionCall) goja.Value {
@@ -539,43 +749,52 @@ func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, c
 		finalURL = u.String()
 	}
 	readLimit := min(int64(maxBytes), remaining)
-	raw, err := readBoundedResponseBody(resp.Body, readLimit+1, resp.ContentLength)
+	var bodyBuf netBodyBuffer
+	defer bodyBuf.Release()
+	hasMore, err := bodyBuf.readFrom(resp.Body, readLimit, resp.ContentLength, encoding != "base64")
 	if err != nil {
-		_ = sb.chargeReadQuota(int64(len(raw)))
+		_ = sb.chargeReadQuota(int64(bodyBuf.total))
+		bodyBuf.Release()
 		err = sanitizeNetError(err)
 		dur := time.Since(t0).Milliseconds()
 		sb.recordAuditNetEvent(auditNetEvent{Method: method, URL: finalURL, Status: resp.StatusCode, DurationMs: dur, Error: err.Error()})
 		panic(vm.NewGoError(err))
 	}
-	truncated := len(raw) > maxBytes
-	if truncated {
-		raw = raw[:maxBytes]
+	truncated := false
+	chargeBytes := int64(bodyBuf.total)
+	if hasMore {
+		if int64(maxBytes) <= remaining {
+			truncated = true
+		} else {
+			chargeBytes = int64(bodyBuf.total) + 1
+		}
 	}
-	if qErr := sb.chargeReadQuota(int64(len(raw))); qErr != nil {
+	if qErr := sb.chargeReadQuota(chargeBytes); qErr != nil {
+		bodyBuf.Release()
 		dur := time.Since(t0).Milliseconds()
-		sb.recordAuditNetEvent(auditNetEvent{Method: method, URL: finalURL, Status: resp.StatusCode, Bytes: len(raw), DurationMs: dur, Error: qErr.Error()})
+		sb.recordAuditNetEvent(auditNetEvent{Method: method, URL: finalURL, Status: resp.StatusCode, Bytes: int(chargeBytes), DurationMs: dur, Error: qErr.Error()})
 		panic(vm.NewGoError(qErr))
 	}
+	rawLen := bodyBuf.total
 	dur := time.Since(t0).Milliseconds()
-	sb.recordAuditNetEvent(auditNetEvent{Method: method, URL: finalURL, Status: resp.StatusCode, Bytes: len(raw), DurationMs: dur})
+	sb.recordAuditNetEvent(auditNetEvent{Method: method, URL: finalURL, Status: resp.StatusCode, Bytes: rawLen, DurationMs: dur})
 
 	respHeaders := make(map[string]string, len(resp.Header))
 	for k, vs := range resp.Header {
 		respHeaders[k] = strings.Join(vs, ", ")
 	}
-	rawLen := len(raw)
 	var bodyStr string
 	var jsonFn func() goja.Value
 	if encoding == "base64" {
-		if rawLen > 0 {
-			encoded := make([]byte, base64.StdEncoding.EncodedLen(rawLen))
-			base64.StdEncoding.Encode(encoded, raw)
-			bodyStr = bytesToReadOnlyString(encoded)
-		}
+		encoded := bodyBuf.EncodeBase64()
+		bodyBuf.Release()
+		bodyStr = bytesToReadOnlyString(encoded)
 		jsonFn = func() goja.Value {
 			panic(vm.NewGoError(errors.New("net.fetch: json() requires utf8 encoding")))
 		}
 	} else {
+		raw := bodyBuf.Bytes()
+		bodyBuf.Release()
 		bodyStr = bytesToReadOnlyString(raw)
 		jsonFn = func() goja.Value {
 			val, err := decodeJSONToJSValue(vm, raw)
