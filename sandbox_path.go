@@ -223,6 +223,9 @@ func (e *StagedEdit) UnmarshalJSON(data []byte) error {
 			return 0, false, nil
 		}
 		rt := bytes.TrimSpace(raw)
+		if bytes.Equal(rt, []byte("null")) {
+			return 0, false, fmt.Errorf("field %q must not be null", key)
+		}
 		var n int
 		if err := json.Unmarshal(rt, &n); err != nil {
 			return 0, false, fmt.Errorf("field %q must be an integer (%w)", key, err)
@@ -263,28 +266,6 @@ func (e *StagedEdit) UnmarshalJSON(data []byte) error {
 	if err != nil {
 		return err
 	}
-	if hasSL || hasEL {
-		if hasTgt {
-			return errors.New("cannot combine target with startLine/endLine")
-		}
-		if !hasSL || !hasEL || sl < 1 || el < sl {
-			return errors.New("startLine and endLine must satisfy 1 <= startLine <= endLine")
-		}
-		out.StartLine = sl
-		out.EndLine = el
-	} else {
-		if !hasTgt || tgt == "" {
-			return errors.New(`missing non-empty string field "target" (or specify startLine/endLine)`)
-		}
-		out.Target = tgt
-	}
-
-	if out.ReplaceAll, err = readBool("replaceAll", "all"); err != nil {
-		return err
-	}
-	if out.WholeWord, err = readBool("wholeWord"); err != nil {
-		return err
-	}
 	if out.Optional, err = readBool("optional"); err != nil {
 		return err
 	}
@@ -294,31 +275,63 @@ func (e *StagedEdit) UnmarshalJSON(data []byte) error {
 	if out.Soft, err = readBool("soft"); err != nil {
 		return err
 	}
-	if n, ok, err := readInt("expectCount"); err != nil {
-		return err
-	} else if ok {
-		if n < 0 {
-			return errors.New("expectCount must be >= 0")
+
+	if hasSL || hasEL {
+		if hasTgt {
+			return errors.New("cannot combine target with startLine/endLine")
 		}
-		out.ExpectCount = n
-	}
-	if n, ok, err := readInt("maxReplacements"); err != nil {
-		return err
-	} else if ok {
-		if n < 0 {
-			return errors.New("maxReplacements must be >= 0")
+		if !hasSL || !hasEL || sl < 1 || el < sl {
+			return errors.New("startLine and endLine must satisfy 1 <= startLine <= endLine")
 		}
-		out.MaxReplacements = n
-	}
-	if s, _, err := readStr("expectStart"); err != nil {
-		return err
+		for _, k := range []string{"replaceAll", "all", "wholeWord", "expectCount", "maxReplacements"} {
+			if _, ok := fields[k]; ok {
+				return fmt.Errorf("field %q cannot be used with startLine/endLine", k)
+			}
+		}
+		out.StartLine = sl
+		out.EndLine = el
+		if s, _, err := readStr("expectStart"); err != nil {
+			return err
+		} else {
+			out.ExpectStart = s
+		}
+		if s, _, err := readStr("expectEnd"); err != nil {
+			return err
+		} else {
+			out.ExpectEnd = s
+		}
 	} else {
-		out.ExpectStart = s
-	}
-	if s, _, err := readStr("expectEnd"); err != nil {
-		return err
-	} else {
-		out.ExpectEnd = s
+		if !hasTgt || tgt == "" {
+			return errors.New(`missing non-empty string field "target" (or specify startLine/endLine)`)
+		}
+		for _, k := range []string{"expectStart", "expectEnd"} {
+			if _, ok := fields[k]; ok {
+				return fmt.Errorf("field %q cannot be used with target edits (requires startLine/endLine)", k)
+			}
+		}
+		out.Target = tgt
+		if out.ReplaceAll, err = readBool("replaceAll", "all"); err != nil {
+			return err
+		}
+		if out.WholeWord, err = readBool("wholeWord"); err != nil {
+			return err
+		}
+		if n, ok, err := readInt("expectCount"); err != nil {
+			return err
+		} else if ok {
+			if n < 0 {
+				return errors.New("expectCount must be >= 0")
+			}
+			out.ExpectCount = n
+		}
+		if n, ok, err := readInt("maxReplacements"); err != nil {
+			return err
+		} else if ok {
+			if n < 0 {
+				return errors.New("maxReplacements must be >= 0")
+			}
+			out.MaxReplacements = n
+		}
 	}
 	*e = out
 	return nil
