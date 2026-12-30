@@ -688,7 +688,7 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			if spec.numbered {
 				format = lineRangeCompactNumbered
 			}
-			text, lineCount, err := sb.readFileLineRange(abs, startLine, spec.endLine, spec.hasEnd, format)
+			text, lineCount, size, truncated, isBinary, err := sb.readFileLineRangeCapped(abs, startLine, spec.endLine, spec.hasEnd, format, maxBytes)
 			if err != nil && useOpenFirst && safepath.IsOpenFirstFallbackErr(err) {
 				var resolveErr error
 				abs, rel, resolveErr = sb.resolvePath(spec.path)
@@ -699,7 +699,7 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 					}
 					return 0, scratch, nil
 				}
-				text, lineCount, err = sb.readFileLineRange(abs, startLine, spec.endLine, spec.hasEnd, format)
+				text, lineCount, size, truncated, isBinary, err = sb.readFileLineRangeCapped(abs, startLine, spec.endLine, spec.hasEnd, format, maxBytes)
 			}
 			if err != nil {
 				results[idx] = readManyResult{Path: rel, Exists: false, Error: err.Error()}
@@ -708,17 +708,23 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 				}
 				return 0, scratch, nil
 			}
+			if isBinary {
+				results[idx] = readManyResult{Path: rel, Exists: true, Size: size, Error: "binary file"}
+				return 1, scratch, nil
+			}
 			endLine := startLine + lineCount - 1
 			if lineCount == 0 {
-				endLine = startLine - 1
+				endLine = 0
 			}
 			results[idx] = readManyResult{
 				Path:      rel,
 				Exists:    true,
+				Size:      size,
 				Lines:     lineCount,
 				StartLine: startLine,
 				EndLine:   endLine,
 				Text:      text,
+				Truncated: truncated,
 			}
 			return 1, scratch, nil
 		}

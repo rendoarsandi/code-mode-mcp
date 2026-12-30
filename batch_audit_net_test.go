@@ -1681,8 +1681,8 @@ JSON.stringify({
 	if payload.Batch[5].Text != "1234567890" || !payload.Batch[5].Truncated {
 		t.Fatalf("trunc.txt UTF-8 boundary: got %+v", payload.Batch[5])
 	}
-	// Line-range request works unaffected.
-	if payload.Batch[8].Text != "2:file-04-line-2\n3:file-04-line-3" || payload.Batch[8].StartLine != 2 || payload.Batch[8].EndLine != 3 {
+	// Line-range request enforces maxBytesPerFile truncation and populates size/endLine metadata.
+	if payload.Batch[8].Text != "2:file-04-lin" || !payload.Batch[8].Truncated || payload.Batch[8].StartLine != 2 || payload.Batch[8].EndLine != 2 || payload.Batch[8].Lines != 1 || payload.Batch[8].Size == 0 {
 		t.Fatalf("disk_04 line range: got %+v", payload.Batch[8])
 	}
 	// Missing optional file recorded without aborting batch.
@@ -2072,6 +2072,294 @@ func TestFormatCompactNumberedFormatters(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestReadManyLineRangeCapsBinaryAndEOF(t *testing.T) {
+	dir := t.TempDir()
+
+	longLine := strings.Repeat("x", 5000)
+	multiLine := "alpha\nbeta\ngamma\ndelta\n"
+	utf8Line := "line1\nab€c\nline3\n"
+	onlyEuro := "€\nnext\n"
+	shortFile := "one\ntwo\nthree\n"
+
+	// Late-range file: > 12 KiB before line 201 so maxBytesPerFile=100 must NOT cap before seeking to startLine.
+	var lateBuf strings.Builder
+	for i := 1; i <= 200; i++ {
+		fmt.Fprintf(&lateBuf, "prefix-line-%03d-%s\n", i, strings.Repeat("p", 50))
+	}
+	lateBuf.WriteString("target-line-201\ntarget-line-202\n")
+	lateContent := lateBuf.String()
+
+	// Binary file with NUL in sniff prefix (first 8 KiB) + many lines after.
+	binSniff := "header\x00" + strings.Repeat("clean-line\n", 250)
+
+	// Binary file with clean > 10 KiB prefix and NUL byte on line 201.
+	var binLateBuf strings.Builder
+	for i := 1; i <= 200; i++ {
+		fmt.Fprintf(&binLateBuf, "clean-line-%03d-%s\n", i, strings.Repeat("a", 50))
+	}
+	binLateBuf.WriteString("late\x00binary\n")
+	binLate := binLateBuf.String()
+
+	diskFiles := map[string]string{
+		"long.txt":      longLine,
+		"multi.txt":     multiLine,
+		"utf8.txt":      utf8Line,
+		"only_euro.txt": onlyEuro,
+		"short.txt":     shortFile,
+		"late.txt":      lateContent,
+		"bin_sniff.dat": binSniff,
+		"bin_late.dat":  binLate,
+	}
+	for name, content := range diskFiles {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(dir, "subdir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	assertCases := func(t *testing.T, label string, staged bool) {
+		t.Helper()
+		prefix := ""
+		if staged {
+			prefix = `
+fs.write("long.txt", vars.longLine);
+fs.write("multi.txt", vars.multiLine);
+fs.write("utf8.txt", vars.utf8Line);
+fs.write("only_euro.txt", vars.onlyEuro);
+fs.write("short.txt", vars.shortFile);
+fs.write("late.txt", vars.lateContent);
+fs.write("bin_sniff.dat", vars.binSniff);
+fs.write("bin_late.dat", vars.binLate);
+`
+		}
+		reqVars := map[string]any{
+			"longLine":    longLine,
+			"multiLine":   multiLine,
+			"utf8Line":    utf8Line,
+			"onlyEuro":    onlyEuro,
+			"shortFile":   shortFile,
+			"lateContent": lateContent,
+			"binSniff":    binSniff,
+			"binLate":     binLate,
+		}
+
+		// 1. Long single line capped by maxBytesPerFile (plain and numbered).
+		resLong := runCodeExec(ExecRequest{
+			ReadOnly: !staged,
+			DryRun:   staged,
+			Cwd:      dir,
+			Vars:     reqVars,
+			Code: prefix + `JSON.stringify(fs.readMany([
+				{ path: "long.txt", startLine: 1, endLine: 1 },
+				{ path: "long.txt", startLine: 1, endLine: 1, numbered: true }
+			], { maxBytesPerFile: 100 }))`,
+		})
+		if resLong.Error != "" {
+			t.Fatalf("%s long line error: %s", label, resLong.Error)
+		}
+		var gotLong []readManyResult
+		if err := json.Unmarshal([]byte(resLong.Result.(string)), &gotLong); err != nil {
+			t.Fatalf("%s unmarshal long: %v", label, err)
+		}
+		if len(gotLong) != 2 {
+			t.Fatalf("%s long len=%d, want 2", label, len(gotLong))
+		}
+		if !gotLong[0].Exists || !gotLong[0].Truncated || gotLong[0].Size != int64(len(longLine)) || len(gotLong[0].Text) != 100 || gotLong[0].Lines != 1 || gotLong[0].StartLine != 1 || gotLong[0].EndLine != 1 {
+			t.Fatalf("%s long plain: got %+v", label, gotLong[0])
+		}
+		if !gotLong[1].Exists || !gotLong[1].Truncated || gotLong[1].Size != int64(len(longLine)) || gotLong[1].Text != "1:"+strings.Repeat("x", 100) || gotLong[1].Lines != 1 || gotLong[1].EndLine != 1 {
+			t.Fatalf("%s long numbered: got %+v", label, gotLong[1])
+		}
+
+		// 2. Multi-line cap mid-line, exact boundary, and newline boundary (plain + numbered).
+		resMulti := runCodeExec(ExecRequest{
+			ReadOnly: !staged,
+			DryRun:   staged,
+			Cwd:      dir,
+			Vars:     reqVars,
+			Code: prefix + `JSON.stringify({
+				midPlain: fs.readMany([{ path: "multi.txt", startLine: 1, endLine: 4 }], { maxBytesPerFile: 8 })[0],
+				midNum:   fs.readMany([{ path: "multi.txt", startLine: 1, endLine: 4, numbered: true }], { maxBytesPerFile: 8 })[0],
+				nlNum:    fs.readMany([{ path: "multi.txt", startLine: 1, endLine: 4, numbered: true }], { maxBytesPerFile: 6 })[0],
+				exact:    fs.readMany([{ path: "multi.txt", startLine: 1, endLine: 2 }], { maxBytesPerFile: 10 })[0],
+				exactCut: fs.readMany([{ path: "multi.txt", startLine: 1, endLine: 3 }], { maxBytesPerFile: 10 })[0]
+			})`,
+		})
+		if resMulti.Error != "" {
+			t.Fatalf("%s multi error: %s", label, resMulti.Error)
+		}
+		var gotMulti map[string]readManyResult
+		if err := json.Unmarshal([]byte(resMulti.Result.(string)), &gotMulti); err != nil {
+			t.Fatalf("%s unmarshal multi: %v", label, err)
+		}
+		if !gotMulti["midPlain"].Truncated || gotMulti["midPlain"].Text != "alpha\nbe" || gotMulti["midPlain"].Lines != 2 || gotMulti["midPlain"].EndLine != 2 || gotMulti["midPlain"].Size != int64(len(multiLine)) {
+			t.Fatalf("%s midPlain: got %+v", label, gotMulti["midPlain"])
+		}
+		if !gotMulti["midNum"].Truncated || gotMulti["midNum"].Text != "1:alpha\n2:be" || gotMulti["midNum"].Lines != 2 || gotMulti["midNum"].EndLine != 2 {
+			t.Fatalf("%s midNum: got %+v", label, gotMulti["midNum"])
+		}
+		// maxBytesPerFile=6 on "alpha\nbeta\n..." cuts right after "\n" -> "alpha\n", so line 2 has 0 bytes and should not emit phantom "2:".
+		if !gotMulti["nlNum"].Truncated || gotMulti["nlNum"].Text != "1:alpha" || gotMulti["nlNum"].Lines != 1 || gotMulti["nlNum"].EndLine != 1 {
+			t.Fatalf("%s nlNum: got %+v", label, gotMulti["nlNum"])
+		}
+		// "alpha\nbeta" is 10 bytes: exact fit for lines 1..2, truncated when lines 1..3 requested.
+		if gotMulti["exact"].Truncated || gotMulti["exact"].Text != "alpha\nbeta" || gotMulti["exact"].Lines != 2 || gotMulti["exact"].EndLine != 2 {
+			t.Fatalf("%s exact: got %+v", label, gotMulti["exact"])
+		}
+		if !gotMulti["exactCut"].Truncated || gotMulti["exactCut"].Text != "alpha\nbeta" || gotMulti["exactCut"].Lines != 2 || gotMulti["exactCut"].EndLine != 2 {
+			t.Fatalf("%s exactCut: got %+v", label, gotMulti["exactCut"])
+		}
+
+		// 3. Multi-byte UTF-8 truncation boundaries (including cut down to 0 bytes).
+		for _, tc := range []struct {
+			file      string
+			startLine int
+			endLine   int
+			cap       int
+			wantText  string
+			wantLines int
+			wantEnd   int
+		}{
+			{"utf8.txt", 2, 2, 3, "ab", 1, 2},
+			{"utf8.txt", 2, 2, 4, "ab", 1, 2},
+			{"utf8.txt", 2, 2, 5, "ab€", 1, 2},
+			{"only_euro.txt", 1, 2, 2, "", 0, 0},
+		} {
+			resUTF8 := runCodeExec(ExecRequest{
+				ReadOnly: !staged,
+				DryRun:   staged,
+				Cwd:      dir,
+				Vars:     reqVars,
+				Code:     prefix + fmt.Sprintf(`JSON.stringify(fs.readMany([{ path: %q, startLine: %d, endLine: %d }], { maxBytesPerFile: %d })[0])`, tc.file, tc.startLine, tc.endLine, tc.cap),
+			})
+			if resUTF8.Error != "" {
+				t.Fatalf("%s utf8 %s cap=%d error: %s", label, tc.file, tc.cap, resUTF8.Error)
+			}
+			var item readManyResult
+			if err := json.Unmarshal([]byte(resUTF8.Result.(string)), &item); err != nil {
+				t.Fatalf("%s unmarshal utf8: %v", label, err)
+			}
+			if !item.Truncated || item.Text != tc.wantText || item.Lines != tc.wantLines || item.EndLine != tc.wantEnd || !utf8.ValidString(item.Text) {
+				t.Fatalf("%s utf8 %s cap=%d: got %+v, want text=%q lines=%d endLine=%d", label, tc.file, tc.cap, item, tc.wantText, tc.wantLines, tc.wantEnd)
+			}
+		}
+
+		// 4. Late line range in a large file is NOT capped before seeking to startLine.
+		resLate := runCodeExec(ExecRequest{
+			ReadOnly: !staged,
+			DryRun:   staged,
+			Cwd:      dir,
+			Vars:     reqVars,
+			Code:     prefix + `JSON.stringify(fs.readMany([{ path: "late.txt", startLine: 201, endLine: 202 }], { maxBytesPerFile: 100 })[0])`,
+		})
+		if resLate.Error != "" {
+			t.Fatalf("%s late range error: %s", label, resLate.Error)
+		}
+		var gotLate readManyResult
+		if err := json.Unmarshal([]byte(resLate.Result.(string)), &gotLate); err != nil {
+			t.Fatalf("%s unmarshal late: %v", label, err)
+		}
+		if !gotLate.Exists || gotLate.Truncated || gotLate.Size != int64(len(lateContent)) || gotLate.StartLine != 201 || gotLate.EndLine != 202 || gotLate.Lines != 2 || gotLate.Text != "target-line-201\ntarget-line-202" {
+			t.Fatalf("%s late range: got %+v", label, gotLate)
+		}
+
+		// 5. Binary NUL detection: both in sniff prefix (even for late lines) and inside collected range past 8 KiB.
+		resBin := runCodeExec(ExecRequest{
+			ReadOnly: !staged,
+			DryRun:   staged,
+			Cwd:      dir,
+			Vars:     reqVars,
+			Code: prefix + `JSON.stringify(fs.readMany([
+				{ path: "bin_sniff.dat", startLine: 1, endLine: 5 },
+				{ path: "bin_sniff.dat", startLine: 200, endLine: 210 },
+				{ path: "bin_late.dat", startLine: 201, endLine: 202 }
+			], { maxBytesPerFile: 1024 }))`,
+		})
+		if resBin.Error != "" {
+			t.Fatalf("%s binary error: %s", label, resBin.Error)
+		}
+		var gotBin []readManyResult
+		if err := json.Unmarshal([]byte(resBin.Result.(string)), &gotBin); err != nil {
+			t.Fatalf("%s unmarshal binary: %v", label, err)
+		}
+		wantBinSizes := []int64{int64(len(binSniff)), int64(len(binSniff)), int64(len(binLate))}
+		for i, item := range gotBin {
+			if !item.Exists || item.Error != "binary file" || item.Size != wantBinSizes[i] || item.Text != "" {
+				t.Fatalf("%s binary[%d]: got %+v, want exists=true error='binary file' size=%d", label, i, item, wantBinSizes[i])
+			}
+		}
+
+		// 6. startLine past EOF and inverted range: EndLine is 0 (omitted in JS/JSON), Size is populated, no inverted L500-499 header.
+		resEOF := runCodeExec(ExecRequest{
+			ReadOnly: !staged,
+			DryRun:   staged,
+			Cwd:      dir,
+			Vars:     reqVars,
+			Code: prefix + `
+var arr = fs.readMany([
+	{ path: "short.txt", startLine: 500, endLine: 510 },
+	{ path: "short.txt", startLine: 5, endLine: 2 }
+]);
+JSON.stringify({
+	hasEndLine0: "endLine" in arr[0],
+	hasEndLine1: "endLine" in arr[1],
+	raw0: JSON.stringify(arr[0]),
+	items: arr
+});`,
+		})
+		if resEOF.Error != "" {
+			t.Fatalf("%s EOF error: %s", label, resEOF.Error)
+		}
+		var eofPayload struct {
+			HasEndLine0 bool             `json:"hasEndLine0"`
+			HasEndLine1 bool             `json:"hasEndLine1"`
+			Raw0        string           `json:"raw0"`
+			Items       []readManyResult `json:"items"`
+		}
+		if err := json.Unmarshal([]byte(resEOF.Result.(string)), &eofPayload); err != nil {
+			t.Fatalf("%s unmarshal EOF: %v", label, err)
+		}
+		if eofPayload.HasEndLine0 || eofPayload.HasEndLine1 {
+			t.Fatalf("%s expected endLine omitted in JS view when lineCount==0, got has0=%v has1=%v", label, eofPayload.HasEndLine0, eofPayload.HasEndLine1)
+		}
+		if strings.Contains(eofPayload.Raw0, `"endLine"`) {
+			t.Fatalf("%s expected endLine omitted in JSON, got %s", label, eofPayload.Raw0)
+		}
+		if !eofPayload.Items[0].Exists || eofPayload.Items[0].Size != int64(len(shortFile)) || eofPayload.Items[0].Lines != 0 || eofPayload.Items[0].StartLine != 500 || eofPayload.Items[0].EndLine != 0 || eofPayload.Items[0].Text != "" {
+			t.Fatalf("%s past-EOF item: got %+v", label, eofPayload.Items[0])
+		}
+		if !eofPayload.Items[1].Exists || eofPayload.Items[1].Size != int64(len(shortFile)) || eofPayload.Items[1].Lines != 0 || eofPayload.Items[1].StartLine != 5 || eofPayload.Items[1].EndLine != 0 || eofPayload.Items[1].Text != "" {
+			t.Fatalf("%s inverted item: got %+v", label, eofPayload.Items[1])
+		}
+		rendered := renderInlineResult(eofPayload.Items)
+		if strings.Contains(rendered, "L500-499") || strings.Contains(rendered, "L5-4") {
+			t.Fatalf("%s rendered inverted line range header:\n%s", label, rendered)
+		}
+	}
+
+	t.Run("disk", func(t *testing.T) { assertCases(t, "disk", false) })
+	t.Run("staged", func(t *testing.T) { assertCases(t, "staged", true) })
+
+	// 7. Directory rejection is preserved on inverted line ranges.
+	rDir := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code:     `JSON.stringify(fs.readMany([{ path: "subdir", startLine: 5, endLine: 2 }])[0])`,
+	})
+	if rDir.Error != "" {
+		t.Fatalf("inverted dir error: %s", rDir.Error)
+	}
+	var dirItem readManyResult
+	if err := json.Unmarshal([]byte(rDir.Result.(string)), &dirItem); err != nil {
+		t.Fatalf("unmarshal inverted dir: %v", err)
+	}
+	if dirItem.Exists || dirItem.Error == "" {
+		t.Fatalf("expected error for directory on inverted range, got %+v", dirItem)
+	}
 }
 
 func BenchmarkFormatCompactNumberedBytes(b *testing.B) {
