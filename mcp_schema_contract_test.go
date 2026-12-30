@@ -261,10 +261,10 @@ func TestCodeAPIReferenceContract(t *testing.T) {
 		// detached sh.run return shape
 		"{detached,running,ok,jobId,code,stdout,stderr,timedOut,elapsedMs}",
 		// canonical shell helper option keys
-		"run(cmd,opts?) (opts:{stdin?,head?,tail?,grep?,print?,detachAfterMs?}",
-		"check(cmd,optsOrRe?) (opts:{stdin?,filter?,maxMatches?,tailLines?,contextLines?,detachAfterMs?})",
-		"parallel(cmds,opts?) (opts:{stdin?,head?,tail?,grep?,print?})",
-		"checkAll(cmds,opts?) (opts:{stdin?,filter?,maxMatches?,tailLines?,contextLines?}",
+		"run(cmd,opts?) (opts:{stdin?,head?,tail?,grep?,print?,detachAfterMs?,timeoutMs?,timeout?}",
+		"check(cmd,optsOrRe?) (opts:{stdin?,filter?,maxMatches?,tailLines?,contextLines?,detachAfterMs?,timeoutMs?,timeout?})",
+		"parallel(cmds,opts?) (opts:{stdin?,head?,tail?,grep?,print?,timeoutMs?,timeout?})",
+		"checkAll(cmds,opts?) (opts:{stdin?,filter?,maxMatches?,tailLines?,contextLines?,timeoutMs?,timeout?}",
 		// non-enumerable sh.run / sh.parallel / sh.wait / sh.check / sh.checkAll stream properties
 		"run/parallel/wait expose lazy non-enumerable .output/.out",
 		".stdout",
@@ -296,6 +296,10 @@ func TestCodeAPIReferenceContract(t *testing.T) {
 	for _, tok := range []string{
 		"{ expectStart, expectEnd, soft, optional }",
 		"n/maxCount/limit/count/max",
+		"{ stdin, head, tail, grep, print, detachAfterMs, timeoutMs, timeout }",
+		"{ stdin, filter, maxMatches, tailLines, contextLines, detachAfterMs, timeoutMs, timeout }",
+		"{ stdin, head, tail, grep, print, timeoutMs, timeout }",
+		"{ stdin, filter, maxMatches, tailLines, contextLines, timeoutMs, timeout }",
 	} {
 		if !strings.Contains(readme, tok) {
 			t.Errorf("README.md missing option alias token %q", tok)

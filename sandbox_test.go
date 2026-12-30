@@ -8819,23 +8819,57 @@ func TestParseShellOptsAliasesAndPrecedence(t *testing.T) {
 	}
 
 	// parseShellRunOpts: aliases work.
-	runAliasVal, err := vm.RunString(`({ headLines: 2, tailLines: 3, filter: /ERR/ })`)
+	runAliasVal, err := vm.RunString(`({ headLines: 2, tailLines: 3, filter: /ERR/, timeout: 2500 })`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	runAlias := parseShellRunOpts(vm, runAliasVal, "sh.run", true, true)
-	if runAlias.head != 2 || runAlias.tail != 3 || runAlias.grepRe == nil || !runAlias.grepRe.MatchString("ERR") {
+	if runAlias.head != 2 || runAlias.tail != 3 || runAlias.timeoutMs != 2500 || runAlias.grepRe == nil || !runAlias.grepRe.MatchString("ERR") {
 		t.Fatalf("parseShellRunOpts aliases: got %+v", runAlias)
 	}
+	runParAlias := parseShellRunOpts(vm, runAliasVal, "sh.parallel", false, true)
+	if runParAlias.timeoutMs != 2500 {
+		t.Fatalf("parseShellRunOpts(allowDetach=false) timeout alias: got %+v", runParAlias)
+	}
 
-	// parseShellRunOpts: canonical keys take precedence over aliases.
-	runPrecVal, err := vm.RunString(`({ head: 1, headLines: 9, tail: 2, tailLines: 8, grep: /CANON/, filter: /ALIAS/ })`)
+	// parseShellRunOpts: canonical keys take precedence over aliases (including timeoutMs: 0).
+	runPrecVal, err := vm.RunString(`({ head: 1, headLines: 9, tail: 2, tailLines: 8, grep: /CANON/, filter: /ALIAS/, timeoutMs: 0, timeout: 5000 })`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	runPrec := parseShellRunOpts(vm, runPrecVal, "sh.run", true, true)
-	if runPrec.head != 1 || runPrec.tail != 2 || runPrec.grepRe == nil || !runPrec.grepRe.MatchString("CANON") || runPrec.grepRe.MatchString("ALIAS") {
+	if runPrec.head != 1 || runPrec.tail != 2 || runPrec.timeoutMs != 0 || runPrec.grepRe == nil || !runPrec.grepRe.MatchString("CANON") || runPrec.grepRe.MatchString("ALIAS") {
 		t.Fatalf("parseShellRunOpts canonical precedence: got %+v", runPrec)
+	}
+	runPrecPosVal, err := vm.RunString(`({ timeoutMs: 150, timeout: 5000 })`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := parseShellRunOpts(vm, runPrecPosVal, "sh.parallel", false, true); got.timeoutMs != 150 {
+		t.Fatalf("parseShellRunOpts(allowDetach=false) canonical timeoutMs precedence: got %d, want 150", got.timeoutMs)
+	}
+
+	// parseShellRunOpts: invalid timeout values throw TypeError standalone and alongside valid timeoutMs.
+	for _, tc := range []struct {
+		name string
+		expr string
+	}{
+		{"negative", `({ timeout: -1 })`},
+		{"float", `({ timeout: 1.5 })`},
+		{"string", `({ timeout: "5000" })`},
+		{"alongside_valid_timeoutMs", `({ timeoutMs: 5000, timeout: -1 })`},
+		{"alongside_valid_timeoutMs_nonint", `({ timeoutMs: 5000, timeout: "5000" })`},
+	} {
+		badVal, err := vm.RunString(tc.expr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertTypeError("parseShellRunOpts("+tc.name+")", "timeout", func() {
+			_ = parseShellRunOpts(vm, badVal, "sh.run", true, true)
+		})
+		assertTypeError("parseShellRunOpts(allowDetach=false, "+tc.name+")", "timeout", func() {
+			_ = parseShellRunOpts(vm, badVal, "sh.parallel", false, true)
+		})
 	}
 
 	// parseShellRunOpts: detachAfterMs remains restricted to allowDetach=true.
@@ -8850,14 +8884,18 @@ func TestParseShellOptsAliasesAndPrecedence(t *testing.T) {
 		_ = parseShellRunOpts(vm, detachVal, "sh.parallel", false, true)
 	})
 
-	// parseShellCheckOpts: aliases work including zero for tail/context.
-	chkAliasVal, err := vm.RunString(`({ tail: 0, context: 0, grep: /FAIL/, maxHits: 7 })`)
+	// parseShellCheckOpts: aliases work including zero for tail/context and timeout alias.
+	chkAliasVal, err := vm.RunString(`({ tail: 0, context: 0, grep: /FAIL/, maxHits: 7, timeout: 3500 })`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	chkAlias := parseShellCheckOpts(vm, chkAliasVal, "sh.check", true)
-	if chkAlias.tailLines != 0 || chkAlias.contextLines != 0 || chkAlias.maxMatches != 7 || chkAlias.filterRe == nil || !chkAlias.filterRe.MatchString("FAIL") {
+	if chkAlias.tailLines != 0 || chkAlias.contextLines != 0 || chkAlias.maxMatches != 7 || chkAlias.timeoutMs != 3500 || chkAlias.filterRe == nil || !chkAlias.filterRe.MatchString("FAIL") {
 		t.Fatalf("parseShellCheckOpts aliases: got %+v", chkAlias)
+	}
+	chkAllAlias := parseShellCheckOpts(vm, chkAliasVal, "sh.checkAll", false)
+	if chkAllAlias.timeoutMs != 3500 {
+		t.Fatalf("parseShellCheckOpts(allowDetach=false) timeout alias: got %+v", chkAllAlias)
 	}
 
 	// parseShellCheckOpts: all limit aliases work.
@@ -8872,24 +8910,47 @@ func TestParseShellOptsAliasesAndPrecedence(t *testing.T) {
 		}
 	}
 
-	// parseShellCheckOpts: canonical keys take precedence (including 0 for tailLines/contextLines).
-	chkPrecVal, err := vm.RunString(`({ tailLines: 0, tail: 5, contextLines: 0, context: 4, filter: /CANON/, grep: /ALIAS/, maxMatches: 3, maxHits: 9, maxResults: 10, limit: 11, max: 12 })`)
+	// parseShellCheckOpts: canonical keys take precedence (including 0 for tailLines/contextLines/timeoutMs).
+	chkPrecVal, err := vm.RunString(`({ tailLines: 0, tail: 5, contextLines: 0, context: 4, filter: /CANON/, grep: /ALIAS/, maxMatches: 3, maxHits: 9, maxResults: 10, limit: 11, max: 12, timeoutMs: 0, timeout: 5000 })`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	chkPrec := parseShellCheckOpts(vm, chkPrecVal, "sh.check", true)
-	if chkPrec.tailLines != 0 || chkPrec.contextLines != 0 || chkPrec.maxMatches != 3 || chkPrec.filterRe == nil || !chkPrec.filterRe.MatchString("CANON") || chkPrec.filterRe.MatchString("ALIAS") {
+	if chkPrec.tailLines != 0 || chkPrec.contextLines != 0 || chkPrec.maxMatches != 3 || chkPrec.timeoutMs != 0 || chkPrec.filterRe == nil || !chkPrec.filterRe.MatchString("CANON") || chkPrec.filterRe.MatchString("ALIAS") {
 		t.Fatalf("parseShellCheckOpts canonical precedence: got %+v", chkPrec)
 	}
+	if got := parseShellCheckOpts(vm, runPrecPosVal, "sh.checkAll", false); got.timeoutMs != 150 {
+		t.Fatalf("parseShellCheckOpts(allowDetach=false) canonical timeoutMs precedence: got %d, want 150", got.timeoutMs)
+	}
 
-	// parseShellCheckOpts: negative values for tail/context throw TypeError; detachAfterMs rejected when allowDetach=false.
-	for _, key := range []string{"tail", "context"} {
+	// parseShellCheckOpts: negative/non-integer values for tail/context/timeout throw TypeError; detachAfterMs rejected when allowDetach=false.
+	for _, key := range []string{"tail", "context", "timeout"} {
 		badVal, err := vm.RunString(fmt.Sprintf(`({ %s: -1 })`, key))
 		if err != nil {
 			t.Fatal(err)
 		}
 		assertTypeError("parseShellCheckOpts("+key+": -1)", key, func() {
 			_ = parseShellCheckOpts(vm, badVal, "sh.check", true)
+		})
+	}
+	for _, tc := range []struct {
+		name string
+		expr string
+	}{
+		{"float", `({ timeout: 1.5 })`},
+		{"string", `({ timeout: "5000" })`},
+		{"alongside_valid_timeoutMs", `({ timeoutMs: 5000, timeout: -1 })`},
+		{"alongside_valid_timeoutMs_nonint", `({ timeoutMs: 5000, timeout: "5000" })`},
+	} {
+		badVal, err := vm.RunString(tc.expr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertTypeError("parseShellCheckOpts("+tc.name+")", "timeout", func() {
+			_ = parseShellCheckOpts(vm, badVal, "sh.check", true)
+		})
+		assertTypeError("parseShellCheckOpts(allowDetach=false, "+tc.name+")", "timeout", func() {
+			_ = parseShellCheckOpts(vm, badVal, "sh.checkAll", false)
 		})
 	}
 	assertTypeError("sh.checkAll detachAfterMs", "unknown option", func() {
@@ -9156,6 +9217,11 @@ func TestShellTimeoutMsOption(t *testing.T) {
 		{name: "sh.check succeeds within timeoutMs", code: `var r = sh.check("echo ok", { timeoutMs: 5000 }); return { ok: r.ok, timedOut: r.timedOut };`},
 		{name: "sh.parallel accepts timeoutMs", code: `var r = sh.parallel(["echo a", "echo b"], { timeoutMs: 5000 }); return { ok: r[0].ok && r[1].ok };`},
 		{name: "sh.checkAll accepts timeoutMs", code: `var r = sh.checkAll(["echo a", "echo b"], { timeoutMs: 5000 }); return { ok: r.ok };`},
+		{name: "sh.run succeeds within timeout alias", code: `var r = sh.run("echo ok", { timeout: 5000 }); return { ok: r.ok, timedOut: r.timedOut };`},
+		{name: "sh.check succeeds within timeout alias", code: `var r = sh.check("echo ok", { timeout: 5000 }); return { ok: r.ok, timedOut: r.timedOut };`},
+		{name: "sh.parallel accepts timeout alias", code: `var r = sh.parallel(["echo a", "echo b"], { timeout: 5000 }); return { ok: r[0].ok && r[1].ok };`},
+		{name: "sh.checkAll accepts timeout alias", code: `var r = sh.checkAll(["echo a", "echo b"], { timeout: 5000 }); return { ok: r.ok };`},
+		{name: "canonical timeoutMs 0 overrides small timeout alias", code: `var r = sh.run("sleep 0.15 && echo ok", { timeoutMs: 0, timeout: 10 }); return { ok: r.ok, timedOut: r.timedOut };`},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -9170,22 +9236,48 @@ func TestShellTimeoutMsOption(t *testing.T) {
 		})
 	}
 
-	t.Run("sh.check times out at timeoutMs", func(t *testing.T) {
-		res := runCodeExec(ExecRequest{Cwd: ws, AllowShell: &allowShell, TimeoutMs: 10000, Code: `var r = sh.check("sleep 5", { timeoutMs: 120 }); return { ok: r.ok, timedOut: r.timedOut };`})
-		if res.Error != "" {
-			t.Fatalf("unexpected error: %s", res.Error)
-		}
-		got := fmt.Sprint(res.Result)
-		if !strings.Contains(got, "timedOut:true") && !strings.Contains(got, "timedOut: true") {
-			t.Fatalf("expected timedOut=true, got %s", res.Result)
-		}
-	})
+	timeoutCases := []struct {
+		name string
+		code string
+	}{
+		{name: "sh.check times out at timeoutMs", code: `var r = sh.check("sleep 5", { timeoutMs: 120 }); return { ok: r.ok, timedOut: r.timedOut };`},
+		{name: "sh.run times out at timeout alias", code: `var r = sh.run("sleep 5", { timeout: 120 }); return { ok: r.ok, timedOut: r.timedOut };`},
+		{name: "sh.check times out at timeout alias", code: `var r = sh.check("sleep 5", { timeout: 120 }); return { ok: r.ok, timedOut: r.timedOut };`},
+		{name: "canonical timeoutMs takes precedence over timeout alias", code: `var r = sh.run("sleep 5", { timeoutMs: 120, timeout: 5000 }); return { ok: r.ok, timedOut: r.timedOut };`},
+	}
+	for _, tc := range timeoutCases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := runCodeExec(ExecRequest{Cwd: ws, AllowShell: &allowShell, TimeoutMs: 10000, Code: tc.code})
+			if res.Error != "" {
+				t.Fatalf("unexpected error: %s", res.Error)
+			}
+			got := fmt.Sprint(res.Result)
+			if !strings.Contains(got, "timedOut:true") && !strings.Contains(got, "timedOut: true") {
+				t.Fatalf("expected timedOut=true, got %s", res.Result)
+			}
+		})
+	}
 
-	t.Run("negative timeoutMs rejected", func(t *testing.T) {
-		for _, code := range []string{`sh.run("echo ok", { timeoutMs: -1 })`, `sh.check("echo ok", { timeoutMs: -1 })`} {
-			res := runCodeExec(ExecRequest{Cwd: ws, AllowShell: &allowShell, Code: code})
-			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, "timeoutMs") {
-				t.Fatalf("%s: expected TypeError mentioning timeoutMs, got %q", code, res.Error)
+	t.Run("negative and non-integer timeoutMs and timeout rejected", func(t *testing.T) {
+		badCases := []struct {
+			code string
+			key  string
+		}{
+			{`sh.run("echo ok", { timeoutMs: -1 })`, "timeoutMs"},
+			{`sh.check("echo ok", { timeoutMs: -1 })`, "timeoutMs"},
+			{`sh.run("echo ok", { timeout: -1 })`, "timeout"},
+			{`sh.check("echo ok", { timeout: -1 })`, "timeout"},
+			{`sh.parallel(["echo ok"], { timeout: -1 })`, "timeout"},
+			{`sh.checkAll(["echo ok"], { timeout: -1 })`, "timeout"},
+			{`sh.run("echo ok", { timeout: 1.5 })`, "timeout"},
+			{`sh.check("echo ok", { timeout: "5000" })`, "timeout"},
+			{`sh.run("echo ok", { timeoutMs: 5000, timeout: -1 })`, "timeout"},
+			{`sh.check("echo ok", { timeoutMs: 5000, timeout: "5000" })`, "timeout"},
+		}
+		for _, tc := range badCases {
+			res := runCodeExec(ExecRequest{Cwd: ws, AllowShell: &allowShell, Code: tc.code})
+			if !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, tc.key) {
+				t.Fatalf("%s: expected TypeError mentioning %s, got %q", tc.code, tc.key, res.Error)
 			}
 		}
 	})
