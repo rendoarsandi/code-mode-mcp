@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/dop251/goja"
 )
 
 type checkResultView struct {
@@ -699,4 +701,751 @@ func compactCheckAllResultForBudget(ca checkAllResultView, budget int) (string, 
 		return "", false
 	}
 	return out, true
+}
+
+type shellResultView struct {
+	ok         bool
+	code       int
+	stdout     string
+	stderr     string
+	timedOut   bool
+	durationMs int
+}
+
+func extractShellResultMap(m map[string]any) (shellResultView, bool) {
+	if m == nil || len(m) != 6 {
+		return shellResultView{}, false
+	}
+	var v shellResultView
+	var hasOK, hasCode, hasStdout, hasStderr, hasTimedOut, hasDuration bool
+	for k, raw := range m {
+		switch k {
+		case "ok":
+			b, ok := raw.(bool)
+			if !ok {
+				return shellResultView{}, false
+			}
+			v.ok = b
+			hasOK = true
+		case "code":
+			n, ok := extractExactIntFromAny(raw)
+			if !ok {
+				return shellResultView{}, false
+			}
+			v.code = n
+			hasCode = true
+		case "stdout":
+			s, ok := raw.(string)
+			if !ok {
+				return shellResultView{}, false
+			}
+			v.stdout = s
+			hasStdout = true
+		case "stderr":
+			s, ok := raw.(string)
+			if !ok {
+				return shellResultView{}, false
+			}
+			v.stderr = s
+			hasStderr = true
+		case "timedOut":
+			b, ok := raw.(bool)
+			if !ok {
+				return shellResultView{}, false
+			}
+			v.timedOut = b
+			hasTimedOut = true
+		case "durationMs":
+			n, ok := extractExactIntFromAny(raw)
+			if !ok || n < 0 {
+				return shellResultView{}, false
+			}
+			v.durationMs = n
+			hasDuration = true
+		default:
+			return shellResultView{}, false
+		}
+	}
+	if !hasOK || !hasCode || !hasStdout || !hasStderr || !hasTimedOut || !hasDuration {
+		return shellResultView{}, false
+	}
+	if v.ok != (v.code == 0 && !v.timedOut) {
+		return shellResultView{}, false
+	}
+	return v, true
+}
+
+func exportGojaValueSafe(v goja.Value) (val any, ok bool) {
+	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
+		return nil, false
+	}
+	defer func() {
+		if recover() != nil {
+			val = nil
+			ok = false
+		}
+	}()
+	return v.Export(), true
+}
+
+func extractShellResultSlice(v any) ([]shellResultView, bool) {
+	if v == nil {
+		return nil, false
+	}
+	switch s := v.(type) {
+	case []map[string]any:
+		if len(s) == 0 {
+			return nil, false
+		}
+		out := make([]shellResultView, len(s))
+		for i, m := range s {
+			item, ok := extractShellResultMap(m)
+			if !ok {
+				return nil, false
+			}
+			out[i] = item
+		}
+		return out, true
+	case []goja.Value:
+		if len(s) == 0 {
+			return nil, false
+		}
+		out := make([]shellResultView, len(s))
+		for i, elem := range s {
+			exported, ok := exportGojaValueSafe(elem)
+			if !ok {
+				return nil, false
+			}
+			m, ok := exported.(map[string]any)
+			if !ok {
+				return nil, false
+			}
+			item, ok := extractShellResultMap(m)
+			if !ok {
+				return nil, false
+			}
+			out[i] = item
+		}
+		return out, true
+	case []any:
+		if len(s) == 0 {
+			return nil, false
+		}
+		out := make([]shellResultView, len(s))
+		for i, elem := range s {
+			var m map[string]any
+			switch x := elem.(type) {
+			case map[string]any:
+				m = x
+			case goja.Value:
+				exported, ok := exportGojaValueSafe(x)
+				if !ok {
+					return nil, false
+				}
+				em, ok := exported.(map[string]any)
+				if !ok {
+					return nil, false
+				}
+				m = em
+			default:
+				return nil, false
+			}
+			item, ok := extractShellResultMap(m)
+			if !ok {
+				return nil, false
+			}
+			out[i] = item
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+func formatShellResultHeaderLine(idx int, r shellResultView) string {
+	var b strings.Builder
+	b.Grow(48)
+	b.WriteByte('[')
+	appendInt(&b, int64(idx+1))
+	if r.ok {
+		b.WriteString("] PASS code=")
+	} else {
+		b.WriteString("] FAIL code=")
+	}
+	appendInt(&b, int64(r.code))
+	if r.timedOut {
+		b.WriteString(" timedOut=true")
+	}
+	b.WriteString(" durationMs=")
+	appendInt(&b, int64(r.durationMs))
+	return b.String()
+}
+
+func renderShellResultItemFull(idx int, r shellResultView) string {
+	hdr := formatShellResultHeaderLine(idx, r)
+	trimmedOut := strings.TrimRight(r.stdout, "\n")
+	trimmedErr := strings.TrimRight(r.stderr, "\n")
+	if trimmedOut == "" && r.stderr == "" {
+		return hdr
+	}
+	var b strings.Builder
+	extra := 0
+	if trimmedOut != "" {
+		extra += 1 + len(trimmedOut)
+	}
+	if r.stderr != "" {
+		extra += len("\n[stderr]")
+		if trimmedErr != "" {
+			extra += 1 + len(trimmedErr)
+		}
+	}
+	b.Grow(len(hdr) + extra)
+	b.WriteString(hdr)
+	if trimmedOut != "" {
+		b.WriteByte('\n')
+		b.WriteString(trimmedOut)
+	}
+	if r.stderr != "" {
+		b.WriteString("\n[stderr]")
+		if trimmedErr != "" {
+			b.WriteByte('\n')
+			b.WriteString(trimmedErr)
+		}
+	}
+	return b.String()
+}
+
+func estimateShellResultSliceBytes(items []shellResultView) int {
+	if len(items) == 0 {
+		return 0
+	}
+	total := len(items) - 1
+	for _, r := range items {
+		total += 36 + len(r.stdout)
+		if r.stderr != "" {
+			total += 10 + len(r.stderr)
+		}
+	}
+	return total
+}
+
+func renderShellResultSliceFull(items []shellResultView) string {
+	if len(items) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(estimateShellResultSliceBytes(items))
+	for i, r := range items {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(renderShellResultItemFull(i, r))
+	}
+	return b.String()
+}
+
+func compactShellResultItemToBudget(idx int, r shellResultView, share int) string {
+	hdr := formatShellResultHeaderLine(idx, r)
+	if share <= len(hdr) {
+		return trimUTF8Prefix(hdr, max(share, 0))
+	}
+	trimmedOut := strings.TrimRight(r.stdout, "\n")
+	trimmedErr := strings.TrimRight(r.stderr, "\n")
+	hasOut := trimmedOut != ""
+	hasErr := r.stderr != ""
+	if !hasOut && !hasErr {
+		return hdr
+	}
+
+	bodyLimit := share - len(hdr) - 1
+	if bodyLimit <= 0 {
+		return hdr
+	}
+
+	if hasOut && hasErr {
+		errBlock := "[stderr]"
+		if trimmedErr != "" {
+			errBlock = "[stderr]\n" + trimmedErr
+		}
+		if len(trimmedOut)+1+len(errBlock) <= bodyLimit {
+			return hdr + "\n" + trimmedOut + "\n" + errBlock
+		}
+		avail := bodyLimit - 1
+		if avail >= 32 {
+			half := avail / 2
+			var outPart, errPart string
+			if len(errBlock) <= half {
+				errPart = errBlock
+				outPart = trimPlainMultilineString(trimmedOut, avail-len(errPart))
+			} else if len(trimmedOut) <= half {
+				outPart = trimmedOut
+				errPart = trimPlainMultilineString(errBlock, avail-len(outPart))
+			} else {
+				outBudget := (avail * 2) / 3
+				errBudget := avail - outBudget
+				outPart = trimPlainMultilineString(trimmedOut, outBudget)
+				errPart = trimPlainMultilineString(errBlock, errBudget)
+			}
+			res := hdr + "\n" + outPart + "\n" + errPart
+			if len(res) <= share {
+				return res
+			}
+		}
+		return hdr + "\n" + trimPlainMultilineString(trimmedOut+"\n"+errBlock, bodyLimit)
+	}
+
+	if hasOut {
+		return hdr + "\n" + trimPlainMultilineString(trimmedOut, bodyLimit)
+	}
+	errBlock := "[stderr]"
+	if trimmedErr != "" {
+		errBlock = "[stderr]\n" + trimmedErr
+	}
+	return hdr + "\n" + trimPlainMultilineString(errBlock, bodyLimit)
+}
+
+func compactShellResultSliceForBudget(items []shellResultView, budget int) (string, int, bool, bool) {
+	n := len(items)
+	if n == 0 || budget < 48 {
+		return "", 0, false, false
+	}
+
+	const minUsefulBody = 64
+	fullTexts := make([]string, n)
+	hdrLens := make([]int, n)
+	totalFull := max(n-1, 0)
+	minNeededAll := max(n-1, 0)
+	for i, r := range items {
+		ft := renderShellResultItemFull(i, r)
+		hl := len(formatShellResultHeaderLine(i, r))
+		fullTexts[i] = ft
+		hdrLens[i] = hl
+		totalFull += len(ft)
+		itemMin := len(ft)
+		if len(ft) > hl {
+			itemMin = min(len(ft), hl+1+minUsefulBody)
+		}
+		minNeededAll += itemMin
+	}
+	if totalFull <= budget {
+		return strings.Join(fullTexts, "\n"), n, false, true
+	}
+
+	keepCount := n
+	if minNeededAll > budget && n > 1 {
+		markerReserve := len(fmt.Sprintf("\n... (+%d more items)", n))
+		availSelect := budget - markerReserve
+		if availSelect < 32 {
+			return "", 0, false, false
+		}
+		used := 0
+		keepCount = 0
+		for i := range n {
+			sep := 0
+			if keepCount > 0 {
+				sep = 1
+			}
+			itemMin := len(fullTexts[i])
+			if len(fullTexts[i]) > hdrLens[i] {
+				itemMin = min(len(fullTexts[i]), hdrLens[i]+1+minUsefulBody)
+			}
+			if keepCount > 0 && used+sep+itemMin > availSelect {
+				break
+			}
+			used += sep + itemMin
+			keepCount++
+		}
+		if keepCount == 0 {
+			return "", 0, false, false
+		}
+	}
+
+	omitted := n - keepCount
+	omittedMarker := ""
+	if omitted > 0 {
+		omittedMarker = fmt.Sprintf("\n... (+%d more items)", omitted)
+	}
+
+	avail := budget - len(omittedMarker) - max(keepCount-1, 0)
+	if avail < keepCount*16 {
+		return "", 0, false, false
+	}
+
+	order := make([]int, keepCount)
+	for i := range keepCount {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		if len(fullTexts[a]) != len(fullTexts[b]) {
+			return len(fullTexts[a]) - len(fullTexts[b])
+		}
+		return a - b
+	})
+
+	rendered := make([]string, keepCount)
+	rem := avail
+	left := keepCount
+	oversized := make([]int, 0, keepCount)
+	for _, idx := range order {
+		fairShare := rem / left
+		if len(fullTexts[idx]) <= fairShare {
+			rendered[idx] = fullTexts[idx]
+			rem -= len(fullTexts[idx])
+			left--
+			continue
+		}
+		oversized = append(oversized, idx)
+	}
+
+	itemTruncated := false
+	for j, idx := range oversized {
+		share := rem / (len(oversized) - j)
+		part := compactShellResultItemToBudget(idx, items[idx], share)
+		if len(part) < len(fullTexts[idx]) {
+			itemTruncated = true
+		}
+		rendered[idx] = part
+		rem -= len(part)
+	}
+
+	out := strings.Join(rendered, "\n") + omittedMarker
+	if len(out) > budget || !utf8.ValidString(out) {
+		return "", 0, false, false
+	}
+	return out, keepCount, itemTruncated, true
+}
+
+func validateJobSummary(j JobSummary) bool {
+	if j.ID < 0 || j.ElapsedMs < 0 || j.Bytes < 0 {
+		return false
+	}
+	if hasPlainTextNewline(j.Cmd) {
+		return false
+	}
+	if j.Running && j.Code != 0 {
+		return false
+	}
+	return true
+}
+
+func extractJobSummaryMap(m map[string]any) (JobSummary, bool) {
+	if m == nil || len(m) < 6 || len(m) > 7 {
+		return JobSummary{}, false
+	}
+	var v JobSummary
+	var hasID, hasCmd, hasRunning, hasCode, hasElapsed, hasBytes bool
+	for k, raw := range m {
+		switch k {
+		case "id":
+			n, ok := extractExactIntFromAny(raw)
+			if !ok || n < 0 {
+				return JobSummary{}, false
+			}
+			v.ID = n
+			hasID = true
+		case "cmd":
+			s, ok := raw.(string)
+			if !ok || hasPlainTextNewline(s) {
+				return JobSummary{}, false
+			}
+			v.Cmd = s
+			hasCmd = true
+		case "running":
+			b, ok := raw.(bool)
+			if !ok {
+				return JobSummary{}, false
+			}
+			v.Running = b
+			hasRunning = true
+		case "code":
+			n, ok := extractExactIntFromAny(raw)
+			if !ok {
+				return JobSummary{}, false
+			}
+			v.Code = n
+			hasCode = true
+		case "elapsedMs":
+			n, ok := extractExactIntFromAny(raw)
+			if !ok || n < 0 {
+				return JobSummary{}, false
+			}
+			v.ElapsedMs = int64(n)
+			hasElapsed = true
+		case "bytes":
+			n, ok := extractExactIntFromAny(raw)
+			if !ok || n < 0 {
+				return JobSummary{}, false
+			}
+			v.Bytes = n
+			hasBytes = true
+		case "tail":
+			s, ok := raw.(string)
+			if !ok {
+				return JobSummary{}, false
+			}
+			v.Tail = s
+		default:
+			return JobSummary{}, false
+		}
+	}
+	if !hasID || !hasCmd || !hasRunning || !hasCode || !hasElapsed || !hasBytes {
+		return JobSummary{}, false
+	}
+	if !validateJobSummary(v) {
+		return JobSummary{}, false
+	}
+	return v, true
+}
+
+func extractJobSummarySlice(v any) ([]JobSummary, bool) {
+	if v == nil {
+		return nil, false
+	}
+	switch s := v.(type) {
+	case []JobSummary:
+		if len(s) == 0 {
+			return nil, false
+		}
+		for i := range s {
+			if !validateJobSummary(s[i]) {
+				return nil, false
+			}
+		}
+		return s, true
+	case []*JobSummary:
+		if len(s) == 0 {
+			return nil, false
+		}
+		out := make([]JobSummary, len(s))
+		for i, j := range s {
+			if j == nil || !validateJobSummary(*j) {
+				return nil, false
+			}
+			out[i] = *j
+		}
+		return out, true
+	case []map[string]any:
+		if len(s) == 0 {
+			return nil, false
+		}
+		out := make([]JobSummary, len(s))
+		for i, m := range s {
+			item, ok := extractJobSummaryMap(m)
+			if !ok {
+				return nil, false
+			}
+			out[i] = item
+		}
+		return out, true
+	case []any:
+		if len(s) == 0 {
+			return nil, false
+		}
+		out := make([]JobSummary, len(s))
+		for i, elem := range s {
+			switch x := elem.(type) {
+			case JobSummary:
+				if !validateJobSummary(x) {
+					return nil, false
+				}
+				out[i] = x
+			case *JobSummary:
+				if x == nil || !validateJobSummary(*x) {
+					return nil, false
+				}
+				out[i] = *x
+			case map[string]any:
+				item, ok := extractJobSummaryMap(x)
+				if !ok {
+					return nil, false
+				}
+				out[i] = item
+			default:
+				return nil, false
+			}
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+func formatJobSummaryHeaderLine(j JobSummary) string {
+	var b strings.Builder
+	b.Grow(64 + len(j.Cmd))
+	b.WriteString("[#")
+	appendInt(&b, int64(j.ID))
+	if j.Running {
+		b.WriteString("] running elapsedMs=")
+	} else {
+		b.WriteString("] exit=")
+		appendInt(&b, int64(j.Code))
+		b.WriteString(" elapsedMs=")
+	}
+	appendInt(&b, j.ElapsedMs)
+	b.WriteString(" bytes=")
+	appendInt(&b, int64(j.Bytes))
+	b.WriteString(" cmd=")
+	b.WriteString(j.Cmd)
+	return b.String()
+}
+
+func renderJobSummaryItemFull(j JobSummary) string {
+	hdr := formatJobSummaryHeaderLine(j)
+	trimmedTail := strings.TrimRight(j.Tail, "\n")
+	if trimmedTail == "" {
+		return hdr
+	}
+	var b strings.Builder
+	b.Grow(len(hdr) + 1 + len(trimmedTail))
+	b.WriteString(hdr)
+	b.WriteByte('\n')
+	b.WriteString(trimmedTail)
+	return b.String()
+}
+
+func estimateJobSummarySliceBytes(items []JobSummary) int {
+	if len(items) == 0 {
+		return 0
+	}
+	total := len(items) - 1
+	for _, j := range items {
+		total += 48 + len(j.Cmd)
+		if j.Tail != "" {
+			total += 1 + len(j.Tail)
+		}
+	}
+	return total
+}
+
+func renderJobSummarySliceFull(items []JobSummary) string {
+	if len(items) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(estimateJobSummarySliceBytes(items))
+	for i, j := range items {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(renderJobSummaryItemFull(j))
+	}
+	return b.String()
+}
+
+func compactJobSummarySliceForBudget(items []JobSummary, budget int) (string, int, bool, bool) {
+	n := len(items)
+	if n == 0 || budget < 48 {
+		return "", 0, false, false
+	}
+
+	const minUsefulBody = 64
+	fullTexts := make([]string, n)
+	hdrs := make([]string, n)
+	totalFull := max(n-1, 0)
+	minNeededAll := max(n-1, 0)
+	for i, j := range items {
+		hdr := formatJobSummaryHeaderLine(j)
+		ft := renderJobSummaryItemFull(j)
+		hdrs[i] = hdr
+		fullTexts[i] = ft
+		totalFull += len(ft)
+		itemMin := len(ft)
+		if len(ft) > len(hdr) {
+			itemMin = min(len(ft), len(hdr)+1+minUsefulBody)
+		}
+		minNeededAll += itemMin
+	}
+	if totalFull <= budget {
+		return strings.Join(fullTexts, "\n"), n, false, true
+	}
+
+	keepCount := n
+	if minNeededAll > budget && n > 1 {
+		markerReserve := len(fmt.Sprintf("\n... (+%d more items)", n))
+		availSelect := budget - markerReserve
+		if availSelect < 32 {
+			return "", 0, false, false
+		}
+		used := 0
+		keepCount = 0
+		for i := range n {
+			sep := 0
+			if keepCount > 0 {
+				sep = 1
+			}
+			itemMin := len(fullTexts[i])
+			if len(fullTexts[i]) > len(hdrs[i]) {
+				itemMin = min(len(fullTexts[i]), len(hdrs[i])+1+minUsefulBody)
+			}
+			if keepCount > 0 && used+sep+itemMin > availSelect {
+				break
+			}
+			used += sep + itemMin
+			keepCount++
+		}
+		if keepCount == 0 {
+			return "", 0, false, false
+		}
+	}
+
+	omitted := n - keepCount
+	omittedMarker := ""
+	if omitted > 0 {
+		omittedMarker = fmt.Sprintf("\n... (+%d more items)", omitted)
+	}
+
+	avail := budget - len(omittedMarker) - max(keepCount-1, 0)
+	if avail < keepCount*16 {
+		return "", 0, false, false
+	}
+
+	order := make([]int, keepCount)
+	for i := range keepCount {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		if len(fullTexts[a]) != len(fullTexts[b]) {
+			return len(fullTexts[a]) - len(fullTexts[b])
+		}
+		return a - b
+	})
+
+	rendered := make([]string, keepCount)
+	rem := avail
+	left := keepCount
+	oversized := make([]int, 0, keepCount)
+	for _, idx := range order {
+		fairShare := rem / left
+		if len(fullTexts[idx]) <= fairShare {
+			rendered[idx] = fullTexts[idx]
+			rem -= len(fullTexts[idx])
+			left--
+			continue
+		}
+		oversized = append(oversized, idx)
+	}
+
+	itemTruncated := false
+	for j, idx := range oversized {
+		share := rem / (len(oversized) - j)
+		hdr := hdrs[idx]
+		var part string
+		if len(fullTexts[idx]) > len(hdr) && share > len(hdr)+1 {
+			part = hdr + "\n" + trimPlainMultilineString(items[idx].Tail, share-len(hdr)-1)
+		} else {
+			part = trimUTF8Prefix(hdr, max(share, 0))
+		}
+		if len(part) < len(fullTexts[idx]) {
+			itemTruncated = true
+		}
+		rendered[idx] = part
+		rem -= len(part)
+	}
+
+	out := strings.Join(rendered, "\n") + omittedMarker
+	if len(out) > budget || !utf8.ValidString(out) {
+		return "", 0, false, false
+	}
+	return out, keepCount, itemTruncated, true
 }

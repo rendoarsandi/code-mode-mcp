@@ -4674,3 +4674,455 @@ func TestExecFormatCheckAndCheckAllEndToEndJSCompatAndTokenSavings(t *testing.T)
 	}
 }
 
+func TestExecFormatShellParallelPlainTextRendering(t *testing.T) {
+	items := []any{
+		map[string]any{
+			"ok":         true,
+			"code":       0,
+			"stdout":     "line 1: \"alpha\"\nline 2: \"beta\"\n",
+			"stderr":     "",
+			"timedOut":   false,
+			"durationMs": int64(12),
+		},
+		map[string]any{
+			"ok":         false,
+			"code":       1,
+			"stdout":     "partial output\n",
+			"stderr":     "err: failed to open \"config.json\"\n",
+			"timedOut":   false,
+			"durationMs": int64(25),
+		},
+		map[string]any{
+			"ok":         false,
+			"code":       -1,
+			"stdout":     "",
+			"stderr":     "",
+			"timedOut":   true,
+			"durationMs": int64(5000),
+		},
+	}
+
+	got := renderInlineResult(items)
+	gotSpans, spans := renderInlineResultWithSpans(items, defaultMaxOutByte)
+	if got != gotSpans || spans != nil {
+		t.Fatalf("renderInlineResult and renderInlineResultWithSpans diverged or returned spans=%v", spans)
+	}
+
+	want := strings.Join([]string{
+		"[1] PASS code=0 durationMs=12",
+		`line 1: "alpha"`,
+		`line 2: "beta"`,
+		"[2] FAIL code=1 durationMs=25",
+		"partial output",
+		"[stderr]",
+		`err: failed to open "config.json"`,
+		"[3] FAIL code=-1 timedOut=true durationMs=5000",
+	}, "\n")
+	if got != want {
+		t.Fatalf("unexpected sh.parallel rendering:\ngot:\n%s\n\nwant:\n%s", got, want)
+	}
+	if strings.Contains(got, "timedOut=false") {
+		t.Fatalf("expected default timedOut=false to be omitted:\n%s", got)
+	}
+
+	// Empty sh.parallel([]) must still render as JSON [].
+	if gotEmpty := renderInlineResult([]any{}); gotEmpty != "[]" {
+		t.Fatalf("empty []any rendered as %q, want %q", gotEmpty, "[]")
+	}
+	if gotEmptyMap := renderInlineResult([]map[string]any{}); gotEmptyMap != "[]" {
+		t.Fatalf("empty []map[string]any rendered as %q, want %q", gotEmptyMap, "[]")
+	}
+}
+
+func TestExecFormatJobsPlainTextRendering(t *testing.T) {
+	j1 := JobSummary{
+		ID:        1,
+		Cmd:       "go test ./...",
+		Running:   true,
+		Code:      0,
+		ElapsedMs: 120,
+		Bytes:     4096,
+		Tail:      "=== RUN TestAlpha\n--- PASS: TestAlpha (0.01s)\n",
+	}
+	j2 := JobSummary{
+		ID:        2,
+		Cmd:       "echo done",
+		Running:   false,
+		Code:      0,
+		ElapsedMs: 15,
+		Bytes:     5,
+		Tail:      "",
+	}
+	j3 := JobSummary{
+		ID:        3,
+		Cmd:       "go build ./bad",
+		Running:   false,
+		Code:      1,
+		ElapsedMs: 88,
+		Bytes:     256,
+		Tail:      "bad.go:10: undefined: foo\n",
+	}
+
+	want := strings.Join([]string{
+		"[#1] running elapsedMs=120 bytes=4096 cmd=go test ./...",
+		"=== RUN TestAlpha",
+		"--- PASS: TestAlpha (0.01s)",
+		"[#2] exit=0 elapsedMs=15 bytes=5 cmd=echo done",
+		"[#3] exit=1 elapsedMs=88 bytes=256 cmd=go build ./bad",
+		"bad.go:10: undefined: foo",
+	}, "\n")
+
+	variants := []struct {
+		name string
+		val  any
+	}{
+		{name: "typed_slice", val: []JobSummary{j1, j2, j3}},
+		{name: "ptr_slice", val: []*JobSummary{&j1, &j2, &j3}},
+		{name: "map_slice", val: []map[string]any{j1.ToJSON(), j2.ToJSON(), j3.ToJSON()}},
+		{name: "any_mixed", val: []any{j1, &j2, j3.ToJSON()}},
+	}
+	for _, tc := range variants {
+		t.Run(tc.name, func(t *testing.T) {
+			got := renderInlineResult(tc.val)
+			gotSpans, spans := renderInlineResultWithSpans(tc.val, defaultMaxOutByte)
+			if got != gotSpans || spans != nil {
+				t.Fatalf("renderInlineResult and renderInlineResultWithSpans diverged or returned spans=%v", spans)
+			}
+			if got != want {
+				t.Fatalf("unexpected sh.jobs rendering:\ngot:\n%s\n\nwant:\n%s", got, want)
+			}
+		})
+	}
+
+	// Empty sh.jobs() must still render as JSON [].
+	if gotEmpty := renderInlineResult([]JobSummary{}); gotEmpty != "[]" {
+		t.Fatalf("empty []JobSummary rendered as %q, want %q", gotEmpty, "[]")
+	}
+}
+
+func TestExecFormatShellAndJobsNestedMapPromotion(t *testing.T) {
+	nested := map[string]any{
+		"step": "verify",
+		"parallel": []any{
+			map[string]any{
+				"ok":         true,
+				"code":       0,
+				"stdout":     "vet ok\n",
+				"stderr":     "",
+				"timedOut":   false,
+				"durationMs": 10,
+			},
+		},
+		"jobs": []JobSummary{
+			{
+				ID:        7,
+				Cmd:       "tail -f app.log",
+				Running:   true,
+				Code:      0,
+				ElapsedMs: 500,
+				Bytes:     128,
+				Tail:      "ready on :8080\n",
+			},
+		},
+	}
+
+	got := renderInlineResult(nested)
+	for _, want := range []string{
+		"=== jobs ===\n[#7] running elapsedMs=500 bytes=128 cmd=tail -f app.log\nready on :8080",
+		"=== parallel ===\n[1] PASS code=0 durationMs=10\nvet ok",
+		`step: "verify"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q in nested map output:\n%s", want, got)
+		}
+	}
+
+	// Map with only empty slices should not promote.
+	emptyNested := map[string]any{
+		"parallel": []any{},
+		"jobs":     []JobSummary{},
+	}
+	if gotEmpty := renderInlineResult(emptyNested); gotEmpty != `{"jobs":[],"parallel":[]}` {
+		t.Fatalf("expected empty nested slices to remain JSON, got %q", gotEmpty)
+	}
+}
+
+func TestExecFormatShellAndJobsLosslessJSONFallback(t *testing.T) {
+	validShell := func() map[string]any {
+		return map[string]any{
+			"ok":         true,
+			"code":       0,
+			"stdout":     "ok\n",
+			"stderr":     "",
+			"timedOut":   false,
+			"durationMs": 5,
+		}
+	}
+	withShell := func(mutate func(m map[string]any)) []any {
+		m := validShell()
+		mutate(m)
+		return []any{m}
+	}
+
+	validJob := func() map[string]any {
+		return map[string]any{
+			"id":        1,
+			"cmd":       "echo hi",
+			"running":   false,
+			"code":      0,
+			"elapsedMs": 10,
+			"bytes":     3,
+			"tail":      "hi\n",
+		}
+	}
+	withJob := func(mutate func(m map[string]any)) []any {
+		m := validJob()
+		mutate(m)
+		return []any{m}
+	}
+
+	cases := []struct {
+		name string
+		val  any
+	}{
+		{name: "shell_extra_key", val: withShell(func(m map[string]any) { m["extra"] = 1 })},
+		{name: "shell_missing_stderr", val: withShell(func(m map[string]any) { delete(m, "stderr") })},
+		{name: "shell_wrong_ok_type", val: withShell(func(m map[string]any) { m["ok"] = "true" })},
+		{name: "shell_inconsistent_ok_code", val: withShell(func(m map[string]any) { m["code"] = 1 })},
+		{name: "shell_inconsistent_ok_timeout", val: withShell(func(m map[string]any) { m["timedOut"] = true })},
+		{name: "shell_negative_duration", val: withShell(func(m map[string]any) { m["durationMs"] = -1 })},
+		{name: "shell_non_int_code", val: withShell(func(m map[string]any) { m["code"] = 0.5 })},
+		{name: "job_extra_key", val: withJob(func(m map[string]any) { m["extra"] = "x" })},
+		{name: "job_missing_cmd", val: withJob(func(m map[string]any) { delete(m, "cmd") })},
+		{name: "job_cmd_newline", val: withJob(func(m map[string]any) { m["cmd"] = "echo a\necho b" })},
+		{name: "job_cmd_cr", val: withJob(func(m map[string]any) { m["cmd"] = "echo a\recho b" })},
+		{name: "job_struct_cmd_newline", val: []JobSummary{{ID: 1, Cmd: "a\nb", Running: false, Code: 0, ElapsedMs: 1, Bytes: 1}}},
+		{name: "job_struct_cmd_cr", val: []JobSummary{{ID: 1, Cmd: "a\rb", Running: false, Code: 0, ElapsedMs: 1, Bytes: 1}}},
+		{name: "job_running_nonzero_code", val: withJob(func(m map[string]any) { m["running"] = true; m["code"] = 1 })},
+		{name: "job_negative_elapsed", val: withJob(func(m map[string]any) { m["elapsedMs"] = -5 })},
+		{name: "job_negative_bytes", val: withJob(func(m map[string]any) { m["bytes"] = -1 })},
+		{name: "job_wrong_tail_type", val: withJob(func(m map[string]any) { m["tail"] = 123 })},
+		{name: "job_nil_ptr", val: []*JobSummary{nil}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := renderInlineResult(tc.val)
+			want := marshalCompactNoEscape(tc.val)
+			if got != want {
+				t.Fatalf("expected lossless JSON fallback:\ngot:  %s\nwant: %s", got, want)
+			}
+		})
+	}
+}
+
+func TestExecFormatShellAndJobsBudgetCompactionAndCaching(t *testing.T) {
+	t.Run("shell_parallel_compacted_with_stderr_preserved", func(t *testing.T) {
+		var bigOut strings.Builder
+		for i := range 40 {
+			fmt.Fprintf(&bigOut, "stdout-line-%02d: payload-data-for-parallel-command\n", i)
+		}
+		items := []any{
+			map[string]any{
+				"ok":         true,
+				"code":       0,
+				"stdout":     "quick-ok\n",
+				"stderr":     "",
+				"timedOut":   false,
+				"durationMs": 4,
+			},
+			map[string]any{
+				"ok":         false,
+				"code":       1,
+				"stdout":     bigOut.String(),
+				"stderr":     "fatal: assertion failed\n",
+				"timedOut":   false,
+				"durationMs": 30,
+			},
+		}
+		res := ExecResult{Result: items, maxOut: 520}
+		cacheTruncatedInlineResult(&res, "sess-sh", "/tmp/ws")
+		if res.resultOutputId == "" {
+			t.Fatal("expected oversized sh.parallel result to be cached with resultOutputId")
+		}
+		formatted := formatExecResult(res)
+		if len(formatted) > 520 {
+			t.Fatalf("formatted length %d exceeded maxOut 520:\n%s", len(formatted), formatted)
+		}
+		for _, want := range []string{
+			"[1] PASS code=0 durationMs=4\nquick-ok",
+			"[2] FAIL code=1 durationMs=30",
+			"[stderr]\nfatal: assertion failed",
+			"2 items, truncated)",
+			res.resultOutputId,
+		} {
+			if !strings.Contains(formatted, want) {
+				t.Fatalf("expected %q in compacted sh.parallel output:\n%s", want, formatted)
+			}
+		}
+	})
+
+	t.Run("jobs_compacted_with_slice_footer_and_outputId", func(t *testing.T) {
+		var bigTail strings.Builder
+		for i := range 40 {
+			fmt.Fprintf(&bigTail, "job-log-%02d: streaming-output-from-background-task\n", i)
+		}
+		jobs := []JobSummary{
+			{ID: 1, Cmd: "echo short", Running: false, Code: 0, ElapsedMs: 5, Bytes: 6, Tail: "short\n"},
+			{ID: 2, Cmd: "go test ./...", Running: true, Code: 0, ElapsedMs: 900, Bytes: 4096, Tail: bigTail.String()},
+		}
+		res := ExecResult{Result: jobs, maxOut: 480}
+		cacheTruncatedInlineResult(&res, "sess-jobs", "/tmp/ws")
+		if res.resultOutputId == "" {
+			t.Fatal("expected oversized sh.jobs result to be cached with resultOutputId")
+		}
+		formatted := formatExecResult(res)
+		if len(formatted) > 480 {
+			t.Fatalf("formatted length %d exceeded maxOut 480:\n%s", len(formatted), formatted)
+		}
+		for _, want := range []string{
+			"[#1] exit=0 elapsedMs=5 bytes=6 cmd=echo short\nshort",
+			"[#2] running elapsedMs=900 bytes=4096 cmd=go test ./...",
+			"2 items, truncated)",
+			res.resultOutputId,
+		} {
+			if !strings.Contains(formatted, want) {
+				t.Fatalf("expected %q in compacted sh.jobs output:\n%s", want, formatted)
+			}
+		}
+	})
+
+	t.Run("nested_map_compacted_preserves_all_keys", func(t *testing.T) {
+		var bigOut strings.Builder
+		for i := range 30 {
+			fmt.Fprintf(&bigOut, "nested-line-%02d: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n", i)
+		}
+		nested := map[string]any{
+			"meta": "ok",
+			"parallel": []any{
+				map[string]any{
+					"ok":         true,
+					"code":       0,
+					"stdout":     bigOut.String(),
+					"stderr":     "",
+					"timedOut":   false,
+					"durationMs": 11,
+				},
+			},
+			"jobs": []JobSummary{
+				{ID: 4, Cmd: "worker", Running: true, Code: 0, ElapsedMs: 250, Bytes: 2048, Tail: bigOut.String()},
+			},
+		}
+		res := ExecResult{Result: nested, maxOut: 620}
+		cacheTruncatedInlineResult(&res, "sess-nested", "/tmp/ws")
+		formatted := formatExecResult(res)
+		if len(formatted) > 620 {
+			t.Fatalf("formatted length %d exceeded maxOut 620:\n%s", len(formatted), formatted)
+		}
+		for _, want := range []string{"=== jobs ===", "=== parallel ===", `meta: "ok"`, "all 3 keys preserved"} {
+			if !strings.Contains(formatted, want) {
+				t.Fatalf("expected %q in compacted nested output:\n%s", want, formatted)
+			}
+		}
+	})
+}
+
+func TestExecFormatShellParallelAndJobsEndToEnd(t *testing.T) {
+	dir := t.TempDir()
+	allowShell := true
+
+	// 1. sh.parallel with 4 commands: verify plain-text rendering and token reduction vs JSON.
+	parRes := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		AllowShell: &allowShell,
+		Code: `sh.parallel([
+			"printf 'pkg/a: \"ok\"\\nline 2\\n'",
+			"printf 'pkg/b: \"ok\"\\nline 2\\n'",
+			"printf 'pkg/c: \"partial\"\\n'; printf 'err: \"boom\"\\n' >&2; exit 1",
+			"printf 'pkg/d: \"ok\"\\n'"
+		])`,
+	})
+	if parRes.Error != "" {
+		t.Fatalf("sh.parallel failed: %s", parRes.Error)
+	}
+	plainPar := renderInlineResult(parRes.Result)
+	jsonPar := marshalCompactNoEscape(parRes.Result)
+	plainParTok := bench.EstimateTokens(plainPar)
+	jsonParTok := bench.EstimateTokens(jsonPar)
+	parSavings := float64(jsonParTok-plainParTok) / float64(jsonParTok)
+	t.Logf("sh.parallel 4-cmd fixture: plain=%dB (%d tok) vs json=%dB (%d tok), savings=%.1f%%",
+		len(plainPar), plainParTok, len(jsonPar), jsonParTok, parSavings*100)
+	if parSavings < 0.20 {
+		t.Fatalf("expected >= 20%% token savings on sh.parallel, got %.1f%%\nplain:\n%s\njson:\n%s",
+			parSavings*100, plainPar, jsonPar)
+	}
+	for _, want := range []string{
+		"[1] PASS code=0",
+		`pkg/a: "ok"`,
+		"[3] FAIL code=1",
+		"[stderr]\n" + `err: "boom"`,
+	} {
+		if !strings.Contains(plainPar, want) {
+			t.Fatalf("expected %q in sh.parallel output:\n%s", want, plainPar)
+		}
+	}
+
+	// 2. Empty sh.parallel([]) renders as [].
+	emptyPar := runCodeExec(ExecRequest{Cwd: dir, AllowShell: &allowShell, Code: `sh.parallel([])`})
+	if emptyPar.Error != "" {
+		t.Fatalf("empty sh.parallel failed: %s", emptyPar.Error)
+	}
+	if got := renderInlineResult(emptyPar.Result); got != "[]" {
+		t.Fatalf("empty sh.parallel([]) rendered as %q, want %q", got, "[]")
+	}
+
+	// 3. sh.jobs() unmutated ([]JobSummary) and JS-filtered ([]any) both render as compact plain text.
+	sessID := "fmt-jobs-e2e"
+	spawnRes := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		SessionId:  sessID,
+		AllowShell: &allowShell,
+		Code: `
+			const j1 = sh.spawn("printf 'alpha \"1\"\\nalpha \"2\"\\n'");
+			const j2 = sh.spawn("printf 'beta \"1\"\\n'; exit 2");
+			sh.wait(j1.jobId, 2000);
+			sh.wait(j2.jobId, 2000);
+			sh.jobs();
+		`,
+	})
+	if spawnRes.Error != "" {
+		t.Fatalf("sh.jobs() script failed: %s", spawnRes.Error)
+	}
+	if _, ok := spawnRes.Result.([]JobSummary); !ok {
+		t.Fatalf("expected unmutated sh.jobs() to unwrap to []JobSummary, got %T", spawnRes.Result)
+	}
+	plainJobs := renderInlineResult(spawnRes.Result)
+	jsonJobs := marshalCompactNoEscape(spawnRes.Result)
+	plainJobsTok := bench.EstimateTokens(plainJobs)
+	jsonJobsTok := bench.EstimateTokens(jsonJobs)
+	jobsSavings := float64(jsonJobsTok-plainJobsTok) / float64(jsonJobsTok)
+	t.Logf("sh.jobs 2-job fixture: plain=%dB (%d tok) vs json=%dB (%d tok), savings=%.1f%%",
+		len(plainJobs), plainJobsTok, len(jsonJobs), jsonJobsTok, jobsSavings*100)
+	if jobsSavings < 0.15 {
+		t.Fatalf("expected >= 15%% token savings on sh.jobs, got %.1f%%\nplain:\n%s\njson:\n%s",
+			jobsSavings*100, plainJobs, jsonJobs)
+	}
+	if !strings.Contains(plainJobs, "exit=0") || !strings.Contains(plainJobs, "exit=2") || !strings.Contains(plainJobs, `alpha "1"`) {
+		t.Fatalf("unexpected sh.jobs plain-text output:\n%s", plainJobs)
+	}
+
+	filteredRes := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		SessionId:  sessID,
+		AllowShell: &allowShell,
+		Code:       `sh.jobs().filter(j => j.code === 2)`,
+	})
+	if filteredRes.Error != "" {
+		t.Fatalf("filtered sh.jobs() failed: %s", filteredRes.Error)
+	}
+	plainFiltered := renderInlineResult(filteredRes.Result)
+	if !strings.Contains(plainFiltered, "exit=2") || strings.Contains(plainFiltered, "exit=0") {
+		t.Fatalf("unexpected filtered sh.jobs() output:\n%s", plainFiltered)
+	}
+}
+
