@@ -220,8 +220,19 @@ func TestBackgroundJobsAndAutoDetach(t *testing.T) {
 		t.Fatalf("detach error: %s", rDetach.Error)
 	}
 	m2 := rDetach.Result.(map[string]any)
-	if m2["detached"] != true || m2["running"] != true {
-		t.Fatalf("expected detached job, got: %+v", m2)
+	if m2["detached"] != true || m2["running"] != true || m2["ok"] != false {
+		t.Fatalf("expected detached job with ok=false, got: %+v", m2)
+	}
+	if _, hasDur := m2["durationMs"]; !hasDur {
+		t.Fatalf("expected durationMs on detached sh.run result, got: %+v", m2)
+	}
+	if m2["durationMs"] != m2["elapsedMs"] {
+		t.Fatalf("expected durationMs == elapsedMs on detached sh.run result, got: %+v", m2)
+	}
+	for _, forbidden := range []string{"output", "out", "text", "lines", "json"} {
+		if _, leaked := m2[forbidden]; leaked {
+			t.Fatalf("detached sh.run result leaked key %q on export: %+v", forbidden, m2)
+		}
 	}
 	jobID, ok := m2["jobId"].(int)
 	if !ok {
