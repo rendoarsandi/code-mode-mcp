@@ -1630,6 +1630,17 @@ func newJobSummarySlab() lazyViewSlabMaker[JobSummary] {
 	return &lazyViewSlab[JobSummary, lazyJobSummary, *lazyJobSummary]{initView: initJobSummaryView}
 }
 
+func initSymbolInfoView(dst *lazySymbolInfo, vm *goja.Runtime, item symbolInfo, intern *jsStringInterner) bool {
+	dst.vm = vm
+	dst.intern = intern
+	dst.item = item
+	return true
+}
+
+func newSymbolInfoSlab() lazyViewSlabMaker[symbolInfo] {
+	return &lazyViewSlab[symbolInfo, lazySymbolInfo, *lazySymbolInfo]{initView: initSymbolInfoView}
+}
+
 func jsGrepHitVal(vm *goja.Runtime, item grepHit) goja.Value {
 	return vm.NewDynamicObject(&lazyGrepHit{vm: vm, item: item})
 }
@@ -1880,4 +1891,131 @@ func (v *lazyJobSummary) unwrapExported(depth int, seen map[exportVisitKey]struc
 
 func jsJobSummaryVal(vm *goja.Runtime, item JobSummary) goja.Value {
 	return vm.NewDynamicObject(&lazyJobSummary{vm: vm, item: item})
+}
+
+// --- lazySymbolInfo ---
+
+var symbolInfoBaseKeys = []string{"name", "kind", "line", "endLine"}
+
+type lazySymbolInfo struct {
+	vm     *goja.Runtime
+	intern *jsStringInterner
+	item   symbolInfo
+	mut    *lazyStructMut
+}
+
+func (v *lazySymbolInfo) exportVisitPtr() uintptr { return uintptr(unsafe.Pointer(v)) }
+func (v *lazySymbolInfo) isDirty() bool           { return v.mut != nil }
+
+func (v *lazySymbolInfo) hasBase(key string) bool {
+	switch key {
+	case "name", "kind", "line", "endLine":
+		return true
+	case "receiver":
+		return v.item.Receiver != ""
+	case "signature":
+		return v.item.Signature != ""
+	}
+	return false
+}
+
+func (v *lazySymbolInfo) Get(key string) goja.Value {
+	if v.mut.isDeleted(key) {
+		return nil
+	}
+	if ev, ok := v.mut.getExtra(key); ok {
+		return ev
+	}
+	switch key {
+	case "name":
+		return jsInternStringVal(v.vm, v.intern, v.item.Name)
+	case "kind":
+		return jsInternStringVal(v.vm, v.intern, v.item.Kind)
+	case "receiver":
+		if v.item.Receiver != "" {
+			return jsInternStringVal(v.vm, v.intern, v.item.Receiver)
+		}
+	case "signature":
+		if v.item.Signature != "" {
+			return jsStringVal(v.vm, v.item.Signature)
+		}
+	case "line":
+		return jsIntVal(v.vm, v.item.Line)
+	case "endLine":
+		return jsIntVal(v.vm, v.item.EndLine)
+	}
+	return nil
+}
+
+func (v *lazySymbolInfo) Set(key string, val goja.Value) bool {
+	return setLazyStructProp(&v.mut, key, val)
+}
+
+func (v *lazySymbolInfo) Has(key string) bool {
+	if v.mut.isDeleted(key) {
+		return false
+	}
+	return v.hasBase(key) || v.mut.hasExtra(key)
+}
+
+func (v *lazySymbolInfo) Delete(key string) bool {
+	return deleteLazyStructProp(&v.mut, key)
+}
+
+func (v *lazySymbolInfo) Keys() []string {
+	if v.mut == nil && v.item.Receiver == "" && v.item.Signature == "" {
+		return symbolInfoBaseKeys
+	}
+	extraLen := 0
+	if v.mut != nil {
+		extraLen = len(v.mut.extra)
+	}
+	keys := make([]string, 0, 6+extraLen)
+	add := func(k string) {
+		if !v.mut.isDeleted(k) {
+			keys = append(keys, k)
+		}
+	}
+	add("name")
+	add("kind")
+	if v.item.Receiver != "" {
+		add("receiver")
+	}
+	if v.item.Signature != "" {
+		add("signature")
+	}
+	add("line")
+	add("endLine")
+	return appendExtraKeys(keys, v.mut, v.hasBase)
+}
+
+func (v *lazySymbolInfo) unwrapExported(depth int, seen map[exportVisitKey]struct{}) any {
+	if v.mut == nil {
+		return v.item
+	}
+	out := make(map[string]any, 6+len(v.mut.extra))
+	if !v.mut.isDeleted("name") {
+		out["name"] = v.item.Name
+	}
+	if !v.mut.isDeleted("kind") {
+		out["kind"] = v.item.Kind
+	}
+	if v.item.Receiver != "" && !v.mut.isDeleted("receiver") {
+		out["receiver"] = v.item.Receiver
+	}
+	if v.item.Signature != "" && !v.mut.isDeleted("signature") {
+		out["signature"] = v.item.Signature
+	}
+	if !v.mut.isDeleted("line") {
+		out["line"] = v.item.Line
+	}
+	if !v.mut.isDeleted("endLine") {
+		out["endLine"] = v.item.EndLine
+	}
+	mergeExtraExported(out, v.mut, depth, seen)
+	return out
+}
+
+func jsSymbolInfoVal(vm *goja.Runtime, item symbolInfo) goja.Value {
+	return vm.NewDynamicObject(&lazySymbolInfo{vm: vm, item: item})
 }

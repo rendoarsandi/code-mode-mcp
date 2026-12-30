@@ -221,6 +221,17 @@ func (s *sandbox) readFileBytes(abs string) ([]byte, error) {
 	return s.readDiskFileBounded(abs)
 }
 
+// readFileBytesInto returns staged bytes untouched when abs is staged (leaving
+// dst as the scratch buffer to return to sync.Pool), or reads from disk into
+// dst via readDiskFileRawBoundedInto otherwise.
+func (s *sandbox) readFileBytesInto(abs string, dst []byte) (data []byte, scratch []byte, err error) {
+	if staged, ok := s.staged[abs]; ok {
+		return staged, dst, nil
+	}
+	buf, err := s.readDiskFileRawBoundedInto(abs, dst, 0)
+	return buf, buf, err
+}
+
 func (s *sandbox) remainingReadQuota() int64 {
 	return s.ledger.remainingReadBytes()
 }

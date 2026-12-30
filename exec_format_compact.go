@@ -2802,11 +2802,43 @@ func extractSearchSlice(v any) (searchSlice, bool) {
 	return ss, true
 }
 
+func symbolInfoToSearchItem(s symbolInfo) searchSymbolItem {
+	return searchSymbolItem{
+		Name:      s.Name,
+		Kind:      s.Kind,
+		Receiver:  s.Receiver,
+		Signature: s.Signature,
+		Line:      s.Line,
+		EndLine:   s.EndLine,
+	}
+}
+
 func extractSearchSliceUnchecked(v any) (searchSlice, bool) {
 	if v == nil {
 		return searchSlice{}, false
 	}
 	switch s := v.(type) {
+	case []symbolInfo:
+		if len(s) == 0 {
+			return searchSlice{}, false
+		}
+		out := make([]searchSymbolItem, len(s))
+		for i := range s {
+			out[i] = symbolInfoToSearchItem(s[i])
+		}
+		return searchSlice{kind: searchSliceSymbols, symbols: out}, true
+	case []*symbolInfo:
+		if len(s) == 0 {
+			return searchSlice{}, false
+		}
+		out := make([]searchSymbolItem, len(s))
+		for i, sym := range s {
+			if sym == nil {
+				return searchSlice{}, false
+			}
+			out[i] = symbolInfoToSearchItem(*sym)
+		}
+		return searchSlice{kind: searchSliceSymbols, symbols: out}, true
 	case []grepHit:
 		if len(s) == 0 {
 			return searchSlice{}, false
@@ -2950,6 +2982,28 @@ func extractSearchSliceUnchecked(v any) (searchSlice, bool) {
 			return searchSlice{}, false
 		}
 		switch first := s[0].(type) {
+		case symbolInfo, *symbolInfo:
+			out := make([]searchSymbolItem, len(s))
+			for i, elem := range s {
+				switch sym := elem.(type) {
+				case symbolInfo:
+					out[i] = symbolInfoToSearchItem(sym)
+				case *symbolInfo:
+					if sym == nil {
+						return searchSlice{}, false
+					}
+					out[i] = symbolInfoToSearchItem(*sym)
+				case map[string]any:
+					item, ok := extractSymbolMapItem(sym)
+					if !ok {
+						return searchSlice{}, false
+					}
+					out[i] = item
+				default:
+					return searchSlice{}, false
+				}
+			}
+			return searchSlice{kind: searchSliceSymbols, symbols: out}, true
 		case grepHit, *grepHit:
 			out := make([]grepHit, len(s))
 			for i, elem := range s {
@@ -3114,15 +3168,23 @@ func extractSearchSliceUnchecked(v any) (searchSlice, bool) {
 				out := make([]searchSymbolItem, len(s))
 				out[0] = firstItem
 				for i := 1; i < len(s); i++ {
-					m, ok := s[i].(map[string]any)
-					if !ok {
+					switch sym := s[i].(type) {
+					case map[string]any:
+						item, ok := extractSymbolMapItem(sym)
+						if !ok {
+							return searchSlice{}, false
+						}
+						out[i] = item
+					case symbolInfo:
+						out[i] = symbolInfoToSearchItem(sym)
+					case *symbolInfo:
+						if sym == nil {
+							return searchSlice{}, false
+						}
+						out[i] = symbolInfoToSearchItem(*sym)
+					default:
 						return searchSlice{}, false
 					}
-					item, ok := extractSymbolMapItem(m)
-					if !ok {
-						return searchSlice{}, false
-					}
-					out[i] = item
 				}
 				return searchSlice{kind: searchSliceSymbols, symbols: out}, true
 			case searchSliceGrep:
