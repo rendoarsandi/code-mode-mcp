@@ -21,39 +21,6 @@ type readFnResult struct {
 	Suggestions []string `json:"suggestions,omitempty"`
 }
 
-func (r readFnResult) ToJSON() map[string]any {
-	m := map[string]any{
-		"found":  r.Found,
-		"file":   r.File,
-		"symbol": r.Symbol,
-	}
-	if r.Receiver != "" {
-		m["receiver"] = r.Receiver
-	}
-	if r.Signature != "" {
-		m["signature"] = r.Signature
-	}
-	if r.StartLine != 0 {
-		m["startLine"] = r.StartLine
-	}
-	if r.EndLine != 0 {
-		m["endLine"] = r.EndLine
-	}
-	if r.Truncated {
-		m["truncated"] = true
-	}
-	if r.Text != "" {
-		m["text"] = r.Text
-	}
-	if len(r.Matches) > 0 {
-		m["matches"] = r.Matches
-	}
-	if len(r.Suggestions) > 0 {
-		m["suggestions"] = r.Suggestions
-	}
-	return m
-}
-
 func levenshtein(a, b string) int {
 	ra, rb := []rune(a), []rune(b)
 	if len(ra) == 0 {
@@ -386,14 +353,6 @@ func (c *symbolCursor) atExactMetaLineCountWithIdx(rel string, lineCount, lineNu
 		}, bestIdx
 	}
 	return buildFunctionAtMetaResult(rel, lineCount, c.syms, -1, lineNum, 0), -1
-}
-
-// atExactMetaLineCount returns the exact enclosing symbol bounds (Line..EndLine)
-// without ±2 context padding or maxLines clamping, so callers like fs.callers
-// always enclose every hitLine inside [StartLine, EndLine].
-func (c *symbolCursor) atExactMetaLineCount(rel string, lineCount, lineNum int) readFnResult {
-	res, _ := c.atExactMetaLineCountWithIdx(rel, lineCount, lineNum)
-	return res
 }
 
 func buildFunctionAtMetaResult(rel string, lineCount int, syms []symbolInfo, bestIdx, lineNum, maxLines int) readFnResult {

@@ -207,9 +207,25 @@ func (r *Root) validateDirTargetLocked(targetAbs string) (string, error) {
 	if relPath != "." {
 		parentRel, _ := splitRelParentLeaf(relPath)
 		if parentRel != "" {
-			dirSegs := strings.Split(parentRel, string(filepath.Separator))
-			if _, err := walkParentDirs(r.path, cleanTarget, dirSegs, false, "open dir"); err != nil {
-				return "", err
+			cur := r.path
+			for _, seg := range strings.Split(parentRel, string(filepath.Separator)) {
+				cur = filepath.Join(cur, seg)
+				fi, err := os.Lstat(cur)
+				if err != nil {
+					return "", err
+				}
+				if fi.Mode()&os.ModeSymlink != 0 {
+					return "", &dirOpenError{
+						path: cleanTarget,
+						kind: ErrDirSymlink,
+					}
+				}
+				if !fi.IsDir() {
+					return "", &dirOpenError{
+						path: cleanTarget,
+						kind: ErrNotDirectory,
+					}
+				}
 			}
 		}
 	}

@@ -1516,7 +1516,7 @@ func stageRequestEdits(sb *sandbox, req ExecRequest, cfg execConfig, start time.
 			return fail(i, err.Error())
 		}
 		spanDelta := strings.Count(ed.Replacement, "\n") - strings.Count(ed.Target, "\n")
-		if spanDelta != 0 && len(replacedSpans) > 0 {
+		if len(replacedSpans) > 0 {
 			if appliedRanges == nil {
 				appliedRanges = make(map[string][]appliedLineRange)
 			}

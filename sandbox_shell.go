@@ -102,9 +102,9 @@ func parseShellRunOpts(vm *goja.Runtime, optsVal goja.Value, label string, allow
 	}
 	o := jsOpts{obj}
 	if allowDetach {
-		o.rejectUnknown(vm, label, "stdin", "head", "headLines", "tail", "tailLines", "detachAfterMs", "timeoutMs", "grep", "filter", "print")
+		o.rejectUnknown(vm, label, "stdin", "head", "headLines", "tail", "tailLines", "detachAfterMs", "timeoutMs", "timeout", "grep", "filter", "print")
 	} else {
-		o.rejectUnknown(vm, label, "stdin", "head", "headLines", "tail", "tailLines", "timeoutMs", "grep", "filter", "print")
+		o.rejectUnknown(vm, label, "stdin", "head", "headLines", "tail", "tailLines", "timeoutMs", "timeout", "grep", "filter", "print")
 	}
 	if s, ok := o.optString(vm, "stdin", label); ok {
 		opts.stdin = s
@@ -120,7 +120,7 @@ func parseShellRunOpts(vm *goja.Runtime, optsVal goja.Value, label string, allow
 			opts.detachAfterMs = n
 		}
 	}
-	if n, ok := o.optNonNegInt(vm, "timeoutMs", label); ok {
+	if n, ok := o.optNonNegIntAlias(vm, label, "timeoutMs", "timeout"); ok {
 		opts.timeoutMs = n
 	}
 	if re, ok := optJSOptsAlias(o, func(key string, v goja.Value) *regexp.Regexp {
@@ -186,9 +186,9 @@ func parseShellCheckOpts(vm *goja.Runtime, optsVal goja.Value, label string, all
 	if obj, ok := isJSPlainObject(optsVal); ok {
 		o := jsOpts{obj}
 		if allowDetach {
-			o.rejectUnknown(vm, label, "filter", "grep", "maxMatches", "maxHits", "maxResults", "limit", "max", "tailLines", "tail", "contextLines", "context", "stdin", "detachAfterMs", "timeoutMs")
+			o.rejectUnknown(vm, label, "filter", "grep", "maxMatches", "maxHits", "maxResults", "limit", "max", "tailLines", "tail", "contextLines", "context", "stdin", "detachAfterMs", "timeoutMs", "timeout")
 		} else {
-			o.rejectUnknown(vm, label, "filter", "grep", "maxMatches", "maxHits", "maxResults", "limit", "max", "tailLines", "tail", "contextLines", "context", "stdin", "timeoutMs")
+			o.rejectUnknown(vm, label, "filter", "grep", "maxMatches", "maxHits", "maxResults", "limit", "max", "tailLines", "tail", "contextLines", "context", "stdin", "timeoutMs", "timeout")
 		}
 		if re, ok := optJSOptsAlias(o, func(key string, v goja.Value) *regexp.Regexp {
 			_, r := parseRegexArgWithLabel(vm, v, label, key+" option")
@@ -213,7 +213,7 @@ func parseShellCheckOpts(vm *goja.Runtime, optsVal goja.Value, label string, all
 				opts.detachAfterMs = n
 			}
 		}
-		if n, ok := o.optNonNegInt(vm, "timeoutMs", label); ok {
+		if n, ok := o.optNonNegIntAlias(vm, label, "timeoutMs", "timeout"); ok {
 			opts.timeoutMs = n
 		}
 	} else {

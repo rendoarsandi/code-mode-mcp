@@ -403,3 +403,64 @@ func TestOpenDirRawClosedRootAndFIFO(t *testing.T) {
 		t.Fatalf("OpenDirRaw on closed root err = %v, want closed-root error", err)
 	}
 }
+
+func TestRootOpenDirRawParentTypedErrors(t *testing.T) {
+	base := t.TempDir()
+	wsDir := filepath.Join(base, "ws")
+	outsideChild := filepath.Join(base, "outside", "child")
+	for _, d := range []string{wsDir, outsideChild} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	realWS, err := filepath.EvalSymlinks(wsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	regFile := filepath.Join(realWS, "regular.txt")
+	if err := os.WriteFile(regFile, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dirLink := filepath.Join(realWS, "dir_link")
+	if err := os.Symlink(filepath.Dir(outsideChild), dirLink); err != nil {
+		t.Fatal(err)
+	}
+
+	root, err := OpenRoot(realWS)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer root.Close()
+
+	t.Run("parent_symlink", func(t *testing.T) {
+		target := filepath.Join(dirLink, "child")
+		fd, err := root.OpenDirRaw(target)
+		if fd >= 0 {
+			_ = syscall.Close(fd)
+			t.Fatalf("OpenDirRaw(%q) returned valid fd %d", target, fd)
+		}
+		if !IsDirSymlinkError(err) || IsNotDirectoryError(err) {
+			t.Fatalf("OpenDirRaw(%q) err = %v, want IsDirSymlinkError=true and IsNotDirectoryError=false", target, err)
+		}
+		wantPrefix := "open dir " + target + ": refusing to follow symlink"
+		if !strings.HasPrefix(err.Error(), wantPrefix) {
+			t.Fatalf("OpenDirRaw(%q) err = %q, want prefix %q", target, err.Error(), wantPrefix)
+		}
+	})
+
+	t.Run("regular_file_parent", func(t *testing.T) {
+		target := filepath.Join(regFile, "child")
+		fd, err := root.OpenDirRaw(target)
+		if fd >= 0 {
+			_ = syscall.Close(fd)
+			t.Fatalf("OpenDirRaw(%q) returned valid fd %d", target, fd)
+		}
+		if !IsNotDirectoryError(err) || IsDirSymlinkError(err) {
+			t.Fatalf("OpenDirRaw(%q) err = %v, want IsNotDirectoryError=true and IsDirSymlinkError=false", target, err)
+		}
+		wantPrefix := "open dir " + target + ": not a directory"
+		if !strings.HasPrefix(err.Error(), wantPrefix) {
+			t.Fatalf("OpenDirRaw(%q) err = %q, want prefix %q", target, err.Error(), wantPrefix)
+		}
+	})
+}

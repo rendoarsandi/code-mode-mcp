@@ -2930,3 +2930,176 @@ func TestPruneFinishedLockedConcurrentMarkJobFinishedRace(t *testing.T) {
 		t.Fatalf("expected %d retained jobs after final prune, got %d", maxRetainedJobs-1, gotJobs)
 	}
 }
+
+func TestDetachedShellRunAndCheckResultContracts(t *testing.T) {
+	dir := t.TempDir()
+	allowShell := true
+
+	t.Run("detached_sh_run_partial_output_and_helpers", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:        dir,
+			AllowShell: &allowShell,
+			Code: `
+var r = sh.run("printf '{\"k\":42}\\n'; printf 'warn\\n' >&2; sleep 3", { detachAfterMs: 250 });
+var keys = Object.keys(r);
+var leaked = ["output", "out", "text", "lines", "json"].some(function(k) { return keys.includes(k); });
+var lines = r.lines();
+var parsed = r.json();
+var killed = sh.kill(r.jobId);
+({
+	detached: r.detached,
+	running: r.running,
+	ok: r.ok,
+	code: r.code,
+	timedOut: r.timedOut,
+	durationIsNum: typeof r.durationMs === "number" && r.durationMs >= 0,
+	elapsedMatchesDuration: r.elapsedMs === r.durationMs,
+	stdout: r.stdout,
+	stderr: r.stderr,
+	output: r.output,
+	outMatchesOutput: r.out === r.output,
+	textMatchesStdout: r.text() === r.stdout,
+	linesLen: lines.length,
+	line0: lines[0],
+	jsonK: parsed.k,
+	leaked: leaked,
+	killed: killed.killed,
+	raw: r
+});
+`,
+		})
+		if res.Error != "" {
+			t.Fatalf("detached sh.run failed: %s", res.Error)
+		}
+		m := res.Result.(map[string]any)
+		if m["detached"] != true || m["running"] != true || m["ok"] != false || m["code"] != int64(0) || m["timedOut"] != false {
+			t.Fatalf("unexpected detached sh.run status fields: %#v", m)
+		}
+		if m["durationIsNum"] != true || m["elapsedMatchesDuration"] != true {
+			t.Fatalf("unexpected detached sh.run timing fields: %#v", m)
+		}
+		if m["stdout"] != "{\"k\":42}\n" || m["stderr"] != "warn\n" {
+			t.Fatalf("unexpected detached sh.run streams: %#v", m)
+		}
+		if m["output"] != "{\"k\":42}\n[stderr]\nwarn\n" || m["outMatchesOutput"] != true {
+			t.Fatalf("unexpected detached sh.run .output/.out: %#v", m)
+		}
+		if m["textMatchesStdout"] != true || m["linesLen"] != int64(1) || m["line0"] != "{\"k\":42}" || m["jsonK"] != int64(42) {
+			t.Fatalf("unexpected detached sh.run prototype helper results: %#v", m)
+		}
+		if m["leaked"] != false {
+			t.Fatalf("detached sh.run leaked accessor/prototype keys in Object.keys: %#v", m)
+		}
+		raw := m["raw"].(map[string]any)
+		for _, forbidden := range []string{"output", "out", "text", "lines", "json"} {
+			if _, exists := raw[forbidden]; exists {
+				t.Fatalf("detached sh.run Export() leaked key %q: %#v", forbidden, raw)
+			}
+		}
+		if _, exists := raw["durationMs"]; !exists {
+			t.Fatalf("detached sh.run Export() missing durationMs: %#v", raw)
+		}
+		if _, exists := raw["elapsedMs"]; !exists {
+			t.Fatalf("detached sh.run Export() missing elapsedMs: %#v", raw)
+		}
+	})
+
+	t.Run("detached_sh_run_empty_output_edge_cases", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:        dir,
+			AllowShell: &allowShell,
+			Code: `
+var r = sh.run("sleep 3", { detachAfterMs: 50 });
+var jsonErr = "";
+try {
+	r.json();
+} catch (e) {
+	jsonErr = String(e);
+}
+var lines = r.lines();
+var killed = sh.kill(r.jobId);
+({
+	ok: r.ok,
+	code: r.code,
+	timedOut: r.timedOut,
+	durationIsNum: typeof r.durationMs === "number" && r.durationMs >= 0,
+	elapsedMatchesDuration: r.elapsedMs === r.durationMs,
+	emptyStreams: r.stdout === "" && r.stderr === "" && r.output === "" && r.out === "" && r.text() === "",
+	linesIsEmptyArray: Array.isArray(lines) && lines.length === 0,
+	jsonErr: jsonErr,
+	killed: killed.killed
+});
+`,
+		})
+		if res.Error != "" {
+			t.Fatalf("detached sh.run empty output test failed: %s", res.Error)
+		}
+		m := res.Result.(map[string]any)
+		if m["ok"] != false || m["code"] != int64(0) || m["timedOut"] != false {
+			t.Fatalf("unexpected empty detached sh.run status: %#v", m)
+		}
+		if m["durationIsNum"] != true || m["elapsedMatchesDuration"] != true || m["emptyStreams"] != true || m["linesIsEmptyArray"] != true {
+			t.Fatalf("unexpected empty detached sh.run assertions: %#v", m)
+		}
+		if errStr, _ := m["jsonErr"].(string); !strings.Contains(errStr, "shell result .json() parse error") {
+			t.Fatalf("expected .json() parse error on empty detached output, got %q", errStr)
+		}
+	})
+
+	t.Run("detached_sh_check_partial_output_and_duration", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:        dir,
+			AllowShell: &allowShell,
+			Code: `
+var d = sh.check("printf 'partial_out\\n'; printf 'partial_err\\n' >&2; sleep 3", { detachAfterMs: 250 });
+var keys = Object.keys(d);
+var leaked = ["stdout", "stderr", "output", "out"].some(function(k) { return keys.includes(k); });
+var killed = sh.kill(d.jobId);
+({
+	detached: d.detached,
+	running: d.running,
+	ok: d.ok,
+	code: d.code,
+	timedOut: d.timedOut,
+	durationIsNum: typeof d.durationMs === "number" && d.durationMs >= 0,
+	stdout: d.stdout,
+	stderr: d.stderr,
+	output: d.output,
+	outMatchesOutput: d.out === d.output,
+	leaked: leaked,
+	killed: killed.killed,
+	raw: d
+});
+`,
+		})
+		if res.Error != "" {
+			t.Fatalf("detached sh.check with partial output failed: %s", res.Error)
+		}
+		m := res.Result.(map[string]any)
+		if m["detached"] != true || m["running"] != true || m["ok"] != false || m["code"] != int64(0) || m["timedOut"] != false {
+			t.Fatalf("unexpected detached sh.check status fields: %#v", m)
+		}
+		if m["durationIsNum"] != true {
+			t.Fatalf("expected numeric non-negative durationMs on detached sh.check: %#v", m)
+		}
+		if m["stdout"] != "partial_out\n" || m["stderr"] != "partial_err\n" {
+			t.Fatalf("expected partial stdout/stderr on detached sh.check: %#v", m)
+		}
+		if m["output"] != "partial_out\n[stderr]\npartial_err\n" || m["outMatchesOutput"] != true {
+			t.Fatalf("expected combined .output/.out on detached sh.check: %#v", m)
+		}
+		if m["leaked"] != false {
+			t.Fatalf("detached sh.check leaked non-enumerable stream keys in Object.keys: %#v", m)
+		}
+		raw := m["raw"].(map[string]any)
+		for _, forbidden := range []string{"stdout", "stderr", "output", "out"} {
+			if _, exists := raw[forbidden]; exists {
+				t.Fatalf("detached sh.check Export() leaked key %q: %#v", forbidden, raw)
+			}
+		}
+		if _, exists := raw["durationMs"]; !exists {
+			t.Fatalf("detached sh.check Export() missing durationMs: %#v", raw)
+		}
+	})
+}
+

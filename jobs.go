@@ -313,7 +313,7 @@ func makeCheckResultObject(vm *goja.Runtime, c checkResult, durationMs int64, cm
 	return obj
 }
 
-func makeDetachedCheckResultObject(vm *goja.Runtime, jobID int) *goja.Object {
+func makeDetachedCheckResultObject(vm *goja.Runtime, jobID int, durationMs int64, stdout, stderr string) *goja.Object {
 	obj := vm.NewObject()
 	_ = obj.Set("ok", false)
 	_ = obj.Set("detached", true)
@@ -325,7 +325,8 @@ func makeDetachedCheckResultObject(vm *goja.Runtime, jobID int) *goja.Object {
 	_ = obj.Set("matchCount", 0)
 	_ = obj.Set("matches", vm.NewArray())
 	_ = obj.Set("tail", vm.NewArray())
-	attachNonEnumerableShellStreams(vm, obj, "", "")
+	_ = obj.Set("durationMs", durationMs)
+	attachNonEnumerableShellStreams(vm, obj, stdout, stderr)
 	return obj
 }
 
@@ -760,16 +761,7 @@ func combineStdoutStderr(stdout, stderr string) string {
 	return stdout + "[stderr]\n" + stderr
 }
 
-func makeShellResultObject(vm *goja.Runtime, code int, stdout, stderr string, timedOut bool, durationMs int64) goja.Value {
-	obj := vm.NewObject()
-	_ = obj.Set("ok", code == 0 && !timedOut)
-	_ = obj.Set("code", code)
-	_ = obj.Set("stdout", stdout)
-	_ = obj.Set("stderr", stderr)
-	_ = obj.Set("timedOut", timedOut)
-	_ = obj.Set("durationMs", durationMs)
-	attachLazyShellOutputAccessors(vm, obj, stdout, stderr)
-
+func attachShellResultPrototype(vm *goja.Runtime, obj *goja.Object, stdout string) {
 	// Attach helper methods on the prototype so Export() / json.Marshal sees only clean data fields.
 	proto := vm.NewObject()
 	_ = proto.Set("text", func(call goja.FunctionCall) goja.Value {
@@ -807,6 +799,35 @@ func makeShellResultObject(vm *goja.Runtime, code int, stdout, stderr string, ti
 		return val
 	})
 	_ = obj.SetPrototype(proto)
+}
+
+func makeShellResultObject(vm *goja.Runtime, code int, stdout, stderr string, timedOut bool, durationMs int64) goja.Value {
+	obj := vm.NewObject()
+	_ = obj.Set("ok", code == 0 && !timedOut)
+	_ = obj.Set("code", code)
+	_ = obj.Set("stdout", stdout)
+	_ = obj.Set("stderr", stderr)
+	_ = obj.Set("timedOut", timedOut)
+	_ = obj.Set("durationMs", durationMs)
+	attachLazyShellOutputAccessors(vm, obj, stdout, stderr)
+	attachShellResultPrototype(vm, obj, stdout)
+	return obj
+}
+
+func makeDetachedShellResultObject(vm *goja.Runtime, jobID int, stdout, stderr string, durationMs int64) goja.Value {
+	obj := vm.NewObject()
+	_ = obj.Set("detached", true)
+	_ = obj.Set("running", true)
+	_ = obj.Set("ok", false)
+	_ = obj.Set("jobId", jobID)
+	_ = obj.Set("code", 0)
+	_ = obj.Set("stdout", stdout)
+	_ = obj.Set("stderr", stderr)
+	_ = obj.Set("timedOut", false)
+	_ = obj.Set("durationMs", durationMs)
+	_ = obj.Set("elapsedMs", durationMs)
+	attachLazyShellOutputAccessors(vm, obj, stdout, stderr)
+	attachShellResultPrototype(vm, obj, stdout)
 	return obj
 }
 
