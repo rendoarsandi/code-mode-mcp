@@ -256,22 +256,29 @@ func TestReadFileRangeStagedAndErrors(t *testing.T) {
 		t.Fatalf("staged inverted: expected TypeError, got err=%q result=%v", resStagedInverted.Error, resStagedInverted.Result)
 	}
 
-	// 2. Missing file and directory errors are preserved even on inverted ranges.
+	// 2. Missing file, directory, and escape errors on valid ranges; inverted ranges fail fast with TypeError.
 	for _, tc := range []struct {
-		name string
-		code string
+		name    string
+		code    string
+		wantSub string
 	}{
-		{"missing_normal", `fs.read("does_not_exist.txt", 1, 5)`},
-		{"missing_inverted_read", `fs.read("does_not_exist.txt", 5, 2)`},
-		{"missing_inverted_readLines", `fs.readLines("does_not_exist.txt", 5, 2)`},
-		{"dir_normal", `fs.read("subdir", 1, 5)`},
-		{"dir_inverted", `fs.read("subdir", 5, 2)`},
-		{"escape_path", `fs.read("../outside.txt", 1, 2)`},
+		{"missing_normal", `fs.read("does_not_exist.txt", 1, 5)`, ""},
+		{"missing_inverted_read", `fs.read("does_not_exist.txt", 5, 2)`, "TypeError"},
+		{"missing_inverted_readLines", `fs.readLines("does_not_exist.txt", 5, 2)`, "TypeError"},
+		{"dir_normal", `fs.read("subdir", 1, 5)`, ""},
+		{"dir_inverted", `fs.read("subdir", 5, 2)`, "TypeError"},
+		{"escape_path", `fs.read("../outside.txt", 1, 2)`, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := runCodeExec(ExecRequest{Cwd: ws, ReadOnly: true, Code: tc.code})
 			if r.Error == "" {
 				t.Fatalf("%s: expected error, got result=%v", tc.name, r.Result)
+			}
+			if tc.wantSub != "" && !strings.Contains(r.Error, tc.wantSub) {
+				t.Fatalf("%s: expected error containing %q, got %q", tc.name, tc.wantSub, r.Error)
+			}
+			if tc.wantSub == "" && strings.Contains(r.Error, "TypeError") {
+				t.Fatalf("%s: expected filesystem/containment error, got TypeError %q", tc.name, r.Error)
 			}
 		})
 	}
