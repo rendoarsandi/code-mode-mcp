@@ -112,11 +112,12 @@ func TestZipReadLineRangeParityWithStringsSplit(t *testing.T) {
 	writeTestZip(t, zipPath, entries)
 
 	type rangeCase struct {
-		name   string
-		start  int
-		end    int
-		hasEnd bool
-		jsArgs string
+		name      string
+		start     int
+		end       int
+		hasEnd    bool
+		jsArgs    string
+		wantJSErr bool
 	}
 	ranges := []rangeCase{
 		{name: "first_line", start: 1, end: 1, hasEnd: true, jsArgs: ", 1, 1"},
@@ -125,29 +126,35 @@ func TestZipReadLineRangeParityWithStringsSplit(t *testing.T) {
 		{name: "lines_2_4", start: 2, end: 4, hasEnd: true, jsArgs: ", 2, 4"},
 		{name: "from_2_eof", start: 2, hasEnd: false, jsArgs: ", 2"},
 		{name: "from_2_null_eof", start: 2, hasEnd: false, jsArgs: ", 2, null"},
-		{name: "end_zero_empty", start: 2, end: 0, hasEnd: true, jsArgs: ", 2, 0"},
-		{name: "end_neg_empty", start: 2, end: -5, hasEnd: true, jsArgs: ", 2, -5"},
-		{name: "start_neg_clamped", start: -5, end: 2, hasEnd: true, jsArgs: ", -5, 2"},
-		{name: "start_zero_clamped", start: 0, end: 100, hasEnd: true, jsArgs: ", 0, 100"},
+		{name: "end_zero_empty", start: 2, end: 0, hasEnd: true, jsArgs: ", 2, 0", wantJSErr: true},
+		{name: "end_neg_empty", start: 2, end: -5, hasEnd: true, jsArgs: ", 2, -5", wantJSErr: true},
+		{name: "start_neg_clamped", start: -5, end: 2, hasEnd: true, jsArgs: ", -5, 2", wantJSErr: true},
+		{name: "start_zero_clamped", start: 0, end: 100, hasEnd: true, jsArgs: ", 0, 100", wantJSErr: true},
 		{name: "past_eof", start: 10, end: 20, hasEnd: true, jsArgs: ", 10, 20"},
-		{name: "inverted_3_2", start: 3, end: 2, hasEnd: true, jsArgs: ", 3, 2"},
+		{name: "inverted_3_2", start: 3, end: 2, hasEnd: true, jsArgs: ", 3, 2", wantJSErr: true},
 		{name: "opts_obj", start: 1, end: 2, hasEnd: true, jsArgs: ", { startLine: 1, endLine: 2, encoding: 'utf-8' }"},
-		{name: "opts_end_zero", start: 2, end: 0, hasEnd: true, jsArgs: ", { startLine: 2, endLine: 0 }"},
-		{name: "opts_inverted", start: 4, end: 2, hasEnd: true, jsArgs: ", { startLine: 4, endLine: 2 }"},
+		{name: "opts_end_zero", start: 2, end: 0, hasEnd: true, jsArgs: ", { startLine: 2, endLine: 0 }", wantJSErr: true},
+		{name: "opts_inverted", start: 4, end: 2, hasEnd: true, jsArgs: ", { startLine: 4, endLine: 2 }", wantJSErr: true},
 	}
 
 	for _, fx := range fixtures {
 		t.Run(fx.name, func(t *testing.T) {
 			for _, rc := range ranges {
-				want := referenceZipReadLineSlice(fx.content, rc.start, rc.end, rc.hasEnd)
 				res := runCodeExec(ExecRequest{
 					Cwd:      ws,
 					ReadOnly: true,
 					Code:     fmt.Sprintf(`zip.read("parity.zip", %q%s)`, fx.name, rc.jsArgs),
 				})
+				if rc.wantJSErr {
+					if !strings.Contains(res.Error, "TypeError") {
+						t.Fatalf("%s/%s expected TypeError, got err=%q result=%v", fx.name, rc.name, res.Error, res.Result)
+					}
+					continue
+				}
 				if res.Error != "" {
 					t.Fatalf("%s/%s unexpected error: %s", fx.name, rc.name, res.Error)
 				}
+				want := referenceZipReadLineSlice(fx.content, rc.start, rc.end, rc.hasEnd)
 				got, _ := res.Result.(string)
 				if got != want {
 					t.Fatalf("%s/%s: got len=%d %q, want len=%d %q",
@@ -789,8 +796,6 @@ func TestZipReadNullUndefinedAndZeroOptions(t *testing.T) {
 				maxBytes: null,
 				encoding: undefined
 			}),
-			zeroStart: zip.read("opts.zip", "notes.txt", { startLine: 0, endLine: 2 }),
-			onlyEndZero: zip.read("opts.zip", "notes.txt", { endLine: 0 })
 		})`,
 	})
 	if res.Error != "" {
@@ -800,11 +805,15 @@ func TestZipReadNullUndefinedAndZeroOptions(t *testing.T) {
 	if m["nullOpts"] != "line1\nline2\nline3" {
 		t.Fatalf("nullOpts mismatch: got %q", m["nullOpts"])
 	}
-	if m["zeroStart"] != "line1\nline2" {
-		t.Fatalf("zeroStart mismatch: got %q", m["zeroStart"])
-	}
-	if m["onlyEndZero"] != "" {
-		t.Fatalf("onlyEndZero mismatch: got %q, want empty string", m["onlyEndZero"])
+
+	for _, code := range []string{
+		`zip.read("opts.zip", "notes.txt", { startLine: 0, endLine: 2 })`,
+		`zip.read("opts.zip", "notes.txt", { endLine: 0 })`,
+	} {
+		errRes := runCodeExec(ExecRequest{Cwd: ws, ReadOnly: true, Code: code})
+		if !strings.Contains(errRes.Error, "TypeError") {
+			t.Fatalf("%s: expected TypeError, got err=%q result=%v", code, errRes.Error, errRes.Result)
+		}
 	}
 }
 

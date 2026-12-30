@@ -2361,13 +2361,9 @@ func TestReadAndReadLinesClampingEdgeCases(t *testing.T) {
 		Code: `({
 			fullRead: fs.read("notes.txt"),
 			undefRead: fs.read("notes.txt", undefined, undefined),
-			clampedRead: fs.read("notes.txt", -10, 999),
-			invertedRead: fs.read("notes.txt", 3, 2),
 			pastEndRead: fs.read("notes.txt", 10, 20),
 			onlyEndRead: fs.read("notes.txt", undefined, 2),
 			fullNumbered: fs.readLines("notes.txt"),
-			clampedNumbered: fs.readLines("notes.txt", 0, 2),
-			invertedNumbered: fs.readLines("notes.txt", 4, 2),
 			sliceNumbered: fs.readLines("notes.txt", 2, 10),
 		})`,
 	})
@@ -2380,21 +2376,30 @@ func TestReadAndReadLinesClampingEdgeCases(t *testing.T) {
 	}
 
 	checks := map[string]string{
-		"fullRead":         "line1\nline2\nline3",
-		"undefRead":        "line1\nline2\nline3",
-		"clampedRead":      "line1\nline2\nline3",
-		"invertedRead":     "",
-		"pastEndRead":      "",
-		"onlyEndRead":      "line1\nline2",
-		"fullNumbered":     "1: line1\n2: line2\n3: line3",
-		"clampedNumbered":  "1: line1\n2: line2",
-		"invertedNumbered": "",
-		"sliceNumbered":    "2: line2\n3: line3",
+		"fullRead":      "line1\nline2\nline3",
+		"undefRead":     "line1\nline2\nline3",
+		"pastEndRead":   "",
+		"onlyEndRead":   "line1\nline2",
+		"fullNumbered":  "1: line1\n2: line2\n3: line3",
+		"sliceNumbered": "2: line2\n3: line3",
 	}
 	for k, want := range checks {
 		val, _ := got[k].(string)
 		if val != want {
 			t.Errorf("%s: got %q, want %q", k, val, want)
+		}
+	}
+
+	// Non-positive and inverted line bounds must throw TypeError.
+	for _, code := range []string{
+		`fs.read("notes.txt", -10, 999)`,
+		`fs.read("notes.txt", 3, 2)`,
+		`fs.readLines("notes.txt", 0, 2)`,
+		`fs.readLines("notes.txt", 4, 2)`,
+	} {
+		errRes := runCodeExec(ExecRequest{Cwd: ws, ReadOnly: true, Code: code})
+		if errRes.Error == "" || !strings.Contains(errRes.Error, "TypeError") {
+			t.Errorf("%s: expected TypeError, got err=%q result=%v", code, errRes.Error, errRes.Result)
 		}
 	}
 
@@ -8578,7 +8583,6 @@ func TestStrictIntValidationFSReadRange(t *testing.T) {
 			readStartNullEnd: fs.read("notes.txt", 2, null),
 			readNullStartNullEnd: fs.read("notes.txt", null, null),
 			readNullStartEnd: fs.read("notes.txt", null, 2),
-			readStartZeroEnd: fs.read("notes.txt", 1, 0),
 			readLinesStartNullEnd: fs.readLines("notes.txt", 1, null),
 			readLinesNullStartEnd: fs.readLines("notes.txt", null, 2),
 			readLinesStart2NullEnd: fs.readLines("notes.txt", 2, null),
@@ -8592,7 +8596,6 @@ func TestStrictIntValidationFSReadRange(t *testing.T) {
 		"readStartNullEnd":       "line2\nline3",
 		"readNullStartNullEnd":   "line1\nline2\nline3",
 		"readNullStartEnd":       "line1\nline2",
-		"readStartZeroEnd":       "",
 		"readLinesStartNullEnd":  "1: line1\n2: line2\n3: line3",
 		"readLinesNullStartEnd":  "1: line1\n2: line2",
 		"readLinesStart2NullEnd": "2: line2\n3: line3",
@@ -8604,6 +8607,7 @@ func TestStrictIntValidationFSReadRange(t *testing.T) {
 	}
 
 	invalidCalls := []string{
+		`fs.read("notes.txt", 1, 0)`,
 		`fs.read("notes.txt", 1, NaN)`,
 		`fs.read("notes.txt", 1, Infinity)`,
 		`fs.read("notes.txt", 1, -Infinity)`,
@@ -8642,9 +8646,6 @@ func TestStrictIntValidationZipRead(t *testing.T) {
 			posStartNullEnd: zip.read("sample.zip", "notes.txt", 2, null),
 			posNullStartEnd: zip.read("sample.zip", "notes.txt", null, 2),
 			posNullBoth: zip.read("sample.zip", "notes.txt", null, null),
-			objEndZero: zip.read("sample.zip", "notes.txt", { startLine: 1, endLine: 0 }),
-			objOnlyEndZero: zip.read("sample.zip", "notes.txt", { endLine: 0 }),
-			objEndNeg: zip.read("sample.zip", "notes.txt", { startLine: 1, endLine: -1 }),
 			objStartNullEnd: zip.read("sample.zip", "notes.txt", { startLine: 2, endLine: null }),
 		})`,
 	})
@@ -8656,9 +8657,6 @@ func TestStrictIntValidationZipRead(t *testing.T) {
 		"posStartNullEnd": "line2\nline3",
 		"posNullStartEnd": "line1\nline2",
 		"posNullBoth":     "line1\nline2\nline3",
-		"objEndZero":      "",
-		"objOnlyEndZero":  "",
-		"objEndNeg":       "",
 		"objStartNullEnd": "line2\nline3",
 	}
 	for k, w := range want {
@@ -8668,6 +8666,9 @@ func TestStrictIntValidationZipRead(t *testing.T) {
 	}
 
 	invalidCalls := []string{
+		`zip.read("sample.zip", "notes.txt", { startLine: 1, endLine: 0 })`,
+		`zip.read("sample.zip", "notes.txt", { endLine: 0 })`,
+		`zip.read("sample.zip", "notes.txt", { startLine: 1, endLine: -1 })`,
 		`zip.read("sample.zip", "notes.txt", "base64")`,
 		`zip.read("sample.zip", "notes.txt", 1, NaN)`,
 		`zip.read("sample.zip", "notes.txt", NaN)`,

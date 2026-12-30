@@ -177,6 +177,9 @@ func gitShow(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	if len(call.Arguments) >= 1 && !isJSNullish(call.Arguments[0]) {
 		arg0 := call.Arguments[0]
 		if obj, ok := isJSPlainObject(arg0); ok {
+			if len(call.Arguments) >= 2 && !isJSNullish(call.Arguments[1]) {
+				panic(vm.NewTypeError(sig + ": cannot pass a second argument when first argument is an options object"))
+			}
 			optsObj = obj
 		} else if s, ok := asJSString(arg0); ok {
 			if r := strings.TrimSpace(s); r != "" {

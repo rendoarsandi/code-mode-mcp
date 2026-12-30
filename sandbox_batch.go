@@ -578,7 +578,7 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 	n := jsArrayLength(vm, arrObj, maxJSArrayLen, sig)
 
 	defaultNumbered := false
-	defaultStart := 0
+	defaultStart := 1
 	defaultEnd := 0
 	defaultHasStart := false
 	defaultHasEnd := false
@@ -602,6 +602,9 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			if v, ok := o.optPosIntAlias(vm, sig, "endLine", "end"); ok {
 				defaultEnd = v
 				defaultHasEnd = true
+			}
+			if defaultHasEnd && defaultStart > defaultEnd {
+				panic(vm.NewTypeError(fmt.Sprintf("%s: startLine (%d) cannot be greater than endLine (%d)", sig, defaultStart, defaultEnd)))
 			}
 			if v, ok := o.optPosIntAlias(vm, sig, "maxBytesPerFile", "maxBytes"); ok {
 				maxBytes = min(int64(v), int64(maxScanFileBytes))
@@ -641,6 +644,9 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			if v, ok := o.optPosIntAlias(vm, itemSig, "endLine", "end"); ok {
 				spec.endLine = v
 				spec.hasEnd = true
+			}
+			if spec.hasEnd && spec.startLine > spec.endLine {
+				panic(vm.NewTypeError(fmt.Sprintf("%s: startLine (%d) cannot be greater than endLine (%d)", itemSig, spec.startLine, spec.endLine)))
 			}
 			if b, ok := o.optBool(vm, "numbered", itemSig); ok {
 				spec.numbered = b
