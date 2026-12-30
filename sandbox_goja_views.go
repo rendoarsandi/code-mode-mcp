@@ -6,6 +6,122 @@ import (
 	"github.com/dop251/goja"
 )
 
+const (
+	jsSmallIntPoolSize       = 4096
+	maxJSStringInternEntries = 512
+	jsStringInternProbeLimit = 14
+	jsStringInternStopProbes = 32
+)
+
+var (
+	jsBoolTrue    goja.Value
+	jsBoolFalse   goja.Value
+	jsEmptyString goja.Value
+	jsSmallInts   [jsSmallIntPoolSize]goja.Value
+)
+
+func init() {
+	initVM := goja.New()
+	jsBoolTrue = initVM.ToValue(true)
+	jsBoolFalse = initVM.ToValue(false)
+	jsEmptyString = initVM.ToValue("")
+	for i := range jsSmallInts {
+		jsSmallInts[i] = initVM.ToValue(i)
+	}
+}
+
+func jsBoolVal(b bool) goja.Value {
+	if b {
+		return jsBoolTrue
+	}
+	return jsBoolFalse
+}
+
+func jsInt64Val(vm *goja.Runtime, n int64) goja.Value {
+	if n >= 0 && n < jsSmallIntPoolSize {
+		return jsSmallInts[n]
+	}
+	return vm.ToValue(n)
+}
+
+func jsUint64Val(vm *goja.Runtime, n uint64) goja.Value {
+	if n < jsSmallIntPoolSize {
+		return jsSmallInts[n]
+	}
+	return vm.ToValue(n)
+}
+
+// jsStringInterner caches repeated Goja string values within a single
+// typedDynamicArray so repeated fields (file, entry, kind, name, caller,
+// symbol, receiver, path) avoid redundant boxing and allocation. It is bounded
+// to maxJSStringInternEntries entries, uses a fast-path last-seen slot for
+// consecutive identical strings, and avoids growing past jsStringInternProbeLimit
+// entries until at least one cache hit proves strings are actually repeating.
+type jsStringInterner struct {
+	lastKey string
+	lastVal goja.Value
+	vals    map[string]goja.Value
+	misses  uint16
+	hasHit  bool
+}
+
+func (si *jsStringInterner) intern(vm *goja.Runtime, s string) goja.Value {
+	if s == "" {
+		return jsEmptyString
+	}
+	if si == nil {
+		return vm.ToValue(s)
+	}
+	if si.lastVal != nil && si.lastKey == s {
+		si.hasHit = true
+		return si.lastVal
+	}
+	if !si.hasHit && si.misses >= jsStringInternStopProbes {
+		v := vm.ToValue(s)
+		si.lastKey = s
+		si.lastVal = v
+		return v
+	}
+	if si.vals != nil {
+		if v, ok := si.vals[s]; ok {
+			si.hasHit = true
+			si.lastKey = s
+			si.lastVal = v
+			return v
+		}
+		if !si.hasHit {
+			si.misses++
+		}
+		if len(si.vals) >= maxJSStringInternEntries || (!si.hasHit && len(si.vals) >= jsStringInternProbeLimit) {
+			v := vm.ToValue(s)
+			si.lastKey = s
+			si.lastVal = v
+			return v
+		}
+	} else if si.lastVal != nil {
+		si.vals = make(map[string]goja.Value, 8)
+		si.vals[si.lastKey] = si.lastVal
+		si.misses++
+	}
+	v := vm.ToValue(s)
+	si.lastKey = s
+	si.lastVal = v
+	if si.vals != nil {
+		si.vals[s] = v
+	}
+	return v
+}
+
+func jsInternStringVal(vm *goja.Runtime, intern *jsStringInterner, s string) goja.Value {
+	if s == "" {
+		return jsEmptyString
+	}
+	if intern != nil {
+		return intern.intern(vm, s)
+	}
+	return vm.ToValue(s)
+}
+
 // dynamicObjectUnwrapper is implemented by lazy Goja DynamicObject struct views
 // so normalizeExportedResultSeen can unwrap unmutated views back to their
 // underlying Go structs in O(1) without map reconstruction.
@@ -119,9 +235,10 @@ func exportLazySlice[T any](s []T) []T {
 var grepHitKeys = []string{"file", "line", "text"}
 
 type lazyGrepHit struct {
-	vm   *goja.Runtime
-	item grepHit
-	mut  *lazyStructMut
+	vm     *goja.Runtime
+	intern *jsStringInterner
+	item   grepHit
+	mut    *lazyStructMut
 }
 
 func (v *lazyGrepHit) exportVisitPtr() uintptr { return uintptr(unsafe.Pointer(v)) }
@@ -140,11 +257,11 @@ func (v *lazyGrepHit) Get(key string) goja.Value {
 	}
 	switch key {
 	case "file":
-		return v.vm.ToValue(v.item.File)
+		return jsInternStringVal(v.vm, v.intern, v.item.File)
 	case "line":
-		return v.vm.ToValue(v.item.Line)
+		return jsIntVal(v.vm, v.item.Line)
 	case "text":
-		return v.vm.ToValue(v.item.Text)
+		return jsStringVal(v.vm, v.item.Text)
 	}
 	return nil
 }
@@ -198,9 +315,10 @@ func (v *lazyGrepHit) unwrapExported(depth int, seen map[exportVisitKey]struct{}
 // --- lazyGrepManyHit ---
 
 type lazyGrepManyHit struct {
-	vm   *goja.Runtime
-	item grepManyHit
-	mut  *lazyStructMut
+	vm     *goja.Runtime
+	intern *jsStringInterner
+	item   grepManyHit
+	mut    *lazyStructMut
 }
 
 func (v *lazyGrepManyHit) exportVisitPtr() uintptr { return uintptr(unsafe.Pointer(v)) }
@@ -219,11 +337,11 @@ func (v *lazyGrepManyHit) Get(key string) goja.Value {
 	}
 	switch key {
 	case "file":
-		return v.vm.ToValue(v.item.File)
+		return jsInternStringVal(v.vm, v.intern, v.item.File)
 	case "line":
-		return v.vm.ToValue(v.item.Line)
+		return jsIntVal(v.vm, v.item.Line)
 	case "text":
-		return v.vm.ToValue(v.item.Text)
+		return jsStringVal(v.vm, v.item.Text)
 	}
 	return nil
 }
@@ -280,6 +398,7 @@ var grepManyResultBaseKeys = []string{"pattern", "count", "hits"}
 
 type lazyGrepManyResult struct {
 	vm      *goja.Runtime
+	intern  *jsStringInterner
 	item    grepManyResult
 	mut     *lazyStructMut
 	hitsVal *goja.Object
@@ -314,24 +433,24 @@ func (v *lazyGrepManyResult) Get(key string) goja.Value {
 	}
 	switch key {
 	case "pattern":
-		return v.vm.ToValue(v.item.Pattern)
+		return jsStringVal(v.vm, v.item.Pattern)
 	case "name":
 		if v.item.Name != "" {
-			return v.vm.ToValue(v.item.Name)
+			return jsInternStringVal(v.vm, v.intern, v.item.Name)
 		}
 	case "count":
-		return v.vm.ToValue(v.item.Count)
+		return jsIntVal(v.vm, v.item.Count)
 	case "truncated":
 		if v.item.Truncated {
-			return v.vm.ToValue(true)
+			return jsBoolTrue
 		}
 	case "skippedLargeFiles":
 		if v.item.SkippedLargeFiles != 0 {
-			return v.vm.ToValue(v.item.SkippedLargeFiles)
+			return jsIntVal(v.vm, v.item.SkippedLargeFiles)
 		}
 	case "hits":
 		if v.hitsVal == nil {
-			v.hitsVal, v.hitsDyn = newTypedDynamicArrayWithBackend(v.vm, v.item.Hits, jsGrepManyHitVal, true)
+			v.hitsVal, v.hitsDyn = newTypedDynamicObjectArrayWithBackend(v.vm, v.item.Hits, newGrepManyHitSlab)
 		}
 		return v.hitsVal
 	}
@@ -422,9 +541,10 @@ func (v *lazyGrepManyResult) unwrapExported(depth int, seen map[exportVisitKey]s
 var symHitBaseKeys = []string{"file", "name", "kind", "line", "endLine"}
 
 type lazySymHit struct {
-	vm   *goja.Runtime
-	item symHit
-	mut  *lazyStructMut
+	vm     *goja.Runtime
+	intern *jsStringInterner
+	item   symHit
+	mut    *lazyStructMut
 }
 
 func (v *lazySymHit) exportVisitPtr() uintptr { return uintptr(unsafe.Pointer(v)) }
@@ -455,30 +575,30 @@ func (v *lazySymHit) Get(key string) goja.Value {
 	}
 	switch key {
 	case "file":
-		return v.vm.ToValue(v.item.File)
+		return jsInternStringVal(v.vm, v.intern, v.item.File)
 	case "name":
-		return v.vm.ToValue(v.item.Name)
+		return jsInternStringVal(v.vm, v.intern, v.item.Name)
 	case "kind":
-		return v.vm.ToValue(v.item.Kind)
+		return jsInternStringVal(v.vm, v.intern, v.item.Kind)
 	case "receiver":
 		if v.item.Receiver != "" {
-			return v.vm.ToValue(v.item.Receiver)
+			return jsInternStringVal(v.vm, v.intern, v.item.Receiver)
 		}
 	case "signature":
 		if v.item.Signature != "" {
-			return v.vm.ToValue(v.item.Signature)
+			return jsStringVal(v.vm, v.item.Signature)
 		}
 	case "line":
-		return v.vm.ToValue(v.item.Line)
+		return jsIntVal(v.vm, v.item.Line)
 	case "endLine":
-		return v.vm.ToValue(v.item.EndLine)
+		return jsIntVal(v.vm, v.item.EndLine)
 	case "truncated":
 		if v.item.Truncated {
-			return v.vm.ToValue(true)
+			return jsBoolTrue
 		}
 	case "text":
 		if v.item.Text != "" {
-			return v.vm.ToValue(v.item.Text)
+			return jsStringVal(v.vm, v.item.Text)
 		}
 	}
 	return nil
@@ -575,6 +695,7 @@ var callerEntryBaseKeys = []string{"file", "caller", "startLine", "endLine", "hi
 
 type lazyCallerEntry struct {
 	vm          *goja.Runtime
+	intern      *jsStringInterner
 	item        callerEntry
 	mut         *lazyStructMut
 	hitLinesVal *goja.Object
@@ -609,17 +730,17 @@ func (v *lazyCallerEntry) Get(key string) goja.Value {
 	}
 	switch key {
 	case "file":
-		return v.vm.ToValue(v.item.File)
+		return jsInternStringVal(v.vm, v.intern, v.item.File)
 	case "caller":
-		return v.vm.ToValue(v.item.Caller)
+		return jsInternStringVal(v.vm, v.intern, v.item.Caller)
 	case "receiver":
 		if v.item.Receiver != "" {
-			return v.vm.ToValue(v.item.Receiver)
+			return jsInternStringVal(v.vm, v.intern, v.item.Receiver)
 		}
 	case "startLine":
-		return v.vm.ToValue(v.item.StartLine)
+		return jsIntVal(v.vm, v.item.StartLine)
 	case "endLine":
-		return v.vm.ToValue(v.item.EndLine)
+		return jsIntVal(v.vm, v.item.EndLine)
 	case "hitLines":
 		if v.hitLinesVal == nil {
 			v.hitLinesVal, v.hitLinesDyn = newTypedDynamicArrayWithBackend(v.vm, v.item.HitLines, jsIntVal, false)
@@ -632,7 +753,7 @@ func (v *lazyCallerEntry) Get(key string) goja.Value {
 		return v.snippetsVal
 	case "text":
 		if v.item.Text != "" {
-			return v.vm.ToValue(v.item.Text)
+			return jsStringVal(v.vm, v.item.Text)
 		}
 	}
 	return nil
@@ -733,6 +854,7 @@ var grepFnEntryBaseKeys = []string{"found", "file", "symbol", "startLine", "endL
 
 type lazyGrepFnEntry struct {
 	vm          *goja.Runtime
+	intern      *jsStringInterner
 	item        *grepFnEntry
 	mut         *lazyStructMut
 	hitLinesVal *goja.Object
@@ -767,23 +889,23 @@ func (v *lazyGrepFnEntry) Get(key string) goja.Value {
 	}
 	switch key {
 	case "found":
-		return v.vm.ToValue(v.item.Found)
+		return jsBoolVal(v.item.Found)
 	case "file":
-		return v.vm.ToValue(v.item.File)
+		return jsInternStringVal(v.vm, v.intern, v.item.File)
 	case "symbol":
-		return v.vm.ToValue(v.item.Symbol)
+		return jsInternStringVal(v.vm, v.intern, v.item.Symbol)
 	case "receiver":
 		if v.item.Receiver != "" {
-			return v.vm.ToValue(v.item.Receiver)
+			return jsInternStringVal(v.vm, v.intern, v.item.Receiver)
 		}
 	case "signature":
 		if v.item.Signature != "" {
-			return v.vm.ToValue(v.item.Signature)
+			return jsStringVal(v.vm, v.item.Signature)
 		}
 	case "startLine":
-		return v.vm.ToValue(v.item.StartLine)
+		return jsIntVal(v.vm, v.item.StartLine)
 	case "endLine":
-		return v.vm.ToValue(v.item.EndLine)
+		return jsIntVal(v.vm, v.item.EndLine)
 	case "hitLines":
 		if v.hitLinesVal == nil {
 			v.hitLinesVal, v.hitLinesDyn = newTypedDynamicArrayWithBackend(v.vm, v.item.HitLines, jsIntVal, false)
@@ -791,10 +913,10 @@ func (v *lazyGrepFnEntry) Get(key string) goja.Value {
 		return v.hitLinesVal
 	case "truncated":
 		if v.item.Truncated {
-			return v.vm.ToValue(true)
+			return jsBoolTrue
 		}
 	case "text":
-		return v.vm.ToValue(v.item.Text)
+		return jsStringVal(v.vm, v.item.Text)
 	}
 	return nil
 }
@@ -897,9 +1019,10 @@ func (v *lazyGrepFnEntry) unwrapExported(depth int, seen map[exportVisitKey]stru
 // --- lazyReadManyResult ---
 
 type lazyReadManyResult struct {
-	vm   *goja.Runtime
-	item readManyResult
-	mut  *lazyStructMut
+	vm     *goja.Runtime
+	intern *jsStringInterner
+	item   readManyResult
+	mut    *lazyStructMut
 }
 
 func (v *lazyReadManyResult) exportVisitPtr() uintptr { return uintptr(unsafe.Pointer(v)) }
@@ -936,36 +1059,36 @@ func (v *lazyReadManyResult) Get(key string) goja.Value {
 	}
 	switch key {
 	case "path":
-		return v.vm.ToValue(v.item.Path)
+		return jsInternStringVal(v.vm, v.intern, v.item.Path)
 	case "exists":
-		return v.vm.ToValue(v.item.Exists)
+		return jsBoolVal(v.item.Exists)
 	case "size":
 		if v.item.Size != 0 {
-			return v.vm.ToValue(v.item.Size)
+			return jsInt64Val(v.vm, v.item.Size)
 		}
 	case "lines":
 		if v.item.Lines != 0 {
-			return v.vm.ToValue(v.item.Lines)
+			return jsIntVal(v.vm, v.item.Lines)
 		}
 	case "startLine":
 		if v.item.StartLine != 0 {
-			return v.vm.ToValue(v.item.StartLine)
+			return jsIntVal(v.vm, v.item.StartLine)
 		}
 	case "endLine":
 		if v.item.EndLine != 0 {
-			return v.vm.ToValue(v.item.EndLine)
+			return jsIntVal(v.vm, v.item.EndLine)
 		}
 	case "text":
 		if v.item.Text != "" {
-			return v.vm.ToValue(v.item.Text)
+			return jsStringVal(v.vm, v.item.Text)
 		}
 	case "truncated":
 		if v.item.Truncated {
-			return v.vm.ToValue(true)
+			return jsBoolTrue
 		}
 	case "error":
 		if v.item.Error != "" {
-			return v.vm.ToValue(v.item.Error)
+			return jsStringVal(v.vm, v.item.Error)
 		}
 	}
 	return nil
@@ -1064,9 +1187,10 @@ func (v *lazyReadManyResult) unwrapExported(depth int, seen map[exportVisitKey]s
 var zipEntryInfoKeys = []string{"name", "size", "compressedSize", "isDir"}
 
 type lazyZipEntryInfo struct {
-	vm   *goja.Runtime
-	item zipEntryInfo
-	mut  *lazyStructMut
+	vm     *goja.Runtime
+	intern *jsStringInterner
+	item   zipEntryInfo
+	mut    *lazyStructMut
 }
 
 func (v *lazyZipEntryInfo) exportVisitPtr() uintptr { return uintptr(unsafe.Pointer(v)) }
@@ -1085,13 +1209,13 @@ func (v *lazyZipEntryInfo) Get(key string) goja.Value {
 	}
 	switch key {
 	case "name":
-		return v.vm.ToValue(v.item.Name)
+		return jsInternStringVal(v.vm, v.intern, v.item.Name)
 	case "size":
-		return v.vm.ToValue(v.item.Size)
+		return jsUint64Val(v.vm, v.item.Size)
 	case "compressedSize":
-		return v.vm.ToValue(v.item.CompressedSize)
+		return jsUint64Val(v.vm, v.item.CompressedSize)
 	case "isDir":
-		return v.vm.ToValue(v.item.IsDir)
+		return jsBoolVal(v.item.IsDir)
 	}
 	return nil
 }
@@ -1149,6 +1273,7 @@ func (v *lazyZipEntryInfo) unwrapExported(depth int, seen map[exportVisitKey]str
 
 type lazyReadFnResult struct {
 	vm             *goja.Runtime
+	intern         *jsStringInterner
 	item           readFnResult
 	mut            *lazyStructMut
 	matchesVal     *goja.Object
@@ -1195,34 +1320,34 @@ func (v *lazyReadFnResult) Get(key string) goja.Value {
 	}
 	switch key {
 	case "found":
-		return v.vm.ToValue(v.item.Found)
+		return jsBoolVal(v.item.Found)
 	case "file":
-		return v.vm.ToValue(v.item.File)
+		return jsInternStringVal(v.vm, v.intern, v.item.File)
 	case "symbol":
-		return v.vm.ToValue(v.item.Symbol)
+		return jsInternStringVal(v.vm, v.intern, v.item.Symbol)
 	case "receiver":
 		if v.item.Receiver != "" {
-			return v.vm.ToValue(v.item.Receiver)
+			return jsInternStringVal(v.vm, v.intern, v.item.Receiver)
 		}
 	case "signature":
 		if v.item.Signature != "" {
-			return v.vm.ToValue(v.item.Signature)
+			return jsStringVal(v.vm, v.item.Signature)
 		}
 	case "startLine":
 		if v.item.StartLine != 0 {
-			return v.vm.ToValue(v.item.StartLine)
+			return jsIntVal(v.vm, v.item.StartLine)
 		}
 	case "endLine":
 		if v.item.EndLine != 0 {
-			return v.vm.ToValue(v.item.EndLine)
+			return jsIntVal(v.vm, v.item.EndLine)
 		}
 	case "truncated":
 		if v.item.Truncated {
-			return v.vm.ToValue(true)
+			return jsBoolTrue
 		}
 	case "text":
 		if v.item.Text != "" {
-			return v.vm.ToValue(v.item.Text)
+			return jsStringVal(v.vm, v.item.Text)
 		}
 	case "matches":
 		if len(v.item.Matches) > 0 {
@@ -1352,14 +1477,157 @@ func (v *lazyReadFnResult) unwrapExported(depth int, seen map[exportVisitKey]str
 	return out
 }
 
-// Element converters used by typedDynamicArray[T].
+// Element converters used by typedDynamicArray[T] and standalone callers.
 
 func jsStringVal(vm *goja.Runtime, s string) goja.Value {
+	if s == "" {
+		return jsEmptyString
+	}
 	return vm.ToValue(s)
 }
 
 func jsIntVal(vm *goja.Runtime, n int) goja.Value {
+	if n >= 0 && n < jsSmallIntPoolSize {
+		return jsSmallInts[n]
+	}
 	return vm.ToValue(n)
+}
+
+func initGrepHitView(dst *lazyGrepHit, vm *goja.Runtime, item grepHit, intern *jsStringInterner) bool {
+	dst.vm = vm
+	dst.intern = intern
+	dst.item = item
+	return true
+}
+
+func newGrepHitSlab() lazyViewSlabMaker[grepHit] {
+	return &lazyViewSlab[grepHit, lazyGrepHit, *lazyGrepHit]{initView: initGrepHitView}
+}
+
+func initGrepManyHitView(dst *lazyGrepManyHit, vm *goja.Runtime, item grepManyHit, intern *jsStringInterner) bool {
+	dst.vm = vm
+	dst.intern = intern
+	dst.item = item
+	return true
+}
+
+func newGrepManyHitSlab() lazyViewSlabMaker[grepManyHit] {
+	return &lazyViewSlab[grepManyHit, lazyGrepManyHit, *lazyGrepManyHit]{initView: initGrepManyHitView}
+}
+
+func initGrepManyResultView(dst *lazyGrepManyResult, vm *goja.Runtime, item grepManyResult, intern *jsStringInterner) bool {
+	dst.vm = vm
+	dst.intern = intern
+	dst.item = item
+	return true
+}
+
+func newGrepManyResultSlab() lazyViewSlabMaker[grepManyResult] {
+	return &lazyViewSlab[grepManyResult, lazyGrepManyResult, *lazyGrepManyResult]{initView: initGrepManyResultView}
+}
+
+func initSymHitView(dst *lazySymHit, vm *goja.Runtime, item symHit, intern *jsStringInterner) bool {
+	dst.vm = vm
+	dst.intern = intern
+	dst.item = item
+	return true
+}
+
+func newSymHitSlab() lazyViewSlabMaker[symHit] {
+	return &lazyViewSlab[symHit, lazySymHit, *lazySymHit]{initView: initSymHitView}
+}
+
+func initCallerEntryValueView(dst *lazyCallerEntry, vm *goja.Runtime, item callerEntry, intern *jsStringInterner) bool {
+	dst.vm = vm
+	dst.intern = intern
+	dst.item = item
+	return true
+}
+
+func newCallerEntryValueSlab() lazyViewSlabMaker[callerEntry] {
+	return &lazyViewSlab[callerEntry, lazyCallerEntry, *lazyCallerEntry]{initView: initCallerEntryValueView}
+}
+
+func initCallerEntryView(dst *lazyCallerEntry, vm *goja.Runtime, item *callerEntry, intern *jsStringInterner) bool {
+	if item == nil {
+		return false
+	}
+	dst.vm = vm
+	dst.intern = intern
+	dst.item = *item
+	return true
+}
+
+func newCallerEntrySlab() lazyViewSlabMaker[*callerEntry] {
+	return &lazyViewSlab[*callerEntry, lazyCallerEntry, *lazyCallerEntry]{initView: initCallerEntryView}
+}
+
+func initGrepFnEntryView(dst *lazyGrepFnEntry, vm *goja.Runtime, item *grepFnEntry, intern *jsStringInterner) bool {
+	if item == nil {
+		return false
+	}
+	dst.vm = vm
+	dst.intern = intern
+	dst.item = item
+	return true
+}
+
+func newGrepFnEntrySlab() lazyViewSlabMaker[*grepFnEntry] {
+	return &lazyViewSlab[*grepFnEntry, lazyGrepFnEntry, *lazyGrepFnEntry]{initView: initGrepFnEntryView}
+}
+
+func initReadManyResultView(dst *lazyReadManyResult, vm *goja.Runtime, item readManyResult, intern *jsStringInterner) bool {
+	dst.vm = vm
+	dst.intern = intern
+	dst.item = item
+	return true
+}
+
+func newReadManyResultSlab() lazyViewSlabMaker[readManyResult] {
+	return &lazyViewSlab[readManyResult, lazyReadManyResult, *lazyReadManyResult]{initView: initReadManyResultView}
+}
+
+func initZipEntryInfoView(dst *lazyZipEntryInfo, vm *goja.Runtime, item zipEntryInfo, intern *jsStringInterner) bool {
+	dst.vm = vm
+	dst.intern = intern
+	dst.item = item
+	return true
+}
+
+func newZipEntryInfoSlab() lazyViewSlabMaker[zipEntryInfo] {
+	return &lazyViewSlab[zipEntryInfo, lazyZipEntryInfo, *lazyZipEntryInfo]{initView: initZipEntryInfoView}
+}
+
+func initZipGrepHitView(dst *lazyZipGrepHit, vm *goja.Runtime, item zipGrepHit, intern *jsStringInterner) bool {
+	dst.vm = vm
+	dst.intern = intern
+	dst.item = item
+	return true
+}
+
+func newZipGrepHitSlab() lazyViewSlabMaker[zipGrepHit] {
+	return &lazyViewSlab[zipGrepHit, lazyZipGrepHit, *lazyZipGrepHit]{initView: initZipGrepHitView}
+}
+
+func initReadFnResultView(dst *lazyReadFnResult, vm *goja.Runtime, item readFnResult, intern *jsStringInterner) bool {
+	dst.vm = vm
+	dst.intern = intern
+	dst.item = item
+	return true
+}
+
+func newReadFnResultSlab() lazyViewSlabMaker[readFnResult] {
+	return &lazyViewSlab[readFnResult, lazyReadFnResult, *lazyReadFnResult]{initView: initReadFnResultView}
+}
+
+func initJobSummaryView(dst *lazyJobSummary, vm *goja.Runtime, item JobSummary, _ *jsStringInterner) bool {
+	dst.vm = vm
+	dst.item = item
+	return true
+}
+
+func newJobSummarySlab() lazyViewSlabMaker[JobSummary] {
+	return &lazyViewSlab[JobSummary, lazyJobSummary, *lazyJobSummary]{initView: initJobSummaryView}
 }
 
 func jsGrepHitVal(vm *goja.Runtime, item grepHit) goja.Value {
@@ -1405,9 +1673,10 @@ func jsReadManyResultVal(vm *goja.Runtime, item readManyResult) goja.Value {
 var zipGrepHitKeys = []string{"entry", "line", "text"}
 
 type lazyZipGrepHit struct {
-	vm   *goja.Runtime
-	item zipGrepHit
-	mut  *lazyStructMut
+	vm     *goja.Runtime
+	intern *jsStringInterner
+	item   zipGrepHit
+	mut    *lazyStructMut
 }
 
 func (v *lazyZipGrepHit) exportVisitPtr() uintptr { return uintptr(unsafe.Pointer(v)) }
@@ -1426,11 +1695,11 @@ func (v *lazyZipGrepHit) Get(key string) goja.Value {
 	}
 	switch key {
 	case "entry":
-		return v.vm.ToValue(v.item.Entry)
+		return jsInternStringVal(v.vm, v.intern, v.item.Entry)
 	case "line":
-		return v.vm.ToValue(v.item.Line)
+		return jsIntVal(v.vm, v.item.Line)
 	case "text":
-		return v.vm.ToValue(v.item.Text)
+		return jsStringVal(v.vm, v.item.Text)
 	}
 	return nil
 }
@@ -1526,20 +1795,20 @@ func (v *lazyJobSummary) Get(key string) goja.Value {
 	}
 	switch key {
 	case "id":
-		return v.vm.ToValue(v.item.ID)
+		return jsIntVal(v.vm, v.item.ID)
 	case "cmd":
-		return v.vm.ToValue(v.item.Cmd)
+		return jsStringVal(v.vm, v.item.Cmd)
 	case "running":
-		return v.vm.ToValue(v.item.Running)
+		return jsBoolVal(v.item.Running)
 	case "code":
-		return v.vm.ToValue(v.item.Code)
+		return jsIntVal(v.vm, v.item.Code)
 	case "elapsedMs":
-		return v.vm.ToValue(v.item.ElapsedMs)
+		return jsInt64Val(v.vm, v.item.ElapsedMs)
 	case "bytes":
-		return v.vm.ToValue(v.item.Bytes)
+		return jsIntVal(v.vm, v.item.Bytes)
 	case "tail":
 		if v.item.Tail != "" {
-			return v.vm.ToValue(v.item.Tail)
+			return jsStringVal(v.vm, v.item.Tail)
 		}
 	}
 	return nil
