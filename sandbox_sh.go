@@ -178,17 +178,7 @@ func runShellWithOpts(vm *goja.Runtime, sb *sandbox, cmdStr string, optsVal goja
 			sb.out.WriteString(fmt.Sprintf("[detached job #%d] %s\n", job.id, cmdStr))
 		}
 		sb.ledger.recordStep(fmt.Sprintf("sh.run(%q -> detached #%d)", shortStepArg(cmdStr, 40), job.id))
-		return vm.ToValue(map[string]any{
-			"detached":  true,
-			"running":   true,
-			"ok":        false,
-			"jobId":     job.id,
-			"code":      0,
-			"stdout":    stdout,
-			"stderr":    stderr,
-			"timedOut":  false,
-			"elapsedMs": time.Since(t0).Milliseconds(),
-		})
+		return makeDetachedShellResultObject(vm, job.id, stdout, stderr, time.Since(t0).Milliseconds())
 	}
 	stdout, stderr = filterShellStreams(stdout, stderr, code, opts, true)
 	if opts.autoPrint {
@@ -262,7 +252,7 @@ func shCheck(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	}
 	if detached {
 		sb.ledger.recordStep(fmt.Sprintf("sh.check(%q -> detached #%d)", shortStepArg(cmdStr, 40), job.id))
-		return makeDetachedCheckResultObject(vm, job.id)
+		return makeDetachedCheckResultObject(vm, job.id, time.Since(t0).Milliseconds(), stdout, stderr)
 	}
 	chk := distillCheckOutputScoped(sb.sessionID, sb.root, code, stdout, stderr, timedOut, opts.filterRe, opts.maxMatches, opts.tailLines, opts.contextLines)
 	if !chk.OK {
