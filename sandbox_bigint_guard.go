@@ -289,11 +289,14 @@ type bigIntRuntimeOps struct {
 	origAsUintN        goja.Callable
 	origToString       goja.Callable
 	origToLocaleString goja.Callable
-	origEvalVal        goja.Value
-	origEval           goja.Callable
-	origGetOwnPropDesc goja.Callable
-	wrappedEvalVal     goja.Value
-	jsOps              [6]goja.Callable // add, sub, mul, exp, shl, shr
+	origEvalVal           goja.Value
+	origEval              goja.Callable
+	origFnToString        goja.Callable
+	origGetOwnPropDesc    goja.Callable
+	origReflectDefineProp goja.Callable
+	wrappedEvalVal        goja.Value
+	globalProxies         map[*goja.Object]struct{}
+	jsOps                 [6]goja.Callable // add, sub, mul, exp, shl, shr
 }
 
 const (
@@ -886,7 +889,11 @@ func (ops *bigIntRuntimeOps) installHelperAndGlobalGuards() {
 	}
 
 	if fnVal := vm.Get("Function"); fnVal != nil && !goja.IsUndefined(fnVal) {
-		ops.wrapDynamicFunctionCtor(fnVal.ToObject(vm), "function", true, "Function")
+		fnObj := fnVal.ToObject(vm)
+		if fnProtoVal := fnObj.Get("prototype"); fnProtoVal != nil && !goja.IsUndefined(fnProtoVal) {
+			ops.origFnToString, _ = goja.AssertFunction(fnProtoVal.ToObject(vm).Get("toString"))
+		}
+		ops.wrapDynamicFunctionCtor(fnObj, "function", true, "Function")
 	}
 	if asyncFnVal, err := vm.RunProgram(biGetAsyncFnCtorProg); err == nil && asyncFnVal != nil && !goja.IsUndefined(asyncFnVal) {
 		ops.wrapDynamicFunctionCtor(asyncFnVal.ToObject(vm), "async function", false, "AsyncFunction")
@@ -1003,9 +1010,50 @@ func (ops *bigIntRuntimeOps) installHelperAndGlobalGuards() {
 	if ops.wrappedEvalVal != nil {
 		defineHardenedProp(helperObj, "wE", ops.wrappedEvalVal)
 	}
-	if ops.origEvalVal != nil {
-		defineHardenedProp(helperObj, "d", ops.origEvalVal)
-	}
+	defineHardenedProp(helperObj, "i", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		v := call.Argument(0)
+		if v == nil {
+			return vm.ToValue(false)
+		}
+		if ops.wrappedEvalVal != nil && v.StrictEquals(ops.wrappedEvalVal) {
+			return vm.ToValue(true)
+		}
+		if ops.origEvalVal != nil && v.StrictEquals(ops.origEvalVal) {
+			return vm.ToValue(true)
+		}
+		return vm.ToValue(false)
+	}))
+	expectedDirectArrow := "(eval, " + ops.helperName + "_a) => eval(" + ops.helperName + "_a)"
+	defineHardenedProp(helperObj, "d", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		if ops.origEvalVal == nil || ops.origFnToString == nil || len(call.Arguments) == 0 {
+			panic(vm.NewTypeError("direct eval helper requires a valid rewriter frame"))
+		}
+		fnVal := call.Arguments[0]
+		fn, ok := goja.AssertFunction(fnVal)
+		if !ok {
+			panic(vm.NewTypeError("direct eval helper requires a valid rewriter frame"))
+		}
+		fnSrcVal, err := ops.origFnToString(fnVal)
+		if err != nil {
+			rethrowGojaErr(vm, err)
+		}
+		if fnSrc, isStr := isPrimitiveString(fnSrcVal); !isStr || fnSrc != expectedDirectArrow {
+			panic(vm.NewTypeError("direct eval helper requires a valid rewriter frame"))
+		}
+		if len(call.Arguments) < 2 {
+			return goja.Undefined()
+		}
+		src, isStr := isPrimitiveString(call.Arguments[1])
+		if !isStr {
+			return call.Arguments[1]
+		}
+		rewritten := ops.rewriteSource(src, true)
+		res, callErr := fn(goja.Undefined(), ops.origEvalVal, vm.ToValue(rewritten))
+		if callErr != nil {
+			rethrowGojaErr(vm, callErr)
+		}
+		return res
+	}))
 
 	defineHardenedProp(globalObj, ops.helperName, helperObj)
 	ops.hideHelperFromIntrospection()
@@ -1069,6 +1117,7 @@ func (ops *bigIntRuntimeOps) hideHelperFromIntrospection() {
 
 	if refVal := vm.Get("Reflect"); refVal != nil && !goja.IsUndefined(refVal) {
 		refObj := refVal.ToObject(vm)
+		ops.origReflectDefineProp, _ = goja.AssertFunction(refObj.Get("defineProperty"))
 		if origOwnKeys, ok := goja.AssertFunction(refObj.Get("ownKeys")); ok {
 			defineHardenedProp(refObj, "ownKeys", vm.ToValue(func(call goja.FunctionCall) goja.Value {
 				res, err := origOwnKeys(call.This, call.Arguments...)
@@ -1080,39 +1129,120 @@ func (ops *bigIntRuntimeOps) hideHelperFromIntrospection() {
 		}
 	}
 
-	// Shield globalThis Proxy handler's getOwnPropertyDescriptor trap from discovering
-	// helperName during Object.freeze/seal/getOwnPropertyDescriptors(new Proxy(globalThis, h)).
+	// Shield globalThis (and any Proxy transitively wrapping globalThis) handler traps
+	// from discovering helperName during introspection, Object.freeze/seal, or dynamic
+	// post-construction handler mutation.
+	if ops.globalProxies == nil {
+		ops.globalProxies = make(map[*goja.Object]struct{})
+	}
+	// Goja's vm.ToValue(string) returns *importedString for strings >16 bytes, which
+	// does not match asciiString keys in Goja's proxyOwnKeys map[Value]struct{}.
+	// Produce an internal asciiString value via a JS string literal.
+	helperNameVal, err := vm.RunString(fmt.Sprintf("%q", helperName))
+	if err != nil || helperNameVal == nil {
+		helperNameVal = vm.ToValue(helperName)
+	}
+	isGlobalOrProxy := func(v goja.Value) bool {
+		obj, ok := v.(*goja.Object)
+		if !ok || obj == nil {
+			return false
+		}
+		if obj == globalObj {
+			return true
+		}
+		_, tracked := ops.globalProxies[obj]
+		return tracked
+	}
 	if proxyVal := vm.Get("Proxy"); proxyVal != nil && !goja.IsUndefined(proxyVal) {
 		origProxyObj := proxyVal.ToObject(vm)
 		origProxyCtor, hasCtor := goja.AssertConstructor(origProxyObj)
 		wrapHandlerIfGlobal := func(targetArg, handlerArg goja.Value) goja.Value {
-			tObj, tOk := targetArg.(*goja.Object)
-			hObj, hOk := handlerArg.(*goja.Object)
-			if !tOk || !hOk || tObj != globalObj || ops.origGetOwnPropDesc == nil {
+			if !isGlobalOrProxy(targetArg) {
 				return handlerArg
 			}
-			trapVal := hObj.Get("getOwnPropertyDescriptor")
-			if isJSNullish(trapVal) {
+			hObj, hOk := handlerArg.(*goja.Object)
+			if !hOk || hObj == nil {
 				return handlerArg
 			}
 			return vm.ToValue(vm.NewProxy(hObj, &goja.ProxyTrapConfig{
 				Get: func(target *goja.Object, property string, receiver goja.Value) goja.Value {
 					val := target.Get(property)
-					if property != "getOwnPropertyDescriptor" || isJSNullish(val) {
+					if isJSNullish(val) {
+						return val
+					}
+					switch property {
+					case "getOwnPropertyDescriptor", "defineProperty", "get", "set", "has", "deleteProperty", "ownKeys":
+					default:
 						return val
 					}
 					userTrap, ok := goja.AssertFunction(val)
 					if !ok {
 						return val
 					}
+					if property == "ownKeys" {
+						return vm.ToValue(func(call goja.FunctionCall) goja.Value {
+							res, err := userTrap(call.This, call.Arguments...)
+							if err != nil {
+								rethrowGojaErr(vm, err)
+							}
+							resObj, ok := res.(*goja.Object)
+							if !ok || resObj == nil {
+								return res
+							}
+							l := toJSLength(resObj.Get("length"))
+							if l > maxApplyArgs(ops.maxBytes) {
+								throwAllocRangeError(vm, ops.rangeErrorCtor, "Proxy.ownKeys", ops.maxBytes)
+							}
+							out := make([]any, 0, l+1)
+							hasHelper := false
+							for i := int64(0); i < l; i++ {
+								if i&4095 == 0 {
+									ops.budget.checkDeadline(vm)
+								}
+								v := resObj.Get(intKey(i))
+								if s, isStr := isPrimitiveString(v); isStr && s == helperName {
+									hasHelper = true
+								}
+								out = append(out, v)
+							}
+							if !hasHelper {
+								out = append(out, helperNameVal)
+							}
+							return vm.NewArray(out...)
+						})
+					}
+					trapName := property
 					return vm.ToValue(func(call goja.FunctionCall) goja.Value {
 						if len(call.Arguments) >= 2 {
 							if s, isStr := isPrimitiveString(call.Arguments[1]); isStr && s == helperName {
-								desc, err := ops.origGetOwnPropDesc(goja.Undefined(), globalObj, vm.ToValue(helperName))
-								if err != nil {
-									rethrowGojaErr(vm, err)
+								switch trapName {
+								case "getOwnPropertyDescriptor":
+									if ops.origGetOwnPropDesc == nil {
+										panic(vm.NewTypeError("cannot inspect protected global descriptor"))
+									}
+									desc, err := ops.origGetOwnPropDesc(goja.Undefined(), globalObj, vm.ToValue(helperName))
+									if err != nil {
+										rethrowGojaErr(vm, err)
+									}
+									return desc
+								case "defineProperty":
+									if ops.origReflectDefineProp == nil {
+										return vm.ToValue(false)
+									}
+									okVal, err := ops.origReflectDefineProp(goja.Undefined(), globalObj, vm.ToValue(helperName), call.Argument(2))
+									if err != nil {
+										rethrowGojaErr(vm, err)
+									}
+									return okVal
+								case "get":
+									return globalObj.Get(helperName)
+								case "set":
+									return vm.ToValue(false)
+								case "has":
+									return vm.ToValue(true)
+								case "deleteProperty":
+									return vm.ToValue(false)
 								}
-								return desc
 							}
 						}
 						res, err := userTrap(call.This, call.Arguments...)
@@ -1132,17 +1262,24 @@ func (ops *bigIntRuntimeOps) hideHelperFromIntrospection() {
 				Get: func(target *goja.Object, property string, receiver goja.Value) goja.Value {
 					if property == "revocable" && origRevocable != nil {
 						return vm.ToValue(func(call goja.FunctionCall) goja.Value {
-							if len(call.Arguments) >= 2 {
+							isGlobalTarget := len(call.Arguments) >= 1 && isGlobalOrProxy(call.Arguments[0])
+							var res goja.Value
+							var err error
+							if isGlobalTarget && len(call.Arguments) >= 2 {
 								h := wrapHandlerIfGlobal(call.Arguments[0], call.Arguments[1])
-								res, err := origRevocable(target, call.Arguments[0], h)
-								if err != nil {
-									rethrowGojaErr(vm, err)
-								}
-								return res
+								res, err = origRevocable(target, call.Arguments[0], h)
+							} else {
+								res, err = origRevocable(target, call.Arguments...)
 							}
-							res, err := origRevocable(target, call.Arguments...)
 							if err != nil {
 								rethrowGojaErr(vm, err)
+							}
+							if isGlobalTarget {
+								if resObj, ok := res.(*goja.Object); ok && resObj != nil {
+									if pObj, ok := resObj.Get("proxy").(*goja.Object); ok && pObj != nil {
+										ops.globalProxies[pObj] = struct{}{}
+									}
+								}
 							}
 							return res
 						})
@@ -1150,8 +1287,9 @@ func (ops *bigIntRuntimeOps) hideHelperFromIntrospection() {
 					return target.Get(property)
 				},
 				Construct: func(target *goja.Object, argumentsList []goja.Value, newTarget *goja.Object) *goja.Object {
+					isGlobalTarget := len(argumentsList) >= 1 && isGlobalOrProxy(argumentsList[0])
 					args := argumentsList
-					if len(args) >= 2 {
+					if isGlobalTarget && len(args) >= 2 {
 						h := wrapHandlerIfGlobal(args[0], args[1])
 						if h != args[1] {
 							args = make([]goja.Value, len(argumentsList))
@@ -1162,6 +1300,9 @@ func (ops *bigIntRuntimeOps) hideHelperFromIntrospection() {
 					obj, err := vm.New(target, args...)
 					if err != nil {
 						rethrowGojaErr(vm, err)
+					}
+					if isGlobalTarget && obj != nil {
+						ops.globalProxies[obj] = struct{}{}
 					}
 					return obj
 				},
@@ -2108,10 +2249,11 @@ func (r *biRewriter) rewriteDirectEvalCall(n *ast.CallExpression) (int, int) {
 	}
 	useDirectArrow := !r.strict && (r.scopeDepth > 0 || r.isInsideDirectEval) && !hasAwaitOrYield
 	h := r.helperName
+	directArrow := "(eval, " + h + "_a) => eval(" + h + "_a)"
 
 	evalCheck := "eval === " + h + ".wE"
 	if r.isInsideDirectEval {
-		evalCheck = "(eval === " + h + ".wE || eval === " + h + ".d)"
+		evalCheck = h + ".i(eval)"
 	}
 
 	if hasSpread {
@@ -2133,8 +2275,8 @@ func (r *biRewriter) rewriteDirectEvalCall(n *ast.CallExpression) (int, int) {
 			}
 		}
 		if useDirectArrow {
-			arrArg := h + ".ea([" + sb.String() + "], true)"
-			r.addEdit(start, end, "("+evalCheck+" ? ((eval) => eval(..."+arrArg+"))("+h+".d) : eval(..."+h+".ea(["+sb.String()+"], false)))")
+			arrArg := h + ".ea([" + sb.String() + "], false)"
+			r.addEdit(start, end, "("+evalCheck+" ? "+h+".d("+directArrow+", ..."+arrArg+") : eval(..."+arrArg+"))")
 		} else if r.isInsideDirectEval {
 			r.addEdit(start, end, h+".wE(..."+h+".ea(["+sb.String()+"], false))")
 		} else {
@@ -2158,7 +2300,7 @@ func (r *biRewriter) rewriteDirectEvalCall(n *ast.CallExpression) (int, int) {
 		rest.WriteString(ac)
 	}
 	if useDirectArrow {
-		r.addEdit(start, end, "("+evalCheck+" ? ((eval) => eval("+h+".e("+a0Code+")"+rest.String()+"))("+h+".d) : eval("+a0Code+rest.String()+"))")
+		r.addEdit(start, end, "("+evalCheck+" ? "+h+".d("+directArrow+", "+a0Code+rest.String()+") : eval("+a0Code+rest.String()+"))")
 	} else if r.isInsideDirectEval {
 		// wrappedEval already rewrites its source argument; do not pre-rewrite with h.e.
 		r.addEdit(start, end, h+".wE("+a0Code+rest.String()+")")

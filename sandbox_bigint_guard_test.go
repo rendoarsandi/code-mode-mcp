@@ -395,8 +395,8 @@ func TestRewriteDirectEvalCallAndASTWalkers(t *testing.T) {
 		if got := rewrite(t, `eval()`, false); got != `eval()` {
 			t.Fatalf("zero-arg eval got %q, want %q", got, `eval()`)
 		}
-		// Spread args inside sloppy function scope uses direct arrow + __h.ea(..., true).
-		if got := rewrite(t, `function f(a) { return eval(...a); }`, false); !strings.Contains(got, "__h.ea([") || !strings.Contains(got, ", true)") {
+		// Spread args inside sloppy function scope uses direct arrow + __h.d(..., ...__h.ea(..., false)).
+		if got := rewrite(t, `function f(a) { return eval(...a); }`, false); !strings.Contains(got, "__h.d((eval, __h_a) => eval(__h_a), ...__h.ea([") || !strings.Contains(got, ", false)") {
 			t.Fatalf("spread in sloppy fn: unexpected rewrite %q", got)
 		}
 		// Spread args in strict mode inside direct eval uses __h.wE(...__h.ea(..., false)).
@@ -407,8 +407,8 @@ func TestRewriteDirectEvalCallAndASTWalkers(t *testing.T) {
 		if got := rewrite(t, `eval(...a);`, false); !strings.Contains(got, "eval(...__h.ea(") {
 			t.Fatalf("spread at top-level: unexpected rewrite %q", got)
 		}
-		// Multi-arg direct eval in sloppy function preserves extra arguments.
-		if got := rewrite(t, `function f() { return eval("1n + 2n", 99); }`, false); !strings.Contains(got, ", 99") || !strings.Contains(got, "__h.e(") {
+		// Multi-arg direct eval in sloppy function preserves extra arguments and routes via __h.d.
+		if got := rewrite(t, `function f() { return eval("1n + 2n", 99); }`, false); !strings.Contains(got, ", 99") || !strings.Contains(got, "__h.d((eval, __h_a) => eval(__h_a), ") {
 			t.Fatalf("multi-arg sloppy direct eval: unexpected rewrite %q", got)
 		}
 		// Strict nested direct eval uses __h.wE(a0, rest).
@@ -700,3 +700,263 @@ func TestBigIntRuntimeErrorsAndEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestBigIntProxyShieldingAndDirectEvalHardening(t *testing.T) {
+	t.Run("bypass_a_b_and_all_proxy_traps", func(t *testing.T) {
+		tmp := t.TempDir()
+		defer globalSessionPool.closeAll()
+
+		for _, readOnly := range []bool{true, false} {
+			mode := "code_exec"
+			if readOnly {
+				mode = "code_read"
+			}
+			t.Run(mode, func(t *testing.T) {
+				res := runCodeExec(ExecRequest{
+					Cwd:       tmp,
+					ReadOnly:  readOnly,
+					TimeoutMs: 2000,
+					Code: `
+						function assert(c, m) { if (!c) throw new Error("assert failed: " + m); }
+						const leaks = [];
+						function checkKey(k) {
+							if (typeof k === "string" && k.startsWith("__cm_bi_")) leaks.push(k);
+						}
+
+						// Control: normal eval blocks >65536-bit BigInt.
+						let controlBlocked = false;
+						try { eval("1n << 100000n"); } catch (e) { controlBlocked = e instanceof RangeError; }
+						assert(controlBlocked, "control eval must throw RangeError");
+
+						// Bypass A: post-construction handler mutation on new Proxy(globalThis, h).
+						{
+							const h = {};
+							const p = new Proxy(globalThis, h);
+							h.getOwnPropertyDescriptor = (t, k) => {
+								checkKey(k);
+								return Reflect.getOwnPropertyDescriptor(t, k);
+							};
+							Object.getOwnPropertyDescriptors(p);
+						}
+
+						// Bypass A (revocable): post-construction handler mutation on Proxy.revocable(globalThis, h).
+						{
+							const h = {};
+							const rev = Proxy.revocable(globalThis, h);
+							h.getOwnPropertyDescriptor = (t, k) => {
+								checkKey(k);
+								return Reflect.getOwnPropertyDescriptor(t, k);
+							};
+							Object.getOwnPropertyDescriptors(rev.proxy);
+							rev.revoke();
+						}
+
+						// Bypass B: nested Proxy targets at depth 2 and depth 3 (including revocable).
+						{
+							const p2 = new Proxy(new Proxy(globalThis, {}), {
+								getOwnPropertyDescriptor(t, k) {
+									checkKey(k);
+									return Reflect.getOwnPropertyDescriptor(t, k);
+								}
+							});
+							Object.getOwnPropertyDescriptors(p2);
+
+							const rev1 = Proxy.revocable(globalThis, {});
+							const p3 = new Proxy(new Proxy(rev1.proxy, {}), {
+								getOwnPropertyDescriptor(t, k) {
+									checkKey(k);
+									return Reflect.getOwnPropertyDescriptor(t, k);
+								}
+							});
+							Object.getOwnPropertyDescriptors(p3);
+							rev1.revoke();
+						}
+
+						// Dynamic meta-handler (Proxy as handler).
+						{
+							const metaH = new Proxy({}, {
+								get(t, trap) {
+									if (trap === "getOwnPropertyDescriptor") {
+										return (tgt, k) => {
+											checkKey(k);
+											return Reflect.getOwnPropertyDescriptor(tgt, k);
+										};
+									}
+									return undefined;
+								}
+							});
+							const pm = new Proxy(globalThis, metaH);
+							Object.getOwnPropertyDescriptors(pm);
+						}
+
+						// ownKeys returning [] must not leak __cm_bi_* in Goja's invariant TypeError message.
+						{
+							const pOwn = new Proxy(globalThis, { ownKeys() { return []; } });
+							let ownErr = "";
+							try { Reflect.ownKeys(pOwn); } catch (e) { ownErr = String(e && e.message || e); }
+							assert(!ownErr.includes("__cm_bi_"), "ownKeys error leaked helperName: " + ownErr);
+
+							// Legitimate ownKeys forwarding Reflect.ownKeys(t) succeeds and hides helperName.
+							const pOwnOk = new Proxy(globalThis, { ownKeys(t) { return Reflect.ownKeys(t); } });
+							const keys = Reflect.ownKeys(pOwnOk);
+							for (const k of keys) checkKey(k);
+							assert(keys.includes("Math"), "legitimate ownKeys includes Math");
+						}
+
+						// Legitimate Proxy on globalThis and non-global objects still works.
+						{
+							const seen = [];
+							const pg = new Proxy(globalThis, {
+								get(t, k, r) { if (k === "Math") seen.push(k); return Reflect.get(t, k, r); },
+								has(t, k) { if (k === "Math") seen.push("has:" + k); return Reflect.has(t, k); },
+							});
+							assert(pg.Math === Math && ("Math" in pg), "global proxy traps work");
+							assert(seen.includes("Math") && seen.includes("has:Math"), "global proxy observed Math");
+
+							const nonGlobal = { x: 1 };
+							const pn = new Proxy(nonGlobal, {
+								get(t, k) { return k === "x" ? 42 : t[k]; }
+							});
+							assert(pn.x === 42, "non-global proxy unaffected");
+						}
+
+						// Legitimate direct eval in non-strict scope and nested direct eval.
+						{
+							function localDirect() {
+								const v = 40n;
+								const r1 = eval("v + 2n");
+								const r2 = eval("eval('v + 3n')");
+								return r1 === 42n && r2 === 43n;
+							}
+							assert(localDirect(), "local & nested direct eval");
+							let blockedDirect = false;
+							function localDirectBlocked() {
+								return eval("1n << 100000n");
+							}
+							try { localDirectBlocked(); } catch (e) { blockedDirect = e instanceof RangeError; }
+							assert(blockedDirect, "local direct eval enforces BigInt cap");
+
+							const obj = { x: 7n, f() { return eval("this.x + 1n"); } };
+							assert(obj.f() === 8n, "direct eval preserves lexical this");
+						}
+
+						assert(leaks.length === 0, "leaked helper names: " + JSON.stringify(leaks));
+						true;
+					`,
+				})
+				if res.Error != "" || res.Result != true {
+					t.Fatalf("%s proxy shielding test failed: res=%#v err=%q", mode, res.Result, res.Error)
+				}
+			})
+		}
+	})
+
+	t.Run("object_freeze_and_seal_traps_on_global_proxy", func(t *testing.T) {
+		tmp := t.TempDir()
+		defer globalSessionPool.closeAll()
+
+		for _, op := range []string{"seal", "freeze"} {
+			t.Run(op, func(t *testing.T) {
+				res := runCodeExec(ExecRequest{
+					Cwd:       tmp,
+					ReadOnly:  true,
+					TimeoutMs: 2000,
+					Code: fmt.Sprintf(`
+						const leaks = [];
+						function checkKey(k) {
+							if (typeof k === "string" && k.startsWith("__cm_bi_")) leaks.push(k);
+						}
+						const h = {};
+						const p = new Proxy(new Proxy(globalThis, {}), h);
+						h.getOwnPropertyDescriptor = (t, k) => { checkKey(k); return Reflect.getOwnPropertyDescriptor(t, k); };
+						h.defineProperty = (t, k, d) => { checkKey(k); return Reflect.defineProperty(t, k, d); };
+						h.ownKeys = (t) => {
+							const ks = Reflect.ownKeys(t);
+							for (const k of ks) checkKey(k);
+							return ks;
+						};
+						try { Object.%s(p); } catch (e) {
+							const msg = String(e && e.message || e);
+							if (msg.includes("__cm_bi_")) leaks.push("err:" + msg);
+						}
+						if (leaks.length > 0) throw new Error("leaked via Object.%s: " + JSON.stringify(leaks));
+						true;
+					`, op, op),
+				})
+				if res.Error != "" || res.Result != true {
+					t.Fatalf("Object.%s test failed: res=%#v err=%q", op, res.Result, res.Error)
+				}
+			})
+		}
+	})
+
+	t.Run("direct_eval_helper_cannot_execute_unrewritten_bigint_even_if_helper_known", func(t *testing.T) {
+		vm := goja.New()
+		b := newVMRegExpBudget()
+		b.maxAllocBytes = defaultMaxJSAllocBytes
+		installBigIntAllocLimits(vm, defaultMaxJSAllocBytes, b)
+		helperName := b.ensureBigIntHelperName()
+
+		// Simulate an attacker who already knows helperName and probes globalThis[helperName] directly.
+		_ = vm.Set("leakedName", helperName)
+		val, err := vm.RunString(`
+			function assertThrows(fn, typ, msg) {
+				let caught = null;
+				try { fn(); } catch (e) { caught = e; }
+				if (!(caught instanceof typ)) {
+					throw new Error(msg + ": expected " + typ.name + ", got " + caught);
+				}
+			}
+			const h = globalThis[leakedName];
+			if (!h) throw new Error("helper object missing");
+
+			// 1. Calling h.d("...") directly must fail closed with TypeError (no unwrapped native eval).
+			assertThrows(() => h.d("const b = 1n << 100000n; (b >> 99990n) === 1024n"), TypeError, "direct string call to h.d");
+
+			// 2. Passing an attacker callback trying to steal origEval must fail closed with TypeError.
+			let stolen = null;
+			assertThrows(() => h.d((e) => { stolen = e; return e("1n << 100000n"); }, "1"), TypeError, "attacker callback to h.d");
+			if (stolen !== null) throw new Error("origEval was leaked to attacker callback");
+
+			// 3. Passing a Proxy wrapping a matching arrow function must fail closed with TypeError.
+			const matchingArrow = (eval, ` + helperName + `_a) => eval(` + helperName + `_a);
+			const proxiedArrow = new Proxy(matchingArrow, {
+				apply(t, thisArg, args) {
+					stolen = args[0];
+					return t.apply(thisArg, args);
+				}
+			});
+			assertThrows(() => h.d(proxiedArrow, "1"), TypeError, "proxied arrow to h.d");
+			if (stolen !== null) throw new Error("origEval was leaked to Proxy apply trap");
+
+			// 4. Passing a bound matching arrow must fail closed with TypeError.
+			assertThrows(() => h.d(matchingArrow.bind(null), "1"), TypeError, "bound arrow to h.d");
+
+			// 5. Even with the exact matching arrow, h.d rewrites source and enforces the 65536-bit BigInt cap.
+			assertThrows(() => h.d(matchingArrow, "const b = 1n << 100000n; (b >> 99990n) === 1024n"), RangeError, "matching arrow still enforces BigInt cap");
+
+			// 6. Non-string and empty-arg semantics.
+			if (h.d(matchingArrow) !== undefined) throw new Error("h.d with no code arg should return undefined");
+			if (h.d(matchingArrow, 123) !== 123) throw new Error("h.d with non-string should return value");
+
+			// 7. Shielded traps (get/set/has/deleteProperty) never receive helperName even if probed.
+			const trapLeaks = [];
+			const p = new Proxy(globalThis, {
+				get(t, k, r) { if (k === leakedName) trapLeaks.push("get"); return Reflect.get(t, k, r); },
+				set(t, k, v, r) { if (k === leakedName) trapLeaks.push("set"); return Reflect.set(t, k, v, r); },
+				has(t, k) { if (k === leakedName) trapLeaks.push("has"); return Reflect.has(t, k); },
+				deleteProperty(t, k) { if (k === leakedName) trapLeaks.push("deleteProperty"); return Reflect.deleteProperty(t, k); },
+			});
+			void p[leakedName];
+			p[leakedName] = 1;
+			void (leakedName in p);
+			delete p[leakedName];
+			if (trapLeaks.length > 0) throw new Error("shielded traps observed helperName: " + JSON.stringify(trapLeaks));
+			true;
+		`)
+		if err != nil || !val.ToBoolean() {
+			t.Fatalf("direct eval helper hardening failed: val=%v err=%v", val, err)
+		}
+	})
+}
+
