@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"slices"
 	"testing"
@@ -1237,6 +1238,226 @@ func TestLazyViewsExportAndHelperEdgeCases(t *testing.T) {
 		deleteLazyStructProp(&mut, "a")
 		if !slices.Equal(mut.extraOrder, []string{"c"}) {
 			t.Fatalf("after deleting leading: %v", mut.extraOrder)
+		}
+	})
+}
+
+func TestLazyViewsPrimitivePoolInternerAndSlab(t *testing.T) {
+	t.Run("primitive_pool_cross_runtime_and_boundaries", func(t *testing.T) {
+		vm1 := goja.New()
+		vm2 := goja.New()
+
+		if jsBoolVal(true) != jsBoolTrue || !jsBoolVal(true).ToBoolean() {
+			t.Fatalf("unexpected jsBoolVal(true)")
+		}
+		if jsBoolVal(false) != jsBoolFalse || jsBoolVal(false).ToBoolean() {
+			t.Fatalf("unexpected jsBoolVal(false)")
+		}
+		if jsStringVal(vm1, "") != jsEmptyString || jsStringVal(vm2, "") != jsEmptyString {
+			t.Fatalf("expected pooled empty string across runtimes")
+		}
+
+		for _, n := range []int{0, 1, 255, 256, 4095} {
+			v1 := jsIntVal(vm1, n)
+			v2 := jsIntVal(vm2, n)
+			if v1 != v2 || v1 != jsSmallInts[n] {
+				t.Fatalf("expected pooled int %d across runtimes", n)
+			}
+			if jsInt64Val(vm1, int64(n)) != jsSmallInts[n] {
+				t.Fatalf("expected pooled int64 %d", n)
+			}
+			if jsUint64Val(vm1, uint64(n)) != jsSmallInts[n] {
+				t.Fatalf("expected pooled uint64 %d", n)
+			}
+		}
+
+		// Out-of-pool values fall back to runtime ToValue cleanly.
+		if got := jsIntVal(vm1, -1).ToInteger(); got != -1 {
+			t.Fatalf("expected -1, got %d", got)
+		}
+		if got := jsIntVal(vm1, jsSmallIntPoolSize).ToInteger(); got != jsSmallIntPoolSize {
+			t.Fatalf("expected %d, got %d", jsSmallIntPoolSize, got)
+		}
+		if got := jsInt64Val(vm1, -42).ToInteger(); got != -42 {
+			t.Fatalf("expected -42, got %d", got)
+		}
+		if got := jsInt64Val(vm1, 1<<40).ToInteger(); got != 1<<40 {
+			t.Fatalf("expected %d, got %d", int64(1<<40), got)
+		}
+		bigU64 := uint64(1) << 63
+		if got := jsUint64Val(vm1, bigU64).ToFloat(); got != float64(bigU64) {
+			t.Fatalf("expected %v, got %v", float64(bigU64), got)
+		}
+
+		// Verify pooled values work inside JS expressions on independent runtimes.
+		for _, vm := range []*goja.Runtime{vm1, vm2} {
+			_ = vm.Set("bTrue", jsBoolVal(true))
+			_ = vm.Set("bFalse", jsBoolVal(false))
+			_ = vm.Set("emptyStr", jsStringVal(vm, ""))
+			_ = vm.Set("n300", jsIntVal(vm, 300))
+			_ = vm.Set("n4095", jsIntVal(vm, 4095))
+			v, err := vm.RunString(`bTrue === true && bFalse === false && emptyStr === "" && n300 === 300 && n4095 === 4095 && (n300 + n4095) === 4395`)
+			if err != nil || !v.ToBoolean() {
+				t.Fatalf("cross-runtime JS check failed: v=%v err=%v", v, err)
+			}
+		}
+	})
+
+	t.Run("string_interner_dedup_cap_and_nil_fallback", func(t *testing.T) {
+		vm := goja.New()
+
+		// Nil interner fallback allocates no map and handles empty & non-empty strings.
+		var nilIntern *jsStringInterner
+		if jsInternStringVal(vm, nilIntern, "") != jsEmptyString {
+			t.Fatalf("expected empty string pool on nil interner")
+		}
+		if got := jsInternStringVal(vm, nilIntern, "standalone.go").String(); got != "standalone.go" {
+			t.Fatalf("unexpected nil interner fallback: %q", got)
+		}
+
+		// Consecutive identical strings use fast-path lastKey without allocating map.
+		var single jsStringInterner
+		v1 := single.intern(vm, "same.go")
+		v2 := single.intern(vm, "same.go")
+		if v1 != v2 {
+			t.Fatalf("expected identical goja.Value for repeated string")
+		}
+		if single.vals != nil {
+			t.Fatalf("expected nil map for single distinct string")
+		}
+
+		// Unique-only scan stays bounded by probe limit.
+		var uniqueOnly jsStringInterner
+		for i := range 200 {
+			got := uniqueOnly.intern(vm, fmt.Sprintf("unique_%03d.go", i))
+			if got.String() != fmt.Sprintf("unique_%03d.go", i) {
+				t.Fatalf("unexpected value at %d: %q", i, got.String())
+			}
+		}
+		if len(uniqueOnly.vals) > jsStringInternProbeLimit {
+			t.Fatalf("expected unique-only interner <= %d entries, got %d", jsStringInternProbeLimit, len(uniqueOnly.vals))
+		}
+
+		// Repeating strings unlock full map up to maxJSStringInternEntries (512).
+		var bounded jsStringInterner
+		a1 := bounded.intern(vm, "repeat.go")
+		a2 := bounded.intern(vm, "repeat.go")
+		if a1 != a2 {
+			t.Fatalf("expected repeated string hit")
+		}
+		for i := range maxJSStringInternEntries + 100 {
+			s := fmt.Sprintf("file_%04d.go", i)
+			v := bounded.intern(vm, s)
+			if v.String() != s {
+				t.Fatalf("unexpected string %q", v.String())
+			}
+		}
+		if len(bounded.vals) != maxJSStringInternEntries {
+			t.Fatalf("expected bounded interner capped at %d, got %d", maxJSStringInternEntries, len(bounded.vals))
+		}
+	})
+
+	t.Run("slab_lazy_chunks_identity_unique_ptrs_and_cow", func(t *testing.T) {
+		vm := goja.New()
+		items := make([]grepManyHit, 1000)
+		for i := range items {
+			items[i] = grepManyHit{
+				File: fmt.Sprintf("pkg/file_%02d.go", i%10),
+				Line: i + 1,
+				Text: fmt.Sprintf("line %d", i+1),
+			}
+		}
+
+		arrObj, da := newTypedDynamicObjectArrayWithBackend(vm, items, newGrepManyHitSlab)
+		if da.slab != nil || da.cached != nil {
+			t.Fatalf("expected O(1) lazy creation with nil slab and nil cached")
+		}
+		if da.Len() != 1000 {
+			t.Fatalf("expected len 1000, got %d", da.Len())
+		}
+		if da.slab != nil {
+			t.Fatalf("Len() should not allocate slab")
+		}
+
+		// Partial access of first 5 elements allocates only chunk 0.
+		for i := range 5 {
+			v := da.Get(i)
+			if v == nil || v != da.Get(i) {
+				t.Fatalf("expected stable cached identity at %d", i)
+			}
+		}
+		slab, ok := da.slab.(*lazyViewSlab[grepManyHit, lazyGrepManyHit, *lazyGrepManyHit])
+		if !ok {
+			t.Fatalf("unexpected slab type %T", da.slab)
+		}
+		if len(slab.chunks) != (1000+lazyViewChunkSize-1)/lazyViewChunkSize {
+			t.Fatalf("unexpected chunk table len: %d", len(slab.chunks))
+		}
+		if slab.chunks[0] == nil {
+			t.Fatalf("expected chunk 0 to be allocated")
+		}
+		for c := 1; c < len(slab.chunks); c++ {
+			if slab.chunks[c] != nil {
+				t.Fatalf("expected chunk %d to remain nil on partial access", c)
+			}
+		}
+
+		// Access across multiple chunks (0..149) and verify unique exportVisitPtr per element.
+		ptrs := make(map[uintptr]int, 150)
+		for i := range 150 {
+			v := da.Get(i)
+			u, ok := v.Export().(dynamicObjectUnwrapper)
+			if !ok {
+				t.Fatalf("expected dynamicObjectUnwrapper at %d", i)
+			}
+			ptr := u.exportVisitPtr()
+			if prev, dup := ptrs[ptr]; dup {
+				t.Fatalf("duplicate exportVisitPtr %#x for elements %d and %d", ptr, prev, i)
+			}
+			ptrs[ptr] = i
+		}
+		if slab.chunks[2] == nil || slab.chunks[3] != nil {
+			t.Fatalf("expected chunks 0..2 allocated and chunk 3 nil")
+		}
+
+		// Verify JS identity, field values, and clean unwrap.
+		_ = vm.Set("arr", arrObj)
+		res, err := vm.RunString(`arr[0] === arr[0] && arr[64] === arr[64] && arr[64].line === 65 && arr[64].file === "pkg/file_04.go"`)
+		if err != nil || !res.ToBoolean() {
+			t.Fatalf("JS slab verification failed: res=%v err=%v", res, err)
+		}
+		if da.isDirty() {
+			t.Fatalf("expected unmutated slab array to remain clean")
+		}
+
+		// Verify COW Set materializes, clears slab, and does not mutate backing Go slice.
+		if !da.Set(0, vm.ToValue("replaced")) {
+			t.Fatalf("Set(0) failed")
+		}
+		if !da.isMutated || da.slab != nil {
+			t.Fatalf("expected materialize to set isMutated and clear slab")
+		}
+		if items[0].File != "pkg/file_00.go" || items[0].Line != 1 {
+			t.Fatalf("backing Go slice mutated: %+v", items[0])
+		}
+	})
+
+	t.Run("slab_pointer_slice_nil_elements", func(t *testing.T) {
+		vm := goja.New()
+		callers := []*callerEntry{nil, {File: "a.go", Caller: "Fn", StartLine: 1, EndLine: 5}}
+		arr := buildTypedJSArray(vm, callers)
+		_ = vm.Set("callers", arr)
+		v, err := vm.RunString(`callers[0] === null && callers[1].file === "a.go" && callers[1].caller === "Fn"`)
+		if err != nil || !v.ToBoolean() {
+			t.Fatalf("nil pointer element in slab array failed: v=%v err=%v", v, err)
+		}
+
+		fnEntries := []*grepFnEntry{nil, {Found: true, File: "b.go", Symbol: "Sym", StartLine: 2, EndLine: 8, Text: "body"}}
+		arr2 := buildTypedJSArray(vm, fnEntries)
+		_ = vm.Set("fnEntries", arr2)
+		v2, err := vm.RunString(`fnEntries[0] === null && fnEntries[1].found === true && fnEntries[1].symbol === "Sym"`)
+		if err != nil || !v2.ToBoolean() {
+			t.Fatalf("nil grepFnEntry element in slab array failed: v=%v err=%v", v2, err)
 		}
 	})
 }

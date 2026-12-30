@@ -6952,6 +6952,77 @@ func BenchmarkToJSArray_GrepManyHits500_IterateJS(b *testing.B) {
 	}
 }
 
+func BenchmarkToJSArray_GrepManyHits500_RepeatedFiles_IterateJS(b *testing.B) {
+	items := make([]grepManyHit, 500)
+	for i := range items {
+		items[i] = grepManyHit{
+			File: fmt.Sprintf("pkg/mod/file_%02d.go", i/50),
+			Line: (i % 50) + 1,
+			Text: "func example() error { return nil }",
+		}
+	}
+	props := map[string]any{"truncated": false}
+	vm := goja.New()
+	prog := goja.MustCompile("iter_repeated.js", `
+		(() => {
+			let sum = 0;
+			for (let i = 0; i < arr.length; i++) {
+				const h = arr[i];
+				sum += h.line + h.file.length;
+			}
+			return sum;
+		})();
+	`, false)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		arr := toJSArrayWithProps(vm, items, props)
+		_ = vm.Set("arr", arr)
+		_, err := vm.RunProgram(prog)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkToJSArray_SymHits500_RepeatedFields_IterateJS(b *testing.B) {
+	kinds := []string{"func", "method", "type", "const", "var"}
+	receivers := []string{"*Server", "*Client", "*Store", "", ""}
+	items := make([]symHit, 500)
+	for i := range items {
+		items[i] = symHit{
+			File:     fmt.Sprintf("pkg/service/file_%02d.go", i%10),
+			Name:     fmt.Sprintf("Handler%02d", i%25),
+			Kind:     kinds[i%len(kinds)],
+			Receiver: receivers[i%len(receivers)],
+			Line:     i + 1,
+			EndLine:  i + 20,
+		}
+	}
+	props := map[string]any{"truncated": false}
+	vm := goja.New()
+	prog := goja.MustCompile("iter_sym.js", `
+		(() => {
+			let sum = 0;
+			for (let i = 0; i < arr.length; i++) {
+				const s = arr[i];
+				sum += s.line + s.endLine + s.file.length + s.kind.length + s.name.length;
+			}
+			return sum;
+		})();
+	`, false)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		arr := toJSArrayWithProps(vm, items, props)
+		_ = vm.Set("arr", arr)
+		_, err := vm.RunProgram(prog)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func TestTypedDynamicArrayOperationsAndCOW(t *testing.T) {
 	t.Run("string_array_methods_and_cow_isolation", func(t *testing.T) {
 		vm := goja.New()
