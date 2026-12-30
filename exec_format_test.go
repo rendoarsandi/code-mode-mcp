@@ -1776,6 +1776,7 @@ func TestCompactInlineObjectPreservesAllKeysAndCachesFullJSON(t *testing.T) {
 			"path":    fmt.Sprintf("internal/account/file_%02d.go", i%21),
 			"row":     i*10 + 1,
 			"snippet": fmt.Sprintf("func (t *DailyPerformanceTracker) Method%02d(ctx context.Context) error {", i),
+			"meta":    map[string]any{"idx": i},
 		})
 	}
 	subOnlyHits := make([]map[string]any, 0, 75)
@@ -1784,6 +1785,7 @@ func TestCompactInlineObjectPreservesAllKeysAndCachesFullJSON(t *testing.T) {
 			"path":    fmt.Sprintf("internal/account/test_%02d_test.go", i%15),
 			"row":     i*12 + 5,
 			"snippet": `tracker := NewDailyPerformanceTracker("Paper", dir, nil, "")`,
+			"meta":    map[string]any{"idx": i},
 		})
 	}
 	exactFiles := make([]string, 0, 21)
@@ -2428,7 +2430,7 @@ func TestExecFormatOversizedNonMultilineSliceCompactionAndCaching(t *testing.T) 
 		Code: `
 			var out = [];
 			for (var i = 0; i < 220; i++) {
-				out.push({ id: i + 1, label: "item_" + i, payload: "some_long_identifier_value_" + i + "_for_json_slice_overflow" });
+				out.push({ id: i + 1, label: "item_" + i, payload: "some_long_identifier_value_" + i + "_for_json_slice_overflow", meta: { idx: i } });
 			}
 			out
 		`,
@@ -2569,13 +2571,14 @@ func TestExecFormatOversizedSearchSliceCompactionAndCaching(t *testing.T) {
 func TestExecFormatOversizedSingleKeyMapCompaction(t *testing.T) {
 	dir := t.TempDir()
 
-	// Case 1: Single-key map wrapping a large generic (non-search) slice.
+	// Case 1: Single-key map wrapping a large generic (non-search, non-tabular) slice.
 	hits := make([]map[string]any, 0, 200)
 	for i := range 200 {
 		hits = append(hits, map[string]any{
 			"path":    fmt.Sprintf("pkg/file_%02d.go", i%20),
 			"row":     i + 1,
 			"snippet": fmt.Sprintf("callSite(%03d, \"payload_string_for_compaction\")", i),
+			"meta":    map[string]any{"idx": i},
 		})
 	}
 	resSliceMap := ExecResult{
@@ -3646,12 +3649,14 @@ func TestExecFormatMultilineMapNestedSlicesPlainTextAndTokenSavings(t *testing.T
 
 func TestExecFormatMultilineMapNestedSlicesGuardrailsAndFallbacks(t *testing.T) {
 	makeLargeHits := func(extraKey string, lineVal any) []map[string]any {
-		out := make([]map[string]any, 0, 6)
-		for i := range 6 {
+		// Use 2 rows (>120B total) so fixtures exceed multilineMapMinSectionBytes
+		// while remaining non-tabular (<3 rows) for raw JSON fallback checks.
+		out := make([]map[string]any, 0, 2)
+		for i := range 2 {
 			m := map[string]any{
 				"file": "pkg/handler.go",
 				"line": lineVal,
-				"text": fmt.Sprintf("res := handleRequest(ctx, req_%02d)", i),
+				"text": fmt.Sprintf("res := handleRequestWithExtendedPayloadContext(ctx, req_%02d, opts)", i),
 			}
 			if extraKey != "" {
 				m[extraKey] = "preserve-me"
@@ -5483,4 +5488,402 @@ func TestExecFormatShellParallelAndJobsEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected filtered sh.jobs() output:\n%s", plainFiltered)
 	}
 }
+
+
+
+func TestExecFormatTabularSliceTSVCompactionAndTokenSavings(t *testing.T) {
+	dir := t.TempDir()
+
+	// Scenario 4a: 25-row fs.stat summary array from code_read.
+	for i := range 25 {
+		name := fmt.Sprintf("file_%02d.go", i)
+		content := fmt.Sprintf("package demo\n// file %d\nfunc F%02d() int { return %d }\n", i, i, i)
+		mustWriteFile(t, filepath.Join(dir, name), content)
+	}
+	resStat := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `
+			fs.glob("*.go").sort().map(function(p) {
+				var st = fs.stat(p);
+				return { path: p, size: st.size, lines: st.lines, isDir: st.isDir, exists: st.exists };
+			})
+		`,
+	})
+	if resStat.Error != "" {
+		t.Fatalf("fs.stat summary script failed: %s", resStat.Error)
+	}
+	tsvStat := renderInlineResult(resStat.Result)
+	jsonStat := marshalCompactNoEscape(resStat.Result)
+	linesStat := strings.Split(tsvStat, "\n")
+	if len(linesStat) != 26 {
+		t.Fatalf("expected 1 header + 25 rows = 26 lines, got %d:\n%s", len(linesStat), tsvStat)
+	}
+	if linesStat[0] != "exists\tisDir\tlines\tpath\tsize" {
+		t.Fatalf("expected alphabetically sorted TSV header, got %q", linesStat[0])
+	}
+	if !strings.HasPrefix(linesStat[1], "true\tfalse\t4\tfile_00.go\t") {
+		t.Fatalf("unexpected first TSV row: %q", linesStat[1])
+	}
+	tsvStatTok := bench.EstimateTokens(tsvStat)
+	jsonStatTok := bench.EstimateTokens(jsonStat)
+	statSavings := float64(jsonStatTok-tsvStatTok) / float64(jsonStatTok)
+	t.Logf("25-row fs.stat TSV: %dB (%d tok) vs JSON: %dB (%d tok), token savings=%.1f%%",
+		len(tsvStat), tsvStatTok, len(jsonStat), jsonStatTok, statSavings*100)
+	if statSavings < 0.55 {
+		t.Fatalf("expected >= 55%% token savings on 25-row fs.stat table, got %.1f%%", statSavings*100)
+	}
+
+	// Scenario 4b: 15-row {file, lines, symbols, todoCount} audit array from code_exec.
+	resAudit := runCodeExec(ExecRequest{
+		ReadOnly: false,
+		Cwd:      dir,
+		Code: `
+			var rows = [];
+			for (var i = 0; i < 15; i++) {
+				rows.push({
+					file: "pkg/module_" + (i < 10 ? "0" : "") + i + ".go",
+					lines: 120 + i * 17,
+					symbols: 5 + (i % 7),
+					todoCount: i % 3 === 0 ? null : i % 4
+				});
+			}
+			rows
+		`,
+	})
+	if resAudit.Error != "" {
+		t.Fatalf("audit summary script failed: %s", resAudit.Error)
+	}
+	tsvAudit := renderInlineResult(resAudit.Result)
+	jsonAudit := marshalCompactNoEscape(resAudit.Result)
+	linesAudit := strings.Split(tsvAudit, "\n")
+	if len(linesAudit) != 16 {
+		t.Fatalf("expected 1 header + 15 rows = 16 lines, got %d:\n%s", len(linesAudit), tsvAudit)
+	}
+	if linesAudit[0] != "file\tlines\tsymbols\ttodoCount" {
+		t.Fatalf("expected sorted TSV header, got %q", linesAudit[0])
+	}
+	if linesAudit[1] != "pkg/module_00.go\t120\t5\tnull" {
+		t.Fatalf("expected nil rendered as null in TSV row, got %q", linesAudit[1])
+	}
+	if linesAudit[2] != "pkg/module_01.go\t137\t6\t1" {
+		t.Fatalf("unexpected second audit TSV row: %q", linesAudit[2])
+	}
+	tsvAuditTok := bench.EstimateTokens(tsvAudit)
+	jsonAuditTok := bench.EstimateTokens(jsonAudit)
+	auditSavings := float64(jsonAuditTok-tsvAuditTok) / float64(jsonAuditTok)
+	t.Logf("15-row audit TSV: %dB (%d tok) vs JSON: %dB (%d tok), token savings=%.1f%%",
+		len(tsvAudit), tsvAuditTok, len(jsonAudit), jsonAuditTok, auditSavings*100)
+	if auditSavings < 0.55 {
+		t.Fatalf("expected >= 55%% token savings on 15-row audit table, got %.1f%%", auditSavings*100)
+	}
+}
+
+func TestExecFormatTabularSliceNestedMultilineMap(t *testing.T) {
+	dir := t.TempDir()
+
+	// Eligible nested flat-object array >= 120 bytes promotes to === <key> === TSV section.
+	rows := make([]map[string]any, 0, 8)
+	for i := range 8 {
+		rows = append(rows, map[string]any{
+			"file":  fmt.Sprintf("pkg/handler_%02d.go", i),
+			"lines": 100 + i*10,
+			"ok":    i%2 == 0,
+		})
+	}
+	val := map[string]any{
+		"total": len(rows),
+		"files": rows,
+	}
+	if !shouldRenderMultilineMap(val) {
+		t.Fatalf("expected map with >=120B nested tabular slice to promote via classifyMultilineMap")
+	}
+	got := renderInlineResult(val)
+	wantPrefix := "=== files ===\nfile\tlines\tok\npkg/handler_00.go\t100\ttrue\n"
+	if !strings.HasPrefix(got, wantPrefix) {
+		t.Fatalf("expected promoted TSV section prefix %q, got:\n%s", wantPrefix, got)
+	}
+	if !strings.HasSuffix(got, "\ntotal: 8") {
+		t.Fatalf("expected sibling scalar key preserved, got:\n%s", got)
+	}
+
+	// Small nested tabular slice < 120 bytes stays compact JSON.
+	tinyMap := map[string]any{
+		"total": 3,
+		"rows": []map[string]any{
+			{"a": 1, "b": "x"},
+			{"a": 2, "b": "y"},
+			{"a": 3, "b": "z"},
+		},
+	}
+	if shouldRenderMultilineMap(tinyMap) {
+		t.Fatalf("expected <120B nested tabular slice to stay compact JSON")
+	}
+	if gotTiny := renderInlineResult(tinyMap); gotTiny != marshalCompactNoEscape(tinyMap) {
+		t.Fatalf("expected compact JSON for tiny nested table:\ngot:  %s\nwant: %s", gotTiny, marshalCompactNoEscape(tinyMap))
+	}
+
+	// Oversized nested tabular slice inside a map compacts with preserved header and caches full TSV.
+	bigRows := make([]map[string]any, 0, 220)
+	for i := range 220 {
+		bigRows = append(bigRows, map[string]any{
+			"file":    fmt.Sprintf("internal/pkg/service_worker_%03d.go", i),
+			"lines":   200 + i,
+			"symbols": 10 + (i % 9),
+			"status":  "checked_ok_long_payload_value",
+		})
+	}
+	res := ExecResult{
+		Result: map[string]any{
+			"summary": "audit complete",
+			"table":   bigRows,
+		},
+		DurationMs:  5,
+		maxOut:      defaultMaxOutByte,
+		resolvedCwd: dir,
+	}
+	cacheTruncatedInlineResult(&res, "sess-nested-tsv", dir)
+	if res.resultOutputId == "" {
+		t.Fatalf("expected oversized nested TSV map to cache full output")
+	}
+	formatted := formatExecResult(res)
+	if len(formatted) > maxOutByteLimit {
+		t.Fatalf("oversized nested TSV map exceeded %d bytes: got %d", maxOutByteLimit, len(formatted))
+	}
+	for _, want := range []string{
+		"summary: \"audit complete\"",
+		"=== table ===\nfile\tlines\tstatus\tsymbols\n",
+		"internal/pkg/service_worker_000.go\t200\tchecked_ok_long_payload_value\t10",
+		"... (+",
+		" more items)\n",
+		"internal/pkg/service_worker_219.go\t419\tchecked_ok_long_payload_value\t13",
+		"(all 2 keys preserved)",
+	} {
+		if !strings.Contains(formatted, want) {
+			t.Fatalf("expected %q in compacted nested TSV map, got:\n%s", want, formatted[:min(400, len(formatted))])
+		}
+	}
+	cached, ok := globalOutputCache.get(res.resultOutputId, "sess-nested-tsv", dir)
+	if !ok || !strings.Contains(cached, "internal/pkg/service_worker_110.go\t310\t") {
+		t.Fatalf("expected full uncompacted TSV map in cache, ok=%v len=%d", ok, len(cached))
+	}
+}
+
+func TestExecFormatTabularSliceEdgeCaseFallbacks(t *testing.T) {
+	makeWideRow := func(cols, idx int) map[string]any {
+		m := make(map[string]any, cols)
+		for c := range cols {
+			m[fmt.Sprintf("c%02d", c)] = idx + c
+		}
+		return m
+	}
+	wide17 := []map[string]any{makeWideRow(17, 0), makeWideRow(17, 1), makeWideRow(17, 2)}
+
+	cases := []struct {
+		name string
+		val  any
+	}{
+		{
+			name: "fewer_than_3_rows_1",
+			val:  []map[string]any{{"a": 1, "b": "x"}},
+		},
+		{
+			name: "fewer_than_3_rows_2",
+			val:  []map[string]any{{"a": 1, "b": "x"}, {"a": 2, "b": "y"}},
+		},
+		{
+			name: "single_column",
+			val:  []map[string]any{{"a": 1}, {"a": 2}, {"a": 3}},
+		},
+		{
+			name: "more_than_16_columns",
+			val:  wide17,
+		},
+		{
+			name: "mismatched_keys",
+			val: []map[string]any{
+				{"a": 1, "b": "x"},
+				{"a": 2, "c": "y"},
+				{"a": 3, "b": "z"},
+			},
+		},
+		{
+			name: "different_key_count",
+			val: []map[string]any{
+				{"a": 1, "b": "x"},
+				{"a": 2, "b": "y", "c": true},
+				{"a": 3, "b": "z"},
+			},
+		},
+		{
+			name: "nested_object_value",
+			val: []map[string]any{
+				{"a": 1, "meta": map[string]any{"k": "v"}},
+				{"a": 2, "meta": map[string]any{"k": "v2"}},
+				{"a": 3, "meta": map[string]any{"k": "v3"}},
+			},
+		},
+		{
+			name: "nested_slice_value",
+			val: []map[string]any{
+				{"a": 1, "tags": []string{"x"}},
+				{"a": 2, "tags": []string{"y"}},
+				{"a": 3, "tags": []string{"z"}},
+			},
+		},
+		{
+			name: "embedded_tab_in_value",
+			val: []map[string]any{
+				{"a": 1, "b": "ok"},
+				{"a": 2, "b": "has\ttab"},
+				{"a": 3, "b": "ok"},
+			},
+		},
+		{
+			name: "embedded_lf_in_value",
+			val: []map[string]any{
+				{"a": 1, "b": "ok"},
+				{"a": 2, "b": "has\nnewline"},
+				{"a": 3, "b": "ok"},
+			},
+		},
+		{
+			name: "embedded_cr_in_value",
+			val: []map[string]any{
+				{"a": 1, "b": "ok"},
+				{"a": 2, "b": "has\rcarriage"},
+				{"a": 3, "b": "ok"},
+			},
+		},
+		{
+			name: "embedded_tab_in_key",
+			val: []map[string]any{
+				{"a\tb": 1, "c": "x"},
+				{"a\tb": 2, "c": "y"},
+				{"a\tb": 3, "c": "z"},
+			},
+		},
+		{
+			name: "embedded_newline_in_key",
+			val: []map[string]any{
+				{"a\nb": 1, "c": "x"},
+				{"a\nb": 2, "c": "y"},
+				{"a\nb": 3, "c": "z"},
+			},
+		},
+		{
+			name: "nil_map_element",
+			val: []map[string]any{
+				{"a": 1, "b": "x"},
+				nil,
+				{"a": 3, "b": "z"},
+			},
+		},
+		{
+			name: "heterogeneous_any_slice",
+			val: []any{
+				map[string]any{"a": 1, "b": "x"},
+				"not_a_map",
+				map[string]any{"a": 3, "b": "z"},
+			},
+		},
+		{
+			name: "nan_float_value",
+			val: []map[string]any{
+				{"a": 1, "b": math.NaN()},
+				{"a": 2, "b": 1.5},
+				{"a": 3, "b": 2.5},
+			},
+		},
+		{
+			name: "inf_float_value",
+			val: []map[string]any{
+				{"a": 1, "b": math.Inf(1)},
+				{"a": 2, "b": 1.5},
+				{"a": 3, "b": 2.5},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, ok := extractTabularSlice(tc.val); ok {
+				t.Fatalf("%s: expected extractTabularSlice to reject fixture", tc.name)
+			}
+			got := renderInlineResult(tc.val)
+			want := marshalCompactNoEscape(tc.val)
+			if got != want {
+				t.Fatalf("%s: expected exact JSON fallback:\ngot:  %s\nwant: %s", tc.name, got, want)
+			}
+		})
+	}
+
+	// Built-in search slice shapes (e.g. grep hits as []map[string]any) must retain priority over TSV.
+	grepMaps := []map[string]any{
+		{"file": "a.go", "line": 1, "text": "alpha()"},
+		{"file": "a.go", "line": 2, "text": "beta()"},
+		{"file": "b.go", "line": 5, "text": "gamma()"},
+	}
+	gotGrep := renderInlineResult(grepMaps)
+	if !strings.HasPrefix(gotGrep, "a.go:\n1: alpha()\n2: beta()\nb.go:\n5: gamma()") {
+		t.Fatalf("expected built-in grep renderer to take priority over TSV, got:\n%s", gotGrep)
+	}
+}
+
+func TestExecFormatOversizedTabularSliceCompactionAndCaching(t *testing.T) {
+	dir := t.TempDir()
+
+	res := runCodeExec(ExecRequest{
+		ReadOnly: true,
+		Cwd:      dir,
+		Code: `
+			var rows = [];
+			for (var i = 0; i < 240; i++) {
+				rows.push({
+					id: i + 1,
+					path: "internal/service/module_" + i + "/handler_worker.go",
+					lines: 100 + i * 3,
+					status: "verified_clean_payload_row_" + i
+				});
+			}
+			rows
+		`,
+	})
+	if res.Error != "" {
+		t.Fatalf("oversized tabular script failed: %s", res.Error)
+	}
+	if res.resultOutputId == "" {
+		t.Fatalf("expected oversized TSV table to cache full output in resultOutputId")
+	}
+	formatted := formatExecResult(res)
+	if len(formatted) > maxOutByteLimit {
+		t.Fatalf("compacted TSV table exceeded %d bytes: got %d", maxOutByteLimit, len(formatted))
+	}
+	for _, want := range []string{
+		"=> id\tlines\tpath\tstatus\n",
+		"1\t100\tinternal/service/module_0/handler_worker.go\tverified_clean_payload_row_0\n",
+		"\n... (+",
+		" more items)\n",
+		"240\t817\tinternal/service/module_239/handler_worker.go\tverified_clean_payload_row_239\n",
+		"/240 items shown)",
+		"outputOffset: 0",
+	} {
+		if !strings.Contains(formatted, want) {
+			t.Fatalf("expected %q in compacted TSV output:\nhead:\n%s\ntail:\n%s",
+				want, formatted[:min(300, len(formatted))], formatted[max(0, len(formatted)-300):])
+		}
+	}
+	cached, ok := globalOutputCache.get(res.resultOutputId, res.SessionId, dir)
+	if !ok {
+		t.Fatalf("expected full TSV table cached under %q", res.resultOutputId)
+	}
+	if cached != renderInlineResult(res.Result) {
+		t.Fatalf("cached output does not match full uncompacted TSV rendering (cached=%dB, full=%dB)",
+			len(cached), len(renderInlineResult(res.Result)))
+	}
+	if !strings.HasPrefix(cached, "id\tlines\tpath\tstatus\n") || !strings.Contains(cached, "\n120\t457\t") {
+		t.Fatalf("expected full uncompacted TSV rows in cache")
+	}
+}
+
 

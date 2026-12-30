@@ -720,7 +720,7 @@ func TestHeadTailTruncationOutputCursorOutBudgetAndResultBound(t *testing.T) {
 	resObj := runCodeExec(ExecRequest{
 		Cwd:        tmp,
 		MaxOutByte: 1200,
-		Code:       `var arr = []; for (var i = 0; i < 120; i++) arr.push({ i: i, v: "item_" + i }); ({ items: arr });`,
+		Code:       `var arr = []; for (var i = 0; i < 120; i++) arr.push({ i: i, v: "item_" + i, meta: { idx: i } }); ({ items: arr });`,
 	})
 	objFmt := formatExecResult(resObj)
 	if resObj.resultOutputId == "" || !strings.Contains(objFmt, `outputId: "`+resObj.resultOutputId+`"`) || !strings.Contains(objFmt, "outputOffset: 0") || len(objFmt) > 1200 {
