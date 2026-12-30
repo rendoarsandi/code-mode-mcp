@@ -96,10 +96,11 @@ type ExecResult struct {
 	resolvedCwd       string
 	resultOutputId    string
 	errorOutputId     string
-	renderedResult    string
-	renderedMapFields []renderedMapFieldSpan
-	classifiedMap     *classifiedMultilineMap
-	hasRenderedResult bool
+	renderedResult     string
+	renderedMapFields  []renderedMapFieldSpan
+	classifiedMap      *classifiedMultilineMap
+	hasRenderedResult  bool
+	renderedDiffsShown int
 }
 
 type sandbox struct {

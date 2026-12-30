@@ -681,6 +681,19 @@ func estimateSearchSliceBytes(ss searchSlice) int {
 				total += 2 + len(e.Error)
 			}
 		}
+	case searchSliceEditResults:
+		for i, e := range ss.editResults {
+			if i > 0 {
+				total++
+			}
+			total += len(e.File) + 16
+			if e.HasEditsApplied {
+				total += 16
+			}
+			if e.Error != "" {
+				total += 2 + len(e.Error)
+			}
+		}
 	}
 	return total
 }
@@ -2013,12 +2026,28 @@ const (
 	searchSliceZipEntries
 	searchSliceZipGrep
 	searchSliceEditFiles
+	searchSliceEditResults
 )
 
 type editFileItem struct {
 	File        string
 	Occurrences int
 	Error       string
+}
+
+type editResultItem struct {
+	File            string
+	Ok              bool
+	Changed         bool
+	DryRun          bool
+	Occurrences     int
+	HasOccurrences  bool
+	EditsApplied    int
+	HasEditsApplied bool
+	StartLine       int
+	EndLine         int
+	HasLineRange    bool
+	Error           string
 }
 
 type searchSymbolItem struct {
@@ -2031,14 +2060,15 @@ type searchSymbolItem struct {
 }
 
 type searchSlice struct {
-	kind       searchSliceKind
-	symbols    []searchSymbolItem
-	grep       []grepHit
-	grepMany   []grepManyResult
-	callers    []callerEntry
-	findSymbol []symHit
-	zipEntries []zipEntryInfo
-	editFiles  []editFileItem
+	kind        searchSliceKind
+	symbols     []searchSymbolItem
+	grep        []grepHit
+	grepMany    []grepManyResult
+	callers     []callerEntry
+	findSymbol  []symHit
+	zipEntries  []zipEntryInfo
+	editFiles   []editFileItem
+	editResults []editResultItem
 }
 
 const maxExactFloat64Int = 1<<53 - 1
@@ -2289,6 +2319,98 @@ func extractEditFileMapItem(m map[string]any) (editFileItem, bool) {
 		return editFileItem{File: file, Occurrences: occ, Error: errMsg}, true
 	}
 	return editFileItem{File: file, Occurrences: occ}, true
+}
+
+func extractEditResultMapItem(m map[string]any) (editResultItem, bool) {
+	if len(m) < 4 || len(m) > 7 {
+		return editResultItem{}, false
+	}
+	var item editResultItem
+	var hasFile, hasOk, hasChanged, hasDryRun, hasStart, hasEnd bool
+	for k, v := range m {
+		switch k {
+		case "file":
+			s, ok := v.(string)
+			if !ok || s == "" {
+				return editResultItem{}, false
+			}
+			item.File = s
+			hasFile = true
+		case "ok":
+			b, ok := v.(bool)
+			if !ok {
+				return editResultItem{}, false
+			}
+			item.Ok = b
+			hasOk = true
+		case "changed":
+			b, ok := v.(bool)
+			if !ok {
+				return editResultItem{}, false
+			}
+			item.Changed = b
+			hasChanged = true
+		case "dryRun":
+			b, ok := v.(bool)
+			if !ok {
+				return editResultItem{}, false
+			}
+			item.DryRun = b
+			hasDryRun = true
+		case "occurrences":
+			n, ok := extractExactIntFromAny(v)
+			if !ok {
+				return editResultItem{}, false
+			}
+			item.Occurrences = n
+			item.HasOccurrences = true
+		case "editsApplied":
+			n, ok := extractExactIntFromAny(v)
+			if !ok {
+				return editResultItem{}, false
+			}
+			item.EditsApplied = n
+			item.HasEditsApplied = true
+		case "startLine":
+			n, ok := extractExactIntFromAny(v)
+			if !ok {
+				return editResultItem{}, false
+			}
+			item.StartLine = n
+			hasStart = true
+		case "endLine":
+			n, ok := extractExactIntFromAny(v)
+			if !ok {
+				return editResultItem{}, false
+			}
+			item.EndLine = n
+			hasEnd = true
+		case "error":
+			s, ok := v.(string)
+			if !ok {
+				return editResultItem{}, false
+			}
+			item.Error = s
+		default:
+			return editResultItem{}, false
+		}
+	}
+	if !hasFile || !hasOk || !hasChanged || !hasDryRun {
+		return editResultItem{}, false
+	}
+	if hasStart != hasEnd {
+		return editResultItem{}, false
+	}
+	if hasStart {
+		item.HasLineRange = true
+	}
+	if item.HasOccurrences && item.HasLineRange {
+		return editResultItem{}, false
+	}
+	if item.Changed && !item.HasOccurrences && !item.HasLineRange {
+		return editResultItem{}, false
+	}
+	return item, true
 }
 
 func extractGrepManyHitsFromAny(v any) ([]grepManyHit, bool) {
@@ -2582,6 +2704,13 @@ func detectMapSearchSliceKind(m map[string]any) searchSliceKind {
 		if _, hasText := m["text"]; hasText {
 			return searchSliceGrep
 		}
+		if _, hasOk := m["ok"]; hasOk {
+			if _, hasChanged := m["changed"]; hasChanged {
+				if _, hasDryRun := m["dryRun"]; hasDryRun {
+					return searchSliceEditResults
+				}
+			}
+		}
 		if _, hasOcc := m["occurrences"]; hasOcc {
 			return searchSliceEditFiles
 		}
@@ -2727,6 +2856,21 @@ func extractSearchSliceFromMaps(maps []map[string]any) (searchSlice, bool) {
 			out[i] = item
 		}
 		return searchSlice{kind: searchSliceEditFiles, editFiles: out}, true
+	case searchSliceEditResults:
+		first, ok := extractEditResultMapItem(maps[0])
+		if !ok {
+			return searchSlice{}, false
+		}
+		out := make([]editResultItem, len(maps))
+		out[0] = first
+		for i := 1; i < len(maps); i++ {
+			item, ok := extractEditResultMapItem(maps[i])
+			if !ok {
+				return searchSlice{}, false
+			}
+			out[i] = item
+		}
+		return searchSlice{kind: searchSliceEditResults, editResults: out}, true
 	default:
 		return searchSlice{}, false
 	}
@@ -2786,6 +2930,12 @@ func isValidSearchSlice(ss searchSlice) bool {
 		}
 	case searchSliceEditFiles:
 		for _, e := range ss.editFiles {
+			if hasPlainTextNewline(e.File) || hasPlainTextNewline(e.Error) {
+				return false
+			}
+		}
+	case searchSliceEditResults:
+		for _, e := range ss.editResults {
 			if hasPlainTextNewline(e.File) || hasPlainTextNewline(e.Error) {
 				return false
 			}
@@ -3328,6 +3478,25 @@ func extractSearchSliceUnchecked(v any) (searchSlice, bool) {
 					out[i] = item
 				}
 				return searchSlice{kind: searchSliceEditFiles, editFiles: out}, true
+			case searchSliceEditResults:
+				firstItem, ok := extractEditResultMapItem(first)
+				if !ok {
+					return searchSlice{}, false
+				}
+				out := make([]editResultItem, len(s))
+				out[0] = firstItem
+				for i := 1; i < len(s); i++ {
+					m, ok := s[i].(map[string]any)
+					if !ok {
+						return searchSlice{}, false
+					}
+					item, ok := extractEditResultMapItem(m)
+					if !ok {
+						return searchSlice{}, false
+					}
+					out[i] = item
+				}
+				return searchSlice{kind: searchSliceEditResults, editResults: out}, true
 			default:
 				return searchSlice{}, false
 			}
@@ -3518,6 +3687,45 @@ func writeEditFileItem(b *strings.Builder, item editFileItem) {
 	}
 }
 
+func writeEditResultItem(b *strings.Builder, item editResultItem) {
+	b.WriteString(item.File)
+	b.WriteString(" (")
+	wrotePart := false
+	writeSep := func() {
+		if wrotePart {
+			b.WriteString(", ")
+		}
+		wrotePart = true
+	}
+	if item.HasLineRange {
+		writeSep()
+		b.WriteString("lines ")
+		appendInt(b, int64(item.StartLine))
+		b.WriteByte('-')
+		appendInt(b, int64(item.EndLine))
+	} else if item.HasOccurrences {
+		writeSep()
+		appendInt(b, int64(item.Occurrences))
+	}
+	if item.HasEditsApplied {
+		writeSep()
+		b.WriteString("editsApplied=")
+		appendInt(b, int64(item.EditsApplied))
+	}
+	if !item.Ok || item.Error != "" {
+		writeSep()
+		b.WriteString("error")
+	} else if !item.Changed {
+		writeSep()
+		b.WriteString("unchanged")
+	}
+	b.WriteByte(')')
+	if item.Error != "" {
+		b.WriteString(": ")
+		b.WriteString(item.Error)
+	}
+}
+
 func renderSearchSliceFull(s searchSlice) string {
 	var b strings.Builder
 	switch s.kind {
@@ -3571,6 +3779,14 @@ func renderSearchSliceFull(s searchSlice) string {
 				b.WriteByte('\n')
 			}
 			writeEditFileItem(&b, e)
+		}
+	case searchSliceEditResults:
+		b.Grow(len(s.editResults) * 36)
+		for i, e := range s.editResults {
+			if i > 0 {
+				b.WriteByte('\n')
+			}
+			writeEditResultItem(&b, e)
 		}
 	}
 	return b.String()
@@ -3843,6 +4059,12 @@ func compactSearchSliceForBudget(s searchSlice, budget int) (string, int, bool, 
 		return compactPlainBlocksForBudget(len(s.editFiles), budget, func(i int) string {
 			var b strings.Builder
 			writeEditFileItem(&b, s.editFiles[i])
+			return b.String()
+		})
+	case searchSliceEditResults:
+		return compactPlainBlocksForBudget(len(s.editResults), budget, func(i int) string {
+			var b strings.Builder
+			writeEditResultItem(&b, s.editResults[i])
 			return b.String()
 		})
 	default:

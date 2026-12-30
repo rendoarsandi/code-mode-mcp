@@ -4674,3 +4674,359 @@ func TestExecFormatCheckAndCheckAllEndToEndJSCompatAndTokenSavings(t *testing.T)
 	}
 }
 
+func TestExecFormatDeduplicateEditDiffsAndCompactArrays(t *testing.T) {
+	seedServiceFiles := func(t *testing.T, dir string, n int) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(dir, "pkg"), 0o755); err != nil {
+			t.Fatalf("mkdir pkg: %v", err)
+		}
+		for i := 1; i <= n; i++ {
+			rel := fmt.Sprintf("pkg/service_%d.go", i)
+			content := fmt.Sprintf(
+				"package pkg\n\nfunc Handle%d() string {\n\tconst mode = \"legacy\"\n\treturn mode\n}\n",
+				i,
+			)
+			mustWriteFile(t, filepath.Join(dir, rel), content)
+		}
+	}
+
+	t.Run("single_edit_and_editLines_across_diff_modes", func(t *testing.T) {
+		modes := []struct {
+			name     string
+			diffMode string
+			dryRun   bool
+			wantDiff bool
+		}{
+			{name: "stat", diffMode: "stat", dryRun: false, wantDiff: true},
+			{name: "compact", diffMode: "compact", dryRun: false, wantDiff: true},
+			{name: "auto", diffMode: "auto", dryRun: false, wantDiff: true},
+			{name: "full", diffMode: "full", dryRun: false, wantDiff: true},
+			{name: "dryRun", diffMode: "", dryRun: true, wantDiff: true},
+			{name: "none", diffMode: "none", dryRun: false, wantDiff: false},
+		}
+		for _, tc := range modes {
+			t.Run(tc.name+"_fs_edit", func(t *testing.T) {
+				dir := t.TempDir()
+				seedServiceFiles(t, dir, 1)
+				res := runCodeExec(ExecRequest{
+					Cwd:      dir,
+					DiffMode: tc.diffMode,
+					DryRun:   tc.dryRun,
+					Code:     `return fs.edit("pkg/service_1.go", "\"legacy\"", "\"modern\"");`,
+				})
+				if res.Error != "" {
+					t.Fatalf("unexpected error: %s", res.Error)
+				}
+				// res.Result in memory must NOT be mutated (still carries "diff" when diffMode != "none").
+				m, ok := res.Result.(map[string]any)
+				if !ok {
+					t.Fatalf("expected map[string]any result, got %T", res.Result)
+				}
+				_, hasInMemDiff := m["diff"]
+				if hasInMemDiff != tc.wantDiff {
+					t.Fatalf("in-memory res.Result[diff] presence=%v, want %v", hasInMemDiff, tc.wantDiff)
+				}
+
+				formatted := formatExecResult(res)
+				if len(formatted) > maxOutByteLimit {
+					t.Fatalf("formatted exceeded %d bytes: %d", maxOutByteLimit, len(formatted))
+				}
+				if strings.Contains(formatted, `"diff":`) {
+					t.Fatalf("expected inline diff to be deduplicated, got:\n%s", formatted)
+				}
+				if tc.wantDiff {
+					if !strings.Contains(formatted, "--- diffs ---\n") {
+						t.Fatalf("expected --- diffs --- section, got:\n%s", formatted)
+					}
+					if strings.Count(formatted, "pkg/service_1.go") < 2 {
+						t.Fatalf("expected file path in inline metadata and diffs, got:\n%s", formatted)
+					}
+				} else if strings.Contains(formatted, "--- diffs ---") {
+					t.Fatalf("unexpected --- diffs --- in diffMode=none:\n%s", formatted)
+				}
+				if tc.dryRun {
+					// Verify single dryRun response matches ~351B / ~149 tokens target.
+					if len(formatted) > 420 {
+						t.Fatalf("expected single dryRun fs.edit <= 420 bytes, got %d bytes:\n%s", len(formatted), formatted)
+					}
+					if strings.Count(formatted, "--- a/pkg/service_1.go") != 1 {
+						t.Fatalf("expected unified diff exactly once, got:\n%s", formatted)
+					}
+				}
+			})
+
+			t.Run(tc.name+"_fs_editLines", func(t *testing.T) {
+				dir := t.TempDir()
+				seedServiceFiles(t, dir, 1)
+				res := runCodeExec(ExecRequest{
+					Cwd:      dir,
+					DiffMode: tc.diffMode,
+					DryRun:   tc.dryRun,
+					Code:     `return fs.editLines("pkg/service_1.go", 4, 4, "\tconst mode = \"modern\"");`,
+				})
+				if res.Error != "" {
+					t.Fatalf("unexpected error: %s", res.Error)
+				}
+				formatted := formatExecResult(res)
+				if strings.Contains(formatted, `"diff":`) {
+					t.Fatalf("expected inline diff to be deduplicated for editLines, got:\n%s", formatted)
+				}
+				if tc.wantDiff && !strings.Contains(formatted, "--- diffs ---\n") {
+					t.Fatalf("expected --- diffs --- section for editLines, got:\n%s", formatted)
+				}
+			})
+		}
+	})
+
+	t.Run("four_file_batch_edit_stat_and_dryRun_token_savings", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			diffMode string
+			dryRun   bool
+		}{
+			{name: "stat", diffMode: "stat", dryRun: false},
+			{name: "dryRun", diffMode: "", dryRun: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				seedServiceFiles(t, dir, 4)
+				res := runCodeExec(ExecRequest{
+					Cwd:      dir,
+					DiffMode: tc.diffMode,
+					DryRun:   tc.dryRun,
+					Code: `
+						const files = ["pkg/service_1.go", "pkg/service_2.go", "pkg/service_3.go", "pkg/service_4.go"];
+						return files.map(f => fs.edit(f, "\"legacy\"", "\"modern\""));
+					`,
+				})
+				if res.Error != "" {
+					t.Fatalf("unexpected error: %s", res.Error)
+				}
+				formatted := formatExecResult(res)
+				if strings.Contains(formatted, `"diff":`) || strings.Contains(formatted, `\"`) || strings.Contains(formatted, `\n`) {
+					t.Fatalf("expected compact plain-text batch summary with no escaped JSON or inline diff, got:\n%s", formatted)
+				}
+				for i := 1; i <= 4; i++ {
+					wantLine := fmt.Sprintf("pkg/service_%d.go (1)", i)
+					if !strings.Contains(formatted, wantLine) {
+						t.Fatalf("expected compact line %q in output:\n%s", wantLine, formatted)
+					}
+				}
+				if !strings.Contains(formatted, "--- diffs ---\n") {
+					t.Fatalf("expected --- diffs --- block, got:\n%s", formatted)
+				}
+
+				// Compare against legacy uncompacted JSON + duplicate diffs baseline.
+				legacyBaseline := "=> " + marshalCompactNoEscape(res.Result) + "\n" + renderExecDiffsBudgeted(res.Diffs, maxOutByteLimit) + formatExecMeta(res)
+				gotTok := bench.EstimateTokens(formatted)
+				baseTok := bench.EstimateTokens(legacyBaseline)
+				savings := float64(baseTok-gotTok) / float64(baseTok)
+				t.Logf("4-file batch %s: got=%dB (%d tok) vs legacy=%dB (%d tok), savings=%.1f%%",
+					tc.name, len(formatted), gotTok, len(legacyBaseline), baseTok, savings*100)
+				if savings < 0.50 {
+					t.Fatalf("expected >= 50%% token savings on 4-file batch %s, got %.1f%% (got=%d tok, legacy=%d tok)\nformatted:\n%s",
+						tc.name, savings*100, gotTok, baseTok, formatted)
+				}
+			})
+		}
+	})
+
+	t.Run("mixed_batch_changed_unchanged_soft_failed", func(t *testing.T) {
+		dir := t.TempDir()
+		seedServiceFiles(t, dir, 3)
+		res := runCodeExec(ExecRequest{
+			Cwd:      dir,
+			DiffMode: "stat",
+			Code: `
+				return [
+					fs.edit("pkg/service_1.go", "\"legacy\"", "\"modern\""),
+					fs.edit("pkg/service_2.go", "\"legacy\"", "\"legacy\""),
+					fs.edit("pkg/service_3.go", "nonexistent_token", "x", { soft: true }),
+				];
+			`,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		formatted := formatExecResult(res)
+		for _, want := range []string{
+			"pkg/service_1.go (1)",
+			"pkg/service_2.go (0, unchanged)",
+			"pkg/service_3.go (0, error):",
+			"--- diffs ---\npkg/service_1.go (+1/-1 lines)",
+		} {
+			if !strings.Contains(formatted, want) {
+				t.Fatalf("expected %q in formatted output:\n%s", want, formatted)
+			}
+		}
+
+		// Mixed batch for fs.editLines (changed + unchanged + soft-failed).
+		resLines := runCodeExec(ExecRequest{
+			Cwd:      dir,
+			DiffMode: "stat",
+			Code: `
+				return [
+					fs.editLines("pkg/service_2.go", 4, 4, "\tconst mode = \"modern\""),
+					fs.editLines("pkg/service_3.go", 4, 4, "\tconst mode = \"legacy\""),
+					fs.editLines("pkg/service_3.go", 99, 100, "x", { soft: true }),
+				];
+			`,
+		})
+		if resLines.Error != "" {
+			t.Fatalf("unexpected error: %s", resLines.Error)
+		}
+		formattedLines := formatExecResult(resLines)
+		for _, want := range []string{
+			"pkg/service_2.go (lines 4-4)",
+			"pkg/service_3.go (unchanged)",
+			"pkg/service_3.go (error): fs.editLines: invalid line range",
+			"--- diffs ---\npkg/service_2.go (+1/-1 lines)",
+		} {
+			if !strings.Contains(formattedLines, want) {
+				t.Fatalf("expected %q in editLines formatted output:\n%s", want, formattedLines)
+			}
+		}
+	})
+
+	t.Run("js_direct_diff_and_stringify_preserved", func(t *testing.T) {
+		dir := t.TempDir()
+		seedServiceFiles(t, dir, 1)
+		res := runCodeExec(ExecRequest{
+			Cwd:      dir,
+			DiffMode: "compact",
+			Code: `
+				const r = fs.edit("pkg/service_1.go", "\"legacy\"", "\"modern\"");
+				const parsed = JSON.parse(JSON.stringify(r));
+				return {
+					hasDiff: typeof r.diff === "string" && r.diff.includes("+	const mode = \"modern\""),
+					hasParsedDiff: typeof parsed.diff === "string" && parsed.diff.includes("--- a/pkg/service_1.go"),
+					directDiff: r.diff,
+				};
+			`,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		m := res.Result.(map[string]any)
+		if m["hasDiff"] != true || m["hasParsedDiff"] != true {
+			t.Fatalf("expected JS r.diff and JSON.stringify(r) to preserve diff, got: %#v", m)
+		}
+		formatted := formatExecResult(res)
+		// Arbitrary user map key "directDiff" must NOT be stripped.
+		if !strings.Contains(formatted, "=== directDiff ===") {
+			t.Fatalf("expected arbitrary user map with directDiff to remain intact:\n%s", formatted)
+		}
+
+		// Returning r.diff directly returns the diff string.
+		resStr := runCodeExec(ExecRequest{
+			Cwd:    dir,
+			DryRun: true,
+			Code:   `const r = fs.edit("pkg/service_1.go", "\"modern\"", "\"v2\""); return r.diff;`,
+		})
+		if resStr.Error != "" {
+			t.Fatalf("unexpected error: %s", resStr.Error)
+		}
+		if s, ok := resStr.Result.(string); !ok || !strings.Contains(s, "--- a/pkg/service_1.go") {
+			t.Fatalf("expected direct r.diff string, got %#v", resStr.Result)
+		}
+	})
+
+	t.Run("repeated_edits_same_file_single_consolidated_diff", func(t *testing.T) {
+		dir := t.TempDir()
+		mustWriteFile(t, filepath.Join(dir, "repeat.txt"), "line1\nline2\nline3\n")
+		res := runCodeExec(ExecRequest{
+			Cwd:      dir,
+			DiffMode: "full",
+			Code: `
+				const e1 = fs.edit("repeat.txt", "line1", "LINE1");
+				const e2 = fs.edit("repeat.txt", "line3", "LINE3");
+				return [e1, e2];
+			`,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		formatted := formatExecResult(res)
+		if !strings.Contains(formatted, "=> repeat.txt (1)\nrepeat.txt (1)\n--- diffs ---\n") {
+			t.Fatalf("expected two per-call summary lines followed by one consolidated net diff:\n%s", formatted)
+		}
+		if strings.Count(formatted, "--- a/repeat.txt") != 1 {
+			t.Fatalf("expected exactly one consolidated diff header, got:\n%s", formatted)
+		}
+	})
+
+	t.Run("omitted_diff_files_and_arbitrary_user_maps_keep_diff", func(t *testing.T) {
+		// When res.Diffs truncates trailing files (omitting pkg/b.go), pkg/b.go must retain its inline diff.
+		origA := map[string]any{
+			"ok": true, "changed": true, "file": "pkg/a.go", "dryRun": false,
+			"occurrences": int64(1), "diff": "pkg/a.go (+1/-1 lines)",
+		}
+		origB := map[string]any{
+			"ok": true, "changed": true, "file": "pkg/b.go", "dryRun": false,
+			"occurrences": int64(1), "diff": "pkg/b.go (+2/-1 lines)",
+		}
+		userMap := map[string]any{
+			"file": "pkg/a.go",
+			"diff": "custom user diff payload",
+		}
+		res := ExecResult{
+			EditedFiles: []string{"pkg/a.go", "pkg/b.go"},
+			Diffs: []string{
+				"pkg/a.go (+1/-1 lines)",
+				"... (+1 more edited files omitted from diffs)",
+			},
+			Result: map[string]any{
+				"a":    origA,
+				"b":    origB,
+				"user": userMap,
+			},
+		}
+		formatted := formatExecResult(res)
+		// origA was covered by res.Diffs -> its inline diff is stripped.
+		if strings.Contains(formatted, `"a":{"changed":true,"diff":`) {
+			t.Fatalf("expected covered file a to have inline diff stripped:\n%s", formatted)
+		}
+		// origB was omitted from res.Diffs -> its inline diff MUST be kept.
+		if !strings.Contains(formatted, "pkg/b.go (+2/-1 lines)") {
+			t.Fatalf("expected omitted file b to retain inline diff:\n%s", formatted)
+		}
+		// Arbitrary user map without edit-result shape MUST keep its diff field.
+		if !strings.Contains(formatted, "custom user diff payload") {
+			t.Fatalf("expected arbitrary user map diff to remain untouched:\n%s", formatted)
+		}
+		// Caller-owned maps must not be mutated.
+		if origA["diff"] != "pkg/a.go (+1/-1 lines)" {
+			t.Fatalf("caller-owned origA map was mutated: %#v", origA)
+		}
+	})
+
+	t.Run("partial_edits_only_subset_returned", func(t *testing.T) {
+		dir := t.TempDir()
+		seedServiceFiles(t, dir, 3)
+		res := runCodeExec(ExecRequest{
+			Cwd:      dir,
+			DiffMode: "stat",
+			Code: `
+				fs.edit("pkg/service_1.go", "\"legacy\"", "\"modern\"");
+				const r2 = fs.edit("pkg/service_2.go", "\"legacy\"", "\"modern\"");
+				fs.edit("pkg/service_3.go", "\"legacy\"", "\"modern\"");
+				return r2;
+			`,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+		formatted := formatExecResult(res)
+		if strings.Contains(formatted, `"diff":`) {
+			t.Fatalf("expected returned r2 inline diff to be stripped:\n%s", formatted)
+		}
+		for i := 1; i <= 3; i++ {
+			want := fmt.Sprintf("pkg/service_%d.go (+1/-1 lines)", i)
+			if !strings.Contains(formatted, want) {
+				t.Fatalf("expected all 3 diffs under --- diffs ---, missing %q:\n%s", want, formatted)
+			}
+		}
+	})
+}
+
+
