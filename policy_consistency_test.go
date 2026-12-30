@@ -20,6 +20,65 @@ func readPolicyFile(t *testing.T, relPath string) string {
 	return string(b)
 }
 
+func validateReadThresholdPolicySurface(name, content string) []string {
+	var errs []string
+	if !strings.Contains(content, "<=8KB") {
+		errs = append(errs, fmt.Sprintf("%s must state <=8KB threshold for fs.readMany", name))
+	}
+	if !strings.Contains(content, ">8KB") {
+		errs = append(errs, fmt.Sprintf("%s must state >8KB read-threshold guidance", name))
+	}
+
+	normalized := strings.ReplaceAll(strings.ToLower(content), "`", "")
+	stalePhrases := []string{
+		"split >8kb full files",
+		"split >8kb full reads",
+		"for >8kb full files",
+		"for >8kb of files",
+		"parallel code_read >8kb",
+		"known full files (>8kb",
+		">8kb full files into parallel",
+		">8kb full reads into parallel",
+	}
+	for _, stale := range stalePhrases {
+		if strings.Contains(normalized, stale) {
+			errs = append(errs, fmt.Sprintf("%s contains stale >8KB full-file splitting phrase %q; steer single >8KB files to targeted readers and reserve parallel code_read for multiple <=8KB files", name, stale))
+		}
+	}
+
+	// Verify that a line discussing >8KB (ignoring any trailing "APIs:" signature list)
+	// includes targeted-reader guidance (fs.symbols, readFn, readLines, readSmart)
+	// and parallel code_read guidance.
+	var hasTargetedGuidance bool
+	var hasParallelGuidance bool
+	for _, line := range strings.Split(content, "\n") {
+		if !strings.Contains(line, ">8KB") {
+			continue
+		}
+		policyClause := line
+		if idx := strings.Index(policyClause, "APIs:"); idx >= 0 {
+			policyClause = policyClause[:idx]
+		}
+		cleanClause := strings.ReplaceAll(policyClause, "`", "")
+		if strings.Contains(cleanClause, "fs.symbols") &&
+			strings.Contains(cleanClause, "readFn") &&
+			strings.Contains(cleanClause, "readLines") &&
+			strings.Contains(cleanClause, "readSmart") {
+			hasTargetedGuidance = true
+		}
+		if strings.Contains(strings.ToLower(cleanClause), "parallel code_read") {
+			hasParallelGuidance = true
+		}
+	}
+	if !hasTargetedGuidance {
+		errs = append(errs, fmt.Sprintf("%s must pair >8KB guidance with targeted readers (fs.symbols, readFn, readLines, readSmart)", name))
+	}
+	if !hasParallelGuidance {
+		errs = append(errs, fmt.Sprintf("%s must reserve parallel code_read guidance alongside <=8KB/>8KB read rules", name))
+	}
+	return errs
+}
+
 func TestPolicyReadThresholdConsistency(t *testing.T) {
 	bannedThreshold := ">" + "9kb"
 
@@ -47,34 +106,44 @@ func TestPolicyReadThresholdConsistency(t *testing.T) {
 		}
 	}
 
-	// All six policy surfaces must state both <=8KB (fs.readMany) and >8KB (parallel code_read).
-	policySurfaces := map[string]string{
-		"AGENTS.md":                   surfaces["AGENTS.md"],
-		"README.md":                   surfaces["README.md"],
-		"skills/code-mode/SKILL.md":   surfaces["skills/code-mode/SKILL.md"],
-		"serverInstructions":          surfaces["serverInstructions"],
-		"ArmPolicyPrompt(codemode)":   surfaces["ArmPolicyPrompt(codemode)"],
-		"WorktreeArmPrompt(codemode)": surfaces["WorktreeArmPrompt(codemode)"],
-	}
-	for name, content := range policySurfaces {
-		if !strings.Contains(content, "<=8KB") {
-			t.Errorf("%s must state <=8KB threshold for fs.readMany", name)
-		}
-		if !strings.Contains(content, ">8KB") {
-			t.Errorf("%s must state >8KB threshold for parallel code_read splitting", name)
-		}
-	}
-
-	// code_read tool description in toolsList() must match >8KB.
 	var codeReadDesc string
 	for _, tool := range toolsList() {
 		if tool["name"] == "code_read" {
 			codeReadDesc, _ = tool["description"].(string)
 		}
 	}
-	if !strings.Contains(codeReadDesc, ">8KB") {
-		t.Errorf("toolsList() code_read description must mention >8KB, got %q", codeReadDesc)
+
+	// All seven policy surfaces must state <=8KB (fs.readMany), steer single >8KB files
+	// to targeted readers (fs.symbols/readFn/readLines/readSmart), reserve parallel code_read
+	// for multiple <=8KB files, and reject stale >8KB full-file splitting wording.
+	policySurfaces := map[string]string{
+		"AGENTS.md":                   surfaces["AGENTS.md"],
+		"README.md":                   surfaces["README.md"],
+		"skills/code-mode/SKILL.md":   surfaces["skills/code-mode/SKILL.md"],
+		"serverInstructions":          surfaces["serverInstructions"],
+		"toolsList() code_read":       codeReadDesc,
+		"ArmPolicyPrompt(codemode)":   surfaces["ArmPolicyPrompt(codemode)"],
+		"WorktreeArmPrompt(codemode)": surfaces["WorktreeArmPrompt(codemode)"],
 	}
+	for name, content := range policySurfaces {
+		for _, errMsg := range validateReadThresholdPolicySurface(name, content) {
+			t.Error(errMsg)
+		}
+	}
+
+	t.Run("rejects_stale_and_incomplete_wording", func(t *testing.T) {
+		staleCases := map[string]string{
+			"split_full_files": "use fs.readMany for <=8KB, and split >8KB full files into parallel code_read calls; fs.symbols/fs.readFn/fs.readLines/fs.readSmart",
+			"split_full_reads": "use fs.readMany for <=8KB, and split `>8KB` full reads into parallel `code_read` calls; fs.symbols/fs.readFn/fs.readLines/fs.readSmart",
+			"known_full_files": "for 2+ known full files (>8KB combined), issue parallel code_read calls; use fs.readMany only for <=8KB. APIs: fs.symbols(path), fs.readFn(path), fs.readLines(path), fs.readSmart(path).",
+			"missing_targeted": "use fs.readMany for <=8KB and parallel code_read for multiple <=8KB files (>8KB combined)",
+		}
+		for caseName, sample := range staleCases {
+			if errs := validateReadThresholdPolicySurface(caseName, sample); len(errs) == 0 {
+				t.Errorf("expected validateReadThresholdPolicySurface to reject %s sample %q", caseName, sample)
+			}
+		}
+	})
 }
 
 func TestPolicyCwdScopingConsistency(t *testing.T) {
