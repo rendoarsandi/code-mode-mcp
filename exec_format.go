@@ -420,12 +420,17 @@ func writeBudgetedRunningJobs(b *strings.Builder, jobs []JobSummary, budget int)
 }
 
 func renderExecDiffsBudgeted(diffs []string, budget int) string {
+	out, _ := renderExecDiffsBudgetedWithCount(diffs, budget)
+	return out
+}
+
+func renderExecDiffsBudgetedWithCount(diffs []string, budget int) (string, int) {
 	if len(diffs) == 0 || budget <= 0 {
-		return ""
+		return "", 0
 	}
 	const header = "--- diffs ---\n"
 	if budget < len(header)+4 {
-		return ""
+		return "", 0
 	}
 	// Fast path: check if all diffs fit as-is.
 	total := len(header)
@@ -440,7 +445,7 @@ func renderExecDiffsBudgeted(diffs []string, budget int) string {
 			b.WriteString(strings.TrimRight(d, "\n"))
 			b.WriteByte('\n')
 		}
-		return b.String()
+		return b.String(), len(diffs)
 	}
 
 	// Budgeted fallback (for direct formatExecResult calls or over-budget diffs).
@@ -449,6 +454,7 @@ func renderExecDiffsBudgeted(diffs []string, budget int) string {
 	b.WriteString(header)
 	rem := budget - len(header)
 	omitted := 0
+	shownFull := 0
 	for i, d := range diffs {
 		trimmed := strings.TrimRight(d, "\n")
 		entryLen := len(trimmed) + 1
@@ -461,6 +467,7 @@ func renderExecDiffsBudgeted(diffs []string, budget int) string {
 			b.WriteString(trimmed)
 			b.WriteByte('\n')
 			rem -= entryLen
+			shownFull++
 			continue
 		}
 		if i == 0 && rem > 32 {
@@ -483,7 +490,206 @@ func renderExecDiffsBudgeted(diffs []string, budget int) string {
 			b.WriteString(note)
 		}
 	}
-	return b.String()
+	return b.String(), shownFull
+}
+
+func diffEntryCoveredFile(entry string) (string, bool) {
+	trimmed := strings.TrimRight(entry, "\n")
+	if trimmed == "" || strings.HasPrefix(trimmed, "... (+") {
+		return "", false
+	}
+	if strings.HasPrefix(trimmed, "--- a/") {
+		firstLine := trimmed
+		if nl := strings.IndexByte(trimmed, '\n'); nl >= 0 {
+			firstLine = trimmed[:nl]
+		}
+		path := firstLine[len("--- a/"):]
+		return path, path != ""
+	}
+	if strings.IndexByte(trimmed, '\n') < 0 && strings.HasSuffix(trimmed, " lines)") {
+		if idx := strings.LastIndex(trimmed, " (+"); idx > 0 {
+			return trimmed[:idx], true
+		}
+	}
+	return "", false
+}
+
+func coveredDiffFiles(editedFiles []string, diffs []string) map[string]struct{} {
+	if len(editedFiles) == 0 || len(diffs) == 0 {
+		return nil
+	}
+	editedSet := make(map[string]struct{}, len(editedFiles))
+	for _, f := range editedFiles {
+		if f != "" {
+			editedSet[f] = struct{}{}
+		}
+	}
+	if len(editedSet) == 0 {
+		return nil
+	}
+	var covered map[string]struct{}
+	for _, d := range diffs {
+		file, ok := diffEntryCoveredFile(d)
+		if !ok {
+			continue
+		}
+		if _, inEdited := editedSet[file]; !inEdited {
+			continue
+		}
+		if covered == nil {
+			covered = make(map[string]struct{}, len(diffs))
+		}
+		covered[file] = struct{}{}
+	}
+	return covered
+}
+
+func isEditResultMapWithDiff(m map[string]any, covered map[string]struct{}) bool {
+	if len(m) < 6 || len(covered) == 0 {
+		return false
+	}
+	diffStr, hasDiff := m["diff"].(string)
+	if !hasDiff || diffStr == "" {
+		return false
+	}
+	okVal, hasOk := m["ok"].(bool)
+	if !hasOk || !okVal {
+		return false
+	}
+	changedVal, hasChanged := m["changed"].(bool)
+	if !hasChanged || !changedVal {
+		return false
+	}
+	fileVal, hasFile := m["file"].(string)
+	if !hasFile || fileVal == "" {
+		return false
+	}
+	if _, isCovered := covered[fileVal]; !isCovered {
+		return false
+	}
+	if _, hasDryRun := m["dryRun"].(bool); !hasDryRun {
+		return false
+	}
+	if _, hasOcc := extractExactIntFromAny(m["occurrences"]); hasOcc {
+		return true
+	}
+	if _, hasStart := extractExactIntFromAny(m["startLine"]); hasStart {
+		if _, hasEnd := extractExactIntFromAny(m["endLine"]); hasEnd {
+			return true
+		}
+	}
+	return false
+}
+
+func copyMapWithoutDiff(m map[string]any) map[string]any {
+	out := make(map[string]any, len(m)-1)
+	for k, v := range m {
+		if k == "diff" {
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
+func deduplicateInlineEditDiffs(v any, covered map[string]struct{}) any {
+	if v == nil || len(covered) == 0 {
+		return v
+	}
+	out, _ := deduplicateInlineEditDiffsAtDepth(v, covered, 0)
+	return out
+}
+
+func deduplicateInlineEditDiffsAtDepth(v any, covered map[string]struct{}, depth int) (any, bool) {
+	if v == nil || depth > maxCompactObjectDepth {
+		return v, false
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		if isEditResultMapWithDiff(x, covered) {
+			return copyMapWithoutDiff(x), true
+		}
+		if depth >= maxCompactObjectDepth || len(x) == 0 {
+			return x, false
+		}
+		var out map[string]any
+		for k, val := range x {
+			nv, changed := deduplicateInlineEditDiffsAtDepth(val, covered, depth+1)
+			if changed {
+				if out == nil {
+					out = make(map[string]any, len(x))
+					for ek, ev := range x {
+						out[ek] = ev
+					}
+				}
+				out[k] = nv
+			}
+		}
+		if out != nil {
+			return out, true
+		}
+		return x, false
+	case []map[string]any:
+		if len(x) == 0 {
+			return x, false
+		}
+		var out []map[string]any
+		for i, m := range x {
+			if isEditResultMapWithDiff(m, covered) {
+				if out == nil {
+					out = make([]map[string]any, len(x))
+					copy(out, x)
+				}
+				out[i] = copyMapWithoutDiff(m)
+				continue
+			}
+			if depth < maxCompactObjectDepth {
+				if nv, changed := deduplicateInlineEditDiffsAtDepth(m, covered, depth+1); changed {
+					if nm, ok := nv.(map[string]any); ok {
+						if out == nil {
+							out = make([]map[string]any, len(x))
+							copy(out, x)
+						}
+						out[i] = nm
+					}
+				}
+			}
+		}
+		if out != nil {
+			return out, true
+		}
+		return x, false
+	case []any:
+		if len(x) == 0 {
+			return x, false
+		}
+		var out []any
+		for i, elem := range x {
+			if m, ok := elem.(map[string]any); ok && isEditResultMapWithDiff(m, covered) {
+				if out == nil {
+					out = make([]any, len(x))
+					copy(out, x)
+				}
+				out[i] = copyMapWithoutDiff(m)
+				continue
+			}
+			if depth < maxCompactObjectDepth {
+				if nv, changed := deduplicateInlineEditDiffsAtDepth(elem, covered, depth+1); changed {
+					if out == nil {
+						out = make([]any, len(x))
+						copy(out, x)
+					}
+					out[i] = nv
+				}
+			}
+		}
+		if out != nil {
+			return out, true
+		}
+		return x, false
+	default:
+		return v, false
+	}
 }
 
 func renderExecStdoutBudgeted(res ExecResult, budget int) string {
@@ -684,7 +890,7 @@ func formatExecResult(res ExecResult) string {
 			if res.Result != nil {
 				if res.Truncated {
 					estInline = len("[result omitted: stdout truncated]\n")
-				} else if res.hasRenderedResult && len(res.renderedResult)+inlinePrefixSuffixLen <= avail {
+				} else if res.hasRenderedResult && res.renderedDiffsShown == len(res.Diffs) && len(res.renderedResult)+inlinePrefixSuffixLen <= avail {
 					estInline = len(res.renderedResult) + inlinePrefixSuffixLen
 				} else {
 					estInline = min(avail, 512)
@@ -699,7 +905,7 @@ func formatExecResult(res ExecResult) string {
 			if notice.Len() > 0 {
 				b.WriteString(notice.String())
 			}
-			writeExecInlineResultBudgeted(&b, res, stdoutBlockLen, tailReserved, envelopeRemain)
+			writeExecInlineResultBudgetedWithDiffs(&b, res, stdoutBlockLen, tailReserved, envelopeRemain, len(res.Diffs))
 			if len(res.Diffs) > 0 {
 				b.WriteString("--- diffs ---\n")
 				for _, d := range res.Diffs {
@@ -743,7 +949,7 @@ func formatExecResult(res ExecResult) string {
 			diffsBudget = min(diffsNatural, max(remain/2, min(remain, 1500)))
 		}
 	}
-	diffsBlock := renderExecDiffsBudgeted(res.Diffs, diffsBudget)
+	diffsBlock, diffsShown := renderExecDiffsBudgetedWithCount(res.Diffs, diffsBudget)
 	remain -= len(diffsBlock)
 
 	// Priority 4: Stdout + truncation notice.
@@ -752,7 +958,7 @@ func formatExecResult(res ExecResult) string {
 
 	// Priority 5: Inline return value using exact remaining envelope & maxOut budget.
 	tailReserved := len(diffsBlock) + len(diagBlock) + len(errorBlock) + len(meta)
-	inlineBlock := renderExecInlineResultBudgeted(res, len(stdoutBlock), tailReserved, remain)
+	inlineBlock := renderExecInlineResultBudgetedWithDiffs(res, len(stdoutBlock), tailReserved, remain, diffsShown)
 
 	var b strings.Builder
 	totalLen := len(stdoutBlock) + len(inlineBlock) + len(diffsBlock) + len(diagBlock) + len(errorBlock) + len(meta)
@@ -911,17 +1117,31 @@ func inlineResultAvailableBytes(res ExecResult, stdoutBlockLen, tailReserved, en
 }
 
 func cacheTruncatedInlineResultWithBudgets(res *ExecResult, sessionID, root string, stdoutBlockLen, tailReserved, envelopeRemain int) {
+	cacheTruncatedInlineResultWithBudgetsAndDiffs(res, sessionID, root, stdoutBlockLen, tailReserved, envelopeRemain, len(res.Diffs))
+}
+
+func cacheTruncatedInlineResultWithBudgetsAndDiffs(res *ExecResult, sessionID, root string, stdoutBlockLen, tailReserved, envelopeRemain, diffsShown int) {
 	if res.Truncated || res.Result == nil {
 		return
 	}
 	avail := inlineResultAvailableBytes(*res, stdoutBlockLen, tailReserved, envelopeRemain)
 	valBudget := max(avail-inlinePrefixSuffixLen, 0)
 
-	rendered, spans, cm := renderInlineResultForBudgetWithMeta(res.Result, valBudget)
+	if diffsShown > len(res.Diffs) {
+		diffsShown = len(res.Diffs)
+	}
+	inlineVal := res.Result
+	if diffsShown > 0 {
+		covered := coveredDiffFiles(res.EditedFiles, res.Diffs[:diffsShown])
+		inlineVal = deduplicateInlineEditDiffs(res.Result, covered)
+	}
+
+	rendered, spans, cm := renderInlineResultForBudgetWithMeta(inlineVal, valBudget)
 	res.renderedResult = rendered
 	res.renderedMapFields = spans
 	res.classifiedMap = cm
 	res.hasRenderedResult = true
+	res.renderedDiffsShown = diffsShown
 	if len(rendered) <= valBudget {
 		return
 	}
@@ -947,15 +1167,18 @@ func cacheTruncatedInlineResult(res *ExecResult, sessionID, root string) {
 	diagLen := len(renderExecDiagnosticsBudgeted(*res, remain))
 	remain -= diagLen
 	diffsLen := execDiffsNaturalLen(res.Diffs)
+	diffsShown := len(res.Diffs)
 	if diffsLen > remain {
-		diffsLen = len(renderExecDiffsBudgeted(res.Diffs, remain))
+		var diffsBlock string
+		diffsBlock, diffsShown = renderExecDiffsBudgetedWithCount(res.Diffs, remain)
+		diffsLen = len(diffsBlock)
 	}
 	remain -= diffsLen
 	stdoutLen := execStdoutBlockLen(*res, remain)
 	remain -= stdoutLen
 
 	tailReserved := diffsLen + diagLen + errLen + metaLen
-	cacheTruncatedInlineResultWithBudgets(res, sessionID, root, stdoutLen, tailReserved, remain)
+	cacheTruncatedInlineResultWithBudgetsAndDiffs(res, sessionID, root, stdoutLen, tailReserved, remain, diffsShown)
 }
 
 func countRenderedLines(s string) int {
@@ -1018,12 +1241,20 @@ func writeResultTruncationFooter(b *strings.Builder, outputID string, shown, ori
 }
 
 func renderExecInlineResultBudgeted(res ExecResult, stdoutBlockLen, tailReserved, envelopeRemain int) string {
+	return renderExecInlineResultBudgetedWithDiffs(res, stdoutBlockLen, tailReserved, envelopeRemain, len(res.Diffs))
+}
+
+func renderExecInlineResultBudgetedWithDiffs(res ExecResult, stdoutBlockLen, tailReserved, envelopeRemain, diffsShown int) string {
 	var b strings.Builder
-	writeExecInlineResultBudgeted(&b, res, stdoutBlockLen, tailReserved, envelopeRemain)
+	writeExecInlineResultBudgetedWithDiffs(&b, res, stdoutBlockLen, tailReserved, envelopeRemain, diffsShown)
 	return b.String()
 }
 
 func writeExecInlineResultBudgeted(b *strings.Builder, res ExecResult, stdoutBlockLen, tailReserved, envelopeRemain int) {
+	writeExecInlineResultBudgetedWithDiffs(b, res, stdoutBlockLen, tailReserved, envelopeRemain, len(res.Diffs))
+}
+
+func writeExecInlineResultBudgetedWithDiffs(b *strings.Builder, res ExecResult, stdoutBlockLen, tailReserved, envelopeRemain, diffsShown int) {
 	if res.Result == nil {
 		return
 	}
@@ -1043,15 +1274,30 @@ func writeExecInlineResultBudgeted(b *strings.Builder, res ExecResult, stdoutBlo
 		}
 		return
 	}
+	if diffsShown > len(res.Diffs) {
+		diffsShown = len(res.Diffs)
+	}
+	inlineVal := res.Result
+	inlineValReady := false
+	getInlineVal := func() any {
+		if !inlineValReady {
+			if diffsShown > 0 {
+				covered := coveredDiffFiles(res.EditedFiles, res.Diffs[:diffsShown])
+				inlineVal = deduplicateInlineEditDiffs(res.Result, covered)
+			}
+			inlineValReady = true
+		}
+		return inlineVal
+	}
 	var rendered string
 	var mapSpans []renderedMapFieldSpan
 	var classifiedMap *classifiedMultilineMap
-	if res.hasRenderedResult {
+	if res.hasRenderedResult && res.renderedDiffsShown == diffsShown {
 		rendered = res.renderedResult
 		mapSpans = res.renderedMapFields
 		classifiedMap = res.classifiedMap
 	} else {
-		rendered, mapSpans, classifiedMap = renderInlineResultForBudgetWithMeta(res.Result, max(valBudget, 0))
+		rendered, mapSpans, classifiedMap = renderInlineResultForBudgetWithMeta(getInlineVal(), max(valBudget, 0))
 	}
 	if len(rendered) <= valBudget {
 		if b.Len() == 0 {
@@ -1067,7 +1313,8 @@ func writeExecInlineResultBudgeted(b *strings.Builder, res ExecResult, stdoutBlo
 	if res.resultOutputId != "" {
 		hintSuffix = formatOutputContinuationHintSuffix(res)
 	}
-	if m, ok := res.Result.(map[string]any); ok && len(m) >= 1 {
+	iv := getInlineVal()
+	if m, ok := iv.(map[string]any); ok && len(m) >= 1 {
 		compactFooterLen := compactedResultFooterMaxLen(res.resultOutputId, origLen, len(m), hintSuffix)
 		compactBudget := avail - inlinePrefixSuffixLen - compactFooterLen
 		var compacted string
@@ -1087,7 +1334,7 @@ func writeExecInlineResultBudgeted(b *strings.Builder, res ExecResult, stdoutBlo
 			writeCompactedResultFooter(b, res.resultOutputId, len(compacted), origLen, len(m), hintSuffix)
 			return
 		}
-	} else if rv, ok := isCompactableSlice(res.Result); ok {
+	} else if rv, ok := isCompactableSlice(iv); ok {
 		totalItems := rv.Len()
 		compactFooterLen := compactedSliceFooterMaxLen(res.resultOutputId, origLen, totalItems, hintSuffix)
 		compactBudget := avail - inlinePrefixSuffixLen - compactFooterLen
@@ -1095,9 +1342,9 @@ func writeExecInlineResultBudgeted(b *strings.Builder, res ExecResult, stdoutBlo
 		var shownItems int
 		var itemTruncated bool
 		var okCompact bool
-		if items, isML := extractMultilineSliceItems(res.Result); isML {
+		if items, isML := extractMultilineSliceItems(iv); isML {
 			compacted, shownItems, okCompact = compactMultilineSliceForBudget(items, compactBudget)
-		} else if ss, isSearch := extractSearchSlice(res.Result); isSearch {
+		} else if ss, isSearch := extractSearchSlice(iv); isSearch {
 			compacted, shownItems, itemTruncated, okCompact = compactSearchSliceForBudget(ss, compactBudget)
 		} else {
 			compacted, shownItems, okCompact = compactTopLevelJSONSliceForBudget(rv, compactBudget)

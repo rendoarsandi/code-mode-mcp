@@ -1201,3 +1201,73 @@ func TestExtractSearchSliceMapShapesRegression(t *testing.T) {
 	}
 }
 
+func TestSearchSliceEditResultsExtractRenderAndCompact(t *testing.T) {
+	items := []map[string]any{
+		{"ok": true, "changed": true, "file": "pkg/a.go", "dryRun": false, "occurrences": int64(2)},
+		{"ok": true, "changed": true, "file": "pkg/b.go", "dryRun": false, "occurrences": int64(3), "editsApplied": int64(2)},
+		{"ok": true, "changed": true, "file": "pkg/c.go", "dryRun": false, "startLine": int64(10), "endLine": int64(15)},
+		{"ok": true, "changed": false, "file": "pkg/d.go", "dryRun": false, "occurrences": int64(0)},
+		{"ok": true, "changed": false, "file": "pkg/e.go", "dryRun": false},
+		{"ok": false, "changed": false, "file": "pkg/f.go", "dryRun": false, "occurrences": int64(0), "error": "fs.edit: target not found in pkg/f.go"},
+		{"ok": false, "changed": false, "file": "pkg/g.go", "dryRun": false, "error": "fs.editLines: invalid line range 99..100 for pkg/g.go"},
+	}
+
+	ss, ok := extractSearchSlice(items)
+	if !ok || ss.kind != searchSliceEditResults || len(ss.editResults) != len(items) {
+		t.Fatalf("extractSearchSlice([]map[string]any) = (%#v, %v), want searchSliceEditResults len=%d", ss, ok, len(items))
+	}
+	wantFull := strings.Join([]string{
+		"pkg/a.go (2)",
+		"pkg/b.go (3, editsApplied=2)",
+		"pkg/c.go (lines 10-15)",
+		"pkg/d.go (0, unchanged)",
+		"pkg/e.go (unchanged)",
+		"pkg/f.go (0, error): fs.edit: target not found in pkg/f.go",
+		"pkg/g.go (error): fs.editLines: invalid line range 99..100 for pkg/g.go",
+	}, "\n")
+	if got := renderSearchSliceFull(ss); got != wantFull {
+		t.Fatalf("renderSearchSliceFull mismatch:\ngot:\n%s\nwant:\n%s", got, wantFull)
+	}
+
+	// []any slice starting with unchanged fs.editLines (no occurrences/lineRange) must also match.
+	anySlice := []any{items[4], items[0], items[2], items[6]}
+	ssAny, ok := extractSearchSlice(anySlice)
+	if !ok || ssAny.kind != searchSliceEditResults || len(ssAny.editResults) != 4 {
+		t.Fatalf("extractSearchSlice([]any) = (%#v, %v), want searchSliceEditResults len=4", ssAny, ok)
+	}
+
+	// Budgeted compaction keeps head + tail and omission marker within budget.
+	compacted, shown, itemTrunc, ok := compactSearchSliceForBudget(ss, 140)
+	if !ok || len(compacted) > 140 || shown >= len(items) || itemTrunc {
+		t.Fatalf("compactSearchSliceForBudget = (%q, shown=%d, trunc=%v, ok=%v)", compacted, shown, itemTrunc, ok)
+	}
+	if !strings.Contains(compacted, "... (+") || !strings.Contains(compacted, "pkg/a.go (2)") {
+		t.Fatalf("unexpected compacted output:\n%s", compacted)
+	}
+
+	// Reject maps that still carry "diff" so omitted-diff files never lose their inline diff.
+	withDiff := []map[string]any{
+		{"ok": true, "changed": true, "file": "pkg/a.go", "dryRun": false, "occurrences": int64(1), "diff": "--- a/pkg/a.go\n+++ b/pkg/a.go\n"},
+	}
+	if got, ok := extractSearchSlice(withDiff); ok || got.kind != searchSliceNone {
+		t.Fatalf("expected map with inline diff to be rejected, got (%#v, %v)", got, ok)
+	}
+
+	// Reject changed maps lacking both occurrences and startLine/endLine.
+	missingShape := []map[string]any{
+		{"ok": true, "changed": true, "file": "pkg/a.go", "dryRun": false},
+	}
+	if got, ok := extractSearchSlice(missingShape); ok || got.kind != searchSliceNone {
+		t.Fatalf("expected changed map without occurrences/lineRange to be rejected, got (%#v, %v)", got, ok)
+	}
+
+	// Reject newlines in file or error.
+	withNewline := []map[string]any{
+		{"ok": false, "changed": false, "file": "pkg/a.go", "dryRun": false, "error": "line1\nline2"},
+	}
+	if got, ok := extractSearchSlice(withNewline); ok || got.kind != searchSliceNone {
+		t.Fatalf("expected map with newline in error to be rejected, got (%#v, %v)", got, ok)
+	}
+}
+
+
