@@ -3,9 +3,9 @@ package bench
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -508,12 +508,48 @@ func TestParseAgyStreamJSONCacheEvictionAndCompaction(t *testing.T) {
 
 func TestGradeWorktreeTaskWithTimeout(t *testing.T) {
 	dir := t.TempDir()
+	start := time.Now()
 	res := GradeWorktreeTaskWithTimeout(dir, "sleep 2", nil, "done", 80*time.Millisecond)
+	elapsed := time.Since(start)
 	if res.Passed {
 		t.Fatalf("expected verifyCmd to time out, got %+v", res)
 	}
 	if !strings.Contains(res.Details, "verify_cmd FAIL") {
 		t.Fatalf("unexpected failure details: %q", res.Details)
+	}
+	if elapsed >= 1*time.Second {
+		t.Fatalf("expected verifyCmd timeout to return promptly (<1s), took %v", elapsed)
+	}
+}
+
+func TestRunWorktreeABTimeoutKillsProcessGroup(t *testing.T) {
+	repo := initTempGitRepo(t)
+	fakeAgy := filepath.Join(t.TempDir(), "fake-agy-hang.sh")
+	script := "#!/bin/sh\ncat > /dev/null\nsleep 2\necho done\n"
+	if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	results, err := RunWorktreeAB(context.Background(), WorktreeBenchConfig{
+		RepoPath: repo,
+		GitRef:   "HEAD",
+		TaskID:   "timeout-wt",
+		Prompt:   "Hang until timeout",
+		Arms:     []string{"native"},
+		AgyBin:   fakeAgy,
+		Timeout:  100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("RunWorktreeAB: %v", err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("expected 1 result, got %d", len(results))
+	}
+	if results[0].Error == "" {
+		t.Fatalf("expected timeout error on hung arm, got empty error")
+	}
+	if results[0].AgyWallMs >= 1000 {
+		t.Fatalf("expected timed-out arm to terminate promptly (<1000ms), took %dms", results[0].AgyWallMs)
 	}
 }
 
@@ -625,5 +661,202 @@ func TestParseAgyStreamJSONToolErrors(t *testing.T) {
 	}})
 	if !strings.Contains(md, "- **Tool Errors:** 1") {
 		t.Fatalf("expected Tool Errors in markdown report:\n%s", md)
+	}
+}
+
+func TestBuildAndFormatWorktreeSuiteMixedRepeats(t *testing.T) {
+	arms := []string{"native", "codemode"}
+	tasks := []ResolvedSuiteTask{
+		{ID: "t1", Title: "Task 1", Repeats: 1},
+		{ID: "t2", Title: "Task 2", Repeats: 2},
+	}
+	results := []WorktreeRunResult{
+		{
+			RunID:        "t1-r1-native",
+			TaskID:       "t1",
+			Repeat:       1,
+			Arm:          "native",
+			ArmCompliant: true,
+			DurationMs:   1000,
+			Metrics:      AgyStreamMetrics{LLMSteps: 2, ToolCalls: 2, InputTokens: 1000, TotalPromptTokens: 1000, OutputTokens: 100, TotalBilledTokens: 1100},
+			Grade:        GradeResult{Passed: true, Score: 1.0},
+		},
+		{
+			RunID:        "t1-r1-codemode",
+			TaskID:       "t1",
+			Repeat:       1,
+			Arm:          "codemode",
+			ArmCompliant: true,
+			DurationMs:   800,
+			Metrics:      AgyStreamMetrics{LLMSteps: 1, ToolCalls: 1, InputTokens: 600, TotalPromptTokens: 600, OutputTokens: 80, TotalBilledTokens: 680},
+			Grade:        GradeResult{Passed: true, Score: 1.0},
+		},
+		{
+			RunID:        "t2-r1-native",
+			TaskID:       "t2",
+			Repeat:       1,
+			Arm:          "native",
+			ArmCompliant: true,
+			DurationMs:   1500,
+			Metrics:      AgyStreamMetrics{LLMSteps: 3, ToolCalls: 3, InputTokens: 1500, TotalPromptTokens: 1500, OutputTokens: 120, TotalBilledTokens: 1620},
+			Grade:        GradeResult{Passed: true, Score: 1.0},
+		},
+		{
+			RunID:        "t2-r1-codemode",
+			TaskID:       "t2",
+			Repeat:       1,
+			Arm:          "codemode",
+			ArmCompliant: true,
+			DurationMs:   1100,
+			Metrics:      AgyStreamMetrics{LLMSteps: 2, ToolCalls: 2, InputTokens: 900, TotalPromptTokens: 900, OutputTokens: 90, TotalBilledTokens: 990},
+			Grade:        GradeResult{Passed: true, Score: 1.0},
+		},
+		{
+			RunID:        "t2-r2-native",
+			TaskID:       "t2",
+			Repeat:       2,
+			Arm:          "native",
+			ArmCompliant: true,
+			DurationMs:   1400,
+			Metrics:      AgyStreamMetrics{LLMSteps: 3, ToolCalls: 3, InputTokens: 1400, TotalPromptTokens: 1400, OutputTokens: 110, TotalBilledTokens: 1510},
+			Grade:        GradeResult{Passed: true, Score: 1.0},
+		},
+		{
+			RunID:        "t2-r2-codemode",
+			TaskID:       "t2",
+			Repeat:       2,
+			Arm:          "codemode",
+			ArmCompliant: true,
+			DurationMs:   1000,
+			Metrics:      AgyStreamMetrics{LLMSteps: 2, ToolCalls: 2, InputTokens: 850, TotalPromptTokens: 850, OutputTokens: 85, TotalBilledTokens: 935},
+			Grade:        GradeResult{Passed: true, Score: 1.0},
+		},
+	}
+
+	report := BuildWorktreeSuiteReport("mixed-suite", "/tmp/repo", "1234567890abcdef", "gemini-helium-medium", "medium", arms, 2, tasks, results, "2026-01-01T00:00:00Z", "2026-01-01T00:05:00Z")
+	if report.Repeats != 0 {
+		t.Fatalf("expected mixed-repeat report.Repeats == 0, got %d", report.Repeats)
+	}
+	var zero WorktreeMetricStats
+	for _, arm := range arms {
+		s := report.ByArm[arm]
+		if s.TotalPromptPerSuite != zero || s.RawPerSuite != zero || s.Billed95PerSuite != zero || s.Gemini4PerSuite != zero || s.DurationPerSuite != zero {
+			t.Fatalf("expected zero PerSuite stats for arm %s in mixed-repeat suite, got %+v", arm, s)
+		}
+	}
+
+	md := FormatWorktreeSuiteMarkdown(report)
+	if !strings.Contains(md, "**Tasks:** 2 | **Repeats:** mixed | **Total Runs:** 6") {
+		t.Fatalf("expected mixed repeats header in markdown:\n%s", md)
+	}
+	if strings.Contains(md, "Per-Repeat Suite Bundle Spread") {
+		t.Fatalf("did not expect Per-Repeat Suite Bundle Spread for mixed-repeat suite:\n%s", md)
+	}
+
+	// Empty task slices must preserve the default Repeats value.
+	emptyReport := BuildWorktreeSuiteReport("empty-suite", "/tmp/repo", "1234567890abcdef", "gemini-helium-medium", "medium", arms, 3, nil, nil, "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z")
+	if emptyReport.Repeats != 3 {
+		t.Fatalf("expected empty task suite to preserve default Repeats=3, got %d", emptyReport.Repeats)
+	}
+}
+
+func TestFormatWorktreeSuiteMarkdownSkipsZeroPerSuiteSpread(t *testing.T) {
+	// Simulates a legacy saved JSON report or hand-built struct with Repeats > 1
+	// and all zero *PerSuite metric structs.
+	report := &WorktreeSuiteReport{
+		Label:     "legacy-mixed",
+		RepoPath:  "/tmp/repo",
+		GitSHA:    "abcdef123456",
+		Model:     "gemini-helium-medium",
+		Effort:    "medium",
+		Arms:      []string{"native", "codemode"},
+		Repeats:   2,
+		TaskCount: 2,
+		Results: []WorktreeRunResult{
+			{
+				RunID:        "t1-r1-native",
+				TaskID:       "t1",
+				Repeat:       1,
+				Arm:          "native",
+				ArmCompliant: true,
+				DurationMs:   1000,
+				Metrics:      AgyStreamMetrics{InputTokens: 1000, TotalPromptTokens: 1000, OutputTokens: 100, TotalBilledTokens: 1100},
+				Grade:        GradeResult{Passed: true, Score: 1.0},
+			},
+		},
+		ByArm: map[string]WorktreeSuiteArmSummary{
+			"native": {
+				Totals: WorktreeArmAggregate{Arm: "native", Runs: 1, Passed: 1, Compliant: 1, InputTokens: 1000, TotalPromptTokens: 1000, OutputTokens: 100, RawTokens: 1100, DurationSeconds: 1.0},
+			},
+			"codemode": {
+				Totals: WorktreeArmAggregate{Arm: "codemode"},
+			},
+		},
+	}
+
+	md := FormatWorktreeSuiteMarkdown(report)
+	if !strings.Contains(md, "**Tasks:** 2 | **Repeats:** 2 | **Total Runs:** 1") {
+		t.Fatalf("expected Repeats: 2 in header:\n%s", md)
+	}
+	if strings.Contains(md, "Per-Repeat Suite Bundle Spread") {
+		t.Fatalf("expected spread table to be skipped when all PerSuite stats are zero:\n%s", md)
+	}
+}
+
+func TestFormatWorktreeSuiteMarkdownAlerts(t *testing.T) {
+	arms := []string{"native", "codemode"}
+	tasks := []ResolvedSuiteTask{
+		{ID: "t1", Title: "Task 1", Repeats: 1},
+	}
+	results := []WorktreeRunResult{
+		{
+			RunID:        "t1-r1-native",
+			TaskID:       "t1",
+			Repeat:       1,
+			Arm:          "native",
+			ArmCompliant: true,
+			DurationMs:   2000,
+			Metrics: AgyStreamMetrics{
+				LLMSteps:           4,
+				ToolCalls:          3,
+				InputTokens:        2000,
+				TotalPromptTokens:  2000,
+				OutputTokens:       200,
+				TotalBilledTokens:  2200,
+				CacheEvictionCount: 2,
+				CacheEvictionSteps: []int{2, 4},
+			},
+			Grade: GradeResult{Passed: true, Score: 1.0},
+		},
+		{
+			RunID:        "t1-r1-codemode",
+			TaskID:       "t1",
+			Repeat:       1,
+			Arm:          "codemode",
+			ArmCompliant: true,
+			DurationMs:   1500,
+			Metrics: AgyStreamMetrics{
+				LLMSteps:          2,
+				ToolCalls:         2,
+				InputTokens:       1200,
+				TotalPromptTokens: 1200,
+				OutputTokens:      150,
+				TotalBilledTokens: 1350,
+				ToolErrors:        3,
+			},
+			Grade: GradeResult{Passed: true, Score: 1.0},
+		},
+	}
+
+	report := BuildWorktreeSuiteReport("alerts-suite", "/tmp/repo", "deadbeef0123", "gemini-helium-medium", "medium", arms, 1, tasks, results, "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z")
+	md := FormatWorktreeSuiteMarkdown(report)
+
+	if !strings.Contains(md, "## Cache Eviction / Compaction Alerts") ||
+		!strings.Contains(md, "- `t1-r1-native` (`native`): 2 event(s) at step(s) [2 4]") {
+		t.Fatalf("expected cache eviction alerts section in markdown:\n%s", md)
+	}
+	if !strings.Contains(md, "## Tool Error Alerts") ||
+		!strings.Contains(md, "- `t1-r1-codemode` (`codemode`): 3 tool error(s)") {
+		t.Fatalf("expected tool error alerts section in markdown:\n%s", md)
 	}
 }

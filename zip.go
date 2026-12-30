@@ -36,8 +36,9 @@ type zipReadOpts struct {
 
 func parseZipReadOpts(vm *goja.Runtime, args []goja.Value, sig string) zipReadOpts {
 	opts := zipReadOpts{
-		maxBytes: defaultZipMaxReadBytes,
-		encoding: "utf8",
+		startLine: 1,
+		maxBytes:  defaultZipMaxReadBytes,
+		encoding:  "utf8",
 	}
 
 	if len(args) >= 3 && !isJSNullish(args[2]) {
@@ -48,11 +49,11 @@ func parseZipReadOpts(vm *goja.Runtime, args []goja.Value, sig string) zipReadOp
 			}
 			o := jsOpts{obj}
 			o.rejectUnknown(vm, sig, "startLine", "start", "endLine", "end", "maxBytes", "encoding")
-			if v, ok := o.optIntStrictAlias(vm, sig, "startLine", "start"); ok {
+			if v, ok := o.optPosIntAlias(vm, sig, "startLine", "start"); ok {
 				opts.startLine = v
 				opts.hasLineSlice = true
 			}
-			if v, ok := o.optIntStrictAlias(vm, sig, "endLine", "end"); ok {
+			if v, ok := o.optPosIntAlias(vm, sig, "endLine", "end"); ok {
 				opts.endLine = v
 				opts.hasEnd = true
 				opts.hasLineSlice = true
@@ -70,21 +71,24 @@ func parseZipReadOpts(vm *goja.Runtime, args []goja.Value, sig string) zipReadOp
 			}
 		} else {
 			n, ok := parseStrictJSInt(arg2)
-			if !ok {
-				panic(vm.NewTypeError(fmt.Sprintf("%s: third argument must be a finite integer startLine or an options object", sig)))
+			if !ok || n <= 0 {
+				panic(vm.NewTypeError(fmt.Sprintf("%s: third argument must be a positive finite integer startLine or an options object", sig)))
 			}
 			opts.startLine = n
 			opts.hasLineSlice = true
 			if len(args) >= 4 && !isJSNullish(args[3]) {
-				opts.endLine = requireJSInt(vm, args[3], sig, "endLine")
+				opts.endLine = requireJSPosInt(vm, args[3], sig, "endLine")
 				opts.hasEnd = true
 				opts.hasLineSlice = true
 			}
 		}
 	} else if len(args) >= 4 && !isJSNullish(args[3]) {
-		opts.endLine = requireJSInt(vm, args[3], sig, "endLine")
+		opts.endLine = requireJSPosInt(vm, args[3], sig, "endLine")
 		opts.hasEnd = true
 		opts.hasLineSlice = true
+	}
+	if opts.hasEnd && opts.startLine > opts.endLine {
+		panic(vm.NewTypeError(fmt.Sprintf("%s: startLine (%d) cannot be greater than endLine (%d)", sig, opts.startLine, opts.endLine)))
 	}
 	if opts.hasLineSlice && (opts.encoding == "base64" || opts.encoding == "hex") {
 		panic(vm.NewTypeError(fmt.Sprintf("%s: line slicing (startLine/endLine) is not supported with %q encoding", sig, opts.encoding)))
@@ -187,11 +191,7 @@ func zipRead(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	}
 
 	if opts.hasLineSlice && (opts.encoding == "utf8" || opts.encoding == "utf-8") {
-		startLine := max(opts.startLine, 1)
-		if opts.hasEnd && startLine > opts.endLine {
-			return vm.ToValue("")
-		}
-		text, _, exceeded, err := readZipLineRangeCached(za, targetIdx, target, sb.ctx, sb.ledger, opts.maxBytes, startLine, opts.endLine, opts.hasEnd)
+		text, _, exceeded, err := readZipLineRangeCached(za, targetIdx, target, sb.ctx, sb.ledger, opts.maxBytes, opts.startLine, opts.endLine, opts.hasEnd)
 		if err != nil {
 			if strings.Contains(err.Error(), "file read byte quota exceeded") {
 				panic(vm.NewGoError(err))

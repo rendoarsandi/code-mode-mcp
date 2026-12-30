@@ -475,6 +475,30 @@ func TestNativeWorkspaceRunCommandOutputCap(t *testing.T) {
 	}
 }
 
+func TestNativeWorkspaceRunCommandTimeout(t *testing.T) {
+	wsDir := t.TempDir()
+	ws, err := NewNativeWorkspace(wsDir)
+	if err != nil {
+		t.Fatalf("NewNativeWorkspace: %v", err)
+	}
+
+	start := time.Now()
+	out, err := ws.RunCommand("sleep 2; echo done", 80*time.Millisecond)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("RunCommand returned unexpected Go error: %v", err)
+	}
+	if !strings.HasPrefix(out, "exit error:") {
+		t.Fatalf("expected exit error prefix on timeout, got %q", out)
+	}
+	if strings.Contains(out, "done") {
+		t.Fatalf("expected timed-out command not to complete echo, got %q", out)
+	}
+	if elapsed >= 1*time.Second {
+		t.Fatalf("expected RunCommand timeout to return promptly (<1s), took %v", elapsed)
+	}
+}
+
 func TestArgHelpers(t *testing.T) {
 	t.Run("argString", func(t *testing.T) {
 		args := map[string]any{

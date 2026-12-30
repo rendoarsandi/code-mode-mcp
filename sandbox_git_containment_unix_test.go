@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"code-mode-mcp/internal/safepath"
 )
 
 func TestOpenGitContainmentDirNoFollowUnix_SymlinkAndFIFO(t *testing.T) {
@@ -27,9 +29,9 @@ func TestOpenGitContainmentDirNoFollowUnix_SymlinkAndFIFO(t *testing.T) {
 	}
 
 	t.Run("real_dir_opens", func(t *testing.T) {
-		f, err := openGitContainmentDirNoFollowUnix(realDir)
+		f, err := safepath.OpenDirNoFollow(realDir)
 		if err != nil {
-			t.Fatalf("openGitContainmentDirNoFollowUnix(realDir) failed: %v", err)
+			t.Fatalf("safepath.OpenDirNoFollow(realDir) failed: %v", err)
 		}
 		defer f.Close()
 		info, err := f.Stat()
@@ -39,11 +41,11 @@ func TestOpenGitContainmentDirNoFollowUnix_SymlinkAndFIFO(t *testing.T) {
 	})
 
 	t.Run("symlink_rejected", func(t *testing.T) {
-		f, err := openGitContainmentDirNoFollowUnix(linkDir)
+		f, err := safepath.OpenDirNoFollow(linkDir)
 		if f != nil {
 			_ = f.Close()
 		}
-		if err == nil || !isGitContainmentDirSymlinkError(err) {
+		if err == nil || !safepath.IsDirSymlinkError(err) {
 			t.Fatalf("expected symlink error, got %v", err)
 		}
 		if !errors.Is(err, syscall.ELOOP) && !errors.Is(err, syscall.ENOTDIR) && !errors.Is(err, syscall.EMLINK) {
@@ -52,27 +54,27 @@ func TestOpenGitContainmentDirNoFollowUnix_SymlinkAndFIFO(t *testing.T) {
 	})
 
 	t.Run("regular_file_rejected", func(t *testing.T) {
-		f, err := openGitContainmentDirNoFollowUnix(regFile)
+		f, err := safepath.OpenDirNoFollow(regFile)
 		if f != nil {
 			_ = f.Close()
 		}
-		if err == nil || !isGitContainmentDirNotDirError(err) || !errors.Is(err, syscall.ENOTDIR) {
+		if err == nil || !safepath.IsNotDirectoryError(err) || !errors.Is(err, syscall.ENOTDIR) {
 			t.Fatalf("expected ENOTDIR not-dir error, got %v", err)
 		}
 	})
 
 	t.Run("fifo_rejected_without_blocking", func(t *testing.T) {
 		start := time.Now()
-		f, err := openGitContainmentDirNoFollowUnix(fifoPath)
+		f, err := safepath.OpenDirNoFollow(fifoPath)
 		elapsed := time.Since(start)
 		if f != nil {
 			_ = f.Close()
 		}
-		if err == nil || !isGitContainmentDirNotDirError(err) || !errors.Is(err, syscall.ENOTDIR) {
+		if err == nil || !safepath.IsNotDirectoryError(err) || !errors.Is(err, syscall.ENOTDIR) {
 			t.Fatalf("expected ENOTDIR not-dir error for FIFO, got %v", err)
 		}
 		if elapsed > 500*time.Millisecond {
-			t.Fatalf("openGitContainmentDirNoFollowUnix(fifo) blocked for %v", elapsed)
+			t.Fatalf("safepath.OpenDirNoFollow(fifo) blocked for %v", elapsed)
 		}
 	})
 }
@@ -94,12 +96,12 @@ func TestNonLinuxGitContainmentUnix_RejectsFIFOAndSymlinkWithoutBlocking(t *test
 		state := gitContainmentWalkState{visitedEntries: &visited, maxEntries: 10}
 		fp := newGitValidationFingerprint(64)
 		start := time.Now()
-		err := scanGitContainmentDirEntriesStateWithOpen(context.Background(), fifoPath, "git objects path", &state, fp, openGitContainmentDirNoFollowUnix, func(string, fs.FileMode) error {
+		err := scanGitContainmentDirEntriesStateWithOpen(context.Background(), fifoPath, "git objects path", &state, fp, safepath.OpenDirNoFollow, func(string, fs.FileMode) error {
 			t.Fatalf("callback must not run on FIFO")
 			return nil
 		})
 		elapsed := time.Since(start)
-		if err == nil || !isGitContainmentDirNotDirError(err) {
+		if err == nil || !safepath.IsNotDirectoryError(err) {
 			t.Fatalf("expected not-dir error on FIFO, got %v", err)
 		}
 		if !fp.overflow {
@@ -114,11 +116,11 @@ func TestNonLinuxGitContainmentUnix_RejectsFIFOAndSymlinkWithoutBlocking(t *test
 		visited := 0
 		state := gitContainmentWalkState{visitedEntries: &visited, maxEntries: 10}
 		fp := newGitValidationFingerprint(64)
-		err := scanGitContainmentDirEntriesStateWithOpen(context.Background(), outsideLink, "git objects path", &state, fp, openGitContainmentDirNoFollowUnix, func(string, fs.FileMode) error {
+		err := scanGitContainmentDirEntriesStateWithOpen(context.Background(), outsideLink, "git objects path", &state, fp, safepath.OpenDirNoFollow, func(string, fs.FileMode) error {
 			t.Fatalf("callback must not run on symlink")
 			return nil
 		})
-		if err == nil || !isGitContainmentDirSymlinkError(err) {
+		if err == nil || !safepath.IsDirSymlinkError(err) {
 			t.Fatalf("expected symlink error, got %v", err)
 		}
 		if !fp.overflow {
@@ -129,7 +131,7 @@ func TestNonLinuxGitContainmentUnix_RejectsFIFOAndSymlinkWithoutBlocking(t *test
 	t.Run("validate_objects_dir_entries_fifo_non_blocking", func(t *testing.T) {
 		visited := 0
 		start := time.Now()
-		err := validateGitObjectsDirEntriesWithLimitAndOpen(context.Background(), fifoPath, ws, &visited, 100, map[string]bool{}, nil, openGitContainmentDirNoFollowUnix)
+		err := validateGitObjectsDirEntriesWithLimitAndOpen(context.Background(), fifoPath, ws, &visited, 100, map[string]bool{}, nil, safepath.OpenDirNoFollow)
 		elapsed := time.Since(start)
 		if err == nil || !strings.Contains(err.Error(), "is not a directory") {
 			t.Fatalf("expected 'is not a directory' error on FIFO, got %v", err)
@@ -144,7 +146,7 @@ func TestNonLinuxGitContainmentUnix_RejectsFIFOAndSymlinkWithoutBlocking(t *test
 		mustSymlink(t, fifoPath, fifoLink)
 		visited := 0
 		start := time.Now()
-		err := validateGitObjectsDirEntriesWithLimitAndOpen(context.Background(), fifoLink, ws, &visited, 100, map[string]bool{}, nil, openGitContainmentDirNoFollowUnix)
+		err := validateGitObjectsDirEntriesWithLimitAndOpen(context.Background(), fifoLink, ws, &visited, 100, map[string]bool{}, nil, safepath.OpenDirNoFollow)
 		elapsed := time.Since(start)
 		if err == nil || !strings.Contains(err.Error(), "is not a directory") {
 			t.Fatalf("expected 'is not a directory' error on symlink-to-FIFO, got %v", err)
