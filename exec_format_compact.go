@@ -570,6 +570,8 @@ const (
 	multilineMapEntrySearchSlice
 	multilineMapEntryCheck
 	multilineMapEntryCheckAll
+	multilineMapEntryShellSlice
+	multilineMapEntryJobSlice
 )
 
 type multilineMapEntry struct {
@@ -580,6 +582,8 @@ type multilineMapEntry struct {
 	searchSlice    searchSlice
 	checkVal       *checkResultView
 	checkAllVal    *checkAllResultView
+	shellSlice     []shellResultView
+	jobSlice       []JobSummary
 	rawVal         any
 }
 
@@ -723,6 +727,22 @@ func classifyMultilineMapEntry(k string, v any) (multilineMapEntry, int) {
 			rawVal:      v,
 		}, estimateSearchSliceBytes(ss)
 	}
+	if shItems, ok := extractShellResultSlice(v); ok {
+		return multilineMapEntry{
+			key:        k,
+			kind:       multilineMapEntryShellSlice,
+			shellSlice: shItems,
+			rawVal:     v,
+		}, estimateShellResultSliceBytes(shItems)
+	}
+	if jobItems, ok := extractJobSummarySlice(v); ok {
+		return multilineMapEntry{
+			key:      k,
+			kind:     multilineMapEntryJobSlice,
+			jobSlice: jobItems,
+			rawVal:   v,
+		}, estimateJobSummarySliceBytes(jobItems)
+	}
 	if m, ok := v.(map[string]any); ok {
 		if chk, ok := extractCheckResultMap(m); ok {
 			return multilineMapEntry{
@@ -774,7 +794,8 @@ func classifyMultilineMapEntries(m map[string]any) *classifiedMultilineMap {
 		entry, contrib := classifyMultilineMapEntry(k, m[k])
 		entries[i] = entry
 		sectionBytes += contrib
-		if entry.kind == multilineMapEntryCheck || entry.kind == multilineMapEntryCheckAll {
+		if entry.kind == multilineMapEntryCheck || entry.kind == multilineMapEntryCheckAll ||
+			entry.kind == multilineMapEntryShellSlice || entry.kind == multilineMapEntryJobSlice {
 			hasCheckEntry = true
 		}
 	}
@@ -828,6 +849,10 @@ func formatClassifiedMultilineMapEntry(e multilineMapEntry) (string, bool) {
 		return formatSectionBlock(e.key, renderCheckResultFull(*e.checkVal)), true
 	case multilineMapEntryCheckAll:
 		return formatSectionBlock(e.key, renderCheckAllResultFull(*e.checkAllVal)), true
+	case multilineMapEntryShellSlice:
+		return formatSectionBlock(e.key, renderShellResultSliceFull(e.shellSlice)), true
+	case multilineMapEntryJobSlice:
+		return formatSectionBlock(e.key, renderJobSummarySliceFull(e.jobSlice)), true
 	default:
 		return e.key + ": " + marshalCompactNoEscape(e.rawVal), false
 	}
@@ -1027,6 +1052,38 @@ func compactClassifiedMultilineMapForBudget(cm *classifiedMultilineMap, budget i
 				hasFull:     true,
 				naturalSize: natSize,
 			}
+		case multilineMapEntryShellSlice:
+			body := renderShellResultSliceFull(e.shellSlice)
+			natSize := len(k) + 9 + len(body)
+			if natSize > avail {
+				entries[i] = secEntry{
+					idx:         i,
+					naturalSize: natSize,
+				}
+				continue
+			}
+			entries[i] = secEntry{
+				idx:         i,
+				fullText:    formatSectionBlock(k, body),
+				hasFull:     true,
+				naturalSize: natSize,
+			}
+		case multilineMapEntryJobSlice:
+			body := renderJobSummarySliceFull(e.jobSlice)
+			natSize := len(k) + 9 + len(body)
+			if natSize > avail {
+				entries[i] = secEntry{
+					idx:         i,
+					naturalSize: natSize,
+				}
+				continue
+			}
+			entries[i] = secEntry{
+				idx:         i,
+				fullText:    formatSectionBlock(k, body),
+				hasFull:     true,
+				naturalSize: natSize,
+			}
 		default: // multilineMapEntryJSON
 			prefixLen := len(k) + 2 // k + ": "
 			valAvail := avail - prefixLen
@@ -1141,6 +1198,30 @@ func compactClassifiedMultilineMapForBudget(cm *classifiedMultilineMap, budget i
 						part = hdr + compactedBody
 					} else {
 						part = hdr + trimPlainMultilineString(renderCheckAllResultFull(*e.checkAllVal), bodyLimit)
+					}
+				} else {
+					part = trimUTF8Prefix(hdr, max(share, 0))
+				}
+			case multilineMapEntryShellSlice:
+				hdr := "=== " + k + " ===\n"
+				bodyLimit := share - len(hdr)
+				if bodyLimit > 0 {
+					if compactedBody, _, _, ok := compactShellResultSliceForBudget(e.shellSlice, bodyLimit); ok {
+						part = hdr + compactedBody
+					} else {
+						part = hdr + trimPlainMultilineString(renderShellResultSliceFull(e.shellSlice), bodyLimit)
+					}
+				} else {
+					part = trimUTF8Prefix(hdr, max(share, 0))
+				}
+			case multilineMapEntryJobSlice:
+				hdr := "=== " + k + " ===\n"
+				bodyLimit := share - len(hdr)
+				if bodyLimit > 0 {
+					if compactedBody, _, _, ok := compactJobSummarySliceForBudget(e.jobSlice, bodyLimit); ok {
+						part = hdr + compactedBody
+					} else {
+						part = hdr + trimPlainMultilineString(renderJobSummarySliceFull(e.jobSlice), bodyLimit)
 					}
 				} else {
 					part = trimUTF8Prefix(hdr, max(share, 0))

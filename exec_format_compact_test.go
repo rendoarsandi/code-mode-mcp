@@ -1273,3 +1273,79 @@ func TestSearchSliceEditResultsExtractRenderAndCompact(t *testing.T) {
 }
 
 
+func TestCompactShellAndJobSlicesForBudget(t *testing.T) {
+	t.Run("shell_slice_omits_excess_items_within_tight_budget", func(t *testing.T) {
+		items := make([]shellResultView, 8)
+		for i := range items {
+			items[i] = shellResultView{
+				ok:         true,
+				code:       0,
+				stdout:     strings.Repeat("line-data-1234567890\n", 8),
+				durationMs: 10 + i,
+			}
+		}
+		if _, _, _, ok := compactShellResultSliceForBudget(items, 32); ok {
+			t.Fatal("expected budget < 48 to return ok=false")
+		}
+		out, shown, truncated, ok := compactShellResultSliceForBudget(items, 260)
+		if !ok {
+			t.Fatal("expected compactShellResultSliceForBudget to succeed at budget=260")
+		}
+		if len(out) > 260 {
+			t.Fatalf("compacted output len %d exceeded budget 260:\n%s", len(out), out)
+		}
+		if shown <= 0 || shown >= len(items) {
+			t.Fatalf("expected partial item selection (0 < shown < %d), got shown=%d (truncated=%v)\n%s", len(items), shown, truncated, out)
+		}
+		if !strings.Contains(out, "... (+") || !strings.Contains(out, "more items)") {
+			t.Fatalf("expected omitted items marker:\n%s", out)
+		}
+	})
+
+	t.Run("job_slice_omits_excess_items_within_tight_budget", func(t *testing.T) {
+		jobs := make([]JobSummary, 8)
+		for i := range jobs {
+			jobs[i] = JobSummary{
+				ID:        i + 1,
+				Cmd:       "go test ./pkg/example",
+				Running:   i%2 == 0,
+				Code:      0,
+				ElapsedMs: int64(50 * (i + 1)),
+				Bytes:     1024,
+				Tail:      strings.Repeat("job-tail-line-1234567890\n", 6),
+			}
+		}
+		if _, _, _, ok := compactJobSummarySliceForBudget(jobs, 32); ok {
+			t.Fatal("expected budget < 48 to return ok=false")
+		}
+		out, shown, truncated, ok := compactJobSummarySliceForBudget(jobs, 280)
+		if !ok {
+			t.Fatal("expected compactJobSummarySliceForBudget to succeed at budget=280")
+		}
+		if len(out) > 280 {
+			t.Fatalf("compacted output len %d exceeded budget 280:\n%s", len(out), out)
+		}
+		if shown <= 0 || shown >= len(jobs) {
+			t.Fatalf("expected partial item selection (0 < shown < %d), got shown=%d (truncated=%v)\n%s", len(jobs), shown, truncated, out)
+		}
+		if !strings.Contains(out, "... (+") || !strings.Contains(out, "more items)") {
+			t.Fatalf("expected omitted items marker:\n%s", out)
+		}
+	})
+
+	t.Run("classifyMultilineMap_promotes_shell_and_job_slices", func(t *testing.T) {
+		cm, ok := classifyMultilineMap(map[string]any{
+			"p": []map[string]any{{
+				"ok": true, "code": 0, "stdout": "hi\n", "stderr": "", "timedOut": false, "durationMs": 1,
+			}},
+			"j": []JobSummary{{ID: 1, Cmd: "true", Running: false, Code: 0, ElapsedMs: 1, Bytes: 0}},
+		})
+		if !ok || cm == nil {
+			t.Fatal("expected classifyMultilineMap to promote map with shell and job slices")
+		}
+		if len(cm.entries) != 2 || cm.entries[0].kind != multilineMapEntryJobSlice || cm.entries[1].kind != multilineMapEntryShellSlice {
+			t.Fatalf("unexpected entry kinds: %#v", cm.entries)
+		}
+	})
+}
+
