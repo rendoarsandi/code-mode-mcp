@@ -568,6 +568,7 @@ const (
 	multilineMapEntryString
 	multilineMapEntryMultilineSlice
 	multilineMapEntrySearchSlice
+	multilineMapEntryTabularSlice
 	multilineMapEntryCheck
 	multilineMapEntryCheckAll
 )
@@ -578,6 +579,7 @@ type multilineMapEntry struct {
 	rawStr         string
 	multilineItems []multilineSliceItem
 	searchSlice    searchSlice
+	tabularSlice   tabularSlice
 	checkVal       *checkResultView
 	checkAllVal    *checkAllResultView
 	rawVal         any
@@ -710,6 +712,14 @@ func classifyMultilineMapEntry(k string, v any) (multilineMapEntry, int) {
 			rawVal:      v,
 		}, estimateSearchSliceBytes(ss)
 	}
+	if ts, ok := extractTabularSlice(v); ok {
+		return multilineMapEntry{
+			key:          k,
+			kind:         multilineMapEntryTabularSlice,
+			tabularSlice: ts,
+			rawVal:       v,
+		}, ts.totalBytes
+	}
 	if m, ok := v.(map[string]any); ok {
 		if chk, ok := extractCheckResultMap(m); ok {
 			return multilineMapEntry{
@@ -811,6 +821,8 @@ func formatClassifiedMultilineMapEntry(e multilineMapEntry) (string, bool) {
 		return formatSectionBlock(e.key, renderMultilineSliceFull(e.multilineItems)), true
 	case multilineMapEntrySearchSlice:
 		return formatSectionBlock(e.key, renderSearchSliceFull(e.searchSlice)), true
+	case multilineMapEntryTabularSlice:
+		return formatSectionBlock(e.key, renderTabularSliceFull(e.tabularSlice)), true
 	case multilineMapEntryCheck:
 		return formatSectionBlock(e.key, renderCheckResultFull(*e.checkVal)), true
 	case multilineMapEntryCheckAll:
@@ -982,6 +994,22 @@ func compactClassifiedMultilineMapForBudget(cm *classifiedMultilineMap, budget i
 				hasFull:     true,
 				naturalSize: natSize,
 			}
+		case multilineMapEntryTabularSlice:
+			natSize := len(k) + 9 + e.tabularSlice.totalBytes
+			if natSize > avail {
+				entries[i] = secEntry{
+					idx:         i,
+					naturalSize: natSize,
+				}
+				continue
+			}
+			fullText := formatSectionBlock(k, renderTabularSliceFull(e.tabularSlice))
+			entries[i] = secEntry{
+				idx:         i,
+				fullText:    fullText,
+				hasFull:     true,
+				naturalSize: len(fullText),
+			}
 		case multilineMapEntryCheck:
 			body := renderCheckResultFull(*e.checkVal)
 			natSize := len(k) + 9 + len(body)
@@ -1104,6 +1132,18 @@ func compactClassifiedMultilineMapForBudget(cm *classifiedMultilineMap, budget i
 						part = hdr + compactedBody
 					} else {
 						part = hdr + trimPlainMultilineString(renderSearchSliceFull(e.searchSlice), bodyLimit)
+					}
+				} else {
+					part = trimUTF8Prefix(hdr, max(share, 0))
+				}
+			case multilineMapEntryTabularSlice:
+				hdr := "=== " + k + " ===\n"
+				bodyLimit := share - len(hdr)
+				if bodyLimit > 0 {
+					if compactedBody, _, _, ok := compactTabularSliceForBudget(e.tabularSlice, bodyLimit); ok {
+						part = hdr + compactedBody
+					} else {
+						part = hdr + trimPlainMultilineString(renderTabularSliceFull(e.tabularSlice), bodyLimit)
 					}
 				} else {
 					part = trimUTF8Prefix(hdr, max(share, 0))
@@ -3848,4 +3888,232 @@ func compactSearchSliceForBudget(s searchSlice, budget int) (string, int, bool, 
 	default:
 		return "", 0, false, false
 	}
+}
+
+const (
+	tabularSliceMinRows = 3
+	tabularSliceMinCols = 2
+	tabularSliceMaxCols = 16
+)
+
+type tabularSlice struct {
+	header     string
+	rows       []string
+	totalBytes int
+}
+
+func hasTSVUnsafeChar(s string) bool {
+	return strings.ContainsAny(s, "\r\n\t")
+}
+
+func appendTabularFloat(b *strings.Builder, f float64, bits int) bool {
+	if math.IsInf(f, 0) || math.IsNaN(f) {
+		return false
+	}
+	abs := math.Abs(f)
+	fmtByte := byte('f')
+	if abs != 0 {
+		if bits == 64 && (abs < 1e-6 || abs >= 1e21) || bits == 32 && (float32(abs) < 1e-6 || float32(abs) >= 1e21) {
+			fmtByte = 'e'
+		}
+	}
+	var buf [64]byte
+	out := strconv.AppendFloat(buf[:0], f, fmtByte, -1, bits)
+	if fmtByte == 'e' {
+		n := len(out)
+		if n >= 4 && out[n-4] == 'e' && out[n-3] == '-' && out[n-2] == '0' {
+			out[n-2] = out[n-1]
+			out = out[:n-1]
+		}
+	}
+	b.Write(out)
+	return true
+}
+
+func appendTabularCell(b *strings.Builder, v any) bool {
+	switch x := v.(type) {
+	case nil:
+		b.WriteString("null")
+		return true
+	case bool:
+		if x {
+			b.WriteString("true")
+		} else {
+			b.WriteString("false")
+		}
+		return true
+	case string:
+		if hasTSVUnsafeChar(x) {
+			return false
+		}
+		b.WriteString(x)
+		return true
+	case int:
+		appendInt(b, int64(x))
+		return true
+	case int64:
+		appendInt(b, x)
+		return true
+	case int32:
+		appendInt(b, int64(x))
+		return true
+	case int16:
+		appendInt(b, int64(x))
+		return true
+	case int8:
+		appendInt(b, int64(x))
+		return true
+	case uint:
+		var buf [24]byte
+		b.Write(strconv.AppendUint(buf[:0], uint64(x), 10))
+		return true
+	case uint64:
+		var buf [24]byte
+		b.Write(strconv.AppendUint(buf[:0], x, 10))
+		return true
+	case uint32:
+		var buf [24]byte
+		b.Write(strconv.AppendUint(buf[:0], uint64(x), 10))
+		return true
+	case uint16:
+		var buf [24]byte
+		b.Write(strconv.AppendUint(buf[:0], uint64(x), 10))
+		return true
+	case uint8:
+		var buf [24]byte
+		b.Write(strconv.AppendUint(buf[:0], uint64(x), 10))
+		return true
+	case uintptr:
+		var buf [24]byte
+		b.Write(strconv.AppendUint(buf[:0], uint64(x), 10))
+		return true
+	case float64:
+		return appendTabularFloat(b, x, 64)
+	case float32:
+		return appendTabularFloat(b, float64(x), 32)
+	default:
+		return false
+	}
+}
+
+func extractTabularSliceFromMaps(orig any, n int, rowAt func(int) (map[string]any, bool)) (tabularSlice, bool) {
+	if n < tabularSliceMinRows {
+		return tabularSlice{}, false
+	}
+	first, ok := rowAt(0)
+	if !ok || first == nil {
+		return tabularSlice{}, false
+	}
+	numCols := len(first)
+	if numCols < tabularSliceMinCols || numCols > tabularSliceMaxCols {
+		return tabularSlice{}, false
+	}
+
+	keys := make([]string, 0, numCols)
+	headerLen := numCols - 1
+	for k := range first {
+		if hasTSVUnsafeChar(k) {
+			return tabularSlice{}, false
+		}
+		keys = append(keys, k)
+		headerLen += len(k)
+	}
+	slices.Sort(keys)
+
+	var hb strings.Builder
+	hb.Grow(headerLen)
+	for i, k := range keys {
+		if i > 0 {
+			hb.WriteByte('\t')
+		}
+		hb.WriteString(k)
+	}
+	header := hb.String()
+
+	rows := make([]string, n)
+	totalBytes := len(header)
+	var rb strings.Builder
+	for i := range n {
+		row, ok := rowAt(i)
+		if !ok || row == nil || len(row) != numCols {
+			return tabularSlice{}, false
+		}
+		rb.Reset()
+		for j, k := range keys {
+			val, exists := row[k]
+			if !exists {
+				return tabularSlice{}, false
+			}
+			if j > 0 {
+				rb.WriteByte('\t')
+			}
+			if !appendTabularCell(&rb, val) {
+				return tabularSlice{}, false
+			}
+		}
+		line := rb.String()
+		rows[i] = line
+		totalBytes += 1 + len(line)
+	}
+
+	// Verify TSV output is strictly shorter in bytes than compact JSON.
+	if _, fitsInTSVLen := marshalCompactNoEscapeBounded(orig, totalBytes); fitsInTSVLen {
+		return tabularSlice{}, false
+	}
+
+	return tabularSlice{
+		header:     header,
+		rows:       rows,
+		totalBytes: totalBytes,
+	}, true
+}
+
+func extractTabularSlice(v any) (tabularSlice, bool) {
+	switch s := v.(type) {
+	case []map[string]any:
+		return extractTabularSliceFromMaps(v, len(s), func(i int) (map[string]any, bool) {
+			return s[i], s[i] != nil
+		})
+	case []any:
+		return extractTabularSliceFromMaps(v, len(s), func(i int) (map[string]any, bool) {
+			m, ok := s[i].(map[string]any)
+			return m, ok && m != nil
+		})
+	default:
+		return tabularSlice{}, false
+	}
+}
+
+func renderTabularSliceFull(ts tabularSlice) string {
+	var b strings.Builder
+	b.Grow(ts.totalBytes)
+	b.WriteString(ts.header)
+	for _, row := range ts.rows {
+		b.WriteByte('\n')
+		b.WriteString(row)
+	}
+	return b.String()
+}
+
+func compactTabularSliceForBudget(ts tabularSlice, budget int) (string, int, bool, bool) {
+	if len(ts.rows) == 0 {
+		return "", 0, false, false
+	}
+	headerBytes := len(ts.header) + 1 // header + '\n'
+	rowBudget := budget - headerBytes
+	if rowBudget < 32 {
+		return "", 0, false, false
+	}
+	body, shown, truncated, ok := compactPlainBlocksForBudget(len(ts.rows), rowBudget, func(i int) string {
+		return ts.rows[i]
+	})
+	if !ok {
+		return "", 0, false, false
+	}
+	var b strings.Builder
+	b.Grow(headerBytes + len(body))
+	b.WriteString(ts.header)
+	b.WriteByte('\n')
+	b.WriteString(body)
+	return b.String(), shown, truncated, true
 }
