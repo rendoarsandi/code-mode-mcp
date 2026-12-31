@@ -1,6 +1,7 @@
 package main
 
 import (
+	"code-mode-mcp/internal/globmatch"
 	"archive/zip"
 	"encoding/base64"
 	"encoding/hex"
@@ -140,10 +141,10 @@ func zipList(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		}
 		name := filepath.ToSlash(f.Name)
 		matchName := strings.TrimPrefix(name, "./")
-		if ignoreGlobs.matchNormalized(matchName) {
+		if ignoreGlobs.MatchNormalized(matchName) {
 			continue
 		}
-		if !includeGlob.matchNormalized(matchName) {
+		if !includeGlob.MatchNormalized(matchName) {
 			continue
 		}
 		if len(entries) >= opts.maxCount {
@@ -240,7 +241,7 @@ func checkSwappedZipGrepArgs(vm *goja.Runtime, sb *sandbox, zr *zip.Reader, opts
 	}
 	candPath := normalizeGlobPath(rawPattern)
 	if candPath != "" && !strings.ContainsAny(candPath, "*?{}") {
-		exactGlob := compiledGlob{globMatcher: globMatcher{kind: globKindExact, a: candPath}}
+		exactGlob := globmatch.CompileExact(candPath)
 		if matched, err := zipArchiveHasMatchingEntry(sb.ctx, zr, exactGlob, ignoreGlobs); err == nil && matched {
 			panic(vm.NewTypeError(fmt.Sprintf("zip.grep: globPattern %q matched 0 entries, while pattern %q is an existing archive entry — arguments look swapped; signature is %s", opts.globPat, rawPattern, sig)))
 		}

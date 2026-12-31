@@ -9,6 +9,7 @@ import (
 
 var gitDescriptor = newHostAPIDescriptor(
 	hostAPIMethodEntry{"status", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		rejectExtraGitArgs(vm, call, 0, "git.status()")
 		sb := getSB()
 		out, err := sb.runGit("status", "--short", "--ignore-submodules=all")
 		if err != nil {
@@ -17,6 +18,7 @@ var gitDescriptor = newHostAPIDescriptor(
 		return vm.ToValue(strings.TrimSpace(out))
 	}},
 	hostAPIMethodEntry{"diff", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
+		rejectExtraGitArgs(vm, call, 1, "git.diff(statOrOpts?)")
 		sb := getSB()
 		statOnly := false
 		staged := false
@@ -77,7 +79,16 @@ func buildGitAPI(vm *goja.Runtime, getSB func() *sandbox) *goja.Object {
 	return newLazyHostAPI(vm, getSB, gitDescriptor)
 }
 
+func rejectExtraGitArgs(vm *goja.Runtime, call goja.FunctionCall, maxPos int, sig string) {
+	for i := maxPos; i < len(call.Arguments); i++ {
+		if !isJSNullish(call.Arguments[i]) {
+			panic(vm.NewTypeError(fmt.Sprintf("%s accepts at most %d argument(s), got %d", sig, maxPos, len(call.Arguments))))
+		}
+	}
+}
+
 func gitLog(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
+	rejectExtraGitArgs(vm, call, 1, "git.log(optsOrN?)")
 	n := 10
 	stat := false
 	patch := false
@@ -165,6 +176,7 @@ func gitLog(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 
 func gitShow(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	const sig = "git.show(rev?, opts?)"
+	rejectExtraGitArgs(vm, call, 2, sig)
 	rev := "HEAD"
 	statSet := false
 	stat := false

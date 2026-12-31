@@ -60,10 +60,10 @@ func sequentialZipGrepRef(tb testing.TB, zipPath, pattern, globPat string, ignor
 		}
 		name := filepath.ToSlash(f.Name)
 		matchName := strings.TrimPrefix(name, "./")
-		if ignoreGlobs.matchNormalized(matchName) {
+		if ignoreGlobs.MatchNormalized(matchName) {
 			continue
 		}
-		if !includeGlob.matchNormalized(matchName) {
+		if !includeGlob.MatchNormalized(matchName) {
 			continue
 		}
 		if f.UncompressedSize64 > uint64(defaultZipMaxReadBytes) {

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"code-mode-mcp/internal/safepath"
@@ -21,42 +22,71 @@ type gitConfigOverride struct {
 	value string
 }
 
-func gitSafeEnv(overrides []gitConfigOverride, ceilingDir string) []string {
-	blockedExact := map[string]bool{
-		"GIT_CONFIG_NOSYSTEM":              true,
-		"GIT_CONFIG_GLOBAL":                true,
-		"GIT_CONFIG_PARAMETERS":            true,
-		"GIT_CONFIG_COUNT":                 true,
-		"GIT_CONFIG":                       true,
-		"GIT_ATTR_NOSYSTEM":                true,
-		"GIT_ATTR_NOGLOBAL":                true,
-		"GIT_TERMINAL_PROMPT":              true,
-		"GIT_EXTERNAL_DIFF":                true,
-		"GIT_PAGER":                        true,
-		"GIT_EDITOR":                       true,
-		"GIT_SEQUENCE_EDITOR":              true,
-		"GIT_SSH":                          true,
-		"GIT_SSH_COMMAND":                  true,
-		"GIT_ASKPASS":                      true,
-		"SSH_ASKPASS":                      true,
-		"GIT_DIR":                          true,
-		"GIT_WORK_TREE":                    true,
-		"GIT_COMMON_DIR":                   true,
-		"GIT_INDEX_FILE":                   true,
-		"GIT_OBJECT_DIRECTORY":             true,
-		"GIT_ALTERNATE_OBJECT_DIRECTORIES": true,
-		"GIT_CEILING_DIRECTORIES":          true,
-		"GIT_EXEC_PATH":                    true,
-		"GIT_TEMPLATE_DIR":                 true,
-		"GIT_FSMONITOR_TEST":               true,
-		"GIT_NO_LAZY_FETCH":                true,
+var gitBlockedEnvExact = map[string]bool{
+	"GIT_CONFIG_NOSYSTEM":              true,
+	"GIT_CONFIG_GLOBAL":                true,
+	"GIT_CONFIG_PARAMETERS":            true,
+	"GIT_CONFIG_COUNT":                 true,
+	"GIT_CONFIG":                       true,
+	"GIT_ATTR_NOSYSTEM":                true,
+	"GIT_ATTR_NOGLOBAL":                true,
+	"GIT_TERMINAL_PROMPT":              true,
+	"GIT_EXTERNAL_DIFF":                true,
+	"GIT_PAGER":                        true,
+	"GIT_EDITOR":                       true,
+	"GIT_SEQUENCE_EDITOR":              true,
+	"GIT_SSH":                          true,
+	"GIT_SSH_COMMAND":                  true,
+	"GIT_ASKPASS":                      true,
+	"SSH_ASKPASS":                      true,
+	"GIT_DIR":                          true,
+	"GIT_WORK_TREE":                    true,
+	"GIT_COMMON_DIR":                   true,
+	"GIT_INDEX_FILE":                   true,
+	"GIT_OBJECT_DIRECTORY":             true,
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES": true,
+	"GIT_CEILING_DIRECTORIES":          true,
+	"GIT_EXEC_PATH":                    true,
+	"GIT_TEMPLATE_DIR":                 true,
+	"GIT_FSMONITOR_TEST":               true,
+	"GIT_NO_LAZY_FETCH":                true,
+}
+
+type lookPathCacheEntry struct {
+	pathEnv  string
+	resolved string
+}
+
+var (
+	lookPathCacheMu sync.RWMutex
+	lookPathCache   = make(map[string]lookPathCacheEntry, 4)
+)
+
+func cachedLookPath(bin string) string {
+	pathEnv := os.Getenv("PATH")
+	lookPathCacheMu.RLock()
+	if ent, ok := lookPathCache[bin]; ok && ent.pathEnv == pathEnv && ent.resolved != "" {
+		lookPathCacheMu.RUnlock()
+		return ent.resolved
 	}
+	lookPathCacheMu.RUnlock()
+	resolved, err := exec.LookPath(bin)
+	if err != nil || resolved == "" {
+		return bin
+	}
+	lookPathCacheMu.Lock()
+	lookPathCache[bin] = lookPathCacheEntry{pathEnv: pathEnv, resolved: resolved}
+	lookPathCacheMu.Unlock()
+	return resolved
+}
+
+func gitSafeEnv(overrides []gitConfigOverride, ceilingDir string) []string {
 	env := os.Environ()
 	out := make([]string, 0, len(env)+6+len(overrides)*2)
 	for _, kv := range env {
 		key, _, _ := strings.Cut(kv, "=")
 		upper := strings.ToUpper(key)
-		if blockedExact[upper] || strings.HasPrefix(upper, "GIT_CONFIG_KEY_") || strings.HasPrefix(upper, "GIT_CONFIG_VALUE_") {
+		if gitBlockedEnvExact[upper] || strings.HasPrefix(upper, "GIT_CONFIG_KEY_") || strings.HasPrefix(upper, "GIT_CONFIG_VALUE_") {
 			continue
 		}
 		out = append(out, kv)
@@ -224,7 +254,7 @@ func (s *sandbox) runGitWithLimit(maxLines int, args ...string) (string, bool, e
 	gitCtx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
 
-	cmd := exec.CommandContext(gitCtx, "git", fullArgs...)
+	cmd := exec.CommandContext(gitCtx, cachedLookPath("git"), fullArgs...)
 	cmd.Dir = s.root
 	cmd.Env = gitSafeEnv(dynOverrides, ceilingDir)
 	cmd.WaitDelay = 2 * time.Second

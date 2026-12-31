@@ -588,11 +588,6 @@ func compactCheckResultWithHeaderForBudget(header string, chk checkResultView, b
 				out.WriteString(part)
 			}
 		}
-	case tailNote != "":
-		if rem >= len(tailNote)+1 {
-			out.WriteByte('\n')
-			out.WriteString(tailNote)
-		}
 	}
 
 	res := out.String()
@@ -865,12 +860,18 @@ func extractShellResultSlice(v any) ([]shellResultView, bool) {
 func formatShellResultHeaderLine(idx int, r shellResultView) string {
 	var b strings.Builder
 	b.Grow(48)
-	b.WriteByte('[')
-	appendInt(&b, int64(idx+1))
-	if r.ok {
-		b.WriteString("] PASS code=")
+	if idx >= 0 {
+		b.WriteByte('[')
+		appendInt(&b, int64(idx+1))
+		if r.ok {
+			b.WriteString("] PASS code=")
+		} else {
+			b.WriteString("] FAIL code=")
+		}
+	} else if r.ok {
+		b.WriteString("PASS code=")
 	} else {
-		b.WriteString("] FAIL code=")
+		b.WriteString("FAIL code=")
 	}
 	appendInt(&b, int64(r.code))
 	if r.timedOut {

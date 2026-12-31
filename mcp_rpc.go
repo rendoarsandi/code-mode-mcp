@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"code-mode-mcp/internal/mcpschema"
 )
@@ -93,9 +94,181 @@ type toolCallParams struct {
 	Arguments json.RawMessage `json:"arguments"`
 }
 
+type rawExecArgs struct {
+	req ExecRequest
+	raw rawSlice
+}
+
+func (a *rawExecArgs) UnmarshalJSON(data []byte) error {
+	a.raw = data
+	return json.Unmarshal(data, &a.req)
+}
+
 type typedToolCallParams struct {
 	Name      string      `json:"name"`
-	Arguments ExecRequest `json:"arguments"`
+	Arguments rawExecArgs `json:"arguments"`
+}
+
+const (
+	validCodeReadArgsList = "code, vars, cwd, sessionId, resetSession, timeoutMs, maxOutputBytes, outputId, outputOffset"
+	validCodeExecArgsList = "code, vars, files, edits, cwd, sessionId, resetSession, dryRun, atomic, diffMode, allowShell, timeoutMs, maxOutputBytes, outputId, outputOffset"
+)
+
+func isAllowedCodeToolKey(readOnly bool, key string) bool {
+	switch key {
+	case "code", "vars", "cwd", "sessionId", "resetSession", "timeoutMs", "maxOutputBytes", "outputId", "outputOffset":
+		return true
+	case "readOnly", "requireCwd":
+		// Server-owned override keys ignored for compatibility; enforced server-side.
+		return true
+	case "dryRun", "allowShell":
+		// Allowed on code_exec; ignored (forced false) on code_read for compatibility.
+		return true
+	case "files", "edits", "atomic", "diffMode":
+		return !readOnly
+	default:
+		return false
+	}
+}
+
+func scanTopLevelJSONObjectKeys(data []byte, visit func(key string) error) error {
+	i := 0
+	n := len(data)
+	skipWS := func() {
+		for i < n && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n') {
+			i++
+		}
+	}
+	skipString := func() (start, end int, escaped bool, ok bool) {
+		if i >= n || data[i] != '"' {
+			return 0, 0, false, false
+		}
+		i++
+		start = i
+		for i < n {
+			c := data[i]
+			if c == '"' {
+				end = i
+				i++
+				return start, end, escaped, true
+			}
+			if c == '\\' {
+				escaped = true
+				i += 2
+				continue
+			}
+			i++
+		}
+		return 0, 0, false, false
+	}
+	skipValue := func() bool {
+		skipWS()
+		if i >= n {
+			return false
+		}
+		switch data[i] {
+		case '"':
+			_, _, _, ok := skipString()
+			return ok
+		case '{', '[':
+			depth := 1
+			i++
+			for i < n && depth > 0 {
+				switch data[i] {
+				case '"':
+					_, _, _, ok := skipString()
+					if !ok {
+						return false
+					}
+				case '{', '[':
+					depth++
+					i++
+				case '}', ']':
+					depth--
+					i++
+				default:
+					i++
+				}
+			}
+			return depth == 0
+		default:
+			for i < n {
+				c := data[i]
+				if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+					break
+				}
+				i++
+			}
+			return true
+		}
+	}
+	skipWS()
+	if i >= n || data[i] == 'n' || data[i] != '{' {
+		return nil
+	}
+	i++
+	skipWS()
+	if i < n && data[i] == '}' {
+		return nil
+	}
+	for {
+		skipWS()
+		start, end, escaped, ok := skipString()
+		if !ok {
+			return nil
+		}
+		var key string
+		if !escaped {
+			key = string(data[start:end])
+		} else if err := json.Unmarshal(data[start-1:end+1], &key); err != nil {
+			return nil
+		}
+		if err := visit(key); err != nil {
+			return err
+		}
+		skipWS()
+		if i >= n || data[i] != ':' {
+			return nil
+		}
+		i++
+		if !skipValue() {
+			return nil
+		}
+		skipWS()
+		if i >= n || data[i] == '}' || data[i] != ',' {
+			return nil
+		}
+		i++
+	}
+}
+
+func validateCodeToolArgs(raw []byte, execReq ExecRequest, readOnly bool) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > 0 {
+		var unknownErr error
+		_ = scanTopLevelJSONObjectKeys(trimmed, func(key string) error {
+			if !isAllowedCodeToolKey(readOnly, key) {
+				valid := validCodeExecArgsList
+				tool := "code_exec"
+				if readOnly {
+					valid = validCodeReadArgsList
+					tool = "code_read"
+				}
+				unknownErr = fmt.Errorf("unknown argument %q for %s (valid: %s)", key, tool, valid)
+				return unknownErr
+			}
+			return nil
+		})
+		if unknownErr != nil {
+			return unknownErr
+		}
+	}
+	if !readOnly {
+		if err := validateDiffMode(execReq.DiffMode); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type rpcJob struct {
@@ -156,7 +329,12 @@ func decodeRPCJob(line []byte) (rpcJob, bool, error) {
 		job.toolParams.Name = wire.Params.Name
 		job.hasToolParams = true
 		if wire.Params.Name == "code_read" || wire.Params.Name == "code_exec" {
-			job.execReq = wire.Params.Arguments
+			readOnly := wire.Params.Name == "code_read"
+			if err := validateCodeToolArgs(wire.Params.Arguments.raw, wire.Params.Arguments.req, readOnly); err != nil {
+				job.toolParamsErr = err
+				return job, false, nil
+			}
+			job.execReq = wire.Params.Arguments.req
 			job.hasExecReq = true
 			return job, true, nil
 		}
@@ -268,6 +446,9 @@ func handleCodeToolCall(reqID json.RawMessage, rawArgs json.RawMessage, readOnly
 	var execReq ExecRequest
 	if len(rawArgs) > 0 {
 		if err := json.Unmarshal(rawArgs, &execReq); err != nil {
+			return &rpcResponse{JSONRPC: "2.0", ID: reqID, Error: &rpcError{Code: -32602, Message: "invalid arguments: " + err.Error()}}
+		}
+		if err := validateCodeToolArgs(rawArgs, execReq, readOnly); err != nil {
 			return &rpcResponse{JSONRPC: "2.0", ID: reqID, Error: &rpcError{Code: -32602, Message: "invalid arguments: " + err.Error()}}
 		}
 	}

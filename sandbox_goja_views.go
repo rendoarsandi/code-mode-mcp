@@ -1657,10 +1657,6 @@ func jsSymHitVal(vm *goja.Runtime, item symHit) goja.Value {
 	return vm.NewDynamicObject(&lazySymHit{vm: vm, item: item})
 }
 
-func jsCallerEntryValueVal(vm *goja.Runtime, item callerEntry) goja.Value {
-	return vm.NewDynamicObject(&lazyCallerEntry{vm: vm, item: item})
-}
-
 func jsCallerEntryVal(vm *goja.Runtime, item *callerEntry) goja.Value {
 	if item == nil {
 		return goja.Null()
@@ -1889,10 +1885,6 @@ func (v *lazyJobSummary) unwrapExported(depth int, seen map[exportVisitKey]struc
 	return out
 }
 
-func jsJobSummaryVal(vm *goja.Runtime, item JobSummary) goja.Value {
-	return vm.NewDynamicObject(&lazyJobSummary{vm: vm, item: item})
-}
-
 // --- lazySymbolInfo ---
 
 var symbolInfoBaseKeys = []string{"name", "kind", "line", "endLine"}
@@ -2016,6 +2008,3 @@ func (v *lazySymbolInfo) unwrapExported(depth int, seen map[exportVisitKey]struc
 	return out
 }
 
-func jsSymbolInfoVal(vm *goja.Runtime, item symbolInfo) goja.Value {
-	return vm.NewDynamicObject(&lazySymbolInfo{vm: vm, item: item})
-}

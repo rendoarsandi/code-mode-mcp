@@ -832,7 +832,7 @@ func makeDetachedShellResultObject(vm *goja.Runtime, jobID int, stdout, stderr s
 }
 
 func runShellCmdRaw(ctx context.Context, cwd, cmdStr, stdinStr string) (code int, stdout, stderr string, timedOut bool) {
-	cmd := exec.CommandContext(ctx, "sh", "-c", cmdStr)
+	cmd := exec.CommandContext(ctx, cachedLookPath("sh"), "-c", cmdStr)
 	cmd.Dir = cwd
 	configureJobProcessGroup(cmd)
 	cmd.WaitDelay = shellCmdWaitDelay
@@ -1402,7 +1402,7 @@ func (m *jobManager) Spawn(sessionID, canonicalRoot, command, stdinStr string) (
 
 	// Phase 2: construct and start the child process without holding m.mu.
 	ctx, cancel := context.WithTimeout(context.Background(), lifetime)
-	cmd := exec.CommandContext(ctx, "sh", "-c", command)
+	cmd := exec.CommandContext(ctx, cachedLookPath("sh"), "-c", command)
 	cmd.Dir = canonicalRoot
 	configureJobProcessGroup(cmd)
 	cmd.WaitDelay = shellCmdWaitDelay

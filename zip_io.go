@@ -159,10 +159,10 @@ func zipArchiveHasMatchingEntry(
 		}
 		name := filepath.ToSlash(f.Name)
 		matchName := strings.TrimPrefix(name, "./")
-		if ignoreGlobs.matchNormalized(matchName) {
+		if ignoreGlobs.MatchNormalized(matchName) {
 			continue
 		}
-		if includeGlob.matchNormalized(matchName) {
+		if includeGlob.MatchNormalized(matchName) {
 			return true, nil
 		}
 	}
@@ -193,10 +193,10 @@ func collectZipGrepCandidates(
 		}
 		name := filepath.ToSlash(f.Name)
 		matchName := strings.TrimPrefix(name, "./")
-		if ignoreGlobs.matchNormalized(matchName) {
+		if ignoreGlobs.MatchNormalized(matchName) {
 			continue
 		}
-		if !includeGlob.matchNormalized(matchName) {
+		if !includeGlob.MatchNormalized(matchName) {
 			continue
 		}
 		if f.UncompressedSize64 > uint64(defaultZipMaxReadBytes) {

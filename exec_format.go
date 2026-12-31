@@ -1274,10 +1274,6 @@ func renderExecInlineResultBudgetedWithDiffs(res ExecResult, stdoutBlockLen, tai
 	return b.String()
 }
 
-func writeExecInlineResultBudgeted(b *strings.Builder, res ExecResult, stdoutBlockLen, tailReserved, envelopeRemain int) {
-	writeExecInlineResultBudgetedWithDiffs(b, res, stdoutBlockLen, tailReserved, envelopeRemain, len(res.Diffs))
-}
-
 func writeExecInlineResultBudgetedWithDiffs(b *strings.Builder, res ExecResult, stdoutBlockLen, tailReserved, envelopeRemain, diffsShown int) {
 	if res.Result == nil {
 		return

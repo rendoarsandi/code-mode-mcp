@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/dop251/goja"
@@ -659,13 +660,18 @@ func parseRegexArgLabeled(vm *goja.Runtime, arg0 goja.Value, fnSig, nullLabel, t
 			src := srcVal.String()
 			flags := ""
 			if fv := obj.Get("flags"); !isJSNullish(fv) {
-				flags = fv.String()
+				fs, ok := asJSString(fv)
+				if !ok {
+					panic(vm.NewTypeError(fmt.Sprintf("%s: %s flags must be a string", fnSig, typeLabel)))
+				}
+				flags = fs
 			}
+			hasI, hasM := parseRegexFlags(vm, flags, fnSig, typeLabel+" flags")
 			prefix := ""
-			if strings.Contains(flags, "i") {
+			if hasI {
 				prefix += "i"
 			}
-			if strings.Contains(flags, "m") {
+			if hasM {
 				prefix += "m"
 			}
 			if prefix != "" {
@@ -688,12 +694,34 @@ func parseRegexArgLabeled(vm *goja.Runtime, arg0 goja.Value, fnSig, nullLabel, t
 	return rawPattern, re
 }
 
+func parseRegexFlags(vm *goja.Runtime, flags, fnSig, optLabel string) (hasI, hasM bool) {
+	for i := 0; i < len(flags); i++ {
+		switch flags[i] {
+		case 'i':
+			if hasI {
+				panic(vm.NewTypeError(fmt.Sprintf("%s: duplicate regex flag %q in %s (supported: i, m)", fnSig, "i", optLabel)))
+			}
+			hasI = true
+		case 'm':
+			if hasM {
+				panic(vm.NewTypeError(fmt.Sprintf("%s: duplicate regex flag %q in %s (supported: i, m)", fnSig, "m", optLabel)))
+			}
+			hasM = true
+		default:
+			r, _ := utf8.DecodeRuneInString(flags[i:])
+			panic(vm.NewTypeError(fmt.Sprintf("%s: unsupported regex flag %q in %s (supported: i, m)", fnSig, r, optLabel)))
+		}
+	}
+	return hasI, hasM
+}
+
 func applyRegexOptFlags(vm *goja.Runtime, rawPattern string, re *regexp.Regexp, ignoreCase bool, flags string, fnSig string) (string, *regexp.Regexp) {
+	hasI, hasM := parseRegexFlags(vm, flags, fnSig, "flags option")
 	prefix := ""
-	if ignoreCase || strings.Contains(flags, "i") {
+	if ignoreCase || hasI {
 		prefix += "i"
 	}
-	if strings.Contains(flags, "m") {
+	if hasM {
 		prefix += "m"
 	}
 	if prefix == "" {

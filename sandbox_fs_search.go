@@ -357,25 +357,29 @@ func fsFindSymbol(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Va
 		}
 		syms := extractSymbolsFromBytesInto(rel, data, symScratch)
 		lineCount := 0
-		var local []symHit
+		var matched []symbolInfo
 		for _, sym := range syms {
-			if !matchesSymbolQuery(sym, query) {
-				continue
+			if matchesSymbolQuery(sym, query) {
+				matched = append(matched, sym)
 			}
+		}
+		packed := packSymbolInfos(matched)
+		local := make([]symHit, 0, len(packed))
+		for _, p := range packed {
 			h := symHit{
 				File:      rel,
-				Name:      strings.Clone(sym.Name),
-				Kind:      sym.Kind,
-				Receiver:  strings.Clone(sym.Receiver),
-				Signature: strings.Clone(sym.Signature),
-				Line:      sym.Line,
-				EndLine:   sym.EndLine,
+				Name:      p.Name,
+				Kind:      p.Kind,
+				Receiver:  p.Receiver,
+				Signature: p.Signature,
+				Line:      p.Line,
+				EndLine:   p.EndLine,
 			}
 			if opts.includeText {
 				if lineCount == 0 {
 					lineCount = bytes.Count(data, newlineByteSlice) + 1
 				}
-				fn := buildFnResultMeta(rel, h.Name, lineCount, sym.Line-1, sym.EndLine-1, opts.maxLines, nil)
+				fn := buildFnResultMeta(rel, h.Name, lineCount, p.Line-1, p.EndLine-1, opts.maxLines, nil)
 				h.Text = formatFnResultTextBytes(data, fn.StartLine, fn.EndLine)
 				h.Truncated = fn.Truncated
 			}

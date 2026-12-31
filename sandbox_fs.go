@@ -233,7 +233,7 @@ func fsList(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		if rel != "." && rel != "" {
 			entryRel = rel + "/" + name
 		}
-		if ignoreGlobs.matchNormalized(entryRel) || (isDir && ignoreGlobs.shouldSkipDirNormalized(entryRel)) || (entryRel != name && ignoreGlobs.matchNormalized(name)) {
+		if ignoreGlobs.MatchNormalized(entryRel) || (isDir && ignoreGlobs.ShouldSkipDirNormalized(entryRel)) || (entryRel != name && ignoreGlobs.MatchNormalized(name)) {
 			return
 		}
 		display := entryRel
@@ -379,18 +379,91 @@ func fsSymbols(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 	defer putSymbolScratch(symPtr)
 	syms := extractSymbolsFromBytesInto(rel, data, *symPtr)
 	*symPtr = syms
-	out := make([]symbolInfo, len(syms))
-	for i, sym := range syms {
-		out[i] = symbolInfo{
-			Name:      strings.Clone(sym.Name),
-			Kind:      sym.Kind,
-			Receiver:  strings.Clone(sym.Receiver),
-			Signature: strings.Clone(sym.Signature),
-			Line:      sym.Line,
-			EndLine:   sym.EndLine,
+	out := packSymbolInfos(syms)
+	return toJSArrayWithProps(vm, out, nil)
+}
+
+func packSymbolInfos(syms []symbolInfo) []symbolInfo {
+	if len(syms) == 0 {
+		return make([]symbolInfo, 0)
+	}
+	totalLen := 0
+	lastRec := ""
+	var seenRec map[string]string
+	for i := range syms {
+		totalLen += len(syms[i].Name) + len(syms[i].Signature)
+		r := syms[i].Receiver
+		if r != "" && r != lastRec {
+			if lastRec == "" {
+				lastRec = r
+				totalLen += len(r)
+			} else {
+				if seenRec == nil {
+					seenRec = map[string]string{lastRec: ""}
+				}
+				if _, ok := seenRec[r]; !ok {
+					seenRec[r] = ""
+					totalLen += len(r)
+				}
+				lastRec = r
+			}
 		}
 	}
-	return toJSArrayWithProps(vm, out, nil)
+	var b strings.Builder
+	b.Grow(totalLen)
+	type symOffsets struct {
+		nameStart, nameEnd int
+		recStart, recEnd   int
+		sigStart, sigEnd   int
+	}
+	offs := make([]symOffsets, len(syms))
+	lastRec = ""
+	lastRecStart, lastRecEnd := 0, 0
+	var recSpan map[string][2]int
+	for i := range syms {
+		s := &syms[i]
+		ns := b.Len()
+		b.WriteString(s.Name)
+		ne := b.Len()
+		rs, re := 0, 0
+		if s.Receiver != "" {
+			if s.Receiver == lastRec {
+				rs, re = lastRecStart, lastRecEnd
+			} else if span, ok := recSpan[s.Receiver]; ok {
+				rs, re = span[0], span[1]
+				lastRec, lastRecStart, lastRecEnd = s.Receiver, rs, re
+			} else {
+				rs = b.Len()
+				b.WriteString(s.Receiver)
+				re = b.Len()
+				if lastRec != "" {
+					if recSpan == nil {
+						recSpan = map[string][2]int{lastRec: {lastRecStart, lastRecEnd}}
+					}
+					recSpan[s.Receiver] = [2]int{rs, re}
+				}
+				lastRec, lastRecStart, lastRecEnd = s.Receiver, rs, re
+			}
+		}
+		ss := b.Len()
+		b.WriteString(s.Signature)
+		se := b.Len()
+		offs[i] = symOffsets{ns, ne, rs, re, ss, se}
+	}
+	arena := b.String()
+	out := make([]symbolInfo, len(syms))
+	for i := range syms {
+		o := offs[i]
+		out[i] = symbolInfo{
+			Name:      arena[o.nameStart:o.nameEnd],
+			Kind:      syms[i].Kind,
+			Receiver:  arena[o.recStart:o.recEnd],
+			Signature: arena[o.sigStart:o.sigEnd],
+			Line:      syms[i].Line,
+			EndLine:   syms[i].EndLine,
+		}
+	}
+	return out
 }
 
 func fsReadFnAt(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {

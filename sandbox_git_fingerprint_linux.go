@@ -4,6 +4,8 @@ package main
 
 import (
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -85,6 +87,19 @@ func verifyStatEntry(entry *gitFingerprintEntry, st *syscall.Stat_t, errno sysca
 	return true
 }
 
+const (
+	verifyFastParallelMinChildren = 1024
+	verifyFastChunkSize           = 256
+	verifyFastMaxWorkers          = 8
+)
+
+type verifyFastChunk struct {
+	fd    int
+	group *gitFingerprintDirGroup
+	start int
+	end   int
+}
+
 func (fp *gitValidationFingerprint) verifyFast(now time.Time, guardWindow time.Duration) bool {
 	var st syscall.Stat_t
 
@@ -96,6 +111,49 @@ func (fp *gitValidationFingerprint) verifyFast(now time.Time, guardWindow time.D
 		}
 	}
 
+	totalChildren := 0
+	for i := range fp.dirGroups {
+		totalChildren += len(fp.dirGroups[i].children)
+	}
+	maxProcs := runtime.GOMAXPROCS(0)
+	if totalChildren < verifyFastParallelMinChildren || maxProcs <= 1 {
+		for i := range fp.dirGroups {
+			group := &fp.dirGroups[i]
+			fd, errno := openDirNoFollowNul(group.dirPathNul)
+			if errno != 0 {
+				if group.allAbsent && errno == syscall.ENOENT {
+					continue
+				}
+				return false
+			}
+
+			if group.hasParentDevIno {
+				if err := fstatWithEINTR(fd, &st); err != nil || uint64(st.Dev) != group.parentDev || uint64(st.Ino) != group.parentIno {
+					_ = syscall.Close(fd)
+					return false
+				}
+			}
+
+			for j := range group.children {
+				child := &group.children[j]
+				cerrno := fstatatNoFollowNul(fd, child.nameNul, &st)
+				if !verifyStatEntry(&child.entry, &st, cerrno, now, guardWindow) {
+					_ = syscall.Close(fd)
+					return false
+				}
+			}
+			_ = syscall.Close(fd)
+		}
+		return true
+	}
+
+	openFds := make([]int, 0, len(fp.dirGroups))
+	defer func() {
+		for _, fd := range openFds {
+			_ = syscall.Close(fd)
+		}
+	}()
+	chunks := make([]verifyFastChunk, 0, (totalChildren/verifyFastChunkSize)+len(fp.dirGroups))
 	for i := range fp.dirGroups {
 		group := &fp.dirGroups[i]
 		fd, errno := openDirNoFollowNul(group.dirPathNul)
@@ -105,24 +163,48 @@ func (fp *gitValidationFingerprint) verifyFast(now time.Time, guardWindow time.D
 			}
 			return false
 		}
-
+		openFds = append(openFds, fd)
 		if group.hasParentDevIno {
 			if err := fstatWithEINTR(fd, &st); err != nil || uint64(st.Dev) != group.parentDev || uint64(st.Ino) != group.parentIno {
-				_ = syscall.Close(fd)
 				return false
 			}
 		}
-
-		for j := range group.children {
-			child := &group.children[j]
-			cerrno := fstatatNoFollowNul(fd, child.nameNul, &st)
-			if !verifyStatEntry(&child.entry, &st, cerrno, now, guardWindow) {
-				_ = syscall.Close(fd)
-				return false
-			}
+		for s := 0; s < len(group.children); s += verifyFastChunkSize {
+			e := min(s+verifyFastChunkSize, len(group.children))
+			chunks = append(chunks, verifyFastChunk{fd: fd, group: group, start: s, end: e})
 		}
-		_ = syscall.Close(fd)
+	}
+	if len(chunks) == 0 {
+		return true
 	}
 
-	return true
+	workers := min(maxProcs, verifyFastMaxWorkers, len(chunks))
+	var nextChunk atomic.Int64
+	var failed atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			var wst syscall.Stat_t
+			for !failed.Load() {
+				idx := int(nextChunk.Add(1) - 1)
+				if idx >= len(chunks) {
+					return
+				}
+				c := chunks[idx]
+				children := c.group.children[c.start:c.end]
+				for j := range children {
+					child := &children[j]
+					cerrno := fstatatNoFollowNul(c.fd, child.nameNul, &wst)
+					if !verifyStatEntry(&child.entry, &wst, cerrno, now, guardWindow) {
+						failed.Store(true)
+						return
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return !failed.Load()
 }

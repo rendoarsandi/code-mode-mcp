@@ -422,9 +422,14 @@ func extractLineRangeFromBytesCapped(data []byte, ctx context.Context, startLine
 }
 
 func streamLineRangeCapped(r io.Reader, ctx context.Context, ledger *execLedger, startLine, endLine int, hasEnd bool, format lineRangeFormat, maxBytes int64) (string, int, bool, bool, error) {
+	text, lineCount, _, truncated, isBinary, err := streamLineRangeCappedInto(r, ctx, ledger, startLine, endLine, hasEnd, format, maxBytes, nil)
+	return text, lineCount, truncated, isBinary, err
+}
+
+func streamLineRangeCappedInto(r io.Reader, ctx context.Context, ledger *execLedger, startLine, endLine int, hasEnd bool, format lineRangeFormat, maxBytes int64, dst []byte) (string, int, []byte, bool, bool, error) {
 	maxBytes = max(maxBytes, 0)
 	if hasEnd && startLine > endLine {
-		return "", 0, false, false, nil
+		return "", 0, dst, false, false, nil
 	}
 	qr := &quotaContextReader{r: r, ctx: ctx, ledger: ledger}
 	br := readRangeReaderPool.Get().(*bufio.Reader)
@@ -436,13 +441,13 @@ func streamLineRangeCapped(r io.Reader, ctx context.Context, ledger *execLedger,
 
 	sniff, peekErr := br.Peek(scanStreamSniffBytes)
 	if len(sniff) > 0 && bytes.IndexByte(sniff, 0) != -1 {
-		return "", 0, false, true, nil
+		return "", 0, dst, false, true, nil
 	}
 	if peekErr != nil && peekErr != io.EOF {
-		return "", 0, false, false, peekErr
+		return "", 0, dst, false, false, peekErr
 	}
 
-	var raw []byte
+	raw := dst[:0]
 	lineCount := 0
 	lineNum := 1
 	firstLine := 0
@@ -450,7 +455,7 @@ func streamLineRangeCapped(r io.Reader, ctx context.Context, ledger *execLedger,
 	for {
 		if ctx != nil && lineNum&4095 == 0 {
 			if err := ctx.Err(); err != nil {
-				return "", 0, false, false, err
+				return "", 0, raw, false, false, err
 			}
 		}
 
@@ -465,13 +470,12 @@ func streamLineRangeCapped(r io.Reader, ctx context.Context, ledger *execLedger,
 						if lineCount == 0 {
 							firstLine = lineNum
 							if grow := estimateLineRangeGrow(len(frag), lineNum, endLine, hasEnd, lineRangePlain); grow > 0 {
-								raw = make([]byte, 0, int(min(int64(grow), maxBytes+1)))
+								want := int(min(int64(grow), maxBytes+1))
+								if cap(raw) < want {
+									raw = make([]byte, 0, want)
+								}
 							}
 						} else {
-							if int64(len(raw)) >= maxBytes {
-								truncated = true
-								goto done
-							}
 							raw = append(raw, '\n')
 						}
 						startedLine = true
@@ -480,14 +484,14 @@ func streamLineRangeCapped(r io.Reader, ctx context.Context, ledger *execLedger,
 						rem := maxBytes - int64(len(raw))
 						if int64(len(frag)) > rem {
 							if rem > 0 && bytes.IndexByte(frag[:rem], 0) != -1 {
-								return "", 0, false, true, nil
+								return "", 0, raw, false, true, nil
 							}
 							raw = append(raw, frag[:rem+1]...)
 							truncated = true
 							goto done
 						}
 						if bytes.IndexByte(frag, 0) != -1 {
-							return "", 0, false, true, nil
+							return "", 0, raw, false, true, nil
 						}
 						raw = append(raw, frag...)
 					}
@@ -495,7 +499,7 @@ func streamLineRangeCapped(r io.Reader, ctx context.Context, ledger *execLedger,
 				continue
 			}
 			if err != nil && err != io.EOF {
-				return "", 0, false, false, err
+				return "", 0, raw, false, false, err
 			}
 
 			if err == nil && len(frag) > 0 && frag[len(frag)-1] == '\n' {
@@ -507,13 +511,12 @@ func streamLineRangeCapped(r io.Reader, ctx context.Context, ledger *execLedger,
 					if lineCount == 0 {
 						firstLine = lineNum
 						if grow := estimateLineRangeGrow(len(frag), lineNum, endLine, hasEnd, lineRangePlain); grow > 0 {
-							raw = make([]byte, 0, int(min(int64(grow), maxBytes+1)))
+							want := int(min(int64(grow), maxBytes+1))
+							if cap(raw) < want {
+								raw = make([]byte, 0, want)
+							}
 						}
 					} else {
-						if int64(len(raw)) >= maxBytes {
-							truncated = true
-							goto done
-						}
 						raw = append(raw, '\n')
 					}
 					startedLine = true
@@ -522,14 +525,14 @@ func streamLineRangeCapped(r io.Reader, ctx context.Context, ledger *execLedger,
 					rem := maxBytes - int64(len(raw))
 					if int64(len(frag)) > rem {
 						if rem > 0 && bytes.IndexByte(frag[:rem], 0) != -1 {
-							return "", 0, false, true, nil
+							return "", 0, raw, false, true, nil
 						}
 						raw = append(raw, frag[:rem+1]...)
 						truncated = true
 						goto done
 					}
 					if bytes.IndexByte(frag, 0) != -1 {
-						return "", 0, false, true, nil
+						return "", 0, raw, false, true, nil
 					}
 					raw = append(raw, frag...)
 				}
@@ -553,25 +556,30 @@ func streamLineRangeCapped(r io.Reader, ctx context.Context, ledger *execLedger,
 
 done:
 	text, outLines := formatExtractedLineRange(raw, firstLine, lineCount, format, truncated, maxBytes)
-	return text, outLines, truncated, false, nil
+	return text, outLines, raw, truncated, false, nil
 }
 
 func (s *sandbox) readFileLineRangeCapped(abs string, startLine, endLine int, hasEnd bool, format lineRangeFormat, maxBytes int64) (string, int, int64, bool, bool, error) {
+	text, lineCount, _, size, truncated, isBinary, err := s.readFileLineRangeCappedInto(abs, startLine, endLine, hasEnd, format, maxBytes, nil)
+	return text, lineCount, size, truncated, isBinary, err
+}
+
+func (s *sandbox) readFileLineRangeCappedInto(abs string, startLine, endLine int, hasEnd bool, format lineRangeFormat, maxBytes int64, dst []byte) (string, int, []byte, int64, bool, bool, error) {
 	if data, ok := s.staged[abs]; ok {
 		text, lineCount, truncated, isBinary, err := extractLineRangeFromBytesCapped(data, s.ctx, startLine, endLine, hasEnd, format, maxBytes)
-		return text, lineCount, int64(len(data)), truncated, isBinary, err
+		return text, lineCount, dst, int64(len(data)), truncated, isBinary, err
 	}
 	var rf safepath.RegularFile
 	if err := s.openRegularFileRawInto(abs, &rf); err != nil {
-		return "", 0, 0, false, false, err
+		return "", 0, dst, 0, false, false, err
 	}
 	defer rf.Close()
 	size := rf.Size()
 	if hasEnd && startLine > endLine {
-		return "", 0, size, false, false, nil
+		return "", 0, dst, size, false, false, nil
 	}
-	text, lineCount, truncated, isBinary, err := streamLineRangeCapped(&rf, s.ctx, s.ledger, startLine, endLine, hasEnd, format, maxBytes)
-	return text, lineCount, size, truncated, isBinary, err
+	text, lineCount, nextDst, truncated, isBinary, err := streamLineRangeCappedInto(&rf, s.ctx, s.ledger, startLine, endLine, hasEnd, format, maxBytes, dst)
+	return text, lineCount, nextDst, size, truncated, isBinary, err
 }
 
 func readFileRange(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall, sig string, numbered bool) goja.Value {

@@ -21,7 +21,8 @@ func CodeExecTool() map[string]any {
 // CodeReadInputSchema returns the canonical JSON Schema for code_read arguments.
 func CodeReadInputSchema() map[string]any {
 	return map[string]any{
-		"type": "object",
+		"type":                 "object",
+		"additionalProperties": false,
 		"properties": map[string]any{
 			"code": map[string]any{
 				"type":        "string",
@@ -42,7 +43,8 @@ func CodeReadInputSchema() map[string]any {
 // CodeExecInputSchema returns the canonical JSON Schema for code_exec arguments.
 func CodeExecInputSchema() map[string]any {
 	return map[string]any{
-		"type": "object",
+		"type":                 "object",
+		"additionalProperties": false,
 		"properties": map[string]any{
 			"code": map[string]any{
 				"type":        "string",
@@ -53,30 +55,37 @@ func CodeExecInputSchema() map[string]any {
 				"type":        "array",
 				"description": "Atomic edits [{path,target,replacement,...}] or [{path,startLine,endLine,replacement,...}]. No JS escaping.",
 				"items": map[string]any{
-					"type": "object",
+					"type":                 "object",
+					"additionalProperties": false,
 					"properties": map[string]any{
 						"path":            map[string]any{"type": "string"},
 						"target":          map[string]any{"type": "string", "description": "Exact match (aliases: old, find)."},
+						"old":             map[string]any{"type": "string", "description": "Alias for target."},
+						"find":            map[string]any{"type": "string", "description": "Alias for target."},
 						"replacement":     map[string]any{"type": "string", "description": "Aliases: new, replace."},
+						"new":             map[string]any{"type": "string", "description": "Alias for replacement."},
+						"replace":         map[string]any{"type": "string", "description": "Alias for replacement."},
 						"replaceAll":      map[string]any{"type": "boolean", "description": "Alias: all."},
+						"all":             map[string]any{"type": "boolean", "description": "Alias for replaceAll."},
 						"wholeWord":       map[string]any{"type": "boolean"},
 						"optional":        map[string]any{"type": "boolean"},
 						"soft":            map[string]any{"type": "boolean"},
-						"expectCount":     map[string]any{"type": "integer"},
-						"maxReplacements": map[string]any{"type": "integer"},
-						"startLine":       map[string]any{"type": "integer"},
-						"endLine":         map[string]any{"type": "integer"},
+						"expectCount":     map[string]any{"type": "integer", "minimum": 0},
+						"maxReplacements": map[string]any{"type": "integer", "minimum": 0},
+						"startLine":       map[string]any{"type": "integer", "minimum": 1},
+						"endLine":         map[string]any{"type": "integer", "minimum": 1},
 						"expectStart":     map[string]any{"type": "string"},
 						"expectEnd":       map[string]any{"type": "string"},
 					},
-					"required": []string{"path", "replacement"},
+					"required": []string{"path"},
 				},
 			},
 			"files": map[string]any{
 				"type":        "array",
 				"description": "Staged raw files [{path,content}] (preferred over JS template literals for Go/backtick/multiline files; avoids JSON escaping traps).",
 				"items": map[string]any{
-					"type": "object",
+					"type":                 "object",
+					"additionalProperties": false,
 					"properties": map[string]any{
 						"path":    map[string]any{"type": "string", "description": "Workspace-relative file path."},
 						"content": map[string]any{"type": "string", "description": "Verbatim raw file text."},

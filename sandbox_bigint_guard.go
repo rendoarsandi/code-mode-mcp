@@ -1060,6 +1060,7 @@ func (ops *bigIntRuntimeOps) installHelperAndGlobalGuards() {
 		return res
 	}))
 
+	installObjectCopyHelpers(ops, helperObj)
 	defineHardenedProp(globalObj, ops.helperName, helperObj)
 	ops.hideHelperFromIntrospection()
 }
@@ -1263,6 +1264,7 @@ type biRewriter struct {
 	evalShadowed       bool
 	strict             bool
 	scopeDepth         int
+	tmpSeq             int
 	edits              []biEdit
 	err                error
 }
@@ -1859,6 +1861,10 @@ func (r *biRewriter) walkBindingPattern(target ast.Expression) {
 		}
 		r.walkBindingPattern(n.Rest)
 	case *ast.ObjectPattern:
+		if n.Rest != nil {
+			r.err = fmt.Errorf("unsupported object rest pattern")
+			return
+		}
 		for _, p := range n.Properties {
 			switch prop := p.(type) {
 			case *ast.PropertyKeyed:
@@ -1872,10 +1878,10 @@ func (r *biRewriter) walkBindingPattern(target ast.Expression) {
 					r.walkExpr(prop.Initializer)
 				}
 			case *ast.SpreadElement:
-				r.walkBindingPattern(prop.Expression)
+				r.err = fmt.Errorf("unsupported object rest pattern")
+				return
 			}
 		}
-		r.walkBindingPattern(n.Rest)
 	case *ast.AssignExpression:
 		r.walkBindingPattern(n.Left)
 		r.walkExpr(n.Right)
@@ -1917,12 +1923,12 @@ func (r *biRewriter) walkFunc(fn *ast.FunctionLiteral) {
 	if paramsShadowEval(fn.ParameterList) {
 		r.evalShadowed = true
 	}
+	var paramRestDecls []string
 	if fn.ParameterList != nil {
-		r.walkBindings(fn.ParameterList.List)
-		r.walkBindingPattern(fn.ParameterList.Rest)
+		r.walkParamsWithObjectRest(fn.ParameterList, &paramRestDecls)
 	}
 	if fn.Body != nil {
-		r.walkStmts(fn.Body.List)
+		r.walkBlockWithPreamble(fn.Body, paramRestDecls)
 	}
 	r.scopeDepth--
 	r.strict = prevStrict
@@ -1997,9 +2003,9 @@ func (r *biRewriter) walkStmt(stmt ast.Statement) {
 	case *ast.ExpressionStatement:
 		r.walkExpr(n.Expression)
 	case *ast.VariableStatement:
-		r.walkBindings(n.List)
+		r.walkBindingsWithObjectRest(n.List, "var")
 	case *ast.LexicalDeclaration:
-		r.walkBindings(n.List)
+		r.walkBindingsWithObjectRest(n.List, n.Token.String())
 	case *ast.FunctionDeclaration:
 		r.walkFunc(n.Function)
 	case *ast.ClassDeclaration:
@@ -2018,9 +2024,9 @@ func (r *biRewriter) walkStmt(stmt ast.Statement) {
 		case *ast.ForLoopInitializerExpression:
 			r.walkExpr(init.Expression)
 		case *ast.ForLoopInitializerLexicalDecl:
-			r.walkBindings(init.LexicalDeclaration.List)
+			r.walkBindingsWithObjectRest(init.LexicalDeclaration.List, init.LexicalDeclaration.Token.String())
 		case *ast.ForLoopInitializerVarDeclList:
-			r.walkBindings(init.List)
+			r.walkBindingsWithObjectRest(init.List, "var")
 		}
 		r.walkExpr(n.Test)
 		r.walkExpr(n.Update)
@@ -2028,35 +2034,11 @@ func (r *biRewriter) walkStmt(stmt ast.Statement) {
 		r.scopeDepth--
 	case *ast.ForInStatement:
 		r.scopeDepth++
-		switch into := n.Into.(type) {
-		case *ast.ForDeclaration:
-			r.walkBindingPattern(into.Target)
-		case *ast.ForIntoExpression:
-			r.walkAssignTarget(into.Expression)
-		case *ast.ForIntoVar:
-			if into.Binding != nil {
-				r.walkBindingPattern(into.Binding.Target)
-				r.walkExpr(into.Binding.Initializer)
-			}
-		}
-		r.walkExpr(n.Source)
-		r.walkStmt(n.Body)
+		r.walkForEachWithObjectRest(n.Into, n.Source, n.Body)
 		r.scopeDepth--
 	case *ast.ForOfStatement:
 		r.scopeDepth++
-		switch into := n.Into.(type) {
-		case *ast.ForDeclaration:
-			r.walkBindingPattern(into.Target)
-		case *ast.ForIntoExpression:
-			r.walkAssignTarget(into.Expression)
-		case *ast.ForIntoVar:
-			if into.Binding != nil {
-				r.walkBindingPattern(into.Binding.Target)
-				r.walkExpr(into.Binding.Initializer)
-			}
-		}
-		r.walkExpr(n.Source)
-		r.walkStmt(n.Body)
+		r.walkForEachWithObjectRest(n.Into, n.Source, n.Body)
 		r.scopeDepth--
 	case *ast.WhileStatement:
 		r.walkExpr(n.Test)
@@ -2090,9 +2072,10 @@ func (r *biRewriter) walkStmt(stmt ast.Statement) {
 			if patternDeclaresName(n.Catch.Parameter, "eval") {
 				r.evalShadowed = true
 			}
-			r.walkBindingPattern(n.Catch.Parameter)
+			var catchDecls []string
+			r.walkParamTargetWithObjectRest(n.Catch.Parameter, &catchDecls)
 			if n.Catch.Body != nil {
-				r.walkStmts(n.Catch.Body.List)
+				r.walkBlockWithPreamble(n.Catch.Body, catchDecls)
 			}
 			r.scopeDepth--
 			r.evalShadowed = prevShadow
@@ -2108,9 +2091,10 @@ func (r *biRewriter) walkStmt(stmt ast.Statement) {
 		if patternDeclaresName(n.Parameter, "eval") {
 			r.evalShadowed = true
 		}
-		r.walkBindingPattern(n.Parameter)
+		var catchDecls []string
+		r.walkParamTargetWithObjectRest(n.Parameter, &catchDecls)
 		if n.Body != nil {
-			r.walkStmts(n.Body.List)
+			r.walkBlockWithPreamble(n.Body, catchDecls)
 		}
 		r.scopeDepth--
 		r.evalShadowed = prevShadow
@@ -2264,6 +2248,9 @@ func (r *biRewriter) walkExpr(expr ast.Expression) (int, int) {
 		return pStart, pEnd
 
 	case *ast.AssignExpression:
+		if n.Operator == token.ASSIGN && patternHasObjectRest(n.Left) {
+			return r.rewriteObjectRestAssign(n, rawStart, rawEnd)
+		}
 		if method, opStr, ok := biAssignHelper(n.Operator); ok {
 			h := r.helperName
 			// Simple identifier target: x = h.op(x, rhs). Arg 0 reads old x before rhs runs.
@@ -2451,27 +2438,10 @@ func (r *biRewriter) walkExpr(expr ast.Expression) (int, int) {
 		return rawStart, rawEnd
 
 	case *ast.ObjectLiteral:
-		for _, p := range n.Value {
-			switch prop := p.(type) {
-			case *ast.PropertyKeyed:
-				if prop.Computed {
-					r.walkExpr(prop.Key)
-				}
-				r.walkExpr(prop.Value)
-			case *ast.PropertyShort:
-				name := prop.Name.Name.String()
-				r.checkName(name)
-				if r.isInsideDirectEval && !r.evalShadowed && name == "eval" {
-					ps, pe := int(prop.Name.Idx0())-1, int(prop.Name.Idx1())-1
-					r.addEdit(ps, pe, "eval: "+r.helperName+".wE")
-				}
-				if prop.Initializer != nil {
-					r.walkExpr(prop.Initializer)
-				}
-			case *ast.SpreadElement:
-				r.walkExpr(prop.Expression)
-			}
+		if objectLiteralHasSpread(n) {
+			return r.rewriteObjectLiteralSpread(n, rawStart, rawEnd)
 		}
+		r.walkObjectLiteralProps(n.Value)
 		return rawStart, rawEnd
 
 	case *ast.FunctionLiteral:
@@ -2488,15 +2458,15 @@ func (r *biRewriter) walkExpr(expr ast.Expression) (int, int) {
 		if paramsShadowEval(n.ParameterList) {
 			r.evalShadowed = true
 		}
+		var paramRestDecls []string
 		if n.ParameterList != nil {
-			r.walkBindings(n.ParameterList.List)
-			r.walkBindingPattern(n.ParameterList.Rest)
+			r.walkParamsWithObjectRest(n.ParameterList, &paramRestDecls)
 		}
 		switch body := n.Body.(type) {
 		case *ast.BlockStatement:
-			r.walkStmts(body.List)
+			r.walkBlockWithPreamble(body, paramRestDecls)
 		case *ast.ExpressionBody:
-			r.walkExpr(body.Expression)
+			r.walkExprBodyWithPreamble(body, paramRestDecls)
 		}
 		r.scopeDepth--
 		r.strict = prevStrict

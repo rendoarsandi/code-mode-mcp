@@ -321,27 +321,27 @@ func TestScanASTHardening(t *testing.T) {
 		{
 			name: "object_literal_spread_benign",
 			code: `const o = { ...a, b: 1 }; o`,
-			want: 0,
+			want: hardeningBigInt,
 		},
 		{
 			name: "object_literal_spread_json",
 			code: `const o = { ...JSON.parse("{}") }; o`,
-			want: hardeningJSON,
+			want: hardeningJSON | hardeningBigInt,
 		},
 		{
 			name: "object_literal_spread_typed_array",
 			code: `const o = { ...new Uint8Array(2) }; o`,
-			want: hardeningTypedArray,
+			want: hardeningTypedArray | hardeningBigInt,
 		},
 		{
 			name: "object_pattern_rest_benign",
 			code: `const { a, ...rest } = obj; rest`,
-			want: 0,
+			want: hardeningBigInt,
 		},
 		{
 			name: "object_pattern_rest_guarded",
 			code: `let JSON; ({ a, ...JSON } = obj);`,
-			want: hardeningJSON,
+			want: hardeningJSON | hardeningBigInt,
 		},
 		// ES6 scanStmt & scanExpr: do-while, switch, try-finally, labelled, sequence,
 		// array pattern rest, optional chaining, private dot, yield, meta property,

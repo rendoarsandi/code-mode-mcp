@@ -18,6 +18,7 @@
   - Goja JS sandbox & host APIs (`sandbox.go`, `sandbox_*.go` — FS read/search/write/batch/walk/stat/edit/diff, git containment/guards, net, shell, console, output, Goja helpers).
   - Symbol/function/smart-read & search engines (`readfn.go`, `readsmart_exec.go`, `readsmart_format.go`, `symbols_*.go`, `grep_matcher.go`, `glob.go`, `scan_reader.go`, `diff.go`).
   - Runtime infrastructure (`sessions.go`, `jobs.go`, `wave.go`, `zip.go`, `zip_cache.go`, `zip_io.go`).
+- `internal/globmatch/`: Pure-Go compiled glob matcher shared by server and bench harness.
 - `internal/safepath/`: Workspace jail & symlink/FIFO containment helpers.
 - `internal/mcpschema/`: Canonical MCP tool schemas shared by server and bench harness.
 - `bench/`: Offline accuracy/token benchmarks (`offline.go`, `offline_accuracy.go`, `offline_tokens.go`, `offline_report.go`, `fixtures.go`, `tokens.go`), native baseline executor (`native_tools.go`), MCP live A/B harness (`mcp_harness.go`, `mcp_rpc.go`, `mcp_handlers.go`, `tasks.go`, `live.go`, `mcpclient.go`), and automated detached `git worktree` A/B runner (`worktree.go`, `worktree_runner.go`).

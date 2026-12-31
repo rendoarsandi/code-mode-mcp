@@ -173,6 +173,19 @@ func (s *sandbox) computeNetDiffsWithBudget(committedOnly bool, maxDiffBytes int
 	return edited, s.formatScannedDiffs(changes, maxDiffBytes)
 }
 
+func validateDiffMode(raw string) error {
+	mode := strings.ToLower(strings.TrimSpace(raw))
+	if mode == "" {
+		return nil
+	}
+	switch mode {
+	case "none", "stat", "compact", "full", "auto":
+		return nil
+	default:
+		return fmt.Errorf("invalid diffMode %q (valid: auto, stat, compact, full, none)", raw)
+	}
+}
+
 func normalizeDiffMode(raw string, dryRun bool) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "none", "stat", "compact", "full", "auto":

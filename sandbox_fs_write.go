@@ -1017,6 +1017,9 @@ func fsEditLines(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Val
 	}
 	startLine := requireJSPosInt(vm, call.Arguments[1], sig, "startLine")
 	endLine := requireJSPosInt(vm, call.Arguments[2], sig, "endLine")
+	if startLine > endLine {
+		panic(vm.NewTypeError(fmt.Sprintf("%s: startLine (%d) cannot be greater than endLine (%d)", sig, startLine, endLine)))
+	}
 
 	expectStart := ""
 	expectEnd := ""

@@ -160,7 +160,7 @@ func (s *sandbox) verifyWalkedRegularFile(relSlash, absPath string, mode fs.File
 }
 
 func (s *sandbox) walkLiteralEntry(realRoot, lit string, ignoreGlobs compiledGlobSet, allowView, allow func(rel string) bool) (walkedFile, bool) {
-	if ignoreGlobs.matchNormalized(lit) {
+	if ignoreGlobs.MatchNormalized(lit) {
 		return walkedFile{}, false
 	}
 	if allowView != nil && !allowView(lit) {
@@ -197,7 +197,7 @@ func (s *sandbox) narrowWalkRoot(realRoot, staticPrefix string, ignoreGlobs comp
 	if staticPrefix == "" {
 		return realRoot, true
 	}
-	hasDirPrune := ignoreGlobs.hasDirPruning()
+	hasDirPrune := ignoreGlobs.HasDirPruning()
 	segs := strings.Split(staticPrefix, "/")
 	cur := realRoot
 	var relPrefix strings.Builder
@@ -209,7 +209,7 @@ func (s *sandbox) narrowWalkRoot(realRoot, staticPrefix string, ignoreGlobs comp
 			relPrefix.WriteByte('/')
 		}
 		relPrefix.WriteString(seg)
-		if hasDirPrune && ignoreGlobs.shouldSkipDirNormalized(relPrefix.String()) {
+		if hasDirPrune && ignoreGlobs.ShouldSkipDirNormalized(relPrefix.String()) {
 			return "", false
 		}
 		cur = filepath.Join(cur, seg)
@@ -252,7 +252,7 @@ func (w *walkEntriesState[T]) shouldStop() bool {
 }
 
 func (w *walkEntriesState[T]) matchWalkRel(relView string) bool {
-	return !w.ignoreGlobs.matchNormalized(relView) && w.includeGlob.matchNormalized(relView)
+	return !w.ignoreGlobs.MatchNormalized(relView) && w.includeGlob.MatchNormalized(relView)
 }
 
 func (w *walkEntriesState[T]) handleWalkDir(dir walkDirTask, nameBytes []byte, nameView string, buf []byte, prefixLen int, childDirs *[]walkDirTask) []byte {
@@ -265,7 +265,7 @@ func (w *walkEntriesState[T]) handleWalkDir(dir walkDirTask, nameBytes []byte, n
 		if w.maxDepth > 0 && relView != "" && relView != "." && strings.Count(relView, "/")+1 >= w.maxDepth {
 			return buf
 		}
-		if w.hasDirPrune && w.ignoreGlobs.shouldSkipDirNormalized(relView) {
+		if w.hasDirPrune && w.ignoreGlobs.ShouldSkipDirNormalized(relView) {
 			return buf
 		}
 	}
@@ -451,7 +451,7 @@ func walkFiltered[T any](
 	}
 	includeGlob := compileGlob(pattern)
 	ignoreGlobs := compileGlobSet(ignore)
-	if ignoreGlobs.matchAll {
+	if ignoreGlobs.MatchAll() {
 		return nil, false, nil
 	}
 
@@ -461,25 +461,25 @@ func walkFiltered[T any](
 	}
 
 	// Fast path for literal file paths: avoid directory traversal completely.
-	if includeGlob.literal != "" {
-		if entry, ok := s.walkLiteralEntry(realRoot, includeGlob.literal, ignoreGlobs, allowView, allow); ok {
+	if includeGlob.Literal() != "" {
+		if entry, ok := s.walkLiteralEntry(realRoot, includeGlob.Literal(), ignoreGlobs, allowView, allow); ok {
 			return []T{makeItem(entry.rel, entry.abs)}, false, nil
 		}
 		return nil, false, nil
 	}
 
 	// Narrow traversal root when pattern has a static directory prefix.
-	walkRoot, ok := s.narrowWalkRoot(realRoot, includeGlob.staticPrefix, ignoreGlobs)
+	walkRoot, ok := s.narrowWalkRoot(realRoot, includeGlob.StaticPrefix(), ignoreGlobs)
 	if !ok {
 		return nil, false, nil
 	}
-	walkRelRoot := includeGlob.staticPrefix
+	walkRelRoot := includeGlob.StaticPrefix()
 
 	absRelStart := len(realRoot)
 	if absRelStart > 0 && realRoot[absRelStart-1] != filepath.Separator {
 		absRelStart++
 	}
-	effectiveDepth := includeGlob.maxDepth
+	effectiveDepth := includeGlob.MaxDepth()
 	if maxDepth > 0 && (effectiveDepth <= 0 || maxDepth < effectiveDepth) {
 		effectiveDepth = maxDepth
 	}
@@ -492,7 +492,7 @@ func walkFiltered[T any](
 		allow:       allow,
 		makeItem:    makeItem,
 		needAbs:     needAbs,
-		hasDirPrune: ignoreGlobs.hasDirPruning(),
+		hasDirPrune: ignoreGlobs.HasDirPruning(),
 		maxDepth:    effectiveDepth,
 		absRelStart: absRelStart,
 		maxFiles:    maxFiles,
@@ -548,7 +548,7 @@ func walkFiltered[T any](
 
 // walkEntriesFiltered discovers workspace files matching pattern (and optional
 // allow predicate) while pruning defaultSkipDirs, ignore patterns, and directories
-// deeper than includeGlob.maxDepth.
+// deeper than includeGlob.MaxDepth().
 //
 // Directories are traversed concurrently with up to maxWaveWorkers workers, so
 // allow must be concurrency-safe and receives an immutable slash-normalized rel

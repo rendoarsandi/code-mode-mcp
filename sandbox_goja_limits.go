@@ -1552,6 +1552,17 @@ func wrapStringProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, m
 			if len(str) == 0 {
 				return vm.NewArray("")
 			}
+			// Fast path: for a non-empty literal separator, total output bytes <= len(str)
+			// and element count <= min(lim, len(str)/len(sep)+1). Delegate directly to
+			// native origSplit when provably within both caps to avoid boxing into []any.
+			if int64(len(str)) <= maxBytes && (int64(lim) <= maxElems || int64(len(str))/int64(len(sep))+1 <= maxElems) {
+				budget.checkDeadline(vm)
+				res, err := origSplit(vm.ToValue(str), vm.ToValue(sep), vm.ToValue(lim))
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
 			var elems []any
 			var totalBytes int64
 			pos := 0
@@ -7921,6 +7932,180 @@ func filterBigIntHelperFromKeysArray(vm *goja.Runtime, res goja.Value, helperNam
 // and Object.assign with O(1) indexable pre-checks, bounded entry counts,
 // periodic deadline checks, and BigInt helper hiding without eagerly
 // materializing Reflect.
+// copyEnumerableDataProps copies own enumerable string and symbol properties
+// from source into target using CreateDataProperty semantics while enforcing
+// O(1) indexable pre-checks, assignMax, and periodic deadline checks.
+func copyEnumerableDataProps(
+	vm *goja.Runtime,
+	rangeErrorCtor goja.Value,
+	getTAMeta func() *typedArrayRuntimeMeta,
+	budget *vmRegExpBudget,
+	origOwnKeys goja.Callable,
+	origGetOwnPropDesc goja.Callable,
+	maxBytes int64,
+	assignMax int64,
+	opName string,
+	target *goja.Object,
+	source goja.Value,
+	exclStr map[string]bool,
+	exclSym map[*goja.Symbol]bool,
+	copied *int64,
+) {
+	budget.checkDeadline(vm)
+	if isJSNullish(source) {
+		return
+	}
+	remaining := assignMax - *copied
+	if remaining < 0 {
+		throwAllocRangeError(vm, rangeErrorCtor, opName, maxBytes)
+	}
+	exclStrLen := int64(len(exclStr))
+	exclSymLen := int64(len(exclSym))
+	if _, isStr := isPrimitiveString(source); isStr {
+		count, _ := precheckIndexableObjectCount(vm, rangeErrorCtor, getTAMeta, budget, opName, source, maxBytes, remaining+exclStrLen, false)
+		if count == 0 {
+			return
+		}
+		srcObj := source.ToObject(vm)
+		for i := int64(0); i < count; i++ {
+			if i&1023 == 0 {
+				budget.checkDeadline(vm)
+			}
+			k := intKey(i)
+			if exclStr[k] {
+				continue
+			}
+			if *copied >= assignMax {
+				throwAllocRangeError(vm, rangeErrorCtor, opName, maxBytes)
+			}
+			*copied++
+			if err := target.DefineDataProperty(k, srcObj.Get(k), goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE); err != nil {
+				rethrowGojaErr(vm, err)
+			}
+		}
+		return
+	}
+	srcObj, isObj := source.(*goja.Object)
+	if !isObj || srcObj == nil {
+		return
+	}
+	precheckIndexableObjectCount(vm, rangeErrorCtor, getTAMeta, budget, opName, srcObj, maxBytes, remaining+exclStrLen+exclSymLen, false)
+	if !isProxyObject(srcObj) {
+		keys := srcObj.Keys()
+		if int64(len(keys)) > remaining+exclStrLen {
+			throwAllocRangeError(vm, rangeErrorCtor, opName, maxBytes)
+		}
+		for i, k := range keys {
+			if i&1023 == 0 {
+				budget.checkDeadline(vm)
+			}
+			if exclStr[k] {
+				continue
+			}
+			if *copied >= assignMax {
+				throwAllocRangeError(vm, rangeErrorCtor, opName, maxBytes)
+			}
+			*copied++
+			if err := target.DefineDataProperty(k, srcObj.Get(k), goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE); err != nil {
+				rethrowGojaErr(vm, err)
+			}
+		}
+		syms := srcObj.Symbols()
+		for i, sym := range syms {
+			if i&1023 == 0 {
+				budget.checkDeadline(vm)
+			}
+			if exclSym[sym] {
+				continue
+			}
+			if origGetOwnPropDesc != nil {
+				desc, dErr := origGetOwnPropDesc(goja.Undefined(), srcObj, sym)
+				if dErr != nil {
+					rethrowGojaErr(vm, dErr)
+				}
+				if desc == nil || goja.IsUndefined(desc) || !desc.ToObject(vm).Get("enumerable").ToBoolean() {
+					continue
+				}
+			}
+			if *copied >= assignMax {
+				throwAllocRangeError(vm, rangeErrorCtor, opName, maxBytes)
+			}
+			*copied++
+			if err := target.DefineDataPropertySymbol(sym, srcObj.GetSymbol(sym), goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE); err != nil {
+				rethrowGojaErr(vm, err)
+			}
+		}
+		return
+	}
+	if origOwnKeys == nil {
+		origOwnKeys = budget.ensureReflectOwnKeys(vm)
+	}
+	if origOwnKeys == nil || origGetOwnPropDesc == nil {
+		keys := srcObj.Keys()
+		if int64(len(keys)) > remaining+exclStrLen {
+			throwAllocRangeError(vm, rangeErrorCtor, opName, maxBytes)
+		}
+		for i, k := range keys {
+			if i&1023 == 0 {
+				budget.checkDeadline(vm)
+			}
+			if exclStr[k] {
+				continue
+			}
+			if *copied >= assignMax {
+				throwAllocRangeError(vm, rangeErrorCtor, opName, maxBytes)
+			}
+			*copied++
+			if err := target.DefineDataProperty(k, srcObj.Get(k), goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE); err != nil {
+				rethrowGojaErr(vm, err)
+			}
+		}
+		return
+	}
+	keysVal, err := origOwnKeys(goja.Undefined(), srcObj)
+	if err != nil {
+		rethrowGojaErr(vm, err)
+	}
+	keysArr, ok := keysVal.(*goja.Object)
+	if !ok {
+		return
+	}
+	l := toJSLength(keysArr.Get("length"))
+	for i := int64(0); i < l; i++ {
+		if i&1023 == 0 {
+			budget.checkDeadline(vm)
+		}
+		k := keysArr.Get(intKey(i))
+		if sym, isSym := k.(*goja.Symbol); isSym {
+			if exclSym[sym] {
+				continue
+			}
+		} else if exclStr[k.String()] {
+			continue
+		}
+		desc, dErr := origGetOwnPropDesc(goja.Undefined(), srcObj, k)
+		if dErr != nil {
+			rethrowGojaErr(vm, dErr)
+		}
+		if desc == nil || goja.IsUndefined(desc) || !desc.ToObject(vm).Get("enumerable").ToBoolean() {
+			continue
+		}
+		if *copied >= assignMax {
+			throwAllocRangeError(vm, rangeErrorCtor, opName, maxBytes)
+		}
+		*copied++
+		if sym, isSym := k.(*goja.Symbol); isSym {
+			if err := target.DefineDataPropertySymbol(sym, srcObj.GetSymbol(sym), goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE); err != nil {
+				rethrowGojaErr(vm, err)
+			}
+		} else {
+			if err := target.DefineDataProperty(k.String(), srcObj.Get(k.String()), goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE); err != nil {
+				rethrowGojaErr(vm, err)
+			}
+		}
+	}
+}
+
 func installObjectIntrospectionLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegExpBudget, helperNameFallback string) {
 	if vm == nil || maxBytes <= 0 {
 		return

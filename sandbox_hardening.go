@@ -519,6 +519,9 @@ func (s *astHardeningScanner) scanExpr(expr ast.Expression) {
 			if s.done() {
 				return
 			}
+			if _, isSpread := prop.(*ast.SpreadElement); isSpread {
+				s.add(hardeningBigInt)
+			}
 			s.scanProperty(prop, false)
 		}
 	case *ast.ObjectPattern:
@@ -526,7 +529,13 @@ func (s *astHardeningScanner) scanExpr(expr ast.Expression) {
 			if s.done() {
 				return
 			}
+			if _, isSpread := prop.(*ast.SpreadElement); isSpread {
+				s.add(hardeningBigInt)
+			}
 			s.scanProperty(prop, true)
+		}
+		if n.Rest != nil {
+			s.add(hardeningBigInt)
 		}
 		s.scanExpr(n.Rest)
 	case *ast.PropertyKeyed:

@@ -694,29 +694,29 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			if spec.numbered {
 				format = lineRangeCompactNumbered
 			}
-			text, lineCount, size, truncated, isBinary, err := sb.readFileLineRangeCapped(abs, startLine, spec.endLine, spec.hasEnd, format, maxBytes)
+			text, lineCount, nextScratch, size, truncated, isBinary, err := sb.readFileLineRangeCappedInto(abs, startLine, spec.endLine, spec.hasEnd, format, maxBytes, scratch)
 			if err != nil && useOpenFirst && safepath.IsOpenFirstFallbackErr(err) {
 				var resolveErr error
 				abs, rel, resolveErr = sb.resolvePath(spec.path)
 				if resolveErr != nil {
 					results[idx] = readManyResult{Path: spec.path, Exists: false, Error: resolveErr.Error()}
 					if !optional {
-						return 0, scratch, resolveErr
+						return 0, nextScratch, resolveErr
 					}
-					return 0, scratch, nil
+					return 0, nextScratch, nil
 				}
-				text, lineCount, size, truncated, isBinary, err = sb.readFileLineRangeCapped(abs, startLine, spec.endLine, spec.hasEnd, format, maxBytes)
+				text, lineCount, nextScratch, size, truncated, isBinary, err = sb.readFileLineRangeCappedInto(abs, startLine, spec.endLine, spec.hasEnd, format, maxBytes, nextScratch)
 			}
 			if err != nil {
 				results[idx] = readManyResult{Path: rel, Exists: false, Error: err.Error()}
 				if errors.Is(err, errReadQuotaExceeded) || !optional {
-					return 0, scratch, err
+					return 0, nextScratch, err
 				}
-				return 0, scratch, nil
+				return 0, nextScratch, nil
 			}
 			if isBinary {
 				results[idx] = readManyResult{Path: rel, Exists: true, Size: size, Error: "binary file"}
-				return 1, scratch, nil
+				return 1, nextScratch, nil
 			}
 			endLine := startLine + lineCount - 1
 			if lineCount == 0 {
@@ -732,7 +732,7 @@ func fsReadMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 				Text:      text,
 				Truncated: truncated,
 			}
-			return 1, scratch, nil
+			return 1, nextScratch, nil
 		}
 
 		readCap := func(targetAbs string, buf []byte) (data []byte, nextScratch []byte, owned bool, size int64, truncated bool, isBinary bool, readErr error) {

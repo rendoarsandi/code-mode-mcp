@@ -572,8 +572,10 @@ const (
 	multilineMapEntryStringSlice
 	multilineMapEntryCheck
 	multilineMapEntryCheckAll
+	multilineMapEntryShell
 	multilineMapEntryShellSlice
 	multilineMapEntryJobSlice
+	multilineMapEntryNestedMap
 )
 
 type multilineMapEntry struct {
@@ -586,16 +588,19 @@ type multilineMapEntry struct {
 	stringSlice    stringSliceView
 	checkVal       *checkResultView
 	checkAllVal    *checkAllResultView
+	shellVal       *shellResultView
 	shellSlice     []shellResultView
 	jobSlice       []JobSummary
+	nestedMap      *classifiedMultilineMap
 	rawVal         any
 }
 
 type classifiedMultilineMap struct {
-	entries  []multilineMapEntry
-	promote  bool
-	check    *checkResultView
-	checkAll *checkAllResultView
+	entries      []multilineMapEntry
+	promote      bool
+	sectionBytes int
+	check        *checkResultView
+	checkAll     *checkAllResultView
 }
 
 const multilineMapMinSectionBytes = 120
@@ -707,6 +712,10 @@ func estimateSearchSliceBytes(ss searchSlice) int {
 }
 
 func classifyMultilineMapEntry(k string, v any) (multilineMapEntry, int) {
+	return classifyMultilineMapEntryAtDepth(k, v, 0)
+}
+
+func classifyMultilineMapEntryAtDepth(k string, v any, depth int) (multilineMapEntry, int) {
 	if s, ok := v.(string); ok && strings.ContainsRune(s, '\n') {
 		return multilineMapEntry{
 			key:    k,
@@ -784,6 +793,36 @@ func classifyMultilineMapEntry(k string, v any) (multilineMapEntry, int) {
 				rawVal:      v,
 			}, estimateCheckAllResultBytes(ca)
 		}
+		if sh, ok := extractShellResultMap(m); ok {
+			est := 36 + len(sh.stdout)
+			if sh.stderr != "" {
+				est += 10 + len(sh.stderr)
+			}
+			return multilineMapEntry{
+				key:      k,
+				kind:     multilineMapEntryShell,
+				shellVal: &sh,
+				rawVal:   v,
+			}, est
+		}
+		if depth == 0 && len(m) > 0 {
+			child := classifyMultilineMapEntriesAtDepth(m, depth+1)
+			hasMLString := false
+			for _, ce := range child.entries {
+				if ce.kind == multilineMapEntryString {
+					hasMLString = true
+					break
+				}
+			}
+			if hasMLString && child.promote && child.sectionBytes > 0 {
+				return multilineMapEntry{
+					key:       k,
+					kind:      multilineMapEntryNestedMap,
+					nestedMap: child,
+					rawVal:    v,
+				}, child.sectionBytes
+			}
+		}
 	}
 	return multilineMapEntry{
 		key:    k,
@@ -793,16 +832,22 @@ func classifyMultilineMapEntry(k string, v any) (multilineMapEntry, int) {
 }
 
 func classifyMultilineMapEntries(m map[string]any) *classifiedMultilineMap {
+	return classifyMultilineMapEntriesAtDepth(m, 0)
+}
+
+func classifyMultilineMapEntriesAtDepth(m map[string]any, depth int) *classifiedMultilineMap {
 	if chk, ok := extractCheckResultMap(m); ok {
 		return &classifiedMultilineMap{
-			promote: true,
-			check:   &chk,
+			promote:      true,
+			sectionBytes: estimateCheckResultBytes(chk),
+			check:        &chk,
 		}
 	}
 	if ca, ok := extractCheckAllResultMap(m); ok {
 		return &classifiedMultilineMap{
-			promote:  true,
-			checkAll: &ca,
+			promote:      true,
+			sectionBytes: estimateCheckAllResultBytes(ca),
+			checkAll:     &ca,
 		}
 	}
 	keys := make([]string, 0, len(m))
@@ -815,18 +860,65 @@ func classifyMultilineMapEntries(m map[string]any) *classifiedMultilineMap {
 	sectionBytes := 0
 	hasCheckEntry := false
 	for i, k := range keys {
-		entry, contrib := classifyMultilineMapEntry(k, m[k])
+		entry, contrib := classifyMultilineMapEntryAtDepth(k, m[k], depth)
 		entries[i] = entry
 		sectionBytes += contrib
 		if entry.kind == multilineMapEntryCheck || entry.kind == multilineMapEntryCheckAll ||
-			entry.kind == multilineMapEntryShellSlice || entry.kind == multilineMapEntryJobSlice {
+			entry.kind == multilineMapEntryShell || entry.kind == multilineMapEntryShellSlice ||
+			entry.kind == multilineMapEntryJobSlice {
 			hasCheckEntry = true
 		}
 	}
-	return &classifiedMultilineMap{
-		entries: entries,
-		promote: hasCheckEntry || sectionBytes >= multilineMapMinSectionBytes,
+	promote := hasCheckEntry || sectionBytes >= multilineMapMinSectionBytes
+	if !promote {
+		promote = shouldPromoteGroupedPathMap(m, entries)
 	}
+	return &classifiedMultilineMap{
+		entries:      entries,
+		promote:      promote,
+		sectionBytes: sectionBytes,
+	}
+}
+
+const (
+	groupedPathMapMinPaths    = 8
+	groupedPathMapMinSaveByte = 64
+)
+
+func shouldPromoteGroupedPathMap(m map[string]any, entries []multilineMapEntry) bool {
+	groupedPaths := 0
+	hasGrouped := false
+	promotedEst := max(len(entries)-1, 0)
+	for _, e := range entries {
+		switch e.kind {
+		case multilineMapEntryStringSlice:
+			if e.stringSlice.kind == stringSliceGroupedPaths {
+				hasGrouped = true
+				groupedPaths += len(e.stringSlice.items)
+				promotedEst += len(e.key) + 9 + e.stringSlice.renderedLen
+			} else {
+				return false
+			}
+		case multilineMapEntryString:
+			promotedEst += len(e.key) + 9 + len(strings.TrimRight(e.rawStr, "\n"))
+		case multilineMapEntryTabularSlice:
+			promotedEst += len(e.key) + 9 + e.tabularSlice.totalBytes
+		default:
+			jsonLen, ok := tabularScalarJSONLen(e.rawVal)
+			if !ok {
+				return false
+			}
+			promotedEst += len(e.key) + 2 + jsonLen
+		}
+	}
+	if !hasGrouped || groupedPaths < groupedPathMapMinPaths {
+		return false
+	}
+	// Require promoted text to save at least 64 bytes AND 15% vs compact JSON.
+	minJSONForPct := (promotedEst*100 + 84) / 85
+	threshold := max(promotedEst+groupedPathMapMinSaveByte, minJSONForPct)
+	_, fits := marshalCompactNoEscapeBounded(m, threshold-1)
+	return !fits
 }
 
 // classifyMultilineMap classifies each top-level entry of m once into multiline
@@ -877,6 +969,10 @@ func formatClassifiedMultilineMapEntry(e multilineMapEntry) (string, bool) {
 		return formatSectionBlock(e.key, renderCheckResultFull(*e.checkVal)), true
 	case multilineMapEntryCheckAll:
 		return formatSectionBlock(e.key, renderCheckAllResultFull(*e.checkAllVal)), true
+	case multilineMapEntryShell:
+		return formatSectionBlock(e.key, renderShellResultItemFull(-1, *e.shellVal)), true
+	case multilineMapEntryNestedMap:
+		return formatSectionBlock(e.key, renderClassifiedMultilineMapFull(e.nestedMap)), true
 	case multilineMapEntryShellSlice:
 		return formatSectionBlock(e.key, renderShellResultSliceFull(e.shellSlice)), true
 	case multilineMapEntryJobSlice:
@@ -1112,6 +1208,38 @@ func compactClassifiedMultilineMapForBudget(cm *classifiedMultilineMap, budget i
 				hasFull:     true,
 				naturalSize: natSize,
 			}
+		case multilineMapEntryShell:
+			body := renderShellResultItemFull(-1, *e.shellVal)
+			natSize := len(k) + 9 + len(body)
+			if natSize > avail {
+				entries[i] = secEntry{
+					idx:         i,
+					naturalSize: natSize,
+				}
+				continue
+			}
+			entries[i] = secEntry{
+				idx:         i,
+				fullText:    formatSectionBlock(k, body),
+				hasFull:     true,
+				naturalSize: natSize,
+			}
+		case multilineMapEntryNestedMap:
+			body := renderClassifiedMultilineMapFull(e.nestedMap)
+			natSize := len(k) + 9 + len(body)
+			if natSize > avail {
+				entries[i] = secEntry{
+					idx:         i,
+					naturalSize: natSize,
+				}
+				continue
+			}
+			entries[i] = secEntry{
+				idx:         i,
+				fullText:    formatSectionBlock(k, body),
+				hasFull:     true,
+				naturalSize: natSize,
+			}
 		case multilineMapEntryShellSlice:
 			body := renderShellResultSliceFull(e.shellSlice)
 			natSize := len(k) + 9 + len(body)
@@ -1282,6 +1410,26 @@ func compactClassifiedMultilineMapForBudget(cm *classifiedMultilineMap, budget i
 						part = hdr + compactedBody
 					} else {
 						part = hdr + trimPlainMultilineString(renderCheckAllResultFull(*e.checkAllVal), bodyLimit)
+					}
+				} else {
+					part = trimUTF8Prefix(hdr, max(share, 0))
+				}
+			case multilineMapEntryShell:
+				hdr := "=== " + k + " ===\n"
+				bodyLimit := share - len(hdr)
+				if bodyLimit > 0 {
+					part = hdr + compactShellResultItemToBudget(-1, *e.shellVal, bodyLimit)
+				} else {
+					part = trimUTF8Prefix(hdr, max(share, 0))
+				}
+			case multilineMapEntryNestedMap:
+				hdr := "=== " + k + " ===\n"
+				bodyLimit := share - len(hdr)
+				if bodyLimit > 0 {
+					if compactedBody, ok := compactClassifiedMultilineMapForBudget(e.nestedMap, bodyLimit); ok {
+						part = hdr + compactedBody
+					} else {
+						part = hdr + trimPlainMultilineString(renderClassifiedMultilineMapFull(e.nestedMap), bodyLimit)
 					}
 				} else {
 					part = trimUTF8Prefix(hdr, max(share, 0))
@@ -4474,15 +4622,30 @@ func extractTabularSliceFromMaps(orig any, n int, rowAt func(int) (map[string]an
 	}
 	header := hb.String()
 
-	rows := make([]string, n)
+	keyJSONLens := make([]int, numCols)
+	for j, k := range keys {
+		kl, ok := tabularStringJSONLen(k)
+		if !ok {
+			keyJSONLens = nil
+			break
+		}
+		keyJSONLens[j] = kl + 1 // "<k>":
+	}
+	exactJSON := keyJSONLens != nil
+	jsonLen := 2 + (n - 1) // outer [] and row commas
+
+	endOffsets := make([]int, n)
 	totalBytes := len(header)
 	var rb strings.Builder
+	rb.Grow(n * (headerLen + 16))
 	for i := range n {
 		row, ok := rowAt(i)
 		if !ok || len(row) == 0 {
 			return tabularSlice{}, false
 		}
-		rb.Reset()
+		rowStart := rb.Len()
+		rowJSONLen := 2 // {}
+		rowPopulated := 0
 		for j, k := range keys {
 			if j > 0 {
 				rb.WriteByte('\t')
@@ -4494,15 +4657,47 @@ func extractTabularSliceFromMaps(orig any, n int, rowAt func(int) (map[string]an
 			if !appendTabularCell(&rb, val) {
 				return tabularSlice{}, false
 			}
+			if exactJSON {
+				vl, vok := tabularScalarJSONLen(val)
+				if !vok {
+					exactJSON = false
+				} else {
+					if rowPopulated > 0 {
+						rowJSONLen++ // ','
+					}
+					rowJSONLen += keyJSONLens[j] + vl
+					rowPopulated++
+				}
+			}
 		}
-		line := rb.String()
-		rows[i] = line
-		totalBytes += 1 + len(line)
+		if exactJSON {
+			jsonLen += rowJSONLen
+		}
+		endOffsets[i] = rb.Len()
+		rowLen := endOffsets[i] - rowStart
+		totalBytes += 1 + rowLen
+		if i == 0 && n > 1 {
+			if want := n * rowLen; want > rb.Cap() {
+				rb.Grow(want - rb.Len())
+			}
+		}
 	}
 
 	// Verify TSV output is strictly shorter in bytes than compact JSON.
-	if _, fitsInTSVLen := marshalCompactNoEscapeBounded(orig, totalBytes); fitsInTSVLen {
+	if exactJSON {
+		if jsonLen <= totalBytes {
+			return tabularSlice{}, false
+		}
+	} else if _, fitsInTSVLen := marshalCompactNoEscapeBounded(orig, totalBytes); fitsInTSVLen {
 		return tabularSlice{}, false
+	}
+
+	allRows := rb.String()
+	rows := make([]string, n)
+	prev := 0
+	for i, end := range endOffsets {
+		rows[i] = allRows[prev:end]
+		prev = end
 	}
 
 	return tabularSlice{
@@ -4510,6 +4705,49 @@ func extractTabularSliceFromMaps(orig any, n int, rowAt func(int) (map[string]an
 		rows:       rows,
 		totalBytes: totalBytes,
 	}, true
+}
+
+func tabularStringJSONLen(s string) (int, bool) {
+	n := 2 + len(s)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == '"' || c == '\\' || c >= 0x80 {
+			return 0, false
+		}
+	}
+	return n, true
+}
+
+func tabularScalarJSONLen(val any) (int, bool) {
+	switch v := val.(type) {
+	case nil:
+		return 4, true
+	case bool:
+		if v {
+			return 4, true
+		}
+		return 5, true
+	case string:
+		return tabularStringJSONLen(v)
+	case int:
+		return decimalLen(v), true
+	case int64:
+		var buf [24]byte
+		return len(strconv.AppendInt(buf[:0], v, 10)), true
+	case int32:
+		return decimalLen(int(v)), true
+	case uint:
+		var buf [24]byte
+		return len(strconv.AppendUint(buf[:0], uint64(v), 10)), true
+	case uint64:
+		var buf [24]byte
+		return len(strconv.AppendUint(buf[:0], v, 10)), true
+	case uint32:
+		var buf [24]byte
+		return len(strconv.AppendUint(buf[:0], uint64(v), 10)), true
+	default:
+		return 0, false
+	}
 }
 
 func extractTabularSlice(v any) (tabularSlice, bool) {
@@ -4581,6 +4819,7 @@ type stringSliceView struct {
 	items       []string
 	grouped     []groupedPathEntry
 	renderedLen int
+	rawBytes    int
 }
 
 const stringSliceMinBytes = 120
@@ -4789,6 +5028,7 @@ func extractStringSliceView(v any) (stringSliceView, bool) {
 				items:       items,
 				grouped:     grouped,
 				renderedLen: groupedLen,
+				rawBytes:    totalBytes,
 			}, true
 		}
 	}

@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"code-mode-mcp/internal/globmatch"
 	"sync"
 	"time"
 
@@ -182,6 +184,11 @@ func (w *NativeWorkspace) Glob(pattern string) (string, error) {
 		return "", err
 	}
 	var files []string
+	var matcher globmatch.CompiledGlob
+	hasPattern := pattern != "" && pattern != "*" && pattern != "**/*"
+	if hasPattern {
+		matcher = globmatch.Compile(pattern)
+	}
 	err = filepath.WalkDir(realRoot, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -210,7 +217,7 @@ func (w *NativeWorkspace) Glob(pattern string) (string, error) {
 			return nil
 		}
 		rel = filepath.ToSlash(rel)
-		if pattern == "" || pattern == "*" || pattern == "**/*" || matchSimpleGlob(pattern, rel) {
+		if !hasPattern || matcher.MatchNormalized(rel) {
 			files = append(files, rel)
 		}
 		return nil
@@ -220,43 +227,6 @@ func (w *NativeWorkspace) Glob(pattern string) (string, error) {
 	}
 	slices.Sort(files)
 	return strings.Join(files, "\n"), nil
-}
-
-func matchSimpleGlob(pattern, rel string) bool {
-	pattern = filepath.ToSlash(pattern)
-	if sub, ok := strings.CutPrefix(pattern, "**/"); ok {
-		if ok, _ := filepath.Match(sub, filepath.Base(rel)); ok {
-			return true
-		}
-		if ok, _ := filepath.Match(sub, rel); ok {
-			return true
-		}
-		return false
-	}
-	if strings.Contains(pattern, "**") {
-		parts := strings.Split(pattern, "**")
-		if len(parts) == 2 {
-			prefix := strings.TrimSuffix(parts[0], "/")
-			suffix := strings.TrimPrefix(parts[1], "/")
-			if prefix != "" && !strings.HasPrefix(rel, prefix) {
-				return false
-			}
-			if suffix == "" {
-				return true
-			}
-			if ok, _ := filepath.Match(suffix, filepath.Base(rel)); ok {
-				return true
-			}
-			return strings.HasSuffix(rel, strings.TrimPrefix(suffix, "*"))
-		}
-	}
-	if ok, _ := filepath.Match(pattern, rel); ok {
-		return true
-	}
-	if ok, _ := filepath.Match(pattern, filepath.Base(rel)); ok {
-		return true
-	}
-	return false
 }
 
 // Grep searches matching lines across workspace files.
