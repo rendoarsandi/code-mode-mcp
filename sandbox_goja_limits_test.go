@@ -3051,3 +3051,344 @@ func TestGojaLimits_ConcatGetterTOCTOU(t *testing.T) {
 		}
 	})
 }
+
+func TestGojaLimits_PlainArrayFastPathsAndSecurity(t *testing.T) {
+	tmp := t.TempDir()
+
+	t.Run("correctness", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:       tmp,
+			ReadOnly:  true,
+			TimeoutMs: 2000,
+			Code: `
+				function assert(c, m) { if (!c) throw new Error("assert failed: " + m); }
+				const dense = [1, 2, 3, 4];
+				assert(JSON.stringify(Array.from(dense)) === "[1,2,3,4]", "Array.from dense");
+				const sparse = [1, , 3];
+				const fromSparse = Array.from(sparse);
+				assert(fromSparse.length === 3 && fromSparse[0] === 1 && fromSparse[1] === undefined && fromSparse[2] === 3 && (1 in fromSparse), "Array.from sparse hole");
+				assert(Array.from([]).length === 0, "Array.from empty");
+
+				const s = new Set(["a", "b", "a"]);
+				assert(s.size === 2 && s.has("a") && s.has("b"), "Set dense");
+				const o1 = {}, o2 = {};
+				const ws = new WeakSet([o1]);
+				assert(ws.has(o1) && !ws.has(o2), "WeakSet");
+				const m = new Map([["k1", 1], ["k2", 2]]);
+				assert(m.size === 2 && m.get("k1") === 1, "Map dense");
+				const wm = new WeakMap([[o1, 42]]);
+				assert(wm.get(o1) === 42, "WeakMap");
+
+				const sym = Symbol("k");
+				const keyObj = { [Symbol.toPrimitive]() { return "primKey"; } };
+				const obj = Object.fromEntries([["a", 1], [sym, 2], [keyObj, 3]]);
+				assert(obj.a === 1 && obj[sym] === 2 && obj.primKey === 3, "Object.fromEntries");
+
+				class MySet extends Set {}
+				const ms = new MySet([1, 2]);
+				assert(ms instanceof MySet && ms.size === 2, "Set subclass");
+
+				const p1 = Promise.all([1, 2]);
+				const p2 = Promise.allSettled([1]);
+				const p3 = Promise.race([1]);
+				const p4 = Promise.any([1]);
+				assert(typeof p1.then === "function" && typeof p2.then === "function" && typeof p3.then === "function" && typeof p4.then === "function", "Promise combinators");
+				return true;
+			`,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+	})
+
+	t.Run("security_fallbacks", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:       tmp,
+			ReadOnly:  true,
+			TimeoutMs: 2000,
+			Code: `
+				function assertRangeError(fn, msg) {
+					let err = null;
+					try { fn(); } catch (e) { err = e; }
+					if (!(err instanceof RangeError)) throw new Error("expected RangeError for " + msg + ", got: " + err);
+				}
+				// Self-mutating getter growing array length past maxElems during Array.from
+				const grow = [1];
+				Object.defineProperty(grow, 0, { get() { grow.length = 10000000; return 1; }, enumerable: true });
+				assertRangeError(() => Array.from(grow), "Array.from self-growing");
+
+				// Overridden Symbol.iterator is still honored
+				const custom = [1, 2];
+				Object.defineProperty(custom, Symbol.iterator, {
+					value() {
+						let i = 0;
+						return { next() { return i++ < 2 ? { value: i * 10, done: false } : { done: true }; } };
+					}
+				});
+				if (JSON.stringify(Array.from(custom)) !== "[10,20]") throw new Error("custom iterator ignored");
+
+				// Proxy-wrapped array does not bypass limits
+				const p = new Proxy([1, 2, 3], {});
+				if (JSON.stringify(Array.from(p)) !== "[1,2,3]") throw new Error("proxy Array.from wrong");
+				return true;
+			`,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+
+		// Overridden Set.prototype.add pushing to source array must still hit RangeError via wrapBoundedIteratorObject.
+		vm, _ := newAllocLimitedVM(t, 64*1024)
+		v, err := vm.RunString(`(
+			function() {
+				const origAdd = Set.prototype.add;
+				try {
+					const src = [1];
+					Set.prototype.add = function(v) { src.push(v); return origAdd.call(this, v); };
+					new Set(src);
+					return "no_error";
+				} catch (e) {
+					return e && e.name ? e.name : String(e);
+				} finally {
+					Set.prototype.add = origAdd;
+				}
+			}
+		)()`);
+		if err != nil || v.String() != "RangeError" {
+			t.Fatalf("expected RangeError for self-growing Set.add, got v=%v err=%v", v, err)
+		}
+	})
+}
+
+func TestGojaLimits_ProxyTrackingAndObjectIntegrityAndReviver(t *testing.T) {
+	tmp := t.TempDir()
+
+	t.Run("object_integrity_and_defineProperties_oversized", func(t *testing.T) {
+		cases := []struct {
+			name string
+			code string
+		}{
+			{"freeze_boxed_string", `Object.freeze(new String("a".repeat(2000000)))`},
+			{"seal_boxed_string", `Object.seal(new String("a".repeat(2000000)))`},
+			{"isFrozen_boxed_string", `Object.isFrozen(new String("a".repeat(2000000)))`},
+			{"isSealed_boxed_string", `Object.isSealed(new String("a".repeat(2000000)))`},
+			{"defineProperties_array", `const a = new Array(200000).fill({ value: 1 }); Object.defineProperties({}, a);`},
+			{"create_array", `const a = new Array(200000).fill({ value: 1 }); Object.create(null, a);`},
+			{"defineProperties_boxed_string", `Object.defineProperties({}, new String("a".repeat(300000)));`},
+			{"create_boxed_string", `Object.create(null, new String("a".repeat(300000)));`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				res := runCodeExec(ExecRequest{Cwd: tmp, ReadOnly: true, TimeoutMs: 1000, Code: tc.code})
+				if !strings.Contains(res.Error, "RangeError") {
+					t.Fatalf("%s: expected RangeError, got res=%#v err=%q", tc.name, res.Result, res.Error)
+				}
+			})
+		}
+	})
+
+	t.Run("object_integrity_primitives_and_small", func(t *testing.T) {
+		res := runCodeExec(ExecRequest{
+			Cwd:       tmp,
+			ReadOnly:  true,
+			TimeoutMs: 1000,
+			Code: `
+				function assert(c, m) { if (!c) throw new Error("assert failed: " + m); }
+				assert(Object.freeze(42) === 42, "freeze primitive");
+				assert(Object.seal("hi") === "hi", "seal primitive");
+				assert(Object.isFrozen(null) === true, "isFrozen null");
+				assert(Object.isSealed(undefined) === true, "isSealed undefined");
+				const o = Object.create(null, { a: { value: 1, enumerable: true, writable: false, configurable: false } });
+				assert(Object.getPrototypeOf(o) === null && o.a === 1, "Object.create(null, props)");
+				assert(Object.isFrozen(Object.freeze({ x: 1 })) === true, "freeze small");
+				assert(Object.isSealed(Object.seal({ x: 1 })) === true, "seal small");
+				// Prototype-mutated TypedArray must still be rejected in O(1) via ExportType
+				const ta = new Uint8Array(1200000);
+				Object.setPrototypeOf(ta, Object.prototype);
+				let threw = false;
+				try { Object.keys(ta); } catch (e) { threw = e instanceof RangeError; }
+				assert(threw, "prototype-mutated Uint8Array O(1) RangeError");
+				return true;
+			`,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error: %s", res.Error)
+		}
+	})
+
+	t.Run("proxy_target_precheck_all_wrappers", func(t *testing.T) {
+		wrappers := []struct {
+			name string
+			call string
+		}{
+			{"Object.keys", `Object.keys(p)`},
+			{"Object.values", `Object.values(p)`},
+			{"Object.entries", `Object.entries(p)`},
+			{"Object.getOwnPropertyNames", `Object.getOwnPropertyNames(p)`},
+			{"Object.getOwnPropertyDescriptors", `Object.getOwnPropertyDescriptors(p)`},
+			{"Object.assign", `Object.assign({}, p)`},
+			{"Object.freeze", `Object.freeze(p)`},
+			{"Object.seal", `Object.seal(p)`},
+			{"Object.isFrozen", `Object.isFrozen(p)`},
+			{"Object.isSealed", `Object.isSealed(p)`},
+			{"Object.defineProperties", `Object.defineProperties({}, p)`},
+			{"Object.create", `Object.create(null, p)`},
+			{"Reflect.ownKeys", `Reflect.ownKeys(p)`},
+		}
+		for _, tc := range wrappers {
+			t.Run(tc.name, func(t *testing.T) {
+				code := fmt.Sprintf(`const p = new Proxy(new Uint8Array(2000000), {}); %s;`, tc.call)
+				res := runCodeExec(ExecRequest{Cwd: tmp, ReadOnly: true, TimeoutMs: 500, Code: code})
+				if !strings.Contains(res.Error, "RangeError") {
+					t.Fatalf("%s: expected RangeError, got res=%#v err=%q", tc.name, res.Result, res.Error)
+				}
+			})
+		}
+
+		// Nested Proxy, Proxy.revocable, boxed String, deep >64 chain, custom ownKeys trap, and Proxy() without new.
+		res := runCodeExec(ExecRequest{
+			Cwd:       tmp,
+			ReadOnly:  true,
+			TimeoutMs: 1000,
+			Code: `
+				function assert(c, m) { if (!c) throw new Error("assert failed: " + m); }
+				function assertErr(fn, name, msg) {
+					let got = "";
+					try { fn(); } catch (e) { got = e && e.name ? e.name : String(e); }
+					assert(got === name, msg + ": expected " + name + ", got " + got);
+				}
+				const nested = new Proxy(new Proxy(new Uint8Array(2000000), {}), {});
+				assertErr(() => Object.keys(nested), "RangeError", "nested proxy");
+
+				const rev = Proxy.revocable(new Uint8Array(2000000), {});
+				assertErr(() => Object.keys(rev.proxy), "RangeError", "revocable before revoke");
+				rev.revoke();
+				assertErr(() => Object.keys(rev.proxy), "TypeError", "revocable after revoke");
+
+				const strP = new Proxy(new String("a".repeat(2000000)), {});
+				assertErr(() => Object.keys(strP), "RangeError", "boxed String proxy");
+
+				let deep = new Uint8Array(4);
+				for (let i = 0; i < 66; i++) deep = new Proxy(deep, {});
+				assertErr(() => Object.keys(deep), "RangeError", "deep proxy chain >64");
+
+				const customTrap = new Proxy(new Uint8Array(2000000), { ownKeys() { return []; } });
+				assert(Object.keys(customTrap).length === 0, "custom ownKeys trap allowed");
+
+				assertErr(() => Proxy({}, {}), "TypeError", "Proxy without new");
+				return true;
+			`,
+		})
+		if res.Error != "" {
+			t.Fatalf("unexpected error in proxy edge cases: %s", res.Error)
+		}
+	})
+
+	t.Run("json_parse_reviver_injection_blocked", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			inject string
+		}{
+			{"uint8array", `new Uint8Array(2000000)`},
+			{"boxed_string", `new String("a".repeat(2000000))`},
+			{"proxied_uint8array", `new Proxy(new Uint8Array(2000000), {})`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				code := fmt.Sprintf(`
+					JSON.parse('{"a":1,"b":2}', function(k, v) {
+						if (k === "a") this.b = %s;
+						return v;
+					});
+				`, tc.inject)
+				res := runCodeExec(ExecRequest{Cwd: tmp, ReadOnly: true, TimeoutMs: 500, Code: code})
+				if !strings.Contains(res.Error, "RangeError") {
+					t.Fatalf("%s: expected RangeError, got res=%#v err=%q", tc.name, res.Result, res.Error)
+				}
+			})
+		}
+
+		res := runCodeExec(ExecRequest{
+			Cwd:       tmp,
+			ReadOnly:  true,
+			TimeoutMs: 1000,
+			Code: `
+				const out = JSON.parse('{"a":1,"b":2}', function(k, v) {
+					if (k === "a") this.b = new Uint8Array(4);
+					return v;
+				});
+				return out.b.length;
+			`,
+		})
+		if res.Error != "" || res.Result != int64(4) {
+			t.Fatalf("small reviver mutation failed: res=%#v err=%q", res.Result, res.Error)
+		}
+	})
+}
+
+func BenchmarkHardenedArrayFrom(b *testing.B) {
+	vm := goja.New()
+	budget := newVMRegExpBudget()
+	budget.maxAllocBytes = defaultMaxJSAllocBytes
+	installBuiltinAllocLimits(vm, defaultMaxJSAllocBytes, budget)
+	prog := goja.MustCompile("bench", `const src = Array.from({ length: 1000 }, (_, i) => i); function run() { return Array.from(src).length; } run();`, false)
+	if _, err := vm.RunProgram(prog); err != nil {
+		b.Fatal(err)
+	}
+	runFn, _ := goja.AssertFunction(vm.Get("run"))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := runFn(goja.Undefined()); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkHardenedSetFromArray(b *testing.B) {
+	vm := goja.New()
+	budget := newVMRegExpBudget()
+	budget.maxAllocBytes = defaultMaxJSAllocBytes
+	installBuiltinAllocLimits(vm, defaultMaxJSAllocBytes, budget)
+	prog := goja.MustCompile("bench", `const src = Array.from({ length: 1000 }, (_, i) => "k" + i); function run() { return new Set(src).size; } run();`, false)
+	if _, err := vm.RunProgram(prog); err != nil {
+		b.Fatal(err)
+	}
+	runFn, _ := goja.AssertFunction(vm.Get("run"))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := runFn(goja.Undefined()); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkHardenedObjectAssignAndKeys(b *testing.B) {
+	vm := goja.New()
+	budget := newVMRegExpBudget()
+	budget.maxAllocBytes = defaultMaxJSAllocBytes
+	installBuiltinAllocLimits(vm, defaultMaxJSAllocBytes, budget)
+	prog := goja.MustCompile("bench", `
+		const objs = Array.from({ length: 500 }, (_, i) => ({ a: i, b: i+1, c: i+2, d: i+3, e: i+4, f: i+5, g: i+6, h: i+7 }));
+		function runAssign() { let n = 0; for (let i = 0; i < objs.length; i++) { n += Object.assign({}, objs[i]).a; } return n; }
+		function runKeys() { let n = 0; for (let i = 0; i < objs.length; i++) { n += Object.keys(objs[i]).length; } return n; }
+		runAssign(); runKeys();
+	`, false)
+	if _, err := vm.RunProgram(prog); err != nil {
+		b.Fatal(err)
+	}
+	runAssign, _ := goja.AssertFunction(vm.Get("runAssign"))
+	runKeys, _ := goja.AssertFunction(vm.Get("runKeys"))
+	b.Run("assign", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			if _, err := runAssign(goja.Undefined()); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("keys", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			if _, err := runKeys(goja.Undefined()); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

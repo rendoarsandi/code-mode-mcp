@@ -5703,19 +5703,44 @@ func TestExecFormatTabularSliceEdgeCaseFallbacks(t *testing.T) {
 			val:  wide17,
 		},
 		{
-			name: "mismatched_keys",
+			name: "disjoint_keys",
 			val: []map[string]any{
 				{"a": 1, "b": "x"},
-				{"a": 2, "c": "y"},
+				{"c": 2, "d": "y"},
+				{"e": 3, "f": "z"},
+			},
+		},
+		{
+			name: "low_density_below_50pct",
+			val: []map[string]any{
+				{"a": 1, "b": 2},
+				{"a": 3, "c": 4},
+				{"a": 5, "d": 6},
+				{"a": 7, "e": 8},
+			},
+		},
+		{
+			name: "empty_row",
+			val: []map[string]any{
+				{"a": 1, "b": "x"},
+				{},
 				{"a": 3, "b": "z"},
 			},
 		},
 		{
-			name: "different_key_count",
+			name: "omitted_and_empty_string_collision",
 			val: []map[string]any{
-				{"a": 1, "b": "x"},
-				{"a": 2, "b": "y", "c": true},
+				{"a": 1, "b": ""},
+				{"a": 2},
 				{"a": 3, "b": "z"},
+			},
+		},
+		{
+			name: "union_more_than_16_columns",
+			val: []map[string]any{
+				makeWideRow(10, 0),
+				makeWideRow(17, 1),
+				makeWideRow(10, 2),
 			},
 		},
 		{
@@ -6403,3 +6428,105 @@ func Handle%d(name string, tags []string) string {
 }
 
 
+
+func TestExecFormatSparseUnionTSVCompaction(t *testing.T) {
+	t.Run("mixed_fs_stat_batch", func(t *testing.T) {
+		rows := []map[string]any{
+			{"path": "a.go", "exists": true, "isDir": false, "size": 1200, "lines": 40},
+			{"path": "b.go", "exists": true, "isDir": false, "size": 800, "lines": 25},
+			{"path": "dir/", "exists": true, "isDir": true, "size": 4096},
+			{"path": "missing.go", "exists": false},
+		}
+		got := renderInlineResult(rows)
+		wantHeader := "exists\tisDir\tlines\tpath\tsize\n"
+		if !strings.HasPrefix(got, wantHeader) {
+			t.Fatalf("expected sparse TSV header %q, got:\n%s", wantHeader, got)
+		}
+		if !strings.Contains(got, "true\tfalse\t40\ta.go\t1200\n") ||
+			!strings.Contains(got, "true\ttrue\t\tdir/\t4096\n") ||
+			!strings.Contains(got, "false\t\t\tmissing.go\t") {
+			t.Fatalf("unexpected mixed fs.stat TSV rows:\n%s", got)
+		}
+		if len(got) >= len(marshalCompactNoEscape(rows)) {
+			t.Fatalf("expected TSV (%d) shorter than JSON (%d)", len(got), len(marshalCompactNoEscape(rows)))
+		}
+	})
+
+	t.Run("optional_flag_and_explicit_null_vs_omitted", func(t *testing.T) {
+		rows := []map[string]any{
+			{"file": "a.go", "lines": 100, "note": nil},
+			{"file": "b.go", "lines": 200},
+			{"file": "c.go", "lines": 500, "large": true},
+			{"file": "d.go", "lines": 150},
+		}
+		got := renderInlineResult(rows)
+		wantHeader := "file\tlarge\tlines\tnote\n"
+		if !strings.HasPrefix(got, wantHeader) {
+			t.Fatalf("expected sparse TSV header %q, got:\n%s", wantHeader, got)
+		}
+		if !strings.Contains(got, "a.go\t\t100\tnull\n") ||
+			!strings.Contains(got, "b.go\t\t200\t\n") ||
+			!strings.Contains(got, "c.go\ttrue\t500\t\n") {
+			t.Fatalf("expected explicit null rendered as null and omitted as empty:\n%s", got)
+		}
+	})
+
+	t.Run("mismatched_and_different_key_count_compact", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			rows []map[string]any
+			hdr  string
+		}{
+			{
+				name: "mismatched_keys",
+				rows: []map[string]any{
+					{"a": 1, "b": "x"},
+					{"a": 2, "c": "y"},
+					{"a": 3, "b": "z"},
+				},
+				hdr: "a\tb\tc\n",
+			},
+			{
+				name: "different_key_count",
+				rows: []map[string]any{
+					{"a": 1, "b": "x"},
+					{"a": 2, "b": "y", "c": true},
+					{"a": 3, "b": "z"},
+				},
+				hdr: "a\tb\tc\n",
+			},
+		} {
+			got := renderInlineResult(tc.rows)
+			if !strings.HasPrefix(got, tc.hdr) {
+				t.Fatalf("%s: expected TSV header %q, got:\n%s", tc.name, tc.hdr, got)
+			}
+		}
+	})
+
+	t.Run("nested_sparse_tsv_in_map_and_budget_truncation", func(t *testing.T) {
+		rows := make([]map[string]any, 40)
+		for i := range rows {
+			m := map[string]any{
+				"file":  fmt.Sprintf("pkg/file_%02d.go", i),
+				"lines": 100 + i,
+			}
+			if i%5 == 0 {
+				m["large"] = true
+			}
+			rows[i] = m
+		}
+		ts, ok := extractTabularSlice(rows)
+		if !ok {
+			t.Fatalf("expected sparse rows to extract as tabularSlice")
+		}
+		compacted, shown, truncated, cok := compactTabularSliceForBudget(ts, 400)
+		if !cok || truncated || shown >= len(rows) || !strings.Contains(compacted, "... (+") || !strings.HasPrefix(compacted, "file\tlarge\tlines\n") {
+			t.Fatalf("unexpected compaction result: ok=%v shown=%d trunc=%v\n%s", cok, shown, truncated, compacted)
+		}
+		m := map[string]any{"summary": "ok", "files": rows}
+		got := renderInlineResult(m)
+		if !strings.Contains(got, "=== files ===\nfile\tlarge\tlines\n") {
+			t.Fatalf("expected nested sparse TSV section in map, got:\n%s", got)
+		}
+	})
+}

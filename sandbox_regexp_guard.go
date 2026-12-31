@@ -58,6 +58,11 @@ type cachedRegExpTarget struct {
 // Only expired is accessed concurrently (written by the context.AfterFunc timer
 // goroutine and read atomically on the VM execution goroutine); all other fields
 // are owned exclusively by the VM execution goroutine.
+type proxyTargetMeta struct {
+	target  *goja.Object
+	handler *goja.Object
+}
+
 type vmRegExpBudget struct {
 	expired     atomic.Bool
 	ctx         context.Context
@@ -86,6 +91,10 @@ type vmRegExpBudget struct {
 	reflectOwnKeysDone      bool
 	objectIntrospectionDone bool
 	reflectOwnKeysWrapped   bool
+	proxyWrapped            bool
+	proxyTargets            map[*goja.Object]proxyTargetMeta
+	proxyWrapHandler        func(targetArg, handlerArg goja.Value) goja.Value
+	proxyRecordGlobal       func(targetArg goja.Value, proxyObj *goja.Object)
 	taMeta               *typedArrayRuntimeMeta
 	origArrayIterObj     *goja.Object
 	numProto             *goja.Object

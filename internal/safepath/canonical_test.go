@@ -1108,9 +1108,29 @@ func TestResolveCanonicalPathWithinRootBoundsAndErrors(t *testing.T) {
 	// Legitimate in-workspace errors must be preserved (not masked as ErrPathEscapesRoot).
 	for _, cm := range newCaches() {
 		t.Run("in_workspace_errors/"+cm.name, func(t *testing.T) {
+			linkToFileDot := filepath.Join(ws, "link_file_dot")
+			linkToFileSlash := filepath.Join(ws, "link_file_slash")
+			linkToFileDotDot := filepath.Join(ws, "link_file_dotdot")
+			linkToFileDotDotSibling := filepath.Join(ws, "link_file_dotdot_sibling")
+			for _, s := range []struct{ target, link string }{
+				{"regular.txt/.", linkToFileDot},
+				{"regular.txt/", linkToFileSlash},
+				{"regular.txt/..", linkToFileDotDot},
+				{"regular.txt/../a/b/leaf.txt", linkToFileDotDotSibling},
+			} {
+				if _, lerr := os.Lstat(s.link); lerr != nil {
+					if serr := os.Symlink(s.target, s.link); serr != nil {
+						t.Fatalf("Symlink(%q -> %q): %v", s.link, s.target, serr)
+					}
+				}
+			}
 			for _, p := range []string{
 				filepath.Join(insideFile, "child"),
 				filepath.Join(inFileLink, "child"),
+				linkToFileDot,
+				linkToFileSlash,
+				linkToFileDotDot,
+				linkToFileDotDotSibling,
 			} {
 				_, err := ResolveCanonicalPathWithinRootWithCache(ws, p, cm.cache)
 				if err == nil {

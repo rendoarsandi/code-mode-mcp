@@ -4413,23 +4413,54 @@ func extractTabularSliceFromMaps(orig any, n int, rowAt func(int) (map[string]an
 	if n < tabularSliceMinRows {
 		return tabularSlice{}, false
 	}
-	first, ok := rowAt(0)
-	if !ok || first == nil {
-		return tabularSlice{}, false
+	keyCounts := make(map[string]int, tabularSliceMaxCols)
+	var hasEmptyStr map[string]bool
+	totalPopulated := 0
+	for i := range n {
+		row, ok := rowAt(i)
+		if !ok || len(row) == 0 {
+			return tabularSlice{}, false
+		}
+		totalPopulated += len(row)
+		for k, val := range row {
+			if _, seen := keyCounts[k]; !seen {
+				if len(keyCounts) >= tabularSliceMaxCols || hasTSVUnsafeChar(k) {
+					return tabularSlice{}, false
+				}
+			}
+			keyCounts[k]++
+			if s, isStr := val.(string); isStr && s == "" {
+				if hasEmptyStr == nil {
+					hasEmptyStr = make(map[string]bool)
+				}
+				hasEmptyStr[k] = true
+			}
+		}
 	}
-	numCols := len(first)
+	numCols := len(keyCounts)
 	if numCols < tabularSliceMinCols || numCols > tabularSliceMaxCols {
 		return tabularSlice{}, false
 	}
-
+	if totalPopulated*2 < n*numCols {
+		return tabularSlice{}, false
+	}
+	maxKeyCount := 0
 	keys := make([]string, 0, numCols)
 	headerLen := numCols - 1
-	for k := range first {
-		if hasTSVUnsafeChar(k) {
+	for k, cnt := range keyCounts {
+		if cnt > maxKeyCount {
+			maxKeyCount = cnt
+		}
+		// Reject sparse columns that mix omitted keys with explicit empty strings
+		// so empty cells never become ambiguous.
+		if cnt < n && hasEmptyStr[k] {
 			return tabularSlice{}, false
 		}
 		keys = append(keys, k)
 		headerLen += len(k)
+	}
+	if maxKeyCount*2 <= n {
+		return tabularSlice{}, false
 	}
 	slices.Sort(keys)
 
@@ -4448,17 +4479,17 @@ func extractTabularSliceFromMaps(orig any, n int, rowAt func(int) (map[string]an
 	var rb strings.Builder
 	for i := range n {
 		row, ok := rowAt(i)
-		if !ok || row == nil || len(row) != numCols {
+		if !ok || len(row) == 0 {
 			return tabularSlice{}, false
 		}
 		rb.Reset()
 		for j, k := range keys {
-			val, exists := row[k]
-			if !exists {
-				return tabularSlice{}, false
-			}
 			if j > 0 {
 				rb.WriteByte('\t')
+			}
+			val, exists := row[k]
+			if !exists {
+				continue
 			}
 			if !appendTabularCell(&rb, val) {
 				return tabularSlice{}, false

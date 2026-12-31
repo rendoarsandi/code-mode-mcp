@@ -80,7 +80,7 @@ func classifyHardeningName(name string) vmHardeningFlags {
 	// Fail-closed dynamic evaluation, reflection, proxy, and property-introspection patterns.
 	case "eval", "Function", "AsyncFunction", "GeneratorFunction", "AsyncGeneratorFunction",
 		"Reflect", "Proxy", "Object", "globalThis",
-		"defineProperty", "defineProperties", "freeze", "seal", "preventExtensions",
+		"defineProperty", "defineProperties", "freeze", "seal", "isFrozen", "isSealed", "create", "preventExtensions",
 		"setPrototypeOf", "__defineGetter__", "__defineSetter__",
 		"getOwnPropertyDescriptor", "getOwnPropertyDescriptors",
 		"getOwnPropertyNames", "getOwnPropertySymbols",

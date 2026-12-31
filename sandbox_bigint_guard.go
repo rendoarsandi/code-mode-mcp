@@ -784,6 +784,7 @@ func (ops *bigIntRuntimeOps) wrapDynamicFunctionCtor(origObj *goja.Object, heade
 	var proxyObj *goja.Object
 
 	buildFn := func(argumentsList []goja.Value, newTarget *goja.Object) *goja.Object {
+		coercedArgs := make([]goja.Value, len(argumentsList))
 		var sb strings.Builder
 		sb.WriteString("(")
 		sb.WriteString(header)
@@ -800,6 +801,7 @@ func (ops *bigIntRuntimeOps) wrapDynamicFunctionCtor(origObj *goja.Object, heade
 				if int64(sb.Len()+len(part)) > ops.maxBytes {
 					throwAllocRangeError(vm, ops.rangeErrorCtor, globalName, ops.maxBytes)
 				}
+				coercedArgs[i] = vm.ToValue(part)
 				sb.WriteString(part)
 			}
 		}
@@ -809,17 +811,20 @@ func (ops *bigIntRuntimeOps) wrapDynamicFunctionCtor(origObj *goja.Object, heade
 			if int64(sb.Len()+len(body)) > ops.maxBytes {
 				throwAllocRangeError(vm, ops.rangeErrorCtor, globalName, ops.maxBytes)
 			}
+			coercedArgs[len(argumentsList)-1] = vm.ToValue(body)
 			sb.WriteString(body)
 		}
 		sb.WriteString("\n})")
 		src := sb.String()
 		if _, err := goja.Parse("", src); err != nil {
-			// Delegate syntax errors to Goja's native constructor path.
-			obj, newErr := vm.New(origObj, argumentsList...)
+			// Delegate syntax errors using the already-coerced strings so stateful
+			// toString/valueOf hooks cannot return unrewritten code on a second pass.
+			_, newErr := vm.New(origObj, coercedArgs...)
 			if newErr != nil {
 				rethrowGojaErr(vm, newErr)
 			}
-			return obj
+			throwBigIntSyntaxError(vm, err.Error())
+			return nil
 		}
 		rewritten := ops.rewriteSource(src, false)
 		res, err := ops.origEval(goja.Undefined(), vm.ToValue(rewritten))
@@ -1104,8 +1109,6 @@ func (ops *bigIntRuntimeOps) hideHelperFromIntrospection() {
 		return tracked
 	}
 	if proxyVal := vm.Get("Proxy"); proxyVal != nil && !goja.IsUndefined(proxyVal) {
-		origProxyObj := proxyVal.ToObject(vm)
-		origProxyCtor, hasCtor := goja.AssertConstructor(origProxyObj)
 		wrapHandlerIfGlobal := func(targetArg, handlerArg goja.Value) goja.Value {
 			if !isGlobalOrProxy(targetArg) {
 				return handlerArg
@@ -1205,60 +1208,15 @@ func (ops *bigIntRuntimeOps) hideHelperFromIntrospection() {
 			}))
 		}
 
-		if hasCtor {
-			_ = origProxyCtor
-			origRevocable, _ := goja.AssertFunction(origProxyObj.Get("revocable"))
-			proxyWrapper := vm.NewProxy(origProxyObj, &goja.ProxyTrapConfig{
-				Get: func(target *goja.Object, property string, receiver goja.Value) goja.Value {
-					if property == "revocable" && origRevocable != nil {
-						return vm.ToValue(func(call goja.FunctionCall) goja.Value {
-							isGlobalTarget := len(call.Arguments) >= 1 && isGlobalOrProxy(call.Arguments[0])
-							var res goja.Value
-							var err error
-							if isGlobalTarget && len(call.Arguments) >= 2 {
-								h := wrapHandlerIfGlobal(call.Arguments[0], call.Arguments[1])
-								res, err = origRevocable(target, call.Arguments[0], h)
-							} else {
-								res, err = origRevocable(target, call.Arguments...)
-							}
-							if err != nil {
-								rethrowGojaErr(vm, err)
-							}
-							if isGlobalTarget {
-								if resObj, ok := res.(*goja.Object); ok && resObj != nil {
-									if pObj, ok := resObj.Get("proxy").(*goja.Object); ok && pObj != nil {
-										ops.globalProxies[pObj] = struct{}{}
-									}
-								}
-							}
-							return res
-						})
-					}
-					return target.Get(property)
-				},
-				Construct: func(target *goja.Object, argumentsList []goja.Value, newTarget *goja.Object) *goja.Object {
-					isGlobalTarget := len(argumentsList) >= 1 && isGlobalOrProxy(argumentsList[0])
-					args := argumentsList
-					if isGlobalTarget && len(args) >= 2 {
-						h := wrapHandlerIfGlobal(args[0], args[1])
-						if h != args[1] {
-							args = make([]goja.Value, len(argumentsList))
-							copy(args, argumentsList)
-							args[1] = h
-						}
-					}
-					obj, err := vm.New(target, args...)
-					if err != nil {
-						rethrowGojaErr(vm, err)
-					}
-					if isGlobalTarget && obj != nil {
-						ops.globalProxies[obj] = struct{}{}
-					}
-					return obj
-				},
-			})
-			defineHardenedProp(vm.GlobalObject(), "Proxy", vm.ToValue(proxyWrapper))
+	if ops.budget != nil {
+		ops.budget.proxyWrapHandler = wrapHandlerIfGlobal
+		ops.budget.proxyRecordGlobal = func(targetArg goja.Value, pObj *goja.Object) {
+			if isGlobalOrProxy(targetArg) && pObj != nil {
+				ops.globalProxies[pObj] = struct{}{}
+			}
 		}
+		installProxyTrackingLimits(vm, ops.maxBytes, ops.budget)
+	}
 	}
 }
 

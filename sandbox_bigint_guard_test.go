@@ -960,3 +960,76 @@ func TestBigIntProxyShieldingAndDirectEvalHardening(t *testing.T) {
 	})
 }
 
+
+func TestDynamicFunctionCtorNoDoubleCoercionBypass(t *testing.T) {
+	tmp := t.TempDir()
+	cases := []struct {
+		name string
+		ctor string
+		pos  string
+	}{
+		{"Function_body", "Function", "body"},
+		{"Function_param", "Function", "param"},
+		{"AsyncFunction_body", "(async function(){}).constructor", "body"},
+		{"AsyncFunction_param", "(async function(){}).constructor", "param"},
+		{"GeneratorFunction_body", "(function*(){}).constructor", "body"},
+		{"GeneratorFunction_param", "(function*(){}).constructor", "param"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var code string
+			if tc.pos == "body" {
+				code = fmt.Sprintf(`
+					let n = 0;
+					const bad = { toString() { return n++ === 0 ? "{" : "const x = 1n << 100000n; return Number(x >> 100000n) === 1;"; } };
+					let threw = "";
+					try { (%s)(bad)(); } catch (e) { threw = e && e.name ? e.name : String(e); }
+					return { n, threw };
+				`, tc.ctor)
+			} else {
+				code = fmt.Sprintf(`
+					let n = 0;
+					const bad = { toString() { return n++ === 0 ? "{" : "a"; } };
+					let threw = "";
+					try { (%s)(bad, "const x = 1n << 100000n; return Number(x >> 100000n) === 1;")(); } catch (e) { threw = e && e.name ? e.name : String(e); }
+					return { n, threw };
+				`, tc.ctor)
+			}
+			res := runCodeExec(ExecRequest{Cwd: tmp, ReadOnly: true, TimeoutMs: 1000, Code: code})
+			if res.Error != "" {
+				t.Fatalf("unexpected error: %s", res.Error)
+			}
+			m, ok := res.Result.(map[string]any)
+			if !ok {
+				t.Fatalf("expected map result, got %#v", res.Result)
+			}
+			if n, _ := m["n"].(int64); n != 1 {
+				t.Fatalf("expected exactly 1 coercion, got %#v", m)
+			}
+			if threw, _ := m["threw"].(string); threw != "SyntaxError" {
+				t.Fatalf("expected SyntaxError, got %#v", m)
+			}
+		})
+	}
+
+	// Normal valid calls and ordinary syntax errors still work.
+	res := runCodeExec(ExecRequest{
+		Cwd:       tmp,
+		ReadOnly:  true,
+		TimeoutMs: 1000,
+		Code: `
+			const add = new Function("a", "b", "return a + b;");
+			let syn = "";
+			try { new Function("{{{"); } catch (e) { syn = e.name; }
+			return { sum: add(2, 3), syn };
+		`,
+	})
+	if res.Error != "" {
+		t.Fatalf("unexpected error on valid dynamic fn: %s", res.Error)
+	}
+	m, _ := res.Result.(map[string]any)
+	if m["sum"] != int64(5) || m["syn"] != "SyntaxError" {
+		t.Fatalf("unexpected normal dynamic fn result: %#v", m)
+	}
+}

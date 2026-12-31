@@ -731,7 +731,7 @@ func resolveBoundedSegments(cleanRoot, origTarget, startDir string, segs []strin
 		rest := rem[1:]
 		if seg == "" || seg == "." {
 			if !isDir {
-				probe := joinCleanChild(canonCur, ".")
+				probe := joinRawProbe(canonCur, ".")
 				kind, err := lstatPathKind(probe)
 				if err != nil {
 					return "", false, false, err
@@ -739,13 +739,14 @@ func resolveBoundedSegments(cleanRoot, origTarget, startDir string, segs []strin
 				if kind == pathKindMissing {
 					return "", false, false, &os.PathError{Op: "lstat", Path: probe, Err: os.ErrNotExist}
 				}
+				return "", false, false, &os.PathError{Op: "lstat", Path: probe, Err: ErrNotDirectory}
 			}
 			rem = rest
 			continue
 		}
 		if seg == ".." {
 			if !isDir {
-				probe := joinCleanChild(canonCur, "..")
+				probe := joinRawProbe(canonCur, "..")
 				kind, err := lstatPathKind(probe)
 				if err != nil {
 					return "", false, false, err
@@ -753,6 +754,7 @@ func resolveBoundedSegments(cleanRoot, origTarget, startDir string, segs []strin
 				if kind == pathKindMissing {
 					return "", false, false, &os.PathError{Op: "lstat", Path: probe, Err: os.ErrNotExist}
 				}
+				return "", false, false, &os.PathError{Op: "lstat", Path: probe, Err: ErrNotDirectory}
 			}
 			if canonCur == cleanRoot {
 				return "", false, false, ErrPathEscapesRoot
@@ -906,6 +908,14 @@ func splitCleanAbs(p string) (parent, leaf string, ok bool) {
 // joinCleanChild joins a clean POSIX absolute directory with a single clean
 // child segment without filepath.Join/Clean overhead. It falls back to
 // filepath.Join for non-POSIX separators, empty inputs, or non-clean segments.
+func joinRawProbe(dir, seg string) string {
+	sep := string(filepath.Separator)
+	if strings.HasSuffix(dir, sep) {
+		return dir + seg
+	}
+	return dir + sep + seg
+}
+
 func joinCleanChild(dir, child string) string {
 	if filepath.Separator == '/' && len(dir) > 0 && dir[0] == '/' &&
 		len(child) > 0 && child != "." && child != ".." &&
