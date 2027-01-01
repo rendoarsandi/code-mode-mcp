@@ -201,7 +201,7 @@ var exactByteFreqRank = [256]uint8{
 	// Symbols and punctuation (rarest to most common in code).
 	'~': 10, '`': 11, '@': 12, '^': 13, '$': 14, '?': 15, '\\': 16, '|': 17,
 	'%': 18, '!': 19, '&': 20, '#': 21, '+': 22, '<': 23, '>': 24, '\'': 25,
-	'[': 26, ']': 27, ';': 28, '_': 29, '*': 30, '-': 31, ':': 32, '{': 33,
+	'[': 26, ']': 27, ';': 28, '*': 30, '-': 31, ':': 32, '{': 33,
 	'}': 34, '"': 35, '/': 36, '=': 37, ',': 38, '(': 39, ')': 40, '.': 41,
 
 	// Uppercase ASCII letters (mirroring asciiLetterFreqRank + 50).
@@ -218,7 +218,7 @@ var exactByteFreqRank = [256]uint8{
 	'z': 100, 'q': 101, 'j': 102, 'x': 103, 'k': 104, 'v': 105, 'b': 106, 'y': 107,
 	'w': 108, 'g': 109, 'p': 110, 'f': 111, 'm': 112, 'u': 113, 'c': 114, 'd': 115,
 	'l': 116, 'h': 117, 'r': 118, 's': 119, 'n': 120, 'i': 121, 'o': 122, 'a': 123,
-	't': 124, 'e': 125,
+	't': 124, 'e': 125, '_': 126,
 
 	// Whitespace (most common).
 	'\r': 250, '\t': 252, '\n': 254, ' ': 255,
@@ -942,15 +942,52 @@ func (m grepMatcher) scanLines(data []byte, fn func(lineNum int, lineBytes []byt
 			}
 		}
 
+		var nextHitsStack [8]int
+		nextHits := nextHitsStack[:0]
+		if len(m.prefilter) <= len(nextHitsStack) {
+			nextHits = nextHitsStack[:len(m.prefilter)]
+		} else {
+			nextHits = make([]int, len(m.prefilter))
+		}
+		for i := range nextHits {
+			nextHits[i] = -2 // unsearched
+		}
 		pos := 0
 		countedPos := 0
 		lineNum := 1
 		for pos < len(data) {
-			rel, matchLen := m.indexPrefilter(data[pos:])
-			if rel < 0 {
+			hit := -1
+			matchLen := 0
+			for i, lit := range m.prefilter {
+				cached := nextHits[i]
+				if cached == -1 {
+					continue
+				}
+				if cached < pos {
+					var rel int
+					if lit.foldCase {
+						rel = indexFoldASCIIAnchored(data[pos:], lit.needle, lit.anchor, lit.secondaryAnchor)
+					} else {
+						rel = indexExactAnchored(data[pos:], lit.needle, lit.anchor)
+					}
+					if rel < 0 {
+						nextHits[i] = -1
+						continue
+					}
+					cached = pos + rel
+					nextHits[i] = cached
+				}
+				if hit < 0 || cached < hit {
+					hit = cached
+					matchLen = len(lit.needle)
+					if hit == pos {
+						break
+					}
+				}
+			}
+			if hit < 0 {
 				return
 			}
-			hit := pos + rel
 			lineStart := countedPos
 			if prevNL := bytes.LastIndexByte(data[countedPos:hit], '\n'); prevNL >= 0 {
 				lineStart = countedPos + prevNL + 1

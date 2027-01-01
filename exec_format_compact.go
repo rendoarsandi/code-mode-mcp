@@ -601,6 +601,7 @@ type classifiedMultilineMap struct {
 	sectionBytes int
 	check        *checkResultView
 	checkAll     *checkAllResultView
+	shell        *shellResultView
 }
 
 const multilineMapMinSectionBytes = 120
@@ -807,20 +808,35 @@ func classifyMultilineMapEntryAtDepth(k string, v any, depth int) (multilineMapE
 		}
 		if depth == 0 && len(m) > 0 {
 			child := classifyMultilineMapEntriesAtDepth(m, depth+1)
-			hasMLString := false
-			for _, ce := range child.entries {
-				if ce.kind == multilineMapEntryString {
-					hasMLString = true
-					break
+			if child.promote {
+				hasMLString := false
+				for _, ce := range child.entries {
+					if ce.kind == multilineMapEntryString {
+						hasMLString = true
+						break
+					}
 				}
-			}
-			if hasMLString && child.promote && child.sectionBytes > 0 {
-				return multilineMapEntry{
-					key:       k,
-					kind:      multilineMapEntryNestedMap,
-					nestedMap: child,
-					rawVal:    v,
-				}, child.sectionBytes
+				if hasMLString && child.sectionBytes > 0 {
+					return multilineMapEntry{
+						key:       k,
+						kind:      multilineMapEntryNestedMap,
+						nestedMap: child,
+						rawVal:    v,
+					}, child.sectionBytes
+				}
+				body := renderClassifiedMultilineMapFull(child)
+				if _, fits := marshalCompactNoEscapeBounded(m, len(body)); !fits {
+					contrib := child.sectionBytes
+					if contrib < len(body) {
+						contrib = len(body)
+					}
+					return multilineMapEntry{
+						key:       k,
+						kind:      multilineMapEntryNestedMap,
+						nestedMap: child,
+						rawVal:    v,
+					}, contrib
+				}
 			}
 		}
 	}
@@ -848,6 +864,17 @@ func classifyMultilineMapEntriesAtDepth(m map[string]any, depth int) *classified
 			promote:      true,
 			sectionBytes: estimateCheckAllResultBytes(ca),
 			checkAll:     &ca,
+		}
+	}
+	if sh, ok := extractShellResultMap(m); ok {
+		est := 36 + len(sh.stdout)
+		if sh.stderr != "" {
+			est += 10 + len(sh.stderr)
+		}
+		return &classifiedMultilineMap{
+			promote:      true,
+			sectionBytes: est,
+			shell:        &sh,
 		}
 	}
 	keys := make([]string, 0, len(m))
@@ -989,6 +1016,9 @@ func renderClassifiedMultilineMapFull(cm *classifiedMultilineMap) string {
 	if cm.checkAll != nil {
 		return renderCheckAllResultFull(*cm.checkAll)
 	}
+	if cm.shell != nil {
+		return renderShellResultItemFull(-1, *cm.shell)
+	}
 	var b strings.Builder
 	for i, e := range cm.entries {
 		if i > 0 {
@@ -1067,6 +1097,9 @@ func compactClassifiedMultilineMapForBudget(cm *classifiedMultilineMap, budget i
 	}
 	if cm.checkAll != nil {
 		return compactCheckAllResultForBudget(*cm.checkAll, budget)
+	}
+	if cm.shell != nil {
+		return compactShellResultItemToBudget(-1, *cm.shell, budget), true
 	}
 	if len(cm.entries) == 0 {
 		return "", false
@@ -1878,6 +1911,95 @@ func extractItemFromReflectStruct(rv reflect.Value, idx int) (multilineSliceItem
 	return extractItemFromMap(m, idx), true
 }
 
+func probeMultilineSliceElement(elem any) (int, bool) {
+	if elem == nil {
+		return 0, false
+	}
+	switch x := elem.(type) {
+	case readManyResult:
+		if strings.ContainsRune(x.Text, '\n') {
+			return len(x.Text), true
+		}
+		return 0, true
+	case *readManyResult:
+		if x == nil {
+			return 0, false
+		}
+		if strings.ContainsRune(x.Text, '\n') {
+			return len(x.Text), true
+		}
+		return 0, true
+	case readFnResult:
+		if strings.ContainsRune(x.Text, '\n') {
+			return len(x.Text), true
+		}
+		return 0, true
+	case *readFnResult:
+		if x == nil {
+			return 0, false
+		}
+		if strings.ContainsRune(x.Text, '\n') {
+			return len(x.Text), true
+		}
+		return 0, true
+	case grepFnEntry:
+		if strings.ContainsRune(x.Text, '\n') {
+			return len(x.Text), true
+		}
+		return 0, true
+	case *grepFnEntry:
+		if x == nil {
+			return 0, false
+		}
+		if strings.ContainsRune(x.Text, '\n') {
+			return len(x.Text), true
+		}
+		return 0, true
+	case callerEntry:
+		if strings.ContainsRune(x.Text, '\n') {
+			return len(x.Text), true
+		}
+		return 0, true
+	case *callerEntry:
+		if x == nil {
+			return 0, false
+		}
+		if strings.ContainsRune(x.Text, '\n') {
+			return len(x.Text), true
+		}
+		return 0, true
+	case map[string]any:
+		if x == nil {
+			return 0, false
+		}
+		if txt, ok := x["text"].(string); ok && strings.ContainsRune(txt, '\n') {
+			return len(txt), true
+		}
+		return 0, true
+	case bool, string, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+		return 0, false
+	default:
+		rv := reflect.ValueOf(elem)
+		if rv.Kind() == reflect.Pointer {
+			if rv.IsNil() {
+				return 0, false
+			}
+			rv = rv.Elem()
+		}
+		if rv.Kind() != reflect.Struct {
+			return 0, false
+		}
+		f := rv.FieldByName("Text")
+		if f.IsValid() && f.Kind() == reflect.String {
+			s := f.String()
+			if strings.ContainsRune(s, '\n') {
+				return len(s), true
+			}
+		}
+		return 0, true
+	}
+}
+
 func extractMultilineSliceElement(elem any, idx int) (multilineSliceItem, bool) {
 	if elem == nil {
 		return multilineSliceItem{}, false
@@ -2074,20 +2196,24 @@ func extractMultilineSliceItems(v any) ([]multilineSliceItem, bool) {
 		if len(s) == 0 {
 			return nil, false
 		}
-		items := make([]multilineSliceItem, len(s))
 		mlBytes := 0
+		for _, elem := range s {
+			n, ok := probeMultilineSliceElement(elem)
+			if !ok {
+				return nil, false
+			}
+			mlBytes += n
+		}
+		if mlBytes < 120 {
+			return nil, false
+		}
+		items := make([]multilineSliceItem, len(s))
 		for i, elem := range s {
 			item, ok := extractMultilineSliceElement(elem, i)
 			if !ok {
 				return nil, false
 			}
-			if item.isMultiline {
-				mlBytes += len(item.text)
-			}
 			items[i] = item
-		}
-		if mlBytes < 120 {
-			return nil, false
 		}
 		return items, true
 	}
@@ -2101,20 +2227,24 @@ func extractMultilineSliceItems(v any) ([]multilineSliceItem, bool) {
 		return nil, false
 	}
 	n := rv.Len()
-	items := make([]multilineSliceItem, n)
 	mlBytes := 0
+	for i := range n {
+		nBytes, ok := probeMultilineSliceElement(rv.Index(i).Interface())
+		if !ok {
+			return nil, false
+		}
+		mlBytes += nBytes
+	}
+	if mlBytes < 120 {
+		return nil, false
+	}
+	items := make([]multilineSliceItem, n)
 	for i := range n {
 		item, ok := extractMultilineSliceElement(rv.Index(i).Interface(), i)
 		if !ok {
 			return nil, false
 		}
-		if item.isMultiline {
-			mlBytes += len(item.text)
-		}
 		items[i] = item
-	}
-	if mlBytes < 120 {
-		return nil, false
 	}
 	return items, true
 }

@@ -315,7 +315,7 @@ func TestMakeFoldCasePrefilterLiteralAnchorSelection(t *testing.T) {
 		{needle: "foo bar", wantFoldCase: true, wantAnchor: 3, wantSecondaryAnchor: 4},         // ' ' primary, 'b' secondary
 		{needle: "a_b_c", wantFoldCase: true, wantAnchor: 1, wantSecondaryAnchor: 2},           // prefers distinct 'b' over duplicate '_'
 		{needle: "a_1_b", wantFoldCase: true, wantAnchor: 1, wantSecondaryAnchor: 2},           // digit '1' rarer than letters via exactByteFreqRank
-		{needle: "123_456", wantFoldCase: false, wantAnchor: 3, wantSecondaryAnchor: 0},        // no letters: '_' rarest exact anchor
+		{needle: "123_456", wantFoldCase: false, wantAnchor: 6, wantSecondaryAnchor: 0},        // no letters: digit '6' rarer than '_'
 	}
 	for _, tc := range cases {
 		got := makeFoldCasePrefilterLiteral([]byte(tc.needle))
@@ -452,12 +452,12 @@ func TestSelectExactAnchor(t *testing.T) {
 	}{
 		{needle: "", wantAnchor: 0},
 		{needle: "a", wantAnchor: 0},
-		{needle: "nonexistent_err", wantAnchor: 11},  // '_'
-		{needle: "fatal_crash_xyz", wantAnchor: 5},   // first '_'
+		{needle: "nonexistent_err", wantAnchor: 4},   // 'x' rarer than '_'
+		{needle: "fatal_crash_xyz", wantAnchor: 14},  // 'z' rarer than '_'
 		{needle: "newHandlerContext", wantAnchor: 10}, // 'C' rarer than 'H' and lowercase
 		{needle: "nonexistent", wantAnchor: 4},       // 'x'
 		{needle: "aaab", wantAnchor: 3},              // 'b' at end
-		{needle: "123_456", wantAnchor: 3},           // '_' rarer than digits
+		{needle: "123_456", wantAnchor: 6},           // '6' rarer than '_'
 		{needle: "a1b2", wantAnchor: 3},              // '2' rarer than '1' and lowercase
 		{needle: "café", wantAnchor: 3},              // UTF-8 non-ASCII byte 0xc3
 		{needle: "  \t\nfoo", wantAnchor: 4},         // 'f' rarer than whitespace
@@ -486,14 +486,14 @@ func TestGrepMatcherExactAnchorAssignment(t *testing.T) {
 
 	// 2. newGrepMatcher: \b<literal>\b word-boundary path.
 	wbRe := newGrepMatcher(regexp.MustCompile(`\bnonexistent_err\b`))
-	if !wbRe.wordBoundary || wbRe.prefixAnchor != 11 {
-		t.Fatalf(`newGrepMatcher(\bnonexistent_err\b): wordBoundary=%v prefixAnchor=%d, want true, 11`, wbRe.wordBoundary, wbRe.prefixAnchor)
+	if !wbRe.wordBoundary || wbRe.prefixAnchor != 4 {
+		t.Fatalf(`newGrepMatcher(\bnonexistent_err\b): wordBoundary=%v prefixAnchor=%d, want true, 4`, wbRe.wordBoundary, wbRe.prefixAnchor)
 	}
 
 	// 3. newWordBoundaryMatcher.
 	wbDirect := newWordBoundaryMatcher("nonexistent_err")
-	if !wbDirect.wordBoundary || wbDirect.prefixAnchor != 11 {
-		t.Fatalf(`newWordBoundaryMatcher("nonexistent_err"): wordBoundary=%v prefixAnchor=%d, want true, 11`, wbDirect.wordBoundary, wbDirect.prefixAnchor)
+	if !wbDirect.wordBoundary || wbDirect.prefixAnchor != 4 {
+		t.Fatalf(`newWordBoundaryMatcher("nonexistent_err"): wordBoundary=%v prefixAnchor=%d, want true, 4`, wbDirect.wordBoundary, wbDirect.prefixAnchor)
 	}
 
 	// 4. extractPrefilterSyntax: exact-case alternation path.
@@ -501,7 +501,7 @@ func TestGrepMatcherExactAnchorAssignment(t *testing.T) {
 	if len(alt.prefilter) != 2 {
 		t.Fatalf("expected 2 prefilter literals, got %d", len(alt.prefilter))
 	}
-	wantAnchors := []int{11, 5}
+	wantAnchors := []int{4, 14}
 	for i, lit := range alt.prefilter {
 		if lit.foldCase {
 			t.Fatalf("prefilter[%d] (%q): expected foldCase=false", i, string(lit.needle))

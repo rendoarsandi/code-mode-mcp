@@ -79,7 +79,9 @@ type vmRegExpBudget struct {
 	reflectDone          bool
 	collectionsDone      bool
 	bigIntDone           bool
+	objectCopyDone       bool
 	bigIntTainted        bool
+	helperObj            *goja.Object
 	bigIntHelperName     string
 	bigIntOps            *bigIntRuntimeOps
 	rangeErrorCtor       goja.Value

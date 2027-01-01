@@ -9,6 +9,48 @@ import (
 	"github.com/dop251/goja/ast"
 )
 
+// installObjectCopyAllocLimits installs only the object spread/rest copy
+// helpers on the shared hidden helper object without wrapping BigInt or
+// eval/Function globals. If BigInt hardening runs later on the same VM, it
+// reuses budget.helperObj and skips redefining already-installed copy props.
+func installObjectCopyAllocLimits(vm *goja.Runtime, maxBytes int64, budget *vmRegExpBudget) {
+	if vm == nil || maxBytes <= 0 || budget == nil {
+		return
+	}
+	ops := budget.bigIntOps
+	if ops == nil {
+		ops = &bigIntRuntimeOps{
+			vm:             vm,
+			budget:         budget,
+			rangeErrorCtor: budget.ensureRangeErrorCtor(vm),
+			maxBytes:       maxBytes,
+			maxBits:        maxBigIntBits(maxBytes),
+			helperName:     budget.ensureBigIntHelperName(),
+		}
+	}
+	helperObj := budget.helperObj
+	if helperObj == nil {
+		helperObj = vm.NewObject()
+		defineHardenedProp(helperObj, "k", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			v := call.Argument(0)
+			if _, isSym := v.(*goja.Symbol); isSym {
+				return v
+			}
+			prim := jsToPrimitive(vm, v, "string")
+			if _, isSym := prim.(*goja.Symbol); isSym {
+				return prim
+			}
+			return prim.ToString()
+		}))
+		installObjectCopyHelpers(ops, helperObj)
+		budget.helperObj = helperObj
+		defineHardenedProp(vm.GlobalObject(), ops.helperName, helperObj)
+		ops.hideHelperFromIntrospection()
+		return
+	}
+	installObjectCopyHelpers(ops, helperObj)
+}
+
 func installObjectCopyHelpers(ops *bigIntRuntimeOps, helperObj *goja.Object) {
 	vm := ops.vm
 	maxBytes := ops.maxBytes

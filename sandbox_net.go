@@ -666,11 +666,19 @@ func netFetch(vm *goja.Runtime, sb *sandbox, policy *netPolicy, readOnly bool, c
 			reqBody = b
 		}
 		if hv, ok := o.get("headers"); ok {
-			hobj, ok := hv.(*goja.Object)
-			if !ok || hobj.ClassName() != "Object" {
+			hobj, ok := isJSPlainObject(hv)
+			if !ok {
 				panic(vm.NewTypeError(sig + ": opts.headers must be a plain object"))
 			}
-			for _, k := range hobj.Keys() {
+			const maxNetRequestHeaders = 256
+			headerKeys := hobj.Keys()
+			if len(headerKeys) > maxNetRequestHeaders {
+				panic(vm.NewTypeError(fmt.Sprintf("%s: opts.headers exceeds maximum of %d headers", sig, maxNetRequestHeaders)))
+			}
+			for i, k := range headerKeys {
+				if i&63 == 0 && sb != nil && sb.ctx != nil && sb.ctx.Err() != nil {
+					panic(vm.NewGoError(sb.ctx.Err()))
+				}
 				if strings.TrimSpace(k) == "" {
 					panic(vm.NewTypeError(sig + ": opts.headers contains an empty header name"))
 				}

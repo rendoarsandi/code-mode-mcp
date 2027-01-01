@@ -3272,8 +3272,10 @@ func TestGojaLimits_ProxyTrackingAndObjectIntegrityAndReviver(t *testing.T) {
 				for (let i = 0; i < 66; i++) deep = new Proxy(deep, {});
 				assertErr(() => Object.keys(deep), "RangeError", "deep proxy chain >64");
 
-				const customTrap = new Proxy(new Uint8Array(2000000), { ownKeys() { return []; } });
-				assert(Object.keys(customTrap).length === 0, "custom ownKeys trap allowed");
+				const customTrapSmall = new Proxy(new Uint8Array(4), { ownKeys() { return []; } });
+				assert(Object.keys(customTrapSmall).length === 0, "small custom ownKeys trap allowed");
+				const customTrapLarge = new Proxy(new Uint8Array(2000000), { ownKeys() { return []; } });
+				assertErr(() => Object.keys(customTrapLarge), "RangeError", "oversized custom ownKeys trap blocked");
 
 				assertErr(() => Proxy({}, {}), "TypeError", "Proxy without new");
 				return true;

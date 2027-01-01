@@ -792,12 +792,14 @@ func extractShellResultSlice(v any) ([]shellResultView, bool) {
 		if len(s) == 0 {
 			return nil, false
 		}
-		out := make([]shellResultView, len(s))
-		for i, m := range s {
-			item, ok := extractShellResultMap(m)
-			if !ok {
+		for _, m := range s {
+			if _, ok := extractShellResultMap(m); !ok {
 				return nil, false
 			}
+		}
+		out := make([]shellResultView, len(s))
+		for i, m := range s {
+			item, _ := extractShellResultMap(m)
 			out[i] = item
 		}
 		return out, true
@@ -805,7 +807,7 @@ func extractShellResultSlice(v any) ([]shellResultView, bool) {
 		if len(s) == 0 {
 			return nil, false
 		}
-		out := make([]shellResultView, len(s))
+		var out []shellResultView
 		for i, elem := range s {
 			exported, ok := exportGojaValueSafe(elem)
 			if !ok {
@@ -819,6 +821,9 @@ func extractShellResultSlice(v any) ([]shellResultView, bool) {
 			if !ok {
 				return nil, false
 			}
+			if i == 0 {
+				out = make([]shellResultView, len(s))
+			}
 			out[i] = item
 		}
 		return out, true
@@ -826,7 +831,7 @@ func extractShellResultSlice(v any) ([]shellResultView, bool) {
 		if len(s) == 0 {
 			return nil, false
 		}
-		out := make([]shellResultView, len(s))
+		var out []shellResultView
 		for i, elem := range s {
 			var m map[string]any
 			switch x := elem.(type) {
@@ -848,6 +853,9 @@ func extractShellResultSlice(v any) ([]shellResultView, bool) {
 			item, ok := extractShellResultMap(m)
 			if !ok {
 				return nil, false
+			}
+			if i == 0 {
+				out = make([]shellResultView, len(s))
 			}
 			out[i] = item
 		}
@@ -1217,11 +1225,13 @@ func extractJobSummarySlice(v any) ([]JobSummary, bool) {
 		if len(s) == 0 {
 			return nil, false
 		}
-		out := make([]JobSummary, len(s))
-		for i, j := range s {
+		for _, j := range s {
 			if j == nil || !validateJobSummary(*j) {
 				return nil, false
 			}
+		}
+		out := make([]JobSummary, len(s))
+		for i, j := range s {
 			out[i] = *j
 		}
 		return out, true
@@ -1229,12 +1239,14 @@ func extractJobSummarySlice(v any) ([]JobSummary, bool) {
 		if len(s) == 0 {
 			return nil, false
 		}
-		out := make([]JobSummary, len(s))
-		for i, m := range s {
-			item, ok := extractJobSummaryMap(m)
-			if !ok {
+		for _, m := range s {
+			if _, ok := extractJobSummaryMap(m); !ok {
 				return nil, false
 			}
+		}
+		out := make([]JobSummary, len(s))
+		for i, m := range s {
+			item, _ := extractJobSummaryMap(m)
 			out[i] = item
 		}
 		return out, true
@@ -1242,27 +1254,34 @@ func extractJobSummarySlice(v any) ([]JobSummary, bool) {
 		if len(s) == 0 {
 			return nil, false
 		}
-		out := make([]JobSummary, len(s))
-		for i, elem := range s {
+		for _, elem := range s {
 			switch x := elem.(type) {
 			case JobSummary:
 				if !validateJobSummary(x) {
 					return nil, false
 				}
-				out[i] = x
 			case *JobSummary:
 				if x == nil || !validateJobSummary(*x) {
 					return nil, false
 				}
-				out[i] = *x
 			case map[string]any:
-				item, ok := extractJobSummaryMap(x)
-				if !ok {
+				if _, ok := extractJobSummaryMap(x); !ok {
 					return nil, false
 				}
-				out[i] = item
 			default:
 				return nil, false
+			}
+		}
+		out := make([]JobSummary, len(s))
+		for i, elem := range s {
+			switch x := elem.(type) {
+			case JobSummary:
+				out[i] = x
+			case *JobSummary:
+				out[i] = *x
+			case map[string]any:
+				item, _ := extractJobSummaryMap(x)
+				out[i] = item
 			}
 		}
 		return out, true

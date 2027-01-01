@@ -2335,16 +2335,31 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 				return res
 			}
 			o := call.This.ToObject(vm)
-			res := arraySpeciesCreate(vm, arrCtor, isArrayFn, o)
+			res, usePlainSlice := arraySpeciesCreateWithLen(vm, arrCtor, isArrayFn, o, 0)
 			reflectHas := getReflectHas()
+			var plainElems []any
 			var n int64
+			flushPlain := func() {
+				if !usePlainSlice {
+					return
+				}
+				for idx, ev := range plainElems {
+					if err := res.DefineDataProperty(intKey(int64(idx)), ev.(goja.Value), goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE); err != nil {
+						rethrowGojaErr(vm, err)
+					}
+				}
+				plainElems = nil
+				usePlainSlice = false
+			}
 			appendItem := func(v goja.Value) {
 				obj, spread := isConcatSpreadable(v)
 				if !spread {
 					if 1 > maxElems-n {
 						throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.concat", maxBytes)
 					}
-					if err := res.DefineDataProperty(intKey(n), v, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE); err != nil {
+					if usePlainSlice {
+						plainElems = append(plainElems, v)
+					} else if err := res.DefineDataProperty(intKey(n), v, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE); err != nil {
 						rethrowGojaErr(vm, err)
 					}
 					n++
@@ -2354,16 +2369,30 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 				if l > maxElems-n {
 					throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.concat", maxBytes)
 				}
+				objIsPlainArr := obj.ClassName() == "Array"
 				for k := int64(0); k < l; k++ {
 					if k&4095 == 0 {
 						budget.checkDeadline(vm)
 					}
 					p := intKey(k)
-					if hasJSProperty(vm, reflectHas, obj, p) {
+					if objIsPlainArr {
 						sub := obj.Get(p)
-						if err := res.DefineDataProperty(intKey(n), sub, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE); err != nil {
+						if sub == nil {
+							flushPlain()
+						} else if usePlainSlice {
+							plainElems = append(plainElems, sub)
+						} else if err := res.DefineDataProperty(intKey(n), sub, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE); err != nil {
 							rethrowGojaErr(vm, err)
 						}
+					} else if hasJSProperty(vm, reflectHas, obj, p) {
+						sub := obj.Get(p)
+						if usePlainSlice {
+							plainElems = append(plainElems, sub)
+						} else if err := res.DefineDataProperty(intKey(n), sub, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE); err != nil {
+							rethrowGojaErr(vm, err)
+						}
+					} else {
+						flushPlain()
 					}
 					n++
 				}
@@ -2374,6 +2403,9 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 					budget.checkDeadline(vm)
 				}
 				appendItem(arg)
+			}
+			if usePlainSlice {
+				return vm.NewArray(plainElems...)
 			}
 			if err := res.Set("length", n); err != nil {
 				rethrowGojaErr(vm, err)
@@ -2420,16 +2452,25 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 				if recDepth > maxFlatRecursionDepth {
 					throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.flat", maxBytes)
 				}
+				srcIsPlainArr := source.ClassName() == "Array"
 				for i := int64(0); i < sLen; i++ {
 					if ticks&4095 == 0 {
 						budget.checkDeadline(vm)
 					}
 					ticks++
 					p := intKey(i)
-					if !hasJSProperty(vm, reflectHas, source, p) {
-						continue
+					var el goja.Value
+					if srcIsPlainArr {
+						el = source.Get(p)
+						if el == nil {
+							continue
+						}
+					} else {
+						if !hasJSProperty(vm, reflectHas, source, p) {
+							continue
+						}
+						el = source.Get(p)
 					}
-					el := source.Get(p)
 					if depth > 0 && isArrayValue(isArrayFn, el) {
 						subObj := el.ToObject(vm)
 						subLen := toJSLength(subObj.Get("length"))
@@ -2721,6 +2762,7 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 			}
 
 			resObj, isDefaultArray := arraySpeciesCreateWithLen(vm, arrCtor, isArrayFn, o, 0)
+			oIsPlainArr := o.ClassName() == "Array"
 			var plainElems []any
 			var targetIndex int64
 			var ticks int64
@@ -2731,16 +2773,25 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 				}
 				ticks++
 				pk := intKey(k)
-				if !hasJSProperty(vm, reflectHas, o, pk) {
-					continue
+				var el goja.Value
+				if oIsPlainArr {
+					el = o.Get(pk)
+					if el == nil {
+						continue
+					}
+				} else {
+					if !hasJSProperty(vm, reflectHas, o, pk) {
+						continue
+					}
+					el = o.Get(pk)
 				}
-				el := o.Get(pk)
 				mapped, err := cb(thisArg, el, vm.ToValue(k), o)
 				if err != nil {
 					rethrowGojaErr(vm, err)
 				}
 				if isArrayValue(isArrayFn, mapped) {
 					subObj := mapped.ToObject(vm)
+					subIsPlainArr := subObj.ClassName() == "Array"
 					subLen := toJSLength(subObj.Get("length"))
 					if subLen > maxElems {
 						throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.flatMap", maxBytes)
@@ -2751,13 +2802,21 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 						}
 						ticks++
 						pj := intKey(j)
-						if !hasJSProperty(vm, reflectHas, subObj, pj) {
-							continue
+						var subEl goja.Value
+						if subIsPlainArr {
+							subEl = subObj.Get(pj)
+							if subEl == nil {
+								continue
+							}
+						} else {
+							if !hasJSProperty(vm, reflectHas, subObj, pj) {
+								continue
+							}
+							subEl = subObj.Get(pj)
 						}
 						if targetIndex >= maxElems {
 							throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.flatMap", maxBytes)
 						}
-						subEl := subObj.Get(pj)
 						if isDefaultArray {
 							plainElems = append(plainElems, subEl)
 						} else {
@@ -5708,6 +5767,8 @@ func wrapJSONStringify(vm *goja.Runtime, rangeErrorCtor goja.Value, maxBytes int
 			budget:          budget,
 			rangeErrorCtor:  rangeErrorCtor,
 			maxBytes:        maxBytes,
+			keysMax:         maxObjectEntriesForBudget(maxBytes, objectKeysCostPerEntry),
+			getTAMeta:       lazyTAMetaGetter(budget),
 			isArrayFn:       isArrayFn,
 			boolValueOfFn:   boolValueOfFn,
 			replacerFn:      replacerFn,
@@ -5735,6 +5796,8 @@ type jsonStringifier struct {
 	rangeErrorCtor  goja.Value
 	depth           int
 	maxBytes        int64
+	keysMax         int64
+	getTAMeta       func() *typedArrayRuntimeMeta
 	isArrayFn       goja.Callable
 	boolValueOfFn   goja.Callable
 	replacerFn      goja.Callable
@@ -5959,8 +6022,10 @@ func (s *jsonStringifier) serializeObject(obj *goja.Object, indent string) {
 	if s.hasPropertyList {
 		keys = s.propertyList
 	} else {
+		precheckIndexableObjectCount(s.vm, s.rangeErrorCtor, s.getTAMeta, s.budget, "JSON.stringify", obj, s.maxBytes, s.keysMax, false)
+		s.budget.checkDeadline(s.vm)
 		keys = obj.Keys()
-		if int64(len(keys)) > maxJSElems(s.maxBytes) {
+		if int64(len(keys)) > s.keysMax {
 			throwAllocRangeError(s.vm, s.rangeErrorCtor, "JSON.stringify", s.maxBytes)
 		}
 	}
@@ -7851,8 +7916,12 @@ func precheckIndexableObjectCount(
 	}
 
 	cur := obj
+	sawOwnKeysTrap := false
 	if budget != nil && len(budget.proxyTargets) > 0 {
 		for hops := 0; ; hops++ {
+			if hops&15 == 0 {
+				budget.checkDeadline(vm)
+			}
 			meta, tracked := budget.proxyTargets[cur]
 			if !tracked {
 				break
@@ -7860,10 +7929,10 @@ func precheckIndexableObjectCount(
 			if hops >= maxProxyUnwrapDepth {
 				throwAllocRangeError(vm, rangeErrorCtor, builtin, maxBytes)
 			}
-			if meta.handler != nil {
+			if !sawOwnKeysTrap && meta.handler != nil {
 				ownKeysTrap := meta.handler.Get("ownKeys")
 				if ownKeysTrap != nil && !goja.IsUndefined(ownKeysTrap) && !goja.IsNull(ownKeysTrap) {
-					return 0, false
+					sawOwnKeysTrap = true
 				}
 			}
 			if meta.target == nil {
@@ -7878,12 +7947,18 @@ func precheckIndexableObjectCount(
 			if n > remainingCount {
 				throwAllocRangeError(vm, rangeErrorCtor, builtin, maxBytes)
 			}
+			if sawOwnKeysTrap {
+				return 0, false
+			}
 			return n, true
 		}
 	} else if isTypedArrayExportType(cur.ExportType()) {
 		n := toJSLength(cur.Get("length"))
 		if n > remainingCount {
 			throwAllocRangeError(vm, rangeErrorCtor, builtin, maxBytes)
+		}
+		if sawOwnKeysTrap {
+			return 0, false
 		}
 		return n, true
 	}
@@ -7892,6 +7967,9 @@ func precheckIndexableObjectCount(
 		n := toJSLength(cur.Get("length"))
 		if n+extra > remainingCount {
 			throwAllocRangeError(vm, rangeErrorCtor, builtin, maxBytes)
+		}
+		if sawOwnKeysTrap {
+			return 0, false
 		}
 		return n + extra, true
 	}

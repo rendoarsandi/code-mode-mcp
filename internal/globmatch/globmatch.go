@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 // Kind identifies the specialized fast-path matcher selected by compileGlob.
@@ -24,6 +25,7 @@ const (
 	globKindSuffixSet              // any s in list: strings.HasSuffix(relPath, s)
 	globKindExactSet               // any s in list: relPath == s
 	globKindMulti                  // any m in sub: m.matchNormalized(relPath)
+	globKindSegments               // allocation-free segment matcher with *, **, ?
 	globKindRegex                  // re != nil && re.MatchString(relPath)
 )
 
@@ -258,10 +260,147 @@ func compileGlobRegex(pattern string) (*regexp.Regexp, error) {
 
 // CompiledGlob is a reusable glob matcher compiled once from a pattern.
 // It supports "**" recursive segments and "{a,b,c}" brace alternation.
+type globSeg struct {
+	pat        string
+	doubleStar bool
+	exact      bool
+}
+
+func compileGlobSegments(pattern string) ([]globSeg, bool) {
+	if strings.ContainsAny(pattern, "{}") {
+		return nil, false
+	}
+	raw := strings.Split(pattern, "/")
+	segs := make([]globSeg, len(raw))
+	for i, s := range raw {
+		if s == "**" {
+			segs[i] = globSeg{doubleStar: true}
+			continue
+		}
+		if strings.Contains(s, "**") {
+			return nil, false
+		}
+		segs[i] = globSeg{
+			pat:   s,
+			exact: !strings.ContainsAny(s, "*?"),
+		}
+	}
+	return segs, true
+}
+
+func matchGlobSegment(pat, s string) bool {
+	pi, si := 0, 0
+	starP, starS := -1, -1
+	for si < len(s) {
+		if pi < len(pat) && pat[pi] == '*' {
+			starP = pi
+			starS = si
+			pi++
+			continue
+		}
+		if pi < len(pat) && pat[pi] == '?' {
+			_, size := utf8.DecodeRuneInString(s[si:])
+			pi++
+			si += size
+			continue
+		}
+		if pi < len(pat) && pat[pi] == s[si] {
+			pi++
+			si++
+			continue
+		}
+		if starP >= 0 {
+			pi = starP + 1
+			starS++
+			si = starS
+			continue
+		}
+		return false
+	}
+	for pi < len(pat) && pat[pi] == '*' {
+		pi++
+	}
+	return pi == len(pat)
+}
+
+// matchGlobSegments matches slash-separated segments with zero heap allocations.
+// Non-trailing "**" matches 0+ segments (matching (?:.*/)?). Trailing "**"
+// matches 1+ segments (matching .*) because its preceding '/' is literal.
+func matchGlobSegments(segs []globSeg, relPath string) bool {
+	nPat := len(segs)
+	pi := 0
+	off := 0
+	hasSeg := true
+	starPi := -1
+	starOff := 0
+	starHasSeg := false
+	for hasSeg {
+		if pi < nPat && segs[pi].doubleStar {
+			if pi == nPat-1 {
+				return true
+			}
+			starPi = pi
+			starOff = off
+			starHasSeg = hasSeg
+			pi++
+			continue
+		}
+		slash := strings.IndexByte(relPath[off:], '/')
+		var cur string
+		var nextOff int
+		var nextHas bool
+		if slash < 0 {
+			cur = relPath[off:]
+			nextOff = len(relPath)
+			nextHas = false
+		} else {
+			cur = relPath[off : off+slash]
+			nextOff = off + slash + 1
+			nextHas = true
+		}
+		if pi < nPat {
+			sg := segs[pi]
+			var ok bool
+			if sg.exact {
+				ok = cur == sg.pat
+			} else {
+				ok = matchGlobSegment(sg.pat, cur)
+			}
+			if ok {
+				pi++
+				off = nextOff
+				hasSeg = nextHas
+				continue
+			}
+		}
+		if starPi >= 0 {
+			// Advance the most recent non-trailing ** by one segment.
+			sSlash := strings.IndexByte(relPath[starOff:], '/')
+			if sSlash < 0 {
+				starOff = len(relPath)
+				starHasSeg = false
+			} else {
+				starOff = starOff + sSlash + 1
+				starHasSeg = true
+			}
+			pi = starPi + 1
+			off = starOff
+			hasSeg = starHasSeg
+			continue
+		}
+		return false
+	}
+	for pi < nPat && pi < nPat-1 && segs[pi].doubleStar {
+		pi++
+	}
+	return pi == nPat
+}
+
 type CompiledGlob struct {
 	globMatcher
 	list         []string
 	sub          []globMatcher
+	segs         []globSeg
 	re           *regexp.Regexp
 	literal      string
 	staticPrefix string
@@ -435,6 +574,16 @@ func Compile(pattern string) CompiledGlob {
 		}
 	}
 
+	if segs, ok := compileGlobSegments(pattern); ok {
+		return CompiledGlob{
+			globMatcher:  globMatcher{kind: globKindSegments},
+			segs:         segs,
+			literal:      literal,
+			staticPrefix: staticPrefix,
+			maxDepth:     maxDepth,
+		}
+	}
+
 	compiled, err := compileGlobRegex(pattern)
 	if err != nil {
 		return CompiledGlob{}
@@ -466,6 +615,8 @@ func (g CompiledGlob) MatchNormalized(relPath string) bool {
 			}
 		}
 		return false
+	case globKindSegments:
+		return matchGlobSegments(g.segs, relPath)
 	case globKindRegex:
 		return g.re != nil && g.re.MatchString(relPath)
 	default:

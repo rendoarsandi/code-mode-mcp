@@ -1042,36 +1042,63 @@ func renderInlineResultWithSpans(v any, budget int) (string, []renderedMapFieldS
 	return s, spans
 }
 
+type classifiedSliceKind uint8
+
+const (
+	classifiedSliceNone classifiedSliceKind = iota
+	classifiedSliceMultiline
+	classifiedSliceSearch
+	classifiedSliceShell
+	classifiedSliceJob
+	classifiedSliceTabular
+	classifiedSliceString
+)
+
+type classifiedSlice struct {
+	kind    classifiedSliceKind
+	mlItems []multilineSliceItem
+	search  searchSlice
+	shell   []shellResultView
+	jobs    []JobSummary
+	tab     tabularSlice
+	str     stringSliceView
+}
+
 func renderInlineResultWithMeta(v any, budget int) (string, []renderedMapFieldSpan, *classifiedMultilineMap) {
+	s, spans, cm, _ := renderInlineResultWithSliceMeta(v, budget)
+	return s, spans, cm
+}
+
+func renderInlineResultWithSliceMeta(v any, budget int) (string, []renderedMapFieldSpan, *classifiedMultilineMap, *classifiedSlice) {
 	if s, ok := v.(string); ok {
-		return s, nil, nil
+		return s, nil, nil, nil
 	}
 	if m, ok := v.(map[string]any); ok {
 		if cm, ok := classifyMultilineMap(m); ok {
-			return renderClassifiedMultilineMapFull(cm), nil, cm
+			return renderClassifiedMultilineMapFull(cm), nil, cm, nil
 		}
 		s, spans := marshalCompactMapWithSpans(m, budget)
-		return s, spans, nil
+		return s, spans, nil, nil
 	}
 	if items, ok := extractMultilineSliceItems(v); ok {
-		return renderMultilineSliceFull(items), nil, nil
+		return renderMultilineSliceFull(items), nil, nil, &classifiedSlice{kind: classifiedSliceMultiline, mlItems: items}
 	}
 	if ss, ok := extractSearchSlice(v); ok {
-		return renderSearchSliceFull(ss), nil, nil
+		return renderSearchSliceFull(ss), nil, nil, &classifiedSlice{kind: classifiedSliceSearch, search: ss}
 	}
 	if shItems, ok := extractShellResultSlice(v); ok {
-		return renderShellResultSliceFull(shItems), nil, nil
+		return renderShellResultSliceFull(shItems), nil, nil, &classifiedSlice{kind: classifiedSliceShell, shell: shItems}
 	}
 	if jobItems, ok := extractJobSummarySlice(v); ok {
-		return renderJobSummarySliceFull(jobItems), nil, nil
+		return renderJobSummarySliceFull(jobItems), nil, nil, &classifiedSlice{kind: classifiedSliceJob, jobs: jobItems}
 	}
 	if ts, ok := extractTabularSlice(v); ok {
-		return renderTabularSliceFull(ts), nil, nil
+		return renderTabularSliceFull(ts), nil, nil, &classifiedSlice{kind: classifiedSliceTabular, tab: ts}
 	}
 	if sv, ok := extractStringSliceView(v); ok {
-		return renderStringSliceFull(sv), nil, nil
+		return renderStringSliceFull(sv), nil, nil, &classifiedSlice{kind: classifiedSliceString, str: sv}
 	}
-	return marshalCompactNoEscape(v), nil, nil
+	return marshalCompactNoEscape(v), nil, nil, nil
 }
 
 func compactPrettyJSONString(s string) (string, bool) {
@@ -1116,19 +1143,24 @@ func renderInlineResultForBudgetWithSpans(v any, budget int) (string, []rendered
 }
 
 func renderInlineResultForBudgetWithMeta(v any, budget int) (string, []renderedMapFieldSpan, *classifiedMultilineMap) {
+	s, spans, cm, _ := renderInlineResultForBudgetWithSliceMeta(v, budget)
+	return s, spans, cm
+}
+
+func renderInlineResultForBudgetWithSliceMeta(v any, budget int) (string, []renderedMapFieldSpan, *classifiedMultilineMap, *classifiedSlice) {
 	if renderInlineResultHook != nil {
 		renderInlineResultHook()
 	}
-	s, spans, cm := renderInlineResultWithMeta(v, budget)
+	s, spans, cm, cs := renderInlineResultWithSliceMeta(v, budget)
 	if len(s) <= budget {
-		return s, spans, cm
+		return s, spans, cm, cs
 	}
-	if cm == nil {
+	if cm == nil && cs == nil {
 		if compacted, ok := compactPrettyJSONString(s); ok {
-			return compacted, nil, nil
+			return compacted, nil, nil, nil
 		}
 	}
-	return s, spans, cm
+	return s, spans, cm, cs
 }
 
 func inlineResultAvailableBytes(res ExecResult, stdoutBlockLen, tailReserved, envelopeRemain int) int {
@@ -1160,10 +1192,11 @@ func cacheTruncatedInlineResultWithBudgetsAndDiffs(res *ExecResult, sessionID, r
 		inlineVal = deduplicateInlineEditDiffs(res.Result, covered)
 	}
 
-	rendered, spans, cm := renderInlineResultForBudgetWithMeta(inlineVal, valBudget)
+	rendered, spans, cm, cs := renderInlineResultForBudgetWithSliceMeta(inlineVal, valBudget)
 	res.renderedResult = rendered
 	res.renderedMapFields = spans
 	res.classifiedMap = cm
+	res.classifiedSlice = cs
 	res.hasRenderedResult = true
 	res.renderedDiffsShown = diffsShown
 	if len(rendered) <= valBudget {
@@ -1312,12 +1345,14 @@ func writeExecInlineResultBudgetedWithDiffs(b *strings.Builder, res ExecResult, 
 	var rendered string
 	var mapSpans []renderedMapFieldSpan
 	var classifiedMap *classifiedMultilineMap
+	var classifiedSl *classifiedSlice
 	if res.hasRenderedResult && res.renderedDiffsShown == diffsShown {
 		rendered = res.renderedResult
 		mapSpans = res.renderedMapFields
 		classifiedMap = res.classifiedMap
+		classifiedSl = res.classifiedSlice
 	} else {
-		rendered, mapSpans, classifiedMap = renderInlineResultForBudgetWithMeta(getInlineVal(), max(valBudget, 0))
+		rendered, mapSpans, classifiedMap, classifiedSl = renderInlineResultForBudgetWithSliceMeta(getInlineVal(), max(valBudget, 0))
 	}
 	if len(rendered) <= valBudget {
 		if b.Len() == 0 {
@@ -1362,18 +1397,23 @@ func writeExecInlineResultBudgetedWithDiffs(b *strings.Builder, res ExecResult, 
 		var shownItems int
 		var itemTruncated bool
 		var okCompact bool
-		if items, isML := extractMultilineSliceItems(iv); isML {
-			compacted, shownItems, okCompact = compactMultilineSliceForBudget(items, compactBudget)
-		} else if ss, isSearch := extractSearchSlice(iv); isSearch {
-			compacted, shownItems, itemTruncated, okCompact = compactSearchSliceForBudget(ss, compactBudget)
-		} else if shItems, isShell := extractShellResultSlice(iv); isShell {
-			compacted, shownItems, itemTruncated, okCompact = compactShellResultSliceForBudget(shItems, compactBudget)
-		} else if jobItems, isJobs := extractJobSummarySlice(iv); isJobs {
-			compacted, shownItems, itemTruncated, okCompact = compactJobSummarySliceForBudget(jobItems, compactBudget)
-		} else if ts, isTab := extractTabularSlice(iv); isTab {
-			compacted, shownItems, itemTruncated, okCompact = compactTabularSliceForBudget(ts, compactBudget)
-		} else if sv, isStrSlice := extractStringSliceView(iv); isStrSlice {
-			compacted, shownItems, itemTruncated, okCompact = compactStringSliceForBudget(sv, compactBudget)
+		if classifiedSl != nil {
+			switch classifiedSl.kind {
+			case classifiedSliceMultiline:
+				compacted, shownItems, okCompact = compactMultilineSliceForBudget(classifiedSl.mlItems, compactBudget)
+			case classifiedSliceSearch:
+				compacted, shownItems, itemTruncated, okCompact = compactSearchSliceForBudget(classifiedSl.search, compactBudget)
+			case classifiedSliceShell:
+				compacted, shownItems, itemTruncated, okCompact = compactShellResultSliceForBudget(classifiedSl.shell, compactBudget)
+			case classifiedSliceJob:
+				compacted, shownItems, itemTruncated, okCompact = compactJobSummarySliceForBudget(classifiedSl.jobs, compactBudget)
+			case classifiedSliceTabular:
+				compacted, shownItems, itemTruncated, okCompact = compactTabularSliceForBudget(classifiedSl.tab, compactBudget)
+			case classifiedSliceString:
+				compacted, shownItems, itemTruncated, okCompact = compactStringSliceForBudget(classifiedSl.str, compactBudget)
+			default:
+				compacted, shownItems, okCompact = compactTopLevelJSONSliceForBudget(rv, compactBudget)
+			}
 		} else {
 			compacted, shownItems, okCompact = compactTopLevelJSONSliceForBudget(rv, compactBudget)
 		}

@@ -3701,8 +3701,10 @@ func TestExecFormatMultilineMapNestedSlicesGuardrailsAndFallbacks(t *testing.T) 
 		{
 			name: "deeply_nested_map_out_of_scope",
 			val: map[string]any{
-				"group": map[string]any{
-					"hits": makeLargeHits("", 10),
+				"outer": map[string]any{
+					"group": map[string]any{
+						"hits": makeLargeHits("", 10),
+					},
 				},
 			},
 		},

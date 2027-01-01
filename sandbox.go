@@ -99,6 +99,7 @@ type ExecResult struct {
 	renderedResult     string
 	renderedMapFields  []renderedMapFieldSpan
 	classifiedMap      *classifiedMultilineMap
+	classifiedSlice    *classifiedSlice
 	hasRenderedResult  bool
 	renderedDiffsShown int
 }

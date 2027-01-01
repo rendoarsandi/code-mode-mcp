@@ -907,7 +907,11 @@ func (ops *bigIntRuntimeOps) installHelperAndGlobalGuards() {
 		ops.wrapDynamicFunctionCtor(genFnVal.ToObject(vm), "function*", false, "GeneratorFunction")
 	}
 
+	helperAlreadyInstalled := ops.budget != nil && ops.budget.helperObj != nil
 	helperObj := vm.NewObject()
+	if helperAlreadyInstalled {
+		helperObj = ops.budget.helperObj
+	}
 	aFallback := vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		return ops.evalBinary(biOpAdd, call.Argument(0), call.Argument(1), ops.checkedAdd)
 	})
@@ -953,17 +957,19 @@ func (ops *bigIntRuntimeOps) installHelperAndGlobalGuards() {
 		defineHardenedProp(helperObj, "l", lFallback)
 		defineHardenedProp(helperObj, "r", rFallback)
 	}
-	defineHardenedProp(helperObj, "k", vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		v := call.Argument(0)
-		if _, isSym := v.(*goja.Symbol); isSym {
-			return v
-		}
-		prim := jsToPrimitive(vm, v, "string")
-		if _, isSym := prim.(*goja.Symbol); isSym {
-			return prim
-		}
-		return prim.ToString()
-	}))
+	if !helperAlreadyInstalled {
+		defineHardenedProp(helperObj, "k", vm.ToValue(func(call goja.FunctionCall) goja.Value {
+			v := call.Argument(0)
+			if _, isSym := v.(*goja.Symbol); isSym {
+				return v
+			}
+			prim := jsToPrimitive(vm, v, "string")
+			if _, isSym := prim.(*goja.Symbol); isSym {
+				return prim
+			}
+			return prim.ToString()
+		}))
+	}
 	defineHardenedProp(helperObj, "o", vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		v := call.Argument(0)
 		if isJSNullish(v) {
@@ -1060,9 +1066,19 @@ func (ops *bigIntRuntimeOps) installHelperAndGlobalGuards() {
 		return res
 	}))
 
-	installObjectCopyHelpers(ops, helperObj)
-	defineHardenedProp(globalObj, ops.helperName, helperObj)
-	ops.hideHelperFromIntrospection()
+	if ops.budget == nil || !ops.budget.objectCopyDone {
+		installObjectCopyHelpers(ops, helperObj)
+		if ops.budget != nil {
+			ops.budget.objectCopyDone = true
+		}
+	}
+	if ops.budget != nil {
+		ops.budget.helperObj = helperObj
+	}
+	if !helperAlreadyInstalled {
+		defineHardenedProp(globalObj, ops.helperName, helperObj)
+		ops.hideHelperFromIntrospection()
+	}
 }
 
 func (ops *bigIntRuntimeOps) hideHelperFromIntrospection() {
@@ -1261,6 +1277,7 @@ type biRewriter struct {
 	helperName         string
 	maxBits            int64
 	isInsideDirectEval bool
+	rewriteBigInt      bool
 	evalShadowed       bool
 	strict             bool
 	scopeDepth         int
@@ -1287,6 +1304,10 @@ func hasUseStrictDirective(stmts []ast.Statement) bool {
 }
 
 func rewriteBigIntAST(src string, astProg *ast.Program, helperName string, maxBits int64, isInsideDirectEval bool) (string, error) {
+	return rewriteSandboxAST(src, astProg, helperName, maxBits, isInsideDirectEval, true)
+}
+
+func rewriteSandboxAST(src string, astProg *ast.Program, helperName string, maxBits int64, isInsideDirectEval, rewriteBigInt bool) (string, error) {
 	if astProg == nil || helperName == "" {
 		return src, nil
 	}
@@ -1295,6 +1316,7 @@ func rewriteBigIntAST(src string, astProg *ast.Program, helperName string, maxBi
 		helperName:         helperName,
 		maxBits:            maxBits,
 		isInsideDirectEval: isInsideDirectEval,
+		rewriteBigInt:      rewriteBigInt,
 		strict:             hasUseStrictDirective(astProg.Body),
 	}
 	for _, stmt := range astProg.Body {
@@ -2116,11 +2138,49 @@ func (r *biRewriter) walkAssignTarget(expr ast.Expression) (int, int) {
 	if expr == nil || r.err != nil {
 		return 0, 0
 	}
-	if id, ok := expr.(*ast.Identifier); ok {
-		r.checkName(id.Name.String())
-		return int(id.Idx0()) - 1, int(id.Idx1()) - 1
+	switch n := expr.(type) {
+	case *ast.Identifier:
+		r.checkName(n.Name.String())
+		return int(n.Idx0()) - 1, int(n.Idx1()) - 1
+	case *ast.ArrayPattern:
+		for _, el := range n.Elements {
+			r.walkAssignTarget(el)
+		}
+		r.walkAssignTarget(n.Rest)
+		return int(n.Idx0()) - 1, int(n.Idx1()) - 1
+	case *ast.ObjectPattern:
+		if n.Rest != nil {
+			r.err = fmt.Errorf("unsupported object rest pattern")
+			return int(n.Idx0()) - 1, int(n.Idx1()) - 1
+		}
+		for _, p := range n.Properties {
+			switch prop := p.(type) {
+			case *ast.PropertyKeyed:
+				if prop.Computed {
+					r.walkExpr(prop.Key)
+				}
+				r.walkAssignTarget(prop.Value)
+			case *ast.PropertyShort:
+				r.checkName(prop.Name.Name.String())
+				if prop.Initializer != nil {
+					r.walkExpr(prop.Initializer)
+				}
+			case *ast.SpreadElement:
+				r.err = fmt.Errorf("unsupported object rest pattern")
+				return int(n.Idx0()) - 1, int(n.Idx1()) - 1
+			}
+		}
+		return int(n.Idx0()) - 1, int(n.Idx1()) - 1
+	case *ast.AssignExpression:
+		r.walkAssignTarget(n.Left)
+		r.walkExpr(n.Right)
+		return int(n.Idx0()) - 1, int(n.Idx1()) - 1
+	case *ast.SpreadElement:
+		r.walkAssignTarget(n.Expression)
+		return int(n.Idx0()) - 1, int(n.Idx1()) - 1
+	default:
+		return r.walkExpr(expr)
 	}
-	return r.walkExpr(expr)
 }
 
 func (r *biRewriter) rewriteDirectEvalCall(n *ast.CallExpression) (int, int) {
@@ -2219,13 +2279,16 @@ func (r *biRewriter) walkExpr(expr ast.Expression) (int, int) {
 		return rawStart, rawEnd
 
 	case *ast.NumberLiteral:
-		if bi, ok := n.Value.(*big.Int); ok && int64(bi.BitLen()) > r.maxBits {
-			r.addEdit(rawStart, rawEnd, r.helperName+".x()")
+		if r.rewriteBigInt {
+			if bi, ok := n.Value.(*big.Int); ok && int64(bi.BitLen()) > r.maxBits {
+				r.addEdit(rawStart, rawEnd, r.helperName+".x()")
+			}
 		}
 		return rawStart, rawEnd
 
 	case *ast.BinaryExpression:
-		if method, opStr, ok := biBinaryHelper(n.Operator); ok {
+		if r.rewriteBigInt {
+			if method, opStr, ok := biBinaryHelper(n.Operator); ok {
 			lMark := len(r.edits)
 			lStart, lEnd := r.walkExpr(n.Left)
 			leftCode := r.render(lStart, lEnd, lMark)
@@ -2239,8 +2302,9 @@ func (r *biRewriter) walkExpr(expr ast.Expression) (int, int) {
 			pStart, pEnd, afterL, beforeR := r.expandBinarySpan(lStart, lEnd, rStart, rEnd, opStr)
 			fullLeft := r.src[pStart:lStart] + leftCode + r.src[lEnd:afterL]
 			fullRight := r.src[beforeR:rStart] + rightCode + r.src[rEnd:pEnd]
-			r.addEdit(pStart, pEnd, r.helperName+"."+method+"("+fullLeft+" , "+fullRight+")")
-			return pStart, pEnd
+				r.addEdit(pStart, pEnd, r.helperName+"."+method+"("+fullLeft+" , "+fullRight+")")
+				return pStart, pEnd
+			}
 		}
 		lStart, lEnd := r.walkExpr(n.Left)
 		rStart, rEnd := r.walkExpr(n.Right)
@@ -2251,7 +2315,7 @@ func (r *biRewriter) walkExpr(expr ast.Expression) (int, int) {
 		if n.Operator == token.ASSIGN && patternHasObjectRest(n.Left) {
 			return r.rewriteObjectRestAssign(n, rawStart, rawEnd)
 		}
-		if method, opStr, ok := biAssignHelper(n.Operator); ok {
+		if method, opStr, ok := biAssignHelper(n.Operator); ok && r.rewriteBigInt {
 			h := r.helperName
 			// Simple identifier target: x = h.op(x, rhs). Arg 0 reads old x before rhs runs.
 			if id, isID := n.Left.(*ast.Identifier); isID {
@@ -2353,8 +2417,10 @@ func (r *biRewriter) walkExpr(expr ast.Expression) (int, int) {
 		return pStart, pEnd
 
 	case *ast.CallExpression:
-		if id, isID := n.Callee.(*ast.Identifier); isID && id.Name.String() == "eval" && !r.evalShadowed {
-			return r.rewriteDirectEvalCall(n)
+		if r.rewriteBigInt {
+			if id, isID := n.Callee.(*ast.Identifier); isID && id.Name.String() == "eval" && !r.evalShadowed {
+				return r.rewriteDirectEvalCall(n)
+			}
 		}
 		cs, ce := r.walkExpr(n.Callee)
 		pStart := r.expandCloseLeft(cs, ce, int(n.LeftParenthesis)-1)
@@ -2522,6 +2588,9 @@ func (r *biRewriter) walkExpr(expr ast.Expression) (int, int) {
 		r.walkBindingPattern(n.Target)
 		r.walkExpr(n.Initializer)
 		return rawStart, rawEnd
+
+	case *ast.ArrayPattern, *ast.ObjectPattern:
+		return r.walkAssignTarget(n)
 
 	default:
 		return rawStart, rawEnd

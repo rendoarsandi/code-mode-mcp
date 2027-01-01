@@ -94,19 +94,29 @@ type toolCallParams struct {
 	Arguments json.RawMessage `json:"arguments"`
 }
 
-type rawExecArgs struct {
-	req ExecRequest
-	raw rawSlice
+type jsonDiscard struct{}
+
+func (*jsonDiscard) UnmarshalJSON([]byte) error { return nil }
+
+func unknownCodeToolArgError(readOnly bool, key string) error {
+	valid := validCodeExecArgsList
+	tool := "code_exec"
+	if readOnly {
+		valid = validCodeReadArgsList
+		tool = "code_read"
+	}
+	return fmt.Errorf("unknown argument %q for %s (valid: %s)", key, tool, valid)
 }
 
-func (a *rawExecArgs) UnmarshalJSON(data []byte) error {
-	a.raw = data
-	return json.Unmarshal(data, &a.req)
+type codeExecArgsWire struct {
+	ExecRequest
+	ReadOnly   jsonDiscard `json:"readOnly"`
+	RequireCwd jsonDiscard `json:"requireCwd"`
 }
 
 type typedToolCallParams struct {
-	Name      string      `json:"name"`
-	Arguments rawExecArgs `json:"arguments"`
+	Name      string            `json:"name"`
+	Arguments *codeExecArgsWire `json:"arguments"`
 }
 
 const (
@@ -146,18 +156,21 @@ func scanTopLevelJSONObjectKeys(data []byte, visit func(key string) error) error
 		i++
 		start = i
 		for i < n {
-			c := data[i]
-			if c == '"' {
-				end = i
-				i++
-				return start, end, escaped, true
+			rel := bytes.IndexByte(data[i:], '"')
+			if rel < 0 {
+				return 0, 0, false, false
 			}
-			if c == '\\' {
-				escaped = true
-				i += 2
-				continue
+			pos := i + rel
+			bs := 0
+			for pos-1-bs >= start && data[pos-1-bs] == '\\' {
+				bs++
 			}
-			i++
+			if bs&1 == 0 {
+				end = pos
+				i = pos + 1
+				return start, end, bytes.IndexByte(data[start:end], '\\') >= 0, true
+			}
+			i = pos + 1
 		}
 		return 0, 0, false, false
 	}
@@ -306,6 +319,132 @@ type typedWireRPCRequest struct {
 	Params  *typedToolCallParams `json:"params,omitempty"`
 }
 
+func findTopLevelJSONObjectField(data []byte, targetKey string) []byte {
+	var found []byte
+	i := 0
+	n := len(data)
+	skipWS := func() {
+		for i < n && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n') {
+			i++
+		}
+	}
+	skipString := func() (start, end int, ok bool) {
+		if i >= n || data[i] != '"' {
+			return 0, 0, false
+		}
+		i++
+		start = i
+		for i < n {
+			rel := bytes.IndexByte(data[i:], '"')
+			if rel < 0 {
+				return 0, 0, false
+			}
+			pos := i + rel
+			bs := 0
+			for pos-1-bs >= start && data[pos-1-bs] == '\\' {
+				bs++
+			}
+			if bs&1 == 0 {
+				end = pos
+				i = pos + 1
+				return start, end, true
+			}
+			i = pos + 1
+		}
+		return 0, 0, false
+	}
+	skipValue := func() bool {
+		skipWS()
+		if i >= n {
+			return false
+		}
+		switch data[i] {
+		case '"':
+			_, _, ok := skipString()
+			return ok
+		case '{', '[':
+			depth := 1
+			i++
+			for i < n && depth > 0 {
+				switch data[i] {
+				case '"':
+					_, _, ok := skipString()
+					if !ok {
+						return false
+					}
+				case '{', '[':
+					depth++
+					i++
+				case '}', ']':
+					depth--
+					i++
+				default:
+					i++
+				}
+			}
+			return depth == 0
+		default:
+			for i < n {
+				c := data[i]
+				if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+					break
+				}
+				i++
+			}
+			return true
+		}
+	}
+	skipWS()
+	if i >= n || data[i] != '{' {
+		return nil
+	}
+	i++
+	skipWS()
+	if i < n && data[i] == '}' {
+		return nil
+	}
+	for {
+		skipWS()
+		ks, ke, ok := skipString()
+		if !ok {
+			return found
+		}
+		var match bool
+		if bytes.IndexByte(data[ks:ke], '\\') < 0 {
+			match = string(data[ks:ke]) == targetKey
+		} else {
+			var decodedKey string
+			if json.Unmarshal(data[ks-1:ke+1], &decodedKey) == nil {
+				match = decodedKey == targetKey
+			}
+		}
+		skipWS()
+		if i >= n || data[i] != ':' {
+			return found
+		}
+		i++
+		skipWS()
+		vStart := i
+		if !skipValue() {
+			return found
+		}
+		if match {
+			found = data[vStart:i]
+		}
+		skipWS()
+		if i >= n || data[i] != ',' {
+			return found
+		}
+		i++
+	}
+}
+
+func validateCodeToolArgsInEnvelope(line []byte, execReq ExecRequest, readOnly bool) error {
+	params := findTopLevelJSONObjectField(line, "params")
+	args := findTopLevelJSONObjectField(params, "arguments")
+	return validateCodeToolArgs(args, execReq, readOnly)
+}
+
 func decodeRPCJob(line []byte) (rpcJob, bool, error) {
 	var wire typedWireRPCRequest
 	if err := json.Unmarshal(line, &wire); err != nil {
@@ -330,11 +469,15 @@ func decodeRPCJob(line []byte) (rpcJob, bool, error) {
 		job.hasToolParams = true
 		if wire.Params.Name == "code_read" || wire.Params.Name == "code_exec" {
 			readOnly := wire.Params.Name == "code_read"
-			if err := validateCodeToolArgs(wire.Params.Arguments.raw, wire.Params.Arguments.req, readOnly); err != nil {
+			var req ExecRequest
+			if wire.Params.Arguments != nil {
+				req = wire.Params.Arguments.ExecRequest
+			}
+			if err := validateCodeToolArgsInEnvelope(line, req, readOnly); err != nil {
 				job.toolParamsErr = err
 				return job, false, nil
 			}
-			job.execReq = wire.Params.Arguments.req
+			job.execReq = req
 			job.hasExecReq = true
 			return job, true, nil
 		}

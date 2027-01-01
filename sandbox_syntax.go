@@ -148,10 +148,14 @@ func parseAndCompileScriptWithBudget(src string, budget *vmRegExpBudget) (*goja.
 		return nil, nil, 0, err
 	}
 	hardening, explicitBigInt := scanASTHardeningDetail(astProg)
-	if hardening&hardeningBigInt != 0 || explicitBigInt || (budget != nil && budget.bigIntTainted) {
-		hardening |= hardeningBigInt
+	needBigInt := hardening&hardeningBigInt != 0 || explicitBigInt || (budget != nil && budget.bigIntTainted)
+	needObjCopy := hardening&hardeningObjectCopy != 0
+	if needBigInt || needObjCopy {
+		if needBigInt {
+			hardening |= hardeningBigInt
+		}
 		helperName := budget.ensureBigIntHelperName()
-		rewritten, rwErr := rewriteBigIntAST(src, astProg, helperName, maxBigIntBits(budget.allocLimit()), false)
+		rewritten, rwErr := rewriteSandboxAST(src, astProg, helperName, maxBigIntBits(budget.allocLimit()), false, needBigInt)
 		if rwErr != nil {
 			return nil, nil, 0, rwErr
 		}

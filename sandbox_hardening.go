@@ -21,8 +21,9 @@ const (
 	hardeningReflect                                  // Eagerly capture Reflect.has and RangeError before script runs
 	hardeningCollections                              // Set, Map, WeakSet, WeakMap, Promise combinators, Object.fromEntries
 	hardeningBigInt                                   // BigInt builtin caps, AST op guards, eval/Function rewriting
+	hardeningObjectCopy                               // ES2018 object spread/rest copy caps without BigInt arithmetic rewriting
 
-	hardeningAll = hardeningJSON | hardeningTypedArray | hardeningRegExp | hardeningReflect | hardeningCollections | hardeningBigInt
+	hardeningAll = hardeningJSON | hardeningTypedArray | hardeningRegExp | hardeningReflect | hardeningCollections | hardeningBigInt | hardeningObjectCopy
 )
 
 // ensureHardening idempotently installs the requested optional hardening groups
@@ -69,6 +70,10 @@ func ensureHardening(vm *goja.Runtime, budget *vmRegExpBudget, flags vmHardening
 	if flags&hardeningBigInt != 0 && !budget.bigIntDone {
 		installBigIntAllocLimits(vm, maxBytes, budget)
 		budget.bigIntDone = true
+		budget.objectCopyDone = true
+	} else if flags&hardeningObjectCopy != 0 && !budget.objectCopyDone {
+		installObjectCopyAllocLimits(vm, maxBytes, budget)
+		budget.objectCopyDone = true
 	}
 }
 
@@ -77,15 +82,14 @@ func ensureHardening(vm *goja.Runtime, budget *vmRegExpBudget, flags vmHardening
 // closed by returning hardeningAll.
 func classifyHardeningName(name string) vmHardeningFlags {
 	switch name {
-	// Fail-closed dynamic evaluation, reflection, proxy, and property-introspection patterns.
+	// Fail-closed dynamic evaluation, reflection, proxy, and Object.prototype introspection patterns.
+	// Static-only Object.* method names (entries, values, create, freeze, seal, etc.) are intentionally
+	// omitted here because reaching them requires Object, globalThis, Reflect, Proxy, constructor, or
+	// dynamic bracket access — all of which already escalate to hardeningAll.
 	case "eval", "Function", "AsyncFunction", "GeneratorFunction", "AsyncGeneratorFunction",
 		"Reflect", "Proxy", "Object", "globalThis",
-		"defineProperty", "defineProperties", "freeze", "seal", "isFrozen", "isSealed", "create", "preventExtensions",
-		"setPrototypeOf", "__defineGetter__", "__defineSetter__",
-		"getOwnPropertyDescriptor", "getOwnPropertyDescriptors",
-		"getOwnPropertyNames", "getOwnPropertySymbols",
-		"values", "entries",
-		"getPrototypeOf", "constructor", "__proto__":
+		"__defineGetter__", "__defineSetter__",
+		"constructor", "__proto__":
 		return hardeningAll
 	// Error constructor capture if script references RangeError directly.
 	case "RangeError":
@@ -520,7 +524,7 @@ func (s *astHardeningScanner) scanExpr(expr ast.Expression) {
 				return
 			}
 			if _, isSpread := prop.(*ast.SpreadElement); isSpread {
-				s.add(hardeningBigInt)
+				s.add(hardeningObjectCopy)
 			}
 			s.scanProperty(prop, false)
 		}
@@ -530,12 +534,12 @@ func (s *astHardeningScanner) scanExpr(expr ast.Expression) {
 				return
 			}
 			if _, isSpread := prop.(*ast.SpreadElement); isSpread {
-				s.add(hardeningBigInt)
+				s.add(hardeningObjectCopy)
 			}
 			s.scanProperty(prop, true)
 		}
 		if n.Rest != nil {
-			s.add(hardeningBigInt)
+			s.add(hardeningObjectCopy)
 		}
 		s.scanExpr(n.Rest)
 	case *ast.PropertyKeyed:

@@ -101,18 +101,28 @@ func optJSOptsAlias[T any](o jsOpts, parse func(key string, v goja.Value) T, key
 	return val, found
 }
 
+const maxReportedUnknownOpts = 16
+
 func (o jsOpts) rejectUnknown(vm *goja.Runtime, sig string, allowed ...string) {
 	if o.obj == nil {
 		return
+	}
+	if !isPlainObjectHandle(o.obj) {
+		panic(vm.NewTypeError(sig + ": opts must be a plain object"))
 	}
 	keys := o.obj.Keys()
 	if len(keys) == 0 {
 		return
 	}
 	var unknown []string
+	extraUnknown := 0
 	for _, k := range keys {
 		if !slices.Contains(allowed, k) {
-			unknown = append(unknown, k)
+			if len(unknown) < maxReportedUnknownOpts {
+				unknown = append(unknown, k)
+			} else {
+				extraUnknown++
+			}
 		}
 	}
 	if len(unknown) == 0 {
@@ -124,10 +134,14 @@ func (o jsOpts) rejectUnknown(vm *goja.Runtime, sig string, allowed ...string) {
 		quoted[i] = strconv.Quote(k)
 	}
 	noun := "option"
-	if len(unknown) > 1 {
+	if len(unknown)+extraUnknown > 1 {
 		noun = "options"
 	}
-	panic(vm.NewTypeError(fmt.Sprintf("%s: unknown %s %s (valid: %s)", sig, noun, strings.Join(quoted, ", "), strings.Join(allowed, ", "))))
+	unknownText := strings.Join(quoted, ", ")
+	if extraUnknown > 0 {
+		unknownText = fmt.Sprintf("%s (+%d more)", unknownText, extraUnknown)
+	}
+	panic(vm.NewTypeError(fmt.Sprintf("%s: unknown %s %s (valid: %s)", sig, noun, unknownText, strings.Join(allowed, ", "))))
 }
 
 func isJSNullish(v goja.Value) bool {
@@ -507,12 +521,22 @@ func isJSArray(v goja.Value) (*goja.Object, bool) {
 	return obj, true
 }
 
+func isPlainObjectHandle(obj *goja.Object) bool {
+	if obj == nil || obj.ClassName() != "Object" {
+		return false
+	}
+	if isProxyObject(obj) || isTypedArrayExportType(obj.ExportType()) || obj.ExportType() == gojaArrayBufferType {
+		return false
+	}
+	return true
+}
+
 func isJSPlainObject(v goja.Value) (*goja.Object, bool) {
 	if isJSNullish(v) {
 		return nil, false
 	}
 	obj, ok := v.(*goja.Object)
-	if !ok || obj.ClassName() != "Object" {
+	if !ok || !isPlainObjectHandle(obj) {
 		return nil, false
 	}
 	return obj, true

@@ -466,14 +466,14 @@ func TestCompiledGlobFastPathVsRegexParity(t *testing.T) {
 		{"src/{a}", true},
 
 		// Fallback to regex: ?, nested/unbalanced braces, over-cap braces, multi-star
-		{"file?.txt", false},
+		{"file?.txt", true},
 		{"src/{a,{b,c}}/*.ts", false},
 		{"src/{foo,bar", false},
 		{"src/a}b.txt", false},
 		{"{a,b}/{c,d}/{e,f}/{g,h}/{i,j}", false},
-		{"a/*/b/*.go", false},
-		{"*foo*", false},
-		{"**/**", false},
+		{"a/*/b/*.go", true},
+		{"*foo*", true},
+		{"**/**", true},
 		{"***", false},
 		{"*{,a}*", false},
 	}
