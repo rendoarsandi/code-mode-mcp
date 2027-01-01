@@ -861,11 +861,10 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 	}
 	arrObj := requireJSArray(vm, args[0], sig)
 	n := jsArrayLength(vm, arrObj, maxJSArrayLen, sig)
+	baseOpts := parseSearchCallOpts(vm, sb.ctx, args, sig, 200, grepManyOptSpec)
 	if n == 0 {
 		return toJSArrayWithProps(vm, []grepManyResult{}, map[string]any{"totalHits": 0, "truncated": false})
 	}
-
-	baseOpts := parseSearchCallOpts(vm, sb.ctx, args, sig, 200, grepManyOptSpec)
 	baseGlob := sb.expandSearchDirGlob(baseOpts.globPat)
 
 	specs := make([]grepManySpec, 0, n)

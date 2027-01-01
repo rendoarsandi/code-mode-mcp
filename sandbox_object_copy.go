@@ -600,8 +600,7 @@ func (r *biRewriter) renderPatternNoRest(target ast.Expression) string {
 	return code
 }
 
-func (r *biRewriter) walkBindingsWithObjectRest(bindings []*ast.Binding, kind string) {
-	_ = kind
+func (r *biRewriter) walkBindingsWithObjectRest(bindings []*ast.Binding) {
 	for _, b := range bindings {
 		if b == nil || r.err != nil {
 			continue

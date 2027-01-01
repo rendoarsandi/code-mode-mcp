@@ -186,7 +186,7 @@ func parseFSEditSpecs(vm *goja.Runtime, sb *sandbox, rel string, call goja.Funct
 				}
 				return parseFSMultiEditSpecs(vm, sb, obj, topOpts, baseOpts, fnName), true
 			}
-			if obj.ClassName() == "Object" {
+			if isPlainObjectHandle(obj) {
 				var topOpts goja.Value
 				if len(call.Arguments) >= 3 {
 					topOpts = call.Arguments[2]

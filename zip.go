@@ -261,7 +261,7 @@ func zipGrep(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		panic(vm.NewTypeError(sig + " requires archive path and regex/string pattern"))
 	}
 	// Shift arguments by 1 so parseSearchRegexAndOptsDeferred parses pattern, globOrOpts, and optsOrMaxHits cleanly.
-	rawPattern, isRegExp, re, regexErr, opts := parseSearchRegexAndOptsDeferred(vm, sb.ctx, call.Arguments[1:], sig, "pattern", 200, zipGrepOptSpec)
+	rawPattern, isRegExp, re, regexErr, opts := parseSearchRegexAndOptsDeferredWithLabels(vm, sb.ctx, call.Arguments[1:], sig, "pattern", "third argument", "fourth argument", 200, zipGrepOptSpec)
 	if regexErr != nil && (isRegExp || !opts.hasGlobArg) {
 		panic(vm.NewGoError(regexErr))
 	}

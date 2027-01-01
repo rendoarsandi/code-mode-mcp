@@ -277,3 +277,32 @@ JSON.stringify({ totalHits: res.totalHits, truncated: res.truncated, items: res 
 		t.Fatalf("expected errReadQuotaExceeded when scanning all 80 MiB without stopping, got: %v", err)
 	}
 }
+
+func TestGrepManyEmptyArrayValidatesOptions(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name string
+		code string
+		want string
+	}{
+		{"unknown opt", `fs.grepMany([], { bogus: 1 })`, `"bogus"`},
+		{"non-object opt", `fs.grepMany([], true)`, "second argument must be a glob string, options object, or positive integer"},
+		{"swapped unknown opt", `fs.grepMany("*.go", [], { bogus: 1 })`, `"bogus"`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := runCodeExec(ExecRequest{Cwd: dir, ReadOnly: true, Code: tc.code})
+			if r.Error == "" || !strings.Contains(r.Error, "TypeError") || !strings.Contains(r.Error, tc.want) {
+				t.Fatalf("%s: expected TypeError containing %q, got %q", tc.name, tc.want, r.Error)
+			}
+		})
+	}
+	rValid := runCodeExec(ExecRequest{
+		Cwd:      dir,
+		ReadOnly: true,
+		Code:     `({ a: fs.grepMany([]), b: fs.grepMany([], { ignoreCase: true }), c: fs.grepMany([], null) })`,
+	})
+	if rValid.Error != "" {
+		t.Fatalf("valid empty grepMany failed: %s", rValid.Error)
+	}
+}

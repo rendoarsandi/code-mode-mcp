@@ -873,36 +873,6 @@ func indexExactAnchored(data, needle []byte, anchor int) int {
 	return -1
 }
 
-// indexPrefilter returns the earliest match offset and matched literal length
-// across m.prefilter in buf, or (-1, 0) if no literal matches.
-func (m grepMatcher) indexPrefilter(buf []byte) (int, int) {
-	best := -1
-	bestLen := 0
-	for _, lit := range m.prefilter {
-		searchBuf := buf
-		if best >= 0 {
-			end := best + len(lit.needle) - 1
-			if end < len(searchBuf) {
-				searchBuf = searchBuf[:end]
-			}
-		}
-		var idx int
-		if lit.foldCase {
-			idx = indexFoldASCIIAnchored(searchBuf, lit.needle, lit.anchor, lit.secondaryAnchor)
-		} else {
-			idx = indexExactAnchored(searchBuf, lit.needle, lit.anchor)
-		}
-		if idx >= 0 && (best < 0 || idx < best) {
-			best = idx
-			bestLen = len(lit.needle)
-			if best == 0 {
-				return 0, bestLen
-			}
-		}
-	}
-	return best, bestLen
-}
-
 // scanLines invokes fn(lineNum, lineBytes) for each matching 1-based line in
 // data. Returning false from fn stops scanning immediately.
 //

@@ -2,8 +2,6 @@ package main
 
 import "code-mode-mcp/internal/globmatch"
 
-const maxGlobBraceExpansion = globmatch.MaxBraceExpansion
-
 type compiledGlob = globmatch.CompiledGlob
 type compiledGlobSet = globmatch.CompiledGlobSet
 

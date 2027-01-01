@@ -558,12 +558,6 @@ done:
 	text, outLines := formatExtractedLineRange(raw, firstLine, lineCount, format, truncated, maxBytes)
 	return text, outLines, raw, truncated, false, nil
 }
-
-func (s *sandbox) readFileLineRangeCapped(abs string, startLine, endLine int, hasEnd bool, format lineRangeFormat, maxBytes int64) (string, int, int64, bool, bool, error) {
-	text, lineCount, _, size, truncated, isBinary, err := s.readFileLineRangeCappedInto(abs, startLine, endLine, hasEnd, format, maxBytes, nil)
-	return text, lineCount, size, truncated, isBinary, err
-}
-
 func (s *sandbox) readFileLineRangeCappedInto(abs string, startLine, endLine int, hasEnd bool, format lineRangeFormat, maxBytes int64, dst []byte) (string, int, []byte, int64, bool, bool, error) {
 	if data, ok := s.staged[abs]; ok {
 		text, lineCount, truncated, isBinary, err := extractLineRangeFromBytesCapped(data, s.ctx, startLine, endLine, hasEnd, format, maxBytes)

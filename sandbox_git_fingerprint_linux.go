@@ -100,6 +100,29 @@ type verifyFastChunk struct {
 	end   int
 }
 
+func verifyDirGroupFast(group *gitFingerprintDirGroup, now time.Time, guardWindow time.Duration, st *syscall.Stat_t) bool {
+	fd, errno := openDirNoFollowNul(group.dirPathNul)
+	if errno != 0 {
+		return group.allAbsent && errno == syscall.ENOENT
+	}
+	if group.hasParentDevIno {
+		if err := fstatWithEINTR(fd, st); err != nil || uint64(st.Dev) != group.parentDev || uint64(st.Ino) != group.parentIno {
+			_ = syscall.Close(fd)
+			return false
+		}
+	}
+	for j := range group.children {
+		child := &group.children[j]
+		cerrno := fstatatNoFollowNul(fd, child.nameNul, st)
+		if !verifyStatEntry(&child.entry, st, cerrno, now, guardWindow) {
+			_ = syscall.Close(fd)
+			return false
+		}
+	}
+	_ = syscall.Close(fd)
+	return true
+}
+
 func (fp *gitValidationFingerprint) verifyFast(now time.Time, guardWindow time.Duration) bool {
 	var st syscall.Stat_t
 
@@ -118,44 +141,31 @@ func (fp *gitValidationFingerprint) verifyFast(now time.Time, guardWindow time.D
 	maxProcs := runtime.GOMAXPROCS(0)
 	if totalChildren < verifyFastParallelMinChildren || maxProcs <= 1 {
 		for i := range fp.dirGroups {
-			group := &fp.dirGroups[i]
-			fd, errno := openDirNoFollowNul(group.dirPathNul)
-			if errno != 0 {
-				if group.allAbsent && errno == syscall.ENOENT {
-					continue
-				}
+			if !verifyDirGroupFast(&fp.dirGroups[i], now, guardWindow, &st) {
 				return false
 			}
-
-			if group.hasParentDevIno {
-				if err := fstatWithEINTR(fd, &st); err != nil || uint64(st.Dev) != group.parentDev || uint64(st.Ino) != group.parentIno {
-					_ = syscall.Close(fd)
-					return false
-				}
-			}
-
-			for j := range group.children {
-				child := &group.children[j]
-				cerrno := fstatatNoFollowNul(fd, child.nameNul, &st)
-				if !verifyStatEntry(&child.entry, &st, cerrno, now, guardWindow) {
-					_ = syscall.Close(fd)
-					return false
-				}
-			}
-			_ = syscall.Close(fd)
 		}
 		return true
 	}
 
-	openFds := make([]int, 0, len(fp.dirGroups))
+	// Open FDs up front only for large directory groups (> verifyFastChunkSize),
+	// capped at <= 15 under maxGlobalGitValidationFingerprintPaths=4096.
+	// Small groups are opened and closed lazily per worker so default Linux
+	// ulimit -n (1024) is never exhausted on repos with >1000 small directories.
+	var openFds []int
 	defer func() {
 		for _, fd := range openFds {
 			_ = syscall.Close(fd)
 		}
 	}()
-	chunks := make([]verifyFastChunk, 0, (totalChildren/verifyFastChunkSize)+len(fp.dirGroups))
+	var chunks []verifyFastChunk
+	smallGroups := 0
 	for i := range fp.dirGroups {
 		group := &fp.dirGroups[i]
+		if len(group.children) <= verifyFastChunkSize {
+			smallGroups++
+			continue
+		}
 		fd, errno := openDirNoFollowNul(group.dirPathNul)
 		if errno != 0 {
 			if group.allAbsent && errno == syscall.ENOENT {
@@ -174,12 +184,14 @@ func (fp *gitValidationFingerprint) verifyFast(now time.Time, guardWindow time.D
 			chunks = append(chunks, verifyFastChunk{fd: fd, group: group, start: s, end: e})
 		}
 	}
-	if len(chunks) == 0 {
+	totalWork := len(chunks) + smallGroups
+	if totalWork == 0 {
 		return true
 	}
 
-	workers := min(maxProcs, verifyFastMaxWorkers, len(chunks))
+	workers := min(maxProcs, verifyFastMaxWorkers, totalWork)
 	var nextChunk atomic.Int64
+	var nextGroup atomic.Int64
 	var failed atomic.Bool
 	var wg sync.WaitGroup
 	wg.Add(workers)
@@ -190,7 +202,7 @@ func (fp *gitValidationFingerprint) verifyFast(now time.Time, guardWindow time.D
 			for !failed.Load() {
 				idx := int(nextChunk.Add(1) - 1)
 				if idx >= len(chunks) {
-					return
+					break
 				}
 				c := chunks[idx]
 				children := c.group.children[c.start:c.end]
@@ -201,6 +213,23 @@ func (fp *gitValidationFingerprint) verifyFast(now time.Time, guardWindow time.D
 						failed.Store(true)
 						return
 					}
+				}
+			}
+			if smallGroups == 0 {
+				return
+			}
+			for !failed.Load() {
+				gi := int(nextGroup.Add(1) - 1)
+				if gi >= len(fp.dirGroups) {
+					return
+				}
+				group := &fp.dirGroups[gi]
+				if len(group.children) > verifyFastChunkSize {
+					continue
+				}
+				if !verifyDirGroupFast(group, now, guardWindow, &wst) {
+					failed.Store(true)
+					return
 				}
 			}
 		}()

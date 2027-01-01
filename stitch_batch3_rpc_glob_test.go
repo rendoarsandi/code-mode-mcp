@@ -96,3 +96,34 @@ func TestStitchBatch3RPCAndGlob(t *testing.T) {
 		}
 	})
 }
+
+func TestRPCEnvelopeCaseFoldedAndDuplicateKeyValidation(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+		wantKey string
+	}{
+		{"uppercase PARAMS", `{"jsonrpc":"2.0","id":1,"method":"tools/call","PARAMS":{"name":"code_read","arguments":{"code":"1","bogus":1}}}`, `"bogus"`},
+		{"uppercase ARGUMENTS", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"code_read","ARGUMENTS":{"code":"1","bogus":1}}}`, `"bogus"`},
+		{"escaped Params", `{"jsonrpc":"2.0","id":3,"method":"tools/call","\u0050arams":{"name":"code_read","arguments":{"code":"1","bogus":1}}}`, `"bogus"`},
+		{"duplicate arguments hiding bogus", `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"code_read","arguments":{"code":"1","bogus":1},"arguments":{}}}`, `"bogus"`},
+		{"duplicate arguments hiding write-only files on code_read", `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"code_read","arguments":{"code":"1","files":[]},"arguments":{}}}`, `"files"`},
+		{"duplicate params hiding bogus", `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"code_read","arguments":{"bogus":1}},"params":{"name":"code_read","arguments":{"code":"1"}}}`, `"bogus"`},
+		{"code_exec duplicate arguments hiding bogus", `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"code_exec","arguments":{"code":"1","bogus":1},"arguments":{}}}`, `"bogus"`},
+		{"long-s case-fold param\u017f", `{"jsonrpc":"2.0","id":8,"method":"tools/call","param` + "\u017f" + `":{"name":"code_read","arguments":{"code":"1","bogus":1}}}`, `"bogus"`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			job, dispatch, err := decodeRPCJob([]byte(tc.payload))
+			if err != nil {
+				t.Fatalf("unexpected syntax error: %v", err)
+			}
+			if dispatch {
+				t.Fatalf("expected dispatch=false for invalid payload")
+			}
+			if job.toolParamsErr == nil || !strings.Contains(job.toolParamsErr.Error(), "unknown argument "+tc.wantKey) {
+				t.Fatalf("expected unknown argument %s error, got %v", tc.wantKey, job.toolParamsErr)
+			}
+		})
+	}
+}

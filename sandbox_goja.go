@@ -345,6 +345,15 @@ func requireJSStringVal(vm *goja.Runtime, v goja.Value, fnSig, param string) str
 	if !isObj {
 		return v.String()
 	}
+	if isProxyObject(obj) {
+		panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a string, not a Proxy", fnSig, param)))
+	}
+	if isTypedArrayExportType(obj.ExportType()) {
+		panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a string, not a TypedArray", fnSig, param)))
+	}
+	if obj.ExportType() == gojaArrayBufferType {
+		panic(vm.NewTypeError(fmt.Sprintf("%s: %s must be a string, not an ArrayBuffer", fnSig, param)))
+	}
 	switch obj.ClassName() {
 	case "Array":
 		switch param {
@@ -525,7 +534,11 @@ func isPlainObjectHandle(obj *goja.Object) bool {
 	if obj == nil || obj.ClassName() != "Object" {
 		return false
 	}
-	if isProxyObject(obj) || isTypedArrayExportType(obj.ExportType()) || obj.ExportType() == gojaArrayBufferType {
+	// Check ExportType before Prototype so Proxies never fire getPrototypeOf traps.
+	if obj.ExportType() != gojaPlainObjectMapType {
+		return false
+	}
+	if proto := obj.Prototype(); proto != nil && proto.Prototype() != nil {
 		return false
 	}
 	return true

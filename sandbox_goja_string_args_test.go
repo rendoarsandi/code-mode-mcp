@@ -679,3 +679,33 @@ func TestRejectUnsafeCoercionsFSReadZipAndNetBindings(t *testing.T) {
 		})
 	}
 }
+
+func TestParseFSEditSpecsNonPlainObjectTargetErrors(t *testing.T) {
+	ws := t.TempDir()
+	mustWriteFile(t, filepath.Join(ws, "a.go"), "package a\nfunc Hello() {}\n")
+
+	cases := []struct {
+		name string
+		code string
+		want string
+	}{
+		{"fs.edit Uint8Array target 3-arg", `fs.edit("a.go", new Uint8Array(4), "x")`, "target must be a string, not a TypedArray"},
+		{"fs.edit ArrayBuffer target 3-arg", `fs.edit("a.go", new ArrayBuffer(8), "x")`, "target must be a string, not an ArrayBuffer"},
+		{"fs.edit Proxy target 3-arg", `fs.edit("a.go", new Proxy({}, {}), "x")`, "target must be a string, not a Proxy"},
+		{"fs.edit DataView target 3-arg", `fs.edit("a.go", new DataView(new ArrayBuffer(8)), "x")`, "target must be a string, not an object"},
+		{"fs.edit Map target 3-arg", `fs.edit("a.go", new Map(), "x")`, "target must be a string, not an object"},
+		{"fs.edit Proxy target 2-arg", `fs.edit("a.go", new Proxy({}, {}))`, "expected fs.edit("},
+		{"fs.replaceAll Uint8Array target 3-arg", `fs.replaceAll(["a.go"], new Uint8Array(4), "x")`, "target must be a string, not a TypedArray"},
+		{"fs.replaceAll Proxy target 3-arg", `fs.replaceAll(["a.go"], new Proxy({}, {}), "x")`, "target must be a string, not a Proxy"},
+		{"fs.replaceAll DataView target 3-arg", `fs.replaceAll(["a.go"], new DataView(new ArrayBuffer(8)), "x")`, "target must be a string, not an object"},
+		{"fs.replaceAll Map target 3-arg", `fs.replaceAll(["a.go"], new Map(), "x")`, "target must be a string, not an object"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := execNoShell(ws, tc.code)
+			if res.Error == "" || !strings.Contains(res.Error, "TypeError") || !strings.Contains(res.Error, tc.want) || strings.Contains(res.Error, "opts must be a plain object") {
+				t.Fatalf("%s: expected TypeError containing %q (not blaming opts), got %q", tc.name, tc.want, res.Error)
+			}
+		})
+	}
+}

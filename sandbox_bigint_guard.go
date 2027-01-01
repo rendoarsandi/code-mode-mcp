@@ -1914,18 +1914,6 @@ func (r *biRewriter) walkBindingPattern(target ast.Expression) {
 	}
 }
 
-func (r *biRewriter) walkBindings(bindings []*ast.Binding) {
-	for _, b := range bindings {
-		if b == nil || r.err != nil {
-			continue
-		}
-		r.walkBindingPattern(b.Target)
-		if b.Initializer != nil {
-			r.walkExpr(b.Initializer)
-		}
-	}
-}
-
 func (r *biRewriter) walkFunc(fn *ast.FunctionLiteral) {
 	if fn == nil || r.err != nil {
 		return
@@ -2025,9 +2013,9 @@ func (r *biRewriter) walkStmt(stmt ast.Statement) {
 	case *ast.ExpressionStatement:
 		r.walkExpr(n.Expression)
 	case *ast.VariableStatement:
-		r.walkBindingsWithObjectRest(n.List, "var")
+		r.walkBindingsWithObjectRest(n.List)
 	case *ast.LexicalDeclaration:
-		r.walkBindingsWithObjectRest(n.List, n.Token.String())
+		r.walkBindingsWithObjectRest(n.List)
 	case *ast.FunctionDeclaration:
 		r.walkFunc(n.Function)
 	case *ast.ClassDeclaration:
@@ -2046,9 +2034,9 @@ func (r *biRewriter) walkStmt(stmt ast.Statement) {
 		case *ast.ForLoopInitializerExpression:
 			r.walkExpr(init.Expression)
 		case *ast.ForLoopInitializerLexicalDecl:
-			r.walkBindingsWithObjectRest(init.LexicalDeclaration.List, init.LexicalDeclaration.Token.String())
+			r.walkBindingsWithObjectRest(init.LexicalDeclaration.List)
 		case *ast.ForLoopInitializerVarDeclList:
-			r.walkBindingsWithObjectRest(init.List, "var")
+			r.walkBindingsWithObjectRest(init.List)
 		}
 		r.walkExpr(n.Test)
 		r.walkExpr(n.Update)

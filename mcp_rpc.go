@@ -261,13 +261,7 @@ func validateCodeToolArgs(raw []byte, execReq ExecRequest, readOnly bool) error 
 		var unknownErr error
 		_ = scanTopLevelJSONObjectKeys(trimmed, func(key string) error {
 			if !isAllowedCodeToolKey(readOnly, key) {
-				valid := validCodeExecArgsList
-				tool := "code_exec"
-				if readOnly {
-					valid = validCodeReadArgsList
-					tool = "code_read"
-				}
-				unknownErr = fmt.Errorf("unknown argument %q for %s (valid: %s)", key, tool, valid)
+				unknownErr = unknownCodeToolArgError(readOnly, key)
 				return unknownErr
 			}
 			return nil
@@ -319,8 +313,8 @@ type typedWireRPCRequest struct {
 	Params  *typedToolCallParams `json:"params,omitempty"`
 }
 
-func findTopLevelJSONObjectField(data []byte, targetKey string) []byte {
-	var found []byte
+func visitTopLevelJSONObjectFields(data []byte, targetKey string, visit func(val []byte) error) error {
+	targetBytes := []byte(targetKey)
 	i := 0
 	n := len(data)
 	skipWS := func() {
@@ -407,42 +401,46 @@ func findTopLevelJSONObjectField(data []byte, targetKey string) []byte {
 		skipWS()
 		ks, ke, ok := skipString()
 		if !ok {
-			return found
+			return nil
 		}
 		var match bool
 		if bytes.IndexByte(data[ks:ke], '\\') < 0 {
-			match = string(data[ks:ke]) == targetKey
+			match = bytes.EqualFold(data[ks:ke], targetBytes)
 		} else {
 			var decodedKey string
 			if json.Unmarshal(data[ks-1:ke+1], &decodedKey) == nil {
-				match = decodedKey == targetKey
+				match = bytes.EqualFold([]byte(decodedKey), targetBytes)
 			}
 		}
 		skipWS()
 		if i >= n || data[i] != ':' {
-			return found
+			return nil
 		}
 		i++
 		skipWS()
 		vStart := i
 		if !skipValue() {
-			return found
+			return nil
 		}
 		if match {
-			found = data[vStart:i]
+			if err := visit(data[vStart:i]); err != nil {
+				return err
+			}
 		}
 		skipWS()
 		if i >= n || data[i] != ',' {
-			return found
+			return nil
 		}
 		i++
 	}
 }
 
 func validateCodeToolArgsInEnvelope(line []byte, execReq ExecRequest, readOnly bool) error {
-	params := findTopLevelJSONObjectField(line, "params")
-	args := findTopLevelJSONObjectField(params, "arguments")
-	return validateCodeToolArgs(args, execReq, readOnly)
+	return visitTopLevelJSONObjectFields(line, "params", func(params []byte) error {
+		return visitTopLevelJSONObjectFields(params, "arguments", func(args []byte) error {
+			return validateCodeToolArgs(args, execReq, readOnly)
+		})
+	})
 }
 
 func decodeRPCJob(line []byte) (rpcJob, bool, error) {

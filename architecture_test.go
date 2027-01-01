@@ -797,7 +797,8 @@ func TestShellCommitStagedOrderingAndGuards(t *testing.T) {
 		t.Fatalf("expected no committed EditedFiles on sh.check option error, got: %v", resCheckOptErr.EditedFiles)
 	}
 
-	// 2b. Empty command arrays in sh.parallel and sh.checkAll return early before quota/option checks and do not commit staged writes
+	// 2b. Empty command arrays in sh.parallel and sh.checkAll validate options,
+	// return early before quota checks, and do not commit staged writes.
 	resParallelEmpty := runCodeExec(ExecRequest{
 		Cwd: dir,
 		Code: fmt.Sprintf(`
@@ -805,13 +806,17 @@ func TestShellCommitStagedOrderingAndGuards(t *testing.T) {
 			for (var i = 0; i < %d; i++) cmds.push("true");
 			sh.parallel(cmds);
 			fs.write("staged_parallel_empty.txt", "should not commit");
-			sh.parallel([], { grep: "[" });
-			sh.checkAll([], { filter: "[" });
+			sh.parallel([], { tail: 5 });
+			sh.checkAll([], { tail: 5 });
+			var pErr = "", cErr = "";
+			try { sh.parallel([], { grep: "[" }); } catch (e) { pErr = String(e); }
+			try { sh.checkAll([], { filter: "[" }); } catch (e) { cErr = String(e); }
+			if (!pErr || !cErr) throw new Error("expected invalid option errors on empty arrays: " + pErr + " / " + cErr);
 			throw new Error("abort after empty parallel");
 		`, maxShellCallsPerExec),
 	})
 	if !strings.Contains(resParallelEmpty.Error, "abort after empty parallel") {
-		t.Fatalf("expected empty sh.parallel/sh.checkAll to return early without quota or option errors, got: %+v", resParallelEmpty)
+		t.Fatalf("expected empty sh.parallel/sh.checkAll to validate options and return early without quota errors, got: %+v", resParallelEmpty)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "staged_parallel_empty.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected staged_parallel_empty.txt not to be committed on empty parallel calls, stat err=%v", err)

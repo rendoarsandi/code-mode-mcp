@@ -190,9 +190,12 @@ func applySearchOptsObject(vm *goja.Runtime, ctx context.Context, obj *goja.Obje
 	}
 }
 
-func applySearchSecondArg(vm *goja.Runtime, ctx context.Context, arg1 goja.Value, sig string, spec searchOptSpec, res *searchCallOpts) {
+func applySearchSecondArg(vm *goja.Runtime, ctx context.Context, arg1 goja.Value, sig, argLabel string, spec searchOptSpec, res *searchCallOpts) {
+	if argLabel == "" {
+		argLabel = "second argument"
+	}
 	if _, isArr := isJSArray(arg1); isArr {
-		panic(vm.NewTypeError(sig + `: second argument must be a glob string, options object, or positive integer, not an array (use brace syntax like "{*.go,*.ts}")`))
+		panic(vm.NewTypeError(sig + ": " + argLabel + ` must be a glob string, options object, or positive integer, not an array (use brace syntax like "{*.go,*.ts}")`))
 	}
 	if obj, ok := isJSPlainObject(arg1); ok {
 		applySearchOptsObject(vm, ctx, obj, sig, spec, res)
@@ -209,10 +212,13 @@ func applySearchSecondArg(vm *goja.Runtime, ctx context.Context, arg1 goja.Value
 		res.maxCount = n
 		return
 	}
-	panic(vm.NewTypeError(sig + ": second argument must be a glob string, options object, or positive integer"))
+	panic(vm.NewTypeError(sig + ": " + argLabel + " must be a glob string, options object, or positive integer"))
 }
 
-func applySearchThirdArg(vm *goja.Runtime, ctx context.Context, arg2 goja.Value, sig string, spec searchOptSpec, res *searchCallOpts) {
+func applySearchThirdArg(vm *goja.Runtime, ctx context.Context, arg2 goja.Value, sig, argLabel string, spec searchOptSpec, res *searchCallOpts) {
+	if argLabel == "" {
+		argLabel = "third argument"
+	}
 	if obj, ok := isJSPlainObject(arg2); ok {
 		applySearchOptsObject(vm, ctx, obj, sig, spec, res)
 		return
@@ -221,20 +227,24 @@ func applySearchThirdArg(vm *goja.Runtime, ctx context.Context, arg2 goja.Value,
 		res.maxCount = n
 		return
 	}
-	panic(vm.NewTypeError(sig + ": third argument must be an options object or positive integer"))
+	panic(vm.NewTypeError(sig + ": " + argLabel + " must be an options object or positive integer"))
 }
 
 func parseSearchCallOpts(vm *goja.Runtime, ctx context.Context, args []goja.Value, sig string, defaultMax int, spec searchOptSpec) searchCallOpts {
+	return parseSearchCallOptsWithLabels(vm, ctx, args, sig, defaultMax, spec, "second argument", "third argument")
+}
+
+func parseSearchCallOptsWithLabels(vm *goja.Runtime, ctx context.Context, args []goja.Value, sig string, defaultMax int, spec searchOptSpec, secondLabel, thirdLabel string) searchCallOpts {
 	res := searchCallOpts{
 		globPat:  "**/*",
 		maxCount: defaultMax,
 		maxLines: 200,
 	}
 	if len(args) >= 2 && !goja.IsUndefined(args[1]) && !goja.IsNull(args[1]) {
-		applySearchSecondArg(vm, ctx, args[1], sig, spec, &res)
+		applySearchSecondArg(vm, ctx, args[1], sig, secondLabel, spec, &res)
 	}
 	if len(args) >= 3 && !goja.IsUndefined(args[2]) && !goja.IsNull(args[2]) {
-		applySearchThirdArg(vm, ctx, args[2], sig, spec, &res)
+		applySearchThirdArg(vm, ctx, args[2], sig, thirdLabel, spec, &res)
 	}
 	return res
 }
@@ -244,6 +254,10 @@ func parseSearchCallOpts(vm *goja.Runtime, ctx context.Context, args []goja.Valu
 // parsed, so callers can detect swapped glob arguments (such as "*.go" or
 // "pkg/**/*.go") before re-throwing the original invalid-regex GoError.
 func parseSearchRegexAndOptsDeferred(vm *goja.Runtime, ctx context.Context, args []goja.Value, sig, regexLabel string, defaultMax int, spec searchOptSpec) (string, bool, *regexp.Regexp, error, searchCallOpts) {
+	return parseSearchRegexAndOptsDeferredWithLabels(vm, ctx, args, sig, regexLabel, "second argument", "third argument", defaultMax, spec)
+}
+
+func parseSearchRegexAndOptsDeferredWithLabels(vm *goja.Runtime, ctx context.Context, args []goja.Value, sig, regexLabel, secondLabel, thirdLabel string, defaultMax int, spec searchOptSpec) (string, bool, *regexp.Regexp, error, searchCallOpts) {
 	var arg0 goja.Value
 	if len(args) > 0 {
 		arg0 = args[0]
@@ -268,7 +282,7 @@ func parseSearchRegexAndOptsDeferred(vm *goja.Runtime, ctx context.Context, args
 		} else {
 			rawPattern, re = parseRegexArgWithLabel(vm, arg0, sig, regexLabel)
 		}
-		opts := parseSearchCallOpts(vm, ctx, args, sig, defaultMax, spec)
+		opts := parseSearchCallOptsWithLabels(vm, ctx, args, sig, defaultMax, spec, secondLabel, thirdLabel)
 		_, re = applyRegexOptFlags(vm, rawPattern, re, opts.ignoreCase, opts.flags, sig)
 		return rawPattern, true, re, nil, opts
 	}
@@ -281,7 +295,7 @@ func parseSearchRegexAndOptsDeferred(vm *goja.Runtime, ctx context.Context, args
 	if compileErr != nil {
 		regexErr = fmt.Errorf("%s invalid regex %q: %w", sig, rawPattern, compileErr)
 	}
-	opts := parseSearchCallOpts(vm, ctx, args, sig, defaultMax, spec)
+	opts := parseSearchCallOptsWithLabels(vm, ctx, args, sig, defaultMax, spec, secondLabel, thirdLabel)
 	if regexErr == nil {
 		_, re = applyRegexOptFlags(vm, rawPattern, re, opts.ignoreCase, opts.flags, sig)
 	}

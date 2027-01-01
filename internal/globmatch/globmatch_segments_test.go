@@ -95,3 +95,77 @@ func TestGlobSegmentsParityWithRegex(t *testing.T) {
 		}
 	}
 }
+
+func TestUTF8StarBacktrackParityAndWindowsNormalize(t *testing.T) {
+	utf8Cases := []struct {
+		pat  string
+		path string
+		want bool
+	}{
+		{"*??ab", "中ab", false},
+		{"*??ab", "🚀ab", false},
+		{"a/*??ab", "a/中ab", false},
+		{"a/*??xy", "a/中xy", false},
+		{"*??ab", "éab", false},
+		{"*??ab", "中xab", true},
+		{"*??ab", "🚀éab", true},
+		{"*??ab", "aab", false},
+		{"*é", "èé", true},
+		{"*é", "é", true},
+		{"*è", "é", false},
+		{"*??ab", "\xff\xfeab", true},
+		{"*??ab", "\xc3ab", false},
+	}
+	for _, tc := range utf8Cases {
+		g := Compile(tc.pat)
+		if g.kind == globKindRegex {
+			t.Fatalf("pattern %q fell back to regex", tc.pat)
+		}
+		re, err := compileGlobRegex(NormalizePath(tc.pat))
+		if err != nil {
+			t.Fatalf("compileGlobRegex(%q): %v", tc.pat, err)
+		}
+		got := g.MatchNormalized(tc.path)
+		reWant := re.MatchString(tc.path)
+		if got != tc.want || got != reWant {
+			t.Fatalf("pat=%q path=%q: got=%v want=%v regex=%v", tc.pat, tc.path, got, tc.want, reWant)
+		}
+	}
+
+	winCases := []struct {
+		in         string
+		wantNorm   string
+		wantLit    string
+		wantPrefix string
+	}{
+		{`.\src\*.go`, "src/*.go", "", "src"},
+		{`.\**\*.go`, "**/*.go", "", ""},
+		{`.\`, "", "", ""},
+		{`.\src\main.go`, "src/main.go", "src/main.go", "src"},
+		{`..\src\*.go`, "../src/*.go", "", ""},
+		{`.gitignore`, ".gitignore", ".gitignore", ""},
+		{`pkg/./handler.go`, "pkg/./handler.go", "", ""},
+	}
+	for _, tc := range winCases {
+		norm := normalizePathWithSep(tc.in, '\\')
+		if norm != tc.wantNorm {
+			t.Fatalf("normalizePathWithSep(%q, '\\\\') = %q, want %q", tc.in, norm, tc.wantNorm)
+		}
+		lit, prefix := analyzeGlobPrefix(norm)
+		if lit != tc.wantLit || prefix != tc.wantPrefix {
+			t.Fatalf("analyzeGlobPrefix(%q) = (%q, %q), want (%q, %q)", norm, lit, prefix, tc.wantLit, tc.wantPrefix)
+		}
+		if tc.in == `.\src\*.go` {
+			g := Compile(norm)
+			if !g.MatchNormalized("src/main.go") {
+				t.Fatalf("expected %q (norm %q) to match src/main.go", tc.in, norm)
+			}
+		}
+		if tc.in == `.\` {
+			g := Compile(norm)
+			if g.kind != globKindMatchAll {
+				t.Fatalf("expected empty normalized pattern to compile as globKindMatchAll, got %d", g.kind)
+			}
+		}
+	}
+}

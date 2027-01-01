@@ -38,7 +38,14 @@ type globMatcher struct {
 }
 
 func NormalizePath(p string) string {
-	return filepath.ToSlash(strings.TrimPrefix(p, "./"))
+	return normalizePathWithSep(p, filepath.Separator)
+}
+
+func normalizePathWithSep(p string, sep byte) string {
+	if sep != '/' {
+		p = strings.ReplaceAll(p, string(sep), "/")
+	}
+	return strings.TrimPrefix(p, "./")
 }
 
 func matchPathSuffix(path, suffix string) bool {
@@ -311,7 +318,8 @@ func matchGlobSegment(pat, s string) bool {
 		}
 		if starP >= 0 {
 			pi = starP + 1
-			starS++
+			_, size := utf8.DecodeRuneInString(s[starS:])
+			starS += size
 			si = starS
 			continue
 		}

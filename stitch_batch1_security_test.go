@@ -135,6 +135,14 @@ func TestStitchBatch1Security(t *testing.T) {
 			`Object("abc")`,
 			`new Proxy({}, {})`,
 			`new Proxy(new Uint8Array(100), { ownKeys() { return []; } })`,
+			`new Map([["a", 1]])`,
+			`new Set([1])`,
+			`new WeakMap()`,
+			`new WeakSet()`,
+			`new DataView(new ArrayBuffer(8))`,
+			`Promise.resolve(1)`,
+			`new (class Foo {})()`,
+			`Object.create({ inherited: 1 })`,
 		} {
 			v, err := vm.RunString(expr)
 			if err != nil {
@@ -189,6 +197,12 @@ func TestStitchBatch1Security(t *testing.T) {
 		}{
 			{"ta_headers", `__testFetch("https://example.com", { headers: new Uint8Array(5000) })`, "must be a plain object"},
 			{"proxy_headers", `__testFetch("https://example.com", { headers: new Proxy({}, {}) })`, "must be a plain object"},
+			{"map_headers", `__testFetch("https://example.com", { headers: new Map([["X-A", "1"]]) })`, "must be a plain object"},
+			{"set_headers", `__testFetch("https://example.com", { headers: new Set() })`, "must be a plain object"},
+			{"weakmap_headers", `__testFetch("https://example.com", { headers: new WeakMap() })`, "must be a plain object"},
+			{"weakset_headers", `__testFetch("https://example.com", { headers: new WeakSet() })`, "must be a plain object"},
+			{"dataview_headers", `__testFetch("https://example.com", { headers: new DataView(new ArrayBuffer(8)) })`, "must be a plain object"},
+			{"promise_headers", `__testFetch("https://example.com", { headers: Promise.resolve(1) })`, "must be a plain object"},
 			{"too_many_headers", `const h = {}; for (let i = 0; i < 300; i++) h["X-" + i] = "1"; __testFetch("https://example.com", { headers: h })`, "exceeds maximum of 256 headers"},
 		} {
 			_, err := vm.RunString(tc.code)

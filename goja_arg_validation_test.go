@@ -1912,3 +1912,64 @@ func TestRejectInvalidLineRangesAndExtraGitShowArgs(t *testing.T) {
 		}
 	})
 }
+
+func TestEmptyBatchOptionsAndZipGrepArgPositions(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteFile(t, filepath.Join(dir, "sample.go"), "package demo\nfunc Alpha() {}\n")
+	zf, err := os.Create(filepath.Join(dir, "bundle.zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(zf)
+	w, err := zw.Create("a.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w.Write([]byte("hello zip\n"))
+	_ = zw.Close()
+	_ = zf.Close()
+
+	allowShell := true
+	cases := []struct {
+		name string
+		code string
+		want string
+	}{
+		{"sh.parallel empty unknown opt", `sh.parallel([], { bogus: 1 })`, `"bogus"`},
+		{"sh.parallel empty non-object opt", `sh.parallel([], "bad")`, "second argument must be an options object"},
+		{"sh.checkAll empty unknown opt", `sh.checkAll([], { bogus: 1 })`, `"bogus"`},
+		{"sh.checkAll empty array opt", `sh.checkAll([], [])`, "not an array"},
+		{"zip.grep invalid arg3 bool", `zip.grep("bundle.zip", "hello", true)`, "third argument must be a glob string, options object, or positive integer"},
+		{"zip.grep invalid arg3 array", `zip.grep("bundle.zip", "hello", ["*.txt"])`, "third argument must be a glob string, options object, or positive integer, not an array"},
+		{"zip.grep invalid arg4 string", `zip.grep("bundle.zip", "hello", "*.txt", "bad")`, "fourth argument must be an options object or positive integer"},
+		{"fs.grep invalid arg2 bool", `fs.grep("Alpha", true)`, "second argument must be a glob string, options object, or positive integer"},
+		{"fs.grep invalid arg3 string", `fs.grep("Alpha", "*.go", "bad")`, "third argument must be an options object or positive integer"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := runCodeExec(ExecRequest{Cwd: dir, AllowShell: &allowShell, Code: tc.code})
+			if r.Error == "" || !strings.Contains(r.Error, "TypeError") || !strings.Contains(r.Error, tc.want) {
+				t.Fatalf("%s: expected TypeError containing %q, got %q", tc.name, tc.want, r.Error)
+			}
+		})
+	}
+
+	// Valid empty shell batch calls remain side-effect free and do not consume quota.
+	rValid := runCodeExec(ExecRequest{
+		Cwd:        dir,
+		AllowShell: &allowShell,
+		Code: `({
+			p: sh.parallel([], { tail: 5 }),
+			pUndef: sh.parallel([], undefined),
+			c: sh.checkAll([], null),
+			ok: sh.run("echo STILL_OK").stdout.trim()
+		})`,
+	})
+	if rValid.Error != "" {
+		t.Fatalf("valid empty batch shell calls failed: %s", rValid.Error)
+	}
+	m := rValid.Result.(map[string]any)
+	if m["ok"] != "STILL_OK" {
+		t.Fatalf("expected STILL_OK, got %+v", m)
+	}
+}

@@ -1141,12 +1141,6 @@ func renderInlineResultForBudgetWithSpans(v any, budget int) (string, []rendered
 	}
 	return s, spans
 }
-
-func renderInlineResultForBudgetWithMeta(v any, budget int) (string, []renderedMapFieldSpan, *classifiedMultilineMap) {
-	s, spans, cm, _ := renderInlineResultForBudgetWithSliceMeta(v, budget)
-	return s, spans, cm
-}
-
 func renderInlineResultForBudgetWithSliceMeta(v any, budget int) (string, []renderedMapFieldSpan, *classifiedMultilineMap, *classifiedSlice) {
 	if renderInlineResultHook != nil {
 		renderInlineResultHook()

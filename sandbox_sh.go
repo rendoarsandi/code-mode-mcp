@@ -268,12 +268,6 @@ func execParallelShellCommands(vm *goja.Runtime, sb *sandbox, call goja.Function
 		panic(vm.NewTypeError(fmt.Sprintf("%s requires an array of command strings", sig)))
 	}
 	cmds := requireJSStringArray(vm, sb.ctx, call.Arguments[0], sig)
-	if len(cmds) == 0 {
-		return nil, nil, false
-	}
-	if err := sb.ledger.checkShellQuota(len(cmds)); err != nil {
-		panic(vm.NewGoError(err))
-	}
 	var optsVal goja.Value
 	if len(call.Arguments) >= 2 {
 		optsVal = call.Arguments[1]
@@ -282,6 +276,12 @@ func execParallelShellCommands(vm *goja.Runtime, sb *sandbox, call goja.Function
 	timeoutMs := 0
 	if parseOpts != nil {
 		stdin, timeoutMs = parseOpts(optsVal)
+	}
+	if len(cmds) == 0 {
+		return nil, nil, false
+	}
+	if err := sb.ledger.checkShellQuota(len(cmds)); err != nil {
+		panic(vm.NewGoError(err))
 	}
 	sb.shellExecuted = true
 	if err := sb.commitStaged(); err != nil {

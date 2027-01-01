@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -140,5 +141,45 @@ func TestGitValidationFingerprintParentELOOP(t *testing.T) {
 
 	if fp.verifyFast(now, gitValidationTimestampGuardWindow) {
 		t.Fatalf("expected verifyFast to reject symlinked parent directory via O_NOFOLLOW/ELOOP")
+	}
+}
+
+func TestGitValidationFingerprintVerifyFastManyDirsNoEMFILE(t *testing.T) {
+	const numDirs = 1050
+	ws := t.TempDir()
+	now := time.Now()
+	oldTime := now.Add(-30 * time.Second)
+	age := func(p string) {
+		if err := os.Chtimes(p, oldTime, oldTime); err != nil {
+			t.Fatalf("chtimes %q: %v", p, err)
+		}
+	}
+
+	prevProcs := runtime.GOMAXPROCS(2)
+	defer runtime.GOMAXPROCS(prevProcs)
+	fp := newGitValidationFingerprint(4096)
+	for i := range numDirs {
+		d := filepath.Join(ws, fmt.Sprintf("d%04d", i))
+		mustMkdirAll(t, d)
+		f1 := filepath.Join(d, "a")
+		f2 := filepath.Join(d, "b")
+		mustWriteFile(t, f1, "a\n")
+		mustWriteFile(t, f2, "b\n")
+		age(f1)
+		age(f2)
+		age(d)
+		fp.recordLstat(f1)
+		fp.recordLstat(f2)
+	}
+	fp.finalize()
+
+	if len(fp.dirGroups) != numDirs {
+		t.Fatalf("expected %d dirGroups, got %d", numDirs, len(fp.dirGroups))
+	}
+	if !fp.verifyPortable(now, gitValidationTimestampGuardWindow) {
+		t.Fatalf("expected verifyPortable to pass")
+	}
+	if !fp.verifyFast(now, gitValidationTimestampGuardWindow) {
+		t.Fatalf("expected verifyFast to pass across %d dirGroups", numDirs)
 	}
 }

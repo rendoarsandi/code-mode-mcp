@@ -63,7 +63,8 @@ const (
 )
 
 var (
-	gojaArrayBufferType  = reflect.TypeOf(goja.ArrayBuffer{})
+	gojaPlainObjectMapType = reflect.TypeOf((map[string]any)(nil))
+	gojaArrayBufferType    = reflect.TypeOf(goja.ArrayBuffer{})
 	gojaProxyType        = reflect.TypeOf(goja.Proxy{})
 	gojaBytesSliceType   = reflect.TypeOf(([]byte)(nil))
 	gojaInt8SliceType    = reflect.TypeOf(([]int8)(nil))

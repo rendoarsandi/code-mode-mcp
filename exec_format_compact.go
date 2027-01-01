@@ -711,11 +711,6 @@ func estimateSearchSliceBytes(ss searchSlice) int {
 	}
 	return total
 }
-
-func classifyMultilineMapEntry(k string, v any) (multilineMapEntry, int) {
-	return classifyMultilineMapEntryAtDepth(k, v, 0)
-}
-
 func classifyMultilineMapEntryAtDepth(k string, v any, depth int) (multilineMapEntry, int) {
 	if s, ok := v.(string); ok && strings.ContainsRune(s, '\n') {
 		return multilineMapEntry{
