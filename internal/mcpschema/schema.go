@@ -26,11 +26,11 @@ func CodeReadInputSchema() map[string]any {
 		"properties": map[string]any{
 			"code": map[string]any{
 				"type":        "string",
-				"description": "JS (omit with outputId). Return objects directly (avoid JSON.stringify null,2). print, log, console.*, preview, vars, out.{limit,used,remaining,truncated}, session.{id,persistent,evalCount,vars,info}, fs.{glob,list,exists,stat,read,readLines(p,s?,e?),readMany(paths,opts?)->[{path,exists,text,lines,truncated}],json,readSmart,symbols,readFn,readFnAt,grep->[{file,line,text}],grepMany(pats,glob?,opts?)->[{pattern,count,hits:[{file,line,text}]}],grepFn,findSymbol,callers}, git.{status,diff,log,show}, zip.{list,read,grep}, net.fetch (opt-in GET/HEAD).",
+				"description": "JS (omit with outputId). Return objects directly (avoid JSON.stringify null,2). print, log, console.*, preview, vars, out.{limit,used,remaining,truncated}, session.{id,persistent,evalCount,vars,info}, fs.{glob,list,exists,stat,read,readLines(p,s?,e?)->string,readMany(paths,opts?)->[{path,exists,text,lines,truncated}],json,readSmart,symbols,readFn,readFnAt,grep(re,globOrDir?,opts?)->[{file,line,text}],grepMany(pats,glob?,opts?)->[{pattern,count,hits:[{file,line,text}]}],grepFn,findSymbol,callers} (use **/*.ext for recursive globs), git.{status,diff(stat|{path,paths,rev,staged}),log,show}, zip.{list,read,grep}, net.fetch (opt-in GET/HEAD).",
 			},
 			"vars":           map[string]any{"type": "object", "description": "JSON values exposed as vars.*."},
 			"cwd":            map[string]any{"type": "string", "description": "Workspace root (sticky per sessionId; required otherwise unless -cwd)."},
-			"sessionId":      map[string]any{"type": "string", "description": "Persistent VM ID."},
+			"sessionId":      map[string]any{"type": "string", "description": "Persistent VM ID (top-level let/const/class are rebindable across turns)."},
 			"resetSession":   map[string]any{"type": "boolean", "description": "Reset session VM."},
 			"timeoutMs":      map[string]any{"type": "integer", "minimum": 1, "maximum": 300000, "description": "Default 15000, max 300000."},
 			"maxOutputBytes": map[string]any{"type": "integer", "minimum": 1, "maximum": 10000, "description": "Default 9600, max 10000."},
@@ -94,7 +94,7 @@ func CodeExecInputSchema() map[string]any {
 				},
 			},
 			"cwd":            map[string]any{"type": "string", "description": "Workspace root (sticky per sessionId; required otherwise unless -cwd)."},
-			"sessionId":      map[string]any{"type": "string", "description": "Persistent VM ID."},
+			"sessionId":      map[string]any{"type": "string", "description": "Persistent VM ID (top-level let/const/class are rebindable across turns)."},
 			"resetSession":   map[string]any{"type": "boolean", "description": "Reset session VM."},
 			"dryRun":         map[string]any{"type": "boolean", "description": "Preview diffs; disables shell."},
 			"atomic":         map[string]any{"type": "boolean", "description": "Rollback on error (default true)."},

@@ -142,10 +142,89 @@ func formatGojaSyntaxErrorForSession(code string, err error, lineOffset int, ctx
 	return errText
 }
 
+// rewriteTopLevelLexicalDeclarations rewrites top-level let/const/class
+// statements in a persistent session into REPL-rebindable var declarations so
+// reusing variable names across turns never fails with "Identifier '...' has
+// already been declared", while preserving cross-turn readability, var/function
+// persistence, "use strict" directives, and inner block/loop let/const scoping.
+func rewriteTopLevelLexicalDeclarations(code string, astProg *ast.Program) (string, bool) {
+	if astProg == nil {
+		return code, false
+	}
+	type textEdit struct {
+		start int
+		end   int
+		rep   string
+	}
+	var edits []textEdit
+	for _, stmt := range astProg.Body {
+		switch s := stmt.(type) {
+		case *ast.LexicalDeclaration:
+			start := int(s.Idx) - 1
+			if start < 0 || start >= len(code) {
+				continue
+			}
+			switch {
+			case strings.HasPrefix(code[start:], "const"):
+				edits = append(edits, textEdit{start: start, end: start + len("const"), rep: "var  "})
+			case strings.HasPrefix(code[start:], "let"):
+				edits = append(edits, textEdit{start: start, end: start + len("let"), rep: "var"})
+			}
+		case *ast.ClassDeclaration:
+			if s.Class == nil || s.Class.Name == nil {
+				continue
+			}
+			name := s.Class.Name.Name.String()
+			start := int(s.Class.Class) - 1
+			end := int(s.Class.Idx1()) - 1
+			if name == "" || start < 0 || end < start || end > len(code) || !strings.HasPrefix(code[start:], "class") {
+				continue
+			}
+			edits = append(edits, textEdit{start: start, end: start + len("class"), rep: "var " + name + " = class"})
+			if end >= len(code) || code[end] != ';' {
+				edits = append(edits, textEdit{start: end, end: end, rep: ";"})
+			}
+		}
+	}
+	if len(edits) == 0 {
+		return code, false
+	}
+	var b strings.Builder
+	b.Grow(len(code) + len(edits)*16)
+	pos := 0
+	for _, e := range edits {
+		if e.start < pos {
+			continue
+		}
+		b.WriteString(code[pos:e.start])
+		b.WriteString(e.rep)
+		pos = e.end
+	}
+	b.WriteString(code[pos:])
+	return b.String(), true
+}
+
 func parseAndCompileScriptWithBudget(src string, budget *vmRegExpBudget) (*goja.Program, *ast.Program, vmHardeningFlags, error) {
+	return parseAndCompileScriptWithOptions(src, budget, false)
+}
+
+func parseAndCompileScriptWithOptions(src string, budget *vmRegExpBudget, isolateLexical bool) (*goja.Program, *ast.Program, vmHardeningFlags, error) {
 	astProg, err := goja.Parse("", src)
 	if err != nil {
 		return nil, nil, 0, err
+	}
+	if isolateLexical {
+		if rewritten, changed := rewriteTopLevelLexicalDeclarations(src, astProg); changed {
+			// Validate the original AST first so same-turn duplicate lexical
+			// declarations still fail with Goja's exact SyntaxError/location.
+			if _, earlyErr := goja.CompileAST(astProg, false); earlyErr != nil {
+				return nil, nil, 0, earlyErr
+			}
+			if rewrittenAST, werr := goja.Parse("", rewritten); werr == nil {
+				src = rewritten
+				astProg = rewrittenAST
+			}
+		}
 	}
 	hardening, explicitBigInt := scanASTHardeningDetail(astProg)
 	needBigInt := hardening&hardeningBigInt != 0 || explicitBigInt || (budget != nil && budget.bigIntTainted)
@@ -180,10 +259,10 @@ func parseAndCompileScriptWithBudget(src string, budget *vmRegExpBudget) (*goja.
 	return prog, astProg, hardening, nil
 }
 
-func compileScriptWithBudget(code string, budget *vmRegExpBudget) (prog *goja.Program, lineOffset int, hardening vmHardeningFlags, err error) {
-	prog, _, hardening, err = parseAndCompileScriptWithBudget(code, budget)
+func compileScriptForSession(code string, budget *vmRegExpBudget, isolateLexical bool) (prog *goja.Program, lineOffset int, hardening vmHardeningFlags, err error) {
+	prog, _, hardening, err = parseAndCompileScriptWithOptions(code, budget, isolateLexical)
 	if err != nil && strings.Contains(err.Error(), "Illegal return statement") {
-		prog, _, hardening, err = parseAndCompileScriptWithBudget("(function(){\n"+code+"\n})()", budget)
+		prog, _, hardening, err = parseAndCompileScriptWithOptions("(function(){\n"+code+"\n})()", budget, false)
 		if err != nil {
 			return nil, 1, 0, err
 		}
@@ -193,6 +272,10 @@ func compileScriptWithBudget(code string, budget *vmRegExpBudget) (prog *goja.Pr
 		return nil, 0, 0, err
 	}
 	return prog, 0, hardening, nil
+}
+
+func compileScriptWithBudget(code string, budget *vmRegExpBudget) (prog *goja.Program, lineOffset int, hardening vmHardeningFlags, err error) {
+	return compileScriptForSession(code, budget, false)
 }
 
 func compileScript(code string) (prog *goja.Program, lineOffset int, hardening vmHardeningFlags, err error) {

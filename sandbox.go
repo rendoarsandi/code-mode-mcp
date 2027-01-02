@@ -767,7 +767,7 @@ func compileAndStageExec(sb *sandbox, vm *goja.Runtime, sess *vmSession, budget 
 	if cfg.hasCode {
 		var lineOffset int
 		var compileErr error
-		prog, lineOffset, hardening, compileErr = compileScriptWithBudget(req.Code, budget)
+		prog, lineOffset, hardening, compileErr = compileScriptForSession(req.Code, budget, sess != nil)
 		if compileErr != nil {
 			res := ExecResult{
 				DryRun:      sb.dryRun,

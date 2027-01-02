@@ -592,21 +592,29 @@ func TestReadOnlyAndShellDisabledErrorHints(t *testing.T) {
 		}
 	})
 
-	t.Run("persistent_session_redeclaration_emits_single_hint", func(t *testing.T) {
+	t.Run("persistent_session_rebinds_top_level_lexical_declarations", func(t *testing.T) {
 		for _, tc := range []struct {
-			name string
-			decl string
+			name  string
+			turn1 string
+			turn2 string
+			want2 any
 		}{
-			{"const", `const x = 1;`},
-			{"let", `let y = 1;`},
+			{"const", `const x = 1; x + 10`, `const x = 2; x + 20`, int64(22)},
+			{"let", `let y = 1; y + 10`, `let y = 3; y + 30`, int64(33)},
+			{"const_persists_when_read", `const kept = [10, 20]; kept.length`, `kept[0] + kept[1]`, int64(30)},
+			{"class", `class Box { constructor(v) { this.v = v; } } new Box(1).v`, `class Box { constructor(v) { this.v = v * 2; } } new Box(4).v`, int64(8)},
+			{"class_persists_when_read", `class Pair { constructor(a, b) { this.s = a + b; } } new Pair(1, 2).s`, `new Pair(3, 4).s`, int64(7)},
+			{"const_then_var", `const z = 5; z`, `var z = 9; z`, int64(9)},
+			{"destructure_const", `const { a, b } = { a: 1, b: 2 }; a + b`, `const { a, b } = { a: 10, b: 20 }; a + b`, int64(30)},
+			{"utf8_prefix_and_comment", "// 🚀 emoji\nconst c = 1; c // comment", "// 🚀 emoji\nconst c = 2; c // comment", int64(2)},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				sid := "redecl-hint-" + tc.name
+				sid := "lex-rebind-" + tc.name
 				res1 := runCodeExec(ExecRequest{
 					Cwd:          ws,
 					SessionId:    sid,
 					ResetSession: true,
-					Code:         tc.decl,
+					Code:         tc.turn1,
 				})
 				if res1.Error != "" {
 					t.Fatalf("turn 1 failed: %s", res1.Error)
@@ -614,21 +622,99 @@ func TestReadOnlyAndShellDisabledErrorHints(t *testing.T) {
 				res2 := runCodeExec(ExecRequest{
 					Cwd:       ws,
 					SessionId: sid,
-					Code:      tc.decl,
+					Code:      tc.turn2,
 				})
-				if res2.Error == "" {
-					t.Fatalf("turn 2 expected redeclaration error, got nil")
+				if res2.Error != "" {
+					t.Fatalf("turn 2 unexpected error: %s", res2.Error)
 				}
-				if !strings.Contains(res2.Error, "has already been declared") {
-					t.Errorf("turn 2 expected 'has already been declared', got %q", res2.Error)
-				}
-				if !strings.Contains(res2.Error, "persistent session keeps top-level let/const bindings") {
-					t.Errorf("turn 2 expected persistent-session hint, got %q", res2.Error)
-				}
-				if got := strings.Count(res2.Error, "[hint:"); got != 1 {
-					t.Errorf("turn 2 expected exactly 1 [hint: line, got %d in:\n%s", got, res2.Error)
+				if res2.Result != tc.want2 {
+					t.Fatalf("turn 2 result = %#v, want %#v", res2.Result, tc.want2)
 				}
 			})
+		}
+
+		// var and function declarations still persist across turns alongside const, and inner for-let keeps per-iteration binding.
+		sidPersist := "lex-rebind-var-fn-persist"
+		r1 := runCodeExec(ExecRequest{
+			Cwd:          ws,
+			SessionId:    sidPersist,
+			ResetSession: true,
+			Code:         `const step = 10; var saved = step + 5; function addSaved(n) { return saved + n; } saved`,
+		})
+		if r1.Error != "" || r1.Result != int64(15) {
+			t.Fatalf("var/fn turn 1 failed: err=%q res=%#v", r1.Error, r1.Result)
+		}
+		r2 := runCodeExec(ExecRequest{
+			Cwd:       ws,
+			SessionId: sidPersist,
+			Code:      `const step = 99; const fns = []; for (let i = 0; i < 3; i++) fns.push(() => i); addSaved(step) + fns[0]() + fns[2]()`,
+		})
+		if r2.Error != "" || r2.Result != int64(116) {
+			t.Fatalf("var/fn turn 2 failed: err=%q res=%#v", r2.Error, r2.Result)
+		}
+
+		// Leading "use strict" directive prologue stays active when top-level const is rewritten.
+		sidStrict := "lex-rebind-strict"
+		rs1 := runCodeExec(ExecRequest{
+			Cwd:          ws,
+			SessionId:    sidStrict,
+			ResetSession: true,
+			Code:         "\"use strict\"\nconst a = 1\na + 2",
+		})
+		if rs1.Error != "" || rs1.Result != int64(3) {
+			t.Fatalf("strict turn 1 failed: err=%q res=%#v", rs1.Error, rs1.Result)
+		}
+		rs2 := runCodeExec(ExecRequest{
+			Cwd:       ws,
+			SessionId: sidStrict,
+			Code:      "\"use strict\"; const a = 2; undeclaredVar = a;",
+		})
+		if rs2.Error == "" || !strings.Contains(rs2.Error, "ReferenceError") {
+			t.Fatalf("strict turn 2 expected ReferenceError for undeclared assignment, got err=%q res=%#v", rs2.Error, rs2.Result)
+		}
+
+		// Same-turn duplicate const still fails with SyntaxError and emits no misleading hint.
+		sidDup := "lex-rebind-same-turn-dup"
+		rDup := runCodeExec(ExecRequest{
+			Cwd:          ws,
+			SessionId:    sidDup,
+			ResetSession: true,
+			Code:         `const dup = 1; const dup = 2;`,
+		})
+		if rDup.Error == "" || !strings.Contains(rDup.Error, "has already been declared") {
+			t.Fatalf("same-turn duplicate expected 'has already been declared', got %q", rDup.Error)
+		}
+		if strings.Contains(rDup.Error, "[hint:") {
+			t.Errorf("same-turn duplicate should not emit stale hint, got %q", rDup.Error)
+		}
+	})
+
+	t.Run("readLines_array_method_typeerror_emits_hint", func(t *testing.T) {
+		for _, readOnly := range []bool{true, false} {
+			res := runCodeExec(ExecRequest{
+				Cwd:      ws,
+				ReadOnly: readOnly,
+				Code:     `const lines = fs.readLines("a.txt", 1, 5); return lines.join("\n");`,
+			})
+			if res.Error == "" || !strings.Contains(res.Error, "Object has no member 'join'") {
+				t.Fatalf("readOnly=%v expected missing member 'join' TypeError, got %q", readOnly, res.Error)
+			}
+			if !strings.Contains(res.Error, "fs.readLines returns a numbered string, not an array") {
+				t.Errorf("readOnly=%v expected readLines string hint, got %q", readOnly, res.Error)
+			}
+			if got := strings.Count(res.Error, "[hint:"); got != 1 {
+				t.Errorf("readOnly=%v expected 1 [hint: line, got %d in %q", readOnly, got, res.Error)
+			}
+		}
+
+		// Unrelated missing member without fs.readLines must not emit the readLines hint.
+		resOther := runCodeExec(ExecRequest{
+			Cwd:      ws,
+			ReadOnly: true,
+			Code:     `const s = "hello"; return s.join(",");`,
+		})
+		if resOther.Error == "" || strings.Contains(resOther.Error, "fs.readLines") {
+			t.Errorf("unrelated string .join() should not emit readLines hint, got %q", resOther.Error)
 		}
 	})
 

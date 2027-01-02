@@ -63,7 +63,7 @@ Globals:
   print/log/console.{log,info,warn,error}(...) -> capped plain-text stdout (default 9600B, max 10000B, head+tail)
   console.debug(...) / console.{tail,buffer,dropped,clear}() -> 500-line scratch ring buffer (not printed)
   preview(val, maxChars?) / out.{used,limit,remaining,truncated}()
-  session.{id,persistent,evalCount,vars,info}() -> active REPL session & bound global names/types
+  session.{id,persistent,evalCount,vars,info}() -> active REPL session & bound global names/types (top-level let/const/class are rebindable across turns)
   vars -> JSON value map ({} when omitted); files -> {[path]: content} map when code_exec files parameter is provided (undefined otherwise)
 
 Tool params (code_exec):
@@ -78,7 +78,7 @@ fs (jailed to cwd):
   readSmart(pOrArr, opts?) -> full numbered small files, outlined large files (opts:{maxLines?,maxBytes?,headLines?,tailLines?,symbols?,optional?})
   symbols(p) -> [{name,kind,receiver?,signature?,line,endLine}] (Go AST, .smali, JS/TS/Py/Rust)
   readFn(p, symOrArr, maxLines?) / readFnAt(p, line, maxLines?) -> enclosing symbol body
-  grep(re, globOrDir?, opts?) -> [{file,line,text}] (parallel; .truncated; opts:{glob,maxHits,ignore,ignoreCase?,flags?})
+  grep(re, globOrDir?, opts?) -> [{file,line,text}] (parallel; .truncated; use **/*.ext for recursive globs; opts:{glob,maxHits,ignore,ignoreCase?,flags?})
   grepMany(pats, globOrDir?, opts?) -> [{pattern,name?,count,truncated,skippedLargeFiles?,hits}] (single-pass; default maxHits=200; str/RegExp or {pattern,name?,glob?,ignore?,ignoreCase?,flags?,maxHits?}; opts:{glob?,pattern?,maxHitsPerPattern?,maxHits?,max?,ignore?,ignoreCase?,flags?}; .totalHits/.truncated)
   grepFn(re, globOrDir?, opts?) -> deduplicated enclosing functions (default maxFns=8; opts:{glob,maxFns,maxLines,ignore,ignoreCase?,flags?})
   findSymbol(name, globOrDir?, opts?) -> definitions (default maxResults=20, cap 100; opts:{glob?,pattern?,maxResults?,max?,maxLines?,includeText?,ignore?})

@@ -103,22 +103,22 @@ JSON.stringify(session.vars());
 		t.Fatalf("expected explicit session override, got %#v", override.Result)
 	}
 
-	// Persistent let redeclaration gets actionable hint.
+	// Persistent top-level let/const can be redeclared across turns without SyntaxError.
 	l1 := runCodeExec(ExecRequest{
 		ReadOnly: true,
 		Cwd:      dir,
-		Code:     `let dupVar = 1;`,
+		Code:     `let dupVar = 1; dupVar`,
 	})
-	if l1.Error != "" {
-		t.Fatalf("l1 error: %s", l1.Error)
+	if l1.Error != "" || l1.Result != int64(1) {
+		t.Fatalf("l1 failed: err=%q res=%#v", l1.Error, l1.Result)
 	}
 	l2 := runCodeExec(ExecRequest{
 		ReadOnly: true,
 		Cwd:      dir,
-		Code:     `let dupVar = 2;`,
+		Code:     `let dupVar = dupVar + 1; dupVar`,
 	})
-	if l2.Error == "" || !strings.Contains(l2.Error, "use var for reusable names") {
-		t.Fatalf("expected persistent redeclaration hint, got %q", l2.Error)
+	if l2.Error != "" || l2.Result != int64(2) {
+		t.Fatalf("l2 expected rebindable let to succeed with 2, got err=%q res=%#v", l2.Error, l2.Result)
 	}
 
 	// Ephemeral call reports persistent: false.

@@ -176,7 +176,16 @@ func TestExecRequestSchemaParity(t *testing.T) {
 	}
 
 	readCodeDesc, _ := readProps["code"].(map[string]any)["description"].(string)
-	for _, tok := range []string{"net.fetch", "out.{limit,", "console.*", "preview"} {
+	for _, tok := range []string{
+		"net.fetch",
+		"out.{limit,",
+		"console.*",
+		"preview",
+		"readLines(p,s?,e?)->string",
+		"grep(re,globOrDir?,opts?)->[{file,line,text}]",
+		"**/*.ext",
+		"diff(stat|{path,paths,rev,staged})",
+	} {
 		if !strings.Contains(readCodeDesc, tok) {
 			t.Errorf("code_read code description missing %q: %s", tok, readCodeDesc)
 		}

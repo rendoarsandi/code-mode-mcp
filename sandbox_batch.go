@@ -136,9 +136,27 @@ type jsModeHintContext struct {
 	netEnabled bool
 }
 
+var readLinesArrayMethods = map[string]bool{
+	"join":    true,
+	"map":     true,
+	"filter":  true,
+	"forEach": true,
+	"flatMap": true,
+	"reduce":  true,
+	"find":    true,
+	"some":    true,
+	"every":   true,
+	"reverse": true,
+	"pop":     true,
+	"push":    true,
+	"shift":   true,
+	"unshift": true,
+	"splice":  true,
+}
+
 func appendJSModeHint(code, errText string, ctx jsModeHintContext) string {
-	if ctx.persistent && strings.Contains(errText, "has already been declared") {
-		errText += "\n[hint: persistent session keeps top-level let/const bindings across turns; use var for reusable names or pass resetSession: true]"
+	if strings.Contains(errText, "has already been declared") {
+		return errText
 	} else if strings.Contains(errText, "SyntaxError") {
 		if asyncAwaitSyntaxRe.MatchString(code) || promiseComboRe.MatchString(code) {
 			if ctx.readOnly {
@@ -176,6 +194,11 @@ func appendJSModeHint(code, errText string, ctx jsModeHintContext) string {
 		} else if !ctx.allowShell {
 			if strings.Contains(errText, "TypeError: Value is not an object: undefined") && dollarInvokeRe.MatchString(code) {
 				errText += "\n[hint: $ is unavailable when allowShell is false; pass allowShell: true to code_exec]"
+			}
+		}
+		if !strings.Contains(errText, "[hint:") {
+			if m := missingMemberTypeErrRe.FindStringSubmatch(errText); len(m) == 2 && readLinesArrayMethods[m[1]] && codeReferencesMember(code, "fs", "readLines") {
+				errText += "\n[hint: fs.readLines returns a numbered string, not an array; use .split(\"\\n\") for line arrays]"
 			}
 		}
 	}
