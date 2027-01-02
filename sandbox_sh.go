@@ -236,15 +236,21 @@ func shTmpFile(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 }
 
 func shCheck(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
-	cmdStr := requireJSStringArg(vm, call, 0, "sh.check(command, optsOrFilterRegex?)", "command")
-	if err := sb.ledger.checkShellQuota(1); err != nil {
-		panic(vm.NewGoError(err))
+	const sig = "sh.check(command, optsOrFilterRegex?)"
+	cmdStr := requireJSStringArg(vm, call, 0, sig, "command")
+	for i := 2; i < len(call.Arguments); i++ {
+		if !isJSNullish(call.Arguments[i]) {
+			panic(vm.NewTypeError(sig + " accepts at most 2 arguments (pass filter inside opts, e.g. { filter: /.../, tailLines: 20 })"))
+		}
 	}
 	var optsVal goja.Value
 	if len(call.Arguments) >= 2 {
 		optsVal = call.Arguments[1]
 	}
 	opts := parseShellCheckOpts(vm, optsVal, "sh.check", true)
+	if err := sb.ledger.checkShellQuota(1); err != nil {
+		panic(vm.NewGoError(err))
+	}
 	t0 := time.Now()
 	detached, job, code, stdout, stderr, timedOut, err := sb.execShellWithDetach(cmdStr, opts.stdin, opts.detachAfterMs, opts.timeoutMs)
 	if err != nil {
@@ -268,6 +274,11 @@ func execParallelShellCommands(vm *goja.Runtime, sb *sandbox, call goja.Function
 		panic(vm.NewTypeError(fmt.Sprintf("%s requires an array of command strings", sig)))
 	}
 	cmds := requireJSStringArray(vm, sb.ctx, call.Arguments[0], sig)
+	for i := 2; i < len(call.Arguments); i++ {
+		if !isJSNullish(call.Arguments[i]) {
+			panic(vm.NewTypeError(fmt.Sprintf("%s accepts at most 2 arguments (pass filter inside opts)", sig)))
+		}
+	}
 	var optsVal goja.Value
 	if len(call.Arguments) >= 2 {
 		optsVal = call.Arguments[1]

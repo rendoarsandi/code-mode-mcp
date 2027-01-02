@@ -504,9 +504,6 @@ func fsReadSmart(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Val
 	if obj, ok := arg0.(*goja.Object); ok && obj.ClassName() == "Array" {
 		isArray = true
 		paths = extractJSStringArray(vm, sb.ctx, obj, sig, jsArrayTrimSkipBlank)
-		if len(paths) == 0 {
-			return vm.ToValue("")
-		}
 	} else {
 		p := requireJSTrimmedStringVal(vm, arg0, sig, "path")
 		paths = []string{p}
@@ -553,6 +550,9 @@ func fsReadSmart(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Val
 		if b, ok := o.optBool(vm, "optional", sig); ok {
 			opts.Optional = b
 		}
+	}
+	if len(paths) == 0 {
+		return vm.ToValue("")
 	}
 
 	out, err := sb.readSmartFiles(paths, opts)

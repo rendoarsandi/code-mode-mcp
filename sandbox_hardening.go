@@ -482,7 +482,9 @@ func (s *astHardeningScanner) scanExpr(expr ast.Expression) {
 	case *ast.DotExpression:
 		if id, ok := n.Left.(*ast.Identifier); ok && id.Name.String() == "Object" {
 			switch n.Identifier.Name.String() {
-			case "keys", "hasOwn", "is":
+			case "keys", "values", "entries", "assign", "hasOwn", "is",
+				"create", "freeze", "seal", "preventExtensions",
+				"isFrozen", "isSealed", "isExtensible", "getOwnPropertyNames":
 				return
 			case "fromEntries":
 				s.add(hardeningCollections)

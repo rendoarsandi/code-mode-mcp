@@ -166,9 +166,9 @@ func TestCodeReadOversizedAndTryCatchLoop(t *testing.T) {
 	}
 
 	// All full-read code_read file helpers must reject 80 MiB files with a quota error.
-	// Note: fs.readSmart uses bounded head and tail reads on large non-code files (like big.bin)
-	// so safe outlines succeed within quota, while full-read paths (e.g. large code files with
-	// symbols: true or callers with small remaining budget) still enforce the 64 MiB quota.
+	// Note: fs.readSmart uses bounded head and tail reads on oversized files (both code and
+	// non-code) so safe outlines succeed within quota, while full-read paths (fs.symbols,
+	// fs.read, etc.) still enforce the 64 MiB quota.
 	bigGoPath := filepath.Join(dir, "big.go")
 	createSparseFile(t, bigGoPath, 80<<20)
 
@@ -176,7 +176,7 @@ func TestCodeReadOversizedAndTryCatchLoop(t *testing.T) {
 		`fs.read("big.bin")`,
 		`fs.readLines("big.bin", 1, 10)`,
 		`fs.json("big.bin")`,
-		`fs.readSmart("big.go")`,
+		`fs.symbols("big.go")`,
 		`fs.symbols("big.bin")`,
 		`fs.readFn("big.bin", "foo")`,
 		`fs.readFnAt("big.bin", 1)`,
@@ -209,6 +209,25 @@ func TestCodeReadOversizedAndTryCatchLoop(t *testing.T) {
 	}
 	if allocDelta := after.TotalAlloc - before.TotalAlloc; allocDelta > 16<<20 {
 		t.Fatalf("expected low allocation delta (<16MiB) for bounded readSmart on 80MiB file, got %d bytes", allocDelta)
+	}
+
+	// Bounded head/tail readSmart on an 80 MiB code file also succeeds safely with low allocation.
+	runtime.ReadMemStats(&before)
+	rSmartGo := runCodeExec(ExecRequest{
+		Cwd:      dir,
+		ReadOnly: true,
+		Code:     `fs.readSmart("big.go")`,
+	})
+	runtime.ReadMemStats(&after)
+	if rSmartGo.Error != "" {
+		t.Fatalf("fs.readSmart(\"big.go\") unexpected error: %s", rSmartGo.Error)
+	}
+	smartGoOut, _ := rSmartGo.Result.(string)
+	if !strings.Contains(smartGoOut, "=== big.go (83886080 bytes) [outline") {
+		t.Fatalf("expected bounded outline header with exact byte size for big.go, got:\n%s", smartGoOut)
+	}
+	if allocDelta := after.TotalAlloc - before.TotalAlloc; allocDelta > 16<<20 {
+		t.Fatalf("expected low allocation delta (<16MiB) for bounded readSmart on 80MiB code file, got %d bytes", allocDelta)
 	}
 }
 

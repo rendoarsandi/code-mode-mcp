@@ -233,7 +233,7 @@ func TestReadSmartPoolStagedErrorAndCancelSafety(t *testing.T) {
 		mustWriteFile(t, bigAbs, "package big\n\n"+bigContent+"func End() {}\n")
 
 		sb := newSB(context.Background())
-		entry, err := sb.readSmartEntry(bigAbs, "oversized.go", normalizeReadSmartOptions(readSmartOptions{Symbols: true}), 4000)
+		entry, err := sb.readSmartEntry(bigAbs, "oversized.go", normalizeReadSmartOptions(readSmartOptions{MaxBytes: 350 * 1024, Symbols: true}), 4000)
 		if err != nil {
 			t.Fatalf("readSmartEntry(oversized.go) failed: %v", err)
 		}
@@ -241,6 +241,17 @@ func TestReadSmartPoolStagedErrorAndCancelSafety(t *testing.T) {
 			t.Fatalf("oversized file (%d bytes) unexpectedly used pooledBuf", len(entry.Data))
 		}
 		entry.release()
+
+		// Default MaxBytes on a >256 KiB code file must use bounded head/tail reads instead of full-file reads.
+		sbBounded := newSB(context.Background())
+		bEntry, err := sbBounded.readSmartEntry(bigAbs, "oversized.go", normalizeReadSmartOptions(readSmartOptions{Symbols: true}), 4000)
+		if err != nil {
+			t.Fatalf("readSmartEntry(oversized.go default) failed: %v", err)
+		}
+		if !bEntry.Bounded {
+			t.Fatalf("expected >256 KiB code file with default MaxBytes to use bounded read path")
+		}
+		bEntry.release()
 
 		// Direct putReadSmartBuf with > maxReadSmartPoolBytes clears *p and does not retain it.
 		oversized := make([]byte, 0, maxReadSmartPoolBytes+1024)

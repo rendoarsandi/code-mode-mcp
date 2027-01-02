@@ -445,6 +445,24 @@ func formatJSVal(v goja.Value) string {
 	}
 }
 
+func formatJSValCompact(v goja.Value) string {
+	if v == nil || goja.IsUndefined(v) {
+		return "undefined"
+	}
+	if goja.IsNull(v) {
+		return "null"
+	}
+	exported := normalizeExportedResult(v.Export(), 0)
+	switch val := exported.(type) {
+	case string:
+		return val
+	case int64, float64, bool:
+		return fmt.Sprint(val)
+	default:
+		return renderInlineResult(val)
+	}
+}
+
 const (
 	maxJSArrayLen     = 10000
 	maxJSArrayInitCap = 64
@@ -942,12 +960,32 @@ func (a *typedDynamicArray[T]) Get(idx int) goja.Value {
 	return v
 }
 
+func growDynamicArrayCap(oldCap, needed int) int {
+	if needed <= oldCap {
+		return oldCap
+	}
+	newCap := oldCap * 2
+	if newCap < 8 {
+		newCap = 8
+	}
+	if newCap < needed {
+		newCap = needed
+	}
+	if newCap > maxDynamicArrayLen {
+		newCap = maxDynamicArrayLen
+	}
+	return newCap
+}
+
 func (a *typedDynamicArray[T]) materialize(minCap int) {
 	if a.isMutated {
 		return
 	}
 	n := len(a.items)
-	capNeeded := max(n, minCap)
+	capNeeded := n
+	if minCap > n {
+		capNeeded = growDynamicArrayCap(n, minCap)
+	}
 	buf := make([]goja.Value, n, capNeeded)
 	for i, item := range a.items {
 		if a.cached != nil && a.cached[i] != nil {
@@ -972,7 +1010,7 @@ func (a *typedDynamicArray[T]) Set(idx int, val goja.Value) bool {
 		if idx+1 <= cap(a.mutated) {
 			a.mutated = a.mutated[:idx+1]
 		} else {
-			grown := make([]goja.Value, idx+1)
+			grown := make([]goja.Value, idx+1, growDynamicArrayCap(cap(a.mutated), idx+1))
 			copy(grown, a.mutated)
 			a.mutated = grown
 		}
@@ -1002,7 +1040,7 @@ func (a *typedDynamicArray[T]) SetLen(n int) bool {
 		if n <= cap(a.mutated) {
 			a.mutated = a.mutated[:n]
 		} else {
-			grown := make([]goja.Value, n)
+			grown := make([]goja.Value, n, growDynamicArrayCap(cap(a.mutated), n))
 			copy(grown, a.mutated)
 			a.mutated = grown
 		}

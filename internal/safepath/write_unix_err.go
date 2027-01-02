@@ -13,6 +13,40 @@ func isUnixSymlinkErrno(err error) bool {
 	return errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.EMLINK)
 }
 
+type typedFallbackError struct {
+	msg     string
+	kind    error
+	pathErr *os.PathError
+}
+
+func (e *typedFallbackError) Error() string {
+	return e.msg
+}
+
+func (e *typedFallbackError) Is(target error) bool {
+	return target == e.kind
+}
+
+func (e *typedFallbackError) Unwrap() error {
+	return e.pathErr
+}
+
+func parentSymlinkError(op, cleanTarget string) error {
+	return &typedFallbackError{
+		msg:     fmt.Sprintf("%s %s: refusing to follow symlink", op, cleanTarget),
+		kind:    ErrDirSymlink,
+		pathErr: &os.PathError{Op: op, Path: cleanTarget, Err: syscall.ELOOP},
+	}
+}
+
+func parentNotDirError(op, cleanTarget, parent string) error {
+	return &typedFallbackError{
+		msg:     fmt.Sprintf("%s %s: parent %q is not a directory", op, cleanTarget, parent),
+		kind:    ErrNotDirectory,
+		pathErr: &os.PathError{Op: op, Path: cleanTarget, Err: syscall.ENOTDIR},
+	}
+}
+
 // mapUnixWriteOpenError maps Unix open/openat errno values for special files,
 // directories, and symlinks to consistent write error messages. It returns
 // (mappedErr, true) when err matches ENXIO, EISDIR, ELOOP, or EMLINK, or

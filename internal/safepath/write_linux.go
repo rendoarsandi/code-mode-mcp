@@ -604,7 +604,11 @@ func (r *Root) openReadOnlyLeafFD(cleanTarget, relPath string) (int, error) {
 
 func formatLstatError(path string, err error) error {
 	if errors.Is(err, syscall.ELOOP) {
-		return fmt.Errorf("lstat %s: refusing to follow symlink: %w", path, err)
+		return &typedFallbackError{
+			msg:     fmt.Sprintf("lstat %s: refusing to follow symlink: %v", path, err),
+			kind:    ErrDirSymlink,
+			pathErr: &os.PathError{Op: "lstat", Path: path, Err: err},
+		}
 	}
 	return &os.PathError{Op: "lstat", Path: path, Err: err}
 }

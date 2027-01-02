@@ -870,11 +870,11 @@ func TestDecodeRPCJobSinglePassAndFallbackEdgeCases(t *testing.T) {
 		if resp == nil || resp.Error != nil {
 			t.Fatalf("expected success response, got %+v", resp)
 		}
-		resMap := resp.Result.(map[string]any)
-		if resMap["isError"] != false {
-			t.Fatalf("expected isError=false, got %+v", resMap)
+		resVal, ok := resp.Result.(mcpCodeToolResult)
+		if !ok || resVal.IsError {
+			t.Fatalf("expected mcpCodeToolResult with isError=false, got %+v", resp.Result)
 		}
-		text := resMap["content"].([]map[string]any)[0]["text"].(string)
+		text := resVal.Content[0].Text
 		if !strings.Contains(text, "hello-single-pass") {
 			t.Fatalf("expected sample.txt content, got %s", text)
 		}
@@ -917,7 +917,7 @@ func TestDecodeRPCJobSinglePassAndFallbackEdgeCases(t *testing.T) {
 		if resp == nil || resp.Error != nil {
 			t.Fatalf("unexpected RPC error: %+v", resp)
 		}
-		text := resp.Result.(map[string]any)["content"].([]map[string]any)[0]["text"].(string)
+		text := resp.Result.(mcpCodeToolResult).Content[0].Text
 		if !strings.Contains(text, `"hasSh":false`) || !strings.Contains(text, `"hasWrite":false`) {
 			t.Fatalf("expected read-only bindings enforced, got %s", text)
 		}
@@ -945,11 +945,11 @@ func TestDecodeRPCJobSinglePassAndFallbackEdgeCases(t *testing.T) {
 		if resp == nil || resp.Error != nil {
 			t.Fatalf("unexpected RPC error on single-pass code_exec: %+v", resp)
 		}
-		resMap := resp.Result.(map[string]any)
-		if resMap["isError"] != false {
-			t.Fatalf("expected isError=false on single-pass code_exec, got %+v", resMap)
+		resVal, ok := resp.Result.(mcpCodeToolResult)
+		if !ok || resVal.IsError {
+			t.Fatalf("expected isError=false on single-pass code_exec, got %+v", resp.Result)
 		}
-		text := resMap["content"].([]map[string]any)[0]["text"].(string)
+		text := resVal.Content[0].Text
 		if !strings.Contains(text, `"hasSh":true`) || !strings.Contains(text, `"hasWrite":true`) {
 			t.Fatalf("expected read-write bindings on single-pass code_exec, got %s", text)
 		}
@@ -959,11 +959,11 @@ func TestDecodeRPCJobSinglePassAndFallbackEdgeCases(t *testing.T) {
 		if fbResp == nil || fbResp.Error != nil {
 			t.Fatalf("unexpected RPC error on fallback code_exec: %+v", fbResp)
 		}
-		fbResMap := fbResp.Result.(map[string]any)
-		if fbResMap["isError"] != false {
-			t.Fatalf("expected isError=false on fallback code_exec, got %+v", fbResMap)
+		fbResVal, ok := fbResp.Result.(mcpCodeToolResult)
+		if !ok || fbResVal.IsError {
+			t.Fatalf("expected isError=false on fallback code_exec, got %+v", fbResp.Result)
 		}
-		fbText := fbResMap["content"].([]map[string]any)[0]["text"].(string)
+		fbText := fbResVal.Content[0].Text
 		if !strings.Contains(fbText, `"hasSh":true`) || !strings.Contains(fbText, `"hasWrite":true`) {
 			t.Fatalf("expected read-write bindings on fallback code_exec, got %s", fbText)
 		}
@@ -985,11 +985,11 @@ func TestDecodeRPCJobSinglePassAndFallbackEdgeCases(t *testing.T) {
 			if resp == nil || resp.Error != nil {
 				t.Fatalf("unexpected RPC error for %s: %+v", toolName, resp)
 			}
-			resMap := resp.Result.(map[string]any)
-			if resMap["isError"] != false {
-				t.Fatalf("expected isError=false for %s, got %+v", toolName, resMap)
+			resVal, ok := resp.Result.(mcpCodeToolResult)
+			if !ok || resVal.IsError {
+				t.Fatalf("expected isError=false for %s, got %+v", toolName, resp.Result)
 			}
-			return resMap["content"].([]map[string]any)[0]["text"].(string)
+			return resVal.Content[0].Text
 		}
 
 		// 1. Seed a persistent global in the code_read (ro:) VM session.

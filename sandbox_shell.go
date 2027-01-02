@@ -217,6 +217,11 @@ func parseShellCheckOpts(vm *goja.Runtime, optsVal goja.Value, label string, all
 			opts.timeoutMs = n
 		}
 	} else {
+		_, isStr := asJSString(optsVal)
+		isRe := isJSRegExp(optsVal)
+		if !isStr && !isRe {
+			panic(vm.NewTypeError(fmt.Sprintf("%s: second argument must be an options object, regex string, or RegExp", label)))
+		}
 		_, opts.filterRe = parseRegexArgWithLabel(vm, optsVal, label, "filter argument")
 	}
 	return opts

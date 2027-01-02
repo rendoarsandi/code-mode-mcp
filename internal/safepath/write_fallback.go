@@ -295,10 +295,10 @@ func walkParentDirs(rootPath, cleanTarget string, dirSegs []string, createMissin
 			return createdParents, err
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
-			return createdParents, fmt.Errorf("%s %s: refusing to follow symlink", op, cleanTarget)
+			return createdParents, parentSymlinkError(op, cleanTarget)
 		}
 		if !fi.IsDir() {
-			return createdParents, fmt.Errorf("%s %s: parent %q is not a directory", op, cleanTarget, cur)
+			return createdParents, parentNotDirError(op, cleanTarget, cur)
 		}
 	}
 	return createdParents, nil

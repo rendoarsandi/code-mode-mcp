@@ -15,9 +15,10 @@ import (
 )
 
 const (
-	readSmartMinWindowBytes = 4096
-	readSmartMaxWindowBytes = 16384
-	maxReadSmartPoolBytes   = 256 * 1024
+	readSmartMinWindowBytes     = 4096
+	readSmartMaxWindowBytes     = 16384
+	maxReadSmartPoolBytes       = 256 * 1024
+	maxReadSmartSymbolFileBytes = maxReadSmartPoolBytes
 )
 
 var readSmartBufPool sync.Pool
@@ -82,8 +83,12 @@ func (s *sandbox) readSmartBoundedFromOpenFile(f io.ReadSeeker, rel string, file
 	}
 	windowCap := int64(min(max(budget, readSmartMinWindowBytes), readSmartMaxWindowBytes))
 
+	wantBoundedSymbols := opts.Symbols && supportsSymbolExtraction(rel)
 	headCap := windowCap
-	if opts.HeadLines <= 0 {
+	if wantBoundedSymbols && headCap < 32*1024 {
+		headCap = 32 * 1024
+	}
+	if opts.HeadLines <= 0 && !wantBoundedSymbols {
 		headCap = 0
 	}
 	headCap = min(headCap, fileSize)
@@ -178,16 +183,37 @@ func (s *sandbox) readSmartBoundedFromOpenFile(f io.ReadSeeker, rel string, file
 	headBytes, headCount := trimBoundedHeadBytes(headBuf, opts.HeadLines, int64(len(headBuf)) < fileSize)
 	tailBytes, tailCount := trimBoundedTailBytes(tailBuf, true, opts.TailLines)
 
-	entry := readSmartEntry{
-		Rel:       rel,
-		Bounded:   true,
-		ByteSize:  fileSize,
-		HeadBytes: headBytes,
-		HeadCount: headCount,
-		TailBytes: tailBytes,
-		TailCount: tailCount,
+	var (
+		syms       []symbolInfo
+		symPtr     *[]symbolInfo
+		symsReady  bool
+	)
+	if wantBoundedSymbols && len(headBuf) > 0 {
+		symSlice := headBuf
+		if int64(len(headBuf)) < fileSize {
+			if lastNL := bytes.LastIndexByte(headBuf, '\n'); lastNL > 0 {
+				symSlice = headBuf[:lastNL]
+			}
+		}
+		symPtr = getSymbolScratch()
+		syms = extractSymbolsFromBytesInto(rel, symSlice, *symPtr)
+		*symPtr = syms
+		symsReady = true
 	}
-	if headCount > 0 && headBufPtr != nil {
+
+	entry := readSmartEntry{
+		Rel:          rel,
+		Bounded:      true,
+		ByteSize:     fileSize,
+		HeadBytes:    headBytes,
+		HeadCount:    headCount,
+		TailBytes:    tailBytes,
+		TailCount:    tailCount,
+		Symbols:      syms,
+		pooledSyms:   symPtr,
+		SymbolsReady: symsReady,
+	}
+	if (headCount > 0 || len(syms) > 0) && headBufPtr != nil {
 		entry.pooledBuf = headBufPtr
 		headBufPtr = nil
 	}
@@ -212,7 +238,8 @@ func (s *sandbox) readSmartEntry(abs, rel string, opts readSmartOptions, shareHi
 	defer rf.Close()
 
 	size := rf.Size()
-	needsSymbols := opts.Symbols && supportsSymbolExtraction(rel)
+	symbolFileCap := max(int64(opts.MaxBytes), int64(maxReadSmartSymbolFileBytes))
+	needsSymbols := opts.Symbols && supportsSymbolExtraction(rel) && size <= symbolFileCap
 	if !needsSymbols && size > int64(opts.MaxBytes) {
 		return s.readSmartBoundedFromOpenFile(&rf, rel, size, opts, shareHint)
 	}
@@ -225,10 +252,15 @@ func (s *sandbox) readSmartEntry(abs, rel string, opts readSmartOptions, shareHi
 		bufPtr = getReadSmartBuf()
 		dst = *bufPtr
 	}
-	data, _, _, err := s.readRegularFileBoundedInto(&rf, size, dst, 0, false, true, true)
+	readLimit := symbolFileCap
+	data, _, truncated, err := s.readRegularFileBoundedInto(&rf, size, dst, readLimit, false, true, true)
 	if err != nil {
 		putReadSmartBuf(bufPtr)
 		return readSmartEntry{}, err
+	}
+	if truncated {
+		putReadSmartBuf(bufPtr)
+		return s.readSmartBoundedFromOpenFile(&rf, rel, size, opts, shareHint)
 	}
 	if bufPtr != nil {
 		*bufPtr = data

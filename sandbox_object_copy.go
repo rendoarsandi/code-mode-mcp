@@ -662,11 +662,20 @@ func (r *biRewriter) walkParamsWithObjectRest(pl *ast.ParameterList, decls *[]st
 }
 
 func (r *biRewriter) walkBlockWithPreamble(blk *ast.BlockStatement, decls []string) {
+	r.walkBlockWithPreambleAndVars(blk, decls, nil)
+}
+
+func (r *biRewriter) walkBlockWithPreambleAndVars(blk *ast.BlockStatement, decls []string, varNames *[]string) {
 	if blk == nil || r.err != nil {
 		return
 	}
-	if len(decls) == 0 {
-		r.walkStmts(blk.List)
+	editMark := len(r.edits)
+	r.walkStmts(blk.List)
+	var vars []string
+	if varNames != nil {
+		vars = *varNames
+	}
+	if len(decls) == 0 && len(vars) == 0 {
 		return
 	}
 	insertAt := int(blk.Idx0())
@@ -688,20 +697,37 @@ func (r *biRewriter) walkBlockWithPreamble(blk *ast.BlockStatement, decls []stri
 			insertAt++
 		}
 	}
-	r.addEdit(insertAt, insertAt, " let "+strings.Join(decls, ", ")+"; ")
-	r.walkStmts(blk.List)
+	var preamble strings.Builder
+	if len(decls) > 0 {
+		preamble.WriteString(" let ")
+		preamble.WriteString(strings.Join(decls, ", "))
+		preamble.WriteString("; ")
+	}
+	if len(vars) > 0 {
+		preamble.WriteString(" var ")
+		preamble.WriteString(strings.Join(vars, ", "))
+		preamble.WriteString("; ")
+	}
+	r.insertEditAt(editMark, insertAt, insertAt, preamble.String())
 }
 
 func (r *biRewriter) walkExprBodyWithPreamble(body *ast.ExpressionBody, decls []string) {
+	r.walkExprBodyWithPreambleAndVars(body, decls, nil)
+}
+
+func (r *biRewriter) walkExprBodyWithPreambleAndVars(body *ast.ExpressionBody, decls []string, varNames *[]string) {
 	if body == nil || r.err != nil {
-		return
-	}
-	if len(decls) == 0 {
-		r.walkExpr(body.Expression)
 		return
 	}
 	mark := len(r.edits)
 	s, e := r.walkExpr(body.Expression)
+	var vars []string
+	if varNames != nil {
+		vars = *varNames
+	}
+	if len(decls) == 0 && len(vars) == 0 {
+		return
+	}
 	exprCode := r.render(s, e, mark)
 	r.edits = r.edits[:mark]
 	bs, be := int(body.Idx0())-1, int(body.Idx1())-1
@@ -721,7 +747,22 @@ func (r *biRewriter) walkExprBodyWithPreamble(body *ast.ExpressionBody, decls []
 		}
 		break
 	}
-	r.addEdit(bs, be, "{ let "+strings.Join(decls, ", ")+"; return ("+exprCode+"); }")
+	var preamble strings.Builder
+	preamble.WriteString("{ ")
+	if len(decls) > 0 {
+		preamble.WriteString("let ")
+		preamble.WriteString(strings.Join(decls, ", "))
+		preamble.WriteString("; ")
+	}
+	if len(vars) > 0 {
+		preamble.WriteString("var ")
+		preamble.WriteString(strings.Join(vars, ", "))
+		preamble.WriteString("; ")
+	}
+	preamble.WriteString("return (")
+	preamble.WriteString(exprCode)
+	preamble.WriteString("); }")
+	r.addEdit(bs, be, preamble.String())
 }
 
 func (r *biRewriter) walkForEachWithObjectRest(into ast.ForInto, source ast.Expression, body ast.Statement) {

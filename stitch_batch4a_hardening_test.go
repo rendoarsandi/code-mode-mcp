@@ -28,12 +28,26 @@ func TestStitchBatch4aHardening(t *testing.T) {
 			}
 		}
 
-		// Static Object.* and prototype/dynamic forms must STILL escalate to hardeningAll.
+		// Baseline-wrapped static Object.* calls stay on the fast path without hardeningAll.
 		for _, src := range []string{
 			`Object.entries({})`,
 			`Object.values({})`,
 			`Object.freeze({})`,
 			`Object.create(null)`,
+		} {
+			prog, err := parser.ParseFile(nil, "p.js", src, 0)
+			if err != nil {
+				t.Fatalf("parse %q: %v", src, err)
+			}
+			if f := scanASTHardening(prog); f != 0 {
+				t.Fatalf("%q should not escalate to hardeningAll, got %d", src, f)
+			}
+		}
+
+		// Reflective/mutator Object.* and prototype/dynamic forms must STILL escalate to hardeningAll.
+		for _, src := range []string{
+			`Object.defineProperty({}, "a", { value: 1 })`,
+			`Object.setPrototypeOf({}, null)`,
 			`const o = Object; o.entries({})`,
 			`({}).constructor`,
 			`({}).__proto__`,

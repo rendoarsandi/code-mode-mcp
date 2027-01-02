@@ -4616,7 +4616,13 @@ func appendTabularFloat(b *strings.Builder, f float64, bits int) bool {
 	return true
 }
 
-func appendTabularCell(b *strings.Builder, v any) bool {
+const tabularMaxArrayCellItems = 64
+
+func hasTSVArrayElemUnsafeChar(s string) bool {
+	return strings.ContainsAny(s, "\r\n\t,[]")
+}
+
+func appendTabularScalarAtom(b *strings.Builder, v any, inArray bool) bool {
 	switch x := v.(type) {
 	case nil:
 		b.WriteString("null")
@@ -4629,7 +4635,11 @@ func appendTabularCell(b *strings.Builder, v any) bool {
 		}
 		return true
 	case string:
-		if hasTSVUnsafeChar(x) {
+		if inArray {
+			if hasTSVArrayElemUnsafeChar(x) {
+				return false
+			}
+		} else if hasTSVUnsafeChar(x) {
 			return false
 		}
 		b.WriteString(x)
@@ -4677,6 +4687,105 @@ func appendTabularCell(b *strings.Builder, v any) bool {
 		return appendTabularFloat(b, x, 64)
 	case float32:
 		return appendTabularFloat(b, float64(x), 32)
+	default:
+		return false
+	}
+}
+
+func appendTabularCell(b *strings.Builder, v any) bool {
+	if appendTabularScalarAtom(b, v, false) {
+		return true
+	}
+	switch x := v.(type) {
+	case []string:
+		if len(x) > tabularMaxArrayCellItems {
+			return false
+		}
+		b.WriteByte('[')
+		for i, item := range x {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			if hasTSVArrayElemUnsafeChar(item) {
+				return false
+			}
+			b.WriteString(item)
+		}
+		b.WriteByte(']')
+		return true
+	case []int:
+		if len(x) > tabularMaxArrayCellItems {
+			return false
+		}
+		b.WriteByte('[')
+		for i, item := range x {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			appendInt(b, int64(item))
+		}
+		b.WriteByte(']')
+		return true
+	case []int64:
+		if len(x) > tabularMaxArrayCellItems {
+			return false
+		}
+		b.WriteByte('[')
+		for i, item := range x {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			appendInt(b, item)
+		}
+		b.WriteByte(']')
+		return true
+	case []float64:
+		if len(x) > tabularMaxArrayCellItems {
+			return false
+		}
+		b.WriteByte('[')
+		for i, item := range x {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			if !appendTabularFloat(b, item, 64) {
+				return false
+			}
+		}
+		b.WriteByte(']')
+		return true
+	case []bool:
+		if len(x) > tabularMaxArrayCellItems {
+			return false
+		}
+		b.WriteByte('[')
+		for i, item := range x {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			if item {
+				b.WriteString("true")
+			} else {
+				b.WriteString("false")
+			}
+		}
+		b.WriteByte(']')
+		return true
+	case []any:
+		if len(x) > tabularMaxArrayCellItems {
+			return false
+		}
+		b.WriteByte('[')
+		for i, item := range x {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			if !appendTabularScalarAtom(b, item, true) {
+				return false
+			}
+		}
+		b.WriteByte(']')
+		return true
 	default:
 		return false
 	}
@@ -4870,6 +4979,68 @@ func tabularScalarJSONLen(val any) (int, bool) {
 	case uint32:
 		var buf [24]byte
 		return len(strconv.AppendUint(buf[:0], uint64(v), 10)), true
+	case []string:
+		total := 2
+		for i, item := range v {
+			if i > 0 {
+				total++
+			}
+			l, ok := tabularStringJSONLen(item)
+			if !ok {
+				return 0, false
+			}
+			total += l
+		}
+		return total, true
+	case []int:
+		total := 2
+		for i, item := range v {
+			if i > 0 {
+				total++
+			}
+			total += decimalLen(item)
+		}
+		return total, true
+	case []int64:
+		total := 2
+		var buf [24]byte
+		for i, item := range v {
+			if i > 0 {
+				total++
+			}
+			total += len(strconv.AppendInt(buf[:0], item, 10))
+		}
+		return total, true
+	case []bool:
+		total := 2
+		for i, item := range v {
+			if i > 0 {
+				total++
+			}
+			if item {
+				total += 4
+			} else {
+				total += 5
+			}
+		}
+		return total, true
+	case []any:
+		total := 2
+		for i, item := range v {
+			if i > 0 {
+				total++
+			}
+			switch item.(type) {
+			case []any, []string, []int, []int64, []float64, []bool:
+				return 0, false
+			}
+			l, ok := tabularScalarJSONLen(item)
+			if !ok {
+				return 0, false
+			}
+			total += l
+		}
+		return total, true
 	default:
 		return 0, false
 	}

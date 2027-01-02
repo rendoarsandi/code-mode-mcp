@@ -190,7 +190,7 @@ func applySearchOptsObject(vm *goja.Runtime, ctx context.Context, obj *goja.Obje
 	}
 }
 
-func applySearchSecondArg(vm *goja.Runtime, ctx context.Context, arg1 goja.Value, sig, argLabel string, spec searchOptSpec, res *searchCallOpts) {
+func applySearchSecondArg(vm *goja.Runtime, ctx context.Context, arg1 goja.Value, sig, argLabel string, spec searchOptSpec, res *searchCallOpts) bool {
 	if argLabel == "" {
 		argLabel = "second argument"
 	}
@@ -199,18 +199,18 @@ func applySearchSecondArg(vm *goja.Runtime, ctx context.Context, arg1 goja.Value
 	}
 	if obj, ok := isJSPlainObject(arg1); ok {
 		applySearchOptsObject(vm, ctx, obj, sig, spec, res)
-		return
+		return false
 	}
 	if s, ok := asJSString(arg1); ok {
 		if s != "" {
 			res.globPat = s
 			res.hasGlobArg = true
 		}
-		return
+		return true
 	}
 	if n, ok := asJSPositiveInt(arg1); ok {
 		res.maxCount = n
-		return
+		return false
 	}
 	panic(vm.NewTypeError(sig + ": " + argLabel + " must be a glob string, options object, or positive integer"))
 }
@@ -235,15 +235,30 @@ func parseSearchCallOpts(vm *goja.Runtime, ctx context.Context, args []goja.Valu
 }
 
 func parseSearchCallOptsWithLabels(vm *goja.Runtime, ctx context.Context, args []goja.Value, sig string, defaultMax int, spec searchOptSpec, secondLabel, thirdLabel string) searchCallOpts {
+	for i := 3; i < len(args); i++ {
+		if !goja.IsUndefined(args[i]) && !goja.IsNull(args[i]) {
+			panic(vm.NewTypeError(sig + " accepts at most 3 arguments (combine glob, limit, and other options into a single options object)"))
+		}
+	}
 	res := searchCallOpts{
 		globPat:  "**/*",
 		maxCount: defaultMax,
 		maxLines: 200,
 	}
+	secondAllowsThird := true
 	if len(args) >= 2 && !goja.IsUndefined(args[1]) && !goja.IsNull(args[1]) {
-		applySearchSecondArg(vm, ctx, args[1], sig, secondLabel, spec, &res)
+		secondAllowsThird = applySearchSecondArg(vm, ctx, args[1], sig, secondLabel, spec, &res)
 	}
 	if len(args) >= 3 && !goja.IsUndefined(args[2]) && !goja.IsNull(args[2]) {
+		if !secondAllowsThird {
+			if thirdLabel == "" {
+				thirdLabel = "third argument"
+			}
+			if secondLabel == "" {
+				secondLabel = "second argument"
+			}
+			panic(vm.NewTypeError(sig + ": " + thirdLabel + " cannot be passed after a " + secondLabel + " options object or limit (combine options into one object)"))
+		}
 		applySearchThirdArg(vm, ctx, args[2], sig, thirdLabel, spec, &res)
 	}
 	return res

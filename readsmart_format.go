@@ -530,14 +530,85 @@ func appendReadSmartBoundedOutline(b *strings.Builder, rel string, byteSize int6
 	return b.Len() - startLen
 }
 
+func appendReadSmartSymbolsBlock(b *strings.Builder, syms []symbolInfo, startLen, share, limit int, partial bool) {
+	var numBuf [24]byte
+	symLimit := startLen + (share*60)/100
+	if symLimit < b.Len()+120 {
+		symLimit = limit
+	}
+	b.WriteString("symbols (")
+	b.Write(strconv.AppendInt(numBuf[:0], int64(len(syms)), 10))
+	if partial {
+		b.WriteString("+ from head prefix")
+	}
+	b.WriteString("):\n")
+	var lineBuf, endBuf [24]byte
+	written := 0
+	for _, sym := range syms {
+		lineNum := strconv.AppendInt(lineBuf[:0], int64(sym.Line), 10)
+		endNum := strconv.AppendInt(endBuf[:0], int64(sym.EndLine), 10)
+		var displayLen int
+		if sym.Receiver != "" {
+			displayLen = len(sym.Receiver) + 1 + len(sym.Name)
+		} else {
+			displayLen = len(sym.Name) + len(sym.Signature)
+		}
+		// "  " (2) + sym.Kind + " " (1) + display + " (" (2) + lineNum + "-" (1) + endNum + ")\n" (2)
+		need := 8 + len(sym.Kind) + displayLen + len(lineNum) + len(endNum)
+		if b.Len()+need > symLimit && written > 0 {
+			b.WriteString("  ... (+")
+			b.Write(strconv.AppendInt(numBuf[:0], int64(len(syms)-written), 10))
+			if partial {
+				b.WriteString("+")
+			}
+			b.WriteString(" more symbols)\n")
+			break
+		}
+		b.WriteString("  ")
+		b.WriteString(sym.Kind)
+		b.WriteByte(' ')
+		if sym.Receiver != "" {
+			b.WriteString(sym.Receiver)
+			b.WriteByte('.')
+			b.WriteString(sym.Name)
+		} else {
+			b.WriteString(sym.Name)
+			b.WriteString(sym.Signature)
+		}
+		b.WriteString(" (")
+		b.Write(lineNum)
+		b.WriteByte('-')
+		b.Write(endNum)
+		b.WriteString(")\n")
+		written++
+	}
+}
+
 func appendReadSmartBoundedOutlineFromBytes(b *strings.Builder, rel string, byteSize int64, headBytes []byte, headCount int, tailBytes []byte, tailCount int, share int, opts readSmartOptions) int {
+	return appendReadSmartBoundedOutlineWithSymbolsFromBytes(b, rel, byteSize, headBytes, headCount, tailBytes, tailCount, nil, share, opts)
+}
+
+func appendReadSmartBoundedOutlineWithSymbolsFromBytes(b *strings.Builder, rel string, byteSize int64, headBytes []byte, headCount int, tailBytes []byte, tailCount int, syms []symbolInfo, share int, opts readSmartOptions) int {
 	startLen := b.Len()
+	limit := startLen + share
 	var numBuf [24]byte
 	b.WriteString("=== ")
 	b.WriteString(rel)
 	b.WriteString(" (")
 	b.Write(strconv.AppendInt(numBuf[:0], byteSize, 10))
 	b.WriteString(" bytes) [outline — use fs.readFn/fs.readLines] ===\n")
+
+	if opts.Symbols && len(syms) > 0 {
+		appendReadSmartSymbolsBlock(b, syms, startLen, share, limit, true)
+		if opts.HeadLines > 0 && headCount > 0 && limit-b.Len() >= 120 {
+			headEnd := min(opts.HeadLines, headCount)
+			b.WriteString("--- head (1..")
+			b.Write(strconv.AppendInt(numBuf[:0], int64(headEnd), 10))
+			b.WriteString(") ---\n")
+			appendBoundedNumberedLinesFromBytes(b, headBytes, 1, headEnd, limit)
+		}
+		return b.Len() - startLen
+	}
 
 	headEnd := min(opts.HeadLines, headCount)
 	hasTail := opts.TailLines > 0 && tailCount > 0
@@ -643,50 +714,7 @@ func appendReadSmartOutlineWithSymbolsFrom(b *strings.Builder, rel, text string,
 	}
 
 	if len(syms) > 0 {
-		symLimit := startLen + (share*60)/100
-		if symLimit < b.Len()+120 {
-			symLimit = limit
-		}
-		b.WriteString("symbols (")
-		b.Write(strconv.AppendInt(numBuf[:0], int64(len(syms)), 10))
-		b.WriteString("):\n")
-		var lineBuf, endBuf [24]byte
-		written := 0
-		for _, sym := range syms {
-			lineNum := strconv.AppendInt(lineBuf[:0], int64(sym.Line), 10)
-			endNum := strconv.AppendInt(endBuf[:0], int64(sym.EndLine), 10)
-			var displayLen int
-			if sym.Receiver != "" {
-				displayLen = len(sym.Receiver) + 1 + len(sym.Name)
-			} else {
-				displayLen = len(sym.Name) + len(sym.Signature)
-			}
-			// "  " (2) + sym.Kind + " " (1) + display + " (" (2) + lineNum + "-" (1) + endNum + ")\n" (2)
-			need := 8 + len(sym.Kind) + displayLen + len(lineNum) + len(endNum)
-			if b.Len()+need > symLimit && written > 0 {
-				b.WriteString("  ... (+")
-				b.Write(strconv.AppendInt(numBuf[:0], int64(len(syms)-written), 10))
-				b.WriteString(" more symbols)\n")
-				break
-			}
-			b.WriteString("  ")
-			b.WriteString(sym.Kind)
-			b.WriteByte(' ')
-			if sym.Receiver != "" {
-				b.WriteString(sym.Receiver)
-				b.WriteByte('.')
-				b.WriteString(sym.Name)
-			} else {
-				b.WriteString(sym.Name)
-				b.WriteString(sym.Signature)
-			}
-			b.WriteString(" (")
-			b.Write(lineNum)
-			b.WriteByte('-')
-			b.Write(endNum)
-			b.WriteString(")\n")
-			written++
-		}
+		appendReadSmartSymbolsBlock(b, syms, startLen, share, limit, false)
 		if opts.HeadLines > 0 && limit-b.Len() >= 120 {
 			headEnd := min(opts.HeadLines, lineCount)
 			b.WriteString("--- head (1..")
@@ -819,7 +847,7 @@ func appendReadSmartSection(b *strings.Builder, p readSmartPrepared, share int, 
 		if p.entry.HeadLines != nil || p.entry.TailLines != nil {
 			return appendReadSmartBoundedOutline(b, p.entry.Rel, p.entry.ByteSize, p.entry.HeadLines, p.entry.TailLines, share, opts)
 		}
-		return appendReadSmartBoundedOutlineFromBytes(b, p.entry.Rel, p.entry.ByteSize, p.entry.HeadBytes, p.entry.HeadCount, p.entry.TailBytes, p.entry.TailCount, share, opts)
+		return appendReadSmartBoundedOutlineWithSymbolsFromBytes(b, p.entry.Rel, p.entry.ByteSize, p.entry.HeadBytes, p.entry.HeadCount, p.entry.TailBytes, p.entry.TailCount, p.entry.Symbols, share, opts)
 	}
 	if p.isSmall && p.fullHeaderLen+p.fullBodyLen+1 <= share {
 		writeReadSmartFullHeader(b, p.entry.Rel, p.lineCount, len(p.entry.Data))

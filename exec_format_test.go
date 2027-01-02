@@ -5756,9 +5756,9 @@ func TestExecFormatTabularSliceEdgeCaseFallbacks(t *testing.T) {
 		{
 			name: "nested_slice_value",
 			val: []map[string]any{
-				{"a": 1, "tags": []string{"x"}},
-				{"a": 2, "tags": []string{"y"}},
-				{"a": 3, "tags": []string{"z"}},
+				{"a": 1, "tags": [][]string{{"x"}}},
+				{"a": 2, "tags": [][]string{{"y"}}},
+				{"a": 3, "tags": [][]string{{"z"}}},
 			},
 		},
 		{

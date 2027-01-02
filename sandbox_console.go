@@ -15,7 +15,7 @@ var consoleDescriptor = newHostAPIDescriptor(
 		sb := getSB()
 		parts := make([]string, len(call.Arguments))
 		for i, a := range call.Arguments {
-			parts[i] = formatJSVal(a)
+			parts[i] = formatJSValCompact(a)
 		}
 		sb.scratch.Write(strings.Join(parts, " "))
 		return goja.Undefined()
@@ -71,7 +71,7 @@ func bindConsoleAPIs(vm *goja.Runtime, getSB func() *sandbox) {
 		sb := getSB()
 		parts := make([]string, len(call.Arguments))
 		for i, a := range call.Arguments {
-			parts[i] = formatJSVal(a)
+			parts[i] = formatJSValCompact(a)
 		}
 		line := strings.Join(parts, " ")
 		sb.out.WriteString(line + "\n")

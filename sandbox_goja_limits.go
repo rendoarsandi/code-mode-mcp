@@ -3077,6 +3077,14 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 			if l <= 1 {
 				return o
 			}
+			if canDelegateNativeArray(o, l) {
+				budget.checkDeadline(vm)
+				res, err := origSort(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
+			}
 
 			var items []goja.Value
 			var undefCount int64
@@ -3832,6 +3840,14 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 			l := toJSLength(o.Get("length"))
 			if l > maxElems {
 				throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.toSorted", maxBytes)
+			}
+			if canDelegateNativeArray(o, l) {
+				budget.checkDeadline(vm)
+				res, err := origToSorted(call.This, call.Arguments...)
+				if err != nil {
+					rethrowGojaErr(vm, err)
+				}
+				return res
 			}
 
 			var items []goja.Value

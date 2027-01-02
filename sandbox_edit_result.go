@@ -114,121 +114,262 @@ func (r *lazyEditResult) toMapNormalized(depth int, seen map[exportVisitKey]stru
 	return out
 }
 
+func isPlainExportScalar(v any) bool {
+	switch v.(type) {
+	case nil, string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+		return true
+	default:
+		return false
+	}
+}
+
+type exportVisitStack struct {
+	inline [8]exportVisitKey
+	n      int
+	overflow map[exportVisitKey]struct{}
+}
+
+func (s *exportVisitStack) has(k exportVisitKey) bool {
+	for i := 0; i < s.n; i++ {
+		if s.inline[i] == k {
+			return true
+		}
+	}
+	if s.overflow != nil {
+		_, ok := s.overflow[k]
+		return ok
+	}
+	return false
+}
+
+func (s *exportVisitStack) push(k exportVisitKey) bool {
+	if s.has(k) {
+		return false
+	}
+	if s.overflow != nil {
+		s.overflow[k] = struct{}{}
+		return true
+	}
+	if s.n < len(s.inline) {
+		s.inline[s.n] = k
+		s.n++
+		return true
+	}
+	s.overflow = make(map[exportVisitKey]struct{}, len(s.inline)+4)
+	for i := 0; i < s.n; i++ {
+		s.overflow[s.inline[i]] = struct{}{}
+	}
+	s.n = 0
+	s.overflow[k] = struct{}{}
+	return true
+}
+
+func (s *exportVisitStack) pop(k exportVisitKey) {
+	if s.overflow != nil {
+		delete(s.overflow, k)
+		return
+	}
+	if s.n > 0 && s.inline[s.n-1] == k {
+		s.n--
+	}
+}
+
+func (s *exportVisitStack) toMap() map[exportVisitKey]struct{} {
+	if s.overflow == nil {
+		s.overflow = make(map[exportVisitKey]struct{}, s.n+4)
+		for i := 0; i < s.n; i++ {
+			s.overflow[s.inline[i]] = struct{}{}
+		}
+		s.n = 0
+	}
+	return s.overflow
+}
+
 func normalizeExportedResult(v any, depth int) any {
-	return normalizeExportedResultSeen(v, depth, nil)
+	var stack exportVisitStack
+	out, _ := normalizeExportedFast(v, depth, &stack)
+	return out
 }
 
 func normalizeExportedResultSeen(v any, depth int, seen map[exportVisitKey]struct{}) any {
+	stack := exportVisitStack{overflow: seen}
+	out, _ := normalizeExportedFast(v, depth, &stack)
+	return out
+}
+
+func normalizeExportedFast(v any, depth int, stack *exportVisitStack) (any, bool) {
 	if v == nil {
-		return nil
+		return nil, false
 	}
 	switch x := v.(type) {
+	case string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+		if depth > maxNormalizeDepth {
+			return "[MaxDepth]", true
+		}
+		return v, false
 	case *lazyEditResult:
 		if x == nil {
-			return nil
+			return nil, true
 		}
 		key := exportVisitKey{kind: exportVisitLazyEdit, ptr: uintptr(unsafe.Pointer(x))}
-		if _, active := seen[key]; active {
-			return "[Circular]"
+		if stack.has(key) {
+			return "[Circular]", true
 		}
 		if depth > maxNormalizeDepth {
-			return "[MaxDepth]"
+			return "[MaxDepth]", true
 		}
-		if seen == nil {
-			seen = make(map[exportVisitKey]struct{})
-		}
+		seen := stack.toMap()
 		seen[key] = struct{}{}
 		defer delete(seen, key)
-		return x.toMapNormalized(depth, seen)
+		return x.toMapNormalized(depth, seen), true
 	case dynamicArrayUnwrapper:
 		key := exportVisitKey{kind: exportVisitDynamicArray, ptr: x.exportVisitPtr()}
-		if _, active := seen[key]; active {
-			return "[Circular]"
+		if stack.has(key) {
+			return "[Circular]", true
 		}
 		if depth > maxNormalizeDepth {
-			return "[MaxDepth]"
+			return "[MaxDepth]", true
 		}
-		if seen == nil {
-			seen = make(map[exportVisitKey]struct{})
-		}
+		seen := stack.toMap()
 		seen[key] = struct{}{}
 		defer delete(seen, key)
-		return x.unwrapExported(depth, seen)
+		return x.unwrapExported(depth, seen), true
 	case dynamicObjectUnwrapper:
 		key := exportVisitKey{kind: exportVisitDynamicObject, ptr: x.exportVisitPtr()}
-		if _, active := seen[key]; active {
-			return "[Circular]"
+		if stack.has(key) {
+			return "[Circular]", true
 		}
 		if depth > maxNormalizeDepth {
-			return "[MaxDepth]"
+			return "[MaxDepth]", true
 		}
-		if seen == nil {
-			seen = make(map[exportVisitKey]struct{})
-		}
+		seen := stack.toMap()
 		seen[key] = struct{}{}
 		defer delete(seen, key)
-		return x.unwrapExported(depth, seen)
+		return x.unwrapExported(depth, seen), true
 	case goja.Value:
 		if goja.IsUndefined(x) || goja.IsNull(x) {
-			return nil
+			return nil, true
 		}
 		if depth > maxNormalizeDepth {
-			return "[MaxDepth]"
+			return "[MaxDepth]", true
 		}
-		return normalizeExportedResultSeen(x.Export(), depth+1, seen)
+		out, _ := normalizeExportedFast(x.Export(), depth+1, stack)
+		return out, true
 	case map[string]any:
-		if len(x) > 0 {
+		if len(x) == 0 {
+			if depth > maxNormalizeDepth {
+				return "[MaxDepth]", true
+			}
+			return x, false
+		}
+		if depth > maxNormalizeDepth {
 			key := exportVisitKey{kind: exportVisitMap, ptr: reflect.ValueOf(x).Pointer()}
-			if _, active := seen[key]; active {
-				return "[Circular]"
+			if stack.has(key) {
+				return "[Circular]", true
 			}
-			if depth > maxNormalizeDepth {
-				return "[MaxDepth]"
-			}
-			if seen == nil {
-				seen = make(map[exportVisitKey]struct{})
-			}
-			seen[key] = struct{}{}
-			defer delete(seen, key)
-			out := make(map[string]any, len(x))
-			for k, val := range x {
-				out[k] = normalizeExportedResultSeen(val, depth+1, seen)
-			}
-			return out
+			return "[MaxDepth]", true
 		}
-		if depth > maxNormalizeDepth {
-			return "[MaxDepth]"
+		// Fast path: if all children are plain scalars and depth+1 <= maxNormalizeDepth,
+		// no cycle or normalization change is possible; reuse x directly with zero allocations.
+		childDepth := depth + 1
+		hasNonScalar := false
+		if childDepth <= maxNormalizeDepth {
+			for _, val := range x {
+				if !isPlainExportScalar(val) {
+					hasNonScalar = true
+					break
+				}
+			}
+			if !hasNonScalar {
+				return x, false
+			}
 		}
-		return x
+		key := exportVisitKey{kind: exportVisitMap, ptr: reflect.ValueOf(x).Pointer()}
+		if !stack.push(key) {
+			return "[Circular]", true
+		}
+		defer stack.pop(key)
+		var out map[string]any
+		for k, val := range x {
+			if childDepth <= maxNormalizeDepth && isPlainExportScalar(val) {
+				if out != nil {
+					out[k] = val
+				}
+				continue
+			}
+			nv, changed := normalizeExportedFast(val, childDepth, stack)
+			if changed && out == nil {
+				out = make(map[string]any, len(x))
+				for ek, ev := range x {
+					out[ek] = ev
+				}
+			}
+			if out != nil {
+				out[k] = nv
+			}
+		}
+		if out != nil {
+			return out, true
+		}
+		return x, false
 	case []any:
-		if len(x) > 0 {
-			key := exportVisitKey{kind: exportVisitSlice, ptr: reflect.ValueOf(x).Pointer(), length: len(x)}
-			if _, active := seen[key]; active {
-				return "[Circular]"
-			}
+		if len(x) == 0 {
 			if depth > maxNormalizeDepth {
-				return "[MaxDepth]"
+				return "[MaxDepth]", true
 			}
-			if seen == nil {
-				seen = make(map[exportVisitKey]struct{})
-			}
-			seen[key] = struct{}{}
-			defer delete(seen, key)
-			out := make([]any, len(x))
-			for i, val := range x {
-				out[i] = normalizeExportedResultSeen(val, depth+1, seen)
-			}
-			return out
+			return x, false
 		}
 		if depth > maxNormalizeDepth {
-			return "[MaxDepth]"
+			key := exportVisitKey{kind: exportVisitSlice, ptr: reflect.ValueOf(x).Pointer(), length: len(x)}
+			if stack.has(key) {
+				return "[Circular]", true
+			}
+			return "[MaxDepth]", true
 		}
-		return x
+		childDepth := depth + 1
+		hasNonScalar := false
+		if childDepth <= maxNormalizeDepth {
+			for _, val := range x {
+				if !isPlainExportScalar(val) {
+					hasNonScalar = true
+					break
+				}
+			}
+			if !hasNonScalar {
+				return x, false
+			}
+		}
+		key := exportVisitKey{kind: exportVisitSlice, ptr: reflect.ValueOf(x).Pointer(), length: len(x)}
+		if !stack.push(key) {
+			return "[Circular]", true
+		}
+		defer stack.pop(key)
+		var out []any
+		for i, val := range x {
+			if childDepth <= maxNormalizeDepth && isPlainExportScalar(val) {
+				if out != nil {
+					out[i] = val
+				}
+				continue
+			}
+			nv, changed := normalizeExportedFast(val, childDepth, stack)
+			if changed && out == nil {
+				out = make([]any, len(x))
+				copy(out, x[:i])
+			}
+			if out != nil {
+				out[i] = nv
+			}
+		}
+		if out != nil {
+			return out, true
+		}
+		return x, false
 	default:
 		if depth > maxNormalizeDepth {
-			return "[MaxDepth]"
+			return "[MaxDepth]", true
 		}
-		return v
+		return v, false
 	}
 }
 

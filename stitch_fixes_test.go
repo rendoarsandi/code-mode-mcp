@@ -97,7 +97,7 @@ func TestParseRegexArgErrorLabels(t *testing.T) {
 		{"sh.run grep object", false, "sh.run('echo hi', { grep: {} })", "grep option must be a string or RegExp"},
 		{"sh.check filter option number", false, "sh.check('echo hi', { filter: 123 })", "filter option must be a string or RegExp"},
 		{"sh.check filter option object", false, "sh.check('echo hi', { filter: {} })", "filter option must be a string or RegExp"},
-		{"sh.check filter arg number", false, "sh.check('echo hi', 123)", "filter argument must be a string or RegExp"},
+		{"sh.check filter arg number", false, "sh.check('echo hi', 123)", "second argument must be an options object, regex string, or RegExp"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

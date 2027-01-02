@@ -468,12 +468,26 @@ func walkFiltered[T any](
 		return nil, false, nil
 	}
 
-	// Narrow traversal root when pattern has a static directory prefix.
-	walkRoot, ok := s.narrowWalkRoot(realRoot, includeGlob.StaticPrefix(), ignoreGlobs)
-	if !ok {
-		return nil, false, nil
+	// Narrow traversal roots when pattern has one or more static directory prefixes.
+	var initialTasks []walkDirTask
+	if prefixes := includeGlob.StaticPrefixes(); len(prefixes) > 1 {
+		initialTasks = make([]walkDirTask, 0, len(prefixes))
+		for _, prefix := range prefixes {
+			if wRoot, ok := s.narrowWalkRoot(realRoot, prefix, ignoreGlobs); ok {
+				initialTasks = append(initialTasks, walkDirTask{abs: wRoot, rel: prefix})
+			}
+		}
+		if len(initialTasks) == 0 {
+			return nil, false, nil
+		}
+	} else {
+		walkRelRoot := includeGlob.StaticPrefix()
+		walkRoot, ok := s.narrowWalkRoot(realRoot, walkRelRoot, ignoreGlobs)
+		if !ok {
+			return nil, false, nil
+		}
+		initialTasks = []walkDirTask{{abs: walkRoot, rel: walkRelRoot}}
 	}
-	walkRelRoot := includeGlob.StaticPrefix()
 
 	absRelStart := len(realRoot)
 	if absRelStart > 0 && realRoot[absRelStart-1] != filepath.Separator {
@@ -508,12 +522,16 @@ func walkFiltered[T any](
 	var rootOut []T
 	var rootSubdirs []walkDirTask
 	var rootRelBuf []byte
-	state.scanDir(walkDirTask{abs: walkRoot, rel: walkRelRoot}, &rootOut, &rootSubdirs, &rootRelBuf, rootDirBuf, 0)
-	for len(rootSubdirs) == 1 && !state.stopped.Load() {
-		next := rootSubdirs[0]
-		rootSubdirs[0] = walkDirTask{}
-		rootSubdirs = rootSubdirs[:0]
-		state.scanDir(next, &rootOut, &rootSubdirs, &rootRelBuf, rootDirBuf, 0)
+	if len(initialTasks) == 1 {
+		state.scanDir(initialTasks[0], &rootOut, &rootSubdirs, &rootRelBuf, rootDirBuf, 0)
+		for len(rootSubdirs) == 1 && !state.stopped.Load() {
+			next := rootSubdirs[0]
+			rootSubdirs[0] = walkDirTask{}
+			rootSubdirs = rootSubdirs[:0]
+			state.scanDir(next, &rootOut, &rootSubdirs, &rootRelBuf, rootDirBuf, 0)
+		}
+	} else {
+		rootSubdirs = initialTasks
 	}
 
 	workers := min(runtime.GOMAXPROCS(0), maxWaveWorkers)

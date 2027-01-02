@@ -1363,14 +1363,23 @@ func TestOutputIdCacheScopingAndContainment(t *testing.T) {
 	}); badChkWS.Error == "" || strings.Contains(badChkWS.Stdout, "CHK_CANARY_SECRET") {
 		t.Fatalf("cross-workspace sh.check outputId read should fail: err=%q", badChkWS.Error)
 	}
-	// Pure code_read({ outputId, sessionId }) without Cwd must resolve rw: sticky cwd
-	// without allocating a ro: session VM or resetting an existing rw: session.
+	// Combining outputId with resetSession must fail fast without allocating ro: or resetting rw:.
 	roKey := sessionPoolKey("chk-sess-"+t.Name(), true)
-	if okNoCwd := runCodeExec(ExecRequest{
+	if badReset := runCodeExec(ExecRequest{
 		ConfiguredRoot: allowed,
 		ReadOnly:       true,
 		SessionId:      "chk-sess-" + t.Name(),
 		ResetSession:   true,
+		OutputId:       chkID,
+	}); badReset.Error == "" || !strings.Contains(badReset.Error, "outputId cannot be combined") {
+		t.Fatalf("expected conflict error when combining outputId with resetSession, got: err=%q stdout=%q", badReset.Error, badReset.Stdout)
+	}
+	// Pure code_read({ outputId, sessionId }) without Cwd must resolve rw: sticky cwd
+	// without allocating a ro: session VM or resetting an existing rw: session.
+	if okNoCwd := runCodeExec(ExecRequest{
+		ConfiguredRoot: allowed,
+		ReadOnly:       true,
+		SessionId:      "chk-sess-" + t.Name(),
 		OutputId:       chkID,
 	}); okNoCwd.Error != "" || !strings.Contains(okNoCwd.Stdout, "CHK_CANARY_SECRET") {
 		t.Fatalf("outputId continuation without Cwd failed: err=%q stdout=%q", okNoCwd.Error, okNoCwd.Stdout)

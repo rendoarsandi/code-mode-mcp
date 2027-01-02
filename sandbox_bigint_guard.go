@@ -1282,8 +1282,27 @@ type biRewriter struct {
 	strict             bool
 	scopeDepth         int
 	tmpSeq             int
+	scopeTemps         *[]string
 	edits              []biEdit
 	err                error
+}
+
+func (r *biRewriter) allocScopeTemp() string {
+	r.tmpSeq++
+	name := fmt.Sprintf("%s_ca%d", r.helperName, r.tmpSeq)
+	if r.scopeTemps != nil {
+		*r.scopeTemps = append(*r.scopeTemps, name)
+	}
+	return name
+}
+
+func (r *biRewriter) insertEditAt(idx, start, end int, repl string) {
+	if idx < 0 || idx > len(r.edits) {
+		idx = len(r.edits)
+	}
+	r.edits = append(r.edits, biEdit{})
+	copy(r.edits[idx+1:], r.edits[idx:])
+	r.edits[idx] = biEdit{start: start, end: end, repl: repl}
 }
 
 func hasUseStrictDirective(stmts []ast.Statement) bool {
@@ -1311,6 +1330,7 @@ func rewriteSandboxAST(src string, astProg *ast.Program, helperName string, maxB
 	if astProg == nil || helperName == "" {
 		return src, nil
 	}
+	var progTemps []string
 	r := &biRewriter{
 		src:                src,
 		helperName:         helperName,
@@ -1318,12 +1338,31 @@ func rewriteSandboxAST(src string, astProg *ast.Program, helperName string, maxB
 		isInsideDirectEval: isInsideDirectEval,
 		rewriteBigInt:      rewriteBigInt,
 		strict:             hasUseStrictDirective(astProg.Body),
+		scopeTemps:         &progTemps,
 	}
 	for _, stmt := range astProg.Body {
 		r.walkStmt(stmt)
 		if r.err != nil {
 			return "", r.err
 		}
+	}
+	if len(progTemps) > 0 {
+		insertAt := 0
+		for _, st := range astProg.Body {
+			es, ok := st.(*ast.ExpressionStatement)
+			if !ok {
+				break
+			}
+			sl, ok := es.Expression.(*ast.StringLiteral)
+			if !ok || sl.Value.String() != "use strict" {
+				break
+			}
+			insertAt = int(st.Idx1()) - 1
+			if insertAt < len(r.src) && r.src[insertAt] == ';' {
+				insertAt++
+			}
+		}
+		r.insertEditAt(0, insertAt, insertAt, " var "+strings.Join(progTemps, ", ")+"; ")
 	}
 	if len(r.edits) == 0 {
 		return src, nil
@@ -1934,12 +1973,16 @@ func (r *biRewriter) walkFunc(fn *ast.FunctionLiteral) {
 		r.evalShadowed = true
 	}
 	var paramRestDecls []string
+	var fnTemps []string
+	prevTemps := r.scopeTemps
+	r.scopeTemps = &fnTemps
 	if fn.ParameterList != nil {
 		r.walkParamsWithObjectRest(fn.ParameterList, &paramRestDecls)
 	}
 	if fn.Body != nil {
-		r.walkBlockWithPreamble(fn.Body, paramRestDecls)
+		r.walkBlockWithPreambleAndVars(fn.Body, paramRestDecls, &fnTemps)
 	}
+	r.scopeTemps = prevTemps
 	r.scopeDepth--
 	r.strict = prevStrict
 	r.evalShadowed = prevShadow
@@ -2384,7 +2427,100 @@ func (r *biRewriter) walkExpr(expr ast.Expression) (int, int) {
 					}
 				}
 			}
-			// Fallback for super.* or RHS containing await/yield.
+			// Single-evaluation fallback for super.* / super[k] or RHS containing await/yield
+			// using function-scoped hoisted temp vars so targets evaluate once even across suspension.
+			if dot, isDot := n.Left.(*ast.DotExpression); isDot {
+				prop := dot.Identifier.Name.String()
+				if _, isSuper := dot.Left.(*ast.SuperExpression); isSuper {
+					lStart, lEnd := int(dot.Idx0())-1, int(dot.Idx1())-1
+					rMark := len(r.edits)
+					rStart, rEnd := r.walkExpr(n.Right)
+					rightCode := r.render(rStart, rEnd, rMark)
+					r.edits = r.edits[:rMark]
+					pStart, pEnd, _, beforeR := r.expandBinarySpan(lStart, lEnd, rStart, rEnd, opStr)
+					fullRight := r.src[beforeR:rStart] + rightCode + r.src[rEnd:pEnd]
+					tmpV := r.allocScopeTemp()
+					r.addEdit(pStart, pEnd, "(("+tmpV+" = super."+prop+"), (super."+prop+" = "+h+"."+method+"("+tmpV+" , "+fullRight+")))")
+					return pStart, pEnd
+				}
+				oMark := len(r.edits)
+				oStart, oEnd := r.walkExpr(dot.Left)
+				oCode := r.render(oStart, oEnd, oMark)
+				r.edits = r.edits[:oMark]
+				oStart = r.expandCloseLeft(oStart, oEnd, int(dot.Identifier.Idx)-1)
+				lEnd := int(dot.Idx1()) - 1
+				rMark := len(r.edits)
+				rStart, rEnd := r.walkExpr(n.Right)
+				rightCode := r.render(rStart, rEnd, rMark)
+				r.edits = r.edits[:rMark]
+				pStart, pEnd, _, beforeR := r.expandBinarySpan(oStart, lEnd, rStart, rEnd, opStr)
+				fullRight := r.src[beforeR:rStart] + rightCode + r.src[rEnd:pEnd]
+				tmpO := r.allocScopeTemp()
+				tmpV := r.allocScopeTemp()
+				r.addEdit(pStart, pEnd, "(("+tmpO+" = "+h+".o("+oCode+")), ("+tmpV+" = "+tmpO+"."+prop+"), ("+tmpO+"."+prop+" = "+h+"."+method+"("+tmpV+" , "+fullRight+")))")
+				return pStart, pEnd
+			}
+			if pdot, isPDot := n.Left.(*ast.PrivateDotExpression); isPDot {
+				oMark := len(r.edits)
+				oStart, oEnd := r.walkExpr(pdot.Left)
+				oCode := r.render(oStart, oEnd, oMark)
+				r.edits = r.edits[:oMark]
+				oStart = r.expandCloseLeft(oStart, oEnd, int(pdot.Identifier.Idx)-1)
+				lEnd := int(pdot.Idx1()) - 1
+				rMark := len(r.edits)
+				rStart, rEnd := r.walkExpr(n.Right)
+				rightCode := r.render(rStart, rEnd, rMark)
+				r.edits = r.edits[:rMark]
+				pStart, pEnd, _, beforeR := r.expandBinarySpan(oStart, lEnd, rStart, rEnd, opStr)
+				fullRight := r.src[beforeR:rStart] + rightCode + r.src[rEnd:pEnd]
+				prop := "#" + pdot.Identifier.Name.String()
+				tmpO := r.allocScopeTemp()
+				tmpV := r.allocScopeTemp()
+				r.addEdit(pStart, pEnd, "(("+tmpO+" = "+h+".o("+oCode+")), ("+tmpV+" = "+tmpO+"."+prop+"), ("+tmpO+"."+prop+" = "+h+"."+method+"("+tmpV+" , "+fullRight+")))")
+				return pStart, pEnd
+			}
+			if br, isBr := n.Left.(*ast.BracketExpression); isBr {
+				if _, isSuper := br.Left.(*ast.SuperExpression); isSuper {
+					oStart := int(br.Left.Idx0()) - 1
+					kMark := len(r.edits)
+					kStart, kEnd := r.walkExpr(br.Member)
+					kCode := r.render(kStart, kEnd, kMark)
+					r.edits = r.edits[:kMark]
+					lEnd := int(br.Idx1()) - 1
+					rMark := len(r.edits)
+					rStart, rEnd := r.walkExpr(n.Right)
+					rightCode := r.render(rStart, rEnd, rMark)
+					r.edits = r.edits[:rMark]
+					pStart, pEnd, _, beforeR := r.expandBinarySpan(oStart, lEnd, rStart, rEnd, opStr)
+					fullRight := r.src[beforeR:rStart] + rightCode + r.src[rEnd:pEnd]
+					tmpK := r.allocScopeTemp()
+					tmpV := r.allocScopeTemp()
+					r.addEdit(pStart, pEnd, "(("+tmpK+" = "+h+".k("+kCode+")), ("+tmpV+" = super["+tmpK+"]), (super["+tmpK+"] = "+h+"."+method+"("+tmpV+" , "+fullRight+")))")
+					return pStart, pEnd
+				}
+				oMark := len(r.edits)
+				oStart, oEnd := r.walkExpr(br.Left)
+				oCode := r.render(oStart, oEnd, oMark)
+				r.edits = r.edits[:oMark]
+				oStart = r.expandCloseLeft(oStart, oEnd, int(br.LeftBracket)-1)
+				kMark := len(r.edits)
+				kStart, kEnd := r.walkExpr(br.Member)
+				kCode := r.render(kStart, kEnd, kMark)
+				r.edits = r.edits[:kMark]
+				lEnd := int(br.Idx1()) - 1
+				rMark := len(r.edits)
+				rStart, rEnd := r.walkExpr(n.Right)
+				rightCode := r.render(rStart, rEnd, rMark)
+				r.edits = r.edits[:rMark]
+				pStart, pEnd, _, beforeR := r.expandBinarySpan(oStart, lEnd, rStart, rEnd, opStr)
+				fullRight := r.src[beforeR:rStart] + rightCode + r.src[rEnd:pEnd]
+				tmpO := r.allocScopeTemp()
+				tmpK := r.allocScopeTemp()
+				tmpV := r.allocScopeTemp()
+				r.addEdit(pStart, pEnd, "(("+tmpO+" = "+h+".o("+oCode+")), ("+tmpK+" = "+h+".k("+kCode+")), ("+tmpV+" = "+tmpO+"["+tmpK+"]), ("+tmpO+"["+tmpK+"] = "+h+"."+method+"("+tmpV+" , "+fullRight+")))")
+				return pStart, pEnd
+			}
+			// Fallback for any other non-member assignment target.
 			lMark := len(r.edits)
 			lStart, lEnd := r.walkAssignTarget(n.Left)
 			leftCode := r.render(lStart, lEnd, lMark)
@@ -2513,15 +2649,19 @@ func (r *biRewriter) walkExpr(expr ast.Expression) (int, int) {
 			r.evalShadowed = true
 		}
 		var paramRestDecls []string
+		var fnTemps []string
+		prevTemps := r.scopeTemps
+		r.scopeTemps = &fnTemps
 		if n.ParameterList != nil {
 			r.walkParamsWithObjectRest(n.ParameterList, &paramRestDecls)
 		}
 		switch body := n.Body.(type) {
 		case *ast.BlockStatement:
-			r.walkBlockWithPreamble(body, paramRestDecls)
+			r.walkBlockWithPreambleAndVars(body, paramRestDecls, &fnTemps)
 		case *ast.ExpressionBody:
-			r.walkExprBodyWithPreamble(body, paramRestDecls)
+			r.walkExprBodyWithPreambleAndVars(body, paramRestDecls, &fnTemps)
 		}
+		r.scopeTemps = prevTemps
 		r.scopeDepth--
 		r.strict = prevStrict
 		r.evalShadowed = prevShadow

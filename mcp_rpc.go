@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"code-mode-mcp/internal/mcpschema"
 )
@@ -34,6 +35,24 @@ type rpcResponse struct {
 	Error   *rpcError       `json:"error,omitempty"`
 }
 
+type mcpTextContent struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type mcpTextOnlyResult struct {
+	Content [1]mcpTextContent `json:"content"`
+}
+
+type mcpCodeToolResult struct {
+	Content [1]mcpTextContent `json:"content"`
+	IsError bool              `json:"isError"`
+}
+
+type mcpToolsListResult struct {
+	Tools any `json:"tools"`
+}
+
 const apiReference = `Code Mode MCP (Goja ES6; Promise.all & async functions settle synchronously; no top-level await/import/timers)
 
 Tools:
@@ -45,7 +64,10 @@ Globals:
   console.debug(...) / console.{tail,buffer,dropped,clear}() -> 500-line scratch ring buffer (not printed)
   preview(val, maxChars?) / out.{used,limit,remaining,truncated}()
   session.{id,persistent,evalCount,vars,info}() -> active REPL session & bound global names/types
-  vars -> JSON value map; files -> [{path,content}] (new/raw files); edits -> [{path,target,replacement,...} | {path,startLine,endLine,replacement,...}] (declarative atomic edits, no JS escaping)
+  vars -> JSON value map ({} when omitted); files -> {[path]: content} map when code_exec files parameter is provided (undefined otherwise)
+
+Tool params (code_exec):
+  files: [{path,content}] (new/raw files, also exposed as JS global files[path]); edits: [{path,target,replacement,...} | {path,startLine,endLine,replacement,...}] (declarative atomic edits, no JS escaping; not a JS global)
 
 fs (jailed to cwd):
   glob(patOrDir?, opts?) -> string[] (.truncated; opts:{maxFiles/max/limit,maxDepth/depth,ignore}) | list(dir?, opts?) -> immediate entries (.truncated; trailing / on dirs; opts:{recursive?,maxFiles/max/limit?,maxDepth/depth?,ignore?})
@@ -273,6 +295,14 @@ func validateCodeToolArgs(raw []byte, execReq ExecRequest, readOnly bool) error 
 	if !readOnly {
 		if err := validateDiffMode(execReq.DiffMode); err != nil {
 			return err
+		}
+	}
+	if execReq.OutputOffset < 0 {
+		return errors.New("outputOffset must be >= 0")
+	}
+	if strings.TrimSpace(execReq.OutputId) != "" {
+		if strings.TrimSpace(execReq.Code) != "" || len(execReq.Files) > 0 || len(execReq.Edits) > 0 || execReq.ResetSession {
+			return errors.New("outputId cannot be combined with code, files, edits, or resetSession")
 		}
 	}
 	return nil
@@ -516,6 +546,20 @@ func decodeRPCJobFallback(line []byte) (rpcJob, bool, error) {
 
 func handleRPCJob(job rpcJob) *rpcResponse {
 	req := job.req
+	if req.JSONRPC != "2.0" || req.Method == "" {
+		id := req.ID
+		if len(id) == 0 {
+			id = json.RawMessage("null")
+		}
+		return &rpcResponse{
+			JSONRPC: "2.0",
+			ID:      id,
+			Error:   &rpcError{Code: -32600, Message: "invalid request: jsonrpc \"2.0\" and method are required"},
+		}
+	}
+	if len(req.ID) == 0 {
+		return nil
+	}
 	switch req.Method {
 	case "initialize":
 		return &rpcResponse{
@@ -536,12 +580,12 @@ func handleRPCJob(job rpcJob) *rpcResponse {
 	case "notifications/initialized":
 		return nil
 	case "ping":
-		return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
+		return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: struct{}{}}
 	case "tools/list":
 		return &rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Result:  map[string]any{"tools": toolsList()},
+			Result:  mcpToolsListResult{Tools: toolsList()},
 		}
 	case "tools/call":
 		if job.toolParamsErr != nil {
@@ -558,8 +602,8 @@ func handleRPCJob(job rpcJob) *rpcResponse {
 			return &rpcResponse{
 				JSONRPC: "2.0",
 				ID:      req.ID,
-				Result: map[string]any{
-					"content": []map[string]any{{"type": "text", "text": apiReference}},
+				Result: mcpTextOnlyResult{
+					Content: [1]mcpTextContent{{Type: "text", Text: apiReference}},
 				},
 			}
 		case "code_read":
@@ -610,9 +654,9 @@ func handleDecodedCodeToolCall(reqID json.RawMessage, execReq ExecRequest, readO
 	return &rpcResponse{
 		JSONRPC: "2.0",
 		ID:      reqID,
-		Result: map[string]any{
-			"content": []map[string]any{{"type": "text", "text": formatExecResult(execRes)}},
-			"isError": isErr,
+		Result: mcpCodeToolResult{
+			Content: [1]mcpTextContent{{Type: "text", Text: formatExecResult(execRes)}},
+			IsError: isErr,
 		},
 	}
 }

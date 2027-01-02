@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 )
@@ -38,9 +39,114 @@ var ErrPathEscapesRoot = errors.New("path escapes workspace root")
 type CanonicalDirCache struct {
 	mu         sync.RWMutex
 	entries    map[string]string
+	order      []string
+	orderHead  int
+	canonToLog map[string]map[string]struct{}
+	childDirs  map[string]map[string]struct{}
+	subtreeRef map[string]int
 	seededRoot string
 	disabled   bool
 	maxSize    int
+}
+
+func (c *CanonicalDirCache) addPathIndexLocked(p string) {
+	cur := p
+	for {
+		c.subtreeRef[cur]++
+		parent, _, ok := splitCleanAbs(cur)
+		if !ok {
+			parent = filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+		}
+		if c.subtreeRef[cur] == 1 {
+			children := c.childDirs[parent]
+			if children == nil {
+				children = make(map[string]struct{}, 2)
+				c.childDirs[parent] = children
+			}
+			children[cur] = struct{}{}
+		}
+		cur = parent
+	}
+}
+
+func (c *CanonicalDirCache) removePathIndexLocked(p string) {
+	cur := p
+	for {
+		ref := c.subtreeRef[cur] - 1
+		if ref <= 0 {
+			delete(c.subtreeRef, cur)
+			parent, _, ok := splitCleanAbs(cur)
+			if !ok {
+				parent = filepath.Dir(cur)
+				if parent == cur {
+					break
+				}
+			}
+			if children := c.childDirs[parent]; children != nil {
+				delete(children, cur)
+				if len(children) == 0 {
+					delete(c.childDirs, parent)
+				}
+			}
+			cur = parent
+		} else {
+			c.subtreeRef[cur] = ref
+			parent, _, ok := splitCleanAbs(cur)
+			if !ok {
+				parent = filepath.Dir(cur)
+				if parent == cur {
+					break
+				}
+			}
+			cur = parent
+		}
+	}
+}
+
+func (c *CanonicalDirCache) deleteEntryLocked(k string) {
+	v, ok := c.entries[k]
+	if !ok {
+		return
+	}
+	delete(c.entries, k)
+	if logs := c.canonToLog[v]; logs != nil {
+		delete(logs, k)
+		if len(logs) == 0 {
+			delete(c.canonToLog, v)
+		}
+	}
+	c.removePathIndexLocked(k)
+	if v != k {
+		c.removePathIndexLocked(v)
+	}
+}
+
+func (c *CanonicalDirCache) evictOneLocked(limit int) {
+	for c.orderHead < len(c.order) {
+		oldest := c.order[c.orderHead]
+		c.order[c.orderHead] = ""
+		c.orderHead++
+		if _, exists := c.entries[oldest]; exists {
+			c.deleteEntryLocked(oldest)
+			break
+		}
+	}
+	if c.orderHead >= limit && c.orderHead > 0 {
+		remaining := copy(c.order, c.order[c.orderHead:])
+		clear(c.order[remaining:])
+		c.order = c.order[:remaining]
+		c.orderHead = 0
+	}
+	// Fallback if order ring was exhausted out-of-band.
+	if len(c.entries) >= limit {
+		for k := range c.entries {
+			c.deleteEntryLocked(k)
+			break
+		}
+	}
 }
 
 // SeedRoot records an already-verified canonical workspace root directory
@@ -87,6 +193,11 @@ func (c *CanonicalDirCache) Clear() {
 	}
 	c.mu.Lock()
 	clear(c.entries)
+	c.order = nil
+	c.orderHead = 0
+	clear(c.canonToLog)
+	clear(c.childDirs)
+	clear(c.subtreeRef)
 	c.seededRoot = ""
 	c.mu.Unlock()
 }
@@ -100,6 +211,11 @@ func (c *CanonicalDirCache) Disable() {
 	c.mu.Lock()
 	c.disabled = true
 	c.entries = nil
+	c.order = nil
+	c.orderHead = 0
+	c.canonToLog = nil
+	c.childDirs = nil
+	c.subtreeRef = nil
 	c.seededRoot = ""
 	c.mu.Unlock()
 }
@@ -142,10 +258,33 @@ func (c *CanonicalDirCache) Invalidate(path string) {
 	if len(c.entries) == 0 {
 		return
 	}
-	for k, v := range c.entries {
-		if k == clean || v == clean || IsWithinRoot(clean, k) || IsWithinRoot(clean, v) {
-			delete(c.entries, k)
+	_, hasLog := c.entries[clean]
+	_, hasCanon := c.canonToLog[clean]
+	_, hasChildren := c.childDirs[clean]
+	if !hasLog && !hasCanon && !hasChildren {
+		return
+	}
+	stack := []string{clean}
+	var toDelete []string
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if _, ok := c.entries[cur]; ok {
+			toDelete = append(toDelete, cur)
 		}
+		if logs := c.canonToLog[cur]; logs != nil {
+			for lk := range logs {
+				toDelete = append(toDelete, lk)
+			}
+		}
+		if children := c.childDirs[cur]; children != nil {
+			for ch := range children {
+				stack = append(stack, ch)
+			}
+		}
+	}
+	for _, k := range toDelete {
+		c.deleteEntryLocked(k)
 	}
 }
 
@@ -217,13 +356,33 @@ func (c *CanonicalDirCache) putBatch(items []dirCacheEntry) {
 		limit = DefaultMaxDirCacheEntries
 	}
 	if c.entries == nil {
-		c.entries = make(map[string]string, min(max(len(items), 16), limit))
+		initCap := min(max(len(items), 16), limit)
+		c.entries = make(map[string]string, initCap)
+		c.canonToLog = make(map[string]map[string]struct{}, initCap)
+		c.childDirs = make(map[string]map[string]struct{}, initCap)
+		c.subtreeRef = make(map[string]int, initCap*2)
 	}
 	for _, it := range items {
-		if _, exists := c.entries[it.logical]; !exists && len(c.entries) >= limit {
-			clear(c.entries)
+		if oldCanon, exists := c.entries[it.logical]; exists {
+			if oldCanon == it.canonical {
+				continue
+			}
+			c.deleteEntryLocked(it.logical)
+		} else if len(c.entries) >= limit {
+			c.evictOneLocked(limit)
 		}
 		c.entries[it.logical] = it.canonical
+		c.order = append(c.order, it.logical)
+		logs := c.canonToLog[it.canonical]
+		if logs == nil {
+			logs = make(map[string]struct{}, 1)
+			c.canonToLog[it.canonical] = logs
+		}
+		logs[it.logical] = struct{}{}
+		c.addPathIndexLocked(it.logical)
+		if it.canonical != it.logical {
+			c.addPathIndexLocked(it.canonical)
+		}
 	}
 }
 
@@ -713,6 +872,140 @@ func walkCanonicalSegmentsBounded(cleanRoot, target, logicalCur, canonCur string
 // resolveBoundedSegments walks segs starting from a verified in-root directory
 // startDir (within cleanRoot), validating every symlink hop against cleanRoot
 // via lstatPathKind and os.Readlink before descending.
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+// normalizeWindowsExtendedPath strips Windows extended-length/NT junction prefixes
+// (`\\?\`, `\??\`, `\\?\UNC\`, `\??\UNC\`) and normalizes `/` to `\`.
+func normalizeWindowsExtendedPath(p string) string {
+	s := strings.ReplaceAll(p, "/", `\`)
+	switch {
+	case len(s) >= 8 && (strings.EqualFold(s[:8], `\\?\UNC\`) || strings.EqualFold(s[:8], `\??\UNC\`)):
+		return `\\` + s[8:]
+	case len(s) >= 4 && (strings.HasPrefix(s, `\\?\`) || strings.HasPrefix(s, `\??\`)):
+		return s[4:]
+	default:
+		return s
+	}
+}
+
+func windowsPathEqual(a, b string) bool {
+	na := strings.TrimRight(normalizeWindowsExtendedPath(a), `\`)
+	nb := strings.TrimRight(normalizeWindowsExtendedPath(b), `\`)
+	if len(na) == 2 && isASCIIAlpha(na[0]) && na[1] == ':' {
+		na += `\`
+	}
+	if len(nb) == 2 && isASCIIAlpha(nb[0]) && nb[1] == ':' {
+		nb += `\`
+	}
+	return strings.EqualFold(na, nb)
+}
+
+func windowsMatchRootPrefix(normRoot, normTarget string) (string, bool) {
+	isDriveRoot := len(normRoot) == 3 && isASCIIAlpha(normRoot[0]) && normRoot[1] == ':' && normRoot[2] == '\\'
+	rTrim := normRoot
+	if !isDriveRoot {
+		rTrim = strings.TrimRight(normRoot, `\`)
+	}
+	tTrim := normTarget
+	if !(len(tTrim) == 3 && isASCIIAlpha(tTrim[0]) && tTrim[1] == ':' && tTrim[2] == '\\') {
+		tTrim = strings.TrimRight(tTrim, `\`)
+	}
+	if strings.EqualFold(tTrim, rTrim) {
+		return "", true
+	}
+	if isDriveRoot {
+		if len(normTarget) >= 3 && strings.EqualFold(normTarget[:3], normRoot) {
+			return normTarget[3:], true
+		}
+		return "", false
+	}
+	if len(normTarget) > len(rTrim) && strings.EqualFold(normTarget[:len(rTrim)], rTrim) && normTarget[len(rTrim)] == '\\' {
+		return normTarget[len(rTrim)+1:], true
+	}
+	return "", false
+}
+
+// parseSymlinkTargetWithinRoot parses a raw symlink target under POSIX or
+// Windows path semantics, validating absolute/drive-relative/UNC/junction
+// containment against cleanRoot before any filesystem probe occurs.
+func parseSymlinkTargetWithinRoot(cleanRoot, linkTarget string, windowsMode bool) (isAbs bool, targetSegs []string, err error) {
+	if !windowsMode {
+		if strings.HasPrefix(linkTarget, "/") {
+			if linkTarget == cleanRoot {
+				return true, nil, nil
+			}
+			rootPrefix := cleanRoot
+			if !strings.HasSuffix(rootPrefix, "/") {
+				rootPrefix += "/"
+			}
+			if strings.HasPrefix(linkTarget, rootPrefix) {
+				return true, strings.Split(linkTarget[len(rootPrefix):], "/"), nil
+			}
+			return true, nil, ErrPathEscapesRoot
+		}
+		return false, strings.Split(linkTarget, "/"), nil
+	}
+
+	normRoot := normalizeWindowsExtendedPath(cleanRoot)
+	normTarget := normalizeWindowsExtendedPath(linkTarget)
+	if normTarget == "" {
+		return false, nil, nil
+	}
+
+	// UNC absolute target: \\server\share\...
+	if strings.HasPrefix(normTarget, `\\`) {
+		if !strings.HasPrefix(normRoot, `\\`) {
+			return true, nil, ErrPathEscapesRoot
+		}
+		rest, ok := windowsMatchRootPrefix(normRoot, normTarget)
+		if !ok {
+			return true, nil, ErrPathEscapesRoot
+		}
+		if rest == "" {
+			return true, nil, nil
+		}
+		return true, strings.Split(rest, `\`), nil
+	}
+
+	// Drive-prefixed target: either drive-absolute (C:\...) or drive-relative (C:foo).
+	if len(normTarget) >= 2 && isASCIIAlpha(normTarget[0]) && normTarget[1] == ':' {
+		if len(normTarget) < 3 || normTarget[2] != '\\' {
+			// Drive-relative target (e.g. "C:foo") depends on per-drive process CWD; fail closed.
+			return true, nil, ErrPathEscapesRoot
+		}
+		rest, ok := windowsMatchRootPrefix(normRoot, normTarget)
+		if !ok {
+			return true, nil, ErrPathEscapesRoot
+		}
+		if rest == "" {
+			return true, nil, nil
+		}
+		return true, strings.Split(rest, `\`), nil
+	}
+
+	// Root-relative target (\foo\bar) resolves against the root volume on Windows.
+	if strings.HasPrefix(normTarget, `\`) {
+		if len(normRoot) >= 2 && isASCIIAlpha(normRoot[0]) && normRoot[1] == ':' {
+			resolved := normRoot[:2] + normTarget
+			rest, ok := windowsMatchRootPrefix(normRoot, resolved)
+			if !ok {
+				return true, nil, ErrPathEscapesRoot
+			}
+			if rest == "" {
+				return true, nil, nil
+			}
+			return true, strings.Split(rest, `\`), nil
+		}
+		return true, nil, ErrPathEscapesRoot
+	}
+
+	// Relative target: "/" was already normalized to "\", so both "/" and "\"
+	// separators are split and validated segment-by-segment against cleanRoot.
+	return false, strings.Split(normTarget, `\`), nil
+}
+
 func resolveBoundedSegments(cleanRoot, origTarget, startDir string, segs []string, hops *int) (string, bool, bool, error) {
 	canonCur := startDir
 	rem := make([]string, len(segs))
@@ -721,9 +1014,12 @@ func resolveBoundedSegments(cleanRoot, origTarget, startDir string, segs []strin
 	exists := true
 	isDir := true
 	sepStr := string(filepath.Separator)
-	rootPrefix := cleanRoot
-	if !strings.HasSuffix(rootPrefix, sepStr) {
-		rootPrefix += sepStr
+	windowsMode := runtime.GOOS == "windows"
+	isAtRoot := func(cur string) bool {
+		if windowsMode {
+			return windowsPathEqual(cur, cleanRoot)
+		}
+		return cur == cleanRoot
 	}
 
 	for len(rem) > 0 {
@@ -756,7 +1052,7 @@ func resolveBoundedSegments(cleanRoot, origTarget, startDir string, segs []strin
 				}
 				return "", false, false, &os.PathError{Op: "lstat", Path: probe, Err: ErrNotDirectory}
 			}
-			if canonCur == cleanRoot {
+			if isAtRoot(canonCur) {
 				return "", false, false, ErrPathEscapesRoot
 			}
 			parent := filepath.Dir(canonCur)
@@ -816,21 +1112,14 @@ func resolveBoundedSegments(cleanRoot, origTarget, startDir string, segs []strin
 			if rerr != nil {
 				return "", false, false, rerr
 			}
-			var targetSegs []string
-			if filepath.IsAbs(linkTarget) {
-				if linkTarget == cleanRoot {
-					canonCur = cleanRoot
-				} else if strings.HasPrefix(linkTarget, rootPrefix) {
-					canonCur = cleanRoot
-					targetSegs = strings.Split(linkTarget[len(rootPrefix):], sepStr)
-				} else {
-					return "", false, false, ErrPathEscapesRoot
-				}
+			isAbs, targetSegs, perr := parseSymlinkTargetWithinRoot(cleanRoot, linkTarget, windowsMode)
+			if perr != nil {
+				return "", false, false, perr
+			}
+			if isAbs {
+				canonCur = cleanRoot
 				exists = true
 				isDir = true
-			} else {
-				// Preserve raw segments so intermediate symlinks are resolved before "..".
-				targetSegs = strings.Split(linkTarget, sepStr)
 			}
 			nextRem := make([]string, 0, len(targetSegs)+len(rest))
 			nextRem = append(nextRem, targetSegs...)

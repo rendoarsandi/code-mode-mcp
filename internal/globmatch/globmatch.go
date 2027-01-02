@@ -25,6 +25,7 @@ const (
 	globKindSuffixSet              // any s in list: strings.HasSuffix(relPath, s)
 	globKindExactSet               // any s in list: relPath == s
 	globKindMulti                  // any m in sub: m.matchNormalized(relPath)
+	globKindMultiCompiled          // any g in subCompiled: g.MatchNormalized(relPath)
 	globKindSegments               // allocation-free segment matcher with *, **, ?
 	globKindRegex                  // re != nil && re.MatchString(relPath)
 )
@@ -123,12 +124,23 @@ func expandSimpleBraces(pattern string, maxExpanded int) ([]string, bool) {
 			return nil, false
 		}
 		prevIsStar := openPos > 0 && pattern[openPos-1] == '*'
-		nextIsStarOrSlash := closePos+1 < len(pattern) && (pattern[closePos+1] == '*' || pattern[closePos+1] == '/')
+		prevIsDoubleStar := openPos >= 2 && pattern[openPos-1] == '*' && pattern[openPos-2] == '*'
+		nextIsStar := closePos+1 < len(pattern) && pattern[closePos+1] == '*'
+		nextIsSlash := closePos+1 < len(pattern) && pattern[closePos+1] == '/'
 		for _, alt := range alts {
-			if strings.ContainsAny(alt, "*?/") {
+			if alt == "" && (prevIsStar || nextIsStar || nextIsSlash) {
 				return nil, false
 			}
-			if alt == "" && (prevIsStar || nextIsStarOrSlash) {
+			if prevIsStar && strings.HasPrefix(alt, "*") {
+				return nil, false
+			}
+			if nextIsStar && strings.HasSuffix(alt, "*") {
+				return nil, false
+			}
+			if nextIsSlash && strings.HasSuffix(alt, "**") {
+				return nil, false
+			}
+			if prevIsDoubleStar && strings.HasPrefix(alt, "/") {
 				return nil, false
 			}
 		}
@@ -406,13 +418,15 @@ func matchGlobSegments(segs []globSeg, relPath string) bool {
 
 type CompiledGlob struct {
 	globMatcher
-	list         []string
-	sub          []globMatcher
-	segs         []globSeg
-	re           *regexp.Regexp
-	literal      string
-	staticPrefix string
-	maxDepth     int
+	list           []string
+	sub            []globMatcher
+	subCompiled    []CompiledGlob
+	segs           []globSeg
+	re             *regexp.Regexp
+	literal        string
+	staticPrefix   string
+	staticPrefixes []string
+	maxDepth       int
 }
 
 func analyzeGlobPrefix(pattern string) (literal, staticPrefix string) {
@@ -493,64 +507,126 @@ func computeGlobMaxDepth(pattern string) int {
 	return cur + 1
 }
 
+func collectExpandedStaticPrefixes(expanded []string) []string {
+	if len(expanded) == 0 {
+		return nil
+	}
+	raw := make([]string, 0, len(expanded))
+	for _, ep := range expanded {
+		_, p := analyzeGlobPrefix(ep)
+		if p == "" {
+			return nil
+		}
+		raw = append(raw, p)
+	}
+	slices.Sort(raw)
+	out := make([]string, 0, len(raw))
+	for _, p := range raw {
+		covered := false
+		for _, existing := range out {
+			if p == existing || strings.HasPrefix(p, existing+"/") {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 func compileExpandedBraces(expanded []string, literal, staticPrefix string, maxDepth int) (CompiledGlob, bool) {
+	prefixes := collectExpandedStaticPrefixes(expanded)
+	if staticPrefix == "" && len(prefixes) == 1 {
+		staticPrefix = prefixes[0]
+	}
+
 	sub := make([]globMatcher, 0, len(expanded))
+	subCompiled := make([]CompiledGlob, 0, len(expanded))
+	allSimple := true
 	allSuffix := true
 	allExact := true
 	for _, ep := range expanded {
-		m, ok := classifySimpleGlob(ep)
+		if strings.IndexByte(ep, '?') < 0 {
+			if m, ok := classifySimpleGlob(ep); ok {
+				if m.kind == globKindMatchAll {
+					return CompiledGlob{
+						globMatcher:    globMatcher{kind: globKindMatchAll},
+						literal:        literal,
+						staticPrefix:   staticPrefix,
+						staticPrefixes: prefixes,
+					}, true
+				}
+				if m.kind != globKindSuffix {
+					allSuffix = false
+				}
+				if m.kind != globKindExact {
+					allExact = false
+				}
+				sub = append(sub, m)
+				subCompiled = append(subCompiled, CompiledGlob{globMatcher: m})
+				continue
+			}
+		}
+		segs, ok := compileGlobSegments(ep)
 		if !ok {
 			return CompiledGlob{}, false
 		}
-		if m.kind == globKindMatchAll {
-			return CompiledGlob{
-				globMatcher:  globMatcher{kind: globKindMatchAll},
-				literal:      literal,
-				staticPrefix: staticPrefix,
-			}, true
-		}
-		if m.kind != globKindSuffix {
-			allSuffix = false
-		}
-		if m.kind != globKindExact {
-			allExact = false
-		}
-		sub = append(sub, m)
+		allSimple = false
+		allSuffix = false
+		allExact = false
+		subCompiled = append(subCompiled, CompiledGlob{
+			globMatcher: globMatcher{kind: globKindSegments},
+			segs:        segs,
+		})
 	}
-	if len(sub) == 0 {
+	if len(subCompiled) == 0 {
 		return CompiledGlob{}, false
 	}
-	if len(sub) == 1 {
-		return CompiledGlob{
-			globMatcher:  sub[0],
-			literal:      literal,
-			staticPrefix: staticPrefix,
-			maxDepth:     maxDepth,
-		}, true
+	if len(subCompiled) == 1 {
+		only := subCompiled[0]
+		only.literal = literal
+		only.staticPrefix = staticPrefix
+		only.staticPrefixes = prefixes
+		only.maxDepth = maxDepth
+		return only, true
 	}
-	if allSuffix || allExact {
-		kind := globKindExactSet
-		if allSuffix {
-			kind = globKindSuffixSet
-		}
-		list := make([]string, len(sub))
-		for i, m := range sub {
-			list[i] = m.a
+	if allSimple {
+		if allSuffix || allExact {
+			kind := globKindExactSet
+			if allSuffix {
+				kind = globKindSuffixSet
+			}
+			list := make([]string, len(sub))
+			for i, m := range sub {
+				list[i] = m.a
+			}
+			return CompiledGlob{
+				globMatcher:    globMatcher{kind: kind},
+				list:           list,
+				literal:        literal,
+				staticPrefix:   staticPrefix,
+				staticPrefixes: prefixes,
+				maxDepth:       maxDepth,
+			}, true
 		}
 		return CompiledGlob{
-			globMatcher:  globMatcher{kind: kind},
-			list:         list,
-			literal:      literal,
-			staticPrefix: staticPrefix,
-			maxDepth:     maxDepth,
+			globMatcher:    globMatcher{kind: globKindMulti},
+			sub:            sub,
+			literal:        literal,
+			staticPrefix:   staticPrefix,
+			staticPrefixes: prefixes,
+			maxDepth:       maxDepth,
 		}, true
 	}
 	return CompiledGlob{
-		globMatcher:  globMatcher{kind: globKindMulti},
-		sub:          sub,
-		literal:      literal,
-		staticPrefix: staticPrefix,
-		maxDepth:     maxDepth,
+		globMatcher:    globMatcher{kind: globKindMultiCompiled},
+		subCompiled:    subCompiled,
+		literal:        literal,
+		staticPrefix:   staticPrefix,
+		staticPrefixes: prefixes,
+		maxDepth:       maxDepth,
 	}, true
 }
 
@@ -562,8 +638,8 @@ func Compile(pattern string) CompiledGlob {
 	literal, staticPrefix := analyzeGlobPrefix(pattern)
 	maxDepth := computeGlobMaxDepth(pattern)
 
-	if strings.IndexByte(pattern, '?') < 0 {
-		if !strings.ContainsAny(pattern, "{}") {
+	if !strings.ContainsAny(pattern, "{}") {
+		if strings.IndexByte(pattern, '?') < 0 {
 			if m, ok := classifySimpleGlob(pattern); ok {
 				if m.kind == globKindMatchAll {
 					maxDepth = 0
@@ -575,10 +651,10 @@ func Compile(pattern string) CompiledGlob {
 					maxDepth:     maxDepth,
 				}
 			}
-		} else if expanded, ok := expandSimpleBraces(pattern, MaxBraceExpansion); ok {
-			if g, ok := compileExpandedBraces(expanded, literal, staticPrefix, maxDepth); ok {
-				return g
-			}
+		}
+	} else if expanded, ok := expandSimpleBraces(pattern, MaxBraceExpansion); ok {
+		if g, ok := compileExpandedBraces(expanded, literal, staticPrefix, maxDepth); ok {
+			return g
 		}
 	}
 
@@ -619,6 +695,13 @@ func (g CompiledGlob) MatchNormalized(relPath string) bool {
 	case globKindMulti:
 		for i := range g.sub {
 			if g.sub[i].matchNormalized(relPath) {
+				return true
+			}
+		}
+		return false
+	case globKindMultiCompiled:
+		for i := range g.subCompiled {
+			if g.subCompiled[i].MatchNormalized(relPath) {
 				return true
 			}
 		}
@@ -737,6 +820,19 @@ func (g CompiledGlob) Literal() string {
 // StaticPrefix returns the longest wildcard-free directory prefix for narrowing walks.
 func (g CompiledGlob) StaticPrefix() string {
 	return g.staticPrefix
+}
+
+// StaticPrefixes returns one or more non-overlapping wildcard-free directory
+// prefixes that cover every match of the pattern (for example, "{cmd,internal}/**/*.go"
+// returns ["cmd", "internal"]). Returns nil when matches may live at the repo root.
+func (g CompiledGlob) StaticPrefixes() []string {
+	if len(g.staticPrefixes) > 0 {
+		return g.staticPrefixes
+	}
+	if g.staticPrefix != "" {
+		return []string{g.staticPrefix}
+	}
+	return nil
 }
 
 // MaxDepth returns the maximum path depth matched by the pattern (0 if unbounded).

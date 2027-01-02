@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -831,8 +833,23 @@ func makeDetachedShellResultObject(vm *goja.Runtime, jobID int, stdout, stderr s
 	return obj
 }
 
+func resolveShellCommand(cmdStr string) (string, []string) {
+	if runtime.GOOS == "windows" {
+		if shPath, err := exec.LookPath("sh"); err == nil && shPath != "" {
+			return shPath, []string{"-c", cmdStr}
+		}
+		comspec := strings.TrimSpace(os.Getenv("COMSPEC"))
+		if comspec == "" {
+			comspec = "cmd.exe"
+		}
+		return comspec, []string{"/c", cmdStr}
+	}
+	return cachedLookPath("sh"), []string{"-c", cmdStr}
+}
+
 func runShellCmdRaw(ctx context.Context, cwd, cmdStr, stdinStr string) (code int, stdout, stderr string, timedOut bool) {
-	cmd := exec.CommandContext(ctx, cachedLookPath("sh"), "-c", cmdStr)
+	bin, args := resolveShellCommand(cmdStr)
+	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = cwd
 	configureJobProcessGroup(cmd)
 	cmd.WaitDelay = shellCmdWaitDelay
@@ -844,16 +861,25 @@ func runShellCmdRaw(ctx context.Context, cwd, cmdStr, stdinStr string) (code int
 	cmd.Stdout = outBuf
 	cmd.Stderr = errBuf
 	runErr := cmd.Run()
+	timedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
 	code = 0
+	stderr = errBuf.String()
 	if runErr != nil {
 		var exitErr *exec.ExitError
 		if errors.As(runErr, &exitErr) {
 			code = exitErr.ExitCode()
 		} else {
 			code = -1
+			if !timedOut {
+				if stderr == "" {
+					stderr = runErr.Error()
+				} else if !strings.Contains(stderr, runErr.Error()) {
+					stderr = strings.TrimRight(stderr, "\n") + "\n" + runErr.Error()
+				}
+			}
 		}
 	}
-	return code, outBuf.String(), errBuf.String(), errors.Is(ctx.Err(), context.DeadlineExceeded)
+	return code, outBuf.String(), stderr, timedOut
 }
 
 type parallelCmdResult struct {
@@ -1402,7 +1428,8 @@ func (m *jobManager) Spawn(sessionID, canonicalRoot, command, stdinStr string) (
 
 	// Phase 2: construct and start the child process without holding m.mu.
 	ctx, cancel := context.WithTimeout(context.Background(), lifetime)
-	cmd := exec.CommandContext(ctx, cachedLookPath("sh"), "-c", command)
+	bin, args := resolveShellCommand(command)
+	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = canonicalRoot
 	configureJobProcessGroup(cmd)
 	cmd.WaitDelay = shellCmdWaitDelay

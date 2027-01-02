@@ -11,6 +11,8 @@ var (
 	ErrDirSymlink = errors.New("refusing to follow symlink")
 	// ErrNotDirectory reports that a directory open target is not a directory.
 	ErrNotDirectory = errors.New("not a directory")
+	// ErrIsDirectory reports that a file operation targeted a directory.
+	ErrIsDirectory = errors.New("is a directory")
 )
 
 type dirOpenError struct {

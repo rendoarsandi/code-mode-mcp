@@ -144,8 +144,32 @@ func textResult(text string, isErr bool) map[string]any {
 	}
 }
 
+func isKnownBenchTool(name string) bool {
+	switch name {
+	case "bench_offline", "bench_list_tasks", "bench_start", "bench_native",
+		"bench_code_read", "bench_code_exec", "bench_submit", "bench_report":
+		return true
+	default:
+		return false
+	}
+}
+
 // HandleRPC processes a single JSON-RPC 2.0 request.
 func (s *MCPBenchServer) HandleRPC(req benchRPCReq) *benchRPCResp {
+	if req.JSONRPC != "2.0" || req.Method == "" {
+		id := req.ID
+		if len(id) == 0 {
+			id = json.RawMessage("null")
+		}
+		return &benchRPCResp{
+			JSONRPC: "2.0",
+			ID:      id,
+			Error:   &benchRPCErr{Code: -32600, Message: "invalid request: jsonrpc \"2.0\" and method are required"},
+		}
+	}
+	if len(req.ID) == 0 {
+		return nil
+	}
 	switch req.Method {
 	case "initialize":
 		return &benchRPCResp{
@@ -175,6 +199,9 @@ func (s *MCPBenchServer) HandleRPC(req benchRPCReq) *benchRPCResp {
 		}
 		if err := json.Unmarshal(req.Params, &params); err != nil {
 			return &benchRPCResp{JSONRPC: "2.0", ID: req.ID, Error: &benchRPCErr{Code: -32602, Message: "invalid params: " + err.Error()}}
+		}
+		if !isKnownBenchTool(params.Name) {
+			return &benchRPCResp{JSONRPC: "2.0", ID: req.ID, Error: &benchRPCErr{Code: -32601, Message: "unknown tool: " + params.Name}}
 		}
 		if params.Arguments == nil {
 			params.Arguments = map[string]any{}
@@ -226,9 +253,15 @@ func (s *MCPBenchServer) ServeStdio(r io.Reader, w io.Writer) error {
 		if len(trimmed) == 0 {
 			continue
 		}
+		if trimmed[0] != '{' && json.Valid(trimmed) {
+			resp := benchRPCResp{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &benchRPCErr{Code: -32600, Message: "invalid request: expected JSON-RPC request object"}}
+			out, _ := json.Marshal(resp)
+			_, _ = w.Write(append(out, '\n'))
+			continue
+		}
 		var req benchRPCReq
 		if decErr := json.Unmarshal(trimmed, &req); decErr != nil {
-			resp := benchRPCResp{JSONRPC: "2.0", Error: &benchRPCErr{Code: -32700, Message: "parse error: " + decErr.Error()}}
+			resp := benchRPCResp{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &benchRPCErr{Code: -32700, Message: "parse error: " + decErr.Error()}}
 			out, _ := json.Marshal(resp)
 			_, _ = w.Write(append(out, '\n'))
 			continue
@@ -244,6 +277,7 @@ func (s *MCPBenchServer) ServeStdio(r io.Reader, w io.Writer) error {
 		if errors.Is(err, bufio.ErrTooLong) {
 			resp := benchRPCResp{
 				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
 				Error:   &benchRPCErr{Code: -32700, Message: fmt.Sprintf("parse error: request line exceeds maximum size of %d bytes", maxBenchRPCLineBytes)},
 			}
 			out, _ := json.Marshal(resp)

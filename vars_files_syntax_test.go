@@ -270,9 +270,9 @@ func TestMCPCodeExecVarsAndFilesViaJSONRPC(t *testing.T) {
 	if resp == nil || resp.Error != nil {
 		t.Fatalf("unexpected RPC error: %+v", resp)
 	}
-	resultMap := resp.Result.(map[string]any)
-	if isErr, _ := resultMap["isError"].(bool); isErr {
-		t.Fatalf("expected success, got: %+v", resultMap)
+	resultVal := resp.Result.(mcpCodeToolResult)
+	if resultVal.IsError {
+		t.Fatalf("expected success, got: %+v", resultVal)
 	}
 	if b, err := os.ReadFile(filepath.Join(tmp, "pkg/a.go")); err != nil || !strings.Contains(string(b), "`json:\"x\"`") {
 		t.Fatalf("pkg/a.go mismatch: err=%v got=%q", err, string(b))
@@ -390,9 +390,9 @@ func TestCodeExecFilesRejectsQuotedAndControlCharPaths(t *testing.T) {
 	if resp == nil || resp.Error != nil {
 		t.Fatalf("unexpected RPC error: %+v", resp)
 	}
-	resultMap := resp.Result.(map[string]any)
-	if isErr, _ := resultMap["isError"].(bool); !isErr {
-		t.Fatalf("expected isError=true for quoted files key, got: %+v", resultMap)
+	resultVal := resp.Result.(mcpCodeToolResult)
+	if !resultVal.IsError {
+		t.Fatalf("expected isError=true for quoted files key, got: %+v", resultVal)
 	}
 	if entries, err := os.ReadDir(tmp); err != nil || len(entries) != 0 {
 		t.Fatalf("expected empty workspace after RPC rejection, err=%v entries=%v", err, entries)
@@ -536,9 +536,9 @@ func TestCodeExecFilesArrayFormAndNullRejection(t *testing.T) {
 	if resp == nil || resp.Error != nil {
 		t.Fatalf("unexpected RPC error for array files: %+v", resp)
 	}
-	resMap := resp.Result.(map[string]any)
-	if isErr, _ := resMap["isError"].(bool); isErr {
-		t.Fatalf("expected array files success, got: %+v", resMap)
+	resVal := resp.Result.(mcpCodeToolResult)
+	if resVal.IsError {
+		t.Fatalf("expected array files success, got: %+v", resVal)
 	}
 	got, err := os.ReadFile(filepath.Join(tmp, "internal/server/budget_test.go"))
 	if err != nil || string(got) != goSrc {

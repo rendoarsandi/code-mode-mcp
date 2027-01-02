@@ -102,7 +102,7 @@ func TestGrepMatcherEquivalence(t *testing.T) {
 		{name: "word_boundary_newline_literal", pattern: "\\bfoo\nbar\\b", wantPrefix: "", wantComplete: false},
 		{name: "escaped_literal", pattern: `foo\.bar`, wantPrefix: "foo.bar", wantComplete: true},
 		{name: "multiline_anchor", pattern: `(?m)^foo`, wantPrefix: "foo", wantComplete: false},
-		{name: "case_insensitive", pattern: `(?i)foo`, wantPrefix: "", wantComplete: false},
+		{name: "case_insensitive", pattern: `(?i)foo`, wantPrefix: "", wantComplete: true},
 		{name: "alternation", pattern: `a|b`, wantPrefix: "", wantComplete: false},
 		{name: "multiline_literal", pattern: "foo\nbar", wantPrefix: "", wantComplete: false, wantImpossible: true},
 		{name: "empty_line", pattern: `^$`, wantPrefix: "", wantComplete: false},

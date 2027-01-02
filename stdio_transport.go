@@ -23,29 +23,58 @@ func newSyncResponseWriter(w io.Writer) *syncResponseWriter {
 	return &syncResponseWriter{w: w}
 }
 
+const maxPooledRPCBufCap = 256 * 1024
+
+var rpcRespBufPool = sync.Pool{
+	New: func() any {
+		buf := new(bytes.Buffer)
+		buf.Grow(4096)
+		return buf
+	},
+}
+
 func (sw *syncResponseWriter) Write(v any) error {
 	if err := sw.Err(); err != nil {
 		return err
 	}
-	data, err := json.Marshal(v)
-	if err != nil {
+	buf := rpcRespBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	enc := json.NewEncoder(buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		if buf.Cap() <= maxPooledRPCBufCap {
+			buf.Reset()
+			rpcRespBufPool.Put(buf)
+		}
 		return sw.recordError(err)
 	}
-	data = append(data, '\n')
+	data := buf.Bytes()
 
 	sw.mu.Lock()
 	if existing := sw.Err(); existing != nil {
 		sw.mu.Unlock()
+		if buf.Cap() <= maxPooledRPCBufCap {
+			buf.Reset()
+			rpcRespBufPool.Put(buf)
+		}
 		return existing
 	}
 	_, writeErr := sw.w.Write(data)
 	if writeErr == nil {
 		sw.mu.Unlock()
+		if buf.Cap() <= maxPooledRPCBufCap {
+			buf.Reset()
+			rpcRespBufPool.Put(buf)
+		}
 		return nil
 	}
 	recorded, first := sw.recordErrorLocked(writeErr)
 	onError := sw.onError
 	sw.mu.Unlock()
+	if buf.Cap() <= maxPooledRPCBufCap {
+		buf.Reset()
+		rpcRespBufPool.Put(buf)
+	}
 	if first && onError != nil {
 		onError()
 	}
@@ -225,17 +254,28 @@ func serveStdioWithWorkers(r io.Reader, w io.Writer, workers int) error {
 		if len(line) == 0 {
 			continue
 		}
+		if line[0] != '{' && json.Valid(line) {
+			if writeErr := sw.Write(&rpcResponse{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
+				Error:   &rpcError{Code: -32600, Message: "invalid request: expected JSON-RPC request object"},
+			}); writeErr != nil {
+				break
+			}
+			continue
+		}
 		job, dispatch, err := decodeRPCJob(line)
 		if err != nil {
 			if writeErr := sw.Write(&rpcResponse{
 				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
 				Error:   &rpcError{Code: -32700, Message: "parse error: " + err.Error()},
 			}); writeErr != nil {
 				break
 			}
 			continue
 		}
-		if dispatch {
+		if dispatch && len(job.req.ID) > 0 && job.req.JSONRPC == "2.0" && job.req.Method != "" {
 			if !queue.TryPush(job) {
 				if sw.Err() != nil {
 					break

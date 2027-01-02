@@ -553,6 +553,100 @@ func newWordBoundaryMatcher(symbol string) grepMatcher {
 // (including multi-byte alternations overriding a 1-byte exact literal, or a
 // strictly longer single ASCII case-folded literal). Multi-byte exact baselines
 // continue to outrank multi-literal alternations.
+// extractCompletePrefilterSyntax returns a complete set of single-line
+// prefilter literals when r is strictly equivalent to matching any of those
+// literals (exact-case or ASCII-only fold-case) anywhere on a line, allowing
+// scanLines to skip RE2 verification on prefilter hits.
+func extractCompletePrefilterSyntax(r *syntax.Regexp) ([]prefilterLiteral, bool) {
+	switch r.Op {
+	case syntax.OpLiteral:
+		if len(r.Rune) == 0 {
+			return nil, false
+		}
+		if r.Flags&syntax.FoldCase != 0 {
+			lit, ok := extractFoldCaseASCIILiteral(r.Rune)
+			if !ok || len(lit.needle) != len(r.Rune) {
+				return nil, false
+			}
+			return []prefilterLiteral{lit}, true
+		}
+		s := string(r.Rune)
+		if strings.IndexByte(s, '\n') >= 0 {
+			return nil, false
+		}
+		needle := []byte(s)
+		return []prefilterLiteral{{needle: needle, foldCase: false, anchor: selectExactAnchor(needle)}}, true
+	case syntax.OpCapture:
+		if len(r.Sub) == 1 {
+			return extractCompletePrefilterSyntax(r.Sub[0])
+		}
+		return nil, false
+	case syntax.OpConcat:
+		if len(r.Sub) == 0 {
+			return nil, false
+		}
+		if len(r.Sub) == 1 {
+			return extractCompletePrefilterSyntax(r.Sub[0])
+		}
+		var combined []byte
+		foldSet := false
+		foldCase := false
+		for _, sub := range r.Sub {
+			subLits, ok := extractCompletePrefilterSyntax(sub)
+			if !ok || len(subLits) != 1 {
+				return nil, false
+			}
+			if !foldSet {
+				foldCase = subLits[0].foldCase
+				foldSet = true
+			} else if subLits[0].foldCase != foldCase {
+				return nil, false
+			}
+			combined = append(combined, subLits[0].needle...)
+		}
+		if len(combined) == 0 {
+			return nil, false
+		}
+		if foldCase {
+			return []prefilterLiteral{makeFoldCasePrefilterLiteral(combined)}, true
+		}
+		return []prefilterLiteral{{needle: combined, foldCase: false, anchor: selectExactAnchor(combined)}}, true
+	case syntax.OpAlternate:
+		if len(r.Sub) == 0 || len(r.Sub) > maxPrefilterLiterals {
+			return nil, false
+		}
+		out := make([]prefilterLiteral, 0, len(r.Sub))
+		for _, sub := range r.Sub {
+			branchLits, ok := extractCompletePrefilterSyntax(sub)
+			if !ok || len(branchLits) == 0 {
+				return nil, false
+			}
+			for _, lit := range branchLits {
+				dup := false
+				for _, existing := range out {
+					if existing.foldCase == lit.foldCase && bytes.Equal(existing.needle, lit.needle) {
+						dup = true
+						break
+					}
+				}
+				if dup {
+					continue
+				}
+				out = append(out, lit)
+				if len(out) > maxPrefilterLiterals {
+					return nil, false
+				}
+			}
+		}
+		if len(out) == 0 {
+			return nil, false
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
 func newGrepMatcher(re *regexp.Regexp) grepMatcher {
 	prefix, complete := re.LiteralPrefix()
 	if strings.IndexByte(prefix, '\n') >= 0 {
@@ -571,6 +665,25 @@ func newGrepMatcher(re *regexp.Regexp) grepMatcher {
 			}
 		}
 		complete = false
+	}
+
+	if parseErr == nil {
+		if completePrefilter, ok := extractCompletePrefilterSyntax(parsed); ok && len(completePrefilter) > 0 {
+			if len(completePrefilter) == 1 && !completePrefilter[0].foldCase {
+				prefixBytes := completePrefilter[0].needle
+				return grepMatcher{
+					re:           re,
+					prefix:       prefixBytes,
+					prefixAnchor: completePrefilter[0].anchor,
+					complete:     true,
+				}
+			}
+			return grepMatcher{
+				re:        re,
+				prefilter: completePrefilter,
+				complete:  true,
+			}
+		}
 	}
 
 	bestExact := prefix
@@ -970,7 +1083,7 @@ func (m grepMatcher) scanLines(data []byte, fn func(lineNum int, lineBytes []byt
 				nextPos = lineEnd + 1
 			}
 			lineBytes := data[lineStart:lineEnd]
-			if (!m.skipComments || !isCommentOnlyLine(lineBytes)) && m.re.Match(lineBytes) {
+			if (!m.skipComments || !isCommentOnlyLine(lineBytes)) && (m.complete || m.re.Match(lineBytes)) {
 				if lineStart > countedPos {
 					lineNum += bytes.Count(data[countedPos:lineStart], newlineByteSlice)
 				}

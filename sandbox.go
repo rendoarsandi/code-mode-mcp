@@ -275,7 +275,16 @@ func prepareExecConfig(req ExecRequest) (execConfig, *ExecResult) {
 		return execConfig{}, &res
 	}
 
+	if req.OutputOffset < 0 {
+		res := ExecResult{Error: "outputOffset must be >= 0", DurationMs: 0, maxOut: maxOut}
+		return execConfig{}, &res
+	}
+
 	hasCode := strings.TrimSpace(req.Code) != ""
+	if hasOutputID && (hasCode || len(req.Files) > 0 || len(req.Edits) > 0 || req.ResetSession) {
+		res := ExecResult{Error: "outputId cannot be combined with code, files, edits, or resetSession", DurationMs: 0, maxOut: maxOut}
+		return execConfig{}, &res
+	}
 	if !hasOutputID && !hasCode && len(req.Files) == 0 && len(req.Edits) == 0 {
 		msg := "code, files, or edits is required (or pass outputId to read a cached chunk)"
 		if req.ReadOnly {
@@ -365,6 +374,9 @@ func resolveExecWorkspaceRoot(req ExecRequest, stickyCwd string) (string, string
 func resolveSessionPinnedWorkspaceRoot(req ExecRequest, sess *vmSession) (string, string, *safepath.Root, error) {
 	rawCfg := rawActiveConfiguredRoot(req)
 	rawCwd := strings.TrimSpace(req.Cwd)
+	if sess.cwdCleared.Swap(false) {
+		sess.setCwd("")
+	}
 	stickyCwd := sess.cwd
 	if !req.ResetSession && (stickyCwd == "" || stickyCwd == sess.cachedAbsRoot) {
 		if shared := globalSessionPool.getSessionCwd(sess.id); shared != "" {

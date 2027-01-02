@@ -32,10 +32,10 @@ func CodeReadInputSchema() map[string]any {
 			"cwd":            map[string]any{"type": "string", "description": "Workspace root (sticky per sessionId; required otherwise unless -cwd)."},
 			"sessionId":      map[string]any{"type": "string", "description": "Persistent VM ID."},
 			"resetSession":   map[string]any{"type": "boolean", "description": "Reset session VM."},
-			"timeoutMs":      map[string]any{"type": "integer", "description": "Default 15000, max 300000."},
-			"maxOutputBytes": map[string]any{"type": "integer", "description": "Default 9600, max 10000."},
+			"timeoutMs":      map[string]any{"type": "integer", "minimum": 1, "maximum": 300000, "description": "Default 15000, max 300000."},
+			"maxOutputBytes": map[string]any{"type": "integer", "minimum": 1, "maximum": 10000, "description": "Default 9600, max 10000."},
 			"outputId":       map[string]any{"type": "string", "description": "Cached output chunk ID."},
-			"outputOffset":   map[string]any{"type": "integer", "description": "Byte offset for outputId."},
+			"outputOffset":   map[string]any{"type": "integer", "minimum": 0, "description": "Byte offset for outputId."},
 		},
 	}
 }
@@ -100,10 +100,10 @@ func CodeExecInputSchema() map[string]any {
 			"atomic":         map[string]any{"type": "boolean", "description": "Rollback on error (default true)."},
 			"diffMode":       map[string]any{"type": "string", "enum": []string{"auto", "stat", "compact", "full", "none"}, "description": "Default stat (dryRun: compact)."},
 			"allowShell":     map[string]any{"type": "boolean", "description": "Allow sh.* (default true)."},
-			"timeoutMs":      map[string]any{"type": "integer", "description": "Default 90000, max 300000."},
-			"maxOutputBytes": map[string]any{"type": "integer", "description": "Default 9600, max 10000."},
+			"timeoutMs":      map[string]any{"type": "integer", "minimum": 1, "maximum": 300000, "description": "Default 90000, max 300000."},
+			"maxOutputBytes": map[string]any{"type": "integer", "minimum": 1, "maximum": 10000, "description": "Default 9600, max 10000."},
 			"outputId":       map[string]any{"type": "string", "description": "Cached output chunk ID."},
-			"outputOffset":   map[string]any{"type": "integer", "description": "Byte offset for outputId."},
+			"outputOffset":   map[string]any{"type": "integer", "minimum": 0, "description": "Byte offset for outputId."},
 		},
 	}
 }

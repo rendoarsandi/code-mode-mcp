@@ -290,6 +290,7 @@ type vmSession struct {
 	readOnly                bool
 	cwd                     string
 	cwdSnap                 atomic.Pointer[string]
+	cwdCleared              atomic.Bool
 	cachedRawConfiguredRoot string
 	cachedConfiguredRoot    string
 	cachedAbsRoot           string
@@ -607,6 +608,7 @@ func (p *cleanVMPool) close() {
 }
 
 func (s *vmSession) setCwd(dir string) {
+	s.cwdCleared.Store(false)
 	if dir != "" && s.cwd == dir && s.cwdSnap.Load() != nil {
 		return
 	}
@@ -732,6 +734,10 @@ func (p *sessionPool) acquire(id string, readOnly bool, reset bool) *vmSession {
 
 	if reset && id != "" {
 		delete(p.sessionCwds, id)
+		if sibling, ok := p.sessions[sessionPoolKey(id, !readOnly)]; ok && sibling != nil {
+			sibling.cwdSnap.Store(nil)
+			sibling.cwdCleared.Store(true)
+		}
 	}
 
 	if existing, ok := p.sessions[key]; ok {

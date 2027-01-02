@@ -53,13 +53,22 @@ func toolsByNameFromRPC(t *testing.T) map[string]map[string]any {
 	if resp == nil || resp.Error != nil {
 		t.Fatalf("tools/list RPC failed: %+v", resp)
 	}
-	resMap, ok := resp.Result.(map[string]any)
-	if !ok {
+	var tools []map[string]any
+	switch rv := resp.Result.(type) {
+	case mcpToolsListResult:
+		var ok bool
+		tools, ok = rv.Tools.([]map[string]any)
+		if !ok {
+			t.Fatalf("unexpected tools slice type %T", rv.Tools)
+		}
+	case map[string]any:
+		var ok bool
+		tools, ok = rv["tools"].([]map[string]any)
+		if !ok {
+			t.Fatalf("unexpected tools slice type %T", rv["tools"])
+		}
+	default:
 		t.Fatalf("unexpected tools/list result type %T", resp.Result)
-	}
-	tools, ok := resMap["tools"].([]map[string]any)
-	if !ok {
-		t.Fatalf("unexpected tools slice type %T", resMap["tools"])
 	}
 	byName := make(map[string]map[string]any, len(tools))
 	for _, tool := range tools {
@@ -213,8 +222,7 @@ func TestCodeAPIReferenceContract(t *testing.T) {
 	if resp == nil || resp.Error != nil {
 		t.Fatalf("code_api RPC failed: %+v", resp)
 	}
-	content := resp.Result.(map[string]any)["content"].([]map[string]any)
-	doc, _ := content[0]["text"].(string)
+	doc := resp.Result.(mcpTextOnlyResult).Content[0].Text
 
 	requiredTokens := []string{
 		// Worker concurrency flag & default

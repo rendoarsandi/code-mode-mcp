@@ -1591,9 +1591,9 @@ func TestHandleCodeToolCallReadOnlyIsolation(t *testing.T) {
 	if execResp == nil || execResp.Error != nil {
 		t.Fatalf("expected code_exec success, got: %#v", execResp)
 	}
-	execResMap := execResp.Result.(map[string]any)
-	if execResMap["isError"] != false {
-		t.Fatalf("expected isError=false for code_exec, got: %#v", execResMap)
+	execResVal := execResp.Result.(mcpCodeToolResult)
+	if execResVal.IsError {
+		t.Fatalf("expected isError=false for code_exec, got: %#v", execResVal)
 	}
 
 	// Caller-supplied dryRun=true and allowShell=true must be overwritten for code_read,
@@ -1606,11 +1606,11 @@ func TestHandleCodeToolCallReadOnlyIsolation(t *testing.T) {
 	if readResp == nil || readResp.Error != nil {
 		t.Fatalf("expected code_read success, got: %#v", readResp)
 	}
-	readResMap := readResp.Result.(map[string]any)
-	if readResMap["isError"] != false {
-		t.Fatalf("expected isError=false for code_read, got: %#v", readResMap)
+	readResVal := readResp.Result.(mcpCodeToolResult)
+	if readResVal.IsError {
+		t.Fatalf("expected isError=false for code_read, got: %#v", readResVal)
 	}
-	text := readResMap["content"].([]map[string]any)[0]["text"].(string)
+	text := readResVal.Content[0].Text
 	if !strings.Contains(text, `"file":"read-dir"`) || !strings.Contains(text, `"hasSh":false`) || !strings.Contains(text, `"hasWrite":false`) {
 		t.Fatalf("expected read-only bindings without sh/write, got: %s", text)
 	}
@@ -1630,9 +1630,9 @@ func TestHandleCodeToolCallReadOnlyIsolation(t *testing.T) {
 		if resp == nil || resp.Error != nil {
 			t.Fatalf("expected tool error result for %s, got: %#v", tc.name, resp)
 		}
-		resMap := resp.Result.(map[string]any)
-		respText := resMap["content"].([]map[string]any)[0]["text"].(string)
-		if resMap["isError"] != true || !strings.Contains(respText, "cwd is required") {
+		resVal := resp.Result.(mcpCodeToolResult)
+		respText := resVal.Content[0].Text
+		if !resVal.IsError || !strings.Contains(respText, "cwd is required") {
 			t.Fatalf("expected stateless %s without cwd to fail fast, got: %s", tc.name, respText)
 		}
 	}
