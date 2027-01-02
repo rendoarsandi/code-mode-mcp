@@ -1098,6 +1098,9 @@ func renderInlineResultWithSliceMeta(v any, budget int) (string, []renderedMapFi
 	if sv, ok := extractStringSliceView(v); ok {
 		return renderStringSliceFull(sv), nil, nil, &classifiedSlice{kind: classifiedSliceString, str: sv}
 	}
+	if budget > 0 {
+		return marshalCompactNoEscapeCapped(v, max(budget, maxCacheBytes)+1), nil, nil, nil
+	}
 	return marshalCompactNoEscape(v), nil, nil, nil
 }
 

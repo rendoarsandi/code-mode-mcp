@@ -1939,6 +1939,64 @@ func arraySpeciesCreate(vm *goja.Runtime, origArrayCtor goja.Value, isArrayFn go
 	return res
 }
 
+const strCompareChunkBytes = 64 * 1024
+
+func isLongJSString(v goja.Value) bool {
+	if s, ok := asJSString(v); ok {
+		return len(s) > 256
+	}
+	return false
+}
+
+func compareUTF16WithDeadline(vm *goja.Runtime, budget *vmRegExpBudget, a, b string) int {
+	minLen := min(len(a), len(b))
+	off := 0
+	for off+strCompareChunkBytes <= minLen {
+		budget.checkDeadline(vm)
+		if a[off:off+strCompareChunkBytes] != b[off:off+strCompareChunkBytes] {
+			break
+		}
+		off += strCompareChunkBytes
+	}
+	if off > 0 && off < minLen {
+		// Rewind at most 3 bytes so a[off:] and b[off:] both start on a UTF-8 rune boundary.
+		for off > 0 && !utf8.RuneStart(a[off]) {
+			off--
+		}
+	}
+	for off < minLen && a[off] < utf8.RuneSelf && a[off] == b[off] {
+		off++
+	}
+	return compareUTF16(a[off:], b[off:])
+}
+
+func strictEqualsWithDeadline(vm *goja.Runtime, budget *vmRegExpBudget, a, b goja.Value, useSameValueZero bool) bool {
+	if sa, okA := asJSString(a); okA {
+		sb, okB := asJSString(b)
+		if !okB {
+			return false
+		}
+		if len(sa) != len(sb) {
+			return false
+		}
+		if len(sa) <= strCompareChunkBytes {
+			return sa == sb
+		}
+		for off := 0; off < len(sa); off += strCompareChunkBytes {
+			budget.checkDeadline(vm)
+			end := min(off+strCompareChunkBytes, len(sa))
+			if sa[off:end] != sb[off:end] {
+				return false
+			}
+		}
+		return true
+	}
+	if useSameValueZero {
+		return sameValueZero(a, b)
+	}
+	return a.StrictEquals(b)
+}
+
 func compareUTF16(a, b string) int {
 	for len(a) > 0 && len(b) > 0 {
 		ra, sa := utf8.DecodeRuneInString(a)
@@ -3077,19 +3135,11 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 			if l <= 1 {
 				return o
 			}
-			if canDelegateNativeArray(o, l) {
-				budget.checkDeadline(vm)
-				res, err := origSort(call.This, call.Arguments...)
-				if err != nil {
-					rethrowGojaErr(vm, err)
-				}
-				return res
-			}
 
 			var items []goja.Value
 			var undefCount int64
 			for k := int64(0); k < l; k++ {
-				if k&4095 == 0 {
+				if k&255 == 0 {
 					budget.checkDeadline(vm)
 				}
 				pk := intKey(k)
@@ -3104,13 +3154,9 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 				items = append(items, val)
 			}
 
-			var cmpTicks int64
 			if len(items) > 1 {
 				sort.SliceStable(items, func(i, j int) bool {
-					if cmpTicks&4095 == 0 {
-						budget.checkDeadline(vm)
-					}
-					cmpTicks++
+					budget.checkDeadline(vm)
 					if cmpFn != nil {
 						v, err := cmpFn(goja.Undefined(), items[i], items[j])
 						if err != nil {
@@ -3124,7 +3170,7 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 					}
 					sx := jsToStringChecked(vm, items[i])
 					sy := jsToStringChecked(vm, items[j])
-					return compareUTF16(sx, sy) < 0
+					return compareUTF16WithDeadline(vm, budget, sx, sy) < 0
 				})
 			}
 
@@ -3168,7 +3214,11 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 			}
 			o := call.This.ToObject(vm)
 			l := toJSLength(o.Get("length"))
-			if canDelegateNativeArray(o, l) {
+			searchElem := call.Argument(0)
+			if searchElem == nil {
+				searchElem = goja.Undefined()
+			}
+			if canDelegateNativeArray(o, l) && !isLongJSString(searchElem) {
 				return callNative(origIndexOf, call)
 			}
 			if l == 0 {
@@ -3199,13 +3249,9 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 				}
 			}
 
-			searchElem := call.Argument(0)
-			if searchElem == nil {
-				searchElem = goja.Undefined()
-			}
 			reflectHas := getReflectHas()
 			for cur := k; cur < l; cur++ {
-				if (cur-k)&4095 == 0 {
+				if (cur-k)&255 == 0 {
 					budget.checkDeadline(vm)
 				}
 				pk := intKey(cur)
@@ -3216,7 +3262,7 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 				if el == nil {
 					el = goja.Undefined()
 				}
-				if searchElem.StrictEquals(el) {
+				if strictEqualsWithDeadline(vm, budget, searchElem, el, false) {
 					return vm.ToValue(cur)
 				}
 			}
@@ -3235,7 +3281,11 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 			}
 			o := call.This.ToObject(vm)
 			l := toJSLength(o.Get("length"))
-			if canDelegateNativeArray(o, l) {
+			searchElem := call.Argument(0)
+			if searchElem == nil {
+				searchElem = goja.Undefined()
+			}
+			if canDelegateNativeArray(o, l) && !isLongJSString(searchElem) {
 				return callNative(origLastIndexOf, call)
 			}
 			if l == 0 {
@@ -3263,13 +3313,9 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 				return vm.ToValue(-1)
 			}
 
-			searchElem := call.Argument(0)
-			if searchElem == nil {
-				searchElem = goja.Undefined()
-			}
 			reflectHas := getReflectHas()
 			for cur := k; cur >= 0; cur-- {
-				if (k-cur)&4095 == 0 {
+				if (k-cur)&255 == 0 {
 					budget.checkDeadline(vm)
 				}
 				pk := intKey(cur)
@@ -3280,7 +3326,7 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 				if el == nil {
 					el = goja.Undefined()
 				}
-				if searchElem.StrictEquals(el) {
+				if strictEqualsWithDeadline(vm, budget, searchElem, el, false) {
 					return vm.ToValue(cur)
 				}
 			}
@@ -3299,9 +3345,13 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 			}
 			o := call.This.ToObject(vm)
 			l := toJSLength(o.Get("length"))
-			// Goja's native Array.prototype.includes mishandles -0 in SameValueZero;
-			// keep +/-0 lookups on the guarded Go loop which implements SameValueZero.
-			if searchElem := call.Argument(0); canDelegateNativeArray(o, l) && (searchElem == nil || !searchElem.StrictEquals(jsZeroVal)) {
+			searchElem := call.Argument(0)
+			if searchElem == nil {
+				searchElem = goja.Undefined()
+			}
+			// Goja's native Array.prototype.includes mishandles -0 in SameValueZero,
+			// and long-string searches need chunked deadline checks.
+			if canDelegateNativeArray(o, l) && !isLongJSString(searchElem) && !searchElem.StrictEquals(jsZeroVal) {
 				return callNative(origIncludes, call)
 			}
 			if l == 0 {
@@ -3332,16 +3382,12 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 				}
 			}
 
-			searchElem := call.Argument(0)
-			if searchElem == nil {
-				searchElem = goja.Undefined()
-			}
 			for cur := k; cur < l; cur++ {
-				if (cur-k)&4095 == 0 {
+				if (cur-k)&255 == 0 {
 					budget.checkDeadline(vm)
 				}
 				el := o.Get(intKey(cur))
-				if sameValueZero(searchElem, el) {
+				if strictEqualsWithDeadline(vm, budget, searchElem, el, true) {
 					return vm.ToValue(true)
 				}
 			}
@@ -3841,19 +3887,11 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 			if l > maxElems {
 				throwAllocRangeError(vm, rangeErrorCtor, "Array.prototype.toSorted", maxBytes)
 			}
-			if canDelegateNativeArray(o, l) {
-				budget.checkDeadline(vm)
-				res, err := origToSorted(call.This, call.Arguments...)
-				if err != nil {
-					rethrowGojaErr(vm, err)
-				}
-				return res
-			}
 
 			var items []goja.Value
 			var undefCount int64
 			for k := int64(0); k < l; k++ {
-				if k&4095 == 0 {
+				if k&255 == 0 {
 					budget.checkDeadline(vm)
 				}
 				val := o.Get(intKey(k))
@@ -3864,13 +3902,9 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 				items = append(items, val)
 			}
 
-			var cmpTicks int64
 			if len(items) > 1 {
 				sort.SliceStable(items, func(i, j int) bool {
-					if cmpTicks&4095 == 0 {
-						budget.checkDeadline(vm)
-					}
-					cmpTicks++
+					budget.checkDeadline(vm)
 					if cmpFn != nil {
 						v, err := cmpFn(goja.Undefined(), items[i], items[j])
 						if err != nil {
@@ -3884,7 +3918,7 @@ func wrapArrayProtoAllocBuiltins(vm *goja.Runtime, rangeErrorCtor goja.Value, ma
 					}
 					sx := jsToStringChecked(vm, items[i])
 					sy := jsToStringChecked(vm, items[j])
-					return compareUTF16(sx, sy) < 0
+					return compareUTF16WithDeadline(vm, budget, sx, sy) < 0
 				})
 			}
 

@@ -426,6 +426,8 @@ func (o jsOpts) optStringSliceAlias(vm *goja.Runtime, ctx context.Context, fnSig
 	return val, found
 }
 
+const maxConsoleFormatBytes = maxCacheBytes + maxTailPreserveBytes
+
 func formatJSVal(v goja.Value) string {
 	if v == nil || goja.IsUndefined(v) {
 		return "undefined"
@@ -433,6 +435,9 @@ func formatJSVal(v goja.Value) string {
 	if goja.IsNull(v) {
 		return "null"
 	}
+	if s, ok := asJSString(v); ok {
+		return s
+	}
 	exported := normalizeExportedResult(v.Export(), 0)
 	switch val := exported.(type) {
 	case string:
@@ -440,25 +445,46 @@ func formatJSVal(v goja.Value) string {
 	case int64, float64, bool:
 		return fmt.Sprint(val)
 	default:
-		return marshalCompactNoEscape(val)
+		if out, ok := marshalCompactNoEscapeBounded(val, maxConsoleFormatBytes); ok {
+			return out
+		}
+		return compactJSONValueToBudget(val, maxConsoleFormatBytes, 0)
 	}
 }
 
 func formatJSValCompact(v goja.Value) string {
+	s, _ := formatJSValCompactBounded(v, nil, maxConsoleFormatBytes)
+	return s
+}
+
+func formatJSValCompactBounded(v goja.Value, ctx context.Context, maxBytes int) (string, error) {
 	if v == nil || goja.IsUndefined(v) {
-		return "undefined"
+		return "undefined", nil
 	}
 	if goja.IsNull(v) {
-		return "null"
+		return "null", nil
 	}
-	exported := normalizeExportedResult(v.Export(), 0)
+	if s, ok := asJSString(v); ok {
+		return s, nil
+	}
+	exported, err := normalizeExportedResultWithCtx(v.Export(), 0, ctx)
+	if err != nil {
+		return "", err
+	}
 	switch val := exported.(type) {
 	case string:
-		return val
+		return val, nil
 	case int64, float64, bool:
-		return fmt.Sprint(val)
+		return fmt.Sprint(val), nil
 	default:
-		return renderInlineResult(val)
+		if maxBytes > 0 {
+			out, _, _, _ := renderInlineResultForBudgetWithSliceMeta(val, maxBytes)
+			if len(out) > maxBytes {
+				return compactJSONValueToBudget(val, maxBytes, 0), nil
+			}
+			return out, nil
+		}
+		return renderInlineResult(val), nil
 	}
 }
 

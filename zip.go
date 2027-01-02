@@ -212,13 +212,11 @@ func zipRead(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 		}
 	}
 
-	data, bytesRead, exceeded, err := readZipFileLimitedCachedWithLedger(za, targetIdx, target, sb.ledger, readLimit)
-	if sb.ledger != nil && bytesRead > 0 {
-		if qErr := sb.ledger.recordReadBytes(bytesRead); qErr != nil {
-			panic(vm.NewGoError(qErr))
-		}
-	}
+	data, _, exceeded, err := readZipFileLimitedCachedWithCtxLedger(za, targetIdx, target, sb.ctx, sb.ledger, readLimit)
 	if err != nil {
+		if strings.Contains(err.Error(), "file read byte quota exceeded") {
+			panic(vm.NewGoError(err))
+		}
 		panic(vm.NewGoError(fmt.Errorf("zip.read: failed to read %q from %s: %w", entryName, rel, err)))
 	}
 	if exceeded {

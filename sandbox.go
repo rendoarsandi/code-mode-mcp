@@ -652,7 +652,13 @@ func finalizeExecResult(sb *sandbox, vm *goja.Runtime, code string, val goja.Val
 		if exportErr := tryGoja(vm, func() {
 			unwrapped, pErr, hasVal = unwrapGojaPromiseResultWithVM(nil, val, sb.readOnly)
 			if pErr == "" && hasVal {
-				res.Result = normalizeExportedResult(unwrapped, 0)
+				norm, normErr := normalizeExportedResultWithCtx(unwrapped, 0, sb.ctx)
+				if normErr != nil {
+					pErr = fmt.Sprintf("execution timeout exceeded (%dms; pass timeoutMs up to %d for slower builds/tests)", cfg.timeoutMs, maxTimeoutMs)
+					hasVal = false
+					return
+				}
+				res.Result = norm
 			}
 		}); exportErr != nil {
 			res.Result = nil

@@ -149,6 +149,18 @@ func marshalCompactNoEscapeDirect(v any) string {
 	return string(e.buf)
 }
 
+func marshalCompactNoEscapeCapped(v any, limit int) string {
+	e := getCompactJSONEncoder(limit)
+	defer putCompactJSONEncoder(e)
+	if err := e.encodeValue(v); err != nil {
+		if errors.Is(err, errCompactJSONBudgetExceeded) {
+			return string(e.buf)
+		}
+		return fmt.Sprintf("[unserializable %T]", v)
+	}
+	return string(e.buf)
+}
+
 // marshalCompactMapWithSpans encodes m as compact non-HTML-escaped JSON and,
 // when the encoded output exceeds budget (or budget <= 0), returns the sorted
 // top-level field byte spans within the returned string so compaction can reuse
@@ -157,9 +169,16 @@ func marshalCompactMapWithSpans(m map[string]any, budget int) (string, []rendere
 	if len(m) == 0 {
 		return marshalCompactNoEscapeDirect(m), nil
 	}
-	e := getCompactJSONEncoder(0)
+	// Cap full serialization to max(budget, maxCacheBytes)+1 so deeply shared
+	// DAGs or huge objects cannot spend seconds building multi-megabyte JSON
+	// that globalOutputCache.put would truncate at maxCacheBytes anyway.
+	limit := max(budget, maxCacheBytes) + 1
+	e := getCompactJSONEncoder(limit)
 	defer putCompactJSONEncoder(e)
 	if err := e.encodeMapRecordingSpans(m); err != nil {
+		if errors.Is(err, errCompactJSONBudgetExceeded) {
+			return string(e.buf), nil
+		}
 		return fmt.Sprintf("[unserializable %T]", m), nil
 	}
 	out := string(e.buf)

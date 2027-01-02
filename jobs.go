@@ -31,6 +31,10 @@ const (
 	maxConcurrentJobs       = 8
 	maxRetainedJobs      = 32
 	maxJobOutputBytes    = 2 << 20  // 2 MiB per job stream
+	maxSHQuoteBytes      = 4 << 20  // 4 MiB max quoted output for sh.quote / sh.$
+	maxCheckTailLines    = 10000
+	maxCheckMatches      = 10000
+	maxCheckContextLines = 1000
 	maxGitStderrBytes    = 64 << 10 // 64 KiB for git stderr messages
 	maxParallelWorkers   = 8
 	jobTailMaxLines       = 8
@@ -592,10 +596,14 @@ func distillCheckOutputScoped(sessionID, canonicalRoot string, code int, stdout,
 
 			blank := isBlankLine(l)
 			if !blank && tailLines > 0 {
-				if tailRing == nil {
-					tailRing = make([]string, tailLines)
+				if tailCount < tailLines {
+					if tailRing == nil {
+						tailRing = make([]string, 0, min(tailLines, 64))
+					}
+					tailRing = append(tailRing, l)
+				} else {
+					tailRing[tailCount%tailLines] = l
 				}
-				tailRing[tailCount%tailLines] = l
 				tailCount++
 			}
 
@@ -633,7 +641,7 @@ func distillCheckOutputScoped(sessionID, canonicalRoot string, code int, stdout,
 	var tail []string
 	if tailCount > 0 {
 		if tailCount <= tailLines {
-			tail = tailRing[:tailCount]
+			tail = tailRing
 		} else {
 			if start := tailCount % tailLines; start != 0 {
 				slices.Reverse(tailRing[:start])
@@ -666,9 +674,39 @@ func shQuoteString(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }
 
+func shQuoteCheckBudget(vm *goja.Runtime, b *strings.Builder, add, maxBytes int, label string) {
+	if add < 0 || add > maxBytes || b.Len() > maxBytes-add {
+		throwRangeError(vm, vm.Get("RangeError"), fmt.Sprintf("%s: output exceeds maximum size of %d bytes", label, maxBytes))
+	}
+}
+
+func shQuoteStringInto(vm *goja.Runtime, b *strings.Builder, s string, maxBytes int, label string) {
+	// Fast pre-check before touching the builder: even with zero single quotes,
+	// quoting s requires len(s)+2 bytes.
+	shQuoteCheckBudget(vm, b, len(s)+2, maxBytes, label)
+	b.WriteByte('\'')
+	rest := s
+	for {
+		idx := strings.IndexByte(rest, '\'')
+		if idx < 0 {
+			shQuoteCheckBudget(vm, b, len(rest)+1, maxBytes, label)
+			b.WriteString(rest)
+			b.WriteByte('\'')
+			return
+		}
+		// Replacing '\'' adds 3 extra bytes ("'\\''" = 4 bytes) plus the prefix and closing quote.
+		shQuoteCheckBudget(vm, b, idx+4+len(rest)-idx, maxBytes, label)
+		b.WriteString(rest[:idx])
+		b.WriteString("'\\''")
+		rest = rest[idx+1:]
+	}
+}
+
 func shQuoteJSValue(vm *goja.Runtime, ctx context.Context, v goja.Value) string {
+	var b strings.Builder
 	totalElems := 0
-	return shQuoteJSValueBounded(vm, ctx, v, 0, nil, &totalElems)
+	shQuoteJSValueInto(vm, ctx, &b, v, 0, nil, &totalElems, maxSHQuoteBytes, "sh.quote")
+	return b.String()
 }
 
 func isJSShellTemplateArray(v goja.Value) (*goja.Object, bool) {
@@ -685,10 +723,12 @@ func isJSShellTemplateArray(v goja.Value) (*goja.Object, bool) {
 	return arr, true
 }
 
-func shQuoteJSValueBounded(vm *goja.Runtime, ctx context.Context, v goja.Value, depth int, visited map[*goja.Object]bool, totalElems *int) string {
+func shQuoteJSValueInto(vm *goja.Runtime, ctx context.Context, b *strings.Builder, v goja.Value, depth int, visited map[*goja.Object]bool, totalElems *int, maxBytes int, label string) {
 	const sig = "sh.quote(value)"
 	if isJSNullish(v) {
-		return "''"
+		shQuoteCheckBudget(vm, b, 2, maxBytes, label)
+		b.WriteString("''")
+		return
 	}
 	if obj, ok := v.(*goja.Object); ok {
 		if obj.ClassName() == "Array" {
@@ -705,26 +745,33 @@ func shQuoteJSValueBounded(vm *goja.Runtime, ctx context.Context, v goja.Value, 
 			visited[obj] = true
 			defer delete(visited, obj)
 
-			parts := make([]string, 0, boundedSliceCap(n))
 			for i := range n {
 				*totalElems++
 				if *totalElems > maxJSArrayLen {
 					panic(vm.NewTypeError(fmt.Sprintf("sh.quote: total array elements exceed maximum of %d", maxJSArrayLen)))
 				}
 				checkJSLoopCtx(vm, ctx, *totalElems)
+				if i > 0 {
+					shQuoteCheckBudget(vm, b, 1, maxBytes, label)
+					b.WriteByte(' ')
+				}
 				elem := obj.Get(strconv.Itoa(i))
-				parts = append(parts, shQuoteJSValueBounded(vm, ctx, elem, depth+1, visited, totalElems))
+				shQuoteJSValueInto(vm, ctx, b, elem, depth+1, visited, totalElems, maxBytes, label)
 			}
-			return strings.Join(parts, " ")
+			return
 		}
 		if plainObj, isPlain := isJSPlainObject(v); isPlain {
 			if rawVal := plainObj.Get("raw"); !isJSNullish(rawVal) {
-				return requireJSStringVal(vm, rawVal, sig, "raw")
+				raw := requireJSStringVal(vm, rawVal, sig, "raw")
+				shQuoteCheckBudget(vm, b, len(raw), maxBytes, label)
+				b.WriteString(raw)
+				return
 			}
 		}
-		return shQuoteString(requireJSStringVal(vm, v, sig, "value"))
+		shQuoteStringInto(vm, b, requireJSStringVal(vm, v, sig, "value"), maxBytes, label)
+		return
 	}
-	return shQuoteString(v.String())
+	shQuoteStringInto(vm, b, v.String(), maxBytes, label)
 }
 
 func buildShellTemplateCommand(vm *goja.Runtime, ctx context.Context, call goja.FunctionCall) string {
@@ -736,18 +783,25 @@ func buildShellTemplateCommand(vm *goja.Runtime, ctx context.Context, call goja.
 	if arr, ok := isJSShellTemplateArray(arg0); ok {
 		n := jsArrayLength(vm, arr, maxJSArrayLen, "sh.$")
 		var b strings.Builder
+		totalElems := 0
 		for i := range n {
 			checkJSLoopCtx(vm, ctx, i)
 			if part := arr.Get(strconv.Itoa(i)); !isJSNullish(part) {
-				b.WriteString(requireJSStringVal(vm, part, sig, "template part"))
+				s := requireJSStringVal(vm, part, sig, "template part")
+				shQuoteCheckBudget(vm, &b, len(s), maxSHQuoteBytes, "sh.$")
+				b.WriteString(s)
 			}
 			if i+1 < len(call.Arguments) {
-				b.WriteString(shQuoteJSValue(vm, ctx, call.Arguments[i+1]))
+				shQuoteJSValueInto(vm, ctx, &b, call.Arguments[i+1], 0, nil, &totalElems, maxSHQuoteBytes, "sh.$")
 			}
 		}
 		return b.String()
 	}
-	return requireJSStringVal(vm, arg0, sig, "command")
+	cmd := requireJSStringVal(vm, arg0, sig, "command")
+	if len(cmd) > maxSHQuoteBytes {
+		throwRangeError(vm, vm.Get("RangeError"), fmt.Sprintf("sh.$: output exceeds maximum size of %d bytes", maxSHQuoteBytes))
+	}
+	return cmd
 }
 
 func combineStdoutStderr(stdout, stderr string) string {

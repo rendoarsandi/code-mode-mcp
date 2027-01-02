@@ -193,6 +193,121 @@ func (c *scratchConsole) Write(text string) {
 	c.mu.Unlock()
 }
 
+// scratchLineStream streams arbitrarily large console arguments into scratchConsole
+// without allocating a full joined line copy in Go memory.
+type scratchLineStream struct {
+	c           *scratchConsole
+	cur         strings.Builder
+	curFull     bool
+	sawAny      bool
+	pendingCRs  int
+	pendingNLs  int
+}
+
+func (c *scratchConsole) newLineStream() scratchLineStream {
+	return scratchLineStream{c: c}
+}
+
+func (s *scratchLineStream) appendToCur(seg string) {
+	if s.curFull || len(seg) == 0 {
+		return
+	}
+	rem := s.c.maxLineBytes - s.cur.Len()
+	if rem <= 0 {
+		s.curFull = true
+		return
+	}
+	if len(seg) <= rem {
+		s.cur.WriteString(seg)
+		return
+	}
+	s.cur.WriteString(trimUTF8Prefix(seg, rem))
+	s.curFull = true
+}
+
+func (s *scratchLineStream) flushPendingTrail() {
+	if s.pendingCRs == 0 && s.pendingNLs == 0 {
+		return
+	}
+	if s.pendingNLs == 0 {
+		// Trailing '\r' before more content on the same line.
+		for s.pendingCRs > 0 && !s.curFull {
+			s.appendToCur("\r")
+			s.pendingCRs--
+		}
+		s.pendingCRs = 0
+		return
+	}
+	// Earlier '\n' characters were NOT at the very end of the text, so flush them.
+	// Flush current line (plus any CRs that preceded the first NL? TrimRight only strips trailing \r\n at end of entire text).
+	s.c.mu.Lock()
+	s.c.pushLocked(s.c.normalizeLine(s.cur.String(), true))
+	s.cur.Reset()
+	s.curFull = false
+	for i := 1; i < s.pendingNLs; i++ {
+		s.c.pushLocked("")
+	}
+	s.c.mu.Unlock()
+	s.pendingCRs = 0
+	s.pendingNLs = 0
+}
+
+func (s *scratchLineStream) WriteChunk(chunk string) {
+	if chunk == "" {
+		return
+	}
+	s.sawAny = true
+	rest := chunk
+	for len(rest) > 0 {
+		nl := strings.IndexByte(rest, '\n')
+		if nl < 0 {
+			// Check for trailing '\r' in this chunk so trailing "\r\n" across chunks is trimmed.
+			trimEnd := len(rest)
+			for trimEnd > 0 && rest[trimEnd-1] == '\r' {
+				trimEnd--
+			}
+			if trimEnd > 0 {
+				s.flushPendingTrail()
+				s.appendToCur(rest[:trimEnd])
+			}
+			s.pendingCRs += len(rest) - trimEnd
+			return
+		}
+		seg := rest[:nl]
+		// Strip trailing '\r' only if they are part of a trailing \r\n run; wait until we know if more non-CR/NL content follows.
+		if len(seg) > 0 {
+			nonCR := len(seg)
+			for nonCR > 0 && seg[nonCR-1] == '\r' {
+				nonCR--
+			}
+			if nonCR > 0 {
+				s.flushPendingTrail()
+				s.appendToCur(seg[:nonCR])
+				for j := nonCR; j < len(seg); j++ {
+					s.appendToCur("\r")
+				}
+			}
+		}
+		s.pendingNLs++
+		rest = rest[nl+1:]
+	}
+}
+
+func (s *scratchLineStream) Flush() {
+	if !s.sawAny {
+		return
+	}
+	// Trailing pendingCRs and pendingNLs are discarded, matching strings.TrimRight(text, "\r\n").
+	line := s.cur.String()
+	s.cur.Reset()
+	s.curFull = false
+	s.pendingCRs = 0
+	s.pendingNLs = 0
+	s.c.mu.Lock()
+	s.c.pushLocked(s.c.normalizeLine(line, true))
+	s.c.mu.Unlock()
+}
+
 func (c *scratchConsole) joinLastLocked(n int) string {
 	total := c.count
 	if total == 0 || n <= 0 {

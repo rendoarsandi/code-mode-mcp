@@ -3,8 +3,11 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"compress/flate"
 	"context"
 	"errors"
+	"hash"
+	"hash/crc32"
 	"io"
 	"path/filepath"
 	"regexp"
@@ -68,20 +71,151 @@ func readZipLineRange(f *zip.File, ctx context.Context, ledger *execLedger, maxB
 	return readZipLineRangeCached(nil, -1, f, ctx, ledger, maxBytes, startLine, endLine, hasEnd)
 }
 
+type zipQuotaRawReader struct {
+	r          io.Reader
+	ctx        context.Context
+	ledger     *execLedger
+	rawCharged int64
+}
+
+func (q *zipQuotaRawReader) Read(p []byte) (int, error) {
+	if err := zipCtxErr(q.ctx); err != nil {
+		return 0, err
+	}
+	if q.ledger != nil {
+		rem := q.ledger.remainingReadBytes()
+		if int64(len(p)) > rem+1 {
+			p = p[:rem+1]
+		}
+	}
+	n, err := q.r.Read(p)
+	if n > 0 && q.ledger != nil {
+		q.rawCharged += int64(n)
+		if qErr := q.ledger.recordReadBytes(int64(n)); qErr != nil {
+			return 0, qErr
+		}
+	}
+	return n, err
+}
+
+type zipQuotaEntryReader struct {
+	r                io.Reader
+	closer           io.Closer
+	rawQ             *zipQuotaRawReader
+	ctx              context.Context
+	ledger           *execLedger
+	uncompressedRead int64
+	crc              hash.Hash32
+	wantCRC          uint32
+	verifyCRC        bool
+	eofVerified      bool
+}
+
+func (e *zipQuotaEntryReader) Read(p []byte) (int, error) {
+	if err := zipCtxErr(e.ctx); err != nil {
+		return 0, err
+	}
+	if e.ledger != nil && len(p) > 0 {
+		rem := e.ledger.remainingReadBytes()
+		credit := max(e.rawQ.rawCharged-e.uncompressedRead, 0)
+		maxStep := credit + rem + 1
+		if maxStep < int64(len(p)) {
+			p = p[:maxStep]
+		}
+	}
+	n, err := e.r.Read(p)
+	if n > 0 {
+		if e.verifyCRC && e.crc != nil {
+			_, _ = e.crc.Write(p[:n])
+		}
+		e.uncompressedRead += int64(n)
+		if e.ledger != nil && e.uncompressedRead > e.rawQ.rawCharged {
+			delta := e.uncompressedRead - e.rawQ.rawCharged
+			e.rawQ.rawCharged += delta
+			if qErr := e.ledger.recordReadBytes(delta); qErr != nil {
+				return 0, qErr
+			}
+		}
+	}
+	if err == io.EOF && e.verifyCRC && !e.eofVerified {
+		e.eofVerified = true
+		if e.crc != nil && e.crc.Sum32() != e.wantCRC {
+			return n, zip.ErrChecksum
+		}
+	}
+	return n, err
+}
+
+func (e *zipQuotaEntryReader) Close() error {
+	if e.closer != nil {
+		return e.closer.Close()
+	}
+	return nil
+}
+
+// openZipEntryWithQuota opens a ZIP entry while accounting both compressed disk
+// reads and uncompressed output bytes against ledger (charging max(compressed,
+// uncompressed) live without double-charging normal entries) and honoring ctx.
+func openZipEntryWithQuota(f *zip.File, ctx context.Context, ledger *execLedger) (io.ReadCloser, error) {
+	if err := zipCtxErr(ctx); err != nil {
+		return nil, err
+	}
+	if ledger == nil && ctx == nil {
+		return f.Open()
+	}
+	if f.Method == zip.Store || f.Method == zip.Deflate {
+		raw, err := f.OpenRaw()
+		if err != nil {
+			return nil, err
+		}
+		rawQ := &zipQuotaRawReader{r: raw, ctx: ctx, ledger: ledger}
+		var (
+			src    io.Reader = rawQ
+			closer io.Closer
+		)
+		if f.Method == zip.Deflate {
+			fl := flate.NewReader(rawQ)
+			src = fl
+			closer = fl
+		}
+		return &zipQuotaEntryReader{
+			r:         src,
+			closer:    closer,
+			rawQ:      rawQ,
+			ctx:       ctx,
+			ledger:    ledger,
+			crc:       crc32.NewIEEE(),
+			wantCRC:   f.CRC32,
+			verifyCRC: true,
+		}, nil
+	}
+	rc, err := f.Open()
+	if err != nil {
+		return nil, err
+	}
+	return &zipQuotaEntryReader{
+		r:      rc,
+		closer: rc,
+		rawQ:   &zipQuotaRawReader{},
+		ctx:    ctx,
+		ledger: ledger,
+	}, nil
+}
+
 func readZipLineRangeCached(za *cachedZipArchive, fileIdx int, f *zip.File, ctx context.Context, ledger *execLedger, maxBytes, startLine, endLine int, hasEnd bool) (string, int, bool, error) {
 	if hasEnd && startLine > endLine {
 		return "", 0, false, nil
 	}
 	maxBytes = max(maxBytes, 0)
 
-	rc, err := f.Open()
+	rc, err := openZipEntryWithQuota(f, ctx, ledger)
 	if err != nil {
 		return "", 0, false, err
 	}
 	defer rc.Close()
 
 	limited := &zipMaxBytesReader{r: rc, remaining: int64(maxBytes)}
-	text, lineCount, err := streamLineRange(limited, ctx, ledger, startLine, endLine, hasEnd, lineRangePlain)
+	text, lineCount, err := streamLineRange(limited, ctx, nil, startLine, endLine, hasEnd, lineRangePlain)
 	if err != nil {
 		if errors.Is(err, errZipEntryExceedsMaxBytes) {
 			return "", 0, true, nil
@@ -247,13 +381,11 @@ func grepZipArchiveWithCache(
 				readLimit = int(rem)
 			}
 		}
-		data, bytesRead, isBinary, exceeded, err := readZipFileForGrepIntoCachedWithLedger(za, cand.fileIdx, cand.file, ledger, scratch, readLimit, !includeBinary)
-		if ledger != nil && bytesRead > 0 {
-			if qErr := ledger.recordReadBytes(bytesRead); qErr != nil {
-				return 0, data, qErr
-			}
-		}
+		data, _, isBinary, exceeded, err := readZipFileForGrepIntoCachedWithCtxLedger(za, cand.fileIdx, cand.file, ctx, ledger, scratch, readLimit, !includeBinary)
 		if err != nil {
+			if errors.Is(err, errReadQuotaExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return 0, data, err
+			}
 			return 0, data, nil
 		}
 		if isBinary {
@@ -304,9 +436,13 @@ func readZipFileLimitedCached(za *cachedZipArchive, fileIdx int, f *zip.File, ma
 }
 
 func readZipFileLimitedCachedWithLedger(za *cachedZipArchive, fileIdx int, f *zip.File, ledger *execLedger, maxBytes int) ([]byte, int64, bool, error) {
+	return readZipFileLimitedCachedWithCtxLedger(za, fileIdx, f, nil, ledger, maxBytes)
+}
+
+func readZipFileLimitedCachedWithCtxLedger(za *cachedZipArchive, fileIdx int, f *zip.File, ctx context.Context, ledger *execLedger, maxBytes int) ([]byte, int64, bool, error) {
 	maxBytes = max(maxBytes, 0)
 
-	rc, err := f.Open()
+	rc, err := openZipEntryWithQuota(f, ctx, ledger)
 	if err != nil {
 		return nil, 0, false, err
 	}
@@ -338,16 +474,20 @@ func zipEntrySizeHint(f *zip.File) int64 {
 }
 
 func readZipFileForGrepInto(f *zip.File, dst []byte, maxBytes int, stopOnNul bool) ([]byte, int64, bool, bool, error) {
-	return readZipFileForGrepIntoCachedWithLedger(nil, -1, f, nil, dst, maxBytes, stopOnNul)
+	return readZipFileForGrepIntoCachedWithCtxLedger(nil, -1, f, nil, nil, dst, maxBytes, stopOnNul)
 }
 
 func readZipFileForGrepIntoCached(za *cachedZipArchive, fileIdx int, f *zip.File, dst []byte, maxBytes int, stopOnNul bool) ([]byte, int64, bool, bool, error) {
-	return readZipFileForGrepIntoCachedWithLedger(za, fileIdx, f, nil, dst, maxBytes, stopOnNul)
+	return readZipFileForGrepIntoCachedWithCtxLedger(za, fileIdx, f, nil, nil, dst, maxBytes, stopOnNul)
 }
 
-func readZipFileForGrepIntoCachedWithLedger(_ *cachedZipArchive, _ int, f *zip.File, _ *execLedger, dst []byte, maxBytes int, stopOnNul bool) ([]byte, int64, bool, bool, error) {
+func readZipFileForGrepIntoCachedWithLedger(za *cachedZipArchive, fileIdx int, f *zip.File, ledger *execLedger, dst []byte, maxBytes int, stopOnNul bool) ([]byte, int64, bool, bool, error) {
+	return readZipFileForGrepIntoCachedWithCtxLedger(za, fileIdx, f, nil, ledger, dst, maxBytes, stopOnNul)
+}
+
+func readZipFileForGrepIntoCachedWithCtxLedger(_ *cachedZipArchive, _ int, f *zip.File, ctx context.Context, ledger *execLedger, dst []byte, maxBytes int, stopOnNul bool) ([]byte, int64, bool, bool, error) {
 	buf := dst[:0]
-	rc, err := f.Open()
+	rc, err := openZipEntryWithQuota(f, ctx, ledger)
 	if err != nil {
 		return buf, 0, false, false, err
 	}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"reflect"
 	"unsafe"
 
@@ -53,15 +54,27 @@ type exportVisitKey struct {
 	length int
 }
 
-const maxNormalizeDepth = 16
+const (
+	maxNormalizeDepth        = 16
+	maxNormalizeVisits       = 65536
+	normalizeMemoEnableAfter = 256
+)
 
 func (r *lazyEditResult) toMap() (map[string]any, error) {
 	var out map[string]any
 	if err := tryGoja(r.vm, func() {
-		seen := map[exportVisitKey]struct{}{
-			{kind: exportVisitLazyEdit, ptr: uintptr(unsafe.Pointer(r))}: {},
+		var ctx context.Context
+		if r.sb != nil {
+			ctx = r.sb.ctx
 		}
-		out = r.toMapNormalized(0, seen)
+		stack := exportVisitStack{
+			overflow: map[exportVisitKey]struct{}{
+				{kind: exportVisitLazyEdit, ptr: uintptr(unsafe.Pointer(r))}: {},
+			},
+			ctx:       ctx,
+			maxVisits: maxNormalizeVisits,
+		}
+		out = r.toMapNormalizedWithStack(0, &stack)
 	}); err != nil {
 		return nil, err
 	}
@@ -69,6 +82,11 @@ func (r *lazyEditResult) toMap() (map[string]any, error) {
 }
 
 func (r *lazyEditResult) toMapNormalized(depth int, seen map[exportVisitKey]struct{}) map[string]any {
+	stack := exportVisitStack{overflow: seen, maxVisits: maxNormalizeVisits}
+	return r.toMapNormalizedWithStack(depth, &stack)
+}
+
+func (r *lazyEditResult) toMapNormalizedWithStack(depth int, stack *exportVisitStack) map[string]any {
 	out := make(map[string]any, 8+len(r.extra))
 	if r.deleted == nil || !r.deleted["ok"] {
 		out["ok"] = true
@@ -106,7 +124,8 @@ func (r *lazyEditResult) toMapNormalized(depth int, seen map[exportVisitKey]stru
 		if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
 			out[k] = nil
 		} else {
-			out[k] = normalizeExportedResultSeen(v.Export(), depth+1, seen)
+			nv, _ := normalizeExportedFast(v.Export(), depth+1, stack)
+			out[k] = nv
 		}
 	}
 	return out
@@ -121,10 +140,60 @@ func isPlainExportScalar(v any) bool {
 	}
 }
 
+type exportMemoKey struct {
+	key   exportVisitKey
+	depth int
+}
+
+type exportMemoVal struct {
+	val     any
+	changed bool
+}
+
 type exportVisitStack struct {
-	inline [8]exportVisitKey
-	n      int
-	overflow map[exportVisitKey]struct{}
+	inline    [8]exportVisitKey
+	n         int
+	overflow  map[exportVisitKey]struct{}
+	ctx       context.Context
+	ctxErr    error
+	visits    int
+	maxVisits int
+	memo      map[exportMemoKey]exportMemoVal
+}
+
+func (s *exportVisitStack) checkBudget() (string, bool) {
+	if s.ctxErr != nil {
+		return "[Timeout]", true
+	}
+	s.visits++
+	if s.ctx != nil && s.visits&255 == 0 {
+		if err := s.ctx.Err(); err != nil {
+			s.ctxErr = err
+			return "[Timeout]", true
+		}
+	}
+	if s.maxVisits > 0 && s.visits > s.maxVisits {
+		return "[Truncated]", true
+	}
+	return "", false
+}
+
+func (s *exportVisitStack) lookupMemo(key exportVisitKey, depth int) (exportMemoVal, bool) {
+	if s.memo == nil {
+		return exportMemoVal{}, false
+	}
+	mv, ok := s.memo[exportMemoKey{key: key, depth: depth}]
+	return mv, ok
+}
+
+func (s *exportVisitStack) storeMemo(key exportVisitKey, depth int, val any, changed bool) {
+	if s.ctxErr != nil || s.visits < normalizeMemoEnableAfter {
+		return
+	}
+	if s.memo == nil {
+		s.memo = make(map[exportMemoKey]exportMemoVal, 32)
+	}
+	s.memo[exportMemoKey{key: key, depth: depth}] = exportMemoVal{val: val, changed: changed}
 }
 
 func (s *exportVisitStack) has(k exportVisitKey) bool {
@@ -184,13 +253,19 @@ func (s *exportVisitStack) toMap() map[exportVisitKey]struct{} {
 }
 
 func normalizeExportedResult(v any, depth int) any {
-	var stack exportVisitStack
+	stack := exportVisitStack{maxVisits: maxNormalizeVisits}
 	out, _ := normalizeExportedFast(v, depth, &stack)
 	return out
 }
 
+func normalizeExportedResultWithCtx(v any, depth int, ctx context.Context) (any, error) {
+	stack := exportVisitStack{ctx: ctx, maxVisits: maxNormalizeVisits}
+	out, _ := normalizeExportedFast(v, depth, &stack)
+	return out, stack.ctxErr
+}
+
 func normalizeExportedResultSeen(v any, depth int, seen map[exportVisitKey]struct{}) any {
-	stack := exportVisitStack{overflow: seen}
+	stack := exportVisitStack{overflow: seen, maxVisits: maxNormalizeVisits}
 	out, _ := normalizeExportedFast(v, depth, &stack)
 	return out
 }
@@ -209,6 +284,9 @@ func normalizeExportedFast(v any, depth int, stack *exportVisitStack) (any, bool
 		if x == nil {
 			return nil, true
 		}
+		if marker, stop := stack.checkBudget(); stop {
+			return marker, true
+		}
 		key := exportVisitKey{kind: exportVisitLazyEdit, ptr: uintptr(unsafe.Pointer(x))}
 		if stack.has(key) {
 			return "[Circular]", true
@@ -216,16 +294,25 @@ func normalizeExportedFast(v any, depth int, stack *exportVisitStack) (any, bool
 		if depth > maxNormalizeDepth {
 			return "[MaxDepth]", true
 		}
-		seen := stack.toMap()
-		seen[key] = struct{}{}
-		defer delete(seen, key)
-		return x.toMapNormalized(depth, seen), true
+		if mv, ok := stack.lookupMemo(key, depth); ok {
+			return mv.val, mv.changed
+		}
+		if !stack.push(key) {
+			return "[Circular]", true
+		}
+		defer stack.pop(key)
+		res := x.toMapNormalizedWithStack(depth, stack)
+		stack.storeMemo(key, depth, res, true)
+		return res, true
 	case goja.Value:
 		if goja.IsUndefined(x) || goja.IsNull(x) {
 			return nil, true
 		}
 		if depth > maxNormalizeDepth {
 			return "[MaxDepth]", true
+		}
+		if marker, stop := stack.checkBudget(); stop {
+			return marker, true
 		}
 		out, _ := normalizeExportedFast(x.Export(), depth+1, stack)
 		return out, true
@@ -235,6 +322,9 @@ func normalizeExportedFast(v any, depth int, stack *exportVisitStack) (any, bool
 				return "[MaxDepth]", true
 			}
 			return x, false
+		}
+		if marker, stop := stack.checkBudget(); stop {
+			return marker, true
 		}
 		if depth > maxNormalizeDepth {
 			key := exportVisitKey{kind: exportVisitMap, ptr: reflect.ValueOf(x).Pointer()}
@@ -259,6 +349,12 @@ func normalizeExportedFast(v any, depth int, stack *exportVisitStack) (any, bool
 			}
 		}
 		key := exportVisitKey{kind: exportVisitMap, ptr: reflect.ValueOf(x).Pointer()}
+		if stack.has(key) {
+			return "[Circular]", true
+		}
+		if mv, ok := stack.lookupMemo(key, depth); ok {
+			return mv.val, mv.changed
+		}
 		if !stack.push(key) {
 			return "[Circular]", true
 		}
@@ -283,8 +379,10 @@ func normalizeExportedFast(v any, depth int, stack *exportVisitStack) (any, bool
 			}
 		}
 		if out != nil {
+			stack.storeMemo(key, depth, out, true)
 			return out, true
 		}
+		stack.storeMemo(key, depth, x, false)
 		return x, false
 	case []any:
 		if len(x) == 0 {
@@ -292,6 +390,9 @@ func normalizeExportedFast(v any, depth int, stack *exportVisitStack) (any, bool
 				return "[MaxDepth]", true
 			}
 			return x, false
+		}
+		if marker, stop := stack.checkBudget(); stop {
+			return marker, true
 		}
 		if depth > maxNormalizeDepth {
 			key := exportVisitKey{kind: exportVisitSlice, ptr: reflect.ValueOf(x).Pointer(), length: len(x)}
@@ -314,6 +415,12 @@ func normalizeExportedFast(v any, depth int, stack *exportVisitStack) (any, bool
 			}
 		}
 		key := exportVisitKey{kind: exportVisitSlice, ptr: reflect.ValueOf(x).Pointer(), length: len(x)}
+		if stack.has(key) {
+			return "[Circular]", true
+		}
+		if mv, ok := stack.lookupMemo(key, depth); ok {
+			return mv.val, mv.changed
+		}
 		if !stack.push(key) {
 			return "[Circular]", true
 		}
@@ -336,8 +443,10 @@ func normalizeExportedFast(v any, depth int, stack *exportVisitStack) (any, bool
 			}
 		}
 		if out != nil {
+			stack.storeMemo(key, depth, out, true)
 			return out, true
 		}
+		stack.storeMemo(key, depth, x, false)
 		return x, false
 	default:
 		if depth > maxNormalizeDepth {

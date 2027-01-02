@@ -1,8 +1,6 @@
 package main
 
 import (
-	"strings"
-
 	"github.com/dop251/goja"
 )
 
@@ -12,12 +10,7 @@ var consoleDescriptor = newHostAPIDescriptor(
 	hostAPIMethodEntry{"warn", nil},
 	hostAPIMethodEntry{"error", nil},
 	hostAPIMethodEntry{"debug", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
-		sb := getSB()
-		parts := make([]string, len(call.Arguments))
-		for i, a := range call.Arguments {
-			parts[i] = formatJSValCompact(a)
-		}
-		sb.scratch.Write(strings.Join(parts, " "))
+		writeConsoleArgs(vm, getSB(), call.Arguments, false)
 		return goja.Undefined()
 	}},
 	hostAPIMethodEntry{"tail", func(vm *goja.Runtime, getSB func() *sandbox, call goja.FunctionCall) goja.Value {
@@ -65,17 +58,37 @@ var outDescriptor = newHostAPIDescriptor(
 	}},
 )
 
+func writeConsoleArgs(vm *goja.Runtime, sb *sandbox, args []goja.Value, toOut bool) {
+	stream := sb.scratch.newLineStream()
+	for i, a := range args {
+		if sb.ctx != nil && i&31 == 0 && sb.ctx.Err() != nil {
+			panic(vm.NewGoError(sb.ctx.Err()))
+		}
+		part, err := formatJSValCompactBounded(a, sb.ctx, maxConsoleFormatBytes)
+		if err != nil {
+			panic(vm.NewGoError(err))
+		}
+		if i > 0 {
+			if toOut {
+				sb.out.WriteString(" ")
+			}
+			stream.WriteChunk(" ")
+		}
+		if toOut {
+			sb.out.WriteString(part)
+		}
+		stream.WriteChunk(part)
+	}
+	if toOut {
+		sb.out.WriteString("\n")
+	}
+	stream.Flush()
+}
+
 func bindConsoleAPIs(vm *goja.Runtime, getSB func() *sandbox) {
 	// print / log / preview / console (with scratch ring buffer) / out budget helper
 	printVal := vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		sb := getSB()
-		parts := make([]string, len(call.Arguments))
-		for i, a := range call.Arguments {
-			parts[i] = formatJSValCompact(a)
-		}
-		line := strings.Join(parts, " ")
-		sb.out.WriteString(line + "\n")
-		sb.scratch.Write(line)
+		writeConsoleArgs(vm, getSB(), call.Arguments, true)
 		return goja.Undefined()
 	})
 	_ = vm.Set("print", printVal)

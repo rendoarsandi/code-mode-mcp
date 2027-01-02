@@ -44,7 +44,7 @@ func filterShellOutput(raw string, grepRe *regexp.Regexp, head, tail int) (strin
 		return "", 0
 	}
 	if head > 0 && tail > 0 {
-		if len(lines) > head+tail {
+		if head < len(lines) && tail < len(lines)-head {
 			omitted := len(lines) - head - tail
 			combined := make([]string, 0, head+tail+1)
 			combined = append(combined, lines[:head]...)
@@ -197,13 +197,13 @@ func parseShellCheckOpts(vm *goja.Runtime, optsVal goja.Value, label string, all
 			opts.filterRe = re
 		}
 		if n, ok := o.optPosIntAlias(vm, label, "maxMatches", "maxHits", "maxResults", "limit", "max"); ok {
-			opts.maxMatches = n
+			opts.maxMatches = min(n, maxCheckMatches)
 		}
 		if n, ok := o.optNonNegIntAlias(vm, label, "tailLines", "tail"); ok {
-			opts.tailLines = n
+			opts.tailLines = min(n, maxCheckTailLines)
 		}
 		if n, ok := o.optNonNegIntAlias(vm, label, "contextLines", "context"); ok {
-			opts.contextLines = n
+			opts.contextLines = min(n, maxCheckContextLines)
 		}
 		if s, ok := o.optString(vm, "stdin", label); ok {
 			opts.stdin = s
