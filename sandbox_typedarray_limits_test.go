@@ -11,6 +11,7 @@ import (
 )
 
 func TestTypedArrayProtoDeadlineCancellation_ReadAndExec(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 
 	cases := []struct {

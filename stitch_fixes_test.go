@@ -305,24 +305,24 @@ func TestStitchSingleReadFnAndShJobsLazyViews(t *testing.T) {
 	if unmutSingle.Error != "" {
 		t.Fatalf("unmutated single readFn error: %s", unmutSingle.Error)
 	}
-	if rf, ok := unmutSingle.Result.(readFnResult); !ok || !rf.Found || rf.Symbol != "Alpha" {
-		t.Fatalf("expected unmutated single fs.readFn to unwrap to readFnResult, got %T (%#v)", unmutSingle.Result, unmutSingle.Result)
+	if rf, ok := unmutSingle.Result.(map[string]any); !ok || rf["found"] != true || rf["symbol"] != "Alpha" {
+		t.Fatalf("expected single fs.readFn map with found=true symbol=Alpha, got %T (%#v)", unmutSingle.Result, unmutSingle.Result)
 	}
 
 	unmutAt := runCodeExec(ExecRequest{Cwd: dir, Code: `fs.readFnAt("a.go", 4)`})
 	if unmutAt.Error != "" {
 		t.Fatalf("unmutated readFnAt error: %s", unmutAt.Error)
 	}
-	if rf, ok := unmutAt.Result.(readFnResult); !ok || !rf.Found || rf.Symbol != "Alpha" {
-		t.Fatalf("expected unmutated fs.readFnAt to unwrap to readFnResult, got %T (%#v)", unmutAt.Result, unmutAt.Result)
+	if rf, ok := unmutAt.Result.(map[string]any); !ok || rf["found"] != true || rf["symbol"] != "Alpha" {
+		t.Fatalf("expected fs.readFnAt map with found=true symbol=Alpha, got %T (%#v)", unmutAt.Result, unmutAt.Result)
 	}
 
 	unmutJobs := runCodeExec(ExecRequest{Cwd: dir, Code: `sh.jobs()`})
 	if unmutJobs.Error != "" {
 		t.Fatalf("unmutated sh.jobs error: %s", unmutJobs.Error)
 	}
-	if _, ok := unmutJobs.Result.([]JobSummary); !ok {
-		t.Fatalf("expected unmutated sh.jobs() to unwrap to []JobSummary, got %T (%#v)", unmutJobs.Result, unmutJobs.Result)
+	if _, ok := unmutJobs.Result.([]any); !ok {
+		t.Fatalf("expected sh.jobs() to return []any, got %T (%#v)", unmutJobs.Result, unmutJobs.Result)
 	}
 
 	// 3. Mutated return values unwrap to map[string]any.

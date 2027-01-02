@@ -113,9 +113,22 @@ return { full, ranged };
 		t.Fatalf("unexpected error: %s", res.Error)
 	}
 	out := res.Result.(map[string]any)
-	full := out["full"].([]readManyResult)
-	if len(full) != 7 {
-		t.Fatalf("expected 7 full results, got %d", len(full))
+	getRM := func(v any) readManyResult {
+		m := v.(map[string]any)
+		var r readManyResult
+		r.Exists, _ = m["exists"].(bool)
+		r.Path, _ = m["path"].(string)
+		r.Text, _ = m["text"].(string)
+		r.Error, _ = m["error"].(string)
+		return r
+	}
+	fullRaw := out["full"].([]any)
+	if len(fullRaw) != 7 {
+		t.Fatalf("expected 7 full results, got %d", len(fullRaw))
+	}
+	full := make([]readManyResult, len(fullRaw))
+	for i, v := range fullRaw {
+		full[i] = getRM(v)
 	}
 
 	// 0: regular.txt
@@ -147,7 +160,11 @@ return { full, ranged };
 		t.Fatalf("missing.txt mismatch: %+v", full[6])
 	}
 
-	ranged := out["ranged"].([]readManyResult)
+	rangedRaw := out["ranged"].([]any)
+	ranged := make([]readManyResult, len(rangedRaw))
+	for i, v := range rangedRaw {
+		ranged[i] = getRM(v)
+	}
 	if !ranged[0].Exists || ranged[0].Path != "regular.txt" || ranged[0].Text != "2:line2\n3:line3" {
 		t.Fatalf("ranged internal_link.txt mismatch: %+v", ranged[0])
 	}

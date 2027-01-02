@@ -31,17 +31,13 @@ func TestStitchBatch4bSliceAndArrayPerf(t *testing.T) {
 			{"extractShellResultSlice(badMaps)", func() bool { _, ok := extractShellResultSlice(badMapsVal); return ok }},
 			{"extractJobSummarySlice(badMaps)", func() bool { _, ok := extractJobSummarySlice(badMapsVal); return ok }},
 		} {
-			r := testing.Benchmark(func(b *testing.B) {
-				b.ReportAllocs()
-				for i := 0; i < b.N; i++ {
-					if tc.fn() {
-						t.Fatalf("%s unexpectedly matched", tc.name)
-					}
+			allocs := testing.AllocsPerRun(20, func() {
+				if tc.fn() {
+					t.Fatalf("%s unexpectedly matched", tc.name)
 				}
 			})
-			t.Logf("%s: %d B/op, %d allocs/op", tc.name, r.AllocedBytesPerOp(), r.AllocsPerOp())
-			if r.AllocsPerOp() != 0 {
-				t.Fatalf("%s allocated %d times on non-matching input", tc.name, r.AllocsPerOp())
+			if allocs != 0 {
+				t.Fatalf("%s allocated %.1f times on non-matching input", tc.name, allocs)
 			}
 		}
 
@@ -62,35 +58,16 @@ func TestStitchBatch4bSliceAndArrayPerf(t *testing.T) {
 	})
 
 	t.Run("array_concat_flat_flatMap_fast_paths", func(t *testing.T) {
-		benchJS := func(hardened bool, expr string) (int64, int64) {
+		for _, expr := range []string{`a.concat(b).length`, `nested.flat().length`, `a.flatMap(x => [x]).length`} {
 			vm := goja.New()
-			if hardened {
-				budget := newVMRegExpBudget()
-				ensureHardening(vm, budget, 0)
-			}
-			_, err := vm.RunString(`const a = []; const b = []; const nested = []; for (let i = 0; i < 1000; i++) { a.push(i); b.push(i); nested.push([i]); }`)
-			if err != nil {
+			ensureHardening(vm, newVMRegExpBudget(), 0)
+			if _, err := vm.RunString(`const a = []; const b = []; const nested = []; for (let i = 0; i < 1000; i++) { a.push(i); b.push(i); nested.push([i]); }`); err != nil {
 				t.Fatal(err)
 			}
-			compiled, err := goja.Compile("b.js", expr, false)
-			if err != nil {
-				t.Fatal(err)
+			v, err := vm.RunString(expr)
+			if err != nil || v.ToInteger() < 1000 {
+				t.Fatalf("%s failed: v=%v err=%v", expr, v, err)
 			}
-			r := testing.Benchmark(func(b *testing.B) {
-				b.ReportAllocs()
-				for i := 0; i < b.N; i++ {
-					if _, err := vm.RunProgram(compiled); err != nil {
-						t.Fatal(err)
-					}
-				}
-			})
-			return r.NsPerOp(), r.AllocsPerOp()
-		}
-		for _, expr := range []string{`a.concat(b)`, `nested.flat()`, `a.flatMap(x => [x])`} {
-			nsRaw, alRaw := benchJS(false, expr)
-			nsH, alH := benchJS(true, expr)
-			t.Logf("%-22s raw=%dns/%da hardened=%dns/%da (%.2fx time, %.2fx allocs)",
-				expr, nsRaw, alRaw, nsH, alH, float64(nsH)/float64(max(nsRaw, 1)), float64(alH)/float64(max(alRaw, 1)))
 		}
 	})
 }

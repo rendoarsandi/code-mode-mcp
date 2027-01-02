@@ -65,9 +65,6 @@ func (s *sandbox) invalidateDirCachePath(path string) {
 func (s *sandbox) invalidateCommittedData() {
 	s.committedData = nil
 	s.commonDirEntriesDiskCache = nil
-	s.gitValidationCache = nil
-	s.invalidateGlobalGitValidationCache()
-	s.invalidateGlobalZipMetaCache()
 	s.closeZipCache()
 	s.dirCache.Clear()
 }
@@ -76,53 +73,13 @@ func (s *sandbox) disableCommittedData() {
 	s.committedDataDisabled = true
 	s.committedData = nil
 	s.commonDirEntriesDiskCache = nil
-	s.gitValidationCacheDisabled = true
-	s.gitValidationCache = nil
-	s.invalidateGlobalGitValidationCache()
-	s.invalidateGlobalZipMetaCache()
 	s.closeZipCache()
 	s.dirCache.Disable()
 }
 
-func (s *sandbox) invalidateGitValidationForWrittenPath(resolvedAbs string, data []byte, lstatChecked, isSymlink bool) {
-	if s.gitValidationCache == nil && globalGitValidation.isEmpty() {
-		return
-	}
-	cp := filepath.Clean(resolvedAbs)
-	if !lstatChecked {
-		info, err := os.Lstat(cp)
-		if err != nil || info.Mode()&os.ModeSymlink != 0 {
-			isSymlink = true
-		}
-	}
-	if isSymlink || isGitMetadataPath(cp) || s.isBareGitMetadataWriteWithData(cp, data) {
-		s.gitValidationCache = nil
-		if isSymlink {
-			s.invalidateGlobalGitValidationCache(filepath.Dir(cp), cp)
-		} else {
-			s.invalidateGlobalGitValidationCacheCanonical(filepath.Dir(cp))
-		}
-		return
-	}
-	if s.gitValidationCache != nil {
-		for k, entry := range s.gitValidationCache {
-			if entry.fingerprint == nil || entry.fingerprint.overflow || entry.fingerprint.tracksPath(cp) {
-				delete(s.gitValidationCache, k)
-			}
-		}
-		if len(s.gitValidationCache) == 0 {
-			s.gitValidationCache = nil
-		}
-	}
-	if globalGitValidation.invalidatePath(cp) {
-		s.gitValidationCache = nil
-	}
-}
-
 func (s *sandbox) afterWriteResolvedFileWithHint(resolvedAbs string, data []byte, knownRegular bool) {
-	lstatChecked, isSymlink := s.invalidateCommonDirCacheForPathWithHint(resolvedAbs, knownRegular)
+	_, _ = s.invalidateCommonDirCacheForPathWithHint(resolvedAbs, knownRegular)
 	s.invalidateZipCachePath(resolvedAbs)
-	s.invalidateGitValidationForWrittenPath(resolvedAbs, data, lstatChecked, isSymlink)
 }
 
 func (s *sandbox) canonicalRoot() (string, error) {
@@ -351,8 +308,7 @@ func (s *sandbox) rollbackCommitEntry(e stagedCommitEntry, markUnknownOnFail boo
 		s.invalidateDirCachePath(e.resolvedAbs)
 		s.invalidateCommonDirCacheForPath(e.resolvedAbs)
 		s.invalidateZipCachePath(e.resolvedAbs)
-		s.invalidateGitValidationForWrittenPath(e.resolvedAbs, nil, false, false)
-	}
+		}
 	if e.pre.existed {
 		if !e.pre.readable {
 			markFailed()
@@ -372,7 +328,6 @@ func (s *sandbox) rollbackCommitEntry(e stagedCommitEntry, markUnknownOnFail boo
 	s.invalidateDirCachePath(e.resolvedAbs)
 	s.invalidateCommonDirCacheForPath(e.resolvedAbs)
 	s.invalidateZipCachePath(e.resolvedAbs)
-	s.invalidateGitValidationForWrittenPath(e.resolvedAbs, nil, false, false)
 	s.restorePreBatchTracking(e.origAbs, e.pre)
 	return nil
 }

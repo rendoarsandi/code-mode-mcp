@@ -65,7 +65,6 @@ func scanGitContainmentDirEntriesStateWithOpen(
 	ctx context.Context,
 	dirPath, label string,
 	state *gitContainmentWalkState,
-	fp *gitValidationFingerprint,
 	openDir func(string) (*os.File, error),
 	fn func(name string, knownType fs.FileMode) error,
 ) error {
@@ -77,23 +76,12 @@ func scanGitContainmentDirEntriesStateWithOpen(
 	f, err := openDir(dirPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			if fp != nil {
-				fp.recordAbsent(dirPath)
-			}
 			return nil
-		}
-		if (safepath.IsDirSymlinkError(err) || safepath.IsNotDirectoryError(err)) && fp != nil {
-			fp.markUncacheable()
 		}
 		return fmt.Errorf("failed to read %s directory %q: %w", label, dirPath, err)
 	}
 	defer f.Close()
 
-	if fp != nil && !fp.overflow && !fp.hasSeen(dirPath) {
-		if info, serr := f.Stat(); serr == nil {
-			fp.recordDir(dirPath, info)
-		}
-	}
 
 	maxEntries := 0
 	if state != nil {
@@ -118,7 +106,6 @@ func validateGitObjectsDirEntriesWithLimitAndOpen(
 	visitedEntries *int,
 	maxEntries int,
 	visitedDirs map[string]bool,
-	fp *gitValidationFingerprint,
 	openDir func(string) (*os.File, error),
 ) error {
 	if boundary == "" || objectsDir == "" {
@@ -134,9 +121,6 @@ func validateGitObjectsDirEntriesWithLimitAndOpen(
 	f, err := openDir(cleanObjects)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			if fp != nil {
-				fp.recordAbsent(cleanObjects)
-			}
 			return nil
 		}
 		if safepath.IsNotDirectoryError(err) {
@@ -150,16 +134,10 @@ func validateGitObjectsDirEntriesWithLimitAndOpen(
 			if !safepath.IsWithinRoot(boundary, resolved) {
 				return fmt.Errorf("git objects directory %q escapes workspace root %q", resolved, boundary)
 			}
-			if fp != nil {
-				fp.recordResolvedPath(cleanObjects, resolved)
-			}
 			cleanObjects = filepath.Clean(resolved)
 			f, err = openDir(cleanObjects)
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {
-					if fp != nil {
-						fp.recordAbsent(cleanObjects)
-					}
 					return nil
 				}
 				if safepath.IsNotDirectoryError(err) {
@@ -175,9 +153,6 @@ func validateGitObjectsDirEntriesWithLimitAndOpen(
 	if err != nil {
 		_ = f.Close()
 		if errors.Is(err, os.ErrNotExist) {
-			if fp != nil {
-				fp.recordAbsent(cleanObjects)
-			}
 			return nil
 		}
 		return fmt.Errorf("failed to stat git objects directory %q: %w", objectsDir, err)
@@ -185,9 +160,6 @@ func validateGitObjectsDirEntriesWithLimitAndOpen(
 	if !info.IsDir() {
 		_ = f.Close()
 		return fmt.Errorf("git objects path %q is not a directory", objectsDir)
-	}
-	if fp != nil && !fp.overflow && !fp.hasSeen(cleanObjects) {
-		fp.recordDir(cleanObjects, info)
 	}
 
 	tasks := make([]gitObjectsChildTask, 0, 64)
@@ -212,8 +184,8 @@ func validateGitObjectsDirEntriesWithLimitAndOpen(
 		return enumErr
 	}
 
-	return runGitObjectsFanoutTasks(ctx, tasks, visitedEntries, maxEntries, visitedDirs, fp, func(taskCtx context.Context, task gitObjectsChildTask, state *gitContainmentWalkState, workerFP *gitValidationFingerprint) error {
+	return runGitObjectsFanoutTasks(ctx, tasks, visitedEntries, maxEntries, visitedDirs, func(taskCtx context.Context, task gitObjectsChildTask, state *gitContainmentWalkState) error {
 		childPath := filepath.Join(cleanObjects, task.name)
-		return validateGitPathContainmentState(taskCtx, childPath, task.knownType, boundary, "git objects path", 0, maxGitMetadataWalkDepth, state, workerFP)
+		return validateGitPathContainmentState(taskCtx, childPath, task.knownType, boundary, "git objects path", 0, maxGitMetadataWalkDepth, state)
 	})
 }

@@ -38,11 +38,7 @@ func canonicalizeGitBoundary(boundaryRoot string) (string, error) {
 // blocking on FIFOs, escaping canonicalBoundary, or exceeding per-file or
 // shared total byte limits. Missing files within canonicalBoundary return
 // os.ErrNotExist so callers can ignore optional targets like include.path.
-func readBoundedGitConfigFile(ctx context.Context, path, canonicalBoundary string, maxFileBytes int64, remainingTotal *int64) ([]byte, error) {
-	return readBoundedGitConfigFileWithFingerprint(ctx, path, canonicalBoundary, maxFileBytes, remainingTotal, nil)
-}
-
-func resolveContainedGitConfigPath(path, canonicalBoundary string, fp *gitValidationFingerprint) (string, error) {
+func resolveContainedGitConfigPath(path, canonicalBoundary string) (string, error) {
 	resolved, err := safepath.ResolveCanonicalPath(path)
 	if err != nil {
 		return "", fmt.Errorf("failed to resolve git config path %q: %w", path, err)
@@ -50,17 +46,13 @@ func resolveContainedGitConfigPath(path, canonicalBoundary string, fp *gitValida
 	if canonicalBoundary != "" && !safepath.IsWithinRoot(canonicalBoundary, resolved) {
 		return "", fmt.Errorf("git config path %q escapes workspace root %q", path, canonicalBoundary)
 	}
-	if fp != nil {
-		fp.recordResolvedPath(path, resolved)
-	}
 	return resolved, nil
 }
 
-func openContainedRegularGitConfigFile(path, resolved, canonicalBoundary string, maxFileBytes int64, fp *gitValidationFingerprint) (*os.File, os.FileInfo, error) {
+func openContainedRegularGitConfigFile(path, resolved, canonicalBoundary string, maxFileBytes int64) (*os.File, os.FileInfo, error) {
 	linfo, err := os.Lstat(resolved)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			fp.recordAbsent(resolved)
 			return nil, nil, err
 		}
 		return nil, nil, fmt.Errorf("failed to stat git config path %q: %w", path, err)
@@ -83,7 +75,6 @@ func openContainedRegularGitConfigFile(path, resolved, canonicalBoundary string,
 	}
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			fp.recordAbsent(resolved)
 			return nil, nil, err
 		}
 		return nil, nil, fmt.Errorf("failed to open git config path %q: %w", path, err)
@@ -137,18 +128,18 @@ func readBoundedGitConfigStream(ctx context.Context, r io.Reader, path string, m
 	return buf.Bytes(), nil
 }
 
-func readBoundedGitConfigFileWithFingerprint(ctx context.Context, path, canonicalBoundary string, maxFileBytes int64, remainingTotal *int64, fp *gitValidationFingerprint) ([]byte, error) {
+func readBoundedGitConfigFile(ctx context.Context, path, canonicalBoundary string, maxFileBytes int64, remainingTotal *int64) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	resolved, err := resolveContainedGitConfigPath(path, canonicalBoundary, fp)
+	resolved, err := resolveContainedGitConfigPath(path, canonicalBoundary)
 	if err != nil {
 		return nil, err
 	}
-	f, linfo, err := openContainedRegularGitConfigFile(path, resolved, canonicalBoundary, maxFileBytes, fp)
+	f, _, err := openContainedRegularGitConfigFile(path, resolved, canonicalBoundary, maxFileBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -158,29 +149,19 @@ func readBoundedGitConfigFileWithFingerprint(ctx context.Context, path, canonica
 	if err != nil {
 		return nil, err
 	}
-	fp.recordFile(resolved, linfo)
 	return data, nil
 }
 
-func collectGitModulesConfigPaths(modulesDir string, seen map[string]bool, remainingFiles int, fp *gitValidationFingerprint) []string {
+func collectGitModulesConfigPaths(modulesDir string, seen map[string]bool, remainingFiles int) []string {
 	if remainingFiles <= 0 {
 		return nil
 	}
 	info, err := os.Lstat(modulesDir)
 	if err != nil {
-		if fp != nil && errors.Is(err, os.ErrNotExist) {
-			fp.recordAbsent(modulesDir)
-		}
 		return nil
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		if fp != nil {
-			fp.recordPathInfo(modulesDir, info)
-		}
 		return nil
-	}
-	if fp != nil {
-		fp.recordDir(modulesDir, info)
 	}
 	var out []string
 	visitedEntries := 0
@@ -218,9 +199,6 @@ func collectGitModulesConfigPaths(modulesDir string, seen map[string]bool, remai
 				if isBareGitDir(filepath.Dir(p)) {
 					return filepath.SkipDir
 				}
-			}
-			if fp != nil {
-				fp.recordLstat(p)
 			}
 			return nil
 		}
@@ -272,7 +250,7 @@ func expandGitConfigTildePath(pathVal, label string) (string, bool, error) {
 	return pathVal, false, nil
 }
 
-func appendGitDirConfigSources(sources []gitConfigSource, gitDir, commonDir string, seenSources, seenModules map[string]bool, remainingModules *int, fp *gitValidationFingerprint) []gitConfigSource {
+func appendGitDirConfigSources(sources []gitConfigSource, gitDir, commonDir string, seenSources, seenModules map[string]bool, remainingModules *int) []gitConfigSource {
 	cleanGitDir := filepath.Clean(gitDir)
 	cleanCommonDir := ""
 	if commonDir != "" {
@@ -294,14 +272,14 @@ func appendGitDirConfigSources(sources []gitConfigSource, gitDir, commonDir stri
 	addSource(filepath.Join(cleanGitDir, "config.worktree"), cleanGitDir)
 
 	if *remainingModules > 0 {
-		modPaths := collectGitModulesConfigPaths(filepath.Join(cleanGitDir, "modules"), seenModules, *remainingModules, fp)
+		modPaths := collectGitModulesConfigPaths(filepath.Join(cleanGitDir, "modules"), seenModules, *remainingModules)
 		for _, mp := range modPaths {
 			addSource(mp, filepath.Dir(mp))
 		}
 		*remainingModules -= len(modPaths)
 	}
 	if cleanCommonDir != "" && cleanCommonDir != cleanGitDir && *remainingModules > 0 {
-		commonModPaths := collectGitModulesConfigPaths(filepath.Join(cleanCommonDir, "modules"), seenModules, *remainingModules, fp)
+		commonModPaths := collectGitModulesConfigPaths(filepath.Join(cleanCommonDir, "modules"), seenModules, *remainingModules)
 		for _, mp := range commonModPaths {
 			addSource(mp, filepath.Dir(mp))
 		}
@@ -310,7 +288,7 @@ func appendGitDirConfigSources(sources []gitConfigSource, gitDir, commonDir stri
 	return sources
 }
 
-func gitDirsConfigSourcesWithFingerprint(dirs []containedGitDirs, fp *gitValidationFingerprint) []gitConfigSource {
+func gitDirsConfigSources(dirs []containedGitDirs) []gitConfigSource {
 	var sources []gitConfigSource
 	seenSources := make(map[string]bool)
 	seenModules := make(map[string]bool)
@@ -319,7 +297,7 @@ func gitDirsConfigSourcesWithFingerprint(dirs []containedGitDirs, fp *gitValidat
 		if d.gitDir == "" {
 			continue
 		}
-		sources = appendGitDirConfigSources(sources, d.gitDir, d.commonDir, seenSources, seenModules, &remaining, fp)
+		sources = appendGitDirConfigSources(sources, d.gitDir, d.commonDir, seenSources, seenModules, &remaining)
 	}
 	return sources
 }

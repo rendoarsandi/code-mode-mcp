@@ -12,7 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"code-mode-mcp/internal/safepath"
 
 	"github.com/dop251/goja"
 )
@@ -127,72 +126,7 @@ func (s *sandbox) getValidatedGitConfigOverrides(boundaryRoot string) ([]gitConf
 			return nil, err
 		}
 	}
-	key := gitValidationCacheKey{
-		root:         s.root,
-		boundaryRoot: boundaryRoot,
-	}
-	if !s.gitValidationCacheDisabled && s.gitValidationCache != nil {
-		if cached, ok := s.gitValidationCache[key]; ok {
-			return cloneGitConfigOverrides(cached.overrides), nil
-		}
-	}
-
-	globalCacheAllowed := !s.gitValidationCacheDisabled &&
-		!globalJobs.HasRunningJobs() &&
-		isDefaultCollectGitConfigOverridesFn() &&
-		strings.TrimSpace(s.root) != ""
-
-	var globalKey gitValidationCacheKey
-	hasGlobalKey := false
-	if globalCacheAllowed {
-		canonBoundary, berr := canonicalizeGitBoundary(boundaryRoot)
-		if berr == nil {
-			if canonStart, serr := safepath.ResolveCanonicalPath(s.root); serr == nil {
-				globalKey = gitValidationCacheKey{
-					root:         canonStart,
-					boundaryRoot: canonBoundary,
-				}
-				hasGlobalKey = true
-				if cached, fp, ok := globalGitValidation.getVerifiedWithFingerprint(globalKey); ok {
-					if s.gitValidationCache == nil {
-						s.gitValidationCache = make(map[gitValidationCacheKey]globalGitValidationCacheEntry, 1)
-					}
-					s.gitValidationCache[key] = globalGitValidationCacheEntry{
-						overrides:   cloneGitConfigOverrides(cached),
-						fingerprint: fp,
-					}
-					return cached, nil
-				}
-			}
-		}
-	}
-
-	var (
-		overrides []gitConfigOverride
-		fp        *gitValidationFingerprint
-		err       error
-	)
-	if globalCacheAllowed && hasGlobalKey {
-		overrides, fp, err = collectDangerousGitConfigOverridesWithFingerprint(s.ctx, s.root, boundaryRoot, globalGitValidation.maxFingerprintPaths())
-	} else {
-		overrides, err = collectGitConfigOverridesFn(s.ctx, s.root, boundaryRoot)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if globalCacheAllowed && hasGlobalKey && fp != nil && !globalJobs.HasRunningJobs() {
-		globalGitValidation.put(globalKey, overrides, fp)
-	}
-	if !s.gitValidationCacheDisabled {
-		if s.gitValidationCache == nil {
-			s.gitValidationCache = make(map[gitValidationCacheKey]globalGitValidationCacheEntry, 1)
-		}
-		s.gitValidationCache[key] = globalGitValidationCacheEntry{
-			overrides:   cloneGitConfigOverrides(overrides),
-			fingerprint: fp,
-		}
-	}
-	return cloneGitConfigOverrides(overrides), nil
+	return collectGitConfigOverridesFn(s.ctx, s.root, boundaryRoot)
 }
 
 func (s *sandbox) runGit(args ...string) (string, error) {

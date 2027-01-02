@@ -330,7 +330,6 @@ func fsFindSymbol(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Va
 	query := requireJSTrimmedStringArg(vm, call, 0, sig, "symbol name")
 	baseName := extractBaseSymbolName(query)
 	baseBytes := []byte(baseName)
-	anchor := selectExactAnchor(baseBytes)
 	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 20, findSymbolOptSpec)
 	opts.maxCount = min(opts.maxCount, 100)
 
@@ -343,16 +342,12 @@ func fsFindSymbol(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Va
 
 	perFile := make([][]symHit, len(entries))
 	if _, err := sb.scanEntriesParallelWithSymbols(entries, opts.maxCount, func(idx int, rel string, data []byte, symScratch []symbolInfo) (int, []symbolInfo) {
-		firstHit := indexExactAnchored(data, baseBytes, anchor)
+		firstHit := bytes.Index(data, baseBytes)
 		if firstHit < 0 {
 			return 0, symScratch
 		}
 		ext := strings.ToLower(filepath.Ext(rel))
-		if ext == ".go" {
-			if !mayDeclareGoSymbolAnchored(data, baseBytes, anchor, firstHit) {
-				return 0, symScratch
-			}
-		} else if !mayDeclareNonGoSymbolAnchored(ext, data, baseBytes, anchor, firstHit) {
+		if ext != ".go" && !mayDeclareNonGoSymbolAnchored(ext, data, baseBytes, 0, firstHit) {
 			return 0, symScratch
 		}
 		syms := extractSymbolsFromBytesInto(rel, data, symScratch)

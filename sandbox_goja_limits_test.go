@@ -1838,6 +1838,7 @@ func TestGojaLimits_StringNormalizeAndCaseMappingParity(t *testing.T) {
 }
 
 func TestGojaLimits_StringNormalizeAndCaseMappingAllocCap(t *testing.T) {
+	t.Parallel()
 	t.Run("small cap rejects expanding normalize and case mappings", func(t *testing.T) {
 		const smallCap = 4096
 		vm, _ := newAllocLimitedVM(t, smallCap)

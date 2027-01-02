@@ -4,9 +4,26 @@ import (
 	"bytes"
 	"fmt"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
+
+func measureOpAllocs(runs int, fn func()) (allocsPerOp, bytesPerOp int64) {
+	if runs < 1 {
+		runs = 1
+	}
+	fn() // warmup
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range runs {
+		fn()
+	}
+	runtime.ReadMemStats(&after)
+	return int64(after.Mallocs-before.Mallocs) / int64(runs), int64(after.TotalAlloc-before.TotalAlloc) / int64(runs)
+}
 
 func TestStitchBatch2GrepAndFormat(t *testing.T) {
 	t.Run("grep_alt_absent_branch_no_quadratic_rescan", func(t *testing.T) {
@@ -18,14 +35,15 @@ func TestStitchBatch2GrepAndFormat(t *testing.T) {
 		mSingle := newGrepMatcher(regexp.MustCompile(`func`))
 		mAlt := newGrepMatcher(regexp.MustCompile(`NEVER_EXISTS_ZZZ|func`))
 		run := func(m grepMatcher) (int64, int) {
+			const iters = 20
 			hits := 0
-			r := testing.Benchmark(func(b *testing.B) {
-				for i := 0; i < b.N; i++ {
-					hits = 0
-					m.scanLines(data, func(int, []byte) bool { hits++; return true })
-				}
-			})
-			return r.NsPerOp(), hits
+			m.scanLines(data, func(int, []byte) bool { hits++; return true })
+			start := time.Now()
+			for range iters {
+				hits = 0
+				m.scanLines(data, func(int, []byte) bool { hits++; return true })
+			}
+			return time.Since(start).Nanoseconds() / iters, hits
 		}
 		nsSingle, h1 := run(mSingle)
 		nsAlt, h2 := run(mAlt)
@@ -48,17 +66,6 @@ func TestStitchBatch2GrepAndFormat(t *testing.T) {
 		})
 		if fmt.Sprint(lines) != "[1 2 4 5 6]" {
 			t.Fatalf("mixed alternation lines=%v, want [1 2 4 5 6]", lines)
-		}
-	})
-
-	t.Run("underscore_rank_prefers_rare_letters", func(t *testing.T) {
-		if exactByteFreqRank['_'] <= exactByteFreqRank['e'] {
-			t.Fatalf("underscore rank=%d should exceed lowercase 'e' rank=%d", exactByteFreqRank['_'], exactByteFreqRank['e'])
-		}
-		needle := []byte("get_user_profile_by_id")
-		anchor := selectExactAnchor(needle)
-		if needle[anchor] == '_' {
-			t.Fatalf("selectExactAnchor(%q) still picked '_'", needle)
 		}
 	})
 

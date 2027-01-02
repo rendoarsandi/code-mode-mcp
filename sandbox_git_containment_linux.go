@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"sync"
 	"syscall"
-	"time"
 	"unsafe"
 
 	"code-mode-mcp/internal/safepath"
@@ -94,21 +93,6 @@ func fileModeFromStat(rawMode uint32) fs.FileMode {
 	return mode
 }
 
-func (fp *gitValidationFingerprint) recordDirStat(path string, st *syscall.Stat_t) {
-	if fp == nil || fp.overflow || st == nil || path == "" {
-		return
-	}
-	fp.addEntry(gitFingerprintEntry{
-		path:      path,
-		kind:      gitFingerprintDir,
-		mode:      fileModeFromStat(uint32(st.Mode)),
-		modTime:   time.Unix(st.Mtim.Unix()),
-		dev:       uint64(st.Dev),
-		ino:       uint64(st.Ino),
-		hasDevIno: true,
-	})
-}
-
 func getdentsWithEINTR(fd int, buf []byte) (int, error) {
 	for {
 		n, err := syscall.Getdents(fd, buf)
@@ -123,10 +107,10 @@ func scanGitContainmentDirEntries(ctx context.Context, dirPath, label string, vi
 		visitedEntries: visitedEntries,
 		maxEntries:     maxEntries,
 	}
-	return scanGitContainmentDirEntriesState(ctx, dirPath, label, &state, nil, fn)
+	return scanGitContainmentDirEntriesState(ctx, dirPath, label, &state, fn)
 }
 
-func scanGitContainmentDirEntriesState(ctx context.Context, dirPath, label string, state *gitContainmentWalkState, fp *gitValidationFingerprint, fn func(name string, knownType fs.FileMode) error) error {
+func scanGitContainmentDirEntriesState(ctx context.Context, dirPath, label string, state *gitContainmentWalkState, fn func(name string, knownType fs.FileMode) error) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -135,24 +119,12 @@ func scanGitContainmentDirEntriesState(ctx context.Context, dirPath, label strin
 	fd, err := openDirNoFollowWithEINTR(dirPath)
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) {
-			if fp != nil {
-				fp.recordAbsent(dirPath)
-			}
 			return nil
-		}
-		if (errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR)) && fp != nil {
-			fp.markUncacheable()
 		}
 		return fmt.Errorf("failed to read %s directory %q: %w", label, dirPath, err)
 	}
 	defer func() { _ = syscall.Close(fd) }()
 
-	if fp != nil && !fp.overflow && !fp.hasSeen(dirPath) {
-		var st syscall.Stat_t
-		if serr := fstatWithEINTR(fd, &st); serr == nil {
-			fp.recordDirStat(dirPath, &st)
-		}
-	}
 
 	return scanGitContainmentDirFD(ctx, fd, dirPath, label, state, fn)
 }
@@ -314,7 +286,7 @@ func enumerateGitObjectsDirLinux(ctx context.Context, objectsFD int, cleanObject
 	}
 }
 
-func validateGitObjectsChildLinux(ctx context.Context, objectsFD int, cleanObjects string, task gitObjectsChildTask, boundary string, state *gitContainmentWalkState, fp *gitValidationFingerprint) error {
+func validateGitObjectsChildLinux(ctx context.Context, objectsFD int, cleanObjects string, task gitObjectsChildTask, boundary string, state *gitContainmentWalkState) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -322,7 +294,7 @@ func validateGitObjectsChildLinux(ctx context.Context, objectsFD int, cleanObjec
 	}
 	childPath := filepath.Join(cleanObjects, task.name)
 	if task.knownType != fs.ModeDir {
-		return validateGitPathContainmentState(ctx, childPath, 0, boundary, "git objects path", 0, maxGitMetadataWalkDepth, state, fp)
+		return validateGitPathContainmentState(ctx, childPath, 0, boundary, "git objects path", 0, maxGitMetadataWalkDepth, state)
 	}
 
 	childFD, err := openatDirNoFollowWithEINTR(objectsFD, task.name)
@@ -331,7 +303,7 @@ func validateGitObjectsChildLinux(ctx context.Context, objectsFD int, cleanObjec
 			return nil
 		}
 		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
-			return validateGitPathContainmentState(ctx, childPath, 0, boundary, "git objects path", 0, maxGitMetadataWalkDepth, state, fp)
+			return validateGitPathContainmentState(ctx, childPath, 0, boundary, "git objects path", 0, maxGitMetadataWalkDepth, state)
 		}
 		return fmt.Errorf("failed to read git objects path directory %q: %w", childPath, err)
 	}
@@ -347,20 +319,13 @@ func validateGitObjectsChildLinux(ctx context.Context, objectsFD int, cleanObjec
 	if 1 > maxGitMetadataWalkDepth {
 		return fmt.Errorf("git objects path directory depth exceeds limit (%d) at %q", maxGitMetadataWalkDepth, cleanChild)
 	}
-	if fp != nil && !fp.overflow && !fp.hasSeen(cleanChild) {
-		var st syscall.Stat_t
-		if serr := fstatWithEINTR(childFD, &st); serr != nil {
-			return fmt.Errorf("failed to stat git objects path %q: %w", cleanChild, serr)
-		}
-		fp.recordDirStat(cleanChild, &st)
-	}
 	return scanGitContainmentDirFD(ctx, childFD, cleanChild, "git objects path", state, func(name string, knownType fs.FileMode) error {
 		grandChild := filepath.Join(cleanChild, name)
-		return validateGitPathContainmentState(ctx, grandChild, knownType, boundary, "git objects path", 1, maxGitMetadataWalkDepth, state, fp)
+		return validateGitPathContainmentState(ctx, grandChild, knownType, boundary, "git objects path", 1, maxGitMetadataWalkDepth, state)
 	})
 }
 
-func validateGitObjectsDirEntriesWithLimit(ctx context.Context, objectsDir, boundary string, visitedEntries *int, maxEntries int, visitedDirs map[string]bool, fp *gitValidationFingerprint) error {
+func validateGitObjectsDirEntriesWithLimit(ctx context.Context, objectsDir, boundary string, visitedEntries *int, maxEntries int, visitedDirs map[string]bool) error {
 	if boundary == "" || objectsDir == "" {
 		return nil
 	}
@@ -374,9 +339,6 @@ func validateGitObjectsDirEntriesWithLimit(ctx context.Context, objectsDir, boun
 	objectsFD, err := openDirNoFollowWithEINTR(cleanObjects)
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) {
-			if fp != nil {
-				fp.recordAbsent(cleanObjects)
-			}
 			return nil
 		}
 		if errors.Is(err, syscall.ENOTDIR) {
@@ -394,16 +356,10 @@ func validateGitObjectsDirEntriesWithLimit(ctx context.Context, objectsDir, boun
 			if !safepath.IsWithinRoot(boundary, resolved) {
 				return fmt.Errorf("git objects directory %q escapes workspace root %q", resolved, boundary)
 			}
-			if fp != nil {
-				fp.recordResolvedPath(cleanObjects, resolved)
-			}
 			cleanObjects = filepath.Clean(resolved)
 			objectsFD, err = openDirNoFollowWithEINTR(cleanObjects)
 			if err != nil {
 				if errors.Is(err, syscall.ENOENT) {
-					if fp != nil {
-						fp.recordAbsent(cleanObjects)
-					}
 					return nil
 				}
 				if errors.Is(err, syscall.ENOTDIR) {
@@ -417,21 +373,14 @@ func validateGitObjectsDirEntriesWithLimit(ctx context.Context, objectsDir, boun
 	}
 	defer func() { _ = syscall.Close(objectsFD) }()
 
-	if fp != nil && !fp.overflow && !fp.hasSeen(cleanObjects) {
-		var st syscall.Stat_t
-		if serr := fstatWithEINTR(objectsFD, &st); serr != nil {
-			return fmt.Errorf("failed to stat git objects directory %q: %w", objectsDir, serr)
-		}
-		fp.recordDirStat(cleanObjects, &st)
-	}
 
 	tasks, err := enumerateGitObjectsDirLinux(ctx, objectsFD, cleanObjects, maxEntries)
 	if err != nil {
 		return err
 	}
 
-	return runGitObjectsFanoutTasks(ctx, tasks, visitedEntries, maxEntries, visitedDirs, fp, func(taskCtx context.Context, task gitObjectsChildTask, state *gitContainmentWalkState, workerFP *gitValidationFingerprint) error {
-		return validateGitObjectsChildLinux(taskCtx, objectsFD, cleanObjects, task, boundary, state, workerFP)
+	return runGitObjectsFanoutTasks(ctx, tasks, visitedEntries, maxEntries, visitedDirs, func(taskCtx context.Context, task gitObjectsChildTask, state *gitContainmentWalkState) error {
+		return validateGitObjectsChildLinux(taskCtx, objectsFD, cleanObjects, task, boundary, state)
 	})
 }
 

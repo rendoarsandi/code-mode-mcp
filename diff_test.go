@@ -1583,47 +1583,38 @@ func TestFormatDiffBytesWithCacheAllocBudget(t *testing.T) {
 	// Verify 2,000-line small edit avoids copying window bytes (~94 KB) and splitting (~63 KB).
 	smallOld, smallNew := makeSmallFarApartPair(2000)
 	smallOldBytes, smallNewBytes := []byte(smallOld), []byte(smallNew)
-	smallRes := testing.Benchmark(func(b *testing.B) {
-		b.ReportAllocs()
-		for range b.N {
-			sb := &sandbox{diffMode: "auto"}
-			if d := sb.formatDiffBytesWithCache("", "app.go", smallOldBytes, smallNewBytes, false); d == "" {
-				b.Fatal("empty diff")
-			}
+	_, smallBpo := measureOpAllocs(10, func() {
+		sb := &sandbox{diffMode: "auto"}
+		if d := sb.formatDiffBytesWithCache("", "app.go", smallOldBytes, smallNewBytes, false); d == "" {
+			t.Fatal("empty diff")
 		}
 	})
-	if bpo := smallRes.AllocedBytesPerOp(); bpo > 120_000 {
+	if bpo := smallBpo; bpo > 120_000 {
 		t.Fatalf("formatDiffBytesWithCache(auto, 2000-line small edit) allocated %d B/op, want <= 120000 (baseline was ~215 KB/op)", bpo)
 	}
 
 	// Verify 2,000-line rewrite avoids window copies, strings.Split, and map[string]int (~274 KB/op baseline).
 	rwOld, rwNew := makeRewritePair(2000)
 	rwOldBytes, rwNewBytes := []byte(rwOld), []byte(rwNew)
-	rwRes := testing.Benchmark(func(b *testing.B) {
-		b.ReportAllocs()
-		for range b.N {
-			sb := &sandbox{diffMode: "auto"}
-			if d := sb.formatDiffBytesWithCache("", "app.go", rwOldBytes, rwNewBytes, false); d != "app.go (+2000/-2000 lines)" {
-				b.Fatalf("unexpected diff: %q", d)
-			}
+	_, rwBpo := measureOpAllocs(10, func() {
+		sb := &sandbox{diffMode: "auto"}
+		if d := sb.formatDiffBytesWithCache("", "app.go", rwOldBytes, rwNewBytes, false); d != "app.go (+2000/-2000 lines)" {
+			t.Fatalf("unexpected diff: %q", d)
 		}
 	})
-	if bpo := rwRes.AllocedBytesPerOp(); bpo > 80_000 {
+	if bpo := rwBpo; bpo > 80_000 {
 		t.Fatalf("formatDiffBytesWithCache(auto, 2000-line rewrite) allocated %d B/op, want <= 80000 (baseline was ~274 KB/op)", bpo)
 	}
 
 	// Verify hasEnoughCommonLines avoids map[string]int (~111 KB/op baseline).
 	rwOldLines := strings.Split(rwOld, "\n")
 	rwNewLines := strings.Split(rwNew, "\n")
-	hashRes := testing.Benchmark(func(b *testing.B) {
-		b.ReportAllocs()
-		for range b.N {
-			if hasEnoughCommonLines(rwOldLines, rwNewLines, 1250) {
-				b.Fatal("expected false for disjoint rewrite")
-			}
+	_, hashBpo := measureOpAllocs(10, func() {
+		if hasEnoughCommonLines(rwOldLines, rwNewLines, 1250) {
+			t.Fatal("expected false for disjoint rewrite")
 		}
 	})
-	if bpo := hashRes.AllocedBytesPerOp(); bpo > 40_000 {
+	if bpo := hashBpo; bpo > 40_000 {
 		t.Fatalf("hasEnoughCommonLines(2000-line rewrite) allocated %d B/op, want <= 40000 (baseline map[string]int was ~111 KB/op)", bpo)
 	}
 }
@@ -1784,20 +1775,17 @@ func TestFormatDiffAutoSmallEditDirectHunkAllocs(t *testing.T) {
 	// Warm up sync.Pools before measuring allocations.
 	_ = (&sandbox{diffMode: "auto"}).formatDiffBytesWithCache("", "app.go", smallOldBytes, smallNewBytes, false)
 
-	res := testing.Benchmark(func(b *testing.B) {
-		b.ReportAllocs()
-		for range b.N {
-			sb := &sandbox{diffMode: "auto"}
-			if d := sb.formatDiffBytesWithCache("", "app.go", smallOldBytes, smallNewBytes, false); d == "" {
-				b.Fatal("empty diff")
-			}
+	allocs, bpo := measureOpAllocs(20, func() {
+		sb := &sandbox{diffMode: "auto"}
+		if d := sb.formatDiffBytesWithCache("", "app.go", smallOldBytes, smallNewBytes, false); d == "" {
+			t.Fatal("empty diff")
 		}
 	})
 	// Before direct hunk formatting, myersBuildResult allocated ~49 KB/op for []diffOp (~50.6 KB/op total, 13 allocs/op).
-	if bpo := res.AllocedBytesPerOp(); bpo > 4096 {
+	if bpo > 4096 {
 		t.Fatalf("formatDiffBytesWithCache(auto, 2000-line small edit) allocated %d B/op, want <= 4096 (O(N+D) []diffOp allocation regressed)", bpo)
 	}
-	if allocs := res.AllocsPerOp(); allocs > 6 {
+	if allocs > 6 {
 		t.Fatalf("formatDiffBytesWithCache(auto, 2000-line small edit) allocated %d allocs/op, want <= 6", allocs)
 	}
 }

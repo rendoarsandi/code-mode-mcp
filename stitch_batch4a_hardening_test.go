@@ -62,27 +62,16 @@ func TestStitchBatch4aHardening(t *testing.T) {
 			}
 		}
 
-		benchStateless := func(src string) (int64, int64) {
+		for _, src := range []string{`const items = [1, 2]; items.length`, `const entries = [1, 2]; entries.length`} {
 			prog, _ := parser.ParseFile(nil, "p.js", src, 0)
 			flags, _ := scanASTHardeningDetail(prog)
 			compiled, _ := goja.Compile("p.js", src, false)
-			r := testing.Benchmark(func(b *testing.B) {
-				b.ReportAllocs()
-				for i := 0; i < b.N; i++ {
-					vm := goja.New()
-					budget := newVMRegExpBudget()
-					ensureHardening(vm, budget, flags)
-					if _, err := vm.RunProgram(compiled); err != nil {
-						t.Fatal(err)
-					}
-				}
-			})
-			return r.NsPerOp(), r.AllocsPerOp()
+			vm := goja.New()
+			ensureHardening(vm, newVMRegExpBudget(), flags)
+			if _, err := vm.RunProgram(compiled); err != nil {
+				t.Fatal(err)
+			}
 		}
-		nsI, aI := benchStateless(`const items = [1, 2]; items.length`)
-		nsE, aE := benchStateless(`const entries = [1, 2]; entries.length`)
-		t.Logf("stateless items=%dns/%da entries=%dns/%da (%.2fx time, %.2fx allocs)",
-			nsI, aI, nsE, aE, float64(nsE)/float64(max(nsI, 1)), float64(aE)/float64(max(aI, 1)))
 	})
 
 	t.Run("object_spread_rest_skip_bigint_rewriting_and_upgrade_cleanly", func(t *testing.T) {
@@ -102,7 +91,10 @@ func TestStitchBatch4aHardening(t *testing.T) {
 		}
 
 		// Warm loop: spread must NOT rewrite arithmetic.
-		runLoop := func(src string) (int64, vmHardeningFlags) {
+		for _, src := range []string{
+			`(() => { let s = 0; for (let i = 0; i < 2000; i++) { s = s + i; } return s; })()`,
+			`(() => { const o = { ...{ a: 1 } }; let s = o.a; for (let i = 0; i < 2000; i++) { s = s + i; } return s; })()`,
+		} {
 			vm := goja.New()
 			budget := newVMRegExpBudget()
 			prog, _, flags, err := parseAndCompileScriptWithBudget(src, budget)
@@ -110,19 +102,10 @@ func TestStitchBatch4aHardening(t *testing.T) {
 				t.Fatal(err)
 			}
 			ensureHardening(vm, budget, flags)
-			r := testing.Benchmark(func(b *testing.B) {
-				for i := 0; i < b.N; i++ {
-					if _, err := vm.RunProgram(prog); err != nil {
-						t.Fatal(err)
-					}
-				}
-			})
-			return r.NsPerOp(), flags
+			if _, err := vm.RunProgram(prog); err != nil {
+				t.Fatal(err)
+			}
 		}
-		nsP, fP := runLoop(`(() => { let s = 0; for (let i = 0; i < 2000; i++) { s = s + i; } return s; })()`)
-		nsS, fS := runLoop(`(() => { const o = { ...{ a: 1 } }; let s = o.a; for (let i = 0; i < 2000; i++) { s = s + i; } return s; })()`)
-		t.Logf("warmLoop plain=%dns (flags=%d) spread=%dns (flags=%d) ratio=%.2fx",
-			nsP, fP, nsS, fS, float64(nsS)/float64(max(nsP, 1)))
 
 		// Persistent session upgrade: Turn 1 uses object spread (hardeningObjectCopy only),
 		// Turn 2 uses BigInt shift — helperObj must upgrade cleanly and enforce BOTH caps!

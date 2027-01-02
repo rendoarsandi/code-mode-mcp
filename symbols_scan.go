@@ -492,12 +492,11 @@ func mayDeclareNonGoSymbol(ext string, data, baseBytes []byte) bool {
 	if len(baseBytes) == 0 {
 		return true
 	}
-	anchor := selectExactAnchor(baseBytes)
-	firstHit := indexExactAnchored(data, baseBytes, anchor)
+	firstHit := bytes.Index(data, baseBytes)
 	if firstHit < 0 {
 		return false
 	}
-	return mayDeclareNonGoSymbolAnchored(ext, data, baseBytes, anchor, firstHit)
+	return mayDeclareNonGoSymbolAnchored(ext, data, baseBytes, 0, firstHit)
 }
 
 func mayDeclareNonGoSymbolAnchored(ext string, data, baseBytes []byte, anchor, firstHit int) bool {
@@ -567,7 +566,7 @@ func mayDeclareNonGoSymbolAnchored(ext string, data, baseBytes []byte, anchor, f
 		if nextPos >= n {
 			return false
 		}
-		relIdx := indexExactAnchored(data[nextPos:], baseBytes, anchor)
+		relIdx := bytes.Index(data[nextPos:], baseBytes)
 		if relIdx < 0 {
 			return false
 		}

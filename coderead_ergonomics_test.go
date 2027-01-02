@@ -228,17 +228,17 @@ func TestCodeReadErgonomics(t *testing.T) {
 		}
 		dm := resDepth.Result.(map[string]any)
 		for _, k := range []string{"listD1", "listD2", "listSubD1", "globD2"} {
-			if _, ok := dm[k].([]string); !ok {
-				t.Fatalf("expected []string for %s, got %#v", k, dm[k])
+			if _, ok := dm[k].([]any); !ok {
+				t.Fatalf("expected []any for %s, got %#v", k, dm[k])
 			}
 		}
-		for _, s := range dm["listD2"].([]string) {
-			if strings.Contains(s, "sub/deep/c.txt") {
+		for _, v := range dm["listD2"].([]any) {
+			if strings.Contains(v.(string), "sub/deep/c.txt") {
 				t.Fatalf("listD2 should prune depth-3 file sub/deep/c.txt, got %#v", dm["listD2"])
 			}
 		}
-		for _, s := range dm["globD2"].([]string) {
-			if strings.Contains(s, "sub/deep/c.txt") {
+		for _, v := range dm["globD2"].([]any) {
+			if strings.Contains(v.(string), "sub/deep/c.txt") {
 				t.Fatalf("globD2 should prune depth-3 file sub/deep/c.txt, got %#v", dm["globD2"])
 			}
 		}

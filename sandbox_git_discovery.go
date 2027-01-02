@@ -48,7 +48,6 @@ type gitDirDiscoveryState struct {
 	ctx               context.Context
 	boundary          string
 	remainingTotal    *int64
-	fp                *gitValidationFingerprint
 	results           []containedGitDirs
 	seenGitDirs       map[string]bool
 	visitedAlternates map[string]bool
@@ -58,7 +57,7 @@ type gitDirDiscoveryState struct {
 
 func (st *gitDirDiscoveryState) resolveCommonDir(cleanGitDir string) (string, error) {
 	commondirPath := filepath.Join(cleanGitDir, "commondir")
-	commondirBytes, err := readBoundedGitConfigFileWithFingerprint(st.ctx, commondirPath, st.boundary, maxGitConfigFileBytes, st.remainingTotal, st.fp)
+	commondirBytes, err := readBoundedGitConfigFile(st.ctx, commondirPath, st.boundary, maxGitConfigFileBytes, st.remainingTotal)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return "", nil
@@ -79,17 +78,14 @@ func (st *gitDirDiscoveryState) resolveCommonDir(cleanGitDir string) (string, er
 	if st.boundary != "" && !safepath.IsWithinRoot(st.boundary, resolvedCommon) {
 		return "", fmt.Errorf("git commondir %q escapes workspace root %q", resolvedCommon, st.boundary)
 	}
-	if st.fp != nil {
-		st.fp.recordResolvedPath(commonTarget, resolvedCommon)
-	}
 	return resolvedCommon, nil
 }
 
 func (st *gitDirDiscoveryState) validateDirContainment(dir string) error {
-	if err := validateGitMetadataContainment(st.ctx, dir, st.boundary, &st.visitedEntries, st.visitedDirs, st.fp); err != nil {
+	if err := validateGitMetadataContainment(st.ctx, dir, st.boundary, &st.visitedEntries, st.visitedDirs); err != nil {
 		return err
 	}
-	return validateGitObjectsContainment(st.ctx, dir, st.boundary, st.remainingTotal, st.visitedAlternates, &st.visitedEntries, st.visitedDirs, st.fp)
+	return validateGitObjectsContainment(st.ctx, dir, st.boundary, st.remainingTotal, st.visitedAlternates, &st.visitedEntries, st.visitedDirs)
 }
 
 func (st *gitDirDiscoveryState) addAndValidateCandidate(candidateGitDir string) (bool, error) {
@@ -98,9 +94,6 @@ func (st *gitDirDiscoveryState) addAndValidateCandidate(candidateGitDir string) 
 		return false, nil
 	}
 	st.seenGitDirs[cleanGitDir] = true
-	if st.fp != nil {
-		st.fp.recordLstat(cleanGitDir)
-	}
 
 	commonDir, err := st.resolveCommonDir(cleanGitDir)
 	if err != nil {
@@ -121,46 +114,7 @@ func (st *gitDirDiscoveryState) addAndValidateCandidate(candidateGitDir string) 
 		commonDir: commonDir,
 	})
 
-	return isValidGitDir(st.ctx, cleanGitDir, commonDir, st.boundary, st.remainingTotal, st.fp)
-}
-
-func recordBareGitMarker(fp *gitValidationFingerprint, path string) (os.FileInfo, bool) {
-	if fp == nil || fp.overflow || path == "" {
-		return nil, false
-	}
-	cleanPath := filepath.Clean(path)
-	info, err := os.Lstat(cleanPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			fp.recordAbsent(cleanPath)
-			return nil, false
-		}
-		fp.markUncacheable()
-		return nil, false
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		fp.markUncacheable()
-		return nil, false
-	}
-	fp.recordPathInfo(cleanPath, info)
-	return info, true
-}
-
-func recordNonBareGitDirMarkers(fp *gitValidationFingerprint, dir string) {
-	if fp == nil || fp.overflow {
-		return
-	}
-	headInfo, ok := recordBareGitMarker(fp, filepath.Join(dir, "HEAD"))
-	if !ok || headInfo.IsDir() {
-		return
-	}
-	if objInfo, ok := recordBareGitMarker(fp, filepath.Join(dir, "objects")); ok && objInfo.IsDir() {
-		fp.markUncacheable()
-		return
-	}
-	if cdInfo, ok := recordBareGitMarker(fp, filepath.Join(dir, "commondir")); ok && !cdInfo.IsDir() {
-		fp.markUncacheable()
-	}
+	return isValidGitDir(st.ctx, cleanGitDir, commonDir, st.boundary, st.remainingTotal)
 }
 
 func (st *gitDirDiscoveryState) inspectDir(dir string) (bool, error) {
@@ -168,7 +122,7 @@ func (st *gitDirDiscoveryState) inspectDir(dir string) (bool, error) {
 
 	dotGit := filepath.Join(dir, ".git")
 	if _, lerr := os.Lstat(dotGit); lerr == nil {
-		resolved, rerr := resolveContainedGitDirPath(st.ctx, dotGit, st.boundary, st.remainingTotal, st.fp)
+		resolved, rerr := resolveContainedGitDirPath(st.ctx, dotGit, st.boundary, st.remainingTotal)
 		if rerr != nil {
 			return false, rerr
 		}
@@ -182,9 +136,6 @@ func (st *gitDirDiscoveryState) inspectDir(dir string) (bool, error) {
 			}
 		}
 	} else if errors.Is(lerr, os.ErrNotExist) {
-		if st.fp != nil {
-			st.fp.recordAbsent(dotGit)
-		}
 	} else {
 		return false, fmt.Errorf("failed to stat %q: %w", dotGit, lerr)
 	}
@@ -197,14 +148,12 @@ func (st *gitDirDiscoveryState) inspectDir(dir string) (bool, error) {
 		if valid {
 			foundValid = true
 		}
-	} else if st.fp != nil {
-		recordNonBareGitDirMarkers(st.fp, dir)
-	}
+	} 
 
 	return foundValid, nil
 }
 
-func resolveContainedGitDirsWithFingerprint(ctx context.Context, startDir, boundaryRoot string, remainingTotal *int64, fp *gitValidationFingerprint) ([]containedGitDirs, error) {
+func resolveContainedGitDirs(ctx context.Context, startDir, boundaryRoot string, remainingTotal *int64) ([]containedGitDirs, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -226,7 +175,6 @@ func resolveContainedGitDirsWithFingerprint(ctx context.Context, startDir, bound
 		ctx:               ctx,
 		boundary:          boundary,
 		remainingTotal:    remainingTotal,
-		fp:                fp,
 		seenGitDirs:       make(map[string]bool),
 		visitedAlternates: make(map[string]bool),
 		visitedDirs:       make(map[string]bool),

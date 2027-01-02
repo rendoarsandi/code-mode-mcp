@@ -143,22 +143,6 @@ func (s *sandbox) invalidateGlobalWorkspaceCommonDirCache(hintDirs ...string) {
 	invalidateCanonicalAndCleanRoots(globalWorkspaceCommonDirs.invalidateRoot, hintDirs...)
 }
 
-func (s *sandbox) invalidateGlobalGitValidationCache(hintDirs ...string) {
-	if globalGitValidation.isEmpty() {
-		return
-	}
-	roots := s.collectGlobalGitInvalidationRoots(nil, hintDirs)
-	globalGitValidation.invalidateRoots(roots)
-}
-
-func (s *sandbox) invalidateGlobalGitValidationCacheCanonical(canonHintDirs ...string) {
-	if globalGitValidation.isEmpty() {
-		return
-	}
-	roots := s.collectGlobalGitInvalidationRoots(canonHintDirs, nil)
-	globalGitValidation.invalidateRoots(roots)
-}
-
 func (s *sandbox) invalidateCommonDirCacheForPath(path string) (lstatChecked bool, isSymlink bool) {
 	return s.invalidateCommonDirCacheForPathWithHint(path, false)
 }

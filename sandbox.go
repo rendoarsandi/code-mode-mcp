@@ -126,8 +126,6 @@ type sandbox struct {
 	committedOnDisk            map[string]bool
 	committedData              map[string][]byte
 	committedDataDisabled      bool
-	gitValidationCache         map[gitValidationCacheKey]globalGitValidationCacheEntry
-	gitValidationCacheDisabled bool
 	canonGitBoundarySrc        string
 	canonGitBoundary           string
 	staged                     map[string][]byte
@@ -851,8 +849,7 @@ func runCodeExec(req ExecRequest) (res ExecResult) {
 	defer func() {
 		if sb.allowShell && (sb.shellExecuted || globalJobs.HasRunningJobs()) {
 			sb.invalidateGlobalWorkspaceCommonDirCache()
-			sb.invalidateGlobalGitValidationCache()
-		}
+			}
 		if sess != nil && (sb.shellExecuted || globalJobs.HasRunningJobs()) {
 			sess.clearPinnedRootLocked()
 		}

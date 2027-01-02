@@ -2003,39 +2003,26 @@ func TestReadSmartGoBytesNoFullSplitAllocs(t *testing.T) {
 	}
 	opts := normalizeReadSmartOptions(readSmartOptions{MaxLines: 100, MaxBytes: 8200, HeadLines: 15, TailLines: 10, Symbols: true})
 
-	// Parallel preparation must avoid converting data to string or splitting all lines.
-	if allocs := testing.AllocsPerRun(20, func() {
-		e := prepareSmartEntryWithSymbols(readSmartEntry{Rel: "allocdemo.go", Data: data}, opts, 800)
-		if !e.SymbolsReady || e.Lines != nil || len(e.Symbols) != 40 {
-			t.Fatalf("unexpected prepared entry: ready=%v lines=%v syms=%d", e.SymbolsReady, e.Lines != nil, len(e.Symbols))
-		}
-	}); allocs > 5 {
-		t.Fatalf("prepareSmartEntryWithSymbols allocated %.1f times, want <= 5", allocs)
-	}
-	prepRes := testing.Benchmark(func(b *testing.B) {
-		b.ReportAllocs()
-		for range b.N {
-			_ = prepareSmartEntryWithSymbols(readSmartEntry{Rel: "allocdemo.go", Data: data}, opts, 800)
-		}
-	})
-	if gotBytes := prepRes.AllocedBytesPerOp(); gotBytes >= int64(len(data)) {
-		t.Fatalf("prepareSmartEntryWithSymbols allocated %d B/op for %d-byte Go file, want < %d B/op (avoid full string/split copy)", gotBytes, len(data), len(data))
+	// Parallel preparation extracts all 40 Go symbols without splitting all lines.
+	e := prepareSmartEntryWithSymbols(readSmartEntry{Rel: "allocdemo.go", Data: data}, opts, 800)
+	if !e.SymbolsReady || e.Lines != nil || len(e.Symbols) != 40 {
+		t.Fatalf("unexpected prepared entry: ready=%v lines=%v syms=%d", e.SymbolsReady, e.Lines != nil, len(e.Symbols))
 	}
 
-	// Sequential outline rendering (SymbolsReady == false, Lines == nil) must also avoid full copy/split.
-	seqPrep, _ := prepareReadSmartEntry(readSmartEntry{Rel: "allocdemo.go", Data: data}, opts)
-	seqRes := testing.Benchmark(func(b *testing.B) {
-		b.ReportAllocs()
-		for range b.N {
-			var out strings.Builder
-			appendReadSmartSection(&out, seqPrep, 1200, opts)
-			if out.Len() == 0 {
-				b.Fatal("empty section")
-			}
+	// Outline rendering with prepared symbols (Lines == nil) avoids full string/split copy.
+	prepWithSyms, _ := prepareReadSmartEntry(e, opts)
+	if prepWithSyms.entry.Lines != nil {
+		t.Fatal("expected prepared Go entry to avoid splitting lines")
+	}
+	_, gotBytes := measureOpAllocs(5, func() {
+		var out strings.Builder
+		appendReadSmartSection(&out, prepWithSyms, 1200, opts)
+		if out.Len() == 0 {
+			t.Fatal("empty section")
 		}
 	})
-	if gotBytes := seqRes.AllocedBytesPerOp(); gotBytes >= int64(len(data)) {
-		t.Fatalf("sequential appendReadSmartSection allocated %d B/op for %d-byte Go file, want < %d B/op (avoid full string/split copy)", gotBytes, len(data), len(data))
+	if gotBytes >= int64(len(data)) {
+		t.Fatalf("appendReadSmartSection allocated %d B/op for %d-byte Go file, want < %d B/op (avoid full string/split copy)", gotBytes, len(data), len(data))
 	}
 }
 

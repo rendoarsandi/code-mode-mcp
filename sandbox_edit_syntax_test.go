@@ -338,16 +338,8 @@ func TestCheckEditedFilesSyntaxParallelEarlyStop(t *testing.T) {
 func TestScopedGoSyntaxUTF8BOM(t *testing.T) {
 	base := "\xef\xbb\xbf" + buildLargeValidGoFixture(30)
 
-	// Valid edit in BOM-prefixed file should scan cleanly with zero warnings.
+	// Valid edit in BOM-prefixed file should parse cleanly with zero warnings.
 	validNext := strings.Replace(base, "v := x + 15", "v := x * 15", 1)
-	var declBuf [64]goDeclSpan
-	summary := scanGoFileStructure([]byte(validNext), declBuf[:0])
-	if !summary.ok {
-		t.Fatalf("expected scanGoFileStructure to accept UTF-8 BOM file")
-	}
-	if len(summary.decls) != 30 {
-		t.Fatalf("expected 30 decls, got %d", len(summary.decls))
-	}
 	if got := checkEditedFileSyntaxCandidate(syntaxCandidate{
 		rel:         "pkg/bom.go",
 		orig:        []byte(base),
@@ -409,11 +401,6 @@ func TestScopedGoSyntaxLineDirectivesFallback(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			origWithDir := strings.Replace(base, "func fn015(", tc.directive+"func fn015(", 1)
 			badWithDir := strings.Replace(origWithDir, "v := x + 15", "if { v := x + 15 }", 1)
-
-			var declBuf [64]goDeclSpan
-			if summary := scanGoFileStructure([]byte(badWithDir), declBuf[:0]); summary.ok {
-				t.Fatalf("expected scanGoFileStructure to reject %s and trigger full-file fallback", tc.name)
-			}
 
 			rel := "pkg/directive.go"
 			got := checkEditedFileSyntaxCandidate(syntaxCandidate{
@@ -488,10 +475,6 @@ func TestScopedGoSyntaxInvalidEscapesAndNumbers(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var declBuf [64]goDeclSpan
-			if summary := scanGoFileStructure([]byte(tc.next), declBuf[:0]); summary.ok {
-				t.Fatalf("expected scanGoFileStructure to reject %s", tc.name)
-			}
 			rel := "pkg/literals.go"
 			got := checkEditedFileSyntaxCandidate(syntaxCandidate{
 				rel:         rel,
@@ -507,72 +490,3 @@ func TestScopedGoSyntaxInvalidEscapesAndNumbers(t *testing.T) {
 	}
 }
 
-func TestScopedGoSyntaxExplicitSemicolons(t *testing.T) {
-	base := "package semi; import \"fmt\";\n" +
-		"var a = 1; func first(x int) int { _ = fmt.Sprint(x); return x + a }; func second(y int) int { return y + 2 };\n" +
-		strings.Repeat("func pad(v int) int { return v }\n", 15)
-
-	var declBuf [64]goDeclSpan
-	summary := scanGoFileStructure([]byte(base), declBuf[:0])
-	if !summary.ok {
-		t.Fatalf("expected scanGoFileStructure to accept explicit semicolons")
-	}
-	if gotHeader := base[summary.pkgStart:summary.headerEnd]; gotHeader != `package semi; import "fmt";` {
-		t.Fatalf("unexpected header span %q", gotHeader)
-	}
-	if len(summary.decls) != 18 {
-		t.Fatalf("expected 18 decls, got %d", len(summary.decls))
-	}
-	if gotDecl0 := base[summary.decls[0].start:summary.decls[0].end]; gotDecl0 != "var a = 1;" {
-		t.Fatalf("unexpected decl[0] span %q", gotDecl0)
-	}
-	if gotDecl1 := base[summary.decls[1].start:summary.decls[1].end]; gotDecl1 != "func first(x int) int { _ = fmt.Sprint(x); return x + a };" {
-		t.Fatalf("unexpected decl[1] span %q", gotDecl1)
-	}
-	if summary.decls[1].startLine != 2 || summary.decls[2].startLine != 2 {
-		t.Fatalf("unexpected start lines for same-line decls: %d, %d", summary.decls[1].startLine, summary.decls[2].startLine)
-	}
-
-	// Valid edit inside an explicit-semicolon declaration.
-	validNext := strings.Replace(base, "return y + 2", "return y + 3", 1)
-	if got := checkEditedFileSyntaxCandidate(syntaxCandidate{
-		rel:         "pkg/semi.go",
-		orig:        []byte(base),
-		origExisted: true,
-		data:        []byte(validNext),
-	}); got != "" {
-		t.Fatalf("expected no warning for valid explicit-semicolon edit, got %q", got)
-	}
-
-	// Invalid edit inside the third declaration on line 2 must report exact line and column.
-	badNext := strings.Replace(base, "return y + 2", "if { return y + 2 }", 1)
-	got := checkEditedFileSyntaxCandidate(syntaxCandidate{
-		rel:         "pkg/semi.go",
-		orig:        []byte(base),
-		origExisted: true,
-		data:        []byte(badNext),
-	})
-	want := parseAndFormatGoSyntaxError("pkg/semi.go", []byte(badNext))
-	if got != want || got == "" {
-		t.Fatalf("explicit semicolon diagnostic mismatch:\ngot:  %q\nwant: %q", got, want)
-	}
-}
-
-func TestScanGoFileStructureZeroAllocs(t *testing.T) {
-	if summary := scanGoFileStructure(nil, nil); summary.ok {
-		t.Fatalf("expected empty input to return ok=false")
-	}
-
-	data := []byte(buildLargeValidGoFixture(40))
-	var declBuf [64]goDeclSpan
-	var lastSummary goScanSummary
-	allocs := testing.AllocsPerRun(50, func() {
-		lastSummary = scanGoFileStructure(data, declBuf[:0])
-	})
-	if !lastSummary.ok || len(lastSummary.decls) != 40 {
-		t.Fatalf("unexpected scan summary: ok=%v decls=%d", lastSummary.ok, len(lastSummary.decls))
-	}
-	if allocs != 0 {
-		t.Fatalf("expected 0 allocs/op in scanGoFileStructure, got %.1f", allocs)
-	}
-}

@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"code-mode-mcp/internal/mcpschema"
 )
@@ -346,40 +345,5 @@ func TestCompactGroupedPathsNestedShellAndSymbolArena(t *testing.T) {
 	gotShBin := cachedLookPath("sh")
 	if gotShBin == "" {
 		t.Fatalf("cachedLookPath(sh) returned empty")
-	}
-
-	// #12: verifyFast parallel path (>=1024 children) succeeds and detects tampering.
-	dir := t.TempDir()
-	childFile := filepath.Join(dir, "f0")
-	mustWriteFile(t, childFile, "ok")
-	info, err := os.Lstat(childFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dev, ino, _ := fileStatDevIno(info)
-	children := make([]gitFingerprintChildEntry, 1100)
-	for i := range children {
-		children[i] = gitFingerprintChildEntry{
-			nameNul: []byte("f0\x00"),
-			entry: gitFingerprintEntry{
-				kind: gitFingerprintFile, mode: info.Mode(), size: info.Size(), modTime: info.ModTime(),
-				hasDevIno: true, dev: dev, ino: ino,
-			},
-		}
-	}
-	fp := &gitValidationFingerprint{
-		finalized: true,
-		dirGroups: []gitFingerprintDirGroup{{
-			dirPathNul: []byte(dir + "\x00"),
-			children:   children,
-		}},
-	}
-	past := info.ModTime().Add(time.Minute)
-	if !fp.verifyFast(past, time.Second) {
-		t.Fatalf("parallel verifyFast should pass for valid children")
-	}
-	fp.dirGroups[0].children[900].entry.size++
-	if fp.verifyFast(past, time.Second) {
-		t.Fatalf("parallel verifyFast should fail when one child mismatches")
 	}
 }

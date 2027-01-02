@@ -15,21 +15,39 @@ import (
 	"time"
 )
 
+var (
+	sharedServerOnce    sync.Once
+	sharedServerBin     string
+	sharedServerCleanup func()
+	sharedServerErr     error
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if sharedServerCleanup != nil {
+		sharedServerCleanup()
+	}
+	os.Exit(code)
+}
+
 func testServerBinary(t *testing.T) string {
 	t.Helper()
-	repoRoot, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatalf("resolve repo root: %v", err)
+	sharedServerOnce.Do(func() {
+		repoRoot, err := filepath.Abs("..")
+		if err != nil {
+			sharedServerErr = fmt.Errorf("resolve repo root: %w", err)
+			return
+		}
+		sharedServerBin, sharedServerCleanup, sharedServerErr = BuildOrFindServer(repoRoot, "")
+	})
+	if sharedServerErr != nil {
+		t.Fatalf("build server: %v", sharedServerErr)
 	}
-	bin, cleanup, err := BuildOrFindServer(repoRoot, "")
-	if err != nil {
-		t.Fatalf("build server: %v", err)
-	}
-	t.Cleanup(cleanup)
-	return bin
+	return sharedServerBin
 }
 
 func TestOfflineAccuracyAndTokenBenchmark(t *testing.T) {
+	t.Parallel()
 	bin := testServerBinary(t)
 	rep, err := RunOfflineBenchmark(bin)
 	if err != nil {
@@ -59,6 +77,7 @@ func TestOfflineAccuracyAndTokenBenchmark(t *testing.T) {
 }
 
 func TestLiveRunnerWithMockProvider(t *testing.T) {
+	t.Parallel()
 	bin := testServerBinary(t)
 	records, err := RunLiveSuite(context.Background(), LiveConfig{
 		ServerBin: bin,
@@ -91,6 +110,7 @@ func TestLiveRunnerWithMockProvider(t *testing.T) {
 }
 
 func TestMCPBenchServerLiveABFlow(t *testing.T) {
+	t.Parallel()
 	bin := testServerBinary(t)
 	resultsFile := filepath.Join(t.TempDir(), "results.json")
 	srv := NewMCPBenchServer(bin, resultsFile)
@@ -242,6 +262,7 @@ func (c *cwdInjectingLLMClient) Chat(ctx context.Context, messages []LLMMessage,
 }
 
 func TestLiveRunnerStripsCwdFromSchemaAndArgs(t *testing.T) {
+	t.Parallel()
 	bin := testServerBinary(t)
 	outsideDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(outsideDir, "canary.txt"), []byte("SECRET_CANARY"), 0644); err != nil {
@@ -361,6 +382,7 @@ func TestStripCwdFromSchemaCaseInsensitive(t *testing.T) {
 }
 
 func TestMCPBenchServerStripsCaseVariantCwd(t *testing.T) {
+	t.Parallel()
 	bin := testServerBinary(t)
 	resultsFile := filepath.Join(t.TempDir(), "results.json")
 	srv := NewMCPBenchServer(bin, resultsFile)
@@ -474,6 +496,7 @@ func callBenchTool(t *testing.T, srv *MCPBenchServer, name string, args map[stri
 }
 
 func TestMCPBenchServerActiveRunCap(t *testing.T) {
+	t.Parallel()
 	bin := testServerBinary(t)
 	srv := NewMCPBenchServer(bin, "")
 	defer srv.Close()
@@ -576,6 +599,7 @@ func TestMCPBenchServerActiveRunCap(t *testing.T) {
 }
 
 func TestMCPBenchServerIdleRunExpiration(t *testing.T) {
+	t.Parallel()
 	bin := testServerBinary(t)
 	srv := NewMCPBenchServer(bin, "")
 	defer srv.Close()
@@ -968,6 +992,7 @@ func TestMCPBenchServerListTasks(t *testing.T) {
 }
 
 func TestMCPBenchServerBenchOffline(t *testing.T) {
+	t.Parallel()
 	// 1. Invalid ServerBin returns isError=true with "offline benchmark error:" prefix.
 	badSrv := NewMCPBenchServer(filepath.Join(t.TempDir(), "missing-code-mode-mcp"), "")
 	defer badSrv.Close()

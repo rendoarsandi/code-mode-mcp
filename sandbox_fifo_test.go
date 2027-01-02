@@ -423,6 +423,7 @@ func TestCommitStagedFIFOSwapDoesNotHang(t *testing.T) {
 	targetPath := filepath.Join(wsDir, "target_fifo.txt")
 	mustWriteFile(t, targetPath, "initial\n")
 	pad0Path := filepath.Join(wsDir, "pad_000.txt")
+	pad350Path := filepath.Join(wsDir, "pad_350.txt")
 
 	stopSwap := make(chan struct{})
 	swapDone := make(chan bool, 1)
@@ -437,7 +438,10 @@ func TestCommitStagedFIFOSwapDoesNotHang(t *testing.T) {
 			}
 			if _, err := os.Stat(pad0Path); err == nil {
 				if err := os.Rename(stagedFIFO, targetPath); err == nil {
-					swapDone <- true
+					// Only guarantee commitStaged saw the FIFO before writing index 400
+					// if pad_350.txt (well before index 400) has not materialized yet.
+					_, err350 := os.Stat(pad350Path)
+					swapDone <- os.IsNotExist(err350)
 					return
 				}
 			}

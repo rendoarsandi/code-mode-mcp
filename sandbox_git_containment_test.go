@@ -44,16 +44,12 @@ func TestScanGitContainmentDirEntriesState_SymlinkAndNotDirFailClosed(t *testing
 
 		visited := 0
 		state := gitContainmentWalkState{visitedEntries: &visited, maxEntries: 10}
-		fp := newGitValidationFingerprint(64)
-		err := scanGitContainmentDirEntriesState(context.Background(), link, "git objects path", &state, fp, func(string, fs.FileMode) error {
+		err := scanGitContainmentDirEntriesState(context.Background(), link, "git objects path", &state, func(string, fs.FileMode) error {
 			t.Fatalf("callback must not run for uncontained symlink dir")
 			return nil
 		})
 		if err == nil {
 			t.Fatalf("expected error for symlink dir, got nil")
-		}
-		if !fp.overflow {
-			t.Fatalf("expected fingerprint to be marked uncacheable on symlink dir open")
 		}
 	})
 
@@ -64,16 +60,12 @@ func TestScanGitContainmentDirEntriesState_SymlinkAndNotDirFailClosed(t *testing
 
 		visited := 0
 		state := gitContainmentWalkState{visitedEntries: &visited, maxEntries: 10}
-		fp := newGitValidationFingerprint(64)
-		err := scanGitContainmentDirEntriesState(context.Background(), filePath, "git objects path", &state, fp, func(string, fs.FileMode) error {
+		err := scanGitContainmentDirEntriesState(context.Background(), filePath, "git objects path", &state, func(string, fs.FileMode) error {
 			t.Fatalf("callback must not run for non-directory path")
 			return nil
 		})
 		if err == nil {
 			t.Fatalf("expected error for non-directory path, got nil")
-		}
-		if !fp.overflow {
-			t.Fatalf("expected fingerprint to be marked uncacheable on non-directory open")
 		}
 	})
 }
@@ -88,16 +80,12 @@ func TestScanGitContainmentDirEntriesStateWithOpen_Policy(t *testing.T) {
 
 		visited := 0
 		state := gitContainmentWalkState{visitedEntries: &visited, maxEntries: 10}
-		fp := newGitValidationFingerprint(64)
-		err := scanGitContainmentDirEntriesStateWithOpen(context.Background(), link, "git objects path", &state, fp, safepath.OpenDirNoFollowLstat, func(string, fs.FileMode) error {
+		err := scanGitContainmentDirEntriesStateWithOpen(context.Background(), link, "git objects path", &state, safepath.OpenDirNoFollowLstat, func(string, fs.FileMode) error {
 			t.Fatalf("callback must not run for symlink dir")
 			return nil
 		})
 		if err == nil || !safepath.IsDirSymlinkError(err) {
 			t.Fatalf("expected symlink open error, got %v", err)
-		}
-		if !fp.overflow {
-			t.Fatalf("expected fingerprint to be marked uncacheable on symlink error")
 		}
 	})
 
@@ -108,16 +96,12 @@ func TestScanGitContainmentDirEntriesStateWithOpen_Policy(t *testing.T) {
 
 		visited := 0
 		state := gitContainmentWalkState{visitedEntries: &visited, maxEntries: 10}
-		fp := newGitValidationFingerprint(64)
-		err := scanGitContainmentDirEntriesStateWithOpen(context.Background(), filePath, "git metadata path", &state, fp, safepath.OpenDirNoFollowLstat, func(string, fs.FileMode) error {
+		err := scanGitContainmentDirEntriesStateWithOpen(context.Background(), filePath, "git metadata path", &state, safepath.OpenDirNoFollowLstat, func(string, fs.FileMode) error {
 			t.Fatalf("callback must not run for non-directory")
 			return nil
 		})
 		if err == nil || !safepath.IsNotDirectoryError(err) {
 			t.Fatalf("expected not-dir open error, got %v", err)
-		}
-		if !fp.overflow {
-			t.Fatalf("expected fingerprint to be marked uncacheable on not-dir error")
 		}
 	})
 
@@ -127,19 +111,12 @@ func TestScanGitContainmentDirEntriesStateWithOpen_Policy(t *testing.T) {
 
 		visited := 0
 		state := gitContainmentWalkState{visitedEntries: &visited, maxEntries: 10}
-		fp := newGitValidationFingerprint(64)
-		err := scanGitContainmentDirEntriesStateWithOpen(context.Background(), missing, "git metadata path", &state, fp, safepath.OpenDirNoFollowLstat, func(string, fs.FileMode) error {
+		err := scanGitContainmentDirEntriesStateWithOpen(context.Background(), missing, "git metadata path", &state, safepath.OpenDirNoFollowLstat, func(string, fs.FileMode) error {
 			t.Fatalf("callback must not run for absent dir")
 			return nil
 		})
 		if err != nil {
 			t.Fatalf("expected nil error for absent dir, got %v", err)
-		}
-		if fp.overflow {
-			t.Fatalf("expected absent dir not to mark fingerprint uncacheable")
-		}
-		if !fp.hasSeen(missing) {
-			t.Fatalf("expected absent dir to be recorded in fingerprint")
 		}
 	})
 
@@ -151,9 +128,8 @@ func TestScanGitContainmentDirEntriesStateWithOpen_Policy(t *testing.T) {
 
 		visited := 0
 		state := gitContainmentWalkState{visitedEntries: &visited, maxEntries: 10}
-		fp := newGitValidationFingerprint(64)
 		var seen []string
-		err := scanGitContainmentDirEntriesStateWithOpen(context.Background(), dir, "git metadata path", &state, fp, safepath.OpenDirNoFollowLstat, func(name string, knownType fs.FileMode) error {
+		err := scanGitContainmentDirEntriesStateWithOpen(context.Background(), dir, "git metadata path", &state, safepath.OpenDirNoFollowLstat, func(name string, knownType fs.FileMode) error {
 			seen = append(seen, name)
 			return nil
 		})
@@ -166,9 +142,6 @@ func TestScanGitContainmentDirEntriesStateWithOpen_Policy(t *testing.T) {
 		if len(seen) != 1 || seen[0] != "heads" {
 			t.Fatalf("expected callback to see [heads], got %v", seen)
 		}
-		if fp.overflow || !fp.hasSeen(dir) {
-			t.Fatalf("expected real dir to be recorded cleanly in fingerprint (overflow=%v seen=%v)", fp.overflow, fp.hasSeen(dir))
-		}
 	})
 
 	t.Run("injected_open_errors_mark_uncacheable", func(t *testing.T) {
@@ -180,9 +153,8 @@ func TestScanGitContainmentDirEntriesStateWithOpen_Policy(t *testing.T) {
 			{name: "not_dir", sentinel: safepath.ErrNotDirectory},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				fp := newGitValidationFingerprint(64)
 				openErr := fmt.Errorf("open dir /fake/dir: %w", tc.sentinel)
-				err := scanGitContainmentDirEntriesStateWithOpen(context.Background(), "/fake/dir", "git metadata path", nil, fp, func(string) (*os.File, error) {
+				err := scanGitContainmentDirEntriesStateWithOpen(context.Background(), "/fake/dir", "git metadata path", nil, func(string) (*os.File, error) {
 					return nil, openErr
 				}, func(string, fs.FileMode) error {
 					t.Fatalf("callback must not run on open error")
@@ -190,9 +162,6 @@ func TestScanGitContainmentDirEntriesStateWithOpen_Policy(t *testing.T) {
 				})
 				if !errors.Is(err, openErr) {
 					t.Fatalf("expected wrapped openErr, got %v", err)
-				}
-				if !fp.overflow {
-					t.Fatalf("expected fingerprint to be marked uncacheable for %s error", tc.name)
 				}
 			})
 		}
@@ -207,7 +176,7 @@ func TestValidateGitObjectsDirEntriesWithLimitAndOpen_SymlinkAndNotDirPolicy(t *
 		mustWriteFile(t, objectsFile, "not a dir\n")
 
 		visited := 0
-		err := validateGitObjectsDirEntriesWithLimitAndOpen(context.Background(), objectsFile, ws, &visited, 100, map[string]bool{}, nil, safepath.OpenDirNoFollowLstat)
+		err := validateGitObjectsDirEntriesWithLimitAndOpen(context.Background(), objectsFile, ws, &visited, 100, map[string]bool{}, safepath.OpenDirNoFollowLstat)
 		if err == nil || !strings.Contains(err.Error(), "is not a directory") {
 			t.Fatalf("expected 'is not a directory' error, got %v", err)
 		}
@@ -222,7 +191,7 @@ func TestValidateGitObjectsDirEntriesWithLimitAndOpen_SymlinkAndNotDirPolicy(t *
 		mustSymlinkOrSkipWindows(t, outside, objectsLink)
 
 		visited := 0
-		err := validateGitObjectsDirEntriesWithLimitAndOpen(context.Background(), objectsLink, ws, &visited, 100, map[string]bool{}, nil, safepath.OpenDirNoFollowLstat)
+		err := validateGitObjectsDirEntriesWithLimitAndOpen(context.Background(), objectsLink, ws, &visited, 100, map[string]bool{}, safepath.OpenDirNoFollowLstat)
 		if err == nil || !strings.Contains(err.Error(), "escapes workspace root") {
 			t.Fatalf("expected 'escapes workspace root' error, got %v", err)
 		}
@@ -239,16 +208,12 @@ func TestValidateGitObjectsDirEntriesWithLimitAndOpen_SymlinkAndNotDirPolicy(t *
 		mustSymlinkOrSkipWindows(t, realObjects, objectsLink)
 
 		visited := 0
-		fp := newGitValidationFingerprint(64)
-		err := validateGitObjectsDirEntriesWithLimitAndOpen(context.Background(), objectsLink, ws, &visited, 100, map[string]bool{}, fp, safepath.OpenDirNoFollowLstat)
+		err := validateGitObjectsDirEntriesWithLimitAndOpen(context.Background(), objectsLink, ws, &visited, 100, map[string]bool{}, safepath.OpenDirNoFollowLstat)
 		if err != nil {
 			t.Fatalf("expected in-workspace symlinked objects dir to succeed, got %v", err)
 		}
 		if visited < 2 {
 			t.Fatalf("expected fanout dir and object to be counted (visited>=2), got %d", visited)
-		}
-		if !fp.hasSeen(objectsLink) || !fp.hasSeen(realObjects) {
-			t.Fatalf("expected fingerprint to record both symlink and resolved objects dir")
 		}
 	})
 
@@ -262,7 +227,7 @@ func TestValidateGitObjectsDirEntriesWithLimitAndOpen_SymlinkAndNotDirPolicy(t *
 		mustSymlinkOrSkipWindows(t, targetFile, objectsLink)
 
 		visited := 0
-		err := validateGitObjectsDirEntriesWithLimitAndOpen(context.Background(), objectsLink, ws, &visited, 100, map[string]bool{}, nil, safepath.OpenDirNoFollowLstat)
+		err := validateGitObjectsDirEntriesWithLimitAndOpen(context.Background(), objectsLink, ws, &visited, 100, map[string]bool{}, safepath.OpenDirNoFollowLstat)
 		if err == nil || !strings.Contains(err.Error(), "is not a directory") {
 			t.Fatalf("expected 'is not a directory' error for symlink to file, got %v", err)
 		}
@@ -278,7 +243,7 @@ func TestValidateGitObjectsDirEntriesWithLimitAndOpen_SymlinkAndNotDirPolicy(t *
 		mustSymlinkOrSkipWindows(t, realObjects, objectsLink)
 
 		calls := 0
-		err := validateGitObjectsDirEntriesWithLimitAndOpen(context.Background(), objectsLink, ws, nil, 100, map[string]bool{}, nil, func(p string) (*os.File, error) {
+		err := validateGitObjectsDirEntriesWithLimitAndOpen(context.Background(), objectsLink, ws, nil, 100, map[string]bool{}, func(p string) (*os.File, error) {
 			calls++
 			return nil, fmt.Errorf("open dir %s: %w", p, safepath.ErrDirSymlink)
 		})
@@ -300,7 +265,7 @@ func TestValidateGitObjectsContainment_RejectsNonDirectoryBeforeAlternates(t *te
 
 	remaining := int64(maxGitConfigTotalBytes)
 	visited := 0
-	err := validateGitObjectsContainment(context.Background(), gitDir, ws, &remaining, map[string]bool{}, &visited, map[string]bool{}, nil)
+	err := validateGitObjectsContainment(context.Background(), gitDir, ws, &remaining, map[string]bool{}, &visited, map[string]bool{})
 	if err == nil || !strings.Contains(err.Error(), "is not a directory") {
 		t.Fatalf("expected 'is not a directory' error, got %v", err)
 	}

@@ -1935,8 +1935,8 @@ const g = fs.grep("Foo", "*.go");
 	if directRes.Error != "" {
 		t.Fatalf("returning fs.grep directly failed: %s", directRes.Error)
 	}
-	if directSlice, ok := directRes.Result.([]grepHit); !ok || len(directSlice) != 2 {
-		t.Fatalf("expected direct fs.grep return to export 2-item []grepHit slice, got %#v", directRes.Result)
+	if directSlice, ok := directRes.Result.([]any); !ok || len(directSlice) != 2 {
+		t.Fatalf("expected direct fs.grep return to export 2-item slice, got %#v", directRes.Result)
 	}
 }
 
@@ -5461,8 +5461,8 @@ func TestExecFormatShellParallelAndJobsEndToEnd(t *testing.T) {
 	if spawnRes.Error != "" {
 		t.Fatalf("sh.jobs() script failed: %s", spawnRes.Error)
 	}
-	if _, ok := spawnRes.Result.([]JobSummary); !ok {
-		t.Fatalf("expected unmutated sh.jobs() to unwrap to []JobSummary, got %T", spawnRes.Result)
+	if jobsSlice, ok := spawnRes.Result.([]any); !ok || len(jobsSlice) < 2 {
+		t.Fatalf("expected sh.jobs() to return >=2 job entries, got %T (%#v)", spawnRes.Result, spawnRes.Result)
 	}
 	plainJobs := renderInlineResult(spawnRes.Result)
 	jsonJobs := marshalCompactNoEscape(spawnRes.Result)

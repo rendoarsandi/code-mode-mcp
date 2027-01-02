@@ -94,18 +94,14 @@ func TestNonLinuxGitContainmentUnix_RejectsFIFOAndSymlinkWithoutBlocking(t *test
 	t.Run("scan_fifo_fails_closed_without_blocking", func(t *testing.T) {
 		visited := 0
 		state := gitContainmentWalkState{visitedEntries: &visited, maxEntries: 10}
-		fp := newGitValidationFingerprint(64)
 		start := time.Now()
-		err := scanGitContainmentDirEntriesStateWithOpen(context.Background(), fifoPath, "git objects path", &state, fp, safepath.OpenDirNoFollow, func(string, fs.FileMode) error {
+		err := scanGitContainmentDirEntriesStateWithOpen(context.Background(), fifoPath, "git objects path", &state, safepath.OpenDirNoFollow, func(string, fs.FileMode) error {
 			t.Fatalf("callback must not run on FIFO")
 			return nil
 		})
 		elapsed := time.Since(start)
 		if err == nil || !safepath.IsNotDirectoryError(err) {
 			t.Fatalf("expected not-dir error on FIFO, got %v", err)
-		}
-		if !fp.overflow {
-			t.Fatalf("expected fingerprint to be marked uncacheable on FIFO")
 		}
 		if elapsed > 500*time.Millisecond {
 			t.Fatalf("scan on FIFO blocked for %v", elapsed)
@@ -115,23 +111,19 @@ func TestNonLinuxGitContainmentUnix_RejectsFIFOAndSymlinkWithoutBlocking(t *test
 	t.Run("scan_symlink_fails_closed_and_marks_uncacheable", func(t *testing.T) {
 		visited := 0
 		state := gitContainmentWalkState{visitedEntries: &visited, maxEntries: 10}
-		fp := newGitValidationFingerprint(64)
-		err := scanGitContainmentDirEntriesStateWithOpen(context.Background(), outsideLink, "git objects path", &state, fp, safepath.OpenDirNoFollow, func(string, fs.FileMode) error {
+		err := scanGitContainmentDirEntriesStateWithOpen(context.Background(), outsideLink, "git objects path", &state, safepath.OpenDirNoFollow, func(string, fs.FileMode) error {
 			t.Fatalf("callback must not run on symlink")
 			return nil
 		})
 		if err == nil || !safepath.IsDirSymlinkError(err) {
 			t.Fatalf("expected symlink error, got %v", err)
 		}
-		if !fp.overflow {
-			t.Fatalf("expected fingerprint to be marked uncacheable on symlink")
-		}
 	})
 
 	t.Run("validate_objects_dir_entries_fifo_non_blocking", func(t *testing.T) {
 		visited := 0
 		start := time.Now()
-		err := validateGitObjectsDirEntriesWithLimitAndOpen(context.Background(), fifoPath, ws, &visited, 100, map[string]bool{}, nil, safepath.OpenDirNoFollow)
+		err := validateGitObjectsDirEntriesWithLimitAndOpen(context.Background(), fifoPath, ws, &visited, 100, map[string]bool{}, safepath.OpenDirNoFollow)
 		elapsed := time.Since(start)
 		if err == nil || !strings.Contains(err.Error(), "is not a directory") {
 			t.Fatalf("expected 'is not a directory' error on FIFO, got %v", err)
@@ -146,7 +138,7 @@ func TestNonLinuxGitContainmentUnix_RejectsFIFOAndSymlinkWithoutBlocking(t *test
 		mustSymlink(t, fifoPath, fifoLink)
 		visited := 0
 		start := time.Now()
-		err := validateGitObjectsDirEntriesWithLimitAndOpen(context.Background(), fifoLink, ws, &visited, 100, map[string]bool{}, nil, safepath.OpenDirNoFollow)
+		err := validateGitObjectsDirEntriesWithLimitAndOpen(context.Background(), fifoLink, ws, &visited, 100, map[string]bool{}, safepath.OpenDirNoFollow)
 		elapsed := time.Since(start)
 		if err == nil || !strings.Contains(err.Error(), "is not a directory") {
 			t.Fatalf("expected 'is not a directory' error on symlink-to-FIFO, got %v", err)
@@ -167,7 +159,7 @@ func TestNonLinuxGitContainmentUnix_RejectsFIFOAndSymlinkWithoutBlocking(t *test
 		remaining := int64(maxGitConfigTotalBytes)
 		visited := 0
 		start := time.Now()
-		err := validateGitObjectsContainment(context.Background(), gitDir, ws, &remaining, map[string]bool{}, &visited, map[string]bool{}, nil)
+		err := validateGitObjectsContainment(context.Background(), gitDir, ws, &remaining, map[string]bool{}, &visited, map[string]bool{})
 		elapsed := time.Since(start)
 		if err == nil || !strings.Contains(err.Error(), "is not a directory") {
 			t.Fatalf("expected 'is not a directory' error for FIFO .git/objects, got %v", err)
@@ -186,7 +178,7 @@ func TestNonLinuxGitContainmentUnix_RejectsFIFOAndSymlinkWithoutBlocking(t *test
 		remaining := int64(maxGitConfigTotalBytes)
 		visited := 0
 		start := time.Now()
-		err := validateGitObjectsContainment(context.Background(), gitDir, ws, &remaining, map[string]bool{}, &visited, map[string]bool{}, nil)
+		err := validateGitObjectsContainment(context.Background(), gitDir, ws, &remaining, map[string]bool{}, &visited, map[string]bool{})
 		elapsed := time.Since(start)
 		if err == nil || !strings.Contains(err.Error(), "is not a directory") {
 			t.Fatalf("expected 'is not a directory' error for symlink-to-FIFO .git/objects, got %v", err)

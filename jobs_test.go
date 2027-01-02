@@ -306,28 +306,22 @@ func TestJobManagerListWaitKillAndFormatExecResult(t *testing.T) {
 func TestRetainedJobsAllocationRegression(t *testing.T) {
 	m := makeFinishedJobManagerWith4MiBJobs(maxRetainedJobs)
 
-	runSumRes := testing.Benchmark(func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			if got := m.RunningSummaries("", ""); got != nil {
-				b.Fatalf("expected nil, got %d summaries", len(got))
-			}
+	_, runSumBytes := measureOpAllocs(10, func() {
+		if got := m.RunningSummaries("", ""); got != nil {
+			t.Fatalf("expected nil, got %d summaries", len(got))
 		}
 	})
-	if allocBytes := runSumRes.AllocedBytesPerOp(); allocBytes > 1024 {
+	if allocBytes := runSumBytes; allocBytes > 1024 {
 		t.Fatalf("RunningSummaries allocated %d B/op with 32 finished 4 MiB jobs (limit 1024 B/op)", allocBytes)
 	}
 
-	listRes := testing.Benchmark(func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			got := m.List("", "")
-			if len(got) != maxRetainedJobs {
-				b.Fatalf("expected %d summaries, got %d", maxRetainedJobs, len(got))
-			}
+	_, listBytes := measureOpAllocs(10, func() {
+		got := m.List("", "")
+		if len(got) != maxRetainedJobs {
+			t.Fatalf("expected %d summaries, got %d", maxRetainedJobs, len(got))
 		}
 	})
-	if allocBytes := listRes.AllocedBytesPerOp(); allocBytes > 256*1024 {
+	if allocBytes := listBytes; allocBytes > 256*1024 {
 		t.Fatalf("List allocated %d B/op with 32 finished 4 MiB jobs (limit 256 KiB/op)", allocBytes)
 	}
 }

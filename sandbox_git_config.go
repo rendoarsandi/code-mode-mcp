@@ -237,50 +237,30 @@ func joinGitConfigContinuationLines(content string) []string {
 const maxGitConfigIncludeDepth = 16
 
 func collectDangerousGitConfigOverrides(ctx context.Context, startDir, boundaryRoot string) ([]gitConfigOverride, error) {
-	overrides, _, err := collectDangerousGitConfigOverridesWithFingerprint(ctx, startDir, boundaryRoot, 0)
-	return overrides, err
-}
-
-func collectDangerousGitConfigOverridesWithFingerprint(ctx context.Context, startDir, boundaryRoot string, maxFingerprintPaths int) ([]gitConfigOverride, *gitValidationFingerprint, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 	}
 	canonicalBoundary, err := canonicalizeGitBoundary(boundaryRoot)
 	if err != nil {
-		return nil, nil, err
-	}
-	var fp *gitValidationFingerprint
-	if maxFingerprintPaths > 0 {
-		fp = newGitValidationFingerprint(maxFingerprintPaths)
+		return nil, err
 	}
 	remainingTotal := int64(maxGitConfigTotalBytes)
-	dirs, err := resolveContainedGitDirsWithFingerprint(ctx, startDir, canonicalBoundary, &remainingTotal, fp)
+	dirs, err := resolveContainedGitDirs(ctx, startDir, canonicalBoundary, &remainingTotal)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if len(dirs) == 0 {
-		if fp != nil {
-			fp.finalize()
-		}
-		return nil, fp, nil
+		return nil, nil
 	}
-	overrides, err := scanDangerousGitConfigSourcesWithFingerprint(ctx, gitDirsConfigSourcesWithFingerprint(dirs, fp), canonicalBoundary, &remainingTotal, fp)
-	if err != nil {
-		return nil, nil, err
-	}
-	if fp != nil {
-		fp.finalize()
-	}
-	return overrides, fp, nil
+	return scanDangerousGitConfigSources(ctx, gitDirsConfigSources(dirs), canonicalBoundary, &remainingTotal)
 }
 
 type gitConfigScanner struct {
 	ctx               context.Context
 	canonicalBoundary string
 	remainingTotal    *int64
-	fp                *gitValidationFingerprint
 	visited           map[string]bool
 	seenOverride      map[string]bool
 	overrides         []gitConfigOverride
@@ -313,7 +293,7 @@ func (sc *gitConfigScanner) handleKeyValue(section, subsection, key, val, absCfg
 	switch section {
 	case "core":
 		if subsection == "" && key == "worktree" {
-			return validateGitCoreWorktree(val, cfgGitDir, sc.canonicalBoundary, sc.fp)
+			return validateGitCoreWorktree(val, cfgGitDir, sc.canonicalBoundary)
 		}
 	case "filter":
 		if subsection != "" && (key == "clean" || key == "smudge" || key == "process") {
@@ -381,7 +361,7 @@ func (sc *gitConfigScanner) scanFile(cfgPath, cfgGitDir string, depth int) error
 	}
 	sc.visited[visitKey] = true
 
-	data, err := readBoundedGitConfigFileWithFingerprint(sc.ctx, absCfg, sc.canonicalBoundary, maxGitConfigFileBytes, sc.remainingTotal, sc.fp)
+	data, err := readBoundedGitConfigFile(sc.ctx, absCfg, sc.canonicalBoundary, maxGitConfigFileBytes, sc.remainingTotal)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -427,7 +407,7 @@ func (sc *gitConfigScanner) scanFile(cfgPath, cfgGitDir string, depth int) error
 	return nil
 }
 
-func scanDangerousGitConfigSourcesWithFingerprint(ctx context.Context, cfgSources []gitConfigSource, canonicalBoundary string, remainingTotal *int64, fp *gitValidationFingerprint) ([]gitConfigOverride, error) {
+func scanDangerousGitConfigSources(ctx context.Context, cfgSources []gitConfigSource, canonicalBoundary string, remainingTotal *int64) ([]gitConfigOverride, error) {
 	if len(cfgSources) == 0 {
 		return nil, nil
 	}
@@ -436,7 +416,6 @@ func scanDangerousGitConfigSourcesWithFingerprint(ctx context.Context, cfgSource
 		ctx:               ctx,
 		canonicalBoundary: canonicalBoundary,
 		remainingTotal:    remainingTotal,
-		fp:                fp,
 		visited:           make(map[string]bool),
 		seenOverride:      make(map[string]bool),
 	}

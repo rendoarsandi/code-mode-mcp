@@ -4,8 +4,31 @@ package main
 
 import (
 	"bytes"
+	"runtime"
 	"syscall"
+	"unsafe"
 )
+
+const gitFingerprintAtSymlinkNofollow = 0x100
+
+func fstatatNoFollowNul(dirfd int, pathNul []byte, st *syscall.Stat_t) syscall.Errno {
+	for {
+		_, _, errno := syscall.Syscall6(
+			sysGitFingerprintFstatat,
+			uintptr(dirfd),
+			uintptr(unsafe.Pointer(&pathNul[0])),
+			uintptr(unsafe.Pointer(st)),
+			uintptr(gitFingerprintAtSymlinkNofollow),
+			0,
+			0,
+		)
+		runtime.KeepAlive(pathNul)
+		if errno == syscall.EINTR {
+			continue
+		}
+		return errno
+	}
+}
 
 func lstatWalkEntryKind(dirFD int, _ string, nameBytes []byte) (walkEntryKind, bool) {
 	if dirFD < 0 || len(nameBytes) == 0 || bytes.IndexByte(nameBytes, 0) >= 0 {

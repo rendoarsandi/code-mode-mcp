@@ -2,7 +2,6 @@ package main
 
 import (
 	"path/filepath"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,7 +22,6 @@ const (
 	maxGlobalWorkspaceCommonDirCacheEntries = 32
 	defaultWorkspaceCommonDirCacheTTL       = 5 * time.Second
 
-	maxGlobalGitValidationCacheEntries = 32
 )
 
 type cachedCommonDirRead struct {
@@ -127,162 +125,3 @@ func (c *globalWorkspaceCommonDirCache) reset() {
 
 var globalWorkspaceCommonDirs = newGlobalWorkspaceCommonDirCache(maxGlobalWorkspaceCommonDirCacheEntries, defaultWorkspaceCommonDirCacheTTL)
 
-type gitValidationCacheKey struct {
-	root         string
-	boundaryRoot string
-}
-
-func cloneGitConfigOverrides(src []gitConfigOverride) []gitConfigOverride {
-	if len(src) == 0 {
-		return nil
-	}
-	return slices.Clone(src)
-}
-
-type globalGitValidationCacheEntry struct {
-	overrides   []gitConfigOverride
-	fingerprint *gitValidationFingerprint
-}
-
-type globalGitValidationCache struct {
-	mu          sync.Mutex
-	guardWindow time.Duration
-	maxPaths    int
-	now         func() time.Time
-	lru         sliceLRUCache[gitValidationCacheKey, globalGitValidationCacheEntry]
-	size        atomic.Int32
-	hits        int64
-	misses      int64
-	puts        int64
-}
-
-func newGlobalGitValidationCache(capacity int, guardWindow time.Duration) *globalGitValidationCache {
-	if capacity <= 0 {
-		capacity = maxGlobalGitValidationCacheEntries
-	}
-	return &globalGitValidationCache{
-		guardWindow: guardWindow,
-		maxPaths:    maxGlobalGitValidationFingerprintPaths,
-		now:         time.Now,
-		lru:         newSliceLRUCache[gitValidationCacheKey, globalGitValidationCacheEntry](capacity),
-	}
-}
-
-func (c *globalGitValidationCache) isEmpty() bool {
-	return c.size.Load() == 0
-}
-
-func (c *globalGitValidationCache) maxFingerprintPaths() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.maxPaths <= 0 {
-		return maxGlobalGitValidationFingerprintPaths
-	}
-	return c.maxPaths
-}
-
-func (c *globalGitValidationCache) getVerifiedWithFingerprint(key gitValidationCacheKey) ([]gitConfigOverride, *gitValidationFingerprint, bool) {
-	c.mu.Lock()
-	entry, ok := c.lru.getLocked(key)
-	if !ok {
-		c.misses++
-		c.mu.Unlock()
-		return nil, nil, false
-	}
-	now := currentClockTime(c.now)
-	guardWindow := c.guardWindow
-	c.mu.Unlock()
-
-	if !entry.fingerprint.verify(now, guardWindow) {
-		c.mu.Lock()
-		if cur, exists := c.lru.getLocked(key); exists && cur.fingerprint == entry.fingerprint {
-			c.lru.deleteLocked(key)
-			c.size.Store(int32(c.lru.lenLocked()))
-		}
-		c.misses++
-		c.mu.Unlock()
-		return nil, nil, false
-	}
-
-	c.mu.Lock()
-	if cur, exists := c.lru.getLocked(key); exists && cur.fingerprint == entry.fingerprint {
-		c.lru.moveToBackLocked(key)
-	}
-	c.hits++
-	c.mu.Unlock()
-	return cloneGitConfigOverrides(entry.overrides), entry.fingerprint, true
-}
-
-func (c *globalGitValidationCache) put(key gitValidationCacheKey, overrides []gitConfigOverride, fp *gitValidationFingerprint) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	now := currentClockTime(c.now)
-	if !fp.cacheable(now, c.guardWindow) {
-		return false
-	}
-	entry := globalGitValidationCacheEntry{
-		overrides:   cloneGitConfigOverrides(overrides),
-		fingerprint: fp,
-	}
-	c.lru.putLocked(key, entry)
-	c.size.Store(int32(c.lru.lenLocked()))
-	c.puts++
-	return true
-}
-
-func (c *globalGitValidationCache) invalidateRoots(roots []string) {
-	if len(roots) == 0 || c.isEmpty() {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.lru.lenLocked() == 0 {
-		return
-	}
-	c.lru.deleteFuncLocked(func(k gitValidationCacheKey) bool {
-		for _, r := range roots {
-			if pathsOverlap(r, k.root) || pathsOverlap(r, k.boundaryRoot) {
-				return true
-			}
-		}
-		return false
-	})
-	c.size.Store(int32(c.lru.lenLocked()))
-}
-
-func (c *globalGitValidationCache) invalidatePath(path string) bool {
-	if path == "" || c.isEmpty() {
-		return false
-	}
-	cleanPath := filepath.Clean(path)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	before := c.lru.lenLocked()
-	if before == 0 {
-		return false
-	}
-	c.lru.deleteEntryFuncLocked(func(_ gitValidationCacheKey, entry globalGitValidationCacheEntry) bool {
-		return entry.fingerprint == nil || entry.fingerprint.overflow || entry.fingerprint.tracksPath(cleanPath)
-	})
-	after := c.lru.lenLocked()
-	c.size.Store(int32(after))
-	return after != before
-}
-
-func (c *globalGitValidationCache) stats() (hits, misses, puts int64, size int) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.hits, c.misses, c.puts, c.lru.lenLocked()
-}
-
-func (c *globalGitValidationCache) reset() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.lru.resetLocked()
-	c.size.Store(0)
-	c.hits = 0
-	c.misses = 0
-	c.puts = 0
-}
-
-var globalGitValidation = newGlobalGitValidationCache(maxGlobalGitValidationCacheEntries, gitValidationTimestampGuardWindow)

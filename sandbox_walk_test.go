@@ -1489,40 +1489,33 @@ func TestWalkFiles_NoWorkspaceRootBackingRetention(t *testing.T) {
 	// If walkFiles allocated full absolute paths per regular file (as joinAbsChild +
 	// childRelFromAbs would), a ~270-byte deeper root across 500 files would add
 	// ~135 KB/op. With independent relBuf copies, only the 5 subdirectory tasks grow (~1.5 KB).
-	shortRes := testing.Benchmark(func(b *testing.B) {
-		for range b.N {
-			files, _, err := shortSB.walkFiles("**/*.go", 1000, nil)
-			if err != nil || len(files) != 500 {
-				b.Fatalf("len=%d err=%v", len(files), err)
-			}
+	_, shortB := measureOpAllocs(5, func() {
+		files, _, err := shortSB.walkFiles("**/*.go", 1000, nil)
+		if err != nil || len(files) != 500 {
+			t.Fatalf("len=%d err=%v", len(files), err)
 		}
 	})
-	longRes := testing.Benchmark(func(b *testing.B) {
-		for range b.N {
-			files, _, err := longSB.walkFiles("**/*.go", 1000, nil)
-			if err != nil || len(files) != 500 {
-				b.Fatalf("len=%d err=%v", len(files), err)
-			}
+	_, longB := measureOpAllocs(5, func() {
+		files, _, err := longSB.walkFiles("**/*.go", 1000, nil)
+		if err != nil || len(files) != 500 {
+			t.Fatalf("len=%d err=%v", len(files), err)
 		}
 	})
-	entriesRes := testing.Benchmark(func(b *testing.B) {
-		for range b.N {
-			entries, _, err := longSB.walkEntries("**/*.go", 1000, nil)
-			if err != nil || len(entries) != 500 {
-				b.Fatalf("len=%d err=%v", len(entries), err)
-			}
+	_, entriesB := measureOpAllocs(5, func() {
+		entries, _, err := longSB.walkEntries("**/*.go", 1000, nil)
+		if err != nil || len(entries) != 500 {
+			t.Fatalf("len=%d err=%v", len(entries), err)
 		}
 	})
 
-	bytesDelta := longRes.AllocedBytesPerOp() - shortRes.AllocedBytesPerOp()
+	bytesDelta := longB - shortB
 	expectedIfRootPinned := int64(500 * prefixDelta)
 	if bytesDelta > expectedIfRootPinned/4 {
 		t.Fatalf("walkFiles bytes/op grew by %d bytes for +%d-byte root across 500 files (short=%d, long=%d); relative paths appear to retain workspace root prefix",
-			bytesDelta, prefixDelta, shortRes.AllocedBytesPerOp(), longRes.AllocedBytesPerOp())
+			bytesDelta, prefixDelta, shortB, longB)
 	}
-	if longRes.AllocedBytesPerOp() >= entriesRes.AllocedBytesPerOp() {
-		t.Fatalf("expected walkFiles (%d B/op) to allocate fewer bytes than walkEntries (%d B/op)",
-			longRes.AllocedBytesPerOp(), entriesRes.AllocedBytesPerOp())
+	if longB >= entriesB {
+		t.Fatalf("expected walkFiles (%d B/op) to allocate fewer bytes than walkEntries (%d B/op)", longB, entriesB)
 	}
 }
 

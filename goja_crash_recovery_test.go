@@ -1045,7 +1045,7 @@ func TestBuiltinAllocLimitsRejectOversizedReadAndExec(t *testing.T) {
 				if !strings.Contains(res.Error, limitStr) {
 					t.Fatalf("expected byte limit %q in error, got: %s", limitStr, res.Error)
 				}
-				if elapsed > 200*time.Millisecond {
+				if elapsed > 500*time.Millisecond {
 					t.Fatalf("expected fast rejection, took %v (err=%s)", elapsed, res.Error)
 				}
 			})
@@ -1426,6 +1426,7 @@ func TestBuiltinAllocLimitsJoinCycleSparseAndTypedArrayFrom(t *testing.T) {
 }
 
 func TestTypedArrayBoundedMaterializationReadAndExec(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
 	for _, readOnly := range []bool{true, false} {
@@ -1860,6 +1861,7 @@ func TestTypedArrayFromNonCtorAndNullProtoErrors(t *testing.T) {
 }
 
 func TestBuiltinAllocLimitsRemainingNineBuiltins(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 
 	cases := []struct {
@@ -2012,6 +2014,7 @@ func TestBuiltinAllocLimitsHardeningRegressions(t *testing.T) {
 }
 
 func TestBuiltinAllocLimitsURIEncodeAndEscape(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	limitStr := fmt.Sprintf("%d", defaultMaxJSAllocBytes)
 

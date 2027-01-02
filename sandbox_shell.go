@@ -244,7 +244,6 @@ func (s *sandbox) runShellCommand(cmdStr, stdinStr string, timeoutMs int) (code 
 	cmdCtx, cancel := withOptionalTimeout(s.ctx, timeoutMs)
 	defer cancel()
 	code, stdout, stderr, timedOut = runShellCmdRaw(cmdCtx, s.root, cmdStr, stdinStr)
-	s.invalidateGlobalGitValidationCache()
 	return code, stdout, stderr, timedOut, nil
 }
 
@@ -262,8 +261,7 @@ func (s *sandbox) execShellWithDetach(cmdStr, stdinStr string, detachAfterMs, ti
 		if detached {
 			s.disableCommittedData()
 		} else {
-			s.invalidateGlobalGitValidationCache()
-		}
+				}
 		return detached, job, code, stdout, stderr, timedOut, err
 	}
 	code, stdout, stderr, timedOut, err = s.runShellCommand(cmdStr, stdinStr, timeoutMs)

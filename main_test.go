@@ -1041,13 +1041,13 @@ export const helper = () => 42;
 		t.Fatalf("Go AST / JS const symbols failed: %s", resAST.Error)
 	}
 	jAST := marshalCompactNoEscape(resAST.Result)
-	if !strings.Contains(jAST, `"receiver":"*Client"`) || !strings.Contains(jAST, `"receiver":"*Server"`) || !strings.Contains(jAST, `"name":"DefaultTimeout","kind":"const","line":6`) || !strings.Contains(jAST, `"name":"Alias","kind":"type","line":4`) {
+	if !strings.Contains(jAST, `"receiver":"*Client"`) || !strings.Contains(jAST, `"receiver":"*Server"`) || !strings.Contains(jAST, `"kind":"const","line":6,"name":"DefaultTimeout"`) || !strings.Contains(jAST, `"kind":"type","line":4,"name":"Alias"`) {
 		t.Fatalf("expected Go AST receivers/const/type alias, got: %s", jAST)
 	}
 	if !strings.Contains(jAST, `return \"server\"`) || !strings.Contains(jAST, `return \"client\"`) {
 		t.Fatalf("expected receiver-qualified readFn to distinguish Client.Start vs (*Server).Start, got: %s", jAST)
 	}
-	if !strings.Contains(jAST, `"name":"SHRINE_POWERUPS","kind":"const","line":1`) || !strings.Contains(jAST, `"name":"helper","kind":"function","line":4`) {
+	if !strings.Contains(jAST, `"kind":"const","line":1,"name":"SHRINE_POWERUPS"`) || !strings.Contains(jAST, `"kind":"function","line":4,"name":"helper"`) {
 		t.Fatalf("expected JS exported const and arrow fn symbols, got: %s", jAST)
 	}
 

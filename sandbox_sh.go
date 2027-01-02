@@ -305,7 +305,6 @@ func execParallelShellCommands(vm *goja.Runtime, sb *sandbox, call goja.Function
 	cmdCtx, cancel := withOptionalTimeout(sb.ctx, timeoutMs)
 	defer cancel()
 	rawResults := runParallelCommands(cmdCtx, sb.root, cmds, stdin)
-	sb.invalidateGlobalGitValidationCache()
 	return cmds, rawResults, true
 }
 

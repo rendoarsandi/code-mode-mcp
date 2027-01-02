@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
-	"unsafe"
 
 	"github.com/dop251/goja"
 )
@@ -790,296 +789,6 @@ func applyRegexOptFlags(vm *goja.Runtime, rawPattern string, re *regexp.Regexp, 
 	return prefixed, compiled
 }
 
-const maxDynamicArrayLen = int(defaultMaxJSAllocBytes / 16)
-
-// dynamicArrayUnwrapper is implemented by typedDynamicArray[T] so
-// normalizeExportedResultSeen can unwrap unmutated arrays directly to their
-// underlying Go slices in O(1), or recursively normalize mutated arrays.
-type dynamicArrayUnwrapper interface {
-	unwrapExported(depth int, seen map[exportVisitKey]struct{}) any
-	exportVisitPtr() uintptr
-	isDirty() bool
-}
-
-func isDirtyDynamicValue(v goja.Value) bool {
-	if v == nil {
-		return false
-	}
-	switch x := v.Export().(type) {
-	case dynamicObjectUnwrapper:
-		return x.isDirty()
-	case dynamicArrayUnwrapper:
-		return x.isDirty()
-	}
-	return false
-}
-
-const lazyViewChunkSize = 64
-
-type lazyViewSlabMaker[T any] interface {
-	makeVal(vm *goja.Runtime, idx int, total int, item T, intern *jsStringInterner) goja.Value
-}
-
-// lazyViewSlab allocates lazy DynamicObject view structs in contiguous
-// chunks of up to 64 elements on demand so iterating large result arrays avoids
-// per-element Go view heap allocations while keeping array creation O(1) and
-// avoiding over-allocation for small arrays or partial tail chunks.
-type lazyViewSlab[T any, V any, PV interface {
-	*V
-	goja.DynamicObject
-}] struct {
-	chunks   [][]V
-	initView func(dst *V, vm *goja.Runtime, item T, intern *jsStringInterner) bool
-}
-
-func (s *lazyViewSlab[T, V, PV]) makeVal(vm *goja.Runtime, idx int, total int, item T, intern *jsStringInterner) goja.Value {
-	chunkIdx := idx / lazyViewChunkSize
-	if s.chunks == nil {
-		s.chunks = make([][]V, (total+lazyViewChunkSize-1)/lazyViewChunkSize)
-	}
-	chunk := s.chunks[chunkIdx]
-	if chunk == nil {
-		chunkStart := chunkIdx * lazyViewChunkSize
-		chunkLen := min(lazyViewChunkSize, total-chunkStart)
-		chunk = make([]V, chunkLen)
-		s.chunks[chunkIdx] = chunk
-	}
-	dst := &chunk[idx%lazyViewChunkSize]
-	if !s.initView(dst, vm, item, intern) {
-		return goja.Null()
-	}
-	return vm.NewDynamicObject(PV(dst))
-}
-
-// typedDynamicArray backs a JS Array directly with a typed Go slice in O(1)
-// allocations. Object elements are cached lazily on first Get(idx) so JS object
-// identity (arr[0] === arr[0]) and in-place property mutations are preserved,
-// while copy-on-write materializes a []goja.Value slice on Set/SetLen so
-// mutations never corrupt the backing Go slice.
-type typedDynamicArray[T any] struct {
-	vm         *goja.Runtime
-	items      []T
-	toVal      func(vm *goja.Runtime, item T) goja.Value
-	newSlab    func() lazyViewSlabMaker[T]
-	slab       lazyViewSlabMaker[T]
-	strIntern  jsStringInterner
-	cached     []goja.Value
-	mutated    []goja.Value
-	cacheElems bool
-	isMutated  bool
-}
-
-func newTypedDynamicArrayWithBackend[T any](vm *goja.Runtime, items []T, toVal func(*goja.Runtime, T) goja.Value, cacheElems bool) (*goja.Object, *typedDynamicArray[T]) {
-	da := &typedDynamicArray[T]{
-		vm:         vm,
-		items:      items,
-		toVal:      toVal,
-		cacheElems: cacheElems,
-	}
-	return vm.NewDynamicArray(da), da
-}
-
-func newTypedDynamicObjectArrayWithBackend[T any](vm *goja.Runtime, items []T, newSlab func() lazyViewSlabMaker[T]) (*goja.Object, *typedDynamicArray[T]) {
-	da := &typedDynamicArray[T]{
-		vm:         vm,
-		items:      items,
-		newSlab:    newSlab,
-		cacheElems: true,
-	}
-	return vm.NewDynamicArray(da), da
-}
-
-func newTypedDynamicArray[T any](vm *goja.Runtime, items []T, toVal func(*goja.Runtime, T) goja.Value) *goja.Object {
-	obj, _ := newTypedDynamicArrayWithBackend(vm, items, toVal, false)
-	return obj
-}
-
-func newTypedDynamicObjectArray[T any](vm *goja.Runtime, items []T, newSlab func() lazyViewSlabMaker[T]) *goja.Object {
-	obj, _ := newTypedDynamicObjectArrayWithBackend(vm, items, newSlab)
-	return obj
-}
-
-func (a *typedDynamicArray[T]) makeElemVal(idx int, item T) goja.Value {
-	if a.newSlab != nil {
-		if a.slab == nil {
-			a.slab = a.newSlab()
-		}
-		return a.slab.makeVal(a.vm, idx, len(a.items), item, &a.strIntern)
-	}
-	return a.toVal(a.vm, item)
-}
-
-func (a *typedDynamicArray[T]) exportVisitPtr() uintptr {
-	return uintptr(unsafe.Pointer(a))
-}
-
-func (a *typedDynamicArray[T]) hasDirtyCachedChild() bool {
-	for _, v := range a.cached {
-		if isDirtyDynamicValue(v) {
-			return true
-		}
-	}
-	return false
-}
-
-func (a *typedDynamicArray[T]) isDirty() bool {
-	return a.isMutated || a.hasDirtyCachedChild()
-}
-
-func (a *typedDynamicArray[T]) Len() int {
-	if a.isMutated {
-		return len(a.mutated)
-	}
-	return len(a.items)
-}
-
-func (a *typedDynamicArray[T]) Get(idx int) goja.Value {
-	if a.isMutated {
-		if idx < 0 || idx >= len(a.mutated) {
-			return nil
-		}
-		if v := a.mutated[idx]; v != nil {
-			return v
-		}
-		return goja.Undefined()
-	}
-	if idx < 0 || idx >= len(a.items) {
-		return nil
-	}
-	if !a.cacheElems {
-		return a.makeElemVal(idx, a.items[idx])
-	}
-	if a.cached == nil {
-		a.cached = make([]goja.Value, len(a.items))
-	}
-	if v := a.cached[idx]; v != nil {
-		return v
-	}
-	v := a.makeElemVal(idx, a.items[idx])
-	a.cached[idx] = v
-	return v
-}
-
-func growDynamicArrayCap(oldCap, needed int) int {
-	if needed <= oldCap {
-		return oldCap
-	}
-	newCap := oldCap * 2
-	if newCap < 8 {
-		newCap = 8
-	}
-	if newCap < needed {
-		newCap = needed
-	}
-	if newCap > maxDynamicArrayLen {
-		newCap = maxDynamicArrayLen
-	}
-	return newCap
-}
-
-func (a *typedDynamicArray[T]) materialize(minCap int) {
-	if a.isMutated {
-		return
-	}
-	n := len(a.items)
-	capNeeded := n
-	if minCap > n {
-		capNeeded = growDynamicArrayCap(n, minCap)
-	}
-	buf := make([]goja.Value, n, capNeeded)
-	for i, item := range a.items {
-		if a.cached != nil && a.cached[i] != nil {
-			buf[i] = a.cached[i]
-		} else {
-			buf[i] = a.makeElemVal(i, item)
-		}
-	}
-	a.cached = nil
-	a.slab = nil
-	a.mutated = buf
-	a.isMutated = true
-}
-
-func (a *typedDynamicArray[T]) Set(idx int, val goja.Value) bool {
-	if idx < 0 || idx >= maxDynamicArrayLen {
-		return false
-	}
-	a.materialize(idx + 1)
-	if idx >= len(a.mutated) {
-		oldLen := len(a.mutated)
-		if idx+1 <= cap(a.mutated) {
-			a.mutated = a.mutated[:idx+1]
-		} else {
-			grown := make([]goja.Value, idx+1, growDynamicArrayCap(cap(a.mutated), idx+1))
-			copy(grown, a.mutated)
-			a.mutated = grown
-		}
-		for i := oldLen; i < idx; i++ {
-			a.mutated[i] = goja.Undefined()
-		}
-	}
-	if val == nil {
-		val = goja.Undefined()
-	}
-	a.mutated[idx] = val
-	return true
-}
-
-func (a *typedDynamicArray[T]) SetLen(n int) bool {
-	if n < 0 || n > maxDynamicArrayLen {
-		return false
-	}
-	a.materialize(n)
-	oldLen := len(a.mutated)
-	if n < oldLen {
-		for i := n; i < oldLen; i++ {
-			a.mutated[i] = nil
-		}
-		a.mutated = a.mutated[:n]
-	} else if n > oldLen {
-		if n <= cap(a.mutated) {
-			a.mutated = a.mutated[:n]
-		} else {
-			grown := make([]goja.Value, n, growDynamicArrayCap(cap(a.mutated), n))
-			copy(grown, a.mutated)
-			a.mutated = grown
-		}
-		for i := oldLen; i < n; i++ {
-			a.mutated[i] = goja.Undefined()
-		}
-	}
-	return true
-}
-
-func (a *typedDynamicArray[T]) unwrapExported(depth int, seen map[exportVisitKey]struct{}) any {
-	if !a.isMutated {
-		if !a.hasDirtyCachedChild() {
-			if len(a.items) == 0 {
-				return []T{}
-			}
-			return a.items
-		}
-		out := make([]any, len(a.items))
-		for i, item := range a.items {
-			if a.cached != nil && a.cached[i] != nil {
-				out[i] = normalizeExportedResultSeen(a.cached[i].Export(), depth+1, seen)
-			} else {
-				out[i] = item
-			}
-		}
-		return out
-	}
-	out := make([]any, len(a.mutated))
-	for i, elem := range a.mutated {
-		if elem == nil || goja.IsUndefined(elem) || goja.IsNull(elem) {
-			out[i] = nil
-		} else {
-			out[i] = normalizeExportedResultSeen(elem.Export(), depth+1, seen)
-		}
-	}
-	return out
-}
-
 // attachArrayProps attaches non-enumerable, non-writable, non-configurable
 // metadata properties via a lightweight per-array prototype inheriting from
 // Array.prototype. Goja's DynamicArray rejects non-index own string properties,
@@ -1094,44 +803,55 @@ func attachArrayProps(vm *goja.Runtime, arr *goja.Object, props map[string]any, 
 		_ = proto.DefineDataProperty(k, vm.ToValue(v), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
 	}
 	if addGrepAliases {
-		_ = proto.DefineDataProperty("count", jsIntVal(vm, itemCount), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
+		_ = proto.DefineDataProperty("count", vm.ToValue(itemCount), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
 		_ = proto.DefineDataProperty("hits", arr, goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
 	}
 	_ = arr.SetPrototype(proto)
 }
 
+func toPlainJSArray[T any](vm *goja.Runtime, items []T, fn func(*goja.Runtime, T) goja.Value) *goja.Object {
+	if len(items) == 0 {
+		return vm.NewArray()
+	}
+	vals := make([]any, len(items))
+	for i, item := range items {
+		vals[i] = fn(vm, item)
+	}
+	return vm.NewArray(vals...)
+}
+
 func buildTypedJSArray[T any](vm *goja.Runtime, items []T) *goja.Object {
 	switch s := any(items).(type) {
 	case []string:
-		return newTypedDynamicArray(vm, s, jsStringVal)
+		return toPlainJSArray(vm, s, func(v *goja.Runtime, x string) goja.Value { return v.ToValue(x) })
 	case []int:
-		return newTypedDynamicArray(vm, s, jsIntVal)
+		return toPlainJSArray(vm, s, func(v *goja.Runtime, x int) goja.Value { return v.ToValue(x) })
 	case []grepHit:
-		return newTypedDynamicObjectArray(vm, s, newGrepHitSlab)
+		return toPlainJSArray(vm, s, jsGrepHitVal)
 	case []grepManyHit:
-		return newTypedDynamicObjectArray(vm, s, newGrepManyHitSlab)
+		return toPlainJSArray(vm, s, jsGrepManyHitVal)
 	case []grepManyResult:
-		return newTypedDynamicObjectArray(vm, s, newGrepManyResultSlab)
+		return toPlainJSArray(vm, s, jsGrepManyResultVal)
 	case []symHit:
-		return newTypedDynamicObjectArray(vm, s, newSymHitSlab)
+		return toPlainJSArray(vm, s, jsSymHitVal)
 	case []symbolInfo:
-		return newTypedDynamicObjectArray(vm, s, newSymbolInfoSlab)
+		return toPlainJSArray(vm, s, jsSymbolInfoVal)
 	case []callerEntry:
-		return newTypedDynamicObjectArray(vm, s, newCallerEntryValueSlab)
+		return toPlainJSArray(vm, s, func(v *goja.Runtime, x callerEntry) goja.Value { return jsCallerEntryVal(v, &x) })
 	case []*callerEntry:
-		return newTypedDynamicObjectArray(vm, s, newCallerEntrySlab)
+		return toPlainJSArray(vm, s, jsCallerEntryVal)
 	case []*grepFnEntry:
-		return newTypedDynamicObjectArray(vm, s, newGrepFnEntrySlab)
+		return toPlainJSArray(vm, s, jsGrepFnEntryVal)
 	case []readManyResult:
-		return newTypedDynamicObjectArray(vm, s, newReadManyResultSlab)
+		return toPlainJSArray(vm, s, jsReadManyResultVal)
 	case []zipEntryInfo:
-		return newTypedDynamicObjectArray(vm, s, newZipEntryInfoSlab)
+		return toPlainJSArray(vm, s, jsZipEntryInfoVal)
 	case []zipGrepHit:
-		return newTypedDynamicObjectArray(vm, s, newZipGrepHitSlab)
+		return toPlainJSArray(vm, s, jsZipGrepHitVal)
 	case []readFnResult:
-		return newTypedDynamicObjectArray(vm, s, newReadFnResultSlab)
+		return toPlainJSArray(vm, s, jsReadFnResultVal)
 	case []JobSummary:
-		return newTypedDynamicObjectArray(vm, s, newJobSummarySlab)
+		return toPlainJSArray(vm, s, jsJobSummaryVal)
 	default:
 		if len(items) == 0 {
 			return vm.NewArray()
@@ -1193,9 +913,9 @@ func toJSValue(vm *goja.Runtime, v any) goja.Value {
 		}
 		return vm.NewArray(vals...)
 	case []string:
-		return newTypedDynamicArray(vm, x, jsStringVal)
+		return buildTypedJSArray(vm, x)
 	case []int:
-		return newTypedDynamicArray(vm, x, jsIntVal)
+		return buildTypedJSArray(vm, x)
 	default:
 		return vm.ToValue(v)
 	}
