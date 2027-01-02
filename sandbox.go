@@ -50,25 +50,25 @@ var defaultSkipDirs = map[string]bool{
 var defaultCheckFailRe = regexp.MustCompile(`(?i)(FAIL|ERROR|ERR!|ERR_ASSERTION|Exception|AssertionError|ReferenceError|TypeError|SyntaxError|panic:|fatal:|--- FAIL|not ok|✗|✘|✖)`)
 
 type ExecRequest struct {
-	Code           string            `json:"code"`
-	Vars           map[string]any    `json:"vars,omitempty"`
-	Files          StagedFiles       `json:"files,omitempty"`
-	Edits          []StagedEdit      `json:"edits,omitempty"`
-	Cwd            string            `json:"cwd"`
-	FallbackCwd    string            `json:"-"`
-	ConfiguredRoot string            `json:"-"`
-	RequireCwd     bool              `json:"-"`
-	DryRun         bool              `json:"dryRun"`
-	ReadOnly       bool              `json:"-"`
-	Atomic         *bool             `json:"atomic"`
-	DiffMode       string            `json:"diffMode"`
-	AllowShell     *bool             `json:"allowShell"`
-	TimeoutMs      int               `json:"timeoutMs"`
-	MaxOutByte     int               `json:"maxOutputBytes"`
-	OutputId       string            `json:"outputId"`
-	OutputOffset   int               `json:"outputOffset"`
-	SessionId      string            `json:"sessionId"`
-	ResetSession   bool              `json:"resetSession"`
+	Code           string         `json:"code"`
+	Vars           map[string]any `json:"vars,omitempty"`
+	Files          StagedFiles    `json:"files,omitempty"`
+	Edits          []StagedEdit   `json:"edits,omitempty"`
+	Cwd            string         `json:"cwd"`
+	FallbackCwd    string         `json:"-"`
+	ConfiguredRoot string         `json:"-"`
+	RequireCwd     bool           `json:"-"`
+	DryRun         bool           `json:"dryRun"`
+	ReadOnly       bool           `json:"-"`
+	Atomic         *bool          `json:"atomic"`
+	DiffMode       string         `json:"diffMode"`
+	AllowShell     *bool          `json:"allowShell"`
+	TimeoutMs      int            `json:"timeoutMs"`
+	MaxOutByte     int            `json:"maxOutputBytes"`
+	OutputId       string         `json:"outputId"`
+	OutputOffset   int            `json:"outputOffset"`
+	SessionId      string         `json:"sessionId"`
+	ResetSession   bool           `json:"resetSession"`
 }
 
 type ExecResult struct {
@@ -91,70 +91,70 @@ type ExecResult struct {
 	SessionId            string       `json:"sessionId,omitempty"`
 	DurationMs           int64        `json:"durationMs"`
 	Error                string       `json:"error,omitempty"`
-	maxOut            int
-	maxOutClamped     bool
-	resolvedCwd       string
-	resultOutputId    string
-	errorOutputId     string
-	renderedResult     string
-	renderedMapFields  []renderedMapFieldSpan
-	classifiedMap      *classifiedMultilineMap
-	classifiedSlice    *classifiedSlice
-	hasRenderedResult  bool
-	renderedDiffsShown int
+	maxOut               int
+	maxOutClamped        bool
+	resolvedCwd          string
+	resultOutputId       string
+	errorOutputId        string
+	renderedResult       string
+	renderedMapFields    []renderedMapFieldSpan
+	classifiedMap        *classifiedMultilineMap
+	classifiedSlice      *classifiedSlice
+	hasRenderedResult    bool
+	renderedDiffsShown   int
 }
 
 type sandbox struct {
-	root                       string
-	realRoot                   string
-	pinnedRoot                 *safepath.Root
-	configuredRoot             string
-	dryRun                     bool
-	readOnly                   bool
-	atomic                     bool
-	diffMode                   string
-	diffBytes                  int
-	syntaxWarnings             []string
-	allowShell                 bool
-	shellExecuted              bool
-	hadRunningJobs             bool
-	timeout                    time.Duration
-	out                        *boundedBuffer
-	originals                  map[string]origFileSnap
-	originalOrder              []string
-	absByRel                   map[string]string
-	committedOnDisk            map[string]bool
-	committedData              map[string][]byte
-	committedDataDisabled      bool
-	canonGitBoundarySrc        string
-	canonGitBoundary           string
-	staged                     map[string][]byte
-	stagedOrder                []string
-	stagedOrCommittedLayout    map[string]gitDirLayoutMask
-	stagedCommonDirs           map[string]map[string][]byte
-	committedCommonDirs        map[string]bool
-	commonDirDiskCache         map[string]cachedCommonDirRead
-	commonDirEntriesDiskCache  map[string]bool
-	workspaceCommonDirs        *workspaceCommonDirCache
-	workspaceCommonDirScanCap  int
-	netDiffCache               map[string]cachedNetDiff
-	tmpDir                     string
-	ctx                        context.Context
-	ledger                     *execLedger
-	scratch                    *scratchConsole
-	zipCache                   *zipArchiveCache
-	zipVerified                map[string]bool
-	dirCache                   safepath.CanonicalDirCache
-	resolveHook                func()
-	writeResolvedHook          func(resolvedAbs string, data []byte, write func() error) error
-	preBatchDiskReadHook       func(resolvedAbs string)
-	preBatchSnapshotMaxBytes   int64
-	rollbackFailed             bool
-	sessionID                  string
-	session                    *vmSession
-	auditMu                    sync.Mutex
-	shellCommands              []string
-	netRequests                []auditNetEvent
+	root                      string
+	realRoot                  string
+	pinnedRoot                *safepath.Root
+	configuredRoot            string
+	dryRun                    bool
+	readOnly                  bool
+	atomic                    bool
+	diffMode                  string
+	diffBytes                 int
+	syntaxWarnings            []string
+	allowShell                bool
+	shellExecuted             bool
+	hadRunningJobs            bool
+	timeout                   time.Duration
+	out                       *boundedBuffer
+	originals                 map[string]origFileSnap
+	originalOrder             []string
+	absByRel                  map[string]string
+	committedOnDisk           map[string]bool
+	committedData             map[string][]byte
+	committedDataDisabled     bool
+	canonGitBoundarySrc       string
+	canonGitBoundary          string
+	staged                    map[string][]byte
+	stagedOrder               []string
+	stagedOrCommittedLayout   map[string]gitDirLayoutMask
+	stagedCommonDirs          map[string]map[string][]byte
+	committedCommonDirs       map[string]bool
+	commonDirDiskCache        map[string]cachedCommonDirRead
+	commonDirEntriesDiskCache map[string]bool
+	workspaceCommonDirs       *workspaceCommonDirCache
+	workspaceCommonDirScanCap int
+	netDiffCache              map[string]cachedNetDiff
+	tmpDir                    string
+	ctx                       context.Context
+	ledger                    *execLedger
+	scratch                   *scratchConsole
+	zipCache                  *zipArchiveCache
+	zipVerified               map[string]bool
+	dirCache                  safepath.CanonicalDirCache
+	resolveHook               func()
+	writeResolvedHook         func(resolvedAbs string, data []byte, write func() error) error
+	preBatchDiskReadHook      func(resolvedAbs string)
+	preBatchSnapshotMaxBytes  int64
+	rollbackFailed            bool
+	sessionID                 string
+	session                   *vmSession
+	auditMu                   sync.Mutex
+	shellCommands             []string
+	netRequests               []auditNetEvent
 }
 
 func (s *sandbox) ensureTmpDir() (string, error) {
@@ -654,7 +654,11 @@ func finalizeExecResult(sb *sandbox, vm *goja.Runtime, code string, val goja.Val
 			if pErr == "" && hasVal {
 				norm, normErr := normalizeExportedResultWithCtx(unwrapped, 0, sb.ctx)
 				if normErr != nil {
-					pErr = fmt.Sprintf("execution timeout exceeded (%dms; pass timeoutMs up to %d for slower builds/tests)", cfg.timeoutMs, maxTimeoutMs)
+					if errors.Is(sb.ctx.Err(), context.Canceled) {
+						pErr = "request cancelled"
+					} else {
+						pErr = fmt.Sprintf("execution timeout exceeded (%dms; pass timeoutMs up to %d for slower builds/tests)", cfg.timeoutMs, maxTimeoutMs)
+					}
 					hasVal = false
 					return
 				}
@@ -796,10 +800,26 @@ func compileAndStageExec(sb *sandbox, vm *goja.Runtime, sess *vmSession, budget 
 var runCodeExecTestHook func(req ExecRequest)
 
 func runCodeExec(req ExecRequest) (res ExecResult) {
+	return runCodeExecWithContext(context.Background(), req)
+}
+
+func runCodeExecWithContext(parentCtx context.Context, req ExecRequest) (res ExecResult) {
 	start := time.Now()
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	cfg, early := prepareExecConfig(req)
 	if early != nil {
 		return *early
+	}
+	if err := parentCtx.Err(); err != nil {
+		msg := "request cancelled"
+		if errors.Is(err, context.DeadlineExceeded) {
+			msg = fmt.Sprintf("execution timeout exceeded (%dms; pass timeoutMs up to %d for slower builds/tests)", cfg.timeoutMs, maxTimeoutMs)
+		}
+		res := ExecResult{SessionId: cfg.sessionID, DurationMs: time.Since(start).Milliseconds(), Error: msg, maxOut: cfg.maxOut}
+		writeAuditRecord(req, cfg, nil, res)
+		return res
 	}
 
 	if cfg.hasOutputID {
@@ -817,6 +837,15 @@ func runCodeExec(req ExecRequest) (res ExecResult) {
 		sess = globalSessionPool.acquire(cfg.sessionID, req.ReadOnly, req.ResetSession)
 		sess.mu.Lock()
 		defer sess.mu.Unlock()
+		if err := parentCtx.Err(); err != nil {
+			msg := "request cancelled"
+			if errors.Is(err, context.DeadlineExceeded) {
+				msg = fmt.Sprintf("execution timeout exceeded (%dms; pass timeoutMs up to %d for slower builds/tests)", cfg.timeoutMs, maxTimeoutMs)
+			}
+			res := ExecResult{SessionId: cfg.sessionID, DurationMs: time.Since(start).Milliseconds(), Error: msg, maxOut: cfg.maxOut}
+			writeAuditRecord(req, cfg, nil, res)
+			return res
+		}
 		absRoot, configuredRoot, pinnedRoot, err = resolveSessionPinnedWorkspaceRoot(req, sess)
 		if err != nil {
 			res := ExecResult{SessionId: cfg.sessionID, DurationMs: time.Since(start).Milliseconds(), Error: err.Error(), maxOut: cfg.maxOut, resolvedCwd: absRoot}
@@ -839,7 +868,7 @@ func runCodeExec(req ExecRequest) (res ExecResult) {
 		defer func() { _ = pinnedRoot.Close() }()
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.timeoutMs)*time.Millisecond)
+	ctx, cancel := context.WithTimeout(parentCtx, time.Duration(cfg.timeoutMs)*time.Millisecond)
 	defer cancel()
 
 	vm, budget, scratch, holder := prepareExecSessionVM(sess, configuredRoot, absRoot)
@@ -855,7 +884,7 @@ func runCodeExec(req ExecRequest) (res ExecResult) {
 	defer func() {
 		if sb.allowShell && (sb.shellExecuted || globalJobs.HasRunningJobs()) {
 			sb.invalidateGlobalWorkspaceCommonDirCache()
-			}
+		}
 		if sess != nil && (sb.shellExecuted || globalJobs.HasRunningJobs()) {
 			sess.clearPinnedRootLocked()
 		}
@@ -868,9 +897,13 @@ func runCodeExec(req ExecRequest) (res ExecResult) {
 	afterDone := make(chan struct{})
 	stopInterrupt := context.AfterFunc(ctx, func() {
 		defer close(afterDone)
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if err := ctx.Err(); err != nil {
 			budget.markExpired()
-			vm.Interrupt(timeoutMsg)
+			if errors.Is(err, context.DeadlineExceeded) {
+				vm.Interrupt(timeoutMsg)
+			} else {
+				vm.Interrupt("request cancelled")
+			}
 		}
 	})
 	defer func() {
@@ -925,8 +958,12 @@ func runCodeExec(req ExecRequest) (res ExecResult) {
 	if prog != nil {
 		ensureHardening(vm, budget, neededHardening)
 		val, runErr = vm.RunProgram(prog)
-		if runErr == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			runErr = errors.New(timeoutMsg)
+		if runErr == nil && ctx.Err() != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				runErr = errors.New(timeoutMsg)
+			} else {
+				runErr = errors.New("request cancelled")
+			}
 		}
 	}
 	res = finalizeExecResult(sb, vm, req.Code, val, runErr, cfg, start)

@@ -184,7 +184,8 @@ func TestExecRequestSchemaParity(t *testing.T) {
 		"readLines(p,s?,e?)->string",
 		"grep(re,globOrDir?,opts?)->[{file,line,text}]",
 		"**/*.ext",
-		"diff(stat|{path,paths,rev,staged})",
+		"opts.paths",
+		"diff(stat|{path,paths,rev,base,head,staged})",
 	} {
 		if !strings.Contains(readCodeDesc, tok) {
 			t.Errorf("code_read code description missing %q: %s", tok, readCodeDesc)
@@ -330,9 +331,9 @@ func TestCodeAPIReferenceContract(t *testing.T) {
 	shSection := extractAPIReferenceSection(t, doc, "sh (code_exec):", "Flags & Guardrails:")
 
 	descriptorChecks := []struct {
-		ns          string
-		desc        *hostAPIDescriptor
-		apiSection  string
+		ns           string
+		desc         *hostAPIDescriptor
+		apiSection   string
 		apiQualified bool
 	}{
 		{"fs", fsReadWriteDescriptor, fsSection, false},

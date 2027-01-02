@@ -23,13 +23,15 @@ var gitDescriptor = newHostAPIDescriptor(
 		statOnly := false
 		staged := false
 		rev := ""
+		base := ""
+		head := ""
 		maxLines := 0
 		var paths []string
 		if len(call.Arguments) > 0 && !isJSNullish(call.Arguments[0]) {
 			arg0 := call.Arguments[0]
 			if obj, ok := isJSPlainObject(arg0); ok {
 				o := jsOpts{obj}
-				o.rejectUnknown(vm, "git.diff(statOrOpts?)", "stat", "staged", "cached", "rev", "ref", "maxLines", "path", "paths")
+				o.rejectUnknown(vm, "git.diff(statOrOpts?)", "stat", "staged", "cached", "rev", "ref", "base", "head", "maxLines", "path", "paths")
 				if b, ok := o.optBool(vm, "stat", "git.diff(statOrOpts?)"); ok {
 					statOnly = b
 				}
@@ -38,6 +40,12 @@ var gitDescriptor = newHostAPIDescriptor(
 				}
 				if s, ok := o.optStringAlias(vm, "git.diff(statOrOpts?)", "rev", "ref"); ok {
 					rev = strings.TrimSpace(s)
+				}
+				if s, ok := o.optString(vm, "base", "git.diff(statOrOpts?)"); ok {
+					base = strings.TrimSpace(s)
+				}
+				if s, ok := o.optString(vm, "head", "git.diff(statOrOpts?)"); ok {
+					head = strings.TrimSpace(s)
 				}
 				if v, ok := o.optPosInt(vm, "maxLines", "git.diff(statOrOpts?)"); ok {
 					maxLines = v
@@ -48,6 +56,15 @@ var gitDescriptor = newHostAPIDescriptor(
 			} else {
 				panic(vm.NewTypeError(`git.diff(statOrOpts?) expects a boolean or options object (e.g. git.diff({ path: "src/main.go" }), git.diff({ rev: "HEAD~1..HEAD" }), or git.diff(true))`))
 			}
+		}
+		if rev != "" && (base != "" || head != "") {
+			panic(vm.NewTypeError("git.diff(statOrOpts?): cannot combine rev/ref with base/head"))
+		}
+		if head != "" && base == "" {
+			panic(vm.NewTypeError("git.diff(statOrOpts?): head option requires base (or use rev)"))
+		}
+		if staged && base != "" && head != "" {
+			panic(vm.NewTypeError("git.diff(statOrOpts?): cannot combine staged/cached with both base and head"))
 		}
 		args := []string{"diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"}
 		if staged {
@@ -61,6 +78,20 @@ var gitDescriptor = newHostAPIDescriptor(
 				panic(vm.NewGoError(err))
 			}
 			args = append(args, rev)
+			if len(paths) == 0 {
+				args = append(args, "--")
+			}
+		} else if base != "" {
+			if err := validateGitRef(base, "git.diff"); err != nil {
+				panic(vm.NewGoError(err))
+			}
+			args = append(args, base)
+			if head != "" {
+				if err := validateGitRef(head, "git.diff"); err != nil {
+					panic(vm.NewGoError(err))
+				}
+				args = append(args, head)
+			}
 			if len(paths) == 0 {
 				args = append(args, "--")
 			}

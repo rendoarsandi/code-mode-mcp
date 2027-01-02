@@ -119,6 +119,8 @@ func checkSwappedGrepArgsWithKind(vm *goja.Runtime, sb *sandbox, opts searchCall
 type searchCallOpts struct {
 	globPat       string
 	hasGlobArg    bool
+	paths         []string
+	hasPaths      bool
 	maxCount      int
 	maxLines      int
 	includeText   bool
@@ -134,14 +136,80 @@ type searchOptSpec struct {
 }
 
 var (
-	grepOptSpec       = searchOptSpec{maxKeys: []string{"maxHits", "maxMatches", "maxResults", "limit", "max"}, allowed: []string{"glob", "pattern", "dir", "path", "maxHits", "maxMatches", "maxResults", "limit", "max", "ignore", "ignoreCase", "caseInsensitive", "flags"}}
-	grepManyOptSpec   = searchOptSpec{maxKeys: []string{"maxHitsPerPattern", "maxMatchesPerPattern", "maxPerPattern", "maxHits", "maxMatches", "maxResults", "limit", "max"}, allowed: []string{"glob", "pattern", "dir", "path", "maxHitsPerPattern", "maxMatchesPerPattern", "maxPerPattern", "maxHits", "maxMatches", "maxResults", "limit", "max", "ignore", "ignoreCase", "caseInsensitive", "flags"}}
-	grepFnOptSpec     = searchOptSpec{maxKeys: []string{"maxFns", "maxHits", "maxMatches", "maxResults", "limit", "max"}, allowed: []string{"glob", "pattern", "dir", "path", "maxFns", "maxHits", "maxMatches", "maxResults", "limit", "max", "maxLines", "ignore", "ignoreCase", "caseInsensitive", "flags"}}
-	findSymbolOptSpec = searchOptSpec{maxKeys: []string{"maxResults", "maxHits", "maxMatches", "limit", "max"}, allowed: []string{"glob", "pattern", "dir", "path", "maxResults", "maxHits", "maxMatches", "limit", "max", "maxLines", "includeText", "ignore"}}
-	callersOptSpec    = searchOptSpec{maxKeys: []string{"maxCallers", "maxResults", "maxHits", "maxMatches", "limit", "max"}, allowed: []string{"glob", "pattern", "dir", "path", "maxCallers", "maxResults", "maxHits", "maxMatches", "limit", "max", "maxLines", "includeText", "ignore"}}
+	grepOptSpec       = searchOptSpec{maxKeys: []string{"maxHits", "maxMatches", "maxResults", "limit", "max"}, allowed: []string{"glob", "pattern", "dir", "path", "paths", "maxHits", "maxMatches", "maxResults", "limit", "max", "ignore", "ignoreCase", "caseInsensitive", "flags"}}
+	grepManyOptSpec   = searchOptSpec{maxKeys: []string{"maxHitsPerPattern", "maxMatchesPerPattern", "maxPerPattern", "maxHits", "maxMatches", "maxResults", "limit", "max"}, allowed: []string{"glob", "pattern", "dir", "path", "paths", "maxHitsPerPattern", "maxMatchesPerPattern", "maxPerPattern", "maxHits", "maxMatches", "maxResults", "limit", "max", "ignore", "ignoreCase", "caseInsensitive", "flags"}}
+	grepFnOptSpec     = searchOptSpec{maxKeys: []string{"maxFns", "maxHits", "maxMatches", "maxResults", "limit", "max"}, allowed: []string{"glob", "pattern", "dir", "path", "paths", "maxFns", "maxHits", "maxMatches", "maxResults", "limit", "max", "maxLines", "ignore", "ignoreCase", "caseInsensitive", "flags"}}
+	findSymbolOptSpec = searchOptSpec{maxKeys: []string{"maxResults", "maxHits", "maxMatches", "limit", "max"}, allowed: []string{"glob", "pattern", "dir", "path", "paths", "maxResults", "maxHits", "maxMatches", "limit", "max", "maxLines", "includeText", "ignore"}}
+	callersOptSpec    = searchOptSpec{maxKeys: []string{"maxCallers", "maxResults", "maxHits", "maxMatches", "limit", "max"}, allowed: []string{"glob", "pattern", "dir", "path", "paths", "maxCallers", "maxResults", "maxHits", "maxMatches", "limit", "max", "maxLines", "includeText", "ignore"}}
 	zipListOptSpec    = searchOptSpec{maxKeys: []string{"maxEntries", "maxFiles", "maxResults", "limit", "max"}, allowed: []string{"glob", "pattern", "maxEntries", "maxFiles", "maxResults", "limit", "max", "ignore"}}
 	zipGrepOptSpec    = searchOptSpec{maxKeys: []string{"maxHits", "maxMatches", "maxResults", "limit", "max"}, allowed: []string{"glob", "pattern", "maxHits", "maxMatches", "maxResults", "limit", "max", "ignore", "ignoreCase", "caseInsensitive", "flags", "includeBinary"}}
 )
+
+func normalizeSearchPaths(vm *goja.Runtime, raw []string, sig string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, p := range raw {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			panic(vm.NewTypeError(sig + ": paths option cannot contain empty strings"))
+		}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+func (sb *sandbox) walkSearchEntries(opts searchCallOpts, maxFiles int, allowView func(rel string) bool) ([]walkedFile, bool, error) {
+	if !opts.hasPaths {
+		return sb.walkEntriesFilteredView(sb.expandSearchDirGlob(opts.globPat), maxFiles, opts.ignore, allowView)
+	}
+	if len(opts.paths) == 0 {
+		return nil, false, nil
+	}
+	var (
+		merged    []walkedFile
+		truncated bool
+		seen      map[string]struct{}
+	)
+	if len(opts.paths) > 1 {
+		seen = make(map[string]struct{}, min(maxFiles, 64))
+	}
+	for _, raw := range opts.paths {
+		if err := sb.ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		remaining := maxFiles - len(merged)
+		if remaining <= 0 {
+			truncated = true
+			break
+		}
+		pat := sb.expandSearchDirGlob(raw)
+		part, partTrunc, err := sb.walkEntriesFilteredView(pat, remaining, opts.ignore, allowView)
+		if err != nil {
+			return nil, false, err
+		}
+		if partTrunc {
+			truncated = true
+		}
+		if seen == nil {
+			merged = append(merged, part...)
+			continue
+		}
+		for _, e := range part {
+			if _, dup := seen[e.rel]; dup {
+				continue
+			}
+			seen[e.rel] = struct{}{}
+			merged = append(merged, e)
+			if len(merged) >= maxFiles {
+				truncated = true
+				break
+			}
+		}
+	}
+	return merged, truncated, nil
+}
 
 func readSearchGlobProp(vm *goja.Runtime, o jsOpts, sig string) (string, bool) {
 	s, ok := optJSOptsAlias(o, func(key string, v goja.Value) string {
@@ -166,6 +234,13 @@ func applySearchOptsObject(vm *goja.Runtime, ctx context.Context, obj *goja.Obje
 	if s, ok := readSearchGlobProp(vm, o, sig); ok {
 		res.globPat = s
 		res.hasGlobArg = true
+	}
+	if ps, ok := o.optStringSlice(vm, ctx, "paths", sig); ok {
+		if res.hasGlobArg {
+			panic(vm.NewTypeError(sig + `: cannot combine "paths" with glob/pattern/dir/path; include globs directly in "paths" (e.g. ["cmd/**/*.go", "internal/**/*.go"])`))
+		}
+		res.paths = normalizeSearchPaths(vm, ps, sig)
+		res.hasPaths = true
 	}
 	if n, ok := o.optPosIntAlias(vm, sig, spec.maxKeys...); ok {
 		res.maxCount = n

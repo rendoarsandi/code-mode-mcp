@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -213,6 +214,96 @@ func serveStdio(r io.Reader, w io.Writer) error {
 	return serveStdioWithWorkers(r, w, defaultStdioWorkers)
 }
 
+type rpcCancelParams struct {
+	RequestID json.RawMessage `json:"requestId"`
+	Reason    string          `json:"reason,omitempty"`
+}
+
+type rpcInflightRequest struct {
+	ctx       context.Context
+	cancel    context.CancelFunc
+	cancelled atomic.Bool
+}
+
+type rpcCancelRegistry struct {
+	mu       sync.Mutex
+	inflight map[string]*rpcInflightRequest
+}
+
+func newRPCCancelRegistry() *rpcCancelRegistry {
+	return &rpcCancelRegistry{
+		inflight: make(map[string]*rpcInflightRequest),
+	}
+}
+
+func canonicalRPCIDKey(raw json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", false
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return "", false
+		}
+		return "s:" + s, true
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var num json.Number
+	if err := dec.Decode(&num); err != nil || num == "" {
+		return "", false
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return "", false
+	}
+	return "n:" + string(num), true
+}
+
+func (r *rpcCancelRegistry) Start(parent context.Context, rawID json.RawMessage) (string, *rpcInflightRequest) {
+	ctx, cancel := context.WithCancel(parent)
+	entry := &rpcInflightRequest{ctx: ctx, cancel: cancel}
+	key, ok := canonicalRPCIDKey(rawID)
+	if !ok {
+		return "", entry
+	}
+	r.mu.Lock()
+	r.inflight[key] = entry
+	r.mu.Unlock()
+	return key, entry
+}
+
+func (r *rpcCancelRegistry) Cancel(rawID json.RawMessage) bool {
+	key, ok := canonicalRPCIDKey(rawID)
+	if !ok {
+		return false
+	}
+	r.mu.Lock()
+	entry := r.inflight[key]
+	r.mu.Unlock()
+	if entry == nil {
+		return false
+	}
+	entry.cancelled.Store(true)
+	entry.cancel()
+	return true
+}
+
+func (r *rpcCancelRegistry) Finish(key string, entry *rpcInflightRequest) {
+	if entry == nil {
+		return
+	}
+	if key != "" {
+		r.mu.Lock()
+		if r.inflight[key] == entry {
+			delete(r.inflight, key)
+		}
+		r.mu.Unlock()
+	}
+	entry.cancel()
+}
+
 func serveStdioWithWorkers(r io.Reader, w io.Writer, workers int) error {
 	if workers < 1 {
 		workers = defaultStdioWorkers
@@ -220,8 +311,15 @@ func serveStdioWithWorkers(r io.Reader, w io.Writer, workers int) error {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	queue := newRPCJobQueue(stdioQueueCapacity(workers))
+	serverCtx, serverCancel := context.WithCancel(context.Background())
+	defer serverCancel()
+	cancelReg := newRPCCancelRegistry()
+
 	sw := newSyncResponseWriter(w)
-	sw.onError = queue.Abort
+	sw.onError = func() {
+		serverCancel()
+		queue.Abort()
+	}
 
 	var wg sync.WaitGroup
 	wg.Add(workers)
@@ -234,13 +332,22 @@ func serveStdioWithWorkers(r io.Reader, w io.Writer, workers int) error {
 					return
 				}
 				if sw.Err() != nil {
+					cancelReg.Finish(job.cancelKey, job.inflight)
 					queue.Abort()
 					return
 				}
-				if resp := handleRPCJobSafe(job); resp != nil {
-					if err := sw.Write(resp); err != nil {
-						return
-					}
+				if job.inflight != nil && job.inflight.cancelled.Load() {
+					cancelReg.Finish(job.cancelKey, job.inflight)
+					continue
+				}
+				resp := handleRPCJobSafe(job)
+				cancelled := job.inflight != nil && job.inflight.cancelled.Load()
+				cancelReg.Finish(job.cancelKey, job.inflight)
+				if cancelled || resp == nil {
+					continue
+				}
+				if err := sw.Write(resp); err != nil {
+					return
 				}
 			}
 		}()
@@ -275,8 +382,22 @@ func serveStdioWithWorkers(r io.Reader, w io.Writer, workers int) error {
 			}
 			continue
 		}
+		if len(job.req.ID) == 0 && job.req.JSONRPC == "2.0" && job.req.Method == "notifications/cancelled" {
+			if len(job.req.Params) > 0 {
+				var cp rpcCancelParams
+				if json.Unmarshal(job.req.Params, &cp) == nil {
+					cancelReg.Cancel(cp.RequestID)
+				}
+			}
+			continue
+		}
 		if dispatch && len(job.req.ID) > 0 && job.req.JSONRPC == "2.0" && job.req.Method != "" {
+			key, entry := cancelReg.Start(serverCtx, job.req.ID)
+			job.ctx = entry.ctx
+			job.inflight = entry
+			job.cancelKey = key
 			if !queue.TryPush(job) {
+				cancelReg.Finish(key, entry)
 				if sw.Err() != nil {
 					break
 				}
@@ -298,6 +419,7 @@ func serveStdioWithWorkers(r io.Reader, w io.Writer, workers int) error {
 	}
 
 	if sw.Err() != nil {
+		serverCancel()
 		queue.Abort()
 	} else {
 		queue.Close()

@@ -861,6 +861,8 @@ type grepManySpec struct {
 	name       string
 	matcher    grepMatcher
 	globPat    string
+	paths      []string
+	hasPaths   bool
 	ignore     []string
 	maxHits    int
 }
@@ -901,15 +903,17 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			continue
 		}
 		spec := grepManySpec{
-			origIdx: len(specs),
-			globPat: baseGlob,
-			ignore:  baseOpts.ignore,
-			maxHits: baseOpts.maxCount,
+			origIdx:  len(specs),
+			globPat:  baseGlob,
+			paths:    baseOpts.paths,
+			hasPaths: baseOpts.hasPaths,
+			ignore:   baseOpts.ignore,
+			maxHits:  baseOpts.maxCount,
 		}
 		if obj, ok := isJSPlainObject(item); ok {
 			o := jsOpts{obj}
 			itemSig := fmt.Sprintf("%s item %d", sig, i)
-			o.rejectUnknown(vm, itemSig, "pattern", "name", "glob", "dir", "path", "ignore", "ignoreCase", "caseInsensitive", "flags", "maxHits", "maxMatches", "maxResults", "limit", "max")
+			o.rejectUnknown(vm, itemSig, "pattern", "name", "glob", "dir", "path", "paths", "ignore", "ignoreCase", "caseInsensitive", "flags", "maxHits", "maxMatches", "maxResults", "limit", "max")
 			patVal, hasPat := o.get("pattern")
 			if !hasPat || isJSNullish(patVal) {
 				panic(vm.NewTypeError(fmt.Sprintf("%s: item %d missing pattern", sig, i)))
@@ -929,6 +933,7 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 			if name, ok := o.optString(vm, "name", itemSig); ok {
 				spec.name = name
 			}
+			itemHasGlob := false
 			if g, ok := optJSOptsAlias(o, func(gKey string, gv goja.Value) string {
 				if _, isArr := isJSArray(gv); isArr {
 					panic(vm.NewTypeError(fmt.Sprintf(`%s: item %d %s option must be a glob string, not an array (use brace syntax like "{*.go,*.ts}")`, sig, i, gKey)))
@@ -940,6 +945,17 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 				return s
 			}, "glob", "dir", "path"); ok && g != "" {
 				spec.globPat = sb.expandSearchDirGlob(g)
+				spec.paths = nil
+				spec.hasPaths = false
+				itemHasGlob = true
+			}
+			if ps, ok := o.optStringSlice(vm, sb.ctx, "paths", itemSig); ok {
+				if itemHasGlob {
+					panic(vm.NewTypeError(itemSig + `: cannot combine "paths" with glob/dir/path; include globs directly in "paths"`))
+				}
+				spec.paths = normalizeSearchPaths(vm, ps, itemSig)
+				spec.hasPaths = true
+				spec.globPat = ""
 			}
 			if ig, ok := o.optStringSlice(vm, sb.ctx, "ignore", itemSig); ok {
 				spec.ignore = ig
@@ -960,17 +976,24 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 		return toJSArrayWithProps(vm, []grepManyResult{}, map[string]any{"totalHits": 0, "truncated": false})
 	}
 
-	// Group specs sharing exact (globPat, ignore) so every file is walked and read once per group.
+	// Group specs sharing exact (globPat, paths, ignore) so every file is walked and read once per group.
 	type groupKey struct {
-		globPat string
-		ignore  string
+		globPat  string
+		hasPaths bool
+		paths    string
+		ignore   string
 	}
 	groupOrder := make([]groupKey, 0)
 	groups := make(map[groupKey][]grepManySpec)
 	for _, spec := range specs {
 		igSorted := slices.Clone(spec.ignore)
 		slices.Sort(igSorted)
-		gk := groupKey{globPat: spec.globPat, ignore: strings.Join(igSorted, "\x00")}
+		gk := groupKey{
+			globPat:  spec.globPat,
+			hasPaths: spec.hasPaths,
+			paths:    strings.Join(spec.paths, "\x00"),
+			ignore:   strings.Join(igSorted, "\x00"),
+		}
 		if _, exists := groups[gk]; !exists {
 			groupOrder = append(groupOrder, gk)
 		}
@@ -983,7 +1006,12 @@ func fsGrepMany(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Valu
 
 	for _, gk := range groupOrder {
 		grp := groups[gk]
-		entries, _, err := sb.walkEntries(grp[0].globPat, 2000, grp[0].ignore)
+		entries, _, err := sb.walkSearchEntries(searchCallOpts{
+			globPat:  grp[0].globPat,
+			paths:    grp[0].paths,
+			hasPaths: grp[0].hasPaths,
+			ignore:   grp[0].ignore,
+		}, 2000, nil)
 		if err != nil {
 			panic(vm.NewGoError(err))
 		}

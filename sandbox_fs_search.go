@@ -121,8 +121,7 @@ func fsGrep(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value {
 	}
 	matcher := newGrepMatcher(re)
 
-	opts.globPat = sb.expandSearchDirGlob(opts.globPat)
-	entries, _, err := sb.walkEntries(opts.globPat, 2000, opts.ignore)
+	entries, _, err := sb.walkSearchEntries(opts, 2000, nil)
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
@@ -219,8 +218,7 @@ func fsGrepFn(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value 
 	opts.maxCount = min(opts.maxCount, 30)
 	matcher := newGrepMatcher(re)
 
-	opts.globPat = sb.expandSearchDirGlob(opts.globPat)
-	entries, _, err := sb.walkEntries(opts.globPat, 2000, opts.ignore)
+	entries, _, err := sb.walkSearchEntries(opts, 2000, nil)
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
@@ -333,8 +331,7 @@ func fsFindSymbol(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Va
 	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 20, findSymbolOptSpec)
 	opts.maxCount = min(opts.maxCount, 100)
 
-	opts.globPat = sb.expandSearchDirGlob(opts.globPat)
-	entries, _, err := sb.walkEntriesFilteredView(opts.globPat, 2000, opts.ignore, supportsSymbolExtraction)
+	entries, _, err := sb.walkSearchEntries(opts, 2000, supportsSymbolExtraction)
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}
@@ -405,8 +402,7 @@ func fsCallers(vm *goja.Runtime, sb *sandbox, call goja.FunctionCall) goja.Value
 	opts := parseSearchCallOpts(vm, sb.ctx, call.Arguments, sig, 60, callersOptSpec)
 	opts.maxCount = min(opts.maxCount, 100)
 
-	opts.globPat = sb.expandSearchDirGlob(opts.globPat)
-	entries, _, err := sb.walkEntries(opts.globPat, 2000, opts.ignore)
+	entries, _, err := sb.walkSearchEntries(opts, 2000, nil)
 	if err != nil {
 		panic(vm.NewGoError(err))
 	}

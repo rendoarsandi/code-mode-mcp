@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -78,17 +79,17 @@ fs (jailed to cwd):
   readSmart(pOrArr, opts?) -> full numbered small files, outlined large files (opts:{maxLines?,maxBytes?,headLines?,tailLines?,symbols?,optional?})
   symbols(p) -> [{name,kind,receiver?,signature?,line,endLine}] (Go AST, .smali, JS/TS/Py/Rust)
   readFn(p, symOrArr, maxLines?) / readFnAt(p, line, maxLines?) -> enclosing symbol body
-  grep(re, globOrDir?, opts?) -> [{file,line,text}] (parallel; .truncated; use **/*.ext for recursive globs; opts:{glob,maxHits,ignore,ignoreCase?,flags?})
-  grepMany(pats, globOrDir?, opts?) -> [{pattern,name?,count,truncated,skippedLargeFiles?,hits}] (single-pass; default maxHits=200; str/RegExp or {pattern,name?,glob?,ignore?,ignoreCase?,flags?,maxHits?}; opts:{glob?,pattern?,maxHitsPerPattern?,maxHits?,max?,ignore?,ignoreCase?,flags?}; .totalHits/.truncated)
-  grepFn(re, globOrDir?, opts?) -> deduplicated enclosing functions (default maxFns=8; opts:{glob,maxFns,maxLines,ignore,ignoreCase?,flags?})
-  findSymbol(name, globOrDir?, opts?) -> definitions (default maxResults=20, cap 100; opts:{glob?,pattern?,maxResults?,max?,maxLines?,includeText?,ignore?})
-  callers(sym, globOrDir?, opts?) -> whole-word callers grouped by function (default maxCallers=60, cap 100; opts:{glob?,pattern?,maxCallers?,max?,maxLines?,includeText?,ignore?})
+  grep(re, globOrDir?, opts?) -> [{file,line,text}] (parallel; .truncated; use **/*.ext for recursive globs; opts:{glob,paths?,maxHits,ignore,ignoreCase?,flags?})
+  grepMany(pats, globOrDir?, opts?) -> [{pattern,name?,count,truncated,skippedLargeFiles?,hits}] (single-pass; default maxHits=200; str/RegExp or {pattern,name?,glob?,paths?,ignore?,ignoreCase?,flags?,maxHits?}; opts:{glob?,pattern?,paths?,maxHitsPerPattern?,maxHits?,max?,ignore?,ignoreCase?,flags?}; .totalHits/.truncated)
+  grepFn(re, globOrDir?, opts?) -> deduplicated enclosing functions (default maxFns=8; opts:{glob,paths?,maxFns,maxLines,ignore,ignoreCase?,flags?})
+  findSymbol(name, globOrDir?, opts?) -> definitions (default maxResults=20, cap 100; opts:{glob?,pattern?,paths?,maxResults?,max?,maxLines?,includeText?,ignore?})
+  callers(sym, globOrDir?, opts?) -> whole-word callers grouped by function (default maxCallers=60, cap 100; opts:{glob?,pattern?,paths?,maxCallers?,max?,maxLines?,includeText?,ignore?})
   edit(p, target, rep, opts?) / edit(p, {target,replacement} | [{target,replacement,...}], opts?) -> {ok,changed,occurrences,editsApplied?,file,dryRun,diff?,error?} (opts:{optional?,soft?,replaceAll?,all?,wholeWord?,expectCount?,maxReplacements?}; aliases old/new, find/replace)
   replaceAll(pathOrPaths, target, rep, opts?) -> single path: same as edit (replaceAll:true); path array: defaults {replaceAll:true,optional:true} -> {ok,changed,dryRun,filesScanned,filesChanged,totalOccurrences,files,errors?} (combine w/ wholeWord:true for renames)
   editLines(p, s, e, rep, opts?) -> {ok,changed,file,dryRun,startLine?,endLine?,diff?,error?} (1-based inclusive range replace; opts:{expectStart?,expectEnd?,soft?,optional?})
   write(p, content) / append(p, content) / commit() / revert()
 
-git (read-only): status() | diff(statOrOpts?) ({stat,staged/cached,rev/ref,maxLines,path/paths}) | log(optsOrN?) ({n/maxCount/limit/count/max,stat,patch,oneline,rev/ref,grep,author,since,maxLines,path/paths}) | show(rev?, opts?) ({rev/ref,stat,patch,maxLines,path/paths}; defaults --stat unless path/paths, patch:true, or rev:file)
+git (read-only): status() | diff(statOrOpts?) ({stat,staged/cached,rev/ref,base,head,maxLines,path/paths}) | log(optsOrN?) ({n/maxCount/limit/count/max,stat,patch,oneline,rev/ref,grep,author,since,maxLines,path/paths}) | show(rev?, opts?) ({rev/ref,stat,patch,maxLines,path/paths}; defaults --stat unless path/paths, patch:true, or rev:file)
 zip (read-only): list(p, globOrOpts?) (opts:{glob?,pattern?,maxEntries?,max?,ignore?}) | read(p, entry, startOrOpts?, end?) (opts:{startLine?,start?,endLine?,end?,maxBytes?,encoding?}) | grep(p, re, globOrOpts?, opts?) (opts:{glob,maxHits,ignore,ignoreCase?,flags?,includeBinary?})
 net (opt-in via -allow-fetch + -fetch-allow-hosts): fetch(url, opts?) -> {ok,status,statusText,url,method,headers,body,truncated,bytes,durationMs,json()} (opts:{method?,headers?,body?,timeoutMs?,timeout?,maxBytes?,encoding?}; read-only allows GET/HEAD)
 sh (code_exec): $(cmd) | quote(v) | tmpFile(name,src) | tmpDir() | run(cmd,opts?) (opts:{stdin?,head?,tail?,grep?,print?,detachAfterMs?,timeoutMs?,timeout?}; $/run/parallel/wait expose lazy non-enumerable .output/.out; detached -> {detached,running,ok,jobId,code,stdout,stderr,timedOut,durationMs,elapsedMs}) | check(cmd,optsOrRe?) (opts:{stdin?,filter?,maxMatches?,tailLines?,contextLines?,detachAfterMs?,timeoutMs?,timeout?}) | parallel(cmds,opts?) (opts:{stdin?,head?,tail?,grep?,print?,timeoutMs?,timeout?}) | checkAll(cmds,opts?) (opts:{stdin?,filter?,maxMatches?,tailLines?,contextLines?,timeoutMs?,timeout?}; check/checkAll expose non-enumerable .stdout/.stderr and lazy .output/.out) | spawn/jobs/wait/kill
@@ -315,6 +316,9 @@ type rpcJob struct {
 	toolParamsErr error
 	execReq       ExecRequest
 	hasExecReq    bool
+	ctx           context.Context
+	inflight      *rpcInflightRequest
+	cancelKey     string
 }
 
 // rawSlice borrows the underlying byte slice from json.Unmarshal without copying.
@@ -511,6 +515,9 @@ func decodeRPCJob(line []byte) (rpcJob, bool, error) {
 		}
 		return job, false, nil
 	}
+	if wire.Method == "notifications/cancelled" {
+		return decodeRPCJobFallback(line)
+	}
 	if wire.Params != nil {
 		return decodeRPCJobFallback(line)
 	}
@@ -608,14 +615,14 @@ func handleRPCJob(job rpcJob) *rpcResponse {
 			}
 		case "code_read":
 			if job.hasExecReq {
-				return handleDecodedCodeToolCall(req.ID, job.execReq, true)
+				return handleDecodedCodeToolCallWithContext(job.ctx, req.ID, job.execReq, true)
 			}
-			return handleCodeToolCall(req.ID, params.Arguments, true)
+			return handleCodeToolCallWithContext(job.ctx, req.ID, params.Arguments, true)
 		case "code_exec":
 			if job.hasExecReq {
-				return handleDecodedCodeToolCall(req.ID, job.execReq, false)
+				return handleDecodedCodeToolCallWithContext(job.ctx, req.ID, job.execReq, false)
 			}
-			return handleCodeToolCall(req.ID, params.Arguments, false)
+			return handleCodeToolCallWithContext(job.ctx, req.ID, params.Arguments, false)
 		default:
 			return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32601, Message: "unknown tool: " + params.Name}}
 		}
@@ -628,6 +635,10 @@ func handleRPCJob(job rpcJob) *rpcResponse {
 }
 
 func handleCodeToolCall(reqID json.RawMessage, rawArgs json.RawMessage, readOnly bool) *rpcResponse {
+	return handleCodeToolCallWithContext(context.Background(), reqID, rawArgs, readOnly)
+}
+
+func handleCodeToolCallWithContext(ctx context.Context, reqID json.RawMessage, rawArgs json.RawMessage, readOnly bool) *rpcResponse {
 	var execReq ExecRequest
 	if len(rawArgs) > 0 {
 		if err := json.Unmarshal(rawArgs, &execReq); err != nil {
@@ -637,10 +648,14 @@ func handleCodeToolCall(reqID json.RawMessage, rawArgs json.RawMessage, readOnly
 			return &rpcResponse{JSONRPC: "2.0", ID: reqID, Error: &rpcError{Code: -32602, Message: "invalid arguments: " + err.Error()}}
 		}
 	}
-	return handleDecodedCodeToolCall(reqID, execReq, readOnly)
+	return handleDecodedCodeToolCallWithContext(ctx, reqID, execReq, readOnly)
 }
 
 func handleDecodedCodeToolCall(reqID json.RawMessage, execReq ExecRequest, readOnly bool) *rpcResponse {
+	return handleDecodedCodeToolCallWithContext(context.Background(), reqID, execReq, readOnly)
+}
+
+func handleDecodedCodeToolCallWithContext(ctx context.Context, reqID json.RawMessage, execReq ExecRequest, readOnly bool) *rpcResponse {
 	execReq.ConfiguredRoot = getConfiguredRoot()
 	execReq.ReadOnly = readOnly
 	execReq.RequireCwd = true
@@ -649,7 +664,7 @@ func handleDecodedCodeToolCall(reqID json.RawMessage, execReq ExecRequest, readO
 		execReq.DryRun = false
 		execReq.AllowShell = &allowFalse
 	}
-	execRes := runCodeExec(execReq)
+	execRes := runCodeExecWithContext(ctx, execReq)
 	isErr := execRes.Error != ""
 	return &rpcResponse{
 		JSONRPC: "2.0",

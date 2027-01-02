@@ -26,7 +26,7 @@ func CodeReadInputSchema() map[string]any {
 		"properties": map[string]any{
 			"code": map[string]any{
 				"type":        "string",
-				"description": "JS (omit with outputId). Return objects directly (avoid JSON.stringify null,2). print, log, console.*, preview, vars, out.{limit,used,remaining,truncated}, session.{id,persistent,evalCount,vars,info}, fs.{glob,list,exists,stat,read,readLines(p,s?,e?)->string,readMany(paths,opts?)->[{path,exists,text,lines,truncated}],json,readSmart,symbols,readFn,readFnAt,grep(re,globOrDir?,opts?)->[{file,line,text}],grepMany(pats,glob?,opts?)->[{pattern,count,hits:[{file,line,text}]}],grepFn,findSymbol,callers} (use **/*.ext for recursive globs), git.{status,diff(stat|{path,paths,rev,staged}),log,show}, zip.{list,read,grep}, net.fetch (opt-in GET/HEAD).",
+				"description": "JS (omit with outputId). Return objects directly (avoid JSON.stringify null,2). print, log, console.*, preview, vars, out.{limit,used,remaining,truncated}, session.{id,persistent,evalCount,vars,info}, fs.{glob,list,exists,stat,read,readLines(p,s?,e?)->string,readMany(paths,opts?)->[{path,exists,text,lines,truncated}],json,readSmart,symbols,readFn,readFnAt,grep(re,globOrDir?,opts?)->[{file,line,text}],grepMany(pats,glob?,opts?)->[{pattern,count,hits:[{file,line,text}]}],grepFn,findSymbol,callers} (use **/*.ext for recursive globs; opts.paths accepts string[]), git.{status,diff(stat|{path,paths,rev,base,head,staged}),log,show}, zip.{list,read,grep}, net.fetch (opt-in GET/HEAD).",
 			},
 			"vars":           map[string]any{"type": "object", "description": "JSON values exposed as vars.*."},
 			"cwd":            map[string]any{"type": "string", "description": "Workspace root (sticky per sessionId; required otherwise unless -cwd)."},
